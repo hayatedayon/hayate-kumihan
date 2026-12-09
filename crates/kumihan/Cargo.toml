@@ -28,6 +28,9 @@ resvg = { version = "0.51", default-features = false, features = ["text", "fontd
 flate2 = "1"
 wuff = { version = "0.2", default-features = false, features = ["brotli"] }
 encoding_rs = "0.8"
+# Aozora notes name their illustrations by archive entry; the chapter
+# HTML carries the percent-encoded name (MIT or Apache-2.0).
+percent-encoding = "2.3"
 regex = { version = "1", default-features = false, features = ["std", "unicode"] }
 # Already pulled in by fontdb (memmap-fonts); direct use shares
 # system font files with the SVG fontdb instead of copying them.

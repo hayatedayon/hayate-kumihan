@@ -7,7 +7,7 @@
 //! MOBI/AZW3 lives in [`crate::mobi`] (PalmDB container with
 //! its own compression and index records).
 
-use crate::aozora::{decode_text_bytes, parse_aozora_text};
+use crate::aozora::decode_text_bytes;
 use crate::epub::{Book, Chapter, Error, Metadata, PageProgressionDirection, Result, TocEntry};
 use std::collections::HashMap;
 use std::io::Read;
@@ -1336,16 +1336,139 @@ fn is_image_name(name: &str) -> bool {
     .any(|ext| lower.ends_with(ext))
 }
 
-fn looks_like_aozora(bytes: &[u8]) -> bool {
-    let head = decode_text_bytes(&bytes[..bytes.len().min(16 * 1024)]);
-    if head.contains("") {
-        return true;
+/// `.zip` が青空文庫・コミック・単独のテキストのどれか、開けないか。
+///
+/// 規則は Hayate Reader・Hayate Library と同じで、`tests/vectors/zip-kind.json` が見本。
+/// 隠しファイル (名前のどこかの部分が `.` で始まる、`__MACOSX` の下) とフォルダは数えない。
+/// `.txt` が 1 つで青空文庫形式なら青空文庫。複数の `.txt` のどれかが青空文庫形式なら、ほかが
+/// 説明か別作品かを決められないので開かない。それ以外は、画像が 10 枚以上、または `.txt` が
+/// 無く画像が 1 枚以上ならコミック。残る `.txt` が 1 つなら直接の `.txt` と同じ経路でテキストと
+/// して開き、複数なら開かない。テキストも画像も無ければ本ではない。
+#[derive(Debug, PartialEq, Eq)]
+enum ZipKind {
+    /// 青空文庫のテキスト (項目の名前と中身)
+    Aozora(String, Vec<u8>),
+    /// 青空文庫形式ではない単独のテキスト (`.txt` と同じ経路で開く)
+    Text(String, Vec<u8>),
+    Comic,
+    /// `.txt` が複数あり、青空文庫形式の作品を含むか、コミックにする画像が足りない
+    ManyTexts,
+    /// `.txt` も画像も無い
+    NoBook,
+}
+
+/// `.txt` がどれも青空文庫の形式ではないときに、コミックとみなす画像の最少の数
+const MIN_PAGES_WITH_TEXT: usize = 10;
+/// zip 1 つの項目の数の上限。細工した zip に、項目の一覧を際限なく作らせない。Hayate Library の
+/// `MAX_ENTRIES` と同じ
+const MAX_ZIP_KIND_ENTRIES: usize = 20_000;
+/// zip 1 つの `.txt` の数の上限。ふつうは作品 1 つ (説明が付いても数個)。Library の
+/// `MAX_TEXT_ENTRIES` と同じ
+const MAX_ZIP_TEXT_ENTRIES: usize = 256;
+/// zip 1 つで `.txt` を実際に展開してよい量の合計の上限。項目 1 つの上限 ([`MAX_FILE_BYTES`]) の
+/// 2 つ分。Library の `MAX_TOTAL_TEXT_BYTES` と同じ
+const MAX_ZIP_TOTAL_TEXT_BYTES: u64 = 2 * MAX_FILE_BYTES;
+/// コミックとして数える画像の数の上限
+const MAX_ZIP_PAGES: usize = 10_000;
+
+/// 数える `.txt` の項目か。名前は信頼できないので、見分けにだけ使い、パスとしては使わない
+fn is_zip_text_entry(name: &str) -> bool {
+    !name.ends_with('/')
+        && !name
+            .split(['/', '\\'])
+            .any(|part| part.starts_with('.') || part == "__MACOSX")
+        && Path::new(name)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("txt"))
+}
+
+/// コミックのページとして数える項目か (jpg・jpeg・png・gif・webp)
+fn is_zip_page_entry(name: &str) -> bool {
+    !name.ends_with('/')
+        && Path::new(name).extension().is_some_and(|extension| {
+            ["jpg", "jpeg", "png", "gif", "webp"]
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
+        })
+        && !name
+            .split('/')
+            .any(|part| part.starts_with('.') || part == "__MACOSX")
+}
+
+/// 項目の `.txt` を読む。大きさは、宣言を信じず、読み出す量で止める
+fn read_zip_text<R: Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    index: usize,
+    budget: &mut u64,
+) -> Result<Vec<u8>> {
+    let entry = zip.by_index(index)?;
+    if entry.size() > MAX_FILE_BYTES {
+        return Err(Error::LimitExceeded("zip text entry size"));
     }
-    let tail_start = bytes.len().saturating_sub(8 * 1024);
-    let tail = decode_text_bytes(&bytes[tail_start..]);
-    head.lines()
-        .chain(tail.lines())
-        .any(|l| l.trim_start().starts_with("底本：") || l.trim_start().starts_with("底本:"))
+    let limit = MAX_FILE_BYTES.min(*budget);
+    let cap = entry.size().min(limit).min(4 * 1024 * 1024) as usize;
+    let mut bytes = Vec::with_capacity(cap);
+    entry.take(limit + 1).read_to_end(&mut bytes)?;
+    let read = bytes.len() as u64;
+    if read > MAX_FILE_BYTES || read > *budget {
+        return Err(Error::LimitExceeded("zip text entry size"));
+    }
+    *budget -= read;
+    Ok(bytes)
+}
+
+fn classify_zip<R: Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>) -> Result<ZipKind> {
+    if zip.len() > MAX_ZIP_KIND_ENTRIES {
+        return Err(Error::LimitExceeded("zip entry count"));
+    }
+    let mut texts: Vec<usize> = Vec::new();
+    let mut pictures = 0usize;
+    for index in 0..zip.len() {
+        // 名前が UTF-8 でも CP437 でも読めない項目は、名前で見分けられないので数えない
+        let Some(Ok(name)) = zip.name_for_index(index) else {
+            continue;
+        };
+        if is_zip_text_entry(&name) {
+            texts.push(index);
+        } else if pictures < MAX_ZIP_PAGES && is_zip_page_entry(&name) {
+            pictures += 1;
+        }
+    }
+    if texts.len() > MAX_ZIP_TEXT_ENTRIES {
+        return Err(Error::LimitExceeded("zip text entry count"));
+    }
+    let mut budget = MAX_ZIP_TOTAL_TEXT_BYTES;
+    let mut single_text = None;
+    for &index in &texts {
+        let bytes = read_zip_text(zip, index, &mut budget)?;
+        let name = zip
+            .name_for_index(index)
+            .and_then(std::result::Result::ok)
+            .ok_or(Error::Missing("zip text entry name"))?
+            .into_owned();
+        if crate::aozora::looks_like_aozora(&bytes) {
+            // 凡例や底本の無い短い作品もある。残りを説明と決めて黙って捨てない。
+            return Ok(if texts.len() == 1 {
+                ZipKind::Aozora(name, bytes)
+            } else {
+                ZipKind::ManyTexts
+            });
+        }
+        if texts.len() == 1 {
+            single_text = Some((name, bytes));
+        }
+    }
+    Ok(
+        if pictures >= MIN_PAGES_WITH_TEXT || (texts.is_empty() && pictures > 0) {
+            ZipKind::Comic
+        } else if let Some((name, bytes)) = single_text {
+            ZipKind::Text(name, bytes)
+        } else if texts.len() > 1 {
+            ZipKind::ManyTexts
+        } else {
+            ZipKind::NoBook
+        },
+    )
 }
 
 /// Open a plain `.zip` with the same discrimination as Hayate
@@ -1358,102 +1481,16 @@ pub fn open_zip_book(path: &Path) -> Result<Book> {
 }
 
 fn open_zip_book_unguarded(path: &Path) -> Result<Book> {
-    let file = std::fs::File::open(path)?;
+    let file = std::io::BufReader::new(std::fs::File::open(path)?);
     let mut zip = zip::ZipArchive::new(file)?;
-    if zip.len() > MAX_ZIP_ENTRIES {
-        return Err(Error::LimitExceeded("zip entry count"));
+    match classify_zip(&mut zip)? {
+        ZipKind::Aozora(name, bytes) | ZipKind::Text(name, bytes) => {
+            Ok(crate::aozora::open_zip_text(path, &bytes, &name, zip))
+        }
+        ZipKind::Comic => crate::epub::open_cbz(path),
+        ZipKind::ManyTexts => Err(Error::Missing("a single text in the zip")),
+        ZipKind::NoBook => Err(Error::Missing("zip book contents")),
     }
-    let mut texts: Vec<String> = Vec::new();
-    let mut images: Vec<String> = Vec::new();
-    for i in 0..zip.len() {
-        let entry = zip.by_index(i)?;
-        let name = entry.name()?.replace('\\', "/");
-        if name.ends_with('/') {
-            continue;
-        }
-        let base = name.rsplit('/').next().unwrap_or(&name);
-        if name.starts_with("__MACOSX/") || base.starts_with('.') {
-            continue;
-        }
-        let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".txt") || lower.ends_with(".text") {
-            texts.push(name);
-        } else if is_image_name(&name) {
-            images.push(name);
-        }
-    }
-    let read_entry = |zip: &mut zip::ZipArchive<std::fs::File>, name: &str| -> Result<Vec<u8>> {
-        let entry = zip.by_name(name)?;
-        if entry.size() > MAX_FILE_BYTES {
-            return Err(Error::LimitExceeded("zip text entry size"));
-        }
-        let mut buf = Vec::new();
-        entry.take(MAX_FILE_BYTES + 1).read_to_end(&mut buf)?;
-        if buf.len() as u64 > MAX_FILE_BYTES {
-            return Err(Error::LimitExceeded("zip text entry size"));
-        }
-        Ok(buf)
-    };
-    // Classify texts (bounded reads of the head/tail only would
-    // need seeking per entry; entries are capped at 32 MiB and
-    // classification reads each once).
-    let mut aozora_texts: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut plain_texts: Vec<(String, Vec<u8>)> = Vec::new();
-    for name in &texts {
-        let bytes = read_entry(&mut zip, name)?;
-        if looks_like_aozora(&bytes) {
-            aozora_texts.push((name.clone(), bytes));
-        } else {
-            plain_texts.push((name.clone(), bytes));
-        }
-    }
-    let aozora_count = aozora_texts.len();
-    let chosen = if aozora_count == 1 {
-        Some(aozora_texts.into_iter().next().unwrap())
-    } else if aozora_texts.is_empty() && texts.len() == 1 && images.len() <= 9 {
-        plain_texts.into_iter().next()
-    } else {
-        None
-    };
-    if let Some((name, bytes)) = chosen {
-        let text = decode_text_bytes(&bytes);
-        let hint = Path::new(&name)
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned());
-        let mut book = parse_aozora_text(&text, hint.as_deref());
-        // Attach illustrations keyed by archive path and by path
-        // relative to the text's folder (the Aozora note form).
-        let dir = name.rsplit_once('/').map(|(d, _)| d.to_string());
-        let mut total = 0usize;
-        for image_name in &images {
-            let entry = zip.by_name(image_name)?;
-            if entry.size() as usize > MAX_IMAGE_BYTES {
-                continue;
-            }
-            let mut buf = Vec::new();
-            entry
-                .take(MAX_IMAGE_BYTES as u64 + 1)
-                .read_to_end(&mut buf)?;
-            if buf.len() > MAX_IMAGE_BYTES {
-                continue;
-            }
-            total = total.saturating_add(buf.len());
-            if total > MAX_TOTAL_IMAGE_BYTES {
-                return Err(Error::LimitExceeded("total image bytes"));
-            }
-            if let Some(dir) = &dir {
-                if let Some(relative) = image_name.strip_prefix(&format!("{dir}/")) {
-                    book.images.insert(relative.to_string(), buf.clone());
-                }
-            }
-            book.images.insert(image_name.clone(), buf);
-        }
-        return Ok(book);
-    }
-    if !images.is_empty() && (texts.is_empty() || (aozora_count == 0 && images.len() >= 10)) {
-        return crate::epub::open_cbz(path);
-    }
-    Err(Error::Missing("zip book contents"))
 }
 
 // ---------- PalmDOC PDB ----------
@@ -3700,12 +3737,16 @@ mod tests {
         let path = dir.join("aozora.zip");
         write_zip(
             &path,
-            &[("book.txt", aozora.as_bytes()), ("fig01.png", b"\x89PNG")],
+            &[
+                ("book.txt", aozora.as_bytes()),
+                ("fig01.png", b"\x89PNG\r\n\x1a\nbody"),
+            ],
         );
         let book = open_zip_book(&path).unwrap();
         assert_eq!(book.title, "題名");
         assert!(book.images.contains_key("fig01.png"));
-        assert!(book.chapters[0].xhtml.contains("fig01.png"));
+        // 章の中の画像の URL は、項目の名前をパーセント符号化した相対の参照
+        assert!(book.chapters[0].xhtml.contains("src=\"fig01%2Epng\""));
 
         let comic = dir.join("comic.zip");
         write_zip(&comic, &[("p1.png", b"\x89PNG"), ("p2.png", b"\x89PNG")]);
@@ -3722,6 +3763,60 @@ mod tests {
             ],
         );
         assert!(open_zip_book(&ambiguous).is_err());
+    }
+
+    /// `.zip` の見分けは、Hayate Reader・Hayate Library と共有する見本
+    /// (`tests/vectors/zip-kind.json`) どおり。
+    #[test]
+    fn a_zip_is_told_apart_the_shared_way() {
+        use crate::test_vectors::{array, string, vectors, zip_entries};
+        let file = vectors("zip-kind");
+        let cases = array(&file["cases"], "cases");
+        assert!(cases.len() >= 57);
+        let dir = std::env::temp_dir().join(format!("hayate-zip-kind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for case in cases {
+            let name = string(&case["name"], "name");
+            let path = dir.join("a.zip");
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            for (entry, data) in zip_entries(case) {
+                if entry.ends_with('/') {
+                    zip.add_directory(entry.as_str(), options).unwrap();
+                } else {
+                    zip.start_file(entry.as_str(), options).unwrap();
+                    zip.write_all(&data).unwrap();
+                }
+            }
+            zip.finish().unwrap();
+            let label = format!("zip-kind.json: {name}");
+            let mut archive =
+                zip::ZipArchive::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()))
+                    .unwrap();
+            let kind = classify_zip(&mut archive).unwrap();
+            let expected = &case["reader"];
+            match string(&expected["kind"], "kind") {
+                "aozora" => {
+                    assert!(matches!(kind, ZipKind::Aozora(..)), "{label}: {kind:?}");
+                    let book = open_zip_book(&path).unwrap();
+                    assert_eq!(book.title, string(&expected["title"], "title"), "{label}");
+                }
+                "text" => assert!(matches!(kind, ZipKind::Text(..)), "{label}: {kind:?}"),
+                "comic" => assert_eq!(kind, ZipKind::Comic, "{label}"),
+                "none" => {
+                    let want = match string(&expected["error"], "error") {
+                        "manyTexts" => ZipKind::ManyTexts,
+                        "noBook" => ZipKind::NoBook,
+                        other => panic!("{label}: 知らない error {other}"),
+                    };
+                    assert_eq!(kind, want, "{label}");
+                    assert!(open_zip_book(&path).is_err(), "{label}");
+                }
+                other => panic!("{label}: 知らない kind {other}"),
+            }
+        }
+        std::fs::remove_file(dir.join("a.zip")).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]
