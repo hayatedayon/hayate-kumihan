@@ -1,0 +1,77 @@
+# hayate-kumihan
+
+hayate-kumihan は、日本語の本を組んで、画面に描ける形にする Rust のライブラリです。
+EPUB・青空文庫・PDF・MOBI など多くの形式を開き、縦書きと横書きのページに組みます。
+組んだ結果は、文字・矩形・画像・リンクの当たり判定を並べた表示リストで、描画の方法には依りません。
+WebView は使わず、ネットワークにも出ません。
+
+## 特徴
+
+- 縦書きと横書き、禁則、ルビ、縦中横、傍点、段組み、表、flex と grid、MathML、SVG を組めます。
+- 全文検索、文字位置の変換、EPUB CFI、しおりとマーカーの保存、見開きと進み具合の計算など、読書アプリが頼る計算を備えます。
+- 開いた本は EPUB・テキスト・CBZ・DOCX・MOBI・PDF に書き出せ、OPDS の目録も読めます。
+- 表示リストを描く参照の描画器（tiny-skia）と、確認用の CLI も同梱しています。
+
+## 開ける形式
+
+- EPUB 2 と 3（固定レイアウトと複数のレンディションを含む）と、青空文庫形式のテキスト。
+- MOBI・AZW・AZW3・PRC・PalmDOC の PDB と、DRM のない KFX。
+- HTML・Markdown・FB2・reStructuredText・Org・AsciiDoc・TeX。
+- PDF（文字の抽出と、画像とベクタの描画）、RTF・DOCX・ODT・XPS。
+- コミックの CBZ・CB7・CBR と、DjVu。
+- Calibre のライブラリ（metadata.db）。
+
+DRM のある本は、復号せずにエラーにします。
+
+## 使い方
+
+本を開いてページに組み、1 ページを PNG に描く例です。
+
+```rust
+use hayate_kumihan::{Engine, LayoutSettings};
+use hayate_kumihan_render_tiny_skia::Renderer;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut engine = Engine::new();
+    let book = engine.open_book("book.epub")?;
+    println!("{} ({} chapters)", book.title, book.chapters.len());
+
+    let pages = engine.layout(&book, &LayoutSettings::default());
+    let mut renderer = Renderer::new();
+    let pixmap = renderer.render(engine.font_system_mut(), &pages[0]);
+    pixmap.save_png("page.png")?;
+    Ok(())
+}
+```
+
+クレートはまだ crates.io に公開していないので、cargo add では入りません。
+フォントは OS のものを使い、load_user_font_file で足せます。
+フォントが 1 つも無い環境では、組版に入らずに空のページとエラーのメッセージを返します。
+確認用の CLI は、cargo run -p hayate-kumihan-cli -- book.epub page.png で動かせます。
+
+## クレートの構成
+
+- hayate-kumihan（crates/kumihan）は、本を開いて組むライブラリ本体です。
+- hayate-kumihan-render-tiny-skia（crates/render-tiny-skia）は、表示リストを tiny-skia で描く参照の描画器です。
+- hayate-kumihan-cli（crates/cli）は、組版の結果を PNG にする確認用の CLI で、ライブラリには含まれません。
+
+## feature と Rust の版
+
+必要な Rust は 1.96 以上です。
+
+- djvu は既定で有効です。DjVu を使わないなら、default-features = false で外せます。
+- avif は既定で無効です。AVIF の画像を復号するときに有効にし、Rust 1.100.1 以上が要ります。
+
+avif を有効にしなくても、AVIF の画像の大きさは分かります。
+
+## 安全のための対策
+
+本は信頼できない入力として扱います。
+細工された本に備え、zip の項目数、章の数、展開後の大きさ、画像の大きさ、組版の要素数などに上限を置き、超えた分は打ち切るか、エラーにします。
+公開の入口では panic を受け止めて Error::Panicked にし、呼び出し側へ unwind させません。
+ネットワークには出ず、SVG などから本の外のファイルを読むこともなく、スクリプトも実行しません。
+脅威と対策の一覧は [crates/kumihan/docs/security.md](crates/kumihan/docs/security.md) に、EPUB の対応範囲の一覧は [crates/kumihan/docs/epub-coverage.md](crates/kumihan/docs/epub-coverage.md) にあります。
+
+## ライセンス
+
+MIT ライセンスです。条文は [LICENSE](LICENSE) にあります。
