@@ -38,7 +38,8 @@ EPUB は信頼できない入力として扱う。悪意ある本を開いても
 | KFX | ファイル512MiB、エンティティ10万、Ionノード200万・深さ64、本文256MiB、章5000、画像64MiB/枚・合計768MiB、表4096行・1024列、要素入れ子深さ64、KFX-ZIP展開後合計512MiB。複数CONT断片はシンボル名で再マッピングして統合し、エンティティ総数・総バイト・統一シンボル総数にも上限を適用。voucherはエラー。DRM付き（bcDRMScheme・voucher）は復号せずエラー。壊れたコンテナ・Ionは panic せずエラー | `kfx.rs` |
 | AVIF復号 | `avif` feature（既定は無効。Rust 1.100.1 以上が要る）を有効にしたときだけ復号する。他のラスタ画像と同じ上限（1辺8192px、確保128MiB）を av1oxide の設定と復号後の再確認の両方で適用。スレッド数は1に固定。無効のときも寸法は読める | `layout.rs` `decode_avif` |
 | MathML行列の巨大化 | `mtable` は64行×64列で打ち切り | `layout.rs` |
-| 青空文庫の未知注記 | 本文へ出さず、記録も256件・各200文字まで | `aozora.rs` |
+| 青空文庫のテキスト | 1ファイル32MiB（zipの中も）。章は5000で止めて超えた分は最後の章につなげ、目次は2000項目まで。本文は必ずエスケープし、未知の注記は捨てる。挿絵は注記が指した項目だけを、先頭のバイトで画像と確かめてから、1枚64MiB・合計768MiBまで読む | `aozora/` |
+| 素のZIPの見分け | 項目2万、`.txt` 256、`.txt` を展開する合計64MiB・1つ32MiB。申告された大きさを信じず、読む量で止める | `formats.rs` `classify_zip` |
 | 組版結果の巨大化 | 1 回の組版が出す表示リストの要素を 200 万で打ち切る（超えた分の章は落とし、そこまでのページを返す）。ページ数は 10 万。描画のページ Pixmap は 64 Mpx、効果用レイヤは 16 Mpx まで（超えたらページは 1x1 の白、効果は付けずに描く） | `layout.rs` `max_display_items` / `render-tiny-skia` |
 | 解析器・組版・描画での panic | 本を開く公開関数（`open_*`・`parse_*_book`・`list_renditions`・`open_book_info`・`load_book_resource`）は panic を `Error::Panicked`（メッセージ付き）にする。`Engine` の組版の入口は panic を受けて空のページ（固定レイアウトは空の 1 ページ）を返し、メッセージは `take_layout_errors` で取る。`Renderer::render` は 1x1 の白を返す。外部の解析器（lopdf・djvu-rs・rar-codec・sevenz-rust2・av1oxide）にも効く | `epub.rs` `guard` / `lib.rs` `catch_panic` |
 | Calibre の `metadata.db` | DB 512MiB、行100万、項目4MiB。読み取り専用の自前スキャナで、SQLite 本体もビューの関数も使わない。WAL は確定済みのフレームだけ当てる | `calibre.rs` |

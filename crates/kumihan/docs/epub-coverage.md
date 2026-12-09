@@ -238,8 +238,9 @@ EPUB CSSプロファイルと電子書籍で使われるCSSを棚卸しし、
 | PDF | 対応済み（抽出型） | lopdf（MIT）オブジェクト層＋自前抽出。ToUnicode対応テキスト、目次、メタデータ、埋め込み画像（DCT/Flate）を固定レイアウトページ化。ベクタ描画（m/l/c/v/y/h/re、S/s/f/f*/B/B*/b/b*/n、rg/RG/g/G/k/K、w、cm、q/Q、W/W*クリッピング、gs透明度、d破線、J/j/M線端・結合、cs/CS/sc/scn色空間、sh軸方向・放射シェーディング、タイル／シェーディングパターン、Form XObject再帰）はページごとSVG化して章に掲載（演算子・点・パス数・SVG容量・クリップ数・定義数・Form深さ／回数・パターン回数に上限、超過分は切り捨て）。ソフトマスク（SMask、Alpha/Luminosity）、ブレンドモード（BM）、メッシュシェーディング（ShadingType 4-7。Coons／テンソルパッチは双三次曲面を細分し角色を補間、辺再利用フラグ1〜3にも対応）にも対応。空パスワード暗号化は開ける（テスト固定）、実パスワード付きはエラー、DRM解除なし |
 | CB7（7zコミック） | 対応済み | sevenz-rust2（Apache-2.0）でLZMA/LZMA2/Copy。ComicInfo（題名・シリーズ巻数・著者・言語・既定右綴じ、Manga=Noで左綴じ）・自然順・上限はCBZと同じ。暗号化はエラー |
 | CBR（RARコミック） | 対応済み | rar-codec（Apache-2.0、純Rust）でRAR4/RAR5。ComicInfo・自然順・上限はCBZと同じ。暗号化・分割はエラー。unrarはUnRARライセンスのため不採用 |
-| 素のZIP | 対応済み | Hayate Readerと同じ見分け方。青空文庫＋挿絵／コミック／曖昧はエラー |
-| 青空文庫の挿絵注記 | 対応済み | ZIP内画像を相対名で解決 |
+| 素のZIP | 対応済み | Hayate Readerと同じ見分け方（見本は `tests/vectors/zip-kind.json`）。青空文庫のテキスト1つ（挿絵つき）・単独のテキスト・コミックを開き、複数のテキストで決められないzipと中身のないzipはエラー |
+| 青空文庫の変換 | 対応済み | Hayate Readerの変換を移したもの。章のHTML・題名・著者・識別子・目次が、Readerの出力と1バイトずつ一致することを `tests/aozora_reader.rs` で確かめる。ルビ・見出し・字下げ・字詰め・地付き・地から上げ・傍点と傍線・縦中横・上付き下付き・割り注・罫囲み・返り点と送り仮名・同行見出しと窓見出し・JIS X 0213の外字・横組み・写真とキャプションを扱い、未知の注記は本文に出さず捨てる。既定のスタイルのうち `box-decoration-break`・`text-underline-position`・`inline-size: fit-content` は解釈しない |
+| 青空文庫の挿絵注記 | 対応済み | 注記が指したZIP内の画像だけを、テキストと同じフォルダから読む。先頭のバイトでpng・jpeg・gif・webpと確かめ、1枚64MiB・合計768MiBまで。章の中の参照は項目の名前をパーセント符号化したもの |
 | WebP/GIF/BMP/SVGZ描画 | 対応済み | GIFは先頭フレーム（アニメーションは対象外）。CBZ/CBT/CB7/CBR内のWebP・AVIF・SVG・SVGZページも同じ経路 |
 | AVIF | 対応済み | 純Rust av1oxide（BSD-2-Clause）で復号。寸法・割り当て上限は他形式と同じ。feature `avif`で有効にする（既定は無効。Rust 1.100.1以上が要る）。アニメーションAVIFは静止画経路のみ（対象外） |
 | MOBI/AZW3 | 対応済み | DRMなしのみ（DRM付きはエラー）。PalmDOC/HUFF圧縮、EXTH、NCX、KF8再構成、二重形式。FONTレコード対応（zlib＋先頭1040バイトXOR難読化。鍵はレコード内蔵でDRMではない） |

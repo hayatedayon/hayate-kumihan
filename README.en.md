@@ -17,6 +17,7 @@ It does not use a WebView, and it does not reach out to the network.
 ## Supported formats
 
 - EPUB 2 and 3 (including fixed layout and multiple renditions), and Aozora Bunko text.
+  Aozora Bunko text (a `.txt`, or a `.zip` holding one text and its illustrations) is read with the same conversion as Hayate Reader. You can use notes for ruby, headings, indentation, line measure, emphasis dots and rules, tate-chu-yoko, warichu, framed blocks, kaeri-ten and okurigana, gaiji and illustrations.
 - MOBI, AZW, AZW3, PRC, PalmDOC PDB, and DRM-free KFX.
 - HTML, Markdown, FB2, reStructuredText, Org, AsciiDoc and TeX.
 - PDF (text extraction, and drawing of images and vector graphics), RTF, DOCX, ODT and XPS.

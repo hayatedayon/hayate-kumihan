@@ -17,6 +17,7 @@ WebView は使わず、ネットワークにも出ません。
 ## 開ける形式
 
 - EPUB 2 と 3（固定レイアウトと複数のレンディションを含む）と、青空文庫形式のテキスト。
+  青空文庫形式のテキスト（`.txt`、またはテキスト 1 つと挿絵を入れた `.zip`）は、Hayate Reader と同じ変換で読みます。ルビ・見出し・字下げ・字詰め・傍点と傍線・縦中横・割り注・罫囲み・返り点と送り仮名・外字・挿絵の注記を使えます。
 - MOBI・AZW・AZW3・PRC・PalmDOC の PDB と、DRM のない KFX。
 - HTML・Markdown・FB2・reStructuredText・Org・AsciiDoc・TeX。
 - PDF（文字の抽出と、画像とベクタの描画）、RTF・DOCX・ODT・XPS。
