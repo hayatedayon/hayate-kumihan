@@ -1,0 +1,19 @@
+[package]
+name = "hayate-kumihan-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "PNG-output CLI for checking hayate-kumihan layout (not part of the library)"
+license.workspace = true
+
+[[bin]]
+name = "hayate-kumihan-cli"
+path = "src/main.rs"
+
+[features]
+default = []
+avif = ["hayate-kumihan/avif", "hayate-kumihan-render-tiny-skia/avif"]
+
+[dependencies]
+hayate-kumihan = { path = "../kumihan", version = "0.1.0", default-features = false }
+hayate-kumihan-render-tiny-skia = { path = "../render-tiny-skia", version = "0.1.0", default-features = false }

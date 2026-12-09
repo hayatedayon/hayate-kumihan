@@ -428,6 +428,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hayate-kumihan-cli"
+version = "0.1.0"
+dependencies = [
+ "hayate-kumihan",
+ "hayate-kumihan-render-tiny-skia",
+]
+
+[[package]]
 name = "hayate-kumihan-render-tiny-skia"
 version = "0.1.0"
 dependencies = [
