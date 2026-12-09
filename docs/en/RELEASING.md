@@ -1,0 +1,213 @@
+# Releasing
+
+Follow this guide for hayate-kumihan.
+hayate-kumihan is a library, so all it distributes is a tag and the notes of a GitHub release.
+
+## Versioning, compatibility, and responsibilities
+
+### Versions
+
+- Use `X.Y.Z` semantic versions. While the version is 0.x, increment Y when you change the public API or a calculation that gives saved records their meaning (for example, `0.1.x` → `0.2.0`), and increment Z for backward-compatible additions and bug fixes.
+- From 1.0.0 on, increment X for an incompatible change, Y for a new feature, and Z for a bug fix.
+- The version is independent of Hayate Reader and Hayate Library, and there is no rule to release the same version on the same day.
+- When you change the public API, such as the display-list types, increment Y while the version is 0.x, and describe how callers must adapt under “Before updating” in the release notes.
+
+### Calculations that give saved records their meaning
+
+Do not change, after release, a calculation that gives saved records their meaning.
+The places that an app's saved reading positions, bookmarks, and markers point to are determined by how character positions are counted (`TextPositionMap` in `compat.rs` and the way a chapter's text is counted), how CFIs are built and read (`cfi.rs`), and the book fingerprint (`v1` in `shared.rs`), so changing them would make saved records point to other places.
+The same goes for the saved form of bookmarks and markers (`ANNOTATION_FORMAT_VERSION` in `annotations.rs`): increment the version even to add a field, and keep reading records from older versions.
+If you must change one, increment Y and describe in the release notes and the documentation how to migrate records saved by older versions.
+When you change the definition of the fingerprint, also increment its version mark (`v1`).
+Before you change a calculation that must give the same result as Hayate Reader and Hayate Library (such as the fingerprint, the normalization of role codes, and the conversion of character positions), check that it still matches the samples in `shared-format/vectors/` of both apps.
+
+### Responsibilities and permission
+
+- The maintainer is the repository owner (hayatedayon), and users are people who use this library.
+- Agents can make changes and commits on work branches, run tests, and prepare drafts.
+- The maintainer pushes, merges PRs, manages tags, edits release descriptions, deletes remote branches, and changes repository settings personally or explicitly authorizes an agent to perform the specific action.
+- Get permission for each action and ask again for subsequent actions.
+- Never move or delete a published tag.
+
+When you decide to publish to crates.io, add the steps to this guide.
+The library is not published there now, and there are no steps.
+
+## Release steps
+
+### 1. Create a work branch
+
+Create `work/release-X.Y.Z` from `main` and commit your changes on that branch.
+
+### 2. Update the user-facing documents
+
+Reflect changes that users can see in [README.md](../../README.md), [README.en.md](../../README.en.md), and `crates/kumihan/docs/`, polish the Japanese with tsuzuri, and then update the English by following “English documentation.”
+If the layout, the development commands, or the CI jobs change, update [CONTRIBUTING.md](../../CONTRIBUTING.md).
+
+### 3. Bump the version
+
+Change `version` under `[workspace.package]` in `Cargo.toml`, run `cargo check --workspace` to bring the three crates in `Cargo.lock` to the same version, and commit with `chore(release): バージョンを X.Y.Z に上げる`.
+
+### 4. Open a PR
+
+Title the PR `chore(release): X.Y.Z を公開する` and use for the description the same body as the merge commit, written with tsuzuri as described in “Commit messages.”
+
+### 5. Check the conditions for releasing
+
+Proceed only when all of the following hold.
+
+- All CI checks on the PR pass, and if a failure passed on rerun, investigate the cause of the first failure. If you cannot find the cause, tell the maintainer and ask for a decision.
+- On your machine, `cargo +1.96 test --workspace --locked` passes, and `cargo deny check` and `cargo deny --all-features check` pass.
+- If a calculation that gives saved records their meaning changed, Y has been incremented, and the release notes and the documentation describe how to migrate.
+- If the public API changed, Y has been incremented, and “Before updating” in the release notes describes how callers must adapt.
+- The minimum Rust version for which `cargo +1.96` passes is the same in `rust-version` in `Cargo.toml`, CI, the READMEs, CONTRIBUTING, and AGENTS.
+- Check with `gh workflow list --all` that the scheduled run is `active`, and if it is `disabled_inactivity`, restore it with `gh workflow enable <file name>`. In a public repository, scheduled runs stop after 60 days without activity.
+
+### 6. Merge the PR
+
+After getting the maintainer's confirmation, create the merge commit with `gh pr merge --merge --subject "chore(release): X.Y.Z を公開する" --body-file …` and bring it into `main`.
+Do not squash or rebase when merging, and after merging, check that CI passes on `main`.
+
+### 7. Tag the release
+
+Right before tagging, get the maintainer's confirmation, then create the annotated tag `vX.Y.Z` on the merge commit and push it.
+The tag message is `hayate-kumihan X.Y.Z`.
+There are no files to distribute, and pushing the tag does not start any publishing process.
+
+### 8. Post the release notes
+
+After you push the tag, the maintainer creates the release with `gh release create vX.Y.Z --verify-tag --title "hayate-kumihan X.Y.Z" --notes-file …`, using notes written with tsuzuri as described in “Release notes.”
+Do not attach files.
+
+### 9. Check the published release
+
+Check the following.
+
+- `gh release view vX.Y.Z --json tagName,isDraft,isPrerelease` shows that the release is neither a draft nor a prerelease.
+- `git ls-remote origin 'refs/tags/vX.Y.Z^{}'` points to the merge commit.
+- Every link in the notes to a document or file is pinned to the appropriate tag.
+
+### 10. Keep the drafts and records
+
+Keep the drafts of the commit, the PR, and the release notes, and the tsuzuri records, outside the repository, and keep the contents of the drafts consistent with the published text.
+
+## Problems after release
+
+### When a problem is found after release
+
+1. After getting the maintainer's confirmation, use `gh release edit` to add Japanese and English warnings to the top of the notes for the affected version, describing the symptoms, who is affected, and how to avoid it. Once you release the fixed version, add a link to it in the warning.
+2. Release a fixed version with Z incremented soon, and list the affected version under “Bug fixes” in its notes.
+3. If the problem concerns users' data, such as saved records pointing to the wrong place, add a notice to `README.md` and `README.en.md` too, and remove it once the fixed version is out.
+
+## Commit messages
+
+Follow [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/).
+
+| Type | Use it for |
+| --- | --- |
+| `feat` | Adding or changing what users of the library can do |
+| `fix` | Fixing a bug |
+| `perf` | Improving speed or memory use |
+| `refactor` | Restructuring code without changing behavior |
+| `test` | Changing only tests |
+| `docs` | Changing only documentation |
+| `build` | Changing dependencies or build settings, including Dependabot updates |
+| `ci` | Changing workflows |
+| `chore(release)` | Bumping the version or preparing a release |
+| `chore` | Tools and templates that are part of neither the library nor CI, such as `chore(tools)` for the tools in `tools/` and `chore(github)` for issue templates |
+
+- Use a scope such as `kumihan`, `render`, `cli`, `epub`, `layout`, `search`, `formats`, or `tools` to indicate the area changed, and omit it for broad changes.
+- Write the subject in the Japanese plain form (常体), end it with a verb such as “〜する” without a period, and follow the pattern in `fix(epub): 壊れた目次を開いても落ちないようにする`. The subjects of Dependabot's commits and the auto-merge commits are the English ones that Dependabot writes (see “Dependabot PRs”).
+- Write the body in the Japanese plain form (常体) and explain the problem and its cause, how you changed it, and how you checked it, including test types and counts.
+- For a breaking change, such as a change to the public API or to what saved records mean, mark the type with `!` and include a `BREAKING CHANGE:` footer.
+- Write every commit message with tsuzuri and keep the records outside the repository, since a merge commit keeps work-branch commits in `main`. Dependabot's commits and the auto-merge commits are the exception described in “Dependabot PRs.”
+- Fold temporary local commits such as fixups into their intended commits before pushing.
+- Use two paragraphs for the release merge commit body, with the main changes and their reasons first and the Rust versions checked and test counts second.
+- Keep references to work-branch-only commits and private records out of public messages and documents.
+
+### Co-author credit for agents
+
+For an agent-authored commit, leave one blank line before the co-author line at the end of the message and use the name of the model that actually wrote it.
+If several agents contributed, add a line for each.
+For Claude, use the model name as displayed, including its leading `Claude`, as in `Claude Opus 5.5`.
+
+| Agent | Co-author line | Example model name |
+| --- | --- | --- |
+| Claude (Claude Code) | `Co-Authored-By: <model> <noreply@anthropic.com>` | `Claude Opus 5.5` |
+| Codex | `Co-Authored-By: <model> (Codex) <noreply@openai.com>` | `GPT-6.2-Sol` |
+| Antigravity | `Co-Authored-By: <model> (Antigravity) <noreply@google.com>` | `Gemini 4 Neon` |
+| OpenCode | `Co-Authored-By: <model> (OpenCode) <noreply@opencode.ai>` | `Qwen3.8-Flash-Next` |
+
+## Release notes
+
+Write Japanese first, then `---`, then English, and present the same content and conditions in a courteous tone using short paragraphs and lists.
+Describe what changes for people who use the library, in terms they can understand, instead of explaining it in implementation terms.
+
+### Sections
+
+Follow the table from top to bottom and omit sections marked “when applicable” if there is nothing to include.
+
+| Section | Include | Source |
+| --- | --- | --- |
+| One opening sentence | The version and the biggest change | — |
+| Before updating (when applicable) | How callers must adapt to a public API change, how to migrate saved records, or a higher minimum Rust version | Compatibility changes |
+| Security (when applicable) | Fixed vulnerabilities and their impact, including dependency updates that address a CVE | `fix`, `build` |
+| New features (when applicable) | What users can now do | `feat` |
+| Improvements (when applicable) | Changes in speed, memory use, or typesetting results | `perf`, behavior-changing `feat` |
+| Bug fixes (when applicable) | See “Writing about bug fixes” | `fix` |
+| Known issues (when applicable) | Remaining bugs and workarounds | — |
+| Link to all changes | See “Checking the notes against commits and adding links” | — |
+
+### Writing about bug fixes
+
+- Use the user's terms to describe the conditions and symptoms, and record the internal cause in the commit message.
+- Say when a bug occurred only with a specific format or a particular way a book is built.
+- Always list data-related bugs, such as lost saved records or records that point to the wrong place, first, and include anything callers need to do, such as checking their data or reconfiguring settings.
+- Omit bugs introduced and fixed within the same release, and user-invisible changes such as `fix(ci)` and `test`.
+- Write one item per symptom, grouping commits that fixed the same symptom and separating different symptoms fixed by a single commit.
+- Link to the issue if there is one.
+
+### Dependency updates
+
+- Cover only the dependency updates that reach the users of the library, such as dependencies that appear in the public API's types and updates that raise the minimum Rust version, and omit tools used only in workflows, such as GitHub Actions.
+- Describe updates that include security fixes, such as CVEs, under “Security.”
+- When an update changes typesetting results or the formats the library opens, describe the change under “Improvements” or “Bug fixes.”
+- Omit other dependency updates.
+
+### Checking the notes against commits and adding links
+
+- Before writing the notes, list every commit since the previous tag in a table using `git log vPrev..HEAD`.
+- For each commit, record where it appears in the notes or why you omitted it, such as CI-only changes, a bug introduced and fixed in the same release, or a change users cannot see, and keep the table with the draft notes outside the repository.
+- Pin each link to a document or file to the appropriate tag (for example, `blob/vX.Y.Z/…`).
+- End both language versions with a link comparing the last and current versions, using equivalent forms such as `**[0.1.0 からの全変更](…/compare/v0.1.0...v0.1.1)**` and `**[All changes since 0.1.0](…/compare/v0.1.0...v0.1.1)**`.
+- Follow “English documentation” below when writing the English notes.
+
+## English documentation
+
+Apply these steps to the English release notes and English documentation, including `README.en.md`, `docs/en/`, and English paragraphs in `CONTRIBUTING.md`.
+
+1. Write the English version once the Japanese is settled, matching its sections, items, and conditions without adding material.
+2. When the Japanese changes, update the English in the same commit and PR.
+3. Have a reader with no prior context (such as Sonnet or Qwen) compare the conditions, numbers, versions, links, and steps across languages, then correct any discrepancies. Keep the comparison results outside the repository.
+
+## Dependabot PRs
+
+- Every Monday at 09:00 JST, Dependabot opens one PR per kind of dependency listed in `.github/dependabot.yml` (Cargo and GitHub Actions) that groups the minor and patch updates, and proposes only versions that have been published for 7 days.
+- Once `CI success` passes, the auto-merge enabled by `dependabot-auto-merge.yml` brings the PR into `main` as a merge commit.
+- The merge commit's subject is the PR title (the English `build(deps): …` that Dependabot writes) and its body is empty.
+- Dependabot's commits and the auto-merge commits are exceptions to the Japanese subject rule and the tsuzuri rule in “Commit messages.”
+- Write the commits that a person adds to a Dependabot branch under the same rules as any other commit.
+- A PR whose CI fails is not merged automatically, and a person investigates the cause.
+- Updates that need review, such as major updates, arrive as one PR per kind of dependency, in a group whose name ends with `-review`, and are not merged automatically.
+- Read the changelogs and breaking changes, use the `available` list from `cargo update --dry-run` too, apply the updates one at a time on a work branch, and close the PR when you are done.
+- Opening a PR per update would run the whole CI each time, so the updates are grouped per kind of dependency.
+- If an update includes a security fix, increment Z and release it without waiting.
+- An auto-merge commit is created with the workflow's token, so CI does not run automatically on `main` after the merge (a GitHub limitation); the PR's CI has already checked it, and the CI that runs on the push of the release merge commit covers everything again.
+- Also list Dependabot's commits and the merge commits in the reconciliation table for the release notes, and follow “Dependency updates” under “Release notes” to decide whether to write about them.
+
+## Where the rules live
+
+- Keep the main guide in `docs/RELEASING.md` and the English version in `docs/en/RELEASING.md`.
+- In `AGENTS.md`, direct agents to read the guide before working on a release, commit messages, or release notes.
+- Keep a summary and links to the guide in the “Releases” section of `CONTRIBUTING.md`.
+- The sections on commit messages, the co-author table, Dependabot PRs, and English documentation follow the same approach as `docs/RELEASING.md` of Hayate Reader and Hayate Library, so when you change one of them, review the other.
+- Draft the release notes outside the repository and post them from there.
