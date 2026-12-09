@@ -112,12 +112,12 @@ This is a Cargo workspace with three crates and some tools that make samples.
 | `crates/kumihan`（`hayate-kumihan`） / `crates/kumihan` (`hayate-kumihan`) | ライブラリ。本を開き、縦書き・横書きに組んで、表示リストにする / The library: opens books, typesets them vertically or horizontally, and produces display lists |
 | `crates/render-tiny-skia`（`hayate-kumihan-render-tiny-skia`） / `crates/render-tiny-skia` (`hayate-kumihan-render-tiny-skia`) | 表示リストを tiny-skia で描く参照の描画器 / A reference renderer that draws display lists with tiny-skia |
 | `crates/cli`（`hayate-kumihan-cli`） / `crates/cli` (`hayate-kumihan-cli`) | 組版の結果を PNG にする確認用の CLI。ライブラリには含まれない / A checking CLI that draws the typeset result to a PNG; not part of the library |
-| `tools/` | テストと確認に使う見本をつくるツール（`make_sample_*`）と、CI の検査のツールを入れるスクリプト（`install-ci-tools.sh`） / Generators for the samples used in tests and checks (`make_sample_*`), and the script that installs the CI check tools (`install-ci-tools.sh`) |
+| `tools/` | テストと確認に使う見本をつくるツール（`make_sample_*`）、JIS X 0213 の表を作るツール（`gen_jisx0213.py`）と、CI の検査のツールを入れるスクリプト（`install-ci-tools.sh`） / Generators for the samples used in tests and checks (`make_sample_*`), the generator of the JIS X 0213 table (`gen_jisx0213.py`), and the script that installs the CI check tools (`install-ci-tools.sh`) |
 | `crates/kumihan/docs/` | セキュリティ対策（`security.md`）と EPUB の対応表（`epub-coverage.md`） / The security measures (`security.md`) and the EPUB coverage table (`epub-coverage.md`) |
 
-ライブラリの中は、本を開くモジュール（`epub.rs`・`aozora.rs`・`formats.rs`・`mobi.rs`・`kfx.rs`・`pdf.rs`・`documents.rs`・`djvu.rs`・`calibre.rs`）、CSS の解釈（`css.rs`）、組版（`layout.rs`）、表示リストの型（`display.rs`）、読書の計算（`search.rs`・`cfi.rs`・`annotations.rs`・`compat.rs`・`shared.rs`・`reading.rs`・`catalog.rs`・`notes.rs`・`assist.rs`）、書き出し（`export.rs`）に分かれます。
+ライブラリの中は、本を開くモジュール（`epub.rs`・`aozora/`・`formats.rs`・`mobi.rs`・`kfx.rs`・`pdf.rs`・`documents.rs`・`djvu.rs`・`calibre.rs`）、CSS の解釈（`css.rs`）、組版（`layout.rs`）、表示リストの型（`display.rs`）、読書の計算（`search.rs`・`cfi.rs`・`annotations.rs`・`compat.rs`・`shared.rs`・`reading.rs`・`catalog.rs`・`notes.rs`・`assist.rs`）、書き出し（`export.rs`）に分かれます。
 
-Inside the library, the modules open books (`epub.rs`, `aozora.rs`, `formats.rs`, `mobi.rs`, `kfx.rs`, `pdf.rs`, `documents.rs`, `djvu.rs`, `calibre.rs`), interpret CSS (`css.rs`), typeset (`layout.rs`), define the display-list types (`display.rs`), provide the calculations a reading app relies on (`search.rs`, `cfi.rs`, `annotations.rs`, `compat.rs`, `shared.rs`, `reading.rs`, `catalog.rs`, `notes.rs`, `assist.rs`), and export (`export.rs`).
+Inside the library, the modules open books (`epub.rs`, `aozora/`, `formats.rs`, `mobi.rs`, `kfx.rs`, `pdf.rs`, `documents.rs`, `djvu.rs`, `calibre.rs`), interpret CSS (`css.rs`), typeset (`layout.rs`), define the display-list types (`display.rs`), provide the calculations a reading app relies on (`search.rs`, `cfi.rs`, `annotations.rs`, `compat.rs`, `shared.rs`, `reading.rs`, `catalog.rs`, `notes.rs`, `assist.rs`), and export (`export.rs`).
 
 本のファイルは信頼できない入力です。上限と対策は `crates/kumihan/docs/security.md` に一覧があり、変更するときは [AGENTS.md](AGENTS.md) の「必ず守ること」に従ってください。
 

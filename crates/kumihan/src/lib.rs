@@ -39,6 +39,8 @@ pub mod pdf;
 pub mod reading;
 pub mod search;
 pub mod shared;
+#[cfg(test)]
+mod test_vectors;
 
 pub use annotations::{AnnotationError, AnnotationSet, Bookmark, Marker};
 pub use aozora::{decode_text_bytes, open_aozora, parse_aozora_text};

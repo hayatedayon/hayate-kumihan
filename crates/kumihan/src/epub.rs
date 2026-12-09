@@ -232,9 +232,9 @@ pub struct Book {
     /// Index into `renditions` of the rendition that was opened.
     pub selected_rendition: usize,
     /// Aozora annotations the converter did not recognise
-    /// (deduplicated, capped), so hosts can log or surface
-    /// them instead of losing them silently. Empty for EPUB
-    /// and CBZ books.
+    /// (deduplicated, capped). The Aozora converter drops
+    /// unknown annotations without recording them, so this is
+    /// always empty for now.
     pub unknown_annotations: Vec<String>,
     /// Manifest `properties` values declared anywhere in the
     /// package (`nav`, `cover-image`, `scripted`, `mathml`,
@@ -2817,6 +2817,16 @@ fn load_toc<R: Read + Seek>(
         resolve_entries(landmarks_raw, &nav_base, chapters),
         resolve_entries(page_list_raw, &nav_base, chapters),
     )
+}
+
+/// Table-of-contents entries for a converter that builds its own
+/// chapters (Aozora text): raw (label, `href#fragment`, depth, type)
+/// tuples resolved against `chapters` with fragment char offsets.
+pub(crate) fn resolve_toc_entries(
+    raw: Vec<(String, String, usize, Option<String>)>,
+    chapters: &[Chapter],
+) -> Vec<TocEntry> {
+    resolve_entries(raw, "", chapters)
 }
 
 /// Resolve raw (label, href, level) entries against chapters,
