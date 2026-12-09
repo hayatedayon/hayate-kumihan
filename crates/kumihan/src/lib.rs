@@ -16,6 +16,7 @@
 //! ```
 
 pub mod annotations;
+pub mod aozora;
 pub mod assist;
 pub mod cache;
 pub mod catalog;
@@ -32,6 +33,7 @@ pub mod search;
 pub mod shared;
 
 pub use annotations::{AnnotationError, AnnotationSet, Bookmark, Marker};
+pub use aozora::{decode_text_bytes, open_aozora, parse_aozora_text};
 pub use assist::{
     accessibility_tree, dictionary_lookup, hit_context, merge_annotation_sets, merge_positions,
     prerender_plan, search_highlights, A11yNode, A11yRole, DictionaryLookup, ReadingPositionSync,
@@ -3489,7 +3491,15 @@ mod fuzz_tests {
         // panicking, hanging, or producing an unbounded book
         // may not. Layout uses a small page so a book that
         // does open is also typeset.
-        let seeds: Vec<(&str, Vec<u8>)> = vec![("cbz", b"PK\x03\x04garbage".to_vec())];
+        let seeds: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "txt",
+                "題名\n著者\n\n本文《よみ》です。［＃改ページ］\n次の章。"
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            ("cbz", b"PK\x03\x04garbage".to_vec()),
+        ];
         let settings = LayoutSettings {
             page_width: 400.0,
             page_height: 600.0,
@@ -3777,21 +3787,8 @@ mod coverage_tests {
     fn panics_at_entry_points_become_errors() {
         let dir = std::env::temp_dir().join(format!("hayate-panic-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("book.cbz");
-        {
-            use std::io::Write;
-            let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-            png.extend(13u32.to_be_bytes());
-            png.extend(b"IHDR");
-            png.extend(10u32.to_be_bytes());
-            png.extend(20u32.to_be_bytes());
-            png.extend([8, 2, 0, 0, 0, 0, 0, 0, 0]);
-            let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
-            zip.start_file("001.png", zip::write::SimpleFileOptions::default())
-                .unwrap();
-            zip.write_all(&png).unwrap();
-            zip.finish().unwrap();
-        }
+        let path = dir.join("book.txt");
+        std::fs::write(&path, "本文です。").unwrap();
 
         let mut engine = Engine::new();
         epub::fault::arm("open");
@@ -3804,8 +3801,7 @@ mod coverage_tests {
         let shown = format!("{}", epub::Error::Panicked("boom".into()));
         assert!(shown.contains("boom"));
 
-        engine.open_book(&path).expect("opens once disarmed");
-        let book = book_with("<p>本文です。</p>", "");
+        let book = engine.open_book(&path).expect("opens once disarmed");
         epub::fault::arm("layout");
         let pages = engine.layout(&book, &LayoutSettings::default());
         epub::fault::disarm();

@@ -1528,8 +1528,14 @@ pub fn open_with_options(path: &Path, options: &OpenOptions) -> Result<Book> {
 fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Book> {
     #[cfg(test)]
     fault::check("open");
-    // Comic zips are dispatched by extension; everything else is
-    // opened as an EPUB, so a broken .epub errors as a zip.
+    // Aozora-format plain text is dispatched by extension; a
+    // broken .epub still errors as a zip, never as text.
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("txt") || e.eq_ignore_ascii_case("text"))
+    {
+        return crate::aozora::open_aozora(path);
+    }
     if path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("cbz"))
