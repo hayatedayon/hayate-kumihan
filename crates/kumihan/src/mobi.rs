@@ -1,0 +1,1608 @@
+//! MOBI / AZW3 (KF8) reading, DRM-free books only.
+//!
+//! Implemented from the format structure (PalmDB container,
+//! PalmDOC/MOBI headers, EXTH metadata, PalmDOC LZ77 and
+//! HUFF/CDIC compression, INDX indexes) without an external
+//! MOBI crate: the available crates either lack KF8
+//! skeleton/fragment reconstruction or pull in a large
+//! dependency tree, and this core keeps its own security caps
+//! and panic-free parsing on untrusted input.
+//!
+//! Everything converts into the same [`Book`] shape (chapters
+//! of XHTML), so layout/search/CFI/annotations work unchanged.
+//! DRM-encrypted books are rejected with a clear error; no
+//! decryption is attempted.
+
+use crate::epub::{
+    Book, Chapter, Cover, Error, Metadata, PageProgressionDirection, Result, TocEntry,
+};
+use crate::formats::escape_html;
+use std::collections::HashMap;
+use std::path::Path;
+
+const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_RECORDS: usize = 100_000;
+const MAX_TEXT_BYTES: usize = 256 * 1024 * 1024;
+const MAX_CHAPTERS: usize = 5_000;
+const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_TOTAL_IMAGE_BYTES: usize = 768 * 1024 * 1024;
+const MAX_CSS_BYTES: usize = 16 * 1024 * 1024;
+const MAX_INDX_ENTRIES: usize = 100_000;
+const MAX_FONT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_TOTAL_FONT_BYTES: usize = 256 * 1024 * 1024;
+const NULL_INDEX: u32 = 0xFFFF_FFFF;
+
+fn be_u16(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(b.get(at..at + 2)?.try_into().ok()?))
+}
+fn be_u32(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?))
+}
+
+/// PalmDB record table: record byte ranges in file order.
+struct PalmDb<'a> {
+    bytes: &'a [u8],
+    records: Vec<(usize, usize)>,
+}
+
+impl<'a> PalmDb<'a> {
+    fn parse(bytes: &'a [u8]) -> Result<Self> {
+        if bytes.len() < 78 || &bytes[60..68] != b"BOOKMOBI" {
+            return Err(Error::Missing("BOOKMOBI PalmDB header"));
+        }
+        let count = be_u16(bytes, 76).unwrap_or(0) as usize;
+        if count == 0 || count > MAX_RECORDS {
+            return Err(Error::LimitExceeded("mobi record count"));
+        }
+        let table_end = 78usize
+            .checked_add(count * 8)
+            .ok_or(Error::LimitExceeded("mobi record table"))?;
+        if table_end > bytes.len() {
+            return Err(Error::Missing("mobi record table"));
+        }
+        let mut offsets = Vec::with_capacity(count);
+        for i in 0..count {
+            offsets.push(be_u32(bytes, 78 + i * 8).unwrap_or(0) as usize);
+        }
+        let mut records = Vec::with_capacity(count);
+        for (i, &start) in offsets.iter().enumerate() {
+            let end = offsets.get(i + 1).copied().unwrap_or(bytes.len());
+            if start > bytes.len() || end < start || end > bytes.len() {
+                return Err(Error::Missing("mobi record range"));
+            }
+            records.push((start, end));
+        }
+        Ok(Self { bytes, records })
+    }
+
+    fn record(&self, index: usize) -> Option<&'a [u8]> {
+        let &(start, end) = self.records.get(index)?;
+        self.bytes.get(start..end)
+    }
+}
+
+/// PalmDOC + MOBI + EXTH headers from a record-0-like record
+/// (the file's first record, or the KF8 section header record
+/// in a dual MOBI6+KF8 file). Field offsets are relative to
+/// the MOBI header start (byte 16 of the record).
+#[derive(Default)]
+struct Header {
+    compression: u16,
+    text_length: usize,
+    record_count: usize,
+    encryption: u16,
+    encoding: u32,
+    version: u32,
+    first_image: Option<usize>,
+    huff_offset: Option<usize>,
+    huff_count: usize,
+    extra_flags: u32,
+    ncx_index: Option<usize>,
+    fragment_index: Option<usize>,
+    skeleton_index: Option<usize>,
+    fdst_index: Option<usize>,
+    full_name: String,
+    exth: Vec<(u32, Vec<u8>)>,
+}
+
+impl Header {
+    fn parse(record: &[u8]) -> Result<Self> {
+        if record.len() < 16 + 232 || &record[16..20] != b"MOBI" {
+            return Err(Error::Missing("MOBI header"));
+        }
+        let m = &record[16..];
+        let header_len = be_u32(m, 4).unwrap_or(0) as usize;
+        if !(232..=4096).contains(&header_len) || 16 + header_len > record.len() {
+            return Err(Error::Missing("MOBI header length"));
+        }
+        let opt_index = |at: usize| match be_u32(m, at) {
+            Some(v) if v != NULL_INDEX && v != 0 => Some(v as usize),
+            _ => None,
+        };
+        let mut header = Header {
+            compression: be_u16(record, 0).unwrap_or(0),
+            text_length: be_u32(record, 4).unwrap_or(0) as usize,
+            record_count: be_u16(record, 8).unwrap_or(0) as usize,
+            encryption: be_u16(record, 12).unwrap_or(0),
+            encoding: be_u32(m, 12).unwrap_or(65001),
+            version: be_u32(m, 20).unwrap_or(0),
+            first_image: opt_index(92),
+            huff_offset: opt_index(96),
+            huff_count: be_u32(m, 100).unwrap_or(0) as usize,
+            extra_flags: be_u32(m, 224).unwrap_or(0),
+            ncx_index: opt_index(228),
+            fragment_index: if header_len >= 236 {
+                opt_index(232)
+            } else {
+                None
+            },
+            skeleton_index: if header_len >= 240 {
+                opt_index(236)
+            } else {
+                None
+            },
+            // FDST record number lives at 176 in KF8 headers
+            // (the same slot is first/last content record in
+            // MOBI6, so only read it for version >= 8).
+            fdst_index: None,
+            full_name: String::new(),
+            exth: Vec::new(),
+        };
+        if header.version >= 8 {
+            header.fdst_index = opt_index(176);
+        }
+        let name_offset = be_u32(m, 68).unwrap_or(0) as usize;
+        let name_length = be_u32(m, 72).unwrap_or(0) as usize;
+        if name_length > 0 && name_length <= 4096 {
+            if let Some(raw) = record.get(name_offset..name_offset + name_length) {
+                header.full_name = decode_text(raw, header.encoding);
+            }
+        }
+        // EXTH follows the MOBI header when flag bit 0x40 is set.
+        let exth_flags = be_u32(m, 112).unwrap_or(0);
+        if exth_flags & 0x40 != 0 {
+            let at = 16 + header_len;
+            if record.get(at..at + 4) == Some(b"EXTH".as_slice()) {
+                let total = be_u32(record, at + 4).unwrap_or(0) as usize;
+                let count = be_u32(record, at + 8).unwrap_or(0) as usize;
+                if total >= 12 && count <= 10_000 {
+                    let mut pos = at + 12;
+                    let end = (at + total).min(record.len());
+                    for _ in 0..count {
+                        let (Some(kind), Some(len)) =
+                            (be_u32(record, pos), be_u32(record, pos + 4))
+                        else {
+                            break;
+                        };
+                        let len = len as usize;
+                        if len < 8 || pos + len > end {
+                            break;
+                        }
+                        header
+                            .exth
+                            .push((kind, record[pos + 8..pos + len].to_vec()));
+                        // The length field covers the 4-byte
+                        // alignment padding.
+                        pos += len;
+                    }
+                }
+            }
+        }
+        Ok(header)
+    }
+
+    fn exth_first(&self, kind: u32) -> Option<&[u8]> {
+        self.exth
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .map(|(_, v)| v.as_slice())
+    }
+    fn exth_all(&self, kind: u32) -> Vec<&[u8]> {
+        self.exth
+            .iter()
+            .filter(|(k, _)| *k == kind)
+            .map(|(_, v)| v.as_slice())
+            .collect()
+    }
+    fn exth_u32(&self, kind: u32) -> Option<u32> {
+        be_u32(self.exth_first(kind)?, 0)
+    }
+    fn exth_text(&self, kind: u32) -> Option<String> {
+        let raw = self.exth_first(kind)?;
+        let text = decode_text(raw, self.encoding);
+        let text = text.trim_end_matches('\0').trim().to_string();
+        (!text.is_empty()).then_some(text)
+    }
+}
+
+fn decode_text(raw: &[u8], encoding: u32) -> String {
+    if encoding == 1252 {
+        encoding_rs::WINDOWS_1252.decode(raw).0.into_owned()
+    } else {
+        String::from_utf8_lossy(raw).into_owned()
+    }
+}
+
+/// Strip per-record trailing data (multibyte tail + TBS
+/// entries) described by the MOBI extra-data flags.
+fn strip_trailing(mut data: &[u8], flags: u32) -> &[u8] {
+    let mut test = flags >> 1;
+    while test != 0 {
+        if test & 1 != 0 {
+            // Trailing entry size is a forward VWI stored at
+            // the very end; its first byte has the high bit set.
+            let window = &data[data.len().saturating_sub(4)..];
+            let mut size = 0usize;
+            let mut found = false;
+            for &b in window {
+                if found || b & 0x80 != 0 {
+                    found = true;
+                    size = (size << 7) | (b & 0x7F) as usize;
+                }
+            }
+            if !found || size > data.len() {
+                return data;
+            }
+            data = &data[..data.len() - size];
+        }
+        test >>= 1;
+    }
+    if flags & 1 != 0 && !data.is_empty() {
+        let extra = (data[data.len() - 1] & 0x03) as usize + 1;
+        if extra <= data.len() {
+            data = &data[..data.len() - extra];
+        }
+    }
+    data
+}
+
+/// PalmDOC LZ77 decompression with an output cap.
+pub(crate) fn palmdoc_decompress(data: &[u8], cap: usize) -> Result<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        let c = data[i];
+        i += 1;
+        match c {
+            0 => out.push(0),
+            1..=8 => {
+                let n = c as usize;
+                let Some(literal) = data.get(i..i + n) else {
+                    return Err(Error::Missing("palmdoc literal run"));
+                };
+                out.extend_from_slice(literal);
+                i += n;
+            }
+            9..=0x7F => out.push(c),
+            0x80..=0xBF => {
+                let Some(&next) = data.get(i) else {
+                    return Err(Error::Missing("palmdoc back-reference"));
+                };
+                i += 1;
+                let v = ((c as usize) << 8) | next as usize;
+                let distance = (v >> 3) & 0x7FF;
+                let length = (v & 7) + 3;
+                if distance == 0 || distance > out.len() {
+                    return Err(Error::Missing("palmdoc back-reference distance"));
+                }
+                for _ in 0..length {
+                    let at = out.len() - distance;
+                    let b = out[at];
+                    out.push(b);
+                }
+            }
+            _ => {
+                out.push(b' ');
+                out.push(c ^ 0x80);
+            }
+        }
+        if out.len() > cap {
+            return Err(Error::LimitExceeded("mobi text size"));
+        }
+    }
+    Ok(out)
+}
+
+/// HUFF/CDIC decompressor. The HUFF record holds the code
+/// dictionary; CDIC records hold dictionary phrases, some of
+/// which are themselves compressed (expanded lazily, with a
+/// recursion depth cap).
+struct Huff {
+    /// Per leading byte: (code length, terminal, max code).
+    dict1: [(u32, bool, u32); 256],
+    min_codes: [u32; 32],
+    max_codes: [u32; 32],
+    phrases: Vec<(bool, Vec<u8>)>,
+}
+
+impl Huff {
+    fn parse(records: &[&[u8]]) -> Result<Self> {
+        let huff = records.first().ok_or(Error::Missing("HUFF record"))?;
+        if huff.len() < 16 || &huff[0..4] != b"HUFF" {
+            return Err(Error::Missing("HUFF record"));
+        }
+        let dict1_at = be_u32(huff, 8).unwrap_or(0) as usize;
+        let minmax_at = be_u32(huff, 12).unwrap_or(0) as usize;
+        let mut dict1 = [(0u32, false, 0u32); 256];
+        for (i, entry) in dict1.iter_mut().enumerate() {
+            let v = be_u32(huff, dict1_at + i * 4).ok_or(Error::Missing("HUFF dictionary"))?;
+            let code_len = v & 0x1F;
+            if code_len == 0 || code_len > 31 {
+                return Err(Error::Missing("HUFF code length"));
+            }
+            let term = v & 0x80 != 0;
+            let max_code = (((v >> 8) as u64 + 1) << (32 - code_len)) - 1;
+            *entry = (code_len, term, max_code.min(0xFFFF_FFFF) as u32);
+        }
+        let mut min_codes = [0u32; 32];
+        let mut max_codes = [0u32; 32];
+        for i in 0..32 {
+            let len = (i + 1) as u32;
+            let min_v = be_u32(huff, minmax_at + i * 8).ok_or(Error::Missing("HUFF min/max"))?;
+            let max_v =
+                be_u32(huff, minmax_at + i * 8 + 4).ok_or(Error::Missing("HUFF min/max"))?;
+            min_codes[i] = if len >= 32 {
+                min_v
+            } else {
+                min_v << (32 - len)
+            };
+            max_codes[i] = if len >= 32 {
+                0xFFFF_FFFF
+            } else {
+                ((((max_v as u64) + 1) << (32 - len)) - 1).min(0xFFFF_FFFF) as u32
+            };
+        }
+        let mut phrases: Vec<(bool, Vec<u8>)> = Vec::new();
+        for cdic in &records[1..] {
+            if cdic.len() < 16 || &cdic[0..4] != b"CDIC" {
+                return Err(Error::Missing("CDIC record"));
+            }
+            let num_phrases = be_u32(cdic, 8).unwrap_or(0) as usize;
+            let max_bits = be_u32(cdic, 12).unwrap_or(0);
+            if max_bits > 24 {
+                return Err(Error::LimitExceeded("CDIC phrase count"));
+            }
+            let available = (1usize << max_bits).min(num_phrases.saturating_sub(phrases.len()));
+            if phrases.len() + available > 1_000_000 {
+                return Err(Error::LimitExceeded("CDIC phrase count"));
+            }
+            for j in 0..available {
+                let offset =
+                    be_u16(cdic, 16 + j * 2).ok_or(Error::Missing("CDIC offset table"))? as usize;
+                let head = be_u16(cdic, offset).ok_or(Error::Missing("CDIC phrase"))?;
+                let compressed = head & 0x8000 == 0;
+                let len = (head & 0x7FFF) as usize;
+                let slice = cdic
+                    .get(offset + 2..offset + 2 + len)
+                    .ok_or(Error::Missing("CDIC phrase"))?;
+                phrases.push((compressed, slice.to_vec()));
+            }
+        }
+        Ok(Self {
+            dict1,
+            min_codes,
+            max_codes,
+            phrases,
+        })
+    }
+
+    fn decompress(&mut self, data: &[u8], cap: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.decompress_into(data, &mut out, cap, 0)?;
+        Ok(out)
+    }
+
+    fn decompress_into(
+        &mut self,
+        data: &[u8],
+        out: &mut Vec<u8>,
+        cap: usize,
+        depth: usize,
+    ) -> Result<()> {
+        if depth > 32 {
+            return Err(Error::LimitExceeded("HUFF phrase recursion"));
+        }
+        let total_bits = data.len() * 8;
+        let mut bit = 0usize;
+        while bit < total_bits {
+            // 32-bit window starting at `bit`, zero padded.
+            let byte = bit / 8;
+            let shift = bit % 8;
+            let mut window = [0u8; 5];
+            for (k, slot) in window.iter_mut().enumerate() {
+                *slot = data.get(byte + k).copied().unwrap_or(0);
+            }
+            let code = if shift == 0 {
+                u32::from_be_bytes(window[0..4].try_into().unwrap())
+            } else {
+                let wide = u64::from_be_bytes([
+                    window[0], window[1], window[2], window[3], window[4], 0, 0, 0,
+                ]);
+                (wide >> (40 - 32 - shift)) as u32
+            };
+            let (mut code_len, term, mut max_code) = self.dict1[(code >> 24) as usize];
+            if !term {
+                while code_len < 32 && code < self.min_codes[(code_len - 1) as usize] {
+                    code_len += 1;
+                }
+                if code_len > 31 {
+                    return Err(Error::Missing("HUFF code"));
+                }
+                max_code = self.max_codes[(code_len - 1) as usize];
+            }
+            if code > max_code {
+                return Err(Error::Missing("HUFF code"));
+            }
+            let index = ((max_code - code) >> (32 - code_len)) as usize;
+            let (compressed, phrase) = self
+                .phrases
+                .get(index)
+                .cloned()
+                .ok_or(Error::Missing("HUFF phrase index"))?;
+            if compressed {
+                let mut expanded = Vec::new();
+                self.decompress_into(&phrase, &mut expanded, cap, depth + 1)?;
+                if expanded.len() > cap {
+                    return Err(Error::LimitExceeded("mobi text size"));
+                }
+                self.phrases[index] = (false, expanded.clone());
+                out.extend_from_slice(&expanded);
+            } else {
+                out.extend_from_slice(&phrase);
+            }
+            if out.len() > cap {
+                return Err(Error::LimitExceeded("mobi text size"));
+            }
+            bit += code_len as usize;
+        }
+        Ok(())
+    }
+}
+
+/// Decompress the text flow of one section (records
+/// `base+1 ..= base+record_count`).
+fn section_text(db: &PalmDb, base: usize, header: &Header) -> Result<Vec<u8>> {
+    if header.text_length > MAX_TEXT_BYTES {
+        return Err(Error::LimitExceeded("mobi text size"));
+    }
+    if header.record_count > MAX_RECORDS {
+        return Err(Error::LimitExceeded("mobi text record count"));
+    }
+    let mut huff = if header.compression == 17480 {
+        let start = base + header.huff_offset.ok_or(Error::Missing("HUFF record"))?;
+        if header.huff_count == 0 || header.huff_count > 10_000 {
+            return Err(Error::LimitExceeded("HUFF record count"));
+        }
+        let mut records = Vec::with_capacity(header.huff_count);
+        for i in 0..header.huff_count {
+            records.push(db.record(start + i).ok_or(Error::Missing("HUFF record"))?);
+        }
+        Some(Huff::parse(&records)?)
+    } else {
+        None
+    };
+    let cap = header.text_length.max(4096);
+    let mut out: Vec<u8> = Vec::with_capacity(header.text_length.min(MAX_TEXT_BYTES));
+    for i in 1..=header.record_count {
+        let raw = db
+            .record(base + i)
+            .ok_or(Error::Missing("mobi text record"))?;
+        let data = strip_trailing(raw, header.extra_flags);
+        let remaining = cap.saturating_sub(out.len());
+        let chunk = match header.compression {
+            1 => data.to_vec(),
+            2 => palmdoc_decompress(data, remaining)?,
+            17480 => huff
+                .as_mut()
+                .expect("huff parsed above")
+                .decompress(data, remaining)?,
+            _ => return Err(Error::Unsupported("unknown MOBI compression")),
+        };
+        out.extend_from_slice(&chunk);
+        if out.len() > MAX_TEXT_BYTES {
+            return Err(Error::LimitExceeded("mobi text size"));
+        }
+    }
+    if header.text_length > 0 && out.len() > header.text_length {
+        out.truncate(header.text_length);
+    }
+    Ok(out)
+}
+
+/// One INDX entry: label bytes plus tag values by tag number.
+struct IndxEntry {
+    label: Vec<u8>,
+    tags: HashMap<u8, Vec<u32>>,
+}
+
+impl IndxEntry {
+    fn tag(&self, number: u8) -> Option<&[u32]> {
+        self.tags.get(&number).map(|v| v.as_slice())
+    }
+}
+
+/// Read an inverted VWI (high bit set on the last byte).
+fn read_vwi_inv(data: &[u8], pos: &mut usize) -> Option<u32> {
+    let mut value: u64 = 0;
+    for _ in 0..5 {
+        let b = *data.get(*pos)?;
+        *pos += 1;
+        value = (value << 7) | (b & 0x7F) as u64;
+        if b & 0x80 != 0 {
+            return u32::try_from(value).ok();
+        }
+    }
+    None
+}
+
+fn mask_shift(mask: u8) -> u32 {
+    match mask {
+        1 => 0,
+        2 => 1,
+        3 => 0,
+        4 => 2,
+        8 => 3,
+        12 => 2,
+        16 => 4,
+        32 => 5,
+        48 => 4,
+        64 => 6,
+        128 => 7,
+        192 => 6,
+        _ => 0,
+    }
+}
+
+/// Parse an INDX index (primary record + data records).
+/// Returns entries and the CNCX records that follow the index
+/// (label strings), when the header declares any.
+fn parse_indx(db: &PalmDb, primary: usize) -> Result<(Vec<IndxEntry>, Vec<Vec<u8>>)> {
+    let head = db.record(primary).ok_or(Error::Missing("INDX record"))?;
+    if head.len() < 192 || &head[0..4] != b"INDX" {
+        return Err(Error::Missing("INDX record"));
+    }
+    let data_records = be_u32(head, 24).unwrap_or(0) as usize;
+    let total_entries = be_u32(head, 36).unwrap_or(0) as usize;
+    let cncx_count = be_u32(head, 52).unwrap_or(0) as usize;
+    let tagx_at = be_u32(head, 180).unwrap_or(192) as usize;
+    if data_records > 10_000 || total_entries > MAX_INDX_ENTRIES || cncx_count > 1_000 {
+        return Err(Error::LimitExceeded("INDX size"));
+    }
+    // TAGX section in the primary record.
+    if head.get(tagx_at..tagx_at + 4) != Some(b"TAGX".as_slice()) {
+        return Err(Error::Missing("INDX TAGX section"));
+    }
+    let tagx_len = be_u32(head, tagx_at + 4).unwrap_or(0) as usize;
+    let control_bytes = be_u32(head, tagx_at + 8).unwrap_or(1) as usize;
+    if control_bytes == 0 || control_bytes > 4 || tagx_len < 12 || tagx_at + tagx_len > head.len() {
+        return Err(Error::Missing("INDX TAGX section"));
+    }
+    // (tag number, values per entry, mask) grouped by control byte.
+    let mut groups: Vec<Vec<(u8, u8, u8)>> = vec![Vec::new()];
+    let mut pos = tagx_at + 12;
+    while pos + 4 <= tagx_at + tagx_len {
+        let (number, vpe, mask, end) = (head[pos], head[pos + 1], head[pos + 2], head[pos + 3]);
+        pos += 4;
+        if end == 1 {
+            if groups.len() < control_bytes {
+                groups.push(Vec::new());
+            } else {
+                break;
+            }
+        } else if vpe > 0 {
+            groups
+                .last_mut()
+                .expect("group exists")
+                .push((number, vpe, mask));
+        }
+    }
+    let mut entries = Vec::with_capacity(total_entries.min(MAX_INDX_ENTRIES));
+    for r in 0..data_records {
+        let record = db
+            .record(primary + 1 + r)
+            .ok_or(Error::Missing("INDX data record"))?;
+        if record.len() < 192 || &record[0..4] != b"INDX" {
+            return Err(Error::Missing("INDX data record"));
+        }
+        let idxt_at = be_u32(record, 20).unwrap_or(0) as usize;
+        let count = be_u32(record, 24).unwrap_or(0) as usize;
+        if count > MAX_INDX_ENTRIES || record.get(idxt_at..idxt_at + 4) != Some(b"IDXT".as_slice())
+        {
+            return Err(Error::Missing("INDX IDXT section"));
+        }
+        for i in 0..count {
+            let offset = be_u16(record, idxt_at + 4 + i * 2)
+                .ok_or(Error::Missing("INDX entry offset"))? as usize;
+            let label_len = *record.get(offset).ok_or(Error::Missing("INDX entry"))? as usize;
+            let label = record
+                .get(offset + 1..offset + 1 + label_len)
+                .ok_or(Error::Missing("INDX entry label"))?
+                .to_vec();
+            let mut pos = offset + 1 + label_len;
+            let mut tags: HashMap<u8, Vec<u32>> = HashMap::new();
+            for group in &groups {
+                let control = *record.get(pos).ok_or(Error::Missing("INDX control byte"))?;
+                pos += 1;
+                for &(number, vpe, mask) in group {
+                    let n = ((control & mask) >> mask_shift(mask)) as usize;
+                    // Mask value 3 means "present with this many
+                    // groups" capped by the 2-bit field; a count
+                    // of 3 in a 2-bit mask means the real count
+                    // follows as a VWI (kindlegen convention).
+                    let n = if mask == 3 && n == 3 {
+                        read_vwi_inv(record, &mut pos).ok_or(Error::Missing("INDX tag count"))?
+                            as usize
+                    } else {
+                        n
+                    };
+                    if n > 10_000 {
+                        return Err(Error::LimitExceeded("INDX tag values"));
+                    }
+                    let mut values = Vec::with_capacity(n * vpe as usize);
+                    for _ in 0..n * vpe as usize {
+                        values.push(
+                            read_vwi_inv(record, &mut pos)
+                                .ok_or(Error::Missing("INDX tag value"))?,
+                        );
+                    }
+                    if !values.is_empty() {
+                        tags.insert(number, values);
+                    }
+                }
+            }
+            entries.push(IndxEntry { label, tags });
+            if entries.len() > MAX_INDX_ENTRIES {
+                return Err(Error::LimitExceeded("INDX entries"));
+            }
+        }
+    }
+    let mut cncx = Vec::with_capacity(cncx_count);
+    for i in 0..cncx_count {
+        let record = db
+            .record(primary + 1 + data_records + i)
+            .ok_or(Error::Missing("CNCX record"))?;
+        cncx.push(record.to_vec());
+    }
+    Ok((entries, cncx))
+}
+
+/// Resolve a CNCX string offset (record * 0x10000 + byte).
+fn cncx_string(cncx: &[Vec<u8>], offset: u32) -> Option<String> {
+    let record = cncx.get((offset >> 16) as usize)?;
+    let mut pos = (offset & 0xFFFF) as usize;
+    let len = read_vwi_inv(record, &mut pos)? as usize;
+    if len > 100_000 {
+        return None;
+    }
+    let raw = record.get(pos..pos + len)?;
+    Some(String::from_utf8_lossy(raw).into_owned())
+}
+
+fn sniff_image_ext(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        Some("jpg")
+    } else if bytes.starts_with(b"\x89PNG") {
+        Some("png")
+    } else if bytes.starts_with(b"GIF8") {
+        Some("gif")
+    } else if bytes.starts_with(b"BM") {
+        Some("bmp")
+    } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        Some("avif")
+    } else {
+        None
+    }
+}
+
+/// Decode one KF8 FONT record into raw font bytes.
+///
+/// Layout (big-endian u32 fields after the `FONT` magic):
+/// decoded size, flags (bit 0: zlib-compressed, bit 1:
+/// XOR-obfuscated), data offset, XOR key length, XOR key
+/// offset. The XOR key is stored inside the record itself and
+/// scrambles only the first 1040 payload bytes; this is the
+/// same class of font obfuscation EPUB uses (IDPF/Adobe),
+/// meant to stop casual copying of the font file, not DRM:
+/// there is no key management, device binding, or licence
+/// check, and the book text is unaffected. DRM-encrypted
+/// books are still rejected before this point.
+fn decode_font_record(record: &[u8]) -> Option<Vec<u8>> {
+    if record.len() < 24 || &record[..4] != b"FONT" {
+        return None;
+    }
+    let decoded_size = be_u32(record, 4)? as usize;
+    if decoded_size == 0 || decoded_size > MAX_FONT_BYTES {
+        return None;
+    }
+    let flags = be_u32(record, 8)?;
+    let data_offset = be_u32(record, 12)? as usize;
+    let key_len = be_u32(record, 16)? as usize;
+    let key_offset = be_u32(record, 20)? as usize;
+    let mut data = record.get(data_offset..)?.to_vec();
+    if flags & 0x2 != 0 {
+        if key_len == 0 || key_len > 4096 {
+            return None;
+        }
+        let key = record.get(key_offset..key_offset.checked_add(key_len)?)?;
+        for (n, byte) in data.iter_mut().take(1040).enumerate() {
+            *byte ^= key[n % key_len];
+        }
+    }
+    let font = if flags & 0x1 != 0 {
+        use std::io::Read;
+        let mut out = Vec::with_capacity(decoded_size.min(MAX_FONT_BYTES));
+        flate2::read::ZlibDecoder::new(&data[..])
+            .take((MAX_FONT_BYTES + 1) as u64)
+            .read_to_end(&mut out)
+            .ok()?;
+        out
+    } else {
+        data
+    };
+    if font.len() > MAX_FONT_BYTES || font.len() < 4 {
+        return None;
+    }
+    // Only accept recognisable font containers.
+    let magic_ok = font.starts_with(&[0x00, 0x01, 0x00, 0x00])
+        || font.starts_with(b"OTTO")
+        || font.starts_with(b"true")
+        || font.starts_with(b"ttcf")
+        || font.starts_with(b"wOFF")
+        || font.starts_with(b"wOF2");
+    magic_ok.then_some(font)
+}
+
+fn font_ext(font: &[u8]) -> &'static str {
+    if font.starts_with(b"OTTO") {
+        "otf"
+    } else if font.starts_with(b"wOFF") {
+        "woff"
+    } else if font.starts_with(b"wOF2") {
+        "woff2"
+    } else {
+        "ttf"
+    }
+}
+
+/// Collect resource records (images and embedded fonts)
+/// starting at `first_image`. Records that are neither end
+/// the run, except that a few non-resource records may be
+/// interleaved; stop after 8 consecutive misses once at
+/// least one resource was found. `by_index` maps the
+/// 1-based recindex / kindle:embed index to the archive
+/// path (image or font).
+type ResourceMaps = (
+    HashMap<String, Vec<u8>>,
+    HashMap<String, Vec<u8>>,
+    Vec<Option<String>>,
+);
+
+fn collect_resources(db: &PalmDb, first_image: Option<usize>) -> ResourceMaps {
+    let mut images = HashMap::new();
+    let mut fonts = HashMap::new();
+    let mut by_index: Vec<Option<String>> = Vec::new();
+    let Some(start) = first_image else {
+        return (images, fonts, by_index);
+    };
+    let mut total_images = 0usize;
+    let mut total_fonts = 0usize;
+    let mut misses = 0usize;
+    let mut index = 0usize;
+    while start + index < db.records.len() && index < 100_000 {
+        let record = db.record(start + index).unwrap_or(&[]);
+        let image = sniff_image_ext(record).filter(|_| record.len() <= MAX_IMAGE_BYTES);
+        let font = if image.is_none() {
+            decode_font_record(record)
+        } else {
+            None
+        };
+        if let Some(ext) = image {
+            total_images += record.len();
+            if total_images > MAX_TOTAL_IMAGE_BYTES {
+                break;
+            }
+            // recindex / kindle:embed indices are 1-based.
+            let href = format!("images/img{:05}.{ext}", index + 1);
+            images.insert(href.clone(), record.to_vec());
+            by_index.push(Some(href));
+            misses = 0;
+        } else if let Some(font) = font {
+            total_fonts += font.len();
+            if total_fonts > MAX_TOTAL_FONT_BYTES {
+                break;
+            }
+            let href = format!("fonts/font{:05}.{}", index + 1, font_ext(&font));
+            fonts.insert(href.clone(), font);
+            by_index.push(Some(href));
+            misses = 0;
+        } else {
+            // Structural records end the resource run
+            // (a dual file's second section must not be
+            // scanned for more resources).
+            if !(images.is_empty() && fonts.is_empty())
+                && matches!(
+                    record.get(..4),
+                    Some(b"INDX" | b"FLIS" | b"FCIS" | b"FDST" | b"BOUN" | b"HUFF" | b"CDIC")
+                )
+            {
+                break;
+            }
+            by_index.push(None);
+            misses += 1;
+            if misses >= 8 && !(images.is_empty() && fonts.is_empty()) {
+                break;
+            }
+            if misses >= 64 {
+                break;
+            }
+        }
+        index += 1;
+    }
+    (images, fonts, by_index)
+}
+
+fn base32_value(s: &str) -> Option<usize> {
+    let mut value = 0usize;
+    for c in s.chars() {
+        let digit = match c {
+            '0'..='9' => c as usize - '0' as usize,
+            'A'..='V' => c as usize - 'A' as usize + 10,
+            'a'..='v' => c as usize - 'a' as usize + 10,
+            _ => return None,
+        };
+        value = value.checked_mul(32)?.checked_add(digit)?;
+    }
+    Some(value)
+}
+
+/// Rewrite MOBI image/link references in one chapter's HTML
+/// to the archive paths used in [`Book::images`] /
+/// [`Book::chapters`]. `chapter_for_offset` maps a byte offset
+/// in the text flow to a chapter index (MOBI6 filepos links);
+/// `chapter_for_fragment` maps a KF8 fragment sequence number.
+fn rewrite_refs(
+    html: &str,
+    images_by_index: &[Option<String>],
+    chapter_for_offset: &dyn Fn(usize) -> Option<usize>,
+    chapter_for_fragment: &dyn Fn(usize) -> Option<usize>,
+) -> String {
+    let mut out = String::with_capacity(html.len());
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while pos < html.len() {
+        // Find the next reference we know how to rewrite.
+        let candidates = [
+            lower[pos..].find("recindex=").map(|r| (r, 0)),
+            lower[pos..].find("kindle:embed:").map(|r| (r, 1)),
+            lower[pos..].find("kindle:pos:fid:").map(|r| (r, 2)),
+            lower[pos..].find("filepos=").map(|r| (r, 3)),
+            lower[pos..].find("kindle:flow:").map(|r| (r, 4)),
+        ];
+        let Some((rel, kind)) = candidates.into_iter().flatten().min() else {
+            out.push_str(&html[pos..]);
+            break;
+        };
+        let at = pos + rel;
+        match kind {
+            0 => {
+                // recindex="00001" -> src="images/img00001.jpg"
+                let rest = &html[at + 9..];
+                let rest = rest.trim_start_matches(['"', '\'']);
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                let index = digits.parse::<usize>().unwrap_or(0);
+                out.push_str(&html[pos..at]);
+                match index
+                    .checked_sub(1)
+                    .and_then(|i| images_by_index.get(i))
+                    .and_then(|h| h.as_ref())
+                {
+                    Some(href) => {
+                        out.push_str(&format!("src=\"{href}\""));
+                        pos = at + 9 + (html[at + 9..].len() - rest.len()) + digits.len();
+                        // Skip a closing quote left behind.
+                        if html[pos..].starts_with(['"', '\'']) {
+                            pos += 1;
+                        }
+                    }
+                    None => {
+                        out.push_str("src=\"\"");
+                        pos = at + 9;
+                    }
+                }
+            }
+            1 => {
+                // kindle:embed:0001?mime=image/jpg
+                let rest = &html[at + 13..];
+                let code: String = rest.chars().take(4).collect();
+                let index = base32_value(&code).unwrap_or(0);
+                out.push_str(&html[pos..at]);
+                match index
+                    .checked_sub(1)
+                    .and_then(|i| images_by_index.get(i))
+                    .and_then(|h| h.as_ref())
+                {
+                    Some(href) => out.push_str(href),
+                    None => out.push_str("images/missing.jpg"),
+                }
+                pos = at + 13 + code.len();
+                // Skip ?mime=... up to the closing quote.
+                if html[pos..].starts_with('?') {
+                    let end = html[pos..]
+                        .find(['"', '\'', ' ', ')'])
+                        .map(|e| pos + e)
+                        .unwrap_or(html.len());
+                    pos = end;
+                }
+            }
+            2 => {
+                // kindle:pos:fid:0001:off:0000000000
+                let rest = &html[at + 15..];
+                let code: String = rest.chars().take(4).collect();
+                let fid = base32_value(&code).unwrap_or(0);
+                out.push_str(&html[pos..at]);
+                match chapter_for_fragment(fid) {
+                    Some(chapter) => out.push_str(&format!("chapter{chapter}.xhtml")),
+                    None => out.push('#'),
+                }
+                pos = at + 15 + code.len();
+                if html[pos..].starts_with(":off:") {
+                    let digits = html[pos + 5..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .count();
+                    pos += 5 + digits;
+                }
+            }
+            3 => {
+                // filepos=0000123456
+                let rest = &html[at + 8..];
+                let rest = rest.trim_start_matches(['"', '\'']);
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                let offset = digits.parse::<usize>().unwrap_or(0);
+                out.push_str(&html[pos..at]);
+                match chapter_for_offset(offset) {
+                    Some(chapter) => out.push_str(&format!("href=\"chapter{chapter}.xhtml\"")),
+                    None => out.push_str("href=\"#\""),
+                }
+                pos = at + 8 + (html[at + 8..].len() - rest.len()) + digits.len();
+                if html[pos..].starts_with(['"', '\'']) {
+                    pos += 1;
+                }
+            }
+            _ => {
+                // kindle:flow:0001?mime=text/css -- the CSS is
+                // already in Book::css; drop the reference.
+                out.push_str(&html[pos..at]);
+                out.push_str("about:blank");
+                let rest = &html[at + 12..];
+                let code_len = rest.chars().take(4).count();
+                pos = at + 12 + code_len;
+                if html[pos..].starts_with('?') {
+                    let end = html[pos..]
+                        .find(['"', '\'', ' ', ')'])
+                        .map(|e| pos + e)
+                        .unwrap_or(html.len());
+                    pos = end;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn wrap_chapter(title: &str, body_html: &str) -> String {
+    if body_html.to_ascii_lowercase().contains("<html") {
+        body_html.to_string()
+    } else {
+        format!(
+            "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>{}</title></head><body>{}</body></html>",
+            escape_html(title),
+            body_html
+        )
+    }
+}
+
+fn make_chapter(index: usize, xhtml: String) -> Chapter {
+    Chapter {
+        href: format!("chapter{index}.xhtml"),
+        xhtml,
+        linear: true,
+        spine_index: index,
+        idref: None,
+        semantic_types: Vec::new(),
+    }
+}
+
+/// TOC entries from an NCX INDX. `chapter_for_offset` maps a
+/// flow byte offset to (chapter index, skeleton start offset).
+fn ncx_toc(
+    db: &PalmDb,
+    primary: usize,
+    chapters: &[Chapter],
+    chapter_for_offset: &dyn Fn(usize) -> Option<usize>,
+) -> Vec<TocEntry> {
+    let Ok((entries, cncx)) = parse_indx(db, primary) else {
+        return Vec::new();
+    };
+    let mut toc = Vec::new();
+    for entry in &entries {
+        let Some(&offset) = entry.tag(1).and_then(|v| v.first()) else {
+            continue;
+        };
+        let label = entry
+            .tag(3)
+            .and_then(|v| v.first())
+            .and_then(|&o| cncx_string(&cncx, o))
+            .unwrap_or_default();
+        if label.trim().is_empty() {
+            continue;
+        }
+        let depth = entry.tag(4).and_then(|v| v.first()).copied().unwrap_or(0) as usize;
+        let chapter_index = chapter_for_offset(offset as usize);
+        // Resolve the label inside the chapter plain text for
+        // a character offset, when it appears verbatim.
+        let char_offset = chapter_index.and_then(|ci| {
+            let plain = crate::epub::chapter_plain_text(chapters.get(ci)?);
+            let label_chars: Vec<char> = label.trim().chars().collect();
+            let plain_chars: Vec<char> = plain.chars().collect();
+            if label_chars.is_empty() || label_chars.len() > plain_chars.len() {
+                return None;
+            }
+            (0..=plain_chars.len() - label_chars.len())
+                .find(|&i| plain_chars[i..i + label_chars.len()] == label_chars[..])
+        });
+        toc.push(TocEntry {
+            label: label.trim().to_string(),
+            href: chapter_index
+                .map(|ci| format!("chapter{ci}.xhtml"))
+                .unwrap_or_default(),
+            fragment: None,
+            level: depth.min(10),
+            chapter_index,
+            char_offset,
+            epub_type: None,
+        });
+        if toc.len() >= 10_000 {
+            break;
+        }
+    }
+    toc
+}
+
+fn metadata_from(header: &Header, fallback: Option<&Header>) -> Metadata {
+    let pick = |kind: u32| {
+        header
+            .exth_text(kind)
+            .or_else(|| fallback.and_then(|f| f.exth_text(kind)))
+    };
+    let creators: Vec<String> = header
+        .exth_all(100)
+        .iter()
+        .map(|raw| {
+            decode_text(raw, header.encoding)
+                .trim_end_matches('\0')
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    let creators = if creators.is_empty() {
+        fallback
+            .map(|f| {
+                f.exth_all(100)
+                    .iter()
+                    .map(|raw| {
+                        decode_text(raw, f.encoding)
+                            .trim_end_matches('\0')
+                            .trim()
+                            .to_string()
+                    })
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        creators
+    };
+    Metadata {
+        creators,
+        language: pick(524),
+        identifier: pick(104).or_else(|| pick(113)),
+        publisher: pick(101),
+        description: pick(103),
+        date: pick(106),
+        subjects: header
+            .exth_all(105)
+            .iter()
+            .map(|raw| {
+                decode_text(raw, header.encoding)
+                    .trim_end_matches('\0')
+                    .trim()
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty())
+            .collect(),
+        contributors: header
+            .exth_all(108)
+            .iter()
+            .map(|raw| {
+                decode_text(raw, header.encoding)
+                    .trim_end_matches('\0')
+                    .trim()
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty())
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// Open a MOBI/AZW3 file by path.
+pub fn open_mobi(path: &Path) -> Result<Book> {
+    crate::epub::guard(|| open_mobi_unguarded(path))
+}
+
+fn open_mobi_unguarded(path: &Path) -> Result<Book> {
+    let metadata = std::fs::metadata(path)?;
+    if metadata.len() > MAX_FILE_BYTES {
+        return Err(Error::LimitExceeded("mobi file size"));
+    }
+    let bytes = std::fs::read(path)?;
+    let hint = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "無題".to_string());
+    parse_mobi_book(&bytes, &hint)
+}
+
+/// Parse MOBI/AZW3 bytes into a [`Book`]. DRM-encrypted
+/// books return [`Error::Unsupported`].
+pub fn parse_mobi_book(bytes: &[u8], title_hint: &str) -> Result<Book> {
+    crate::epub::guard(|| parse_mobi_book_unguarded(bytes, title_hint))
+}
+
+fn parse_mobi_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(Error::LimitExceeded("mobi file size"));
+    }
+    let db = PalmDb::parse(bytes)?;
+    let header0 = Header::parse(db.record(0).ok_or(Error::Missing("mobi record 0"))?)?;
+    if header0.encryption != 0 {
+        return Err(Error::Unsupported("DRM付きMOBI/AZW3"));
+    }
+    // Dual MOBI6+KF8: EXTH 121 in record 0 points at the KF8
+    // section header record; its index fields are relative to
+    // that record, while image resources live in the MOBI6
+    // section. KF8-only files have the KF8 header at record 0.
+    let boundary = header0
+        .exth_u32(121)
+        .map(|v| v as usize)
+        .filter(|&b| b > 0 && b < db.records.len());
+    let (base, header, fallback) = match boundary {
+        Some(b) => {
+            let kf8 = Header::parse(db.record(b).ok_or(Error::Missing("KF8 header record"))?)?;
+            if kf8.encryption != 0 {
+                return Err(Error::Unsupported("DRM付きMOBI/AZW3"));
+            }
+            (b, kf8, Some(header0))
+        }
+        None => (0, header0, None),
+    };
+    let is_kf8 = header.version >= 8 || header.skeleton_index.is_some();
+    let title = if !header.full_name.trim().is_empty() {
+        header.full_name.trim().to_string()
+    } else if let Some(f) = &fallback {
+        if f.full_name.trim().is_empty() {
+            title_hint.to_string()
+        } else {
+            f.full_name.trim().to_string()
+        }
+    } else {
+        title_hint.to_string()
+    };
+    let first_image = fallback
+        .as_ref()
+        .and_then(|f| f.first_image)
+        .or(header.first_image);
+    let (images, fonts, images_by_index) = collect_resources(&db, first_image);
+    let flow = section_text(&db, base, &header)?;
+    let mut book = Book {
+        title: title.clone(),
+        metadata: metadata_from(&header, fallback.as_ref()),
+        images,
+        fonts,
+        ..Default::default()
+    };
+    // Cover: EXTH 201 is a 0-based offset from first_image.
+    if let Some(offset) = header
+        .exth_u32(201)
+        .or_else(|| fallback.as_ref().and_then(|f| f.exth_u32(201)))
+    {
+        if let Some(Some(href)) = images_by_index.get(offset as usize) {
+            let ext = href.rsplit('.').next().unwrap_or("jpg");
+            book.cover = Some(Cover {
+                href: href.clone(),
+                media_type: format!("image/{ext}"),
+            });
+        }
+    }
+    let fixed = header
+        .exth_text(122)
+        .or_else(|| fallback.as_ref().and_then(|f| f.exth_text(122)))
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    book.fixed_layout = fixed;
+    let ppd = header
+        .exth_text(527)
+        .or_else(|| fallback.as_ref().and_then(|f| f.exth_text(527)));
+    if ppd.as_deref() == Some("rtl") {
+        book.page_progression = PageProgressionDirection::Rtl;
+    }
+
+    if is_kf8 {
+        build_kf8(&db, base, &header, &flow, &images_by_index, &mut book)?;
+    } else {
+        build_mobi6(&db, base, &header, &flow, &images_by_index, &mut book)?;
+    }
+    if book.chapters.is_empty() {
+        return Err(Error::Missing("mobi chapters"));
+    }
+    if book.css.to_ascii_lowercase().contains("vertical-rl")
+        || book.css.to_ascii_lowercase().contains("vertical-lr")
+    {
+        book.vertical = true;
+        if ppd.is_none() {
+            book.page_progression = PageProgressionDirection::Rtl;
+        }
+    }
+    Ok(book)
+}
+
+fn build_mobi6(
+    db: &PalmDb,
+    base: usize,
+    header: &Header,
+    flow: &[u8],
+    images_by_index: &[Option<String>],
+    book: &mut Book,
+) -> Result<()> {
+    let html = decode_text(flow, header.encoding);
+    // Split chapters at <mbp:pagebreak> markers, remembering
+    // each chapter's byte offset in the flow for filepos links
+    // and the NCX.
+    let lower = html.to_ascii_lowercase();
+    let mut starts: Vec<usize> = vec![0];
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("<mbp:pagebreak") {
+        let at = pos + rel;
+        let end = lower[at..]
+            .find('>')
+            .map(|e| at + e + 1)
+            .unwrap_or(html.len());
+        if end < html.len() && starts.len() < MAX_CHAPTERS {
+            starts.push(end);
+        }
+        pos = end;
+    }
+    let chapter_for_offset = |offset: usize| -> Option<usize> {
+        // filepos counts bytes in the original encoding; with
+        // UTF-8 that matches `html` byte offsets closely
+        // enough to land in the right chapter.
+        starts
+            .iter()
+            .rposition(|&s| s <= offset)
+            .filter(|&i| i < starts.len())
+    };
+    let no_fragment = |_: usize| -> Option<usize> { None };
+    for (i, &start) in starts.iter().enumerate() {
+        let end = starts.get(i + 1).copied().unwrap_or(html.len());
+        let part = &html[start..end];
+        if part.trim().is_empty() && starts.len() > 1 {
+            continue;
+        }
+        let rewritten = rewrite_refs(part, images_by_index, &chapter_for_offset, &no_fragment);
+        let index = book.chapters.len();
+        book.chapters
+            .push(make_chapter(index, wrap_chapter(&book.title, &rewritten)));
+    }
+    if let Some(ncx) = header.ncx_index {
+        book.toc = ncx_toc(db, base + ncx, &book.chapters, &chapter_for_offset);
+    }
+    Ok(())
+}
+
+fn build_kf8(
+    db: &PalmDb,
+    base: usize,
+    header: &Header,
+    flow: &[u8],
+    images_by_index: &[Option<String>],
+    book: &mut Book,
+) -> Result<()> {
+    // FDST splits the flow into HTML (flow 0) and CSS flows.
+    let mut html_end = flow.len();
+    let mut css = String::new();
+    if let Some(fdst_at) = header.fdst_index {
+        if let Some(record) = db.record(base + fdst_at) {
+            if record.len() >= 12 && &record[0..4] == b"FDST" {
+                let flows = be_u32(record, 8).unwrap_or(0) as usize;
+                if (1..=100).contains(&flows) {
+                    let mut ranges = Vec::new();
+                    for i in 0..flows {
+                        let start = be_u32(record, 12 + i * 8).unwrap_or(0) as usize;
+                        let end = be_u32(record, 16 + i * 8).unwrap_or(0) as usize;
+                        ranges.push((start.min(flow.len()), end.min(flow.len())));
+                    }
+                    if let Some(&(_, end)) = ranges.first() {
+                        html_end = end;
+                    }
+                    for &(start, end) in &ranges[1..] {
+                        if end > start && css.len() < MAX_CSS_BYTES {
+                            css.push_str(&decode_text(&flow[start..end], header.encoding));
+                            css.push('\n');
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if css.len() > MAX_CSS_BYTES {
+        css.truncate(MAX_CSS_BYTES);
+    }
+    // @font-face sources reference FONT records through
+    // kindle:embed; point them at the collected fonts.
+    let no_chapter = |_: usize| -> Option<usize> { None };
+    let css = rewrite_refs(&css, images_by_index, &no_chapter, &no_chapter);
+    book.css_files = vec![("style.css".to_string(), css.clone())];
+    book.css = css;
+    let html_flow = &flow[..html_end];
+
+    // Skeleton + fragment reconstruction. Fragments physically
+    // follow their skeleton in the flow in sequence order;
+    // each fragment's label is the absolute insert position.
+    let skeletons = match header.skeleton_index {
+        Some(at) => parse_indx(db, base + at)?.0,
+        None => Vec::new(),
+    };
+    let fragments = match header.fragment_index {
+        Some(at) => parse_indx(db, base + at)?.0,
+        None => Vec::new(),
+    };
+    struct Frag {
+        insert: usize,
+        file_number: usize,
+        sequence: usize,
+        length: usize,
+    }
+    let mut frags: Vec<Frag> = Vec::new();
+    for entry in &fragments {
+        let insert = std::str::from_utf8(&entry.label)
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let file_number = entry.tag(3).and_then(|v| v.first()).copied().unwrap_or(0) as usize;
+        let sequence = entry.tag(4).and_then(|v| v.first()).copied().unwrap_or(0) as usize;
+        let length = entry.tag(6).and_then(|v| v.get(1)).copied().unwrap_or(0) as usize;
+        frags.push(Frag {
+            insert,
+            file_number,
+            sequence,
+            length,
+        });
+    }
+    frags.sort_by_key(|f| f.sequence);
+    let chapter_for_fragment = |fid: usize| -> Option<usize> {
+        frags
+            .iter()
+            .find(|f| f.sequence == fid)
+            .map(|f| f.file_number)
+            .filter(|&n| n < MAX_CHAPTERS)
+    };
+
+    let mut skeleton_starts: Vec<usize> = Vec::new();
+    if skeletons.is_empty() {
+        // No index: treat the whole HTML flow as one chapter.
+        let html = decode_text(html_flow, header.encoding);
+        let no_offset = |_: usize| -> Option<usize> { Some(0) };
+        let rewritten = rewrite_refs(&html, images_by_index, &no_offset, &chapter_for_fragment);
+        book.chapters
+            .push(make_chapter(0, wrap_chapter(&book.title, &rewritten)));
+        skeleton_starts.push(0);
+    } else {
+        for (skel_index, entry) in skeletons.iter().enumerate().take(MAX_CHAPTERS) {
+            let geom = entry.tag(6).unwrap_or(&[]);
+            let start = geom.first().copied().unwrap_or(0) as usize;
+            let length = geom.get(1).copied().unwrap_or(0) as usize;
+            skeleton_starts.push(start);
+            let skeleton = html_flow
+                .get(start..start.saturating_add(length).min(html_flow.len()))
+                .unwrap_or(&[]);
+            // Fragment payloads follow the skeleton in order.
+            let mut payload_at = start + length;
+            let mut inserts: Vec<(usize, Vec<u8>)> = Vec::new();
+            for frag in frags.iter().filter(|f| f.file_number == skel_index) {
+                let payload = html_flow
+                    .get(payload_at..payload_at.saturating_add(frag.length).min(html_flow.len()))
+                    .unwrap_or(&[]);
+                payload_at += frag.length;
+                let at = frag.insert.saturating_sub(start).min(skeleton.len());
+                inserts.push((at, payload.to_vec()));
+            }
+            inserts.sort_by_key(|(at, _)| *at);
+            let mut assembled: Vec<u8> = Vec::with_capacity(skeleton.len());
+            let mut cursor = 0usize;
+            for (at, payload) in &inserts {
+                let at = (*at).max(cursor).min(skeleton.len());
+                assembled.extend_from_slice(&skeleton[cursor..at]);
+                assembled.extend_from_slice(payload);
+                cursor = at;
+            }
+            assembled.extend_from_slice(&skeleton[cursor..]);
+            let html = decode_text(&assembled, header.encoding);
+            let chapter_for_offset = |offset: usize| -> Option<usize> {
+                skeleton_starts
+                    .iter()
+                    .rposition(|&s| s <= offset)
+                    .or(Some(0))
+            };
+            let rewritten = rewrite_refs(
+                &html,
+                images_by_index,
+                &chapter_for_offset,
+                &chapter_for_fragment,
+            );
+            let index = book.chapters.len();
+            book.chapters
+                .push(make_chapter(index, wrap_chapter(&book.title, &rewritten)));
+        }
+    }
+    if let Some(ncx) = header.ncx_index {
+        let starts = skeleton_starts.clone();
+        let chapter_for_offset = move |offset: usize| -> Option<usize> {
+            starts.iter().rposition(|&s| s <= offset).or(Some(0))
+        };
+        book.toc = ncx_toc(db, base + ncx, &book.chapters, &chapter_for_offset);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn font_record_decodes() {
+        use std::io::Write;
+        // Self-made fake TTF payload, zlib + XOR obfuscated.
+        let mut font = vec![0x00, 0x01, 0x00, 0x00];
+        font.extend((0..2000u32).map(|i| (i % 251) as u8));
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&font).unwrap();
+        let mut payload = enc.finish().unwrap();
+        let key = b"secret-key";
+        for (n, b) in payload.iter_mut().take(1040).enumerate() {
+            *b ^= key[n % key.len()];
+        }
+        let mut record = Vec::new();
+        record.extend_from_slice(b"FONT");
+        record.extend_from_slice(&(font.len() as u32).to_be_bytes());
+        record.extend_from_slice(&3u32.to_be_bytes()); // zlib + xor
+        let data_offset = 24 + key.len();
+        record.extend_from_slice(&(data_offset as u32).to_be_bytes());
+        record.extend_from_slice(&(key.len() as u32).to_be_bytes());
+        record.extend_from_slice(&24u32.to_be_bytes());
+        record.extend_from_slice(key);
+        record.extend_from_slice(&payload);
+        assert_eq!(decode_font_record(&record).unwrap(), font);
+        // Plain (no flags) and garbage cases.
+        let mut plain = Vec::new();
+        plain.extend_from_slice(b"FONT");
+        plain.extend_from_slice(&(font.len() as u32).to_be_bytes());
+        plain.extend_from_slice(&0u32.to_be_bytes());
+        plain.extend_from_slice(&24u32.to_be_bytes());
+        plain.extend_from_slice(&0u32.to_be_bytes());
+        plain.extend_from_slice(&0u32.to_be_bytes());
+        plain.extend_from_slice(&font);
+        assert_eq!(decode_font_record(&plain).unwrap(), font);
+        assert!(decode_font_record(b"FONTgarbage").is_none());
+        assert!(decode_font_record(&record[..20]).is_none());
+    }
+
+    #[test]
+    fn palmdoc_roundtrip_cases() {
+        // Literal run, space+char, back-reference.
+        let data = [3, b'a', b'b', b'c', 0xE1, 0x80, 0x0C];
+        // 0xE1 -> " a"; 0x800C: distance=(0x800C>>3)&0x7FF=1, len=7
+        let out = palmdoc_decompress(&data, 1024).unwrap();
+        assert_eq!(&out, b"abc aaaaaaaa");
+        assert!(palmdoc_decompress(&[0x80, 0x00], 1024).is_err());
+        assert!(palmdoc_decompress(&[8, 1, 2], 1024).is_err());
+    }
+
+    #[test]
+    fn trailing_strip() {
+        // flags=1: multibyte tail of (last&3)+1 bytes.
+        assert_eq!(strip_trailing(b"hello\x00", 1), b"hello");
+        // flags=2: one TBS entry, size VWI at end (0x83 = 3).
+        assert_eq!(strip_trailing(b"helloXY\x83", 2), b"hello");
+        assert_eq!(strip_trailing(b"hello", 0), b"hello");
+    }
+
+    #[test]
+    fn mobi6_fixture_opens() {
+        // Self-generated fixture (tools/make_sample_mobi.py).
+        let book = parse_mobi_book(include_bytes!("../tests/fixtures/sample.mobi"), "x")
+            .expect("mobi6 opens");
+        assert_eq!(book.title, "サンプル物語");
+        assert_eq!(book.metadata.creators, ["はな"]);
+        assert_eq!(book.chapters.len(), 2);
+        assert!(book.chapters[0].xhtml.contains("第一章"));
+        assert!(book.chapters[0].xhtml.contains("images/img00001.png"));
+        assert!(book.chapters[1].xhtml.contains("第二章"));
+        assert_eq!(book.toc.len(), 2);
+        assert_eq!(book.toc[1].chapter_index, Some(1));
+        assert!(book.cover.is_some());
+        assert_eq!(book.images.len(), 1);
+    }
+
+    #[test]
+    fn huff_fixture_opens() {
+        let book = parse_mobi_book(include_bytes!("../tests/fixtures/sample-huff.mobi"), "x")
+            .expect("huff mobi opens");
+        assert_eq!(book.chapters.len(), 2);
+        assert!(book.chapters[0].xhtml.contains("列車は海岸沿い"));
+    }
+
+    #[test]
+    fn azw3_fixture_opens() {
+        let book = parse_mobi_book(include_bytes!("../tests/fixtures/sample.azw3"), "x")
+            .expect("azw3 opens");
+        assert_eq!(book.chapters.len(), 2);
+        // Fragment body spliced into the skeleton shell.
+        assert!(book.chapters[0].xhtml.contains("AZW3の確認用本文"));
+        assert!(book.chapters[0].xhtml.contains("images/img00001.png"));
+        assert!(book.chapters[0].xhtml.contains("chapter1.xhtml"));
+        assert!(book.chapters[1].xhtml.contains("縦書きで組まれる"));
+        assert!(book.css.contains("vertical-rl"));
+        assert!(book.vertical);
+        assert_eq!(book.page_progression, PageProgressionDirection::Rtl);
+        assert_eq!(book.toc.len(), 2);
+        assert_eq!(book.toc[0].label, "第一章　はじまり");
+    }
+
+    #[test]
+    fn dual_fixture_opens_kf8_section() {
+        let book = parse_mobi_book(include_bytes!("../tests/fixtures/sample-dual.azw3"), "x")
+            .expect("dual azw3 opens");
+        assert_eq!(book.chapters.len(), 2);
+        assert!(book.chapters[0].xhtml.contains("AZW3の確認用本文"));
+        assert_eq!(book.images.len(), 1);
+    }
+
+    #[test]
+    fn drm_and_garbage_are_rejected() {
+        let mut bytes = include_bytes!("../tests/fixtures/sample.mobi").to_vec();
+        // Encryption field in record 0 (PalmDOC header +12).
+        let record0_at = be_u32(&bytes, 78).unwrap() as usize;
+        bytes[record0_at + 12] = 0;
+        bytes[record0_at + 13] = 2;
+        assert!(matches!(
+            parse_mobi_book(&bytes, "x"),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(parse_mobi_book(b"not a mobi file at all", "x").is_err());
+        assert!(parse_mobi_book(&[], "x").is_err());
+        // Truncations must error, not panic.
+        let full = include_bytes!("../tests/fixtures/sample.azw3");
+        for cut in [10, 78, 200, full.len() / 2, full.len() - 1] {
+            let _ = parse_mobi_book(&full[..cut], "x");
+        }
+    }
+
+    #[test]
+    fn base32_embed_index() {
+        assert_eq!(base32_value("0001"), Some(1));
+        assert_eq!(base32_value("000V"), Some(31));
+        assert_eq!(base32_value("0010"), Some(32));
+        assert_eq!(base32_value("00W0"), None);
+    }
+}

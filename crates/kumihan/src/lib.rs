@@ -25,8 +25,10 @@ pub mod compat;
 pub mod css;
 pub mod display;
 pub mod epub;
+pub mod formats;
 mod layout;
 pub mod lazy;
+pub mod mobi;
 pub mod notes;
 pub mod reading;
 pub mod search;
@@ -76,7 +78,13 @@ pub use epub::{
     MediaOverlay, Metadata, OpenOptions, OverlayClip, PageProgressionDirection, PageSpreadSide,
     ParsedChapter, PublicationRendition, Rendition, SemanticEntry, TocEntry,
 };
+pub use formats::{
+    open_cbt, open_fb2, open_fbz, open_html, open_markdown, open_markup, open_mhtml, open_pdb,
+    open_warc, open_webpub, open_zip_book, parse_cbt_book, parse_fb2_book, parse_html_book,
+    parse_markdown_book, parse_markup_book, parse_pdb_book, MarkupKind,
+};
 pub use lazy::{load_book_resource, open_book_info, BookInfo, ChapterInfo};
+pub use mobi::{open_mobi, parse_mobi_book};
 pub use notes::{footnote_for_href, footnotes, note_references, Footnote, NoteKind, NoteReference};
 pub use reading::{
     add_display_preset, bookmark_heading, compute_book_position, contrast_ratio,
@@ -3493,12 +3501,45 @@ mod fuzz_tests {
         // does open is also typeset.
         let seeds: Vec<(&str, Vec<u8>)> = vec![
             (
+                "mobi",
+                include_bytes!("../tests/fixtures/sample.mobi").to_vec(),
+            ),
+            (
+                "azw3",
+                include_bytes!("../tests/fixtures/sample.azw3").to_vec(),
+            ),
+            (
+                "azw3",
+                include_bytes!("../tests/fixtures/sample-dual.azw3").to_vec(),
+            ),
+            (
+                "html",
+                b"<html><head><title>t</title><style>p{color:red}</style></head><body><h1>x</h1><p>body</p></body></html>".to_vec(),
+            ),
+            (
+                "md",
+                "# Title\n\n- item\n\n| a | b |\n|---|---|\n| 1 | 2 |\n".as_bytes().to_vec(),
+            ),
+            (
+                "fb2",
+                "<?xml version=\"1.0\"?><FictionBook><description><title-info><book-title>t</book-title></title-info></description><body><section><p>body</p></section></body></FictionBook>".as_bytes().to_vec(),
+            ),
+            (
                 "txt",
-                "題名\n著者\n\n本文《よみ》です。［＃改ページ］\n次の章。"
-                    .as_bytes()
-                    .to_vec(),
+                "題名\n著者\n\n本文《よみ》です。［＃改ページ］\n次の章。".as_bytes().to_vec(),
             ),
             ("cbz", b"PK\x03\x04garbage".to_vec()),
+            ("pdb", b"garbage".to_vec()),
+            ("lit", b"ITOLITLSgarbage".to_vec()),
+            (
+                "mhtml",
+                b"MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"B\"\r\n\r\n--B\r\nContent-Type: text/html\r\n\r\n<html><body><p>body</p></body></html>\r\n--B--\r\n".to_vec(),
+            ),
+            (
+                "warc",
+                b"WARC/1.0\r\nWARC-Type: response\r\nContent-Type: application/http\r\nContent-Length: 60\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><body>x</body></html>\r\n\r\n".to_vec(),
+            ),
+            ("chm", b"ITSFgarbage".to_vec()),
         ];
         let settings = LayoutSettings {
             page_width: 400.0,

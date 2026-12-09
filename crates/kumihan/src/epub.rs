@@ -1536,11 +1536,89 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
     {
         return crate::aozora::open_aozora(path);
     }
+    if path.file_name().is_some_and(|n| {
+        n.to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(".warc.gz")
+    }) {
+        return crate::formats::open_warc(path);
+    }
+    if path.file_name().is_some_and(|n| {
+        let name = n.to_string_lossy().to_ascii_lowercase();
+        name.ends_with(".cbt.gz") || name.ends_with(".tar.gz")
+    }) {
+        return crate::formats::open_cbt(path);
+    }
     if path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("cbz"))
     {
         return open_cbz(path);
+    }
+    // Single HTML / Markdown / FB2, dispatched by extension.
+    match path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html" | "htm" | "xhtml") => return crate::formats::open_html(path),
+        Some("mhtml" | "mht") => return crate::formats::open_mhtml(path),
+        Some("warc") => return crate::formats::open_warc(path),
+        Some("md" | "markdown") => return crate::formats::open_markdown(path),
+        Some("fb2") => return crate::formats::open_fb2(path),
+        Some("mobi" | "azw" | "azw3" | "prc") => return crate::mobi::open_mobi(path),
+        Some("pdb") => return crate::formats::open_pdb(path),
+        Some("chm") => {
+            // Microsoft Compiled HTML Help: ITSF container with
+            // LZX-compressed HTML. The MIT-labelled libchm has
+            // unclear provenance (formerly vendored LGPL chmlib
+            // C sources), so CHM is reported unsupported
+            // explicitly; see docs/epub-coverage.md.
+            return Err(Error::Unsupported("chm format"));
+        }
+        Some("lit") => {
+            // Microsoft Reader LIT: not supported by user
+            // decision (2026-12-09). Reported unsupported
+            // explicitly instead of failing as a broken zip.
+            return Err(Error::Unsupported("lit format"));
+        }
+        Some("cbt" | "tar") => return crate::formats::open_cbt(path),
+        Some("fbz") => return crate::formats::open_fbz(path),
+        Some("webpub") => return crate::formats::open_webpub(path),
+        Some("rst") => {
+            return crate::formats::open_markup(path, crate::formats::MarkupKind::RestructuredText)
+        }
+        Some("org") => return crate::formats::open_markup(path, crate::formats::MarkupKind::Org),
+        Some("adoc" | "asciidoc") => {
+            return crate::formats::open_markup(path, crate::formats::MarkupKind::AsciiDoc)
+        }
+        Some("tex" | "latex") => {
+            return crate::formats::open_markup(path, crate::formats::MarkupKind::Tex)
+        }
+        Some("iba") => {
+            // iBooks Author project: proprietary index.xml
+            // layout document, not a reading format. The
+            // exported .ibooks package is EPUB-shaped and opens
+            // through the EPUB path below.
+            return Err(Error::Unsupported("iba format"));
+        }
+        Some("azw4" | "azw1" | "tpz" | "topaz" | "acsm" | "lrf" | "cba" | "cbc") => {
+            // DRM wrappers / proprietary containers with no
+            // DRM-free reading path in this core.
+            return Err(Error::Unsupported("drm or proprietary ebook format"));
+        }
+        Some("zip") => {
+            // An EPUB renamed .zip still opens as EPUB; anything
+            // else follows Reader's ZIP discrimination.
+            let is_epub = std::fs::File::open(path)
+                .and_then(|f| zip::ZipArchive::new(f).map_err(std::io::Error::other))
+                .map(|mut z| z.by_name("META-INF/container.xml").is_ok())
+                .unwrap_or(false);
+            if !is_epub {
+                return crate::formats::open_zip_book(path);
+            }
+        }
+        _ => {}
     }
     let file = std::fs::File::open(path)?;
     let mut zip = zip::ZipArchive::new(file)?;
