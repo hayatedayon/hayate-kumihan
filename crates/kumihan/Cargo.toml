@@ -32,3 +32,7 @@ memmap2 = "0.9"
 # system library needed, so AVIF illustrations decode on every
 # platform the core builds for.
 av1oxide = { version = "0.6", optional = true }
+
+# PDF object layer (MIT). Text/image extraction is our own code
+# on top; lopdf handles xref streams and object streams.
+lopdf = { version = "0.48", default-features = false }

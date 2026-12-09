@@ -1568,6 +1568,7 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
         Some("fb2") => return crate::formats::open_fb2(path),
         Some("mobi" | "azw" | "azw3" | "prc") => return crate::mobi::open_mobi(path),
         Some("pdb") => return crate::formats::open_pdb(path),
+        Some("pdf") => return crate::pdf::open_pdf(path),
         Some("chm") => {
             // Microsoft Compiled HTML Help: ITSF container with
             // LZX-compressed HTML. The MIT-labelled libchm has

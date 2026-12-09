@@ -30,6 +30,7 @@ mod layout;
 pub mod lazy;
 pub mod mobi;
 pub mod notes;
+pub mod pdf;
 pub mod reading;
 pub mod search;
 pub mod shared;
@@ -86,6 +87,7 @@ pub use formats::{
 pub use lazy::{load_book_resource, open_book_info, BookInfo, ChapterInfo};
 pub use mobi::{open_mobi, parse_mobi_book};
 pub use notes::{footnote_for_href, footnotes, note_references, Footnote, NoteKind, NoteReference};
+pub use pdf::{open_pdf, parse_pdf_book};
 pub use reading::{
     add_display_preset, bookmark_heading, compute_book_position, contrast_ratio,
     delete_display_preset, dictionary_context, estimate_pages_per_chapter, is_dark_background,
@@ -3527,6 +3529,10 @@ mod fuzz_tests {
             (
                 "txt",
                 "題名\n著者\n\n本文《よみ》です。［＃改ページ］\n次の章。".as_bytes().to_vec(),
+            ),
+            (
+                "pdf",
+                b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>\nendobj\n4 0 obj\n<< /Length 31 >>\nstream\nBT 72 720 Td (Hello) Tj ET\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n".to_vec(),
             ),
             ("cbz", b"PK\x03\x04garbage".to_vec()),
             ("pdb", b"garbage".to_vec()),
