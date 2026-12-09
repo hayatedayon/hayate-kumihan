@@ -27,7 +27,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | 機能 | 状態 | 備考 |
 | --- | --- | --- |
 | container.xml / rootfile | 対応済み | 複数レンディションの検出・選択含む。`rendition:media`は`OpenOptions.viewport`指定時に評価。実行中の切替はアプリ側 |
-| manifest / spine / linear="no" | 対応済み | 非線形章は流れ・検索から除外、到達可能 |
+| manifest / spine / linear="no" | 対応済み | 非線形章は既定では流れ・検索から除外し、到達可能。`NonLinear::InFlow` を渡すと全章を spine の順に流れへ入れる |
 | page-progression-direction | 対応済み | `Book::page_progression`、見開き・ページ送り判定 |
 | fallbackチェーン | 対応済み | 循環検出・深さ上限付き |
 | dc:メタデータ全般 | 対応済み | title/language/identifierは全値保持 |

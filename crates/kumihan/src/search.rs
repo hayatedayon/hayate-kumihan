@@ -14,7 +14,7 @@
 //! halfwidth `ABC` matches fullwidth `ＡＢＣ` when
 //! `normalize_width` is on).
 
-use crate::epub::{self, Book};
+use crate::epub::{self, Book, NonLinear};
 
 /// One search hit, positioned by chapter + char offset.
 #[derive(Debug, Clone, PartialEq)]
@@ -43,6 +43,11 @@ pub struct SearchOptions {
     /// Hit cap for this call; 0 uses the built-in cap
     /// (10,000). Larger values are clamped to the built-in cap.
     pub max_hits: usize,
+    /// Whether chapters with spine `linear="no"` are searched.
+    /// The default, [`NonLinear::OutOfFlow`], searches the main
+    /// flow only; [`NonLinear::InFlow`] searches every chapter,
+    /// like Hayate Reader.
+    pub non_linear: NonLinear,
 }
 
 impl Default for SearchOptions {
@@ -54,6 +59,7 @@ impl Default for SearchOptions {
             chapter_start: 0,
             chapter_end: None,
             max_hits: 0,
+            non_linear: NonLinear::OutOfFlow,
         }
     }
 }
@@ -255,8 +261,8 @@ pub fn search_book_each(
             continue;
         }
         // Auxiliary (linear="no") chapters are not part of the
-        // main text search.
-        if !chapter.linear {
+        // main text search unless the caller puts them in flow.
+        if !options.non_linear.includes(chapter) {
             continue;
         }
         let plain: Vec<char> = epub::chapter_plain_text(chapter).chars().collect();

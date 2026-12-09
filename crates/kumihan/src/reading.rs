@@ -6,7 +6,7 @@
 //! layout engine.
 
 use crate::display::Page;
-use crate::epub::{chapter_plain_text, Book};
+use crate::epub::{chapter_plain_text, Book, NonLinear};
 use crate::{LayoutSettings, WritingMode};
 
 // ---------------------------------------------------------------- spread
@@ -148,11 +148,12 @@ pub struct ReadingProgress {
     pub char_offset: usize,
     /// 0.0..=1.0 within the chapter.
     pub chapter_fraction: f32,
-    /// 0.0..=1.0 across the whole book (linear chapters only).
+    /// 0.0..=1.0 across the whole book (the chapters in the
+    /// reading flow, see [`NonLinear`]).
     pub book_fraction: f32,
     /// Characters before the position in reading order.
     pub chars_before: usize,
-    /// Total characters in linear chapters.
+    /// Total characters in the chapters of the reading flow.
     pub total_chars: usize,
     pub remaining_chars: usize,
     /// Page containing the position, when pages were supplied.
@@ -165,12 +166,37 @@ pub struct ReadingProgress {
 /// Progress at (`chapter_index`, `char_offset`). Character
 /// counts use chapter plain text (ruby readings excluded),
 /// matching every other offset in this crate. Non-linear
-/// chapters do not count toward the book total.
+/// chapters do not count toward the book total; use
+/// [`reading_progress_with`] with [`NonLinear::InFlow`] to count
+/// them.
 pub fn reading_progress(
     book: &Book,
     chapter_index: usize,
     char_offset: usize,
     pages: Option<&[Page]>,
+) -> ReadingProgress {
+    reading_progress_with(
+        book,
+        chapter_index,
+        char_offset,
+        pages,
+        NonLinear::OutOfFlow,
+    )
+}
+
+/// [`reading_progress`] with a choice of how `linear="no"`
+/// chapters are counted. Pass the value used for
+/// [`crate::LayoutSettings::non_linear`] when `pages` were laid
+/// out, so the character totals and the page counts describe the
+/// same chapters. With [`NonLinear::InFlow`] every chapter counts
+/// toward the totals, and a position inside a non-linear chapter
+/// adds its offset to `chars_before` like any other.
+pub fn reading_progress_with(
+    book: &Book,
+    chapter_index: usize,
+    char_offset: usize,
+    pages: Option<&[Page]>,
+    non_linear: NonLinear,
 ) -> ReadingProgress {
     let chapter_len = book
         .chapters
@@ -181,7 +207,7 @@ pub fn reading_progress(
     let mut chars_before = 0usize;
     let mut total_chars = 0usize;
     for (i, chapter) in book.chapters.iter().enumerate() {
-        if !chapter.linear {
+        if !non_linear.includes(chapter) {
             continue;
         }
         let len = chapter_plain_text(chapter).chars().count();
@@ -193,7 +219,7 @@ pub fn reading_progress(
     let current_linear = book
         .chapters
         .get(chapter_index)
-        .map(|c| c.linear)
+        .map(|c| non_linear.includes(c))
         .unwrap_or(false);
     if current_linear {
         chars_before += char_offset;
@@ -1289,7 +1315,12 @@ pub fn estimate_pages_per_chapter(counts: &[Option<usize>]) -> usize {
 
 /// Where a chapter page sits in the whole book. `counts` is
 /// parallel to chapters; `None` (or a short slice) means not
-/// laid out yet.
+/// laid out yet. Every chapter below `total_chapters` is
+/// counted, so the caller decides how `linear="no"` chapters
+/// take part: pass counts laid out with the same
+/// [`crate::LayoutSettings::non_linear`] it uses elsewhere
+/// (with the default, give the non-linear chapters no pages and
+/// skip them in the numbering).
 pub fn compute_book_position(
     counts: &[Option<usize>],
     total_chapters: usize,

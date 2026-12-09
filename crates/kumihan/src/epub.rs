@@ -111,14 +111,46 @@ pub(crate) mod fault {
     }
 }
 
+/// How chapters whose spine `linear` attribute is `"no"`
+/// (notes, answers, ...) take part in the reading flow.
+///
+/// The EPUB specification keeps them out of the main flow, which
+/// is the default. Hayate Reader instead reads every spine item in
+/// spine order, so it picks [`NonLinear::InFlow`]. The same value
+/// is accepted by [`crate::LayoutSettings`] (pages),
+/// [`crate::SearchOptions`] (search) and
+/// [`crate::reading::reading_progress_with`] (progress), and must
+/// be the same in all three for a book to be counted one way.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum NonLinear {
+    /// Non-linear chapters are left out of whole-book layout,
+    /// search and the reading-progress totals, but stay reachable
+    /// by index (links, [`crate::Engine::layout_chapter`]).
+    #[default]
+    OutOfFlow,
+    /// Non-linear chapters are treated like any other chapter, in
+    /// spine order.
+    InFlow,
+}
+
+impl NonLinear {
+    /// True when `chapter` belongs to the reading flow under
+    /// this setting.
+    pub fn includes(self, chapter: &Chapter) -> bool {
+        chapter.linear || self == NonLinear::InFlow
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Chapter {
     pub href: String,
     pub xhtml: String,
     /// Spine `linear` attribute. Non-linear chapters (notes,
     /// answers, ...) are excluded from the main reading flow
-    /// ([`crate::Engine::layout`]) but stay addressable by index
-    /// for links and explicit [`crate::Engine::layout_chapter`].
+    /// ([`crate::Engine::layout`]) by default but stay
+    /// addressable by index for links and explicit
+    /// [`crate::Engine::layout_chapter`]. [`NonLinear::InFlow`]
+    /// in the settings puts them back into the flow.
     pub linear: bool,
     /// Zero-based position in the OPF spine. This differs from
     /// the chapter index when the spine also contains non-XHTML

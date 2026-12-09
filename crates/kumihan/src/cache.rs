@@ -123,6 +123,11 @@ pub fn settings_fingerprint(settings: &LayoutSettings) -> u64 {
     settings.text_color.hash(&mut h);
     settings.background_color.hash(&mut h);
     settings.override_css_color.hash(&mut h);
+    // Hashed only for `InFlow`, so a cache made under the default
+    // stays valid and the two values never share one.
+    if settings.non_linear == crate::NonLinear::InFlow {
+        "non-linear-in-flow".hash(&mut h);
+    }
     h.finish()
 }
 
