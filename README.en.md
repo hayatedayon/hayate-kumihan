@@ -1,0 +1,91 @@
+# hayate-kumihan
+
+hayate-kumihan is a Rust library that typesets Japanese books into a form that can be drawn on a screen.
+It opens many formats, including EPUB, Aozora Bunko, PDF and MOBI, and typesets them into vertical or horizontal pages.
+The result is a display list of glyphs, rectangles, images and link hit areas, and it does not depend on how you draw it.
+It does not use a WebView, and it does not reach out to the network.
+
+[日本語](README.md) | **English**
+
+## Features
+
+- It typesets vertical and horizontal text, line-breaking rules (kinsoku), ruby, tate-chu-yoko, emphasis dots, multiple columns, tables, flex and grid, MathML and SVG.
+- It provides the calculations a reading app relies on, such as full-text search, character-position conversion, EPUB CFI, saving bookmarks and markers, and spread and progress calculations.
+- It can export an opened book to EPUB, text, CBZ, DOCX, MOBI and PDF, and it can read OPDS catalogs.
+- It also ships a reference renderer that draws display lists (tiny-skia) and a CLI for checking.
+
+## Supported formats
+
+- EPUB 2 and 3 (including fixed layout and multiple renditions), and Aozora Bunko text.
+- MOBI, AZW, AZW3, PRC, PalmDOC PDB, and DRM-free KFX.
+- HTML, Markdown, FB2, reStructuredText, Org, AsciiDoc and TeX.
+- PDF (text extraction, and drawing of images and vector graphics), RTF, DOCX, ODT and XPS.
+- CBZ, CB7 and CBR comics, and DjVu.
+- Calibre libraries (`metadata.db`).
+
+A book with DRM is rejected with an error, without being decrypted.
+
+## Usage
+
+This example opens a book, typesets it into pages, and draws one page to a PNG.
+
+```rust
+use hayate_kumihan::{Engine, LayoutSettings};
+use hayate_kumihan_render_tiny_skia::Renderer;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut engine = Engine::new();
+    let book = engine.open_book("book.epub")?;
+    println!("{} ({} chapters)", book.title, book.chapters.len());
+
+    let pages = engine.layout(&book, &LayoutSettings::default());
+    let mut renderer = Renderer::new();
+    let pixmap = renderer.render(engine.font_system_mut(), &pages[0]);
+    pixmap.save_png("page.png")?;
+    Ok(())
+}
+```
+
+The crates are not published on crates.io yet, so `cargo add` cannot install them.
+The library uses the fonts of the OS, and you can add more with `load_user_font_file`.
+In an environment with no fonts at all, it skips typesetting and returns an empty page and an error message.
+You can run the checking CLI with `cargo run -p hayate-kumihan-cli -- book.epub page.png`.
+
+## Crates
+
+- `hayate-kumihan` (`crates/kumihan`) is the library itself, which opens and typesets books.
+- `hayate-kumihan-render-tiny-skia` (`crates/render-tiny-skia`) is a reference renderer that draws display lists with tiny-skia.
+- `hayate-kumihan-cli` (`crates/cli`) is a CLI for checking that turns the typeset result into a PNG, and it is not part of the library.
+
+## Features and the Rust version
+
+You need Rust 1.96 or later.
+
+- `djvu` is enabled by default. If you do not use DjVu, you can turn it off with `default-features = false`.
+- `avif` is disabled by default. Enable it to decode AVIF images; it needs Rust 1.100.1 or later.
+
+Even without `avif`, you can still get the dimensions of an AVIF image.
+
+## Safety measures
+
+A book is treated as untrusted input.
+To prepare for a crafted book, the library sets limits on the number of zip entries, the number of chapters, the size after extraction, the size of images, the number of typeset elements and so on, and it stops at the limit or returns an error.
+At the public entry points it catches panics and turns them into `Error::Panicked`, so they never unwind into the caller.
+It does not reach out to the network, does not read files outside the book (from SVG, for example), and does not run scripts.
+The list of threats and measures is in [crates/kumihan/docs/security.md](crates/kumihan/docs/security.md), and the list of EPUB coverage is in [crates/kumihan/docs/epub-coverage.md](crates/kumihan/docs/epub-coverage.md).
+
+## Development
+
+[CONTRIBUTING.md](CONTRIBUTING.md) covers building from source, the check commands, the layout of the crates, and the CI jobs.
+The rules for agents are in [AGENTS.md](AGENTS.md), and the steps for releases and commits are in the [release guide](docs/en/RELEASING.md).
+
+## Contributing
+
+Please report bugs and request features through [Issues](https://github.com/hayatedayon/hayate-kumihan/issues/new).
+Information about books that typeset badly is also welcome.
+We accept pull requests with code changes from collaborators only.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
+
+## License
+
+It is available under the MIT License. The text is in [LICENSE](LICENSE).

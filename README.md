@@ -5,6 +5,8 @@ EPUB・青空文庫・PDF・MOBI など多くの形式を開き、縦書きと�
 組んだ結果は、文字・矩形・画像・リンクの当たり判定を並べた表示リストで、描画の方法には依りません。
 WebView は使わず、ネットワークにも出ません。
 
+**日本語** | [English](README.en.md)
+
 ## 特徴
 
 - 縦書きと横書き、禁則、ルビ、縦中横、傍点、段組み、表、flex と grid、MathML、SVG を組めます。
@@ -19,7 +21,7 @@ WebView は使わず、ネットワークにも出ません。
 - HTML・Markdown・FB2・reStructuredText・Org・AsciiDoc・TeX。
 - PDF（文字の抽出と、画像とベクタの描画）、RTF・DOCX・ODT・XPS。
 - コミックの CBZ・CB7・CBR と、DjVu。
-- Calibre のライブラリ（metadata.db）。
+- Calibre のライブラリ（`metadata.db`）。
 
 DRM のある本は、復号せずにエラーにします。
 
@@ -44,33 +46,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-クレートはまだ crates.io に公開していないので、cargo add では入りません。
-フォントは OS のものを使い、load_user_font_file で足せます。
+クレートはまだ crates.io に公開していないので、`cargo add` では入りません。
+フォントは OS のものを使い、`load_user_font_file` で足せます。
 フォントが 1 つも無い環境では、組版に入らずに空のページとエラーのメッセージを返します。
-確認用の CLI は、cargo run -p hayate-kumihan-cli -- book.epub page.png で動かせます。
+確認用の CLI は、`cargo run -p hayate-kumihan-cli -- book.epub page.png` で動かせます。
 
 ## クレートの構成
 
-- hayate-kumihan（crates/kumihan）は、本を開いて組むライブラリ本体です。
-- hayate-kumihan-render-tiny-skia（crates/render-tiny-skia）は、表示リストを tiny-skia で描く参照の描画器です。
-- hayate-kumihan-cli（crates/cli）は、組版の結果を PNG にする確認用の CLI で、ライブラリには含まれません。
+- `hayate-kumihan`（`crates/kumihan`）は、本を開いて組むライブラリ本体です。
+- `hayate-kumihan-render-tiny-skia`（`crates/render-tiny-skia`）は、表示リストを tiny-skia で描く参照の描画器です。
+- `hayate-kumihan-cli`（`crates/cli`）は、組版の結果を PNG にする確認用の CLI で、ライブラリには含まれません。
 
 ## feature と Rust の版
 
 必要な Rust は 1.96 以上です。
 
-- djvu は既定で有効です。DjVu を使わないなら、default-features = false で外せます。
-- avif は既定で無効です。AVIF の画像を復号するときに有効にし、Rust 1.100.1 以上が要ります。
+- `djvu` は既定で有効です。DjVu を使わないなら、`default-features = false` で外せます。
+- `avif` は既定で無効です。AVIF の画像を復号するときに有効にし、Rust 1.100.1 以上が要ります。
 
-avif を有効にしなくても、AVIF の画像の大きさは分かります。
+`avif` を有効にしなくても、AVIF の画像の大きさは分かります。
 
 ## 安全のための対策
 
 本は信頼できない入力として扱います。
 細工された本に備え、zip の項目数、章の数、展開後の大きさ、画像の大きさ、組版の要素数などに上限を置き、超えた分は打ち切るか、エラーにします。
-公開の入口では panic を受け止めて Error::Panicked にし、呼び出し側へ unwind させません。
+公開の入口では panic を受け止めて `Error::Panicked` にし、呼び出し側へ unwind させません。
 ネットワークには出ず、SVG などから本の外のファイルを読むこともなく、スクリプトも実行しません。
 脅威と対策の一覧は [crates/kumihan/docs/security.md](crates/kumihan/docs/security.md) に、EPUB の対応範囲の一覧は [crates/kumihan/docs/epub-coverage.md](crates/kumihan/docs/epub-coverage.md) にあります。
+
+## 開発
+
+ソースからのビルド、チェックのコマンド、クレートの構成、CI のジョブは [CONTRIBUTING.md](CONTRIBUTING.md) にまとめています。
+エージェント向けの規則は [AGENTS.md](AGENTS.md) に、リリースとコミットの手順は [リリースの手順](docs/RELEASING.md) にあります。
+
+## コントリビューション
+
+不具合の報告や機能の要望は、[Issues](https://github.com/hayatedayon/hayate-kumihan/issues/new) からお寄せください。
+組版が崩れる本の情報も歓迎します。
+コード変更のプルリクエストは、コラボレーターからのみ受け付けています。
+詳しくは [CONTRIBUTING.md](CONTRIBUTING.md) をご覧ください。
 
 ## ライセンス
 
