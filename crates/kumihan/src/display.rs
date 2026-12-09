@@ -1,0 +1,965 @@
+//! Display list: the backend-neutral output of layout.
+//!
+//! Coordinates are in page space, origin at the top-left, unit is the
+//! same abstract pixel used by [`crate::LayoutSettings`]. A renderer
+//! (tiny-skia, Slint, wgpu, ...) consumes a [`Page`] plus the font
+//! system owned by [`crate::Engine`] and rasterises glyph masks.
+
+use std::sync::Arc;
+
+/// One laid-out page.
+#[derive(Debug, Clone)]
+pub struct Page {
+    pub width: f32,
+    pub height: f32,
+    pub items: Vec<DisplayItem>,
+    /// Link hit rectangles on this page (one per line segment of a
+    /// link; a link wrapping across columns/rows yields several).
+    pub links: Vec<LinkRect>,
+    /// Chapter this page belongs to (chapters start on a new page,
+    /// so a page never spans two chapters).
+    pub chapter_index: usize,
+    /// Char offset range [start, end) of this page's text inside the
+    /// chapter plain text. Both 0 for image-only pages.
+    pub char_start: usize,
+    pub char_end: usize,
+    /// True for vertical writing (columns right to left), false for
+    /// horizontal rows. Selection/hit-testing needs the flow axis.
+    pub vertical: bool,
+    /// Page background colour from the theme or CSS, when set.
+    /// Renderers fill with this instead of white.
+    pub background: Option<[u8; 4]>,
+}
+
+/// Axis-aligned rectangle in page coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Page {
+    /// Move every item and link rectangle by (`dx`, `dy`).
+    pub fn translate(&mut self, dx: f32, dy: f32) {
+        for item in &mut self.items {
+            match item {
+                DisplayItem::Glyph(g) => {
+                    g.x += dx;
+                    g.y += dy;
+                }
+                DisplayItem::Rect(r) => {
+                    r.x += dx;
+                    r.y += dy;
+                }
+                DisplayItem::Image(img) => {
+                    img.x += dx;
+                    img.y += dy;
+                }
+            }
+        }
+        for link in &mut self.links {
+            link.x += dx;
+            link.y += dy;
+        }
+    }
+
+    /// Uniformly scale every item and link rectangle about the
+    /// origin, then translate by (`dx`, `dy`). Glyph font sizes
+    /// and shadow offsets scale too; `transform` effects are
+    /// about each item's centre and need no change.
+    pub fn scale_translate(&mut self, scale: f32, dx: f32, dy: f32) {
+        fn scale_effects(effects: &mut Option<Arc<DisplayEffects>>, scale: f32) {
+            if let Some(effects) = effects {
+                let effects = Arc::make_mut(effects);
+                for shadow in &mut effects.shadow {
+                    shadow.dx *= scale;
+                    shadow.dy *= scale;
+                    shadow.blur *= scale;
+                    shadow.spread *= scale;
+                }
+            }
+        }
+        for item in &mut self.items {
+            match item {
+                DisplayItem::Glyph(g) => {
+                    g.x = g.x * scale + dx;
+                    g.y = g.y * scale + dy;
+                    g.cell_w *= scale;
+                    g.cell_h *= scale;
+                    g.font_size *= scale;
+                    scale_effects(&mut g.effects, scale);
+                }
+                DisplayItem::Rect(r) => {
+                    r.x = r.x * scale + dx;
+                    r.y = r.y * scale + dy;
+                    r.w *= scale;
+                    r.h *= scale;
+                    r.radius *= scale;
+                    for radius in &mut r.radii {
+                        *radius *= scale;
+                    }
+                    scale_effects(&mut r.effects, scale);
+                }
+                DisplayItem::Image(img) => {
+                    img.x = img.x * scale + dx;
+                    img.y = img.y * scale + dy;
+                    img.w *= scale;
+                    img.h *= scale;
+                    img.radius *= scale;
+                    scale_effects(&mut img.effects, scale);
+                }
+            }
+        }
+        for link in &mut self.links {
+            link.x = link.x * scale + dx;
+            link.y = link.y * scale + dy;
+            link.w *= scale;
+            link.h *= scale;
+        }
+    }
+
+    fn base_glyphs(&self) -> impl Iterator<Item = &GlyphPlacement> {
+        self.items.iter().filter_map(|item| match item {
+            DisplayItem::Glyph(g) if !g.annotation => Some(g),
+            _ => None,
+        })
+    }
+
+    /// Caret char offset nearest to a point on the page, for text
+    /// selection: the glyph cell containing the point (or the
+    /// nearest cell when the point falls in a gap), resolved to the
+    /// offset before or after that glyph by which half of the cell
+    /// along the flow axis the point is in. `None` on pages with no
+    /// base text.
+    pub fn caret_offset_at_point(&self, x: f32, y: f32) -> Option<usize> {
+        let mut best: Option<(&GlyphPlacement, f32)> = None;
+        for g in self.base_glyphs() {
+            let dx = (g.x - x).max(x - (g.x + g.cell_w)).max(0.0);
+            let dy = (g.y - y).max(y - (g.y + g.cell_h)).max(0.0);
+            let dist = dx * dx + dy * dy;
+            if best.is_none_or(|(_, d)| dist < d) {
+                best = Some((g, dist));
+            }
+        }
+        let (g, _) = best?;
+        let after = if self.vertical {
+            y > g.y + g.cell_h / 2.0
+        } else {
+            x > g.x + g.cell_w / 2.0
+        };
+        Some(if after {
+            g.char_offset as usize + g.char_len as usize
+        } else {
+            g.char_offset as usize
+        })
+    }
+
+    /// Rectangles covering the char range `[start, end)` on this
+    /// page, merged per column/row segment. Used for selection and
+    /// marker/highlight backgrounds. Ranges are clamped to the
+    /// page; an empty or off-page range yields no rectangles.
+    pub fn rects_for_range(&self, start: usize, end: usize) -> Vec<Rect> {
+        if start >= end {
+            return Vec::new();
+        }
+        let mut rects: Vec<Rect> = Vec::new();
+        for g in self.base_glyphs() {
+            if g.char_offset as usize + g.char_len as usize <= start
+                || g.char_offset as usize >= end
+            {
+                continue;
+            }
+            let r = Rect {
+                x: g.x,
+                y: g.y,
+                w: g.cell_w,
+                h: g.cell_h,
+            };
+            // Merge with the previous rectangle when it is the same
+            // column (vertical) or row (horizontal) and contiguous.
+            let merged = rects.last_mut().is_some_and(|last: &mut Rect| {
+                let same_line = if self.vertical {
+                    (last.x - r.x).abs() < 1.0 && (last.w - r.w).abs() < 1.0
+                } else {
+                    (last.y - r.y).abs() < 1.0 && (last.h - r.h).abs() < 1.0
+                };
+                let contiguous = if self.vertical {
+                    (r.y - (last.y + last.h)).abs() < 2.0
+                } else {
+                    (r.x - (last.x + last.w)).abs() < 2.0
+                };
+                if same_line && contiguous {
+                    if self.vertical {
+                        last.h = r.y + r.h - last.y;
+                    } else {
+                        last.w = r.x + r.w - last.x;
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+            if !merged {
+                rects.push(r);
+            }
+        }
+        rects
+    }
+
+    /// Background rectangles for a highlight/marker over the char
+    /// range, ready to insert at the front of `items` (behind the
+    /// glyphs) or to draw as an overlay.
+    pub fn highlight_rects(&self, start: usize, end: usize, color: [u8; 4]) -> Vec<RectPlacement> {
+        self.rects_for_range(start, end)
+            .into_iter()
+            .map(|r| RectPlacement::new(r.x, r.y, r.w, r.h, color))
+            .collect()
+    }
+
+    /// Images placed on this page, in drawing order.
+    pub fn images(&self) -> impl Iterator<Item = &ImagePlacement> {
+        self.items.iter().filter_map(|item| match item {
+            DisplayItem::Image(img) => Some(img),
+            _ => None,
+        })
+    }
+
+    /// Topmost image whose rectangle contains the point, for
+    /// tap-to-zoom. `None` when the point is not on an image.
+    pub fn image_at_point(&self, x: f32, y: f32) -> Option<&ImagePlacement> {
+        self.items.iter().rev().find_map(|item| match item {
+            DisplayItem::Image(img) if img.contains(x, y) => Some(img),
+            _ => None,
+        })
+    }
+}
+
+/// A tappable/clickable link area in page coordinates.
+#[derive(Debug, Clone)]
+pub struct LinkRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// Resolved target: archive path (+ `#fragment`) for in-book
+    /// links, raw URL for external ones.
+    pub href: String,
+    /// Target chapter index for in-book links.
+    pub chapter_index: Option<usize>,
+    /// Target char offset inside the target chapter's plain text.
+    pub char_offset: Option<usize>,
+}
+
+/// One drawable element on a page.
+#[derive(Debug, Clone)]
+pub enum DisplayItem {
+    Glyph(GlyphPlacement),
+    Rect(RectPlacement),
+    Image(ImagePlacement),
+}
+
+/// A single glyph placed in a cell.
+///
+/// `x`/`y` are the cell's top-left corner; `cell_w`/`cell_h` its size.
+/// The glyph mask is drawn upright with its baseline at
+/// `y + font_size * 0.88` (matching cosmic-text's ascent ratio for the
+/// fonts we target), unless `rotate_cw` is set, in which case the mask
+/// is rotated 90 degrees clockwise and centred in the cell (sideways
+/// Latin text in vertical writing).
+///
+/// Rare decorations (shadow/transform/clip/filter/mask) live in the
+/// shared [`DisplayEffects`] behind `effects`, so the common glyph
+/// stays small: this struct is 64 bytes, and a whole page of glyphs
+/// is the dominant allocation of a laid-out book.
+#[derive(Debug, Clone)]
+pub struct GlyphPlacement {
+    pub font_id: cosmic_text::fontdb::ID,
+    /// Shared decorations; `None` for undecorated glyphs (the
+    /// overwhelmingly common case). Glyphs shaped from one run
+    /// share a single allocation.
+    pub effects: Option<Arc<DisplayEffects>>,
+    pub x: f32,
+    pub y: f32,
+    pub cell_w: f32,
+    pub cell_h: f32,
+    pub font_size: f32,
+    /// Char offset in the chapter plain text; ruby readings and
+    /// emphasis marks carry their base character's offset.
+    /// Chapters are capped far below `u32::MAX` chars.
+    pub char_offset: u32,
+    /// `z-index` stacking order within the page (stable).
+    pub z_index: i32,
+    /// Text color, RGBA 0..=255 per channel.
+    pub color: [u8; 4],
+    /// Source character, kept for debugging / text extraction.
+    pub ch: char,
+    pub flags: cosmic_text::CacheKeyFlags,
+    pub glyph_id: u16,
+    pub weight: cosmic_text::fontdb::Weight,
+    /// Chars covered by this glyph (ligatures cover several),
+    /// saturating at `u16::MAX`.
+    pub char_len: u16,
+    pub rotate_cw: bool,
+    /// Annotation glyph (ruby reading, emphasis mark, list marker):
+    /// not base text, excluded from selection and page char ranges.
+    pub annotation: bool,
+}
+
+impl GlyphPlacement {
+    /// `text-shadow` layers (first painted on top).
+    pub fn text_shadow(&self) -> &[Shadow] {
+        self.effects.as_deref().map_or(&[], |e| &e.shadow)
+    }
+    /// Affine `transform` about the cell centre, when set.
+    pub fn transform(&self) -> Option<Transform> {
+        self.effects.as_deref().and_then(|e| e.transform)
+    }
+    /// `clip-path`, resolved against the cell box.
+    pub fn clip(&self) -> Option<&ClipPath> {
+        self.effects.as_deref().and_then(|e| e.clip.as_ref())
+    }
+    /// `filter` functions, applied in order.
+    pub fn filter(&self) -> &[FilterFn] {
+        self.effects.as_deref().map_or(&[], |e| &e.filter)
+    }
+    /// `mask` gradient, when set.
+    pub fn mask(&self) -> Option<&Gradient> {
+        self.effects.as_deref().and_then(|e| e.mask.as_ref())
+    }
+    pub fn mask_image(&self) -> Option<&Arc<DecodedImage>> {
+        self.effects.as_deref().and_then(|e| e.mask_image.as_ref())
+    }
+
+    /// Mutable decorations, allocating (or unsharing) on first
+    /// use. Hosts use this to add e.g. a transform after layout.
+    pub fn effects_mut(&mut self) -> &mut DisplayEffects {
+        Arc::make_mut(
+            self.effects
+                .get_or_insert_with(|| Arc::new(DisplayEffects::default())),
+        )
+    }
+}
+
+/// Decorations that only a minority of display items carry:
+/// shadows, transforms, clipping, filters, masks, gradient fills
+/// and blending. Keeping them behind one shared allocation keeps
+/// [`GlyphPlacement`] / [`RectPlacement`] / [`ImagePlacement`]
+/// (and therefore every page's item vector) small, while items
+/// from one styled run share a single `Arc`.
+#[derive(Debug, Clone, Default)]
+pub struct DisplayEffects {
+    /// `box-shadow` / `text-shadow` layers (first painted on top).
+    pub shadow: Vec<Shadow>,
+    /// Affine `transform` about the item centre, when set.
+    pub transform: Option<Transform>,
+    /// `clip-path`, resolved against the item box.
+    pub clip: Option<ClipPath>,
+    /// `filter` functions, applied in order.
+    pub filter: Vec<FilterFn>,
+    /// `mask` gradient, when set.
+    pub mask: Option<Gradient>,
+    /// `mask-image: url(...)` decoded image, stretched over
+    /// the item box; alpha scales by luminance x alpha.
+    pub mask_image: Option<Arc<DecodedImage>>,
+    /// Gradient fill (rectangles); replaces the flat colour.
+    pub gradient: Option<Gradient>,
+    /// `mix-blend-mode` keyword when not `normal`.
+    pub blend_mode: Option<String>,
+    /// `backdrop-filter` functions (rectangles/images).
+    pub backdrop_filter: Vec<FilterFn>,
+}
+
+impl DisplayEffects {
+    pub fn is_empty(&self) -> bool {
+        self.shadow.is_empty()
+            && self.transform.is_none()
+            && self.clip.is_none()
+            && self.filter.is_empty()
+            && self.mask.is_none()
+            && self.mask_image.is_none()
+            && self.gradient.is_none()
+            && self.blend_mode.is_none()
+            && self.backdrop_filter.is_empty()
+    }
+
+    /// Wrap in the shared allocation, or `None` when empty so
+    /// undecorated items pay nothing.
+    pub fn into_arc(self) -> Option<Arc<Self>> {
+        if self.is_empty() {
+            None
+        } else {
+            Some(Arc::new(self))
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RectPlacement {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// RGBA, 0..=255 per channel.
+    pub color: [u8; 4],
+    /// Corner radius in px (`border-radius`); 0 = square.
+    /// Renderers that ignore it still draw a correct box.
+    pub radius: f32,
+    /// Per-corner radii (TL, TR, BR, BL); overrides `radius`
+    /// when any entry is non-zero.
+    pub radii: [f32; 4],
+    /// Shared decorations (gradient/shadow/transform/clip/
+    /// filter/blend/mask/backdrop); `None` for a plain box.
+    pub effects: Option<Arc<DisplayEffects>>,
+    pub z_index: i32,
+}
+
+impl RectPlacement {
+    /// Gradient fill; when set it replaces the flat `color`.
+    pub fn gradient(&self) -> Option<&Gradient> {
+        self.effects.as_deref().and_then(|e| e.gradient.as_ref())
+    }
+    /// `box-shadow` layers (first painted on top).
+    pub fn shadow(&self) -> &[Shadow] {
+        self.effects.as_deref().map_or(&[], |e| &e.shadow)
+    }
+    pub fn transform(&self) -> Option<Transform> {
+        self.effects.as_deref().and_then(|e| e.transform)
+    }
+    pub fn clip(&self) -> Option<&ClipPath> {
+        self.effects.as_deref().and_then(|e| e.clip.as_ref())
+    }
+    pub fn filter(&self) -> &[FilterFn] {
+        self.effects.as_deref().map_or(&[], |e| &e.filter)
+    }
+    /// `mix-blend-mode` keyword when not `normal`.
+    pub fn blend_mode(&self) -> Option<&str> {
+        self.effects
+            .as_deref()
+            .and_then(|e| e.blend_mode.as_deref())
+    }
+    pub fn mask(&self) -> Option<&Gradient> {
+        self.effects.as_deref().and_then(|e| e.mask.as_ref())
+    }
+    pub fn mask_image(&self) -> Option<&Arc<DecodedImage>> {
+        self.effects.as_deref().and_then(|e| e.mask_image.as_ref())
+    }
+    pub fn backdrop_filter(&self) -> &[FilterFn] {
+        self.effects.as_deref().map_or(&[], |e| &e.backdrop_filter)
+    }
+
+    /// Mutable decorations, allocating (or unsharing) on first
+    /// use. Hosts use this to add e.g. a transform after layout.
+    pub fn effects_mut(&mut self) -> &mut DisplayEffects {
+        Arc::make_mut(
+            self.effects
+                .get_or_insert_with(|| Arc::new(DisplayEffects::default())),
+        )
+    }
+}
+
+impl RectPlacement {
+    pub fn new(x: f32, y: f32, w: f32, h: f32, color: [u8; 4]) -> Self {
+        Self {
+            x,
+            y,
+            w,
+            h,
+            color,
+            radius: 0.0,
+            radii: [0.0; 4],
+            effects: None,
+            z_index: 0,
+        }
+    }
+    pub fn rounded(mut self, radius: f32) -> Self {
+        self.radius = radius.max(0.0);
+        self
+    }
+}
+
+/// A decoded raster image placed on the page (scaled to `w` x `h`).
+#[derive(Debug, Clone)]
+pub struct ImagePlacement {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub image: Arc<DecodedImage>,
+    /// Source reference / alt text / crop, boxed so the common
+    /// display-item vector stays small; see [`ImagePlacement::href`].
+    pub meta: Option<Box<ImageMeta>>,
+    /// Intrinsic pixel size of the source image (for SVG, the
+    /// rasterised size, capped at 1600px on the long side).
+    pub intrinsic_width: u32,
+    pub intrinsic_height: u32,
+    /// `border-radius` in px for the placed image.
+    pub radius: f32,
+    /// Shared decorations (shadow/transform/clip/filter/blend/
+    /// mask/backdrop); `None` for a plain image.
+    pub effects: Option<Arc<DisplayEffects>>,
+    pub z_index: i32,
+}
+
+/// Boxed per-image metadata (see [`ImagePlacement::meta`]).
+#[derive(Debug, Clone, Default)]
+pub struct ImageMeta {
+    /// Archive path of the source image (`Book::images` key), for
+    /// zoom display from the original bytes. `None` for inline
+    /// SVG markup, which has no archive entry.
+    pub href: Option<String>,
+    /// `alt` text as written (empty when absent).
+    pub alt: String,
+    /// Source crop rectangle in intrinsic pixels
+    /// (`object-fit: cover` / `none` with `object-position`).
+    /// `None` draws the whole image into `w` x `h`.
+    pub crop: Option<Rect>,
+}
+
+impl ImagePlacement {
+    /// Archive path of the source image, when it has one.
+    pub fn href(&self) -> Option<&str> {
+        self.meta.as_deref().and_then(|m| m.href.as_deref())
+    }
+    /// `alt` text as written (empty when absent).
+    pub fn alt(&self) -> &str {
+        self.meta.as_deref().map_or("", |m| &m.alt)
+    }
+    /// Source crop rectangle in intrinsic pixels, when cropped.
+    pub fn crop(&self) -> Option<Rect> {
+        self.meta.as_deref().and_then(|m| m.crop)
+    }
+    /// `box-shadow` layers (first painted on top).
+    pub fn shadow(&self) -> &[Shadow] {
+        self.effects.as_deref().map_or(&[], |e| &e.shadow)
+    }
+    pub fn transform(&self) -> Option<Transform> {
+        self.effects.as_deref().and_then(|e| e.transform)
+    }
+    pub fn clip(&self) -> Option<&ClipPath> {
+        self.effects.as_deref().and_then(|e| e.clip.as_ref())
+    }
+    pub fn filter(&self) -> &[FilterFn] {
+        self.effects.as_deref().map_or(&[], |e| &e.filter)
+    }
+    /// `mix-blend-mode` keyword when not `normal`.
+    pub fn blend_mode(&self) -> Option<&str> {
+        self.effects
+            .as_deref()
+            .and_then(|e| e.blend_mode.as_deref())
+    }
+    pub fn mask(&self) -> Option<&Gradient> {
+        self.effects.as_deref().and_then(|e| e.mask.as_ref())
+    }
+    pub fn mask_image(&self) -> Option<&Arc<DecodedImage>> {
+        self.effects.as_deref().and_then(|e| e.mask_image.as_ref())
+    }
+    pub fn backdrop_filter(&self) -> &[FilterFn] {
+        self.effects.as_deref().map_or(&[], |e| &e.backdrop_filter)
+    }
+    /// Mutable decorations, allocating (or unsharing) on first use.
+    pub fn effects_mut(&mut self) -> &mut DisplayEffects {
+        Arc::make_mut(
+            self.effects
+                .get_or_insert_with(|| Arc::new(DisplayEffects::default())),
+        )
+    }
+    /// Page-space rectangle the image occupies.
+    pub fn rect(&self) -> Rect {
+        Rect {
+            x: self.x,
+            y: self.y,
+            w: self.w,
+            h: self.h,
+        }
+    }
+
+    /// True when the point is inside the placed rectangle.
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+
+    /// Width / height of the intrinsic image.
+    pub fn aspect_ratio(&self) -> f32 {
+        if self.intrinsic_height == 0 {
+            1.0
+        } else {
+            self.intrinsic_width as f32 / self.intrinsic_height as f32
+        }
+    }
+
+    /// True when the page shows the image larger than its
+    /// intrinsic size (zooming further only softens it).
+    pub fn is_upscaled(&self) -> bool {
+        self.w > self.intrinsic_width as f32 || self.h > self.intrinsic_height as f32
+    }
+
+    /// Scale factor that fits the intrinsic image inside a
+    /// `max_w` x `max_h` viewport (zoom-to-fit). Above 1.0 the
+    /// image would be upscaled; hosts that avoid that clamp to
+    /// 1.0 themselves.
+    pub fn fit_scale(&self, max_w: f32, max_h: f32) -> f32 {
+        if self.intrinsic_width == 0 || self.intrinsic_height == 0 {
+            return 1.0;
+        }
+        (max_w / self.intrinsic_width as f32).min(max_h / self.intrinsic_height as f32)
+    }
+
+    /// Display size when zoomed to fit a viewport, keeping the
+    /// aspect ratio.
+    pub fn fit_size(&self, max_w: f32, max_h: f32) -> (f32, f32) {
+        let scale = self.fit_scale(max_w, max_h);
+        (
+            self.intrinsic_width as f32 * scale,
+            self.intrinsic_height as f32 * scale,
+        )
+    }
+}
+
+/// Decoded RGBA8 image data.
+#[derive(Debug)]
+pub struct DecodedImage {
+    pub width: u32,
+    pub height: u32,
+    /// Row-major RGBA8, `width * height * 4` bytes.
+    pub rgba: Vec<u8>,
+}
+
+/// Affine transform matrix `[a, b, c, d, e, f]` mapping
+/// `(x, y)` to `(a*x + c*y + e, b*x + d*y + f)`, in page
+/// coordinates. Layout resolves `transform` about the element
+/// box centre (or `transform-origin`) into this form.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Transform(pub [f32; 6]);
+
+impl Transform {
+    pub fn identity() -> Self {
+        Self([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+    }
+    pub fn translate(dx: f32, dy: f32) -> Self {
+        Self([1.0, 0.0, 0.0, 1.0, dx, dy])
+    }
+    /// `self ∘ other` (apply `other` first, then `self`).
+    pub fn then(self, other: Transform) -> Transform {
+        let [a, b, c, d, e, f] = self.0;
+        let [g, h, i, j, k, l] = other.0;
+        Transform([
+            a * g + c * h,
+            b * g + d * h,
+            a * i + c * j,
+            b * i + d * j,
+            a * k + c * l + e,
+            b * k + d * l + f,
+        ])
+    }
+    pub fn apply(&self, x: f32, y: f32) -> (f32, f32) {
+        let [a, b, c, d, e, f] = self.0;
+        (a * x + c * y + e, b * x + d * y + f)
+    }
+    pub fn is_identity(&self) -> bool {
+        self.0 == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    }
+}
+
+/// One `box-shadow` / `text-shadow` layer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shadow {
+    pub dx: f32,
+    pub dy: f32,
+    pub blur: f32,
+    pub spread: f32,
+    pub color: [u8; 4],
+    pub inset: bool,
+}
+
+/// Gradient fill for a rectangle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gradient {
+    pub kind: GradientKind,
+    pub stops: Vec<(f32, [u8; 4])>,
+    pub repeating: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GradientKind {
+    Linear { angle_deg: f32 },
+    Radial { cx: f32, cy: f32, radius: f32 },
+    Conic { cx: f32, cy: f32, from_deg: f32 },
+}
+
+impl Gradient {
+    pub fn sample(&self, fx: f32, fy: f32) -> [u8; 4] {
+        if self.stops.is_empty() {
+            return [0, 0, 0, 0];
+        }
+        let t = match self.kind {
+            GradientKind::Linear { angle_deg } => {
+                let rad = angle_deg.to_radians();
+                let (dx, dy) = (rad.sin(), -rad.cos());
+                0.5 + (fx - 0.5) * dx + (fy - 0.5) * dy
+            }
+            GradientKind::Radial { cx, cy, radius } => {
+                let d = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
+                if radius > 0.0 {
+                    d / radius
+                } else {
+                    1.0
+                }
+            }
+            GradientKind::Conic { cx, cy, from_deg } => {
+                let ang = (fx - cx).atan2(-(fy - cy)).to_degrees();
+                (ang - from_deg).rem_euclid(360.0) / 360.0
+            }
+        };
+        let t = if self.repeating {
+            let first = self.stops.first().map(|s| s.0).unwrap_or(0.0);
+            let last = self.stops.last().map(|s| s.0).unwrap_or(1.0);
+            let span = (last - first).max(1e-6);
+            first + (t - first).rem_euclid(span)
+        } else {
+            t.clamp(0.0, 1.0)
+        };
+        let stops = &self.stops;
+        if t <= stops[0].0 {
+            return stops[0].1;
+        }
+        for pair in stops.windows(2) {
+            let (p0, c0) = pair[0];
+            let (p1, c1) = pair[1];
+            if t <= p1 {
+                let f = if p1 > p0 { (t - p0) / (p1 - p0) } else { 0.0 };
+                let mut out = [0u8; 4];
+                for i in 0..4 {
+                    out[i] = (f32::from(c0[i]) + (f32::from(c1[i]) - f32::from(c0[i])) * f)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                }
+                return out;
+            }
+        }
+        stops[stops.len() - 1].1
+    }
+}
+
+/// A length that may be a percentage of the reference box.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipCoord {
+    pub value: f32,
+    pub percent: bool,
+}
+impl ClipCoord {
+    pub fn resolve(&self, base: f32) -> f32 {
+        if self.percent {
+            self.value / 100.0 * base
+        } else {
+            self.value
+        }
+    }
+}
+
+/// `clip-path` basic shapes, resolved against the element box.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClipPath {
+    Inset {
+        top: ClipCoord,
+        right: ClipCoord,
+        bottom: ClipCoord,
+        left: ClipCoord,
+        radius: f32,
+    },
+    Circle {
+        radius: ClipCoord,
+        cx: ClipCoord,
+        cy: ClipCoord,
+    },
+    Ellipse {
+        rx: ClipCoord,
+        ry: ClipCoord,
+        cx: ClipCoord,
+        cy: ClipCoord,
+    },
+    Polygon(Vec<(ClipCoord, ClipCoord)>),
+    /// Absolute page-space rectangle (overflow clipping).
+    PageRect {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    },
+}
+impl ClipPath {
+    pub fn contains(&self, x: f32, y: f32, w: f32, h: f32, px: f32, py: f32) -> bool {
+        match self {
+            ClipPath::Inset {
+                top,
+                right,
+                bottom,
+                left,
+                ..
+            } => {
+                px >= x + left.resolve(w)
+                    && px <= x + w - right.resolve(w)
+                    && py >= y + top.resolve(h)
+                    && py <= y + h - bottom.resolve(h)
+            }
+            ClipPath::Circle { radius, cx, cy } => {
+                let r = radius.resolve((w * w + h * h).sqrt() / std::f32::consts::SQRT_2);
+                let (cx, cy) = (x + cx.resolve(w), y + cy.resolve(h));
+                (px - cx).powi(2) + (py - cy).powi(2) <= r * r
+            }
+            ClipPath::Ellipse { rx, ry, cx, cy } => {
+                let (rx, ry) = (rx.resolve(w).max(0.01), ry.resolve(h).max(0.01));
+                let (cx, cy) = (x + cx.resolve(w), y + cy.resolve(h));
+                ((px - cx) / rx).powi(2) + ((py - cy) / ry).powi(2) <= 1.0
+            }
+            ClipPath::PageRect { x, y, w, h } => px >= *x && px <= x + w && py >= *y && py <= y + h,
+            ClipPath::Polygon(points) => {
+                if points.len() < 3 {
+                    return true;
+                }
+                let pts: Vec<(f32, f32)> = points
+                    .iter()
+                    .map(|(a, b)| (x + a.resolve(w), y + b.resolve(h)))
+                    .collect();
+                let mut inside = false;
+                let mut j = pts.len() - 1;
+                for i in 0..pts.len() {
+                    let (xi, yi) = pts[i];
+                    let (xj, yj) = pts[j];
+                    if (yi > py) != (yj > py) {
+                        let x_at = xi + (py - yi) / (yj - yi) * (xj - xi);
+                        if px < x_at {
+                            inside = !inside;
+                        }
+                    }
+                    j = i;
+                }
+                inside
+            }
+        }
+    }
+}
+
+/// One `filter` function.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FilterFn {
+    Blur(f32),
+    Brightness(f32),
+    Contrast(f32),
+    Grayscale(f32),
+    Sepia(f32),
+    Saturate(f32),
+    HueRotate(f32),
+    Invert(f32),
+    Opacity(f32),
+    DropShadow(Shadow),
+}
+impl FilterFn {
+    pub fn apply_pixel(&self, px: [u8; 4]) -> [u8; 4] {
+        let [r, g, b, a] = px;
+        let (r, g, b) = (f32::from(r), f32::from(g), f32::from(b));
+        let clamp = |v: f32| v.round().clamp(0.0, 255.0) as u8;
+        match *self {
+            FilterFn::Brightness(f) => [clamp(r * f), clamp(g * f), clamp(b * f), a],
+            FilterFn::Contrast(f) => [
+                clamp((r - 127.5) * f + 127.5),
+                clamp((g - 127.5) * f + 127.5),
+                clamp((b - 127.5) * f + 127.5),
+                a,
+            ],
+            FilterFn::Grayscale(f) => {
+                let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                [
+                    clamp(r + (lum - r) * f),
+                    clamp(g + (lum - g) * f),
+                    clamp(b + (lum - b) * f),
+                    a,
+                ]
+            }
+            FilterFn::Sepia(f) => {
+                let (sr, sg, sb) = (
+                    0.393 * r + 0.769 * g + 0.189 * b,
+                    0.349 * r + 0.686 * g + 0.168 * b,
+                    0.272 * r + 0.534 * g + 0.131 * b,
+                );
+                [
+                    clamp(r + (sr - r) * f),
+                    clamp(g + (sg - g) * f),
+                    clamp(b + (sb - b) * f),
+                    a,
+                ]
+            }
+            FilterFn::Saturate(f) => {
+                let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                [
+                    clamp(lum + (r - lum) * f),
+                    clamp(lum + (g - lum) * f),
+                    clamp(lum + (b - lum) * f),
+                    a,
+                ]
+            }
+            FilterFn::HueRotate(deg) => {
+                let rad = deg.to_radians();
+                let (cos, sin) = (rad.cos(), rad.sin());
+                let m = [
+                    [
+                        0.213 + cos * 0.787 - sin * 0.213,
+                        0.715 - cos * 0.715 - sin * 0.715,
+                        0.072 - cos * 0.072 + sin * 0.928,
+                    ],
+                    [
+                        0.213 - cos * 0.213 + sin * 0.143,
+                        0.715 + cos * 0.285 + sin * 0.140,
+                        0.072 - cos * 0.072 - sin * 0.283,
+                    ],
+                    [
+                        0.213 - cos * 0.213 - sin * 0.787,
+                        0.715 - cos * 0.715 + sin * 0.715,
+                        0.072 + cos * 0.928 + sin * 0.072,
+                    ],
+                ];
+                [
+                    clamp(m[0][0] * r + m[0][1] * g + m[0][2] * b),
+                    clamp(m[1][0] * r + m[1][1] * g + m[1][2] * b),
+                    clamp(m[2][0] * r + m[2][1] * g + m[2][2] * b),
+                    a,
+                ]
+            }
+            FilterFn::Invert(f) => [
+                clamp(r + (255.0 - 2.0 * r) * f),
+                clamp(g + (255.0 - 2.0 * g) * f),
+                clamp(b + (255.0 - 2.0 * b) * f),
+                a,
+            ],
+            FilterFn::Opacity(f) => [px[0], px[1], px[2], clamp(f32::from(a) * f)],
+            FilterFn::Blur(_) | FilterFn::DropShadow(_) => px,
+        }
+    }
+}
+
+impl DisplayItem {
+    pub fn z_index(&self) -> i32 {
+        match self {
+            DisplayItem::Glyph(g) => g.z_index,
+            DisplayItem::Rect(r) => r.z_index,
+            DisplayItem::Image(img) => img.z_index,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The display list is the dominant allocation of a laid-out
+    /// book (one item per glyph), so its element size is pinned:
+    /// decorations live behind `effects`, not inline.
+    #[test]
+    fn display_item_stays_small() {
+        assert_eq!(std::mem::size_of::<GlyphPlacement>(), 64);
+        assert!(std::mem::size_of::<RectPlacement>() <= 64);
+        assert!(std::mem::size_of::<ImagePlacement>() <= 64);
+        assert!(std::mem::size_of::<DisplayItem>() <= 72);
+    }
+}

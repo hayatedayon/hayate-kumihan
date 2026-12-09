@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/hayatedayon/hayate-kumihan"
+# The default features build on this version. The optional `avif`
+# feature (av1oxide) needs Rust 1.100.1; `djvu` (djvu-rs) needs 1.89;
+# CB7 (sevenz-rust2) needs 1.93. The minimum supported version is 1.96.
+rust-version = "1.96"
+
+[workspace.dependencies]
+zip = { version = "9", default-features = false, features = ["deflate", "deflate64"] }
+quick-xml = "0.42"
+cosmic-text = "0.19"
+tiny-skia = "0.12"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+
+[profile.release]
+opt-level = 3
+strip = true

@@ -1,0 +1,35 @@
+# cargo-deny: https://embarkstudios.github.io/cargo-deny/
+# 手元では `cargo deny check`（`--all-features` でも）で動かす。
+
+[advisories]
+# 保守されていないクレートは、このワークスペースが直接頼るものだけ知らせる。間接の
+# もの（例: cosmic-text 経由の ttf-parser）はここからは置き換えられない。脆弱性は
+# すべてのクレートについて知らせる。
+unmaintained = "workspace"
+ignore = []
+
+[licenses]
+# ここのライセンスはどれも、MIT ライセンスのバイナリの中での再配布を許す。
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-3-Clause",
+  # zstd-sys 2.1.3 以降は、同梱する zstd の C のコードのために BSD-2-Clause を AND で足した
+  # (zip 経由。バイナリに入る)。
+  "BSD-2-Clause",
+  "Unicode-3.0",
+  "Zlib",
+  # ファイル単位の弱いコピーレフト。Servo の CSS・HTML のクレートが変えずに使っている。
+  "MPL-2.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+# 依存の木は、同じクレートの複数のメジャーバージョンを正当に持つことがある。
+multiple-versions = "allow"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

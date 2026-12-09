@@ -1,0 +1,10 @@
+[package]
+name = "hayate-kumihan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Japanese typesetting library for e-books and documents: vertical and horizontal layout, ruby, and display-list output for any renderer"
+license.workspace = true
+
+[dependencies]
+cosmic-text.workspace = true
