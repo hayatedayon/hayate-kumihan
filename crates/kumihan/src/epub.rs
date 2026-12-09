@@ -89,6 +89,28 @@ pub(crate) fn guard<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     }
 }
 
+/// Test-only fault injection: makes a chosen entry point panic, to
+/// check that the guard turns it into an error.
+#[cfg(test)]
+pub(crate) mod fault {
+    use std::cell::Cell;
+    thread_local! {
+        static SITE: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+    pub(crate) fn arm(site: &'static str) {
+        SITE.with(|c| c.set(Some(site)));
+    }
+    pub(crate) fn disarm() {
+        SITE.with(|c| c.set(None));
+    }
+    /// Panics when `site` is the armed one.
+    pub(crate) fn check(site: &'static str) {
+        if SITE.with(|c| c.get()) == Some(site) {
+            panic!("injected fault at {site}");
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Chapter {
     pub href: String,
@@ -1504,6 +1526,8 @@ pub fn open_with_options(path: &Path, options: &OpenOptions) -> Result<Book> {
 }
 
 fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Book> {
+    #[cfg(test)]
+    fault::check("open");
     // Comic zips are dispatched by extension; everything else is
     // opened as an EPUB, so a broken .epub errors as a zip.
     if path

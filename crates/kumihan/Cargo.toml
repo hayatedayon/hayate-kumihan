@@ -6,7 +6,27 @@ rust-version.workspace = true
 description = "Japanese typesetting library for e-books and documents: vertical and horizontal layout, ruby, and display-list output for any renderer"
 license.workspace = true
 
+[features]
+default = []
+# AVIF still-image decoding via av1oxide. Off by default: av1oxide
+# 0.6 needs Rust 1.100.1, above this workspace's `rust-version`
+# (1.96), and the AV1 decoder adds roughly 11 MB of binary. Enable
+# it only with a 1.100.1 or newer toolchain. AVIF dimensions are
+# still reported without the feature.
+avif = ["dep:av1oxide"]
+
 [dependencies]
 zip.workspace = true
 quick-xml.workspace = true
 cosmic-text.workspace = true
+image.workspace = true
+resvg = { version = "0.51", default-features = false, features = ["text", "fontdb", "memmap-fonts"] }
+flate2 = "1"
+wuff = { version = "0.2", default-features = false, features = ["brotli"] }
+# Already pulled in by fontdb (memmap-fonts); direct use shares
+# system font files with the SVG fontdb instead of copying them.
+memmap2 = "0.9"
+# Pure-Rust AV1/AVIF decoder (BSD-2-Clause). No C codec or
+# system library needed, so AVIF illustrations decode on every
+# platform the core builds for.
+av1oxide = { version = "0.6", optional = true }

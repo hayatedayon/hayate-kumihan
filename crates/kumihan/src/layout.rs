@@ -1,0 +1,9182 @@
+//! Typesetting: blocks -> items -> columns/rows -> display list.
+//!
+//! Approach: shape each text run horizontally with cosmic-text (with the
+//! OpenType `vert` feature enabled for vertical writing, so brackets,
+//! long-vowel marks and punctuation get their vertical forms from the
+//! font), then transpose glyph positions into vertical columns
+//! (right to left) or horizontal rows (top to bottom).
+//!
+//! - Ruby sits right of the base text (vertical) / above it (horizontal).
+//! - 縦中横: short digit runs (1-2 digits) and `text-combine-upright`
+//!   spans are set horizontally inside one cell.
+//! - Kinsoku (line-head / line-end prohibition) is handled minimally.
+//! - Each chapter starts on a new page; headings get no first-line indent.
+//! - `text-align` start/end/center/justify applies per block.
+
+use crate::css::{
+    AlignItems, Clear, ComputedStyle, Display, FlexDirection, Float, JustifyContent, Position,
+    ResolveContext, StyleSheet, TextAlign, TrackSize, TransformFn,
+};
+use crate::display::{
+    ClipPath, DecodedImage, DisplayEffects, DisplayItem, FilterFn, GlyphPlacement, Gradient,
+    ImageMeta, ImagePlacement, LinkRect, Page, RectPlacement, Shadow, Transform,
+};
+use crate::epub::{Block, Book, ElemRef, Inline};
+use crate::{FontAlias, LayoutSettings, PageSide, WritingMode};
+use cosmic_text::{
+    Attrs, Buffer, CacheKeyFlags, Family, FontFeatures, FontSystem, Metrics, Shaping, Style, Weight,
+};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+#[derive(Clone)]
+struct Glyph {
+    font_id: cosmic_text::fontdb::ID,
+    glyph_id: u16,
+    font_size: f32,
+    weight: cosmic_text::fontdb::Weight,
+    flags: CacheKeyFlags,
+    advance: f32,
+    color: [u8; 4],
+    link: Option<Arc<str>>,
+    /// 圏点 mark glyph (half size), when text-emphasis applies.
+    emphasis: Option<Box<Glyph>>,
+    /// Mark on the under side (`text-emphasis-position`).
+    emphasis_under: bool,
+    /// Char offset in the chapter plain text (see epub::chapter_plain_text).
+    char_offset: usize,
+    /// Chars this glyph covers (ligatures cover several).
+    char_len: usize,
+    ch: char,
+    annotation: bool,
+    underline: bool,
+    overline: bool,
+    line_through: bool,
+    background: Option<[u8; 4]>,
+    /// `text-decoration-style` (solid/dashed/dotted/double/wavy).
+    decoration_style: Option<Arc<str>>,
+    decoration_color: Option<[u8; 4]>,
+    decoration_thickness: Option<f32>,
+    /// `vertical-align` baseline shift, ratio of font size.
+    baseline_shift: f32,
+    /// Shared decorations for the whole shaped run (shadow /
+    /// transform / clip / filter / mask); `None` when plain, so
+    /// cloning a glyph for line breaking stays cheap.
+    effects: Option<Arc<DisplayEffects>>,
+    z_index: i32,
+}
+
+#[derive(Clone)]
+enum Item {
+    Glyph(Glyph),
+    Ruby {
+        base: Vec<Glyph>,
+        rt: Vec<Glyph>,
+        /// Left ruby (`ruby-position: under`): reading on the
+        /// left of the base in vertical writing, below it in
+        /// horizontal writing.
+        left: bool,
+        /// `ruby-overhang: none` forbids hanging into the
+        /// neighbouring characters.
+        overhang: bool,
+    },
+    /// 縦中横: glyphs set horizontally inside one cell of `cell` px.
+    Tcy {
+        glyphs: Vec<Glyph>,
+        cell: f32,
+    },
+    /// Sideways run (long digit strings / Latin words) kept unbroken.
+    Sideways(Vec<Glyph>),
+    /// Inline `writing-mode: vertical-*` span inside horizontal
+    /// text: glyphs stacked top-to-bottom in one column cell.
+    VerticalRun(Vec<Glyph>),
+    /// 割注: half-size text split into two rows inside one line.
+    /// `size` is the base (full) font size; rows read first-then-second
+    /// (right-then-left in vertical, top-then-bottom in horizontal).
+    Warichu {
+        rows: [Vec<Glyph>; 2],
+        size: f32,
+    },
+    /// Hyphenation point inside a long Latin word. Zero advance
+    /// unless the line breaker ends the line here, in which case
+    /// it activates and the hyphen glyph is drawn.
+    Hyphen {
+        glyph: Glyph,
+        active: bool,
+    },
+    /// Typeset MathML box. Glyphs/rules are positioned relative
+    /// to the box's left edge and baseline; `advance` is the
+    /// along-flow size and `cross` the cross-flow size.
+    Math {
+        glyphs: Vec<(Glyph, f32, f32)>,
+        rects: Vec<(f32, f32, f32, f32)>,
+        width: f32,
+        ascent: f32,
+        /// Total box height (ascent + descent).
+        height: f32,
+        advance: f32,
+        cross: f32,
+        /// Vertical writing with a formula too wide for the
+        /// column: the box is rotated 90° clockwise, like a
+        /// sideways Latin run.
+        sideways: bool,
+        color: [u8; 4],
+    },
+    /// Inline image marker (`list-style-image`), sized to the
+    /// font size; annotation only, never plain text.
+    InlineImage {
+        image: Arc<DecodedImage>,
+        size: f32,
+    },
+    /// Alignment change at a block boundary inside a merged
+    /// multi-column segment; consumed by the line breaker.
+    AlignChange(TextAlign),
+    /// First-line indent (kept at column/row start).
+    Indent(f32),
+    /// Margin space (dropped at column/row start).
+    Space(f32),
+    Break,
+    /// Table cell boundary with the cell's own style.
+    CellEnd {
+        background: Option<[u8; 4]>,
+        border: Option<(f32, [u8; 4])>,
+        padding: f32,
+        colspan: usize,
+        rowspan: usize,
+        /// CSS `width` / `min-width` / `max-width` of the cell.
+        width: Option<f32>,
+        min_width: Option<f32>,
+        max_width: Option<f32>,
+    },
+}
+
+impl Item {
+    fn advance(&self) -> f32 {
+        match self {
+            Item::Glyph(g) => g.advance,
+            Item::Ruby { base, .. } => base.iter().map(|g| g.advance).sum(),
+            Item::Tcy { cell, .. } => *cell,
+            Item::Sideways(glyphs) => glyphs.iter().map(|g| g.advance).sum(),
+            Item::VerticalRun(glyphs) => glyphs.iter().map(|g| g.font_size).fold(0.0, f32::max),
+            Item::Warichu { rows, .. } => rows
+                .iter()
+                .map(|r| r.iter().map(|g| g.advance).sum::<f32>())
+                .fold(0.0, f32::max),
+            Item::Math { advance, .. } => *advance,
+            Item::InlineImage { size, .. } => *size * 1.2,
+            Item::Indent(px) | Item::Space(px) => *px,
+            Item::Hyphen { glyph, active } => {
+                if *active {
+                    glyph.advance
+                } else {
+                    0.0
+                }
+            }
+            Item::Break | Item::CellEnd { .. } | Item::AlignChange(_) => 0.0,
+        }
+    }
+    fn first_char(&self) -> Option<char> {
+        match self {
+            Item::Glyph(g) => Some(g.ch),
+            Item::Ruby { base, .. } => base.first().map(|g| g.ch),
+            Item::Tcy { glyphs, .. } => glyphs.first().map(|g| g.ch),
+            Item::Sideways(glyphs) => glyphs.first().map(|g| g.ch),
+            Item::VerticalRun(glyphs) => glyphs.first().map(|g| g.ch),
+            Item::Warichu { rows, .. } => rows[0].first().map(|g| g.ch),
+            Item::Math { glyphs, .. } => glyphs.first().map(|(g, _, _)| g.ch),
+            _ => None,
+        }
+    }
+    fn last_char(&self) -> Option<char> {
+        match self {
+            Item::Glyph(g) => Some(g.ch),
+            Item::Ruby { base, .. } => base.last().map(|g| g.ch),
+            Item::Tcy { glyphs, .. } => glyphs.last().map(|g| g.ch),
+            Item::Sideways(glyphs) => glyphs.last().map(|g| g.ch),
+            Item::VerticalRun(glyphs) => glyphs.last().map(|g| g.ch),
+            Item::Warichu { rows, .. } => rows[1].last().or(rows[0].last()).map(|g| g.ch),
+            Item::Math { glyphs, .. } => glyphs.last().map(|(g, _, _)| g.ch),
+            _ => None,
+        }
+    }
+}
+
+/// A block's membership in a flex/grid container: the
+/// container's computed style plus this item's own style.
+/// Consecutive segments with the same `key` form one container;
+/// `new_item` is false for continuation blocks of a nested item.
+#[derive(Clone)]
+struct ContainerTag {
+    key: String,
+    container: ComputedStyle,
+    item: ComputedStyle,
+    new_item: bool,
+}
+
+enum Segment {
+    Text {
+        items: Vec<Item>,
+        align: TextAlign,
+        chapter: usize,
+        /// Block background / border (nearest ancestor that sets
+        /// them), drawn behind the block's lines, per page when
+        /// the block crosses a page break.
+        background: Option<[u8; 4]>,
+        border: Option<(f32, [u8; 4])>,
+        /// True for `<tr>` rows; consecutive rows form a table.
+        table_row: bool,
+        /// `clear`: start below matching floats.
+        clear: Clear,
+        /// Multi-column spec (count, width, gap) from the nearest
+        /// ancestor that sets it. Horizontal: side-by-side columns;
+        /// vertical: stacked tiers (上段・下段).
+        columns: Option<(Option<usize>, Option<f32>, Option<f32>)>,
+        /// Inline-start indent applied to every line
+        /// (`margin-inline-start`); with `text-indent` this
+        /// makes a hanging indent （折り返し字下げ）.
+        hanging: f32,
+        /// Block-direction margins (cross-axis space before /
+        /// after the block), already picked for the writing
+        /// mode. Zero for table rows and merged continuations.
+        block_before: f32,
+        block_after: f32,
+        /// Heading block: line advance snaps to the pitch grid.
+        heading: bool,
+        /// `border-radius` for the block background box.
+        radius: f32,
+        /// `break-inside: avoid`.
+        break_inside_avoid: bool,
+        /// `orphans` / `widows` for this block.
+        orphans: usize,
+        widows: usize,
+        /// Flex/grid container this block is an item of.
+        container: Option<Box<ContainerTag>>,
+        /// Element-level `writing-mode` differing from the book
+        /// flow: Some(true) = vertical box, Some(false) =
+        /// horizontal box.
+        writing_override: Option<bool>,
+        /// Full style of the nearest box-painting ancestor (or
+        /// the block itself): padding, gradient, shadow,
+        /// position, transform, overflow, counters, ...
+        box_style: Option<Box<ComputedStyle>>,
+        /// `::first-line` style, when a rule sets it.
+        first_line: Option<Box<ComputedStyle>>,
+    },
+    Image {
+        image: Arc<DecodedImage>,
+        chapter: usize,
+        float: Float,
+        /// CSS width/height in page px, when specified.
+        width: Option<f32>,
+        height: Option<f32>,
+        /// Archive path of the source image; `None` for inline SVG.
+        href: Option<String>,
+        alt: String,
+        object_fit: Option<String>,
+        object_position: (f32, f32),
+        container: Option<Box<ContainerTag>>,
+        /// Element style: radius/shadow/transform/filter/
+        /// position/aspect-ratio for the placed image.
+        style: Option<Box<ComputedStyle>>,
+    },
+    PageBreak(Option<String>),
+}
+
+fn debug_rss(stage: &str) {
+    if std::env::var_os("HAYATE_DEBUG_RSS").is_some() {
+        let rss = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("VmRSS:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|v| v.parse::<f64>().ok())
+            })
+            .unwrap_or(0.0)
+            / 1024.0;
+        eprintln!("rss[{stage}]={rss:.1}MiB");
+    }
+}
+
+/// Characters that must not start a column/row （行頭禁則）.
+/// JIS X 4051 based: closing punctuation/brackets, small kana,
+/// prolonged-sound and iteration marks, middle dot, percent and
+/// degree signs, halfwidth forms included.
+fn head_prohibited(c: char) -> bool {
+    matches!(
+        c,
+        // 句読点・中点・疑問符/感嘆符
+        '、' | '。' | '，' | '．' | '・' | '：' | '；' | '！' | '？'
+        // 閉じ括弧類
+        | '）' | '〕' | '］' | '｝' | '〉' | '》' | '」' | '』' | '】'
+        | '〙' | '〗' | '〟' | ')' | ']' | '}'
+        // 小書き仮名
+        | 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ' | 'っ' | 'ゃ' | 'ゅ' | 'ょ' | 'ゎ'
+        | 'ァ' | 'ィ' | 'ゥ' | 'ェ' | 'ォ' | 'ッ' | 'ャ' | 'ュ' | 'ョ' | 'ヮ'
+        | 'ヵ' | 'ヶ' | 'ゕ' | 'ゖ'
+        | 'ｧ' | 'ｨ' | 'ｩ' | 'ｪ' | 'ｫ' | 'ｯ' | 'ｬ' | 'ｭ' | 'ｮ'
+        // 長音・繰り返し・波ダッシュ・三点リーダ
+        | 'ー' | '々' | '〻' | 'ゝ' | 'ゞ' | 'ヽ' | 'ヾ' | '～' | '〜'
+        | '‥' | '…' | '―'
+        // 単位・記号の後置
+        | '％' | '‰' | '℃' | '°' | '%' | ',' | '.' | ':' | ';' | '!' | '?'
+    )
+}
+
+/// Characters that may hang past the line end （ぶら下げ）:
+/// sentence punctuation only, per JIS X 4051 practice. Other
+/// head-prohibited characters are squeezed in （追い込み） when
+/// the overflow is small, otherwise the previous character is
+/// pushed to the next line with them （追い出し）.
+/// `line-break: loose` head-prohibited set: punctuation and
+/// closing brackets only; small kana, prolonged sound and
+/// iteration marks may head a line.
+fn head_prohibited_loose(c: char) -> bool {
+    matches!(
+        c,
+        '、' | '。'
+            | '，'
+            | '．'
+            | '・'
+            | '：'
+            | '；'
+            | '！'
+            | '？'
+            | '）'
+            | '〕'
+            | '］'
+            | '｝'
+            | '〉'
+            | '》'
+            | '」'
+            | '』'
+            | '】'
+            | ')'
+            | ']'
+            | '}'
+            | '%'
+            | ','
+            | '.'
+            | ':'
+            | ';'
+            | '!'
+            | '?'
+    )
+}
+
+fn hanging_punctuation(c: char) -> bool {
+    matches!(c, '、' | '。' | '，' | '．' | ',' | '.')
+}
+
+/// Characters that must not end a column/row （行末禁則）:
+/// opening brackets and currency prefixes.
+fn end_prohibited(c: char) -> bool {
+    matches!(
+        c,
+        '（' | '〔'
+            | '［'
+            | '｛'
+            | '〈'
+            | '《'
+            | '「'
+            | '『'
+            | '【'
+            | '〘'
+            | '〖'
+            | '〝'
+            | '('
+            | '['
+            | '{'
+            | '¥'
+            | '￥'
+            | '$'
+            | '£'
+            | '€'
+    )
+}
+
+/// Glyphs drawn rotated 90 degrees clockwise in vertical text.
+/// CJK brackets/punctuation get vertical forms from the font's `vert`
+/// feature, so only sideways Latin/ASCII remains here.
+fn rotate_in_vertical(c: char) -> bool {
+    c.is_ascii_graphic()
+}
+
+/// How a text run is shaped: family, weight, slant, color.
+#[derive(Clone)]
+struct RunStyle {
+    family: FamilyChoice,
+    /// `unicode-range` of the primary face; text outside it
+    /// shapes with `fallback_family` (next font-family list
+    /// entry, or the reader font).
+    unicode_ranges: Vec<(u32, u32)>,
+    fallback_family: FamilyChoice,
+    weight: u16,
+    italic: bool,
+    color: [u8; 4],
+    link: Option<Arc<str>>,
+    emphasis: bool,
+    emphasis_mark: Option<String>,
+    emphasis_color: Option<[u8; 4]>,
+    emphasis_under: bool,
+    /// `text-spacing-trim: space-all/space-first` disables
+    /// yakumono tightening.
+    spacing_trim: bool,
+    /// `text-autospace: no-autospace` disables 和欧間隔.
+    autospace: bool,
+    hyphenate_character: Option<String>,
+    hyphenate_limit_chars: (usize, usize, usize),
+    underline: bool,
+    overline: bool,
+    line_through: bool,
+    background: Option<[u8; 4]>,
+    hyphens: bool,
+    letter_spacing: f32,
+    decoration_style: Option<String>,
+    decoration_color: Option<[u8; 4]>,
+    decoration_thickness: Option<f32>,
+    baseline_shift: f32,
+    break_all: bool,
+    text_shadow: Vec<Shadow>,
+    transform_fns: Vec<TransformFn>,
+    transform_origin: (f32, f32, f32, f32),
+    clip: Option<ClipPath>,
+    filter: Vec<FilterFn>,
+    z_index: i32,
+    mask: Option<Gradient>,
+    word_spacing: f32,
+    font_features: Vec<(String, u32)>,
+    font_stretch: f32,
+    /// Generated content (::before/::after/marker): glyphs are
+    /// annotations so they never pollute char ranges/search.
+    annotation: bool,
+}
+
+#[derive(Clone)]
+enum FamilyChoice {
+    Name(String),
+    Serif,
+    SansSerif,
+    Monospace,
+}
+
+impl RunStyle {
+    fn from_computed(
+        style: &ComputedStyle,
+        settings: &LayoutSettings,
+        font_aliases: &[FontAlias],
+    ) -> Self {
+        let families: Vec<&str> = style
+            .font_family
+            .as_deref()
+            .map(|list| {
+                list.split(',')
+                    .map(|f| f.trim())
+                    .filter(|f| !f.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pick = |name: Option<&str>| -> (FamilyChoice, Vec<(u32, u32)>) {
+            match name {
+                None => (FamilyChoice::Name(settings.font_family.clone()), Vec::new()),
+                Some(name) => match name.to_ascii_lowercase().as_str() {
+                    "serif" => (FamilyChoice::Name(settings.font_family.clone()), Vec::new()),
+                    "sans-serif" | "sans" => (FamilyChoice::SansSerif, Vec::new()),
+                    "monospace" | "mono" => (FamilyChoice::Monospace, Vec::new()),
+                    "cursive" | "fantasy" => (FamilyChoice::Serif, Vec::new()),
+                    _ => match resolve_font_alias_entry(
+                        font_aliases,
+                        name,
+                        style.font_weight,
+                        style.italic,
+                    ) {
+                        Some(alias) => (
+                            FamilyChoice::Name(alias.actual.clone()),
+                            alias.unicode_ranges.clone(),
+                        ),
+                        None => (FamilyChoice::Name(name.to_string()), Vec::new()),
+                    },
+                },
+            }
+        };
+        let (family, unicode_ranges) = pick(families.first().copied());
+        let (fallback_family, _) = pick(families.get(1).copied());
+        // Theme colour: overrides CSS when asked, otherwise only
+        // replaces the unset default (link colour etc. survive).
+        let mut color = match settings.text_color {
+            Some(theme) if settings.override_css_color || !style.color_set => theme,
+            _ => style.color,
+        };
+        color[3] = (f32::from(color[3]) * style.opacity.clamp(0.0, 1.0)) as u8;
+        // font-variation-settings: the registered axes cosmic-text
+        // can express map onto weight/stretch/slant. Custom axes
+        // have no shaping path in cosmic-text and are dropped
+        // (documented in docs/epub-coverage.md).
+        let mut weight = style.font_weight;
+        let mut italic = style.italic;
+        let mut font_stretch = style.font_stretch;
+        for (axis, value) in &style.font_variation_settings {
+            match axis.as_str() {
+                "wght" => weight = value.clamp(1.0, 1000.0) as u16,
+                "wdth" => font_stretch = value.clamp(1.0, 1000.0),
+                "ital" if *value >= 0.5 => italic = true,
+                "slnt" if *value != 0.0 => italic = true,
+                _ => {}
+            }
+        }
+        Self {
+            family,
+            unicode_ranges,
+            fallback_family,
+            weight,
+            italic,
+            color,
+            link: None,
+            emphasis: style.text_emphasis,
+            emphasis_mark: style.emphasis_mark.clone(),
+            emphasis_color: style.emphasis_color,
+            emphasis_under: style.emphasis_under,
+            spacing_trim: !matches!(
+                style.text_spacing_trim.as_str(),
+                "space-all" | "space-first"
+            ),
+            autospace: !style.text_autospace.contains("no-autospace"),
+            hyphenate_character: style.hyphenate_character.clone(),
+            hyphenate_limit_chars: style.hyphenate_limit_chars,
+            underline: style.underline,
+            overline: style.overline,
+            line_through: style.line_through,
+            background: style.background_color.map(|mut c| {
+                c[3] = (f32::from(c[3]) * style.opacity.clamp(0.0, 1.0)) as u8;
+                c
+            }),
+            hyphens: style.hyphens,
+            letter_spacing: style.letter_spacing + settings.letter_spacing,
+            decoration_style: style.decoration_style.clone(),
+            decoration_color: style.decoration_color,
+            decoration_thickness: style.decoration_thickness,
+            baseline_shift: style.baseline_shift,
+            break_all: style.break_all,
+            text_shadow: style.text_shadow.clone(),
+            transform_fns: style.transform.clone(),
+            transform_origin: style.transform_origin,
+            clip: style.clip_path.clone(),
+            filter: style.filter.clone(),
+            z_index: style.z_index,
+            mask: style.mask_gradient.clone(),
+            word_spacing: style.word_spacing,
+            font_features: effective_font_features(style),
+            font_stretch,
+            annotation: false,
+        }
+    }
+}
+
+/// Pick the `@font-face` face for a CSS family at the requested
+/// weight/slant: exact slant first, then closest weight (a face
+/// whose declared range covers the weight counts as exact).
+/// Returns the family name the font file reports.
+fn resolve_font_alias_entry<'a>(
+    aliases: &'a [FontAlias],
+    family: &str,
+    weight: u16,
+    italic: bool,
+) -> Option<&'a FontAlias> {
+    let family = family.to_ascii_lowercase();
+    aliases
+        .iter()
+        .filter(|a| a.family == family)
+        .min_by_key(|a| {
+            let slant_penalty = u32::from(a.italic != italic) * 100_000;
+            let dist = a
+                .weight
+                .saturating_sub(weight)
+                .max(weight.saturating_sub(a.weight_max));
+            slant_penalty + u32::from(dist)
+        })
+}
+
+/// Resolve a CSS transform list into an affine matrix about the
+/// transform-origin of a `w` x `h` box whose top-left is the
+/// local origin. The returned matrix maps local box coordinates
+/// to transformed local coordinates; callers that place items in
+/// page space compose with their box position, and the renderer
+/// applies glyph transforms about the glyph cell.
+fn resolve_transform(
+    fns: &[TransformFn],
+    origin: (f32, f32, f32, f32),
+    w: f32,
+    h: f32,
+) -> Option<Transform> {
+    if fns.is_empty() {
+        return None;
+    }
+    let mut m = Transform::identity();
+    for f in fns {
+        let t = match *f {
+            TransformFn::Translate(x, xp, y, yp) => {
+                Transform::translate(x + xp / 100.0 * w, y + yp / 100.0 * h)
+            }
+            TransformFn::Rotate(deg) => {
+                let rad = deg.to_radians();
+                Transform([rad.cos(), rad.sin(), -rad.sin(), rad.cos(), 0.0, 0.0])
+            }
+            TransformFn::Scale(sx, sy) => Transform([sx, 0.0, 0.0, sy, 0.0, 0.0]),
+            TransformFn::Skew(ax, ay) => Transform([
+                1.0,
+                ay.to_radians().tan(),
+                ax.to_radians().tan(),
+                1.0,
+                0.0,
+                0.0,
+            ]),
+            TransformFn::Matrix(m) => Transform(m),
+        };
+        m = m.then(t);
+    }
+    let (ox, oy) = (origin.0 * w + origin.2, origin.1 * h + origin.3);
+    let m = Transform::translate(ox, oy)
+        .then(m)
+        .then(Transform::translate(-ox, -oy));
+    if m.is_identity() {
+        None
+    } else {
+        Some(m)
+    }
+}
+
+/// OpenType features implied by font-variant-* properties plus
+/// explicit font-feature-settings.
+fn effective_font_features(style: &ComputedStyle) -> Vec<(String, u32)> {
+    let mut features: Vec<(String, u32)> = Vec::new();
+    let mut push = |tag: &str, value: u32| {
+        features.retain(|(t, _)| t != tag);
+        features.push((tag.to_string(), value));
+    };
+    for token in style.font_variant_numeric.split_whitespace() {
+        match token {
+            "lining-nums" => push("lnum", 1),
+            "oldstyle-nums" => push("onum", 1),
+            "proportional-nums" => push("pnum", 1),
+            "tabular-nums" => push("tnum", 1),
+            "diagonal-fractions" => push("frac", 1),
+            "stacked-fractions" => push("afrc", 1),
+            "ordinal" => push("ordn", 1),
+            "slashed-zero" => push("zero", 1),
+            _ => {}
+        }
+    }
+    for token in style.font_variant_ligatures.split_whitespace() {
+        match token {
+            "none" => {
+                push("liga", 0);
+                push("clig", 0);
+                push("dlig", 0);
+                push("hlig", 0);
+            }
+            "common-ligatures" => push("liga", 1),
+            "no-common-ligatures" => push("liga", 0),
+            "discretionary-ligatures" => push("dlig", 1),
+            "no-discretionary-ligatures" => push("dlig", 0),
+            "historical-ligatures" => push("hlig", 1),
+            "no-historical-ligatures" => push("hlig", 0),
+            "contextual" => push("calt", 1),
+            "no-contextual" => push("calt", 0),
+            _ => {}
+        }
+    }
+    match style.font_variant_position.as_str() {
+        "sub" => push("subs", 1),
+        "super" => push("sups", 1),
+        _ => {}
+    }
+    for token in style.font_variant_east_asian.split_whitespace() {
+        match token {
+            "jis78" => push("jp78", 1),
+            "jis83" => push("jp83", 1),
+            "jis90" => push("jp90", 1),
+            "jis04" => push("jp04", 1),
+            "simplified" => push("smpl", 1),
+            "traditional" => push("trad", 1),
+            "full-width" => push("fwid", 1),
+            "proportional-width" => push("pwid", 1),
+            "ruby" => push("ruby", 1),
+            _ => {}
+        }
+    }
+    if style.font_kerning == "none" {
+        push("kern", 0);
+    } else if style.font_kerning == "normal" {
+        push("kern", 1);
+    }
+    for (tag, value) in &style.font_feature_settings {
+        push(tag, *value);
+    }
+    features
+}
+
+/// 約物の詰め: full-width punctuation carries half an em of
+/// blank on one side. When two punctuation/bracket glyphs are
+/// adjacent, the first one's advance halves so the pair does
+/// not leave a full blank cell between the ink.
+fn tighten_yakumono(glyphs: &mut [Glyph]) {
+    fn closing(c: char) -> bool {
+        matches!(
+            c,
+            '、' | '。'
+                | '，'
+                | '．'
+                | '・'
+                | '：'
+                | '；'
+                | '！'
+                | '？'
+                | '）'
+                | '〕'
+                | '］'
+                | '｝'
+                | '〉'
+                | '》'
+                | '」'
+                | '』'
+                | '】'
+        )
+    }
+    fn opening(c: char) -> bool {
+        matches!(
+            c,
+            '（' | '〔' | '［' | '｛' | '〈' | '《' | '「' | '『' | '【'
+        )
+    }
+    for i in 0..glyphs.len().saturating_sub(1) {
+        let (a, b) = (glyphs[i].ch, glyphs[i + 1].ch);
+        if (closing(a) && (closing(b) || opening(b))) || (opening(a) && opening(b)) {
+            let half = glyphs[i].font_size * 0.5;
+            if glyphs[i].advance > half {
+                glyphs[i].advance = half;
+            }
+        }
+    }
+}
+
+/// 和文と欧文・数字の境界か（四分空きを入れる対象）。
+fn cjk_latin_boundary(a: char, b: char) -> bool {
+    fn cjk(c: char) -> bool {
+        matches!(c,
+            '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}'
+            | '\u{f900}'..='\u{faff}' | '々')
+    }
+    fn latin(c: char) -> bool {
+        c.is_ascii_alphanumeric()
+    }
+    (cjk(a) && latin(b)) || (latin(a) && cjk(b))
+}
+
+struct Shaper<'a> {
+    fs: &'a mut FontSystem,
+}
+
+impl Shaper<'_> {
+    fn shape(
+        &mut self,
+        text: &str,
+        size: f32,
+        vertical: bool,
+        style: &RunStyle,
+        base_offset: usize,
+    ) -> Vec<Glyph> {
+        // unicode-range: runs outside the primary face's range
+        // shape with the fallback family.
+        if !style.unicode_ranges.is_empty()
+            && text.chars().any(|c| {
+                !style
+                    .unicode_ranges
+                    .iter()
+                    .any(|(lo, hi)| (*lo..=*hi).contains(&(c as u32)))
+            })
+        {
+            let covered = |c: char| {
+                style
+                    .unicode_ranges
+                    .iter()
+                    .any(|(lo, hi)| (*lo..=*hi).contains(&(c as u32)))
+            };
+            let mut out = Vec::new();
+            let mut run = String::new();
+            let mut run_covered = None::<bool>;
+            let mut run_offset = base_offset;
+            for (offset, c) in (base_offset..).zip(text.chars()) {
+                let cov = covered(c);
+                if run_covered.is_some_and(|rc| rc != cov) && !run.is_empty() {
+                    let mut sub = style.clone();
+                    if run_covered == Some(false) {
+                        sub.family = style.fallback_family.clone();
+                    }
+                    sub.unicode_ranges = Vec::new();
+                    out.extend(self.shape(&run, size, vertical, &sub, run_offset));
+                    run.clear();
+                    run_offset = offset;
+                }
+                run_covered = Some(cov);
+                run.push(c);
+            }
+            if !run.is_empty() {
+                let mut sub = style.clone();
+                if run_covered == Some(false) {
+                    sub.family = style.fallback_family.clone();
+                }
+                sub.unicode_ranges = Vec::new();
+                out.extend(self.shape(&run, size, vertical, &sub, run_offset));
+            }
+            return out;
+        }
+        let mut buffer = Buffer::new(self.fs, Metrics::new(size, size));
+        buffer.set_size(None, None);
+        let family = match &style.family {
+            FamilyChoice::Name(name) => Family::Name(name),
+            FamilyChoice::Serif => Family::Serif,
+            FamilyChoice::SansSerif => Family::SansSerif,
+            FamilyChoice::Monospace => Family::Monospace,
+        };
+        let mut attrs = Attrs::new()
+            .family(family)
+            .weight(Weight(style.weight))
+            .style(if style.italic {
+                Style::Italic
+            } else {
+                Style::Normal
+            });
+        {
+            let mut features = FontFeatures::new();
+            if vertical {
+                features.enable(cosmic_text::FeatureTag::new(b"vert"));
+            }
+            for (tag, value) in &style.font_features {
+                if tag.len() == 4 {
+                    let mut bytes = [0u8; 4];
+                    bytes.copy_from_slice(tag.as_bytes());
+                    if *value == 0 {
+                        features.disable(cosmic_text::FeatureTag::new(&bytes));
+                    } else {
+                        features.enable(cosmic_text::FeatureTag::new(&bytes));
+                    }
+                }
+            }
+            attrs = attrs.font_features(features);
+        }
+        if (style.font_stretch - 100.0).abs() > 0.5 {
+            use cosmic_text::fontdb::Stretch;
+            let stretch = match style.font_stretch {
+                x if x < 62.5 => Stretch::UltraCondensed,
+                x if x < 75.0 => Stretch::ExtraCondensed,
+                x if x < 87.5 => Stretch::Condensed,
+                x if x < 100.0 => Stretch::SemiCondensed,
+                x if x < 112.5 => Stretch::Normal,
+                x if x < 125.0 => Stretch::SemiExpanded,
+                x if x < 150.0 => Stretch::Expanded,
+                x if x < 200.0 => Stretch::ExtraExpanded,
+                _ => Stretch::UltraExpanded,
+            };
+            attrs = attrs.stretch(stretch);
+        }
+        buffer.set_text(text, &attrs, Shaping::Advanced, None);
+        let _ = &attrs;
+        buffer.shape_until_scroll(self.fs, false);
+        // Byte offset -> char index map, built once: counting
+        // chars per glyph made shaping quadratic in run length.
+        let char_map: Vec<(usize, usize)> = text
+            .char_indices()
+            .enumerate()
+            .map(|(ci, (byte, _))| (byte, ci))
+            .collect();
+        let char_at = |byte: usize| -> usize {
+            match char_map.binary_search_by_key(&byte, |&(b, _)| b) {
+                Ok(i) => char_map[i].1,
+                Err(i) => i,
+            }
+        };
+        let effects = DisplayEffects {
+            shadow: style.text_shadow.clone(),
+            transform: resolve_transform(&style.transform_fns, style.transform_origin, size, size),
+            clip: style.clip.clone(),
+            filter: style.filter.clone(),
+            mask: style.mask.clone(),
+            ..DisplayEffects::default()
+        }
+        .into_arc();
+        let mut glyphs = Vec::new();
+        for run in buffer.layout_runs() {
+            for g in run.glyphs {
+                let ch = text[g.start..g.end].chars().next().unwrap_or('\u{fffd}');
+                glyphs.push(Glyph {
+                    char_offset: base_offset + char_at(g.start),
+                    char_len: (char_at(g.end) - char_at(g.start)).max(1),
+                    font_id: g.font_id,
+                    glyph_id: g.glyph_id,
+                    font_size: g.font_size,
+                    weight: g.font_weight,
+                    flags: g.cache_key_flags,
+                    advance: if g.w > 0.0 { g.w } else { size },
+                    color: style.color,
+                    link: style.link.clone(),
+                    emphasis: None,
+                    emphasis_under: false,
+                    ch,
+                    annotation: style.annotation,
+                    underline: style.underline,
+                    overline: style.overline,
+                    line_through: style.line_through,
+                    background: style.background,
+                    decoration_style: style.decoration_style.as_deref().map(Arc::from),
+                    decoration_color: style.decoration_color,
+                    decoration_thickness: style.decoration_thickness,
+                    baseline_shift: style.baseline_shift,
+                    effects: effects.clone(),
+                    z_index: style.z_index,
+                });
+            }
+        }
+        // Missing glyphs (.notdef) would render as blank gaps;
+        // substitute U+FFFD so the reader sees something is there.
+        // Fallback itself is cosmic-text/fontdb's job: symbols and
+        // monochrome emoji come from system fallback fonts, colour
+        // emoji fonts render as silhouettes through the mask path.
+        if text != "\u{fffd}"
+            && glyphs
+                .iter()
+                .any(|g| g.glyph_id == 0 && !g.ch.is_whitespace())
+        {
+            let mut mark_style = style.clone();
+            mark_style.emphasis = false;
+            if let Some(replacement) = self
+                .shape("\u{fffd}", size, vertical, &mark_style, 0)
+                .into_iter()
+                .next()
+                .filter(|g| g.glyph_id != 0)
+            {
+                for g in &mut glyphs {
+                    if g.glyph_id == 0 && !g.ch.is_whitespace() {
+                        g.font_id = replacement.font_id;
+                        g.glyph_id = replacement.glyph_id;
+                        if g.advance <= 0.0 {
+                            g.advance = replacement.advance;
+                        }
+                    }
+                }
+            }
+        }
+        // Soft hyphens are break opportunities, not glyphs: the
+        // horizontal path splits on them before shaping and
+        // inserts Item::Hyphen markers; anywhere else (vertical
+        // runs, ruby) they must not occupy a cell or draw.
+        glyphs.retain(|g| g.ch != '\u{00ad}');
+        if style.spacing_trim {
+            tighten_yakumono(&mut glyphs);
+        }
+        if style.letter_spacing != 0.0 {
+            for g in &mut glyphs {
+                g.advance = (g.advance + style.letter_spacing).max(1.0);
+            }
+        }
+        if style.word_spacing != 0.0 {
+            for g in &mut glyphs {
+                if g.ch == ' ' {
+                    g.advance = (g.advance + style.word_spacing).max(1.0);
+                }
+            }
+        }
+        if style.emphasis {
+            let mut mark_style = style.clone();
+            mark_style.emphasis = false;
+            mark_style.link = None;
+            mark_style.underline = false;
+            mark_style.overline = false;
+            mark_style.line_through = false;
+            mark_style.background = None;
+            let mark_text = style.emphasis_mark.as_deref().unwrap_or("・");
+            if let Some(mut mark) = self
+                .shape(mark_text, size * 0.5, vertical, &mark_style, 0)
+                .into_iter()
+                .next()
+            {
+                mark.annotation = true;
+                if let Some(color) = style.emphasis_color {
+                    mark.color = color;
+                }
+                for g in &mut glyphs {
+                    if !g.ch.is_whitespace() {
+                        g.emphasis = Some(Box::new(mark.clone()));
+                        g.emphasis_under = style.emphasis_under;
+                    }
+                }
+            }
+        }
+        glyphs
+    }
+
+    /// Shape a 縦中横 run, shrinking the font if it exceeds the cell.
+    fn shape_tcy(&mut self, text: &str, size: f32, style: &RunStyle, base_offset: usize) -> Item {
+        let mut glyphs = self.shape(text, size, false, style, base_offset);
+        let total: f32 = glyphs.iter().map(|g| g.advance).sum();
+        if total > size && total > 0.0 {
+            glyphs = self.shape(text, size * size / total, false, style, base_offset);
+        }
+        Item::Tcy { glyphs, cell: size }
+    }
+}
+
+// ---------- MathML typesetting ----------
+//
+// A small box model: every MathML node becomes a box with width,
+// ascent and descent relative to its baseline. Fractions stack
+// numerator over denominator with a rule, roots get a radical
+// sign and overline, scripts shrink and shift. This is not a
+// full TeX engine (stretchy fences are scaled glyphs, not
+// OpenType MATH variants),
+// but it reads as mathematics instead of flattened text. Plain
+// text / offsets still come from the flattened approximation.
+
+#[derive(Debug)]
+enum MathNode {
+    Text(String),
+    /// Stretchy operator (`<mo stretchy="true">` or a fence
+    /// character): assembled from top/extension/middle/bottom
+    /// pieces to the row height.
+    Stretchy(String),
+    Row(Vec<MathNode>),
+    Frac(Box<MathNode>, Box<MathNode>),
+    Sqrt(Box<MathNode>),
+    Root(Box<MathNode>, Box<MathNode>),
+    Sup(Box<MathNode>, Box<MathNode>),
+    Sub(Box<MathNode>, Box<MathNode>),
+    SubSup(Box<MathNode>, Box<MathNode>, Box<MathNode>),
+    /// Centered under/over scripts (munder/mover/munderover):
+    /// large operators (sum, product, integral) and accents.
+    UnderOver {
+        base: Box<MathNode>,
+        under: Option<Box<MathNode>>,
+        over: Option<Box<MathNode>>,
+    },
+    /// mtable: rows of cells, grid-aligned.
+    Table {
+        rows: Vec<Vec<MathNode>>,
+        /// Per-column alignment from `columnalign` (left/center/right).
+        column_align: Vec<String>,
+        /// Per-cell alignment overrides from `mtd columnalign`.
+        cell_align: Vec<Vec<Option<String>>>,
+    },
+    Space,
+}
+
+struct MathElem {
+    tag: String,
+    children: Vec<MathElem>,
+    text: String,
+    attrs: Vec<(String, String)>,
+}
+
+impl MathElem {
+    fn attr(&self, name: &str) -> Option<&str> {
+        self.attrs
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Parse attributes out of a raw MathML tag body.
+fn math_attrs(tag: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut rest = tag;
+    // Skip the element name.
+    if let Some(pos) = rest.find(char::is_whitespace) {
+        rest = &rest[pos..];
+    } else {
+        return out;
+    }
+    while let Some(eq) = rest.find('=') {
+        let name = rest[..eq]
+            .split_whitespace()
+            .last()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let after = rest[eq + 1..].trim_start();
+        let mut chars = after.chars();
+        let Some(quote) = chars.next() else { break };
+        if quote != '"' && quote != '\'' {
+            break;
+        }
+        let Some(end) = after[1..].find(quote) else {
+            break;
+        };
+        let value = &after[1..1 + end];
+        if !name.is_empty() && out.len() < 32 {
+            out.push((name, crate::epub::decode_entities(value)));
+        }
+        rest = &after[1 + end + 1..];
+    }
+    out
+}
+
+/// Parse MathML markup into a shallow element tree. Bounded:
+/// node count and depth are capped, malformed markup degrades
+/// to whatever was parsed.
+fn parse_math_elems(markup: &str) -> Option<MathElem> {
+    const MAX_NODES: usize = 2000;
+    const MAX_DEPTH: usize = 32;
+    let mut nodes = 0usize;
+    let mut stack: Vec<MathElem> = vec![MathElem {
+        tag: "math".to_string(),
+        children: Vec::new(),
+        text: String::new(),
+        attrs: Vec::new(),
+    }];
+    let mut rest = markup;
+    while let Some(lt) = rest.find('<') {
+        let (text, tail) = rest.split_at(lt);
+        if let Some(top) = stack.last_mut() {
+            top.text.push_str(&crate::epub::decode_entities(text));
+        }
+        let Some(gt) = tail.find('>') else { break };
+        let tag = &tail[1..gt];
+        rest = &tail[gt + 1..];
+        let closing = tag.starts_with('/');
+        let self_closing = tag.ends_with('/');
+        let name = crate::epub::tag_local_name(tag);
+        if name.is_empty() || name == "math" && !closing {
+            continue;
+        }
+        if closing {
+            if stack.len() > 1 {
+                if let Some(pos) = stack.iter().rposition(|e| e.tag == name) {
+                    while stack.len() > pos {
+                        let done = stack.pop().unwrap();
+                        if let Some(parent) = stack.last_mut() {
+                            parent.children.push(done);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        nodes += 1;
+        if nodes > MAX_NODES {
+            break;
+        }
+        let elem = MathElem {
+            tag: name,
+            children: Vec::new(),
+            text: String::new(),
+            attrs: math_attrs(tag),
+        };
+        if self_closing || stack.len() >= MAX_DEPTH {
+            if let Some(parent) = stack.last_mut() {
+                parent.children.push(elem);
+            }
+        } else {
+            stack.push(elem);
+        }
+    }
+    while stack.len() > 1 {
+        let done = stack.pop().unwrap();
+        if let Some(parent) = stack.last_mut() {
+            parent.children.push(done);
+        }
+    }
+    stack.pop()
+}
+
+fn math_node(elem: &MathElem) -> MathNode {
+    let kids: Vec<MathNode> = elem.children.iter().map(math_node).collect();
+    let take2 = |kids: Vec<MathNode>| -> (MathNode, MathNode) {
+        let mut it = kids.into_iter();
+        (
+            it.next().unwrap_or(MathNode::Space),
+            it.next().unwrap_or(MathNode::Space),
+        )
+    };
+    match elem.tag.as_str() {
+        "mi" | "mn" | "mo" | "mtext" | "ms" | "mchar" => {
+            let text = if elem.text.trim().is_empty() && !kids.is_empty() {
+                return MathNode::Row(kids);
+            } else {
+                elem.text.trim().to_string()
+            };
+            let stretchy = elem.tag == "mo"
+                && elem.attr("stretchy").is_none_or(|v| v != "false")
+                && text.chars().count() == 1
+                && "()[]{}|‖⟨⟩⌈⌉⌊⌋".contains(text.chars().next().unwrap_or(' '));
+            if stretchy {
+                MathNode::Stretchy(text)
+            } else {
+                MathNode::Text(text)
+            }
+        }
+        "mfrac" => {
+            let (a, b) = take2(kids);
+            MathNode::Frac(Box::new(a), Box::new(b))
+        }
+        "msqrt" => MathNode::Sqrt(Box::new(MathNode::Row(kids))),
+        "mroot" => {
+            let (a, b) = take2(kids);
+            MathNode::Root(Box::new(a), Box::new(b))
+        }
+        "msup" => {
+            let (a, b) = take2(kids);
+            MathNode::Sup(Box::new(a), Box::new(b))
+        }
+        "msub" => {
+            let (a, b) = take2(kids);
+            MathNode::Sub(Box::new(a), Box::new(b))
+        }
+        "msubsup" => {
+            let mut it = kids.into_iter();
+            MathNode::SubSup(
+                Box::new(it.next().unwrap_or(MathNode::Space)),
+                Box::new(it.next().unwrap_or(MathNode::Space)),
+                Box::new(it.next().unwrap_or(MathNode::Space)),
+            )
+        }
+        "mover" => {
+            let (a, b) = take2(kids);
+            MathNode::UnderOver {
+                base: Box::new(a),
+                under: None,
+                over: Some(Box::new(b)),
+            }
+        }
+        "munder" => {
+            let (a, b) = take2(kids);
+            MathNode::UnderOver {
+                base: Box::new(a),
+                under: Some(Box::new(b)),
+                over: None,
+            }
+        }
+        "munderover" => {
+            let mut it = kids.into_iter();
+            MathNode::UnderOver {
+                base: Box::new(it.next().unwrap_or(MathNode::Space)),
+                under: Some(Box::new(it.next().unwrap_or(MathNode::Space))),
+                over: Some(Box::new(it.next().unwrap_or(MathNode::Space))),
+            }
+        }
+        "mtable" => {
+            // Rows are mtr/mlabeledtr children (already mapped to
+            // Row nodes of cells); cap the grid so a hostile
+            // table cannot explode layout work.
+            let rows: Vec<Vec<MathNode>> = elem
+                .children
+                .iter()
+                .filter(|row| row.tag == "mtr" || row.tag == "mlabeledtr")
+                .take(64)
+                .map(|row| {
+                    row.children
+                        .iter()
+                        .filter(|cell| cell.tag == "mtd")
+                        .take(64)
+                        .map(math_node)
+                        .collect()
+                })
+                .collect();
+            if rows.is_empty() {
+                MathNode::Row(kids)
+            } else {
+                let column_align: Vec<String> = elem
+                    .attr("columnalign")
+                    .map(|v| {
+                        v.split_whitespace()
+                            .take(64)
+                            .map(|a| a.to_ascii_lowercase())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let cell_align: Vec<Vec<Option<String>>> = elem
+                    .children
+                    .iter()
+                    .filter(|row| row.tag == "mtr" || row.tag == "mlabeledtr")
+                    .take(64)
+                    .map(|row| {
+                        row.children
+                            .iter()
+                            .filter(|cell| cell.tag == "mtd")
+                            .take(64)
+                            .map(|cell| {
+                                cell.attr("columnalign")
+                                    .map(|a| a.trim().to_ascii_lowercase())
+                            })
+                            .collect()
+                    })
+                    .collect();
+                MathNode::Table {
+                    rows,
+                    column_align,
+                    cell_align,
+                }
+            }
+        }
+        "mspace" => MathNode::Space,
+        "mfenced" => {
+            let open = elem.attr("open").unwrap_or("(").to_string();
+            let close = elem.attr("close").unwrap_or(")").to_string();
+            let separators: Vec<char> = elem
+                .attr("separators")
+                .unwrap_or(",")
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            let mut row = vec![MathNode::Stretchy(open)];
+            for (i, kid) in kids.into_iter().enumerate() {
+                if i > 0 && !separators.is_empty() {
+                    let sep = separators[(i - 1).min(separators.len() - 1)];
+                    row.push(MathNode::Text(sep.to_string()));
+                }
+                row.push(kid);
+            }
+            row.push(MathNode::Stretchy(close));
+            MathNode::Row(row)
+        }
+        "semantics" => kids.into_iter().next().unwrap_or(MathNode::Space),
+        "annotation" | "annotation-xml" => MathNode::Space,
+        // mrow, mstyle, merror, mtable/mtr/mtd (flattened),
+        // and anything unknown: sequence of children, or its
+        // own text when it has no element children.
+        _ => {
+            if kids.is_empty() {
+                let text = elem.text.trim().to_string();
+                if text.is_empty() {
+                    MathNode::Space
+                } else {
+                    MathNode::Text(text)
+                }
+            } else {
+                MathNode::Row(kids)
+            }
+        }
+    }
+}
+
+/// A laid-out math box: glyphs and rules positioned relative to
+/// the box's left edge and baseline (y down, so glyph tops are
+/// negative).
+struct MathBox {
+    glyphs: Vec<(Glyph, f32, f32)>,
+    rects: Vec<(f32, f32, f32, f32)>,
+    width: f32,
+    ascent: f32,
+    descent: f32,
+}
+
+impl MathBox {
+    fn empty() -> Self {
+        MathBox {
+            glyphs: Vec::new(),
+            rects: Vec::new(),
+            width: 0.0,
+            ascent: 0.0,
+            descent: 0.0,
+        }
+    }
+    fn shift(&mut self, dx: f32, dy: f32) {
+        for (_, x, y) in &mut self.glyphs {
+            *x += dx;
+            *y += dy;
+        }
+        for (x, y, _, _) in &mut self.rects {
+            *x += dx;
+            *y += dy;
+        }
+    }
+    fn absorb(&mut self, mut other: MathBox, dx: f32, dy: f32) {
+        other.shift(dx, dy);
+        self.glyphs.extend(other.glyphs);
+        self.rects.extend(other.rects);
+    }
+    fn scale(&mut self, factor: f32) {
+        for (g, x, y) in &mut self.glyphs {
+            *x *= factor;
+            *y *= factor;
+            g.font_size *= factor;
+            g.advance *= factor;
+        }
+        for (x, y, w, h) in &mut self.rects {
+            *x *= factor;
+            *y *= factor;
+            *w *= factor;
+            *h *= factor;
+        }
+        self.width *= factor;
+        self.ascent *= factor;
+        self.descent *= factor;
+    }
+}
+
+fn layout_math(
+    node: &MathNode,
+    size: f32,
+    shaper: &mut Shaper,
+    style: &RunStyle,
+    offset: &mut usize,
+) -> MathBox {
+    match node {
+        MathNode::Space => MathBox {
+            width: size * 0.25,
+            ascent: size * 0.8,
+            descent: size * 0.2,
+            ..MathBox::empty()
+        },
+        MathNode::Text(text) | MathNode::Stretchy(text) => {
+            if text.is_empty() {
+                return MathBox::empty();
+            }
+            let glyphs = shaper.shape(text, size, false, style, *offset);
+            *offset += text.chars().count();
+            let width: f32 = glyphs.iter().map(|g| g.advance).sum();
+            let mut bx = MathBox {
+                width,
+                ascent: size * 0.8,
+                descent: size * 0.2,
+                ..MathBox::empty()
+            };
+            let mut x = 0.0;
+            for g in glyphs {
+                let advance = g.advance;
+                bx.glyphs.push((g, x, -size * 0.8));
+                x += advance;
+            }
+            bx
+        }
+        MathNode::Row(children) => {
+            let mut bx = MathBox::empty();
+            for child in children {
+                let child_box = layout_math(child, size, shaper, style, offset);
+                bx.ascent = bx.ascent.max(child_box.ascent);
+                bx.descent = bx.descent.max(child_box.descent);
+                let dx = bx.width;
+                bx.width += child_box.width;
+                bx.absorb(child_box, dx, 0.0);
+            }
+            if bx.ascent == 0.0 && bx.descent == 0.0 {
+                bx.ascent = size * 0.8;
+                bx.descent = size * 0.2;
+            }
+            // Stretchy fences: brackets around a tall row
+            // (matrix, fraction) are assembled from
+            // top/extension/middle/bottom pieces (⎛⎜⎝ etc.)
+            // stacked to the row height — the OpenType MATH
+            // glyph-assembly approach, without needing a MATH
+            // table in the font. Fences without pieces fall
+            // back to a scaled glyph.
+            let height = bx.ascent + bx.descent;
+            if height > size * 1.25 {
+                fn pieces(ch: char) -> Option<(char, char, Option<char>, char)> {
+                    // (top, extension, middle, bottom)
+                    Some(match ch {
+                        '(' => ('\u{239b}', '\u{239c}', None, '\u{239d}'),
+                        ')' => ('\u{239e}', '\u{239f}', None, '\u{23a0}'),
+                        '[' => ('\u{23a1}', '\u{23a2}', None, '\u{23a3}'),
+                        ']' => ('\u{23a4}', '\u{23a5}', None, '\u{23a6}'),
+                        '{' => ('\u{23a7}', '\u{23aa}', Some('\u{23a8}'), '\u{23a9}'),
+                        '}' => ('\u{23ab}', '\u{23aa}', Some('\u{23ac}'), '\u{23ad}'),
+                        '|' => ('\u{2502}', '\u{2502}', None, '\u{2502}'),
+                        _ => return None,
+                    })
+                }
+                let mut assembled: Vec<(Glyph, f32, f32)> = Vec::new();
+                for (g, x, y) in bx.glyphs.drain(..) {
+                    let is_fence = matches!(g.ch, '(' | ')' | '[' | ']' | '{' | '}' | '|')
+                        && (g.font_size - size).abs() < 0.01;
+                    if !is_fence {
+                        assembled.push((g, x, y));
+                        continue;
+                    }
+                    match pieces(g.ch) {
+                        Some((top, ext, mid, bottom)) => {
+                            let count = ((height / (size * 0.85)).ceil() as usize).clamp(2, 24);
+                            let step = height / count as f32;
+                            for i in 0..count {
+                                let ch = if i == 0 {
+                                    top
+                                } else if i == count - 1 {
+                                    bottom
+                                } else if i == count / 2 {
+                                    mid.unwrap_or(ext)
+                                } else {
+                                    ext
+                                };
+                                let mut piece_style = style.clone();
+                                piece_style.emphasis = false;
+                                if let Some(mut pg) = shaper
+                                    .shape(&ch.to_string(), size, false, &piece_style, 0)
+                                    .into_iter()
+                                    .next()
+                                    .filter(|pg| pg.glyph_id != 0)
+                                {
+                                    pg.annotation = true;
+                                    pg.char_offset = g.char_offset;
+                                    pg.char_len = 0;
+                                    assembled.push((pg, x, -bx.ascent + step * i as f32));
+                                } else {
+                                    // Font lacks the piece: scaled
+                                    // original glyph, once.
+                                    if i == 0 {
+                                        let mut scaled = g.clone();
+                                        let factor = (height / size).min(3.5);
+                                        scaled.font_size *= factor;
+                                        scaled.advance *= factor;
+                                        assembled.push((
+                                            scaled,
+                                            x,
+                                            -bx.ascent + (height - size * factor * 0.8) / 2.0,
+                                        ));
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        None => assembled.push((g, x, y)),
+                    }
+                }
+                bx.glyphs = assembled;
+            }
+            bx
+        }
+        MathNode::Frac(num, den) => {
+            let small = size * 0.72;
+            let num_box = layout_math(num, small, shaper, style, offset);
+            let den_box = layout_math(den, small, shaper, style, offset);
+            let pad = size * 0.18;
+            let width = num_box.width.max(den_box.width) + pad * 2.0;
+            let rule_y = -size * 0.28;
+            let gap = size * 0.12;
+            let rule_h = (size * 0.045).max(1.0);
+            let num_baseline = rule_y - gap - num_box.descent;
+            let den_baseline = rule_y + rule_h + gap + den_box.ascent;
+            let mut bx = MathBox {
+                width,
+                ascent: -(num_baseline - num_box.ascent),
+                descent: den_baseline + den_box.descent,
+                ..MathBox::empty()
+            };
+            let num_dx = (width - num_box.width) / 2.0;
+            bx.absorb(num_box, num_dx, num_baseline);
+            bx.rects.push((0.0, rule_y, width, rule_h));
+            let den_dx = (width - den_box.width) / 2.0;
+            bx.absorb(den_box, den_dx, den_baseline);
+            bx
+        }
+        MathNode::Sqrt(inner) | MathNode::Root(inner, _) => {
+            let index = match node {
+                MathNode::Root(_, index) => {
+                    Some(layout_math(index, size * 0.55, shaper, style, offset))
+                }
+                _ => None,
+            };
+            let inner_box = layout_math(inner, size, shaper, style, offset);
+            let radical = shaper.shape("√", size, false, style, *offset);
+            let rad_w = radical.first().map(|g| g.advance).unwrap_or(size * 0.6);
+            let index_w = index.as_ref().map(|b| b.width * 0.7).unwrap_or(0.0);
+            let gap = size * 0.1;
+            let rule_h = (size * 0.045).max(1.0);
+            let mut bx = MathBox {
+                width: index_w + rad_w + inner_box.width + gap,
+                ascent: inner_box.ascent + gap + rule_h,
+                descent: inner_box.descent,
+                ..MathBox::empty()
+            };
+            if let Some(index_box) = index {
+                let dy = -inner_box.ascent * 0.55;
+                bx.absorb(index_box, 0.0, dy);
+            }
+            for g in radical {
+                bx.glyphs.push((g, index_w, -inner_box.ascent));
+            }
+            let inner_dx = index_w + rad_w;
+            bx.rects.push((
+                inner_dx,
+                -(inner_box.ascent + gap),
+                inner_box.width + gap,
+                rule_h,
+            ));
+            bx.absorb(inner_box, inner_dx, 0.0);
+            bx
+        }
+        MathNode::Sup(base, sup) => {
+            let base_box = layout_math(base, size, shaper, style, offset);
+            let sup_box = layout_math(sup, size * 0.7, shaper, style, offset);
+            let raise = size * 0.45;
+            let mut bx = MathBox {
+                width: base_box.width + sup_box.width,
+                ascent: base_box.ascent.max(raise + sup_box.ascent),
+                descent: base_box.descent,
+                ..MathBox::empty()
+            };
+            let dx = base_box.width;
+            bx.absorb(base_box, 0.0, 0.0);
+            bx.absorb(sup_box, dx, -raise);
+            bx
+        }
+        MathNode::Sub(base, sub) => {
+            let base_box = layout_math(base, size, shaper, style, offset);
+            let sub_box = layout_math(sub, size * 0.7, shaper, style, offset);
+            let lower = size * 0.25;
+            let mut bx = MathBox {
+                width: base_box.width + sub_box.width,
+                ascent: base_box.ascent,
+                descent: base_box.descent.max(lower + sub_box.descent),
+                ..MathBox::empty()
+            };
+            let dx = base_box.width;
+            bx.absorb(base_box, 0.0, 0.0);
+            bx.absorb(sub_box, dx, lower);
+            bx
+        }
+        MathNode::SubSup(base, sub, sup) => {
+            let base_box = layout_math(base, size, shaper, style, offset);
+            let sub_box = layout_math(sub, size * 0.7, shaper, style, offset);
+            let sup_box = layout_math(sup, size * 0.7, shaper, style, offset);
+            let raise = size * 0.45;
+            let lower = size * 0.25;
+            let script_w = sub_box.width.max(sup_box.width);
+            let mut bx = MathBox {
+                width: base_box.width + script_w,
+                ascent: base_box.ascent.max(raise + sup_box.ascent),
+                descent: base_box.descent.max(lower + sub_box.descent),
+                ..MathBox::empty()
+            };
+            let dx = base_box.width;
+            bx.absorb(base_box, 0.0, 0.0);
+            bx.absorb(sup_box, dx, -raise);
+            bx.absorb(sub_box, dx, lower);
+            bx
+        }
+        MathNode::UnderOver { base, under, over } => {
+            // Large operators get a bigger base glyph; scripts
+            // centre over/under it instead of sitting at the
+            // upper/lower right like msup/msub.
+            let base_text = match base.as_ref() {
+                MathNode::Text(t) => t.trim().to_string(),
+                _ => String::new(),
+            };
+            let large_op = base_text.chars().count() == 1
+                && base_text
+                    .chars()
+                    .next()
+                    .is_some_and(|c| "∑∏∫∮∬∭⋃⋂⨁⨂".contains(c));
+            let base_size = if large_op { size * 1.35 } else { size };
+            let base_box = layout_math(base, base_size, shaper, style, offset);
+            let under_box = under
+                .as_ref()
+                .map(|n| layout_math(n, size * 0.7, shaper, style, offset));
+            let over_box = over
+                .as_ref()
+                .map(|n| layout_math(n, size * 0.7, shaper, style, offset));
+            let width = base_box
+                .width
+                .max(under_box.as_ref().map(|b| b.width).unwrap_or(0.0))
+                .max(over_box.as_ref().map(|b| b.width).unwrap_or(0.0));
+            let gap = size * 0.08;
+            let over_h = over_box
+                .as_ref()
+                .map(|b| b.ascent + b.descent + gap)
+                .unwrap_or(0.0);
+            let under_h = under_box
+                .as_ref()
+                .map(|b| b.ascent + b.descent + gap)
+                .unwrap_or(0.0);
+            let mut bx = MathBox {
+                width,
+                ascent: base_box.ascent + over_h,
+                descent: base_box.descent + under_h,
+                ..MathBox::empty()
+            };
+            if let Some(over_box) = over_box {
+                let dx = (width - over_box.width) / 2.0;
+                let dy = -(base_box.ascent + gap + over_box.descent);
+                bx.absorb(over_box, dx, dy);
+            }
+            let base_dx = (width - base_box.width) / 2.0;
+            bx.absorb(base_box, base_dx, 0.0);
+            if let Some(under_box) = under_box {
+                let dx = (width - under_box.width) / 2.0;
+                // Base descent is not in scope after absorb; use
+                // the box descent minus the under script height.
+                let dy = bx.descent - under_h + gap + under_box.ascent;
+                bx.absorb(under_box, dx, dy);
+            }
+            bx
+        }
+        MathNode::Table {
+            rows,
+            column_align,
+            cell_align,
+        } => {
+            let cell_size = size * 0.85;
+            let mut grid: Vec<Vec<MathBox>> = rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|cell| layout_math(cell, cell_size, shaper, style, offset))
+                        .collect()
+                })
+                .collect();
+            let cols = grid.iter().map(|r| r.len()).max().unwrap_or(0);
+            let col_w: Vec<f32> = (0..cols)
+                .map(|c| {
+                    grid.iter()
+                        .filter_map(|r| r.get(c))
+                        .map(|b| b.width)
+                        .fold(0.0f32, f32::max)
+                })
+                .collect();
+            let row_h: Vec<f32> = grid
+                .iter()
+                .map(|r| {
+                    r.iter()
+                        .map(|b| b.ascent + b.descent)
+                        .fold(cell_size, f32::max)
+                })
+                .collect();
+            let col_gap = size * 0.45;
+            let row_gap = size * 0.18;
+            let width: f32 = col_w.iter().sum::<f32>() + col_gap * cols.saturating_sub(1) as f32;
+            let height: f32 =
+                row_h.iter().sum::<f32>() + row_gap * grid.len().saturating_sub(1) as f32;
+            // Baseline through the vertical centre, like a
+            // bracketed matrix in running text.
+            let ascent = height / 2.0 + size * 0.3;
+            let mut bx = MathBox {
+                width,
+                ascent,
+                descent: height - ascent + size * 0.6,
+                ..MathBox::empty()
+            };
+            let mut y_top = -ascent;
+            for (r, row) in grid.iter_mut().enumerate() {
+                let mut x = 0.0;
+                for (c, cell) in row.iter_mut().enumerate() {
+                    let cell = std::mem::replace(cell, MathBox::empty());
+                    let align = cell_align
+                        .get(r)
+                        .and_then(|row| row.get(c))
+                        .and_then(|a| a.as_deref())
+                        .or_else(|| column_align.get(c).map(|a| a.as_str()))
+                        .unwrap_or("center");
+                    let dx = x + match align {
+                        "left" => 0.0,
+                        "right" => (col_w[c] - cell.width).max(0.0),
+                        _ => (col_w[c] - cell.width) / 2.0,
+                    };
+                    let dy = y_top + (row_h[r] - (cell.ascent + cell.descent)) / 2.0 + cell.ascent;
+                    bx.absorb(cell, dx, dy);
+                    x += col_w[c] + col_gap;
+                }
+                y_top += row_h[r] + row_gap;
+            }
+            bx
+        }
+    }
+}
+
+/// Typeset a `<math>` element into an item. Falls back to the
+/// flattened text when the markup yields no glyphs.
+fn math_item(
+    markup: &str,
+    size: f32,
+    vertical: bool,
+    max_width: f32,
+    shaper: &mut Shaper,
+    style: &RunStyle,
+    base_offset: usize,
+) -> Option<Item> {
+    let root = parse_math_elems(markup)?;
+    let node = math_node(&root);
+    let mut offset = base_offset;
+    let mut bx = layout_math(&node, size, shaper, style, &mut offset);
+    if bx.glyphs.is_empty() || bx.width <= 0.0 {
+        return None;
+    }
+    // A formula too wide for a vertical column is set sideways
+    // (rotated), like a long Latin run, instead of shrinking to
+    // illegibility. Otherwise keep it inside the page by
+    // shrinking uniformly.
+    let sideways = vertical && bx.width > size * 1.7;
+    if !sideways && bx.width > max_width && max_width > 0.0 {
+        bx.scale(max_width / bx.width);
+    }
+    let height = bx.ascent + bx.descent;
+    let (advance, cross) = if sideways {
+        (bx.width, height)
+    } else if vertical {
+        (height, bx.width)
+    } else {
+        (bx.width, height)
+    };
+    Some(Item::Math {
+        glyphs: bx.glyphs,
+        rects: bx.rects,
+        width: bx.width,
+        ascent: bx.ascent,
+        height,
+        advance,
+        cross,
+        sideways,
+        color: style.color,
+    })
+}
+
+/// Push an item, inserting a quarter-em space at a
+/// Japanese/Latin boundary （和欧間隔の四分空き）. 縦中横 and
+/// sideways digit runs in vertical text stay tight against
+/// the surrounding kanji （第12章）.
+fn push_spaced(items: &mut Vec<Item>, item: Item, size: f32, vertical: bool, autospace: bool) {
+    let prev = items
+        .iter()
+        .rev()
+        .find(|i| !matches!(i, Item::Indent(_) | Item::Space(_) | Item::Hyphen { .. }));
+    let spaced = autospace
+        && match (prev, item.first_char()) {
+            (Some(prev), Some(next)) => {
+                !matches!(prev, Item::Tcy { .. })
+                    && !(vertical
+                        && matches!(&item, Item::Sideways(g) if g.first().is_some_and(|g| g.ch.is_ascii_digit())))
+                    && prev
+                        .last_char()
+                        .is_some_and(|a| cjk_latin_boundary(a, next))
+            }
+            _ => false,
+        };
+    if spaced {
+        items.push(Item::Space(size * 0.25));
+    }
+    items.push(item);
+}
+
+/// Split vertical text into items, combining 1-2 digit runs as 縦中横.
+fn push_vertical_text(
+    shaper: &mut Shaper,
+    text: &str,
+    size: f32,
+    style: &RunStyle,
+    base_offset: usize,
+    items: &mut Vec<Item>,
+) {
+    let mut run = String::new();
+    let mut run_offset = base_offset;
+    let mut consumed = 0usize;
+    let mut chars = text.chars().peekable();
+    let flush =
+        |shaper: &mut Shaper, run: &mut String, run_offset: usize, items: &mut Vec<Item>| {
+            if !run.is_empty() {
+                for g in shaper.shape(run, size, true, style, run_offset) {
+                    match g.ch {
+                        // Keep blanks as space: ASCII space is narrow,
+                        // full-width space is one cell.
+                        ' ' => items.push(Item::Space(size * 0.3)),
+                        '\u{3000}' => items.push(Item::Space(size)),
+                        _ => push_spaced(items, Item::Glyph(g), size, true, style.autospace),
+                    }
+                }
+                run.clear();
+            }
+        };
+    while let Some(c) = chars.next() {
+        if c.is_ascii_digit() {
+            let digit_offset = base_offset + consumed;
+            let mut digits = String::new();
+            digits.push(c);
+            consumed += 1;
+            while let Some(&n) = chars.peek() {
+                if n.is_ascii_digit() {
+                    digits.push(chars.next().unwrap());
+                    consumed += 1;
+                } else {
+                    break;
+                }
+            }
+            flush(shaper, &mut run, run_offset, items);
+            if digits.len() <= 2 {
+                items.push(shaper.shape_tcy(&digits, size, style, digit_offset));
+            } else {
+                items.push(Item::Sideways(shaper.shape(
+                    &digits,
+                    size,
+                    false,
+                    style,
+                    digit_offset,
+                )));
+            }
+            run_offset = base_offset + consumed;
+        } else {
+            if run.is_empty() {
+                run_offset = base_offset + consumed;
+            }
+            run.push(c);
+            consumed += 1;
+        }
+    }
+    flush(shaper, &mut run, run_offset, items);
+}
+
+/// Split horizontal text into items, grouping ASCII word runs into
+/// unbreakable items so lines break at spaces (not mid-word).
+/// Shaping happens on the whole run first, preserving kerning and
+/// ligatures; grouping is by glyph class afterwards.
+fn push_horizontal_text(
+    shaper: &mut Shaper,
+    text: &str,
+    size: f32,
+    style: &RunStyle,
+    base_offset: usize,
+    items: &mut Vec<Item>,
+) {
+    // Soft hyphens (U+00AD) are author-supplied break points:
+    // shape each side separately and join with a hyphen marker
+    // that only draws when the line actually breaks there.
+    // `hyphens: none` suppresses even these.
+    let mut offset = base_offset;
+    let mut first = true;
+    for part in text.split('\u{00ad}') {
+        if !first && style.hyphens {
+            if let Some(mut hyphen) = shaper.shape("-", size, false, style, 0).into_iter().next() {
+                hyphen.annotation = true;
+                hyphen.char_len = 0;
+                hyphen.char_offset = offset;
+                items.push(Item::Hyphen {
+                    glyph: hyphen,
+                    active: false,
+                });
+            }
+        }
+        first = false;
+        let glyphs = shaper.shape(part, size, false, style, offset);
+        offset += part.chars().count() + 1; // +1 for the soft hyphen
+        let mut word: Vec<Glyph> = Vec::new();
+        for g in glyphs {
+            if style.break_all {
+                push_spaced(items, Item::Glyph(g), size, false, style.autospace);
+            } else if g.ch.is_ascii_graphic() {
+                word.push(g);
+            } else {
+                if !word.is_empty() {
+                    push_word(shaper, std::mem::take(&mut word), size, style, items);
+                }
+                push_spaced(items, Item::Glyph(g), size, false, style.autospace);
+            }
+        }
+        if !word.is_empty() {
+            push_word(shaper, word, size, style, items);
+        }
+    }
+}
+
+/// Push one Latin word, pre-split at conservative hyphenation
+/// points (see [`hyphen_points`]) joined by zero-width
+/// [`Item::Hyphen`] markers. The line breaker only breaks there
+/// when the alternative is a badly underfull line or overflow.
+fn push_word(
+    shaper: &mut Shaper,
+    word: Vec<Glyph>,
+    size: f32,
+    style: &RunStyle,
+    items: &mut Vec<Item>,
+) {
+    let chars: Vec<char> = word.iter().map(|g| g.ch).collect();
+    let (limit_word, limit_before, limit_after) = style.hyphenate_limit_chars;
+    let points = if style.hyphens && chars.len() >= limit_word {
+        hyphen_points(&chars)
+            .into_iter()
+            .filter(|&pt| pt >= limit_before && chars.len() - pt >= limit_after)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if points.is_empty() || word.iter().any(|g| g.char_len != 1) {
+        push_spaced(items, Item::Sideways(word), size, false, style.autospace);
+        return;
+    }
+    let hyphen_text = style.hyphenate_character.as_deref().unwrap_or("-");
+    let mut hyphen = shaper
+        .shape(hyphen_text, size, false, style, 0)
+        .into_iter()
+        .next();
+    if let Some(h) = &mut hyphen {
+        h.annotation = true;
+        h.char_len = 0;
+    }
+    let Some(hyphen) = hyphen else {
+        push_spaced(items, Item::Sideways(word), size, false, style.autospace);
+        return;
+    };
+    let mut start = 0usize;
+    for point in points {
+        push_spaced(
+            items,
+            Item::Sideways(word[start..point].to_vec()),
+            size,
+            false,
+            style.autospace,
+        );
+        let mut glyph = hyphen.clone();
+        glyph.char_offset = word[point].char_offset;
+        items.push(Item::Hyphen {
+            glyph,
+            active: false,
+        });
+        start = point;
+    }
+    push_spaced(
+        items,
+        Item::Sideways(word[start..].to_vec()),
+        size,
+        false,
+        style.autospace,
+    );
+}
+
+/// Conservative hyphenation points for a Latin word, as char
+/// indices to break before. No dictionary: only breaks that are
+/// almost always right in English — between doubled consonants
+/// (let-ter), between consonant clusters flanked by vowels
+/// (con-serv-ative, har-bours), and before common suffixes
+/// (hyphen-ation). At least three letters stay on each side and
+/// points are at least three letters apart. Words under eight
+/// letters, or containing anything but ASCII letters, never split.
+fn hyphen_points(word: &[char]) -> Vec<usize> {
+    if word.len() < 8 || !word.iter().all(|c| c.is_ascii_alphabetic()) {
+        return Vec::new();
+    }
+    let lower: Vec<char> = word.iter().map(|c| c.to_ascii_lowercase()).collect();
+    let vowel = |c: char| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u');
+    let consonant = |c: char| c.is_ascii_alphabetic() && !vowel(c) && c != 'y';
+    // Digraphs that must not be split apart.
+    let digraph = |a: char, b: char| {
+        matches!(
+            (a, b),
+            ('c', 'h')
+                | ('s', 'h')
+                | ('t', 'h')
+                | ('p', 'h')
+                | ('c', 'k')
+                | ('n', 'g')
+                | ('q', 'u')
+        )
+    };
+    const SUFFIXES: &[&str] = &[
+        "tion", "sion", "ness", "ment", "able", "ible", "ingly", "edly", "ing", "est",
+    ];
+    let mut points = Vec::new();
+    for i in 3..=lower.len() - 3 {
+        let (prev, next) = (lower[i - 1], lower[i]);
+        let doubled = prev == next && consonant(prev);
+        let cluster = consonant(prev)
+            && consonant(next)
+            && !digraph(prev, next)
+            && vowel(lower[i - 2])
+            && vowel(lower[i + 1]);
+        let suffix = i >= 4
+            && SUFFIXES.iter().any(|suf| {
+                lower[i..].iter().collect::<String>().starts_with(suf)
+                    && lower.len() - i >= suf.len()
+            });
+        if (doubled || cluster || suffix)
+            && points
+                .last()
+                .map(|&last: &usize| i - last >= 3)
+                .unwrap_or(true)
+        {
+            points.push(i);
+        }
+    }
+    points
+}
+
+/// Decoded-image caps. EPUBs are untrusted input: a small
+/// compressed file must not expand into a gigapixel bitmap
+/// (decompression bomb). 8192px sides and a 128 MiB allocation
+/// ceiling are far above any page illustration.
+const MAX_IMAGE_DIMENSION: u32 = 8192;
+const MAX_IMAGE_ALLOC: u64 = 128 * 1024 * 1024;
+/// SVG documents above this size, or with more elements than
+/// this, are not rendered (parser CPU/memory guard).
+const MAX_SVG_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SVG_ELEMENTS: usize = 100_000;
+
+/// Cached SVG font database: (db, families covered, bold covered,
+/// italic covered). Rebuilt only when a document asks for more.
+type SvgFontCache = Option<(
+    Arc<resvg::usvg::fontdb::Database>,
+    std::collections::HashSet<String>,
+    bool,
+    bool,
+)>;
+
+/// Shared image decoding for reflow layout and fixed-layout
+/// display lists (`catalog::fixed_layout_spread_page`): one
+/// path, so both inherit the same format support (raster, SVG/
+/// SVGZ, AVIF) and the same security caps above. `None` on any
+/// failure; callers drop the image, never the page or book.
+pub(crate) fn decode_image(
+    bytes: &[u8],
+    svg_fonts: Option<&Arc<resvg::usvg::fontdb::Database>>,
+) -> Option<Arc<DecodedImage>> {
+    if let Some(svg) = decode_svg(bytes, svg_fonts) {
+        return Some(svg);
+    }
+    if let Some(avif) = decode_avif(bytes) {
+        return Some(avif);
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_ALLOC);
+    reader.limits(limits);
+    let img = reader.decode().ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(Arc::new(DecodedImage {
+        width,
+        height,
+        rgba: premultiply(img.into_raw()),
+    }))
+}
+
+/// Premultiply alpha: display-list consumers (tiny-skia) expect it.
+fn premultiply(mut rgba: Vec<u8>) -> Vec<u8> {
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let a = px[3] as u32;
+        px[0] = (px[0] as u32 * a / 255) as u8;
+        px[1] = (px[1] as u32 * a / 255) as u8;
+        px[2] = (px[2] as u32 * a / 255) as u8;
+    }
+    rgba
+}
+
+/// Decode an AVIF still image with av1oxide (pure-Rust AV1
+/// decoder, BSD-2-Clause; no C codec or system library).
+/// Returns None for non-AVIF input. The same caps as other
+/// raster formats apply: the decoder is told the pixel and
+/// allocation ceilings up front, and the result is checked
+/// again before use. Animated AVIS sequences decode to their
+/// first frame only through the still-image path; a sequence
+/// that has no still item is rejected.
+#[cfg(not(feature = "avif"))]
+fn decode_avif(_bytes: &[u8]) -> Option<Arc<DecodedImage>> {
+    // Built without the `avif` feature: dimensions are still
+    // reported from the ispe box, pixels are not decoded.
+    None
+}
+
+#[cfg(feature = "avif")]
+fn decode_avif(bytes: &[u8]) -> Option<Arc<DecodedImage>> {
+    if !av1oxide::avif::probe(bytes) {
+        return None;
+    }
+    let config = av1oxide::avif::AvifDecodeConfig {
+        // Layout may already run chapters in parallel; keep
+        // image decoding single-threaded to bound memory.
+        n_threads: 1,
+        max_pixels: (MAX_IMAGE_DIMENSION as u64) * (MAX_IMAGE_DIMENSION as u64),
+        allocation_limit: Some(MAX_IMAGE_ALLOC as usize),
+        ..Default::default()
+    };
+    let img = av1oxide::avif::decode_with(bytes, &config).ok()?;
+    if img.width() > MAX_IMAGE_DIMENSION || img.height() > MAX_IMAGE_DIMENSION {
+        return None;
+    }
+    let rgba = img.to_rgba8().ok()?;
+    if rgba.pixels.len() != (rgba.width as usize) * (rgba.height as usize) * 4 {
+        return None;
+    }
+    Some(Arc::new(DecodedImage {
+        width: rgba.width,
+        height: rgba.height,
+        rgba: premultiply(rgba.pixels),
+    }))
+}
+
+/// Rasterise an SVG image with resvg (tiny-skia based). Returns
+/// None for non-SVG input. Rendered at intrinsic size, capped at
+/// 1600px on the long side; pixmap data is premultiplied RGBA.
+/// `<text>` elements resolve fonts from `svg_fonts` (the engine's
+/// font database, system + embedded faces) when provided.
+fn decode_svg(
+    bytes: &[u8],
+    svg_fonts: Option<&Arc<resvg::usvg::fontdb::Database>>,
+) -> Option<Arc<DecodedImage>> {
+    // SVGZ is gzip-compressed SVG; expand bounded, then treat
+    // as SVG. The cap is on the expanded size, so a zip bomb
+    // cannot grow past the plain-SVG limit.
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        use std::io::Read;
+        let mut expanded = Vec::new();
+        flate2::read::GzDecoder::new(bytes)
+            .take(MAX_SVG_BYTES as u64 + 1)
+            .read_to_end(&mut expanded)
+            .ok()?;
+        if expanded.len() > MAX_SVG_BYTES {
+            return None;
+        }
+        return decode_svg(&expanded, svg_fonts);
+    }
+    if bytes.len() > MAX_SVG_BYTES {
+        return None;
+    }
+    let head = &bytes[..bytes.len().min(1024)];
+    let head = String::from_utf8_lossy(head);
+    if !head.contains("<svg") {
+        return None;
+    }
+    if bytes.iter().filter(|&&b| b == b'<').count() > MAX_SVG_ELEMENTS {
+        return None;
+    }
+    // SECURITY: usvg's default image-href resolver treats hrefs as
+    // local file paths and reads them from disk, so a crafted EPUB
+    // could display arbitrary local image files. Only data: URIs
+    // with raster payloads are honoured; string hrefs (paths,
+    // file://, http://, archive-relative) resolve to nothing, and
+    // nested SVG data URIs are rejected so sub-documents cannot
+    // recurse. Scripts, event handlers and foreignObject are
+    // never executed/rendered by usvg in the first place.
+    let image_href = resvg::usvg::ImageHrefResolver {
+        resolve_data: Box::new(|mime, data, _, _| {
+            if data.len() > MAX_SVG_BYTES {
+                return None;
+            }
+            match mime {
+                "image/jpg" | "image/jpeg" => Some(resvg::usvg::ImageKind::JPEG(data)),
+                "image/png" => Some(resvg::usvg::ImageKind::PNG(data)),
+                "image/gif" => Some(resvg::usvg::ImageKind::GIF(data)),
+                "image/webp" => Some(resvg::usvg::ImageKind::WEBP(data)),
+                _ => None,
+            }
+        }),
+        resolve_string: Box::new(|_, _, _| None),
+    };
+    let empty_db = Arc::new(resvg::usvg::fontdb::Database::new());
+    let db = svg_fonts.cloned().unwrap_or(empty_db);
+    let font_resolver = resvg::usvg::FontdbResolver::new(move || db);
+    let resolvers = resvg::usvg::Resolvers {
+        image_href,
+        font: &font_resolver,
+    };
+    let options = resvg::usvg::Options {
+        max_depth: 256,
+        ..Default::default()
+    };
+    let tree = resvg::usvg::Tree::from_data(bytes, &options, &resolvers).ok()?;
+    let size = tree.size();
+    let scale = (1600.0 / size.width().max(size.height())).min(1.0);
+    let w = (size.width() * scale).ceil().max(1.0) as u32;
+    let h = (size.height() * scale).ceil().max(1.0) as u32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h)?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    Some(Arc::new(DecodedImage {
+        width: w,
+        height: h,
+        rgba: pixmap.take(),
+    }))
+}
+
+/// True when the bytes look like an SVG containing `<text>`, so
+/// the font database copy is only built when actually needed.
+fn svg_has_text(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    text.contains("<svg") && text.contains("<text")
+}
+
+/// Font families an SVG document asks for (`font-family`
+/// attributes and style declarations), lowercased.
+fn svg_font_families(bytes: &[u8]) -> std::collections::HashSet<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut families = std::collections::HashSet::new();
+    for marker in ["font-family=", "font-family:"] {
+        let mut rest = text.as_ref();
+        while let Some(pos) = rest.find(marker) {
+            rest = &rest[pos + marker.len()..];
+            let value = rest.trim_start_matches(['"', '\'', ' ']);
+            let end = value.find(['"', '\'', ';', '}']).unwrap_or(value.len());
+            for family in value[..end].split(',') {
+                let family = family.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+                if !family.is_empty() {
+                    families.insert(family);
+                }
+            }
+        }
+    }
+    families
+}
+
+/// Whether an SVG document asks for bold / italic text
+/// (`font-weight` / `font-style` attributes and declarations).
+/// Only then are the heavy bold/italic CJK collections loaded
+/// into the SVG font database.
+fn svg_font_emphasis(bytes: &[u8]) -> (bool, bool) {
+    let text = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+    let bold = [
+        "font-weight=\"bold\"",
+        "font-weight='bold'",
+        "font-weight:bold",
+        "font-weight: bold",
+        "font-weight=\"700\"",
+        "font-weight:700",
+        "font-weight: 700",
+        "font-weight=\"800\"",
+        "font-weight:800",
+        "font-weight=\"900\"",
+        "font-weight:900",
+    ]
+    .iter()
+    .any(|m| text.contains(m));
+    let italic = [
+        "font-style=\"italic\"",
+        "font-style='italic'",
+        "font-style:italic",
+        "font-style: italic",
+        "font-style=\"oblique\"",
+        "font-style:oblique",
+    ]
+    .iter()
+    .any(|m| text.contains(m));
+    (bold, italic)
+}
+
+/// Copy only the faces SVG `<text>` can actually select into a
+/// usvg fontdb. RSS matters here: every system collection copied
+/// in (Noto CJK TTCs are 18-27 MiB each) gets parsed face by
+/// face, touching pages across the whole file, so copying
+/// "every CJK/generic face" cost ~20 MiB of RSS for one badge.
+/// Instead: embedded faces always (shared bytes), system faces
+/// only for families the document (or the book settings) names,
+/// generic keywords resolved to their single target family, and
+/// at most one CJK fallback file when nothing named covers
+/// Japanese. Bold/italic collections load only when the
+/// document asks for them. Built once per layout and cached by
+/// the caller; the family set accumulates across documents.
+fn build_svg_font_db(
+    fs: &FontSystem,
+    wanted: &std::collections::HashSet<String>,
+    bold: bool,
+    italic: bool,
+) -> Arc<resvg::usvg::fontdb::Database> {
+    use cosmic_text::fontdb::Source as Src;
+    use resvg::usvg::fontdb::Source as Dst;
+    let mut db = resvg::usvg::fontdb::Database::new();
+    // Resolve generic keywords to their target family; named
+    // families pass through.
+    let generics: [(&str, Family); 5] = [
+        ("serif", Family::Serif),
+        ("sans-serif", Family::SansSerif),
+        ("monospace", Family::Monospace),
+        ("cursive", Family::Cursive),
+        ("fantasy", Family::Fantasy),
+    ];
+    let mut targets: std::collections::HashSet<String> = Default::default();
+    let mut wants_generic_or_none = wanted.is_empty();
+    for name in wanted {
+        match generics.iter().find(|(kw, _)| kw == name) {
+            Some((_, family)) => {
+                wants_generic_or_none = true;
+                targets.insert(fs.db().family_name(family).to_ascii_lowercase());
+            }
+            None => {
+                targets.insert(name.clone());
+            }
+        }
+    }
+    let face_key = |face: &cosmic_text::fontdb::FaceInfo| match &face.source {
+        Src::File(path) | Src::SharedFile(path, _) => format!("file:{}", path.display()),
+        Src::Binary(arc) => format!("bin:{:p}", Arc::as_ptr(arc)),
+    };
+    // One CJK fallback file (regular, upright, serif preferred)
+    // when the named families may not cover Japanese glyphs.
+    let named_covers_cjk = fs.db().faces().any(|face| {
+        face.families.iter().any(|(name, _)| {
+            let name = name.to_ascii_lowercase();
+            targets.contains(&name)
+                && (name.ends_with("cjk jp") || name.contains("mincho") || name.contains("gothic"))
+        })
+    });
+    let fallback_key = if wants_generic_or_none || !named_covers_cjk {
+        let mut candidates: Vec<_> = fs
+            .db()
+            .faces()
+            .filter(|face| {
+                face.weight.0 <= 500
+                    && face.style == cosmic_text::fontdb::Style::Normal
+                    && face.families.iter().any(|(name, _)| {
+                        let name = name.to_ascii_lowercase();
+                        name.ends_with("cjk jp")
+                            || name.contains("mincho")
+                            || name.contains("gothic")
+                    })
+            })
+            .collect();
+        candidates.sort_by_key(|face| {
+            let serif = face.families.iter().any(|(name, _)| {
+                let name = name.to_ascii_lowercase();
+                name.contains("serif") || name.contains("mincho")
+            });
+            !serif
+        });
+        candidates.first().map(|face| face_key(face))
+    } else {
+        None
+    };
+    let mut seen: std::collections::HashSet<String> = Default::default();
+    for face in fs.db().faces() {
+        let embedded = matches!(face.source, Src::Binary(_));
+        if !embedded {
+            // Skip heavy emphasis collections unless asked for.
+            if face.weight.0 >= 600 && !bold {
+                continue;
+            }
+            if face.style != cosmic_text::fontdb::Style::Normal && !italic {
+                continue;
+            }
+            let named = face
+                .families
+                .iter()
+                .any(|(name, _)| targets.contains(&name.to_ascii_lowercase()));
+            if !named && fallback_key.as_deref() != Some(face_key(face).as_str()) {
+                continue;
+            }
+        }
+        if !seen.insert(face_key(face)) {
+            continue;
+        }
+        let source = match &face.source {
+            Src::Binary(arc) => Dst::Binary(arc.clone()),
+            // SharedFile (mmap) instead of File: usvg's resolver
+            // copies File sources wholesale on load, which for a
+            // 26 MiB CJK collection is the RSS spike. System font
+            // files are local trusted input, and fontdb itself
+            // mmaps them under its memmap feature.
+            Src::File(path) => std::fs::File::open(path)
+                .and_then(|file| {
+                    // SAFETY: same contract as fontdb's own mmap
+                    // loading of system fonts; the file is a local
+                    // font, not book-controlled content.
+                    unsafe { memmap2::Mmap::map(&file) }
+                })
+                .map(|mmap| Dst::SharedFile(path.clone(), Arc::new(mmap)))
+                .unwrap_or_else(|_| Dst::File(path.clone())),
+            Src::SharedFile(path, arc) => Dst::SharedFile(path.clone(), arc.clone()),
+        };
+        db.load_font_source(source);
+    }
+    type Setter = fn(&mut resvg::usvg::fontdb::Database, String);
+    for (family, set) in [
+        (
+            Family::Serif,
+            resvg::usvg::fontdb::Database::set_serif_family::<String> as Setter,
+        ),
+        (
+            Family::SansSerif,
+            resvg::usvg::fontdb::Database::set_sans_serif_family::<String>,
+        ),
+        (
+            Family::Monospace,
+            resvg::usvg::fontdb::Database::set_monospace_family::<String>,
+        ),
+        (
+            Family::Cursive,
+            resvg::usvg::fontdb::Database::set_cursive_family::<String>,
+        ),
+        (
+            Family::Fantasy,
+            resvg::usvg::fontdb::Database::set_fantasy_family::<String>,
+        ),
+    ] {
+        let name = fs.db().family_name(&family).to_string();
+        let present = db
+            .faces()
+            .any(|face| face.families.iter().any(|(n, _)| *n == name));
+        if present {
+            set(&mut db, name);
+        } else {
+            // usvg's resolver always appends the serif generic
+            // as fallback; point absent generics at a present
+            // family (CJK preferred) instead of loading the
+            // generic target collection just for that.
+            let present = db
+                .faces()
+                .flat_map(|face| face.families.iter().map(|(n, _)| n.clone()))
+                .collect::<Vec<_>>();
+            let pick = present
+                .iter()
+                .find(|n| n.to_ascii_lowercase().ends_with("cjk jp"))
+                .or_else(|| present.first());
+            if let Some(pick) = pick {
+                set(&mut db, pick.clone());
+            }
+        }
+    }
+    Arc::new(db)
+}
+
+fn apply_text_transform(text: &str, style: &ComputedStyle) -> String {
+    use crate::css::TextTransform;
+    if style.small_caps {
+        // Case conversion happens per-run in push_styled_text so
+        // originally-lowercase letters can shrink; keep text as-is.
+        return text.to_string();
+    }
+    match style.text_transform {
+        TextTransform::None => text.to_string(),
+        TextTransform::Uppercase => text.to_uppercase(),
+        TextTransform::Lowercase => text.to_lowercase(),
+        TextTransform::FullWidth => text
+            .chars()
+            .map(|c| match c {
+                '!'..='~' => char::from_u32(c as u32 + 0xFEE0).unwrap_or(c),
+                ' ' => '\u{3000}',
+                _ => c,
+            })
+            .collect(),
+        TextTransform::Capitalize => {
+            let mut out = String::with_capacity(text.len());
+            let mut word_start = true;
+            for c in text.chars() {
+                if c.is_alphanumeric() {
+                    if word_start {
+                        out.extend(c.to_uppercase());
+                    } else {
+                        out.push(c);
+                    }
+                    word_start = false;
+                } else {
+                    out.push(c);
+                    word_start = true;
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Marker text for one list item under `list-style-type`.
+/// Ordered counters advance even when the marker is suppressed
+/// only for `none` (CSS still counts, it just does not paint).
+fn list_marker(style: Option<&str>, in_ol: bool, counter: &mut usize) -> String {
+    fn alpha(mut n: usize, upper: bool) -> String {
+        let mut out = String::new();
+        while n > 0 {
+            n -= 1;
+            let c = (b'a' + (n % 26) as u8) as char;
+            out.push(if upper { c.to_ascii_uppercase() } else { c });
+            n /= 26;
+        }
+        out.chars().rev().collect()
+    }
+    fn roman(mut n: usize, upper: bool) -> String {
+        let table = [
+            (1000, "m"),
+            (900, "cm"),
+            (500, "d"),
+            (400, "cd"),
+            (100, "c"),
+            (90, "xc"),
+            (50, "l"),
+            (40, "xl"),
+            (10, "x"),
+            (9, "ix"),
+            (5, "v"),
+            (4, "iv"),
+            (1, "i"),
+        ];
+        let mut out = String::new();
+        for (value, numeral) in table {
+            while n >= value {
+                out.push_str(numeral);
+                n -= value;
+            }
+        }
+        if upper {
+            out.to_ascii_uppercase()
+        } else {
+            out
+        }
+    }
+    fn cjk(n: usize) -> String {
+        const DIGITS: [&str; 10] = ["〇", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+        if n == 0 {
+            return DIGITS[0].to_string();
+        }
+        if n < 10 {
+            return DIGITS[n].to_string();
+        }
+        if n < 20 {
+            return format!("十{}", if n == 10 { "" } else { DIGITS[n - 10] });
+        }
+        if n < 100 {
+            return format!(
+                "{}十{}",
+                DIGITS[n / 10],
+                if n.is_multiple_of(10) {
+                    ""
+                } else {
+                    DIGITS[n % 10]
+                }
+            );
+        }
+        n.to_string()
+    }
+    // String markers and symbols() cycle through their glyphs.
+    if let Some(raw) = style {
+        let raw = raw.trim();
+        if raw.starts_with(['"', '\'']) {
+            *counter += 1;
+            return crate::css::unquote_pub(raw);
+        }
+        if raw.to_ascii_lowercase().starts_with("symbols(") {
+            let glyphs: Vec<String> = crate::css::split_value_tokens_pub(
+                raw.trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == '(')
+                    .trim_end_matches(')'),
+            )
+            .into_iter()
+            .filter(|t| t.starts_with(['"', '\'']))
+            .map(|t| crate::css::unquote_pub(&t))
+            .collect();
+            if !glyphs.is_empty() {
+                *counter += 1;
+                return glyphs[(*counter - 1) % glyphs.len()].clone();
+            }
+        }
+    }
+    match style {
+        Some("none") => {
+            if in_ol {
+                *counter += 1;
+            }
+            String::new()
+        }
+        Some("disc") => "•".to_string(),
+        Some("circle") => "○".to_string(),
+        Some("square") => "■".to_string(),
+        Some("decimal") | Some("decimal-leading-zero") => {
+            *counter += 1;
+            if style == Some("decimal-leading-zero") {
+                format!("{:02}.", *counter)
+            } else {
+                format!("{}.", *counter)
+            }
+        }
+        Some("lower-alpha") | Some("lower-latin") => {
+            *counter += 1;
+            format!("{}.", alpha(*counter, false))
+        }
+        Some("upper-alpha") | Some("upper-latin") => {
+            *counter += 1;
+            format!("{}.", alpha(*counter, true))
+        }
+        Some("lower-roman") => {
+            *counter += 1;
+            format!("{}.", roman(*counter, false))
+        }
+        Some("upper-roman") => {
+            *counter += 1;
+            format!("{}.", roman(*counter, true))
+        }
+        Some("cjk-ideographic") | Some("cjk-decimal") => {
+            *counter += 1;
+            format!("{}、", cjk(*counter))
+        }
+        Some("hiragana") => {
+            *counter += 1;
+            const KANA: &str = "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをん";
+            let c = KANA.chars().nth((*counter - 1) % 46).unwrap_or('あ');
+            format!("{c}、")
+        }
+        Some("katakana") => {
+            *counter += 1;
+            const KANA: &str = "アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワヲン";
+            let c = KANA.chars().nth((*counter - 1) % 46).unwrap_or('ア');
+            format!("{c}、")
+        }
+        _ if in_ol => {
+            *counter += 1;
+            format!("{}.", *counter)
+        }
+        _ => "・".to_string(),
+    }
+}
+
+// ---------- Box paint / padding / position helpers ----------
+
+/// Padding + border insets in abstract axes:
+/// (inline_start, inline_end, cross_start, cross_end).
+fn box_insets(style: &ComputedStyle, vertical: bool) -> (f32, f32, f32, f32) {
+    let p = style.padding_sides;
+    let b = style.border_widths;
+    if vertical {
+        // Inline runs top-to-bottom; block start is the right.
+        (p[0] + b[0], p[2] + b[2], p[1] + b[1], p[3] + b[3])
+    } else {
+        (p[3] + b[3], p[1] + b[1], p[0] + b[0], p[2] + b[2])
+    }
+}
+
+fn style_has_box(style: &ComputedStyle) -> bool {
+    style.background_color.is_some()
+        || style.background_gradient.is_some()
+        || style.background_image.is_some()
+        || style.border_width > 0.0
+        || style.border_image_gradient.is_some()
+        || style.border_image_source.is_some()
+        || style.mask_image.is_some()
+        || style.outline_width > 0.0
+        || !style.box_shadow.is_empty()
+        || style.padding_sides.iter().any(|v| *v > 0.0)
+        || !style.transform.is_empty()
+        || style.clip_path.is_some()
+        || !style.filter.is_empty()
+        || !style.backdrop_filter.is_empty()
+        || style.mask_gradient.is_some()
+        || style.position != Position::Static
+        || style.z_index != 0
+        || style.mix_blend_mode.is_some()
+        || style.overflow_x != "visible"
+        || style.overflow_y != "visible"
+        || style.aspect_ratio.is_some()
+        || style.width.is_some()
+        || style.height.is_some()
+}
+
+/// Paint a styled box (background colour/gradient/image,
+/// border sides, outline, shadow/transform/clip/filter/blend/
+/// mask/backdrop) as display items behind the box content.
+/// `bg_image` is the decoded internal `background-image`, when
+/// the caller resolved it.
+/// Resolve background / border / mask images for a box.
+#[allow(clippy::type_complexity)]
+fn box_images(
+    style: &ComputedStyle,
+    book: &Book,
+    cache: &mut HashMap<String, Option<Arc<DecodedImage>>>,
+) -> (
+    Option<Arc<DecodedImage>>,
+    Option<Arc<DecodedImage>>,
+    Option<Arc<DecodedImage>>,
+) {
+    (
+        resolve_bg_image(style, book, cache),
+        style
+            .border_image_source
+            .as_deref()
+            .and_then(|url| resolve_image_url(url, book, cache)),
+        style
+            .mask_image
+            .as_deref()
+            .and_then(|url| resolve_image_url(url, book, cache)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_box(
+    style: &ComputedStyle,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    bg_image: Option<&Arc<DecodedImage>>,
+    border_image: Option<&Arc<DecodedImage>>,
+    mask_image: Option<&Arc<DecodedImage>>,
+) -> Vec<DisplayItem> {
+    let mut items = Vec::new();
+    if w <= 0.0 || h <= 0.0 {
+        return items;
+    }
+    let transform = resolve_transform(&style.transform, style.transform_origin, w, h);
+    // Per-segment transform: renderer conjugates about the
+    // segment's own origin, so pre-conjugate the box matrix.
+    let segment_transform = |sx: f32, sy: f32| -> Option<Transform> {
+        transform.map(|m| {
+            let block_page = Transform::translate(x, y)
+                .then(m)
+                .then(Transform::translate(-x, -y));
+            Transform::translate(-sx, -sy)
+                .then(block_page)
+                .then(Transform::translate(sx, sy))
+        })
+    };
+    let radii = if style.border_radii.iter().any(|r| *r > 0.0) {
+        style.border_radii
+    } else {
+        [style.border_radius; 4]
+    };
+    let has_bg = style.background_color.is_some()
+        || style.background_gradient.is_some()
+        || !style.box_shadow.is_empty()
+        || !style.backdrop_filter.is_empty()
+        || style.mask_gradient.is_some()
+        || mask_image.is_some();
+    if has_bg {
+        let mut color = style.background_color.unwrap_or([0, 0, 0, 0]);
+        color[3] = (f32::from(color[3]) * style.opacity.clamp(0.0, 1.0)) as u8;
+        items.push(DisplayItem::Rect(RectPlacement {
+            x,
+            y,
+            w,
+            h,
+            color,
+            radius: style.border_radius,
+            radii,
+            effects: DisplayEffects {
+                gradient: style.background_gradient.clone(),
+                shadow: style.box_shadow.clone(),
+                transform,
+                clip: style.clip_path.clone(),
+                filter: style.filter.clone(),
+                blend_mode: style.mix_blend_mode.clone(),
+                mask: style.mask_gradient.clone(),
+                mask_image: mask_image.cloned(),
+                backdrop_filter: style.backdrop_filter.clone(),
+            }
+            .into_arc(),
+            z_index: style.z_index,
+        }));
+    }
+    if let Some(img) = bg_image {
+        // background-size / position / repeat tiling.
+        let (iw, ih) = (img.width as f32, img.height as f32);
+        let (mut tw, mut th) = match style.background_size.as_deref() {
+            Some("cover") => {
+                let scale = (w / iw).max(h / ih);
+                (iw * scale, ih * scale)
+            }
+            Some("contain") => {
+                let scale = (w / iw).min(h / ih);
+                (iw * scale, ih * scale)
+            }
+            Some(size) => {
+                let mut parts = size.split_whitespace();
+                let first = parts.next().unwrap_or("auto");
+                let second = parts.next().unwrap_or("auto");
+                let parse = |t: &str, base: f32| -> Option<f32> {
+                    if let Some(pct) = t.strip_suffix('%') {
+                        pct.parse::<f32>().ok().map(|p| base * p / 100.0)
+                    } else {
+                        t.trim_end_matches("px").parse::<f32>().ok()
+                    }
+                };
+                match (parse(first, w), parse(second, h)) {
+                    (Some(a), Some(b)) => (a, b),
+                    (Some(a), None) => (a, ih * a / iw),
+                    (None, Some(b)) => (iw * b / ih, b),
+                    (None, None) => (iw, ih),
+                }
+            }
+            None => (iw, ih),
+        };
+        tw = tw.clamp(1.0, w.max(1.0) * 4.0);
+        th = th.clamp(1.0, h.max(1.0) * 4.0);
+        let (pos_x, pos_y) = style.background_position;
+        let start_x = x + (w - tw) * pos_x;
+        let start_y = y + (h - th) * pos_y;
+        let repeat_x = matches!(
+            style.background_repeat.as_str(),
+            "repeat" | "repeat-x" | "space" | "round"
+        );
+        let repeat_y = matches!(
+            style.background_repeat.as_str(),
+            "repeat" | "repeat-y" | "space" | "round"
+        );
+        let mut tiles = 0usize;
+        let mut ty = if repeat_y {
+            let mut t = start_y;
+            while t > y {
+                t -= th;
+            }
+            t
+        } else {
+            start_y
+        };
+        while ty < y + h && tiles < 4096 {
+            let mut tx = if repeat_x {
+                let mut t = start_x;
+                while t > x {
+                    t -= tw;
+                }
+                t
+            } else {
+                start_x
+            };
+            while tx < x + w && tiles < 4096 {
+                items.push(DisplayItem::Image(ImagePlacement {
+                    x: tx,
+                    y: ty,
+                    w: tw,
+                    h: th,
+                    image: img.clone(),
+                    meta: None,
+                    intrinsic_width: img.width,
+                    intrinsic_height: img.height,
+                    radius: style.border_radius,
+                    effects: DisplayEffects {
+                        transform: segment_transform(tx, ty),
+                        clip: Some(ClipPath::PageRect { x, y, w, h }),
+                        filter: style.filter.clone(),
+                        blend_mode: style.background_blend_mode.clone(),
+                        mask: style.mask_gradient.clone(),
+                        mask_image: mask_image.cloned(),
+                        ..DisplayEffects::default()
+                    }
+                    .into_arc(),
+                    z_index: style.z_index,
+                }));
+                tiles += 1;
+                if !repeat_x {
+                    break;
+                }
+                tx += tw;
+            }
+            if !repeat_y {
+                break;
+            }
+            ty += th;
+        }
+    }
+    // border-image: nine-slice from the source image. Slice
+    // fractions cut corners/edges; edges stretch (repeat/round
+    // tile the edge crop). The border area is the border
+    // widths, or a third of the smaller box side when no
+    // border width is declared.
+    if let Some(img) = border_image {
+        let bw = [
+            if style.border_widths[0] > 0.0 {
+                style.border_widths[0]
+            } else {
+                (h / 3.0).min(32.0)
+            },
+            if style.border_widths[1] > 0.0 {
+                style.border_widths[1]
+            } else {
+                (w / 3.0).min(32.0)
+            },
+            if style.border_widths[2] > 0.0 {
+                style.border_widths[2]
+            } else {
+                (h / 3.0).min(32.0)
+            },
+            if style.border_widths[3] > 0.0 {
+                style.border_widths[3]
+            } else {
+                (w / 3.0).min(32.0)
+            },
+        ];
+        let (iw, ih) = (img.width as f32, img.height as f32);
+        let sl = style.border_image_slice;
+        let src_x = [0.0, sl[3] * iw, iw - sl[1] * iw, iw];
+        let src_y = [0.0, sl[0] * ih, ih - sl[2] * ih, ih];
+        let dst_x = [x, x + bw[3], x + w - bw[1], x + w];
+        let dst_y = [y, y + bw[0], y + h - bw[2], y + h];
+        for row in 0..3 {
+            for col in 0..3 {
+                if row == 1 && col == 1 {
+                    continue; // centre (fill not painted)
+                }
+                let (dx, dy) = (dst_x[col], dst_y[row]);
+                let (dw, dh) = (dst_x[col + 1] - dx, dst_y[row + 1] - dy);
+                if dw <= 0.0 || dh <= 0.0 {
+                    continue;
+                }
+                let crop = crate::display::Rect {
+                    x: src_x[col],
+                    y: src_y[row],
+                    w: (src_x[col + 1] - src_x[col]).max(0.0),
+                    h: (src_y[row + 1] - src_y[row]).max(0.0),
+                };
+                if crop.w <= 0.0 || crop.h <= 0.0 {
+                    continue;
+                }
+                // repeat/round: tile edge crops along the edge.
+                let tiling = matches!(
+                    style.border_image_repeat.as_str(),
+                    "repeat" | "round" | "space"
+                ) && (row == 1) != (col == 1);
+                let tiles = if tiling {
+                    let natural = if row == 1 {
+                        crop.w * dh / crop.h
+                    } else {
+                        crop.h * dw / crop.w
+                    };
+                    ((if row == 1 { dw } else { dh }) / natural.max(1.0))
+                        .round()
+                        .clamp(1.0, 256.0) as usize
+                } else {
+                    1
+                };
+                for t in 0..tiles {
+                    let (tx, ty, tw, th) = if row == 1 {
+                        (dx + dw * t as f32 / tiles as f32, dy, dw / tiles as f32, dh)
+                    } else if col == 1 {
+                        (dx, dy + dh * t as f32 / tiles as f32, dw, dh / tiles as f32)
+                    } else {
+                        (dx, dy, dw, dh)
+                    };
+                    items.push(DisplayItem::Image(ImagePlacement {
+                        x: tx,
+                        y: ty,
+                        w: tw,
+                        h: th,
+                        image: img.clone(),
+                        meta: Some(Box::new(ImageMeta {
+                            href: None,
+                            alt: String::new(),
+                            crop: Some(crop),
+                        })),
+                        intrinsic_width: img.width,
+                        intrinsic_height: img.height,
+                        radius: 0.0,
+                        effects: DisplayEffects {
+                            transform: segment_transform(tx, ty),
+                            clip: style.clip_path.clone(),
+                            filter: style.filter.clone(),
+                            mask: style.mask_gradient.clone(),
+                            mask_image: mask_image.cloned(),
+                            ..DisplayEffects::default()
+                        }
+                        .into_arc(),
+                        z_index: style.z_index,
+                    }));
+                }
+            }
+        }
+    }
+    // Border sides (per-side width/colour/style; dashed/dotted
+    // drawn as segments, double as two lines, groove/ridge/
+    // inset/outset approximated solid).
+    let sides = [
+        (x, y, w, style.border_widths[0], 0usize),
+        (
+            x + w - style.border_widths[1],
+            y,
+            style.border_widths[1],
+            h,
+            1usize,
+        ),
+        (
+            x,
+            y + h - style.border_widths[2],
+            w,
+            style.border_widths[2],
+            2usize,
+        ),
+        (x, y, style.border_widths[3], h, 3usize),
+    ];
+    for (sx, sy, sw, sh, side) in sides {
+        if border_image.is_some() {
+            break;
+        }
+        let bw = style.border_widths[side];
+        if bw <= 0.0 {
+            continue;
+        }
+        let mut color = style.border_colors[side]
+            .or(style.border_color)
+            .unwrap_or(style.color);
+        color[3] = (f32::from(color[3]) * style.opacity.clamp(0.0, 1.0)) as u8;
+        let border_style = style.border_styles[side].as_deref().unwrap_or("solid");
+        if border_style == "none" || border_style == "hidden" {
+            continue;
+        }
+        let horizontal_side = side % 2 == 0;
+        let segments: Vec<(f32, f32, f32, f32)> = match border_style {
+            "dashed" | "dotted" => {
+                let dash = if border_style == "dotted" {
+                    bw
+                } else {
+                    bw * 3.0
+                };
+                let gap = bw * 2.0;
+                let len = if horizontal_side { sw } else { sh };
+                let mut out = Vec::new();
+                let mut pos = 0.0;
+                while pos < len && out.len() < 4096 {
+                    let seg = dash.min(len - pos);
+                    out.push(if horizontal_side {
+                        (sx + pos, sy, seg, sh)
+                    } else {
+                        (sx, sy + pos, sw, seg)
+                    });
+                    pos += dash + gap;
+                }
+                out
+            }
+            "double" if bw >= 3.0 => {
+                let line = (bw / 3.0).max(1.0);
+                if horizontal_side {
+                    vec![(sx, sy, sw, line), (sx, sy + sh - line, sw, line)]
+                } else {
+                    vec![(sx, sy, line, sh), (sx + sw - line, sy, line, sh)]
+                }
+            }
+            _ => vec![(sx, sy, sw, sh)],
+        };
+        for (rx, ry, rw, rh) in segments {
+            items.push(DisplayItem::Rect(RectPlacement {
+                x: rx,
+                y: ry,
+                w: rw,
+                h: rh,
+                color,
+                radius: 0.0,
+                radii: [0.0; 4],
+                effects: DisplayEffects {
+                    gradient: style.border_image_gradient.clone(),
+                    transform: segment_transform(rx, ry),
+                    clip: style.clip_path.clone(),
+                    filter: style.filter.clone(),
+                    blend_mode: style.mix_blend_mode.clone(),
+                    mask: style.mask_gradient.clone(),
+                    ..DisplayEffects::default()
+                }
+                .into_arc(),
+                z_index: style.z_index,
+            }));
+        }
+    }
+    // Outline (outside the border box, offset).
+    if style.outline_width > 0.0 && style.outline_style.as_deref() != Some("none") {
+        let ow = style.outline_width;
+        let off = style.outline_offset;
+        let color = style.outline_color.unwrap_or(style.color);
+        for (rx, ry, rw, rh) in [
+            (x - off - ow, y - off - ow, w + (off + ow) * 2.0, ow),
+            (x - off - ow, y + h + off, w + (off + ow) * 2.0, ow),
+            (x - off - ow, y - off, ow, h + off * 2.0),
+            (x + w + off, y - off, ow, h + off * 2.0),
+        ] {
+            let mut rect = RectPlacement::new(rx, ry, rw, rh, color);
+            rect.effects_mut().transform = segment_transform(rx, ry);
+            items.push(DisplayItem::Rect(rect));
+        }
+    }
+    items
+}
+
+/// Shift display items (relative positioning / sticky).
+fn shift_items(items: &mut [DisplayItem], dx: f32, dy: f32) {
+    for item in items {
+        match item {
+            DisplayItem::Glyph(g) => {
+                g.x += dx;
+                g.y += dy;
+            }
+            DisplayItem::Rect(r) => {
+                r.x += dx;
+                r.y += dy;
+            }
+            DisplayItem::Image(img) => {
+                img.x += dx;
+                img.y += dy;
+            }
+        }
+    }
+}
+
+/// Apply a block-level transform/clip/filter/z-index to the
+/// glyphs emitted for the block. The renderer conjugates each
+/// glyph matrix about its cell, so the block matrix (page
+/// space, about the box) is conjugated per glyph here.
+fn apply_block_paint(
+    items: &mut [DisplayItem],
+    style: &ComputedStyle,
+    box_x: f32,
+    box_y: f32,
+    box_w: f32,
+    box_h: f32,
+) {
+    let block_matrix = resolve_transform(&style.transform, style.transform_origin, box_w, box_h)
+        .map(|m| {
+            Transform::translate(box_x, box_y)
+                .then(m)
+                .then(Transform::translate(-box_x, -box_y))
+        });
+    let overflow_clip = if style.overflow_x != "visible" || style.overflow_y != "visible" {
+        Some(ClipPath::PageRect {
+            x: box_x,
+            y: box_y,
+            w: box_w,
+            h: box_h,
+        })
+    } else {
+        None
+    };
+    for item in items {
+        if let DisplayItem::Glyph(g) = item {
+            if let Some(block) = block_matrix {
+                let local = Transform::translate(-g.x, -g.y)
+                    .then(block)
+                    .then(Transform::translate(g.x, g.y));
+                // Glyphs shaped with the block's own transform
+                // already carry it (inline run style); do not
+                // apply it twice.
+                let own = resolve_transform(
+                    &style.transform,
+                    style.transform_origin,
+                    g.font_size,
+                    g.font_size,
+                );
+                let already = match (g.transform(), own) {
+                    (Some(a), Some(b)) => {
+                        a.0.iter()
+                            .zip(b.0.iter())
+                            .all(|(x, y)| (x - y).abs() < 0.01)
+                    }
+                    _ => false,
+                };
+                let composed = match g.transform() {
+                    Some(existing) if !already => existing.then(local),
+                    _ => local,
+                };
+                g.effects_mut().transform = Some(composed);
+            }
+            if g.clip().is_none() {
+                if let Some(clip) = overflow_clip.clone().or_else(|| style.clip_path.clone()) {
+                    g.effects_mut().clip = Some(clip);
+                }
+            }
+            if g.filter().is_empty() && !style.filter.is_empty() {
+                g.effects_mut().filter = style.filter.clone();
+            }
+            if g.mask().is_none() && style.mask_gradient.is_some() {
+                g.effects_mut().mask = style.mask_gradient.clone();
+            }
+            if style.z_index != 0 {
+                g.z_index = style.z_index;
+            }
+        }
+    }
+}
+
+/// Generated content (`content` property) as plain text:
+/// strings, counter()/counters(), attr(), open/close quotes.
+/// url() images in content are skipped (alt text when given).
+fn generated_content(
+    content: &str,
+    elem: Option<&ElemRef>,
+    counters: &HashMap<String, Vec<i64>>,
+    css: &StyleSheet,
+    style: &ComputedStyle,
+    quote_depth: usize,
+) -> String {
+    let mut out = String::new();
+    let tokens = crate::css::split_value_tokens_pub(content);
+    let mut tokens = tokens.into_iter().peekable();
+    while let Some(token) = tokens.next() {
+        // `content: ... / "alt text"`: the part after `/` is
+        // alternative text for assistive tech, not painted.
+        if token == "/" {
+            break;
+        }
+        // `content: url(...)`: image content in generated
+        // content is represented by its alt text when given.
+        if token.to_ascii_lowercase().starts_with("url(") {
+            if tokens.peek().is_some_and(|t| t == "/") {
+                tokens.next();
+                if let Some(alt) = tokens.next() {
+                    out.push_str(&crate::css::unquote_pub(&alt));
+                }
+            }
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        if token.starts_with('"') || token.starts_with('\'') {
+            out.push_str(&crate::css::unquote_pub(&token));
+        } else if let Some(inner) = lower
+            .strip_prefix("counter(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let mut parts = inner.split(',').map(|p| p.trim());
+            let name = parts.next().unwrap_or("");
+            let style_name = parts.next().unwrap_or("decimal");
+            let value = counters
+                .get(name)
+                .and_then(|v| v.last())
+                .copied()
+                .unwrap_or(0);
+            out.push_str(&crate::css::format_counter_named(
+                value,
+                style_name,
+                css.counter_styles.get(style_name),
+            ));
+        } else if let Some(inner) = lower
+            .strip_prefix("counters(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let parts: Vec<&str> = inner.split(',').map(|p| p.trim()).collect();
+            if parts.len() >= 2 {
+                let name = parts[0];
+                let sep = crate::css::unquote_pub(parts[1]);
+                let style_name = parts.get(2).copied().unwrap_or("decimal");
+                let values = counters.get(name).cloned().unwrap_or_else(|| vec![0]);
+                let rendered: Vec<String> = values
+                    .iter()
+                    .map(|v| {
+                        crate::css::format_counter_named(
+                            *v,
+                            style_name,
+                            css.counter_styles.get(style_name),
+                        )
+                    })
+                    .collect();
+                out.push_str(&rendered.join(&sep));
+            }
+        } else if let Some(inner) = lower
+            .strip_prefix("attr(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let name = inner.split_whitespace().next().unwrap_or("");
+            if let Some(elem) = elem {
+                if let Some(value) = elem.attr(name) {
+                    out.push_str(value);
+                }
+            }
+        } else if lower == "open-quote" || lower == "close-quote" {
+            let quotes = if style.quotes.is_empty() {
+                vec![("\u{201c}".to_string(), "\u{201d}".to_string())]
+            } else {
+                style.quotes.clone()
+            };
+            let pair = &quotes[quote_depth.min(quotes.len() - 1)];
+            out.push_str(if lower == "open-quote" {
+                &pair.0
+            } else {
+                &pair.1
+            });
+        } else if lower == "no-open-quote" || lower == "no-close-quote" {
+            // Depth bookkeeping only; nothing rendered.
+        }
+        // url(...) / image-set(...) / element(): skipped.
+        if out.chars().count() > 4096 {
+            break;
+        }
+    }
+    out
+}
+
+fn apply_counters(style: &ComputedStyle, counters: &mut HashMap<String, Vec<i64>>) {
+    for (name, value) in &style.counter_reset {
+        counters
+            .entry(name.clone())
+            .or_default()
+            .push(i64::from(*value));
+        if let Some(stack) = counters.get_mut(name) {
+            if stack.len() > 64 {
+                stack.remove(0);
+            }
+        }
+    }
+    for (name, value) in &style.counter_set {
+        let stack = counters.entry(name.clone()).or_insert_with(|| vec![0]);
+        if let Some(last) = stack.last_mut() {
+            *last = i64::from(*value);
+        }
+    }
+    for (name, delta) in &style.counter_increment {
+        let stack = counters.entry(name.clone()).or_insert_with(|| vec![0]);
+        if let Some(last) = stack.last_mut() {
+            *last += i64::from(*delta);
+        }
+    }
+}
+
+/// Resolve an internal `background-image` / `list-style-image`
+/// URL against the book's images. External URLs are never
+/// fetched (no-network design); data URIs are decoded.
+fn resolve_bg_image(
+    style: &ComputedStyle,
+    book: &Book,
+    cache: &mut HashMap<String, Option<Arc<DecodedImage>>>,
+) -> Option<Arc<DecodedImage>> {
+    resolve_image_url(style.background_image.as_deref()?, book, cache)
+}
+
+/// Resolve an internal image reference (background / border /
+/// mask / list-style) to a decoded image. External URLs are
+/// never fetched.
+fn resolve_image_url(
+    url: &str,
+    book: &Book,
+    cache: &mut HashMap<String, Option<Arc<DecodedImage>>>,
+) -> Option<Arc<DecodedImage>> {
+    let url = &url.to_string();
+    if let Some(cached) = cache.get(url) {
+        return cached.clone();
+    }
+    let decoded = if let Some(data) = url.strip_prefix("data:") {
+        // data:[<mediatype>][;base64],<data>
+        let (meta, payload) = data.split_once(',')?;
+        if meta.ends_with(";base64") {
+            base64_decode(payload).and_then(|bytes| decode_image(&bytes, None))
+        } else {
+            decode_image(payload.as_bytes(), None)
+        }
+    } else if url.contains("://") {
+        None
+    } else {
+        // Match by full path or basename (CSS url() is relative
+        // to the stylesheet; the archive map keys vary).
+        let bytes = book.images.get(url).or_else(|| {
+            let base = url.rsplit('/').next().unwrap_or(url);
+            book.images
+                .iter()
+                .find(|(k, _)| k.rsplit('/').next() == Some(base))
+                .map(|(_, v)| v)
+        });
+        bytes.and_then(|b| decode_image(b, None))
+    };
+    cache.insert(url.clone(), decoded.clone());
+    decoded
+}
+
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for c in input.bytes() {
+        if c == b'=' || c.is_ascii_whitespace() {
+            continue;
+        }
+        let value = TABLE.iter().position(|&t| t == c)? as u32;
+        acc = (acc << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+        if out.len() > 64 * 1024 * 1024 {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Most display items one layout call may produce (all chapters
+/// in the range together). A display item is 72 bytes, so this is
+/// roughly 150 MB. Real books stay far below it (a 120,000-char
+/// book is around 130,000 items).
+const MAX_DISPLAY_ITEMS: usize = 2_000_000;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_ITEM_CEILING: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn max_display_items() -> usize {
+    #[cfg(test)]
+    if let Some(n) = TEST_ITEM_CEILING.with(|c| c.get()) {
+        return n;
+    }
+    MAX_DISPLAY_ITEMS
+}
+
+/// Identity key of a flex/grid container: the chapter plus the
+/// element path down to it. Built from each element's tag,
+/// position among siblings, id and class, which is enough to
+/// tell two containers apart within one chapter.
+///
+/// Do not build this with `{:?}` on the `ElemRef` path: the
+/// derived `Debug` of `ElemSummary` follows `parent` and
+/// `prev_siblings` recursively, and the output grows with the
+/// number of elements before the container (a few KB of XHTML
+/// reached hundreds of MB, then several GB).
+fn container_key_for(chapter: impl std::fmt::Display, path: &[ElemRef]) -> String {
+    use std::fmt::Write as _;
+    let mut key = format!("{chapter}:");
+    for el in path {
+        let _ = write!(
+            key,
+            "/{}[{}/{}]#{}.{}",
+            el.tag,
+            el.sibling_index,
+            el.type_index,
+            el.id.as_deref().unwrap_or(""),
+            el.class.as_deref().unwrap_or("")
+        );
+    }
+    key
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chapter_segments(
+    shaper: &mut Shaper,
+    chapter: usize,
+    blocks: &[Block],
+    book: &Book,
+    settings: &LayoutSettings,
+    css: &StyleSheet,
+    resolve_ctx: &ResolveContext,
+    font_aliases: &[FontAlias],
+    vertical: bool,
+    image_cache: &mut HashMap<String, Option<Arc<DecodedImage>>>,
+    svg_fonts: &mut SvgFontCache,
+) -> Vec<Segment> {
+    let mut segments = Vec::new();
+    // Computed styles repeat heavily within a chapter (every
+    // paragraph, every ruby); cache by ancestor path so CSS
+    // matching runs once per distinct element context.
+    let mut style_cache: HashMap<Vec<ElemRef>, ComputedStyle> = HashMap::new();
+    // ::first-line / ::first-letter / ::marker resolution was
+    // repeated for every block; cache by (path, pseudo).
+    let mut pseudo_cache: HashMap<(Vec<ElemRef>, &'static str), Option<ComputedStyle>> =
+        HashMap::new();
+    let resolve =
+        |cache: &mut HashMap<Vec<ElemRef>, ComputedStyle>, path: &[ElemRef]| -> ComputedStyle {
+            cache
+                .entry(path.to_vec())
+                .or_insert_with(|| css.resolve_path(path, resolve_ctx))
+                .clone()
+        };
+
+    let mut ol_counter = 0usize;
+    let mut prev_container_key: Option<String> = None;
+    // CSS counters: name -> stack of values (nested scopes).
+    let mut counters: HashMap<String, Vec<i64>> = HashMap::new();
+    let mut counter_applied: std::collections::HashSet<Vec<ElemRef>> =
+        std::collections::HashSet::new();
+    // Caption deferred for `caption-side: bottom`.
+    let mut deferred_caption: Vec<Segment> = Vec::new();
+    for block in blocks {
+        let block_style = resolve(&mut style_cache, &block.path);
+        if block_style.display_none
+            || (block_style.visibility_hidden && block_style.visibility_collapse)
+        {
+            continue;
+        }
+        if block_style.page_break_before {
+            segments.push(Segment::PageBreak(block_style.break_before_parity.clone()));
+        }
+        // Counter reset/set/increment on ancestors and the block
+        // itself, once per element instance.
+        for depth in 1..=block.path.len() {
+            let path = &block.path[..depth];
+            if counter_applied.insert(path.to_vec()) {
+                let st = resolve(&mut style_cache, path);
+                if !st.counter_reset.is_empty()
+                    || !st.counter_set.is_empty()
+                    || !st.counter_increment.is_empty()
+                {
+                    apply_counters(&st, &mut counters);
+                }
+            }
+        }
+        // A deferred bottom caption flushes when the table ends.
+        if block.tag != "tr" && block.tag != "caption" && !deferred_caption.is_empty() {
+            segments.append(&mut deferred_caption);
+        }
+        let mut items: Vec<Item> = Vec::new();
+        // Default first-line indent: 1em for body text, none for
+        // headings, unless CSS sets text-indent (inherited value
+        // counts as set when non-zero).
+        let indent = if let Some(px) = block_style.text_indent {
+            px
+        } else if block.is_heading() || block.tag == "tr" {
+            0.0
+        } else {
+            block_style.font_size
+        };
+        if indent != 0.0 {
+            // Negative text-indent is the hanging-indent form:
+            // first line starts before the wrapped lines.
+            items.push(Item::Indent(indent));
+        }
+        if block.tag != "li" {
+            ol_counter = 0;
+        }
+        if block.tag == "li" {
+            // List marker (not part of plain text / search).
+            let marker_style = pseudo_cache
+                .entry((block.path.clone(), "marker"))
+                .or_insert_with(|| css.resolve_pseudo(&block.path, resolve_ctx, "marker"))
+                .clone();
+            let effective = marker_style.as_ref().unwrap_or(&block_style);
+            let run = RunStyle::from_computed(effective, settings, font_aliases);
+            let in_ol = block.path.iter().any(|e| e.tag == "ol");
+            let marker = if let Some(content) = &effective.content {
+                if content != "normal" && content != "none" {
+                    generated_content(content, block.path.last(), &counters, css, effective, 0)
+                } else {
+                    String::new()
+                }
+            } else if block_style.list_style_image.is_some() {
+                // Resolved below as an inline image item; the
+                // bullet is only the fallback when the image
+                // cannot be decoded.
+                "\u{2022} ".to_string()
+            } else if let Some(name) = block_style.list_style_type.as_deref() {
+                if css.counter_styles.contains_key(name) {
+                    ol_counter += 1;
+                    let rendered = crate::css::format_counter_named(
+                        ol_counter as i64,
+                        name,
+                        css.counter_styles.get(name),
+                    );
+                    let suffix = css
+                        .counter_styles
+                        .get(name)
+                        .map(|st| st.suffix.clone())
+                        .unwrap_or_else(|| ". ".to_string());
+                    format!("{rendered}{suffix}")
+                } else {
+                    list_marker(Some(name), in_ol, &mut ol_counter)
+                }
+            } else {
+                list_marker(None, in_ol, &mut ol_counter)
+            };
+            let marker_image = block_style
+                .list_style_image
+                .as_deref()
+                .and_then(|url| resolve_image_url(url, book, image_cache));
+            if let Some(image) = marker_image {
+                items.push(Item::InlineImage {
+                    image,
+                    size: block_style.font_size * 0.9,
+                });
+            } else if vertical && marker.len() > 1 {
+                let mut item = shaper.shape_tcy(&marker, block_style.font_size, &run, 0);
+                if let Item::Tcy { glyphs, .. } = &mut item {
+                    for g in glyphs {
+                        g.annotation = true;
+                    }
+                }
+                items.push(item);
+            } else {
+                for mut g in shaper.shape(&marker, block_style.font_size, vertical, &run, 0) {
+                    g.annotation = true;
+                    items.push(Item::Glyph(g));
+                }
+            }
+        }
+
+        // Background/border do not inherit in CSS, but a blockquote
+        // or note div paints behind its child paragraphs; take the
+        // nearest ancestor (including the block itself) that sets
+        // each one.
+        let mut block_background = None;
+        let mut block_border = None;
+        let mut block_columns = None;
+        let mut block_radius = 0.0f32;
+        let mut box_style: Option<Box<ComputedStyle>> = None;
+        for depth in 1..=block.path.len() {
+            let st = resolve(&mut style_cache, &block.path[..depth]);
+            if st.background_color.is_some() {
+                block_background = st.background_color;
+            }
+            if st.border_width > 0.0 {
+                block_border = Some((st.border_width, st.border_color.unwrap_or(st.color)));
+            }
+            if st.column_count.is_some() || st.column_width.is_some() {
+                block_columns = Some((st.column_count, st.column_width, st.column_gap));
+            }
+            if st.border_radius > 0.0 {
+                block_radius = st.border_radius;
+            }
+            if style_has_box(&st) {
+                box_style = Some(Box::new(st));
+            }
+        }
+        if box_style.is_none() && style_has_box(&block_style) {
+            box_style = Some(Box::new(block_style.clone()));
+        }
+        let first_line_style = pseudo_cache
+            .entry((block.path.clone(), "first-line"))
+            .or_insert_with(|| css.resolve_pseudo(&block.path, resolve_ctx, "first-line"))
+            .clone()
+            .map(Box::new);
+        let first_letter_style = pseudo_cache
+            .entry((block.path.clone(), "first-letter"))
+            .or_insert_with(|| css.resolve_pseudo(&block.path, resolve_ctx, "first-letter"))
+            .clone()
+            .or_else(|| {
+                // `initial-letter: N` without ::first-letter:
+                // enlarge the first character to N lines
+                // (drop-cap wrapping of following lines is
+                // approximated by the inline enlargement).
+                block_style.initial_letter.map(|lines| {
+                    let mut st = block_style.clone();
+                    st.font_size = (st.font_size * lines).min(st.font_size * 4.0);
+                    st
+                })
+            });
+        // Block-direction margins for this writing mode; applied
+        // once per block (first flush carries `before`, the
+        // final flush carries `after` via the segment order).
+        let (margin_before, margin_after) = if block.tag == "tr" {
+            (0.0, 0.0)
+        } else if vertical {
+            (block_style.margin_right, block_style.margin_left)
+        } else {
+            (block_style.margin_top, block_style.margin_bottom)
+        };
+        // Flex/grid membership: deepest ancestor (or the block
+        // itself, for anonymous text) with display:flex/grid.
+        let container_tag: Option<Box<ContainerTag>> = {
+            let mut found = None;
+            for depth in 1..=block.path.len() {
+                let st = resolve(&mut style_cache, &block.path[..depth]);
+                if matches!(
+                    st.display,
+                    Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+                ) {
+                    let key = container_key_for(chapter, &block.path[..depth]);
+                    let item = if depth < block.path.len() {
+                        resolve(&mut style_cache, &block.path[..depth + 1])
+                    } else {
+                        block_style.clone()
+                    };
+                    let new_item = block.path.len() <= depth + 1
+                        || prev_container_key.as_deref() != Some(key.as_str());
+                    found = Some(Box::new(ContainerTag {
+                        key,
+                        container: st,
+                        item,
+                        new_item,
+                    }));
+                }
+            }
+            found
+        };
+        prev_container_key = container_tag.as_ref().map(|t| t.key.clone());
+        // Element-level writing-mode differing from the book flow.
+        let writing_override = block_style.writing_mode.as_deref().and_then(|wm| {
+            let want_vertical = match wm {
+                "vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr" => true,
+                "horizontal-tb" => false,
+                _ => return None,
+            };
+            (want_vertical != vertical).then_some(want_vertical)
+        });
+        let mut flushed = 0usize;
+        let mut flush_text = |segments: &mut Vec<Segment>, items: &mut Vec<Item>| {
+            // Indent/margin alone (e.g. before a floated image)
+            // must not consume a column.
+            let meaningful = items.iter().any(|i| {
+                matches!(
+                    i,
+                    Item::Glyph(_)
+                        | Item::Ruby { .. }
+                        | Item::Tcy { .. }
+                        | Item::Sideways(_)
+                        | Item::VerticalRun(_)
+                        | Item::Warichu { .. }
+                        | Item::CellEnd { .. }
+                )
+            });
+            if meaningful {
+                segments.push(Segment::Text {
+                    items: std::mem::take(items),
+                    align: if block_style.direction_rtl {
+                        // RTL: inline start is the right edge
+                        // (horizontal) / bottom (vertical-rl is
+                        // already right-to-left across columns;
+                        // within a column start stays top).
+                        match block_style.text_align {
+                            TextAlign::Start if !vertical => TextAlign::End,
+                            TextAlign::End if !vertical => TextAlign::Start,
+                            other => other,
+                        }
+                    } else {
+                        block_style.text_align
+                    },
+                    chapter,
+                    background: block_background,
+                    border: block_border,
+                    table_row: block.tag == "tr",
+                    clear: block_style.clear,
+                    columns: if block_style.column_span_all {
+                        None
+                    } else {
+                        block_columns
+                    },
+                    hanging: block_style.inline_start_indent,
+                    block_before: if flushed == 0 {
+                        margin_before.clamp(0.0, 10_000.0)
+                    } else {
+                        0.0
+                    },
+                    block_after: margin_after.clamp(0.0, 10_000.0),
+                    heading: block.is_heading(),
+                    radius: block_radius,
+                    break_inside_avoid: block_style.break_inside_avoid,
+                    orphans: block_style.orphans,
+                    widows: block_style.widows,
+                    container: container_tag.clone().map(|mut tag| {
+                        if flushed > 0 {
+                            tag.new_item = false;
+                        }
+                        tag
+                    }),
+                    writing_override,
+                    box_style: box_style.clone(),
+                    first_line: first_line_style.clone(),
+                });
+                flushed += 1;
+            }
+        };
+
+        // ::before generated content.
+        if let Some(before) = css.resolve_pseudo(&block.path, resolve_ctx, "before") {
+            if let Some(content) = &before.content {
+                if content != "normal" && content != "none" {
+                    let text =
+                        generated_content(content, block.path.last(), &counters, css, &before, 0);
+                    if !text.is_empty() {
+                        let mut run = RunStyle::from_computed(&before, settings, font_aliases);
+                        run.annotation = true;
+                        if vertical {
+                            push_vertical_text(
+                                shaper,
+                                &text,
+                                before.font_size,
+                                &run,
+                                0,
+                                &mut items,
+                            );
+                        } else {
+                            push_horizontal_text(
+                                shaper,
+                                &text,
+                                before.font_size,
+                                &run,
+                                0,
+                                &mut items,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // `content` on the element itself replaces its children.
+        let content_replacement = block_style.content.as_ref().and_then(|content| {
+            if content != "normal" && content != "none" {
+                Some(generated_content(
+                    content,
+                    block.path.last(),
+                    &counters,
+                    css,
+                    &block_style,
+                    0,
+                ))
+            } else {
+                None
+            }
+        });
+        let q_depth = 0usize;
+        let mut first_letter_done = false;
+        let mut inline_before_seen: std::collections::HashSet<Vec<ElemRef>> =
+            std::collections::HashSet::new();
+        if let Some(text) = &content_replacement {
+            if !text.is_empty() {
+                let run = RunStyle::from_computed(&block_style, settings, font_aliases);
+                if vertical {
+                    push_vertical_text(shaper, text, block_style.font_size, &run, 0, &mut items);
+                } else {
+                    push_horizontal_text(shaper, text, block_style.font_size, &run, 0, &mut items);
+                }
+            }
+        }
+        for inline in &block.inlines {
+            if content_replacement.is_some() {
+                break;
+            }
+            match inline {
+                Inline::Text {
+                    text,
+                    ctx,
+                    char_offset,
+                } => {
+                    let style = resolve(&mut style_cache, &ctx.path);
+                    if style.display_none || (style.visibility_hidden && style.visibility_collapse)
+                    {
+                        continue;
+                    }
+                    let mut run = RunStyle::from_computed(&style, settings, font_aliases);
+                    if style.visibility_hidden {
+                        // visibility:hidden keeps its box: shape
+                        // normally but paint nothing.
+                        run.color[3] = 0;
+                        run.background = None;
+                        run.underline = false;
+                        run.overline = false;
+                        run.line_through = false;
+                    }
+                    if ctx.path == block.path {
+                        // Block background paints as a box; the
+                        // inline run must not paint it again
+                        // behind each glyph.
+                        run.background = None;
+                    }
+                    run.link = ctx.link.as_deref().map(Arc::from);
+                    // Inline element ::before (once per element).
+                    if ctx.path.len() > block.path.len()
+                        && inline_before_seen.insert(ctx.path.clone())
+                    {
+                        if let Some(before) = css.resolve_pseudo(&ctx.path, resolve_ctx, "before") {
+                            if let Some(content) = &before.content {
+                                if content != "normal" && content != "none" {
+                                    let gen = generated_content(
+                                        content,
+                                        ctx.path.last(),
+                                        &counters,
+                                        css,
+                                        &before,
+                                        q_depth,
+                                    );
+                                    if !gen.is_empty() {
+                                        let brun = RunStyle::from_computed(
+                                            &before,
+                                            settings,
+                                            font_aliases,
+                                        );
+                                        if vertical {
+                                            push_vertical_text(
+                                                shaper,
+                                                &gen,
+                                                before.font_size,
+                                                &brun,
+                                                *char_offset,
+                                                &mut items,
+                                            );
+                                        } else {
+                                            push_horizontal_text(
+                                                shaper,
+                                                &gen,
+                                                before.font_size,
+                                                &brun,
+                                                *char_offset,
+                                                &mut items,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // The EPUB parser inserts 「」 for <q>; when
+                    // CSS `quotes` is set, substitute by depth.
+                    let text_owned;
+                    let text = if (text == "\u{300c}" || text == "\u{300d}")
+                        && !style.quotes.is_empty()
+                        && ctx.path.iter().any(|e| e.tag == "q")
+                    {
+                        // Parser-inserted opening marks carry
+                        // one extra q on the path.
+                        let depth = ctx.path.iter().filter(|e| e.tag == "q").count();
+                        let depth = if text == "\u{300c}" {
+                            depth.saturating_sub(1).max(1)
+                        } else {
+                            depth.max(1)
+                        };
+                        let pair = &style.quotes[(depth - 1).min(style.quotes.len() - 1)];
+                        text_owned = if text == "\u{300c}" {
+                            pair.0.clone()
+                        } else {
+                            pair.1.clone()
+                        };
+                        &text_owned
+                    } else {
+                        text
+                    };
+                    let raw = match style.white_space {
+                        crate::css::WhiteSpace::Pre
+                        | crate::css::WhiteSpace::PreWrap
+                        | crate::css::WhiteSpace::PreLine => text.replace(
+                            '\t',
+                            &" ".repeat((style.tab_size.round() as usize).clamp(1, 32)),
+                        ),
+                        crate::css::WhiteSpace::Nowrap => text
+                            .replace(['\n', '\r', '\t'], "")
+                            .replace(' ', "\u{00a0}"),
+                        crate::css::WhiteSpace::Normal => text.replace(['\n', '\r', '\t'], ""),
+                    };
+                    let t = apply_text_transform(&raw, &style);
+                    #[allow(clippy::unnecessary_unwrap)]
+                    if !first_letter_done
+                        && first_letter_style.is_some()
+                        && t.chars().next().is_some_and(|c| !c.is_whitespace())
+                    {
+                        let fl = first_letter_style.as_ref().expect("checked");
+                        first_letter_done = true;
+                        let fl_run = RunStyle::from_computed(fl, settings, font_aliases);
+                        let first: String = t.chars().take(1).collect();
+                        let rest: String = t.chars().skip(1).collect();
+                        if vertical {
+                            push_vertical_text(
+                                shaper,
+                                &first,
+                                fl.font_size,
+                                &fl_run,
+                                *char_offset,
+                                &mut items,
+                            );
+                            push_vertical_text(
+                                shaper,
+                                &rest,
+                                style.font_size,
+                                &run,
+                                *char_offset + 1,
+                                &mut items,
+                            );
+                        } else {
+                            push_horizontal_text(
+                                shaper,
+                                &first,
+                                fl.font_size,
+                                &fl_run,
+                                *char_offset,
+                                &mut items,
+                            );
+                            push_horizontal_text(
+                                shaper,
+                                &rest,
+                                style.font_size,
+                                &run,
+                                *char_offset + 1,
+                                &mut items,
+                            );
+                        }
+                    } else if ctx.has_class("warichu") {
+                        // 割注 has no standard CSS property; EPUBs mark
+                        // it with class="warichu" by convention.
+                        let glyphs =
+                            shaper.shape(&t, style.font_size * 0.5, vertical, &run, *char_offset);
+                        let mid = glyphs.len().div_ceil(2);
+                        let (first, second) = glyphs.split_at(mid);
+                        items.push(Item::Warichu {
+                            rows: [first.to_vec(), second.to_vec()],
+                            size: style.font_size,
+                        });
+                    } else if vertical && style.text_combine_upright {
+                        items.push(shaper.shape_tcy(&t, style.font_size, &run, *char_offset));
+                    } else if style.writing_mode.as_deref().is_some_and(|wm| {
+                        matches!(
+                            wm,
+                            "vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr"
+                        ) != vertical
+                    }) {
+                        // Inline writing-mode switch.
+                        if vertical {
+                            // Horizontal span in vertical text:
+                            // sideways run.
+                            items.push(Item::Sideways(shaper.shape(
+                                &t,
+                                style.font_size,
+                                false,
+                                &run,
+                                *char_offset,
+                            )));
+                        } else {
+                            items.push(Item::VerticalRun(shaper.shape(
+                                &t,
+                                style.font_size,
+                                true,
+                                &run,
+                                *char_offset,
+                            )));
+                        }
+                    } else if style.small_caps {
+                        // Small capitals: originally-lowercase
+                        // letters become capitals at 80% size
+                        // (all-small-caps also shrinks capitals).
+                        let mut offset = *char_offset;
+                        let mut run_text = String::new();
+                        let mut run_small: Option<bool> = None;
+                        let flush = |shaper: &mut Shaper,
+                                     text: &mut String,
+                                     small: bool,
+                                     offset: usize,
+                                     items: &mut Vec<Item>| {
+                            if text.is_empty() {
+                                return;
+                            }
+                            let size = if small {
+                                style.font_size * 0.8
+                            } else {
+                                style.font_size
+                            };
+                            let upper = text.to_uppercase();
+                            if vertical {
+                                push_vertical_text(shaper, &upper, size, &run, offset, items);
+                            } else {
+                                push_horizontal_text(shaper, &upper, size, &run, offset, items);
+                            }
+                            text.clear();
+                        };
+                        for c in t.chars() {
+                            let small =
+                                c.is_lowercase() || (style.all_small_caps && c.is_uppercase());
+                            if run_small == Some(small) {
+                                run_text.push(c);
+                            } else {
+                                if let Some(prev) = run_small {
+                                    let len = run_text.chars().count();
+                                    flush(shaper, &mut run_text, prev, offset, &mut items);
+                                    offset += len;
+                                }
+                                run_small = Some(small);
+                                run_text.push(c);
+                            }
+                        }
+                        if let Some(prev) = run_small {
+                            flush(shaper, &mut run_text, prev, offset, &mut items);
+                        }
+                    } else if vertical {
+                        push_vertical_text(
+                            shaper,
+                            &t,
+                            style.font_size,
+                            &run,
+                            *char_offset,
+                            &mut items,
+                        );
+                    } else {
+                        push_horizontal_text(
+                            shaper,
+                            &t,
+                            style.font_size,
+                            &run,
+                            *char_offset,
+                            &mut items,
+                        );
+                    }
+                }
+                Inline::Ruby {
+                    base,
+                    rt,
+                    ctx,
+                    char_offset,
+                } => {
+                    let style = resolve(&mut style_cache, &ctx.path);
+                    let mut run = RunStyle::from_computed(&style, settings, font_aliases);
+                    run.link = ctx.link.as_deref().map(Arc::from);
+                    let mut rt_glyphs = if settings.ruby_visible {
+                        shaper.shape(
+                            rt,
+                            style.font_size * settings.ruby_scale,
+                            vertical,
+                            &run,
+                            *char_offset,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    for g in &mut rt_glyphs {
+                        g.annotation = true;
+                    }
+                    items.push(Item::Ruby {
+                        base: shaper.shape(base, style.font_size, vertical, &run, *char_offset),
+                        rt: rt_glyphs,
+                        left: style.ruby_under,
+                        overhang: style.ruby_overhang != "none",
+                    });
+                }
+                Inline::Math {
+                    markup,
+                    text,
+                    ctx,
+                    char_offset,
+                } => {
+                    let style = resolve(&mut style_cache, &ctx.path);
+                    let mut run = RunStyle::from_computed(&style, settings, font_aliases);
+                    run.link = ctx.link.as_deref().map(Arc::from);
+                    let max_width =
+                        (settings.page_width - settings.margin * 2.0).max(style.font_size);
+                    match math_item(
+                        markup,
+                        style.font_size,
+                        vertical,
+                        max_width,
+                        shaper,
+                        &run,
+                        *char_offset,
+                    ) {
+                        Some(item) => items.push(item),
+                        None => {
+                            // Markup produced nothing typesettable:
+                            // keep the flattened text.
+                            if vertical {
+                                push_vertical_text(
+                                    shaper,
+                                    text,
+                                    style.font_size,
+                                    &run,
+                                    *char_offset,
+                                    &mut items,
+                                );
+                            } else {
+                                push_horizontal_text(
+                                    shaper,
+                                    text,
+                                    style.font_size,
+                                    &run,
+                                    *char_offset,
+                                    &mut items,
+                                );
+                            }
+                        }
+                    }
+                }
+                Inline::Image { .. } | Inline::Svg { .. } => {
+                    let (src, alt, ctx) = match inline {
+                        Inline::Image { src, alt, ctx, .. } => (src, alt.clone(), ctx),
+                        Inline::Svg { markup, ctx, .. } => (markup, String::new(), ctx),
+                        _ => unreachable!(),
+                    };
+                    let is_svg_markup = matches!(inline, Inline::Svg { .. });
+                    let cache_key = if is_svg_markup {
+                        use std::hash::{Hash, Hasher};
+                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                        src.hash(&mut hasher);
+                        format!("inline-svg:{:x}", hasher.finish())
+                    } else {
+                        src.clone()
+                    };
+                    if !image_cache.contains_key(&cache_key) {
+                        let bytes: Option<&[u8]> = if is_svg_markup {
+                            Some(src.as_bytes())
+                        } else {
+                            book.images.get(src).map(|b| b.as_slice())
+                        };
+                        let decoded = bytes.and_then(|b| {
+                            if svg_has_text(b) {
+                                let mut families = svg_font_families(b);
+                                families.insert(settings.font_family.to_ascii_lowercase());
+                                let (bold, italic) = svg_font_emphasis(b);
+                                let known = svg_fonts
+                                    .as_ref()
+                                    .map(|(_, known, kb, ki)| {
+                                        families.is_subset(known)
+                                            && (!bold || *kb)
+                                            && (!italic || *ki)
+                                    })
+                                    .unwrap_or(false);
+                                if !known {
+                                    let (mut all, kb, ki) = svg_fonts
+                                        .take()
+                                        .map(|(_, known, kb, ki)| (known, kb, ki))
+                                        .unwrap_or_default();
+                                    all.extend(families);
+                                    let (bold, italic) = (bold || kb, italic || ki);
+                                    let db = build_svg_font_db(shaper.fs, &all, bold, italic);
+                                    *svg_fonts = Some((db, all, bold, italic));
+                                }
+                            }
+                            decode_image(b, svg_fonts.as_ref().map(|(db, ..)| db))
+                        });
+                        image_cache.insert(cache_key.clone(), decoded);
+                    }
+                    let decoded = image_cache.get(&cache_key).cloned().flatten();
+                    if let Some(img) = decoded {
+                        let img_style = resolve(&mut style_cache, &ctx.path);
+                        let float = if img_style.float != Float::None {
+                            img_style.float
+                        } else {
+                            block_style.float
+                        };
+                        flush_text(&mut segments, &mut items);
+                        segments.push(Segment::Image {
+                            image: img,
+                            chapter,
+                            float,
+                            width: img_style.width,
+                            height: img_style.height,
+                            href: if is_svg_markup {
+                                None
+                            } else {
+                                Some(src.clone())
+                            },
+                            alt,
+                            object_fit: img_style.object_fit.clone(),
+                            object_position: img_style.object_position,
+                            container: container_tag.clone(),
+                            style: Some(Box::new(img_style)),
+                        });
+                    }
+                }
+                Inline::Break { .. } => items.push(Item::Break),
+                Inline::CellEnd { ctx, .. } => {
+                    let style = resolve(&mut style_cache, &ctx.path);
+                    let cell_elem = ctx.path.last();
+                    items.push(Item::CellEnd {
+                        width: style.width,
+                        min_width: style.min_width,
+                        max_width: style.max_width,
+                        colspan: cell_elem.map(|e| e.colspan).unwrap_or(1),
+                        rowspan: cell_elem.map(|e| e.rowspan).unwrap_or(1),
+                        background: style.background_color.map(|mut c| {
+                            c[3] = (f32::from(c[3]) * style.opacity.clamp(0.0, 1.0)) as u8;
+                            c
+                        }),
+                        border: if style.border_width > 0.0 {
+                            Some((
+                                style.border_width,
+                                style.border_color.unwrap_or(style.color),
+                            ))
+                        } else {
+                            None
+                        },
+                        padding: style.padding,
+                    });
+                }
+            }
+        }
+        // ::after generated content.
+        if let Some(after) = css.resolve_pseudo(&block.path, resolve_ctx, "after") {
+            if let Some(content) = &after.content {
+                if content != "normal" && content != "none" {
+                    let text =
+                        generated_content(content, block.path.last(), &counters, css, &after, 0);
+                    if !text.is_empty() {
+                        let mut run = RunStyle::from_computed(&after, settings, font_aliases);
+                        run.annotation = true;
+                        if vertical {
+                            push_vertical_text(shaper, &text, after.font_size, &run, 0, &mut items);
+                        } else {
+                            push_horizontal_text(
+                                shaper,
+                                &text,
+                                after.font_size,
+                                &run,
+                                0,
+                                &mut items,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        items.push(Item::Break);
+        if block.tag == "caption" && block_style.caption_side == "bottom" {
+            flush_text(&mut deferred_caption, &mut items);
+        } else {
+            flush_text(&mut segments, &mut items);
+        }
+        if block_style.page_break_after {
+            segments.push(Segment::PageBreak(block_style.break_after_parity.clone()));
+        }
+    }
+    segments.append(&mut deferred_caption);
+    segments
+}
+
+struct Line {
+    items: Vec<Item>,
+    /// True for the last line of a block (justify does not stretch it).
+    ends_paragraph: bool,
+    align: TextAlign,
+}
+
+/// Incremental line breaker: yields one column/row at a time so the
+/// caller can vary `max_len` per line (float wrap-around).
+struct LineBreaker<'a> {
+    items: &'a [Item],
+    pos: usize,
+    carry: Vec<Item>,
+    align: TextAlign,
+    pending_align: Option<TextAlign>,
+    /// `line-break`: strict / loose / anywhere.
+    line_break: String,
+    /// `hanging-punctuation`: allow punctuation to hang.
+    hanging: bool,
+    /// `text-align-last`.
+    align_last: Option<TextAlign>,
+    /// `white-space: nowrap` / `pre`: no soft breaks.
+    nowrap: bool,
+}
+
+/// Drop trailing space items from a finished line (they would
+/// otherwise eat into the justification slack).
+fn trim_trailing_spaces(line: &mut Vec<Item>) {
+    while match line.last() {
+        Some(Item::Space(_)) => true,
+        Some(Item::Glyph(g)) => g.ch == ' ',
+        _ => false,
+    } {
+        line.pop();
+    }
+}
+
+impl<'a> LineBreaker<'a> {
+    fn new(items: &'a [Item]) -> Self {
+        Self::with_align(items, TextAlign::Start)
+    }
+
+    fn with_align(items: &'a [Item], align: TextAlign) -> Self {
+        Self {
+            items,
+            pos: 0,
+            carry: Vec::new(),
+            align,
+            pending_align: None,
+            line_break: "normal".to_string(),
+            hanging: false,
+            align_last: None,
+            nowrap: false,
+        }
+    }
+
+    fn with_style(items: &'a [Item], align: TextAlign, style: Option<&ComputedStyle>) -> Self {
+        let mut breaker = Self::with_align(items, align);
+        if let Some(style) = style {
+            breaker.line_break = style.line_break.clone();
+            breaker.hanging = style.hanging_punctuation;
+            breaker.align_last = style.text_align_last;
+            breaker.nowrap = matches!(
+                style.white_space,
+                crate::css::WhiteSpace::Nowrap | crate::css::WhiteSpace::Pre
+            ) || style.text_wrap == "nowrap";
+        }
+        breaker
+    }
+
+    fn finish(&mut self, items: Vec<Item>, ends_paragraph: bool) -> Line {
+        let align = if ends_paragraph {
+            self.align_last.unwrap_or(self.align)
+        } else {
+            self.align
+        };
+        let line = Line {
+            items,
+            ends_paragraph,
+            align,
+        };
+        if let Some(next) = self.pending_align.take() {
+            self.align = next;
+        }
+        line
+    }
+
+    fn next_line(&mut self, max_len: f32) -> Option<Line> {
+        let mut line: Vec<Item> = std::mem::take(&mut self.carry);
+        let mut used: f32 = line.iter().map(|i| i.advance()).sum();
+        while self.pos < self.items.len() {
+            let item = &self.items[self.pos];
+            match item {
+                Item::AlignChange(next) => {
+                    let next = *next;
+                    self.pos += 1;
+                    if line
+                        .iter()
+                        .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)))
+                    {
+                        self.align = next;
+                    } else {
+                        self.pending_align = Some(next);
+                    }
+                    continue;
+                }
+                Item::Break => {
+                    self.pos += 1;
+                    if !line.is_empty() {
+                        return Some(self.finish(line, true));
+                    }
+                    continue;
+                }
+                Item::Space(_) if line.is_empty() => {
+                    self.pos += 1;
+                    continue;
+                }
+                Item::Glyph(g)
+                    if g.ch == ' '
+                        && line
+                            .iter()
+                            .all(|i| matches!(i, Item::Indent(_) | Item::Space(_))) =>
+                {
+                    self.pos += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            let adv = item.advance();
+            if !self.nowrap && used + adv > max_len && !line.is_empty() {
+                // Hyphenation: the current item is the next chunk
+                // of a long word already partly on this line. Break
+                // at the last hyphen point that fits when the line
+                // is at least half full (otherwise moving the whole
+                // word reads better), or whenever the chunk alone
+                // is wider than the line.
+                if matches!(item, Item::Sideways(_)) {
+                    if let Some(idx) = line
+                        .iter()
+                        .rposition(|i| matches!(i, Item::Hyphen { active: false, .. }))
+                    {
+                        let prefix: f32 = line[..idx].iter().map(|i| i.advance()).sum();
+                        let hyphen_adv = match &line[idx] {
+                            Item::Hyphen { glyph, .. } => glyph.advance,
+                            _ => 0.0,
+                        };
+                        let tail_is_word = line[idx + 1..]
+                            .iter()
+                            .all(|i| matches!(i, Item::Sideways(_) | Item::Hyphen { .. }));
+                        if tail_is_word
+                            && prefix + hyphen_adv <= max_len
+                            && (prefix >= max_len * 0.5 || adv > max_len * 0.9)
+                        {
+                            let tail: Vec<Item> = line.drain(idx + 1..).collect();
+                            if let Item::Hyphen { active, .. } = &mut line[idx] {
+                                *active = true;
+                            }
+                            self.carry = tail;
+                            return Some(self.finish(line, false));
+                        }
+                    }
+                }
+                // Ruby base longer than the remaining space:
+                // split base and reading proportionally across
+                // the line break instead of pushing the whole
+                // ruby to the next line (or overflowing).
+                if let Item::Ruby {
+                    base,
+                    rt,
+                    left,
+                    overhang,
+                } = item
+                {
+                    if base.len() >= 2 {
+                        let mut fit = 0usize;
+                        let mut acc = used;
+                        while fit < base.len() && acc + base[fit].advance <= max_len {
+                            acc += base[fit].advance;
+                            fit += 1;
+                        }
+                        if fit >= 1 && fit < base.len() {
+                            let rt_fit = (rt.len() * fit + base.len() / 2) / base.len();
+                            let head = Item::Ruby {
+                                base: base[..fit].to_vec(),
+                                rt: rt[..rt_fit.min(rt.len())].to_vec(),
+                                left: *left,
+                                overhang: *overhang,
+                            };
+                            let tail = Item::Ruby {
+                                base: base[fit..].to_vec(),
+                                rt: rt[rt_fit.min(rt.len())..].to_vec(),
+                                left: *left,
+                                overhang: *overhang,
+                            };
+                            line.push(head);
+                            self.pos += 1;
+                            self.carry = vec![tail];
+                            return Some(self.finish(line, false));
+                        }
+                    }
+                }
+                let head_char = item.first_char();
+                let prohibited = if self.line_break == "loose" {
+                    head_prohibited_loose
+                } else {
+                    head_prohibited
+                };
+                if head_char.map(prohibited).unwrap_or(false) {
+                    // Loose mode breaks before the punctuation
+                    // instead of hanging it past the edge; other
+                    // modes keep it off the next line head.
+                    let overflow = used + adv - max_len;
+                    let meaningful = line
+                        .iter()
+                        .filter(|i| !matches!(i, Item::Indent(_) | Item::Space(_)))
+                        .count();
+                    let hang = head_char.map(hanging_punctuation).unwrap_or(false)
+                        || self.hanging
+                        || overflow <= adv * 0.5
+                        || meaningful <= 1;
+                    if hang {
+                        // ぶら下げ / 追い込み: keep this item and
+                        // any following head-prohibited run on
+                        // this line, past the edge if needed.
+                        line.push(item.clone());
+                        self.pos += 1;
+                        while self.pos < self.items.len()
+                            && self.items[self.pos]
+                                .first_char()
+                                .map(prohibited)
+                                .unwrap_or(false)
+                        {
+                            line.push(self.items[self.pos].clone());
+                            self.pos += 1;
+                        }
+                        return Some(self.finish(line, false));
+                    }
+                    // 追い出し: move the last meaningful item to
+                    // the next line so the prohibited character
+                    // does not head it, without overflowing.
+                    let mut moved: Vec<Item> = Vec::new();
+                    while meaningful - moved.len() > 1 {
+                        match line.last() {
+                            Some(Item::Indent(_) | Item::Space(_)) => break,
+                            Some(_) => moved.push(line.pop().unwrap()),
+                            None => break,
+                        }
+                        // Stop once the line no longer ends with
+                        // an end-prohibited character.
+                        if !line
+                            .last()
+                            .and_then(|i| i.last_char())
+                            .map(end_prohibited)
+                            .unwrap_or(false)
+                        {
+                            break;
+                        }
+                    }
+                    moved.reverse();
+                    self.carry = moved;
+                    trim_trailing_spaces(&mut line);
+                    return Some(self.finish(line, false));
+                }
+                // 行末禁則: opening brackets must not end the
+                // line; carry the trailing run over.
+                let mut moved: Vec<Item> = Vec::new();
+                while line.len() - moved.len() > 1
+                    && line
+                        .last()
+                        .and_then(|i| i.last_char())
+                        .map(end_prohibited)
+                        .unwrap_or(false)
+                {
+                    moved.push(line.pop().unwrap());
+                }
+                moved.reverse();
+                self.carry = moved;
+                if matches!(item, Item::Space(_)) {
+                    self.pos += 1;
+                }
+                trim_trailing_spaces(&mut line);
+                return Some(self.finish(line, false));
+            }
+            used += adv;
+            line.push(item.clone());
+            self.pos += 1;
+        }
+        trim_trailing_spaces(&mut line);
+        if line.is_empty() {
+            None
+        } else {
+            Some(self.finish(line, true))
+        }
+    }
+}
+
+fn placement(g: &Glyph, x: f32, y: f32, cell_w: f32, cell_h: f32, rotate: bool) -> DisplayItem {
+    DisplayItem::Glyph(GlyphPlacement {
+        font_id: g.font_id,
+        effects: g.effects.clone(),
+        x,
+        y,
+        cell_w,
+        cell_h,
+        font_size: g.font_size,
+        char_offset: u32::try_from(g.char_offset).unwrap_or(u32::MAX),
+        z_index: g.z_index,
+        color: g.color,
+        ch: g.ch,
+        flags: g.flags,
+        glyph_id: g.glyph_id,
+        weight: g.weight,
+        char_len: u16::try_from(g.char_len).unwrap_or(u16::MAX),
+        rotate_cw: rotate,
+        annotation: g.annotation,
+    })
+}
+
+/// Start offset, per-item extra gaps (indexed by item, applied
+/// before it) and per-space extra gap for a line under `align`.
+/// Justification prefers widening word spaces (Latin text);
+/// remaining slack spreads between items, but never after an
+/// opening bracket or before closing/head-prohibited
+/// punctuation, and never more than half an em per gap, so
+/// justified CJK lines stay even instead of opening holes
+/// around brackets.
+fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Vec<f32>, f32) {
+    let len: f32 = line
+        .items
+        .iter()
+        .map(|i| i.advance())
+        .sum::<f32>()
+        .min(max_len);
+    let slack = (max_len - len).max(0.0);
+    let zero = vec![0.0; line.items.len()];
+    match align {
+        TextAlign::Start => (0.0, zero, 0.0),
+        TextAlign::End => (slack, zero, 0.0),
+        TextAlign::Center => (slack / 2.0, zero, 0.0),
+        TextAlign::Justify => {
+            if line.ends_paragraph || line.items.len() < 2 || len < max_len * 0.5 {
+                (0.0, zero, 0.0)
+            } else {
+                let spaces = line
+                    .items
+                    .iter()
+                    .filter(|i| matches!(i, Item::Glyph(g) if g.ch == ' '))
+                    .count();
+                let cap = line_max_font(line).max(1.0);
+                let (space_gap, rest) = if spaces > 0 {
+                    let space_gap = (slack / spaces as f32).min(cap);
+                    (space_gap, slack - space_gap * spaces as f32)
+                } else {
+                    (0.0, slack)
+                };
+                // Gap before item i is allowed unless the
+                // previous item ends with an opening bracket or
+                // this item starts with head-prohibited
+                // punctuation.
+                let mut gaps = vec![0.0; line.items.len()];
+                let mut allowed: Vec<usize> = Vec::new();
+                for i in 1..line.items.len() {
+                    let prev_open = line.items[i - 1]
+                        .last_char()
+                        .map(end_prohibited)
+                        .unwrap_or(false);
+                    let this_head = line.items[i]
+                        .first_char()
+                        .map(head_prohibited)
+                        .unwrap_or(false);
+                    let indent = matches!(line.items[i], Item::Indent(_))
+                        || matches!(line.items[i - 1], Item::Indent(_));
+                    if !prev_open && !this_head && !indent {
+                        allowed.push(i);
+                    }
+                }
+                if !allowed.is_empty() && rest > 0.0 {
+                    let each = (rest / allowed.len() as f32).min(cap * 0.5);
+                    for i in allowed {
+                        gaps[i] = each;
+                    }
+                }
+                (0.0, gaps, space_gap)
+            }
+        }
+    }
+}
+
+/// Largest base font size in a line (ruby readings and emphasis
+/// marks excluded; warichu counts at its full size).
+fn line_max_font(line: &Line) -> f32 {
+    fn glyph_max(glyphs: &[Glyph]) -> f32 {
+        glyphs.iter().map(|g| g.font_size).fold(0.0, f32::max)
+    }
+    line.items
+        .iter()
+        .map(|item| match item {
+            Item::Glyph(g) => g.font_size,
+            Item::Ruby { base, .. } => glyph_max(base),
+            Item::Tcy { glyphs, cell } => glyph_max(glyphs).max(*cell),
+            Item::Sideways(glyphs) => glyph_max(glyphs),
+            Item::VerticalRun(glyphs) => glyph_max(glyphs),
+            Item::Warichu { size, .. } => *size,
+            // Cross size converted back through the 1.35 factor
+            // in line_cross_advance.
+            Item::Math { cross, .. } => cross / 1.35,
+            Item::InlineImage { size, .. } => *size,
+            _ => 0.0,
+        })
+        .fold(0.0, f32::max)
+}
+
+/// Cross-axis advance for one column/row: the normal pitch, widened
+/// when the line carries larger type (headings) so its glyphs do not
+/// overlap the neighbouring body columns.
+fn line_cross_advance(line: &Line, pitch: f32) -> f32 {
+    pitch.max(line_max_font(line) * 1.35)
+}
+
+/// Ruby reading step along the base span. Readings shorter
+/// than the base spread evenly over it; longer readings may
+/// overhang the neighbouring characters by at most half a
+/// base character on each side (JIS X 4051 ruby overhang),
+/// compressing the step beyond that instead of colliding
+/// with the text before/after.
+fn ruby_step(span: f32, rt_total: f32, count: usize, base_size: f32, overhang: bool) -> f32 {
+    let n = count.max(1) as f32;
+    if rt_total <= span || !overhang {
+        span / n
+    } else {
+        (rt_total.min(span + base_size)) / n
+    }
+}
+
+/// Place a 圏点 mark right of the base glyph (vertical) — the same
+/// side as ruby, per Japanese typesetting convention.
+fn emit_emphasis_vertical(page: &mut Page, g: &Glyph, x_center: f32, y: f32) {
+    if let Some(mark) = &g.emphasis {
+        let mx = if g.emphasis_under {
+            x_center - g.font_size / 2.0 - mark.font_size - 2.0
+        } else {
+            x_center + g.font_size / 2.0 + 2.0
+        };
+        let my = y + (g.advance - mark.advance) / 2.0;
+        page.items
+            .push(placement(mark, mx, my, mark.font_size, mark.advance, false));
+    }
+}
+
+/// Place a 圏点 mark above the base glyph (horizontal).
+fn emit_emphasis_horizontal(page: &mut Page, g: &Glyph, x: f32, gy: f32) {
+    if let Some(mark) = &g.emphasis {
+        let mx = x + (g.advance - mark.advance) / 2.0;
+        let my = if g.emphasis_under {
+            gy + g.font_size + 1.0
+        } else {
+            gy - mark.font_size - 1.0
+        };
+        page.items
+            .push(placement(mark, mx, my, mark.advance, mark.font_size, false));
+    }
+}
+
+/// Accumulates link hit rectangles (and underlines) for one line,
+/// merging consecutive glyphs of the same link into one rectangle.
+struct LinkRun {
+    href: Arc<str>,
+    color: [u8; 4],
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+}
+
+struct LinkTracker {
+    vertical: bool,
+    current: Option<LinkRun>,
+}
+
+impl LinkTracker {
+    fn new(vertical: bool) -> Self {
+        Self {
+            vertical,
+            current: None,
+        }
+    }
+
+    fn note(&mut self, page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32) {
+        let Some(href) = &g.link else {
+            self.flush(page);
+            return;
+        };
+        match &mut self.current {
+            Some(run) if &run.href == href => {
+                run.x0 = run.x0.min(x);
+                run.y0 = run.y0.min(y);
+                run.x1 = run.x1.max(x + w);
+                run.y1 = run.y1.max(y + h);
+            }
+            _ => {
+                self.flush(page);
+                self.current = Some(LinkRun {
+                    href: href.clone(),
+                    color: g.color,
+                    x0: x,
+                    y0: y,
+                    x1: x + w,
+                    y1: y + h,
+                });
+            }
+        }
+    }
+
+    fn flush(&mut self, page: &mut Page) {
+        let Some(LinkRun {
+            href,
+            color,
+            x0,
+            y0,
+            x1,
+            y1,
+        }) = self.current.take()
+        else {
+            return;
+        };
+        // Underline: right side of the column (vertical) / below the
+        // baseline (horizontal).
+        let underline = if self.vertical {
+            RectPlacement {
+                x: x1 + 2.0,
+                y: y0,
+                w: 2.0,
+                h: y1 - y0,
+                color,
+                radius: 0.0,
+                radii: [0.0; 4],
+                effects: None,
+                z_index: 0,
+            }
+        } else {
+            RectPlacement {
+                x: x0,
+                y: y1 + 3.0,
+                w: x1 - x0,
+                h: 2.0,
+                color,
+                radius: 0.0,
+                radii: [0.0; 4],
+                effects: None,
+                z_index: 0,
+            }
+        };
+        page.items.push(DisplayItem::Rect(underline));
+        page.links.push(LinkRect {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+            href: href.to_string(),
+            chapter_index: None,
+            char_offset: None,
+        });
+    }
+}
+
+/// Background and text-decoration lines for one glyph cell.
+/// Vertical: underline on the right of the column, overline on the
+/// left (Japanese 傍線 convention); horizontal: below/above.
+/// Link underlines are drawn by LinkTracker, so a linked glyph's
+/// own underline is skipped to avoid doubling.
+fn decorate(page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32, vertical: bool) {
+    if let Some(color) = g.background {
+        page.items
+            .push(DisplayItem::Rect(RectPlacement::new(x, y, w, h, color)));
+    }
+    let t = g
+        .decoration_thickness
+        .unwrap_or_else(|| (g.font_size * 0.045).max(1.5));
+    let color = g.decoration_color.unwrap_or(g.color);
+    // One decoration line along the flow axis at cross offset
+    // `cross` (distance from the cell's cross-start edge, may be
+    // negative), honouring text-decoration-style.
+    let line = |page: &mut Page, cross: f32| {
+        let style = g.decoration_style.as_deref().unwrap_or("solid");
+        let (flow_len, flow_start) = if vertical { (h, y) } else { (w, x) };
+        let push = |page: &mut Page, flow: f32, len: f32, cross_off: f32, thick: f32| {
+            let rect = if vertical {
+                RectPlacement::new(x + cross_off, flow, thick, len, color)
+            } else {
+                RectPlacement::new(flow, y + cross_off, len, thick, color)
+            };
+            page.items.push(DisplayItem::Rect(rect));
+        };
+        match style {
+            "double" => {
+                push(page, flow_start, flow_len, cross, t);
+                push(page, flow_start, flow_len, cross + t * 2.0, t);
+            }
+            "dashed" | "dotted" => {
+                let dash = if style == "dashed" { t * 4.0 } else { t };
+                let gap = if style == "dashed" { t * 2.0 } else { t * 1.5 };
+                let mut flow = flow_start;
+                while flow < flow_start + flow_len {
+                    let len = dash.min(flow_start + flow_len - flow);
+                    push(page, flow, len, cross, t);
+                    flow += dash + gap;
+                }
+            }
+            "wavy" => {
+                // Sine wave approximated by short segments
+                // alternating across the line position.
+                let step = (t * 2.0).max(2.0);
+                let amp = t * 1.2;
+                let mut flow = flow_start;
+                let mut i = 0usize;
+                while flow < flow_start + flow_len {
+                    let len = step.min(flow_start + flow_len - flow);
+                    let off = cross + (i as f32 * std::f32::consts::FRAC_PI_2).sin() * amp;
+                    push(page, flow, len, off, t);
+                    flow += step;
+                    i += 1;
+                }
+            }
+            _ => push(page, flow_start, flow_len, cross, t),
+        }
+    };
+    if vertical {
+        if g.underline && g.link.is_none() {
+            line(page, w + 2.0);
+        }
+        if g.overline {
+            line(page, -2.0 - t);
+        }
+        if g.line_through {
+            line(page, w / 2.0 - t / 2.0);
+        }
+    } else {
+        if g.underline && g.link.is_none() {
+            line(page, h + 3.0);
+        }
+        if g.overline {
+            line(page, -3.0 - t);
+        }
+        if g.line_through {
+            line(page, h / 2.0 - t / 2.0);
+        }
+    }
+}
+
+/// Emit one vertical column into the page at column centre `x_center`.
+fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len: f32) {
+    let (offset, gaps, space_gap) = align_offsets(line, max_len, line.align);
+    let mut links = LinkTracker::new(true);
+    let mut y = margin + offset;
+    for (idx, item) in line.items.iter().enumerate() {
+        y += gaps.get(idx).copied().unwrap_or(0.0);
+        match item {
+            Item::Glyph(g) => {
+                let cell_x = x_center - g.font_size / 2.0;
+                decorate(page, g, cell_x, y, g.font_size, g.advance, true);
+                links.note(page, g, cell_x, y, g.font_size, g.advance);
+                emit_emphasis_vertical(page, g, x_center, y);
+                page.items.push(placement(
+                    g,
+                    cell_x,
+                    y,
+                    g.font_size,
+                    g.advance,
+                    rotate_in_vertical(g.ch),
+                ));
+                y += g.advance;
+                if g.ch == ' ' {
+                    y += space_gap;
+                }
+            }
+            Item::Ruby {
+                base,
+                rt,
+                left,
+                overhang,
+            } => {
+                let span: f32 = base.iter().map(|g| g.advance).sum();
+                let base_size = base.first().map(|g| g.font_size).unwrap_or(0.0);
+                let mut by = y;
+                for g in base {
+                    decorate(
+                        page,
+                        g,
+                        x_center - g.font_size / 2.0,
+                        by,
+                        g.font_size,
+                        g.advance,
+                        true,
+                    );
+                    links.note(
+                        page,
+                        g,
+                        x_center - g.font_size / 2.0,
+                        by,
+                        g.font_size,
+                        g.advance,
+                    );
+                    emit_emphasis_vertical(page, g, x_center, by);
+                    page.items.push(placement(
+                        g,
+                        x_center - g.font_size / 2.0,
+                        by,
+                        g.font_size,
+                        g.advance,
+                        rotate_in_vertical(g.ch),
+                    ));
+                    by += g.advance;
+                }
+                let rt_total: f32 = rt.iter().map(|g| g.advance).sum();
+                let n = rt.len().max(1) as f32;
+                let step = ruby_step(span, rt_total, rt.len(), base_size, *overhang);
+                let start_y = y + (span - step * n) / 2.0;
+                let rt_size = rt.first().map(|g| g.font_size).unwrap_or(0.0);
+                let rt_x = if *left {
+                    x_center - base_size / 2.0 - 3.0 - rt_size
+                } else {
+                    x_center + base_size / 2.0 + 3.0
+                };
+                for (i, g) in rt.iter().enumerate() {
+                    let gy = start_y + step * i as f32 + (step - g.advance) / 2.0;
+                    page.items.push(placement(
+                        g,
+                        rt_x,
+                        gy,
+                        g.font_size,
+                        g.advance,
+                        rotate_in_vertical(g.ch),
+                    ));
+                }
+                y += span;
+            }
+            Item::Tcy { glyphs, cell } => {
+                let total: f32 = glyphs.iter().map(|g| g.advance).sum();
+                let size = glyphs.first().map(|g| g.font_size).unwrap_or(*cell);
+                let mut x = x_center - total / 2.0;
+                let gy = y + (cell - size) / 2.0;
+                for g in glyphs {
+                    decorate(page, g, x_center - cell / 2.0, y, *cell, *cell, true);
+                    links.note(page, g, x_center - cell / 2.0, y, *cell, *cell);
+                    page.items.push(placement(g, x, gy, g.advance, size, false));
+                    x += g.advance;
+                }
+                y += cell;
+            }
+            Item::Sideways(glyphs) => {
+                for g in glyphs {
+                    decorate(
+                        page,
+                        g,
+                        x_center - g.font_size / 2.0,
+                        y,
+                        g.font_size,
+                        g.advance,
+                        true,
+                    );
+                    links.note(
+                        page,
+                        g,
+                        x_center - g.font_size / 2.0,
+                        y,
+                        g.font_size,
+                        g.advance,
+                    );
+                    page.items.push(placement(
+                        g,
+                        x_center - g.font_size / 2.0,
+                        y,
+                        g.font_size,
+                        g.advance,
+                        true,
+                    ));
+                    y += g.advance;
+                }
+            }
+            Item::Warichu { rows, size } => {
+                let advance = item.advance();
+                for (i, row) in rows.iter().enumerate() {
+                    // First row on the right, second on the left.
+                    let row_center = if i == 0 {
+                        x_center + size / 4.0
+                    } else {
+                        x_center - size / 4.0
+                    };
+                    let mut ry = y;
+                    for g in row {
+                        decorate(
+                            page,
+                            g,
+                            row_center - g.font_size / 2.0,
+                            ry,
+                            g.font_size,
+                            g.advance,
+                            true,
+                        );
+                        links.note(page, g, x_center - size / 2.0, ry, *size, g.advance);
+                        page.items.push(placement(
+                            g,
+                            row_center - g.font_size / 2.0,
+                            ry,
+                            g.font_size,
+                            g.advance,
+                            rotate_in_vertical(g.ch),
+                        ));
+                        ry += g.advance;
+                    }
+                }
+                y += advance;
+            }
+            Item::Math {
+                glyphs,
+                rects,
+                width,
+                ascent,
+                height,
+                advance,
+                sideways,
+                color,
+                ..
+            } => {
+                if *sideways {
+                    // Box rotated 90° clockwise: box (u, v) maps
+                    // to page (x_center + height/2 - v, y + u).
+                    for (rx, ry, rw, rh) in rects {
+                        let v = ascent + ry;
+                        page.items.push(DisplayItem::Rect(RectPlacement {
+                            x: x_center + height / 2.0 - (v + rh),
+                            y: y + rx,
+                            w: *rh,
+                            h: *rw,
+                            color: *color,
+                            radius: 0.0,
+                            radii: [0.0; 4],
+                            effects: None,
+                            z_index: 0,
+                        }));
+                    }
+                    for (g, dx, dy) in glyphs {
+                        let v = ascent + dy;
+                        links.note(page, g, x_center - height / 2.0, y, *height, *advance);
+                        page.items.push(placement(
+                            g,
+                            x_center + height / 2.0 - (v + g.font_size),
+                            y + dx,
+                            g.font_size,
+                            g.advance,
+                            true,
+                        ));
+                    }
+                    y += advance;
+                    continue;
+                }
+                // Upright box centred in the column.
+                let left = x_center - width / 2.0;
+                for (rx, ry, rw, rh) in rects {
+                    page.items.push(DisplayItem::Rect(RectPlacement {
+                        x: left + rx,
+                        y: y + ascent + ry,
+                        w: *rw,
+                        h: *rh,
+                        color: *color,
+                        radius: 0.0,
+                        radii: [0.0; 4],
+                        effects: None,
+                        z_index: 0,
+                    }));
+                }
+                for (g, dx, dy) in glyphs {
+                    links.note(page, g, left, y, *width, *advance);
+                    page.items.push(placement(
+                        g,
+                        left + dx,
+                        y + ascent + dy,
+                        g.advance,
+                        g.font_size,
+                        false,
+                    ));
+                }
+                y += advance;
+            }
+            Item::VerticalRun(glyphs) => {
+                for g in glyphs {
+                    decorate(
+                        page,
+                        g,
+                        x_center - g.font_size / 2.0,
+                        y,
+                        g.font_size,
+                        g.advance,
+                        true,
+                    );
+                    links.note(
+                        page,
+                        g,
+                        x_center - g.font_size / 2.0,
+                        y,
+                        g.font_size,
+                        g.advance,
+                    );
+                    page.items.push(placement(
+                        g,
+                        x_center - g.font_size / 2.0,
+                        y,
+                        g.font_size,
+                        g.advance,
+                        rotate_in_vertical(g.ch),
+                    ));
+                    y += g.advance;
+                }
+            }
+            Item::InlineImage { image, size } => {
+                page.items.push(DisplayItem::Image(ImagePlacement {
+                    x: x_center - size / 2.0,
+                    y,
+                    w: *size,
+                    h: *size,
+                    image: image.clone(),
+                    meta: None,
+                    intrinsic_width: image.width,
+                    intrinsic_height: image.height,
+                    radius: 0.0,
+                    effects: None,
+                    z_index: 0,
+                }));
+                y += size * 1.2;
+            }
+            Item::Indent(px) | Item::Space(px) => y += px,
+            // Hyphen points only exist in horizontal text.
+            Item::Hyphen { .. } | Item::AlignChange(_) | Item::Break | Item::CellEnd { .. } => {}
+        }
+    }
+    links.flush(page);
+}
+
+/// Emit one horizontal row into the page with row-box top `y_top`.
+fn emit_row(page: &mut Page, line: &Line, y_top: f32, margin: f32, pitch: f32, max_len: f32) {
+    let (offset, gaps, space_gap) = align_offsets(line, max_len, line.align);
+    let mut links = LinkTracker::new(false);
+    let mut x = margin + offset;
+    for (idx, item) in line.items.iter().enumerate() {
+        x += gaps.get(idx).copied().unwrap_or(0.0);
+        match item {
+            Item::Glyph(g) => {
+                let gy =
+                    y_top + pitch - g.font_size - pitch * 0.12 - g.baseline_shift * g.font_size;
+                decorate(page, g, x, gy, g.advance, g.font_size, false);
+                links.note(page, g, x, gy, g.advance, g.font_size);
+                emit_emphasis_horizontal(page, g, x, gy);
+                page.items
+                    .push(placement(g, x, gy, g.advance, g.font_size, false));
+                x += g.advance;
+                if g.ch == ' ' {
+                    x += space_gap;
+                }
+            }
+            Item::Ruby {
+                base,
+                rt,
+                left,
+                overhang,
+            } => {
+                let span: f32 = base.iter().map(|g| g.advance).sum();
+                let base_size = base.first().map(|g| g.font_size).unwrap_or(0.0);
+                let gy = y_top + pitch - base_size - pitch * 0.12;
+                let mut bx = x;
+                for g in base {
+                    decorate(page, g, bx, gy, g.advance, g.font_size, false);
+                    links.note(page, g, bx, gy, g.advance, g.font_size);
+                    page.items
+                        .push(placement(g, bx, gy, g.advance, g.font_size, false));
+                    bx += g.advance;
+                }
+                let rt_total: f32 = rt.iter().map(|g| g.advance).sum();
+                let rt_size = rt.first().map(|g| g.font_size).unwrap_or(0.0);
+                let n = rt.len().max(1) as f32;
+                let step = ruby_step(span, rt_total, rt.len(), base_size, *overhang);
+                let mut rx = x + (span - step * n) / 2.0;
+                let ry = if *left {
+                    gy + base_size + 2.0
+                } else {
+                    gy - rt_size - 2.0
+                };
+                for g in rt {
+                    let gx = rx + (step - g.advance) / 2.0;
+                    page.items
+                        .push(placement(g, gx, ry, g.advance, g.font_size, false));
+                    rx += step;
+                }
+                x += span;
+            }
+            Item::Tcy { glyphs, .. } | Item::Sideways(glyphs) => {
+                for g in glyphs {
+                    let gy = y_top + pitch - g.font_size - pitch * 0.12;
+                    decorate(page, g, x, gy, g.advance, g.font_size, false);
+                    links.note(page, g, x, gy, g.advance, g.font_size);
+                    page.items
+                        .push(placement(g, x, gy, g.advance, g.font_size, false));
+                    x += g.advance;
+                }
+            }
+            Item::Warichu { rows, size } => {
+                let advance = item.advance();
+                for (i, row) in rows.iter().enumerate() {
+                    let ry = y_top + pitch - size - pitch * 0.12 + (i as f32) * size * 0.5;
+                    let mut rx = x;
+                    for g in row {
+                        decorate(page, g, rx, ry, g.advance, g.font_size, false);
+                        links.note(page, g, rx, ry, g.advance, g.font_size);
+                        page.items
+                            .push(placement(g, rx, ry, g.advance, g.font_size, false));
+                        rx += g.advance;
+                    }
+                }
+                x += advance;
+            }
+            Item::VerticalRun(glyphs) => {
+                let cell = glyphs.iter().map(|g| g.font_size).fold(0.0, f32::max);
+                let mut gy = y_top;
+                for g in glyphs {
+                    decorate(page, g, x, gy, cell, g.advance, true);
+                    links.note(page, g, x, gy, cell, g.advance);
+                    page.items.push(placement(
+                        g,
+                        x + (cell - g.font_size) / 2.0,
+                        gy,
+                        g.font_size,
+                        g.advance,
+                        rotate_in_vertical(g.ch),
+                    ));
+                    gy += g.advance;
+                }
+                x += cell;
+            }
+            Item::Hyphen { glyph, active } => {
+                if *active {
+                    let gy = y_top + pitch - glyph.font_size - pitch * 0.12;
+                    page.items.push(placement(
+                        glyph,
+                        x,
+                        gy,
+                        glyph.advance,
+                        glyph.font_size,
+                        false,
+                    ));
+                    x += glyph.advance;
+                }
+            }
+            Item::Math {
+                glyphs,
+                rects,
+                width,
+                advance,
+                color,
+                ..
+            } => {
+                // Baseline aligned with the surrounding text.
+                let size = glyphs.first().map(|(g, _, _)| g.font_size).unwrap_or(0.0);
+                let baseline = y_top + pitch - pitch * 0.12 - size * 0.2;
+                for (rx, ry, rw, rh) in rects {
+                    page.items.push(DisplayItem::Rect(RectPlacement {
+                        x: x + rx,
+                        y: baseline + ry,
+                        w: *rw,
+                        h: *rh,
+                        color: *color,
+                        radius: 0.0,
+                        radii: [0.0; 4],
+                        effects: None,
+                        z_index: 0,
+                    }));
+                }
+                for (g, dx, dy) in glyphs {
+                    links.note(page, g, x, baseline + dy, *width, g.font_size);
+                    page.items.push(placement(
+                        g,
+                        x + dx,
+                        baseline + dy,
+                        g.advance,
+                        g.font_size,
+                        false,
+                    ));
+                }
+                x += advance;
+            }
+            Item::InlineImage { image, size } => {
+                page.items.push(DisplayItem::Image(ImagePlacement {
+                    x,
+                    y: y_top + (pitch - size) / 2.0,
+                    w: *size,
+                    h: *size,
+                    image: image.clone(),
+                    meta: None,
+                    intrinsic_width: image.width,
+                    intrinsic_height: image.height,
+                    radius: 0.0,
+                    effects: None,
+                    z_index: 0,
+                }));
+                x += size * 1.2;
+            }
+            Item::Indent(px) | Item::Space(px) => x += px,
+            Item::AlignChange(_) | Item::Break | Item::CellEnd { .. } => {}
+        }
+    }
+    links.flush(page);
+}
+
+fn push_page(pages: &mut Vec<Page>, page: &mut Page, cursor: &mut f32, settings: &LayoutSettings) {
+    if !page.items.is_empty() {
+        pages.push(std::mem::replace(
+            page,
+            Page {
+                width: settings.page_width,
+                height: settings.page_height,
+                items: Vec::new(),
+                links: Vec::new(),
+                chapter_index: page.chapter_index,
+                char_start: 0,
+                char_end: 0,
+                vertical: page.vertical,
+                background: page.background,
+            },
+        ));
+    }
+    *cursor = 0.0;
+}
+
+struct TableCell {
+    items: Vec<Item>,
+    background: Option<[u8; 4]>,
+    border: Option<(f32, [u8; 4])>,
+    padding: f32,
+    colspan: usize,
+    rowspan: usize,
+    width: Option<f32>,
+    min_width: Option<f32>,
+    max_width: Option<f32>,
+}
+
+/// A cell placed on the table grid (after colspan/rowspan
+/// occupancy resolution).
+struct PlacedCell<'a> {
+    row: usize,
+    col: usize,
+    cell: &'a TableCell,
+    border: Option<(f32, [u8; 4])>,
+}
+
+/// Assign each cell a grid position, skipping slots already
+/// covered by an earlier cell's colspan/rowspan.
+fn place_cells(rows: &[TableRow]) -> (Vec<PlacedCell<'_>>, usize) {
+    let mut occupied: std::collections::HashSet<(usize, usize)> = Default::default();
+    let mut placed = Vec::new();
+    let mut cols = 0usize;
+    for (r, row) in rows.iter().enumerate() {
+        let mut c = 0usize;
+        for cell in &row.cells {
+            while occupied.contains(&(r, c)) {
+                c += 1;
+            }
+            for dr in 0..cell.rowspan {
+                for dc in 0..cell.colspan {
+                    occupied.insert((r + dr, c + dc));
+                }
+            }
+            cols = cols.max(c + cell.colspan);
+            placed.push(PlacedCell {
+                row: r,
+                col: c,
+                cell,
+                border: cell.border.or(row.border),
+            });
+            c += cell.colspan;
+        }
+    }
+    (placed, cols)
+}
+
+struct TableRow {
+    cells: Vec<TableCell>,
+    border: Option<(f32, [u8; 4])>,
+}
+
+/// Max-content length of a cell: the longest unbroken segment
+/// (between `<br>`s) at full width.
+fn cell_content_len(cell: &TableCell) -> f32 {
+    let mut best = 0.0f32;
+    let mut segment = 0.0f32;
+    for item in &cell.items {
+        match item {
+            Item::Break => {
+                best = best.max(segment);
+                segment = 0.0;
+            }
+            Item::Indent(_) | Item::Space(_) => {}
+            other => segment += other.advance(),
+        }
+    }
+    best.max(segment)
+}
+
+/// Min-content length of a cell: the longest unbreakable unit
+/// (one glyph, one sideways word, one ruby base). Below this a
+/// column would clip content instead of wrapping it.
+fn cell_min_content_len(cell: &TableCell) -> f32 {
+    cell.items
+        .iter()
+        .filter(|i| !matches!(i, Item::Indent(_) | Item::Space(_) | Item::Break))
+        .map(|i| i.advance())
+        .fold(0.0, f32::max)
+}
+
+/// Column sizing inputs for [`allocate_columns`].
+#[derive(Debug, Clone, Copy)]
+struct ColumnSpec {
+    /// Floor: min-content (and CSS `min-width`).
+    min: f32,
+    /// Ceiling: max-content (and CSS `max-width`).
+    max: f32,
+    /// CSS `width`, when the author asked for a size. It may
+    /// exceed max-content; only `cap` bounds it.
+    preferred: Option<f32>,
+    /// CSS `max-width` ceiling, when set.
+    cap: Option<f32>,
+}
+
+/// Distribute `available` across columns honouring min/max:
+/// preferred (or max-content) sizes when they fit, proportional
+/// shrink of the floors when even those overflow, and the space
+/// between floor and target shared in proportion to headroom
+/// otherwise. The result never exceeds `available` in total
+/// (unless `available` itself is degenerate).
+fn allocate_columns(specs: &[ColumnSpec], available: f32) -> Vec<f32> {
+    if specs.is_empty() {
+        return Vec::new();
+    }
+    let available = available.max(0.0);
+    let mins: Vec<f32> = specs.iter().map(|s| s.min.max(0.0)).collect();
+    let targets: Vec<f32> = specs
+        .iter()
+        .zip(&mins)
+        .map(|(s, min)| {
+            let ceiling = s.max.max(*min);
+            let cap = s.cap.map(|c| c.max(*min)).unwrap_or(f32::INFINITY);
+            match s.preferred {
+                Some(pref) => pref.clamp(*min, cap),
+                None => ceiling.min(cap),
+            }
+        })
+        .collect();
+    let target_total: f32 = targets.iter().sum();
+    if target_total <= available {
+        return targets;
+    }
+    let min_total: f32 = mins.iter().sum();
+    if min_total >= available {
+        if min_total <= 0.0 {
+            return vec![available / specs.len() as f32; specs.len()];
+        }
+        let scale = available / min_total;
+        return mins.iter().map(|m| m * scale).collect();
+    }
+    // Start from the preferred size where the author asked for
+    // one, else the floor; then grow toward targets or shrink
+    // toward floors, in proportion to the room each column has.
+    let bases: Vec<f32> = specs
+        .iter()
+        .zip(&mins)
+        .zip(&targets)
+        .map(|((s, min), target)| match s.preferred {
+            Some(_) => *target,
+            None => *min,
+        })
+        .collect();
+    let base_total: f32 = bases.iter().sum();
+    if base_total <= available {
+        let headroom: Vec<f32> = targets
+            .iter()
+            .zip(&bases)
+            .map(|(t, b)| (t - b).max(0.0))
+            .collect();
+        let headroom_total: f32 = headroom.iter().sum();
+        let extra = available - base_total;
+        return bases
+            .iter()
+            .zip(&headroom)
+            .map(|(b, h)| {
+                if headroom_total > 0.0 {
+                    b + extra * h / headroom_total
+                } else {
+                    *b
+                }
+            })
+            .collect();
+    }
+    let slack: Vec<f32> = bases
+        .iter()
+        .zip(&mins)
+        .map(|(b, m)| (b - m).max(0.0))
+        .collect();
+    let slack_total: f32 = slack.iter().sum();
+    let excess = base_total - available;
+    bases
+        .iter()
+        .zip(&slack)
+        .map(|(b, s)| {
+            if slack_total > 0.0 {
+                b - excess * s / slack_total
+            } else {
+                *b
+            }
+        })
+        .collect()
+}
+
+/// Column specs from placed cells: single-span cells set the
+/// floor/ceiling/preferred of their column; colspan cells then
+/// widen their span when their min-content needs more than the
+/// span was allocated, taking the deficit from columns outside
+/// the span that sit above their floor.
+fn table_column_sizes(
+    placed: &[PlacedCell],
+    cols: usize,
+    available: f32,
+    base_font: f32,
+    pad_of: &dyn Fn(&TableCell) -> f32,
+) -> Vec<f32> {
+    let mut specs = vec![
+        ColumnSpec {
+            min: base_font,
+            max: base_font * 2.0,
+            preferred: None,
+            cap: None,
+        };
+        cols
+    ];
+    for pc in placed {
+        if pc.cell.colspan != 1 {
+            continue;
+        }
+        let pad = pad_of(pc.cell) * 2.0;
+        let spec = &mut specs[pc.col];
+        spec.min = spec
+            .min
+            .max(cell_min_content_len(pc.cell) + pad)
+            .max(pc.cell.min_width.unwrap_or(0.0));
+        spec.max = spec.max.max(cell_content_len(pc.cell) + pad);
+        if pc.cell.max_width.is_some() {
+            spec.cap = pc.cell.max_width;
+        }
+        if pc.cell.width.is_some() {
+            spec.preferred = pc.cell.width;
+        }
+    }
+    let mut widths = allocate_columns(&specs, available);
+    // Colspan min-content: grow the span, shrink the rest.
+    for pc in placed {
+        if pc.cell.colspan <= 1 || pc.col + pc.cell.colspan > cols {
+            continue;
+        }
+        let need = cell_min_content_len(pc.cell) + pad_of(pc.cell) * 2.0;
+        let span: f32 = widths[pc.col..pc.col + pc.cell.colspan].iter().sum();
+        if need <= span {
+            continue;
+        }
+        let deficit = need - span;
+        let outside: Vec<usize> = (0..cols)
+            .filter(|c| *c < pc.col || *c >= pc.col + pc.cell.colspan)
+            .collect();
+        let slack: f32 = outside
+            .iter()
+            .map(|c| (widths[*c] - specs[*c].min).max(0.0))
+            .sum();
+        let take = deficit.min(slack);
+        if take <= 0.0 {
+            continue;
+        }
+        for c in &outside {
+            let room = (widths[*c] - specs[*c].min).max(0.0);
+            if slack > 0.0 {
+                widths[*c] -= take * room / slack;
+            }
+        }
+        let per = take / pc.cell.colspan as f32;
+        for w in &mut widths[pc.col..pc.col + pc.cell.colspan] {
+            *w += per;
+        }
+    }
+    widths
+}
+
+fn border_rects(page: &mut Page, x: f32, y: f32, w: f32, h: f32, border: (f32, [u8; 4])) {
+    let (bw, color) = border;
+    for (x, y, w, h) in [
+        (x, y, w, bw),
+        (x, y + h - bw, w, bw),
+        (x, y, bw, h),
+        (x + w - bw, y, bw, h),
+    ] {
+        page.items
+            .push(DisplayItem::Rect(RectPlacement::new(x, y, w, h, color)));
+    }
+}
+
+/// Lay out a table (consecutive `<tr>` rows), honouring
+/// `colspan`/`rowspan` via grid placement. Horizontal: rows stack
+/// top to bottom, column widths follow the longest cell content,
+/// scaled to fit. Vertical: transposed — each row is a column
+/// (right to left) and cells stack top to bottom, so `colspan`
+/// spans down the column and `rowspan` spans across row-columns.
+/// Cell text wraps inside its cell. A row-span that would cross a
+/// page break moves whole to the next page when it starts there;
+/// page breaks never split an already-started span.
+#[allow(clippy::too_many_arguments)]
+fn emit_table(
+    pages: &mut Vec<Page>,
+    page: &mut Page,
+    cursor: &mut f32,
+    rows: &[TableRow],
+    settings: &LayoutSettings,
+    margin: f32,
+    pitch: f32,
+    text_w: f32,
+    text_h: f32,
+    vertical: bool,
+    table_style: Option<&ComputedStyle>,
+) {
+    let (placed, cols) = place_cells(rows);
+    let collapse = table_style.is_some_and(|st| st.border_collapse);
+    let spacing = if collapse {
+        (0.0, 0.0)
+    } else {
+        table_style
+            .map(|st| st.border_spacing)
+            .unwrap_or((0.0, 0.0))
+    };
+    let empty_hide = table_style.is_some_and(|st| st.empty_cells == "hide");
+    let fixed_layout = table_style.is_some_and(|st| st.table_layout == "fixed");
+    if cols == 0 {
+        return;
+    }
+    let pad_of = |cell: &TableCell| {
+        if cell.padding > 0.0 {
+            cell.padding
+        } else {
+            settings.font_size * 0.22
+        }
+    };
+    // Wrap a cell's items at `len` (flow-direction length).
+    let wrap = |cell: &TableCell, len: f32| -> Vec<Line> {
+        let mut breaker = LineBreaker::new(&cell.items);
+        let mut lines = Vec::new();
+        while let Some(line) = breaker.next_line(len.max(10.0)) {
+            lines.push(line);
+        }
+        lines
+    };
+    if !vertical {
+        // Column widths from min/max-content and CSS sizes,
+        // allocated to fit the text width (see allocate_columns).
+        let avail_w = (text_w - spacing.0 * (cols + 1) as f32).max(10.0);
+        let widths = if fixed_layout {
+            // First row decides: specified widths, rest equal.
+            let mut widths = vec![0.0f32; cols];
+            let mut specified = 0.0;
+            let mut unspecified = 0usize;
+            for pc in placed.iter().filter(|pc| pc.row == 0) {
+                match pc.cell.width {
+                    Some(w) => {
+                        widths[pc.col] = w;
+                        specified += w;
+                    }
+                    None => unspecified += 1,
+                }
+            }
+            let each = if unspecified > 0 {
+                ((avail_w - specified) / unspecified as f32).max(10.0)
+            } else {
+                0.0
+            };
+            for w in widths.iter_mut() {
+                if *w == 0.0 {
+                    *w = each;
+                }
+            }
+            widths
+        } else {
+            table_column_sizes(&placed, cols, avail_w, settings.font_size, &pad_of)
+        };
+        let span_w =
+            |pc: &PlacedCell| -> f32 { widths[pc.col..pc.col + pc.cell.colspan].iter().sum() };
+        // Wrap every cell once; row heights from single-rowspan
+        // cells, then grow the last spanned row for rowspan cells.
+        let wrapped: Vec<Vec<Line>> = placed
+            .iter()
+            .map(|pc| wrap(pc.cell, span_w(pc) - pad_of(pc.cell) * 2.0))
+            .collect();
+        let mut row_h = vec![pitch; rows.len()];
+        for (pc, lines) in placed.iter().zip(&wrapped) {
+            if pc.cell.rowspan == 1 {
+                row_h[pc.row] =
+                    row_h[pc.row].max(lines.len() as f32 * pitch * 0.9 + pad_of(pc.cell) * 2.0);
+            }
+        }
+        for (pc, lines) in placed.iter().zip(&wrapped) {
+            if pc.cell.rowspan > 1 {
+                let need = lines.len() as f32 * pitch * 0.9 + pad_of(pc.cell) * 2.0;
+                let last = (pc.row + pc.cell.rowspan - 1).min(rows.len() - 1);
+                let have: f32 = row_h[pc.row..=last].iter().sum();
+                if need > have {
+                    row_h[last] += need - have;
+                }
+            }
+        }
+        let col_x: Vec<f32> = {
+            let mut xs = Vec::with_capacity(cols);
+            let mut x = margin + spacing.0;
+            for w in &widths {
+                xs.push(x);
+                x += w + spacing.0;
+            }
+            xs
+        };
+        *cursor += spacing.1;
+        for r in 0..rows.len() {
+            // Page break before this row unless a span started on
+            // an earlier row covers it (never split a span), or a
+            // span starting here needs the whole span to fit.
+            let covered = placed
+                .iter()
+                .any(|pc| pc.row < r && r < pc.row + pc.cell.rowspan);
+            let starting_span_h = placed
+                .iter()
+                .filter(|pc| pc.row == r && pc.cell.rowspan > 1)
+                .map(|pc| {
+                    let last = (pc.row + pc.cell.rowspan - 1).min(rows.len() - 1);
+                    row_h[pc.row..=last].iter().sum::<f32>()
+                })
+                .fold(row_h[r], f32::max);
+            if *cursor > 0.0 && !covered && *cursor + starting_span_h > text_h + 0.5 {
+                push_page(pages, page, cursor, settings);
+            }
+            let y0 = margin + *cursor;
+            for (pc, lines) in placed.iter().zip(&wrapped) {
+                if pc.row != r {
+                    continue;
+                }
+                let pad = pad_of(pc.cell);
+                let w = span_w(pc);
+                let last = (pc.row + pc.cell.rowspan - 1).min(rows.len() - 1);
+                let h: f32 = row_h[pc.row..=last].iter().sum();
+                let x = col_x[pc.col];
+                let cell_empty = pc
+                    .cell
+                    .items
+                    .iter()
+                    .all(|i| matches!(i, Item::Break | Item::Space(_)));
+                if let Some(color) = pc.cell.background.filter(|_| !(empty_hide && cell_empty)) {
+                    page.items.push(DisplayItem::Rect(RectPlacement {
+                        x,
+                        y: y0,
+                        w,
+                        h,
+                        color,
+                        radius: 0.0,
+                        radii: [0.0; 4],
+                        effects: None,
+                        z_index: 0,
+                    }));
+                }
+                for (i, line) in lines.iter().enumerate() {
+                    emit_row(
+                        page,
+                        line,
+                        y0 + pad + i as f32 * pitch * 0.9,
+                        x + pad,
+                        pitch * 0.9,
+                        (w - pad * 2.0).max(10.0),
+                    );
+                }
+                if let Some(border) = pc.border.filter(|_| !(empty_hide && cell_empty)) {
+                    border_rects(page, x, y0, w, h, border);
+                }
+            }
+            *cursor += row_h[r] + spacing.1;
+        }
+    } else {
+        // Cell heights per grid column (consistent across rows),
+        // allocated like horizontal column widths but against
+        // the column length.
+        let heights = table_column_sizes(&placed, cols, text_h, settings.font_size, &pad_of);
+        let span_h =
+            |pc: &PlacedCell| -> f32 { heights[pc.col..pc.col + pc.cell.colspan].iter().sum() };
+        let col_y: Vec<f32> = {
+            let mut ys = Vec::with_capacity(cols);
+            let mut y = margin;
+            for h in &heights {
+                ys.push(y);
+                y += h;
+            }
+            ys
+        };
+        // Wrap every cell; row-column width from sub-column count.
+        let wrapped: Vec<Vec<Line>> = placed
+            .iter()
+            .map(|pc| wrap(pc.cell, span_h(pc) - pad_of(pc.cell) * 2.0))
+            .collect();
+        let mut row_w = vec![pitch; rows.len()];
+        for (pc, lines) in placed.iter().zip(&wrapped) {
+            if pc.cell.rowspan == 1 {
+                row_w[pc.row] = row_w[pc.row].max(pitch * lines.len().max(1) as f32);
+            }
+        }
+        for r in 0..rows.len() {
+            let covered = placed
+                .iter()
+                .any(|pc| pc.row < r && r < pc.row + pc.cell.rowspan);
+            let starting_span_w = placed
+                .iter()
+                .filter(|pc| pc.row == r && pc.cell.rowspan > 1)
+                .map(|pc| {
+                    let last = (pc.row + pc.cell.rowspan - 1).min(rows.len() - 1);
+                    row_w[pc.row..=last].iter().sum::<f32>()
+                })
+                .fold(row_w[r], f32::max);
+            if *cursor > 0.0 && !covered && *cursor + starting_span_w > text_w + 0.5 {
+                push_page(pages, page, cursor, settings);
+            }
+            let x_right = settings.page_width - margin - *cursor;
+            for (pc, lines) in placed.iter().zip(&wrapped) {
+                if pc.row != r {
+                    continue;
+                }
+                let pad = pad_of(pc.cell);
+                let h = span_h(pc);
+                let y = col_y[pc.col];
+                let last = (pc.row + pc.cell.rowspan - 1).min(rows.len() - 1);
+                let w: f32 = row_w[pc.row..=last].iter().sum();
+                let cell_empty = pc
+                    .cell
+                    .items
+                    .iter()
+                    .all(|i| matches!(i, Item::Break | Item::Space(_)));
+                if let Some(color) = pc.cell.background.filter(|_| !(empty_hide && cell_empty)) {
+                    page.items.push(DisplayItem::Rect(RectPlacement {
+                        x: x_right - w,
+                        y,
+                        w,
+                        h,
+                        color,
+                        radius: 0.0,
+                        radii: [0.0; 4],
+                        effects: None,
+                        z_index: 0,
+                    }));
+                }
+                for (i, line) in lines.iter().enumerate() {
+                    let x_center = x_right - pitch * (i as f32 + 0.5);
+                    emit_column(page, line, x_center, y + pad, (h - pad * 2.0).max(10.0));
+                }
+                if let Some(border) = pc.border.filter(|_| !(empty_hide && cell_empty)) {
+                    border_rects(page, x_right - w, y, w, h, border);
+                }
+            }
+            *cursor += row_w[r] + spacing.0;
+        }
+    }
+}
+
+/// Merge consecutive text segments that share one multi-column
+/// spec (same container, same chapter, same box) into a single
+/// segment, so columns flow across paragraph boundaries instead
+/// of restarting — and re-balancing — at every block. Per-block
+/// alignment survives as [`Item::AlignChange`] markers. A block
+/// with `clear` or a table row breaks the run.
+fn merge_multicol_segments(segments: Vec<Segment>) -> Vec<Segment> {
+    let mut out: Vec<Segment> = Vec::with_capacity(segments.len());
+    for segment in segments {
+        let mergeable = match (&segment, out.last()) {
+            (
+                Segment::Text {
+                    chapter,
+                    background,
+                    border,
+                    table_row: false,
+                    clear: Clear::None,
+                    columns: Some(cols),
+                    hanging,
+                    container: None,
+                    writing_override: None,
+                    ..
+                },
+                Some(Segment::Text {
+                    chapter: prev_chapter,
+                    background: prev_bg,
+                    border: prev_border,
+                    table_row: false,
+                    columns: Some(prev_cols),
+                    hanging: prev_hanging,
+                    ..
+                }),
+            ) => {
+                chapter == prev_chapter
+                    && background == prev_bg
+                    && border == prev_border
+                    && cols == prev_cols
+                    && hanging == prev_hanging
+            }
+            _ => false,
+        };
+        if mergeable {
+            if let (
+                Segment::Text { items, align, .. },
+                Some(Segment::Text {
+                    items: prev_items, ..
+                }),
+            ) = (segment, out.last_mut())
+            {
+                prev_items.push(Item::AlignChange(align));
+                prev_items.extend(items);
+            }
+        } else {
+            out.push(segment);
+        }
+    }
+    out
+}
+
+// ---------- Flex / grid container layout ----------
+//
+// Items are the child blocks of a `display:flex` / `display:grid`
+// container (tagged in chapter_segments). Layout is computed in
+// abstract inline/cross coordinates (inline = text flow
+// direction, cross = block direction), then mapped to page
+// coordinates by the caller, so vertical books transpose
+// naturally: a flex row runs top-to-bottom, grid columns are
+// vertical tracks.
+
+struct BoxContent {
+    items: Vec<Item>,
+    align: TextAlign,
+    image: Option<(Arc<DecodedImage>, Option<String>, String)>,
+    style: ComputedStyle,
+    background: Option<[u8; 4]>,
+    border: Option<(f32, [u8; 4])>,
+    radius: f32,
+    radii: [f32; 4],
+    gradient: Option<Gradient>,
+    shadow: Vec<Shadow>,
+    transform: Option<Transform>,
+    clip: Option<ClipPath>,
+    filter: Vec<FilterFn>,
+    z_index: i32,
+    blend_mode: Option<String>,
+    mask: Option<Gradient>,
+    backdrop_filter: Vec<FilterFn>,
+}
+
+struct Placement {
+    idx: usize,
+    line_no: usize,
+    inline_pos: f32,
+    cross_pos: f32,
+    inline_size: f32,
+    cross_size: f32,
+    lines: Vec<Line>,
+}
+
+fn break_lines(items: &[Item], align: TextAlign, len: f32) -> Vec<Line> {
+    break_lines_styled(items, align, len, None)
+}
+
+fn break_lines_styled(
+    items: &[Item],
+    align: TextAlign,
+    len: f32,
+    style: Option<&ComputedStyle>,
+) -> Vec<Line> {
+    let break_at = |width: f32| -> Vec<Line> {
+        let mut breaker = LineBreaker::with_style(items, align, style);
+        let mut lines = Vec::new();
+        while let Some(line) = breaker.next_line(width.max(10.0)) {
+            lines.push(line);
+            if lines.len() > 100_000 {
+                break;
+            }
+        }
+        lines
+    };
+    let lines = break_at(len);
+    // `text-wrap: balance` narrows the measure until the line
+    // count would grow, evening out line lengths (headings /
+    // short blocks). `pretty` only narrows enough to keep the
+    // last line from being a short orphan word.
+    let wrap = style.map(|st| st.text_wrap.as_str()).unwrap_or("wrap");
+    if lines.len() > 1 && lines.len() <= 12 && (wrap == "balance" || wrap == "pretty") {
+        let mut best = lines;
+        for factor in [0.95f32, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65, 0.6] {
+            let candidate = break_at(len * factor);
+            if candidate.len() != best.len() {
+                break;
+            }
+            if wrap == "balance" {
+                best = candidate;
+            } else {
+                let last: f32 = candidate
+                    .last()
+                    .map(|l| l.items.iter().map(|i| i.advance()).sum())
+                    .unwrap_or(0.0);
+                if last >= len * 0.25 {
+                    return candidate;
+                }
+                best = candidate;
+            }
+        }
+        return best;
+    }
+    lines
+}
+
+fn content_inline_size(content: &BoxContent) -> f32 {
+    let (is, ie, _, _) = box_insets(&content.style, false);
+    if let Some((img, _, _)) = &content.image {
+        return img.width as f32 + is + ie;
+    }
+    // Longest unbreakable run is the min-content; total advance
+    // is the max-content. Flex basis auto uses max-content
+    // capped by the container, handled by the caller.
+    content
+        .items
+        .iter()
+        .map(|i| i.advance())
+        .sum::<f32>()
+        .max(1.0)
+        + is
+        + ie
+}
+
+fn item_cross_size_v(
+    content: &BoxContent,
+    inline_size: f32,
+    pitch: f32,
+    vertical: bool,
+) -> (f32, Vec<Line>) {
+    let (is, ie, cs, ce) = box_insets(&content.style, vertical);
+    let content_inline = (inline_size - is - ie).max(10.0);
+    if let Some((img, _, _)) = &content.image {
+        let h = if img.width > 0 {
+            img.height as f32 * content_inline / img.width as f32
+        } else {
+            content_inline
+        };
+        let cross = if let Some(ratio) = content.style.aspect_ratio {
+            if ratio > 0.0 {
+                inline_size / ratio
+            } else {
+                h + cs + ce
+            }
+        } else {
+            h + cs + ce
+        };
+        return (cross.max(1.0), Vec::new());
+    }
+    let lines = break_lines_styled(
+        &content.items,
+        content.align,
+        content_inline,
+        Some(&content.style),
+    );
+    let mut cross = lines
+        .iter()
+        .map(|l| line_cross_advance(l, pitch))
+        .sum::<f32>()
+        .max(pitch)
+        + cs
+        + ce;
+    if let Some(ratio) = content.style.aspect_ratio {
+        if ratio > 0.0 {
+            cross = cross.max(inline_size / ratio);
+        }
+    }
+    (cross, lines)
+}
+
+/// Distribute free space for justify-content: returns
+/// (start offset, extra gap between items).
+fn justify_offsets(kind: JustifyContent, free: f32, count: usize) -> (f32, f32) {
+    if count == 0 || free <= 0.0 {
+        return (0.0, 0.0);
+    }
+    match kind {
+        JustifyContent::Start => (0.0, 0.0),
+        JustifyContent::End => (free, 0.0),
+        JustifyContent::Center => (free / 2.0, 0.0),
+        JustifyContent::SpaceBetween => {
+            if count > 1 {
+                (0.0, free / (count - 1) as f32)
+            } else {
+                (0.0, 0.0)
+            }
+        }
+        JustifyContent::SpaceAround => {
+            let gap = free / count as f32;
+            (gap / 2.0, gap)
+        }
+        JustifyContent::SpaceEvenly => {
+            let gap = free / (count + 1) as f32;
+            (gap, gap)
+        }
+    }
+}
+
+fn align_offset(kind: AlignItems, container: f32, item: f32) -> f32 {
+    match kind {
+        AlignItems::End => (container - item).max(0.0),
+        AlignItems::Center | AlignItems::Baseline => ((container - item) / 2.0).max(0.0),
+        _ => 0.0,
+    }
+}
+
+fn layout_container(
+    contents: &[BoxContent],
+    container: &ComputedStyle,
+    inline_avail: f32,
+    cross_avail: f32,
+    pitch: f32,
+    vertical: bool,
+) -> (Vec<Placement>, f32) {
+    // Absolutely positioned items leave the flow.
+    if contents
+        .iter()
+        .any(|c| matches!(c.style.position, Position::Absolute | Position::Fixed))
+    {
+        let flow: Vec<BoxContent> = contents
+            .iter()
+            .filter(|c| !matches!(c.style.position, Position::Absolute | Position::Fixed))
+            .map(|c| BoxContent {
+                items: c.items.clone(),
+                align: c.align,
+                image: c.image.clone(),
+                style: c.style.clone(),
+                background: c.background,
+                border: c.border,
+                radius: c.radius,
+                radii: c.radii,
+                gradient: c.gradient.clone(),
+                shadow: c.shadow.clone(),
+                transform: c.transform,
+                clip: c.clip.clone(),
+                filter: c.filter.clone(),
+                z_index: c.z_index,
+                blend_mode: c.blend_mode.clone(),
+                mask: c.mask.clone(),
+                backdrop_filter: c.backdrop_filter.clone(),
+            })
+            .collect();
+        let flow_idx: Vec<usize> = contents
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !matches!(c.style.position, Position::Absolute | Position::Fixed))
+            .map(|(i, _)| i)
+            .collect();
+        let (mut placements, total) =
+            layout_container(&flow, container, inline_avail, cross_avail, pitch, vertical);
+        for placement in &mut placements {
+            placement.idx = flow_idx[placement.idx];
+        }
+        for (i, content) in contents.iter().enumerate() {
+            if matches!(content.style.position, Position::Absolute | Position::Fixed) {
+                let style = &content.style;
+                let inline_size = style
+                    .width
+                    .unwrap_or_else(|| content_inline_size(content))
+                    .clamp(10.0, inline_avail.max(10.0));
+                let (cross_size, lines) = item_cross_size_v(content, inline_size, pitch, vertical);
+                let inline_pos = match (style.inset[3], style.inset[1]) {
+                    (Some(left), _) => left,
+                    (None, Some(right)) => (inline_avail - right - inline_size).max(0.0),
+                    _ => 0.0,
+                };
+                let cross_pos = match (style.inset[0], style.inset[2]) {
+                    (Some(top), _) => top,
+                    (None, Some(bottom)) => (cross_avail - bottom - cross_size).max(0.0),
+                    _ => 0.0,
+                };
+                placements.push(Placement {
+                    idx: i,
+                    line_no: 0,
+                    inline_pos,
+                    cross_pos,
+                    inline_size,
+                    cross_size: style.height.unwrap_or(cross_size),
+                    lines,
+                });
+            }
+        }
+        return (placements, total);
+    }
+    // Visual order: `order` property, stable for ties.
+    let mut order: Vec<usize> = (0..contents.len()).collect();
+    order.sort_by_key(|&i| contents[i].style.order);
+    let is_grid = matches!(container.display, Display::Grid | Display::InlineGrid);
+    if is_grid {
+        return layout_grid(contents, &order, container, inline_avail, pitch, vertical);
+    }
+    let row = matches!(
+        container.flex_direction,
+        FlexDirection::Row | FlexDirection::RowReverse
+    );
+    let reverse = matches!(
+        container.flex_direction,
+        FlexDirection::RowReverse | FlexDirection::ColumnReverse
+    );
+    let (row_gap, col_gap) = container.gap;
+    // In abstract axes: main gap is between items along the main
+    // axis, cross gap between flex lines.
+    let (main_gap, cross_gap) = if row {
+        (col_gap, row_gap)
+    } else {
+        (row_gap, col_gap)
+    };
+    let main_avail = if row { inline_avail } else { cross_avail };
+    let cross_avail_flex = if row { cross_avail } else { inline_avail };
+
+    // Base main sizes.
+    let mut main_sizes: Vec<f32> = order
+        .iter()
+        .map(|&i| {
+            let style = &contents[i].style;
+            let specified = style.flex_basis.or(if row {
+                if vertical {
+                    style.height
+                } else {
+                    style.width
+                }
+            } else if vertical {
+                style.width
+            } else {
+                style.height
+            });
+            let content = if row {
+                content_inline_size(&contents[i])
+            } else {
+                // Column flex: main size is the item's height,
+                // measured at its cross (inline) size.
+                let inline = specified_cross(contents, i, inline_avail, container, vertical);
+                item_cross_size_v(&contents[i], inline, pitch, vertical).0
+            };
+            let base = match specified {
+                Some(size) if style.box_sizing != "border-box" => {
+                    let (is, ie, cs, ce) = box_insets(style, vertical);
+                    size + if row { is + ie } else { cs + ce }
+                }
+                Some(size) => size,
+                None => content,
+            };
+            let mut base = base.clamp(1.0, main_avail.max(1.0));
+            if let Some(min) = if row {
+                style.min_width
+            } else {
+                style.min_height
+            } {
+                base = base.max(min);
+            }
+            if let Some(max) = if row {
+                style.max_width
+            } else {
+                style.max_height
+            } {
+                base = base.min(max);
+            }
+            base
+        })
+        .collect();
+
+    // Wrap into flex lines (row direction; column wraps into
+    // multiple columns when the container main size is bounded).
+    let mut lines_idx: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    let mut current_main = 0.0f32;
+    for (pos, &size) in main_sizes.iter().enumerate() {
+        let extra = if current.is_empty() {
+            size
+        } else {
+            main_gap + size
+        };
+        if container.flex_wrap && !current.is_empty() && current_main + extra > main_avail + 0.5 {
+            lines_idx.push(std::mem::take(&mut current));
+            current_main = size;
+        } else {
+            current_main += extra;
+        }
+        current.push(pos);
+    }
+    if !current.is_empty() {
+        lines_idx.push(current);
+    }
+
+    let mut placements: Vec<Placement> = Vec::new();
+    let mut cross_cursor = 0.0f32;
+    for (line_no, line) in lines_idx.iter().enumerate() {
+        // Grow/shrink to fit the main size.
+        let total: f32 = line.iter().map(|&p| main_sizes[p]).sum::<f32>()
+            + main_gap * line.len().saturating_sub(1) as f32;
+        let free = main_avail - total;
+        if free > 0.0 {
+            let grow_total: f32 = line
+                .iter()
+                .map(|&p| contents[order[p]].style.flex_grow)
+                .sum();
+            if grow_total > 0.0 {
+                for &p in line {
+                    main_sizes[p] += free * contents[order[p]].style.flex_grow / grow_total;
+                }
+            }
+        } else if free < 0.0 {
+            let shrink_total: f32 = line
+                .iter()
+                .map(|&p| contents[order[p]].style.flex_shrink * main_sizes[p])
+                .sum();
+            if shrink_total > 0.0 {
+                for &p in line {
+                    let factor =
+                        contents[order[p]].style.flex_shrink * main_sizes[p] / shrink_total;
+                    main_sizes[p] = (main_sizes[p] + free * factor).max(10.0);
+                }
+            }
+        }
+        // Cross sizes at final main sizes.
+        let mut cross_sizes: Vec<f32> = Vec::new();
+        let mut item_lines: Vec<Vec<Line>> = Vec::new();
+        for &p in line {
+            let i = order[p];
+            if row {
+                let (cross, lines) =
+                    item_cross_size_v(&contents[i], main_sizes[p], pitch, vertical);
+                // Explicit cross size (height in horizontal,
+                // width in vertical) wins.
+                let specified = if vertical {
+                    contents[i].style.width
+                } else {
+                    contents[i].style.height
+                };
+                cross_sizes.push(specified.unwrap_or(cross).max(1.0));
+                item_lines.push(lines);
+            } else {
+                let inline = specified_cross(contents, i, inline_avail, container, vertical);
+                let (_, lines) = item_cross_size_v(&contents[i], inline, pitch, vertical);
+                cross_sizes.push(inline);
+                item_lines.push(lines);
+            }
+        }
+        let line_cross = cross_sizes.iter().copied().fold(0.0, f32::max);
+        // Justify along main.
+        let used: f32 = line.iter().map(|&p| main_sizes[p]).sum::<f32>()
+            + main_gap * line.len().saturating_sub(1) as f32;
+        let (start, extra_gap) =
+            justify_offsets(container.justify_content, main_avail - used, line.len());
+        let mut main_cursor = start;
+        let positions: Vec<usize> = if reverse {
+            line.iter().rev().copied().collect()
+        } else {
+            line.clone()
+        };
+        // Map visual position back to line slot for sizes.
+        let mut slot_of = std::collections::HashMap::new();
+        for (slot, &p) in line.iter().enumerate() {
+            slot_of.insert(p, slot);
+        }
+        for &p in &positions {
+            let slot = slot_of[&p];
+            let i = order[p];
+            let align = contents[i]
+                .style
+                .align_self
+                .unwrap_or(container.align_items);
+            let mut cross_size = cross_sizes[slot];
+            if align == AlignItems::Stretch && row {
+                cross_size = line_cross;
+            }
+            let cross_off = align_offset(align, line_cross, cross_size);
+            let (inline_pos, cross_pos, inline_size, cross_size) = if row {
+                (
+                    main_cursor,
+                    cross_cursor + cross_off,
+                    main_sizes[p],
+                    cross_size,
+                )
+            } else {
+                (
+                    cross_cursor
+                        + align_offset(align, cross_avail_flex.max(line_cross), cross_size),
+                    main_cursor,
+                    cross_size,
+                    main_sizes[p],
+                )
+            };
+            placements.push(Placement {
+                idx: i,
+                line_no,
+                inline_pos,
+                cross_pos,
+                inline_size,
+                cross_size,
+                lines: std::mem::take(&mut item_lines[slot]),
+            });
+            main_cursor += main_sizes[p] + main_gap + extra_gap;
+        }
+        cross_cursor += line_cross + cross_gap;
+    }
+    // align-content: distribute leftover cross space between
+    // flex lines when the container cross size is definite.
+    if row && lines_idx.len() > 1 {
+        if let Some(kind) = container.align_content {
+            let used_cross = (cross_cursor - cross_gap).max(0.0);
+            let free = cross_avail_flex - used_cross;
+            if free > 0.0 && free < cross_avail_flex {
+                let (start, extra) = justify_offsets(kind, free, lines_idx.len());
+                for placement in &mut placements {
+                    placement.cross_pos += start + extra * placement.line_no as f32;
+                }
+                cross_cursor += free;
+            }
+        }
+    }
+    let total_cross = if row {
+        (cross_cursor - cross_gap).max(0.0)
+    } else {
+        // Column flex total cross is the main extent.
+        placements
+            .iter()
+            .map(|p| p.cross_pos + p.cross_size)
+            .fold(0.0, f32::max)
+    };
+    (placements, total_cross)
+}
+
+/// Inline (cross, for column flex) size of an item: specified
+/// width/height, stretch to the container, or content size.
+fn specified_cross(
+    contents: &[BoxContent],
+    i: usize,
+    inline_avail: f32,
+    container: &ComputedStyle,
+    vertical: bool,
+) -> f32 {
+    let style = &contents[i].style;
+    let specified = if vertical { style.height } else { style.width };
+    if let Some(w) = specified {
+        let w = if style.box_sizing != "border-box" {
+            let (is, ie, _, _) = box_insets(style, vertical);
+            w + is + ie
+        } else {
+            w
+        };
+        return w.clamp(10.0, inline_avail.max(10.0));
+    }
+    let align = style.align_self.unwrap_or(container.align_items);
+    if align == AlignItems::Stretch {
+        return inline_avail;
+    }
+    content_inline_size(&contents[i]).clamp(10.0, inline_avail.max(10.0))
+}
+
+fn layout_grid(
+    contents: &[BoxContent],
+    order: &[usize],
+    container: &ComputedStyle,
+    inline_avail: f32,
+    pitch: f32,
+    vertical: bool,
+) -> (Vec<Placement>, f32) {
+    let (row_gap, col_gap) = container.gap;
+    let mut tracks = container.grid_template_columns.clone();
+    if tracks.is_empty() {
+        if let Some(first) = container.grid_template_areas.first() {
+            tracks = vec![TrackSize::Fr(1.0); first.len().max(1)];
+        } else if !container.grid_auto_columns.is_empty() {
+            tracks = container.grid_auto_columns.clone();
+        } else {
+            tracks.push(TrackSize::Fr(1.0));
+        }
+    }
+    let cols = tracks.len().min(64);
+    // Resolve track sizes: fixed/percent first, auto from
+    // content, fr shares the remainder.
+    let mut sizes = vec![0.0f32; cols];
+    let mut fr_total = 0.0f32;
+    let mut fixed = col_gap * cols.saturating_sub(1) as f32;
+    for (c, track) in tracks.iter().enumerate() {
+        match track {
+            TrackSize::Px(px) => {
+                sizes[c] = *px;
+                fixed += px;
+            }
+            TrackSize::Percent(pct) => {
+                sizes[c] = inline_avail * pct / 100.0;
+                fixed += sizes[c];
+            }
+            TrackSize::Fr(fr) => fr_total += fr,
+            TrackSize::Auto => {
+                let mut max_content = 10.0f32;
+                for (n, &i) in order.iter().enumerate() {
+                    if n % cols == c {
+                        max_content = max_content.max(content_inline_size(&contents[i]));
+                    }
+                }
+                sizes[c] = max_content.min(inline_avail);
+                fixed += sizes[c];
+            }
+        }
+    }
+    if fr_total > 0.0 {
+        let remaining = (inline_avail - fixed).max(0.0);
+        for (c, track) in tracks.iter().enumerate() {
+            if let TrackSize::Fr(fr) = track {
+                sizes[c] = remaining * fr / fr_total;
+            }
+        }
+    }
+    let col_x: Vec<f32> = {
+        let mut x = 0.0;
+        sizes
+            .iter()
+            .map(|w| {
+                let pos = x;
+                x += w + col_gap;
+                pos
+            })
+            .collect()
+    };
+    // Place items row-wise honouring column/row spans with an
+    // occupancy grid.
+    let mut occupied: Vec<Vec<bool>> = Vec::new();
+    let mut cells: Vec<(usize, usize, usize, usize)> = Vec::new(); // idx,row,col,span
+    let mut cursor_row = 0usize;
+    let mut cursor_col = 0usize;
+    let flow_column = container.grid_auto_flow.contains("column");
+    let flow_dense = container.grid_auto_flow.contains("dense");
+    let area_of = |name: &str| -> Option<(usize, usize, usize, usize)> {
+        let mut found: Option<(usize, usize, usize, usize)> = None;
+        for (r, row) in container.grid_template_areas.iter().enumerate() {
+            for (c, cell) in row.iter().enumerate() {
+                if cell == name {
+                    match &mut found {
+                        None => found = Some((r, c, 1, 1)),
+                        Some((r0, c0, rs, cs)) => {
+                            *rs = (*rs).max(r - *r0 + 1);
+                            *cs = (*cs).max(c - *c0 + 1);
+                        }
+                    }
+                }
+            }
+        }
+        found
+    };
+    for &i in order {
+        let style = &contents[i].style;
+        let mut span = style.grid_column_span.clamp(1, cols);
+        let mut row_span = style.grid_row_span.clamp(1, 64);
+        // Explicit placement: grid-area name or line numbers
+        // (negative lines count from the end).
+        let explicit = style
+            .grid_area
+            .as_deref()
+            .and_then(|name| area_of(name.trim()))
+            .or_else(|| {
+                let col = style.grid_column_start.map(|n| {
+                    if n < 0 {
+                        (cols as i64 + 1 + i64::from(n)).max(1) as usize - 1
+                    } else {
+                        (n.max(1) - 1) as usize
+                    }
+                });
+                let row = style.grid_row_start.map(|n| (n.max(1) - 1) as usize);
+                match (row, col) {
+                    (Some(r), Some(c)) => Some((r, c, row_span, span)),
+                    _ => None,
+                }
+            });
+        if let Some((r, c, rs, cs)) = explicit {
+            span = cs.clamp(1, cols);
+            row_span = rs.clamp(1, 64);
+            while occupied.len() <= r + row_span {
+                occupied.push(vec![false; cols]);
+            }
+            for rr in 0..row_span {
+                for cc in 0..span {
+                    if c + cc < cols {
+                        occupied[r + rr][c + cc] = true;
+                    }
+                }
+            }
+            cells.push((i, r, c.min(cols - 1), span));
+            continue;
+        }
+        if flow_dense {
+            cursor_row = 0;
+            cursor_col = 0;
+        }
+        loop {
+            if flow_column {
+                // Column flow: fill down the rows first; the
+                // row count comes from the template/areas or a
+                // square-ish estimate.
+                let flow_rows = container
+                    .grid_template_rows
+                    .len()
+                    .max(container.grid_template_areas.len())
+                    .max(1);
+                if cursor_row + row_span > flow_rows {
+                    cursor_row = 0;
+                    cursor_col += 1;
+                    if cursor_col + span > cols {
+                        cursor_col = 0;
+                        cursor_row = flow_rows;
+                    }
+                }
+            } else if cursor_col + span > cols {
+                cursor_col = 0;
+                cursor_row += 1;
+            }
+            while occupied.len() <= cursor_row + row_span {
+                occupied.push(vec![false; cols]);
+            }
+            let free = cursor_col + span <= cols
+                && (0..row_span)
+                    .all(|r| (0..span).all(|c| !occupied[cursor_row + r][cursor_col + c]));
+            if free {
+                break;
+            }
+            if flow_column {
+                cursor_row += 1;
+            } else {
+                cursor_col += 1;
+            }
+            if cursor_row > 4096 || cursor_col > 4096 {
+                break;
+            }
+        }
+        for r in 0..row_span {
+            for c in 0..span {
+                if cursor_col + c < cols && cursor_row + r < occupied.len() {
+                    occupied[cursor_row + r][cursor_col + c] = true;
+                }
+            }
+        }
+        cells.push((i, cursor_row, cursor_col.min(cols - 1), span));
+        if flow_column {
+            cursor_row += row_span;
+        } else {
+            cursor_col += span;
+        }
+    }
+    let rows = cells.iter().map(|&(_, r, _, _)| r + 1).max().unwrap_or(0);
+    // Item cross sizes and row heights.
+    let mut item_data: Vec<(f32, f32, Vec<Line>)> = Vec::new(); // inline size, cross, lines
+    for &(i, _, col, span) in &cells {
+        let inline_size: f32 =
+            sizes[col..col + span].iter().sum::<f32>() + col_gap * (span - 1) as f32;
+        let (cross, lines) = item_cross_size_v(&contents[i], inline_size, pitch, vertical);
+        item_data.push((inline_size, cross, lines));
+    }
+    let mut row_h = vec![0.0f32; rows];
+    for (n, &(i, row, _, _)) in cells.iter().enumerate() {
+        let row_span = contents[i].style.grid_row_span.clamp(1, 64);
+        if row_span == 1 {
+            row_h[row] = row_h[row].max(item_data[n].1);
+        }
+    }
+    // grid-auto-rows sizes implicit rows.
+    if let Some(TrackSize::Px(px)) = container.grid_auto_rows.first() {
+        for h in row_h.iter_mut() {
+            if *h == 0.0 {
+                *h = *px;
+            }
+        }
+    }
+    // Explicit row tracks override auto heights.
+    for (r, track) in container.grid_template_rows.iter().enumerate() {
+        if r >= rows {
+            break;
+        }
+        match track {
+            TrackSize::Px(px) => row_h[r] = *px,
+            TrackSize::Percent(pct) => row_h[r] = inline_avail * pct / 100.0,
+            _ => {}
+        }
+    }
+    let row_y: Vec<f32> = {
+        let mut y = 0.0;
+        row_h
+            .iter()
+            .map(|h| {
+                let pos = y;
+                y += h + row_gap;
+                pos
+            })
+            .collect()
+    };
+    let mut placements = Vec::new();
+    for (n, &(i, row, col, _)) in cells.iter().enumerate() {
+        let (inline_size, cross, lines) = &item_data[n];
+        let row_span = contents[i].style.grid_row_span.clamp(1, 64);
+        let cell_cross: f32 = row_h[row..(row + row_span).min(rows)].iter().sum::<f32>()
+            + row_gap * row_span.saturating_sub(1) as f32;
+        let align = contents[i]
+            .style
+            .align_self
+            .unwrap_or(container.align_items);
+        let justify = match if contents[i].style.justify_self == "auto" {
+            container.justify_items.as_str()
+        } else {
+            contents[i].style.justify_self.as_str()
+        } {
+            "start" | "flex-start" | "self-start" | "left" => AlignItems::Start,
+            "end" | "flex-end" | "self-end" | "right" => AlignItems::End,
+            "center" => AlignItems::Center,
+            "baseline" => AlignItems::Baseline,
+            _ => AlignItems::Stretch,
+        };
+        let (inline_pos, inline_size) = if justify == AlignItems::Stretch {
+            (col_x[col], *inline_size)
+        } else {
+            let content_w = content_inline_size(&contents[i]).min(*inline_size);
+            (
+                col_x[col] + align_offset(justify, *inline_size, content_w),
+                content_w,
+            )
+        };
+        let cross_size = if align == AlignItems::Stretch {
+            cell_cross
+        } else {
+            (*cross).min(cell_cross.max(*cross))
+        };
+        let _ = vertical;
+        placements.push(Placement {
+            idx: i,
+            line_no: row,
+            inline_pos,
+            cross_pos: row_y[row] + align_offset(align, cell_cross, cross_size),
+            inline_size,
+            cross_size,
+            lines: {
+                let (is, ie, _, _) = box_insets(&contents[i].style, vertical);
+                break_lines_styled(
+                    &contents[i].items,
+                    contents[i].align,
+                    (inline_size - is - ie).max(10.0),
+                    Some(&contents[i].style),
+                )
+            },
+        });
+        let _ = lines;
+    }
+    let total = row_y
+        .last()
+        .map(|y| y + row_h.last().copied().unwrap_or(0.0))
+        .unwrap_or(0.0);
+    (placements, total)
+}
+
+/// Lay out a single chapter. Pages carry the chapter's index, so
+/// callers can cache per chapter and lay out lazily (first display
+/// of a large book does not shape every chapter). Link targets
+/// still resolve against the whole book.
+pub fn layout_chapter(
+    fs: &mut FontSystem,
+    book: &Book,
+    chapter_index: usize,
+    settings: &LayoutSettings,
+    font_aliases: &[FontAlias],
+) -> Vec<Page> {
+    if chapter_index >= book.chapters.len() {
+        return Vec::new();
+    }
+    layout_chapters(fs, book, settings, font_aliases, &[chapter_index])
+}
+
+/// Adjusted settings for asymmetric margins, or `None` when
+/// the plain uniform margin already describes the request.
+/// Returns the settings to typeset with and the y shift to
+/// apply to the resulting pages.
+fn adjusted_page_box(settings: &LayoutSettings, vertical: bool) -> Option<(LayoutSettings, f32)> {
+    let sane = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    let base = sane(settings.margin);
+    let mut top = settings.margin_top.map(sane).unwrap_or(base);
+    let mut right = settings.margin_right.map(sane).unwrap_or(base);
+    let mut bottom = settings.margin_bottom.map(sane).unwrap_or(base);
+    let mut left = settings.margin_left.map(sane).unwrap_or(base);
+    let gutter = sane(settings.gutter);
+    match settings.page_side {
+        PageSide::Single => {
+            left += gutter / 4.0;
+            right += gutter / 4.0;
+        }
+        PageSide::Left => right += gutter / 2.0,
+        PageSide::Right => left += gutter / 2.0,
+    }
+    if let Some(max_len) = settings
+        .max_line_length
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        if vertical {
+            let excess = settings.page_height - top - bottom - max_len;
+            if excess > 0.0 {
+                top += excess / 2.0;
+                bottom += excess / 2.0;
+            }
+        } else {
+            let excess = settings.page_width - left - right - max_len;
+            if excess > 0.0 {
+                left += excess / 2.0;
+                right += excess / 2.0;
+            }
+        }
+    }
+    if top == base && right == base && bottom == base && left == base {
+        return None;
+    }
+    // Keep a usable text area even for extreme margins.
+    let cap_w = (settings.page_width / 3.0).max(0.0);
+    let cap_h = (settings.page_height / 3.0).max(0.0);
+    let left = left.min(cap_w);
+    let right = right.min(cap_w);
+    let top = top.min(cap_h);
+    let bottom = bottom.min(cap_h);
+    let mut adjusted = settings.clone();
+    adjusted.margin = left;
+    adjusted.margin_top = None;
+    adjusted.margin_right = None;
+    adjusted.margin_bottom = None;
+    adjusted.margin_left = None;
+    adjusted.gutter = 0.0;
+    adjusted.max_line_length = None;
+    adjusted.page_width = settings.page_width + left - right;
+    adjusted.page_height = settings.page_height - top - bottom + 2.0 * left;
+    Some((adjusted, top - left))
+}
+
+fn layout_chapters(
+    fs: &mut FontSystem,
+    book: &Book,
+    settings: &LayoutSettings,
+    font_aliases: &[FontAlias],
+    range: &[usize],
+) -> Vec<Page> {
+    layout_chapters_inner(fs, book, settings, font_aliases, range, true)
+}
+
+fn layout_chapters_inner(
+    fs: &mut FontSystem,
+    book: &Book,
+    settings: &LayoutSettings,
+    font_aliases: &[FontAlias],
+    range: &[usize],
+    apply_page_margins: bool,
+) -> Vec<Page> {
+    let vertical = match settings.writing_mode {
+        Some(WritingMode::Vertical) => true,
+        Some(WritingMode::Horizontal) => false,
+        None => book.vertical,
+    };
+    // Per-side margins / gutter / max line length: typeset in
+    // an adjusted page box with a uniform margin, then shift
+    // the display list into place. The text area is exact;
+    // CSS viewport units see the adjusted box (documented).
+    // `@page { margin: t r b l }` per-side margins route
+    // through the adjusted page box (exact text area), unless
+    // the reader settings already specify per-side margins.
+    if apply_page_margins
+        && settings.margin_top.is_none()
+        && settings.margin_right.is_none()
+        && settings.margin_bottom.is_none()
+        && settings.margin_left.is_none()
+    {
+        let sheet = StyleSheet::parse(&book.css);
+        let ctx = ResolveContext {
+            root_font_size: settings.font_size,
+            page_width: settings.page_width,
+            page_height: settings.page_height,
+            line_height: 1.8,
+            root_line_height: 1.8,
+        };
+        if let Some(m) = sheet
+            .page_margins(&ctx)
+            .filter(|m| m.iter().any(|v| *v > 0.0))
+        {
+            if m.iter().any(|v| (*v - m[0]).abs() > 0.5) {
+                let mut sided = settings.clone();
+                sided.margin_top = Some(m[0]);
+                sided.margin_right = Some(m[1]);
+                sided.margin_bottom = Some(m[2]);
+                sided.margin_left = Some(m[3]);
+                return layout_chapters_inner(fs, book, &sided, font_aliases, range, false);
+            }
+        }
+    }
+    if let Some((adjusted, dy)) = adjusted_page_box(settings, vertical) {
+        let mut pages = layout_chapters_inner(fs, book, &adjusted, font_aliases, range, false);
+        for page in &mut pages {
+            page.width = settings.page_width;
+            page.height = settings.page_height;
+            if dy != 0.0 {
+                page.translate(0.0, dy);
+            }
+        }
+        return pages;
+    }
+    #[cfg(test)]
+    crate::epub::fault::check("layout");
+    debug_rss("layout start");
+    let css = StyleSheet::parse(&book.css);
+    debug_rss("css parsed");
+    let resolve_ctx = ResolveContext {
+        root_font_size: settings.font_size,
+        page_width: settings.page_width,
+        page_height: settings.page_height,
+        line_height: if vertical { 1.9 } else { 1.8 },
+        root_line_height: if vertical { 1.9 } else { 1.8 },
+    };
+    let body_path = vec![ElemRef {
+        tag: "body".to_string(),
+        class: None,
+        id: None,
+        style: None,
+        href: None,
+        colspan: 1,
+        rowspan: 1,
+        epub_type: None,
+        ..ElemRef::default()
+    }];
+    let body_style = css.resolve_path(&body_path, &resolve_ctx);
+    let pitch = settings
+        .line_pitch
+        .unwrap_or_else(|| {
+            body_style.font_size
+                * body_style
+                    .line_height
+                    .unwrap_or(if vertical { 1.9 } else { 1.8 })
+        })
+        .clamp(1.0, settings.page_width.max(settings.page_height).max(1.0));
+    // `@page { margin: ... }` overrides the reader margin.
+    // Asymmetric margins were routed through the adjusted
+    // page box above; here the uniform case remains.
+    let margin = css
+        .page_margins(&resolve_ctx)
+        .map(|m| m.iter().copied().fold(0.0, f32::max))
+        .filter(|m| *m > 0.0)
+        .unwrap_or_else(|| settings.margin.max(0.0));
+    let text_w = (settings.page_width - margin * 2.0).max(10.0);
+    let text_h = (settings.page_height - margin * 2.0).max(10.0);
+
+    let mut shaper = Shaper { fs };
+    let mut image_cache: HashMap<String, Option<Arc<DecodedImage>>> = HashMap::new();
+    let mut bg_cache: HashMap<String, Option<Arc<DecodedImage>>> = HashMap::new();
+    let mut svg_fonts: SvgFontCache = None;
+    let mut segments: Vec<Segment> = Vec::new();
+    // Chapter-declared stylesheets (link/style/@import) replace
+    // the book-wide sheet for that chapter; parsed once per
+    // distinct chapter sheet in this range.
+    let mut chapter_sheets: HashMap<usize, std::sync::Arc<StyleSheet>> = HashMap::new();
+    for (n, &i) in range.iter().enumerate() {
+        let chapter = &book.chapters[i];
+        if n > 0 {
+            segments.push(Segment::PageBreak(None));
+        }
+        debug_rss("before parse_blocks");
+        let blocks = crate::epub::parse_blocks(&chapter.xhtml, &chapter.href);
+        debug_rss("blocks parsed");
+        let chapter_sheet = book
+            .chapter_css
+            .get(i)
+            .and_then(|o| o.as_ref())
+            .map(|text| {
+                chapter_sheets
+                    .entry(i)
+                    .or_insert_with(|| std::sync::Arc::new(StyleSheet::parse(text)))
+                    .clone()
+            });
+        segments.extend(chapter_segments(
+            &mut shaper,
+            i,
+            &blocks,
+            book,
+            settings,
+            chapter_sheet.as_deref().unwrap_or(&css),
+            &resolve_ctx,
+            font_aliases,
+            vertical,
+            &mut image_cache,
+            &mut svg_fonts,
+        ));
+    }
+
+    debug_rss("segments built");
+    let segments = merge_multicol_segments(segments);
+    debug_rss("segments merged");
+
+    let mut pages: Vec<Page> = Vec::new();
+    let mut page = Page {
+        width: settings.page_width,
+        height: settings.page_height,
+        items: Vec::new(),
+        links: Vec::new(),
+        chapter_index: range.first().copied().unwrap_or(0),
+        char_start: 0,
+        char_end: 0,
+        vertical,
+        background: settings.background_color.or(body_style.background_color),
+    };
+    // Cursor: cross-axis position in px from the start edge
+    // (right edge for vertical, top for horizontal). Columns/rows
+    // advance by their own width, so heading lines get more room.
+    let mut cursor = 0.0f32;
+    let lines_per_page = if vertical {
+        (text_w / pitch).floor().max(1.0) as usize
+    } else {
+        (text_h / pitch).floor().max(1.0) as usize
+    };
+
+    let new_page = |pages: &mut Vec<Page>, page: &mut Page, cursor: &mut f32| {
+        push_page(pages, page, cursor, settings);
+    };
+
+    // Active floats: each covers a range of line numbers on the
+    // current page and shortens/offsets those lines. A new float
+    // queues after existing ones, except a horizontal float on the
+    // opposite side, which shares the same rows.
+    struct FloatState {
+        start_line: usize,
+        span: usize,
+        /// Vertical: image height + gap (text starts below it).
+        /// Horizontal: image width + gap (text narrows by it).
+        offset: f32,
+        side: Float,
+    }
+    let mut floats: Vec<FloatState> = Vec::new();
+    let mut line_no = 0usize;
+
+    // Page ceiling: crafted content (endless breaks/images)
+    // must not mint unbounded pages. Far above any real book.
+    const MAX_PAGES: usize = 100_000;
+    // Display-list ceiling for one layout call. The page ceiling
+    // alone does not bound memory (a page can hold many items), so
+    // output that keeps growing is cut off here: the rest of the
+    // chapter is dropped and the pages built so far are returned,
+    // which keeps the book readable up to that point.
+    let item_ceiling = max_display_items();
+    let mut counted_pages = 0usize;
+    let mut finished_items = 0usize;
+    let mut seg_idx = 0usize;
+    while seg_idx < segments.len() && pages.len() < MAX_PAGES {
+        while counted_pages < pages.len() {
+            finished_items += pages[counted_pages].items.len();
+            counted_pages += 1;
+        }
+        if finished_items + page.items.len() >= item_ceiling {
+            break;
+        }
+        let segment = &segments[seg_idx];
+        seg_idx += 1;
+        // Flex/grid container: consecutive segments tagged with
+        // the same container form one box.
+        let container_key = match segment {
+            Segment::Text {
+                container: Some(tag),
+                ..
+            } => Some(tag.key.clone()),
+            Segment::Image {
+                container: Some(tag),
+                ..
+            } => Some(tag.key.clone()),
+            _ => None,
+        };
+        if let Some(key) = container_key {
+            let mut group: Vec<&Segment> = vec![segment];
+            while seg_idx < segments.len() {
+                let next_key = match &segments[seg_idx] {
+                    Segment::Text {
+                        container: Some(tag),
+                        ..
+                    } => Some(&tag.key),
+                    Segment::Image {
+                        container: Some(tag),
+                        ..
+                    } => Some(&tag.key),
+                    _ => None,
+                };
+                if next_key == Some(&key) {
+                    group.push(&segments[seg_idx]);
+                    seg_idx += 1;
+                } else {
+                    break;
+                }
+            }
+            // Build item contents: new_item starts an item,
+            // continuation segments merge into it.
+            let mut contents: Vec<BoxContent> = Vec::new();
+            let mut container_style: Option<ComputedStyle> = None;
+            let mut chapter = 0usize;
+            for seg in &group {
+                match seg {
+                    Segment::Text {
+                        items,
+                        align,
+                        chapter: ch,
+                        background,
+                        border,
+                        radius,
+                        container: Some(tag),
+                        ..
+                    } => {
+                        chapter = *ch;
+                        container_style = Some(tag.container.clone());
+                        if tag.new_item || contents.is_empty() {
+                            contents.push(BoxContent {
+                                items: items.clone(),
+                                align: *align,
+                                image: None,
+                                style: tag.item.clone(),
+                                background: *background,
+                                border: *border,
+                                radius: *radius,
+                                radii: tag.item.border_radii,
+                                gradient: tag.item.background_gradient.clone(),
+                                shadow: tag.item.box_shadow.clone(),
+                                transform: None,
+                                clip: tag.item.clip_path.clone(),
+                                filter: tag.item.filter.clone(),
+                                z_index: tag.item.z_index,
+                                blend_mode: tag.item.mix_blend_mode.clone(),
+                                mask: tag.item.mask_gradient.clone(),
+                                backdrop_filter: tag.item.backdrop_filter.clone(),
+                            });
+                        } else if let Some(last) = contents.last_mut() {
+                            last.items.push(Item::Break);
+                            last.items.extend(items.iter().cloned());
+                        }
+                    }
+                    Segment::Image {
+                        image,
+                        chapter: ch,
+                        href,
+                        alt,
+                        container: Some(tag),
+                        ..
+                    } => {
+                        chapter = *ch;
+                        container_style = Some(tag.container.clone());
+                        contents.push(BoxContent {
+                            items: Vec::new(),
+                            align: TextAlign::Start,
+                            image: Some((image.clone(), href.clone(), alt.clone())),
+                            style: tag.item.clone(),
+                            background: None,
+                            border: None,
+                            radius: tag.item.border_radius,
+                            radii: tag.item.border_radii,
+                            gradient: tag.item.background_gradient.clone(),
+                            shadow: tag.item.box_shadow.clone(),
+                            transform: None,
+                            clip: tag.item.clip_path.clone(),
+                            filter: tag.item.filter.clone(),
+                            z_index: tag.item.z_index,
+                            blend_mode: tag.item.mix_blend_mode.clone(),
+                            mask: tag.item.mask_gradient.clone(),
+                            backdrop_filter: tag.item.backdrop_filter.clone(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(container_style) = container_style {
+                if page.items.is_empty() {
+                    page.chapter_index = chapter;
+                }
+                floats.clear();
+                let inline_avail = if vertical { text_h } else { text_w };
+                let cross_full = if vertical { text_w } else { text_h };
+                let (placements, total_cross) = layout_container(
+                    &contents,
+                    &container_style,
+                    inline_avail,
+                    cross_full,
+                    pitch,
+                    vertical,
+                );
+                // Paginate by cross bands: whole box to the next
+                // page when it fits there, otherwise split at
+                // placement boundaries.
+                let mut remaining: Vec<Placement> = placements;
+                let mut cross_shift = 0.0f32;
+                loop {
+                    let avail = cross_full - cursor;
+                    let band_end = remaining
+                        .iter()
+                        .map(|p| p.cross_pos + p.cross_size)
+                        .fold(0.0, f32::max);
+                    if cursor > 0.0
+                        && band_end - cross_shift > avail + 0.5
+                        && band_end - cross_shift <= cross_full + 0.5
+                    {
+                        line_no = 0;
+                        new_page(&mut pages, &mut page, &mut cursor);
+                        continue;
+                    }
+                    let mut here: Vec<Placement> = Vec::new();
+                    let mut rest: Vec<Placement> = Vec::new();
+                    for p in remaining {
+                        if p.cross_pos - cross_shift + p.cross_size <= avail + 0.5
+                            || here.is_empty()
+                        {
+                            here.push(p);
+                        } else {
+                            rest.push(p);
+                        }
+                    }
+                    let here_end = here
+                        .iter()
+                        .map(|p| p.cross_pos + p.cross_size)
+                        .fold(cross_shift, f32::max);
+                    for placement in &here {
+                        let content = &contents[placement.idx];
+                        let cross_rel = placement.cross_pos - cross_shift;
+                        // Box background/border behind the item.
+                        let (is, ie, cs, ce) = box_insets(&content.style, vertical);
+                        let (bx, by, bw, bh) = if vertical {
+                            (
+                                settings.page_width
+                                    - margin
+                                    - cursor
+                                    - cross_rel
+                                    - placement.cross_size,
+                                margin + placement.inline_pos,
+                                placement.cross_size,
+                                placement.inline_size,
+                            )
+                        } else {
+                            (
+                                margin + placement.inline_pos,
+                                margin + cursor + cross_rel,
+                                placement.inline_size,
+                                placement.cross_size,
+                            )
+                        };
+                        let item_start = page.items.len();
+                        if style_has_box(&content.style)
+                            || content.background.is_some()
+                            || content.border.is_some()
+                        {
+                            let (bg, border_img, mask_img) =
+                                box_images(&content.style, book, &mut bg_cache);
+                            page.items.extend(paint_box(
+                                &content.style,
+                                bx,
+                                by,
+                                bw,
+                                bh,
+                                bg.as_ref(),
+                                border_img.as_ref(),
+                                mask_img.as_ref(),
+                            ));
+                        }
+                        if let Some((img, href, alt)) = &content.image {
+                            let (ix, iy, iw2, ih2) = if vertical {
+                                (
+                                    settings.page_width
+                                        - margin
+                                        - cursor
+                                        - cross_rel
+                                        - placement.cross_size,
+                                    margin + placement.inline_pos,
+                                    placement.cross_size,
+                                    placement.inline_size,
+                                )
+                            } else {
+                                (
+                                    margin + placement.inline_pos,
+                                    margin + cursor + cross_rel,
+                                    placement.inline_size,
+                                    placement.cross_size,
+                                )
+                            };
+                            page.items.push(DisplayItem::Image(ImagePlacement {
+                                x: ix + if vertical { ce } else { is },
+                                y: iy + if vertical { is } else { cs },
+                                w: (iw2 - if vertical { cs + ce } else { is + ie }).max(1.0),
+                                h: (ih2 - if vertical { is + ie } else { cs + ce }).max(1.0),
+                                image: img.clone(),
+                                meta: Some(Box::new(ImageMeta {
+                                    href: href.clone(),
+                                    alt: alt.clone(),
+                                    crop: None,
+                                })),
+                                intrinsic_width: img.width,
+                                intrinsic_height: img.height,
+                                radius: content.radius,
+                                effects: DisplayEffects {
+                                    shadow: content.shadow.clone(),
+                                    transform: resolve_transform(
+                                        &content.style.transform,
+                                        content.style.transform_origin,
+                                        iw2,
+                                        ih2,
+                                    ),
+                                    clip: content.clip.clone(),
+                                    filter: content.filter.clone(),
+                                    blend_mode: content.blend_mode.clone(),
+                                    mask: content.mask.clone(),
+                                    ..DisplayEffects::default()
+                                }
+                                .into_arc(),
+                                z_index: content.z_index,
+                            }));
+                        }
+                        for (li, line) in placement.lines.iter().enumerate() {
+                            if vertical {
+                                let x_center = settings.page_width
+                                    - margin
+                                    - cursor
+                                    - cross_rel
+                                    - cs
+                                    - li as f32 * pitch
+                                    - pitch / 2.0;
+                                emit_column(
+                                    &mut page,
+                                    line,
+                                    x_center,
+                                    margin + placement.inline_pos + is,
+                                    (placement.inline_size - is - ie).max(10.0),
+                                );
+                            } else {
+                                emit_row(
+                                    &mut page,
+                                    line,
+                                    margin + cursor + cross_rel + cs + li as f32 * pitch,
+                                    margin + placement.inline_pos + is,
+                                    pitch,
+                                    (placement.inline_size - is - ie).max(10.0),
+                                );
+                            }
+                        }
+                        // Block paint (transform/clip/filter/z)
+                        // and relative/sticky offset.
+                        apply_block_paint(
+                            &mut page.items[item_start..],
+                            &content.style,
+                            bx,
+                            by,
+                            bw,
+                            bh,
+                        );
+                        if matches!(
+                            content.style.position,
+                            Position::Relative | Position::Sticky
+                        ) {
+                            let dx = content.style.inset[3]
+                                .unwrap_or_else(|| -content.style.inset[1].unwrap_or(0.0));
+                            let dy = content.style.inset[0]
+                                .unwrap_or_else(|| -content.style.inset[2].unwrap_or(0.0));
+                            shift_items(&mut page.items[item_start..], dx, dy);
+                        }
+                    }
+                    cursor += here_end - cross_shift;
+                    line_no += ((here_end - cross_shift) / pitch).ceil() as usize;
+                    if rest.is_empty() {
+                        break;
+                    }
+                    cross_shift = here_end;
+                    remaining = rest;
+                    line_no = 0;
+                    new_page(&mut pages, &mut page, &mut cursor);
+                }
+                let _ = total_cross;
+            }
+            continue;
+        }
+        // Element-level writing-mode box.
+        if let Segment::Text {
+            items,
+            align,
+            chapter,
+            writing_override: Some(want_vertical),
+            box_style,
+            ..
+        } = segment
+        {
+            if page.items.is_empty() {
+                page.chapter_index = *chapter;
+            }
+            floats.clear();
+            if *want_vertical {
+                // Vertical box in a horizontal book: columns
+                // right-to-left, column length = remaining page
+                // height (or full height on a fresh page).
+                let avail_h = text_h - cursor;
+                let col_len = if avail_h < pitch * 4.0 && cursor > 0.0 {
+                    line_no = 0;
+                    new_page(&mut pages, &mut page, &mut cursor);
+                    text_h
+                } else {
+                    avail_h.max(pitch)
+                };
+                let style = box_style.as_deref();
+                let (is, ie, cs, ce) = style
+                    .map(|st| box_insets(st, true))
+                    .unwrap_or((0.0, 0.0, 0.0, 0.0));
+                let lines = break_lines_styled(items, *align, (col_len - is - ie).max(10.0), style);
+                let box_w = (lines.len() as f32 * pitch + cs + ce).min(text_w);
+                let box_h = (lines
+                    .iter()
+                    .map(|l| l.items.iter().map(|i| i.advance()).sum::<f32>())
+                    .fold(0.0, f32::max)
+                    + is
+                    + ie)
+                    .min(col_len);
+                let item_start = page.items.len();
+                if let Some(st) = style {
+                    let (bg, border_img, mask_img) = box_images(st, book, &mut bg_cache);
+                    page.items.extend(paint_box(
+                        st,
+                        margin,
+                        margin + cursor,
+                        box_w,
+                        box_h,
+                        bg.as_ref(),
+                        border_img.as_ref(),
+                        mask_img.as_ref(),
+                    ));
+                }
+                for (li, line) in lines.iter().enumerate() {
+                    let x_center = margin + box_w - cs - li as f32 * pitch - pitch / 2.0;
+                    emit_column(
+                        &mut page,
+                        line,
+                        x_center,
+                        margin + cursor + is,
+                        (col_len - is - ie).max(10.0),
+                    );
+                }
+                if let Some(st) = style {
+                    apply_block_paint(
+                        &mut page.items[item_start..],
+                        st,
+                        margin,
+                        margin + cursor,
+                        box_w,
+                        box_h,
+                    );
+                    if matches!(st.position, Position::Relative) {
+                        let dx = st.inset[3].unwrap_or_else(|| -st.inset[1].unwrap_or(0.0));
+                        let dy = st.inset[0].unwrap_or_else(|| -st.inset[2].unwrap_or(0.0));
+                        shift_items(&mut page.items[item_start..], dx, dy);
+                    }
+                }
+                cursor += box_h + pitch * 0.5;
+                line_no += (box_h / pitch).ceil() as usize;
+            } else {
+                // Horizontal box in a vertical book: rows
+                // top-to-bottom in a box at the current column
+                // position; following columns continue left of it.
+                let style = box_style.as_deref();
+                let (is, ie, cs, ce) = style
+                    .map(|st| box_insets(st, false))
+                    .unwrap_or((0.0, 0.0, 0.0, 0.0));
+                let lines =
+                    break_lines_styled(items, *align, (text_w * 0.85 - is - ie).max(10.0), style);
+                let box_w = (lines
+                    .iter()
+                    .map(|l| l.items.iter().map(|i| i.advance()).sum::<f32>())
+                    .fold(0.0, f32::max)
+                    + is
+                    + ie)
+                    .clamp(pitch, text_w);
+                let box_h = lines.len() as f32 * pitch + cs + ce;
+                if cursor > 0.0 && cursor + box_w > text_w + 0.5 && box_w <= text_w {
+                    line_no = 0;
+                    new_page(&mut pages, &mut page, &mut cursor);
+                }
+                let x0 = settings.page_width - margin - cursor - box_w;
+                let item_start = page.items.len();
+                if let Some(st) = style {
+                    let (bg, border_img, mask_img) = box_images(st, book, &mut bg_cache);
+                    page.items.extend(paint_box(
+                        st,
+                        x0,
+                        margin,
+                        box_w,
+                        box_h,
+                        bg.as_ref(),
+                        border_img.as_ref(),
+                        mask_img.as_ref(),
+                    ));
+                }
+                for (li, line) in lines.iter().enumerate() {
+                    emit_row(
+                        &mut page,
+                        line,
+                        margin + cs + li as f32 * pitch,
+                        x0 + is,
+                        pitch,
+                        (box_w - is - ie).max(10.0),
+                    );
+                }
+                if let Some(st) = style {
+                    apply_block_paint(&mut page.items[item_start..], st, x0, margin, box_w, box_h);
+                    if matches!(st.position, Position::Relative) {
+                        let dx = st.inset[3].unwrap_or_else(|| -st.inset[1].unwrap_or(0.0));
+                        let dy = st.inset[0].unwrap_or_else(|| -st.inset[2].unwrap_or(0.0));
+                        shift_items(&mut page.items[item_start..], dx, dy);
+                    }
+                }
+                cursor += box_w + pitch * 0.5;
+                line_no += (box_w / pitch).ceil() as usize;
+            }
+            continue;
+        }
+        // Consecutive table rows form one table.
+        if matches!(
+            segment,
+            Segment::Text {
+                table_row: true,
+                ..
+            }
+        ) {
+            let mut rows: Vec<TableRow> = Vec::new();
+            let mut chapter = 0usize;
+            let table_style = match segment {
+                Segment::Text { box_style, .. } => box_style.clone(),
+                _ => None,
+            };
+            let mut collect = |seg: &Segment| {
+                if let Segment::Text {
+                    items,
+                    chapter: ch,
+                    border,
+                    ..
+                } = seg
+                {
+                    chapter = *ch;
+                    let mut cells: Vec<TableCell> = Vec::new();
+                    let mut current: Vec<Item> = Vec::new();
+                    for item in items {
+                        match item {
+                            Item::CellEnd {
+                                background,
+                                border: cell_border,
+                                padding,
+                                colspan,
+                                rowspan,
+                                width,
+                                min_width,
+                                max_width,
+                            } => {
+                                cells.push(TableCell {
+                                    items: std::mem::take(&mut current),
+                                    background: *background,
+                                    border: *cell_border,
+                                    padding: *padding,
+                                    colspan: *colspan,
+                                    rowspan: *rowspan,
+                                    width: *width,
+                                    min_width: *min_width,
+                                    max_width: *max_width,
+                                });
+                            }
+                            Item::Break => {}
+                            other => current.push(other.clone()),
+                        }
+                    }
+                    if !current.is_empty() {
+                        cells.push(TableCell {
+                            items: current,
+                            background: None,
+                            border: None,
+                            padding: 0.0,
+                            colspan: 1,
+                            rowspan: 1,
+                            width: None,
+                            min_width: None,
+                            max_width: None,
+                        });
+                    }
+                    rows.push(TableRow {
+                        cells,
+                        border: *border,
+                    });
+                }
+            };
+            collect(segment);
+            while seg_idx < segments.len()
+                && matches!(
+                    &segments[seg_idx],
+                    Segment::Text {
+                        table_row: true,
+                        ..
+                    }
+                )
+            {
+                collect(&segments[seg_idx]);
+                seg_idx += 1;
+            }
+            if page.items.is_empty() {
+                page.chapter_index = chapter;
+            }
+            floats.clear();
+            emit_table(
+                &mut pages,
+                &mut page,
+                &mut cursor,
+                &rows,
+                settings,
+                margin,
+                pitch,
+                text_w,
+                text_h,
+                vertical,
+                table_style.as_deref(),
+            );
+            continue;
+        }
+        match segment {
+            Segment::PageBreak(parity) => {
+                floats.clear();
+                line_no = 0;
+                new_page(&mut pages, &mut page, &mut cursor);
+                // recto = odd (1-based) page, verso = even:
+                // insert a blank page when parity mismatches.
+                if let Some(want) = parity {
+                    let page_no = pages.len() + 1;
+                    let is_recto = page_no % 2 == 1;
+                    if (want == "recto") != is_recto {
+                        new_page(&mut pages, &mut page, &mut cursor);
+                    }
+                }
+            }
+            Segment::Text {
+                items,
+                align,
+                chapter,
+                background,
+                border,
+                table_row: _,
+                clear,
+                columns,
+                hanging,
+                block_before,
+                block_after,
+                heading,
+                radius: _,
+                break_inside_avoid,
+                orphans,
+                widows,
+                box_style,
+                first_line,
+                ..
+            } => {
+                if page.items.is_empty() {
+                    page.chapter_index = *chapter;
+                }
+                // `clear`: push the cursor past the matching
+                // floats so this block starts below them. Vertical
+                // floats sit at the column head regardless of side,
+                // so any clear value clears them all there.
+                if *clear != Clear::None {
+                    let matches_side = |side: Float| {
+                        vertical
+                            || *clear == Clear::Both
+                            || (*clear == Clear::Left && side == Float::Left)
+                            || (*clear == Clear::Right && side == Float::Right)
+                    };
+                    let target = floats
+                        .iter()
+                        .filter(|f| matches_side(f.side))
+                        .map(|f| f.start_line + f.span)
+                        .max();
+                    if let Some(target) = target {
+                        if target > line_no {
+                            cursor += (target - line_no) as f32 * pitch;
+                            line_no = target;
+                        }
+                    }
+                    floats.retain(|f| !matches_side(f.side));
+                }
+                if page.items.is_empty() {
+                    page.chapter_index = *chapter;
+                }
+                // Block-direction margin: cross-axis space
+                // before the block (collapsed at page start).
+                if *block_before > 0.0 && cursor > 0.0 {
+                    cursor += block_before;
+                }
+                // break-inside: avoid — move the whole block to
+                // the next page when it fits there but not here.
+                if *break_inside_avoid && cursor > 0.0 && columns.is_none() {
+                    let full_len = if vertical { text_h } else { text_w };
+                    let cross_full = if vertical { text_w } else { text_h };
+                    let lines = break_lines(items, *align, full_len);
+                    let needed: f32 = lines.iter().map(|l| line_cross_advance(l, pitch)).sum();
+                    if needed <= cross_full && cursor + needed > cross_full + 0.5 {
+                        floats.clear();
+                        line_no = 0;
+                        new_page(&mut pages, &mut page, &mut cursor);
+                    }
+                }
+                // orphans/widows: keep at least `orphans` lines
+                // of the block on this page and `widows` lines
+                // together on the next. The streaming breaker
+                // cannot look ahead, so when the block would
+                // strand too few lines here (or leave a widow
+                // and the whole block fits one page) it moves
+                // to the next page whole.
+                if cursor > 0.0 && columns.is_none() && (*orphans > 1 || *widows > 1) {
+                    let full_len = if vertical { text_h } else { text_w };
+                    let cross_full = if vertical { text_w } else { text_h };
+                    let total = break_lines(items, *align, full_len).len();
+                    let fitting = ((cross_full - cursor) / pitch).floor() as usize;
+                    let orphan_violation = total > fitting && fitting < *orphans;
+                    let widow_violation =
+                        total > fitting && total - fitting < *widows && total <= lines_per_page;
+                    if orphan_violation || widow_violation {
+                        floats.clear();
+                        line_no = 0;
+                        new_page(&mut pages, &mut page, &mut cursor);
+                    }
+                }
+                // Multi-column (consecutive blocks sharing the spec
+                // were merged into one segment): break lines at the
+                // column length, balance them across columns, and
+                // page-break between column groups. Horizontal
+                // columns sit side by side; vertical columns are
+                // stacked tiers (上段・下段), each tier reading
+                // right to left, tiers top to bottom. A float
+                // registered before the block intrudes into the
+                // first column/tier (lines beside it shorten and
+                // shift); a float wider than a column, or a
+                // right float in horizontal writing, clears
+                // instead.
+                let flow_len = if vertical { text_h } else { text_w };
+                let cross_len = if vertical { text_w } else { text_h };
+                let style_ref = box_style.as_deref();
+                let (pad_is, pad_ie, pad_cs, pad_ce) = style_ref
+                    .map(|st| box_insets(st, vertical))
+                    .unwrap_or((0.0, 0.0, 0.0, 0.0));
+                // Absolutely positioned block: placed against
+                // the page box, out of flow (cursor untouched).
+                if let Some(st) = style_ref
+                    .filter(|st| matches!(st.position, Position::Absolute | Position::Fixed))
+                {
+                    let box_w = st
+                        .width
+                        .map(|w| {
+                            if st.box_sizing == "border-box" {
+                                w
+                            } else {
+                                w + pad_is + pad_ie
+                            }
+                        })
+                        .unwrap_or_else(|| {
+                            let left = st.inset[3].unwrap_or(0.0);
+                            let right = st.inset[1].unwrap_or(0.0);
+                            (text_w - left - right).max(10.0)
+                        })
+                        .clamp(10.0, settings.page_width);
+                    let content_w = (box_w - pad_is - pad_ie).max(10.0);
+                    let lines = break_lines_styled(items, *align, content_w, Some(st));
+                    let box_h = st
+                        .height
+                        .unwrap_or(lines.len() as f32 * pitch + pad_cs + pad_ce)
+                        .clamp(1.0, settings.page_height);
+                    let x0 = match (st.inset[3], st.inset[1]) {
+                        (Some(left), _) => margin + left,
+                        (None, Some(right)) => settings.page_width - margin - right - box_w,
+                        _ => margin,
+                    };
+                    let y0 = match (st.inset[0], st.inset[2]) {
+                        (Some(top), _) => margin + top,
+                        (None, Some(bottom)) => settings.page_height - margin - bottom - box_h,
+                        _ => margin + cursor,
+                    };
+                    let item_start = page.items.len();
+                    let (bg, border_img, mask_img) = box_images(st, book, &mut bg_cache);
+                    page.items.extend(paint_box(
+                        st,
+                        x0,
+                        y0,
+                        box_w,
+                        box_h,
+                        bg.as_ref(),
+                        border_img.as_ref(),
+                        mask_img.as_ref(),
+                    ));
+                    for (li, line) in lines.iter().enumerate() {
+                        if vertical {
+                            let x_center = x0 + box_w - pad_cs - li as f32 * pitch - pitch / 2.0;
+                            emit_column(&mut page, line, x_center, y0 + pad_is, content_w);
+                        } else {
+                            emit_row(
+                                &mut page,
+                                line,
+                                y0 + pad_cs + li as f32 * pitch,
+                                x0 + pad_is,
+                                pitch,
+                                content_w,
+                            );
+                        }
+                    }
+                    apply_block_paint(&mut page.items[item_start..], st, x0, y0, box_w, box_h);
+                }
+                let multicol = if style_ref
+                    .is_some_and(|st| matches!(st.position, Position::Absolute | Position::Fixed))
+                {
+                    None
+                } else {
+                    columns.and_then(|(count, width, gap)| {
+                        let gap = gap
+                            .unwrap_or(settings.font_size)
+                            .clamp(0.0, flow_len.max(0.0));
+                        let by_width = width
+                            .filter(|w| w.is_finite() && *w > 0.0)
+                            .map(|w| (((flow_len + gap) / (w + gap)).floor() as usize).max(1));
+                        let n = match (count, by_width) {
+                            (Some(c), Some(w)) => c.min(w),
+                            (Some(c), None) => c,
+                            (None, Some(w)) => w,
+                            (None, None) => 1,
+                        }
+                        .clamp(1, 16);
+                        (n > 1).then_some((n, gap))
+                    })
+                };
+                if let Some((n, gap)) = multicol {
+                    let col_len =
+                        (((flow_len - gap * (n - 1) as f32) / n as f32) - hanging).max(10.0);
+                    // Float intrusion into the first column: the
+                    // widest active float shortens the lines that
+                    // sit beside it. Anything that cannot fit
+                    // beside a column clears below the float.
+                    floats.retain(|f| f.start_line + f.span > line_no);
+                    let intrusion = floats
+                        .iter()
+                        .filter(|f| f.start_line <= line_no)
+                        .map(|f| (f.offset, f.start_line + f.span - line_no, f.side))
+                        .fold(None::<(f32, usize, Float)>, |acc, cur| match acc {
+                            Some(prev) if prev.0 >= cur.0 => Some(prev),
+                            _ => Some(cur),
+                        });
+                    let intrusion = match intrusion {
+                        Some((offset, span, side))
+                            if offset < col_len && (vertical || side == Float::Left) =>
+                        {
+                            Some((offset, span))
+                        }
+                        Some((_, span, _)) => {
+                            // Clear: start the columns past the
+                            // float instead of overlapping it.
+                            cursor += span as f32 * pitch;
+                            line_no += span;
+                            floats.clear();
+                            if cursor >= cross_len {
+                                line_no = 0;
+                                new_page(&mut pages, &mut page, &mut cursor);
+                            }
+                            None
+                        }
+                        None => None,
+                    };
+                    let mut breaker = LineBreaker::with_align(items, *align);
+                    let mut lines: Vec<Line> = Vec::new();
+                    loop {
+                        let max_len = match intrusion {
+                            Some((offset, span)) if lines.len() < span => {
+                                (col_len - offset).max(10.0)
+                            }
+                            _ => col_len,
+                        };
+                        let Some(line) = breaker.next_line(max_len) else {
+                            break;
+                        };
+                        lines.push(line);
+                    }
+                    let mut idx = 0usize;
+                    while idx < lines.len() {
+                        let rows_cap = (((cross_len - cursor) / pitch).floor() as usize).max(1);
+                        if cursor > 0.0 && rows_cap < 2 && lines.len() - idx > n {
+                            line_no = 0;
+                            new_page(&mut pages, &mut page, &mut cursor);
+                            continue;
+                        }
+                        let chunk = (lines.len() - idx).min(rows_cap * n);
+                        let per_col = chunk.div_ceil(n).min(rows_cap).max(1);
+                        let insert_at = page.items.len();
+                        let start_cursor = cursor;
+                        let mut col_height = 0.0f32;
+                        for col in 0..n {
+                            let mut cross = cursor;
+                            for row in 0..per_col {
+                                let li = idx + col * per_col + row;
+                                if li >= idx + chunk {
+                                    break;
+                                }
+                                let line = &lines[li];
+                                let mut advance = line_cross_advance(line, pitch);
+                                if *heading {
+                                    // Snap heading columns to the
+                                    // pitch grid so body columns
+                                    // after it stay aligned.
+                                    advance = (advance / pitch).ceil() * pitch;
+                                }
+                                // Lines beside an intruding float
+                                // start past it (first column/tier
+                                // only; later columns are clear of
+                                // it because the float is narrower
+                                // than a column).
+                                let float_off = match intrusion {
+                                    Some((offset, span)) if col == 0 && li < span => offset,
+                                    _ => 0.0,
+                                };
+                                if vertical {
+                                    // Tier `col` from the top; columns
+                                    // inside it run right to left.
+                                    let x_center =
+                                        settings.page_width - margin - cross - advance / 2.0;
+                                    let tier_top = margin
+                                        + hanging
+                                        + float_off
+                                        + col as f32 * (col_len + gap + hanging);
+                                    emit_column(
+                                        &mut page,
+                                        line,
+                                        x_center,
+                                        tier_top,
+                                        col_len - float_off,
+                                    );
+                                } else {
+                                    emit_row(
+                                        &mut page,
+                                        line,
+                                        margin + cross,
+                                        margin
+                                            + hanging
+                                            + float_off
+                                            + col as f32 * (col_len + gap + hanging),
+                                        advance,
+                                        col_len - float_off,
+                                    );
+                                }
+                                cross += advance;
+                            }
+                            col_height = col_height.max(cross - cursor);
+                        }
+                        // `column-rule`: a line in each gutter.
+                        if let Some((rule_w, rule_color)) = style_ref.and_then(|st| st.column_rule)
+                        {
+                            let color = rule_color.unwrap_or_else(|| {
+                                style_ref.map(|st| st.color).unwrap_or([0, 0, 0, 255])
+                            });
+                            for col in 1..n {
+                                let (x, y, w, h) = if vertical {
+                                    (
+                                        settings.page_width - margin - cursor - col_height,
+                                        margin + col as f32 * (col_len + gap)
+                                            - gap / 2.0
+                                            - rule_w / 2.0,
+                                        col_height,
+                                        rule_w,
+                                    )
+                                } else {
+                                    (
+                                        margin + col as f32 * (col_len + gap + hanging)
+                                            - gap / 2.0
+                                            - rule_w / 2.0,
+                                        margin + start_cursor,
+                                        rule_w,
+                                        col_height,
+                                    )
+                                };
+                                page.items
+                                    .push(DisplayItem::Rect(RectPlacement::new(x, y, w, h, color)));
+                            }
+                        }
+                        cursor += col_height;
+                        line_no += chunk;
+                        idx += chunk;
+                        // Block box behind this page's column group.
+                        if background.is_some()
+                            || border.is_some()
+                            || style_ref.is_some_and(style_has_box)
+                        {
+                            let (x0, y0, x1, y1) = if vertical {
+                                (
+                                    settings.page_width - margin - cursor,
+                                    margin,
+                                    settings.page_width - margin - start_cursor,
+                                    margin + text_h,
+                                )
+                            } else {
+                                (
+                                    margin,
+                                    margin + start_cursor,
+                                    margin + text_w,
+                                    margin + cursor,
+                                )
+                            };
+                            let mut rects: Vec<DisplayItem> = Vec::new();
+                            if let Some(st) = style_ref {
+                                let (bg, border_img, mask_img) =
+                                    box_images(st, book, &mut bg_cache);
+                                rects = paint_box(
+                                    st,
+                                    x0,
+                                    y0,
+                                    x1 - x0,
+                                    y1 - y0,
+                                    bg.as_ref(),
+                                    border_img.as_ref(),
+                                    mask_img.as_ref(),
+                                );
+                            } else {
+                                if let Some(color) = *background {
+                                    rects.push(DisplayItem::Rect(RectPlacement::new(
+                                        x0,
+                                        y0,
+                                        x1 - x0,
+                                        y1 - y0,
+                                        color,
+                                    )));
+                                }
+                                if let Some((bw, color)) = *border {
+                                    for (x, y, w, h) in [
+                                        (x0, y0, x1 - x0, bw),
+                                        (x0, y1 - bw, x1 - x0, bw),
+                                        (x0, y0, bw, y1 - y0),
+                                        (x1 - bw, y0, bw, y1 - y0),
+                                    ] {
+                                        rects.push(DisplayItem::Rect(RectPlacement::new(
+                                            x, y, w, h, color,
+                                        )));
+                                    }
+                                }
+                            }
+                            let tail = page.items.split_off(insert_at);
+                            page.items.extend(rects);
+                            page.items.extend(tail);
+                        }
+                        if idx < lines.len() {
+                            line_no = 0;
+                            new_page(&mut pages, &mut page, &mut cursor);
+                        }
+                    }
+                } else {
+                    // Block background/border fragments: one per page
+                    // the segment touches, so a blockquote crossing a
+                    // page break keeps its box on both pages. Each
+                    // fragment remembers where its rects insert into
+                    // that page's item list (behind the glyphs).
+                    struct Frag {
+                        /// Index into `pages`; None = the current page.
+                        page_idx: Option<usize>,
+                        insert_at: usize,
+                        start_cursor: f32,
+                        end_cursor: f32,
+                        max_len: f32,
+                    }
+                    let boxed = background.is_some()
+                        || border.is_some()
+                        || style_ref.is_some_and(style_has_box);
+                    let mut frags: Vec<Frag> = Vec::new();
+                    let mut frag: Option<Frag> = None;
+                    let full_len = (if vertical { text_h } else { text_w }) - pad_is - pad_ie;
+                    let mut breaker = LineBreaker::with_style(items, *align, style_ref);
+                    let mut first_line_pending = first_line.is_some();
+                    // Cross-start padding inside the box.
+                    let frag_start_cursor = cursor;
+                    cursor += pad_cs;
+                    loop {
+                        floats.retain(|f| f.start_line + f.span > line_no);
+                        let (max_len, offset) = if vertical {
+                            let off = floats
+                                .iter()
+                                .filter(|f| f.start_line <= line_no)
+                                .map(|f| f.offset)
+                                .fold(0.0, f32::max)
+                                .max(*hanging);
+                            ((full_len - off).max(10.0), off + pad_is)
+                        } else {
+                            let left = floats
+                                .iter()
+                                .filter(|f| f.start_line <= line_no && f.side == Float::Left)
+                                .map(|f| f.offset)
+                                .fold(0.0, f32::max)
+                                .max(*hanging);
+                            let right = floats
+                                .iter()
+                                .filter(|f| f.start_line <= line_no && f.side == Float::Right)
+                                .map(|f| f.offset)
+                                .fold(0.0, f32::max);
+                            ((full_len - left - right).max(10.0), left + pad_is)
+                        };
+                        let Some(line) = breaker.next_line(max_len) else {
+                            break;
+                        };
+                        let line_len: f32 = line.items.iter().map(|i| i.advance()).sum();
+                        let mut advance = line_cross_advance(&line, pitch);
+                        if *heading {
+                            advance = (advance / pitch).ceil() * pitch;
+                        }
+                        let cross_len = if vertical { text_w } else { text_h };
+                        if cursor > 0.0 && cursor + advance > cross_len + 0.5 {
+                            if let Some(mut f) = frag.take() {
+                                f.end_cursor = cursor;
+                                // The page being closed lands at the end
+                                // of `pages` after new_page pushes it.
+                                f.page_idx = Some(pages.len());
+                                frags.push(f);
+                            }
+                            floats.clear();
+                            line_no = 0;
+                            new_page(&mut pages, &mut page, &mut cursor);
+                        }
+                        if boxed && frag.is_none() {
+                            frag = Some(Frag {
+                                page_idx: None,
+                                insert_at: page.items.len(),
+                                start_cursor: if frags.is_empty() {
+                                    frag_start_cursor
+                                } else {
+                                    cursor
+                                },
+                                end_cursor: cursor,
+                                max_len: 0.0,
+                            });
+                        }
+                        if let Some(f) = &mut frag {
+                            f.max_len = f.max_len.max(line_len);
+                        }
+                        let line = if style_ref.is_some_and(|st| st.text_overflow == "ellipsis")
+                            && line_len > max_len
+                        {
+                            let mut trimmed = line.items.clone();
+                            let budget = (max_len - settings.font_size).max(10.0);
+                            let mut used = 0.0;
+                            trimmed.retain(|item| {
+                                used += item.advance();
+                                used <= budget
+                            });
+                            if let Some(Item::Glyph(g)) = trimmed
+                                .iter()
+                                .find(|i| matches!(i, Item::Glyph(_)))
+                                .cloned()
+                            {
+                                let mut ellipsis = g;
+                                ellipsis.ch = '\u{2026}';
+                                trimmed.push(Item::Glyph(ellipsis));
+                            }
+                            Line {
+                                items: trimmed,
+                                ends_paragraph: line.ends_paragraph,
+                                align: line.align,
+                            }
+                        } else {
+                            line
+                        };
+                        let emit_start = page.items.len();
+                        if vertical {
+                            let x_center = settings.page_width - margin - cursor - advance / 2.0;
+                            emit_column(&mut page, &line, x_center, margin + offset, max_len);
+                        } else {
+                            let y_top = margin + cursor;
+                            emit_row(&mut page, &line, y_top, margin + offset, advance, max_len);
+                        }
+                        if first_line_pending {
+                            first_line_pending = false;
+                            if let Some(fl) = first_line.as_deref() {
+                                for item in &mut page.items[emit_start..] {
+                                    if let DisplayItem::Glyph(g) = item {
+                                        if fl.color_set {
+                                            g.color = fl.color;
+                                        }
+                                        if fl.font_weight > 400 {
+                                            g.weight = Weight(fl.font_weight);
+                                        }
+                                        if fl.underline {
+                                            // Decoration rects are
+                                            // emitted by emit_* from
+                                            // glyph flags; colour is
+                                            // the visible part here.
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        cursor += advance;
+                        line_no += 1;
+                    }
+                    cursor += pad_ce;
+                    if let Some(mut f) = frag.take() {
+                        f.end_cursor = cursor;
+                        frags.push(f);
+                    }
+                    // Insert each fragment's background/border behind
+                    // its glyphs. Fragments live on distinct pages, so
+                    // insertion indices do not disturb each other.
+                    for f in frags {
+                        if f.end_cursor <= f.start_cursor {
+                            continue;
+                        }
+                        let _ = f.max_len;
+                        let (x0, y0, x1, y1) = if vertical {
+                            (
+                                settings.page_width - margin - f.end_cursor,
+                                margin,
+                                settings.page_width - margin - f.start_cursor,
+                                margin + text_h,
+                            )
+                        } else {
+                            (
+                                margin,
+                                margin + f.start_cursor,
+                                margin + text_w,
+                                margin + f.end_cursor,
+                            )
+                        };
+                        let mut rects: Vec<DisplayItem> = Vec::new();
+                        if let Some(st) = style_ref {
+                            let (bg, border_img, mask_img) = box_images(st, book, &mut bg_cache);
+                            rects = paint_box(
+                                st,
+                                x0,
+                                y0,
+                                x1 - x0,
+                                y1 - y0,
+                                bg.as_ref(),
+                                border_img.as_ref(),
+                                mask_img.as_ref(),
+                            );
+                        } else {
+                            if let Some(color) = *background {
+                                rects.push(DisplayItem::Rect(RectPlacement::new(
+                                    x0,
+                                    y0,
+                                    x1 - x0,
+                                    y1 - y0,
+                                    color,
+                                )));
+                            }
+                            if let Some((bw, color)) = *border {
+                                for (x, y, w, h) in [
+                                    (x0, y0, x1 - x0, bw),
+                                    (x0, y1 - bw, x1 - x0, bw),
+                                    (x0, y0, bw, y1 - y0),
+                                    (x1 - bw, y0, bw, y1 - y0),
+                                ] {
+                                    rects.push(DisplayItem::Rect(RectPlacement::new(
+                                        x, y, w, h, color,
+                                    )));
+                                }
+                            }
+                        }
+                        let target = match f.page_idx {
+                            Some(i) => &mut pages[i],
+                            None => &mut page,
+                        };
+                        let at = f.insert_at.min(target.items.len());
+                        let tail = target.items.split_off(at);
+                        let rect_count = rects.len();
+                        target.items.extend(rects);
+                        target.items.extend(tail);
+                        if let Some(st) = style_ref {
+                            apply_block_paint(
+                                &mut target.items[at + rect_count..],
+                                st,
+                                x0,
+                                y0,
+                                x1 - x0,
+                                y1 - y0,
+                            );
+                            if matches!(st.position, Position::Relative) {
+                                let dx = st.inset[3].unwrap_or_else(|| -st.inset[1].unwrap_or(0.0));
+                                let dy = st.inset[0].unwrap_or_else(|| -st.inset[2].unwrap_or(0.0));
+                                shift_items(&mut target.items[at..], dx, dy);
+                            }
+                        }
+                    }
+                }
+                if *block_after > 0.0 {
+                    cursor += block_after;
+                }
+            }
+            Segment::Image {
+                image: img,
+                chapter,
+                float,
+                width,
+                height,
+                href,
+                alt,
+                object_fit,
+                object_position,
+                style: img_style,
+                ..
+            } => {
+                if page.items.is_empty() {
+                    page.chapter_index = *chapter;
+                }
+                let (iw, ih) = (img.width as f32, img.height as f32);
+                // Display size: CSS size wins, else intrinsic capped
+                // to the text area (never upscale raster images).
+                let (mut w, mut h) = match (width, height) {
+                    (Some(w), Some(h)) => (*w, *h),
+                    (Some(w), None) => (*w, ih * w / iw),
+                    (None, Some(h)) => (iw * h / ih, *h),
+                    (None, None) => {
+                        let scale = (text_w / iw).min(text_h / ih).min(1.0);
+                        (iw * scale, ih * scale)
+                    }
+                };
+                w = w.min(text_w);
+                h = h.min(text_h);
+                if let Some(ratio) = img_style.as_deref().and_then(|st| st.aspect_ratio) {
+                    if ratio > 0.0 {
+                        if width.is_some() && height.is_none() {
+                            h = (w / ratio).min(text_h);
+                        } else if height.is_some() && width.is_none() {
+                            w = (h * ratio).min(text_w);
+                        }
+                    }
+                }
+                // object-fit: with a definite box (both CSS
+                // dimensions), cover/none crop the source,
+                // contain/scale-down letterbox inside the box,
+                // fill stretches (the default drawing).
+                let mut crop: Option<crate::display::Rect> = None;
+                let mut fit_dx = 0.0f32;
+                let mut fit_dy = 0.0f32;
+                if width.is_some() && height.is_some() {
+                    match object_fit.as_deref() {
+                        Some("cover") => {
+                            let scale = (w / iw).max(h / ih);
+                            let cw = w / scale;
+                            let ch = h / scale;
+                            crop = Some(crate::display::Rect {
+                                x: (iw - cw) * object_position.0,
+                                y: (ih - ch) * object_position.1,
+                                w: cw,
+                                h: ch,
+                            });
+                        }
+                        Some("contain") | Some("scale-down") => {
+                            let mut scale = (w / iw).min(h / ih);
+                            if object_fit.as_deref() == Some("scale-down") {
+                                scale = scale.min(1.0);
+                            }
+                            let (nw, nh) = (iw * scale, ih * scale);
+                            fit_dx = (w - nw) * object_position.0;
+                            fit_dy = (h - nh) * object_position.1;
+                            w = nw;
+                            h = nh;
+                        }
+                        Some("none") => {
+                            let cw = w.min(iw);
+                            let ch = h.min(ih);
+                            crop = Some(crate::display::Rect {
+                                x: (iw - cw) * object_position.0,
+                                y: (ih - ch) * object_position.1,
+                                w: cw,
+                                h: ch,
+                            });
+                            w = cw;
+                            h = ch;
+                        }
+                        _ => {}
+                    }
+                }
+                let gap = settings.font_size * 0.5;
+                let floated = *float != Float::None
+                    && if vertical {
+                        h < text_h * 0.8
+                    } else {
+                        w < text_w * 0.8
+                    };
+                if vertical {
+                    let span = ((w / pitch).ceil() as usize).clamp(1, lines_per_page);
+                    // Queue after floats already covering future
+                    // columns so images do not overlap each other.
+                    let mut start_line = line_no;
+                    if floated {
+                        for f in &floats {
+                            start_line = start_line.max(f.start_line + f.span);
+                        }
+                    }
+                    let queued = start_line - line_no;
+                    if cursor > 0.0 && cursor + (queued + span) as f32 * pitch > text_w + 0.5 {
+                        floats.clear();
+                        line_no = 0;
+                        start_line = 0;
+                        new_page(&mut pages, &mut page, &mut cursor);
+                    }
+                    let x_right = settings.page_width - margin - cursor - pitch * queued as f32;
+                    page.items.push(DisplayItem::Image(ImagePlacement {
+                        x: x_right - w + fit_dx,
+                        y: margin + fit_dy,
+                        w,
+                        h,
+                        image: img.clone(),
+                        meta: Some(Box::new(ImageMeta {
+                            href: href.clone(),
+                            alt: alt.clone(),
+                            crop,
+                        })),
+                        intrinsic_width: img.width,
+                        intrinsic_height: img.height,
+                        radius: img_style
+                            .as_deref()
+                            .map(|st| st.border_radius)
+                            .unwrap_or(0.0),
+                        effects: DisplayEffects {
+                            shadow: img_style
+                                .as_deref()
+                                .map(|st| st.box_shadow.clone())
+                                .unwrap_or_default(),
+                            transform: img_style.as_deref().and_then(|st| {
+                                resolve_transform(&st.transform, st.transform_origin, w, h)
+                            }),
+                            clip: img_style.as_deref().and_then(|st| st.clip_path.clone()),
+                            filter: img_style
+                                .as_deref()
+                                .map(|st| st.filter.clone())
+                                .unwrap_or_default(),
+                            blend_mode: img_style
+                                .as_deref()
+                                .and_then(|st| st.mix_blend_mode.clone()),
+                            mask: img_style.as_deref().and_then(|st| st.mask_gradient.clone()),
+                            ..DisplayEffects::default()
+                        }
+                        .into_arc(),
+                        z_index: img_style.as_deref().map(|st| st.z_index).unwrap_or(0),
+                    }));
+                    if floated {
+                        // Text flows below the image in the columns
+                        // the image overlaps.
+                        floats.push(FloatState {
+                            start_line,
+                            span,
+                            offset: h + gap,
+                            side: *float,
+                        });
+                    } else {
+                        floats.clear();
+                        cursor += span as f32 * pitch;
+                        line_no += span;
+                    }
+                } else {
+                    let span = ((h / pitch).ceil() as usize).clamp(1, lines_per_page);
+                    // Same-side floats queue below earlier ones; an
+                    // opposite-side float shares the current rows.
+                    let mut start_line = line_no;
+                    if floated {
+                        for f in &floats {
+                            if f.side == *float {
+                                start_line = start_line.max(f.start_line + f.span);
+                            }
+                        }
+                    }
+                    let queued = start_line - line_no;
+                    if cursor > 0.0 && cursor + (queued + span) as f32 * pitch > text_h + 0.5 {
+                        floats.clear();
+                        line_no = 0;
+                        start_line = 0;
+                        new_page(&mut pages, &mut page, &mut cursor);
+                    }
+                    let x = if *float == Float::Right {
+                        settings.page_width - margin - w
+                    } else {
+                        margin
+                    };
+                    page.items.push(DisplayItem::Image(ImagePlacement {
+                        x: x + fit_dx,
+                        y: margin + cursor + pitch * queued as f32 + fit_dy,
+                        w,
+                        h,
+                        image: img.clone(),
+                        meta: Some(Box::new(ImageMeta {
+                            href: href.clone(),
+                            alt: alt.clone(),
+                            crop,
+                        })),
+                        intrinsic_width: img.width,
+                        intrinsic_height: img.height,
+                        radius: img_style
+                            .as_deref()
+                            .map(|st| st.border_radius)
+                            .unwrap_or(0.0),
+                        effects: DisplayEffects {
+                            shadow: img_style
+                                .as_deref()
+                                .map(|st| st.box_shadow.clone())
+                                .unwrap_or_default(),
+                            transform: img_style.as_deref().and_then(|st| {
+                                resolve_transform(&st.transform, st.transform_origin, w, h)
+                            }),
+                            clip: img_style.as_deref().and_then(|st| st.clip_path.clone()),
+                            filter: img_style
+                                .as_deref()
+                                .map(|st| st.filter.clone())
+                                .unwrap_or_default(),
+                            blend_mode: img_style
+                                .as_deref()
+                                .and_then(|st| st.mix_blend_mode.clone()),
+                            mask: img_style.as_deref().and_then(|st| st.mask_gradient.clone()),
+                            ..DisplayEffects::default()
+                        }
+                        .into_arc(),
+                        z_index: img_style.as_deref().map(|st| st.z_index).unwrap_or(0),
+                    }));
+                    if floated {
+                        floats.push(FloatState {
+                            start_line,
+                            span,
+                            offset: w + gap,
+                            side: *float,
+                        });
+                    } else {
+                        floats.clear();
+                        cursor += span as f32 * pitch;
+                        line_no += span;
+                    }
+                }
+            }
+        }
+    }
+    if !page.items.is_empty() || pages.is_empty() {
+        pages.push(page);
+    }
+
+    // Page char ranges from glyph offsets.
+    for page in &mut pages {
+        let mut range: Option<(usize, usize)> = None;
+        for item in &page.items {
+            if let DisplayItem::Glyph(g) = item {
+                if g.annotation {
+                    continue;
+                }
+                let end = g.char_offset as usize + g.char_len as usize;
+                range = Some(match range {
+                    None => (g.char_offset as usize, end),
+                    Some((lo, hi)) => (lo.min(g.char_offset as usize), hi.max(end)),
+                });
+            }
+        }
+        if let Some((lo, hi)) = range {
+            page.char_start = lo;
+            page.char_end = hi;
+        }
+    }
+
+    // Highlight/marker backgrounds go behind the glyphs.
+    if !settings.highlights.is_empty() {
+        for page in &mut pages {
+            let mut rects: Vec<DisplayItem> = Vec::new();
+            for hl in &settings.highlights {
+                if hl.chapter_index == page.chapter_index {
+                    rects.extend(
+                        page.highlight_rects(hl.char_start, hl.char_end, hl.color)
+                            .into_iter()
+                            .map(DisplayItem::Rect),
+                    );
+                }
+            }
+            if !rects.is_empty() {
+                rects.append(&mut page.items);
+                page.items = rects;
+            }
+        }
+    }
+
+    // `@page` margin boxes (running heads / page numbers).
+    {
+        let boxes: Vec<(String, String)> = css
+            .page_rules
+            .iter()
+            .filter(|r| r.selector.is_none())
+            .flat_map(|r| r.margin_boxes.clone())
+            .collect();
+        if !boxes.is_empty() {
+            let pages_len_hint = pages.len() as i64;
+            let body_run = RunStyle::from_computed(&body_style, settings, font_aliases);
+            for (page_no, page) in pages.iter_mut().enumerate() {
+                for (name, content) in &boxes {
+                    let mut counters: HashMap<String, Vec<i64>> = HashMap::new();
+                    counters.insert("page".to_string(), vec![page_no as i64 + 1]);
+                    counters.insert("pages".to_string(), vec![pages_len_hint]);
+                    let text = generated_content(content, None, &counters, &css, &body_style, 0);
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    let size = settings.font_size * 0.7;
+                    let glyphs = shaper.shape(&text, size, false, &body_run, 0);
+                    let width: f32 = glyphs.iter().map(|g| g.advance).sum();
+                    let x = if name.contains("left") {
+                        margin
+                    } else if name.contains("right") {
+                        settings.page_width - margin - width
+                    } else {
+                        (settings.page_width - width) / 2.0
+                    };
+                    let y = if name.starts_with("bottom") {
+                        settings.page_height - margin * 0.7
+                    } else {
+                        margin * 0.3
+                    };
+                    let mut gx = x;
+                    for g in &glyphs {
+                        let mut item = placement(g, gx, y, g.advance, size, false);
+                        if let DisplayItem::Glyph(gp) = &mut item {
+                            gp.annotation = true;
+                        }
+                        page.items.push(item);
+                        gx += g.advance;
+                    }
+                }
+            }
+        }
+    }
+
+    // Resolve in-book link targets to chapter + char offset.
+    let mut anchors_cache: HashMap<usize, HashMap<String, usize>> = HashMap::new();
+    for page in &mut pages {
+        for link in &mut page.links {
+            let (path, fragment) = match link.href.split_once('#') {
+                Some((p, f)) => (p.to_string(), Some(f.to_string())),
+                None => (link.href.clone(), None),
+            };
+            if let Some(ci) = book.chapters.iter().position(|c| c.href == path) {
+                link.chapter_index = Some(ci);
+                link.char_offset = match &fragment {
+                    Some(frag) => anchors_cache
+                        .entry(ci)
+                        .or_insert_with(|| {
+                            crate::epub::parse_chapter(
+                                &book.chapters[ci].xhtml,
+                                &book.chapters[ci].href,
+                            )
+                            .anchors
+                        })
+                        .get(frag)
+                        .copied(),
+                    None => Some(0),
+                };
+            }
+        }
+    }
+    pages
+}
+
+#[cfg(test)]
+mod font_alias_tests {
+    use super::*;
+
+    fn alias(weight: u16, weight_max: u16, italic: bool, actual: &str) -> FontAlias {
+        FontAlias {
+            family: "samplesans".to_string(),
+            weight,
+            weight_max,
+            italic,
+            actual: actual.to_string(),
+            unicode_ranges: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn svg_emphasis_detection_gates_heavy_faces() {
+        assert_eq!(
+            svg_font_emphasis(b"<svg><text>x</text></svg>"),
+            (false, false)
+        );
+        assert_eq!(
+            svg_font_emphasis(b"<svg><text font-weight=\"bold\">x</text></svg>"),
+            (true, false)
+        );
+        assert_eq!(
+            svg_font_emphasis(b"<svg><text style=\"font-style: italic\">x</text></svg>"),
+            (false, true)
+        );
+    }
+
+    #[test]
+    fn picks_closest_face_by_weight_and_slant() {
+        let aliases = vec![
+            alias(400, 400, false, "Sans Regular"),
+            alias(700, 700, false, "Sans Bold"),
+            alias(400, 400, true, "Sans Italic"),
+            alias(700, 700, true, "Sans Bold Italic"),
+        ];
+        let pick = |w, i| {
+            resolve_font_alias_entry(&aliases, "SampleSans", w, i)
+                .unwrap()
+                .actual
+                .clone()
+        };
+        assert_eq!(pick(400, false), "Sans Regular");
+        assert_eq!(pick(700, false), "Sans Bold");
+        assert_eq!(pick(400, true), "Sans Italic");
+        assert_eq!(pick(700, true), "Sans Bold Italic");
+        // Slant wins over weight distance; unknown family is None.
+        assert_eq!(pick(900, true), "Sans Bold Italic");
+        assert!(resolve_font_alias_entry(&aliases, "Other", 400, false).is_none());
+        // A declared range covers weights inside it exactly.
+        let variable = vec![alias(100, 900, false, "Sans Variable")];
+        assert_eq!(
+            resolve_font_alias_entry(&variable, "samplesans", 550, false)
+                .map(|a| a.actual.as_str()),
+            Some("Sans Variable")
+        );
+    }
+}
+
+#[cfg(test)]
+mod table_alloc_tests {
+    use super::*;
+
+    fn spec(min: f32, max: f32, preferred: Option<f32>) -> ColumnSpec {
+        ColumnSpec {
+            min,
+            max,
+            preferred,
+            cap: None,
+        }
+    }
+
+    #[test]
+    fn allocate_honours_min_max_and_preferred() {
+        // Targets fit: max-content wins, no stretching.
+        let widths = allocate_columns(&[spec(50.0, 100.0, None), spec(50.0, 80.0, None)], 500.0);
+        assert_eq!(widths, vec![100.0, 80.0]);
+        // Preferred CSS width respected within bounds.
+        let widths = allocate_columns(
+            &[spec(50.0, 100.0, Some(70.0)), spec(50.0, 80.0, None)],
+            500.0,
+        );
+        assert_eq!(widths, vec![70.0, 80.0]);
+        // Tight space: floors kept, headroom shared proportionally.
+        // mins 50+50, extra 60 split by headroom 150:50 -> +45/+15.
+        let widths = allocate_columns(&[spec(50.0, 200.0, None), spec(50.0, 100.0, None)], 160.0);
+        assert_eq!(widths, vec![95.0, 65.0]);
+        // Even floors overflow: proportional shrink, total fits.
+        let widths = allocate_columns(&[spec(100.0, 200.0, None), spec(100.0, 200.0, None)], 100.0);
+        assert_eq!(widths, vec![50.0, 50.0]);
+        assert!(allocate_columns(&[], 100.0).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod variation_tests {
+    use super::*;
+
+    #[test]
+    fn variation_axes_map_to_weight_stretch_slant() {
+        let style = ComputedStyle {
+            font_variation_settings: vec![
+                ("wght".to_string(), 650.0),
+                ("wdth".to_string(), 75.0),
+                ("ital".to_string(), 1.0),
+                ("opsz".to_string(), 14.0),
+            ],
+            ..ComputedStyle::default()
+        };
+        let run = RunStyle::from_computed(&style, &LayoutSettings::default(), &[]);
+        assert_eq!(run.weight, 650);
+        assert_eq!(run.font_stretch, 75.0);
+        assert!(run.italic);
+    }
+}
+
+#[cfg(test)]
+mod hyphen_tests {
+    use super::*;
+
+    fn points(word: &str) -> Vec<usize> {
+        hyphen_points(&word.chars().collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn conservative_points() {
+        assert_eq!(points("international"), vec![5]); // inter-national
+        assert_eq!(points("hyphenation"), vec![7]); // hyphen-ation
+        assert_eq!(points("conservative"), vec![3, 6]); // con-serv-ative
+        assert_eq!(points("typesetting"), vec![7]); // typeset-ting
+        assert_eq!(points("harbours"), vec![3]); // har-bours
+        assert_eq!(points("letter"), Vec::<usize>::new()); // too short
+        assert_eq!(points("abc12345"), Vec::<usize>::new()); // not letters
+        assert_eq!(points("strengths"), Vec::<usize>::new()); // no safe point
+    }
+
+    #[test]
+    fn soft_hyphen_becomes_break_point() {
+        let mut fs = FontSystem::new();
+        // Register the test font (see `Engine::new`).
+        fs.db_mut()
+            .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
+        let mut shaper = Shaper { fs: &mut fs };
+        let style = RunStyle {
+            family: FamilyChoice::Serif,
+            unicode_ranges: Vec::new(),
+            fallback_family: FamilyChoice::Serif,
+            weight: 400,
+            italic: false,
+            color: [0, 0, 0, 255],
+            link: None,
+            emphasis: false,
+            emphasis_mark: None,
+            emphasis_color: None,
+            emphasis_under: false,
+            spacing_trim: true,
+            autospace: true,
+            hyphenate_character: None,
+            hyphenate_limit_chars: (5, 2, 2),
+            underline: false,
+            overline: false,
+            line_through: false,
+            background: None,
+            hyphens: true,
+            letter_spacing: 0.0,
+            decoration_style: None,
+            decoration_color: None,
+            decoration_thickness: None,
+            baseline_shift: 0.0,
+            break_all: false,
+            text_shadow: Vec::new(),
+            transform_fns: Vec::new(),
+            transform_origin: (0.5, 0.5, 0.0, 0.0),
+            clip: None,
+            filter: Vec::new(),
+            z_index: 0,
+            mask: None,
+            word_spacing: 0.0,
+            font_features: Vec::new(),
+            font_stretch: 100.0,
+            annotation: false,
+        };
+        let mut items = Vec::new();
+        push_horizontal_text(
+            &mut shaper,
+            "hyphen\u{00ad}ation",
+            40.0,
+            &style,
+            0,
+            &mut items,
+        );
+        // word chunk, hyphen marker, word chunk; no shy glyph.
+        assert_eq!(items.len(), 3);
+        assert!(matches!(items[1], Item::Hyphen { active: false, .. }));
+        let chars: String = items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Sideways(glyphs) => Some(glyphs.iter().map(|g| g.ch).collect::<String>()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(chars, "hyphenation");
+        // hyphens: none suppresses the break point entirely.
+        let mut style = style.clone();
+        style.hyphens = false;
+        let mut items = Vec::new();
+        push_horizontal_text(
+            &mut shaper,
+            "hyphen\u{00ad}ation",
+            40.0,
+            &style,
+            0,
+            &mut items,
+        );
+        assert!(!items.iter().any(|i| matches!(i, Item::Hyphen { .. })));
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    fn is_blank(img: &DecodedImage) -> bool {
+        img.rgba.chunks(4).all(|px| px[3] == 0)
+    }
+
+    #[test]
+    fn svg_image_href_does_not_read_local_files() {
+        // A real PNG on disk, referenced by absolute path and by
+        // file:// URL. usvg's default resolver would read it;
+        // ours must not.
+        let dir = std::env::temp_dir().join(format!("hayate-sec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png_path = dir.join("secret.png");
+        let mut png = Vec::new();
+        {
+            let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255]));
+            img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+        }
+        std::fs::write(&png_path, &png).unwrap();
+        for href in [
+            png_path.display().to_string(),
+            format!("file://{}", png_path.display()),
+            "https://example.com/secret.png".to_string(),
+            "../../secret.png".to_string(),
+        ] {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><image href="{href}" width="16" height="16"/></svg>"#
+            );
+            let decoded = decode_image(svg.as_bytes(), None).expect("svg renders");
+            assert!(is_blank(&decoded), "href {href} leaked into the page");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn webp_gif_bmp_and_svgz_decode() {
+        let img = image::RgbaImage::from_pixel(6, 4, image::Rgba([0, 128, 255, 255]));
+        for format in [
+            image::ImageFormat::WebP,
+            image::ImageFormat::Gif,
+            image::ImageFormat::Bmp,
+        ] {
+            let mut bytes = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut bytes), format)
+                .unwrap();
+            let decoded = decode_image(&bytes, None).expect("decodes");
+            assert_eq!((decoded.width, decoded.height), (6, 4), "{format:?}");
+        }
+        // SVGZ: gzip-compressed SVG renders like plain SVG.
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="red"/></svg>"#;
+        let mut gz = Vec::new();
+        {
+            use std::io::Write;
+            let mut encoder = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::fast());
+            encoder.write_all(svg).unwrap();
+            encoder.finish().unwrap();
+        }
+        let decoded = decode_image(&gz, None).expect("svgz renders");
+        assert_eq!((decoded.width, decoded.height), (10, 10));
+        assert!(!is_blank(&decoded));
+    }
+
+    #[test]
+    #[cfg(feature = "avif")]
+    fn avif_decodes() {
+        // Self-generated fixture (tools/make_sample_avif.sh):
+        // 64x48 gradient, no alpha.
+        let bytes = include_bytes!("../tests/fixtures/sample.avif");
+        let decoded = decode_image(bytes, None).expect("avif decodes");
+        assert_eq!((decoded.width, decoded.height), (64, 48));
+        assert!(!is_blank(&decoded));
+        // Truncated / garbage AVIF must fail cleanly, not panic.
+        assert!(decode_image(&bytes[..bytes.len() / 2], None).is_none());
+        let mut garbage = bytes.to_vec();
+        for b in &mut garbage[40..] {
+            *b = b.wrapping_mul(31).wrapping_add(7);
+        }
+        let _ = decode_image(&garbage, None);
+    }
+
+    #[test]
+    fn svg_script_and_foreign_object_do_not_render() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><script>alert(1)</script><foreignObject width="16" height="16"><div xmlns="http://www.w3.org/1999/xhtml">x</div></foreignObject></svg>"#;
+        let decoded = decode_image(svg, None).expect("svg renders");
+        assert!(is_blank(&decoded));
+    }
+
+    #[test]
+    fn svg_nested_data_uri_is_rejected() {
+        // data:image/svg+xml inside SVG would recurse into
+        // sub-documents; only raster data URIs are honoured.
+        let inner = "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxNiIgaGVpZ2h0PSIxNiI+PHJlY3Qgd2lkdGg9IjE2IiBoZWlnaHQ9IjE2IiBmaWxsPSJyZWQiLz48L3N2Zz4=";
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><image href="data:image/svg+xml;base64,{inner}" width="16" height="16"/></svg>"#
+        );
+        let decoded = decode_image(svg.as_bytes(), None).expect("svg renders");
+        assert!(is_blank(&decoded));
+    }
+
+    #[test]
+    fn oversized_svg_is_rejected() {
+        let mut svg =
+            String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">"#);
+        svg.push_str(&"<rect width=\"1\" height=\"1\"/>".repeat(MAX_SVG_ELEMENTS + 1));
+        svg.push_str("</svg>");
+        assert!(decode_image(svg.as_bytes(), None).is_none());
+    }
+
+    #[test]
+    fn huge_dimension_png_is_rejected() {
+        // IHDR claiming 100000x100000 with a tiny body: the
+        // decoder limits must refuse before allocating.
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&100_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&100_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        png.extend_from_slice(&(ihdr.len() as u32).to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&ihdr);
+        png.extend_from_slice(&[0, 0, 0, 0]); // CRC (wrong on purpose)
+        assert!(decode_image(&png, None).is_none());
+    }
+}
