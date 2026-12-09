@@ -11,6 +11,7 @@ WebView は使わず、ネットワークにも出ません。
 
 - 縦書きと横書き、禁則、ルビ、縦中横、傍点、段組み、表、flex と grid、MathML、SVG を組めます。
 - 全文検索、文字位置の変換、EPUB CFI、しおりとマーカーの保存、見開きと進み具合の計算など、読書アプリが頼る計算を備えます。
+- `linear="no"` の章（注釈など）は、既定では本の流れと検索から外します。`LayoutSettings` と `SearchOptions` の `non_linear` に `NonLinear::InFlow` を渡すと、全章を spine の順に流れへ入れ、検索の対象にも含めます。
 - 開いた本は EPUB・テキスト・CBZ・DOCX・MOBI・PDF に書き出せ、OPDS の目録も読めます。
 - 表示リストを描く参照の描画器（tiny-skia）と、確認用の CLI も同梱しています。
 
