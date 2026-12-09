@@ -24,6 +24,7 @@ pub mod cfi;
 pub mod compat;
 pub mod css;
 pub mod display;
+pub mod documents;
 pub mod epub;
 pub mod formats;
 pub mod kfx;
@@ -73,6 +74,7 @@ pub use display::{
     Gradient, GradientKind, ImageMeta, ImagePlacement, LinkRect, Page, Rect, RectPlacement, Shadow,
     Transform,
 };
+pub use documents::{open_docx, open_odt, open_rtf, open_xps};
 pub use epub::{
     authors_display, chapter_plain_text, list_renditions, normalize_role, open_with_options,
     parse_chapter, AccessibilityMetadata, Block, Book, Chapter, Cover, Creator, ElemRef,
@@ -3540,6 +3542,13 @@ mod fuzz_tests {
             ("cbz", b"PK\x03\x04garbage".to_vec()),
             ("pdb", b"garbage".to_vec()),
             ("lit", b"ITOLITLSgarbage".to_vec()),
+            (
+                "rtf",
+                r"{\rtf1\ansi {\info{\title t}}\pard body\par\trowd\cellx3000\cellx6000\intbl a\cell b\cell\row {\pict\pngblip 89504e47}\par}".as_bytes().to_vec(),
+            ),
+            ("docx", b"PK\x03\x04garbage".to_vec()),
+            ("odt", b"PK\x03\x04garbage".to_vec()),
+            ("xps", b"PK\x03\x04garbage".to_vec()),
             (
                 "mhtml",
                 b"MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"B\"\r\n\r\n--B\r\nContent-Type: text/html\r\n\r\n<html><body><p>body</p></body></html>\r\n--B--\r\n".to_vec(),
