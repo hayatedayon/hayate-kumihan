@@ -193,6 +193,7 @@ Apply these steps to the English release notes and English documentation, includ
 
 - Every Monday at 09:00 JST, Dependabot opens one PR per kind of dependency listed in `.github/dependabot.yml` (Cargo and GitHub Actions) that groups the minor and patch updates, and proposes only versions that have been published for 7 days.
 - Once `CI success` passes, the auto-merge enabled by `dependabot-auto-merge.yml` brings the PR into `main` as a merge commit.
+- While the repository is private, GitHub's limits leave branch protection and auto-merge unavailable, so `dependabot-auto-merge.yml` does not run. Until then, a person checks `CI success` and merges the PR.
 - The merge commit's subject is the PR title (the English `build(deps): …` that Dependabot writes) and its body is empty.
 - Dependabot's commits and the auto-merge commits are exceptions to the Japanese subject rule and the tsuzuri rule in “Commit messages.”
 - Write the commits that a person adds to a Dependabot branch under the same rules as any other commit.

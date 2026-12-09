@@ -192,6 +192,7 @@ Claude の共著行には、`Claude Opus 5.5` のように先頭が `Claude` の
 
 - Dependabot は毎週月曜の 9 時（JST）に、`.github/dependabot.yml` にある依存の種類（Cargo と GitHub Actions）ごとに minor と patch の更新を 1 つの PR にまとめて開き、公開から 7 日たった版だけを提案します。
 - `CI success` が通ると、`dependabot-auto-merge.yml` が有効にした自動マージで、PR がマージコミットとして `main` に入ります。
+- リポジトリが非公開の間は、GitHub の制限でブランチ保護と自動マージを使えないため、`dependabot-auto-merge.yml` は動きません。その間は、人が `CI success` を確かめて PR をマージします。
 - マージコミットの件名は PR のタイトル（Dependabot が作る英語の `build(deps): …`）、本文は空です。
 - Dependabot のコミットと自動マージのコミットは、「コミットのメッセージ」の日本語の件名と tsuzuri の決まりの例外です。
 - 人が Dependabot のブランチに足すコミットは、ほかのコミットと同じ決まりで書きます。

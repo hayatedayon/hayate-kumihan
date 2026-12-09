@@ -17,9 +17,13 @@ jobs:
     # github.actor ではなく、PR を開いた人で判定する (zizmor の bot-conditions)。
     # 人が Dependabot のブランチに push しても、PR を開いた人は変わらないので、人が足した
     # コミットの後も自動マージが続く。フォークの PR は除く。
+    # 非公開の間は動かさない。GitHub Free の非公開リポジトリでは、CI success を必須にする
+    # ブランチ保護も自動マージも使えず、自動マージを有効にする操作が毎回失敗するため。
+    # その間は、人が CI を確かめて PR をマージする。
     if: >-
       github.event.pull_request.user.login == 'dependabot[bot]'
       && github.event.pull_request.head.repo.full_name == github.repository
+      && !github.event.repository.private
     runs-on: ubuntu-latest
     timeout-minutes: 5
     # 書き込みの権限を持つので、チェックアウトしない。更新したパッケージのコードを、この権限の
