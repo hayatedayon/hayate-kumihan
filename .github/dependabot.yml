@@ -3,9 +3,14 @@ updates:
   # いつもの更新をまとめて、パッケージごとにプルリクエストを開かないようにする。
   # セキュリティの更新はクールダウンで遅らせない。
   #
-  # 頻度は毎週 (月曜 9 時 JST)。メジャー更新は、依存の種類ごとに 1 つの
-  # `<種類>-major-review` グループにまとめて開かせる。名前が `-review` で終わるグループは、
-  # 人が変更履歴と破壊的変更を読んでから上げるプルリクエストで、自動ではマージしない。
+  # 頻度は毎週 (月曜 9 時 JST)。minor と patch の更新は、CI success が通ったら
+  # .github/workflows/dependabot-auto-merge.yml が自動でマージする。落ちたものは自動では
+  # マージされず、人が直すか調べる (docs/RELEASING.md の「Dependabot の PR」)。
+  #
+  # メジャー更新は、依存の種類ごとに 1 つの `<種類>-major-review` グループにまとめて開かせる。
+  # 名前が `-review` で終わるグループは確認の要るプルリクエストで、dependabot-auto-merge.yml は
+  # 自動でマージしない。人が変更履歴と破壊的変更を読み、作業ブランチで 1 つずつ上げて、
+  # プルリクエストは閉じる (CONTRIBUTING.md の「依存の更新」)。
   - package-ecosystem: cargo
     directory: /
     schedule:
