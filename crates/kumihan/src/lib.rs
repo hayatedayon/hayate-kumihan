@@ -16,6 +16,7 @@
 //! ```
 
 pub mod cache;
+pub mod catalog;
 pub mod cfi;
 pub mod compat;
 pub mod css;
@@ -23,6 +24,7 @@ pub mod display;
 pub mod epub;
 mod layout;
 pub mod notes;
+pub mod reading;
 pub mod search;
 pub mod shared;
 
@@ -34,6 +36,18 @@ pub use cfi::{
 pub use cache::{
     book_fingerprint, settings_fingerprint, CacheError, CachedPage, PaginationCache,
     PAGINATION_CACHE_VERSION,
+};
+pub use catalog::{
+    book_images, book_links, book_stats, book_stats_at_speed, can_choose_fixed_view,
+    can_shift_fixed_spread, effective_page_progression, estimated_reading_minutes, external_links,
+    fixed_layout_scroll_placements, fixed_layout_single_page, fixed_layout_spread_page,
+    fixed_layout_spread_pages, fixed_layout_spreads, fixed_layout_spreads_with_options,
+    fixed_layout_width_placement, fixed_page_at_scroll_offset, image_only_chapters,
+    is_image_only_chapter, link_kind, overlay_position_at, overlay_time_for_offset,
+    overlay_total_duration_ms, should_show_spread, spread_direction_for_book, toc_entry_at,
+    toc_entry_index_at, toc_path_at, BookLink, BookStats, ChapterImage, ChapterStats,
+    FixedPagePlacement, FixedSpread, FixedSpreadOptions, FixedViewMode, LinkKind, OverlayPosition,
+    DEFAULT_CHARS_PER_MINUTE,
 };
 pub use compat::{reader_chapter_text, reader_text_of_xhtml, TextPositionMap};
 pub use css::{
@@ -53,6 +67,23 @@ pub use epub::{
     ParsedChapter, PublicationRendition, Rendition, SemanticEntry, TocEntry,
 };
 pub use notes::{footnote_for_href, footnotes, note_references, Footnote, NoteKind, NoteReference};
+pub use reading::{
+    add_display_preset, bookmark_heading, compute_book_position, contrast_ratio,
+    delete_display_preset, dictionary_context, estimate_pages_per_chapter, is_dark_background,
+    is_read_page, is_weak_heading_label, joins_spread, locate_book_page, matching_display_preset,
+    max_pane_width, normalize_display_preset_name, overwrite_display_preset, page_excerpt,
+    page_labels, pages_left_in_book, pages_left_in_chapter, query_from_selection, reading_progress,
+    reflow_pane_width, relative_luminance, rename_display_preset, speech_segments,
+    speech_segments_text, split_minutes, spread_for_page, spread_gutter, spread_layout,
+    tidy_excerpt, DictionaryContext, DisplayPreset, DisplayValues, PageLabel, PageLabelSource,
+    PageWidthMode, ReadingAnchor, ReadingPace, ReadingProgress, SpeechSegment, Spread,
+    SpreadDirection, SpreadOptions, SpreadPlacement, Theme, ThemePreset, Typography,
+    TypographyPreset, DEFAULT_PACE_CHARS_PER_MINUTE, DEFAULT_PACE_CHARS_PER_PAGE,
+    MAX_DISPLAY_PRESETS, MAX_DISPLAY_PRESET_NAME_CHARS, MAX_EXCERPT_CHARS, MAX_LINE_CHARS,
+    MAX_SELECTION_QUERY_CHARS, MIN_BOOK_PANE_WIDTH, MIN_COMPONENT_CONTRAST,
+    MIN_HORIZONTAL_GUTTER_CHARS, MIN_READABLE_CONTRAST, MORE_COMPONENT_CONTRAST,
+    MORE_READABLE_CONTRAST, PACE_PAGES_TO_LEARN,
+};
 
 pub use cosmic_text;
 pub use search::{search_book, search_book_each, SearchError, SearchHit, SearchOptions};
@@ -810,6 +841,164 @@ impl Engine {
         pages
     }
 
+    /// Fixed-layout spread as a display list, typesetting
+    /// text-only pages (no page image) instead of leaving
+    /// them empty. Image pages behave exactly like
+    /// [`fixed_layout_spread_page`]; a text page is typeset
+    /// at its declared page size with `settings` (margin
+    /// scaled to that size) and the resulting first page is
+    /// scaled into its placement, links included. Content
+    /// beyond one declared page is not shown, matching the
+    /// fixed-layout contract.
+    pub fn fixed_layout_spread_page_typeset(
+        &mut self,
+        book: &Book,
+        spread: &FixedSpread,
+        viewport_width: f32,
+        viewport_height: f32,
+        settings: &LayoutSettings,
+    ) -> Page {
+        let fallback = blank_page(settings);
+        self.catch_panic(
+            stringify!(fixed_layout_spread_page_typeset),
+            fallback,
+            |engine| {
+                engine.fixed_layout_spread_page_typeset_unguarded(
+                    book,
+                    spread,
+                    viewport_width,
+                    viewport_height,
+                    settings,
+                )
+            },
+        )
+    }
+
+    fn fixed_layout_spread_page_typeset_unguarded(
+        &mut self,
+        book: &Book,
+        spread: &FixedSpread,
+        viewport_width: f32,
+        viewport_height: f32,
+        settings: &LayoutSettings,
+    ) -> Page {
+        let mut page = fixed_layout_spread_page(book, spread, viewport_width, viewport_height);
+        for placement in &spread.placements {
+            let Some(fixed) = book.fixed_layout_pages.get(placement.page_index) else {
+                continue;
+            };
+            if fixed.image.is_some() {
+                continue;
+            }
+            let Some(chapter_index) = fixed.chapter_index else {
+                continue;
+            };
+            if !placement.width.is_finite()
+                || !placement.height.is_finite()
+                || placement.width <= 0.0
+                || placement.height <= 0.0
+            {
+                continue;
+            }
+            let declared_w = fixed.width.filter(|&w| w > 0).unwrap_or(1000) as f32;
+            let declared_h = fixed.height.filter(|&h| h > 0).unwrap_or(1400) as f32;
+            let mut page_settings = settings.clone();
+            page_settings.page_width = declared_w;
+            page_settings.page_height = declared_h;
+            let margin_scale = if settings.page_width > 0.0 {
+                declared_w / settings.page_width
+            } else {
+                1.0
+            };
+            page_settings.margin *= margin_scale;
+            page_settings.margin_top = page_settings.margin_top.map(|v| v * margin_scale);
+            page_settings.margin_right = page_settings.margin_right.map(|v| v * margin_scale);
+            page_settings.margin_bottom = page_settings.margin_bottom.map(|v| v * margin_scale);
+            page_settings.margin_left = page_settings.margin_left.map(|v| v * margin_scale);
+            page_settings.gutter = 0.0;
+            page_settings.max_line_length = None;
+            page_settings.font_size *= margin_scale;
+            if let Some(pitch) = page_settings.line_pitch {
+                page_settings.line_pitch = Some(pitch * margin_scale);
+            }
+            let pages = self.layout_chapter(book, chapter_index, &page_settings);
+            let Some(mut first) = pages.into_iter().next() else {
+                continue;
+            };
+            let scale = (placement.width / declared_w).min(placement.height / declared_h);
+            first.scale_translate(scale, placement.x, placement.y);
+            page.items.extend(first.items);
+            page.links.extend(first.links);
+            if page.background.is_none() {
+                page.background = first.background;
+            }
+        }
+        page
+    }
+
+    /// Single fixed-layout page, typesetting text-only pages;
+    /// see [`Engine::fixed_layout_spread_page_typeset`].
+    pub fn fixed_layout_single_page_typeset(
+        &mut self,
+        book: &Book,
+        page_index: usize,
+        viewport_width: f32,
+        viewport_height: f32,
+        settings: &LayoutSettings,
+    ) -> Option<Page> {
+        let fallback = None;
+        self.catch_panic(
+            stringify!(fixed_layout_single_page_typeset),
+            fallback,
+            |engine| {
+                engine.fixed_layout_single_page_typeset_unguarded(
+                    book,
+                    page_index,
+                    viewport_width,
+                    viewport_height,
+                    settings,
+                )
+            },
+        )
+    }
+
+    fn fixed_layout_single_page_typeset_unguarded(
+        &mut self,
+        book: &Book,
+        page_index: usize,
+        viewport_width: f32,
+        viewport_height: f32,
+        settings: &LayoutSettings,
+    ) -> Option<Page> {
+        let fixed = book.fixed_layout_pages.get(page_index)?;
+        if !(viewport_width.is_finite() && viewport_width > 0.0)
+            || !(viewport_height.is_finite() && viewport_height > 0.0)
+        {
+            return None;
+        }
+        let pw = fixed.width.filter(|&w| w > 0).unwrap_or(1000) as f32;
+        let ph = fixed.height.filter(|&h| h > 0).unwrap_or(1400) as f32;
+        let scale = (viewport_width / pw).min(viewport_height / ph);
+        let (w, h) = (pw * scale, ph * scale);
+        let spread = FixedSpread {
+            placements: vec![FixedPagePlacement {
+                page_index,
+                x: (viewport_width - w) / 2.0,
+                y: (viewport_height - h) / 2.0,
+                width: w,
+                height: h,
+                scale,
+            }],
+        };
+        Some(self.fixed_layout_spread_page_typeset(
+            book,
+            &spread,
+            viewport_width,
+            viewport_height,
+            settings,
+        ))
+    }
+
     /// Lay out one chapter as a single continuous display list
     /// for scroll display, without page splitting. Horizontal
     /// writing grows downward (scroll vertically); vertical
@@ -879,6 +1068,22 @@ impl Engine {
         }
         let pages = self.layout_chapter(book, chapter_index, &strip);
         merge_scroll_pages(pages, chapter_index, settings, vertical, false)
+    }
+
+    /// Lay out the whole book with new settings and report the
+    /// page that now contains `anchor`, so a font-size / margin
+    /// change keeps the reader at the same place. Capture the
+    /// anchor from the old layout with
+    /// [`ReadingAnchor::at_page`] before changing settings.
+    pub fn layout_preserving_position(
+        &mut self,
+        book: &Book,
+        settings: &LayoutSettings,
+        anchor: ReadingAnchor,
+    ) -> (Vec<Page>, Option<usize>) {
+        let pages = self.layout(book, settings);
+        let page = anchor.page_in(&pages);
+        (pages, page)
     }
 
     pub fn font_system_mut(&mut self) -> &mut cosmic_text::FontSystem {
@@ -1376,6 +1581,42 @@ mod tests {
         // Query whitespace matches a whitespace run in the text.
         assert_eq!(engine.search(&book, "行 へ").len(), 1);
         assert_eq!(engine.search(&book, "  ").len(), 0);
+    }
+
+    #[test]
+    fn fixed_layout_text_page_is_typeset() {
+        let mut engine = Engine::new();
+        let mut book = book_with("<html><body><p>固定の本文です。</p></body></html>");
+        book.fixed_layout = true;
+        book.fixed_layout_pages = vec![crate::epub::FixedLayoutPage {
+            spine_index: 0,
+            chapter_index: Some(0),
+            href: "OEBPS/chap1.xhtml".to_string(),
+            idref: None,
+            linear: true,
+            width: Some(600),
+            height: Some(800),
+            image: None,
+            page_spread: None,
+        }];
+        // Image-only path leaves it empty; typeset path fills it.
+        let empty = fixed_layout_single_page(&book, 0, 1200.0, 1600.0).unwrap();
+        assert!(empty.items.is_empty());
+        let page = engine
+            .fixed_layout_single_page_typeset(&book, 0, 1200.0, 1600.0, &LayoutSettings::default())
+            .unwrap();
+        let glyphs: Vec<_> = page
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Glyph(g) => Some(g),
+                _ => None,
+            })
+            .collect();
+        assert!(!glyphs.is_empty());
+        assert!(glyphs
+            .iter()
+            .all(|g| g.x >= 0.0 && g.x < 1200.0 && g.y >= 0.0 && g.y < 1600.0));
     }
 
     #[test]

@@ -1,7 +1,13 @@
 //! PNG-output CLI for checking hayate-kumihan layout.
 //! Usage: hayate-kumihan-cli <epub> <out.png> [page] [--horizontal|--vertical] [--threads N]
+//! With `--fixed`, [page] selects a fixed-layout spread
+//! (cover alone, then pairs) rendered from the display list
+//! `fixed_layout_spread_pages` builds, at twice the page width.
 
-use hayate_kumihan::{Engine, Highlight, LayoutSettings, SearchOptions, WritingMode};
+use hayate_kumihan::{
+    fixed_layout_spread_pages, Engine, Highlight, LayoutSettings, SearchOptions, ThemePreset,
+    TypographyPreset, WritingMode,
+};
 use hayate_kumihan_render_tiny_skia::Renderer;
 use std::path::PathBuf;
 
@@ -72,7 +78,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("highlights={}", settings.highlights.len());
         }
     }
-    let pages = engine.layout(&book, &settings);
+    if args.iter().any(|a| a == "--dark") {
+        ThemePreset::Dark.theme().apply(&mut settings);
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--theme") {
+        if let Some(name) = args.get(pos + 1) {
+            match ThemePreset::from_name(name) {
+                Some(preset) => preset.theme().apply(&mut settings),
+                None => eprintln!("unknown theme {name:?} (white/sepia/dark/black)"),
+            }
+        }
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--preset") {
+        if let Some(name) = args.get(pos + 1) {
+            match TypographyPreset::from_name(name) {
+                Some(preset) => preset.typography().apply(&mut settings),
+                None => eprintln!("unknown preset {name:?} (small/standard/large/extra-large)"),
+            }
+        }
+    }
+    let pages = if args.iter().any(|a| a == "--fixed") {
+        let spreads =
+            fixed_layout_spread_pages(&book, settings.page_width * 2.0, settings.page_height, true);
+        println!("fixed_spreads={}", spreads.len());
+        spreads
+    } else {
+        engine.layout(&book, &settings)
+    };
     println!("pages={}", pages.len());
     for (i, p) in pages.iter().enumerate() {
         println!(
