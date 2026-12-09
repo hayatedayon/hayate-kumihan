@@ -1583,6 +1583,7 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
             // explicitly instead of failing as a broken zip.
             return Err(Error::Unsupported("lit format"));
         }
+        Some("kfx" | "azw8" | "kfx-zip") => return crate::kfx::open_kfx(path),
         Some("cbt" | "tar") => return crate::formats::open_cbt(path),
         Some("fbz") => return crate::formats::open_fbz(path),
         Some("webpub") => return crate::formats::open_webpub(path),

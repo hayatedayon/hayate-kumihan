@@ -26,6 +26,7 @@ pub mod css;
 pub mod display;
 pub mod epub;
 pub mod formats;
+pub mod kfx;
 mod layout;
 pub mod lazy;
 pub mod mobi;
@@ -84,6 +85,7 @@ pub use formats::{
     open_warc, open_webpub, open_zip_book, parse_cbt_book, parse_fb2_book, parse_html_book,
     parse_markdown_book, parse_markup_book, parse_pdb_book, MarkupKind,
 };
+pub use kfx::{open_kfx, parse_kfx_book};
 pub use lazy::{load_book_resource, open_book_info, BookInfo, ChapterInfo};
 pub use mobi::{open_mobi, parse_mobi_book};
 pub use notes::{footnote_for_href, footnotes, note_references, Footnote, NoteKind, NoteReference};
@@ -3534,6 +3536,7 @@ mod fuzz_tests {
                 "pdf",
                 b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>\nendobj\n4 0 obj\n<< /Length 31 >>\nstream\nBT 72 720 Td (Hello) Tj ET\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n".to_vec(),
             ),
+            ("kfx", b"CONT\x00\x00\x00\x00garbage".to_vec()),
             ("cbz", b"PK\x03\x04garbage".to_vec()),
             ("pdb", b"garbage".to_vec()),
             ("lit", b"ITOLITLSgarbage".to_vec()),

@@ -1,0 +1,2686 @@
+//! KFX (Kindle Format 10) reading, DRM-free books only.
+//!
+//! KFX is Amazon's Ion-binary ebook format: a `CONT` container
+//! (little-endian header, entity index table, document symbol
+//! table) holding typed entities — book metadata, reading
+//! orders, sections, storylines, text content, styles,
+//! navigation and resources — each wrapped in an `ENTY`
+//! envelope around an Ion 1.0 binary value. This module is a
+//! clean-room reader for the reflowable subset: it parses Ion
+//! and the container itself and converts storylines into the
+//! same [`Book`] shape (chapters of XHTML) as every other
+//! format, so layout/search/CFI/annotations work unchanged.
+//!
+//! The available open-source KFX implementations (jhowell's
+//! Calibre KFX Input/Output `kfxlib`, boko, kfxgen, deckle)
+//! are all GPL-3.0, which cannot be combined with this MIT
+//! core, and libmobi/KindleUnpack do not read KFX. Symbol IDs
+//! below are therefore only the small set this reader needs,
+//! identified from the format structure; unknown entities and
+//! fields are ignored rather than guessed at.
+//!
+//! DRM-encrypted books (container `bcDRMScheme`, per-entity
+//! DRM flags, or voucher/ProtectedData markers) are rejected
+//! with a clear error; no decryption is attempted. DRM-free
+//! KFX exists in the wild: Kindle Previewer / Kindle Create
+//! output and Calibre KFX Output conversions of personal
+//! documents, plus Amazon deliveries of DRM-free titles.
+//!
+//! A KFX-ZIP may also be a fragmented delivery: several
+//! `CONT` containers, each holding a subset of the entities
+//! and its own document symbol table, so the same local
+//! symbol ID can mean different names in different fragments.
+//! Fragments are merged by remapping every local symbol
+//! through its name into one unified symbol table (see
+//! [`merge_containers`]); shared YJ symbol IDs keep their
+//! meaning, and a local ID with no name in its fragment's
+//! table gets a fresh unified ID per fragment, so unnamed
+//! symbols from different fragments are never conflated.
+
+use crate::epub::{
+    image_dimensions, Book, Chapter, Cover, Error, FixedLayoutImage, FixedLayoutPage, Metadata,
+    PageProgressionDirection, PublicationRendition, Rendition, Result, TocEntry,
+};
+use crate::formats::escape_html;
+use std::collections::HashMap;
+use std::path::Path;
+
+const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_ENTITIES: usize = 100_000;
+const MAX_ION_NODES: usize = 2_000_000;
+const MAX_ION_DEPTH: usize = 64;
+const MAX_TEXT_BYTES: usize = 256 * 1024 * 1024;
+const MAX_CHAPTERS: usize = 5_000;
+const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_TOTAL_IMAGE_BYTES: usize = 768 * 1024 * 1024;
+/// Cap on the shared (YJ) symbol table size a container may
+/// declare. The real table ends at 851; anything wildly
+/// larger is a corrupt/hostile symbol table, and unified IDs
+/// are allocated above this bound when merging fragments.
+const MAX_SHARED_SYMBOL_ID: u64 = 1_000_000;
+/// Cap on distinct symbols (named plus unnamed) in the
+/// unified table built when merging fragments, aligned with
+/// the per-value Ion node cap.
+const MAX_SYMBOLS: usize = 2_000_000;
+
+// Entity types (shared YJ symbol IDs).
+const T_CONTENT: u64 = 145;
+const T_STYLE: u64 = 157;
+const T_EXTERNAL_RESOURCE: u64 = 164;
+const T_METADATA: u64 = 258;
+const T_STORYLINE: u64 = 259;
+const T_SECTION: u64 = 260;
+const T_ANCHOR: u64 = 266;
+const T_BOOK_NAVIGATION: u64 = 389;
+const T_BC_RAW_MEDIA: u64 = 417;
+const T_BOOK_METADATA: u64 = 490;
+const T_DOCUMENT_DATA: u64 = 538;
+
+// Field IDs.
+const F_NAME: u64 = 4;
+const F_FONT_STYLE: u64 = 12;
+const F_FONT_WEIGHT: u64 = 13;
+const F_FONT_SIZE: u64 = 16;
+const F_TEXT_COLOR: u64 = 19;
+const F_MARGIN_TOP: u64 = 47;
+const F_MARGIN_BOTTOM: u64 = 49;
+const F_PAGE_TEMPLATES: u64 = 141;
+const F_STYLE_EVENTS: u64 = 142;
+const F_OFFSET: u64 = 143;
+const F_LENGTH: u64 = 144;
+const F_CONTENT: u64 = 145;
+const F_CONTENT_LIST: u64 = 146;
+const F_TABLE_COLUMN_SPAN: u64 = 148;
+const F_TABLE_ROW_SPAN: u64 = 149;
+const F_HEADER: u64 = 151;
+const F_ID: u64 = 155;
+const F_STYLE: u64 = 157;
+const F_TYPE: u64 = 159;
+const F_MIME: u64 = 162;
+const F_LOCATION: u64 = 165;
+const F_READING_ORDERS: u64 = 169;
+const F_SECTIONS: u64 = 170;
+const F_STYLE_NAME: u64 = 173;
+const F_SECTION_NAME: u64 = 174;
+const F_RESOURCE_NAME: u64 = 175;
+const F_STORY_NAME: u64 = 176;
+#[allow(dead_code)]
+const F_READING_ORDER_NAME: u64 = 178;
+const F_LINK_TO: u64 = 179;
+const F_ANCHOR_NAME: u64 = 180;
+const F_URI: u64 = 186;
+const F_DIRECTION: u64 = 192;
+const F_NAV_TYPE: u64 = 235;
+const F_REPRESENTATION: u64 = 241;
+const F_LABEL: u64 = 244;
+const F_TARGET_POSITION: u64 = 246;
+const F_ENTRIES: u64 = 247;
+const F_METADATA: u64 = 258;
+const F_UNIT: u64 = 306;
+const F_VALUE: u64 = 307;
+const F_NAV_CONTAINERS: u64 = 392;
+const F_INDEX: u64 = 403;
+const F_BC_COMPR_TYPE: u64 = 410;
+const F_BC_DRM_SCHEME: u64 = 411;
+const F_BC_INDEX_TAB_OFFSET: u64 = 413;
+const F_BC_INDEX_TAB_LENGTH: u64 = 414;
+const F_BC_DOC_SYMBOL_OFFSET: u64 = 415;
+const F_BC_DOC_SYMBOL_LENGTH: u64 = 416;
+const F_CATEGORISED_METADATA: u64 = 491;
+const F_KEY: u64 = 492;
+#[allow(dead_code)]
+const F_CATEGORY: u64 = 495;
+const F_WRITING_MODE: u64 = 560;
+const F_ALT_TEXT: u64 = 584;
+const F_HEADING_LEVEL: u64 = 790;
+
+// Symbol values.
+const SYM_TEXT: u64 = 269;
+const SYM_CONTAINER: u64 = 270;
+const SYM_IMAGE: u64 = 271;
+const SYM_LIST: u64 = 276;
+const SYM_LIST_ITEM: u64 = 277;
+const SYM_TABLE: u64 = 278;
+const SYM_TABLE_ROW: u64 = 279;
+const SYM_SIDEBAR: u64 = 280;
+const SYM_FOOTNOTE: u64 = 281;
+const SYM_FIGURE: u64 = 282;
+const SYM_INLINE: u64 = 283;
+const SYM_TOC: u64 = 212;
+const SYM_RTL: u64 = 377;
+const SYM_BOLD: u64 = 361;
+const SYM_ITALIC: u64 = 362;
+const SYM_HORIZONTAL_TB: u64 = 557;
+const UNIT_EM: u64 = 308;
+const UNIT_REM: u64 = 505;
+
+/// One parsed Ion 1.0 binary value. Symbols stay as IDs; the
+/// document symbol table only names local symbols (section,
+/// storyline, style and resource names), which is all the
+/// conversion needs to resolve.
+#[derive(Debug, Clone, PartialEq)]
+enum Ion {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Symbol(u64),
+    Str(String),
+    Blob(Vec<u8>),
+    List(Vec<Ion>),
+    Struct(Vec<(u64, Ion)>),
+    Annotated(Vec<u64>, Box<Ion>),
+}
+
+impl Ion {
+    fn as_struct(&self) -> Option<&[(u64, Ion)]> {
+        match self {
+            Ion::Struct(fields) => Some(fields),
+            Ion::Annotated(_, inner) => inner.as_struct(),
+            _ => None,
+        }
+    }
+    fn as_list(&self) -> Option<&[Ion]> {
+        match self {
+            Ion::List(items) => Some(items),
+            Ion::Annotated(_, inner) => inner.as_list(),
+            _ => None,
+        }
+    }
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Ion::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Ion::Bool(v) => Some(*v),
+            Ion::Annotated(_, inner) => inner.as_bool(),
+            _ => None,
+        }
+    }
+    fn as_symbol(&self) -> Option<u64> {
+        match self {
+            Ion::Symbol(id) => Some(*id),
+            _ => None,
+        }
+    }
+    fn as_int(&self) -> Option<i64> {
+        match self {
+            Ion::Int(v) => Some(*v),
+            Ion::Float(v) => Some(*v as i64),
+            _ => None,
+        }
+    }
+    fn as_f64(&self) -> Option<f64> {
+        match self {
+            Ion::Float(v) => Some(*v),
+            Ion::Int(v) => Some(*v as f64),
+            _ => None,
+        }
+    }
+    fn field(&self, id: u64) -> Option<&Ion> {
+        self.as_struct()?
+            .iter()
+            .find(|(fid, _)| *fid == id)
+            .map(|(_, v)| v)
+    }
+}
+
+struct IonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    nodes: usize,
+}
+
+impl<'a> IonParser<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            pos: 0,
+            nodes: 0,
+        }
+    }
+
+    fn var_uint(&mut self, end: usize) -> Result<u64> {
+        let mut value: u64 = 0;
+        loop {
+            let byte = *self
+                .bytes
+                .get(self.pos)
+                .filter(|_| self.pos < end)
+                .ok_or(Error::Missing("ion varuint"))?;
+            self.pos += 1;
+            value = value
+                .checked_shl(7)
+                .and_then(|v| v.checked_add((byte & 0x7f) as u64))
+                .ok_or(Error::LimitExceeded("ion varuint"))?;
+            if byte & 0x80 != 0 {
+                return Ok(value);
+            }
+        }
+    }
+
+    fn var_int(&mut self, end: usize) -> Result<i64> {
+        let first = *self
+            .bytes
+            .get(self.pos)
+            .filter(|_| self.pos < end)
+            .ok_or(Error::Missing("ion varint"))?;
+        self.pos += 1;
+        let negative = first & 0x40 != 0;
+        let mut magnitude = (first & 0x3f) as u64;
+        if first & 0x80 == 0 {
+            loop {
+                let byte = *self
+                    .bytes
+                    .get(self.pos)
+                    .filter(|_| self.pos < end)
+                    .ok_or(Error::Missing("ion varint"))?;
+                self.pos += 1;
+                magnitude = magnitude
+                    .checked_shl(7)
+                    .and_then(|v| v.checked_add((byte & 0x7f) as u64))
+                    .ok_or(Error::LimitExceeded("ion varint"))?;
+                if byte & 0x80 != 0 {
+                    break;
+                }
+            }
+        }
+        let value = i64::try_from(magnitude).unwrap_or(i64::MAX);
+        Ok(if negative { -value } else { value })
+    }
+
+    /// Parse one value bounded by `end`. A leading Ion binary
+    /// version marker is skipped.
+    fn value(&mut self, end: usize, depth: usize) -> Result<Ion> {
+        if depth > MAX_ION_DEPTH {
+            return Err(Error::LimitExceeded("ion depth"));
+        }
+        self.nodes += 1;
+        if self.nodes > MAX_ION_NODES {
+            return Err(Error::LimitExceeded("ion node count"));
+        }
+        if self.bytes.get(self.pos..self.pos + 4) == Some(b"\xe0\x01\x00\xea") {
+            self.pos += 4;
+        }
+        let descriptor = *self
+            .bytes
+            .get(self.pos)
+            .filter(|_| self.pos < end)
+            .ok_or(Error::Missing("ion value"))?;
+        self.pos += 1;
+        let typ = descriptor >> 4;
+        let mut len = (descriptor & 0x0f) as usize;
+        if len == 15 {
+            return Ok(Ion::Null);
+        }
+        if typ == 1 {
+            return Ok(Ion::Bool(len != 0));
+        }
+        if len == 14 {
+            len = usize::try_from(self.var_uint(end)?)
+                .map_err(|_| Error::LimitExceeded("ion length"))?;
+        }
+        let value_end = self
+            .pos
+            .checked_add(len)
+            .filter(|e| *e <= end && *e <= self.bytes.len())
+            .ok_or(Error::Missing("ion value range"))?;
+        let payload = &self.bytes[self.pos..value_end];
+        let result = match typ {
+            2 | 3 => {
+                let magnitude = payload.iter().fold(0u64, |acc, b| (acc << 8) | *b as u64);
+                let value = i64::try_from(magnitude).unwrap_or(i64::MAX);
+                Ion::Int(if typ == 3 { -value } else { value })
+            }
+            4 => Ion::Float(match len {
+                0 => 0.0,
+                4 => f32::from_be_bytes(payload.try_into().unwrap_or([0; 4])) as f64,
+                8 => f64::from_be_bytes(payload.try_into().unwrap_or([0; 8])),
+                _ => return Err(Error::Missing("ion float length")),
+            }),
+            5 => {
+                // Decimal: VarInt exponent, then a signed
+                // coefficient as an Int field (sign bit plus
+                // big-endian magnitude) filling the rest.
+                let mut sub = IonParser {
+                    bytes: self.bytes,
+                    pos: self.pos,
+                    nodes: 0,
+                };
+                let exponent = sub.var_int(value_end)?;
+                let coeff_bytes = &self.bytes[sub.pos..value_end];
+                let (negative, magnitude) = match coeff_bytes.split_first() {
+                    Some((first, rest)) => {
+                        let mut mag = (first & 0x7f) as u64;
+                        for b in rest {
+                            mag = (mag << 8) | *b as u64;
+                        }
+                        (first & 0x80 != 0, mag)
+                    }
+                    None => (false, 0),
+                };
+                let coeff = magnitude as f64 * if negative { -1.0 } else { 1.0 };
+                Ion::Float(coeff * 10f64.powi(exponent.clamp(-30, 30) as i32))
+            }
+            6 => Ion::Null, // timestamp: not needed for reading
+            7 => Ion::Symbol(payload.iter().fold(0u64, |acc, b| (acc << 8) | *b as u64)),
+            8 => Ion::Str(String::from_utf8_lossy(payload).into_owned()),
+            9 | 10 => Ion::Blob(payload.to_vec()),
+            11 | 12 => {
+                let mut items = Vec::new();
+                while self.pos < value_end {
+                    items.push(self.value(value_end, depth + 1)?);
+                }
+                Ion::List(items)
+            }
+            13 => {
+                let mut fields = Vec::new();
+                while self.pos < value_end {
+                    let fid = self.var_uint(value_end)?;
+                    let value = self.value(value_end, depth + 1)?;
+                    fields.push((fid, value));
+                }
+                Ion::Struct(fields)
+            }
+            14 => {
+                let annot_len = usize::try_from(self.var_uint(value_end)?)
+                    .map_err(|_| Error::LimitExceeded("ion annotation length"))?;
+                let annot_end = self
+                    .pos
+                    .checked_add(annot_len)
+                    .filter(|e| *e <= value_end)
+                    .ok_or(Error::Missing("ion annotation range"))?;
+                let mut annotations = Vec::new();
+                while self.pos < annot_end {
+                    annotations.push(self.var_uint(annot_end)?);
+                }
+                let inner = self.value(value_end, depth + 1)?;
+                Ion::Annotated(annotations, Box::new(inner))
+            }
+            _ => return Err(Error::Unsupported("ion type")),
+        };
+        self.pos = value_end;
+        Ok(result)
+    }
+}
+
+fn parse_ion(bytes: &[u8]) -> Result<Ion> {
+    let mut parser = IonParser::new(bytes);
+    parser.value(bytes.len(), 0)
+}
+
+struct Entity {
+    #[allow(dead_code)]
+    id: u64,
+    typ: u64,
+    /// Ion payload after the ENTY envelope (raw bytes for
+    /// bcRawMedia).
+    data: Vec<u8>,
+}
+
+/// One parsed `CONT` container: its entities, its document
+/// symbol names (local symbol ID -> name), and the largest
+/// shared (YJ) symbol ID its symbol table declares. IDs at
+/// or below `shared_max` mean the same in every container;
+/// IDs above it are local to this container and only have
+/// meaning through `symbols`.
+struct Container {
+    entities: Vec<Entity>,
+    symbols: HashMap<u64, String>,
+    shared_max: u64,
+}
+
+/// Parse a CONT container into entities plus the document
+/// symbol names (local symbol ID -> name).
+fn parse_container(bytes: &[u8]) -> Result<Container> {
+    if bytes.len() < 18 || &bytes[0..4] != b"CONT" {
+        return Err(Error::Missing("KFX CONT container"));
+    }
+    let le_u16 = |at: usize| u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap_or([0; 2]));
+    let le_u32 =
+        |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap_or([0; 4])) as usize;
+    let _version = le_u16(4);
+    let header_len = le_u32(6);
+    let info_offset = le_u32(10);
+    let info_length = le_u32(14);
+    if header_len > bytes.len() || info_offset + info_length > bytes.len() {
+        return Err(Error::Missing("kfx container header range"));
+    }
+    let info = parse_ion(&bytes[info_offset..info_offset + info_length])?;
+    let info_int = |id: u64| info.field(id).and_then(Ion::as_int).unwrap_or(0);
+    if info_int(F_BC_DRM_SCHEME) != 0 {
+        return Err(Error::Unsupported("DRM-protected KFX"));
+    }
+    if info_int(F_BC_COMPR_TYPE) != 0 {
+        return Err(Error::Unsupported("compressed KFX container"));
+    }
+    let index_offset = info_int(F_BC_INDEX_TAB_OFFSET) as usize;
+    let index_length = info_int(F_BC_INDEX_TAB_LENGTH) as usize;
+    let symbol_offset = info_int(F_BC_DOC_SYMBOL_OFFSET) as usize;
+    let symbol_length = info_int(F_BC_DOC_SYMBOL_LENGTH) as usize;
+    if index_offset + index_length > bytes.len() || !index_length.is_multiple_of(24) {
+        return Err(Error::Missing("kfx entity index range"));
+    }
+    let count = index_length / 24;
+    if count == 0 || count > MAX_ENTITIES {
+        return Err(Error::LimitExceeded("kfx entity count"));
+    }
+
+    // Document symbol table: an annotated struct whose field 7
+    // lists local symbol names after the shared YJ table
+    // (field 6 declares the shared table's max ID).
+    let mut symbols: HashMap<u64, String> = HashMap::new();
+    let mut shared_max: u64 = 851;
+    if symbol_length > 0 && symbol_offset + symbol_length <= bytes.len() {
+        if let Ok(table) = parse_ion(&bytes[symbol_offset..symbol_offset + symbol_length]) {
+            // A missing or implausible shared-table size falls
+            // back to the known YJ table end, like an
+            // unparseable table yields no local names at all.
+            shared_max = table
+                .field(6)
+                .and_then(Ion::as_list)
+                .and_then(|imports| imports.first())
+                .and_then(|import| import.field(8))
+                .and_then(Ion::as_int)
+                .and_then(|max| u64::try_from(max).ok())
+                .filter(|max| *max <= MAX_SHARED_SYMBOL_ID)
+                .unwrap_or(851);
+            if let Some(names) = table.field(7).and_then(Ion::as_list) {
+                for (i, name) in names.iter().enumerate() {
+                    if let Some(name) = name.as_str() {
+                        symbols.insert(shared_max + 1 + i as u64, name.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut entities = Vec::with_capacity(count);
+    for i in 0..count {
+        let entry = &bytes[index_offset + i * 24..index_offset + (i + 1) * 24];
+        let id = u32::from_le_bytes(entry[0..4].try_into().unwrap_or([0; 4])) as u64;
+        let typ = u32::from_le_bytes(entry[4..8].try_into().unwrap_or([0; 4])) as u64;
+        let offset = u64::from_le_bytes(entry[8..16].try_into().unwrap_or([0; 8])) as usize;
+        let length = u64::from_le_bytes(entry[16..24].try_into().unwrap_or([0; 8])) as usize;
+        let start = header_len
+            .checked_add(offset)
+            .filter(|s| *s <= bytes.len())
+            .ok_or(Error::Missing("kfx entity range"))?;
+        let end = start
+            .checked_add(length)
+            .filter(|e| *e <= bytes.len())
+            .ok_or(Error::Missing("kfx entity range"))?;
+        let raw = &bytes[start..end];
+        // ENTY envelope: magic, version u16, header length u32,
+        // then an Ion struct {compression, drm} before payload.
+        if raw.len() < 10 || &raw[0..4] != b"ENTY" {
+            return Err(Error::Missing("kfx ENTY envelope"));
+        }
+        let enty_header = u32::from_le_bytes(raw[6..10].try_into().unwrap_or([0; 4])) as usize;
+        if enty_header < 10 || enty_header > raw.len() {
+            return Err(Error::Missing("kfx ENTY header range"));
+        }
+        if let Ok(flags) = parse_ion(&raw[10..enty_header]) {
+            if flags
+                .field(F_BC_DRM_SCHEME)
+                .and_then(Ion::as_int)
+                .unwrap_or(0)
+                != 0
+            {
+                return Err(Error::Unsupported("DRM-protected KFX"));
+            }
+            if flags
+                .field(F_BC_COMPR_TYPE)
+                .and_then(Ion::as_int)
+                .unwrap_or(0)
+                != 0
+            {
+                return Err(Error::Unsupported("compressed KFX entity"));
+            }
+        }
+        entities.push(Entity {
+            id,
+            typ,
+            data: raw[enty_header..].to_vec(),
+        });
+    }
+    Ok(Container {
+        entities,
+        symbols,
+        shared_max,
+    })
+}
+
+/// Remaps one container's symbol IDs into the unified
+/// table built by [`merge_containers`]. Shared IDs (at or
+/// below the container's `shared_max`) pass through; named
+/// local IDs map through their name; unnamed local IDs get
+/// a fresh unified ID, remembered per container so repeated
+/// references stay equal within the fragment while the same
+/// unnamed ID in another fragment maps elsewhere.
+struct SymbolRemapper<'a> {
+    shared_max: u64,
+    named: HashMap<u64, u64>,
+    unnamed: HashMap<u64, u64>,
+    next_id: &'a mut u64,
+    /// Distinct unified symbols assigned so far (named plus
+    /// unnamed across all fragments), capped by
+    /// [`MAX_SYMBOLS`].
+    assigned: &'a mut usize,
+}
+
+impl SymbolRemapper<'_> {
+    fn remap(&mut self, id: u64) -> Result<u64> {
+        if id <= self.shared_max {
+            return Ok(id);
+        }
+        if let Some(unified) = self.named.get(&id).or_else(|| self.unnamed.get(&id)) {
+            return Ok(*unified);
+        }
+        if *self.assigned >= MAX_SYMBOLS {
+            return Err(Error::LimitExceeded("kfx symbol count"));
+        }
+        let unified = *self.next_id;
+        *self.next_id = unified
+            .checked_add(1)
+            .ok_or(Error::LimitExceeded("kfx symbol count"))?;
+        *self.assigned += 1;
+        self.unnamed.insert(id, unified);
+        Ok(unified)
+    }
+}
+
+/// Rewrite every symbol reference in an Ion value: symbol
+/// values, struct field names, and annotations, at any
+/// nesting depth. The match is exhaustive so a future
+/// [`Ion`] variant cannot silently skip remapping.
+fn remap_ion(value: &mut Ion, remapper: &mut SymbolRemapper<'_>) -> Result<()> {
+    match value {
+        Ion::Null | Ion::Bool(_) | Ion::Int(_) | Ion::Float(_) | Ion::Str(_) | Ion::Blob(_) => {}
+        Ion::Symbol(id) => *id = remapper.remap(*id)?,
+        Ion::List(items) => {
+            for item in items {
+                remap_ion(item, remapper)?;
+            }
+        }
+        Ion::Struct(fields) => {
+            for (field_id, field_value) in fields {
+                *field_id = remapper.remap(*field_id)?;
+                remap_ion(field_value, remapper)?;
+            }
+        }
+        Ion::Annotated(annotations, inner) => {
+            for annotation in annotations.iter_mut() {
+                *annotation = remapper.remap(*annotation)?;
+            }
+            remap_ion(inner, remapper)?;
+        }
+    }
+    Ok(())
+}
+
+fn var_uint_len(value: u64) -> usize {
+    let bits = 64 - value.leading_zeros() as usize;
+    bits.div_ceil(7).max(1)
+}
+
+fn write_var_uint(out: &mut Vec<u8>, value: u64) {
+    let mut groups = [(value & 0x7f) as u8; 10];
+    let mut count = 1;
+    let mut rest = value >> 7;
+    while rest > 0 {
+        groups[count] = (rest & 0x7f) as u8;
+        count += 1;
+        rest >>= 7;
+    }
+    for i in (0..count).rev() {
+        let mut byte = groups[i];
+        if i == 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+    }
+}
+
+/// Byte count of the trimmed big-endian magnitude of
+/// `value` (0 encodes as an empty payload).
+fn magnitude_len(value: u64) -> usize {
+    let bits = 64 - value.leading_zeros() as usize;
+    bits.div_ceil(8)
+}
+
+fn write_magnitude(out: &mut Vec<u8>, value: u64) {
+    let bytes = value.to_be_bytes();
+    out.extend_from_slice(&bytes[8 - magnitude_len(value)..]);
+}
+
+/// Floats that round-trip through `f32` keep the short
+/// 4-byte form, so rewriting an entity does not grow it
+/// just for passing through the merger.
+fn float_payload_len(value: f64) -> usize {
+    if (value as f32) as f64 == value {
+        4
+    } else {
+        8
+    }
+}
+
+fn ion_header_len(payload_len: usize) -> usize {
+    if payload_len <= 13 {
+        1
+    } else {
+        1 + var_uint_len(payload_len as u64)
+    }
+}
+
+fn ion_encoded_len(value: &Ion) -> usize {
+    let payload_len = match value {
+        Ion::Null | Ion::Bool(_) => return 1,
+        Ion::Int(v) => magnitude_len(v.unsigned_abs()),
+        Ion::Float(v) => float_payload_len(*v),
+        Ion::Symbol(id) => magnitude_len(*id),
+        Ion::Str(s) => s.len(),
+        Ion::Blob(b) => b.len(),
+        Ion::List(items) => items.iter().map(ion_encoded_len).sum(),
+        Ion::Struct(fields) => fields
+            .iter()
+            .map(|(field_id, field_value)| var_uint_len(*field_id) + ion_encoded_len(field_value))
+            .sum(),
+        Ion::Annotated(annotations, inner) => {
+            let annotations_len: usize = annotations.iter().map(|a| var_uint_len(*a)).sum();
+            var_uint_len(annotations_len as u64) + annotations_len + ion_encoded_len(inner)
+        }
+    };
+    ion_header_len(payload_len) + payload_len
+}
+
+fn write_ion_header(out: &mut Vec<u8>, typ: u8, payload_len: usize) {
+    if payload_len <= 13 {
+        out.push((typ << 4) | payload_len as u8);
+    } else {
+        out.push((typ << 4) | 14);
+        write_var_uint(out, payload_len as u64);
+    }
+}
+
+/// Serialize a parsed Ion value back to Ion 1.0 binary, so
+/// a remapped entity can go through the same `build_book`
+/// path as an unmerged one. Values the parser already
+/// reduced (decimals to floats, timestamps to null, clobs
+/// to blobs) stay reduced; nothing `build_book` reads is
+/// lost by the round trip.
+fn write_ion(out: &mut Vec<u8>, value: &Ion) {
+    match value {
+        Ion::Null => out.push(0x0f),
+        Ion::Bool(v) => out.push(if *v { 0x11 } else { 0x10 }),
+        Ion::Int(v) => {
+            write_ion_header(
+                out,
+                if *v < 0 { 3 } else { 2 },
+                magnitude_len(v.unsigned_abs()),
+            );
+            write_magnitude(out, v.unsigned_abs());
+        }
+        Ion::Float(v) => {
+            if float_payload_len(*v) == 4 {
+                write_ion_header(out, 4, 4);
+                out.extend_from_slice(&(*v as f32).to_be_bytes());
+            } else {
+                write_ion_header(out, 4, 8);
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+        Ion::Symbol(id) => {
+            write_ion_header(out, 7, magnitude_len(*id));
+            write_magnitude(out, *id);
+        }
+        Ion::Str(s) => {
+            write_ion_header(out, 8, s.len());
+            out.extend_from_slice(s.as_bytes());
+        }
+        Ion::Blob(b) => {
+            write_ion_header(out, 10, b.len());
+            out.extend_from_slice(b);
+        }
+        Ion::List(items) => {
+            let payload_len: usize = items.iter().map(ion_encoded_len).sum();
+            write_ion_header(out, 11, payload_len);
+            for item in items {
+                write_ion(out, item);
+            }
+        }
+        Ion::Struct(fields) => {
+            let payload_len: usize = fields
+                .iter()
+                .map(|(field_id, field_value)| {
+                    var_uint_len(*field_id) + ion_encoded_len(field_value)
+                })
+                .sum();
+            write_ion_header(out, 13, payload_len);
+            for (field_id, field_value) in fields {
+                write_var_uint(out, *field_id);
+                write_ion(out, field_value);
+            }
+        }
+        Ion::Annotated(annotations, inner) => {
+            let annotations_len: usize = annotations.iter().map(|a| var_uint_len(*a)).sum();
+            let payload_len =
+                var_uint_len(annotations_len as u64) + annotations_len + ion_encoded_len(inner);
+            write_ion_header(out, 14, payload_len);
+            write_var_uint(out, annotations_len as u64);
+            for annotation in annotations {
+                write_var_uint(out, *annotation);
+            }
+            write_ion(out, inner);
+        }
+    }
+}
+
+/// Merge the fragments of a fragmented KFX-ZIP into one
+/// entity list plus one symbol table for [`build_book`].
+///
+/// Each fragment's local symbols are unified by name: the
+/// same name in two fragments is the same symbol and gets
+/// one unified ID (allocated in fragment order, then
+/// ascending local ID, above every fragment's shared-table
+/// end and above the known YJ table end 851, so unified IDs
+/// never collide with shared IDs). A local ID with no name
+/// in its fragment's table cannot be matched across
+/// fragments, so it gets a fresh unified ID per
+/// (fragment, local ID) pair: references within the
+/// fragment stay equal, and unnamed symbols from different
+/// fragments are never conflated, at the cost of not
+/// resolving a cross-fragment reference that only an
+/// unnamed ID could express. Duplicate names inside one
+/// table merge into the one unified ID.
+///
+/// Entity IDs and types are remapped through the same
+/// table as the symbol references inside each entity's Ion
+/// payload (symbol values, struct field names, and
+/// annotations). Raw-media payloads are not Ion and pass
+/// through untouched; a payload that does not parse as Ion
+/// is kept as-is, so `build_book` skips it exactly as it
+/// would in a single container; trailing bytes after the
+/// first Ion value are dropped, as `build_book` ignores
+/// them. Entities keep fragment
+/// order (zip entry order, then index order), so a named
+/// definition repeated across fragments resolves the same
+/// way a repeated definition inside one container does.
+///
+/// A single container is the identity merge: its entities
+/// and symbol table pass through byte for byte. The caps
+/// that bound a single container bound the merge as a
+/// whole: at most [`MAX_ENTITIES`] entities and
+/// [`MAX_FILE_BYTES`] of entity payload across all
+/// fragments, and at most [`MAX_SYMBOLS`] distinct unified
+/// symbols.
+fn merge_containers(containers: Vec<Container>) -> Result<(Vec<Entity>, HashMap<u64, String>)> {
+    let mut containers = containers;
+    if containers.len() == 1 {
+        let container = containers.pop().ok_or(Error::Missing("kfx container"))?;
+        return Ok((container.entities, container.symbols));
+    }
+    let total_entities = containers
+        .iter()
+        .fold(0usize, |total, c| total.saturating_add(c.entities.len()));
+    if total_entities > MAX_ENTITIES {
+        return Err(Error::LimitExceeded("kfx entity count"));
+    }
+    // Unified IDs start above every declared shared table
+    // and above the known YJ table, so they cannot collide
+    // with a shared ID even if a fragment declares a
+    // smaller shared table than the real one.
+    let base = containers
+        .iter()
+        .map(|c| c.shared_max)
+        .max()
+        .unwrap_or(851)
+        .max(851);
+    let mut next_id = base
+        .checked_add(1)
+        .ok_or(Error::LimitExceeded("kfx symbol count"))?;
+    // Pre-assign every named symbol before any unnamed one,
+    // so assignment is deterministic and unnamed IDs never
+    // interleave with named ones.
+    let mut by_name: HashMap<String, u64> = HashMap::new();
+    let mut unified_symbols: HashMap<u64, String> = HashMap::new();
+    for container in &containers {
+        let mut local: Vec<(&u64, &String)> = container.symbols.iter().collect();
+        local.sort_by_key(|(id, _)| **id);
+        for (_, name) in local {
+            if !by_name.contains_key(name) {
+                if by_name.len() >= MAX_SYMBOLS {
+                    return Err(Error::LimitExceeded("kfx symbol count"));
+                }
+                by_name.insert(name.clone(), next_id);
+                unified_symbols.insert(next_id, name.clone());
+                next_id = next_id
+                    .checked_add(1)
+                    .ok_or(Error::LimitExceeded("kfx symbol count"))?;
+            }
+        }
+    }
+    let mut assigned = by_name.len();
+    let mut entities = Vec::with_capacity(total_entities);
+    let mut total_bytes = 0usize;
+    for container in containers {
+        let named: HashMap<u64, u64> = container
+            .symbols
+            .iter()
+            .map(|(id, name)| (*id, by_name[name]))
+            .collect();
+        let mut remapper = SymbolRemapper {
+            shared_max: container.shared_max,
+            named,
+            unnamed: HashMap::new(),
+            next_id: &mut next_id,
+            assigned: &mut assigned,
+        };
+        for entity in container.entities {
+            // Raw media is recognised by the shared type ID;
+            // a local ID that merely equals it numerically
+            // (declared shared table ending below it) is a
+            // local symbol like any other.
+            let raw_media = entity.typ == T_BC_RAW_MEDIA && entity.typ <= container.shared_max;
+            let id = remapper.remap(entity.id)?;
+            let typ = remapper.remap(entity.typ)?;
+            let data = if raw_media {
+                entity.data
+            } else {
+                match parse_ion(&entity.data) {
+                    Ok(mut value) => {
+                        remap_ion(&mut value, &mut remapper)?;
+                        let mut rewritten = Vec::with_capacity(entity.data.len());
+                        write_ion(&mut rewritten, &value);
+                        rewritten
+                    }
+                    Err(_) => entity.data,
+                }
+            };
+            total_bytes = total_bytes
+                .checked_add(data.len())
+                .filter(|total| *total as u64 <= MAX_FILE_BYTES)
+                .ok_or(Error::LimitExceeded("kfx merged entity size"))?;
+            entities.push(Entity { id, typ, data });
+        }
+    }
+    Ok((entities, unified_symbols))
+}
+
+/// A style entity reduced to the CSS this core can apply.
+#[derive(Default, Clone)]
+struct KfxStyle {
+    bold: bool,
+    italic: bool,
+    font_size_em: Option<f64>,
+    color: Option<u32>,
+    margin_top_em: Option<f64>,
+    margin_bottom_em: Option<f64>,
+}
+
+impl KfxStyle {
+    fn to_css(&self) -> String {
+        let mut css = String::new();
+        if self.bold {
+            css.push_str("font-weight:bold;");
+        }
+        if self.italic {
+            css.push_str("font-style:italic;");
+        }
+        if let Some(size) = self.font_size_em {
+            if size.is_finite() && size > 0.0 {
+                css.push_str(&format!("font-size:{size:.3}em;"));
+            }
+        }
+        if let Some(color) = self.color {
+            css.push_str(&format!("color:#{:06x};", color & 0x00ff_ffff));
+        }
+        if let Some(margin) = self.margin_top_em {
+            if margin.is_finite() {
+                css.push_str(&format!("margin-top:{margin:.3}em;"));
+            }
+        }
+        if let Some(margin) = self.margin_bottom_em {
+            if margin.is_finite() {
+                css.push_str(&format!("margin-bottom:{margin:.3}em;"));
+            }
+        }
+        css
+    }
+}
+
+fn length_em(value: &Ion) -> Option<f64> {
+    let amount = value.field(F_VALUE)?.as_f64()?;
+    match value.field(F_UNIT).and_then(Ion::as_symbol) {
+        Some(UNIT_EM) | Some(UNIT_REM) => Some(amount),
+        // lh and other units: approximate as em for margins.
+        Some(_) => Some(amount),
+        None => None,
+    }
+}
+
+/// Open a KFX file from disk.
+pub fn open_kfx(path: &Path) -> Result<Book> {
+    crate::epub::guard(|| open_kfx_unguarded(path))
+}
+
+fn open_kfx_unguarded(path: &Path) -> Result<Book> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(Error::LimitExceeded("kfx file size"));
+    }
+    let bytes = std::fs::read(path)?;
+    parse_kfx_book(&bytes)
+}
+
+/// Parse DRM-free KFX bytes (a CONT container, or a
+/// KFX-ZIP wrapping one or more CONT fragments) into a
+/// [`Book`].
+pub fn parse_kfx_book(bytes: &[u8]) -> Result<Book> {
+    crate::epub::guard(|| parse_kfx_book_unguarded(bytes))
+}
+
+fn parse_kfx_book_unguarded(bytes: &[u8]) -> Result<Book> {
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(Error::LimitExceeded("kfx file size"));
+    }
+    // Voucher-based DRM markers anywhere in the head of the
+    // file: reject before trying to interpret ciphertext.
+    let head = &bytes[..bytes.len().min(64 * 1024)];
+    if head.windows(13).any(|w| w == b"ProtectedData")
+        || head.windows(11).any(|w| w == b"drm-voucher")
+    {
+        return Err(Error::Unsupported("DRM-protected KFX"));
+    }
+    let container_bytes: Vec<Vec<u8>>;
+    let containers: Vec<Container> = if bytes.starts_with(b"PK\x03\x04") {
+        container_bytes = extract_kfx_zip(bytes)?;
+        container_bytes
+            .iter()
+            .map(|fragment| parse_container(fragment))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        vec![parse_container(bytes)?]
+    };
+    let (entities, symbols) = merge_containers(containers)?;
+    build_book(&entities, &symbols)
+}
+
+/// KFX-ZIP: a zip wrapping CONT containers (personal-
+/// document deliveries, or a fragmented delivery split
+/// over several containers). Every CONT entry is returned
+/// in zip entry order for [`merge_containers`]; no fragment
+/// is silently dropped. Voucher/ProtectedData markers in
+/// any entry reject the whole book. Total expanded size is
+/// capped and each entry is read through a bounded reader.
+fn extract_kfx_zip(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
+    use std::io::Read as _;
+    let cursor = std::io::Cursor::new(bytes.to_vec());
+    let mut zip = zip::ZipArchive::new(cursor)?;
+    if zip.len() > 10_000 {
+        return Err(Error::LimitExceeded("kfx-zip entry count"));
+    }
+    let mut containers: Vec<Vec<u8>> = Vec::new();
+    let mut total = 0usize;
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i)?;
+        let name = entry.name()?.to_ascii_lowercase();
+        if name.contains("drm-voucher") || name.ends_with(".voucher") {
+            return Err(Error::Unsupported("DRM-protected KFX"));
+        }
+        if entry.size() > MAX_FILE_BYTES {
+            return Err(Error::LimitExceeded("kfx-zip entry size"));
+        }
+        let mut data = Vec::new();
+        entry
+            .by_ref()
+            .take(MAX_FILE_BYTES + 1)
+            .read_to_end(&mut data)?;
+        if data.len() as u64 > MAX_FILE_BYTES {
+            return Err(Error::LimitExceeded("kfx-zip entry size"));
+        }
+        total = total.saturating_add(data.len());
+        if total as u64 > MAX_FILE_BYTES {
+            return Err(Error::LimitExceeded("kfx-zip expanded size"));
+        }
+        if data.windows(13).any(|w| w == b"ProtectedData")
+            || data.windows(11).any(|w| w == b"drm-voucher")
+        {
+            return Err(Error::Unsupported("DRM-protected KFX"));
+        }
+        if data.starts_with(b"CONT") {
+            containers.push(data);
+        }
+    }
+    if containers.is_empty() {
+        return Err(Error::Unsupported(
+            "KFX-ZIP without a CONT container (fragment delivery)",
+        ));
+    }
+    Ok(containers)
+}
+
+fn ion_contains_string(value: &Ion, needle: &str, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    match value {
+        Ion::Str(s) => s.contains(needle),
+        Ion::List(items) => items
+            .iter()
+            .any(|item| ion_contains_string(item, needle, depth + 1)),
+        Ion::Struct(fields) => fields
+            .iter()
+            .any(|(_, item)| ion_contains_string(item, needle, depth + 1)),
+        Ion::Annotated(_, inner) => ion_contains_string(inner, needle, depth + 1),
+        _ => false,
+    }
+}
+
+fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Book> {
+    let mut book = Book::default();
+    let mut metadata = Metadata::default();
+
+    // Content entities: name symbol -> text strings.
+    let mut contents: HashMap<u64, Vec<String>> = HashMap::new();
+    // Styles by name symbol.
+    let mut styles: HashMap<u64, KfxStyle> = HashMap::new();
+    // Storylines by story name symbol.
+    let mut storylines: HashMap<u64, Ion> = HashMap::new();
+    // Sections by section name symbol -> story name symbol.
+    let mut sections: HashMap<u64, u64> = HashMap::new();
+    // Anchors by anchor name symbol -> URI.
+    let mut anchors: HashMap<u64, String> = HashMap::new();
+    // External resources by resource name symbol -> location.
+    let mut resources: HashMap<u64, (String, Option<String>)> = HashMap::new();
+    // Raw media payloads in entity order.
+    let mut raw_media: Vec<&[u8]> = Vec::new();
+    let mut reading_order: Vec<u64> = Vec::new();
+    let mut navigation: Option<Ion> = None;
+    let mut total_text = 0usize;
+    let mut fixed_layout = false;
+
+    for entity in entities {
+        if entity.typ == T_BC_RAW_MEDIA {
+            raw_media.push(&entity.data);
+            continue;
+        }
+        let Ok(value) = parse_ion(&entity.data) else {
+            continue;
+        };
+        match entity.typ {
+            T_BOOK_METADATA => {
+                if let Some(categories) = value.field(F_CATEGORISED_METADATA).and_then(Ion::as_list)
+                {
+                    for category in categories {
+                        let Some(entries) = category.field(F_METADATA).and_then(Ion::as_list)
+                        else {
+                            continue;
+                        };
+                        for entry in entries {
+                            let (Some(key), Some(val)) = (
+                                entry.field(F_KEY).and_then(Ion::as_str),
+                                entry.field(F_VALUE),
+                            ) else {
+                                continue;
+                            };
+                            if key.contains("yj_fixed_layout")
+                                || key.contains("yj_pdf_support")
+                                || key.contains("yj_textbook")
+                            {
+                                let truthy = val.as_bool().unwrap_or(false)
+                                    || val.as_int().is_some_and(|n| n != 0)
+                                    || val.as_str().is_some_and(|v| {
+                                        v == "1" || v.eq_ignore_ascii_case("true")
+                                    });
+                                if truthy {
+                                    fixed_layout = true;
+                                }
+                            }
+                            let Some(text) = val.as_str() else { continue };
+                            match key {
+                                "title" => {
+                                    book.title = text.to_string();
+                                    metadata.titles.push(text.to_string());
+                                }
+                                "author" => metadata.creators.push(text.to_string()),
+                                "language" => {
+                                    metadata.language = Some(text.to_string());
+                                    metadata.languages.push(text.to_string());
+                                }
+                                "publisher" => metadata.publisher = Some(text.to_string()),
+                                "description" => metadata.description = Some(text.to_string()),
+                                "ASIN" | "content_id" => {
+                                    if metadata.identifier.is_none() {
+                                        metadata.identifier = Some(text.to_string());
+                                    }
+                                    metadata.identifiers.push(text.to_string());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            T_METADATA | T_DOCUMENT_DATA => {
+                if let Some(orders) = value.field(F_READING_ORDERS).and_then(Ion::as_list) {
+                    for order in orders {
+                        if let Some(list) = order.field(F_SECTIONS).and_then(Ion::as_list) {
+                            let names: Vec<u64> = list.iter().filter_map(Ion::as_symbol).collect();
+                            if reading_order.is_empty() && !names.is_empty() {
+                                reading_order = names;
+                            }
+                        }
+                    }
+                }
+                if entity.typ == T_DOCUMENT_DATA {
+                    if value.field(F_DIRECTION).and_then(Ion::as_symbol) == Some(SYM_RTL) {
+                        book.page_progression = PageProgressionDirection::Rtl;
+                    }
+                    if let Some(mode) = value.field(F_WRITING_MODE).and_then(Ion::as_symbol) {
+                        if mode != SYM_HORIZONTAL_TB {
+                            book.vertical = true;
+                            book.page_progression = PageProgressionDirection::Rtl;
+                        }
+                    }
+                }
+            }
+            T_BOOK_NAVIGATION => navigation = Some(value),
+            T_SECTION => {
+                if let Some(name) = value.field(F_SECTION_NAME).and_then(Ion::as_symbol) {
+                    let story = value
+                        .field(F_PAGE_TEMPLATES)
+                        .and_then(Ion::as_list)
+                        .and_then(|templates| templates.first())
+                        .and_then(|template| template.field(F_STORY_NAME))
+                        .and_then(Ion::as_symbol);
+                    if let Some(story) = story {
+                        sections.insert(name, story);
+                    }
+                }
+            }
+            T_STORYLINE => {
+                if let Some(name) = value.field(F_STORY_NAME).and_then(Ion::as_symbol) {
+                    storylines.insert(name, value);
+                }
+            }
+            T_CONTENT => {
+                if let Some(name) = value.field(F_NAME).and_then(Ion::as_symbol) {
+                    let mut texts = Vec::new();
+                    if let Some(list) = value.field(F_CONTENT_LIST).and_then(Ion::as_list) {
+                        for item in list {
+                            if let Some(text) = item.as_str() {
+                                total_text += text.len();
+                                if total_text > MAX_TEXT_BYTES {
+                                    return Err(Error::LimitExceeded("kfx text size"));
+                                }
+                                texts.push(text.to_string());
+                            }
+                        }
+                    }
+                    contents.insert(name, texts);
+                }
+            }
+            T_STYLE => {
+                if let Some(name) = value.field(F_STYLE_NAME).and_then(Ion::as_symbol) {
+                    let style = KfxStyle {
+                        bold: value.field(F_FONT_WEIGHT).and_then(Ion::as_symbol) == Some(SYM_BOLD),
+                        italic: value.field(F_FONT_STYLE).and_then(Ion::as_symbol)
+                            == Some(SYM_ITALIC),
+                        font_size_em: value.field(F_FONT_SIZE).and_then(length_em),
+                        color: value
+                            .field(F_TEXT_COLOR)
+                            .and_then(Ion::as_int)
+                            .map(|c| c as u32),
+                        margin_top_em: value.field(F_MARGIN_TOP).and_then(length_em),
+                        margin_bottom_em: value.field(F_MARGIN_BOTTOM).and_then(length_em),
+                    };
+                    styles.insert(name, style);
+                }
+            }
+            T_ANCHOR => {
+                if let (Some(name), Some(uri)) = (
+                    value.field(F_ANCHOR_NAME).and_then(Ion::as_symbol),
+                    value.field(F_URI).and_then(Ion::as_str),
+                ) {
+                    anchors.insert(name, uri.to_string());
+                }
+            }
+            T_EXTERNAL_RESOURCE => {
+                if let Some(name) = value.field(F_RESOURCE_NAME).and_then(Ion::as_symbol) {
+                    let location = value
+                        .field(F_LOCATION)
+                        .and_then(Ion::as_str)
+                        .unwrap_or("resource")
+                        .to_string();
+                    let mime = value
+                        .field(F_MIME)
+                        .and_then(Ion::as_str)
+                        .map(str::to_string);
+                    resources.insert(name, (location, mime));
+                }
+            }
+            _ => {
+                if ion_contains_string(&value, "yj_fixed_layout", 0)
+                    || ion_contains_string(&value, "yj_pdf_support", 0)
+                {
+                    fixed_layout = true;
+                }
+            }
+        }
+    }
+
+    // Pair external resources with raw media payloads in
+    // entity order (the container carries no explicit link).
+    let mut resource_paths: HashMap<u64, String> = HashMap::new();
+    let mut pdf_payload: Option<&[u8]> = None;
+    let mut total_image = 0usize;
+    let mut resource_names: Vec<u64> = resources.keys().copied().collect();
+    resource_names.sort_unstable();
+    for (i, name) in resource_names.iter().enumerate() {
+        let Some(payload) = raw_media.get(i) else {
+            break;
+        };
+        let (location, mime) = &resources[name];
+        if payload.starts_with(b"%PDF-") || mime.as_deref() == Some("application/pdf") {
+            // Print Replica: the embedded PDF is the book.
+            if pdf_payload.is_none_or(|current| payload.len() > current.len()) {
+                pdf_payload = Some(payload);
+            }
+            fixed_layout = true;
+            continue;
+        }
+        if payload.len() > MAX_IMAGE_BYTES {
+            continue;
+        }
+        total_image += payload.len();
+        if total_image > MAX_TOTAL_IMAGE_BYTES {
+            return Err(Error::LimitExceeded("kfx image size"));
+        }
+        let ext = match mime.as_deref() {
+            Some("image/png") => "png",
+            Some("image/jpeg") => "jpg",
+            Some("image/gif") => "gif",
+            Some("image/webp") => "webp",
+            _ => "bin",
+        };
+        let path = format!("kfx/{location}.{ext}");
+        book.images.insert(path.clone(), payload.to_vec());
+        resource_paths.insert(*name, path);
+    }
+    if let Some((_, path)) = resource_paths.iter().next() {
+        let media_type = if path.ends_with(".jpg") {
+            "image/jpeg"
+        } else if path.ends_with(".gif") {
+            "image/gif"
+        } else if path.ends_with(".webp") {
+            "image/webp"
+        } else {
+            "image/png"
+        };
+        book.cover = Some(Cover {
+            href: path.clone(),
+            media_type: media_type.to_string(),
+        });
+    }
+    // Print Replica with no usable storyline: hand the
+    // embedded PDF to the PDF reader, keeping KFX metadata.
+    if let Some(pdf) = pdf_payload {
+        if storylines.is_empty() {
+            let mut pdf_book = crate::pdf::parse_pdf_book(pdf, Path::new("print-replica.pdf"))?;
+            if !book.title.is_empty() {
+                pdf_book.title = book.title.clone();
+                metadata.titles = vec![book.title.clone()];
+            }
+            if !metadata.creators.is_empty() {
+                pdf_book.metadata.creators = metadata.creators.clone();
+            }
+            pdf_book.metadata.titles = metadata.titles.clone();
+            pdf_book.fixed_layout = true;
+            return Ok(pdf_book);
+        }
+    }
+
+    // CSS classes for named styles.
+    let mut css = String::new();
+    if book.vertical {
+        css.push_str("body{writing-mode:vertical-rl;}\n");
+    }
+    for (name, style) in &styles {
+        let declarations = style.to_css();
+        if !declarations.is_empty() {
+            css.push_str(&format!(".kfx-s{name}{{{declarations}}}\n"));
+        }
+    }
+    book.css = css;
+
+    // Chapters in reading order; fall back to storyline order.
+    let section_order: Vec<u64> = if reading_order.is_empty() {
+        let mut names: Vec<u64> = sections.keys().copied().collect();
+        names.sort_unstable();
+        names
+    } else {
+        reading_order
+    };
+    if section_order.len() > MAX_CHAPTERS {
+        return Err(Error::LimitExceeded("kfx chapter count"));
+    }
+    // Element ID -> chapter index, for navigation targets.
+    let mut element_chapter: HashMap<i64, usize> = HashMap::new();
+    for (chapter_index, section_name) in section_order.iter().enumerate() {
+        let Some(story_name) = sections.get(section_name) else {
+            continue;
+        };
+        let Some(storyline) = storylines.get(story_name) else {
+            continue;
+        };
+        let mut body = String::new();
+        if let Some(list) = storyline.field(F_CONTENT_LIST).and_then(Ion::as_list) {
+            for item in list {
+                render_item(
+                    item,
+                    &contents,
+                    &anchors,
+                    &resource_paths,
+                    &mut element_chapter,
+                    chapter_index,
+                    &mut body,
+                );
+            }
+        }
+        let name = symbols
+            .get(section_name)
+            .cloned()
+            .unwrap_or_else(|| format!("section{chapter_index}"));
+        book.chapters.push(Chapter {
+            href: format!("kfx/{name}.xhtml"),
+            xhtml: format!(
+                "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>{}</title></head><body>{body}</body></html>",
+                escape_html(&book.title)
+            ),
+            linear: true,
+            spine_index: chapter_index,
+            idref: None,
+            semantic_types: Vec::new(),
+        });
+    }
+    if book.chapters.is_empty() {
+        return Err(Error::Missing("kfx storyline content"));
+    }
+
+    // Table of contents from the navigation entity.
+    if let Some(nav) = &navigation {
+        if let Some(orders) = nav.as_list() {
+            for order in orders {
+                let Some(containers) = order.field(F_NAV_CONTAINERS).and_then(Ion::as_list) else {
+                    continue;
+                };
+                for container in containers {
+                    if container.field(F_NAV_TYPE).and_then(Ion::as_symbol) != Some(SYM_TOC) {
+                        continue;
+                    }
+                    if let Some(entries) = container.field(F_ENTRIES).and_then(Ion::as_list) {
+                        for entry in entries {
+                            let label = entry
+                                .field(F_REPRESENTATION)
+                                .and_then(|rep| rep.field(F_LABEL))
+                                .and_then(Ion::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let target_id = entry
+                                .field(F_TARGET_POSITION)
+                                .and_then(|pos| pos.field(F_ID))
+                                .and_then(Ion::as_int);
+                            let chapter_index = target_id
+                                .and_then(|id| element_chapter.get(&id).copied())
+                                .unwrap_or(0);
+                            if !label.is_empty() {
+                                book.toc.push(TocEntry {
+                                    label,
+                                    href: book
+                                        .chapters
+                                        .get(chapter_index)
+                                        .map(|c| c.href.clone())
+                                        .unwrap_or_default(),
+                                    fragment: None,
+                                    level: 0,
+                                    chapter_index: Some(chapter_index),
+                                    char_offset: Some(0),
+                                    epub_type: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if fixed_layout {
+        book.fixed_layout = true;
+        book.rendition = Rendition {
+            layout: Some("pre-paginated".to_string()),
+            spread: Some("auto".to_string()),
+            ..Rendition::default()
+        };
+        book.renditions = vec![PublicationRendition {
+            index: 0,
+            media_type: "application/vnd.amazon.ebook".to_string(),
+            layout: Some("pre-paginated".to_string()),
+            selected: true,
+            ..PublicationRendition::default()
+        }];
+        // Page images in chapter order become fixed-layout
+        // pages; text chapters stay for search/read-aloud.
+        let mut pages = Vec::new();
+        for (chapter_index, chapter) in book.chapters.iter().enumerate() {
+            let mut rest = chapter.xhtml.as_str();
+            while let Some(at) = rest.find("<img src=\"") {
+                let after = &rest[at + 10..];
+                let Some(end) = after.find('"') else { break };
+                let href = &after[..end];
+                if let Some(bytes) = book.images.get(href) {
+                    let (width, height) = match image_dimensions(bytes) {
+                        Some((w, h)) => (Some(w), Some(h)),
+                        None => (None, None),
+                    };
+                    let media_type = if href.ends_with(".jpg") {
+                        "image/jpeg"
+                    } else if href.ends_with(".gif") {
+                        "image/gif"
+                    } else if href.ends_with(".webp") {
+                        "image/webp"
+                    } else {
+                        "image/png"
+                    };
+                    pages.push(FixedLayoutPage {
+                        spine_index: pages.len(),
+                        chapter_index: Some(chapter_index),
+                        href: href.to_string(),
+                        idref: None,
+                        linear: true,
+                        width,
+                        height,
+                        image: Some(FixedLayoutImage {
+                            href: href.to_string(),
+                            media_type: media_type.to_string(),
+                            width,
+                            height,
+                        }),
+                        page_spread: None,
+                    });
+                    if pages.len() > MAX_CHAPTERS {
+                        return Err(Error::LimitExceeded("kfx fixed page count"));
+                    }
+                }
+                rest = &after[end..];
+            }
+        }
+        book.fixed_layout_pages = pages;
+    }
+    book.metadata = metadata;
+    if book.title.is_empty() {
+        book.title = "KFX".to_string();
+    }
+    Ok(book)
+}
+
+/// Render one storyline content item (paragraph, heading,
+/// image, list, table, footnote, or nested container) as
+/// XHTML. Unknown element types keep their text and children
+/// rather than dropping content.
+#[allow(clippy::too_many_arguments)]
+fn render_item(
+    item: &Ion,
+    contents: &HashMap<u64, Vec<String>>,
+    anchors: &HashMap<u64, String>,
+    resource_paths: &HashMap<u64, String>,
+    element_chapter: &mut HashMap<i64, usize>,
+    chapter_index: usize,
+    out: &mut String,
+) {
+    render_item_depth(
+        item,
+        contents,
+        anchors,
+        resource_paths,
+        element_chapter,
+        chapter_index,
+        0,
+        out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_children(
+    item: &Ion,
+    contents: &HashMap<u64, Vec<String>>,
+    anchors: &HashMap<u64, String>,
+    resource_paths: &HashMap<u64, String>,
+    element_chapter: &mut HashMap<i64, usize>,
+    chapter_index: usize,
+    depth: usize,
+    out: &mut String,
+) {
+    if let Some(children) = item.field(F_CONTENT_LIST).and_then(Ion::as_list) {
+        for child in children {
+            render_item_depth(
+                child,
+                contents,
+                anchors,
+                resource_paths,
+                element_chapter,
+                chapter_index,
+                depth + 1,
+                out,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_item_depth(
+    item: &Ion,
+    contents: &HashMap<u64, Vec<String>>,
+    anchors: &HashMap<u64, String>,
+    resource_paths: &HashMap<u64, String>,
+    element_chapter: &mut HashMap<i64, usize>,
+    chapter_index: usize,
+    depth: usize,
+    out: &mut String,
+) {
+    if depth > 64 {
+        return;
+    }
+    if let Some(id) = item.field(F_ID).and_then(Ion::as_int) {
+        element_chapter.insert(id, chapter_index);
+    }
+    let typ = item.field(F_TYPE).and_then(Ion::as_symbol);
+    let class = item
+        .field(F_STYLE)
+        .and_then(Ion::as_symbol)
+        .map(|style| format!(" class=\"kfx-s{style}\""))
+        .unwrap_or_default();
+    match typ {
+        Some(SYM_IMAGE) => {
+            let alt = item.field(F_ALT_TEXT).and_then(Ion::as_str).unwrap_or("");
+            if let Some(path) = item
+                .field(F_RESOURCE_NAME)
+                .and_then(Ion::as_symbol)
+                .and_then(|name| resource_paths.get(&name))
+            {
+                out.push_str(&format!(
+                    "<p{class}><img src=\"{}\" alt=\"{}\"/></p>",
+                    escape_html(path),
+                    escape_html(alt)
+                ));
+            }
+        }
+        Some(SYM_LIST) => {
+            out.push_str(&format!("<ul{class}>"));
+            render_children(
+                item,
+                contents,
+                anchors,
+                resource_paths,
+                element_chapter,
+                chapter_index,
+                depth,
+                out,
+            );
+            out.push_str("</ul>");
+        }
+        Some(SYM_LIST_ITEM) => {
+            out.push_str(&format!("<li{class}>"));
+            out.push_str(&item_text(item, contents, anchors));
+            render_children(
+                item,
+                contents,
+                anchors,
+                resource_paths,
+                element_chapter,
+                chapter_index,
+                depth,
+                out,
+            );
+            out.push_str("</li>");
+        }
+        Some(SYM_TABLE) => {
+            out.push_str(&format!("<table{class}>"));
+            if let Some(rows) = item.field(F_CONTENT_LIST).and_then(Ion::as_list) {
+                for row in rows.iter().take(4096) {
+                    render_table_row(
+                        row,
+                        contents,
+                        anchors,
+                        resource_paths,
+                        element_chapter,
+                        chapter_index,
+                        depth,
+                        out,
+                    );
+                }
+            }
+            out.push_str("</table>");
+        }
+        Some(SYM_TABLE_ROW) => {
+            render_table_row(
+                item,
+                contents,
+                anchors,
+                resource_paths,
+                element_chapter,
+                chapter_index,
+                depth,
+                out,
+            );
+        }
+        Some(SYM_FOOTNOTE) => {
+            out.push_str(&format!("<aside{class} epub:type=\"footnote\">"));
+            let text = item_text(item, contents, anchors);
+            if !text.is_empty() {
+                out.push_str(&format!("<p>{text}</p>"));
+            }
+            render_children(
+                item,
+                contents,
+                anchors,
+                resource_paths,
+                element_chapter,
+                chapter_index,
+                depth,
+                out,
+            );
+            out.push_str("</aside>");
+        }
+        Some(SYM_SIDEBAR) | Some(SYM_FIGURE) | Some(SYM_CONTAINER) => {
+            let tag = match typ {
+                Some(SYM_SIDEBAR) => "aside",
+                Some(SYM_FIGURE) => "figure",
+                _ => "div",
+            };
+            out.push_str(&format!("<{tag}{class}>"));
+            let text = item_text(item, contents, anchors);
+            if !text.is_empty() {
+                out.push_str(&format!("<p>{text}</p>"));
+            }
+            render_children(
+                item,
+                contents,
+                anchors,
+                resource_paths,
+                element_chapter,
+                chapter_index,
+                depth,
+                out,
+            );
+            out.push_str(&format!("</{tag}>"));
+        }
+        Some(SYM_INLINE) => {
+            out.push_str(&format!("<span{class}>"));
+            out.push_str(&item_text(item, contents, anchors));
+            render_children(
+                item,
+                contents,
+                anchors,
+                resource_paths,
+                element_chapter,
+                chapter_index,
+                depth,
+                out,
+            );
+            out.push_str("</span>");
+        }
+        Some(SYM_TEXT) | None => {
+            let heading = item
+                .field(F_HEADING_LEVEL)
+                .and_then(Ion::as_int)
+                .filter(|level| (1..=6).contains(level));
+            let text = item_text(item, contents, anchors);
+            if text.is_empty() {
+                render_children(
+                    item,
+                    contents,
+                    anchors,
+                    resource_paths,
+                    element_chapter,
+                    chapter_index,
+                    depth,
+                    out,
+                );
+                return;
+            }
+            match heading {
+                Some(level) => {
+                    out.push_str(&format!("<h{level}{class}>{text}</h{level}>"));
+                }
+                None => out.push_str(&format!("<p{class}>{text}</p>")),
+            }
+            render_children(
+                item,
+                contents,
+                anchors,
+                resource_paths,
+                element_chapter,
+                chapter_index,
+                depth,
+                out,
+            );
+        }
+        _ => {
+            let text = item_text(item, contents, anchors);
+            if !text.is_empty() {
+                out.push_str(&format!("<p{class}>{text}</p>"));
+            }
+            render_children(
+                item,
+                contents,
+                anchors,
+                resource_paths,
+                element_chapter,
+                chapter_index,
+                depth,
+                out,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_table_row(
+    row: &Ion,
+    contents: &HashMap<u64, Vec<String>>,
+    anchors: &HashMap<u64, String>,
+    resource_paths: &HashMap<u64, String>,
+    element_chapter: &mut HashMap<i64, usize>,
+    chapter_index: usize,
+    depth: usize,
+    out: &mut String,
+) {
+    if depth > 64 {
+        return;
+    }
+    if let Some(id) = row.field(F_ID).and_then(Ion::as_int) {
+        element_chapter.insert(id, chapter_index);
+    }
+    out.push_str("<tr>");
+    if let Some(cells) = row.field(F_CONTENT_LIST).and_then(Ion::as_list) {
+        for cell in cells.iter().take(1024) {
+            if let Some(id) = cell.field(F_ID).and_then(Ion::as_int) {
+                element_chapter.insert(id, chapter_index);
+            }
+            let header = cell.field(F_HEADER).is_some_and(|v| {
+                v.as_bool().unwrap_or(false) || v.as_int().is_some_and(|n| n != 0)
+            });
+            let tag = if header { "th" } else { "td" };
+            let class = cell
+                .field(F_STYLE)
+                .and_then(Ion::as_symbol)
+                .map(|style| format!(" class=\"kfx-s{style}\""))
+                .unwrap_or_default();
+            let mut attrs = String::new();
+            if let Some(span) = cell
+                .field(F_TABLE_COLUMN_SPAN)
+                .and_then(Ion::as_int)
+                .filter(|span| (2..=64).contains(span))
+            {
+                attrs.push_str(&format!(" colspan=\"{span}\""));
+            }
+            if let Some(span) = cell
+                .field(F_TABLE_ROW_SPAN)
+                .and_then(Ion::as_int)
+                .filter(|span| (2..=64).contains(span))
+            {
+                attrs.push_str(&format!(" rowspan=\"{span}\""));
+            }
+            out.push_str(&format!("<{tag}{class}{attrs}>"));
+            out.push_str(&item_text(cell, contents, anchors));
+            render_children(
+                cell,
+                contents,
+                anchors,
+                resource_paths,
+                element_chapter,
+                chapter_index,
+                depth + 1,
+                out,
+            );
+            out.push_str(&format!("</{tag}>"));
+        }
+    }
+    out.push_str("</tr>");
+}
+
+/// Text of one item with style events (inline styles and
+/// links) applied as spans/anchors. Offsets are in chars.
+fn item_text(
+    item: &Ion,
+    contents: &HashMap<u64, Vec<String>>,
+    anchors: &HashMap<u64, String>,
+) -> String {
+    let Some(content) = item.field(F_CONTENT) else {
+        return String::new();
+    };
+    let (Some(name), Some(index)) = (
+        content.field(F_NAME).and_then(Ion::as_symbol),
+        content.field(F_INDEX).and_then(Ion::as_int),
+    ) else {
+        return String::new();
+    };
+    let Some(text) = contents
+        .get(&name)
+        .and_then(|texts| texts.get(index as usize))
+    else {
+        return String::new();
+    };
+    let chars: Vec<char> = text.chars().collect();
+    let mut events: Vec<(usize, usize, Option<u64>, Option<String>)> = Vec::new();
+    if let Some(list) = item.field(F_STYLE_EVENTS).and_then(Ion::as_list) {
+        for event in list {
+            let offset = event.field(F_OFFSET).and_then(Ion::as_int).unwrap_or(0);
+            let length = event.field(F_LENGTH).and_then(Ion::as_int).unwrap_or(0);
+            if offset < 0 || length <= 0 {
+                continue;
+            }
+            let style = event.field(F_STYLE).and_then(Ion::as_symbol);
+            let uri = event
+                .field(F_LINK_TO)
+                .and_then(Ion::as_symbol)
+                .and_then(|anchor| anchors.get(&anchor).cloned());
+            events.push((offset as usize, length as usize, style, uri));
+        }
+    }
+    if events.is_empty() {
+        return escape_html(text);
+    }
+    events.sort_by_key(|(offset, _, _, _)| *offset);
+    let mut out = String::new();
+    let mut pos = 0usize;
+    for (offset, length, style, uri) in events {
+        if offset < pos || offset >= chars.len() {
+            continue;
+        }
+        let end = (offset + length).min(chars.len());
+        out.push_str(&escape_html(&chars[pos..offset].iter().collect::<String>()));
+        let inner = escape_html(&chars[offset..end].iter().collect::<String>());
+        match (style, uri) {
+            (_, Some(uri)) => {
+                out.push_str(&format!("<a href=\"{}\">{inner}</a>", escape_html(&uri)));
+            }
+            (Some(style), None) => {
+                out.push_str(&format!("<span class=\"kfx-s{style}\">{inner}</span>"));
+            }
+            (None, None) => out.push_str(&inner),
+        }
+        pos = end;
+    }
+    out.push_str(&escape_html(&chars[pos..].iter().collect::<String>()));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Minimal Ion writer for fixtures (self-generated).
+    fn var_uint(mut value: u64) -> Vec<u8> {
+        let mut groups = vec![(value & 0x7f) as u8];
+        value >>= 7;
+        while value > 0 {
+            groups.push((value & 0x7f) as u8);
+            value >>= 7;
+        }
+        groups.reverse();
+        let last = groups.len() - 1;
+        groups[last] |= 0x80;
+        groups
+    }
+    fn typed(typ: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        if payload.len() <= 13 {
+            out.push((typ << 4) | payload.len() as u8);
+        } else {
+            out.push((typ << 4) | 14);
+            out.extend(var_uint(payload.len() as u64));
+        }
+        out.extend(payload);
+        out
+    }
+    fn ion_str(s: &str) -> Vec<u8> {
+        typed(8, s.as_bytes())
+    }
+    fn ion_sym(id: u64) -> Vec<u8> {
+        let bytes = id.to_be_bytes();
+        let first = bytes.iter().position(|b| *b != 0).unwrap_or(7);
+        typed(7, &bytes[first..])
+    }
+    fn ion_bool(v: bool) -> Vec<u8> {
+        vec![if v { 0x11 } else { 0x10 }]
+    }
+    fn ion_int(v: i64) -> Vec<u8> {
+        if v == 0 {
+            return vec![0x20];
+        }
+        let bytes = v.unsigned_abs().to_be_bytes();
+        let first = bytes.iter().position(|b| *b != 0).unwrap_or(7);
+        typed(if v < 0 { 3 } else { 2 }, &bytes[first..])
+    }
+    fn ion_list(items: &[Vec<u8>]) -> Vec<u8> {
+        typed(11, &items.concat())
+    }
+    fn ion_struct(fields: &[(u64, Vec<u8>)]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for (fid, value) in fields {
+            payload.extend(var_uint(*fid));
+            payload.extend(value);
+        }
+        typed(13, &payload)
+    }
+    fn ion_annotated(annotations: &[u64], payload: Vec<u8>) -> Vec<u8> {
+        let annot: Vec<u8> = annotations.iter().flat_map(|a| var_uint(*a)).collect();
+        let mut inner = var_uint(annot.len() as u64);
+        inner.extend(annot);
+        inner.extend(payload);
+        typed(14, &inner)
+    }
+    fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, bytes) in entries {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+    fn entity(id: u64, typ: u64, payload: Vec<u8>) -> (u64, u64, Vec<u8>) {
+        let mut data = b"ENTY".to_vec();
+        data.extend(1u16.to_le_bytes());
+        data.extend(21u32.to_le_bytes());
+        data.extend(b"\xe0\x01\x00\xea");
+        data.extend(ion_struct(&[(410, ion_int(0)), (411, ion_int(0))]));
+        assert_eq!(data.len(), 21);
+        data.extend(b"\xe0\x01\x00\xea");
+        data.extend(payload);
+        (id, typ, data)
+    }
+
+    /// Assemble a CONT container whose local symbols are
+    /// `symbols` in order, starting at 852.
+    fn container(symbols: &[&str], entities: Vec<(u64, u64, Vec<u8>)>, drm: bool) -> Vec<u8> {
+        let doc_symbols = {
+            let mut payload = ion_struct(&[
+                (
+                    6,
+                    ion_list(&[ion_struct(&[
+                        (4, ion_str("YJ_symbols")),
+                        (5, ion_int(10)),
+                        (8, ion_int(851)),
+                    ])]),
+                ),
+                (
+                    7,
+                    ion_list(&symbols.iter().map(|name| ion_str(name)).collect::<Vec<_>>()),
+                ),
+            ]);
+            // Annotation wrapper $3 (symbol table).
+            let annot = var_uint(3);
+            let mut inner = var_uint(annot.len() as u64);
+            inner.extend(annot);
+            inner.append(&mut payload);
+            let mut out = b"\xe0\x01\x00\xea".to_vec();
+            out.extend(typed(14, &inner));
+            out
+        };
+        let index_len = entities.len() * 24;
+        let info_offset = 18 + index_len + doc_symbols.len();
+        let info = {
+            let mut out = b"\xe0\x01\x00\xea".to_vec();
+            out.extend(ion_struct(&[
+                (409, ion_str("CR!TEST")),
+                (F_BC_COMPR_TYPE, ion_int(0)),
+                (F_BC_DRM_SCHEME, ion_int(if drm { 1 } else { 0 })),
+                (412, ion_int(4096)),
+                (F_BC_INDEX_TAB_OFFSET, ion_int(18)),
+                (F_BC_INDEX_TAB_LENGTH, ion_int(index_len as i64)),
+                (F_BC_DOC_SYMBOL_OFFSET, ion_int((18 + index_len) as i64)),
+                (F_BC_DOC_SYMBOL_LENGTH, ion_int(doc_symbols.len() as i64)),
+            ]));
+            out
+        };
+        let header_len = info_offset + info.len();
+        let mut out = b"CONT".to_vec();
+        out.extend(2u16.to_le_bytes());
+        out.extend((header_len as u32).to_le_bytes());
+        out.extend((info_offset as u32).to_le_bytes());
+        out.extend((info.len() as u32).to_le_bytes());
+        let mut offset = 0usize;
+        for (id, typ, data) in &entities {
+            out.extend((*id as u32).to_le_bytes());
+            out.extend((*typ as u32).to_le_bytes());
+            out.extend((offset as u64).to_le_bytes());
+            out.extend((data.len() as u64).to_le_bytes());
+            offset += data.len();
+        }
+        out.extend(&doc_symbols);
+        out.extend(&info);
+        assert_eq!(out.len(), header_len);
+        for (_, _, data) in &entities {
+            out.extend(data);
+        }
+        out
+    }
+
+    fn fixture(drm: bool) -> Vec<u8> {
+        // Local symbols from 852: c0, story_c0, content_1, s1.
+        let entities = vec![
+            entity(
+                348,
+                T_BOOK_METADATA,
+                ion_struct(&[(
+                    F_CATEGORISED_METADATA,
+                    ion_list(&[ion_struct(&[
+                        (F_CATEGORY, ion_str("kindle_title_metadata")),
+                        (
+                            F_METADATA,
+                            ion_list(&[
+                                ion_struct(&[
+                                    (F_KEY, ion_str("title")),
+                                    (F_VALUE, ion_str("確認本")),
+                                ]),
+                                ion_struct(&[
+                                    (F_KEY, ion_str("author")),
+                                    (F_VALUE, ion_str("著者")),
+                                ]),
+                                ion_struct(&[
+                                    (F_KEY, ion_str("language")),
+                                    (F_VALUE, ion_str("ja")),
+                                ]),
+                            ]),
+                        ),
+                    ])]),
+                )]),
+            ),
+            entity(
+                348,
+                T_METADATA,
+                ion_struct(&[(
+                    F_READING_ORDERS,
+                    ion_list(&[ion_struct(&[
+                        (F_READING_ORDER_NAME, ion_sym(351)),
+                        (F_SECTIONS, ion_list(&[ion_sym(852)])),
+                    ])]),
+                )]),
+            ),
+            entity(
+                852,
+                T_SECTION,
+                ion_struct(&[
+                    (F_SECTION_NAME, ion_sym(852)),
+                    (
+                        F_PAGE_TEMPLATES,
+                        ion_list(&[ion_struct(&[
+                            (F_ID, ion_int(900)),
+                            (F_STORY_NAME, ion_sym(853)),
+                            (F_TYPE, ion_sym(SYM_TEXT)),
+                        ])]),
+                    ),
+                ]),
+            ),
+            entity(
+                853,
+                T_STORYLINE,
+                ion_struct(&[
+                    (F_STORY_NAME, ion_sym(853)),
+                    (
+                        F_CONTENT_LIST,
+                        ion_list(&[
+                            ion_struct(&[
+                                (F_ID, ion_int(901)),
+                                (F_STYLE, ion_sym(855)),
+                                (F_TYPE, ion_sym(SYM_TEXT)),
+                                (F_HEADING_LEVEL, ion_int(1)),
+                                (
+                                    F_CONTENT,
+                                    ion_struct(&[(F_NAME, ion_sym(854)), (F_INDEX, ion_int(0))]),
+                                ),
+                            ]),
+                            ion_struct(&[
+                                (F_ID, ion_int(902)),
+                                (F_TYPE, ion_sym(SYM_TEXT)),
+                                (
+                                    F_CONTENT,
+                                    ion_struct(&[(F_NAME, ion_sym(854)), (F_INDEX, ion_int(1))]),
+                                ),
+                                (
+                                    F_STYLE_EVENTS,
+                                    ion_list(&[ion_struct(&[
+                                        (F_OFFSET, ion_int(2)),
+                                        (F_LENGTH, ion_int(2)),
+                                        (F_STYLE, ion_sym(855)),
+                                    ])]),
+                                ),
+                            ]),
+                            ion_struct(&[
+                                (F_ID, ion_int(903)),
+                                (F_TYPE, ion_sym(SYM_TABLE)),
+                                (
+                                    F_CONTENT_LIST,
+                                    ion_list(&[
+                                        ion_struct(&[
+                                            (F_TYPE, ion_sym(SYM_TABLE_ROW)),
+                                            (
+                                                F_CONTENT_LIST,
+                                                ion_list(&[
+                                                    ion_struct(&[
+                                                        (F_TYPE, ion_sym(SYM_TEXT)),
+                                                        (F_HEADER, ion_bool(true)),
+                                                        (F_TABLE_COLUMN_SPAN, ion_int(2)),
+                                                        (
+                                                            F_CONTENT,
+                                                            ion_struct(&[
+                                                                (F_NAME, ion_sym(854)),
+                                                                (F_INDEX, ion_int(2)),
+                                                            ]),
+                                                        ),
+                                                    ]),
+                                                    ion_struct(&[
+                                                        (F_TYPE, ion_sym(SYM_TEXT)),
+                                                        (
+                                                            F_CONTENT,
+                                                            ion_struct(&[
+                                                                (F_NAME, ion_sym(854)),
+                                                                (F_INDEX, ion_int(3)),
+                                                            ]),
+                                                        ),
+                                                    ]),
+                                                ]),
+                                            ),
+                                        ]),
+                                        ion_struct(&[
+                                            (F_TYPE, ion_sym(SYM_TABLE_ROW)),
+                                            (
+                                                F_CONTENT_LIST,
+                                                ion_list(&[ion_struct(&[
+                                                    (F_TYPE, ion_sym(SYM_TEXT)),
+                                                    (F_TABLE_ROW_SPAN, ion_int(2)),
+                                                    (
+                                                        F_CONTENT,
+                                                        ion_struct(&[
+                                                            (F_NAME, ion_sym(854)),
+                                                            (F_INDEX, ion_int(4)),
+                                                        ]),
+                                                    ),
+                                                ])]),
+                                            ),
+                                        ]),
+                                    ]),
+                                ),
+                            ]),
+                            ion_struct(&[
+                                (F_ID, ion_int(904)),
+                                (F_TYPE, ion_sym(SYM_FOOTNOTE)),
+                                (
+                                    F_CONTENT,
+                                    ion_struct(&[(F_NAME, ion_sym(854)), (F_INDEX, ion_int(5))]),
+                                ),
+                            ]),
+                            ion_struct(&[
+                                (F_ID, ion_int(905)),
+                                (F_TYPE, ion_sym(SYM_INLINE)),
+                                (
+                                    F_CONTENT,
+                                    ion_struct(&[(F_NAME, ion_sym(854)), (F_INDEX, ion_int(6))]),
+                                ),
+                            ]),
+                        ]),
+                    ),
+                ]),
+            ),
+            entity(
+                854,
+                T_CONTENT,
+                ion_struct(&[
+                    (F_NAME, ion_sym(854)),
+                    (
+                        F_CONTENT_LIST,
+                        ion_list(&[
+                            ion_str("見出し"),
+                            ion_str("本文です。"),
+                            ion_str("見出しセル"),
+                            ion_str("セル"),
+                            ion_str("縦結合"),
+                            ion_str("脚注です。"),
+                            ion_str("行内"),
+                        ]),
+                    ),
+                ]),
+            ),
+            entity(
+                855,
+                T_STYLE,
+                ion_struct(&[
+                    (F_STYLE_NAME, ion_sym(855)),
+                    (F_FONT_WEIGHT, ion_sym(SYM_BOLD)),
+                ]),
+            ),
+        ];
+        container(&["c0", "story_c0", "content_1", "s1"], entities, drm)
+    }
+
+    #[test]
+    fn parses_drm_free_kfx() {
+        let book = parse_kfx_book(&fixture(false)).unwrap();
+        assert_eq!(book.title, "確認本");
+        assert_eq!(book.metadata.creators, vec!["著者"]);
+        assert_eq!(book.metadata.language.as_deref(), Some("ja"));
+        assert_eq!(book.chapters.len(), 1);
+        assert!(book.chapters[0].xhtml.contains("<h1"));
+        assert!(book.chapters[0].xhtml.contains("見出し"));
+        assert!(book.chapters[0].xhtml.contains("kfx-s855"));
+        assert!(book.css.contains("font-weight:bold"));
+        assert!(book.chapters[0]
+            .xhtml
+            .contains("<th colspan=\"2\">見出しセル</th>"));
+        assert!(book.chapters[0].xhtml.contains("<td>セル</td>"));
+        assert!(book.chapters[0]
+            .xhtml
+            .contains("<td rowspan=\"2\">縦結合</td>"));
+        assert!(book.chapters[0].xhtml.contains("epub:type=\"footnote\""));
+        assert!(book.chapters[0].xhtml.contains("脚注です。"));
+        assert!(book.chapters[0].xhtml.contains("<span>行内</span>"));
+    }
+
+    #[test]
+    fn rejects_drm_kfx() {
+        assert!(matches!(
+            parse_kfx_book(&fixture(true)),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn kfx_zip_single_and_voucher() {
+        let single = make_zip(&[("book.kfx", &fixture(false))]);
+        assert_eq!(parse_kfx_book(&single).unwrap().title, "確認本");
+        let voucher = make_zip(&[
+            ("book.kfx", &fixture(false)),
+            ("amzn1.drm-voucher.v1.voucher", b"secret"),
+        ]);
+        assert!(matches!(
+            parse_kfx_book(&voucher),
+            Err(Error::Unsupported(_))
+        ));
+        let no_container = make_zip(&[("readme.txt", b"hello")]);
+        assert!(matches!(
+            parse_kfx_book(&no_container),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    /// One book split over two CONT fragments whose local
+    /// symbol tables disagree: 852 is the section `c0` in
+    /// the first fragment but the style `s1` in the second,
+    /// and `story_c0` is 853 in one and 854 in the other.
+    /// Merging by raw ID would cross-wire section and style
+    /// and lose the storyline; merging by name opens the
+    /// book whole.
+    fn fragmented_fixture() -> (Vec<u8>, Vec<u8>) {
+        let head = container(
+            &["c0", "story_c0"],
+            vec![
+                entity(
+                    348,
+                    T_BOOK_METADATA,
+                    ion_struct(&[(
+                        F_CATEGORISED_METADATA,
+                        ion_list(&[ion_struct(&[
+                            (F_CATEGORY, ion_str("kindle_title_metadata")),
+                            (
+                                F_METADATA,
+                                ion_list(&[
+                                    ion_struct(&[
+                                        (F_KEY, ion_str("title")),
+                                        (F_VALUE, ion_str("断片本")),
+                                    ]),
+                                    ion_struct(&[
+                                        (F_KEY, ion_str("author")),
+                                        (F_VALUE, ion_str("著者")),
+                                    ]),
+                                ]),
+                            ),
+                        ])]),
+                    )]),
+                ),
+                entity(
+                    348,
+                    T_METADATA,
+                    ion_struct(&[(
+                        F_READING_ORDERS,
+                        ion_list(&[ion_struct(&[(F_SECTIONS, ion_list(&[ion_sym(852)]))])]),
+                    )]),
+                ),
+                entity(
+                    852,
+                    T_SECTION,
+                    ion_struct(&[
+                        (F_SECTION_NAME, ion_sym(852)),
+                        (
+                            F_PAGE_TEMPLATES,
+                            ion_list(&[ion_struct(&[
+                                (F_ID, ion_int(900)),
+                                (F_STORY_NAME, ion_sym(853)),
+                                (F_TYPE, ion_sym(SYM_TEXT)),
+                            ])]),
+                        ),
+                    ]),
+                ),
+            ],
+            false,
+        );
+        let body = container(
+            &["s1", "content_1", "story_c0"],
+            vec![
+                entity(
+                    854,
+                    T_STORYLINE,
+                    ion_struct(&[
+                        (F_STORY_NAME, ion_sym(854)),
+                        (
+                            F_CONTENT_LIST,
+                            ion_list(&[
+                                ion_struct(&[
+                                    (F_ID, ion_int(901)),
+                                    (F_STYLE, ion_sym(852)),
+                                    (F_TYPE, ion_sym(SYM_TEXT)),
+                                    (F_HEADING_LEVEL, ion_int(1)),
+                                    (
+                                        F_CONTENT,
+                                        ion_struct(&[
+                                            (F_NAME, ion_sym(853)),
+                                            (F_INDEX, ion_int(0)),
+                                        ]),
+                                    ),
+                                ]),
+                                ion_struct(&[
+                                    (F_ID, ion_int(902)),
+                                    (F_TYPE, ion_sym(SYM_TEXT)),
+                                    (
+                                        F_CONTENT,
+                                        ion_struct(&[
+                                            (F_NAME, ion_sym(853)),
+                                            (F_INDEX, ion_int(1)),
+                                        ]),
+                                    ),
+                                    (
+                                        F_STYLE_EVENTS,
+                                        ion_list(&[ion_struct(&[
+                                            (F_OFFSET, ion_int(0)),
+                                            (F_LENGTH, ion_int(2)),
+                                            (F_STYLE, ion_sym(852)),
+                                        ])]),
+                                    ),
+                                ]),
+                            ]),
+                        ),
+                    ]),
+                ),
+                entity(
+                    853,
+                    T_CONTENT,
+                    ion_struct(&[
+                        (F_NAME, ion_sym(853)),
+                        (
+                            F_CONTENT_LIST,
+                            ion_list(&[ion_str("断片の見出し"), ion_str("断片の本文です。")]),
+                        ),
+                    ]),
+                ),
+                entity(
+                    852,
+                    T_STYLE,
+                    ion_struct(&[
+                        (F_STYLE_NAME, ion_sym(852)),
+                        (F_FONT_WEIGHT, ion_sym(SYM_BOLD)),
+                    ]),
+                ),
+            ],
+            false,
+        );
+        (head, body)
+    }
+
+    #[test]
+    fn kfx_zip_fragmented_merges_by_symbol_name() {
+        let (head, body) = fragmented_fixture();
+        let zip = make_zip(&[("book.kfx", &head), ("body.kfx", &body)]);
+        let book = parse_kfx_book(&zip).unwrap();
+        assert_eq!(book.title, "断片本");
+        assert_eq!(book.metadata.creators, vec!["著者"]);
+        assert_eq!(book.chapters.len(), 1);
+        assert_eq!(book.chapters[0].href, "kfx/c0.xhtml");
+        let xhtml = &book.chapters[0].xhtml;
+        assert!(xhtml.contains("断片の見出し"), "{xhtml}");
+        assert!(xhtml.contains("の本文です。"), "{xhtml}");
+        // Unified IDs: c0=852, story_c0=853 from the first
+        // fragment, then s1=854 and content_1=855 from the
+        // second. The style class must be the unified s1,
+        // not the second fragment's local 852 (which is c0
+        // in the unified table).
+        assert!(xhtml.contains("kfx-s854"), "{xhtml}");
+        assert!(!xhtml.contains("kfx-s852"), "{xhtml}");
+        assert!(
+            book.css.contains(".kfx-s854{font-weight:bold;}"),
+            "{}",
+            book.css
+        );
+
+        // Fragment order in the zip does not matter for
+        // opening the book.
+        let reversed = make_zip(&[("body.kfx", &body), ("book.kfx", &head)]);
+        let book = parse_kfx_book(&reversed).unwrap();
+        assert_eq!(book.title, "断片本");
+        assert_eq!(book.chapters.len(), 1);
+        assert!(book.chapters[0].xhtml.contains("の本文です。"));
+
+        // The same fragment twice merges by name instead of
+        // duplicating chapters.
+        let duplicated = make_zip(&[
+            ("book.kfx", &fixture(false)),
+            ("metadata.kfx", &fixture(false)),
+        ]);
+        let book = parse_kfx_book(&duplicated).unwrap();
+        assert_eq!(book.title, "確認本");
+        assert_eq!(book.chapters.len(), 1);
+
+        // DRM markers anywhere reject the whole fragmented
+        // book: a voucher entry, a ProtectedData entry, and
+        // a DRM-flagged fragment.
+        let voucher = make_zip(&[
+            ("book.kfx", &head),
+            ("body.kfx", &body),
+            ("amzn1.drm-voucher.v1.voucher", b"secret"),
+        ]);
+        assert!(matches!(
+            parse_kfx_book(&voucher),
+            Err(Error::Unsupported(_))
+        ));
+        let protected = make_zip(&[
+            ("book.kfx", &head),
+            ("body.kfx", &body),
+            ("protected.bin", b"xxProtectedDataxx"),
+        ]);
+        assert!(matches!(
+            parse_kfx_book(&protected),
+            Err(Error::Unsupported(_))
+        ));
+        let drm_fragment = make_zip(&[("book.kfx", &head), ("body.kfx", &fixture(true))]);
+        assert!(matches!(
+            parse_kfx_book(&drm_fragment),
+            Err(Error::Unsupported(_))
+        ));
+
+        // A broken fragment is an error, not a silently
+        // shortened book.
+        let mut broken = body.clone();
+        broken.truncate(broken.len() / 2);
+        let broken_zip = make_zip(&[("book.kfx", &head), ("body.kfx", &broken)]);
+        assert!(parse_kfx_book(&broken_zip).is_err());
+    }
+
+    fn synthetic_container(symbols: &[(u64, &str)], entities: Vec<Entity>) -> Container {
+        Container {
+            entities,
+            symbols: symbols
+                .iter()
+                .map(|(id, name)| (*id, name.to_string()))
+                .collect(),
+            shared_max: 851,
+        }
+    }
+
+    #[test]
+    fn merge_remaps_every_symbol_position() {
+        // The two fragments assign 852/853 to opposite
+        // names, and both use the unnamed local ID 999.
+        let first = synthetic_container(
+            &[(852, "a"), (853, "b")],
+            vec![
+                Entity {
+                    id: 852,
+                    typ: T_CONTENT,
+                    data: ion_annotated(
+                        &[852, 999],
+                        ion_struct(&[
+                            (
+                                853,
+                                ion_list(&[ion_sym(852), ion_sym(999), ion_sym(T_CONTENT)]),
+                            ),
+                            (999, ion_str("x")),
+                        ]),
+                    ),
+                },
+                Entity {
+                    id: 0,
+                    typ: T_CONTENT,
+                    // Does not parse as Ion: kept as-is for
+                    // build_book to skip, as in one container.
+                    data: vec![0x8e],
+                },
+            ],
+        );
+        let raw = b"raw media bytes".to_vec();
+        let second = synthetic_container(
+            &[(852, "b"), (853, "a")],
+            vec![
+                Entity {
+                    id: 853,
+                    typ: T_CONTENT,
+                    data: ion_struct(&[(852, ion_sym(999)), (853, ion_sym(852))]),
+                },
+                Entity {
+                    id: 0,
+                    typ: T_BC_RAW_MEDIA,
+                    data: raw.clone(),
+                },
+            ],
+        );
+        let (entities, symbols) = merge_containers(vec![first, second]).unwrap();
+        // a=852 and b=853 unified; unnamed 999 gets 854 in
+        // the first fragment and a distinct 855 in the
+        // second; shared IDs pass through.
+        assert_eq!(symbols.get(&852).map(String::as_str), Some("a"));
+        assert_eq!(symbols.get(&853).map(String::as_str), Some("b"));
+        assert_eq!(entities[0].id, 852);
+        assert_eq!(
+            parse_ion(&entities[0].data).unwrap(),
+            Ion::Annotated(
+                vec![852, 854],
+                Box::new(Ion::Struct(vec![
+                    (
+                        853,
+                        Ion::List(vec![
+                            Ion::Symbol(852),
+                            Ion::Symbol(854),
+                            Ion::Symbol(T_CONTENT),
+                        ]),
+                    ),
+                    (854, Ion::Str("x".to_string())),
+                ])),
+            )
+        );
+        assert_eq!(entities[1].data, vec![0x8e]);
+        assert_eq!(entities[2].id, 852);
+        assert_eq!(
+            parse_ion(&entities[2].data).unwrap(),
+            Ion::Struct(vec![(853, Ion::Symbol(855)), (852, Ion::Symbol(853))])
+        );
+        // Raw media payloads are not Ion and stay untouched.
+        assert_eq!(entities[3].typ, T_BC_RAW_MEDIA);
+        assert_eq!(entities[3].data, raw);
+    }
+
+    #[test]
+    fn merge_caps_total_entities() {
+        let fragment = |count: usize| {
+            synthetic_container(
+                &[],
+                (0..count)
+                    .map(|_| Entity {
+                        id: 0,
+                        typ: T_BC_RAW_MEDIA,
+                        data: Vec::new(),
+                    })
+                    .collect(),
+            )
+        };
+        let half = MAX_ENTITIES / 2 + 1;
+        assert!(matches!(
+            merge_containers(vec![fragment(half), fragment(half)]),
+            Err(Error::LimitExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn ion_write_round_trips() {
+        let value = Ion::Annotated(
+            vec![3, 852],
+            Box::new(Ion::Struct(vec![
+                (4, Ion::Null),
+                (5, Ion::Bool(true)),
+                (6, Ion::Int(0)),
+                (7, Ion::Int(-123_456)),
+                (8, Ion::Float(1.5)),
+                (9, Ion::Float(std::f64::consts::PI)),
+                (10, Ion::Symbol(0)),
+                (11, Ion::Symbol(123_456)),
+                (12, Ion::Str("a longer string value".to_string())),
+                (13, Ion::Str(String::new())),
+                (14, Ion::Blob(vec![0, 1, 2, 255])),
+                (
+                    15,
+                    Ion::List(vec![
+                        Ion::Int(1),
+                        Ion::List(Vec::new()),
+                        Ion::Struct(Vec::new()),
+                    ]),
+                ),
+            ])),
+        );
+        let mut bytes = Vec::new();
+        write_ion(&mut bytes, &value);
+        assert_eq!(parse_ion(&bytes).unwrap(), value);
+    }
+
+    #[test]
+    fn rejects_garbage() {
+        assert!(parse_kfx_book(b"not a book").is_err());
+        assert!(parse_kfx_book(&[]).is_err());
+        let mut broken = fixture(false);
+        broken.truncate(broken.len() / 2);
+        assert!(parse_kfx_book(&broken).is_err());
+    }
+}
