@@ -16,15 +16,26 @@
 //! ```
 
 pub mod cache;
+pub mod cfi;
+pub mod compat;
 pub mod css;
 pub mod display;
 pub mod epub;
 mod layout;
+pub mod notes;
+pub mod search;
+pub mod shared;
+
+pub use cfi::{
+    cfi_for_position, cfi_for_position_with_text_assertion, cfi_for_range, resolve_cfi,
+    resolve_cfi_range, CfiPosition, CfiRange,
+};
 
 pub use cache::{
     book_fingerprint, settings_fingerprint, CacheError, CachedPage, PaginationCache,
     PAGINATION_CACHE_VERSION,
 };
+pub use compat::{reader_chapter_text, reader_text_of_xhtml, TextPositionMap};
 pub use css::{
     AlignItems, Clear, ComputedStyle, Display, FlexDirection, Float, FontFace, JustifyContent,
     ResolveContext, StyleSheet, TextAlign, TrackSize,
@@ -41,10 +52,18 @@ pub use epub::{
     MediaOverlay, Metadata, OpenOptions, OverlayClip, PageProgressionDirection, PageSpreadSide,
     ParsedChapter, PublicationRendition, Rendition, SemanticEntry, TocEntry,
 };
+pub use notes::{footnote_for_href, footnotes, note_references, Footnote, NoteKind, NoteReference};
 
 pub use cosmic_text;
+pub use search::{search_book, search_book_each, SearchError, SearchHit, SearchOptions};
 /// Re-exported so renderers can rasterise glyphs from the display list
 /// without pinning their own cosmic-text version.
+pub use shared::{
+    shared_aozora_identifier, shared_book_fingerprint, shared_fingerprint_is_valid,
+    shared_fingerprint_length, shared_fingerprint_of_file, shared_fingerprint_of_reader,
+    shared_hash_hex,
+};
+
 use std::path::Path;
 
 /// Writing direction. `None` in [`LayoutSettings`] follows the book.
@@ -866,6 +885,38 @@ impl Engine {
         &mut self.font_system
     }
 
+    /// Search the whole book's plain text. Whitespace in the query
+    /// matches any run of whitespace in the text (including none of
+    /// the block separators), mirroring Reader's search. Ruby
+    /// readings are not part of the plain text, so they never match.
+    pub fn search(&self, book: &Book, query: &str) -> Vec<SearchHit> {
+        search::search_book(book, query, &SearchOptions::default()).unwrap_or_default()
+    }
+
+    /// Search with options: case folding, full/half-width
+    /// normalization, regular expressions. See [`SearchOptions`].
+    pub fn search_with_options(
+        &self,
+        book: &Book,
+        query: &str,
+        options: &SearchOptions,
+    ) -> Result<Vec<SearchHit>, SearchError> {
+        search::search_book(book, query, options)
+    }
+
+    /// Streaming search: hits are delivered to `on_hit` as
+    /// they are found; return `false` to stop early. See
+    /// [`search_book_each`].
+    pub fn search_each(
+        &self,
+        book: &Book,
+        query: &str,
+        options: &SearchOptions,
+        on_hit: &mut dyn FnMut(SearchHit) -> bool,
+    ) -> Result<usize, SearchError> {
+        search::search_book_each(book, query, options, on_hit)
+    }
+
     /// Plain text of a char range in one chapter, for copying a
     /// selection made with [`Page::caret_offset_at_point`].
     /// Out-of-range ends are clamped.
@@ -885,6 +936,64 @@ impl Engine {
             start.max(end).min(plain.len()),
         );
         plain[lo..hi].iter().collect()
+    }
+
+    /// EPUB CFI for a chapter + char offset position, for
+    /// storing bookmarks/markers in the standard form.
+    pub fn cfi_for_position(
+        &self,
+        book: &Book,
+        chapter_index: usize,
+        char_offset: usize,
+    ) -> Option<String> {
+        cfi::cfi_for_position(book, chapter_index, char_offset)
+    }
+
+    /// EPUB CFI with a text assertion (context characters on
+    /// each side) for relocation robustness.
+    pub fn cfi_for_position_with_text_assertion(
+        &self,
+        book: &Book,
+        chapter_index: usize,
+        char_offset: usize,
+        context_chars: usize,
+    ) -> Option<String> {
+        cfi::cfi_for_position_with_text_assertion(book, chapter_index, char_offset, context_chars)
+    }
+
+    /// EPUB range CFI between two positions (marker span).
+    pub fn cfi_for_range(
+        &self,
+        book: &Book,
+        start: CfiPosition,
+        end: CfiPosition,
+    ) -> Option<String> {
+        cfi::cfi_for_range(book, start, end)
+    }
+
+    /// Resolve an EPUB CFI back to a chapter + char offset.
+    pub fn resolve_cfi(&self, book: &Book, cfi: &str) -> Option<CfiPosition> {
+        cfi::resolve_cfi(book, cfi)
+    }
+
+    /// Resolve an EPUB range CFI back to two positions.
+    pub fn resolve_cfi_range(&self, book: &Book, cfi: &str) -> Option<CfiRange> {
+        cfi::resolve_cfi_range(book, cfi)
+    }
+
+    /// All footnote/endnote bodies in the book, for popup display.
+    pub fn footnotes(&self, book: &Book) -> Vec<Footnote> {
+        notes::footnotes(book)
+    }
+
+    /// In-text note references with their note bodies attached.
+    pub fn note_references(&self, book: &Book) -> Vec<NoteReference> {
+        notes::note_references(book)
+    }
+
+    /// Note body a link target points at (popup on link tap).
+    pub fn footnote_for_href(&self, book: &Book, href: &str) -> Option<Footnote> {
+        notes::footnote_for_href(book, href)
     }
 }
 
@@ -1255,6 +1364,21 @@ mod tests {
     }
 
     #[test]
+    fn search_ignores_ruby_readings_and_whitespace() {
+        let engine = Engine::new();
+        let book = book_with(
+            "<html><body><p>彼は<ruby>漢字<rt>かんじ</rt></ruby>を書いた。             次の行 へ続く。</p></body></html>",
+        );
+        assert_eq!(engine.search(&book, "かんじ").len(), 0);
+        let hits = engine.search(&book, "漢字");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].char_offset, 2);
+        // Query whitespace matches a whitespace run in the text.
+        assert_eq!(engine.search(&book, "行 へ").len(), 1);
+        assert_eq!(engine.search(&book, "  ").len(), 0);
+    }
+
+    #[test]
     fn per_side_margins_gutter_and_max_line_length() {
         let mut engine = Engine::new();
         let book = book_with("<html><body><p>海が見えた。山も見えた。</p></body></html>");
@@ -1310,6 +1434,126 @@ mod tests {
             glyph_bounds(&pages).0 >= 149.0,
             "{:?}",
             glyph_bounds(&pages)
+        );
+    }
+
+    #[test]
+    fn search_streams_and_stops_early() {
+        let engine = Engine::new();
+        let book = book_with("<html><body><p>海と海と海。</p></body></html>");
+        let mut seen = Vec::new();
+        let delivered = engine
+            .search_each(&book, "海", &SearchOptions::default(), &mut |hit| {
+                seen.push(hit.char_offset);
+                seen.len() < 2
+            })
+            .unwrap();
+        assert_eq!(delivered, 2);
+        assert_eq!(seen, vec![0, 2]);
+        let opts = SearchOptions {
+            max_hits: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            engine
+                .search_with_options(&book, "海", &opts)
+                .unwrap()
+                .len(),
+            1
+        );
+        let opts = SearchOptions {
+            chapter_start: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            engine
+                .search_with_options(&book, "海", &opts)
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn search_options_case_width_regex() {
+        let engine = Engine::new();
+        let book = book_with(
+            "<html><body><p>ＡＢＣとabcとｶﾞﾝﾊﾞﾙとガンバル。第3章と第12章。</p></body></html>",
+        );
+        // Default: case/width sensitive.
+        assert_eq!(engine.search(&book, "abc").len(), 1);
+        assert_eq!(engine.search(&book, "ABC").len(), 0);
+        // Case-insensitive only: fullwidth still distinct.
+        let opts = SearchOptions {
+            case_sensitive: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            engine
+                .search_with_options(&book, "ABC", &opts)
+                .unwrap()
+                .len(),
+            1
+        );
+        // Width normalization: both directions, kana dakuten.
+        let opts = SearchOptions {
+            normalize_width: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            engine
+                .search_with_options(&book, "ABC", &opts)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            engine
+                .search_with_options(&book, "ガンバル", &opts)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            engine
+                .search_with_options(&book, "ｶﾞﾝﾊﾞﾙ", &opts)
+                .unwrap()
+                .len(),
+            2
+        );
+        // Both: fullwidth uppercase found by lowercase query.
+        let opts = SearchOptions {
+            case_sensitive: false,
+            normalize_width: true,
+            regex: false,
+            ..Default::default()
+        };
+        let hits = engine.search_with_options(&book, "abc", &opts).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].char_offset, 0);
+        assert_eq!(hits[0].char_len, 3);
+        // Regex.
+        let opts = SearchOptions {
+            regex: true,
+            ..Default::default()
+        };
+        let hits = engine
+            .search_with_options(&book, "第[0-9]+章", &opts)
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[1].char_len, 4);
+        // Invalid regex is an error, not a panic or empty result.
+        assert!(matches!(
+            engine.search_with_options(&book, "(", &opts),
+            Err(SearchError::InvalidRegex(_))
+        ));
+        // Empty regex matches are skipped.
+        assert_eq!(
+            engine
+                .search_with_options(&book, "x*", &opts)
+                .unwrap()
+                .len(),
+            0
         );
     }
 
@@ -1717,6 +1961,41 @@ mod layout_tests {
         assert_eq!(engine.selected_text(&book, 0, 1, 4), "いうえ");
         assert_eq!(engine.selected_text(&book, 0, 4, 1), "いうえ");
         assert_eq!(engine.selected_text(&book, 9, 0, 3), "");
+    }
+
+    #[test]
+    fn highlights_become_background_rects() {
+        let mut engine = Engine::new();
+        let book = book(
+            vec!["<html><body><p>海が見えた。海が見えた。</p></body></html>"],
+            true,
+        );
+        let hits = engine.search(&book, "海が見えた");
+        assert_eq!(hits.len(), 2);
+        let settings = LayoutSettings {
+            highlights: hits
+                .iter()
+                .map(|h| Highlight {
+                    chapter_index: h.chapter_index,
+                    char_start: h.char_offset,
+                    char_end: h.char_offset + h.char_len,
+                    color: [255, 235, 120, 255],
+                })
+                .collect(),
+            ..small_settings()
+        };
+        let pages = engine.layout(&book, &settings);
+        // Highlight rects come before any glyph item.
+        let first_glyph = pages[0]
+            .items
+            .iter()
+            .position(|i| matches!(i, DisplayItem::Glyph(_)))
+            .unwrap();
+        let rects_before = pages[0].items[..first_glyph]
+            .iter()
+            .filter(|i| matches!(i, DisplayItem::Rect(_)))
+            .count();
+        assert_eq!(rects_before, 2);
     }
 
     #[test]
@@ -2780,6 +3059,7 @@ mod fuzz_tests {
             };
             let pages = engine.layout(&book, &LayoutSettings::default());
             assert!(!pages.is_empty());
+            let _ = engine.search(&book, "漢字");
         }
     }
 
@@ -2888,6 +3168,31 @@ mod security_tests {
         data[16..20].copy_from_slice(&(1024 * 1024 * 1024u32).to_be_bytes());
         assert!(decode_woff2(&data).is_none());
     }
+
+    #[test]
+    fn search_hits_are_capped() {
+        let book = Book {
+            title: String::new(),
+            chapters: vec![Chapter {
+                href: "chap.xhtml".to_string(),
+                xhtml: format!("<html><body><p>{}</p></body></html>", "あ".repeat(50_000)),
+                linear: true,
+                ..Default::default()
+            }],
+            vertical: false,
+            css: String::new(),
+            css_files: Vec::new(),
+            fonts: Default::default(),
+            images: Default::default(),
+            toc: Vec::new(),
+            metadata: Default::default(),
+            cover: None,
+            fixed_layout: false,
+            ..Default::default()
+        };
+        let engine = Engine::new();
+        assert_eq!(engine.search(&book, "あ").len(), 10_000);
+    }
 }
 
 #[cfg(test)]
@@ -2920,6 +3225,9 @@ mod linear_tests {
         let notes = engine.layout_chapter(&book, 1, &settings);
         assert!(!notes.is_empty());
         assert!(notes.iter().all(|p| p.chapter_index == 1));
+        // Search covers the main flow only.
+        assert!(engine.search(&book, "注釈").is_empty());
+        assert_eq!(engine.search(&book, "本文").len(), 1);
     }
 }
 

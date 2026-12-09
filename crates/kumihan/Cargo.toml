@@ -23,6 +23,8 @@ image.workspace = true
 resvg = { version = "0.51", default-features = false, features = ["text", "fontdb", "memmap-fonts"] }
 flate2 = "1"
 wuff = { version = "0.2", default-features = false, features = ["brotli"] }
+encoding_rs = "0.8"
+regex = { version = "1", default-features = false, features = ["std", "unicode"] }
 # Already pulled in by fontdb (memmap-fonts); direct use shares
 # system font files with the SVG fontdb instead of copying them.
 memmap2 = "0.9"

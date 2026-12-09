@@ -1,7 +1,7 @@
 //! PNG-output CLI for checking hayate-kumihan layout.
 //! Usage: hayate-kumihan-cli <epub> <out.png> [page] [--horizontal|--vertical] [--threads N]
 
-use hayate_kumihan::{Engine, LayoutSettings, WritingMode};
+use hayate_kumihan::{Engine, Highlight, LayoutSettings, SearchOptions, WritingMode};
 use hayate_kumihan_render_tiny_skia::Renderer;
 use std::path::PathBuf;
 
@@ -57,6 +57,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             settings.max_layout_threads = n;
         }
     }
+    if let Some(pos) = args.iter().position(|a| a == "--highlight") {
+        if let Some(query) = args.get(pos + 1) {
+            settings.highlights = engine
+                .search(&book, query)
+                .iter()
+                .map(|h| Highlight {
+                    chapter_index: h.chapter_index,
+                    char_start: h.char_offset,
+                    char_end: h.char_offset + h.char_len,
+                    color: [255, 235, 120, 255],
+                })
+                .collect();
+            println!("highlights={}", settings.highlights.len());
+        }
+    }
     let pages = engine.layout(&book, &settings);
     println!("pages={}", pages.len());
     for (i, p) in pages.iter().enumerate() {
@@ -64,6 +79,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "page {} chapter={} chars={}..{}",
             i, p.chapter_index, p.char_start, p.char_end
         );
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--search") {
+        if let Some(query) = args.get(pos + 1) {
+            let options = SearchOptions {
+                case_sensitive: !args.iter().any(|a| a == "--search-ignore-case"),
+                normalize_width: args.iter().any(|a| a == "--search-normalize-width"),
+                regex: args.iter().any(|a| a == "--search-regex"),
+                ..Default::default()
+            };
+            match engine.search_with_options(&book, query, &options) {
+                Ok(hits) => {
+                    for hit in hits {
+                        println!(
+                            "hit chapter={} offset={} len={} {:?}",
+                            hit.chapter_index, hit.char_offset, hit.char_len, hit.snippet
+                        );
+                    }
+                }
+                Err(e) => eprintln!("search error: {e}"),
+            }
+        }
     }
     let page_data = pages
         .get(page)
