@@ -11,8 +11,9 @@ name = "hayate-kumihan-cli"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["djvu"]
 avif = ["hayate-kumihan/avif", "hayate-kumihan-render-tiny-skia/avif"]
+djvu = ["hayate-kumihan/djvu"]
 
 [dependencies]
 hayate-kumihan = { path = "../kumihan", version = "0.1.0", default-features = false }

@@ -344,6 +344,88 @@ dependencies = [
 ]
 
 [[package]]
+name = "djvu-bitmap"
+version = "1.0.0-rc.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7032d7ab63b1715d009dad9e65b38bdab9104be5fca55de7899a5affb9db2bc"
+
+[[package]]
+name = "djvu-bzz"
+version = "1.0.0-rc.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1c9cffd50bb65a2233003672d602501fe8f62289e54b402e1f5b8b7758a8356"
+dependencies = [
+ "djvu-zp",
+ "thiserror",
+]
+
+[[package]]
+name = "djvu-iff"
+version = "1.0.0-rc.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a729ea7645c520a6c8f71d39ad48ea743624091cd25ae39060308532e23aa6b"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "djvu-iw44"
+version = "1.0.0-rc.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c47bd73983a29924e1852a57aa97366a7a9dbd43977a6d0749250af0bd4b1e0c"
+dependencies = [
+ "djvu-pixmap",
+ "djvu-zp",
+ "thiserror",
+ "wide",
+]
+
+[[package]]
+name = "djvu-jb2"
+version = "1.0.0-rc.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2520639d7f8fd32835167b2737a6c971a044ece37d6cd89eeb8586da2b08a19"
+dependencies = [
+ "djvu-bitmap",
+ "djvu-zp",
+ "thiserror",
+]
+
+[[package]]
+name = "djvu-pixmap"
+version = "1.0.0-rc.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d8d985f69768579598eb11cbbe53d722c75dc4e50fbf19cc47cfc7d1d97abd1"
+
+[[package]]
+name = "djvu-rs"
+version = "1.0.0-rc.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6433a79b8911f1c8ea127ab65d53b9be41bec1c59523f82216f1981a9e7566f9"
+dependencies = [
+ "djvu-bitmap",
+ "djvu-bzz",
+ "djvu-iff",
+ "djvu-iw44",
+ "djvu-jb2",
+ "djvu-pixmap",
+ "djvu-zp",
+ "png",
+ "thiserror",
+ "wide",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "djvu-zp"
+version = "1.0.0-rc.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1de39ea23de8dc5811caa4b6f10d1d455521000df6209e26a5faab4b7ca43108"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "ecb"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -570,6 +652,7 @@ version = "0.1.0"
 dependencies = [
  "av1oxide",
  "cosmic-text",
+ "djvu-rs",
  "encoding_rs",
  "flate2",
  "image",
@@ -1078,6 +1161,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "safe_arch"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42c6efa15875e6ecb39ca61fb0b0c1a40b84fac5a5ffe71eef7d1000c8eb3f5f"
+dependencies = [
+ "bytemuck",
+]
+
+[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1483,6 +1575,16 @@ name = "weezl"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4ca08e5ef825b65b056d9efbd95c8750683f0a6d0466d02e96dc2e4e360f3d2"
+
+[[package]]
+name = "wide"
+version = "1.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d920ac99c3c8edce110cb8d07dbb324d6d026011dce85b1e9355b70f0adacc4f"
+dependencies = [
+ "bytemuck",
+ "safe_arch",
+]
 
 [[package]]
 name = "windows-link"

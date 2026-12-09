@@ -7,13 +7,17 @@ description = "Japanese typesetting library for e-books and documents: vertical 
 license.workspace = true
 
 [features]
-default = []
+default = ["djvu"]
 # AVIF still-image decoding via av1oxide. Off by default: av1oxide
 # 0.6 needs Rust 1.100.1, above this workspace's `rust-version`
 # (1.96), and the AV1 decoder adds roughly 11 MB of binary. Enable
 # it only with a 1.100.1 or newer toolchain. AVIF dimensions are
 # still reported without the feature.
 avif = ["dep:av1oxide"]
+# DjVu decoding via djvu-rs (needs Rust 1.89, within 1.96). It is a
+# large codec surface, so hosts that do not need DjVu can build with
+# default-features = false.
+djvu = ["dep:djvu-rs"]
 
 [dependencies]
 zip.workspace = true
@@ -36,3 +40,7 @@ av1oxide = { version = "0.6", optional = true }
 # PDF object layer (MIT). Text/image extraction is our own code
 # on top; lopdf handles xref streams and object streams.
 lopdf = { version = "0.48", default-features = false }
+# DjVu decoding (MIT, pure Rust, written from the public DjVu
+# v3 specification; no DjVuLibre/GPL code). Pinned to the rc
+# because the API is still settling.
+djvu-rs = { version = "=1.0.0-rc.2", optional = true, default-features = false, features = ["std"] }

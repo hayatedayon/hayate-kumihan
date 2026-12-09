@@ -1569,6 +1569,7 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
         Some("mobi" | "azw" | "azw3" | "prc") => return crate::mobi::open_mobi(path),
         Some("pdb") => return crate::formats::open_pdb(path),
         Some("pdf") => return crate::pdf::open_pdf(path),
+        Some("djvu" | "djv") => return crate::djvu::open_djvu(path),
         Some("rtf") => return crate::documents::open_rtf(path),
         Some("docx") => return crate::documents::open_docx(path),
         Some("odt") => return crate::documents::open_odt(path),

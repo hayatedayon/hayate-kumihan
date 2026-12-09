@@ -24,6 +24,7 @@ pub mod cfi;
 pub mod compat;
 pub mod css;
 pub mod display;
+pub mod djvu;
 pub mod documents;
 pub mod epub;
 pub mod formats;
@@ -74,6 +75,7 @@ pub use display::{
     Gradient, GradientKind, ImageMeta, ImagePlacement, LinkRect, Page, Rect, RectPlacement, Shadow,
     Transform,
 };
+pub use djvu::{open_djvu, parse_djvu_book};
 pub use documents::{open_docx, open_odt, open_rtf, open_xps};
 pub use epub::{
     authors_display, chapter_plain_text, list_renditions, normalize_role, open_with_options,
@@ -3540,6 +3542,7 @@ mod fuzz_tests {
             ),
             ("kfx", b"CONT\x00\x00\x00\x00garbage".to_vec()),
             ("cbz", b"PK\x03\x04garbage".to_vec()),
+            ("djvu", b"AT&TFORM\x00\x00\x00\x10DJVUgarbage".to_vec()),
             ("pdb", b"garbage".to_vec()),
             ("lit", b"ITOLITLSgarbage".to_vec()),
             (
