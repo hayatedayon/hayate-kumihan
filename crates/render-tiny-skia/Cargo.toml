@@ -1,0 +1,16 @@
+[package]
+name = "hayate-kumihan-render-tiny-skia"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "tiny-skia renderer for hayate-kumihan display lists"
+license.workspace = true
+
+[features]
+default = []
+avif = ["hayate-kumihan/avif"]
+
+[dependencies]
+hayate-kumihan = { path = "../kumihan", version = "0.1.0", default-features = false }
+cosmic-text.workspace = true
+tiny-skia.workspace = true

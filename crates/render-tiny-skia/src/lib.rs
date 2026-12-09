@@ -1,0 +1,1034 @@
+//! tiny-skia renderer for `hayate-kumihan` display lists.
+//!
+//! This is a reference backend: it rasterises a [`Page`] into a
+//! [`tiny_skia::Pixmap`]. Other backends (Slint, wgpu, ...) can consume
+//! the same display list instead.
+
+use hayate_kumihan::cosmic_text::{CacheKey, FontSystem, SwashCache, SwashContent};
+use hayate_kumihan::{DisplayItem, GlyphPlacement, Page};
+
+/// Largest page pixmap `render` allocates, in pixels (256 MiB RGBA).
+const MAX_PAGE_PIXELS: u64 = 64 * 1024 * 1024;
+/// Largest temporary layer for effects, in pixels (64 MiB RGBA).
+const MAX_LAYER_PIXELS: u64 = 16 * 1024 * 1024;
+
+/// Run a drawing closure, returning a 1x1 white pixmap if it panics.
+///
+/// `AssertUnwindSafe` is sound here: the closure borrows the glyph
+/// cache and font system, which are caches, and the half-drawn
+/// pixmap is dropped with the unwind, so nothing inconsistent is
+/// returned.
+fn catch_render(f: impl FnOnce() -> tiny_skia::Pixmap) -> tiny_skia::Pixmap {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        let mut fallback = tiny_skia::Pixmap::new(1, 1).expect("1x1 pixmap");
+        fallback.fill(tiny_skia::Color::WHITE);
+        fallback
+    })
+}
+
+pub struct Renderer {
+    cache: SwashCache,
+}
+
+impl Default for Renderer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Renderer {
+    pub fn new() -> Self {
+        Self {
+            cache: SwashCache::new(),
+        }
+    }
+
+    /// Render one page onto its background colour (white when unset).
+    ///
+    /// A panic while drawing (a glyph rasteriser or tiny-skia bug on
+    /// odd input) is caught and a 1x1 white pixmap is returned, the
+    /// same fallback as for an oversized page.
+    pub fn render(&mut self, fs: &mut FontSystem, page: &Page) -> tiny_skia::Pixmap {
+        catch_render(|| self.render_unguarded(fs, page))
+    }
+
+    fn render_unguarded(&mut self, fs: &mut FontSystem, page: &Page) -> tiny_skia::Pixmap {
+        let w = (page.width as u32).clamp(1, 16384);
+        let h = (page.height as u32).clamp(1, 16384);
+        // A page can be at most 64 Mpx (256 MiB of RGBA). Larger
+        // page sizes get the same 1x1 fallback as a failed allocation.
+        let too_big = u64::from(w) * u64::from(h) > MAX_PAGE_PIXELS;
+        let pixmap = if too_big {
+            None
+        } else {
+            tiny_skia::Pixmap::new(w, h)
+        };
+        let Some(mut pixmap) = pixmap else {
+            // Allocation failure: return a 1x1 white pixmap rather
+            // than panicking in a renderer.
+            let mut fallback = tiny_skia::Pixmap::new(1, 1).expect("1x1 pixmap");
+            fallback.fill(tiny_skia::Color::WHITE);
+            return fallback;
+        };
+        pixmap.fill(match page.background {
+            Some([r, g, b, a]) => tiny_skia::Color::from_rgba8(r, g, b, a),
+            None => tiny_skia::Color::WHITE,
+        });
+        let mut order: Vec<usize> = (0..page.items.len()).collect();
+        order.sort_by_key(|&i| page.items[i].z_index());
+        for i in order {
+            self.draw_item(fs, &mut pixmap, &page.items[i]);
+        }
+        pixmap
+    }
+
+    fn draw_glyph(
+        &mut self,
+        fs: &mut FontSystem,
+        pixmap: &mut tiny_skia::Pixmap,
+        g: &GlyphPlacement,
+    ) {
+        let (cache_key, _, _) = CacheKey::new(
+            g.font_id,
+            g.glyph_id,
+            g.font_size,
+            (0.0, 0.0),
+            g.weight,
+            g.flags,
+        );
+        let Some(image) = self.cache.get_image(fs, cache_key).clone() else {
+            return;
+        };
+        // Colour glyphs (CBDT/COLR emoji) arrive as RGBA images;
+        // monochrome glyphs as alpha masks.
+        let is_color = image.content == SwashContent::Color;
+        if !is_color && image.content != SwashContent::Mask {
+            return;
+        }
+        let placement = image.placement;
+        let (ox, oy) = if g.rotate_cw {
+            // Centre the rotated mask in the cell.
+            (
+                g.x + (g.cell_w - placement.height as f32) / 2.0,
+                g.y + (g.cell_h - placement.width as f32) / 2.0,
+            )
+        } else {
+            let baseline = g.y + g.font_size * 0.88;
+            (g.x + placement.left as f32, baseline - placement.top as f32)
+        };
+        if is_color {
+            blit_color(
+                pixmap,
+                &image.data,
+                placement.width,
+                placement.height,
+                ox.round() as i32,
+                oy.round() as i32,
+                g.rotate_cw,
+            );
+        } else {
+            blit_mask(
+                pixmap,
+                &image.data,
+                placement.width,
+                placement.height,
+                ox.round() as i32,
+                oy.round() as i32,
+                g.rotate_cw,
+                g.color,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_mask(
+    pixmap: &mut tiny_skia::Pixmap,
+    mask: &[u8],
+    w: u32,
+    h: u32,
+    ox: i32,
+    oy: i32,
+    rotate: bool,
+    color: [u8; 4],
+) {
+    let pw = pixmap.width() as i32;
+    let ph = pixmap.height() as i32;
+    let pixels = pixmap.pixels_mut();
+    for y in 0..h as i32 {
+        for x in 0..w as i32 {
+            let a = mask[(y as u32 * w + x as u32) as usize] as u32 * color[3] as u32 / 255;
+            if a == 0 {
+                continue;
+            }
+            let (dx, dy) = if rotate {
+                (h as i32 - 1 - y, x)
+            } else {
+                (x, y)
+            };
+            let px = ox + dx;
+            let py = oy + dy;
+            if px < 0 || py < 0 || px >= pw || py >= ph {
+                continue;
+            }
+            let idx = (py * pw + px) as usize;
+            let p = pixels[idx];
+            let inv = 255 - a;
+            let r = ((p.red() as u32 * inv + color[0] as u32 * a) / 255) as u8;
+            let g = ((p.green() as u32 * inv + color[1] as u32 * a) / 255) as u8;
+            let b = ((p.blue() as u32 * inv + color[2] as u32 * a) / 255) as u8;
+            let out_a = (a + p.alpha() as u32 * inv / 255) as u8;
+            pixels[idx] = tiny_skia::PremultipliedColorU8::from_rgba(r, g, b, out_a)
+                .unwrap_or(tiny_skia::PremultipliedColorU8::TRANSPARENT);
+        }
+    }
+}
+
+fn draw_image(pixmap: &mut tiny_skia::Pixmap, img: &hayate_kumihan::ImagePlacement) {
+    let src = &img.image;
+    // object-fit crop: draw only the crop rectangle of the
+    // source, scaled to the placement box.
+    let (cx, cy, cw, ch) = match img.crop() {
+        Some(c) => (c.x, c.y, c.w, c.h),
+        None => (0.0, 0.0, src.width as f32, src.height as f32),
+    };
+    if cw <= 0.0 || ch <= 0.0 {
+        return;
+    }
+    let Some(src_pixmap) = tiny_skia::PixmapRef::from_bytes(&src.rgba, src.width, src.height)
+    else {
+        return;
+    };
+    let scale_x = img.w / cw;
+    let scale_y = img.h / ch;
+    let transform = tiny_skia::Transform::from_scale(scale_x, scale_y)
+        .post_translate(img.x - cx * scale_x, img.y - cy * scale_y);
+    // Clip to the placement box so the cropped-out parts of the
+    // source do not spill over neighbouring text.
+    let mut mask = tiny_skia::Mask::new(pixmap.width(), pixmap.height());
+    if let Some(mask) = &mut mask {
+        if let Some(rect) = tiny_skia::Rect::from_xywh(img.x, img.y, img.w, img.h) {
+            let mut pb = tiny_skia::PathBuilder::new();
+            pb.push_rect(rect);
+            if let Some(path) = pb.finish() {
+                mask.fill_path(
+                    &path,
+                    tiny_skia::FillRule::Winding,
+                    true,
+                    tiny_skia::Transform::identity(),
+                );
+            }
+        }
+    }
+    pixmap.draw_pixmap(
+        0,
+        0,
+        src_pixmap,
+        &tiny_skia::PixmapPaint::default(),
+        transform,
+        mask.as_ref(),
+    );
+}
+
+/// Composite an RGBA colour glyph (emoji) over the pixmap.
+#[allow(clippy::too_many_arguments)]
+fn blit_color(
+    pixmap: &mut tiny_skia::Pixmap,
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    ox: i32,
+    oy: i32,
+    rotate: bool,
+) {
+    let pw = pixmap.width() as i32;
+    let ph = pixmap.height() as i32;
+    let pixels = pixmap.pixels_mut();
+    for y in 0..h as i32 {
+        for x in 0..w as i32 {
+            let src = ((y as u32 * w + x as u32) * 4) as usize;
+            let Some(px) = rgba.get(src..src + 4) else {
+                continue;
+            };
+            let a = px[3] as u32;
+            if a == 0 {
+                continue;
+            }
+            let (dx, dy) = if rotate {
+                (h as i32 - 1 - y, x)
+            } else {
+                (x, y)
+            };
+            let (px_x, px_y) = (ox + dx, oy + dy);
+            if px_x < 0 || px_y < 0 || px_x >= pw || px_y >= ph {
+                continue;
+            }
+            let idx = (px_y * pw + px_x) as usize;
+            let p = pixels[idx];
+            let inv = 255 - a;
+            let r = ((p.red() as u32 * inv + px[0] as u32 * a) / 255) as u8;
+            let g = ((p.green() as u32 * inv + px[1] as u32 * a) / 255) as u8;
+            let b = ((p.blue() as u32 * inv + px[2] as u32 * a) / 255) as u8;
+            let out_a = (a + p.alpha() as u32 * inv / 255) as u8;
+            pixels[idx] = tiny_skia::PremultipliedColorU8::from_rgba(r, g, b, out_a)
+                .unwrap_or(tiny_skia::PremultipliedColorU8::TRANSPARENT);
+        }
+    }
+}
+
+// ---------- Effects: shadow / filter / clip / transform / blend ----------
+//
+// Items carrying effects are rasterised into a cropped
+// offscreen layer, processed there, and composited onto the
+// page. This keeps the base painters simple and gives every
+// effect the same semantics for glyphs, rects and images.
+
+use hayate_kumihan::{ClipPath, FilterFn, Shadow, Transform};
+
+fn item_box(item: &DisplayItem) -> (f32, f32, f32, f32) {
+    match item {
+        DisplayItem::Glyph(g) => (
+            g.x,
+            g.y,
+            g.cell_w.max(g.font_size),
+            g.cell_h.max(g.font_size),
+        ),
+        DisplayItem::Rect(r) => (r.x, r.y, r.w, r.h),
+        DisplayItem::Image(img) => (img.x, img.y, img.w, img.h),
+    }
+}
+
+type ItemEffects = (
+    Vec<Shadow>,
+    Option<Transform>,
+    Option<ClipPath>,
+    Vec<FilterFn>,
+    Option<String>,
+    Option<hayate_kumihan::Gradient>,
+    Option<std::sync::Arc<hayate_kumihan::DecodedImage>>,
+);
+
+fn item_effects(item: &DisplayItem) -> ItemEffects {
+    match item {
+        DisplayItem::Glyph(g) => (
+            g.text_shadow().to_vec(),
+            g.transform(),
+            g.clip().cloned(),
+            g.filter().to_vec(),
+            None,
+            g.mask().cloned(),
+            g.mask_image().cloned(),
+        ),
+        DisplayItem::Rect(r) => (
+            r.shadow().to_vec(),
+            r.transform(),
+            r.clip().cloned(),
+            r.filter().to_vec(),
+            r.blend_mode().map(str::to_owned),
+            r.mask().cloned(),
+            r.mask_image().cloned(),
+        ),
+        DisplayItem::Image(img) => (
+            img.shadow().to_vec(),
+            img.transform(),
+            img.clip().cloned(),
+            img.filter().to_vec(),
+            img.blend_mode().map(str::to_owned),
+            img.mask().cloned(),
+            img.mask_image().cloned(),
+        ),
+    }
+}
+
+fn shift_item(item: &DisplayItem, dx: f32, dy: f32) -> DisplayItem {
+    let mut item = item.clone();
+    match &mut item {
+        DisplayItem::Glyph(g) => {
+            g.x += dx;
+            g.y += dy;
+        }
+        DisplayItem::Rect(r) => {
+            r.x += dx;
+            r.y += dy;
+        }
+        DisplayItem::Image(img) => {
+            img.x += dx;
+            img.y += dy;
+        }
+    }
+    item
+}
+
+fn layer_pixels(pixmap: &tiny_skia::Pixmap) -> Vec<[u8; 4]> {
+    pixmap
+        .pixels()
+        .iter()
+        .map(|p| {
+            let a = p.alpha();
+            if a == 0 {
+                [0, 0, 0, 0]
+            } else {
+                // Un-premultiply.
+                let f = |c: u8| ((u32::from(c) * 255) / u32::from(a)).min(255) as u8;
+                [f(p.red()), f(p.green()), f(p.blue()), a]
+            }
+        })
+        .collect()
+}
+
+fn box_blur(pixels: &mut [[u8; 4]], w: usize, h: usize, radius: usize) {
+    if radius == 0 || w == 0 || h == 0 {
+        return;
+    }
+    // Two separable passes approximate a Gaussian well enough
+    // for shadows and filter: blur().
+    for _ in 0..2 {
+        let src = pixels.to_vec();
+        for y in 0..h {
+            for x in 0..w {
+                let mut sum = [0u32; 4];
+                let mut count = 0u32;
+                for dx in -(radius as i32)..=(radius as i32) {
+                    let sx = x as i32 + dx;
+                    if sx >= 0 && (sx as usize) < w {
+                        let p = src[y * w + sx as usize];
+                        // Premultiply by alpha so transparent
+                        // pixels do not bleed colour.
+                        for c in 0..3 {
+                            sum[c] += u32::from(p[c]) * u32::from(p[3]) / 255;
+                        }
+                        sum[3] += u32::from(p[3]);
+                        count += 1;
+                    }
+                }
+                let a = sum[3] / count.max(1);
+                let mut out = [0u8; 4];
+                for c in 0..3 {
+                    out[c] = if a > 0 {
+                        ((sum[c] / count.max(1)) * 255 / a.max(1)).min(255) as u8
+                    } else {
+                        0
+                    };
+                }
+                out[3] = a as u8;
+                pixels[y * w + x] = out;
+            }
+        }
+        let src = pixels.to_vec();
+        for y in 0..h {
+            for x in 0..w {
+                let mut sum = [0u32; 4];
+                let mut count = 0u32;
+                for dy in -(radius as i32)..=(radius as i32) {
+                    let sy = y as i32 + dy;
+                    if sy >= 0 && (sy as usize) < h {
+                        let p = src[sy as usize * w + x];
+                        for c in 0..3 {
+                            sum[c] += u32::from(p[c]) * u32::from(p[3]) / 255;
+                        }
+                        sum[3] += u32::from(p[3]);
+                        count += 1;
+                    }
+                }
+                let a = sum[3] / count.max(1);
+                let mut out = [0u8; 4];
+                for c in 0..3 {
+                    out[c] = if a > 0 {
+                        ((sum[c] / count.max(1)) * 255 / a.max(1)).min(255) as u8
+                    } else {
+                        0
+                    };
+                }
+                out[3] = a as u8;
+                pixels[y * w + x] = out;
+            }
+        }
+    }
+}
+
+fn blend_channel(mode: &str, dst: f32, src: f32) -> f32 {
+    match mode {
+        "multiply" => dst * src,
+        "screen" => 1.0 - (1.0 - dst) * (1.0 - src),
+        "overlay" => {
+            if dst < 0.5 {
+                2.0 * dst * src
+            } else {
+                1.0 - 2.0 * (1.0 - dst) * (1.0 - src)
+            }
+        }
+        "darken" => dst.min(src),
+        "lighten" => dst.max(src),
+        "color-dodge" => {
+            if src >= 1.0 {
+                1.0
+            } else {
+                (dst / (1.0 - src)).min(1.0)
+            }
+        }
+        "color-burn" => {
+            if src <= 0.0 {
+                0.0
+            } else {
+                1.0 - ((1.0 - dst) / src).min(1.0)
+            }
+        }
+        "hard-light" => {
+            if src < 0.5 {
+                2.0 * dst * src
+            } else {
+                1.0 - 2.0 * (1.0 - dst) * (1.0 - src)
+            }
+        }
+        "soft-light" => (1.0 - 2.0 * src) * dst * dst + 2.0 * src * dst,
+        "difference" => (dst - src).abs(),
+        "exclusion" => dst + src - 2.0 * dst * src,
+        _ => src,
+    }
+}
+
+impl Renderer {
+    fn draw_item(
+        &mut self,
+        fs: &mut FontSystem,
+        pixmap: &mut tiny_skia::Pixmap,
+        item: &DisplayItem,
+    ) {
+        let (shadows, transform, clip, filters, blend, mask_gradient, mask_image) =
+            item_effects(item);
+        let has_effects = !shadows.is_empty()
+            || transform.is_some()
+            || clip.is_some()
+            || !filters.is_empty()
+            || blend.is_some()
+            || mask_gradient.is_some()
+            || mask_image.is_some()
+            || matches!(item, DisplayItem::Image(img) if img.radius > 0.5);
+        if let DisplayItem::Rect(r) = item {
+            if !r.backdrop_filter().is_empty() {
+                apply_backdrop_filter(pixmap, r);
+            }
+        }
+        if !has_effects {
+            self.draw_item_base(fs, pixmap, item);
+            return;
+        }
+        let (bx, by, bw, bh) = item_box(item);
+        // Layer margin covers shadow offset/blur/spread and
+        // filter blur.
+        let mut margin = 4.0f32;
+        for shadow in &shadows {
+            margin = margin.max(shadow.dx.abs() + shadow.blur + shadow.spread.abs() + 4.0);
+            margin = margin.max(shadow.dy.abs() + shadow.blur + shadow.spread.abs() + 4.0);
+        }
+        for filter in &filters {
+            match filter {
+                FilterFn::Blur(r) => margin = margin.max(r * 2.0 + 4.0),
+                FilterFn::DropShadow(s) => {
+                    margin = margin.max(s.dx.abs() + s.blur + 4.0);
+                    margin = margin.max(s.dy.abs() + s.blur + 4.0);
+                }
+                _ => {}
+            }
+        }
+        let margin = margin.min(512.0);
+        let ox = bx - margin;
+        let oy = by - margin;
+        let lw = ((bw + margin * 2.0).ceil() as u32).clamp(1, 8192);
+        let lh = ((bh + margin * 2.0).ceil() as u32).clamp(1, 8192);
+        // Effect layers (shadow, filter, blend) are capped at 16 Mpx;
+        // an item that needs more is drawn without the effect.
+        let layer = if u64::from(lw) * u64::from(lh) > MAX_LAYER_PIXELS {
+            None
+        } else {
+            tiny_skia::Pixmap::new(lw, lh)
+        };
+        let Some(mut layer) = layer else {
+            self.draw_item_base(fs, pixmap, item);
+            return;
+        };
+        let shifted = shift_item(item, -ox, -oy);
+        self.draw_item_base(fs, &mut layer, &shifted);
+        let (lw_us, lh_us) = (lw as usize, lh as usize);
+        let mut pixels = layer_pixels(&layer);
+        // Image border-radius clip.
+        if let DisplayItem::Image(img) = item {
+            if img.radius > 0.5 {
+                let r = img.radius.min(bw / 2.0).min(bh / 2.0);
+                for y in 0..lh_us {
+                    for x in 0..lw_us {
+                        let px = x as f32 + ox;
+                        let py = y as f32 + oy;
+                        let cx = px.clamp(bx + r, bx + bw - r);
+                        let cy = py.clamp(by + r, by + bh - r);
+                        if (px - cx).powi(2) + (py - cy).powi(2) > r * r
+                            || px < bx
+                            || px > bx + bw
+                            || py < by
+                            || py > by + bh
+                        {
+                            pixels[y * lw_us + x][3] = 0;
+                        }
+                    }
+                }
+            }
+        }
+        // Shadows (under the item; inset shadows over it).
+        let mut all_shadows: Vec<Shadow> = shadows.clone();
+        for filter in &filters {
+            if let FilterFn::DropShadow(s) = filter {
+                all_shadows.push(*s);
+            }
+        }
+        let mut shadow_layer = vec![[0u8; 4]; lw_us * lh_us];
+        for shadow in all_shadows.iter().rev() {
+            let mut silhouette = vec![[0u8; 4]; lw_us * lh_us];
+            for y in 0..lh_us {
+                for x in 0..lw_us {
+                    let sx = x as i32 - shadow.dx.round() as i32;
+                    let sy = y as i32 - shadow.dy.round() as i32;
+                    if sx >= 0 && sy >= 0 && (sx as usize) < lw_us && (sy as usize) < lh_us {
+                        let a = pixels[sy as usize * lw_us + sx as usize][3];
+                        if a > 0 {
+                            silhouette[y * lw_us + x] = [
+                                shadow.color[0],
+                                shadow.color[1],
+                                shadow.color[2],
+                                (u32::from(a) * u32::from(shadow.color[3]) / 255) as u8,
+                            ];
+                        }
+                    }
+                }
+            }
+            if shadow.spread > 0.5 {
+                // Spread dilates the silhouette (box blur of the
+                // alpha, thresholded back up).
+                let mut spread_layer = silhouette.clone();
+                box_blur(
+                    &mut spread_layer,
+                    lw_us,
+                    lh_us,
+                    shadow.spread.round() as usize,
+                );
+                for (dst, src) in silhouette.iter_mut().zip(spread_layer.iter()) {
+                    if src[3] > dst[3] {
+                        *dst = *src;
+                    }
+                }
+            }
+            if shadow.blur > 0.5 {
+                box_blur(
+                    &mut silhouette,
+                    lw_us,
+                    lh_us,
+                    (shadow.blur / 2.0).round().max(1.0) as usize,
+                );
+            }
+            if shadow.inset {
+                // Inset: shadow falls inside the box, strongest
+                // at the edges: alpha is the inverse of the
+                // (offset, blurred) silhouette inside the box.
+                for y in 0..lh_us {
+                    for x in 0..lw_us {
+                        let px = x as f32 + ox;
+                        let py = y as f32 + oy;
+                        if px < bx || px > bx + bw || py < by || py > by + bh {
+                            continue;
+                        }
+                        let idx = y * lw_us + x;
+                        let a = ((255 - u32::from(silhouette[idx][3])) * u32::from(shadow.color[3])
+                            / 255) as u8;
+                        if a > 0 {
+                            let dst = &mut pixels[idx];
+                            let inv = 255 - u32::from(a);
+                            for (d, s) in dst.iter_mut().zip(shadow.color).take(3) {
+                                *d = ((u32::from(*d) * inv + u32::from(s) * u32::from(a)) / 255)
+                                    as u8;
+                            }
+                            dst[3] = dst[3].max(a);
+                        }
+                    }
+                }
+            } else {
+                for (dst, src) in shadow_layer.iter_mut().zip(silhouette.iter()) {
+                    let a = u32::from(src[3]);
+                    if a > 0 {
+                        let inv = 255 - a;
+                        for c in 0..3 {
+                            dst[c] =
+                                ((u32::from(dst[c]) * inv + u32::from(src[c]) * a) / 255) as u8;
+                        }
+                        dst[3] = (u32::from(dst[3]) + a * (255 - u32::from(dst[3])) / 255) as u8;
+                    }
+                }
+            }
+        }
+        // Colour filters + blur on the item itself.
+        for filter in &filters {
+            match filter {
+                FilterFn::Blur(r) => {
+                    box_blur(
+                        &mut pixels,
+                        lw_us,
+                        lh_us,
+                        (r / 2.0).round().max(1.0) as usize,
+                    );
+                }
+                FilterFn::DropShadow(_) => {}
+                other => {
+                    for px in pixels.iter_mut() {
+                        if px[3] > 0 {
+                            *px = other.apply_pixel(*px);
+                        }
+                    }
+                }
+            }
+        }
+        // Clip-path.
+        if let Some(clip) = &clip {
+            for y in 0..lh_us {
+                for x in 0..lw_us {
+                    if !clip.contains(bx, by, bw, bh, x as f32 + ox, y as f32 + oy) {
+                        pixels[y * lw_us + x][3] = 0;
+                        shadow_layer[y * lw_us + x][3] = 0;
+                    }
+                }
+            }
+        }
+        // Mask gradient: alpha scaled by mask luminance/alpha.
+        if let Some(mask) = &mask_gradient {
+            for y in 0..lh_us {
+                for x in 0..lw_us {
+                    let fx = (x as f32 + ox - bx) / bw.max(1.0);
+                    let fy = (y as f32 + oy - by) / bh.max(1.0);
+                    let m = mask.sample(fx, fy);
+                    let lum =
+                        (u32::from(m[0]) * 299 + u32::from(m[1]) * 587 + u32::from(m[2]) * 114)
+                            / 1000;
+                    let factor = lum * u32::from(m[3]) / 255;
+                    let idx = y * lw_us + x;
+                    pixels[idx][3] = (u32::from(pixels[idx][3]) * factor / 255) as u8;
+                    shadow_layer[idx][3] = (u32::from(shadow_layer[idx][3]) * factor / 255) as u8;
+                }
+            }
+        }
+        // Mask image: stretched over the item box, alpha
+        // scaled by luminance x alpha (mask-mode: match-source
+        // approximated as luminance for raster images).
+        if let Some(mask) = &mask_image {
+            if mask.width > 0 && mask.height > 0 {
+                for y in 0..lh_us {
+                    for x in 0..lw_us {
+                        let fx = ((x as f32 + ox - bx) / bw.max(1.0)).clamp(0.0, 0.999);
+                        let fy = ((y as f32 + oy - by) / bh.max(1.0)).clamp(0.0, 0.999);
+                        let mx = (fx * mask.width as f32) as usize;
+                        let my = (fy * mask.height as f32) as usize;
+                        let i = (my * mask.width as usize + mx) * 4;
+                        if i + 3 < mask.rgba.len() {
+                            let lum = (u32::from(mask.rgba[i]) * 299
+                                + u32::from(mask.rgba[i + 1]) * 587
+                                + u32::from(mask.rgba[i + 2]) * 114)
+                                / 1000;
+                            let factor = lum * u32::from(mask.rgba[i + 3]) / 255;
+                            let idx = y * lw_us + x;
+                            pixels[idx][3] = (u32::from(pixels[idx][3]) * factor / 255) as u8;
+                            shadow_layer[idx][3] =
+                                (u32::from(shadow_layer[idx][3]) * factor / 255) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        // Composite shadow under item.
+        for (dst, src) in shadow_layer.iter_mut().zip(pixels.iter()) {
+            let a = u32::from(src[3]);
+            if a > 0 {
+                let inv = 255 - a;
+                for c in 0..3 {
+                    dst[c] = ((u32::from(dst[c]) * inv + u32::from(src[c]) * a) / 255) as u8;
+                }
+                dst[3] = (u32::from(dst[3]) + a * (255 - u32::from(dst[3])) / 255) as u8;
+            }
+        }
+        let composed = shadow_layer;
+        // Transform: matrix is local to the item box; conjugate
+        // into page space. Sample inverse per destination pixel.
+        let page_matrix = transform.map(|m| {
+            Transform::translate(bx, by)
+                .then(m)
+                .then(Transform::translate(-bx, -by))
+        });
+        let inverse = page_matrix.and_then(|m| {
+            let [a, b, c, d, e, f] = m.0;
+            let det = a * d - b * c;
+            if det.abs() < 1e-9 {
+                None
+            } else {
+                Some(Transform([
+                    d / det,
+                    -b / det,
+                    -c / det,
+                    a / det,
+                    (c * f - d * e) / det,
+                    (b * e - a * f) / det,
+                ]))
+            }
+        });
+        let pw = pixmap.width() as i32;
+        let ph = pixmap.height() as i32;
+        // Destination bounds: layer box, transformed corners.
+        let (mut dx0, mut dy0, mut dx1, mut dy1) = (ox, oy, ox + lw as f32, oy + lh as f32);
+        if let Some(m) = page_matrix {
+            let corners = [
+                m.apply(ox, oy),
+                m.apply(ox + lw as f32, oy),
+                m.apply(ox, oy + lh as f32),
+                m.apply(ox + lw as f32, oy + lh as f32),
+            ];
+            dx0 = corners.iter().map(|c| c.0).fold(f32::MAX, f32::min);
+            dy0 = corners.iter().map(|c| c.1).fold(f32::MAX, f32::min);
+            dx1 = corners.iter().map(|c| c.0).fold(f32::MIN, f32::max);
+            dy1 = corners.iter().map(|c| c.1).fold(f32::MIN, f32::max);
+        }
+        let x_start = (dx0.floor() as i32).max(0);
+        let y_start = (dy0.floor() as i32).max(0);
+        let x_end = (dx1.ceil() as i32).min(pw);
+        let y_end = (dy1.ceil() as i32).min(ph);
+        let dest = pixmap.pixels_mut();
+        for py in y_start..y_end {
+            for px in x_start..x_end {
+                let (sx, sy) = match inverse {
+                    Some(inv) => inv.apply(px as f32 + 0.5, py as f32 + 0.5),
+                    None => (px as f32 + 0.5, py as f32 + 0.5),
+                };
+                let lx = (sx - ox).floor() as i32;
+                let ly = (sy - oy).floor() as i32;
+                if lx < 0 || ly < 0 || lx as usize >= lw_us || ly as usize >= lh_us {
+                    continue;
+                }
+                let src = composed[ly as usize * lw_us + lx as usize];
+                let a = u32::from(src[3]);
+                if a == 0 {
+                    continue;
+                }
+                let idx = (py * pw + px) as usize;
+                let dst = dest[idx];
+                let mut out = [0u8; 4];
+                for c in 0..3 {
+                    let dst_c = [dst.red(), dst.green(), dst.blue()][c];
+                    let blended = match &blend {
+                        Some(mode) => (blend_channel(
+                            mode,
+                            f32::from(dst_c) / 255.0,
+                            f32::from(src[c]) / 255.0,
+                        ) * 255.0)
+                            .round()
+                            .clamp(0.0, 255.0) as u8,
+                        None => src[c],
+                    };
+                    out[c] = ((u32::from(dst_c) * (255 - a) + u32::from(blended) * a) / 255) as u8;
+                }
+                out[3] = 255;
+                dest[idx] = tiny_skia::PremultipliedColorU8::from_rgba(out[0], out[1], out[2], 255)
+                    .unwrap_or(tiny_skia::PremultipliedColorU8::TRANSPARENT);
+            }
+        }
+    }
+
+    fn draw_item_base(
+        &mut self,
+        fs: &mut FontSystem,
+        pixmap: &mut tiny_skia::Pixmap,
+        item: &DisplayItem,
+    ) {
+        match item {
+            DisplayItem::Glyph(g) => self.draw_glyph(fs, pixmap, g),
+            DisplayItem::Rect(r) => draw_rect(pixmap, r),
+            DisplayItem::Image(img) => draw_image(pixmap, img),
+        }
+    }
+}
+
+fn draw_rect(pixmap: &mut tiny_skia::Pixmap, r: &hayate_kumihan::RectPlacement) {
+    if r.w <= 0.0 || r.h <= 0.0 {
+        return;
+    }
+    if let Some(gradient) = r.gradient() {
+        // Per-pixel gradient sampling (boxes are page-bounded).
+        let pw = pixmap.width() as i32;
+        let ph = pixmap.height() as i32;
+        let radii = effective_radii(r);
+        let pixels = pixmap.pixels_mut();
+        let x0 = r.x.floor() as i32;
+        let y0 = r.y.floor() as i32;
+        let x1 = (r.x + r.w).ceil() as i32;
+        let y1 = (r.y + r.h).ceil() as i32;
+        for py in y0..y1 {
+            for px in x0..x1 {
+                if px < 0 || py < 0 || px >= pw || py >= ph {
+                    continue;
+                }
+                if !inside_rounded(r.x, r.y, r.w, r.h, radii, px as f32 + 0.5, py as f32 + 0.5) {
+                    continue;
+                }
+                let fx = (px as f32 + 0.5 - r.x) / r.w;
+                let fy = (py as f32 + 0.5 - r.y) / r.h;
+                let color = gradient.sample(fx, fy);
+                let a = u32::from(color[3]);
+                if a == 0 {
+                    continue;
+                }
+                let idx = (py * pw + px) as usize;
+                let dst = pixels[idx];
+                let inv = 255 - a;
+                let out = [
+                    ((u32::from(dst.red()) * inv + u32::from(color[0]) * a) / 255) as u8,
+                    ((u32::from(dst.green()) * inv + u32::from(color[1]) * a) / 255) as u8,
+                    ((u32::from(dst.blue()) * inv + u32::from(color[2]) * a) / 255) as u8,
+                ];
+                let out_a = (a + u32::from(dst.alpha()) * inv / 255) as u8;
+                pixels[idx] =
+                    tiny_skia::PremultipliedColorU8::from_rgba(out[0], out[1], out[2], out_a)
+                        .unwrap_or(tiny_skia::PremultipliedColorU8::TRANSPARENT);
+            }
+        }
+        return;
+    }
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color_rgba8(r.color[0], r.color[1], r.color[2], r.color[3]);
+    paint.anti_alias = true;
+    let radii = effective_radii(r);
+    if radii.iter().any(|rad| *rad > 0.5) {
+        let path = rounded_rect_path(r.x, r.y, r.w, r.h, radii);
+        if let Some(path) = path {
+            pixmap.fill_path(
+                &path,
+                &paint,
+                tiny_skia::FillRule::Winding,
+                tiny_skia::Transform::identity(),
+                None,
+            );
+        }
+    } else if let Some(rect) = tiny_skia::Rect::from_xywh(r.x, r.y, r.w, r.h) {
+        pixmap.fill_rect(rect, &paint, tiny_skia::Transform::identity(), None);
+    }
+}
+
+fn effective_radii(r: &hayate_kumihan::RectPlacement) -> [f32; 4] {
+    if r.radii.iter().any(|rad| *rad > 0.0) {
+        r.radii
+    } else {
+        [r.radius; 4]
+    }
+}
+
+fn inside_rounded(x: f32, y: f32, w: f32, h: f32, radii: [f32; 4], px: f32, py: f32) -> bool {
+    if px < x || px > x + w || py < y || py > y + h {
+        return false;
+    }
+    // Corner checks (TL, TR, BR, BL).
+    let corners = [
+        (
+            radii[0],
+            x + radii[0],
+            y + radii[0],
+            px < x + radii[0] && py < y + radii[0],
+        ),
+        (
+            radii[1],
+            x + w - radii[1],
+            y + radii[1],
+            px > x + w - radii[1] && py < y + radii[1],
+        ),
+        (
+            radii[2],
+            x + w - radii[2],
+            y + h - radii[2],
+            px > x + w - radii[2] && py > y + h - radii[2],
+        ),
+        (
+            radii[3],
+            x + radii[3],
+            y + h - radii[3],
+            px < x + radii[3] && py > y + h - radii[3],
+        ),
+    ];
+    for (rad, cx, cy, in_corner) in corners {
+        if in_corner && rad > 0.0 && (px - cx).powi(2) + (py - cy).powi(2) > rad * rad {
+            return false;
+        }
+    }
+    true
+}
+
+fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, radii: [f32; 4]) -> Option<tiny_skia::Path> {
+    let max_r = (w / 2.0).min(h / 2.0);
+    let [tl, tr, br, bl] = radii.map(|r| r.clamp(0.0, max_r));
+    let mut pb = tiny_skia::PathBuilder::new();
+    pb.move_to(x + tl, y);
+    pb.line_to(x + w - tr, y);
+    pb.quad_to(x + w, y, x + w, y + tr);
+    pb.line_to(x + w, y + h - br);
+    pb.quad_to(x + w, y + h, x + w - br, y + h);
+    pb.line_to(x + bl, y + h);
+    pb.quad_to(x, y + h, x, y + h - bl);
+    pb.line_to(x, y + tl);
+    pb.quad_to(x, y, x + tl, y);
+    pb.close();
+    pb.finish()
+}
+
+fn apply_backdrop_filter(pixmap: &mut tiny_skia::Pixmap, r: &hayate_kumihan::RectPlacement) {
+    let pw = pixmap.width() as usize;
+    let ph = pixmap.height() as usize;
+    let x0 = (r.x.floor() as i32).max(0) as usize;
+    let y0 = (r.y.floor() as i32).max(0) as usize;
+    let x1 = ((r.x + r.w).ceil() as i32).clamp(0, pw as i32) as usize;
+    let y1 = ((r.y + r.h).ceil() as i32).clamp(0, ph as i32) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let (w, h) = (x1 - x0, y1 - y0);
+    let mut region: Vec<[u8; 4]> = Vec::with_capacity(w * h);
+    {
+        let pixels = pixmap.pixels();
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = pixels[y * pw + x];
+                region.push([p.red(), p.green(), p.blue(), 255]);
+            }
+        }
+    }
+    for filter in r.backdrop_filter() {
+        match filter {
+            FilterFn::Blur(radius) => {
+                box_blur(&mut region, w, h, (radius / 2.0).round().max(1.0) as usize);
+            }
+            FilterFn::DropShadow(_) => {}
+            other => {
+                for px in region.iter_mut() {
+                    *px = other.apply_pixel(*px);
+                }
+            }
+        }
+    }
+    let pixels = pixmap.pixels_mut();
+    for (i, px) in region.iter().enumerate() {
+        let x = x0 + i % w;
+        let y = y0 + i / w;
+        pixels[y * pw + x] = tiny_skia::PremultipliedColorU8::from_rgba(px[0], px[1], px[2], 255)
+            .unwrap_or(tiny_skia::PremultipliedColorU8::TRANSPARENT);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_while_drawing_returns_a_white_pixel() {
+        let pixmap = catch_render(|| panic!("injected render fault"));
+        assert_eq!((pixmap.width(), pixmap.height()), (1, 1));
+        assert_eq!(pixmap.pixels()[0].alpha(), 255);
+    }
+}
