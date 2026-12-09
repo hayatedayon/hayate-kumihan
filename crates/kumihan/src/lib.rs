@@ -86,8 +86,8 @@ pub use epub::{
     authors_display, chapter_plain_text, list_renditions, normalize_role, open_with_options,
     parse_chapter, AccessibilityMetadata, Block, Book, Chapter, Cover, Creator, ElemRef,
     ElemSummary, FixedLayoutImage, FixedLayoutPage, GuideEntry, ImageInfo, Inline, InlineContext,
-    MediaOverlay, Metadata, OpenOptions, OverlayClip, PageProgressionDirection, PageSpreadSide,
-    ParsedChapter, PublicationRendition, Rendition, SemanticEntry, TocEntry,
+    MediaOverlay, Metadata, NonLinear, OpenOptions, OverlayClip, PageProgressionDirection,
+    PageSpreadSide, ParsedChapter, PublicationRendition, Rendition, SemanticEntry, TocEntry,
 };
 pub use export::{
     book_ssml, chapter_ssml, cover_image, cover_thumbnail_png, export_calibre_opf, export_cbz,
@@ -111,11 +111,11 @@ pub use reading::{
     is_read_page, is_weak_heading_label, joins_spread, locate_book_page, matching_display_preset,
     max_pane_width, normalize_display_preset_name, overwrite_display_preset, page_excerpt,
     page_labels, pages_left_in_book, pages_left_in_chapter, query_from_selection, reading_progress,
-    reflow_pane_width, relative_luminance, rename_display_preset, speech_segments,
-    speech_segments_text, split_minutes, spread_for_page, spread_gutter, spread_layout,
-    tidy_excerpt, DictionaryContext, DisplayPreset, DisplayValues, PageLabel, PageLabelSource,
-    PageWidthMode, ReadingAnchor, ReadingPace, ReadingProgress, SpeechSegment, Spread,
-    SpreadDirection, SpreadOptions, SpreadPlacement, Theme, ThemePreset, Typography,
+    reading_progress_with, reflow_pane_width, relative_luminance, rename_display_preset,
+    speech_segments, speech_segments_text, split_minutes, spread_for_page, spread_gutter,
+    spread_layout, tidy_excerpt, DictionaryContext, DisplayPreset, DisplayValues, PageLabel,
+    PageLabelSource, PageWidthMode, ReadingAnchor, ReadingPace, ReadingProgress, SpeechSegment,
+    Spread, SpreadDirection, SpreadOptions, SpreadPlacement, Theme, ThemePreset, Typography,
     TypographyPreset, DEFAULT_PACE_CHARS_PER_MINUTE, DEFAULT_PACE_CHARS_PER_PAGE,
     MAX_DISPLAY_PRESETS, MAX_DISPLAY_PRESET_NAME_CHARS, MAX_EXCERPT_CHARS, MAX_LINE_CHARS,
     MAX_SELECTION_QUERY_CHARS, MIN_BOOK_PANE_WIDTH, MIN_COMPONENT_CONTRAST,
@@ -228,6 +228,13 @@ pub struct LayoutSettings {
     /// serial layout. Output is identical either way, and this
     /// value is not part of the layout cache key.
     pub max_layout_threads: usize,
+    /// Whether chapters with spine `linear="no"` are laid out by
+    /// [`Engine::layout`]. The default, [`NonLinear::OutOfFlow`],
+    /// leaves them out. [`NonLinear::InFlow`] lays out every
+    /// chapter in spine order, like Hayate Reader. It is part of
+    /// the cache key, so changing it never reuses pages laid out
+    /// under the other value.
+    pub non_linear: NonLinear,
 }
 
 /// A highlighted char range in one chapter.
@@ -265,6 +272,7 @@ impl Default for LayoutSettings {
             override_css_color: false,
             highlights: Vec::new(),
             max_layout_threads: 0,
+            non_linear: NonLinear::OutOfFlow,
         }
     }
 }
@@ -609,7 +617,9 @@ impl Engine {
     }
 
     /// Lay out the whole book into pages of display-list items.
-    /// Each chapter starts on a new page.
+    /// Each chapter starts on a new page. Chapters with spine
+    /// `linear="no"` are skipped unless
+    /// [`LayoutSettings::non_linear`] is [`NonLinear::InFlow`].
     ///
     /// Chapters not already in the incremental cache are
     /// typeset in parallel across worker threads when the book
@@ -641,7 +651,7 @@ impl Engine {
             .chapters
             .iter()
             .enumerate()
-            .filter(|(_, chapter)| chapter.linear)
+            .filter(|(_, chapter)| settings.non_linear.includes(chapter))
             .map(|(i, _)| i)
             .collect();
         let misses: Vec<usize> = linear
@@ -3699,6 +3709,280 @@ mod linear_tests {
         // Search covers the main flow only.
         assert!(engine.search(&book, "注釈").is_empty());
         assert_eq!(engine.search(&book, "本文").len(), 1);
+    }
+
+    fn chapter(href: &str, text: &str, linear: bool) -> Chapter {
+        Chapter {
+            href: href.to_string(),
+            xhtml: format!("<html><body><p>{text}</p></body></html>"),
+            linear,
+            ..Default::default()
+        }
+    }
+
+    /// Chapter 1 is non-linear. Every chapter holds enough text
+    /// for several pages at `small()`.
+    fn flow_book() -> Book {
+        let body = |c: &str| c.repeat(60);
+        Book {
+            chapters: vec![
+                chapter("c1.xhtml", &body("本文です。"), true),
+                chapter("notes.xhtml", &body("注釈です。"), false),
+                chapter("c2.xhtml", &body("続きです。"), true),
+                chapter("c3.xhtml", &body("終わりです。"), true),
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn small() -> LayoutSettings {
+        LayoutSettings {
+            page_width: 400.0,
+            page_height: 400.0,
+            margin: 40.0,
+            font_size: 40.0,
+            ..LayoutSettings::default()
+        }
+    }
+
+    fn in_flow(settings: LayoutSettings) -> LayoutSettings {
+        LayoutSettings {
+            non_linear: NonLinear::InFlow,
+            ..settings
+        }
+    }
+
+    // Hayate Reader's `computeProgress` and `isFinished`
+    // (src/reader/readingState.ts), written out here so the
+    // numbers can be compared with this crate's.
+    fn reader_progress(current_page: usize, total_pages: usize) -> f64 {
+        if total_pages <= 1 {
+            return 0.0;
+        }
+        (current_page as f64 / (total_pages - 1) as f64).clamp(0.0, 1.0)
+    }
+
+    fn reader_is_finished(current_page: usize, total_pages: usize, complete: bool) -> bool {
+        complete && total_pages > 1 && current_page + 1 >= total_pages
+    }
+
+    fn pages_per_chapter(pages: &[Page], chapters: usize) -> Vec<Option<usize>> {
+        (0..chapters)
+            .map(|i| {
+                let n = pages.iter().filter(|p| p.chapter_index == i).count();
+                (n > 0).then_some(n)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn default_is_out_of_flow_and_matches_explicit() {
+        assert_eq!(LayoutSettings::default().non_linear, NonLinear::OutOfFlow);
+        assert_eq!(SearchOptions::default().non_linear, NonLinear::OutOfFlow);
+        let book = flow_book();
+        let mut engine = Engine::new();
+        let default_pages = engine.layout(&book, &small());
+        let explicit = LayoutSettings {
+            non_linear: NonLinear::OutOfFlow,
+            ..small()
+        };
+        let explicit_pages = engine.layout(&book, &explicit);
+        let key = |pages: &[Page]| -> Vec<(usize, usize, usize)> {
+            pages
+                .iter()
+                .map(|p| (p.chapter_index, p.char_start, p.char_end))
+                .collect()
+        };
+        assert_eq!(key(&default_pages), key(&explicit_pages));
+        assert!(default_pages.iter().all(|p| p.chapter_index != 1));
+    }
+
+    #[test]
+    fn in_flow_lays_out_every_chapter_in_spine_order() {
+        let book = flow_book();
+        let mut engine = Engine::new();
+        let out = engine.layout(&book, &small());
+        let inside = engine.layout(&book, &in_flow(small()));
+        // Chapter order follows the spine and each chapter is contiguous.
+        let order: Vec<usize> = inside.iter().map(|p| p.chapter_index).collect();
+        assert!(order.windows(2).all(|w| w[0] <= w[1]), "{order:?}");
+        let counts = pages_per_chapter(&inside, 4);
+        assert!(
+            counts.iter().all(|c| c.is_some_and(|n| n > 1)),
+            "{counts:?}"
+        );
+        // The other chapters are laid out exactly as before; only
+        // the non-linear chapter's pages are added.
+        let notes = counts[1].unwrap();
+        assert_eq!(inside.len(), out.len() + notes);
+        let without_notes: Vec<_> = inside.iter().filter(|p| p.chapter_index != 1).collect();
+        assert_eq!(without_notes.len(), out.len());
+        for (a, b) in without_notes.iter().zip(&out) {
+            assert_eq!(
+                (a.chapter_index, a.char_start, a.char_end),
+                (b.chapter_index, b.char_start, b.char_end)
+            );
+        }
+    }
+
+    #[test]
+    fn in_flow_search_covers_every_chapter() {
+        let book = flow_book();
+        let engine = Engine::new();
+        let in_flow = SearchOptions {
+            non_linear: NonLinear::InFlow,
+            ..SearchOptions::default()
+        };
+        assert!(engine.search(&book, "注釈").is_empty());
+        let hits = engine.search_with_options(&book, "注釈", &in_flow).unwrap();
+        assert_eq!(hits.len(), 60);
+        assert!(hits.iter().all(|h| h.chapter_index == 1));
+        // Hits come in spine order across the whole book.
+        let all = engine.search_with_options(&book, "です", &in_flow).unwrap();
+        let chapters: Vec<usize> = all.iter().map(|h| h.chapter_index).collect();
+        assert!(chapters.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(all.len(), 240);
+        assert_eq!(engine.search(&book, "です").len(), 180);
+        // A chapter window still applies.
+        let window = SearchOptions {
+            chapter_start: 1,
+            chapter_end: Some(2),
+            ..in_flow
+        };
+        assert_eq!(
+            engine
+                .search_with_options(&book, "です", &window)
+                .unwrap()
+                .len(),
+            60
+        );
+    }
+
+    #[test]
+    fn in_flow_progress_matches_hayate_reader() {
+        let book = flow_book();
+        let mut engine = Engine::new();
+        let settings = in_flow(small());
+        let pages = engine.layout(&book, &settings);
+        let counts = pages_per_chapter(&pages, book.chapters.len());
+        let total = pages.len();
+        for (page_index, page) in pages.iter().enumerate() {
+            // The page number of every position agrees with
+            // Reader's `computeBookPosition`: chapters are
+            // counted in spine order and the non-linear one is
+            // one of them.
+            let reader = reading::compute_book_position(
+                &counts,
+                book.chapters.len(),
+                page.chapter_index,
+                page_index
+                    - pages
+                        .iter()
+                        .position(|p| p.chapter_index == page.chapter_index)
+                        .unwrap(),
+            );
+            assert_eq!(reader.current_page, page_index);
+            assert_eq!(reader.total_pages, total);
+            assert!(reader.is_page_count_complete);
+            assert_eq!(
+                reading::locate_book_page(&counts, book.chapters.len(), page_index),
+                Some((
+                    page.chapter_index,
+                    page_index
+                        - pages
+                            .iter()
+                            .position(|p| p.chapter_index == page.chapter_index)
+                            .unwrap()
+                ))
+            );
+            let progress = reading::reading_progress_with(
+                &book,
+                page.chapter_index,
+                page.char_start,
+                Some(&pages),
+                NonLinear::InFlow,
+            );
+            assert_eq!(progress.page_index, Some(page_index));
+            assert_eq!(progress.total_pages, Some(total));
+            assert_eq!(progress.remaining_pages, Some(total - 1 - page_index));
+            // Reader's saved `progress` and `finished`, from the page number.
+            let saved = reader_progress(page_index, total);
+            assert!((0.0..=1.0).contains(&saved));
+            assert_eq!(
+                reader_is_finished(page_index, total, true),
+                page_index + 1 >= total
+            );
+        }
+        // Reader's progress is 0 at the first page and 1 at the last.
+        assert_eq!(reader_progress(0, total), 0.0);
+        assert_eq!(reader_progress(total - 1, total), 1.0);
+        // Character totals count the non-linear chapter too.
+        let chars = |i: usize| epub::chapter_plain_text(&book.chapters[i]).chars().count();
+        let all: usize = (0..4).map(chars).sum();
+        let at_notes =
+            reading::reading_progress_with(&book, 1, 10, Some(&pages), NonLinear::InFlow);
+        assert_eq!(at_notes.total_chars, all);
+        assert_eq!(at_notes.chars_before, chars(0) + 10);
+        let last = reading::reading_progress_with(&book, 3, 0, Some(&pages), NonLinear::InFlow);
+        assert_eq!(last.chars_before, chars(0) + chars(1) + chars(2));
+        // The default counts the main flow only, and
+        // `reading_progress` keeps doing so.
+        let default = reading::reading_progress(&book, 3, 0, None);
+        assert_eq!(default.total_chars, all - chars(1));
+        assert_eq!(default.chars_before, chars(0) + chars(2));
+        let notes_default = reading::reading_progress(&book, 1, 10, None);
+        assert_eq!(notes_default.chars_before, chars(0));
+    }
+
+    #[test]
+    fn page_labels_count_across_the_non_linear_chapter_in_flow() {
+        let book = flow_book();
+        let mut engine = Engine::new();
+        let pages = engine.layout(&book, &in_flow(small()));
+        let labels = reading::page_labels(&book, &pages);
+        let numbers: Vec<String> = labels.iter().map(|l| l.label.clone()).collect();
+        let expected: Vec<String> = (1..=pages.len()).map(|n| n.to_string()).collect();
+        assert_eq!(numbers, expected);
+    }
+
+    #[test]
+    fn changing_non_linear_never_reuses_layouts() {
+        let book = flow_book();
+        let mut engine = Engine::new();
+        let out = small();
+        let inside = in_flow(small());
+        assert_ne!(
+            cache::settings_fingerprint(&out),
+            cache::settings_fingerprint(&inside)
+        );
+        // Persisted page boundaries made under one value are
+        // refused under the other.
+        let out_pages = engine.layout(&book, &out);
+        let saved = cache::PaginationCache::from_pages(&book, &out, &out_pages);
+        assert!(saved.matches(&book, &out));
+        assert!(!saved.matches(&book, &inside));
+        assert_eq!(
+            saved.check(&book, &inside),
+            Err(cache::CacheError::Mismatch)
+        );
+        // The in-memory per-chapter cache is split as well.
+        let before = engine.cached_chapters();
+        let in_pages = engine.layout(&book, &inside);
+        assert!(engine.cached_chapters() > before);
+        assert!(in_pages.len() > out_pages.len());
+        let restored = cache::PaginationCache::from_pages(&book, &inside, &in_pages);
+        assert!(restored.matches(&book, &inside));
+        assert!(!restored.matches(&book, &out));
+    }
+
+    #[test]
+    fn out_of_flow_fingerprint_is_unchanged() {
+        // The default must keep the value it had before the
+        // setting existed, so caches saved earlier stay valid.
+        assert_eq!(
+            cache::settings_fingerprint(&LayoutSettings::default()),
+            10355937012077498080
+        );
     }
 }
 
