@@ -1,0 +1,63 @@
+# AGENTS.md — hayate-kumihan
+
+日本語の本を組んで、画面に描ける形（表示リスト）にする Rust のライブラリ。
+EPUB・青空文庫・PDF・MOBI・KFX・DOCX・DjVu・CBZ などを開き、縦書きと横書きに組む。WebView は使わず、ネットワークにも出ない。
+このファイルはエージェント向けの要点だけをまとめたものです。利用者向けの説明は [README.md](README.md)、人向けの開発手順は [CONTRIBUTING.md](CONTRIBUTING.md) にあります。
+
+## 構成
+
+| 場所 | 役割 |
+| --- | --- |
+| `crates/kumihan`（`hayate-kumihan`） | ライブラリ本体。本を開き、組み、表示リストにする。検索・文字位置・CFI・しおり・読書の計算も持つ |
+| `crates/kumihan/src/epub.rs`・`css.rs`・`layout.rs` | EPUB と CBZ を開く処理、CSS の解釈、縦書き・横書きの組版 |
+| `crates/kumihan/src/display.rs` | 表示リストの型。公開する API の中心 |
+| `crates/kumihan/src/aozora.rs`・`formats.rs`・`mobi.rs`・`kfx.rs`・`pdf.rs`・`documents.rs`・`djvu.rs`・`calibre.rs` | EPUB 以外の形式を開く処理。結果は同じ `Book` の形（章の並び）にして、同じ経路で組む |
+| `crates/kumihan/src/cfi.rs`・`annotations.rs`・`compat.rs`・`shared.rs`・`search.rs`・`reading.rs`・`catalog.rs` | 保存する記録に関わる計算と、読書の計算 |
+| `crates/kumihan/src/export.rs` | EPUB・CBZ・DOCX・MOBI・PDF への書き出しと、OPDS の目録の解釈 |
+| `crates/kumihan/docs/` | セキュリティ対策の一覧（`security.md`）と EPUB の対応表（`epub-coverage.md`） |
+| `crates/render-tiny-skia`（`hayate-kumihan-render-tiny-skia`） | 表示リストを tiny-skia で描く参照の描画器 |
+| `crates/cli`（`hayate-kumihan-cli`） | 組版の結果を PNG にする確認用の CLI。ライブラリには含まれない |
+| `tools/` | テストと確認に使う見本をつくるツールと、CI の検査のツールを入れるスクリプト |
+
+## コマンド
+
+```sh
+cargo +1.96 check --workspace --locked --all-targets      # --no-default-features でも
+cargo +1.96 test --workspace --locked                   # --no-default-features でも
+cargo +stable clippy --workspace --all-targets --locked -- -D warnings
+cargo +stable fmt --check
+cargo deny check                                        # --all-features でも
+```
+
+- 変更したら、上のコマンドをすべて通すこと（CI と同じ）。
+- clippy は stable で動かす。ビルドとテストは最低の Rust の版（1.96）で動かす。`avif` の feature だけは Rust 1.100.1 以上が要るので、`cargo +1.100 clippy --workspace --all-targets --all-features --locked -- -D warnings` で調べる。
+- 確認用の CLI は `python3 tools/make_sample_epub.py sample.epub` で作った EPUB を、`cargo run -p hayate-kumihan-cli -- sample.epub page.png` で組んで PNG にする。組版を変えたら、見本を描いて目で見る。
+- 検査のツール（betterleaks・actionlint・shellcheck・zizmor）は `tools/install-ci-tools.sh` が、版を固定して公式のリリースから SHA-256 を照合して入れる。上げるときは版・資産の名前・SHA-256 を一緒に直す。GitHub Actions は commit SHA で固定する。`dtolnay/rust-toolchain` だけはタグが無く `@stable` のブランチは書き換えられるので、master のコミットで固定して `toolchain:` を入力で渡す。
+- 依存の更新は Dependabot が毎週で、minor と patch は CI が通ると自動でマージされる（コミットの決まりの例外は docs/RELEASING.md の「Dependabot の PR」）。メジャー更新は `-review` で終わるグループの確認用の PR（自動ではマージされない）として届くので、変更履歴を読んで手で 1 つずつ上げ、PR は閉じる。
+- 生成物には触らない。`target/`・`.tools/` は Git に入れない。
+
+## 必ず守ること
+
+1. **本のファイルは信頼できない入力。** 細工された本を開いても、ローカルファイルの読み取り・外部通信・メモリや CPU の枯渇・パニックによる異常終了が起きないようにする。展開する大きさには上限を設け（`epub.rs` の `MAX_ENTRY_BYTES`・`MAX_RESOURCE_BYTES`・`MAX_ZIP_ENTRIES` など。申告された大きさで先に断り、実際の展開も `take` で制限する）、XML の実体は定義済みの 5 つと数値参照だけを解いて、DOCTYPE で宣言された実体は展開しない（`epub.rs` の `decode_entities`）。表示項目は 1 回の組版で 200 万（`layout.rs` の `MAX_DISPLAY_ITEMS`）、ページは 10 万、画像は 1 辺 8192px と確保 128 MiB で打ち切る（`layout.rs` の `decode_image`）。形式を足すときは、同じ種類の上限を置き、`security.md` の表に行を足し、壊した本を開いても落ちないことを確かめるテスト（`lib.rs` の `mutated_book_formats_never_panic`）の元になる自前のシードにも足す。上限を緩めるときは、理由を `security.md` に書く。
+2. **公開の入口は、パニックで落ちない。** 本を開く公開関数（`open_*`・`parse_*_book`・`list_renditions`・`open_book_info`・`load_book_resource`）は `catch_unwind` で受けて `Error::Panicked` にし（`epub.rs` の `guard`）、`Engine` の組版の入口は空のページを返し（`lib.rs` の `catch_panic`。メッセージは `take_layout_errors` で取る）、`Renderer::render` は 1x1 の白を返す。新しい公開関数も同じ入口を通す。入力から届く場所に、`unwrap`・`expect`・範囲外になりうる添字を置かない。
+3. **ネットワークに出ず、本の外のファイルを読まず、スクリプトを実行しない。** ネットワークの API を持たない。CSS の `@import`・`url()`、フォントの外部 URL、SVG の `href`（パス・`file://`・`http://`）は解決しない。リンクは `http`・`https`・`mailto`・`tel` だけを残し、`javascript:` など危険なスキームはリンクごと落とす。このクレートの `unsafe` は、SVG 内の文字のためにシステムフォントを mmap する 1 か所だけで、増やさない。
+4. **保存した記録の意味になる計算は、公開後に変えない。** アプリが保存した読書位置・しおり・マーカーが指す場所は、文字位置の数え方（Hayate Reader の定義は、章の包みの下のテキストノードを文書の順に UTF-16 の単位で数え、`rt`・`rp`・`script`・`style`・`title` を除く。このライブラリは章の本文を Unicode のスカラー値で数え、`compat.rs` の `TextPositionMap` が両者を結ぶ）、CFI の作り方と読み方（`cfi.rs`）、本の指紋（`shared.rs` の `v1`。`shared_book_fingerprint`）、青空文庫の識別子（`shared_aozora_identifier`）、役割コードの正規化（`epub.rs` の `normalize_role`）で決まる。変えると、保存した記録が別の場所を指す。しおりとマーカーの JSON（`annotations.rs`）は、欄を足すだけでも `ANNOTATION_FORMAT_VERSION` を上げ、旧版を読めるようにする。変えるときは Y を上げ、旧版で保存した記録を移す方法を書く（docs/RELEASING.md の「保存した記録の意味になる計算」）。指紋の定義は Hayate Reader・Hayate Library と同じにし、変えるときは版（`v1`）を上げる。Hayate Reader・Hayate Library と同じ結果を出すことになっている計算は、両方の `shared-format/vectors/` の見本と同じ結果になるかを変える前に確かめる。
+5. **公開する API を変えるときは、使う側への影響を書く。** 表示リストの型（`display.rs`）・`Engine`・`LayoutSettings`・`Book` など、公開している型と関数を変えると、使うアプリが壊れる。0.x の間は Y を上げ、リリースノートの「更新の前に」に直し方を書く（docs/RELEASING.md）。変えたら、同じワークスペースの `render-tiny-skia`・`cli` と、README の使い方の例を直し、3 つのクレートがビルドできることを確かめる。
+6. **最低の Rust の版は 1.96。** `Cargo.toml` の `rust-version`、CI の Test ジョブ、README、CONTRIBUTING、AGENTS で揃える。上げるのは、依存の更新に必要になったときだけで、必要な最小の値にする。`avif` の feature は既定では無効（`default = ["djvu"]`）で、av1oxide が Rust 1.100.1 を要する。既定の feature と `--no-default-features` の両方で、ビルドとテストが通ること。
+7. **依存を足すときは `cargo deny` を通す。** `cargo deny check` と `cargo deny --all-features check` を通し、`deny.toml` のライセンスの許可を広げない。許可しているのは MIT で再配布できるものだけで、強いコピーレフトや、UnRAR のような OSI でないライセンスを持ち込む依存は足さない。足した理由は `Cargo.toml` のコメントに書く。
+
+## 書き方
+
+- インデントは 4、UTF-8 / LF。`cargo +stable fmt` に従う。
+- コメントと doc コメントは日本語で、既存のスタイル（なぜそう書いたかを説明する短い段落）に合わせる。型の注釈・URL・識別子はそのまま書く。取り込んだ英語のコメントは、その箇所を大きく直すときに日本語にし、小さな直しでは周りに合わせて英語のままでよい。
+- テストは各モジュールの `#[cfg(test)]` と `crates/kumihan/tests/`。変更に合わせて追加・更新する。テストが使うフォントは `crates/kumihan/tests/fonts/` の `HayateTestSerif.ttf` で、OS のフォントに頼らない。
+- 日本語の文書（`README.md`・`CONTRIBUTING.md`・`docs/*.md` など）を書く・直すときは [tsuzuri](https://github.com/MaryCache/tsuzuri)（スキル）で行う。新しく書く文章は「書く」、既存の文章の直しは「人の文を読む」の手順に従う。文をまとめて書いてから記録せず、一文ずつ執筆意図を先に決める。言い回しの硬さは読み手で決める（README のような利用者向けは「読める」「使える」のような平易な言い方、仕様や手順は正確さを優先。一律に「〜することができる」「使用できる」にそろえない）。言い回しの推敲（yomiyasu）は tsuzuri の手順の中で行い、yomiyasu だけで済ませない。tsuzuri の記録（`*.tsuzuri/`）はコミットしない。
+- 英語の文書は日本語が固まってから書き、節・項目・条件をそろえ、両言語を同じ変更で更新する。突き合わせの手順は [リリースの手順](docs/RELEASING.md) の「英語の文書」に従う。
+- 利用者に見える変更を含む PR では、`README.md` と `README.en.md` の両方を更新する。
+- 構成、開発コマンド、CI のジョブを変えたら、[CONTRIBUTING.md](CONTRIBUTING.md) を更新する。
+
+## リリースとコミット
+
+- リリース、コミットメッセージ、リリースノートの作業の前に [リリースの手順](docs/RELEASING.md) を読む。
+- すべてのコミットメッセージを tsuzuri で書き、記録はリポジトリの外に残す（Dependabot のコミットと自動マージのコミットは、docs/RELEASING.md の「Dependabot の PR」の例外）。
+- push、PR のマージ、タグの操作、リリース本文の編集、リモートブランチの削除、リポジトリの設定の変更は、メンテナーの許可を操作のたびに取る。
