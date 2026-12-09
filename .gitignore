@@ -1,2 +1,4 @@
 # Cargo のビルド成果物
 /target/
+# 検査の道具 (tools/install-ci-tools.sh が入れる)
+/.tools/
