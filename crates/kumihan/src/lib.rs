@@ -28,6 +28,7 @@ pub mod display;
 pub mod djvu;
 pub mod documents;
 pub mod epub;
+pub mod export;
 pub mod formats;
 pub mod kfx;
 mod layout;
@@ -85,6 +86,12 @@ pub use epub::{
     ElemSummary, FixedLayoutImage, FixedLayoutPage, GuideEntry, ImageInfo, Inline, InlineContext,
     MediaOverlay, Metadata, OpenOptions, OverlayClip, PageProgressionDirection, PageSpreadSide,
     ParsedChapter, PublicationRendition, Rendition, SemanticEntry, TocEntry,
+};
+pub use export::{
+    book_ssml, chapter_ssml, cover_image, cover_thumbnail_png, export_calibre_opf, export_cbz,
+    export_docx, export_epub, export_mobi, export_pdf, export_text, image_thumbnail_png,
+    page_thumbnail_png, parse_opds2_catalog, parse_opds_catalog, stats_json, stats_json_from,
+    CoverImage, OpdsCatalog, OpdsEntry, OpdsLink,
 };
 pub use formats::{
     open_cbt, open_fb2, open_fbz, open_html, open_markdown, open_markup, open_mhtml, open_pdb,
