@@ -1,7 +1,7 @@
 //! Full-text search over chapter plain text.
 //!
 //! Plain search collapses whitespace runs in both query and
-//! text (Reader-compatible). Options add case folding,
+//! text, as Hayate Reader's search does so that results agree. Options add case folding,
 //! full/half-width normalization (fullwidth ASCII, halfwidth
 //! katakana including dakuten composition), and regular
 //! expressions via the `regex` crate (linear-time matching, so

@@ -519,8 +519,9 @@ pub struct Creator {
     pub id: Option<String>,
 }
 
-/// Normalise a MARC relator code the way Hayate Reader/Library
-/// do (shared-format vectors/creators.json): trim, lowercase,
+/// Normalise a MARC relator code the same way as Hayate Reader and
+/// Hayate Library (shared-format vectors/creators.json), so the
+/// same code gives the same role in all of them: trim, lowercase,
 /// and keep only 1-8 ASCII letters; anything else is no role.
 pub fn normalize_role(role: &str) -> Option<String> {
     let role = role.trim().to_ascii_lowercase();
@@ -1318,7 +1319,7 @@ pub(crate) fn comic_book(
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    // Hayate Reader opens comics right-to-left by default;
+    // Comics open right-to-left by default, as in Hayate Reader;
     // ComicInfo `<Manga>No</Manga>` switches to left-to-right.
     let mut vertical = true;
     let mut metadata = Metadata::default();
@@ -1724,9 +1725,9 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
             return Err(Error::Unsupported("chm format"));
         }
         Some("lit") => {
-            // Microsoft Reader LIT: not supported by user
-            // decision (2026-12-09). Reported unsupported
-            // explicitly instead of failing as a broken zip.
+            // Microsoft Reader LIT: not supported by policy.
+            // Reported unsupported explicitly instead of
+            // failing as a broken zip.
             return Err(Error::Unsupported("lit format"));
         }
         Some("kfx" | "azw8" | "kfx-zip") => return crate::kfx::open_kfx(path),
@@ -1757,7 +1758,8 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
         }
         Some("zip") => {
             // An EPUB renamed .zip still opens as EPUB; anything
-            // else follows Reader's ZIP discrimination.
+            // else follows the plain-ZIP rules in formats.rs (the
+            // same discrimination as Hayate Reader's).
             let is_epub = std::fs::File::open(path)
                 .and_then(|f| zip::ZipArchive::new(f).map_err(std::io::Error::other))
                 .map(|mut z| z.by_name("META-INF/container.xml").is_ok())

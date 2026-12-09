@@ -702,7 +702,7 @@ pub fn dictionary_context(
 // ---------------------------------------------------------------- pace
 
 /// Reading speed learned from page turns, for remaining-time
-/// estimates. Mirrors Hayate Reader: speed is characters per
+/// estimates. The rules are Hayate Reader's, so estimates agree: speed is characters per
 /// minute (page size varies with font size, so pages are not
 /// a unit), learned only from pages that stayed on screen
 /// long enough to read but not so long the reader was away,

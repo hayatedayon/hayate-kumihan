@@ -1,4 +1,4 @@
-//! hayate-kumihan: WebView-free EPUB typesetting for Hayate Reader.
+//! hayate-kumihan: Japanese typesetting for e-books and documents, without a WebView.
 //!
 //! Open a book, lay it out into pages of display-list items, and hand
 //! the pages to any renderer (see the `hayate-kumihan-render-tiny-skia` crate
@@ -1128,7 +1128,7 @@ impl Engine {
 
     /// Search the whole book's plain text. Whitespace in the query
     /// matches any run of whitespace in the text (including none of
-    /// the block separators), mirroring Reader's search. Ruby
+    /// the block separators), matching Hayate Reader's search so results agree. Ruby
     /// readings are not part of the plain text, so they never match.
     pub fn search(&self, book: &Book, query: &str) -> Vec<SearchHit> {
         search::search_book(book, query, &SearchOptions::default()).unwrap_or_default()

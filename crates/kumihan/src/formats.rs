@@ -1,6 +1,6 @@
 //! Additional book formats beyond EPUB: single HTML, Markdown,
 //! FB2, PalmDOC PDB, and plain ZIP (Aozora text with illustrations, or comic
-//! images) following Hayate Reader's own ZIP discrimination.
+//! images) using the same ZIP discrimination as Hayate Reader.
 //!
 //! Everything converts into the same [`Book`] shape (chapters of
 //! XHTML), so layout/search/CFI/annotations work unchanged.
@@ -1348,10 +1348,11 @@ fn looks_like_aozora(bytes: &[u8]) -> bool {
         .any(|l| l.trim_start().starts_with("底本：") || l.trim_start().starts_with("底本:"))
 }
 
-/// Open a plain `.zip` the way Hayate Reader does: an EPUB inside
-/// is handled by the caller; here a single Aozora text (with its
-/// illustrations) wins over images, many images make a comic,
-/// and an ambiguous archive is an error rather than a guess.
+/// Open a plain `.zip` with the same discrimination as Hayate
+/// Reader. An EPUB inside is handled by the caller; here a
+/// single Aozora text (with its illustrations) wins over
+/// images, many images make a comic, and an ambiguous archive
+/// is an error rather than a guess.
 pub fn open_zip_book(path: &Path) -> Result<Book> {
     crate::epub::guard(|| open_zip_book_unguarded(path))
 }

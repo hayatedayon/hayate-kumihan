@@ -15,8 +15,9 @@
 //! exist in the DOM and does not count.
 //!
 //! [`TextPositionMap`] converts between the two so existing
-//! Reader records land on the same character in core layout
-//! and vice versa. Alignment is greedy with lookahead: equal
+//! Hayate Reader records land on the same character in core
+//! layout and vice versa. The Reader definition is frozen, so
+//! records it already saved keep pointing at the same characters. Alignment is greedy with lookahead: equal
 //! characters advance together, core-inserted `\n`/U+3000 map
 //! to the current Reader position, and Reader-only whitespace
 //! is skipped. Text the core rewrites (MathML approximation,

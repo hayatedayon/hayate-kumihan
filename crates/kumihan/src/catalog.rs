@@ -441,9 +441,10 @@ pub struct FixedSpread {
 }
 
 /// Options for [`fixed_layout_spreads_with_options`]: the
-/// per-book choices Hayate Reader remembers for comics and
-/// fixed-layout books (spread shifted by one page, page-turn
-/// direction reversed against the book's declaration).
+/// per-book choices a reading app can offer for comics and
+/// fixed-layout books, as Hayate Reader does (spread shifted by
+/// one page, page-turn direction reversed against the book's
+/// declaration).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FixedSpreadOptions {
     /// First page (cover) stands alone before pairing starts.
@@ -498,8 +499,8 @@ pub fn can_choose_fixed_view(book: &Book) -> bool {
 
 /// Whether two pages should be shown side by side, from the
 /// book's `rendition:spread` declaration, the reader's spread
-/// preference and the container shape. Mirrors Hayate
-/// Reader's thresholds: `both` needs a container wider than
+/// preference and the container shape. Uses Hayate Reader's
+/// thresholds so that both give the same answer: `both` needs a container wider than
 /// 600, `landscape`/`auto` a landscape container wider than
 /// 900, `portrait` a portrait container wider than 600, and
 /// `none` never spreads.
@@ -549,7 +550,7 @@ pub fn fixed_layout_spreads(
 }
 
 /// [`fixed_layout_spreads`] with the per-book choices of
-/// [`FixedSpreadOptions`]. Pairing follows Hayate Reader:
+/// [`FixedSpreadOptions`]. Pairing is the same as Hayate Reader's, so that both
 /// a declared `page-spread-left/right` pair wins over the
 /// cover/shift parity, a centre page stands alone, and
 /// undeclared pages pair only with undeclared neighbours
@@ -670,8 +671,8 @@ pub fn fixed_layout_spreads_with_options(
         .collect()
 }
 
-/// How a fixed-layout book fills the viewport, as offered by
-/// Hayate Reader's per-book display choice.
+/// How a fixed-layout book fills the viewport, as a reading app
+/// can offer it per book (Hayate Reader does).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FixedViewMode {
     /// Whole page (or spread) fitted inside the viewport:
