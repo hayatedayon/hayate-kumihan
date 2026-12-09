@@ -40,6 +40,15 @@ av1oxide = { version = "0.6", optional = true }
 # PDF object layer (MIT). Text/image extraction is our own code
 # on top; lopdf handles xref streams and object streams.
 lopdf = { version = "0.48", default-features = false }
+# 7z archive reading for CB7 comics (Apache-2.0, pure Rust).
+# No zstd/bzip2 features: those pull in C libraries, and CB7
+# archives in practice use LZMA/LZMA2/Copy.
+sevenz-rust2 = { version = "0.27", default-features = false }
+# RAR reading for CBR comics (Apache-2.0, pure Rust, no unsafe,
+# zero dependencies). The established unrar crate bundles
+# RARLAB UnRAR C++ under the non-OSI UnRAR licence, so it is
+# not used in this MIT core.
+rar-codec = "0.1"
 # DjVu decoding (MIT, pure Rust, written from the public DjVu
 # v3 specification; no DjVuLibre/GPL code). Pinned to the rc
 # because the API is still settling.

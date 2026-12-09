@@ -19,6 +19,7 @@ pub mod annotations;
 pub mod aozora;
 pub mod assist;
 pub mod cache;
+pub mod calibre;
 pub mod catalog;
 pub mod cfi;
 pub mod compat;
@@ -53,6 +54,7 @@ pub use cache::{
     book_fingerprint, settings_fingerprint, CacheError, CachedPage, PaginationCache,
     PAGINATION_CACHE_VERSION,
 };
+pub use calibre::{open_calibre_library, parse_calibre_library, CalibreBook, CalibreFormat};
 pub use catalog::{
     book_images, book_links, book_stats, book_stats_at_speed, can_choose_fixed_view,
     can_shift_fixed_spread, effective_page_progression, estimated_reading_minutes, external_links,
@@ -3521,6 +3523,10 @@ mod fuzz_tests {
                 include_bytes!("../tests/fixtures/sample-dual.azw3").to_vec(),
             ),
             (
+                "cb7",
+                include_bytes!("../tests/fixtures/sample.cb7").to_vec(),
+            ),
+            (
                 "html",
                 b"<html><head><title>t</title><style>p{color:red}</style></head><body><h1>x</h1><p>body</p></body></html>".to_vec(),
             ),
@@ -3542,6 +3548,7 @@ mod fuzz_tests {
             ),
             ("kfx", b"CONT\x00\x00\x00\x00garbage".to_vec()),
             ("cbz", b"PK\x03\x04garbage".to_vec()),
+            ("cbr", b"Rar!\x1a\x07\x01\x00garbage".to_vec()),
             ("djvu", b"AT&TFORM\x00\x00\x00\x10DJVUgarbage".to_vec()),
             ("pdb", b"garbage".to_vec()),
             ("lit", b"ITOLITLSgarbage".to_vec()),

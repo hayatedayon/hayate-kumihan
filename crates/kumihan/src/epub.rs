@@ -1515,6 +1515,135 @@ pub(crate) fn open_cbz(path: &Path) -> Result<Book> {
     comic_book(path, "application/x-cbz", entries, comic_info)
 }
 
+/// Open a CB7 (comic 7z) with sevenz-rust2 (Apache-2.0, pure
+/// Rust; LZMA/LZMA2/Copy coders). Same page assembly and caps
+/// as CBZ. Declared entry sizes are not trusted: each entry is
+/// read through a bounded reader and the running total is
+/// capped. Encrypted archives error out (no password support).
+pub(crate) fn open_cb7(path: &Path) -> Result<Book> {
+    use std::io::Read as _;
+    let mut reader = sevenz_rust2::ArchiveReader::open(path, sevenz_rust2::Password::empty())
+        .map_err(|_| Error::Unsupported("cb7 archive"))?;
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut comic_info: Option<String> = None;
+    let mut total = 0usize;
+    let mut count = 0usize;
+    let mut failure: Option<Error> = None;
+    let result = reader.for_each_entries(|entry, data| {
+        count += 1;
+        if count > MAX_ZIP_ENTRIES {
+            failure = Some(Error::LimitExceeded("cb7 entry count"));
+            return Ok(false);
+        }
+        let name = entry.name.replace('\\', "/");
+        if entry.is_directory || !comic_entry_wanted(&name) {
+            return Ok(true);
+        }
+        let base = name.rsplit('/').next().unwrap_or(&name);
+        let is_info = base.eq_ignore_ascii_case("comicinfo.xml");
+        if !is_info && !is_cbz_image(&name) {
+            return Ok(true);
+        }
+        if entries.len() > MAX_SPINE_ITEMS {
+            failure = Some(Error::LimitExceeded("comic page count"));
+            return Ok(false);
+        }
+        let cap = if is_info {
+            4 * 1024 * 1024
+        } else {
+            MAX_TOTAL_IMAGE_BYTES
+        };
+        let mut bytes = Vec::new();
+        std::io::Read::take(&mut *data, cap as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > cap {
+            failure = Some(Error::LimitExceeded("cb7 entry bytes"));
+            return Ok(false);
+        }
+        total = total.saturating_add(bytes.len());
+        if total > MAX_TOTAL_IMAGE_BYTES + 4 * 1024 * 1024 {
+            failure = Some(Error::LimitExceeded("total image bytes"));
+            return Ok(false);
+        }
+        if is_info {
+            comic_info = Some(String::from_utf8_lossy(&bytes).into_owned());
+        } else {
+            entries.push((name, bytes));
+        }
+        Ok(true)
+    });
+    if let Some(err) = failure {
+        return Err(err);
+    }
+    result.map_err(|_| Error::Unsupported("cb7 archive"))?;
+    comic_book(path, "application/x-cb7", entries, comic_info)
+}
+
+/// Open a CBR (comic RAR) with rar-codec (Apache-2.0, pure
+/// Rust). Same page assembly and caps as CBZ/CB7. Encrypted,
+/// split-volume, and unknown-size entries are rejected before
+/// extraction; declared unpacked sizes are checked against
+/// the running cap so extraction cannot allocate past it.
+pub(crate) fn open_cbr(path: &Path) -> Result<Book> {
+    const MAX_CBR_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_CBR_FILE_BYTES {
+        return Err(Error::LimitExceeded("cbr file size"));
+    }
+    let bytes = std::fs::read(path)?;
+    if bytes.len() as u64 > MAX_CBR_FILE_BYTES {
+        return Err(Error::LimitExceeded("cbr file size"));
+    }
+    let archive =
+        rar_codec::Archive::open(&bytes).map_err(|_| Error::Unsupported("cbr archive"))?;
+    if archive.entries().len() > MAX_ZIP_ENTRIES {
+        return Err(Error::LimitExceeded("cbr entry count"));
+    }
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut comic_info: Option<String> = None;
+    let mut total = 0usize;
+    for entry in archive.entries() {
+        let name = entry.name.replace('\\', "/");
+        if !comic_entry_wanted(&name) {
+            continue;
+        }
+        let base = name.rsplit('/').next().unwrap_or(&name);
+        let is_info = base.eq_ignore_ascii_case("comicinfo.xml");
+        if !is_info && !is_cbz_image(&name) {
+            continue;
+        }
+        if entry.encrypted || entry.split_before || entry.split_after || entry.size_unknown {
+            return Err(Error::Unsupported("encrypted or split cbr archive"));
+        }
+        if !is_info && entries.len() >= MAX_SPINE_ITEMS {
+            return Err(Error::LimitExceeded("comic page count"));
+        }
+        let cap = if is_info {
+            4 * 1024 * 1024
+        } else {
+            MAX_TOTAL_IMAGE_BYTES
+        };
+        if entry.unpacked_size > cap as u64 {
+            return Err(Error::LimitExceeded("cbr entry bytes"));
+        }
+        total = total.saturating_add(entry.unpacked_size as usize);
+        if total > MAX_TOTAL_IMAGE_BYTES + 4 * 1024 * 1024 {
+            return Err(Error::LimitExceeded("total image bytes"));
+        }
+        let data = archive
+            .extract(entry)
+            .map_err(|_| Error::Unsupported("cbr archive"))?;
+        if data.len() > cap {
+            return Err(Error::LimitExceeded("cbr entry bytes"));
+        }
+        if is_info {
+            comic_info = Some(String::from_utf8_lossy(&data).into_owned());
+        } else {
+            entries.push((name, data));
+        }
+    }
+    comic_book(path, "application/x-cbr", entries, comic_info)
+}
+
 pub fn open(path: &Path) -> Result<Book> {
     open_with_options(path, &OpenOptions::default())
 }
@@ -1554,6 +1683,18 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
         .is_some_and(|e| e.eq_ignore_ascii_case("cbz"))
     {
         return open_cbz(path);
+    }
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("cb7") || e.eq_ignore_ascii_case("7z"))
+    {
+        return open_cb7(path);
+    }
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("cbr") || e.eq_ignore_ascii_case("rar"))
+    {
+        return open_cbr(path);
     }
     // Single HTML / Markdown / FB2, dispatched by extension.
     match path
@@ -5409,6 +5550,67 @@ mod open_error_tests {
         assert_eq!(book.fixed_layout_pages[0].width, Some(800));
         assert_eq!(book.cover.as_ref().unwrap().href, "page1.png");
         assert!(book.cover_bytes().is_some());
+    }
+
+    #[test]
+    fn cb7_pages_and_comic_info() {
+        // Self-generated fixture (py7zr): two PNG pages and a
+        // ComicInfo.xml with a right-to-left declaration.
+        let bytes = include_bytes!("../tests/fixtures/sample.cb7");
+        let path = temp_file("comic.cb7", bytes);
+        let book = open(&path).unwrap();
+        assert_eq!(book.title, "自前CB7");
+        assert!(book.fixed_layout);
+        assert!(book.vertical);
+        let hrefs: Vec<&str> = book
+            .fixed_layout_pages
+            .iter()
+            .map(|p| p.href.as_str())
+            .collect();
+        assert_eq!(hrefs, ["001.png", "002.png"]);
+        assert_eq!(book.fixed_layout_pages[0].width, Some(10));
+        assert_eq!(book.cover.as_ref().unwrap().href, "001.png");
+        // Garbage .cb7 errors, never panics.
+        let bad = temp_file("bad.cb7", b"not a 7z archive at all");
+        assert!(open(&bad).is_err());
+    }
+
+    #[test]
+    fn cbr_pages_and_comic_info() {
+        // Self-generated stored RAR5 archive (rar-codec writer):
+        // two PNG pages and a ComicInfo.xml.
+        let png = |w: u32, h: u32| {
+            let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+            v.extend(13u32.to_be_bytes());
+            v.extend(b"IHDR");
+            v.extend(w.to_be_bytes());
+            v.extend(h.to_be_bytes());
+            v.extend([8, 2, 0, 0, 0, 0, 0, 0, 0]);
+            v
+        };
+        let mut builder = rar_codec::ArchiveBuilder::new();
+        builder.add_stored("002.png", &png(10, 20)).unwrap();
+        builder.add_stored("001.png", &png(10, 20)).unwrap();
+        builder
+            .add_stored(
+                "ComicInfo.xml",
+                b"<ComicInfo><Title>Test CBR</Title><Manga>YesAndRightToLeft</Manga></ComicInfo>",
+            )
+            .unwrap();
+        let path = temp_file("comic.cbr", &builder.finish());
+        let book = open(&path).unwrap();
+        assert_eq!(book.title, "Test CBR");
+        assert!(book.fixed_layout);
+        assert!(book.vertical);
+        let hrefs: Vec<&str> = book
+            .fixed_layout_pages
+            .iter()
+            .map(|p| p.href.as_str())
+            .collect();
+        assert_eq!(hrefs, ["001.png", "002.png"]);
+        assert_eq!(book.fixed_layout_pages[0].width, Some(10));
+        let bad = temp_file("bad.cbr", b"not a rar archive at all");
+        assert!(open(&bad).is_err());
     }
 
     #[test]
