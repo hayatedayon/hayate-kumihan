@@ -64,11 +64,8 @@ pub fn reader_text_of_xhtml(xhtml: &str) -> String {
                 }
                 continue;
             }
-            if rest.starts_with("<!--") {
-                match rest.find("-->") {
-                    Some(end) => rest = &rest[end + 3..],
-                    None => break,
-                }
+            if let Some(len) = crate::epub::html_comment_len(rest) {
+                rest = &rest[len..];
                 continue;
             }
             // Tag: scan to '>' respecting quoted attributes.
@@ -327,6 +324,25 @@ mod tests {
         assert_eq!(map.core_to_reader(core_after), 12);
         assert_eq!(map.reader_to_core(11), core_sea + 1); // inside surrogate pair
         assert_eq!(map.reader_to_core(12), core_after);
+    }
+
+    #[test]
+    fn comment_containing_gt_keeps_positions_aligned() {
+        // 草枕の一.xhtml の形: コメントの中の `>` で、コメントの残りが本文に混ざっていた。
+        let ch =
+            chapter("<html><body><p>前<!--note </span> tag \">\" and more-->後</p></body></html>");
+        assert_eq!(reader_chapter_text(&ch), "前後");
+        let map = TextPositionMap::new(&ch);
+        assert_eq!(map.core_text(), "前後");
+        // 「後」はコメントの後ろ。Reader の位置 1 が core の文字 1 に当たる。
+        assert_eq!(map.reader_to_core(1), 1);
+        assert_eq!(map.core_to_reader(1), 1);
+    }
+
+    #[test]
+    fn comment_ends_at_the_first_closing_sequence() {
+        let ch = chapter("<html><body><p>あ<!-- x > y --!>い<!-->う<!--->え</p></body></html>");
+        assert_eq!(reader_chapter_text(&ch), "あいうえ");
     }
 
     #[test]

@@ -3983,6 +3983,106 @@ fn tag_end(tail: &str) -> Option<usize> {
     None
 }
 
+/// Byte length of the HTML comment that starts at `tail[0]`
+/// (`<!--` ...), or `None` when `tail` does not start a comment.
+/// The end follows the HTML tokenizer: the first `-->` or `--!>`,
+/// and `<!-->` / `<!--->` close at once. A comment that is never
+/// closed runs to the end of `tail`, as it does in a browser. A
+/// `>` inside the comment does not end it, so text like
+/// `<!-- a > b -->` must not be read as a tag.
+pub(crate) fn html_comment_len(tail: &str) -> Option<usize> {
+    let body = tail.strip_prefix("<!--")?;
+    if body.starts_with('>') {
+        return Some(5);
+    }
+    if body.starts_with("->") {
+        return Some(6);
+    }
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while let Some(dash) = body[i..].find("--") {
+        let at = i + dash;
+        match bytes.get(at + 2) {
+            Some(b'>') => return Some(4 + at + 3),
+            Some(b'!') if bytes.get(at + 3) == Some(&b'>') => return Some(4 + at + 4),
+            // `--->`: the second and third dashes close the comment.
+            Some(b'-') => i = at + 1,
+            _ => i = at + 2,
+        }
+    }
+    Some(tail.len())
+}
+
+/// Byte index of the first `needle` in `haystack`, ignoring ASCII
+/// case. `needle` must be lowercase ASCII.
+fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    (0..=h.len() - n.len()).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
+}
+
+/// Drop HTML comments so that a `>` inside one cannot end a
+/// "tag" early and leak the rest of the comment into the text.
+/// Text inside `script` / `style` and CDATA sections is left as
+/// it is, because `<!--` there is not a comment start for the
+/// scanners that skip them.
+fn strip_html_comments(xhtml: &str) -> std::borrow::Cow<'_, str> {
+    if !xhtml.contains("<!--") {
+        return std::borrow::Cow::Borrowed(xhtml);
+    }
+    let mut out = String::with_capacity(xhtml.len());
+    let mut rest = xhtml;
+    while let Some(lt) = rest.find('<') {
+        out.push_str(&rest[..lt]);
+        let tail = &rest[lt..];
+        if let Some(len) = html_comment_len(tail) {
+            rest = &tail[len..];
+            continue;
+        }
+        if tail.starts_with("<![CDATA[") {
+            let end = tail.find("]]>").map_or(tail.len(), |e| e + 3);
+            out.push_str(&tail[..end]);
+            rest = &tail[end..];
+            continue;
+        }
+        let starts_tag = tail[1..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?'));
+        if !starts_tag {
+            out.push('<');
+            rest = &tail[1..];
+            continue;
+        }
+        let Some(gt) = tag_end(tail) else {
+            out.push_str(tail);
+            return std::borrow::Cow::Owned(out);
+        };
+        out.push_str(&tail[..=gt]);
+        rest = &tail[gt + 1..];
+        let tag = &tail[1..gt];
+        let raw = ["script", "style"].into_iter().find(|name| {
+            !tag.ends_with('/')
+                && tag.len() >= name.len()
+                && tag.as_bytes()[..name.len()].eq_ignore_ascii_case(name.as_bytes())
+                && tag[name.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c.is_ascii_whitespace())
+        });
+        if let Some(name) = raw {
+            let end = find_ascii_ci(rest, &format!("</{name}")).unwrap_or(rest.len());
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+        }
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
 /// Span (start, end) of the element whose opening tag is at
 /// `tail[0]`, counting nested elements with the same qualified
 /// name. `None` when unbalanced or deeper than the cap.
@@ -4738,7 +4838,8 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
     // epub:switch branch selection, epub:trigger and
     // <template> removal happen before both passes so their
     // element sequences stay aligned.
-    let cleaned = strip_inert_markup(xhtml, 0);
+    let uncommented = strip_html_comments(xhtml);
+    let cleaned = strip_inert_markup(&uncommented, 0);
     let xhtml = cleaned.as_str();
     let mut blocks: Vec<Block> = Vec::new();
     // <picture><source srcset> candidate for the next <img>.
@@ -5416,6 +5517,41 @@ mod tests {
             .inlines
             .iter()
             .any(|i| matches!(i, Inline::Image { src, .. } if src == "OEBPS/img/a.png")));
+    }
+
+    #[test]
+    fn comment_containing_gt_does_not_leak_into_text() {
+        // A `>` inside a comment must not end it: the rest of the
+        // comment used to be read as body text.
+        let xhtml = r#"<html><body><p>前<!--note </span> tag ">" and more-->後</p></body></html>"#;
+        let parsed = parse_chapter(xhtml, "chap.xhtml");
+        assert_eq!(parsed.plain_text, "前後");
+    }
+
+    #[test]
+    fn comment_ends_like_the_html_tokenizer() {
+        // `--!>` closes a comment, `<!-->` and `<!--->` are empty
+        // comments, and an unclosed comment runs to the end.
+        let xhtml = "<html><body><p>あ<!-- x > y --!>い<!-->う<!--->え</p><!-- お > か";
+        let parsed = parse_chapter(xhtml, "chap.xhtml");
+        assert_eq!(parsed.plain_text, "あいうえ");
+        assert_eq!(html_comment_len("<!-- a -- b --> c"), Some(15));
+        assert_eq!(html_comment_len("<!--- -->x"), Some(9));
+        assert_eq!(html_comment_len("<!---->x"), Some(7));
+        assert_eq!(html_comment_len("<!DOCTYPE html>"), None);
+    }
+
+    #[test]
+    fn comment_start_inside_script_or_attribute_is_not_a_comment() {
+        let xhtml = r#"<html><body><p title="<!--">あ</p><p>い</p></body></html>"#;
+        assert_eq!(strip_html_comments(xhtml), xhtml);
+        let parsed = parse_chapter(xhtml, "chap.xhtml");
+        assert_eq!(parsed.plain_text, "あ\nい");
+        // `script` and `style` text is raw: `<!--` there starts nothing.
+        let raw =
+            "<style>a<!--b</style><p>う</p><SCRIPT type=\"x\">if (a<!--b) {}</SCRIPT><p>え</p>";
+        assert_eq!(strip_html_comments(raw), raw);
+        assert_eq!(strip_html_comments("<p>お<!--x--></p>"), "<p>お</p>");
     }
 
     #[test]
