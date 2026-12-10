@@ -4180,6 +4180,43 @@ mod coverage_tests {
         let _ = std::fs::remove_dir(&dir);
     }
 
+    /// Glyph ranges from the shaper can end inside a multi-byte
+    /// character (seen with curly quotes in Project Gutenberg's
+    /// "Alice's Adventures in Wonderland"). That used to panic in the
+    /// shaper, `layout_chapter` swallowed it, and the chapter had no pages.
+    #[test]
+    fn curly_quotes_do_not_panic_the_shaper() {
+        let text = "Alice’s Right Foot, Esq.,\n       Hearthrug,\n         near the Fender,\n\
+                    “Fury said to a\n         mouse, That he\n     ‘Let us\n      both go to\n       law: ";
+        let book = book_with(&format!("<pre>{text}</pre><p>{text}</p>"), "");
+        let mut engine = Engine::new();
+        let pages = engine.layout(&book, &LayoutSettings::default());
+        let errors = engine.take_layout_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(!pages.is_empty());
+    }
+
+    /// Glyph offsets count from the start of the run, not from the start
+    /// of the line the shaper cut it into: a glyph after a newline used to
+    /// restart from 0 and point at an earlier character.
+    #[test]
+    fn glyph_offsets_keep_growing_across_a_newline() {
+        let book = book_with("<pre>ab\ncd\nef</pre>", "");
+        let mut engine = Engine::new();
+        let pages = engine.layout(&book, &LayoutSettings::default());
+        assert!(engine.take_layout_errors().is_empty());
+        let offsets: Vec<u32> = pages[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Glyph(g) if g.ch.is_alphabetic() => Some(g.char_offset),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(offsets.len(), 6);
+        assert!(offsets.windows(2).all(|w| w[0] < w[1]), "{offsets:?}");
+    }
+
     /// With no font at all, layout reports an error and returns no
     /// pages (cosmic-text itself panics with "no default font found").
     #[test]
