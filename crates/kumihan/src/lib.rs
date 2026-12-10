@@ -41,6 +41,7 @@ pub mod search;
 pub mod shared;
 #[cfg(test)]
 mod test_vectors;
+mod whitespace;
 
 pub use annotations::{AnnotationError, AnnotationSet, Bookmark, Marker};
 pub use aozora::{decode_text_bytes, open_aozora, parse_aozora_text};
@@ -4343,5 +4344,117 @@ mod coverage_tests {
         assert!(text.contains("1. 項目"), "counter 1: {text}");
         assert!(text.contains("2. 項目"), "counter 2: {text}");
         assert!(text.contains("「外『内』後」"), "nested quotes: {text}");
+    }
+}
+
+#[cfg(test)]
+mod segment_break_tests {
+    use super::*;
+
+    /// 字形を `文字@位置+字数` の並びにする（注釈の字は除く）。
+    fn glyphs(body: &str, vertical: bool) -> Vec<(char, usize, usize)> {
+        let book = Book {
+            chapters: vec![Chapter {
+                href: "c.xhtml".to_string(),
+                xhtml: format!("<html><body>{body}</body></html>"),
+                linear: true,
+                ..Default::default()
+            }],
+            ..Book::default()
+        };
+        let settings = LayoutSettings {
+            writing_mode: Some(if vertical {
+                WritingMode::Vertical
+            } else {
+                WritingMode::Horizontal
+            }),
+            ..LayoutSettings::default()
+        };
+        let mut engine = Engine::new();
+        engine
+            .layout(&book, &settings)
+            .iter()
+            .flat_map(|p| &p.items)
+            .filter_map(|i| match i {
+                DisplayItem::Glyph(g) if !g.annotation => {
+                    Some((g.ch, g.char_offset as usize, g.char_len as usize))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn text(g: &[(char, usize, usize)]) -> String {
+        g.iter().map(|x| x.0).collect()
+    }
+
+    #[test]
+    fn english_line_break_is_set_as_a_space() {
+        let g = glyphs("<p>confess one\nthing and\n  more</p>", false);
+        assert_eq!(text(&g), "confess one thing and more");
+    }
+
+    #[test]
+    fn break_between_japanese_characters_adds_no_space() {
+        let g = glyphs("<p>日本\n語の\n  本文</p>", false);
+        assert_eq!(text(&g), "日本語の本文");
+    }
+
+    #[test]
+    fn break_between_japanese_and_latin_is_a_space() {
+        let g = glyphs("<p>日本\nabc\n日本</p>", false);
+        assert_eq!(text(&g), "日本 abc 日本");
+    }
+
+    #[test]
+    fn break_between_inline_elements_is_a_space() {
+        let g = glyphs("<p><em>one</em>\n<em>two</em> three</p>", false);
+        assert_eq!(text(&g), "one two three");
+    }
+
+    #[test]
+    fn indentation_and_line_end_leave_no_stray_spaces() {
+        let g = glyphs("<p>\n    one\n    two\n</p><p>   a    b</p>", false);
+        assert_eq!(text(&g), "one twoa b");
+    }
+
+    #[test]
+    fn pre_is_unchanged() {
+        let g = glyphs("<pre>a  b\tc\nd</pre>", false);
+        assert_eq!(text(&g), "a  b        cd");
+    }
+
+    #[test]
+    fn pre_line_keeps_breaks_but_collapses_spaces() {
+        let g = glyphs("<p style=\"white-space:pre-line\">a   b \n  c</p>", false);
+        assert_eq!(text(&g), "a bc");
+        let one_line = glyphs("<p style=\"white-space:pre-line\">a\nb</p>", false);
+        assert_eq!(text(&one_line), "ab");
+    }
+
+    #[test]
+    fn nowrap_turns_breaks_into_no_break_spaces() {
+        let g = glyphs("<p style=\"white-space:nowrap\">one\nthing</p>", false);
+        assert_eq!(text(&g), "one\u{a0}thing");
+    }
+
+    #[test]
+    fn char_positions_do_not_move() {
+        // 改行と、通常の組みのタブは位置を数えない。字形の位置は、以前と同じく
+        // この字を除いた本文の位置になり、足した空白は位置を持たない。
+        let body = "one\ntwo  three\t four\n日本\n語 end\n";
+        let plain: Vec<char> = body.chars().filter(|c| !matches!(c, '\n' | '\t')).collect();
+        let g = glyphs(&format!("<p>{body}</p>"), false);
+        assert_eq!(text(&g), "one two three four 日本語 end");
+        let mut synth = 0;
+        for (ch, offset, len) in g {
+            if len == 0 {
+                synth += 1;
+                assert_eq!(ch, ' ');
+            } else if ch != ' ' {
+                assert_eq!(plain[offset], ch, "offset {offset}");
+            }
+        }
+        assert_eq!(synth, 2);
     }
 }
