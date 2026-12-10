@@ -22,6 +22,7 @@ use crate::display::{
     ImageMeta, ImagePlacement, LinkRect, Page, RectPlacement, Shadow, Transform,
 };
 use crate::epub::{Block, Book, ElemRef, Inline};
+use crate::whitespace;
 use crate::{FontAlias, LayoutSettings, PageSide, WritingMode};
 use cosmic_text::{
     Attrs, Buffer, CacheKeyFlags, Family, FontFeatures, FontSystem, Metrics, Shaping, Style, Weight,
@@ -1931,6 +1932,44 @@ fn push_vertical_text(
         }
     }
     flush(shaper, &mut run, run_offset, items);
+}
+
+/// 本文以外のインラインの後に引き継ぐ、空白の処理の状態。
+/// 本文（`Inline::Text`）は、処理した結果で呼び手が更新する。
+fn ws_carry_update(carry: &mut whitespace::Carry, inline: &Inline) {
+    *carry = match inline {
+        Inline::Text { .. } => return,
+        Inline::Break { .. } => whitespace::Carry::LINE_START,
+        Inline::Ruby { base, .. } => whitespace::Carry {
+            at_space: false,
+            prev: base.chars().last(),
+        },
+        _ => whitespace::Carry {
+            at_space: false,
+            prev: None,
+        },
+    };
+}
+
+/// 本文の後ろに続くものを、改行の前後の字を調べる手がかりにする。
+fn next_text_char(rest: &[Inline]) -> whitespace::Next {
+    for inline in rest {
+        match inline {
+            Inline::Text { text, .. } => {
+                if let Some(c) = text.chars().next() {
+                    return whitespace::Next::Char(c);
+                }
+            }
+            Inline::Ruby { base, .. } => {
+                if let Some(c) = base.chars().next() {
+                    return whitespace::Next::Char(c);
+                }
+            }
+            Inline::Break { .. } => return whitespace::Next::LineEnd,
+            _ => return whitespace::Next::Other,
+        }
+    }
+    whitespace::Next::LineEnd
 }
 
 /// Split horizontal text into items, grouping ASCII word runs into
@@ -3901,7 +3940,10 @@ fn chapter_segments(
                 }
             }
         }
-        for inline in &block.inlines {
+        // 空白の処理を、同じブロックの前の本文から引き継ぐ（行の初めは空白を消す）。
+        let mut ws_carry = whitespace::Carry::LINE_START;
+        for (inline_index, inline) in block.inlines.iter().enumerate() {
+            ws_carry_update(&mut ws_carry, inline);
             if content_replacement.is_some() {
                 break;
             }
@@ -4003,167 +4045,209 @@ fn chapter_segments(
                     } else {
                         text
                     };
-                    let raw = match style.white_space {
-                        crate::css::WhiteSpace::Pre
-                        | crate::css::WhiteSpace::PreWrap
-                        | crate::css::WhiteSpace::PreLine => text.replace(
-                            '\t',
-                            &" ".repeat((style.tab_size.round() as usize).clamp(1, 32)),
-                        ),
-                        crate::css::WhiteSpace::Nowrap => text
-                            .replace(['\n', '\r', '\t'], "")
-                            .replace(' ', "\u{00a0}"),
-                        crate::css::WhiteSpace::Normal => text.replace(['\n', '\r', '\t'], ""),
-                    };
-                    let t = apply_text_transform(&raw, &style);
-                    #[allow(clippy::unnecessary_unwrap)]
-                    if !first_letter_done
-                        && first_letter_style.is_some()
-                        && t.chars().next().is_some_and(|c| !c.is_whitespace())
-                    {
-                        let fl = first_letter_style.as_ref().expect("checked");
-                        first_letter_done = true;
-                        let fl_run = RunStyle::from_computed(fl, settings, font_aliases);
-                        let first: String = t.chars().take(1).collect();
-                        let rest: String = t.chars().skip(1).collect();
-                        if vertical {
-                            push_vertical_text(
-                                shaper,
-                                &first,
-                                fl.font_size,
-                                &fl_run,
-                                *char_offset,
-                                &mut items,
-                            );
-                            push_vertical_text(
-                                shaper,
-                                &rest,
-                                style.font_size,
-                                &run,
-                                *char_offset + 1,
-                                &mut items,
-                            );
-                        } else {
-                            push_horizontal_text(
-                                shaper,
-                                &first,
-                                fl.font_size,
-                                &fl_run,
-                                *char_offset,
-                                &mut items,
-                            );
-                            push_horizontal_text(
-                                shaper,
-                                &rest,
-                                style.font_size,
-                                &run,
-                                *char_offset + 1,
-                                &mut items,
-                            );
-                        }
-                    } else if ctx.has_class("warichu") {
-                        // 割注 has no standard CSS property; EPUBs mark
-                        // it with class="warichu" by convention.
-                        let glyphs =
-                            shaper.shape(&t, style.font_size * 0.5, vertical, &run, *char_offset);
-                        let mid = glyphs.len().div_ceil(2);
-                        let (first, second) = glyphs.split_at(mid);
-                        items.push(Item::Warichu {
-                            rows: [first.to_vec(), second.to_vec()],
-                            size: style.font_size,
-                        });
-                    } else if vertical && style.text_combine_upright {
-                        items.push(shaper.shape_tcy(&t, style.font_size, &run, *char_offset));
-                    } else if style.writing_mode.as_deref().is_some_and(|wm| {
-                        matches!(
-                            wm,
-                            "vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr"
-                        ) != vertical
-                    }) {
-                        // Inline writing-mode switch.
-                        if vertical {
-                            // Horizontal span in vertical text:
-                            // sideways run.
-                            items.push(Item::Sideways(shaper.shape(
-                                &t,
-                                style.font_size,
-                                false,
-                                &run,
-                                *char_offset,
-                            )));
-                        } else {
-                            items.push(Item::VerticalRun(shaper.shape(
-                                &t,
-                                style.font_size,
-                                true,
-                                &run,
-                                *char_offset,
-                            )));
-                        }
-                    } else if style.small_caps {
-                        // Small capitals: originally-lowercase
-                        // letters become capitals at 80% size
-                        // (all-small-caps also shrinks capitals).
-                        let mut offset = *char_offset;
-                        let mut run_text = String::new();
-                        let mut run_small: Option<bool> = None;
-                        let flush = |shaper: &mut Shaper,
-                                     text: &mut String,
-                                     small: bool,
-                                     offset: usize,
-                                     items: &mut Vec<Item>| {
-                            if text.is_empty() {
-                                return;
-                            }
-                            let size = if small {
-                                style.font_size * 0.8
-                            } else {
-                                style.font_size
-                            };
-                            let upper = text.to_uppercase();
-                            if vertical {
-                                push_vertical_text(shaper, &upper, size, &run, offset, items);
-                            } else {
-                                push_horizontal_text(shaper, &upper, size, &run, offset, items);
-                            }
-                            text.clear();
+                    let pre = matches!(
+                        style.white_space,
+                        crate::css::WhiteSpace::Pre | crate::css::WhiteSpace::PreWrap
+                    );
+                    let tab_width = (style.tab_size.round() as usize).clamp(1, 32);
+                    let next_hint = next_text_char(&block.inlines[inline_index + 1..]);
+                    // 改行・タブ・続いた空白は CSS Text 3 の決まりで処理する。
+                    // 文字位置の数え方は変えず、取り除いた字の分は位置の隙間にする。
+                    let ws_runs: Vec<whitespace::Run> = if pre {
+                        let raw = text.replace('\t', &" ".repeat(tab_width));
+                        ws_carry = whitespace::Carry {
+                            at_space: false,
+                            prev: raw.chars().last(),
                         };
-                        for c in t.chars() {
-                            let small =
-                                c.is_lowercase() || (style.all_small_caps && c.is_uppercase());
-                            if run_small == Some(small) {
-                                run_text.push(c);
+                        vec![whitespace::Run {
+                            text: raw,
+                            offset: 0,
+                            synth_tail: false,
+                        }]
+                    } else {
+                        let mode = if style.white_space == crate::css::WhiteSpace::PreLine {
+                            whitespace::Mode::PreLine
+                        } else {
+                            whitespace::Mode::Collapse
+                        };
+                        whitespace::process(text, mode, tab_width, &mut ws_carry, next_hint)
+                    };
+                    for ws_run in ws_runs {
+                        let raw = if style.white_space == crate::css::WhiteSpace::Nowrap {
+                            ws_run.text.replace(' ', "\u{00a0}")
+                        } else {
+                            ws_run.text.clone()
+                        };
+                        let char_offset = &(*char_offset + ws_run.offset);
+                        let items_before = items.len();
+                        let t = apply_text_transform(&raw, &style);
+                        #[allow(clippy::unnecessary_unwrap)]
+                        if !first_letter_done
+                            && first_letter_style.is_some()
+                            && t.chars().next().is_some_and(|c| !c.is_whitespace())
+                        {
+                            let fl = first_letter_style.as_ref().expect("checked");
+                            first_letter_done = true;
+                            let fl_run = RunStyle::from_computed(fl, settings, font_aliases);
+                            let first: String = t.chars().take(1).collect();
+                            let rest: String = t.chars().skip(1).collect();
+                            if vertical {
+                                push_vertical_text(
+                                    shaper,
+                                    &first,
+                                    fl.font_size,
+                                    &fl_run,
+                                    *char_offset,
+                                    &mut items,
+                                );
+                                push_vertical_text(
+                                    shaper,
+                                    &rest,
+                                    style.font_size,
+                                    &run,
+                                    *char_offset + 1,
+                                    &mut items,
+                                );
                             } else {
-                                if let Some(prev) = run_small {
-                                    let len = run_text.chars().count();
-                                    flush(shaper, &mut run_text, prev, offset, &mut items);
-                                    offset += len;
+                                push_horizontal_text(
+                                    shaper,
+                                    &first,
+                                    fl.font_size,
+                                    &fl_run,
+                                    *char_offset,
+                                    &mut items,
+                                );
+                                push_horizontal_text(
+                                    shaper,
+                                    &rest,
+                                    style.font_size,
+                                    &run,
+                                    *char_offset + 1,
+                                    &mut items,
+                                );
+                            }
+                        } else if ctx.has_class("warichu") {
+                            // 割注 has no standard CSS property; EPUBs mark
+                            // it with class="warichu" by convention.
+                            let glyphs = shaper.shape(
+                                &t,
+                                style.font_size * 0.5,
+                                vertical,
+                                &run,
+                                *char_offset,
+                            );
+                            let mid = glyphs.len().div_ceil(2);
+                            let (first, second) = glyphs.split_at(mid);
+                            items.push(Item::Warichu {
+                                rows: [first.to_vec(), second.to_vec()],
+                                size: style.font_size,
+                            });
+                        } else if vertical && style.text_combine_upright {
+                            items.push(shaper.shape_tcy(&t, style.font_size, &run, *char_offset));
+                        } else if style.writing_mode.as_deref().is_some_and(|wm| {
+                            matches!(
+                                wm,
+                                "vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr"
+                            ) != vertical
+                        }) {
+                            // Inline writing-mode switch.
+                            if vertical {
+                                // Horizontal span in vertical text:
+                                // sideways run.
+                                items.push(Item::Sideways(shaper.shape(
+                                    &t,
+                                    style.font_size,
+                                    false,
+                                    &run,
+                                    *char_offset,
+                                )));
+                            } else {
+                                items.push(Item::VerticalRun(shaper.shape(
+                                    &t,
+                                    style.font_size,
+                                    true,
+                                    &run,
+                                    *char_offset,
+                                )));
+                            }
+                        } else if style.small_caps {
+                            // Small capitals: originally-lowercase
+                            // letters become capitals at 80% size
+                            // (all-small-caps also shrinks capitals).
+                            let mut offset = *char_offset;
+                            let mut run_text = String::new();
+                            let mut run_small: Option<bool> = None;
+                            let flush =
+                                |shaper: &mut Shaper,
+                                 text: &mut String,
+                                 small: bool,
+                                 offset: usize,
+                                 items: &mut Vec<Item>| {
+                                    if text.is_empty() {
+                                        return;
+                                    }
+                                    let size = if small {
+                                        style.font_size * 0.8
+                                    } else {
+                                        style.font_size
+                                    };
+                                    let upper = text.to_uppercase();
+                                    if vertical {
+                                        push_vertical_text(
+                                            shaper, &upper, size, &run, offset, items,
+                                        );
+                                    } else {
+                                        push_horizontal_text(
+                                            shaper, &upper, size, &run, offset, items,
+                                        );
+                                    }
+                                    text.clear();
+                                };
+                            for c in t.chars() {
+                                let small =
+                                    c.is_lowercase() || (style.all_small_caps && c.is_uppercase());
+                                if run_small == Some(small) {
+                                    run_text.push(c);
+                                } else {
+                                    if let Some(prev) = run_small {
+                                        let len = run_text.chars().count();
+                                        flush(shaper, &mut run_text, prev, offset, &mut items);
+                                        offset += len;
+                                    }
+                                    run_small = Some(small);
+                                    run_text.push(c);
                                 }
-                                run_small = Some(small);
-                                run_text.push(c);
+                            }
+                            if let Some(prev) = run_small {
+                                flush(shaper, &mut run_text, prev, offset, &mut items);
+                            }
+                        } else if vertical {
+                            push_vertical_text(
+                                shaper,
+                                &t,
+                                style.font_size,
+                                &run,
+                                *char_offset,
+                                &mut items,
+                            );
+                        } else {
+                            push_horizontal_text(
+                                shaper,
+                                &t,
+                                style.font_size,
+                                &run,
+                                *char_offset,
+                                &mut items,
+                            );
+                        }
+                        if ws_run.synth_tail && !vertical {
+                            // 改行やタブから足した空白は、本文の位置を持たない。
+                            if let Some(Item::Glyph(g)) = items[items_before..].last_mut() {
+                                if g.ch == ' ' || g.ch == '\u{00a0}' {
+                                    g.char_len = 0;
+                                }
                             }
                         }
-                        if let Some(prev) = run_small {
-                            flush(shaper, &mut run_text, prev, offset, &mut items);
-                        }
-                    } else if vertical {
-                        push_vertical_text(
-                            shaper,
-                            &t,
-                            style.font_size,
-                            &run,
-                            *char_offset,
-                            &mut items,
-                        );
-                    } else {
-                        push_horizontal_text(
-                            shaper,
-                            &t,
-                            style.font_size,
-                            &run,
-                            *char_offset,
-                            &mut items,
-                        );
                     }
                 }
                 Inline::Ruby {
