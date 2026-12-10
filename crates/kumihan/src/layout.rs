@@ -775,6 +775,14 @@ fn cjk_latin_boundary(a: char, b: char) -> bool {
 
 struct Shaper<'a> {
     fs: &'a mut FontSystem,
+    /// 再利用する整形バッファ。再帰呼び出し時は一時的に取り出して戻す。
+    buffer: Option<Buffer>,
+}
+
+impl<'a> Shaper<'a> {
+    fn new(fs: &'a mut FontSystem) -> Self {
+        Self { fs, buffer: None }
+    }
 }
 
 impl Shaper<'_> {
@@ -831,8 +839,17 @@ impl Shaper<'_> {
             }
             return out;
         }
-        let mut buffer = Buffer::new(self.fs, Metrics::new(size, size));
-        buffer.set_size(None, None);
+        let mut buffer = match self.buffer.take() {
+            Some(mut buf) => {
+                buf.set_metrics(Metrics::new(size, size));
+                buf
+            }
+            None => {
+                let mut buf = Buffer::new(self.fs, Metrics::new(size, size));
+                buf.set_size(None, None);
+                buf
+            }
+        };
         let family = match &style.family {
             FamilyChoice::Name(name) => Family::Name(name),
             FamilyChoice::Serif => Family::Serif,
@@ -885,15 +902,24 @@ impl Shaper<'_> {
         buffer.shape_until_scroll(self.fs, false);
         // Byte offset -> char index map, built once: counting
         // chars per glyph made shaping quadratic in run length.
-        let char_map: Vec<(usize, usize)> = text
-            .char_indices()
-            .enumerate()
-            .map(|(ci, (byte, _))| (byte, ci))
-            .collect();
+        // ASCII のみの区間はバイト位置と文字位置が一致するため表を作らない。
+        let is_ascii = text.is_ascii();
+        let char_map: Vec<(usize, usize)> = if is_ascii {
+            Vec::new()
+        } else {
+            text.char_indices()
+                .enumerate()
+                .map(|(ci, (byte, _))| (byte, ci))
+                .collect()
+        };
         let char_at = |byte: usize| -> usize {
-            match char_map.binary_search_by_key(&byte, |&(b, _)| b) {
-                Ok(i) => char_map[i].1,
-                Err(i) => i,
+            if is_ascii {
+                byte
+            } else {
+                match char_map.binary_search_by_key(&byte, |&(b, _)| b) {
+                    Ok(i) => char_map[i].1,
+                    Err(i) => i,
+                }
             }
         };
         let effects = DisplayEffects {
@@ -905,6 +931,7 @@ impl Shaper<'_> {
             ..DisplayEffects::default()
         }
         .into_arc();
+        let decoration_style: Option<Arc<str>> = style.decoration_style.as_deref().map(Arc::from);
         // Glyph ranges are byte offsets within their own buffer line (the
         // text is cut at every newline), not within `text`. Rebase them
         // before indexing `text`, and snap to character boundaries so a
@@ -915,7 +942,7 @@ impl Shaper<'_> {
             line_starts.push(line_start);
             line_start += line.text().len() + line.ending().as_str().len();
         }
-        let mut glyphs = Vec::new();
+        let mut glyphs = Vec::with_capacity(if is_ascii { text.len() } else { char_map.len() });
         for run in buffer.layout_runs() {
             let line_base = line_starts.get(run.line_i).copied().unwrap_or(0);
             for g in run.glyphs {
@@ -943,7 +970,7 @@ impl Shaper<'_> {
                     overline: style.overline,
                     line_through: style.line_through,
                     background: style.background,
-                    decoration_style: style.decoration_style.as_deref().map(Arc::from),
+                    decoration_style: decoration_style.clone(),
                     decoration_color: style.decoration_color,
                     decoration_thickness: style.decoration_thickness,
                     baseline_shift: style.baseline_shift,
@@ -952,6 +979,7 @@ impl Shaper<'_> {
                 });
             }
         }
+        self.buffer = Some(buffer);
         // Missing glyphs (.notdef) would render as blank gaps;
         // substitute U+FFFD so the reader sees something is there.
         // Fallback itself is cosmic-text/fontdb's job: symbols and
@@ -7378,7 +7406,7 @@ fn layout_chapters_inner(
     let text_w = (settings.page_width - margin * 2.0).max(10.0);
     let text_h = (settings.page_height - margin * 2.0).max(10.0);
 
-    let mut shaper = Shaper { fs };
+    let mut shaper = Shaper::new(fs);
     let mut image_cache: HashMap<String, Option<Arc<DecodedImage>>> = HashMap::new();
     let mut bg_cache: HashMap<String, Option<Arc<DecodedImage>>> = HashMap::new();
     let mut svg_fonts: SvgFontCache = None;
@@ -9238,7 +9266,7 @@ mod hyphen_tests {
         // Register the test font (see `Engine::new`).
         fs.db_mut()
             .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
-        let mut shaper = Shaper { fs: &mut fs };
+        let mut shaper = Shaper::new(&mut fs);
         let style = RunStyle {
             family: FamilyChoice::Serif,
             unicode_ranges: Vec::new(),
