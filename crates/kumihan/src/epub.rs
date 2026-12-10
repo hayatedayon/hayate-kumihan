@@ -3983,6 +3983,30 @@ fn tag_end(tail: &str) -> Option<usize> {
     None
 }
 
+/// Elements whose start tag is followed by a newline that the HTML
+/// parser drops (HTML Standard, "tree construction": `pre`,
+/// `listing` and `textarea`).
+pub(crate) fn starts_preformatted(name: &str) -> bool {
+    matches!(name, "pre" | "listing" | "textarea")
+}
+
+/// `text` without one leading newline (`\r\n`, `\n` or `\r`), the
+/// one a browser drops right after a `pre` start tag.
+pub(crate) fn without_leading_newline(text: String) -> String {
+    let skip = if text.starts_with("\r\n") {
+        2
+    } else if text.starts_with(['\n', '\r']) {
+        1
+    } else {
+        0
+    };
+    if skip == 0 {
+        text
+    } else {
+        text[skip..].to_string()
+    }
+}
+
 /// Byte length of the HTML comment that starts at `tail[0]`
 /// (`<!--` ...), or `None` when `tail` does not start a comment.
 /// The end follows the HTML tokenizer: the first `-->` or `--!>`,
@@ -4899,6 +4923,9 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
 
     let metas = element_metadata(xhtml);
     let mut elem_seq = 0usize;
+    // The tag just read opens `pre` / `textarea` / `listing`: a browser
+    // drops one newline that comes right after it.
+    let mut after_pre_start = false;
     let mut rest = xhtml;
     let mut node_count = 0usize;
     while let Some(lt) = rest.find('<') {
@@ -4907,8 +4934,12 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
             break;
         }
         let (text, tail) = rest.split_at(lt);
+        let after_pre = std::mem::take(&mut after_pre_start);
         if skip_depth == 0 && rp_depth == 0 {
-            let text = decode_entities(text);
+            let mut text = decode_entities(text);
+            if after_pre {
+                text = without_leading_newline(text);
+            }
             if !text.is_empty() {
                 if let Some((base, rt, in_rt, _)) = &mut ruby {
                     if *in_rt {
@@ -4946,6 +4977,7 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
         if skip_depth > 0 {
             continue;
         }
+        after_pre_start = !closing && !self_closing && starts_preformatted(name.as_str());
         let cur_seq = if closing {
             None
         } else {
@@ -5552,6 +5584,32 @@ mod tests {
             "<style>a<!--b</style><p>う</p><SCRIPT type=\"x\">if (a<!--b) {}</SCRIPT><p>え</p>";
         assert_eq!(strip_html_comments(raw), raw);
         assert_eq!(strip_html_comments("<p>お<!--x--></p>"), "<p>お</p>");
+    }
+
+    #[test]
+    fn newline_right_after_pre_start_tag_is_dropped() {
+        // As in a browser: only the first newline, and only right after
+        // the start tag.
+        let texts = |xhtml: &str| -> Vec<String> {
+            parse_blocks(xhtml, "chap.xhtml")
+                .iter()
+                .flat_map(|b| b.inlines.iter())
+                .filter_map(|i| match i {
+                    Inline::Text { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            texts("<html><body><pre>\nA\nB</pre></body></html>"),
+            ["A\nB"]
+        );
+        assert_eq!(texts("<html><body><pre>\n\nA</pre></body></html>"), ["\nA"]);
+        assert_eq!(
+            texts("<html><body><pre><b>x</b>\nA</pre></body></html>"),
+            ["x", "\nA"]
+        );
+        assert_eq!(texts("<html><body><p>\nA</p></body></html>"), ["\nA"]);
     }
 
     #[test]
