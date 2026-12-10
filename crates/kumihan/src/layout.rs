@@ -7851,7 +7851,7 @@ fn layout_chapters_inner(
     }
 
     debug_rss("segments built");
-    let segments = merge_multicol_segments(segments);
+    let mut segments = merge_multicol_segments(segments);
     debug_rss("segments merged");
 
     let mut pages: Vec<Page> = Vec::new();
@@ -7907,7 +7907,19 @@ fn layout_chapters_inner(
     let mut counted_pages = 0usize;
     let mut finished_items = 0usize;
     let mut seg_idx = 0usize;
+    // 表示項目を手放した区間の数。`seg_idx` より前の区間は読み終えている。
+    let mut released_segments = 0usize;
     while seg_idx < segments.len() && pages.len() < MAX_PAGES {
+        // 改ページは `seg_idx` より前の区間を読み返さない（先読みもすべて
+        // `seg_idx` を進めて消費する）。読み終えた区間の表示項目はここで
+        // 手放し、章全体の中間データが組み終わるまで残らないようにする。
+        // 改ページが前の区間を読み返すようになったら、この解放を外すこと。
+        while released_segments < seg_idx {
+            if let Segment::Text { items, .. } = &mut segments[released_segments] {
+                *items = Vec::new();
+            }
+            released_segments += 1;
+        }
         while counted_pages < pages.len() {
             finished_items += pages[counted_pages].items.len();
             counted_pages += 1;
@@ -9515,6 +9527,14 @@ fn layout_chapters_inner(
             }
         }
     }
+    // 返すページの余った容量は、すべての加工が終わったこの 1 回で詰める。
+    // `push_page` の中で詰めると、後から前のページへ背景の四角を差し込む
+    // ときに、詰めた直後の配列が倍の容量に伸びて、かえって余りが増える。
+    for page in &mut pages {
+        page.items.shrink_to_fit();
+        page.links.shrink_to_fit();
+    }
+    pages.shrink_to_fit();
     pages
 }
 
