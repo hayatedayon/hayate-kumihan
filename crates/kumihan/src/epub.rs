@@ -152,10 +152,13 @@ pub struct Chapter {
     /// [`crate::Engine::layout_chapter`]. [`NonLinear::InFlow`]
     /// in the settings puts them back into the flow.
     pub linear: bool,
-    /// Zero-based position in the OPF spine. This differs from
-    /// the chapter index when the spine also contains non-XHTML
-    /// items (images, DTBook fallbacks, ...). EPUB CFI generation
-    /// needs the spine position, not the chapter index.
+    /// Zero-based position in the spine once `itemref`s that name no
+    /// manifest item are left out (Hayate Reader numbers the spine the
+    /// same way). For a book with no such `itemref`, this is the position
+    /// in the OPF `<spine>`. It differs from the chapter index when the
+    /// spine also holds items that are not chapters (raster images, ...).
+    /// The spine step of an EPUB CFI is built from this value, not from
+    /// the chapter index.
     pub spine_index: usize,
     /// Manifest id referenced by the spine `itemref`, used as the
     /// CFI ID assertion when present.
@@ -2298,40 +2301,30 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
 
     let mut chapters = Vec::new();
     let mut total_chapter_bytes = 0usize;
-    for (spine_index, (idref, linear, _properties)) in spine.iter().enumerate() {
-        if let Some(item) = manifest.get(idref) {
-            let item = effective_item(&manifest, item);
-            if matches!(
-                item.media.as_str(),
-                "application/xhtml+xml"
-                    | "application/x-dtbook+xml"
-                    | "text/html"
-                    | "text/x-oeb1-document"
-                    // An SVG document in the spine is a chapter of its own
-                    // (Hayate Reader reads it as one); its `<svg>` becomes
-                    // one inline image.
-                    | "image/svg+xml"
-            ) {
-                if chapters.len() >= MAX_CHAPTERS {
-                    return Err(Error::LimitExceeded("chapter count"));
-                }
-                let full = resolve(&opf_path, &item.href);
-                if let Ok(xhtml) = read_entry(&mut zip, &full) {
-                    total_chapter_bytes += xhtml.len();
-                    if total_chapter_bytes > MAX_TOTAL_CHAPTER_BYTES {
-                        return Err(Error::LimitExceeded("total chapter size"));
-                    }
-                    let semantic_types = scan_epub_types(&xhtml);
-                    chapters.push(Chapter {
-                        href: full,
-                        xhtml,
-                        semantic_types,
-                        linear: *linear,
-                        spine_index,
-                        idref: Some(idref.clone()),
-                    });
-                }
+    for entry in spine_chapter_entries(
+        &opf_path,
+        &manifest,
+        spine
+            .iter()
+            .map(|(idref, linear, _properties)| (idref.as_str(), *linear)),
+    ) {
+        if chapters.len() >= MAX_CHAPTERS {
+            return Err(Error::LimitExceeded("chapter count"));
+        }
+        if let Ok(xhtml) = read_entry(&mut zip, &entry.href) {
+            total_chapter_bytes += xhtml.len();
+            if total_chapter_bytes > MAX_TOTAL_CHAPTER_BYTES {
+                return Err(Error::LimitExceeded("total chapter size"));
             }
+            let semantic_types = scan_epub_types(&xhtml);
+            chapters.push(Chapter {
+                href: entry.href,
+                xhtml,
+                semantic_types,
+                linear: entry.linear,
+                spine_index: entry.spine_index,
+                idref: Some(entry.idref),
+            });
         }
     }
 
@@ -2581,12 +2574,60 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
 }
 
 #[derive(Clone)]
-struct ManifestItem {
-    href: String,
-    media: String,
-    properties: String,
-    fallback: Option<String>,
-    media_overlay: Option<String>,
+pub(crate) struct ManifestItem {
+    pub(crate) href: String,
+    pub(crate) media: String,
+    pub(crate) properties: String,
+    pub(crate) fallback: Option<String>,
+    pub(crate) media_overlay: Option<String>,
+}
+
+/// One spine item that is a chapter.
+pub(crate) struct SpineChapterEntry {
+    /// Archive path of the chapter document.
+    pub(crate) href: String,
+    pub(crate) idref: String,
+    pub(crate) linear: bool,
+    /// Position in the spine without the `itemref`s that name no manifest
+    /// item (see [`Chapter::spine_index`]).
+    pub(crate) spine_index: usize,
+}
+
+/// The chapters of a spine, with the rules both [`open`] and the lazy
+/// opening share: an `itemref` that names no manifest item is not part of
+/// the reading order and is not counted in `spine_index`; the item's
+/// fallback chain picks the document actually read; XHTML, DTBook, legacy
+/// HTML and SVG documents are chapters, other items (raster images, ...)
+/// are not.
+pub(crate) fn spine_chapter_entries<'a>(
+    opf_path: &str,
+    manifest: &HashMap<String, ManifestItem>,
+    spine: impl Iterator<Item = (&'a str, bool)>,
+) -> Vec<SpineChapterEntry> {
+    let mut out = Vec::new();
+    let known = spine.filter(|(idref, _)| manifest.contains_key(*idref));
+    for (spine_index, (idref, linear)) in known.enumerate() {
+        let item = effective_item(manifest, &manifest[idref]);
+        if matches!(
+            item.media.as_str(),
+            "application/xhtml+xml"
+                | "application/x-dtbook+xml"
+                | "text/html"
+                | "text/x-oeb1-document"
+                // An SVG document in the spine is a chapter of its own
+                // (Hayate Reader reads it as one); its `<svg>` becomes
+                // one inline image.
+                | "image/svg+xml"
+        ) {
+            out.push(SpineChapterEntry {
+                href: resolve(opf_path, &item.href),
+                idref: idref.to_string(),
+                linear,
+                spine_index,
+            });
+        }
+    }
+    out
 }
 
 /// Media types this core can consume directly. Manifest items of
