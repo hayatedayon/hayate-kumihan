@@ -4883,8 +4883,10 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
     let mut cur_path: Vec<ElemRef> = vec![ElemRef::new("body")];
     let mut current: Vec<Inline> = Vec::new();
     let mut skip_depth = 0usize;
-    // (base, rt, in_rt, ctx at <ruby>)
-    let mut ruby: Option<(String, String, bool, InlineContext)> = None;
+    // Open `<ruby>` elements, innermost last: (base, rt, in_rt, ctx at
+    // <ruby>). The converter for Aozora Bunko emits nested `<ruby>` when
+    // readings follow one another, so this is a stack.
+    let mut ruby: Vec<(String, String, bool, InlineContext)> = Vec::new();
     let mut rp_depth = 0usize;
     // Open elements from <body> down (html/head excluded).
     let mut stack: Vec<ElemRef> = Vec::new();
@@ -4951,7 +4953,7 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
                 text = without_leading_newline(text);
             }
             if !text.is_empty() {
-                if let Some((base, rt, in_rt, _)) = &mut ruby {
+                if let Some((base, rt, in_rt, _)) = ruby.last_mut() {
                     if *in_rt {
                         rt.push_str(&text);
                     } else {
@@ -5145,7 +5147,7 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
         match name.as_str() {
             "ruby" => {
                 if closing {
-                    if let Some((base, rt, _, ctx)) = ruby.take() {
+                    if let Some((base, rt, _, ctx)) = ruby.pop() {
                         if rt.is_empty() {
                             current.push(Inline::Text {
                                 text: base,
@@ -5161,8 +5163,21 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
                             });
                         }
                     }
-                } else {
-                    ruby = Some((
+                } else if ruby.len() < MAX_ELEMENT_DEPTH {
+                    // A ruby opened inside another one: the text the outer
+                    // one collected so far stays in front of it, as plain
+                    // text, so the reading order is kept and the outer
+                    // reading only covers the text after the inner ruby.
+                    if let Some((base, _, false, ctx)) = ruby.last_mut() {
+                        if !base.is_empty() {
+                            current.push(Inline::Text {
+                                text: std::mem::take(base),
+                                ctx: ctx.clone(),
+                                char_offset: 0,
+                            });
+                        }
+                    }
+                    ruby.push((
                         String::new(),
                         String::new(),
                         false,
@@ -5171,7 +5186,7 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
                 }
             }
             "rt" => {
-                if let Some((_, _, in_rt, _)) = &mut ruby {
+                if let Some((_, _, in_rt, _)) = ruby.last_mut() {
                     *in_rt = !closing;
                 }
             }
@@ -5620,6 +5635,37 @@ mod tests {
             ["x", "\nA"]
         );
         assert_eq!(texts("<html><body><p>\nA</p></body></html>"), ["\nA"]);
+    }
+
+    #[test]
+    fn nested_ruby_keeps_readings_out_of_the_text() {
+        // The Aozora Bunko converter nests `<ruby>` when readings follow one
+        // another (aozora-wagahai: 実名《じつみょう》立町老梅《たちまちろうばい》).
+        // The inner readings used to fall out of the ruby and into the text.
+        let xhtml = "<html><body><p>前<ruby><ruby><ruby>天道<rt>てんどう</rt></ruby>実名<rt>じつみょう</rt></ruby>立町<rt>たちまち</rt></ruby>後</p></body></html>";
+        let parsed = parse_chapter(xhtml, "chap.xhtml");
+        assert_eq!(parsed.plain_text, "前天道実名立町後");
+        let rubies: Vec<(&str, &str)> = parsed.blocks[0]
+            .inlines
+            .iter()
+            .filter_map(|i| match i {
+                Inline::Ruby { base, rt, .. } => Some((base.as_str(), rt.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rubies,
+            [
+                ("天道", "てんどう"),
+                ("実名", "じつみょう"),
+                ("立町", "たちまち")
+            ]
+        );
+        // Text of the outer ruby that comes before the inner one keeps its
+        // place.
+        let xhtml =
+            "<html><body><p><ruby>あ<ruby>い<rt>i</rt></ruby>う<rt>x</rt></ruby></p></body></html>";
+        assert_eq!(parse_chapter(xhtml, "chap.xhtml").plain_text, "あいう");
     }
 
     #[test]
