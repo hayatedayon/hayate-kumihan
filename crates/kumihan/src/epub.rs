@@ -4702,7 +4702,7 @@ fn xmlns_decls(attrs: &[(String, String)]) -> Vec<(String, String)> {
 /// (skip-tag contents and math/svg interiors excluded, matching
 /// the main parser). All collections are capped: crafted books
 /// must not turn selector matching quadratic.
-fn element_metadata(xhtml: &str) -> Vec<ElemRef> {
+fn element_metadata(xhtml: &str, rel: crate::css::SelectorRelations) -> Vec<ElemRef> {
     const MAX_META_NODES: usize = 200_000;
     let mut nodes: Vec<MetaNode> = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
@@ -4849,6 +4849,39 @@ fn element_metadata(xhtml: &str) -> Vec<ElemRef> {
             }
         }
     }
+    // スタイルシートが兄弟・子孫関係を参照しないときは要約リストの構築を省く。
+    if !rel.prev_siblings && !rel.next_siblings && !rel.has_tree {
+        let empty: Arc<[Arc<ElemSummary>]> = Arc::from([]);
+        let mut out = Vec::with_capacity(nodes.len());
+        for (i, n) in nodes.iter().enumerate() {
+            let siblings_len = match n.parent {
+                Some(p) => nodes[p].children.len(),
+                None => roots.len(),
+            };
+            out.push(ElemRef {
+                tag: n.tag.clone(),
+                namespace: n.namespace.clone(),
+                attr_namespaces: n.attr_namespaces.clone(),
+                depth: n.depth,
+                attrs: n.attrs.clone(),
+                sibling_index: pos_of[i] + 1,
+                sibling_count: siblings_len,
+                type_index: tpos_of[i] + 1,
+                type_count: tcount_of[i],
+                is_empty: n.children.is_empty() && !n.has_text,
+                prev_siblings: empty.clone(),
+                next_siblings: empty.clone(),
+                children: empty.clone(),
+                descendants: empty.clone(),
+                following: empty.clone(),
+                ..ElemRef::default()
+            });
+        }
+        return out;
+    }
+    let empty: Arc<[Arc<ElemSummary>]> = Arc::from([]);
+    let need_prev = rel.prev_siblings || rel.has_tree;
+    let need_next = rel.next_siblings || rel.has_tree;
     // One shared summary per node: sibling/child/descendant
     // lists hold Arc pointers to these instead of deep copies.
     // Deep copies made a 60k-char chapter allocate ~150 MiB
@@ -4869,9 +4902,13 @@ fn element_metadata(xhtml: &str) -> Vec<ElemRef> {
                 tag: n.tag.clone(),
                 namespace: n.namespace.clone(),
                 attr_namespaces: n.attr_namespaces.clone(),
-                parent: n.parent.map(|p| summaries[p].clone()),
+                parent: if rel.has_tree {
+                    n.parent.map(|p| summaries[p].clone())
+                } else {
+                    None
+                },
                 depth: n.depth,
-                prev_siblings: {
+                prev_siblings: if need_prev {
                     let siblings: &[usize] = match n.parent {
                         Some(p) => &nodes[p].children,
                         None => &roots,
@@ -4883,6 +4920,8 @@ fn element_metadata(xhtml: &str) -> Vec<ElemRef> {
                         .rev()
                         .map(|&x| summaries[x].clone())
                         .collect()
+                } else {
+                    empty.clone()
                 },
                 class: get("class"),
                 id: get("id"),
@@ -4904,54 +4943,67 @@ fn element_metadata(xhtml: &str) -> Vec<ElemRef> {
         };
         let pos = pos_of[i];
         let me = &summaries[i];
-        let prev: Arc<[Arc<ElemSummary>]> = siblings[..pos]
-            .iter()
-            .rev()
-            .take(64)
-            .rev()
-            .map(|&x| summaries[x].clone())
-            .collect();
-        let next: Arc<[Arc<ElemSummary>]> = siblings[pos + 1..]
-            .iter()
-            .take(64)
-            .map(|&x| summaries[x].clone())
-            .collect();
-        let children: Arc<[Arc<ElemSummary>]> = nodes[i]
-            .children
-            .iter()
-            .take(64)
-            .map(|&x| summaries[x].clone())
-            .collect();
-        // Descendants, document order, capped.
-        let mut descendants = Vec::new();
-        let mut stack: Vec<usize> = nodes[i].children.iter().rev().copied().collect();
-        while let Some(d) = stack.pop() {
-            if descendants.len() >= 128 {
-                break;
-            }
-            descendants.push(summaries[d].clone());
-            if stack.len() < 256 {
-                stack.extend(nodes[d].children.iter().rev().copied());
-            }
-        }
-        // Following siblings + their descendants, capped.
-        let mut following = Vec::new();
-        for &sib in &siblings[pos + 1..] {
-            if following.len() >= 128 {
-                break;
-            }
-            following.push(summaries[sib].clone());
-            let mut stack: Vec<usize> = nodes[sib].children.iter().rev().copied().collect();
+        let prev: Arc<[Arc<ElemSummary>]> = if need_prev {
+            siblings[..pos]
+                .iter()
+                .rev()
+                .take(64)
+                .rev()
+                .map(|&x| summaries[x].clone())
+                .collect()
+        } else {
+            empty.clone()
+        };
+        let next: Arc<[Arc<ElemSummary>]> = if need_next {
+            siblings[pos + 1..]
+                .iter()
+                .take(64)
+                .map(|&x| summaries[x].clone())
+                .collect()
+        } else {
+            empty.clone()
+        };
+        let (children, descendants, following) = if rel.has_tree {
+            let children: Arc<[Arc<ElemSummary>]> = nodes[i]
+                .children
+                .iter()
+                .take(64)
+                .map(|&x| summaries[x].clone())
+                .collect();
+            // Descendants, document order, capped.
+            let mut descendants = Vec::new();
+            let mut stack: Vec<usize> = nodes[i].children.iter().rev().copied().collect();
             while let Some(d) = stack.pop() {
-                if following.len() >= 128 {
+                if descendants.len() >= 128 {
                     break;
                 }
-                following.push(summaries[d].clone());
+                descendants.push(summaries[d].clone());
                 if stack.len() < 256 {
                     stack.extend(nodes[d].children.iter().rev().copied());
                 }
             }
-        }
+            // Following siblings + their descendants, capped.
+            let mut following = Vec::new();
+            for &sib in &siblings[pos + 1..] {
+                if following.len() >= 128 {
+                    break;
+                }
+                following.push(summaries[sib].clone());
+                let mut stack: Vec<usize> = nodes[sib].children.iter().rev().copied().collect();
+                while let Some(d) = stack.pop() {
+                    if following.len() >= 128 {
+                        break;
+                    }
+                    following.push(summaries[d].clone());
+                    if stack.len() < 256 {
+                        stack.extend(nodes[d].children.iter().rev().copied());
+                    }
+                }
+            }
+            (children, descendants.into(), following.into())
+        } else {
+            (empty.clone(), empty.clone(), empty.clone())
+        };
         out.push(ElemRef {
             tag: nodes[i].tag.clone(),
             namespace: nodes[i].namespace.clone(),
@@ -4966,16 +5018,73 @@ fn element_metadata(xhtml: &str) -> Vec<ElemRef> {
             prev_siblings: prev,
             next_siblings: next,
             children,
-            descendants: descendants.into(),
-            following: following.into(),
+            descendants,
+            following,
             ..ElemRef::default()
         });
     }
     out
 }
 
+#[derive(Clone, Copy)]
+struct ParseChapterOpts {
+    relations: Option<crate::css::SelectorRelations>,
+    build_plain_text: bool,
+    build_semantics: bool,
+    build_blocks: bool,
+}
+
+/// 組版用にブロックと章内アンカーだけを抽出する。
+/// スタイルシートが要求する要素関係だけを構築し、本文文字列や意味情報の生成を省く。
+pub(crate) fn parse_blocks_for_layout(
+    xhtml: &str,
+    chapter_href: &str,
+    relations: crate::css::SelectorRelations,
+) -> (Vec<Block>, HashMap<String, usize>) {
+    let parsed = parse_chapter_inner(
+        xhtml,
+        chapter_href,
+        ParseChapterOpts {
+            relations: Some(relations),
+            build_plain_text: false,
+            build_semantics: false,
+            build_blocks: true,
+        },
+    );
+    (parsed.blocks, parsed.anchors)
+}
+
+/// 章内の `id -> 文字位置` 対応だけを抽出する。
+/// 要素の親子・兄弟メタデータやインライン経路の複製を省き、リンク先解決を高速化する。
+pub(crate) fn parse_chapter_anchors(xhtml: &str, chapter_href: &str) -> HashMap<String, usize> {
+    parse_chapter_inner(
+        xhtml,
+        chapter_href,
+        ParseChapterOpts {
+            relations: None,
+            build_plain_text: false,
+            build_semantics: false,
+            build_blocks: false,
+        },
+    )
+    .anchors
+}
+
 /// Like [`parse_blocks`], plus plain text and `id` anchors.
 pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
+    parse_chapter_inner(
+        xhtml,
+        chapter_href,
+        ParseChapterOpts {
+            relations: Some(crate::css::SelectorRelations::all()),
+            build_plain_text: true,
+            build_semantics: true,
+            build_blocks: true,
+        },
+    )
+}
+
+fn parse_chapter_inner(xhtml: &str, chapter_href: &str, opts: ParseChapterOpts) -> ParsedChapter {
     // epub:switch branch selection, epub:trigger and
     // <template> removal happen before both passes so their
     // element sequences stay aligned.
@@ -5004,24 +5113,37 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
     type SemanticMark = (Vec<String>, String, Option<String>, usize, usize);
     let mut semantic_marks: Vec<SemanticMark> = Vec::new();
 
-    fn flush(
-        blocks: &mut Vec<Block>,
-        tag: &str,
-        class: &Option<String>,
-        path: &[ElemRef],
-        current: &mut Vec<Inline>,
-    ) {
+    let flush = |blocks: &mut Vec<Block>,
+                 tag: &str,
+                 class: &Option<String>,
+                 path: &[ElemRef],
+                 current: &mut Vec<Inline>| {
         if !current.is_empty() {
             blocks.push(Block {
-                tag: tag.to_string(),
-                class: class.clone(),
-                path: path.to_vec(),
+                tag: if opts.build_blocks {
+                    tag.to_string()
+                } else {
+                    String::new()
+                },
+                class: if opts.build_blocks {
+                    class.clone()
+                } else {
+                    None
+                },
+                path: if opts.build_blocks {
+                    path.to_vec()
+                } else {
+                    Vec::new()
+                },
                 inlines: std::mem::take(current),
             });
         }
-    }
+    };
 
-    fn context(stack: &[ElemRef], chapter_href: &str) -> InlineContext {
+    let context = |stack: &[ElemRef], chapter_href: &str| -> InlineContext {
+        if !opts.build_blocks {
+            return InlineContext::default();
+        }
         let path = if stack.is_empty() {
             vec![ElemRef::new("body")]
         } else {
@@ -5038,9 +5160,12 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
             }
         });
         InlineContext { path, link }
-    }
+    };
 
-    let metas = element_metadata(xhtml);
+    let metas = match opts.relations {
+        Some(rel) => element_metadata(xhtml, rel),
+        None => Vec::new(),
+    };
     let mut elem_seq = 0usize;
     // The tag just read opens `pre` / `textarea` / `listing`: a browser
     // drops one newline that comes right after it.
@@ -5104,7 +5229,7 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
             elem_seq += 1;
             Some(s)
         };
-        if !closing && semantic_marks.len() < MAX_ANCHORS {
+        if opts.build_semantics && !closing && semantic_marks.len() < MAX_ANCHORS {
             if let Some(epub_type) = tag_attr(tag, "epub:type") {
                 let types: Vec<String> = epub_type
                     .split_whitespace()
@@ -5186,24 +5311,30 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
                     rest = &tail[end..];
                     continue;
                 }
-                let markup = tail[..end].to_string();
+                let markup = if opts.build_blocks {
+                    tail[..end].to_string()
+                } else {
+                    String::new()
+                };
                 rest = &tail[end..];
                 let mut ctx = context(&stack, chapter_href);
-                let meta = cur_seq
-                    .and_then(|s| metas.get(s))
-                    .cloned()
-                    .unwrap_or_default();
-                ctx.path.push(ElemRef {
-                    tag: "svg".to_string(),
-                    class: tag_attr(tag, "class"),
-                    id: tag_attr(tag, "id"),
-                    style: tag_attr(tag, "style"),
-                    href: None,
-                    colspan: 1,
-                    rowspan: 1,
-                    epub_type: tag_attr(tag, "epub:type"),
-                    ..meta
-                });
+                if opts.build_blocks {
+                    let meta = cur_seq
+                        .and_then(|s| metas.get(s))
+                        .cloned()
+                        .unwrap_or_default();
+                    ctx.path.push(ElemRef {
+                        tag: "svg".to_string(),
+                        class: tag_attr(tag, "class"),
+                        id: tag_attr(tag, "id"),
+                        style: tag_attr(tag, "style"),
+                        href: None,
+                        colspan: 1,
+                        rowspan: 1,
+                        epub_type: tag_attr(tag, "epub:type"),
+                        ..meta
+                    });
+                }
                 current.push(Inline::Svg {
                     markup,
                     ctx,
@@ -5213,23 +5344,30 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
             }
         }
 
-        let elem = ElemRef {
-            tag: name.clone(),
-            class: tag_attr(tag, "class"),
-            id: tag_attr(tag, "id"),
-            style: tag_attr(tag, "style"),
-            href: if name == "a" {
-                tag_attr(tag, "href").map(|h| decode_entities(&h))
-            } else {
-                None
-            },
-            colspan: span_attr(tag, "colspan"),
-            rowspan: span_attr(tag, "rowspan"),
-            epub_type: tag_attr(tag, "epub:type"),
-            ..cur_seq
-                .and_then(|s| metas.get(s))
-                .cloned()
-                .unwrap_or_default()
+        let elem = if opts.build_blocks {
+            ElemRef {
+                tag: name.clone(),
+                class: tag_attr(tag, "class"),
+                id: tag_attr(tag, "id"),
+                style: tag_attr(tag, "style"),
+                href: if name == "a" {
+                    tag_attr(tag, "href").map(|h| decode_entities(&h))
+                } else {
+                    None
+                },
+                colspan: span_attr(tag, "colspan"),
+                rowspan: span_attr(tag, "rowspan"),
+                epub_type: tag_attr(tag, "epub:type"),
+                ..cur_seq
+                    .and_then(|s| metas.get(s))
+                    .cloned()
+                    .unwrap_or_default()
+            }
+        } else {
+            ElemRef {
+                tag: name.clone(),
+                ..ElemRef::default()
+            }
         };
         const VOID_TAGS: &[&str] = &[
             "br", "img", "image", "hr", "meta", "link", "input", "source", "col", "wbr", "track",
@@ -5237,7 +5375,7 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
         ];
         let is_void = VOID_TAGS.contains(&name.as_str()) || self_closing;
 
-        let popped = if closing {
+        let popped = if closing && opts.build_blocks {
             stack.iter().rev().find(|e| e.tag == name).cloned()
         } else {
             None
@@ -5350,10 +5488,20 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
                         .or_else(|| tag_attr(tag, "href"))
                     {
                         let mut ctx = context(&stack, chapter_href);
-                        ctx.path.push(elem.clone());
+                        if opts.build_blocks {
+                            ctx.path.push(elem.clone());
+                        }
                         current.push(Inline::Image {
-                            src: resolve(chapter_href, &src),
-                            alt: tag_attr(tag, "alt").unwrap_or_default(),
+                            src: if opts.build_blocks {
+                                resolve(chapter_href, &src)
+                            } else {
+                                String::new()
+                            },
+                            alt: if opts.build_blocks {
+                                tag_attr(tag, "alt").unwrap_or_default()
+                            } else {
+                                String::new()
+                            },
                             ctx,
                             char_offset: 0,
                         });
@@ -5365,7 +5513,9 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
                 // Thematic break: a centred rule line as text, so
                 // it survives every renderer and plain-text export.
                 let mut ctx = context(&stack, chapter_href);
-                ctx.path.push(elem.clone());
+                if opts.build_blocks {
+                    ctx.path.push(elem.clone());
+                }
                 current.push(Inline::Text {
                     text: "＊　＊　＊".to_string(),
                     ctx,
@@ -5377,7 +5527,9 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
                 // Break opportunity: zero-width space, which the
                 // line breaker may split at without painting.
                 let mut ctx = context(&stack, chapter_href);
-                ctx.path.push(elem.clone());
+                if opts.build_blocks {
+                    ctx.path.push(elem.clone());
+                }
                 current.push(Inline::Text {
                     text: "\u{200b}".to_string(),
                     ctx,
@@ -5391,7 +5543,9 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
                 // vertical text via vert glyphs, curly otherwise
                 // is not distinguished here).
                 let mut ctx = context(&stack, chapter_href);
-                ctx.path.push(elem.clone());
+                if opts.build_blocks {
+                    ctx.path.push(elem.clone());
+                }
                 current.push(Inline::Text {
                     text: if closing { "」" } else { "「" }.to_string(),
                     ctx,
@@ -5404,10 +5558,20 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
                 // as normal inlines.
                 if let Some(poster) = tag_attr(tag, "poster") {
                     let mut ctx = context(&stack, chapter_href);
-                    ctx.path.push(elem.clone());
+                    if opts.build_blocks {
+                        ctx.path.push(elem.clone());
+                    }
                     current.push(Inline::Image {
-                        src: resolve(chapter_href, &poster),
-                        alt: tag_attr(tag, "aria-label").unwrap_or_default(),
+                        src: if opts.build_blocks {
+                            resolve(chapter_href, &poster)
+                        } else {
+                            String::new()
+                        },
+                        alt: if opts.build_blocks {
+                            tag_attr(tag, "aria-label").unwrap_or_default()
+                        } else {
+                            String::new()
+                        },
                         ctx,
                         char_offset: 0,
                     });
@@ -5425,7 +5589,9 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
                     {
                         if !value.is_empty() {
                             let mut ctx = context(&stack, chapter_href);
-                            ctx.path.push(elem.clone());
+                            if opts.build_blocks {
+                                ctx.path.push(elem.clone());
+                            }
                             current.push(Inline::Text {
                                 text: value,
                                 ctx,
@@ -5442,10 +5608,12 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
                 // for its border/background; the stack has already
                 // popped it, so append it back.
                 let mut ctx = context(&stack, chapter_href);
-                // The closing tag carries no attributes; use the
-                // opening element so colspan/rowspan survive.
-                ctx.path
-                    .push(popped.clone().unwrap_or_else(|| elem.clone()));
+                if opts.build_blocks {
+                    // The closing tag carries no attributes; use the
+                    // opening element so colspan/rowspan survive.
+                    ctx.path
+                        .push(popped.clone().unwrap_or_else(|| elem.clone()));
+                }
                 current.push(Inline::CellEnd {
                     ctx,
                     char_offset: 0,
@@ -5453,18 +5621,20 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
             }
             _ if BLOCK_TAGS.contains(&name.as_str()) => {
                 flush(&mut blocks, &cur_tag, &cur_class, &cur_path, &mut current);
-                if closing {
-                    cur_tag = "body".to_string();
-                    cur_class = None;
-                    cur_path = if stack.is_empty() {
-                        vec![ElemRef::new("body")]
+                if opts.build_blocks {
+                    if closing {
+                        cur_tag = "body".to_string();
+                        cur_class = None;
+                        cur_path = if stack.is_empty() {
+                            vec![ElemRef::new("body")]
+                        } else {
+                            stack.clone()
+                        };
                     } else {
-                        stack.clone()
-                    };
-                } else {
-                    cur_tag = name.clone();
-                    cur_class = tag_attr(tag, "class");
-                    cur_path = stack.clone();
+                        cur_tag = name.clone();
+                        cur_class = tag_attr(tag, "class");
+                        cur_path = stack.clone();
+                    }
                 }
             }
             _ => {}
@@ -5495,7 +5665,9 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
         let mut positions = Vec::with_capacity(block.inlines.len() + 1);
         if has_content(block) {
             if !first {
-                plain_text.push('\n');
+                if opts.build_plain_text {
+                    plain_text.push('\n');
+                }
                 pos += 1;
             }
             first = false;
@@ -5506,21 +5678,27 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
                         text, char_offset, ..
                     } => {
                         *char_offset = pos;
-                        plain_text.push_str(&plain_text_of(text));
+                        if opts.build_plain_text {
+                            plain_text.push_str(&plain_text_of(text));
+                        }
                         pos += plain_char_count(text);
                     }
                     Inline::Ruby {
                         base, char_offset, ..
                     } => {
                         *char_offset = pos;
-                        plain_text.push_str(&plain_text_of(base));
+                        if opts.build_plain_text {
+                            plain_text.push_str(&plain_text_of(base));
+                        }
                         pos += plain_char_count(base);
                     }
                     Inline::Math {
                         text, char_offset, ..
                     } => {
                         *char_offset = pos;
-                        plain_text.push_str(&plain_text_of(text));
+                        if opts.build_plain_text {
+                            plain_text.push_str(&plain_text_of(text));
+                        }
                         pos += plain_char_count(text);
                     }
                     Inline::Image { char_offset, .. } | Inline::Svg { char_offset, .. } => {
@@ -5528,12 +5706,16 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
                     }
                     Inline::Break { char_offset } => {
                         *char_offset = pos;
-                        plain_text.push('\n');
+                        if opts.build_plain_text {
+                            plain_text.push('\n');
+                        }
                         pos += 1;
                     }
                     Inline::CellEnd { char_offset, .. } => {
                         *char_offset = pos;
-                        plain_text.push('\u{3000}');
+                        if opts.build_plain_text {
+                            plain_text.push('\u{3000}');
+                        }
                         pos += 1;
                     }
                 }
@@ -5570,36 +5752,44 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
         anchors.entry(id).or_insert(offset);
     }
 
-    let semantics = semantic_marks
-        .into_iter()
-        .map(|(types, tag, id, block_idx, inline_idx)| {
-            let char_offset = pos_at
-                .get(block_idx)
-                .and_then(|positions| {
-                    positions
-                        .get(inline_idx)
-                        .copied()
-                        .or_else(|| positions.last().copied())
-                })
-                .unwrap_or(pos);
-            // A mark on a container element can land on the
-            // block separator before its first content; step
-            // over it so the offset points at the content.
-            let char_offset = if plain_text.chars().nth(char_offset) == Some('\n') {
-                char_offset + 1
-            } else {
-                char_offset
-            };
-            SemanticEntry {
-                types,
-                tag,
-                id,
-                char_offset,
-            }
-        })
-        .collect();
+    let semantics = if opts.build_semantics {
+        semantic_marks
+            .into_iter()
+            .map(|(types, tag, id, block_idx, inline_idx)| {
+                let char_offset = pos_at
+                    .get(block_idx)
+                    .and_then(|positions| {
+                        positions
+                            .get(inline_idx)
+                            .copied()
+                            .or_else(|| positions.last().copied())
+                    })
+                    .unwrap_or(pos);
+                // A mark on a container element can land on the
+                // block separator before its first content; step
+                // over it so the offset points at the content.
+                let char_offset = if plain_text.chars().nth(char_offset) == Some('\n') {
+                    char_offset + 1
+                } else {
+                    char_offset
+                };
+                SemanticEntry {
+                    types,
+                    tag,
+                    id,
+                    char_offset,
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
-    blocks.retain(|b| has_content(b));
+    if opts.build_blocks {
+        blocks.retain(|b| has_content(b));
+    } else {
+        blocks.clear();
+    }
     ParsedChapter {
         blocks,
         plain_text,
@@ -7115,5 +7305,31 @@ mod legacy_tests {
         let mut diff = p1.blocks[1].path.last().unwrap().clone();
         diff.prev_siblings = Arc::from([]);
         assert_ne!(p1.blocks[1].path.last().unwrap(), &diff);
+    }
+
+    #[test]
+    fn fast_chapter_anchors_matches_full_parse() {
+        let xhtml = r#"<html><body>
+            <!-- ignored <p id="ghost">x</p> -->
+            <section id="s1">
+                <h1 id="h1">見出し</h1>
+                <p id="p1">本文<span id="sp1">強調</span><ruby id="rb1">漢字<rt>かんじ</rt></ruby>と<br id="br1"/>改行</p>
+                <p id="p2"><img id="im1" src="a.png" alt="図"/><svg id="sv1"><rect/></svg></p>
+                <table id="t1"><tr id="tr1"><td id="td1">セル1</td><td id="td2">セル2</td></tr></table>
+                <pre id="pre1">
+line1</pre>
+            </section>
+        </body></html>"#;
+        let full = parse_chapter(xhtml, "OEBPS/ch1.xhtml");
+        let fast = parse_chapter_anchors(xhtml, "OEBPS/ch1.xhtml");
+        assert_eq!(fast, full.anchors);
+
+        let (blocks, layout_anchors) = parse_blocks_for_layout(
+            xhtml,
+            "OEBPS/ch1.xhtml",
+            crate::css::SelectorRelations::default(),
+        );
+        assert_eq!(layout_anchors, full.anchors);
+        assert_eq!(blocks.len(), full.blocks.len());
     }
 }

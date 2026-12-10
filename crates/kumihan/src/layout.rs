@@ -7387,14 +7387,13 @@ fn layout_chapters_inner(
     // the book-wide sheet for that chapter; parsed once per
     // distinct chapter sheet in this range.
     let mut chapter_sheets: HashMap<usize, std::sync::Arc<StyleSheet>> = HashMap::new();
+    // 組版する章のアンカーはブロック解析と同時に得ておき、章内リンクの解決で再利用する。
+    let mut anchors_cache: HashMap<usize, HashMap<String, usize>> = HashMap::new();
     for (n, &i) in range.iter().enumerate() {
         let chapter = &book.chapters[i];
         if n > 0 {
             segments.push(Segment::PageBreak(None));
         }
-        debug_rss("before parse_blocks");
-        let blocks = crate::epub::parse_blocks(&chapter.xhtml, &chapter.href);
-        debug_rss("blocks parsed");
         let chapter_sheet = book
             .chapter_css
             .get(i)
@@ -7405,13 +7404,22 @@ fn layout_chapters_inner(
                     .or_insert_with(|| std::sync::Arc::new(StyleSheet::parse(text)))
                     .clone()
             });
+        let active_sheet = chapter_sheet.as_deref().unwrap_or(&css);
+        debug_rss("before parse_blocks");
+        let (blocks, chapter_anchors) = crate::epub::parse_blocks_for_layout(
+            &chapter.xhtml,
+            &chapter.href,
+            active_sheet.selector_relations(),
+        );
+        anchors_cache.insert(i, chapter_anchors);
+        debug_rss("blocks parsed");
         segments.extend(chapter_segments(
             &mut shaper,
             i,
             &blocks,
             book,
             settings,
-            chapter_sheet.as_deref().unwrap_or(&css),
+            active_sheet,
             &resolve_ctx,
             font_aliases,
             vertical,
@@ -9052,29 +9060,33 @@ fn layout_chapters_inner(
     }
 
     // Resolve in-book link targets to chapter + char offset.
-    let mut anchors_cache: HashMap<usize, HashMap<String, usize>> = HashMap::new();
-    for page in &mut pages {
-        for link in &mut page.links {
-            let (path, fragment) = match link.href.split_once('#') {
-                Some((p, f)) => (p.to_string(), Some(f.to_string())),
-                None => (link.href.clone(), None),
-            };
-            if let Some(ci) = book.chapters.iter().position(|c| c.href == path) {
-                link.chapter_index = Some(ci);
-                link.char_offset = match &fragment {
-                    Some(frag) => anchors_cache
-                        .entry(ci)
-                        .or_insert_with(|| {
-                            crate::epub::parse_chapter(
-                                &book.chapters[ci].xhtml,
-                                &book.chapters[ci].href,
-                            )
-                            .anchors
-                        })
-                        .get(frag)
-                        .copied(),
-                    None => Some(0),
+    if pages.iter().any(|p| !p.links.is_empty()) {
+        let mut href_to_chapter: HashMap<&str, usize> = HashMap::with_capacity(book.chapters.len());
+        for (ci, c) in book.chapters.iter().enumerate() {
+            href_to_chapter.entry(c.href.as_str()).or_insert(ci);
+        }
+        for page in &mut pages {
+            for link in &mut page.links {
+                let (path, fragment) = match link.href.split_once('#') {
+                    Some((p, f)) => (p, Some(f)),
+                    None => (link.href.as_str(), None),
                 };
+                if let Some(&ci) = href_to_chapter.get(path) {
+                    link.chapter_index = Some(ci);
+                    link.char_offset = match fragment {
+                        Some(frag) => anchors_cache
+                            .entry(ci)
+                            .or_insert_with(|| {
+                                crate::epub::parse_chapter_anchors(
+                                    &book.chapters[ci].xhtml,
+                                    &book.chapters[ci].href,
+                                )
+                            })
+                            .get(frag)
+                            .copied(),
+                        None => Some(0),
+                    };
+                }
             }
         }
     }

@@ -19,6 +19,25 @@ use crate::epub::ElemRef;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+/// スタイルシートのセレクタが要求する要素間の関係（兄弟・子孫）。
+/// 組版前の XHTML 解析で不要な関係リスト構築を省くために使う。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SelectorRelations {
+    pub prev_siblings: bool,
+    pub next_siblings: bool,
+    pub has_tree: bool,
+}
+
+impl SelectorRelations {
+    pub(crate) const fn all() -> Self {
+        Self {
+            prev_siblings: true,
+            next_siblings: true,
+            has_tree: true,
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct StyleSheet {
     rules: Vec<Rule>,
@@ -29,6 +48,8 @@ pub struct StyleSheet {
     rules_universal: Vec<usize>,
     /// 擬似要素名（`before`・`after`・`marker`・`first-line`・`first-letter` 等）ごとのルール索引。
     rules_by_pseudo: HashMap<String, Vec<usize>>,
+    /// セレクタが参照する兄弟・子孫関係の種別。
+    relations: SelectorRelations,
     pub font_faces: Vec<FontFace>,
     /// `@counter-style` definitions by name.
     pub counter_styles: HashMap<String, CounterStyle>,
@@ -1226,6 +1247,7 @@ impl StyleSheet {
             }
         };
         for sel in &selectors {
+            record_selector_relations(sel, &mut self.relations);
             if let Some(pseudo) = selector_pseudo_element(sel) {
                 push_unique(
                     self.rules_by_pseudo.entry(pseudo.to_string()).or_default(),
@@ -1243,6 +1265,11 @@ impl StyleSheet {
                 }
             } else {
                 push_unique(&mut self.rules_universal, order);
+            }
+        }
+        if let Some(scope) = &ctx.scope {
+            for sel in scope.root.iter().chain(scope.limit.iter()) {
+                record_selector_relations(sel, &mut self.relations);
             }
         }
         self.rules.push(Rule {
@@ -1561,6 +1588,11 @@ impl StyleSheet {
     /// 指定した擬似要素を対象とするルールが 1 つでもあれば true。
     pub(crate) fn has_pseudo(&self, pseudo: &str) -> bool {
         self.rules_by_pseudo.contains_key(pseudo)
+    }
+
+    /// このスタイルシートのセレクタが必要とする兄弟・子孫関係を返す。
+    pub(crate) fn selector_relations(&self) -> SelectorRelations {
+        self.relations
     }
 
     /// すでに計算済みの要素スタイルを親として引き継ぎ、擬似要素を解決する。
@@ -4802,6 +4834,39 @@ fn selector_matches_first(
         mctx,
         first_ok,
     )
+}
+
+fn record_selector_relations(sel: &Selector, rel: &mut SelectorRelations) {
+    for (comb, compound) in &sel.parts {
+        if matches!(comb, Some(Combinator::Adjacent | Combinator::Sibling)) {
+            rel.prev_siblings = true;
+        }
+        for pseudo in &compound.pseudos {
+            match pseudo {
+                Pseudo::Nth { of: Some(sels), .. } => {
+                    rel.prev_siblings = true;
+                    rel.next_siblings = true;
+                    for s in sels {
+                        record_selector_relations(s, rel);
+                    }
+                }
+                Pseudo::Has(list) => {
+                    rel.prev_siblings = true;
+                    rel.next_siblings = true;
+                    rel.has_tree = true;
+                    for (_, s) in list {
+                        record_selector_relations(s, rel);
+                    }
+                }
+                Pseudo::Not(sels) | Pseudo::Is(sels) | Pseudo::Where(sels) => {
+                    for s in sels {
+                        record_selector_relations(s, rel);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// The pseudo-element a selector targets, if any (last compound).
