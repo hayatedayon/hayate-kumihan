@@ -3562,6 +3562,36 @@ fn container_key_for(chapter: impl std::fmt::Display, path: &[ElemRef]) -> Strin
     key
 }
 
+fn resolve_cached(
+    cache: &mut HashMap<Vec<ElemRef>, std::rc::Rc<ComputedStyle>>,
+    css: &StyleSheet,
+    resolve_ctx: &ResolveContext,
+    root_default: &std::rc::Rc<ComputedStyle>,
+    path: &[ElemRef],
+) -> std::rc::Rc<ComputedStyle> {
+    if let Some(st) = cache.get(path) {
+        return std::rc::Rc::clone(st);
+    }
+    if path.is_empty() {
+        return std::rc::Rc::clone(root_default);
+    }
+    // 親パスの解決結果をキャッシュから引き継ぎ、各要素の照合を 1 回に抑える。
+    let parent = if path.len() == 1 {
+        std::rc::Rc::clone(root_default)
+    } else {
+        resolve_cached(
+            cache,
+            css,
+            resolve_ctx,
+            root_default,
+            &path[..path.len() - 1],
+        )
+    };
+    let st = std::rc::Rc::new(css.resolve_step(path, &parent, resolve_ctx, path.len() == 1));
+    cache.insert(path.to_vec(), std::rc::Rc::clone(&st));
+    st
+}
+
 #[allow(clippy::too_many_arguments)]
 fn chapter_segments(
     shaper: &mut Shaper,
@@ -3577,21 +3607,19 @@ fn chapter_segments(
     svg_fonts: &mut SvgFontCache,
 ) -> Vec<Segment> {
     let mut segments = Vec::new();
-    // Computed styles repeat heavily within a chapter (every
-    // paragraph, every ruby); cache by ancestor path so CSS
-    // matching runs once per distinct element context.
-    let mut style_cache: HashMap<Vec<ElemRef>, ComputedStyle> = HashMap::new();
-    // ::first-line / ::first-letter / ::marker resolution was
-    // repeated for every block; cache by (path, pseudo).
-    let mut pseudo_cache: HashMap<(Vec<ElemRef>, &'static str), Option<ComputedStyle>> =
+    // 計算済みスタイルは Rc で共有し、ヒット時のパス複製と構造体複製を避ける。
+    let mut style_cache: HashMap<Vec<ElemRef>, std::rc::Rc<ComputedStyle>> = HashMap::new();
+    let root_default = std::rc::Rc::new(ComputedStyle {
+        font_size: resolve_ctx.root_font_size,
+        ..ComputedStyle::default()
+    });
+    // ::first-line / ::first-letter / ::marker はパスごとにキャッシュする。
+    let mut marker_cache: HashMap<Vec<ElemRef>, Option<std::rc::Rc<ComputedStyle>>> =
         HashMap::new();
-    let resolve =
-        |cache: &mut HashMap<Vec<ElemRef>, ComputedStyle>, path: &[ElemRef]| -> ComputedStyle {
-            cache
-                .entry(path.to_vec())
-                .or_insert_with(|| css.resolve_path(path, resolve_ctx))
-                .clone()
-        };
+    let mut first_line_cache: HashMap<Vec<ElemRef>, Option<std::rc::Rc<ComputedStyle>>> =
+        HashMap::new();
+    let mut first_letter_cache: HashMap<Vec<ElemRef>, Option<std::rc::Rc<ComputedStyle>>> =
+        HashMap::new();
 
     let mut ol_counter = 0usize;
     let mut prev_container_key: Option<String> = None;
@@ -3602,7 +3630,13 @@ fn chapter_segments(
     // Caption deferred for `caption-side: bottom`.
     let mut deferred_caption: Vec<Segment> = Vec::new();
     for block in blocks {
-        let block_style = resolve(&mut style_cache, &block.path);
+        let block_style = resolve_cached(
+            &mut style_cache,
+            css,
+            resolve_ctx,
+            &root_default,
+            &block.path,
+        );
         if block_style.display_none
             || (block_style.visibility_hidden && block_style.visibility_collapse)
         {
@@ -3615,8 +3649,9 @@ fn chapter_segments(
         // itself, once per element instance.
         for depth in 1..=block.path.len() {
             let path = &block.path[..depth];
-            if counter_applied.insert(path.to_vec()) {
-                let st = resolve(&mut style_cache, path);
+            if !counter_applied.contains(path) {
+                counter_applied.insert(path.to_vec());
+                let st = resolve_cached(&mut style_cache, css, resolve_ctx, &root_default, path);
                 if !st.counter_reset.is_empty()
                     || !st.counter_set.is_empty()
                     || !st.counter_increment.is_empty()
@@ -3650,11 +3685,16 @@ fn chapter_segments(
         }
         if block.tag == "li" {
             // List marker (not part of plain text / search).
-            let marker_style = pseudo_cache
-                .entry((block.path.clone(), "marker"))
-                .or_insert_with(|| css.resolve_pseudo(&block.path, resolve_ctx, "marker"))
-                .clone();
-            let effective = marker_style.as_ref().unwrap_or(&block_style);
+            let marker_style = if let Some(cached) = marker_cache.get(block.path.as_slice()) {
+                cached.clone()
+            } else {
+                let resolved = css
+                    .resolve_pseudo(&block.path, resolve_ctx, "marker")
+                    .map(std::rc::Rc::new);
+                marker_cache.insert(block.path.clone(), resolved.clone());
+                resolved
+            };
+            let effective: &ComputedStyle = marker_style.as_deref().unwrap_or(block_style.as_ref());
             let run = RunStyle::from_computed(effective, settings, font_aliases);
             let in_ol = block.path.iter().any(|e| e.tag == "ol");
             let marker = if let Some(content) = &effective.content {
@@ -3721,9 +3761,15 @@ fn chapter_segments(
         let mut block_border = None;
         let mut block_columns = None;
         let mut block_radius = 0.0f32;
-        let mut box_style: Option<Box<ComputedStyle>> = None;
+        let mut box_style_rc: Option<std::rc::Rc<ComputedStyle>> = None;
         for depth in 1..=block.path.len() {
-            let st = resolve(&mut style_cache, &block.path[..depth]);
+            let st = resolve_cached(
+                &mut style_cache,
+                css,
+                resolve_ctx,
+                &root_default,
+                &block.path[..depth],
+            );
             if st.background_color.is_some() {
                 block_background = st.background_color;
             }
@@ -3737,32 +3783,42 @@ fn chapter_segments(
                 block_radius = st.border_radius;
             }
             if style_has_box(&st) {
-                box_style = Some(Box::new(st));
+                box_style_rc = Some(st);
             }
         }
-        if box_style.is_none() && style_has_box(&block_style) {
-            box_style = Some(Box::new(block_style.clone()));
-        }
-        let first_line_style = pseudo_cache
-            .entry((block.path.clone(), "first-line"))
-            .or_insert_with(|| css.resolve_pseudo(&block.path, resolve_ctx, "first-line"))
-            .clone()
-            .map(Box::new);
-        let first_letter_style = pseudo_cache
-            .entry((block.path.clone(), "first-letter"))
-            .or_insert_with(|| css.resolve_pseudo(&block.path, resolve_ctx, "first-letter"))
-            .clone()
-            .or_else(|| {
-                // `initial-letter: N` without ::first-letter:
-                // enlarge the first character to N lines
-                // (drop-cap wrapping of following lines is
-                // approximated by the inline enlargement).
-                block_style.initial_letter.map(|lines| {
-                    let mut st = block_style.clone();
-                    st.font_size = (st.font_size * lines).min(st.font_size * 4.0);
-                    st
-                })
-            });
+        let box_style: Option<Box<ComputedStyle>> = box_style_rc
+            .map(|st| Box::new((*st).clone()))
+            .or_else(|| style_has_box(&block_style).then(|| Box::new((*block_style).clone())));
+        let first_line_style = if let Some(cached) = first_line_cache.get(block.path.as_slice()) {
+            cached.as_deref().cloned().map(Box::new)
+        } else {
+            let resolved = css
+                .resolve_pseudo(&block.path, resolve_ctx, "first-line")
+                .map(std::rc::Rc::new);
+            first_line_cache.insert(block.path.clone(), resolved.clone());
+            resolved.as_deref().cloned().map(Box::new)
+        };
+        let first_letter_cached =
+            if let Some(cached) = first_letter_cache.get(block.path.as_slice()) {
+                cached.clone()
+            } else {
+                let resolved = css
+                    .resolve_pseudo(&block.path, resolve_ctx, "first-letter")
+                    .map(std::rc::Rc::new);
+                first_letter_cache.insert(block.path.clone(), resolved.clone());
+                resolved
+            };
+        let first_letter_style = first_letter_cached.as_deref().cloned().or_else(|| {
+            // `initial-letter: N` without ::first-letter:
+            // enlarge the first character to N lines
+            // (drop-cap wrapping of following lines is
+            // approximated by the inline enlargement).
+            block_style.initial_letter.map(|lines| {
+                let mut st = (*block_style).clone();
+                st.font_size = (st.font_size * lines).min(st.font_size * 4.0);
+                st
+            })
+        });
         // Block-direction margins for this writing mode; applied
         // once per block (first flush carries `before`, the
         // final flush carries `after` via the segment order).
@@ -3778,22 +3834,35 @@ fn chapter_segments(
         let container_tag: Option<Box<ContainerTag>> = {
             let mut found = None;
             for depth in 1..=block.path.len() {
-                let st = resolve(&mut style_cache, &block.path[..depth]);
+                let st = resolve_cached(
+                    &mut style_cache,
+                    css,
+                    resolve_ctx,
+                    &root_default,
+                    &block.path[..depth],
+                );
                 if matches!(
                     st.display,
                     Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
                 ) {
                     let key = container_key_for(chapter, &block.path[..depth]);
                     let item = if depth < block.path.len() {
-                        resolve(&mut style_cache, &block.path[..depth + 1])
+                        (*resolve_cached(
+                            &mut style_cache,
+                            css,
+                            resolve_ctx,
+                            &root_default,
+                            &block.path[..depth + 1],
+                        ))
+                        .clone()
                     } else {
-                        block_style.clone()
+                        (*block_style).clone()
                     };
                     let new_item = block.path.len() <= depth + 1
                         || prev_container_key.as_deref() != Some(key.as_str());
                     found = Some(Box::new(ContainerTag {
                         key,
-                        container: st,
+                        container: (*st).clone(),
                         item,
                         new_item,
                     }));
@@ -3953,7 +4022,13 @@ fn chapter_segments(
                     ctx,
                     char_offset,
                 } => {
-                    let style = resolve(&mut style_cache, &ctx.path);
+                    let style = resolve_cached(
+                        &mut style_cache,
+                        css,
+                        resolve_ctx,
+                        &root_default,
+                        &ctx.path,
+                    );
                     if style.display_none || (style.visibility_hidden && style.visibility_collapse)
                     {
                         continue;
@@ -3977,8 +4052,9 @@ fn chapter_segments(
                     run.link = ctx.link.as_deref().map(Arc::from);
                     // Inline element ::before (once per element).
                     if ctx.path.len() > block.path.len()
-                        && inline_before_seen.insert(ctx.path.clone())
+                        && !inline_before_seen.contains(ctx.path.as_slice())
                     {
+                        inline_before_seen.insert(ctx.path.clone());
                         if let Some(before) = css.resolve_pseudo(&ctx.path, resolve_ctx, "before") {
                             if let Some(content) = &before.content {
                                 if content != "normal" && content != "none" {
@@ -4256,7 +4332,13 @@ fn chapter_segments(
                     ctx,
                     char_offset,
                 } => {
-                    let style = resolve(&mut style_cache, &ctx.path);
+                    let style = resolve_cached(
+                        &mut style_cache,
+                        css,
+                        resolve_ctx,
+                        &root_default,
+                        &ctx.path,
+                    );
                     let mut run = RunStyle::from_computed(&style, settings, font_aliases);
                     run.link = ctx.link.as_deref().map(Arc::from);
                     let mut rt_glyphs = if settings.ruby_visible {
@@ -4286,7 +4368,13 @@ fn chapter_segments(
                     ctx,
                     char_offset,
                 } => {
-                    let style = resolve(&mut style_cache, &ctx.path);
+                    let style = resolve_cached(
+                        &mut style_cache,
+                        css,
+                        resolve_ctx,
+                        &root_default,
+                        &ctx.path,
+                    );
                     let mut run = RunStyle::from_computed(&style, settings, font_aliases);
                     run.link = ctx.link.as_deref().map(Arc::from);
                     let max_width =
@@ -4377,7 +4465,13 @@ fn chapter_segments(
                     }
                     let decoded = image_cache.get(&cache_key).cloned().flatten();
                     if let Some(img) = decoded {
-                        let img_style = resolve(&mut style_cache, &ctx.path);
+                        let img_style = resolve_cached(
+                            &mut style_cache,
+                            css,
+                            resolve_ctx,
+                            &root_default,
+                            &ctx.path,
+                        );
                         let float = if img_style.float != Float::None {
                             img_style.float
                         } else {
@@ -4399,13 +4493,19 @@ fn chapter_segments(
                             object_fit: img_style.object_fit.clone(),
                             object_position: img_style.object_position,
                             container: container_tag.clone(),
-                            style: Some(Box::new(img_style)),
+                            style: Some(Box::new((*img_style).clone())),
                         });
                     }
                 }
                 Inline::Break { .. } => items.push(Item::Break),
                 Inline::CellEnd { ctx, .. } => {
-                    let style = resolve(&mut style_cache, &ctx.path);
+                    let style = resolve_cached(
+                        &mut style_cache,
+                        css,
+                        resolve_ctx,
+                        &root_default,
+                        &ctx.path,
+                    );
                     let cell_elem = ctx.path.last();
                     items.push(Item::CellEnd {
                         width: style.width,

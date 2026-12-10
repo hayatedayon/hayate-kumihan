@@ -3530,12 +3530,13 @@ impl PartialEq for ElemSummary {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 _ => false,
             }
-            && self.prev_siblings.len() == other.prev_siblings.len()
-            && self
-                .prev_siblings
-                .iter()
-                .zip(other.prev_siblings.iter())
-                .all(|(a, b)| Arc::ptr_eq(a, b))
+            && (Arc::ptr_eq(&self.prev_siblings, &other.prev_siblings)
+                || (self.prev_siblings.len() == other.prev_siblings.len()
+                    && self
+                        .prev_siblings
+                        .iter()
+                        .zip(other.prev_siblings.iter())
+                        .all(|(a, b)| Arc::ptr_eq(a, b))))
     }
 }
 
@@ -3575,7 +3576,7 @@ impl ElemSummary {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Eq, Default)]
 pub struct ElemRef {
     pub tag: String,
     /// Namespace URI of the element (`None` = no namespace).
@@ -3620,6 +3621,71 @@ pub struct ElemRef {
     /// order (capped), for `:has(~ ...)` / `:has(+ ...)` with
     /// complex selectors.
     pub following: Arc<[Arc<ElemSummary>]>,
+}
+
+fn summary_slice_eq(a: &Arc<[Arc<ElemSummary>]>, b: &Arc<[Arc<ElemSummary>]>) -> bool {
+    Arc::ptr_eq(a, b)
+        || (a.len() == b.len()
+            && a.iter()
+                .zip(b.iter())
+                .all(|(x, y)| Arc::ptr_eq(x, y) || x == y))
+}
+
+impl PartialEq for ElemRef {
+    fn eq(&self, other: &Self) -> bool {
+        // 同一章の要素は関係スライスの Arc を共有するため、ポインタ比較で O(1) に判定する。
+        self.sibling_index == other.sibling_index
+            && self.depth == other.depth
+            && self.tag == other.tag
+            && self.type_index == other.type_index
+            && self.sibling_count == other.sibling_count
+            && self.type_count == other.type_count
+            && self.is_empty == other.is_empty
+            && self.colspan == other.colspan
+            && self.rowspan == other.rowspan
+            && self.class == other.class
+            && self.id == other.id
+            && self.style == other.style
+            && self.href == other.href
+            && self.epub_type == other.epub_type
+            && self.namespace == other.namespace
+            && self.attrs == other.attrs
+            && self.attr_namespaces == other.attr_namespaces
+            && summary_slice_eq(&self.prev_siblings, &other.prev_siblings)
+            && summary_slice_eq(&self.next_siblings, &other.next_siblings)
+            && summary_slice_eq(&self.children, &other.children)
+            && summary_slice_eq(&self.descendants, &other.descendants)
+            && summary_slice_eq(&self.following, &other.following)
+    }
+}
+
+impl std::hash::Hash for ElemRef {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // 兄弟・子孫の要約リスト本体はハッシュに含めず長さだけを使う。
+        // 同一の要素どうしは同じハッシュ値になり、1 回の照会で数百要素を走査しない。
+        self.tag.hash(state);
+        self.namespace.hash(state);
+        self.attr_namespaces.hash(state);
+        self.depth.hash(state);
+        self.class.hash(state);
+        self.id.hash(state);
+        self.style.hash(state);
+        self.href.hash(state);
+        self.colspan.hash(state);
+        self.rowspan.hash(state);
+        self.epub_type.hash(state);
+        self.attrs.hash(state);
+        self.sibling_index.hash(state);
+        self.sibling_count.hash(state);
+        self.type_index.hash(state);
+        self.type_count.hash(state);
+        self.is_empty.hash(state);
+        self.prev_siblings.len().hash(state);
+        self.next_siblings.len().hash(state);
+        self.children.len().hash(state);
+        self.descendants.len().hash(state);
+        self.following.len().hash(state);
+    }
 }
 
 impl ElemRef {
@@ -7004,5 +7070,50 @@ mod legacy_tests {
         assert_eq!(a11y.summary.as_deref(), Some("読み上げに対応している。"));
         assert_eq!(a11y.conforms_to.len(), 1);
         assert_eq!(a11y.certified_by.as_deref(), Some("作例認証"));
+    }
+
+    #[test]
+    fn elem_ref_eq_and_hash_consistent() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let hash_of = |e: &ElemRef| {
+            let mut h = DefaultHasher::new();
+            e.hash(&mut h);
+            h.finish()
+        };
+
+        let xhtml = "<html><body><div><p id=\"a\" class=\"x\">1</p><p class=\"y\">2</p></div></body></html>";
+        let p1 = parse_chapter(xhtml, "c.xhtml");
+
+        // 同じ解析から複製された経路と、ブロック・インライン間の同一経路で等価かつ同じハッシュになる。
+        let e1 = &p1.blocks[1].path;
+        let e1_clone = e1.clone();
+        let Inline::Text { ctx, .. } = &p1.blocks[1].inlines[0] else {
+            panic!("text inline expected");
+        };
+        assert_eq!(e1, &e1_clone);
+        assert_eq!(e1, &ctx.path);
+        for (a, b) in e1.iter().zip(ctx.path.iter()) {
+            assert_eq!(hash_of(a), hash_of(b));
+        }
+
+        // 別々に構築した同値の ElemRef も等価かつ同じハッシュになる。
+        let make_summary = || {
+            let mut s = ElemSummary::default();
+            s.tag = "h1".to_string();
+            Arc::new(s)
+        };
+        let mut manual_a = ElemRef::new("p");
+        manual_a.prev_siblings = Arc::from([make_summary()]);
+        let mut manual_b = ElemRef::new("p");
+        manual_b.prev_siblings = Arc::from([make_summary()]);
+        assert_eq!(manual_a, manual_b);
+        assert_eq!(hash_of(&manual_a), hash_of(&manual_b));
+
+        // 兄弟の要約リストが異なる要素は非等価。
+        let mut diff = p1.blocks[1].path.last().unwrap().clone();
+        diff.prev_siblings = Arc::from([]);
+        assert_ne!(p1.blocks[1].path.last().unwrap(), &diff);
     }
 }

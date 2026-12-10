@@ -1611,6 +1611,18 @@ impl StyleSheet {
         Some(root_index)
     }
 
+    /// 親の計算済みスタイルを引き継いで、パスの末尾要素だけを計算する。
+    /// 祖先をキャッシュしながら段階的に解決するために使う。
+    pub(crate) fn resolve_step(
+        &self,
+        path: &[ElemRef],
+        parent: &ComputedStyle,
+        ctx: &ResolveContext,
+        is_root: bool,
+    ) -> ComputedStyle {
+        self.resolve_element(path, parent, ctx, is_root)
+    }
+
     fn resolve_element(
         &self,
         path: &[ElemRef],
