@@ -2307,6 +2307,10 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
                     | "application/x-dtbook+xml"
                     | "text/html"
                     | "text/x-oeb1-document"
+                    // An SVG document in the spine is a chapter of its own
+                    // (Hayate Reader reads it as one); its `<svg>` becomes
+                    // one inline image.
+                    | "image/svg+xml"
             ) {
                 if chapters.len() >= MAX_CHAPTERS {
                     return Err(Error::LimitExceeded("chapter count"));
@@ -6671,6 +6675,43 @@ mod legacy_tests {
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
 <rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
 </container>"#;
+
+    #[test]
+    fn svg_document_in_the_spine_is_a_chapter() {
+        // Hayate Reader counts an SVG spine item as a chapter; so does the
+        // chapter number built from `spine_index`.
+        let opf = r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>SVG の本</dc:title></metadata>
+<manifest>
+<item id="p1" href="p1.svg" media-type="image/svg+xml"/>
+<item id="c" href="chap1.xhtml" media-type="application/xhtml+xml"/>
+<item id="p2" href="p2.svg" media-type="image/svg+xml"/>
+</manifest>
+<spine><itemref idref="p1"/><itemref idref="c"/><itemref idref="p2"/></spine>
+</package>"#;
+        let svg = r##"<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><rect width="100" height="100" fill="#ccc"/></svg>"##;
+        let path = epub_with_files(
+            "svg-spine.epub",
+            &[
+                ("META-INF/container.xml", CONTAINER),
+                ("content.opf", opf),
+                ("p1.svg", svg),
+                ("chap1.xhtml", "<html><body><p>本文</p></body></html>"),
+                ("p2.svg", svg),
+            ],
+        );
+        let book = open(&path).expect("opens");
+        let spine: Vec<_> = book.chapters.iter().map(|c| c.spine_index).collect();
+        assert_eq!(spine, [0, 1, 2]);
+        let blocks = parse_blocks(&book.chapters[0].xhtml, &book.chapters[0].href);
+        assert!(blocks
+            .iter()
+            .flat_map(|b| b.inlines.iter())
+            .any(|i| matches!(i, Inline::Svg { .. })));
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn epub2_opf_ncx_only_opens() {
