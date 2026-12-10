@@ -775,6 +775,14 @@ fn cjk_latin_boundary(a: char, b: char) -> bool {
 
 struct Shaper<'a> {
     fs: &'a mut FontSystem,
+    /// 再利用する整形バッファ。再帰呼び出し時は一時的に取り出して戻す。
+    buffer: Option<Buffer>,
+}
+
+impl<'a> Shaper<'a> {
+    fn new(fs: &'a mut FontSystem) -> Self {
+        Self { fs, buffer: None }
+    }
 }
 
 impl Shaper<'_> {
@@ -831,8 +839,17 @@ impl Shaper<'_> {
             }
             return out;
         }
-        let mut buffer = Buffer::new(self.fs, Metrics::new(size, size));
-        buffer.set_size(None, None);
+        let mut buffer = match self.buffer.take() {
+            Some(mut buf) => {
+                buf.set_metrics(Metrics::new(size, size));
+                buf
+            }
+            None => {
+                let mut buf = Buffer::new(self.fs, Metrics::new(size, size));
+                buf.set_size(None, None);
+                buf
+            }
+        };
         let family = match &style.family {
             FamilyChoice::Name(name) => Family::Name(name),
             FamilyChoice::Serif => Family::Serif,
@@ -885,15 +902,24 @@ impl Shaper<'_> {
         buffer.shape_until_scroll(self.fs, false);
         // Byte offset -> char index map, built once: counting
         // chars per glyph made shaping quadratic in run length.
-        let char_map: Vec<(usize, usize)> = text
-            .char_indices()
-            .enumerate()
-            .map(|(ci, (byte, _))| (byte, ci))
-            .collect();
+        // ASCII のみの区間はバイト位置と文字位置が一致するため表を作らない。
+        let is_ascii = text.is_ascii();
+        let char_map: Vec<(usize, usize)> = if is_ascii {
+            Vec::new()
+        } else {
+            text.char_indices()
+                .enumerate()
+                .map(|(ci, (byte, _))| (byte, ci))
+                .collect()
+        };
         let char_at = |byte: usize| -> usize {
-            match char_map.binary_search_by_key(&byte, |&(b, _)| b) {
-                Ok(i) => char_map[i].1,
-                Err(i) => i,
+            if is_ascii {
+                byte
+            } else {
+                match char_map.binary_search_by_key(&byte, |&(b, _)| b) {
+                    Ok(i) => char_map[i].1,
+                    Err(i) => i,
+                }
             }
         };
         let effects = DisplayEffects {
@@ -905,6 +931,7 @@ impl Shaper<'_> {
             ..DisplayEffects::default()
         }
         .into_arc();
+        let decoration_style: Option<Arc<str>> = style.decoration_style.as_deref().map(Arc::from);
         // Glyph ranges are byte offsets within their own buffer line (the
         // text is cut at every newline), not within `text`. Rebase them
         // before indexing `text`, and snap to character boundaries so a
@@ -915,7 +942,7 @@ impl Shaper<'_> {
             line_starts.push(line_start);
             line_start += line.text().len() + line.ending().as_str().len();
         }
-        let mut glyphs = Vec::new();
+        let mut glyphs = Vec::with_capacity(if is_ascii { text.len() } else { char_map.len() });
         for run in buffer.layout_runs() {
             let line_base = line_starts.get(run.line_i).copied().unwrap_or(0);
             for g in run.glyphs {
@@ -943,7 +970,7 @@ impl Shaper<'_> {
                     overline: style.overline,
                     line_through: style.line_through,
                     background: style.background,
-                    decoration_style: style.decoration_style.as_deref().map(Arc::from),
+                    decoration_style: decoration_style.clone(),
                     decoration_color: style.decoration_color,
                     decoration_thickness: style.decoration_thickness,
                     baseline_shift: style.baseline_shift,
@@ -952,6 +979,7 @@ impl Shaper<'_> {
                 });
             }
         }
+        self.buffer = Some(buffer);
         // Missing glyphs (.notdef) would render as blank gaps;
         // substitute U+FFFD so the reader sees something is there.
         // Fallback itself is cosmic-text/fontdb's job: symbols and
@@ -3562,6 +3590,36 @@ fn container_key_for(chapter: impl std::fmt::Display, path: &[ElemRef]) -> Strin
     key
 }
 
+fn resolve_cached(
+    cache: &mut HashMap<Vec<ElemRef>, std::rc::Rc<ComputedStyle>>,
+    css: &StyleSheet,
+    resolve_ctx: &ResolveContext,
+    root_default: &std::rc::Rc<ComputedStyle>,
+    path: &[ElemRef],
+) -> std::rc::Rc<ComputedStyle> {
+    if let Some(st) = cache.get(path) {
+        return std::rc::Rc::clone(st);
+    }
+    if path.is_empty() {
+        return std::rc::Rc::clone(root_default);
+    }
+    // 親パスの解決結果をキャッシュから引き継ぎ、各要素の照合を 1 回に抑える。
+    let parent = if path.len() == 1 {
+        std::rc::Rc::clone(root_default)
+    } else {
+        resolve_cached(
+            cache,
+            css,
+            resolve_ctx,
+            root_default,
+            &path[..path.len() - 1],
+        )
+    };
+    let st = std::rc::Rc::new(css.resolve_step(path, &parent, resolve_ctx, path.len() == 1));
+    cache.insert(path.to_vec(), std::rc::Rc::clone(&st));
+    st
+}
+
 #[allow(clippy::too_many_arguments)]
 fn chapter_segments(
     shaper: &mut Shaper,
@@ -3577,21 +3635,25 @@ fn chapter_segments(
     svg_fonts: &mut SvgFontCache,
 ) -> Vec<Segment> {
     let mut segments = Vec::new();
-    // Computed styles repeat heavily within a chapter (every
-    // paragraph, every ruby); cache by ancestor path so CSS
-    // matching runs once per distinct element context.
-    let mut style_cache: HashMap<Vec<ElemRef>, ComputedStyle> = HashMap::new();
-    // ::first-line / ::first-letter / ::marker resolution was
-    // repeated for every block; cache by (path, pseudo).
-    let mut pseudo_cache: HashMap<(Vec<ElemRef>, &'static str), Option<ComputedStyle>> =
+    // 計算済みスタイルは Rc で共有し、ヒット時のパス複製と構造体複製を避ける。
+    let mut style_cache: HashMap<Vec<ElemRef>, std::rc::Rc<ComputedStyle>> = HashMap::new();
+    let root_default = std::rc::Rc::new(ComputedStyle {
+        font_size: resolve_ctx.root_font_size,
+        ..ComputedStyle::default()
+    });
+    // ::first-line / ::first-letter / ::marker はパスごとにキャッシュする。
+    // スタイルシートに該当の擬似要素ルールが無ければ解決自体を省く。
+    let has_marker = css.has_pseudo("marker");
+    let has_first_line = css.has_pseudo("first-line");
+    let has_first_letter = css.has_pseudo("first-letter");
+    let has_before = css.has_pseudo("before");
+    let has_after = css.has_pseudo("after");
+    let mut marker_cache: HashMap<Vec<ElemRef>, Option<std::rc::Rc<ComputedStyle>>> =
         HashMap::new();
-    let resolve =
-        |cache: &mut HashMap<Vec<ElemRef>, ComputedStyle>, path: &[ElemRef]| -> ComputedStyle {
-            cache
-                .entry(path.to_vec())
-                .or_insert_with(|| css.resolve_path(path, resolve_ctx))
-                .clone()
-        };
+    let mut first_line_cache: HashMap<Vec<ElemRef>, Option<std::rc::Rc<ComputedStyle>>> =
+        HashMap::new();
+    let mut first_letter_cache: HashMap<Vec<ElemRef>, Option<std::rc::Rc<ComputedStyle>>> =
+        HashMap::new();
 
     let mut ol_counter = 0usize;
     let mut prev_container_key: Option<String> = None;
@@ -3602,7 +3664,13 @@ fn chapter_segments(
     // Caption deferred for `caption-side: bottom`.
     let mut deferred_caption: Vec<Segment> = Vec::new();
     for block in blocks {
-        let block_style = resolve(&mut style_cache, &block.path);
+        let block_style = resolve_cached(
+            &mut style_cache,
+            css,
+            resolve_ctx,
+            &root_default,
+            &block.path,
+        );
         if block_style.display_none
             || (block_style.visibility_hidden && block_style.visibility_collapse)
         {
@@ -3615,8 +3683,9 @@ fn chapter_segments(
         // itself, once per element instance.
         for depth in 1..=block.path.len() {
             let path = &block.path[..depth];
-            if counter_applied.insert(path.to_vec()) {
-                let st = resolve(&mut style_cache, path);
+            if !counter_applied.contains(path) {
+                counter_applied.insert(path.to_vec());
+                let st = resolve_cached(&mut style_cache, css, resolve_ctx, &root_default, path);
                 if !st.counter_reset.is_empty()
                     || !st.counter_set.is_empty()
                     || !st.counter_increment.is_empty()
@@ -3650,11 +3719,18 @@ fn chapter_segments(
         }
         if block.tag == "li" {
             // List marker (not part of plain text / search).
-            let marker_style = pseudo_cache
-                .entry((block.path.clone(), "marker"))
-                .or_insert_with(|| css.resolve_pseudo(&block.path, resolve_ctx, "marker"))
-                .clone();
-            let effective = marker_style.as_ref().unwrap_or(&block_style);
+            let marker_style = if !has_marker {
+                None
+            } else if let Some(cached) = marker_cache.get(block.path.as_slice()) {
+                cached.clone()
+            } else {
+                let resolved = css
+                    .resolve_pseudo_with_parent(&block.path, &block_style, resolve_ctx, "marker")
+                    .map(std::rc::Rc::new);
+                marker_cache.insert(block.path.clone(), resolved.clone());
+                resolved
+            };
+            let effective: &ComputedStyle = marker_style.as_deref().unwrap_or(block_style.as_ref());
             let run = RunStyle::from_computed(effective, settings, font_aliases);
             let in_ol = block.path.iter().any(|e| e.tag == "ol");
             let marker = if let Some(content) = &effective.content {
@@ -3721,9 +3797,15 @@ fn chapter_segments(
         let mut block_border = None;
         let mut block_columns = None;
         let mut block_radius = 0.0f32;
-        let mut box_style: Option<Box<ComputedStyle>> = None;
+        let mut box_style_rc: Option<std::rc::Rc<ComputedStyle>> = None;
         for depth in 1..=block.path.len() {
-            let st = resolve(&mut style_cache, &block.path[..depth]);
+            let st = resolve_cached(
+                &mut style_cache,
+                css,
+                resolve_ctx,
+                &root_default,
+                &block.path[..depth],
+            );
             if st.background_color.is_some() {
                 block_background = st.background_color;
             }
@@ -3737,32 +3819,45 @@ fn chapter_segments(
                 block_radius = st.border_radius;
             }
             if style_has_box(&st) {
-                box_style = Some(Box::new(st));
+                box_style_rc = Some(st);
             }
         }
-        if box_style.is_none() && style_has_box(&block_style) {
-            box_style = Some(Box::new(block_style.clone()));
-        }
-        let first_line_style = pseudo_cache
-            .entry((block.path.clone(), "first-line"))
-            .or_insert_with(|| css.resolve_pseudo(&block.path, resolve_ctx, "first-line"))
-            .clone()
-            .map(Box::new);
-        let first_letter_style = pseudo_cache
-            .entry((block.path.clone(), "first-letter"))
-            .or_insert_with(|| css.resolve_pseudo(&block.path, resolve_ctx, "first-letter"))
-            .clone()
-            .or_else(|| {
-                // `initial-letter: N` without ::first-letter:
-                // enlarge the first character to N lines
-                // (drop-cap wrapping of following lines is
-                // approximated by the inline enlargement).
-                block_style.initial_letter.map(|lines| {
-                    let mut st = block_style.clone();
-                    st.font_size = (st.font_size * lines).min(st.font_size * 4.0);
-                    st
-                })
-            });
+        let box_style: Option<Box<ComputedStyle>> = box_style_rc
+            .map(|st| Box::new((*st).clone()))
+            .or_else(|| style_has_box(&block_style).then(|| Box::new((*block_style).clone())));
+        let first_line_style = if !has_first_line {
+            None
+        } else if let Some(cached) = first_line_cache.get(block.path.as_slice()) {
+            cached.as_deref().cloned().map(Box::new)
+        } else {
+            let resolved = css
+                .resolve_pseudo_with_parent(&block.path, &block_style, resolve_ctx, "first-line")
+                .map(std::rc::Rc::new);
+            first_line_cache.insert(block.path.clone(), resolved.clone());
+            resolved.as_deref().cloned().map(Box::new)
+        };
+        let first_letter_cached = if !has_first_letter {
+            None
+        } else if let Some(cached) = first_letter_cache.get(block.path.as_slice()) {
+            cached.clone()
+        } else {
+            let resolved = css
+                .resolve_pseudo_with_parent(&block.path, &block_style, resolve_ctx, "first-letter")
+                .map(std::rc::Rc::new);
+            first_letter_cache.insert(block.path.clone(), resolved.clone());
+            resolved
+        };
+        let first_letter_style = first_letter_cached.as_deref().cloned().or_else(|| {
+            // `initial-letter: N` without ::first-letter:
+            // enlarge the first character to N lines
+            // (drop-cap wrapping of following lines is
+            // approximated by the inline enlargement).
+            block_style.initial_letter.map(|lines| {
+                let mut st = (*block_style).clone();
+                st.font_size = (st.font_size * lines).min(st.font_size * 4.0);
+                st
+            })
+        });
         // Block-direction margins for this writing mode; applied
         // once per block (first flush carries `before`, the
         // final flush carries `after` via the segment order).
@@ -3778,22 +3873,35 @@ fn chapter_segments(
         let container_tag: Option<Box<ContainerTag>> = {
             let mut found = None;
             for depth in 1..=block.path.len() {
-                let st = resolve(&mut style_cache, &block.path[..depth]);
+                let st = resolve_cached(
+                    &mut style_cache,
+                    css,
+                    resolve_ctx,
+                    &root_default,
+                    &block.path[..depth],
+                );
                 if matches!(
                     st.display,
                     Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
                 ) {
                     let key = container_key_for(chapter, &block.path[..depth]);
                     let item = if depth < block.path.len() {
-                        resolve(&mut style_cache, &block.path[..depth + 1])
+                        (*resolve_cached(
+                            &mut style_cache,
+                            css,
+                            resolve_ctx,
+                            &root_default,
+                            &block.path[..depth + 1],
+                        ))
+                        .clone()
                     } else {
-                        block_style.clone()
+                        (*block_style).clone()
                     };
                     let new_item = block.path.len() <= depth + 1
                         || prev_container_key.as_deref() != Some(key.as_str());
                     found = Some(Box::new(ContainerTag {
                         key,
-                        container: st,
+                        container: (*st).clone(),
                         item,
                         new_item,
                     }));
@@ -3880,32 +3988,42 @@ fn chapter_segments(
         };
 
         // ::before generated content.
-        if let Some(before) = css.resolve_pseudo(&block.path, resolve_ctx, "before") {
-            if let Some(content) = &before.content {
-                if content != "normal" && content != "none" {
-                    let text =
-                        generated_content(content, block.path.last(), &counters, css, &before, 0);
-                    if !text.is_empty() {
-                        let mut run = RunStyle::from_computed(&before, settings, font_aliases);
-                        run.annotation = true;
-                        if vertical {
-                            push_vertical_text(
-                                shaper,
-                                &text,
-                                before.font_size,
-                                &run,
-                                0,
-                                &mut items,
-                            );
-                        } else {
-                            push_horizontal_text(
-                                shaper,
-                                &text,
-                                before.font_size,
-                                &run,
-                                0,
-                                &mut items,
-                            );
+        if has_before {
+            if let Some(before) =
+                css.resolve_pseudo_with_parent(&block.path, &block_style, resolve_ctx, "before")
+            {
+                if let Some(content) = &before.content {
+                    if content != "normal" && content != "none" {
+                        let text = generated_content(
+                            content,
+                            block.path.last(),
+                            &counters,
+                            css,
+                            &before,
+                            0,
+                        );
+                        if !text.is_empty() {
+                            let mut run = RunStyle::from_computed(&before, settings, font_aliases);
+                            run.annotation = true;
+                            if vertical {
+                                push_vertical_text(
+                                    shaper,
+                                    &text,
+                                    before.font_size,
+                                    &run,
+                                    0,
+                                    &mut items,
+                                );
+                            } else {
+                                push_horizontal_text(
+                                    shaper,
+                                    &text,
+                                    before.font_size,
+                                    &run,
+                                    0,
+                                    &mut items,
+                                );
+                            }
                         }
                     }
                 }
@@ -3953,7 +4071,13 @@ fn chapter_segments(
                     ctx,
                     char_offset,
                 } => {
-                    let style = resolve(&mut style_cache, &ctx.path);
+                    let style = resolve_cached(
+                        &mut style_cache,
+                        css,
+                        resolve_ctx,
+                        &root_default,
+                        &ctx.path,
+                    );
                     if style.display_none || (style.visibility_hidden && style.visibility_collapse)
                     {
                         continue;
@@ -3976,10 +4100,14 @@ fn chapter_segments(
                     }
                     run.link = ctx.link.as_deref().map(Arc::from);
                     // Inline element ::before (once per element).
-                    if ctx.path.len() > block.path.len()
-                        && inline_before_seen.insert(ctx.path.clone())
+                    if has_before
+                        && ctx.path.len() > block.path.len()
+                        && !inline_before_seen.contains(ctx.path.as_slice())
                     {
-                        if let Some(before) = css.resolve_pseudo(&ctx.path, resolve_ctx, "before") {
+                        inline_before_seen.insert(ctx.path.clone());
+                        if let Some(before) =
+                            css.resolve_pseudo_with_parent(&ctx.path, &style, resolve_ctx, "before")
+                        {
                             if let Some(content) = &before.content {
                                 if content != "normal" && content != "none" {
                                     let gen = generated_content(
@@ -4256,7 +4384,13 @@ fn chapter_segments(
                     ctx,
                     char_offset,
                 } => {
-                    let style = resolve(&mut style_cache, &ctx.path);
+                    let style = resolve_cached(
+                        &mut style_cache,
+                        css,
+                        resolve_ctx,
+                        &root_default,
+                        &ctx.path,
+                    );
                     let mut run = RunStyle::from_computed(&style, settings, font_aliases);
                     run.link = ctx.link.as_deref().map(Arc::from);
                     let mut rt_glyphs = if settings.ruby_visible {
@@ -4286,7 +4420,13 @@ fn chapter_segments(
                     ctx,
                     char_offset,
                 } => {
-                    let style = resolve(&mut style_cache, &ctx.path);
+                    let style = resolve_cached(
+                        &mut style_cache,
+                        css,
+                        resolve_ctx,
+                        &root_default,
+                        &ctx.path,
+                    );
                     let mut run = RunStyle::from_computed(&style, settings, font_aliases);
                     run.link = ctx.link.as_deref().map(Arc::from);
                     let max_width =
@@ -4377,7 +4517,13 @@ fn chapter_segments(
                     }
                     let decoded = image_cache.get(&cache_key).cloned().flatten();
                     if let Some(img) = decoded {
-                        let img_style = resolve(&mut style_cache, &ctx.path);
+                        let img_style = resolve_cached(
+                            &mut style_cache,
+                            css,
+                            resolve_ctx,
+                            &root_default,
+                            &ctx.path,
+                        );
                         let float = if img_style.float != Float::None {
                             img_style.float
                         } else {
@@ -4399,13 +4545,19 @@ fn chapter_segments(
                             object_fit: img_style.object_fit.clone(),
                             object_position: img_style.object_position,
                             container: container_tag.clone(),
-                            style: Some(Box::new(img_style)),
+                            style: Some(Box::new((*img_style).clone())),
                         });
                     }
                 }
                 Inline::Break { .. } => items.push(Item::Break),
                 Inline::CellEnd { ctx, .. } => {
-                    let style = resolve(&mut style_cache, &ctx.path);
+                    let style = resolve_cached(
+                        &mut style_cache,
+                        css,
+                        resolve_ctx,
+                        &root_default,
+                        &ctx.path,
+                    );
                     let cell_elem = ctx.path.last();
                     items.push(Item::CellEnd {
                         width: style.width,
@@ -4431,25 +4583,42 @@ fn chapter_segments(
             }
         }
         // ::after generated content.
-        if let Some(after) = css.resolve_pseudo(&block.path, resolve_ctx, "after") {
-            if let Some(content) = &after.content {
-                if content != "normal" && content != "none" {
-                    let text =
-                        generated_content(content, block.path.last(), &counters, css, &after, 0);
-                    if !text.is_empty() {
-                        let mut run = RunStyle::from_computed(&after, settings, font_aliases);
-                        run.annotation = true;
-                        if vertical {
-                            push_vertical_text(shaper, &text, after.font_size, &run, 0, &mut items);
-                        } else {
-                            push_horizontal_text(
-                                shaper,
-                                &text,
-                                after.font_size,
-                                &run,
-                                0,
-                                &mut items,
-                            );
+        if has_after {
+            if let Some(after) =
+                css.resolve_pseudo_with_parent(&block.path, &block_style, resolve_ctx, "after")
+            {
+                if let Some(content) = &after.content {
+                    if content != "normal" && content != "none" {
+                        let text = generated_content(
+                            content,
+                            block.path.last(),
+                            &counters,
+                            css,
+                            &after,
+                            0,
+                        );
+                        if !text.is_empty() {
+                            let mut run = RunStyle::from_computed(&after, settings, font_aliases);
+                            run.annotation = true;
+                            if vertical {
+                                push_vertical_text(
+                                    shaper,
+                                    &text,
+                                    after.font_size,
+                                    &run,
+                                    0,
+                                    &mut items,
+                                );
+                            } else {
+                                push_horizontal_text(
+                                    shaper,
+                                    &text,
+                                    after.font_size,
+                                    &run,
+                                    0,
+                                    &mut items,
+                                );
+                            }
                         }
                     }
                 }
@@ -7120,7 +7289,7 @@ fn layout_chapters(
     font_aliases: &[FontAlias],
     range: &[usize],
 ) -> Vec<Page> {
-    layout_chapters_inner(fs, book, settings, font_aliases, range, true)
+    layout_chapters_inner(fs, book, settings, font_aliases, range, true, None)
 }
 
 fn layout_chapters_inner(
@@ -7130,12 +7299,14 @@ fn layout_chapters_inner(
     font_aliases: &[FontAlias],
     range: &[usize],
     apply_page_margins: bool,
+    parsed_css: Option<StyleSheet>,
 ) -> Vec<Page> {
     let vertical = match settings.writing_mode {
         Some(WritingMode::Vertical) => true,
         Some(WritingMode::Horizontal) => false,
         None => book.vertical,
     };
+    let mut parsed_css = parsed_css;
     // Per-side margins / gutter / max line length: typeset in
     // an adjusted page box with a uniform margin, then shift
     // the display list into place. The text area is exact;
@@ -7149,7 +7320,7 @@ fn layout_chapters_inner(
         && settings.margin_bottom.is_none()
         && settings.margin_left.is_none()
     {
-        let sheet = StyleSheet::parse(&book.css);
+        let sheet = parsed_css.get_or_insert_with(|| StyleSheet::parse(&book.css));
         let ctx = ResolveContext {
             root_font_size: settings.font_size,
             page_width: settings.page_width,
@@ -7167,12 +7338,21 @@ fn layout_chapters_inner(
                 sided.margin_right = Some(m[1]);
                 sided.margin_bottom = Some(m[2]);
                 sided.margin_left = Some(m[3]);
-                return layout_chapters_inner(fs, book, &sided, font_aliases, range, false);
+                return layout_chapters_inner(
+                    fs,
+                    book,
+                    &sided,
+                    font_aliases,
+                    range,
+                    false,
+                    parsed_css,
+                );
             }
         }
     }
     if let Some((adjusted, dy)) = adjusted_page_box(settings, vertical) {
-        let mut pages = layout_chapters_inner(fs, book, &adjusted, font_aliases, range, false);
+        let mut pages =
+            layout_chapters_inner(fs, book, &adjusted, font_aliases, range, false, parsed_css);
         for page in &mut pages {
             page.width = settings.page_width;
             page.height = settings.page_height;
@@ -7185,7 +7365,7 @@ fn layout_chapters_inner(
     #[cfg(test)]
     crate::epub::fault::check("layout");
     debug_rss("layout start");
-    let css = StyleSheet::parse(&book.css);
+    let css = parsed_css.unwrap_or_else(|| StyleSheet::parse(&book.css));
     debug_rss("css parsed");
     let resolve_ctx = ResolveContext {
         root_font_size: settings.font_size,
@@ -7226,7 +7406,7 @@ fn layout_chapters_inner(
     let text_w = (settings.page_width - margin * 2.0).max(10.0);
     let text_h = (settings.page_height - margin * 2.0).max(10.0);
 
-    let mut shaper = Shaper { fs };
+    let mut shaper = Shaper::new(fs);
     let mut image_cache: HashMap<String, Option<Arc<DecodedImage>>> = HashMap::new();
     let mut bg_cache: HashMap<String, Option<Arc<DecodedImage>>> = HashMap::new();
     let mut svg_fonts: SvgFontCache = None;
@@ -7235,14 +7415,13 @@ fn layout_chapters_inner(
     // the book-wide sheet for that chapter; parsed once per
     // distinct chapter sheet in this range.
     let mut chapter_sheets: HashMap<usize, std::sync::Arc<StyleSheet>> = HashMap::new();
+    // 組版する章のアンカーはブロック解析と同時に得ておき、章内リンクの解決で再利用する。
+    let mut anchors_cache: HashMap<usize, HashMap<String, usize>> = HashMap::new();
     for (n, &i) in range.iter().enumerate() {
         let chapter = &book.chapters[i];
         if n > 0 {
             segments.push(Segment::PageBreak(None));
         }
-        debug_rss("before parse_blocks");
-        let blocks = crate::epub::parse_blocks(&chapter.xhtml, &chapter.href);
-        debug_rss("blocks parsed");
         let chapter_sheet = book
             .chapter_css
             .get(i)
@@ -7253,13 +7432,22 @@ fn layout_chapters_inner(
                     .or_insert_with(|| std::sync::Arc::new(StyleSheet::parse(text)))
                     .clone()
             });
+        let active_sheet = chapter_sheet.as_deref().unwrap_or(&css);
+        debug_rss("before parse_blocks");
+        let (blocks, chapter_anchors) = crate::epub::parse_blocks_for_layout(
+            &chapter.xhtml,
+            &chapter.href,
+            active_sheet.selector_relations(),
+        );
+        anchors_cache.insert(i, chapter_anchors);
+        debug_rss("blocks parsed");
         segments.extend(chapter_segments(
             &mut shaper,
             i,
             &blocks,
             book,
             settings,
-            chapter_sheet.as_deref().unwrap_or(&css),
+            active_sheet,
             &resolve_ctx,
             font_aliases,
             vertical,
@@ -8900,29 +9088,33 @@ fn layout_chapters_inner(
     }
 
     // Resolve in-book link targets to chapter + char offset.
-    let mut anchors_cache: HashMap<usize, HashMap<String, usize>> = HashMap::new();
-    for page in &mut pages {
-        for link in &mut page.links {
-            let (path, fragment) = match link.href.split_once('#') {
-                Some((p, f)) => (p.to_string(), Some(f.to_string())),
-                None => (link.href.clone(), None),
-            };
-            if let Some(ci) = book.chapters.iter().position(|c| c.href == path) {
-                link.chapter_index = Some(ci);
-                link.char_offset = match &fragment {
-                    Some(frag) => anchors_cache
-                        .entry(ci)
-                        .or_insert_with(|| {
-                            crate::epub::parse_chapter(
-                                &book.chapters[ci].xhtml,
-                                &book.chapters[ci].href,
-                            )
-                            .anchors
-                        })
-                        .get(frag)
-                        .copied(),
-                    None => Some(0),
+    if pages.iter().any(|p| !p.links.is_empty()) {
+        let mut href_to_chapter: HashMap<&str, usize> = HashMap::with_capacity(book.chapters.len());
+        for (ci, c) in book.chapters.iter().enumerate() {
+            href_to_chapter.entry(c.href.as_str()).or_insert(ci);
+        }
+        for page in &mut pages {
+            for link in &mut page.links {
+                let (path, fragment) = match link.href.split_once('#') {
+                    Some((p, f)) => (p, Some(f)),
+                    None => (link.href.as_str(), None),
                 };
+                if let Some(&ci) = href_to_chapter.get(path) {
+                    link.chapter_index = Some(ci);
+                    link.char_offset = match fragment {
+                        Some(frag) => anchors_cache
+                            .entry(ci)
+                            .or_insert_with(|| {
+                                crate::epub::parse_chapter_anchors(
+                                    &book.chapters[ci].xhtml,
+                                    &book.chapters[ci].href,
+                                )
+                            })
+                            .get(frag)
+                            .copied(),
+                        None => Some(0),
+                    };
+                }
             }
         }
     }
@@ -9074,7 +9266,7 @@ mod hyphen_tests {
         // Register the test font (see `Engine::new`).
         fs.db_mut()
             .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
-        let mut shaper = Shaper { fs: &mut fs };
+        let mut shaper = Shaper::new(&mut fs);
         let style = RunStyle {
             family: FamilyChoice::Serif,
             unicode_ranges: Vec::new(),

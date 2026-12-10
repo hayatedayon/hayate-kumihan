@@ -16,11 +16,40 @@
 
 use crate::display::{ClipCoord, ClipPath, FilterFn, Gradient, GradientKind, Shadow};
 use crate::epub::ElemRef;
+use std::borrow::Cow;
 use std::collections::HashMap;
+
+/// スタイルシートのセレクタが要求する要素間の関係（兄弟・子孫）。
+/// 組版前の XHTML 解析で不要な関係リスト構築を省くために使う。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SelectorRelations {
+    pub prev_siblings: bool,
+    pub next_siblings: bool,
+    pub has_tree: bool,
+}
+
+impl SelectorRelations {
+    pub(crate) const fn all() -> Self {
+        Self {
+            prev_siblings: true,
+            next_siblings: true,
+            has_tree: true,
+        }
+    }
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct StyleSheet {
     rules: Vec<Rule>,
+    /// 通常セレクタ（擬似要素なし）の末尾複合セレクタに基づくルール索引。
+    rules_by_id: HashMap<String, Vec<usize>>,
+    rules_by_class: HashMap<String, Vec<usize>>,
+    rules_by_tag: HashMap<String, Vec<usize>>,
+    rules_universal: Vec<usize>,
+    /// 擬似要素名（`before`・`after`・`marker`・`first-line`・`first-letter` 等）ごとのルール索引。
+    rules_by_pseudo: HashMap<String, Vec<usize>>,
+    /// セレクタが参照する兄弟・子孫関係の種別。
+    relations: SelectorRelations,
     pub font_faces: Vec<FontFace>,
     /// `@counter-style` definitions by name.
     pub counter_styles: HashMap<String, CounterStyle>,
@@ -1210,6 +1239,39 @@ impl StyleSheet {
             return;
         }
         let order = self.rules.len();
+        // 通常セレクタは末尾複合セレクタの id / class / tag で索引化し、
+        // 擬似要素セレクタは擬似要素名ごとのバケットへ分ける。
+        let push_unique = |bucket: &mut Vec<usize>, idx: usize| {
+            if bucket.last() != Some(&idx) {
+                bucket.push(idx);
+            }
+        };
+        for sel in &selectors {
+            record_selector_relations(sel, &mut self.relations);
+            if let Some(pseudo) = selector_pseudo_element(sel) {
+                push_unique(
+                    self.rules_by_pseudo.entry(pseudo.to_string()).or_default(),
+                    order,
+                );
+            } else if let Some((_, compound)) = sel.parts.last() {
+                if let Some(id) = &compound.id {
+                    push_unique(self.rules_by_id.entry(id.clone()).or_default(), order);
+                } else if let Some(cls) = compound.classes.first() {
+                    push_unique(self.rules_by_class.entry(cls.clone()).or_default(), order);
+                } else if let Some(tag) = &compound.tag {
+                    push_unique(self.rules_by_tag.entry(tag.clone()).or_default(), order);
+                } else {
+                    push_unique(&mut self.rules_universal, order);
+                }
+            } else {
+                push_unique(&mut self.rules_universal, order);
+            }
+        }
+        if let Some(scope) = &ctx.scope {
+            for sel in scope.root.iter().chain(scope.limit.iter()) {
+                record_selector_relations(sel, &mut self.relations);
+            }
+        }
         self.rules.push(Rule {
             selectors,
             decls,
@@ -1523,6 +1585,55 @@ impl StyleSheet {
         style
     }
 
+    /// 指定した擬似要素を対象とするルールが 1 つでもあれば true。
+    pub(crate) fn has_pseudo(&self, pseudo: &str) -> bool {
+        self.rules_by_pseudo.contains_key(pseudo)
+    }
+
+    /// このスタイルシートのセレクタが必要とする兄弟・子孫関係を返す。
+    pub(crate) fn selector_relations(&self) -> SelectorRelations {
+        self.relations
+    }
+
+    /// すでに計算済みの要素スタイルを親として引き継ぎ、擬似要素を解決する。
+    pub(crate) fn resolve_pseudo_with_parent(
+        &self,
+        path: &[ElemRef],
+        parent: &ComputedStyle,
+        ctx: &ResolveContext,
+        pseudo: &str,
+    ) -> Option<ComputedStyle> {
+        if path.is_empty() {
+            return None;
+        }
+        let candidates = self.rules_by_pseudo.get(pseudo)?;
+        let any_match = candidates.iter().any(|&idx| {
+            let rule = &self.rules[idx];
+            rule.selectors.iter().any(|sel| {
+                selector_pseudo_element(sel) == Some(pseudo)
+                    && selector_matches(
+                        sel,
+                        path,
+                        MatchCtx {
+                            namespaces: &self.namespaces,
+                            scope_index: self.scope_root_index(rule, path),
+                        },
+                    )
+            })
+        });
+        if !any_match {
+            return None;
+        }
+        let mut probe = self.resolve_element_pseudo(path, parent, ctx, false, Some(pseudo));
+        // Generated content inherits the element's font size
+        // unless the pseudo rule sets its own (resolve_element
+        // already inherited from `parent`).
+        probe.font_size = probe
+            .font_size
+            .clamp(1.0, ctx.page_width.max(ctx.page_height).max(1.0));
+        Some(probe)
+    }
+
     /// Resolve a pseudo-element style (`before`, `after`,
     /// `marker`, `first-letter`, `first-line`, ...) for the
     /// element at the end of `path`. `None` when no rule targets
@@ -1537,25 +1648,26 @@ impl StyleSheet {
         if path.is_empty() {
             return None;
         }
-        let parent = self.resolve_path(path, ctx);
-        let mut probe = self.resolve_element_pseudo(path, &parent, ctx, false, Some(pseudo));
-        if probe.content.is_none()
-            && !self.rules.iter().any(|rule| {
-                rule.selectors.iter().any(|sel| {
-                    selector_pseudo_element(sel) == Some(pseudo)
-                        && selector_matches(
-                            sel,
-                            path,
-                            MatchCtx {
-                                namespaces: &self.namespaces,
-                                scope_index: self.scope_root_index(rule, path),
-                            },
-                        )
-                })
+        let candidates = self.rules_by_pseudo.get(pseudo)?;
+        let any_match = candidates.iter().any(|&idx| {
+            let rule = &self.rules[idx];
+            rule.selectors.iter().any(|sel| {
+                selector_pseudo_element(sel) == Some(pseudo)
+                    && selector_matches(
+                        sel,
+                        path,
+                        MatchCtx {
+                            namespaces: &self.namespaces,
+                            scope_index: self.scope_root_index(rule, path),
+                        },
+                    )
             })
-        {
+        });
+        if !any_match {
             return None;
         }
+        let parent = self.resolve_path(path, ctx);
+        let mut probe = self.resolve_element_pseudo(path, &parent, ctx, false, Some(pseudo));
         // Generated content inherits the element's font size
         // unless the pseudo rule sets its own (resolve_element
         // already inherited from `parent`).
@@ -1611,6 +1723,18 @@ impl StyleSheet {
         Some(root_index)
     }
 
+    /// 親の計算済みスタイルを引き継いで、パスの末尾要素だけを計算する。
+    /// 祖先をキャッシュしながら段階的に解決するために使う。
+    pub(crate) fn resolve_step(
+        &self,
+        path: &[ElemRef],
+        parent: &ComputedStyle,
+        ctx: &ResolveContext,
+        is_root: bool,
+    ) -> ComputedStyle {
+        self.resolve_element(path, parent, ctx, is_root)
+    }
+
     fn resolve_element(
         &self,
         path: &[ElemRef],
@@ -1637,9 +1761,45 @@ impl StyleSheet {
         // layered ones, while for !important the layer order
         // reverses and unlayered loses. Scope proximity (a
         // nearer @scope root) wins after specificity.
-        type MatchedDecl = (u8, i64, (u32, u32, u32), usize, usize, String, String);
-        let mut matched: Vec<MatchedDecl> = Vec::new();
-        for rule in &self.rules {
+        type MatchedDecl<'a> = (
+            u8,
+            i64,
+            (u32, u32, u32),
+            usize,
+            usize,
+            Cow<'a, str>,
+            Cow<'a, str>,
+        );
+        let mut matched: Vec<MatchedDecl<'_>> = Vec::new();
+        // 索引から候補ルールの添字だけを集めて照合する。
+        let mut candidates: Vec<usize> = Vec::new();
+        if let Some(p) = pseudo {
+            if let Some(list) = self.rules_by_pseudo.get(p) {
+                candidates.extend_from_slice(list);
+            }
+        } else if let Some(elem) = path.last() {
+            candidates.extend_from_slice(&self.rules_universal);
+            if let Some(list) = self.rules_by_tag.get(elem.tag.as_str()) {
+                candidates.extend_from_slice(list);
+            }
+            let id_opt = elem.id.as_deref().or_else(|| attr_value(elem, "id"));
+            if let Some(id) = id_opt {
+                if let Some(list) = self.rules_by_id.get(id) {
+                    candidates.extend_from_slice(list);
+                }
+            }
+            if let Some(classes) = elem.class.as_deref() {
+                for cls in classes.split_whitespace() {
+                    if let Some(list) = self.rules_by_class.get(cls) {
+                        candidates.extend_from_slice(list);
+                    }
+                }
+            }
+            candidates.sort_unstable();
+            candidates.dedup();
+        }
+        for &rule_idx in &candidates {
+            let rule = &self.rules[rule_idx];
             if !rule.conditions.iter().all(|c| match c {
                 Condition::Media(q) => eval_media(q, ctx),
                 Condition::Supports(ok) => *ok,
@@ -1691,8 +1851,8 @@ impl StyleSheet {
                     spec,
                     scope_index.unwrap_or(0),
                     rule.order,
-                    prop.clone(),
-                    value.clone(),
+                    Cow::Borrowed(prop.as_str()),
+                    Cow::Borrowed(value.as_str()),
                 ));
             }
         }
@@ -1700,36 +1860,48 @@ impl StyleSheet {
             if let Some(inline) = path.last().and_then(|e| e.style.as_ref()) {
                 for (i, (prop, value, important)) in parse_decls(inline).into_iter().enumerate() {
                     let tier = if important { 4 } else { 2 };
-                    matched.push((tier, 0, (u32::MAX, 0, 0), 0, i, prop, value));
+                    matched.push((
+                        tier,
+                        0,
+                        (u32::MAX, 0, 0),
+                        0,
+                        i,
+                        Cow::Owned(prop),
+                        Cow::Owned(value),
+                    ));
                 }
             }
         }
-        matched.sort_by_key(|a| (a.0, a.1, a.2, a.3, a.4));
+        if matched.len() > 1 {
+            matched.sort_by_key(|a| (a.0, a.1, a.2, a.3, a.4));
+        }
         // Custom properties first (cascade order), then var()
         // substitution in every value. @property initials seed
         // properties that are never declared.
         let mut custom: Vec<(String, String)> = parent.custom_properties.clone();
-        for (name, value) in &self.property_initials {
-            if !custom.iter().any(|(k, _)| k == name) {
-                custom.push((name.clone(), value.clone()));
+        if !self.property_initials.is_empty() {
+            for (name, value) in &self.property_initials {
+                if !custom.iter().any(|(k, _)| k == name) {
+                    custom.push((name.clone(), value.clone()));
+                }
             }
         }
         for (_, _, _, _, _, prop, value) in &matched {
             if let Some(name) = prop.strip_prefix("--") {
                 let key = format!("--{name}");
                 if let Some(slot) = custom.iter_mut().find(|(k, _)| *k == key) {
-                    slot.1 = value.clone();
+                    slot.1 = value.to_string();
                 } else if custom.len() < 256 {
-                    custom.push((key, value.clone()));
+                    custom.push((key, value.to_string()));
                 }
             }
         }
         for decl in &mut matched {
             if decl.6.contains("var(") {
-                decl.6 = substitute_vars(&decl.6, &custom, 0);
+                decl.6 = Cow::Owned(substitute_vars(&decl.6, &custom, 0));
             }
             if decl.6.contains("env(") {
-                decl.6 = substitute_env(&decl.6);
+                decl.6 = Cow::Owned(substitute_env(&decl.6));
             }
         }
 
@@ -1832,8 +2004,9 @@ impl StyleSheet {
         }
         let em = style.font_size;
         for (_, _, _, _, _, prop, value) in &matched {
+            let prop: &str = prop.as_ref();
             let v = value.trim();
-            match prop.as_str() {
+            match prop {
                 "font-size" => {}
                 "font-family" => {
                     // Keep the whole fallback list; layout
@@ -2155,7 +2328,7 @@ impl StyleSheet {
                     let vertical = is_vertical_mode(style.writing_mode.as_deref());
                     let rtl = style.direction_rtl;
                     // side indices: top=0 right=1 bottom=2 left=3
-                    let sides: &[usize] = match (prop.as_str(), vertical, rtl) {
+                    let sides: &[usize] = match (prop, vertical, rtl) {
                         ("border-inline", false, _) => &[3, 1],
                         ("border-inline", true, _) => &[0, 2],
                         ("border-block", false, _) => &[0, 2],
@@ -3181,7 +3354,7 @@ impl StyleSheet {
                 }
                 "margin-inline-end" => {}
                 "border-top" | "border-right" | "border-bottom" | "border-left" => {
-                    let side = match prop.as_str() {
+                    let side = match prop {
                         "border-top" => 0,
                         "border-right" => 1,
                         "border-bottom" => 2,
@@ -3227,7 +3400,7 @@ impl StyleSheet {
                 | "border-right-width"
                 | "border-bottom-width"
                 | "border-left-width" => {
-                    let side = match prop.as_str() {
+                    let side = match prop {
                         "border-top-width" => 0,
                         "border-right-width" => 1,
                         "border-bottom-width" => 2,
@@ -3241,7 +3414,7 @@ impl StyleSheet {
                 | "border-right-color"
                 | "border-bottom-color"
                 | "border-left-color" => {
-                    let side = match prop.as_str() {
+                    let side = match prop {
                         "border-top-color" => 0,
                         "border-right-color" => 1,
                         "border-bottom-color" => 2,
@@ -3253,7 +3426,7 @@ impl StyleSheet {
                 | "border-right-style"
                 | "border-bottom-style"
                 | "border-left-style" => {
-                    let side = match prop.as_str() {
+                    let side = match prop {
                         "border-top-style" => 0,
                         "border-right-style" => 1,
                         "border-bottom-style" => 2,
@@ -4661,6 +4834,39 @@ fn selector_matches_first(
         mctx,
         first_ok,
     )
+}
+
+fn record_selector_relations(sel: &Selector, rel: &mut SelectorRelations) {
+    for (comb, compound) in &sel.parts {
+        if matches!(comb, Some(Combinator::Adjacent | Combinator::Sibling)) {
+            rel.prev_siblings = true;
+        }
+        for pseudo in &compound.pseudos {
+            match pseudo {
+                Pseudo::Nth { of: Some(sels), .. } => {
+                    rel.prev_siblings = true;
+                    rel.next_siblings = true;
+                    for s in sels {
+                        record_selector_relations(s, rel);
+                    }
+                }
+                Pseudo::Has(list) => {
+                    rel.prev_siblings = true;
+                    rel.next_siblings = true;
+                    rel.has_tree = true;
+                    for (_, s) in list {
+                        record_selector_relations(s, rel);
+                    }
+                }
+                Pseudo::Not(sels) | Pseudo::Is(sels) | Pseudo::Where(sels) => {
+                    for s in sels {
+                        record_selector_relations(s, rel);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// The pseudo-element a selector targets, if any (last compound).
@@ -7412,6 +7618,43 @@ mod security_tests {
         let css = "p { color: red; }".repeat(MAX_RULES + 5000);
         let sheet = StyleSheet::parse(&css);
         assert!(sheet.rules.len() <= MAX_RULES + 16);
+    }
+
+    #[test]
+    fn indexed_rules_and_pseudos_match_all_buckets() {
+        let css = r#"
+            * { letter-spacing: 1px; }
+            p, .note { font-weight: 700; }
+            #hero { color: #112233; }
+            [data-k="v"] { text-decoration: underline; }
+            p::before { content: ">>"; }
+        "#;
+        let sheet = StyleSheet::parse(css);
+        assert!(sheet.has_pseudo("before"));
+        assert!(!sheet.has_pseudo("after"));
+        assert!(!sheet.has_pseudo("first-line"));
+
+        let mut p = elem("p", Some("other note"));
+        p.attrs.push(("id".to_string(), "hero".to_string()));
+        p.attrs.push(("data-k".to_string(), "v".to_string()));
+        let chain = vec![elem("body", None), p];
+        let st = sheet.resolve_path(&chain, &ctx());
+        assert_eq!(st.letter_spacing, 1.0);
+        assert_eq!(st.font_weight, 700);
+        assert_eq!(st.color, [0x11, 0x22, 0x33, 0xff]);
+        assert!(st.underline);
+
+        let via_public = sheet.resolve_pseudo(&chain, &ctx(), "before");
+        let via_parent = sheet.resolve_pseudo_with_parent(&chain, &st, &ctx(), "before");
+        assert_eq!(
+            via_public.as_ref().and_then(|s| s.content.as_deref()),
+            Some("\">>\"")
+        );
+        assert_eq!(
+            via_parent.as_ref().and_then(|s| s.content.as_deref()),
+            via_public.as_ref().and_then(|s| s.content.as_deref())
+        );
+        assert!(sheet.resolve_pseudo(&chain, &ctx(), "after").is_none());
     }
 
     #[test]
