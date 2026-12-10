@@ -904,13 +904,28 @@ impl Shaper<'_> {
             ..DisplayEffects::default()
         }
         .into_arc();
+        // Glyph ranges are byte offsets within their own buffer line (the
+        // text is cut at every newline), not within `text`. Rebase them
+        // before indexing `text`, and snap to character boundaries so a
+        // range from the shaper can never split a character.
+        let mut line_starts = Vec::with_capacity(buffer.lines.len());
+        let mut line_start = 0usize;
+        for line in &buffer.lines {
+            line_starts.push(line_start);
+            line_start += line.text().len() + line.ending().as_str().len();
+        }
         let mut glyphs = Vec::new();
         for run in buffer.layout_runs() {
+            let line_base = line_starts.get(run.line_i).copied().unwrap_or(0);
             for g in run.glyphs {
-                let ch = text[g.start..g.end].chars().next().unwrap_or('\u{fffd}');
+                let start = text.floor_char_boundary((line_base + g.start).min(text.len()));
+                let end = text
+                    .ceil_char_boundary((line_base + g.end).min(text.len()))
+                    .max(start);
+                let ch = text[start..end].chars().next().unwrap_or('\u{fffd}');
                 glyphs.push(Glyph {
-                    char_offset: base_offset + char_at(g.start),
-                    char_len: (char_at(g.end) - char_at(g.start)).max(1),
+                    char_offset: base_offset + char_at(start),
+                    char_len: (char_at(end) - char_at(start)).max(1),
                     font_id: g.font_id,
                     glyph_id: g.glyph_id,
                     font_size: g.font_size,

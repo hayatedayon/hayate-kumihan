@@ -152,10 +152,13 @@ pub struct Chapter {
     /// [`crate::Engine::layout_chapter`]. [`NonLinear::InFlow`]
     /// in the settings puts them back into the flow.
     pub linear: bool,
-    /// Zero-based position in the OPF spine. This differs from
-    /// the chapter index when the spine also contains non-XHTML
-    /// items (images, DTBook fallbacks, ...). EPUB CFI generation
-    /// needs the spine position, not the chapter index.
+    /// Zero-based position in the spine once `itemref`s that name no
+    /// manifest item are left out (Hayate Reader numbers the spine the
+    /// same way). For a book with no such `itemref`, this is the position
+    /// in the OPF `<spine>`. It differs from the chapter index when the
+    /// spine also holds items that are not chapters (raster images, ...).
+    /// The spine step of an EPUB CFI is built from this value, not from
+    /// the chapter index.
     pub spine_index: usize,
     /// Manifest id referenced by the spine `itemref`, used as the
     /// CFI ID assertion when present.
@@ -2179,6 +2182,12 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
         }
     }
 
+    // An itemref whose idref names no manifest item is not part of the
+    // reading order: Hayate Reader drops it before numbering the spine, and
+    // `spine_index` (and so the chapter numbers and CFI steps built on it)
+    // must count the same items.
+    spine.retain(|(idref, _, _)| manifest.contains_key(idref));
+
     for (target, prop, value) in refinements {
         for creator in metadata
             .creator_details
@@ -2292,36 +2301,30 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
 
     let mut chapters = Vec::new();
     let mut total_chapter_bytes = 0usize;
-    for (spine_index, (idref, linear, _properties)) in spine.iter().enumerate() {
-        if let Some(item) = manifest.get(idref) {
-            let item = effective_item(&manifest, item);
-            if matches!(
-                item.media.as_str(),
-                "application/xhtml+xml"
-                    | "application/x-dtbook+xml"
-                    | "text/html"
-                    | "text/x-oeb1-document"
-            ) {
-                if chapters.len() >= MAX_CHAPTERS {
-                    return Err(Error::LimitExceeded("chapter count"));
-                }
-                let full = resolve(&opf_path, &item.href);
-                if let Ok(xhtml) = read_entry(&mut zip, &full) {
-                    total_chapter_bytes += xhtml.len();
-                    if total_chapter_bytes > MAX_TOTAL_CHAPTER_BYTES {
-                        return Err(Error::LimitExceeded("total chapter size"));
-                    }
-                    let semantic_types = scan_epub_types(&xhtml);
-                    chapters.push(Chapter {
-                        href: full,
-                        xhtml,
-                        semantic_types,
-                        linear: *linear,
-                        spine_index,
-                        idref: Some(idref.clone()),
-                    });
-                }
+    for entry in spine_chapter_entries(
+        &opf_path,
+        &manifest,
+        spine
+            .iter()
+            .map(|(idref, linear, _properties)| (idref.as_str(), *linear)),
+    ) {
+        if chapters.len() >= MAX_CHAPTERS {
+            return Err(Error::LimitExceeded("chapter count"));
+        }
+        if let Ok(xhtml) = read_entry(&mut zip, &entry.href) {
+            total_chapter_bytes += xhtml.len();
+            if total_chapter_bytes > MAX_TOTAL_CHAPTER_BYTES {
+                return Err(Error::LimitExceeded("total chapter size"));
             }
+            let semantic_types = scan_epub_types(&xhtml);
+            chapters.push(Chapter {
+                href: entry.href,
+                xhtml,
+                semantic_types,
+                linear: entry.linear,
+                spine_index: entry.spine_index,
+                idref: Some(entry.idref),
+            });
         }
     }
 
@@ -2571,12 +2574,60 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
 }
 
 #[derive(Clone)]
-struct ManifestItem {
-    href: String,
-    media: String,
-    properties: String,
-    fallback: Option<String>,
-    media_overlay: Option<String>,
+pub(crate) struct ManifestItem {
+    pub(crate) href: String,
+    pub(crate) media: String,
+    pub(crate) properties: String,
+    pub(crate) fallback: Option<String>,
+    pub(crate) media_overlay: Option<String>,
+}
+
+/// One spine item that is a chapter.
+pub(crate) struct SpineChapterEntry {
+    /// Archive path of the chapter document.
+    pub(crate) href: String,
+    pub(crate) idref: String,
+    pub(crate) linear: bool,
+    /// Position in the spine without the `itemref`s that name no manifest
+    /// item (see [`Chapter::spine_index`]).
+    pub(crate) spine_index: usize,
+}
+
+/// The chapters of a spine, with the rules both [`open`] and the lazy
+/// opening share: an `itemref` that names no manifest item is not part of
+/// the reading order and is not counted in `spine_index`; the item's
+/// fallback chain picks the document actually read; XHTML, DTBook, legacy
+/// HTML and SVG documents are chapters, other items (raster images, ...)
+/// are not.
+pub(crate) fn spine_chapter_entries<'a>(
+    opf_path: &str,
+    manifest: &HashMap<String, ManifestItem>,
+    spine: impl Iterator<Item = (&'a str, bool)>,
+) -> Vec<SpineChapterEntry> {
+    let mut out = Vec::new();
+    let known = spine.filter(|(idref, _)| manifest.contains_key(*idref));
+    for (spine_index, (idref, linear)) in known.enumerate() {
+        let item = effective_item(manifest, &manifest[idref]);
+        if matches!(
+            item.media.as_str(),
+            "application/xhtml+xml"
+                | "application/x-dtbook+xml"
+                | "text/html"
+                | "text/x-oeb1-document"
+                // An SVG document in the spine is a chapter of its own
+                // (Hayate Reader reads it as one); its `<svg>` becomes
+                // one inline image.
+                | "image/svg+xml"
+        ) {
+            out.push(SpineChapterEntry {
+                href: resolve(opf_path, &item.href),
+                idref: idref.to_string(),
+                linear,
+                spine_index,
+            });
+        }
+    }
+    out
 }
 
 /// Media types this core can consume directly. Manifest items of
@@ -3983,6 +4034,130 @@ fn tag_end(tail: &str) -> Option<usize> {
     None
 }
 
+/// Elements whose start tag is followed by a newline that the HTML
+/// parser drops (HTML Standard, "tree construction": `pre`,
+/// `listing` and `textarea`).
+pub(crate) fn starts_preformatted(name: &str) -> bool {
+    matches!(name, "pre" | "listing" | "textarea")
+}
+
+/// `text` without one leading newline (`\r\n`, `\n` or `\r`), the
+/// one a browser drops right after a `pre` start tag.
+pub(crate) fn without_leading_newline(text: String) -> String {
+    let skip = if text.starts_with("\r\n") {
+        2
+    } else if text.starts_with(['\n', '\r']) {
+        1
+    } else {
+        0
+    };
+    if skip == 0 {
+        text
+    } else {
+        text[skip..].to_string()
+    }
+}
+
+/// Byte length of the HTML comment that starts at `tail[0]`
+/// (`<!--` ...), or `None` when `tail` does not start a comment.
+/// The end follows the HTML tokenizer: the first `-->` or `--!>`,
+/// and `<!-->` / `<!--->` close at once. A comment that is never
+/// closed runs to the end of `tail`, as it does in a browser. A
+/// `>` inside the comment does not end it, so text like
+/// `<!-- a > b -->` must not be read as a tag.
+pub(crate) fn html_comment_len(tail: &str) -> Option<usize> {
+    let body = tail.strip_prefix("<!--")?;
+    if body.starts_with('>') {
+        return Some(5);
+    }
+    if body.starts_with("->") {
+        return Some(6);
+    }
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while let Some(dash) = body[i..].find("--") {
+        let at = i + dash;
+        match bytes.get(at + 2) {
+            Some(b'>') => return Some(4 + at + 3),
+            Some(b'!') if bytes.get(at + 3) == Some(&b'>') => return Some(4 + at + 4),
+            // `--->`: the second and third dashes close the comment.
+            Some(b'-') => i = at + 1,
+            _ => i = at + 2,
+        }
+    }
+    Some(tail.len())
+}
+
+/// Byte index of the first `needle` in `haystack`, ignoring ASCII
+/// case. `needle` must be lowercase ASCII.
+fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    (0..=h.len() - n.len()).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
+}
+
+/// Drop HTML comments so that a `>` inside one cannot end a
+/// "tag" early and leak the rest of the comment into the text.
+/// Text inside `script` / `style` and CDATA sections is left as
+/// it is, because `<!--` there is not a comment start for the
+/// scanners that skip them.
+fn strip_html_comments(xhtml: &str) -> std::borrow::Cow<'_, str> {
+    if !xhtml.contains("<!--") {
+        return std::borrow::Cow::Borrowed(xhtml);
+    }
+    let mut out = String::with_capacity(xhtml.len());
+    let mut rest = xhtml;
+    while let Some(lt) = rest.find('<') {
+        out.push_str(&rest[..lt]);
+        let tail = &rest[lt..];
+        if let Some(len) = html_comment_len(tail) {
+            rest = &tail[len..];
+            continue;
+        }
+        if tail.starts_with("<![CDATA[") {
+            let end = tail.find("]]>").map_or(tail.len(), |e| e + 3);
+            out.push_str(&tail[..end]);
+            rest = &tail[end..];
+            continue;
+        }
+        let starts_tag = tail[1..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?'));
+        if !starts_tag {
+            out.push('<');
+            rest = &tail[1..];
+            continue;
+        }
+        let Some(gt) = tag_end(tail) else {
+            out.push_str(tail);
+            return std::borrow::Cow::Owned(out);
+        };
+        out.push_str(&tail[..=gt]);
+        rest = &tail[gt + 1..];
+        let tag = &tail[1..gt];
+        let raw = ["script", "style"].into_iter().find(|name| {
+            !tag.ends_with('/')
+                && tag.len() >= name.len()
+                && tag.as_bytes()[..name.len()].eq_ignore_ascii_case(name.as_bytes())
+                && tag[name.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c.is_ascii_whitespace())
+        });
+        if let Some(name) = raw {
+            let end = find_ascii_ci(rest, &format!("</{name}")).unwrap_or(rest.len());
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+        }
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
 /// Span (start, end) of the element whose opening tag is at
 /// `tail[0]`, counting nested elements with the same qualified
 /// name. `None` when unbalanced or deeper than the cap.
@@ -4738,7 +4913,8 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
     // epub:switch branch selection, epub:trigger and
     // <template> removal happen before both passes so their
     // element sequences stay aligned.
-    let cleaned = strip_inert_markup(xhtml, 0);
+    let uncommented = strip_html_comments(xhtml);
+    let cleaned = strip_inert_markup(&uncommented, 0);
     let xhtml = cleaned.as_str();
     let mut blocks: Vec<Block> = Vec::new();
     // <picture><source srcset> candidate for the next <img>.
@@ -4748,8 +4924,10 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
     let mut cur_path: Vec<ElemRef> = vec![ElemRef::new("body")];
     let mut current: Vec<Inline> = Vec::new();
     let mut skip_depth = 0usize;
-    // (base, rt, in_rt, ctx at <ruby>)
-    let mut ruby: Option<(String, String, bool, InlineContext)> = None;
+    // Open `<ruby>` elements, innermost last: (base, rt, in_rt, ctx at
+    // <ruby>). The converter for Aozora Bunko emits nested `<ruby>` when
+    // readings follow one another, so this is a stack.
+    let mut ruby: Vec<(String, String, bool, InlineContext)> = Vec::new();
     let mut rp_depth = 0usize;
     // Open elements from <body> down (html/head excluded).
     let mut stack: Vec<ElemRef> = Vec::new();
@@ -4798,6 +4976,9 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
 
     let metas = element_metadata(xhtml);
     let mut elem_seq = 0usize;
+    // The tag just read opens `pre` / `textarea` / `listing`: a browser
+    // drops one newline that comes right after it.
+    let mut after_pre_start = false;
     let mut rest = xhtml;
     let mut node_count = 0usize;
     while let Some(lt) = rest.find('<') {
@@ -4806,10 +4987,14 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
             break;
         }
         let (text, tail) = rest.split_at(lt);
+        let after_pre = std::mem::take(&mut after_pre_start);
         if skip_depth == 0 && rp_depth == 0 {
-            let text = decode_entities(text);
+            let mut text = decode_entities(text);
+            if after_pre {
+                text = without_leading_newline(text);
+            }
             if !text.is_empty() {
-                if let Some((base, rt, in_rt, _)) = &mut ruby {
+                if let Some((base, rt, in_rt, _)) = ruby.last_mut() {
                     if *in_rt {
                         rt.push_str(&text);
                     } else {
@@ -4845,6 +5030,7 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
         if skip_depth > 0 {
             continue;
         }
+        after_pre_start = !closing && !self_closing && starts_preformatted(name.as_str());
         let cur_seq = if closing {
             None
         } else {
@@ -5002,7 +5188,7 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
         match name.as_str() {
             "ruby" => {
                 if closing {
-                    if let Some((base, rt, _, ctx)) = ruby.take() {
+                    if let Some((base, rt, _, ctx)) = ruby.pop() {
                         if rt.is_empty() {
                             current.push(Inline::Text {
                                 text: base,
@@ -5018,8 +5204,21 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
                             });
                         }
                     }
-                } else {
-                    ruby = Some((
+                } else if ruby.len() < MAX_ELEMENT_DEPTH {
+                    // A ruby opened inside another one: the text the outer
+                    // one collected so far stays in front of it, as plain
+                    // text, so the reading order is kept and the outer
+                    // reading only covers the text after the inner ruby.
+                    if let Some((base, _, false, ctx)) = ruby.last_mut() {
+                        if !base.is_empty() {
+                            current.push(Inline::Text {
+                                text: std::mem::take(base),
+                                ctx: ctx.clone(),
+                                char_offset: 0,
+                            });
+                        }
+                    }
+                    ruby.push((
                         String::new(),
                         String::new(),
                         false,
@@ -5028,7 +5227,7 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
                 }
             }
             "rt" => {
-                if let Some((_, _, in_rt, _)) = &mut ruby {
+                if let Some((_, _, in_rt, _)) = ruby.last_mut() {
                     *in_rt = !closing;
                 }
             }
@@ -5419,6 +5618,98 @@ mod tests {
     }
 
     #[test]
+    fn comment_containing_gt_does_not_leak_into_text() {
+        // A `>` inside a comment must not end it: the rest of the
+        // comment used to be read as body text.
+        let xhtml = r#"<html><body><p>前<!--note </span> tag ">" and more-->後</p></body></html>"#;
+        let parsed = parse_chapter(xhtml, "chap.xhtml");
+        assert_eq!(parsed.plain_text, "前後");
+    }
+
+    #[test]
+    fn comment_ends_like_the_html_tokenizer() {
+        // `--!>` closes a comment, `<!-->` and `<!--->` are empty
+        // comments, and an unclosed comment runs to the end.
+        let xhtml = "<html><body><p>あ<!-- x > y --!>い<!-->う<!--->え</p><!-- お > か";
+        let parsed = parse_chapter(xhtml, "chap.xhtml");
+        assert_eq!(parsed.plain_text, "あいうえ");
+        assert_eq!(html_comment_len("<!-- a -- b --> c"), Some(15));
+        assert_eq!(html_comment_len("<!--- -->x"), Some(9));
+        assert_eq!(html_comment_len("<!---->x"), Some(7));
+        assert_eq!(html_comment_len("<!DOCTYPE html>"), None);
+    }
+
+    #[test]
+    fn comment_start_inside_script_or_attribute_is_not_a_comment() {
+        let xhtml = r#"<html><body><p title="<!--">あ</p><p>い</p></body></html>"#;
+        assert_eq!(strip_html_comments(xhtml), xhtml);
+        let parsed = parse_chapter(xhtml, "chap.xhtml");
+        assert_eq!(parsed.plain_text, "あ\nい");
+        // `script` and `style` text is raw: `<!--` there starts nothing.
+        let raw =
+            "<style>a<!--b</style><p>う</p><SCRIPT type=\"x\">if (a<!--b) {}</SCRIPT><p>え</p>";
+        assert_eq!(strip_html_comments(raw), raw);
+        assert_eq!(strip_html_comments("<p>お<!--x--></p>"), "<p>お</p>");
+    }
+
+    #[test]
+    fn newline_right_after_pre_start_tag_is_dropped() {
+        // As in a browser: only the first newline, and only right after
+        // the start tag.
+        let texts = |xhtml: &str| -> Vec<String> {
+            parse_blocks(xhtml, "chap.xhtml")
+                .iter()
+                .flat_map(|b| b.inlines.iter())
+                .filter_map(|i| match i {
+                    Inline::Text { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            texts("<html><body><pre>\nA\nB</pre></body></html>"),
+            ["A\nB"]
+        );
+        assert_eq!(texts("<html><body><pre>\n\nA</pre></body></html>"), ["\nA"]);
+        assert_eq!(
+            texts("<html><body><pre><b>x</b>\nA</pre></body></html>"),
+            ["x", "\nA"]
+        );
+        assert_eq!(texts("<html><body><p>\nA</p></body></html>"), ["\nA"]);
+    }
+
+    #[test]
+    fn nested_ruby_keeps_readings_out_of_the_text() {
+        // The Aozora Bunko converter nests `<ruby>` when readings follow one
+        // another (aozora-wagahai: 実名《じつみょう》立町老梅《たちまちろうばい》).
+        // The inner readings used to fall out of the ruby and into the text.
+        let xhtml = "<html><body><p>前<ruby><ruby><ruby>天道<rt>てんどう</rt></ruby>実名<rt>じつみょう</rt></ruby>立町<rt>たちまち</rt></ruby>後</p></body></html>";
+        let parsed = parse_chapter(xhtml, "chap.xhtml");
+        assert_eq!(parsed.plain_text, "前天道実名立町後");
+        let rubies: Vec<(&str, &str)> = parsed.blocks[0]
+            .inlines
+            .iter()
+            .filter_map(|i| match i {
+                Inline::Ruby { base, rt, .. } => Some((base.as_str(), rt.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rubies,
+            [
+                ("天道", "てんどう"),
+                ("実名", "じつみょう"),
+                ("立町", "たちまち")
+            ]
+        );
+        // Text of the outer ruby that comes before the inner one keeps its
+        // place.
+        let xhtml =
+            "<html><body><p><ruby>あ<ruby>い<rt>i</rt></ruby>う<rt>x</rt></ruby></p></body></html>";
+        assert_eq!(parse_chapter(xhtml, "chap.xhtml").plain_text, "あいう");
+    }
+
+    #[test]
     fn plain_text_and_anchors_exclude_ruby_readings() {
         let xhtml = r#"<html><body>
             <h1>見出し</h1>
@@ -5776,6 +6067,27 @@ mod metadata_tests {
             Some("cover.png")
         );
         assert_eq!(book.cover_bytes(), Some(b"\x89PNG".as_slice()));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn itemref_without_manifest_item_is_not_counted_in_the_spine() {
+        // Hayate Reader drops an itemref that names no manifest item before
+        // it numbers the spine; the chapter after it keeps the same number.
+        let opf = r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>幽霊の本</dc:title></metadata>
+<manifest>
+<item id="c" href="chap1.xhtml" media-type="application/xhtml+xml"/>
+<item id="cov" href="cover.png" media-type="image/png"/>
+</manifest>
+<spine><itemref idref="ghost"/><itemref idref="cov"/><itemref idref="ghost2"/><itemref idref="c"/></spine>
+</package>"#;
+        let path = epub_with_opf("ghost-itemref.epub", opf);
+        let book = open(&path).expect("opens");
+        assert_eq!(book.chapters.len(), 1);
+        assert_eq!(book.chapters[0].spine_index, 1);
+        assert_eq!(book.chapters[0].idref.as_deref(), Some("c"));
         let _ = std::fs::remove_file(path);
     }
 
@@ -6450,6 +6762,43 @@ mod legacy_tests {
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
 <rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
 </container>"#;
+
+    #[test]
+    fn svg_document_in_the_spine_is_a_chapter() {
+        // Hayate Reader counts an SVG spine item as a chapter; so does the
+        // chapter number built from `spine_index`.
+        let opf = r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>SVG の本</dc:title></metadata>
+<manifest>
+<item id="p1" href="p1.svg" media-type="image/svg+xml"/>
+<item id="c" href="chap1.xhtml" media-type="application/xhtml+xml"/>
+<item id="p2" href="p2.svg" media-type="image/svg+xml"/>
+</manifest>
+<spine><itemref idref="p1"/><itemref idref="c"/><itemref idref="p2"/></spine>
+</package>"#;
+        let svg = r##"<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><rect width="100" height="100" fill="#ccc"/></svg>"##;
+        let path = epub_with_files(
+            "svg-spine.epub",
+            &[
+                ("META-INF/container.xml", CONTAINER),
+                ("content.opf", opf),
+                ("p1.svg", svg),
+                ("chap1.xhtml", "<html><body><p>本文</p></body></html>"),
+                ("p2.svg", svg),
+            ],
+        );
+        let book = open(&path).expect("opens");
+        let spine: Vec<_> = book.chapters.iter().map(|c| c.spine_index).collect();
+        assert_eq!(spine, [0, 1, 2]);
+        let blocks = parse_blocks(&book.chapters[0].xhtml, &book.chapters[0].href);
+        assert!(blocks
+            .iter()
+            .flat_map(|b| b.inlines.iter())
+            .any(|i| matches!(i, Inline::Svg { .. })));
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn epub2_opf_ncx_only_opens() {

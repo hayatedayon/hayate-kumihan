@@ -11,7 +11,9 @@
 //! typesetting still goes through `open_book`, whose chapter
 //! cache already avoids re-shaping unchanged chapters.
 
-use crate::epub::{normalize_role, Creator, Error, Metadata, Result, TocEntry};
+use crate::epub::{
+    normalize_role, spine_chapter_entries, Creator, Error, ManifestItem, Metadata, Result, TocEntry,
+};
 use std::io::Read;
 use std::path::Path;
 
@@ -25,6 +27,12 @@ const MAX_CHAPTERS: usize = 5_000;
 pub struct ChapterInfo {
     pub href: String,
     pub linear: bool,
+    /// Zero-based position in the spine once `itemref`s that name no
+    /// manifest item are left out, the same value as
+    /// [`crate::epub::Chapter::spine_index`]. For a book with no such
+    /// `itemref`, this is the position in the OPF `<spine>`. The spine
+    /// step of an EPUB CFI is built from this value, not from the
+    /// chapter index. Comic archives number their pages in order.
     pub spine_index: usize,
     pub idref: Option<String>,
 }
@@ -118,26 +126,7 @@ fn attr(e: &quick_xml::events::BytesStart<'_>, name: &str) -> Option<String> {
 }
 
 fn resolve(base: &str, href: &str) -> String {
-    let href = href.split('#').next().unwrap_or(href);
-    if href.starts_with('/') {
-        return href.trim_start_matches('/').to_string();
-    }
-    let dir = match base.rfind('/') {
-        Some(pos) => &base[..=pos],
-        None => "",
-    };
-    let joined = format!("{dir}{href}");
-    let mut parts: Vec<&str> = Vec::new();
-    for part in joined.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            part => parts.push(part),
-        }
-    }
-    parts.join("/")
+    crate::epub::resolve_href(base, href)
 }
 
 /// Open book structure lazily. EPUB and CBZ/ZIP archives are
@@ -305,9 +294,8 @@ fn epub_info<R: Read + std::io::Seek>(
         entry_count,
         ..Default::default()
     };
-    // Manifest id -> (href, media-type, properties).
-    let mut manifest: std::collections::HashMap<String, (String, String, String)> =
-        Default::default();
+    // Manifest id -> item, as the full opening reads it.
+    let mut manifest: std::collections::HashMap<String, ManifestItem> = Default::default();
     let mut spine: Vec<(String, bool)> = Vec::new();
     let mut nav_href: Option<String> = None;
     let mut cover_id: Option<String> = None;
@@ -319,6 +307,7 @@ fn epub_info<R: Read + std::io::Seek>(
                 match e.name().as_ref() {
                     "item" => {
                         if let (Some(id), Some(href)) = (attr(&e, "id"), attr(&e, "href")) {
+                            let href = crate::epub::decode_entities(&href);
                             let media = attr(&e, "media-type").unwrap_or_default();
                             let properties = attr(&e, "properties").unwrap_or_default();
                             let resolved = resolve(&opf_path, &href);
@@ -329,7 +318,16 @@ fn epub_info<R: Read + std::io::Seek>(
                                 info.cover_href = Some(resolved.clone());
                             }
                             if manifest.len() < MAX_ENTRIES {
-                                manifest.insert(id, (resolved, media, properties));
+                                manifest.insert(
+                                    id,
+                                    ManifestItem {
+                                        href,
+                                        media,
+                                        properties,
+                                        fallback: attr(&e, "fallback"),
+                                        media_overlay: None,
+                                    },
+                                );
                             }
                         }
                     }
@@ -409,20 +407,28 @@ fn epub_info<R: Read + std::io::Seek>(
     }
     if info.cover_href.is_none() {
         if let Some(id) = cover_id {
-            info.cover_href = manifest.get(&id).map(|(href, _, _)| href.clone());
+            info.cover_href = manifest.get(&id).map(|item| resolve(&opf_path, &item.href));
         }
     }
-    for (spine_index, (idref, linear)) in spine.iter().enumerate() {
-        if let Some((href, media, _)) = manifest.get(idref) {
-            if media == "application/xhtml+xml" || media == "text/html" {
-                info.chapters.push(ChapterInfo {
-                    href: href.clone(),
-                    linear: *linear,
-                    spine_index,
-                    idref: Some(idref.clone()),
-                });
-            }
+    // The same chapter list as `epub::open` builds (see
+    // `spine_chapter_entries`); like `epub::open`, it leaves out a chapter
+    // whose document is not in the archive, and keeps the spine numbers.
+    for entry in spine_chapter_entries(
+        &opf_path,
+        &manifest,
+        spine
+            .iter()
+            .map(|(idref, linear)| (idref.as_str(), *linear)),
+    ) {
+        if zip.by_name(&entry.href).is_err() {
+            continue;
         }
+        info.chapters.push(ChapterInfo {
+            href: entry.href,
+            linear: entry.linear,
+            spine_index: entry.spine_index,
+            idref: Some(entry.idref),
+        });
     }
     if let Some(nav) = nav_href {
         if let Ok(xml) = read_entry_text(zip, &nav, MAX_OPF_BYTES) {
@@ -542,6 +548,96 @@ mod tests {
         assert!(xhtml.contains('二'));
         assert!(load_book_resource(&path, "../etc/passwd").is_err());
         let _ = std::fs::remove_file(path);
+    }
+
+    const CONTAINER: &str = r#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#;
+
+    /// The chapters `open_book_info` lists are the chapters `epub::open`
+    /// builds: same href, `spine_index`, idref and `linear`, in the same order.
+    fn assert_same_chapters_as_book(name: &str, manifest: &str, spine: &str) -> Vec<usize> {
+        let opf = format!(
+            r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>章の一覧</dc:title></metadata>
+<manifest>{manifest}</manifest>
+<spine>{spine}</spine>
+</package>"#
+        );
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>"#;
+        let page = "<html><body><p>本文</p></body></html>";
+        let path = zip_file(
+            name,
+            &[
+                ("META-INF/container.xml", CONTAINER),
+                ("content.opf", &opf),
+                ("a.xhtml", page),
+                ("b.xhtml", page),
+                ("p.svg", svg),
+                ("q.svg", svg),
+                ("sp ace.xhtml", page),
+            ],
+        );
+        let book = crate::epub::open(&path).unwrap();
+        let info = open_book_info(&path).unwrap();
+        let from_book: Vec<_> = book
+            .chapters
+            .iter()
+            .map(|c| (c.href.clone(), c.spine_index, c.idref.clone(), c.linear))
+            .collect();
+        let from_info: Vec<_> = info
+            .chapters
+            .iter()
+            .map(|c| (c.href.clone(), c.spine_index, c.idref.clone(), c.linear))
+            .collect();
+        assert_eq!(from_info, from_book);
+        for (i, c) in book.chapters.iter().enumerate() {
+            assert_eq!(info.load_chapter_xhtml(&path, i).unwrap(), c.xhtml);
+        }
+        let _ = std::fs::remove_file(path);
+        from_info.iter().map(|c| c.1).collect()
+    }
+
+    #[test]
+    fn chapters_match_the_book_for_a_plain_spine() {
+        let spine_indices = assert_same_chapters_as_book(
+            "plain.epub",
+            r#"<item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>
+<item id="b" href="b.xhtml" media-type="application/xhtml+xml"/>"#,
+            r#"<itemref idref="a"/><itemref idref="b" linear="no"/>"#,
+        );
+        assert_eq!(spine_indices, [0, 1]);
+    }
+
+    #[test]
+    fn chapters_match_the_book_with_unknown_itemrefs() {
+        let spine_indices = assert_same_chapters_as_book(
+            "ghost.epub",
+            r#"<item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>
+<item id="b" href="b.xhtml" media-type="application/xhtml+xml"/>"#,
+            r#"<itemref idref="ghost1"/><itemref idref="a"/><itemref idref="ghost2"/><itemref idref="b"/>"#,
+        );
+        // The itemrefs that name no manifest item are not counted.
+        assert_eq!(spine_indices, [0, 1]);
+    }
+
+    #[test]
+    fn chapters_match_the_book_with_svg_items() {
+        let spine_indices = assert_same_chapters_as_book(
+            "svg.epub",
+            r#"<item id="p" href="p.svg" media-type="image/svg+xml"/>
+<item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>
+<item id="q" href="q.svg" media-type="image/svg+xml"/>
+<item id="png" href="x.png" media-type="image/png"/>
+<item id="s" href="sp%20ace.xhtml" media-type="application/xhtml+xml"/>
+<item id="gone" href="gone.xhtml" media-type="application/xhtml+xml"/>"#,
+            r#"<itemref idref="p"/><itemref idref="nope"/><itemref idref="a"/><itemref idref="png"/><itemref idref="q"/><itemref idref="gone"/><itemref idref="s"/>"#,
+        );
+        // The raster image takes a spine position but is not a chapter, and
+        // neither is the item whose document is not in the archive.
+        assert_eq!(spine_indices, [0, 1, 3, 5]);
     }
 
     #[test]

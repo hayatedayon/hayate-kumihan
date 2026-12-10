@@ -39,36 +39,42 @@ pub fn reader_text_of_xhtml(xhtml: &str) -> String {
     let has_body = xhtml.to_ascii_lowercase().contains("<body");
     let mut out = String::new();
     let mut stack: Vec<String> = Vec::new();
+    // The tag just read opens `pre` / `textarea` / `listing`: the parser
+    // drops one newline that follows it.
+    let mut drop_newline = false;
+    // After `</body>`: whether text that follows still lands inside the
+    // wrapper Hayate Reader puts around the body (see `wrapper_open_at`).
+    let mut after_body: Option<bool> = None;
     let mut rest = xhtml;
     while !rest.is_empty() {
+        let drop = std::mem::take(&mut drop_newline);
         if let Some(lt) = rest.find('<') {
             if lt > 0 {
-                push_text(&mut out, &rest[..lt], &stack, has_wrapper, has_body, true);
+                if after_body != Some(false) {
+                    push_text(
+                        &mut out,
+                        &rest[..lt],
+                        &stack,
+                        has_wrapper,
+                        has_body,
+                        Some(drop),
+                    );
+                }
                 rest = &rest[lt..];
                 continue;
             }
             if let Some(cdata) = rest.strip_prefix("<![CDATA[") {
                 match cdata.find("]]>") {
                     Some(end) => {
-                        push_text(
-                            &mut out,
-                            &cdata[..end],
-                            &stack,
-                            has_wrapper,
-                            has_body,
-                            false,
-                        );
+                        push_text(&mut out, &cdata[..end], &stack, has_wrapper, has_body, None);
                         rest = &cdata[end + 3..];
                     }
                     None => break,
                 }
                 continue;
             }
-            if rest.starts_with("<!--") {
-                match rest.find("-->") {
-                    Some(end) => rest = &rest[end + 3..],
-                    None => break,
-                }
+            if let Some(len) = crate::epub::html_comment_len(rest) {
+                rest = &rest[len..];
                 continue;
             }
             // Tag: scan to '>' respecting quoted attributes.
@@ -99,6 +105,15 @@ pub fn reader_text_of_xhtml(xhtml: &str) -> String {
                     .next()
                     .unwrap_or("")
                     .to_ascii_lowercase();
+                if has_body && !has_wrapper && after_body.is_none() && name == "body" {
+                    // The parser keeps `body` open after `</body>`; Hayate
+                    // Reader's own `</div>` closes the nearest open `div`.
+                    after_body = Some(wrapper_open_at(&stack));
+                    continue;
+                }
+                if after_body.is_some() && (name == "body" || name == "html") {
+                    continue;
+                }
                 if let Some(pos) = stack
                     .iter()
                     .rposition(|t| t == &name || t.starts_with(&format!("{name}#")))
@@ -107,7 +122,6 @@ pub fn reader_text_of_xhtml(xhtml: &str) -> String {
                 }
                 continue;
             }
-            let self_closing = tag.ends_with('/');
             let name = tag
                 .split(|c: char| c.is_whitespace() || c == '/')
                 .next()
@@ -116,6 +130,10 @@ pub fn reader_text_of_xhtml(xhtml: &str) -> String {
             if name.is_empty() {
                 continue;
             }
+            // HTML ignores the `/` of `<div/>`: only void elements, and
+            // elements inside `svg` / `math`, end at once.
+            let self_closing = tag.ends_with('/')
+                && (is_void_element(&name) || stack.iter().any(|t| t == "svg" || t == "math"));
             // Mark the wrapper element so its subtree can be
             // recognised on the stack.
             let marker = if tag.contains("epub-content-wrapper") {
@@ -139,9 +157,12 @@ pub fn reader_text_of_xhtml(xhtml: &str) -> String {
                 if stack.len() < 512 {
                     stack.push(marker);
                 }
+                drop_newline = crate::epub::starts_preformatted(&name);
             }
         } else {
-            push_text(&mut out, rest, &stack, has_wrapper, has_body, true);
+            if after_body != Some(false) {
+                push_text(&mut out, rest, &stack, has_wrapper, has_body, Some(drop));
+            }
             break;
         }
     }
@@ -154,7 +175,9 @@ fn push_text(
     stack: &[String],
     has_wrapper: bool,
     has_body: bool,
-    decode: bool,
+    // `Some(drop)`: decode entities, and drop one leading newline when
+    // `drop` is set. `None`: CDATA text, kept as it is.
+    decode: Option<bool>,
 ) {
     if has_wrapper {
         if !stack.iter().any(|t| t.ends_with("#epub-content-wrapper")) {
@@ -166,10 +189,53 @@ fn push_text(
     if stack.iter().any(|t| HIDDEN.contains(&t.as_str())) {
         return;
     }
-    if decode {
-        out.push_str(&decode_entities(text));
-    } else {
-        out.push_str(text);
+    match decode {
+        Some(drop) => {
+            let text = decode_entities(text);
+            if drop {
+                out.push_str(&crate::epub::without_leading_newline(text));
+            } else {
+                out.push_str(&text);
+            }
+        }
+        None => out.push_str(text),
+    }
+}
+
+/// HTML void elements: no content, and `<br/>` and `<br>` mean the same.
+fn is_void_element(name: &str) -> bool {
+    matches!(
+        name,
+        "area"
+            | "base"
+            | "basefont"
+            | "bgsound"
+            | "br"
+            | "col"
+            | "embed"
+            | "frame"
+            | "hr"
+            | "img"
+            | "input"
+            | "keygen"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+/// Whether Hayate Reader's wrapper `div` is still open once the parser
+/// reaches `</body>`. Reader wraps the body content in a `div` and closes
+/// it just before `</body>`; if the markup left another `div` open (an
+/// XHTML `<div/>` is one, because HTML ignores the `/`), that `</div>`
+/// closes the inner one and text after `</body>` falls inside the wrapper.
+fn wrapper_open_at(stack: &[String]) -> bool {
+    match stack.iter().rposition(|t| t == "body") {
+        Some(pos) => stack[pos + 1..].iter().any(|t| t == "div"),
+        None => false,
     }
 }
 
@@ -327,6 +393,71 @@ mod tests {
         assert_eq!(map.core_to_reader(core_after), 12);
         assert_eq!(map.reader_to_core(11), core_sea + 1); // inside surrogate pair
         assert_eq!(map.reader_to_core(12), core_after);
+    }
+
+    #[test]
+    fn comment_containing_gt_keeps_positions_aligned() {
+        // 草枕の一.xhtml の形: コメントの中の `>` で、コメントの残りが本文に混ざっていた。
+        let ch =
+            chapter("<html><body><p>前<!--note </span> tag \">\" and more-->後</p></body></html>");
+        assert_eq!(reader_chapter_text(&ch), "前後");
+        let map = TextPositionMap::new(&ch);
+        assert_eq!(map.core_text(), "前後");
+        // 「後」はコメントの後ろ。Reader の位置 1 が core の文字 1 に当たる。
+        assert_eq!(map.reader_to_core(1), 1);
+        assert_eq!(map.core_to_reader(1), 1);
+    }
+
+    #[test]
+    fn comment_ends_at_the_first_closing_sequence() {
+        let ch = chapter("<html><body><p>あ<!-- x > y --!>い<!-->う<!--->え</p></body></html>");
+        assert_eq!(reader_chapter_text(&ch), "あいうえ");
+    }
+
+    #[test]
+    fn newline_after_pre_start_tag_is_dropped_like_a_browser() {
+        // HTML Standard: one newline right after `<pre>`, `<listing>` and
+        // `<textarea>` is ignored; the next one stays.
+        let ch = chapter(
+            "<html><body><pre>\nA\n</pre><pre>\n\nB</pre><textarea>\nC</textarea></body></html>",
+        );
+        assert_eq!(reader_chapter_text(&ch), "A\n\nBC");
+        let ch = chapter(
+            "<html><body><pre>\r\nA</pre><pre>&#10;B</pre><pre><b>\n</b>C</pre></body></html>",
+        );
+        assert_eq!(reader_chapter_text(&ch), "AB\nC");
+    }
+
+    #[test]
+    fn newline_after_pre_keeps_positions_aligned() {
+        let ch = chapter("<html><body><pre>\nA\nB</pre></body></html>");
+        let map = TextPositionMap::new(&ch);
+        assert_eq!(map.reader_text(), "A\nB");
+        // Core text keeps no newlines inside `pre`: Reader offset 2 is `B`.
+        assert_eq!(map.core_text(), "AB");
+        assert_eq!(map.reader_to_core(2), 1);
+    }
+
+    #[test]
+    fn text_after_body_counts_only_while_the_wrapper_is_open() {
+        // Hayate Reader wraps the body content in a `div` and closes it
+        // before `</body>`. A closed document leaves the trailing newlines
+        // outside the wrapper.
+        let ch = chapter("<html><body><p>a</p></body>\n</html>\n");
+        assert_eq!(reader_chapter_text(&ch), "a");
+        // `<div/>` stays open in HTML, so Reader's `</div>` closes it
+        // instead of the wrapper and the newlines land inside the wrapper.
+        let ch = chapter("<html><body><div x=\"1\"/><p>a</p></body>\n</html>\n");
+        assert_eq!(reader_chapter_text(&ch), "a\n\n");
+        // A `</div>` of its own closes it; only the wrapper is left to close.
+        let ch = chapter("<html><body><div x=\"1\"/><p>a</p></div></body>\n</html>\n");
+        assert_eq!(reader_chapter_text(&ch), "a");
+        // A non-void element such as `<span/>` does not hold the wrapper open.
+        let ch = chapter("<html><body><span/><p>a</p></body>\n</html>\n");
+        assert_eq!(reader_chapter_text(&ch), "a");
+        // Inside `svg` the `/` still closes the element.
+        let ch = chapter("<html><body><svg><g/><text>q</text></svg><p>a</p></body>\n</html>\n");
+        assert_eq!(reader_chapter_text(&ch), "qa");
     }
 
     #[test]
