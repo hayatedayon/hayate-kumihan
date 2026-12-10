@@ -2179,6 +2179,12 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
         }
     }
 
+    // An itemref whose idref names no manifest item is not part of the
+    // reading order: Hayate Reader drops it before numbering the spine, and
+    // `spine_index` (and so the chapter numbers and CFI steps built on it)
+    // must count the same items.
+    spine.retain(|(idref, _, _)| manifest.contains_key(idref));
+
     for (target, prop, value) in refinements {
         for creator in metadata
             .creator_details
@@ -5970,6 +5976,27 @@ mod metadata_tests {
             Some("cover.png")
         );
         assert_eq!(book.cover_bytes(), Some(b"\x89PNG".as_slice()));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn itemref_without_manifest_item_is_not_counted_in_the_spine() {
+        // Hayate Reader drops an itemref that names no manifest item before
+        // it numbers the spine; the chapter after it keeps the same number.
+        let opf = r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>幽霊の本</dc:title></metadata>
+<manifest>
+<item id="c" href="chap1.xhtml" media-type="application/xhtml+xml"/>
+<item id="cov" href="cover.png" media-type="image/png"/>
+</manifest>
+<spine><itemref idref="ghost"/><itemref idref="cov"/><itemref idref="ghost2"/><itemref idref="c"/></spine>
+</package>"#;
+        let path = epub_with_opf("ghost-itemref.epub", opf);
+        let book = open(&path).expect("opens");
+        assert_eq!(book.chapters.len(), 1);
+        assert_eq!(book.chapters[0].spine_index, 1);
+        assert_eq!(book.chapters[0].idref.as_deref(), Some("c"));
         let _ = std::fs::remove_file(path);
     }
 
