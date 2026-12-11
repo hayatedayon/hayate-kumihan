@@ -2519,7 +2519,7 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
     }
 
     let cover = manifest.cover_item(cover_id.as_deref()).map(|item| {
-        let item = effective_item(&manifest, item);
+        let item = cover_effective_item(&manifest, item);
         Cover {
             href: resolve(&opf_path, &item.href),
             media_type: item.media.clone(),
@@ -2819,13 +2819,9 @@ fn media_supported(media: &str) -> bool {
         || media == "application/vnd.ms-opentype"
 }
 
-/// Follow a manifest item's fallback chain to the first item
-/// whose media type is supported. Cycle-safe, depth-capped.
-pub(crate) fn effective_item<'a>(
-    manifest: &'a Manifest,
-    item: &'a ManifestItem,
-) -> &'a ManifestItem {
-    // Walk the fallback chain once, collecting candidates.
+/// 項目から `fallback` をたどった鎖（先頭は項目自身）。たどるのは最大 16 回で、
+/// 循環と、manifest に無い id で止まる。
+fn fallback_chain<'a>(manifest: &'a Manifest, item: &'a ManifestItem) -> Vec<&'a ManifestItem> {
     let mut chain: Vec<&ManifestItem> = vec![item];
     let mut seen: Vec<&str> = Vec::new();
     let mut current = item;
@@ -2845,6 +2841,17 @@ pub(crate) fn effective_item<'a>(
             None => break,
         }
     }
+    chain
+}
+
+/// Follow a manifest item's fallback chain to the first item
+/// whose media type is supported. Cycle-safe, depth-capped.
+pub(crate) fn effective_item<'a>(
+    manifest: &'a Manifest,
+    item: &'a ManifestItem,
+) -> &'a ManifestItem {
+    // Walk the fallback chain once, collecting candidates.
+    let chain = fallback_chain(manifest, item);
     // XHTML is richer than DTBook/OEB text: when a DTBook (or
     // legacy HTML) item falls back to XHTML, prefer the XHTML.
     if item.media != "application/xhtml+xml" {
@@ -2859,6 +2866,25 @@ pub(crate) fn effective_item<'a>(
         .into_iter()
         .find(|candidate| media_supported(&candidate.media))
         .unwrap_or(item)
+}
+
+/// 表紙の項目の、実際に使う項目。表紙は画像そのものが目的なので、
+/// `effective_item` の「XHTML の代替を優先する」規則（spine の文書向け）は当てず、
+/// 項目自身から `fallback` をたどって最初の対応する画像を返す。
+/// 鎖に画像が無ければ `effective_item` と同じ項目を返す。
+pub(crate) fn cover_effective_item<'a>(
+    manifest: &'a Manifest,
+    item: &'a ManifestItem,
+) -> &'a ManifestItem {
+    fallback_chain(manifest, item)
+        .into_iter()
+        .find(|candidate| {
+            matches!(
+                candidate.media.as_str(),
+                "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/svg+xml"
+            )
+        })
+        .unwrap_or_else(|| effective_item(manifest, item))
 }
 
 /// Parse `rendition:viewport` content (`width=1200, height=1600`).

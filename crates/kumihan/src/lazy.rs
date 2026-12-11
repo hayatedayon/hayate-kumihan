@@ -12,8 +12,8 @@
 //! cache already avoids re-shaping unchanged chapters.
 
 use crate::epub::{
-    effective_item, normalize_role, spine_chapter_entries, Creator, Error, Manifest, ManifestItem,
-    Metadata, Result, TocEntry,
+    cover_effective_item, effective_item, normalize_role, spine_chapter_entries, Creator, Error,
+    Manifest, ManifestItem, Metadata, Result, TocEntry,
 };
 use std::io::Read;
 use std::path::Path;
@@ -400,11 +400,12 @@ fn epub_info<R: Read + std::io::Seek>(
             _ => {}
         }
     }
-    // 表紙と目次の文書は、`epub::open` と同じ規則（`Manifest::cover_item`・
-    // `Manifest::nav_item`、fallback をたどった先の href）で選ぶ。
+    // 表紙と目次の文書は、`epub::open` と同じ規則で選ぶ。表紙は
+    // `Manifest::cover_item` と `cover_effective_item`（画像を優先して
+    // `fallback` をたどる）、目次の文書は `Manifest::nav_item` と `effective_item`。
     info.cover_href = manifest
         .cover_item(cover_id.as_deref())
-        .map(|item| resolve(&opf_path, &effective_item(&manifest, item).href));
+        .map(|item| resolve(&opf_path, &cover_effective_item(&manifest, item).href));
     let nav_href = manifest
         .nav_item()
         .map(|item| resolve(&opf_path, &effective_item(&manifest, item).href));
@@ -732,6 +733,78 @@ mod tests {
             let lazy: Vec<&str> = info.toc.iter().map(|e| e.label.as_str()).collect();
             assert_eq!(full, [toc_label], "{name}");
             assert_eq!(lazy, full, "{name}");
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// 表紙の項目の選び方を、代替（`fallback`）の付き方ごとに確かめる。
+    /// どの本でも、`epub::open` の `Book::cover` と `open_book_info` の `cover_href` が同じ項目を指す。
+    #[test]
+    fn cover_prefers_an_image_over_an_xhtml_fallback() {
+        let container = r#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#;
+        // (名前, 表紙まわりの項目, 期待する href と media_type)
+        let cases: [(&str, &str, (&str, &str)); 4] = [
+            (
+                "cover-xhtml-fallback.epub",
+                r#"<item id="img" href="cover.png" media-type="image/png" properties="cover-image" fallback="page"/>
+<item id="page" href="cover.xhtml" media-type="application/xhtml+xml"/>"#,
+                ("cover.png", "image/png"),
+            ),
+            (
+                "cover-no-fallback.epub",
+                r#"<item id="img" href="cover.jpg" media-type="image/jpeg" properties="cover-image"/>"#,
+                ("cover.jpg", "image/jpeg"),
+            ),
+            (
+                "cover-xhtml-to-image.epub",
+                r#"<item id="page" href="cover.xhtml" media-type="application/xhtml+xml" properties="cover-image" fallback="img"/>
+<item id="img" href="cover.png" media-type="image/png"/>"#,
+                ("cover.png", "image/png"),
+            ),
+            (
+                // 鎖に画像が無いときは、これまでの `effective_item` の結果のまま。
+                "cover-chain-without-image.epub",
+                r#"<item id="tif" href="cover.tif" media-type="image/tiff" properties="cover-image" fallback="page"/>
+<item id="page" href="cover.xhtml" media-type="application/xhtml+xml"/>"#,
+                ("cover.xhtml", "application/xhtml+xml"),
+            ),
+        ];
+        for (name, items, (href, media)) in cases {
+            let opf = format!(
+                r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>表紙の本</dc:title></metadata>
+<manifest>
+<item id="c" href="chap.xhtml" media-type="application/xhtml+xml"/>
+{items}
+</manifest>
+<spine><itemref idref="c"/></spine>
+</package>"#
+            );
+            let path = zip_file(
+                name,
+                &[
+                    ("META-INF/container.xml", container),
+                    ("content.opf", &opf),
+                    ("chap.xhtml", "<html><body><p>本文</p></body></html>"),
+                    ("cover.png", "1"),
+                    ("cover.jpg", "1"),
+                    ("cover.tif", "1"),
+                    ("cover.xhtml", "<html><body/></html>"),
+                ],
+            );
+            let book = crate::epub::open(&path).unwrap();
+            let info = open_book_info(&path).unwrap();
+            let cover = book.cover.as_ref().expect(name);
+            assert_eq!(
+                (cover.href.as_str(), cover.media_type.as_str()),
+                (href, media),
+                "{name}"
+            );
+            assert_eq!(info.cover_href.as_deref(), Some(href), "{name}");
             let _ = std::fs::remove_file(path);
         }
     }
