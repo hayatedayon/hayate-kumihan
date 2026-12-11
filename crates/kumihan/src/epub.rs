@@ -3042,7 +3042,8 @@ fn resolve_entries(
                 (Some(ci), Some(frag)) => anchors_cache
                     .entry(ci)
                     .or_insert_with(|| {
-                        parse_chapter(&chapters[ci].xhtml, &chapters[ci].href).anchors
+                        // 行き先に要るのは id の文字位置だけなので、本文や意味情報を作らない軽い解析を使う。
+                        parse_chapter_anchors(&chapters[ci].xhtml, &chapters[ci].href)
                     })
                     .get(frag)
                     .copied(),
@@ -3163,8 +3164,9 @@ fn load_media_overlays<R: Read + Seek>(
         };
         let content_href = resolve(opf_path, &effective_item(manifest, item).href);
         let chapter_index = chapters.iter().position(|c| c.href == content_href);
+        // クリップの行き先に要るのは id の文字位置だけなので、軽い解析を使う。
         let anchors =
-            chapter_index.map(|ci| parse_chapter(&chapters[ci].xhtml, &chapters[ci].href).anchors);
+            chapter_index.map(|ci| parse_chapter_anchors(&chapters[ci].xhtml, &chapters[ci].href));
         let mut clips = Vec::new();
         let mut reader = quick_xml::Reader::from_str(&smil);
         let mut text_src: Option<String> = None;
@@ -5158,7 +5160,9 @@ pub(crate) fn parse_blocks_for_layout(
 }
 
 /// 章内の `id -> 文字位置` 対応だけを抽出する。
-/// 要素の親子・兄弟メタデータやインライン経路の複製を省き、リンク先解決を高速化する。
+/// 要素の親子・兄弟メタデータやインライン経路の複製を省き、リンク先の解決
+/// （組版の章内リンク、本を開くときの目次とメディアオーバーレイ）を高速化する。
+/// 返す文字位置は `parse_chapter` の `anchors` と同じ。
 pub(crate) fn parse_chapter_anchors(xhtml: &str, chapter_href: &str) -> HashMap<String, usize> {
     parse_chapter_inner(
         xhtml,
@@ -7168,6 +7172,197 @@ mod epub_feature_tests {
         assert!(overlay.clips[0].char_offset.is_some());
         // Deobfuscated font restored.
         assert_eq!(book.fonts.get("OEBPS/fonts/obf.ttf"), Some(&plain_font));
+    }
+
+    /// 目次・ランドマーク・ページ一覧・ガイド・メディアオーバーレイの行き先の文字位置が、
+    /// 章を丸ごと解析した `parse_chapter` の `anchors` と同じになる。
+    /// 保存した読書位置と同じ数え方なので、軽い解析に替えても 1 つも変わってはいけない。
+    #[test]
+    fn toc_and_overlay_offsets_match_full_parse() {
+        let container = r#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#;
+        let opf = r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:title>目次の確認</dc:title>
+<dc:identifier id="uid">urn:uuid:12345678-1234-1234-1234-123456789abc</dc:identifier>
+</metadata>
+<manifest>
+<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+<item id="c1" href="chap1.xhtml" media-type="application/xhtml+xml" media-overlay="smil1"/>
+<item id="c2" href="chap2.xhtml" media-type="application/xhtml+xml" media-overlay="smil2"/>
+<item id="smil1" href="chap1.smil" media-type="application/smil+xml"/>
+<item id="smil2" href="chap2.smil" media-type="application/smil+xml"/>
+</manifest>
+<spine><itemref idref="c1"/><itemref idref="c2"/></spine>
+<guide>
+<reference type="text" title="本文" href="chap1.xhtml#p1"/>
+<reference type="notes" title="注" href="chap2.xhtml#a2"/>
+</guide>
+</package>"#;
+        // 断片は、ブロックの先頭・インライン要素・ルビ・画像・表・整形済み・改行・
+        // 数式・コメントの中・template の中・重複・空要素・百分率符号化など、
+        // 位置の数え方が分かれる場所に置く。
+        let chap1 = r#"<html><head><title>x</title></head><body>
+<!-- <p id="ghost">x</p> -->
+<section id="s0"><h1 id="h1">見出し</h1>
+<p id="p1">本文<span id="sp1">強調</span><ruby id="rb1">漢字<rt>かんじ</rt></ruby>と<br id="br1"/>改行</p>
+<p id="p2"><img id="im1" src="a.png" alt="図"/><svg id="sv1"><rect/></svg>後</p>
+<hr id="hr1"/>
+<table id="t1"><tr id="tr1"><td id="td1">セル1</td><td id="td2">セル2</td></tr></table>
+<pre id="pre1">
+line1
+line2</pre>
+<p id="p&#x3042;">日本語の id</p>
+<p id="dup">一</p><p id="dup">二</p>
+<ul id="ul1"><li id="li1">項目1</li><li id="li2">項目2<ul><li id="li3">入れ子</li></ul></li></ul>
+<p>数式<math id="m1"><mi>x</mi><mo>=</mo><mn>1</mn></math>後</p>
+<p><q id="q1">引用</q><wbr id="w1"/>続き<input id="in1" type="text" value="値"/></p>
+<template><p id="tpl1">tpl</p></template>
+<ruby id="rb2">漢<rt>かん</rt>字<rt>じ</rt></ruby>
+<p id="last">おわり</p>
+<div id="empty"></div>
+</section></body></html>"#;
+        let chap2 = r#"<html><body><p id="a1">二章の最初</p><div><div id="nest"><p>入れ子の中</p></div></div><p id="a2">後</p></body></html>"#;
+        let ids1 = [
+            "h1",
+            "sp1",
+            "rb1",
+            "br1",
+            "im1",
+            "sv1",
+            "hr1",
+            "td2",
+            "pre1",
+            "p%E3%81%82",
+            "dup",
+            "li3",
+            "m1",
+            "q1",
+            "in1",
+            "tpl1",
+            "rb2",
+            "last",
+            "empty",
+            "ghost",
+            "nothing",
+        ];
+        let nav_items: String = ids1
+            .iter()
+            .map(|id| format!(r##"<li><a href="chap1.xhtml#{id}">{id}</a></li>"##))
+            .collect();
+        let nav = format!(
+            r##"<html xmlns:epub="http://www.idpf.org/2007/ops"><body>
+<nav epub:type="toc"><ol>
+<li><a href="chap1.xhtml">第一章</a><ol>{nav_items}</ol></li>
+<li><a href="chap2.xhtml#nest">第二章</a></li>
+</ol></nav>
+<nav epub:type="landmarks"><ol><li><a epub:type="bodymatter" href="chap1.xhtml#p1">本文開始</a></li></ol></nav>
+<nav epub:type="page-list"><ol><li><a href="chap1.xhtml#p2">1</a></li><li><a href="chap2.xhtml#a2">2</a></li></ol></nav>
+</body></html>"##
+        );
+        let pars = |doc: &str, ids: &[&str]| -> String {
+            let body: String = ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| {
+                    format!(
+                        r##"<par><text src="{doc}#{id}"/><audio src="audio/a.mp3" clipBegin="{i}s" clipEnd="{}s"/></par>"##,
+                        i + 1
+                    )
+                })
+                .collect();
+            format!(
+                r#"<?xml version="1.0"?><smil xmlns="http://www.w3.org/ns/SMIL"><body><seq>{body}</seq></body></smil>"#
+            )
+        };
+        let smil1 = pars("chap1.xhtml", &ids1);
+        let smil2 = pars("chap2.xhtml", &["a1", "nest", "a2", "nothing"]);
+
+        let bytes = epub_bytes(&[
+            ("META-INF/container.xml", container.as_bytes().to_vec()),
+            ("OEBPS/content.opf", opf.as_bytes().to_vec()),
+            ("OEBPS/nav.xhtml", nav.into_bytes()),
+            ("OEBPS/chap1.xhtml", chap1.as_bytes().to_vec()),
+            ("OEBPS/chap2.xhtml", chap2.as_bytes().to_vec()),
+            ("OEBPS/chap1.smil", smil1.into_bytes()),
+            ("OEBPS/chap2.smil", smil2.into_bytes()),
+        ]);
+        let path =
+            std::env::temp_dir().join(format!("hayate-toc-anchors-{}.epub", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let book = open(&path).expect("opens");
+        let _ = std::fs::remove_file(path);
+
+        let full: Vec<HashMap<String, usize>> = book
+            .chapters
+            .iter()
+            .map(|c| parse_chapter(&c.xhtml, &c.href).anchors)
+            .collect();
+        let expected = |chapter: Option<usize>, fragment: &Option<String>| match (chapter, fragment)
+        {
+            (Some(ci), Some(frag)) => full[ci].get(frag).copied(),
+            (Some(_), None) => Some(0),
+            _ => None,
+        };
+
+        let mut resolved = 0;
+        for entry in book
+            .toc
+            .iter()
+            .chain(&book.landmarks)
+            .chain(&book.page_list)
+        {
+            assert_eq!(
+                entry.char_offset,
+                expected(entry.chapter_index, &entry.fragment),
+                "目次の項目 {:?} の位置",
+                entry.label
+            );
+            resolved += usize::from(entry.char_offset.is_some());
+        }
+        assert!(book.toc.len() > ids1.len(), "目次の項目が足りない");
+        assert!(resolved >= 20, "位置が決まった項目が少ない: {resolved}");
+        for guide in &book.guide {
+            assert_eq!(
+                guide.char_offset,
+                expected(guide.chapter_index, &guide.fragment),
+                "ガイド {:?} の位置",
+                guide.title
+            );
+        }
+        assert_eq!(book.guide.len(), 2);
+        assert!(book.guide.iter().all(|g| g.char_offset.is_some()));
+
+        assert_eq!(book.media_overlays.len(), 2);
+        let mut clips = 0;
+        for overlay in &book.media_overlays {
+            for clip in &overlay.clips {
+                assert_eq!(
+                    clip.char_offset,
+                    expected(overlay.chapter_index, &clip.fragment),
+                    "クリップ {:?} の位置",
+                    clip.fragment
+                );
+                clips += usize::from(clip.char_offset.is_some());
+            }
+        }
+        assert!(clips >= 20, "位置が決まったクリップが少ない: {clips}");
+        // 見つからない id と、コメントの中の id は位置を持たない。
+        let nothing = book.media_overlays[0]
+            .clips
+            .iter()
+            .find(|c| c.fragment.as_deref() == Some("nothing"))
+            .unwrap();
+        assert_eq!(nothing.char_offset, None);
+        let ghost = book
+            .toc
+            .iter()
+            .find(|e| e.fragment.as_deref() == Some("ghost"))
+            .unwrap();
+        assert_eq!(ghost.char_offset, None);
     }
 }
 
