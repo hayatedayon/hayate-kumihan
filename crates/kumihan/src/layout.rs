@@ -30,26 +30,22 @@ use cosmic_text::{
 use std::collections::HashMap;
 use std::sync::Arc;
 
-#[derive(Clone)]
-struct Glyph {
-    font_id: cosmic_text::fontdb::ID,
-    glyph_id: u16,
-    font_size: f32,
-    weight: cosmic_text::fontdb::Weight,
-    flags: CacheKeyFlags,
-    advance: f32,
-    color: [u8; 4],
+/// 同じ整形の区間で共有する、まれな装飾（リンク・圏点・下線・背景・字形の上下ずれなど）。
+///
+/// 1 回の `Shaper::shape` で高々 1 つ作り、区間の字形が `Arc` で共有する。
+/// 字形ごとに持つと 1 字形が 128 バイトになり、章全体の区間（`Segment`）が
+/// 組む間のメモリの大半を占める。装飾の無い字形は `None` の 8 バイトだけを持つので、
+/// 行を分けるために字形を複製する（`Item::clone`）ときも軽い。
+///
+/// 共有しているので、作った後に書き換えない。字形ごとに変えたい値
+/// （`annotation`・`z_index`）は `Glyph` に直接置く。
+#[derive(Clone, Default)]
+struct GlyphDeco {
     link: Option<Arc<str>>,
     /// 圏点 mark glyph (half size), when text-emphasis applies.
     emphasis: Option<Box<Glyph>>,
     /// Mark on the under side (`text-emphasis-position`).
     emphasis_under: bool,
-    /// Char offset in the chapter plain text (see epub::chapter_plain_text).
-    char_offset: usize,
-    /// Chars this glyph covers (ligatures cover several).
-    char_len: usize,
-    ch: char,
-    annotation: bool,
     underline: bool,
     overline: bool,
     line_through: bool,
@@ -60,11 +56,90 @@ struct Glyph {
     decoration_thickness: Option<f32>,
     /// `vertical-align` baseline shift, ratio of font size.
     baseline_shift: f32,
+}
+
+impl GlyphDeco {
+    /// 全部が既定の値か。既定なら字形は `GlyphDeco` を持たない（`None`）。
+    fn is_default(&self) -> bool {
+        self.link.is_none()
+            && self.emphasis.is_none()
+            && !self.emphasis_under
+            && !self.underline
+            && !self.overline
+            && !self.line_through
+            && self.background.is_none()
+            && self.decoration_style.is_none()
+            && self.decoration_color.is_none()
+            && self.decoration_thickness.is_none()
+            && self.baseline_shift == 0.0
+    }
+}
+
+/// 区間が章の全字形を持つので、`Glyph` と、それを持つ `Item` の大きさは、
+/// 組む間のメモリに直接効く（大きさはテストで固定してある）。
+/// 装飾の欄は、字形ごとに違う値でなければ `GlyphDeco` へ置く。
+#[derive(Clone)]
+struct Glyph {
+    font_id: cosmic_text::fontdb::ID,
+    glyph_id: u16,
+    font_size: f32,
+    weight: cosmic_text::fontdb::Weight,
+    flags: CacheKeyFlags,
+    advance: f32,
+    color: [u8; 4],
+    /// 区間で共有するまれな装飾。装飾が無ければ `None`。
+    deco: Option<Arc<GlyphDeco>>,
+    /// Char offset in the chapter plain text (see epub::chapter_plain_text).
+    /// 表示項目（`GlyphPlacement`）と同じ `u32` で持ち、届かない大きさは `u32::MAX` で止める。
+    char_offset: u32,
+    /// Chars this glyph covers (ligatures cover several).
+    /// 表示項目と同じ `u16` で持ち、届かない大きさは `u16::MAX` で止める。
+    char_len: u16,
+    ch: char,
+    annotation: bool,
     /// Shared decorations for the whole shaped run (shadow /
     /// transform / clip / filter / mask); `None` when plain, so
     /// cloning a glyph for line breaking stays cheap.
     effects: Option<Arc<DisplayEffects>>,
     z_index: i32,
+}
+
+impl Glyph {
+    fn link(&self) -> Option<&Arc<str>> {
+        self.deco.as_deref().and_then(|d| d.link.as_ref())
+    }
+    fn emphasis(&self) -> Option<&Glyph> {
+        self.deco.as_deref().and_then(|d| d.emphasis.as_deref())
+    }
+    fn emphasis_under(&self) -> bool {
+        self.deco.as_deref().is_some_and(|d| d.emphasis_under)
+    }
+    fn underline(&self) -> bool {
+        self.deco.as_deref().is_some_and(|d| d.underline)
+    }
+    fn overline(&self) -> bool {
+        self.deco.as_deref().is_some_and(|d| d.overline)
+    }
+    fn line_through(&self) -> bool {
+        self.deco.as_deref().is_some_and(|d| d.line_through)
+    }
+    fn background(&self) -> Option<[u8; 4]> {
+        self.deco.as_deref().and_then(|d| d.background)
+    }
+    fn decoration_style(&self) -> Option<&str> {
+        self.deco
+            .as_deref()
+            .and_then(|d| d.decoration_style.as_deref())
+    }
+    fn decoration_color(&self) -> Option<[u8; 4]> {
+        self.deco.as_deref().and_then(|d| d.decoration_color)
+    }
+    fn decoration_thickness(&self) -> Option<f32> {
+        self.deco.as_deref().and_then(|d| d.decoration_thickness)
+    }
+    fn baseline_shift(&self) -> f32 {
+        self.deco.as_deref().map_or(0.0, |d| d.baseline_shift)
+    }
 }
 
 #[derive(Clone)]
@@ -944,7 +1019,21 @@ impl Shaper<'_> {
             ..DisplayEffects::default()
         }
         .into_arc();
-        let decoration_style: Option<Arc<str>> = style.decoration_style.as_deref().map(Arc::from);
+        // 区間の字形は、まれな装飾を 1 つの `GlyphDeco` で共有する（全部が既定なら作らない）。
+        let deco = GlyphDeco {
+            link: style.link.clone(),
+            emphasis: None,
+            emphasis_under: false,
+            underline: style.underline,
+            overline: style.overline,
+            line_through: style.line_through,
+            background: style.background,
+            decoration_style: style.decoration_style.as_deref().map(Arc::from),
+            decoration_color: style.decoration_color,
+            decoration_thickness: style.decoration_thickness,
+            baseline_shift: style.baseline_shift,
+        };
+        let deco: Option<Arc<GlyphDeco>> = (!deco.is_default()).then(|| Arc::new(deco));
         // Glyph ranges are byte offsets within their own buffer line (the
         // text is cut at every newline), not within `text`. Rebase them
         // before indexing `text`, and snap to character boundaries so a
@@ -965,8 +1054,9 @@ impl Shaper<'_> {
                     .max(start);
                 let ch = text[start..end].chars().next().unwrap_or('\u{fffd}');
                 glyphs.push(Glyph {
-                    char_offset: base_offset + char_at(start),
-                    char_len: (char_at(end) - char_at(start)).max(1),
+                    char_offset: u32::try_from(base_offset + char_at(start)).unwrap_or(u32::MAX),
+                    char_len: u16::try_from((char_at(end) - char_at(start)).max(1))
+                        .unwrap_or(u16::MAX),
                     font_id: g.font_id,
                     glyph_id: g.glyph_id,
                     font_size: g.font_size,
@@ -974,19 +1064,9 @@ impl Shaper<'_> {
                     flags: g.cache_key_flags,
                     advance: if g.w > 0.0 { g.w } else { size },
                     color: style.color,
-                    link: style.link.clone(),
-                    emphasis: None,
-                    emphasis_under: false,
+                    deco: deco.clone(),
                     ch,
                     annotation: style.annotation,
-                    underline: style.underline,
-                    overline: style.overline,
-                    line_through: style.line_through,
-                    background: style.background,
-                    decoration_style: decoration_style.clone(),
-                    decoration_color: style.decoration_color,
-                    decoration_thickness: style.decoration_thickness,
-                    baseline_shift: style.baseline_shift,
                     effects: effects.clone(),
                     z_index: style.z_index,
                 });
@@ -1060,10 +1140,16 @@ impl Shaper<'_> {
                 if let Some(color) = style.emphasis_color {
                     mark.color = color;
                 }
+                // 圏点は空白以外の字形にだけ付ける。印を足した装飾を 1 つだけ作り、
+                // 空白以外の字形で共有する（空白の字形は元の装飾のまま）。
+                let with_mark = Arc::new(GlyphDeco {
+                    emphasis: Some(Box::new(mark)),
+                    emphasis_under: style.emphasis_under,
+                    ..deco.as_deref().cloned().unwrap_or_default()
+                });
                 for g in &mut glyphs {
                     if !g.ch.is_whitespace() {
-                        g.emphasis = Some(Box::new(mark.clone()));
-                        g.emphasis_under = style.emphasis_under;
+                        g.deco = Some(with_mark.clone());
                     }
                 }
             }
@@ -2036,7 +2122,7 @@ fn push_horizontal_text(
             if let Some(mut hyphen) = shaper.shape("-", size, false, style, 0).into_iter().next() {
                 hyphen.annotation = true;
                 hyphen.char_len = 0;
-                hyphen.char_offset = offset;
+                hyphen.char_offset = u32::try_from(offset).unwrap_or(u32::MAX);
                 items.push(Item::Hyphen {
                     glyph: hyphen,
                     active: false,
@@ -5295,14 +5381,14 @@ fn placement(g: &Glyph, x: f32, y: f32, cell_w: f32, cell_h: f32, rotate: bool) 
         cell_w,
         cell_h,
         font_size: g.font_size,
-        char_offset: u32::try_from(g.char_offset).unwrap_or(u32::MAX),
+        char_offset: g.char_offset,
         z_index: g.z_index,
         color: g.color,
         ch: g.ch,
         flags: g.flags,
         glyph_id: g.glyph_id,
         weight: g.weight,
-        char_len: u16::try_from(g.char_len).unwrap_or(u16::MAX),
+        char_len: g.char_len,
         rotate_cw: rotate,
         annotation: g.annotation,
     })
@@ -5427,8 +5513,8 @@ fn ruby_step(span: f32, rt_total: f32, count: usize, base_size: f32, overhang: b
 /// Place a 圏点 mark right of the base glyph (vertical) — the same
 /// side as ruby, per Japanese typesetting convention.
 fn emit_emphasis_vertical(page: &mut Page, g: &Glyph, x_center: f32, y: f32) {
-    if let Some(mark) = &g.emphasis {
-        let mx = if g.emphasis_under {
+    if let Some(mark) = g.emphasis() {
+        let mx = if g.emphasis_under() {
             x_center - g.font_size / 2.0 - mark.font_size - 2.0
         } else {
             x_center + g.font_size / 2.0 + 2.0
@@ -5441,9 +5527,9 @@ fn emit_emphasis_vertical(page: &mut Page, g: &Glyph, x_center: f32, y: f32) {
 
 /// Place a 圏点 mark above the base glyph (horizontal).
 fn emit_emphasis_horizontal(page: &mut Page, g: &Glyph, x: f32, gy: f32) {
-    if let Some(mark) = &g.emphasis {
+    if let Some(mark) = g.emphasis() {
         let mx = x + (g.advance - mark.advance) / 2.0;
-        let my = if g.emphasis_under {
+        let my = if g.emphasis_under() {
             gy + g.font_size + 1.0
         } else {
             gy - mark.font_size - 1.0
@@ -5478,7 +5564,7 @@ impl LinkTracker {
     }
 
     fn note(&mut self, page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32) {
-        let Some(href) = &g.link else {
+        let Some(href) = g.link() else {
             self.flush(page);
             return;
         };
@@ -5561,19 +5647,19 @@ impl LinkTracker {
 /// Link underlines are drawn by LinkTracker, so a linked glyph's
 /// own underline is skipped to avoid doubling.
 fn decorate(page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32, vertical: bool) {
-    if let Some(color) = g.background {
+    if let Some(color) = g.background() {
         page.items
             .push(DisplayItem::Rect(RectPlacement::new(x, y, w, h, color)));
     }
     let t = g
-        .decoration_thickness
+        .decoration_thickness()
         .unwrap_or_else(|| (g.font_size * 0.045).max(1.5));
-    let color = g.decoration_color.unwrap_or(g.color);
+    let color = g.decoration_color().unwrap_or(g.color);
     // One decoration line along the flow axis at cross offset
     // `cross` (distance from the cell's cross-start edge, may be
     // negative), honouring text-decoration-style.
     let line = |page: &mut Page, cross: f32| {
-        let style = g.decoration_style.as_deref().unwrap_or("solid");
+        let style = g.decoration_style().unwrap_or("solid");
         let (flow_len, flow_start) = if vertical { (h, y) } else { (w, x) };
         let push = |page: &mut Page, flow: f32, len: f32, cross_off: f32, thick: f32| {
             let rect = if vertical {
@@ -5617,23 +5703,23 @@ fn decorate(page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32, vertical
         }
     };
     if vertical {
-        if g.underline && g.link.is_none() {
+        if g.underline() && g.link().is_none() {
             line(page, w + 2.0);
         }
-        if g.overline {
+        if g.overline() {
             line(page, -2.0 - t);
         }
-        if g.line_through {
+        if g.line_through() {
             line(page, w / 2.0 - t / 2.0);
         }
     } else {
-        if g.underline && g.link.is_none() {
+        if g.underline() && g.link().is_none() {
             line(page, h + 3.0);
         }
-        if g.overline {
+        if g.overline() {
             line(page, -3.0 - t);
         }
-        if g.line_through {
+        if g.line_through() {
             line(page, h / 2.0 - t / 2.0);
         }
     }
@@ -5938,7 +6024,7 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, margin: f32, pitch: f32, m
         match item {
             Item::Glyph(g) => {
                 let gy =
-                    y_top + pitch - g.font_size - pitch * 0.12 - g.baseline_shift * g.font_size;
+                    y_top + pitch - g.font_size - pitch * 0.12 - g.baseline_shift() * g.font_size;
                 decorate(page, g, x, gy, g.advance, g.font_size, false);
                 links.note(page, g, x, gy, g.advance, g.font_size);
                 emit_emphasis_horizontal(page, g, x, gy);
@@ -9908,5 +9994,150 @@ mod security_tests {
         png.extend_from_slice(&ihdr);
         png.extend_from_slice(&[0, 0, 0, 0]); // CRC (wrong on purpose)
         assert!(decode_image(&png, None).is_none());
+    }
+}
+
+#[cfg(test)]
+mod glyph_tests {
+    use super::*;
+
+    fn fonts() -> FontSystem {
+        let mut fs = FontSystem::new();
+        // Register the test font (see `Engine::new`).
+        fs.db_mut()
+            .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
+        fs
+    }
+
+    fn plain_style() -> RunStyle {
+        RunStyle::from_computed(&ComputedStyle::default(), &LayoutSettings::default(), &[])
+    }
+
+    /// 区間が章の全字形を持つので、`Glyph` と `Item` の大きさは組む間のメモリに直接効く。
+    /// 欄を足してこのテストが落ちたら、字ごとに違う値でない欄を `GlyphDeco` へ置けないか考える。
+    /// 大きさを変えるのが正しいときは、メモリの測定を取り直してから値を直す。
+    #[test]
+    fn glyph_and_item_stay_small() {
+        assert_eq!(std::mem::size_of::<Glyph>(), 64);
+        assert_eq!(std::mem::size_of::<Item>(), 80);
+    }
+
+    #[test]
+    fn plain_run_has_no_deco() {
+        let mut fs = fonts();
+        let mut shaper = Shaper::new(&mut fs);
+        let glyphs = shaper.shape("abc de", 20.0, false, &plain_style(), 7);
+        assert_eq!(glyphs.len(), 6);
+        assert!(glyphs.iter().all(|g| g.deco.is_none()));
+        let offsets: Vec<u32> = glyphs.iter().map(|g| g.char_offset).collect();
+        assert_eq!(offsets, vec![7, 8, 9, 10, 11, 12]);
+        assert!(glyphs.iter().all(|g| g.char_len == 1));
+    }
+
+    #[test]
+    fn decorated_run_shares_one_deco() {
+        let mut fs = fonts();
+        let mut shaper = Shaper::new(&mut fs);
+        let mut style = plain_style();
+        style.link = Some(Arc::from("chapter.xhtml#a"));
+        style.underline = true;
+        style.overline = true;
+        style.line_through = true;
+        style.background = Some([1, 2, 3, 4]);
+        style.decoration_style = Some("wavy".to_string());
+        style.decoration_color = Some([5, 6, 7, 8]);
+        style.decoration_thickness = Some(2.5);
+        style.baseline_shift = 0.25;
+        let glyphs = shaper.shape("abc", 20.0, false, &style, 0);
+        assert_eq!(glyphs.len(), 3);
+        let first = glyphs[0].deco.as_ref().expect("装飾がある");
+        for g in &glyphs {
+            // 区間の字形は同じ割り当てを共有する。
+            assert!(Arc::ptr_eq(g.deco.as_ref().unwrap(), first));
+            assert_eq!(g.link().map(|l| &**l), Some("chapter.xhtml#a"));
+            assert!(g.underline() && g.overline() && g.line_through());
+            assert_eq!(g.background(), Some([1, 2, 3, 4]));
+            assert_eq!(g.decoration_style(), Some("wavy"));
+            assert_eq!(g.decoration_color(), Some([5, 6, 7, 8]));
+            assert_eq!(g.decoration_thickness(), Some(2.5));
+            assert_eq!(g.baseline_shift(), 0.25);
+            assert!(g.emphasis().is_none());
+            assert!(!g.emphasis_under());
+        }
+    }
+
+    #[test]
+    fn emphasis_marks_only_non_whitespace_glyphs() {
+        let mut fs = fonts();
+        let mut shaper = Shaper::new(&mut fs);
+        let mut style = plain_style();
+        style.emphasis = true;
+        style.emphasis_under = true;
+        style.underline = true;
+        let glyphs = shaper.shape("a b", 20.0, false, &style, 0);
+        assert_eq!(glyphs.len(), 3);
+        // 空白の字形は元の装飾のまま（圏点も `emphasis_under` も付かない）。
+        let space = &glyphs[1];
+        assert!(space.emphasis().is_none() && !space.emphasis_under());
+        assert!(space.underline());
+        // 空白以外の字形は、圏点を足した装飾を 1 つだけ共有する。
+        for g in [&glyphs[0], &glyphs[2]] {
+            assert!(g.emphasis().is_some() && g.emphasis_under());
+            assert!(g.underline());
+        }
+        assert!(Arc::ptr_eq(
+            glyphs[0].deco.as_ref().unwrap(),
+            glyphs[2].deco.as_ref().unwrap()
+        ));
+        // 印の字形には、元の `shape` が消す欄（下線など）が付かない。
+        let mark = glyphs[0].emphasis().unwrap();
+        assert!(mark.annotation);
+        assert!(!mark.underline());
+        assert!(mark.emphasis().is_none());
+    }
+
+    #[test]
+    fn emphasis_without_other_decoration_still_marks() {
+        let mut fs = fonts();
+        let mut shaper = Shaper::new(&mut fs);
+        let mut style = plain_style();
+        style.emphasis = true;
+        let glyphs = shaper.shape("ab", 20.0, false, &style, 0);
+        for g in &glyphs {
+            assert!(g.emphasis().is_some());
+            assert!(!g.emphasis_under());
+            assert!(g.link().is_none() && !g.underline() && g.background().is_none());
+        }
+    }
+
+    /// 字形の位置を `u32`・`u16` で持つが、表示項目に出る値は以前と同じく
+    /// 届かない大きさを `u32::MAX`・`u16::MAX` で止めた値になる。
+    #[test]
+    fn char_position_saturates_like_display_item() {
+        let mut fs = fonts();
+        let mut shaper = Shaper::new(&mut fs);
+        let style = plain_style();
+        let edge = u32::MAX as usize;
+        let glyphs = shaper.shape("abc", 20.0, false, &style, edge - 1);
+        let offsets: Vec<u32> = glyphs.iter().map(|g| g.char_offset).collect();
+        assert_eq!(offsets, vec![u32::MAX - 1, u32::MAX, u32::MAX]);
+        let glyphs = shaper.shape("ab", 20.0, false, &style, usize::MAX / 2);
+        assert!(glyphs.iter().all(|g| g.char_offset == u32::MAX));
+        // 表示項目へはそのまま渡す。
+        let DisplayItem::Glyph(p) = placement(&glyphs[0], 0.0, 0.0, 1.0, 1.0, false) else {
+            panic!("字形の表示項目になる");
+        };
+        assert_eq!((p.char_offset, p.char_len), (u32::MAX, 1));
+        // やわらかいハイフンの記号も、同じ止め方をする。
+        let mut items = Vec::new();
+        push_horizontal_text(&mut shaper, "ab\u{00ad}cd", 20.0, &style, edge, &mut items);
+        let hyphen = items
+            .iter()
+            .find_map(|i| match i {
+                Item::Hyphen { glyph, .. } => Some(glyph),
+                _ => None,
+            })
+            .expect("ハイフンの記号がある");
+        assert_eq!((hyphen.char_offset, hyphen.char_len), (u32::MAX, 0));
     }
 }
