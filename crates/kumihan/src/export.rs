@@ -1832,8 +1832,8 @@ pub fn cover_image(book: &Book) -> Option<CoverImage> {
 
 /// PNG thumbnail of the cover, scaled to fit `max_width` x
 /// `max_height` (never upscaled). Decoding uses the same path
-/// and caps as layout (PNG/JPEG/WebP/GIF first frame/BMP/SVG/
-/// AVIF); `None` when there is no cover or it does not decode.
+/// and caps as layout (PNG/JPEG/WebP/GIF first frame/BMP/SVG;
+/// AVIF is not decoded); `None` when there is no cover or it does not decode.
 pub fn cover_thumbnail_png(book: &Book, max_width: u32, max_height: u32) -> Option<Vec<u8>> {
     crate::epub::guarded_default(|| {
         let cover = cover_image(book)?;
@@ -1842,7 +1842,7 @@ pub fn cover_thumbnail_png(book: &Book, max_width: u32, max_height: u32) -> Opti
 }
 
 /// PNG thumbnail of one fixed-layout page image (comic/PDF/
-/// DjVu/KFX page), for page grids.
+/// KFX page), for page grids.
 pub fn page_thumbnail_png(
     book: &Book,
     page_index: usize,

@@ -9,8 +9,8 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 ## 到達点
 
 - リフロー型EPUB 3／EPUB 2、青空文庫テキスト、CBZを、
-  WebViewなしで組版・検索・位置管理できる。PDF・DjVu・MOBI・
-  KFX・CB7・CBRや文書の形式など、そのほかの形式も同じ`Book`として
+  WebViewなしで組版・検索・位置管理できる。PDF・MOBI・
+  KFX・CB7や文書の形式など、そのほかの形式も同じ`Book`として
   開く（末尾の「追加形式・支援API」の表）
 - 固定レイアウトはページ情報と見開き配置計算まで（画像表示はアプリ側）
 - メディアオーバーレイは同期情報の解析と時刻↔位置変換まで
@@ -112,7 +112,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | ページ寸法・画像参照・見開き左右 | 対応済み | |
 | 見開き配置計算 | 対応済み | `fixed_layout_spreads`、center単独、右綴じ |
 | CBZ取り込み | 対応済み | 自然順、ComicInfo題名・右開き |
-| 画像ページの表示リスト化 | 対応済み | `fixed_layout_spread_page`／`fixed_layout_spread_pages`／`fixed_layout_single_page`。リフローと同じ `Page`（`ImagePlacement`）で返し、復号は組版と同じ経路・同じセキュリティ上限（SVG/AVIF含む）。`href`・`alt`・intrinsic寸法保持 |
+| 画像ページの表示リスト化 | 対応済み | `fixed_layout_spread_page`／`fixed_layout_spread_pages`／`fixed_layout_single_page`。リフローと同じ `Page`（`ImagePlacement`）で返し、復号は組版と同じ経路・同じセキュリティ上限（SVG含む）。`href`・`alt`・intrinsic寸法保持 |
 | 画像のない固定ページ／復号失敗 | 対応済み | 基本の表示リスト化では空ページ（反対側と全体は失敗しない）。`Engine::fixed_layout_spread_page_typeset`／`fixed_layout_single_page_typeset` ではテキストのみ章を宣言寸法で組版して配置へ拡大縮小しリンクも載せる。元の固定配置そのものの再現ではない |
 
 ## メディアオーバーレイ
@@ -234,15 +234,15 @@ EPUB CSSプロファイルと電子書籍で使われるCSSを棚卸しし、
 | CHM | 未対応 | ITSF＋LZX圧縮HTML。MIT表示の純Rust実装libchmはあるが、旧版がLGPLのchmlib Cソースを同梱し、純Rust版も「port artifacts」「reference decoder」等のコメントから翻訳由来の可能性を排除できないため採用しない。lzxd（MIT/Apache）＋自前ITSFの道は残るが、検証用CHMの自前生成手段が未確保のため明示エラー |
 | PalmDOC PDB | 対応済み | `TEXtREAd`の無圧縮/PalmDOC圧縮。BOOKMOBI入りはMOBIとして開く |
 | eReader PDB | 対応済み | `PNRdPPrs`、DRMなしのみ（DRM版は明示エラー）。無圧縮/PalmDOC/zlib、PML（章・太字／斜体・脚注・サイドバー・リンク・画像）、PNG画像レコード、メタデータレコード |
-| DjVu | 対応済み | djvu-rs（MIT、純Rust、feature `djvu`既定有効）でページPNG化、テキスト層、NAVM目次。間接DJVMは索引と同じフォルダの部品ファイルを束ね直して開く（部品IDは単純なファイル名のみ、経路脱出は拒否。バイト列だけの`parse_djvu_book`は束ね済み／単ページのみ） |
+| DjVu | 未対応 | 対応しない。解析器が1.0の候補版のまま版を重ねており、保守の状況を見通せないため、対応を外した。`.djvu`・`.djv` は、対応していない形式のエラー（`Error::Unsupported`）にする |
 | PDF | 対応済み（抽出型） | lopdf（MIT）オブジェクト層＋自前抽出。ToUnicode対応テキスト、目次、メタデータ、埋め込み画像（DCT/Flate）を固定レイアウトページ化。ベクタ描画（m/l/c/v/y/h/re、S/s/f/f*/B/B*/b/b*/n、rg/RG/g/G/k/K、w、cm、q/Q、W/W*クリッピング、gs透明度、d破線、J/j/M線端・結合、cs/CS/sc/scn色空間、sh軸方向・放射シェーディング、タイル／シェーディングパターン、Form XObject再帰）はページごとSVG化して章に掲載（演算子・点・パス数・SVG容量・クリップ数・定義数・Form深さ／回数・パターン回数に上限、超過分は切り捨て）。ソフトマスク（SMask、Alpha/Luminosity）、ブレンドモード（BM）、メッシュシェーディング（ShadingType 4-7。Coons／テンソルパッチは双三次曲面を細分し角色を補間、辺再利用フラグ1〜3にも対応）にも対応。空パスワード暗号化は開ける（テスト固定）、実パスワード付きはエラー、DRM解除なし |
 | CB7（7zコミック） | 対応済み | sevenz-rust2（Apache-2.0）でLZMA/LZMA2/Copy。ComicInfo（題名・シリーズ巻数・著者・言語・既定右綴じ、Manga=Noで左綴じ）・自然順・上限はCBZと同じ。暗号化はエラー |
-| CBR（RARコミック） | 対応済み | rar-codec（Apache-2.0、純Rust）でRAR4/RAR5。ComicInfo・自然順・上限はCBZと同じ。暗号化・分割はエラー。unrarはUnRARライセンスのため不採用 |
+| CBR（RARコミック） | 未対応 | 対応しない。解析器の保守の状況と、細工した書庫で最大1GiBの確保が起きる上限の問題から、対応を外した。`.cbr`・`.rar` は、対応していない形式のエラー（`Error::Unsupported`）にする |
 | 素のZIP | 対応済み | Hayate Readerと同じ見分け方（見本は `tests/vectors/zip-kind.json`）。青空文庫のテキスト1つ（挿絵つき）・単独のテキスト・コミックを開き、複数のテキストで決められないzipと中身のないzipはエラー |
 | 青空文庫の変換 | 対応済み | Hayate Readerの変換を移したもの。章のHTML・題名・著者・識別子・目次が、Readerの出力と1バイトずつ一致することを `tests/aozora_reader.rs` で確かめる。ルビ・見出し・字下げ・字詰め・地付き・地から上げ・傍点と傍線・縦中横・上付き下付き・割り注・罫囲み・返り点と送り仮名・同行見出しと窓見出し・JIS X 0213の外字・横組み・写真とキャプションを扱い、未知の注記は本文に出さず捨てる。既定のスタイルのうち `box-decoration-break`・`text-underline-position`・`inline-size: fit-content` は解釈しない |
 | 青空文庫の挿絵注記 | 対応済み | 注記が指したZIP内の画像だけを、テキストと同じフォルダから読む。先頭のバイトでpng・jpeg・gif・webpと確かめ、1枚64MiB・合計768MiBまで。章の中の参照は項目の名前をパーセント符号化したもの |
-| WebP/GIF/BMP/SVGZ描画 | 対応済み | GIFは先頭フレーム（アニメーションは対象外）。CBZ/CBT/CB7/CBR内のWebP・AVIF・SVG・SVGZページも同じ経路 |
-| AVIF | 対応済み | 純Rust av1oxide（BSD-2-Clause）で復号。寸法・割り当て上限は他形式と同じ。feature `avif`で有効にする（既定は無効。Rust 1.100.1以上が要る）。アニメーションAVIFは静止画経路のみ（対象外） |
+| WebP/GIF/BMP/SVGZ描画 | 対応済み | GIFは先頭フレーム（アニメーションは対象外）。CBZ/CBT/CB7内のWebP・SVG・SVGZページも同じ経路 |
+| AVIF | 未対応 | 縦横のみ読む。画素は復号せず、画像は描かない（組版は画像だけを捨て、ページと本は残る）。縦横は`ispe`の箱から読む（HEIFも同じ）。復号器の公開から日が浅く、動かすのに新しいRustが要るため、復号を外した |
 | MOBI/AZW3 | 対応済み | DRMなしのみ（DRM付きはエラー）。PalmDOC/HUFF圧縮、EXTH、NCX、KF8再構成、二重形式。FONTレコード対応（zlib＋先頭1040バイトXOR難読化。鍵はレコード内蔵でDRMではない） |
 | KFX (Kindle Format 10) | 対応済み（リフロー型） | DRMなしのみ（DRM付きはエラー）。Ionバイナリ＋CONTコンテナ自前実装。メタデータ・読み順・ストーリーライン（表・脚注・サイドバー・図・行内）・スタイル・目次・画像。固定レイアウト検出とページ画像化、印刷レプリカの埋め込みPDF経路に対応。辞書は対象外。断片形式KFX-ZIP（複数CONT）はローカルシンボルを名前で統一して統合（名前の無いものはCONTごとに別ID）。ルビ再構成は未対応（2026-12-08再調査: ルビは専用要素型らしいが、シンボルID・子構造・style_eventsの位置数え方は公開資料で確定できない。自前生成EPUBをWindows/macOSのKindle Previewerで変換すればルビ入りKFX/KPFのIonダンプを自前で得られるため、変換サンプルが1件あれば実装可能。それまでは据え置き）。既存実装はGPL-3.0のため不採用 |
 | アクセシビリティツリー | 対応済み | 役割・見出しレベル・ルビ読み・画像alt |

@@ -1,5 +1,5 @@
 # cargo-deny: https://embarkstudios.github.io/cargo-deny/
-# 手元では `cargo deny check`（`--all-features` でも）で動かす。
+# 手元では `cargo deny check` で動かす。
 
 [advisories]
 # 保守されていないクレートは、このワークスペースが直接頼るものだけ知らせる。間接の

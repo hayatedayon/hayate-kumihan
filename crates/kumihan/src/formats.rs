@@ -1681,7 +1681,7 @@ fn parse_pdb_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
 
 /// Open a CBT comic: a tar archive (plain, or gzip-compressed
 /// for `.cbt.gz` / `.tar.gz`) of page images plus an optional
-/// `ComicInfo.xml`, assembled exactly like CBZ/CB7/CBR. The tar
+/// `ComicInfo.xml`, assembled exactly like CBZ/CB7. The tar
 /// reader is hand-written (ustar prefix, GNU long names and pax
 /// `path=` records) so no new dependency enters the core; header
 /// checksums are verified and every size is capped before use.

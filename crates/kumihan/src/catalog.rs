@@ -798,7 +798,7 @@ pub fn fixed_page_at_scroll_offset(
 /// that placement was computed for and become the page size.
 /// Each page image's bytes are taken from `Book::images` under
 /// its `href` and decoded through the same path reflow layout
-/// uses — raster formats, SVG/SVGZ and AVIF, under the same
+/// uses — raster formats and SVG/SVGZ (AVIF is not decoded), under the same
 /// security caps (dimension / allocation / SVG size limits are
 /// not relaxed for page images). The placement keeps the
 /// image `href`, the `alt` text when the page's chapter carries
@@ -984,7 +984,7 @@ fn sane_viewport(value: f32) -> f32 {
 
 /// `alt` text of the page image when the page is also a
 /// chapter carrying it as an `<img>`; empty otherwise (image
-/// spine items, CBZ/PDF/DjVu/KFX pages have no alt source).
+/// spine items, CBZ/PDF/KFX pages have no alt source).
 fn fixed_page_image_alt(book: &Book, page: &FixedLayoutPage, href: &str) -> String {
     let Some(chapter) = page
         .chapter_index

@@ -25,7 +25,6 @@ pub mod cfi;
 pub mod compat;
 pub mod css;
 pub mod display;
-pub mod djvu;
 pub mod documents;
 pub mod epub;
 pub mod export;
@@ -84,7 +83,6 @@ pub use display::{
     Gradient, GradientKind, ImageMeta, ImagePlacement, LinkRect, Page, Rect, RectPlacement, Shadow,
     Transform,
 };
-pub use djvu::{open_djvu, parse_djvu_book};
 pub use documents::{open_docx, open_odt, open_rtf, open_xps};
 pub use epub::{
     authors_display, chapter_plain_text, list_renditions, normalize_role, open_with_options,
@@ -3245,6 +3243,30 @@ mod layout_tests {
     }
 
     #[test]
+    fn avif_image_is_not_drawn_but_its_size_and_the_page_remain() {
+        // AVIF の画素は復号しない。本の画像としては縦横と種類が分かり、
+        // 組版は画像だけを捨てて、本文のページは作る（落ちない）。
+        let mut engine = Engine::new();
+        let mut book = book(
+            vec![
+                r#"<html><body><p><img src="img/a.avif" alt="絵"/></p><p>本文。</p></body></html>"#,
+            ],
+            true,
+        );
+        book.images.insert(
+            "OEBPS/img/a.avif".to_string(),
+            include_bytes!("../tests/fixtures/sample.avif").to_vec(),
+        );
+        let info = book.image_info("OEBPS/img/a.avif").expect("avif info");
+        assert_eq!(info.media_type, "image/avif");
+        assert_eq!((info.width, info.height), (Some(64), Some(48)));
+        let pages = engine.layout(&book, &small_settings());
+        assert!(!pages.is_empty());
+        assert_eq!(pages.iter().flat_map(|p| p.images()).count(), 0);
+        assert!(engine.take_layout_errors().is_empty());
+    }
+
+    #[test]
     fn vertical_multicol_stacks_tiers() {
         // column-count in vertical writing: two tiers (上段・下段),
         // each reading right to left, upper tier first.
@@ -4182,8 +4204,6 @@ mod fuzz_tests {
                     buf
                 },
             ),
-            ("cbr", b"Rar!\x1a\x07\x01\x00garbage".to_vec()),
-            ("djvu", b"AT&TFORM\x00\x00\x00\x10DJVUgarbage".to_vec()),
             ("pdb", b"garbage".to_vec()),
             ("lit", b"ITOLITLSgarbage".to_vec()),
             (

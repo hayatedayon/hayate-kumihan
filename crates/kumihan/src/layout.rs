@@ -2552,8 +2552,10 @@ type SvgFontCache = Option<(
 /// Shared image decoding for reflow layout and fixed-layout
 /// display lists (`catalog::fixed_layout_spread_page`): one
 /// path, so both inherit the same format support (raster, SVG/
-/// SVGZ, AVIF) and the same security caps above. `None` on any
-/// failure; callers drop the image, never the page or book.
+/// SVGZ) and the same security caps above. AVIF と HEIF は画素を
+/// 復号せず `None` を返す（縦横だけは `epub::image_dimensions` が
+/// 読む）。失敗のときは `None` で、呼び出し側は画像だけを捨て、
+/// ページも本も捨てない。
 pub(crate) fn decode_image(
     bytes: &[u8],
     svg_fonts: Option<&Arc<resvg::usvg::fontdb::Database>>,
@@ -2569,9 +2571,6 @@ fn decode_image_unmetered(
 ) -> Option<Arc<DecodedImage>> {
     if let Some(svg) = decode_svg(bytes, svg_fonts) {
         return Some(svg);
-    }
-    if let Some(avif) = decode_avif(bytes) {
-        return Some(avif);
     }
     // 残りに収まらない大きさの画像は、画素を作る前に（寸法だけ読んで）断る。
     if let Ok((w, h)) = image::ImageReader::new(std::io::Cursor::new(bytes))
@@ -2609,49 +2608,6 @@ fn premultiply(mut rgba: Vec<u8>) -> Vec<u8> {
         px[2] = (px[2] as u32 * a / 255) as u8;
     }
     rgba
-}
-
-/// Decode an AVIF still image with av1oxide (pure-Rust AV1
-/// decoder, BSD-2-Clause; no C codec or system library).
-/// Returns None for non-AVIF input. The same caps as other
-/// raster formats apply: the decoder is told the pixel and
-/// allocation ceilings up front, and the result is checked
-/// again before use. Animated AVIS sequences decode to their
-/// first frame only through the still-image path; a sequence
-/// that has no still item is rejected.
-#[cfg(not(feature = "avif"))]
-fn decode_avif(_bytes: &[u8]) -> Option<Arc<DecodedImage>> {
-    // Built without the `avif` feature: dimensions are still
-    // reported from the ispe box, pixels are not decoded.
-    None
-}
-
-#[cfg(feature = "avif")]
-fn decode_avif(bytes: &[u8]) -> Option<Arc<DecodedImage>> {
-    if !av1oxide::avif::probe(bytes) {
-        return None;
-    }
-    let config = av1oxide::avif::AvifDecodeConfig {
-        // Layout may already run chapters in parallel; keep
-        // image decoding single-threaded to bound memory.
-        n_threads: 1,
-        max_pixels: (MAX_IMAGE_DIMENSION as u64) * (MAX_IMAGE_DIMENSION as u64),
-        allocation_limit: Some(MAX_IMAGE_ALLOC as usize),
-        ..Default::default()
-    };
-    let img = av1oxide::avif::decode_with(bytes, &config).ok()?;
-    if img.width() > MAX_IMAGE_DIMENSION || img.height() > MAX_IMAGE_DIMENSION {
-        return None;
-    }
-    let rgba = img.to_rgba8().ok()?;
-    if rgba.pixels.len() != (rgba.width as usize) * (rgba.height as usize) * 4 {
-        return None;
-    }
-    Some(Arc::new(DecodedImage {
-        width: rgba.width,
-        height: rgba.height,
-        rgba: premultiply(rgba.pixels),
-    }))
 }
 
 /// Rasterise an SVG image with resvg (tiny-skia based). Returns
@@ -10064,21 +10020,20 @@ mod security_tests {
     }
 
     #[test]
-    #[cfg(feature = "avif")]
-    fn avif_decodes() {
-        // Self-generated fixture (tools/make_sample_avif.sh):
-        // 64x48 gradient, no alpha.
+    fn avif_is_not_decoded_but_dimensions_are_read() {
+        // 自前の見本（tools/make_sample_avif.sh）: 64x48 のグラデーション、
+        // 透明度なし。AVIF の画素は復号しないので、`decode_image` は `None`、
+        // 縦横だけは ispe の箱から読める。壊れた中身でも落ちない。
         let bytes = include_bytes!("../tests/fixtures/sample.avif");
-        let decoded = decode_image(bytes, None).expect("avif decodes");
-        assert_eq!((decoded.width, decoded.height), (64, 48));
-        assert!(!is_blank(&decoded));
-        // Truncated / garbage AVIF must fail cleanly, not panic.
+        assert!(decode_image(bytes, None).is_none());
+        assert_eq!(crate::epub::image_dimensions(bytes), Some((64, 48)));
         assert!(decode_image(&bytes[..bytes.len() / 2], None).is_none());
         let mut garbage = bytes.to_vec();
         for b in &mut garbage[40..] {
             *b = b.wrapping_mul(31).wrapping_add(7);
         }
-        let _ = decode_image(&garbage, None);
+        assert!(decode_image(&garbage, None).is_none());
+        let _ = crate::epub::image_dimensions(&garbage);
     }
 
     #[test]

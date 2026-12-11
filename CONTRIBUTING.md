@@ -42,7 +42,6 @@ Do not describe a vulnerability in a public issue. Report it as described in [SE
 | Rust | 1.96 以上（`rust-version`。ビルドとテストの最低の版） / 1.96 or later (`rust-version`; the minimum for building and testing) |
 | Rust（stable） / Rust (stable) | clippy と rustfmt。CI も stable で動かす / clippy and rustfmt; CI runs them on stable too |
 | cargo-deny | 依存の脆弱性・ライセンス・取得元の検査 / checks dependencies for advisories, licenses and sources |
-| Rust 1.100.1 以上 / Rust 1.100.1 or later | `avif` の feature を試すときだけ（任意） / only to try the `avif` feature (optional) |
 | Python 3 | `tools/` の見本づくり（任意） / for the sample generators in `tools/` (optional) |
 
 ```sh
@@ -70,23 +69,16 @@ Run the same checks as CI with:
 cargo +stable fmt --check
 cargo +stable clippy --workspace --all-targets --locked -- -D warnings
 cargo +1.96 check --workspace --all-targets --locked
-cargo +1.96 check --workspace --all-targets --locked --no-default-features
 cargo +1.96 test --workspace --locked
-cargo +1.96 test --workspace --locked --no-default-features
 cargo deny check
-cargo deny --all-features check
 ```
 
 | コマンド / Command | 内容 / What it does |
 | --- | --- |
 | `cargo +stable fmt --check` | 書式の検査 / formatting |
 | `cargo +stable clippy … -D warnings` | lint。警告も失敗にする / lint, with warnings as errors |
-| `cargo +1.96 check`・`cargo +1.96 test` / `cargo +1.96 check` and `cargo +1.96 test` | 最低の Rust の版でのビルドとテスト。既定の feature と `--no-default-features` の両方 / build and tests on the minimum Rust version, with the default features and with `--no-default-features` |
-| `cargo deny check` | 依存の脆弱性・ライセンス・取得元。`--all-features` でも動かす / advisories, licenses and sources of dependencies; also run with `--all-features` |
-
-`avif` の feature は Rust 1.100.1 以上が要るので、手元で試すときは、`cargo +1.100 clippy --workspace --all-targets --all-features --locked -- -D warnings` を使います。
-
-The `avif` feature needs Rust 1.100.1 or later, so to try it locally use `cargo +1.100 clippy --workspace --all-targets --all-features --locked -- -D warnings`.
+| `cargo +1.96 check`・`cargo +1.96 test` / `cargo +1.96 check` and `cargo +1.96 test` | 最低の Rust の版でのビルドとテスト / build and tests on the minimum Rust version |
+| `cargo deny check` | 依存の脆弱性・ライセンス・取得元 / advisories, licenses and sources of dependencies |
 
 確認用の CLI で、本を組んで PNG に描けます。
 
@@ -117,9 +109,9 @@ This is a Cargo workspace with three crates and some tools that make samples.
 | `site/` | `scripts/landing/` が作った紹介のページで、直すときは作り直す / The project page that `scripts/landing/` generated; to change it, regenerate it |
 | `crates/kumihan/docs/` | セキュリティ対策（`security.md`）と EPUB の対応表（`epub-coverage.md`） / The security measures (`security.md`) and the EPUB coverage table (`epub-coverage.md`) |
 
-ライブラリの中は、本を開くモジュール（`epub.rs`・`aozora/`・`formats.rs`・`mobi.rs`・`kfx.rs`・`pdf.rs`・`documents.rs`・`djvu.rs`・`calibre.rs`）、CSS の解釈（`css.rs`）、組版（`layout.rs`）、表示リストの型（`display.rs`）、読書の計算（`search.rs`・`cfi.rs`・`annotations.rs`・`compat.rs`・`shared.rs`・`reading.rs`・`catalog.rs`・`notes.rs`・`assist.rs`）、書き出し（`export.rs`）に分かれます。
+ライブラリの中は、本を開くモジュール（`epub.rs`・`aozora/`・`formats.rs`・`mobi.rs`・`kfx.rs`・`pdf.rs`・`documents.rs`・`calibre.rs`）、CSS の解釈（`css.rs`）、組版（`layout.rs`）、表示リストの型（`display.rs`）、読書の計算（`search.rs`・`cfi.rs`・`annotations.rs`・`compat.rs`・`shared.rs`・`reading.rs`・`catalog.rs`・`notes.rs`・`assist.rs`）、書き出し（`export.rs`）に分かれます。
 
-Inside the library, the modules open books (`epub.rs`, `aozora/`, `formats.rs`, `mobi.rs`, `kfx.rs`, `pdf.rs`, `documents.rs`, `djvu.rs`, `calibre.rs`), interpret CSS (`css.rs`), typeset (`layout.rs`), define the display-list types (`display.rs`), provide the calculations a reading app relies on (`search.rs`, `cfi.rs`, `annotations.rs`, `compat.rs`, `shared.rs`, `reading.rs`, `catalog.rs`, `notes.rs`, `assist.rs`), and export (`export.rs`).
+Inside the library, the modules open books (`epub.rs`, `aozora/`, `formats.rs`, `mobi.rs`, `kfx.rs`, `pdf.rs`, `documents.rs`, `calibre.rs`), interpret CSS (`css.rs`), typeset (`layout.rs`), define the display-list types (`display.rs`), provide the calculations a reading app relies on (`search.rs`, `cfi.rs`, `annotations.rs`, `compat.rs`, `shared.rs`, `reading.rs`, `catalog.rs`, `notes.rs`, `assist.rs`), and export (`export.rs`).
 
 本のファイルは信頼できない入力です。上限と対策は `crates/kumihan/docs/security.md` に一覧があり、変更するときは [AGENTS.md](AGENTS.md) の「必ず守ること」に従ってください。
 
@@ -134,9 +126,8 @@ Every pull request, every push to `main` and a weekly scheduled run execute thes
 | ジョブ / Job | 内容 / What it does |
 | --- | --- |
 | **Lint** | rustfmt と `clippy -D warnings` を stable で実行 / rustfmt and `clippy -D warnings` on stable |
-| **Test (Rust 1.96)** | 最低の Rust の版（1.96）で、`cargo check` とテストを、既定の feature と `--no-default-features` の両方で実行 / `cargo check` and the tests on the minimum Rust version (1.96), with the default features and with `--no-default-features` |
-| **Clippy (all features, Rust 1.100)** | `avif` を含む全 feature の clippy を Rust 1.100 で実行 / clippy with all features, `avif` included, on Rust 1.100 |
-| **Dependencies** | [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) で、勧告（`advisories`。失敗にせず警告）と、`bans`・`licenses`・`sources` を `--all-features` で検査 / [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) over advisories (a warning, not a failure) and over `bans`, `licenses` and `sources`, with `--all-features` |
+| **Test (Rust 1.96)** | 最低の Rust の版（1.96）で、`cargo check` とテストを実行 / `cargo check` and the tests on the minimum Rust version (1.96) |
+| **Dependencies** | [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) で、勧告（`advisories`。失敗にせず警告）と、`bans`・`licenses`・`sources` を検査 / [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) over advisories (a warning, not a failure) and over `bans`, `licenses` and `sources` |
 | **Secret scan** | betterleaks で全履歴と作業ツリーを検査 / betterleaks over the whole history and the working tree |
 | **Workflow lint** | actionlint と zizmor でワークフローを検査 / actionlint and zizmor over the workflows |
 | **Dependency review** | 公開リポジトリの Pull Request で、依存の差分をレビュー / reviews the dependency changes of pull requests in a public repository |
@@ -191,10 +182,10 @@ Every Monday at 09:00 JST Dependabot opens one pull request per ecosystem (Cargo
 - 直せない・直すのが大きすぎるときは、上げずに戻し、理由をコミットのメッセージに書きます。 / If it cannot be fixed cheaply, revert it and write the reason in the commit message.
 - `zip`・`quick-xml`・`cosmic-text`・`tiny-skia`・`image` はワークスペースの `[workspace.dependencies]` にあり、複数のクレートが共有します。上げるときは、全クレートでビルドとテストを通します。 / `zip`, `quick-xml`, `cosmic-text`, `tiny-skia` and `image` are in `[workspace.dependencies]` and shared by several crates; when you upgrade one, build and test every crate.
 
-新しい依存を足すときは、`cargo deny check` と `cargo deny --all-features check` を通し、`deny.toml` のライセンスの許可を広げません。
+新しい依存を足すときは、`cargo deny check` を通し、`deny.toml` のライセンスの許可を広げません。
 ライセンスの許可が要る依存は、足す前に相談してください。
 
-When you add a dependency, pass `cargo deny check` and `cargo deny --all-features check`, and do not widen the licenses allowed in `deny.toml`. If a dependency would need a new license, discuss it before adding it.
+When you add a dependency, pass `cargo deny check`, and do not widen the licenses allowed in `deny.toml`. If a dependency would need a new license, discuss it before adding it.
 
 `rust-version`（`Cargo.toml`、CI の Test ジョブ、README、CONTRIBUTING、AGENTS で揃える）は、更新に必要になったときだけ、必要な最小の値に上げます。
 

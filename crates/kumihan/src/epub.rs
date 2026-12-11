@@ -74,7 +74,7 @@ pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 /// Run an open/parse operation and turn a panic inside it into
 /// [`Error::Panicked`]. Every public function that opens or parses
 /// untrusted book data goes through this, so a panic in an external
-/// parser (lopdf, djvu-rs, rar-codec, sevenz-rust2, av1oxide, ...)
+/// parser (lopdf, sevenz-rust2, ...)
 /// or in our own code reaches the host as an ordinary error.
 ///
 /// `AssertUnwindSafe` is sound here: the closure only borrows its
@@ -1258,9 +1258,8 @@ pub(crate) fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         return None;
     }
     if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
-        // AVIF/HEIF: dimensions live in the ispe box. (AVIF
-        // pixels decode in layout via av1oxide; HEIF is
-        // size-only.)
+        // AVIF/HEIF: 縦横は ispe の箱にある。画素は復号しない
+        // （AVIF も HEIF も縦横を読むだけで、描かない）。
         if let Some(pos) = bytes.windows(4).position(|w| w == b"ispe") {
             let at = pos + 4 + 4; // version/flags
             if at + 8 <= bytes.len() {
@@ -1723,72 +1722,6 @@ pub(crate) fn open_cb7(path: &Path) -> Result<Book> {
     comic_book(path, "application/x-cb7", entries, comic_info)
 }
 
-/// Open a CBR (comic RAR) with rar-codec (Apache-2.0, pure
-/// Rust). Same page assembly and caps as CBZ/CB7. Encrypted,
-/// split-volume, and unknown-size entries are rejected before
-/// extraction; declared unpacked sizes are checked against
-/// the running cap so extraction cannot allocate past it.
-pub(crate) fn open_cbr(path: &Path) -> Result<Book> {
-    const MAX_CBR_FILE_BYTES: u64 = 1024 * 1024 * 1024;
-    let meta = std::fs::metadata(path)?;
-    if meta.len() > MAX_CBR_FILE_BYTES {
-        return Err(Error::LimitExceeded("cbr file size"));
-    }
-    let bytes = std::fs::read(path)?;
-    if bytes.len() as u64 > MAX_CBR_FILE_BYTES {
-        return Err(Error::LimitExceeded("cbr file size"));
-    }
-    let archive =
-        rar_codec::Archive::open(&bytes).map_err(|_| Error::Unsupported("cbr archive"))?;
-    if archive.entries().len() > MAX_ZIP_ENTRIES {
-        return Err(Error::LimitExceeded("cbr entry count"));
-    }
-    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut comic_info: Option<String> = None;
-    let mut total = 0usize;
-    for entry in archive.entries() {
-        let name = entry.name.replace('\\', "/");
-        if !comic_entry_wanted(&name) {
-            continue;
-        }
-        let base = name.rsplit('/').next().unwrap_or(&name);
-        let is_info = base.eq_ignore_ascii_case("comicinfo.xml");
-        if !is_info && !is_cbz_image(&name) {
-            continue;
-        }
-        if entry.encrypted || entry.split_before || entry.split_after || entry.size_unknown {
-            return Err(Error::Unsupported("encrypted or split cbr archive"));
-        }
-        if !is_info && entries.len() >= MAX_SPINE_ITEMS {
-            return Err(Error::LimitExceeded("comic page count"));
-        }
-        let cap = if is_info {
-            4 * 1024 * 1024
-        } else {
-            MAX_TOTAL_IMAGE_BYTES
-        };
-        if entry.unpacked_size > cap as u64 {
-            return Err(Error::LimitExceeded("cbr entry bytes"));
-        }
-        total = total.saturating_add(entry.unpacked_size as usize);
-        if total > MAX_TOTAL_IMAGE_BYTES + 4 * 1024 * 1024 {
-            return Err(Error::LimitExceeded("total image bytes"));
-        }
-        let data = archive
-            .extract(entry)
-            .map_err(|_| Error::Unsupported("cbr archive"))?;
-        if data.len() > cap {
-            return Err(Error::LimitExceeded("cbr entry bytes"));
-        }
-        if is_info {
-            comic_info = Some(String::from_utf8_lossy(&data).into_owned());
-        } else {
-            entries.push((name, data));
-        }
-    }
-    comic_book(path, "application/x-cbr", entries, comic_info)
-}
-
 pub fn open(path: &Path) -> Result<Book> {
     open_with_options(path, &OpenOptions::default())
 }
@@ -1835,12 +1768,6 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
     {
         return open_cb7(path);
     }
-    if path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("cbr") || e.eq_ignore_ascii_case("rar"))
-    {
-        return open_cbr(path);
-    }
     // Single HTML / Markdown / FB2, dispatched by extension.
     match path
         .extension()
@@ -1855,7 +1782,15 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
         Some("mobi" | "azw" | "azw3" | "prc") => return crate::mobi::open_mobi(path),
         Some("pdb") => return crate::formats::open_pdb(path),
         Some("pdf") => return crate::pdf::open_pdf(path),
-        Some("djvu" | "djv") => return crate::djvu::open_djvu(path),
+        Some("djvu" | "djv") => {
+            // DjVu は、解析器の保守の状況から対応を外した。
+            // 壊れた zip として失敗させず、対応していない形式として返す。
+            return Err(Error::Unsupported("djvu format"));
+        }
+        Some("cbr" | "rar") => {
+            // CBR（RAR の漫画）は、解析器の保守の状況と上限の問題から対応を外した。
+            return Err(Error::Unsupported("cbr format"));
+        }
         Some("rtf") => return crate::documents::open_rtf(path),
         Some("docx") => return crate::documents::open_docx(path),
         Some("odt") => return crate::documents::open_odt(path),
@@ -6632,41 +6567,30 @@ mod open_error_tests {
     }
 
     #[test]
-    fn cbr_pages_and_comic_info() {
-        // Self-generated stored RAR5 archive (rar-codec writer):
-        // two PNG pages and a ComicInfo.xml.
-        let png = |w: u32, h: u32| {
-            let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
-            v.extend(13u32.to_be_bytes());
-            v.extend(b"IHDR");
-            v.extend(w.to_be_bytes());
-            v.extend(h.to_be_bytes());
-            v.extend([8, 2, 0, 0, 0, 0, 0, 0, 0]);
-            v
-        };
-        let mut builder = rar_codec::ArchiveBuilder::new();
-        builder.add_stored("002.png", &png(10, 20)).unwrap();
-        builder.add_stored("001.png", &png(10, 20)).unwrap();
-        builder
-            .add_stored(
-                "ComicInfo.xml",
-                b"<ComicInfo><Title>Test CBR</Title><Manga>YesAndRightToLeft</Manga></ComicInfo>",
-            )
-            .unwrap();
-        let path = temp_file("comic.cbr", &builder.finish());
-        let book = open(&path).unwrap();
-        assert_eq!(book.title, "Test CBR");
-        assert!(book.fixed_layout);
-        assert!(book.vertical);
-        let hrefs: Vec<&str> = book
-            .fixed_layout_pages
-            .iter()
-            .map(|p| p.href.as_str())
-            .collect();
-        assert_eq!(hrefs, ["001.png", "002.png"]);
-        assert_eq!(book.fixed_layout_pages[0].width, Some(10));
-        let bad = temp_file("bad.cbr", b"not a rar archive at all");
-        assert!(open(&bad).is_err());
+    fn dropped_formats_are_unsupported_not_panic() {
+        // 対応を外した形式は、拡張子の大小や中身（本物らしい先頭、壊れた中身、空）に
+        // かかわらず「対応していない形式」の誤りで返り、落ちない。
+        let rar5 = b"Rar!\x1a\x07\x01\x00garbage".to_vec();
+        let rar4 = b"Rar!\x1a\x07\x00garbage".to_vec();
+        let djvu = b"AT&TFORM\x00\x00\x00\x10DJVUgarbage".to_vec();
+        let cases: [(&str, &[u8], &str); 8] = [
+            ("dropped.cbr", &rar5, "cbr format"),
+            ("dropped.CBR", &rar4, "cbr format"),
+            ("dropped.rar", &rar5, "cbr format"),
+            ("empty.cbr", b"", "cbr format"),
+            ("dropped.djvu", &djvu, "djvu format"),
+            ("dropped.DjVu", &djvu, "djvu format"),
+            ("dropped.djv", &djvu, "djvu format"),
+            ("empty.djvu", b"", "djvu format"),
+        ];
+        for (name, bytes, what) in cases {
+            let path = temp_file(name, bytes);
+            match open(&path) {
+                Err(Error::Unsupported(got)) => assert_eq!(got, what, "{name}"),
+                other => panic!("{name}: expected Unsupported({what}), got {other:?}"),
+            }
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     #[test]

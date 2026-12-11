@@ -57,7 +57,7 @@ Title the PR `chore(release): X.Y.Z を公開する` and use for the description
 Proceed only when all of the following hold.
 
 - All CI checks on the PR pass, and if a failure passed on rerun, investigate the cause of the first failure. If you cannot find the cause, tell the maintainer and ask for a decision.
-- On your machine, `cargo +1.96 test --workspace --locked` passes, and `cargo deny check` and `cargo deny --all-features check` pass.
+- On your machine, `cargo +1.96 test --workspace --locked` passes, and `cargo deny check` passes.
 - If a calculation that gives saved records their meaning changed, Y has been incremented, and the release notes and the documentation describe how to migrate.
 - If the public API changed, Y has been incremented, and “Before updating” in the release notes describes how callers must adapt.
 - The minimum Rust version for which `cargo +1.96` passes is the same in `rust-version` in `Cargo.toml`, CI, the READMEs, CONTRIBUTING, and AGENTS.

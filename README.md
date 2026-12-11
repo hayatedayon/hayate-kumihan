@@ -30,10 +30,12 @@ WebView は使わず、ネットワークにも出ません。
 - MOBI・AZW・AZW3・PRC・PalmDOC の PDB と、DRM のない KFX。
 - HTML・Markdown・FB2・reStructuredText・Org・AsciiDoc・TeX。
 - PDF（文字の抽出と、画像とベクタの描画）、RTF・DOCX・ODT・XPS。
-- コミックの CBZ・CB7・CBR と、DjVu。
+- コミックの CBZ・CB7。
 - Calibre のライブラリ（`metadata.db`）。
 
 DRM のある本は、復号せずにエラーにします。
+CBR と DjVu は開けず、対応していない形式のエラーにします。
+EPUB などの中の AVIF の画像は、大きさだけを読み、描きません。
 
 ## 使い方
 
@@ -67,14 +69,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `hayate-kumihan-render-tiny-skia`（`crates/render-tiny-skia`）は、表示リストを tiny-skia で描く参照の描画器です。
 - `hayate-kumihan-cli`（`crates/cli`）は、組版の結果を PNG にする確認用の CLI で、ライブラリには含まれません。
 
-## feature と Rust の版
+## Rust の版
 
 必要な Rust は 1.96 以上です。
-
-- `djvu` は既定で有効です。DjVu を使わないなら、`default-features = false` で外せます。
-- `avif` は既定で無効です。AVIF の画像を復号するときに有効にし、Rust 1.100.1 以上が要ります。
-
-`avif` を有効にしなくても、AVIF の画像の大きさは分かります。
 
 ## 安全のための対策
 

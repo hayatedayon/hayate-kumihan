@@ -30,10 +30,12 @@ It does not use a WebView, and it does not reach out to the network.
 - MOBI, AZW, AZW3, PRC, PalmDOC PDB, and DRM-free KFX.
 - HTML, Markdown, FB2, reStructuredText, Org, AsciiDoc and TeX.
 - PDF (text extraction, and drawing of images and vector graphics), RTF, DOCX, ODT and XPS.
-- CBZ, CB7 and CBR comics, and DjVu.
+- CBZ and CB7 comics.
 - Calibre libraries (`metadata.db`).
 
 A book with DRM is rejected with an error, without being decrypted.
+CBR and DjVu cannot be opened, and a file of either kind is rejected with an unsupported-format error.
+An AVIF image inside an EPUB or another book is read only for its dimensions and is not drawn.
 
 ## Usage
 
@@ -67,14 +69,9 @@ You can run the checking CLI with `cargo run -p hayate-kumihan-cli -- book.epub 
 - `hayate-kumihan-render-tiny-skia` (`crates/render-tiny-skia`) is a reference renderer that draws display lists with tiny-skia.
 - `hayate-kumihan-cli` (`crates/cli`) is a CLI for checking that turns the typeset result into a PNG, and it is not part of the library.
 
-## Features and the Rust version
+## Rust version
 
 You need Rust 1.96 or later.
-
-- `djvu` is enabled by default. If you do not use DjVu, you can turn it off with `default-features = false`.
-- `avif` is disabled by default. Enable it to decode AVIF images; it needs Rust 1.100.1 or later.
-
-Even without `avif`, you can still get the dimensions of an AVIF image.
 
 ## Safety measures
 
