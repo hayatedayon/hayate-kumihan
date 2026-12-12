@@ -17,6 +17,16 @@ const MAX_DB_BYTES: usize = 512 * 1024 * 1024;
 const MAX_ROWS: usize = 1_000_000;
 const MAX_FIELD_BYTES: usize = 4 * 1024 * 1024;
 
+/// ライブラリのフォルダーの中だけを指す相対パスか。空・絶対パス・`..`・NUL・`:`・`\` を含むものは
+/// 受け付けない（`metadata.db` は他人が作ったものかもしれず、呼ぶ側はこのパスをライブラリの
+/// フォルダーに足して開くため）。Calibre が作るパスは `/` 区切りで、`:` や `\` は含まない。
+fn is_library_relative(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains(['\0', ':', '\\'])
+        && path.split('/').all(|part| part != "..")
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CalibreFormat {
     /// Upper-case format name as stored (`EPUB`, `PDF`, ...).
@@ -561,6 +571,10 @@ pub fn parse_calibre_library(db: &[u8], wal: Option<&[u8]>) -> Result<Vec<Calibr
         for row in &books_table.rows {
             let id = books_table.id_of(row);
             let relative_dir = books_table.text(row, "path").unwrap_or_default();
+            // フォルダーの外を指す行は、本として返さない。
+            if !is_library_relative(&relative_dir) {
+                continue;
+            }
             let book_formats = formats
                 .get(&id)
                 .map(|list| {
@@ -572,6 +586,7 @@ pub fn parse_calibre_library(db: &[u8], wal: Option<&[u8]>) -> Result<Vec<Calibr
                                 format.to_ascii_lowercase()
                             ),
                         })
+                        .filter(|f| is_library_relative(&f.relative_path))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -621,8 +636,19 @@ pub fn parse_calibre_library(db: &[u8], wal: Option<&[u8]>) -> Result<Vec<Calibr
 pub fn open_calibre_library(dir: &Path) -> Result<Vec<CalibreBook>, String> {
     crate::epub::guard_string(|| {
         let db_path: PathBuf = dir.join("metadata.db");
+        // 読む前に大きさを確かめる（巨大なファイルを丸ごとメモリに読まない）。
+        let too_big =
+            |path: &Path| std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_DB_BYTES as u64);
+        if too_big(&db_path) {
+            return Err("calibre metadata.db: too large".to_string());
+        }
         let db = std::fs::read(&db_path).map_err(|e| format!("calibre metadata.db: {e}"))?;
-        let wal = std::fs::read(dir.join("metadata.db-wal")).ok();
+        let wal_path = dir.join("metadata.db-wal");
+        let wal = if too_big(&wal_path) {
+            None
+        } else {
+            std::fs::read(wal_path).ok()
+        };
         parse_calibre_library(&db, wal.as_deref())
     })
 }
@@ -635,13 +661,17 @@ mod tests {
     /// schema + books/authors/link/data tables. This keeps the
     /// fixture self-generated without a SQLite tool.
     fn build_db() -> Vec<u8> {
+        build_db_with("Author/Self Book (1)", "Self Book - Author")
+    }
+
+    fn build_db_with(path: &str, format_name: &str) -> Vec<u8> {
         // We instead generate with a tiny writer below.
         let mut db = DbBuilder::new(4096);
         db.add_table(
             "books",
             "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, path TEXT, series_index REAL, has_cover INTEGER)",
             vec![
-                vec![Value::Null, text("自前の本"), text("Author/Self Book (1)"), Value::Real(1.0), Value::Int(1)],
+                vec![Value::Null, text("自前の本"), text(path), Value::Real(1.0), Value::Int(1)],
             ],
         );
         db.add_table(
@@ -658,18 +688,8 @@ mod tests {
             "data",
             "CREATE TABLE data (id INTEGER PRIMARY KEY, book INTEGER, format TEXT, name TEXT)",
             vec![
-                vec![
-                    Value::Null,
-                    Value::Int(1),
-                    text("EPUB"),
-                    text("Self Book - Author"),
-                ],
-                vec![
-                    Value::Null,
-                    Value::Int(1),
-                    text("PDF"),
-                    text("Self Book - Author"),
-                ],
+                vec![Value::Null, Value::Int(1), text("EPUB"), text(format_name)],
+                vec![Value::Null, Value::Int(1), text("PDF"), text(format_name)],
             ],
         );
         db.finish()
@@ -828,5 +848,52 @@ mod tests {
             Some("Author/Self Book (1)/cover.jpg")
         );
         assert!(parse_calibre_library(b"garbage", None).is_err());
+    }
+
+    #[test]
+    fn paths_that_leave_the_library_folder_are_not_returned() {
+        for path in [
+            "../../etc",
+            "Author/../../x",
+            "/etc",
+            "",
+            "C:Users/x",
+            "a\\b",
+            "a/b:stream",
+            "a\0b",
+        ] {
+            let books =
+                parse_calibre_library(&build_db_with(path, "Self Book - Author"), None).unwrap();
+            assert!(books.is_empty(), "{path:?} was returned: {books:?}");
+        }
+        // 本のフォルダーは安全でも、形式のファイル名がフォルダーの外を指すなら、その形式だけを外す。
+        let books = parse_calibre_library(
+            &build_db_with("Author/Self Book (1)", "../../../outside"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(books.len(), 1);
+        assert!(books[0].formats.is_empty());
+        // ふつうのパスは今までどおり返る。
+        assert_eq!(
+            parse_calibre_library(&build_db(), None).unwrap()[0]
+                .formats
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_library_folder_with_a_huge_metadata_db_is_refused_before_it_is_read() {
+        let dir = std::env::temp_dir().join(format!("hayate-calibre-big-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("metadata.db");
+        let file = std::fs::File::create(&db).unwrap();
+        // 疎なファイルで、読むと 512 MiB を超えるが、ディスクはほとんど使わない。
+        file.set_len(MAX_DB_BYTES as u64 + 1).unwrap();
+        drop(file);
+        let err = open_calibre_library(&dir).unwrap_err();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(err.contains("too large"), "{err}");
     }
 }

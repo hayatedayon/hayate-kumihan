@@ -31,7 +31,7 @@ EPUB は信頼できない入力として扱う。悪意ある本を開いても
 | CBZ（コミックzip） | EPUBと同じエントリ数・ページ数・画像総量の上限。画像以外は読まない。項目に申告された大きさの合計とページ数は、読み始める前に上限と照らして断り、読んだ実際の量でも合計を数えて、超えた時点でやめる | `epub.rs` `open_cbz` |
 | PalmDOC PDB | ファイル128MiB、レコード10万、本文64MiB。未知のPalm DB種別はエラー | `formats.rs` `parse_pdb_book` |
 | MOBI/AZW3 | ファイル512MiB、レコード10万、本文256MiB、章5000、画像64MiB/枚・合計768MiB、埋め込みフォント64MiB/件・合計256MiB、CSS16MiB、INDX項目10万。FONTのXOR鍵はレコード内蔵の難読化であり、DRM復号はしない。DRM付きは復号せずエラー。壊れたレコード・索引は panic せずエラー | `mobi.rs` |
-| DjVu | ファイル512MiB、5000ページ、1ページ8192px四方・総画素1G、総画像768MiB、総テキスト64M字。djvu-rsのResourceLimitsにも同じ上限を渡す。間接DJVMの部品ファイルは、索引と同じフォルダの単純なファイル名だけを読み、1万件まで。バイト列だけの`parse_djvu_book`は隣のファイルを読まない。`djvu` feature は既定で有効で、外すと開けずにエラーになる | `djvu.rs` |
+| DjVu | ファイル512MiB、5000ページ、1ページ8192px四方・総画素1G、総画像768MiB、総テキスト64M字。djvu-rsのResourceLimitsにも同じ上限を渡す。間接DJVMの部品ファイルは、索引と同じフォルダの単純なファイル名だけを読み、1万件まで。部品の名前に `:` があるものも断る（Windows ではドライブ相対や代替ストリームになり、索引のフォルダーの外を指せるため）。バイト列だけの`parse_djvu_book`は隣のファイルを読まない。`djvu` feature は既定で有効で、外すと開けずにエラーになる | `djvu.rs` |
 | PDF | ファイル512MiB、5000ページ、コンテンツ32MiB/ページ（Form・パターン再帰を含め合計64MiB）、総テキスト64M字、画像総量768MiB・8192px四方。ベクタは演算子10万・点20万・パス2万・SVG8MiB・クリップ64・SVG定義4096・Form深さ8／1024回・パターン256回で打ち切り。パスワード付きは復号せずエラー | `pdf.rs` |
 | CB7 | エントリ1万、ページ5000、総画像768MiB。申告サイズを信用せず制限付きリーダで読む。暗号化はエラー。展開器が使うメモリ（LZMA2 の辞書・PPMd のモデル・ヘッダーの buffer）は 256 MiB までで、超える申告は展開の前に断る（7-Zip の既定から最大圧縮までの辞書は 16〜64 MiB） | `epub.rs` `open_cb7` |
 | CBR | ファイル1GiB、エントリ1万、ページ5000、総画像768MiB。展開前に申告サイズを累計上限と照合し、暗号化・分割・サイズ不明エントリはエラー | `epub.rs` `open_cbr` |
@@ -43,7 +43,7 @@ EPUB は信頼できない入力として扱う。悪意ある本を開いても
 | rst・Org・AsciiDoc・TeX の行内記法の爆発（入れ子の命令で出力が二次以上に増える） | rst・Org・AsciiDoc・TeX の行内の記法は、入れ子を 16 段までしか読まず、読む位置の数を「入力の長さの 1.5 倍 + 32 Ki（最大 4 Mi）」、出す文字列の量を「入力の長さの 2 倍 + 32 Ki」までにして、超えた分は記法を読まずに文字として出す（TeX の命令の引数は、対応する `}` までを 1 つとして読む） | `formats.rs` `markup_inline` |
 | 組版結果の巨大化 | 1 回の組版が出す表示リストの要素を 200 万で打ち切る（超えた分の章は落とし、そこまでのページを返す）。同じ上限を、組版の呼び出し全体と、1 つのブロックが作る項目の数の両方で調べ、ブロックの上限を超える本文は、その手前で切る。ページ数は 10 万。描画のページ Pixmap は 64 Mpx、効果用レイヤは 16 Mpx まで（超えたらページは 1x1 の白、効果は付けずに描く） | `layout.rs` `max_display_items` / `render-tiny-skia` |
 | 解析器・組版・描画での panic | 本を開く公開関数（`open_*`・`parse_*_book`・`list_renditions`・`open_book_info`・`load_book_resource`）は panic を `Error::Panicked`（メッセージ付き）にする。`Engine` の組版の入口は panic を受けて空のページ（固定レイアウトは空の 1 ページ）を返し、メッセージは `take_layout_errors` で取る。本の中身を読む公開関数（`chapter_plain_text`・`parse_chapter`・検索・注・しおりの位置・読み上げ・アクセシビリティ・書き出し・サムネイルなど）も panic を呼ぶ側へ出さず、戻り値が `Result` のものは `Err`、それ以外は空の結果にする。1 つの章の組版が panic したときは、その章だけを「この章は表示できません。」の 1 ページ（代わりの組版も落ちたときは空白の 1 ページ）に置き換えて残りの章を組み、メッセージは `take_layout_errors` に `layout_chapter <章の番号>: …` の形で入る。`Renderer::render` は 1x1 の白を返す。外部の解析器（lopdf・djvu-rs・rar-codec・sevenz-rust2・av1oxide）にも効く | `epub.rs` `guard`・`guarded` / `lib.rs` `catch_panic`・`unavailable_chapter_pages` |
-| Calibre の `metadata.db` | DB 512MiB、行100万、項目4MiB。読み取り専用の自前スキャナで、SQLite 本体もビューの関数も使わない。WAL は確定済みのフレームだけ当てる | `calibre.rs` |
+| Calibre の `metadata.db` | DB 512MiB、行100万、項目4MiB。読み取り専用の自前スキャナで、SQLite 本体もビューの関数も使わない。WAL は確定済みのフレームだけ当てる。返すパスはライブラリのフォルダーの中だけを指すものに限り、本のフォルダーが空・絶対パス・`..`・`:`・`\`・NUL を含むときはその本を返さず、形式のファイル名がそうなるときはその形式だけを外す。`metadata.db` と WAL は、読む前に大きさを確かめる | `calibre.rs` |
 | OPDS の目録・書き出し | OPDS 1.x と 2.0 は、バイト列で受け取るだけで取得しない。目録16MiB、項目1万、1欄8192文字まで。EPUB・CBZ・DOCX・MOBI・PDF などへの書き出しはメモリ上に作るだけ | `export.rs` |
 | 壊れた書籍ファイル全般 | 自前生成シード（MOBI/AZW3/CB7/HTML/Markdown/FB2/青空文庫/PDF/KFX/CBZ/CBR/DjVu/PDB/LIT/RTF/DOCX/ODT/XPS/MHTML/WARC/CHM）を切り捨て・変異させて開き、開けたものは組版まで行う回帰テストを常設。panic・無制限の章／ページ生成を検出する | `lib.rs` `mutated_book_formats_never_panic` |
 
