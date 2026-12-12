@@ -42,6 +42,7 @@ use crate::epub::{
     PageProgressionDirection, PublicationRendition, Rendition, Result, TocEntry,
 };
 use crate::formats::escape_html;
+use crate::location::CharOffset;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -1458,7 +1459,7 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
                                     fragment: None,
                                     level: 0,
                                     chapter_index: Some(chapter_index),
-                                    char_offset: Some(0),
+                                    char_offset: Some(CharOffset(0)),
                                     epub_type: None,
                                 });
                             }

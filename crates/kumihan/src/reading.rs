@@ -7,7 +7,7 @@
 
 use crate::display::Page;
 use crate::epub::{chapter_plain_text, Book, NonLinear};
-use crate::{Color, LayoutSettings, WritingMode};
+use crate::{CharOffset, Color, LayoutSettings, WritingMode};
 
 // ---------------------------------------------------------------- spread
 
@@ -150,7 +150,7 @@ pub fn spread_for_page(spreads: &[Spread], page_index: usize) -> Option<usize> {
 #[non_exhaustive]
 pub struct ReadingProgress {
     pub chapter_index: usize,
-    pub char_offset: usize,
+    pub char_offset: CharOffset,
     /// 0.0..=1.0 within the chapter.
     pub chapter_fraction: f32,
     /// 0.0..=1.0 across the whole book (the chapters in the
@@ -177,7 +177,7 @@ pub struct ReadingProgress {
 pub fn reading_progress(
     book: &Book,
     chapter_index: usize,
-    char_offset: usize,
+    char_offset: CharOffset,
     pages: Option<&[Page]>,
 ) -> ReadingProgress {
     reading_progress_with(
@@ -199,7 +199,7 @@ pub fn reading_progress(
 pub fn reading_progress_with(
     book: &Book,
     chapter_index: usize,
-    char_offset: usize,
+    char_offset: CharOffset,
     pages: Option<&[Page]>,
     non_linear: NonLinear,
 ) -> ReadingProgress {
@@ -208,7 +208,7 @@ pub fn reading_progress_with(
         .get(chapter_index)
         .map(|c| chapter_plain_text(c).chars().count())
         .unwrap_or(0);
-    let char_offset = char_offset.min(chapter_len);
+    let char_offset = char_offset.min(CharOffset(chapter_len));
     let mut chars_before = 0usize;
     let mut total_chars = 0usize;
     for (i, chapter) in book.chapters.iter().enumerate() {
@@ -227,7 +227,7 @@ pub fn reading_progress_with(
         .map(|c| non_linear.includes(c))
         .unwrap_or(false);
     if current_linear {
-        chars_before += char_offset;
+        chars_before += char_offset.get();
     }
     let (page_index, total_pages, remaining_pages) = match pages {
         Some(pages) if !pages.is_empty() => {
@@ -248,7 +248,7 @@ pub fn reading_progress_with(
         chapter_index,
         char_offset,
         chapter_fraction: if chapter_len > 0 {
-            char_offset as f32 / chapter_len as f32
+            char_offset.get() as f32 / chapter_len as f32
         } else {
             0.0
         },
@@ -297,13 +297,13 @@ pub struct PageLabel {
 pub fn page_labels(book: &Book, pages: &[Page]) -> Vec<PageLabel> {
     crate::epub::guarded_default(|| {
         // (chapter, offset, label) in document order.
-        let mut breaks: Vec<(usize, usize, String)> = book
+        let mut breaks: Vec<(usize, CharOffset, String)> = book
             .page_list
             .iter()
             .filter_map(|entry| {
                 Some((
                     entry.chapter_index?,
-                    entry.char_offset.unwrap_or(0),
+                    entry.char_offset.unwrap_or(CharOffset(0)),
                     entry.label.clone(),
                 ))
             })
@@ -572,43 +572,6 @@ impl Typography {
     }
 }
 
-// ---------------------------------------------------------------- anchor
-
-/// A reading position that survives re-layout: chapter + char
-/// offset, independent of font size, margin and page size.
-/// Capture it before changing settings, then find the page
-/// containing it in the new layout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct ReadingAnchor {
-    pub chapter_index: usize,
-    pub char_offset: usize,
-}
-
-impl ReadingAnchor {
-    pub fn new(chapter_index: usize, char_offset: usize) -> Self {
-        Self {
-            chapter_index,
-            char_offset,
-        }
-    }
-
-    /// Anchor at the first character of a laid-out page.
-    pub fn at_page(pages: &[Page], page_index: usize) -> Option<Self> {
-        pages.get(page_index).map(|page| Self {
-            chapter_index: page.chapter_index,
-            char_offset: page.char_start,
-        })
-    }
-
-    /// Page containing this anchor in a (re-)layout, clamped to
-    /// the chapter's first/last page when the offset falls
-    /// outside (e.g. the book changed under a saved position).
-    pub fn page_in(&self, pages: &[Page]) -> Option<usize> {
-        crate::page_for_offset(pages, self.chapter_index, self.char_offset)
-    }
-}
-
 // ---------------------------------------------------------------- speech
 
 /// One sentence of chapter text for text-to-speech, with char
@@ -618,8 +581,8 @@ impl ReadingAnchor {
 #[non_exhaustive]
 pub struct SpeechSegment {
     pub chapter_index: usize,
-    pub char_start: usize,
-    pub char_end: usize,
+    pub char_start: CharOffset,
+    pub char_end: CharOffset,
     pub text: String,
 }
 
@@ -660,8 +623,8 @@ pub fn speech_segments_text(plain: &str, chapter_index: usize) -> Vec<SpeechSegm
             if from < to {
                 segments.push(SpeechSegment {
                     chapter_index,
-                    char_start: from,
-                    char_end: to,
+                    char_start: CharOffset(from),
+                    char_end: CharOffset(to),
                     text: chars[from..to].iter().collect(),
                 });
             }
@@ -726,15 +689,15 @@ pub fn speech_segments_text(plain: &str, chapter_index: usize) -> Vec<SpeechSegm
 #[non_exhaustive]
 pub struct DictionaryContext {
     pub chapter_index: usize,
-    pub selection_start: usize,
-    pub selection_end: usize,
+    pub selection_start: CharOffset,
+    pub selection_end: CharOffset,
     pub selected: String,
     pub before: String,
     pub after: String,
     /// `before + selected + after`.
     pub context: String,
-    pub context_start: usize,
-    pub context_end: usize,
+    pub context_start: CharOffset,
+    pub context_end: CharOffset,
 }
 
 /// Context around a selection (`char_start..char_end` in one
@@ -744,16 +707,16 @@ pub struct DictionaryContext {
 pub fn dictionary_context(
     book: &Book,
     chapter_index: usize,
-    char_start: usize,
-    char_end: usize,
+    char_start: CharOffset,
+    char_end: CharOffset,
     context_chars: usize,
 ) -> Option<DictionaryContext> {
     crate::epub::guarded_default(|| {
         let chapter = book.chapters.get(chapter_index)?;
         let plain: Vec<char> = chapter_plain_text(chapter).chars().collect();
         let (lo, hi) = (
-            char_start.min(char_end).min(plain.len()),
-            char_start.max(char_end).min(plain.len()),
+            char_start.min(char_end).get().min(plain.len()),
+            char_start.max(char_end).get().min(plain.len()),
         );
         let context_start = lo.saturating_sub(context_chars);
         let context_end = (hi + context_chars).min(plain.len());
@@ -762,14 +725,14 @@ pub fn dictionary_context(
         let after: String = plain[hi..context_end].iter().collect();
         Some(DictionaryContext {
             chapter_index,
-            selection_start: lo,
-            selection_end: hi,
+            selection_start: CharOffset(lo),
+            selection_end: CharOffset(hi),
             context: format!("{before}{selected}{after}"),
             selected,
             before,
             after,
-            context_start,
-            context_end,
+            context_start: CharOffset(context_start),
+            context_end: CharOffset(context_end),
         })
     })
 }
@@ -1178,13 +1141,13 @@ pub fn tidy_excerpt(text: &str, max_chars: usize) -> String {
 /// The words a page starts with, from a character offset in
 /// its chapter, for telling bookmarks apart in a list.
 /// Ruby readings are excluded, as in every offset here.
-pub fn page_excerpt(book: &Book, chapter_index: usize, char_offset: usize) -> String {
+pub fn page_excerpt(book: &Book, chapter_index: usize, char_offset: CharOffset) -> String {
     crate::epub::guarded_default(|| {
         let Some(chapter) = book.chapters.get(chapter_index) else {
             return String::new();
         };
         let plain = chapter_plain_text(chapter);
-        let rest: String = plain.chars().skip(char_offset).collect();
+        let rest: String = plain.chars().skip(char_offset.get()).collect();
         tidy_excerpt(&rest, MAX_EXCERPT_CHARS)
     })
 }
@@ -1234,7 +1197,11 @@ pub fn is_weak_heading_label(label: &str) -> bool {
 /// contents label, with its parent prepended when the label
 /// only numbers the section (「上 › 五」), capped like the
 /// host's bookmark labels.
-pub fn bookmark_heading(book: &Book, chapter_index: usize, char_offset: usize) -> Option<String> {
+pub fn bookmark_heading(
+    book: &Book,
+    chapter_index: usize,
+    char_offset: CharOffset,
+) -> Option<String> {
     crate::epub::guarded_default(|| {
         let path = crate::catalog::toc_path_at(book, chapter_index, char_offset);
         let label = path.last()?.label.trim().to_string();
@@ -1384,7 +1351,7 @@ pub fn joins_spread(mode: WritingMode, gutter: f32) -> bool {
 /// catches up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct BookPosition {
+pub struct PageProgress {
     /// Page in the whole book, 0-based, clamped into range.
     pub current_page: usize,
     pub total_pages: usize,
@@ -1416,7 +1383,7 @@ pub fn compute_book_position(
     total_chapters: usize,
     chapter_index: usize,
     page_in_chapter: usize,
-) -> BookPosition {
+) -> PageProgress {
     let estimate = estimate_pages_per_chapter(counts);
     let mut total_pages = 0usize;
     let mut current_page = page_in_chapter;
@@ -1432,7 +1399,7 @@ pub fn compute_book_position(
         }
         total_pages += count;
     }
-    BookPosition {
+    PageProgress {
         current_page: current_page.min(total_pages.saturating_sub(1)),
         total_pages,
         is_page_count_complete: total_chapters > 0 && measured_chapters == total_chapters,
@@ -1468,6 +1435,7 @@ pub fn locate_book_page(
 mod tests {
     use super::*;
     use crate::epub::{Chapter, TocEntry};
+    use crate::BookPosition;
 
     fn book_with_chapters(texts: &[&str]) -> Book {
         Book {
@@ -1494,8 +1462,8 @@ mod tests {
             items: Vec::new(),
             links: Vec::new(),
             chapter_index,
-            char_start,
-            char_end,
+            char_start: CharOffset(char_start),
+            char_end: CharOffset(char_end),
             vertical: true,
             background: None,
         }
@@ -1561,7 +1529,7 @@ mod tests {
     fn progress_fractions_and_remaining() {
         let book = book_with_chapters(&["あいうえお", "かきくけこさしすせそ"]);
         let pages = vec![page(0, 0, 5), page(1, 0, 5), page(1, 5, 10)];
-        let progress = reading_progress(&book, 1, 5, Some(&pages));
+        let progress = reading_progress(&book, 1, CharOffset(5), Some(&pages));
         assert_eq!(progress.total_chars, 15);
         assert_eq!(progress.chars_before, 10);
         assert_eq!(progress.remaining_chars, 5);
@@ -1584,7 +1552,7 @@ mod tests {
             label: "12".to_string(),
             href: "chap0.xhtml".to_string(),
             chapter_index: Some(0),
-            char_offset: Some(3),
+            char_offset: Some(CharOffset(3)),
             ..Default::default()
         }];
         let labels = page_labels(&book, &pages);
@@ -1629,21 +1597,21 @@ mod tests {
             ]
         );
         // Offsets map back to the plain text.
-        assert_eq!(segments[1].char_start, 6);
+        assert_eq!(segments[1].char_start, CharOffset(6));
     }
 
     #[test]
     fn dictionary_context_clamps() {
         let book = book_with_chapters(&["朝の光が窓辺に差し込む"]);
-        let ctx = dictionary_context(&book, 0, 4, 6, 3).expect("context");
+        let ctx = dictionary_context(&book, 0, CharOffset(4), CharOffset(6), 3).expect("context");
         assert_eq!(ctx.selected, "窓辺");
         assert_eq!(ctx.before, "の光が");
         assert_eq!(ctx.after, "に差し");
         assert_eq!(ctx.context, "の光が窓辺に差し");
-        let caret = dictionary_context(&book, 0, 0, 0, 2).expect("caret");
+        let caret = dictionary_context(&book, 0, CharOffset(0), CharOffset(0), 2).expect("caret");
         assert_eq!(caret.selected, "");
         assert_eq!(caret.after, "朝の");
-        assert!(dictionary_context(&book, 9, 0, 1, 2).is_none());
+        assert!(dictionary_context(&book, 9, CharOffset(0), CharOffset(1), 2).is_none());
     }
 
     #[test]
@@ -1674,14 +1642,14 @@ mod tests {
     #[test]
     fn reading_anchor_survives_relayout() {
         let pages = vec![page(0, 0, 100), page(0, 100, 200), page(1, 0, 50)];
-        let anchor = ReadingAnchor::at_page(&pages, 1).expect("anchor");
-        assert_eq!(anchor, ReadingAnchor::new(0, 100));
+        let anchor = BookPosition::at_page(&pages, 1).expect("anchor");
+        assert_eq!(anchor, BookPosition::new(0, CharOffset(100)));
         // A denser layout packs the same text into fewer pages.
         let relaid = vec![page(0, 0, 200), page(1, 0, 50)];
         assert_eq!(anchor.page_in(&relaid), Some(0));
         assert_eq!(anchor.page_in(&pages), Some(1));
-        assert!(ReadingAnchor::at_page(&pages, 9).is_none());
-        assert_eq!(ReadingAnchor::new(7, 0).page_in(&pages), None);
+        assert!(BookPosition::at_page(&pages, 9).is_none());
+        assert_eq!(BookPosition::new(7, CharOffset(0)).page_in(&pages), None);
     }
 
     #[test]
@@ -1806,10 +1774,10 @@ mod tests {
         let mut book =
             book_with_chapters(&["　朝の光が窓辺に差し込むころ、彼女はまだ眠っていた。"]);
         assert_eq!(
-            page_excerpt(&book, 0, 1),
+            page_excerpt(&book, 0, CharOffset(1)),
             "朝の光が窓辺に差し込むころ、彼女はまだ眠っていた。"
         );
-        assert_eq!(page_excerpt(&book, 9, 0), "");
+        assert_eq!(page_excerpt(&book, 9, CharOffset(0)), "");
         assert_eq!(tidy_excerpt("あ  い\nう", 60), "あ い う");
         assert!(tidy_excerpt(&"あ".repeat(70), 60).ends_with('…'));
         assert!(is_weak_heading_label("五"));
@@ -1820,19 +1788,22 @@ mod tests {
             TocEntry {
                 label: "上".into(),
                 chapter_index: Some(0),
-                char_offset: Some(0),
+                char_offset: Some(CharOffset(0)),
                 level: 0,
                 ..Default::default()
             },
             TocEntry {
                 label: "五".into(),
                 chapter_index: Some(0),
-                char_offset: Some(0),
+                char_offset: Some(CharOffset(0)),
                 level: 1,
                 ..Default::default()
             },
         ];
-        assert_eq!(bookmark_heading(&book, 0, 0).as_deref(), Some("上 › 五"));
+        assert_eq!(
+            bookmark_heading(&book, 0, CharOffset(0)).as_deref(),
+            Some("上 › 五")
+        );
     }
 
     #[test]

@@ -5,6 +5,7 @@
 
 use crate::annotations::AnnotationSet;
 use crate::epub::{parse_chapter, Book, Inline};
+use crate::location::CharOffset;
 use crate::search::SearchHit;
 use crate::{Color, Highlight};
 use std::collections::HashMap;
@@ -37,8 +38,8 @@ pub struct A11yNode {
     /// parentheses, images speak their alt text.
     pub text: String,
     pub chapter_index: usize,
-    pub char_start: usize,
-    pub char_end: usize,
+    pub char_start: CharOffset,
+    pub char_end: CharOffset,
     /// `epub:type` values on the block, when declared.
     pub epub_types: Vec<String>,
 }
@@ -123,8 +124,8 @@ pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Vec<A11yNode> {
                     level,
                     text: trimmed,
                     chapter_index,
-                    char_start: char_start.unwrap_or(0),
-                    char_end,
+                    char_start: CharOffset(char_start.unwrap_or(0)),
+                    char_end: CharOffset(char_end),
                     epub_types: epub_types.clone(),
                 });
             }
@@ -138,8 +139,8 @@ pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Vec<A11yNode> {
                         alt
                     },
                     chapter_index,
-                    char_start: at,
-                    char_end: at,
+                    char_start: CharOffset(at),
+                    char_end: CharOffset(at),
                     epub_types: epub_types.clone(),
                 });
             }
@@ -154,8 +155,8 @@ pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Vec<A11yNode> {
 #[non_exhaustive]
 pub struct DictionaryLookup {
     pub chapter_index: usize,
-    pub char_start: usize,
-    pub char_end: usize,
+    pub char_start: CharOffset,
+    pub char_end: CharOffset,
     /// The word at the caret, expanded to script boundaries.
     pub word: String,
     /// Lemma candidates, most likely first (the word itself is
@@ -193,7 +194,7 @@ fn script_of(c: char) -> Script {
 pub fn dictionary_lookup(
     book: &Book,
     chapter_index: usize,
-    char_offset: usize,
+    char_offset: CharOffset,
     context_chars: usize,
 ) -> Option<DictionaryLookup> {
     crate::epub::guarded_default(|| {
@@ -202,7 +203,7 @@ pub fn dictionary_lookup(
         if plain.is_empty() {
             return None;
         }
-        let mut at = char_offset.min(plain.len() - 1);
+        let mut at = char_offset.get().min(plain.len() - 1);
         if script_of(plain[at]) == Script::Other && at > 0 {
             at -= 1;
         }
@@ -271,8 +272,8 @@ pub fn dictionary_lookup(
             .collect();
         Some(DictionaryLookup {
             chapter_index,
-            char_start: start,
-            char_end: end,
+            char_start: CharOffset(start),
+            char_end: CharOffset(end),
             lemma_candidates: lemma_candidates(&word),
             word,
             before,
@@ -390,8 +391,8 @@ pub fn hit_context(
 ) -> Option<(String, String, String)> {
     let chapter = book.chapters.get(hit.chapter_index)?;
     let plain: Vec<char> = crate::epub::chapter_plain_text(chapter).chars().collect();
-    let start = hit.char_offset.min(plain.len());
-    let end = (hit.char_offset + hit.char_len).min(plain.len());
+    let start = hit.char_offset.get().min(plain.len());
+    let end = (hit.char_offset.get() + hit.char_len).min(plain.len());
     let before: String = plain[start.saturating_sub(context_chars)..start]
         .iter()
         .collect();
@@ -456,7 +457,7 @@ pub struct ReadingPositionSync {
     pub book_id: Option<String>,
     pub cfi: String,
     pub chapter_index: usize,
-    pub char_offset: usize,
+    pub char_offset: CharOffset,
     /// 0.0-1.0 through the book.
     pub progress: f64,
     /// RFC 3339 timestamp, host-assigned.
@@ -471,7 +472,7 @@ impl ReadingPositionSync {
         book_id: Option<String>,
         cfi: impl Into<String>,
         chapter_index: usize,
-        char_offset: usize,
+        char_offset: CharOffset,
         progress: f64,
         updated_at: impl Into<String>,
         device_id: impl Into<String>,
@@ -625,11 +626,11 @@ mod tests {
         let book = book("<html><body><p>彼は本を読んだ。Running quickly.</p></body></html>");
         let plain = crate::epub::chapter_plain_text(&book.chapters[0]);
         let at = plain.chars().position(|c| c == '読').unwrap();
-        let lookup = dictionary_lookup(&book, 0, at, 4).unwrap();
+        let lookup = dictionary_lookup(&book, 0, CharOffset(at), 4).unwrap();
         assert_eq!(lookup.word, "読んだ");
         assert!(lookup.lemma_candidates.contains(&"読む".to_string()));
         let at = plain.chars().position(|c| c == 'R').unwrap();
-        let lookup = dictionary_lookup(&book, 0, at, 4).unwrap();
+        let lookup = dictionary_lookup(&book, 0, CharOffset(at), 4).unwrap();
         assert_eq!(lookup.word, "Running");
         assert!(lookup.lemma_candidates.contains(&"run".to_string()));
     }
@@ -641,13 +642,13 @@ mod tests {
         assert!(prerender_plan(0, 0, 2, 2, false).is_empty());
         let hits = vec![SearchHit {
             chapter_index: 0,
-            char_offset: 3,
+            char_offset: CharOffset(3),
             char_len: 2,
             snippet: String::new(),
         }];
         let highlights = search_highlights(&hits, Color::rgba(255, 255, 0, 128));
-        assert_eq!(highlights[0].char_start, 3);
-        assert_eq!(highlights[0].char_end, 5);
+        assert_eq!(highlights[0].char_start, CharOffset(3));
+        assert_eq!(highlights[0].char_end, CharOffset(5));
     }
 
     #[test]
@@ -656,7 +657,7 @@ mod tests {
             book_id: None,
             cfi: "epubcfi(/6/2)".to_string(),
             chapter_index: 0,
-            char_offset: 0,
+            char_offset: CharOffset(0),
             progress: 0.9,
             updated_at: "2026-12-08T10:00:00+09:00".to_string(),
             device_id: "a".to_string(),

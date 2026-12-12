@@ -8,8 +8,8 @@
 use hayate_kumihan::catalog::FixedSpreadOptions;
 use hayate_kumihan::reading::{DisplayPreset, DisplayValues, Theme, Typography};
 use hayate_kumihan::{
-    Book, Chapter, Color, DisplayItem, Engine, EngineBuilder, Error, ErrorKind, Fonts, Highlight,
-    ImageHandle, LayoutSettings, LayoutWarning, OpenOptions, Page, SearchOptions,
+    Book, Chapter, CharOffset, Color, DisplayItem, Engine, EngineBuilder, Error, ErrorKind, Fonts,
+    Highlight, ImageHandle, LayoutSettings, LayoutWarning, OpenOptions, Page, SearchOptions,
 };
 
 #[test]
@@ -27,8 +27,13 @@ fn input_types_are_built_from_default_and_assignment() {
     spread.shifted = true;
     let _ = (open, search, spread);
 
-    let highlight = Highlight::new(1, 2, 3, Color::rgba(255, 235, 120, 255));
-    assert_eq!(highlight.char_end, 3);
+    let highlight = Highlight::new(
+        1,
+        CharOffset(2),
+        CharOffset(3),
+        Color::rgba(255, 235, 120, 255),
+    );
+    assert_eq!(highlight.char_end, CharOffset(3));
 }
 
 #[test]

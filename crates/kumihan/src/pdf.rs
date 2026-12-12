@@ -31,6 +31,7 @@ use crate::epub::{
     Book, Chapter, Cover, Error, FixedLayoutImage, FixedLayoutPage, Metadata, PublicationRendition,
     Rendition, Result, TocEntry,
 };
+use crate::location::CharOffset;
 
 const MAX_PDF_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_PAGES: usize = 5_000;
@@ -2995,7 +2996,7 @@ fn outline_toc(doc: &Document, page_index: &HashMap<ObjectId, usize>) -> Vec<Toc
                     fragment: None,
                     level,
                     chapter_index,
-                    char_offset: Some(0),
+                    char_offset: Some(CharOffset(0)),
                     epub_type: None,
                 });
             }

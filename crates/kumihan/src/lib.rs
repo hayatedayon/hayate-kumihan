@@ -38,6 +38,7 @@ pub mod formats;
 mod kfx;
 mod layout;
 pub mod lazy;
+mod location;
 mod mobi;
 pub mod notes;
 #[cfg(feature = "pdf")]
@@ -63,6 +64,7 @@ pub use display::{
 };
 pub use error::{Error, ErrorKind, Result};
 pub use fonts::{FontId, FontWeight, Fonts, GlyphFlags, GlyphImage, GlyphImageKind};
+pub use location::{BookPosition, CharOffset, Utf16Offset};
 pub use search::{SearchHit, SearchOptions};
 
 // Reading-position and sharing names. They stay at the root until the
@@ -70,7 +72,7 @@ pub use search::{SearchHit, SearchOptions};
 pub use annotations::{AnnotationError, AnnotationSet, Bookmark, Marker};
 pub use cfi::{
     cfi_for_position, cfi_for_position_with_text_assertion, cfi_for_range, resolve_cfi,
-    resolve_cfi_range, CfiPosition, CfiRange,
+    resolve_cfi_range, CfiRange,
 };
 pub use compat::{reader_chapter_text, reader_text_of_xhtml, TextPositionMap};
 pub use shared::{
@@ -105,7 +107,6 @@ use {
         PublicationRendition, Rendition, SemanticEntry,
     },
     notes::{Footnote, NoteKind, NoteReference},
-    reading::ReadingAnchor,
     search::{search_book, search_book_each, SearchError},
 };
 
@@ -259,8 +260,8 @@ pub struct LoadedFont {
 #[non_exhaustive]
 pub struct Highlight {
     pub chapter_index: usize,
-    pub char_start: usize,
-    pub char_end: usize,
+    pub char_start: CharOffset,
+    pub char_end: CharOffset,
     /// RGBA; alpha below 255 blends over the page background.
     pub color: Color,
 }
@@ -268,7 +269,12 @@ pub struct Highlight {
 impl Highlight {
     /// A highlight over the char range `char_start..char_end` of one
     /// chapter, drawn in `color` (RGBA).
-    pub fn new(chapter_index: usize, char_start: usize, char_end: usize, color: Color) -> Self {
+    pub fn new(
+        chapter_index: usize,
+        char_start: CharOffset,
+        char_end: CharOffset,
+        color: Color,
+    ) -> Self {
         Self {
             chapter_index,
             char_start,
@@ -1476,7 +1482,11 @@ fn sfnt_checksum(data: &[u8]) -> u32 {
 /// Find the page containing `char_offset` of `chapter_index`.
 /// Offsets before the first page of the chapter map to that page;
 /// offsets past the end map to its last page.
-pub fn page_for_offset(pages: &[Page], chapter_index: usize, char_offset: usize) -> Option<usize> {
+pub fn page_for_offset(
+    pages: &[Page],
+    chapter_index: usize,
+    char_offset: CharOffset,
+) -> Option<usize> {
     let mut first = None;
     let mut last = None;
     for (i, page) in pages.iter().enumerate() {
@@ -1511,8 +1521,8 @@ fn merge_scroll_pages(
         items: Vec::new(),
         links: Vec::new(),
         chapter_index,
-        char_start: 0,
-        char_end: 0,
+        char_start: CharOffset(0),
+        char_end: CharOffset(0),
         vertical,
         background: settings.background_color,
     };
@@ -1520,8 +1530,8 @@ fn merge_scroll_pages(
         return merged;
     }
     merged.background = pages[0].background.or(settings.background_color);
-    merged.char_start = pages.first().map(|p| p.char_start).unwrap_or(0);
-    merged.char_end = pages.last().map(|p| p.char_end).unwrap_or(0);
+    merged.char_start = pages.first().map(|p| p.char_start).unwrap_or(CharOffset(0));
+    merged.char_end = pages.last().map(|p| p.char_end).unwrap_or(CharOffset(0));
     let band = if vertical && !stacked {
         settings.page_width
     } else {
@@ -1701,7 +1711,7 @@ mod tests {
         );
         let hits = search_book(&book, "漢字", &SearchOptions::default()).unwrap_or_default();
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].char_offset, 2);
+        assert_eq!(hits[0].char_offset, CharOffset(2));
         // Query whitespace matches a whitespace run in the text.
         assert_eq!(
             search_book(&book, "行 へ", &SearchOptions::default())
@@ -1823,7 +1833,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(delivered, 2);
-        assert_eq!(seen, vec![0, 2]);
+        assert_eq!(seen, vec![CharOffset(0), CharOffset(2)]);
         let opts = SearchOptions {
             max_hits: 1,
             ..Default::default()
@@ -1877,7 +1887,7 @@ mod tests {
         };
         let hits = search_book(&book, "abc", &opts).unwrap();
         assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].char_offset, 0);
+        assert_eq!(hits[0].char_offset, CharOffset(0));
         assert_eq!(hits[0].char_len, 3);
         // Regex.
         let opts = SearchOptions {
@@ -1902,20 +1912,27 @@ mod tests {
             book_with("<html><body><p>港町の路地を歩く。猫が昼寝をしていた。</p></body></html>");
         book.metadata.identifier = Some("urn:uuid:test-book".to_string());
         let mut set = AnnotationSet::new(&book);
-        let mut bookmark =
-            Bookmark::at(&book, 0, 3, "bm-1", "路地", "2026-12-08T12:00:00+09:00").unwrap();
+        let mut bookmark = Bookmark::at(
+            &book,
+            0,
+            CharOffset(3),
+            "bm-1",
+            "路地",
+            "2026-12-08T12:00:00+09:00",
+        )
+        .unwrap();
         bookmark.note = "メモ\"引用\"と改行\nあり".to_string();
         bookmark.color = Some(Color::rgba(255, 0, 0, 255));
         set.bookmarks.push(bookmark);
         let marker = Marker::for_range(
             &book,
-            CfiPosition {
+            BookPosition {
                 chapter_index: 0,
-                char_offset: 9,
+                char_offset: CharOffset(9),
             },
-            CfiPosition {
+            BookPosition {
                 chapter_index: 0,
-                char_offset: 11,
+                char_offset: CharOffset(11),
             },
             "mk-1",
             Color::rgba(120, 200, 255, 200),
@@ -1932,15 +1949,15 @@ mod tests {
         // Positions resolve back through the CFIs.
         assert_eq!(
             restored.bookmarks[0].resolve(&book),
-            Some(CfiPosition {
+            Some(BookPosition {
                 chapter_index: 0,
-                char_offset: 3
+                char_offset: CharOffset(3)
             })
         );
         let highlights = restored.highlights(&book);
         assert_eq!(highlights.len(), 1);
-        assert_eq!(highlights[0].char_start, 9);
-        assert_eq!(highlights[0].char_end, 11);
+        assert_eq!(highlights[0].char_start, CharOffset(9));
+        assert_eq!(highlights[0].char_end, CharOffset(11));
         assert_eq!(highlights[0].color, Color::rgba(120, 200, 255, 200));
 
         // Malformed / hostile inputs are errors, never panics.
@@ -1980,13 +1997,13 @@ mod tests {
         }
         let marker = Marker::for_range(
             &book,
-            CfiPosition {
+            BookPosition {
                 chapter_index: 0,
-                char_offset: 3,
+                char_offset: CharOffset(3),
             },
-            CfiPosition {
+            BookPosition {
                 chapter_index: 2,
-                char_offset: 2,
+                char_offset: CharOffset(2),
             },
             "mk-x",
             Color::rgba(255, 220, 0, 180),
@@ -2004,7 +2021,7 @@ mod tests {
                 pieces[0].char_start,
                 pieces[0].char_end
             ),
-            (0, 3, 5)
+            (0, CharOffset(3), CharOffset(5))
         );
         assert_eq!(
             (
@@ -2012,7 +2029,7 @@ mod tests {
                 pieces[1].char_start,
                 pieces[1].char_end
             ),
-            (1, 0, 5)
+            (1, CharOffset(0), CharOffset(5))
         );
         assert_eq!(
             (
@@ -2020,7 +2037,7 @@ mod tests {
                 pieces[2].char_start,
                 pieces[2].char_end
             ),
-            (2, 0, 2)
+            (2, CharOffset(0), CharOffset(2))
         );
         assert!(pieces
             .iter()
@@ -2039,17 +2056,17 @@ mod tests {
             items: Vec::new(),
             links: Vec::new(),
             chapter_index,
-            char_start,
-            char_end,
+            char_start: CharOffset(char_start),
+            char_end: CharOffset(char_end),
             vertical: true,
             background: None,
         };
         let pages = vec![mk(0, 0, 100), mk(0, 100, 200), mk(1, 0, 50)];
-        assert_eq!(page_for_offset(&pages, 0, 0), Some(0));
-        assert_eq!(page_for_offset(&pages, 0, 150), Some(1));
-        assert_eq!(page_for_offset(&pages, 0, 999), Some(1));
-        assert_eq!(page_for_offset(&pages, 1, 10), Some(2));
-        assert_eq!(page_for_offset(&pages, 2, 0), None);
+        assert_eq!(page_for_offset(&pages, 0, CharOffset(0)), Some(0));
+        assert_eq!(page_for_offset(&pages, 0, CharOffset(150)), Some(1));
+        assert_eq!(page_for_offset(&pages, 0, CharOffset(999)), Some(1));
+        assert_eq!(page_for_offset(&pages, 1, CharOffset(10)), Some(2));
+        assert_eq!(page_for_offset(&pages, 2, CharOffset(0)), None);
     }
 }
 
@@ -2447,7 +2464,7 @@ mod layout_tests {
         assert_eq!(pages.len(), 2);
         assert_eq!(pages[0].chapter_index, 0);
         assert_eq!(pages[1].chapter_index, 1);
-        assert_eq!(pages[1].char_start, 0);
+        assert_eq!(pages[1].char_start, CharOffset(0));
     }
 
     #[test]
@@ -2858,20 +2875,20 @@ mod layout_tests {
         // bottom half: after it (vertical flow runs downwards).
         assert_eq!(
             page.caret_offset_at_point(third.x + 1.0, third.y + 1.0),
-            Some(third.char_offset as usize)
+            Some(CharOffset(third.char_offset as usize))
         );
         assert_eq!(
             page.caret_offset_at_point(third.x + 1.0, third.y + third.cell_h - 1.0),
-            Some(third.char_offset as usize + 1)
+            Some(CharOffset(third.char_offset as usize + 1))
         );
         // Rects for a 3-char range in one column merge into one.
-        let rects = page.rects_for_range(1, 4);
+        let rects = page.rects_for_range(CharOffset(1), CharOffset(4));
         assert_eq!(rects.len(), 1);
         assert!(rects[0].h >= third.cell_h * 2.5);
-        assert_eq!(page.rects_for_range(4, 4).len(), 0);
-        assert_eq!(book.text_range(0, 1, 4), "いうえ");
-        assert_eq!(book.text_range(0, 4, 1), "いうえ");
-        assert_eq!(book.text_range(9, 0, 3), "");
+        assert_eq!(page.rects_for_range(CharOffset(4), CharOffset(4)).len(), 0);
+        assert_eq!(book.text_range(0, CharOffset(1), CharOffset(4)), "いうえ");
+        assert_eq!(book.text_range(0, CharOffset(4), CharOffset(1)), "いうえ");
+        assert_eq!(book.text_range(9, CharOffset(0), CharOffset(3)), "");
     }
 
     #[test]
@@ -3024,7 +3041,10 @@ mod layout_tests {
                 assert!(body_cell.y > head.y, "rows go top to bottom");
             }
             // Plain-text offsets unchanged by the cell separator.
-            assert_eq!(book.text_range(0, 0, 3), "時刻\u{3000}");
+            assert_eq!(
+                book.text_range(0, CharOffset(0), CharOffset(3)),
+                "時刻\u{3000}"
+            );
         }
     }
 
@@ -3695,7 +3715,7 @@ mod layout_tests {
             .layout_chapter_scroll(&book, 0, &settings, ScrollMode::Flow)
             .unwrap();
         assert!(scroll.vertical);
-        assert_eq!(scroll.char_start, 0);
+        assert_eq!(scroll.char_start, CharOffset(0));
         assert!(scroll.char_end >= paged.last().unwrap().char_end);
         // Continuous strip: wider than one page, glyphs inside.
         assert!(scroll.width > settings.page_width, "{}", scroll.width);
@@ -4424,7 +4444,7 @@ mod linear_tests {
             ..small()
         };
         let explicit_pages = engine.layout(&book, &explicit).unwrap();
-        let key = |pages: &[Page]| -> Vec<(usize, usize, usize)> {
+        let key = |pages: &[Page]| -> Vec<(usize, CharOffset, CharOffset)> {
             pages
                 .iter()
                 .map(|p| (p.chapter_index, p.char_start, p.char_end))
@@ -4556,18 +4576,29 @@ mod linear_tests {
         // Character totals count the non-linear chapter too.
         let chars = |i: usize| epub::chapter_plain_text(&book.chapters[i]).chars().count();
         let all: usize = (0..4).map(chars).sum();
-        let at_notes =
-            reading::reading_progress_with(&book, 1, 10, Some(&pages), NonLinear::InFlow);
+        let at_notes = reading::reading_progress_with(
+            &book,
+            1,
+            CharOffset(10),
+            Some(&pages),
+            NonLinear::InFlow,
+        );
         assert_eq!(at_notes.total_chars, all);
         assert_eq!(at_notes.chars_before, chars(0) + 10);
-        let last = reading::reading_progress_with(&book, 3, 0, Some(&pages), NonLinear::InFlow);
+        let last = reading::reading_progress_with(
+            &book,
+            3,
+            CharOffset(0),
+            Some(&pages),
+            NonLinear::InFlow,
+        );
         assert_eq!(last.chars_before, chars(0) + chars(1) + chars(2));
         // The default counts the main flow only, and
         // `reading_progress` keeps doing so.
-        let default = reading::reading_progress(&book, 3, 0, None);
+        let default = reading::reading_progress(&book, 3, CharOffset(0), None);
         assert_eq!(default.total_chars, all - chars(1));
         assert_eq!(default.chars_before, chars(0) + chars(2));
-        let notes_default = reading::reading_progress(&book, 1, 10, None);
+        let notes_default = reading::reading_progress(&book, 1, CharOffset(10), None);
         assert_eq!(notes_default.chars_before, chars(0));
     }
 
@@ -5017,14 +5048,14 @@ mod coverage_tests {
         let _ = book_images(&book);
         let _ = is_image_only_chapter(&book, 0);
         let _ = image_only_chapters(&book);
-        let _ = cfi_for_position(&book, 0, 1);
-        let _ = cfi_for_position_with_text_assertion(&book, 0, 1, 3);
+        let _ = cfi_for_position(&book, 0, CharOffset(1));
+        let _ = cfi_for_position_with_text_assertion(&book, 0, CharOffset(1), 3);
         let _ = accessibility_tree(&book, 0);
         let _ = speech_segments(&book, 0);
-        let _ = page_excerpt(&book, 0, 0);
-        let _ = bookmark_heading(&book, 0, 0);
-        let _ = dictionary_context(&book, 0, 0, 2, 3);
-        let _ = dictionary_lookup(&book, 0, 0, 3);
+        let _ = page_excerpt(&book, 0, CharOffset(0));
+        let _ = bookmark_heading(&book, 0, CharOffset(0));
+        let _ = dictionary_context(&book, 0, CharOffset(0), CharOffset(2), 3);
+        let _ = dictionary_lookup(&book, 0, CharOffset(0), 3);
         let _ = export_text(&book);
         let _ = book_ssml(&book);
         let _ = chapter_ssml(&book, 0);

@@ -11,6 +11,7 @@
 
 use crate::epub::{Book, Chapter, Error, Metadata, PageProgressionDirection, Result, TocEntry};
 use crate::formats::{decode_entities, escape_html};
+use crate::location::CharOffset;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
@@ -1707,7 +1708,7 @@ fn heading_toc(book: &Book) -> Vec<TocEntry> {
             fragment: None,
             level: (level - 1) as usize,
             chapter_index: Some(0),
-            char_offset: offset,
+            char_offset: offset.map(CharOffset),
             epub_type: None,
         });
     }

@@ -16,6 +16,7 @@
 
 use crate::display::Page;
 use crate::epub::Book;
+use crate::location::CharOffset;
 use crate::{Color, LayoutSettings};
 
 /// Version of the serialised form, of the keys it holds and of the pages
@@ -103,8 +104,8 @@ const MAX_CACHED_PAGES: usize = 200_000;
 #[non_exhaustive]
 pub struct CachedPage {
     pub chapter_index: usize,
-    pub char_start: usize,
-    pub char_end: usize,
+    pub char_start: CharOffset,
+    pub char_end: CharOffset,
     pub vertical: bool,
 }
 
@@ -238,8 +239,8 @@ impl PaginationCache {
                 .take(MAX_CACHED_PAGES)
                 .map(|p| CachedPage {
                     chapter_index: p.chapter_index,
-                    char_start: p.char_start,
-                    char_end: p.char_end,
+                    char_start: CharOffset(p.char_start.get()),
+                    char_end: CharOffset(p.char_end.get()),
                     vertical: p.vertical,
                 })
                 .collect(),
@@ -266,7 +267,11 @@ impl PaginationCache {
     }
 
     /// Page index holding a position, from boundaries alone.
-    pub fn page_for_position(&self, chapter_index: usize, char_offset: usize) -> Option<usize> {
+    pub fn page_for_position(
+        &self,
+        chapter_index: usize,
+        char_offset: CharOffset,
+    ) -> Option<usize> {
         self.pages
             .iter()
             .position(|p| {
@@ -355,8 +360,8 @@ impl PaginationCache {
             }
             pages.push(CachedPage {
                 chapter_index,
-                char_start,
-                char_end,
+                char_start: CharOffset(char_start),
+                char_end: CharOffset(char_end),
                 vertical,
             });
         }
@@ -442,8 +447,8 @@ mod tests {
             items: Vec::new(),
             links: Vec::new(),
             chapter_index: 0,
-            char_start: 0,
-            char_end: 2,
+            char_start: CharOffset(0),
+            char_end: CharOffset(2),
             vertical: true,
             background: None,
         }];
@@ -451,7 +456,7 @@ mod tests {
         let restored = PaginationCache::from_text(&cache.to_text()).unwrap();
         assert_eq!(restored, cache);
         assert!(restored.matches(&book, &settings));
-        assert_eq!(restored.page_for_position(0, 1), Some(0));
+        assert_eq!(restored.page_for_position(0, CharOffset(1)), Some(0));
         let other = LayoutSettings {
             font_size: 20.0,
             ..LayoutSettings::default()

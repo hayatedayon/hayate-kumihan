@@ -15,13 +15,14 @@
 //! `normalize_width` is on).
 
 use crate::epub::{self, Book, NonLinear};
+use crate::location::CharOffset;
 
 /// One search hit, positioned by chapter + char offset.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct SearchHit {
     pub chapter_index: usize,
-    pub char_offset: usize,
+    pub char_offset: CharOffset,
     pub char_len: usize,
     /// Surrounding plain text (about 20 chars each side).
     pub snippet: String,
@@ -174,7 +175,7 @@ fn make_hit(chapter_index: usize, plain: &[char], orig_start: usize, orig_end: u
     let snip_hi = (orig_end + 20).min(plain.len());
     SearchHit {
         chapter_index,
-        char_offset: orig_start,
+        char_offset: CharOffset(orig_start),
         char_len: orig_end.saturating_sub(orig_start),
         snippet: plain[snip_lo..snip_hi].iter().collect(),
     }

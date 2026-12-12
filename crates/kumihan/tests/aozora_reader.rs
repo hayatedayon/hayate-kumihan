@@ -6,7 +6,8 @@
 
 use hayate_kumihan::formats::{open_aozora, open_zip_book, parse_aozora_text};
 use hayate_kumihan::{
-    reader_text_of_xhtml, Book, DisplayItem, Engine, LayoutSettings, TextPositionMap, WritingMode,
+    reader_text_of_xhtml, Book, DisplayItem, Engine, LayoutSettings, TextPositionMap, Utf16Offset,
+    WritingMode,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -237,7 +238,7 @@ fn every_sample_converts_to_what_hayate_reader_wrote() {
             for ch in text.chars() {
                 if !ch.is_whitespace() {
                     assert_eq!(
-                        core.get(map.reader_to_core(at)),
+                        core.get(map.reader_to_core(Utf16Offset(at)).get()),
                         Some(&ch),
                         "{name}: chapter {index}: offset {at}"
                     );

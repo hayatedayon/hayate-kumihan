@@ -15,6 +15,7 @@ pub use crate::documents::{open_docx, open_odt, open_rtf, open_xps};
 pub use crate::epub::{list_renditions, open_with_options};
 use crate::epub::{Book, Chapter, Error, Metadata, PageProgressionDirection, Result, TocEntry};
 pub use crate::kfx::{open_kfx, parse_kfx_book};
+use crate::location::CharOffset;
 pub use crate::mobi::{open_mobi, parse_mobi_book};
 pub use crate::pdf::{open_pdf, parse_pdf_book};
 use std::collections::HashMap;
@@ -129,7 +130,7 @@ fn heading_toc(book: &Book, href: &str) -> Vec<TocEntry> {
             fragment: None,
             level: (level - 1) as usize,
             chapter_index: Some(0),
-            char_offset: offset,
+            char_offset: offset.map(CharOffset),
             epub_type: None,
         });
     }
@@ -622,7 +623,7 @@ pub fn parse_fb2_book(xml: &str, title_hint: &str) -> Book {
                     fragment: None,
                     level: 0,
                     chapter_index: Some(index),
-                    char_offset: Some(0),
+                    char_offset: Some(CharOffset(0)),
                     epub_type: None,
                 });
             }
@@ -2380,7 +2381,7 @@ fn open_webpub_unguarded(path: &Path) -> Result<Book> {
                     fragment,
                     level,
                     chapter_index,
-                    char_offset: Some(0),
+                    char_offset: Some(CharOffset(0)),
                     epub_type: None,
                 });
             }
@@ -2401,7 +2402,7 @@ fn open_webpub_unguarded(path: &Path) -> Result<Book> {
                     fragment: None,
                     level: 0,
                     chapter_index: Some(i),
-                    char_offset: Some(0),
+                    char_offset: Some(CharOffset(0)),
                     epub_type: None,
                 });
             }
@@ -3211,7 +3212,7 @@ fn pml_to_chapters(
                 fragment: None,
                 level: *level,
                 chapter_index: Some(index),
-                char_offset: Some(0),
+                char_offset: Some(CharOffset(0)),
                 epub_type: None,
             });
         }
@@ -3927,8 +3928,8 @@ mod tests {
         assert!(book.css.contains("color:red"));
         assert_eq!(book.toc.len(), 2);
         assert_eq!(book.toc[0].label, "第一章");
-        assert_eq!(book.toc[0].char_offset, Some(0));
-        assert!(book.toc[1].char_offset.unwrap() > 0);
+        assert_eq!(book.toc[0].char_offset, Some(CharOffset(0)));
+        assert!(book.toc[1].char_offset.unwrap() > CharOffset(0));
     }
 
     #[test]

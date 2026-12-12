@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub use crate::error::{Error, Result};
+use crate::location::CharOffset;
 
 /// Image bytes of a loader, in the shape [`Book`] keeps them.
 pub(crate) fn shared_images(images: HashMap<String, Vec<u8>>) -> HashMap<String, Arc<[u8]>> {
@@ -384,7 +385,7 @@ pub struct GuideEntry {
     pub href: String,
     pub fragment: Option<String>,
     pub chapter_index: Option<usize>,
-    pub char_offset: Option<usize>,
+    pub char_offset: Option<CharOffset>,
 }
 
 /// Rendition properties from OPF metadata / spine itemrefs.
@@ -428,7 +429,7 @@ pub struct OverlayClip {
     pub fragment: Option<String>,
     /// Char offset of the fragment anchor in the chapter plain
     /// text, when resolvable.
-    pub char_offset: Option<usize>,
+    pub char_offset: Option<CharOffset>,
     /// Archive path of the audio resource.
     pub audio_href: String,
     pub clip_begin_ms: u64,
@@ -457,14 +458,14 @@ impl Book {
     /// selection made with [`Page::caret_offset_at_point`](crate::Page::caret_offset_at_point).
     /// Out-of-range ends are clamped, and the ends may be given in either
     /// order. An unknown chapter gives an empty string.
-    pub fn text_range(&self, chapter_index: usize, start: usize, end: usize) -> String {
+    pub fn text_range(&self, chapter_index: usize, start: CharOffset, end: CharOffset) -> String {
         let Some(chapter) = self.chapters.get(chapter_index) else {
             return String::new();
         };
         let plain: Vec<char> = chapter_plain_text(chapter).chars().collect();
         let (lo, hi) = (
-            start.min(end).min(plain.len()),
-            start.max(end).min(plain.len()),
+            start.min(end).get().min(plain.len()),
+            start.max(end).get().min(plain.len()),
         );
         plain[lo..hi].iter().collect()
     }
@@ -708,7 +709,7 @@ pub struct TocEntry {
     pub chapter_index: Option<usize>,
     /// Character offset of the fragment anchor inside the chapter's
     /// plain text (see [`chapter_plain_text`]), when resolvable.
-    pub char_offset: Option<usize>,
+    pub char_offset: Option<CharOffset>,
     /// `epub:type` on the nav link, when declared (landmarks
     /// carry values like `bodymatter`, `toc`, `cover`).
     pub epub_type: Option<String>,
@@ -3106,7 +3107,7 @@ fn resolve_entries(
                 fragment,
                 level,
                 chapter_index,
-                char_offset,
+                char_offset: char_offset.map(CharOffset),
                 epub_type,
             }
         })
@@ -3242,7 +3243,7 @@ fn load_media_overlays<R: Read + Seek>(
                             };
                             clips.push(OverlayClip {
                                 fragment,
-                                char_offset,
+                                char_offset: char_offset.map(CharOffset),
                                 audio_href: attr(&e, "src")
                                     .map(|s| resolve(&smil_href, &decode_entities(&s)))
                                     .unwrap_or_default(),
@@ -4598,7 +4599,7 @@ pub struct SemanticEntry {
     pub tag: String,
     pub id: Option<String>,
     /// Char offset where the element starts in the plain text.
-    pub char_offset: usize,
+    pub char_offset: CharOffset,
 }
 
 /// Flatten MathML to a text approximation so formulae are not
@@ -5933,7 +5934,7 @@ fn parse_chapter_inner(xhtml: &str, chapter_href: &str, opts: ParseChapterOpts) 
                     types,
                     tag,
                     id,
-                    char_offset,
+                    char_offset: CharOffset(char_offset),
                 }
             })
             .collect()
@@ -7520,8 +7521,8 @@ line2</pre>
             .collect();
         let expected = |chapter: Option<usize>, fragment: &Option<String>| match (chapter, fragment)
         {
-            (Some(ci), Some(frag)) => full[ci].get(frag).copied(),
-            (Some(_), None) => Some(0),
+            (Some(ci), Some(frag)) => full[ci].get(frag).copied().map(CharOffset),
+            (Some(_), None) => Some(CharOffset(0)),
             _ => None,
         };
 
@@ -7840,7 +7841,7 @@ mod legacy_tests {
             .expect("footnote semantic");
         assert_eq!(footnote.id.as_deref(), Some("fn1"));
         let plain: Vec<char> = parsed.plain_text.chars().collect();
-        let at: String = plain[footnote.char_offset..].iter().take(5).collect();
+        let at: String = plain[footnote.char_offset.get()..].iter().take(5).collect();
         assert!(at.starts_with("脚注の内容"), "{at}");
         // Accessibility metadata.
         let a11y = &book.metadata.accessibility;

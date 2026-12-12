@@ -9,6 +9,7 @@
 //! text, like everywhere else in this crate.
 
 use crate::epub::{parse_chapter, Book, Inline, ParsedChapter};
+use crate::location::CharOffset;
 
 /// What kind of note a body is, from its `epub:type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,8 +32,8 @@ pub struct Footnote {
     pub id: Option<String>,
     pub chapter_index: usize,
     /// Char range in the chapter plain text.
-    pub char_start: usize,
-    pub char_end: usize,
+    pub char_start: CharOffset,
+    pub char_end: CharOffset,
     /// Note text (plain text slice, trimmed). Capped at
     /// [`MAX_NOTE_TEXT_CHARS`]; `truncated` says whether the cap
     /// cut it.
@@ -47,14 +48,14 @@ pub struct Footnote {
 pub struct NoteReference {
     pub chapter_index: usize,
     /// Char range of the reference label in the chapter plain text.
-    pub char_start: usize,
-    pub char_end: usize,
+    pub char_start: CharOffset,
+    pub char_end: CharOffset,
     /// Reference label as written (e.g. `※1`, `1`).
     pub label: String,
     /// Resolved link target (`archive/path.xhtml#fragment`).
     pub href: String,
     pub target_chapter: Option<usize>,
-    pub target_offset: Option<usize>,
+    pub target_offset: Option<CharOffset>,
     /// The note body this reference points at, when found.
     pub note: Option<Footnote>,
 }
@@ -150,8 +151,8 @@ fn make_footnote(
         kind,
         id,
         chapter_index,
-        char_start: start,
-        char_end: end,
+        char_start: CharOffset(start),
+        char_end: CharOffset(end),
         text: plain[start..text_end].iter().collect(),
         truncated,
     }
@@ -245,7 +246,7 @@ fn collect_footnotes(book: &Book, parsed: &[ParsedChapter]) -> Vec<Footnote> {
         let Some(chapter) = parsed.get(target_chapter) else {
             continue;
         };
-        if let Some(note) = block_note(target_chapter, chapter, target_offset, &reference) {
+        if let Some(note) = block_note(target_chapter, chapter, target_offset.get(), &reference) {
             notes.push(note);
         }
     }
@@ -318,8 +319,11 @@ fn raw_references(book: &Book, parsed: &[ParsedChapter]) -> Vec<NoteReference> {
                 let end = start + inline.char_len();
                 // Merge a label split across inlines of one link.
                 if let Some(last) = refs.last_mut() {
-                    if last.chapter_index == ci && last.href == *href && last.char_end == start {
-                        last.char_end = end;
+                    if last.chapter_index == ci
+                        && last.href == *href
+                        && last.char_end == CharOffset(start)
+                    {
+                        last.char_end = CharOffset(end);
                         last.label.push_str(&label);
                         continue;
                     }
@@ -330,8 +334,8 @@ fn raw_references(book: &Book, parsed: &[ParsedChapter]) -> Vec<NoteReference> {
                 let (target_chapter, target_offset) = resolve_target(book, parsed, href);
                 refs.push(NoteReference {
                     chapter_index: ci,
-                    char_start: start,
-                    char_end: end,
+                    char_start: CharOffset(start),
+                    char_end: CharOffset(end),
                     label,
                     href: href.clone(),
                     target_chapter,
@@ -348,7 +352,7 @@ fn resolve_target(
     book: &Book,
     parsed: &[ParsedChapter],
     href: &str,
-) -> (Option<usize>, Option<usize>) {
+) -> (Option<usize>, Option<CharOffset>) {
     let (path, fragment) = match href.split_once('#') {
         Some((p, f)) => (p, Some(f)),
         None => (href, None),
@@ -360,7 +364,7 @@ fn resolve_target(
         Some(frag) => parsed.get(ci).and_then(|p| p.anchors.get(frag).copied()),
         None => Some(0),
     };
-    (Some(ci), offset)
+    (Some(ci), offset.map(CharOffset))
 }
 
 /// All note references in the book with their note bodies
@@ -392,7 +396,7 @@ pub fn note_references(book: &Book) -> Vec<NoteReference> {
                     let start = inline.char_offset();
                     if refs
                         .iter()
-                        .any(|r| r.chapter_index == ci && r.char_start == start)
+                        .any(|r| r.chapter_index == ci && r.char_start == CharOffset(start))
                     {
                         continue;
                     }
@@ -408,8 +412,8 @@ pub fn note_references(book: &Book) -> Vec<NoteReference> {
                     }
                     refs.push(NoteReference {
                         chapter_index: ci,
-                        char_start: start,
-                        char_end: start + inline.char_len(),
+                        char_start: CharOffset(start),
+                        char_end: CharOffset(start + inline.char_len()),
                         label,
                         href: href.clone(),
                         target_chapter,

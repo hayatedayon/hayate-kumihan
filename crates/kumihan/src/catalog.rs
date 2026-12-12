@@ -18,6 +18,7 @@ use crate::epub::{
     parse_chapter, Book, FixedLayoutPage, Inline, PageProgressionDirection, TocEntry,
 };
 use crate::layout::decode_image;
+use crate::location::CharOffset;
 use crate::reading::SpreadDirection;
 
 const MAX_CATALOG_ITEMS: usize = 100_000;
@@ -54,13 +55,17 @@ pub fn effective_page_progression(book: &Book) -> PageProgressionDirection {
 /// `char_offset`) in reading order. `None` before the first
 /// entry or when the book has no table of contents. This is the
 /// "highlight the current chapter in the sidebar" lookup.
-pub fn toc_entry_index_at(book: &Book, chapter_index: usize, char_offset: usize) -> Option<usize> {
+pub fn toc_entry_index_at(
+    book: &Book,
+    chapter_index: usize,
+    char_offset: CharOffset,
+) -> Option<usize> {
     let mut best: Option<usize> = None;
     for (i, entry) in book.toc.iter().enumerate() {
         let Some(entry_chapter) = entry.chapter_index else {
             continue;
         };
-        let entry_offset = entry.char_offset.unwrap_or(0);
+        let entry_offset = entry.char_offset.unwrap_or(CharOffset(0));
         if entry_chapter < chapter_index
             || (entry_chapter == chapter_index && entry_offset <= char_offset)
         {
@@ -71,14 +76,18 @@ pub fn toc_entry_index_at(book: &Book, chapter_index: usize, char_offset: usize)
 }
 
 /// The governing TOC entry itself; see [`toc_entry_index_at`].
-pub fn toc_entry_at(book: &Book, chapter_index: usize, char_offset: usize) -> Option<&TocEntry> {
+pub fn toc_entry_at(
+    book: &Book,
+    chapter_index: usize,
+    char_offset: CharOffset,
+) -> Option<&TocEntry> {
     toc_entry_index_at(book, chapter_index, char_offset).map(|i| &book.toc[i])
 }
 
 /// Breadcrumb of TOC entries from the top level down to the
 /// governing entry (e.g. part > chapter > section), for headers
 /// that show where the reader currently is.
-pub fn toc_path_at(book: &Book, chapter_index: usize, char_offset: usize) -> Vec<&TocEntry> {
+pub fn toc_path_at(book: &Book, chapter_index: usize, char_offset: CharOffset) -> Vec<&TocEntry> {
     let Some(mut index) = toc_entry_index_at(book, chapter_index, char_offset) else {
         return Vec::new();
     };
@@ -251,7 +260,7 @@ pub enum LinkKind {
 #[non_exhaustive]
 pub struct BookLink {
     pub chapter_index: usize,
-    pub char_offset: usize,
+    pub char_offset: CharOffset,
     /// Link text as written (may be empty for image links).
     pub text: String,
     /// Resolved archive path (+fragment) for internal links,
@@ -261,7 +270,7 @@ pub struct BookLink {
     /// Target chapter for internal links, when resolvable.
     pub target_chapter: Option<usize>,
     /// Target char offset for internal links, when resolvable.
-    pub target_offset: Option<usize>,
+    pub target_offset: Option<CharOffset>,
 }
 
 /// Classify a resolved href: external when it carries an
@@ -314,7 +323,7 @@ pub fn book_links(book: &Book) -> Vec<BookLink> {
                     };
                     out.push(BookLink {
                         chapter_index,
-                        char_offset: offset,
+                        char_offset: CharOffset(offset),
                         text: inline_text(inline).chars().take(1024).collect(),
                         href: href.to_string(),
                         kind,
@@ -339,7 +348,7 @@ pub fn external_links(book: &Book) -> Vec<BookLink> {
     })
 }
 
-fn resolve_internal_target(book: &Book, href: &str) -> (Option<usize>, Option<usize>) {
+fn resolve_internal_target(book: &Book, href: &str) -> (Option<usize>, Option<CharOffset>) {
     let (path, fragment) = match href.split_once('#') {
         Some((p, f)) => (p, Some(f)),
         None => (href, None),
@@ -353,6 +362,7 @@ fn resolve_internal_target(book: &Book, href: &str) -> (Option<usize>, Option<us
             .anchors
             .get(frag)
             .copied()
+            .map(CharOffset)
     });
     (Some(chapter_index), offset)
 }
@@ -365,7 +375,7 @@ fn resolve_internal_target(book: &Book, href: &str) -> (Option<usize>, Option<us
 #[non_exhaustive]
 pub struct ChapterImage {
     pub chapter_index: usize,
-    pub char_offset: usize,
+    pub char_offset: CharOffset,
     /// Archive path keying `Book::images`; empty for inline SVG.
     pub href: String,
     /// `alt` text as written (empty when absent — itself an
@@ -390,14 +400,14 @@ pub fn book_images(book: &Book) -> Vec<ChapterImage> {
                             ..
                         } => out.push(ChapterImage {
                             chapter_index,
-                            char_offset: *char_offset,
+                            char_offset: CharOffset(*char_offset),
                             href: src.clone(),
                             alt: alt.clone(),
                             inline_svg: false,
                         }),
                         Inline::Svg { char_offset, .. } => out.push(ChapterImage {
                             chapter_index,
-                            char_offset: *char_offset,
+                            char_offset: CharOffset(*char_offset),
                             href: String::new(),
                             alt: String::new(),
                             inline_svg: true,
@@ -833,17 +843,7 @@ pub fn fixed_layout_spread_page(
     viewport_height: f32,
 ) -> Page {
     crate::epub::guarded(
-        || Page {
-            width: viewport_width,
-            height: viewport_height,
-            items: Vec::new(),
-            links: Vec::new(),
-            chapter_index: 0,
-            char_start: 0,
-            char_end: 0,
-            vertical: false,
-            background: None,
-        },
+        || Page::new(viewport_width, viewport_height),
         || {
             let mut items = Vec::with_capacity(spread.placements.len());
             // The same image can back both sides of a spread (or be
@@ -905,8 +905,8 @@ pub fn fixed_layout_spread_page(
                 items,
                 links: Vec::new(),
                 chapter_index,
-                char_start: 0,
-                char_end: 0,
+                char_start: CharOffset(0),
+                char_end: CharOffset(0),
                 vertical: book.vertical,
                 background: None,
             }
@@ -1022,7 +1022,7 @@ pub struct OverlayPosition {
     /// Index of the active clip inside its overlay.
     pub clip_index: usize,
     /// Char offset of the active clip's text anchor.
-    pub char_offset: Option<usize>,
+    pub char_offset: Option<CharOffset>,
     pub audio_href: String,
     /// Milliseconds into the active clip.
     pub clip_elapsed_ms: u64,
@@ -1080,7 +1080,7 @@ pub fn overlay_position_at(
 pub fn overlay_time_for_offset(
     book: &Book,
     chapter_index: usize,
-    char_offset: usize,
+    char_offset: CharOffset,
 ) -> Option<u64> {
     let overlay = book
         .media_overlays
@@ -1148,14 +1148,14 @@ mod tests {
                 TocEntry {
                     label: "一章".into(),
                     chapter_index: Some(0),
-                    char_offset: Some(0),
+                    char_offset: Some(CharOffset(0)),
                     level: 0,
                     ..Default::default()
                 },
                 TocEntry {
                     label: "二章".into(),
                     chapter_index: Some(1),
-                    char_offset: Some(0),
+                    char_offset: Some(CharOffset(0)),
                     level: 0,
                     ..Default::default()
                 },
@@ -1169,14 +1169,14 @@ mod tests {
             clips: vec![
                 OverlayClip {
                     fragment: Some("a".into()),
-                    char_offset: Some(0),
+                    char_offset: Some(CharOffset(0)),
                     audio_href: "a.mp3".into(),
                     clip_begin_ms: 0,
                     clip_end_ms: Some(4_000),
                 },
                 OverlayClip {
                     fragment: None,
-                    char_offset: Some(10),
+                    char_offset: Some(CharOffset(10)),
                     audio_href: "a.mp3".into(),
                     clip_begin_ms: 4_000,
                     clip_end_ms: None,
@@ -1189,10 +1189,10 @@ mod tests {
     #[test]
     fn toc_position_and_path() {
         let book = sample_book();
-        assert_eq!(toc_entry_index_at(&book, 0, 0), Some(0));
-        assert_eq!(toc_entry_index_at(&book, 1, 5), Some(1));
-        assert_eq!(toc_entry_at(&book, 2, 0).unwrap().label, "二章");
-        assert_eq!(toc_path_at(&book, 1, 0).len(), 1);
+        assert_eq!(toc_entry_index_at(&book, 0, CharOffset(0)), Some(0));
+        assert_eq!(toc_entry_index_at(&book, 1, CharOffset(5)), Some(1));
+        assert_eq!(toc_entry_at(&book, 2, CharOffset(0)).unwrap().label, "二章");
+        assert_eq!(toc_path_at(&book, 1, CharOffset(0)).len(), 1);
     }
 
     #[test]
@@ -1221,7 +1221,10 @@ mod tests {
         assert_eq!(pos.clip_index, 1);
         assert_eq!(pos.clip_elapsed_ms, 1_000);
         assert_eq!(overlay_position_at(&book, 0, 0).unwrap().clip_index, 0);
-        assert_eq!(overlay_time_for_offset(&book, 0, 12), Some(4_000));
+        assert_eq!(
+            overlay_time_for_offset(&book, 0, CharOffset(12)),
+            Some(4_000)
+        );
         assert_eq!(overlay_total_duration_ms(&book), 10_000);
         assert!(overlay_position_at(&book, 1, 0).is_none());
     }
@@ -1301,7 +1304,10 @@ mod tests {
         let page = fixed_layout_spread_page(&book, &spreads[0], 800.0, 600.0);
         assert_eq!((page.width, page.height), (800.0, 600.0));
         assert_eq!(page.chapter_index, 0);
-        assert_eq!((page.char_start, page.char_end), (0, 0));
+        assert_eq!(
+            (page.char_start, page.char_end),
+            (CharOffset(0), CharOffset(0))
+        );
         assert!(page.links.is_empty());
         let images: Vec<&ImagePlacement> = page.images().collect();
         assert_eq!(images.len(), 2);

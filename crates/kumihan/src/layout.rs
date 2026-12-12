@@ -25,6 +25,7 @@ use crate::display::{
 };
 use crate::epub::{Block, Book, ElemRef, Inline};
 use crate::fonts::{FontId, FontWeight, GlyphFlags};
+use crate::location::CharOffset;
 use crate::whitespace;
 use crate::{FontAlias, LayoutSettings, PageSide, WritingMode};
 use cosmic_text::{
@@ -6299,8 +6300,8 @@ fn push_page(pages: &mut Vec<Page>, page: &mut Page, cursor: &mut f32, settings:
                 items: Vec::new(),
                 links: Vec::new(),
                 chapter_index: page.chapter_index,
-                char_start: 0,
-                char_end: 0,
+                char_start: CharOffset(0),
+                char_end: CharOffset(0),
                 vertical: page.vertical,
                 background: page.background,
             },
@@ -8054,8 +8055,8 @@ fn layout_chapters_inner(
         items: Vec::new(),
         links: Vec::new(),
         chapter_index: range.first().copied().unwrap_or(0),
-        char_start: 0,
-        char_end: 0,
+        char_start: CharOffset(0),
+        char_end: CharOffset(0),
         vertical,
         background: settings
             .background_color
@@ -9630,8 +9631,8 @@ fn layout_chapters_inner(
             }
         }
         if let Some((lo, hi)) = range {
-            page.char_start = lo;
-            page.char_end = hi;
+            page.char_start = CharOffset(lo);
+            page.char_end = CharOffset(hi);
         }
     }
 
@@ -9708,8 +9709,9 @@ fn layout_chapters_inner(
                                 )
                             })
                             .get(frag)
-                            .copied(),
-                        None => Some(0),
+                            .copied()
+                            .map(CharOffset),
+                        None => Some(CharOffset(0)),
                     };
                 }
             }

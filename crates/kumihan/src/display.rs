@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use crate::color::Color;
 use crate::fonts::{FontId, FontWeight, GlyphFlags};
+use crate::location::CharOffset;
 
 /// One laid-out page.
 #[derive(Debug, Clone)]
@@ -25,8 +26,8 @@ pub struct Page {
     pub chapter_index: usize,
     /// Char offset range [start, end) of this page's text inside the
     /// chapter plain text. Both 0 for image-only pages.
-    pub char_start: usize,
-    pub char_end: usize,
+    pub char_start: CharOffset,
+    pub char_end: CharOffset,
     /// True for vertical writing (columns right to left), false for
     /// horizontal rows. Selection/hit-testing needs the flow axis.
     pub vertical: bool,
@@ -59,8 +60,8 @@ impl Page {
             items: Vec::new(),
             links: Vec::new(),
             chapter_index: 0,
-            char_start: 0,
-            char_end: 0,
+            char_start: CharOffset(0),
+            char_end: CharOffset(0),
             vertical: false,
             background: None,
         }
@@ -158,7 +159,7 @@ impl Page {
     /// offset before or after that glyph by which half of the cell
     /// along the flow axis the point is in. `None` on pages with no
     /// base text.
-    pub fn caret_offset_at_point(&self, x: f32, y: f32) -> Option<usize> {
+    pub fn caret_offset_at_point(&self, x: f32, y: f32) -> Option<CharOffset> {
         let mut best: Option<(&GlyphPlacement, f32)> = None;
         for g in self.base_glyphs() {
             let dx = (g.x - x).max(x - (g.x + g.cell_w)).max(0.0);
@@ -174,25 +175,25 @@ impl Page {
         } else {
             x > g.x + g.cell_w / 2.0
         };
-        Some(if after {
+        Some(CharOffset(if after {
             g.char_offset as usize + g.char_len as usize
         } else {
             g.char_offset as usize
-        })
+        }))
     }
 
     /// Rectangles covering the char range `[start, end)` on this
     /// page, merged per column/row segment. Used for selection and
     /// marker/highlight backgrounds. Ranges are clamped to the
     /// page; an empty or off-page range yields no rectangles.
-    pub fn rects_for_range(&self, start: usize, end: usize) -> Vec<Rect> {
+    pub fn rects_for_range(&self, start: CharOffset, end: CharOffset) -> Vec<Rect> {
         if start >= end {
             return Vec::new();
         }
         let mut rects: Vec<Rect> = Vec::new();
         for g in self.base_glyphs() {
-            if g.char_offset as usize + g.char_len as usize <= start
-                || g.char_offset as usize >= end
+            if g.char_offset as usize + g.char_len as usize <= start.get()
+                || g.char_offset as usize >= end.get()
             {
                 continue;
             }
@@ -236,7 +237,12 @@ impl Page {
     /// Background rectangles for a highlight/marker over the char
     /// range, ready to insert at the front of `items` (behind the
     /// glyphs) or to draw as an overlay.
-    pub fn highlight_rects(&self, start: usize, end: usize, color: Color) -> Vec<RectPlacement> {
+    pub fn highlight_rects(
+        &self,
+        start: CharOffset,
+        end: CharOffset,
+        color: Color,
+    ) -> Vec<RectPlacement> {
         self.rects_for_range(start, end)
             .into_iter()
             .map(|r| RectPlacement::new(r.x, r.y, r.w, r.h, color))
@@ -296,7 +302,7 @@ pub struct LinkRect {
     /// Target chapter index for in-book links.
     pub chapter_index: Option<usize>,
     /// Target char offset inside the target chapter's plain text.
-    pub char_offset: Option<usize>,
+    pub char_offset: Option<CharOffset>,
 }
 
 /// One drawable element on a page.

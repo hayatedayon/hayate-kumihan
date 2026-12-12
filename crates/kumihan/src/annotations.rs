@@ -10,9 +10,9 @@
 //! counts, field lengths) because annotation files may come
 //! from sync/import and are untrusted input.
 
-use crate::cfi::{self, CfiPosition, CfiRange};
+use crate::cfi::{self, CfiRange};
 use crate::epub::{self, Book};
-use crate::{Color, Highlight};
+use crate::{BookPosition, CharOffset, Color, Highlight};
 
 pub const ANNOTATION_FORMAT_VERSION: u32 = 1;
 
@@ -91,7 +91,7 @@ impl Bookmark {
     pub fn at(
         book: &Book,
         chapter_index: usize,
-        char_offset: usize,
+        char_offset: CharOffset,
         id: impl Into<String>,
         label: impl Into<String>,
         created_at: impl Into<String>,
@@ -106,7 +106,7 @@ impl Bookmark {
         })
     }
 
-    pub fn resolve(&self, book: &Book) -> Option<CfiPosition> {
+    pub fn resolve(&self, book: &Book) -> Option<BookPosition> {
         cfi::resolve_cfi(book, &self.cfi)
     }
 }
@@ -116,8 +116,8 @@ impl Marker {
     /// the marked text when the span is within one chapter.
     pub fn for_range(
         book: &Book,
-        start: CfiPosition,
-        end: CfiPosition,
+        start: BookPosition,
+        end: BookPosition,
         id: impl Into<String>,
         color: Color,
         created_at: impl Into<String>,
@@ -126,8 +126,16 @@ impl Marker {
         let text = if start.chapter_index == end.chapter_index {
             book.chapters.get(start.chapter_index).map(|chapter| {
                 let plain: Vec<char> = epub::chapter_plain_text(chapter).chars().collect();
-                let lo = start.char_offset.min(end.char_offset).min(plain.len());
-                let hi = start.char_offset.max(end.char_offset).min(plain.len());
+                let lo = start
+                    .char_offset
+                    .min(end.char_offset)
+                    .get()
+                    .min(plain.len());
+                let hi = start
+                    .char_offset
+                    .max(end.char_offset)
+                    .get()
+                    .min(plain.len());
                 plain[lo..hi].iter().collect::<String>()
             })
         } else {
@@ -188,14 +196,14 @@ impl Marker {
             };
             let chapter_len = epub::chapter_plain_text(chapter).chars().count();
             let char_start = if chapter_index == start.chapter_index {
-                start.char_offset.min(chapter_len)
+                start.char_offset.min(CharOffset(chapter_len))
             } else {
-                0
+                CharOffset(0)
             };
             let char_end = if chapter_index == end.chapter_index {
-                end.char_offset.min(chapter_len)
+                end.char_offset.min(CharOffset(chapter_len))
             } else {
-                chapter_len
+                CharOffset(chapter_len)
             };
             if char_start < char_end {
                 out.push(Highlight {

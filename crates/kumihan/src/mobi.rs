@@ -17,6 +17,7 @@ use crate::epub::{
     Book, Chapter, Cover, Error, Metadata, PageProgressionDirection, Result, TocEntry,
 };
 use crate::formats::escape_html;
+use crate::location::CharOffset;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -1059,7 +1060,7 @@ fn ncx_toc(
             fragment: None,
             level: depth.min(10),
             chapter_index,
-            char_offset,
+            char_offset: char_offset.map(CharOffset),
             epub_type: None,
         });
         if toc.len() >= 10_000 {
