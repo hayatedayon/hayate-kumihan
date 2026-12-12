@@ -2679,15 +2679,30 @@ fn rst_underline_level(line: &str, min_len: usize) -> Option<usize> {
     })
 }
 
-/// `tex_arg` と同じ読み方で、最後の `}` の位置（`line` の先頭からのバイト数）を
-/// 呼び出し側が先に探しておけるようにした版。引数の中身を借りて返す。
-fn tex_arg_before<'a>(line: &'a str, command: &str, last_close: Option<usize>) -> Option<&'a str> {
+/// 各 `{` に対応する `}` の位置（バイト）。対応の取れない `{` は含まない。
+fn brace_matches(text: &str) -> std::collections::HashMap<usize, usize> {
+    let mut stack: Vec<usize> = Vec::new();
+    let mut matches = std::collections::HashMap::new();
+    for (i, b) in text.bytes().enumerate() {
+        match b {
+            b'{' => stack.push(i),
+            b'}' => {
+                if let Some(open) = stack.pop() {
+                    matches.insert(open, i);
+                }
+            }
+            _ => {}
+        }
+    }
+    matches
+}
+
+/// `\command{…}` / `\command*{…}` の `{` の位置（`line` の先頭からのバイト数）。
+fn tex_arg_open(line: &str, command: &str) -> Option<usize> {
     let rest = line.strip_prefix('\\')?.strip_prefix(command)?;
     let rest = rest.strip_prefix('*').unwrap_or(rest);
-    let inner = rest.strip_prefix('{')?;
-    let consumed = line.len() - inner.len();
-    let end = last_close?.checked_sub(consumed)?;
-    Some(inner[..end].trim())
+    rest.strip_prefix('{')?;
+    Some(line.len() - rest.len())
 }
 
 fn tex_arg(line: &str, command: &str) -> Option<String> {
@@ -2700,43 +2715,84 @@ fn tex_arg(line: &str, command: &str) -> Option<String> {
 
 /// 入れ子の `\textbf{…}` などを読む深さの上限。超えた分は、文字としてそのまま出す。
 const MAX_MARKUP_DEPTH: usize = 16;
-/// 1 回の変換（再帰を含む）で処理する文字の数の上限。入力の長さの 8 倍に 16 Ki を足した量
-/// （最大でも 4 Mi）で、普通の段落が数回の命令を含むときの処理量より十分に大きい。
+/// 行内記法の変換（再帰を含む 1 回分）の作業量の上限。`steps` は読んだ位置の数で、入力の長さに
+/// 「入力の長さの半分 + 32 Ki」を足した量（最大でも 4 Mi）。`bytes` は出す文字列の量で、
+/// 入力の長さの 2 倍 + 32 Ki。普通の段落が数回の命令を含むときの読み直しや、記法の印は
+/// これより十分に小さい。超えたら、深い所は残りを捨て、いちばん外側は残りを文字として出す。
 const MAX_MARKUP_STEPS: usize = 4 * 1024 * 1024;
+
+struct MarkupBudget {
+    steps: usize,
+    bytes: usize,
+}
+
+impl MarkupBudget {
+    fn spent(&self) -> bool {
+        self.steps == 0 || self.bytes == 0
+    }
+
+    /// `n` バイトを出す分を数える。足りなければ使い切って `false`。
+    fn charge(&mut self, n: usize) -> bool {
+        if n > self.bytes {
+            self.bytes = 0;
+            false
+        } else {
+            self.bytes -= n;
+            true
+        }
+    }
+}
 
 /// Inline markup for the lightweight dialects: `**bold**`,
 /// `*italic*` / `/italic/` (Org), ``code``, and TeX
 /// `\textbf{}` / `\emph{}` / `\texttt{}`. Everything else is
 /// escaped; no macro expansion beyond these.
 fn markup_inline(text: &str, kind: MarkupKind) -> String {
-    let steps = text
-        .len()
-        .saturating_mul(8)
-        .saturating_add(1 << 14)
-        .min(MAX_MARKUP_STEPS);
-    markup_inline_bounded(text, kind, 0, &mut steps.clone())
+    let mut budget = MarkupBudget {
+        steps: text
+            .len()
+            .saturating_add(text.len() / 2)
+            .saturating_add(32 * 1024)
+            .min(MAX_MARKUP_STEPS),
+        bytes: text.len().saturating_mul(2).saturating_add(32 * 1024),
+    };
+    markup_inline_bounded(text, kind, 0, &mut budget)
 }
 
-fn markup_inline_bounded(text: &str, kind: MarkupKind, depth: usize, steps: &mut usize) -> String {
+fn markup_inline_bounded(
+    text: &str,
+    kind: MarkupKind,
+    depth: usize,
+    budget: &mut MarkupBudget,
+) -> String {
     if depth > MAX_MARKUP_DEPTH {
         // 深すぎる入れ子は読まずに文字として出す。出す量も、作業量として数える。
-        *steps = steps.saturating_sub(text.len());
-        return escape_html(text);
+        budget.steps = budget.steps.saturating_sub(text.len());
+        return if budget.charge(text.len()) {
+            escape_html(text)
+        } else {
+            String::new()
+        };
     }
     let mut out = String::new();
     // 残りの文字列は、毎回コピーせず、位置（バイト）で持つ。
     let mut pos = 0usize;
-    // 最後の `}` の位置は、1 回だけ探す（`rest` の `rfind('}')` と同じ位置）。
-    let last_close = text.rfind('}');
+    // `{` と `}` の対応は、1 回だけ調べる。
+    let matches = if kind == MarkupKind::Tex {
+        brace_matches(text)
+    } else {
+        Default::default()
+    };
     while pos < text.len() {
-        if *steps == 0 {
-            // 作業量の上限に達したら、残りは文字として出す。
-            out.push_str(&escape_html(&text[pos..]));
+        if budget.spent() {
+            // 作業量の上限に達したら、いちばん外側だけが、残りを文字として出す。
+            if depth == 0 {
+                out.push_str(&escape_html(&text[pos..]));
+            }
             break;
         }
-        *steps -= 1;
+        budget.steps -= 1;
         let rest = &text[pos..];
-        let rest_close = last_close.filter(|&l| l >= pos).map(|l| l - pos);
         let first = rest.chars().next().unwrap_or(' ');
         let mut handled = false;
         if kind == MarkupKind::Tex && first == '\\' {
@@ -2747,14 +2803,22 @@ fn markup_inline_bounded(text: &str, kind: MarkupKind, depth: usize, steps: &mut
                 ("texttt", "code"),
                 ("underline", "u"),
             ] {
-                if let Some(inner) = tex_arg_before(rest, command, rest_close) {
-                    let consumed = rest.find('}').map(|p| p + 1).unwrap_or(rest.len());
-                    let inner = markup_inline_bounded(inner, kind, depth + 1, steps);
-                    out.push_str(&format!("<{tag}>{inner}</{tag}>"));
-                    pos += consumed;
-                    handled = true;
-                    break;
-                }
+                // 引数は、対応する `}` までを 1 つとして読む（以前は、最後の `}` までを内側とし、
+                // 読み進める量は最初の `}` で決めていたので、1 行に命令が 2 つ以上あると、
+                // 同じ文字列を何度も出した）。
+                let Some(open) = tex_arg_open(rest, command) else {
+                    continue;
+                };
+                let Some(&close) = matches.get(&(pos + open)) else {
+                    continue;
+                };
+                let inner = text[pos + open + 1..close].trim();
+                budget.charge(2 * tag.len() + 5);
+                let inner = markup_inline_bounded(inner, kind, depth + 1, budget);
+                out.push_str(&format!("<{tag}>{inner}</{tag}>"));
+                pos = close + 1;
+                handled = true;
+                break;
             }
             if handled {
                 continue;
@@ -2766,15 +2830,16 @@ fn markup_inline_bounded(text: &str, kind: MarkupKind, depth: usize, steps: &mut
                 .take_while(|c| c.is_ascii_alphabetic())
                 .count();
             if name_len > 0 {
-                let after = &rest[1 + name_len..];
-                let inner_end = rest_close.and_then(|l| l.checked_sub(1 + name_len + 1));
-                if let (Some(open), Some(end)) = (after.strip_prefix('{'), inner_end) {
-                    if end <= open.len() && after.starts_with('{') {
-                        let inner = &open[..end];
-                        out.push_str(&markup_inline_bounded(inner, kind, depth + 1, steps));
-                        pos += 1 + name_len + inner.len() + 2;
-                        continue;
-                    }
+                let open = pos + 1 + name_len;
+                if let Some(&close) = matches.get(&open) {
+                    out.push_str(&markup_inline_bounded(
+                        &text[open + 1..close],
+                        kind,
+                        depth + 1,
+                        budget,
+                    ));
+                    pos = close + 1;
+                    continue;
                 }
                 pos += 1 + name_len;
                 continue;
@@ -2787,6 +2852,7 @@ fn markup_inline_bounded(text: &str, kind: MarkupKind, depth: usize, steps: &mut
             if let Some(end) = found {
                 let inner = &rest[marker.len()..marker.len() + end];
                 if !inner.contains('\n') {
+                    budget.charge(inner.len() + 2 * tag.len() + 5);
                     out.push_str(&format!("<{tag}>{}</{tag}>", escape_html(inner)));
                     pos += marker.len() + inner.len() + marker.len();
                     handled = true;
@@ -2797,6 +2863,7 @@ fn markup_inline_bounded(text: &str, kind: MarkupKind, depth: usize, steps: &mut
         if handled {
             continue;
         }
+        budget.charge(first.len_utf8());
         out.push_str(&escape_html(&first.to_string()));
         pos += first.len_utf8();
     }
@@ -3535,7 +3602,17 @@ mod tests {
         let mut buf = Vec::new();
         fn go(buf: &mut Vec<usize>, alphabet: &[char], left: usize, count: &mut usize) {
             let text: String = buf.iter().map(|&i| alphabet[i]).collect();
+            // 変更前は、`{` と `}` の対応を取らず、1 行に `}` が 2 つ以上あると同じ文字列を
+            // 繰り返し出した（直した）。突き合わせるのは、`{…}` が高々 1 組で対応の取れた入力と、
+            // TeX 以外の記法。
+            let pairs = brace_matches(&text).len();
+            let braces_agree = pairs <= 1
+                && text.matches('{').count() == pairs
+                && text.matches('}').count() == pairs;
             for kind in [MarkupKind::Tex, MarkupKind::Org] {
+                if kind == MarkupKind::Tex && !braces_agree {
+                    continue;
+                }
                 assert_eq!(
                     markup_inline(&text, kind),
                     markup_inline_reference(&text, kind),
@@ -3555,9 +3632,8 @@ mod tests {
         go(&mut buf, &alphabet, 6, &mut count);
         assert!(count > 100_000);
         for text in [
-            r"\textbf{太字} と \emph{強調} と \texttt{code} です。",
-            r"\section{見出し} \unknown{引数} \unknown 本文 *em* **strong** ``code``",
-            r"\textbf{a \textit{b} c} d",
+            r"\textbf{太字} です。",
+            r"\section{見出し} 本文 *em* **strong** ``code``",
             "日本語の *強調* と **太字** と ``等幅`` の段落。",
         ] {
             for kind in [MarkupKind::Tex, MarkupKind::Org] {
@@ -3567,6 +3643,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn tex_commands_use_the_matching_brace() {
+        let tex = |t: &str| markup_inline(t, MarkupKind::Tex);
+        assert_eq!(
+            tex(r"\textbf{太字} と \emph{強調} と \texttt{code} です。"),
+            "<strong>太字</strong> と <em>強調</em> と <code>code</code> です。"
+        );
+        assert_eq!(
+            tex(r"\textbf{a \textit{b} c} d"),
+            "<strong>a <em>b</em> c</strong> d"
+        );
+        assert_eq!(tex(r"\unknown{引数} と \other{x}"), "引数 と x");
+        assert_eq!(tex(r"\textbf{閉じない"), "{閉じない");
     }
 
     #[test]

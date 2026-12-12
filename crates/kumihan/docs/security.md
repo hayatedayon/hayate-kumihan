@@ -40,7 +40,7 @@ EPUB は信頼できない入力として扱う。悪意ある本を開いても
 | MathML行列の巨大化 | `mtable` は64行×64列で打ち切り | `layout.rs` |
 | 青空文庫のテキスト | 1ファイル32MiB（zipの中も）。章は5000で止めて超えた分は最後の章につなげ、目次は2000項目まで。本文は必ずエスケープし、未知の注記は捨てる。挿絵は注記が指した項目だけを、先頭のバイトで画像と確かめてから、1枚64MiB・合計768MiBまで読む | `aozora/` |
 | 素のZIPの見分け | 項目2万、`.txt` 256、`.txt` を展開する合計64MiB・1つ32MiB。申告された大きさを信じず、読む量で止める | `formats.rs` `classify_zip` |
-| rst・Org・AsciiDoc・TeX の行内記法の爆発（入れ子の命令で出力が二次以上に増える） | rst・Org・AsciiDoc・TeX の行内の記法は、入れ子を 16 段までしか読まず、1 回の変換で処理する文字の数を「入力の長さの 8 倍 + 16 Ki（最大 4 Mi）」までにして、超えた分は記法を読まずに文字として出す | `formats.rs` `markup_inline` |
+| rst・Org・AsciiDoc・TeX の行内記法の爆発（入れ子の命令で出力が二次以上に増える） | rst・Org・AsciiDoc・TeX の行内の記法は、入れ子を 16 段までしか読まず、読む位置の数を「入力の長さの 1.5 倍 + 32 Ki（最大 4 Mi）」、出す文字列の量を「入力の長さの 2 倍 + 32 Ki」までにして、超えた分は記法を読まずに文字として出す（TeX の命令の引数は、対応する `}` までを 1 つとして読む） | `formats.rs` `markup_inline` |
 | 組版結果の巨大化 | 1 回の組版が出す表示リストの要素を 200 万で打ち切る（超えた分の章は落とし、そこまでのページを返す）。同じ上限を、組版の呼び出し全体と、1 つのブロックが作る項目の数の両方で調べ、ブロックの上限を超える本文は、その手前で切る。ページ数は 10 万。描画のページ Pixmap は 64 Mpx、効果用レイヤは 16 Mpx まで（超えたらページは 1x1 の白、効果は付けずに描く） | `layout.rs` `max_display_items` / `render-tiny-skia` |
 | 解析器・組版・描画での panic | 本を開く公開関数（`open_*`・`parse_*_book`・`list_renditions`・`open_book_info`・`load_book_resource`）は panic を `Error::Panicked`（メッセージ付き）にする。`Engine` の組版の入口は panic を受けて空のページ（固定レイアウトは空の 1 ページ）を返し、メッセージは `take_layout_errors` で取る。`Renderer::render` は 1x1 の白を返す。外部の解析器（lopdf・djvu-rs・rar-codec・sevenz-rust2・av1oxide）にも効く | `epub.rs` `guard` / `lib.rs` `catch_panic` |
 | Calibre の `metadata.db` | DB 512MiB、行100万、項目4MiB。読み取り専用の自前スキャナで、SQLite 本体もビューの関数も使わない。WAL は確定済みのフレームだけ当てる | `calibre.rs` |
