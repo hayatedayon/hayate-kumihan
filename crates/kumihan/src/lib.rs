@@ -679,13 +679,14 @@ impl Engine {
             .filter(|(_, chapter)| settings.non_linear.includes(chapter))
             .map(|(i, _)| i)
             .collect();
+        let book_fp = book_fingerprint(book);
         let misses: Vec<usize> = linear
             .iter()
             .copied()
             .filter(|&i| {
                 !self
                     .chapter_cache
-                    .contains_key(&self.chapter_cache_key(book, settings, i))
+                    .contains_key(&self.chapter_cache_key(book_fp, settings, i))
             })
             .collect();
         // 本全体で、復号する画像の合計に上限を置く（並列に組む各スレッドも同じ残りを使う）。
@@ -711,13 +712,13 @@ impl Engine {
                 self.layout_chapters_parallel(book, settings, &misses, threads, &shared_budget);
             for (chapter_index, pages) in misses.iter().zip(results) {
                 if let Some(pages) = pages {
-                    self.insert_cached_chapter(book, settings, *chapter_index, pages);
+                    self.insert_cached_chapter(book_fp, settings, *chapter_index, pages);
                 }
             }
         }
         let mut pages = Vec::new();
         for i in linear {
-            pages.extend(self.layout_chapter(book, i, settings));
+            pages.extend(self.layout_chapter_keyed(book, book_fp, i, settings));
         }
         pages
     }
@@ -814,9 +815,11 @@ impl Engine {
             .collect()
     }
 
+    /// `book_fingerprint` は本の中身を全部なめるので、呼ぶ側が 1 回の操作につき 1 回だけ
+    /// 計算して渡す（章ごとに計算すると、章の数 × 本の大きさの時間がかかる）。
     fn chapter_cache_key(
         &self,
-        book: &Book,
+        book_fingerprint: u64,
         settings: &LayoutSettings,
         chapter_index: usize,
     ) -> (u64, u64, usize) {
@@ -832,12 +835,12 @@ impl Engine {
             hl.char_end.hash(&mut h);
             hl.color.hash(&mut h);
         }
-        (book_fingerprint(book), h.finish(), chapter_index)
+        (book_fingerprint, h.finish(), chapter_index)
     }
 
     fn insert_cached_chapter(
         &mut self,
-        book: &Book,
+        book_fingerprint: u64,
         settings: &LayoutSettings,
         chapter_index: usize,
         pages: Vec<Page>,
@@ -858,7 +861,7 @@ impl Engine {
         if pages.len() <= MAX_CACHED_PAGES && image_bytes <= MAX_CACHED_IMAGE_BYTES {
             self.cached_page_total += pages.len();
             self.cached_image_bytes += image_bytes;
-            let key = self.chapter_cache_key(book, settings, chapter_index);
+            let key = self.chapter_cache_key(book_fingerprint, settings, chapter_index);
             self.chapter_cache.insert(key, std::sync::Arc::new(pages));
         }
     }
@@ -901,6 +904,22 @@ impl Engine {
         chapter_index: usize,
         settings: &LayoutSettings,
     ) -> Vec<Page> {
+        if !self.has_fonts() || chapter_index >= book.chapters.len() {
+            // 字体が無いときの報告も、範囲外の章の空の結果も、`layout_chapter_keyed` が返す。
+            return self.layout_chapter_keyed(book, 0, chapter_index, settings);
+        }
+        self.layout_chapter_keyed(book, book_fingerprint(book), chapter_index, settings)
+    }
+
+    /// 1 章を組む（キャッシュに無ければ）。章の組版が落ちても、その章を代わりの表示にして
+    /// 返す。`book_fingerprint` は呼ぶ側が計算して渡す。
+    fn layout_chapter_keyed(
+        &mut self,
+        book: &Book,
+        book_fingerprint: u64,
+        chapter_index: usize,
+        settings: &LayoutSettings,
+    ) -> Vec<Page> {
         if !self.has_fonts() {
             self.layout_errors.push(
                 "no fonts available: install a system font or load one with load_user_font_bytes"
@@ -911,7 +930,7 @@ impl Engine {
         if chapter_index >= book.chapters.len() {
             return Vec::new();
         }
-        let key = self.chapter_cache_key(book, settings, chapter_index);
+        let key = self.chapter_cache_key(book_fingerprint, settings, chapter_index);
         if let Some(pages) = self.chapter_cache.get(&key) {
             return (**pages).clone();
         }
@@ -936,7 +955,7 @@ impl Engine {
                 self.unavailable_chapter_pages(book, chapter_index, settings)
             }
         };
-        self.insert_cached_chapter(book, settings, chapter_index, pages.clone());
+        self.insert_cached_chapter(book_fingerprint, settings, chapter_index, pages.clone());
         pages
     }
 
@@ -4637,6 +4656,31 @@ mod coverage_tests {
                 "{file}: {name} の本体が守りの入口から始まっていない: {after:?}"
             );
         }
+    }
+
+    /// 本全体の組版は、章の数に関わらず、本の中身を全部なめる指紋の計算を一定の回数に抑える
+    /// （章ごとに計算すると、章の数 × 本の大きさの時間がかかる）。
+    #[test]
+    fn whole_book_layout_hashes_the_book_a_constant_number_of_times() {
+        let mut book = book_with("<p>最初の章です。</p>", "");
+        for i in 0..60 {
+            book.chapters.push(Chapter {
+                href: format!("c{i}.xhtml"),
+                xhtml: format!("<html><body><p>{i} 番目の章です。</p></body></html>"),
+                linear: true,
+                ..Default::default()
+            });
+        }
+        let settings = LayoutSettings {
+            max_layout_threads: 1,
+            ..LayoutSettings::default()
+        };
+        let mut engine = Engine::new();
+        cache::FINGERPRINT_CALLS.with(|c| c.set(0));
+        let pages = engine.layout(&book, &settings);
+        let calls = cache::FINGERPRINT_CALLS.with(|c| c.get());
+        assert!(pages.len() >= 61, "{}", pages.len());
+        assert_eq!(calls, 1, "指紋を {calls} 回計算した（章は 61）");
     }
 
     /// Glyph ranges from the shaper can end inside a multi-byte

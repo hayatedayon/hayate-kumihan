@@ -63,10 +63,18 @@ impl std::fmt::Display for CacheError {
 
 impl std::error::Error for CacheError {}
 
+// テスト用：`book_fingerprint` が本の中身を全部なめた回数（スレッドごと）。
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FINGERPRINT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Fingerprint of the book identity and chapter shape. Two
 /// different editions of a book (different chapter lengths)
 /// must not share a cache.
 pub fn book_fingerprint(book: &Book) -> u64 {
+    #[cfg(test)]
+    FINGERPRINT_CALLS.with(|c| c.set(c.get() + 1));
     let mut h = std::collections::hash_map::DefaultHasher::new();
     book.title.hash(&mut h);
     book.metadata.identifier.hash(&mut h);
