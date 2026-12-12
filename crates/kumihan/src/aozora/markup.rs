@@ -968,6 +968,10 @@ fn inline(line: &str, blocks: &mut Blocks, images: &mut Option<&mut ImageSource<
     });
 
     let mut ruby_base: Option<usize> = None;
+    // 閉じる記号（`》`・`］`）が見つからなかった位置。これ以降から探しても見つからないので、
+    // 閉じない記号が並ぶ行でも、記号ごとに行の終わりまで走査し直さない。
+    let mut no_ruby_close = Missing::default();
+    let mut no_note_close = Missing::default();
     let mut index = 0;
     while index < chars.len() {
         let ch = chars[index];
@@ -975,7 +979,7 @@ fn inline(line: &str, blocks: &mut Blocks, images: &mut Option<&mut ImageSource<
             ruby_base = Some(builder.plain.len());
             index += 1;
         } else if ch == '《' {
-            match find(&chars, index + 1, '》') {
+            match no_ruby_close.find(&chars, index + 1, '》') {
                 Some(end) => {
                     let reading: String = chars[index + 1..end].iter().collect();
                     let from = ruby_base
@@ -996,7 +1000,7 @@ fn inline(line: &str, blocks: &mut Blocks, images: &mut Option<&mut ImageSource<
             }
         } else if ch == '※' {
             // ※ は符号化で表せない文字の印で、記法が自分の記号をそのまま書くのにも使う。
-            if let Some((note, next)) = note_at(&chars, index + 1) {
+            if let Some((note, next)) = note_at(&chars, index + 1, &mut no_note_close) {
                 match gaiji(&note) {
                     Gaiji::Text(text) => text.chars().for_each(|ch| builder.text(ch)),
                     Gaiji::Described(html) => builder.content(&html),
@@ -1010,7 +1014,7 @@ fn inline(line: &str, blocks: &mut Blocks, images: &mut Option<&mut ImageSource<
                 index += 1;
             }
         } else if ch == '［' {
-            match note_at(&chars, index) {
+            match note_at(&chars, index, &mut no_note_close) {
                 Some((note, next)) => {
                     if let Some(html) = images
                         .as_mut()
@@ -1082,12 +1086,35 @@ fn inline(line: &str, blocks: &mut Blocks, images: &mut Option<&mut ImageSource<
 }
 
 /// `index` から始まる指示と、その終わり。
-fn note_at(chars: &[char], index: usize) -> Option<(String, usize)> {
+fn note_at(chars: &[char], index: usize, missing: &mut Missing) -> Option<(String, usize)> {
     if chars.get(index) != Some(&'［') || chars.get(index + 1) != Some(&'＃') {
         return None;
     }
-    let end = find(chars, index + 2, '］')?;
+    let end = missing.find(chars, index + 2, '］')?;
     Some((chars[index + 2..end].iter().collect(), end + 1))
+}
+
+/// 1 行の中で、ある記号が見つからなかった最初の位置。記号がその位置より後ろになければ、
+/// それより後ろから探しても見つからないので、走査をやめて「ない」を返す。
+struct Missing(usize);
+
+impl Default for Missing {
+    fn default() -> Self {
+        Missing(usize::MAX)
+    }
+}
+
+impl Missing {
+    fn find(&mut self, chars: &[char], from: usize, needle: char) -> Option<usize> {
+        if from >= self.0 {
+            return None;
+        }
+        let found = find(chars, from, needle);
+        if found.is_none() {
+            self.0 = from;
+        }
+        found
+    }
 }
 
 fn find(chars: &[char], from: usize, needle: char) -> Option<usize> {
@@ -1516,6 +1543,72 @@ mod tests {
         match pieces.into_iter().next() {
             Some(Piece::Paragraph(paragraph)) => paragraph.html(None),
             _ => String::new(),
+        }
+    }
+
+    #[test]
+    fn a_line_of_unclosed_marks_is_converted_in_linear_time() {
+        for mark in ["※［＃", "［＃", "《", "｜漢《かん》"] {
+            let line = mark.repeat(60_000);
+            let start = std::time::Instant::now();
+            let html = one(&line);
+            let took = start.elapsed();
+            assert!(!html.is_empty());
+            assert!(took < std::time::Duration::from_secs(5), "{mark}: {took:?}");
+        }
+    }
+
+    #[test]
+    fn unclosed_marks_are_read_as_text_and_closed_ones_as_before() {
+        // 閉じない記号は文字として残り、閉じるものがあれば今までどおり読まれる。
+        for (line, shown) in [
+            ("あ《い", "あ《い"),
+            ("あ［＃い", "あ［＃い"),
+            ("※［＃あ", "［＃あ"),
+        ] {
+            assert_eq!(one(line), format!("<p class=\"line\">{shown}</p>"));
+        }
+        assert!(one("漢《かん》字《じ").contains("<rt>かん</rt>"));
+        assert!(one("あ［＃い［＃改行］").contains("あ"));
+    }
+
+    /// `Missing` は、探す位置を前後どちらの順に呼ばれても、ふつうの探索と同じ答えを返す。
+    #[test]
+    fn missing_answers_like_a_plain_search_in_any_order() {
+        let alphabet = ['《', '》', '＃'];
+        let mut cases: Vec<Vec<char>> = vec![Vec::new()];
+        for _ in 0..7 {
+            let longer: Vec<Vec<char>> = cases
+                .iter()
+                .flat_map(|c| {
+                    alphabet.iter().map(move |&a| {
+                        let mut c = c.clone();
+                        c.push(a);
+                        c
+                    })
+                })
+                .collect();
+            for c in longer {
+                if !cases.contains(&c) {
+                    cases.push(c);
+                }
+            }
+        }
+        for chars in &cases {
+            for descending in [false, true] {
+                let mut missing = Missing::default();
+                let mut starts: Vec<usize> = (0..=chars.len() + 1).collect();
+                if descending {
+                    starts.reverse();
+                }
+                for from in starts {
+                    assert_eq!(
+                        missing.find(chars, from, '》'),
+                        find(chars, from, '》'),
+                        "{chars:?} from {from}"
+                    );
+                }
+            }
         }
     }
 
