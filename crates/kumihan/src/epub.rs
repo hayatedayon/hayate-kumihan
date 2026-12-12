@@ -89,6 +89,28 @@ pub(crate) fn guard<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     }
 }
 
+/// 戻り値が `Result` でない公開関数を守る。パニックしたら、`fallback` が作る
+/// 「何も見つからなかった」ときの値を返す。`guard` と同じ理由で
+/// `AssertUnwindSafe` は問題ない（引数は借りるだけで、途中の値は捨てる）。
+pub(crate) fn guarded<T>(fallback: impl FnOnce() -> T, f: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| fallback())
+}
+
+/// [`guarded`] の、空の値（`Default`）を返す形。
+pub(crate) fn guarded_default<T: Default>(f: impl FnOnce() -> T) -> T {
+    guarded(T::default, f)
+}
+
+/// エラーが文字列の `Result` を返す公開関数を守る。パニックは `Err` にする。
+pub(crate) fn guard_string<T>(
+    f: impl FnOnce() -> std::result::Result<T, String>,
+) -> std::result::Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(result) => result,
+        Err(payload) => Err(format!("panicked: {}", panic_message(payload.as_ref()))),
+    }
+}
+
 /// Test-only fault injection: makes a chosen entry point panic, to
 /// check that the guard turns it into an error.
 #[cfg(test)]
@@ -96,16 +118,27 @@ pub(crate) mod fault {
     use std::cell::Cell;
     thread_local! {
         static SITE: Cell<Option<&'static str>> = const { Cell::new(None) };
+        static ONCE: Cell<bool> = const { Cell::new(false) };
     }
     pub(crate) fn arm(site: &'static str) {
         SITE.with(|c| c.set(Some(site)));
+        ONCE.with(|c| c.set(false));
+    }
+    /// Like [`arm`], but only the first call to `check(site)` panics.
+    pub(crate) fn arm_once(site: &'static str) {
+        SITE.with(|c| c.set(Some(site)));
+        ONCE.with(|c| c.set(true));
     }
     pub(crate) fn disarm() {
         SITE.with(|c| c.set(None));
+        ONCE.with(|c| c.set(false));
     }
     /// Panics when `site` is the armed one.
     pub(crate) fn check(site: &'static str) {
         if SITE.with(|c| c.get()) == Some(site) {
+            if ONCE.with(|c| c.get()) {
+                SITE.with(|c| c.set(None));
+            }
             panic!("injected fault at {site}");
         }
     }
@@ -447,31 +480,35 @@ impl Book {
     /// Facts about one source image, for zoom display from the
     /// original bytes in [`Book::images`].
     pub fn image_info(&self, href: &str) -> Option<ImageInfo> {
-        let bytes = self.images.get(href)?;
-        let (width, height) = match image_dimensions(bytes) {
-            Some((w, h)) => (Some(w), Some(h)),
-            None => match svg_dimensions(bytes) {
+        crate::epub::guarded_default(|| {
+            let bytes = self.images.get(href)?;
+            let (width, height) = match image_dimensions(bytes) {
                 Some((w, h)) => (Some(w), Some(h)),
-                None => (None, None),
-            },
-        };
-        Some(ImageInfo {
-            href: href.to_string(),
-            media_type: guess_image_media_type(href, bytes),
-            byte_len: bytes.len(),
-            width,
-            height,
+                None => match svg_dimensions(bytes) {
+                    Some((w, h)) => (Some(w), Some(h)),
+                    None => (None, None),
+                },
+            };
+            Some(ImageInfo {
+                href: href.to_string(),
+                media_type: guess_image_media_type(href, bytes),
+                byte_len: bytes.len(),
+                width,
+                height,
+            })
         })
     }
 
     /// Facts about every image in the book, sorted by path.
     pub fn image_infos(&self) -> Vec<ImageInfo> {
-        let mut hrefs: Vec<&String> = self.images.keys().collect();
-        hrefs.sort();
-        hrefs
-            .into_iter()
-            .filter_map(|href| self.image_info(href))
-            .collect()
+        crate::epub::guarded_default(|| {
+            let mut hrefs: Vec<&String> = self.images.keys().collect();
+            hrefs.sort();
+            hrefs
+                .into_iter()
+                .filter_map(|href| self.image_info(href))
+                .collect()
+        })
     }
 
     /// Cover image bytes, when a cover is declared and present.
@@ -4653,7 +4690,11 @@ pub(crate) fn mathml_to_text(markup: &str) -> String {
 
 /// Plain text of one chapter, for search and position anchoring.
 pub fn chapter_plain_text(chapter: &Chapter) -> String {
-    parse_chapter(&chapter.xhtml, &chapter.href).plain_text
+    crate::epub::guarded_default(|| {
+        #[cfg(test)]
+        fault::check("content");
+        parse_chapter(&chapter.xhtml, &chapter.href).plain_text
+    })
 }
 
 /// Extract blocks of inline content (text, ruby, images) from an XHTML
@@ -4661,7 +4702,7 @@ pub fn chapter_plain_text(chapter: &Chapter) -> String {
 /// resolve relative image sources. Deliberately minimal: no nested-block
 /// layout; block tags simply delimit blocks and carry tag/class for CSS.
 pub fn parse_blocks(xhtml: &str, chapter_href: &str) -> Vec<Block> {
-    parse_chapter(xhtml, chapter_href).blocks
+    crate::epub::guarded_default(|| parse_chapter(xhtml, chapter_href).blocks)
 }
 
 /// Parse all attributes out of a raw tag body (capped).
@@ -5130,19 +5171,31 @@ pub(crate) fn parse_chapter_anchors(xhtml: &str, chapter_href: &str) -> HashMap<
 
 /// Like [`parse_blocks`], plus plain text and `id` anchors.
 pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
-    parse_chapter_inner(
-        xhtml,
-        chapter_href,
-        ParseChapterOpts {
-            relations: Some(crate::css::SelectorRelations::all()),
-            build_plain_text: true,
-            build_semantics: true,
-            build_blocks: true,
+    crate::epub::guarded(
+        || ParsedChapter {
+            blocks: Vec::new(),
+            plain_text: String::new(),
+            anchors: HashMap::new(),
+            semantics: Vec::new(),
+        },
+        || {
+            parse_chapter_inner(
+                xhtml,
+                chapter_href,
+                ParseChapterOpts {
+                    relations: Some(crate::css::SelectorRelations::all()),
+                    build_plain_text: true,
+                    build_semantics: true,
+                    build_blocks: true,
+                },
+            )
         },
     )
 }
 
 fn parse_chapter_inner(xhtml: &str, chapter_href: &str, opts: ParseChapterOpts) -> ParsedChapter {
+    #[cfg(test)]
+    fault::check("content");
     // epub:switch branch selection, epub:trigger and
     // <template> removal happen before both passes so their
     // element sequences stay aligned.

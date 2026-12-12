@@ -202,12 +202,14 @@ fn typed_notes(chapter_index: usize, parsed: &ParsedChapter) -> Vec<Footnote> {
 /// notes in non-linear chapters (the usual home of endnotes)
 /// and `noteref` targets that carry no note `epub:type`.
 pub fn footnotes(book: &Book) -> Vec<Footnote> {
-    let parsed: Vec<ParsedChapter> = book
-        .chapters
-        .iter()
-        .map(|c| parse_chapter(&c.xhtml, &c.href))
-        .collect();
-    collect_footnotes(book, &parsed)
+    crate::epub::guarded_default(|| {
+        let parsed: Vec<ParsedChapter> = book
+            .chapters
+            .iter()
+            .map(|c| parse_chapter(&c.xhtml, &c.href))
+            .collect();
+        collect_footnotes(book, &parsed)
+    })
 }
 
 fn collect_footnotes(book: &Book, parsed: &[ParsedChapter]) -> Vec<Footnote> {
@@ -363,82 +365,86 @@ fn resolve_target(
 /// `epub:type="noteref"`; plain links to a note body are also
 /// reported (books that omit the type on the reference).
 pub fn note_references(book: &Book) -> Vec<NoteReference> {
-    let parsed: Vec<ParsedChapter> = book
-        .chapters
-        .iter()
-        .map(|c| parse_chapter(&c.xhtml, &c.href))
-        .collect();
-    let notes = collect_footnotes(book, &parsed);
-    let mut refs = raw_references(book, &parsed);
-    // Plain links whose target is a note body.
-    for (ci, chapter) in parsed.iter().enumerate() {
-        for block in &chapter.blocks {
-            for inline in &block.inlines {
-                let (label, ctx) = match inline {
-                    Inline::Text { text, ctx, .. } => (text.clone(), ctx),
-                    Inline::Ruby { base, ctx, .. } => (base.clone(), ctx),
-                    _ => continue,
-                };
-                let Some(href) = &ctx.link else { continue };
-                if ctx.has_epub_type("noteref") {
-                    continue;
+    crate::epub::guarded_default(|| {
+        let parsed: Vec<ParsedChapter> = book
+            .chapters
+            .iter()
+            .map(|c| parse_chapter(&c.xhtml, &c.href))
+            .collect();
+        let notes = collect_footnotes(book, &parsed);
+        let mut refs = raw_references(book, &parsed);
+        // Plain links whose target is a note body.
+        for (ci, chapter) in parsed.iter().enumerate() {
+            for block in &chapter.blocks {
+                for inline in &block.inlines {
+                    let (label, ctx) = match inline {
+                        Inline::Text { text, ctx, .. } => (text.clone(), ctx),
+                        Inline::Ruby { base, ctx, .. } => (base.clone(), ctx),
+                        _ => continue,
+                    };
+                    let Some(href) = &ctx.link else { continue };
+                    if ctx.has_epub_type("noteref") {
+                        continue;
+                    }
+                    let start = inline.char_offset();
+                    if refs
+                        .iter()
+                        .any(|r| r.chapter_index == ci && r.char_start == start)
+                    {
+                        continue;
+                    }
+                    let (target_chapter, target_offset) = resolve_target(book, &parsed, href);
+                    let (Some(tc), Some(to)) = (target_chapter, target_offset) else {
+                        continue;
+                    };
+                    let hits_note = notes
+                        .iter()
+                        .any(|n| n.chapter_index == tc && to >= n.char_start && to <= n.char_end);
+                    if !hits_note || refs.len() >= MAX_NOTES {
+                        continue;
+                    }
+                    refs.push(NoteReference {
+                        chapter_index: ci,
+                        char_start: start,
+                        char_end: start + inline.char_len(),
+                        label,
+                        href: href.clone(),
+                        target_chapter,
+                        target_offset,
+                        note: None,
+                    });
                 }
-                let start = inline.char_offset();
-                if refs
-                    .iter()
-                    .any(|r| r.chapter_index == ci && r.char_start == start)
-                {
-                    continue;
-                }
-                let (target_chapter, target_offset) = resolve_target(book, &parsed, href);
-                let (Some(tc), Some(to)) = (target_chapter, target_offset) else {
-                    continue;
-                };
-                let hits_note = notes
-                    .iter()
-                    .any(|n| n.chapter_index == tc && to >= n.char_start && to <= n.char_end);
-                if !hits_note || refs.len() >= MAX_NOTES {
-                    continue;
-                }
-                refs.push(NoteReference {
-                    chapter_index: ci,
-                    char_start: start,
-                    char_end: start + inline.char_len(),
-                    label,
-                    href: href.clone(),
-                    target_chapter,
-                    target_offset,
-                    note: None,
-                });
             }
         }
-    }
-    refs.sort_by_key(|r| (r.chapter_index, r.char_start));
-    for reference in &mut refs {
-        if let (Some(tc), Some(to)) = (reference.target_chapter, reference.target_offset) {
-            reference.note = notes
-                .iter()
-                .find(|n| n.chapter_index == tc && to >= n.char_start && to <= n.char_end)
-                .cloned();
+        refs.sort_by_key(|r| (r.chapter_index, r.char_start));
+        for reference in &mut refs {
+            if let (Some(tc), Some(to)) = (reference.target_chapter, reference.target_offset) {
+                reference.note = notes
+                    .iter()
+                    .find(|n| n.chapter_index == tc && to >= n.char_start && to <= n.char_end)
+                    .cloned();
+            }
         }
-    }
-    refs
+        refs
+    })
 }
 
 /// The note body a link points at, for popup display when the
 /// host activates a [`crate::LinkRect`]. `href` is the resolved
 /// target as carried on the link rectangle.
 pub fn footnote_for_href(book: &Book, href: &str) -> Option<Footnote> {
-    let parsed: Vec<ParsedChapter> = book
-        .chapters
-        .iter()
-        .map(|c| parse_chapter(&c.xhtml, &c.href))
-        .collect();
-    let (target_chapter, target_offset) = resolve_target(book, &parsed, href);
-    let (tc, to) = (target_chapter?, target_offset?);
-    collect_footnotes(book, &parsed)
-        .into_iter()
-        .find(|n| n.chapter_index == tc && to >= n.char_start && to <= n.char_end)
+    crate::epub::guarded_default(|| {
+        let parsed: Vec<ParsedChapter> = book
+            .chapters
+            .iter()
+            .map(|c| parse_chapter(&c.xhtml, &c.href))
+            .collect();
+        let (target_chapter, target_offset) = resolve_target(book, &parsed, href);
+        let (tc, to) = (target_chapter?, target_offset?);
+        collect_footnotes(book, &parsed)
+            .into_iter()
+            .find(|n| n.chapter_index == tc && to >= n.char_start && to <= n.char_end)
+    })
 }
 
 #[cfg(test)]

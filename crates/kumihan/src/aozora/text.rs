@@ -173,19 +173,21 @@ pub(super) fn decode(bytes: &[u8]) -> String {
 /// then ISO-2022-JP escape detection, else Shift_JIS. (A general
 /// text decoder: the other plain-text formats use it too.)
 pub fn decode_text_bytes(bytes: &[u8]) -> String {
-    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        return String::from_utf8_lossy(rest).into_owned();
-    }
-    if bytes.starts_with(&[0xFF, 0xFE]) {
-        return encoding_rs::UTF_16LE.decode(bytes).0.into_owned();
-    }
-    if bytes.starts_with(&[0xFE, 0xFF]) {
-        return encoding_rs::UTF_16BE.decode(bytes).0.into_owned();
-    }
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        return text.to_string();
-    }
-    detect_japanese(bytes)
+    crate::epub::guarded_default(|| {
+        if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+            return String::from_utf8_lossy(rest).into_owned();
+        }
+        if bytes.starts_with(&[0xFF, 0xFE]) {
+            return encoding_rs::UTF_16LE.decode(bytes).0.into_owned();
+        }
+        if bytes.starts_with(&[0xFE, 0xFF]) {
+            return encoding_rs::UTF_16BE.decode(bytes).0.into_owned();
+        }
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return text.to_string();
+        }
+        detect_japanese(bytes)
+    })
 }
 
 /// UTF-8 でも UTF-16 でもないバイト列を、ISO-2022-JP のエスケープがあればそれで、

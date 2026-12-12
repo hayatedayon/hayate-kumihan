@@ -479,63 +479,67 @@ impl Engine {
     /// Oversized or unparseable input is an error, never a
     /// panic. The same bytes loaded twice register once.
     pub fn load_user_font_bytes(&mut self, bytes: &[u8]) -> Result<Vec<String>, String> {
-        use std::hash::{Hash, Hasher};
-        const MAX_USER_FONT_BYTES: usize = 64 * 1024 * 1024;
-        if bytes.is_empty() || bytes.len() > MAX_USER_FONT_BYTES {
-            return Err("font size out of range".to_string());
-        }
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        bytes.hash(&mut hasher);
-        let hash = hasher.finish();
-        if let Some((family, _, _)) = self.loaded_fonts.get(&hash) {
-            return Ok(vec![family.clone()]);
-        }
-        let sfnt = if bytes.starts_with(b"wOFF") {
-            decode_woff(bytes).ok_or("invalid WOFF font")?
-        } else if bytes.starts_with(b"wOF2") {
-            decode_woff2(bytes).ok_or("invalid WOFF2 font")?
-        } else {
-            bytes.to_vec()
-        };
-        let ids = self
-            .font_system
-            .db_mut()
-            .load_font_source(cosmic_text::fontdb::Source::Binary(std::sync::Arc::new(
-                sfnt,
-            )));
-        let mut families: Vec<String> = Vec::new();
-        for id in &ids {
-            if let Some(face) = self.font_system.db().face(*id) {
-                for (family, _) in &face.families {
-                    if !families.contains(family) {
-                        families.push(family.clone());
+        crate::epub::guard_string(|| {
+            use std::hash::{Hash, Hasher};
+            const MAX_USER_FONT_BYTES: usize = 64 * 1024 * 1024;
+            if bytes.is_empty() || bytes.len() > MAX_USER_FONT_BYTES {
+                return Err("font size out of range".to_string());
+            }
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            bytes.hash(&mut hasher);
+            let hash = hasher.finish();
+            if let Some((family, _, _)) = self.loaded_fonts.get(&hash) {
+                return Ok(vec![family.clone()]);
+            }
+            let sfnt = if bytes.starts_with(b"wOFF") {
+                decode_woff(bytes).ok_or("invalid WOFF font")?
+            } else if bytes.starts_with(b"wOF2") {
+                decode_woff2(bytes).ok_or("invalid WOFF2 font")?
+            } else {
+                bytes.to_vec()
+            };
+            let ids =
+                self.font_system
+                    .db_mut()
+                    .load_font_source(cosmic_text::fontdb::Source::Binary(std::sync::Arc::new(
+                        sfnt,
+                    )));
+            let mut families: Vec<String> = Vec::new();
+            for id in &ids {
+                if let Some(face) = self.font_system.db().face(*id) {
+                    for (family, _) in &face.families {
+                        if !families.contains(family) {
+                            families.push(family.clone());
+                        }
                     }
                 }
             }
-        }
-        if families.is_empty() {
-            return Err("no usable font face in input".to_string());
-        }
-        // A new face can change fallback shaping under the
-        // same settings; cached pages may be stale.
-        self.clear_layout_cache();
-        if let Some(first) = ids.first().and_then(|id| self.font_system.db().face(*id)) {
-            self.loaded_fonts.insert(
-                hash,
-                (
-                    families[0].clone(),
-                    first.weight.0,
-                    first.style != cosmic_text::fontdb::Style::Normal,
-                ),
-            );
-        }
-        Ok(families)
+            if families.is_empty() {
+                return Err("no usable font face in input".to_string());
+            }
+            // A new face can change fallback shaping under the
+            // same settings; cached pages may be stale.
+            self.clear_layout_cache();
+            if let Some(first) = ids.first().and_then(|id| self.font_system.db().face(*id)) {
+                self.loaded_fonts.insert(
+                    hash,
+                    (
+                        families[0].clone(),
+                        first.weight.0,
+                        first.style != cosmic_text::fontdb::Style::Normal,
+                    ),
+                );
+            }
+            Ok(families)
+        })
     }
 
     /// [`Engine::load_user_font_bytes`] from a file path.
     pub fn load_user_font_file(&mut self, path: impl AsRef<Path>) -> Result<Vec<String>, String> {
-        let bytes = std::fs::read(path.as_ref()).map_err(|e| e.to_string())?;
-        self.load_user_font_bytes(&bytes)
+        crate::epub::guard_string(|| {
+            let bytes = std::fs::read(path.as_ref()).map_err(|e| e.to_string())?;
+            self.load_user_font_bytes(&bytes)
+        })
     }
 
     /// Family names currently available to typesetting
@@ -911,14 +915,66 @@ impl Engine {
         if let Some(pages) = self.chapter_cache.get(&key) {
             return (**pages).clone();
         }
-        let pages = layout::layout_chapter(
-            &mut self.font_system,
-            book,
-            chapter_index,
-            settings,
-            &self.font_aliases,
-        );
+        // 1 つの章の組版が落ちても、本全体を 0 ページにしない。落ちた章は
+        // 「表示できません」の代わりの表示にして、残りの章は組む。
+        let laid_out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            layout::layout_chapter(
+                &mut self.font_system,
+                book,
+                chapter_index,
+                settings,
+                &self.font_aliases,
+            )
+        }));
+        let pages = match laid_out {
+            Ok(pages) => pages,
+            Err(payload) => {
+                self.layout_errors.push(format!(
+                    "layout_chapter {chapter_index}: {}",
+                    epub::panic_message(payload.as_ref())
+                ));
+                self.unavailable_chapter_pages(book, chapter_index, settings)
+            }
+        };
         self.insert_cached_chapter(book, settings, chapter_index, pages.clone());
+        pages
+    }
+
+    /// 組版が落ちた章の代わりに出す、「この章は表示できません」の 1 ページ。
+    /// 代わりの組版も落ちたときは、章の番号だけを持つ空白のページにする。
+    fn unavailable_chapter_pages(
+        &mut self,
+        book: &Book,
+        chapter_index: usize,
+        settings: &LayoutSettings,
+    ) -> Vec<Page> {
+        let notice = Book {
+            vertical: book.vertical,
+            page_progression: book.page_progression,
+            chapters: vec![Chapter {
+                href: "unavailable.xhtml".to_string(),
+                xhtml: "<html><body><p>この章は表示できません。</p></body></html>".to_string(),
+                linear: true,
+                ..Default::default()
+            }],
+            ..Book::default()
+        };
+        let laid_out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            layout::layout_chapter(
+                &mut self.font_system,
+                &notice,
+                0,
+                settings,
+                &self.font_aliases,
+            )
+        }));
+        let mut pages = laid_out.unwrap_or_default();
+        if pages.is_empty() {
+            pages.push(blank_page(settings));
+        }
+        for page in &mut pages {
+            page.chapter_index = chapter_index;
+        }
         pages
     }
 
@@ -4376,7 +4432,9 @@ mod coverage_tests {
         epub::fault::arm("layout");
         let pages = engine.layout(&book, &LayoutSettings::default());
         epub::fault::disarm();
-        assert!(pages.is_empty());
+        // 章の組版が落ちても、その章は 1 ページの代わりの表示になる（本全体は 0 ページにならない）。
+        assert_eq!(pages.len(), 1);
+        assert!(pages[0].items.is_empty(), "代わりの表示も落ちたときは空白");
         let errors = engine.take_layout_errors();
         assert!(!errors.is_empty(), "the caught panic is reported");
         assert!(errors
@@ -4387,6 +4445,198 @@ mod coverage_tests {
         assert!(!pages.is_empty(), "engine is usable after a caught panic");
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// 1 つの章の組版が落ちても、その章だけが「表示できません」の代わりの表示になり、
+    /// ほかの章は組まれる（以前は本全体が 0 ページになった）。
+    #[test]
+    fn a_chapter_that_cannot_be_laid_out_is_replaced_and_the_rest_is_kept() {
+        let mut book = book_with("<p>最初の章です。</p>", "");
+        for text in ["二つ目の章です。", "三つ目の章です。"] {
+            book.chapters.push(Chapter {
+                href: format!("{text}.xhtml"),
+                xhtml: format!("<html><body><p>{text}</p></body></html>"),
+                linear: true,
+                ..Default::default()
+            });
+        }
+        let settings = LayoutSettings {
+            max_layout_threads: 1,
+            ..LayoutSettings::default()
+        };
+        let mut engine = Engine::new();
+        epub::fault::arm_once("layout");
+        let pages = engine.layout(&book, &settings);
+        epub::fault::disarm();
+        let errors = engine.take_layout_errors();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("layout_chapter 0"), "{errors:?}");
+        let chapters: Vec<usize> = pages.iter().map(|p| p.chapter_index).collect();
+        assert_eq!(chapters, vec![0, 1, 2], "章ごとに 1 ページ");
+        assert!(page_text(&pages[..1]).contains("この章は表示できません"));
+        assert!(page_text(&pages[1..2]).contains("二つ目"));
+        assert!(page_text(&pages[2..]).contains("三つ目"));
+        // 同じ設定で組み直しても、代わりの表示は変わらない（キャッシュされる）。
+        let again = engine.layout(&book, &settings);
+        assert_eq!(again.len(), 3);
+        assert!(engine.take_layout_errors().is_empty());
+    }
+
+    /// 本の中身を解析する公開関数は、中で落ちても呼ぶ側へ panic を出さず、
+    /// 空の結果（または `Err`）を返す。解析の入口で落ちるように仕掛けて、全部を通す。
+    #[test]
+    fn public_functions_that_read_a_book_return_instead_of_panicking() {
+        let book = book_with("<p>本文です。</p><p><a href=\"#a\">注</a></p>", "");
+        let engine = Engine::new();
+        let settings = LayoutSettings::default();
+        let options = SearchOptions::default();
+        let regex = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
+        let chapter = &book.chapters[0];
+        epub::fault::arm("content");
+        let _ = epub::chapter_plain_text(chapter);
+        let _ = epub::parse_blocks(&chapter.xhtml, &chapter.href);
+        let _ = epub::parse_chapter(&chapter.xhtml, &chapter.href);
+        let _ = reader_chapter_text(chapter);
+        let _ = reader_text_of_xhtml(&chapter.xhtml);
+        let _ = TextPositionMap::new(chapter);
+        let _ = engine.search(&book, "本文");
+        let _ = engine.search_with_options(&book, "本.", &regex);
+        let _ = search_book(&book, "本文", &options);
+        let _ = engine.selected_text(&book, 0, 0, 2);
+        let _ = footnotes(&book);
+        let _ = note_references(&book);
+        let _ = footnote_for_href(&book, "c.xhtml#a");
+        let _ = engine.footnotes(&book);
+        let _ = book_stats(&book);
+        let _ = book_links(&book);
+        let _ = external_links(&book);
+        let _ = book_images(&book);
+        let _ = is_image_only_chapter(&book, 0);
+        let _ = image_only_chapters(&book);
+        let _ = cfi_for_position(&book, 0, 1);
+        let _ = cfi_for_position_with_text_assertion(&book, 0, 1, 3);
+        let _ = engine.cfi_for_position(&book, 0, 1);
+        let _ = engine.resolve_cfi(&book, "epubcfi(/6/2!/4/2)");
+        let _ = accessibility_tree(&book, 0);
+        let _ = speech_segments(&book, 0);
+        let _ = page_excerpt(&book, 0, 0);
+        let _ = bookmark_heading(&book, 0, 0);
+        let _ = dictionary_context(&book, 0, 0, 2, 3);
+        let _ = dictionary_lookup(&book, 0, 0, 3);
+        let _ = export_text(&book);
+        let _ = book_ssml(&book);
+        let _ = chapter_ssml(&book, 0);
+        let _ = stats_json(&book);
+        let _ = export_calibre_opf(&book);
+        let _ = export_epub(&book);
+        let _ = export_docx(&book);
+        let _ = export_pdf(&book);
+        let _ = export_mobi(&book);
+        let _ = export_cbz(&book);
+        let mut engine = Engine::new();
+        let pages = engine.layout(&book, &settings);
+        let _ = page_labels(&book, &pages);
+        epub::fault::disarm();
+    }
+
+    /// 本の中身を読む公開関数の本体が、守りの入口（`guard*`）から始まっていること。
+    /// 公開関数を足したら、ここに加えて同じ入口を通す。
+    #[test]
+    fn functions_that_read_a_book_start_inside_a_guard() {
+        let sources: [(&str, &str); 14] = [
+            ("epub.rs", include_str!("epub.rs")),
+            ("compat.rs", include_str!("compat.rs")),
+            ("search.rs", include_str!("search.rs")),
+            ("notes.rs", include_str!("notes.rs")),
+            ("catalog.rs", include_str!("catalog.rs")),
+            ("cfi.rs", include_str!("cfi.rs")),
+            ("assist.rs", include_str!("assist.rs")),
+            ("reading.rs", include_str!("reading.rs")),
+            ("export.rs", include_str!("export.rs")),
+            ("calibre.rs", include_str!("calibre.rs")),
+            ("formats.rs", include_str!("formats.rs")),
+            ("aozora/mod.rs", include_str!("aozora/mod.rs")),
+            ("aozora/text.rs", include_str!("aozora/text.rs")),
+            ("lazy.rs", include_str!("lazy.rs")),
+        ];
+        let guarded: &[(&str, &str)] = &[
+            ("epub.rs", "chapter_plain_text"),
+            ("epub.rs", "parse_blocks"),
+            ("epub.rs", "parse_chapter"),
+            ("epub.rs", "image_info"),
+            ("epub.rs", "image_infos"),
+            ("compat.rs", "reader_chapter_text"),
+            ("compat.rs", "reader_text_of_xhtml"),
+            ("search.rs", "search_book"),
+            ("notes.rs", "footnotes"),
+            ("notes.rs", "note_references"),
+            ("notes.rs", "footnote_for_href"),
+            ("catalog.rs", "book_stats_at_speed"),
+            ("catalog.rs", "book_links"),
+            ("catalog.rs", "external_links"),
+            ("catalog.rs", "book_images"),
+            ("catalog.rs", "is_image_only_chapter"),
+            ("catalog.rs", "image_only_chapters"),
+            ("catalog.rs", "fixed_layout_spread_page"),
+            ("catalog.rs", "fixed_layout_spread_pages"),
+            ("catalog.rs", "fixed_layout_single_page"),
+            ("cfi.rs", "cfi_for_position"),
+            ("cfi.rs", "cfi_for_position_with_text_assertion"),
+            ("cfi.rs", "cfi_for_range"),
+            ("cfi.rs", "resolve_cfi"),
+            ("cfi.rs", "resolve_cfi_range"),
+            ("assist.rs", "accessibility_tree"),
+            ("assist.rs", "dictionary_lookup"),
+            ("reading.rs", "speech_segments"),
+            ("reading.rs", "speech_segments_text"),
+            ("reading.rs", "page_excerpt"),
+            ("reading.rs", "bookmark_heading"),
+            ("reading.rs", "dictionary_context"),
+            ("reading.rs", "page_labels"),
+            ("export.rs", "chapter_ssml"),
+            ("export.rs", "book_ssml"),
+            ("export.rs", "stats_json_from"),
+            ("export.rs", "export_text"),
+            ("export.rs", "export_calibre_opf"),
+            ("export.rs", "cover_image"),
+            ("export.rs", "cover_thumbnail_png"),
+            ("export.rs", "page_thumbnail_png"),
+            ("export.rs", "image_thumbnail_png"),
+            ("export.rs", "export_epub"),
+            ("export.rs", "export_cbz"),
+            ("export.rs", "export_docx"),
+            ("export.rs", "export_mobi"),
+            ("export.rs", "export_pdf"),
+            ("export.rs", "parse_opds_catalog"),
+            ("export.rs", "parse_opds2_catalog"),
+            ("calibre.rs", "parse_calibre_library"),
+            ("calibre.rs", "open_calibre_library"),
+            ("formats.rs", "parse_html_book"),
+            ("formats.rs", "parse_markdown_book"),
+            ("formats.rs", "parse_fb2_book"),
+            ("formats.rs", "parse_markup_book"),
+            ("aozora/mod.rs", "parse_aozora_text"),
+            ("aozora/text.rs", "decode_text_bytes"),
+            ("lazy.rs", "load_chapter_xhtml"),
+        ];
+        for (file, name) in guarded {
+            let source = sources.iter().find(|(f, _)| f == file).expect(file).1;
+            let head = format!("pub fn {name}(");
+            let at = source
+                .find(&head)
+                .unwrap_or_else(|| panic!("{file}: {name} がない"));
+            // 引数の並びが終わって本体の `{` が来るまでを飛ばし、本体の最初の行を見る。
+            let body = &source[at..];
+            let open = body.find(" {\n").expect(name);
+            let after = body[open..].lines().nth(1).unwrap_or("");
+            assert!(
+                after.trim_start().starts_with("crate::epub::guard"),
+                "{file}: {name} の本体が守りの入口から始まっていない: {after:?}"
+            );
+        }
     }
 
     /// Glyph ranges from the shaper can end inside a multi-byte

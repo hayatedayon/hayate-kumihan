@@ -455,172 +455,176 @@ impl Table {
 /// into books with formats and cover paths relative to the
 /// library root.
 pub fn parse_calibre_library(db: &[u8], wal: Option<&[u8]>) -> Result<Vec<CalibreBook>, String> {
-    let sqlite = Sqlite::open(db, wal)?;
-    let schema = sqlite.scan_table(1)?;
-    let mut tables: HashMap<String, Table> = HashMap::new();
-    for (_, values) in &schema {
-        let kind = values.first().and_then(|v| v.as_text()).unwrap_or_default();
-        let name = values.get(1).and_then(|v| v.as_text()).unwrap_or_default();
-        let root = values.get(3).and_then(|v| v.as_i64()).unwrap_or(0);
-        let sql = values.get(4).and_then(|v| v.as_text()).unwrap_or_default();
-        if kind != "table" || root <= 0 || name.starts_with("sqlite_") {
-            continue;
+    crate::epub::guard_string(|| {
+        let sqlite = Sqlite::open(db, wal)?;
+        let schema = sqlite.scan_table(1)?;
+        let mut tables: HashMap<String, Table> = HashMap::new();
+        for (_, values) in &schema {
+            let kind = values.first().and_then(|v| v.as_text()).unwrap_or_default();
+            let name = values.get(1).and_then(|v| v.as_text()).unwrap_or_default();
+            let root = values.get(3).and_then(|v| v.as_i64()).unwrap_or(0);
+            let sql = values.get(4).and_then(|v| v.as_text()).unwrap_or_default();
+            if kind != "table" || root <= 0 || name.starts_with("sqlite_") {
+                continue;
+            }
+            let rows = sqlite.scan_table(root as u32)?;
+            tables.insert(
+                name,
+                Table {
+                    columns: parse_columns(&sql),
+                    rows,
+                },
+            );
         }
-        let rows = sqlite.scan_table(root as u32)?;
-        tables.insert(
-            name,
-            Table {
-                columns: parse_columns(&sql),
-                rows,
-            },
-        );
-    }
-    let books_table = tables.get("books").ok_or("calibre books table")?;
+        let books_table = tables.get("books").ok_or("calibre books table")?;
 
-    // Lookup helpers over link tables.
-    let names_by_id = |table: &str, column: &str| -> HashMap<i64, String> {
-        let mut map = HashMap::new();
-        if let Some(t) = tables.get(table) {
-            for row in &t.rows {
-                if let Some(name) = t.text(row, column) {
-                    map.insert(t.id_of(row), name);
+        // Lookup helpers over link tables.
+        let names_by_id = |table: &str, column: &str| -> HashMap<i64, String> {
+            let mut map = HashMap::new();
+            if let Some(t) = tables.get(table) {
+                for row in &t.rows {
+                    if let Some(name) = t.text(row, column) {
+                        map.insert(t.id_of(row), name);
+                    }
                 }
             }
-        }
-        map
-    };
-    let authors = names_by_id("authors", "name");
-    let series_names = names_by_id("series", "name");
-    let tag_names = names_by_id("tags", "name");
-    let publisher_names = names_by_id("publishers", "name");
-    let language_names = names_by_id("languages", "lang_code");
+            map
+        };
+        let authors = names_by_id("authors", "name");
+        let series_names = names_by_id("series", "name");
+        let tag_names = names_by_id("tags", "name");
+        let publisher_names = names_by_id("publishers", "name");
+        let language_names = names_by_id("languages", "lang_code");
 
-    let linked = |table: &str, value_column: &str| -> HashMap<i64, Vec<i64>> {
-        let mut map: HashMap<i64, Vec<i64>> = HashMap::new();
-        if let Some(t) = tables.get(table) {
+        let linked = |table: &str, value_column: &str| -> HashMap<i64, Vec<i64>> {
+            let mut map: HashMap<i64, Vec<i64>> = HashMap::new();
+            if let Some(t) = tables.get(table) {
+                for row in &t.rows {
+                    if let (Some(book), Some(value)) = (
+                        t.get(row, "book").and_then(|v| v.as_i64()),
+                        t.get(row, value_column).and_then(|v| v.as_i64()),
+                    ) {
+                        map.entry(book).or_default().push(value);
+                    }
+                }
+            }
+            map
+        };
+        let book_authors = linked("books_authors_link", "author");
+        let book_series = linked("books_series_link", "series");
+        let book_tags = linked("books_tags_link", "tag");
+        let book_publishers = linked("books_publishers_link", "publisher");
+        let book_languages = linked("books_languages_link", "lang_code");
+
+        let mut descriptions: HashMap<i64, String> = HashMap::new();
+        if let Some(t) = tables.get("comments") {
             for row in &t.rows {
-                if let (Some(book), Some(value)) = (
+                if let (Some(book), Some(text)) = (
                     t.get(row, "book").and_then(|v| v.as_i64()),
-                    t.get(row, value_column).and_then(|v| v.as_i64()),
+                    t.text(row, "text"),
                 ) {
-                    map.entry(book).or_default().push(value);
+                    descriptions.insert(book, text);
                 }
             }
         }
-        map
-    };
-    let book_authors = linked("books_authors_link", "author");
-    let book_series = linked("books_series_link", "series");
-    let book_tags = linked("books_tags_link", "tag");
-    let book_publishers = linked("books_publishers_link", "publisher");
-    let book_languages = linked("books_languages_link", "lang_code");
-
-    let mut descriptions: HashMap<i64, String> = HashMap::new();
-    if let Some(t) = tables.get("comments") {
-        for row in &t.rows {
-            if let (Some(book), Some(text)) = (
-                t.get(row, "book").and_then(|v| v.as_i64()),
-                t.text(row, "text"),
-            ) {
-                descriptions.insert(book, text);
+        let mut identifiers: HashMap<i64, Vec<(String, String)>> = HashMap::new();
+        if let Some(t) = tables.get("identifiers") {
+            for row in &t.rows {
+                if let (Some(book), Some(kind), Some(value)) = (
+                    t.get(row, "book").and_then(|v| v.as_i64()),
+                    t.text(row, "type"),
+                    t.text(row, "val"),
+                ) {
+                    identifiers.entry(book).or_default().push((kind, value));
+                }
             }
         }
-    }
-    let mut identifiers: HashMap<i64, Vec<(String, String)>> = HashMap::new();
-    if let Some(t) = tables.get("identifiers") {
-        for row in &t.rows {
-            if let (Some(book), Some(kind), Some(value)) = (
-                t.get(row, "book").and_then(|v| v.as_i64()),
-                t.text(row, "type"),
-                t.text(row, "val"),
-            ) {
-                identifiers.entry(book).or_default().push((kind, value));
+        let mut formats: HashMap<i64, Vec<(String, String)>> = HashMap::new();
+        if let Some(t) = tables.get("data") {
+            for row in &t.rows {
+                if let (Some(book), Some(format), Some(name)) = (
+                    t.get(row, "book").and_then(|v| v.as_i64()),
+                    t.text(row, "format"),
+                    t.text(row, "name"),
+                ) {
+                    formats.entry(book).or_default().push((format, name));
+                }
             }
         }
-    }
-    let mut formats: HashMap<i64, Vec<(String, String)>> = HashMap::new();
-    if let Some(t) = tables.get("data") {
-        for row in &t.rows {
-            if let (Some(book), Some(format), Some(name)) = (
-                t.get(row, "book").and_then(|v| v.as_i64()),
-                t.text(row, "format"),
-                t.text(row, "name"),
-            ) {
-                formats.entry(book).or_default().push((format, name));
+
+        let resolve = |ids: Option<&Vec<i64>>, names: &HashMap<i64, String>| -> Vec<String> {
+            ids.map(|ids| ids.iter().filter_map(|id| names.get(id).cloned()).collect())
+                .unwrap_or_default()
+        };
+
+        let mut books = Vec::new();
+        for row in &books_table.rows {
+            let id = books_table.id_of(row);
+            let relative_dir = books_table.text(row, "path").unwrap_or_default();
+            let book_formats = formats
+                .get(&id)
+                .map(|list| {
+                    list.iter()
+                        .map(|(format, name)| CalibreFormat {
+                            format: format.clone(),
+                            relative_path: format!(
+                                "{relative_dir}/{name}.{}",
+                                format.to_ascii_lowercase()
+                            ),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let has_cover = books_table
+                .get(row, "has_cover")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                != 0;
+            books.push(CalibreBook {
+                id,
+                title: books_table.text(row, "title").unwrap_or_default(),
+                // Calibre escapes commas in author names as '|'.
+                authors: resolve(book_authors.get(&id), &authors)
+                    .into_iter()
+                    .map(|a| a.replace('|', ","))
+                    .collect(),
+                series: resolve(book_series.get(&id), &series_names)
+                    .into_iter()
+                    .next(),
+                series_index: books_table
+                    .get(row, "series_index")
+                    .and_then(|v| v.as_f64()),
+                tags: resolve(book_tags.get(&id), &tag_names),
+                publisher: resolve(book_publishers.get(&id), &publisher_names)
+                    .into_iter()
+                    .next(),
+                language: resolve(book_languages.get(&id), &language_names)
+                    .into_iter()
+                    .next(),
+                description: descriptions.get(&id).cloned(),
+                identifiers: identifiers.get(&id).cloned().unwrap_or_default(),
+                cover_relative_path: has_cover.then(|| format!("{relative_dir}/cover.jpg")),
+                relative_dir,
+                formats: book_formats,
+            });
+            if books.len() > MAX_ROWS {
+                return Err("calibre book count".to_string());
             }
         }
-    }
-
-    let resolve = |ids: Option<&Vec<i64>>, names: &HashMap<i64, String>| -> Vec<String> {
-        ids.map(|ids| ids.iter().filter_map(|id| names.get(id).cloned()).collect())
-            .unwrap_or_default()
-    };
-
-    let mut books = Vec::new();
-    for row in &books_table.rows {
-        let id = books_table.id_of(row);
-        let relative_dir = books_table.text(row, "path").unwrap_or_default();
-        let book_formats = formats
-            .get(&id)
-            .map(|list| {
-                list.iter()
-                    .map(|(format, name)| CalibreFormat {
-                        format: format.clone(),
-                        relative_path: format!(
-                            "{relative_dir}/{name}.{}",
-                            format.to_ascii_lowercase()
-                        ),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let has_cover = books_table
-            .get(row, "has_cover")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0)
-            != 0;
-        books.push(CalibreBook {
-            id,
-            title: books_table.text(row, "title").unwrap_or_default(),
-            // Calibre escapes commas in author names as '|'.
-            authors: resolve(book_authors.get(&id), &authors)
-                .into_iter()
-                .map(|a| a.replace('|', ","))
-                .collect(),
-            series: resolve(book_series.get(&id), &series_names)
-                .into_iter()
-                .next(),
-            series_index: books_table
-                .get(row, "series_index")
-                .and_then(|v| v.as_f64()),
-            tags: resolve(book_tags.get(&id), &tag_names),
-            publisher: resolve(book_publishers.get(&id), &publisher_names)
-                .into_iter()
-                .next(),
-            language: resolve(book_languages.get(&id), &language_names)
-                .into_iter()
-                .next(),
-            description: descriptions.get(&id).cloned(),
-            identifiers: identifiers.get(&id).cloned().unwrap_or_default(),
-            cover_relative_path: has_cover.then(|| format!("{relative_dir}/cover.jpg")),
-            relative_dir,
-            formats: book_formats,
-        });
-        if books.len() > MAX_ROWS {
-            return Err("calibre book count".to_string());
-        }
-    }
-    books.sort_by_key(|b| b.id);
-    Ok(books)
+        books.sort_by_key(|b| b.id);
+        Ok(books)
+    })
 }
 
 /// Read a Calibre library directory (`metadata.db` plus its
 /// `-wal` sidecar when present).
 pub fn open_calibre_library(dir: &Path) -> Result<Vec<CalibreBook>, String> {
-    let db_path: PathBuf = dir.join("metadata.db");
-    let db = std::fs::read(&db_path).map_err(|e| format!("calibre metadata.db: {e}"))?;
-    let wal = std::fs::read(dir.join("metadata.db-wal")).ok();
-    parse_calibre_library(&db, wal.as_deref())
+    crate::epub::guard_string(|| {
+        let db_path: PathBuf = dir.join("metadata.db");
+        let db = std::fs::read(&db_path).map_err(|e| format!("calibre metadata.db: {e}"))?;
+        let wal = std::fs::read(dir.join("metadata.db-wal")).ok();
+        parse_calibre_library(&db, wal.as_deref())
+    })
 }
 
 #[cfg(test)]
