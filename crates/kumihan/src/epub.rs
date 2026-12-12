@@ -676,6 +676,9 @@ const MAX_TOTAL_CHAPTER_BYTES: usize = 256 * 1024 * 1024;
 const MAX_TOTAL_CSS_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TOTAL_FONT_BYTES: usize = 128 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES: usize = 768 * 1024 * 1024;
+/// CB7（7z）の展開器が使うメモリ（辞書・モデル・ヘッダーの buffer）の上限（KiB）。
+/// 7-Zip の既定から最大圧縮までの LZMA2 の辞書は 16〜64 MiB なので、256 MiB に十分収まる。
+const MAX_CB7_DECODER_MEMORY_KIB: usize = 256 * 1024;
 const MAX_TOC_ENTRIES: usize = 10_000;
 const MAX_METADATA_VALUES: usize = 256;
 const MAX_METADATA_VALUE_BYTES: usize = 64 * 1024;
@@ -1534,6 +1537,9 @@ pub(crate) fn open_cbz(path: &Path) -> Result<Book> {
     }
     let mut names: Vec<String> = Vec::new();
     let mut comic_info: Option<String> = None;
+    // 申告された大きさの合計。読み始める前に、ページ数と画像の合計の上限で断る
+    // （すべて読んでから調べると、上限を超える量をメモリに持ってしまう）。
+    let mut declared_total = 0u64;
     for i in 0..zip.len() {
         let entry = zip.by_index(i)?;
         let name = entry.name()?.replace('\\', "/");
@@ -1544,13 +1550,29 @@ pub(crate) fn open_cbz(path: &Path) -> Result<Book> {
         if base.eq_ignore_ascii_case("comicinfo.xml") {
             comic_info = Some(name);
         } else if is_cbz_image(&name) {
+            if names.len() >= MAX_SPINE_ITEMS {
+                return Err(Error::LimitExceeded("comic page count"));
+            }
+            // `read_resource` が読まない大きすぎる項目は、合計に入れない。
+            if entry.size() <= MAX_RESOURCE_BYTES {
+                declared_total = declared_total.saturating_add(entry.size());
+            }
+            if declared_total > MAX_TOTAL_IMAGE_BYTES as u64 {
+                return Err(Error::LimitExceeded("total image bytes"));
+            }
             names.push(name);
         }
     }
     let comic_info = comic_info.and_then(|name| read_entry(&mut zip, &name).ok());
     let mut entries = Vec::new();
+    // 申告を信用しないので、実際に読んだ量でも合計を数え、超えたらその場でやめる。
+    let mut total = 0usize;
     for name in names {
         if let Some(bytes) = read_resource(&mut zip, &name) {
+            total = total.saturating_add(bytes.len());
+            if total > MAX_TOTAL_IMAGE_BYTES {
+                return Err(Error::LimitExceeded("total image bytes"));
+            }
             entries.push((name, bytes));
         }
     }
@@ -1564,8 +1586,18 @@ pub(crate) fn open_cbz(path: &Path) -> Result<Book> {
 /// capped. Encrypted archives error out (no password support).
 pub(crate) fn open_cb7(path: &Path) -> Result<Book> {
     use std::io::Read as _;
-    let mut reader = sevenz_rust2::ArchiveReader::open(path, sevenz_rust2::Password::empty())
-        .map_err(|_| Error::Unsupported("cb7 archive"))?;
+    // 辞書（LZMA2）・モデル（PPMd）の確保量を、ヘッダーが申告した値のまま
+    // 受けると 4 GiB ほどを確保しようとする。上限を渡して、確保の前に断る。
+    let file = std::fs::File::open(path)?;
+    let mut reader = sevenz_rust2::ArchiveReader::new_with_memory_limit(
+        file,
+        sevenz_rust2::Password::empty(),
+        MAX_CB7_DECODER_MEMORY_KIB,
+    )
+    .map_err(|e| match e {
+        sevenz_rust2::Error::MaxMemLimited { .. } => Error::LimitExceeded("cb7 decoder memory"),
+        _ => Error::Unsupported("cb7 archive"),
+    })?;
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     let mut comic_info: Option<String> = None;
     let mut total = 0usize;
@@ -1590,10 +1622,11 @@ pub(crate) fn open_cb7(path: &Path) -> Result<Book> {
             failure = Some(Error::LimitExceeded("comic page count"));
             return Ok(false);
         }
+        // 1 項目で読める量は、合計の残りまで。
         let cap = if is_info {
             4 * 1024 * 1024
         } else {
-            MAX_TOTAL_IMAGE_BYTES
+            MAX_TOTAL_IMAGE_BYTES.saturating_sub(total)
         };
         let mut bytes = Vec::new();
         std::io::Read::take(&mut *data, cap as u64 + 1).read_to_end(&mut bytes)?;

@@ -128,3 +128,103 @@ pub fn small_settings() -> LayoutSettings {
         ..LayoutSettings::default()
     }
 }
+
+/// 7z を最小の形で作る：LZMA2 の「無圧縮の塊」を 1 つだけ持つ 1 ファイルのアーカイブ。
+/// `dict_prop` は LZMA2 の辞書の大きさの印（40 で 4 GiB 近く、18 で 2 MiB）。
+/// 展開器が辞書を確保するかどうかを、データを展開せずに確かめるために使う。
+pub fn sevenz_with_lzma2_dictionary(file_name: &str, payload: &[u8], dict_prop: u8) -> Vec<u8> {
+    assert!(payload.len() < 0x80 - 5 && file_name.len() < 0x20);
+    let crc = |bytes: &[u8]| {
+        let mut c = flate2::Crc::new();
+        c.update(bytes);
+        c.sum()
+    };
+    // LZMA2 の塊：0x01 は辞書をリセットする無圧縮の塊、続く 2 バイトは大きさ-1。
+    let mut packed = vec![0x01, 0x00, (payload.len() - 1) as u8];
+    packed.extend_from_slice(payload);
+    packed.push(0x00);
+    let mut name_utf16: Vec<u8> = file_name
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    name_utf16.extend_from_slice(&[0, 0]);
+    let mut header = vec![
+        0x01, // Header
+        0x04, // MainStreamsInfo
+        0x06,
+        0x00,
+        0x01,
+        0x09,
+        packed.len() as u8,
+        0x00, // PackInfo
+        0x07,
+        0x0B,
+        0x01,
+        0x00, // UnpackInfo / Folder / 1 folder / not external
+        0x01,
+        0x21,
+        0x21,
+        0x01,
+        dict_prop, // 1 coder: LZMA2, 1 byte of properties
+        0x0C,
+        payload.len() as u8, // 展開後の大きさ
+        0x00,                // End (UnpackInfo)
+        0x08,
+        0x00, // SubStreamsInfo（1 つの folder に 1 つの流れ）/ End
+        0x00, // End (StreamsInfo)
+        0x05,
+        0x01, // FilesInfo / 1 file
+        0x11,
+        (name_utf16.len() + 1) as u8,
+        0x00, // kName / size / not external
+    ];
+    header.extend_from_slice(&name_utf16);
+    header.extend_from_slice(&[0x00, 0x00]); // End (FilesInfo) / End (Header)
+    let mut start = Vec::new();
+    start.extend_from_slice(&(packed.len() as u64).to_le_bytes());
+    start.extend_from_slice(&(header.len() as u64).to_le_bytes());
+    start.extend_from_slice(&crc(&header).to_le_bytes());
+    let mut out = vec![b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C, 0x00, 0x04];
+    out.extend_from_slice(&crc(&start).to_le_bytes());
+    out.extend_from_slice(&start);
+    out.extend_from_slice(&packed);
+    out.extend_from_slice(&header);
+    out
+}
+
+/// 1 ファイルずつ名前と中身を持つ ZIP を作る（EPUB でない素の ZIP）。
+pub fn zip_bytes(entries: &[(&str, Vec<u8>)], deflate: bool) -> Vec<u8> {
+    let mut buf = Vec::new();
+    {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+        let opts = zip::write::SimpleFileOptions::default().compression_method(if deflate {
+            zip::CompressionMethod::Deflated
+        } else {
+            zip::CompressionMethod::Stored
+        });
+        for (name, data) in entries {
+            zip.start_file(*name, opts).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+    buf
+}
+
+/// 中央ディレクトリの、圧縮後と展開後の大きさの申告を `size` に書き換える
+/// （実際のデータは小さいまま。申告を信用する読み方を確かめるため）。
+pub fn set_declared_sizes(zip: &mut [u8], size: u32) {
+    let mut at = 0;
+    while at + 46 <= zip.len() {
+        if zip[at..at + 4] == [0x50, 0x4b, 0x01, 0x02] {
+            zip[at + 20..at + 24].copy_from_slice(&size.to_le_bytes());
+            zip[at + 24..at + 28].copy_from_slice(&size.to_le_bytes());
+            let name_len = u16::from_le_bytes([zip[at + 28], zip[at + 29]]) as usize;
+            let extra_len = u16::from_le_bytes([zip[at + 30], zip[at + 31]]) as usize;
+            let comment_len = u16::from_le_bytes([zip[at + 32], zip[at + 33]]) as usize;
+            at += 46 + name_len + extra_len + comment_len;
+        } else {
+            at += 1;
+        }
+    }
+}

@@ -139,3 +139,39 @@ fn many_closed_script_and_style_elements_are_read_in_linear_time() {
     assert!(text.contains("本文です。"));
     assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
 }
+
+#[test]
+fn cb7_asking_for_a_huge_lzma2_dictionary_is_refused_before_allocating() {
+    // ヘッダーが LZMA2 の辞書を 4 GiB 近くと申告する 7z。展開の前に断る。
+    let png = b"\x89PNG\r\n\x1a\n-----";
+    let huge = sevenz_with_lzma2_dictionary("page.png", png, 40);
+    let (book, _, _, _) = open_and_layout("cb7-huge", "cb7", &huge, &small_settings());
+    assert!(book.is_err(), "4 GiB の辞書の 7z が開けてしまった");
+    // 同じ作りで辞書が小さければ、普通に開く（作りが壊れていないことの対照）。
+    let ok = sevenz_with_lzma2_dictionary("page.png", png, 18);
+    let file = TempBook::new("cb7-ok", "cb7", &ok);
+    let book = hayate_kumihan::Engine::new().open_book(&file.0);
+    assert!(book.is_ok(), "{:?}", book.err());
+}
+
+#[test]
+fn cbz_declaring_more_than_the_total_image_limit_is_refused_before_reading() {
+    // 中央ディレクトリが、63 MiB の「画像」を合計の上限（768 MiB）を超える数だけ申告する CBZ。
+    // 以前は、読めた項目をすべてメモリに持ってから合計を調べた（申告どおりの本物なら数 GB）。
+    let entries: Vec<(String, Vec<u8>)> = (0..14)
+        .map(|i| (format!("{i:03}.png"), vec![0u8; 16]))
+        .collect();
+    let refs: Vec<(&str, Vec<u8>)> = entries
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.clone()))
+        .collect();
+    let mut cbz = zip_bytes(&refs, false);
+    set_declared_sizes(&mut cbz, 63 * 1024 * 1024);
+    let file = TempBook::new("cbz-over", "cbz", &cbz);
+    let err = hayate_kumihan::Engine::new().open_book(&file.0).err();
+    assert!(
+        err.as_ref()
+            .is_some_and(|e| e.to_string().contains("total image bytes")),
+        "合計の上限で断られるはず: {err:?}"
+    );
+}

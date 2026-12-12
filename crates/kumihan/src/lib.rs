@@ -3547,6 +3547,11 @@ mod fuzz_tests {
                 include_bytes!("../tests/fixtures/sample.cb7").to_vec(),
             ),
             (
+                // LZMA2 の辞書を 4 GiB 近くと申告する 7z（展開の前に断る）。
+                "cb7",
+                include_bytes!("../tests/fixtures/dict-bomb.cb7").to_vec(),
+            ),
+            (
                 "html",
                 b"<html><head><title>t</title><style>p{color:red}</style></head><body><h1>x</h1><p>body</p></body></html>".to_vec(),
             ),
@@ -3602,6 +3607,23 @@ mod fuzz_tests {
             ),
             ("kfx", b"CONT\x00\x00\x00\x00garbage".to_vec()),
             ("cbz", b"PK\x03\x04garbage".to_vec()),
+            (
+                // 画像の名前だけを持つ小さな CBZ（ページ数・合計の数え方を通す）。
+                "cbz",
+                {
+                    use std::io::Write as _;
+                    let mut buf = Vec::new();
+                    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+                    let opts = zip::write::SimpleFileOptions::default();
+                    for name in ["ComicInfo.xml", "1.png", "2.png", "10.jpg"] {
+                        zip.start_file(name, opts).unwrap();
+                        zip.write_all(b"<ComicInfo><Title>t</Title></ComicInfo>")
+                            .unwrap();
+                    }
+                    zip.finish().unwrap();
+                    buf
+                },
+            ),
             ("cbr", b"Rar!\x1a\x07\x01\x00garbage".to_vec()),
             ("djvu", b"AT&TFORM\x00\x00\x00\x10DJVUgarbage".to_vec()),
             ("pdb", b"garbage".to_vec()),
