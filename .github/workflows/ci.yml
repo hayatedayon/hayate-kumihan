@@ -79,6 +79,9 @@ jobs:
       - name: Tests
         run: cargo test --workspace --locked
 
+      - name: Tests without the optional formats
+        run: cargo test -p hayate-kumihan --no-default-features --locked
+
 
   dependencies:
     name: Dependencies (${{ matrix.checks }})

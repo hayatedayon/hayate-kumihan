@@ -70,6 +70,7 @@ cargo +stable fmt --check
 cargo +stable clippy --workspace --all-targets --locked -- -D warnings
 cargo +1.96 check --workspace --all-targets --locked
 cargo +1.96 test --workspace --locked
+cargo +1.96 test -p hayate-kumihan --no-default-features --locked
 cargo deny check
 ```
 
@@ -78,6 +79,7 @@ cargo deny check
 | `cargo +stable fmt --check` | 書式の検査 / formatting |
 | `cargo +stable clippy … -D warnings` | lint。警告も失敗にする / lint, with warnings as errors |
 | `cargo +1.96 check`・`cargo +1.96 test` / `cargo +1.96 check` and `cargo +1.96 test` | 最低の Rust の版でのビルドとテスト / build and tests on the minimum Rust version |
+| `cargo +1.96 test -p hayate-kumihan --no-default-features` | `pdf` と `cb7` の feature を外した組み合わせでのテスト / tests with the `pdf` and `cb7` features turned off |
 | `cargo deny check` | 依存の脆弱性・ライセンス・取得元 / advisories, licenses and sources of dependencies |
 
 確認用の CLI で、本を組んで PNG に描けます。
@@ -110,8 +112,10 @@ This is a Cargo workspace with three crates and some tools that make samples.
 | `crates/kumihan/docs/` | セキュリティ対策（`security.md`）と EPUB の対応表（`epub-coverage.md`） / The security measures (`security.md`) and the EPUB coverage table (`epub-coverage.md`) |
 
 ライブラリの中は、本を開くモジュール（`epub.rs`・`aozora/`・`formats.rs`・`mobi.rs`・`kfx.rs`・`pdf.rs`・`documents.rs`・`calibre.rs`）、CSS の解釈（`css.rs`）、組版（`layout.rs`）、表示リストの型（`display.rs`）、読書の計算（`search.rs`・`cfi.rs`・`annotations.rs`・`compat.rs`・`shared.rs`・`reading.rs`・`catalog.rs`・`notes.rs`・`assist.rs`）、書き出し（`export.rs`）に分かれます。
+公開する型の置き場として、本のデータの `book.rs`、エラーの `error.rs`、字体の `fonts.rs`、上限と統計の `limits.rs`、文字位置の `location.rs`、色の `color.rs` があります。
 
 Inside the library, the modules open books (`epub.rs`, `aozora/`, `formats.rs`, `mobi.rs`, `kfx.rs`, `pdf.rs`, `documents.rs`, `calibre.rs`), interpret CSS (`css.rs`), typeset (`layout.rs`), define the display-list types (`display.rs`), provide the calculations a reading app relies on (`search.rs`, `cfi.rs`, `annotations.rs`, `compat.rs`, `shared.rs`, `reading.rs`, `catalog.rs`, `notes.rs`, `assist.rs`), and export (`export.rs`).
+The public types live in `book.rs` (book data), `error.rs` (errors), `fonts.rs` (fonts), `limits.rs` (limits and statistics), `location.rs` (text positions) and `color.rs` (colors).
 
 本のファイルは信頼できない入力です。上限と対策は `crates/kumihan/docs/security.md` に一覧があり、変更するときは [AGENTS.md](AGENTS.md) の「必ず守ること」に従ってください。
 
@@ -126,7 +130,7 @@ Every pull request, every push to `main` and a weekly scheduled run execute thes
 | ジョブ / Job | 内容 / What it does |
 | --- | --- |
 | **Lint** | rustfmt と `clippy -D warnings` を stable で実行 / rustfmt and `clippy -D warnings` on stable |
-| **Test (Rust 1.96)** | 最低の Rust の版（1.96）で、`cargo check` とテストを実行 / `cargo check` and the tests on the minimum Rust version (1.96) |
+| **Test (Rust 1.96)** | 最低の Rust の版（1.96）で、`cargo check` とテストを実行し、`pdf` と `cb7` を外したテストも実行 / `cargo check` and the tests on the minimum Rust version (1.96), plus the tests with `pdf` and `cb7` turned off |
 | **Dependencies** | [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) で、勧告（`advisories`。失敗にせず警告）と、`bans`・`licenses`・`sources` を検査 / [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) over advisories (a warning, not a failure) and over `bans`, `licenses` and `sources` |
 | **Secret scan** | betterleaks で全履歴と作業ツリーを検査 / betterleaks over the whole history and the working tree |
 | **Workflow lint** | actionlint と zizmor でワークフローを検査 / actionlint and zizmor over the workflows |

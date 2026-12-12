@@ -50,9 +50,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let book = engine.open_book("book.epub")?;
     println!("{} ({} chapters)", book.title, book.chapters.len());
 
-    let pages = engine.layout(&book, &LayoutSettings::default());
+    let pages = engine.layout(&book, &LayoutSettings::default())?;
     let mut renderer = Renderer::new();
-    let pixmap = renderer.render(engine.fonts_mut(), &pages[0]);
+    let pixmap = renderer.render(&pages[0], engine.fonts())?;
     pixmap.save_png("page.png")?;
     Ok(())
 }
@@ -60,7 +60,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The crates are not published on crates.io yet, so `cargo add` cannot install them.
 The library uses the fonts of the OS, and you can add more with `load_user_font_file`.
-In an environment with no fonts at all, it skips typesetting and returns an empty page and an error message.
+In an environment with no fonts at all, it skips typesetting and `layout` returns an `ErrorKind::NoFonts` error.
+PDF and CB7 come in through Cargo features (`pdf` and `cb7`) that are enabled by default.
+If you turn them off with `default-features = false`, the dependencies shrink, and the formats you turned off fail with an unsupported-format error (`ErrorKind::Unsupported`).
 You can run the checking CLI with `cargo run -p hayate-kumihan-cli -- book.epub page.png`.
 
 ## Crates
@@ -77,7 +79,7 @@ You need Rust 1.96 or later.
 
 A book is treated as untrusted input.
 To prepare for a crafted book, the library sets limits on the number of zip entries, the number of chapters, the size after extraction, the size of images, the number of typeset elements and so on, and it stops at the limit or returns an error.
-At the public entry points it catches panics and turns them into `Error::Panicked`, so they never unwind into the caller.
+At the public entry points it catches panics and turns them into an `ErrorKind::Panicked` error, so they never unwind into the caller.
 It does not reach out to the network, does not read files outside the book (from SVG, for example), and does not run scripts.
 The list of threats and measures is in [crates/kumihan/docs/security.md](crates/kumihan/docs/security.md), and the list of EPUB coverage is in [crates/kumihan/docs/epub-coverage.md](crates/kumihan/docs/epub-coverage.md).
 

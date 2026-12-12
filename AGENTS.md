@@ -33,6 +33,7 @@ cargo deny check
 
 - 変更したら、上のコマンドをすべて通すこと（CI と同じ）。
 - clippy は stable で動かす。ビルドとテストは最低の Rust の版（1.96）で動かす。
+- `pdf` と `cb7` の feature を外した組み合わせも、`cargo +1.96 test -p hayate-kumihan --no-default-features --locked` で確かめる。
 - 確認用の CLI は `python3 tools/make_sample_epub.py sample.epub` で作った EPUB を、`cargo run -p hayate-kumihan-cli -- sample.epub page.png` で組んで PNG にする。組版を変えたら、見本を描いて目で見る。
 - 検査のツール（betterleaks・actionlint・shellcheck・zizmor）は `tools/install-ci-tools.sh` が、版を固定して公式のリリースから SHA-256 を照合して入れる。上げるときは版・資産の名前・SHA-256 を一緒に直す。GitHub Actions は commit SHA で固定する。`dtolnay/rust-toolchain` だけはタグが無く `@stable` のブランチは書き換えられるので、master のコミットで固定して `toolchain:` を入力で渡す。
 - 依存の更新は Dependabot が毎週で、minor と patch は CI が通ると自動でマージされる（コミットの決まりの例外は docs/RELEASING.md の「Dependabot の PR」）。メジャー更新は `-review` で終わるグループの確認用の PR（自動ではマージされない）として届くので、変更履歴を読んで手で 1 つずつ上げ、PR は閉じる。
@@ -41,17 +42,17 @@ cargo deny check
 ## 必ず守ること
 
 1. **本のファイルは信頼できない入力。** 細工された本を開いても、ローカルファイルの読み取り・外部通信・メモリや CPU の枯渇・パニックによる異常終了が起きないようにする。展開する大きさには上限を設け（`epub.rs` の `MAX_ENTRY_BYTES`・`MAX_RESOURCE_BYTES`・`MAX_ZIP_ENTRIES` など。申告された大きさで先に断り、実際の展開も `take` で制限する）、XML の実体は定義済みの 5 つと数値参照だけを解いて、DOCTYPE で宣言された実体は展開しない（`epub.rs` の `decode_entities`）。表示項目は 1 回の組版で 200 万（`layout.rs` の `MAX_DISPLAY_ITEMS`）、ページは 10 万、画像は 1 辺 8192px と確保 128 MiB で打ち切る（`layout.rs` の `decode_image`）。形式を足すときは、同じ種類の上限を置き、`security.md` の表に行を足し、壊した本を開いても落ちないことを確かめるテスト（`lib.rs` の `mutated_book_formats_never_panic`）の元になる自前のシードにも足す。上限を緩めるときは、理由を `security.md` に書く。
-2. **公開の入口は、パニックで落ちない。** 本を開く公開関数（`open_*`・`parse_*_book`・`list_renditions`・`open_book_info`・`load_book_resource`）は `catch_unwind` で受けて `Error::Panicked` にし（`epub.rs` の `guard`）、`Engine` の組版の入口は `Err` にし（`lib.rs` の `catch_panic`）、1 つの章の組版が落ちたときはその章だけを代わりの 1 ページにして、知らせを `take_layout_warnings` で取れるようにし、`Renderer::render` は 1x1 の白を返す。新しい公開関数も同じ入口を通す。入力から届く場所に、`unwrap`・`expect`・範囲外になりうる添字を置かない。
+2. **公開の入口は、パニックで落ちず、失敗を `Error` の `Err` で返す。** 本を開く公開関数（`open_*`・`parse_*_book`・`list_renditions`・`open_book_info`・`load_book_resource`）は `catch_unwind` で受けて `ErrorKind::Panicked` の `Err` にする（`epub.rs` の `guard`）。`Engine::layout` などの組版の入口も panic を受けて `Err` にし、使えるフォントが無いときは `ErrorKind::NoFonts` にする（`lib.rs` の `catch_panic`）。ただし 1 つの章の組版が落ちたときは、本全体を失敗にせず、その章だけを代わりの 1 ページに置き換えて残りの章を組み、種類が `ChapterFailed` の知らせを残す。`Renderer::render` も `Result` を返し、大きすぎるページや panic は `Err` にして、空の画像や 1x1 の白は返さない。組版が一部を落としたときの知らせ（章の置き換えを含む）は、失敗ではないので `Err` にせず、`Engine::take_layout_warnings` で取る。新しい公開関数も同じ入口を通し、入力から届く場所に、`unwrap`・`expect`・範囲外になりうる添字を置かない。
 3. **ネットワークに出ず、本の外のファイルを読まず、スクリプトを実行しない。** ネットワークの API を持たない。CSS の `@import`・`url()`、フォントの外部 URL、SVG の `href`（パス・`file://`・`http://`）は解決しない。リンクは `http`・`https`・`mailto`・`tel` だけを残し、`javascript:` など危険なスキームはリンクごと落とす。このクレートの `unsafe` は、SVG 内の文字のためにシステムフォントを mmap する 1 か所だけで、増やさない。
 4. **保存した記録の意味になる計算は、公開後に変えない。** アプリが保存した読書位置・しおり・マーカーが指す場所は、文字位置の数え方（Hayate Reader の定義は、章の包みの下のテキストノードを文書の順に UTF-16 の単位で数え、`rt`・`rp`・`script`・`style`・`title` を除く。このライブラリは章の本文を Unicode のスカラー値で数え、`compat.rs` の `TextPositionMap` が両者を結ぶ）、CFI の作り方と読み方（`cfi.rs`）、本の指紋（`shared.rs` の `v1`。`shared_book_fingerprint`）、青空文庫の識別子（`shared_aozora_identifier`）と章の HTML（`aozora/` の変換。章の HTML は Hayate Reader の変換と 1 バイトずつ同じにする）、役割コードの正規化（`epub.rs` の `normalize_role`）で決まる。`NonLinear::InFlow` の章とページの数え方（Hayate Reader が保存する進み具合は、`linear="no"` の章も数えた値）も、保存した記録の意味になる計算に含める。変えると、保存した記録が別の場所を指す。しおりとマーカーの JSON（`annotations.rs`）は、欄を足すだけでも `ANNOTATION_FORMAT_VERSION` を上げ、旧版を読めるようにする。変えるときは Y を上げ、旧版で保存した記録を移す方法を書く（docs/RELEASING.md の「保存した記録の意味になる計算」）。指紋の定義は Hayate Reader・Hayate Library と同じにし、変えるときは版（`v1`）を上げる。Hayate Reader・Hayate Library と同じ結果を出すことになっている計算は、両方の `shared-format/vectors/` の見本と同じ結果になるかを変える前に確かめる。青空文庫の変換を変える前には、`tests/aozora_reader.rs` で Reader の出力と同じかを確かめる。
-5. **公開する API を変えるときは、使う側への影響を書く。** 表示リストの型（`display.rs`）・`Engine`・`LayoutSettings`・`Book` など、公開している型と関数を変えると、使うアプリが壊れる。0.x の間は Y を上げ、リリースノートの「更新の前に」に直し方を書く（docs/RELEASING.md）。変えたら、同じワークスペースの `render-tiny-skia`・`cli` と、README の使い方の例を直し、3 つのクレートがビルドできることを確かめる。
+5. **公開する API を変えるときは、使う側への影響を書く。** 表示リストの型（`display.rs`）・`Engine`・`LayoutSettings`・`Book` など、公開している型と関数を変えると、使うアプリが壊れる。0.x の間は Y を上げ、リリースノートの「更新の前に」に直し方を書く（docs/RELEASING.md）。変えたら、同じワークスペースの `render-tiny-skia`・`cli` と、README の使い方の例を直し、3 つのクレートがビルドできることを確かめる。公開 API を変えたら、`tools/public-api.sh` で `docs/public-api.txt` を作り直し、差が意図した変更だけかを確かめる。
 6. **最低の Rust の版は 1.96。** `Cargo.toml` の `rust-version`、CI の Test ジョブ、README、CONTRIBUTING、AGENTS で揃える。上げるのは、依存の更新に必要になったときだけで、必要な最小の値にする。
 7. **依存を足すときは `cargo deny` を通す。** `cargo deny check` を通し、`deny.toml` のライセンスの許可を広げない。許可しているのは MIT で再配布できるものだけで、強いコピーレフトや、UnRAR のような OSI でないライセンスを持ち込む依存は足さない。足した理由は `Cargo.toml` のコメントに書く。
 
 ## 書き方
 
 - インデントは 4、UTF-8 / LF。`cargo +stable fmt` に従う。
-- コメントと doc コメントは日本語で、既存のスタイル（なぜそう書いたかを説明する短い段落）に合わせる。型の注釈・URL・識別子はそのまま書く。取り込んだ英語のコメントは、その箇所を大きく直すときに日本語にし、小さな直しでは周りに合わせて英語のままでよい。
+- 公開する項目の doc コメント（rustdoc）は、使う人が読むので英語で書き、`#![warn(missing_docs)]` で書き漏れを警告にする。公開しない項目のコメントと doc コメントは、これまでどおり日本語で、なぜそう書いたかを短く説明する。型の注釈・URL・識別子はそのまま書く。取り込んだ英語のコメントは、その箇所を大きく直すときに日本語にし、小さな直しでは周りに合わせて英語のままでよい。
 - テストは各モジュールの `#[cfg(test)]` と `crates/kumihan/tests/`。変更に合わせて追加・更新する。テストが使うフォントは `crates/kumihan/tests/fonts/` の `HayateTestSerif.ttf` で、OS のフォントに頼らない。
 - 日本語の文書（`README.md`・`CONTRIBUTING.md`・`docs/*.md` など）を書く・直すときは [tsuzuri](https://github.com/MaryCache/tsuzuri)（スキル）で行う。新しく書く文章は「書く」、既存の文章の直しは「人の文を読む」の手順に従う。文をまとめて書いてから記録せず、一文ずつ執筆意図を先に決める。言い回しの硬さは読み手で決める（README のような利用者向けは「読める」「使える」のような平易な言い方、仕様や手順は正確さを優先。一律に「〜することができる」「使用できる」にそろえない）。言い回しの推敲（yomiyasu）は tsuzuri の手順の中で行い、yomiyasu だけで済ませない。tsuzuri の記録（`*.tsuzuri/`）はコミットしない。
 - 英語の文書は日本語が固まってから書き、節・項目・条件をそろえ、両言語を同じ変更で更新する。突き合わせの手順は [リリースの手順](docs/RELEASING.md) の「英語の文書」に従う。

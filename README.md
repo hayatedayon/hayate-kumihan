@@ -50,9 +50,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let book = engine.open_book("book.epub")?;
     println!("{} ({} chapters)", book.title, book.chapters.len());
 
-    let pages = engine.layout(&book, &LayoutSettings::default());
+    let pages = engine.layout(&book, &LayoutSettings::default())?;
     let mut renderer = Renderer::new();
-    let pixmap = renderer.render(engine.fonts_mut(), &pages[0]);
+    let pixmap = renderer.render(&pages[0], engine.fonts())?;
     pixmap.save_png("page.png")?;
     Ok(())
 }
@@ -60,7 +60,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 クレートはまだ crates.io に公開していないので、`cargo add` では入りません。
 フォントは OS のものを使い、`load_user_font_file` で足せます。
-フォントが 1 つも無い環境では、組版に入らずに空のページとエラーのメッセージを返します。
+フォントが 1 つも無い環境では、組版に入らず、`layout` が `ErrorKind::NoFonts` のエラーを返します。
+PDF と CB7 は、既定で有効な Cargo の feature（`pdf`・`cb7`）で入ります。
+`default-features = false` で外すと依存が減り、外した形式は対応していない形式のエラー（`ErrorKind::Unsupported`）になります。
 確認用の CLI は、`cargo run -p hayate-kumihan-cli -- book.epub page.png` で動かせます。
 
 ## クレートの構成
@@ -77,7 +79,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 本は信頼できない入力として扱います。
 細工された本に備え、zip の項目数、章の数、展開後の大きさ、画像の大きさ、組版の要素数などに上限を置き、超えた分は打ち切るか、エラーにします。
-公開の入口では panic を受け止めて `Error::Panicked` にし、呼び出し側へ unwind させません。
+公開の入口では panic を受け止めて `ErrorKind::Panicked` のエラーにし、呼び出し側へ unwind させません。
 ネットワークには出ず、SVG などから本の外のファイルを読むこともなく、スクリプトも実行しません。
 脅威と対策の一覧は [crates/kumihan/docs/security.md](crates/kumihan/docs/security.md) に、EPUB の対応範囲の一覧は [crates/kumihan/docs/epub-coverage.md](crates/kumihan/docs/epub-coverage.md) にあります。
 
