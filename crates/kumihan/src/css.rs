@@ -1320,34 +1320,36 @@ impl StyleSheet {
             // At-rules without a block (@import, @charset,
             // @namespace, @layer a, b;): handle/skip to ';'.
             if rest.starts_with('@') {
-                if let Some(semi) = rest.find(';') {
-                    let brace = rest.find('{');
-                    if brace.is_none_or(|b| semi < b) {
-                        let stmt = rest[..semi].trim().to_string();
-                        if let Some(ns) = stmt.strip_prefix("@namespace") {
-                            let ns = ns.trim();
-                            let (prefix, uri) = match ns.split_once(char::is_whitespace) {
-                                Some((pre, uri)) => (pre.trim().to_string(), uri.trim()),
-                                None => (String::new(), ns),
-                            };
-                            let uri = extract_url(uri)
-                                .unwrap_or_else(|| uri.trim_matches(['"', '\'']).to_string());
-                            if self.namespaces.len() < 64 {
-                                self.namespaces.push((prefix, uri));
-                            }
-                        } else if let Some(names) = stmt.strip_prefix("@layer") {
-                            // Layer order declaration: first
-                            // mention fixes the cascade order.
-                            for name in names.split(',') {
-                                let name = name.trim();
-                                if !name.is_empty() {
-                                    self.register_layer(name);
-                                }
+                // `;` と `{` のうち先に来る方を 1 回の走査で見つける。それぞれを残り全体に
+                // 向かって探すと、`@a{}` の繰り返しで規則の数 × 残りの長さの時間がかかる。
+                if let Some(semi) = rest
+                    .find([';', '{'])
+                    .filter(|&at| rest.as_bytes()[at] == b';')
+                {
+                    let stmt = rest[..semi].trim().to_string();
+                    if let Some(ns) = stmt.strip_prefix("@namespace") {
+                        let ns = ns.trim();
+                        let (prefix, uri) = match ns.split_once(char::is_whitespace) {
+                            Some((pre, uri)) => (pre.trim().to_string(), uri.trim()),
+                            None => (String::new(), ns),
+                        };
+                        let uri = extract_url(uri)
+                            .unwrap_or_else(|| uri.trim_matches(['"', '\'']).to_string());
+                        if self.namespaces.len() < 64 {
+                            self.namespaces.push((prefix, uri));
+                        }
+                    } else if let Some(names) = stmt.strip_prefix("@layer") {
+                        // Layer order declaration: first
+                        // mention fixes the cascade order.
+                        for name in names.split(',') {
+                            let name = name.trim();
+                            if !name.is_empty() {
+                                self.register_layer(name);
                             }
                         }
-                        rest = &rest[semi + 1..];
-                        continue;
                     }
+                    rest = &rest[semi + 1..];
+                    continue;
                 }
             }
             let Some(open) = rest.find('{') else { break };
@@ -4466,38 +4468,49 @@ fn pseudo_matches(pseudo: &Pseudo, elem: &ElemRef, path: &[ElemRef], mctx: Match
         } => {
             let index = if let Some(selectors) = of {
                 // Position among siblings matching `of S`.
-                let mut siblings: Vec<ElemRef> = elem
-                    .prev_siblings
-                    .iter()
-                    .enumerate()
-                    .map(|(i, s)| elem_from_summary(s, elem.prev_siblings[..i].to_vec()))
-                    .collect();
-                let self_pos = siblings.len();
-                siblings.push(elem.clone());
-                for s in elem.next_siblings.iter() {
-                    siblings.push(elem_from_summary(s, Vec::new()));
+                // 兄弟の前の兄弟の一覧は、`of S` の中に `+`・`~`・`:has()`・`of S` 付きの
+                // `:nth-*()` があるときだけ読まれる。無いときは、兄弟ごとに前の兄弟の
+                // 一覧を作り直さない（作ると、1 回の照合が兄弟の数の 2 乗になる）。
+                let mut needs = SelectorRelations::default();
+                for sel in selectors {
+                    record_selector_relations(sel, &mut needs);
                 }
-                let parent_path = &path[..path.len().saturating_sub(1)];
-                let matching: Vec<usize> = siblings
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, sib)| {
-                        let mut p = parent_path.to_vec();
-                        p.push((*sib).clone());
-                        selectors.iter().any(|sel| selector_matches(sel, &p, mctx))
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-                match matching.iter().position(|&i| i == self_pos) {
-                    Some(pos) => {
-                        if *from_end {
-                            matching.len() - pos
-                        } else {
-                            pos + 1
+                let needs_prev = needs.prev_siblings || needs.next_siblings;
+                // 兄弟を 1 つずつ、親までの経路の末尾に差し替えて調べる（兄弟ごとに経路を写さない）。
+                let mut trial: Vec<ElemRef> = path[..path.len().saturating_sub(1)].to_vec();
+                trial.push(elem.clone());
+                let last = trial.len() - 1;
+                let matches_here = |trial: &mut Vec<ElemRef>, sibling: ElemRef| -> bool {
+                    trial[last] = sibling;
+                    selectors
+                        .iter()
+                        .any(|sel| selector_matches(sel, trial, mctx))
+                };
+                // 自分自身が `of S` に当てはまらなければ、数える前に外れる。
+                if !matches_here(&mut trial, elem.clone()) {
+                    return false;
+                }
+                // 数えるのは、前から数えるなら自分より前、後ろから数えるなら自分より後だけ。
+                let mut count = 0usize;
+                if *from_end {
+                    for s in elem.next_siblings.iter() {
+                        if matches_here(&mut trial, elem_from_summary(s, Vec::new())) {
+                            count += 1;
                         }
                     }
-                    None => return false,
+                } else {
+                    for (i, s) in elem.prev_siblings.iter().enumerate() {
+                        let prev = if needs_prev {
+                            elem.prev_siblings[..i].to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        if matches_here(&mut trial, elem_from_summary(s, prev)) {
+                            count += 1;
+                        }
+                    }
                 }
+                count + 1
             } else if *of_type {
                 if *from_end {
                     elem.type_count + 1 - elem.type_index.min(elem.type_count.max(1))
@@ -4731,7 +4744,58 @@ fn attr_selector_value<'a>(
     }
 }
 
+thread_local! {
+    /// 1 章の組版でセレクタの照合に使える残りの仕事量（複合セレクタを 1 つ試すごとに 1 減る）。
+    /// `None` は上限なし。
+    static MATCH_WORK_LEFT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// 1 章の組版でセレクタの照合に使える仕事量の上限。規則の数 × 要素の数 × 兄弟の数で
+/// 増える入力（`of S` 付きの `:nth-child` など）が、組版を止めないようにする。
+/// 使い切ったあとの照合は「当てはまらない」になり、章は残りの規則なしで組まれる。
+pub(crate) const MAX_MATCH_WORK_PER_CHAPTER: u64 = 50_000_000;
+
+/// 照合の仕事量の上限を、組版 1 章の間だけ有効にする。入れ子で使うと、内側は外側のものを使う。
+pub(crate) struct MatchWorkGuard(bool);
+
+impl MatchWorkGuard {
+    pub(crate) fn per_chapter(limit: u64) -> Self {
+        let installed = MATCH_WORK_LEFT.with(|w| {
+            if w.get().is_none() {
+                w.set(Some(limit));
+                true
+            } else {
+                false
+            }
+        });
+        MatchWorkGuard(installed)
+    }
+}
+
+impl Drop for MatchWorkGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            MATCH_WORK_LEFT.with(|w| w.set(None));
+        }
+    }
+}
+
+/// 照合 1 回ぶんの仕事を数える。上限を使い切っていたら `false`。
+fn charge_match_work() -> bool {
+    MATCH_WORK_LEFT.with(|w| match w.get() {
+        None => true,
+        Some(0) => false,
+        Some(left) => {
+            w.set(Some(left - 1));
+            true
+        }
+    })
+}
+
 fn compound_matches(compound: &Compound, elem: &ElemRef, path: &[ElemRef], mctx: MatchCtx) -> bool {
+    if !charge_match_work() {
+        return false;
+    }
     // Namespace constraint on the type/universal selector.
     let ns_ok = match &compound.namespace {
         Some(NsSel::Any) => true,
@@ -7354,6 +7418,75 @@ mod tests {
         p.id = Some("special".to_string());
         let path = vec![elem("body", None), p];
         assert_eq!(css.resolve_path(&path, &ctx()).color, [128, 0, 128, 255]);
+    }
+
+    #[test]
+    fn selector_matching_stops_when_the_work_budget_is_spent() {
+        let css = StyleSheet::parse("p { color: red; }");
+        let path = vec![elem("body", None), elem("p", None)];
+        // 上限なしでは当てはまる。
+        assert_eq!(css.resolve_path(&path, &ctx()).color, [255, 0, 0, 255]);
+        // 上限を使い切ったあとは、規則が当てはまらない（組版は残りの規則なしで進む）。
+        {
+            let _guard = MatchWorkGuard::per_chapter(0);
+            assert_ne!(css.resolve_path(&path, &ctx()).color, [255, 0, 0, 255]);
+        }
+        // 十分な上限があれば当てはまる。ガードを外すと上限は消える。
+        {
+            let _guard = MatchWorkGuard::per_chapter(1_000);
+            assert_eq!(css.resolve_path(&path, &ctx()).color, [255, 0, 0, 255]);
+        }
+        assert_eq!(css.resolve_path(&path, &ctx()).color, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn many_empty_at_rules_are_skipped_in_linear_time() {
+        let css = format!("{}p {{ color: red; }}", "@a{}".repeat(250_000));
+        let start = std::time::Instant::now();
+        let sheet = StyleSheet::parse(&css);
+        let took = start.elapsed();
+        let path = vec![elem("body", None), elem("p", None)];
+        assert_eq!(sheet.resolve_path(&path, &ctx()).color, [255, 0, 0, 255]);
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+    }
+
+    #[test]
+    fn at_rules_with_a_semicolon_or_a_block_are_read_as_before() {
+        let css = StyleSheet::parse(
+            "@charset \"utf-8\"; @namespace x url(http://example.com/x); @layer a, b; \
+             @media screen { p { color: blue; } } p { font-size: 2em; }",
+        );
+        let path = vec![elem("body", None), elem("p", None)];
+        let style = css.resolve_path(&path, &ctx());
+        assert_eq!(style.color, [0, 0, 255, 255]);
+        assert_eq!(style.font_size, 80.0);
+    }
+
+    #[test]
+    fn nth_child_of_counts_only_the_siblings_that_match() {
+        let css = StyleSheet::parse(
+            "p:nth-child(2 of .a) { color: red; }
+             p:nth-last-child(1 of .a) { color: blue; }
+             p:nth-child(odd of :not(.a)) { color: green; }
+             p:nth-child(2 of .a + p) { text-indent: 1em; }",
+        );
+        let parsed = crate::epub::parse_chapter(
+            "<html><body><p class=\"a\">1</p><p>2</p><p class=\"a\">3</p>\
+             <p class=\"a\">4</p><p>5</p><p class=\"a\">6</p></body></html>",
+            "c.xhtml",
+        );
+        let colors: Vec<[u8; 4]> = parsed
+            .blocks
+            .iter()
+            .map(|b| css.resolve_path(&b.path, &ctx()).color)
+            .collect();
+        let default = css.resolve_path(&[elem("body", None)], &ctx()).color;
+        let (red, blue, green) = ([255, 0, 0, 255], [0, 0, 255, 255], [0, 128, 0, 255]);
+        assert_eq!(
+            colors,
+            vec![default, green, red, default, default, blue],
+            "1 番目の .a・2 番目の .a（赤）・3 番目の .a・最後の .a（青）、.a でない 1 番目（緑）"
+        );
     }
 
     #[test]

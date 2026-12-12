@@ -7639,6 +7639,8 @@ fn layout_chapters(
     range: &[usize],
 ) -> Vec<Page> {
     let _budget = DecodeBudgetGuard::per_chapter();
+    let _match_work =
+        crate::css::MatchWorkGuard::per_chapter(crate::css::MAX_MATCH_WORK_PER_CHAPTER);
     layout_chapters_inner(fs, book, settings, font_aliases, range, true, None)
 }
 

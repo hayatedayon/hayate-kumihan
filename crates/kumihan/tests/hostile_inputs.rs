@@ -565,3 +565,20 @@ fn ancestor_paths_copied_for_a_deeply_nested_chapter_stay_bounded() {
         blocks.len()
     );
 }
+
+/// `:nth-child(… of S)` の規則を多く書いても、兄弟の多い章の組版が止まらない。
+#[test]
+fn many_nth_child_of_rules_are_matched_in_reasonable_time() {
+    let css = "p:nth-child(2n+1 of .a){color:red}".repeat(300);
+    let body = "<p class=\"a\">x</p>".repeat(150);
+    let epub = single_chapter_epub("t", &format!("<style>{css}</style>"), &body);
+    let (book, pages, errors, took) = open_and_layout("nth-of", "epub", &epub, &small_settings());
+    assert!(book.is_ok());
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(!pages.is_empty());
+    assert!(
+        took < std::time::Duration::from_secs(8),
+        "300 規則・兄弟 150 に {took:?} かかった"
+    );
+    eprintln!("nth-of: {took:?}");
+}
