@@ -6,6 +6,7 @@
 use crate::catalog::{book_stats, BookStats};
 use crate::epub::Book;
 use crate::reading::speech_segments;
+use std::sync::Arc;
 
 /// Caps for untrusted catalogue documents.
 const MAX_OPDS_BYTES: usize = 16 * 1024 * 1024;
@@ -512,7 +513,7 @@ fn export_epub_impl(book: &Book) -> Result<Vec<u8>, String> {
             media_type_for(name).to_string(),
             properties,
         ));
-        files.push((href, book.images[name].clone()));
+        files.push((href, book.images[name].to_vec()));
     }
     let mut font_names: Vec<String> = book.fonts.keys().cloned().collect();
     font_names.sort();
@@ -1328,7 +1329,7 @@ fn export_mobi_impl(book: &Book) -> Result<Vec<u8>, String> {
         records.push(chunk.to_vec());
     }
     for name in &image_names {
-        records.push(book.images[name].clone());
+        records.push(book.images[name].to_vec());
     }
     records.push(vec![0xe9, 0x8e, 0x0d, 0x0a]); // EOF record
     let mut out = vec![0u8; 78];
@@ -1456,7 +1457,7 @@ fn pdf_image_page(bytes: &[u8]) -> Option<PdfPage> {
             });
         }
     }
-    let decoded = crate::layout::decode_image(bytes, None)?;
+    let decoded = crate::layout::decode_pixels(bytes, None)?;
     let (w, h) = (decoded.width, decoded.height);
     if w == 0 || h == 0 {
         return None;
@@ -1824,7 +1825,8 @@ pub struct CoverImage {
     pub media_type: String,
     pub width: Option<u32>,
     pub height: Option<u32>,
-    pub bytes: Vec<u8>,
+    /// The encoded image, shared with the book.
+    pub bytes: Arc<[u8]>,
 }
 
 /// Extract the declared cover (bytes + media type + size).
@@ -1834,7 +1836,7 @@ pub struct CoverImage {
 pub fn cover_image(book: &Book) -> Option<CoverImage> {
     crate::epub::guarded_default(|| {
         let cover = book.cover.as_ref()?;
-        let bytes = book.images.get(&cover.href)?.clone();
+        let bytes = book.image(&cover.href)?;
         let info = book.image_info(&cover.href);
         Some(CoverImage {
             href: cover.href.clone(),
@@ -1880,7 +1882,7 @@ pub fn image_thumbnail_png(bytes: &[u8], max_width: u32, max_height: u32) -> Opt
         if max_width == 0 || max_height == 0 || max_width > 8192 || max_height > 8192 {
             return None;
         }
-        let decoded = crate::layout::decode_image(bytes, None)?;
+        let decoded = crate::layout::decode_pixels(bytes, None)?;
         let (w, h) = (decoded.width, decoded.height);
         if w == 0 || h == 0 {
             return None;
@@ -1985,7 +1987,7 @@ mod tests {
         book.chapters[0].xhtml =
             "<html><body><h1>第一章</h1><p>朝が<strong>来た</strong>。<ruby>海<rt>うみ</rt></ruby>が見えた。</p><p><img src=\"cover.png\" alt=\"表紙\"/></p></body></html>"
                 .to_string();
-        book.images.insert("cover.png".to_string(), png.clone());
+        book.insert_image("cover.png".to_string(), png.clone());
         book.cover = Some(crate::epub::Cover {
             href: "cover.png".to_string(),
             media_type: "image/png".to_string(),
@@ -2067,7 +2069,7 @@ mod tests {
             }],
             ..Book::default()
         };
-        comic_book.images.insert("p1.png".to_string(), png);
+        comic_book.insert_image("p1.png".to_string(), png);
         let pdf = export_pdf(&comic_book).unwrap();
         assert!(pdf.starts_with(b"%PDF-"));
         assert!(String::from_utf8_lossy(&pdf).contains("/Subtype /Image"));

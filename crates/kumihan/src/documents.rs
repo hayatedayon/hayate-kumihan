@@ -57,7 +57,7 @@ fn finish_book(
         chapters,
         vertical: false,
         page_progression: PageProgressionDirection::Ltr,
-        images,
+        images: crate::epub::shared_images(images),
         toc,
         metadata: Metadata {
             titles: vec![title],

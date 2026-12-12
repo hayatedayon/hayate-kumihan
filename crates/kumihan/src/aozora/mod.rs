@@ -154,7 +154,7 @@ pub(crate) fn open_zip_text<R: Read + Seek>(
                 .map(|entry| images::source_of(&entry))
         },
     );
-    book.images = zip_images.into_images();
+    book.images = crate::epub::shared_images(zip_images.into_images());
     book
 }
 

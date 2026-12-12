@@ -1,21 +1,21 @@
-//! 字体まわりの公開の型。
+//! The public types around fonts.
 //!
-//! 表示リストの字形（[`GlyphPlacement`](crate::display::GlyphPlacement)）と、
-//! 描画器へ渡す字体の入れ物（[`Fonts`]）を、組版コア自身の型で表す。
-//! 中で何の字体のライブラリを使うかは、この型の外に見せない。
-//! 描画器は、表示リストの字形と [`Fonts`] から [`Fonts::glyph_image`] で字形の画像を得る。
+//! The glyphs of the display list ([`GlyphPlacement`](crate::display::GlyphPlacement))
+//! and the fonts a renderer needs ([`Fonts`]) are types of this crate; which
+//! font library works inside is not visible from outside. A renderer gets the
+//! image of a glyph from its placement and the [`Fonts`] with
+//! [`Fonts::glyph_image`].
 
 use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use cosmic_text::{CacheKey, CacheKeyFlags, FontSystem, SwashCache, SwashContent};
 
 use crate::display::GlyphPlacement;
 
-/// 字体の識別子。同じ [`Fonts`] の中の 1 つの字体（ファイル内の 1 つの面）を指す。
+/// Identifies one font (one face of a font file) inside one [`Fonts`].
 ///
-/// 別の [`Fonts`]（別の `Engine`）の識別子とは比べられない。
-/// `Debug` の書式は `ID(1v1)` の形で、これまでの字体の識別子と同じにしてある。
-/// 基準の比較は、この書式の文字列をそのまま比べている。
+/// An id of another [`Fonts`] (another `Engine`) cannot be compared with it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FontId(pub(crate) cosmic_text::fontdb::ID);
 
@@ -25,42 +25,42 @@ impl fmt::Debug for FontId {
     }
 }
 
-/// 字形の描画を変える旗。
+/// Flags that change how a glyph is drawn.
 ///
-/// `bits()` の値は、描画の旗として保存や比較に使える（`FAKE_ITALIC` が 1、`DISABLE_HINTING` が 2、
-/// `PIXEL_FONT` が 4）。
+/// `bits()` can be stored and compared (`FAKE_ITALIC` is 1,
+/// `DISABLE_HINTING` is 2, `PIXEL_FONT` is 4).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct GlyphFlags(u32);
 
 impl GlyphFlags {
-    /// 字体に斜体が無いとき、14 度傾けて斜体に見せる。
+    /// When the font has no italic, slant the glyph by 14 degrees.
     pub const FAKE_ITALIC: Self = Self(1);
-    /// ヒンティングを切る。
+    /// Turn hinting off.
     pub const DISABLE_HINTING: Self = Self(2);
-    /// ビットマップ字体として描く。
+    /// Draw as a bitmap font.
     pub const PIXEL_FONT: Self = Self(4);
 
-    /// どの旗も立っていない値。
+    /// No flag set.
     pub const fn empty() -> Self {
         Self(0)
     }
 
-    /// 旗を並べた整数。
+    /// The flags as an integer.
     pub const fn bits(self) -> u32 {
         self.0
     }
 
-    /// 整数から作る。知らない旗の位は捨てる。
+    /// From an integer. Bits of unknown flags are dropped.
     pub const fn from_bits_truncate(bits: u32) -> Self {
         Self(bits & 7)
     }
 
-    /// `other` の旗がすべて立っているか。
+    /// Whether every flag of `other` is set.
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
 
-    /// どの旗も立っていないか。
+    /// Whether no flag is set.
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
@@ -99,58 +99,83 @@ impl fmt::Debug for GlyphFlags {
     }
 }
 
-/// 字体の太さ。CSS の `font-weight` と同じ 1〜1000 の数（標準が 400、太字が 700）。
+/// Font weight: the CSS `font-weight` scale, 1 to 1000 (400 is regular, 700 is bold).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[allow(clippy::exhaustive_structs, reason = "a weight is one number")]
 pub struct FontWeight(pub u16);
 
-/// 字形の画像の種類。
+/// What the pixels of a [`GlyphImage`] mean.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub enum GlyphImageKind {
-    /// 濃さだけの画像（1 画素 1 バイト）。描画器が文字の色で塗る。
+    /// Coverage only, one byte per pixel. The renderer paints it in the text colour.
     Mask,
-    /// 色つきの画像（1 画素 4 バイトの RGBA）。絵文字など。
+    /// Coloured pixels, four bytes (RGBA) per pixel: colour emoji and the like.
     Color,
 }
 
-/// [`Fonts::glyph_image`] が返す字形の画像。
+/// The image of a glyph, from [`Fonts::glyph_image`].
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub struct GlyphImage {
     pub kind: GlyphImageKind,
-    /// 字形の原点から画像の左端までの距離（右が正）。
+    /// Distance from the glyph origin to the left edge of the image (right is positive).
     pub left: i32,
-    /// 字形の原点（ベースライン）から画像の上端までの距離（上が正）。
+    /// Distance from the glyph origin (baseline) to the top edge of the image (up is positive).
     pub top: i32,
     pub width: u32,
     pub height: u32,
-    /// 画素の並び。大きさは `Mask` が `width * height`、`Color` が `width * height * 4`。
+    /// The pixels, `width * height` bytes for `Mask` and `width * height * 4` for `Color`.
     pub data: Vec<u8>,
 }
 
-/// 字体の入れ物。システムの字体と、読み込んだ字体を持つ。
+/// The fonts of an [`Engine`](crate::Engine), shared with renderers.
 ///
-/// 表示リストの字形の [`FontId`] は、この入れ物の中で意味を持つ。
-/// 描画器は [`Engine::fonts_mut`](crate::Engine::fonts_mut) で借りて、字形の画像を作る。
-/// 中身は公開しない。
+/// A glyph of the display list names its font by [`FontId`], and the id means
+/// something only inside the `Fonts` it came from. A renderer turns a glyph
+/// into pixels with [`Fonts::glyph_image`].
+///
+/// `Fonts` is a handle: cloning is cheap, all clones see the same fonts
+/// (fonts the engine loads later are visible to clones taken earlier), and it
+/// is `Send + Sync`, so a renderer can live on another thread than the
+/// engine. Rasterised glyphs are remembered inside, behind a lock; laying out
+/// a chapter holds the same lock, so a glyph is not drawn while a chapter is
+/// being laid out on another thread. The contents are not public.
+#[derive(Clone)]
 pub struct Fonts {
+    shared: Arc<Mutex<FontState>>,
+}
+
+pub(crate) struct FontState {
     pub(crate) system: FontSystem,
     glyph_cache: SwashCache,
 }
 
 impl Fonts {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(system: FontSystem) -> Self {
         Self {
-            system: FontSystem::new(),
-            glyph_cache: SwashCache::new(),
+            shared: Arc::new(Mutex::new(FontState {
+                system,
+                glyph_cache: SwashCache::new(),
+            })),
         }
     }
 
-    /// 字形 1 つの画像を作る（作った画像は入れ物の中に覚えておく）。
+    /// Take the lock. This is the only place that does, and it ignores
+    /// poisoning: a panic while the lock was held (a caught panic inside a
+    /// layout) leaves a font database that only ever grows and glyph caches
+    /// that can be rebuilt, so the data is still sound and refusing it would
+    /// make every glyph of every later page fail to draw.
+    pub(crate) fn lock(&self) -> MutexGuard<'_, FontState> {
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The image of one glyph (remembered inside for the next call).
     ///
-    /// 字体がこの入れ物に無いとき、字形が空のとき、サブピクセルの画像のときは `None` を返す。
-    pub fn glyph_image(&mut self, glyph: &GlyphPlacement) -> Option<GlyphImage> {
+    /// Returns `None` when the font is not in these `Fonts`, when the glyph
+    /// is empty (a space), and for sub-pixel images, which Hayate Kumihan
+    /// does not use.
+    pub fn glyph_image(&self, glyph: &GlyphPlacement) -> Option<GlyphImage> {
         let (key, _, _) = CacheKey::new(
             glyph.font_id.0,
             glyph.glyph_id,
@@ -159,7 +184,12 @@ impl Fonts {
             cosmic_text::fontdb::Weight(glyph.weight.0),
             glyph.flags.to_cache_key_flags(),
         );
-        let image = self.glyph_cache.get_image(&mut self.system, key).as_ref()?;
+        let mut state = self.lock();
+        let FontState {
+            system,
+            glyph_cache,
+        } = &mut *state;
+        let image = glyph_cache.get_image(system, key).as_ref()?;
         let kind = match image.content {
             SwashContent::Mask => GlyphImageKind::Mask,
             SwashContent::Color => GlyphImageKind::Color,
@@ -173,6 +203,12 @@ impl Fonts {
             height: image.placement.height,
             data: image.data.clone(),
         })
+    }
+}
+
+impl fmt::Debug for Fonts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Fonts").finish_non_exhaustive()
     }
 }
 
@@ -228,7 +264,7 @@ mod tests {
         let mut engine = Engine::new();
         let book = parse_markdown_book("# Title\n\nHello, world.", "t");
         let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
-        let fonts = engine.fonts_mut();
+        let fonts = engine.fonts();
         let mut masks = 0;
         for item in pages.iter().flat_map(|page| &page.items) {
             if let DisplayItem::Glyph(g) = item {
@@ -247,5 +283,63 @@ mod tests {
             }
         }
         assert!(masks > 0, "テスト用の字体で字形の画像が 1 つも作れなかった");
+    }
+
+    #[test]
+    fn glyphs_still_draw_after_a_panic_inside_a_layout() {
+        use crate::display::DisplayItem;
+        use crate::{epub, formats::parse_markdown_book, Engine, LayoutSettings};
+        let mut engine = Engine::new();
+        let book = parse_markdown_book("# Title\n\nHello, world.", "t");
+        // The fault fires while the font lock is held, which poisons it.
+        epub::fault::arm("layout");
+        let failed = engine.layout(&book, &LayoutSettings::default());
+        epub::fault::disarm();
+        // A chapter that panics is replaced by a page that says so, not returned as an error.
+        assert!(failed.is_ok());
+        assert!(engine.fonts().shared.is_poisoned());
+        // The replacement pages are cached like any other, so lay out afresh.
+        engine.clear_layout_cache();
+        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+        let drawn = pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .filter_map(|item| match item {
+                DisplayItem::Glyph(g) => engine.fonts().glyph_image(g),
+                _ => None,
+            })
+            .count();
+        assert!(
+            drawn > 0,
+            "a poisoned lock must not stop glyphs from drawing"
+        );
+    }
+
+    #[test]
+    fn clones_share_the_fonts_and_cross_threads() {
+        use crate::{formats::parse_markdown_book, Engine, LayoutSettings};
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Fonts>();
+        let mut engine = Engine::new();
+        let early = engine.fonts().clone();
+        let book = parse_markdown_book("Hello", "t");
+        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+        let glyphs: Vec<_> = pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .filter_map(|item| match item {
+                crate::display::DisplayItem::Glyph(g) => Some(g.clone()),
+                _ => None,
+            })
+            .collect();
+        let drawn = std::thread::spawn(move || {
+            glyphs
+                .iter()
+                .filter(|g| early.glyph_image(g).is_some())
+                .count()
+        })
+        .join()
+        .unwrap();
+        assert!(drawn > 0);
     }
 }

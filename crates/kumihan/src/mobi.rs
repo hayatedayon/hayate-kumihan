@@ -1209,7 +1209,7 @@ fn parse_mobi_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
     let mut book = Book {
         title: title.clone(),
         metadata: metadata_from(&header, fallback.as_ref()),
-        images,
+        images: crate::epub::shared_images(images),
         fonts,
         ..Default::default()
     };

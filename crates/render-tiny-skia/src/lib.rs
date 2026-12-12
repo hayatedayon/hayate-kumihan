@@ -4,7 +4,13 @@
 //! [`tiny_skia::Pixmap`]. Other backends (Slint, wgpu, ...) can consume
 //! the same display list instead.
 
-use hayate_kumihan::{DisplayItem, Fonts, GlyphImageKind, GlyphPlacement, Page};
+use hayate_kumihan::{
+    DisplayItem, Error, ErrorKind, Fonts, GlyphImageKind, GlyphPlacement, Page, Result,
+};
+
+/// The `tiny-skia` this renderer draws with, re-exported so callers use the
+/// same version for the [`Pixmap`](tiny_skia::Pixmap) that `render` returns.
+pub use tiny_skia;
 
 /// Largest page pixmap `render` allocates, in pixels (256 MiB RGBA).
 const MAX_PAGE_PIXELS: u64 = 64 * 1024 * 1024;
@@ -13,20 +19,31 @@ const BASELINE_RATIO: f32 = 0.88;
 /// Largest temporary layer for effects, in pixels (64 MiB RGBA).
 const MAX_LAYER_PIXELS: u64 = 16 * 1024 * 1024;
 
-/// Run a drawing closure, returning a 1x1 white pixmap if it panics.
+/// Run a drawing closure, turning a panic into an error.
 ///
 /// `AssertUnwindSafe` is sound here: the closure borrows the fonts
-/// (whose glyph cache is only a cache), and the half-drawn
-/// pixmap is dropped with the unwind, so nothing inconsistent is
-/// returned.
-fn catch_render(f: impl FnOnce() -> tiny_skia::Pixmap) -> tiny_skia::Pixmap {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
-        let mut fallback = tiny_skia::Pixmap::new(1, 1).expect("1x1 pixmap");
-        fallback.fill(tiny_skia::Color::WHITE);
-        fallback
-    })
+/// (whose glyph cache is only a cache, and whose lock ignores
+/// poisoning), and the half-drawn pixmap is dropped with the unwind, so
+/// nothing inconsistent is returned.
+fn catch_render(f: impl FnOnce() -> Result<tiny_skia::Pixmap>) -> Result<tiny_skia::Pixmap> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(result) => result,
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            Err(Error::new(
+                ErrorKind::Panicked,
+                format!("internal error (panic caught): render: {message}"),
+            ))
+        }
+    }
 }
 
+/// Rasterises display-list pages with `tiny-skia`.
+#[derive(Debug)]
 pub struct Renderer {
     _reserved: (),
 }
@@ -44,18 +61,24 @@ impl Renderer {
 
     /// Render one page onto its background colour (white when unset).
     ///
-    /// A panic while drawing (a glyph rasteriser or tiny-skia bug on
-    /// odd input) is caught and a 1x1 white pixmap is returned, the
-    /// same fallback as for an oversized page.
-    pub fn render(&mut self, fonts: &mut Fonts, page: &Page) -> tiny_skia::Pixmap {
+    /// `fonts` must be the fonts the page was laid out with (for example
+    /// `engine.fonts()`): glyphs are looked up there.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LimitExceeded`] when the page is too large to
+    /// allocate, and [`ErrorKind::Panicked`] when drawing panicked (a
+    /// glyph rasteriser or tiny-skia bug on odd input); the panic is
+    /// caught and the renderer stays usable.
+    pub fn render(&mut self, page: &Page, fonts: &Fonts) -> Result<tiny_skia::Pixmap> {
         catch_render(|| self.render_unguarded(fonts, page))
     }
 
-    fn render_unguarded(&mut self, fonts: &mut Fonts, page: &Page) -> tiny_skia::Pixmap {
+    fn render_unguarded(&mut self, fonts: &Fonts, page: &Page) -> Result<tiny_skia::Pixmap> {
         let w = (page.width as u32).clamp(1, 16384);
         let h = (page.height as u32).clamp(1, 16384);
-        // A page can be at most 64 Mpx (256 MiB of RGBA). Larger
-        // page sizes get the same 1x1 fallback as a failed allocation.
+        // A page can be at most 64 Mpx (256 MiB of RGBA). Larger pages
+        // and failed allocations are errors, not a placeholder image.
         let too_big = u64::from(w) * u64::from(h) > MAX_PAGE_PIXELS;
         let pixmap = if too_big {
             None
@@ -63,14 +86,13 @@ impl Renderer {
             tiny_skia::Pixmap::new(w, h)
         };
         let Some(mut pixmap) = pixmap else {
-            // Allocation failure: return a 1x1 white pixmap rather
-            // than panicking in a renderer.
-            let mut fallback = tiny_skia::Pixmap::new(1, 1).expect("1x1 pixmap");
-            fallback.fill(tiny_skia::Color::WHITE);
-            return fallback;
+            return Err(Error::new(
+                ErrorKind::LimitExceeded,
+                format!("page of {w}x{h} pixels is too large to render"),
+            ));
         };
         pixmap.fill(match page.background {
-            Some([r, g, b, a]) => tiny_skia::Color::from_rgba8(r, g, b, a),
+            Some(c) => tiny_skia::Color::from_rgba8(c.r, c.g, c.b, c.a),
             None => tiny_skia::Color::WHITE,
         });
         let mut order: Vec<usize> = (0..page.items.len()).collect();
@@ -78,15 +100,10 @@ impl Renderer {
         for i in order {
             self.draw_item(fonts, &mut pixmap, &page.items[i]);
         }
-        pixmap
+        Ok(pixmap)
     }
 
-    fn draw_glyph(
-        &mut self,
-        fonts: &mut Fonts,
-        pixmap: &mut tiny_skia::Pixmap,
-        g: &GlyphPlacement,
-    ) {
+    fn draw_glyph(&mut self, fonts: &Fonts, pixmap: &mut tiny_skia::Pixmap, g: &GlyphPlacement) {
         let Some(image) = fonts.glyph_image(g) else {
             return;
         };
@@ -126,7 +143,7 @@ impl Renderer {
                 ox.round() as i32,
                 oy.round() as i32,
                 g.rotate_cw,
-                g.color,
+                g.color.to_array(),
             );
         }
     }
@@ -176,7 +193,9 @@ fn blit_mask(
 }
 
 fn draw_image(pixmap: &mut tiny_skia::Pixmap, img: &hayate_kumihan::ImagePlacement) {
-    let src = &img.image;
+    let Ok(src) = img.image.decode() else {
+        return;
+    };
     // object-fit crop: draw only the crop rectangle of the
     // source, scaled to the placement box.
     let (cx, cy, cw, ch) = match img.crop() {
@@ -310,7 +329,7 @@ fn item_effects(item: &DisplayItem) -> ItemEffects {
             g.filter().to_vec(),
             None,
             g.mask().cloned(),
-            g.mask_image().cloned(),
+            g.mask_image().and_then(|m| m.decode().ok()),
         ),
         DisplayItem::Rect(r) => (
             r.shadow().to_vec(),
@@ -319,7 +338,7 @@ fn item_effects(item: &DisplayItem) -> ItemEffects {
             r.filter().to_vec(),
             r.blend_mode().map(str::to_owned),
             r.mask().cloned(),
-            r.mask_image().cloned(),
+            r.mask_image().and_then(|m| m.decode().ok()),
         ),
         DisplayItem::Image(img) => (
             img.shadow().to_vec(),
@@ -328,7 +347,7 @@ fn item_effects(item: &DisplayItem) -> ItemEffects {
             img.filter().to_vec(),
             img.blend_mode().map(str::to_owned),
             img.mask().cloned(),
-            img.mask_image().cloned(),
+            img.mask_image().and_then(|m| m.decode().ok()),
         ),
         _ => (Vec::new(), None, None, Vec::new(), None, None, None),
     }
@@ -483,7 +502,7 @@ fn blend_channel(mode: &str, dst: f32, src: f32) -> f32 {
 }
 
 impl Renderer {
-    fn draw_item(&mut self, fonts: &mut Fonts, pixmap: &mut tiny_skia::Pixmap, item: &DisplayItem) {
+    fn draw_item(&mut self, fonts: &Fonts, pixmap: &mut tiny_skia::Pixmap, item: &DisplayItem) {
         let (shadows, transform, clip, filters, blend, mask_gradient, mask_image) =
             item_effects(item);
         let has_effects = !shadows.is_empty()
@@ -581,10 +600,10 @@ impl Renderer {
                         let a = pixels[sy as usize * lw_us + sx as usize][3];
                         if a > 0 {
                             silhouette[y * lw_us + x] = [
-                                shadow.color[0],
-                                shadow.color[1],
-                                shadow.color[2],
-                                (u32::from(a) * u32::from(shadow.color[3]) / 255) as u8,
+                                shadow.color.r,
+                                shadow.color.g,
+                                shadow.color.b,
+                                (u32::from(a) * u32::from(shadow.color.a) / 255) as u8,
                             ];
                         }
                     }
@@ -626,12 +645,12 @@ impl Renderer {
                             continue;
                         }
                         let idx = y * lw_us + x;
-                        let a = ((255 - u32::from(silhouette[idx][3])) * u32::from(shadow.color[3])
+                        let a = ((255 - u32::from(silhouette[idx][3])) * u32::from(shadow.color.a)
                             / 255) as u8;
                         if a > 0 {
                             let dst = &mut pixels[idx];
                             let inv = 255 - u32::from(a);
-                            for (d, s) in dst.iter_mut().zip(shadow.color).take(3) {
+                            for (d, s) in dst.iter_mut().zip(shadow.color.to_array()).take(3) {
                                 *d = ((u32::from(*d) * inv + u32::from(s) * u32::from(a)) / 255)
                                     as u8;
                             }
@@ -693,9 +712,8 @@ impl Renderer {
                     let fy = (y as f32 + oy - by) / bh.max(1.0);
                     let m = mask.sample(fx, fy);
                     let lum =
-                        (u32::from(m[0]) * 299 + u32::from(m[1]) * 587 + u32::from(m[2]) * 114)
-                            / 1000;
-                    let factor = lum * u32::from(m[3]) / 255;
+                        (u32::from(m.r) * 299 + u32::from(m.g) * 587 + u32::from(m.b) * 114) / 1000;
+                    let factor = lum * u32::from(m.a) / 255;
                     let idx = y * lw_us + x;
                     pixels[idx][3] = (u32::from(pixels[idx][3]) * factor / 255) as u8;
                     shadow_layer[idx][3] = (u32::from(shadow_layer[idx][3]) * factor / 255) as u8;
@@ -827,7 +845,7 @@ impl Renderer {
 
     fn draw_item_base(
         &mut self,
-        fonts: &mut Fonts,
+        fonts: &Fonts,
         pixmap: &mut tiny_skia::Pixmap,
         item: &DisplayItem,
     ) {
@@ -865,7 +883,7 @@ fn draw_rect(pixmap: &mut tiny_skia::Pixmap, r: &hayate_kumihan::RectPlacement) 
                 let fx = (px as f32 + 0.5 - r.x) / r.w;
                 let fy = (py as f32 + 0.5 - r.y) / r.h;
                 let color = gradient.sample(fx, fy);
-                let a = u32::from(color[3]);
+                let a = u32::from(color.a);
                 if a == 0 {
                     continue;
                 }
@@ -873,9 +891,9 @@ fn draw_rect(pixmap: &mut tiny_skia::Pixmap, r: &hayate_kumihan::RectPlacement) 
                 let dst = pixels[idx];
                 let inv = 255 - a;
                 let out = [
-                    ((u32::from(dst.red()) * inv + u32::from(color[0]) * a) / 255) as u8,
-                    ((u32::from(dst.green()) * inv + u32::from(color[1]) * a) / 255) as u8,
-                    ((u32::from(dst.blue()) * inv + u32::from(color[2]) * a) / 255) as u8,
+                    ((u32::from(dst.red()) * inv + u32::from(color.r) * a) / 255) as u8,
+                    ((u32::from(dst.green()) * inv + u32::from(color.g) * a) / 255) as u8,
+                    ((u32::from(dst.blue()) * inv + u32::from(color.b) * a) / 255) as u8,
                 ];
                 let out_a = (a + u32::from(dst.alpha()) * inv / 255) as u8;
                 pixels[idx] =
@@ -886,7 +904,7 @@ fn draw_rect(pixmap: &mut tiny_skia::Pixmap, r: &hayate_kumihan::RectPlacement) 
         return;
     }
     let mut paint = tiny_skia::Paint::default();
-    paint.set_color_rgba8(r.color[0], r.color[1], r.color[2], r.color[3]);
+    paint.set_color_rgba8(r.color.r, r.color.g, r.color.b, r.color.a);
     paint.anti_alias = true;
     let radii = effective_radii(r);
     if radii.iter().any(|rad| *rad > 0.5) {
@@ -1019,7 +1037,7 @@ mod tests {
     /// 縦書きの本の 1 章を、テスト用のフォントだけで組む。
     fn vertical_page(body: &str) -> (hayate_kumihan::Engine, Page) {
         use hayate_kumihan::{Book, Chapter, Engine, LayoutSettings};
-        let mut engine = Engine::new();
+        let mut engine = Engine::builder().max_layout_threads(1).build();
         let family = engine
             .load_user_font_bytes(include_bytes!(
                 "../../kumihan/tests/fonts/HayateTestSerif.ttf"
@@ -1040,7 +1058,6 @@ mod tests {
         settings.margin = 40.0;
         settings.font_size = 40.0;
         settings.font_family = family;
-        settings.max_layout_threads = 1;
         let page = engine.layout(&book, &settings).expect("layout").remove(0);
         (engine, page)
     }
@@ -1053,7 +1070,9 @@ mod tests {
     ) -> Option<(u32, u32)> {
         let mut alone = page.clone();
         alone.items = vec![item.clone()];
-        let pixmap = Renderer::new().render(engine.fonts_mut(), &alone);
+        let pixmap = Renderer::new()
+            .render(&alone, engine.fonts())
+            .expect("render");
         let width = pixmap.width();
         let mut range: Option<(u32, u32)> = None;
         for (i, p) in pixmap.pixels().iter().enumerate() {
@@ -1121,9 +1140,27 @@ mod tests {
     }
 
     #[test]
-    fn a_panic_while_drawing_returns_a_white_pixel() {
-        let pixmap = catch_render(|| panic!("injected render fault"));
-        assert_eq!((pixmap.width(), pixmap.height()), (1, 1));
-        assert_eq!(pixmap.pixels()[0].alpha(), 255);
+    fn a_panic_while_drawing_is_an_error() {
+        let error = catch_render(|| panic!("injected render fault")).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Panicked);
+        assert!(error.to_string().contains("injected render fault"));
+    }
+
+    #[test]
+    fn a_page_that_is_too_large_is_an_error() {
+        let mut renderer = Renderer::new();
+        let fonts = hayate_kumihan::Engine::new().fonts().clone();
+        let page = Page::new(16384.0, 16384.0);
+        let error = renderer.render(&page, &fonts).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+    }
+
+    #[test]
+    fn a_small_page_renders_on_its_background() {
+        let mut renderer = Renderer::new();
+        let fonts = hayate_kumihan::Engine::new().fonts().clone();
+        let page = Page::new(8.0, 4.0);
+        let pixmap = renderer.render(&page, &fonts).unwrap();
+        assert_eq!((pixmap.width(), pixmap.height()), (8, 4));
     }
 }

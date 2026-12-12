@@ -54,7 +54,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if i == 0 {
             let mut renderer = Renderer::new();
             let t = Instant::now();
-            let pixmap = renderer.render(engine.fonts_mut(), &pages[0]);
+            let pixmap = renderer.render(&pages[0], engine.fonts()).unwrap();
             println!(
                 "render_page0={:.3}s {}x{} rss={:.1}MiB",
                 t.elapsed().as_secs_f64(),
@@ -119,9 +119,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         many_book.chapters.len(),
         many.chars().count()
     );
+    let mut by_threads: std::collections::HashMap<usize, Engine> = std::collections::HashMap::new();
     for threads in [1usize, 4, 4] {
-        let mut settings = settings.clone();
-        settings.max_layout_threads = threads;
+        let engine = by_threads
+            .entry(threads)
+            .or_insert_with(|| Engine::builder().max_layout_threads(threads).build());
         engine.clear_layout_cache();
         let t = Instant::now();
         let pages = engine.layout(&many_book, &settings).expect("layout");
@@ -134,8 +136,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Sample book serial vs parallel (cache cleared between).
     for threads in [1usize, 4, 4] {
-        let mut settings = settings.clone();
-        settings.max_layout_threads = threads;
+        let engine = by_threads
+            .entry(threads)
+            .or_insert_with(|| Engine::builder().max_layout_threads(threads).build());
         engine.clear_layout_cache();
         let t = Instant::now();
         let pages = engine.layout(&book, &settings).expect("layout");

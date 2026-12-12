@@ -3242,7 +3242,7 @@ fn parse_pdf_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
         title,
         chapters,
         metadata,
-        images,
+        images: crate::epub::shared_images(images),
         cover,
         toc,
         fixed_layout,
@@ -3463,7 +3463,8 @@ mod tests {
         assert!(book.chapters[0]
             .xhtml
             .contains("images/page0001-vector.svg"));
-        let svg = String::from_utf8(book.images["images/page0001-vector.svg"].clone()).unwrap();
+        let svg =
+            String::from_utf8(book.image("images/page0001-vector.svg").unwrap().to_vec()).unwrap();
         assert!(svg.contains("viewBox=\"0 -842 595 842\""), "{svg}");
         // Background rectangle dropped, seven painted paths left.
         assert!(!svg.contains("#ffffff"), "{svg}");
@@ -3842,7 +3843,8 @@ mod tests {
         assert_eq!(book.title, "Empty Password PDF");
         assert!(book.chapters[0].xhtml.contains("Encrypted Hello"));
         // Vector drawing survives decryption too.
-        let svg = String::from_utf8(book.images["images/page0001-vector.svg"].clone()).unwrap();
+        let svg =
+            String::from_utf8(book.image("images/page0001-vector.svg").unwrap().to_vec()).unwrap();
         assert!(svg.contains("fill=\"#ff0000\""), "{svg}");
         // A real user password is never tried or bypassed.
         match parse_pdf_book(&encrypted_pdf(b"secret"), Path::new("enc.pdf")) {

@@ -11,6 +11,11 @@ use std::sync::Arc;
 
 pub use crate::error::{Error, ErrorKind, Result};
 
+/// Image bytes of a loader, in the shape [`Book`] keeps them.
+pub(crate) fn shared_images(images: HashMap<String, Vec<u8>>) -> HashMap<String, Arc<[u8]>> {
+    images.into_iter().map(|(k, v)| (k, v.into())).collect()
+}
+
 /// Text of a panic payload (`&str` or `String`), for error
 /// messages.
 pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -190,10 +195,10 @@ pub struct Book {
     /// spread pairing and progress bars.
     pub page_progression: PageProgressionDirection,
     /// Concatenated text of all `text/css` resources in the manifest.
-    pub css: String,
+    pub(crate) css: String,
     /// CSS resources as (archive path, text) pairs, so `@font-face`
     /// `src` URLs can be resolved relative to their stylesheet.
-    pub css_files: Vec<(String, String)>,
+    pub(crate) css_files: Vec<(String, String)>,
     /// Per-chapter stylesheet text (linked sheets and `<style>`
     /// elements in document order, internal `@import` expanded),
     /// parallel to `chapters`. `None` (or a short vector) means
@@ -201,13 +206,16 @@ pub struct Book {
     /// book-wide `css` applies; `Some("")` means it declared
     /// stylesheets that resolved to nothing. Without this, a
     /// chapter-specific sheet leaked into every chapter.
-    pub chapter_css: Vec<Option<String>>,
+    pub(crate) chapter_css: Vec<Option<String>>,
     /// Font resources keyed by archive path (TTF/OTF/TTC bytes).
     /// Obfuscated (IDPF/XOR) and WOFF/WOFF2 fonts are collected too
     /// but cannot be loaded; see README.
-    pub fonts: HashMap<String, Vec<u8>>,
+    pub(crate) fonts: HashMap<String, Vec<u8>>,
     /// Image resources keyed by archive path (e.g. `OEBPS/img/a.png`).
-    pub images: HashMap<String, Vec<u8>>,
+    /// Encoded bytes. Not public: a caller
+    /// reads them through [`Book::image`] so the book stays free to load
+    /// them lazily.
+    pub(crate) images: HashMap<String, Arc<[u8]>>,
     /// Table of contents from the EPUB 3 nav document, falling back to
     /// the EPUB 2 NCX. Empty when the book declares neither.
     pub toc: Vec<TocEntry>,
@@ -479,12 +487,33 @@ impl Book {
         })
     }
 
-    /// Cover image bytes, when a cover is declared and present.
-    pub fn cover_bytes(&self) -> Option<&[u8]> {
+    /// Cover image bytes (encoded, as stored in the book), when a cover is
+    /// declared and present.
+    pub fn cover_bytes(&self) -> Option<Arc<[u8]>> {
         self.cover
             .as_ref()
             .and_then(|cover| self.images.get(&cover.href))
-            .map(|bytes| bytes.as_slice())
+            .cloned()
+    }
+
+    /// The encoded bytes of the image stored under `href` (an archive
+    /// path such as `OEBPS/img/a.png`). Cloning is cheap: the bytes are
+    /// shared with the book.
+    pub fn image(&self, href: &str) -> Option<Arc<[u8]>> {
+        self.images.get(href).cloned()
+    }
+
+    /// The archive paths of the book's images, sorted.
+    pub fn image_hrefs(&self) -> impl Iterator<Item = &str> {
+        let mut hrefs: Vec<&str> = self.images.keys().map(String::as_str).collect();
+        hrefs.sort_unstable();
+        hrefs.into_iter()
+    }
+
+    /// Store an image under `href`, replacing one that is already there.
+    /// For building a `Book` by hand.
+    pub fn insert_image(&mut self, href: impl Into<String>, bytes: impl Into<Arc<[u8]>>) {
+        self.images.insert(href.into(), bytes.into());
     }
 }
 
@@ -1541,7 +1570,7 @@ pub(crate) fn comic_book(
         } else {
             PageProgressionDirection::Ltr
         },
-        images,
+        images: shared_images(images),
         cover,
         fixed_layout: true,
         rendition: Rendition {
@@ -2561,7 +2590,7 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
         css_files,
         chapter_css,
         fonts,
-        images,
+        images: shared_images(images),
         toc,
         metadata,
         cover,
@@ -6712,7 +6741,7 @@ mod metadata_tests {
             book.cover.as_ref().map(|c| c.href.as_str()),
             Some("cover.png")
         );
-        assert_eq!(book.cover_bytes(), Some(b"\x89PNG".as_slice()));
+        assert_eq!(book.cover_bytes().as_deref(), Some(b"\x89PNG".as_slice()));
         let _ = std::fs::remove_file(path);
     }
 
@@ -7912,5 +7941,91 @@ line1</pre>
         );
         assert_eq!(layout_anchors, full.anchors);
         assert_eq!(blocks.len(), full.blocks.len());
+    }
+}
+
+#[cfg(test)]
+mod chapter_css_tests {
+    use super::*;
+    use std::io::Write;
+
+    /// 全部の章が同じ CSS を `<link>` する EPUB を、一時のファイルに作る。
+    fn epub_where_every_chapter_links_one_sheet(
+        name: &str,
+        chapters: usize,
+        sheet: Vec<u8>,
+    ) -> std::path::PathBuf {
+        let manifest: String = (0..chapters)
+            .map(|i| {
+                format!(r#"<item id="c{i}" href="c{i}.xhtml" media-type="application/xhtml+xml"/>"#)
+            })
+            .collect();
+        let spine: String = (0..chapters)
+            .map(|i| format!(r#"<itemref idref="c{i}"/>"#))
+            .collect();
+        let opf = format!(
+            r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>t</dc:title></metadata><manifest>{manifest}<item id="s" href="s.css" media-type="text/css"/></manifest><spine>{spine}</spine></package>"#
+        );
+        let container = r#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+        let mut buf = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            let mut add = |name: &str, data: &[u8]| {
+                zip.start_file(name, opts).unwrap();
+                zip.write_all(data).unwrap();
+            };
+            add("META-INF/container.xml", container.as_bytes());
+            add("content.opf", opf.as_bytes());
+            add("s.css", &sheet);
+            for i in 0..chapters {
+                let xhtml = format!(
+                    r#"<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>t</title><link rel="stylesheet" type="text/css" href="s.css"/></head><body><p>章 {i}</p></body></html>"#
+                );
+                add(&format!("c{i}.xhtml"), xhtml.as_bytes());
+            }
+            zip.finish().unwrap();
+        }
+        let path =
+            std::env::temp_dir().join(format!("hayate-native-test-{}-{name}", std::process::id()));
+        std::fs::write(&path, buf).unwrap();
+        path
+    }
+
+    #[test]
+    fn chapter_css_copies_are_capped_when_every_chapter_links_a_huge_sheet() {
+        // 15 MiB の空白だけの CSS を、30 の章がすべて `<link>` する。章ごとに写しを持つので、
+        // 以前は章の数 × 15 MiB を確保した（章は 5000 まで許される）。
+        let path = epub_where_every_chapter_links_one_sheet(
+            "chapter-css-huge.epub",
+            30,
+            vec![b' '; 15 * 1024 * 1024],
+        );
+        let book = open(&path).expect("開ける");
+        std::fs::remove_file(&path).ok();
+        assert_eq!(book.chapters.len(), 30);
+        let copies = book.chapter_css.iter().filter(|c| c.is_some()).count();
+        let bytes: usize = book.chapter_css.iter().flatten().map(|c| c.len()).sum();
+        assert!(copies >= 1, "上限の内側の章は、自分の CSS を持つ");
+        assert!(
+            bytes <= 64 * 1024 * 1024 + 16,
+            "{bytes} バイトの写しを持った"
+        );
+    }
+
+    #[test]
+    fn ordinary_shared_stylesheet_is_kept_for_every_chapter() {
+        let path = epub_where_every_chapter_links_one_sheet(
+            "chapter-css-ok.epub",
+            40,
+            b"p { color: red; }".to_vec(),
+        );
+        let book = open(&path).expect("開ける");
+        std::fs::remove_file(&path).ok();
+        assert_eq!(book.chapter_css.len(), 40);
+        assert!(book
+            .chapter_css
+            .iter()
+            .all(|c| c.as_deref().is_some_and(|c| c.contains("color: red"))));
     }
 }

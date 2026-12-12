@@ -7,7 +7,7 @@
 
 use crate::display::Page;
 use crate::epub::{chapter_plain_text, Book, NonLinear};
-use crate::{LayoutSettings, WritingMode};
+use crate::{Color, LayoutSettings, WritingMode};
 
 // ---------------------------------------------------------------- spread
 
@@ -389,10 +389,10 @@ pub enum ThemePreset {
 #[non_exhaustive]
 pub struct Theme {
     pub name: &'static str,
-    pub text: [u8; 4],
-    pub background: [u8; 4],
-    pub link: [u8; 4],
-    pub highlight: [u8; 4],
+    pub text: Color,
+    pub background: Color,
+    pub link: Color,
+    pub highlight: Color,
 }
 
 impl ThemePreset {
@@ -400,31 +400,31 @@ impl ThemePreset {
         match self {
             ThemePreset::White => Theme {
                 name: "white",
-                text: [26, 26, 26, 255],
-                background: [255, 255, 255, 255],
-                link: [6, 69, 173, 255],
-                highlight: [255, 235, 120, 255],
+                text: Color::rgba(26, 26, 26, 255),
+                background: Color::rgba(255, 255, 255, 255),
+                link: Color::rgba(6, 69, 173, 255),
+                highlight: Color::rgba(255, 235, 120, 255),
             },
             ThemePreset::Sepia => Theme {
                 name: "sepia",
-                text: [62, 47, 35, 255],
-                background: [244, 236, 216, 255],
-                link: [122, 74, 33, 255],
-                highlight: [240, 210, 140, 255],
+                text: Color::rgba(62, 47, 35, 255),
+                background: Color::rgba(244, 236, 216, 255),
+                link: Color::rgba(122, 74, 33, 255),
+                highlight: Color::rgba(240, 210, 140, 255),
             },
             ThemePreset::Dark => Theme {
                 name: "dark",
-                text: [232, 232, 232, 255],
-                background: [26, 26, 30, 255],
-                link: [138, 180, 248, 255],
-                highlight: [120, 100, 40, 255],
+                text: Color::rgba(232, 232, 232, 255),
+                background: Color::rgba(26, 26, 30, 255),
+                link: Color::rgba(138, 180, 248, 255),
+                highlight: Color::rgba(120, 100, 40, 255),
             },
             ThemePreset::Black => Theme {
                 name: "black",
-                text: [204, 204, 204, 255],
-                background: [0, 0, 0, 255],
-                link: [120, 160, 230, 255],
-                highlight: [90, 76, 30, 255],
+                text: Color::rgba(204, 204, 204, 255),
+                background: Color::rgba(0, 0, 0, 255),
+                link: Color::rgba(120, 160, 230, 255),
+                highlight: Color::rgba(90, 76, 30, 255),
             },
         }
     }
@@ -450,10 +450,10 @@ impl Theme {
     /// A custom theme. Colours are RGBA.
     pub fn new(
         name: &'static str,
-        text: [u8; 4],
-        background: [u8; 4],
-        link: [u8; 4],
-        highlight: [u8; 4],
+        text: Color,
+        background: Color,
+        link: Color,
+        highlight: Color,
     ) -> Self {
         Self {
             name,
@@ -467,8 +467,8 @@ impl Theme {
     /// Apply text/background colours to layout settings,
     /// overriding book CSS colours so the theme is coherent.
     pub fn apply(&self, settings: &mut LayoutSettings) {
-        settings.text_color = Some(self.text);
-        settings.background_color = Some(self.background);
+        settings.text_color = Some(self.text.to_array().into());
+        settings.background_color = Some(self.background.to_array().into());
         settings.override_css_color = true;
     }
 }
@@ -920,7 +920,7 @@ pub const MORE_COMPONENT_CONTRAST: f32 = 4.5;
 
 /// WCAG relative luminance of an RGBA colour, 0 (black) to
 /// 1 (white). Alpha is ignored: theme colours are opaque.
-pub fn relative_luminance(color: [u8; 4]) -> f32 {
+pub fn relative_luminance(color: Color) -> f32 {
     let channel = |value: u8| {
         let s = value as f32 / 255.0;
         if s <= 0.03928 {
@@ -929,11 +929,11 @@ pub fn relative_luminance(color: [u8; 4]) -> f32 {
             ((s + 0.055) / 1.055).powf(2.4)
         }
     };
-    0.2126 * channel(color[0]) + 0.7152 * channel(color[1]) + 0.0722 * channel(color[2])
+    0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
 }
 
 /// WCAG contrast ratio between two colours, 1 to 21.
-pub fn contrast_ratio(a: [u8; 4], b: [u8; 4]) -> f32 {
+pub fn contrast_ratio(a: Color, b: Color) -> f32 {
     let (light, dark) = {
         let (x, y) = (relative_luminance(a), relative_luminance(b));
         if x >= y {
@@ -947,7 +947,7 @@ pub fn contrast_ratio(a: [u8; 4], b: [u8; 4]) -> f32 {
 
 /// Whether light text and dark native controls suit this
 /// background.
-pub fn is_dark_background(color: [u8; 4]) -> bool {
+pub fn is_dark_background(color: Color) -> bool {
     relative_luminance(color) < 0.4
 }
 
@@ -1600,7 +1600,10 @@ mod tests {
     fn theme_presets_apply() {
         let mut settings = LayoutSettings::default();
         ThemePreset::Sepia.theme().apply(&mut settings);
-        assert_eq!(settings.background_color, Some([244, 236, 216, 255]));
+        assert_eq!(
+            settings.background_color,
+            Some(Color::rgba(244, 236, 216, 255))
+        );
         assert!(settings.override_css_color);
         assert_eq!(ThemePreset::from_name("dark"), Some(ThemePreset::Dark));
         assert_eq!(ThemePreset::from_name("nope"), None);
@@ -1712,8 +1715,8 @@ mod tests {
 
     #[test]
     fn contrast_and_theme_readability() {
-        let black = [0, 0, 0, 255];
-        let white = [255, 255, 255, 255];
+        let black = Color::rgb(0, 0, 0);
+        let white = Color::WHITE;
         assert!((contrast_ratio(black, white) - 21.0).abs() < 0.1);
         assert!((contrast_ratio(white, white) - 1.0).abs() < 0.001);
         assert!(is_dark_background(black));
@@ -1726,9 +1729,9 @@ mod tests {
         }
         let faint = Theme {
             name: "faint",
-            text: [200, 200, 200, 255],
+            text: Color::rgba(200, 200, 200, 255),
             background: white,
-            link: [210, 210, 210, 255],
+            link: Color::rgba(210, 210, 210, 255),
             highlight: white,
         };
         assert!(!faint.is_readable(MIN_READABLE_CONTRAST));

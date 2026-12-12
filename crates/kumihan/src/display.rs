@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use crate::color::Color;
 use crate::fonts::{FontId, FontWeight, GlyphFlags};
 
 /// One laid-out page.
@@ -31,7 +32,7 @@ pub struct Page {
     pub vertical: bool,
     /// Page background colour from the theme or CSS, when set.
     /// Renderers fill with this instead of white.
-    pub background: Option<[u8; 4]>,
+    pub background: Option<Color>,
 }
 
 /// Axis-aligned rectangle in page coordinates.
@@ -235,7 +236,7 @@ impl Page {
     /// Background rectangles for a highlight/marker over the char
     /// range, ready to insert at the front of `items` (behind the
     /// glyphs) or to draw as an overlay.
-    pub fn highlight_rects(&self, start: usize, end: usize, color: [u8; 4]) -> Vec<RectPlacement> {
+    pub fn highlight_rects(&self, start: usize, end: usize, color: Color) -> Vec<RectPlacement> {
         self.rects_for_range(start, end)
             .into_iter()
             .map(|r| RectPlacement::new(r.x, r.y, r.w, r.h, color))
@@ -323,7 +324,7 @@ pub struct GlyphPlacement {
     /// `z-index` stacking order within the page (stable).
     pub z_index: i32,
     /// Text color, RGBA 0..=255 per channel.
-    pub color: [u8; 4],
+    pub color: Color,
     /// Source character, kept for debugging / text extraction.
     pub ch: char,
     /// 描画を変える旗（斜体の合成・ヒンティングなど）。
@@ -361,7 +362,7 @@ impl GlyphPlacement {
     pub fn mask(&self) -> Option<&Gradient> {
         self.effects.as_deref().and_then(|e| e.mask.as_ref())
     }
-    pub fn mask_image(&self) -> Option<&Arc<DecodedImage>> {
+    pub fn mask_image(&self) -> Option<&ImageHandle> {
         self.effects.as_deref().and_then(|e| e.mask_image.as_ref())
     }
 
@@ -396,7 +397,7 @@ pub struct DisplayEffects {
     pub mask: Option<Gradient>,
     /// `mask-image: url(...)` decoded image, stretched over
     /// the item box; alpha scales by luminance x alpha.
-    pub mask_image: Option<Arc<DecodedImage>>,
+    pub mask_image: Option<ImageHandle>,
     /// Gradient fill (rectangles); replaces the flat colour.
     pub gradient: Option<Gradient>,
     /// `mix-blend-mode` keyword when not `normal`.
@@ -437,7 +438,7 @@ pub struct RectPlacement {
     pub w: f32,
     pub h: f32,
     /// RGBA, 0..=255 per channel.
-    pub color: [u8; 4],
+    pub color: Color,
     /// Corner radius in px (`border-radius`); 0 = square.
     /// Renderers that ignore it still draw a correct box.
     pub radius: f32,
@@ -477,7 +478,7 @@ impl RectPlacement {
     pub fn mask(&self) -> Option<&Gradient> {
         self.effects.as_deref().and_then(|e| e.mask.as_ref())
     }
-    pub fn mask_image(&self) -> Option<&Arc<DecodedImage>> {
+    pub fn mask_image(&self) -> Option<&ImageHandle> {
         self.effects.as_deref().and_then(|e| e.mask_image.as_ref())
     }
     pub fn backdrop_filter(&self) -> &[FilterFn] {
@@ -495,7 +496,7 @@ impl RectPlacement {
 }
 
 impl RectPlacement {
-    pub fn new(x: f32, y: f32, w: f32, h: f32, color: [u8; 4]) -> Self {
+    pub fn new(x: f32, y: f32, w: f32, h: f32, color: Color) -> Self {
         Self {
             x,
             y,
@@ -522,7 +523,7 @@ pub struct ImagePlacement {
     pub y: f32,
     pub w: f32,
     pub h: f32,
-    pub image: Arc<DecodedImage>,
+    pub image: ImageHandle,
     /// Source reference / alt text / crop, boxed so the common
     /// display-item vector stays small; see [`ImagePlacement::href`].
     pub meta: Option<Box<ImageMeta>>,
@@ -589,7 +590,7 @@ impl ImagePlacement {
     pub fn mask(&self) -> Option<&Gradient> {
         self.effects.as_deref().and_then(|e| e.mask.as_ref())
     }
-    pub fn mask_image(&self) -> Option<&Arc<DecodedImage>> {
+    pub fn mask_image(&self) -> Option<&ImageHandle> {
         self.effects.as_deref().and_then(|e| e.mask_image.as_ref())
     }
     pub fn backdrop_filter(&self) -> &[FilterFn] {
@@ -654,14 +655,130 @@ impl ImagePlacement {
     }
 }
 
-/// Decoded RGBA8 image data.
+/// Decoded image pixels: row-major RGBA8, `width * height * 4` bytes, with
+/// **premultiplied** alpha (each colour channel is already multiplied by
+/// alpha, the form tiny-skia and most GPU pipelines blend with).
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
-    /// Row-major RGBA8, `width * height * 4` bytes.
+    /// Row-major RGBA8, `width * height * 4` bytes, premultiplied.
     pub rgba: Vec<u8>,
+}
+
+impl DecodedImage {
+    /// Pixels from a premultiplied RGBA8 buffer of `width * height * 4`
+    /// bytes. A buffer of another length is truncated or padded with zeros.
+    pub fn new(width: u32, height: u32, mut rgba: Vec<u8>) -> Self {
+        let len = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        rgba.resize(len, 0);
+        Self {
+            width,
+            height,
+            rgba,
+        }
+    }
+}
+
+/// Identifies the source image behind an [`ImageHandle`]: the same image
+/// has the same id on every page and in every chapter. A renderer can key a
+/// texture or decoded-pixel cache on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ImageId(u64);
+
+impl ImageId {
+    /// The id of an image from its encoded bytes (FNV-1a over the bytes, so
+    /// it does not depend on the Rust version).
+    pub(crate) fn of_bytes(bytes: &[u8]) -> Self {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Self(hash)
+    }
+
+    /// The id as a number, for logs and keys of your own.
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// An image placed on a page: its size and a way to get the pixels.
+///
+/// Cloning is cheap. Get the pixels with [`ImageHandle::decode`]; the
+/// handle is opaque, so how the pixels are kept (decoded when the chapter
+/// was laid out, or later on demand) can change without changing this API.
+/// The handle keeps the image alive, also after the book is closed.
+#[derive(Clone)]
+pub struct ImageHandle {
+    // One pointer, so that an `ImagePlacement` stays small.
+    inner: Arc<ImageSource>,
+}
+
+struct ImageSource {
+    id: ImageId,
+    width: u32,
+    height: u32,
+    pixels: Arc<DecodedImage>,
+}
+
+impl ImageHandle {
+    /// A handle for an image whose pixels are already decoded.
+    pub(crate) fn from_decoded(id: ImageId, pixels: Arc<DecodedImage>) -> Self {
+        Self {
+            inner: Arc::new(ImageSource {
+                id,
+                width: pixels.width,
+                height: pixels.height,
+                pixels,
+            }),
+        }
+    }
+
+    /// Width of the decoded image in pixels (an SVG is rasterised at its
+    /// intrinsic size, capped at 1600 px on the long side).
+    pub fn width(&self) -> u32 {
+        self.inner.width
+    }
+
+    /// Height of the decoded image in pixels.
+    pub fn height(&self) -> u32 {
+        self.inner.height
+    }
+
+    /// Identifies the source image; see [`ImageId`].
+    pub fn id(&self) -> ImageId {
+        self.inner.id
+    }
+
+    /// The decoded pixels, shared (to count and compare what a page holds).
+    pub(crate) fn pixels_arc(&self) -> &Arc<DecodedImage> {
+        &self.inner.pixels
+    }
+
+    /// The decoded pixels. Cloning the result is cheap.
+    ///
+    /// Fails with [`ErrorKind::Corrupt`](crate::ErrorKind::Corrupt),
+    /// [`LimitExceeded`](crate::ErrorKind::LimitExceeded) or
+    /// [`Unsupported`](crate::ErrorKind::Unsupported) when the image
+    /// cannot be decoded within the safety limits.
+    pub fn decode(&self) -> crate::Result<Arc<DecodedImage>> {
+        Ok(Arc::clone(&self.inner.pixels))
+    }
+}
+
+impl std::fmt::Debug for ImageHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageHandle")
+            .field("id", &self.inner.id)
+            .field("width", &self.inner.width)
+            .field("height", &self.inner.height)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Affine transform matrix `[a, b, c, d, e, f]` mapping
@@ -715,7 +832,7 @@ pub struct Shadow {
     pub dy: f32,
     pub blur: f32,
     pub spread: f32,
-    pub color: [u8; 4],
+    pub color: Color,
     pub inset: bool,
 }
 
@@ -724,7 +841,7 @@ pub struct Shadow {
 #[non_exhaustive]
 pub struct Gradient {
     pub kind: GradientKind,
-    pub stops: Vec<(f32, [u8; 4])>,
+    pub stops: Vec<(f32, Color)>,
     pub repeating: bool,
 }
 
@@ -737,9 +854,9 @@ pub enum GradientKind {
 }
 
 impl Gradient {
-    pub fn sample(&self, fx: f32, fy: f32) -> [u8; 4] {
+    pub fn sample(&self, fx: f32, fy: f32) -> Color {
         if self.stops.is_empty() {
-            return [0, 0, 0, 0];
+            return Color::TRANSPARENT;
         }
         let t = match self.kind {
             GradientKind::Linear { angle_deg } => {
@@ -773,8 +890,8 @@ impl Gradient {
             return stops[0].1;
         }
         for pair in stops.windows(2) {
-            let (p0, c0) = pair[0];
-            let (p1, c1) = pair[1];
+            let (p0, c0) = (pair[0].0, pair[0].1.to_array());
+            let (p1, c1) = (pair[1].0, pair[1].1.to_array());
             if t <= p1 {
                 let f = if p1 > p0 { (t - p0) / (p1 - p0) } else { 0.0 };
                 let mut out = [0u8; 4];
@@ -783,7 +900,7 @@ impl Gradient {
                         .round()
                         .clamp(0.0, 255.0) as u8;
                 }
-                return out;
+                return Color::from(out);
             }
         }
         stops[stops.len() - 1].1

@@ -1318,7 +1318,7 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
             _ => "bin",
         };
         let path = format!("kfx/{location}.{ext}");
-        book.images.insert(path.clone(), payload.to_vec());
+        book.insert_image(path.clone(), *payload);
         resource_paths.insert(*name, path);
     }
     if let Some((_, path)) = resource_paths.iter().next() {

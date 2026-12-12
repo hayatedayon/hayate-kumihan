@@ -5,8 +5,8 @@
 //! `fixed_layout_spread_pages` builds, at twice the page width.
 
 use hayate_kumihan::{
-    fixed_layout_spread_pages, Engine, Highlight, LayoutSettings, SearchOptions, ThemePreset,
-    TypographyPreset, WritingMode,
+    fixed_layout_spread_pages, Color, Engine, Highlight, LayoutSettings, SearchOptions,
+    ThemePreset, TypographyPreset, WritingMode,
 };
 use hayate_kumihan_render_tiny_skia::Renderer;
 use std::path::PathBuf;
@@ -27,7 +27,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    let mut engine = Engine::new();
+    let threads: Option<usize> = args
+        .iter()
+        .position(|a| a == "--threads")
+        .and_then(|pos| args.get(pos + 1))
+        .and_then(|v| v.parse().ok());
+    let mut engine = Engine::builder()
+        .max_layout_threads(threads.unwrap_or(0))
+        .build();
     let book = engine.open_book(&epub_path)?;
     println!(
         "title={:?} chapters={} vertical={} fixed_layout={}",
@@ -56,11 +63,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut settings = LayoutSettings::default();
     settings.writing_mode = writing_mode;
-    if let Some(pos) = args.iter().position(|a| a == "--threads") {
-        if let Some(n) = args.get(pos + 1).and_then(|v| v.parse().ok()) {
-            settings.max_layout_threads = n;
-        }
-    }
     if let Some(pos) = args.iter().position(|a| a == "--highlight") {
         if let Some(query) = args.get(pos + 1) {
             settings.highlights = engine
@@ -71,7 +73,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         h.chapter_index,
                         h.char_offset,
                         h.char_offset + h.char_len,
-                        [255, 235, 120, 255],
+                        Color::rgba(255, 235, 120, 255),
                     )
                 })
                 .collect();
@@ -146,7 +148,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut renderer = Renderer::new();
-    let pixmap = renderer.render(engine.fonts_mut(), page_data);
+    let pixmap = renderer.render(page_data, engine.fonts())?;
     pixmap.save_png(&out_path)?;
     println!("wrote {}", out_path.display());
     Ok(())

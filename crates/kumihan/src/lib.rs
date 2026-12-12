@@ -24,6 +24,7 @@ pub mod cache;
 pub mod calibre;
 pub mod catalog;
 pub mod cfi;
+mod color;
 pub mod compat;
 pub mod css;
 pub mod display;
@@ -62,6 +63,7 @@ pub use cfi::{
     cfi_for_position, cfi_for_position_with_text_assertion, cfi_for_range, resolve_cfi,
     resolve_cfi_range, CfiPosition, CfiRange,
 };
+pub use color::Color;
 pub use error::{Error, ErrorKind, Result};
 
 pub use cache::{
@@ -88,8 +90,8 @@ pub use css::{
 };
 pub use display::{
     ClipCoord, ClipPath, DecodedImage, DisplayEffects, DisplayItem, FilterFn, GlyphPlacement,
-    Gradient, GradientKind, ImageMeta, ImagePlacement, LinkRect, Page, Rect, RectPlacement, Shadow,
-    Transform,
+    Gradient, GradientKind, ImageHandle, ImageId, ImageMeta, ImagePlacement, LinkRect, Page, Rect,
+    RectPlacement, Shadow, Transform,
 };
 pub use documents::{open_docx, open_odt, open_rtf, open_xps};
 pub use epub::{
@@ -225,10 +227,10 @@ pub struct LayoutSettings {
     pub letter_spacing: f32,
     pub writing_mode: Option<WritingMode>,
     /// Theme text colour (RGBA). `None` keeps the book's CSS.
-    pub text_color: Option<[u8; 4]>,
+    pub text_color: Option<Color>,
     /// Theme page background colour (RGBA), carried on each
     /// [`Page`] for the renderer. `None` keeps CSS/white.
-    pub background_color: Option<[u8; 4]>,
+    pub background_color: Option<Color>,
     /// When true, `text_color` overrides every CSS `color`
     /// (including link colour). When false, it only replaces the
     /// default colour where the book sets none.
@@ -236,16 +238,6 @@ pub struct LayoutSettings {
     /// Highlight/marker ranges drawn as background rectangles
     /// behind the glyphs (search hits, annotations).
     pub highlights: Vec<Highlight>,
-    /// Upper bound on worker threads for whole-book layout
-    /// ([`Engine::layout`]). `0` (default) is automatic: up to
-    /// 4 workers, but only once the worker pool is warm or the
-    /// book is large, because a cold worker's first shaping
-    /// (font matching over every system face) costs more than
-    /// serial layout saves on small books. An explicit value
-    /// above 1 always parallelises (capped at 8); `1` forces
-    /// serial layout. Output is identical either way, and this
-    /// value is not part of the layout cache key.
-    pub max_layout_threads: usize,
     /// Whether chapters with spine `linear="no"` are laid out by
     /// [`Engine::layout`]. The default, [`NonLinear::OutOfFlow`],
     /// leaves them out. [`NonLinear::InFlow`] lays out every
@@ -307,13 +299,13 @@ pub struct Highlight {
     pub char_start: usize,
     pub char_end: usize,
     /// RGBA; alpha below 255 blends over the page background.
-    pub color: [u8; 4],
+    pub color: Color,
 }
 
 impl Highlight {
     /// A highlight over the char range `char_start..char_end` of one
     /// chapter, drawn in `color` (RGBA).
-    pub fn new(chapter_index: usize, char_start: usize, char_end: usize, color: [u8; 4]) -> Self {
+    pub fn new(chapter_index: usize, char_start: usize, char_end: usize, color: Color) -> Self {
         Self {
             chapter_index,
             char_start,
@@ -347,15 +339,11 @@ impl Default for LayoutSettings {
             background_color: None,
             override_css_color: false,
             highlights: Vec::new(),
-            max_layout_threads: 0,
             non_linear: NonLinear::OutOfFlow,
         }
     }
 }
 
-/// The typesetting engine. Owns the fonts ([`Fonts`]), so glyph placements in
-/// the display list stay valid as long as the engine lives; renderers
-/// borrow [`Engine::fonts_mut`] to rasterise glyphs.
 /// One loaded `@font-face` face: the CSS family it answers to, the
 /// weight/style its descriptors declare, and the family name the
 /// font file itself reports. Several faces may share one CSS
@@ -379,8 +367,8 @@ fn cached_image_bytes_of(pages: &[Page]) -> usize {
     for page in pages {
         for item in &page.items {
             if let DisplayItem::Image(placement) = item {
-                if seen.insert(std::sync::Arc::as_ptr(&placement.image)) {
-                    total = total.saturating_add(placement.image.rgba.len());
+                if seen.insert(std::sync::Arc::as_ptr(placement.image.pixels_arc())) {
+                    total = total.saturating_add(placement.image.pixels_arc().rgba.len());
                 }
             }
         }
@@ -388,8 +376,18 @@ fn cached_image_bytes_of(pages: &[Page]) -> usize {
     total
 }
 
+/// The typesetting engine: opens books, lays them out into pages of
+/// display-list items, and owns the fonts ([`Fonts`]) the glyphs of
+/// those pages refer to.
+///
+/// Glyph placements stay valid as long as the engine (or a clone of
+/// [`Engine::fonts`]) lives; a renderer borrows [`Engine::fonts`] to
+/// rasterise glyphs. An engine is `Send + Sync`; laying out takes
+/// `&mut self`, so share one between threads behind a lock of your own.
 pub struct Engine {
     fonts: Fonts,
+    /// Upper bound on layout worker threads; `0` is automatic.
+    max_layout_threads: usize,
     /// `@font-face` faces loaded from books opened so far.
     font_aliases: Vec<FontAlias>,
     /// Embedded font payload hash -> (actual family, weight,
@@ -423,14 +421,14 @@ pub struct Engine {
 /// at 4 (cold-worker cost and per-worker font caches grow
 /// with the count), an explicit cap is honoured up to 8, and
 /// never more workers than chapters waiting.
-fn layout_thread_count(settings: &LayoutSettings, chapters: usize) -> usize {
+fn layout_thread_count(max_layout_threads: usize, chapters: usize) -> usize {
     let available = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    let cap = if settings.max_layout_threads == 0 {
+    let cap = if max_layout_threads == 0 {
         available.min(4)
     } else {
-        settings.max_layout_threads.min(8)
+        max_layout_threads.min(8)
     };
     cap.min(chapters.max(1))
 }
@@ -441,12 +439,73 @@ impl Default for Engine {
     }
 }
 
-impl Engine {
-    pub fn new() -> Self {
+/// Settings that are chosen once, when an [`Engine`] is built.
+///
+/// Get one from [`Engine::builder`]. These settings do not change the
+/// pages an engine lays out (the same book and [`LayoutSettings`] give the
+/// same pages for any value), so they are not part of [`LayoutSettings`].
+///
+/// ```
+/// use hayate_kumihan::Engine;
+///
+/// let engine = Engine::builder().max_layout_threads(2).build();
+/// # let _ = engine;
+/// ```
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct EngineBuilder {
+    system_fonts: bool,
+    max_layout_threads: usize,
+}
+
+impl Default for EngineBuilder {
+    fn default() -> Self {
+        Self {
+            system_fonts: true,
+            max_layout_threads: 0,
+        }
+    }
+}
+
+impl EngineBuilder {
+    /// Whether to load the fonts installed on this machine (default
+    /// `true`). Turn it off for layout that does not depend on the
+    /// machine, such as a server or a test: only fonts you load with
+    /// [`Engine::load_user_font_bytes`] and the fonts embedded in books
+    /// are then available.
+    pub fn system_fonts(mut self, enabled: bool) -> Self {
+        self.system_fonts = enabled;
+        self
+    }
+
+    /// Upper bound on worker threads for whole-book layout
+    /// ([`Engine::layout`]). `0` (default) is automatic: up to
+    /// 4 workers, but only once the worker pool is warm or the
+    /// book is large, because a cold worker's first shaping
+    /// (font matching over every system face) costs more than
+    /// serial layout saves on small books. An explicit value
+    /// above 1 always parallelises (capped at 8); `1` forces
+    /// serial layout. The output is identical either way.
+    pub fn max_layout_threads(mut self, threads: usize) -> Self {
+        self.max_layout_threads = threads;
+        self
+    }
+
+    /// Build the engine.
+    pub fn build(self) -> Engine {
+        let system = if self.system_fonts {
+            cosmic_text::FontSystem::new()
+        } else {
+            cosmic_text::FontSystem::new_with_locale_and_db(
+                "en-US".to_string(),
+                cosmic_text::fontdb::Database::new(),
+            )
+        };
         // `mut` is only needed by the test-font registration below.
         #[cfg_attr(not(test), allow(unused_mut))]
-        let mut engine = Self {
-            fonts: Fonts::new(),
+        let mut engine = Engine {
+            fonts: Fonts::new(system),
+            max_layout_threads: self.max_layout_threads,
             font_aliases: Vec::new(),
             loaded_fonts: std::collections::HashMap::new(),
             chapter_cache: std::collections::HashMap::new(),
@@ -464,6 +523,7 @@ impl Engine {
         {
             engine
                 .fonts
+                .lock()
                 .system
                 .db_mut()
                 .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
@@ -473,10 +533,24 @@ impl Engine {
         }
         engine
     }
+}
+
+impl Engine {
+    /// An engine with the default settings: the machine's fonts are
+    /// loaded and the number of layout threads is automatic. Same as
+    /// `Engine::builder().build()`.
+    pub fn new() -> Self {
+        Self::builder().build()
+    }
+
+    /// Start building an engine with non-default settings.
+    pub fn builder() -> EngineBuilder {
+        EngineBuilder::default()
+    }
 
     /// True when the font database holds at least one face.
     fn has_fonts(&self) -> bool {
-        self.fonts.system.db().faces().next().is_some()
+        self.fonts.lock().system.db().faces().next().is_some()
     }
 
     /// Run a layout entry point and turn a panic inside it into
@@ -583,16 +657,12 @@ impl Engine {
             } else {
                 bytes.to_vec()
             };
-            let ids =
-                self.fonts
-                    .system
-                    .db_mut()
-                    .load_font_source(cosmic_text::fontdb::Source::Binary(std::sync::Arc::new(
-                        sfnt,
-                    )));
+            let ids = self.fonts.lock().system.db_mut().load_font_source(
+                cosmic_text::fontdb::Source::Binary(std::sync::Arc::new(sfnt)),
+            );
             let mut families: Vec<String> = Vec::new();
             for id in &ids {
-                if let Some(face) = self.fonts.system.db().face(*id) {
+                if let Some(face) = self.fonts.lock().system.db().face(*id) {
                     for (family, _) in &face.families {
                         if !families.contains(family) {
                             families.push(family.clone());
@@ -606,15 +676,17 @@ impl Engine {
             // A new face can change fallback shaping under the
             // same settings; cached pages may be stale.
             self.clear_layout_cache();
-            if let Some(first) = ids.first().and_then(|id| self.fonts.system.db().face(*id)) {
-                self.loaded_fonts.insert(
-                    hash,
+            let first = ids.first().and_then(|id| {
+                self.fonts.lock().system.db().face(*id).map(|face| {
                     (
-                        families[0].clone(),
-                        first.weight.0,
-                        first.style != cosmic_text::fontdb::Style::Normal,
-                    ),
-                );
+                        face.weight.0,
+                        face.style != cosmic_text::fontdb::Style::Normal,
+                    )
+                })
+            });
+            if let Some((weight, italic)) = first {
+                self.loaded_fonts
+                    .insert(hash, (families[0].clone(), weight, italic));
             }
             Ok(LoadedFont { families })
         })
@@ -631,7 +703,7 @@ impl Engine {
     /// Hosts use this for a font picker.
     pub fn available_font_families(&self) -> Vec<String> {
         let mut families: Vec<String> = Vec::new();
-        for face in self.fonts.system.db().faces() {
+        for face in self.fonts.lock().system.db().faces() {
             for (family, _) in &face.families {
                 if !families.contains(family) {
                     families.push(family.clone());
@@ -678,11 +750,11 @@ impl Engine {
                         } else {
                             bytes.clone()
                         };
-                        let ids = self.fonts.system.db_mut().load_font_source(
+                        let ids = self.fonts.lock().system.db_mut().load_font_source(
                             cosmic_text::fontdb::Source::Binary(std::sync::Arc::new(sfnt)),
                         );
                         let info = ids.first().and_then(|id| {
-                            self.fonts.system.db().face(*id).and_then(|face| {
+                            self.fonts.lock().system.db().face(*id).and_then(|face| {
                                 face.families.first().map(|(actual, _)| {
                                     (
                                         actual.clone(),
@@ -733,7 +805,7 @@ impl Engine {
     /// Chapters not already in the incremental cache are
     /// typeset in parallel across worker threads when the book
     /// is large enough to amortise them (see
-    /// [`LayoutSettings::max_layout_threads`]). Each worker
+    /// [`EngineBuilder::max_layout_threads`]). Each worker
     /// gets its own font system built on a clone of the font
     /// database, so glyph font IDs match the engine's exactly
     /// and the result is identical to serial layout. A worker
@@ -775,7 +847,7 @@ impl Engine {
         // 本全体で、復号する画像の合計に上限を置く（並列に組む各スレッドも同じ残りを使う）。
         let shared_budget = layout::new_shared_decode_budget();
         let _shared = layout::SharedDecodeGuard::install(shared_budget.clone());
-        let threads = layout_thread_count(settings, misses.len());
+        let threads = layout_thread_count(self.max_layout_threads, misses.len());
         let work_bytes: usize = misses.iter().map(|&i| book.chapters[i].xhtml.len()).sum();
         // Automatic mode is conservative: a cold worker pool
         // costs ~0.25s per worker in first-shaping font
@@ -785,11 +857,10 @@ impl Engine {
         let pool_warm = !self.layout_workers.is_empty()
             && self.layout_workers_signature
                 == (
-                    self.fonts.system.db().faces().count(),
+                    self.fonts.lock().system.db().faces().count(),
                     self.loaded_fonts.len(),
                 );
-        let worth_parallel =
-            settings.max_layout_threads > 1 || pool_warm || work_bytes >= 1024 * 1024;
+        let worth_parallel = self.max_layout_threads > 1 || pool_warm || work_bytes >= 1024 * 1024;
         if threads > 1 && misses.len() > 1 && work_bytes >= 16 * 1024 && worth_parallel {
             let results =
                 self.layout_chapters_parallel(book, settings, &misses, threads, &shared_budget);
@@ -822,14 +893,14 @@ impl Engine {
         // Reuse pooled workers while the font database is
         // unchanged; rebuild when it grows.
         let signature = (
-            self.fonts.system.db().faces().count(),
+            self.fonts.lock().system.db().faces().count(),
             self.loaded_fonts.len(),
         );
         if signature != self.layout_workers_signature {
             self.layout_workers.clear();
             self.layout_workers_signature = signature;
         }
-        let locale = self.fonts.system.locale().to_string();
+        let locale = self.fonts.lock().system.locale().to_string();
         let mut workers = std::mem::take(&mut self.layout_workers);
         while workers.len() < threads {
             // Clone the database per worker: slotmap keys
@@ -839,7 +910,7 @@ impl Engine {
             // rescanning system fonts.
             workers.push(cosmic_text::FontSystem::new_with_locale_and_db(
                 locale.clone(),
-                self.fonts.system.db().clone(),
+                self.fonts.lock().system.db().clone(),
             ));
         }
         workers.truncate(threads);
@@ -1017,7 +1088,7 @@ impl Engine {
         // 「表示できません」の代わりの表示にして、残りの章は組む。
         let laid_out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             layout::layout_chapter(
-                &mut self.fonts.system,
+                &mut self.fonts.lock().system,
                 book,
                 chapter_index,
                 settings,
@@ -1063,7 +1134,7 @@ impl Engine {
         };
         let laid_out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             layout::layout_chapter(
-                &mut self.fonts.system,
+                &mut self.fonts.lock().system,
                 &notice,
                 0,
                 settings,
@@ -1323,9 +1394,11 @@ impl Engine {
         Ok((pages, page))
     }
 
-    /// 描画器へ渡す字体の入れ物を借りる（`Renderer::render` の引数）。
-    pub fn fonts_mut(&mut self) -> &mut Fonts {
-        &mut self.fonts
+    /// The engine's fonts, to hand to a renderer
+    /// (`Renderer::render(page, engine.fonts())`). Clone the result
+    /// to give it to another thread.
+    pub fn fonts(&self) -> &Fonts {
+        &self.fonts
     }
 
     /// Search the whole book's plain text. Whitespace in the query
@@ -2035,7 +2108,7 @@ mod tests {
         let mut bookmark =
             Bookmark::at(&book, 0, 3, "bm-1", "路地", "2026-12-08T12:00:00+09:00").unwrap();
         bookmark.note = "メモ\"引用\"と改行\nあり".to_string();
-        bookmark.color = Some([255, 0, 0, 255]);
+        bookmark.color = Some(Color::rgba(255, 0, 0, 255));
         set.bookmarks.push(bookmark);
         let marker = Marker::for_range(
             &book,
@@ -2048,7 +2121,7 @@ mod tests {
                 char_offset: 11,
             },
             "mk-1",
-            [120, 200, 255, 200],
+            Color::rgba(120, 200, 255, 200),
             "2026-12-08T12:01:00+09:00",
         )
         .unwrap();
@@ -2071,7 +2144,7 @@ mod tests {
         assert_eq!(highlights.len(), 1);
         assert_eq!(highlights[0].char_start, 9);
         assert_eq!(highlights[0].char_end, 11);
-        assert_eq!(highlights[0].color, [120, 200, 255, 200]);
+        assert_eq!(highlights[0].color, Color::rgba(120, 200, 255, 200));
 
         // Malformed / hostile inputs are errors, never panics.
         assert!(AnnotationSet::from_json("not json").is_err());
@@ -2119,7 +2192,7 @@ mod tests {
                 char_offset: 2,
             },
             "mk-x",
-            [255, 220, 0, 180],
+            Color::rgba(255, 220, 0, 180),
             "2026-12-08T12:02:00+09:00",
         )
         .unwrap();
@@ -2152,7 +2225,9 @@ mod tests {
             ),
             (2, 0, 2)
         );
-        assert!(pieces.iter().all(|h| h.color == [255, 220, 0, 180]));
+        assert!(pieces
+            .iter()
+            .all(|h| h.color == Color::rgba(255, 220, 0, 180)));
         // AnnotationSet::highlights flattens the split pieces.
         let mut set = AnnotationSet::new(&book);
         set.markers.push(marker);
@@ -2703,14 +2778,13 @@ mod layout_tests {
             format!("<p>{}</p>", sentence.repeat(12)).repeat(10)
         );
         for vertical in [true, false] {
-            let mut engine = Engine::new();
+            let mut engine = Engine::builder().max_layout_threads(1).build();
             let book = book(vec![&chapter], vertical);
             let settings = LayoutSettings {
                 page_width: 720.0,
                 page_height: 960.0,
                 margin: 60.0,
                 font_size: 32.0,
-                max_layout_threads: 1,
                 ..LayoutSettings::default()
             };
             let pages = engine.layout(&book, &settings).unwrap();
@@ -3015,7 +3089,7 @@ mod layout_tests {
                     chapter_index: h.chapter_index,
                     char_start: h.char_offset,
                     char_end: h.char_offset + h.char_len,
-                    color: [255, 235, 120, 255],
+                    color: Color::rgba(255, 235, 120, 255),
                 })
                 .collect(),
             ..small_settings()
@@ -3045,26 +3119,26 @@ mod layout_tests {
         let theme = [10, 20, 30, 255];
         // Non-override: only the unset default is replaced.
         let settings = LayoutSettings {
-            text_color: Some(theme),
-            background_color: Some([1, 2, 3, 255]),
+            text_color: Some(theme.into()),
+            background_color: Some(Color::rgba(1, 2, 3, 255)),
             ..small_settings()
         };
         let pages = engine.layout(&book, &settings).unwrap();
-        assert_eq!(pages[0].background, Some([1, 2, 3, 255]));
+        assert_eq!(pages[0].background, Some(Color::rgba(1, 2, 3, 255)));
         let gs = glyphs(&pages[0]);
         let body = gs.iter().find(|g| g.ch == '本').unwrap();
         let red = gs.iter().find(|g| g.ch == '赤').unwrap();
         let link = gs.iter().find(|g| g.ch == 'リ').unwrap();
-        assert_eq!(body.color, theme);
-        assert_eq!(red.color, [255, 0, 0, 255]);
-        assert_ne!(link.color, theme);
+        assert_eq!(body.color, theme.into());
+        assert_eq!(red.color, Color::rgba(255, 0, 0, 255));
+        assert_ne!(link.color, theme.into());
         // Override: everything takes the theme colour.
         let settings = LayoutSettings {
             override_css_color: true,
             ..settings
         };
         let pages = engine.layout(&book, &settings).unwrap();
-        assert!(glyphs(&pages[0]).iter().all(|g| g.color == theme));
+        assert!(glyphs(&pages[0]).iter().all(|g| g.color == theme.into()));
     }
 
     #[test]
@@ -3087,15 +3161,21 @@ mod layout_tests {
         // Underline rects (thin, vertical), inline bg, block bg, border.
         assert!(rects.iter().any(|r| r.w < 4.0 && r.h > 20.0), "underline");
         assert!(
-            rects.iter().any(|r| r.color == [255, 243, 176, 255]),
+            rects
+                .iter()
+                .any(|r| r.color == Color::rgba(255, 243, 176, 255)),
             "inline bg"
         );
         assert!(
-            rects.iter().any(|r| r.color == [245, 240, 230, 255]),
+            rects
+                .iter()
+                .any(|r| r.color == Color::rgba(245, 240, 230, 255)),
             "block bg"
         );
         assert!(
-            rects.iter().any(|r| r.color == [181, 137, 0, 255]),
+            rects
+                .iter()
+                .any(|r| r.color == Color::rgba(181, 137, 0, 255)),
             "border"
         );
     }
@@ -3119,11 +3199,15 @@ mod layout_tests {
                 })
                 .collect();
             assert!(
-                rects.iter().any(|r| r.color == [153, 153, 153, 255]),
+                rects
+                    .iter()
+                    .any(|r| r.color == Color::rgba(153, 153, 153, 255)),
                 "cell borders vertical={vertical}"
             );
             assert!(
-                rects.iter().any(|r| r.color == [238, 238, 238, 255]),
+                rects
+                    .iter()
+                    .any(|r| r.color == Color::rgba(238, 238, 238, 255)),
                 "header background vertical={vertical}"
             );
             // Header and body cells occupy different columns/rows.
@@ -3160,9 +3244,9 @@ mod layout_tests {
             .iter()
             .filter(|page| {
                 page.items.iter().any(|i| {
-                    matches!(i, DisplayItem::Rect(r) if r.color == [245, 240, 230, 255] && r.w > 50.0)
+                    matches!(i, DisplayItem::Rect(r) if r.color == Color::rgba(245, 240, 230, 255) && r.w > 50.0)
                 }) && page.items.iter().any(|i| {
-                    matches!(i, DisplayItem::Rect(r) if r.color == [181, 137, 0, 255])
+                    matches!(i, DisplayItem::Rect(r) if r.color == Color::rgba(181, 137, 0, 255))
                 })
             })
             .count();
@@ -3174,7 +3258,7 @@ mod layout_tests {
         // background rect precedes the quote glyphs it backs.
         for page in &pages {
             if let Some(bg) = page.items.iter().position(|i| {
-                matches!(i, DisplayItem::Rect(r) if r.color == [245, 240, 230, 255] && r.w > 50.0)
+                matches!(i, DisplayItem::Rect(r) if r.color == Color::rgba(245, 240, 230, 255) && r.w > 50.0)
             }) {
                 assert!(
                     page.items[bg..]
@@ -3235,7 +3319,9 @@ mod layout_tests {
                 .iter()
                 .filter_map(|i| match i {
                     DisplayItem::Rect(r)
-                        if r.color == [238, 238, 238, 255] && r.w > 50.0 && r.h > 50.0 =>
+                        if r.color == Color::rgba(238, 238, 238, 255)
+                            && r.w > 50.0
+                            && r.h > 50.0 =>
                     {
                         Some(r)
                     }
@@ -3276,8 +3362,8 @@ mod layout_tests {
             0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
             0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
         ];
-        book.images.insert("OEBPS/img/a.png".to_string(), png);
-        book.images.insert(
+        book.insert_image("OEBPS/img/a.png".to_string(), png);
+        book.insert_image(
             "OEBPS/img/b.svg".to_string(),
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="340" height="220" viewBox="0 0 340 220"></svg>"#
                 .to_vec(),
@@ -3320,7 +3406,7 @@ mod layout_tests {
             ],
             true,
         );
-        book.images.insert(
+        book.insert_image(
             "OEBPS/img/a.avif".to_string(),
             include_bytes!("../tests/fixtures/sample.avif").to_vec(),
         );
@@ -3473,7 +3559,7 @@ mod layout_tests {
             0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
             0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
         ];
-        book.images.insert("OEBPS/img/a.png".to_string(), png);
+        book.insert_image("OEBPS/img/a.png".to_string(), png);
         let pages = engine.layout(&book, &small_settings()).unwrap();
         let imgs: Vec<&ImagePlacement> = pages[0]
             .items
@@ -3519,7 +3605,7 @@ mod layout_tests {
             0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
             0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
         ];
-        book.images.insert("OEBPS/img/a.png".to_string(), png);
+        book.insert_image("OEBPS/img/a.png".to_string(), png);
         let pages = engine.layout(&book, &small_settings()).unwrap();
         let img = pages[0]
             .items
@@ -3565,8 +3651,7 @@ mod layout_tests {
             book.css =
                 ".f { float: left; width: 150px; height: 200px; } .cols { column-count: 2; }"
                     .to_string();
-            book.images
-                .insert("OEBPS/img/a.png".to_string(), png.clone());
+            book.insert_image("OEBPS/img/a.png".to_string(), png.clone());
             let pages = engine.layout(&book, &small_settings()).unwrap();
             let img = pages[0]
                 .items
@@ -3921,14 +4006,12 @@ mod layout_tests {
         let refs: Vec<&str> = chapters.iter().map(|c| c.as_str()).collect();
         let book = book(refs, true);
 
-        let mut serial_settings = small_settings();
-        serial_settings.max_layout_threads = 1;
-        let mut engine = Engine::new();
+        let serial_settings = small_settings();
+        let mut engine = Engine::builder().max_layout_threads(1).build();
         let serial = engine.layout(&book, &serial_settings).unwrap();
 
-        let mut parallel_settings = small_settings();
-        parallel_settings.max_layout_threads = 4;
-        let mut engine = Engine::new();
+        let parallel_settings = small_settings();
+        let mut engine = Engine::builder().max_layout_threads(4).build();
         let parallel = engine.layout(&book, &parallel_settings).unwrap();
         // Second run comes from the chapter cache.
         let parallel_cached = engine.layout(&book, &parallel_settings).unwrap();
@@ -4299,10 +4382,9 @@ mod fuzz_tests {
             page_height: 600.0,
             margin: 40.0,
             font_size: 28.0,
-            max_layout_threads: 1,
             ..LayoutSettings::default()
         };
-        let mut engine = Engine::new();
+        let mut engine = Engine::builder().max_layout_threads(1).build();
         let mut rng = Rng(0x5eed_5eed_5eed_5eed);
         for (index, (ext, seed)) in seeds.iter().enumerate() {
             let path = std::env::temp_dir()
@@ -4949,7 +5031,8 @@ mod coverage_tests {
                 ..Default::default()
             });
             for i in 0..2 {
-                book.images.insert(format!("i{c}_{i}.png"), png.clone());
+                book.images
+                    .insert(format!("i{c}_{i}.png"), png.clone().into());
             }
         }
         let drawn = |pages: &[Page]| {
@@ -4962,16 +5045,8 @@ mod coverage_tests {
         for threads in [1usize, 4] {
             // 章ごとは 100 MB、1 回の組版は 20 MB（4 MB の画像 5 枚）まで。
             layout::TEST_DECODE_LIMITS.with(|c| c.set(Some((100_000_000, 20_000_000))));
-            let mut engine = Engine::new();
-            let pages = engine
-                .layout(
-                    &book,
-                    &LayoutSettings {
-                        max_layout_threads: threads,
-                        ..LayoutSettings::default()
-                    },
-                )
-                .unwrap();
+            let mut engine = Engine::builder().max_layout_threads(threads).build();
+            let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
             layout::TEST_DECODE_LIMITS.with(|c| c.set(None));
             assert_eq!(
                 drawn(&pages),
@@ -5047,11 +5122,8 @@ mod coverage_tests {
                 ..Default::default()
             });
         }
-        let settings = LayoutSettings {
-            max_layout_threads: 1,
-            ..LayoutSettings::default()
-        };
-        let mut engine = Engine::new();
+        let settings = LayoutSettings::default();
+        let mut engine = Engine::builder().max_layout_threads(1).build();
         epub::fault::arm_once("layout");
         let pages = engine.layout(&book, &settings).unwrap();
         epub::fault::disarm();
@@ -5244,11 +5316,8 @@ mod coverage_tests {
                 ..Default::default()
             });
         }
-        let settings = LayoutSettings {
-            max_layout_threads: 1,
-            ..LayoutSettings::default()
-        };
-        let mut engine = Engine::new();
+        let settings = LayoutSettings::default();
+        let mut engine = Engine::builder().max_layout_threads(1).build();
         cache::FINGERPRINT_CALLS.with(|c| c.set(0));
         let pages = engine.layout(&book, &settings).unwrap();
         let calls = cache::FINGERPRINT_CALLS.with(|c| c.get());
@@ -5299,9 +5368,16 @@ mod coverage_tests {
     fn no_fonts_is_an_error_not_a_panic() {
         let book = book_with("<p>本文</p>", "");
         let mut engine = Engine::new();
-        let ids: Vec<_> = engine.fonts.system.db().faces().map(|f| f.id).collect();
+        let ids: Vec<_> = engine
+            .fonts
+            .lock()
+            .system
+            .db()
+            .faces()
+            .map(|f| f.id)
+            .collect();
         for id in ids {
-            engine.fonts.system.db_mut().remove_face(id);
+            engine.fonts.lock().system.db_mut().remove_face(id);
         }
         assert!(!engine.has_fonts());
         let settings = LayoutSettings::default();
@@ -5346,7 +5422,7 @@ mod coverage_tests {
         assert!(hako.y > tate.y + 10.0, "vertical box stacks down");
         // visibility:hidden keeps its space but paints nothing.
         let hidden = gs.iter().find(|g| g.ch == '隠').unwrap();
-        assert_eq!(hidden.color[3], 0);
+        assert_eq!(hidden.color.a, 0);
         let mae = gs.iter().find(|g| g.ch == '前').unwrap();
         let ato = gs.iter().find(|g| g.ch == '後').unwrap();
         assert!(ato.x > mae.x + hidden.cell_w, "hidden keeps space");

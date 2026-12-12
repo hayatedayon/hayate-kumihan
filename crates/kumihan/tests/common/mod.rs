@@ -110,7 +110,7 @@ pub fn open_and_layout(
     settings: &LayoutSettings,
 ) -> (Result<Book, String>, Vec<Page>, Vec<String>, Duration) {
     let file = TempBook::new(tag, ext, bytes);
-    let mut engine = Engine::new();
+    let mut engine = Engine::builder().max_layout_threads(1).build();
     let start = Instant::now();
     match engine.open_book(&file.0) {
         Ok(book) => {
@@ -138,7 +138,6 @@ pub fn small_settings() -> LayoutSettings {
     settings.page_height = 600.0;
     settings.margin = 40.0;
     settings.font_size = 28.0;
-    settings.max_layout_threads = 1;
     settings
 }
 

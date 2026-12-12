@@ -6,7 +6,7 @@
 use crate::annotations::AnnotationSet;
 use crate::epub::{parse_chapter, Book, Inline};
 use crate::search::SearchHit;
-use crate::Highlight;
+use crate::{Color, Highlight};
 use std::collections::HashMap;
 
 // ---------- accessibility tree ----------
@@ -370,7 +370,7 @@ fn lemma_candidates(word: &str) -> Vec<String> {
 
 /// All search hits as layout highlights in one colour, for
 /// `LayoutSettings::highlights`.
-pub fn search_highlights(hits: &[SearchHit], color: [u8; 4]) -> Vec<Highlight> {
+pub fn search_highlights(hits: &[SearchHit], color: Color) -> Vec<Highlight> {
     hits.iter()
         .map(|hit| Highlight {
             chapter_index: hit.chapter_index,
@@ -645,7 +645,7 @@ mod tests {
             char_len: 2,
             snippet: String::new(),
         }];
-        let highlights = search_highlights(&hits, [255, 255, 0, 128]);
+        let highlights = search_highlights(&hits, Color::rgba(255, 255, 0, 128));
         assert_eq!(highlights[0].char_start, 3);
         assert_eq!(highlights[0].char_end, 5);
     }

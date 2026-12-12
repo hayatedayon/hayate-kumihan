@@ -12,9 +12,8 @@
 //! reflowable ones.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
-use crate::display::{DecodedImage, DisplayItem, ImageMeta, ImagePlacement, Page};
+use crate::display::{DisplayItem, ImageHandle, ImageMeta, ImagePlacement, Page};
 use crate::epub::{
     parse_chapter, Book, FixedLayoutPage, Inline, PageProgressionDirection, TocEntry,
 };
@@ -849,7 +848,7 @@ pub fn fixed_layout_spread_page(
             let mut items = Vec::with_capacity(spread.placements.len());
             // The same image can back both sides of a spread (or be
             // repeated by a hand-built placement list); decode once.
-            let mut decoded: HashMap<&str, Option<Arc<DecodedImage>>> = HashMap::new();
+            let mut decoded: HashMap<&str, Option<ImageHandle>> = HashMap::new();
             for (order, placement) in spread.placements.iter().enumerate() {
                 if !placement.x.is_finite()
                     || !placement.y.is_finite()
@@ -869,9 +868,8 @@ pub fn fixed_layout_spread_page(
                 let decoded_image = decoded
                     .entry(image.href.as_str())
                     .or_insert_with(|| {
-                        book.images
-                            .get(&image.href)
-                            .and_then(|bytes| decode_image(bytes, None))
+                        book.image(&image.href)
+                            .and_then(|bytes| decode_image(&bytes, None))
                     })
                     .clone();
                 let Some(decoded_image) = decoded_image else {
@@ -882,8 +880,8 @@ pub fn fixed_layout_spread_page(
                     y: placement.y,
                     w: placement.width,
                     h: placement.height,
-                    intrinsic_width: decoded_image.width,
-                    intrinsic_height: decoded_image.height,
+                    intrinsic_width: decoded_image.width(),
+                    intrinsic_height: decoded_image.height(),
                     image: decoded_image,
                     meta: Some(Box::new(ImageMeta {
                         href: Some(image.href.clone()),
@@ -1283,11 +1281,11 @@ mod tests {
             ],
             ..Book::default()
         };
-        book.images.insert(
+        book.insert_image(
             "img/p0.png".to_string(),
             png_bytes(50, 70, [200, 40, 40, 255]),
         );
-        book.images.insert(
+        book.insert_image(
             "img/p1.svg".to_string(),
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="140"><rect width="100" height="140" fill="blue"/></svg>"#
                 .to_vec(),
@@ -1326,7 +1324,10 @@ mod tests {
             (images[0].intrinsic_width, images[0].intrinsic_height),
             (50, 70)
         );
-        assert_eq!(images[0].image.rgba[..4], [200, 40, 40, 255]);
+        assert_eq!(
+            images[0].image.decode().unwrap().rgba[..4],
+            [200, 40, 40, 255]
+        );
         // SVG page images rasterise through the same path.
         assert_eq!(images[1].href(), Some("img/p1.svg"));
         assert_eq!(images[1].alt(), "");
@@ -1370,8 +1371,7 @@ mod tests {
         let mut book = fixed_book();
         // Corrupt bytes and a missing archive entry: neither
         // fails the spread nor hides the healthy side.
-        book.images
-            .insert("img/p0.png".to_string(), b"not a png".to_vec());
+        book.insert_image("img/p0.png".to_string(), b"not a png".to_vec());
         book.fixed_layout_pages[2].image = Some(FixedLayoutImage {
             href: "img/missing.png".to_string(),
             media_type: String::new(),

@@ -7,7 +7,7 @@
 
 use hayate_kumihan::reading::{DisplayPreset, DisplayValues, Theme, Typography};
 use hayate_kumihan::{
-    Book, Chapter, DisplayItem, Engine, Error, ErrorKind, FixedSpreadOptions, Highlight,
+    Book, Chapter, Color, DisplayItem, Engine, Error, ErrorKind, FixedSpreadOptions, Highlight,
     LayoutSettings, OpenOptions, Page, SearchOptions,
 };
 
@@ -26,7 +26,7 @@ fn input_types_are_built_from_default_and_assignment() {
     spread.shifted = true;
     let _ = (open, search, spread);
 
-    let highlight = Highlight::new(1, 2, 3, [255, 235, 120, 255]);
+    let highlight = Highlight::new(1, 2, 3, Color::rgba(255, 235, 120, 255));
     assert_eq!(highlight.char_end, 3);
 }
 
@@ -48,10 +48,10 @@ fn output_types_a_test_needs_to_build_have_a_way() {
 fn reading_values_a_host_stores_can_be_built() {
     let theme = Theme::new(
         "night",
-        [1, 1, 1, 255],
-        [0, 0, 0, 255],
-        [2, 2, 2, 255],
-        [3, 3, 3, 255],
+        Color::rgb(1, 1, 1),
+        Color::rgb(0, 0, 0),
+        Color::rgb(2, 2, 2),
+        Color::rgb(3, 3, 3),
     );
     let typography = Typography::new("mine", 40.0, 1.8, 80.0);
     let preset = DisplayPreset::new("id", "name", DisplayValues::default());
@@ -93,4 +93,31 @@ fn the_main_types_are_send_and_sync() {
     assert::<Page>();
     assert::<LayoutSettings>();
     assert::<Error>();
+}
+
+#[test]
+fn an_engine_without_system_fonts_has_no_fonts_until_one_is_loaded() {
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let mut book = Book::default();
+    let mut chapter = Chapter::default();
+    chapter.xhtml = "<p>text</p>".to_string();
+    chapter.linear = true;
+    book.chapters.push(chapter);
+    let error = engine
+        .layout(&book, &LayoutSettings::default())
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NoFonts);
+    let font = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fonts/HayateTestSerif.ttf"
+    ))
+    .unwrap();
+    let loaded = engine.load_user_font_bytes(&font).unwrap();
+    assert!(!loaded.families.is_empty());
+    let mut settings = LayoutSettings::default();
+    settings.font_family = loaded.families[0].clone();
+    assert!(!engine.layout(&book, &settings).unwrap().is_empty());
 }

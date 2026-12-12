@@ -78,7 +78,11 @@ impl Error {
         }
     }
 
-    pub(crate) fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+    /// Build an error of `kind` with a human-readable message.
+    ///
+    /// For code that builds on this crate (for example a renderer) and
+    /// reports failures with the same error type.
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
             detail: Detail::Owned(message.into()),

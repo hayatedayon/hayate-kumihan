@@ -806,7 +806,7 @@ pub fn parse_fb2_book(xml: &str, title_hint: &str) -> Book {
             title: title.clone(),
             chapters,
             toc,
-            images: binaries,
+            images: crate::epub::shared_images(binaries),
             cover,
             metadata: Metadata {
                 titles: vec![title],
@@ -1080,7 +1080,7 @@ fn book_from_web_parts(parts: Vec<WebPart>, title_hint: &str) -> Result<Book> {
     let mut book = Book {
         title: title.clone(),
         chapters,
-        images,
+        images: crate::epub::shared_images(images),
         css,
         metadata: Metadata {
             titles: vec![title],
@@ -2413,7 +2413,7 @@ fn open_webpub_unguarded(path: &Path) -> Result<Book> {
             PageProgressionDirection::Ltr
         },
         css,
-        images,
+        images: crate::epub::shared_images(images),
         toc,
         metadata,
         cover,
@@ -3105,7 +3105,7 @@ fn parse_ereader_book(bytes: &[u8], offsets: &[usize], title_hint: &str) -> Resu
     Ok(Book {
         title,
         chapters,
-        images,
+        images: crate::epub::shared_images(images),
         toc,
         metadata,
         cover,

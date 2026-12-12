@@ -14,6 +14,7 @@
 //!
 //! Lengths: px, em, rem, %, pt, pc, in, cm, mm, q, vw, vh, unitless.
 
+use crate::color::Color;
 use crate::display::{ClipCoord, ClipPath, FilterFn, Gradient, GradientKind, Shadow};
 use crate::epub::ElemRef;
 use std::borrow::Cow;
@@ -6869,7 +6870,7 @@ fn parse_shadows(v: &str, em: f32, ctx: &ResolveContext, current: [u8; 4]) -> Ve
                     .copied()
                     .unwrap_or(0.0)
                     .clamp(-1000.0, 1000.0),
-                color,
+                color: color.into(),
                 inset,
             })
         })
@@ -7050,12 +7051,12 @@ fn parse_gradient(v: &str, em: f32, ctx: &ResolveContext) -> Option<Gradient> {
     }
     // Positions are non-decreasing.
     let mut last = f32::MIN;
-    let stops: Vec<(f32, [u8; 4])> = stops
+    let stops: Vec<(f32, Color)> = stops
         .into_iter()
         .map(|(pos, color)| {
             let pos = pos.unwrap_or(0.0).max(last);
             last = pos;
-            (pos, color)
+            (pos, Color::from(color))
         })
         .collect();
     Some(Gradient {

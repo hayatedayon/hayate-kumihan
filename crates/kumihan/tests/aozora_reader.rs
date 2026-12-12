@@ -196,8 +196,7 @@ fn every_sample_converts_to_what_hayate_reader_wrote() {
             .collect();
         entries.sort_unstable();
         entries.dedup();
-        let mut keys: Vec<&str> = book.images.keys().map(String::as_str).collect();
-        keys.sort_unstable();
+        let keys: Vec<&str> = book.image_hrefs().collect();
         assert_eq!(keys, entries, "{name}: images");
         if !entries.is_empty() {
             let path = directory()
@@ -211,7 +210,10 @@ fn every_sample_converts_to_what_hayate_reader_wrote() {
                     .unwrap()
                     .read_to_end(&mut bytes)
                     .unwrap();
-                assert!(book.images[entry] == bytes, "{name}: {entry}");
+                assert!(
+                    book.image(entry).unwrap()[..] == bytes[..],
+                    "{name}: {entry}"
+                );
             }
         }
 
@@ -274,7 +276,7 @@ fn every_sample_can_be_typeset_vertically_and_horizontally() {
             );
             let items: usize = pages.iter().map(|page| page.items.len()).sum();
             // 注記が指した画像は、本の中の画像として見つかり、組まれる
-            if !book.images.is_empty() {
+            if book.image_hrefs().next().is_some() {
                 let images = pages
                     .iter()
                     .flat_map(|page| &page.items)
