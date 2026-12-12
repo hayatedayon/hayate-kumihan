@@ -3551,6 +3551,16 @@ mod fuzz_tests {
                 b"<html><head><title>t</title><style>p{color:red}</style></head><body><h1>x</h1><p>body</p></body></html>".to_vec(),
             ),
             (
+                // 入れ子の深さが上限（16 段）を超える `:not(`・`:has(`。
+                "html",
+                format!(
+                    "<html><head><style>p{}a{} {{color:red}}</style></head><body><p>x</p></body></html>",
+                    ":not(:has(".repeat(20),
+                    "))".repeat(20)
+                )
+                .into_bytes(),
+            ),
+            (
                 "md",
                 "# Title\n\n- item\n\n| a | b |\n|---|---|\n| 1 | 2 |\n".as_bytes().to_vec(),
             ),

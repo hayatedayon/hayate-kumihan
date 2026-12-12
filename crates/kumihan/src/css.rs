@@ -1031,6 +1031,11 @@ const MAX_CSS_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RULES: usize = 10_000;
 const MAX_SELECTORS_PER_RULE: usize = 64;
 const MAX_SELECTOR_PARTS: usize = 32;
+/// `:not(:is(:has(…)))` のように括弧でくるむ入れ子の深さの上限。
+/// 解析も照合も入れ子の深さだけ再帰するので、上限が無いと
+/// 数 KB の CSS でスタックがあふれて落ちる（`catch_unwind` では受けられない）。
+/// 実際の本の CSS は 3 段を超えない。
+const MAX_SELECTOR_NESTING: usize = 16;
 const MAX_DECLS_PER_RULE: usize = 256;
 const MAX_FONT_FACES: usize = 128;
 
@@ -4035,7 +4040,30 @@ fn compound_specificity(c: &Compound) -> (u32, u32, u32) {
     spec
 }
 
+/// 括弧の入れ子の深さが `MAX_SELECTOR_NESTING` を超えるか。
+/// 引用符は見ない：`parse_compound` が引数を切り出すときの数え方と同じにして、
+/// 再帰の深さが必ずこの値以下に収まるようにする。
+fn selector_nesting_exceeds_limit(s: &str) -> bool {
+    let mut depth = 0usize;
+    for b in s.bytes() {
+        match b {
+            b'(' => {
+                depth += 1;
+                if depth > MAX_SELECTOR_NESTING {
+                    return true;
+                }
+            }
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    false
+}
+
 fn parse_selector_list(s: &str) -> Vec<Selector> {
+    if selector_nesting_exceeds_limit(s) {
+        return Vec::new();
+    }
     split_top_level(s, ',')
         .iter()
         .take(MAX_SELECTORS_PER_RULE)
@@ -4044,7 +4072,7 @@ fn parse_selector_list(s: &str) -> Vec<Selector> {
 }
 
 fn parse_selector(s: &str) -> Option<Selector> {
-    if s.is_empty() {
+    if s.is_empty() || selector_nesting_exceeds_limit(s) {
         return None;
     }
     // Tokenise into compounds and combinators at depth 0.
@@ -7676,6 +7704,28 @@ mod security_tests {
         let sheet = StyleSheet::parse("p { font-size: 99999px; }");
         let style = sheet.resolve_path(&path("p"), &ctx());
         assert!(style.font_size <= 1600.0);
+    }
+
+    #[test]
+    fn deeply_nested_selector_functions_are_dropped_without_overflow() {
+        // 入れ子の深さに上限が無かったころは、数 KB で再帰があふれて落ちた。
+        for name in ["not", "is", "where", "has"] {
+            let depth = 100_000;
+            let selector = format!("p:{name}(",).repeat(depth) + "a" + &")".repeat(depth);
+            let sheet = StyleSheet::parse(&format!("{selector} {{ color: red; }}"));
+            let style = sheet.resolve_path(&path("p"), &ctx());
+            assert_ne!(style.color, [255, 0, 0, 255], "{name}");
+        }
+        // 深さが上限以内なら、これまでどおり効く。
+        let ok = "p:is(".repeat(MAX_SELECTOR_NESTING) + "p" + &")".repeat(MAX_SELECTOR_NESTING);
+        let sheet = StyleSheet::parse(&format!("{ok} {{ color: red; }}"));
+        let style = sheet.resolve_path(&path("p"), &ctx());
+        assert_eq!(style.color, [255, 0, 0, 255]);
+        let over =
+            "p:is(".repeat(MAX_SELECTOR_NESTING + 1) + "p" + &")".repeat(MAX_SELECTOR_NESTING + 1);
+        let sheet = StyleSheet::parse(&format!("{over} {{ color: red; }}"));
+        let style = sheet.resolve_path(&path("p"), &ctx());
+        assert_ne!(style.color, [255, 0, 0, 255]);
     }
 
     #[test]
