@@ -28,6 +28,7 @@ fn is_library_relative(path: &str) -> bool {
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct CalibreFormat {
     /// Upper-case format name as stored (`EPUB`, `PDF`, ...).
     pub format: String,
@@ -36,6 +37,7 @@ pub struct CalibreFormat {
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct CalibreBook {
     pub id: i64,
     pub title: String,
@@ -464,8 +466,8 @@ impl Table {
 /// Parse a Calibre `metadata.db` (and optional `-wal` bytes)
 /// into books with formats and cover paths relative to the
 /// library root.
-pub fn parse_calibre_library(db: &[u8], wal: Option<&[u8]>) -> Result<Vec<CalibreBook>, String> {
-    crate::epub::guard_string(|| {
+pub fn parse_calibre_library(db: &[u8], wal: Option<&[u8]>) -> crate::Result<Vec<CalibreBook>> {
+    crate::epub::guard_text(|| {
         let sqlite = Sqlite::open(db, wal)?;
         let schema = sqlite.scan_table(1)?;
         let mut tables: HashMap<String, Table> = HashMap::new();
@@ -633,16 +635,19 @@ pub fn parse_calibre_library(db: &[u8], wal: Option<&[u8]>) -> Result<Vec<Calibr
 
 /// Read a Calibre library directory (`metadata.db` plus its
 /// `-wal` sidecar when present).
-pub fn open_calibre_library(dir: &Path) -> Result<Vec<CalibreBook>, String> {
-    crate::epub::guard_string(|| {
+pub fn open_calibre_library(dir: &Path) -> crate::Result<Vec<CalibreBook>> {
+    crate::epub::guard(|| {
         let db_path: PathBuf = dir.join("metadata.db");
         // 読む前に大きさを確かめる（巨大なファイルを丸ごとメモリに読まない）。
         let too_big =
             |path: &Path| std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_DB_BYTES as u64);
         if too_big(&db_path) {
-            return Err("calibre metadata.db: too large".to_string());
+            return Err(crate::Error::from_text(
+                "calibre metadata.db: too large".to_string(),
+            ));
         }
-        let db = std::fs::read(&db_path).map_err(|e| format!("calibre metadata.db: {e}"))?;
+        let db = std::fs::read(&db_path)
+            .map_err(|e| crate::Error::from_text(format!("calibre metadata.db: {e}")))?;
         let wal_path = dir.join("metadata.db-wal");
         let wal = if too_big(&wal_path) {
             None
@@ -894,6 +899,6 @@ mod tests {
         drop(file);
         let err = open_calibre_library(&dir).unwrap_err();
         std::fs::remove_dir_all(&dir).ok();
-        assert!(err.contains("too large"), "{err}");
+        assert!(err.to_string().contains("too large"), "{err}");
     }
 }

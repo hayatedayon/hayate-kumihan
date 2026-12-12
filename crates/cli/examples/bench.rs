@@ -44,7 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for i in 0..3 {
         let t = Instant::now();
-        let pages = engine.layout(&book, &settings);
+        let pages = engine.layout(&book, &settings).expect("layout");
         println!(
             "layout_sample[{i}]={:.3}s pages={} rss={:.1}MiB",
             t.elapsed().as_secs_f64(),
@@ -83,7 +83,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     for i in 0..3 {
         let t = Instant::now();
-        let pages = engine.layout(&long_book, &settings);
+        let pages = engine.layout(&long_book, &settings).expect("layout");
         println!(
             "layout_long[{i}]={:.3}s pages={} rss={:.1}MiB",
             t.elapsed().as_secs_f64(),
@@ -124,7 +124,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         settings.max_layout_threads = threads;
         engine.clear_layout_cache();
         let t = Instant::now();
-        let pages = engine.layout(&many_book, &settings);
+        let pages = engine.layout(&many_book, &settings).expect("layout");
         println!(
             "layout_many[threads={threads}]={:.3}s pages={} rss={:.1}MiB",
             t.elapsed().as_secs_f64(),
@@ -138,7 +138,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         settings.max_layout_threads = threads;
         engine.clear_layout_cache();
         let t = Instant::now();
-        let pages = engine.layout(&book, &settings);
+        let pages = engine.layout(&book, &settings).expect("layout");
         println!(
             "layout_sample[threads={threads}]={:.3}s pages={} rss={:.1}MiB",
             t.elapsed().as_secs_f64(),

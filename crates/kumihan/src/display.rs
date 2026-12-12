@@ -11,6 +11,7 @@ use crate::fonts::{FontId, FontWeight, GlyphFlags};
 
 /// One laid-out page.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Page {
     pub width: f32,
     pub height: f32,
@@ -35,6 +36,10 @@ pub struct Page {
 
 /// Axis-aligned rectangle in page coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(
+    clippy::exhaustive_structs,
+    reason = "a rectangle is always x, y, width and height"
+)]
 pub struct Rect {
     pub x: f32,
     pub y: f32,
@@ -43,6 +48,23 @@ pub struct Rect {
 }
 
 impl Page {
+    /// An empty horizontal page of the given size, with no items,
+    /// no links and no background colour. Fill it in by assigning
+    /// the public fields.
+    pub fn new(width: f32, height: f32) -> Self {
+        Self {
+            width,
+            height,
+            items: Vec::new(),
+            links: Vec::new(),
+            chapter_index: 0,
+            char_start: 0,
+            char_end: 0,
+            vertical: false,
+            background: None,
+        }
+    }
+
     /// Move every item and link rectangle by (`dx`, `dy`).
     pub fn translate(&mut self, dx: f32, dy: f32) {
         for item in &mut self.items {
@@ -240,6 +262,7 @@ impl Page {
 
 /// A tappable/clickable link area in page coordinates.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct LinkRect {
     pub x: f32,
     pub y: f32,
@@ -256,6 +279,7 @@ pub struct LinkRect {
 
 /// One drawable element on a page.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum DisplayItem {
     Glyph(GlyphPlacement),
     Rect(RectPlacement),
@@ -279,6 +303,7 @@ pub enum DisplayItem {
 /// stays small: this struct is 64 bytes, and a whole page of glyphs
 /// is the dominant allocation of a laid-out book.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct GlyphPlacement {
     /// 字形を持つ字体。描画では [`crate::Fonts::glyph_image`] に、この字形ごと渡す。
     pub font_id: FontId,
@@ -357,6 +382,7 @@ impl GlyphPlacement {
 /// (and therefore every page's item vector) small, while items
 /// from one styled run share a single `Arc`.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct DisplayEffects {
     /// `box-shadow` / `text-shadow` layers (first painted on top).
     pub shadow: Vec<Shadow>,
@@ -404,6 +430,7 @@ impl DisplayEffects {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct RectPlacement {
     pub x: f32,
     pub y: f32,
@@ -489,6 +516,7 @@ impl RectPlacement {
 
 /// A decoded raster image placed on the page (scaled to `w` x `h`).
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ImagePlacement {
     pub x: f32,
     pub y: f32,
@@ -512,6 +540,7 @@ pub struct ImagePlacement {
 
 /// Boxed per-image metadata (see [`ImagePlacement::meta`]).
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct ImageMeta {
     /// Archive path of the source image (`Book::images` key), for
     /// zoom display from the original bytes. `None` for inline
@@ -627,6 +656,7 @@ impl ImagePlacement {
 
 /// Decoded RGBA8 image data.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
@@ -639,6 +669,10 @@ pub struct DecodedImage {
 /// coordinates. Layout resolves `transform` about the element
 /// box centre (or `transform-origin`) into this form.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(
+    clippy::exhaustive_structs,
+    reason = "a 2D affine transform is always six numbers"
+)]
 pub struct Transform(pub [f32; 6]);
 
 impl Transform {
@@ -672,6 +706,10 @@ impl Transform {
 
 /// One `box-shadow` / `text-shadow` layer.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(
+    clippy::exhaustive_structs,
+    reason = "a shadow is fixed by the CSS box-shadow shape"
+)]
 pub struct Shadow {
     pub dx: f32,
     pub dy: f32,
@@ -683,6 +721,7 @@ pub struct Shadow {
 
 /// Gradient fill for a rectangle.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct Gradient {
     pub kind: GradientKind,
     pub stops: Vec<(f32, [u8; 4])>,
@@ -690,6 +729,7 @@ pub struct Gradient {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum GradientKind {
     Linear { angle_deg: f32 },
     Radial { cx: f32, cy: f32, radius: f32 },
@@ -752,6 +792,10 @@ impl Gradient {
 
 /// A length that may be a percentage of the reference box.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(
+    clippy::exhaustive_structs,
+    reason = "a clip coordinate is either a length or a percentage of the box"
+)]
 pub struct ClipCoord {
     pub value: f32,
     pub percent: bool,
@@ -768,6 +812,7 @@ impl ClipCoord {
 
 /// `clip-path` basic shapes, resolved against the element box.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum ClipPath {
     Inset {
         top: ClipCoord,
@@ -851,6 +896,7 @@ impl ClipPath {
 
 /// One `filter` function.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum FilterFn {
     Blur(f32),
     Brightness(f32),

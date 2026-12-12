@@ -48,17 +48,17 @@ struct PalmDb<'a> {
 impl<'a> PalmDb<'a> {
     fn parse(bytes: &'a [u8]) -> Result<Self> {
         if bytes.len() < 78 || &bytes[60..68] != b"BOOKMOBI" {
-            return Err(Error::Missing("BOOKMOBI PalmDB header"));
+            return Err(Error::missing("BOOKMOBI PalmDB header"));
         }
         let count = be_u16(bytes, 76).unwrap_or(0) as usize;
         if count == 0 || count > MAX_RECORDS {
-            return Err(Error::LimitExceeded("mobi record count"));
+            return Err(Error::limit_exceeded("mobi record count"));
         }
         let table_end = 78usize
             .checked_add(count * 8)
-            .ok_or(Error::LimitExceeded("mobi record table"))?;
+            .ok_or(Error::limit_exceeded("mobi record table"))?;
         if table_end > bytes.len() {
-            return Err(Error::Missing("mobi record table"));
+            return Err(Error::missing("mobi record table"));
         }
         let mut offsets = Vec::with_capacity(count);
         for i in 0..count {
@@ -68,7 +68,7 @@ impl<'a> PalmDb<'a> {
         for (i, &start) in offsets.iter().enumerate() {
             let end = offsets.get(i + 1).copied().unwrap_or(bytes.len());
             if start > bytes.len() || end < start || end > bytes.len() {
-                return Err(Error::Missing("mobi record range"));
+                return Err(Error::missing("mobi record range"));
             }
             records.push((start, end));
         }
@@ -108,12 +108,12 @@ struct Header {
 impl Header {
     fn parse(record: &[u8]) -> Result<Self> {
         if record.len() < 16 + 232 || &record[16..20] != b"MOBI" {
-            return Err(Error::Missing("MOBI header"));
+            return Err(Error::missing("MOBI header"));
         }
         let m = &record[16..];
         let header_len = be_u32(m, 4).unwrap_or(0) as usize;
         if !(232..=4096).contains(&header_len) || 16 + header_len > record.len() {
-            return Err(Error::Missing("MOBI header length"));
+            return Err(Error::missing("MOBI header length"));
         }
         let opt_index = |at: usize| match be_u32(m, at) {
             Some(v) if v != NULL_INDEX && v != 0 => Some(v as usize),
@@ -268,7 +268,7 @@ pub(crate) fn palmdoc_decompress(data: &[u8], cap: usize) -> Result<Vec<u8>> {
             1..=8 => {
                 let n = c as usize;
                 let Some(literal) = data.get(i..i + n) else {
-                    return Err(Error::Missing("palmdoc literal run"));
+                    return Err(Error::missing("palmdoc literal run"));
                 };
                 out.extend_from_slice(literal);
                 i += n;
@@ -276,14 +276,14 @@ pub(crate) fn palmdoc_decompress(data: &[u8], cap: usize) -> Result<Vec<u8>> {
             9..=0x7F => out.push(c),
             0x80..=0xBF => {
                 let Some(&next) = data.get(i) else {
-                    return Err(Error::Missing("palmdoc back-reference"));
+                    return Err(Error::missing("palmdoc back-reference"));
                 };
                 i += 1;
                 let v = ((c as usize) << 8) | next as usize;
                 let distance = (v >> 3) & 0x7FF;
                 let length = (v & 7) + 3;
                 if distance == 0 || distance > out.len() {
-                    return Err(Error::Missing("palmdoc back-reference distance"));
+                    return Err(Error::missing("palmdoc back-reference distance"));
                 }
                 for _ in 0..length {
                     let at = out.len() - distance;
@@ -297,7 +297,7 @@ pub(crate) fn palmdoc_decompress(data: &[u8], cap: usize) -> Result<Vec<u8>> {
             }
         }
         if out.len() > cap {
-            return Err(Error::LimitExceeded("mobi text size"));
+            return Err(Error::limit_exceeded("mobi text size"));
         }
     }
     Ok(out)
@@ -317,18 +317,18 @@ struct Huff {
 
 impl Huff {
     fn parse(records: &[&[u8]]) -> Result<Self> {
-        let huff = records.first().ok_or(Error::Missing("HUFF record"))?;
+        let huff = records.first().ok_or(Error::missing("HUFF record"))?;
         if huff.len() < 16 || &huff[0..4] != b"HUFF" {
-            return Err(Error::Missing("HUFF record"));
+            return Err(Error::missing("HUFF record"));
         }
         let dict1_at = be_u32(huff, 8).unwrap_or(0) as usize;
         let minmax_at = be_u32(huff, 12).unwrap_or(0) as usize;
         let mut dict1 = [(0u32, false, 0u32); 256];
         for (i, entry) in dict1.iter_mut().enumerate() {
-            let v = be_u32(huff, dict1_at + i * 4).ok_or(Error::Missing("HUFF dictionary"))?;
+            let v = be_u32(huff, dict1_at + i * 4).ok_or(Error::missing("HUFF dictionary"))?;
             let code_len = v & 0x1F;
             if code_len == 0 || code_len > 31 {
-                return Err(Error::Missing("HUFF code length"));
+                return Err(Error::missing("HUFF code length"));
             }
             let term = v & 0x80 != 0;
             let max_code = (((v >> 8) as u64 + 1) << (32 - code_len)) - 1;
@@ -338,9 +338,9 @@ impl Huff {
         let mut max_codes = [0u32; 32];
         for i in 0..32 {
             let len = (i + 1) as u32;
-            let min_v = be_u32(huff, minmax_at + i * 8).ok_or(Error::Missing("HUFF min/max"))?;
+            let min_v = be_u32(huff, minmax_at + i * 8).ok_or(Error::missing("HUFF min/max"))?;
             let max_v =
-                be_u32(huff, minmax_at + i * 8 + 4).ok_or(Error::Missing("HUFF min/max"))?;
+                be_u32(huff, minmax_at + i * 8 + 4).ok_or(Error::missing("HUFF min/max"))?;
             min_codes[i] = if len >= 32 {
                 min_v
             } else {
@@ -355,26 +355,26 @@ impl Huff {
         let mut phrases: Vec<(bool, Vec<u8>)> = Vec::new();
         for cdic in &records[1..] {
             if cdic.len() < 16 || &cdic[0..4] != b"CDIC" {
-                return Err(Error::Missing("CDIC record"));
+                return Err(Error::missing("CDIC record"));
             }
             let num_phrases = be_u32(cdic, 8).unwrap_or(0) as usize;
             let max_bits = be_u32(cdic, 12).unwrap_or(0);
             if max_bits > 24 {
-                return Err(Error::LimitExceeded("CDIC phrase count"));
+                return Err(Error::limit_exceeded("CDIC phrase count"));
             }
             let available = (1usize << max_bits).min(num_phrases.saturating_sub(phrases.len()));
             if phrases.len() + available > 1_000_000 {
-                return Err(Error::LimitExceeded("CDIC phrase count"));
+                return Err(Error::limit_exceeded("CDIC phrase count"));
             }
             for j in 0..available {
                 let offset =
-                    be_u16(cdic, 16 + j * 2).ok_or(Error::Missing("CDIC offset table"))? as usize;
-                let head = be_u16(cdic, offset).ok_or(Error::Missing("CDIC phrase"))?;
+                    be_u16(cdic, 16 + j * 2).ok_or(Error::missing("CDIC offset table"))? as usize;
+                let head = be_u16(cdic, offset).ok_or(Error::missing("CDIC phrase"))?;
                 let compressed = head & 0x8000 == 0;
                 let len = (head & 0x7FFF) as usize;
                 let slice = cdic
                     .get(offset + 2..offset + 2 + len)
-                    .ok_or(Error::Missing("CDIC phrase"))?;
+                    .ok_or(Error::missing("CDIC phrase"))?;
                 phrases.push((compressed, slice.to_vec()));
             }
         }
@@ -400,7 +400,7 @@ impl Huff {
         depth: usize,
     ) -> Result<()> {
         if depth > 32 {
-            return Err(Error::LimitExceeded("HUFF phrase recursion"));
+            return Err(Error::limit_exceeded("HUFF phrase recursion"));
         }
         let total_bits = data.len() * 8;
         let mut bit = 0usize;
@@ -426,24 +426,24 @@ impl Huff {
                     code_len += 1;
                 }
                 if code_len > 31 {
-                    return Err(Error::Missing("HUFF code"));
+                    return Err(Error::missing("HUFF code"));
                 }
                 max_code = self.max_codes[(code_len - 1) as usize];
             }
             if code > max_code {
-                return Err(Error::Missing("HUFF code"));
+                return Err(Error::missing("HUFF code"));
             }
             let index = ((max_code - code) >> (32 - code_len)) as usize;
             let (compressed, phrase) = self
                 .phrases
                 .get(index)
                 .cloned()
-                .ok_or(Error::Missing("HUFF phrase index"))?;
+                .ok_or(Error::missing("HUFF phrase index"))?;
             if compressed {
                 let mut expanded = Vec::new();
                 self.decompress_into(&phrase, &mut expanded, cap, depth + 1)?;
                 if expanded.len() > cap {
-                    return Err(Error::LimitExceeded("mobi text size"));
+                    return Err(Error::limit_exceeded("mobi text size"));
                 }
                 self.phrases[index] = (false, expanded.clone());
                 out.extend_from_slice(&expanded);
@@ -451,7 +451,7 @@ impl Huff {
                 out.extend_from_slice(&phrase);
             }
             if out.len() > cap {
-                return Err(Error::LimitExceeded("mobi text size"));
+                return Err(Error::limit_exceeded("mobi text size"));
             }
             bit += code_len as usize;
         }
@@ -463,19 +463,19 @@ impl Huff {
 /// `base+1 ..= base+record_count`).
 fn section_text(db: &PalmDb, base: usize, header: &Header) -> Result<Vec<u8>> {
     if header.text_length > MAX_TEXT_BYTES {
-        return Err(Error::LimitExceeded("mobi text size"));
+        return Err(Error::limit_exceeded("mobi text size"));
     }
     if header.record_count > MAX_RECORDS {
-        return Err(Error::LimitExceeded("mobi text record count"));
+        return Err(Error::limit_exceeded("mobi text record count"));
     }
     let mut huff = if header.compression == 17480 {
-        let start = base + header.huff_offset.ok_or(Error::Missing("HUFF record"))?;
+        let start = base + header.huff_offset.ok_or(Error::missing("HUFF record"))?;
         if header.huff_count == 0 || header.huff_count > 10_000 {
-            return Err(Error::LimitExceeded("HUFF record count"));
+            return Err(Error::limit_exceeded("HUFF record count"));
         }
         let mut records = Vec::with_capacity(header.huff_count);
         for i in 0..header.huff_count {
-            records.push(db.record(start + i).ok_or(Error::Missing("HUFF record"))?);
+            records.push(db.record(start + i).ok_or(Error::missing("HUFF record"))?);
         }
         Some(Huff::parse(&records)?)
     } else {
@@ -486,7 +486,7 @@ fn section_text(db: &PalmDb, base: usize, header: &Header) -> Result<Vec<u8>> {
     for i in 1..=header.record_count {
         let raw = db
             .record(base + i)
-            .ok_or(Error::Missing("mobi text record"))?;
+            .ok_or(Error::missing("mobi text record"))?;
         let data = strip_trailing(raw, header.extra_flags);
         let remaining = cap.saturating_sub(out.len());
         let chunk = match header.compression {
@@ -496,11 +496,11 @@ fn section_text(db: &PalmDb, base: usize, header: &Header) -> Result<Vec<u8>> {
                 .as_mut()
                 .expect("huff parsed above")
                 .decompress(data, remaining)?,
-            _ => return Err(Error::Unsupported("unknown MOBI compression")),
+            _ => return Err(Error::unsupported("unknown MOBI compression")),
         };
         out.extend_from_slice(&chunk);
         if out.len() > MAX_TEXT_BYTES {
-            return Err(Error::LimitExceeded("mobi text size"));
+            return Err(Error::limit_exceeded("mobi text size"));
         }
     }
     if header.text_length > 0 && out.len() > header.text_length {
@@ -557,25 +557,25 @@ fn mask_shift(mask: u8) -> u32 {
 /// Returns entries and the CNCX records that follow the index
 /// (label strings), when the header declares any.
 fn parse_indx(db: &PalmDb, primary: usize) -> Result<(Vec<IndxEntry>, Vec<Vec<u8>>)> {
-    let head = db.record(primary).ok_or(Error::Missing("INDX record"))?;
+    let head = db.record(primary).ok_or(Error::missing("INDX record"))?;
     if head.len() < 192 || &head[0..4] != b"INDX" {
-        return Err(Error::Missing("INDX record"));
+        return Err(Error::missing("INDX record"));
     }
     let data_records = be_u32(head, 24).unwrap_or(0) as usize;
     let total_entries = be_u32(head, 36).unwrap_or(0) as usize;
     let cncx_count = be_u32(head, 52).unwrap_or(0) as usize;
     let tagx_at = be_u32(head, 180).unwrap_or(192) as usize;
     if data_records > 10_000 || total_entries > MAX_INDX_ENTRIES || cncx_count > 1_000 {
-        return Err(Error::LimitExceeded("INDX size"));
+        return Err(Error::limit_exceeded("INDX size"));
     }
     // TAGX section in the primary record.
     if head.get(tagx_at..tagx_at + 4) != Some(b"TAGX".as_slice()) {
-        return Err(Error::Missing("INDX TAGX section"));
+        return Err(Error::missing("INDX TAGX section"));
     }
     let tagx_len = be_u32(head, tagx_at + 4).unwrap_or(0) as usize;
     let control_bytes = be_u32(head, tagx_at + 8).unwrap_or(1) as usize;
     if control_bytes == 0 || control_bytes > 4 || tagx_len < 12 || tagx_at + tagx_len > head.len() {
-        return Err(Error::Missing("INDX TAGX section"));
+        return Err(Error::missing("INDX TAGX section"));
     }
     // (tag number, values per entry, mask) grouped by control byte.
     let mut groups: Vec<Vec<(u8, u8, u8)>> = vec![Vec::new()];
@@ -600,28 +600,28 @@ fn parse_indx(db: &PalmDb, primary: usize) -> Result<(Vec<IndxEntry>, Vec<Vec<u8
     for r in 0..data_records {
         let record = db
             .record(primary + 1 + r)
-            .ok_or(Error::Missing("INDX data record"))?;
+            .ok_or(Error::missing("INDX data record"))?;
         if record.len() < 192 || &record[0..4] != b"INDX" {
-            return Err(Error::Missing("INDX data record"));
+            return Err(Error::missing("INDX data record"));
         }
         let idxt_at = be_u32(record, 20).unwrap_or(0) as usize;
         let count = be_u32(record, 24).unwrap_or(0) as usize;
         if count > MAX_INDX_ENTRIES || record.get(idxt_at..idxt_at + 4) != Some(b"IDXT".as_slice())
         {
-            return Err(Error::Missing("INDX IDXT section"));
+            return Err(Error::missing("INDX IDXT section"));
         }
         for i in 0..count {
             let offset = be_u16(record, idxt_at + 4 + i * 2)
-                .ok_or(Error::Missing("INDX entry offset"))? as usize;
-            let label_len = *record.get(offset).ok_or(Error::Missing("INDX entry"))? as usize;
+                .ok_or(Error::missing("INDX entry offset"))? as usize;
+            let label_len = *record.get(offset).ok_or(Error::missing("INDX entry"))? as usize;
             let label = record
                 .get(offset + 1..offset + 1 + label_len)
-                .ok_or(Error::Missing("INDX entry label"))?
+                .ok_or(Error::missing("INDX entry label"))?
                 .to_vec();
             let mut pos = offset + 1 + label_len;
             let mut tags: HashMap<u8, Vec<u32>> = HashMap::new();
             for group in &groups {
-                let control = *record.get(pos).ok_or(Error::Missing("INDX control byte"))?;
+                let control = *record.get(pos).ok_or(Error::missing("INDX control byte"))?;
                 pos += 1;
                 for &(number, vpe, mask) in group {
                     let n = ((control & mask) >> mask_shift(mask)) as usize;
@@ -630,19 +630,19 @@ fn parse_indx(db: &PalmDb, primary: usize) -> Result<(Vec<IndxEntry>, Vec<Vec<u8
                     // of 3 in a 2-bit mask means the real count
                     // follows as a VWI (kindlegen convention).
                     let n = if mask == 3 && n == 3 {
-                        read_vwi_inv(record, &mut pos).ok_or(Error::Missing("INDX tag count"))?
+                        read_vwi_inv(record, &mut pos).ok_or(Error::missing("INDX tag count"))?
                             as usize
                     } else {
                         n
                     };
                     if n > 10_000 {
-                        return Err(Error::LimitExceeded("INDX tag values"));
+                        return Err(Error::limit_exceeded("INDX tag values"));
                     }
                     let mut values = Vec::with_capacity(n * vpe as usize);
                     for _ in 0..n * vpe as usize {
                         values.push(
                             read_vwi_inv(record, &mut pos)
-                                .ok_or(Error::Missing("INDX tag value"))?,
+                                .ok_or(Error::missing("INDX tag value"))?,
                         );
                     }
                     if !values.is_empty() {
@@ -652,7 +652,7 @@ fn parse_indx(db: &PalmDb, primary: usize) -> Result<(Vec<IndxEntry>, Vec<Vec<u8
             }
             entries.push(IndxEntry { label, tags });
             if entries.len() > MAX_INDX_ENTRIES {
-                return Err(Error::LimitExceeded("INDX entries"));
+                return Err(Error::limit_exceeded("INDX entries"));
             }
         }
     }
@@ -660,7 +660,7 @@ fn parse_indx(db: &PalmDb, primary: usize) -> Result<(Vec<IndxEntry>, Vec<Vec<u8
     for i in 0..cncx_count {
         let record = db
             .record(primary + 1 + data_records + i)
-            .ok_or(Error::Missing("CNCX record"))?;
+            .ok_or(Error::missing("CNCX record"))?;
         cncx.push(record.to_vec());
     }
     Ok((entries, cncx))
@@ -1145,7 +1145,7 @@ pub fn open_mobi(path: &Path) -> Result<Book> {
 fn open_mobi_unguarded(path: &Path) -> Result<Book> {
     let metadata = std::fs::metadata(path)?;
     if metadata.len() > MAX_FILE_BYTES {
-        return Err(Error::LimitExceeded("mobi file size"));
+        return Err(Error::limit_exceeded("mobi file size"));
     }
     let bytes = std::fs::read(path)?;
     let hint = path
@@ -1163,12 +1163,12 @@ pub fn parse_mobi_book(bytes: &[u8], title_hint: &str) -> Result<Book> {
 
 fn parse_mobi_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(Error::LimitExceeded("mobi file size"));
+        return Err(Error::limit_exceeded("mobi file size"));
     }
     let db = PalmDb::parse(bytes)?;
-    let header0 = Header::parse(db.record(0).ok_or(Error::Missing("mobi record 0"))?)?;
+    let header0 = Header::parse(db.record(0).ok_or(Error::missing("mobi record 0"))?)?;
     if header0.encryption != 0 {
-        return Err(Error::Unsupported("DRM付きMOBI/AZW3"));
+        return Err(Error::unsupported("DRM付きMOBI/AZW3"));
     }
     // Dual MOBI6+KF8: EXTH 121 in record 0 points at the KF8
     // section header record; its index fields are relative to
@@ -1180,9 +1180,9 @@ fn parse_mobi_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
         .filter(|&b| b > 0 && b < db.records.len());
     let (base, header, fallback) = match boundary {
         Some(b) => {
-            let kf8 = Header::parse(db.record(b).ok_or(Error::Missing("KF8 header record"))?)?;
+            let kf8 = Header::parse(db.record(b).ok_or(Error::missing("KF8 header record"))?)?;
             if kf8.encryption != 0 {
-                return Err(Error::Unsupported("DRM付きMOBI/AZW3"));
+                return Err(Error::unsupported("DRM付きMOBI/AZW3"));
             }
             (b, kf8, Some(header0))
         }
@@ -1244,7 +1244,7 @@ fn parse_mobi_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
         build_mobi6(&db, base, &header, &flow, &images_by_index, &mut book)?;
     }
     if book.chapters.is_empty() {
-        return Err(Error::Missing("mobi chapters"));
+        return Err(Error::missing("mobi chapters"));
     }
     if book.css.to_ascii_lowercase().contains("vertical-rl")
         || book.css.to_ascii_lowercase().contains("vertical-lr")
@@ -1585,7 +1585,7 @@ mod tests {
         bytes[record0_at + 13] = 2;
         assert!(matches!(
             parse_mobi_book(&bytes, "x"),
-            Err(Error::Unsupported(_))
+            Err(e) if e.kind() == crate::ErrorKind::Unsupported
         ));
         assert!(parse_mobi_book(b"not a mobi file at all", "x").is_err());
         assert!(parse_mobi_book(&[], "x").is_err());

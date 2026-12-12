@@ -54,10 +54,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             entry.char_offset
         );
     }
-    let mut settings = LayoutSettings {
-        writing_mode,
-        ..LayoutSettings::default()
-    };
+    let mut settings = LayoutSettings::default();
+    settings.writing_mode = writing_mode;
     if let Some(pos) = args.iter().position(|a| a == "--threads") {
         if let Some(n) = args.get(pos + 1).and_then(|v| v.parse().ok()) {
             settings.max_layout_threads = n;
@@ -68,11 +66,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             settings.highlights = engine
                 .search(&book, query)
                 .iter()
-                .map(|h| Highlight {
-                    chapter_index: h.chapter_index,
-                    char_start: h.char_offset,
-                    char_end: h.char_offset + h.char_len,
-                    color: [255, 235, 120, 255],
+                .map(|h| {
+                    Highlight::new(
+                        h.chapter_index,
+                        h.char_offset,
+                        h.char_offset + h.char_len,
+                        [255, 235, 120, 255],
+                    )
                 })
                 .collect();
             println!("highlights={}", settings.highlights.len());
@@ -103,7 +103,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("fixed_spreads={}", spreads.len());
         spreads
     } else {
-        engine.layout(&book, &settings)
+        engine.layout(&book, &settings).unwrap_or_else(|e| {
+            eprintln!("layout failed: {e}");
+            std::process::exit(1);
+        })
     };
     println!("pages={}", pages.len());
     for (i, p) in pages.iter().enumerate() {
@@ -114,12 +117,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(pos) = args.iter().position(|a| a == "--search") {
         if let Some(query) = args.get(pos + 1) {
-            let options = SearchOptions {
-                case_sensitive: !args.iter().any(|a| a == "--search-ignore-case"),
-                normalize_width: args.iter().any(|a| a == "--search-normalize-width"),
-                regex: args.iter().any(|a| a == "--search-regex"),
-                ..Default::default()
-            };
+            let mut options = SearchOptions::default();
+            options.case_sensitive = !args.iter().any(|a| a == "--search-ignore-case");
+            options.normalize_width = args.iter().any(|a| a == "--search-normalize-width");
+            options.regex = args.iter().any(|a| a == "--search-regex");
             match engine.search_with_options(&book, query, &options) {
                 Ok(hits) => {
                     for hit in hits {

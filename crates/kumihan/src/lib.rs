@@ -11,9 +11,11 @@
 //! let book = engine.open_book("book.epub").unwrap();
 //! println!("{} ({} chapters)", book.title, book.chapters.len());
 //! let settings = LayoutSettings::default();
-//! let pages = engine.layout(&book, &settings);
+//! let pages = engine.layout(&book, &settings).unwrap();
 //! println!("{} pages", pages.len());
 //! ```
+
+#![warn(clippy::exhaustive_structs, clippy::exhaustive_enums)]
 
 pub mod annotations;
 pub mod aozora;
@@ -27,6 +29,7 @@ pub mod css;
 pub mod display;
 pub mod documents;
 pub mod epub;
+mod error;
 pub mod export;
 pub mod fonts;
 pub mod formats;
@@ -59,6 +62,7 @@ pub use cfi::{
     cfi_for_position, cfi_for_position_with_text_assertion, cfi_for_range, resolve_cfi,
     resolve_cfi_range, CfiPosition, CfiRange,
 };
+pub use error::{Error, ErrorKind, Result};
 
 pub use cache::{
     book_fingerprint, settings_fingerprint, CacheError, CachedPage, PaginationCache,
@@ -141,6 +145,10 @@ use std::path::Path;
 
 /// Writing direction. `None` in [`LayoutSettings`] follows the book.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(
+    clippy::exhaustive_enums,
+    reason = "there are only two writing directions"
+)]
 pub enum WritingMode {
     Vertical,
     Horizontal,
@@ -149,6 +157,10 @@ pub enum WritingMode {
 /// Which side of a spread a page sits on, for gutter
 /// (binding-side) margin placement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(
+    clippy::exhaustive_enums,
+    reason = "a page is on the left, the right or alone"
+)]
 pub enum PageSide {
     /// Single-page display: the gutter is split evenly
     /// between the left and right margins.
@@ -163,6 +175,7 @@ pub enum PageSide {
 /// How [`Engine::layout_chapter_scroll_with_mode`] arranges a
 /// chapter for scrolling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum ScrollMode {
     /// One continuous strip along the flow axis: vertical
     /// writing grows leftward (scroll horizontally), horizontal
@@ -177,6 +190,7 @@ pub enum ScrollMode {
 
 /// Layout parameters. Lengths are abstract pixels in page space.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct LayoutSettings {
     pub page_width: f32,
     pub page_height: f32,
@@ -241,14 +255,72 @@ pub struct LayoutSettings {
     pub non_linear: NonLinear,
 }
 
+/// What a [`LayoutWarning`] is about.
+///
+/// New kinds may be added in a minor release, so a `match` needs a
+/// wildcard arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum LayoutWarningKind {
+    /// A chapter was cut short at a safety limit (for example the
+    /// cap on display items), so its pages stop before the end.
+    LimitReached,
+    /// A chapter could not be typeset (the typesetter panicked on
+    /// it), so its place holds a single page that says so and the
+    /// other chapters are laid out as usual.
+    ChapterFailed,
+}
+
+/// A notice about a layout result that was returned but is not
+/// complete. Read them with [`Engine::take_layout_warnings`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LayoutWarning {
+    /// What the notice is about.
+    pub kind: LayoutWarningKind,
+    /// The chapter the notice is about, when it is about one.
+    pub chapter_index: Option<usize>,
+    /// A message for logs, in English.
+    pub message: String,
+}
+
+impl std::fmt::Display for LayoutWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// A font loaded with [`Engine::load_user_font_bytes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LoadedFont {
+    /// The family names the font provides. Set one as
+    /// [`LayoutSettings::font_family`] to typeset with it.
+    pub families: Vec<String>,
+}
+
 /// A highlighted char range in one chapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Highlight {
     pub chapter_index: usize,
     pub char_start: usize,
     pub char_end: usize,
     /// RGBA; alpha below 255 blends over the page background.
     pub color: [u8; 4],
+}
+
+impl Highlight {
+    /// A highlight over the char range `char_start..char_end` of one
+    /// chapter, drawn in `color` (RGBA).
+    pub fn new(chapter_index: usize, char_start: usize, char_end: usize, color: [u8; 4]) -> Self {
+        Self {
+            chapter_index,
+            char_start,
+            char_end,
+            color,
+        }
+    }
 }
 
 impl Default for LayoutSettings {
@@ -342,9 +414,9 @@ pub struct Engine {
     /// stale. The signature is (face count, loaded fonts).
     layout_workers: Vec<cosmic_text::FontSystem>,
     layout_workers_signature: (usize, usize),
-    /// Messages of panics caught at layout entry points since the
-    /// last [`Engine::take_layout_errors`].
-    layout_errors: Vec<String>,
+    /// Notices about results that were returned but are not
+    /// complete, since the last [`Engine::take_layout_warnings`].
+    layout_warnings: Vec<LayoutWarning>,
 }
 
 /// Worker count for whole-book layout: automatic mode caps
@@ -382,7 +454,7 @@ impl Engine {
             cached_image_bytes: 0,
             layout_workers: Vec::new(),
             layout_workers_signature: (0, 0),
-            layout_errors: Vec::new(),
+            layout_warnings: Vec::new(),
         };
         // Tests must not depend on the machine's fonts: they always
         // register the small subset font kept in `tests/fonts`
@@ -408,39 +480,42 @@ impl Engine {
     }
 
     /// Run a layout entry point and turn a panic inside it into
-    /// `fallback` plus a message in [`Engine::take_layout_errors`].
+    /// [`ErrorKind::Panicked`].
     ///
     /// `AssertUnwindSafe` is sound here: the engine's mutable state
     /// is caches (shaped runs, per-chapter pages, worker font
     /// systems) that can be rebuilt, and the font database only
     /// grows. After a panic the chapter cache and the worker pool
     /// are dropped, so nothing built by the interrupted call is
-    /// reused, and the result of the call is replaced by `fallback`.
+    /// reused, and the call returns the error instead of a result.
     fn catch_panic<T>(
         &mut self,
         site: &'static str,
-        fallback: T,
-        f: impl FnOnce(&mut Self) -> T,
-    ) -> T {
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))) {
             Ok(value) => value,
             Err(payload) => {
-                self.layout_errors
-                    .push(format!("{site}: {}", epub::panic_message(payload.as_ref())));
                 self.chapter_cache.clear();
                 self.cached_page_total = 0;
                 self.cached_image_bytes = 0;
                 self.layout_workers.clear();
-                fallback
+                Err(Error::panicked(format!(
+                    "{site}: {}",
+                    epub::panic_message(payload.as_ref())
+                )))
             }
         }
     }
 
-    /// Messages of panics caught by layout entry points (which then
-    /// return no pages, or a blank page), oldest first. Clears the
-    /// list.
-    pub fn take_layout_errors(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.layout_errors)
+    /// Notices about results that a layout call returned but could
+    /// not complete (for example a chapter that stopped at a safety
+    /// limit), oldest first. Clears the list.
+    ///
+    /// Failures that return nothing are not here: they are the
+    /// [`Error`] of the call.
+    pub fn take_layout_warnings(&mut self) -> Vec<LayoutWarning> {
+        std::mem::take(&mut self.layout_warnings)
     }
 
     fn load_embedded_fonts_guarded(&mut self, book: &Book) -> epub::Result<()> {
@@ -482,23 +557,29 @@ impl Engine {
     /// [`LayoutSettings::font_family`] to typeset with it.
     /// Oversized or unparseable input is an error, never a
     /// panic. The same bytes loaded twice register once.
-    pub fn load_user_font_bytes(&mut self, bytes: &[u8]) -> Result<Vec<String>, String> {
-        crate::epub::guard_string(|| {
+    pub fn load_user_font_bytes(&mut self, bytes: &[u8]) -> Result<LoadedFont> {
+        // 外部の字体の解析器（WOFF2 の展開など）が落ちても、呼ぶ側へ出さない。
+        crate::epub::guard(|| {
             use std::hash::{Hash, Hasher};
             const MAX_USER_FONT_BYTES: usize = 64 * 1024 * 1024;
             if bytes.is_empty() || bytes.len() > MAX_USER_FONT_BYTES {
-                return Err("font size out of range".to_string());
+                return Err(Error::new(
+                    ErrorKind::LimitExceeded,
+                    "font size out of range",
+                ));
             }
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             bytes.hash(&mut hasher);
             let hash = hasher.finish();
             if let Some((family, _, _)) = self.loaded_fonts.get(&hash) {
-                return Ok(vec![family.clone()]);
+                return Ok(LoadedFont {
+                    families: vec![family.clone()],
+                });
             }
             let sfnt = if bytes.starts_with(b"wOFF") {
-                decode_woff(bytes).ok_or("invalid WOFF font")?
+                decode_woff(bytes).ok_or_else(|| Error::corrupt("invalid WOFF font"))?
             } else if bytes.starts_with(b"wOF2") {
-                decode_woff2(bytes).ok_or("invalid WOFF2 font")?
+                decode_woff2(bytes).ok_or_else(|| Error::corrupt("invalid WOFF2 font"))?
             } else {
                 bytes.to_vec()
             };
@@ -520,7 +601,7 @@ impl Engine {
                 }
             }
             if families.is_empty() {
-                return Err("no usable font face in input".to_string());
+                return Err(Error::corrupt("no usable font face in input"));
             }
             // A new face can change fallback shaping under the
             // same settings; cached pages may be stale.
@@ -535,16 +616,14 @@ impl Engine {
                     ),
                 );
             }
-            Ok(families)
+            Ok(LoadedFont { families })
         })
     }
 
     /// [`Engine::load_user_font_bytes`] from a file path.
-    pub fn load_user_font_file(&mut self, path: impl AsRef<Path>) -> Result<Vec<String>, String> {
-        crate::epub::guard_string(|| {
-            let bytes = std::fs::read(path.as_ref()).map_err(|e| e.to_string())?;
-            self.load_user_font_bytes(&bytes)
-        })
+    pub fn load_user_font_file(&mut self, path: impl AsRef<Path>) -> Result<LoadedFont> {
+        let bytes = std::fs::read(path.as_ref())?;
+        self.load_user_font_bytes(&bytes)
     }
 
     /// Family names currently available to typesetting
@@ -659,20 +738,19 @@ impl Engine {
     /// database, so glyph font IDs match the engine's exactly
     /// and the result is identical to serial layout. A worker
     /// failure falls back to serial layout for that chapter.
-    pub fn layout(&mut self, book: &Book, settings: &LayoutSettings) -> Vec<Page> {
-        let fallback = Vec::new();
-        self.catch_panic(stringify!(layout), fallback, |engine| {
+    ///
+    /// Fails with [`ErrorKind::NoFonts`] when no font is available,
+    /// and with [`ErrorKind::Panicked`] when a panic inside the
+    /// layout was caught; both return no pages at all.
+    pub fn layout(&mut self, book: &Book, settings: &LayoutSettings) -> Result<Vec<Page>> {
+        self.catch_panic(stringify!(layout), |engine| {
             engine.layout_unguarded(book, settings)
         })
     }
 
-    fn layout_unguarded(&mut self, book: &Book, settings: &LayoutSettings) -> Vec<Page> {
+    fn layout_unguarded(&mut self, book: &Book, settings: &LayoutSettings) -> Result<Vec<Page>> {
         if !self.has_fonts() {
-            self.layout_errors.push(
-                "no fonts available: install a system font or load one with load_user_font_bytes"
-                    .to_string(),
-            );
-            return Vec::new();
+            return Err(Error::no_fonts());
         }
         // Whole-book layout goes through the per-chapter cache
         // so repeat layouts (and settings round-trips) reuse
@@ -723,9 +801,9 @@ impl Engine {
         }
         let mut pages = Vec::new();
         for i in linear {
-            pages.extend(self.layout_chapter_keyed(book, book_fp, i, settings));
+            pages.extend(self.layout_chapter_keyed(book, book_fp, i, settings)?);
         }
-        pages
+        Ok(pages)
     }
 
     /// Typeset `chapters` on `threads` workers. Returns one
@@ -890,15 +968,15 @@ impl Engine {
     /// not shape the rest. Pages carry `chapter_index` set to the
     /// requested chapter, and concatenating every chapter's pages
     /// in order equals [`Engine::layout`]. Out-of-range chapters
-    /// yield no pages.
+    /// yield `Ok` with no pages. Errors are the same as
+    /// [`Engine::layout`].
     pub fn layout_chapter(
         &mut self,
         book: &Book,
         chapter_index: usize,
         settings: &LayoutSettings,
-    ) -> Vec<Page> {
-        let fallback = Vec::new();
-        self.catch_panic(stringify!(layout_chapter), fallback, |engine| {
+    ) -> Result<Vec<Page>> {
+        self.catch_panic(stringify!(layout_chapter), |engine| {
             engine.layout_chapter_unguarded(book, chapter_index, settings)
         })
     }
@@ -908,9 +986,9 @@ impl Engine {
         book: &Book,
         chapter_index: usize,
         settings: &LayoutSettings,
-    ) -> Vec<Page> {
+    ) -> Result<Vec<Page>> {
         if !self.has_fonts() || chapter_index >= book.chapters.len() {
-            // 字体が無いときの報告も、範囲外の章の空の結果も、`layout_chapter_keyed` が返す。
+            // フォントが無いときの `Err` も、範囲外の章の空の結果も、`layout_chapter_keyed` が返す。
             return self.layout_chapter_keyed(book, 0, chapter_index, settings);
         }
         self.layout_chapter_keyed(book, book_fingerprint(book), chapter_index, settings)
@@ -924,20 +1002,16 @@ impl Engine {
         book_fingerprint: u64,
         chapter_index: usize,
         settings: &LayoutSettings,
-    ) -> Vec<Page> {
+    ) -> Result<Vec<Page>> {
         if !self.has_fonts() {
-            self.layout_errors.push(
-                "no fonts available: install a system font or load one with load_user_font_bytes"
-                    .to_string(),
-            );
-            return Vec::new();
+            return Err(Error::no_fonts());
         }
         if chapter_index >= book.chapters.len() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let key = self.chapter_cache_key(book_fingerprint, settings, chapter_index);
         if let Some(pages) = self.chapter_cache.get(&key) {
-            return (**pages).clone();
+            return Ok((**pages).clone());
         }
         // 1 つの章の組版が落ちても、本全体を 0 ページにしない。落ちた章は
         // 「表示できません」の代わりの表示にして、残りの章は組む。
@@ -953,15 +1027,19 @@ impl Engine {
         let pages = match laid_out {
             Ok(pages) => pages,
             Err(payload) => {
-                self.layout_errors.push(format!(
-                    "layout_chapter {chapter_index}: {}",
-                    epub::panic_message(payload.as_ref())
-                ));
+                self.layout_warnings.push(LayoutWarning {
+                    kind: LayoutWarningKind::ChapterFailed,
+                    chapter_index: Some(chapter_index),
+                    message: format!(
+                        "layout_chapter {chapter_index}: {}",
+                        epub::panic_message(payload.as_ref())
+                    ),
+                });
                 self.unavailable_chapter_pages(book, chapter_index, settings)
             }
         };
         self.insert_cached_chapter(book_fingerprint, settings, chapter_index, pages.clone());
-        pages
+        Ok(pages)
     }
 
     /// 組版が落ちた章の代わりに出す、「この章は表示できません」の 1 ページ。
@@ -994,7 +1072,7 @@ impl Engine {
         }));
         let mut pages = laid_out.unwrap_or_default();
         if pages.is_empty() {
-            pages.push(blank_page(settings));
+            pages.push(Page::new(settings.page_width, settings.page_height));
         }
         for page in &mut pages {
             page.chapter_index = chapter_index;
@@ -1010,7 +1088,8 @@ impl Engine {
     /// scaled to that size) and the resulting first page is
     /// scaled into its placement, links included. Content
     /// beyond one declared page is not shown, matching the
-    /// fixed-layout contract.
+    /// fixed-layout contract. Errors are the same as
+    /// [`Engine::layout`].
     pub fn fixed_layout_spread_page_typeset(
         &mut self,
         book: &Book,
@@ -1018,21 +1097,16 @@ impl Engine {
         viewport_width: f32,
         viewport_height: f32,
         settings: &LayoutSettings,
-    ) -> Page {
-        let fallback = blank_page(settings);
-        self.catch_panic(
-            stringify!(fixed_layout_spread_page_typeset),
-            fallback,
-            |engine| {
-                engine.fixed_layout_spread_page_typeset_unguarded(
-                    book,
-                    spread,
-                    viewport_width,
-                    viewport_height,
-                    settings,
-                )
-            },
-        )
+    ) -> Result<Page> {
+        self.catch_panic(stringify!(fixed_layout_spread_page_typeset), |engine| {
+            engine.fixed_layout_spread_page_typeset_unguarded(
+                book,
+                spread,
+                viewport_width,
+                viewport_height,
+                settings,
+            )
+        })
     }
 
     fn fixed_layout_spread_page_typeset_unguarded(
@@ -1042,7 +1116,7 @@ impl Engine {
         viewport_width: f32,
         viewport_height: f32,
         settings: &LayoutSettings,
-    ) -> Page {
+    ) -> Result<Page> {
         let mut page = fixed_layout_spread_page(book, spread, viewport_width, viewport_height);
         for placement in &spread.placements {
             let Some(fixed) = book.fixed_layout_pages.get(placement.page_index) else {
@@ -1082,7 +1156,7 @@ impl Engine {
             if let Some(pitch) = page_settings.line_pitch {
                 page_settings.line_pitch = Some(pitch * margin_scale);
             }
-            let pages = self.layout_chapter(book, chapter_index, &page_settings);
+            let pages = self.layout_chapter(book, chapter_index, &page_settings)?;
             let Some(mut first) = pages.into_iter().next() else {
                 continue;
             };
@@ -1094,11 +1168,12 @@ impl Engine {
                 page.background = first.background;
             }
         }
-        page
+        Ok(page)
     }
 
     /// Single fixed-layout page, typesetting text-only pages;
-    /// see [`Engine::fixed_layout_spread_page_typeset`].
+    /// see [`Engine::fixed_layout_spread_page_typeset`]. `Ok(None)`
+    /// when the page does not exist or the viewport is empty.
     pub fn fixed_layout_single_page_typeset(
         &mut self,
         book: &Book,
@@ -1106,21 +1181,16 @@ impl Engine {
         viewport_width: f32,
         viewport_height: f32,
         settings: &LayoutSettings,
-    ) -> Option<Page> {
-        let fallback = None;
-        self.catch_panic(
-            stringify!(fixed_layout_single_page_typeset),
-            fallback,
-            |engine| {
-                engine.fixed_layout_single_page_typeset_unguarded(
-                    book,
-                    page_index,
-                    viewport_width,
-                    viewport_height,
-                    settings,
-                )
-            },
-        )
+    ) -> Result<Option<Page>> {
+        self.catch_panic(stringify!(fixed_layout_single_page_typeset), |engine| {
+            engine.fixed_layout_single_page_typeset_unguarded(
+                book,
+                page_index,
+                viewport_width,
+                viewport_height,
+                settings,
+            )
+        })
     }
 
     fn fixed_layout_single_page_typeset_unguarded(
@@ -1130,12 +1200,14 @@ impl Engine {
         viewport_width: f32,
         viewport_height: f32,
         settings: &LayoutSettings,
-    ) -> Option<Page> {
-        let fixed = book.fixed_layout_pages.get(page_index)?;
+    ) -> Result<Option<Page>> {
+        let Some(fixed) = book.fixed_layout_pages.get(page_index) else {
+            return Ok(None);
+        };
         if !(viewport_width.is_finite() && viewport_width > 0.0)
             || !(viewport_height.is_finite() && viewport_height > 0.0)
         {
-            return None;
+            return Ok(None);
         }
         let pw = fixed.width.filter(|&w| w > 0).unwrap_or(1000) as f32;
         let ph = fixed.height.filter(|&h| h > 0).unwrap_or(1400) as f32;
@@ -1151,13 +1223,14 @@ impl Engine {
                 scale,
             }],
         };
-        Some(self.fixed_layout_spread_page_typeset(
+        self.fixed_layout_spread_page_typeset(
             book,
             &spread,
             viewport_width,
             viewport_height,
             settings,
-        ))
+        )
+        .map(Some)
     }
 
     /// Lay out one chapter as a single continuous display list
@@ -1166,13 +1239,14 @@ impl Engine {
     /// writing grows leftward from the first column (scroll
     /// horizontally, first column at the right). The returned
     /// page is trimmed to the content plus margins. Chapters too
-    /// long for one strip are stitched from page bands.
+    /// long for one strip are stitched from page bands. Errors are
+    /// the same as [`Engine::layout`].
     pub fn layout_chapter_scroll(
         &mut self,
         book: &Book,
         chapter_index: usize,
         settings: &LayoutSettings,
-    ) -> Page {
+    ) -> Result<Page> {
         self.layout_chapter_scroll_with_mode(book, chapter_index, settings, ScrollMode::Flow)
     }
 
@@ -1186,20 +1260,10 @@ impl Engine {
         chapter_index: usize,
         settings: &LayoutSettings,
         mode: ScrollMode,
-    ) -> Page {
-        let fallback = blank_page(settings);
-        self.catch_panic(
-            stringify!(layout_chapter_scroll_with_mode),
-            fallback,
-            |engine| {
-                engine.layout_chapter_scroll_with_mode_unguarded(
-                    book,
-                    chapter_index,
-                    settings,
-                    mode,
-                )
-            },
-        )
+    ) -> Result<Page> {
+        self.catch_panic(stringify!(layout_chapter_scroll_with_mode), |engine| {
+            engine.layout_chapter_scroll_with_mode_unguarded(book, chapter_index, settings, mode)
+        })
     }
 
     fn layout_chapter_scroll_with_mode_unguarded(
@@ -1208,15 +1272,21 @@ impl Engine {
         chapter_index: usize,
         settings: &LayoutSettings,
         mode: ScrollMode,
-    ) -> Page {
+    ) -> Result<Page> {
         let vertical = match settings.writing_mode {
             Some(WritingMode::Vertical) => true,
             Some(WritingMode::Horizontal) => false,
             None => book.vertical,
         };
         if mode == ScrollMode::Stacked {
-            let pages = self.layout_chapter(book, chapter_index, settings);
-            return merge_scroll_pages(pages, chapter_index, settings, vertical, true);
+            let pages = self.layout_chapter(book, chapter_index, settings)?;
+            return Ok(merge_scroll_pages(
+                pages,
+                chapter_index,
+                settings,
+                vertical,
+                true,
+            ));
         }
         let mut strip = settings.clone();
         // One very long strip along the flow axis. 2M px keeps
@@ -1227,8 +1297,14 @@ impl Engine {
         } else {
             strip.page_height = 2_000_000.0;
         }
-        let pages = self.layout_chapter(book, chapter_index, &strip);
-        merge_scroll_pages(pages, chapter_index, settings, vertical, false)
+        let pages = self.layout_chapter(book, chapter_index, &strip)?;
+        Ok(merge_scroll_pages(
+            pages,
+            chapter_index,
+            settings,
+            vertical,
+            false,
+        ))
     }
 
     /// Lay out the whole book with new settings and report the
@@ -1241,10 +1317,10 @@ impl Engine {
         book: &Book,
         settings: &LayoutSettings,
         anchor: ReadingAnchor,
-    ) -> (Vec<Page>, Option<usize>) {
-        let pages = self.layout(book, settings);
+    ) -> Result<(Vec<Page>, Option<usize>)> {
+        let pages = self.layout(book, settings)?;
         let page = anchor.page_in(&pages);
-        (pages, page)
+        Ok((pages, page))
     }
 
     /// 描画器へ渡す字体の入れ物を借りる（`Renderer::render` の引数）。
@@ -1641,20 +1717,6 @@ fn merge_scroll_pages(
     merged
 }
 
-fn blank_page(settings: &LayoutSettings) -> Page {
-    Page {
-        width: settings.page_width,
-        height: settings.page_height,
-        items: Vec::new(),
-        links: Vec::new(),
-        chapter_index: 0,
-        char_start: 0,
-        char_end: 0,
-        vertical: false,
-        background: None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1769,6 +1831,7 @@ mod tests {
         assert!(empty.items.is_empty());
         let page = engine
             .fixed_layout_single_page_typeset(&book, 0, 1200.0, 1600.0, &LayoutSettings::default())
+            .unwrap()
             .unwrap();
         let glyphs: Vec<_> = page
             .items
@@ -1809,7 +1872,7 @@ mod tests {
             margin_left: Some(300.0),
             ..LayoutSettings::default()
         };
-        let pages = engine.layout(&book, &settings);
+        let pages = engine.layout(&book, &settings).unwrap();
         assert_eq!(pages[0].width, settings.page_width);
         assert!(
             glyph_bounds(&pages).0 >= 299.0,
@@ -1823,7 +1886,7 @@ mod tests {
             max_line_length: Some(400.0),
             ..LayoutSettings::default()
         };
-        let pages = engine.layout(&book, &settings);
+        let pages = engine.layout(&book, &settings).unwrap();
         let bounds = glyph_bounds(&pages);
         assert!(bounds.0 >= 399.0, "{bounds:?}");
         assert!(bounds.2 <= 801.0, "{bounds:?}");
@@ -1835,7 +1898,7 @@ mod tests {
             page_side: PageSide::Right,
             ..LayoutSettings::default()
         };
-        let pages = engine.layout(&book, &settings);
+        let pages = engine.layout(&book, &settings).unwrap();
         assert!(
             glyph_bounds(&pages).0 >= 149.0,
             "{:?}",
@@ -2182,7 +2245,7 @@ mod layout_tests {
             font_size: 24.0,
             ..LayoutSettings::default()
         };
-        let pages = engine.layout(&book, &settings);
+        let pages = engine.layout(&book, &settings).unwrap();
         assert_eq!(pages.len(), 1, "text must fit on one page");
         glyphs(&pages[0])
             .into_iter()
@@ -2267,7 +2330,7 @@ mod layout_tests {
                 ..LayoutSettings::default()
             }
         };
-        let pages = engine.layout(&book, &settings);
+        let pages = engine.layout(&book, &settings).unwrap();
         assert_eq!(pages.len(), 1, "text must fit on one page");
         let mut lines: std::collections::BTreeMap<i32, Vec<(f32, char, u32)>> =
             std::collections::BTreeMap::new();
@@ -2391,7 +2454,7 @@ mod layout_tests {
                     font_size: 24.0,
                     ..LayoutSettings::default()
                 };
-                let pages = engine.layout(&book, &settings);
+                let pages = engine.layout(&book, &settings).unwrap();
                 count += glyphs(&pages[0])
                     .iter()
                     .filter(|g| g.annotation && g.ch == '-')
@@ -2486,7 +2549,7 @@ mod layout_tests {
                 font_size: 24.0,
                 ..LayoutSettings::default()
             };
-            let pages = engine.layout(&book, &settings);
+            let pages = engine.layout(&book, &settings).unwrap();
             for g in glyphs(&pages[0]) {
                 assert!(
                     g.x + g.cell_w <= 20.0 + len as f32 + 0.01,
@@ -2508,7 +2571,7 @@ mod layout_tests {
             ],
             true,
         );
-        let pages = engine.layout(&book, &small_settings());
+        let pages = engine.layout(&book, &small_settings()).unwrap();
         assert_eq!(pages.len(), 2);
         assert_eq!(pages[0].chapter_index, 0);
         assert_eq!(pages[1].chapter_index, 1);
@@ -2529,7 +2592,7 @@ mod layout_tests {
             page_height: 260.0, // text height 160 = 4 cells
             ..small_settings()
         };
-        let pages = engine.layout(&book, &settings);
+        let pages = engine.layout(&book, &settings).unwrap();
         let first_col_x = glyphs(&pages[0])
             .iter()
             .map(|g| g.x)
@@ -2564,7 +2627,7 @@ mod layout_tests {
             page_height: 260.0,
             ..small_settings()
         };
-        let pages = engine.layout(&book1, &settings);
+        let pages = engine.layout(&book1, &settings).unwrap();
         let gs = glyphs(&pages[0]);
         let first_col_x = gs.iter().map(|g| g.x).fold(f32::MIN, f32::max);
         let e = gs.iter().find(|g| g.ch == 'え').unwrap();
@@ -2577,7 +2640,7 @@ mod layout_tests {
             vec![r#"<html><body><p style="text-indent: 0">あいうえ。。かきく</p></body></html>"#],
             true,
         );
-        let pages = engine.layout(&book2, &settings);
+        let pages = engine.layout(&book2, &settings).unwrap();
         let gs = glyphs(&pages[0]);
         let first_col_x = gs.iter().map(|g| g.x).fold(f32::MIN, f32::max);
         let puncts: Vec<_> = gs.iter().filter(|g| g.ch == '。').collect();
@@ -2601,7 +2664,7 @@ mod layout_tests {
             page_height: 260.0,
             ..small_settings()
         };
-        let pages = engine.layout(&book1, &settings);
+        let pages = engine.layout(&book1, &settings).unwrap();
         let gs = glyphs(&pages[0]);
         let base_cols: std::collections::HashSet<i32> = gs
             .iter()
@@ -2615,7 +2678,7 @@ mod layout_tests {
 
         // 。」 pair: the 。 advance halves (約物の詰め).
         let book2 = book(vec!["<html><body><p>「あい。」う</p></body></html>"], false);
-        let pages = engine.layout(&book2, &small_settings());
+        let pages = engine.layout(&book2, &small_settings()).unwrap();
         let gs = glyphs(&pages[0]);
         let punct = gs.iter().find(|g| g.ch == '。').unwrap();
         let close = gs.iter().find(|g| g.ch == '」').unwrap();
@@ -2650,7 +2713,7 @@ mod layout_tests {
                 max_layout_threads: 1,
                 ..LayoutSettings::default()
             };
-            let pages = engine.layout(&book, &settings);
+            let pages = engine.layout(&book, &settings).unwrap();
             assert!(pages.len() > 3, "vertical={vertical} pages={}", pages.len());
             let mut previous_offset = 0u32;
             for page in &pages {
@@ -2705,16 +2768,16 @@ mod layout_tests {
             true,
         );
         let settings = small_settings();
-        let first = engine.layout(&book1, &settings);
+        let first = engine.layout(&book1, &settings).unwrap();
         assert_eq!(engine.cached_chapters(), 2);
-        let second = engine.layout(&book1, &settings);
+        let second = engine.layout(&book1, &settings).unwrap();
         assert_eq!(first.len(), second.len());
         assert_eq!(engine.cached_chapters(), 2, "reuse, no new entries");
         let bigger = LayoutSettings {
             font_size: 48.0,
             ..small_settings()
         };
-        let _ = engine.layout(&book1, &bigger);
+        let _ = engine.layout(&book1, &bigger).unwrap();
         assert_eq!(engine.cached_chapters(), 4, "new settings typeset anew");
         engine.clear_layout_cache();
         assert_eq!(engine.cached_chapters(), 0);
@@ -2728,14 +2791,14 @@ mod layout_tests {
         let body = "<p>これは詰めた後の容量を確かめる本文です。<a href=\"https://example.com/\">リンク</a>を含みます。</p>"
             .repeat(60);
         let book = book(vec![&format!("<html><body>{body}</body></html>")], true);
-        let pages = engine.layout(&book, &small_settings());
+        let pages = engine.layout(&book, &small_settings()).unwrap();
         assert!(pages.len() > 1, "本文が複数ページにまたがる");
         assert!(pages.iter().any(|p| !p.links.is_empty()));
         for page in &pages {
             assert_eq!(page.items.capacity(), page.items.len());
             assert_eq!(page.links.capacity(), page.links.len());
         }
-        let cached = engine.layout_chapter(&book, 0, &small_settings());
+        let cached = engine.layout_chapter(&book, 0, &small_settings()).unwrap();
         for page in &cached {
             assert_eq!(page.items.capacity(), page.items.len());
         }
@@ -2748,7 +2811,7 @@ mod layout_tests {
             vec!["<html><body><p><ruby>漢字<rt>かんじ</rt></ruby>の本</p></body></html>"],
             true,
         );
-        let pages = engine.layout(&book, &small_settings());
+        let pages = engine.layout(&book, &small_settings()).unwrap();
         let gs = glyphs(&pages[0]);
         let base = gs.iter().find(|g| g.ch == '漢').unwrap();
         let rt = gs.iter().find(|g| g.ch == 'か').unwrap();
@@ -2764,7 +2827,7 @@ mod layout_tests {
             vec!["<html><body><p>第12章と2026年</p></body></html>"],
             true,
         );
-        let pages = engine.layout(&book, &small_settings());
+        let pages = engine.layout(&book, &small_settings()).unwrap();
         let gs = glyphs(&pages[0]);
         let one = gs.iter().find(|g| g.ch == '1').unwrap();
         let two = gs.iter().find(|g| g.ch == '2').unwrap();
@@ -2789,7 +2852,7 @@ mod layout_tests {
             true,
         );
         book.css = css.to_string();
-        let pages = engine.layout(&book, &small_settings());
+        let pages = engine.layout(&book, &small_settings()).unwrap();
         let gs = glyphs(&pages[0]);
         let first = gs
             .iter()
@@ -2869,7 +2932,7 @@ mod layout_tests {
             vec!["<html><body><p>横書きの本文です。次の文も続きます。</p></body></html>"],
             false,
         );
-        let pages = engine.layout(&book, &small_settings());
+        let pages = engine.layout(&book, &small_settings()).unwrap();
         let gs = glyphs(&pages[0]);
         assert!(gs.len() > 5);
         assert!(gs.iter().all(|g| !g.rotate_cw));
@@ -2887,7 +2950,7 @@ mod layout_tests {
             vec!["<html><body><h1>見出し</h1><p>本文の列です。</p></body></html>"],
             true,
         );
-        let pages = engine.layout(&book, &small_settings());
+        let pages = engine.layout(&book, &small_settings()).unwrap();
         let gs = glyphs(&pages[0]);
         let heading_right = gs
             .iter()
@@ -2912,7 +2975,7 @@ mod layout_tests {
             vec!["<html><body><p>あいうえおかきくけこ</p></body></html>"],
             true,
         );
-        let pages = engine.layout(&book, &small_settings());
+        let pages = engine.layout(&book, &small_settings()).unwrap();
         let page = &pages[0];
         let gs = glyphs(page);
         let third = gs.iter().find(|g| g.ch == 'う').unwrap();
@@ -2957,7 +3020,7 @@ mod layout_tests {
                 .collect(),
             ..small_settings()
         };
-        let pages = engine.layout(&book, &settings);
+        let pages = engine.layout(&book, &settings).unwrap();
         // Highlight rects come before any glyph item.
         let first_glyph = pages[0]
             .items
@@ -2986,7 +3049,7 @@ mod layout_tests {
             background_color: Some([1, 2, 3, 255]),
             ..small_settings()
         };
-        let pages = engine.layout(&book, &settings);
+        let pages = engine.layout(&book, &settings).unwrap();
         assert_eq!(pages[0].background, Some([1, 2, 3, 255]));
         let gs = glyphs(&pages[0]);
         let body = gs.iter().find(|g| g.ch == '本').unwrap();
@@ -3000,7 +3063,7 @@ mod layout_tests {
             override_css_color: true,
             ..settings
         };
-        let pages = engine.layout(&book, &settings);
+        let pages = engine.layout(&book, &settings).unwrap();
         assert!(glyphs(&pages[0]).iter().all(|g| g.color == theme));
     }
 
@@ -3012,7 +3075,7 @@ mod layout_tests {
             true,
         );
         book.css = ".u { text-decoration: underline; } .bg { background-color: #fff3b0; } blockquote { background-color: #f5f0e6; border: 2px solid #b58900; }".to_string();
-        let pages = engine.layout(&book, &small_settings());
+        let pages = engine.layout(&book, &small_settings()).unwrap();
         let rects: Vec<&RectPlacement> = pages[0]
             .items
             .iter()
@@ -3046,7 +3109,7 @@ mod layout_tests {
                 vertical,
             );
             book.css = "th, td { border: 1px solid #999999; padding: 4px; } th { background-color: #eeeeee; }".to_string();
-            let pages = engine.layout(&book, &small_settings());
+            let pages = engine.layout(&book, &small_settings()).unwrap();
             let rects: Vec<&RectPlacement> = pages[0]
                 .items
                 .iter()
@@ -3091,7 +3154,7 @@ mod layout_tests {
         );
         book.css =
             "blockquote { background-color: #f5f0e6; border: 2px solid #b58900; }".to_string();
-        let pages = engine.layout(&book, &small_settings());
+        let pages = engine.layout(&book, &small_settings()).unwrap();
         assert!(pages.len() >= 2, "blockquote spans pages: {}", pages.len());
         let boxed_pages = pages
             .iter()
@@ -3132,7 +3195,7 @@ mod layout_tests {
                 vertical,
             );
             book.css = "th, td { border: 1px solid #999999; padding: 4px; } th { background-color: #eeeeee; }".to_string();
-            let pages = engine.layout(&book, &small_settings());
+            let pages = engine.layout(&book, &small_settings()).unwrap();
             let gs = glyphs(&pages[0]);
             let head = gs.iter().find(|g| g.ch == '船').unwrap();
             let note = gs.iter().find(|g| g.ch == '備').unwrap();
@@ -3229,7 +3292,7 @@ mod layout_tests {
         assert_eq!(book.image_infos().len(), 2);
         assert!(book.image_info("OEBPS/img/none.png").is_none());
 
-        let pages = engine.layout(&book, &small_settings());
+        let pages = engine.layout(&book, &small_settings()).unwrap();
         let page = &pages[0];
         let placed: Vec<&ImagePlacement> = page.images().collect();
         assert_eq!(placed.len(), 1);
@@ -3264,10 +3327,10 @@ mod layout_tests {
         let info = book.image_info("OEBPS/img/a.avif").expect("avif info");
         assert_eq!(info.media_type, "image/avif");
         assert_eq!((info.width, info.height), (Some(64), Some(48)));
-        let pages = engine.layout(&book, &small_settings());
+        let pages = engine.layout(&book, &small_settings()).unwrap();
         assert!(!pages.is_empty());
         assert_eq!(pages.iter().flat_map(|p| p.images()).count(), 0);
-        assert!(engine.take_layout_errors().is_empty());
+        assert!(engine.take_layout_warnings().is_empty());
     }
 
     #[test]
@@ -3283,7 +3346,7 @@ mod layout_tests {
             true,
         );
         book.css = ".cols { column-count: 2; column-gap: 48px; } p { text-indent: 0; }".to_string();
-        let pages = engine.layout(&book, &small_settings());
+        let pages = engine.layout(&book, &small_settings()).unwrap();
         let gs = glyphs(&pages[0]);
         assert!(gs.len() > 40, "glyphs placed: {}", gs.len());
         // Tier height: text_h=700, gap 48 -> (700-48)/2 = 326.
@@ -3317,7 +3380,7 @@ mod layout_tests {
         );
         book.css =
             "td { border: 1px solid #999999; padding: 4px; } .w { width: 160px; }".to_string();
-        let pages = engine.layout(&book, &small_settings());
+        let pages = engine.layout(&book, &small_settings()).unwrap();
         let gs = glyphs(&pages[0]);
         let short = gs.iter().find(|g| g.ch == '短').unwrap();
         let word = gs.iter().find(|g| g.ch == 'i').unwrap();
@@ -3361,7 +3424,7 @@ mod layout_tests {
             epub::chapter_plain_text(&book.chapters[0]),
             "式 a/b+x^2+√(y) 終"
         );
-        let pages = engine.layout(&book, &small_settings());
+        let pages = engine.layout(&book, &small_settings()).unwrap();
         let gs = glyphs(&pages[0]);
         let a = gs.iter().find(|g| g.ch == 'a').unwrap();
         let b = gs.iter().find(|g| g.ch == 'b').unwrap();
@@ -3411,7 +3474,7 @@ mod layout_tests {
             0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
         ];
         book.images.insert("OEBPS/img/a.png".to_string(), png);
-        let pages = engine.layout(&book, &small_settings());
+        let pages = engine.layout(&book, &small_settings()).unwrap();
         let imgs: Vec<&ImagePlacement> = pages[0]
             .items
             .iter()
@@ -3457,7 +3520,7 @@ mod layout_tests {
             0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
         ];
         book.images.insert("OEBPS/img/a.png".to_string(), png);
-        let pages = engine.layout(&book, &small_settings());
+        let pages = engine.layout(&book, &small_settings()).unwrap();
         let img = pages[0]
             .items
             .iter()
@@ -3504,7 +3567,7 @@ mod layout_tests {
                     .to_string();
             book.images
                 .insert("OEBPS/img/a.png".to_string(), png.clone());
-            let pages = engine.layout(&book, &small_settings());
+            let pages = engine.layout(&book, &small_settings()).unwrap();
             let img = pages[0]
                 .items
                 .iter()
@@ -3547,7 +3610,7 @@ mod layout_tests {
                 vertical,
             );
             book.css = ".m { margin: 60px; }".to_string();
-            let pages = engine.layout(&book, &small_settings());
+            let pages = engine.layout(&book, &small_settings()).unwrap();
             let gs = glyphs(&pages[0]);
             let pos = |ch: char| {
                 let g = gs.iter().find(|g| g.ch == ch).unwrap();
@@ -3580,7 +3643,7 @@ mod layout_tests {
             true,
         );
         let settings = small_settings();
-        let pages = engine.layout(&book, &settings);
+        let pages = engine.layout(&book, &settings).unwrap();
         let gs = glyphs(&pages[0]);
         let body = gs.iter().find(|g| g.ch == '本').unwrap();
         let pitch = settings.font_size * 1.9;
@@ -3599,12 +3662,12 @@ mod layout_tests {
     fn letter_spacing_widens_advance() {
         let mut engine = Engine::new();
         let book1 = book(vec!["<html><body><p>港町の朝</p></body></html>"], true);
-        let base = engine.layout(&book1, &small_settings());
+        let base = engine.layout(&book1, &small_settings()).unwrap();
         let spaced_settings = LayoutSettings {
             letter_spacing: 10.0,
             ..small_settings()
         };
-        let spaced = engine.layout(&book1, &spaced_settings);
+        let spaced = engine.layout(&book1, &spaced_settings).unwrap();
         let y_of =
             |pages: &[Page], ch: char| glyphs(&pages[0]).iter().find(|g| g.ch == ch).unwrap().y;
         // Second glyph sits one spacing lower than without.
@@ -3624,7 +3687,7 @@ mod layout_tests {
         let mut engine = Engine::new();
         let mut book = book(vec![&html], false);
         book.css = ".cols { column-count: 2; column-gap: 40px; }".to_string();
-        let pages = engine.layout(&book, &small_settings());
+        let pages = engine.layout(&book, &small_settings()).unwrap();
         let gs = glyphs(&pages[0]);
         let mid = small_settings().page_width / 2.0;
         assert!(
@@ -3642,12 +3705,12 @@ mod layout_tests {
         assert!(after.y > col_bottom, "after paragraph below columns");
         // column-width alone also yields columns.
         book.css = ".cols { column-width: 200px; }".to_string();
-        let pages = engine.layout(&book, &small_settings());
+        let pages = engine.layout(&book, &small_settings()).unwrap();
         assert!(glyphs(&pages[0]).iter().any(|g| g.x > mid));
         // Vertical layout ignores multi-column (documented).
         let mut vbook = self::layout_tests::book(vec![&html], true);
         vbook.css = ".cols { column-count: 2; }".to_string();
-        let pages = engine.layout(&vbook, &small_settings());
+        let pages = engine.layout(&vbook, &small_settings()).unwrap();
         assert!(!pages.is_empty());
     }
 
@@ -3663,7 +3726,7 @@ mod layout_tests {
         );
         book.css = ".j { text-align: justify; text-indent: 0; }".to_string();
         let settings = small_settings();
-        let pages = engine.layout(&book, &settings);
+        let pages = engine.layout(&book, &settings).unwrap();
         let gs = glyphs(&pages[0]);
         // No word is split across rows: consecutive letters of
         // "harbour" share a y.
@@ -3707,7 +3770,7 @@ mod layout_tests {
             vec!["<html><body><p>記号★🚢🎉🐱😀と不足\u{10fffe}の確認。</p></body></html>"],
             false,
         );
-        let pages = engine.layout(&book, &small_settings());
+        let pages = engine.layout(&book, &small_settings()).unwrap();
         let gs = glyphs(&pages[0]);
         assert!(
             gs.iter()
@@ -3737,9 +3800,9 @@ mod layout_tests {
         };
         let mut engine = Engine::new();
         let settings = LayoutSettings::default();
-        let paged = engine.layout_chapter(&book, 0, &settings);
+        let paged = engine.layout_chapter(&book, 0, &settings).unwrap();
         assert!(paged.len() > 1, "chapter spans pages when paged");
-        let scroll = engine.layout_chapter_scroll(&book, 0, &settings);
+        let scroll = engine.layout_chapter_scroll(&book, 0, &settings).unwrap();
         assert!(scroll.vertical);
         assert_eq!(scroll.char_start, 0);
         assert!(scroll.char_end >= paged.last().unwrap().char_end);
@@ -3755,7 +3818,7 @@ mod layout_tests {
             writing_mode: Some(WritingMode::Horizontal),
             ..LayoutSettings::default()
         };
-        let scroll_h = engine.layout_chapter_scroll(&book, 0, &horizontal);
+        let scroll_h = engine.layout_chapter_scroll(&book, 0, &horizontal).unwrap();
         assert!(!scroll_h.vertical);
         assert!(
             scroll_h.height > settings.page_height,
@@ -3765,8 +3828,9 @@ mod layout_tests {
         assert_eq!(scroll_h.width, settings.page_width);
         // Stacked vertical scroll: page width, grows downward,
         // later text below earlier text.
-        let stacked =
-            engine.layout_chapter_scroll_with_mode(&book, 0, &settings, ScrollMode::Stacked);
+        let stacked = engine
+            .layout_chapter_scroll_with_mode(&book, 0, &settings, ScrollMode::Stacked)
+            .unwrap();
         assert!(stacked.vertical);
         assert_eq!(stacked.width, settings.page_width);
         assert!(stacked.height > settings.page_height, "{}", stacked.height);
@@ -3794,7 +3858,7 @@ mod layout_tests {
         );
         let mut engine = Engine::new();
         let settings = LayoutSettings::default();
-        let pages = engine.layout_chapter(&book1, 0, &settings);
+        let pages = engine.layout_chapter(&book1, 0, &settings).unwrap();
         let glyphs: Vec<&GlyphPlacement> = pages[0]
             .items
             .iter()
@@ -3816,7 +3880,7 @@ mod layout_tests {
             )],
             true,
         );
-        let pages = engine.layout_chapter(&book2, 0, &settings);
+        let pages = engine.layout_chapter(&book2, 0, &settings).unwrap();
         let mut glyphs: Vec<&GlyphPlacement> = pages[0]
             .items
             .iter()
@@ -3860,14 +3924,14 @@ mod layout_tests {
         let mut serial_settings = small_settings();
         serial_settings.max_layout_threads = 1;
         let mut engine = Engine::new();
-        let serial = engine.layout(&book, &serial_settings);
+        let serial = engine.layout(&book, &serial_settings).unwrap();
 
         let mut parallel_settings = small_settings();
         parallel_settings.max_layout_threads = 4;
         let mut engine = Engine::new();
-        let parallel = engine.layout(&book, &parallel_settings);
+        let parallel = engine.layout(&book, &parallel_settings).unwrap();
         // Second run comes from the chapter cache.
-        let parallel_cached = engine.layout(&book, &parallel_settings);
+        let parallel_cached = engine.layout(&book, &parallel_settings).unwrap();
 
         let fingerprint = |pages: &[Page]| {
             pages
@@ -3916,10 +3980,10 @@ mod layout_tests {
             true,
         );
         let settings = small_settings();
-        let whole = engine.layout(&book, &settings);
+        let whole = engine.layout(&book, &settings).unwrap();
         let mut joined: Vec<Page> = Vec::new();
         for i in 0..book.chapters.len() {
-            joined.extend(engine.layout_chapter(&book, i, &settings));
+            joined.extend(engine.layout_chapter(&book, i, &settings).unwrap());
         }
         assert_eq!(joined.len(), whole.len());
         for (a, b) in joined.iter().zip(&whole) {
@@ -3928,7 +3992,10 @@ mod layout_tests {
             assert_eq!(a.char_end, b.char_end);
             assert_eq!(a.items.len(), b.items.len());
         }
-        assert!(engine.layout_chapter(&book, 99, &settings).is_empty());
+        assert!(engine
+            .layout_chapter(&book, 99, &settings)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -3942,7 +4009,7 @@ mod layout_tests {
             ],
             true,
         );
-        let pages = engine.layout(&book, &small_settings());
+        let pages = engine.layout(&book, &small_settings()).unwrap();
         assert!(!pages.is_empty());
     }
 }
@@ -4054,7 +4121,7 @@ mod fuzz_tests {
                 fixed_layout: false,
                 ..Default::default()
             };
-            let pages = engine.layout(&book, &LayoutSettings::default());
+            let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
             assert!(!pages.is_empty());
             let _ = engine.search(&book, "漢字");
         }
@@ -4085,7 +4152,7 @@ mod fuzz_tests {
             std::fs::write(&path, &data).unwrap();
             // Ok or Err are both fine; panic/hang is not.
             if let Ok(book) = engine.open_book(&path) {
-                let _ = engine.layout(&book, &LayoutSettings::default());
+                let _ = engine.layout(&book, &LayoutSettings::default()).unwrap();
             }
         }
         // Pure random bytes too.
@@ -4245,7 +4312,7 @@ mod fuzz_tests {
                 std::fs::write(&path, &seed[..keep]).unwrap();
                 if let Ok(book) = engine.open_book(&path) {
                     assert!(book.chapters.len() <= 5_000);
-                    let _ = engine.layout(&book, &settings);
+                    let _ = engine.layout(&book, &settings).unwrap();
                 }
             }
             for _ in 0..80 {
@@ -4255,15 +4322,19 @@ mod fuzz_tests {
                 match engine.open_book(&path) {
                     Ok(book) => {
                         assert!(book.chapters.len() <= 5_000);
-                        let pages = engine.layout(&book, &settings);
+                        let pages = engine.layout(&book, &settings).unwrap();
                         assert!(pages.len() <= 100_000);
-                        // 公開の入口は panic を戻り値やエラーの一覧にして返すので、
-                        // 見逃さないように、それらが空であることを調べる。
-                        let errors = engine.take_layout_errors();
-                        assert!(errors.is_empty(), "{ext} #{index}: {errors:?}");
+                        // 公開の入口は panic を戻り値や知らせにして返すので、
+                        // 見逃さないように、章が落ちた知らせが無いことを調べる。
+                        let failed: Vec<_> = engine
+                            .take_layout_warnings()
+                            .into_iter()
+                            .filter(|w| w.kind == LayoutWarningKind::ChapterFailed)
+                            .collect();
+                        assert!(failed.is_empty(), "{ext} #{index}: {failed:?}");
                     }
-                    Err(epub::Error::Panicked(message)) => {
-                        panic!("{ext} #{index}: 開く処理で panic した: {message}")
+                    Err(e) if e.kind() == ErrorKind::Panicked => {
+                        panic!("{ext} #{index}: 開く処理で panic した: {e}")
                     }
                     Err(_) => {}
                 }
@@ -4363,12 +4434,12 @@ mod linear_tests {
         };
         let mut engine = Engine::new();
         let settings = LayoutSettings::default();
-        let pages = engine.layout(&book, &settings);
+        let pages = engine.layout(&book, &settings).unwrap();
         let indices: Vec<usize> = pages.iter().map(|p| p.chapter_index).collect();
         assert!(indices.contains(&0) && indices.contains(&2));
         assert!(!indices.contains(&1));
         // Explicit layout of the auxiliary chapter still works.
-        let notes = engine.layout_chapter(&book, 1, &settings);
+        let notes = engine.layout_chapter(&book, 1, &settings).unwrap();
         assert!(!notes.is_empty());
         assert!(notes.iter().all(|p| p.chapter_index == 1));
         // Search covers the main flow only.
@@ -4446,12 +4517,12 @@ mod linear_tests {
         assert_eq!(SearchOptions::default().non_linear, NonLinear::OutOfFlow);
         let book = flow_book();
         let mut engine = Engine::new();
-        let default_pages = engine.layout(&book, &small());
+        let default_pages = engine.layout(&book, &small()).unwrap();
         let explicit = LayoutSettings {
             non_linear: NonLinear::OutOfFlow,
             ..small()
         };
-        let explicit_pages = engine.layout(&book, &explicit);
+        let explicit_pages = engine.layout(&book, &explicit).unwrap();
         let key = |pages: &[Page]| -> Vec<(usize, usize, usize)> {
             pages
                 .iter()
@@ -4466,8 +4537,8 @@ mod linear_tests {
     fn in_flow_lays_out_every_chapter_in_spine_order() {
         let book = flow_book();
         let mut engine = Engine::new();
-        let out = engine.layout(&book, &small());
-        let inside = engine.layout(&book, &in_flow(small()));
+        let out = engine.layout(&book, &small()).unwrap();
+        let inside = engine.layout(&book, &in_flow(small())).unwrap();
         // Chapter order follows the spine and each chapter is contiguous.
         let order: Vec<usize> = inside.iter().map(|p| p.chapter_index).collect();
         assert!(order.windows(2).all(|w| w[0] <= w[1]), "{order:?}");
@@ -4528,7 +4599,7 @@ mod linear_tests {
         let book = flow_book();
         let mut engine = Engine::new();
         let settings = in_flow(small());
-        let pages = engine.layout(&book, &settings);
+        let pages = engine.layout(&book, &settings).unwrap();
         let counts = pages_per_chapter(&pages, book.chapters.len());
         let total = pages.len();
         for (page_index, page) in pages.iter().enumerate() {
@@ -4603,7 +4674,7 @@ mod linear_tests {
     fn page_labels_count_across_the_non_linear_chapter_in_flow() {
         let book = flow_book();
         let mut engine = Engine::new();
-        let pages = engine.layout(&book, &in_flow(small()));
+        let pages = engine.layout(&book, &in_flow(small())).unwrap();
         let labels = reading::page_labels(&book, &pages);
         let numbers: Vec<String> = labels.iter().map(|l| l.label.clone()).collect();
         let expected: Vec<String> = (1..=pages.len()).map(|n| n.to_string()).collect();
@@ -4622,7 +4693,7 @@ mod linear_tests {
         );
         // Persisted page boundaries made under one value are
         // refused under the other.
-        let out_pages = engine.layout(&book, &out);
+        let out_pages = engine.layout(&book, &out).unwrap();
         let saved = cache::PaginationCache::from_pages(&book, &out, &out_pages);
         assert!(saved.matches(&book, &out));
         assert!(!saved.matches(&book, &inside));
@@ -4632,7 +4703,7 @@ mod linear_tests {
         );
         // The in-memory per-chapter cache is split as well.
         let before = engine.cached_chapters();
-        let in_pages = engine.layout(&book, &inside);
+        let in_pages = engine.layout(&book, &inside).unwrap();
         assert!(engine.cached_chapters() > before);
         assert!(in_pages.len() > out_pages.len());
         let restored = cache::PaginationCache::from_pages(&book, &inside, &in_pages);
@@ -4690,7 +4761,7 @@ mod coverage_tests {
             "",
         );
         let mut engine = Engine::new();
-        let pages = engine.layout(&book, &LayoutSettings::default());
+        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
         let text = page_text(&pages);
         assert!(text.contains("本文です"), "{text}");
         assert!(text.contains("続きです"), "{text}");
@@ -4705,7 +4776,7 @@ mod coverage_tests {
             ".gone{display:none} .up{text-transform:uppercase} .pb{page-break-before:always}",
         );
         let mut engine = Engine::new();
-        let pages = engine.layout(&book, &LayoutSettings::default());
+        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
         let text = page_text(&pages);
         assert!(text.contains("見える"), "{text}");
         assert!(!text.contains("消える"), "{text}");
@@ -4721,7 +4792,7 @@ mod coverage_tests {
             "",
         );
         let mut engine = Engine::new();
-        let pages = engine.layout(&book, &LayoutSettings::default());
+        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
         let text = page_text(&pages);
         for expected in ["図の説明", "概要", "詳細", "「引用」", "印", "後"] {
             assert!(text.contains(expected), "{expected} in {text}");
@@ -4735,7 +4806,7 @@ mod coverage_tests {
             ".row{display:flex;gap:20px} .grid{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px}",
         );
         let mut engine = Engine::new();
-        let pages = engine.layout(&book, &LayoutSettings::default());
+        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
         let gs: Vec<&GlyphPlacement> = pages[0]
             .items
             .iter()
@@ -4770,7 +4841,7 @@ mod coverage_tests {
         );
         let started = std::time::Instant::now();
         let mut engine = Engine::new();
-        let pages = engine.layout(&book, &LayoutSettings::default());
+        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
         assert!(!pages.is_empty());
         let elements: usize = pages.iter().map(|p| p.items.len()).sum();
         assert!(elements < 20_000, "display list stays small: {elements}");
@@ -4790,13 +4861,13 @@ mod coverage_tests {
             .collect();
         let book = book_with(&body, "");
         let mut engine = Engine::new();
-        let full = engine.layout(&book, &LayoutSettings::default());
+        let full = engine.layout(&book, &LayoutSettings::default()).unwrap();
         let full_items: usize = full.iter().map(|p| p.items.len()).sum();
         assert!(full.len() > 2 && full_items > 1000);
 
         layout::TEST_ITEM_CEILING.with(|c| c.set(Some(500)));
         let mut engine = Engine::new();
-        let cut = engine.layout(&book, &LayoutSettings::default());
+        let cut = engine.layout(&book, &LayoutSettings::default()).unwrap();
         layout::TEST_ITEM_CEILING.with(|c| c.set(None));
         let cut_items: usize = cut.iter().map(|p| p.items.len()).sum();
         assert!(!cut.is_empty(), "pages built before the cut are kept");
@@ -4815,13 +4886,13 @@ mod coverage_tests {
         for body in [format!("<p>{spans}</p>"), format!("<p>{long_text}</p>")] {
             let book = book_with(&body, "");
             let mut engine = Engine::new();
-            let full = engine.layout(&book, &LayoutSettings::default());
+            let full = engine.layout(&book, &LayoutSettings::default()).unwrap();
             let full_items: usize = full.iter().map(|p| p.items.len()).sum();
             assert!(full_items > 10_000, "{full_items}");
 
             layout::TEST_ITEM_CEILING.with(|c| c.set(Some(1000)));
             let mut engine = Engine::new();
-            let cut = engine.layout(&book, &LayoutSettings::default());
+            let cut = engine.layout(&book, &LayoutSettings::default()).unwrap();
             layout::TEST_ITEM_CEILING.with(|c| c.set(None));
             let cut_items: usize = cut.iter().map(|p| p.items.len()).sum();
             assert!(!cut.is_empty());
@@ -4892,13 +4963,15 @@ mod coverage_tests {
             // 章ごとは 100 MB、1 回の組版は 20 MB（4 MB の画像 5 枚）まで。
             layout::TEST_DECODE_LIMITS.with(|c| c.set(Some((100_000_000, 20_000_000))));
             let mut engine = Engine::new();
-            let pages = engine.layout(
-                &book,
-                &LayoutSettings {
-                    max_layout_threads: threads,
-                    ..LayoutSettings::default()
-                },
-            );
+            let pages = engine
+                .layout(
+                    &book,
+                    &LayoutSettings {
+                        max_layout_threads: threads,
+                        ..LayoutSettings::default()
+                    },
+                )
+                .unwrap();
             layout::TEST_DECODE_LIMITS.with(|c| c.set(None));
             assert_eq!(
                 drawn(&pages),
@@ -4913,7 +4986,7 @@ mod coverage_tests {
         }
         // 上限が普通なら、12 枚とも描かれる。
         let mut engine = Engine::new();
-        let pages = engine.layout(&book, &LayoutSettings::default());
+        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
         assert_eq!(drawn(&pages), 12);
     }
 
@@ -4932,26 +5005,30 @@ mod coverage_tests {
         let opened = engine.open_book(&path);
         epub::fault::disarm();
         match opened {
-            Err(epub::Error::Panicked(msg)) => assert!(msg.contains("injected fault at open")),
+            Err(e) if e.kind() == ErrorKind::Panicked => {
+                assert!(e.to_string().contains("injected fault at open"))
+            }
             other => panic!("expected Panicked, got {other:?}"),
         }
-        let shown = format!("{}", epub::Error::Panicked("boom".into()));
+        let shown = format!("{}", epub::Error::panicked("boom"));
         assert!(shown.contains("boom"));
 
         let book = engine.open_book(&path).expect("opens once disarmed");
         epub::fault::arm("layout");
-        let pages = engine.layout(&book, &LayoutSettings::default());
+        let failed = engine.layout(&book, &LayoutSettings::default());
         epub::fault::disarm();
         // 章の組版が落ちても、その章は 1 ページの代わりの表示になる（本全体は 0 ページにならない）。
+        let pages = failed.expect("a chapter that panics is replaced, not returned as an error");
         assert_eq!(pages.len(), 1);
         assert!(pages[0].items.is_empty(), "代わりの表示も落ちたときは空白");
-        let errors = engine.take_layout_errors();
-        assert!(!errors.is_empty(), "the caught panic is reported");
-        assert!(errors
-            .iter()
-            .all(|e| e.contains("injected fault at layout")));
-        assert!(engine.take_layout_errors().is_empty());
-        let pages = engine.layout(&book, &LayoutSettings::default());
+        let warnings = engine.take_layout_warnings();
+        assert!(!warnings.is_empty(), "the caught panic is reported");
+        assert!(warnings.iter().all(|w| {
+            w.kind == LayoutWarningKind::ChapterFailed
+                && w.message.contains("injected fault at layout")
+        }));
+        assert!(engine.take_layout_warnings().is_empty());
+        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
         assert!(!pages.is_empty(), "engine is usable after a caught panic");
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
@@ -4976,20 +5053,25 @@ mod coverage_tests {
         };
         let mut engine = Engine::new();
         epub::fault::arm_once("layout");
-        let pages = engine.layout(&book, &settings);
+        let pages = engine.layout(&book, &settings).unwrap();
         epub::fault::disarm();
-        let errors = engine.take_layout_errors();
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].contains("layout_chapter 0"), "{errors:?}");
+        let warnings = engine.take_layout_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].kind, LayoutWarningKind::ChapterFailed);
+        assert_eq!(warnings[0].chapter_index, Some(0));
+        assert!(
+            warnings[0].message.contains("layout_chapter 0"),
+            "{warnings:?}"
+        );
         let chapters: Vec<usize> = pages.iter().map(|p| p.chapter_index).collect();
         assert_eq!(chapters, vec![0, 1, 2], "章ごとに 1 ページ");
         assert!(page_text(&pages[..1]).contains("この章は表示できません"));
         assert!(page_text(&pages[1..2]).contains("二つ目"));
         assert!(page_text(&pages[2..]).contains("三つ目"));
         // 同じ設定で組み直しても、代わりの表示は変わらない（キャッシュされる）。
-        let again = engine.layout(&book, &settings);
+        let again = engine.layout(&book, &settings).unwrap();
         assert_eq!(again.len(), 3);
-        assert!(engine.take_layout_errors().is_empty());
+        assert!(engine.take_layout_warnings().is_empty());
     }
 
     /// 本の中身を解析する公開関数は、中で落ちても呼ぶ側へ panic を出さず、
@@ -5047,7 +5129,7 @@ mod coverage_tests {
         let _ = export_mobi(&book);
         let _ = export_cbz(&book);
         let mut engine = Engine::new();
-        let pages = engine.layout(&book, &settings);
+        let pages = engine.layout(&book, &settings).unwrap();
         let _ = page_labels(&book, &pages);
         epub::fault::disarm();
     }
@@ -5168,7 +5250,7 @@ mod coverage_tests {
         };
         let mut engine = Engine::new();
         cache::FINGERPRINT_CALLS.with(|c| c.set(0));
-        let pages = engine.layout(&book, &settings);
+        let pages = engine.layout(&book, &settings).unwrap();
         let calls = cache::FINGERPRINT_CALLS.with(|c| c.get());
         assert!(pages.len() >= 61, "{}", pages.len());
         assert_eq!(calls, 1, "指紋を {calls} 回計算した（章は 61）");
@@ -5184,9 +5266,9 @@ mod coverage_tests {
                     “Fury said to a\n         mouse, That he\n     ‘Let us\n      both go to\n       law: ";
         let book = book_with(&format!("<pre>{text}</pre><p>{text}</p>"), "");
         let mut engine = Engine::new();
-        let pages = engine.layout(&book, &LayoutSettings::default());
-        let errors = engine.take_layout_errors();
-        assert!(errors.is_empty(), "{errors:?}");
+        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+        let warnings = engine.take_layout_warnings();
+        assert!(warnings.is_empty(), "{warnings:?}");
         assert!(!pages.is_empty());
     }
 
@@ -5197,8 +5279,8 @@ mod coverage_tests {
     fn glyph_offsets_keep_growing_across_a_newline() {
         let book = book_with("<pre>ab\ncd\nef</pre>", "");
         let mut engine = Engine::new();
-        let pages = engine.layout(&book, &LayoutSettings::default());
-        assert!(engine.take_layout_errors().is_empty());
+        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+        assert!(engine.take_layout_warnings().is_empty());
         let offsets: Vec<u32> = pages[0]
             .items
             .iter()
@@ -5211,8 +5293,8 @@ mod coverage_tests {
         assert!(offsets.windows(2).all(|w| w[0] < w[1]), "{offsets:?}");
     }
 
-    /// With no font at all, layout reports an error and returns no
-    /// pages (cosmic-text itself panics with "no default font found").
+    /// With no font at all, layout returns an error and no pages
+    /// (cosmic-text itself panics with "no default font found").
     #[test]
     fn no_fonts_is_an_error_not_a_panic() {
         let book = book_with("<p>本文</p>", "");
@@ -5222,15 +5304,19 @@ mod coverage_tests {
             engine.fonts.system.db_mut().remove_face(id);
         }
         assert!(!engine.has_fonts());
-        assert!(engine.layout(&book, &LayoutSettings::default()).is_empty());
-        assert!(engine
-            .layout_chapter(&book, 0, &LayoutSettings::default())
-            .is_empty());
-        let errors = engine.take_layout_errors();
-        assert!(
-            errors.iter().any(|e| e.contains("no fonts available")),
-            "{errors:?}"
-        );
+        let settings = LayoutSettings::default();
+        for failed in [
+            engine.layout(&book, &settings).map(|_| ()),
+            engine.layout_chapter(&book, 0, &settings).map(|_| ()),
+            engine
+                .layout_chapter_scroll(&book, 0, &settings)
+                .map(|_| ()),
+        ] {
+            let error = failed.expect_err("no fonts is an error");
+            assert_eq!(error.kind(), ErrorKind::NoFonts);
+            assert!(error.to_string().contains("no fonts available"));
+        }
+        assert!(engine.take_layout_warnings().is_empty());
     }
 
     #[test]
@@ -5244,7 +5330,7 @@ mod coverage_tests {
         );
         book.vertical = false;
         let mut engine = Engine::new();
-        let pages = engine.layout(&book, &LayoutSettings::default());
+        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
         let gs: Vec<&GlyphPlacement> = pages
             .iter()
             .flat_map(|p| &p.items)
@@ -5278,7 +5364,7 @@ mod coverage_tests {
             ruby_visible: false,
             ..LayoutSettings::default()
         };
-        let pages = engine.layout(&book, &settings);
+        let pages = engine.layout(&book, &settings).unwrap();
         assert!(!page_text(&pages).contains('か'));
         assert!(page_text(&pages).contains('漢'));
     }
@@ -5294,7 +5380,7 @@ mod coverage_tests {
             writing_mode: Some(WritingMode::Horizontal),
             ..LayoutSettings::default()
         };
-        let pages = engine.layout(&book, &settings);
+        let pages = engine.layout(&book, &settings).unwrap();
         let rects: Vec<&RectPlacement> = pages[0]
             .items
             .iter()
@@ -5325,7 +5411,7 @@ mod coverage_tests {
             "<div class=\"c\"><p>項目</p><p>項目</p></div>             <p><q>外<q>内</q>後</q></p>",
             ".c { counter-reset: item; }              .c p { counter-increment: item; text-indent: 0; }              .c p::before { content: counter(item) \". \"; }              q { quotes: \"「\" \"」\" \"『\" \"』\"; }",
         );
-        let pages = engine.layout(&book, &settings);
+        let pages = engine.layout(&book, &settings).unwrap();
         let text: String = pages
             .iter()
             .flat_map(|p| &p.items)
@@ -5366,6 +5452,7 @@ mod segment_break_tests {
         let mut engine = Engine::new();
         engine
             .layout(&book, &settings)
+            .unwrap()
             .iter()
             .flat_map(|p| &p.items)
             .filter_map(|i| match i {

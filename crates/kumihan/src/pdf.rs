@@ -63,7 +63,7 @@ pub fn open_pdf(path: &Path) -> Result<Book> {
 fn open_pdf_unguarded(path: &Path) -> Result<Book> {
     let meta = std::fs::metadata(path)?;
     if meta.len() > MAX_PDF_BYTES {
-        return Err(Error::LimitExceeded("pdf file bytes"));
+        return Err(Error::limit_exceeded("pdf file bytes"));
     }
     let bytes = std::fs::read(path)?;
     parse_pdf_book(&bytes, path)
@@ -3021,7 +3021,7 @@ pub fn parse_pdf_book(bytes: &[u8], path: &Path) -> Result<Book> {
 
 fn parse_pdf_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
     if !bytes.starts_with(b"%PDF-") {
-        return Err(Error::Unsupported("not a pdf"));
+        return Err(Error::unsupported("not a pdf"));
     }
     // Only the empty password is tried, explicitly: that opens
     // permissions-only (empty user password) encryption, which
@@ -3034,17 +3034,17 @@ fn parse_pdf_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
     let doc = Document::load_mem_with_options(bytes, lopdf::LoadOptions::with_password(""))
         .map_err(|_| {
             if bytes.windows(8).any(|w| w == b"/Encrypt") {
-                Error::Unsupported("encrypted pdf")
+                Error::unsupported("encrypted pdf")
             } else {
-                Error::Unsupported("unreadable pdf")
+                Error::unsupported("unreadable pdf")
             }
         })?;
     let pages = doc.get_pages();
     if pages.is_empty() {
-        return Err(Error::Missing("pdf pages"));
+        return Err(Error::missing("pdf pages"));
     }
     if pages.len() > MAX_PAGES {
-        return Err(Error::LimitExceeded("pdf page count"));
+        return Err(Error::limit_exceeded("pdf page count"));
     }
     let page_ids: Vec<ObjectId> = pages.values().copied().collect();
     let page_index: HashMap<ObjectId, usize> = page_ids
@@ -3107,7 +3107,7 @@ fn parse_pdf_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
         }
         total_text = total_text.saturating_add(lines.iter().map(|l| l.chars().count()).sum());
         if total_text > MAX_TOTAL_TEXT_CHARS {
-            return Err(Error::LimitExceeded("pdf text chars"));
+            return Err(Error::limit_exceeded("pdf text chars"));
         }
 
         // Largest embedded image on the page becomes its
@@ -3139,7 +3139,7 @@ fn parse_pdf_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
         if let Some((bytes, media_type, width, height)) = best {
             total_image_bytes = total_image_bytes.saturating_add(bytes.len());
             if total_image_bytes > MAX_TOTAL_IMAGE_BYTES {
-                return Err(Error::LimitExceeded("total image bytes"));
+                return Err(Error::limit_exceeded("total image bytes"));
             }
             let ext = if media_type == "image/jpeg" {
                 "jpg"
@@ -3178,7 +3178,7 @@ fn parse_pdf_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
         if let Some(svg) = vector_svg(&painted, &vector_defs, page_box) {
             total_image_bytes = total_image_bytes.saturating_add(svg.len());
             if total_image_bytes > MAX_TOTAL_IMAGE_BYTES {
-                return Err(Error::LimitExceeded("total image bytes"));
+                return Err(Error::limit_exceeded("total image bytes"));
             }
             let href = format!("images/page{:04}-vector.svg", index + 1);
             let width = ((page_box.2 - page_box.0).round() as u32).clamp(1, 10_000);
@@ -3846,7 +3846,7 @@ mod tests {
         assert!(svg.contains("fill=\"#ff0000\""), "{svg}");
         // A real user password is never tried or bypassed.
         match parse_pdf_book(&encrypted_pdf(b"secret"), Path::new("enc.pdf")) {
-            Err(Error::Unsupported("encrypted pdf")) => {}
+            Err(e) if e.to_string() == "unsupported: encrypted pdf" => {}
             other => panic!("expected encrypted-pdf error, got {other:?}"),
         }
     }

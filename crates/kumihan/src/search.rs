@@ -18,6 +18,7 @@ use crate::epub::{self, Book, NonLinear};
 
 /// One search hit, positioned by chapter + char offset.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct SearchHit {
     pub chapter_index: usize,
     pub char_offset: usize,
@@ -27,6 +28,7 @@ pub struct SearchHit {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SearchOptions {
     /// Default true (historical behaviour).
     pub case_sensitive: bool,
@@ -65,6 +67,7 @@ impl Default for SearchOptions {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SearchError {
     /// The regex did not compile (message from the regex crate).
     InvalidRegex(String),

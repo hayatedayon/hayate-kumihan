@@ -112,11 +112,11 @@ pub fn open_aozora(path: &Path) -> Result<Book> {
 fn open_aozora_unguarded(path: &Path) -> Result<Book> {
     let metadata = std::fs::metadata(path)?;
     if metadata.len() > MAX_TEXT_BYTES {
-        return Err(Error::LimitExceeded("text file size"));
+        return Err(Error::limit_exceeded("text file size"));
     }
     let bytes = std::fs::read(path)?;
     if bytes.len() as u64 > MAX_TEXT_BYTES {
-        return Err(Error::LimitExceeded("text file size"));
+        return Err(Error::limit_exceeded("text file size"));
     }
     let hint = path.file_stem().map(|stem| stem.to_string_lossy());
     Ok(build(

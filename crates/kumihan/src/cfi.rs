@@ -28,6 +28,7 @@ use crate::epub::{decode_entities, Book, Chapter, BLOCK_TAGS};
 /// A position in a book: chapter index + char offset in that
 /// chapter's plain text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CfiPosition {
     pub chapter_index: usize,
     pub char_offset: usize,
@@ -35,6 +36,7 @@ pub struct CfiPosition {
 
 /// A range between two positions (marker / selection span).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CfiRange {
     pub start: CfiPosition,
     pub end: CfiPosition,

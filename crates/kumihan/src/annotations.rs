@@ -27,6 +27,7 @@ const MAX_TEXT_CHARS: usize = 8192;
 const MAX_CREATED_CHARS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Bookmark {
     /// Host-assigned stable id (UUID etc.).
     pub id: String,
@@ -40,6 +41,7 @@ pub struct Bookmark {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Marker {
     pub id: String,
     /// EPUB range CFI of the marked span.
@@ -53,6 +55,7 @@ pub struct Marker {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AnnotationSet {
     pub version: u32,
     /// `dc:identifier` of the book the set belongs to.
@@ -62,6 +65,7 @@ pub struct AnnotationSet {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AnnotationError {
     /// Malformed JSON or schema violation (message for logs).
     Invalid(String),

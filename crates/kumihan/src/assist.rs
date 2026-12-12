@@ -12,6 +12,7 @@ use std::collections::HashMap;
 // ---------- accessibility tree ----------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum A11yRole {
     Heading,
     Paragraph,
@@ -27,6 +28,7 @@ pub enum A11yRole {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct A11yNode {
     pub role: A11yRole,
     /// Heading level (1-6) for headings, 0 otherwise.
@@ -149,6 +151,7 @@ pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Vec<A11yNode> {
 // ---------- dictionary ----------
 
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct DictionaryLookup {
     pub chapter_index: usize,
     pub char_start: usize,
@@ -448,6 +451,7 @@ pub fn prerender_plan(
 /// durable anchor; chapter/offset and progress are conveniences
 /// for hosts that have not opened the book yet.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ReadingPositionSync {
     pub book_id: Option<String>,
     pub cfi: String,
@@ -461,6 +465,28 @@ pub struct ReadingPositionSync {
 }
 
 impl ReadingPositionSync {
+    /// A position to hand to another device. `progress` is 0.0-1.0
+    /// through the book; `updated_at` is an RFC 3339 timestamp.
+    pub fn new(
+        book_id: Option<String>,
+        cfi: impl Into<String>,
+        chapter_index: usize,
+        char_offset: usize,
+        progress: f64,
+        updated_at: impl Into<String>,
+        device_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            book_id,
+            cfi: cfi.into(),
+            chapter_index,
+            char_offset,
+            progress,
+            updated_at: updated_at.into(),
+            device_id: device_id.into(),
+        }
+    }
+
     pub fn to_json(&self) -> String {
         fn esc(s: &str) -> String {
             let mut out = String::new();

@@ -250,12 +250,12 @@ impl<'a> IonParser<'a> {
                 .bytes
                 .get(self.pos)
                 .filter(|_| self.pos < end)
-                .ok_or(Error::Missing("ion varuint"))?;
+                .ok_or(Error::missing("ion varuint"))?;
             self.pos += 1;
             value = value
                 .checked_shl(7)
                 .and_then(|v| v.checked_add((byte & 0x7f) as u64))
-                .ok_or(Error::LimitExceeded("ion varuint"))?;
+                .ok_or(Error::limit_exceeded("ion varuint"))?;
             if byte & 0x80 != 0 {
                 return Ok(value);
             }
@@ -267,7 +267,7 @@ impl<'a> IonParser<'a> {
             .bytes
             .get(self.pos)
             .filter(|_| self.pos < end)
-            .ok_or(Error::Missing("ion varint"))?;
+            .ok_or(Error::missing("ion varint"))?;
         self.pos += 1;
         let negative = first & 0x40 != 0;
         let mut magnitude = (first & 0x3f) as u64;
@@ -277,12 +277,12 @@ impl<'a> IonParser<'a> {
                     .bytes
                     .get(self.pos)
                     .filter(|_| self.pos < end)
-                    .ok_or(Error::Missing("ion varint"))?;
+                    .ok_or(Error::missing("ion varint"))?;
                 self.pos += 1;
                 magnitude = magnitude
                     .checked_shl(7)
                     .and_then(|v| v.checked_add((byte & 0x7f) as u64))
-                    .ok_or(Error::LimitExceeded("ion varint"))?;
+                    .ok_or(Error::limit_exceeded("ion varint"))?;
                 if byte & 0x80 != 0 {
                     break;
                 }
@@ -296,11 +296,11 @@ impl<'a> IonParser<'a> {
     /// version marker is skipped.
     fn value(&mut self, end: usize, depth: usize) -> Result<Ion> {
         if depth > MAX_ION_DEPTH {
-            return Err(Error::LimitExceeded("ion depth"));
+            return Err(Error::limit_exceeded("ion depth"));
         }
         self.nodes += 1;
         if self.nodes > MAX_ION_NODES {
-            return Err(Error::LimitExceeded("ion node count"));
+            return Err(Error::limit_exceeded("ion node count"));
         }
         if self.bytes.get(self.pos..self.pos + 4) == Some(b"\xe0\x01\x00\xea") {
             self.pos += 4;
@@ -309,7 +309,7 @@ impl<'a> IonParser<'a> {
             .bytes
             .get(self.pos)
             .filter(|_| self.pos < end)
-            .ok_or(Error::Missing("ion value"))?;
+            .ok_or(Error::missing("ion value"))?;
         self.pos += 1;
         let typ = descriptor >> 4;
         let mut len = (descriptor & 0x0f) as usize;
@@ -321,13 +321,13 @@ impl<'a> IonParser<'a> {
         }
         if len == 14 {
             len = usize::try_from(self.var_uint(end)?)
-                .map_err(|_| Error::LimitExceeded("ion length"))?;
+                .map_err(|_| Error::limit_exceeded("ion length"))?;
         }
         let value_end = self
             .pos
             .checked_add(len)
             .filter(|e| *e <= end && *e <= self.bytes.len())
-            .ok_or(Error::Missing("ion value range"))?;
+            .ok_or(Error::missing("ion value range"))?;
         let payload = &self.bytes[self.pos..value_end];
         let result = match typ {
             2 | 3 => {
@@ -339,7 +339,7 @@ impl<'a> IonParser<'a> {
                 0 => 0.0,
                 4 => f32::from_be_bytes(payload.try_into().unwrap_or([0; 4])) as f64,
                 8 => f64::from_be_bytes(payload.try_into().unwrap_or([0; 8])),
-                _ => return Err(Error::Missing("ion float length")),
+                _ => return Err(Error::missing("ion float length")),
             }),
             5 => {
                 // Decimal: VarInt exponent, then a signed
@@ -387,12 +387,12 @@ impl<'a> IonParser<'a> {
             }
             14 => {
                 let annot_len = usize::try_from(self.var_uint(value_end)?)
-                    .map_err(|_| Error::LimitExceeded("ion annotation length"))?;
+                    .map_err(|_| Error::limit_exceeded("ion annotation length"))?;
                 let annot_end = self
                     .pos
                     .checked_add(annot_len)
                     .filter(|e| *e <= value_end)
-                    .ok_or(Error::Missing("ion annotation range"))?;
+                    .ok_or(Error::missing("ion annotation range"))?;
                 let mut annotations = Vec::new();
                 while self.pos < annot_end {
                     annotations.push(self.var_uint(annot_end)?);
@@ -400,7 +400,7 @@ impl<'a> IonParser<'a> {
                 let inner = self.value(value_end, depth + 1)?;
                 Ion::Annotated(annotations, Box::new(inner))
             }
-            _ => return Err(Error::Unsupported("ion type")),
+            _ => return Err(Error::unsupported("ion type")),
         };
         self.pos = value_end;
         Ok(result)
@@ -437,7 +437,7 @@ struct Container {
 /// symbol names (local symbol ID -> name).
 fn parse_container(bytes: &[u8]) -> Result<Container> {
     if bytes.len() < 18 || &bytes[0..4] != b"CONT" {
-        return Err(Error::Missing("KFX CONT container"));
+        return Err(Error::missing("KFX CONT container"));
     }
     let le_u16 = |at: usize| u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap_or([0; 2]));
     let le_u32 =
@@ -447,20 +447,20 @@ fn parse_container(bytes: &[u8]) -> Result<Container> {
     let info_offset = le_u32(10);
     let info_length = le_u32(14);
     if header_len > bytes.len() || info_offset + info_length > bytes.len() {
-        return Err(Error::Missing("kfx container header range"));
+        return Err(Error::missing("kfx container header range"));
     }
     let info = parse_ion(&bytes[info_offset..info_offset + info_length])?;
     let info_int = |id: u64| info.field(id).and_then(Ion::as_int).unwrap_or(0);
     if info_int(F_BC_DRM_SCHEME) != 0 {
-        return Err(Error::Unsupported("DRM-protected KFX"));
+        return Err(Error::unsupported("DRM-protected KFX"));
     }
     if info_int(F_BC_COMPR_TYPE) != 0 {
-        return Err(Error::Unsupported("compressed KFX container"));
+        return Err(Error::unsupported("compressed KFX container"));
     }
     // 負の値は、`as usize` で巨大な値になって足し算が折り返し、範囲の検査をすり抜けるので、
     // 先にエラーにする。
     let position = |id: u64| {
-        usize::try_from(info_int(id)).map_err(|_| Error::Missing("kfx container header range"))
+        usize::try_from(info_int(id)).map_err(|_| Error::missing("kfx container header range"))
     };
     let index_offset = position(F_BC_INDEX_TAB_OFFSET)?;
     let index_length = position(F_BC_INDEX_TAB_LENGTH)?;
@@ -471,11 +471,11 @@ fn parse_container(bytes: &[u8]) -> Result<Container> {
         .is_none_or(|end| end > bytes.len())
         || !index_length.is_multiple_of(24)
     {
-        return Err(Error::Missing("kfx entity index range"));
+        return Err(Error::missing("kfx entity index range"));
     }
     let count = index_length / 24;
     if count == 0 || count > MAX_ENTITIES {
-        return Err(Error::LimitExceeded("kfx entity count"));
+        return Err(Error::limit_exceeded("kfx entity count"));
     }
 
     // Document symbol table: an annotated struct whose field 7
@@ -518,20 +518,20 @@ fn parse_container(bytes: &[u8]) -> Result<Container> {
         let start = header_len
             .checked_add(offset)
             .filter(|s| *s <= bytes.len())
-            .ok_or(Error::Missing("kfx entity range"))?;
+            .ok_or(Error::missing("kfx entity range"))?;
         let end = start
             .checked_add(length)
             .filter(|e| *e <= bytes.len())
-            .ok_or(Error::Missing("kfx entity range"))?;
+            .ok_or(Error::missing("kfx entity range"))?;
         let raw = &bytes[start..end];
         // ENTY envelope: magic, version u16, header length u32,
         // then an Ion struct {compression, drm} before payload.
         if raw.len() < 10 || &raw[0..4] != b"ENTY" {
-            return Err(Error::Missing("kfx ENTY envelope"));
+            return Err(Error::missing("kfx ENTY envelope"));
         }
         let enty_header = u32::from_le_bytes(raw[6..10].try_into().unwrap_or([0; 4])) as usize;
         if enty_header < 10 || enty_header > raw.len() {
-            return Err(Error::Missing("kfx ENTY header range"));
+            return Err(Error::missing("kfx ENTY header range"));
         }
         if let Ok(flags) = parse_ion(&raw[10..enty_header]) {
             if flags
@@ -540,7 +540,7 @@ fn parse_container(bytes: &[u8]) -> Result<Container> {
                 .unwrap_or(0)
                 != 0
             {
-                return Err(Error::Unsupported("DRM-protected KFX"));
+                return Err(Error::unsupported("DRM-protected KFX"));
             }
             if flags
                 .field(F_BC_COMPR_TYPE)
@@ -548,7 +548,7 @@ fn parse_container(bytes: &[u8]) -> Result<Container> {
                 .unwrap_or(0)
                 != 0
             {
-                return Err(Error::Unsupported("compressed KFX entity"));
+                return Err(Error::unsupported("compressed KFX entity"));
             }
         }
         entities.push(Entity {
@@ -591,12 +591,12 @@ impl SymbolRemapper<'_> {
             return Ok(*unified);
         }
         if *self.assigned >= MAX_SYMBOLS {
-            return Err(Error::LimitExceeded("kfx symbol count"));
+            return Err(Error::limit_exceeded("kfx symbol count"));
         }
         let unified = *self.next_id;
         *self.next_id = unified
             .checked_add(1)
-            .ok_or(Error::LimitExceeded("kfx symbol count"))?;
+            .ok_or(Error::limit_exceeded("kfx symbol count"))?;
         *self.assigned += 1;
         self.unnamed.insert(id, unified);
         Ok(unified)
@@ -830,14 +830,14 @@ fn write_ion(out: &mut Vec<u8>, value: &Ion) {
 fn merge_containers(containers: Vec<Container>) -> Result<(Vec<Entity>, HashMap<u64, String>)> {
     let mut containers = containers;
     if containers.len() == 1 {
-        let container = containers.pop().ok_or(Error::Missing("kfx container"))?;
+        let container = containers.pop().ok_or(Error::missing("kfx container"))?;
         return Ok((container.entities, container.symbols));
     }
     let total_entities = containers
         .iter()
         .fold(0usize, |total, c| total.saturating_add(c.entities.len()));
     if total_entities > MAX_ENTITIES {
-        return Err(Error::LimitExceeded("kfx entity count"));
+        return Err(Error::limit_exceeded("kfx entity count"));
     }
     // Unified IDs start above every declared shared table
     // and above the known YJ table, so they cannot collide
@@ -851,7 +851,7 @@ fn merge_containers(containers: Vec<Container>) -> Result<(Vec<Entity>, HashMap<
         .max(851);
     let mut next_id = base
         .checked_add(1)
-        .ok_or(Error::LimitExceeded("kfx symbol count"))?;
+        .ok_or(Error::limit_exceeded("kfx symbol count"))?;
     // Pre-assign every named symbol before any unnamed one,
     // so assignment is deterministic and unnamed IDs never
     // interleave with named ones.
@@ -863,13 +863,13 @@ fn merge_containers(containers: Vec<Container>) -> Result<(Vec<Entity>, HashMap<
         for (_, name) in local {
             if !by_name.contains_key(name) {
                 if by_name.len() >= MAX_SYMBOLS {
-                    return Err(Error::LimitExceeded("kfx symbol count"));
+                    return Err(Error::limit_exceeded("kfx symbol count"));
                 }
                 by_name.insert(name.clone(), next_id);
                 unified_symbols.insert(next_id, name.clone());
                 next_id = next_id
                     .checked_add(1)
-                    .ok_or(Error::LimitExceeded("kfx symbol count"))?;
+                    .ok_or(Error::limit_exceeded("kfx symbol count"))?;
             }
         }
     }
@@ -913,7 +913,7 @@ fn merge_containers(containers: Vec<Container>) -> Result<(Vec<Entity>, HashMap<
             total_bytes = total_bytes
                 .checked_add(data.len())
                 .filter(|total| *total as u64 <= MAX_FILE_BYTES)
-                .ok_or(Error::LimitExceeded("kfx merged entity size"))?;
+                .ok_or(Error::limit_exceeded("kfx merged entity size"))?;
             entities.push(Entity { id, typ, data });
         }
     }
@@ -980,7 +980,7 @@ pub fn open_kfx(path: &Path) -> Result<Book> {
 fn open_kfx_unguarded(path: &Path) -> Result<Book> {
     let meta = std::fs::metadata(path)?;
     if meta.len() > MAX_FILE_BYTES {
-        return Err(Error::LimitExceeded("kfx file size"));
+        return Err(Error::limit_exceeded("kfx file size"));
     }
     let bytes = std::fs::read(path)?;
     parse_kfx_book(&bytes)
@@ -995,7 +995,7 @@ pub fn parse_kfx_book(bytes: &[u8]) -> Result<Book> {
 
 fn parse_kfx_book_unguarded(bytes: &[u8]) -> Result<Book> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(Error::LimitExceeded("kfx file size"));
+        return Err(Error::limit_exceeded("kfx file size"));
     }
     // Voucher-based DRM markers anywhere in the head of the
     // file: reject before trying to interpret ciphertext.
@@ -1003,7 +1003,7 @@ fn parse_kfx_book_unguarded(bytes: &[u8]) -> Result<Book> {
     if head.windows(13).any(|w| w == b"ProtectedData")
         || head.windows(11).any(|w| w == b"drm-voucher")
     {
-        return Err(Error::Unsupported("DRM-protected KFX"));
+        return Err(Error::unsupported("DRM-protected KFX"));
     }
     let container_bytes: Vec<Vec<u8>>;
     let containers: Vec<Container> = if bytes.starts_with(b"PK\x03\x04") {
@@ -1029,20 +1029,20 @@ fn parse_kfx_book_unguarded(bytes: &[u8]) -> Result<Book> {
 fn extract_kfx_zip(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
     use std::io::Read as _;
     let cursor = std::io::Cursor::new(bytes.to_vec());
-    let mut zip = zip::ZipArchive::new(cursor)?;
+    let mut zip = zip::ZipArchive::new(cursor).map_err(Error::zip)?;
     if zip.len() > 10_000 {
-        return Err(Error::LimitExceeded("kfx-zip entry count"));
+        return Err(Error::limit_exceeded("kfx-zip entry count"));
     }
     let mut containers: Vec<Vec<u8>> = Vec::new();
     let mut total = 0usize;
     for i in 0..zip.len() {
-        let mut entry = zip.by_index(i)?;
-        let name = entry.name()?.to_ascii_lowercase();
+        let mut entry = zip.by_index(i).map_err(Error::zip)?;
+        let name = entry.name().map_err(Error::zip)?.to_ascii_lowercase();
         if name.contains("drm-voucher") || name.ends_with(".voucher") {
-            return Err(Error::Unsupported("DRM-protected KFX"));
+            return Err(Error::unsupported("DRM-protected KFX"));
         }
         if entry.size() > MAX_FILE_BYTES {
-            return Err(Error::LimitExceeded("kfx-zip entry size"));
+            return Err(Error::limit_exceeded("kfx-zip entry size"));
         }
         let mut data = Vec::new();
         entry
@@ -1050,23 +1050,23 @@ fn extract_kfx_zip(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
             .take(MAX_FILE_BYTES + 1)
             .read_to_end(&mut data)?;
         if data.len() as u64 > MAX_FILE_BYTES {
-            return Err(Error::LimitExceeded("kfx-zip entry size"));
+            return Err(Error::limit_exceeded("kfx-zip entry size"));
         }
         total = total.saturating_add(data.len());
         if total as u64 > MAX_FILE_BYTES {
-            return Err(Error::LimitExceeded("kfx-zip expanded size"));
+            return Err(Error::limit_exceeded("kfx-zip expanded size"));
         }
         if data.windows(13).any(|w| w == b"ProtectedData")
             || data.windows(11).any(|w| w == b"drm-voucher")
         {
-            return Err(Error::Unsupported("DRM-protected KFX"));
+            return Err(Error::unsupported("DRM-protected KFX"));
         }
         if data.starts_with(b"CONT") {
             containers.push(data);
         }
     }
     if containers.is_empty() {
-        return Err(Error::Unsupported(
+        return Err(Error::unsupported(
             "KFX-ZIP without a CONT container (fragment delivery)",
         ));
     }
@@ -1225,7 +1225,7 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
                             if let Some(text) = item.as_str() {
                                 total_text += text.len();
                                 if total_text > MAX_TEXT_BYTES {
-                                    return Err(Error::LimitExceeded("kfx text size"));
+                                    return Err(Error::limit_exceeded("kfx text size"));
                                 }
                                 texts.push(text.to_string());
                             }
@@ -1308,7 +1308,7 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
         }
         total_image += payload.len();
         if total_image > MAX_TOTAL_IMAGE_BYTES {
-            return Err(Error::LimitExceeded("kfx image size"));
+            return Err(Error::limit_exceeded("kfx image size"));
         }
         let ext = match mime.as_deref() {
             Some("image/png") => "png",
@@ -1376,7 +1376,7 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
         reading_order
     };
     if section_order.len() > MAX_CHAPTERS {
-        return Err(Error::LimitExceeded("kfx chapter count"));
+        return Err(Error::limit_exceeded("kfx chapter count"));
     }
     // Element ID -> chapter index, for navigation targets.
     let mut element_chapter: HashMap<i64, usize> = HashMap::new();
@@ -1418,7 +1418,7 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
         });
     }
     if book.chapters.is_empty() {
-        return Err(Error::Missing("kfx storyline content"));
+        return Err(Error::missing("kfx storyline content"));
     }
 
     // Table of contents from the navigation entity.
@@ -1523,7 +1523,7 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
                         page_spread: None,
                     });
                     if pages.len() > MAX_CHAPTERS {
-                        return Err(Error::LimitExceeded("kfx fixed page count"));
+                        return Err(Error::limit_exceeded("kfx fixed page count"));
                     }
                 }
                 rest = &after[end..];
@@ -2308,7 +2308,7 @@ mod tests {
     fn rejects_drm_kfx() {
         assert!(matches!(
             parse_kfx_book(&fixture(true)),
-            Err(Error::Unsupported(_))
+            Err(e) if e.kind() == crate::ErrorKind::Unsupported
         ));
     }
 
@@ -2322,12 +2322,12 @@ mod tests {
         ]);
         assert!(matches!(
             parse_kfx_book(&voucher),
-            Err(Error::Unsupported(_))
+            Err(e) if e.kind() == crate::ErrorKind::Unsupported
         ));
         let no_container = make_zip(&[("readme.txt", b"hello")]);
         assert!(matches!(
             parse_kfx_book(&no_container),
-            Err(Error::Unsupported(_))
+            Err(e) if e.kind() == crate::ErrorKind::Unsupported
         ));
     }
 
@@ -2516,7 +2516,7 @@ mod tests {
         ]);
         assert!(matches!(
             parse_kfx_book(&voucher),
-            Err(Error::Unsupported(_))
+            Err(e) if e.kind() == crate::ErrorKind::Unsupported
         ));
         let protected = make_zip(&[
             ("book.kfx", &head),
@@ -2525,12 +2525,12 @@ mod tests {
         ]);
         assert!(matches!(
             parse_kfx_book(&protected),
-            Err(Error::Unsupported(_))
+            Err(e) if e.kind() == crate::ErrorKind::Unsupported
         ));
         let drm_fragment = make_zip(&[("book.kfx", &head), ("body.kfx", &fixture(true))]);
         assert!(matches!(
             parse_kfx_book(&drm_fragment),
-            Err(Error::Unsupported(_))
+            Err(e) if e.kind() == crate::ErrorKind::Unsupported
         ));
 
         // A broken fragment is an error, not a silently
@@ -2650,7 +2650,7 @@ mod tests {
         let half = MAX_ENTITIES / 2 + 1;
         assert!(matches!(
             merge_containers(vec![fragment(half), fragment(half)]),
-            Err(Error::LimitExceeded(_))
+            Err(e) if e.kind() == crate::ErrorKind::LimitExceeded
         ));
     }
 
@@ -2735,8 +2735,12 @@ mod tests {
                     }
                 }
             }
-            if let Err(Error::Panicked(message)) = parse_kfx_book(&data) {
-                panic!("round {round}: {message}");
+            if let Err(error) = parse_kfx_book(&data) {
+                assert_ne!(
+                    error.kind(),
+                    crate::ErrorKind::Panicked,
+                    "round {round}: {error}"
+                );
             }
         }
     }

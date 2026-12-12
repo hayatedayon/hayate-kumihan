@@ -286,6 +286,8 @@ fn item_box(item: &DisplayItem) -> (f32, f32, f32, f32) {
         ),
         DisplayItem::Rect(r) => (r.x, r.y, r.w, r.h),
         DisplayItem::Image(img) => (img.x, img.y, img.w, img.h),
+        // An item kind this renderer does not know has no box to draw.
+        _ => (0.0, 0.0, 0.0, 0.0),
     }
 }
 
@@ -328,6 +330,7 @@ fn item_effects(item: &DisplayItem) -> ItemEffects {
             img.mask().cloned(),
             img.mask_image().cloned(),
         ),
+        _ => (Vec::new(), None, None, Vec::new(), None, None, None),
     }
 }
 
@@ -346,6 +349,7 @@ fn shift_item(item: &DisplayItem, dx: f32, dy: f32) -> DisplayItem {
             img.x += dx;
             img.y += dy;
         }
+        _ => {}
     }
     item
 }
@@ -831,6 +835,7 @@ impl Renderer {
             DisplayItem::Glyph(g) => self.draw_glyph(fonts, pixmap, g),
             DisplayItem::Rect(r) => draw_rect(pixmap, r),
             DisplayItem::Image(img) => draw_image(pixmap, img),
+            _ => {}
         }
     }
 }
@@ -1020,27 +1025,23 @@ mod tests {
                 "../../kumihan/tests/fonts/HayateTestSerif.ttf"
             ))
             .expect("test font")
+            .families
             .remove(0);
-        let book = Book {
-            chapters: vec![Chapter {
-                href: "OEBPS/chap1.xhtml".to_string(),
-                xhtml: format!("<html><body><p>{body}</p></body></html>"),
-                linear: true,
-                ..Default::default()
-            }],
-            vertical: true,
-            ..Default::default()
-        };
-        let settings = LayoutSettings {
-            page_width: 400.0,
-            page_height: 600.0,
-            margin: 40.0,
-            font_size: 40.0,
-            font_family: family,
-            max_layout_threads: 1,
-            ..LayoutSettings::default()
-        };
-        let page = engine.layout(&book, &settings).remove(0);
+        let mut chapter = Chapter::default();
+        chapter.href = "OEBPS/chap1.xhtml".to_string();
+        chapter.xhtml = format!("<html><body><p>{body}</p></body></html>");
+        chapter.linear = true;
+        let mut book = Book::default();
+        book.chapters = vec![chapter];
+        book.vertical = true;
+        let mut settings = LayoutSettings::default();
+        settings.page_width = 400.0;
+        settings.page_height = 600.0;
+        settings.margin = 40.0;
+        settings.font_size = 40.0;
+        settings.font_family = family;
+        settings.max_layout_threads = 1;
+        let page = engine.layout(&book, &settings).expect("layout").remove(0);
         (engine, page)
     }
 

@@ -15,6 +15,7 @@ use crate::{LayoutSettings, WritingMode};
 /// right-to-left (first page on the right); horizontal books
 /// open left-to-right.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SpreadDirection {
     RightToLeft,
     LeftToRight,
@@ -32,6 +33,7 @@ impl SpreadDirection {
 
 /// Parameters for [`spread_layout`].
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct SpreadOptions {
     pub page_width: f32,
     pub page_height: f32,
@@ -57,6 +59,7 @@ impl Default for SpreadOptions {
 /// One page placed inside a spread (spread-space coordinates,
 /// origin top-left, total width `2 * page_width + gutter`).
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct SpreadPlacement {
     pub page_index: usize,
     /// True when the page sits on the left half.
@@ -69,6 +72,7 @@ pub struct SpreadPlacement {
 
 /// One spread: up to two facing pages.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct Spread {
     pub index: usize,
     pub left_page: Option<usize>,
@@ -143,6 +147,7 @@ pub fn spread_for_page(spreads: &[Spread], page_index: usize) -> Option<usize> {
 
 /// Reading position expressed as fractions and remaining counts.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct ReadingProgress {
     pub chapter_index: usize,
     pub char_offset: usize,
@@ -265,6 +270,7 @@ pub fn reading_progress_with(
 
 /// Where a page label came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PageLabelSource {
     /// Print page number from the EPUB page-list (incremented
     /// numerically between listed breaks when possible).
@@ -276,6 +282,7 @@ pub enum PageLabelSource {
 
 /// Display label for one laid-out page.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct PageLabel {
     pub page_index: usize,
     pub label: String,
@@ -367,6 +374,7 @@ fn increment_label(label: &str, delta: usize) -> Option<String> {
 
 /// Built-in colour themes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ThemePreset {
     White,
     Sepia,
@@ -378,6 +386,7 @@ pub enum ThemePreset {
 /// apply to [`LayoutSettings`]; `link`/`highlight` are for the
 /// host's own chrome and marker colours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Theme {
     pub name: &'static str,
     pub text: [u8; 4],
@@ -438,6 +447,23 @@ impl ThemePreset {
 }
 
 impl Theme {
+    /// A custom theme. Colours are RGBA.
+    pub fn new(
+        name: &'static str,
+        text: [u8; 4],
+        background: [u8; 4],
+        link: [u8; 4],
+        highlight: [u8; 4],
+    ) -> Self {
+        Self {
+            name,
+            text,
+            background,
+            link,
+            highlight,
+        }
+    }
+
     /// Apply text/background colours to layout settings,
     /// overriding book CSS colours so the theme is coherent.
     pub fn apply(&self, settings: &mut LayoutSettings) {
@@ -453,6 +479,7 @@ impl Theme {
 /// as one set, so a host's "small / standard / large" picker
 /// stays coherent instead of scaling one value alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TypographyPreset {
     Small,
     Standard,
@@ -465,6 +492,7 @@ pub enum TypographyPreset {
 /// the actual page width so the same preset reads the same on
 /// a phone-sized page and a desktop-sized one.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct Typography {
     pub name: &'static str,
     pub font_size: f32,
@@ -522,6 +550,16 @@ impl TypographyPreset {
 }
 
 impl Typography {
+    /// A custom typography set (see the field docs for the units).
+    pub fn new(name: &'static str, font_size: f32, line_pitch_ratio: f32, margin: f32) -> Self {
+        Self {
+            name,
+            font_size,
+            line_pitch_ratio,
+            margin,
+        }
+    }
+
     /// Apply font size, line pitch and margin to layout
     /// settings, scaled by page width against the 1200px
     /// reference. Page size, writing mode, theme colours and
@@ -541,6 +579,7 @@ impl Typography {
 /// Capture it before changing settings, then find the page
 /// containing it in the new layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ReadingAnchor {
     pub chapter_index: usize,
     pub char_offset: usize,
@@ -576,6 +615,7 @@ impl ReadingAnchor {
 /// offsets into the chapter plain text so the host can
 /// highlight while speaking.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct SpeechSegment {
     pub chapter_index: usize,
     pub char_start: usize,
@@ -683,6 +723,7 @@ pub fn speech_segments_text(plain: &str, chapter_index: usize) -> Vec<SpeechSegm
 
 /// Selection plus surrounding context for dictionary lookup.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct DictionaryContext {
     pub chapter_index: usize,
     pub selection_start: usize,
@@ -742,6 +783,7 @@ pub fn dictionary_context(
 /// long enough to read but not so long the reader was away,
 /// and only at plausible speeds.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct ReadingPace {
     pub chars_per_minute: f32,
     pub chars_per_page: f32,
@@ -934,6 +976,7 @@ impl Theme {
 /// settings. The host turns this into a concrete
 /// `page_width`; the core only carries the choice in presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PageWidthMode {
     /// The book's own shape.
     Book,
@@ -948,6 +991,7 @@ pub enum PageWidthMode {
 /// switching presets never changes brightness or per-book
 /// choices. Lengths are in the host's display units.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct DisplayValues {
     pub font_family: String,
     /// Installed-font family chosen on this device; wins over
@@ -963,6 +1007,38 @@ pub struct DisplayValues {
     pub page_width: PageWidthMode,
     pub spread: bool,
     pub show_ruby: bool,
+}
+
+impl Default for DisplayValues {
+    /// Hayate Reader's initial display values: the book's own
+    /// font, 18 px text at line height 1.8, 32 px margins, no
+    /// gutter, the book's page width, single pages, ruby shown.
+    fn default() -> Self {
+        Self {
+            font_family: String::new(),
+            custom_font: String::new(),
+            font_size: 18.0,
+            line_height: 1.8,
+            letter_spacing_em: 0.0,
+            margin: 32.0,
+            gutter: 0.0,
+            page_width: PageWidthMode::Book,
+            spread: false,
+            show_ruby: true,
+        }
+    }
+}
+
+impl DisplayPreset {
+    /// A named preset. Use [`normalize_display_preset_name`] on
+    /// `name` first when it comes from user input.
+    pub fn new(id: impl Into<String>, name: impl Into<String>, values: DisplayValues) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            values,
+        }
+    }
 }
 
 impl DisplayValues {
@@ -999,6 +1075,7 @@ impl DisplayValues {
 /// narrow margins; "technical": sans, single page, wide
 /// line height).
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct DisplayPreset {
     pub id: String,
     pub name: String,
@@ -1306,6 +1383,7 @@ pub fn joins_spread(mode: WritingMode, gutter: f32) -> bool {
 /// the measured chapters), so the total settles as layout
 /// catches up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BookPosition {
     /// Page in the whole book, 0-based, clamped into range.
     pub current_page: usize,

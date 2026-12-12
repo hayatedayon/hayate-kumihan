@@ -100,6 +100,7 @@ pub fn toc_path_at(book: &Book, chapter_index: usize, char_offset: usize) -> Vec
 
 /// Per-chapter character counts.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ChapterStats {
     pub chapter_index: usize,
     pub href: String,
@@ -112,6 +113,7 @@ pub struct ChapterStats {
 
 /// Whole-book statistics for library / progress displays.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct BookStats {
     pub chapters: Vec<ChapterStats>,
     /// Characters in linear chapters (the reading flow).
@@ -239,6 +241,7 @@ fn inline_text(inline: &Inline) -> &str {
 
 /// Whether a link stays inside the book or leaves it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LinkKind {
     Internal,
     External,
@@ -246,6 +249,7 @@ pub enum LinkKind {
 
 /// One link occurrence in reading order.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct BookLink {
     pub chapter_index: usize,
     pub char_offset: usize,
@@ -359,6 +363,7 @@ fn resolve_internal_target(book: &Book, href: &str) -> (Option<usize>, Option<us
 /// One image occurrence with its alternative text, for
 /// accessibility listings and image galleries.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ChapterImage {
     pub chapter_index: usize,
     pub char_offset: usize,
@@ -445,6 +450,7 @@ pub fn image_only_chapters(book: &Book) -> Vec<usize> {
 
 /// One fixed-layout page placed inside a spread viewport.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct FixedPagePlacement {
     /// Index into `Book::fixed_layout_pages`.
     pub page_index: usize,
@@ -459,6 +465,7 @@ pub struct FixedPagePlacement {
 
 /// A spread of fixed-layout pages fitted into a viewport.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct FixedSpread {
     pub placements: Vec<FixedPagePlacement>,
 }
@@ -469,6 +476,7 @@ pub struct FixedSpread {
 /// one page, page-turn direction reversed against the book's
 /// declaration).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FixedSpreadOptions {
     /// First page (cover) stands alone before pairing starts.
     pub cover_alone: bool,
@@ -697,6 +705,7 @@ pub fn fixed_layout_spreads_with_options(
 /// How a fixed-layout book fills the viewport, as a reading app
 /// can offer it per book (Hayate Reader does).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FixedViewMode {
     /// Whole page (or spread) fitted inside the viewport:
     /// [`fixed_layout_spreads_with_options`].
@@ -1009,6 +1018,7 @@ fn fixed_page_image_alt(book: &Book, page: &FixedLayoutPage, href: &str) -> Stri
 
 /// Playback position inside a media overlay at a given time.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct OverlayPosition {
     pub chapter_index: usize,
     /// Index of the active clip inside its overlay.

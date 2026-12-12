@@ -25,6 +25,7 @@ const MAX_CHAPTERS: usize = 5_000;
 
 /// One chapter's identity, without its body.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ChapterInfo {
     pub href: String,
     pub linear: bool,
@@ -40,6 +41,7 @@ pub struct ChapterInfo {
 
 /// Book structure read without chapter bodies or images.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct BookInfo {
     pub title: String,
     pub metadata: Metadata,
@@ -62,7 +64,7 @@ impl BookInfo {
             let chapter = self
                 .chapters
                 .get(chapter_index)
-                .ok_or(Error::Missing("chapter index out of range"))?;
+                .ok_or(Error::missing("chapter index out of range"))?;
             let bytes = load_book_resource(path, &chapter.href)?;
             Ok(String::from_utf8_lossy(&bytes).into_owned())
         })
@@ -78,15 +80,15 @@ pub fn load_book_resource(path: &Path, href: &str) -> Result<Vec<u8>> {
 
 fn load_book_resource_unguarded(path: &Path, href: &str) -> Result<Vec<u8>> {
     let file = std::fs::File::open(path)?;
-    let mut zip = zip::ZipArchive::new(file)?;
+    let mut zip = zip::ZipArchive::new(file).map_err(Error::zip)?;
     if zip.len() > MAX_ENTRIES {
-        return Err(Error::LimitExceeded("zip entry count"));
+        return Err(Error::limit_exceeded("zip entry count"));
     }
     let mut entry = zip
         .by_name(href)
-        .map_err(|_| Error::Missing("resource not found"))?;
+        .map_err(|_| Error::missing("resource not found"))?;
     if entry.size() > MAX_RESOURCE_BYTES {
-        return Err(Error::LimitExceeded("resource size"));
+        return Err(Error::limit_exceeded("resource size"));
     }
     let mut bytes = Vec::with_capacity(entry.size() as usize);
     entry
@@ -94,7 +96,7 @@ fn load_book_resource_unguarded(path: &Path, href: &str) -> Result<Vec<u8>> {
         .take(MAX_RESOURCE_BYTES + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_RESOURCE_BYTES {
-        return Err(Error::LimitExceeded("resource size"));
+        return Err(Error::limit_exceeded("resource size"));
     }
     Ok(bytes)
 }
@@ -106,14 +108,14 @@ fn read_entry_text<R: Read + std::io::Seek>(
 ) -> Result<String> {
     let mut entry = zip
         .by_name(name)
-        .map_err(|_| Error::Missing("entry not found"))?;
+        .map_err(|_| Error::missing("entry not found"))?;
     if entry.size() > cap {
-        return Err(Error::LimitExceeded("entry size"));
+        return Err(Error::limit_exceeded("entry size"));
     }
     let mut bytes = Vec::with_capacity(entry.size() as usize);
     entry.by_ref().take(cap + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > cap {
-        return Err(Error::LimitExceeded("entry size"));
+        return Err(Error::limit_exceeded("entry size"));
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
@@ -145,9 +147,9 @@ fn open_book_info_unguarded(path: &Path) -> Result<BookInfo> {
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     let file = std::fs::File::open(path)?;
-    let mut zip = zip::ZipArchive::new(file)?;
+    let mut zip = zip::ZipArchive::new(file).map_err(Error::zip)?;
     if zip.len() > MAX_ENTRIES {
-        return Err(Error::LimitExceeded("zip entry count"));
+        return Err(Error::limit_exceeded("zip entry count"));
     }
     let entry_count = zip.len();
     let fingerprint = crate::shared::shared_fingerprint_of_file(path);
@@ -165,7 +167,7 @@ fn comic_info<R: Read + std::io::Seek>(
     let mut images: Vec<String> = Vec::new();
     let mut comic_info_name: Option<String> = None;
     for i in 0..zip.len() {
-        let entry = zip.by_index(i)?;
+        let entry = zip.by_index(i).map_err(Error::zip)?;
         let name = entry.name().map(|n| n.into_owned()).unwrap_or_default();
         let lower = name.to_ascii_lowercase();
         if lower.ends_with("comicinfo.xml") {
@@ -288,7 +290,7 @@ fn epub_info<R: Read + std::io::Seek>(
                 _ => {}
             }
         }
-        found.ok_or(Error::Missing("container rootfile"))?
+        found.ok_or(Error::missing("container rootfile"))?
     };
     let opf = read_entry_text(zip, &opf_path, MAX_OPF_BYTES)?;
 

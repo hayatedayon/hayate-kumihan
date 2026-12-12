@@ -60,10 +60,8 @@ fn percent_sign_before_a_multibyte_char_does_not_panic() {
 #[test]
 fn markdown_link_with_percent_and_multibyte_does_not_panic() {
     let md = "# 題\n\n[x](%aé)\n\n![y](%aé)\n\n本文です。\n";
-    let settings = LayoutSettings {
-        max_layout_threads: 1,
-        ..small_settings()
-    };
+    let mut settings = small_settings();
+    settings.max_layout_threads = 1;
     let (book, pages, errors, _) = open_and_layout("md", "md", md.as_bytes(), &settings);
     assert!(book.is_ok());
     assert!(!pages.is_empty(), "{errors:?}");
@@ -466,12 +464,10 @@ fn svg_with_a_huge_text_is_not_drawn() {
 
 fn laid_out_at(tag: &str, body: &str, page: f32) -> (usize, Vec<String>) {
     let epub = single_chapter_epub("t", "", body);
-    let settings = LayoutSettings {
-        page_width: page,
-        page_height: page,
-        max_layout_threads: 1,
-        ..LayoutSettings::default()
-    };
+    let mut settings = LayoutSettings::default();
+    settings.page_width = page;
+    settings.page_height = page;
+    settings.max_layout_threads = 1;
     let (book, pages, errors, _) = open_and_layout(tag, "epub", &epub, &settings);
     assert!(book.is_ok(), "{tag}: {:?}", book.err());
     (pages.len(), errors)
@@ -539,13 +535,11 @@ fn timed_layout(
 fn a_table_with_many_rows_is_laid_out_in_reasonable_time() {
     for (writing, settings) in [
         ("horizontal", small_settings()),
-        (
-            "vertical",
-            LayoutSettings {
-                writing_mode: Some(WritingMode::Vertical),
-                ..small_settings()
-            },
-        ),
+        ("vertical", {
+            let mut settings = small_settings();
+            settings.writing_mode = Some(WritingMode::Vertical);
+            settings
+        }),
     ] {
         scaling::assert_not_quadratic(&format!("表の行数（{writing}）"), 8_000, |rows| {
             let body = format!(

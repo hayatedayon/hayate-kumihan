@@ -25,6 +25,7 @@ const MAX_CACHED_PAGES: usize = 200_000;
 
 /// One cached page boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CachedPage {
     pub chapter_index: usize,
     pub char_start: usize,
@@ -34,6 +35,7 @@ pub struct CachedPage {
 
 /// Page boundaries for one (book, settings) pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PaginationCache {
     pub version: u32,
     pub book_fingerprint: u64,
@@ -42,6 +44,7 @@ pub struct PaginationCache {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CacheError {
     Invalid(String),
     UnsupportedVersion(u32),

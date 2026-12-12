@@ -254,20 +254,18 @@ fn every_sample_can_be_typeset_vertically_and_horizontally() {
     const MAX_PAGES: usize = 100_000;
     let mut engine = Engine::new();
     let font = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fonts/HayateTestSerif.ttf");
-    let family = engine.load_user_font_file(font).unwrap().remove(0);
+    let family = engine.load_user_font_file(font).unwrap().families.remove(0);
     let corpus = corpus();
     for case in corpus["cases"].as_array().unwrap() {
         let name = case["name"].as_str().unwrap();
         let book = open_case(case);
         for mode in [WritingMode::Vertical, WritingMode::Horizontal] {
-            let settings = LayoutSettings {
-                font_family: family.clone(),
-                writing_mode: Some(mode),
-                ..LayoutSettings::default()
-            };
-            let pages = engine.layout(&book, &settings);
+            let mut settings = LayoutSettings::default();
+            settings.font_family = family.clone();
+            settings.writing_mode = Some(mode);
+            let pages = engine.layout(&book, &settings).unwrap();
             assert!(
-                engine.take_layout_errors().is_empty(),
+                engine.take_layout_warnings().is_empty(),
                 "{name}: {mode:?}: layout error"
             );
             assert!(

@@ -101,10 +101,12 @@ impl fmt::Debug for GlyphFlags {
 
 /// 字体の太さ。CSS の `font-weight` と同じ 1〜1000 の数（標準が 400、太字が 700）。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[allow(clippy::exhaustive_structs, reason = "a weight is one number")]
 pub struct FontWeight(pub u16);
 
 /// 字形の画像の種類。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum GlyphImageKind {
     /// 濃さだけの画像（1 画素 1 バイト）。描画器が文字の色で塗る。
     Mask,
@@ -114,6 +116,7 @@ pub enum GlyphImageKind {
 
 /// [`Fonts::glyph_image`] が返す字形の画像。
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub struct GlyphImage {
     pub kind: GlyphImageKind,
     /// 字形の原点から画像の左端までの距離（右が正）。
@@ -224,7 +227,7 @@ mod tests {
         use crate::{formats::parse_markdown_book, Engine, LayoutSettings};
         let mut engine = Engine::new();
         let book = parse_markdown_book("# Title\n\nHello, world.", "t");
-        let pages = engine.layout(&book, &LayoutSettings::default());
+        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
         let fonts = engine.fonts_mut();
         let mut masks = 0;
         for item in pages.iter().flat_map(|page| &page.items) {

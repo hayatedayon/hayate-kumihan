@@ -70,6 +70,7 @@ pub struct StyleSheet {
 
 /// One `@counter-style` definition.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct CounterStyle {
     pub system: String,
     pub symbols: Vec<String>,
@@ -83,6 +84,7 @@ pub struct CounterStyle {
 
 /// One `@page` rule.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct PageRule {
     /// Page selector as written (`:first`, `chapter`, ...),
     /// `None` for the plain `@page`.
@@ -96,6 +98,7 @@ pub struct PageRule {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Position {
     #[default]
     Static,
@@ -108,6 +111,7 @@ pub enum Position {
 /// One `transform` function. Translate carries (px, %, px, %)
 /// for x/y so percentage translates resolve against the box.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum TransformFn {
     Translate(f32, f32, f32, f32),
     Rotate(f32),
@@ -117,6 +121,7 @@ pub enum TransformFn {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct FontFace {
     pub family: String,
     /// Raw `src` URL (first `url(...)`), unresolved.
@@ -408,6 +413,7 @@ fn nth_matches(a: i32, b: i32, index: usize) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum TextAlign {
     #[default]
     Start,
@@ -417,6 +423,7 @@ pub enum TextAlign {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Clear {
     #[default]
     None,
@@ -426,6 +433,7 @@ pub enum Clear {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Float {
     #[default]
     None,
@@ -434,6 +442,7 @@ pub enum Float {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum TextTransform {
     #[default]
     None,
@@ -445,6 +454,7 @@ pub enum TextTransform {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum WhiteSpace {
     #[default]
     Normal,
@@ -455,6 +465,7 @@ pub enum WhiteSpace {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Display {
     #[default]
     Block,
@@ -470,6 +481,7 @@ pub enum Display {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum FlexDirection {
     #[default]
     Row,
@@ -479,6 +491,7 @@ pub enum FlexDirection {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum JustifyContent {
     #[default]
     Start,
@@ -490,6 +503,7 @@ pub enum JustifyContent {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum AlignItems {
     #[default]
     Stretch,
@@ -501,6 +515,7 @@ pub enum AlignItems {
 
 /// One grid track size (`grid-template-columns` / `-rows`).
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum TrackSize {
     /// Fixed px.
     Px(f32),
@@ -514,6 +529,7 @@ pub enum TrackSize {
 
 /// Fully resolved style for one element in context.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ComputedStyle {
     /// Absolute font size in px.
     pub font_size: f32,
@@ -984,6 +1000,7 @@ impl Default for ComputedStyle {
 
 /// Context for resolving relative lengths.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct ResolveContext {
     /// Settings base font size: `rem` and the root element's `em`.
     pub root_font_size: f32,

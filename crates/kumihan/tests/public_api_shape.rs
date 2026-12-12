@@ -1,0 +1,96 @@
+//! The public API as a caller outside the crate sees it.
+//!
+//! This is a separate crate, so `#[non_exhaustive]` applies here as it does
+//! to a user: every type a caller has to build must have a way to build it
+//! (a `Default`, a `new` or another constructor), and a `match` on an enum
+//! must compile with a wildcard arm.
+
+use hayate_kumihan::reading::{DisplayPreset, DisplayValues, Theme, Typography};
+use hayate_kumihan::{
+    Book, Chapter, DisplayItem, Engine, Error, ErrorKind, FixedSpreadOptions, Highlight,
+    LayoutSettings, OpenOptions, Page, SearchOptions,
+};
+
+#[test]
+fn input_types_are_built_from_default_and_assignment() {
+    let mut settings = LayoutSettings::default();
+    settings.font_size = 36.0;
+    settings.page_width = 900.0;
+    assert_eq!(settings.font_size, 36.0);
+
+    let mut open = OpenOptions::default();
+    open.rendition_index = Some(0);
+    let mut search = SearchOptions::default();
+    search.regex = true;
+    let mut spread = FixedSpreadOptions::default();
+    spread.shifted = true;
+    let _ = (open, search, spread);
+
+    let highlight = Highlight::new(1, 2, 3, [255, 235, 120, 255]);
+    assert_eq!(highlight.char_end, 3);
+}
+
+#[test]
+fn output_types_a_test_needs_to_build_have_a_way() {
+    let mut page = Page::new(600.0, 800.0);
+    page.chapter_index = 2;
+    assert!(page.items.is_empty());
+
+    let mut book = Book::default();
+    book.title = "t".to_string();
+    let mut chapter = Chapter::default();
+    chapter.xhtml = "<p>x</p>".to_string();
+    book.chapters.push(chapter);
+    assert_eq!(book.chapters.len(), 1);
+}
+
+#[test]
+fn reading_values_a_host_stores_can_be_built() {
+    let theme = Theme::new(
+        "night",
+        [1, 1, 1, 255],
+        [0, 0, 0, 255],
+        [2, 2, 2, 255],
+        [3, 3, 3, 255],
+    );
+    let typography = Typography::new("mine", 40.0, 1.8, 80.0);
+    let preset = DisplayPreset::new("id", "name", DisplayValues::default());
+    assert_eq!(theme.name, "night");
+    assert_eq!(typography.font_size, 40.0);
+    assert_eq!(preset.name, "name");
+}
+
+fn describe_kind(kind: ErrorKind) -> &'static str {
+    match kind {
+        ErrorKind::Io => "io",
+        ErrorKind::Corrupt => "corrupt",
+        _ => "something else",
+    }
+}
+
+fn describe_item(item: &DisplayItem) -> &'static str {
+    match item {
+        DisplayItem::Glyph(_) => "glyph",
+        DisplayItem::Rect(_) => "rect",
+        _ => "something else",
+    }
+}
+
+#[test]
+fn an_enum_match_needs_a_wildcard_arm() {
+    let error: Error = std::io::Error::from(std::io::ErrorKind::NotFound).into();
+    assert_eq!(describe_kind(error.kind()), "io");
+    assert_eq!(describe_kind(ErrorKind::NoFonts), "something else");
+    let page = Page::new(1.0, 1.0);
+    assert!(page.items.iter().map(describe_item).next().is_none());
+}
+
+#[test]
+fn the_main_types_are_send_and_sync() {
+    fn assert<T: Send + Sync>() {}
+    assert::<Engine>();
+    assert::<Book>();
+    assert::<Page>();
+    assert::<LayoutSettings>();
+    assert::<Error>();
+}

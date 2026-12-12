@@ -9,55 +9,7 @@ use std::io::{Read, Seek};
 use std::path::Path;
 use std::sync::Arc;
 
-#[derive(Debug)]
-pub enum Error {
-    Io(std::io::Error),
-    Zip(zip::result::ZipError),
-    Xml(quick_xml::Error),
-    Missing(&'static str),
-    /// A resource limit for untrusted input was exceeded
-    /// (see docs/security.md for the limit table).
-    LimitExceeded(&'static str),
-    /// A recognised but deliberately unsupported feature,
-    /// e.g. DRM-encrypted MOBI/AZW3.
-    Unsupported(&'static str),
-    /// A parser or decoder panicked on this input. The panic was
-    /// caught at the public entry point; the message is the panic
-    /// payload (or a placeholder when it was not a string).
-    Panicked(String),
-}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Error::Io(e) => write!(f, "io: {e}"),
-            Error::Zip(e) => write!(f, "zip: {e}"),
-            Error::Xml(e) => write!(f, "xml: {e}"),
-            Error::Missing(what) => write!(f, "missing: {what}"),
-            Error::LimitExceeded(what) => write!(f, "limit exceeded: {what}"),
-            Error::Unsupported(what) => write!(f, "unsupported: {what}"),
-            Error::Panicked(msg) => write!(f, "internal error (panic caught): {msg}"),
-        }
-    }
-}
-impl std::error::Error for Error {}
-impl From<std::io::Error> for Error {
-    fn from(e: std::io::Error) -> Self {
-        Error::Io(e)
-    }
-}
-impl From<zip::result::ZipError> for Error {
-    fn from(e: zip::result::ZipError) -> Self {
-        Error::Zip(e)
-    }
-}
-impl From<quick_xml::Error> for Error {
-    fn from(e: quick_xml::Error) -> Self {
-        Error::Xml(e)
-    }
-}
-
-pub type Result<T> = std::result::Result<T, Error>;
+pub use crate::error::{Error, ErrorKind, Result};
 
 /// Text of a panic payload (`&str` or `String`), for error
 /// messages.
@@ -85,7 +37,7 @@ pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 pub(crate) fn guard<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(result) => result,
-        Err(payload) => Err(Error::Panicked(panic_message(payload.as_ref()))),
+        Err(payload) => Err(Error::panicked(panic_message(payload.as_ref()))),
     }
 }
 
@@ -101,14 +53,10 @@ pub(crate) fn guarded_default<T: Default>(f: impl FnOnce() -> T) -> T {
     guarded(T::default, f)
 }
 
-/// エラーが文字列の `Result` を返す公開関数を守る。パニックは `Err` にする。
-pub(crate) fn guard_string<T>(
-    f: impl FnOnce() -> std::result::Result<T, String>,
-) -> std::result::Result<T, String> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-        Ok(result) => result,
-        Err(payload) => Err(format!("panicked: {}", panic_message(payload.as_ref()))),
-    }
+/// 失敗を文字列で返す内部の処理（`export`・`calibre` など）を `guard` で守り、
+/// 失敗は `Error::from_text` で種類をつけて返す。パニックは `ErrorKind::Panicked` になる。
+pub(crate) fn guard_text<T>(f: impl FnOnce() -> std::result::Result<T, String>) -> Result<T> {
+    guard(|| f().map_err(Error::from_text))
 }
 
 /// Test-only fault injection: makes a chosen entry point panic, to
@@ -155,6 +103,10 @@ pub(crate) mod fault {
 /// [`crate::reading::reading_progress_with`] (progress), and must
 /// be the same in all three for a book to be counted one way.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[allow(
+    clippy::exhaustive_enums,
+    reason = "a chapter is either in the reading flow or out of it"
+)]
 pub enum NonLinear {
     /// Non-linear chapters are left out of whole-book layout,
     /// search and the reading-progress totals, but stay reachable
@@ -175,6 +127,7 @@ impl NonLinear {
 }
 
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct Chapter {
     pub href: String,
     pub xhtml: String,
@@ -207,6 +160,10 @@ pub struct Chapter {
 /// page on the right, advance leftward); `Ltr` is the EPUB
 /// default when the attribute is absent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(
+    clippy::exhaustive_enums,
+    reason = "a page progresses left to right or right to left (or not declared)"
+)]
 pub enum PageProgressionDirection {
     #[default]
     Ltr,
@@ -220,6 +177,7 @@ impl PageProgressionDirection {
 }
 
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct Book {
     pub title: String,
     pub chapters: Vec<Chapter>,
@@ -317,6 +275,7 @@ pub struct Book {
 /// Which side of a spread a fixed-layout page belongs on
 /// (`rendition:page-spread-left/right/center`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PageSpreadSide {
     Left,
     Right,
@@ -325,6 +284,7 @@ pub enum PageSpreadSide {
 
 /// One pre-paginated page of a fixed-layout book.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct FixedLayoutPage {
     /// Position in the OPF spine.
     pub spine_index: usize,
@@ -348,6 +308,7 @@ pub struct FixedLayoutPage {
 
 /// The image backing a fixed-layout page.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct FixedLayoutImage {
     pub href: String,
     pub media_type: String,
@@ -359,6 +320,7 @@ pub struct FixedLayoutImage {
 /// One rendition of a multiple-rendition publication, from a
 /// `rootfile` element in container.xml plus OPF metadata.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct PublicationRendition {
     pub index: usize,
     /// Archive path of the package document (OPF).
@@ -382,6 +344,7 @@ pub struct PublicationRendition {
 
 /// Options for opening a book, mainly rendition selection.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct OpenOptions {
     /// Open exactly this rendition index (error when out of
     /// range). Takes precedence over preferences.
@@ -404,6 +367,7 @@ pub struct OpenOptions {
 
 /// One EPUB 2 `<guide><reference>` entry.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct GuideEntry {
     /// Reference type (`toc`, `cover`, `text`, `notes`, ...).
     pub kind: String,
@@ -417,6 +381,7 @@ pub struct GuideEntry {
 
 /// Rendition properties from OPF metadata / spine itemrefs.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct Rendition {
     /// `rendition:layout`: `reflowable` / `pre-paginated`.
     pub layout: Option<String>,
@@ -435,6 +400,7 @@ pub struct Rendition {
 /// One media overlay document (SMIL) and its synchronisation
 /// clips in document order.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct MediaOverlay {
     /// Index into [`Book::chapters`] of the content document the
     /// overlay is attached to, when resolvable.
@@ -448,6 +414,7 @@ pub struct MediaOverlay {
 
 /// One synchronised text/audio clip (`<par>` in SMIL).
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct OverlayClip {
     /// Fragment id in the content document.
     pub fragment: Option<String>,
@@ -462,6 +429,7 @@ pub struct OverlayClip {
 
 /// Source-image facts for zoom display, without decoding.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ImageInfo {
     /// Archive path keying [`Book::images`].
     pub href: String,
@@ -522,6 +490,7 @@ impl Book {
 
 /// Dublin Core metadata from the OPF package document.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct Metadata {
     /// `dc:creator` values in document order (all roles; the
     /// common case is authors only).
@@ -580,6 +549,7 @@ pub struct Metadata {
 
 /// One `dc:creator` / `dc:contributor` entry with its role.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct Creator {
     pub name: String,
     /// MARC relator code (`aut`, `ill`, `trl`, `edt`, ...) from
@@ -642,6 +612,7 @@ pub fn authors_display(creators: &[Creator], language: &str) -> String {
 
 /// Accessibility metadata from OPF `meta` properties.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct AccessibilityMetadata {
     /// `schema:accessMode` values (`textual`, `visual`,
     /// `auditory`, `tactile`).
@@ -669,6 +640,7 @@ pub struct AccessibilityMetadata {
 
 /// A declared cover image.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct Cover {
     /// Archive path keying [`Book::images`].
     pub href: String,
@@ -677,6 +649,7 @@ pub struct Cover {
 
 /// One table-of-contents entry, in document order.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct TocEntry {
     pub label: String,
     /// Archive path of the target document (fragment stripped), or the
@@ -727,16 +700,16 @@ const MAX_METADATA_VALUES: usize = 256;
 const MAX_METADATA_VALUE_BYTES: usize = 64 * 1024;
 
 fn read_entry<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str) -> Result<String> {
-    let file = zip.by_name(name)?;
+    let file = zip.by_name(name).map_err(Error::zip)?;
     // Reject on the declared size before spending decompression
     // CPU; the take() cap below still guards a lying header.
     if file.size() > MAX_ENTRY_BYTES {
-        return Err(Error::LimitExceeded("entry size"));
+        return Err(Error::limit_exceeded("entry size"));
     }
     let mut buf = String::new();
     file.take(MAX_ENTRY_BYTES + 1).read_to_string(&mut buf)?;
     if buf.len() as u64 > MAX_ENTRY_BYTES {
-        return Err(Error::LimitExceeded("entry size"));
+        return Err(Error::limit_exceeded("entry size"));
     }
     Ok(buf)
 }
@@ -1058,11 +1031,11 @@ fn enrich_renditions<R: Read + Seek>(
 /// best preference score, else the first rootfile.
 fn select_rendition(renditions: &[PublicationRendition], options: &OpenOptions) -> Result<usize> {
     if renditions.is_empty() {
-        return Err(Error::Missing("rootfile"));
+        return Err(Error::missing("rootfile"));
     }
     if let Some(index) = options.rendition_index {
         if index >= renditions.len() {
-            return Err(Error::Missing("rendition index out of range"));
+            return Err(Error::missing("rendition index out of range"));
         }
         return Ok(index);
     }
@@ -1119,9 +1092,9 @@ fn list_renditions_unguarded(path: &Path) -> Result<Vec<PublicationRendition>> {
         return Ok(Vec::new());
     }
     let file = std::fs::File::open(path)?;
-    let mut zip = zip::ZipArchive::new(file)?;
+    let mut zip = zip::ZipArchive::new(file).map_err(Error::zip)?;
     if zip.len() > MAX_ZIP_ENTRIES {
-        return Err(Error::LimitExceeded("zip entry count"));
+        return Err(Error::limit_exceeded("zip entry count"));
     }
     let container = read_entry(&mut zip, "META-INF/container.xml")?;
     let mut renditions = parse_container(&container);
@@ -1418,10 +1391,10 @@ pub(crate) fn comic_book(
 ) -> Result<Book> {
     entries.retain(|(name, _)| is_cbz_image(name));
     if entries.is_empty() {
-        return Err(Error::Missing("comic pages"));
+        return Err(Error::missing("comic pages"));
     }
     if entries.len() > MAX_SPINE_ITEMS {
-        return Err(Error::LimitExceeded("comic page count"));
+        return Err(Error::limit_exceeded("comic page count"));
     }
     entries.sort_by(|a, b| {
         natural_key(&a.0)
@@ -1523,7 +1496,7 @@ pub(crate) fn comic_book(
     for (index, (name, bytes)) in entries.into_iter().enumerate() {
         total_image_bytes = total_image_bytes.saturating_add(bytes.len());
         if total_image_bytes > MAX_TOTAL_IMAGE_BYTES {
-            return Err(Error::LimitExceeded("total image bytes"));
+            return Err(Error::limit_exceeded("total image bytes"));
         }
         let (width, height) = match image_dimensions(&bytes) {
             Some((w, h)) => (Some(w), Some(h)),
@@ -1552,7 +1525,7 @@ pub(crate) fn comic_book(
         });
     }
     if pages.is_empty() {
-        return Err(Error::Missing("comic pages"));
+        return Err(Error::missing("comic pages"));
     }
     let cover = pages.first().and_then(|page| {
         page.image.as_ref().map(|image| Cover {
@@ -1601,9 +1574,9 @@ fn comic_entry_wanted(name: &str) -> bool {
 /// direction; the first page is the cover.
 pub(crate) fn open_cbz(path: &Path) -> Result<Book> {
     let file = std::fs::File::open(path)?;
-    let mut zip = zip::ZipArchive::new(file)?;
+    let mut zip = zip::ZipArchive::new(file).map_err(Error::zip)?;
     if zip.len() > MAX_ZIP_ENTRIES {
-        return Err(Error::LimitExceeded("zip entry count"));
+        return Err(Error::limit_exceeded("zip entry count"));
     }
     let mut names: Vec<String> = Vec::new();
     let mut comic_info: Option<String> = None;
@@ -1611,8 +1584,8 @@ pub(crate) fn open_cbz(path: &Path) -> Result<Book> {
     // （すべて読んでから調べると、上限を超える量をメモリに持ってしまう）。
     let mut declared_total = 0u64;
     for i in 0..zip.len() {
-        let entry = zip.by_index(i)?;
-        let name = entry.name()?.replace('\\', "/");
+        let entry = zip.by_index(i).map_err(Error::zip)?;
+        let name = entry.name().map_err(Error::zip)?.replace('\\', "/");
         if !comic_entry_wanted(&name) {
             continue;
         }
@@ -1621,14 +1594,14 @@ pub(crate) fn open_cbz(path: &Path) -> Result<Book> {
             comic_info = Some(name);
         } else if is_cbz_image(&name) {
             if names.len() >= MAX_SPINE_ITEMS {
-                return Err(Error::LimitExceeded("comic page count"));
+                return Err(Error::limit_exceeded("comic page count"));
             }
             // `read_resource` が読まない大きすぎる項目は、合計に入れない。
             if entry.size() <= MAX_RESOURCE_BYTES {
                 declared_total = declared_total.saturating_add(entry.size());
             }
             if declared_total > MAX_TOTAL_IMAGE_BYTES as u64 {
-                return Err(Error::LimitExceeded("total image bytes"));
+                return Err(Error::limit_exceeded("total image bytes"));
             }
             names.push(name);
         }
@@ -1641,7 +1614,7 @@ pub(crate) fn open_cbz(path: &Path) -> Result<Book> {
         if let Some(bytes) = read_resource(&mut zip, &name) {
             total = total.saturating_add(bytes.len());
             if total > MAX_TOTAL_IMAGE_BYTES {
-                return Err(Error::LimitExceeded("total image bytes"));
+                return Err(Error::limit_exceeded("total image bytes"));
             }
             entries.push((name, bytes));
         }
@@ -1656,7 +1629,7 @@ pub(crate) fn open_cbz(path: &Path) -> Result<Book> {
 /// capped. Encrypted archives error out (no password support).
 #[cfg(not(feature = "cb7"))]
 pub(crate) fn open_cb7(_path: &Path) -> Result<Book> {
-    Err(Error::Unsupported("cb7 (feature `cb7` is disabled)"))
+    Err(Error::unsupported("cb7 (feature `cb7` is disabled)"))
 }
 
 #[cfg(feature = "cb7")]
@@ -1671,8 +1644,8 @@ pub(crate) fn open_cb7(path: &Path) -> Result<Book> {
         MAX_CB7_DECODER_MEMORY_KIB,
     )
     .map_err(|e| match e {
-        sevenz_rust2::Error::MaxMemLimited { .. } => Error::LimitExceeded("cb7 decoder memory"),
-        _ => Error::Unsupported("cb7 archive"),
+        sevenz_rust2::Error::MaxMemLimited { .. } => Error::limit_exceeded("cb7 decoder memory"),
+        _ => Error::unsupported("cb7 archive"),
     })?;
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     let mut comic_info: Option<String> = None;
@@ -1682,7 +1655,7 @@ pub(crate) fn open_cb7(path: &Path) -> Result<Book> {
     let result = reader.for_each_entries(|entry, data| {
         count += 1;
         if count > MAX_ZIP_ENTRIES {
-            failure = Some(Error::LimitExceeded("cb7 entry count"));
+            failure = Some(Error::limit_exceeded("cb7 entry count"));
             return Ok(false);
         }
         let name = entry.name.replace('\\', "/");
@@ -1695,7 +1668,7 @@ pub(crate) fn open_cb7(path: &Path) -> Result<Book> {
             return Ok(true);
         }
         if entries.len() > MAX_SPINE_ITEMS {
-            failure = Some(Error::LimitExceeded("comic page count"));
+            failure = Some(Error::limit_exceeded("comic page count"));
             return Ok(false);
         }
         // 1 項目で読める量は、合計の残りまで。
@@ -1707,12 +1680,12 @@ pub(crate) fn open_cb7(path: &Path) -> Result<Book> {
         let mut bytes = Vec::new();
         std::io::Read::take(&mut *data, cap as u64 + 1).read_to_end(&mut bytes)?;
         if bytes.len() > cap {
-            failure = Some(Error::LimitExceeded("cb7 entry bytes"));
+            failure = Some(Error::limit_exceeded("cb7 entry bytes"));
             return Ok(false);
         }
         total = total.saturating_add(bytes.len());
         if total > MAX_TOTAL_IMAGE_BYTES + 4 * 1024 * 1024 {
-            failure = Some(Error::LimitExceeded("total image bytes"));
+            failure = Some(Error::limit_exceeded("total image bytes"));
             return Ok(false);
         }
         if is_info {
@@ -1725,7 +1698,7 @@ pub(crate) fn open_cb7(path: &Path) -> Result<Book> {
     if let Some(err) = failure {
         return Err(err);
     }
-    result.map_err(|_| Error::Unsupported("cb7 archive"))?;
+    result.map_err(|_| Error::unsupported("cb7 archive"))?;
     comic_book(path, "application/x-cb7", entries, comic_info)
 }
 
@@ -1792,11 +1765,11 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
         Some("djvu" | "djv") => {
             // DjVu は、解析器の保守の状況から対応を外した。
             // 壊れた zip として失敗させず、対応していない形式として返す。
-            return Err(Error::Unsupported("djvu format"));
+            return Err(Error::unsupported("djvu format"));
         }
         Some("cbr" | "rar") => {
             // CBR（RAR の漫画）は、解析器の保守の状況と上限の問題から対応を外した。
-            return Err(Error::Unsupported("cbr format"));
+            return Err(Error::unsupported("cbr format"));
         }
         Some("rtf") => return crate::documents::open_rtf(path),
         Some("docx") => return crate::documents::open_docx(path),
@@ -1808,13 +1781,13 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
             // unclear provenance (formerly vendored LGPL chmlib
             // C sources), so CHM is reported unsupported
             // explicitly; see docs/epub-coverage.md.
-            return Err(Error::Unsupported("chm format"));
+            return Err(Error::unsupported("chm format"));
         }
         Some("lit") => {
             // Microsoft Reader LIT: not supported by policy.
             // Reported unsupported explicitly instead of
             // failing as a broken zip.
-            return Err(Error::Unsupported("lit format"));
+            return Err(Error::unsupported("lit format"));
         }
         Some("kfx" | "azw8" | "kfx-zip") => return crate::kfx::open_kfx(path),
         Some("cbt" | "tar") => return crate::formats::open_cbt(path),
@@ -1835,12 +1808,12 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
             // layout document, not a reading format. The
             // exported .ibooks package is EPUB-shaped and opens
             // through the EPUB path below.
-            return Err(Error::Unsupported("iba format"));
+            return Err(Error::unsupported("iba format"));
         }
         Some("azw4" | "azw1" | "tpz" | "topaz" | "acsm" | "lrf" | "cba" | "cbc") => {
             // DRM wrappers / proprietary containers with no
             // DRM-free reading path in this core.
-            return Err(Error::Unsupported("drm or proprietary ebook format"));
+            return Err(Error::unsupported("drm or proprietary ebook format"));
         }
         Some("zip") => {
             // An EPUB renamed .zip still opens as EPUB; anything
@@ -1857,16 +1830,16 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
         _ => {}
     }
     let file = std::fs::File::open(path)?;
-    let mut zip = zip::ZipArchive::new(file)?;
+    let mut zip = zip::ZipArchive::new(file).map_err(Error::zip)?;
     if zip.len() > MAX_ZIP_ENTRIES {
-        return Err(Error::LimitExceeded("zip entry count"));
+        return Err(Error::limit_exceeded("zip entry count"));
     }
 
     // container.xml -> renditions -> selected OPF path
     let container = read_entry(&mut zip, "META-INF/container.xml")?;
     let mut renditions = parse_container(&container);
     if renditions.is_empty() {
-        return Err(Error::Missing("rootfile"));
+        return Err(Error::missing("rootfile"));
     }
     enrich_renditions(&mut zip, &mut renditions);
     let selected_rendition = select_rendition(&renditions, options)?;
@@ -1910,7 +1883,7 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
     // Refining role/file-as metas, applied after the parse.
     let mut refinements: Vec<(String, String, String)> = Vec::new();
     loop {
-        let event = reader.read_event()?;
+        let event = reader.read_event().map_err(Error::xml)?;
         let is_empty = matches!(event, quick_xml::events::Event::Empty(_));
         match event {
             quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e) => {
@@ -1946,7 +1919,7 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
                     }
                     "item" => {
                         if manifest.len() >= MAX_MANIFEST_ITEMS {
-                            return Err(Error::LimitExceeded("manifest item count"));
+                            return Err(Error::limit_exceeded("manifest item count"));
                         }
                         if let (Some(id), Some(href)) = (attr(&e, "id"), attr(&e, "href")) {
                             manifest.insert(
@@ -1991,7 +1964,7 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
                             }
                         }
                         if spine.len() >= MAX_SPINE_ITEMS {
-                            return Err(Error::LimitExceeded("spine item count"));
+                            return Err(Error::limit_exceeded("spine item count"));
                         }
                         if let Some(idref) = attr(&e, "idref") {
                             let linear = attr(&e, "linear").as_deref() != Some("no");
@@ -2284,7 +2257,7 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
         }
         if let Ok(css) = read_entry(&mut zip, &href) {
             if css_all.len() + css.len() > MAX_TOTAL_CSS_BYTES {
-                return Err(Error::LimitExceeded("total CSS size"));
+                return Err(Error::limit_exceeded("total CSS size"));
             }
             let squashed: String = css.chars().filter(|c| !c.is_whitespace()).collect();
             if squashed.contains("writing-mode:vertical")
@@ -2316,7 +2289,7 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
             if let Some(mut buf) = read_resource(&mut zip, &full) {
                 total_font_bytes += buf.len();
                 if total_font_bytes > MAX_TOTAL_FONT_BYTES {
-                    return Err(Error::LimitExceeded("total font size"));
+                    return Err(Error::limit_exceeded("total font size"));
                 }
                 if let (Some(algo), Some(uid)) = (obfuscated.get(&full), unique_id.as_deref()) {
                     deobfuscate_font(&mut buf, *algo, uid);
@@ -2339,7 +2312,7 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
             if let Some(buf) = read_resource(&mut zip, &full) {
                 total_image_bytes += buf.len();
                 if total_image_bytes > MAX_TOTAL_IMAGE_BYTES {
-                    return Err(Error::LimitExceeded("total image size"));
+                    return Err(Error::limit_exceeded("total image size"));
                 }
                 images.insert(full, buf);
             }
@@ -2356,12 +2329,12 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
             .map(|(idref, linear, _properties)| (idref.as_str(), *linear)),
     ) {
         if chapters.len() >= MAX_CHAPTERS {
-            return Err(Error::LimitExceeded("chapter count"));
+            return Err(Error::limit_exceeded("chapter count"));
         }
         if let Ok(xhtml) = read_entry(&mut zip, &entry.href) {
             total_chapter_bytes += xhtml.len();
             if total_chapter_bytes > MAX_TOTAL_CHAPTER_BYTES {
-                return Err(Error::LimitExceeded("total chapter size"));
+                return Err(Error::limit_exceeded("total chapter size"));
             }
             let semantic_types = scan_epub_types(&xhtml);
             chapters.push(Chapter {
@@ -3586,6 +3559,7 @@ fn collapse_ws(s: &str) -> String {
 /// kept for `:has()`, sibling combinators and structural
 /// pseudo-classes without retaining the whole DOM.
 #[derive(Debug, Clone, Eq, Default)]
+#[non_exhaustive]
 pub struct ElemSummary {
     pub tag: String,
     /// Namespace URI of the element (`None` = no namespace),
@@ -3715,6 +3689,7 @@ impl ElemSummary {
 }
 
 #[derive(Debug, Clone, Eq, Default)]
+#[non_exhaustive]
 pub struct ElemRef {
     pub tag: String,
     /// Namespace URI of the element (`None` = no namespace).
@@ -3882,6 +3857,7 @@ impl ElemRef {
 /// Style/link context of an inline: the ancestor chain from `body`
 /// down to the inline element itself, plus the enclosing link target.
 #[derive(Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
 pub struct InlineContext {
     pub path: Vec<ElemRef>,
     /// Enclosing `<a href>`, resolved to an archive path (+ `#fragment`)
@@ -3919,6 +3895,7 @@ impl InlineContext {
 /// blocks are separated by one `\n`, `<br>` counts as one `\n`, and
 /// `\n`/`\r`/`\t` inside text are dropped.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Inline {
     Text {
         text: String,
@@ -4008,6 +3985,7 @@ fn plain_text_of(s: &str) -> String {
 
 /// A block (paragraph-ish unit) of inline content.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct Block {
     /// Lower-cased tag name (`p`, `h1`, `div`, ...; `body` for loose text).
     pub tag: String,
@@ -4589,6 +4567,7 @@ fn element_end(tail: &str, name: &str) -> Option<usize> {
 
 /// A parsed chapter: blocks plus derived plain text and anchors.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ParsedChapter {
     pub blocks: Vec<Block>,
     /// Plain text of the chapter (see [`Inline`] for the counting
@@ -4602,6 +4581,7 @@ pub struct ParsedChapter {
 
 /// One `epub:type`-annotated element in a chapter.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct SemanticEntry {
     /// The `epub:type` values (`chapter`, `footnote`, ...).
     pub types: Vec<String>,
@@ -6344,7 +6324,9 @@ mod manifest_order_tests {
 
     fn visible(book: &Book) -> bool {
         let mut engine = crate::Engine::new();
-        let pages = engine.layout(book, &crate::LayoutSettings::default());
+        let pages = engine
+            .layout(book, &crate::LayoutSettings::default())
+            .unwrap();
         let text: String = pages
             .iter()
             .flat_map(|p| &p.items)
@@ -6580,7 +6562,7 @@ mod open_error_tests {
         let bytes = include_bytes!("../tests/fixtures/sample.cb7");
         let path = temp_file("comic-off.cb7", bytes);
         let err = open(&path).unwrap_err();
-        assert!(matches!(err, Error::Unsupported(_)));
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
     }
 
     #[test]
@@ -6603,7 +6585,9 @@ mod open_error_tests {
         for (name, bytes, what) in cases {
             let path = temp_file(name, bytes);
             match open(&path) {
-                Err(Error::Unsupported(got)) => assert_eq!(got, what, "{name}"),
+                Err(e) if e.kind() == ErrorKind::Unsupported => {
+                    assert_eq!(e.to_string(), format!("unsupported: {what}"), "{name}")
+                }
                 other => panic!("{name}: expected Unsupported({what}), got {other:?}"),
             }
             let _ = std::fs::remove_file(path);
@@ -7162,7 +7146,7 @@ mod security_tests {
         let bytes = epub_bytes(&refs);
         assert!(matches!(
             open_bytes("flood.epub", &bytes),
-            Err(Error::LimitExceeded(_))
+            Err(e) if e.kind() == crate::ErrorKind::LimitExceeded
         ));
     }
 
@@ -7189,7 +7173,7 @@ mod security_tests {
         ]);
         assert!(matches!(
             open_bytes("spine.epub", &bytes),
-            Err(Error::LimitExceeded(_))
+            Err(e) if e.kind() == crate::ErrorKind::LimitExceeded
         ));
     }
 }

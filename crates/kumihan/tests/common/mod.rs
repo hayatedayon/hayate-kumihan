@@ -1,7 +1,7 @@
 //! 細工した入力を使うテストの共通の道具。入力は、テストの中で小さく作る。
 #![allow(dead_code)]
 
-use hayate_kumihan::{Book, Engine, LayoutSettings, Page};
+use hayate_kumihan::{Book, Engine, LayoutSettings, LayoutWarningKind, Page};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -114,8 +114,18 @@ pub fn open_and_layout(
     let start = Instant::now();
     match engine.open_book(&file.0) {
         Ok(book) => {
-            let pages = engine.layout(&book, settings);
-            let errors = engine.take_layout_errors();
+            let (pages, mut errors) = match engine.layout(&book, settings) {
+                Ok(pages) => (pages, Vec::new()),
+                Err(e) => (Vec::new(), vec![e.to_string()]),
+            };
+            // 章の組版が落ちた知らせだけを「エラー」として返す（上限の知らせは数えない）。
+            errors.extend(
+                engine
+                    .take_layout_warnings()
+                    .into_iter()
+                    .filter(|w| w.kind == LayoutWarningKind::ChapterFailed)
+                    .map(|w| w.message),
+            );
             (Ok(book), pages, errors, start.elapsed())
         }
         Err(e) => (Err(e.to_string()), Vec::new(), Vec::new(), start.elapsed()),
@@ -123,14 +133,13 @@ pub fn open_and_layout(
 }
 
 pub fn small_settings() -> LayoutSettings {
-    LayoutSettings {
-        page_width: 400.0,
-        page_height: 600.0,
-        margin: 40.0,
-        font_size: 28.0,
-        max_layout_threads: 1,
-        ..LayoutSettings::default()
-    }
+    let mut settings = LayoutSettings::default();
+    settings.page_width = 400.0;
+    settings.page_height = 600.0;
+    settings.margin = 40.0;
+    settings.font_size = 28.0;
+    settings.max_layout_threads = 1;
+    settings
 }
 
 /// 7z を最小の形で作る：LZMA2 の「無圧縮の塊」を 1 つだけ持つ 1 ファイルのアーカイブ。

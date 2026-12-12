@@ -12,6 +12,7 @@ use crate::epub::{parse_chapter, Book, Inline, ParsedChapter};
 
 /// What kind of note a body is, from its `epub:type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum NoteKind {
     Footnote,
     Endnote,
@@ -23,6 +24,7 @@ pub enum NoteKind {
 
 /// One footnote body, ready for a popup.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct Footnote {
     pub kind: NoteKind,
     /// Element `id` of the note, when declared.
@@ -41,6 +43,7 @@ pub struct Footnote {
 /// One in-text note reference (`epub:type="noteref"`, or a link
 /// whose target is a note body).
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct NoteReference {
     pub chapter_index: usize,
     /// Char range of the reference label in the chapter plain text.

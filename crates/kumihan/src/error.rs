@@ -1,0 +1,256 @@
+//! The error type shared by opening, laying out and exporting books.
+//!
+//! One type for every failure that a caller can hit, with a
+//! [`ErrorKind`] to branch on. Errors of the libraries behind the
+//! scenes (zip, XML) never appear in the public API: their message
+//! is kept in the text of the error, not as a typed source, so a
+//! major update of those libraries cannot break callers.
+
+use std::fmt;
+
+/// What went wrong, in terms a caller can act on.
+///
+/// New kinds may be added in a minor release, so a `match` needs a
+/// wildcard arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// Reading a file failed (it does not exist, it cannot be read, ...).
+    /// [`Error::io_error_kind`] tells which.
+    Io,
+    /// The input is damaged, malformed or lacks a required part.
+    Corrupt,
+    /// The input is recognised but deliberately not supported
+    /// (for example a DRM-protected book), or the format is not
+    /// compiled in (the `pdf` and `cb7` features).
+    Unsupported,
+    /// The input exceeded a resource limit meant to protect the
+    /// host from hostile books (see `docs/security.md`).
+    LimitExceeded,
+    /// No font is available, so nothing can be laid out. Install a
+    /// system font or load one with
+    /// [`Engine::load_user_font_bytes`](crate::Engine::load_user_font_bytes).
+    NoFonts,
+    /// A panic inside the library was caught at a public entry
+    /// point and turned into this error.
+    Panicked,
+}
+
+/// The error of every fallible public function that opens, lays out
+/// or exports a book.
+///
+/// Use [`Error::kind`] to branch; `Display` gives a message that is
+/// meant for logs and for showing to a user as is.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Error {
+    kind: ErrorKind,
+    detail: Detail,
+}
+
+/// How the message is held. Messages built from `&'static str`
+/// parts need no allocation, because many call sites build an
+/// error eagerly (`ok_or(Error::missing(..))`) and then succeed.
+#[derive(Debug)]
+enum Detail {
+    Static(&'static str),
+    Prefixed(&'static str, &'static str),
+    Owned(String),
+    Io(std::io::Error),
+}
+
+/// `Result` with [`Error`] as the default error type.
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+impl Error {
+    /// The kind of failure.
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+
+    /// For [`ErrorKind::Io`], the kind of the underlying I/O error
+    /// (file not found, permission denied, ...). `None` for other
+    /// kinds.
+    pub fn io_error_kind(&self) -> Option<std::io::ErrorKind> {
+        match &self.detail {
+            Detail::Io(error) => Some(error.kind()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            detail: Detail::Owned(message.into()),
+        }
+    }
+
+    pub(crate) fn io(error: std::io::Error) -> Self {
+        Self {
+            kind: ErrorKind::Io,
+            detail: Detail::Io(error),
+        }
+    }
+
+    pub(crate) fn zip(error: zip::result::ZipError) -> Self {
+        Self::new(ErrorKind::Corrupt, format!("zip: {error}"))
+    }
+
+    pub(crate) fn xml(error: quick_xml::Error) -> Self {
+        Self::new(ErrorKind::Corrupt, format!("xml: {error}"))
+    }
+
+    /// Wraps the plain-text failures of the internal parsers and
+    /// writers (opds, calibre, export). A message about a size, a
+    /// count or a depth is a resource limit; one that says there is
+    /// nothing to export is unsupported; every other one is damaged
+    /// input.
+    pub(crate) fn from_text(message: String) -> Self {
+        const LIMIT_WORDS: [&str; 6] = ["too large", "count", "size", "depth", "cycle", "nesting"];
+        let kind = if LIMIT_WORDS.iter().any(|w| message.contains(w)) {
+            ErrorKind::LimitExceeded
+        } else if message.starts_with("no page images") || message.starts_with("nothing to export")
+        {
+            ErrorKind::Unsupported
+        } else {
+            ErrorKind::Corrupt
+        };
+        Self::new(kind, message)
+    }
+
+    pub(crate) fn corrupt(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Corrupt, message)
+    }
+
+    pub(crate) fn missing(what: &'static str) -> Self {
+        Self {
+            kind: ErrorKind::Corrupt,
+            detail: Detail::Prefixed("missing", what),
+        }
+    }
+
+    pub(crate) fn limit_exceeded(what: &'static str) -> Self {
+        Self {
+            kind: ErrorKind::LimitExceeded,
+            detail: Detail::Prefixed("limit exceeded", what),
+        }
+    }
+
+    pub(crate) fn unsupported(what: &'static str) -> Self {
+        Self {
+            kind: ErrorKind::Unsupported,
+            detail: Detail::Prefixed("unsupported", what),
+        }
+    }
+
+    pub(crate) fn no_fonts() -> Self {
+        Self {
+            kind: ErrorKind::NoFonts,
+            detail: Detail::Static(
+                "no fonts available: install a system font or load one with load_user_font_bytes",
+            ),
+        }
+    }
+
+    pub(crate) fn panicked(message: impl fmt::Display) -> Self {
+        Self::new(
+            ErrorKind::Panicked,
+            format!("internal error (panic caught): {message}"),
+        )
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.detail {
+            Detail::Static(text) => f.write_str(text),
+            Detail::Prefixed(prefix, what) => write!(f, "{prefix}: {what}"),
+            Detail::Owned(text) => f.write_str(text),
+            Detail::Io(error) => write!(f, "io: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.detail {
+            Detail::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(error: std::io::Error) -> Self {
+        Self::io(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error as _;
+
+    #[test]
+    fn messages_keep_the_wording_of_the_old_variants() {
+        assert_eq!(
+            Error::missing("container").to_string(),
+            "missing: container"
+        );
+        assert_eq!(
+            Error::limit_exceeded("zip entry count").to_string(),
+            "limit exceeded: zip entry count"
+        );
+        assert_eq!(
+            Error::unsupported("cbr format").to_string(),
+            "unsupported: cbr format"
+        );
+        assert_eq!(
+            Error::panicked("boom").to_string(),
+            "internal error (panic caught): boom"
+        );
+    }
+
+    #[test]
+    fn kinds_follow_the_constructors() {
+        assert_eq!(Error::missing("x").kind(), ErrorKind::Corrupt);
+        assert_eq!(Error::limit_exceeded("x").kind(), ErrorKind::LimitExceeded);
+        assert_eq!(Error::unsupported("x").kind(), ErrorKind::Unsupported);
+        assert_eq!(Error::panicked("x").kind(), ErrorKind::Panicked);
+        assert_eq!(Error::no_fonts().kind(), ErrorKind::NoFonts);
+    }
+
+    #[test]
+    fn only_io_errors_have_a_source() {
+        let io = Error::from(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert_eq!(io.kind(), ErrorKind::Io);
+        assert_eq!(io.io_error_kind(), Some(std::io::ErrorKind::NotFound));
+        assert!(io.source().is_some());
+        let other = Error::missing("x");
+        assert_eq!(other.io_error_kind(), None);
+        assert!(other.source().is_none());
+    }
+
+    #[test]
+    fn text_failures_are_sorted_by_what_they_say() {
+        assert_eq!(
+            Error::from_text("opds catalog too large".into()).kind(),
+            ErrorKind::LimitExceeded
+        );
+        assert_eq!(
+            Error::from_text("no page images to export as cbz".into()).kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            Error::from_text("opds xml: bad".into()).kind(),
+            ErrorKind::Corrupt
+        );
+    }
+
+    #[test]
+    fn the_error_is_send_and_sync() {
+        fn assert<T: Send + Sync>() {}
+        assert::<Error>();
+        assert::<ErrorKind>();
+    }
+}
