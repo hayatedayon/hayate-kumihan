@@ -2158,8 +2158,9 @@ fn hyphen_points(word: &[char]) -> Vec<usize> {
             && vowel(lower[i + 1]);
         let suffix = i >= 4
             && SUFFIXES.iter().any(|suf| {
-                lower[i..].iter().collect::<String>().starts_with(suf)
-                    && lower.len() - i >= suf.len()
+                // 残りを `String` に集めずに、先頭の文字だけを比べる（長い語で二次時間になった）。
+                lower.len() - i >= suf.len()
+                    && lower[i..i + suf.len()].iter().copied().eq(suf.chars())
             });
         if (doubled || cluster || suffix)
             && points
@@ -9557,6 +9558,18 @@ mod hyphen_tests {
         assert_eq!(points("letter"), Vec::<usize>::new()); // too short
         assert_eq!(points("abc12345"), Vec::<usize>::new()); // not letters
         assert_eq!(points("strengths"), Vec::<usize>::new()); // no safe point
+    }
+
+    #[test]
+    fn very_long_words_are_scanned_in_linear_time() {
+        // 残りを `String` に集めていた頃は、10 万字の語に 1 分近くかかった（二次時間）。
+        let word = "hyphenation".repeat(10_000);
+        let started = std::time::Instant::now();
+        let found = points(&word);
+        assert!(!found.is_empty());
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+        // 接尾辞の判定が、語の終わりの手前でも正しい。
+        assert_eq!(points("hyphenation"), vec![7]);
     }
 
     #[test]
