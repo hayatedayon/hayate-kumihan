@@ -720,6 +720,7 @@ const MAX_TOTAL_IMAGE_BYTES: usize = 768 * 1024 * 1024;
 const MAX_TOTAL_CHAPTER_CSS_BYTES: usize = 64 * 1024 * 1024;
 /// CB7（7z）の展開器が使うメモリ（辞書・モデル・ヘッダーの buffer）の上限（KiB）。
 /// 7-Zip の既定から最大圧縮までの LZMA2 の辞書は 16〜64 MiB なので、256 MiB に十分収まる。
+#[cfg(feature = "cb7")]
 const MAX_CB7_DECODER_MEMORY_KIB: usize = 256 * 1024;
 const MAX_TOC_ENTRIES: usize = 10_000;
 const MAX_METADATA_VALUES: usize = 256;
@@ -1653,6 +1654,12 @@ pub(crate) fn open_cbz(path: &Path) -> Result<Book> {
 /// as CBZ. Declared entry sizes are not trusted: each entry is
 /// read through a bounded reader and the running total is
 /// capped. Encrypted archives error out (no password support).
+#[cfg(not(feature = "cb7"))]
+pub(crate) fn open_cb7(_path: &Path) -> Result<Book> {
+    Err(Error::Unsupported("cb7 (feature `cb7` is disabled)"))
+}
+
+#[cfg(feature = "cb7")]
 pub(crate) fn open_cb7(path: &Path) -> Result<Book> {
     use std::io::Read as _;
     // 辞書（LZMA2）・モデル（PPMd）の確保量を、ヘッダーが申告した値のまま
@@ -6543,6 +6550,7 @@ mod open_error_tests {
         assert!(book.cover_bytes().is_some());
     }
 
+    #[cfg(feature = "cb7")]
     #[test]
     fn cb7_pages_and_comic_info() {
         // Self-generated fixture (py7zr): two PNG pages and a
@@ -6564,6 +6572,15 @@ mod open_error_tests {
         // Garbage .cb7 errors, never panics.
         let bad = temp_file("bad.cb7", b"not a 7z archive at all");
         assert!(open(&bad).is_err());
+    }
+
+    #[cfg(not(feature = "cb7"))]
+    #[test]
+    fn cb7_without_the_feature_is_unsupported() {
+        let bytes = include_bytes!("../tests/fixtures/sample.cb7");
+        let path = temp_file("comic-off.cb7", bytes);
+        let err = open(&path).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)));
     }
 
     #[test]

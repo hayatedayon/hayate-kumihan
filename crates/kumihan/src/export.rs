@@ -2018,8 +2018,16 @@ mod tests {
         // parseable PDF for this core's reader.
         let pdf = export_pdf(&book).unwrap();
         assert!(pdf.starts_with(b"%PDF-"));
-        let reopened = crate::pdf::parse_pdf_book(&pdf, std::path::Path::new("x.pdf")).unwrap();
-        assert!(!reopened.chapters.is_empty());
+        #[cfg(feature = "pdf")]
+        {
+            let reopened = crate::pdf::parse_pdf_book(&pdf, std::path::Path::new("x.pdf")).unwrap();
+            assert!(!reopened.chapters.is_empty());
+        }
+        #[cfg(not(feature = "pdf"))]
+        assert!(matches!(
+            crate::pdf::parse_pdf_book(&pdf, std::path::Path::new("x.pdf")),
+            Err(crate::epub::Error::Unsupported(_))
+        ));
         let mut comic_book = Book {
             title: "漫画".to_string(),
             fixed_layout: true,

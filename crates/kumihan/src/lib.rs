@@ -35,6 +35,10 @@ mod layout;
 pub mod lazy;
 pub mod mobi;
 pub mod notes;
+#[cfg(feature = "pdf")]
+pub mod pdf;
+#[cfg(not(feature = "pdf"))]
+#[path = "pdf_disabled.rs"]
 pub mod pdf;
 pub mod reading;
 pub mod search;

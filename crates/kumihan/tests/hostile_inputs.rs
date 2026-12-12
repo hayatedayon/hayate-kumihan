@@ -70,6 +70,7 @@ fn markdown_link_with_percent_and_multibyte_does_not_panic() {
 }
 
 /// 目次の項目が、自分を `/First` と `/Next` の両方で指す PDF（題の有無は問わない）。
+#[cfg(feature = "pdf")]
 fn pdf_with_outline(outline_items: &str) -> Vec<u8> {
     format!(
         "%PDF-1.4\n\
@@ -85,6 +86,7 @@ trailer\n<< /Size 20 /Root 1 0 R >>\n%%EOF\n"
     .into_bytes()
 }
 
+#[cfg(feature = "pdf")]
 #[test]
 fn pdf_outline_that_points_at_itself_finishes_quickly() {
     // 題の無い項目が自分を指す。項目は 1 つも足されないので、深さと兄弟の上限だけでは止まらなかった。
@@ -151,6 +153,7 @@ fn many_closed_script_and_style_elements_are_read_in_linear_time() {
     });
 }
 
+#[cfg(feature = "cb7")]
 #[test]
 fn cb7_asking_for_a_huge_lzma2_dictionary_is_refused_before_allocating() {
     // ヘッダーが LZMA2 の辞書を 4 GiB 近くと申告する 7z。展開の前に断る。

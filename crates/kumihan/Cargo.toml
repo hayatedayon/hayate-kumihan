@@ -6,6 +6,13 @@ rust-version.workspace = true
 description = "Japanese typesetting library for e-books and documents: vertical and horizontal layout, ruby, and display-list output for any renderer"
 license.workspace = true
 
+[features]
+# PDF と CB7 は、それぞれの解析器（lopdf・sevenz-rust2）を丸ごと外せる単位。
+# どちらも既定で有効。切ると、その形式は `ErrorKind::Unsupported` で断る。
+default = ["pdf", "cb7"]
+pdf = ["dep:lopdf"]
+cb7 = ["dep:sevenz-rust2"]
+
 [dependencies]
 zip.workspace = true
 quick-xml.workspace = true
@@ -25,11 +32,11 @@ memmap2 = "0.9"
 
 # PDF object layer (MIT). Text/image extraction is our own code
 # on top; lopdf handles xref streams and object streams.
-lopdf = { version = "0.48", default-features = false }
+lopdf = { version = "0.48", default-features = false, optional = true }
 # 7z archive reading for CB7 comics (Apache-2.0, pure Rust).
 # No zstd/bzip2 features: those pull in C libraries, and CB7
 # archives in practice use LZMA/LZMA2/Copy.
-sevenz-rust2 = { version = "0.27", default-features = false }
+sevenz-rust2 = { version = "0.27", default-features = false, optional = true }
 
 [dev-dependencies]
 # tests/aozora_reader.rs reads the recorded Hayate Reader output and
