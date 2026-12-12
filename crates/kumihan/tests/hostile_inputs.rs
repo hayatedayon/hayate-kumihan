@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use hayate_kumihan::LayoutSettings;
+use hayate_kumihan::{LayoutSettings, WritingMode};
 
 /// 文字の途中（バイト列の上限をまたぐ位置）で上限に当たる、多バイト文字だけの文字列。
 fn multibyte(unit: &str, bytes: usize) -> String {
@@ -502,6 +502,48 @@ fn paragraph_separators_in_plain_text_formats_do_not_stop_the_layout() {
         assert!(errors.is_empty(), "{ext}: {errors:?}");
         assert!(!pages.is_empty(), "{ext}: 0 ページ");
     }
+}
+
+/// 行の多い表の組版にかかる時間が、行の数の 2 乗で増えない（行ごとに全部のセルを調べ直さない）。
+#[test]
+fn a_table_with_many_rows_is_laid_out_in_reasonable_time() {
+    let rows = "<tr><td>x</td><td>y</td></tr>".repeat(20_000);
+    for (writing, settings) in [
+        ("horizontal", small_settings()),
+        (
+            "vertical",
+            LayoutSettings {
+                writing_mode: Some(WritingMode::Vertical),
+                ..small_settings()
+            },
+        ),
+    ] {
+        let epub = single_chapter_epub("t", "", &format!("<table>{rows}</table>"));
+        let (book, pages, errors, took) = open_and_layout("many-rows", "epub", &epub, &settings);
+        assert!(book.is_ok());
+        assert!(errors.is_empty(), "{writing}: {errors:?}");
+        assert!(!pages.is_empty());
+        assert!(
+            took < std::time::Duration::from_secs(10),
+            "{writing}: 2 万行の表に {took:?} かかった"
+        );
+    }
+}
+
+/// colspan のセルが多い、列の非常に多い表が、列の数 × セルの数の時間にならない。
+#[test]
+fn a_table_with_very_many_columns_is_laid_out_in_reasonable_time() {
+    let cells = "<td colspan=\"64\">x</td>".repeat(3_000);
+    let epub = single_chapter_epub("t", "", &format!("<table><tr>{cells}</tr></table>"));
+    let (book, pages, errors, took) =
+        open_and_layout("many-columns", "epub", &epub, &small_settings());
+    assert!(book.is_ok());
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(!pages.is_empty());
+    assert!(
+        took < std::time::Duration::from_secs(8),
+        "19.2 万列の表に {took:?} かかった"
+    );
 }
 
 fn nested(open: &str, close: &str, depth: usize) -> String {

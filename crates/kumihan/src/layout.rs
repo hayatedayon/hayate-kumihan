@@ -6172,6 +6172,39 @@ fn place_cells(rows: &[TableRow]) -> (Vec<PlacedCell<'_>>, usize) {
     (placed, cols)
 }
 
+/// 行ごとの、置いたセルの番号（`placed` の並びのまま）と、前の行から続く rowspan に
+/// 覆われている行。行ごとに全部のセルを調べ直すと、行の数の 2 乗の時間になる。
+struct RowIndex {
+    cells: Vec<Vec<usize>>,
+    covered: Vec<bool>,
+}
+
+fn index_rows(placed: &[PlacedCell], rows: usize) -> RowIndex {
+    let mut cells = vec![Vec::new(); rows];
+    // `covered[r]`: 自分より前の行で始まった rowspan が、行 r にもかかっている。
+    let mut starts = vec![0i64; rows + 1];
+    for (i, pc) in placed.iter().enumerate() {
+        cells[pc.row].push(i);
+        if pc.cell.rowspan > 1 {
+            let first = pc.row + 1;
+            let last = (pc.row + pc.cell.rowspan - 1).min(rows - 1);
+            if first <= last {
+                starts[first] += 1;
+                starts[last + 1] -= 1;
+            }
+        }
+    }
+    let mut running = 0i64;
+    let covered = starts[..rows]
+        .iter()
+        .map(|d| {
+            running += d;
+            running > 0
+        })
+        .collect();
+    RowIndex { cells, covered }
+}
+
 struct TableRow {
     cells: Vec<TableCell>,
     border: Option<(f32, [u8; 4])>,
@@ -6314,6 +6347,10 @@ fn allocate_columns(specs: &[ColumnSpec], available: f32) -> Vec<f32> {
 /// widen their span when their min-content needs more than the
 /// span was allocated, taking the deficit from columns outside
 /// the span that sit above their floor.
+/// colspan のセルが自分の範囲を広げて、ほかの列を縮める調整（`table_column_sizes`）をする
+/// 列の数の上限。
+const MAX_COLUMNS_FOR_SPAN_ADJUSTMENT: usize = 256;
+
 fn table_column_sizes(
     placed: &[PlacedCell],
     cols: usize,
@@ -6350,6 +6387,12 @@ fn table_column_sizes(
     }
     let mut widths = allocate_columns(&specs, available);
     // Colspan min-content: grow the span, shrink the rest.
+    // 範囲の外の列を数え直すので、1 つのセルの手間は列の数に比例する。列が非常に多い表では、
+    // colspan を持つセルの数との積が大きくなりすぎるため、この調整はしない（ふつうの表は
+    // 数十列まで）。
+    if cols > MAX_COLUMNS_FOR_SPAN_ADJUSTMENT {
+        return widths;
+    }
     for pc in placed {
         if pc.cell.colspan <= 1 || pc.col + pc.cell.colspan > cols {
             continue;
@@ -6518,16 +6561,16 @@ fn emit_table(
             xs
         };
         *cursor += spacing.1;
+        let row_index = index_rows(&placed, rows.len());
         for r in 0..rows.len() {
             // Page break before this row unless a span started on
             // an earlier row covers it (never split a span), or a
             // span starting here needs the whole span to fit.
-            let covered = placed
+            let covered = row_index.covered[r];
+            let starting_span_h = row_index.cells[r]
                 .iter()
-                .any(|pc| pc.row < r && r < pc.row + pc.cell.rowspan);
-            let starting_span_h = placed
-                .iter()
-                .filter(|pc| pc.row == r && pc.cell.rowspan > 1)
+                .map(|&i| &placed[i])
+                .filter(|pc| pc.cell.rowspan > 1)
                 .map(|pc| {
                     let last = (pc.row + pc.cell.rowspan - 1).min(rows.len() - 1);
                     row_h[pc.row..=last].iter().sum::<f32>()
@@ -6537,10 +6580,8 @@ fn emit_table(
                 push_page(pages, page, cursor, settings);
             }
             let y0 = margin + *cursor;
-            for (pc, lines) in placed.iter().zip(&wrapped) {
-                if pc.row != r {
-                    continue;
-                }
+            for &i in &row_index.cells[r] {
+                let (pc, lines) = (&placed[i], &wrapped[i]);
                 let pad = pad_of(pc.cell);
                 let w = span_w(pc);
                 let last = (pc.row + pc.cell.rowspan - 1).min(rows.len() - 1);
@@ -6607,13 +6648,13 @@ fn emit_table(
                 row_w[pc.row] = row_w[pc.row].max(pitch * lines.len().max(1) as f32);
             }
         }
+        let row_index = index_rows(&placed, rows.len());
         for r in 0..rows.len() {
-            let covered = placed
+            let covered = row_index.covered[r];
+            let starting_span_w = row_index.cells[r]
                 .iter()
-                .any(|pc| pc.row < r && r < pc.row + pc.cell.rowspan);
-            let starting_span_w = placed
-                .iter()
-                .filter(|pc| pc.row == r && pc.cell.rowspan > 1)
+                .map(|&i| &placed[i])
+                .filter(|pc| pc.cell.rowspan > 1)
                 .map(|pc| {
                     let last = (pc.row + pc.cell.rowspan - 1).min(rows.len() - 1);
                     row_w[pc.row..=last].iter().sum::<f32>()
@@ -6623,10 +6664,8 @@ fn emit_table(
                 push_page(pages, page, cursor, settings);
             }
             let x_right = settings.page_width - margin - *cursor;
-            for (pc, lines) in placed.iter().zip(&wrapped) {
-                if pc.row != r {
-                    continue;
-                }
+            for &i in &row_index.cells[r] {
+                let (pc, lines) = (&placed[i], &wrapped[i]);
                 let pad = pad_of(pc.cell);
                 let h = span_h(pc);
                 let y = col_y[pc.col];
