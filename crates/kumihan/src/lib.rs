@@ -1457,12 +1457,15 @@ fn decode_woff(data: &[u8]) -> Option<Vec<u8>> {
     }
     let mut out = vec![0u8; pos];
     let entry_selector = (usize::BITS - num_tables.leading_zeros() - 1) as u16;
-    let search_range = 16u16 << entry_selector;
+    let search_range = (16u32 << entry_selector) as u16;
     out[0..4].copy_from_slice(&flavor.to_be_bytes());
     out[4..6].copy_from_slice(&(num_tables as u16).to_be_bytes());
     out[6..8].copy_from_slice(&search_range.to_be_bytes());
     out[8..10].copy_from_slice(&entry_selector.to_be_bytes());
-    out[10..12].copy_from_slice(&(16 * num_tables as u16 - search_range).to_be_bytes());
+    // 表が 4096 以上だと 16 倍が u16 に収まらない（そういう sfnt は規格の外）。u32 で計算して
+    // 下位 16 ビットを入れる（`u16` のまま掛けると、デバッグビルドで桁あふれで落ちる）。
+    let range_shift = (16 * num_tables as u32 - (16u32 << entry_selector)) as u16;
+    out[10..12].copy_from_slice(&range_shift.to_be_bytes());
     for (i, table) in tables.iter().enumerate() {
         let dir = 12 + i * 16;
         out[dir..dir + 4].copy_from_slice(&table.tag);
@@ -3814,6 +3817,22 @@ mod security_tests {
         data[dir + 8..dir + 12].copy_from_slice(&4u32.to_be_bytes());
         data[dir + 12..dir + 16].copy_from_slice(&(1024 * 1024 * 1024u32).to_be_bytes());
         assert!(decode_woff(&data).is_none());
+    }
+
+    #[test]
+    fn woff_with_thousands_of_tables_is_decoded_without_overflow() {
+        for num_tables in [4095usize, 4096, 8192, 65_535] {
+            let mut data = vec![0u8; 44 + num_tables * 20];
+            data[0..4].copy_from_slice(b"wOFF");
+            data[12..14].copy_from_slice(&(num_tables as u16).to_be_bytes());
+            for i in 0..num_tables {
+                let dir = 44 + i * 20;
+                data[dir..dir + 4].copy_from_slice(&(i as u32).to_be_bytes());
+                data[dir + 4..dir + 8].copy_from_slice(&64u32.to_be_bytes());
+            }
+            // 空の表だけなので、組み直せる（桁あふれで落ちないことを確かめる）。
+            assert!(decode_woff(&data).is_some(), "{num_tables} tables");
+        }
     }
 
     #[test]
