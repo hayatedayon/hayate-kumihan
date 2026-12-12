@@ -18,32 +18,33 @@
 #![warn(clippy::exhaustive_structs, clippy::exhaustive_enums)]
 
 pub mod annotations;
-pub mod aozora;
+mod aozora;
 pub mod assist;
+pub mod book;
 pub mod cache;
 pub mod calibre;
 pub mod catalog;
 pub mod cfi;
 mod color;
 pub mod compat;
-pub mod css;
+mod css;
 pub mod display;
-pub mod documents;
-pub mod epub;
+mod documents;
+mod epub;
 mod error;
 pub mod export;
 pub mod fonts;
 pub mod formats;
-pub mod kfx;
+mod kfx;
 mod layout;
 pub mod lazy;
-pub mod mobi;
+mod mobi;
 pub mod notes;
 #[cfg(feature = "pdf")]
-pub mod pdf;
+mod pdf;
 #[cfg(not(feature = "pdf"))]
 #[path = "pdf_disabled.rs"]
-pub mod pdf;
+mod pdf;
 pub mod reading;
 pub mod search;
 pub mod shared;
@@ -53,94 +54,59 @@ mod test_scaling;
 mod test_vectors;
 mod whitespace;
 
-pub use annotations::{AnnotationError, AnnotationSet, Bookmark, Marker};
-pub use aozora::{decode_text_bytes, open_aozora, parse_aozora_text};
-pub use assist::{
-    accessibility_tree, dictionary_lookup, hit_context, merge_annotation_sets, merge_positions,
-    prerender_plan, search_highlights, A11yNode, A11yRole, DictionaryLookup, ReadingPositionSync,
+// The names a program needs first. Everything else is reached through its
+// module (`hayate_kumihan::reading::max_pane_width`, `display::Gradient`, ...).
+pub use book::{Book, Chapter, Metadata, NonLinear, OpenOptions, TocEntry};
+pub use color::Color;
+pub use display::{
+    DisplayItem, GlyphPlacement, ImageHandle, ImagePlacement, LinkRect, Page, Rect, RectPlacement,
 };
+pub use error::{Error, ErrorKind, Result};
+pub use fonts::{FontId, FontWeight, Fonts, GlyphFlags, GlyphImage, GlyphImageKind};
+pub use search::{SearchHit, SearchOptions};
+
+// Reading-position and sharing names. They stay at the root until the
+// module layout around them is settled.
+pub use annotations::{AnnotationError, AnnotationSet, Bookmark, Marker};
 pub use cfi::{
     cfi_for_position, cfi_for_position_with_text_assertion, cfi_for_range, resolve_cfi,
     resolve_cfi_range, CfiPosition, CfiRange,
 };
-pub use color::Color;
-pub use error::{Error, ErrorKind, Result};
-
-pub use cache::{
-    book_fingerprint, settings_fingerprint, CacheError, CachedPage, PaginationCache,
-    PAGINATION_CACHE_VERSION,
-};
-pub use calibre::{open_calibre_library, parse_calibre_library, CalibreBook, CalibreFormat};
-pub use catalog::{
-    book_images, book_links, book_stats, book_stats_at_speed, can_choose_fixed_view,
-    can_shift_fixed_spread, effective_page_progression, estimated_reading_minutes, external_links,
-    fixed_layout_scroll_placements, fixed_layout_single_page, fixed_layout_spread_page,
-    fixed_layout_spread_pages, fixed_layout_spreads, fixed_layout_spreads_with_options,
-    fixed_layout_width_placement, fixed_page_at_scroll_offset, image_only_chapters,
-    is_image_only_chapter, link_kind, overlay_position_at, overlay_time_for_offset,
-    overlay_total_duration_ms, should_show_spread, spread_direction_for_book, toc_entry_at,
-    toc_entry_index_at, toc_path_at, BookLink, BookStats, ChapterImage, ChapterStats,
-    FixedPagePlacement, FixedSpread, FixedSpreadOptions, FixedViewMode, LinkKind, OverlayPosition,
-    DEFAULT_CHARS_PER_MINUTE,
-};
 pub use compat::{reader_chapter_text, reader_text_of_xhtml, TextPositionMap};
-pub use css::{
-    AlignItems, Clear, ComputedStyle, Display, FlexDirection, Float, FontFace, JustifyContent,
-    ResolveContext, StyleSheet, TextAlign, TrackSize,
-};
-pub use display::{
-    ClipCoord, ClipPath, DecodedImage, DisplayEffects, DisplayItem, FilterFn, GlyphPlacement,
-    Gradient, GradientKind, ImageHandle, ImageId, ImageMeta, ImagePlacement, LinkRect, Page, Rect,
-    RectPlacement, Shadow, Transform,
-};
-pub use documents::{open_docx, open_odt, open_rtf, open_xps};
-pub use epub::{
-    authors_display, chapter_plain_text, list_renditions, normalize_role, open_with_options,
-    parse_chapter, AccessibilityMetadata, Block, Book, Chapter, Cover, Creator, ElemRef,
-    ElemSummary, FixedLayoutImage, FixedLayoutPage, GuideEntry, ImageInfo, Inline, InlineContext,
-    MediaOverlay, Metadata, NonLinear, OpenOptions, OverlayClip, PageProgressionDirection,
-    PageSpreadSide, ParsedChapter, PublicationRendition, Rendition, SemanticEntry, TocEntry,
-};
-pub use export::{
-    book_ssml, chapter_ssml, cover_image, cover_thumbnail_png, export_calibre_opf, export_cbz,
-    export_docx, export_epub, export_mobi, export_pdf, export_text, image_thumbnail_png,
-    page_thumbnail_png, parse_opds2_catalog, parse_opds_catalog, stats_json, stats_json_from,
-    CoverImage, OpdsCatalog, OpdsEntry, OpdsLink,
-};
-pub use formats::{
-    open_cbt, open_fb2, open_fbz, open_html, open_markdown, open_markup, open_mhtml, open_pdb,
-    open_warc, open_webpub, open_zip_book, parse_cbt_book, parse_fb2_book, parse_html_book,
-    parse_markdown_book, parse_markup_book, parse_pdb_book, MarkupKind,
-};
-pub use kfx::{open_kfx, parse_kfx_book};
-pub use lazy::{load_book_resource, open_book_info, BookInfo, ChapterInfo};
-pub use mobi::{open_mobi, parse_mobi_book};
-pub use notes::{footnote_for_href, footnotes, note_references, Footnote, NoteKind, NoteReference};
-pub use pdf::{open_pdf, parse_pdf_book};
-pub use reading::{
-    add_display_preset, bookmark_heading, compute_book_position, contrast_ratio,
-    delete_display_preset, dictionary_context, estimate_pages_per_chapter, is_dark_background,
-    is_read_page, is_weak_heading_label, joins_spread, locate_book_page, matching_display_preset,
-    max_pane_width, normalize_display_preset_name, overwrite_display_preset, page_excerpt,
-    page_labels, pages_left_in_book, pages_left_in_chapter, query_from_selection, reading_progress,
-    reading_progress_with, reflow_pane_width, relative_luminance, rename_display_preset,
-    speech_segments, speech_segments_text, split_minutes, spread_for_page, spread_gutter,
-    spread_layout, tidy_excerpt, DictionaryContext, DisplayPreset, DisplayValues, PageLabel,
-    PageLabelSource, PageWidthMode, ReadingAnchor, ReadingPace, ReadingProgress, SpeechSegment,
-    Spread, SpreadDirection, SpreadOptions, SpreadPlacement, Theme, ThemePreset, Typography,
-    TypographyPreset, DEFAULT_PACE_CHARS_PER_MINUTE, DEFAULT_PACE_CHARS_PER_PAGE,
-    MAX_DISPLAY_PRESETS, MAX_DISPLAY_PRESET_NAME_CHARS, MAX_EXCERPT_CHARS, MAX_LINE_CHARS,
-    MAX_SELECTION_QUERY_CHARS, MIN_BOOK_PANE_WIDTH, MIN_COMPONENT_CONTRAST,
-    MIN_HORIZONTAL_GUTTER_CHARS, MIN_READABLE_CONTRAST, MORE_COMPONENT_CONTRAST,
-    MORE_READABLE_CONTRAST, PACE_PAGES_TO_LEARN,
-};
-
-pub use fonts::{FontId, FontWeight, Fonts, GlyphFlags, GlyphImage, GlyphImageKind};
-pub use search::{search_book, search_book_each, SearchError, SearchHit, SearchOptions};
 pub use shared::{
     shared_aozora_identifier, shared_book_fingerprint, shared_fingerprint_is_valid,
     shared_fingerprint_length, shared_fingerprint_of_file, shared_fingerprint_of_reader,
     shared_hash_hex,
+};
+
+// Names the crate's own modules reach as `crate::Name`.
+#[allow(unused_imports)]
+use {
+    aozora::{decode_text_bytes, open_aozora, parse_aozora_text},
+    assist::ReadingPositionSync,
+    cache::{book_cache_key, settings_cache_key},
+    catalog::{
+        effective_page_progression, fixed_layout_single_page, fixed_layout_spread_page,
+        fixed_layout_spread_pages, FixedPagePlacement, FixedSpread, FixedSpreadOptions,
+    },
+    css::{
+        AlignItems, Clear, ComputedStyle, Display, FlexDirection, Float, FontFace, JustifyContent,
+        ResolveContext, StyleSheet, TextAlign, TrackSize,
+    },
+    display::{
+        ClipCoord, ClipPath, DecodedImage, DisplayEffects, FilterFn, Gradient, GradientKind,
+        ImageId, ImageMeta, Shadow, Transform,
+    },
+    epub::{
+        authors_display, chapter_plain_text, list_renditions, normalize_role, open_with_options,
+        parse_chapter, AccessibilityMetadata, Block, Cover, Creator, ElemRef, ElemSummary,
+        FixedLayoutImage, FixedLayoutPage, GuideEntry, ImageInfo, Inline, InlineContext,
+        MediaOverlay, OverlayClip, PageProgressionDirection, PageSpreadSide, ParsedChapter,
+        PublicationRendition, Rendition, SemanticEntry,
+    },
+    notes::{Footnote, NoteKind, NoteReference},
+    reading::ReadingAnchor,
+    search::{search_book, search_book_each, SearchError},
 };
 
 use std::path::Path;
@@ -174,7 +140,7 @@ pub enum PageSide {
     Right,
 }
 
-/// How [`Engine::layout_chapter_scroll_with_mode`] arranges a
+/// How [`Engine::layout_chapter_scroll`] arranges a
 /// chapter for scrolling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
@@ -191,7 +157,7 @@ pub enum ScrollMode {
 }
 
 /// Layout parameters. Lengths are abstract pixels in page space.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct LayoutSettings {
     pub page_width: f32,
@@ -235,9 +201,6 @@ pub struct LayoutSettings {
     /// (including link colour). When false, it only replaces the
     /// default colour where the book sets none.
     pub override_css_color: bool,
-    /// Highlight/marker ranges drawn as background rectangles
-    /// behind the glyphs (search hits, annotations).
-    pub highlights: Vec<Highlight>,
     /// Whether chapters with spine `linear="no"` are laid out by
     /// [`Engine::layout`]. The default, [`NonLinear::OutOfFlow`],
     /// leaves them out. [`NonLinear::InFlow`] lays out every
@@ -338,7 +301,6 @@ impl Default for LayoutSettings {
             text_color: None,
             background_color: None,
             override_css_color: false,
-            highlights: Vec::new(),
             non_linear: NonLinear::OutOfFlow,
         }
     }
@@ -436,6 +398,17 @@ fn layout_thread_count(max_layout_threads: usize, chapters: usize) -> usize {
 impl Default for Engine {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine")
+            .field("fonts", &self.fonts)
+            .field("max_layout_threads", &self.max_layout_threads)
+            .field("cached_chapters", &self.chapter_cache.len())
+            .field("cached_pages", &self.cached_page_total)
+            .finish_non_exhaustive()
     }
 }
 
@@ -614,14 +587,6 @@ impl Engine {
         let book = epub::open_with_options(path.as_ref(), options)?;
         self.load_embedded_fonts_guarded(&book)?;
         Ok(book)
-    }
-
-    /// Renditions declared by a book file, without opening one.
-    pub fn list_renditions(
-        &self,
-        path: impl AsRef<Path>,
-    ) -> epub::Result<Vec<PublicationRendition>> {
-        epub::list_renditions(path.as_ref())
     }
 
     /// Load a user-chosen font (e.g. a reading UD font the host
@@ -834,7 +799,7 @@ impl Engine {
             .filter(|(_, chapter)| settings.non_linear.includes(chapter))
             .map(|(i, _)| i)
             .collect();
-        let book_fp = book_fingerprint(book);
+        let book_fp = book_cache_key(book);
         let misses: Vec<usize> = linear
             .iter()
             .copied()
@@ -969,32 +934,24 @@ impl Engine {
             .collect()
     }
 
-    /// `book_fingerprint` は本の中身を全部なめるので、呼ぶ側が 1 回の操作につき 1 回だけ
+    /// `book_key` は本の中身を全部なめるので、呼ぶ側が 1 回の操作につき 1 回だけ
     /// 計算して渡す（章ごとに計算すると、章の数 × 本の大きさの時間がかかる）。
     fn chapter_cache_key(
         &self,
-        book_fingerprint: u64,
+        book_key: u64,
         settings: &LayoutSettings,
         chapter_index: usize,
     ) -> (u64, u64, usize) {
         use std::hash::{Hash, Hasher};
-        // Highlights move no page boundaries but do change the
-        // display list, so they join the cache key.
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        settings_fingerprint(settings).hash(&mut h);
+        settings_cache_key(settings).hash(&mut h);
         self.font_aliases.len().hash(&mut h);
-        for hl in &settings.highlights {
-            hl.chapter_index.hash(&mut h);
-            hl.char_start.hash(&mut h);
-            hl.char_end.hash(&mut h);
-            hl.color.hash(&mut h);
-        }
-        (book_fingerprint, h.finish(), chapter_index)
+        (book_key, h.finish(), chapter_index)
     }
 
     fn insert_cached_chapter(
         &mut self,
-        book_fingerprint: u64,
+        book_key: u64,
         settings: &LayoutSettings,
         chapter_index: usize,
         pages: Vec<Page>,
@@ -1015,14 +972,14 @@ impl Engine {
         if pages.len() <= MAX_CACHED_PAGES && image_bytes <= MAX_CACHED_IMAGE_BYTES {
             self.cached_page_total += pages.len();
             self.cached_image_bytes += image_bytes;
-            let key = self.chapter_cache_key(book_fingerprint, settings, chapter_index);
+            let key = self.chapter_cache_key(book_key, settings, chapter_index);
             self.chapter_cache.insert(key, std::sync::Arc::new(pages));
         }
     }
 
     /// Number of chapters currently held in the incremental
     /// layout cache (for hosts/tests observing reuse).
-    pub fn cached_chapters(&self) -> usize {
+    pub fn cached_chapter_count(&self) -> usize {
         self.chapter_cache.len()
     }
 
@@ -1062,15 +1019,15 @@ impl Engine {
             // フォントが無いときの `Err` も、範囲外の章の空の結果も、`layout_chapter_keyed` が返す。
             return self.layout_chapter_keyed(book, 0, chapter_index, settings);
         }
-        self.layout_chapter_keyed(book, book_fingerprint(book), chapter_index, settings)
+        self.layout_chapter_keyed(book, book_cache_key(book), chapter_index, settings)
     }
 
     /// 1 章を組む（キャッシュに無ければ）。章の組版が落ちても、その章を代わりの表示にして
-    /// 返す。`book_fingerprint` は呼ぶ側が計算して渡す。
+    /// 返す。`book_key` は呼ぶ側が計算して渡す。
     fn layout_chapter_keyed(
         &mut self,
         book: &Book,
-        book_fingerprint: u64,
+        book_key: u64,
         chapter_index: usize,
         settings: &LayoutSettings,
     ) -> Result<Vec<Page>> {
@@ -1080,7 +1037,7 @@ impl Engine {
         if chapter_index >= book.chapters.len() {
             return Ok(Vec::new());
         }
-        let key = self.chapter_cache_key(book_fingerprint, settings, chapter_index);
+        let key = self.chapter_cache_key(book_key, settings, chapter_index);
         if let Some(pages) = self.chapter_cache.get(&key) {
             return Ok((**pages).clone());
         }
@@ -1109,7 +1066,7 @@ impl Engine {
                 self.unavailable_chapter_pages(book, chapter_index, settings)
             }
         };
-        self.insert_cached_chapter(book_fingerprint, settings, chapter_index, pages.clone());
+        self.insert_cached_chapter(book_key, settings, chapter_index, pages.clone());
         Ok(pages)
     }
 
@@ -1310,34 +1267,24 @@ impl Engine {
     /// writing grows leftward from the first column (scroll
     /// horizontally, first column at the right). The returned
     /// page is trimmed to the content plus margins. Chapters too
-    /// long for one strip are stitched from page bands. Errors are
-    /// the same as [`Engine::layout`].
+    /// long for one strip are stitched from page bands.
+    ///
+    /// With [`ScrollMode::Stacked`], normal pages are laid out and stacked
+    /// downward, which is how most vertical-writing readers offer vertical
+    /// scrolling. Errors are the same as [`Engine::layout`].
     pub fn layout_chapter_scroll(
-        &mut self,
-        book: &Book,
-        chapter_index: usize,
-        settings: &LayoutSettings,
-    ) -> Result<Page> {
-        self.layout_chapter_scroll_with_mode(book, chapter_index, settings, ScrollMode::Flow)
-    }
-
-    /// [`Engine::layout_chapter_scroll`] with an explicit
-    /// [`ScrollMode`]. `Stacked` lays out normal pages and
-    /// stacks them downward, which is how most vertical-writing
-    /// readers offer vertical scrolling.
-    pub fn layout_chapter_scroll_with_mode(
         &mut self,
         book: &Book,
         chapter_index: usize,
         settings: &LayoutSettings,
         mode: ScrollMode,
     ) -> Result<Page> {
-        self.catch_panic(stringify!(layout_chapter_scroll_with_mode), |engine| {
-            engine.layout_chapter_scroll_with_mode_unguarded(book, chapter_index, settings, mode)
+        self.catch_panic(stringify!(layout_chapter_scroll), |engine| {
+            engine.layout_chapter_scroll_unguarded(book, chapter_index, settings, mode)
         })
     }
 
-    fn layout_chapter_scroll_with_mode_unguarded(
+    fn layout_chapter_scroll_unguarded(
         &mut self,
         book: &Book,
         chapter_index: usize,
@@ -1378,138 +1325,11 @@ impl Engine {
         ))
     }
 
-    /// Lay out the whole book with new settings and report the
-    /// page that now contains `anchor`, so a font-size / margin
-    /// change keeps the reader at the same place. Capture the
-    /// anchor from the old layout with
-    /// [`ReadingAnchor::at_page`] before changing settings.
-    pub fn layout_preserving_position(
-        &mut self,
-        book: &Book,
-        settings: &LayoutSettings,
-        anchor: ReadingAnchor,
-    ) -> Result<(Vec<Page>, Option<usize>)> {
-        let pages = self.layout(book, settings)?;
-        let page = anchor.page_in(&pages);
-        Ok((pages, page))
-    }
-
     /// The engine's fonts, to hand to a renderer
     /// (`Renderer::render(page, engine.fonts())`). Clone the result
     /// to give it to another thread.
     pub fn fonts(&self) -> &Fonts {
         &self.fonts
-    }
-
-    /// Search the whole book's plain text. Whitespace in the query
-    /// matches any run of whitespace in the text (including none of
-    /// the block separators), matching Hayate Reader's search so results agree. Ruby
-    /// readings are not part of the plain text, so they never match.
-    pub fn search(&self, book: &Book, query: &str) -> Vec<SearchHit> {
-        search::search_book(book, query, &SearchOptions::default()).unwrap_or_default()
-    }
-
-    /// Search with options: case folding, full/half-width
-    /// normalization, regular expressions. See [`SearchOptions`].
-    pub fn search_with_options(
-        &self,
-        book: &Book,
-        query: &str,
-        options: &SearchOptions,
-    ) -> Result<Vec<SearchHit>, SearchError> {
-        search::search_book(book, query, options)
-    }
-
-    /// Streaming search: hits are delivered to `on_hit` as
-    /// they are found; return `false` to stop early. See
-    /// [`search_book_each`].
-    pub fn search_each(
-        &self,
-        book: &Book,
-        query: &str,
-        options: &SearchOptions,
-        on_hit: &mut dyn FnMut(SearchHit) -> bool,
-    ) -> Result<usize, SearchError> {
-        search::search_book_each(book, query, options, on_hit)
-    }
-
-    /// Plain text of a char range in one chapter, for copying a
-    /// selection made with [`Page::caret_offset_at_point`].
-    /// Out-of-range ends are clamped.
-    pub fn selected_text(
-        &self,
-        book: &Book,
-        chapter_index: usize,
-        start: usize,
-        end: usize,
-    ) -> String {
-        let Some(chapter) = book.chapters.get(chapter_index) else {
-            return String::new();
-        };
-        let plain: Vec<char> = epub::chapter_plain_text(chapter).chars().collect();
-        let (lo, hi) = (
-            start.min(end).min(plain.len()),
-            start.max(end).min(plain.len()),
-        );
-        plain[lo..hi].iter().collect()
-    }
-
-    /// EPUB CFI for a chapter + char offset position, for
-    /// storing bookmarks/markers in the standard form.
-    pub fn cfi_for_position(
-        &self,
-        book: &Book,
-        chapter_index: usize,
-        char_offset: usize,
-    ) -> Option<String> {
-        cfi::cfi_for_position(book, chapter_index, char_offset)
-    }
-
-    /// EPUB CFI with a text assertion (context characters on
-    /// each side) for relocation robustness.
-    pub fn cfi_for_position_with_text_assertion(
-        &self,
-        book: &Book,
-        chapter_index: usize,
-        char_offset: usize,
-        context_chars: usize,
-    ) -> Option<String> {
-        cfi::cfi_for_position_with_text_assertion(book, chapter_index, char_offset, context_chars)
-    }
-
-    /// EPUB range CFI between two positions (marker span).
-    pub fn cfi_for_range(
-        &self,
-        book: &Book,
-        start: CfiPosition,
-        end: CfiPosition,
-    ) -> Option<String> {
-        cfi::cfi_for_range(book, start, end)
-    }
-
-    /// Resolve an EPUB CFI back to a chapter + char offset.
-    pub fn resolve_cfi(&self, book: &Book, cfi: &str) -> Option<CfiPosition> {
-        cfi::resolve_cfi(book, cfi)
-    }
-
-    /// Resolve an EPUB range CFI back to two positions.
-    pub fn resolve_cfi_range(&self, book: &Book, cfi: &str) -> Option<CfiRange> {
-        cfi::resolve_cfi_range(book, cfi)
-    }
-
-    /// All footnote/endnote bodies in the book, for popup display.
-    pub fn footnotes(&self, book: &Book) -> Vec<Footnote> {
-        notes::footnotes(book)
-    }
-
-    /// In-text note references with their note bodies attached.
-    pub fn note_references(&self, book: &Book) -> Vec<NoteReference> {
-        notes::note_references(book)
-    }
-
-    /// Note body a link target points at (popup on link tap).
-    pub fn footnote_for_href(&self, book: &Book, href: &str) -> Option<Footnote> {
-        notes::footnote_for_href(book, href)
     }
 }
 
@@ -1870,17 +1690,31 @@ mod tests {
 
     #[test]
     fn search_ignores_ruby_readings_and_whitespace() {
-        let engine = Engine::new();
         let book = book_with(
             "<html><body><p>彼は<ruby>漢字<rt>かんじ</rt></ruby>を書いた。             次の行 へ続く。</p></body></html>",
         );
-        assert_eq!(engine.search(&book, "かんじ").len(), 0);
-        let hits = engine.search(&book, "漢字");
+        assert_eq!(
+            search_book(&book, "かんじ", &SearchOptions::default())
+                .unwrap_or_default()
+                .len(),
+            0
+        );
+        let hits = search_book(&book, "漢字", &SearchOptions::default()).unwrap_or_default();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].char_offset, 2);
         // Query whitespace matches a whitespace run in the text.
-        assert_eq!(engine.search(&book, "行 へ").len(), 1);
-        assert_eq!(engine.search(&book, "  ").len(), 0);
+        assert_eq!(
+            search_book(&book, "行 へ", &SearchOptions::default())
+                .unwrap_or_default()
+                .len(),
+            1
+        );
+        assert_eq!(
+            search_book(&book, "  ", &SearchOptions::default())
+                .unwrap_or_default()
+                .len(),
+            0
+        );
     }
 
     #[test]
@@ -1981,88 +1815,59 @@ mod tests {
 
     #[test]
     fn search_streams_and_stops_early() {
-        let engine = Engine::new();
         let book = book_with("<html><body><p>海と海と海。</p></body></html>");
         let mut seen = Vec::new();
-        let delivered = engine
-            .search_each(&book, "海", &SearchOptions::default(), &mut |hit| {
-                seen.push(hit.char_offset);
-                seen.len() < 2
-            })
-            .unwrap();
+        let delivered = search_book_each(&book, "海", &SearchOptions::default(), &mut |hit| {
+            seen.push(hit.char_offset);
+            seen.len() < 2
+        })
+        .unwrap();
         assert_eq!(delivered, 2);
         assert_eq!(seen, vec![0, 2]);
         let opts = SearchOptions {
             max_hits: 1,
             ..Default::default()
         };
-        assert_eq!(
-            engine
-                .search_with_options(&book, "海", &opts)
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(search_book(&book, "海", &opts).unwrap().len(), 1);
         let opts = SearchOptions {
             chapter_start: 1,
             ..Default::default()
         };
-        assert_eq!(
-            engine
-                .search_with_options(&book, "海", &opts)
-                .unwrap()
-                .len(),
-            0
-        );
+        assert_eq!(search_book(&book, "海", &opts).unwrap().len(), 0);
     }
 
     #[test]
     fn search_options_case_width_regex() {
-        let engine = Engine::new();
         let book = book_with(
             "<html><body><p>ＡＢＣとabcとｶﾞﾝﾊﾞﾙとガンバル。第3章と第12章。</p></body></html>",
         );
         // Default: case/width sensitive.
-        assert_eq!(engine.search(&book, "abc").len(), 1);
-        assert_eq!(engine.search(&book, "ABC").len(), 0);
+        assert_eq!(
+            search_book(&book, "abc", &SearchOptions::default())
+                .unwrap_or_default()
+                .len(),
+            1
+        );
+        assert_eq!(
+            search_book(&book, "ABC", &SearchOptions::default())
+                .unwrap_or_default()
+                .len(),
+            0
+        );
         // Case-insensitive only: fullwidth still distinct.
         let opts = SearchOptions {
             case_sensitive: false,
             ..Default::default()
         };
-        assert_eq!(
-            engine
-                .search_with_options(&book, "ABC", &opts)
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(search_book(&book, "ABC", &opts).unwrap().len(), 1);
         // Width normalization: both directions, kana dakuten.
         let opts = SearchOptions {
             normalize_width: true,
             ..Default::default()
         };
-        assert_eq!(
-            engine
-                .search_with_options(&book, "ABC", &opts)
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(
-            engine
-                .search_with_options(&book, "ガンバル", &opts)
-                .unwrap()
-                .len(),
-            2
-        );
-        assert_eq!(
-            engine
-                .search_with_options(&book, "ｶﾞﾝﾊﾞﾙ", &opts)
-                .unwrap()
-                .len(),
-            2
-        );
+        assert_eq!(search_book(&book, "ABC", &opts).unwrap().len(), 1);
+        assert_eq!(search_book(&book, "ガンバル", &opts).unwrap().len(), 2);
+        assert_eq!(search_book(&book, "ｶﾞﾝﾊﾞﾙ", &opts).unwrap().len(), 2);
         // Both: fullwidth uppercase found by lowercase query.
         let opts = SearchOptions {
             case_sensitive: false,
@@ -2070,7 +1875,7 @@ mod tests {
             regex: false,
             ..Default::default()
         };
-        let hits = engine.search_with_options(&book, "abc", &opts).unwrap();
+        let hits = search_book(&book, "abc", &opts).unwrap();
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].char_offset, 0);
         assert_eq!(hits[0].char_len, 3);
@@ -2079,24 +1884,16 @@ mod tests {
             regex: true,
             ..Default::default()
         };
-        let hits = engine
-            .search_with_options(&book, "第[0-9]+章", &opts)
-            .unwrap();
+        let hits = search_book(&book, "第[0-9]+章", &opts).unwrap();
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[1].char_len, 4);
         // Invalid regex is an error, not a panic or empty result.
         assert!(matches!(
-            engine.search_with_options(&book, "(", &opts),
+            search_book(&book, "(", &opts),
             Err(SearchError::InvalidRegex(_))
         ));
         // Empty regex matches are skipped.
-        assert_eq!(
-            engine
-                .search_with_options(&book, "x*", &opts)
-                .unwrap()
-                .len(),
-            0
-        );
+        assert_eq!(search_book(&book, "x*", &opts).unwrap().len(), 0);
     }
 
     #[test]
@@ -2843,18 +2640,22 @@ mod layout_tests {
         );
         let settings = small_settings();
         let first = engine.layout(&book1, &settings).unwrap();
-        assert_eq!(engine.cached_chapters(), 2);
+        assert_eq!(engine.cached_chapter_count(), 2);
         let second = engine.layout(&book1, &settings).unwrap();
         assert_eq!(first.len(), second.len());
-        assert_eq!(engine.cached_chapters(), 2, "reuse, no new entries");
+        assert_eq!(engine.cached_chapter_count(), 2, "reuse, no new entries");
         let bigger = LayoutSettings {
             font_size: 48.0,
             ..small_settings()
         };
         let _ = engine.layout(&book1, &bigger).unwrap();
-        assert_eq!(engine.cached_chapters(), 4, "new settings typeset anew");
+        assert_eq!(
+            engine.cached_chapter_count(),
+            4,
+            "new settings typeset anew"
+        );
         engine.clear_layout_cache();
-        assert_eq!(engine.cached_chapters(), 0);
+        assert_eq!(engine.cached_chapter_count(), 0);
     }
 
     #[test]
@@ -3068,9 +2869,9 @@ mod layout_tests {
         assert_eq!(rects.len(), 1);
         assert!(rects[0].h >= third.cell_h * 2.5);
         assert_eq!(page.rects_for_range(4, 4).len(), 0);
-        assert_eq!(engine.selected_text(&book, 0, 1, 4), "いうえ");
-        assert_eq!(engine.selected_text(&book, 0, 4, 1), "いうえ");
-        assert_eq!(engine.selected_text(&book, 9, 0, 3), "");
+        assert_eq!(book.text_range(0, 1, 4), "いうえ");
+        assert_eq!(book.text_range(0, 4, 1), "いうえ");
+        assert_eq!(book.text_range(9, 0, 3), "");
     }
 
     #[test]
@@ -3080,21 +2881,24 @@ mod layout_tests {
             vec!["<html><body><p>海が見えた。海が見えた。</p></body></html>"],
             true,
         );
-        let hits = engine.search(&book, "海が見えた");
+        let hits = search_book(&book, "海が見えた", &SearchOptions::default()).unwrap_or_default();
         assert_eq!(hits.len(), 2);
-        let settings = LayoutSettings {
-            highlights: hits
-                .iter()
-                .map(|h| Highlight {
-                    chapter_index: h.chapter_index,
-                    char_start: h.char_offset,
-                    char_end: h.char_offset + h.char_len,
-                    color: Color::rgba(255, 235, 120, 255),
-                })
-                .collect(),
-            ..small_settings()
-        };
-        let pages = engine.layout(&book, &settings).unwrap();
+        let highlights: Vec<Highlight> = hits
+            .iter()
+            .map(|h| {
+                Highlight::new(
+                    h.chapter_index,
+                    h.char_offset,
+                    h.char_offset + h.char_len,
+                    Color::rgba(255, 235, 120, 255),
+                )
+            })
+            .collect();
+        let settings = small_settings();
+        let mut pages = engine.layout(&book, &settings).unwrap();
+        let laid_out_items = pages[0].items.len();
+        pages[0].apply_highlights(&highlights);
+        assert_eq!(pages[0].items.len(), laid_out_items + 2);
         // Highlight rects come before any glyph item.
         let first_glyph = pages[0]
             .items
@@ -3220,7 +3024,7 @@ mod layout_tests {
                 assert!(body_cell.y > head.y, "rows go top to bottom");
             }
             // Plain-text offsets unchanged by the cell separator.
-            assert_eq!(engine.selected_text(&book, 0, 0, 3), "時刻\u{3000}");
+            assert_eq!(book.text_range(0, 0, 3), "時刻\u{3000}");
         }
     }
 
@@ -3887,7 +3691,9 @@ mod layout_tests {
         let settings = LayoutSettings::default();
         let paged = engine.layout_chapter(&book, 0, &settings).unwrap();
         assert!(paged.len() > 1, "chapter spans pages when paged");
-        let scroll = engine.layout_chapter_scroll(&book, 0, &settings).unwrap();
+        let scroll = engine
+            .layout_chapter_scroll(&book, 0, &settings, ScrollMode::Flow)
+            .unwrap();
         assert!(scroll.vertical);
         assert_eq!(scroll.char_start, 0);
         assert!(scroll.char_end >= paged.last().unwrap().char_end);
@@ -3903,7 +3709,9 @@ mod layout_tests {
             writing_mode: Some(WritingMode::Horizontal),
             ..LayoutSettings::default()
         };
-        let scroll_h = engine.layout_chapter_scroll(&book, 0, &horizontal).unwrap();
+        let scroll_h = engine
+            .layout_chapter_scroll(&book, 0, &horizontal, ScrollMode::Flow)
+            .unwrap();
         assert!(!scroll_h.vertical);
         assert!(
             scroll_h.height > settings.page_height,
@@ -3914,7 +3722,7 @@ mod layout_tests {
         // Stacked vertical scroll: page width, grows downward,
         // later text below earlier text.
         let stacked = engine
-            .layout_chapter_scroll_with_mode(&book, 0, &settings, ScrollMode::Stacked)
+            .layout_chapter_scroll(&book, 0, &settings, ScrollMode::Stacked)
             .unwrap();
         assert!(stacked.vertical);
         assert_eq!(stacked.width, settings.page_width);
@@ -4206,7 +4014,7 @@ mod fuzz_tests {
             };
             let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
             assert!(!pages.is_empty());
-            let _ = engine.search(&book, "漢字");
+            let _ = search_book(&book, "漢字", &SearchOptions::default()).unwrap_or_default();
         }
     }
 
@@ -4489,8 +4297,12 @@ mod security_tests {
             fixed_layout: false,
             ..Default::default()
         };
-        let engine = Engine::new();
-        assert_eq!(engine.search(&book, "あ").len(), 10_000);
+        assert_eq!(
+            search_book(&book, "あ", &SearchOptions::default())
+                .unwrap_or_default()
+                .len(),
+            10_000
+        );
     }
 }
 
@@ -4525,8 +4337,15 @@ mod linear_tests {
         assert!(!notes.is_empty());
         assert!(notes.iter().all(|p| p.chapter_index == 1));
         // Search covers the main flow only.
-        assert!(engine.search(&book, "注釈").is_empty());
-        assert_eq!(engine.search(&book, "本文").len(), 1);
+        assert!(search_book(&book, "注釈", &SearchOptions::default())
+            .unwrap_or_default()
+            .is_empty());
+        assert_eq!(
+            search_book(&book, "本文", &SearchOptions::default())
+                .unwrap_or_default()
+                .len(),
+            1
+        );
     }
 
     fn chapter(href: &str, text: &str, linear: bool) -> Chapter {
@@ -4646,34 +4465,34 @@ mod linear_tests {
     #[test]
     fn in_flow_search_covers_every_chapter() {
         let book = flow_book();
-        let engine = Engine::new();
         let in_flow = SearchOptions {
             non_linear: NonLinear::InFlow,
             ..SearchOptions::default()
         };
-        assert!(engine.search(&book, "注釈").is_empty());
-        let hits = engine.search_with_options(&book, "注釈", &in_flow).unwrap();
+        assert!(search_book(&book, "注釈", &SearchOptions::default())
+            .unwrap_or_default()
+            .is_empty());
+        let hits = search_book(&book, "注釈", &in_flow).unwrap();
         assert_eq!(hits.len(), 60);
         assert!(hits.iter().all(|h| h.chapter_index == 1));
         // Hits come in spine order across the whole book.
-        let all = engine.search_with_options(&book, "です", &in_flow).unwrap();
+        let all = search_book(&book, "です", &in_flow).unwrap();
         let chapters: Vec<usize> = all.iter().map(|h| h.chapter_index).collect();
         assert!(chapters.windows(2).all(|w| w[0] <= w[1]));
         assert_eq!(all.len(), 240);
-        assert_eq!(engine.search(&book, "です").len(), 180);
+        assert_eq!(
+            search_book(&book, "です", &SearchOptions::default())
+                .unwrap_or_default()
+                .len(),
+            180
+        );
         // A chapter window still applies.
         let window = SearchOptions {
             chapter_start: 1,
             chapter_end: Some(2),
             ..in_flow
         };
-        assert_eq!(
-            engine
-                .search_with_options(&book, "です", &window)
-                .unwrap()
-                .len(),
-            60
-        );
+        assert_eq!(search_book(&book, "です", &window).unwrap().len(), 60);
     }
 
     #[test]
@@ -4770,8 +4589,8 @@ mod linear_tests {
         let out = small();
         let inside = in_flow(small());
         assert_ne!(
-            cache::settings_fingerprint(&out),
-            cache::settings_fingerprint(&inside)
+            cache::settings_cache_key(&out),
+            cache::settings_cache_key(&inside)
         );
         // Persisted page boundaries made under one value are
         // refused under the other.
@@ -4784,9 +4603,9 @@ mod linear_tests {
             Err(cache::CacheError::Mismatch)
         );
         // The in-memory per-chapter cache is split as well.
-        let before = engine.cached_chapters();
+        let before = engine.cached_chapter_count();
         let in_pages = engine.layout(&book, &inside).unwrap();
-        assert!(engine.cached_chapters() > before);
+        assert!(engine.cached_chapter_count() > before);
         assert!(in_pages.len() > out_pages.len());
         let restored = cache::PaginationCache::from_pages(&book, &inside, &in_pages);
         assert!(restored.matches(&book, &inside));
@@ -4794,12 +4613,21 @@ mod linear_tests {
     }
 
     #[test]
-    fn out_of_flow_fingerprint_is_unchanged() {
-        // The default must keep the value it had before the
-        // setting existed, so caches saved earlier stay valid.
+    fn out_of_flow_key_is_the_default_and_in_flow_differs() {
+        // `OutOfFlow` is written into the key as nothing at all, so the
+        // value for the default settings does not depend on the setting
+        // (its fixed value is pinned in `cache::tests`).
+        let default = LayoutSettings::default();
+        let mut explicit = default.clone();
+        explicit.non_linear = NonLinear::OutOfFlow;
         assert_eq!(
-            cache::settings_fingerprint(&LayoutSettings::default()),
-            10355937012077498080
+            cache::settings_cache_key(&default),
+            cache::settings_cache_key(&explicit)
+        );
+        explicit.non_linear = NonLinear::InFlow;
+        assert_ne!(
+            cache::settings_cache_key(&default),
+            cache::settings_cache_key(&explicit)
         );
     }
 }
@@ -5150,8 +4978,20 @@ mod coverage_tests {
     /// 空の結果（または `Err`）を返す。解析の入口で落ちるように仕掛けて、全部を通す。
     #[test]
     fn public_functions_that_read_a_book_return_instead_of_panicking() {
+        use crate::assist::{accessibility_tree, dictionary_lookup};
+        use crate::catalog::{
+            book_images, book_links, book_stats, external_links, image_only_chapters,
+            is_image_only_chapter,
+        };
+        use crate::export::{
+            book_ssml, chapter_ssml, export_calibre_opf, export_cbz, export_docx, export_epub,
+            export_mobi, export_pdf, export_text, stats_json,
+        };
+        use crate::notes::{footnote_for_href, footnotes, note_references};
+        use crate::reading::{
+            bookmark_heading, dictionary_context, page_excerpt, page_labels, speech_segments,
+        };
         let book = book_with("<p>本文です。</p><p><a href=\"#a\">注</a></p>", "");
-        let engine = Engine::new();
         let settings = LayoutSettings::default();
         let options = SearchOptions::default();
         let regex = SearchOptions {
@@ -5166,14 +5006,11 @@ mod coverage_tests {
         let _ = reader_chapter_text(chapter);
         let _ = reader_text_of_xhtml(&chapter.xhtml);
         let _ = TextPositionMap::new(chapter);
-        let _ = engine.search(&book, "本文");
-        let _ = engine.search_with_options(&book, "本.", &regex);
         let _ = search_book(&book, "本文", &options);
-        let _ = engine.selected_text(&book, 0, 0, 2);
+        let _ = search_book(&book, "本.", &regex);
         let _ = footnotes(&book);
         let _ = note_references(&book);
         let _ = footnote_for_href(&book, "c.xhtml#a");
-        let _ = engine.footnotes(&book);
         let _ = book_stats(&book);
         let _ = book_links(&book);
         let _ = external_links(&book);
@@ -5182,8 +5019,6 @@ mod coverage_tests {
         let _ = image_only_chapters(&book);
         let _ = cfi_for_position(&book, 0, 1);
         let _ = cfi_for_position_with_text_assertion(&book, 0, 1, 3);
-        let _ = engine.cfi_for_position(&book, 0, 1);
-        let _ = engine.resolve_cfi(&book, "epubcfi(/6/2!/4/2)");
         let _ = accessibility_tree(&book, 0);
         let _ = speech_segments(&book, 0);
         let _ = page_excerpt(&book, 0, 0);
@@ -5385,7 +5220,7 @@ mod coverage_tests {
             engine.layout(&book, &settings).map(|_| ()),
             engine.layout_chapter(&book, 0, &settings).map(|_| ()),
             engine
-                .layout_chapter_scroll(&book, 0, &settings)
+                .layout_chapter_scroll(&book, 0, &settings, ScrollMode::Flow)
                 .map(|_| ()),
         ] {
             let error = failed.expect_err("no fonts is an error");

@@ -243,6 +243,27 @@ impl Page {
             .collect()
     }
 
+    /// Draw highlights (search hits, markers) as background rectangles
+    /// behind the glyphs of this page. Only the highlights of this page's
+    /// chapter are used. Call it on a page you got from the engine; the
+    /// page boundaries do not change.
+    pub fn apply_highlights(&mut self, highlights: &[crate::Highlight]) {
+        let mut rects: Vec<DisplayItem> = Vec::new();
+        for highlight in highlights {
+            if highlight.chapter_index == self.chapter_index {
+                rects.extend(
+                    self.highlight_rects(highlight.char_start, highlight.char_end, highlight.color)
+                        .into_iter()
+                        .map(DisplayItem::Rect),
+                );
+            }
+        }
+        if !rects.is_empty() {
+            rects.append(&mut self.items);
+            self.items = rects;
+        }
+    }
+
     /// Images placed on this page, in drawing order.
     pub fn images(&self) -> impl Iterator<Item = &ImagePlacement> {
         self.items.iter().filter_map(|item| match item {

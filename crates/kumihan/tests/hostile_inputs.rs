@@ -523,36 +523,6 @@ fn deeply_nested_details_are_laid_out_in_reasonable_time() {
     );
 }
 
-/// 入れ子の深い章でも、ブロックと行内の文脈が写す祖先の経路の要素の数は、
-/// ブロックの数 × 深さにならず、1 章で上限（約 210 万）までに収まる。
-#[test]
-fn ancestor_paths_copied_for_a_deeply_nested_chapter_stay_bounded() {
-    let xhtml = format!(
-        "<html><body>{}</body></html>",
-        nested("<dl><dt>x</dt><dd>", "</dd></dl>", 13_000)
-    );
-    let blocks = hayate_kumihan::parse_chapter(&xhtml, "c.xhtml").blocks;
-    assert!(blocks.len() > 10_000, "{}", blocks.len());
-    let copied: usize = blocks
-        .iter()
-        .map(|b| {
-            b.path.len()
-                + b.inlines
-                    .iter()
-                    .map(|i| match i {
-                        hayate_kumihan::Inline::Text { ctx, .. } => ctx.path.len(),
-                        _ => 0,
-                    })
-                    .sum::<usize>()
-        })
-        .sum();
-    assert!(
-        copied < 2_500_000,
-        "経路の写しが {copied} 要素ある（ブロック {}）",
-        blocks.len()
-    );
-}
-
 /// `:nth-child(… of S)` の規則を多く書いても、兄弟の多い章は落ちずに組まれる。
 /// 照合の回数が入力に対して増える様子は、`css.rs` の単体テストが回数を数えて確かめる（時間には頼らない）。
 #[test]

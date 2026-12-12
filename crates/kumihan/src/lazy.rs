@@ -4,7 +4,7 @@
 //! [`open_book_info`] reads only the container/OPF (EPUB) or
 //! the archive directory plus ComicInfo (CBZ), so a host can
 //! populate a bookshelf or show a table of contents for a
-//! large book without paying the full [`crate::epub::open`]
+//! large book without paying the full [`crate::formats::open_with_options`]
 //! cost. Chapter XHTML and resources are then fetched one at
 //! a time with [`load_book_resource`] /
 //! [`BookInfo::load_chapter_xhtml`], each bounded. Full

@@ -1156,7 +1156,7 @@ fn open_mobi_unguarded(path: &Path) -> Result<Book> {
 }
 
 /// Parse MOBI/AZW3 bytes into a [`Book`]. DRM-encrypted
-/// books return [`Error::Unsupported`].
+/// books return [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported).
 pub fn parse_mobi_book(bytes: &[u8], title_hint: &str) -> Result<Book> {
     crate::epub::guard(|| parse_mobi_book_unguarded(bytes, title_hint))
 }

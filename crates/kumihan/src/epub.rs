@@ -9,7 +9,7 @@ use std::io::{Read, Seek};
 use std::path::Path;
 use std::sync::Arc;
 
-pub use crate::error::{Error, ErrorKind, Result};
+pub use crate::error::{Error, Result};
 
 /// Image bytes of a loader, in the shape [`Book`] keeps them.
 pub(crate) fn shared_images(images: HashMap<String, Vec<u8>>) -> HashMap<String, Arc<[u8]>> {
@@ -223,7 +223,7 @@ pub struct Book {
     pub metadata: Metadata,
     /// Cover image, when declared (`properties="cover-image"` or
     /// the EPUB 2 `<meta name="cover">`). Bytes are in
-    /// [`Book::images`] under `cover.href`, or via
+    /// the book's images under `cover.href` ([`Book::image`]), or via
     /// [`Book::cover_bytes`].
     pub cover: Option<Cover>,
     /// True when the book declares fixed layout
@@ -309,7 +309,7 @@ pub struct FixedLayoutPage {
     pub width: Option<u32>,
     pub height: Option<u32>,
     /// The page image, when the page is or contains one.
-    /// Bytes live in [`Book::images`] under `image.href`.
+    /// Bytes are in the book's images under `image.href` ([`Book::image`]).
     pub image: Option<FixedLayoutImage>,
     pub page_spread: Option<PageSpreadSide>,
 }
@@ -439,7 +439,7 @@ pub struct OverlayClip {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct ImageInfo {
-    /// Archive path keying [`Book::images`].
+    /// Archive path of the image, the key for [`Book::image`].
     pub href: String,
     /// Media type guessed from the extension / magic bytes
     /// (`image/png`, `image/jpeg`, `image/svg+xml`, ...).
@@ -453,8 +453,24 @@ pub struct ImageInfo {
 }
 
 impl Book {
+    /// Plain text of a char range in one chapter, for copying a
+    /// selection made with [`Page::caret_offset_at_point`](crate::Page::caret_offset_at_point).
+    /// Out-of-range ends are clamped, and the ends may be given in either
+    /// order. An unknown chapter gives an empty string.
+    pub fn text_range(&self, chapter_index: usize, start: usize, end: usize) -> String {
+        let Some(chapter) = self.chapters.get(chapter_index) else {
+            return String::new();
+        };
+        let plain: Vec<char> = chapter_plain_text(chapter).chars().collect();
+        let (lo, hi) = (
+            start.min(end).min(plain.len()),
+            start.max(end).min(plain.len()),
+        );
+        plain[lo..hi].iter().collect()
+    }
+
     /// Facts about one source image, for zoom display from the
-    /// original bytes in [`Book::images`].
+    /// original bytes (see [`Book::image`]).
     pub fn image_info(&self, href: &str) -> Option<ImageInfo> {
         crate::epub::guarded_default(|| {
             let bytes = self.images.get(href)?;
@@ -671,7 +687,7 @@ pub struct AccessibilityMetadata {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Cover {
-    /// Archive path keying [`Book::images`].
+    /// Archive path of the image, the key for [`Book::image`].
     pub href: String,
     pub media_type: String,
 }
@@ -3702,21 +3718,6 @@ impl std::hash::Hash for ElemSummary {
     }
 }
 
-impl ElemSummary {
-    pub fn has_class(&self, class: &str) -> bool {
-        self.class
-            .as_deref()
-            .map(|c| c.split_whitespace().any(|x| x == class))
-            .unwrap_or(false)
-    }
-    pub fn attr(&self, name: &str) -> Option<&str> {
-        self.attrs
-            .iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.as_str())
-    }
-}
-
 #[derive(Debug, Clone, Eq, Default)]
 #[non_exhaustive]
 pub struct ElemRef {
@@ -3850,24 +3851,6 @@ impl ElemRef {
             .map(|(_, v)| v.as_str())
     }
     /// This element as a flat summary.
-    pub fn summary(&self) -> ElemSummary {
-        ElemSummary {
-            tag: self.tag.clone(),
-            namespace: self.namespace.clone(),
-            attr_namespaces: self.attr_namespaces.clone(),
-            parent: None,
-            depth: self.depth,
-            prev_siblings: self.prev_siblings.clone(),
-            class: self.class.clone(),
-            id: self.id.clone(),
-            attrs: self.attrs.clone(),
-            sibling_index: self.sibling_index,
-            sibling_count: self.sibling_count,
-            type_index: self.type_index,
-            type_count: self.type_count,
-            is_empty: self.is_empty,
-        }
-    }
     /// True when `epub:type` contains `value`.
     pub fn has_epub_type(&self, value: &str) -> bool {
         self.epub_type
@@ -3904,15 +3887,6 @@ impl InlineContext {
     /// `epub:type` value (e.g. `footnote`, `noteref`).
     pub fn has_epub_type(&self, value: &str) -> bool {
         self.path.iter().any(|e| e.has_epub_type(value))
-    }
-
-    /// All `epub:type` values on the path, outermost first.
-    pub fn epub_types(&self) -> Vec<&str> {
-        self.path
-            .iter()
-            .filter_map(|e| e.epub_type.as_deref())
-            .flat_map(|t| t.split_whitespace())
-            .collect()
     }
 }
 
@@ -4605,6 +4579,13 @@ pub struct ParsedChapter {
     /// Element `id` -> char offset in `plain_text`.
     pub anchors: HashMap<String, usize>,
     /// Elements carrying `epub:type`, in document order.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "only the tests read it since the module became private"
+        )
+    )]
     pub semantics: Vec<SemanticEntry>,
 }
 
@@ -6591,7 +6572,7 @@ mod open_error_tests {
         let bytes = include_bytes!("../tests/fixtures/sample.cb7");
         let path = temp_file("comic-off.cb7", bytes);
         let err = open(&path).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Unsupported);
+        assert_eq!(err.kind(), crate::ErrorKind::Unsupported);
     }
 
     #[test]
@@ -6614,7 +6595,7 @@ mod open_error_tests {
         for (name, bytes, what) in cases {
             let path = temp_file(name, bytes);
             match open(&path) {
-                Err(e) if e.kind() == ErrorKind::Unsupported => {
+                Err(e) if e.kind() == crate::ErrorKind::Unsupported => {
                     assert_eq!(e.to_string(), format!("unsupported: {what}"), "{name}")
                 }
                 other => panic!("{name}: expected Unsupported({what}), got {other:?}"),
@@ -8027,5 +8008,42 @@ mod chapter_css_tests {
             .chapter_css
             .iter()
             .all(|c| c.as_deref().is_some_and(|c| c.contains("color: red"))));
+    }
+}
+
+#[cfg(test)]
+mod ancestor_path_tests {
+    use super::*;
+
+    /// 入れ子の深い章でも、ブロックと行内の文脈が写す祖先の経路の要素の数は、
+    /// ブロックの数 × 深さにならず、1 章で上限（約 210 万）までに収まる。
+    #[test]
+    fn ancestor_paths_copied_for_a_deeply_nested_chapter_stay_bounded() {
+        let (open, close, depth) = ("<dl><dt>x</dt><dd>", "</dd></dl>", 13_000usize);
+        let xhtml = format!(
+            "<html><body>{}x{}</body></html>",
+            open.repeat(depth),
+            close.repeat(depth)
+        );
+        let blocks = parse_chapter(&xhtml, "c.xhtml").blocks;
+        assert!(blocks.len() > 10_000, "{}", blocks.len());
+        let copied: usize = blocks
+            .iter()
+            .map(|b| {
+                b.path.len()
+                    + b.inlines
+                        .iter()
+                        .map(|i| match i {
+                            Inline::Text { ctx, .. } => ctx.path.len(),
+                            _ => 0,
+                        })
+                        .sum::<usize>()
+            })
+            .sum();
+        assert!(
+            copied < 2_500_000,
+            "経路の写しが {copied} 要素ある（ブロック {}）",
+            blocks.len()
+        );
     }
 }

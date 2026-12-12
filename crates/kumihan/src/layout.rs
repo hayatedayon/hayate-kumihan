@@ -9635,26 +9635,6 @@ fn layout_chapters_inner(
         }
     }
 
-    // Highlight/marker backgrounds go behind the glyphs.
-    if !settings.highlights.is_empty() {
-        for page in &mut pages {
-            let mut rects: Vec<DisplayItem> = Vec::new();
-            for hl in &settings.highlights {
-                if hl.chapter_index == page.chapter_index {
-                    rects.extend(
-                        page.highlight_rects(hl.char_start, hl.char_end, hl.color)
-                            .into_iter()
-                            .map(DisplayItem::Rect),
-                    );
-                }
-            }
-            if !rects.is_empty() {
-                rects.append(&mut page.items);
-                page.items = rects;
-            }
-        }
-    }
-
     // `@page` margin boxes (running heads / page numbers).
     {
         let boxes: Vec<(String, String)> = css

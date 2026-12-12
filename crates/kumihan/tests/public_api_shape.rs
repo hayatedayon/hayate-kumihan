@@ -5,10 +5,11 @@
 //! (a `Default`, a `new` or another constructor), and a `match` on an enum
 //! must compile with a wildcard arm.
 
+use hayate_kumihan::catalog::FixedSpreadOptions;
 use hayate_kumihan::reading::{DisplayPreset, DisplayValues, Theme, Typography};
 use hayate_kumihan::{
-    Book, Chapter, Color, DisplayItem, Engine, Error, ErrorKind, FixedSpreadOptions, Highlight,
-    LayoutSettings, OpenOptions, Page, SearchOptions,
+    Book, Chapter, Color, DisplayItem, Engine, EngineBuilder, Error, ErrorKind, Fonts, Highlight,
+    ImageHandle, LayoutSettings, LayoutWarning, OpenOptions, Page, SearchOptions,
 };
 
 #[test]
@@ -89,10 +90,28 @@ fn an_enum_match_needs_a_wildcard_arm() {
 fn the_main_types_are_send_and_sync() {
     fn assert<T: Send + Sync>() {}
     assert::<Engine>();
+    assert::<EngineBuilder>();
+    assert::<Fonts>();
     assert::<Book>();
     assert::<Page>();
+    assert::<DisplayItem>();
+    assert::<ImageHandle>();
     assert::<LayoutSettings>();
+    assert::<LayoutWarning>();
     assert::<Error>();
+    assert::<Color>();
+}
+
+#[test]
+fn the_main_types_can_be_printed_and_settings_compared() {
+    let engine = Engine::builder().system_fonts(false).build();
+    assert!(format!("{engine:?}").starts_with("Engine"));
+    assert!(format!("{:?}", engine.fonts()).starts_with("Fonts"));
+    let settings = LayoutSettings::default();
+    assert_eq!(settings, settings.clone());
+    let mut other = settings.clone();
+    other.font_size += 1.0;
+    assert_ne!(settings, other);
 }
 
 #[test]

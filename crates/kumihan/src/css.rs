@@ -141,8 +141,22 @@ pub struct FontFace {
     /// optional). This core loads embedded fonts synchronously
     /// before layout, so every value behaves as `block` with
     /// no invisible-text period; recorded for hosts.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "only the tests read it since the module became private"
+        )
+    )]
     pub display: Option<String>,
     /// `font-stretch` descriptor range in percent.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "only the tests read it since the module became private"
+        )
+    )]
     pub stretch: Option<(f32, f32)>,
 }
 
@@ -1668,6 +1682,13 @@ impl StyleSheet {
     /// element at the end of `path`. `None` when no rule targets
     /// that pseudo-element. The pseudo inherits from the
     /// element's own computed style.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "only the tests read it since the module became private"
+        )
+    )]
     pub fn resolve_pseudo(
         &self,
         path: &[ElemRef],

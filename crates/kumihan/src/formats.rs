@@ -4,11 +4,19 @@
 //!
 //! Everything converts into the same [`Book`] shape (chapters of
 //! XHTML), so layout/search/CFI/annotations work unchanged.
-//! MOBI/AZW3 lives in [`crate::mobi`] (PalmDB container with
-//! its own compression and index records).
+//! MOBI/AZW3 ([`open_mobi`], a PalmDB container with its own compression
+//! and index records) is opened here too.
 
-use crate::aozora::decode_text_bytes;
+// Every way to open a book other than `Engine::open_book`, in one place. A
+// book opened with one of these functions does not register its embedded
+// fonts with an engine; `Engine::open_book` does.
+pub use crate::aozora::{decode_text_bytes, open_aozora, parse_aozora_text};
+pub use crate::documents::{open_docx, open_odt, open_rtf, open_xps};
+pub use crate::epub::{list_renditions, open_with_options};
 use crate::epub::{Book, Chapter, Error, Metadata, PageProgressionDirection, Result, TocEntry};
+pub use crate::kfx::{open_kfx, parse_kfx_book};
+pub use crate::mobi::{open_mobi, parse_mobi_book};
+pub use crate::pdf::{open_pdf, parse_pdf_book};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;

@@ -4,9 +4,9 @@
 //! 文字位置の数え方も同じになること。Hayate Reader が保存した読書位置としおりは、Reader の変換が作る
 //! HTML の文字の数え方で決まるので、変換が少しでも違うと、保存した位置が別の場所を指す。
 
+use hayate_kumihan::formats::{open_aozora, open_zip_book, parse_aozora_text};
 use hayate_kumihan::{
-    open_aozora, open_zip_book, parse_aozora_text, reader_text_of_xhtml, Book, DisplayItem, Engine,
-    LayoutSettings, TextPositionMap, WritingMode,
+    reader_text_of_xhtml, Book, DisplayItem, Engine, LayoutSettings, TextPositionMap, WritingMode,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -143,7 +143,7 @@ fn every_sample_converts_to_what_hayate_reader_wrote() {
         assert!(book.vertical, "{name}");
         assert_eq!(
             book.page_progression,
-            hayate_kumihan::PageProgressionDirection::Rtl,
+            hayate_kumihan::book::PageProgressionDirection::Rtl,
             "{name}"
         );
 

@@ -1,6 +1,6 @@
 //! The public types around fonts.
 //!
-//! The glyphs of the display list ([`GlyphPlacement`](crate::display::GlyphPlacement))
+//! The glyphs of the display list ([`GlyphPlacement`])
 //! and the fonts a renderer needs ([`Fonts`]) are types of this crate; which
 //! font library works inside is not visible from outside. A renderer gets the
 //! image of a glyph from its placement and the [`Fonts`] with

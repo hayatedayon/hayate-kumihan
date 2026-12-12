@@ -293,7 +293,7 @@ fn blit_color(
 // page. This keeps the base painters simple and gives every
 // effect the same semantics for glyphs, rects and images.
 
-use hayate_kumihan::{ClipPath, FilterFn, Shadow, Transform};
+use hayate_kumihan::display::{ClipPath, FilterFn, Shadow, Transform};
 
 fn item_box(item: &DisplayItem) -> (f32, f32, f32, f32) {
     match item {
@@ -316,8 +316,8 @@ type ItemEffects = (
     Option<ClipPath>,
     Vec<FilterFn>,
     Option<String>,
-    Option<hayate_kumihan::Gradient>,
-    Option<std::sync::Arc<hayate_kumihan::DecodedImage>>,
+    Option<hayate_kumihan::display::Gradient>,
+    Option<std::sync::Arc<hayate_kumihan::display::DecodedImage>>,
 );
 
 fn item_effects(item: &DisplayItem) -> ItemEffects {
