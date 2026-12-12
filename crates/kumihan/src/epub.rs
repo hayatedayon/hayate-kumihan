@@ -676,6 +676,11 @@ const MAX_TOTAL_CHAPTER_BYTES: usize = 256 * 1024 * 1024;
 const MAX_TOTAL_CSS_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TOTAL_FONT_BYTES: usize = 128 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES: usize = 768 * 1024 * 1024;
+/// 章ごとに持つ CSS（`<link>` と `<style>` をつないだもの）の合計と、章が読む CSS ファイルの
+/// 合計の上限。章は最大 5000 あり、1 つの CSS（最大 16 MiB）を全章から読めるので、
+/// 上限が無いと章の数 × 16 MiB を確保する。手元の見本 12 冊では、章ごとの CSS の合計が
+/// 最大 1.6 MB だった。
+const MAX_TOTAL_CHAPTER_CSS_BYTES: usize = 64 * 1024 * 1024;
 /// CB7（7z）の展開器が使うメモリ（辞書・モデル・ヘッダーの buffer）の上限（KiB）。
 /// 7-Zip の既定から最大圧縮までの LZMA2 の辞書は 16〜64 MiB なので、256 MiB に十分収まる。
 const MAX_CB7_DECODER_MEMORY_KIB: usize = 256 * 1024;
@@ -711,6 +716,34 @@ fn read_resource<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str) -> Op
         return None;
     }
     Some(buf)
+}
+
+/// 章が読む CSS を、同じファイルは 1 度だけ読んで返す。読んだ量の合計が
+/// `MAX_TOTAL_CHAPTER_CSS_BYTES` を超えるファイルは、無いものとして扱う。
+fn load_linked_sheet<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    raw_cache: &mut HashMap<String, Option<String>>,
+    css_files: &mut Vec<(String, String)>,
+    linked_bytes: &mut usize,
+    href: &str,
+) -> Option<String> {
+    if let Some(cached) = raw_cache.get(href) {
+        return cached.clone();
+    }
+    let loaded = read_entry(zip, href).ok().filter(|css| {
+        if linked_bytes.saturating_add(css.len()) > MAX_TOTAL_CHAPTER_CSS_BYTES {
+            return false;
+        }
+        *linked_bytes += css.len();
+        true
+    });
+    if let Some(css) = &loaded {
+        if !css_files.iter().any(|(h, _)| h == href) {
+            css_files.push((href.to_string(), css.clone()));
+        }
+    }
+    raw_cache.insert(href.to_string(), loaded.clone());
+    loaded
 }
 
 /// Resolve `href` relative to the directory of `base` inside the archive.
@@ -2373,9 +2406,13 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
             .iter()
             .map(|(href, css)| (href.clone(), Some(css.clone())))
             .collect();
+        // 章が読む CSS の合計（異なるファイルごとに 1 回数える）と、章ごとにつないだ
+        // CSS の合計。どちらも上限を超えたら、それ以降の章は本全体の CSS だけで組む。
+        let mut linked_css_bytes = 0usize;
+        let mut chapter_css_bytes = 0usize;
         for chapter in &chapters {
             let refs = chapter_style_refs(&chapter.xhtml);
-            if refs.is_empty() {
+            if refs.is_empty() || chapter_css_bytes >= MAX_TOTAL_CHAPTER_CSS_BYTES {
                 chapter_css.push(None);
                 continue;
             }
@@ -2388,19 +2425,13 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
                             continue;
                         }
                         let full = resolve(&chapter.href, &href);
-                        let text = match raw_cache.get(&full) {
-                            Some(cached) => cached.clone(),
-                            None => {
-                                let loaded = read_entry(&mut zip, &full).ok();
-                                if let Some(css) = &loaded {
-                                    if !css_files.iter().any(|(h, _)| h == &full) {
-                                        css_files.push((full.clone(), css.clone()));
-                                    }
-                                }
-                                raw_cache.insert(full.clone(), loaded.clone());
-                                loaded
-                            }
-                        };
+                        let text = load_linked_sheet(
+                            &mut zip,
+                            &mut raw_cache,
+                            &mut css_files,
+                            &mut linked_css_bytes,
+                            &full,
+                        );
                         match text {
                             Some(css) => (css, full, media),
                             None => continue,
@@ -2408,19 +2439,13 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
                     }
                 };
                 let mut load = |href: &str| -> Option<String> {
-                    match raw_cache.get(href) {
-                        Some(cached) => cached.clone(),
-                        None => {
-                            let loaded = read_entry(&mut zip, href).ok();
-                            if let Some(css) = &loaded {
-                                if !css_files.iter().any(|(h, _)| h == href) {
-                                    css_files.push((href.to_string(), css.clone()));
-                                }
-                            }
-                            raw_cache.insert(href.to_string(), loaded.clone());
-                            loaded
-                        }
-                    }
+                    load_linked_sheet(
+                        &mut zip,
+                        &mut raw_cache,
+                        &mut css_files,
+                        &mut linked_css_bytes,
+                        href,
+                    )
                 };
                 let mut visited = vec![base_href.clone()];
                 let expanded =
@@ -2445,6 +2470,12 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
             {
                 vertical = true;
             }
+            // 章ごとの写しは章の数だけ持つので、合計が上限を超える章は持たない。
+            if chapter_css_bytes.saturating_add(joined.len()) > MAX_TOTAL_CHAPTER_CSS_BYTES {
+                chapter_css.push(None);
+                continue;
+            }
+            chapter_css_bytes += joined.len();
             chapter_css.push(Some(joined));
         }
     }

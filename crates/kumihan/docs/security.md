@@ -13,7 +13,7 @@ EPUB は信頼できない入力として扱う。悪意ある本を開いても
 | 巨大 SVG・要素数爆発・深い入れ子 | 8 MiB・要素 10 万・深さ 256 で打ち切り | `layout.rs` |
 | 画像デコンプレッションボム（小さい PNG がギガピクセルに展開） | デコーダ上限: 辺 8192px・確保 128 MiB | `layout.rs` `decode_image` |
 | zip 爆弾（単体） | エントリ展開上限（本文系 32 MiB / リソース 64 MiB）。申告サイズで事前拒否し、`take` で実展開も制限 | `epub.rs` `read_entry` / `read_resource` |
-| zip 爆弾（集計・増幅） | エントリ数 1 万、manifest 1 万、spine 5000、章 5000、章合計 256 MiB、CSS 合計 16 MiB、フォント合計 128 MiB、画像合計 768 MiB。同一 href の再読込なし | `epub.rs` `open` |
+| zip 爆弾（集計・増幅） | エントリ数 1 万、manifest 1 万、spine 5000、章 5000、章合計 256 MiB、CSS 合計 16 MiB、フォント合計 128 MiB、画像合計 768 MiB。同一 href の再読込なし。章ごとにつないだ CSS の写しと、章が読む CSS ファイルは、それぞれ合計 64 MiB までで、超えた章は本全体の CSS で組む（手元の見本 12 冊の章ごとの CSS は合計で最大 1.6 MB） | `epub.rs` `open` |
 | パストラバーサル（`../`・絶対パス・`\`・パーセント符号化） | アーカイブ内名前引きのみ。`..` はルートで止め、絶対 href はアーカイブルート基準。ファイルシステムへは一切展開しない（シンボリックリンクも無害） | `epub.rs` `resolve` |
 | XXE（外部実体） | quick-xml は外部実体を解決しない。自前の実体展開は定義済み5種と数値参照のみで、DOCTYPE 定義の実体は字面のまま | `epub.rs` `decode_entities` |
 | 実体展開（billion laughs） | 上記のとおり展開しない。`&` 走査は窓付きで線形時間 | `epub.rs` `decode_entities` |

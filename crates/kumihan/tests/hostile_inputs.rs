@@ -175,3 +175,83 @@ fn cbz_declaring_more_than_the_total_image_limit_is_refused_before_reading() {
         "合計の上限で断られるはず: {err:?}"
     );
 }
+
+#[test]
+fn chapter_css_copies_are_capped_when_every_chapter_links_a_huge_sheet() {
+    // 15 MiB の空白だけの CSS を、30 の章がすべて `<link>` する。章ごとに写しを持つので、
+    // 以前は章の数 × 15 MiB を確保した（章は 5000 まで許される）。
+    let sheet = vec![b' '; 15 * 1024 * 1024];
+    let chapters = 30;
+    let mut items = Vec::new();
+    let mut files: Vec<(String, Vec<u8>)> = vec![("s.css".to_string(), sheet)];
+    for i in 0..chapters {
+        items.push((format!("c{i}"), format!("c{i}.xhtml")));
+        files.push((
+            format!("c{i}.xhtml"),
+            xhtml(
+                r#"<link rel="stylesheet" type="text/css" href="s.css"/>"#,
+                &format!("<p>章 {i}</p>"),
+            )
+            .into_bytes(),
+        ));
+    }
+    let manifest: Vec<EpubItem> = items
+        .iter()
+        .map(|(id, href)| EpubItem {
+            id,
+            href,
+            media: "application/xhtml+xml",
+        })
+        .collect();
+    let spine: Vec<&str> = items.iter().map(|(id, _)| id.as_str()).collect();
+    let refs: Vec<(&str, Vec<u8>)> = files.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
+    let epub = epub_bytes("t", &manifest, &spine, &refs);
+    let file = TempBook::new("chapter-css", "epub", &epub);
+    let book = hayate_kumihan::Engine::new()
+        .open_book(&file.0)
+        .expect("開ける");
+    assert_eq!(book.chapters.len(), chapters);
+    let copies = book.chapter_css.iter().filter(|c| c.is_some()).count();
+    let bytes: usize = book.chapter_css.iter().flatten().map(|c| c.len()).sum();
+    assert!(copies >= 1, "上限の内側の章は、自分の CSS を持つ");
+    assert!(
+        bytes <= 64 * 1024 * 1024 + 16,
+        "{bytes} バイトの写しを持った"
+    );
+}
+
+#[test]
+fn ordinary_shared_stylesheet_is_kept_for_every_chapter() {
+    let files: Vec<(String, Vec<u8>)> =
+        std::iter::once(("s.css".to_string(), b"p { color: red; }".to_vec()))
+            .chain((0..40).map(|i| {
+                (
+                    format!("c{i}.xhtml"),
+                    xhtml(r#"<link rel="stylesheet" href="s.css"/>"#, "<p>本文</p>").into_bytes(),
+                )
+            }))
+            .collect();
+    let ids: Vec<(String, String)> = (0..40)
+        .map(|i| (format!("c{i}"), format!("c{i}.xhtml")))
+        .collect();
+    let manifest: Vec<EpubItem> = ids
+        .iter()
+        .map(|(id, href)| EpubItem {
+            id,
+            href,
+            media: "application/xhtml+xml",
+        })
+        .collect();
+    let spine: Vec<&str> = ids.iter().map(|(id, _)| id.as_str()).collect();
+    let refs: Vec<(&str, Vec<u8>)> = files.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
+    let epub = epub_bytes("t", &manifest, &spine, &refs);
+    let file = TempBook::new("chapter-css-ok", "epub", &epub);
+    let book = hayate_kumihan::Engine::new()
+        .open_book(&file.0)
+        .expect("開ける");
+    assert_eq!(book.chapter_css.len(), 40);
+    assert!(book
+        .chapter_css
+        .iter()
+        .all(|c| c.as_deref().is_some_and(|c| c.contains("color: red"))));
+}
