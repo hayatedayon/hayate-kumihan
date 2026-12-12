@@ -3585,6 +3585,11 @@ mod fuzz_tests {
                 "pdf",
                 b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>\nendobj\n4 0 obj\n<< /Length 31 >>\nstream\nBT 72 720 Td (Hello) Tj ET\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n".to_vec(),
             ),
+            (
+                // 目次の項目が自分を指す循環。
+                "pdf",
+                b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Outlines 7 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>\nendobj\n4 0 obj\n<< /Length 31 >>\nstream\nBT 72 720 Td (Hello) Tj ET\nendstream\nendobj\n7 0 obj\n<< /Type /Outlines /First 8 0 R >>\nendobj\n8 0 obj\n<< /First 8 0 R /Next 8 0 R >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n".to_vec(),
+            ),
             ("kfx", b"CONT\x00\x00\x00\x00garbage".to_vec()),
             ("cbz", b"PK\x03\x04garbage".to_vec()),
             ("cbr", b"Rar!\x1a\x07\x01\x00garbage".to_vec()),

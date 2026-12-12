@@ -68,3 +68,45 @@ fn markdown_link_with_percent_and_multibyte_does_not_panic() {
     assert!(book.is_ok());
     assert!(!pages.is_empty(), "{errors:?}");
 }
+
+/// 目次の項目が、自分を `/First` と `/Next` の両方で指す PDF（題の有無は問わない）。
+fn pdf_with_outline(outline_items: &str) -> Vec<u8> {
+    format!(
+        "%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Outlines 7 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>\nendobj\n\
+5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n\
+6 0 obj\n<< /Length 36 >>\nstream\nBT /F1 24 Tf 72 720 Td (Hello) Tj ET\nendstream\nendobj\n\
+7 0 obj\n<< /Type /Outlines /First 8 0 R >>\nendobj\n\
+{outline_items}\
+trailer\n<< /Size 20 /Root 1 0 R >>\n%%EOF\n"
+    )
+    .into_bytes()
+}
+
+#[test]
+fn pdf_outline_that_points_at_itself_finishes_quickly() {
+    // 題の無い項目が自分を指す。項目は 1 つも足されないので、深さと兄弟の上限だけでは止まらなかった。
+    let cases = [
+        "8 0 obj\n<< /First 8 0 R /Next 8 0 R >>\nendobj\n",
+        // 題があっても、2 つの項目が互いを指す循環は止まる。
+        "8 0 obj\n<< /Title (a) /Next 9 0 R /First 9 0 R >>\nendobj\n9 0 obj\n<< /Title (b) /Next 8 0 R /First 8 0 R >>\nendobj\n",
+    ];
+    for (n, items) in cases.iter().enumerate() {
+        let started = std::time::Instant::now();
+        let (book, _, _, _) = open_and_layout(
+            &format!("outline-{n}"),
+            "pdf",
+            &pdf_with_outline(items),
+            &small_settings(),
+        );
+        let book = book.expect("開ける");
+        assert!(book.toc.len() <= 2, "{}", book.toc.len());
+        assert!(
+            started.elapsed().as_secs() < 20,
+            "{n}: {:?}",
+            started.elapsed()
+        );
+    }
+}
