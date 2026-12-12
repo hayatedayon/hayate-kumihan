@@ -3561,8 +3561,17 @@ mod fuzz_tests {
                 .into_bytes(),
             ),
             (
+                // `%` の直後が多バイト文字のリンクと、上限をまたぐ長さの多バイト文字の属性。
+                "html",
+                format!(
+                    "<html><head><title>{0}</title></head><body><p title=\"{0}\"><a href=\"%aé\">x</a></p></body></html>",
+                    "あ".repeat(3000)
+                )
+                .into_bytes(),
+            ),
+            (
                 "md",
-                "# Title\n\n- item\n\n| a | b |\n|---|---|\n| 1 | 2 |\n".as_bytes().to_vec(),
+                "# Title\n\n[x](%aé)\n\n- item\n\n| a | b |\n|---|---|\n| 1 | 2 |\n".as_bytes().to_vec(),
             ),
             (
                 "fb2",

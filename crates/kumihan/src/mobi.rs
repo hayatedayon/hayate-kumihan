@@ -1345,9 +1345,7 @@ fn build_kf8(
             }
         }
     }
-    if css.len() > MAX_CSS_BYTES {
-        css.truncate(MAX_CSS_BYTES);
-    }
+    crate::epub::truncate_to_char_boundary(&mut css, MAX_CSS_BYTES);
     // @font-face sources reference FONT records through
     // kindle:embed; point them at the collected fonts.
     let no_chapter = |_: usize| -> Option<usize> { None };

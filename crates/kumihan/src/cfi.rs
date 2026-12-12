@@ -599,12 +599,7 @@ fn parse_attrs(tag: &str) -> Vec<(String, String)> {
                 value = tag[value_start..i].to_string();
             }
         }
-        if value.len() > 8192 {
-            value.truncate(8192);
-            while !value.is_char_boundary(value.len()) {
-                value.pop();
-            }
-        }
+        crate::epub::truncate_to_char_boundary(&mut value, 8192);
         if !name.is_empty() {
             attrs.push((name, decode_entities(&value)));
         }

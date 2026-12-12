@@ -2421,7 +2421,10 @@ pub(crate) fn percent_decode(s: &str) -> String {
     let mut i = 0usize;
     while i < bytes.len() {
         let hex = if bytes[i] == b'%' && i + 2 < bytes.len() {
-            u8::from_str_radix(&s[i + 1..i + 3], 16).ok()
+            // 2 バイトが文字の途中で切れていても panic しないよう、バイト列のまま読む。
+            std::str::from_utf8(&bytes[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
         } else {
             None
         };
@@ -2989,7 +2992,7 @@ fn parse_ereader_book(bytes: &[u8], offsets: &[usize], title_hint: &str) -> Resu
 }
 
 fn pml_meta_value(pml: &str, key: &str) -> Option<String> {
-    let head = &pml[..pml.len().min(8192)];
+    let head = &pml[..pml.floor_char_boundary(8192)];
     let at = head.find(&format!("{key}=\""))? + key.len() + 2;
     let end = head[at..].find('"')? + at;
     let value = head[at..end].trim().to_string();
@@ -3407,6 +3410,17 @@ fn pml_body_html(pml: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pml_meta_value_cut_inside_a_multibyte_char_does_not_panic() {
+        // 8192 バイトの上限が 3 バイト文字の途中に当たる。
+        let pml = format!("{}title=\"題\"", "あ".repeat(2731));
+        assert!(super::pml_meta_value(&pml, "title").is_none());
+        assert_eq!(
+            super::pml_meta_value("title=\"題\"", "title").as_deref(),
+            Some("題")
+        );
+    }
+
     #[test]
     fn cbt_tar_comic_and_gzip() {
         // Self-generated tar with ComicInfo + two pages.

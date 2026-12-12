@@ -784,13 +784,24 @@ fn scheme_allowed(scheme: &str) -> bool {
     matches!(scheme, "http" | "https" | "mailto" | "tel")
 }
 
+/// `s` を `max` バイト以下に、文字の境界で切り詰める。
+/// `String::truncate` は境界でない位置を渡すと panic するので、入力の長さを
+/// 抑えるときは必ずこちらを使う。
+pub(crate) fn truncate_to_char_boundary(s: &mut String, max: usize) {
+    if s.len() > max {
+        s.truncate(s.floor_char_boundary(max));
+    }
+}
+
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+            // 2 バイトが文字の途中で切れていても panic しないよう、バイト列のまま読む。
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
                 out.push(v);
                 i += 3;
                 continue;
@@ -857,12 +868,7 @@ fn scan_epub_types(xhtml: &str) -> Vec<String> {
 fn parse_container(container: &str) -> Vec<PublicationRendition> {
     let cap = |v: Option<String>| {
         v.map(|mut s| {
-            if s.len() > 4096 {
-                s.truncate(4096);
-                while !s.is_char_boundary(s.len()) {
-                    s.pop();
-                }
-            }
+            truncate_to_char_boundary(&mut s, 4096);
             decode_entities(&s)
         })
     };
@@ -1985,12 +1991,7 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
             quick_xml::events::Event::Text(t) => {
                 if let Some((name, prop, elem_id, elem_role, elem_file_as)) = &capture {
                     let mut value = decode_entities(&t).trim().to_string();
-                    if value.len() > MAX_METADATA_VALUE_BYTES {
-                        value.truncate(MAX_METADATA_VALUE_BYTES);
-                        while !value.is_char_boundary(value.len()) {
-                            value.pop();
-                        }
-                    }
+                    truncate_to_char_boundary(&mut value, MAX_METADATA_VALUE_BYTES);
                     if !value.is_empty() {
                         match (name.as_str(), prop.as_deref()) {
                             ("dc:title", _) => {
@@ -2401,10 +2402,7 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
                     }
                 }
                 if joined.len() > MAX_TOTAL_CSS_BYTES {
-                    joined.truncate(MAX_TOTAL_CSS_BYTES);
-                    while !joined.is_char_boundary(joined.len()) {
-                        joined.pop();
-                    }
+                    truncate_to_char_boundary(&mut joined, MAX_TOTAL_CSS_BYTES);
                     break;
                 }
             }
@@ -4036,10 +4034,7 @@ fn tag_attr(tag: &str, name: &str) -> Option<String> {
             if let Some(end) = rest.find(quote) {
                 let mut value = &rest[..end];
                 if value.len() > MAX_ATTR_VALUE_BYTES {
-                    value = &value[..MAX_ATTR_VALUE_BYTES];
-                    while !value.is_char_boundary(value.len()) {
-                        value = &value[..value.len() - 1];
-                    }
+                    value = &value[..value.floor_char_boundary(MAX_ATTR_VALUE_BYTES)];
                 }
                 return Some(decode_entities(value));
             }
@@ -4656,12 +4651,7 @@ fn parse_attrs(tag: &str) -> Vec<(String, String)> {
                 value = tag[vstart..i].to_string();
             }
         }
-        if value.len() > MAX_ATTR_VALUE_BYTES {
-            value.truncate(MAX_ATTR_VALUE_BYTES);
-            while !value.is_char_boundary(value.len()) {
-                value.pop();
-            }
-        }
+        truncate_to_char_boundary(&mut value, MAX_ATTR_VALUE_BYTES);
         attrs.push((name, decode_entities(&value)));
     }
     attrs
@@ -5822,6 +5812,38 @@ pub fn resolve_link(chapter_href: &str, href: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn truncate_to_char_boundary_never_splits_a_char() {
+        for max in 0..12 {
+            let mut s = "aあい𠮷".to_string();
+            super::truncate_to_char_boundary(&mut s, max);
+            assert!(s.len() <= max, "{max}");
+            assert!("aあい𠮷".starts_with(&s));
+        }
+        let mut short = "abc".to_string();
+        super::truncate_to_char_boundary(&mut short, 10);
+        assert_eq!(short, "abc");
+    }
+
+    #[test]
+    fn percent_decode_survives_multibyte_after_the_sign() {
+        assert_eq!(super::percent_decode("a%aé"), "a%aé");
+        assert_eq!(super::percent_decode("%é9"), "%é9");
+        assert_eq!(super::percent_decode("x%e3%81%82"), "xあ");
+        assert_eq!(crate::formats::percent_decode("a%aé"), "a%aé",);
+    }
+
+    #[test]
+    fn container_attributes_over_the_cap_are_cut_at_a_char_boundary() {
+        let label = "あ".repeat(2_000);
+        let xml = format!(
+            r#"<container><rootfiles><rootfile full-path="a.opf" media-type="x{label}" rendition:label="b{label}"/></rootfiles></container>"#
+        );
+        let renditions = super::parse_container(&xml);
+        assert_eq!(renditions.len(), 1);
+        assert!(renditions[0].media_type.len() <= 4096);
+    }
+
     use super::*;
 
     #[test]
