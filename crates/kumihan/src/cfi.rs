@@ -30,7 +30,9 @@ use crate::location::{BookPosition, CharOffset};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CfiRange {
+    /// Start of the range.
     pub start: BookPosition,
+    /// End of the range.
     pub end: BookPosition,
 }
 

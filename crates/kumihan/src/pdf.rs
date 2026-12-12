@@ -57,6 +57,7 @@ const MAX_PATTERN_INVOCATIONS: usize = 256;
 /// values would only bloat or break the generated SVG.
 const MAX_COORDINATE: f64 = 1_000_000.0;
 
+/// Open a PDF file as a book.
 pub fn open_pdf(path: &Path) -> Result<Book> {
     crate::epub::guard(|| open_pdf_unguarded(path))
 }
@@ -3016,6 +3017,7 @@ fn outline_toc(doc: &Document, page_index: &HashMap<ObjectId, usize>) -> Vec<Toc
     toc
 }
 
+/// Convert a PDF held in memory into a [`Book`]. `path` names the file for error messages and the title.
 pub fn parse_pdf_book(bytes: &[u8], path: &Path) -> Result<Book> {
     crate::epub::guard(|| parse_pdf_book_unguarded(bytes, path))
 }

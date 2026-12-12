@@ -27,6 +27,7 @@ fn is_library_relative(path: &str) -> bool {
         && path.split('/').all(|part| part != "..")
 }
 
+/// One file format of a Calibre book (`data` table).
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct CalibreFormat {
@@ -36,21 +37,33 @@ pub struct CalibreFormat {
     pub relative_path: String,
 }
 
+/// One book of a Calibre library (`books` table with its related rows).
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct CalibreBook {
+    /// Calibre's id of the book.
     pub id: i64,
+    /// Title.
     pub title: String,
+    /// Authors.
     pub authors: Vec<String>,
+    /// Series name, if the book is in one.
     pub series: Option<String>,
+    /// Position in the series.
     pub series_index: Option<f64>,
+    /// Tags.
     pub tags: Vec<String>,
+    /// Publisher.
     pub publisher: Option<String>,
+    /// Language code.
     pub language: Option<String>,
+    /// Description (comments).
     pub description: Option<String>,
+    /// Identifiers as (type, value), for example (`isbn`, ...).
     pub identifiers: Vec<(String, String)>,
     /// Directory relative to the library root (`books.path`).
     pub relative_dir: String,
+    /// The files of the book, one per format.
     pub formats: Vec<CalibreFormat>,
     /// `cover.jpg` relative path when `has_cover` is set.
     pub cover_relative_path: Option<String>,

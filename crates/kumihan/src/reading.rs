@@ -17,7 +17,9 @@ use crate::{CharOffset, Color, LayoutSettings, WritingMode};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SpreadDirection {
+    /// The first page is on the right.
     RightToLeft,
+    /// The first page is on the left.
     LeftToRight,
 }
 
@@ -35,12 +37,15 @@ impl SpreadDirection {
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct SpreadOptions {
+    /// Width of one page.
     pub page_width: f32,
+    /// Height of one page.
     pub page_height: f32,
     /// Gap between the two pages at the gutter.
     pub gutter: f32,
     /// Show the first page (cover) alone before pairing starts.
     pub cover_alone: bool,
+    /// Which side the first page is on.
     pub direction: SpreadDirection,
 }
 
@@ -61,12 +66,17 @@ impl Default for SpreadOptions {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct SpreadPlacement {
+    /// Index of the page in the laid-out page list.
     pub page_index: usize,
     /// True when the page sits on the left half.
     pub left: bool,
+    /// Left edge in spread coordinates.
     pub x: f32,
+    /// Top edge in spread coordinates.
     pub y: f32,
+    /// Width.
     pub w: f32,
+    /// Height.
     pub h: f32,
 }
 
@@ -74,9 +84,13 @@ pub struct SpreadPlacement {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Spread {
+    /// Index of the spread, counted from 0.
     pub index: usize,
+    /// Page shown on the left, if any.
     pub left_page: Option<usize>,
+    /// Page shown on the right, if any.
     pub right_page: Option<usize>,
+    /// The pages of the spread with their positions.
     pub placements: Vec<SpreadPlacement>,
 }
 
@@ -149,7 +163,9 @@ pub fn spread_for_page(spreads: &[Spread], page_index: usize) -> Option<usize> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct ReadingProgress {
+    /// Chapter of the position.
     pub chapter_index: usize,
+    /// Character offset of the position in the chapter.
     pub char_offset: CharOffset,
     /// 0.0..=1.0 within the chapter.
     pub chapter_fraction: f32,
@@ -160,9 +176,11 @@ pub struct ReadingProgress {
     pub chars_before: usize,
     /// Total characters in the chapters of the reading flow.
     pub total_chars: usize,
+    /// Characters after the position in the reading flow.
     pub remaining_chars: usize,
     /// Page containing the position, when pages were supplied.
     pub page_index: Option<usize>,
+    /// Pages in the book, when pages were supplied.
     pub total_pages: Option<usize>,
     /// Pages after the current one.
     pub remaining_pages: Option<usize>,
@@ -284,10 +302,13 @@ pub enum PageLabelSource {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct PageLabel {
+    /// Index of the page in the laid-out page list.
     pub page_index: usize,
+    /// The label to show.
     pub label: String,
     /// The page-list label this derives from, when any.
     pub print_label: Option<String>,
+    /// Where the label came from.
     pub source: PageLabelSource,
 }
 
@@ -376,9 +397,13 @@ fn increment_label(label: &str, delta: usize) -> Option<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ThemePreset {
+    /// Dark text on white.
     White,
+    /// Brown text on a warm paper colour.
     Sepia,
+    /// Light text on a dark grey.
     Dark,
+    /// Grey text on black.
     Black,
 }
 
@@ -388,14 +413,20 @@ pub enum ThemePreset {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Theme {
+    /// Name of the theme, for display.
     pub name: &'static str,
+    /// Text colour.
     pub text: Color,
+    /// Page background colour.
     pub background: Color,
+    /// Link colour.
     pub link: Color,
+    /// Highlight (marker) colour.
     pub highlight: Color,
 }
 
 impl ThemePreset {
+    /// The colours of this preset.
     pub fn theme(self) -> Theme {
         match self {
             ThemePreset::White => Theme {
@@ -429,6 +460,7 @@ impl ThemePreset {
         }
     }
 
+    /// Every preset, in the order a picker would list them.
     pub fn all() -> [ThemePreset; 4] {
         [
             ThemePreset::White,
@@ -481,9 +513,13 @@ impl Theme {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TypographyPreset {
+    /// The smallest size.
     Small,
+    /// The default size.
     Standard,
+    /// A larger size.
     Large,
+    /// The largest size.
     ExtraLarge,
 }
 
@@ -494,14 +530,18 @@ pub enum TypographyPreset {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct Typography {
+    /// Name of the set, for display.
     pub name: &'static str,
+    /// Font size at the reference page size.
     pub font_size: f32,
     /// Line pitch as a multiple of the font size.
     pub line_pitch_ratio: f32,
+    /// Page margin at the reference page size.
     pub margin: f32,
 }
 
 impl TypographyPreset {
+    /// The size, line pitch and margin of this preset.
     pub fn typography(self) -> Typography {
         match self {
             TypographyPreset::Small => Typography {
@@ -531,6 +571,7 @@ impl TypographyPreset {
         }
     }
 
+    /// Every preset, in the order a picker would list them.
     pub fn all() -> [TypographyPreset; 4] {
         [
             TypographyPreset::Small,
@@ -580,9 +621,13 @@ impl Typography {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct SpeechSegment {
+    /// Chapter of the sentence.
     pub chapter_index: usize,
+    /// Offset of the first character.
     pub char_start: CharOffset,
+    /// Offset after the last character.
     pub char_end: CharOffset,
+    /// The sentence.
     pub text: String,
 }
 
@@ -688,15 +733,23 @@ pub fn speech_segments_text(plain: &str, chapter_index: usize) -> Vec<SpeechSegm
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct DictionaryContext {
+    /// Chapter of the selection.
     pub chapter_index: usize,
+    /// Offset of the first selected character.
     pub selection_start: CharOffset,
+    /// Offset after the last selected character.
     pub selection_end: CharOffset,
+    /// The selected text.
     pub selected: String,
+    /// Text just before the selection (within the context window).
     pub before: String,
+    /// Text just after the selection (within the context window).
     pub after: String,
     /// `before + selected + after`.
     pub context: String,
+    /// Offset of the first character of `context`.
     pub context_start: CharOffset,
+    /// Offset after the last character of `context`.
     pub context_end: CharOffset,
 }
 
@@ -748,8 +801,11 @@ pub fn dictionary_context(
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct ReadingPace {
+    /// Characters read per minute.
     pub chars_per_minute: f32,
+    /// Average characters per page turn.
     pub chars_per_page: f32,
+    /// How many page turns the pace is learned from.
     pub samples: u64,
 }
 
@@ -824,6 +880,7 @@ impl ReadingPace {
         true
     }
 
+    /// Whether the pace is learned from the reader's own page turns, not the assumed default.
     pub fn is_learned(&self) -> bool {
         self.samples >= PACE_PAGES_TO_LEARN
     }
@@ -956,19 +1013,26 @@ pub enum PageWidthMode {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct DisplayValues {
+    /// Font family name.
     pub font_family: String,
     /// Installed-font family chosen on this device; wins over
     /// `font_family` when non-empty.
     pub custom_font: String,
+    /// Font size.
     pub font_size: f32,
     /// Line height as a multiple of the font size.
     pub line_height: f32,
     /// Extra letter spacing in em.
     pub letter_spacing_em: f32,
+    /// Page margin.
     pub margin: f32,
+    /// Gutter between the two pages of a spread.
     pub gutter: f32,
+    /// How wide a page is.
     pub page_width: PageWidthMode,
+    /// Whether to show two pages side by side.
     pub spread: bool,
+    /// Whether ruby readings are shown.
     pub show_ruby: bool,
 }
 
@@ -1040,8 +1104,11 @@ impl DisplayValues {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct DisplayPreset {
+    /// Stable identifier of the preset.
     pub id: String,
+    /// Name to show.
     pub name: String,
+    /// The values the preset sets.
     pub values: DisplayValues,
 }
 
@@ -1106,6 +1173,7 @@ pub fn overwrite_display_preset(
     }
 }
 
+/// Remove the preset with `id`. Returns whether one was removed.
 pub fn delete_display_preset(presets: &mut Vec<DisplayPreset>, id: &str) -> bool {
     let before = presets.len();
     presets.retain(|preset| preset.id != id);
@@ -1354,6 +1422,7 @@ pub fn joins_spread(mode: WritingMode, gutter: f32) -> bool {
 pub struct PageProgress {
     /// Page in the whole book, 0-based, clamped into range.
     pub current_page: usize,
+    /// Pages in the whole book (measured, or estimated while `is_page_count_complete` is false).
     pub total_pages: usize,
     /// False while any chapter count is still an estimate.
     pub is_page_count_complete: bool,

@@ -103,9 +103,13 @@ const MAX_CACHED_PAGES: usize = 200_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CachedPage {
+    /// Chapter of the page.
     pub chapter_index: usize,
+    /// Offset of the first character on the page.
     pub char_start: CharOffset,
+    /// Offset after the last character on the page.
     pub char_end: CharOffset,
+    /// Whether the page is laid out vertically.
     pub vertical: bool,
 }
 
@@ -113,16 +117,23 @@ pub struct CachedPage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PaginationCache {
+    /// Version of the cache format; a cache of another version does not match.
     pub version: u32,
+    /// [`book_cache_key`] of the book the cache was made for.
     pub book_cache_key: u64,
+    /// [`settings_cache_key`] of the settings the cache was made for.
     pub settings_cache_key: u64,
+    /// The page boundaries in reading order.
     pub pages: Vec<CachedPage>,
 }
 
+/// Why a [`PaginationCache`] could not be read or used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CacheError {
+    /// Malformed text or a violation of the format.
     Invalid(String),
+    /// A cache version this build does not understand.
     UnsupportedVersion(u32),
     /// Cache belongs to another book or other settings.
     Mismatch,
@@ -276,6 +287,7 @@ impl PaginationCache {
             && self.settings_cache_key == settings_cache_key(settings)
     }
 
+    /// Whether the cache can be used for `book` under `settings`, as an error that says why not.
     pub fn check(&self, book: &Book, settings: &LayoutSettings) -> Result<(), CacheError> {
         if self.version != PAGINATION_CACHE_VERSION {
             return Err(CacheError::UnsupportedVersion(self.version));

@@ -14,6 +14,7 @@ use crate::cfi::{self, CfiRange};
 use crate::epub::{self, Book};
 use crate::{BookPosition, CharOffset, Color, Highlight};
 
+/// Version written to the `version` field of the JSON of an [`AnnotationSet`].
 pub const ANNOTATION_FORMAT_VERSION: u32 = 1;
 
 const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
@@ -26,6 +27,7 @@ const MAX_NOTE_CHARS: usize = 8192;
 const MAX_TEXT_CHARS: usize = 8192;
 const MAX_CREATED_CHARS: usize = 64;
 
+/// A saved reading position the reader can return to: a place in the book with a label, a note and a colour. Stored as an EPUB CFI, so it survives a new layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Bookmark {
@@ -33,37 +35,49 @@ pub struct Bookmark {
     pub id: String,
     /// EPUB CFI of the position.
     pub cfi: String,
+    /// Short title to show in a list.
     pub label: String,
+    /// Free-text note of the reader.
     pub note: String,
+    /// Colour of the bookmark, if any.
     pub color: Option<Color>,
     /// RFC 3339 timestamp string, host-assigned.
     pub created_at: String,
 }
 
+/// A highlighted span of text with an optional note. Stored as an EPUB range CFI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Marker {
+    /// Host-assigned stable id (UUID etc.).
     pub id: String,
     /// EPUB range CFI of the marked span.
     pub cfi: String,
     /// RGBA marker colour.
     pub color: Color,
+    /// Free-text note of the reader.
     pub note: String,
     /// Quoted marked text (same-chapter spans).
     pub text: String,
+    /// RFC 3339 timestamp string, host-assigned.
     pub created_at: String,
 }
 
+/// The bookmarks and markers of one book, saved as JSON with [`AnnotationSet::to_json`] and read back with [`AnnotationSet::from_json`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AnnotationSet {
+    /// Version of the JSON format ([`ANNOTATION_FORMAT_VERSION`] when written by this crate).
     pub version: u32,
     /// `dc:identifier` of the book the set belongs to.
     pub book_id: Option<String>,
+    /// The bookmarks.
     pub bookmarks: Vec<Bookmark>,
+    /// The markers.
     pub markers: Vec<Marker>,
 }
 
+/// Why annotation JSON could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AnnotationError {
@@ -106,6 +120,7 @@ impl Bookmark {
         })
     }
 
+    /// The position the bookmark points at in `book`, or `None` when the CFI does not resolve.
     pub fn resolve(&self, book: &Book) -> Option<BookPosition> {
         cfi::resolve_cfi(book, &self.cfi)
     }
@@ -152,6 +167,7 @@ impl Marker {
         })
     }
 
+    /// The range the marker covers in `book`, or `None` when the CFI does not resolve.
     pub fn resolve_range(&self, book: &Book) -> Option<CfiRange> {
         cfi::resolve_cfi_range(book, &self.cfi)
     }
@@ -219,6 +235,7 @@ impl Marker {
 }
 
 impl AnnotationSet {
+    /// An empty set for `book`, carrying its identifier.
     pub fn new(book: &Book) -> AnnotationSet {
         AnnotationSet {
             version: ANNOTATION_FORMAT_VERSION,
@@ -410,6 +427,7 @@ impl AnnotationSet {
         out
     }
 
+    /// The set as JSON, with the keys in a fixed order.
     pub fn to_json(&self) -> String {
         let mut out = String::new();
         out.push_str("{\n  \"version\": ");
@@ -470,6 +488,7 @@ impl AnnotationSet {
         out
     }
 
+    /// Read a set from JSON. The input is untrusted: its size, depth, counts and field lengths are bounded, and a violation is an [`AnnotationError`].
     pub fn from_json(json: &str) -> Result<AnnotationSet, AnnotationError> {
         if json.len() > MAX_JSON_BYTES {
             return Err(AnnotationError::Invalid("input too large".to_string()));

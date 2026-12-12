@@ -110,12 +110,17 @@ pub fn toc_path_at(book: &Book, chapter_index: usize, char_offset: CharOffset) -
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ChapterStats {
+    /// Index of the chapter in the book.
     pub chapter_index: usize,
+    /// Archive path of the chapter.
     pub href: String,
+    /// Whether the chapter is in the main reading flow.
     pub linear: bool,
     /// Plain-text characters (ruby readings excluded).
     pub chars: usize,
+    /// Images in the chapter.
     pub images: usize,
+    /// Links in the chapter.
     pub links: usize,
 }
 
@@ -123,13 +128,17 @@ pub struct ChapterStats {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct BookStats {
+    /// Counts for each chapter.
     pub chapters: Vec<ChapterStats>,
     /// Characters in linear chapters (the reading flow).
     pub total_chars: usize,
     /// Characters in all chapters including non-linear ones.
     pub total_chars_all: usize,
+    /// Images in all chapters.
     pub total_images: usize,
+    /// Links in all chapters.
     pub total_links: usize,
+    /// Entries in the table of contents.
     pub toc_entries: usize,
     /// Estimated reading time for the linear flow at the given
     /// speed. Japanese prose averages roughly 400-600
@@ -140,10 +149,12 @@ pub struct BookStats {
 /// Default reading speed assumption, characters per minute.
 pub const DEFAULT_CHARS_PER_MINUTE: f32 = 500.0;
 
+/// Statistics of the book, with the estimated reading time at [`DEFAULT_CHARS_PER_MINUTE`].
 pub fn book_stats(book: &Book) -> BookStats {
     book_stats_at_speed(book, DEFAULT_CHARS_PER_MINUTE)
 }
 
+/// Statistics of the book, with the estimated reading time at `chars_per_minute`.
 pub fn book_stats_at_speed(book: &Book, chars_per_minute: f32) -> BookStats {
     crate::epub::guarded(
         || BookStats {
@@ -251,7 +262,9 @@ fn inline_text(inline: &Inline) -> &str {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LinkKind {
+    /// The target is inside the book.
     Internal,
+    /// The target is outside the book (a URL).
     External,
 }
 
@@ -259,13 +272,16 @@ pub enum LinkKind {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct BookLink {
+    /// Chapter holding the link.
     pub chapter_index: usize,
+    /// Character offset of the link in the chapter.
     pub char_offset: CharOffset,
     /// Link text as written (may be empty for image links).
     pub text: String,
     /// Resolved archive path (+fragment) for internal links,
     /// raw URL for external ones.
     pub href: String,
+    /// Whether the link stays in the book.
     pub kind: LinkKind,
     /// Target chapter for internal links, when resolvable.
     pub target_chapter: Option<usize>,
@@ -374,13 +390,16 @@ fn resolve_internal_target(book: &Book, href: &str) -> (Option<usize>, Option<Ch
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct ChapterImage {
+    /// Chapter holding the image.
     pub chapter_index: usize,
+    /// Character offset of the image in the chapter.
     pub char_offset: CharOffset,
-    /// Archive path keying `Book::images`; empty for inline SVG.
+    /// Archive path of the image (see [`Book::image`](crate::Book::image)); empty for inline SVG.
     pub href: String,
     /// `alt` text as written (empty when absent — itself an
     /// accessibility signal hosts may surface).
     pub alt: String,
+    /// Whether the image is inline SVG markup instead of a file.
     pub inline_svg: bool,
 }
 
@@ -465,8 +484,11 @@ pub struct FixedPagePlacement {
     pub page_index: usize,
     /// Top-left corner in viewport coordinates.
     pub x: f32,
+    /// Top edge.
     pub y: f32,
+    /// Width.
     pub width: f32,
+    /// Height.
     pub height: f32,
     /// Scale from the page's declared size to the placement.
     pub scale: f32,
@@ -476,6 +498,7 @@ pub struct FixedPagePlacement {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct FixedSpread {
+    /// The pages of the spread.
     pub placements: Vec<FixedPagePlacement>,
 }
 
@@ -1018,11 +1041,13 @@ fn fixed_page_image_alt(book: &Book, page: &FixedLayoutPage, href: &str) -> Stri
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct OverlayPosition {
+    /// Chapter of the active clip.
     pub chapter_index: usize,
     /// Index of the active clip inside its overlay.
     pub clip_index: usize,
     /// Char offset of the active clip's text anchor.
     pub char_offset: Option<CharOffset>,
+    /// Archive path of the audio resource.
     pub audio_href: String,
     /// Milliseconds into the active clip.
     pub clip_elapsed_ms: u64,

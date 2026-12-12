@@ -4,6 +4,24 @@
 //! the pages to any renderer (see the `hayate-kumihan-render-tiny-skia` crate
 //! for a reference renderer). The library owns no window and no CLI.
 //!
+//! # The way through the crate
+//!
+//! 1. **Open** a book with [`Engine::open_book`] (a file) or
+//!    [`Engine::open_bytes`] (bytes in memory and a [`Format`]). The
+//!    functions of [`formats`] open a book without an engine.
+//! 2. **Lay it out** with [`Engine::layout`] (the whole book) or
+//!    [`Engine::layout_chapter`] (one chapter, for a lazy reader). Both
+//!    return [`Page`]s, whose [`DisplayItem`]s are glyphs, rectangles and
+//!    images at positions on the page.
+//! 3. **Draw** the pages. This crate does not draw; the
+//!    `hayate-kumihan-render-tiny-skia` crate is a reference renderer. A
+//!    renderer of your own turns each glyph into an image with
+//!    [`Fonts::glyph_image`] (or reads the font file with
+//!    [`Fonts::font_data`]) using the [`Fonts`] of [`Engine::fonts`].
+//! 4. **Remember where the reader is** with a [`BookPosition`], which does
+//!    not depend on the page size or the font size, and save it as an EPUB CFI
+//!    ([`cfi`]) together with bookmarks and markers ([`annotations`]).
+//!
 //! ```no_run
 //! use hayate_kumihan::{Engine, LayoutSettings};
 //!
@@ -14,7 +32,41 @@
 //! let pages = engine.layout(&book, &settings).unwrap();
 //! println!("{} pages", pages.len());
 //! ```
+//!
+//! # Errors
+//!
+//! Every fallible call returns [`Result`], whose error is [`Error`]: a
+//! [`kind`](Error::kind) to branch on and a message for people. A call
+//! fails only when it has nothing to return (a book that cannot be read,
+//! no font to lay out with, a panic that was caught). When it returns a
+//! result that is not complete (a chapter cut short at a safety limit),
+//! the engine records a [`LayoutWarning`], which
+//! [`Engine::take_layout_warnings`] hands over. A malformed book, or a
+//! bug in this crate, does not unwind into your program.
+//!
+//! A renderer outside this crate that wants to report failure in the same
+//! way builds an [`Error`] with [`Error::new`].
+//!
+//! # Features
+//!
+//! Cargo features that are on by default and can be turned off with
+//! `default-features = false` to leave out their dependencies:
+//!
+//! - `pdf`: PDF (the `lopdf` crate).
+//! - `cb7`: comic archives in 7z (the `sevenz-rust2` crate).
+//!
+//! With a feature off, opening such a file is an
+//! [`ErrorKind::Unsupported`] error.
+//!
+//! # Threads
+//!
+//! Everything public is `Send + Sync`. [`Engine`] lays out with `&mut self`,
+//! so one thread uses it at a time; [`Fonts`] is a shared handle (clone it),
+//! so a renderer can draw pages on another thread while the engine lays out
+//! the next chapter. Drawing and laying out take the same lock for a glyph
+//! at a time, so they overlap only partly.
 
+#![warn(missing_docs)]
 #![warn(clippy::exhaustive_structs, clippy::exhaustive_enums)]
 
 pub mod annotations;
@@ -122,7 +174,9 @@ use std::path::Path;
     reason = "there are only two writing directions"
 )]
 pub enum WritingMode {
+    /// Vertical writing: lines run top to bottom, from right to left.
     Vertical,
+    /// Horizontal writing: lines run left to right, from top to bottom.
     Horizontal,
 }
 
@@ -164,18 +218,25 @@ pub enum ScrollMode {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct LayoutSettings {
+    /// Page width in page units.
     pub page_width: f32,
+    /// Page height in page units.
     pub page_height: f32,
+    /// Margin on every side, unless a per-side override is set.
     pub margin: f32,
     /// Per-side margin overrides; `None` uses `margin`.
     pub margin_top: Option<f32>,
+    /// Right margin override.
     pub margin_right: Option<f32>,
+    /// Bottom margin override.
     pub margin_bottom: Option<f32>,
+    /// Left margin override.
     pub margin_left: Option<f32>,
     /// Central (binding) margin of a spread, in px. Half of it
     /// is added to the inner margin selected by `page_side`
     /// (split evenly for single-page display).
     pub gutter: f32,
+    /// Which side of a spread the page is on.
     pub page_side: PageSide,
     /// Cap on line length (inline axis) in px. When the text
     /// area is longer, the excess is added evenly to both
@@ -183,6 +244,7 @@ pub struct LayoutSettings {
     pub max_line_length: Option<f32>,
     /// Base font size; CSS `font-size` in em/% resolves against this.
     pub font_size: f32,
+    /// Font family name. The default is `Noto Serif CJK JP`; where no font of the name is installed, the engine falls back to another font, and the page breaks then differ from a machine that has it.
     pub font_family: String,
     /// Column pitch (vertical) / line height (horizontal).
     /// `None` derives it from CSS `line-height` or a default ratio.
@@ -195,6 +257,7 @@ pub struct LayoutSettings {
     /// Extra letter spacing in px, added to the book's CSS
     /// `letter-spacing`. Zero keeps the book's spacing.
     pub letter_spacing: f32,
+    /// Writing direction. `None` follows the book.
     pub writing_mode: Option<WritingMode>,
     /// Theme text colour (RGBA). `None` keeps the book's CSS.
     pub text_color: Option<Color>,
@@ -262,8 +325,11 @@ pub struct LoadedFont {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Highlight {
+    /// Chapter of the range.
     pub chapter_index: usize,
+    /// Offset of the first character.
     pub char_start: CharOffset,
+    /// Offset after the last character.
     pub char_end: CharOffset,
     /// RGBA; alpha below 255 blends over the page background.
     pub color: Color,
@@ -618,6 +684,7 @@ impl Engine {
         }
     }
 
+    /// Open a book from a file, and register the fonts it embeds. The format is chosen by the extension of `path`. Errors are [`Error`]s; a malformed book never panics.
     pub fn open_book(&mut self, path: impl AsRef<Path>) -> epub::Result<Book> {
         let book = epub::open(path.as_ref())?;
         self.load_embedded_fonts_guarded(&book)?;

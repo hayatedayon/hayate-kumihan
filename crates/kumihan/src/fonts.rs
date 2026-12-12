@@ -118,12 +118,15 @@ pub enum GlyphImageKind {
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub struct GlyphImage {
+    /// Whether the pixels are a coverage mask or colours.
     pub kind: GlyphImageKind,
     /// Distance from the glyph origin to the left edge of the image (right is positive).
     pub left: i32,
     /// Distance from the glyph origin (baseline) to the top edge of the image (up is positive).
     pub top: i32,
+    /// Width of the image in pixels.
     pub width: u32,
+    /// Height of the image in pixels.
     pub height: u32,
     /// The pixels, `width * height` bytes for `Mask` and `width * height * 4` for `Color`.
     pub data: Vec<u8>,

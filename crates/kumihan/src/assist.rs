@@ -12,33 +12,50 @@ use std::collections::HashMap;
 
 // ---------- accessibility tree ----------
 
+/// The role of an [`A11yNode`], as a screen reader announces it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum A11yRole {
+    /// A heading (`h1` to `h6`).
     Heading,
+    /// A paragraph of text.
     Paragraph,
+    /// A list item.
     ListItem,
+    /// A block quotation.
     BlockQuote,
+    /// A table data cell.
     TableCell,
+    /// A table header cell.
     TableHeader,
+    /// A figure (`figure`).
     Figure,
+    /// An image.
     Image,
+    /// A caption (`figcaption`, `caption`).
     Caption,
+    /// A note (`aside`).
     Note,
+    /// A separator (`hr`).
     Separator,
 }
 
+/// One block of a chapter in the order a screen reader reads it; see [`accessibility_tree`].
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct A11yNode {
+    /// What kind of block it is.
     pub role: A11yRole,
     /// Heading level (1-6) for headings, 0 otherwise.
     pub level: usize,
     /// Spoken text: ruby readings follow their base in
     /// parentheses, images speak their alt text.
     pub text: String,
+    /// Chapter of the block.
     pub chapter_index: usize,
+    /// Offset of the first character of the block.
     pub char_start: CharOffset,
+    /// Offset after the last character of the block.
     pub char_end: CharOffset,
     /// `epub:type` values on the block, when declared.
     pub epub_types: Vec<String>,
@@ -151,11 +168,15 @@ pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Vec<A11yNode> {
 
 // ---------- dictionary ----------
 
+/// The word at a position with the text around it; see [`dictionary_lookup`].
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct DictionaryLookup {
+    /// Chapter of the word.
     pub chapter_index: usize,
+    /// Offset of the first character of the word.
     pub char_start: CharOffset,
+    /// Offset after the last character of the word.
     pub char_end: CharOffset,
     /// The word at the caret, expanded to script boundaries.
     pub word: String,
@@ -164,7 +185,9 @@ pub struct DictionaryLookup {
     /// common Japanese verb/adjective endings. A real
     /// morphological analyser belongs in the host.
     pub lemma_candidates: Vec<String>,
+    /// Text just before the word (a window of the size asked for).
     pub before: String,
+    /// Text just after the word (a window of the size asked for).
     pub after: String,
 }
 
@@ -454,14 +477,19 @@ pub fn prerender_plan(
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct ReadingPositionSync {
+    /// Identifier of the book, host-assigned.
     pub book_id: Option<String>,
+    /// EPUB CFI of the position.
     pub cfi: String,
+    /// Chapter of the position.
     pub chapter_index: usize,
+    /// Character offset of the position in the chapter.
     pub char_offset: CharOffset,
     /// 0.0-1.0 through the book.
     pub progress: f64,
     /// RFC 3339 timestamp, host-assigned.
     pub updated_at: String,
+    /// Identifier of the device that wrote the position.
     pub device_id: String,
 }
 
@@ -488,6 +516,7 @@ impl ReadingPositionSync {
         }
     }
 
+    /// The position as a JSON object.
     pub fn to_json(&self) -> String {
         fn esc(s: &str) -> String {
             let mut out = String::new();

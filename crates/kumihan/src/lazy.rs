@@ -27,7 +27,9 @@ const MAX_CHAPTERS: usize = 5_000;
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct ChapterInfo {
+    /// Archive path of the chapter document.
     pub href: String,
+    /// Whether the chapter is in the main reading flow.
     pub linear: bool,
     /// Zero-based position in the spine once `itemref`s that name no
     /// manifest item are left out, the same value as
@@ -36,6 +38,7 @@ pub struct ChapterInfo {
     /// step of an EPUB CFI is built from this value, not from the
     /// chapter index. Comic archives number their pages in order.
     pub spine_index: usize,
+    /// Manifest id from the spine itemref.
     pub idref: Option<String>,
 }
 
@@ -43,13 +46,19 @@ pub struct ChapterInfo {
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct BookInfo {
+    /// Title of the book.
     pub title: String,
+    /// Metadata of the package document.
     pub metadata: Metadata,
+    /// The table of contents.
     pub toc: Vec<TocEntry>,
+    /// The chapters in reading order, without their text.
     pub chapters: Vec<ChapterInfo>,
+    /// Whether the book is fixed-layout.
     pub fixed_layout: bool,
     /// Right-to-left page progression declared in the spine.
     pub rtl: bool,
+    /// Archive path of the cover image, if declared.
     pub cover_href: Option<String>,
     /// Shared-format fingerprint of the file, when readable.
     pub fingerprint: Option<String>,

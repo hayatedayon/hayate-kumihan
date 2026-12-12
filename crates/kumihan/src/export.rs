@@ -13,44 +13,66 @@ const MAX_OPDS_BYTES: usize = 16 * 1024 * 1024;
 const MAX_OPDS_ENTRIES: usize = 10_000;
 const MAX_FIELD_CHARS: usize = 8_192;
 
+/// A link of an OPDS feed (`atom:link`).
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct OpdsLink {
+    /// Relation of the link (`rel`).
     pub rel: String,
+    /// Target of the link.
     pub href: String,
+    /// Media type of the target, when declared.
     pub media_type: Option<String>,
+    /// Title of the link, when declared.
     pub title: Option<String>,
 }
 
+/// One entry of an OPDS feed: a book, or a link to another shelf.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct OpdsEntry {
+    /// Identifier of the entry.
     pub id: String,
+    /// Title.
     pub title: String,
+    /// Authors.
     pub authors: Vec<String>,
+    /// Summary or description.
     pub summary: Option<String>,
+    /// Language.
     pub language: Option<String>,
+    /// Publisher.
     pub publisher: Option<String>,
+    /// Date of first publication, as written in the feed.
     pub issued: Option<String>,
+    /// Date of the last update, as written in the feed.
     pub updated: Option<String>,
+    /// Categories (subjects).
     pub categories: Vec<String>,
     /// Acquisition links (`rel` contains `acquisition`).
     pub acquisitions: Vec<OpdsLink>,
     /// Cover / thumbnail image hrefs, when declared.
     pub cover: Option<String>,
+    /// Thumbnail image href, when declared.
     pub thumbnail: Option<String>,
     /// Navigation link to a sub-catalogue, when this entry is a
     /// shelf rather than a book.
     pub navigation: Option<String>,
 }
 
+/// An OPDS catalogue: the feed document with its links and entries. See [`parse_opds_catalog`] and [`parse_opds2_catalog`].
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct OpdsCatalog {
+    /// Identifier of the feed.
     pub id: String,
+    /// Title of the feed.
     pub title: String,
+    /// Date of the last update, as written in the feed.
     pub updated: Option<String>,
+    /// Links of the feed itself (paging, search, ...).
     pub links: Vec<OpdsLink>,
+    /// The entries of the feed.
     pub entries: Vec<OpdsEntry>,
     /// `opensearch:totalResults`, when declared.
     pub total_results: Option<u64>,
@@ -343,6 +365,7 @@ pub fn stats_json(book: &Book) -> String {
     stats_json_from(book, &book_stats(book))
 }
 
+/// The same as [`stats_json`], from statistics you already have.
 pub fn stats_json_from(book: &Book, stats: &BookStats) -> String {
     crate::epub::guarded_default(|| {
         let authors: Vec<String> = book
@@ -1821,9 +1844,13 @@ pub fn export_calibre_opf(book: &Book) -> String {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct CoverImage {
+    /// Archive path of the image.
     pub href: String,
+    /// Media type of the image.
     pub media_type: String,
+    /// Pixel width, when known.
     pub width: Option<u32>,
+    /// Pixel height, when known.
     pub height: Option<u32>,
     /// The encoded image, shared with the book.
     pub bytes: Arc<[u8]>,

@@ -109,7 +109,9 @@ offset_type!(Utf16Offset);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct BookPosition {
+    /// Index of the chapter in the book.
     pub chapter_index: usize,
+    /// Character offset in the chapter's plain text.
     pub char_offset: CharOffset,
 }
 

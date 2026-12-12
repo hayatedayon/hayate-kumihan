@@ -21,13 +21,17 @@ use crate::location::CharOffset;
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct SearchHit {
+    /// Chapter holding the hit.
     pub chapter_index: usize,
+    /// Character offset of the first character of the hit in the chapter.
     pub char_offset: CharOffset,
+    /// Length of the hit in characters.
     pub char_len: usize,
     /// Surrounding plain text (about 20 chars each side).
     pub snippet: String,
 }
 
+/// What to search for and how; see the fields. [`Default::default()`] is a case-sensitive plain-text search of the reading flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SearchOptions {
@@ -67,6 +71,7 @@ impl Default for SearchOptions {
     }
 }
 
+/// Why a search could not be run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SearchError {
@@ -181,6 +186,7 @@ fn make_hit(chapter_index: usize, plain: &[char], orig_start: usize, orig_end: u
     }
 }
 
+/// Search the book for `query` and collect the hits, in reading order. Use [`search_book_each`] to stream them.
 pub fn search_book(
     book: &Book,
     query: &str,

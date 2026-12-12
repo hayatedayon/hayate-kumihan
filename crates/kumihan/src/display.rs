@@ -15,8 +15,11 @@ use crate::location::CharOffset;
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Page {
+    /// Width of the page in page units.
     pub width: f32,
+    /// Height of the page in page units.
     pub height: f32,
+    /// What to draw, in painting order (see [`DisplayItem::z_index`] for stacking).
     pub items: Vec<DisplayItem>,
     /// Link hit rectangles on this page (one per line segment of a
     /// link; a link wrapping across columns/rows yields several).
@@ -27,6 +30,7 @@ pub struct Page {
     /// Char offset range [start, end) of this page's text inside the
     /// chapter plain text. Both 0 for image-only pages.
     pub char_start: CharOffset,
+    /// End of the range (exclusive); see `char_start`.
     pub char_end: CharOffset,
     /// True for vertical writing (columns right to left), false for
     /// horizontal rows. Selection/hit-testing needs the flow axis.
@@ -43,9 +47,13 @@ pub struct Page {
     reason = "a rectangle is always x, y, width and height"
 )]
 pub struct Rect {
+    /// Left edge.
     pub x: f32,
+    /// Top edge.
     pub y: f32,
+    /// Width.
     pub w: f32,
+    /// Height.
     pub h: f32,
 }
 
@@ -292,9 +300,13 @@ impl Page {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct LinkRect {
+    /// Left edge of the area.
     pub x: f32,
+    /// Top edge of the area.
     pub y: f32,
+    /// Width of the area.
     pub w: f32,
+    /// Height of the area.
     pub h: f32,
     /// Resolved target: archive path (+ `#fragment`) for in-book
     /// links, raw URL for external ones.
@@ -309,8 +321,11 @@ pub struct LinkRect {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum DisplayItem {
+    /// A glyph (one character of text, a ruby character, a marker).
     Glyph(GlyphPlacement),
+    /// A filled rectangle (a background, a border, a rule).
     Rect(RectPlacement),
+    /// A raster image.
     Image(ImagePlacement),
 }
 
@@ -333,16 +348,22 @@ pub enum DisplayItem {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct GlyphPlacement {
-    /// 字形を持つ字体。描画では [`crate::Fonts::glyph_image`] に、この字形ごと渡す。
+    /// The font of the glyph. To draw it, pass the whole placement to
+    /// [`crate::Fonts::glyph_image`].
     pub font_id: FontId,
     /// Shared decorations; `None` for undecorated glyphs (the
     /// overwhelmingly common case). Glyphs shaped from one run
     /// share a single allocation.
     pub effects: Option<Arc<DisplayEffects>>,
+    /// Left edge of the glyph's cell.
     pub x: f32,
+    /// Top edge of the glyph's cell.
     pub y: f32,
+    /// Width of the cell.
     pub cell_w: f32,
+    /// Height of the cell.
     pub cell_h: f32,
+    /// Font size in page units.
     pub font_size: f32,
     /// Char offset in the chapter plain text; ruby readings and
     /// emphasis marks carry their base character's offset.
@@ -354,14 +375,17 @@ pub struct GlyphPlacement {
     pub color: Color,
     /// Source character, kept for debugging / text extraction.
     pub ch: char,
-    /// 描画を変える旗（斜体の合成・ヒンティングなど）。
+    /// Flags that change how the glyph is drawn (synthetic italic, hinting
+    /// off, and so on).
     pub flags: GlyphFlags,
+    /// Index of the glyph in its font. It means something only together with `font_id`.
     pub glyph_id: u16,
-    /// 描くときの字体の太さ（可変フォントの `wght` に使う）。
+    /// The weight to draw with (the `wght` axis of a variable font).
     pub weight: FontWeight,
     /// Chars covered by this glyph (ligatures cover several),
     /// saturating at `u16::MAX`.
     pub char_len: u16,
+    /// Whether the glyph mask is rotated 90 degrees clockwise inside its cell (see the type's description).
     pub rotate_cw: bool,
     /// Annotation glyph (ruby reading, emphasis mark, list marker):
     /// not base text, excluded from selection and page char ranges.
@@ -389,6 +413,7 @@ impl GlyphPlacement {
     pub fn mask(&self) -> Option<&Gradient> {
         self.effects.as_deref().and_then(|e| e.mask.as_ref())
     }
+    /// `mask-image` of the glyph, when set.
     pub fn mask_image(&self) -> Option<&ImageHandle> {
         self.effects.as_deref().and_then(|e| e.mask_image.as_ref())
     }
@@ -434,6 +459,7 @@ pub struct DisplayEffects {
 }
 
 impl DisplayEffects {
+    /// Whether no decoration is set.
     pub fn is_empty(&self) -> bool {
         self.shadow.is_empty()
             && self.transform.is_none()
@@ -457,12 +483,17 @@ impl DisplayEffects {
     }
 }
 
+/// A filled rectangle: a background, a border, a rule or a table cell.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct RectPlacement {
+    /// Left edge.
     pub x: f32,
+    /// Top edge.
     pub y: f32,
+    /// Width.
     pub w: f32,
+    /// Height.
     pub h: f32,
     /// RGBA, 0..=255 per channel.
     pub color: Color,
@@ -475,6 +506,7 @@ pub struct RectPlacement {
     /// Shared decorations (gradient/shadow/transform/clip/
     /// filter/blend/mask/backdrop); `None` for a plain box.
     pub effects: Option<Arc<DisplayEffects>>,
+    /// `z-index` stacking order within the page (stable).
     pub z_index: i32,
 }
 
@@ -487,12 +519,15 @@ impl RectPlacement {
     pub fn shadow(&self) -> &[Shadow] {
         self.effects.as_deref().map_or(&[], |e| &e.shadow)
     }
+    /// Affine `transform` about the rectangle centre, when set.
     pub fn transform(&self) -> Option<Transform> {
         self.effects.as_deref().and_then(|e| e.transform)
     }
+    /// `clip-path`, resolved against the rectangle, when set.
     pub fn clip(&self) -> Option<&ClipPath> {
         self.effects.as_deref().and_then(|e| e.clip.as_ref())
     }
+    /// `filter` functions, applied in order.
     pub fn filter(&self) -> &[FilterFn] {
         self.effects.as_deref().map_or(&[], |e| &e.filter)
     }
@@ -502,12 +537,15 @@ impl RectPlacement {
             .as_deref()
             .and_then(|e| e.blend_mode.as_deref())
     }
+    /// `mask` gradient, when set.
     pub fn mask(&self) -> Option<&Gradient> {
         self.effects.as_deref().and_then(|e| e.mask.as_ref())
     }
+    /// `mask-image` decoded image, when set.
     pub fn mask_image(&self) -> Option<&ImageHandle> {
         self.effects.as_deref().and_then(|e| e.mask_image.as_ref())
     }
+    /// `backdrop-filter` functions, applied to what is behind the rectangle.
     pub fn backdrop_filter(&self) -> &[FilterFn] {
         self.effects.as_deref().map_or(&[], |e| &e.backdrop_filter)
     }
@@ -523,6 +561,7 @@ impl RectPlacement {
 }
 
 impl RectPlacement {
+    /// A square, flat-coloured rectangle with no decorations.
     pub fn new(x: f32, y: f32, w: f32, h: f32, color: Color) -> Self {
         Self {
             x,
@@ -536,6 +575,7 @@ impl RectPlacement {
             z_index: 0,
         }
     }
+    /// This rectangle with rounded corners of `radius` page units (negative values count as 0).
     pub fn rounded(mut self, radius: f32) -> Self {
         self.radius = radius.max(0.0);
         self
@@ -546,10 +586,15 @@ impl RectPlacement {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ImagePlacement {
+    /// Left edge.
     pub x: f32,
+    /// Top edge.
     pub y: f32,
+    /// Width the image is scaled to.
     pub w: f32,
+    /// Height the image is scaled to.
     pub h: f32,
+    /// The decoded pixels, shared with every other placement of the same image.
     pub image: ImageHandle,
     /// Source reference / alt text / crop, boxed so the common
     /// display-item vector stays small; see [`ImagePlacement::href`].
@@ -557,12 +602,14 @@ pub struct ImagePlacement {
     /// Intrinsic pixel size of the source image (for SVG, the
     /// rasterised size, capped at 1600px on the long side).
     pub intrinsic_width: u32,
+    /// Intrinsic pixel height; see `intrinsic_width`.
     pub intrinsic_height: u32,
     /// `border-radius` in px for the placed image.
     pub radius: f32,
     /// Shared decorations (shadow/transform/clip/filter/blend/
     /// mask/backdrop); `None` for a plain image.
     pub effects: Option<Arc<DisplayEffects>>,
+    /// `z-index` stacking order within the page (stable).
     pub z_index: i32,
 }
 
@@ -599,12 +646,15 @@ impl ImagePlacement {
     pub fn shadow(&self) -> &[Shadow] {
         self.effects.as_deref().map_or(&[], |e| &e.shadow)
     }
+    /// Affine `transform` about the image centre, when set.
     pub fn transform(&self) -> Option<Transform> {
         self.effects.as_deref().and_then(|e| e.transform)
     }
+    /// `clip-path`, resolved against the image box, when set.
     pub fn clip(&self) -> Option<&ClipPath> {
         self.effects.as_deref().and_then(|e| e.clip.as_ref())
     }
+    /// `filter` functions, applied in order.
     pub fn filter(&self) -> &[FilterFn] {
         self.effects.as_deref().map_or(&[], |e| &e.filter)
     }
@@ -614,12 +664,15 @@ impl ImagePlacement {
             .as_deref()
             .and_then(|e| e.blend_mode.as_deref())
     }
+    /// `mask` gradient, when set.
     pub fn mask(&self) -> Option<&Gradient> {
         self.effects.as_deref().and_then(|e| e.mask.as_ref())
     }
+    /// `mask-image` decoded image, when set.
     pub fn mask_image(&self) -> Option<&ImageHandle> {
         self.effects.as_deref().and_then(|e| e.mask_image.as_ref())
     }
+    /// `backdrop-filter` functions, applied to what is behind the image.
     pub fn backdrop_filter(&self) -> &[FilterFn] {
         self.effects.as_deref().map_or(&[], |e| &e.backdrop_filter)
     }
@@ -688,7 +741,9 @@ impl ImagePlacement {
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct DecodedImage {
+    /// Width in pixels.
     pub width: u32,
+    /// Height in pixels.
     pub height: u32,
     /// Row-major RGBA8, `width * height * 4` bytes, premultiplied.
     pub rgba: Vec<u8>,
@@ -820,9 +875,11 @@ impl std::fmt::Debug for ImageHandle {
 pub struct Transform(pub [f32; 6]);
 
 impl Transform {
+    /// The transform that changes nothing.
     pub fn identity() -> Self {
         Self([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
     }
+    /// A move by `dx` and `dy`.
     pub fn translate(dx: f32, dy: f32) -> Self {
         Self([1.0, 0.0, 0.0, 1.0, dx, dy])
     }
@@ -839,10 +896,12 @@ impl Transform {
             b * k + d * l + f,
         ])
     }
+    /// Where the point `(x, y)` goes.
     pub fn apply(&self, x: f32, y: f32) -> (f32, f32) {
         let [a, b, c, d, e, f] = self.0;
         (a * x + c * y + e, b * x + d * y + f)
     }
+    /// Whether this is the transform that changes nothing.
     pub fn is_identity(&self) -> bool {
         self.0 == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
     }
@@ -855,11 +914,17 @@ impl Transform {
     reason = "a shadow is fixed by the CSS box-shadow shape"
 )]
 pub struct Shadow {
+    /// Horizontal offset of the shadow.
     pub dx: f32,
+    /// Vertical offset of the shadow.
     pub dy: f32,
+    /// Blur radius.
     pub blur: f32,
+    /// Spread radius (positive grows the shadow).
     pub spread: f32,
+    /// Colour of the shadow.
     pub color: Color,
+    /// Whether the shadow is drawn inside the box (`inset`) instead of outside.
     pub inset: bool,
 }
 
@@ -867,20 +932,45 @@ pub struct Shadow {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Gradient {
+    /// The shape of the gradient.
     pub kind: GradientKind,
+    /// Colour stops as (position, colour). Positions are fractions along the gradient line, in ascending order.
     pub stops: Vec<(f32, Color)>,
+    /// Whether the gradient repeats (`repeating-*-gradient`).
     pub repeating: bool,
 }
 
+/// The shape of a [`Gradient`]. Positions are fractions of the box (0.0 to 1.0).
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum GradientKind {
-    Linear { angle_deg: f32 },
-    Radial { cx: f32, cy: f32, radius: f32 },
-    Conic { cx: f32, cy: f32, from_deg: f32 },
+    /// `linear-gradient`.
+    Linear {
+        /// The CSS angle in degrees (0 is towards the top, 90 towards the right).
+        angle_deg: f32,
+    },
+    /// `radial-gradient`.
+    Radial {
+        /// Horizontal centre.
+        cx: f32,
+        /// Vertical centre.
+        cy: f32,
+        /// Radius of the 100% stop.
+        radius: f32,
+    },
+    /// `conic-gradient`.
+    Conic {
+        /// Horizontal centre.
+        cx: f32,
+        /// Vertical centre.
+        cy: f32,
+        /// Angle in degrees where the first stop starts.
+        from_deg: f32,
+    },
 }
 
 impl Gradient {
+    /// The colour at the point `(fx, fy)`, given as fractions of the box (0.0 to 1.0 on both axes).
     pub fn sample(&self, fx: f32, fy: f32) -> Color {
         if self.stops.is_empty() {
             return Color::TRANSPARENT;
@@ -941,10 +1031,13 @@ impl Gradient {
     reason = "a clip coordinate is either a length or a percentage of the box"
 )]
 pub struct ClipCoord {
+    /// The number: pixels, or percent when `percent` is set.
     pub value: f32,
+    /// Whether `value` is a percentage of the box side.
     pub percent: bool,
 }
 impl ClipCoord {
+    /// The length in pixels, given the box side `base` that a percentage refers to.
     pub fn resolve(&self, base: f32) -> f32 {
         if self.percent {
             self.value / 100.0 * base
@@ -958,34 +1051,55 @@ impl ClipCoord {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum ClipPath {
+    /// `inset()`: the box shrunk by the four distances.
     Inset {
+        /// Distance from the top edge.
         top: ClipCoord,
+        /// Distance from the right edge.
         right: ClipCoord,
+        /// Distance from the bottom edge.
         bottom: ClipCoord,
+        /// Distance from the left edge.
         left: ClipCoord,
+        /// Corner radius in page units.
         radius: f32,
     },
+    /// `circle()`.
     Circle {
+        /// Radius.
         radius: ClipCoord,
+        /// Horizontal centre.
         cx: ClipCoord,
+        /// Vertical centre.
         cy: ClipCoord,
     },
+    /// `ellipse()`.
     Ellipse {
+        /// Horizontal radius.
         rx: ClipCoord,
+        /// Vertical radius.
         ry: ClipCoord,
+        /// Horizontal centre.
         cx: ClipCoord,
+        /// Vertical centre.
         cy: ClipCoord,
     },
+    /// `polygon()`: the corner points, in order.
     Polygon(Vec<(ClipCoord, ClipCoord)>),
     /// Absolute page-space rectangle (overflow clipping).
     PageRect {
+        /// Left edge.
         x: f32,
+        /// Top edge.
         y: f32,
+        /// Width.
         w: f32,
+        /// Height.
         h: f32,
     },
 }
 impl ClipPath {
+    /// Whether the point `(px, py)` is inside the shape, for an element box at `(x, y)` of size `w` x `h`.
     pub fn contains(&self, x: f32, y: f32, w: f32, h: f32, px: f32, py: f32) -> bool {
         match self {
             ClipPath::Inset {
@@ -1042,18 +1156,29 @@ impl ClipPath {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum FilterFn {
+    /// `blur()`: blur radius.
     Blur(f32),
+    /// `brightness()`: 1.0 is unchanged.
     Brightness(f32),
+    /// `contrast()`: 1.0 is unchanged.
     Contrast(f32),
+    /// `grayscale()`: 0.0 is unchanged, 1.0 is fully grey.
     Grayscale(f32),
+    /// `sepia()`: 0.0 is unchanged, 1.0 is fully sepia.
     Sepia(f32),
+    /// `saturate()`: 1.0 is unchanged.
     Saturate(f32),
+    /// `hue-rotate()`: the angle in degrees.
     HueRotate(f32),
+    /// `invert()`: 0.0 is unchanged, 1.0 is fully inverted.
     Invert(f32),
+    /// `opacity()`: 1.0 is unchanged.
     Opacity(f32),
+    /// `drop-shadow()`.
     DropShadow(Shadow),
 }
 impl FilterFn {
+    /// The result of this function on one straight-alpha RGBA pixel. `Blur` and `DropShadow` need neighbouring pixels and return the pixel unchanged.
     pub fn apply_pixel(&self, px: [u8; 4]) -> [u8; 4] {
         let [r, g, b, a] = px;
         let (r, g, b) = (f32::from(r), f32::from(g), f32::from(b));
@@ -1137,6 +1262,7 @@ impl FilterFn {
 }
 
 impl DisplayItem {
+    /// `z-index` stacking order of the item within the page.
     pub fn z_index(&self) -> i32 {
         match self {
             DisplayItem::Glyph(g) => g.z_index,

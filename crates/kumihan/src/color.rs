@@ -19,9 +19,13 @@
     reason = "a colour is always these four channels"
 )]
 pub struct Color {
+    /// Red.
     pub r: u8,
+    /// Green.
     pub g: u8,
+    /// Blue.
     pub b: u8,
+    /// Opacity: 0 is transparent, 255 is opaque.
     pub a: u8,
 }
 

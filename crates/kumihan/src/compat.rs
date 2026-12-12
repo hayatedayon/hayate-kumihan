@@ -257,6 +257,7 @@ pub struct TextPositionMap {
 }
 
 impl TextPositionMap {
+    /// The map for one chapter, built from its XHTML.
     pub fn new(chapter: &Chapter) -> Self {
         crate::epub::guarded(
             || Self::from_texts(String::new(), String::new()),
@@ -264,6 +265,7 @@ impl TextPositionMap {
         )
     }
 
+    /// The map from the two texts of a chapter, as the core and Hayate Reader count them.
     pub fn from_texts(core_text: String, reader_text: String) -> Self {
         let core: Vec<char> = core_text.chars().collect();
         let reader: Vec<char> = reader_text.chars().collect();
@@ -342,10 +344,12 @@ impl TextPositionMap {
         }
     }
 
+    /// The plain text of the chapter as this crate counts it.
     pub fn core_text(&self) -> &str {
         &self.core_text
     }
 
+    /// The plain text of the chapter as Hayate Reader counts it.
     pub fn reader_text(&self) -> &str {
         &self.reader_text
     }

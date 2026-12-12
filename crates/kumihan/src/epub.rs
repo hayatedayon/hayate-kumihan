@@ -132,10 +132,17 @@ impl NonLinear {
     }
 }
 
+/// One document of the reading order (a spine item): an XHTML page the layout turns into pages.
+///
+/// The text is XHTML whatever the source format was: other formats are
+/// converted into it when the book is opened, so layout, search and CFI
+/// work the same for all of them.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct Chapter {
+    /// Archive path of the document, the key other items refer to.
     pub href: String,
+    /// The XHTML text of the chapter.
     pub xhtml: String,
     /// Spine `linear` attribute. Non-linear chapters (notes,
     /// answers, ...) are excluded from the main reading flow
@@ -171,21 +178,32 @@ pub struct Chapter {
     reason = "a page progresses left to right or right to left (or not declared)"
 )]
 pub enum PageProgressionDirection {
+    /// Pages go from left to right (the default when not declared).
     #[default]
     Ltr,
+    /// Pages go from right to left.
     Rtl,
 }
 
 impl PageProgressionDirection {
+    /// Whether this is [`PageProgressionDirection::Rtl`].
     pub fn is_rtl(self) -> bool {
         self == Self::Rtl
     }
 }
 
+/// A book that has been opened: its chapters, metadata, table of contents and resources.
+///
+/// Open one with [`Engine::open_book`](crate::Engine::open_book) or a function
+/// of [`formats`](crate::formats). The resources (images, fonts, style
+/// sheets) are private; read them through the accessors such as
+/// [`Book::image`] and [`Book::cover_bytes`].
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct Book {
+    /// Title of the book.
     pub title: String,
+    /// The chapters in reading order.
     pub chapters: Vec<Chapter>,
     /// True when CSS or OPF declares vertical writing / rtl progression.
     pub vertical: bool,
@@ -286,8 +304,11 @@ pub struct Book {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PageSpreadSide {
+    /// Shown on the left.
     Left,
+    /// Shown on the right.
     Right,
+    /// Shown alone, in the middle.
     Center,
 }
 
@@ -304,14 +325,17 @@ pub struct FixedLayoutPage {
     pub href: String,
     /// Manifest id from the spine itemref.
     pub idref: Option<String>,
+    /// Whether the page is in the main reading flow (spine `linear`).
     pub linear: bool,
     /// Declared page width (viewport meta / SVG size /
     /// rendition viewport / image header, in that order).
     pub width: Option<u32>,
+    /// Declared page height; see `width`.
     pub height: Option<u32>,
     /// The page image, when the page is or contains one.
     /// Bytes are in the book's images under `image.href` ([`Book::image`]).
     pub image: Option<FixedLayoutImage>,
+    /// Which side of a spread the page belongs on, when declared.
     pub page_spread: Option<PageSpreadSide>,
 }
 
@@ -319,10 +343,13 @@ pub struct FixedLayoutPage {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct FixedLayoutImage {
+    /// Archive path of the image.
     pub href: String,
+    /// Media type of the image.
     pub media_type: String,
     /// Pixel dimensions from the image header, when parseable.
     pub width: Option<u32>,
+    /// Pixel height; see `width`.
     pub height: Option<u32>,
 }
 
@@ -331,9 +358,11 @@ pub struct FixedLayoutImage {
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct PublicationRendition {
+    /// Position of the rendition among the rootfiles, counted from 0.
     pub index: usize,
     /// Archive path of the package document (OPF).
     pub package_href: String,
+    /// Media type of the package document.
     pub media_type: String,
     /// `rendition:layout` (container attribute or OPF meta).
     pub layout: Option<String>,
@@ -380,11 +409,15 @@ pub struct OpenOptions {
 pub struct GuideEntry {
     /// Reference type (`toc`, `cover`, `text`, `notes`, ...).
     pub kind: String,
+    /// Title of the entry.
     pub title: String,
     /// Archive path of the target (fragment in `fragment`).
     pub href: String,
+    /// Fragment (`#...`) of the target, if any.
     pub fragment: Option<String>,
+    /// Chapter of the target, when it could be resolved.
     pub chapter_index: Option<usize>,
+    /// Character offset of the target in the chapter's plain text, when it could be resolved.
     pub char_offset: Option<CharOffset>,
 }
 
@@ -418,6 +451,7 @@ pub struct MediaOverlay {
     pub smil_href: String,
     /// Total duration from `media:duration`, milliseconds.
     pub duration_ms: Option<u64>,
+    /// The clips in document order.
     pub clips: Vec<OverlayClip>,
 }
 
@@ -432,7 +466,9 @@ pub struct OverlayClip {
     pub char_offset: Option<CharOffset>,
     /// Archive path of the audio resource.
     pub audio_href: String,
+    /// Start of the audio clip, in milliseconds.
     pub clip_begin_ms: u64,
+    /// End of the audio clip in milliseconds; `None` plays to the end of the audio.
     pub clip_end_ms: Option<u64>,
 }
 
@@ -450,6 +486,7 @@ pub struct ImageInfo {
     /// Intrinsic pixel dimensions from the header (SVG:
     /// `width`/`height` attributes or `viewBox`), when parseable.
     pub width: Option<u32>,
+    /// Pixel height; see `width`.
     pub height: Option<u32>,
 }
 
@@ -549,7 +586,9 @@ pub struct Metadata {
     pub language: Option<String>,
     /// First `dc:identifier` (often a URN/ISBN), when present.
     pub identifier: Option<String>,
+    /// Publisher (`dc:publisher`).
     pub publisher: Option<String>,
+    /// Description (`dc:description`).
     pub description: Option<String>,
     /// First `dc:date` as written (ISO 8601 in well-formed books).
     pub date: Option<String>,
@@ -597,6 +636,7 @@ pub struct Metadata {
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct Creator {
+    /// Name of the person or body.
     pub name: String,
     /// MARC relator code (`aut`, `ill`, `trl`, `edt`, ...) from
     /// `opf:role` or a refining `role` meta, when declared.
@@ -690,6 +730,7 @@ pub struct AccessibilityMetadata {
 pub struct Cover {
     /// Archive path of the image, the key for [`Book::image`].
     pub href: String,
+    /// Media type of the image.
     pub media_type: String,
 }
 
@@ -697,6 +738,7 @@ pub struct Cover {
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct TocEntry {
+    /// Text of the entry.
     pub label: String,
     /// Archive path of the target document (fragment stripped), or the
     /// raw href for external targets.
@@ -4606,7 +4648,9 @@ pub struct ParsedChapter {
 pub struct SemanticEntry {
     /// The `epub:type` values (`chapter`, `footnote`, ...).
     pub types: Vec<String>,
+    /// Tag name of the element (`section`, `aside`, ...).
     pub tag: String,
+    /// The `id` attribute, if any.
     pub id: Option<String>,
     /// Char offset where the element starts in the plain text.
     pub char_offset: CharOffset,

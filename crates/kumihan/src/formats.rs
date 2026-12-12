@@ -289,6 +289,7 @@ fn open_html_unguarded(path: &Path) -> Result<Book> {
     Ok(parse_html_book(&text, &title_hint(path)))
 }
 
+/// Convert one HTML document into a [`Book`]. `title_hint` names the book when the document has no title of its own.
 pub fn parse_html_book(html: &str, title_hint: &str) -> Book {
     crate::epub::guarded_default(|| {
         let lower = html.to_ascii_lowercase();
@@ -347,6 +348,7 @@ pub fn parse_html_book(html: &str, title_hint: &str) -> Book {
 
 // ---------- Markdown ----------
 
+/// Open a Markdown file as a book.
 pub fn open_markdown(path: &Path) -> Result<Book> {
     crate::epub::guard(|| open_markdown_unguarded(path))
 }
@@ -621,6 +623,7 @@ fn md_emphasis(text: &str) -> String {
 
 // ---------- FB2 ----------
 
+/// Open a FictionBook 2 (`.fb2`) file.
 pub fn open_fb2(path: &Path) -> Result<Book> {
     crate::epub::guard(|| open_fb2_unguarded(path))
 }
@@ -1605,6 +1608,7 @@ fn open_pdb_unguarded(path: &Path) -> Result<Book> {
     parse_pdb_book(&bytes, &title_hint(path))
 }
 
+/// Convert a PalmDOC (PDB) file held in memory into a [`Book`]. `title_hint` names the book when the file has none.
 pub fn parse_pdb_book(bytes: &[u8], title_hint: &str) -> Result<Book> {
     crate::epub::guard(|| parse_pdb_book_unguarded(bytes, title_hint))
 }
@@ -1785,6 +1789,7 @@ fn open_cbt_unguarded(path: &Path) -> Result<Book> {
     parse_cbt_book(&bytes, path)
 }
 
+/// Convert a tar archive of images (`.cbt`) held in memory into a [`Book`]. `path` names the file for error messages and the title.
 pub fn parse_cbt_book(bytes: &[u8], path: &Path) -> Result<Book> {
     crate::epub::guard(|| parse_cbt_book_unguarded(bytes, path))
 }
@@ -2536,12 +2541,17 @@ pub(crate) fn percent_decode(s: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MarkupKind {
+    /// reStructuredText.
     RestructuredText,
+    /// Org mode.
     Org,
+    /// AsciiDoc.
     AsciiDoc,
+    /// TeX / LaTeX.
     Tex,
 }
 
+/// Open a file of the given markup dialect as a book.
 pub fn open_markup(path: &Path, kind: MarkupKind) -> Result<Book> {
     crate::epub::guard(|| open_markup_unguarded(path, kind))
 }
@@ -2552,6 +2562,7 @@ fn open_markup_unguarded(path: &Path, kind: MarkupKind) -> Result<Book> {
     Ok(parse_markup_book(&text, &title_hint(path), kind))
 }
 
+/// Convert markup text of the given dialect into a [`Book`]. `title_hint` names the book when the text has none.
 pub fn parse_markup_book(text: &str, title_hint: &str, kind: MarkupKind) -> Book {
     crate::epub::guarded_default(|| {
         let lines: Vec<&str> = text.lines().collect();

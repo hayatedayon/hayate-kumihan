@@ -4,6 +4,8 @@
 //! [`tiny_skia::Pixmap`]. Other backends (Slint, wgpu, ...) can consume
 //! the same display list instead.
 
+#![warn(missing_docs)]
+
 use hayate_kumihan::{
     DisplayItem, Error, ErrorKind, Fonts, GlyphImageKind, GlyphPlacement, Page, Result,
 };
@@ -55,6 +57,7 @@ impl Default for Renderer {
 }
 
 impl Renderer {
+    /// A renderer. It holds no state between pages yet; make one and reuse it.
     pub fn new() -> Self {
         Self { _reserved: () }
     }
