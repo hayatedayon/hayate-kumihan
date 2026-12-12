@@ -297,6 +297,22 @@ pub(crate) struct FontAlias {
     pub unicode_ranges: Vec<(u32, u32)>,
 }
 
+/// ページが持つ復号済みの画像の画素データの合計（同じ画像は 1 回だけ数える）。
+fn cached_image_bytes_of(pages: &[Page]) -> usize {
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0usize;
+    for page in pages {
+        for item in &page.items {
+            if let DisplayItem::Image(placement) = item {
+                if seen.insert(std::sync::Arc::as_ptr(&placement.image)) {
+                    total = total.saturating_add(placement.image.rgba.len());
+                }
+            }
+        }
+    }
+    total
+}
+
 pub struct Engine {
     font_system: cosmic_text::FontSystem,
     /// `@font-face` faces loaded from books opened so far.
@@ -312,6 +328,8 @@ pub struct Engine {
     /// same settings are reused. Bounded (see layout_chapter).
     chapter_cache: std::collections::HashMap<(u64, u64, usize), std::sync::Arc<Vec<Page>>>,
     cached_page_total: usize,
+    /// キャッシュのページが持つ、復号した画像の画素データの合計（同じ画像は 1 回だけ数える）。
+    cached_image_bytes: usize,
     /// Worker font systems for parallel whole-book layout,
     /// kept between calls so their font-matching and glyph
     /// caches stay warm (a cold worker re-matches against
@@ -358,6 +376,7 @@ impl Engine {
             loaded_fonts: std::collections::HashMap::new(),
             chapter_cache: std::collections::HashMap::new(),
             cached_page_total: 0,
+            cached_image_bytes: 0,
             layout_workers: Vec::new(),
             layout_workers_signature: (0, 0),
             layout_errors: Vec::new(),
@@ -406,6 +425,7 @@ impl Engine {
                     .push(format!("{site}: {}", epub::panic_message(payload.as_ref())));
                 self.chapter_cache.clear();
                 self.cached_page_total = 0;
+                self.cached_image_bytes = 0;
                 self.layout_workers.clear();
                 fallback
             }
@@ -664,6 +684,9 @@ impl Engine {
                     .contains_key(&self.chapter_cache_key(book, settings, i))
             })
             .collect();
+        // 本全体で、復号する画像の合計に上限を置く（並列に組む各スレッドも同じ残りを使う）。
+        let shared_budget = layout::new_shared_decode_budget();
+        let _shared = layout::SharedDecodeGuard::install(shared_budget.clone());
         let threads = layout_thread_count(settings, misses.len());
         let work_bytes: usize = misses.iter().map(|&i| book.chapters[i].xhtml.len()).sum();
         // Automatic mode is conservative: a cold worker pool
@@ -680,7 +703,8 @@ impl Engine {
         let worth_parallel =
             settings.max_layout_threads > 1 || pool_warm || work_bytes >= 1024 * 1024;
         if threads > 1 && misses.len() > 1 && work_bytes >= 16 * 1024 && worth_parallel {
-            let results = self.layout_chapters_parallel(book, settings, &misses, threads);
+            let results =
+                self.layout_chapters_parallel(book, settings, &misses, threads, &shared_budget);
             for (chapter_index, pages) in misses.iter().zip(results) {
                 if let Some(pages) = pages {
                     self.insert_cached_chapter(book, settings, *chapter_index, pages);
@@ -704,6 +728,7 @@ impl Engine {
         settings: &LayoutSettings,
         chapters: &[usize],
         threads: usize,
+        shared_budget: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) -> Vec<Option<Vec<Page>>> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         // Reuse pooled workers while the font database is
@@ -743,6 +768,7 @@ impl Engine {
                     let next = &next;
                     let results = &results;
                     scope.spawn(move || {
+                        let _shared = layout::SharedDecodeGuard::install(shared_budget.clone());
                         loop {
                             let slot = next.fetch_add(1, Ordering::Relaxed);
                             let Some(&chapter_index) = chapters.get(slot) else {
@@ -816,13 +842,18 @@ impl Engine {
         // books/settings must not retain unbounded pages.
         const MAX_CACHED_CHAPTERS: usize = 128;
         const MAX_CACHED_PAGES: usize = 4000;
+        // 復号した画像も、章の数・ページ数の上限とは別に、キャッシュ全体で数える。
+        const MAX_CACHED_IMAGE_BYTES: usize = layout::MAX_DECODED_IMAGE_BYTES_PER_LAYOUT;
+        let image_bytes = cached_image_bytes_of(&pages);
         if self.chapter_cache.len() >= MAX_CACHED_CHAPTERS
             || self.cached_page_total + pages.len() > MAX_CACHED_PAGES
+            || self.cached_image_bytes + image_bytes > MAX_CACHED_IMAGE_BYTES
         {
             self.clear_layout_cache();
         }
-        if pages.len() <= MAX_CACHED_PAGES {
+        if pages.len() <= MAX_CACHED_PAGES && image_bytes <= MAX_CACHED_IMAGE_BYTES {
             self.cached_page_total += pages.len();
+            self.cached_image_bytes += image_bytes;
             let key = self.chapter_cache_key(book, settings, chapter_index);
             self.chapter_cache.insert(key, std::sync::Arc::new(pages));
         }
@@ -839,6 +870,7 @@ impl Engine {
     pub fn clear_layout_cache(&mut self) {
         self.chapter_cache.clear();
         self.cached_page_total = 0;
+        self.cached_image_bytes = 0;
     }
 
     /// Lay out one chapter only, for lazy/cached display of large
@@ -4229,6 +4261,94 @@ mod coverage_tests {
             assert!(!cut.is_empty());
             assert!(cut_items < 3000, "{cut_items} vs {full_items}");
         }
+    }
+
+    /// 1 つの 1 ビット PNG（全面が黒）。ファイルは小さいが、復号すると 4 バイト/画素になる。
+    fn tiny_png(width: u32, height: u32) -> Vec<u8> {
+        use std::io::Write;
+        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            let mut crc = flate2::Crc::new();
+            crc.update(kind);
+            crc.update(data);
+            out.extend_from_slice(&crc.sum().to_be_bytes());
+        }
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[1, 0, 0, 0, 0]);
+        chunk(&mut out, b"IHDR", &ihdr);
+        let row = vec![0u8; 1 + (width as usize).div_ceil(8)];
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        for _ in 0..height {
+            enc.write_all(&row).unwrap();
+        }
+        chunk(&mut out, b"IDAT", &enc.finish().unwrap());
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    /// 復号した画像の合計は、章ごとだけでなく、本 1 冊を 1 回組む間（並列に組むときも）
+    /// と、組んだ章をキャッシュに持つ間も、上限を超えない。
+    #[test]
+    fn decoded_images_are_capped_across_chapters_and_in_the_cache() {
+        let png = tiny_png(1000, 1000); // 復号後は 4,000,000 バイト
+        let mut book = Book {
+            vertical: false,
+            ..Book::default()
+        };
+        for c in 0..6 {
+            let imgs: String = (0..2)
+                .map(|i| format!("<p><img src=\"i{c}_{i}.png\" alt=\"図\"/></p>"))
+                .collect();
+            let filler = "本文です。".repeat(800);
+            book.chapters.push(Chapter {
+                href: format!("c{c}.xhtml"),
+                xhtml: format!("<html><body>{imgs}<p>{filler}</p></body></html>"),
+                linear: true,
+                ..Default::default()
+            });
+            for i in 0..2 {
+                book.images.insert(format!("i{c}_{i}.png"), png.clone());
+            }
+        }
+        let drawn = |pages: &[Page]| {
+            pages
+                .iter()
+                .flat_map(|p| &p.items)
+                .filter(|i| matches!(i, DisplayItem::Image(_)))
+                .count()
+        };
+        for threads in [1usize, 4] {
+            // 章ごとは 100 MB、1 回の組版は 20 MB（4 MB の画像 5 枚）まで。
+            layout::TEST_DECODE_LIMITS.with(|c| c.set(Some((100_000_000, 20_000_000))));
+            let mut engine = Engine::new();
+            let pages = engine.layout(
+                &book,
+                &LayoutSettings {
+                    max_layout_threads: threads,
+                    ..LayoutSettings::default()
+                },
+            );
+            layout::TEST_DECODE_LIMITS.with(|c| c.set(None));
+            assert_eq!(
+                drawn(&pages),
+                5,
+                "threads={threads}: 12 枚のうち、合計の上限の内側の 5 枚だけが描かれる"
+            );
+            assert!(
+                engine.cached_image_bytes <= layout::MAX_DECODED_IMAGE_BYTES_PER_LAYOUT,
+                "{}",
+                engine.cached_image_bytes
+            );
+        }
+        // 上限が普通なら、12 枚とも描かれる。
+        let mut engine = Engine::new();
+        let pages = engine.layout(&book, &LayoutSettings::default());
+        assert_eq!(drawn(&pages), 12);
     }
 
     /// A panic inside an open or layout entry point becomes an error

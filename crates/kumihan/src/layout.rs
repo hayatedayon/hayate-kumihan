@@ -2184,10 +2184,31 @@ const MAX_IMAGE_ALLOC: u64 = 128 * 1024 * 1024;
 /// 超える画像は、復号せずに捨てる（その画像だけが出ず、章と本は組める）。
 /// 手元の見本 12 冊で、本全体の復号後の合計は最大 439 MiB（164 枚の挿絵を持つ本）だった。
 pub(crate) const MAX_DECODED_IMAGE_BYTES: usize = 512 * 1024 * 1024;
+/// 本 1 冊を 1 回の `layout` で組むときの、復号した画素データの合計の上限。章ごとの上限だけでは、
+/// 章の数だけ上限まで使えるので、章をまたぐ合計にも上限を置く（超えた後の章の画像は描かない）。
+pub(crate) const MAX_DECODED_IMAGE_BYTES_PER_LAYOUT: usize = 1024 * 1024 * 1024;
 
 thread_local! {
-    /// 今のスレッドで復号できる残りのバイト数。`None` は上限なし（1 枚ごとの上限だけ）。
+    /// 今のスレッドで、今の章が復号できる残りのバイト数。`None` は上限なし（1 枚ごとの上限だけ）。
     static DECODE_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// 1 回の `layout`（複数のスレッドで章を組むときも）で共有する、復号できる残りのバイト数。
+    static SHARED_DECODE_BUDGET: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicUsize>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// テストで、章ごとと 1 回の組版ごとの上限を小さくする。
+    pub(crate) static TEST_DECODE_LIMITS: std::cell::Cell<Option<(usize, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn decode_limits() -> (usize, usize) {
+    #[cfg(test)]
+    if let Some(limits) = TEST_DECODE_LIMITS.with(|c| c.get()) {
+        return limits;
+    }
+    (MAX_DECODED_IMAGE_BYTES, MAX_DECODED_IMAGE_BYTES_PER_LAYOUT)
 }
 
 /// 復号した画像の合計を数える間、スレッドごとの残りを持つ。入れ子で使うと、
@@ -2195,7 +2216,9 @@ thread_local! {
 pub(crate) struct DecodeBudgetGuard(bool);
 
 impl DecodeBudgetGuard {
-    pub(crate) fn new(limit: usize) -> Self {
+    /// 章ごとの上限（1 章の組版の間だけ効く）。
+    pub(crate) fn per_chapter() -> Self {
+        let limit = decode_limits().0;
         let installed = DECODE_BUDGET.with(|b| {
             if b.get().is_none() {
                 b.set(Some(limit));
@@ -2216,21 +2239,78 @@ impl Drop for DecodeBudgetGuard {
     }
 }
 
+/// 1 回の `layout` で共有する残りを、この間だけスレッドに結ぶ。
+pub(crate) struct SharedDecodeGuard(bool);
+
+/// 共有する残り（1 回の `layout` ごとに 1 つ作り、組む各スレッドに渡す）。
+pub(crate) fn new_shared_decode_budget() -> Arc<std::sync::atomic::AtomicUsize> {
+    Arc::new(std::sync::atomic::AtomicUsize::new(decode_limits().1))
+}
+
+impl SharedDecodeGuard {
+    pub(crate) fn install(budget: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        let installed = SHARED_DECODE_BUDGET.with(|s| {
+            let mut s = s.borrow_mut();
+            if s.is_none() {
+                *s = Some(budget);
+                true
+            } else {
+                false
+            }
+        });
+        SharedDecodeGuard(installed)
+    }
+}
+
+impl Drop for SharedDecodeGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            SHARED_DECODE_BUDGET.with(|s| *s.borrow_mut() = None);
+        }
+    }
+}
+
 /// `bytes` の画素データを持てるか（数えない）。
 fn decoded_bytes_fit(bytes: usize) -> bool {
     DECODE_BUDGET.with(|b| b.get().is_none_or(|remaining| bytes <= remaining))
+        && SHARED_DECODE_BUDGET.with(|s| {
+            s.borrow()
+                .as_ref()
+                .is_none_or(|a| bytes <= a.load(std::sync::atomic::Ordering::Relaxed))
+        })
 }
 
 /// 復号した画像の `bytes` を残りから引く。足りなければ引かずに `false`。
 fn charge_decoded_bytes(bytes: usize) -> bool {
-    DECODE_BUDGET.with(|b| match b.get() {
+    if !decoded_bytes_fit(bytes) {
+        return false;
+    }
+    let shared_ok = SHARED_DECODE_BUDGET.with(|s| match s.borrow().as_ref() {
         None => true,
-        Some(remaining) if bytes <= remaining => {
-            b.set(Some(remaining - bytes));
-            true
+        Some(a) => {
+            use std::sync::atomic::Ordering::Relaxed;
+            // 比べて入れ替える（`fetch_update` は新しい版で名前が変わるので使わない）。
+            let mut current = a.load(Relaxed);
+            loop {
+                let Some(next) = current.checked_sub(bytes) else {
+                    break false;
+                };
+                match a.compare_exchange_weak(current, next, Relaxed, Relaxed) {
+                    Ok(_) => break true,
+                    Err(seen) => current = seen,
+                }
+            }
         }
-        Some(_) => false,
-    })
+    });
+    if !shared_ok {
+        return false;
+    }
+    DECODE_BUDGET.with(|b| {
+        if let Some(remaining) = b.get() {
+            b.set(Some(remaining - bytes));
+        }
+    });
+    true
 }
 
 /// SVG documents above this size, or with more elements than
@@ -7507,7 +7587,7 @@ fn layout_chapters(
     font_aliases: &[FontAlias],
     range: &[usize],
 ) -> Vec<Page> {
-    let _budget = DecodeBudgetGuard::new(MAX_DECODED_IMAGE_BYTES);
+    let _budget = DecodeBudgetGuard::per_chapter();
     layout_chapters_inner(fs, book, settings, font_aliases, range, true, None)
 }
 
