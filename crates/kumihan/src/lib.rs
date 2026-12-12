@@ -3790,10 +3790,20 @@ mod fuzz_tests {
                 let mut data = seed.clone();
                 mutate(&mut rng, &mut data);
                 std::fs::write(&path, &data).unwrap();
-                if let Ok(book) = engine.open_book(&path) {
-                    assert!(book.chapters.len() <= 5_000);
-                    let pages = engine.layout(&book, &settings);
-                    assert!(pages.len() <= 100_000);
+                match engine.open_book(&path) {
+                    Ok(book) => {
+                        assert!(book.chapters.len() <= 5_000);
+                        let pages = engine.layout(&book, &settings);
+                        assert!(pages.len() <= 100_000);
+                        // 公開の入口は panic を戻り値やエラーの一覧にして返すので、
+                        // 見逃さないように、それらが空であることを調べる。
+                        let errors = engine.take_layout_errors();
+                        assert!(errors.is_empty(), "{ext} #{index}: {errors:?}");
+                    }
+                    Err(epub::Error::Panicked(message)) => {
+                        panic!("{ext} #{index}: 開く処理で panic した: {message}")
+                    }
+                    Err(_) => {}
                 }
             }
             let _ = std::fs::remove_file(path);

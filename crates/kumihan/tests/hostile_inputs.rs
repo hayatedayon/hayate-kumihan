@@ -481,6 +481,10 @@ fn paragraph_separators_between_directions_do_not_stop_the_layout() {
         "<p>ا&#x85;x</p>",
         "<p>x&#x2028;ا&#x85;x&#x2029;ب</p>",
         "<p>עברית&#x2029;english</p>",
+        // 制御文字の U+001C〜U+001E も段落の区切りとして扱われる。
+        "<p>x\u{1c}ا</p>",
+        "<p>ا\u{1d}x</p>",
+        "<p>ߵ\u{1e}tf1</p>",
     ] {
         let (pages, errors) = laid_out_at("sep", body, 400.0);
         assert!(errors.is_empty(), "{body}: {errors:?}");
@@ -490,7 +494,7 @@ fn paragraph_separators_between_directions_do_not_stop_the_layout() {
 
 #[test]
 fn paragraph_separators_in_plain_text_formats_do_not_stop_the_layout() {
-    let text = "x\u{2029}ا\n\nا\u{85}x\n";
+    let text = "x\u{2029}ا\n\nا\u{85}x\n\nا\u{1e}x\n";
     for ext in ["md", "txt", "rst", "org", "adoc", "tex"] {
         let (book, pages, errors, _) =
             open_and_layout("sep-text", ext, text.as_bytes(), &small_settings());

@@ -839,12 +839,15 @@ impl Shaper<'_> {
             }
             return out;
         }
-        // U+2028・U+2029・U+0085 は、cosmic-text が段落の区切りとして扱い、
+        // U+001C〜U+001E・U+0085・U+2028・U+2029 は、cosmic-text が段落の区切りとして扱い、
         // 区切りをはさんで左右の向きが混ざると表明に当たって落ちる。
         // 1 文字を 1 文字（空白）に置き換えるので、文字の位置は変わらない。
+        const SEPARATORS: [char; 6] = [
+            '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}', '\u{2029}',
+        ];
         let separators_replaced;
-        let text = if text.contains(['\u{2028}', '\u{2029}', '\u{85}']) {
-            separators_replaced = text.replace(['\u{2028}', '\u{2029}', '\u{85}'], " ");
+        let text = if text.contains(SEPARATORS) {
+            separators_replaced = text.replace(SEPARATORS, " ");
             separators_replaced.as_str()
         } else {
             text
