@@ -110,3 +110,32 @@ fn pdf_outline_that_points_at_itself_finishes_quickly() {
         );
     }
 }
+
+#[test]
+fn chapter_full_of_unclosed_style_tags_opens_in_linear_time() {
+    // 閉じない `<style>` の繰り返し。ZIP の中では小さいが、章は数 MiB になる。
+    // 以前は、見つかるたびに残り全体を複写して探したので、二次時間になった。
+    let body = "<style>".repeat(1 << 19);
+    let epub = single_chapter_epub("t", "", &body);
+    let file = TempBook::new("style-open", "epub", &epub);
+    let started = std::time::Instant::now();
+    let book = hayate_kumihan::Engine::new().open_book(&file.0);
+    assert!(book.is_ok(), "{:?}", book.err());
+    // 開く処理だけを測る。以前は 3.5 MiB で数分かかった。
+    assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+}
+
+#[test]
+fn many_closed_script_and_style_elements_are_read_in_linear_time() {
+    let body = "<style></style><script></script>".repeat(1 << 16);
+    let epub = single_chapter_epub("t", "", &format!("{body}<p>本文です。</p>"));
+    let file = TempBook::new("style-closed", "epub", &epub);
+    let book = hayate_kumihan::Engine::new()
+        .open_book(&file.0)
+        .expect("開ける");
+    // 文字位置の数え方（保存した記録の意味）に使う関数も、閉じた script・style を線形で読む。
+    let started = std::time::Instant::now();
+    let text = hayate_kumihan::reader_chapter_text(&book.chapters[0]);
+    assert!(text.contains("本文です。"));
+    assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+}

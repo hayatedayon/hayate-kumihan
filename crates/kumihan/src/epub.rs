@@ -3159,19 +3159,23 @@ fn chapter_style_refs(xhtml: &str) -> Vec<ChapterStyleRef> {
                 }
             }
             "style" => {
-                if let Some(end) = rest.to_ascii_lowercase().find("</style") {
-                    let mut css = rest[..end].trim().to_string();
-                    if let Some(inner) = css
-                        .strip_prefix("<![CDATA[")
-                        .and_then(|c| c.strip_suffix("]]>"))
-                    {
-                        css = inner.to_string();
-                    }
-                    if refs.len() < 64 && css.len() <= MAX_ENTRY_BYTES as usize {
-                        refs.push(ChapterStyleRef::Inline(css));
-                    }
-                    rest = &rest[end..];
+                // 閉じるタグが無ければ、残りはすべて CSS の本文で、後ろにタグは無い。
+                // 以前は `rest` を進めずに次の `<style` を探したので、閉じない `<style` の
+                // 繰り返しで探す量が二次になった。
+                let Some(end) = find_ascii_ci(rest, "</style") else {
+                    break;
+                };
+                let mut css = rest[..end].trim().to_string();
+                if let Some(inner) = css
+                    .strip_prefix("<![CDATA[")
+                    .and_then(|c| c.strip_suffix("]]>"))
+                {
+                    css = inner.to_string();
                 }
+                if refs.len() < 64 && css.len() <= MAX_ENTRY_BYTES as usize {
+                    refs.push(ChapterStyleRef::Inline(css));
+                }
+                rest = &rest[end..];
             }
             _ => {}
         }
@@ -4151,7 +4155,7 @@ pub(crate) fn html_comment_len(tail: &str) -> Option<usize> {
 
 /// Byte index of the first `needle` in `haystack`, ignoring ASCII
 /// case. `needle` must be lowercase ASCII.
-fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+pub(crate) fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
     let h = haystack.as_bytes();
     let n = needle.as_bytes();
     if n.is_empty() || h.len() < n.len() {
@@ -5812,6 +5816,24 @@ pub fn resolve_link(chapter_href: &str, href: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn find_ascii_ci_matches_the_lowercased_search() {
+        for hay in [
+            "x</STYLE>y",
+            "あ</Style",
+            "</style",
+            "a",
+            "",
+            "<//style</sTyle",
+        ] {
+            assert_eq!(
+                super::find_ascii_ci(hay, "</style"),
+                hay.to_ascii_lowercase().find("</style"),
+                "{hay}"
+            );
+        }
+    }
+
     #[test]
     fn truncate_to_char_boundary_never_splits_a_char() {
         for max in 0..12 {

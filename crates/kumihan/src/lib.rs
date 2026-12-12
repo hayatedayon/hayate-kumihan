@@ -3570,6 +3570,16 @@ mod fuzz_tests {
                 .into_bytes(),
             ),
             (
+                // 閉じない `<style>` の繰り返しと、閉じた `<script>`・`<style>`。
+                "html",
+                format!(
+                    "<html><head>{}</head><body><script></script><style></style><p>x</p>{}",
+                    "<style>".repeat(64),
+                    "<STYLE>".repeat(8)
+                )
+                .into_bytes(),
+            ),
+            (
                 "md",
                 "# Title\n\n[x](%aé)\n\n- item\n\n| a | b |\n|---|---|\n| 1 | 2 |\n".as_bytes().to_vec(),
             ),

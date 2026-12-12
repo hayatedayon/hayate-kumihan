@@ -146,7 +146,7 @@ pub fn reader_text_of_xhtml(xhtml: &str) -> String {
                 // '<' inside script/style cannot confuse us.
                 if name == "script" || name == "style" {
                     let close = format!("</{name}");
-                    match rest.to_ascii_lowercase().find(&close) {
+                    match crate::epub::find_ascii_ci(rest, &close) {
                         Some(pos) => {
                             rest = &rest[pos..];
                             continue;
