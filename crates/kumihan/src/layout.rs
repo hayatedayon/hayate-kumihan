@@ -8874,8 +8874,11 @@ fn layout_chapters_inner(
                             if let Some(mut f) = frag.take() {
                                 f.end_cursor = cursor;
                                 // The page being closed lands at the end
-                                // of `pages` after new_page pushes it.
-                                f.page_idx = Some(pages.len());
+                                // of `pages` after new_page pushes it. An
+                                // empty page is not pushed (it stays the
+                                // current page), so there is no index to
+                                // point at.
+                                f.page_idx = (!page.items.is_empty()).then_some(pages.len());
                                 frags.push(f);
                             }
                             floats.clear();
@@ -9021,8 +9024,8 @@ fn layout_chapters_inner(
                                 }
                             }
                         }
-                        let target = match f.page_idx {
-                            Some(i) => &mut pages[i],
+                        let target = match f.page_idx.and_then(|i| pages.get_mut(i)) {
+                            Some(p) => p,
                             None => &mut page,
                         };
                         let at = f.insert_at.min(target.items.len());

@@ -449,3 +449,25 @@ fn svg_with_a_huge_text_is_not_drawn() {
     assert_eq!(drawn, 0);
     assert!(elapsed.as_secs() < 20, "{elapsed:?}");
 }
+
+fn laid_out_at(tag: &str, body: &str, page: f32) -> (usize, Vec<String>) {
+    let epub = single_chapter_epub("t", "", body);
+    let settings = LayoutSettings {
+        page_width: page,
+        page_height: page,
+        max_layout_threads: 1,
+        ..LayoutSettings::default()
+    };
+    let (book, pages, errors, _) = open_and_layout(tag, "epub", &epub, &settings);
+    assert!(book.is_ok(), "{tag}: {:?}", book.err());
+    (pages.len(), errors)
+}
+
+#[test]
+fn box_whose_page_break_leaves_an_empty_page_is_laid_out() {
+    // 小さいページで、箱の途中で改ページしたとき、まだ何も置かれていないページを指していた。
+    let body = r#"<mark><figure><hr hidden="hidden"/>한</figure></mark>"#;
+    let (pages, errors) = laid_out_at("frag-empty", body, 300.0);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(pages > 0, "0 ページ");
+}
