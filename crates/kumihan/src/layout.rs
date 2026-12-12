@@ -2237,6 +2237,16 @@ fn charge_decoded_bytes(bytes: usize) -> bool {
 /// this, are not rendered (parser CPU/memory guard).
 const MAX_SVG_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SVG_ELEMENTS: usize = 100_000;
+/// `clip-path`・`mask` が別の `clip-path`・`mask` を指す鎖の深さの上限。
+/// 1 段ごとに、描く画像と同じ大きさのマスクが 1 枚（約 10 MB）要る。
+const MAX_SVG_REFERENCE_DEPTH: usize = 8;
+/// フィルターの費用（フィルターの項目の重み × 掛ける領域の画素数）の合計の上限。
+/// 重みは、`feTurbulence` が octave の数、`feConvolveMatrix` が核の大きさ、
+/// `feMorphology` が半径、そのほかは 1。ぼかしや影のような普通のフィルターは
+/// 全面（1600×1600）でも、項目 1 つで 4×10⁶ ほど。上限は、最適化したビルドで 1 秒ほどかかる費用。
+const MAX_SVG_FILTER_COST: f64 = 4.0e8;
+/// 要素の外に書かれた文字（`<text>` の中身）の、空白を除いた字数の上限。
+const MAX_SVG_TEXT_CHARS: usize = 20_000;
 
 /// Cached SVG font database: (db, families covered, bold covered,
 /// italic covered). Rebuilt only when a document asks for more.
@@ -2421,9 +2431,15 @@ fn decode_svg(
         max_depth: 256,
         ..Default::default()
     };
+    if svg_text_chars(bytes) > MAX_SVG_TEXT_CHARS {
+        return None;
+    }
     let tree = resvg::usvg::Tree::from_data(bytes, &options, &resolvers).ok()?;
     let size = tree.size();
     let scale = (1600.0 / size.width().max(size.height())).min(1.0);
+    if !svg_render_cost_within_limits(&tree, scale) {
+        return None;
+    }
     let w = (size.width() * scale).ceil().max(1.0) as u32;
     let h = (size.height() * scale).ceil().max(1.0) as u32;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h)?;
@@ -2437,6 +2453,129 @@ fn decode_svg(
         height: h,
         rgba: pixmap.take(),
     }))
+}
+
+/// タグの外にある、空白を除いた文字のバイト数（CDATA の中身も数える）。
+fn svg_text_chars(bytes: &[u8]) -> usize {
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if bytes[i..].starts_with(b"<![CDATA[") {
+                i += 9;
+                let end = find_subslice(&bytes[i..], b"]]>").map_or(bytes.len(), |p| i + p);
+                count += bytes[i..end]
+                    .iter()
+                    .filter(|b| !b.is_ascii_whitespace())
+                    .count();
+                i = (end + 3).min(bytes.len());
+            } else if bytes[i..].starts_with(b"<!--") {
+                i += 4;
+                i = find_subslice(&bytes[i..], b"-->").map_or(bytes.len(), |p| i + p + 3);
+            } else {
+                i = bytes[i..]
+                    .iter()
+                    .position(|&b| b == b'>')
+                    .map_or(bytes.len(), |p| i + p + 1);
+            }
+        } else {
+            if !bytes[i].is_ascii_whitespace() {
+                count += 1;
+            }
+            i += 1;
+        }
+    }
+    count
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// `usvg` が木にした SVG を描く費用が上限の内側かを、描く前に見積もる。
+/// 参照の鎖（`clip-path`・`mask`）の深さと、フィルターの費用の合計を調べる。
+fn svg_render_cost_within_limits(tree: &resvg::usvg::Tree, scale: f32) -> bool {
+    // 鎖の深さは、繰り返しで数える（木を再帰でたどる前に、深い鎖を断つ）。
+    for clip in tree.clip_paths() {
+        let mut depth = 1usize;
+        let mut next = clip.clip_path();
+        while let Some(c) = next {
+            depth += 1;
+            if depth > MAX_SVG_REFERENCE_DEPTH {
+                return false;
+            }
+            next = c.clip_path();
+        }
+    }
+    for mask in tree.masks() {
+        let mut depth = 1usize;
+        let mut next = mask.mask();
+        while let Some(m) = next {
+            depth += 1;
+            if depth > MAX_SVG_REFERENCE_DEPTH {
+                return false;
+            }
+            next = m.mask();
+        }
+    }
+    let mut cost = SvgFilterCost {
+        scale2: f64::from(scale).powi(2),
+        cost: 0.0,
+        visits: 0,
+    };
+    svg_filter_cost(tree.root(), &mut cost, 0) && cost.cost <= MAX_SVG_FILTER_COST
+}
+
+struct SvgFilterCost {
+    scale2: f64,
+    cost: f64,
+    /// たどったグループの数。`clip-path`・`mask` の先は、参照のたびにたどるので、
+    /// 枝分かれの多い入れ子で数が増えすぎないよう、上限を置く。
+    visits: usize,
+}
+
+fn svg_filter_cost(group: &resvg::usvg::Group, acc: &mut SvgFilterCost, depth: usize) -> bool {
+    use resvg::usvg::filtra_types::Primitive;
+    acc.visits += 1;
+    if depth > 256 || acc.visits > 4 * MAX_SVG_ELEMENTS {
+        return false;
+    }
+    for filter in group.filters() {
+        let rect = filter.rect();
+        let area = f64::from(rect.width()) * f64::from(rect.height()) * acc.scale2;
+        let weight: f64 = filter
+            .nodes()
+            .iter()
+            .map(|node| match &node.primitive {
+                Primitive::Turbulence(t) => f64::from(t.num_octaves.max(1)),
+                Primitive::ConvolveMatrix(c) => f64::from(c.order_x) * f64::from(c.order_y),
+                Primitive::Morphology(m) => f64::from(m.radius_x.max(m.radius_y).max(1.0)),
+                _ => 1.0,
+            })
+            .sum();
+        acc.cost += area.min(1.0e8) * weight;
+        if acc.cost > MAX_SVG_FILTER_COST {
+            return false;
+        }
+    }
+    for child in group.children() {
+        if let resvg::usvg::Node::Group(g) = child {
+            if !svg_filter_cost(g, acc, depth + 1) {
+                return false;
+            }
+        }
+    }
+    if let Some(clip) = group.clip_path() {
+        if !svg_filter_cost(clip.root(), acc, depth + 1) {
+            return false;
+        }
+    }
+    if let Some(mask) = group.mask() {
+        if !svg_filter_cost(mask.root(), acc, depth + 1) {
+            return false;
+        }
+    }
+    true
 }
 
 /// True when the bytes look like an SVG containing `<text>`, so

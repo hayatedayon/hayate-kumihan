@@ -335,3 +335,117 @@ fn ordinary_images_are_all_drawn() {
         .count();
     assert_eq!(drawn, 12);
 }
+
+/// SVG を 1 枚だけ置いた本を組み、描かれた画像の数と、かかった時間を返す。
+fn drawn_svgs(tag: &str, svg: &str) -> (usize, std::time::Duration) {
+    let epub = epub_bytes(
+        "t",
+        &[
+            EpubItem {
+                id: "c1",
+                href: "c1.xhtml",
+                media: "application/xhtml+xml",
+            },
+            EpubItem {
+                id: "i",
+                href: "i.svg",
+                media: "image/svg+xml",
+            },
+        ],
+        &["c1"],
+        &[
+            (
+                "c1.xhtml",
+                xhtml("", r#"<p><img src="i.svg"/></p>"#).into_bytes(),
+            ),
+            ("i.svg", svg.as_bytes().to_vec()),
+        ],
+    );
+    let (book, pages, errors, elapsed) = open_and_layout(tag, "epub", &epub, &small_settings());
+    assert!(book.is_ok(), "{tag}: {:?}", book.err());
+    assert!(errors.is_empty(), "{tag}: {errors:?}");
+    let drawn = pages
+        .iter()
+        .flat_map(|p| &p.items)
+        .filter(|i| matches!(i, hayate_kumihan::DisplayItem::Image(_)))
+        .count();
+    (drawn, elapsed)
+}
+
+const SVG_HEAD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1600">"#;
+
+fn clip_chain_svg(depth: usize) -> String {
+    let mut svg =
+        format!("{SVG_HEAD}<defs><clipPath id='m0'><rect width='1600' height='1600'/></clipPath>");
+    for i in 1..depth {
+        svg += &format!(
+            "<clipPath id='m{i}' clip-path='url(#m{})'><rect width='1600' height='1600'/></clipPath>",
+            i - 1
+        );
+    }
+    svg += &format!(
+        "</defs><rect width='1600' height='1600' clip-path='url(#m{})'/></svg>",
+        depth - 1
+    );
+    svg
+}
+
+#[test]
+fn svg_with_a_deep_clip_path_chain_is_not_drawn() {
+    // 1 段ごとに、画像と同じ大きさのマスクを 1 枚確保する。100 段で 1 GB を超えた。
+    let (drawn, elapsed) = drawn_svgs("svg-clip-100", &clip_chain_svg(100));
+    assert_eq!(drawn, 0, "深い鎖の SVG は、代わりの枠になるはず");
+    assert!(elapsed.as_secs() < 20, "{elapsed:?}");
+}
+
+#[test]
+fn svg_with_a_few_clip_paths_filters_and_text_is_drawn() {
+    let svg = format!(
+        "{SVG_HEAD}<defs>\
+         <clipPath id='a'><rect width='1600' height='1600'/></clipPath>\
+         <clipPath id='b' clip-path='url(#a)'><rect width='800' height='800'/></clipPath>\
+         <filter id='blur'><feGaussianBlur stdDeviation='4'/></filter>\
+         <filter id='noise'><feTurbulence baseFrequency='0.02' numOctaves='3'/></filter>\
+         </defs>\
+         <rect width='1600' height='1600' fill='#ccc' clip-path='url(#b)' filter='url(#blur)'/>\
+         <rect width='400' height='400' filter='url(#noise)'/>\
+         <text x='10' y='100' font-size='40'>図 1 普通の見出しです</text></svg>"
+    );
+    let (drawn, _) = drawn_svgs("svg-ordinary", &svg);
+    assert_eq!(drawn, 1);
+}
+
+#[test]
+fn svg_with_filters_costing_too_much_is_not_drawn() {
+    let heavy = format!(
+        "{SVG_HEAD}<defs><filter id='f'><feTurbulence baseFrequency='0.9' numOctaves='100000'/></filter></defs>\
+         <rect width='1600' height='1600' filter='url(#f)'/></svg>"
+    );
+    let (drawn, elapsed) = drawn_svgs("svg-turbulence", &heavy);
+    assert_eq!(drawn, 0);
+    assert!(elapsed.as_secs() < 20, "{elapsed:?}");
+    let kernel = vec!["1"; 1600].join(" ");
+    let convolve = format!(
+        "{SVG_HEAD}<defs><filter id='f'><feConvolveMatrix order='40' kernelMatrix='{kernel}'/></filter></defs>\
+         <rect width='1600' height='1600' filter='url(#f)'/></svg>"
+    );
+    let (drawn, elapsed) = drawn_svgs("svg-convolve", &convolve);
+    assert_eq!(drawn, 0);
+    assert!(elapsed.as_secs() < 20, "{elapsed:?}");
+    let morph = format!(
+        "{SVG_HEAD}<defs><filter id='f'><feMorphology radius='800'/></filter></defs>\
+         <rect width='1600' height='1600' filter='url(#f)'/></svg>"
+    );
+    assert_eq!(drawn_svgs("svg-morph", &morph).0, 0);
+}
+
+#[test]
+fn svg_with_a_huge_text_is_not_drawn() {
+    let svg = format!(
+        "{SVG_HEAD}<text x='10' y='100' font-size='20'>{}</text></svg>",
+        "あ".repeat(100_000)
+    );
+    let (drawn, elapsed) = drawn_svgs("svg-text", &svg);
+    assert_eq!(drawn, 0);
+    assert!(elapsed.as_secs() < 20, "{elapsed:?}");
+}
