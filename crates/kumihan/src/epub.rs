@@ -4125,6 +4125,10 @@ const MAX_ATTR_VALUE_BYTES: usize = 8192;
 /// path is cloned into every inline, so unbounded depth is a
 /// quadratic memory/CPU amplifier.
 const MAX_ELEMENT_DEPTH: usize = 256;
+/// 1 章の解析で、ブロックと行内の文脈が写す祖先の経路の要素の数の上限。
+const MAX_PATH_ELEMENTS_PER_CHAPTER: usize = 1 << 21;
+/// 上限を超えたあとに写す、経路の末尾の要素の数。
+const PATH_ELEMENTS_KEPT_OVER_BUDGET: usize = 2;
 /// Blocks + inlines per chapter. A chapter of nothing but
 /// `<br>` would otherwise mint millions of layout items/pages.
 const MAX_CHAPTER_NODES: usize = 1_000_000;
@@ -5217,6 +5221,20 @@ fn parse_chapter_inner(xhtml: &str, chapter_href: &str, opts: ParseChapterOpts) 
     let mut rp_depth = 0usize;
     // Open elements from <body> down (html/head excluded).
     let mut stack: Vec<ElemRef> = Vec::new();
+    // ブロックと行内の文脈ごとに、祖先の経路（`stack` の写し）を持つ。入れ子の深い章では
+    // 写しの要素の数が「ブロックの数 × 深さ」で増えるので、章全体で写す要素の数に
+    // 上限を置き、超えたら経路の先頭側（遠い祖先）を落として末尾の数要素だけ写す。
+    let path_budget = std::cell::Cell::new(MAX_PATH_ELEMENTS_PER_CHAPTER);
+    let copy_path = |path: &[ElemRef]| -> Vec<ElemRef> {
+        let left = path_budget.get();
+        let take = if path.len() <= left {
+            path.len()
+        } else {
+            path.len().min(PATH_ELEMENTS_KEPT_OVER_BUDGET)
+        };
+        path_budget.set(left.saturating_sub(take));
+        path[path.len() - take..].to_vec()
+    };
     // Anchors as (block index, inline index) at encounter time; resolved
     // to char offsets after offsets are assigned.
     let mut anchor_marks: Vec<(String, usize, usize)> = Vec::new();
@@ -5242,7 +5260,7 @@ fn parse_chapter_inner(xhtml: &str, chapter_href: &str, opts: ParseChapterOpts) 
                     None
                 },
                 path: if opts.build_blocks {
-                    path.to_vec()
+                    copy_path(path)
                 } else {
                     Vec::new()
                 },
@@ -5258,7 +5276,7 @@ fn parse_chapter_inner(xhtml: &str, chapter_href: &str, opts: ParseChapterOpts) 
         let path = if stack.is_empty() {
             vec![ElemRef::new("body")]
         } else {
-            stack.to_vec()
+            copy_path(stack)
         };
         let link = stack.iter().rev().find_map(|e| {
             if e.tag == "a" {
@@ -5739,12 +5757,12 @@ fn parse_chapter_inner(xhtml: &str, chapter_href: &str, opts: ParseChapterOpts) 
                         cur_path = if stack.is_empty() {
                             vec![ElemRef::new("body")]
                         } else {
-                            stack.clone()
+                            copy_path(&stack)
                         };
                     } else {
                         cur_tag = name.clone();
                         cur_class = tag_attr(tag, "class");
-                        cur_path = stack.clone();
+                        cur_path = copy_path(&stack);
                     }
                 }
             }

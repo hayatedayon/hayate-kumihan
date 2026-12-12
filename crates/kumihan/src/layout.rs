@@ -3893,34 +3893,92 @@ fn container_key_for(chapter: impl std::fmt::Display, path: &[ElemRef]) -> Strin
     key
 }
 
+/// 計算済みスタイルのキャッシュ。祖先から要素までの経路を木にして、各要素を
+/// 「親の節 + その要素」で引く。経路を丸ごと複写して引くと、深い入れ子で
+/// 1 回の照会が経路の長さに比例し、先頭から全部の深さを順に引くと 2 乗になる。
+struct StyleCache {
+    /// 節ごとの（親の節の番号、要素、計算済みスタイル）。根の下の節の親は `u32::MAX`。
+    nodes: Vec<(u32, ElemRef, std::rc::Rc<ComputedStyle>)>,
+    /// （親の節の番号、要素）のハッシュ -> 節の番号。ハッシュが重なった節は全部持ち、
+    /// 親の番号と要素の完全な比較で確かめる。
+    index: HashMap<u64, Vec<u32>>,
+    state: std::hash::RandomState,
+}
+
+impl StyleCache {
+    fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            index: HashMap::new(),
+            state: std::hash::RandomState::new(),
+        }
+    }
+
+    /// `parent` の下の `elem` の節を返す。無ければ `make` で作る。
+    fn child(&mut self, parent: u32, elem: &ElemRef, make: impl FnOnce() -> ComputedStyle) -> u32 {
+        use std::hash::{BuildHasher, Hash, Hasher};
+        let mut hasher = self.state.build_hasher();
+        parent.hash(&mut hasher);
+        elem.hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some(ids) = self.index.get(&key) {
+            for &id in ids {
+                let node = &self.nodes[id as usize];
+                if node.0 == parent && node.1 == *elem {
+                    return id;
+                }
+            }
+        }
+        let id = self.nodes.len() as u32;
+        self.nodes
+            .push((parent, elem.clone(), std::rc::Rc::new(make())));
+        self.index.entry(key).or_default().push(id);
+        id
+    }
+}
+
+/// 経路の各深さ（先頭から 1 要素目、2 要素目、…）の節の番号とスタイル。
+/// 長さは `path.len()`。1 回の走査で全部の深さが取れる。
+fn resolve_chain(
+    cache: &mut StyleCache,
+    css: &StyleSheet,
+    resolve_ctx: &ResolveContext,
+    root_default: &std::rc::Rc<ComputedStyle>,
+    path: &[ElemRef],
+) -> Vec<(u32, std::rc::Rc<ComputedStyle>)> {
+    let mut chain: Vec<(u32, std::rc::Rc<ComputedStyle>)> = Vec::with_capacity(path.len());
+    let mut parent_id = u32::MAX;
+    for depth in 1..=path.len() {
+        let parent_style = match chain.last() {
+            Some((_, st)) => std::rc::Rc::clone(st),
+            None => std::rc::Rc::clone(root_default),
+        };
+        let id = cache.child(parent_id, &path[depth - 1], || {
+            css.resolve_step(&path[..depth], &parent_style, resolve_ctx, depth == 1)
+        });
+        chain.push((id, std::rc::Rc::clone(&cache.nodes[id as usize].2)));
+        parent_id = id;
+    }
+    chain
+}
+
 fn resolve_cached(
-    cache: &mut HashMap<Vec<ElemRef>, std::rc::Rc<ComputedStyle>>,
+    cache: &mut StyleCache,
     css: &StyleSheet,
     resolve_ctx: &ResolveContext,
     root_default: &std::rc::Rc<ComputedStyle>,
     path: &[ElemRef],
 ) -> std::rc::Rc<ComputedStyle> {
-    if let Some(st) = cache.get(path) {
-        return std::rc::Rc::clone(st);
+    let mut parent_id = u32::MAX;
+    let mut style = std::rc::Rc::clone(root_default);
+    for depth in 1..=path.len() {
+        let parent_style = style;
+        parent_id = cache.child(parent_id, &path[depth - 1], || {
+            css.resolve_step(&path[..depth], &parent_style, resolve_ctx, depth == 1)
+        });
+        style = std::rc::Rc::clone(&cache.nodes[parent_id as usize].2);
     }
-    if path.is_empty() {
-        return std::rc::Rc::clone(root_default);
-    }
-    // 親パスの解決結果をキャッシュから引き継ぎ、各要素の照合を 1 回に抑える。
-    let parent = if path.len() == 1 {
-        std::rc::Rc::clone(root_default)
-    } else {
-        resolve_cached(
-            cache,
-            css,
-            resolve_ctx,
-            root_default,
-            &path[..path.len() - 1],
-        )
-    };
-    let st = std::rc::Rc::new(css.resolve_step(path, &parent, resolve_ctx, path.len() == 1));
-    cache.insert(path.to_vec(), std::rc::Rc::clone(&st));
-    st
+    style
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3939,7 +3997,7 @@ fn chapter_segments(
 ) -> Vec<Segment> {
     let mut segments = Vec::new();
     // 計算済みスタイルは Rc で共有し、ヒット時のパス複製と構造体複製を避ける。
-    let mut style_cache: HashMap<Vec<ElemRef>, std::rc::Rc<ComputedStyle>> = HashMap::new();
+    let mut style_cache = StyleCache::new();
     let root_default = std::rc::Rc::new(ComputedStyle {
         font_size: resolve_ctx.root_font_size,
         ..ComputedStyle::default()
@@ -3962,18 +4020,23 @@ fn chapter_segments(
     let mut prev_container_key: Option<String> = None;
     // CSS counters: name -> stack of values (nested scopes).
     let mut counters: HashMap<String, Vec<i64>> = HashMap::new();
-    let mut counter_applied: std::collections::HashSet<Vec<ElemRef>> =
-        std::collections::HashSet::new();
+    // 適用済みの要素（スタイルの木の節の番号）。経路を複写して覚えない。
+    let mut counter_applied: std::collections::HashSet<u32> = std::collections::HashSet::new();
     // Caption deferred for `caption-side: bottom`.
     let mut deferred_caption: Vec<Segment> = Vec::new();
     for block in blocks {
-        let block_style = resolve_cached(
+        // 祖先から要素までの各深さのスタイル（1 回の走査で全部の深さを取る）。
+        let chain = resolve_chain(
             &mut style_cache,
             css,
             resolve_ctx,
             &root_default,
             &block.path,
         );
+        let block_style = match chain.last() {
+            Some((_, st)) => std::rc::Rc::clone(st),
+            None => std::rc::Rc::clone(&root_default),
+        };
         if block_style.display_none
             || (block_style.visibility_hidden && block_style.visibility_collapse)
         {
@@ -3984,17 +4047,13 @@ fn chapter_segments(
         }
         // Counter reset/set/increment on ancestors and the block
         // itself, once per element instance.
-        for depth in 1..=block.path.len() {
-            let path = &block.path[..depth];
-            if !counter_applied.contains(path) {
-                counter_applied.insert(path.to_vec());
-                let st = resolve_cached(&mut style_cache, css, resolve_ctx, &root_default, path);
-                if !st.counter_reset.is_empty()
+        for (id, st) in &chain {
+            if counter_applied.insert(*id)
+                && (!st.counter_reset.is_empty()
                     || !st.counter_set.is_empty()
-                    || !st.counter_increment.is_empty()
-                {
-                    apply_counters(&st, &mut counters);
-                }
+                    || !st.counter_increment.is_empty())
+            {
+                apply_counters(st, &mut counters);
             }
         }
         // A deferred bottom caption flushes when the table ends.
@@ -4102,13 +4161,7 @@ fn chapter_segments(
         let mut block_radius = 0.0f32;
         let mut box_style_rc: Option<std::rc::Rc<ComputedStyle>> = None;
         for depth in 1..=block.path.len() {
-            let st = resolve_cached(
-                &mut style_cache,
-                css,
-                resolve_ctx,
-                &root_default,
-                &block.path[..depth],
-            );
+            let st = std::rc::Rc::clone(&chain[depth - 1].1);
             if st.background_color.is_some() {
                 block_background = st.background_color;
             }
@@ -4176,27 +4229,14 @@ fn chapter_segments(
         let container_tag: Option<Box<ContainerTag>> = {
             let mut found = None;
             for depth in 1..=block.path.len() {
-                let st = resolve_cached(
-                    &mut style_cache,
-                    css,
-                    resolve_ctx,
-                    &root_default,
-                    &block.path[..depth],
-                );
+                let st = std::rc::Rc::clone(&chain[depth - 1].1);
                 if matches!(
                     st.display,
                     Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
                 ) {
                     let key = container_key_for(chapter, &block.path[..depth]);
                     let item = if depth < block.path.len() {
-                        (*resolve_cached(
-                            &mut style_cache,
-                            css,
-                            resolve_ctx,
-                            &root_default,
-                            &block.path[..depth + 1],
-                        ))
-                        .clone()
+                        (*chain[depth].1).clone()
                     } else {
                         (*block_style).clone()
                     };

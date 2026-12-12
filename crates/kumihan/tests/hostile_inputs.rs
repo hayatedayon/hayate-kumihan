@@ -499,3 +499,69 @@ fn paragraph_separators_in_plain_text_formats_do_not_stop_the_layout() {
         assert!(!pages.is_empty(), "{ext}: 0 ページ");
     }
 }
+
+fn nested(open: &str, close: &str, depth: usize) -> String {
+    format!("{}x{}", open.repeat(depth), close.repeat(depth))
+}
+
+/// 入れ子の箱を深く重ねても、章の組版にかかる時間が深さの 2 乗で増えない。
+#[test]
+fn deeply_nested_definition_lists_are_laid_out_in_reasonable_time() {
+    let body = nested("<dl><dt>x</dt><dd>", "</dd></dl>", 300);
+    let epub = single_chapter_epub("t", "", &body);
+    let (book, pages, errors, took) =
+        open_and_layout("nested-dl", "epub", &epub, &small_settings());
+    assert!(book.is_ok());
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(!pages.is_empty());
+    assert!(
+        took < std::time::Duration::from_secs(8),
+        "300 段の dl に {took:?} かかった"
+    );
+    eprintln!("nested dl 300: {took:?}");
+}
+
+#[test]
+fn deeply_nested_details_are_laid_out_in_reasonable_time() {
+    let body = nested("<details><summary>x</summary>", "</details>", 800);
+    let epub = single_chapter_epub("t", "", &body);
+    let (book, pages, errors, took) =
+        open_and_layout("nested-details", "epub", &epub, &small_settings());
+    assert!(book.is_ok());
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(!pages.is_empty());
+    assert!(
+        took < std::time::Duration::from_secs(8),
+        "800 段の details に {took:?} かかった"
+    );
+}
+
+/// 入れ子の深い章でも、ブロックと行内の文脈が写す祖先の経路の要素の数は、
+/// ブロックの数 × 深さにならず、1 章で上限（約 210 万）までに収まる。
+#[test]
+fn ancestor_paths_copied_for_a_deeply_nested_chapter_stay_bounded() {
+    let xhtml = format!(
+        "<html><body>{}</body></html>",
+        nested("<dl><dt>x</dt><dd>", "</dd></dl>", 13_000)
+    );
+    let blocks = hayate_kumihan::parse_chapter(&xhtml, "c.xhtml").blocks;
+    assert!(blocks.len() > 10_000, "{}", blocks.len());
+    let copied: usize = blocks
+        .iter()
+        .map(|b| {
+            b.path.len()
+                + b.inlines
+                    .iter()
+                    .map(|i| match i {
+                        hayate_kumihan::Inline::Text { ctx, .. } => ctx.path.len(),
+                        _ => 0,
+                    })
+                    .sum::<usize>()
+        })
+        .sum();
+    assert!(
+        copied < 2_500_000,
+        "経路の写しが {copied} 要素ある（ブロック {}）",
+        blocks.len()
+    );
+}
