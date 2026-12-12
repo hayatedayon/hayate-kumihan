@@ -471,3 +471,31 @@ fn box_whose_page_break_leaves_an_empty_page_is_laid_out() {
     assert!(errors.is_empty(), "{errors:?}");
     assert!(pages > 0, "0 ページ");
 }
+
+#[test]
+fn paragraph_separators_between_directions_do_not_stop_the_layout() {
+    // U+2029・U+0085 をはさむ、右から左の文字とラテン文字。
+    for body in [
+        "<p>x&#x2029;ا</p>",
+        "<p>ا&#x2029;x</p>",
+        "<p>ا&#x85;x</p>",
+        "<p>x&#x2028;ا&#x85;x&#x2029;ب</p>",
+        "<p>עברית&#x2029;english</p>",
+    ] {
+        let (pages, errors) = laid_out_at("sep", body, 400.0);
+        assert!(errors.is_empty(), "{body}: {errors:?}");
+        assert!(pages > 0, "{body}: 0 ページ");
+    }
+}
+
+#[test]
+fn paragraph_separators_in_plain_text_formats_do_not_stop_the_layout() {
+    let text = "x\u{2029}ا\n\nا\u{85}x\n";
+    for ext in ["md", "txt", "rst", "org", "adoc", "tex"] {
+        let (book, pages, errors, _) =
+            open_and_layout("sep-text", ext, text.as_bytes(), &small_settings());
+        assert!(book.is_ok(), "{ext}: {:?}", book.err());
+        assert!(errors.is_empty(), "{ext}: {errors:?}");
+        assert!(!pages.is_empty(), "{ext}: 0 ページ");
+    }
+}
