@@ -2679,6 +2679,17 @@ fn rst_underline_level(line: &str, min_len: usize) -> Option<usize> {
     })
 }
 
+/// `tex_arg` と同じ読み方で、最後の `}` の位置（`line` の先頭からのバイト数）を
+/// 呼び出し側が先に探しておけるようにした版。引数の中身を借りて返す。
+fn tex_arg_before<'a>(line: &'a str, command: &str, last_close: Option<usize>) -> Option<&'a str> {
+    let rest = line.strip_prefix('\\')?.strip_prefix(command)?;
+    let rest = rest.strip_prefix('*').unwrap_or(rest);
+    let inner = rest.strip_prefix('{')?;
+    let consumed = line.len() - inner.len();
+    let end = last_close?.checked_sub(consumed)?;
+    Some(inner[..end].trim())
+}
+
 fn tex_arg(line: &str, command: &str) -> Option<String> {
     let rest = line.strip_prefix(&format!("\\{command}"))?;
     let rest = rest.strip_prefix('*').unwrap_or(rest);
@@ -2687,18 +2698,48 @@ fn tex_arg(line: &str, command: &str) -> Option<String> {
     Some(inner[..end].trim().to_string())
 }
 
+/// 入れ子の `\textbf{…}` などを読む深さの上限。超えた分は、文字としてそのまま出す。
+const MAX_MARKUP_DEPTH: usize = 16;
+/// 1 回の変換（再帰を含む）で処理する文字の数の上限。入力の長さの 8 倍に 16 Ki を足した量
+/// （最大でも 4 Mi）で、普通の段落が数回の命令を含むときの処理量より十分に大きい。
+const MAX_MARKUP_STEPS: usize = 4 * 1024 * 1024;
+
 /// Inline markup for the lightweight dialects: `**bold**`,
 /// `*italic*` / `/italic/` (Org), ``code``, and TeX
 /// `\textbf{}` / `\emph{}` / `\texttt{}`. Everything else is
 /// escaped; no macro expansion beyond these.
 fn markup_inline(text: &str, kind: MarkupKind) -> String {
+    let steps = text
+        .len()
+        .saturating_mul(8)
+        .saturating_add(1 << 14)
+        .min(MAX_MARKUP_STEPS);
+    markup_inline_bounded(text, kind, 0, &mut steps.clone())
+}
+
+fn markup_inline_bounded(text: &str, kind: MarkupKind, depth: usize, steps: &mut usize) -> String {
+    if depth > MAX_MARKUP_DEPTH {
+        // 深すぎる入れ子は読まずに文字として出す。出す量も、作業量として数える。
+        *steps = steps.saturating_sub(text.len());
+        return escape_html(text);
+    }
     let mut out = String::new();
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let rest: String = chars[i..].iter().collect();
+    // 残りの文字列は、毎回コピーせず、位置（バイト）で持つ。
+    let mut pos = 0usize;
+    // 最後の `}` の位置は、1 回だけ探す（`rest` の `rfind('}')` と同じ位置）。
+    let last_close = text.rfind('}');
+    while pos < text.len() {
+        if *steps == 0 {
+            // 作業量の上限に達したら、残りは文字として出す。
+            out.push_str(&escape_html(&text[pos..]));
+            break;
+        }
+        *steps -= 1;
+        let rest = &text[pos..];
+        let rest_close = last_close.filter(|&l| l >= pos).map(|l| l - pos);
+        let first = rest.chars().next().unwrap_or(' ');
         let mut handled = false;
-        if kind == MarkupKind::Tex && chars[i] == '\\' {
+        if kind == MarkupKind::Tex && first == '\\' {
             for (command, tag) in [
                 ("textbf", "strong"),
                 ("emph", "em"),
@@ -2706,10 +2747,11 @@ fn markup_inline(text: &str, kind: MarkupKind) -> String {
                 ("texttt", "code"),
                 ("underline", "u"),
             ] {
-                if let Some(inner) = tex_arg(&rest, command) {
+                if let Some(inner) = tex_arg_before(rest, command, rest_close) {
                     let consumed = rest.find('}').map(|p| p + 1).unwrap_or(rest.len());
-                    out.push_str(&format!("<{tag}>{}</{tag}>", markup_inline(&inner, kind)));
-                    i += rest[..consumed].chars().count();
+                    let inner = markup_inline_bounded(inner, kind, depth + 1, steps);
+                    out.push_str(&format!("<{tag}>{inner}</{tag}>"));
+                    pos += consumed;
                     handled = true;
                     break;
                 }
@@ -2720,20 +2762,21 @@ fn markup_inline(text: &str, kind: MarkupKind) -> String {
             // Unknown command: drop the command name, keep a
             // braced argument as plain text.
             let name_len = rest[1..]
-                .chars()
+                .bytes()
                 .take_while(|c| c.is_ascii_alphabetic())
                 .count();
             if name_len > 0 {
-                let after: String = rest.chars().skip(1 + name_len).collect();
-                if let Some(inner) = after
-                    .strip_prefix('{')
-                    .and_then(|s| s.rfind('}').map(|end| s[..end].to_string()))
-                {
-                    out.push_str(&markup_inline(&inner, kind));
-                    i += 1 + name_len + inner.chars().count() + 2;
-                } else {
-                    i += 1 + name_len;
+                let after = &rest[1 + name_len..];
+                let inner_end = rest_close.and_then(|l| l.checked_sub(1 + name_len + 1));
+                if let (Some(open), Some(end)) = (after.strip_prefix('{'), inner_end) {
+                    if end <= open.len() && after.starts_with('{') {
+                        let inner = &open[..end];
+                        out.push_str(&markup_inline_bounded(inner, kind, depth + 1, steps));
+                        pos += 1 + name_len + inner.len() + 2;
+                        continue;
+                    }
                 }
+                pos += 1 + name_len;
                 continue;
             }
         }
@@ -2745,7 +2788,7 @@ fn markup_inline(text: &str, kind: MarkupKind) -> String {
                 let inner = &rest[marker.len()..marker.len() + end];
                 if !inner.contains('\n') {
                     out.push_str(&format!("<{tag}>{}</{tag}>", escape_html(inner)));
-                    i += marker.len() + inner.chars().count() + marker.len();
+                    pos += marker.len() + inner.len() + marker.len();
                     handled = true;
                     break;
                 }
@@ -2754,8 +2797,8 @@ fn markup_inline(text: &str, kind: MarkupKind) -> String {
         if handled {
             continue;
         }
-        out.push_str(&escape_html(&chars[i].to_string()));
-        i += 1;
+        out.push_str(&escape_html(&first.to_string()));
+        pos += first.len_utf8();
     }
     out
 }
@@ -3410,6 +3453,134 @@ fn pml_body_html(pml: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    // ---- markup_inline: 深さと作業量の上限を置く前の実装と、普通の入力で同じ出力になること ----
+
+    fn markup_inline_reference(text: &str, kind: MarkupKind) -> String {
+        let mut out = String::new();
+        let chars: Vec<char> = text.chars().collect();
+        let mut i = 0usize;
+        while i < chars.len() {
+            let rest: String = chars[i..].iter().collect();
+            let mut handled = false;
+            if kind == MarkupKind::Tex && chars[i] == '\\' {
+                for (command, tag) in [
+                    ("textbf", "strong"),
+                    ("emph", "em"),
+                    ("textit", "em"),
+                    ("texttt", "code"),
+                    ("underline", "u"),
+                ] {
+                    if let Some(inner) = tex_arg(&rest, command) {
+                        let consumed = rest.find('}').map(|p| p + 1).unwrap_or(rest.len());
+                        out.push_str(&format!(
+                            "<{tag}>{}</{tag}>",
+                            markup_inline_reference(&inner, kind)
+                        ));
+                        i += rest[..consumed].chars().count();
+                        handled = true;
+                        break;
+                    }
+                }
+                if handled {
+                    continue;
+                }
+                // Unknown command: drop the command name, keep a
+                // braced argument as plain text.
+                let name_len = rest[1..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphabetic())
+                    .count();
+                if name_len > 0 {
+                    let after: String = rest.chars().skip(1 + name_len).collect();
+                    if let Some(inner) = after
+                        .strip_prefix('{')
+                        .and_then(|s| s.rfind('}').map(|end| s[..end].to_string()))
+                    {
+                        out.push_str(&markup_inline_reference(&inner, kind));
+                        i += 1 + name_len + inner.chars().count() + 2;
+                    } else {
+                        i += 1 + name_len;
+                    }
+                    continue;
+                }
+            }
+            for (marker, tag) in [("**", "strong"), ("``", "code"), ("*", "em")] {
+                let found = rest
+                    .strip_prefix(marker)
+                    .and_then(|tail| tail.find(marker).filter(|end| *end > 0));
+                if let Some(end) = found {
+                    let inner = &rest[marker.len()..marker.len() + end];
+                    if !inner.contains('\n') {
+                        out.push_str(&format!("<{tag}>{}</{tag}>", escape_html(inner)));
+                        i += marker.len() + inner.chars().count() + marker.len();
+                        handled = true;
+                        break;
+                    }
+                }
+            }
+            if handled {
+                continue;
+            }
+            out.push_str(&escape_html(&chars[i].to_string()));
+            i += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn markup_inline_matches_the_reference_on_small_inputs() {
+        // 記号の組み合わせを総当たりする（長さ 8 まで、約 8 万通り）。
+        let alphabet = ['\\', '{', '}', '*', 'a', ' ', 'é', '`'];
+        let mut count = 0usize;
+        let mut buf = Vec::new();
+        fn go(buf: &mut Vec<usize>, alphabet: &[char], left: usize, count: &mut usize) {
+            let text: String = buf.iter().map(|&i| alphabet[i]).collect();
+            for kind in [MarkupKind::Tex, MarkupKind::Org] {
+                assert_eq!(
+                    markup_inline(&text, kind),
+                    markup_inline_reference(&text, kind),
+                    "{text:?} {kind:?}"
+                );
+            }
+            *count += 1;
+            if left == 0 {
+                return;
+            }
+            for i in 0..alphabet.len() {
+                buf.push(i);
+                go(buf, alphabet, left - 1, count);
+                buf.pop();
+            }
+        }
+        go(&mut buf, &alphabet, 6, &mut count);
+        assert!(count > 100_000);
+        for text in [
+            r"\textbf{太字} と \emph{強調} と \texttt{code} です。",
+            r"\section{見出し} \unknown{引数} \unknown 本文 *em* **strong** ``code``",
+            r"\textbf{a \textit{b} c} d",
+            "日本語の *強調* と **太字** と ``等幅`` の段落。",
+        ] {
+            for kind in [MarkupKind::Tex, MarkupKind::Org] {
+                assert_eq!(
+                    markup_inline(text, kind),
+                    markup_inline_reference(text, kind)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nested_tex_commands_stay_linear() {
+        let text = format!("{}x{}", "\\textbf{".repeat(20_000), "}".repeat(20_000));
+        let start = std::time::Instant::now();
+        let out = markup_inline(&text, MarkupKind::Tex);
+        assert!(out.len() < text.len() * 8, "{} バイト", out.len());
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+        let begins = "\\begin{".repeat(60_000);
+        let out = markup_inline(&begins, MarkupKind::Tex);
+        assert!(out.len() < begins.len() * 8, "{} バイト", out.len());
+    }
+
     #[test]
     fn pml_meta_value_cut_inside_a_multibyte_char_does_not_panic() {
         // 8192 バイトの上限が 3 バイト文字の途中に当たる。

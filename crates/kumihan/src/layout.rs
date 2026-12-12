@@ -4272,9 +4272,12 @@ fn chapter_segments(
         }
         // 空白の処理を、同じブロックの前の本文から引き継ぐ（行の初めは空白を消す）。
         let mut ws_carry = whitespace::Carry::LINE_START;
+        // 1 つのブロックが作る項目の数にも、表示項目の上限と同じ値を置く（組版の呼び出し全体の
+        // 上限は、ブロックの間でしか調べないので、1 つの段落の中では効かない）。
+        let block_item_limit = max_display_items();
         for (inline_index, inline) in block.inlines.iter().enumerate() {
             ws_carry_update(&mut ws_carry, inline);
-            if content_replacement.is_some() {
+            if content_replacement.is_some() || items.len() >= block_item_limit {
                 break;
             }
             match inline {
@@ -4283,6 +4286,9 @@ fn chapter_segments(
                     ctx,
                     char_offset,
                 } => {
+                    // 項目は 1 文字に 1 つ以上できるので、残りの項目の数より長い本文は、
+                    // その長さ（バイト）で切る。
+                    let text = &text[..text.floor_char_boundary(block_item_limit - items.len())];
                     let style = resolve_cached(
                         &mut style_cache,
                         css,

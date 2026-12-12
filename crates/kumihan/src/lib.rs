@@ -3552,6 +3552,16 @@ mod fuzz_tests {
                 include_bytes!("../tests/fixtures/dict-bomb.cb7").to_vec(),
             ),
             (
+                // TeX の入れ子の命令（深さと作業量の上限）。
+                "tex",
+                format!(
+                    "\\section{{x}}\n\n{}x{}\n\n\\textbf{{a}} \\emph{{b}} \\foo{{c}} *d* **e**\n",
+                    "\\textbf{{".repeat(40),
+                    "}}".repeat(40)
+                )
+                .into_bytes(),
+            ),
+            (
                 "html",
                 b"<html><head><title>t</title><style>p{color:red}</style></head><body><h1>x</h1><p>body</p></body></html>".to_vec(),
             ),
@@ -4197,6 +4207,28 @@ mod coverage_tests {
             cut_items < 500 + 1500,
             "stops near the ceiling: {cut_items}"
         );
+    }
+
+    /// 1 つの段落の中でも、表示項目の上限が効く（上限は、以前はブロックの間でしか調べなかった）。
+    #[test]
+    fn display_item_ceiling_applies_inside_one_paragraph() {
+        let spans: String = (0..3000).map(|i| format!("<span>語{i}</span>")).collect();
+        let long_text = "あ".repeat(20_000);
+        for body in [format!("<p>{spans}</p>"), format!("<p>{long_text}</p>")] {
+            let book = book_with(&body, "");
+            let mut engine = Engine::new();
+            let full = engine.layout(&book, &LayoutSettings::default());
+            let full_items: usize = full.iter().map(|p| p.items.len()).sum();
+            assert!(full_items > 10_000, "{full_items}");
+
+            layout::TEST_ITEM_CEILING.with(|c| c.set(Some(1000)));
+            let mut engine = Engine::new();
+            let cut = engine.layout(&book, &LayoutSettings::default());
+            layout::TEST_ITEM_CEILING.with(|c| c.set(None));
+            let cut_items: usize = cut.iter().map(|p| p.items.len()).sum();
+            assert!(!cut.is_empty());
+            assert!(cut_items < 3000, "{cut_items} vs {full_items}");
+        }
     }
 
     /// A panic inside an open or layout entry point becomes an error
