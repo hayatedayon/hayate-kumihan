@@ -145,7 +145,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut renderer = Renderer::new();
-    let pixmap = renderer.render(engine.font_system_mut(), page_data);
+    let pixmap = renderer.render(engine.fonts_mut(), page_data);
     pixmap.save_png(&out_path)?;
     println!("wrote {}", out_path.display());
     Ok(())

@@ -50,7 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let pages = engine.layout(&book, &LayoutSettings::default());
     let mut renderer = Renderer::new();
-    let pixmap = renderer.render(engine.font_system_mut(), &pages[0]);
+    let pixmap = renderer.render(engine.fonts_mut(), &pages[0]);
     pixmap.save_png("page.png")?;
     Ok(())
 }

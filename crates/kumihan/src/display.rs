@@ -2,10 +2,12 @@
 //!
 //! Coordinates are in page space, origin at the top-left, unit is the
 //! same abstract pixel used by [`crate::LayoutSettings`]. A renderer
-//! (tiny-skia, Slint, wgpu, ...) consumes a [`Page`] plus the font
-//! system owned by [`crate::Engine`] and rasterises glyph masks.
+//! (tiny-skia, Slint, wgpu, ...) consumes a [`Page`] plus the
+//! fonts ([`crate::Fonts`]) owned by [`crate::Engine`] and rasterises glyphs.
 
 use std::sync::Arc;
+
+use crate::fonts::{FontId, FontWeight, GlyphFlags};
 
 /// One laid-out page.
 #[derive(Debug, Clone)]
@@ -278,7 +280,8 @@ pub enum DisplayItem {
 /// is the dominant allocation of a laid-out book.
 #[derive(Debug, Clone)]
 pub struct GlyphPlacement {
-    pub font_id: cosmic_text::fontdb::ID,
+    /// 字形を持つ字体。描画では [`crate::Fonts::glyph_image`] に、この字形ごと渡す。
+    pub font_id: FontId,
     /// Shared decorations; `None` for undecorated glyphs (the
     /// overwhelmingly common case). Glyphs shaped from one run
     /// share a single allocation.
@@ -298,9 +301,11 @@ pub struct GlyphPlacement {
     pub color: [u8; 4],
     /// Source character, kept for debugging / text extraction.
     pub ch: char,
-    pub flags: cosmic_text::CacheKeyFlags,
+    /// 描画を変える旗（斜体の合成・ヒンティングなど）。
+    pub flags: GlyphFlags,
     pub glyph_id: u16,
-    pub weight: cosmic_text::fontdb::Weight,
+    /// 描くときの字体の太さ（可変フォントの `wght` に使う）。
+    pub weight: FontWeight,
     /// Chars covered by this glyph (ligatures cover several),
     /// saturating at `u16::MAX`.
     pub char_len: u16,

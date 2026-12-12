@@ -12,5 +12,4 @@ avif = ["hayate-kumihan/avif"]
 
 [dependencies]
 hayate-kumihan = { path = "../kumihan", version = "0.1.0", default-features = false }
-cosmic-text.workspace = true
 tiny-skia.workspace = true

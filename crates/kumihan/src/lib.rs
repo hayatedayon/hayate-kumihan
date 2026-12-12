@@ -29,6 +29,7 @@ pub mod djvu;
 pub mod documents;
 pub mod epub;
 pub mod export;
+pub mod fonts;
 pub mod formats;
 pub mod kfx;
 mod layout;
@@ -126,10 +127,8 @@ pub use reading::{
     MORE_READABLE_CONTRAST, PACE_PAGES_TO_LEARN,
 };
 
-pub use cosmic_text;
+pub use fonts::{FontId, FontWeight, Fonts, GlyphFlags, GlyphImage, GlyphImageKind};
 pub use search::{search_book, search_book_each, SearchError, SearchHit, SearchOptions};
-/// Re-exported so renderers can rasterise glyphs from the display list
-/// without pinning their own cosmic-text version.
 pub use shared::{
     shared_aozora_identifier, shared_book_fingerprint, shared_fingerprint_is_valid,
     shared_fingerprint_length, shared_fingerprint_of_file, shared_fingerprint_of_reader,
@@ -280,9 +279,9 @@ impl Default for LayoutSettings {
     }
 }
 
-/// The typesetting engine. Owns the font system, so glyph placements in
+/// The typesetting engine. Owns the fonts ([`Fonts`]), so glyph placements in
 /// the display list stay valid as long as the engine lives; renderers
-/// borrow [`Engine::font_system_mut`] to rasterise masks.
+/// borrow [`Engine::fonts_mut`] to rasterise glyphs.
 /// One loaded `@font-face` face: the CSS family it answers to, the
 /// weight/style its descriptors declare, and the family name the
 /// font file itself reports. Several faces may share one CSS
@@ -316,7 +315,7 @@ fn cached_image_bytes_of(pages: &[Page]) -> usize {
 }
 
 pub struct Engine {
-    font_system: cosmic_text::FontSystem,
+    fonts: Fonts,
     /// `@font-face` faces loaded from books opened so far.
     font_aliases: Vec<FontAlias>,
     /// Embedded font payload hash -> (actual family, weight,
@@ -373,7 +372,7 @@ impl Engine {
         // `mut` is only needed by the test-font registration below.
         #[cfg_attr(not(test), allow(unused_mut))]
         let mut engine = Self {
-            font_system: cosmic_text::FontSystem::new(),
+            fonts: Fonts::new(),
             font_aliases: Vec::new(),
             loaded_fonts: std::collections::HashMap::new(),
             chapter_cache: std::collections::HashMap::new(),
@@ -390,7 +389,8 @@ impl Engine {
         #[cfg(test)]
         {
             engine
-                .font_system
+                .fonts
+                .system
                 .db_mut()
                 .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
             if let Some(path) = std::env::var_os("HAYATE_TEST_FONT") {
@@ -402,7 +402,7 @@ impl Engine {
 
     /// True when the font database holds at least one face.
     fn has_fonts(&self) -> bool {
-        self.font_system.db().faces().next().is_some()
+        self.fonts.system.db().faces().next().is_some()
     }
 
     /// Run a layout entry point and turn a panic inside it into
@@ -501,14 +501,15 @@ impl Engine {
                 bytes.to_vec()
             };
             let ids =
-                self.font_system
+                self.fonts
+                    .system
                     .db_mut()
                     .load_font_source(cosmic_text::fontdb::Source::Binary(std::sync::Arc::new(
                         sfnt,
                     )));
             let mut families: Vec<String> = Vec::new();
             for id in &ids {
-                if let Some(face) = self.font_system.db().face(*id) {
+                if let Some(face) = self.fonts.system.db().face(*id) {
                     for (family, _) in &face.families {
                         if !families.contains(family) {
                             families.push(family.clone());
@@ -522,7 +523,7 @@ impl Engine {
             // A new face can change fallback shaping under the
             // same settings; cached pages may be stale.
             self.clear_layout_cache();
-            if let Some(first) = ids.first().and_then(|id| self.font_system.db().face(*id)) {
+            if let Some(first) = ids.first().and_then(|id| self.fonts.system.db().face(*id)) {
                 self.loaded_fonts.insert(
                     hash,
                     (
@@ -549,7 +550,7 @@ impl Engine {
     /// Hosts use this for a font picker.
     pub fn available_font_families(&self) -> Vec<String> {
         let mut families: Vec<String> = Vec::new();
-        for face in self.font_system.db().faces() {
+        for face in self.fonts.system.db().faces() {
             for (family, _) in &face.families {
                 if !families.contains(family) {
                     families.push(family.clone());
@@ -596,11 +597,11 @@ impl Engine {
                         } else {
                             bytes.clone()
                         };
-                        let ids = self.font_system.db_mut().load_font_source(
+                        let ids = self.fonts.system.db_mut().load_font_source(
                             cosmic_text::fontdb::Source::Binary(std::sync::Arc::new(sfnt)),
                         );
                         let info = ids.first().and_then(|id| {
-                            self.font_system.db().face(*id).and_then(|face| {
+                            self.fonts.system.db().face(*id).and_then(|face| {
                                 face.families.first().map(|(actual, _)| {
                                     (
                                         actual.clone(),
@@ -704,7 +705,7 @@ impl Engine {
         let pool_warm = !self.layout_workers.is_empty()
             && self.layout_workers_signature
                 == (
-                    self.font_system.db().faces().count(),
+                    self.fonts.system.db().faces().count(),
                     self.loaded_fonts.len(),
                 );
         let worth_parallel =
@@ -741,14 +742,14 @@ impl Engine {
         // Reuse pooled workers while the font database is
         // unchanged; rebuild when it grows.
         let signature = (
-            self.font_system.db().faces().count(),
+            self.fonts.system.db().faces().count(),
             self.loaded_fonts.len(),
         );
         if signature != self.layout_workers_signature {
             self.layout_workers.clear();
             self.layout_workers_signature = signature;
         }
-        let locale = self.font_system.locale().to_string();
+        let locale = self.fonts.system.locale().to_string();
         let mut workers = std::mem::take(&mut self.layout_workers);
         while workers.len() < threads {
             // Clone the database per worker: slotmap keys
@@ -758,7 +759,7 @@ impl Engine {
             // rescanning system fonts.
             workers.push(cosmic_text::FontSystem::new_with_locale_and_db(
                 locale.clone(),
-                self.font_system.db().clone(),
+                self.fonts.system.db().clone(),
             ));
         }
         workers.truncate(threads);
@@ -940,7 +941,7 @@ impl Engine {
         // 「表示できません」の代わりの表示にして、残りの章は組む。
         let laid_out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             layout::layout_chapter(
-                &mut self.font_system,
+                &mut self.fonts.system,
                 book,
                 chapter_index,
                 settings,
@@ -982,7 +983,7 @@ impl Engine {
         };
         let laid_out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             layout::layout_chapter(
-                &mut self.font_system,
+                &mut self.fonts.system,
                 &notice,
                 0,
                 settings,
@@ -1244,8 +1245,9 @@ impl Engine {
         (pages, page)
     }
 
-    pub fn font_system_mut(&mut self) -> &mut cosmic_text::FontSystem {
-        &mut self.font_system
+    /// 描画器へ渡す字体の入れ物を借りる（`Renderer::render` の引数）。
+    pub fn fonts_mut(&mut self) -> &mut Fonts {
+        &mut self.fonts
     }
 
     /// Search the whole book's plain text. Whitespace in the query
@@ -5191,9 +5193,9 @@ mod coverage_tests {
     fn no_fonts_is_an_error_not_a_panic() {
         let book = book_with("<p>本文</p>", "");
         let mut engine = Engine::new();
-        let ids: Vec<_> = engine.font_system.db().faces().map(|f| f.id).collect();
+        let ids: Vec<_> = engine.fonts.system.db().faces().map(|f| f.id).collect();
         for id in ids {
-            engine.font_system.db_mut().remove_face(id);
+            engine.fonts.system.db_mut().remove_face(id);
         }
         assert!(!engine.has_fonts());
         assert!(engine.layout(&book, &LayoutSettings::default()).is_empty());

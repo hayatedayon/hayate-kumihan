@@ -4,8 +4,7 @@
 //! [`tiny_skia::Pixmap`]. Other backends (Slint, wgpu, ...) can consume
 //! the same display list instead.
 
-use hayate_kumihan::cosmic_text::{CacheKey, FontSystem, SwashCache, SwashContent};
-use hayate_kumihan::{DisplayItem, GlyphPlacement, Page};
+use hayate_kumihan::{DisplayItem, Fonts, GlyphImageKind, GlyphPlacement, Page};
 
 /// Largest page pixmap `render` allocates, in pixels (256 MiB RGBA).
 const MAX_PAGE_PIXELS: u64 = 64 * 1024 * 1024;
@@ -16,8 +15,8 @@ const MAX_LAYER_PIXELS: u64 = 16 * 1024 * 1024;
 
 /// Run a drawing closure, returning a 1x1 white pixmap if it panics.
 ///
-/// `AssertUnwindSafe` is sound here: the closure borrows the glyph
-/// cache and font system, which are caches, and the half-drawn
+/// `AssertUnwindSafe` is sound here: the closure borrows the fonts
+/// (whose glyph cache is only a cache), and the half-drawn
 /// pixmap is dropped with the unwind, so nothing inconsistent is
 /// returned.
 fn catch_render(f: impl FnOnce() -> tiny_skia::Pixmap) -> tiny_skia::Pixmap {
@@ -29,7 +28,7 @@ fn catch_render(f: impl FnOnce() -> tiny_skia::Pixmap) -> tiny_skia::Pixmap {
 }
 
 pub struct Renderer {
-    cache: SwashCache,
+    _reserved: (),
 }
 
 impl Default for Renderer {
@@ -40,9 +39,7 @@ impl Default for Renderer {
 
 impl Renderer {
     pub fn new() -> Self {
-        Self {
-            cache: SwashCache::new(),
-        }
+        Self { _reserved: () }
     }
 
     /// Render one page onto its background colour (white when unset).
@@ -50,11 +47,11 @@ impl Renderer {
     /// A panic while drawing (a glyph rasteriser or tiny-skia bug on
     /// odd input) is caught and a 1x1 white pixmap is returned, the
     /// same fallback as for an oversized page.
-    pub fn render(&mut self, fs: &mut FontSystem, page: &Page) -> tiny_skia::Pixmap {
-        catch_render(|| self.render_unguarded(fs, page))
+    pub fn render(&mut self, fonts: &mut Fonts, page: &Page) -> tiny_skia::Pixmap {
+        catch_render(|| self.render_unguarded(fonts, page))
     }
 
-    fn render_unguarded(&mut self, fs: &mut FontSystem, page: &Page) -> tiny_skia::Pixmap {
+    fn render_unguarded(&mut self, fonts: &mut Fonts, page: &Page) -> tiny_skia::Pixmap {
         let w = (page.width as u32).clamp(1, 16384);
         let h = (page.height as u32).clamp(1, 16384);
         // A page can be at most 64 Mpx (256 MiB of RGBA). Larger
@@ -79,35 +76,23 @@ impl Renderer {
         let mut order: Vec<usize> = (0..page.items.len()).collect();
         order.sort_by_key(|&i| page.items[i].z_index());
         for i in order {
-            self.draw_item(fs, &mut pixmap, &page.items[i]);
+            self.draw_item(fonts, &mut pixmap, &page.items[i]);
         }
         pixmap
     }
 
     fn draw_glyph(
         &mut self,
-        fs: &mut FontSystem,
+        fonts: &mut Fonts,
         pixmap: &mut tiny_skia::Pixmap,
         g: &GlyphPlacement,
     ) {
-        let (cache_key, _, _) = CacheKey::new(
-            g.font_id,
-            g.glyph_id,
-            g.font_size,
-            (0.0, 0.0),
-            g.weight,
-            g.flags,
-        );
-        let Some(image) = self.cache.get_image(fs, cache_key).clone() else {
+        let Some(image) = fonts.glyph_image(g) else {
             return;
         };
         // Colour glyphs (CBDT/COLR emoji) arrive as RGBA images;
         // monochrome glyphs as alpha masks.
-        let is_color = image.content == SwashContent::Color;
-        if !is_color && image.content != SwashContent::Mask {
-            return;
-        }
-        let placement = image.placement;
+        let is_color = image.kind == GlyphImageKind::Color;
         let (ox, oy) = if g.rotate_cw {
             // 横に倒した字は、em の箱（一辺が font_size）を枠の幅の中央に置き、
             // その中の基線（箱の上端から 0.88em）に字の基線をそろえる。
@@ -115,19 +100,19 @@ impl Renderer {
             // 字の画像の大きさで中央に置くと、大文字は基線より下に、小文字は上に浮く。
             let baseline_x = g.x + (g.cell_w + g.font_size) / 2.0 - g.font_size * BASELINE_RATIO;
             (
-                baseline_x + placement.top as f32 - placement.height as f32,
-                g.y + (g.cell_h - placement.width as f32) / 2.0,
+                baseline_x + image.top as f32 - image.height as f32,
+                g.y + (g.cell_h - image.width as f32) / 2.0,
             )
         } else {
             let baseline = g.y + g.font_size * BASELINE_RATIO;
-            (g.x + placement.left as f32, baseline - placement.top as f32)
+            (g.x + image.left as f32, baseline - image.top as f32)
         };
         if is_color {
             blit_color(
                 pixmap,
                 &image.data,
-                placement.width,
-                placement.height,
+                image.width,
+                image.height,
                 ox.round() as i32,
                 oy.round() as i32,
                 g.rotate_cw,
@@ -136,8 +121,8 @@ impl Renderer {
             blit_mask(
                 pixmap,
                 &image.data,
-                placement.width,
-                placement.height,
+                image.width,
+                image.height,
                 ox.round() as i32,
                 oy.round() as i32,
                 g.rotate_cw,
@@ -494,12 +479,7 @@ fn blend_channel(mode: &str, dst: f32, src: f32) -> f32 {
 }
 
 impl Renderer {
-    fn draw_item(
-        &mut self,
-        fs: &mut FontSystem,
-        pixmap: &mut tiny_skia::Pixmap,
-        item: &DisplayItem,
-    ) {
+    fn draw_item(&mut self, fonts: &mut Fonts, pixmap: &mut tiny_skia::Pixmap, item: &DisplayItem) {
         let (shadows, transform, clip, filters, blend, mask_gradient, mask_image) =
             item_effects(item);
         let has_effects = !shadows.is_empty()
@@ -516,7 +496,7 @@ impl Renderer {
             }
         }
         if !has_effects {
-            self.draw_item_base(fs, pixmap, item);
+            self.draw_item_base(fonts, pixmap, item);
             return;
         }
         let (bx, by, bw, bh) = item_box(item);
@@ -550,11 +530,11 @@ impl Renderer {
             tiny_skia::Pixmap::new(lw, lh)
         };
         let Some(mut layer) = layer else {
-            self.draw_item_base(fs, pixmap, item);
+            self.draw_item_base(fonts, pixmap, item);
             return;
         };
         let shifted = shift_item(item, -ox, -oy);
-        self.draw_item_base(fs, &mut layer, &shifted);
+        self.draw_item_base(fonts, &mut layer, &shifted);
         let (lw_us, lh_us) = (lw as usize, lh as usize);
         let mut pixels = layer_pixels(&layer);
         // Image border-radius clip.
@@ -843,12 +823,12 @@ impl Renderer {
 
     fn draw_item_base(
         &mut self,
-        fs: &mut FontSystem,
+        fonts: &mut Fonts,
         pixmap: &mut tiny_skia::Pixmap,
         item: &DisplayItem,
     ) {
         match item {
-            DisplayItem::Glyph(g) => self.draw_glyph(fs, pixmap, g),
+            DisplayItem::Glyph(g) => self.draw_glyph(fonts, pixmap, g),
             DisplayItem::Rect(r) => draw_rect(pixmap, r),
             DisplayItem::Image(img) => draw_image(pixmap, img),
         }
@@ -1072,7 +1052,7 @@ mod tests {
     ) -> Option<(u32, u32)> {
         let mut alone = page.clone();
         alone.items = vec![item.clone()];
-        let pixmap = Renderer::new().render(engine.font_system_mut(), &alone);
+        let pixmap = Renderer::new().render(engine.fonts_mut(), &alone);
         let width = pixmap.width();
         let mut range: Option<(u32, u32)> = None;
         for (i, p) in pixmap.pixels().iter().enumerate() {

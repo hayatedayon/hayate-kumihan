@@ -54,7 +54,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if i == 0 {
             let mut renderer = Renderer::new();
             let t = Instant::now();
-            let pixmap = renderer.render(engine.font_system_mut(), &pages[0]);
+            let pixmap = renderer.render(engine.fonts_mut(), &pages[0]);
             println!(
                 "render_page0={:.3}s {}x{} rss={:.1}MiB",
                 t.elapsed().as_secs_f64(),

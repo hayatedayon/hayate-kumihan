@@ -705,7 +705,6 @@ dependencies = [
 name = "hayate-kumihan-render-tiny-skia"
 version = "0.1.0"
 dependencies = [
- "cosmic-text",
  "hayate-kumihan",
  "tiny-skia",
 ]

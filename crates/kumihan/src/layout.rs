@@ -22,6 +22,7 @@ use crate::display::{
     ImageMeta, ImagePlacement, LinkRect, Page, RectPlacement, Shadow, Transform,
 };
 use crate::epub::{Block, Book, ElemRef, Inline};
+use crate::fonts::{FontId, FontWeight, GlyphFlags};
 use crate::whitespace;
 use crate::{FontAlias, LayoutSettings, PageSide, WritingMode};
 use cosmic_text::{
@@ -5488,7 +5489,7 @@ impl<'a> LineBreaker<'a> {
 
 fn placement(g: &Glyph, x: f32, y: f32, cell_w: f32, cell_h: f32, rotate: bool) -> DisplayItem {
     DisplayItem::Glyph(GlyphPlacement {
-        font_id: g.font_id,
+        font_id: FontId(g.font_id),
         effects: g.effects.clone(),
         x,
         y,
@@ -5499,9 +5500,9 @@ fn placement(g: &Glyph, x: f32, y: f32, cell_w: f32, cell_h: f32, rotate: bool) 
         z_index: g.z_index,
         color: g.color,
         ch: g.ch,
-        flags: g.flags,
+        flags: GlyphFlags::from_cache_key_flags(g.flags),
         glyph_id: g.glyph_id,
-        weight: g.weight,
+        weight: FontWeight(g.weight.0),
         char_len: g.char_len,
         rotate_cw: rotate,
         annotation: g.annotation,
@@ -9266,7 +9267,7 @@ fn layout_chapters_inner(
                                             g.color = fl.color;
                                         }
                                         if fl.font_weight > 400 {
-                                            g.weight = Weight(fl.font_weight);
+                                            g.weight = FontWeight(fl.font_weight);
                                         }
                                         if fl.underline {
                                             // Decoration rects are
