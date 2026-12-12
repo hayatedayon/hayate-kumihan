@@ -2179,6 +2179,60 @@ fn hyphen_points(word: &[char]) -> Vec<usize> {
 /// ceiling are far above any page illustration.
 const MAX_IMAGE_DIMENSION: u32 = 8192;
 const MAX_IMAGE_ALLOC: u64 = 128 * 1024 * 1024;
+/// 1 回の組版（1 章分）で復号する画像の画素データ（RGBA）の合計の上限。
+/// 1 枚ごとの上限（128 MiB）だけでは、小さい PNG を多数並べた章で合計が数 GB になる。
+/// 超える画像は、復号せずに捨てる（その画像だけが出ず、章と本は組める）。
+/// 手元の見本 12 冊で、本全体の復号後の合計は最大 439 MiB（164 枚の挿絵を持つ本）だった。
+pub(crate) const MAX_DECODED_IMAGE_BYTES: usize = 512 * 1024 * 1024;
+
+thread_local! {
+    /// 今のスレッドで復号できる残りのバイト数。`None` は上限なし（1 枚ごとの上限だけ）。
+    static DECODE_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// 復号した画像の合計を数える間、スレッドごとの残りを持つ。入れ子で使うと、
+/// 内側は外側の残りをそのまま使う。
+pub(crate) struct DecodeBudgetGuard(bool);
+
+impl DecodeBudgetGuard {
+    pub(crate) fn new(limit: usize) -> Self {
+        let installed = DECODE_BUDGET.with(|b| {
+            if b.get().is_none() {
+                b.set(Some(limit));
+                true
+            } else {
+                false
+            }
+        });
+        DecodeBudgetGuard(installed)
+    }
+}
+
+impl Drop for DecodeBudgetGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            DECODE_BUDGET.with(|b| b.set(None));
+        }
+    }
+}
+
+/// `bytes` の画素データを持てるか（数えない）。
+fn decoded_bytes_fit(bytes: usize) -> bool {
+    DECODE_BUDGET.with(|b| b.get().is_none_or(|remaining| bytes <= remaining))
+}
+
+/// 復号した画像の `bytes` を残りから引く。足りなければ引かずに `false`。
+fn charge_decoded_bytes(bytes: usize) -> bool {
+    DECODE_BUDGET.with(|b| match b.get() {
+        None => true,
+        Some(remaining) if bytes <= remaining => {
+            b.set(Some(remaining - bytes));
+            true
+        }
+        Some(_) => false,
+    })
+}
+
 /// SVG documents above this size, or with more elements than
 /// this, are not rendered (parser CPU/memory guard).
 const MAX_SVG_BYTES: usize = 8 * 1024 * 1024;
@@ -2202,11 +2256,30 @@ pub(crate) fn decode_image(
     bytes: &[u8],
     svg_fonts: Option<&Arc<resvg::usvg::fontdb::Database>>,
 ) -> Option<Arc<DecodedImage>> {
+    let decoded = decode_image_unmetered(bytes, svg_fonts)?;
+    // 復号した合計の上限（`DecodeBudgetGuard` の間だけ効く）。
+    charge_decoded_bytes(decoded.rgba.len()).then_some(decoded)
+}
+
+fn decode_image_unmetered(
+    bytes: &[u8],
+    svg_fonts: Option<&Arc<resvg::usvg::fontdb::Database>>,
+) -> Option<Arc<DecodedImage>> {
     if let Some(svg) = decode_svg(bytes, svg_fonts) {
         return Some(svg);
     }
     if let Some(avif) = decode_avif(bytes) {
         return Some(avif);
+    }
+    // 残りに収まらない大きさの画像は、画素を作る前に（寸法だけ読んで）断る。
+    if let Ok((w, h)) = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+    {
+        if !decoded_bytes_fit((w as usize).saturating_mul(h as usize).saturating_mul(4)) {
+            return None;
+        }
     }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
@@ -7289,6 +7362,7 @@ fn layout_chapters(
     font_aliases: &[FontAlias],
     range: &[usize],
 ) -> Vec<Page> {
+    let _budget = DecodeBudgetGuard::new(MAX_DECODED_IMAGE_BYTES);
     layout_chapters_inner(fs, book, settings, font_aliases, range, true, None)
 }
 

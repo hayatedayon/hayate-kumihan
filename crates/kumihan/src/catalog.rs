@@ -883,6 +883,8 @@ pub fn fixed_layout_spread_pages(
     viewport_height: f32,
     cover_alone: bool,
 ) -> Vec<Page> {
+    // 全ページの画像を先に復号するので、復号した合計に上限を置く（超えたページは空になる）。
+    let _budget = crate::layout::DecodeBudgetGuard::new(crate::layout::MAX_DECODED_IMAGE_BYTES);
     fixed_layout_spreads(book, viewport_width, viewport_height, cover_alone)
         .iter()
         .map(|spread| fixed_layout_spread_page(book, spread, viewport_width, viewport_height))

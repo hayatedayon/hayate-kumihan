@@ -255,3 +255,83 @@ fn ordinary_shared_stylesheet_is_kept_for_every_chapter() {
         .iter()
         .all(|c| c.as_deref().is_some_and(|c| c.contains("color: red"))));
 }
+
+#[test]
+fn decoded_images_in_one_chapter_are_capped_in_total() {
+    // 8000×4000 の 1 ビット PNG は、ファイルが小さいのに、復号すると 128 MB になる。
+    // 1 枚ごとの上限（128 MiB）には収まるので、20 枚並べると合計は 2.5 GB を超える。
+    let png = png_gray1(8000, 4000);
+    let count = 20;
+    let names: Vec<String> = (0..count).map(|i| format!("i{i}.png")).collect();
+    let body: String = names
+        .iter()
+        .map(|n| format!(r#"<p><img src="{n}" alt="図"/></p>"#))
+        .collect();
+    let mut items = vec![EpubItem {
+        id: "c1",
+        href: "c1.xhtml",
+        media: "application/xhtml+xml",
+    }];
+    let ids: Vec<String> = (0..count).map(|i| format!("i{i}")).collect();
+    for (id, n) in ids.iter().zip(&names) {
+        items.push(EpubItem {
+            id,
+            href: n,
+            media: "image/png",
+        });
+    }
+    let mut files: Vec<(&str, Vec<u8>)> = vec![("c1.xhtml", xhtml("", &body).into_bytes())];
+    for n in &names {
+        files.push((n, png.clone()));
+    }
+    let epub = epub_bytes("t", &items, &["c1"], &files);
+    let (book, pages, errors, _) =
+        open_and_layout("decoded-images", "epub", &epub, &small_settings());
+    assert!(book.is_ok(), "{:?}", book.err());
+    assert!(errors.is_empty(), "{errors:?}");
+    let drawn = pages
+        .iter()
+        .flat_map(|p| &p.items)
+        .filter(|i| matches!(i, hayate_kumihan::DisplayItem::Image(_)))
+        .count();
+    assert!(
+        (1..count).contains(&drawn),
+        "合計の上限で一部だけが描かれるはず: {drawn} / {count}"
+    );
+}
+
+#[test]
+fn ordinary_images_are_all_drawn() {
+    let png = png_gray1(300, 200);
+    let names: Vec<String> = (0..12).map(|i| format!("i{i}.png")).collect();
+    let body: String = names
+        .iter()
+        .map(|n| format!(r#"<p><img src="{n}" alt="図"/></p>"#))
+        .collect();
+    let mut items = vec![EpubItem {
+        id: "c1",
+        href: "c1.xhtml",
+        media: "application/xhtml+xml",
+    }];
+    let ids: Vec<String> = (0..12).map(|i| format!("i{i}")).collect();
+    for (id, n) in ids.iter().zip(&names) {
+        items.push(EpubItem {
+            id,
+            href: n,
+            media: "image/png",
+        });
+    }
+    let mut files: Vec<(&str, Vec<u8>)> = vec![("c1.xhtml", xhtml("", &body).into_bytes())];
+    for n in &names {
+        files.push((n, png.clone()));
+    }
+    let epub = epub_bytes("t", &items, &["c1"], &files);
+    let (book, pages, _, _) = open_and_layout("ordinary-images", "epub", &epub, &small_settings());
+    assert!(book.is_ok());
+    let drawn = pages
+        .iter()
+        .flat_map(|p| &p.items)
+        .filter(|i| matches!(i, hayate_kumihan::DisplayItem::Image(_)))
+        .count();
+    assert_eq!(drawn, 12);
+}

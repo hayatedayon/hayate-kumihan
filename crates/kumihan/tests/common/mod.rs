@@ -228,3 +228,30 @@ pub fn set_declared_sizes(zip: &mut [u8], size: u32) {
         }
     }
 }
+
+/// 幅 × 高さの 1 ビット灰色 PNG（全面が黒）。ファイルは小さく、復号すると 4 バイト/画素になる。
+pub fn png_gray1(width: u32, height: u32) -> Vec<u8> {
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut crc = flate2::Crc::new();
+        crc.update(kind);
+        crc.update(data);
+        out.extend_from_slice(&crc.sum().to_be_bytes());
+    }
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[1, 0, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    let row = vec![0u8; 1 + (width as usize).div_ceil(8)];
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    for _ in 0..height {
+        enc.write_all(&row).unwrap();
+    }
+    chunk(&mut out, b"IDAT", &enc.finish().unwrap());
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
