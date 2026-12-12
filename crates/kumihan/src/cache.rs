@@ -185,6 +185,27 @@ pub fn book_cache_key(book: &Book) -> u64 {
     h.finish()
 }
 
+/// Key of what decides which embedded fonts a book brings: its font files
+/// (names and sizes) and its style sheets. Much cheaper than
+/// [`book_cache_key`], which reads every chapter; the engine uses it to
+/// register a book's fonts once.
+pub(crate) fn book_fonts_key(book: &Book) -> u64 {
+    let mut h = KeyWriter::new();
+    let mut fonts: Vec<(&String, usize)> = book.fonts.iter().map(|(k, v)| (k, v.len())).collect();
+    fonts.sort();
+    h.usize(fonts.len());
+    for (href, len) in fonts {
+        h.str(href);
+        h.usize(len);
+    }
+    h.usize(book.css_files.len());
+    for (href, text) in &book.css_files {
+        h.str(href);
+        h.str(text);
+    }
+    h.finish()
+}
+
 /// Key of every layout-affecting setting. Highlight
 /// ranges are excluded: they do not move page boundaries.
 ///

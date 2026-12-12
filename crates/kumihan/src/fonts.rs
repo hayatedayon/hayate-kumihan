@@ -129,6 +129,40 @@ pub struct GlyphImage {
     pub data: Vec<u8>,
 }
 
+/// The bytes of a font file and which face of it a [`FontId`] is, from
+/// [`Fonts::font_data`]. A renderer that draws glyph outlines itself (on a
+/// GPU, or as vectors) loads the face from these.
+///
+/// Cloning is cheap: the bytes are shared, not copied.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct FontData {
+    bytes: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    face_index: u32,
+}
+
+impl FontData {
+    /// The whole font file. A `.ttc` collection holds several faces; pick
+    /// the one named by [`FontData::face_index`].
+    pub fn bytes(&self) -> &[u8] {
+        (*self.bytes).as_ref()
+    }
+
+    /// The index of the face inside the file (0 for a file with one face).
+    pub fn face_index(&self) -> u32 {
+        self.face_index
+    }
+}
+
+impl fmt::Debug for FontData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FontData")
+            .field("len", &self.bytes().len())
+            .field("face_index", &self.face_index)
+            .finish()
+    }
+}
+
 /// The fonts of an [`Engine`](crate::Engine), shared with renderers.
 ///
 /// A glyph of the display list names its font by [`FontId`], and the id means
@@ -206,6 +240,26 @@ impl Fonts {
     }
 }
 
+impl Fonts {
+    /// The font file behind a [`FontId`], for a renderer that draws the
+    /// outlines itself instead of asking for [`Fonts::glyph_image`].
+    ///
+    /// Returns `None` when the font is not in these `Fonts`, or when its
+    /// file can no longer be read (a system font that was uninstalled).
+    pub fn font_data(&self, id: FontId) -> Option<FontData> {
+        use cosmic_text::fontdb::Source;
+        let state = self.lock();
+        let face = state.system.db().face(id.0)?;
+        let face_index = face.index;
+        let bytes: Arc<dyn AsRef<[u8]> + Send + Sync> = match &face.source {
+            Source::Binary(data) => Arc::clone(data),
+            Source::SharedFile(_, data) => Arc::clone(data),
+            Source::File(path) => Arc::new(std::fs::read(path).ok()?),
+        };
+        Some(FontData { bytes, face_index })
+    }
+}
+
 impl fmt::Debug for Fonts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Fonts").finish_non_exhaustive()
@@ -255,6 +309,34 @@ mod tests {
     fn font_id_debug_matches_the_wrapped_id() {
         let id = cosmic_text::fontdb::ID::dummy();
         assert_eq!(format!("{:?}", FontId(id)), format!("{id:?}"));
+    }
+
+    #[test]
+    fn font_data_is_the_file_behind_a_glyph() {
+        use crate::display::DisplayItem;
+        use crate::{formats::parse_markdown_book, Engine, LayoutSettings};
+        let mut engine = Engine::new();
+        let book = parse_markdown_book("# Title\n\nHello, world.", "t");
+        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+        let fonts = engine.fonts();
+        let glyph = pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .find_map(|item| match item {
+                DisplayItem::Glyph(g) => Some(g),
+                _ => None,
+            })
+            .expect("a glyph");
+        let data = fonts.font_data(glyph.font_id).expect("font data");
+        // sfnt, TrueType collection or CFF-flavoured OpenType
+        assert!(matches!(
+            data.bytes().get(..4),
+            Some(b"\0\x01\0\0" | b"OTTO" | b"ttcf" | b"true")
+        ));
+        assert!(data.face_index() < 64);
+        assert!(format!("{data:?}").contains("face_index"));
+        let unknown = FontId(cosmic_text::fontdb::ID::dummy());
+        assert!(fonts.font_data(unknown).is_none());
     }
 
     #[test]

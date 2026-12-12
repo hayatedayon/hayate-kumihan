@@ -1876,7 +1876,17 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
         _ => {}
     }
     let file = std::fs::File::open(path)?;
-    let mut zip = zip::ZipArchive::new(file).map_err(Error::zip)?;
+    open_epub_archive(file, options)
+}
+
+/// Open an EPUB held in memory, with the same checks as a file.
+pub fn open_epub_bytes(bytes: &[u8], options: &OpenOptions) -> Result<Book> {
+    crate::epub::guard(|| open_epub_archive(std::io::Cursor::new(bytes), options))
+}
+
+/// The EPUB reader proper: the same for a file and for bytes in memory.
+fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result<Book> {
+    let mut zip = zip::ZipArchive::new(source).map_err(Error::zip)?;
     if zip.len() > MAX_ZIP_ENTRIES {
         return Err(Error::limit_exceeded("zip entry count"));
     }
@@ -7127,6 +7137,33 @@ mod security_tests {
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
 <rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
 </container>"#;
+
+    #[test]
+    fn an_epub_in_memory_opens_like_the_same_file() {
+        let opf = r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>メモリ</dc:title></metadata>
+<manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest>
+<spine><itemref idref="c"/></spine>
+</package>"#;
+        let bytes = epub_bytes(&[
+            ("META-INF/container.xml", CONTAINER.as_bytes().to_vec()),
+            ("content.opf", opf.as_bytes().to_vec()),
+            (
+                "c.xhtml",
+                b"<html><body><p>\xe6\x9c\xac\xe6\x96\x87</p></body></html>".to_vec(),
+            ),
+        ]);
+        let from_file = open_bytes("memory.epub", &bytes).unwrap();
+        let from_memory = open_epub_bytes(&bytes, &OpenOptions::default()).unwrap();
+        assert_eq!(from_memory.title, "メモリ");
+        assert_eq!(from_memory.title, from_file.title);
+        assert_eq!(from_memory.chapters.len(), from_file.chapters.len());
+        assert_eq!(from_memory.chapters[0].xhtml, from_file.chapters[0].xhtml);
+        // Bytes that are not a zip are an error, not a panic.
+        let err = open_epub_bytes(b"not a zip", &OpenOptions::default()).unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::Corrupt);
+    }
 
     #[test]
     fn xxe_in_opf_does_not_read_files() {

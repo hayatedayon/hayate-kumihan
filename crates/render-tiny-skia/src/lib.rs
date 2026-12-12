@@ -23,9 +23,9 @@ const MAX_LAYER_PIXELS: u64 = 16 * 1024 * 1024;
 ///
 /// `AssertUnwindSafe` is sound here: the closure borrows the fonts
 /// (whose glyph cache is only a cache, and whose lock ignores
-/// poisoning), and the half-drawn pixmap is dropped with the unwind, so
-/// nothing inconsistent is returned.
-fn catch_render(f: impl FnOnce() -> Result<tiny_skia::Pixmap>) -> Result<tiny_skia::Pixmap> {
+/// poisoning), and a half-drawn pixmap is either dropped with the unwind or
+/// handed back to the caller as "partly drawn" (`render_into`).
+fn catch_render<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(result) => result,
         Err(payload) => {
@@ -91,6 +91,12 @@ impl Renderer {
                 format!("page of {w}x{h} pixels is too large to render"),
             ));
         };
+        self.draw_page(fonts, &mut pixmap.as_mut(), page);
+        Ok(pixmap)
+    }
+
+    /// Background colour, then the items in z order.
+    fn draw_page(&mut self, fonts: &Fonts, pixmap: &mut tiny_skia::PixmapMut<'_>, page: &Page) {
         pixmap.fill(match page.background {
             Some(c) => tiny_skia::Color::from_rgba8(c.r, c.g, c.b, c.a),
             None => tiny_skia::Color::WHITE,
@@ -98,12 +104,41 @@ impl Renderer {
         let mut order: Vec<usize> = (0..page.items.len()).collect();
         order.sort_by_key(|&i| page.items[i].z_index());
         for i in order {
-            self.draw_item(fonts, &mut pixmap, &page.items[i]);
+            self.draw_item(fonts, pixmap, &page.items[i]);
         }
-        Ok(pixmap)
     }
 
-    fn draw_glyph(&mut self, fonts: &Fonts, pixmap: &mut tiny_skia::Pixmap, g: &GlyphPlacement) {
+    /// Render one page into a pixmap you provide, instead of allocating a
+    /// new one: a reader that shows many pages can reuse one buffer (a
+    /// page of 1000x1500 pixels is 6 MB).
+    ///
+    /// The buffer is filled with the page's background and the page is
+    /// drawn from its top-left corner. It should be the size of the page
+    /// (`page.width` x `page.height`); a smaller buffer shows the top-left
+    /// part and a larger one is left with background around the page.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Panicked`] when drawing panicked; the panic is caught,
+    /// the renderer stays usable, and the buffer is left partly drawn.
+    pub fn render_into(
+        &mut self,
+        page: &Page,
+        fonts: &Fonts,
+        target: &mut tiny_skia::PixmapMut<'_>,
+    ) -> Result<()> {
+        catch_render(|| {
+            self.draw_page(fonts, target, page);
+            Ok(())
+        })
+    }
+
+    fn draw_glyph(
+        &mut self,
+        fonts: &Fonts,
+        pixmap: &mut tiny_skia::PixmapMut<'_>,
+        g: &GlyphPlacement,
+    ) {
         let Some(image) = fonts.glyph_image(g) else {
             return;
         };
@@ -151,7 +186,7 @@ impl Renderer {
 
 #[allow(clippy::too_many_arguments)]
 fn blit_mask(
-    pixmap: &mut tiny_skia::Pixmap,
+    pixmap: &mut tiny_skia::PixmapMut<'_>,
     mask: &[u8],
     w: u32,
     h: u32,
@@ -192,7 +227,7 @@ fn blit_mask(
     }
 }
 
-fn draw_image(pixmap: &mut tiny_skia::Pixmap, img: &hayate_kumihan::ImagePlacement) {
+fn draw_image(pixmap: &mut tiny_skia::PixmapMut<'_>, img: &hayate_kumihan::ImagePlacement) {
     let Ok(src) = img.image.decode() else {
         return;
     };
@@ -243,7 +278,7 @@ fn draw_image(pixmap: &mut tiny_skia::Pixmap, img: &hayate_kumihan::ImagePlaceme
 /// Composite an RGBA colour glyph (emoji) over the pixmap.
 #[allow(clippy::too_many_arguments)]
 fn blit_color(
-    pixmap: &mut tiny_skia::Pixmap,
+    pixmap: &mut tiny_skia::PixmapMut<'_>,
     rgba: &[u8],
     w: u32,
     h: u32,
@@ -502,7 +537,12 @@ fn blend_channel(mode: &str, dst: f32, src: f32) -> f32 {
 }
 
 impl Renderer {
-    fn draw_item(&mut self, fonts: &Fonts, pixmap: &mut tiny_skia::Pixmap, item: &DisplayItem) {
+    fn draw_item(
+        &mut self,
+        fonts: &Fonts,
+        pixmap: &mut tiny_skia::PixmapMut<'_>,
+        item: &DisplayItem,
+    ) {
         let (shadows, transform, clip, filters, blend, mask_gradient, mask_image) =
             item_effects(item);
         let has_effects = !shadows.is_empty()
@@ -557,7 +597,7 @@ impl Renderer {
             return;
         };
         let shifted = shift_item(item, -ox, -oy);
-        self.draw_item_base(fonts, &mut layer, &shifted);
+        self.draw_item_base(fonts, &mut layer.as_mut(), &shifted);
         let (lw_us, lh_us) = (lw as usize, lh as usize);
         let mut pixels = layer_pixels(&layer);
         // Image border-radius clip.
@@ -846,7 +886,7 @@ impl Renderer {
     fn draw_item_base(
         &mut self,
         fonts: &Fonts,
-        pixmap: &mut tiny_skia::Pixmap,
+        pixmap: &mut tiny_skia::PixmapMut<'_>,
         item: &DisplayItem,
     ) {
         match item {
@@ -858,7 +898,7 @@ impl Renderer {
     }
 }
 
-fn draw_rect(pixmap: &mut tiny_skia::Pixmap, r: &hayate_kumihan::RectPlacement) {
+fn draw_rect(pixmap: &mut tiny_skia::PixmapMut<'_>, r: &hayate_kumihan::RectPlacement) {
     if r.w <= 0.0 || r.h <= 0.0 {
         return;
     }
@@ -987,7 +1027,7 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, radii: [f32; 4]) -> Option<
     pb.finish()
 }
 
-fn apply_backdrop_filter(pixmap: &mut tiny_skia::Pixmap, r: &hayate_kumihan::RectPlacement) {
+fn apply_backdrop_filter(pixmap: &mut tiny_skia::PixmapMut<'_>, r: &hayate_kumihan::RectPlacement) {
     let pw = pixmap.width() as usize;
     let ph = pixmap.height() as usize;
     let x0 = (r.x.floor() as i32).max(0) as usize;
@@ -1000,7 +1040,7 @@ fn apply_backdrop_filter(pixmap: &mut tiny_skia::Pixmap, r: &hayate_kumihan::Rec
     let (w, h) = (x1 - x0, y1 - y0);
     let mut region: Vec<[u8; 4]> = Vec::with_capacity(w * h);
     {
-        let pixels = pixmap.pixels();
+        let pixels = pixmap.as_ref().pixels();
         for y in y0..y1 {
             for x in x0..x1 {
                 let p = pixels[y * pw + x];
@@ -1141,7 +1181,7 @@ mod tests {
 
     #[test]
     fn a_panic_while_drawing_is_an_error() {
-        let error = catch_render(|| panic!("injected render fault")).unwrap_err();
+        let error = catch_render::<()>(|| panic!("injected render fault")).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Panicked);
         assert!(error.to_string().contains("injected render fault"));
     }
@@ -1162,5 +1202,24 @@ mod tests {
         let page = Page::new(8.0, 4.0);
         let pixmap = renderer.render(&page, &fonts).unwrap();
         assert_eq!((pixmap.width(), pixmap.height()), (8, 4));
+    }
+
+    #[test]
+    fn render_into_draws_the_same_pixels_as_render() {
+        use hayate_kumihan::{formats::parse_markdown_book, Engine, LayoutSettings};
+        let mut engine = Engine::new();
+        let book = parse_markdown_book("# 見出し\n\n本文のページです。", "t");
+        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+        let page = &pages[0];
+        let fonts = engine.fonts();
+        let mut renderer = Renderer::new();
+        let expected = renderer.render(page, fonts).unwrap();
+        // A reused buffer that holds an older page is overdrawn fully.
+        let mut buffer = tiny_skia::Pixmap::new(expected.width(), expected.height()).unwrap();
+        buffer.fill(tiny_skia::Color::BLACK);
+        renderer
+            .render_into(page, fonts, &mut buffer.as_mut())
+            .unwrap();
+        assert_eq!(buffer.data(), expected.data());
     }
 }

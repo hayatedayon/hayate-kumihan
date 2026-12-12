@@ -7,12 +7,12 @@
 //! MOBI/AZW3 ([`open_mobi`], a PalmDB container with its own compression
 //! and index records) is opened here too.
 
-// Every way to open a book other than `Engine::open_book`, in one place. A
-// book opened with one of these functions does not register its embedded
-// fonts with an engine; `Engine::open_book` does.
+// Every way to open a book other than `Engine::open_book`, in one place. The
+// engine registers the embedded fonts of a book from any of them when it
+// first lays the book out.
 pub use crate::aozora::{decode_text_bytes, open_aozora, parse_aozora_text};
 pub use crate::documents::{open_docx, open_odt, open_rtf, open_xps};
-pub use crate::epub::{list_renditions, open_with_options};
+pub use crate::epub::{list_renditions, open_epub_bytes, open_with_options};
 use crate::epub::{Book, Chapter, Error, Metadata, PageProgressionDirection, Result, TocEntry};
 pub use crate::kfx::{open_kfx, parse_kfx_book};
 use crate::location::CharOffset;
@@ -38,6 +38,77 @@ fn read_capped(path: &Path) -> Result<Vec<u8>> {
         return Err(Error::limit_exceeded("file size"));
     }
     Ok(bytes)
+}
+
+/// The format of a book held in memory, for [`Engine::open_bytes`].
+///
+/// A file path says its format by its extension; bytes in memory do not,
+/// so the caller says it.
+///
+/// [`Engine::open_bytes`]: crate::Engine::open_bytes
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Format {
+    /// EPUB (a zip with `META-INF/container.xml`).
+    Epub,
+    /// Aozora Bunko text, in any encoding [`decode_text_bytes`] knows.
+    Aozora,
+    /// A single HTML document.
+    Html,
+    /// A single Markdown document.
+    Markdown,
+    /// FictionBook 2.
+    Fb2,
+    /// MOBI, AZW and AZW3.
+    Mobi,
+    /// KFX.
+    Kfx,
+    /// PalmDOC (PDB).
+    Pdb,
+    /// PDF.
+    Pdf,
+}
+
+/// Open a book from bytes in memory. See [`Engine::open_bytes`].
+///
+/// [`Engine::open_bytes`]: crate::Engine::open_bytes
+pub fn open_bytes(bytes: &[u8], format: Format) -> Result<Book> {
+    open_bytes_within(bytes, format, MAX_FILE_BYTES)
+}
+
+/// [`open_bytes`] with a stricter limit on single-file text books.
+pub(crate) fn open_bytes_within(bytes: &[u8], format: Format, max_text_bytes: u64) -> Result<Book> {
+    const NO_TITLE: &str = "無題";
+    let text_limit = |bytes: &[u8]| {
+        if bytes.len() as u64 > max_text_bytes.min(MAX_FILE_BYTES) {
+            Err(Error::limit_exceeded("file size"))
+        } else {
+            Ok(())
+        }
+    };
+    crate::epub::guard(|| match format {
+        Format::Epub => open_epub_bytes(bytes, &crate::OpenOptions::default()),
+        Format::Aozora => {
+            text_limit(bytes)?;
+            Ok(parse_aozora_text(&decode_text_bytes(bytes), None))
+        }
+        Format::Html => {
+            text_limit(bytes)?;
+            Ok(parse_html_book(&decode_text_bytes(bytes), NO_TITLE))
+        }
+        Format::Markdown => {
+            text_limit(bytes)?;
+            Ok(parse_markdown_book(&decode_text_bytes(bytes), NO_TITLE))
+        }
+        Format::Fb2 => {
+            text_limit(bytes)?;
+            Ok(parse_fb2_book(&fb2_text(bytes), NO_TITLE))
+        }
+        Format::Mobi => parse_mobi_book(bytes, NO_TITLE),
+        Format::Kfx => parse_kfx_book(bytes),
+        Format::Pdb => parse_pdb_book(bytes, NO_TITLE),
+        Format::Pdf => parse_pdf_book(bytes, Path::new("")),
+    })
 }
 
 fn title_hint(path: &Path) -> String {
@@ -556,17 +627,20 @@ pub fn open_fb2(path: &Path) -> Result<Book> {
 
 fn open_fb2_unguarded(path: &Path) -> Result<Book> {
     let bytes = read_capped(path)?;
-    // FB2 declares its encoding in the XML prolog; honour the
-    // common ones, else fall back to the text decoder.
+    Ok(parse_fb2_book(&fb2_text(&bytes), &title_hint(path)))
+}
+
+/// FB2 declares its encoding in the XML prolog; honour the common ones,
+/// else fall back to the text decoder.
+fn fb2_text(bytes: &[u8]) -> String {
     let head = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]).to_ascii_lowercase();
-    let text = if head.contains("windows-1251") {
-        encoding_rs::WINDOWS_1251.decode(&bytes).0.into_owned()
+    if head.contains("windows-1251") {
+        encoding_rs::WINDOWS_1251.decode(bytes).0.into_owned()
     } else if head.contains("iso-8859-1") || head.contains("windows-1252") {
-        encoding_rs::WINDOWS_1252.decode(&bytes).0.into_owned()
+        encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned()
     } else {
-        decode_text_bytes(&bytes)
-    };
-    Ok(parse_fb2_book(&text, &title_hint(path)))
+        decode_text_bytes(bytes)
+    }
 }
 
 /// FictionBook 2 subset: title-info metadata, body sections as
@@ -3915,6 +3989,29 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn open_bytes_reads_each_format_from_memory() {
+        let md = open_bytes(b"# Heading\n\nBody.", Format::Markdown).unwrap();
+        assert!(!md.chapters.is_empty());
+        let html = open_bytes(
+            "<html><body><p>本文</p></body></html>".as_bytes(),
+            Format::Html,
+        )
+        .unwrap();
+        assert!(html.chapters[0].xhtml.contains("本文"));
+        let aozora = open_bytes("題名\n著者\n\n本文です。".as_bytes(), Format::Aozora).unwrap();
+        assert!(!aozora.chapters.is_empty());
+        let mobi = include_bytes!("../tests/fixtures/sample.mobi");
+        let from_memory = open_bytes(mobi, Format::Mobi).unwrap();
+        assert!(!from_memory.chapters.is_empty());
+        // Wrong format for the bytes: an error, not a panic.
+        assert!(open_bytes(b"plain text", Format::Mobi).is_err());
+        assert!(open_bytes(b"plain text", Format::Epub).is_err());
+        assert!(open_bytes(b"plain text", Format::Pdf).is_err());
+        assert!(open_bytes(b"plain text", Format::Pdb).is_err());
+        assert!(open_bytes(b"plain text", Format::Kfx).is_err());
+    }
     use std::io::Write;
 
     #[test]

@@ -38,6 +38,7 @@ pub mod formats;
 mod kfx;
 mod layout;
 pub mod lazy;
+mod limits;
 mod location;
 mod mobi;
 pub mod notes;
@@ -63,7 +64,9 @@ pub use display::{
     DisplayItem, GlyphPlacement, ImageHandle, ImagePlacement, LinkRect, Page, Rect, RectPlacement,
 };
 pub use error::{Error, ErrorKind, Result};
-pub use fonts::{FontId, FontWeight, Fonts, GlyphFlags, GlyphImage, GlyphImageKind};
+pub use fonts::{FontData, FontId, FontWeight, Fonts, GlyphFlags, GlyphImage, GlyphImageKind};
+pub use formats::Format;
+pub use limits::{EngineStats, Limits};
 pub use location::{BookPosition, CharOffset, Utf16Offset};
 pub use search::{SearchHit, SearchOptions};
 
@@ -356,6 +359,7 @@ pub struct Engine {
     fonts: Fonts,
     /// Upper bound on layout worker threads; `0` is automatic.
     max_layout_threads: usize,
+    limits: Limits,
     /// `@font-face` faces loaded from books opened so far.
     font_aliases: Vec<FontAlias>,
     /// Embedded font payload hash -> (actual family, weight,
@@ -363,6 +367,10 @@ pub struct Engine {
     /// does not register duplicate faces while aliases for every
     /// descriptor still resolve.
     loaded_fonts: std::collections::HashMap<u64, (String, u16, bool)>,
+    /// Books whose embedded fonts are registered (see
+    /// `cache::book_fonts_key`), so a book opened by any route is
+    /// registered once, at its first layout at the latest.
+    fonts_registered_for: std::collections::HashSet<u64>,
     /// Incremental layout cache: (book, settings, chapter) ->
     /// pages. A settings change re-typesets only chapters as
     /// they are requested again; unchanged chapters under the
@@ -435,6 +443,7 @@ impl std::fmt::Debug for Engine {
 pub struct EngineBuilder {
     system_fonts: bool,
     max_layout_threads: usize,
+    limits: Limits,
 }
 
 impl Default for EngineBuilder {
@@ -442,6 +451,7 @@ impl Default for EngineBuilder {
         Self {
             system_fonts: true,
             max_layout_threads: 0,
+            limits: Limits::default(),
         }
     }
 }
@@ -470,6 +480,13 @@ impl EngineBuilder {
         self
     }
 
+    /// The limits the engine keeps to (see [`Limits`]). Limits can only be
+    /// made stricter than the defaults.
+    pub fn limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
     /// Build the engine.
     pub fn build(self) -> Engine {
         let system = if self.system_fonts {
@@ -485,8 +502,10 @@ impl EngineBuilder {
         let mut engine = Engine {
             fonts: Fonts::new(system),
             max_layout_threads: self.max_layout_threads,
+            limits: self.limits,
             font_aliases: Vec::new(),
             loaded_fonts: std::collections::HashMap::new(),
+            fonts_registered_for: std::collections::HashSet::new(),
             chapter_cache: std::collections::HashMap::new(),
             cached_page_total: 0,
             cached_image_bytes: 0,
@@ -573,13 +592,45 @@ impl Engine {
 
     fn load_embedded_fonts_guarded(&mut self, book: &Book) -> epub::Result<()> {
         epub::guard(|| {
-            self.load_embedded_fonts(book);
+            self.ensure_book_fonts(book);
             Ok(())
         })
     }
 
+    /// Register the fonts a book embeds, unless that was done already.
+    /// Called when a book is opened through the engine and again at every
+    /// layout, so a book opened by a free function in [`formats`] (or by
+    /// another engine) is typeset with its own fonts all the same.
+    fn ensure_book_fonts(&mut self, book: &Book) {
+        if book.fonts.is_empty() {
+            return;
+        }
+        // The set only holds numbers; resetting it at worst repeats a
+        // registration, which `loaded_fonts` makes a no-op.
+        if self.fonts_registered_for.len() >= 1024 {
+            self.fonts_registered_for.clear();
+        }
+        if self
+            .fonts_registered_for
+            .insert(cache::book_fonts_key(book))
+        {
+            self.load_embedded_fonts(book);
+        }
+    }
+
     pub fn open_book(&mut self, path: impl AsRef<Path>) -> epub::Result<Book> {
         let book = epub::open(path.as_ref())?;
+        self.load_embedded_fonts_guarded(&book)?;
+        Ok(book)
+    }
+
+    /// Open a book held in memory, for hosts that get the bytes from
+    /// somewhere other than a file (a download, an archive, a test). The
+    /// caller names the [`Format`], because bytes have no
+    /// extension to read it from. Embedded fonts are registered, as with
+    /// [`Engine::open_book`].
+    pub fn open_bytes(&mut self, bytes: &[u8], format: formats::Format) -> Result<Book> {
+        let book = formats::open_bytes_within(bytes, format, self.limits.max_text_bytes())?;
         self.load_embedded_fonts_guarded(&book)?;
         Ok(book)
     }
@@ -795,6 +846,7 @@ impl Engine {
         if !self.has_fonts() {
             return Err(Error::no_fonts());
         }
+        self.ensure_book_fonts(book);
         // Whole-book layout goes through the per-chapter cache
         // so repeat layouts (and settings round-trips) reuse
         // chapters instead of re-shaping the whole book.
@@ -964,22 +1016,37 @@ impl Engine {
     ) {
         // Bound the cache: a long reading session across many
         // books/settings must not retain unbounded pages.
-        const MAX_CACHED_CHAPTERS: usize = 128;
-        const MAX_CACHED_PAGES: usize = 4000;
+        let max_chapters = self.limits.max_cached_chapters();
+        let max_pages = self.limits.max_cached_pages();
         // 復号した画像も、章の数・ページ数の上限とは別に、キャッシュ全体で数える。
         const MAX_CACHED_IMAGE_BYTES: usize = layout::MAX_DECODED_IMAGE_BYTES_PER_LAYOUT;
         let image_bytes = cached_image_bytes_of(&pages);
-        if self.chapter_cache.len() >= MAX_CACHED_CHAPTERS
-            || self.cached_page_total + pages.len() > MAX_CACHED_PAGES
+        if self.chapter_cache.len() >= max_chapters
+            || self.cached_page_total + pages.len() > max_pages
             || self.cached_image_bytes + image_bytes > MAX_CACHED_IMAGE_BYTES
         {
             self.clear_layout_cache();
         }
-        if pages.len() <= MAX_CACHED_PAGES && image_bytes <= MAX_CACHED_IMAGE_BYTES {
+        if max_chapters > 0 && pages.len() <= max_pages && image_bytes <= MAX_CACHED_IMAGE_BYTES {
             self.cached_page_total += pages.len();
             self.cached_image_bytes += image_bytes;
             let key = self.chapter_cache_key(book_key, settings, chapter_index);
             self.chapter_cache.insert(key, std::sync::Arc::new(pages));
+        }
+    }
+
+    /// The limits this engine keeps to.
+    pub fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
+    /// What the engine holds right now: the layout cache and the
+    /// registered embedded fonts.
+    pub fn stats(&self) -> EngineStats {
+        EngineStats {
+            cached_chapters: self.chapter_cache.len(),
+            cached_pages: self.cached_page_total,
+            embedded_fonts: self.loaded_fonts.len(),
         }
     }
 
@@ -1043,6 +1110,7 @@ impl Engine {
         if chapter_index >= book.chapters.len() {
             return Ok(Vec::new());
         }
+        self.ensure_book_fonts(book);
         let key = self.chapter_cache_key(book_key, settings, chapter_index);
         if let Some(pages) = self.chapter_cache.get(&key) {
             return Ok((**pages).clone());
@@ -3985,6 +4053,83 @@ mod fuzz_tests {
         @font-face { font-family: "F"; src: url(fonts/f.ttf); font-weight: 100 900; }
         @media print { p { margin: 1em; } }
     "#;
+
+    #[test]
+    fn stricter_limits_bound_the_cache_and_text_books() {
+        let chapter = |n: usize| Chapter {
+            href: format!("c{n}.xhtml"),
+            xhtml: format!("<html><body><p>本文{n}</p></body></html>"),
+            linear: true,
+            ..Default::default()
+        };
+        let book = Book {
+            chapters: vec![chapter(0), chapter(1), chapter(2)],
+            ..Default::default()
+        };
+        let mut engine = Engine::builder()
+            .limits(
+                Limits::default()
+                    .with_max_cached_chapters(1)
+                    .with_max_text_bytes(8),
+            )
+            .build();
+        let settings = LayoutSettings::default();
+        for chapter in 0..book.chapters.len() {
+            engine.layout_chapter(&book, chapter, &settings).unwrap();
+            assert!(engine.stats().cached_chapters <= 1);
+        }
+        assert!(book.chapters.len() >= 2);
+        assert_eq!(engine.limits().max_cached_chapters(), 1);
+        // a text book above the limit is refused, one below it is not
+        let err = engine
+            .open_bytes(b"# 0123456789", Format::Markdown)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+        assert!(engine.open_bytes(b"# a", Format::Markdown).is_ok());
+        let fresh = Engine::new();
+        assert_eq!(fresh.stats(), EngineStats::default());
+        assert_eq!(fresh.limits(), &Limits::default());
+    }
+
+    #[test]
+    fn a_book_opened_elsewhere_gets_its_embedded_fonts_at_layout() {
+        let font = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fonts/HayateTestSerif.ttf"
+        ))
+        .unwrap();
+        let mut book = Book {
+            title: "f".to_string(),
+            chapters: vec![Chapter {
+                href: "c.xhtml".to_string(),
+                xhtml: "<html><body><p class=\"e\">あい</p></body></html>".to_string(),
+                linear: true,
+                ..Default::default()
+            }],
+            css_files: vec![(
+                "s.css".to_string(),
+                "@font-face { font-family: \"Emb\"; src: url(f.ttf); } p.e { font-family: Emb; }"
+                    .to_string(),
+            )],
+            ..Default::default()
+        };
+        book.fonts.insert("f.ttf".to_string(), font);
+        // `Book` fields are private to the crate, so a test here builds
+        // the book directly instead of opening a file; the engine never
+        // saw it through `open_book`.
+        let mut engine = Engine::new();
+        assert!(engine.font_aliases.is_empty());
+        engine.layout(&book, &LayoutSettings::default()).unwrap();
+        assert_eq!(engine.font_aliases.len(), 1);
+        assert_eq!(engine.fonts_registered_for.len(), 1);
+        // Later layouts and chapters do not register it again.
+        engine.layout(&book, &LayoutSettings::default()).unwrap();
+        engine
+            .layout_chapter(&book, 0, &LayoutSettings::default())
+            .unwrap();
+        assert_eq!(engine.font_aliases.len(), 1);
+        assert_eq!(engine.fonts_registered_for.len(), 1);
+    }
 
     #[test]
     fn mutated_xhtml_and_css_never_panic() {
