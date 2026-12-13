@@ -12,6 +12,8 @@ WebView は使わず、ネットワークにも出ません。
 
 **日本語** | [English](README.en.md)
 
+[特徴](#特徴) · [開ける形式](#開ける形式) · [使い方](#使い方) · [紹介ページ](https://hayatedayon.github.io/hayate-kumihan/) · [開発](#開発)
+
 ## 特徴
 
 - 縦書きと横書き、禁則、ルビ、縦中横、傍点、段組み、表、flex と grid、MathML、SVG を組めます。

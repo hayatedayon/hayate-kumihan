@@ -12,6 +12,8 @@ It does not use a WebView, and it does not reach out to the network.
 
 [日本語](README.md) | **English**
 
+[Features](#features) · [Supported formats](#supported-formats) · [Usage](#usage) · [Project page](https://hayatedayon.github.io/hayate-kumihan/en/) · [Development](#development)
+
 ## Features
 
 - It typesets vertical and horizontal text, line-breaking rules (kinsoku), ruby, tate-chu-yoko, emphasis dots, multiple columns, tables, flex and grid, MathML and SVG.
