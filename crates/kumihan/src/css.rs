@@ -554,6 +554,9 @@ pub struct ComputedStyle {
     pub line_height: Option<f32>,
     pub text_align: TextAlign,
     pub text_combine_upright: bool,
+    /// `text-combine-upright: digits N` の N（2〜4）。`Some` のときは、半角の数字だけで
+    /// N 桁以下の文字列だけを縦中横にする。`all`・`horizontal` では `None`（全部を組む）。
+    pub text_combine_max_digits: Option<u8>,
     /// 圏点 (`text-emphasis`) is set to something other than `none`.
     pub text_emphasis: bool,
     pub float: Float,
@@ -813,6 +816,7 @@ impl Default for ComputedStyle {
             line_height: None,
             text_align: TextAlign::Start,
             text_combine_upright: false,
+            text_combine_max_digits: None,
             text_emphasis: false,
             float: Float::None,
             clear: Clear::None,
@@ -2181,8 +2185,13 @@ impl StyleSheet {
                     };
                 }
                 "text-combine-upright" | "-epub-text-combine" => {
-                    style.text_combine_upright =
-                        v.eq_ignore_ascii_case("all") || v.starts_with("digits");
+                    // `-epub-text-combine`・`-webkit-text-combine` は `normalize_property` で
+                    // `-epub-text-combine` になる。EPUB 3.0 の `horizontal`（と `horizontal 整数`）は
+                    // 「組む」、`none` は「組まない」。接頭辞のない `text-combine-upright` は
+                    // `horizontal` を読まない。
+                    let (combine, max_digits) = parse_text_combine(v, prop == "-epub-text-combine");
+                    style.text_combine_upright = combine;
+                    style.text_combine_max_digits = max_digits;
                 }
                 "text-emphasis" => {
                     // Shorthand: <style> || <color>.
@@ -3812,11 +3821,45 @@ fn take_balanced(s: &str) -> Option<(String, &str)> {
     None
 }
 
+/// `text-combine-upright`（と EPUB 3.0 の `-epub-text-combine`）の値を (組むか, `digits N` の N) に読む。
+/// `all` は全部を組み、`digits [N]` は N 桁以下の数字だけを組む（N は 2〜4、省くと 2）。
+/// `epub` が真（`-epub-text-combine`・`-webkit-text-combine` の書き方）のときだけ、`horizontal` と
+/// `horizontal 整数` も全部を組む。整数は今は `all` と同じに扱い、値は見ない。
+/// `none` と、読めない値は組まない。
+fn parse_text_combine(value: &str, epub: bool) -> (bool, Option<u8>) {
+    let value = value.trim().to_ascii_lowercase();
+    let mut words = value.split_whitespace();
+    match (words.next(), words.next(), words.next()) {
+        (Some("all"), None, None) => (true, None),
+        (Some("horizontal"), None, None) if epub => (true, None),
+        (Some("horizontal"), Some(n), None)
+            if epub && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            (true, None)
+        }
+        (Some("digits"), n, None) => {
+            let digits = match n {
+                None => 2,
+                Some(n) => match n.parse::<u8>() {
+                    Ok(n) => n.clamp(2, 4),
+                    Err(_) => return (false, None),
+                },
+            };
+            (true, Some(digits))
+        }
+        _ => (false, None),
+    }
+}
+
 /// Map vendor-prefixed property names to the standard name:
 /// the EPUB CSS profile's `-epub-` aliases (and the common
 /// `-webkit-`/`-moz-` spellings found in books) behave as
 /// their unprefixed equivalents.
 fn normalize_property(prop: &str) -> String {
+    // `horizontal` を組むと読むのは、この 2 つの書き方のときだけなので、名前を分けておく。
+    if matches!(prop, "-epub-text-combine" | "-webkit-text-combine") {
+        return "-epub-text-combine".to_string();
+    }
     let stripped = ["-epub-", "-webkit-", "-moz-", "-o-", "-ms-"]
         .iter()
         .find_map(|pre| prop.strip_prefix(pre))
@@ -7540,6 +7583,79 @@ mod tests {
         let all = nth_of_match_work(300, 150, false);
         assert!(all <= 300 * 150 * (64 + 10), "{all} 回");
         assert!(all < MAX_MATCH_WORK_PER_CHAPTER / 4, "{all} 回");
+    }
+
+    #[test]
+    fn text_combine_values_in_every_spelling() {
+        let resolve = |css: &str| {
+            let css = StyleSheet::parse(css);
+            let style = css.resolve_path(&[elem("body", None), elem("p", None)], &ctx());
+            (style.text_combine_upright, style.text_combine_max_digits)
+        };
+        for value in [
+            "text-combine-upright: all",
+            "-epub-text-combine: horizontal",
+            "-webkit-text-combine: horizontal",
+            "-epub-text-combine-horizontal: all",
+            "text-combine-upright: all; -epub-text-combine: horizontal",
+            "-epub-text-combine: horizontal; text-combine-upright: all",
+            "-epub-text-combine: HORIZONTAL !important",
+            "-epub-text-combine: horizontal 2",
+            "-epub-text-combine: horizontal 4",
+            "-webkit-text-combine: horizontal 2",
+            "-epub-text-combine: horizontal  10",
+        ] {
+            assert_eq!(
+                resolve(&format!("p {{ {value} }}")),
+                (true, None),
+                "{value}"
+            );
+        }
+        for value in [
+            "-epub-text-combine: none",
+            "-webkit-text-combine: none",
+            "text-combine-upright: none",
+            "text-combine-upright: all; -epub-text-combine: none",
+            "text-combine-upright: sideways",
+            // `horizontal` は、接頭辞のない書き方では読まない。
+            "text-combine-upright: horizontal",
+            "text-combine-upright: horizontal 2",
+            "text-combine: horizontal",
+            "-epub-text-combine: horizontal x",
+            "-epub-text-combine: horizontal -1",
+            "-epub-text-combine: horizontal 2.5",
+            "-epub-text-combine: horizontal 2 3",
+            "-epub-text-combine: none 2",
+        ] {
+            assert_eq!(
+                resolve(&format!("p {{ {value} }}")),
+                (false, None),
+                "{value}"
+            );
+        }
+        for (value, digits) in [
+            ("text-combine-upright: digits 2", 2),
+            ("text-combine-upright: digits 3", 3),
+            ("text-combine-upright: digits 4", 4),
+            ("text-combine-upright: digits", 2),
+            ("text-combine-upright: digits 9", 4),
+            ("text-combine-upright: digits 1", 2),
+            (
+                "-epub-text-combine: horizontal; text-combine-upright: digits 3",
+                3,
+            ),
+        ] {
+            assert_eq!(
+                resolve(&format!("p {{ {value} }}")),
+                (true, Some(digits)),
+                "{value}"
+            );
+        }
+        // あとの `all` は、前の `digits N` の桁数の制限を外す。
+        assert_eq!(
+            resolve("p { text-combine-upright: digits 3; -epub-text-combine: horizontal }"),
+            (true, None)
+        );
     }
 
     #[test]
