@@ -12,9 +12,12 @@ WebView は使わず、ネットワークにも出ません。
 
 **日本語** | [English](README.en.md)
 
+[特徴](#特徴) · [開ける形式](#開ける形式) · [使い方](#使い方) · [紹介ページ](https://hayatedayon.github.io/hayate-kumihan/) · [開発](#開発)
+
 ## 特徴
 
 - 縦書きと横書き、禁則、ルビ、縦中横、傍点、段組み、表、flex と grid、MathML、SVG を組めます。
+- 縦書きの中の英単語を、横に倒して組めます（横倒し）。
 - 全文検索、文字位置の変換、EPUB CFI、しおりとマーカーの保存、見開きと進み具合の計算など、読書アプリが頼る計算を備えます。
 - `linear="no"` の章（注釈など）は、既定では本の流れと検索から外します。`LayoutSettings` と `SearchOptions` の `non_linear` に `NonLinear::InFlow` を渡すと、全章を spine の順に流れへ入れ、検索の対象にも含めます。
 - 開いた本は EPUB・テキスト・CBZ・DOCX・MOBI・PDF に書き出せ、OPDS の目録も読めます。
@@ -83,7 +86,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## 開発
 
-ソースからのビルド、チェックのコマンド、クレートの構成、CI のジョブは [CONTRIBUTING.md](CONTRIBUTING.md) にまとめています。
+ソースからのビルド、チェックのコマンド、クレートの構成、CI のジョブ、紹介ページ（`site/`）の作り方は [CONTRIBUTING.md](CONTRIBUTING.md) にまとめています。
 エージェント向けの規則は [AGENTS.md](AGENTS.md) に、リリースとコミットの手順は [リリースの手順](docs/RELEASING.md) にあります。
 
 ## コントリビューション

@@ -12,9 +12,12 @@ It does not use a WebView, and it does not reach out to the network.
 
 [日本語](README.md) | **English**
 
+[Features](#features) · [Supported formats](#supported-formats) · [Usage](#usage) · [Project page](https://hayatedayon.github.io/hayate-kumihan/en/) · [Development](#development)
+
 ## Features
 
 - It typesets vertical and horizontal text, line-breaking rules (kinsoku), ruby, tate-chu-yoko, emphasis dots, multiple columns, tables, flex and grid, MathML and SVG.
+- It typesets English words inside vertical text sideways (yokodaoshi).
 - It provides the calculations a reading app relies on, such as full-text search, character-position conversion, EPUB CFI, saving bookmarks and markers, and spread and progress calculations.
 - `linear="no"` chapters (such as notes) are left out of the book's flow and of search by default. Pass `NonLinear::InFlow` in the `non_linear` field of `LayoutSettings` and `SearchOptions` to put every chapter in the flow, in spine order, and in search.
 - It can export an opened book to EPUB, text, CBZ, DOCX, MOBI and PDF, and it can read OPDS catalogs.
@@ -83,7 +86,7 @@ The list of threats and measures is in [crates/kumihan/docs/security.md](crates/
 
 ## Development
 
-[CONTRIBUTING.md](CONTRIBUTING.md) covers building from source, the check commands, the layout of the crates, and the CI jobs.
+[CONTRIBUTING.md](CONTRIBUTING.md) covers building from source, the check commands, the layout of the crates, the CI jobs, and how to build the project page (`site/`).
 The rules for agents are in [AGENTS.md](AGENTS.md), and the steps for releases and commits are in the [release guide](docs/en/RELEASING.md).
 
 ## Contributing
