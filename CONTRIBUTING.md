@@ -31,9 +31,9 @@ Issue に添付したファイルは誰でも見られるので、添付でき�
 
 Create one from [Issues](https://github.com/hayatedayon/hayate-kumihan/issues/new). For typesetting problems, include a book (an EPUB, for example) that reproduces it, or describe how the book is built (vertical text, fixed layout, format, authoring tool). Files attached to an issue are public, so attach only books that may be shared, such as public-domain works or books you made yourself. Please do not attach books you bought.
 
-脆弱性は公開の Issue に書かないでください。GitHub の Security タブの「Report a vulnerability」が使えるときはそこから報告し、使えないときは、詳細を書かずに Issue で連絡を取りたいと伝えてください。
+脆弱性は公開の Issue に書かず、[SECURITY.md](SECURITY.md) の手順で報告してください。
 
-Do not describe a vulnerability in a public issue. Report it with “Report a vulnerability” on the repository's Security tab when it is available, and otherwise open an issue that says you would like to get in touch, without the details.
+Do not describe a vulnerability in a public issue. Report it as described in [SECURITY.md](SECURITY.md).
 
 ## 開発環境 / Development setup
 
