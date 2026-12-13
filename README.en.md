@@ -96,3 +96,5 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
 ## License
 
 It is available under the MIT License. The text is in [LICENSE](LICENSE).
+
+The name and logo of Hayate Kumihan are not covered by the MIT License. If you distribute a modified version, change the name and logo. If you only use this library as a dependency, you do not need to change anything. See [TRADEMARKS.md](TRADEMARKS.md) for the full terms.
