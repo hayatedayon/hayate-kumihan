@@ -1,4 +1,9 @@
-# hayate-kumihan
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
+    <img src="docs/logo.svg" height="88" alt="Hayate Kumihan">
+  </picture>
+</h1>
 
 hayate-kumihan is a Rust library that typesets Japanese books into a form that can be drawn on a screen.
 It opens many formats, including EPUB, Aozora Bunko, PDF and MOBI, and typesets them into vertical or horizontal pages.
@@ -91,3 +96,5 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
 ## License
 
 It is available under the MIT License. The text is in [LICENSE](LICENSE).
+
+The name, crate names, and logo of Hayate Kumihan are not covered by the MIT License. If you distribute a modified version, change the name, crate names, and logo. If you only use this library as a dependency, you do not need to change anything. See [TRADEMARKS.md](TRADEMARKS.md) for the full terms.

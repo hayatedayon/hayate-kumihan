@@ -1,4 +1,9 @@
-# hayate-kumihan
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
+    <img src="docs/logo.svg" height="88" alt="Hayate Kumihan">
+  </picture>
+</h1>
 
 hayate-kumihan は、日本語の本を組んで、画面に描ける形にする Rust のライブラリです。
 EPUB・青空文庫・PDF・MOBI など多くの形式を開き、縦書きと横書きのページに組みます。
@@ -91,3 +96,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## ライセンス
 
 MIT ライセンスです。条文は [LICENSE](LICENSE) にあります。
+
+Hayate Kumihan の名称・クレートの名前・ロゴは、MIT ライセンスの対象外です。
+改変したものを配布するときは、名称・クレートの名前・ロゴを変えてください。
+このライブラリを依存として使うだけなら、変える必要はありません。
+詳しい条件は [TRADEMARKS.md](TRADEMARKS.md) にあります。
