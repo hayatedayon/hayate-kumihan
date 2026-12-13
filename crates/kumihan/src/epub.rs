@@ -1934,7 +1934,7 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
 
     // OPF: manifest, spine, title, progression direction
     let mut reader = quick_xml::Reader::from_str(&opf);
-    let mut manifest: HashMap<String, ManifestItem> = HashMap::new();
+    let mut manifest = Manifest::default();
     // (idref, linear, itemref properties)
     let mut spine: Vec<(String, bool, String)> = Vec::new();
     let mut spine_toc: Option<String> = None;
@@ -2325,7 +2325,8 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
         .map(|xml| parse_encryption(&xml, &opf_path))
         .unwrap_or_default();
 
-    // Collect CSS text; scan it for writing-mode.
+    // Collect CSS text; scan it for writing-mode. manifest に書かれた順に
+    // 集める（CSS は後に書いたものが勝つので、順が表示を決める）。
     let css_hrefs: Vec<String> = manifest
         .values()
         .map(|item| effective_item(&manifest, item))
@@ -2517,21 +2518,13 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
         }
     }
 
-    let cover = manifest
-        .iter()
-        .find(|(_, item)| {
-            item.properties
-                .split_whitespace()
-                .any(|p| p == "cover-image")
-        })
-        .or_else(|| cover_id.as_ref().and_then(|id| manifest.get_key_value(id)))
-        .map(|(_, item)| {
-            let item = effective_item(&manifest, item);
-            Cover {
-                href: resolve(&opf_path, &item.href),
-                media_type: item.media.clone(),
-            }
-        });
+    let cover = manifest.cover_item(cover_id.as_deref()).map(|item| {
+        let item = cover_effective_item(&manifest, item);
+        Cover {
+            href: resolve(&opf_path, &item.href),
+            media_type: item.media.clone(),
+        }
+    });
 
     let (toc, landmarks, page_list) = load_toc(
         &mut zip,
@@ -2681,6 +2674,80 @@ pub(crate) struct ManifestItem {
     pub(crate) media_overlay: Option<String>,
 }
 
+/// OPF の manifest。項目を id で引けて、`values()` は
+/// manifest に書かれた順（文書の順）に回る。
+///
+/// `HashMap` で持つと並びが実行ごとに変わり、CSS を集める順（後に書いた
+/// ものが勝つ）や、同じ性質の項目が複数あるときにどれを選ぶかが実行ごとに
+/// 変わる。同じ id が 2 回書かれたときは、項目の中身は後のもので置き換え、
+/// 位置は最初に書かれた所のままにする（`get` が返す中身は `HashMap` のときと同じ）。
+#[derive(Default)]
+pub(crate) struct Manifest {
+    /// 書かれた順の項目。
+    items: Vec<ManifestItem>,
+    /// id から `items` の位置への索引。id の文字列はここだけに持つ。
+    index: HashMap<String, usize>,
+}
+
+impl Manifest {
+    /// 異なる id の数。
+    pub(crate) fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// 項目を足す。同じ id があれば、位置を保ったまま中身を置き換える。
+    pub(crate) fn insert(&mut self, id: String, item: ManifestItem) {
+        match self.index.get(&id) {
+            Some(&position) => self.items[position] = item,
+            None => {
+                self.index.insert(id, self.items.len());
+                self.items.push(item);
+            }
+        }
+    }
+
+    pub(crate) fn get(&self, id: &str) -> Option<&ManifestItem> {
+        self.index.get(id).map(|&position| &self.items[position])
+    }
+
+    pub(crate) fn contains_key(&self, id: &str) -> bool {
+        self.index.contains_key(id)
+    }
+
+    /// 表紙の項目。`cover-image` を持つ項目のうち書かれた順の最初のもの。
+    /// 無ければ、`<meta name="cover" content="id">` が指す項目。
+    /// `epub::open` と `lazy::epub_info` が同じ規則で選ぶための入口。
+    pub(crate) fn cover_item(&self, cover_meta_id: Option<&str>) -> Option<&ManifestItem> {
+        self.values()
+            .find(|item| {
+                item.properties
+                    .split_whitespace()
+                    .any(|p| p == "cover-image")
+            })
+            .or_else(|| cover_meta_id.and_then(|id| self.get(id)))
+    }
+
+    /// 目次の文書（`nav` を持つ項目のうち書かれた順の最初のもの）。
+    pub(crate) fn nav_item(&self) -> Option<&ManifestItem> {
+        self.values()
+            .find(|item| item.properties.split_whitespace().any(|p| p == "nav"))
+    }
+
+    /// 書かれた順の項目。
+    pub(crate) fn values(&self) -> impl Iterator<Item = &ManifestItem> {
+        self.items.iter()
+    }
+}
+
+impl std::ops::Index<&str> for Manifest {
+    type Output = ManifestItem;
+
+    fn index(&self, id: &str) -> &ManifestItem {
+        // 呼ぶ側は `contains_key` で確かめてから引く（`HashMap` の添字と同じ約束）。
+        &self.items[self.index[id]]
+    }
+}
+
 /// One spine item that is a chapter.
 pub(crate) struct SpineChapterEntry {
     /// Archive path of the chapter document.
@@ -2700,11 +2767,11 @@ pub(crate) struct SpineChapterEntry {
 /// are not.
 pub(crate) fn spine_chapter_entries<'a>(
     opf_path: &str,
-    manifest: &HashMap<String, ManifestItem>,
+    manifest: &Manifest,
     spine: impl Iterator<Item = (&'a str, bool)>,
 ) -> Vec<SpineChapterEntry> {
     let mut out = Vec::new();
-    let known = spine.filter(|(idref, _)| manifest.contains_key(*idref));
+    let known = spine.filter(|(idref, _)| manifest.contains_key(idref));
     for (spine_index, (idref, linear)) in known.enumerate() {
         let item = effective_item(manifest, &manifest[idref]);
         if matches!(
@@ -2752,13 +2819,9 @@ fn media_supported(media: &str) -> bool {
         || media == "application/vnd.ms-opentype"
 }
 
-/// Follow a manifest item's fallback chain to the first item
-/// whose media type is supported. Cycle-safe, depth-capped.
-fn effective_item<'a>(
-    manifest: &'a HashMap<String, ManifestItem>,
-    item: &'a ManifestItem,
-) -> &'a ManifestItem {
-    // Walk the fallback chain once, collecting candidates.
+/// 項目から `fallback` をたどった鎖（先頭は項目自身）。たどるのは最大 16 回で、
+/// 循環と、manifest に無い id で止まる。
+fn fallback_chain<'a>(manifest: &'a Manifest, item: &'a ManifestItem) -> Vec<&'a ManifestItem> {
     let mut chain: Vec<&ManifestItem> = vec![item];
     let mut seen: Vec<&str> = Vec::new();
     let mut current = item;
@@ -2778,6 +2841,17 @@ fn effective_item<'a>(
             None => break,
         }
     }
+    chain
+}
+
+/// Follow a manifest item's fallback chain to the first item
+/// whose media type is supported. Cycle-safe, depth-capped.
+pub(crate) fn effective_item<'a>(
+    manifest: &'a Manifest,
+    item: &'a ManifestItem,
+) -> &'a ManifestItem {
+    // Walk the fallback chain once, collecting candidates.
+    let chain = fallback_chain(manifest, item);
     // XHTML is richer than DTBook/OEB text: when a DTBook (or
     // legacy HTML) item falls back to XHTML, prefer the XHTML.
     if item.media != "application/xhtml+xml" {
@@ -2792,6 +2866,25 @@ fn effective_item<'a>(
         .into_iter()
         .find(|candidate| media_supported(&candidate.media))
         .unwrap_or(item)
+}
+
+/// 表紙の項目の、実際に使う項目。表紙は画像そのものが目的なので、
+/// `effective_item` の「XHTML の代替を優先する」規則（spine の文書向け）は当てず、
+/// 項目自身から `fallback` をたどって最初の対応する画像を返す。
+/// 鎖に画像が無ければ `effective_item` と同じ項目を返す。
+pub(crate) fn cover_effective_item<'a>(
+    manifest: &'a Manifest,
+    item: &'a ManifestItem,
+) -> &'a ManifestItem {
+    fallback_chain(manifest, item)
+        .into_iter()
+        .find(|candidate| {
+            matches!(
+                candidate.media.as_str(),
+                "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/svg+xml"
+            )
+        })
+        .unwrap_or_else(|| effective_item(manifest, item))
 }
 
 /// Parse `rendition:viewport` content (`width=1200, height=1600`).
@@ -2956,7 +3049,7 @@ fn deobfuscate_font(bytes: &mut [u8], algo: Obfuscation, unique_id: &str) {
 fn load_toc<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     opf_path: &str,
-    manifest: &HashMap<String, ManifestItem>,
+    manifest: &Manifest,
     spine_toc: Option<&str>,
     chapters: &[Chapter],
 ) -> (Vec<TocEntry>, Vec<TocEntry>, Vec<TocEntry>) {
@@ -2966,10 +3059,7 @@ fn load_toc<R: Read + Seek>(
     let mut base_path = String::new();
     let mut nav_base = String::new();
 
-    if let Some(item) = manifest
-        .values()
-        .find(|i| i.properties.split_whitespace().any(|p| p == "nav"))
-    {
+    if let Some(item) = manifest.nav_item() {
         let item = effective_item(manifest, item);
         base_path = resolve(opf_path, &item.href);
         nav_base = base_path.clone();
@@ -3042,7 +3132,8 @@ fn resolve_entries(
                 (Some(ci), Some(frag)) => anchors_cache
                     .entry(ci)
                     .or_insert_with(|| {
-                        parse_chapter(&chapters[ci].xhtml, &chapters[ci].href).anchors
+                        // 行き先に要るのは id の文字位置だけなので、本文や意味情報を作らない軽い解析を使う。
+                        parse_chapter_anchors(&chapters[ci].xhtml, &chapters[ci].href)
                     })
                     .get(frag)
                     .copied(),
@@ -3136,14 +3227,15 @@ fn parse_clock_ms(value: &str) -> Option<u64> {
 fn load_media_overlays<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     opf_path: &str,
-    manifest: &HashMap<String, ManifestItem>,
+    manifest: &Manifest,
     chapters: &[Chapter],
     durations: &HashMap<String, u64>,
 ) -> Vec<MediaOverlay> {
     const MAX_OVERLAYS: usize = 1_000;
     const MAX_CLIPS: usize = 100_000;
     let mut overlays = Vec::new();
-    // Deterministic order: by content href.
+    // 決まった順: 本文の href の順。同じ href の項目は manifest に書かれた順
+    // （`sort_by` は安定なので、`values()` の順が保たれる）。
     let mut items: Vec<&ManifestItem> = manifest
         .values()
         .filter(|i| i.media_overlay.is_some())
@@ -3163,8 +3255,9 @@ fn load_media_overlays<R: Read + Seek>(
         };
         let content_href = resolve(opf_path, &effective_item(manifest, item).href);
         let chapter_index = chapters.iter().position(|c| c.href == content_href);
+        // クリップの行き先に要るのは id の文字位置だけなので、軽い解析を使う。
         let anchors =
-            chapter_index.map(|ci| parse_chapter(&chapters[ci].xhtml, &chapters[ci].href).anchors);
+            chapter_index.map(|ci| parse_chapter_anchors(&chapters[ci].xhtml, &chapters[ci].href));
         let mut clips = Vec::new();
         let mut reader = quick_xml::Reader::from_str(&smil);
         let mut text_src: Option<String> = None;
@@ -5158,7 +5251,9 @@ pub(crate) fn parse_blocks_for_layout(
 }
 
 /// 章内の `id -> 文字位置` 対応だけを抽出する。
-/// 要素の親子・兄弟メタデータやインライン経路の複製を省き、リンク先解決を高速化する。
+/// 要素の親子・兄弟メタデータやインライン経路の複製を省き、リンク先の解決
+/// （組版の章内リンク、本を開くときの目次とメディアオーバーレイ）を高速化する。
+/// 返す文字位置は `parse_chapter` の `anchors` と同じ。
 pub(crate) fn parse_chapter_anchors(xhtml: &str, chapter_href: &str) -> HashMap<String, usize> {
     parse_chapter_inner(
         xhtml,
@@ -6251,6 +6346,197 @@ mod tests {
 }
 
 #[cfg(test)]
+mod manifest_order_tests {
+    use super::*;
+    use std::io::Write;
+
+    const CONTAINER: &str = r#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#;
+
+    /// manifest の項目を `items`（OPF にそのまま書く `<item>`）の順で書いた本を開く。
+    fn open_with(name: &str, items: &[String], files: &[(String, String)]) -> Book {
+        let opf = format!(
+            r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>順の本</dc:title></metadata>
+<manifest>
+<item id="c" href="chap.xhtml" media-type="application/xhtml+xml"/>
+{}
+</manifest>
+<spine><itemref idref="c"/></spine>
+</package>"#,
+            items.join("\n")
+        );
+        let mut buf = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            let mut put = |file_name: &str, data: &str| {
+                zip.start_file(file_name, opts).unwrap();
+                zip.write_all(data.as_bytes()).unwrap();
+            };
+            put("META-INF/container.xml", CONTAINER);
+            put("content.opf", &opf);
+            put(
+                "chap.xhtml",
+                r#"<html><body><p class="x">表示の確認</p></body></html>"#,
+            );
+            for (file_name, data) in files {
+                put(file_name, data);
+            }
+            zip.finish().unwrap();
+        }
+        let path =
+            std::env::temp_dir().join(format!("hayate-native-test-{}-{name}", std::process::id()));
+        std::fs::write(&path, buf).unwrap();
+        let book = open(&path).expect("opens");
+        let _ = std::fs::remove_file(path);
+        book
+    }
+
+    fn css_item(id: &str, href: &str) -> String {
+        format!(r#"<item id="{id}" href="{href}" media-type="text/css"/>"#)
+    }
+
+    fn visible(book: &Book) -> bool {
+        let mut engine = crate::Engine::new();
+        let pages = engine.layout(book, &crate::LayoutSettings::default());
+        let text: String = pages
+            .iter()
+            .flat_map(|p| &p.items)
+            .filter_map(|i| match i {
+                crate::DisplayItem::Glyph(g) if !g.annotation => Some(g.ch),
+                _ => None,
+            })
+            .collect();
+        text.contains("表示の確認")
+    }
+
+    #[test]
+    fn manifest_iterates_in_written_order_and_keeps_first_position_of_a_repeated_id() {
+        let item = |href: &str| ManifestItem {
+            href: href.to_string(),
+            media: String::new(),
+            properties: String::new(),
+            fallback: None,
+            media_overlay: None,
+        };
+        let mut manifest = Manifest::default();
+        let ids: Vec<String> = (0..200).map(|i| format!("id{}", (i * 37) % 200)).collect();
+        for id in &ids {
+            manifest.insert(id.clone(), item(&format!("{id}.css")));
+        }
+        manifest.insert(ids[3].clone(), item("replaced.css"));
+        assert_eq!(manifest.len(), 200);
+        let hrefs: Vec<&str> = manifest.values().map(|i| i.href.as_str()).collect();
+        for (position, id) in ids.iter().enumerate() {
+            let expected = if position == 3 {
+                "replaced.css".to_string()
+            } else {
+                format!("{id}.css")
+            };
+            assert_eq!(hrefs[position], expected);
+        }
+        assert_eq!(manifest.get(&ids[3]).unwrap().href, "replaced.css");
+        assert_eq!(manifest[ids[5].as_str()].href, format!("{}.css", ids[5]));
+        assert!(manifest.contains_key("id0") && !manifest.contains_key("none"));
+    }
+
+    #[test]
+    fn css_and_css_files_follow_the_manifest_order_not_a_hash_order() {
+        // 並びを HashMap に頼っていると、項目の数が多いほど、どちらの本も
+        // 書かれた順と一致する見込みは無い（30 個で 30! 分の 1）。
+        let names: Vec<String> = (0..30)
+            .map(|i| format!("css/s{:02}.css", (i * 7) % 30))
+            .collect();
+        let files: Vec<(String, String)> = names
+            .iter()
+            .map(|n| (n.clone(), format!("/* {n} */")))
+            .collect();
+        let forward: Vec<String> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| css_item(&format!("s{i}"), n))
+            .collect();
+        let mut backward = forward.clone();
+        backward.reverse();
+        let mut backward_names = names.clone();
+        backward_names.reverse();
+
+        for (label, items, expected) in [
+            ("forward", &forward, &names),
+            ("backward", &backward, &backward_names),
+        ] {
+            let book = open_with(&format!("css-order-{label}.epub"), items, &files);
+            let hrefs: Vec<&str> = book.css_files.iter().map(|(h, _)| h.as_str()).collect();
+            let expected_hrefs: Vec<&str> = expected.iter().map(String::as_str).collect();
+            assert_eq!(hrefs, expected_hrefs, "{label}: css_files の順");
+            let joined: String = expected.iter().map(|n| format!("/* {n} */\n")).collect();
+            assert_eq!(book.css, joined, "{label}: css の連結の順");
+        }
+    }
+
+    #[test]
+    fn the_stylesheet_written_later_in_the_manifest_wins() {
+        let files = vec![
+            ("a.css".to_string(), ".x{display:none}".to_string()),
+            ("b.css".to_string(), ".x{display:block}".to_string()),
+        ];
+        // 字面の順（a, b）と id の順（b が先）を食い違わせ、manifest の順だけが効くようにする。
+        let a_then_b = [css_item("z1", "a.css"), css_item("y1", "b.css")];
+        let b_then_a = [css_item("y1", "b.css"), css_item("z1", "a.css")];
+        let book = open_with("css-wins-ab.epub", &a_then_b, &files);
+        assert!(visible(&book), "後の b.css（block）が勝つので見える");
+        let book = open_with("css-wins-ba.epub", &b_then_a, &files);
+        assert!(!visible(&book), "後の a.css（none）が勝つので見えない");
+    }
+
+    #[test]
+    fn same_stylesheet_listed_twice_keeps_its_first_position() {
+        let files = vec![
+            ("a.css".to_string(), "/* a */".to_string()),
+            ("b.css".to_string(), "/* b */".to_string()),
+        ];
+        let items = [
+            css_item("a1", "a.css"),
+            css_item("b1", "b.css"),
+            css_item("a2", "a.css"),
+        ];
+        let book = open_with("css-twice.epub", &items, &files);
+        let hrefs: Vec<&str> = book.css_files.iter().map(|(h, _)| h.as_str()).collect();
+        assert_eq!(hrefs, ["a.css", "b.css"]);
+        assert_eq!(book.css, "/* a */\n/* b */\n");
+    }
+
+    #[test]
+    fn first_cover_image_in_the_manifest_is_the_cover() {
+        let png = |id: &str, href: &str| {
+            format!(
+                r#"<item id="{id}" href="{href}" media-type="image/png" properties="cover-image"/>"#
+            )
+        };
+        let files = vec![
+            ("one.png".to_string(), "1".to_string()),
+            ("two.png".to_string(), "2".to_string()),
+        ];
+        let book = open_with(
+            "cover-12.epub",
+            &[png("k1", "one.png"), png("k2", "two.png")],
+            &files,
+        );
+        assert_eq!(book.cover.unwrap().href, "one.png");
+        let book = open_with(
+            "cover-21.epub",
+            &[png("k2", "two.png"), png("k1", "one.png")],
+            &files,
+        );
+        assert_eq!(book.cover.unwrap().href, "two.png");
+    }
+}
+
+#[cfg(test)]
 mod open_error_tests {
     use super::*;
     use std::io::Write;
@@ -7168,6 +7454,197 @@ mod epub_feature_tests {
         assert!(overlay.clips[0].char_offset.is_some());
         // Deobfuscated font restored.
         assert_eq!(book.fonts.get("OEBPS/fonts/obf.ttf"), Some(&plain_font));
+    }
+
+    /// 目次・ランドマーク・ページ一覧・ガイド・メディアオーバーレイの行き先の文字位置が、
+    /// 章を丸ごと解析した `parse_chapter` の `anchors` と同じになる。
+    /// 保存した読書位置と同じ数え方なので、軽い解析に替えても 1 つも変わってはいけない。
+    #[test]
+    fn toc_and_overlay_offsets_match_full_parse() {
+        let container = r#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#;
+        let opf = r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:title>目次の確認</dc:title>
+<dc:identifier id="uid">urn:uuid:12345678-1234-1234-1234-123456789abc</dc:identifier>
+</metadata>
+<manifest>
+<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+<item id="c1" href="chap1.xhtml" media-type="application/xhtml+xml" media-overlay="smil1"/>
+<item id="c2" href="chap2.xhtml" media-type="application/xhtml+xml" media-overlay="smil2"/>
+<item id="smil1" href="chap1.smil" media-type="application/smil+xml"/>
+<item id="smil2" href="chap2.smil" media-type="application/smil+xml"/>
+</manifest>
+<spine><itemref idref="c1"/><itemref idref="c2"/></spine>
+<guide>
+<reference type="text" title="本文" href="chap1.xhtml#p1"/>
+<reference type="notes" title="注" href="chap2.xhtml#a2"/>
+</guide>
+</package>"#;
+        // 断片は、ブロックの先頭・インライン要素・ルビ・画像・表・整形済み・改行・
+        // 数式・コメントの中・template の中・重複・空要素・百分率符号化など、
+        // 位置の数え方が分かれる場所に置く。
+        let chap1 = r#"<html><head><title>x</title></head><body>
+<!-- <p id="ghost">x</p> -->
+<section id="s0"><h1 id="h1">見出し</h1>
+<p id="p1">本文<span id="sp1">強調</span><ruby id="rb1">漢字<rt>かんじ</rt></ruby>と<br id="br1"/>改行</p>
+<p id="p2"><img id="im1" src="a.png" alt="図"/><svg id="sv1"><rect/></svg>後</p>
+<hr id="hr1"/>
+<table id="t1"><tr id="tr1"><td id="td1">セル1</td><td id="td2">セル2</td></tr></table>
+<pre id="pre1">
+line1
+line2</pre>
+<p id="p&#x3042;">日本語の id</p>
+<p id="dup">一</p><p id="dup">二</p>
+<ul id="ul1"><li id="li1">項目1</li><li id="li2">項目2<ul><li id="li3">入れ子</li></ul></li></ul>
+<p>数式<math id="m1"><mi>x</mi><mo>=</mo><mn>1</mn></math>後</p>
+<p><q id="q1">引用</q><wbr id="w1"/>続き<input id="in1" type="text" value="値"/></p>
+<template><p id="tpl1">tpl</p></template>
+<ruby id="rb2">漢<rt>かん</rt>字<rt>じ</rt></ruby>
+<p id="last">おわり</p>
+<div id="empty"></div>
+</section></body></html>"#;
+        let chap2 = r#"<html><body><p id="a1">二章の最初</p><div><div id="nest"><p>入れ子の中</p></div></div><p id="a2">後</p></body></html>"#;
+        let ids1 = [
+            "h1",
+            "sp1",
+            "rb1",
+            "br1",
+            "im1",
+            "sv1",
+            "hr1",
+            "td2",
+            "pre1",
+            "p%E3%81%82",
+            "dup",
+            "li3",
+            "m1",
+            "q1",
+            "in1",
+            "tpl1",
+            "rb2",
+            "last",
+            "empty",
+            "ghost",
+            "nothing",
+        ];
+        let nav_items: String = ids1
+            .iter()
+            .map(|id| format!(r##"<li><a href="chap1.xhtml#{id}">{id}</a></li>"##))
+            .collect();
+        let nav = format!(
+            r##"<html xmlns:epub="http://www.idpf.org/2007/ops"><body>
+<nav epub:type="toc"><ol>
+<li><a href="chap1.xhtml">第一章</a><ol>{nav_items}</ol></li>
+<li><a href="chap2.xhtml#nest">第二章</a></li>
+</ol></nav>
+<nav epub:type="landmarks"><ol><li><a epub:type="bodymatter" href="chap1.xhtml#p1">本文開始</a></li></ol></nav>
+<nav epub:type="page-list"><ol><li><a href="chap1.xhtml#p2">1</a></li><li><a href="chap2.xhtml#a2">2</a></li></ol></nav>
+</body></html>"##
+        );
+        let pars = |doc: &str, ids: &[&str]| -> String {
+            let body: String = ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| {
+                    format!(
+                        r##"<par><text src="{doc}#{id}"/><audio src="audio/a.mp3" clipBegin="{i}s" clipEnd="{}s"/></par>"##,
+                        i + 1
+                    )
+                })
+                .collect();
+            format!(
+                r#"<?xml version="1.0"?><smil xmlns="http://www.w3.org/ns/SMIL"><body><seq>{body}</seq></body></smil>"#
+            )
+        };
+        let smil1 = pars("chap1.xhtml", &ids1);
+        let smil2 = pars("chap2.xhtml", &["a1", "nest", "a2", "nothing"]);
+
+        let bytes = epub_bytes(&[
+            ("META-INF/container.xml", container.as_bytes().to_vec()),
+            ("OEBPS/content.opf", opf.as_bytes().to_vec()),
+            ("OEBPS/nav.xhtml", nav.into_bytes()),
+            ("OEBPS/chap1.xhtml", chap1.as_bytes().to_vec()),
+            ("OEBPS/chap2.xhtml", chap2.as_bytes().to_vec()),
+            ("OEBPS/chap1.smil", smil1.into_bytes()),
+            ("OEBPS/chap2.smil", smil2.into_bytes()),
+        ]);
+        let path =
+            std::env::temp_dir().join(format!("hayate-toc-anchors-{}.epub", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let book = open(&path).expect("opens");
+        let _ = std::fs::remove_file(path);
+
+        let full: Vec<HashMap<String, usize>> = book
+            .chapters
+            .iter()
+            .map(|c| parse_chapter(&c.xhtml, &c.href).anchors)
+            .collect();
+        let expected = |chapter: Option<usize>, fragment: &Option<String>| match (chapter, fragment)
+        {
+            (Some(ci), Some(frag)) => full[ci].get(frag).copied(),
+            (Some(_), None) => Some(0),
+            _ => None,
+        };
+
+        let mut resolved = 0;
+        for entry in book
+            .toc
+            .iter()
+            .chain(&book.landmarks)
+            .chain(&book.page_list)
+        {
+            assert_eq!(
+                entry.char_offset,
+                expected(entry.chapter_index, &entry.fragment),
+                "目次の項目 {:?} の位置",
+                entry.label
+            );
+            resolved += usize::from(entry.char_offset.is_some());
+        }
+        assert!(book.toc.len() > ids1.len(), "目次の項目が足りない");
+        assert!(resolved >= 20, "位置が決まった項目が少ない: {resolved}");
+        for guide in &book.guide {
+            assert_eq!(
+                guide.char_offset,
+                expected(guide.chapter_index, &guide.fragment),
+                "ガイド {:?} の位置",
+                guide.title
+            );
+        }
+        assert_eq!(book.guide.len(), 2);
+        assert!(book.guide.iter().all(|g| g.char_offset.is_some()));
+
+        assert_eq!(book.media_overlays.len(), 2);
+        let mut clips = 0;
+        for overlay in &book.media_overlays {
+            for clip in &overlay.clips {
+                assert_eq!(
+                    clip.char_offset,
+                    expected(overlay.chapter_index, &clip.fragment),
+                    "クリップ {:?} の位置",
+                    clip.fragment
+                );
+                clips += usize::from(clip.char_offset.is_some());
+            }
+        }
+        assert!(clips >= 20, "位置が決まったクリップが少ない: {clips}");
+        // 見つからない id と、コメントの中の id は位置を持たない。
+        let nothing = book.media_overlays[0]
+            .clips
+            .iter()
+            .find(|c| c.fragment.as_deref() == Some("nothing"))
+            .unwrap();
+        assert_eq!(nothing.char_offset, None);
+        let ghost = book
+            .toc
+            .iter()
+            .find(|e| e.fragment.as_deref() == Some("ghost"))
+            .unwrap();
+        assert_eq!(ghost.char_offset, None);
     }
 }
 

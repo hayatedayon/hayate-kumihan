@@ -2388,6 +2388,27 @@ mod layout_tests {
     }
 
     #[test]
+    fn returned_pages_carry_no_spare_capacity() {
+        // 複数ページにまたがる本文とリンクを組み、返すページの配列に
+        // 余りの容量が残らないことを確かめる。
+        let mut engine = Engine::new();
+        let body = "<p>これは詰めた後の容量を確かめる本文です。<a href=\"https://example.com/\">リンク</a>を含みます。</p>"
+            .repeat(60);
+        let book = book(vec![&format!("<html><body>{body}</body></html>")], true);
+        let pages = engine.layout(&book, &small_settings());
+        assert!(pages.len() > 1, "本文が複数ページにまたがる");
+        assert!(pages.iter().any(|p| !p.links.is_empty()));
+        for page in &pages {
+            assert_eq!(page.items.capacity(), page.items.len());
+            assert_eq!(page.links.capacity(), page.links.len());
+        }
+        let cached = engine.layout_chapter(&book, 0, &small_settings());
+        for page in &cached {
+            assert_eq!(page.items.capacity(), page.items.len());
+        }
+    }
+
+    #[test]
     fn ruby_reading_is_smaller_and_offset() {
         let mut engine = Engine::new();
         let book = book(
