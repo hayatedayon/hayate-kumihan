@@ -1548,13 +1548,27 @@ mod tests {
 
     #[test]
     fn a_line_of_unclosed_marks_is_converted_in_linear_time() {
-        for mark in ["※［＃", "［＃", "《", "｜漢《かん》"] {
-            let line = mark.repeat(60_000);
-            let start = std::time::Instant::now();
-            let html = one(&line);
-            let took = start.elapsed();
-            assert!(!html.is_empty());
-            assert!(took < std::time::Duration::from_secs(5), "{mark}: {took:?}");
+        // 記号ごとに、小さい方の測定（`times` 回の変換の合計）が手元のデバッグビルドで 100 ミリ秒ほどになる回数にする。
+        for (mark, count, times) in [
+            ("※［＃", 50_000, 10),
+            ("［＃", 60_000, 10),
+            ("《", 200_000, 6),
+            ("｜漢《かん》", 40_000, 3),
+        ] {
+            crate::test_scaling::assert_not_quadratic(
+                &format!("閉じない記号 {mark}"),
+                count,
+                |n| {
+                    let line = mark.repeat(n);
+                    crate::test_scaling::repeat_timed(times, || {
+                        let start = std::time::Instant::now();
+                        let html = one(&line);
+                        let took = start.elapsed();
+                        assert!(!html.is_empty());
+                        took
+                    })
+                },
+            );
         }
     }
 

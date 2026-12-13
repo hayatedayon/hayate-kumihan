@@ -9660,11 +9660,21 @@ mod hyphen_tests {
     #[test]
     fn very_long_words_are_scanned_in_linear_time() {
         // 残りを `String` に集めていた頃は、10 万字の語に 1 分近くかかった（二次時間）。
-        let word = "hyphenation".repeat(10_000);
-        let started = std::time::Instant::now();
-        let found = points(&word);
-        assert!(!found.is_empty());
-        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+        crate::test_scaling::assert_not_quadratic(
+            "語の長さ（ハイフンの位置）",
+            3_000,
+            |repeats| {
+                let word = "hyphenation".repeat(repeats);
+                // 小さい方の測定が手元のデバッグビルドで 100 ミリ秒ほどになる回数。
+                crate::test_scaling::repeat_timed(7, || {
+                    let started = std::time::Instant::now();
+                    let found = points(&word);
+                    let took = started.elapsed();
+                    assert!(!found.is_empty());
+                    took
+                })
+            },
+        );
         // 接尾辞の判定が、語の終わりの手前でも正しい。
         assert_eq!(points("hyphenation"), vec![7]);
     }

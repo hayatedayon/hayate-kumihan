@@ -3673,11 +3673,14 @@ mod tests {
 
     #[test]
     fn nested_tex_commands_stay_linear() {
-        let text = format!("{}x{}", "\\textbf{".repeat(20_000), "}".repeat(20_000));
-        let start = std::time::Instant::now();
-        let out = markup_inline(&text, MarkupKind::Tex);
-        assert!(out.len() < text.len() * 8, "{} バイト", out.len());
-        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+        crate::test_scaling::assert_not_quadratic("入れ子の TeX の命令", 10_000, |depth| {
+            let text = format!("{}x{}", "\\textbf{".repeat(depth), "}".repeat(depth));
+            let start = std::time::Instant::now();
+            let out = markup_inline(&text, MarkupKind::Tex);
+            let took = start.elapsed();
+            assert!(out.len() < text.len() * 8, "{} バイト", out.len());
+            took
+        });
         let begins = "\\begin{".repeat(60_000);
         let out = markup_inline(&begins, MarkupKind::Tex);
         assert!(out.len() < begins.len() * 8, "{} バイト", out.len());

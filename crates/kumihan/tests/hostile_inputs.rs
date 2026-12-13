@@ -115,29 +115,40 @@ fn pdf_outline_that_points_at_itself_finishes_quickly() {
 fn chapter_full_of_unclosed_style_tags_opens_in_linear_time() {
     // 閉じない `<style>` の繰り返し。ZIP の中では小さいが、章は数 MiB になる。
     // 以前は、見つかるたびに残り全体を複写して探したので、二次時間になった。
-    let body = "<style>".repeat(1 << 19);
-    let epub = single_chapter_epub("t", "", &body);
-    let file = TempBook::new("style-open", "epub", &epub);
-    let started = std::time::Instant::now();
-    let book = hayate_kumihan::Engine::new().open_book(&file.0);
-    assert!(book.is_ok(), "{:?}", book.err());
-    // 開く処理だけを測る。以前は 3.5 MiB で数分かかった。
-    assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+    scaling::assert_not_quadratic("閉じない style の数（開く）", 1 << 18, |count| {
+        let body = "<style>".repeat(count);
+        let epub = single_chapter_epub("t", "", &body);
+        let file = TempBook::new("style-open", "epub", &epub);
+        // 開く処理だけを測る。小さい方の測定が手元のデバッグビルドで 100 ミリ秒ほどになる回数だけ開く。
+        scaling::repeat_timed(3, || {
+            let started = std::time::Instant::now();
+            let book = hayate_kumihan::Engine::new().open_book(&file.0);
+            let took = started.elapsed();
+            assert!(book.is_ok(), "{:?}", book.err());
+            took
+        })
+    });
 }
 
 #[test]
 fn many_closed_script_and_style_elements_are_read_in_linear_time() {
-    let body = "<style></style><script></script>".repeat(1 << 16);
-    let epub = single_chapter_epub("t", "", &format!("{body}<p>本文です。</p>"));
-    let file = TempBook::new("style-closed", "epub", &epub);
-    let book = hayate_kumihan::Engine::new()
-        .open_book(&file.0)
-        .expect("開ける");
     // 文字位置の数え方（保存した記録の意味）に使う関数も、閉じた script・style を線形で読む。
-    let started = std::time::Instant::now();
-    let text = hayate_kumihan::reader_chapter_text(&book.chapters[0]);
-    assert!(text.contains("本文です。"));
-    assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+    scaling::assert_not_quadratic("閉じた script・style の数", 1 << 14, |pairs| {
+        let body = "<style></style><script></script>".repeat(pairs);
+        let epub = single_chapter_epub("t", "", &format!("{body}<p>本文です。</p>"));
+        let file = TempBook::new("style-closed", "epub", &epub);
+        let book = hayate_kumihan::Engine::new()
+            .open_book(&file.0)
+            .expect("開ける");
+        // 小さい方の測定が手元のデバッグビルドで 100 ミリ秒ほどになる回数だけ読む。
+        scaling::repeat_timed(2, || {
+            let started = std::time::Instant::now();
+            let text = hayate_kumihan::reader_chapter_text(&book.chapters[0]);
+            let took = started.elapsed();
+            assert!(text.contains("本文です。"));
+            took
+        })
+    });
 }
 
 #[test]
@@ -504,10 +515,25 @@ fn paragraph_separators_in_plain_text_formats_do_not_stop_the_layout() {
     }
 }
 
+/// 本を開いて組み、組めたことを確かめて、かかった時間を返す。
+fn timed_layout(
+    tag: &str,
+    body: &str,
+    head: &str,
+    settings: &LayoutSettings,
+) -> std::time::Duration {
+    let epub = single_chapter_epub("t", head, body);
+    let (book, pages, errors, took) = open_and_layout(tag, "epub", &epub, settings);
+    assert!(book.is_ok(), "{tag}: {:?}", book.err());
+    assert!(errors.is_empty(), "{tag}: {errors:?}");
+    assert!(!pages.is_empty(), "{tag}: 0 ページ");
+    took
+}
+
 /// 行の多い表の組版にかかる時間が、行の数の 2 乗で増えない（行ごとに全部のセルを調べ直さない）。
+/// 行の数を 2 倍にしたときの時間の比で確かめる（`test_scaling.rs`）。
 #[test]
 fn a_table_with_many_rows_is_laid_out_in_reasonable_time() {
-    let rows = "<tr><td>x</td><td>y</td></tr>".repeat(20_000);
     for (writing, settings) in [
         ("horizontal", small_settings()),
         (
@@ -518,31 +544,27 @@ fn a_table_with_many_rows_is_laid_out_in_reasonable_time() {
             },
         ),
     ] {
-        let epub = single_chapter_epub("t", "", &format!("<table>{rows}</table>"));
-        let (book, pages, errors, took) = open_and_layout("many-rows", "epub", &epub, &settings);
-        assert!(book.is_ok());
-        assert!(errors.is_empty(), "{writing}: {errors:?}");
-        assert!(!pages.is_empty());
-        assert!(
-            took < std::time::Duration::from_secs(10),
-            "{writing}: 2 万行の表に {took:?} かかった"
-        );
+        scaling::assert_not_quadratic(&format!("表の行数（{writing}）"), 8_000, |rows| {
+            let body = format!(
+                "<table>{}</table>",
+                "<tr><td>x</td><td>y</td></tr>".repeat(rows)
+            );
+            timed_layout("many-rows", &body, "", &settings)
+        });
     }
 }
 
 /// colspan のセルが多い、列の非常に多い表が、列の数 × セルの数の時間にならない。
 #[test]
 fn a_table_with_very_many_columns_is_laid_out_in_reasonable_time() {
-    let cells = "<td colspan=\"64\">x</td>".repeat(3_000);
-    let epub = single_chapter_epub("t", "", &format!("<table><tr>{cells}</tr></table>"));
-    let (book, pages, errors, took) =
-        open_and_layout("many-columns", "epub", &epub, &small_settings());
-    assert!(book.is_ok());
-    assert!(errors.is_empty(), "{errors:?}");
-    assert!(!pages.is_empty());
-    assert!(
-        took < std::time::Duration::from_secs(8),
-        "19.2 万列の表に {took:?} かかった"
+    scaling::assert_not_quadratic(
+        "表の列数（colspan=64 のセルの数）",
+        1_000,
+        |cells| {
+            let cells = "<td colspan=\"64\">x</td>".repeat(cells);
+            let body = format!("<table><tr>{cells}</tr></table>");
+            timed_layout("many-columns", &body, "", &small_settings())
+        },
     );
 }
 
@@ -550,35 +572,39 @@ fn nested(open: &str, close: &str, depth: usize) -> String {
     format!("{}x{}", open.repeat(depth), close.repeat(depth))
 }
 
-/// 入れ子の箱を深く重ねても、章の組版にかかる時間が深さの 2 乗で増えない。
+/// 入れ子の箱を深く重ねても、章の組版にかかる時間が、同じ数の箱を平らに並べた章の 30 倍を超えない。
+/// 祖先の経路は 256 要素までしか数えないので、深さを 2 倍にして比べる方法では、直す前の遅さ
+/// （`dl` 300 段が平らな章の約 280 倍、`details` 800 段が約 410 倍）が見えない。同じ数の箱を平らに並べた章を物差しにする。
+/// 直した後の比は、`dl` が約 7 倍、`details` が約 8 倍。
 #[test]
 fn deeply_nested_definition_lists_are_laid_out_in_reasonable_time() {
-    let body = nested("<dl><dt>x</dt><dd>", "</dd></dl>", 300);
-    let epub = single_chapter_epub("t", "", &body);
-    let (book, pages, errors, took) =
-        open_and_layout("nested-dl", "epub", &epub, &small_settings());
-    assert!(book.is_ok());
-    assert!(errors.is_empty(), "{errors:?}");
-    assert!(!pages.is_empty());
-    assert!(
-        took < std::time::Duration::from_secs(8),
-        "300 段の dl に {took:?} かかった"
+    scaling::assert_within_factor(
+        "dl 300 段と、平らな dl 300 個",
+        30.0,
+        || {
+            let body = nested("<dl><dt>x</dt><dd>", "</dd></dl>", 300);
+            timed_layout("nested-dl", &body, "", &small_settings())
+        },
+        || {
+            let body = "<dl><dt>x</dt><dd>x</dd></dl>".repeat(300);
+            timed_layout("flat-dl", &body, "", &small_settings())
+        },
     );
-    eprintln!("nested dl 300: {took:?}");
 }
 
 #[test]
 fn deeply_nested_details_are_laid_out_in_reasonable_time() {
-    let body = nested("<details><summary>x</summary>", "</details>", 800);
-    let epub = single_chapter_epub("t", "", &body);
-    let (book, pages, errors, took) =
-        open_and_layout("nested-details", "epub", &epub, &small_settings());
-    assert!(book.is_ok());
-    assert!(errors.is_empty(), "{errors:?}");
-    assert!(!pages.is_empty());
-    assert!(
-        took < std::time::Duration::from_secs(8),
-        "800 段の details に {took:?} かかった"
+    scaling::assert_within_factor(
+        "details 800 段と、平らな details 800 個",
+        30.0,
+        || {
+            let body = nested("<details><summary>x</summary>", "</details>", 800);
+            timed_layout("nested-details", &body, "", &small_settings())
+        },
+        || {
+            let body = "<details><summary>x</summary>x</details>".repeat(800);
+            timed_layout("flat-details", &body, "", &small_settings())
+        },
     );
 }
 
@@ -622,8 +648,11 @@ fn many_nth_child_of_rules_are_matched_in_reasonable_time() {
     assert!(book.is_ok());
     assert!(errors.is_empty(), "{errors:?}");
     assert!(!pages.is_empty());
+    // 兄弟の数の 2 乗は数えるものの性質で、2 倍にした時間の比では確かめられない。
+    // 止まらないことは、1 章の照合の仕事量の上限（`MAX_MATCH_WORK_PER_CHAPTER`）が受け持つ。
+    // 手元のデバッグビルドで 1.5 秒かかるので、遅い CI でも落ちない上限にする。
     assert!(
-        took < std::time::Duration::from_secs(8),
+        took < std::time::Duration::from_secs(30),
         "300 規則・兄弟 150 に {took:?} かかった"
     );
     eprintln!("nth-of: {took:?}");

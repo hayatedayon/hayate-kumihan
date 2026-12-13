@@ -7441,13 +7441,15 @@ mod tests {
 
     #[test]
     fn many_empty_at_rules_are_skipped_in_linear_time() {
-        let css = format!("{}p {{ color: red; }}", "@a{}".repeat(250_000));
-        let start = std::time::Instant::now();
-        let sheet = StyleSheet::parse(&css);
-        let took = start.elapsed();
-        let path = vec![elem("body", None), elem("p", None)];
-        assert_eq!(sheet.resolve_path(&path, &ctx()).color, [255, 0, 0, 255]);
-        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+        crate::test_scaling::assert_not_quadratic("空の at 規則の数", 125_000, |n| {
+            let css = format!("{}p {{ color: red; }}", "@a{}".repeat(n));
+            let start = std::time::Instant::now();
+            let sheet = StyleSheet::parse(&css);
+            let took = start.elapsed();
+            let path = vec![elem("body", None), elem("p", None)];
+            assert_eq!(sheet.resolve_path(&path, &ctx()).color, [255, 0, 0, 255]);
+            took
+        });
     }
 
     #[test]
