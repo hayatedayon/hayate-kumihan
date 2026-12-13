@@ -49,8 +49,10 @@ const MAX_DOM_NODES: usize = 1_000_000;
 /// Generate the CFI for a chapter + char offset position.
 /// Offsets past the chapter end clamp to the end.
 pub fn cfi_for_position(book: &Book, chapter_index: usize, char_offset: usize) -> Option<String> {
-    let point = point_for_position(book, chapter_index, char_offset)?;
-    Some(format!("epubcfi({})", format_components(&point)))
+    crate::epub::guarded_default(|| {
+        let point = point_for_position(book, chapter_index, char_offset)?;
+        Some(format!("epubcfi({})", format_components(&point)))
+    })
 }
 
 /// Generate the CFI for a position with a text assertion:
@@ -65,88 +67,96 @@ pub fn cfi_for_position_with_text_assertion(
     char_offset: usize,
     context_chars: usize,
 ) -> Option<String> {
-    let mut point = point_for_position(book, chapter_index, char_offset)?;
-    let chapter = book.chapters.get(chapter_index)?;
-    let plain = crate::epub::chapter_plain_text(chapter);
-    let chars: Vec<char> = plain.chars().collect();
-    let offset = char_offset.min(chars.len());
-    let context = context_chars.min(64);
-    let before: String = chars[offset.saturating_sub(context)..offset]
-        .iter()
-        .collect();
-    let after: String = chars[offset..(offset + context).min(chars.len())]
-        .iter()
-        .collect();
-    if let Some(Component::Offset(n)) = point.last() {
-        let n = *n;
-        let last = point.len() - 1;
-        point[last] = Component::TextOffset {
-            offset: n,
-            before,
-            after,
-        };
-    }
-    Some(format!("epubcfi({})", format_components(&point)))
+    crate::epub::guarded_default(|| {
+        let mut point = point_for_position(book, chapter_index, char_offset)?;
+        let chapter = book.chapters.get(chapter_index)?;
+        let plain = crate::epub::chapter_plain_text(chapter);
+        let chars: Vec<char> = plain.chars().collect();
+        let offset = char_offset.min(chars.len());
+        let context = context_chars.min(64);
+        let before: String = chars[offset.saturating_sub(context)..offset]
+            .iter()
+            .collect();
+        let after: String = chars[offset..(offset + context).min(chars.len())]
+            .iter()
+            .collect();
+        if let Some(Component::Offset(n)) = point.last() {
+            let n = *n;
+            let last = point.len() - 1;
+            point[last] = Component::TextOffset {
+                offset: n,
+                before,
+                after,
+            };
+        }
+        Some(format!("epubcfi({})", format_components(&point)))
+    })
 }
 
 /// Generate a range CFI between two positions. Endpoints are
 /// ordered automatically when given backwards.
 pub fn cfi_for_range(book: &Book, start: CfiPosition, end: CfiPosition) -> Option<String> {
-    let (start, end) =
-        if (end.chapter_index, end.char_offset) < (start.chapter_index, start.char_offset) {
-            (end, start)
-        } else {
-            (start, end)
-        };
-    let a = point_for_position(book, start.chapter_index, start.char_offset)?;
-    let b = point_for_position(book, end.chapter_index, end.char_offset)?;
-    // Longest common prefix, but never absorb a terminating
-    // offset into the parent: offsets stay in the local paths.
-    let mut common = 0usize;
-    while common < a.len()
-        && common < b.len()
-        && a[common] == b[common]
-        && !matches!(
-            a[common],
-            Component::Offset(_) | Component::TextOffset { .. }
-        )
-    {
-        common += 1;
-    }
-    // The parent must at least address the spine element so the
-    // local paths stay unambiguous across chapters.
-    let common = common.max(1).min(a.len()).min(b.len());
-    Some(format!(
-        "epubcfi({},{},{})",
-        format_components(&a[..common]),
-        format_components(&a[common..]),
-        format_components(&b[common..])
-    ))
+    crate::epub::guarded_default(|| {
+        let (start, end) =
+            if (end.chapter_index, end.char_offset) < (start.chapter_index, start.char_offset) {
+                (end, start)
+            } else {
+                (start, end)
+            };
+        let a = point_for_position(book, start.chapter_index, start.char_offset)?;
+        let b = point_for_position(book, end.chapter_index, end.char_offset)?;
+        // Longest common prefix, but never absorb a terminating
+        // offset into the parent: offsets stay in the local paths.
+        let mut common = 0usize;
+        while common < a.len()
+            && common < b.len()
+            && a[common] == b[common]
+            && !matches!(
+                a[common],
+                Component::Offset(_) | Component::TextOffset { .. }
+            )
+        {
+            common += 1;
+        }
+        // The parent must at least address the spine element so the
+        // local paths stay unambiguous across chapters.
+        let common = common.max(1).min(a.len()).min(b.len());
+        Some(format!(
+            "epubcfi({},{},{})",
+            format_components(&a[..common]),
+            format_components(&a[common..]),
+            format_components(&b[common..])
+        ))
+    })
 }
 
 /// Resolve a point CFI to a chapter + char offset position.
 /// Range CFIs resolve to their start point.
 pub fn resolve_cfi(book: &Book, cfi: &str) -> Option<CfiPosition> {
-    let (start, _) = parse_cfi(cfi)?;
-    resolve_point(book, &start)
+    crate::epub::guarded_default(|| {
+        let (start, _) = parse_cfi(cfi)?;
+        resolve_point(book, &start)
+    })
 }
 
 /// Resolve a range CFI. A point CFI resolves to an empty range
 /// at that point.
 pub fn resolve_cfi_range(book: &Book, cfi: &str) -> Option<CfiRange> {
-    let (start, end) = parse_cfi(cfi)?;
-    let start = resolve_point(book, &start)?;
-    let end = match &end {
-        Some(end) => resolve_point(book, end)?,
-        None => start,
-    };
-    let (start, end) =
-        if (end.chapter_index, end.char_offset) < (start.chapter_index, start.char_offset) {
-            (end, start)
-        } else {
-            (start, end)
+    crate::epub::guarded_default(|| {
+        let (start, end) = parse_cfi(cfi)?;
+        let start = resolve_point(book, &start)?;
+        let end = match &end {
+            Some(end) => resolve_point(book, end)?,
+            None => start,
         };
-    Some(CfiRange { start, end })
+        let (start, end) =
+            if (end.chapter_index, end.char_offset) < (start.chapter_index, start.char_offset) {
+                (end, start)
+            } else {
+                (start, end)
+            };
+        Some(CfiRange { start, end })
+    })
 }
 
 // ----------------------------------------------------------------
@@ -599,12 +609,7 @@ fn parse_attrs(tag: &str) -> Vec<(String, String)> {
                 value = tag[value_start..i].to_string();
             }
         }
-        if value.len() > 8192 {
-            value.truncate(8192);
-            while !value.is_char_boundary(value.len()) {
-                value.pop();
-            }
-        }
+        crate::epub::truncate_to_char_boundary(&mut value, 8192);
         if !name.is_empty() {
             attrs.push((name, decode_entities(&value)));
         }

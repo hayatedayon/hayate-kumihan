@@ -288,64 +288,66 @@ pub struct PageLabel {
 /// page-list where declared (numeric labels increment across
 /// unlisted pages), sequential numbers elsewhere.
 pub fn page_labels(book: &Book, pages: &[Page]) -> Vec<PageLabel> {
-    // (chapter, offset, label) in document order.
-    let mut breaks: Vec<(usize, usize, String)> = book
-        .page_list
-        .iter()
-        .filter_map(|entry| {
-            Some((
-                entry.chapter_index?,
-                entry.char_offset.unwrap_or(0),
-                entry.label.clone(),
-            ))
-        })
-        .collect();
-    breaks.sort_by_key(|(chapter, offset, _)| (*chapter, *offset));
+    crate::epub::guarded_default(|| {
+        // (chapter, offset, label) in document order.
+        let mut breaks: Vec<(usize, usize, String)> = book
+            .page_list
+            .iter()
+            .filter_map(|entry| {
+                Some((
+                    entry.chapter_index?,
+                    entry.char_offset.unwrap_or(0),
+                    entry.label.clone(),
+                ))
+            })
+            .collect();
+        breaks.sort_by_key(|(chapter, offset, _)| (*chapter, *offset));
 
-    pages
-        .iter()
-        .enumerate()
-        .map(|(page_index, page)| {
-            // Latest break at or before this page's last char.
-            let page_end = page.char_end.saturating_sub(1).max(page.char_start);
-            let applicable = breaks
-                .iter()
-                .enumerate()
-                .rfind(|(_, (chapter, offset, _))| {
-                    (*chapter, *offset) <= (page.chapter_index, page_end)
-                });
-            match applicable {
-                Some((break_index, (_, _, print))) => {
-                    // Pages since the break's own page increment
-                    // a trailing number in the print label.
-                    let break_page = pages.iter().position(|p| {
-                        let (chapter, offset, _) = &breaks[break_index];
-                        p.chapter_index == *chapter
-                            && *offset >= p.char_start
-                            && (*offset < p.char_end || p.char_end == p.char_start)
+        pages
+            .iter()
+            .enumerate()
+            .map(|(page_index, page)| {
+                // Latest break at or before this page's last char.
+                let page_end = page.char_end.saturating_sub(1).max(page.char_start);
+                let applicable = breaks
+                    .iter()
+                    .enumerate()
+                    .rfind(|(_, (chapter, offset, _))| {
+                        (*chapter, *offset) <= (page.chapter_index, page_end)
                     });
-                    let delta = break_page.map(|bp| page_index.saturating_sub(bp));
-                    let label = match delta {
-                        Some(0) | None => print.clone(),
-                        Some(delta) => increment_label(print, delta)
-                            .unwrap_or_else(|| (page_index + 1).to_string()),
-                    };
-                    PageLabel {
-                        page_index,
-                        label,
-                        print_label: Some(print.clone()),
-                        source: PageLabelSource::Print,
+                match applicable {
+                    Some((break_index, (_, _, print))) => {
+                        // Pages since the break's own page increment
+                        // a trailing number in the print label.
+                        let break_page = pages.iter().position(|p| {
+                            let (chapter, offset, _) = &breaks[break_index];
+                            p.chapter_index == *chapter
+                                && *offset >= p.char_start
+                                && (*offset < p.char_end || p.char_end == p.char_start)
+                        });
+                        let delta = break_page.map(|bp| page_index.saturating_sub(bp));
+                        let label = match delta {
+                            Some(0) | None => print.clone(),
+                            Some(delta) => increment_label(print, delta)
+                                .unwrap_or_else(|| (page_index + 1).to_string()),
+                        };
+                        PageLabel {
+                            page_index,
+                            label,
+                            print_label: Some(print.clone()),
+                            source: PageLabelSource::Print,
+                        }
                     }
+                    None => PageLabel {
+                        page_index,
+                        label: (page_index + 1).to_string(),
+                        print_label: None,
+                        source: PageLabelSource::Sequential,
+                    },
                 }
-                None => PageLabel {
-                    page_index,
-                    label: (page_index + 1).to_string(),
-                    print_label: None,
-                    source: PageLabelSource::Sequential,
-                },
-            }
-        })
-        .collect()
+            })
+            .collect()
+    })
 }
 
 /// Add `delta` to a trailing integer in a label (`12` -> `14`,
@@ -587,10 +589,12 @@ const MAX_SPEECH_CHARS: usize = 120;
 
 /// Split one chapter's plain text into sentences.
 pub fn speech_segments(book: &Book, chapter_index: usize) -> Vec<SpeechSegment> {
-    let Some(chapter) = book.chapters.get(chapter_index) else {
-        return Vec::new();
-    };
-    speech_segments_text(&chapter_plain_text(chapter), chapter_index)
+    crate::epub::guarded_default(|| {
+        let Some(chapter) = book.chapters.get(chapter_index) else {
+            return Vec::new();
+        };
+        speech_segments_text(&chapter_plain_text(chapter), chapter_index)
+    })
 }
 
 /// Sentence-split plain text (Japanese and English
@@ -598,79 +602,81 @@ pub fn speech_segments(book: &Book, chapter_index: usize) -> Vec<SpeechSegment> 
 /// sentence, decimals and ellipses not treated as ends,
 /// paragraph breaks end sentences).
 pub fn speech_segments_text(plain: &str, chapter_index: usize) -> Vec<SpeechSegment> {
-    let chars: Vec<char> = plain.chars().collect();
-    let mut segments = Vec::new();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    let push = |segments: &mut Vec<SpeechSegment>, from: usize, to: usize| {
-        // Trim surrounding whitespace, adjusting offsets.
-        let mut from = from;
-        let mut to = to;
-        while from < to && chars[from].is_whitespace() {
-            from += 1;
-        }
-        while to > from && chars[to - 1].is_whitespace() {
-            to -= 1;
-        }
-        if from < to {
-            segments.push(SpeechSegment {
-                chapter_index,
-                char_start: from,
-                char_end: to,
-                text: chars[from..to].iter().collect(),
-            });
-        }
-    };
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '\n' {
-            push(&mut segments, start, i);
-            start = i + 1;
-            i += 1;
-            continue;
-        }
-        let sentence_end = match c {
-            '。' | '！' | '？' | '!' | '?' => true,
-            '.' => {
-                // Not a decimal point or ellipsis.
-                let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
-                let next_digit = chars.get(i + 1).is_some_and(|n| n.is_ascii_digit());
-                let next_dot = chars.get(i + 1) == Some(&'.');
-                !(prev_digit && next_digit) && !next_dot
+    crate::epub::guarded_default(|| {
+        let chars: Vec<char> = plain.chars().collect();
+        let mut segments = Vec::new();
+        let mut start = 0usize;
+        let mut i = 0usize;
+        let push = |segments: &mut Vec<SpeechSegment>, from: usize, to: usize| {
+            // Trim surrounding whitespace, adjusting offsets.
+            let mut from = from;
+            let mut to = to;
+            while from < to && chars[from].is_whitespace() {
+                from += 1;
             }
-            '…' => {
-                // Ellipsis ends a sentence only before a break
-                // or a closing quote followed by one.
-                matches!(chars.get(i + 1), None | Some('\n'))
+            while to > from && chars[to - 1].is_whitespace() {
+                to -= 1;
             }
-            _ => false,
+            if from < to {
+                segments.push(SpeechSegment {
+                    chapter_index,
+                    char_start: from,
+                    char_end: to,
+                    text: chars[from..to].iter().collect(),
+                });
+            }
         };
-        if sentence_end {
-            // Absorb closing quotes/brackets and repeated marks.
-            let mut end = i + 1;
-            while end < chars.len()
-                && matches!(
-                    chars[end],
-                    '」' | '』' | '）' | ')' | '】' | '"' | '\'' | '！' | '？' | '!' | '?'
-                )
-            {
-                end += 1;
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '\n' {
+                push(&mut segments, start, i);
+                start = i + 1;
+                i += 1;
+                continue;
             }
-            push(&mut segments, start, end);
-            start = end;
-            i = end;
-            continue;
+            let sentence_end = match c {
+                '。' | '！' | '？' | '!' | '?' => true,
+                '.' => {
+                    // Not a decimal point or ellipsis.
+                    let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
+                    let next_digit = chars.get(i + 1).is_some_and(|n| n.is_ascii_digit());
+                    let next_dot = chars.get(i + 1) == Some(&'.');
+                    !(prev_digit && next_digit) && !next_dot
+                }
+                '…' => {
+                    // Ellipsis ends a sentence only before a break
+                    // or a closing quote followed by one.
+                    matches!(chars.get(i + 1), None | Some('\n'))
+                }
+                _ => false,
+            };
+            if sentence_end {
+                // Absorb closing quotes/brackets and repeated marks.
+                let mut end = i + 1;
+                while end < chars.len()
+                    && matches!(
+                        chars[end],
+                        '」' | '』' | '）' | ')' | '】' | '"' | '\'' | '！' | '？' | '!' | '?'
+                    )
+                {
+                    end += 1;
+                }
+                push(&mut segments, start, end);
+                start = end;
+                i = end;
+                continue;
+            }
+            // Over-long sentence: split at the last clause boundary
+            // within the limit.
+            if i - start >= MAX_SPEECH_CHARS && matches!(c, '、' | '，' | ',' | '；' | ';') {
+                push(&mut segments, start, i + 1);
+                start = i + 1;
+            }
+            i += 1;
         }
-        // Over-long sentence: split at the last clause boundary
-        // within the limit.
-        if i - start >= MAX_SPEECH_CHARS && matches!(c, '、' | '，' | ',' | '；' | ';') {
-            push(&mut segments, start, i + 1);
-            start = i + 1;
-        }
-        i += 1;
-    }
-    push(&mut segments, start, chars.len());
-    segments
+        push(&mut segments, start, chars.len());
+        segments
+    })
 }
 
 // ---------------------------------------------------------------- dictionary
@@ -701,27 +707,29 @@ pub fn dictionary_context(
     char_end: usize,
     context_chars: usize,
 ) -> Option<DictionaryContext> {
-    let chapter = book.chapters.get(chapter_index)?;
-    let plain: Vec<char> = chapter_plain_text(chapter).chars().collect();
-    let (lo, hi) = (
-        char_start.min(char_end).min(plain.len()),
-        char_start.max(char_end).min(plain.len()),
-    );
-    let context_start = lo.saturating_sub(context_chars);
-    let context_end = (hi + context_chars).min(plain.len());
-    let selected: String = plain[lo..hi].iter().collect();
-    let before: String = plain[context_start..lo].iter().collect();
-    let after: String = plain[hi..context_end].iter().collect();
-    Some(DictionaryContext {
-        chapter_index,
-        selection_start: lo,
-        selection_end: hi,
-        context: format!("{before}{selected}{after}"),
-        selected,
-        before,
-        after,
-        context_start,
-        context_end,
+    crate::epub::guarded_default(|| {
+        let chapter = book.chapters.get(chapter_index)?;
+        let plain: Vec<char> = chapter_plain_text(chapter).chars().collect();
+        let (lo, hi) = (
+            char_start.min(char_end).min(plain.len()),
+            char_start.max(char_end).min(plain.len()),
+        );
+        let context_start = lo.saturating_sub(context_chars);
+        let context_end = (hi + context_chars).min(plain.len());
+        let selected: String = plain[lo..hi].iter().collect();
+        let before: String = plain[context_start..lo].iter().collect();
+        let after: String = plain[hi..context_end].iter().collect();
+        Some(DictionaryContext {
+            chapter_index,
+            selection_start: lo,
+            selection_end: hi,
+            context: format!("{before}{selected}{after}"),
+            selected,
+            before,
+            after,
+            context_start,
+            context_end,
+        })
     })
 }
 
@@ -1094,12 +1102,14 @@ pub fn tidy_excerpt(text: &str, max_chars: usize) -> String {
 /// its chapter, for telling bookmarks apart in a list.
 /// Ruby readings are excluded, as in every offset here.
 pub fn page_excerpt(book: &Book, chapter_index: usize, char_offset: usize) -> String {
-    let Some(chapter) = book.chapters.get(chapter_index) else {
-        return String::new();
-    };
-    let plain = chapter_plain_text(chapter);
-    let rest: String = plain.chars().skip(char_offset).collect();
-    tidy_excerpt(&rest, MAX_EXCERPT_CHARS)
+    crate::epub::guarded_default(|| {
+        let Some(chapter) = book.chapters.get(chapter_index) else {
+            return String::new();
+        };
+        let plain = chapter_plain_text(chapter);
+        let rest: String = plain.chars().skip(char_offset).collect();
+        tidy_excerpt(&rest, MAX_EXCERPT_CHARS)
+    })
 }
 
 /// Whether a heading only numbers its section (「五」,
@@ -1148,22 +1158,24 @@ pub fn is_weak_heading_label(label: &str) -> bool {
 /// only numbers the section (「上 › 五」), capped like the
 /// host's bookmark labels.
 pub fn bookmark_heading(book: &Book, chapter_index: usize, char_offset: usize) -> Option<String> {
-    let path = crate::catalog::toc_path_at(book, chapter_index, char_offset);
-    let label = path.last()?.label.trim().to_string();
-    if label.is_empty() {
-        return None;
-    }
-    let heading = if is_weak_heading_label(&label) && path.len() >= 2 {
-        let parent = path[path.len() - 2].label.trim();
-        if parent.is_empty() {
-            label
-        } else {
-            format!("{parent} › {label}")
+    crate::epub::guarded_default(|| {
+        let path = crate::catalog::toc_path_at(book, chapter_index, char_offset);
+        let label = path.last()?.label.trim().to_string();
+        if label.is_empty() {
+            return None;
         }
-    } else {
-        label
-    };
-    Some(heading.chars().take(48).collect())
+        let heading = if is_weak_heading_label(&label) && path.len() >= 2 {
+            let parent = path[path.len() - 2].label.trim();
+            if parent.is_empty() {
+                label
+            } else {
+                format!("{parent} › {label}")
+            }
+        } else {
+            label
+        };
+        Some(heading.chars().take(48).collect())
+    })
 }
 
 /// Longest selection turned into a search query, in

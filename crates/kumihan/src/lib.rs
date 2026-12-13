@@ -297,6 +297,22 @@ pub(crate) struct FontAlias {
     pub unicode_ranges: Vec<(u32, u32)>,
 }
 
+/// ページが持つ復号済みの画像の画素データの合計（同じ画像は 1 回だけ数える）。
+fn cached_image_bytes_of(pages: &[Page]) -> usize {
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0usize;
+    for page in pages {
+        for item in &page.items {
+            if let DisplayItem::Image(placement) = item {
+                if seen.insert(std::sync::Arc::as_ptr(&placement.image)) {
+                    total = total.saturating_add(placement.image.rgba.len());
+                }
+            }
+        }
+    }
+    total
+}
+
 pub struct Engine {
     font_system: cosmic_text::FontSystem,
     /// `@font-face` faces loaded from books opened so far.
@@ -312,6 +328,8 @@ pub struct Engine {
     /// same settings are reused. Bounded (see layout_chapter).
     chapter_cache: std::collections::HashMap<(u64, u64, usize), std::sync::Arc<Vec<Page>>>,
     cached_page_total: usize,
+    /// キャッシュのページが持つ、復号した画像の画素データの合計（同じ画像は 1 回だけ数える）。
+    cached_image_bytes: usize,
     /// Worker font systems for parallel whole-book layout,
     /// kept between calls so their font-matching and glyph
     /// caches stay warm (a cold worker re-matches against
@@ -358,6 +376,7 @@ impl Engine {
             loaded_fonts: std::collections::HashMap::new(),
             chapter_cache: std::collections::HashMap::new(),
             cached_page_total: 0,
+            cached_image_bytes: 0,
             layout_workers: Vec::new(),
             layout_workers_signature: (0, 0),
             layout_errors: Vec::new(),
@@ -406,6 +425,7 @@ impl Engine {
                     .push(format!("{site}: {}", epub::panic_message(payload.as_ref())));
                 self.chapter_cache.clear();
                 self.cached_page_total = 0;
+                self.cached_image_bytes = 0;
                 self.layout_workers.clear();
                 fallback
             }
@@ -459,63 +479,67 @@ impl Engine {
     /// Oversized or unparseable input is an error, never a
     /// panic. The same bytes loaded twice register once.
     pub fn load_user_font_bytes(&mut self, bytes: &[u8]) -> Result<Vec<String>, String> {
-        use std::hash::{Hash, Hasher};
-        const MAX_USER_FONT_BYTES: usize = 64 * 1024 * 1024;
-        if bytes.is_empty() || bytes.len() > MAX_USER_FONT_BYTES {
-            return Err("font size out of range".to_string());
-        }
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        bytes.hash(&mut hasher);
-        let hash = hasher.finish();
-        if let Some((family, _, _)) = self.loaded_fonts.get(&hash) {
-            return Ok(vec![family.clone()]);
-        }
-        let sfnt = if bytes.starts_with(b"wOFF") {
-            decode_woff(bytes).ok_or("invalid WOFF font")?
-        } else if bytes.starts_with(b"wOF2") {
-            decode_woff2(bytes).ok_or("invalid WOFF2 font")?
-        } else {
-            bytes.to_vec()
-        };
-        let ids = self
-            .font_system
-            .db_mut()
-            .load_font_source(cosmic_text::fontdb::Source::Binary(std::sync::Arc::new(
-                sfnt,
-            )));
-        let mut families: Vec<String> = Vec::new();
-        for id in &ids {
-            if let Some(face) = self.font_system.db().face(*id) {
-                for (family, _) in &face.families {
-                    if !families.contains(family) {
-                        families.push(family.clone());
+        crate::epub::guard_string(|| {
+            use std::hash::{Hash, Hasher};
+            const MAX_USER_FONT_BYTES: usize = 64 * 1024 * 1024;
+            if bytes.is_empty() || bytes.len() > MAX_USER_FONT_BYTES {
+                return Err("font size out of range".to_string());
+            }
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            bytes.hash(&mut hasher);
+            let hash = hasher.finish();
+            if let Some((family, _, _)) = self.loaded_fonts.get(&hash) {
+                return Ok(vec![family.clone()]);
+            }
+            let sfnt = if bytes.starts_with(b"wOFF") {
+                decode_woff(bytes).ok_or("invalid WOFF font")?
+            } else if bytes.starts_with(b"wOF2") {
+                decode_woff2(bytes).ok_or("invalid WOFF2 font")?
+            } else {
+                bytes.to_vec()
+            };
+            let ids =
+                self.font_system
+                    .db_mut()
+                    .load_font_source(cosmic_text::fontdb::Source::Binary(std::sync::Arc::new(
+                        sfnt,
+                    )));
+            let mut families: Vec<String> = Vec::new();
+            for id in &ids {
+                if let Some(face) = self.font_system.db().face(*id) {
+                    for (family, _) in &face.families {
+                        if !families.contains(family) {
+                            families.push(family.clone());
+                        }
                     }
                 }
             }
-        }
-        if families.is_empty() {
-            return Err("no usable font face in input".to_string());
-        }
-        // A new face can change fallback shaping under the
-        // same settings; cached pages may be stale.
-        self.clear_layout_cache();
-        if let Some(first) = ids.first().and_then(|id| self.font_system.db().face(*id)) {
-            self.loaded_fonts.insert(
-                hash,
-                (
-                    families[0].clone(),
-                    first.weight.0,
-                    first.style != cosmic_text::fontdb::Style::Normal,
-                ),
-            );
-        }
-        Ok(families)
+            if families.is_empty() {
+                return Err("no usable font face in input".to_string());
+            }
+            // A new face can change fallback shaping under the
+            // same settings; cached pages may be stale.
+            self.clear_layout_cache();
+            if let Some(first) = ids.first().and_then(|id| self.font_system.db().face(*id)) {
+                self.loaded_fonts.insert(
+                    hash,
+                    (
+                        families[0].clone(),
+                        first.weight.0,
+                        first.style != cosmic_text::fontdb::Style::Normal,
+                    ),
+                );
+            }
+            Ok(families)
+        })
     }
 
     /// [`Engine::load_user_font_bytes`] from a file path.
     pub fn load_user_font_file(&mut self, path: impl AsRef<Path>) -> Result<Vec<String>, String> {
-        let bytes = std::fs::read(path.as_ref()).map_err(|e| e.to_string())?;
-        self.load_user_font_bytes(&bytes)
+        crate::epub::guard_string(|| {
+            let bytes = std::fs::read(path.as_ref()).map_err(|e| e.to_string())?;
+            self.load_user_font_bytes(&bytes)
+        })
     }
 
     /// Family names currently available to typesetting
@@ -655,15 +679,19 @@ impl Engine {
             .filter(|(_, chapter)| settings.non_linear.includes(chapter))
             .map(|(i, _)| i)
             .collect();
+        let book_fp = book_fingerprint(book);
         let misses: Vec<usize> = linear
             .iter()
             .copied()
             .filter(|&i| {
                 !self
                     .chapter_cache
-                    .contains_key(&self.chapter_cache_key(book, settings, i))
+                    .contains_key(&self.chapter_cache_key(book_fp, settings, i))
             })
             .collect();
+        // 本全体で、復号する画像の合計に上限を置く（並列に組む各スレッドも同じ残りを使う）。
+        let shared_budget = layout::new_shared_decode_budget();
+        let _shared = layout::SharedDecodeGuard::install(shared_budget.clone());
         let threads = layout_thread_count(settings, misses.len());
         let work_bytes: usize = misses.iter().map(|&i| book.chapters[i].xhtml.len()).sum();
         // Automatic mode is conservative: a cold worker pool
@@ -680,16 +708,17 @@ impl Engine {
         let worth_parallel =
             settings.max_layout_threads > 1 || pool_warm || work_bytes >= 1024 * 1024;
         if threads > 1 && misses.len() > 1 && work_bytes >= 16 * 1024 && worth_parallel {
-            let results = self.layout_chapters_parallel(book, settings, &misses, threads);
+            let results =
+                self.layout_chapters_parallel(book, settings, &misses, threads, &shared_budget);
             for (chapter_index, pages) in misses.iter().zip(results) {
                 if let Some(pages) = pages {
-                    self.insert_cached_chapter(book, settings, *chapter_index, pages);
+                    self.insert_cached_chapter(book_fp, settings, *chapter_index, pages);
                 }
             }
         }
         let mut pages = Vec::new();
         for i in linear {
-            pages.extend(self.layout_chapter(book, i, settings));
+            pages.extend(self.layout_chapter_keyed(book, book_fp, i, settings));
         }
         pages
     }
@@ -704,6 +733,7 @@ impl Engine {
         settings: &LayoutSettings,
         chapters: &[usize],
         threads: usize,
+        shared_budget: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) -> Vec<Option<Vec<Page>>> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         // Reuse pooled workers while the font database is
@@ -743,6 +773,7 @@ impl Engine {
                     let next = &next;
                     let results = &results;
                     scope.spawn(move || {
+                        let _shared = layout::SharedDecodeGuard::install(shared_budget.clone());
                         loop {
                             let slot = next.fetch_add(1, Ordering::Relaxed);
                             let Some(&chapter_index) = chapters.get(slot) else {
@@ -784,9 +815,11 @@ impl Engine {
             .collect()
     }
 
+    /// `book_fingerprint` は本の中身を全部なめるので、呼ぶ側が 1 回の操作につき 1 回だけ
+    /// 計算して渡す（章ごとに計算すると、章の数 × 本の大きさの時間がかかる）。
     fn chapter_cache_key(
         &self,
-        book: &Book,
+        book_fingerprint: u64,
         settings: &LayoutSettings,
         chapter_index: usize,
     ) -> (u64, u64, usize) {
@@ -802,12 +835,12 @@ impl Engine {
             hl.char_end.hash(&mut h);
             hl.color.hash(&mut h);
         }
-        (book_fingerprint(book), h.finish(), chapter_index)
+        (book_fingerprint, h.finish(), chapter_index)
     }
 
     fn insert_cached_chapter(
         &mut self,
-        book: &Book,
+        book_fingerprint: u64,
         settings: &LayoutSettings,
         chapter_index: usize,
         pages: Vec<Page>,
@@ -816,14 +849,19 @@ impl Engine {
         // books/settings must not retain unbounded pages.
         const MAX_CACHED_CHAPTERS: usize = 128;
         const MAX_CACHED_PAGES: usize = 4000;
+        // 復号した画像も、章の数・ページ数の上限とは別に、キャッシュ全体で数える。
+        const MAX_CACHED_IMAGE_BYTES: usize = layout::MAX_DECODED_IMAGE_BYTES_PER_LAYOUT;
+        let image_bytes = cached_image_bytes_of(&pages);
         if self.chapter_cache.len() >= MAX_CACHED_CHAPTERS
             || self.cached_page_total + pages.len() > MAX_CACHED_PAGES
+            || self.cached_image_bytes + image_bytes > MAX_CACHED_IMAGE_BYTES
         {
             self.clear_layout_cache();
         }
-        if pages.len() <= MAX_CACHED_PAGES {
+        if pages.len() <= MAX_CACHED_PAGES && image_bytes <= MAX_CACHED_IMAGE_BYTES {
             self.cached_page_total += pages.len();
-            let key = self.chapter_cache_key(book, settings, chapter_index);
+            self.cached_image_bytes += image_bytes;
+            let key = self.chapter_cache_key(book_fingerprint, settings, chapter_index);
             self.chapter_cache.insert(key, std::sync::Arc::new(pages));
         }
     }
@@ -839,6 +877,7 @@ impl Engine {
     pub fn clear_layout_cache(&mut self) {
         self.chapter_cache.clear();
         self.cached_page_total = 0;
+        self.cached_image_bytes = 0;
     }
 
     /// Lay out one chapter only, for lazy/cached display of large
@@ -865,6 +904,22 @@ impl Engine {
         chapter_index: usize,
         settings: &LayoutSettings,
     ) -> Vec<Page> {
+        if !self.has_fonts() || chapter_index >= book.chapters.len() {
+            // 字体が無いときの報告も、範囲外の章の空の結果も、`layout_chapter_keyed` が返す。
+            return self.layout_chapter_keyed(book, 0, chapter_index, settings);
+        }
+        self.layout_chapter_keyed(book, book_fingerprint(book), chapter_index, settings)
+    }
+
+    /// 1 章を組む（キャッシュに無ければ）。章の組版が落ちても、その章を代わりの表示にして
+    /// 返す。`book_fingerprint` は呼ぶ側が計算して渡す。
+    fn layout_chapter_keyed(
+        &mut self,
+        book: &Book,
+        book_fingerprint: u64,
+        chapter_index: usize,
+        settings: &LayoutSettings,
+    ) -> Vec<Page> {
         if !self.has_fonts() {
             self.layout_errors.push(
                 "no fonts available: install a system font or load one with load_user_font_bytes"
@@ -875,18 +930,70 @@ impl Engine {
         if chapter_index >= book.chapters.len() {
             return Vec::new();
         }
-        let key = self.chapter_cache_key(book, settings, chapter_index);
+        let key = self.chapter_cache_key(book_fingerprint, settings, chapter_index);
         if let Some(pages) = self.chapter_cache.get(&key) {
             return (**pages).clone();
         }
-        let pages = layout::layout_chapter(
-            &mut self.font_system,
-            book,
-            chapter_index,
-            settings,
-            &self.font_aliases,
-        );
-        self.insert_cached_chapter(book, settings, chapter_index, pages.clone());
+        // 1 つの章の組版が落ちても、本全体を 0 ページにしない。落ちた章は
+        // 「表示できません」の代わりの表示にして、残りの章は組む。
+        let laid_out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            layout::layout_chapter(
+                &mut self.font_system,
+                book,
+                chapter_index,
+                settings,
+                &self.font_aliases,
+            )
+        }));
+        let pages = match laid_out {
+            Ok(pages) => pages,
+            Err(payload) => {
+                self.layout_errors.push(format!(
+                    "layout_chapter {chapter_index}: {}",
+                    epub::panic_message(payload.as_ref())
+                ));
+                self.unavailable_chapter_pages(book, chapter_index, settings)
+            }
+        };
+        self.insert_cached_chapter(book_fingerprint, settings, chapter_index, pages.clone());
+        pages
+    }
+
+    /// 組版が落ちた章の代わりに出す、「この章は表示できません」の 1 ページ。
+    /// 代わりの組版も落ちたときは、章の番号だけを持つ空白のページにする。
+    fn unavailable_chapter_pages(
+        &mut self,
+        book: &Book,
+        chapter_index: usize,
+        settings: &LayoutSettings,
+    ) -> Vec<Page> {
+        let notice = Book {
+            vertical: book.vertical,
+            page_progression: book.page_progression,
+            chapters: vec![Chapter {
+                href: "unavailable.xhtml".to_string(),
+                xhtml: "<html><body><p>この章は表示できません。</p></body></html>".to_string(),
+                linear: true,
+                ..Default::default()
+            }],
+            ..Book::default()
+        };
+        let laid_out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            layout::layout_chapter(
+                &mut self.font_system,
+                &notice,
+                0,
+                settings,
+                &self.font_aliases,
+            )
+        }));
+        let mut pages = laid_out.unwrap_or_default();
+        if pages.is_empty() {
+            pages.push(blank_page(settings));
+        }
+        for page in &mut pages {
+            page.chapter_index = chapter_index;
+        }
         pages
     }
 
@@ -1350,12 +1457,15 @@ fn decode_woff(data: &[u8]) -> Option<Vec<u8>> {
     }
     let mut out = vec![0u8; pos];
     let entry_selector = (usize::BITS - num_tables.leading_zeros() - 1) as u16;
-    let search_range = 16u16 << entry_selector;
+    let search_range = (16u32 << entry_selector) as u16;
     out[0..4].copy_from_slice(&flavor.to_be_bytes());
     out[4..6].copy_from_slice(&(num_tables as u16).to_be_bytes());
     out[6..8].copy_from_slice(&search_range.to_be_bytes());
     out[8..10].copy_from_slice(&entry_selector.to_be_bytes());
-    out[10..12].copy_from_slice(&(16 * num_tables as u16 - search_range).to_be_bytes());
+    // 表が 4096 以上だと 16 倍が u16 に収まらない（そういう sfnt は規格の外）。u32 で計算して
+    // 下位 16 ビットを入れる（`u16` のまま掛けると、デバッグビルドで桁あふれで落ちる）。
+    let range_shift = (16 * num_tables as u32 - (16u32 << entry_selector)) as u16;
+    out[10..12].copy_from_slice(&range_shift.to_be_bytes());
     for (i, table) in tables.iter().enumerate() {
         let dir = 12 + i * 16;
         out[dir..dir + 4].copy_from_slice(&table.tag);
@@ -3547,12 +3657,56 @@ mod fuzz_tests {
                 include_bytes!("../tests/fixtures/sample.cb7").to_vec(),
             ),
             (
+                // LZMA2 の辞書を 4 GiB 近くと申告する 7z（展開の前に断る）。
+                "cb7",
+                include_bytes!("../tests/fixtures/dict-bomb.cb7").to_vec(),
+            ),
+            (
+                // TeX の入れ子の命令（深さと作業量の上限）。
+                "tex",
+                format!(
+                    "\\section{{x}}\n\n{}x{}\n\n\\textbf{{a}} \\emph{{b}} \\foo{{c}} *d* **e**\n",
+                    "\\textbf{{".repeat(40),
+                    "}}".repeat(40)
+                )
+                .into_bytes(),
+            ),
+            (
                 "html",
                 b"<html><head><title>t</title><style>p{color:red}</style></head><body><h1>x</h1><p>body</p></body></html>".to_vec(),
             ),
             (
+                // 入れ子の深さが上限（16 段）を超える `:not(`・`:has(`。
+                "html",
+                format!(
+                    "<html><head><style>p{}a{} {{color:red}}</style></head><body><p>x</p></body></html>",
+                    ":not(:has(".repeat(20),
+                    "))".repeat(20)
+                )
+                .into_bytes(),
+            ),
+            (
+                // `%` の直後が多バイト文字のリンクと、上限をまたぐ長さの多バイト文字の属性。
+                "html",
+                format!(
+                    "<html><head><title>{0}</title></head><body><p title=\"{0}\"><a href=\"%aé\">x</a></p></body></html>",
+                    "あ".repeat(3000)
+                )
+                .into_bytes(),
+            ),
+            (
+                // 閉じない `<style>` の繰り返しと、閉じた `<script>`・`<style>`。
+                "html",
+                format!(
+                    "<html><head>{}</head><body><script></script><style></style><p>x</p>{}",
+                    "<style>".repeat(64),
+                    "<STYLE>".repeat(8)
+                )
+                .into_bytes(),
+            ),
+            (
                 "md",
-                "# Title\n\n- item\n\n| a | b |\n|---|---|\n| 1 | 2 |\n".as_bytes().to_vec(),
+                "# Title\n\n[x](%aé)\n\n- item\n\n| a | b |\n|---|---|\n| 1 | 2 |\n".as_bytes().to_vec(),
             ),
             (
                 "fb2",
@@ -3566,8 +3720,30 @@ mod fuzz_tests {
                 "pdf",
                 b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>\nendobj\n4 0 obj\n<< /Length 31 >>\nstream\nBT 72 720 Td (Hello) Tj ET\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n".to_vec(),
             ),
+            (
+                // 目次の項目が自分を指す循環。
+                "pdf",
+                b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Outlines 7 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>\nendobj\n4 0 obj\n<< /Length 31 >>\nstream\nBT 72 720 Td (Hello) Tj ET\nendstream\nendobj\n7 0 obj\n<< /Type /Outlines /First 8 0 R >>\nendobj\n8 0 obj\n<< /First 8 0 R /Next 8 0 R >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n".to_vec(),
+            ),
             ("kfx", b"CONT\x00\x00\x00\x00garbage".to_vec()),
             ("cbz", b"PK\x03\x04garbage".to_vec()),
+            (
+                // 画像の名前だけを持つ小さな CBZ（ページ数・合計の数え方を通す）。
+                "cbz",
+                {
+                    use std::io::Write as _;
+                    let mut buf = Vec::new();
+                    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+                    let opts = zip::write::SimpleFileOptions::default();
+                    for name in ["ComicInfo.xml", "1.png", "2.png", "10.jpg"] {
+                        zip.start_file(name, opts).unwrap();
+                        zip.write_all(b"<ComicInfo><Title>t</Title></ComicInfo>")
+                            .unwrap();
+                    }
+                    zip.finish().unwrap();
+                    buf
+                },
+            ),
             ("cbr", b"Rar!\x1a\x07\x01\x00garbage".to_vec()),
             ("djvu", b"AT&TFORM\x00\x00\x00\x10DJVUgarbage".to_vec()),
             ("pdb", b"garbage".to_vec()),
@@ -3614,10 +3790,20 @@ mod fuzz_tests {
                 let mut data = seed.clone();
                 mutate(&mut rng, &mut data);
                 std::fs::write(&path, &data).unwrap();
-                if let Ok(book) = engine.open_book(&path) {
-                    assert!(book.chapters.len() <= 5_000);
-                    let pages = engine.layout(&book, &settings);
-                    assert!(pages.len() <= 100_000);
+                match engine.open_book(&path) {
+                    Ok(book) => {
+                        assert!(book.chapters.len() <= 5_000);
+                        let pages = engine.layout(&book, &settings);
+                        assert!(pages.len() <= 100_000);
+                        // 公開の入口は panic を戻り値やエラーの一覧にして返すので、
+                        // 見逃さないように、それらが空であることを調べる。
+                        let errors = engine.take_layout_errors();
+                        assert!(errors.is_empty(), "{ext} #{index}: {errors:?}");
+                    }
+                    Err(epub::Error::Panicked(message)) => {
+                        panic!("{ext} #{index}: 開く処理で panic した: {message}")
+                    }
+                    Err(_) => {}
                 }
             }
             let _ = std::fs::remove_file(path);
@@ -3641,6 +3827,22 @@ mod security_tests {
         data[dir + 8..dir + 12].copy_from_slice(&4u32.to_be_bytes());
         data[dir + 12..dir + 16].copy_from_slice(&(1024 * 1024 * 1024u32).to_be_bytes());
         assert!(decode_woff(&data).is_none());
+    }
+
+    #[test]
+    fn woff_with_thousands_of_tables_is_decoded_without_overflow() {
+        for num_tables in [4095usize, 4096, 8192, 65_535] {
+            let mut data = vec![0u8; 44 + num_tables * 20];
+            data[0..4].copy_from_slice(b"wOFF");
+            data[12..14].copy_from_slice(&(num_tables as u16).to_be_bytes());
+            for i in 0..num_tables {
+                let dir = 44 + i * 20;
+                data[dir..dir + 4].copy_from_slice(&(i as u32).to_be_bytes());
+                data[dir + 4..dir + 8].copy_from_slice(&64u32.to_be_bytes());
+            }
+            // 空の表だけなので、組み直せる（桁あふれで落ちないことを確かめる）。
+            assert!(decode_woff(&data).is_some(), "{num_tables} tables");
+        }
     }
 
     #[test]
@@ -4143,6 +4345,116 @@ mod coverage_tests {
         );
     }
 
+    /// 1 つの段落の中でも、表示項目の上限が効く（上限は、以前はブロックの間でしか調べなかった）。
+    #[test]
+    fn display_item_ceiling_applies_inside_one_paragraph() {
+        let spans: String = (0..3000).map(|i| format!("<span>語{i}</span>")).collect();
+        let long_text = "あ".repeat(20_000);
+        for body in [format!("<p>{spans}</p>"), format!("<p>{long_text}</p>")] {
+            let book = book_with(&body, "");
+            let mut engine = Engine::new();
+            let full = engine.layout(&book, &LayoutSettings::default());
+            let full_items: usize = full.iter().map(|p| p.items.len()).sum();
+            assert!(full_items > 10_000, "{full_items}");
+
+            layout::TEST_ITEM_CEILING.with(|c| c.set(Some(1000)));
+            let mut engine = Engine::new();
+            let cut = engine.layout(&book, &LayoutSettings::default());
+            layout::TEST_ITEM_CEILING.with(|c| c.set(None));
+            let cut_items: usize = cut.iter().map(|p| p.items.len()).sum();
+            assert!(!cut.is_empty());
+            assert!(cut_items < 3000, "{cut_items} vs {full_items}");
+        }
+    }
+
+    /// 1 つの 1 ビット PNG（全面が黒）。ファイルは小さいが、復号すると 4 バイト/画素になる。
+    fn tiny_png(width: u32, height: u32) -> Vec<u8> {
+        use std::io::Write;
+        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            let mut crc = flate2::Crc::new();
+            crc.update(kind);
+            crc.update(data);
+            out.extend_from_slice(&crc.sum().to_be_bytes());
+        }
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[1, 0, 0, 0, 0]);
+        chunk(&mut out, b"IHDR", &ihdr);
+        let row = vec![0u8; 1 + (width as usize).div_ceil(8)];
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        for _ in 0..height {
+            enc.write_all(&row).unwrap();
+        }
+        chunk(&mut out, b"IDAT", &enc.finish().unwrap());
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    /// 復号した画像の合計は、章ごとだけでなく、本 1 冊を 1 回組む間（並列に組むときも）
+    /// と、組んだ章をキャッシュに持つ間も、上限を超えない。
+    #[test]
+    fn decoded_images_are_capped_across_chapters_and_in_the_cache() {
+        let png = tiny_png(1000, 1000); // 復号後は 4,000,000 バイト
+        let mut book = Book {
+            vertical: false,
+            ..Book::default()
+        };
+        for c in 0..6 {
+            let imgs: String = (0..2)
+                .map(|i| format!("<p><img src=\"i{c}_{i}.png\" alt=\"図\"/></p>"))
+                .collect();
+            let filler = "本文です。".repeat(800);
+            book.chapters.push(Chapter {
+                href: format!("c{c}.xhtml"),
+                xhtml: format!("<html><body>{imgs}<p>{filler}</p></body></html>"),
+                linear: true,
+                ..Default::default()
+            });
+            for i in 0..2 {
+                book.images.insert(format!("i{c}_{i}.png"), png.clone());
+            }
+        }
+        let drawn = |pages: &[Page]| {
+            pages
+                .iter()
+                .flat_map(|p| &p.items)
+                .filter(|i| matches!(i, DisplayItem::Image(_)))
+                .count()
+        };
+        for threads in [1usize, 4] {
+            // 章ごとは 100 MB、1 回の組版は 20 MB（4 MB の画像 5 枚）まで。
+            layout::TEST_DECODE_LIMITS.with(|c| c.set(Some((100_000_000, 20_000_000))));
+            let mut engine = Engine::new();
+            let pages = engine.layout(
+                &book,
+                &LayoutSettings {
+                    max_layout_threads: threads,
+                    ..LayoutSettings::default()
+                },
+            );
+            layout::TEST_DECODE_LIMITS.with(|c| c.set(None));
+            assert_eq!(
+                drawn(&pages),
+                5,
+                "threads={threads}: 12 枚のうち、合計の上限の内側の 5 枚だけが描かれる"
+            );
+            assert!(
+                engine.cached_image_bytes <= layout::MAX_DECODED_IMAGE_BYTES_PER_LAYOUT,
+                "{}",
+                engine.cached_image_bytes
+            );
+        }
+        // 上限が普通なら、12 枚とも描かれる。
+        let mut engine = Engine::new();
+        let pages = engine.layout(&book, &LayoutSettings::default());
+        assert_eq!(drawn(&pages), 12);
+    }
+
     /// A panic inside an open or layout entry point becomes an error
     /// (open) or an empty result plus a message (layout), not an
     /// unwind into the host.
@@ -4168,7 +4480,9 @@ mod coverage_tests {
         epub::fault::arm("layout");
         let pages = engine.layout(&book, &LayoutSettings::default());
         epub::fault::disarm();
-        assert!(pages.is_empty());
+        // 章の組版が落ちても、その章は 1 ページの代わりの表示になる（本全体は 0 ページにならない）。
+        assert_eq!(pages.len(), 1);
+        assert!(pages[0].items.is_empty(), "代わりの表示も落ちたときは空白");
         let errors = engine.take_layout_errors();
         assert!(!errors.is_empty(), "the caught panic is reported");
         assert!(errors
@@ -4179,6 +4493,223 @@ mod coverage_tests {
         assert!(!pages.is_empty(), "engine is usable after a caught panic");
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// 1 つの章の組版が落ちても、その章だけが「表示できません」の代わりの表示になり、
+    /// ほかの章は組まれる（以前は本全体が 0 ページになった）。
+    #[test]
+    fn a_chapter_that_cannot_be_laid_out_is_replaced_and_the_rest_is_kept() {
+        let mut book = book_with("<p>最初の章です。</p>", "");
+        for text in ["二つ目の章です。", "三つ目の章です。"] {
+            book.chapters.push(Chapter {
+                href: format!("{text}.xhtml"),
+                xhtml: format!("<html><body><p>{text}</p></body></html>"),
+                linear: true,
+                ..Default::default()
+            });
+        }
+        let settings = LayoutSettings {
+            max_layout_threads: 1,
+            ..LayoutSettings::default()
+        };
+        let mut engine = Engine::new();
+        epub::fault::arm_once("layout");
+        let pages = engine.layout(&book, &settings);
+        epub::fault::disarm();
+        let errors = engine.take_layout_errors();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("layout_chapter 0"), "{errors:?}");
+        let chapters: Vec<usize> = pages.iter().map(|p| p.chapter_index).collect();
+        assert_eq!(chapters, vec![0, 1, 2], "章ごとに 1 ページ");
+        assert!(page_text(&pages[..1]).contains("この章は表示できません"));
+        assert!(page_text(&pages[1..2]).contains("二つ目"));
+        assert!(page_text(&pages[2..]).contains("三つ目"));
+        // 同じ設定で組み直しても、代わりの表示は変わらない（キャッシュされる）。
+        let again = engine.layout(&book, &settings);
+        assert_eq!(again.len(), 3);
+        assert!(engine.take_layout_errors().is_empty());
+    }
+
+    /// 本の中身を解析する公開関数は、中で落ちても呼ぶ側へ panic を出さず、
+    /// 空の結果（または `Err`）を返す。解析の入口で落ちるように仕掛けて、全部を通す。
+    #[test]
+    fn public_functions_that_read_a_book_return_instead_of_panicking() {
+        let book = book_with("<p>本文です。</p><p><a href=\"#a\">注</a></p>", "");
+        let engine = Engine::new();
+        let settings = LayoutSettings::default();
+        let options = SearchOptions::default();
+        let regex = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
+        let chapter = &book.chapters[0];
+        epub::fault::arm("content");
+        let _ = epub::chapter_plain_text(chapter);
+        let _ = epub::parse_blocks(&chapter.xhtml, &chapter.href);
+        let _ = epub::parse_chapter(&chapter.xhtml, &chapter.href);
+        let _ = reader_chapter_text(chapter);
+        let _ = reader_text_of_xhtml(&chapter.xhtml);
+        let _ = TextPositionMap::new(chapter);
+        let _ = engine.search(&book, "本文");
+        let _ = engine.search_with_options(&book, "本.", &regex);
+        let _ = search_book(&book, "本文", &options);
+        let _ = engine.selected_text(&book, 0, 0, 2);
+        let _ = footnotes(&book);
+        let _ = note_references(&book);
+        let _ = footnote_for_href(&book, "c.xhtml#a");
+        let _ = engine.footnotes(&book);
+        let _ = book_stats(&book);
+        let _ = book_links(&book);
+        let _ = external_links(&book);
+        let _ = book_images(&book);
+        let _ = is_image_only_chapter(&book, 0);
+        let _ = image_only_chapters(&book);
+        let _ = cfi_for_position(&book, 0, 1);
+        let _ = cfi_for_position_with_text_assertion(&book, 0, 1, 3);
+        let _ = engine.cfi_for_position(&book, 0, 1);
+        let _ = engine.resolve_cfi(&book, "epubcfi(/6/2!/4/2)");
+        let _ = accessibility_tree(&book, 0);
+        let _ = speech_segments(&book, 0);
+        let _ = page_excerpt(&book, 0, 0);
+        let _ = bookmark_heading(&book, 0, 0);
+        let _ = dictionary_context(&book, 0, 0, 2, 3);
+        let _ = dictionary_lookup(&book, 0, 0, 3);
+        let _ = export_text(&book);
+        let _ = book_ssml(&book);
+        let _ = chapter_ssml(&book, 0);
+        let _ = stats_json(&book);
+        let _ = export_calibre_opf(&book);
+        let _ = export_epub(&book);
+        let _ = export_docx(&book);
+        let _ = export_pdf(&book);
+        let _ = export_mobi(&book);
+        let _ = export_cbz(&book);
+        let mut engine = Engine::new();
+        let pages = engine.layout(&book, &settings);
+        let _ = page_labels(&book, &pages);
+        epub::fault::disarm();
+    }
+
+    /// 本の中身を読む公開関数の本体が、守りの入口（`guard*`）から始まっていること。
+    /// 公開関数を足したら、ここに加えて同じ入口を通す。
+    #[test]
+    fn functions_that_read_a_book_start_inside_a_guard() {
+        let sources: [(&str, &str); 14] = [
+            ("epub.rs", include_str!("epub.rs")),
+            ("compat.rs", include_str!("compat.rs")),
+            ("search.rs", include_str!("search.rs")),
+            ("notes.rs", include_str!("notes.rs")),
+            ("catalog.rs", include_str!("catalog.rs")),
+            ("cfi.rs", include_str!("cfi.rs")),
+            ("assist.rs", include_str!("assist.rs")),
+            ("reading.rs", include_str!("reading.rs")),
+            ("export.rs", include_str!("export.rs")),
+            ("calibre.rs", include_str!("calibre.rs")),
+            ("formats.rs", include_str!("formats.rs")),
+            ("aozora/mod.rs", include_str!("aozora/mod.rs")),
+            ("aozora/text.rs", include_str!("aozora/text.rs")),
+            ("lazy.rs", include_str!("lazy.rs")),
+        ];
+        let guarded: &[(&str, &str)] = &[
+            ("epub.rs", "chapter_plain_text"),
+            ("epub.rs", "parse_blocks"),
+            ("epub.rs", "parse_chapter"),
+            ("epub.rs", "image_info"),
+            ("epub.rs", "image_infos"),
+            ("compat.rs", "reader_chapter_text"),
+            ("compat.rs", "reader_text_of_xhtml"),
+            ("search.rs", "search_book"),
+            ("notes.rs", "footnotes"),
+            ("notes.rs", "note_references"),
+            ("notes.rs", "footnote_for_href"),
+            ("catalog.rs", "book_stats_at_speed"),
+            ("catalog.rs", "book_links"),
+            ("catalog.rs", "external_links"),
+            ("catalog.rs", "book_images"),
+            ("catalog.rs", "is_image_only_chapter"),
+            ("catalog.rs", "image_only_chapters"),
+            ("catalog.rs", "fixed_layout_spread_page"),
+            ("catalog.rs", "fixed_layout_spread_pages"),
+            ("catalog.rs", "fixed_layout_single_page"),
+            ("cfi.rs", "cfi_for_position"),
+            ("cfi.rs", "cfi_for_position_with_text_assertion"),
+            ("cfi.rs", "cfi_for_range"),
+            ("cfi.rs", "resolve_cfi"),
+            ("cfi.rs", "resolve_cfi_range"),
+            ("assist.rs", "accessibility_tree"),
+            ("assist.rs", "dictionary_lookup"),
+            ("reading.rs", "speech_segments"),
+            ("reading.rs", "speech_segments_text"),
+            ("reading.rs", "page_excerpt"),
+            ("reading.rs", "bookmark_heading"),
+            ("reading.rs", "dictionary_context"),
+            ("reading.rs", "page_labels"),
+            ("export.rs", "chapter_ssml"),
+            ("export.rs", "book_ssml"),
+            ("export.rs", "stats_json_from"),
+            ("export.rs", "export_text"),
+            ("export.rs", "export_calibre_opf"),
+            ("export.rs", "cover_image"),
+            ("export.rs", "cover_thumbnail_png"),
+            ("export.rs", "page_thumbnail_png"),
+            ("export.rs", "image_thumbnail_png"),
+            ("export.rs", "export_epub"),
+            ("export.rs", "export_cbz"),
+            ("export.rs", "export_docx"),
+            ("export.rs", "export_mobi"),
+            ("export.rs", "export_pdf"),
+            ("export.rs", "parse_opds_catalog"),
+            ("export.rs", "parse_opds2_catalog"),
+            ("calibre.rs", "parse_calibre_library"),
+            ("calibre.rs", "open_calibre_library"),
+            ("formats.rs", "parse_html_book"),
+            ("formats.rs", "parse_markdown_book"),
+            ("formats.rs", "parse_fb2_book"),
+            ("formats.rs", "parse_markup_book"),
+            ("aozora/mod.rs", "parse_aozora_text"),
+            ("aozora/text.rs", "decode_text_bytes"),
+            ("lazy.rs", "load_chapter_xhtml"),
+        ];
+        for (file, name) in guarded {
+            let source = sources.iter().find(|(f, _)| f == file).expect(file).1;
+            let head = format!("pub fn {name}(");
+            let at = source
+                .find(&head)
+                .unwrap_or_else(|| panic!("{file}: {name} がない"));
+            // 引数の並びが終わって本体の `{` が来るまでを飛ばし、本体の最初の行を見る。
+            let body = &source[at..];
+            let open = body.find(" {\n").expect(name);
+            let after = body[open..].lines().nth(1).unwrap_or("");
+            assert!(
+                after.trim_start().starts_with("crate::epub::guard"),
+                "{file}: {name} の本体が守りの入口から始まっていない: {after:?}"
+            );
+        }
+    }
+
+    /// 本全体の組版は、章の数に関わらず、本の中身を全部なめる指紋の計算を一定の回数に抑える
+    /// （章ごとに計算すると、章の数 × 本の大きさの時間がかかる）。
+    #[test]
+    fn whole_book_layout_hashes_the_book_a_constant_number_of_times() {
+        let mut book = book_with("<p>最初の章です。</p>", "");
+        for i in 0..60 {
+            book.chapters.push(Chapter {
+                href: format!("c{i}.xhtml"),
+                xhtml: format!("<html><body><p>{i} 番目の章です。</p></body></html>"),
+                linear: true,
+                ..Default::default()
+            });
+        }
+        let settings = LayoutSettings {
+            max_layout_threads: 1,
+            ..LayoutSettings::default()
+        };
+        let mut engine = Engine::new();
+        cache::FINGERPRINT_CALLS.with(|c| c.set(0));
+        let pages = engine.layout(&book, &settings);
+        let calls = cache::FINGERPRINT_CALLS.with(|c| c.get());
+        assert!(pages.len() >= 61, "{}", pages.len());
+        assert_eq!(calls, 1, "指紋を {calls} 回計算した（章は 61）");
     }
 
     /// Glyph ranges from the shaper can end inside a multi-byte

@@ -210,57 +210,59 @@ fn open_html_unguarded(path: &Path) -> Result<Book> {
 }
 
 pub fn parse_html_book(html: &str, title_hint: &str) -> Book {
-    let lower = html.to_ascii_lowercase();
-    let extract = |tag: &str| -> Option<String> {
-        let open = format!("<{tag}");
-        let at = lower.find(&open)?;
-        let start = at + lower[at..].find('>')? + 1;
-        let end = lower[start..].find(&format!("</{tag}>"))? + start;
-        Some(html[start..end].to_string())
-    };
-    let title = extract("title")
-        .map(|t| strip_tags(&t).trim().to_string())
-        .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| title_hint.to_string());
-    let mut css = String::new();
-    let mut rest = lower.as_str();
-    let mut base = 0usize;
-    while let Some(rel) = rest.find("<style") {
-        let at = base + rel;
-        let Some(tag_end) = lower[at..].find('>') else {
-            break;
+    crate::epub::guarded_default(|| {
+        let lower = html.to_ascii_lowercase();
+        let extract = |tag: &str| -> Option<String> {
+            let open = format!("<{tag}");
+            let at = lower.find(&open)?;
+            let start = at + lower[at..].find('>')? + 1;
+            let end = lower[start..].find(&format!("</{tag}>"))? + start;
+            Some(html[start..end].to_string())
         };
-        let start = at + tag_end + 1;
-        let Some(end) = lower[start..].find("</style>") else {
-            break;
-        };
-        if css.len() < 16 * 1024 * 1024 {
-            css.push_str(&html[start..start + end]);
-            css.push('\n');
+        let title = extract("title")
+            .map(|t| strip_tags(&t).trim().to_string())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| title_hint.to_string());
+        let mut css = String::new();
+        let mut rest = lower.as_str();
+        let mut base = 0usize;
+        while let Some(rel) = rest.find("<style") {
+            let at = base + rel;
+            let Some(tag_end) = lower[at..].find('>') else {
+                break;
+            };
+            let start = at + tag_end + 1;
+            let Some(end) = lower[start..].find("</style>") else {
+                break;
+            };
+            if css.len() < 16 * 1024 * 1024 {
+                css.push_str(&html[start..start + end]);
+                css.push('\n');
+            }
+            base = start + end + 8;
+            rest = &lower[base..];
         }
-        base = start + end + 8;
-        rest = &lower[base..];
-    }
-    let body = extract("body").unwrap_or_else(|| html.to_string());
-    let vertical = lower.contains("vertical-rl") || lower.contains("vertical-lr");
-    let mut book = Book {
-        title: title.clone(),
-        chapters: vec![chapter("index.html", wrap_xhtml(&title, &body), 0)],
-        vertical,
-        page_progression: if vertical {
-            PageProgressionDirection::Rtl
-        } else {
-            PageProgressionDirection::Ltr
-        },
-        css,
-        metadata: Metadata {
-            titles: vec![title],
-            ..Metadata::default()
-        },
-        ..Book::default()
-    };
-    book.toc = heading_toc(&book, "index.html");
-    book
+        let body = extract("body").unwrap_or_else(|| html.to_string());
+        let vertical = lower.contains("vertical-rl") || lower.contains("vertical-lr");
+        let mut book = Book {
+            title: title.clone(),
+            chapters: vec![chapter("index.html", wrap_xhtml(&title, &body), 0)],
+            vertical,
+            page_progression: if vertical {
+                PageProgressionDirection::Rtl
+            } else {
+                PageProgressionDirection::Ltr
+            },
+            css,
+            metadata: Metadata {
+                titles: vec![title],
+                ..Metadata::default()
+            },
+            ..Book::default()
+        };
+        book.toc = heading_toc(&book, "index.html");
+        book
+    })
 }
 
 // ---------- Markdown ----------
@@ -278,153 +280,155 @@ fn open_markdown_unguarded(path: &Path) -> Result<Book> {
 /// paragraphs, lists, blockquotes, fenced code, tables, hr, and
 /// inline emphasis/code/links/images. Raw HTML lines pass through.
 pub fn parse_markdown_book(markdown: &str, title_hint: &str) -> Book {
-    let mut title: Option<String> = None;
-    let mut author: Option<String> = None;
-    let mut lines: Vec<&str> = markdown.lines().collect();
-    if lines.first().map(|l| l.trim()) == Some("---") {
-        if let Some(end) = lines[1..].iter().position(|l| l.trim() == "---") {
-            for line in &lines[1..=end] {
-                if let Some((key, value)) = line.split_once(':') {
-                    let value = value.trim().trim_matches('"').trim_matches('\'');
-                    match key.trim() {
-                        "title" => title = Some(value.to_string()),
-                        "author" | "creator" => author = Some(value.to_string()),
-                        _ => {}
+    crate::epub::guarded_default(|| {
+        let mut title: Option<String> = None;
+        let mut author: Option<String> = None;
+        let mut lines: Vec<&str> = markdown.lines().collect();
+        if lines.first().map(|l| l.trim()) == Some("---") {
+            if let Some(end) = lines[1..].iter().position(|l| l.trim() == "---") {
+                for line in &lines[1..=end] {
+                    if let Some((key, value)) = line.split_once(':') {
+                        let value = value.trim().trim_matches('"').trim_matches('\'');
+                        match key.trim() {
+                            "title" => title = Some(value.to_string()),
+                            "author" | "creator" => author = Some(value.to_string()),
+                            _ => {}
+                        }
                     }
                 }
+                lines = lines[end + 2..].to_vec();
             }
-            lines = lines[end + 2..].to_vec();
         }
-    }
-    let mut body = String::new();
-    let mut i = 0usize;
-    let mut paragraph: Vec<String> = Vec::new();
-    let flush = |body: &mut String, paragraph: &mut Vec<String>| {
-        if !paragraph.is_empty() {
-            body.push_str(&format!("<p>{}</p>", md_inline(&paragraph.join(" "))));
-            paragraph.clear();
-        }
-    };
-    while i < lines.len() {
-        let line = lines[i];
-        let trimmed = line.trim();
-        if let Some(fence) = trimmed.strip_prefix("```") {
-            flush(&mut body, &mut paragraph);
-            let _ = fence;
-            let mut code = String::new();
-            i += 1;
-            while i < lines.len() && !lines[i].trim_start().starts_with("```") {
-                code.push_str(lines[i]);
-                code.push('\n');
+        let mut body = String::new();
+        let mut i = 0usize;
+        let mut paragraph: Vec<String> = Vec::new();
+        let flush = |body: &mut String, paragraph: &mut Vec<String>| {
+            if !paragraph.is_empty() {
+                body.push_str(&format!("<p>{}</p>", md_inline(&paragraph.join(" "))));
+                paragraph.clear();
+            }
+        };
+        while i < lines.len() {
+            let line = lines[i];
+            let trimmed = line.trim();
+            if let Some(fence) = trimmed.strip_prefix("```") {
+                flush(&mut body, &mut paragraph);
+                let _ = fence;
+                let mut code = String::new();
                 i += 1;
-            }
-            body.push_str(&format!("<pre>{}</pre>", escape_html(&code)));
-        } else if trimmed.is_empty() {
-            flush(&mut body, &mut paragraph);
-        } else if let Some(level) = atx_level(trimmed) {
-            flush(&mut body, &mut paragraph);
-            let text = trimmed[level + 1..].trim().trim_end_matches('#').trim();
-            if level == 1 && title.is_none() {
-                title = Some(strip_md_inline(text));
-            }
-            body.push_str(&format!("<h{level}>{}</h{level}>", md_inline(text)));
-        } else if matches!(trimmed, "---" | "***" | "___") {
-            flush(&mut body, &mut paragraph);
-            body.push_str("<hr/>");
-        } else if trimmed.starts_with('>') {
-            flush(&mut body, &mut paragraph);
-            let mut quote = Vec::new();
-            while i < lines.len() && lines[i].trim_start().starts_with('>') {
-                quote.push(
-                    lines[i]
-                        .trim_start()
-                        .trim_start_matches('>')
+                while i < lines.len() && !lines[i].trim_start().starts_with("```") {
+                    code.push_str(lines[i]);
+                    code.push('\n');
+                    i += 1;
+                }
+                body.push_str(&format!("<pre>{}</pre>", escape_html(&code)));
+            } else if trimmed.is_empty() {
+                flush(&mut body, &mut paragraph);
+            } else if let Some(level) = atx_level(trimmed) {
+                flush(&mut body, &mut paragraph);
+                let text = trimmed[level + 1..].trim().trim_end_matches('#').trim();
+                if level == 1 && title.is_none() {
+                    title = Some(strip_md_inline(text));
+                }
+                body.push_str(&format!("<h{level}>{}</h{level}>", md_inline(text)));
+            } else if matches!(trimmed, "---" | "***" | "___") {
+                flush(&mut body, &mut paragraph);
+                body.push_str("<hr/>");
+            } else if trimmed.starts_with('>') {
+                flush(&mut body, &mut paragraph);
+                let mut quote = Vec::new();
+                while i < lines.len() && lines[i].trim_start().starts_with('>') {
+                    quote.push(
+                        lines[i]
+                            .trim_start()
+                            .trim_start_matches('>')
+                            .trim()
+                            .to_string(),
+                    );
+                    i += 1;
+                }
+                i -= 1;
+                body.push_str(&format!(
+                    "<blockquote><p>{}</p></blockquote>",
+                    md_inline(&quote.join(" "))
+                ));
+            } else if is_list_item(trimmed).is_some() {
+                flush(&mut body, &mut paragraph);
+                let ordered = is_list_item(trimmed) == Some(true);
+                let tag = if ordered { "ol" } else { "ul" };
+                body.push_str(&format!("<{tag}>"));
+                while i < lines.len() {
+                    let item = lines[i].trim();
+                    match is_list_item(item) {
+                        Some(o) if o == ordered => {
+                            let text = item
+                                .split_once(|c: char| c.is_whitespace())
+                                .map(|(_, rest)| rest.trim())
+                                .unwrap_or("");
+                            let text = text
+                                .strip_prefix("[] ")
+                                .or_else(|| text.strip_prefix("[x] "))
+                                .unwrap_or(text);
+                            body.push_str(&format!("<li>{}</li>", md_inline(text)));
+                            i += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                i -= 1;
+                body.push_str(&format!("</{tag}>"));
+            } else if trimmed.starts_with('|') && trimmed.ends_with('|') {
+                flush(&mut body, &mut paragraph);
+                let mut rows: Vec<Vec<String>> = Vec::new();
+                while i < lines.len() && lines[i].trim().starts_with('|') {
+                    let cells: Vec<String> = lines[i]
                         .trim()
-                        .to_string(),
-                );
-                i += 1;
-            }
-            i -= 1;
-            body.push_str(&format!(
-                "<blockquote><p>{}</p></blockquote>",
-                md_inline(&quote.join(" "))
-            ));
-        } else if is_list_item(trimmed).is_some() {
-            flush(&mut body, &mut paragraph);
-            let ordered = is_list_item(trimmed) == Some(true);
-            let tag = if ordered { "ol" } else { "ul" };
-            body.push_str(&format!("<{tag}>"));
-            while i < lines.len() {
-                let item = lines[i].trim();
-                match is_list_item(item) {
-                    Some(o) if o == ordered => {
-                        let text = item
-                            .split_once(|c: char| c.is_whitespace())
-                            .map(|(_, rest)| rest.trim())
-                            .unwrap_or("");
-                        let text = text
-                            .strip_prefix("[] ")
-                            .or_else(|| text.strip_prefix("[x] "))
-                            .unwrap_or(text);
-                        body.push_str(&format!("<li>{}</li>", md_inline(text)));
-                        i += 1;
+                        .trim_matches('|')
+                        .split('|')
+                        .map(|c| c.trim().to_string())
+                        .collect();
+                    if !cells
+                        .iter()
+                        .all(|c| c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')))
+                    {
+                        rows.push(cells);
                     }
-                    _ => break,
+                    i += 1;
                 }
-            }
-            i -= 1;
-            body.push_str(&format!("</{tag}>"));
-        } else if trimmed.starts_with('|') && trimmed.ends_with('|') {
-            flush(&mut body, &mut paragraph);
-            let mut rows: Vec<Vec<String>> = Vec::new();
-            while i < lines.len() && lines[i].trim().starts_with('|') {
-                let cells: Vec<String> = lines[i]
-                    .trim()
-                    .trim_matches('|')
-                    .split('|')
-                    .map(|c| c.trim().to_string())
-                    .collect();
-                if !cells
-                    .iter()
-                    .all(|c| c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')))
-                {
-                    rows.push(cells);
+                i -= 1;
+                body.push_str("<table>");
+                for (r, row) in rows.iter().enumerate() {
+                    body.push_str("<tr>");
+                    let cell_tag = if r == 0 { "th" } else { "td" };
+                    for cell in row {
+                        body.push_str(&format!("<{cell_tag}>{}</{cell_tag}>", md_inline(cell)));
+                    }
+                    body.push_str("</tr>");
                 }
-                i += 1;
+                body.push_str("</table>");
+            } else if trimmed.starts_with('<') {
+                flush(&mut body, &mut paragraph);
+                body.push_str(trimmed);
+            } else {
+                paragraph.push(trimmed.to_string());
             }
-            i -= 1;
-            body.push_str("<table>");
-            for (r, row) in rows.iter().enumerate() {
-                body.push_str("<tr>");
-                let cell_tag = if r == 0 { "th" } else { "td" };
-                for cell in row {
-                    body.push_str(&format!("<{cell_tag}>{}</{cell_tag}>", md_inline(cell)));
-                }
-                body.push_str("</tr>");
-            }
-            body.push_str("</table>");
-        } else if trimmed.starts_with('<') {
-            flush(&mut body, &mut paragraph);
-            body.push_str(trimmed);
-        } else {
-            paragraph.push(trimmed.to_string());
+            i += 1;
         }
-        i += 1;
-    }
-    flush(&mut body, &mut paragraph);
-    let title = title.unwrap_or_else(|| title_hint.to_string());
-    let mut book = Book {
-        title: title.clone(),
-        chapters: vec![chapter("index.md", wrap_xhtml(&title, &body), 0)],
-        metadata: Metadata {
-            titles: vec![title],
-            creators: author.into_iter().collect(),
-            ..Metadata::default()
-        },
-        ..Book::default()
-    };
-    book.toc = heading_toc(&book, "index.md");
-    book
+        flush(&mut body, &mut paragraph);
+        let title = title.unwrap_or_else(|| title_hint.to_string());
+        let mut book = Book {
+            title: title.clone(),
+            chapters: vec![chapter("index.md", wrap_xhtml(&title, &body), 0)],
+            metadata: Metadata {
+                titles: vec![title],
+                creators: author.into_iter().collect(),
+                ..Metadata::default()
+            },
+            ..Book::default()
+        };
+        book.toc = heading_toc(&book, "index.md");
+        book
+    })
 }
 
 fn atx_level(line: &str) -> Option<usize> {
@@ -560,257 +564,259 @@ fn open_fb2_unguarded(path: &Path) -> Result<Book> {
 /// chapters, paragraphs/subtitles/empty lines, emphasis/strong/
 /// links, inline images and the coverpage binary.
 pub fn parse_fb2_book(xml: &str, title_hint: &str) -> Book {
-    use quick_xml::events::Event;
-    let mut reader = quick_xml::Reader::from_str(xml);
-    let mut title = String::new();
-    let mut authors: Vec<String> = Vec::new();
-    let mut language = None;
-    let mut binaries: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut cover_id: Option<String> = None;
-    let mut chapters: Vec<Chapter> = Vec::new();
-    let mut toc: Vec<TocEntry> = Vec::new();
+    crate::epub::guarded_default(|| {
+        use quick_xml::events::Event;
+        let mut reader = quick_xml::Reader::from_str(xml);
+        let mut title = String::new();
+        let mut authors: Vec<String> = Vec::new();
+        let mut language = None;
+        let mut binaries: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut cover_id: Option<String> = None;
+        let mut chapters: Vec<Chapter> = Vec::new();
+        let mut toc: Vec<TocEntry> = Vec::new();
 
-    let mut stack: Vec<String> = Vec::new();
-    let mut capture: Option<String> = None;
-    let mut author_parts: Vec<String> = Vec::new();
-    let mut section_depth = 0usize;
-    let mut section_html = String::new();
-    let mut section_title = String::new();
-    let mut in_section_title = false;
-    let mut binary_id: Option<String> = None;
-    let mut binary_text = String::new();
-    let mut paragraph: Option<String> = None;
+        let mut stack: Vec<String> = Vec::new();
+        let mut capture: Option<String> = None;
+        let mut author_parts: Vec<String> = Vec::new();
+        let mut section_depth = 0usize;
+        let mut section_html = String::new();
+        let mut section_title = String::new();
+        let mut in_section_title = false;
+        let mut binary_id: Option<String> = None;
+        let mut binary_text = String::new();
+        let mut paragraph: Option<String> = None;
 
-    let finish_section = |chapters: &mut Vec<Chapter>,
-                          toc: &mut Vec<TocEntry>,
-                          html: &mut String,
-                          sec_title: &mut String| {
-        if html.trim().is_empty() && sec_title.trim().is_empty() {
-            return;
-        }
-        if chapters.len() >= MAX_CHAPTERS {
-            return;
-        }
-        let index = chapters.len();
-        let heading = if sec_title.trim().is_empty() {
-            String::new()
-        } else {
-            format!("<h2>{}</h2>", escape_html(sec_title.trim()))
+        let finish_section = |chapters: &mut Vec<Chapter>,
+                              toc: &mut Vec<TocEntry>,
+                              html: &mut String,
+                              sec_title: &mut String| {
+            if html.trim().is_empty() && sec_title.trim().is_empty() {
+                return;
+            }
+            if chapters.len() >= MAX_CHAPTERS {
+                return;
+            }
+            let index = chapters.len();
+            let heading = if sec_title.trim().is_empty() {
+                String::new()
+            } else {
+                format!("<h2>{}</h2>", escape_html(sec_title.trim()))
+            };
+            chapters.push(chapter(
+                &format!("section{index}.xhtml"),
+                wrap_xhtml(sec_title.trim(), &format!("{heading}{html}")),
+                index,
+            ));
+            if !sec_title.trim().is_empty() {
+                toc.push(TocEntry {
+                    label: sec_title.trim().to_string(),
+                    href: format!("section{index}.xhtml"),
+                    fragment: None,
+                    level: 0,
+                    chapter_index: Some(index),
+                    char_offset: Some(0),
+                    epub_type: None,
+                });
+            }
+            html.clear();
+            sec_title.clear();
         };
-        chapters.push(chapter(
-            &format!("section{index}.xhtml"),
-            wrap_xhtml(sec_title.trim(), &format!("{heading}{html}")),
-            index,
-        ));
-        if !sec_title.trim().is_empty() {
-            toc.push(TocEntry {
-                label: sec_title.trim().to_string(),
-                href: format!("section{index}.xhtml"),
-                fragment: None,
-                level: 0,
-                chapter_index: Some(index),
-                char_offset: Some(0),
-                epub_type: None,
-            });
-        }
-        html.clear();
-        sec_title.clear();
-    };
 
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) => {
-                let name = e.name().as_ref().to_string();
-                stack.push(name.clone());
-                match name.as_str() {
-                    "book-title" | "lang" | "first-name" | "middle-name" | "last-name"
-                    | "nickname" => capture = Some(name.clone()),
-                    "author" if stack.iter().any(|s| s == "title-info") => author_parts.clear(),
-                    "section" => {
-                        if section_depth == 0 {
-                            section_html.clear();
-                            section_title.clear();
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(e)) => {
+                    let name = e.name().as_ref().to_string();
+                    stack.push(name.clone());
+                    match name.as_str() {
+                        "book-title" | "lang" | "first-name" | "middle-name" | "last-name"
+                        | "nickname" => capture = Some(name.clone()),
+                        "author" if stack.iter().any(|s| s == "title-info") => author_parts.clear(),
+                        "section" => {
+                            if section_depth == 0 {
+                                section_html.clear();
+                                section_title.clear();
+                            }
+                            section_depth += 1;
                         }
-                        section_depth += 1;
-                    }
-                    "title" if section_depth > 0 => in_section_title = true,
-                    "p" | "subtitle" if section_depth > 0 && !in_section_title => {
-                        paragraph = Some(String::new())
-                    }
-                    "emphasis" => {
-                        if let Some(p) = &mut paragraph {
-                            p.push_str("<em>")
+                        "title" if section_depth > 0 => in_section_title = true,
+                        "p" | "subtitle" if section_depth > 0 && !in_section_title => {
+                            paragraph = Some(String::new())
                         }
-                    }
-                    "strong" => {
-                        if let Some(p) = &mut paragraph {
-                            p.push_str("<strong>")
+                        "emphasis" => {
+                            if let Some(p) = &mut paragraph {
+                                p.push_str("<em>")
+                            }
                         }
-                    }
-                    "a" => {
-                        if let Some(p) = &mut paragraph {
-                            let href = e
+                        "strong" => {
+                            if let Some(p) = &mut paragraph {
+                                p.push_str("<strong>")
+                            }
+                        }
+                        "a" => {
+                            if let Some(p) = &mut paragraph {
+                                let href = e
+                                    .attributes()
+                                    .flatten()
+                                    .find(|a| a.key.as_ref().ends_with("href"))
+                                    .map(|a| a.value.clone().into_owned())
+                                    .unwrap_or_default();
+                                p.push_str(&format!("<a href=\"{}\">", escape_html(&href)));
+                            }
+                        }
+                        "binary" => {
+                            binary_id = e
                                 .attributes()
                                 .flatten()
-                                .find(|a| a.key.as_ref().ends_with("href"))
-                                .map(|a| a.value.clone().into_owned())
-                                .unwrap_or_default();
-                            p.push_str(&format!("<a href=\"{}\">", escape_html(&href)));
+                                .find(|a| a.key.as_ref() == "id")
+                                .map(|a| a.value.clone().into_owned());
+                            binary_text.clear();
                         }
+                        _ => {}
                     }
-                    "binary" => {
-                        binary_id = e
-                            .attributes()
-                            .flatten()
-                            .find(|a| a.key.as_ref() == "id")
-                            .map(|a| a.value.clone().into_owned());
-                        binary_text.clear();
-                    }
-                    _ => {}
                 }
-            }
-            Ok(Event::Empty(e)) => {
-                let name = e.name().as_ref().to_string();
-                let href = e
-                    .attributes()
-                    .flatten()
-                    .find(|a| a.key.as_ref().ends_with("href"))
-                    .map(|a| a.value.clone().into_owned());
-                match name.as_str() {
-                    "image" => {
-                        if stack.iter().any(|s| s == "coverpage") {
-                            cover_id = href.map(|h| h.trim_start_matches('#').to_string());
-                        } else if let (Some(p), Some(href)) = (&mut paragraph, href.clone()) {
-                            p.push_str(&format!(
-                                "<img src=\"{}\"/>",
-                                escape_html(href.trim_start_matches('#'))
-                            ));
-                        } else if section_depth > 0 {
-                            if let Some(href) = href {
-                                section_html.push_str(&format!(
-                                    "<p><img src=\"{}\"/></p>",
+                Ok(Event::Empty(e)) => {
+                    let name = e.name().as_ref().to_string();
+                    let href = e
+                        .attributes()
+                        .flatten()
+                        .find(|a| a.key.as_ref().ends_with("href"))
+                        .map(|a| a.value.clone().into_owned());
+                    match name.as_str() {
+                        "image" => {
+                            if stack.iter().any(|s| s == "coverpage") {
+                                cover_id = href.map(|h| h.trim_start_matches('#').to_string());
+                            } else if let (Some(p), Some(href)) = (&mut paragraph, href.clone()) {
+                                p.push_str(&format!(
+                                    "<img src=\"{}\"/>",
                                     escape_html(href.trim_start_matches('#'))
                                 ));
-                            }
-                        }
-                    }
-                    "empty-line" if section_depth > 0 => {
-                        section_html.push_str("<p></p>");
-                    }
-                    _ => {}
-                }
-            }
-            Ok(Event::Text(t)) => {
-                let text = decode_entities(&t);
-                if binary_id.is_some() {
-                    if binary_text.len() < MAX_IMAGE_BYTES * 2 {
-                        binary_text.push_str(text.trim());
-                    }
-                } else if let Some(field) = &capture {
-                    match field.as_str() {
-                        "book-title" => title.push_str(text.trim()),
-                        "lang" => language = Some(text.trim().to_string()),
-                        _ => {
-                            if !text.trim().is_empty() {
-                                author_parts.push(text.trim().to_string())
-                            }
-                        }
-                    }
-                } else if in_section_title {
-                    section_title.push_str(&text);
-                } else if let Some(p) = &mut paragraph {
-                    p.push_str(&escape_html(&text));
-                }
-            }
-            Ok(Event::End(e)) => {
-                let name = e.name().as_ref().to_string();
-                match name.as_str() {
-                    "book-title" | "lang" | "first-name" | "middle-name" | "last-name"
-                    | "nickname" => capture = None,
-                    "author" if stack.iter().any(|s| s == "title-info") => {
-                        if !author_parts.is_empty() && authors.len() < 256 {
-                            authors.push(author_parts.join(" "));
-                        }
-                    }
-                    "title" => in_section_title = false,
-                    "p" | "subtitle" => {
-                        if let Some(p) = paragraph.take() {
-                            let tag = if name == "subtitle" { "h3" } else { "p" };
-                            section_html.push_str(&format!("<{tag}>{p}</{tag}>"));
-                        }
-                    }
-                    "emphasis" => {
-                        if let Some(p) = &mut paragraph {
-                            p.push_str("</em>")
-                        }
-                    }
-                    "strong" => {
-                        if let Some(p) = &mut paragraph {
-                            p.push_str("</strong>")
-                        }
-                    }
-                    "a" => {
-                        if let Some(p) = &mut paragraph {
-                            p.push_str("</a>")
-                        }
-                    }
-                    "binary" => {
-                        if let Some(id) = binary_id.take() {
-                            if let Some(bytes) = base64_decode(&binary_text) {
-                                if bytes.len() <= MAX_IMAGE_BYTES {
-                                    binaries.insert(id, bytes);
+                            } else if section_depth > 0 {
+                                if let Some(href) = href {
+                                    section_html.push_str(&format!(
+                                        "<p><img src=\"{}\"/></p>",
+                                        escape_html(href.trim_start_matches('#'))
+                                    ));
                                 }
                             }
                         }
-                        binary_text.clear();
-                    }
-                    "section" => {
-                        section_depth = section_depth.saturating_sub(1);
-                        if section_depth == 0 {
-                            finish_section(
-                                &mut chapters,
-                                &mut toc,
-                                &mut section_html,
-                                &mut section_title,
-                            );
+                        "empty-line" if section_depth > 0 => {
+                            section_html.push_str("<p></p>");
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
-                stack.pop();
+                Ok(Event::Text(t)) => {
+                    let text = decode_entities(&t);
+                    if binary_id.is_some() {
+                        if binary_text.len() < MAX_IMAGE_BYTES * 2 {
+                            binary_text.push_str(text.trim());
+                        }
+                    } else if let Some(field) = &capture {
+                        match field.as_str() {
+                            "book-title" => title.push_str(text.trim()),
+                            "lang" => language = Some(text.trim().to_string()),
+                            _ => {
+                                if !text.trim().is_empty() {
+                                    author_parts.push(text.trim().to_string())
+                                }
+                            }
+                        }
+                    } else if in_section_title {
+                        section_title.push_str(&text);
+                    } else if let Some(p) = &mut paragraph {
+                        p.push_str(&escape_html(&text));
+                    }
+                }
+                Ok(Event::End(e)) => {
+                    let name = e.name().as_ref().to_string();
+                    match name.as_str() {
+                        "book-title" | "lang" | "first-name" | "middle-name" | "last-name"
+                        | "nickname" => capture = None,
+                        "author" if stack.iter().any(|s| s == "title-info") => {
+                            if !author_parts.is_empty() && authors.len() < 256 {
+                                authors.push(author_parts.join(" "));
+                            }
+                        }
+                        "title" => in_section_title = false,
+                        "p" | "subtitle" => {
+                            if let Some(p) = paragraph.take() {
+                                let tag = if name == "subtitle" { "h3" } else { "p" };
+                                section_html.push_str(&format!("<{tag}>{p}</{tag}>"));
+                            }
+                        }
+                        "emphasis" => {
+                            if let Some(p) = &mut paragraph {
+                                p.push_str("</em>")
+                            }
+                        }
+                        "strong" => {
+                            if let Some(p) = &mut paragraph {
+                                p.push_str("</strong>")
+                            }
+                        }
+                        "a" => {
+                            if let Some(p) = &mut paragraph {
+                                p.push_str("</a>")
+                            }
+                        }
+                        "binary" => {
+                            if let Some(id) = binary_id.take() {
+                                if let Some(bytes) = base64_decode(&binary_text) {
+                                    if bytes.len() <= MAX_IMAGE_BYTES {
+                                        binaries.insert(id, bytes);
+                                    }
+                                }
+                            }
+                            binary_text.clear();
+                        }
+                        "section" => {
+                            section_depth = section_depth.saturating_sub(1);
+                            if section_depth == 0 {
+                                finish_section(
+                                    &mut chapters,
+                                    &mut toc,
+                                    &mut section_html,
+                                    &mut section_title,
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                    stack.pop();
+                }
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
             }
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
         }
-    }
-    if chapters.is_empty() {
-        chapters.push(chapter("section0.xhtml", wrap_xhtml(title_hint, ""), 0));
-    }
-    let title = if title.is_empty() {
-        title_hint.to_string()
-    } else {
-        title
-    };
-    let cover = cover_id.as_ref().and_then(|id| {
-        binaries.get(id).map(|_| crate::epub::Cover {
-            href: id.clone(),
-            media_type: "image/jpeg".to_string(),
-        })
-    });
-    Book {
-        title: title.clone(),
-        chapters,
-        toc,
-        images: binaries,
-        cover,
-        metadata: Metadata {
-            titles: vec![title],
-            creators: authors,
-            language,
-            ..Metadata::default()
-        },
-        ..Book::default()
-    }
+        if chapters.is_empty() {
+            chapters.push(chapter("section0.xhtml", wrap_xhtml(title_hint, ""), 0));
+        }
+        let title = if title.is_empty() {
+            title_hint.to_string()
+        } else {
+            title
+        };
+        let cover = cover_id.as_ref().and_then(|id| {
+            binaries.get(id).map(|_| crate::epub::Cover {
+                href: id.clone(),
+                media_type: "image/jpeg".to_string(),
+            })
+        });
+        Book {
+            title: title.clone(),
+            chapters,
+            toc,
+            images: binaries,
+            cover,
+            metadata: Metadata {
+                titles: vec![title],
+                creators: authors,
+                language,
+                ..Metadata::default()
+            },
+            ..Book::default()
+        }
+    })
 }
 
 fn base64_decode(text: &str) -> Option<Vec<u8>> {
@@ -2421,7 +2427,10 @@ pub(crate) fn percent_decode(s: &str) -> String {
     let mut i = 0usize;
     while i < bytes.len() {
         let hex = if bytes[i] == b'%' && i + 2 < bytes.len() {
-            u8::from_str_radix(&s[i + 1..i + 3], 16).ok()
+            // 2 バイトが文字の途中で切れていても panic しないよう、バイト列のまま読む。
+            std::str::from_utf8(&bytes[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
         } else {
             None
         };
@@ -2460,202 +2469,207 @@ fn open_markup_unguarded(path: &Path, kind: MarkupKind) -> Result<Book> {
 }
 
 pub fn parse_markup_book(text: &str, title_hint: &str, kind: MarkupKind) -> Book {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut title = title_hint.to_string();
-    let mut creators: Vec<String> = Vec::new();
-    let mut body = String::new();
-    let mut para: Vec<String> = Vec::new();
-    let mut list_open = false;
-    let mut in_literal = false;
-    let flush_para = |body: &mut String, para: &mut Vec<String>| {
-        if !para.is_empty() {
-            body.push_str(&format!("<p>{}</p>", markup_inline(&para.join(" "), kind)));
-            para.clear();
-        }
-    };
-    let close_list = |body: &mut String, open: &mut bool| {
-        if *open {
-            body.push_str("</ul>");
-            *open = false;
-        }
-    };
-    let mut i = 0usize;
-    while i < lines.len() {
-        let raw = lines[i];
-        let line = raw.trim_end();
-        let trimmed = line.trim();
-        i += 1;
-        // Metadata headers.
-        match kind {
-            MarkupKind::Org if trimmed.to_ascii_lowercase().starts_with("#+title:") => {
-                title = trimmed[8..].trim().to_string();
-                continue;
-            }
-            MarkupKind::Org if trimmed.to_ascii_lowercase().starts_with("#+author:") => {
-                creators.push(trimmed[9..].trim().to_string());
-                continue;
-            }
-            MarkupKind::Tex if trimmed.starts_with("\\title{") => {
-                if let Some(inner) = tex_arg(trimmed, "title") {
-                    title = inner;
-                }
-                continue;
-            }
-            MarkupKind::Tex if trimmed.starts_with("\\author{") => {
-                if let Some(inner) = tex_arg(trimmed, "author") {
-                    creators.push(inner);
-                }
-                continue;
-            }
-            _ => {}
-        }
-        if in_literal {
-            if (kind == MarkupKind::Org && trimmed.to_ascii_lowercase().starts_with("#+end_"))
-                || (kind == MarkupKind::AsciiDoc && trimmed == "....")
-                || (kind == MarkupKind::Tex && trimmed.starts_with("\\end{verbatim}"))
-            {
-                body.push_str("</pre>");
-                in_literal = false;
-            } else {
-                body.push_str(&escape_html(raw));
-                body.push('\n');
-            }
-            continue;
-        }
-        if (kind == MarkupKind::Org
-            && (trimmed.to_ascii_lowercase().starts_with("#+begin_src")
-                || trimmed.to_ascii_lowercase().starts_with("#+begin_example")))
-            || (kind == MarkupKind::AsciiDoc && trimmed == "....")
-            || (kind == MarkupKind::Tex && trimmed.starts_with("\\begin{verbatim}"))
-        {
-            flush_para(&mut body, &mut para);
-            close_list(&mut body, &mut list_open);
-            body.push_str("<pre>");
-            in_literal = true;
-            continue;
-        }
-        // Comments / directives that carry no body text.
-        let is_comment = match kind {
-            MarkupKind::Org => trimmed.starts_with("#+") || trimmed.starts_with("# "),
-            MarkupKind::AsciiDoc => trimmed.starts_with("//"),
-            MarkupKind::Tex => {
-                trimmed.starts_with('%')
-                    || trimmed.starts_with("\\documentclass")
-                    || trimmed.starts_with("\\usepackage")
-                    || trimmed.starts_with("\\begin{document}")
-                    || trimmed.starts_with("\\end{document}")
-                    || trimmed.starts_with("\\maketitle")
-                    || trimmed.starts_with("\\tableofcontents")
-            }
-            MarkupKind::RestructuredText => {
-                trimmed.starts_with(".. ") && !trimmed.starts_with(".. _")
+    crate::epub::guarded_default(|| {
+        let lines: Vec<&str> = text.lines().collect();
+        let mut title = title_hint.to_string();
+        let mut creators: Vec<String> = Vec::new();
+        let mut body = String::new();
+        let mut para: Vec<String> = Vec::new();
+        let mut list_open = false;
+        let mut in_literal = false;
+        let flush_para = |body: &mut String, para: &mut Vec<String>| {
+            if !para.is_empty() {
+                body.push_str(&format!("<p>{}</p>", markup_inline(&para.join(" "), kind)));
+                para.clear();
             }
         };
-        if is_comment {
-            continue;
-        }
-        // Headings.
-        let heading: Option<(usize, String)> = match kind {
-            MarkupKind::Org => {
-                let stars = line.chars().take_while(|c| *c == '*').count();
-                if stars >= 1 && line[stars..].starts_with(' ') && stars <= 6 {
-                    Some((stars, line[stars..].trim().to_string()))
-                } else {
-                    None
-                }
+        let close_list = |body: &mut String, open: &mut bool| {
+            if *open {
+                body.push_str("</ul>");
+                *open = false;
             }
-            MarkupKind::AsciiDoc => {
-                let eqs = line.chars().take_while(|c| *c == '=').count();
-                if eqs >= 1 && line[eqs..].starts_with(' ') && eqs <= 6 {
-                    Some((eqs, line[eqs..].trim().to_string()))
-                } else {
-                    None
+        };
+        let mut i = 0usize;
+        while i < lines.len() {
+            let raw = lines[i];
+            let line = raw.trim_end();
+            let trimmed = line.trim();
+            i += 1;
+            // Metadata headers.
+            match kind {
+                MarkupKind::Org if trimmed.to_ascii_lowercase().starts_with("#+title:") => {
+                    title = trimmed[8..].trim().to_string();
+                    continue;
                 }
+                MarkupKind::Org if trimmed.to_ascii_lowercase().starts_with("#+author:") => {
+                    creators.push(trimmed[9..].trim().to_string());
+                    continue;
+                }
+                MarkupKind::Tex if trimmed.starts_with("\\title{") => {
+                    if let Some(inner) = tex_arg(trimmed, "title") {
+                        title = inner;
+                    }
+                    continue;
+                }
+                MarkupKind::Tex if trimmed.starts_with("\\author{") => {
+                    if let Some(inner) = tex_arg(trimmed, "author") {
+                        creators.push(inner);
+                    }
+                    continue;
+                }
+                _ => {}
             }
-            MarkupKind::Tex => ["chapter", "section", "subsection", "subsubsection"]
-                .iter()
-                .enumerate()
-                .find_map(|(level, name)| tex_arg(trimmed, name).map(|inner| (level + 1, inner))),
-            MarkupKind::RestructuredText => {
-                // Underline (and optional overline) of one
-                // repeated punctuation character.
-                let next = lines.get(i).map(|l| l.trim()).unwrap_or("");
-                let level = rst_underline_level(next, trimmed.chars().count());
-                if let Some(level) = level.filter(|_| !trimmed.is_empty()) {
-                    i += 1; // consume the underline
-                    Some((level, trimmed.to_string()))
-                } else if rst_underline_level(trimmed, 1).is_some()
-                    && lines
-                        .get(i + 1)
-                        .is_some_and(|l| rst_underline_level(l.trim(), 1).is_some())
+            if in_literal {
+                if (kind == MarkupKind::Org && trimmed.to_ascii_lowercase().starts_with("#+end_"))
+                    || (kind == MarkupKind::AsciiDoc && trimmed == "....")
+                    || (kind == MarkupKind::Tex && trimmed.starts_with("\\end{verbatim}"))
                 {
-                    // Overline + title + underline.
-                    let label = lines[i].trim().to_string();
-                    let level = rst_underline_level(trimmed, label.chars().count()).unwrap_or(1);
-                    i += 2;
-                    Some((level, label))
+                    body.push_str("</pre>");
+                    in_literal = false;
                 } else {
-                    None
+                    body.push_str(&escape_html(raw));
+                    body.push('\n');
                 }
+                continue;
             }
-        };
-        if let Some((level, label)) = heading {
-            flush_para(&mut body, &mut para);
+            if (kind == MarkupKind::Org
+                && (trimmed.to_ascii_lowercase().starts_with("#+begin_src")
+                    || trimmed.to_ascii_lowercase().starts_with("#+begin_example")))
+                || (kind == MarkupKind::AsciiDoc && trimmed == "....")
+                || (kind == MarkupKind::Tex && trimmed.starts_with("\\begin{verbatim}"))
+            {
+                flush_para(&mut body, &mut para);
+                close_list(&mut body, &mut list_open);
+                body.push_str("<pre>");
+                in_literal = true;
+                continue;
+            }
+            // Comments / directives that carry no body text.
+            let is_comment = match kind {
+                MarkupKind::Org => trimmed.starts_with("#+") || trimmed.starts_with("# "),
+                MarkupKind::AsciiDoc => trimmed.starts_with("//"),
+                MarkupKind::Tex => {
+                    trimmed.starts_with('%')
+                        || trimmed.starts_with("\\documentclass")
+                        || trimmed.starts_with("\\usepackage")
+                        || trimmed.starts_with("\\begin{document}")
+                        || trimmed.starts_with("\\end{document}")
+                        || trimmed.starts_with("\\maketitle")
+                        || trimmed.starts_with("\\tableofcontents")
+                }
+                MarkupKind::RestructuredText => {
+                    trimmed.starts_with(".. ") && !trimmed.starts_with(".. _")
+                }
+            };
+            if is_comment {
+                continue;
+            }
+            // Headings.
+            let heading: Option<(usize, String)> = match kind {
+                MarkupKind::Org => {
+                    let stars = line.chars().take_while(|c| *c == '*').count();
+                    if stars >= 1 && line[stars..].starts_with(' ') && stars <= 6 {
+                        Some((stars, line[stars..].trim().to_string()))
+                    } else {
+                        None
+                    }
+                }
+                MarkupKind::AsciiDoc => {
+                    let eqs = line.chars().take_while(|c| *c == '=').count();
+                    if eqs >= 1 && line[eqs..].starts_with(' ') && eqs <= 6 {
+                        Some((eqs, line[eqs..].trim().to_string()))
+                    } else {
+                        None
+                    }
+                }
+                MarkupKind::Tex => ["chapter", "section", "subsection", "subsubsection"]
+                    .iter()
+                    .enumerate()
+                    .find_map(|(level, name)| {
+                        tex_arg(trimmed, name).map(|inner| (level + 1, inner))
+                    }),
+                MarkupKind::RestructuredText => {
+                    // Underline (and optional overline) of one
+                    // repeated punctuation character.
+                    let next = lines.get(i).map(|l| l.trim()).unwrap_or("");
+                    let level = rst_underline_level(next, trimmed.chars().count());
+                    if let Some(level) = level.filter(|_| !trimmed.is_empty()) {
+                        i += 1; // consume the underline
+                        Some((level, trimmed.to_string()))
+                    } else if rst_underline_level(trimmed, 1).is_some()
+                        && lines
+                            .get(i + 1)
+                            .is_some_and(|l| rst_underline_level(l.trim(), 1).is_some())
+                    {
+                        // Overline + title + underline.
+                        let label = lines[i].trim().to_string();
+                        let level =
+                            rst_underline_level(trimmed, label.chars().count()).unwrap_or(1);
+                        i += 2;
+                        Some((level, label))
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some((level, label)) = heading {
+                flush_para(&mut body, &mut para);
+                close_list(&mut body, &mut list_open);
+                let level = level.clamp(1, 6);
+                if level == 1 && body.is_empty() && title == title_hint {
+                    title = strip_tags(&markup_inline(&label, kind));
+                }
+                body.push_str(&format!(
+                    "<h{level}>{}</h{level}>",
+                    markup_inline(&label, kind)
+                ));
+                continue;
+            }
+            if trimmed.is_empty() {
+                flush_para(&mut body, &mut para);
+                close_list(&mut body, &mut list_open);
+                continue;
+            }
+            // List items.
+            let item = match kind {
+                MarkupKind::Tex => trimmed.strip_prefix("\\item").map(|s| s.trim()),
+                _ => ["- ", "* ", "+ "]
+                    .iter()
+                    .find_map(|marker| trimmed.strip_prefix(marker)),
+            };
+            if let Some(item) = item {
+                flush_para(&mut body, &mut para);
+                if !list_open {
+                    body.push_str("<ul>");
+                    list_open = true;
+                }
+                body.push_str(&format!("<li>{}</li>", markup_inline(item, kind)));
+                continue;
+            }
             close_list(&mut body, &mut list_open);
-            let level = level.clamp(1, 6);
-            if level == 1 && body.is_empty() && title == title_hint {
-                title = strip_tags(&markup_inline(&label, kind));
-            }
-            body.push_str(&format!(
-                "<h{level}>{}</h{level}>",
-                markup_inline(&label, kind)
-            ));
-            continue;
+            para.push(trimmed.to_string());
         }
-        if trimmed.is_empty() {
-            flush_para(&mut body, &mut para);
-            close_list(&mut body, &mut list_open);
-            continue;
-        }
-        // List items.
-        let item = match kind {
-            MarkupKind::Tex => trimmed.strip_prefix("\\item").map(|s| s.trim()),
-            _ => ["- ", "* ", "+ "]
-                .iter()
-                .find_map(|marker| trimmed.strip_prefix(marker)),
-        };
-        if let Some(item) = item {
-            flush_para(&mut body, &mut para);
-            if !list_open {
-                body.push_str("<ul>");
-                list_open = true;
-            }
-            body.push_str(&format!("<li>{}</li>", markup_inline(item, kind)));
-            continue;
-        }
+        flush_para(&mut body, &mut para);
         close_list(&mut body, &mut list_open);
-        para.push(trimmed.to_string());
-    }
-    flush_para(&mut body, &mut para);
-    close_list(&mut body, &mut list_open);
-    if in_literal {
-        body.push_str("</pre>");
-    }
-    if body.is_empty() {
-        body.push_str("<p></p>");
-    }
-    let mut book = Book {
-        title: title.clone(),
-        chapters: vec![chapter("index.html", wrap_xhtml(&title, &body), 0)],
-        metadata: Metadata {
-            titles: vec![title],
-            creators,
-            ..Metadata::default()
-        },
-        ..Book::default()
-    };
-    book.toc = heading_toc(&book, "index.html");
-    book
+        if in_literal {
+            body.push_str("</pre>");
+        }
+        if body.is_empty() {
+            body.push_str("<p></p>");
+        }
+        let mut book = Book {
+            title: title.clone(),
+            chapters: vec![chapter("index.html", wrap_xhtml(&title, &body), 0)],
+            metadata: Metadata {
+                titles: vec![title],
+                creators,
+                ..Metadata::default()
+            },
+            ..Book::default()
+        };
+        book.toc = heading_toc(&book, "index.html");
+        book
+    })
 }
 
 fn rst_underline_level(line: &str, min_len: usize) -> Option<usize> {
@@ -2676,6 +2690,32 @@ fn rst_underline_level(line: &str, min_len: usize) -> Option<usize> {
     })
 }
 
+/// 各 `{` に対応する `}` の位置（バイト）。対応の取れない `{` は含まない。
+fn brace_matches(text: &str) -> std::collections::HashMap<usize, usize> {
+    let mut stack: Vec<usize> = Vec::new();
+    let mut matches = std::collections::HashMap::new();
+    for (i, b) in text.bytes().enumerate() {
+        match b {
+            b'{' => stack.push(i),
+            b'}' => {
+                if let Some(open) = stack.pop() {
+                    matches.insert(open, i);
+                }
+            }
+            _ => {}
+        }
+    }
+    matches
+}
+
+/// `\command{…}` / `\command*{…}` の `{` の位置（`line` の先頭からのバイト数）。
+fn tex_arg_open(line: &str, command: &str) -> Option<usize> {
+    let rest = line.strip_prefix('\\')?.strip_prefix(command)?;
+    let rest = rest.strip_prefix('*').unwrap_or(rest);
+    rest.strip_prefix('{')?;
+    Some(line.len() - rest.len())
+}
+
 fn tex_arg(line: &str, command: &str) -> Option<String> {
     let rest = line.strip_prefix(&format!("\\{command}"))?;
     let rest = rest.strip_prefix('*').unwrap_or(rest);
@@ -2684,18 +2724,89 @@ fn tex_arg(line: &str, command: &str) -> Option<String> {
     Some(inner[..end].trim().to_string())
 }
 
+/// 入れ子の `\textbf{…}` などを読む深さの上限。超えた分は、文字としてそのまま出す。
+const MAX_MARKUP_DEPTH: usize = 16;
+/// 行内記法の変換（再帰を含む 1 回分）の作業量の上限。`steps` は読んだ位置の数で、入力の長さに
+/// 「入力の長さの半分 + 32 Ki」を足した量（最大でも 4 Mi）。`bytes` は出す文字列の量で、
+/// 入力の長さの 2 倍 + 32 Ki。普通の段落が数回の命令を含むときの読み直しや、記法の印は
+/// これより十分に小さい。超えたら、深い所は残りを捨て、いちばん外側は残りを文字として出す。
+const MAX_MARKUP_STEPS: usize = 4 * 1024 * 1024;
+
+struct MarkupBudget {
+    steps: usize,
+    bytes: usize,
+}
+
+impl MarkupBudget {
+    fn spent(&self) -> bool {
+        self.steps == 0 || self.bytes == 0
+    }
+
+    /// `n` バイトを出す分を数える。足りなければ使い切って `false`。
+    fn charge(&mut self, n: usize) -> bool {
+        if n > self.bytes {
+            self.bytes = 0;
+            false
+        } else {
+            self.bytes -= n;
+            true
+        }
+    }
+}
+
 /// Inline markup for the lightweight dialects: `**bold**`,
 /// `*italic*` / `/italic/` (Org), ``code``, and TeX
 /// `\textbf{}` / `\emph{}` / `\texttt{}`. Everything else is
 /// escaped; no macro expansion beyond these.
 fn markup_inline(text: &str, kind: MarkupKind) -> String {
+    let mut budget = MarkupBudget {
+        steps: text
+            .len()
+            .saturating_add(text.len() / 2)
+            .saturating_add(32 * 1024)
+            .min(MAX_MARKUP_STEPS),
+        bytes: text.len().saturating_mul(2).saturating_add(32 * 1024),
+    };
+    markup_inline_bounded(text, kind, 0, &mut budget)
+}
+
+fn markup_inline_bounded(
+    text: &str,
+    kind: MarkupKind,
+    depth: usize,
+    budget: &mut MarkupBudget,
+) -> String {
+    if depth > MAX_MARKUP_DEPTH {
+        // 深すぎる入れ子は読まずに文字として出す。出す量も、作業量として数える。
+        budget.steps = budget.steps.saturating_sub(text.len());
+        return if budget.charge(text.len()) {
+            escape_html(text)
+        } else {
+            String::new()
+        };
+    }
     let mut out = String::new();
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let rest: String = chars[i..].iter().collect();
+    // 残りの文字列は、毎回コピーせず、位置（バイト）で持つ。
+    let mut pos = 0usize;
+    // `{` と `}` の対応は、1 回だけ調べる。
+    let matches = if kind == MarkupKind::Tex {
+        brace_matches(text)
+    } else {
+        Default::default()
+    };
+    while pos < text.len() {
+        if budget.spent() {
+            // 作業量の上限に達したら、いちばん外側だけが、残りを文字として出す。
+            if depth == 0 {
+                out.push_str(&escape_html(&text[pos..]));
+            }
+            break;
+        }
+        budget.steps -= 1;
+        let rest = &text[pos..];
+        let first = rest.chars().next().unwrap_or(' ');
         let mut handled = false;
-        if kind == MarkupKind::Tex && chars[i] == '\\' {
+        if kind == MarkupKind::Tex && first == '\\' {
             for (command, tag) in [
                 ("textbf", "strong"),
                 ("emph", "em"),
@@ -2703,13 +2814,22 @@ fn markup_inline(text: &str, kind: MarkupKind) -> String {
                 ("texttt", "code"),
                 ("underline", "u"),
             ] {
-                if let Some(inner) = tex_arg(&rest, command) {
-                    let consumed = rest.find('}').map(|p| p + 1).unwrap_or(rest.len());
-                    out.push_str(&format!("<{tag}>{}</{tag}>", markup_inline(&inner, kind)));
-                    i += rest[..consumed].chars().count();
-                    handled = true;
-                    break;
-                }
+                // 引数は、対応する `}` までを 1 つとして読む（以前は、最後の `}` までを内側とし、
+                // 読み進める量は最初の `}` で決めていたので、1 行に命令が 2 つ以上あると、
+                // 同じ文字列を何度も出した）。
+                let Some(open) = tex_arg_open(rest, command) else {
+                    continue;
+                };
+                let Some(&close) = matches.get(&(pos + open)) else {
+                    continue;
+                };
+                let inner = text[pos + open + 1..close].trim();
+                budget.charge(2 * tag.len() + 5);
+                let inner = markup_inline_bounded(inner, kind, depth + 1, budget);
+                out.push_str(&format!("<{tag}>{inner}</{tag}>"));
+                pos = close + 1;
+                handled = true;
+                break;
             }
             if handled {
                 continue;
@@ -2717,20 +2837,22 @@ fn markup_inline(text: &str, kind: MarkupKind) -> String {
             // Unknown command: drop the command name, keep a
             // braced argument as plain text.
             let name_len = rest[1..]
-                .chars()
+                .bytes()
                 .take_while(|c| c.is_ascii_alphabetic())
                 .count();
             if name_len > 0 {
-                let after: String = rest.chars().skip(1 + name_len).collect();
-                if let Some(inner) = after
-                    .strip_prefix('{')
-                    .and_then(|s| s.rfind('}').map(|end| s[..end].to_string()))
-                {
-                    out.push_str(&markup_inline(&inner, kind));
-                    i += 1 + name_len + inner.chars().count() + 2;
-                } else {
-                    i += 1 + name_len;
+                let open = pos + 1 + name_len;
+                if let Some(&close) = matches.get(&open) {
+                    out.push_str(&markup_inline_bounded(
+                        &text[open + 1..close],
+                        kind,
+                        depth + 1,
+                        budget,
+                    ));
+                    pos = close + 1;
+                    continue;
                 }
+                pos += 1 + name_len;
                 continue;
             }
         }
@@ -2741,8 +2863,9 @@ fn markup_inline(text: &str, kind: MarkupKind) -> String {
             if let Some(end) = found {
                 let inner = &rest[marker.len()..marker.len() + end];
                 if !inner.contains('\n') {
+                    budget.charge(inner.len() + 2 * tag.len() + 5);
                     out.push_str(&format!("<{tag}>{}</{tag}>", escape_html(inner)));
-                    i += marker.len() + inner.chars().count() + marker.len();
+                    pos += marker.len() + inner.len() + marker.len();
                     handled = true;
                     break;
                 }
@@ -2751,8 +2874,9 @@ fn markup_inline(text: &str, kind: MarkupKind) -> String {
         if handled {
             continue;
         }
-        out.push_str(&escape_html(&chars[i].to_string()));
-        i += 1;
+        budget.charge(first.len_utf8());
+        out.push_str(&escape_html(&first.to_string()));
+        pos += first.len_utf8();
     }
     out
 }
@@ -2989,7 +3113,7 @@ fn parse_ereader_book(bytes: &[u8], offsets: &[usize], title_hint: &str) -> Resu
 }
 
 fn pml_meta_value(pml: &str, key: &str) -> Option<String> {
-    let head = &pml[..pml.len().min(8192)];
+    let head = &pml[..pml.floor_char_boundary(8192)];
     let at = head.find(&format!("{key}=\""))? + key.len() + 2;
     let end = head[at..].find('"')? + at;
     let value = head[at..end].trim().to_string();
@@ -3407,6 +3531,169 @@ fn pml_body_html(pml: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    // ---- markup_inline: 深さと作業量の上限を置く前の実装と、普通の入力で同じ出力になること ----
+
+    fn markup_inline_reference(text: &str, kind: MarkupKind) -> String {
+        let mut out = String::new();
+        let chars: Vec<char> = text.chars().collect();
+        let mut i = 0usize;
+        while i < chars.len() {
+            let rest: String = chars[i..].iter().collect();
+            let mut handled = false;
+            if kind == MarkupKind::Tex && chars[i] == '\\' {
+                for (command, tag) in [
+                    ("textbf", "strong"),
+                    ("emph", "em"),
+                    ("textit", "em"),
+                    ("texttt", "code"),
+                    ("underline", "u"),
+                ] {
+                    if let Some(inner) = tex_arg(&rest, command) {
+                        let consumed = rest.find('}').map(|p| p + 1).unwrap_or(rest.len());
+                        out.push_str(&format!(
+                            "<{tag}>{}</{tag}>",
+                            markup_inline_reference(&inner, kind)
+                        ));
+                        i += rest[..consumed].chars().count();
+                        handled = true;
+                        break;
+                    }
+                }
+                if handled {
+                    continue;
+                }
+                // Unknown command: drop the command name, keep a
+                // braced argument as plain text.
+                let name_len = rest[1..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphabetic())
+                    .count();
+                if name_len > 0 {
+                    let after: String = rest.chars().skip(1 + name_len).collect();
+                    if let Some(inner) = after
+                        .strip_prefix('{')
+                        .and_then(|s| s.rfind('}').map(|end| s[..end].to_string()))
+                    {
+                        out.push_str(&markup_inline_reference(&inner, kind));
+                        i += 1 + name_len + inner.chars().count() + 2;
+                    } else {
+                        i += 1 + name_len;
+                    }
+                    continue;
+                }
+            }
+            for (marker, tag) in [("**", "strong"), ("``", "code"), ("*", "em")] {
+                let found = rest
+                    .strip_prefix(marker)
+                    .and_then(|tail| tail.find(marker).filter(|end| *end > 0));
+                if let Some(end) = found {
+                    let inner = &rest[marker.len()..marker.len() + end];
+                    if !inner.contains('\n') {
+                        out.push_str(&format!("<{tag}>{}</{tag}>", escape_html(inner)));
+                        i += marker.len() + inner.chars().count() + marker.len();
+                        handled = true;
+                        break;
+                    }
+                }
+            }
+            if handled {
+                continue;
+            }
+            out.push_str(&escape_html(&chars[i].to_string()));
+            i += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn markup_inline_matches_the_reference_on_small_inputs() {
+        // 記号の組み合わせを総当たりする（長さ 8 まで、約 8 万通り）。
+        let alphabet = ['\\', '{', '}', '*', 'a', ' ', 'é', '`'];
+        let mut count = 0usize;
+        let mut buf = Vec::new();
+        fn go(buf: &mut Vec<usize>, alphabet: &[char], left: usize, count: &mut usize) {
+            let text: String = buf.iter().map(|&i| alphabet[i]).collect();
+            // 変更前は、`{` と `}` の対応を取らず、1 行に `}` が 2 つ以上あると同じ文字列を
+            // 繰り返し出した（直した）。突き合わせるのは、`{…}` が高々 1 組で対応の取れた入力と、
+            // TeX 以外の記法。
+            let pairs = brace_matches(&text).len();
+            let braces_agree = pairs <= 1
+                && text.matches('{').count() == pairs
+                && text.matches('}').count() == pairs;
+            for kind in [MarkupKind::Tex, MarkupKind::Org] {
+                if kind == MarkupKind::Tex && !braces_agree {
+                    continue;
+                }
+                assert_eq!(
+                    markup_inline(&text, kind),
+                    markup_inline_reference(&text, kind),
+                    "{text:?} {kind:?}"
+                );
+            }
+            *count += 1;
+            if left == 0 {
+                return;
+            }
+            for i in 0..alphabet.len() {
+                buf.push(i);
+                go(buf, alphabet, left - 1, count);
+                buf.pop();
+            }
+        }
+        go(&mut buf, &alphabet, 6, &mut count);
+        assert!(count > 100_000);
+        for text in [
+            r"\textbf{太字} です。",
+            r"\section{見出し} 本文 *em* **strong** ``code``",
+            "日本語の *強調* と **太字** と ``等幅`` の段落。",
+        ] {
+            for kind in [MarkupKind::Tex, MarkupKind::Org] {
+                assert_eq!(
+                    markup_inline(text, kind),
+                    markup_inline_reference(text, kind)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tex_commands_use_the_matching_brace() {
+        let tex = |t: &str| markup_inline(t, MarkupKind::Tex);
+        assert_eq!(
+            tex(r"\textbf{太字} と \emph{強調} と \texttt{code} です。"),
+            "<strong>太字</strong> と <em>強調</em> と <code>code</code> です。"
+        );
+        assert_eq!(
+            tex(r"\textbf{a \textit{b} c} d"),
+            "<strong>a <em>b</em> c</strong> d"
+        );
+        assert_eq!(tex(r"\unknown{引数} と \other{x}"), "引数 と x");
+        assert_eq!(tex(r"\textbf{閉じない"), "{閉じない");
+    }
+
+    #[test]
+    fn nested_tex_commands_stay_linear() {
+        let text = format!("{}x{}", "\\textbf{".repeat(20_000), "}".repeat(20_000));
+        let start = std::time::Instant::now();
+        let out = markup_inline(&text, MarkupKind::Tex);
+        assert!(out.len() < text.len() * 8, "{} バイト", out.len());
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+        let begins = "\\begin{".repeat(60_000);
+        let out = markup_inline(&begins, MarkupKind::Tex);
+        assert!(out.len() < begins.len() * 8, "{} バイト", out.len());
+    }
+
+    #[test]
+    fn pml_meta_value_cut_inside_a_multibyte_char_does_not_panic() {
+        // 8192 バイトの上限が 3 バイト文字の途中に当たる。
+        let pml = format!("{}title=\"題\"", "あ".repeat(2731));
+        assert!(super::pml_meta_value(&pml, "title").is_none());
+        assert_eq!(
+            super::pml_meta_value("title=\"題\"", "title").as_deref(),
+            Some("題")
+        );
+    }
+
     #[test]
     fn cbt_tar_comic_and_gzip() {
         // Self-generated tar with ComicInfo + two pages.

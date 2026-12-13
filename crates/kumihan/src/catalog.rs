@@ -135,59 +135,72 @@ pub fn book_stats(book: &Book) -> BookStats {
 }
 
 pub fn book_stats_at_speed(book: &Book, chars_per_minute: f32) -> BookStats {
-    let mut chapters = Vec::with_capacity(book.chapters.len());
-    let mut total_chars = 0usize;
-    let mut total_chars_all = 0usize;
-    let mut total_images = 0usize;
-    let mut total_links = 0usize;
-    for (i, chapter) in book.chapters.iter().enumerate() {
-        let parsed = parse_chapter(&chapter.xhtml, &chapter.href);
-        let chars = parsed.plain_text.chars().count();
-        let mut images = 0usize;
-        let mut links = 0usize;
-        let mut prev_link: Option<&str> = None;
-        for block in &parsed.blocks {
-            for inline in &block.inlines {
-                match inline {
-                    Inline::Image { .. } | Inline::Svg { .. } => images += 1,
-                    _ => {}
+    crate::epub::guarded(
+        || BookStats {
+            chapters: Vec::new(),
+            total_chars: 0,
+            total_chars_all: 0,
+            total_images: 0,
+            total_links: 0,
+            toc_entries: 0,
+            estimated_minutes: 0.0,
+        },
+        || {
+            let mut chapters = Vec::with_capacity(book.chapters.len());
+            let mut total_chars = 0usize;
+            let mut total_chars_all = 0usize;
+            let mut total_images = 0usize;
+            let mut total_links = 0usize;
+            for (i, chapter) in book.chapters.iter().enumerate() {
+                let parsed = parse_chapter(&chapter.xhtml, &chapter.href);
+                let chars = parsed.plain_text.chars().count();
+                let mut images = 0usize;
+                let mut links = 0usize;
+                let mut prev_link: Option<&str> = None;
+                for block in &parsed.blocks {
+                    for inline in &block.inlines {
+                        match inline {
+                            Inline::Image { .. } | Inline::Svg { .. } => images += 1,
+                            _ => {}
+                        }
+                        let link = inline_link(inline);
+                        if link.is_some() && link != prev_link {
+                            links += 1;
+                        }
+                        prev_link = link;
+                    }
                 }
-                let link = inline_link(inline);
-                if link.is_some() && link != prev_link {
-                    links += 1;
+                total_chars_all += chars;
+                if chapter.linear {
+                    total_chars += chars;
                 }
-                prev_link = link;
+                total_images += images;
+                total_links += links;
+                chapters.push(ChapterStats {
+                    chapter_index: i,
+                    href: chapter.href.clone(),
+                    linear: chapter.linear,
+                    chars,
+                    images,
+                    links,
+                });
             }
-        }
-        total_chars_all += chars;
-        if chapter.linear {
-            total_chars += chars;
-        }
-        total_images += images;
-        total_links += links;
-        chapters.push(ChapterStats {
-            chapter_index: i,
-            href: chapter.href.clone(),
-            linear: chapter.linear,
-            chars,
-            images,
-            links,
-        });
-    }
-    let speed = if chars_per_minute.is_finite() && chars_per_minute > 0.0 {
-        chars_per_minute
-    } else {
-        DEFAULT_CHARS_PER_MINUTE
-    };
-    BookStats {
-        chapters,
-        total_chars,
-        total_chars_all,
-        total_images,
-        total_links,
-        toc_entries: book.toc.len(),
-        estimated_minutes: total_chars as f32 / speed,
-    }
+            let speed = if chars_per_minute.is_finite() && chars_per_minute > 0.0 {
+                chars_per_minute
+            } else {
+                DEFAULT_CHARS_PER_MINUTE
+            };
+            BookStats {
+                chapters,
+                total_chars,
+                total_chars_all,
+                total_images,
+                total_links,
+                toc_entries: book.toc.len(),
+                estimated_minutes: total_chars as f32 / speed,
+            }
+        },
+    )
 }
 
 /// Estimated minutes to read `chars` characters at `speed`
@@ -267,56 +280,60 @@ pub fn link_kind(href: &str) -> LinkKind {
 /// Every link in the book, in reading order, with consecutive
 /// inlines of one anchor merged into a single entry.
 pub fn book_links(book: &Book) -> Vec<BookLink> {
-    let mut out: Vec<BookLink> = Vec::new();
-    for (chapter_index, chapter) in book.chapters.iter().enumerate() {
-        let parsed = parse_chapter(&chapter.xhtml, &chapter.href);
-        for block in &parsed.blocks {
-            for inline in &block.inlines {
-                let Some(href) = inline_link(inline) else {
-                    continue;
-                };
-                let offset = inline.char_offset();
-                if let Some(last) = out.last_mut() {
-                    if last.chapter_index == chapter_index && last.href == href {
-                        // Same anchor continuing: extend its text.
-                        let text = inline_text(inline);
-                        if last.text.len() + text.len() <= 4096 {
-                            last.text.push_str(text);
-                        }
+    crate::epub::guarded_default(|| {
+        let mut out: Vec<BookLink> = Vec::new();
+        for (chapter_index, chapter) in book.chapters.iter().enumerate() {
+            let parsed = parse_chapter(&chapter.xhtml, &chapter.href);
+            for block in &parsed.blocks {
+                for inline in &block.inlines {
+                    let Some(href) = inline_link(inline) else {
                         continue;
+                    };
+                    let offset = inline.char_offset();
+                    if let Some(last) = out.last_mut() {
+                        if last.chapter_index == chapter_index && last.href == href {
+                            // Same anchor continuing: extend its text.
+                            let text = inline_text(inline);
+                            if last.text.len() + text.len() <= 4096 {
+                                last.text.push_str(text);
+                            }
+                            continue;
+                        }
                     }
+                    if out.len() >= MAX_CATALOG_ITEMS {
+                        return out;
+                    }
+                    let kind = link_kind(href);
+                    let (target_chapter, target_offset) = if kind == LinkKind::Internal {
+                        resolve_internal_target(book, href)
+                    } else {
+                        (None, None)
+                    };
+                    out.push(BookLink {
+                        chapter_index,
+                        char_offset: offset,
+                        text: inline_text(inline).chars().take(1024).collect(),
+                        href: href.to_string(),
+                        kind,
+                        target_chapter,
+                        target_offset,
+                    });
                 }
-                if out.len() >= MAX_CATALOG_ITEMS {
-                    return out;
-                }
-                let kind = link_kind(href);
-                let (target_chapter, target_offset) = if kind == LinkKind::Internal {
-                    resolve_internal_target(book, href)
-                } else {
-                    (None, None)
-                };
-                out.push(BookLink {
-                    chapter_index,
-                    char_offset: offset,
-                    text: inline_text(inline).chars().take(1024).collect(),
-                    href: href.to_string(),
-                    kind,
-                    target_chapter,
-                    target_offset,
-                });
             }
         }
-    }
-    out
+        out
+    })
 }
 
 /// Only the external links (for a "links in this book" list or
 /// a privacy check that the book points outside).
 pub fn external_links(book: &Book) -> Vec<BookLink> {
-    book_links(book)
-        .into_iter()
-        .filter(|l| l.kind == LinkKind::External)
-        .collect()
+    crate::epub::guarded_default(|| {
+        book_links(book)
+            .into_iter()
+            .filter(|l| l.kind == LinkKind::External)
+            .collect()
+    })
 }
 
 fn resolve_internal_target(book: &Book, href: &str) -> (Option<usize>, Option<usize>) {
@@ -355,40 +372,42 @@ pub struct ChapterImage {
 
 /// Every image in reading order, with alt text.
 pub fn book_images(book: &Book) -> Vec<ChapterImage> {
-    let mut out = Vec::new();
-    for (chapter_index, chapter) in book.chapters.iter().enumerate() {
-        let parsed = parse_chapter(&chapter.xhtml, &chapter.href);
-        for block in &parsed.blocks {
-            for inline in &block.inlines {
-                match inline {
-                    Inline::Image {
-                        src,
-                        alt,
-                        char_offset,
-                        ..
-                    } => out.push(ChapterImage {
-                        chapter_index,
-                        char_offset: *char_offset,
-                        href: src.clone(),
-                        alt: alt.clone(),
-                        inline_svg: false,
-                    }),
-                    Inline::Svg { char_offset, .. } => out.push(ChapterImage {
-                        chapter_index,
-                        char_offset: *char_offset,
-                        href: String::new(),
-                        alt: String::new(),
-                        inline_svg: true,
-                    }),
-                    _ => {}
-                }
-                if out.len() >= MAX_CATALOG_ITEMS {
-                    return out;
+    crate::epub::guarded_default(|| {
+        let mut out = Vec::new();
+        for (chapter_index, chapter) in book.chapters.iter().enumerate() {
+            let parsed = parse_chapter(&chapter.xhtml, &chapter.href);
+            for block in &parsed.blocks {
+                for inline in &block.inlines {
+                    match inline {
+                        Inline::Image {
+                            src,
+                            alt,
+                            char_offset,
+                            ..
+                        } => out.push(ChapterImage {
+                            chapter_index,
+                            char_offset: *char_offset,
+                            href: src.clone(),
+                            alt: alt.clone(),
+                            inline_svg: false,
+                        }),
+                        Inline::Svg { char_offset, .. } => out.push(ChapterImage {
+                            chapter_index,
+                            char_offset: *char_offset,
+                            href: String::new(),
+                            alt: String::new(),
+                            inline_svg: true,
+                        }),
+                        _ => {}
+                    }
+                    if out.len() >= MAX_CATALOG_ITEMS {
+                        return out;
+                    }
                 }
             }
         }
-    }
-    out
+        out
+    })
 }
 
 /// True when a chapter carries no readable text (only images /
@@ -396,26 +415,30 @@ pub fn book_images(book: &Book) -> Vec<ChapterImage> {
 /// the like. Hosts use this to suppress progress footers and
 /// text-selection affordances on such pages.
 pub fn is_image_only_chapter(book: &Book, chapter_index: usize) -> bool {
-    let Some(chapter) = book.chapters.get(chapter_index) else {
-        return false;
-    };
-    let parsed = parse_chapter(&chapter.xhtml, &chapter.href);
-    if !parsed.plain_text.trim().is_empty() {
-        return false;
-    }
-    parsed.blocks.iter().any(|block| {
-        block
-            .inlines
-            .iter()
-            .any(|i| matches!(i, Inline::Image { .. } | Inline::Svg { .. }))
+    crate::epub::guarded_default(|| {
+        let Some(chapter) = book.chapters.get(chapter_index) else {
+            return false;
+        };
+        let parsed = parse_chapter(&chapter.xhtml, &chapter.href);
+        if !parsed.plain_text.trim().is_empty() {
+            return false;
+        }
+        parsed.blocks.iter().any(|block| {
+            block
+                .inlines
+                .iter()
+                .any(|i| matches!(i, Inline::Image { .. } | Inline::Svg { .. }))
+        })
     })
 }
 
 /// Indices of all image-only chapters.
 pub fn image_only_chapters(book: &Book) -> Vec<usize> {
-    (0..book.chapters.len())
-        .filter(|&i| is_image_only_chapter(book, i))
-        .collect()
+    crate::epub::guarded_default(|| {
+        (0..book.chapters.len())
+            .filter(|&i| is_image_only_chapter(book, i))
+            .collect()
+    })
 }
 
 // ---------------------------------------------------------------- fixed layout spreads
@@ -801,72 +824,87 @@ pub fn fixed_layout_spread_page(
     viewport_width: f32,
     viewport_height: f32,
 ) -> Page {
-    let mut items = Vec::with_capacity(spread.placements.len());
-    // The same image can back both sides of a spread (or be
-    // repeated by a hand-built placement list); decode once.
-    let mut decoded: HashMap<&str, Option<Arc<DecodedImage>>> = HashMap::new();
-    for (order, placement) in spread.placements.iter().enumerate() {
-        if !placement.x.is_finite()
-            || !placement.y.is_finite()
-            || !placement.width.is_finite()
-            || !placement.height.is_finite()
-            || placement.width <= 0.0
-            || placement.height <= 0.0
-        {
-            continue;
-        }
-        let Some(page) = book.fixed_layout_pages.get(placement.page_index) else {
-            continue;
-        };
-        let Some(image) = &page.image else {
-            continue;
-        };
-        let decoded_image = decoded
-            .entry(image.href.as_str())
-            .or_insert_with(|| {
-                book.images
-                    .get(&image.href)
-                    .and_then(|bytes| decode_image(bytes, None))
-            })
-            .clone();
-        let Some(decoded_image) = decoded_image else {
-            continue;
-        };
-        items.push(DisplayItem::Image(ImagePlacement {
-            x: placement.x,
-            y: placement.y,
-            w: placement.width,
-            h: placement.height,
-            intrinsic_width: decoded_image.width,
-            intrinsic_height: decoded_image.height,
-            image: decoded_image,
-            meta: Some(Box::new(ImageMeta {
-                href: Some(image.href.clone()),
-                alt: fixed_page_image_alt(book, page, &image.href),
-                crop: None,
-            })),
-            radius: 0.0,
-            effects: None,
-            z_index: order as i32,
-        }));
-    }
-    let chapter_index = spread
-        .placements
-        .iter()
-        .filter_map(|p| book.fixed_layout_pages.get(p.page_index))
-        .find_map(|page| page.chapter_index)
-        .unwrap_or(0);
-    Page {
-        width: sane_viewport(viewport_width),
-        height: sane_viewport(viewport_height),
-        items,
-        links: Vec::new(),
-        chapter_index,
-        char_start: 0,
-        char_end: 0,
-        vertical: book.vertical,
-        background: None,
-    }
+    crate::epub::guarded(
+        || Page {
+            width: viewport_width,
+            height: viewport_height,
+            items: Vec::new(),
+            links: Vec::new(),
+            chapter_index: 0,
+            char_start: 0,
+            char_end: 0,
+            vertical: false,
+            background: None,
+        },
+        || {
+            let mut items = Vec::with_capacity(spread.placements.len());
+            // The same image can back both sides of a spread (or be
+            // repeated by a hand-built placement list); decode once.
+            let mut decoded: HashMap<&str, Option<Arc<DecodedImage>>> = HashMap::new();
+            for (order, placement) in spread.placements.iter().enumerate() {
+                if !placement.x.is_finite()
+                    || !placement.y.is_finite()
+                    || !placement.width.is_finite()
+                    || !placement.height.is_finite()
+                    || placement.width <= 0.0
+                    || placement.height <= 0.0
+                {
+                    continue;
+                }
+                let Some(page) = book.fixed_layout_pages.get(placement.page_index) else {
+                    continue;
+                };
+                let Some(image) = &page.image else {
+                    continue;
+                };
+                let decoded_image = decoded
+                    .entry(image.href.as_str())
+                    .or_insert_with(|| {
+                        book.images
+                            .get(&image.href)
+                            .and_then(|bytes| decode_image(bytes, None))
+                    })
+                    .clone();
+                let Some(decoded_image) = decoded_image else {
+                    continue;
+                };
+                items.push(DisplayItem::Image(ImagePlacement {
+                    x: placement.x,
+                    y: placement.y,
+                    w: placement.width,
+                    h: placement.height,
+                    intrinsic_width: decoded_image.width,
+                    intrinsic_height: decoded_image.height,
+                    image: decoded_image,
+                    meta: Some(Box::new(ImageMeta {
+                        href: Some(image.href.clone()),
+                        alt: fixed_page_image_alt(book, page, &image.href),
+                        crop: None,
+                    })),
+                    radius: 0.0,
+                    effects: None,
+                    z_index: order as i32,
+                }));
+            }
+            let chapter_index = spread
+                .placements
+                .iter()
+                .filter_map(|p| book.fixed_layout_pages.get(p.page_index))
+                .find_map(|page| page.chapter_index)
+                .unwrap_or(0);
+            Page {
+                width: sane_viewport(viewport_width),
+                height: sane_viewport(viewport_height),
+                items,
+                links: Vec::new(),
+                chapter_index,
+                char_start: 0,
+                char_end: 0,
+                vertical: book.vertical,
+                background: None,
+            }
+        },
+    )
 }
 
 /// Every fixed-layout spread of the book as a display-list
@@ -883,10 +921,16 @@ pub fn fixed_layout_spread_pages(
     viewport_height: f32,
     cover_alone: bool,
 ) -> Vec<Page> {
-    fixed_layout_spreads(book, viewport_width, viewport_height, cover_alone)
-        .iter()
-        .map(|spread| fixed_layout_spread_page(book, spread, viewport_width, viewport_height))
-        .collect()
+    crate::epub::guarded_default(|| {
+        // 全ページの画像を先に復号するので、復号した合計に上限を置く（超えたページは空になる）。
+        let _budget = crate::layout::DecodeBudgetGuard::per_chapter();
+        let _shared =
+            crate::layout::SharedDecodeGuard::install(crate::layout::new_shared_decode_budget());
+        fixed_layout_spreads(book, viewport_width, viewport_height, cover_alone)
+            .iter()
+            .map(|spread| fixed_layout_spread_page(book, spread, viewport_width, viewport_height))
+            .collect()
+    })
 }
 
 /// One fixed-layout page alone in the viewport (single-page
@@ -901,31 +945,33 @@ pub fn fixed_layout_single_page(
     viewport_width: f32,
     viewport_height: f32,
 ) -> Option<Page> {
-    let page = book.fixed_layout_pages.get(page_index)?;
-    if sane_viewport(viewport_width) <= 0.0 || sane_viewport(viewport_height) <= 0.0 {
-        return None;
-    }
-    // Same declared-size fallbacks as `fixed_layout_spreads`.
-    let pw = page.width.filter(|&w| w > 0).unwrap_or(1000) as f32;
-    let ph = page.height.filter(|&h| h > 0).unwrap_or(1400) as f32;
-    let scale = (viewport_width / pw).min(viewport_height / ph);
-    let (w, h) = (pw * scale, ph * scale);
-    let spread = FixedSpread {
-        placements: vec![FixedPagePlacement {
-            page_index,
-            x: (viewport_width - w) / 2.0,
-            y: (viewport_height - h) / 2.0,
-            width: w,
-            height: h,
-            scale,
-        }],
-    };
-    Some(fixed_layout_spread_page(
-        book,
-        &spread,
-        viewport_width,
-        viewport_height,
-    ))
+    crate::epub::guarded_default(|| {
+        let page = book.fixed_layout_pages.get(page_index)?;
+        if sane_viewport(viewport_width) <= 0.0 || sane_viewport(viewport_height) <= 0.0 {
+            return None;
+        }
+        // Same declared-size fallbacks as `fixed_layout_spreads`.
+        let pw = page.width.filter(|&w| w > 0).unwrap_or(1000) as f32;
+        let ph = page.height.filter(|&h| h > 0).unwrap_or(1400) as f32;
+        let scale = (viewport_width / pw).min(viewport_height / ph);
+        let (w, h) = (pw * scale, ph * scale);
+        let spread = FixedSpread {
+            placements: vec![FixedPagePlacement {
+                page_index,
+                x: (viewport_width - w) / 2.0,
+                y: (viewport_height - h) / 2.0,
+                width: w,
+                height: h,
+                scale,
+            }],
+        };
+        Some(fixed_layout_spread_page(
+            book,
+            &spread,
+            viewport_width,
+            viewport_height,
+        ))
+    })
 }
 
 fn sane_viewport(value: f32) -> f32 {

@@ -57,12 +57,14 @@ pub struct BookInfo {
 impl BookInfo {
     /// Fetch one chapter's XHTML from the archive, bounded.
     pub fn load_chapter_xhtml(&self, path: &Path, chapter_index: usize) -> Result<String> {
-        let chapter = self
-            .chapters
-            .get(chapter_index)
-            .ok_or(Error::Missing("chapter index out of range"))?;
-        let bytes = load_book_resource(path, &chapter.href)?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        crate::epub::guard(|| {
+            let chapter = self
+                .chapters
+                .get(chapter_index)
+                .ok_or(Error::Missing("chapter index out of range"))?;
+            let bytes = load_book_resource(path, &chapter.href)?;
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        })
     }
 }
 

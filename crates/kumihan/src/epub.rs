@@ -89,6 +89,28 @@ pub(crate) fn guard<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     }
 }
 
+/// 戻り値が `Result` でない公開関数を守る。パニックしたら、`fallback` が作る
+/// 「何も見つからなかった」ときの値を返す。`guard` と同じ理由で
+/// `AssertUnwindSafe` は問題ない（引数は借りるだけで、途中の値は捨てる）。
+pub(crate) fn guarded<T>(fallback: impl FnOnce() -> T, f: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| fallback())
+}
+
+/// [`guarded`] の、空の値（`Default`）を返す形。
+pub(crate) fn guarded_default<T: Default>(f: impl FnOnce() -> T) -> T {
+    guarded(T::default, f)
+}
+
+/// エラーが文字列の `Result` を返す公開関数を守る。パニックは `Err` にする。
+pub(crate) fn guard_string<T>(
+    f: impl FnOnce() -> std::result::Result<T, String>,
+) -> std::result::Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(result) => result,
+        Err(payload) => Err(format!("panicked: {}", panic_message(payload.as_ref()))),
+    }
+}
+
 /// Test-only fault injection: makes a chosen entry point panic, to
 /// check that the guard turns it into an error.
 #[cfg(test)]
@@ -96,16 +118,27 @@ pub(crate) mod fault {
     use std::cell::Cell;
     thread_local! {
         static SITE: Cell<Option<&'static str>> = const { Cell::new(None) };
+        static ONCE: Cell<bool> = const { Cell::new(false) };
     }
     pub(crate) fn arm(site: &'static str) {
         SITE.with(|c| c.set(Some(site)));
+        ONCE.with(|c| c.set(false));
+    }
+    /// Like [`arm`], but only the first call to `check(site)` panics.
+    pub(crate) fn arm_once(site: &'static str) {
+        SITE.with(|c| c.set(Some(site)));
+        ONCE.with(|c| c.set(true));
     }
     pub(crate) fn disarm() {
         SITE.with(|c| c.set(None));
+        ONCE.with(|c| c.set(false));
     }
     /// Panics when `site` is the armed one.
     pub(crate) fn check(site: &'static str) {
         if SITE.with(|c| c.get()) == Some(site) {
+            if ONCE.with(|c| c.get()) {
+                SITE.with(|c| c.set(None));
+            }
             panic!("injected fault at {site}");
         }
     }
@@ -447,31 +480,35 @@ impl Book {
     /// Facts about one source image, for zoom display from the
     /// original bytes in [`Book::images`].
     pub fn image_info(&self, href: &str) -> Option<ImageInfo> {
-        let bytes = self.images.get(href)?;
-        let (width, height) = match image_dimensions(bytes) {
-            Some((w, h)) => (Some(w), Some(h)),
-            None => match svg_dimensions(bytes) {
+        crate::epub::guarded_default(|| {
+            let bytes = self.images.get(href)?;
+            let (width, height) = match image_dimensions(bytes) {
                 Some((w, h)) => (Some(w), Some(h)),
-                None => (None, None),
-            },
-        };
-        Some(ImageInfo {
-            href: href.to_string(),
-            media_type: guess_image_media_type(href, bytes),
-            byte_len: bytes.len(),
-            width,
-            height,
+                None => match svg_dimensions(bytes) {
+                    Some((w, h)) => (Some(w), Some(h)),
+                    None => (None, None),
+                },
+            };
+            Some(ImageInfo {
+                href: href.to_string(),
+                media_type: guess_image_media_type(href, bytes),
+                byte_len: bytes.len(),
+                width,
+                height,
+            })
         })
     }
 
     /// Facts about every image in the book, sorted by path.
     pub fn image_infos(&self) -> Vec<ImageInfo> {
-        let mut hrefs: Vec<&String> = self.images.keys().collect();
-        hrefs.sort();
-        hrefs
-            .into_iter()
-            .filter_map(|href| self.image_info(href))
-            .collect()
+        crate::epub::guarded_default(|| {
+            let mut hrefs: Vec<&String> = self.images.keys().collect();
+            hrefs.sort();
+            hrefs
+                .into_iter()
+                .filter_map(|href| self.image_info(href))
+                .collect()
+        })
     }
 
     /// Cover image bytes, when a cover is declared and present.
@@ -676,6 +713,14 @@ const MAX_TOTAL_CHAPTER_BYTES: usize = 256 * 1024 * 1024;
 const MAX_TOTAL_CSS_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TOTAL_FONT_BYTES: usize = 128 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES: usize = 768 * 1024 * 1024;
+/// 章ごとに持つ CSS（`<link>` と `<style>` をつないだもの）の合計と、章が読む CSS ファイルの
+/// 合計の上限。章は最大 5000 あり、1 つの CSS（最大 16 MiB）を全章から読めるので、
+/// 上限が無いと章の数 × 16 MiB を確保する。手元の見本 12 冊では、章ごとの CSS の合計が
+/// 最大 1.6 MB だった。
+const MAX_TOTAL_CHAPTER_CSS_BYTES: usize = 64 * 1024 * 1024;
+/// CB7（7z）の展開器が使うメモリ（辞書・モデル・ヘッダーの buffer）の上限（KiB）。
+/// 7-Zip の既定から最大圧縮までの LZMA2 の辞書は 16〜64 MiB なので、256 MiB に十分収まる。
+const MAX_CB7_DECODER_MEMORY_KIB: usize = 256 * 1024;
 const MAX_TOC_ENTRIES: usize = 10_000;
 const MAX_METADATA_VALUES: usize = 256;
 const MAX_METADATA_VALUE_BYTES: usize = 64 * 1024;
@@ -708,6 +753,34 @@ fn read_resource<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str) -> Op
         return None;
     }
     Some(buf)
+}
+
+/// 章が読む CSS を、同じファイルは 1 度だけ読んで返す。読んだ量の合計が
+/// `MAX_TOTAL_CHAPTER_CSS_BYTES` を超えるファイルは、無いものとして扱う。
+fn load_linked_sheet<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    raw_cache: &mut HashMap<String, Option<String>>,
+    css_files: &mut Vec<(String, String)>,
+    linked_bytes: &mut usize,
+    href: &str,
+) -> Option<String> {
+    if let Some(cached) = raw_cache.get(href) {
+        return cached.clone();
+    }
+    let loaded = read_entry(zip, href).ok().filter(|css| {
+        if linked_bytes.saturating_add(css.len()) > MAX_TOTAL_CHAPTER_CSS_BYTES {
+            return false;
+        }
+        *linked_bytes += css.len();
+        true
+    });
+    if let Some(css) = &loaded {
+        if !css_files.iter().any(|(h, _)| h == href) {
+            css_files.push((href.to_string(), css.clone()));
+        }
+    }
+    raw_cache.insert(href.to_string(), loaded.clone());
+    loaded
 }
 
 /// Resolve `href` relative to the directory of `base` inside the archive.
@@ -784,13 +857,24 @@ fn scheme_allowed(scheme: &str) -> bool {
     matches!(scheme, "http" | "https" | "mailto" | "tel")
 }
 
+/// `s` を `max` バイト以下に、文字の境界で切り詰める。
+/// `String::truncate` は境界でない位置を渡すと panic するので、入力の長さを
+/// 抑えるときは必ずこちらを使う。
+pub(crate) fn truncate_to_char_boundary(s: &mut String, max: usize) {
+    if s.len() > max {
+        s.truncate(s.floor_char_boundary(max));
+    }
+}
+
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+            // 2 バイトが文字の途中で切れていても panic しないよう、バイト列のまま読む。
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
                 out.push(v);
                 i += 3;
                 continue;
@@ -857,12 +941,7 @@ fn scan_epub_types(xhtml: &str) -> Vec<String> {
 fn parse_container(container: &str) -> Vec<PublicationRendition> {
     let cap = |v: Option<String>| {
         v.map(|mut s| {
-            if s.len() > 4096 {
-                s.truncate(4096);
-                while !s.is_char_boundary(s.len()) {
-                    s.pop();
-                }
-            }
+            truncate_to_char_boundary(&mut s, 4096);
             decode_entities(&s)
         })
     };
@@ -1528,6 +1607,9 @@ pub(crate) fn open_cbz(path: &Path) -> Result<Book> {
     }
     let mut names: Vec<String> = Vec::new();
     let mut comic_info: Option<String> = None;
+    // 申告された大きさの合計。読み始める前に、ページ数と画像の合計の上限で断る
+    // （すべて読んでから調べると、上限を超える量をメモリに持ってしまう）。
+    let mut declared_total = 0u64;
     for i in 0..zip.len() {
         let entry = zip.by_index(i)?;
         let name = entry.name()?.replace('\\', "/");
@@ -1538,13 +1620,29 @@ pub(crate) fn open_cbz(path: &Path) -> Result<Book> {
         if base.eq_ignore_ascii_case("comicinfo.xml") {
             comic_info = Some(name);
         } else if is_cbz_image(&name) {
+            if names.len() >= MAX_SPINE_ITEMS {
+                return Err(Error::LimitExceeded("comic page count"));
+            }
+            // `read_resource` が読まない大きすぎる項目は、合計に入れない。
+            if entry.size() <= MAX_RESOURCE_BYTES {
+                declared_total = declared_total.saturating_add(entry.size());
+            }
+            if declared_total > MAX_TOTAL_IMAGE_BYTES as u64 {
+                return Err(Error::LimitExceeded("total image bytes"));
+            }
             names.push(name);
         }
     }
     let comic_info = comic_info.and_then(|name| read_entry(&mut zip, &name).ok());
     let mut entries = Vec::new();
+    // 申告を信用しないので、実際に読んだ量でも合計を数え、超えたらその場でやめる。
+    let mut total = 0usize;
     for name in names {
         if let Some(bytes) = read_resource(&mut zip, &name) {
+            total = total.saturating_add(bytes.len());
+            if total > MAX_TOTAL_IMAGE_BYTES {
+                return Err(Error::LimitExceeded("total image bytes"));
+            }
             entries.push((name, bytes));
         }
     }
@@ -1558,8 +1656,18 @@ pub(crate) fn open_cbz(path: &Path) -> Result<Book> {
 /// capped. Encrypted archives error out (no password support).
 pub(crate) fn open_cb7(path: &Path) -> Result<Book> {
     use std::io::Read as _;
-    let mut reader = sevenz_rust2::ArchiveReader::open(path, sevenz_rust2::Password::empty())
-        .map_err(|_| Error::Unsupported("cb7 archive"))?;
+    // 辞書（LZMA2）・モデル（PPMd）の確保量を、ヘッダーが申告した値のまま
+    // 受けると 4 GiB ほどを確保しようとする。上限を渡して、確保の前に断る。
+    let file = std::fs::File::open(path)?;
+    let mut reader = sevenz_rust2::ArchiveReader::new_with_memory_limit(
+        file,
+        sevenz_rust2::Password::empty(),
+        MAX_CB7_DECODER_MEMORY_KIB,
+    )
+    .map_err(|e| match e {
+        sevenz_rust2::Error::MaxMemLimited { .. } => Error::LimitExceeded("cb7 decoder memory"),
+        _ => Error::Unsupported("cb7 archive"),
+    })?;
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     let mut comic_info: Option<String> = None;
     let mut total = 0usize;
@@ -1584,10 +1692,11 @@ pub(crate) fn open_cb7(path: &Path) -> Result<Book> {
             failure = Some(Error::LimitExceeded("comic page count"));
             return Ok(false);
         }
+        // 1 項目で読める量は、合計の残りまで。
         let cap = if is_info {
             4 * 1024 * 1024
         } else {
-            MAX_TOTAL_IMAGE_BYTES
+            MAX_TOTAL_IMAGE_BYTES.saturating_sub(total)
         };
         let mut bytes = Vec::new();
         std::io::Read::take(&mut *data, cap as u64 + 1).read_to_end(&mut bytes)?;
@@ -1985,12 +2094,7 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
             quick_xml::events::Event::Text(t) => {
                 if let Some((name, prop, elem_id, elem_role, elem_file_as)) = &capture {
                     let mut value = decode_entities(&t).trim().to_string();
-                    if value.len() > MAX_METADATA_VALUE_BYTES {
-                        value.truncate(MAX_METADATA_VALUE_BYTES);
-                        while !value.is_char_boundary(value.len()) {
-                            value.pop();
-                        }
-                    }
+                    truncate_to_char_boundary(&mut value, MAX_METADATA_VALUE_BYTES);
                     if !value.is_empty() {
                         match (name.as_str(), prop.as_deref()) {
                             ("dc:title", _) => {
@@ -2339,9 +2443,13 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
             .iter()
             .map(|(href, css)| (href.clone(), Some(css.clone())))
             .collect();
+        // 章が読む CSS の合計（異なるファイルごとに 1 回数える）と、章ごとにつないだ
+        // CSS の合計。どちらも上限を超えたら、それ以降の章は本全体の CSS だけで組む。
+        let mut linked_css_bytes = 0usize;
+        let mut chapter_css_bytes = 0usize;
         for chapter in &chapters {
             let refs = chapter_style_refs(&chapter.xhtml);
-            if refs.is_empty() {
+            if refs.is_empty() || chapter_css_bytes >= MAX_TOTAL_CHAPTER_CSS_BYTES {
                 chapter_css.push(None);
                 continue;
             }
@@ -2354,19 +2462,13 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
                             continue;
                         }
                         let full = resolve(&chapter.href, &href);
-                        let text = match raw_cache.get(&full) {
-                            Some(cached) => cached.clone(),
-                            None => {
-                                let loaded = read_entry(&mut zip, &full).ok();
-                                if let Some(css) = &loaded {
-                                    if !css_files.iter().any(|(h, _)| h == &full) {
-                                        css_files.push((full.clone(), css.clone()));
-                                    }
-                                }
-                                raw_cache.insert(full.clone(), loaded.clone());
-                                loaded
-                            }
-                        };
+                        let text = load_linked_sheet(
+                            &mut zip,
+                            &mut raw_cache,
+                            &mut css_files,
+                            &mut linked_css_bytes,
+                            &full,
+                        );
                         match text {
                             Some(css) => (css, full, media),
                             None => continue,
@@ -2374,19 +2476,13 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
                     }
                 };
                 let mut load = |href: &str| -> Option<String> {
-                    match raw_cache.get(href) {
-                        Some(cached) => cached.clone(),
-                        None => {
-                            let loaded = read_entry(&mut zip, href).ok();
-                            if let Some(css) = &loaded {
-                                if !css_files.iter().any(|(h, _)| h == href) {
-                                    css_files.push((href.to_string(), css.clone()));
-                                }
-                            }
-                            raw_cache.insert(href.to_string(), loaded.clone());
-                            loaded
-                        }
-                    }
+                    load_linked_sheet(
+                        &mut zip,
+                        &mut raw_cache,
+                        &mut css_files,
+                        &mut linked_css_bytes,
+                        href,
+                    )
                 };
                 let mut visited = vec![base_href.clone()];
                 let expanded =
@@ -2401,10 +2497,7 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
                     }
                 }
                 if joined.len() > MAX_TOTAL_CSS_BYTES {
-                    joined.truncate(MAX_TOTAL_CSS_BYTES);
-                    while !joined.is_char_boundary(joined.len()) {
-                        joined.pop();
-                    }
+                    truncate_to_char_boundary(&mut joined, MAX_TOTAL_CSS_BYTES);
                     break;
                 }
             }
@@ -2414,6 +2507,12 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
             {
                 vertical = true;
             }
+            // 章ごとの写しは章の数だけ持つので、合計が上限を超える章は持たない。
+            if chapter_css_bytes.saturating_add(joined.len()) > MAX_TOTAL_CHAPTER_CSS_BYTES {
+                chapter_css.push(None);
+                continue;
+            }
+            chapter_css_bytes += joined.len();
             chapter_css.push(Some(joined));
         }
     }
@@ -3161,19 +3260,23 @@ fn chapter_style_refs(xhtml: &str) -> Vec<ChapterStyleRef> {
                 }
             }
             "style" => {
-                if let Some(end) = rest.to_ascii_lowercase().find("</style") {
-                    let mut css = rest[..end].trim().to_string();
-                    if let Some(inner) = css
-                        .strip_prefix("<![CDATA[")
-                        .and_then(|c| c.strip_suffix("]]>"))
-                    {
-                        css = inner.to_string();
-                    }
-                    if refs.len() < 64 && css.len() <= MAX_ENTRY_BYTES as usize {
-                        refs.push(ChapterStyleRef::Inline(css));
-                    }
-                    rest = &rest[end..];
+                // 閉じるタグが無ければ、残りはすべて CSS の本文で、後ろにタグは無い。
+                // 以前は `rest` を進めずに次の `<style` を探したので、閉じない `<style` の
+                // 繰り返しで探す量が二次になった。
+                let Some(end) = find_ascii_ci(rest, "</style") else {
+                    break;
+                };
+                let mut css = rest[..end].trim().to_string();
+                if let Some(inner) = css
+                    .strip_prefix("<![CDATA[")
+                    .and_then(|c| c.strip_suffix("]]>"))
+                {
+                    css = inner.to_string();
                 }
+                if refs.len() < 64 && css.len() <= MAX_ENTRY_BYTES as usize {
+                    refs.push(ChapterStyleRef::Inline(css));
+                }
+                rest = &rest[end..];
             }
             _ => {}
         }
@@ -4022,6 +4125,10 @@ const MAX_ATTR_VALUE_BYTES: usize = 8192;
 /// path is cloned into every inline, so unbounded depth is a
 /// quadratic memory/CPU amplifier.
 const MAX_ELEMENT_DEPTH: usize = 256;
+/// 1 章の解析で、ブロックと行内の文脈が写す祖先の経路の要素の数の上限。
+const MAX_PATH_ELEMENTS_PER_CHAPTER: usize = 1 << 21;
+/// 上限を超えたあとに写す、経路の末尾の要素の数。
+const PATH_ELEMENTS_KEPT_OVER_BUDGET: usize = 2;
 /// Blocks + inlines per chapter. A chapter of nothing but
 /// `<br>` would otherwise mint millions of layout items/pages.
 const MAX_CHAPTER_NODES: usize = 1_000_000;
@@ -4036,10 +4143,7 @@ fn tag_attr(tag: &str, name: &str) -> Option<String> {
             if let Some(end) = rest.find(quote) {
                 let mut value = &rest[..end];
                 if value.len() > MAX_ATTR_VALUE_BYTES {
-                    value = &value[..MAX_ATTR_VALUE_BYTES];
-                    while !value.is_char_boundary(value.len()) {
-                        value = &value[..value.len() - 1];
-                    }
+                    value = &value[..value.floor_char_boundary(MAX_ATTR_VALUE_BYTES)];
                 }
                 return Some(decode_entities(value));
             }
@@ -4156,7 +4260,7 @@ pub(crate) fn html_comment_len(tail: &str) -> Option<usize> {
 
 /// Byte index of the first `needle` in `haystack`, ignoring ASCII
 /// case. `needle` must be lowercase ASCII.
-fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+pub(crate) fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
     let h = haystack.as_bytes();
     let n = needle.as_bytes();
     if n.is_empty() || h.len() < n.len() {
@@ -4590,7 +4694,11 @@ pub(crate) fn mathml_to_text(markup: &str) -> String {
 
 /// Plain text of one chapter, for search and position anchoring.
 pub fn chapter_plain_text(chapter: &Chapter) -> String {
-    parse_chapter(&chapter.xhtml, &chapter.href).plain_text
+    crate::epub::guarded_default(|| {
+        #[cfg(test)]
+        fault::check("content");
+        parse_chapter(&chapter.xhtml, &chapter.href).plain_text
+    })
 }
 
 /// Extract blocks of inline content (text, ruby, images) from an XHTML
@@ -4598,7 +4706,7 @@ pub fn chapter_plain_text(chapter: &Chapter) -> String {
 /// resolve relative image sources. Deliberately minimal: no nested-block
 /// layout; block tags simply delimit blocks and carry tag/class for CSS.
 pub fn parse_blocks(xhtml: &str, chapter_href: &str) -> Vec<Block> {
-    parse_chapter(xhtml, chapter_href).blocks
+    crate::epub::guarded_default(|| parse_chapter(xhtml, chapter_href).blocks)
 }
 
 /// Parse all attributes out of a raw tag body (capped).
@@ -4656,12 +4764,7 @@ fn parse_attrs(tag: &str) -> Vec<(String, String)> {
                 value = tag[vstart..i].to_string();
             }
         }
-        if value.len() > MAX_ATTR_VALUE_BYTES {
-            value.truncate(MAX_ATTR_VALUE_BYTES);
-            while !value.is_char_boundary(value.len()) {
-                value.pop();
-            }
-        }
+        truncate_to_char_boundary(&mut value, MAX_ATTR_VALUE_BYTES);
         attrs.push((name, decode_entities(&value)));
     }
     attrs
@@ -5072,19 +5175,31 @@ pub(crate) fn parse_chapter_anchors(xhtml: &str, chapter_href: &str) -> HashMap<
 
 /// Like [`parse_blocks`], plus plain text and `id` anchors.
 pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
-    parse_chapter_inner(
-        xhtml,
-        chapter_href,
-        ParseChapterOpts {
-            relations: Some(crate::css::SelectorRelations::all()),
-            build_plain_text: true,
-            build_semantics: true,
-            build_blocks: true,
+    crate::epub::guarded(
+        || ParsedChapter {
+            blocks: Vec::new(),
+            plain_text: String::new(),
+            anchors: HashMap::new(),
+            semantics: Vec::new(),
+        },
+        || {
+            parse_chapter_inner(
+                xhtml,
+                chapter_href,
+                ParseChapterOpts {
+                    relations: Some(crate::css::SelectorRelations::all()),
+                    build_plain_text: true,
+                    build_semantics: true,
+                    build_blocks: true,
+                },
+            )
         },
     )
 }
 
 fn parse_chapter_inner(xhtml: &str, chapter_href: &str, opts: ParseChapterOpts) -> ParsedChapter {
+    #[cfg(test)]
+    fault::check("content");
     // epub:switch branch selection, epub:trigger and
     // <template> removal happen before both passes so their
     // element sequences stay aligned.
@@ -5106,6 +5221,20 @@ fn parse_chapter_inner(xhtml: &str, chapter_href: &str, opts: ParseChapterOpts) 
     let mut rp_depth = 0usize;
     // Open elements from <body> down (html/head excluded).
     let mut stack: Vec<ElemRef> = Vec::new();
+    // ブロックと行内の文脈ごとに、祖先の経路（`stack` の写し）を持つ。入れ子の深い章では
+    // 写しの要素の数が「ブロックの数 × 深さ」で増えるので、章全体で写す要素の数に
+    // 上限を置き、超えたら経路の先頭側（遠い祖先）を落として末尾の数要素だけ写す。
+    let path_budget = std::cell::Cell::new(MAX_PATH_ELEMENTS_PER_CHAPTER);
+    let copy_path = |path: &[ElemRef]| -> Vec<ElemRef> {
+        let left = path_budget.get();
+        let take = if path.len() <= left {
+            path.len()
+        } else {
+            path.len().min(PATH_ELEMENTS_KEPT_OVER_BUDGET)
+        };
+        path_budget.set(left.saturating_sub(take));
+        path[path.len() - take..].to_vec()
+    };
     // Anchors as (block index, inline index) at encounter time; resolved
     // to char offsets after offsets are assigned.
     let mut anchor_marks: Vec<(String, usize, usize)> = Vec::new();
@@ -5131,7 +5260,7 @@ fn parse_chapter_inner(xhtml: &str, chapter_href: &str, opts: ParseChapterOpts) 
                     None
                 },
                 path: if opts.build_blocks {
-                    path.to_vec()
+                    copy_path(path)
                 } else {
                     Vec::new()
                 },
@@ -5147,7 +5276,7 @@ fn parse_chapter_inner(xhtml: &str, chapter_href: &str, opts: ParseChapterOpts) 
         let path = if stack.is_empty() {
             vec![ElemRef::new("body")]
         } else {
-            stack.to_vec()
+            copy_path(stack)
         };
         let link = stack.iter().rev().find_map(|e| {
             if e.tag == "a" {
@@ -5628,12 +5757,12 @@ fn parse_chapter_inner(xhtml: &str, chapter_href: &str, opts: ParseChapterOpts) 
                         cur_path = if stack.is_empty() {
                             vec![ElemRef::new("body")]
                         } else {
-                            stack.clone()
+                            copy_path(&stack)
                         };
                     } else {
                         cur_tag = name.clone();
                         cur_class = tag_attr(tag, "class");
-                        cur_path = stack.clone();
+                        cur_path = copy_path(&stack);
                     }
                 }
             }
@@ -5822,6 +5951,56 @@ pub fn resolve_link(chapter_href: &str, href: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn find_ascii_ci_matches_the_lowercased_search() {
+        for hay in [
+            "x</STYLE>y",
+            "あ</Style",
+            "</style",
+            "a",
+            "",
+            "<//style</sTyle",
+        ] {
+            assert_eq!(
+                super::find_ascii_ci(hay, "</style"),
+                hay.to_ascii_lowercase().find("</style"),
+                "{hay}"
+            );
+        }
+    }
+
+    #[test]
+    fn truncate_to_char_boundary_never_splits_a_char() {
+        for max in 0..12 {
+            let mut s = "aあい𠮷".to_string();
+            super::truncate_to_char_boundary(&mut s, max);
+            assert!(s.len() <= max, "{max}");
+            assert!("aあい𠮷".starts_with(&s));
+        }
+        let mut short = "abc".to_string();
+        super::truncate_to_char_boundary(&mut short, 10);
+        assert_eq!(short, "abc");
+    }
+
+    #[test]
+    fn percent_decode_survives_multibyte_after_the_sign() {
+        assert_eq!(super::percent_decode("a%aé"), "a%aé");
+        assert_eq!(super::percent_decode("%é9"), "%é9");
+        assert_eq!(super::percent_decode("x%e3%81%82"), "xあ");
+        assert_eq!(crate::formats::percent_decode("a%aé"), "a%aé",);
+    }
+
+    #[test]
+    fn container_attributes_over_the_cap_are_cut_at_a_char_boundary() {
+        let label = "あ".repeat(2_000);
+        let xml = format!(
+            r#"<container><rootfiles><rootfile full-path="a.opf" media-type="x{label}" rendition:label="b{label}"/></rootfiles></container>"#
+        );
+        let renditions = super::parse_container(&xml);
+        assert_eq!(renditions.len(), 1);
+        assert!(renditions[0].media_type.len() <= 4096);
+    }
+
     use super::*;
 
     #[test]

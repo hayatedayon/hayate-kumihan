@@ -457,11 +457,20 @@ fn parse_container(bytes: &[u8]) -> Result<Container> {
     if info_int(F_BC_COMPR_TYPE) != 0 {
         return Err(Error::Unsupported("compressed KFX container"));
     }
-    let index_offset = info_int(F_BC_INDEX_TAB_OFFSET) as usize;
-    let index_length = info_int(F_BC_INDEX_TAB_LENGTH) as usize;
-    let symbol_offset = info_int(F_BC_DOC_SYMBOL_OFFSET) as usize;
-    let symbol_length = info_int(F_BC_DOC_SYMBOL_LENGTH) as usize;
-    if index_offset + index_length > bytes.len() || !index_length.is_multiple_of(24) {
+    // 負の値は、`as usize` で巨大な値になって足し算が折り返し、範囲の検査をすり抜けるので、
+    // 先にエラーにする。
+    let position = |id: u64| {
+        usize::try_from(info_int(id)).map_err(|_| Error::Missing("kfx container header range"))
+    };
+    let index_offset = position(F_BC_INDEX_TAB_OFFSET)?;
+    let index_length = position(F_BC_INDEX_TAB_LENGTH)?;
+    let symbol_offset = position(F_BC_DOC_SYMBOL_OFFSET)?;
+    let symbol_length = position(F_BC_DOC_SYMBOL_LENGTH)?;
+    if index_offset
+        .checked_add(index_length)
+        .is_none_or(|end| end > bytes.len())
+        || !index_length.is_multiple_of(24)
+    {
         return Err(Error::Missing("kfx entity index range"));
     }
     let count = index_length / 24;
@@ -474,7 +483,8 @@ fn parse_container(bytes: &[u8]) -> Result<Container> {
     // (field 6 declares the shared table's max ID).
     let mut symbols: HashMap<u64, String> = HashMap::new();
     let mut shared_max: u64 = 851;
-    if symbol_length > 0 && symbol_offset + symbol_length <= bytes.len() {
+    let symbol_end = symbol_offset.checked_add(symbol_length);
+    if symbol_length > 0 && symbol_end.is_some_and(|end| end <= bytes.len()) {
         if let Ok(table) = parse_ion(&bytes[symbol_offset..symbol_offset + symbol_length]) {
             // A missing or implausible shared-table size falls
             // back to the known YJ table end, like an
@@ -2682,5 +2692,52 @@ mod tests {
         let mut broken = fixture(false);
         broken.truncate(broken.len() / 2);
         assert!(parse_kfx_book(&broken).is_err());
+    }
+
+    /// 壊した KFX を開いても、panic せずにエラーか本になる。`parse_kfx_book` は panic を
+    /// `Error::Panicked` にして返すので、それを検出する（ヘッダーの位置や長さが負の値だと、
+    /// 範囲の検査をすり抜けて切り出しで落ちていた）。
+    #[test]
+    fn mutated_kfx_is_never_a_panic() {
+        let seed = fixture(false);
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..20_000usize {
+            let mut data = seed.clone();
+            for _ in 0..1 + (next() % 6) {
+                let at = (next() as usize) % data.len();
+                match next() % 5 {
+                    0 => data[at] = next() as u8,
+                    1 => data[at] ^= 1 << (next() % 8),
+                    2 => {
+                        let len = (next() % 64) as usize;
+                        data.drain(at..(at + len).min(data.len()));
+                        if data.is_empty() {
+                            data.push(0);
+                        }
+                    }
+                    3 => {
+                        let byte = next() as u8;
+                        for _ in 0..next() % 16 {
+                            data.insert(at, byte);
+                        }
+                    }
+                    _ => {
+                        let at = at.min(data.len().saturating_sub(4));
+                        let value =
+                            [0u32, 0xffff_ffff, 0x7fff_ffff, 1 << 24][(next() % 4) as usize];
+                        data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                    }
+                }
+            }
+            if let Err(Error::Panicked(message)) = parse_kfx_book(&data) {
+                panic!("round {round}: {message}");
+            }
+        }
     }
 }

@@ -233,9 +233,23 @@ impl AnnotationSet {
     /// grouped under the governing table-of-contents label.
     pub fn to_markdown(&self, book_title: &str, book: Option<&Book>) -> String {
         fn esc(s: &str) -> String {
+            // `<`・`>`・`&` は実体参照にする（Markdown を HTML として表示するアプリで、
+            // 他人が作ったしおりの文字がタグとして効かないように）。
             s.replace('\\', "\\\\")
                 .replace('[', "\\[")
                 .replace(']', "\\]")
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+        }
+        // HTML コメントの中に入れる位置情報。`--` があるとコメントが閉じてしまうので、
+        // 続く `-` を 1 つにまとめ、位置情報に現れない `<`・`>` は外す。
+        fn comment_safe(cfi: &str) -> String {
+            let mut s = cfi.replace(['<', '>'], "");
+            while s.contains("--") {
+                s = s.replace("--", "-");
+            }
+            s
         }
         let chapter_label = |cfi: &str| -> Option<String> {
             let book = book?;
@@ -262,7 +276,7 @@ impl AnnotationSet {
                 if !m.note.is_empty() {
                     out.push_str(&format!("\n{}\n", esc(&m.note)));
                 }
-                out.push_str(&format!("\n<!-- {} -->\n\n", m.cfi));
+                out.push_str(&format!("\n<!-- {} -->\n\n", comment_safe(&m.cfi)));
             }
         }
         if !self.bookmarks.is_empty() {
@@ -277,7 +291,7 @@ impl AnnotationSet {
                 if !b.note.is_empty() {
                     out.push_str(&format!(": {}", esc(&b.note)));
                 }
-                out.push_str(&format!(" <!-- {} -->\n", b.cfi));
+                out.push_str(&format!(" <!-- {} -->\n", comment_safe(&b.cfi)));
             }
             out.push('\n');
         }
@@ -342,10 +356,17 @@ impl AnnotationSet {
     /// other tools.
     pub fn to_csv(&self) -> String {
         fn field(s: &str) -> String {
+            // 表計算ソフトで開いたときに式として解釈される欄（`=`・`+`・`-`・`@`・タブ・復帰で
+            // 始まるもの）は、先頭に `'` を足して文字列にする。
+            let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+                format!("'{s}")
+            } else {
+                s.to_string()
+            };
             if s.contains([',', '"', '\n', '\r']) {
                 format!("\"{}\"", s.replace('"', "\"\""))
             } else {
-                s.to_string()
+                s
             }
         }
         fn color(c: [u8; 4]) -> String {
@@ -867,5 +888,70 @@ mod export_tests {
         assert!(csv.contains("\"メモ,あり\""));
         assert!(csv.contains("#ffff0080"));
         assert!(csv.contains("bookmark,b1,"));
+    }
+
+    fn hostile_set() -> AnnotationSet {
+        AnnotationSet {
+            version: 1,
+            book_id: None,
+            bookmarks: vec![Bookmark {
+                id: "b1".to_string(),
+                cfi: "epubcfi(/6/2) --><script>alert(1)</script><!--".to_string(),
+                label: "=HYPERLINK(\"http://x\")".to_string(),
+                note: "@SUM(A1)".to_string(),
+                color: None,
+                created_at: "2026-12-09T00:00:00Z".to_string(),
+            }],
+            markers: vec![Marker {
+                id: "m1".to_string(),
+                cfi: "epubcfi(/6/2!/4/2) --> <b>x</b>".to_string(),
+                color: [255, 255, 0, 128],
+                note: "<img src=x onerror=alert(1)>".to_string(),
+                text: "+cmd|' /C calc'!A0 & <script>".to_string(),
+                created_at: "2026-12-09T00:00:00Z".to_string(),
+            }],
+        }
+    }
+
+    #[test]
+    fn markdown_export_does_not_let_markers_become_html() {
+        let md = hostile_set().to_markdown("本 <b>x</b> & y", None);
+        for tag in ["<script", "<img", "<b>", "</script"] {
+            assert!(!md.contains(tag), "{tag} in {md}");
+        }
+        assert!(md.contains("&lt;img src=x onerror=alert(1)&gt;"));
+        assert!(md.contains("&amp;"));
+        // HTML コメントは、位置情報の中の `-->` で閉じられない（コメントの終わりは出力の行ごとに 1 つ）。
+        for line in md.lines().filter(|l| l.contains("<!--")) {
+            assert_eq!(line.matches("-->").count(), 1, "{line}");
+            assert!(line.trim_end().ends_with("-->"), "{line}");
+        }
+        // ふつうの位置情報は変わらない。
+        let plain = AnnotationSet {
+            markers: vec![Marker {
+                id: "m".to_string(),
+                cfi: "epubcfi(/6/2!/4/2,/1:0,/1:3)".to_string(),
+                color: [0, 0, 0, 255],
+                note: String::new(),
+                text: "朝が来た".to_string(),
+                created_at: String::new(),
+            }],
+            ..hostile_set()
+        }
+        .to_markdown("本", None);
+        assert!(plain.contains("<!-- epubcfi(/6/2!/4/2,/1:0,/1:3) -->"));
+    }
+
+    #[test]
+    fn csv_export_does_not_let_a_cell_become_a_formula() {
+        let csv = hostile_set().to_csv();
+        for cell in ["=HYPERLINK", "@SUM", "+cmd"] {
+            assert!(!csv.contains(&format!(",{cell}")), "{cell} in {csv}");
+            assert!(!csv.contains(&format!(",\"{cell}")), "{cell} in {csv}");
+            assert!(csv.contains(&format!("'{cell}")), "{cell} in {csv}");
+        }
+        // 日付や位置情報のようなふつうの欄には、`'` を足さない。
+        assert!(csv.contains(",2026-12-09T00:00:00Z"));
+        assert!(!csv.contains("'2026"));
     }
 }

@@ -22,7 +22,7 @@
 //! empty-password (permissions-only) encryption opens, and a
 //! PDF that needs a real password is rejected. No DRM removal.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use lopdf::{Dictionary, Document, Object, ObjectId};
@@ -2918,6 +2918,9 @@ fn xml_escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// 目次（アウトライン）で訪れる項目の総数の上限。題の有無によらず数える。
+const MAX_OUTLINE_ITEMS: usize = 10_000;
+
 /// Outline (bookmarks) as TOC entries pointing at pages.
 fn outline_toc(doc: &Document, page_index: &HashMap<ObjectId, usize>) -> Vec<TocEntry> {
     let mut toc = Vec::new();
@@ -2927,6 +2930,14 @@ fn outline_toc(doc: &Document, page_index: &HashMap<ObjectId, usize>) -> Vec<Toc
     let Some(outlines) = get(doc, catalog, "Outlines").and_then(|o| dict_of(doc, o)) else {
         return toc;
     };
+    /// 目次をたどる間の状態。題の無い項目や、`First`・`Next` が自分や祖先を指す
+    /// 循環でも、訪れた項目の数と間接参照の重複で必ず止める。
+    struct Walk {
+        /// 訪れた項目（間接参照）の番号。2 度目は入らない。
+        seen: HashSet<ObjectId>,
+        /// 題の有無によらない、訪れた項目の総数。
+        visits: usize,
+    }
     fn walk(
         doc: &Document,
         dict: &Dictionary,
@@ -2934,16 +2945,21 @@ fn outline_toc(doc: &Document, page_index: &HashMap<ObjectId, usize>) -> Vec<Toc
         page_index: &HashMap<ObjectId, usize>,
         toc: &mut Vec<TocEntry>,
         depth: usize,
+        state: &mut Walk,
     ) {
-        if depth > 32 || toc.len() >= 10_000 {
+        if depth > 32 || toc.len() >= MAX_OUTLINE_ITEMS {
             return;
         }
         let mut current = dict.get(b"First").ok().cloned();
-        let mut guard = 0;
         while let Some(obj) = current {
-            guard += 1;
-            if guard > 10_000 {
+            state.visits += 1;
+            if state.visits > MAX_OUTLINE_ITEMS {
                 break;
+            }
+            if let Object::Reference(id) = &obj {
+                if !state.seen.insert(*id) {
+                    break;
+                }
             }
             let Some(item) = dict_of(doc, &obj) else {
                 break;
@@ -2986,12 +3002,16 @@ fn outline_toc(doc: &Document, page_index: &HashMap<ObjectId, usize>) -> Vec<Toc
             if let Some(first) = item.get(b"First").ok().cloned() {
                 let mut wrapper = Dictionary::new();
                 wrapper.set("First", first);
-                walk(doc, &wrapper, level + 1, page_index, toc, depth + 1);
+                walk(doc, &wrapper, level + 1, page_index, toc, depth + 1, state);
             }
             current = item.get(b"Next").ok().cloned();
         }
     }
-    walk(doc, outlines, 0, page_index, &mut toc, 0);
+    let mut state = Walk {
+        seen: HashSet::new(),
+        visits: 0,
+    };
+    walk(doc, outlines, 0, page_index, &mut toc, 0, &mut state);
     toc
 }
 

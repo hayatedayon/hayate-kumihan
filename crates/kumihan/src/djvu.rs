@@ -266,6 +266,13 @@ fn parse_djvu_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
     })
 }
 
+#[cfg(feature = "djvu")]
+/// 索引と同じフォルダーの中の、ふつうのファイル名か。区切り（`/`・`\`）・`.`・`..`・NUL のほかに、
+/// Windows でドライブ相対（`C:name`）や代替ストリーム（`name:stream`）になる `:` も断る。
+fn is_plain_component_id(id: &str) -> bool {
+    !(id.is_empty() || id.contains(['/', '\\', '\0', ':']) || id == ".." || id == ".")
+}
+
 /// Assemble an indirect DJVM document (index file plus one
 /// file per component beside it) into bundled bytes in
 /// memory. Component ids must be plain file names in the same
@@ -345,13 +352,7 @@ fn assemble_indirect_djvm(path: &Path, bytes: &[u8]) -> Option<Result<Vec<u8>>> 
     let mut components: Vec<Vec<u8>> = Vec::with_capacity(nfiles);
     let mut total = bytes.len();
     for id in &ids {
-        if id.is_empty()
-            || id.contains('/')
-            || id.contains('\\')
-            || id == ".."
-            || id == "."
-            || id.contains('\0')
-        {
+        if !is_plain_component_id(id) {
             return Some(Err(Error::Unsupported("djvu component id")));
         }
         let component_path = dir.join(id);
@@ -487,6 +488,26 @@ mod tests {
         std::fs::remove_file(dir.join(name)).unwrap();
         assert!(open_djvu(&index).is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn component_ids_that_name_a_file_outside_the_folder_are_refused() {
+        for id in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "a\0b",
+            "C:name",
+            "name:stream",
+            ":",
+        ] {
+            assert!(!is_plain_component_id(id), "{id:?}");
+        }
+        for id in ["p0001.djvu", "page 1.djvu", "ページ.djvu"] {
+            assert!(is_plain_component_id(id), "{id:?}");
+        }
     }
 
     #[test]

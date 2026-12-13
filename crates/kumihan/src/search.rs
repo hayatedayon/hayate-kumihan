@@ -182,12 +182,17 @@ pub fn search_book(
     query: &str,
     options: &SearchOptions,
 ) -> Result<Vec<SearchHit>, SearchError> {
-    let mut hits = Vec::new();
-    search_book_each(book, query, options, &mut |hit| {
-        hits.push(hit);
-        true
-    })?;
-    Ok(hits)
+    crate::epub::guarded(
+        || Ok(Vec::new()),
+        || {
+            let mut hits = Vec::new();
+            search_book_each(book, query, options, &mut |hit| {
+                hits.push(hit);
+                true
+            })?;
+            Ok(hits)
+        },
+    )
 }
 
 /// Streaming search: each hit is handed to `on_hit` as soon as

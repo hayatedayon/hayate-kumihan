@@ -30,143 +30,145 @@ const LOOKAHEAD: usize = 128;
 
 /// Chapter text under Hayate Reader's position definition.
 pub fn reader_chapter_text(chapter: &Chapter) -> String {
-    reader_text_of_xhtml(&chapter.xhtml)
+    crate::epub::guarded_default(|| reader_text_of_xhtml(&chapter.xhtml))
 }
 
 /// [`reader_chapter_text`] for raw XHTML.
 pub fn reader_text_of_xhtml(xhtml: &str) -> String {
-    let has_wrapper = xhtml.contains("epub-content-wrapper");
-    let has_body = xhtml.to_ascii_lowercase().contains("<body");
-    let mut out = String::new();
-    let mut stack: Vec<String> = Vec::new();
-    // The tag just read opens `pre` / `textarea` / `listing`: the parser
-    // drops one newline that follows it.
-    let mut drop_newline = false;
-    // After `</body>`: whether text that follows still lands inside the
-    // wrapper Hayate Reader puts around the body (see `wrapper_open_at`).
-    let mut after_body: Option<bool> = None;
-    let mut rest = xhtml;
-    while !rest.is_empty() {
-        let drop = std::mem::take(&mut drop_newline);
-        if let Some(lt) = rest.find('<') {
-            if lt > 0 {
-                if after_body != Some(false) {
-                    push_text(
-                        &mut out,
-                        &rest[..lt],
-                        &stack,
-                        has_wrapper,
-                        has_body,
-                        Some(drop),
-                    );
-                }
-                rest = &rest[lt..];
-                continue;
-            }
-            if let Some(cdata) = rest.strip_prefix("<![CDATA[") {
-                match cdata.find("]]>") {
-                    Some(end) => {
-                        push_text(&mut out, &cdata[..end], &stack, has_wrapper, has_body, None);
-                        rest = &cdata[end + 3..];
+    crate::epub::guarded_default(|| {
+        let has_wrapper = xhtml.contains("epub-content-wrapper");
+        let has_body = xhtml.to_ascii_lowercase().contains("<body");
+        let mut out = String::new();
+        let mut stack: Vec<String> = Vec::new();
+        // The tag just read opens `pre` / `textarea` / `listing`: the parser
+        // drops one newline that follows it.
+        let mut drop_newline = false;
+        // After `</body>`: whether text that follows still lands inside the
+        // wrapper Hayate Reader puts around the body (see `wrapper_open_at`).
+        let mut after_body: Option<bool> = None;
+        let mut rest = xhtml;
+        while !rest.is_empty() {
+            let drop = std::mem::take(&mut drop_newline);
+            if let Some(lt) = rest.find('<') {
+                if lt > 0 {
+                    if after_body != Some(false) {
+                        push_text(
+                            &mut out,
+                            &rest[..lt],
+                            &stack,
+                            has_wrapper,
+                            has_body,
+                            Some(drop),
+                        );
                     }
-                    None => break,
+                    rest = &rest[lt..];
+                    continue;
                 }
-                continue;
-            }
-            if let Some(len) = crate::epub::html_comment_len(rest) {
-                rest = &rest[len..];
-                continue;
-            }
-            // Tag: scan to '>' respecting quoted attributes.
-            let mut quote: Option<u8> = None;
-            let mut end = None;
-            for (i, b) in rest.bytes().enumerate().skip(1) {
-                match quote {
-                    Some(q) if b == q => quote = None,
-                    Some(_) => {}
-                    None if b == b'"' || b == b'\'' => quote = Some(b),
-                    None if b == b'>' => {
-                        end = Some(i);
-                        break;
+                if let Some(cdata) = rest.strip_prefix("<![CDATA[") {
+                    match cdata.find("]]>") {
+                        Some(end) => {
+                            push_text(&mut out, &cdata[..end], &stack, has_wrapper, has_body, None);
+                            rest = &cdata[end + 3..];
+                        }
+                        None => break,
                     }
-                    None => {}
+                    continue;
                 }
-            }
-            let Some(end) = end else { break };
-            let tag = &rest[1..end];
-            rest = &rest[end + 1..];
-            let tag = tag.trim();
-            if tag.starts_with('!') || tag.starts_with('?') {
-                continue;
-            }
-            if let Some(name) = tag.strip_prefix('/') {
-                let name = name
+                if let Some(len) = crate::epub::html_comment_len(rest) {
+                    rest = &rest[len..];
+                    continue;
+                }
+                // Tag: scan to '>' respecting quoted attributes.
+                let mut quote: Option<u8> = None;
+                let mut end = None;
+                for (i, b) in rest.bytes().enumerate().skip(1) {
+                    match quote {
+                        Some(q) if b == q => quote = None,
+                        Some(_) => {}
+                        None if b == b'"' || b == b'\'' => quote = Some(b),
+                        None if b == b'>' => {
+                            end = Some(i);
+                            break;
+                        }
+                        None => {}
+                    }
+                }
+                let Some(end) = end else { break };
+                let tag = &rest[1..end];
+                rest = &rest[end + 1..];
+                let tag = tag.trim();
+                if tag.starts_with('!') || tag.starts_with('?') {
+                    continue;
+                }
+                if let Some(name) = tag.strip_prefix('/') {
+                    let name = name
+                        .split(|c: char| c.is_whitespace() || c == '/')
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if has_body && !has_wrapper && after_body.is_none() && name == "body" {
+                        // The parser keeps `body` open after `</body>`; Hayate
+                        // Reader's own `</div>` closes the nearest open `div`.
+                        after_body = Some(wrapper_open_at(&stack));
+                        continue;
+                    }
+                    if after_body.is_some() && (name == "body" || name == "html") {
+                        continue;
+                    }
+                    if let Some(pos) = stack
+                        .iter()
+                        .rposition(|t| t == &name || t.starts_with(&format!("{name}#")))
+                    {
+                        stack.truncate(pos);
+                    }
+                    continue;
+                }
+                let name = tag
                     .split(|c: char| c.is_whitespace() || c == '/')
                     .next()
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if has_body && !has_wrapper && after_body.is_none() && name == "body" {
-                    // The parser keeps `body` open after `</body>`; Hayate
-                    // Reader's own `</div>` closes the nearest open `div`.
-                    after_body = Some(wrapper_open_at(&stack));
+                if name.is_empty() {
                     continue;
                 }
-                if after_body.is_some() && (name == "body" || name == "html") {
-                    continue;
-                }
-                if let Some(pos) = stack
-                    .iter()
-                    .rposition(|t| t == &name || t.starts_with(&format!("{name}#")))
-                {
-                    stack.truncate(pos);
-                }
-                continue;
-            }
-            let name = tag
-                .split(|c: char| c.is_whitespace() || c == '/')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if name.is_empty() {
-                continue;
-            }
-            // HTML ignores the `/` of `<div/>`: only void elements, and
-            // elements inside `svg` / `math`, end at once.
-            let self_closing = tag.ends_with('/')
-                && (is_void_element(&name) || stack.iter().any(|t| t == "svg" || t == "math"));
-            // Mark the wrapper element so its subtree can be
-            // recognised on the stack.
-            let marker = if tag.contains("epub-content-wrapper") {
-                format!("{name}#epub-content-wrapper")
-            } else {
-                name.clone()
-            };
-            if !self_closing {
-                // Raw-text elements: skip to the close tag so
-                // '<' inside script/style cannot confuse us.
-                if name == "script" || name == "style" {
-                    let close = format!("</{name}");
-                    match rest.to_ascii_lowercase().find(&close) {
-                        Some(pos) => {
-                            rest = &rest[pos..];
-                            continue;
+                // HTML ignores the `/` of `<div/>`: only void elements, and
+                // elements inside `svg` / `math`, end at once.
+                let self_closing = tag.ends_with('/')
+                    && (is_void_element(&name) || stack.iter().any(|t| t == "svg" || t == "math"));
+                // Mark the wrapper element so its subtree can be
+                // recognised on the stack.
+                let marker = if tag.contains("epub-content-wrapper") {
+                    format!("{name}#epub-content-wrapper")
+                } else {
+                    name.clone()
+                };
+                if !self_closing {
+                    // Raw-text elements: skip to the close tag so
+                    // '<' inside script/style cannot confuse us.
+                    if name == "script" || name == "style" {
+                        let close = format!("</{name}");
+                        match crate::epub::find_ascii_ci(rest, &close) {
+                            Some(pos) => {
+                                rest = &rest[pos..];
+                                continue;
+                            }
+                            None => break,
                         }
-                        None => break,
                     }
+                    if stack.len() < 512 {
+                        stack.push(marker);
+                    }
+                    drop_newline = crate::epub::starts_preformatted(&name);
                 }
-                if stack.len() < 512 {
-                    stack.push(marker);
+            } else {
+                if after_body != Some(false) {
+                    push_text(&mut out, rest, &stack, has_wrapper, has_body, Some(drop));
                 }
-                drop_newline = crate::epub::starts_preformatted(&name);
+                break;
             }
-        } else {
-            if after_body != Some(false) {
-                push_text(&mut out, rest, &stack, has_wrapper, has_body, Some(drop));
-            }
-            break;
         }
-    }
-    out
+        out
+    })
 }
 
 fn push_text(
@@ -255,7 +257,10 @@ pub struct TextPositionMap {
 
 impl TextPositionMap {
     pub fn new(chapter: &Chapter) -> Self {
-        Self::from_texts(chapter_plain_text(chapter), reader_chapter_text(chapter))
+        crate::epub::guarded(
+            || Self::from_texts(String::new(), String::new()),
+            || Self::from_texts(chapter_plain_text(chapter), reader_chapter_text(chapter)),
+        )
     }
 
     pub fn from_texts(core_text: String, reader_text: String) -> Self {

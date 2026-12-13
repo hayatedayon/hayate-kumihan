@@ -45,103 +45,105 @@ pub struct A11yNode {
 /// and other assistive hosts. Offsets use the same counting as
 /// search/selection (ruby readings excluded).
 pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Vec<A11yNode> {
-    let Some(chapter) = book.chapters.get(chapter_index) else {
-        return Vec::new();
-    };
-    let parsed = parse_chapter(&chapter.xhtml, &chapter.href);
-    let mut nodes = Vec::new();
-    for block in &parsed.blocks {
-        let mut text = String::new();
-        let mut char_start: Option<usize> = None;
-        let mut char_end = 0usize;
-        let mut images: Vec<(String, usize)> = Vec::new();
-        for inline in &block.inlines {
-            match inline {
-                Inline::Text {
-                    text: t,
-                    char_offset,
-                    ..
-                } => {
-                    text.push_str(t);
-                    char_start.get_or_insert(*char_offset);
-                    char_end = char_end.max(char_offset + t.chars().count());
-                }
-                Inline::Ruby {
-                    base,
-                    rt,
-                    char_offset,
-                    ..
-                } => {
-                    text.push_str(base);
-                    if !rt.is_empty() {
-                        text.push_str(&format!("（{rt}）"));
+    crate::epub::guarded_default(|| {
+        let Some(chapter) = book.chapters.get(chapter_index) else {
+            return Vec::new();
+        };
+        let parsed = parse_chapter(&chapter.xhtml, &chapter.href);
+        let mut nodes = Vec::new();
+        for block in &parsed.blocks {
+            let mut text = String::new();
+            let mut char_start: Option<usize> = None;
+            let mut char_end = 0usize;
+            let mut images: Vec<(String, usize)> = Vec::new();
+            for inline in &block.inlines {
+                match inline {
+                    Inline::Text {
+                        text: t,
+                        char_offset,
+                        ..
+                    } => {
+                        text.push_str(t);
+                        char_start.get_or_insert(*char_offset);
+                        char_end = char_end.max(char_offset + t.chars().count());
                     }
-                    char_start.get_or_insert(*char_offset);
-                    char_end = char_end.max(char_offset + base.chars().count());
+                    Inline::Ruby {
+                        base,
+                        rt,
+                        char_offset,
+                        ..
+                    } => {
+                        text.push_str(base);
+                        if !rt.is_empty() {
+                            text.push_str(&format!("（{rt}）"));
+                        }
+                        char_start.get_or_insert(*char_offset);
+                        char_end = char_end.max(char_offset + base.chars().count());
+                    }
+                    Inline::Image { alt, .. } => {
+                        images.push((alt.clone(), char_start.unwrap_or(char_end)));
+                    }
+                    _ => {}
                 }
-                Inline::Image { alt, .. } => {
-                    images.push((alt.clone(), char_start.unwrap_or(char_end)));
-                }
-                _ => {}
+            }
+            let epub_types: Vec<String> = block
+                .epub_type()
+                .map(|t| t.split_whitespace().map(|s| s.to_string()).collect())
+                .unwrap_or_default();
+            let in_list = block.path.iter().any(|e| e.tag == "li");
+            let (role, level) = if block.is_heading() {
+                let level = block
+                    .tag
+                    .chars()
+                    .last()
+                    .and_then(|c| c.to_digit(10))
+                    .unwrap_or(2) as usize;
+                (A11yRole::Heading, level)
+            } else {
+                let role = match block.tag.as_str() {
+                    "li" => A11yRole::ListItem,
+                    "blockquote" => A11yRole::BlockQuote,
+                    "td" => A11yRole::TableCell,
+                    "th" => A11yRole::TableHeader,
+                    "figcaption" | "caption" => A11yRole::Caption,
+                    "figure" => A11yRole::Figure,
+                    "hr" => A11yRole::Separator,
+                    "aside" => A11yRole::Note,
+                    _ if in_list => A11yRole::ListItem,
+                    _ => A11yRole::Paragraph,
+                };
+                (role, 0)
+            };
+            let trimmed = text.trim().to_string();
+            if !trimmed.is_empty() || role == A11yRole::Separator {
+                nodes.push(A11yNode {
+                    role,
+                    level,
+                    text: trimmed,
+                    chapter_index,
+                    char_start: char_start.unwrap_or(0),
+                    char_end,
+                    epub_types: epub_types.clone(),
+                });
+            }
+            for (alt, at) in images {
+                nodes.push(A11yNode {
+                    role: A11yRole::Image,
+                    level: 0,
+                    text: if alt.trim().is_empty() {
+                        "画像".to_string()
+                    } else {
+                        alt
+                    },
+                    chapter_index,
+                    char_start: at,
+                    char_end: at,
+                    epub_types: epub_types.clone(),
+                });
             }
         }
-        let epub_types: Vec<String> = block
-            .epub_type()
-            .map(|t| t.split_whitespace().map(|s| s.to_string()).collect())
-            .unwrap_or_default();
-        let in_list = block.path.iter().any(|e| e.tag == "li");
-        let (role, level) = if block.is_heading() {
-            let level = block
-                .tag
-                .chars()
-                .last()
-                .and_then(|c| c.to_digit(10))
-                .unwrap_or(2) as usize;
-            (A11yRole::Heading, level)
-        } else {
-            let role = match block.tag.as_str() {
-                "li" => A11yRole::ListItem,
-                "blockquote" => A11yRole::BlockQuote,
-                "td" => A11yRole::TableCell,
-                "th" => A11yRole::TableHeader,
-                "figcaption" | "caption" => A11yRole::Caption,
-                "figure" => A11yRole::Figure,
-                "hr" => A11yRole::Separator,
-                "aside" => A11yRole::Note,
-                _ if in_list => A11yRole::ListItem,
-                _ => A11yRole::Paragraph,
-            };
-            (role, 0)
-        };
-        let trimmed = text.trim().to_string();
-        if !trimmed.is_empty() || role == A11yRole::Separator {
-            nodes.push(A11yNode {
-                role,
-                level,
-                text: trimmed,
-                chapter_index,
-                char_start: char_start.unwrap_or(0),
-                char_end,
-                epub_types: epub_types.clone(),
-            });
-        }
-        for (alt, at) in images {
-            nodes.push(A11yNode {
-                role: A11yRole::Image,
-                level: 0,
-                text: if alt.trim().is_empty() {
-                    "画像".to_string()
-                } else {
-                    alt
-                },
-                chapter_index,
-                char_start: at,
-                char_end: at,
-                epub_types: epub_types.clone(),
-            });
-        }
-    }
-    nodes
+        nodes
+    })
 }
 
 // ---------- dictionary ----------
@@ -191,86 +193,88 @@ pub fn dictionary_lookup(
     char_offset: usize,
     context_chars: usize,
 ) -> Option<DictionaryLookup> {
-    let chapter = book.chapters.get(chapter_index)?;
-    let plain: Vec<char> = crate::epub::chapter_plain_text(chapter).chars().collect();
-    if plain.is_empty() {
-        return None;
-    }
-    let mut at = char_offset.min(plain.len() - 1);
-    if script_of(plain[at]) == Script::Other && at > 0 {
-        at -= 1;
-    }
-    let script = script_of(plain[at]);
-    if script == Script::Other {
-        return None;
-    }
-    // Kanji compounds absorb following okurigana for verbs and
-    // adjectives (読んだ, 高かった); pure kana runs stay whole
-    // but stop before particles when the run is long.
-    let mut start = at;
-    while start > 0 && script_of(plain[start - 1]) == script {
-        start -= 1;
-    }
-    let mut end = at + 1;
-    while end < plain.len() && script_of(plain[end]) == script {
-        end += 1;
-    }
-    if script == Script::Kanji {
-        while end < plain.len() && script_of(plain[end]) == Script::Hiragana {
+    crate::epub::guarded_default(|| {
+        let chapter = book.chapters.get(chapter_index)?;
+        let plain: Vec<char> = crate::epub::chapter_plain_text(chapter).chars().collect();
+        if plain.is_empty() {
+            return None;
+        }
+        let mut at = char_offset.min(plain.len() - 1);
+        if script_of(plain[at]) == Script::Other && at > 0 {
+            at -= 1;
+        }
+        let script = script_of(plain[at]);
+        if script == Script::Other {
+            return None;
+        }
+        // Kanji compounds absorb following okurigana for verbs and
+        // adjectives (読んだ, 高かった); pure kana runs stay whole
+        // but stop before particles when the run is long.
+        let mut start = at;
+        while start > 0 && script_of(plain[start - 1]) == script {
+            start -= 1;
+        }
+        let mut end = at + 1;
+        while end < plain.len() && script_of(plain[end]) == script {
             end += 1;
-            // Stop after common inflection endings.
-            let tail: String = plain[start..end].iter().collect();
-            if [
-                "んだ",
-                "んだ。",
-                "った",
-                "いて",
-                "いで",
-                "して",
-                "くない",
-                "かった",
-                "ます",
-                "ました",
-                "たい",
-                "れる",
-                "られる",
-                "せる",
-                "させる",
-            ]
-            .iter()
-            .any(|e| tail.ends_with(e))
-            {
-                break;
+        }
+        if script == Script::Kanji {
+            while end < plain.len() && script_of(plain[end]) == Script::Hiragana {
+                end += 1;
+                // Stop after common inflection endings.
+                let tail: String = plain[start..end].iter().collect();
+                if [
+                    "んだ",
+                    "んだ。",
+                    "った",
+                    "いて",
+                    "いで",
+                    "して",
+                    "くない",
+                    "かった",
+                    "ます",
+                    "ました",
+                    "たい",
+                    "れる",
+                    "られる",
+                    "せる",
+                    "させる",
+                ]
+                .iter()
+                .any(|e| tail.ends_with(e))
+                {
+                    break;
+                }
             }
         }
-    }
-    if script == Script::Hiragana && end - start > 6 {
-        // Long kana runs are usually phrases; trim trailing
-        // particles from the lookup span.
-        while end - start > 2
-            && matches!(
-                plain[end - 1],
-                'は' | 'が' | 'を' | 'に' | 'へ' | 'と' | 'の' | 'も'
-            )
-        {
-            end -= 1;
+        if script == Script::Hiragana && end - start > 6 {
+            // Long kana runs are usually phrases; trim trailing
+            // particles from the lookup span.
+            while end - start > 2
+                && matches!(
+                    plain[end - 1],
+                    'は' | 'が' | 'を' | 'に' | 'へ' | 'と' | 'の' | 'も'
+                )
+            {
+                end -= 1;
+            }
         }
-    }
-    let word: String = plain[start..end].iter().collect();
-    let before: String = plain[start.saturating_sub(context_chars)..start]
-        .iter()
-        .collect();
-    let after: String = plain[end..(end + context_chars).min(plain.len())]
-        .iter()
-        .collect();
-    Some(DictionaryLookup {
-        chapter_index,
-        char_start: start,
-        char_end: end,
-        lemma_candidates: lemma_candidates(&word),
-        word,
-        before,
-        after,
+        let word: String = plain[start..end].iter().collect();
+        let before: String = plain[start.saturating_sub(context_chars)..start]
+            .iter()
+            .collect();
+        let after: String = plain[end..(end + context_chars).min(plain.len())]
+            .iter()
+            .collect();
+        Some(DictionaryLookup {
+            chapter_index,
+            char_start: start,
+            char_end: end,
+            lemma_candidates: lemma_candidates(&word),
+            word,
+            before,
+            after,
+        })
     })
 }
 

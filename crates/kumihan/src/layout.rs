@@ -839,6 +839,19 @@ impl Shaper<'_> {
             }
             return out;
         }
+        // U+001C〜U+001E・U+0085・U+2028・U+2029 は、cosmic-text が段落の区切りとして扱い、
+        // 区切りをはさんで左右の向きが混ざると表明に当たって落ちる。
+        // 1 文字を 1 文字（空白）に置き換えるので、文字の位置は変わらない。
+        const SEPARATORS: [char; 6] = [
+            '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}', '\u{2029}',
+        ];
+        let separators_replaced;
+        let text = if text.contains(SEPARATORS) {
+            separators_replaced = text.replace(SEPARATORS, " ");
+            separators_replaced.as_str()
+        } else {
+            text
+        };
         let mut buffer = match self.buffer.take() {
             Some(mut buf) => {
                 buf.set_metrics(Metrics::new(size, size));
@@ -2158,8 +2171,9 @@ fn hyphen_points(word: &[char]) -> Vec<usize> {
             && vowel(lower[i + 1]);
         let suffix = i >= 4
             && SUFFIXES.iter().any(|suf| {
-                lower[i..].iter().collect::<String>().starts_with(suf)
-                    && lower.len() - i >= suf.len()
+                // 残りを `String` に集めずに、先頭の文字だけを比べる（長い語で二次時間になった）。
+                lower.len() - i >= suf.len()
+                    && lower[i..i + suf.len()].iter().copied().eq(suf.chars())
             });
         if (doubled || cluster || suffix)
             && points
@@ -2179,10 +2193,154 @@ fn hyphen_points(word: &[char]) -> Vec<usize> {
 /// ceiling are far above any page illustration.
 const MAX_IMAGE_DIMENSION: u32 = 8192;
 const MAX_IMAGE_ALLOC: u64 = 128 * 1024 * 1024;
+/// 1 回の組版（1 章分）で復号する画像の画素データ（RGBA）の合計の上限。
+/// 1 枚ごとの上限（128 MiB）だけでは、小さい PNG を多数並べた章で合計が数 GB になる。
+/// 超える画像は、復号せずに捨てる（その画像だけが出ず、章と本は組める）。
+/// 手元の見本 12 冊で、本全体の復号後の合計は最大 439 MiB（164 枚の挿絵を持つ本）だった。
+pub(crate) const MAX_DECODED_IMAGE_BYTES: usize = 512 * 1024 * 1024;
+/// 本 1 冊を 1 回の `layout` で組むときの、復号した画素データの合計の上限。章ごとの上限だけでは、
+/// 章の数だけ上限まで使えるので、章をまたぐ合計にも上限を置く（超えた後の章の画像は描かない）。
+pub(crate) const MAX_DECODED_IMAGE_BYTES_PER_LAYOUT: usize = 1024 * 1024 * 1024;
+
+thread_local! {
+    /// 今のスレッドで、今の章が復号できる残りのバイト数。`None` は上限なし（1 枚ごとの上限だけ）。
+    static DECODE_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// 1 回の `layout`（複数のスレッドで章を組むときも）で共有する、復号できる残りのバイト数。
+    static SHARED_DECODE_BUDGET: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicUsize>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// テストで、章ごとと 1 回の組版ごとの上限を小さくする。
+    pub(crate) static TEST_DECODE_LIMITS: std::cell::Cell<Option<(usize, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn decode_limits() -> (usize, usize) {
+    #[cfg(test)]
+    if let Some(limits) = TEST_DECODE_LIMITS.with(|c| c.get()) {
+        return limits;
+    }
+    (MAX_DECODED_IMAGE_BYTES, MAX_DECODED_IMAGE_BYTES_PER_LAYOUT)
+}
+
+/// 復号した画像の合計を数える間、スレッドごとの残りを持つ。入れ子で使うと、
+/// 内側は外側の残りをそのまま使う。
+pub(crate) struct DecodeBudgetGuard(bool);
+
+impl DecodeBudgetGuard {
+    /// 章ごとの上限（1 章の組版の間だけ効く）。
+    pub(crate) fn per_chapter() -> Self {
+        let limit = decode_limits().0;
+        let installed = DECODE_BUDGET.with(|b| {
+            if b.get().is_none() {
+                b.set(Some(limit));
+                true
+            } else {
+                false
+            }
+        });
+        DecodeBudgetGuard(installed)
+    }
+}
+
+impl Drop for DecodeBudgetGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            DECODE_BUDGET.with(|b| b.set(None));
+        }
+    }
+}
+
+/// 1 回の `layout` で共有する残りを、この間だけスレッドに結ぶ。
+pub(crate) struct SharedDecodeGuard(bool);
+
+/// 共有する残り（1 回の `layout` ごとに 1 つ作り、組む各スレッドに渡す）。
+pub(crate) fn new_shared_decode_budget() -> Arc<std::sync::atomic::AtomicUsize> {
+    Arc::new(std::sync::atomic::AtomicUsize::new(decode_limits().1))
+}
+
+impl SharedDecodeGuard {
+    pub(crate) fn install(budget: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        let installed = SHARED_DECODE_BUDGET.with(|s| {
+            let mut s = s.borrow_mut();
+            if s.is_none() {
+                *s = Some(budget);
+                true
+            } else {
+                false
+            }
+        });
+        SharedDecodeGuard(installed)
+    }
+}
+
+impl Drop for SharedDecodeGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            SHARED_DECODE_BUDGET.with(|s| *s.borrow_mut() = None);
+        }
+    }
+}
+
+/// `bytes` の画素データを持てるか（数えない）。
+fn decoded_bytes_fit(bytes: usize) -> bool {
+    DECODE_BUDGET.with(|b| b.get().is_none_or(|remaining| bytes <= remaining))
+        && SHARED_DECODE_BUDGET.with(|s| {
+            s.borrow()
+                .as_ref()
+                .is_none_or(|a| bytes <= a.load(std::sync::atomic::Ordering::Relaxed))
+        })
+}
+
+/// 復号した画像の `bytes` を残りから引く。足りなければ引かずに `false`。
+fn charge_decoded_bytes(bytes: usize) -> bool {
+    if !decoded_bytes_fit(bytes) {
+        return false;
+    }
+    let shared_ok = SHARED_DECODE_BUDGET.with(|s| match s.borrow().as_ref() {
+        None => true,
+        Some(a) => {
+            use std::sync::atomic::Ordering::Relaxed;
+            // 比べて入れ替える（`fetch_update` は新しい版で名前が変わるので使わない）。
+            let mut current = a.load(Relaxed);
+            loop {
+                let Some(next) = current.checked_sub(bytes) else {
+                    break false;
+                };
+                match a.compare_exchange_weak(current, next, Relaxed, Relaxed) {
+                    Ok(_) => break true,
+                    Err(seen) => current = seen,
+                }
+            }
+        }
+    });
+    if !shared_ok {
+        return false;
+    }
+    DECODE_BUDGET.with(|b| {
+        if let Some(remaining) = b.get() {
+            b.set(Some(remaining - bytes));
+        }
+    });
+    true
+}
+
 /// SVG documents above this size, or with more elements than
 /// this, are not rendered (parser CPU/memory guard).
 const MAX_SVG_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SVG_ELEMENTS: usize = 100_000;
+/// `clip-path`・`mask` が別の `clip-path`・`mask` を指す鎖の深さの上限。
+/// 1 段ごとに、描く画像と同じ大きさのマスクが 1 枚（約 10 MB）要る。
+const MAX_SVG_REFERENCE_DEPTH: usize = 8;
+/// フィルターの費用（フィルターの項目の重み × 掛ける領域の画素数）の合計の上限。
+/// 重みは、`feTurbulence` が octave の数、`feConvolveMatrix` が核の大きさ、
+/// `feMorphology` が半径、そのほかは 1。ぼかしや影のような普通のフィルターは
+/// 全面（1600×1600）でも、項目 1 つで 4×10⁶ ほど。上限は、最適化したビルドで 1 秒ほどかかる費用。
+const MAX_SVG_FILTER_COST: f64 = 4.0e8;
+/// 要素の外に書かれた文字（`<text>` の中身）の、空白を除いた字数の上限。
+const MAX_SVG_TEXT_CHARS: usize = 20_000;
 
 /// Cached SVG font database: (db, families covered, bold covered,
 /// italic covered). Rebuilt only when a document asks for more.
@@ -2202,11 +2360,30 @@ pub(crate) fn decode_image(
     bytes: &[u8],
     svg_fonts: Option<&Arc<resvg::usvg::fontdb::Database>>,
 ) -> Option<Arc<DecodedImage>> {
+    let decoded = decode_image_unmetered(bytes, svg_fonts)?;
+    // 復号した合計の上限（`DecodeBudgetGuard` の間だけ効く）。
+    charge_decoded_bytes(decoded.rgba.len()).then_some(decoded)
+}
+
+fn decode_image_unmetered(
+    bytes: &[u8],
+    svg_fonts: Option<&Arc<resvg::usvg::fontdb::Database>>,
+) -> Option<Arc<DecodedImage>> {
     if let Some(svg) = decode_svg(bytes, svg_fonts) {
         return Some(svg);
     }
     if let Some(avif) = decode_avif(bytes) {
         return Some(avif);
+    }
+    // 残りに収まらない大きさの画像は、画素を作る前に（寸法だけ読んで）断る。
+    if let Ok((w, h)) = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+    {
+        if !decoded_bytes_fit((w as usize).saturating_mul(h as usize).saturating_mul(4)) {
+            return None;
+        }
     }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
@@ -2348,9 +2525,15 @@ fn decode_svg(
         max_depth: 256,
         ..Default::default()
     };
+    if svg_text_chars(bytes) > MAX_SVG_TEXT_CHARS {
+        return None;
+    }
     let tree = resvg::usvg::Tree::from_data(bytes, &options, &resolvers).ok()?;
     let size = tree.size();
     let scale = (1600.0 / size.width().max(size.height())).min(1.0);
+    if !svg_render_cost_within_limits(&tree, scale) {
+        return None;
+    }
     let w = (size.width() * scale).ceil().max(1.0) as u32;
     let h = (size.height() * scale).ceil().max(1.0) as u32;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h)?;
@@ -2364,6 +2547,129 @@ fn decode_svg(
         height: h,
         rgba: pixmap.take(),
     }))
+}
+
+/// タグの外にある、空白を除いた文字のバイト数（CDATA の中身も数える）。
+fn svg_text_chars(bytes: &[u8]) -> usize {
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if bytes[i..].starts_with(b"<![CDATA[") {
+                i += 9;
+                let end = find_subslice(&bytes[i..], b"]]>").map_or(bytes.len(), |p| i + p);
+                count += bytes[i..end]
+                    .iter()
+                    .filter(|b| !b.is_ascii_whitespace())
+                    .count();
+                i = (end + 3).min(bytes.len());
+            } else if bytes[i..].starts_with(b"<!--") {
+                i += 4;
+                i = find_subslice(&bytes[i..], b"-->").map_or(bytes.len(), |p| i + p + 3);
+            } else {
+                i = bytes[i..]
+                    .iter()
+                    .position(|&b| b == b'>')
+                    .map_or(bytes.len(), |p| i + p + 1);
+            }
+        } else {
+            if !bytes[i].is_ascii_whitespace() {
+                count += 1;
+            }
+            i += 1;
+        }
+    }
+    count
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// `usvg` が木にした SVG を描く費用が上限の内側かを、描く前に見積もる。
+/// 参照の鎖（`clip-path`・`mask`）の深さと、フィルターの費用の合計を調べる。
+fn svg_render_cost_within_limits(tree: &resvg::usvg::Tree, scale: f32) -> bool {
+    // 鎖の深さは、繰り返しで数える（木を再帰でたどる前に、深い鎖を断つ）。
+    for clip in tree.clip_paths() {
+        let mut depth = 1usize;
+        let mut next = clip.clip_path();
+        while let Some(c) = next {
+            depth += 1;
+            if depth > MAX_SVG_REFERENCE_DEPTH {
+                return false;
+            }
+            next = c.clip_path();
+        }
+    }
+    for mask in tree.masks() {
+        let mut depth = 1usize;
+        let mut next = mask.mask();
+        while let Some(m) = next {
+            depth += 1;
+            if depth > MAX_SVG_REFERENCE_DEPTH {
+                return false;
+            }
+            next = m.mask();
+        }
+    }
+    let mut cost = SvgFilterCost {
+        scale2: f64::from(scale).powi(2),
+        cost: 0.0,
+        visits: 0,
+    };
+    svg_filter_cost(tree.root(), &mut cost, 0) && cost.cost <= MAX_SVG_FILTER_COST
+}
+
+struct SvgFilterCost {
+    scale2: f64,
+    cost: f64,
+    /// たどったグループの数。`clip-path`・`mask` の先は、参照のたびにたどるので、
+    /// 枝分かれの多い入れ子で数が増えすぎないよう、上限を置く。
+    visits: usize,
+}
+
+fn svg_filter_cost(group: &resvg::usvg::Group, acc: &mut SvgFilterCost, depth: usize) -> bool {
+    use resvg::usvg::filtra_types::Primitive;
+    acc.visits += 1;
+    if depth > 256 || acc.visits > 4 * MAX_SVG_ELEMENTS {
+        return false;
+    }
+    for filter in group.filters() {
+        let rect = filter.rect();
+        let area = f64::from(rect.width()) * f64::from(rect.height()) * acc.scale2;
+        let weight: f64 = filter
+            .nodes()
+            .iter()
+            .map(|node| match &node.primitive {
+                Primitive::Turbulence(t) => f64::from(t.num_octaves.max(1)),
+                Primitive::ConvolveMatrix(c) => f64::from(c.order_x) * f64::from(c.order_y),
+                Primitive::Morphology(m) => f64::from(m.radius_x.max(m.radius_y).max(1.0)),
+                _ => 1.0,
+            })
+            .sum();
+        acc.cost += area.min(1.0e8) * weight;
+        if acc.cost > MAX_SVG_FILTER_COST {
+            return false;
+        }
+    }
+    for child in group.children() {
+        if let resvg::usvg::Node::Group(g) = child {
+            if !svg_filter_cost(g, acc, depth + 1) {
+                return false;
+            }
+        }
+    }
+    if let Some(clip) = group.clip_path() {
+        if !svg_filter_cost(clip.root(), acc, depth + 1) {
+            return false;
+        }
+    }
+    if let Some(mask) = group.mask() {
+        if !svg_filter_cost(mask.root(), acc, depth + 1) {
+            return false;
+        }
+    }
+    true
 }
 
 /// True when the bytes look like an SVG containing `<text>`, so
@@ -3590,34 +3896,92 @@ fn container_key_for(chapter: impl std::fmt::Display, path: &[ElemRef]) -> Strin
     key
 }
 
+/// 計算済みスタイルのキャッシュ。祖先から要素までの経路を木にして、各要素を
+/// 「親の節 + その要素」で引く。経路を丸ごと複写して引くと、深い入れ子で
+/// 1 回の照会が経路の長さに比例し、先頭から全部の深さを順に引くと 2 乗になる。
+struct StyleCache {
+    /// 節ごとの（親の節の番号、要素、計算済みスタイル）。根の下の節の親は `u32::MAX`。
+    nodes: Vec<(u32, ElemRef, std::rc::Rc<ComputedStyle>)>,
+    /// （親の節の番号、要素）のハッシュ -> 節の番号。ハッシュが重なった節は全部持ち、
+    /// 親の番号と要素の完全な比較で確かめる。
+    index: HashMap<u64, Vec<u32>>,
+    state: std::hash::RandomState,
+}
+
+impl StyleCache {
+    fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            index: HashMap::new(),
+            state: std::hash::RandomState::new(),
+        }
+    }
+
+    /// `parent` の下の `elem` の節を返す。無ければ `make` で作る。
+    fn child(&mut self, parent: u32, elem: &ElemRef, make: impl FnOnce() -> ComputedStyle) -> u32 {
+        use std::hash::{BuildHasher, Hash, Hasher};
+        let mut hasher = self.state.build_hasher();
+        parent.hash(&mut hasher);
+        elem.hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some(ids) = self.index.get(&key) {
+            for &id in ids {
+                let node = &self.nodes[id as usize];
+                if node.0 == parent && node.1 == *elem {
+                    return id;
+                }
+            }
+        }
+        let id = self.nodes.len() as u32;
+        self.nodes
+            .push((parent, elem.clone(), std::rc::Rc::new(make())));
+        self.index.entry(key).or_default().push(id);
+        id
+    }
+}
+
+/// 経路の各深さ（先頭から 1 要素目、2 要素目、…）の節の番号とスタイル。
+/// 長さは `path.len()`。1 回の走査で全部の深さが取れる。
+fn resolve_chain(
+    cache: &mut StyleCache,
+    css: &StyleSheet,
+    resolve_ctx: &ResolveContext,
+    root_default: &std::rc::Rc<ComputedStyle>,
+    path: &[ElemRef],
+) -> Vec<(u32, std::rc::Rc<ComputedStyle>)> {
+    let mut chain: Vec<(u32, std::rc::Rc<ComputedStyle>)> = Vec::with_capacity(path.len());
+    let mut parent_id = u32::MAX;
+    for depth in 1..=path.len() {
+        let parent_style = match chain.last() {
+            Some((_, st)) => std::rc::Rc::clone(st),
+            None => std::rc::Rc::clone(root_default),
+        };
+        let id = cache.child(parent_id, &path[depth - 1], || {
+            css.resolve_step(&path[..depth], &parent_style, resolve_ctx, depth == 1)
+        });
+        chain.push((id, std::rc::Rc::clone(&cache.nodes[id as usize].2)));
+        parent_id = id;
+    }
+    chain
+}
+
 fn resolve_cached(
-    cache: &mut HashMap<Vec<ElemRef>, std::rc::Rc<ComputedStyle>>,
+    cache: &mut StyleCache,
     css: &StyleSheet,
     resolve_ctx: &ResolveContext,
     root_default: &std::rc::Rc<ComputedStyle>,
     path: &[ElemRef],
 ) -> std::rc::Rc<ComputedStyle> {
-    if let Some(st) = cache.get(path) {
-        return std::rc::Rc::clone(st);
+    let mut parent_id = u32::MAX;
+    let mut style = std::rc::Rc::clone(root_default);
+    for depth in 1..=path.len() {
+        let parent_style = style;
+        parent_id = cache.child(parent_id, &path[depth - 1], || {
+            css.resolve_step(&path[..depth], &parent_style, resolve_ctx, depth == 1)
+        });
+        style = std::rc::Rc::clone(&cache.nodes[parent_id as usize].2);
     }
-    if path.is_empty() {
-        return std::rc::Rc::clone(root_default);
-    }
-    // 親パスの解決結果をキャッシュから引き継ぎ、各要素の照合を 1 回に抑える。
-    let parent = if path.len() == 1 {
-        std::rc::Rc::clone(root_default)
-    } else {
-        resolve_cached(
-            cache,
-            css,
-            resolve_ctx,
-            root_default,
-            &path[..path.len() - 1],
-        )
-    };
-    let st = std::rc::Rc::new(css.resolve_step(path, &parent, resolve_ctx, path.len() == 1));
-    cache.insert(path.to_vec(), std::rc::Rc::clone(&st));
-    st
+    style
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3636,7 +4000,7 @@ fn chapter_segments(
 ) -> Vec<Segment> {
     let mut segments = Vec::new();
     // 計算済みスタイルは Rc で共有し、ヒット時のパス複製と構造体複製を避ける。
-    let mut style_cache: HashMap<Vec<ElemRef>, std::rc::Rc<ComputedStyle>> = HashMap::new();
+    let mut style_cache = StyleCache::new();
     let root_default = std::rc::Rc::new(ComputedStyle {
         font_size: resolve_ctx.root_font_size,
         ..ComputedStyle::default()
@@ -3659,18 +4023,23 @@ fn chapter_segments(
     let mut prev_container_key: Option<String> = None;
     // CSS counters: name -> stack of values (nested scopes).
     let mut counters: HashMap<String, Vec<i64>> = HashMap::new();
-    let mut counter_applied: std::collections::HashSet<Vec<ElemRef>> =
-        std::collections::HashSet::new();
+    // 適用済みの要素（スタイルの木の節の番号）。経路を複写して覚えない。
+    let mut counter_applied: std::collections::HashSet<u32> = std::collections::HashSet::new();
     // Caption deferred for `caption-side: bottom`.
     let mut deferred_caption: Vec<Segment> = Vec::new();
     for block in blocks {
-        let block_style = resolve_cached(
+        // 祖先から要素までの各深さのスタイル（1 回の走査で全部の深さを取る）。
+        let chain = resolve_chain(
             &mut style_cache,
             css,
             resolve_ctx,
             &root_default,
             &block.path,
         );
+        let block_style = match chain.last() {
+            Some((_, st)) => std::rc::Rc::clone(st),
+            None => std::rc::Rc::clone(&root_default),
+        };
         if block_style.display_none
             || (block_style.visibility_hidden && block_style.visibility_collapse)
         {
@@ -3681,17 +4050,13 @@ fn chapter_segments(
         }
         // Counter reset/set/increment on ancestors and the block
         // itself, once per element instance.
-        for depth in 1..=block.path.len() {
-            let path = &block.path[..depth];
-            if !counter_applied.contains(path) {
-                counter_applied.insert(path.to_vec());
-                let st = resolve_cached(&mut style_cache, css, resolve_ctx, &root_default, path);
-                if !st.counter_reset.is_empty()
+        for (id, st) in &chain {
+            if counter_applied.insert(*id)
+                && (!st.counter_reset.is_empty()
                     || !st.counter_set.is_empty()
-                    || !st.counter_increment.is_empty()
-                {
-                    apply_counters(&st, &mut counters);
-                }
+                    || !st.counter_increment.is_empty())
+            {
+                apply_counters(st, &mut counters);
             }
         }
         // A deferred bottom caption flushes when the table ends.
@@ -3799,13 +4164,7 @@ fn chapter_segments(
         let mut block_radius = 0.0f32;
         let mut box_style_rc: Option<std::rc::Rc<ComputedStyle>> = None;
         for depth in 1..=block.path.len() {
-            let st = resolve_cached(
-                &mut style_cache,
-                css,
-                resolve_ctx,
-                &root_default,
-                &block.path[..depth],
-            );
+            let st = std::rc::Rc::clone(&chain[depth - 1].1);
             if st.background_color.is_some() {
                 block_background = st.background_color;
             }
@@ -3873,27 +4232,14 @@ fn chapter_segments(
         let container_tag: Option<Box<ContainerTag>> = {
             let mut found = None;
             for depth in 1..=block.path.len() {
-                let st = resolve_cached(
-                    &mut style_cache,
-                    css,
-                    resolve_ctx,
-                    &root_default,
-                    &block.path[..depth],
-                );
+                let st = std::rc::Rc::clone(&chain[depth - 1].1);
                 if matches!(
                     st.display,
                     Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
                 ) {
                     let key = container_key_for(chapter, &block.path[..depth]);
                     let item = if depth < block.path.len() {
-                        (*resolve_cached(
-                            &mut style_cache,
-                            css,
-                            resolve_ctx,
-                            &root_default,
-                            &block.path[..depth + 1],
-                        ))
-                        .clone()
+                        (*chain[depth].1).clone()
                     } else {
                         (*block_style).clone()
                     };
@@ -4060,9 +4406,12 @@ fn chapter_segments(
         }
         // 空白の処理を、同じブロックの前の本文から引き継ぐ（行の初めは空白を消す）。
         let mut ws_carry = whitespace::Carry::LINE_START;
+        // 1 つのブロックが作る項目の数にも、表示項目の上限と同じ値を置く（組版の呼び出し全体の
+        // 上限は、ブロックの間でしか調べないので、1 つの段落の中では効かない）。
+        let block_item_limit = max_display_items();
         for (inline_index, inline) in block.inlines.iter().enumerate() {
             ws_carry_update(&mut ws_carry, inline);
-            if content_replacement.is_some() {
+            if content_replacement.is_some() || items.len() >= block_item_limit {
                 break;
             }
             match inline {
@@ -4071,6 +4420,9 @@ fn chapter_segments(
                     ctx,
                     char_offset,
                 } => {
+                    // 項目は 1 文字に 1 つ以上できるので、残りの項目の数より長い本文は、
+                    // その長さ（バイト）で切る。
+                    let text = &text[..text.floor_char_boundary(block_item_limit - items.len())];
                     let style = resolve_cached(
                         &mut style_cache,
                         css,
@@ -5820,6 +6172,39 @@ fn place_cells(rows: &[TableRow]) -> (Vec<PlacedCell<'_>>, usize) {
     (placed, cols)
 }
 
+/// 行ごとの、置いたセルの番号（`placed` の並びのまま）と、前の行から続く rowspan に
+/// 覆われている行。行ごとに全部のセルを調べ直すと、行の数の 2 乗の時間になる。
+struct RowIndex {
+    cells: Vec<Vec<usize>>,
+    covered: Vec<bool>,
+}
+
+fn index_rows(placed: &[PlacedCell], rows: usize) -> RowIndex {
+    let mut cells = vec![Vec::new(); rows];
+    // `covered[r]`: 自分より前の行で始まった rowspan が、行 r にもかかっている。
+    let mut starts = vec![0i64; rows + 1];
+    for (i, pc) in placed.iter().enumerate() {
+        cells[pc.row].push(i);
+        if pc.cell.rowspan > 1 {
+            let first = pc.row + 1;
+            let last = (pc.row + pc.cell.rowspan - 1).min(rows - 1);
+            if first <= last {
+                starts[first] += 1;
+                starts[last + 1] -= 1;
+            }
+        }
+    }
+    let mut running = 0i64;
+    let covered = starts[..rows]
+        .iter()
+        .map(|d| {
+            running += d;
+            running > 0
+        })
+        .collect();
+    RowIndex { cells, covered }
+}
+
 struct TableRow {
     cells: Vec<TableCell>,
     border: Option<(f32, [u8; 4])>,
@@ -5962,6 +6347,10 @@ fn allocate_columns(specs: &[ColumnSpec], available: f32) -> Vec<f32> {
 /// widen their span when their min-content needs more than the
 /// span was allocated, taking the deficit from columns outside
 /// the span that sit above their floor.
+/// colspan のセルが自分の範囲を広げて、ほかの列を縮める調整（`table_column_sizes`）をする
+/// 列の数の上限。
+const MAX_COLUMNS_FOR_SPAN_ADJUSTMENT: usize = 256;
+
 fn table_column_sizes(
     placed: &[PlacedCell],
     cols: usize,
@@ -5998,6 +6387,12 @@ fn table_column_sizes(
     }
     let mut widths = allocate_columns(&specs, available);
     // Colspan min-content: grow the span, shrink the rest.
+    // 範囲の外の列を数え直すので、1 つのセルの手間は列の数に比例する。列が非常に多い表では、
+    // colspan を持つセルの数との積が大きくなりすぎるため、この調整はしない（ふつうの表は
+    // 数十列まで）。
+    if cols > MAX_COLUMNS_FOR_SPAN_ADJUSTMENT {
+        return widths;
+    }
     for pc in placed {
         if pc.cell.colspan <= 1 || pc.col + pc.cell.colspan > cols {
             continue;
@@ -6166,16 +6561,16 @@ fn emit_table(
             xs
         };
         *cursor += spacing.1;
+        let row_index = index_rows(&placed, rows.len());
         for r in 0..rows.len() {
             // Page break before this row unless a span started on
             // an earlier row covers it (never split a span), or a
             // span starting here needs the whole span to fit.
-            let covered = placed
+            let covered = row_index.covered[r];
+            let starting_span_h = row_index.cells[r]
                 .iter()
-                .any(|pc| pc.row < r && r < pc.row + pc.cell.rowspan);
-            let starting_span_h = placed
-                .iter()
-                .filter(|pc| pc.row == r && pc.cell.rowspan > 1)
+                .map(|&i| &placed[i])
+                .filter(|pc| pc.cell.rowspan > 1)
                 .map(|pc| {
                     let last = (pc.row + pc.cell.rowspan - 1).min(rows.len() - 1);
                     row_h[pc.row..=last].iter().sum::<f32>()
@@ -6185,10 +6580,8 @@ fn emit_table(
                 push_page(pages, page, cursor, settings);
             }
             let y0 = margin + *cursor;
-            for (pc, lines) in placed.iter().zip(&wrapped) {
-                if pc.row != r {
-                    continue;
-                }
+            for &i in &row_index.cells[r] {
+                let (pc, lines) = (&placed[i], &wrapped[i]);
                 let pad = pad_of(pc.cell);
                 let w = span_w(pc);
                 let last = (pc.row + pc.cell.rowspan - 1).min(rows.len() - 1);
@@ -6255,13 +6648,13 @@ fn emit_table(
                 row_w[pc.row] = row_w[pc.row].max(pitch * lines.len().max(1) as f32);
             }
         }
+        let row_index = index_rows(&placed, rows.len());
         for r in 0..rows.len() {
-            let covered = placed
+            let covered = row_index.covered[r];
+            let starting_span_w = row_index.cells[r]
                 .iter()
-                .any(|pc| pc.row < r && r < pc.row + pc.cell.rowspan);
-            let starting_span_w = placed
-                .iter()
-                .filter(|pc| pc.row == r && pc.cell.rowspan > 1)
+                .map(|&i| &placed[i])
+                .filter(|pc| pc.cell.rowspan > 1)
                 .map(|pc| {
                     let last = (pc.row + pc.cell.rowspan - 1).min(rows.len() - 1);
                     row_w[pc.row..=last].iter().sum::<f32>()
@@ -6271,10 +6664,8 @@ fn emit_table(
                 push_page(pages, page, cursor, settings);
             }
             let x_right = settings.page_width - margin - *cursor;
-            for (pc, lines) in placed.iter().zip(&wrapped) {
-                if pc.row != r {
-                    continue;
-                }
+            for &i in &row_index.cells[r] {
+                let (pc, lines) = (&placed[i], &wrapped[i]);
                 let pad = pad_of(pc.cell);
                 let h = span_h(pc);
                 let y = col_y[pc.col];
@@ -7289,6 +7680,9 @@ fn layout_chapters(
     font_aliases: &[FontAlias],
     range: &[usize],
 ) -> Vec<Page> {
+    let _budget = DecodeBudgetGuard::per_chapter();
+    let _match_work =
+        crate::css::MatchWorkGuard::per_chapter(crate::css::MAX_MATCH_WORK_PER_CHAPTER);
     layout_chapters_inner(fs, book, settings, font_aliases, range, true, None)
 }
 
@@ -8574,8 +8968,11 @@ fn layout_chapters_inner(
                             if let Some(mut f) = frag.take() {
                                 f.end_cursor = cursor;
                                 // The page being closed lands at the end
-                                // of `pages` after new_page pushes it.
-                                f.page_idx = Some(pages.len());
+                                // of `pages` after new_page pushes it. An
+                                // empty page is not pushed (it stays the
+                                // current page), so there is no index to
+                                // point at.
+                                f.page_idx = (!page.items.is_empty()).then_some(pages.len());
                                 frags.push(f);
                             }
                             floats.clear();
@@ -8721,8 +9118,8 @@ fn layout_chapters_inner(
                                 }
                             }
                         }
-                        let target = match f.page_idx {
-                            Some(i) => &mut pages[i],
+                        let target = match f.page_idx.and_then(|i| pages.get_mut(i)) {
+                            Some(p) => p,
                             None => &mut page,
                         };
                         let at = f.insert_at.min(target.items.len());
@@ -9258,6 +9655,18 @@ mod hyphen_tests {
         assert_eq!(points("letter"), Vec::<usize>::new()); // too short
         assert_eq!(points("abc12345"), Vec::<usize>::new()); // not letters
         assert_eq!(points("strengths"), Vec::<usize>::new()); // no safe point
+    }
+
+    #[test]
+    fn very_long_words_are_scanned_in_linear_time() {
+        // 残りを `String` に集めていた頃は、10 万字の語に 1 分近くかかった（二次時間）。
+        let word = "hyphenation".repeat(10_000);
+        let started = std::time::Instant::now();
+        let found = points(&word);
+        assert!(!found.is_empty());
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+        // 接尾辞の判定が、語の終わりの手前でも正しい。
+        assert_eq!(points("hyphenation"), vec![7]);
     }
 
     #[test]
