@@ -9,6 +9,8 @@ use hayate_kumihan::{DisplayItem, GlyphPlacement, Page};
 
 /// Largest page pixmap `render` allocates, in pixels (256 MiB RGBA).
 const MAX_PAGE_PIXELS: u64 = 64 * 1024 * 1024;
+/// 箱の上端から基線までの長さの、font_size に対する比（cosmic-text が対象のフォントで使う ascent の比）。
+const BASELINE_RATIO: f32 = 0.88;
 /// Largest temporary layer for effects, in pixels (64 MiB RGBA).
 const MAX_LAYER_PIXELS: u64 = 16 * 1024 * 1024;
 
@@ -107,13 +109,17 @@ impl Renderer {
         }
         let placement = image.placement;
         let (ox, oy) = if g.rotate_cw {
-            // Centre the rotated mask in the cell.
+            // 横に倒した字は、em の箱（一辺が font_size）を枠の幅の中央に置き、
+            // その中の基線（箱の上端から 0.88em）に字の基線をそろえる。
+            // 倒すと箱の上端が右に来るので、基線は箱の右端から 0.88em 左になる。
+            // 字の画像の大きさで中央に置くと、大文字は基線より下に、小文字は上に浮く。
+            let baseline_x = g.x + (g.cell_w + g.font_size) / 2.0 - g.font_size * BASELINE_RATIO;
             (
-                g.x + (g.cell_w - placement.height as f32) / 2.0,
+                baseline_x + placement.top as f32 - placement.height as f32,
                 g.y + (g.cell_h - placement.width as f32) / 2.0,
             )
         } else {
-            let baseline = g.y + g.font_size * 0.88;
+            let baseline = g.y + g.font_size * BASELINE_RATIO;
             (g.x + placement.left as f32, baseline - placement.top as f32)
         };
         if is_color {
@@ -1024,6 +1030,114 @@ fn apply_backdrop_filter(pixmap: &mut tiny_skia::Pixmap, r: &hayate_kumihan::Rec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 縦書きの本の 1 章を、テスト用のフォントだけで組む。
+    fn vertical_page(body: &str) -> (hayate_kumihan::Engine, Page) {
+        use hayate_kumihan::{Book, Chapter, Engine, LayoutSettings};
+        let mut engine = Engine::new();
+        let family = engine
+            .load_user_font_bytes(include_bytes!(
+                "../../kumihan/tests/fonts/HayateTestSerif.ttf"
+            ))
+            .expect("test font")
+            .remove(0);
+        let book = Book {
+            chapters: vec![Chapter {
+                href: "OEBPS/chap1.xhtml".to_string(),
+                xhtml: format!("<html><body><p>{body}</p></body></html>"),
+                linear: true,
+                ..Default::default()
+            }],
+            vertical: true,
+            ..Default::default()
+        };
+        let settings = LayoutSettings {
+            page_width: 400.0,
+            page_height: 600.0,
+            margin: 40.0,
+            font_size: 40.0,
+            font_family: family,
+            max_layout_threads: 1,
+            ..LayoutSettings::default()
+        };
+        let page = engine.layout(&book, &settings).remove(0);
+        (engine, page)
+    }
+
+    /// 1 つの字だけを描いたときの、墨のある列の範囲（x の最小と最大。墨がなければ `None`）。
+    fn ink_columns(
+        engine: &mut hayate_kumihan::Engine,
+        page: &Page,
+        item: &DisplayItem,
+    ) -> Option<(u32, u32)> {
+        let mut alone = page.clone();
+        alone.items = vec![item.clone()];
+        let pixmap = Renderer::new().render(engine.font_system_mut(), &alone);
+        let width = pixmap.width();
+        let mut range: Option<(u32, u32)> = None;
+        for (i, p) in pixmap.pixels().iter().enumerate() {
+            // 背景は白。少しでも暗ければ墨とみなす。
+            if p.red() < 128 {
+                let x = i as u32 % width;
+                range = Some(range.map_or((x, x), |(lo, hi)| (lo.min(x), hi.max(x))));
+            }
+        }
+        range
+    }
+
+    #[test]
+    fn sideways_latin_letters_share_one_baseline() {
+        let (mut engine, page) = vertical_page("Hayate Kumihan");
+        let glyphs: Vec<&GlyphPlacement> = page
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::Glyph(g) if g.rotate_cw => Some(g),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            glyphs.iter().map(|g| g.ch).collect::<String>(),
+            "HayateKumihan"
+        );
+        // 倒した字の左の端が基線の側。基線に平らに乗る字（H K i m h n u）は、
+        // 字の画像の大きさにかかわらず同じ列から墨が始まる。
+        let mut flat = Vec::new();
+        for g in &glyphs {
+            if "HKimhnu".contains(g.ch) {
+                let item = DisplayItem::Glyph((*g).clone());
+                let (left, _) = ink_columns(&mut engine, &page, &item).expect("ink");
+                flat.push((g.ch, left));
+            }
+        }
+        assert_eq!(flat.len(), 7, "H K u m i h n の 7 字: {flat:?}");
+        let base = flat[0].1 as i32;
+        for (ch, left) in &flat {
+            assert!(
+                (*left as i32 - base).abs() <= 1,
+                "{ch} の基線側の端 x={left} が H の x={base} からずれている: {flat:?}"
+            );
+        }
+        // 丸い字（a t e）は基線をわずかに越えるだけで、基線から 2px 以内に収まる。
+        for g in &glyphs {
+            if "ate".contains(g.ch) {
+                let item = DisplayItem::Glyph((*g).clone());
+                let (left, _) = ink_columns(&mut engine, &page, &item).expect("ink");
+                assert!(
+                    (left as i32 - base).abs() <= 2,
+                    "{} の基線側の端 x={left} が基線 x={base} から離れている",
+                    g.ch
+                );
+            }
+        }
+        // 基線は枠の中の 0.88em の位置（font_size 40 で枠の左端から 4.8px）にある。
+        let g = glyphs[0];
+        let expected = g.x + (g.cell_w + g.font_size) / 2.0 - g.font_size * 0.88;
+        assert!(
+            (base as f32 - expected).abs() <= 1.5,
+            "基線 x={base} が式の値 {expected} と合わない"
+        );
+    }
 
     #[test]
     fn a_panic_while_drawing_returns_a_white_pixel() {

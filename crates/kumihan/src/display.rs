@@ -265,9 +265,12 @@ pub enum DisplayItem {
 /// `x`/`y` are the cell's top-left corner; `cell_w`/`cell_h` its size.
 /// The glyph mask is drawn upright with its baseline at
 /// `y + font_size * 0.88` (matching cosmic-text's ascent ratio for the
-/// fonts we target), unless `rotate_cw` is set, in which case the mask
-/// is rotated 90 degrees clockwise and centred in the cell (sideways
-/// Latin text in vertical writing).
+/// fonts we target), unless `rotate_cw` is set (sideways Latin text in
+/// vertical writing). Then the mask is rotated 90 degrees clockwise
+/// about its baseline: the em box (`font_size` square) is centred across
+/// the cell's width, so the baseline lies `font_size * 0.88` left of the
+/// box's right edge, and every glyph of a run shares it whatever its
+/// bitmap size. Along the line the mask is centred in `cell_h`.
 ///
 /// Rare decorations (shadow/transform/clip/filter/mask) live in the
 /// shared [`DisplayEffects`] behind `effects`, so the common glyph
