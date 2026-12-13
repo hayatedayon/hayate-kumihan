@@ -40,6 +40,8 @@ pub mod reading;
 pub mod search;
 pub mod shared;
 #[cfg(test)]
+mod test_scaling;
+#[cfg(test)]
 mod test_vectors;
 mod whitespace;
 

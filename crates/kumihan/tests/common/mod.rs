@@ -6,6 +6,10 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+// 単体テストと同じファイル。大きさを 2 倍にした時間の比で、2 乗に増えていないことを確かめる。
+#[path = "../../src/test_scaling.rs"]
+pub mod scaling;
+
 const CONTAINER: &str = r#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
 
 pub struct EpubItem<'a> {
