@@ -97,7 +97,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 MIT ライセンスです。条文は [LICENSE](LICENSE) にあります。
 
-Hayate Kumihan の名称とロゴは、MIT ライセンスの対象外です。
-改変したものを配布するときは、名称とロゴを変えてください。
+Hayate Kumihan の名称・クレートの名前・ロゴは、MIT ライセンスの対象外です。
+改変したものを配布するときは、名称・クレートの名前・ロゴを変えてください。
 このライブラリを依存として使うだけなら、変える必要はありません。
 詳しい条件は [TRADEMARKS.md](TRADEMARKS.md) にあります。
