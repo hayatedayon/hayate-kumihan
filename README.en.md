@@ -1,4 +1,9 @@
-# hayate-kumihan
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
+    <img src="docs/logo.svg" height="88" alt="Hayate Kumihan">
+  </picture>
+</h1>
 
 hayate-kumihan is a Rust library that typesets Japanese books into a form that can be drawn on a screen.
 It opens many formats, including EPUB, Aozora Bunko, PDF and MOBI, and typesets them into vertical or horizontal pages.
