@@ -638,22 +638,15 @@ fn ancestor_paths_copied_for_a_deeply_nested_chapter_stay_bounded() {
     );
 }
 
-/// `:nth-child(… of S)` の規則を多く書いても、兄弟の多い章の組版が止まらない。
+/// `:nth-child(… of S)` の規則を多く書いても、兄弟の多い章は落ちずに組まれる。
+/// 照合の回数が入力に対して増える様子は、`css.rs` の単体テストが回数を数えて確かめる（時間には頼らない）。
 #[test]
-fn many_nth_child_of_rules_are_matched_in_reasonable_time() {
+fn many_nth_child_of_rules_still_lay_out() {
     let css = "p:nth-child(2n+1 of .a){color:red}".repeat(300);
     let body = "<p class=\"a\">x</p>".repeat(150);
     let epub = single_chapter_epub("t", &format!("<style>{css}</style>"), &body);
-    let (book, pages, errors, took) = open_and_layout("nth-of", "epub", &epub, &small_settings());
+    let (book, pages, errors, _) = open_and_layout("nth-of", "epub", &epub, &small_settings());
     assert!(book.is_ok());
     assert!(errors.is_empty(), "{errors:?}");
     assert!(!pages.is_empty());
-    // 兄弟の数の 2 乗は数えるものの性質で、2 倍にした時間の比では確かめられない。
-    // 止まらないことは、1 章の照合の仕事量の上限（`MAX_MATCH_WORK_PER_CHAPTER`）が受け持つ。
-    // 手元のデバッグビルドで 1.5 秒かかるので、遅い CI でも落ちない上限にする。
-    assert!(
-        took < std::time::Duration::from_secs(30),
-        "300 規則・兄弟 150 に {took:?} かかった"
-    );
-    eprintln!("nth-of: {took:?}");
 }

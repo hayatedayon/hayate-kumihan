@@ -7491,6 +7491,57 @@ mod tests {
         );
     }
 
+    /// `of S` 付きの `:nth-child` の規則を `rules` 個、兄弟が `siblings` 個の章に当てて、
+    /// 複合セレクタを試した回数を返す。`last_only` なら最後の段落だけ、でなければ全部の段落を調べる。
+    /// 回数は 1 章の照合の上限の残りから数えるので、時間には頼らない。
+    fn nth_of_match_work(rules: usize, siblings: usize, last_only: bool) -> u64 {
+        let css = StyleSheet::parse(&"p:nth-child(2n+1 of .a){color:red}".repeat(rules));
+        let body = "<p class=\"a\">x</p>".repeat(siblings);
+        let parsed =
+            crate::epub::parse_chapter(&format!("<html><body>{body}</body></html>"), "c.xhtml");
+        assert_eq!(parsed.blocks.len(), siblings);
+        const LIMIT: u64 = u64::MAX / 2;
+        let _guard = MatchWorkGuard::per_chapter(LIMIT);
+        let blocks = if last_only {
+            &parsed.blocks[siblings - 1..]
+        } else {
+            &parsed.blocks[..]
+        };
+        for block in blocks {
+            css.resolve_path(&block.path, &ctx());
+        }
+        LIMIT - MATCH_WORK_LEFT.with(|w| w.get()).expect("上限を入れてある")
+    }
+
+    #[test]
+    fn nth_child_of_work_grows_linearly_with_the_siblings() {
+        // 1 つの段落の照合は、自分と前の兄弟を 1 回ずつ S に当てはめるだけで済む。
+        // 兄弟ごとに前の兄弟の一覧を作り直すと、1 回の照合が兄弟の数の 2 乗になる。
+        // 最後の段落の 1 規則ぶんは、兄弟が 1 つ増えるごとにちょうど 1 回増える。
+        // （前の兄弟の一覧は 64 個までなので、それより少ない数で数える。）
+        let work = |siblings| nth_of_match_work(1, siblings, true);
+        let (w10, w20, w40) = (work(10), work(20), work(40));
+        assert_eq!(w20 - w10, 10, "兄弟 10→20 で {w10}→{w20} 回");
+        assert_eq!(w40 - w20, 20, "兄弟 20→40 で {w20}→{w40} 回");
+        assert!(w10 < 10 + 20, "兄弟 10 で {w10} 回");
+    }
+
+    #[test]
+    fn nth_child_of_work_grows_linearly_with_the_rules_and_stays_under_the_cap() {
+        let work = |rules| nth_of_match_work(rules, 40, false);
+        let (r100, r200, r300) = (work(100), work(200), work(300));
+        assert_eq!(
+            r200 - r100,
+            r300 - r200,
+            "規則が 100 増えるごとに同じだけ増える（{r100} {r200} {r300}）"
+        );
+        // 規則 300・兄弟 150 の章（時間で見ていたテストと同じ入力）は、
+        // 規則・段落・前の兄弟（64 個まで）の積を超えず、上限の 5,000 万回に届かない。
+        let all = nth_of_match_work(300, 150, false);
+        assert!(all <= 300 * 150 * (64 + 10), "{all} 回");
+        assert!(all < MAX_MATCH_WORK_PER_CHAPTER / 4, "{all} 回");
+    }
+
     #[test]
     fn inheritance_and_relative_units() {
         let css = StyleSheet::parse(
