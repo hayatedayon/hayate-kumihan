@@ -18,6 +18,8 @@ EPUB・青空文庫・PDF・MOBI・KFX・DOCX・DjVu・CBZ などを開き、縦
 | `crates/render-tiny-skia`（`hayate-kumihan-render-tiny-skia`） | 表示リストを tiny-skia で描く参照の描画器 |
 | `crates/cli`（`hayate-kumihan-cli`） | 組版の結果を PNG にする確認用の CLI。ライブラリには含まれない |
 | `tools/` | テストと確認に使う見本をつくるツールと、CI の検査のツールを入れるスクリプト |
+| `scripts/landing/` | 紹介のページ（`site/`）を作る `build.py` と `content.py`、見本の画像を描く `samples.py` |
+| `site/` | `scripts/landing/` が作った紹介のページで、直すときは作り直す |
 
 ## コマンド
 

@@ -83,7 +83,7 @@ The list of threats and measures is in [crates/kumihan/docs/security.md](crates/
 
 ## Development
 
-[CONTRIBUTING.md](CONTRIBUTING.md) covers building from source, the check commands, the layout of the crates, and the CI jobs.
+[CONTRIBUTING.md](CONTRIBUTING.md) covers building from source, the check commands, the layout of the crates, the CI jobs, and how to build the project page (`site/`).
 The rules for agents are in [AGENTS.md](AGENTS.md), and the steps for releases and commits are in the [release guide](docs/en/RELEASING.md).
 
 ## Contributing

@@ -83,7 +83,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## 開発
 
-ソースからのビルド、チェックのコマンド、クレートの構成、CI のジョブは [CONTRIBUTING.md](CONTRIBUTING.md) にまとめています。
+ソースからのビルド、チェックのコマンド、クレートの構成、CI のジョブ、紹介ページ（`site/`）の作り方は [CONTRIBUTING.md](CONTRIBUTING.md) にまとめています。
 エージェント向けの規則は [AGENTS.md](AGENTS.md) に、リリースとコミットの手順は [リリースの手順](docs/RELEASING.md) にあります。
 
 ## コントリビューション

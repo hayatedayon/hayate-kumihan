@@ -113,6 +113,8 @@ This is a Cargo workspace with three crates and some tools that make samples.
 | `crates/render-tiny-skia`（`hayate-kumihan-render-tiny-skia`） / `crates/render-tiny-skia` (`hayate-kumihan-render-tiny-skia`) | 表示リストを tiny-skia で描く参照の描画器 / A reference renderer that draws display lists with tiny-skia |
 | `crates/cli`（`hayate-kumihan-cli`） / `crates/cli` (`hayate-kumihan-cli`) | 組版の結果を PNG にする確認用の CLI。ライブラリには含まれない / A checking CLI that draws the typeset result to a PNG; not part of the library |
 | `tools/` | テストと確認に使う見本をつくるツール（`make_sample_*`）、JIS X 0213 の表を作るツール（`gen_jisx0213.py`）と、CI の検査のツールを入れるスクリプト（`install-ci-tools.sh`） / Generators for the samples used in tests and checks (`make_sample_*`), the generator of the JIS X 0213 table (`gen_jisx0213.py`), and the script that installs the CI check tools (`install-ci-tools.sh`) |
+| `scripts/landing/` | 紹介のページ（`site/`）を作る `build.py` と `content.py`、見本の画像を描く `samples.py` / `build.py` and `content.py`, which generate the project page (`site/`), and `samples.py`, which draws the sample images |
+| `site/` | `scripts/landing/` が作った紹介のページで、直すときは作り直す / The project page that `scripts/landing/` generated; to change it, regenerate it |
 | `crates/kumihan/docs/` | セキュリティ対策（`security.md`）と EPUB の対応表（`epub-coverage.md`） / The security measures (`security.md`) and the EPUB coverage table (`epub-coverage.md`) |
 
 ライブラリの中は、本を開くモジュール（`epub.rs`・`aozora/`・`formats.rs`・`mobi.rs`・`kfx.rs`・`pdf.rs`・`documents.rs`・`djvu.rs`・`calibre.rs`）、CSS の解釈（`css.rs`）、組版（`layout.rs`）、表示リストの型（`display.rs`）、読書の計算（`search.rs`・`cfi.rs`・`annotations.rs`・`compat.rs`・`shared.rs`・`reading.rs`・`catalog.rs`・`notes.rs`・`assist.rs`）、書き出し（`export.rs`）に分かれます。
@@ -139,6 +141,7 @@ Every pull request, every push to `main` and a weekly scheduled run execute thes
 | **Workflow lint** | actionlint と zizmor でワークフローを検査 / actionlint and zizmor over the workflows |
 | **Dependency review** | 公開リポジトリの Pull Request で、依存の差分をレビュー / reviews the dependency changes of pull requests in a public repository |
 | **Dependabot auto-merge** | Dependabot の PR のうち minor と patch だけ（名前が `-review` で終わる確認用のグループを除く）に自動マージを有効にする。マージは `CI success` が通ってから。チェックアウトしないので、更新したパッケージのコードは動かさない / enables auto-merge only for the minor and patch updates in Dependabot's pull requests (not for the groups whose name ends with `-review`); the merge waits for `CI success`. It does not check out the code, so updated packages' code never runs there |
+| **Pages** | `main` で `site/` が変わると紹介のページを GitHub Pages に出し、リポジトリが非公開の間はジョブを飛ばす / Publishes the project page to GitHub Pages when `site/` changes on `main`, and skips the jobs while the repository is private |
 | **CI success** | 上のジョブをまとめる必須の検査。同じ実行のジョブを 1 つずつ見て、失敗か取り消しがあれば失敗する / the single required check that aggregates the jobs above; it looks at each job of the same run and fails on a failure or a cancellation |
 
 GitHub Actions は commit SHA で固定し、Dependabot が毎週更新を提案します。
@@ -212,6 +215,34 @@ Pull requests are accepted from collaborators only; others are closed regardless
 `CI success` がすべてのチェックをまとめています。ブランチの保護では、このチェックだけを必須にします。
 
 The `CI success` check aggregates every job. Branch protection requires only this check.
+
+## 紹介のページ / Project page
+
+`site/` は Hayate Kumihan の紹介のページで、日本語は `site/index.html`、英語は `site/en/index.html` にあり、中身は静的な HTML・CSS・画像・フォントだけです。
+ページは `scripts/landing/build.py` が作り（文言は `content.py` に置きます）、作った `site/` をそのままコミットします。
+`site/` の中身は、手で直さずに `build.py` で作り直します。
+
+`site/` is the project page for Hayate Kumihan: the Japanese page is `site/index.html`, the English page is `site/en/index.html`, and it is made only of static HTML, CSS, images and fonts.
+`scripts/landing/build.py` generates the page (the wording is kept in `content.py`), and the generated `site/` is committed as is.
+Do not fix the contents of `site/` by hand; regenerate it with `build.py`.
+
+```sh
+# 見本の画像には、ビルドした CLI が要る。fontTools と brotli のある Python と、ImageMagick の magick も要る (リポジトリの依存ではない)
+# The sample images need the built CLI, and Python with fontTools and brotli plus ImageMagick's magick (none are dependencies of the repository)
+cargo build --release -p hayate-kumihan-cli
+python3 scripts/landing/samples.py        # 見本の画像を docs/landing/ に描く / draws the sample images into docs/landing/
+python3 scripts/landing/build.py [--fonts DokushoUD の woff2 のあるフォルダ / the folder with the DokushoUD woff2 files]
+```
+
+- 見本の画像は、確認用の CLI が描いた PNG（`docs/landing/`）を、`build.py` が WebP に変えて `site/` に置きます。 / The sample images are the PNGs that the CLI for checking draws (`docs/landing/`), and `build.py` converts them to WebP and places them in `site/`.
+- 見本に使う本は、パブリックドメインのものに限ります。 / Use only books in the public domain as samples.
+- 組版を変えたら、`samples.py` で見本を描き直してから `build.py` を動かします。 / After changing the typesetting, redraw the samples with `samples.py` and then run `build.py`.
+- 文字は読書 UD（`DokushoUD*.woff2`）をページに出る字だけのサブセットにして、`site/assets/fonts/` に置きます。 / The page text is Dokusho UD (`DokushoUD*.woff2`), subset to the characters the page uses and placed in `site/assets/fonts/`.
+- リンクはすべて相対で、CDN・Web フォント・解析のような外部の読み込みも無いので、`/hayate-kumihan/` のサブパスの下でも動きます。 / Every link is relative and there are no external loads such as a CDN, web fonts or analytics, so the page works under the `/hayate-kumihan/` subpath.
+- 出す前に、`python3 -m http.server --bind 127.0.0.1` で `site/` を `/hayate-kumihan/` のサブパスに見立てて配り、375px・900px・1440px の幅で明・暗を見ます。 / Before publishing, serve `site/` under a `/hayate-kumihan/` subpath with `python3 -m http.server --bind 127.0.0.1` and look at it in light and dark at 375px, 900px and 1440px.
+- [Pages ワークフロー](.github/workflows/pages.yml) は、ページを作り直さずに、`site/` を包んで GitHub Pages に出すだけです。 / The [Pages workflow](.github/workflows/pages.yml) does not rebuild the page; it only packages `site/` and deploys it to GitHub Pages.
+- リポジトリが非公開のあいだは、ジョブがすべて飛ばされ、何も起きません。 / While the repository is private, every job is skipped and nothing happens.
+- `site/` を `main` に入れる前に、Settings → Pages の Source を「GitHub Actions」にします（入れた後は、`site/` が `main` で変わるたびに動きます）。 / Before `site/` goes into `main`, set Settings → Pages → Source to "GitHub Actions" (after that it runs whenever `site/` changes on `main`).
 
 ## リリース / Releases
 
