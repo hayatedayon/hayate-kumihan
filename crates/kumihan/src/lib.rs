@@ -275,6 +275,10 @@ pub struct LayoutSettings {
     /// the cache key, so changing it never reuses pages laid out
     /// under the other value.
     pub non_linear: NonLinear,
+    /// The page size a font size is capped by, when it is not the page itself.
+    /// A scroll lays out on a strip 2M px long on one axis; without this, the
+    /// cap would be 2M px and a single glyph could ask for gigabytes.
+    font_size_cap: Option<f32>,
 }
 
 /// What a [`LayoutWarning`] is about.
@@ -392,7 +396,18 @@ impl Default for LayoutSettings {
             background_color: None,
             override_css_color: false,
             non_linear: NonLinear::OutOfFlow,
+            font_size_cap: None,
         }
+    }
+}
+
+impl LayoutSettings {
+    /// The largest font size and line pitch a style may ask for: the larger
+    /// side of the page, or of the page a scroll's strip stands for.
+    pub(crate) fn font_size_cap(&self) -> f32 {
+        self.font_size_cap
+            .unwrap_or_else(|| self.page_width.max(self.page_height))
+            .max(1.0)
     }
 }
 
@@ -1523,6 +1538,7 @@ impl Engine {
             ));
         }
         let mut strip = settings.clone();
+        strip.font_size_cap = Some(settings.font_size_cap());
         // One very long strip along the flow axis. 2M px keeps
         // f32 coordinate precision sub-pixel while covering
         // chapters far beyond typical size.
@@ -3903,6 +3919,51 @@ mod layout_tests {
         assert!(gs.iter().any(|g| g.ch == '★' && g.glyph_id != 0));
     }
 
+    /// 巻物の帯は長い軸が 200 万 px だが、字の大きさの上限は、頼まれた設定のページの大きさで決まる。
+    #[test]
+    fn a_scroll_caps_the_font_size_by_the_page_not_the_strip() {
+        let mut book = book(
+            vec!["<html><body><p>あいうえお</p><h1>かきくけこ</h1></body></html>"],
+            false,
+        );
+        book.css = "p { font-size: 30000px } h1 { font: 90000px/2 serif }".to_string();
+        let settings = LayoutSettings {
+            page_width: 600.0,
+            page_height: 800.0,
+            ..LayoutSettings::default()
+        };
+        let mut engine = Engine::new();
+        for (mode, writing_mode) in [
+            (ScrollMode::Flow, WritingMode::Horizontal),
+            (ScrollMode::Flow, WritingMode::Vertical),
+            (ScrollMode::Stacked, WritingMode::Horizontal),
+        ] {
+            let settings = LayoutSettings {
+                writing_mode: Some(writing_mode),
+                ..settings.clone()
+            };
+            let page = engine
+                .layout_chapter_scroll(&book, 0, &settings, mode)
+                .unwrap();
+            let largest = glyphs(&page)
+                .iter()
+                .map(|g| g.font_size)
+                .fold(0.0, f32::max);
+            assert!(
+                largest > 0.0 && largest <= 800.0,
+                "{mode:?} {writing_mode:?}: {largest}"
+            );
+        }
+        // The pages of the same book come out at the same cap.
+        let pages = engine.layout_chapter(&book, 0, &settings).unwrap();
+        let paged_largest = pages
+            .iter()
+            .flat_map(glyphs)
+            .map(|g| g.font_size)
+            .fold(0.0, f32::max);
+        assert_eq!(paged_largest, 800.0);
+    }
+
     #[test]
     fn scroll_layout_is_one_continuous_page() {
         let text = "海が見えた。船はゆっくりと岸を離れ、波の音が近づいてくる。".repeat(30);
@@ -4292,6 +4353,7 @@ mod fuzz_tests {
                 root_font_size: 42.0,
                 page_width: 1200.0,
                 page_height: 1600.0,
+                font_size_cap: 1600.0,
                 line_height: 1.8,
                 root_line_height: 1.8,
             };

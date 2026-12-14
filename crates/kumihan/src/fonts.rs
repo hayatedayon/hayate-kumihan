@@ -9,7 +9,7 @@
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use cosmic_text::{CacheKey, CacheKeyFlags, FontSystem, SwashCache, SwashContent};
+use cosmic_text::{CacheKey, CacheKeyFlags, Command, FontSystem, SwashCache, SwashContent};
 
 use crate::display::GlyphPlacement;
 
@@ -198,6 +198,51 @@ pub(crate) struct FontState {
     glyph_cache: SwashCache,
 }
 
+/// The most pixels the image of one glyph may have. A glyph can only get this
+/// large from a font size close to the largest page, so it never shows up in
+/// a book that is laid out for a screen.
+const MAX_GLYPH_PIXELS: u64 = 16 * 1024 * 1024;
+
+/// The pixels the outline of a glyph covers, bounded from its control points
+/// (a curve stays inside the box of its points). `Some(u64::MAX)` for
+/// coordinates that are not finite.
+fn outline_pixels(commands: &[Command]) -> Option<u64> {
+    let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+    let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let mut any = false;
+    let mut add = |x: f32, y: f32| {
+        any = true;
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    };
+    for command in commands {
+        match command {
+            Command::MoveTo(a) | Command::LineTo(a) => add(a.x, a.y),
+            Command::QuadTo(a, b) => {
+                add(a.x, a.y);
+                add(b.x, b.y);
+            }
+            Command::CurveTo(a, b, c) => {
+                add(a.x, a.y);
+                add(b.x, b.y);
+                add(c.x, c.y);
+            }
+            Command::Close => {}
+        }
+    }
+    if !any {
+        return None;
+    }
+    let (width, height) = (max_x - min_x, max_y - min_y);
+    if !width.is_finite() || !height.is_finite() {
+        return Some(u64::MAX);
+    }
+    // `f32 as u64` saturates, and the two edge pixels the rasteriser adds are counted.
+    Some((width.ceil() as u64 + 2).saturating_mul(height.ceil() as u64 + 2))
+}
+
 impl Fonts {
     pub(crate) fn new(system: FontSystem) -> Self {
         Self {
@@ -220,8 +265,10 @@ impl Fonts {
     /// The image of one glyph (remembered inside for the next call).
     ///
     /// Returns `None` when the font is not in these `Fonts`, when the glyph
-    /// is empty (a space), and for sub-pixel images, which Hayate Kumihan
-    /// does not use.
+    /// is empty (a space), for sub-pixel images, which Hayate Kumihan does
+    /// not use, and when the image would have more than 16 Mpx (a glyph as
+    /// large as that is not worth drawing, and its bitmap alone would take
+    /// 16 MB to 64 MB). A renderer skips a glyph that has no image.
     pub fn glyph_image(&self, glyph: &GlyphPlacement) -> Option<GlyphImage> {
         let (key, _, _) = CacheKey::new(
             glyph.font_id.0,
@@ -236,7 +283,22 @@ impl Fonts {
             system,
             glyph_cache,
         } = &mut *state;
+        // Size the outline before drawing it: the bitmap is allocated whole,
+        // and an allocation that fails ends the process, which no guard can stop.
+        if !glyph_cache.image_cache.contains_key(&key) {
+            let commands = glyph_cache.get_outline_commands_uncached(system, key);
+            if commands
+                .as_deref()
+                .and_then(outline_pixels)
+                .is_some_and(|pixels| pixels > MAX_GLYPH_PIXELS)
+            {
+                return None;
+            }
+        }
         let image = glyph_cache.get_image(system, key).as_ref()?;
+        if u64::from(image.placement.width) * u64::from(image.placement.height) > MAX_GLYPH_PIXELS {
+            return None;
+        }
         let kind = match image.content {
             SwashContent::Mask => GlyphImageKind::Mask,
             SwashContent::Color => GlyphImageKind::Color,
@@ -378,6 +440,47 @@ mod tests {
             }
         }
         assert!(masks > 0, "テスト用の字体で字形の画像が 1 つも作れなかった");
+    }
+
+    #[test]
+    fn a_glyph_that_would_be_too_large_has_no_image() {
+        use crate::display::DisplayItem;
+        use crate::{formats::parse_markdown_book, Engine, LayoutSettings};
+        let mut engine = Engine::new();
+        let book = parse_markdown_book("Hello", "t");
+        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+        let fonts = engine.fonts();
+        let glyph = pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .find_map(|item| match item {
+                DisplayItem::Glyph(g) if g.ch == 'H' => Some(g.clone()),
+                _ => None,
+            })
+            .expect("a glyph");
+        let sized = |size: f32| {
+            let mut g = glyph.clone();
+            g.font_size = size;
+            fonts.glyph_image(&g)
+        };
+        let image = sized(200.0).expect("a glyph of 200 px is drawn");
+        assert!(u64::from(image.width) * u64::from(image.height) < MAX_GLYPH_PIXELS);
+        // 30,000 px would be hundreds of MB; it is refused before it is drawn.
+        assert!(sized(30_000.0).is_none());
+        assert!(sized(f32::MAX).is_none());
+        // not a number is not a size either; whatever comes of it stays within the cap
+        if let Some(image) = sized(f32::NAN) {
+            assert!(u64::from(image.width) * u64::from(image.height) <= MAX_GLYPH_PIXELS);
+        }
+        // refusing one size does not stop the others
+        assert!(sized(200.0).is_some());
+    }
+
+    #[test]
+    fn outline_pixels_counts_the_box_of_the_points() {
+        use cosmic_text::Command;
+        assert_eq!(outline_pixels(&[]), None);
+        assert_eq!(outline_pixels(&[Command::Close]), None);
     }
 
     #[test]
