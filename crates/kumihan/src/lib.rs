@@ -2445,6 +2445,90 @@ mod layout_tests {
         assert!(long.rotate_cw);
     }
 
+    /// 縦書きの章で、CSS `css` を当てた `body` の中の 1 つの `<span class="t">` の数字が
+    /// 1 マスに組まれる（縦中横）なら true、横に倒される（回転）なら false を返す。
+    fn digits_are_upright_combined(css: &str, digits: &str) -> bool {
+        let mut engine = Engine::new();
+        let mut book = book(
+            vec![&format!(
+                "<html><body><p>本文<span class=\"t\">{digits}</span>終わり</p></body></html>"
+            )],
+            true,
+        );
+        book.css = css.to_string();
+        let pages = engine.layout(&book, &small_settings());
+        let gs = glyphs(&pages[0]);
+        let first = gs
+            .iter()
+            .find(|g| g.ch == digits.chars().next().unwrap())
+            .unwrap();
+        let tcy = digits.chars().all(|c| {
+            gs.iter()
+                .any(|g| g.ch == c && !g.rotate_cw && (g.y - first.y).abs() < 1.0)
+        });
+        let sideways = gs
+            .iter()
+            .filter(|g| digits.contains(g.ch) && g.rotate_cw)
+            .count();
+        // どちらでもない（桁がばらばらに立つなど）組み方は、テストの前提が崩れている。
+        assert!(
+            tcy != (sideways > 0),
+            "縦中横でも横倒しでもない: tcy={tcy} sideways={sideways}"
+        );
+        tcy
+    }
+
+    #[test]
+    fn tcy_epub_text_combine_horizontal_combines_and_none_does_not() {
+        // 4 桁は、CSS がなければ横に倒れる（自動で組まれるのは 2 桁まで）。
+        assert!(!digits_are_upright_combined("", "2026"));
+        for css in [
+            ".t { text-combine-upright: all; }",
+            ".t { -epub-text-combine: horizontal; }",
+            ".t { -webkit-text-combine: horizontal; }",
+            // 電書協の CSS の形：標準と EPUB 3.0 の書き方を同じ規則に並べる。
+            ".t { text-combine-upright: all; -epub-text-combine: horizontal; }",
+            ".t { -epub-text-combine: horizontal; text-combine-upright: all; }",
+            ".t { -webkit-text-combine: horizontal; -epub-text-combine: horizontal; }",
+            // EPUB 3.0 の `horizontal 整数` も組む。整数は今は `all` と同じに扱う（桁数を絞らない）。
+            ".t { -epub-text-combine: horizontal 2; }",
+            ".t { -webkit-text-combine: horizontal 4; }",
+        ] {
+            assert!(digits_are_upright_combined(css, "2026"), "{css}");
+            assert!(digits_are_upright_combined(css, "123"), "{css}");
+        }
+        for css in [
+            ".t { -epub-text-combine: none; }",
+            ".t { text-combine-upright: all; -epub-text-combine: none; }",
+            ".t { -webkit-text-combine: none; }",
+            // `horizontal` は、接頭辞のない `text-combine-upright` では読まない。
+            ".t { text-combine-upright: horizontal; }",
+            ".t { text-combine-upright: horizontal 2; }",
+            // 整数でない値は読めない。
+            ".t { -epub-text-combine: horizontal x; }",
+        ] {
+            assert!(!digits_are_upright_combined(css, "2026"), "{css}");
+        }
+    }
+
+    #[test]
+    fn tcy_digits_n_combines_only_up_to_n_digits() {
+        let digits_2 = ".t { text-combine-upright: digits 2; }";
+        assert!(digits_are_upright_combined(digits_2, "12"));
+        assert!(!digits_are_upright_combined(digits_2, "123"));
+        assert!(!digits_are_upright_combined(digits_2, "2026"));
+        let digits_3 = ".t { -epub-text-combine: horizontal; text-combine-upright: digits 3; }";
+        assert!(digits_are_upright_combined(digits_3, "123"));
+        assert!(!digits_are_upright_combined(digits_3, "2026"));
+        let digits_4 = ".t { text-combine-upright: digits 4; }";
+        assert!(digits_are_upright_combined(digits_4, "2026"));
+        // N を省くと 2。
+        assert!(!digits_are_upright_combined(
+            ".t { text-combine-upright: digits; }",
+            "123"
+        ));
+    }
+
     #[test]
     fn horizontal_layout_rows_top_to_bottom() {
         let mut engine = Engine::new();

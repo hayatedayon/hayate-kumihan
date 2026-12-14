@@ -471,6 +471,19 @@ fn end_prohibited(c: char) -> bool {
     )
 }
 
+/// `text-combine-upright` を、この文字列に適用するか。`digits N` のときは、半角の数字だけで
+/// N 桁以下のものだけを 1 マスに組む（`all`・`horizontal` は `None` で、全部を組む）。
+fn tcy_applies(text: &str, max_digits: Option<u8>) -> bool {
+    match max_digits {
+        None => true,
+        Some(n) => {
+            !text.is_empty()
+                && text.chars().count() <= usize::from(n)
+                && text.chars().all(|c| c.is_ascii_digit())
+        }
+    }
+}
+
 /// Glyphs drawn rotated 90 degrees clockwise in vertical text.
 /// CJK brackets/punctuation get vertical forms from the font's `vert`
 /// feature, so only sideways Latin/ASCII remains here.
@@ -4708,7 +4721,10 @@ fn chapter_segments(
                                 rows: [first.to_vec(), second.to_vec()],
                                 size: style.font_size,
                             });
-                        } else if vertical && style.text_combine_upright {
+                        } else if vertical
+                            && style.text_combine_upright
+                            && tcy_applies(&t, style.text_combine_max_digits)
+                        {
                             items.push(shaper.shape_tcy(&t, style.font_size, &run, *char_offset));
                         } else if style.writing_mode.as_deref().is_some_and(|wm| {
                             matches!(

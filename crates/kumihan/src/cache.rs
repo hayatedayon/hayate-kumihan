@@ -19,7 +19,7 @@ use crate::epub::Book;
 use crate::LayoutSettings;
 use std::hash::{Hash, Hasher};
 
-pub const PAGINATION_CACHE_VERSION: u32 = 1;
+pub const PAGINATION_CACHE_VERSION: u32 = 2;
 const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CACHED_PAGES: usize = 200_000;
 
@@ -324,5 +324,16 @@ mod tests {
         };
         assert_eq!(restored.check(&book, &other), Err(CacheError::Mismatch));
         assert!(PaginationCache::from_text("garbage").is_err());
+    }
+
+    /// 縦中横と横に倒した字の直しでページの区切りが変わりうるので、版 1 の記録は読まない。
+    #[test]
+    fn a_cache_from_the_previous_version_is_not_reused() {
+        let text = "hayate-pagination-cache 1\nbook 0000000000000000\nsettings 0000000000000000\npages 0\n";
+        assert_eq!(
+            PaginationCache::from_text(text),
+            Err(CacheError::UnsupportedVersion(1))
+        );
+        assert_eq!(PAGINATION_CACHE_VERSION, 2);
     }
 }
