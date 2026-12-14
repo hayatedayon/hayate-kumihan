@@ -52,6 +52,10 @@ const MAX_ION_NODES: usize = 2_000_000;
 const MAX_ION_DEPTH: usize = 64;
 const MAX_TEXT_BYTES: usize = 256 * 1024 * 1024;
 const MAX_CHAPTERS: usize = 5_000;
+/// The archive directory the converted chapters and images
+/// live in. Chapters link to images and to each other with
+/// paths relative to it.
+const KFX_DIR: &str = "kfx";
 const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES: usize = 768 * 1024 * 1024;
 /// Cap on the shared (YJ) symbol table size a container may
@@ -414,7 +418,6 @@ fn parse_ion(bytes: &[u8]) -> Result<Ion> {
 }
 
 struct Entity {
-    #[allow(dead_code)]
     id: u64,
     typ: u64,
     /// Ion payload after the ENTY envelope (raw bytes for
@@ -1091,6 +1094,47 @@ fn ion_contains_string(value: &Ion, needle: &str, depth: usize) -> bool {
     }
 }
 
+/// The file extension for an image whose MIME type is
+/// missing or unknown, from its first bytes (`bin` when it is
+/// none of the formats the viewer decodes).
+fn sniffed_image_extension(payload: &[u8]) -> &'static str {
+    if payload.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "png"
+    } else if payload.starts_with(&[0xff, 0xd8, 0xff]) {
+        "jpg"
+    } else if payload.starts_with(b"GIF8") {
+        "gif"
+    } else if payload.len() >= 12 && payload.starts_with(b"RIFF") && &payload[8..12] == b"WEBP" {
+        "webp"
+    } else {
+        "bin"
+    }
+}
+
+/// The key a resource's bytes are stored under in
+/// [`Book::images`]. It follows the resource's `location`
+/// when that is a plain relative path (letters, digits,
+/// `_`, `-`, `.` and `/`, no empty or dot segments), so the
+/// key survives the layout's percent-decoding and `..`
+/// handling unchanged; any other name gets a key made from
+/// the resource's symbol ID instead.
+fn image_path(location: &str, name: u64, ext: &str) -> String {
+    let plain = !location.is_empty()
+        && location.split('/').all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        });
+    if plain {
+        format!("{KFX_DIR}/{location}.{ext}")
+    } else {
+        format!("{KFX_DIR}/resource/r{name}.{ext}")
+    }
+}
+
 fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Book> {
     let mut book = Book::default();
     let mut metadata = Metadata::default();
@@ -1105,10 +1149,10 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
     let mut sections: HashMap<u64, u64> = HashMap::new();
     // Anchors by anchor name symbol -> URI.
     let mut anchors: HashMap<u64, String> = HashMap::new();
-    // External resources by resource name symbol -> location.
-    let mut resources: HashMap<u64, (String, Option<String>)> = HashMap::new();
-    // Raw media payloads in entity order.
-    let mut raw_media: Vec<&[u8]> = Vec::new();
+    // External resources by resource name symbol -> (location, MIME type).
+    let mut resources: HashMap<u64, (Option<String>, Option<String>)> = HashMap::new();
+    // Raw media payloads by entity ID.
+    let mut raw_media: HashMap<u64, &[u8]> = HashMap::new();
     let mut reading_order: Vec<u64> = Vec::new();
     let mut navigation: Option<Ion> = None;
     let mut total_text = 0usize;
@@ -1116,7 +1160,7 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
 
     for entity in entities {
         if entity.typ == T_BC_RAW_MEDIA {
-            raw_media.push(&entity.data);
+            raw_media.insert(entity.id, &entity.data);
             continue;
         }
         let Ok(value) = parse_ion(&entity.data) else {
@@ -1265,8 +1309,7 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
                     let location = value
                         .field(F_LOCATION)
                         .and_then(Ion::as_str)
-                        .unwrap_or("resource")
-                        .to_string();
+                        .map(str::to_string);
                     let mime = value
                         .field(F_MIME)
                         .and_then(Ion::as_str)
@@ -1284,18 +1327,37 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
         }
     }
 
-    // Pair external resources with raw media payloads in
-    // entity order (the container carries no explicit link).
+    // Pair each external resource with its raw media payload.
+    // The resource's `location` is the name of a symbol, and
+    // the raw media entity carries that symbol's ID as its
+    // entity ID. A resource with no such entity is not used:
+    // the two lists are never paired by position, because
+    // nothing makes their orders agree. `symbols` is already
+    // the unified table when fragments were merged, and the
+    // entity IDs were remapped with it.
+    let mut symbol_ids: HashMap<&str, u64> = HashMap::new();
+    for (id, name) in symbols {
+        symbol_ids
+            .entry(name.as_str())
+            .and_modify(|current| *current = (*current).min(*id))
+            .or_insert(*id);
+    }
     let mut resource_paths: HashMap<u64, String> = HashMap::new();
     let mut pdf_payload: Option<&[u8]> = None;
     let mut total_image = 0usize;
     let mut resource_names: Vec<u64> = resources.keys().copied().collect();
     resource_names.sort_unstable();
-    for (i, name) in resource_names.iter().enumerate() {
-        let Some(payload) = raw_media.get(i) else {
-            break;
-        };
+    for name in &resource_names {
         let (location, mime) = &resources[name];
+        let Some(location) = location else {
+            continue;
+        };
+        let Some(payload) = symbol_ids
+            .get(location.as_str())
+            .and_then(|id| raw_media.get(id))
+        else {
+            continue;
+        };
         if payload.starts_with(b"%PDF-") || mime.as_deref() == Some("application/pdf") {
             // Print Replica: the embedded PDF is the book.
             if pdf_payload.is_none_or(|current| payload.len() > current.len()) {
@@ -1313,12 +1375,12 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
         }
         let ext = match mime.as_deref() {
             Some("image/png") => "png",
-            Some("image/jpeg") => "jpg",
+            Some("image/jpeg" | "image/jpg") => "jpg",
             Some("image/gif") => "gif",
             Some("image/webp") => "webp",
-            _ => "bin",
+            _ => sniffed_image_extension(payload),
         };
-        let path = format!("kfx/{location}.{ext}");
+        let path = image_path(location, *name, ext);
         book.insert_image(path.clone(), *payload);
         resource_paths.insert(*name, path);
     }
@@ -1407,7 +1469,7 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
             .cloned()
             .unwrap_or_else(|| format!("section{chapter_index}"));
         book.chapters.push(Chapter {
-            href: format!("kfx/{name}.xhtml"),
+            href: format!("{KFX_DIR}/{name}.xhtml"),
             xhtml: format!(
                 "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>{}</title></head><body>{body}</body></html>",
                 escape_html(&book.title)
@@ -2686,6 +2748,242 @@ mod tests {
         assert_eq!(parse_ion(&bytes).unwrap(), value);
     }
 
+    /// A raw media entity (`bcRawMedia`): the ENTY envelope
+    /// followed by the payload bytes, with no Ion in it.
+    fn raw_entity(id: u64, payload: &[u8]) -> (u64, u64, Vec<u8>) {
+        let (id, typ, mut data) = entity(id, T_BC_RAW_MEDIA, Vec::new());
+        data.truncate(21);
+        data.extend(payload);
+        (id, typ, data)
+    }
+
+    /// A PNG signature and IHDR that only carry a size: enough
+    /// for the size reader, and distinct per size.
+    fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend(13u32.to_be_bytes());
+        bytes.extend(b"IHDR");
+        bytes.extend(width.to_be_bytes());
+        bytes.extend(height.to_be_bytes());
+        bytes.extend([8, 2, 0, 0, 0]);
+        bytes
+    }
+
+    /// An external-resource entity: the name symbol the
+    /// storyline refers to, the `location` string that names
+    /// the raw media's symbol, and a MIME type.
+    fn resource_entity(name: u64, location: &str, mime: &str) -> (u64, u64, Vec<u8>) {
+        entity(
+            name,
+            T_EXTERNAL_RESOURCE,
+            ion_struct(&[
+                (F_RESOURCE_NAME, ion_sym(name)),
+                (F_LOCATION, ion_str(location)),
+                (F_MIME, ion_str(mime)),
+            ]),
+        )
+    }
+
+    fn image_item(id: i64, resource: u64) -> Vec<u8> {
+        ion_struct(&[
+            (F_ID, ion_int(id)),
+            (F_TYPE, ion_sym(SYM_IMAGE)),
+            (F_RESOURCE_NAME, ion_sym(resource)),
+        ])
+    }
+
+    /// Entities of a one-section book whose storyline shows
+    /// the resources `img_a` (852+3) and `img_b` (852+4).
+    fn image_book_entities() -> Vec<(u64, u64, Vec<u8>)> {
+        vec![
+            entity(
+                348,
+                T_METADATA,
+                ion_struct(&[(
+                    F_READING_ORDERS,
+                    ion_list(&[ion_struct(&[(F_SECTIONS, ion_list(&[ion_sym(852)]))])]),
+                )]),
+            ),
+            entity(
+                852,
+                T_SECTION,
+                ion_struct(&[
+                    (F_SECTION_NAME, ion_sym(852)),
+                    (
+                        F_PAGE_TEMPLATES,
+                        ion_list(&[ion_struct(&[
+                            (F_ID, ion_int(900)),
+                            (F_STORY_NAME, ion_sym(853)),
+                            (F_TYPE, ion_sym(SYM_TEXT)),
+                        ])]),
+                    ),
+                ]),
+            ),
+            entity(
+                853,
+                T_STORYLINE,
+                ion_struct(&[
+                    (F_STORY_NAME, ion_sym(853)),
+                    (
+                        F_CONTENT_LIST,
+                        ion_list(&[image_item(901, 855), image_item(902, 856)]),
+                    ),
+                ]),
+            ),
+        ]
+    }
+
+    /// Resources whose names sort in the opposite order to
+    /// their raw media in the file: pairing by position would
+    /// swap the two images.
+    fn image_fixture() -> Vec<u8> {
+        let mut entities = image_book_entities();
+        entities.extend([
+            resource_entity(855, "resource/rsrc1", "image/jpg"),
+            resource_entity(856, "resource/rsrc2", "image/png"),
+            // A resource with no raw media entity is not used.
+            resource_entity(857, "resource/rsrc9", "image/png"),
+            // Raw media listed in the opposite order.
+            raw_entity(859, &png_bytes(3, 4)),
+            raw_entity(858, &png_bytes(1, 2)),
+            // Raw media with no resource name is not used.
+            raw_entity(860, &png_bytes(5, 6)),
+        ]);
+        container(
+            &[
+                "c0",
+                "story_c0",
+                "content_1",
+                "img_a",
+                "img_b",
+                "img_c",
+                "resource/rsrc1",
+                "resource/rsrc2",
+                "resource/rsrc8",
+            ],
+            entities,
+            false,
+        )
+    }
+
+    fn image_size(book: &Book, href: &str) -> Option<(u32, u32)> {
+        book.image(href).and_then(|bytes| image_dimensions(&bytes))
+    }
+
+    #[test]
+    fn images_pair_by_location_symbol_not_by_position() {
+        let book = parse_kfx_book(&image_fixture()).unwrap();
+        // `resource/rsrc1` is the symbol 852+6 and `rsrc2` is
+        // 852+7; the raw media entities carry those IDs even
+        // though rsrc2's comes first in the file.
+        assert_eq!(image_size(&book, "kfx/resource/rsrc1.jpg"), Some((1, 2)));
+        assert_eq!(image_size(&book, "kfx/resource/rsrc2.png"), Some((3, 4)));
+        // No payload for rsrc9, and rsrc8's payload has no name.
+        assert_eq!(
+            book.image_hrefs().collect::<Vec<_>>(),
+            vec!["kfx/resource/rsrc1.jpg", "kfx/resource/rsrc2.png"]
+        );
+    }
+
+    /// The same two images in two fragments whose local symbol
+    /// tables disagree: the merge renumbers the symbols, so
+    /// the raw media IDs have to be compared after that.
+    #[test]
+    fn images_pair_after_fragments_are_merged() {
+        let mut head_entities = image_book_entities();
+        head_entities.extend([
+            resource_entity(855, "resource/rsrc1", "image/jpg"),
+            resource_entity(856, "resource/rsrc2", "image/png"),
+        ]);
+        // Here 852 is the section and 856, 857 are image names.
+        let head = container(
+            &["c0", "story_c0", "content_1", "img_a", "img_b"],
+            head_entities,
+            false,
+        );
+        // Here 852 and 853 are the raw media's own symbols, in
+        // the opposite order to the names in the first.
+        let media = container(
+            &["resource/rsrc2", "resource/rsrc1"],
+            vec![
+                raw_entity(852, &png_bytes(3, 4)),
+                raw_entity(853, &png_bytes(1, 2)),
+            ],
+            false,
+        );
+        for fragments in [[&head, &media], [&media, &head]] {
+            let zip = make_zip(&[("a.kfx", fragments[0]), ("b.kfx", fragments[1])]);
+            let book = parse_kfx_book(&zip).unwrap();
+            assert_eq!(image_size(&book, "kfx/resource/rsrc1.jpg"), Some((1, 2)));
+            assert_eq!(image_size(&book, "kfx/resource/rsrc2.png"), Some((3, 4)));
+            assert_eq!(book.image_hrefs().count(), 2);
+        }
+    }
+
+    /// Print Replica: the embedded PDF is found through the
+    /// same name-to-symbol pairing as an image, and a
+    /// resource that is only an image next to it stays out.
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn print_replica_pdf_is_found_by_location_symbol() {
+        let pdf = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>\nendobj\n4 0 obj\n<< /Length 31 >>\nstream\nBT 72 720 Td (Hello) Tj ET\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n";
+        let entities = vec![
+            entity(
+                348,
+                T_BOOK_METADATA,
+                ion_struct(&[(
+                    F_CATEGORISED_METADATA,
+                    ion_list(&[ion_struct(&[(
+                        F_METADATA,
+                        ion_list(&[ion_struct(&[
+                            (F_KEY, ion_str("title")),
+                            (F_VALUE, ion_str("複製本")),
+                        ])]),
+                    )])]),
+                )]),
+            ),
+            resource_entity(853, "resource/rsrc1", "application/pdf"),
+            resource_entity(854, "resource/rsrc2", "image/png"),
+            // The PDF's raw media comes after the image's.
+            raw_entity(856, &png_bytes(1, 2)),
+            raw_entity(855, pdf),
+        ];
+        let bytes = container(
+            &["name_pdf", "name_png", "resource/rsrc1", "resource/rsrc2"],
+            entities,
+            false,
+        );
+        let book = parse_kfx_book(&bytes).unwrap();
+        assert!(book.fixed_layout);
+        assert_eq!(book.title, "複製本");
+        assert!(!book.chapters.is_empty());
+    }
+
+    #[test]
+    fn image_keys_survive_odd_locations() {
+        assert_eq!(
+            image_path("resource/a-b_c.1", 7, "png"),
+            "kfx/resource/a-b_c.1.png"
+        );
+        for odd in [
+            "",
+            "resource/../x",
+            "/abs",
+            "a%20b",
+            "a b",
+            "a//b",
+            "résumé",
+            "./x",
+        ] {
+            assert_eq!(image_path(odd, 7, "png"), "kfx/resource/r7.png", "{odd:?}");
+        }
+        assert_eq!(sniffed_image_extension(&png_bytes(1, 1)), "png");
+        assert_eq!(sniffed_image_extension(&[0xff, 0xd8, 0xff, 0xe0]), "jpg");
+        assert_eq!(sniffed_image_extension(b"GIF89a"), "gif");
+        assert_eq!(sniffed_image_extension(b"RIFF\0\0\0\0WEBPVP8 "), "webp");
+        assert_eq!(sniffed_image_extension(b"junk"), "bin");
+    }
+
     #[test]
     fn rejects_garbage() {
         assert!(parse_kfx_book(b"not a book").is_err());
@@ -2700,7 +2998,7 @@ mod tests {
     /// 範囲の検査をすり抜けて切り出しで落ちていた）。
     #[test]
     fn mutated_kfx_is_never_a_panic() {
-        let seed = fixture(false);
+        let seeds = [fixture(false), image_fixture()];
         let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut next = move || {
             state ^= state << 13;
@@ -2709,7 +3007,7 @@ mod tests {
             state
         };
         for round in 0..20_000usize {
-            let mut data = seed.clone();
+            let mut data = seeds[round % seeds.len()].clone();
             for _ in 0..1 + (next() % 6) {
                 let at = (next() as usize) % data.len();
                 match next() % 5 {
