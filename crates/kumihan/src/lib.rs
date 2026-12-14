@@ -2330,6 +2330,98 @@ mod layout_tests {
         assert!(quoted > 0, "the quoted word must hyphenate ({quoted})");
     }
 
+    /// 行（縦書きは列）の先頭の字と末尾の字（空白を除く）を、行の長さごとに集めて調べる。
+    fn assert_quotes_follow_kinsoku(text: &str, vertical: bool) {
+        const CLOSING: [char; 4] = ['\u{2019}', '\u{201d}', '\u{bb}', '\u{203a}'];
+        const OPENING: [char; 4] = ['\u{2018}', '\u{201c}', '\u{ab}', '\u{2039}'];
+        let mut breaks = 0;
+        for len in (120..=640).step_by(4) {
+            let lines = paragraph_lines(text, len as f32, vertical);
+            for (i, line) in lines.iter().enumerate() {
+                let chars: Vec<char> = line.iter().map(|(c, _)| *c).filter(|c| *c != ' ').collect();
+                let shown: String = chars.iter().collect();
+                if i > 0 {
+                    breaks += 1;
+                    assert!(
+                        !CLOSING.contains(&chars[0]),
+                        "length {len}: a closing quotation mark heads the line {shown:?}"
+                    );
+                }
+                if i + 1 < lines.len() {
+                    assert!(
+                        !OPENING.contains(chars.last().unwrap()),
+                        "length {len}: an opening quotation mark ends the line {shown:?}"
+                    );
+                }
+            }
+        }
+        assert!(
+            breaks > 40,
+            "the lengths must make lines break ({breaks} breaks)"
+        );
+    }
+
+    #[test]
+    fn quotation_marks_between_japanese_characters_follow_the_kinsoku_table() {
+        let text = "彼は\u{201c}こんにちは\u{201d}と言い、\u{2018}さようなら\u{2019}と答えた。\
+                    \u{201c}ありがとう\u{201d}\u{201c}どういたしまして\u{201d}と二人は笑い、\
+                    \u{ab}はい\u{bb}\u{2039}いいえ\u{203a}と言った。"
+            .repeat(3);
+        assert_quotes_follow_kinsoku(&text, false);
+        assert_quotes_follow_kinsoku(&text, true);
+    }
+
+    #[test]
+    fn quotation_marks_in_the_first_paragraph_of_alice_follow_the_line_rules() {
+        let text = "Alice was beginning to get very tired of sitting by her sister on the bank, \
+             and of having nothing to do: once or twice she had peeped into the book her \
+             sister was reading, but it had no pictures or conversations in it, \u{201c}and \
+             what is the use of a book,\u{201d} thought Alice \u{201c}without pictures or \
+             conversations?\u{201d}";
+        assert_quotes_follow_kinsoku(text, false);
+        // 「” thought Alice」が行頭に来ない。
+        for len in (120..=640).step_by(4) {
+            for line in paragraph_lines(text, len as f32, false) {
+                let shown: String = line.iter().map(|(c, _)| *c).collect();
+                assert!(
+                    !shown.trim_start().starts_with("\u{201d} thought"),
+                    "{len}: {shown:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_word_that_starts_with_an_apostrophe_may_head_a_line() {
+        // `’tis` の ’ は語の字に付いている。行頭禁則の対象にして、前の語を次の行へ送ったり、
+        // 行の長さを超えてぶら下げたりしてはならない。
+        let text = "\u{2019}tis the season, \u{2019}tis the reason, \u{2019}tis the rhyme, \
+                    \u{2019}tis the time, \u{2019}tis here, \u{2019}tis there, \u{2019}tis all";
+        for len in (120..=640).step_by(4) {
+            let mut engine = Engine::new();
+            let html = format!(
+                r#"<html><body><p style="text-indent: 0; text-align: left; hyphens: none">{text}</p></body></html>"#
+            );
+            let book = book(vec![html.as_str()], false);
+            let settings = LayoutSettings {
+                page_width: len as f32 + 40.0,
+                page_height: 6000.0,
+                margin: 20.0,
+                font_size: 24.0,
+                ..LayoutSettings::default()
+            };
+            let pages = engine.layout(&book, &settings);
+            for g in glyphs(&pages[0]) {
+                assert!(
+                    g.x + g.cell_w <= 20.0 + len as f32 + 0.01,
+                    "length {len}: {:?} hangs past the line end ({})",
+                    g.ch,
+                    g.x + g.cell_w
+                );
+            }
+        }
+    }
+
     #[test]
     fn chapters_start_on_new_pages() {
         let mut engine = Engine::new();

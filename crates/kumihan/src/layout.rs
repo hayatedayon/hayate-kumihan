@@ -263,6 +263,18 @@ impl Item {
             _ => None,
         }
     }
+    /// 行頭禁則の表で調べる、項目の先頭の字。語（`Sideways`）の両端の引用符や空白は、語の字に
+    /// 付いているので調べない（ドイツ語の `„Hallo“` は、閉じに `“` を使う）。表が働くのは、
+    /// 和文の字の間の、1 字だけの引用符である。
+    fn kinsoku_head_char(&self) -> Option<char> {
+        self.first_char()
+            .filter(|&c| !(matches!(self, Item::Sideways(_)) && is_word_joiner(c)))
+    }
+    /// 行末禁則の表で調べる、項目の末尾の字（`kinsoku_head_char` と同じ扱い）。
+    fn kinsoku_tail_char(&self) -> Option<char> {
+        self.last_char()
+            .filter(|&c| !(matches!(self, Item::Sideways(_)) && is_word_joiner(c)))
+    }
     fn last_char(&self) -> Option<char> {
         match self {
             Item::Glyph(g) => Some(g.ch),
@@ -396,6 +408,8 @@ fn head_prohibited(c: char) -> bool {
         | '‥' | '…' | '―'
         // 単位・記号の後置
         | '％' | '‰' | '℃' | '°' | '%' | ',' | '.' | ':' | ';' | '!' | '?'
+        // 欧文の閉じ引用符
+        | '\u{2019}' | '\u{201d}' | '\u{bb}' | '\u{203a}'
     )
 }
 
@@ -437,6 +451,10 @@ fn head_prohibited_loose(c: char) -> bool {
             | ';'
             | '!'
             | '?'
+            | '\u{2019}'
+            | '\u{201d}'
+            | '\u{bb}'
+            | '\u{203a}'
     )
 }
 
@@ -468,6 +486,10 @@ fn end_prohibited(c: char) -> bool {
             | '$'
             | '£'
             | '€'
+            | '\u{2018}'
+            | '\u{201c}'
+            | '\u{ab}'
+            | '\u{2039}'
     )
 }
 
@@ -5369,7 +5391,7 @@ impl<'a> LineBreaker<'a> {
                         }
                     }
                 }
-                let head_char = item.first_char();
+                let head_char = item.kinsoku_head_char();
                 let prohibited = if self.line_break == "loose" {
                     head_prohibited_loose
                 } else {
@@ -5396,7 +5418,7 @@ impl<'a> LineBreaker<'a> {
                         self.pos += 1;
                         while self.pos < self.items.len()
                             && self.items[self.pos]
-                                .first_char()
+                                .kinsoku_head_char()
                                 .map(prohibited)
                                 .unwrap_or(false)
                         {
@@ -5419,7 +5441,7 @@ impl<'a> LineBreaker<'a> {
                         // an end-prohibited character.
                         if !line
                             .last()
-                            .and_then(|i| i.last_char())
+                            .and_then(|i| i.kinsoku_tail_char())
                             .map(end_prohibited)
                             .unwrap_or(false)
                         {
@@ -5437,7 +5459,7 @@ impl<'a> LineBreaker<'a> {
                 while line.len() - moved.len() > 1
                     && line
                         .last()
-                        .and_then(|i| i.last_char())
+                        .and_then(|i| i.kinsoku_tail_char())
                         .map(end_prohibited)
                         .unwrap_or(false)
                 {
@@ -5531,11 +5553,11 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Vec<f32>,
                 let mut allowed: Vec<usize> = Vec::new();
                 for i in 1..line.items.len() {
                     let prev_open = line.items[i - 1]
-                        .last_char()
+                        .kinsoku_tail_char()
                         .map(end_prohibited)
                         .unwrap_or(false);
                     let this_head = line.items[i]
-                        .first_char()
+                        .kinsoku_head_char()
                         .map(head_prohibited)
                         .unwrap_or(false);
                     let indent = matches!(line.items[i], Item::Indent(_))
