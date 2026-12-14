@@ -39,7 +39,7 @@
 
 use crate::epub::{
     image_dimensions, Book, Chapter, Cover, Error, FixedLayoutImage, FixedLayoutPage, Metadata,
-    PageProgressionDirection, PublicationRendition, Rendition, Result, TocEntry,
+    PageProgressionDirection, PublicationRendition, Rendition, Result, TocEntry, MAX_TOC_ENTRIES,
 };
 use crate::formats::escape_html;
 use crate::location::CharOffset;
@@ -1602,6 +1602,7 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
     }
 
     // Table of contents from the navigation entity.
+    let mut toc: Vec<TocEntry> = Vec::new();
     if let Some(nav) = &navigation {
         if let Some(orders) = nav.as_list() {
             for order in orders {
@@ -1613,41 +1614,13 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
                         continue;
                     }
                     if let Some(entries) = container.field(F_ENTRIES).and_then(Ion::as_list) {
-                        for entry in entries {
-                            let label = entry
-                                .field(F_REPRESENTATION)
-                                .and_then(|rep| rep.field(F_LABEL))
-                                .and_then(Ion::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            let target_id = entry
-                                .field(F_TARGET_POSITION)
-                                .and_then(|pos| pos.field(F_ID))
-                                .and_then(Ion::as_int);
-                            let chapter_index = target_id
-                                .and_then(|id| element_chapter.get(&id).copied())
-                                .unwrap_or(0);
-                            if !label.is_empty() {
-                                book.toc.push(TocEntry {
-                                    label,
-                                    href: book
-                                        .chapters
-                                        .get(chapter_index)
-                                        .map(|c| c.href.clone())
-                                        .unwrap_or_default(),
-                                    fragment: None,
-                                    level: 0,
-                                    chapter_index: Some(chapter_index),
-                                    char_offset: Some(CharOffset(0)),
-                                    epub_type: None,
-                                });
-                            }
-                        }
+                        read_toc_entries(entries, 0, &element_chapter, &book.chapters, &mut toc);
                     }
                 }
             }
         }
     }
+    book.toc = toc;
 
     if fixed_layout {
         book.fixed_layout = true;
@@ -1841,6 +1814,65 @@ struct ChapterRender<'a> {
     /// Set when `text_bytes` went over `text_limit`; the text
     /// that would have gone over is left out.
     exceeded: bool,
+}
+
+/// How deep table of contents entries may nest.
+const MAX_TOC_DEPTH: usize = 64;
+
+/// Read `entries` and the entries nested in them, in order,
+/// each after its parent. `level` is the nesting depth of
+/// `entries`; at most [`MAX_TOC_ENTRIES`] are kept, and
+/// entries nested deeper than [`MAX_TOC_DEPTH`] are left out.
+fn read_toc_entries(
+    entries: &[Ion],
+    level: usize,
+    element_chapter: &HashMap<i64, usize>,
+    chapters: &[Chapter],
+    toc: &mut Vec<TocEntry>,
+) {
+    if level >= MAX_TOC_DEPTH {
+        return;
+    }
+    for entry in entries {
+        if toc.len() >= MAX_TOC_ENTRIES {
+            return;
+        }
+        let label = entry
+            .field(F_REPRESENTATION)
+            .and_then(|rep| rep.field(F_LABEL))
+            .and_then(Ion::as_str)
+            .unwrap_or("")
+            .to_string();
+        let target_id = entry
+            .field(F_TARGET_POSITION)
+            .and_then(|pos| pos.field(F_ID))
+            .and_then(Ion::as_int);
+        let chapter_index = target_id
+            .and_then(|id| element_chapter.get(&id).copied())
+            .unwrap_or(0);
+        // An entry with no label is left out, and the entries
+        // inside it stay at its level.
+        let child_level = if label.is_empty() {
+            level
+        } else {
+            toc.push(TocEntry {
+                label,
+                href: chapters
+                    .get(chapter_index)
+                    .map(|c| c.href.clone())
+                    .unwrap_or_default(),
+                fragment: None,
+                level,
+                chapter_index: Some(chapter_index),
+                char_offset: Some(CharOffset(0)),
+                epub_type: None,
+            });
+            level + 1
+        };
+        if let Some(children) = entry.field(F_ENTRIES).and_then(Ion::as_list) {
+            read_toc_entries(children, child_level, element_chapter, chapters, toc);
+        }
+    }
 }
 
 /// The `id` attribute value of the content element `element`.
@@ -3908,6 +3940,104 @@ mod tests {
             assert_eq!(cover.href, "kfx/resource/rsrc1.jpg");
             assert_eq!(cover.media_type, "image/jpeg");
         }
+    }
+
+    fn toc_entry(label: &str, element: i64, children: Vec<Vec<u8>>) -> Vec<u8> {
+        let mut fields = vec![
+            (F_REPRESENTATION, ion_struct(&[(F_LABEL, ion_str(label))])),
+            (F_TARGET_POSITION, ion_struct(&[(F_ID, ion_int(element))])),
+        ];
+        if !children.is_empty() {
+            fields.push((F_ENTRIES, ion_list(&children)));
+        }
+        ion_struct(&fields)
+    }
+
+    fn toc_book(entries: Vec<Vec<u8>>) -> Book {
+        let mut entities = image_book_entities();
+        entities.push(entity(
+            882,
+            T_BOOK_NAVIGATION,
+            ion_list(&[ion_struct(&[(
+                F_NAV_CONTAINERS,
+                ion_list(&[ion_struct(&[
+                    (F_NAV_TYPE, ion_sym(SYM_TOC)),
+                    (F_ENTRIES, ion_list(&entries)),
+                ])]),
+            )])]),
+        ));
+        let data = container(
+            &["c0", "story_c0", "content_1", "img_a", "img_b", "img_c"],
+            entities,
+            false,
+        );
+        parse_kfx_book(&data).unwrap()
+    }
+
+    #[test]
+    fn nested_toc_entries_keep_their_levels() {
+        // Element 901 is in the first chapter (see the image
+        // book's storyline).
+        let book = toc_book(vec![
+            toc_entry(
+                "第一部",
+                901,
+                vec![
+                    toc_entry("第一章", 901, vec![toc_entry("第一節", 902, Vec::new())]),
+                    // No label: left out, its children stay at its level.
+                    toc_entry("", 901, vec![toc_entry("無名の子", 901, Vec::new())]),
+                    toc_entry("第二章", 902, Vec::new()),
+                ],
+            ),
+            toc_entry("あとがき", 902, Vec::new()),
+        ]);
+        let got: Vec<(&str, usize)> = book
+            .toc
+            .iter()
+            .map(|entry| (entry.label.as_str(), entry.level))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("第一部", 0),
+                ("第一章", 1),
+                ("第一節", 2),
+                ("無名の子", 1),
+                ("第二章", 1),
+                ("あとがき", 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn toc_nesting_and_size_are_limited() {
+        // Nested 100 deep, built as values since the Ion reader
+        // stops short of that itself: the entries past the depth
+        // limit are left out.
+        let mut entry = Ion::Struct(vec![(
+            F_REPRESENTATION,
+            Ion::Struct(vec![(F_LABEL, Ion::Str("深い".to_string()))]),
+        )]);
+        for _ in 0..100 {
+            entry = Ion::Struct(vec![
+                (
+                    F_REPRESENTATION,
+                    Ion::Struct(vec![(F_LABEL, Ion::Str("深い".to_string()))]),
+                ),
+                (F_ENTRIES, Ion::List(vec![entry])),
+            ]);
+        }
+        let mut toc = Vec::new();
+        read_toc_entries(&[entry], 0, &HashMap::new(), &[], &mut toc);
+        assert_eq!(toc.len(), MAX_TOC_DEPTH);
+        assert_eq!(toc.iter().map(|e| e.level).max(), Some(MAX_TOC_DEPTH - 1));
+        // Far more entries than the limit: the first ones stay.
+        let many: Vec<Vec<u8>> = (0..MAX_TOC_ENTRIES + 500)
+            .map(|i| toc_entry(&format!("項{i}"), 901, Vec::new()))
+            .collect();
+        let book = toc_book(many);
+        assert_eq!(book.toc.len(), MAX_TOC_ENTRIES);
+        assert_eq!(book.toc[0].label, "項0");
     }
 
     #[test]

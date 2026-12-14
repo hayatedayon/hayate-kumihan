@@ -783,7 +783,7 @@ const MAX_TOTAL_CHAPTER_CSS_BYTES: usize = 64 * 1024 * 1024;
 /// 7-Zip の既定から最大圧縮までの LZMA2 の辞書は 16〜64 MiB なので、256 MiB に十分収まる。
 #[cfg(feature = "cb7")]
 const MAX_CB7_DECODER_MEMORY_KIB: usize = 256 * 1024;
-const MAX_TOC_ENTRIES: usize = 10_000;
+pub(crate) const MAX_TOC_ENTRIES: usize = 10_000;
 const MAX_METADATA_VALUES: usize = 256;
 const MAX_METADATA_VALUE_BYTES: usize = 64 * 1024;
 
