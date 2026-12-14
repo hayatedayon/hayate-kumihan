@@ -2165,6 +2165,78 @@ mod layout_tests {
         }
     }
 
+    /// 横組みの 1 段落を組み、字（空白を除く）ごとの基線の高さを、
+    /// 字と大きさと一緒に返す。基線の高さは `y + font_size` で、字の大きさによらない。
+    fn horizontal_baselines(html_body: &str) -> Vec<(char, f32, f32)> {
+        let mut engine = Engine::new();
+        let html = format!("<html><body>{html_body}</body></html>");
+        let book = book(vec![html.as_str()], false);
+        let settings = LayoutSettings {
+            page_width: 800.0,
+            page_height: 600.0,
+            margin: 20.0,
+            font_size: 24.0,
+            ..LayoutSettings::default()
+        };
+        let pages = engine.layout(&book, &settings);
+        assert_eq!(pages.len(), 1, "text must fit on one page");
+        glyphs(&pages[0])
+            .into_iter()
+            .filter(|g| g.ch != ' ')
+            .map(|g| (g.ch, g.y + g.font_size, g.font_size))
+            .collect()
+    }
+
+    /// `<sup>` / `<sub>` の中の字がすべて、まわりの字から `shift`（字の大きさの比）だけ
+    /// 上（正）か下（負）にずれ、まわりの字は動かないことを確かめる。
+    fn assert_baseline_shift(outside: &str, inside: &str, tag: &str, shift: f32) {
+        let body = format!("<p>ab<{tag}>{inside}</{tag}>cd</p>");
+        let got = horizontal_baselines(&body);
+        let reference = got
+            .iter()
+            .find(|(c, ..)| *c == 'a')
+            .map(|g| g.1)
+            .expect("outside letter");
+        let mut n_inside = 0;
+        for (ch, base, size) in &got {
+            if outside.contains(*ch) {
+                assert!(
+                    (base - reference).abs() < 0.01,
+                    "{body}: {ch:?} outside <{tag}> moved: {base} vs {reference}"
+                );
+            } else {
+                n_inside += 1;
+                let expected = reference - shift * size;
+                assert!(
+                    (base - expected).abs() < 0.01,
+                    "{body}: {ch:?} in <{tag}> baseline {base}, expected {expected} (shift {shift})"
+                );
+            }
+        }
+        assert_eq!(n_inside, inside.chars().count(), "{body}: {got:?}");
+    }
+
+    #[test]
+    fn superscript_and_subscript_shift_ascii_words() {
+        assert_baseline_shift("abcd", "2", "sup", 0.35);
+        assert_baseline_shift("abcd", "xyz", "sup", 0.35);
+        assert_baseline_shift("abcd", "2", "sub", -0.2);
+        assert_baseline_shift("abcd", "xyz", "sub", -0.2);
+    }
+
+    #[test]
+    fn superscript_and_subscript_shift_accented_cyrillic_and_greek_words() {
+        assert_baseline_shift("abcd", "\u{e9}", "sup", 0.35);
+        assert_baseline_shift("abcd", "t\u{ea}te", "sup", 0.35);
+        assert_baseline_shift("abcd", "\u{43f}\u{440}\u{438}\u{432}", "sup", 0.35);
+        assert_baseline_shift("abcd", "\u{3b1}\u{3b2}", "sub", -0.2);
+    }
+
+    #[test]
+    fn superscript_keeps_the_word_with_quotes_around_it_together() {
+        assert_baseline_shift("abcd", "\u{201c}x\u{201d}", "sup", 0.35);
+    }
+
     /// 1 つの段落を組み、行（縦書きは列）ごとの字を、行の中の並びで返す。
     /// 1 ページに収まるよう、行の長さだけを `line_len` にして、もう一方は十分に大きくする。
     fn paragraph_lines(text: &str, line_len: f32, vertical: bool) -> Vec<Vec<(char, u32)>> {

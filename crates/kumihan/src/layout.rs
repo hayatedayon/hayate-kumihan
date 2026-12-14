@@ -6184,9 +6184,24 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, margin: f32, pitch: f32, m
                 }
                 x += span;
             }
-            Item::Tcy { glyphs, .. } | Item::Sideways(glyphs) => {
+            Item::Tcy { glyphs, .. } => {
                 for g in glyphs {
                     let gy = y_top + pitch - g.font_size - pitch * 0.12;
+                    decorate(page, g, x, gy, g.advance, g.font_size, false);
+                    links.note(page, g, x, gy, g.advance, g.font_size);
+                    page.items
+                        .push(placement(g, x, gy, g.advance, g.font_size, false));
+                    x += g.advance;
+                }
+            }
+            // 語にまとめた字も、1 字ずつの字と同じく `vertical-align` の
+            // 上げ下げ（`baseline_shift`）を基線に反映する。
+            Item::Sideways(glyphs) => {
+                for g in glyphs {
+                    let gy = y_top + pitch
+                        - g.font_size
+                        - pitch * 0.12
+                        - g.baseline_shift() * g.font_size;
                     decorate(page, g, x, gy, g.advance, g.font_size, false);
                     links.note(page, g, x, gy, g.advance, g.font_size);
                     page.items
