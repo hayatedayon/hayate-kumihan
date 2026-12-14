@@ -1119,20 +1119,32 @@ fn sniffed_image_extension(payload: &[u8]) -> &'static str {
 /// handling unchanged; any other name gets a key made from
 /// the resource's symbol ID instead.
 fn image_path(location: &str, name: u64, ext: &str) -> String {
-    let plain = !location.is_empty()
-        && location.split('/').all(|part| {
+    if plain_path(location) {
+        format!("{KFX_DIR}/{location}.{ext}")
+    } else {
+        format!("{KFX_DIR}/resource/r{name}.{ext}")
+    }
+}
+
+/// True for a relative path made only of letters, digits,
+/// `_`, `-` and `.`, in non-empty segments that are not `.`
+/// or `..`: the layout's resolution of it (percent-decoding,
+/// dot segments) gives the same path back.
+fn plain_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.split('/').all(|part| {
             !part.is_empty()
                 && part != "."
                 && part != ".."
                 && part
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        });
-    if plain {
-        format!("{KFX_DIR}/{location}.{ext}")
-    } else {
-        format!("{KFX_DIR}/resource/r{name}.{ext}")
-    }
+        })
+}
+
+/// A symbol name that can be a chapter's file name as it is.
+fn plain_name(name: &str) -> bool {
+    !name.contains('/') && plain_path(name)
 }
 
 fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Book> {
@@ -1443,31 +1455,39 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
     }
     // Element ID -> chapter index, for navigation targets.
     let mut element_chapter: HashMap<i64, usize> = HashMap::new();
-    for (chapter_index, section_name) in section_order.iter().enumerate() {
+    // (chapter index, image key) of every image shown, in
+    // reading order, for the fixed-layout pages.
+    let mut shown_images: Vec<(usize, String)> = Vec::new();
+    for (section_index, section_name) in section_order.iter().enumerate() {
         let Some(story_name) = sections.get(section_name) else {
             continue;
         };
         let Some(storyline) = storylines.get(story_name) else {
             continue;
         };
+        // The index the chapter will have in `book.chapters`:
+        // sections without a storyline leave no chapter.
+        let chapter_index = book.chapters.len();
         let mut body = String::new();
+        let mut render = ChapterRender {
+            contents: &contents,
+            anchors: &anchors,
+            resource_paths: &resource_paths,
+            element_chapter: &mut element_chapter,
+            chapter_index,
+            images: Vec::new(),
+        };
         if let Some(list) = storyline.field(F_CONTENT_LIST).and_then(Ion::as_list) {
             for item in list {
-                render_item(
-                    item,
-                    &contents,
-                    &anchors,
-                    &resource_paths,
-                    &mut element_chapter,
-                    chapter_index,
-                    &mut body,
-                );
+                render.item(item, 0, &mut body);
             }
         }
+        shown_images.extend(render.images.into_iter().map(|key| (chapter_index, key)));
         let name = symbols
             .get(section_name)
+            .filter(|name| plain_name(name))
             .cloned()
-            .unwrap_or_else(|| format!("section{chapter_index}"));
+            .unwrap_or_else(|| format!("section{section_index}"));
         book.chapters.push(Chapter {
             href: format!("{KFX_DIR}/{name}.xhtml"),
             xhtml: format!(
@@ -1546,50 +1566,44 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
             selected: true,
             ..PublicationRendition::default()
         }];
-        // Page images in chapter order become fixed-layout
+        // Page images in reading order become fixed-layout
         // pages; text chapters stay for search/read-aloud.
         let mut pages = Vec::new();
-        for (chapter_index, chapter) in book.chapters.iter().enumerate() {
-            let mut rest = chapter.xhtml.as_str();
-            while let Some(at) = rest.find("<img src=\"") {
-                let after = &rest[at + 10..];
-                let Some(end) = after.find('"') else { break };
-                let href = &after[..end];
-                if let Some(bytes) = book.images.get(href) {
-                    let (width, height) = match image_dimensions(bytes) {
-                        Some((w, h)) => (Some(w), Some(h)),
-                        None => (None, None),
-                    };
-                    let media_type = if href.ends_with(".jpg") {
-                        "image/jpeg"
-                    } else if href.ends_with(".gif") {
-                        "image/gif"
-                    } else if href.ends_with(".webp") {
-                        "image/webp"
-                    } else {
-                        "image/png"
-                    };
-                    pages.push(FixedLayoutPage {
-                        spine_index: pages.len(),
-                        chapter_index: Some(chapter_index),
-                        href: href.to_string(),
-                        idref: None,
-                        linear: true,
-                        width,
-                        height,
-                        image: Some(FixedLayoutImage {
-                            href: href.to_string(),
-                            media_type: media_type.to_string(),
-                            width,
-                            height,
-                        }),
-                        page_spread: None,
-                    });
-                    if pages.len() > MAX_CHAPTERS {
-                        return Err(Error::limit_exceeded("kfx fixed page count"));
-                    }
-                }
-                rest = &after[end..];
+        for (chapter_index, href) in &shown_images {
+            let Some(bytes) = book.images.get(href) else {
+                continue;
+            };
+            let (width, height) = match image_dimensions(bytes) {
+                Some((w, h)) => (Some(w), Some(h)),
+                None => (None, None),
+            };
+            let media_type = if href.ends_with(".jpg") {
+                "image/jpeg"
+            } else if href.ends_with(".gif") {
+                "image/gif"
+            } else if href.ends_with(".webp") {
+                "image/webp"
+            } else {
+                "image/png"
+            };
+            pages.push(FixedLayoutPage {
+                spine_index: pages.len(),
+                chapter_index: Some(*chapter_index),
+                href: href.clone(),
+                idref: None,
+                linear: true,
+                width,
+                height,
+                image: Some(FixedLayoutImage {
+                    href: href.clone(),
+                    media_type: media_type.to_string(),
+                    width,
+                    height,
+                }),
+                page_spread: None,
+            });
+            if pages.len() > MAX_CHAPTERS {
+                return Err(Error::limit_exceeded("kfx fixed page count"));
             }
         }
         book.fixed_layout_pages = pages;
@@ -1601,330 +1615,199 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
     Ok(book)
 }
 
-/// Render one storyline content item (paragraph, heading,
-/// image, list, table, footnote, or nested container) as
-/// XHTML. Unknown element types keep their text and children
-/// rather than dropping content.
-#[allow(clippy::too_many_arguments)]
-fn render_item(
-    item: &Ion,
-    contents: &HashMap<u64, Vec<String>>,
-    anchors: &HashMap<u64, String>,
-    resource_paths: &HashMap<u64, String>,
-    element_chapter: &mut HashMap<i64, usize>,
+/// What rendering one chapter's storyline needs, and what it
+/// finds: the text, link and image tables are read-only, the
+/// element IDs seen are recorded for navigation targets, and
+/// the images shown are listed in document order.
+struct ChapterRender<'a> {
+    contents: &'a HashMap<u64, Vec<String>>,
+    anchors: &'a HashMap<u64, String>,
+    resource_paths: &'a HashMap<u64, String>,
+    element_chapter: &'a mut HashMap<i64, usize>,
     chapter_index: usize,
-    out: &mut String,
-) {
-    render_item_depth(
-        item,
-        contents,
-        anchors,
-        resource_paths,
-        element_chapter,
-        chapter_index,
-        0,
-        out,
-    );
+    /// Keys (in [`Book::images`]) of the images the chapter
+    /// shows, in document order.
+    images: Vec<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_children(
-    item: &Ion,
-    contents: &HashMap<u64, Vec<String>>,
-    anchors: &HashMap<u64, String>,
-    resource_paths: &HashMap<u64, String>,
-    element_chapter: &mut HashMap<i64, usize>,
-    chapter_index: usize,
-    depth: usize,
-    out: &mut String,
-) {
-    if let Some(children) = item.field(F_CONTENT_LIST).and_then(Ion::as_list) {
-        for child in children {
-            render_item_depth(
-                child,
-                contents,
-                anchors,
-                resource_paths,
-                element_chapter,
-                chapter_index,
-                depth + 1,
-                out,
-            );
-        }
-    }
+/// `path` (an archive path under [`KFX_DIR`]) as a reference
+/// from a chapter, which lives in the same directory: the
+/// layout resolves it against the chapter's own path.
+fn chapter_relative(path: &str) -> &str {
+    path.strip_prefix(KFX_DIR)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .unwrap_or(path)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_item_depth(
-    item: &Ion,
-    contents: &HashMap<u64, Vec<String>>,
-    anchors: &HashMap<u64, String>,
-    resource_paths: &HashMap<u64, String>,
-    element_chapter: &mut HashMap<i64, usize>,
-    chapter_index: usize,
-    depth: usize,
-    out: &mut String,
-) {
-    if depth > 64 {
-        return;
+impl ChapterRender<'_> {
+    fn text(&self, item: &Ion) -> String {
+        item_text(item, self.contents, self.anchors)
     }
-    if let Some(id) = item.field(F_ID).and_then(Ion::as_int) {
-        element_chapter.insert(id, chapter_index);
-    }
-    let typ = item.field(F_TYPE).and_then(Ion::as_symbol);
-    let class = item
-        .field(F_STYLE)
-        .and_then(Ion::as_symbol)
-        .map(|style| format!(" class=\"kfx-s{style}\""))
-        .unwrap_or_default();
-    match typ {
-        Some(SYM_IMAGE) => {
-            let alt = item.field(F_ALT_TEXT).and_then(Ion::as_str).unwrap_or("");
-            if let Some(path) = item
-                .field(F_RESOURCE_NAME)
-                .and_then(Ion::as_symbol)
-                .and_then(|name| resource_paths.get(&name))
-            {
-                out.push_str(&format!(
-                    "<p{class}><img src=\"{}\" alt=\"{}\"/></p>",
-                    escape_html(path),
-                    escape_html(alt)
-                ));
+
+    fn children(&mut self, item: &Ion, depth: usize, out: &mut String) {
+        if let Some(children) = item.field(F_CONTENT_LIST).and_then(Ion::as_list) {
+            for child in children {
+                self.item(child, depth + 1, out);
             }
         }
-        Some(SYM_LIST) => {
-            out.push_str(&format!("<ul{class}>"));
-            render_children(
-                item,
-                contents,
-                anchors,
-                resource_paths,
-                element_chapter,
-                chapter_index,
-                depth,
-                out,
-            );
-            out.push_str("</ul>");
+    }
+
+    /// Render one storyline content item (paragraph, heading,
+    /// image, list, table, footnote, or nested container) as
+    /// XHTML. Unknown element types keep their text and
+    /// children rather than dropping content.
+    fn item(&mut self, item: &Ion, depth: usize, out: &mut String) {
+        if depth > 64 {
+            return;
         }
-        Some(SYM_LIST_ITEM) => {
-            out.push_str(&format!("<li{class}>"));
-            out.push_str(&item_text(item, contents, anchors));
-            render_children(
-                item,
-                contents,
-                anchors,
-                resource_paths,
-                element_chapter,
-                chapter_index,
-                depth,
-                out,
-            );
-            out.push_str("</li>");
+        if let Some(id) = item.field(F_ID).and_then(Ion::as_int) {
+            self.element_chapter.insert(id, self.chapter_index);
         }
-        Some(SYM_TABLE) => {
-            out.push_str(&format!("<table{class}>"));
-            if let Some(rows) = item.field(F_CONTENT_LIST).and_then(Ion::as_list) {
-                for row in rows.iter().take(4096) {
-                    render_table_row(
-                        row,
-                        contents,
-                        anchors,
-                        resource_paths,
-                        element_chapter,
-                        chapter_index,
-                        depth,
-                        out,
-                    );
+        let typ = item.field(F_TYPE).and_then(Ion::as_symbol);
+        let class = item
+            .field(F_STYLE)
+            .and_then(Ion::as_symbol)
+            .map(|style| format!(" class=\"kfx-s{style}\""))
+            .unwrap_or_default();
+        match typ {
+            Some(SYM_IMAGE) => {
+                let alt = item.field(F_ALT_TEXT).and_then(Ion::as_str).unwrap_or("");
+                if let Some(path) = item
+                    .field(F_RESOURCE_NAME)
+                    .and_then(Ion::as_symbol)
+                    .and_then(|name| self.resource_paths.get(&name))
+                {
+                    out.push_str(&format!(
+                        "<p{class}><img src=\"{}\" alt=\"{}\"/></p>",
+                        escape_html(chapter_relative(path)),
+                        escape_html(alt)
+                    ));
+                    self.images.push(path.clone());
                 }
             }
-            out.push_str("</table>");
-        }
-        Some(SYM_TABLE_ROW) => {
-            render_table_row(
-                item,
-                contents,
-                anchors,
-                resource_paths,
-                element_chapter,
-                chapter_index,
-                depth,
-                out,
-            );
-        }
-        Some(SYM_FOOTNOTE) => {
-            out.push_str(&format!("<aside{class} epub:type=\"footnote\">"));
-            let text = item_text(item, contents, anchors);
-            if !text.is_empty() {
-                out.push_str(&format!("<p>{text}</p>"));
+            Some(SYM_LIST) => {
+                out.push_str(&format!("<ul{class}>"));
+                self.children(item, depth, out);
+                out.push_str("</ul>");
             }
-            render_children(
-                item,
-                contents,
-                anchors,
-                resource_paths,
-                element_chapter,
-                chapter_index,
-                depth,
-                out,
-            );
-            out.push_str("</aside>");
-        }
-        Some(SYM_SIDEBAR) | Some(SYM_FIGURE) | Some(SYM_CONTAINER) => {
-            let tag = match typ {
-                Some(SYM_SIDEBAR) => "aside",
-                Some(SYM_FIGURE) => "figure",
-                _ => "div",
-            };
-            out.push_str(&format!("<{tag}{class}>"));
-            let text = item_text(item, contents, anchors);
-            if !text.is_empty() {
-                out.push_str(&format!("<p>{text}</p>"));
+            Some(SYM_LIST_ITEM) => {
+                out.push_str(&format!("<li{class}>"));
+                out.push_str(&self.text(item));
+                self.children(item, depth, out);
+                out.push_str("</li>");
             }
-            render_children(
-                item,
-                contents,
-                anchors,
-                resource_paths,
-                element_chapter,
-                chapter_index,
-                depth,
-                out,
-            );
-            out.push_str(&format!("</{tag}>"));
-        }
-        Some(SYM_INLINE) => {
-            out.push_str(&format!("<span{class}>"));
-            out.push_str(&item_text(item, contents, anchors));
-            render_children(
-                item,
-                contents,
-                anchors,
-                resource_paths,
-                element_chapter,
-                chapter_index,
-                depth,
-                out,
-            );
-            out.push_str("</span>");
-        }
-        Some(SYM_TEXT) | None => {
-            let heading = item
-                .field(F_HEADING_LEVEL)
-                .and_then(Ion::as_int)
-                .filter(|level| (1..=6).contains(level));
-            let text = item_text(item, contents, anchors);
-            if text.is_empty() {
-                render_children(
-                    item,
-                    contents,
-                    anchors,
-                    resource_paths,
-                    element_chapter,
-                    chapter_index,
-                    depth,
-                    out,
-                );
-                return;
-            }
-            match heading {
-                Some(level) => {
-                    out.push_str(&format!("<h{level}{class}>{text}</h{level}>"));
+            Some(SYM_TABLE) => {
+                out.push_str(&format!("<table{class}>"));
+                if let Some(rows) = item.field(F_CONTENT_LIST).and_then(Ion::as_list) {
+                    for row in rows.iter().take(4096) {
+                        self.table_row(row, depth, out);
+                    }
                 }
-                None => out.push_str(&format!("<p{class}>{text}</p>")),
+                out.push_str("</table>");
             }
-            render_children(
-                item,
-                contents,
-                anchors,
-                resource_paths,
-                element_chapter,
-                chapter_index,
-                depth,
-                out,
-            );
-        }
-        _ => {
-            let text = item_text(item, contents, anchors);
-            if !text.is_empty() {
-                out.push_str(&format!("<p{class}>{text}</p>"));
+            Some(SYM_TABLE_ROW) => self.table_row(item, depth, out),
+            Some(SYM_FOOTNOTE) => {
+                out.push_str(&format!("<aside{class} epub:type=\"footnote\">"));
+                let text = self.text(item);
+                if !text.is_empty() {
+                    out.push_str(&format!("<p>{text}</p>"));
+                }
+                self.children(item, depth, out);
+                out.push_str("</aside>");
             }
-            render_children(
-                item,
-                contents,
-                anchors,
-                resource_paths,
-                element_chapter,
-                chapter_index,
-                depth,
-                out,
-            );
+            Some(SYM_SIDEBAR) | Some(SYM_FIGURE) | Some(SYM_CONTAINER) => {
+                let tag = match typ {
+                    Some(SYM_SIDEBAR) => "aside",
+                    Some(SYM_FIGURE) => "figure",
+                    _ => "div",
+                };
+                out.push_str(&format!("<{tag}{class}>"));
+                let text = self.text(item);
+                if !text.is_empty() {
+                    out.push_str(&format!("<p>{text}</p>"));
+                }
+                self.children(item, depth, out);
+                out.push_str(&format!("</{tag}>"));
+            }
+            Some(SYM_INLINE) => {
+                out.push_str(&format!("<span{class}>"));
+                out.push_str(&self.text(item));
+                self.children(item, depth, out);
+                out.push_str("</span>");
+            }
+            Some(SYM_TEXT) | None => {
+                let heading = item
+                    .field(F_HEADING_LEVEL)
+                    .and_then(Ion::as_int)
+                    .filter(|level| (1..=6).contains(level));
+                let text = self.text(item);
+                if text.is_empty() {
+                    self.children(item, depth, out);
+                    return;
+                }
+                match heading {
+                    Some(level) => {
+                        out.push_str(&format!("<h{level}{class}>{text}</h{level}>"));
+                    }
+                    None => out.push_str(&format!("<p{class}>{text}</p>")),
+                }
+                self.children(item, depth, out);
+            }
+            _ => {
+                let text = self.text(item);
+                if !text.is_empty() {
+                    out.push_str(&format!("<p{class}>{text}</p>"));
+                }
+                self.children(item, depth, out);
+            }
         }
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn render_table_row(
-    row: &Ion,
-    contents: &HashMap<u64, Vec<String>>,
-    anchors: &HashMap<u64, String>,
-    resource_paths: &HashMap<u64, String>,
-    element_chapter: &mut HashMap<i64, usize>,
-    chapter_index: usize,
-    depth: usize,
-    out: &mut String,
-) {
-    if depth > 64 {
-        return;
-    }
-    if let Some(id) = row.field(F_ID).and_then(Ion::as_int) {
-        element_chapter.insert(id, chapter_index);
-    }
-    out.push_str("<tr>");
-    if let Some(cells) = row.field(F_CONTENT_LIST).and_then(Ion::as_list) {
-        for cell in cells.iter().take(1024) {
-            if let Some(id) = cell.field(F_ID).and_then(Ion::as_int) {
-                element_chapter.insert(id, chapter_index);
-            }
-            let header = cell.field(F_HEADER).is_some_and(|v| {
-                v.as_bool().unwrap_or(false) || v.as_int().is_some_and(|n| n != 0)
-            });
-            let tag = if header { "th" } else { "td" };
-            let class = cell
-                .field(F_STYLE)
-                .and_then(Ion::as_symbol)
-                .map(|style| format!(" class=\"kfx-s{style}\""))
-                .unwrap_or_default();
-            let mut attrs = String::new();
-            if let Some(span) = cell
-                .field(F_TABLE_COLUMN_SPAN)
-                .and_then(Ion::as_int)
-                .filter(|span| (2..=64).contains(span))
-            {
-                attrs.push_str(&format!(" colspan=\"{span}\""));
-            }
-            if let Some(span) = cell
-                .field(F_TABLE_ROW_SPAN)
-                .and_then(Ion::as_int)
-                .filter(|span| (2..=64).contains(span))
-            {
-                attrs.push_str(&format!(" rowspan=\"{span}\""));
-            }
-            out.push_str(&format!("<{tag}{class}{attrs}>"));
-            out.push_str(&item_text(cell, contents, anchors));
-            render_children(
-                cell,
-                contents,
-                anchors,
-                resource_paths,
-                element_chapter,
-                chapter_index,
-                depth + 1,
-                out,
-            );
-            out.push_str(&format!("</{tag}>"));
+    fn table_row(&mut self, row: &Ion, depth: usize, out: &mut String) {
+        if depth > 64 {
+            return;
         }
+        if let Some(id) = row.field(F_ID).and_then(Ion::as_int) {
+            self.element_chapter.insert(id, self.chapter_index);
+        }
+        out.push_str("<tr>");
+        if let Some(cells) = row.field(F_CONTENT_LIST).and_then(Ion::as_list) {
+            for cell in cells.iter().take(1024) {
+                if let Some(id) = cell.field(F_ID).and_then(Ion::as_int) {
+                    self.element_chapter.insert(id, self.chapter_index);
+                }
+                let header = cell.field(F_HEADER).is_some_and(|v| {
+                    v.as_bool().unwrap_or(false) || v.as_int().is_some_and(|n| n != 0)
+                });
+                let tag = if header { "th" } else { "td" };
+                let class = cell
+                    .field(F_STYLE)
+                    .and_then(Ion::as_symbol)
+                    .map(|style| format!(" class=\"kfx-s{style}\""))
+                    .unwrap_or_default();
+                let mut attrs = String::new();
+                if let Some(span) = cell
+                    .field(F_TABLE_COLUMN_SPAN)
+                    .and_then(Ion::as_int)
+                    .filter(|span| (2..=64).contains(span))
+                {
+                    attrs.push_str(&format!(" colspan=\"{span}\""));
+                }
+                if let Some(span) = cell
+                    .field(F_TABLE_ROW_SPAN)
+                    .and_then(Ion::as_int)
+                    .filter(|span| (2..=64).contains(span))
+                {
+                    attrs.push_str(&format!(" rowspan=\"{span}\""));
+                }
+                out.push_str(&format!("<{tag}{class}{attrs}>"));
+                out.push_str(&self.text(cell));
+                self.children(cell, depth + 1, out);
+                out.push_str(&format!("</{tag}>"));
+            }
+        }
+        out.push_str("</tr>");
     }
-    out.push_str("</tr>");
 }
 
 /// Text of one item with style events (inline styles and
@@ -2757,15 +2640,16 @@ mod tests {
         (id, typ, data)
     }
 
-    /// A PNG signature and IHDR that only carry a size: enough
-    /// for the size reader, and distinct per size.
+    /// A real, decodable PNG of the given size, so a size
+    /// identifies it and the layout can draw it.
     fn png_bytes(width: u32, height: u32) -> Vec<u8> {
-        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
-        bytes.extend(13u32.to_be_bytes());
-        bytes.extend(b"IHDR");
-        bytes.extend(width.to_be_bytes());
-        bytes.extend(height.to_be_bytes());
-        bytes.extend([8, 2, 0, 0, 0]);
+        let mut bytes = Vec::new();
+        image::RgbImage::from_pixel(width, height, image::Rgb([200, 30, 30]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
         bytes
     }
 
@@ -2920,6 +2804,149 @@ mod tests {
         }
     }
 
+    #[test]
+    fn chapter_images_resolve_against_the_chapter() {
+        let book = parse_kfx_book(&image_fixture()).unwrap();
+        let chapter = &book.chapters[0];
+        assert_eq!(chapter.href, "kfx/c0.xhtml");
+        for (src, key) in [
+            ("resource/rsrc1.jpg", "kfx/resource/rsrc1.jpg"),
+            ("resource/rsrc2.png", "kfx/resource/rsrc2.png"),
+        ] {
+            assert!(chapter.xhtml.contains(&format!("src=\"{src}\"")), "{src}");
+            // What the layout does with the `src`.
+            let resolved = crate::epub::resolve_href(&chapter.href, src);
+            assert_eq!(resolved, key);
+            assert!(book.image(&resolved).is_some());
+        }
+    }
+
+    #[test]
+    fn reflowable_chapter_images_are_drawn() {
+        let book = parse_kfx_book(&image_fixture()).unwrap();
+        let mut engine = crate::Engine::new();
+        let pages = engine
+            .layout(&book, &crate::LayoutSettings::default())
+            .unwrap();
+        let drawn = pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .filter(|item| matches!(item, crate::DisplayItem::Image(_)))
+            .count();
+        assert_eq!(drawn, 2);
+    }
+
+    /// A fixed-layout book of two images in two sections, with
+    /// a section with no storyline between them.
+    fn fixed_layout_fixture() -> Vec<u8> {
+        let mut entities = vec![
+            entity(
+                348,
+                T_BOOK_METADATA,
+                ion_struct(&[(
+                    F_CATEGORISED_METADATA,
+                    ion_list(&[ion_struct(&[(
+                        F_METADATA,
+                        ion_list(&[ion_struct(&[
+                            (F_KEY, ion_str("yj_fixed_layout")),
+                            (F_VALUE, ion_int(1)),
+                        ])]),
+                    )])]),
+                )]),
+            ),
+            entity(
+                348,
+                T_METADATA,
+                ion_struct(&[(
+                    F_READING_ORDERS,
+                    ion_list(&[ion_struct(&[(
+                        F_SECTIONS,
+                        ion_list(&[ion_sym(852), ion_sym(870), ion_sym(871)]),
+                    )])]),
+                )]),
+            ),
+        ];
+        for (section, story, resource) in [(852, 853, 855), (871, 872, 856)] {
+            entities.push(entity(
+                section,
+                T_SECTION,
+                ion_struct(&[
+                    (F_SECTION_NAME, ion_sym(section)),
+                    (
+                        F_PAGE_TEMPLATES,
+                        ion_list(&[ion_struct(&[(F_STORY_NAME, ion_sym(story))])]),
+                    ),
+                ]),
+            ));
+            entities.push(entity(
+                story,
+                T_STORYLINE,
+                ion_struct(&[
+                    (F_STORY_NAME, ion_sym(story)),
+                    (
+                        F_CONTENT_LIST,
+                        ion_list(&[image_item(900 + resource as i64, resource)]),
+                    ),
+                ]),
+            ));
+        }
+        // Section 870 points at a storyline that is not there.
+        entities.push(entity(
+            870,
+            T_SECTION,
+            ion_struct(&[
+                (F_SECTION_NAME, ion_sym(870)),
+                (
+                    F_PAGE_TEMPLATES,
+                    ion_list(&[ion_struct(&[(F_STORY_NAME, ion_sym(879))])]),
+                ),
+            ]),
+        ));
+        entities.extend([
+            resource_entity(855, "resource/rsrc1", "image/jpg"),
+            resource_entity(856, "resource/rsrc2", "image/png"),
+            raw_entity(859, &png_bytes(3, 4)),
+            raw_entity(858, &png_bytes(1, 2)),
+        ]);
+        container(
+            &[
+                "c0",
+                "story_c0",
+                "content_1",
+                "img_a",
+                "img_b",
+                "img_c",
+                "resource/rsrc1",
+                "resource/rsrc2",
+            ],
+            entities,
+            false,
+        )
+    }
+
+    #[test]
+    fn fixed_layout_pages_follow_the_images_in_reading_order() {
+        let book = parse_kfx_book(&fixed_layout_fixture()).unwrap();
+        assert!(book.fixed_layout);
+        // The section with no storyline leaves no chapter, and
+        // the chapter numbers count the chapters that exist.
+        assert_eq!(book.chapters.len(), 2);
+        assert_eq!(book.chapters[1].spine_index, 1);
+        let pages = &book.fixed_layout_pages;
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].href, "kfx/resource/rsrc1.jpg");
+        assert_eq!((pages[0].width, pages[0].height), (Some(1), Some(2)));
+        assert_eq!(pages[0].chapter_index, Some(0));
+        assert_eq!(pages[1].href, "kfx/resource/rsrc2.png");
+        assert_eq!((pages[1].width, pages[1].height), (Some(3), Some(4)));
+        assert_eq!(pages[1].chapter_index, Some(1));
+        assert_eq!(
+            pages[1].image.as_ref().map(|i| i.media_type.as_str()),
+            Some("image/png")
+        );
+        assert!(book.image(&pages[1].href).is_some());
+    }
+
     /// Print Replica: the embedded PDF is found through the
     /// same name-to-symbol pairing as an image, and a
     /// resource that is only an image next to it stays out.
@@ -2998,7 +3025,7 @@ mod tests {
     /// 範囲の検査をすり抜けて切り出しで落ちていた）。
     #[test]
     fn mutated_kfx_is_never_a_panic() {
-        let seeds = [fixture(false), image_fixture()];
+        let seeds = [fixture(false), image_fixture(), fixed_layout_fixture()];
         let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut next = move || {
             state ^= state << 13;
