@@ -382,9 +382,10 @@ impl Fonts {
         let image = rasteriser
             .get_image_uncached(system, key)
             .and_then(|image| {
-                if u64::from(image.placement.width) * u64::from(image.placement.height)
-                    > MAX_GLYPH_PIXELS
-                {
+                // An image with no pixels is an empty glyph, however it came about
+                // (a size so large that the rasteriser's box collapses to nothing).
+                let pixels = u64::from(image.placement.width) * u64::from(image.placement.height);
+                if pixels == 0 || pixels > MAX_GLYPH_PIXELS {
                     return None;
                 }
                 let kind = match image.content {
@@ -589,6 +590,33 @@ mod tests {
         // not a number is not a size either; whatever comes of it stays within the cap
         if let Some(image) = sized(f32::NAN) {
             assert!(u64::from(image.width) * u64::from(image.height) <= MAX_GLYPH_PIXELS);
+        }
+        // whatever the size, an image that comes back has pixels and stays within the cap
+        for size in [
+            0.0,
+            -1.0,
+            -200.0,
+            1.0,
+            5_000.0,
+            1e6,
+            1e10,
+            1e20,
+            1e30,
+            f32::MAX,
+            f32::MIN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ] {
+            if let Some(image) = sized(size) {
+                let pixels = u64::from(image.width) * u64::from(image.height);
+                assert!(
+                    pixels > 0 && pixels <= MAX_GLYPH_PIXELS,
+                    "size {size}: {}x{}",
+                    image.width,
+                    image.height
+                );
+            }
         }
         // refusing one size does not stop the others
         assert!(sized(200.0).is_some());
