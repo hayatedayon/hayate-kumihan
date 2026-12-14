@@ -150,16 +150,77 @@ body
 )
 }
 
+/// The most bytes of chapter text that looking up heading offsets may read
+/// over a whole chapter. Looking up one heading reads up to its text, or all
+/// the rest of the chapter when the text is not there (a heading with ruby
+/// reads differently from the plain text), so many headings that are not found
+/// add up to the headings × the chapter. After this many bytes, headings that
+/// come later get no offset (256 MiB: a book of 100,000 characters with 1,000 such
+/// headings reads 100 MB of it).
+const MAX_HEADING_SCAN_BYTES: usize = 1 << 28;
+
+/// Finds the headings of one chapter in its plain text, one after the other:
+/// each heading is searched for from the end of the one found before.
+struct HeadingFinder<'a> {
+    plain: &'a str,
+    /// Where the next search starts, in bytes and in characters.
+    from_byte: usize,
+    from_char: usize,
+    /// What may still be read.
+    budget: usize,
+}
+
+impl<'a> HeadingFinder<'a> {
+    fn new(plain: &'a str) -> Self {
+        Self::with_budget(plain, MAX_HEADING_SCAN_BYTES)
+    }
+
+    fn with_budget(plain: &'a str, budget: usize) -> Self {
+        Self {
+            plain,
+            from_byte: 0,
+            from_char: 0,
+            budget,
+        }
+    }
+
+    /// The character offset of the first `label` at or after the end of the
+    /// previous one found, or `None`. A heading that is not found does not move
+    /// the start.
+    fn find(&mut self, label: &str) -> Option<usize> {
+        let rest = &self.plain[self.from_byte..];
+        // Read no more than what is left of the budget.
+        let mut window = rest.len().min(self.budget);
+        while !rest.is_char_boundary(window) {
+            window -= 1;
+        }
+        let hit = rest[..window].find(label);
+        // `find` has read the text up to the match, or all of the window.
+        let read = hit.map_or(window, |at| at + label.len());
+        self.budget -= read.min(self.budget);
+        if hit.is_none() && window < rest.len() {
+            // The budget ran out before the end: nothing is searched any more.
+            self.budget = 0;
+        }
+        let at = hit?;
+        // Both sides are UTF-8, so a match always starts on a character boundary.
+        let offset = self.from_char + rest[..at].chars().count();
+        self.from_byte += at + label.len();
+        self.from_char = offset + label.chars().count();
+        Some(offset)
+    }
+}
+
 /// TOC from h1-h3 headings in one chapter, offsets resolved
 /// sequentially against the chapter plain text.
-fn heading_toc(book: &Book, href: &str) -> Vec<TocEntry> {
+pub(crate) fn heading_toc(book: &Book, href: &str) -> Vec<TocEntry> {
     let mut toc = Vec::new();
     let Some(chapter) = book.chapters.first() else {
         return toc;
     };
-    let plain: Vec<char> = crate::epub::chapter_plain_text(chapter).chars().collect();
+    let plain = crate::epub::chapter_plain_text(chapter);
+    let mut finder = HeadingFinder::new(&plain);
     let lower = chapter.xhtml.to_ascii_lowercase();
-    let mut search_from = 0usize;
     let mut pos = 0usize;
     while pos < lower.len() && toc.len() < 10_000 {
         let Some(rel) = lower[pos..].find("<h") else {
@@ -185,16 +246,7 @@ fn heading_toc(book: &Book, href: &str) -> Vec<TocEntry> {
         if label.is_empty() {
             continue;
         }
-        let label_chars: Vec<char> = label.chars().collect();
-        let offset = if label_chars.len() > plain.len() {
-            None
-        } else {
-            (search_from..=plain.len() - label_chars.len())
-                .find(|&i| plain[i..i + label_chars.len()] == label_chars[..])
-        };
-        if let Some(offset) = offset {
-            search_from = offset + label_chars.len();
-        }
+        let offset = finder.find(&label);
         toc.push(TocEntry {
             label,
             href: href.to_string(),
@@ -4024,6 +4076,125 @@ mod tests {
         assert!(open_bytes(b"plain text", Format::Kfx).is_err());
     }
     use std::io::Write;
+
+    // ---- heading_toc: 探し方を線形にする前の実装と、同じ目次になること ----
+
+    /// 線形の探し方にする前の、1 文字ずつずらして比べる実装。
+    fn heading_offsets_reference(plain: &str, labels: &[String]) -> Vec<Option<usize>> {
+        let plain: Vec<char> = plain.chars().collect();
+        let mut search_from = 0usize;
+        let mut out = Vec::new();
+        for label in labels {
+            let label_chars: Vec<char> = label.chars().collect();
+            let offset = if label_chars.len() > plain.len() {
+                None
+            } else {
+                (search_from..=plain.len() - label_chars.len())
+                    .find(|&i| plain[i..i + label_chars.len()] == label_chars[..])
+            };
+            if let Some(offset) = offset {
+                search_from = offset + label_chars.len();
+            }
+            out.push(offset);
+        }
+        out
+    }
+
+    #[test]
+    fn heading_finder_agrees_with_the_one_character_at_a_time_search() {
+        // 小さな文字の集合から、くり返しと重なりの多い本文と見出しを作る。
+        let alphabet = ['a', 'b', 'あ', '漢', 'é', '\u{1F600}'];
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..400 {
+            let plain: String = (0..next(60))
+                .map(|_| alphabet[next(alphabet.len())])
+                .collect();
+            let labels: Vec<String> = (0..next(8))
+                .map(|_| {
+                    (0..1 + next(5))
+                        .map(|_| alphabet[next(alphabet.len())])
+                        .collect()
+                })
+                .collect();
+            let expected = heading_offsets_reference(&plain, &labels);
+            let mut finder = HeadingFinder::new(&plain);
+            let got: Vec<Option<usize>> = labels.iter().map(|l| finder.find(l)).collect();
+            assert_eq!(got, expected, "plain={plain:?} labels={labels:?}");
+        }
+    }
+
+    #[test]
+    fn heading_toc_keeps_its_offsets() {
+        let html =
+            "<html><body><h1>第一章</h1><p>はじめ。</p><h2><ruby>節<rt>ふ</rt></ruby></h2><p>つづき。</p>\
+<h2>さいご</h2><p>おわり。</p><h3>第一章</h3><h2></h2><h4>見出しでない</h4></body></html>";
+        let book = parse_html_book(html, "hint");
+        let got: Vec<(&str, usize, Option<usize>)> = book
+            .toc
+            .iter()
+            .map(|e| (e.label.as_str(), e.level, e.char_offset.map(|o| o.get())))
+            .collect();
+        // 「節ふ」は本文に無い（ルビの読みは本文に入らない）ので位置が無く、
+        // 位置が無い見出しは、次の見出しを探す出発点を動かさない。
+        assert_eq!(
+            got,
+            vec![
+                ("第一章", 0, Some(0)),
+                ("節ふ", 1, None),
+                ("さいご", 1, Some(16)),
+                ("第一章", 2, Some(25)),
+            ]
+        );
+        // 1 文字ずつ探していた実装と同じ位置になる。
+        let plain = crate::epub::chapter_plain_text(&book.chapters[0]);
+        let labels: Vec<String> = book.toc.iter().map(|e| e.label.clone()).collect();
+        let expected = heading_offsets_reference(&plain, &labels);
+        let actual: Vec<Option<usize>> = book
+            .toc
+            .iter()
+            .map(|e| e.char_offset.map(|o| o.get()))
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn heading_finder_stops_reading_when_its_budget_is_used_up() {
+        let plain = "a".repeat(1000) + "bc";
+        // 1 つ目は見つからず、残り全部の 1002 バイトを読む。
+        let mut finder = HeadingFinder::with_budget(&plain, 1500);
+        assert_eq!(finder.find("zz"), None);
+        // 2 つ目は見つかるが、読む量がもう足りないので探さない。
+        assert_eq!(finder.find("bc"), None);
+        // 予算が足りていれば見つかる。
+        let mut finder = HeadingFinder::with_budget(&plain, 5000);
+        assert_eq!(finder.find("zz"), None);
+        assert_eq!(finder.find("bc"), Some(1000));
+    }
+
+    /// 見出しの数が多く、どれも本文に見つからない入力でも、探す量に上限があるので終わる。
+    #[test]
+    fn many_headings_that_are_not_in_the_text_do_not_make_the_toc_quadratic() {
+        let mut html = String::from("<html><body>");
+        for i in 0..2000 {
+            html.push_str(&format!("<h1><ruby>a<rt>zz</rt></ruby>q{i}</h1>"));
+        }
+        html.push_str(&format!("<p>{}</p></body></html>", "a".repeat(200_000)));
+        let start = std::time::Instant::now();
+        let book = parse_html_book(&html, "hint");
+        assert_eq!(book.toc.len(), 2000);
+        assert!(book.toc.iter().all(|e| e.char_offset.is_none()));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "{:?}",
+            start.elapsed()
+        );
+    }
 
     #[test]
     fn html_book_title_style_toc() {
