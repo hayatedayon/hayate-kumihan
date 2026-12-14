@@ -24,6 +24,7 @@
 //! generated content) aligns to the nearest following match.
 
 use crate::epub::{chapter_plain_text, decode_entities, Chapter};
+use crate::location::{CharOffset, Utf16Offset};
 
 const HIDDEN: [&str; 5] = ["rt", "rp", "script", "style", "title"];
 const LOOKAHEAD: usize = 128;
@@ -256,6 +257,7 @@ pub struct TextPositionMap {
 }
 
 impl TextPositionMap {
+    /// The map for one chapter, built from its XHTML.
     pub fn new(chapter: &Chapter) -> Self {
         crate::epub::guarded(
             || Self::from_texts(String::new(), String::new()),
@@ -263,6 +265,7 @@ impl TextPositionMap {
         )
     }
 
+    /// The map from the two texts of a chapter, as the core and Hayate Reader count them.
     pub fn from_texts(core_text: String, reader_text: String) -> Self {
         let core: Vec<char> = core_text.chars().collect();
         let reader: Vec<char> = reader_text.chars().collect();
@@ -341,27 +344,29 @@ impl TextPositionMap {
         }
     }
 
+    /// The plain text of the chapter as this crate counts it.
     pub fn core_text(&self) -> &str {
         &self.core_text
     }
 
+    /// The plain text of the chapter as Hayate Reader counts it.
     pub fn reader_text(&self) -> &str {
         &self.reader_text
     }
 
     /// Core char offset -> Reader UTF-16 offset (clamped).
-    pub fn core_to_reader(&self, core_offset: usize) -> usize {
-        self.core_to_reader[core_offset.min(self.core_to_reader.len() - 1)]
+    pub fn core_to_reader(&self, core_offset: CharOffset) -> Utf16Offset {
+        Utf16Offset(self.core_to_reader[core_offset.get().min(self.core_to_reader.len() - 1)])
     }
 
     /// Reader UTF-16 offset -> core char offset (clamped; an
     /// offset inside a surrogate pair maps to that character).
-    pub fn reader_to_core(&self, reader_utf16: usize) -> usize {
-        let idx = match self.reader_char_utf16.binary_search(&reader_utf16) {
+    pub fn reader_to_core(&self, reader_utf16: Utf16Offset) -> CharOffset {
+        let idx = match self.reader_char_utf16.binary_search(&reader_utf16.get()) {
             Ok(i) => i,
             Err(i) => i.saturating_sub(1),
         };
-        self.reader_char_to_core[idx.min(self.reader_char_to_core.len() - 1)]
+        CharOffset(self.reader_char_to_core[idx.min(self.reader_char_to_core.len() - 1)])
     }
 }
 
@@ -392,12 +397,15 @@ mod tests {
         // Core offset of 海 (after the inserted newline) maps
         // past the Reader whitespace; 𐮷 is 2 UTF-16 units.
         let core_sea = map.core_text().chars().position(|c| c == '海').unwrap();
-        assert_eq!(map.core_to_reader(core_sea), 9);
-        assert_eq!(map.reader_to_core(9), core_sea);
+        assert_eq!(map.core_to_reader(CharOffset(core_sea)), Utf16Offset(9));
+        assert_eq!(map.reader_to_core(Utf16Offset(9)), CharOffset(core_sea));
         let core_after = core_sea + 2; // 海𐮷
-        assert_eq!(map.core_to_reader(core_after), 12);
-        assert_eq!(map.reader_to_core(11), core_sea + 1); // inside surrogate pair
-        assert_eq!(map.reader_to_core(12), core_after);
+        assert_eq!(map.core_to_reader(CharOffset(core_after)), Utf16Offset(12));
+        assert_eq!(
+            map.reader_to_core(Utf16Offset(11)),
+            CharOffset(core_sea + 1)
+        ); // inside surrogate pair
+        assert_eq!(map.reader_to_core(Utf16Offset(12)), CharOffset(core_after));
     }
 
     #[test]
@@ -409,8 +417,8 @@ mod tests {
         let map = TextPositionMap::new(&ch);
         assert_eq!(map.core_text(), "前後");
         // 「後」はコメントの後ろ。Reader の位置 1 が core の文字 1 に当たる。
-        assert_eq!(map.reader_to_core(1), 1);
-        assert_eq!(map.core_to_reader(1), 1);
+        assert_eq!(map.reader_to_core(Utf16Offset(1)), CharOffset(1));
+        assert_eq!(map.core_to_reader(CharOffset(1)), Utf16Offset(1));
     }
 
     #[test]
@@ -440,7 +448,7 @@ mod tests {
         assert_eq!(map.reader_text(), "A\nB");
         // Core text keeps no newlines inside `pre`: Reader offset 2 is `B`.
         assert_eq!(map.core_text(), "AB");
-        assert_eq!(map.reader_to_core(2), 1);
+        assert_eq!(map.reader_to_core(Utf16Offset(2)), CharOffset(1));
     }
 
     #[test]

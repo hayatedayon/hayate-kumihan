@@ -7,7 +7,7 @@
 
 use crate::display::Page;
 use crate::epub::{chapter_plain_text, Book, NonLinear};
-use crate::{LayoutSettings, WritingMode};
+use crate::{CharOffset, Color, LayoutSettings, WritingMode};
 
 // ---------------------------------------------------------------- spread
 
@@ -15,8 +15,11 @@ use crate::{LayoutSettings, WritingMode};
 /// right-to-left (first page on the right); horizontal books
 /// open left-to-right.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SpreadDirection {
+    /// The first page is on the right.
     RightToLeft,
+    /// The first page is on the left.
     LeftToRight,
 }
 
@@ -32,13 +35,17 @@ impl SpreadDirection {
 
 /// Parameters for [`spread_layout`].
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct SpreadOptions {
+    /// Width of one page.
     pub page_width: f32,
+    /// Height of one page.
     pub page_height: f32,
     /// Gap between the two pages at the gutter.
     pub gutter: f32,
     /// Show the first page (cover) alone before pairing starts.
     pub cover_alone: bool,
+    /// Which side the first page is on.
     pub direction: SpreadDirection,
 }
 
@@ -57,22 +64,33 @@ impl Default for SpreadOptions {
 /// One page placed inside a spread (spread-space coordinates,
 /// origin top-left, total width `2 * page_width + gutter`).
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct SpreadPlacement {
+    /// Index of the page in the laid-out page list.
     pub page_index: usize,
     /// True when the page sits on the left half.
     pub left: bool,
+    /// Left edge in spread coordinates.
     pub x: f32,
+    /// Top edge in spread coordinates.
     pub y: f32,
+    /// Width.
     pub w: f32,
+    /// Height.
     pub h: f32,
 }
 
 /// One spread: up to two facing pages.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct Spread {
+    /// Index of the spread, counted from 0.
     pub index: usize,
+    /// Page shown on the left, if any.
     pub left_page: Option<usize>,
+    /// Page shown on the right, if any.
     pub right_page: Option<usize>,
+    /// The pages of the spread with their positions.
     pub placements: Vec<SpreadPlacement>,
 }
 
@@ -143,9 +161,12 @@ pub fn spread_for_page(spreads: &[Spread], page_index: usize) -> Option<usize> {
 
 /// Reading position expressed as fractions and remaining counts.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct ReadingProgress {
+    /// Chapter of the position.
     pub chapter_index: usize,
-    pub char_offset: usize,
+    /// Character offset of the position in the chapter.
+    pub char_offset: CharOffset,
     /// 0.0..=1.0 within the chapter.
     pub chapter_fraction: f32,
     /// 0.0..=1.0 across the whole book (the chapters in the
@@ -155,9 +176,11 @@ pub struct ReadingProgress {
     pub chars_before: usize,
     /// Total characters in the chapters of the reading flow.
     pub total_chars: usize,
+    /// Characters after the position in the reading flow.
     pub remaining_chars: usize,
     /// Page containing the position, when pages were supplied.
     pub page_index: Option<usize>,
+    /// Pages in the book, when pages were supplied.
     pub total_pages: Option<usize>,
     /// Pages after the current one.
     pub remaining_pages: Option<usize>,
@@ -172,7 +195,7 @@ pub struct ReadingProgress {
 pub fn reading_progress(
     book: &Book,
     chapter_index: usize,
-    char_offset: usize,
+    char_offset: CharOffset,
     pages: Option<&[Page]>,
 ) -> ReadingProgress {
     reading_progress_with(
@@ -194,7 +217,7 @@ pub fn reading_progress(
 pub fn reading_progress_with(
     book: &Book,
     chapter_index: usize,
-    char_offset: usize,
+    char_offset: CharOffset,
     pages: Option<&[Page]>,
     non_linear: NonLinear,
 ) -> ReadingProgress {
@@ -203,7 +226,7 @@ pub fn reading_progress_with(
         .get(chapter_index)
         .map(|c| chapter_plain_text(c).chars().count())
         .unwrap_or(0);
-    let char_offset = char_offset.min(chapter_len);
+    let char_offset = char_offset.min(CharOffset(chapter_len));
     let mut chars_before = 0usize;
     let mut total_chars = 0usize;
     for (i, chapter) in book.chapters.iter().enumerate() {
@@ -222,7 +245,7 @@ pub fn reading_progress_with(
         .map(|c| non_linear.includes(c))
         .unwrap_or(false);
     if current_linear {
-        chars_before += char_offset;
+        chars_before += char_offset.get();
     }
     let (page_index, total_pages, remaining_pages) = match pages {
         Some(pages) if !pages.is_empty() => {
@@ -243,7 +266,7 @@ pub fn reading_progress_with(
         chapter_index,
         char_offset,
         chapter_fraction: if chapter_len > 0 {
-            char_offset as f32 / chapter_len as f32
+            char_offset.get() as f32 / chapter_len as f32
         } else {
             0.0
         },
@@ -265,6 +288,7 @@ pub fn reading_progress_with(
 
 /// Where a page label came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PageLabelSource {
     /// Print page number from the EPUB page-list (incremented
     /// numerically between listed breaks when possible).
@@ -276,11 +300,15 @@ pub enum PageLabelSource {
 
 /// Display label for one laid-out page.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct PageLabel {
+    /// Index of the page in the laid-out page list.
     pub page_index: usize,
+    /// The label to show.
     pub label: String,
     /// The page-list label this derives from, when any.
     pub print_label: Option<String>,
+    /// Where the label came from.
     pub source: PageLabelSource,
 }
 
@@ -290,13 +318,13 @@ pub struct PageLabel {
 pub fn page_labels(book: &Book, pages: &[Page]) -> Vec<PageLabel> {
     crate::epub::guarded_default(|| {
         // (chapter, offset, label) in document order.
-        let mut breaks: Vec<(usize, usize, String)> = book
+        let mut breaks: Vec<(usize, CharOffset, String)> = book
             .page_list
             .iter()
             .filter_map(|entry| {
                 Some((
                     entry.chapter_index?,
-                    entry.char_offset.unwrap_or(0),
+                    entry.char_offset.unwrap_or(CharOffset(0)),
                     entry.label.clone(),
                 ))
             })
@@ -367,10 +395,15 @@ fn increment_label(label: &str, delta: usize) -> Option<String> {
 
 /// Built-in colour themes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ThemePreset {
+    /// Dark text on white.
     White,
+    /// Brown text on a warm paper colour.
     Sepia,
+    /// Light text on a dark grey.
     Dark,
+    /// Grey text on black.
     Black,
 }
 
@@ -378,48 +411,56 @@ pub enum ThemePreset {
 /// apply to [`LayoutSettings`]; `link`/`highlight` are for the
 /// host's own chrome and marker colours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Theme {
+    /// Name of the theme, for display.
     pub name: &'static str,
-    pub text: [u8; 4],
-    pub background: [u8; 4],
-    pub link: [u8; 4],
-    pub highlight: [u8; 4],
+    /// Text colour.
+    pub text: Color,
+    /// Page background colour.
+    pub background: Color,
+    /// Link colour.
+    pub link: Color,
+    /// Highlight (marker) colour.
+    pub highlight: Color,
 }
 
 impl ThemePreset {
+    /// The colours of this preset.
     pub fn theme(self) -> Theme {
         match self {
             ThemePreset::White => Theme {
                 name: "white",
-                text: [26, 26, 26, 255],
-                background: [255, 255, 255, 255],
-                link: [6, 69, 173, 255],
-                highlight: [255, 235, 120, 255],
+                text: Color::rgba(26, 26, 26, 255),
+                background: Color::rgba(255, 255, 255, 255),
+                link: Color::rgba(6, 69, 173, 255),
+                highlight: Color::rgba(255, 235, 120, 255),
             },
             ThemePreset::Sepia => Theme {
                 name: "sepia",
-                text: [62, 47, 35, 255],
-                background: [244, 236, 216, 255],
-                link: [122, 74, 33, 255],
-                highlight: [240, 210, 140, 255],
+                text: Color::rgba(62, 47, 35, 255),
+                background: Color::rgba(244, 236, 216, 255),
+                link: Color::rgba(122, 74, 33, 255),
+                highlight: Color::rgba(240, 210, 140, 255),
             },
             ThemePreset::Dark => Theme {
                 name: "dark",
-                text: [232, 232, 232, 255],
-                background: [26, 26, 30, 255],
-                link: [138, 180, 248, 255],
-                highlight: [120, 100, 40, 255],
+                text: Color::rgba(232, 232, 232, 255),
+                background: Color::rgba(26, 26, 30, 255),
+                link: Color::rgba(138, 180, 248, 255),
+                highlight: Color::rgba(120, 100, 40, 255),
             },
             ThemePreset::Black => Theme {
                 name: "black",
-                text: [204, 204, 204, 255],
-                background: [0, 0, 0, 255],
-                link: [120, 160, 230, 255],
-                highlight: [90, 76, 30, 255],
+                text: Color::rgba(204, 204, 204, 255),
+                background: Color::rgba(0, 0, 0, 255),
+                link: Color::rgba(120, 160, 230, 255),
+                highlight: Color::rgba(90, 76, 30, 255),
             },
         }
     }
 
+    /// Every preset, in the order a picker would list them.
     pub fn all() -> [ThemePreset; 4] {
         [
             ThemePreset::White,
@@ -438,11 +479,28 @@ impl ThemePreset {
 }
 
 impl Theme {
+    /// A custom theme. Colours are RGBA.
+    pub fn new(
+        name: &'static str,
+        text: Color,
+        background: Color,
+        link: Color,
+        highlight: Color,
+    ) -> Self {
+        Self {
+            name,
+            text,
+            background,
+            link,
+            highlight,
+        }
+    }
+
     /// Apply text/background colours to layout settings,
     /// overriding book CSS colours so the theme is coherent.
     pub fn apply(&self, settings: &mut LayoutSettings) {
-        settings.text_color = Some(self.text);
-        settings.background_color = Some(self.background);
+        settings.text_color = Some(self.text.to_array().into());
+        settings.background_color = Some(self.background.to_array().into());
         settings.override_css_color = true;
     }
 }
@@ -453,10 +511,15 @@ impl Theme {
 /// as one set, so a host's "small / standard / large" picker
 /// stays coherent instead of scaling one value alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TypographyPreset {
+    /// The smallest size.
     Small,
+    /// The default size.
     Standard,
+    /// A larger size.
     Large,
+    /// The largest size.
     ExtraLarge,
 }
 
@@ -465,15 +528,20 @@ pub enum TypographyPreset {
 /// the actual page width so the same preset reads the same on
 /// a phone-sized page and a desktop-sized one.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct Typography {
+    /// Name of the set, for display.
     pub name: &'static str,
+    /// Font size at the reference page size.
     pub font_size: f32,
     /// Line pitch as a multiple of the font size.
     pub line_pitch_ratio: f32,
+    /// Page margin at the reference page size.
     pub margin: f32,
 }
 
 impl TypographyPreset {
+    /// The size, line pitch and margin of this preset.
     pub fn typography(self) -> Typography {
         match self {
             TypographyPreset::Small => Typography {
@@ -503,6 +571,7 @@ impl TypographyPreset {
         }
     }
 
+    /// Every preset, in the order a picker would list them.
     pub fn all() -> [TypographyPreset; 4] {
         [
             TypographyPreset::Small,
@@ -522,6 +591,16 @@ impl TypographyPreset {
 }
 
 impl Typography {
+    /// A custom typography set (see the field docs for the units).
+    pub fn new(name: &'static str, font_size: f32, line_pitch_ratio: f32, margin: f32) -> Self {
+        Self {
+            name,
+            font_size,
+            line_pitch_ratio,
+            margin,
+        }
+    }
+
     /// Apply font size, line pitch and margin to layout
     /// settings, scaled by page width against the 1200px
     /// reference. Page size, writing mode, theme colours and
@@ -534,52 +613,21 @@ impl Typography {
     }
 }
 
-// ---------------------------------------------------------------- anchor
-
-/// A reading position that survives re-layout: chapter + char
-/// offset, independent of font size, margin and page size.
-/// Capture it before changing settings, then find the page
-/// containing it in the new layout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReadingAnchor {
-    pub chapter_index: usize,
-    pub char_offset: usize,
-}
-
-impl ReadingAnchor {
-    pub fn new(chapter_index: usize, char_offset: usize) -> Self {
-        Self {
-            chapter_index,
-            char_offset,
-        }
-    }
-
-    /// Anchor at the first character of a laid-out page.
-    pub fn at_page(pages: &[Page], page_index: usize) -> Option<Self> {
-        pages.get(page_index).map(|page| Self {
-            chapter_index: page.chapter_index,
-            char_offset: page.char_start,
-        })
-    }
-
-    /// Page containing this anchor in a (re-)layout, clamped to
-    /// the chapter's first/last page when the offset falls
-    /// outside (e.g. the book changed under a saved position).
-    pub fn page_in(&self, pages: &[Page]) -> Option<usize> {
-        crate::page_for_offset(pages, self.chapter_index, self.char_offset)
-    }
-}
-
 // ---------------------------------------------------------------- speech
 
 /// One sentence of chapter text for text-to-speech, with char
 /// offsets into the chapter plain text so the host can
 /// highlight while speaking.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct SpeechSegment {
+    /// Chapter of the sentence.
     pub chapter_index: usize,
-    pub char_start: usize,
-    pub char_end: usize,
+    /// Offset of the first character.
+    pub char_start: CharOffset,
+    /// Offset after the last character.
+    pub char_end: CharOffset,
+    /// The sentence.
     pub text: String,
 }
 
@@ -620,8 +668,8 @@ pub fn speech_segments_text(plain: &str, chapter_index: usize) -> Vec<SpeechSegm
             if from < to {
                 segments.push(SpeechSegment {
                     chapter_index,
-                    char_start: from,
-                    char_end: to,
+                    char_start: CharOffset(from),
+                    char_end: CharOffset(to),
                     text: chars[from..to].iter().collect(),
                 });
             }
@@ -683,17 +731,26 @@ pub fn speech_segments_text(plain: &str, chapter_index: usize) -> Vec<SpeechSegm
 
 /// Selection plus surrounding context for dictionary lookup.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct DictionaryContext {
+    /// Chapter of the selection.
     pub chapter_index: usize,
-    pub selection_start: usize,
-    pub selection_end: usize,
+    /// Offset of the first selected character.
+    pub selection_start: CharOffset,
+    /// Offset after the last selected character.
+    pub selection_end: CharOffset,
+    /// The selected text.
     pub selected: String,
+    /// Text just before the selection (within the context window).
     pub before: String,
+    /// Text just after the selection (within the context window).
     pub after: String,
     /// `before + selected + after`.
     pub context: String,
-    pub context_start: usize,
-    pub context_end: usize,
+    /// Offset of the first character of `context`.
+    pub context_start: CharOffset,
+    /// Offset after the last character of `context`.
+    pub context_end: CharOffset,
 }
 
 /// Context around a selection (`char_start..char_end` in one
@@ -703,16 +760,16 @@ pub struct DictionaryContext {
 pub fn dictionary_context(
     book: &Book,
     chapter_index: usize,
-    char_start: usize,
-    char_end: usize,
+    char_start: CharOffset,
+    char_end: CharOffset,
     context_chars: usize,
 ) -> Option<DictionaryContext> {
     crate::epub::guarded_default(|| {
         let chapter = book.chapters.get(chapter_index)?;
         let plain: Vec<char> = chapter_plain_text(chapter).chars().collect();
         let (lo, hi) = (
-            char_start.min(char_end).min(plain.len()),
-            char_start.max(char_end).min(plain.len()),
+            char_start.min(char_end).get().min(plain.len()),
+            char_start.max(char_end).get().min(plain.len()),
         );
         let context_start = lo.saturating_sub(context_chars);
         let context_end = (hi + context_chars).min(plain.len());
@@ -721,14 +778,14 @@ pub fn dictionary_context(
         let after: String = plain[hi..context_end].iter().collect();
         Some(DictionaryContext {
             chapter_index,
-            selection_start: lo,
-            selection_end: hi,
+            selection_start: CharOffset(lo),
+            selection_end: CharOffset(hi),
             context: format!("{before}{selected}{after}"),
             selected,
             before,
             after,
-            context_start,
-            context_end,
+            context_start: CharOffset(context_start),
+            context_end: CharOffset(context_end),
         })
     })
 }
@@ -742,9 +799,13 @@ pub fn dictionary_context(
 /// long enough to read but not so long the reader was away,
 /// and only at plausible speeds.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct ReadingPace {
+    /// Characters read per minute.
     pub chars_per_minute: f32,
+    /// Average characters per page turn.
     pub chars_per_page: f32,
+    /// How many page turns the pace is learned from.
     pub samples: u64,
 }
 
@@ -819,6 +880,7 @@ impl ReadingPace {
         true
     }
 
+    /// Whether the pace is learned from the reader's own page turns, not the assumed default.
     pub fn is_learned(&self) -> bool {
         self.samples >= PACE_PAGES_TO_LEARN
     }
@@ -878,7 +940,7 @@ pub const MORE_COMPONENT_CONTRAST: f32 = 4.5;
 
 /// WCAG relative luminance of an RGBA colour, 0 (black) to
 /// 1 (white). Alpha is ignored: theme colours are opaque.
-pub fn relative_luminance(color: [u8; 4]) -> f32 {
+pub fn relative_luminance(color: Color) -> f32 {
     let channel = |value: u8| {
         let s = value as f32 / 255.0;
         if s <= 0.03928 {
@@ -887,11 +949,11 @@ pub fn relative_luminance(color: [u8; 4]) -> f32 {
             ((s + 0.055) / 1.055).powf(2.4)
         }
     };
-    0.2126 * channel(color[0]) + 0.7152 * channel(color[1]) + 0.0722 * channel(color[2])
+    0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
 }
 
 /// WCAG contrast ratio between two colours, 1 to 21.
-pub fn contrast_ratio(a: [u8; 4], b: [u8; 4]) -> f32 {
+pub fn contrast_ratio(a: Color, b: Color) -> f32 {
     let (light, dark) = {
         let (x, y) = (relative_luminance(a), relative_luminance(b));
         if x >= y {
@@ -905,7 +967,7 @@ pub fn contrast_ratio(a: [u8; 4], b: [u8; 4]) -> f32 {
 
 /// Whether light text and dark native controls suit this
 /// background.
-pub fn is_dark_background(color: [u8; 4]) -> bool {
+pub fn is_dark_background(color: Color) -> bool {
     relative_luminance(color) < 0.4
 }
 
@@ -934,6 +996,7 @@ impl Theme {
 /// settings. The host turns this into a concrete
 /// `page_width`; the core only carries the choice in presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PageWidthMode {
     /// The book's own shape.
     Book,
@@ -948,21 +1011,61 @@ pub enum PageWidthMode {
 /// switching presets never changes brightness or per-book
 /// choices. Lengths are in the host's display units.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct DisplayValues {
+    /// Font family name.
     pub font_family: String,
     /// Installed-font family chosen on this device; wins over
     /// `font_family` when non-empty.
     pub custom_font: String,
+    /// Font size.
     pub font_size: f32,
     /// Line height as a multiple of the font size.
     pub line_height: f32,
     /// Extra letter spacing in em.
     pub letter_spacing_em: f32,
+    /// Page margin.
     pub margin: f32,
+    /// Gutter between the two pages of a spread.
     pub gutter: f32,
+    /// How wide a page is.
     pub page_width: PageWidthMode,
+    /// Whether to show two pages side by side.
     pub spread: bool,
+    /// Whether ruby readings are shown.
     pub show_ruby: bool,
+}
+
+impl Default for DisplayValues {
+    /// Hayate Reader's initial display values: the book's own
+    /// font, 18 px text at line height 1.8, 32 px margins, no
+    /// gutter, the book's page width, single pages, ruby shown.
+    fn default() -> Self {
+        Self {
+            font_family: String::new(),
+            custom_font: String::new(),
+            font_size: 18.0,
+            line_height: 1.8,
+            letter_spacing_em: 0.0,
+            margin: 32.0,
+            gutter: 0.0,
+            page_width: PageWidthMode::Book,
+            spread: false,
+            show_ruby: true,
+        }
+    }
+}
+
+impl DisplayPreset {
+    /// A named preset. Use [`normalize_display_preset_name`] on
+    /// `name` first when it comes from user input.
+    pub fn new(id: impl Into<String>, name: impl Into<String>, values: DisplayValues) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            values,
+        }
+    }
 }
 
 impl DisplayValues {
@@ -999,9 +1102,13 @@ impl DisplayValues {
 /// narrow margins; "technical": sans, single page, wide
 /// line height).
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct DisplayPreset {
+    /// Stable identifier of the preset.
     pub id: String,
+    /// Name to show.
     pub name: String,
+    /// The values the preset sets.
     pub values: DisplayValues,
 }
 
@@ -1066,6 +1173,7 @@ pub fn overwrite_display_preset(
     }
 }
 
+/// Remove the preset with `id`. Returns whether one was removed.
 pub fn delete_display_preset(presets: &mut Vec<DisplayPreset>, id: &str) -> bool {
     let before = presets.len();
     presets.retain(|preset| preset.id != id);
@@ -1101,13 +1209,13 @@ pub fn tidy_excerpt(text: &str, max_chars: usize) -> String {
 /// The words a page starts with, from a character offset in
 /// its chapter, for telling bookmarks apart in a list.
 /// Ruby readings are excluded, as in every offset here.
-pub fn page_excerpt(book: &Book, chapter_index: usize, char_offset: usize) -> String {
+pub fn page_excerpt(book: &Book, chapter_index: usize, char_offset: CharOffset) -> String {
     crate::epub::guarded_default(|| {
         let Some(chapter) = book.chapters.get(chapter_index) else {
             return String::new();
         };
         let plain = chapter_plain_text(chapter);
-        let rest: String = plain.chars().skip(char_offset).collect();
+        let rest: String = plain.chars().skip(char_offset.get()).collect();
         tidy_excerpt(&rest, MAX_EXCERPT_CHARS)
     })
 }
@@ -1157,7 +1265,11 @@ pub fn is_weak_heading_label(label: &str) -> bool {
 /// contents label, with its parent prepended when the label
 /// only numbers the section (「上 › 五」), capped like the
 /// host's bookmark labels.
-pub fn bookmark_heading(book: &Book, chapter_index: usize, char_offset: usize) -> Option<String> {
+pub fn bookmark_heading(
+    book: &Book,
+    chapter_index: usize,
+    char_offset: CharOffset,
+) -> Option<String> {
     crate::epub::guarded_default(|| {
         let path = crate::catalog::toc_path_at(book, chapter_index, char_offset);
         let label = path.last()?.label.trim().to_string();
@@ -1306,9 +1418,11 @@ pub fn joins_spread(mode: WritingMode, gutter: f32) -> bool {
 /// the measured chapters), so the total settles as layout
 /// catches up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BookPosition {
+#[non_exhaustive]
+pub struct PageProgress {
     /// Page in the whole book, 0-based, clamped into range.
     pub current_page: usize,
+    /// Pages in the whole book (measured, or estimated while `is_page_count_complete` is false).
     pub total_pages: usize,
     /// False while any chapter count is still an estimate.
     pub is_page_count_complete: bool,
@@ -1338,7 +1452,7 @@ pub fn compute_book_position(
     total_chapters: usize,
     chapter_index: usize,
     page_in_chapter: usize,
-) -> BookPosition {
+) -> PageProgress {
     let estimate = estimate_pages_per_chapter(counts);
     let mut total_pages = 0usize;
     let mut current_page = page_in_chapter;
@@ -1354,7 +1468,7 @@ pub fn compute_book_position(
         }
         total_pages += count;
     }
-    BookPosition {
+    PageProgress {
         current_page: current_page.min(total_pages.saturating_sub(1)),
         total_pages,
         is_page_count_complete: total_chapters > 0 && measured_chapters == total_chapters,
@@ -1390,6 +1504,7 @@ pub fn locate_book_page(
 mod tests {
     use super::*;
     use crate::epub::{Chapter, TocEntry};
+    use crate::BookPosition;
 
     fn book_with_chapters(texts: &[&str]) -> Book {
         Book {
@@ -1416,8 +1531,8 @@ mod tests {
             items: Vec::new(),
             links: Vec::new(),
             chapter_index,
-            char_start,
-            char_end,
+            char_start: CharOffset(char_start),
+            char_end: CharOffset(char_end),
             vertical: true,
             background: None,
         }
@@ -1483,7 +1598,7 @@ mod tests {
     fn progress_fractions_and_remaining() {
         let book = book_with_chapters(&["あいうえお", "かきくけこさしすせそ"]);
         let pages = vec![page(0, 0, 5), page(1, 0, 5), page(1, 5, 10)];
-        let progress = reading_progress(&book, 1, 5, Some(&pages));
+        let progress = reading_progress(&book, 1, CharOffset(5), Some(&pages));
         assert_eq!(progress.total_chars, 15);
         assert_eq!(progress.chars_before, 10);
         assert_eq!(progress.remaining_chars, 5);
@@ -1506,7 +1621,7 @@ mod tests {
             label: "12".to_string(),
             href: "chap0.xhtml".to_string(),
             chapter_index: Some(0),
-            char_offset: Some(3),
+            char_offset: Some(CharOffset(3)),
             ..Default::default()
         }];
         let labels = page_labels(&book, &pages);
@@ -1522,7 +1637,10 @@ mod tests {
     fn theme_presets_apply() {
         let mut settings = LayoutSettings::default();
         ThemePreset::Sepia.theme().apply(&mut settings);
-        assert_eq!(settings.background_color, Some([244, 236, 216, 255]));
+        assert_eq!(
+            settings.background_color,
+            Some(Color::rgba(244, 236, 216, 255))
+        );
         assert!(settings.override_css_color);
         assert_eq!(ThemePreset::from_name("dark"), Some(ThemePreset::Dark));
         assert_eq!(ThemePreset::from_name("nope"), None);
@@ -1548,21 +1666,21 @@ mod tests {
             ]
         );
         // Offsets map back to the plain text.
-        assert_eq!(segments[1].char_start, 6);
+        assert_eq!(segments[1].char_start, CharOffset(6));
     }
 
     #[test]
     fn dictionary_context_clamps() {
         let book = book_with_chapters(&["朝の光が窓辺に差し込む"]);
-        let ctx = dictionary_context(&book, 0, 4, 6, 3).expect("context");
+        let ctx = dictionary_context(&book, 0, CharOffset(4), CharOffset(6), 3).expect("context");
         assert_eq!(ctx.selected, "窓辺");
         assert_eq!(ctx.before, "の光が");
         assert_eq!(ctx.after, "に差し");
         assert_eq!(ctx.context, "の光が窓辺に差し");
-        let caret = dictionary_context(&book, 0, 0, 0, 2).expect("caret");
+        let caret = dictionary_context(&book, 0, CharOffset(0), CharOffset(0), 2).expect("caret");
         assert_eq!(caret.selected, "");
         assert_eq!(caret.after, "朝の");
-        assert!(dictionary_context(&book, 9, 0, 1, 2).is_none());
+        assert!(dictionary_context(&book, 9, CharOffset(0), CharOffset(1), 2).is_none());
     }
 
     #[test]
@@ -1593,14 +1711,14 @@ mod tests {
     #[test]
     fn reading_anchor_survives_relayout() {
         let pages = vec![page(0, 0, 100), page(0, 100, 200), page(1, 0, 50)];
-        let anchor = ReadingAnchor::at_page(&pages, 1).expect("anchor");
-        assert_eq!(anchor, ReadingAnchor::new(0, 100));
+        let anchor = BookPosition::at_page(&pages, 1).expect("anchor");
+        assert_eq!(anchor, BookPosition::new(0, CharOffset(100)));
         // A denser layout packs the same text into fewer pages.
         let relaid = vec![page(0, 0, 200), page(1, 0, 50)];
         assert_eq!(anchor.page_in(&relaid), Some(0));
         assert_eq!(anchor.page_in(&pages), Some(1));
-        assert!(ReadingAnchor::at_page(&pages, 9).is_none());
-        assert_eq!(ReadingAnchor::new(7, 0).page_in(&pages), None);
+        assert!(BookPosition::at_page(&pages, 9).is_none());
+        assert_eq!(BookPosition::new(7, CharOffset(0)).page_in(&pages), None);
     }
 
     #[test]
@@ -1634,8 +1752,8 @@ mod tests {
 
     #[test]
     fn contrast_and_theme_readability() {
-        let black = [0, 0, 0, 255];
-        let white = [255, 255, 255, 255];
+        let black = Color::rgb(0, 0, 0);
+        let white = Color::WHITE;
         assert!((contrast_ratio(black, white) - 21.0).abs() < 0.1);
         assert!((contrast_ratio(white, white) - 1.0).abs() < 0.001);
         assert!(is_dark_background(black));
@@ -1648,9 +1766,9 @@ mod tests {
         }
         let faint = Theme {
             name: "faint",
-            text: [200, 200, 200, 255],
+            text: Color::rgba(200, 200, 200, 255),
             background: white,
-            link: [210, 210, 210, 255],
+            link: Color::rgba(210, 210, 210, 255),
             highlight: white,
         };
         assert!(!faint.is_readable(MIN_READABLE_CONTRAST));
@@ -1725,10 +1843,10 @@ mod tests {
         let mut book =
             book_with_chapters(&["　朝の光が窓辺に差し込むころ、彼女はまだ眠っていた。"]);
         assert_eq!(
-            page_excerpt(&book, 0, 1),
+            page_excerpt(&book, 0, CharOffset(1)),
             "朝の光が窓辺に差し込むころ、彼女はまだ眠っていた。"
         );
-        assert_eq!(page_excerpt(&book, 9, 0), "");
+        assert_eq!(page_excerpt(&book, 9, CharOffset(0)), "");
         assert_eq!(tidy_excerpt("あ  い\nう", 60), "あ い う");
         assert!(tidy_excerpt(&"あ".repeat(70), 60).ends_with('…'));
         assert!(is_weak_heading_label("五"));
@@ -1739,19 +1857,22 @@ mod tests {
             TocEntry {
                 label: "上".into(),
                 chapter_index: Some(0),
-                char_offset: Some(0),
+                char_offset: Some(CharOffset(0)),
                 level: 0,
                 ..Default::default()
             },
             TocEntry {
                 label: "五".into(),
                 chapter_index: Some(0),
-                char_offset: Some(0),
+                char_offset: Some(CharOffset(0)),
                 level: 1,
                 ..Default::default()
             },
         ];
-        assert_eq!(bookmark_heading(&book, 0, 0).as_deref(), Some("上 › 五"));
+        assert_eq!(
+            bookmark_heading(&book, 0, CharOffset(0)).as_deref(),
+            Some("上 › 五")
+        );
     }
 
     #[test]

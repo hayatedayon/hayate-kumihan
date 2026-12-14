@@ -15,18 +15,25 @@
 //! `normalize_width` is on).
 
 use crate::epub::{self, Book, NonLinear};
+use crate::location::CharOffset;
 
 /// One search hit, positioned by chapter + char offset.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct SearchHit {
+    /// Chapter holding the hit.
     pub chapter_index: usize,
-    pub char_offset: usize,
+    /// Character offset of the first character of the hit in the chapter.
+    pub char_offset: CharOffset,
+    /// Length of the hit in characters.
     pub char_len: usize,
     /// Surrounding plain text (about 20 chars each side).
     pub snippet: String,
 }
 
+/// What to search for and how; see the fields. [`Default::default()`] is a case-sensitive plain-text search of the reading flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SearchOptions {
     /// Default true (historical behaviour).
     pub case_sensitive: bool,
@@ -64,7 +71,9 @@ impl Default for SearchOptions {
     }
 }
 
+/// Why a search could not be run.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SearchError {
     /// The regex did not compile (message from the regex crate).
     InvalidRegex(String),
@@ -171,12 +180,13 @@ fn make_hit(chapter_index: usize, plain: &[char], orig_start: usize, orig_end: u
     let snip_hi = (orig_end + 20).min(plain.len());
     SearchHit {
         chapter_index,
-        char_offset: orig_start,
+        char_offset: CharOffset(orig_start),
         char_len: orig_end.saturating_sub(orig_start),
         snippet: plain[snip_lo..snip_hi].iter().collect(),
     }
 }
 
+/// Search the book for `query` and collect the hits, in reading order. Use [`search_book_each`] to stream them.
 pub fn search_book(
     book: &Book,
     query: &str,

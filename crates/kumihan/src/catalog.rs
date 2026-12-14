@@ -12,13 +12,13 @@
 //! reflowable ones.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
-use crate::display::{DecodedImage, DisplayItem, ImageMeta, ImagePlacement, Page};
+use crate::display::{DisplayItem, ImageHandle, ImageMeta, ImagePlacement, Page};
 use crate::epub::{
     parse_chapter, Book, FixedLayoutPage, Inline, PageProgressionDirection, TocEntry,
 };
 use crate::layout::decode_image;
+use crate::location::CharOffset;
 use crate::reading::SpreadDirection;
 
 const MAX_CATALOG_ITEMS: usize = 100_000;
@@ -55,13 +55,17 @@ pub fn effective_page_progression(book: &Book) -> PageProgressionDirection {
 /// `char_offset`) in reading order. `None` before the first
 /// entry or when the book has no table of contents. This is the
 /// "highlight the current chapter in the sidebar" lookup.
-pub fn toc_entry_index_at(book: &Book, chapter_index: usize, char_offset: usize) -> Option<usize> {
+pub fn toc_entry_index_at(
+    book: &Book,
+    chapter_index: usize,
+    char_offset: CharOffset,
+) -> Option<usize> {
     let mut best: Option<usize> = None;
     for (i, entry) in book.toc.iter().enumerate() {
         let Some(entry_chapter) = entry.chapter_index else {
             continue;
         };
-        let entry_offset = entry.char_offset.unwrap_or(0);
+        let entry_offset = entry.char_offset.unwrap_or(CharOffset(0));
         if entry_chapter < chapter_index
             || (entry_chapter == chapter_index && entry_offset <= char_offset)
         {
@@ -72,14 +76,18 @@ pub fn toc_entry_index_at(book: &Book, chapter_index: usize, char_offset: usize)
 }
 
 /// The governing TOC entry itself; see [`toc_entry_index_at`].
-pub fn toc_entry_at(book: &Book, chapter_index: usize, char_offset: usize) -> Option<&TocEntry> {
+pub fn toc_entry_at(
+    book: &Book,
+    chapter_index: usize,
+    char_offset: CharOffset,
+) -> Option<&TocEntry> {
     toc_entry_index_at(book, chapter_index, char_offset).map(|i| &book.toc[i])
 }
 
 /// Breadcrumb of TOC entries from the top level down to the
 /// governing entry (e.g. part > chapter > section), for headers
 /// that show where the reader currently is.
-pub fn toc_path_at(book: &Book, chapter_index: usize, char_offset: usize) -> Vec<&TocEntry> {
+pub fn toc_path_at(book: &Book, chapter_index: usize, char_offset: CharOffset) -> Vec<&TocEntry> {
     let Some(mut index) = toc_entry_index_at(book, chapter_index, char_offset) else {
         return Vec::new();
     };
@@ -100,26 +108,37 @@ pub fn toc_path_at(book: &Book, chapter_index: usize, char_offset: usize) -> Vec
 
 /// Per-chapter character counts.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ChapterStats {
+    /// Index of the chapter in the book.
     pub chapter_index: usize,
+    /// Archive path of the chapter.
     pub href: String,
+    /// Whether the chapter is in the main reading flow.
     pub linear: bool,
     /// Plain-text characters (ruby readings excluded).
     pub chars: usize,
+    /// Images in the chapter.
     pub images: usize,
+    /// Links in the chapter.
     pub links: usize,
 }
 
 /// Whole-book statistics for library / progress displays.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct BookStats {
+    /// Counts for each chapter.
     pub chapters: Vec<ChapterStats>,
     /// Characters in linear chapters (the reading flow).
     pub total_chars: usize,
     /// Characters in all chapters including non-linear ones.
     pub total_chars_all: usize,
+    /// Images in all chapters.
     pub total_images: usize,
+    /// Links in all chapters.
     pub total_links: usize,
+    /// Entries in the table of contents.
     pub toc_entries: usize,
     /// Estimated reading time for the linear flow at the given
     /// speed. Japanese prose averages roughly 400-600
@@ -130,10 +149,12 @@ pub struct BookStats {
 /// Default reading speed assumption, characters per minute.
 pub const DEFAULT_CHARS_PER_MINUTE: f32 = 500.0;
 
+/// Statistics of the book, with the estimated reading time at [`DEFAULT_CHARS_PER_MINUTE`].
 pub fn book_stats(book: &Book) -> BookStats {
     book_stats_at_speed(book, DEFAULT_CHARS_PER_MINUTE)
 }
 
+/// Statistics of the book, with the estimated reading time at `chars_per_minute`.
 pub fn book_stats_at_speed(book: &Book, chars_per_minute: f32) -> BookStats {
     crate::epub::guarded(
         || BookStats {
@@ -239,26 +260,33 @@ fn inline_text(inline: &Inline) -> &str {
 
 /// Whether a link stays inside the book or leaves it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LinkKind {
+    /// The target is inside the book.
     Internal,
+    /// The target is outside the book (a URL).
     External,
 }
 
 /// One link occurrence in reading order.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct BookLink {
+    /// Chapter holding the link.
     pub chapter_index: usize,
-    pub char_offset: usize,
+    /// Character offset of the link in the chapter.
+    pub char_offset: CharOffset,
     /// Link text as written (may be empty for image links).
     pub text: String,
     /// Resolved archive path (+fragment) for internal links,
     /// raw URL for external ones.
     pub href: String,
+    /// Whether the link stays in the book.
     pub kind: LinkKind,
     /// Target chapter for internal links, when resolvable.
     pub target_chapter: Option<usize>,
     /// Target char offset for internal links, when resolvable.
-    pub target_offset: Option<usize>,
+    pub target_offset: Option<CharOffset>,
 }
 
 /// Classify a resolved href: external when it carries an
@@ -311,7 +339,7 @@ pub fn book_links(book: &Book) -> Vec<BookLink> {
                     };
                     out.push(BookLink {
                         chapter_index,
-                        char_offset: offset,
+                        char_offset: CharOffset(offset),
                         text: inline_text(inline).chars().take(1024).collect(),
                         href: href.to_string(),
                         kind,
@@ -336,7 +364,7 @@ pub fn external_links(book: &Book) -> Vec<BookLink> {
     })
 }
 
-fn resolve_internal_target(book: &Book, href: &str) -> (Option<usize>, Option<usize>) {
+fn resolve_internal_target(book: &Book, href: &str) -> (Option<usize>, Option<CharOffset>) {
     let (path, fragment) = match href.split_once('#') {
         Some((p, f)) => (p, Some(f)),
         None => (href, None),
@@ -350,6 +378,7 @@ fn resolve_internal_target(book: &Book, href: &str) -> (Option<usize>, Option<us
             .anchors
             .get(frag)
             .copied()
+            .map(CharOffset)
     });
     (Some(chapter_index), offset)
 }
@@ -359,14 +388,18 @@ fn resolve_internal_target(book: &Book, href: &str) -> (Option<usize>, Option<us
 /// One image occurrence with its alternative text, for
 /// accessibility listings and image galleries.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ChapterImage {
+    /// Chapter holding the image.
     pub chapter_index: usize,
-    pub char_offset: usize,
-    /// Archive path keying `Book::images`; empty for inline SVG.
+    /// Character offset of the image in the chapter.
+    pub char_offset: CharOffset,
+    /// Archive path of the image (see [`Book::image`](crate::Book::image)); empty for inline SVG.
     pub href: String,
     /// `alt` text as written (empty when absent — itself an
     /// accessibility signal hosts may surface).
     pub alt: String,
+    /// Whether the image is inline SVG markup instead of a file.
     pub inline_svg: bool,
 }
 
@@ -386,14 +419,14 @@ pub fn book_images(book: &Book) -> Vec<ChapterImage> {
                             ..
                         } => out.push(ChapterImage {
                             chapter_index,
-                            char_offset: *char_offset,
+                            char_offset: CharOffset(*char_offset),
                             href: src.clone(),
                             alt: alt.clone(),
                             inline_svg: false,
                         }),
                         Inline::Svg { char_offset, .. } => out.push(ChapterImage {
                             chapter_index,
-                            char_offset: *char_offset,
+                            char_offset: CharOffset(*char_offset),
                             href: String::new(),
                             alt: String::new(),
                             inline_svg: true,
@@ -445,13 +478,17 @@ pub fn image_only_chapters(book: &Book) -> Vec<usize> {
 
 /// One fixed-layout page placed inside a spread viewport.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct FixedPagePlacement {
     /// Index into `Book::fixed_layout_pages`.
     pub page_index: usize,
     /// Top-left corner in viewport coordinates.
     pub x: f32,
+    /// Top edge.
     pub y: f32,
+    /// Width.
     pub width: f32,
+    /// Height.
     pub height: f32,
     /// Scale from the page's declared size to the placement.
     pub scale: f32,
@@ -459,7 +496,9 @@ pub struct FixedPagePlacement {
 
 /// A spread of fixed-layout pages fitted into a viewport.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct FixedSpread {
+    /// The pages of the spread.
     pub placements: Vec<FixedPagePlacement>,
 }
 
@@ -469,6 +508,7 @@ pub struct FixedSpread {
 /// one page, page-turn direction reversed against the book's
 /// declaration).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FixedSpreadOptions {
     /// First page (cover) stands alone before pairing starts.
     pub cover_alone: bool,
@@ -697,6 +737,7 @@ pub fn fixed_layout_spreads_with_options(
 /// How a fixed-layout book fills the viewport, as a reading app
 /// can offer it per book (Hayate Reader does).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FixedViewMode {
     /// Whole page (or spread) fitted inside the viewport:
     /// [`fixed_layout_spreads_with_options`].
@@ -798,7 +839,7 @@ pub fn fixed_page_at_scroll_offset(
 /// that placement was computed for and become the page size.
 /// Each page image's bytes are taken from `Book::images` under
 /// its `href` and decoded through the same path reflow layout
-/// uses — raster formats, SVG/SVGZ and AVIF, under the same
+/// uses — raster formats and SVG/SVGZ (AVIF is not decoded), under the same
 /// security caps (dimension / allocation / SVG size limits are
 /// not relaxed for page images). The placement keeps the
 /// image `href`, the `alt` text when the page's chapter carries
@@ -825,22 +866,12 @@ pub fn fixed_layout_spread_page(
     viewport_height: f32,
 ) -> Page {
     crate::epub::guarded(
-        || Page {
-            width: viewport_width,
-            height: viewport_height,
-            items: Vec::new(),
-            links: Vec::new(),
-            chapter_index: 0,
-            char_start: 0,
-            char_end: 0,
-            vertical: false,
-            background: None,
-        },
+        || Page::new(viewport_width, viewport_height),
         || {
             let mut items = Vec::with_capacity(spread.placements.len());
             // The same image can back both sides of a spread (or be
             // repeated by a hand-built placement list); decode once.
-            let mut decoded: HashMap<&str, Option<Arc<DecodedImage>>> = HashMap::new();
+            let mut decoded: HashMap<&str, Option<ImageHandle>> = HashMap::new();
             for (order, placement) in spread.placements.iter().enumerate() {
                 if !placement.x.is_finite()
                     || !placement.y.is_finite()
@@ -860,9 +891,8 @@ pub fn fixed_layout_spread_page(
                 let decoded_image = decoded
                     .entry(image.href.as_str())
                     .or_insert_with(|| {
-                        book.images
-                            .get(&image.href)
-                            .and_then(|bytes| decode_image(bytes, None))
+                        book.image(&image.href)
+                            .and_then(|bytes| decode_image(&bytes, None))
                     })
                     .clone();
                 let Some(decoded_image) = decoded_image else {
@@ -873,8 +903,8 @@ pub fn fixed_layout_spread_page(
                     y: placement.y,
                     w: placement.width,
                     h: placement.height,
-                    intrinsic_width: decoded_image.width,
-                    intrinsic_height: decoded_image.height,
+                    intrinsic_width: decoded_image.width(),
+                    intrinsic_height: decoded_image.height(),
                     image: decoded_image,
                     meta: Some(Box::new(ImageMeta {
                         href: Some(image.href.clone()),
@@ -898,8 +928,8 @@ pub fn fixed_layout_spread_page(
                 items,
                 links: Vec::new(),
                 chapter_index,
-                char_start: 0,
-                char_end: 0,
+                char_start: CharOffset(0),
+                char_end: CharOffset(0),
                 vertical: book.vertical,
                 background: None,
             }
@@ -984,7 +1014,7 @@ fn sane_viewport(value: f32) -> f32 {
 
 /// `alt` text of the page image when the page is also a
 /// chapter carrying it as an `<img>`; empty otherwise (image
-/// spine items, CBZ/PDF/DjVu/KFX pages have no alt source).
+/// spine items, CBZ/PDF/KFX pages have no alt source).
 fn fixed_page_image_alt(book: &Book, page: &FixedLayoutPage, href: &str) -> String {
     let Some(chapter) = page
         .chapter_index
@@ -1009,12 +1039,15 @@ fn fixed_page_image_alt(book: &Book, page: &FixedLayoutPage, href: &str) -> Stri
 
 /// Playback position inside a media overlay at a given time.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct OverlayPosition {
+    /// Chapter of the active clip.
     pub chapter_index: usize,
     /// Index of the active clip inside its overlay.
     pub clip_index: usize,
     /// Char offset of the active clip's text anchor.
-    pub char_offset: Option<usize>,
+    pub char_offset: Option<CharOffset>,
+    /// Archive path of the audio resource.
     pub audio_href: String,
     /// Milliseconds into the active clip.
     pub clip_elapsed_ms: u64,
@@ -1072,7 +1105,7 @@ pub fn overlay_position_at(
 pub fn overlay_time_for_offset(
     book: &Book,
     chapter_index: usize,
-    char_offset: usize,
+    char_offset: CharOffset,
 ) -> Option<u64> {
     let overlay = book
         .media_overlays
@@ -1140,14 +1173,14 @@ mod tests {
                 TocEntry {
                     label: "一章".into(),
                     chapter_index: Some(0),
-                    char_offset: Some(0),
+                    char_offset: Some(CharOffset(0)),
                     level: 0,
                     ..Default::default()
                 },
                 TocEntry {
                     label: "二章".into(),
                     chapter_index: Some(1),
-                    char_offset: Some(0),
+                    char_offset: Some(CharOffset(0)),
                     level: 0,
                     ..Default::default()
                 },
@@ -1161,14 +1194,14 @@ mod tests {
             clips: vec![
                 OverlayClip {
                     fragment: Some("a".into()),
-                    char_offset: Some(0),
+                    char_offset: Some(CharOffset(0)),
                     audio_href: "a.mp3".into(),
                     clip_begin_ms: 0,
                     clip_end_ms: Some(4_000),
                 },
                 OverlayClip {
                     fragment: None,
-                    char_offset: Some(10),
+                    char_offset: Some(CharOffset(10)),
                     audio_href: "a.mp3".into(),
                     clip_begin_ms: 4_000,
                     clip_end_ms: None,
@@ -1181,10 +1214,10 @@ mod tests {
     #[test]
     fn toc_position_and_path() {
         let book = sample_book();
-        assert_eq!(toc_entry_index_at(&book, 0, 0), Some(0));
-        assert_eq!(toc_entry_index_at(&book, 1, 5), Some(1));
-        assert_eq!(toc_entry_at(&book, 2, 0).unwrap().label, "二章");
-        assert_eq!(toc_path_at(&book, 1, 0).len(), 1);
+        assert_eq!(toc_entry_index_at(&book, 0, CharOffset(0)), Some(0));
+        assert_eq!(toc_entry_index_at(&book, 1, CharOffset(5)), Some(1));
+        assert_eq!(toc_entry_at(&book, 2, CharOffset(0)).unwrap().label, "二章");
+        assert_eq!(toc_path_at(&book, 1, CharOffset(0)).len(), 1);
     }
 
     #[test]
@@ -1213,7 +1246,10 @@ mod tests {
         assert_eq!(pos.clip_index, 1);
         assert_eq!(pos.clip_elapsed_ms, 1_000);
         assert_eq!(overlay_position_at(&book, 0, 0).unwrap().clip_index, 0);
-        assert_eq!(overlay_time_for_offset(&book, 0, 12), Some(4_000));
+        assert_eq!(
+            overlay_time_for_offset(&book, 0, CharOffset(12)),
+            Some(4_000)
+        );
         assert_eq!(overlay_total_duration_ms(&book), 10_000);
         assert!(overlay_position_at(&book, 1, 0).is_none());
     }
@@ -1273,11 +1309,11 @@ mod tests {
             ],
             ..Book::default()
         };
-        book.images.insert(
+        book.insert_image(
             "img/p0.png".to_string(),
             png_bytes(50, 70, [200, 40, 40, 255]),
         );
-        book.images.insert(
+        book.insert_image(
             "img/p1.svg".to_string(),
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="140"><rect width="100" height="140" fill="blue"/></svg>"#
                 .to_vec(),
@@ -1293,7 +1329,10 @@ mod tests {
         let page = fixed_layout_spread_page(&book, &spreads[0], 800.0, 600.0);
         assert_eq!((page.width, page.height), (800.0, 600.0));
         assert_eq!(page.chapter_index, 0);
-        assert_eq!((page.char_start, page.char_end), (0, 0));
+        assert_eq!(
+            (page.char_start, page.char_end),
+            (CharOffset(0), CharOffset(0))
+        );
         assert!(page.links.is_empty());
         let images: Vec<&ImagePlacement> = page.images().collect();
         assert_eq!(images.len(), 2);
@@ -1316,7 +1355,10 @@ mod tests {
             (images[0].intrinsic_width, images[0].intrinsic_height),
             (50, 70)
         );
-        assert_eq!(images[0].image.rgba[..4], [200, 40, 40, 255]);
+        assert_eq!(
+            images[0].image.decode().unwrap().rgba[..4],
+            [200, 40, 40, 255]
+        );
         // SVG page images rasterise through the same path.
         assert_eq!(images[1].href(), Some("img/p1.svg"));
         assert_eq!(images[1].alt(), "");
@@ -1360,8 +1402,7 @@ mod tests {
         let mut book = fixed_book();
         // Corrupt bytes and a missing archive entry: neither
         // fails the spread nor hides the healthy side.
-        book.images
-            .insert("img/p0.png".to_string(), b"not a png".to_vec());
+        book.insert_image("img/p0.png".to_string(), b"not a png".to_vec());
         book.fixed_layout_pages[2].image = Some(FixedLayoutImage {
             href: "img/missing.png".to_string(),
             media_type: String::new(),

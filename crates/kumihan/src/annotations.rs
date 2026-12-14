@@ -10,10 +10,11 @@
 //! counts, field lengths) because annotation files may come
 //! from sync/import and are untrusted input.
 
-use crate::cfi::{self, CfiPosition, CfiRange};
+use crate::cfi::{self, CfiRange};
 use crate::epub::{self, Book};
-use crate::Highlight;
+use crate::{BookPosition, CharOffset, Color, Highlight};
 
+/// Version written to the `version` field of the JSON of an [`AnnotationSet`].
 pub const ANNOTATION_FORMAT_VERSION: u32 = 1;
 
 const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
@@ -26,42 +27,59 @@ const MAX_NOTE_CHARS: usize = 8192;
 const MAX_TEXT_CHARS: usize = 8192;
 const MAX_CREATED_CHARS: usize = 64;
 
+/// A saved reading position the reader can return to: a place in the book with a label, a note and a colour. Stored as an EPUB CFI, so it survives a new layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Bookmark {
     /// Host-assigned stable id (UUID etc.).
     pub id: String,
     /// EPUB CFI of the position.
     pub cfi: String,
+    /// Short title to show in a list.
     pub label: String,
+    /// Free-text note of the reader.
     pub note: String,
-    pub color: Option<[u8; 4]>,
+    /// Colour of the bookmark, if any.
+    pub color: Option<Color>,
     /// RFC 3339 timestamp string, host-assigned.
     pub created_at: String,
 }
 
+/// A highlighted span of text with an optional note. Stored as an EPUB range CFI.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Marker {
+    /// Host-assigned stable id (UUID etc.).
     pub id: String,
     /// EPUB range CFI of the marked span.
     pub cfi: String,
     /// RGBA marker colour.
-    pub color: [u8; 4],
+    pub color: Color,
+    /// Free-text note of the reader.
     pub note: String,
     /// Quoted marked text (same-chapter spans).
     pub text: String,
+    /// RFC 3339 timestamp string, host-assigned.
     pub created_at: String,
 }
 
+/// The bookmarks and markers of one book, saved as JSON with [`AnnotationSet::to_json`] and read back with [`AnnotationSet::from_json`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AnnotationSet {
+    /// Version of the JSON format ([`ANNOTATION_FORMAT_VERSION`] when written by this crate).
     pub version: u32,
     /// `dc:identifier` of the book the set belongs to.
     pub book_id: Option<String>,
+    /// The bookmarks.
     pub bookmarks: Vec<Bookmark>,
+    /// The markers.
     pub markers: Vec<Marker>,
 }
 
+/// Why annotation JSON could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AnnotationError {
     /// Malformed JSON or schema violation (message for logs).
     Invalid(String),
@@ -87,7 +105,7 @@ impl Bookmark {
     pub fn at(
         book: &Book,
         chapter_index: usize,
-        char_offset: usize,
+        char_offset: CharOffset,
         id: impl Into<String>,
         label: impl Into<String>,
         created_at: impl Into<String>,
@@ -102,7 +120,8 @@ impl Bookmark {
         })
     }
 
-    pub fn resolve(&self, book: &Book) -> Option<CfiPosition> {
+    /// The position the bookmark points at in `book`, or `None` when the CFI does not resolve.
+    pub fn resolve(&self, book: &Book) -> Option<BookPosition> {
         cfi::resolve_cfi(book, &self.cfi)
     }
 }
@@ -112,18 +131,26 @@ impl Marker {
     /// the marked text when the span is within one chapter.
     pub fn for_range(
         book: &Book,
-        start: CfiPosition,
-        end: CfiPosition,
+        start: BookPosition,
+        end: BookPosition,
         id: impl Into<String>,
-        color: [u8; 4],
+        color: Color,
         created_at: impl Into<String>,
     ) -> Option<Marker> {
         let cfi = cfi::cfi_for_range(book, start, end)?;
         let text = if start.chapter_index == end.chapter_index {
             book.chapters.get(start.chapter_index).map(|chapter| {
                 let plain: Vec<char> = epub::chapter_plain_text(chapter).chars().collect();
-                let lo = start.char_offset.min(end.char_offset).min(plain.len());
-                let hi = start.char_offset.max(end.char_offset).min(plain.len());
+                let lo = start
+                    .char_offset
+                    .min(end.char_offset)
+                    .get()
+                    .min(plain.len());
+                let hi = start
+                    .char_offset
+                    .max(end.char_offset)
+                    .get()
+                    .min(plain.len());
                 plain[lo..hi].iter().collect::<String>()
             })
         } else {
@@ -140,6 +167,7 @@ impl Marker {
         })
     }
 
+    /// The range the marker covers in `book`, or `None` when the CFI does not resolve.
     pub fn resolve_range(&self, book: &Book) -> Option<CfiRange> {
         cfi::resolve_cfi_range(book, &self.cfi)
     }
@@ -156,7 +184,7 @@ impl Marker {
             chapter_index: range.start.chapter_index,
             char_start: range.start.char_offset.min(range.end.char_offset),
             char_end: range.start.char_offset.max(range.end.char_offset),
-            color: self.color,
+            color: self.color.to_array().into(),
         })
     }
 
@@ -184,21 +212,21 @@ impl Marker {
             };
             let chapter_len = epub::chapter_plain_text(chapter).chars().count();
             let char_start = if chapter_index == start.chapter_index {
-                start.char_offset.min(chapter_len)
+                start.char_offset.min(CharOffset(chapter_len))
             } else {
-                0
+                CharOffset(0)
             };
             let char_end = if chapter_index == end.chapter_index {
-                end.char_offset.min(chapter_len)
+                end.char_offset.min(CharOffset(chapter_len))
             } else {
-                chapter_len
+                CharOffset(chapter_len)
             };
             if char_start < char_end {
                 out.push(Highlight {
                     chapter_index,
                     char_start,
                     char_end,
-                    color: self.color,
+                    color: self.color.to_array().into(),
                 });
             }
         }
@@ -207,6 +235,7 @@ impl Marker {
 }
 
 impl AnnotationSet {
+    /// An empty set for `book`, carrying its identifier.
     pub fn new(book: &Book) -> AnnotationSet {
         AnnotationSet {
             version: ANNOTATION_FORMAT_VERSION,
@@ -369,8 +398,8 @@ impl AnnotationSet {
                 s
             }
         }
-        fn color(c: [u8; 4]) -> String {
-            format!("#{:02x}{:02x}{:02x}{:02x}", c[0], c[1], c[2], c[3])
+        fn color(c: Color) -> String {
+            format!("#{:02x}{:02x}{:02x}{:02x}", c.r, c.g, c.b, c.a)
         }
         let mut out = String::from("type,id,cfi,label,text,note,color,created_at\r\n");
         for m in &self.markers {
@@ -398,6 +427,7 @@ impl AnnotationSet {
         out
     }
 
+    /// The set as JSON, with the keys in a fixed order.
     pub fn to_json(&self) -> String {
         let mut out = String::new();
         out.push_str("{\n  \"version\": ");
@@ -458,6 +488,7 @@ impl AnnotationSet {
         out
     }
 
+    /// Read a set from JSON. The input is untrusted: its size, depth, counts and field lengths are bounded, and a violation is an [`AnnotationError`].
     pub fn from_json(json: &str) -> Result<AnnotationSet, AnnotationError> {
         if json.len() > MAX_JSON_BYTES {
             return Err(AnnotationError::Invalid("input too large".to_string()));
@@ -510,7 +541,7 @@ impl AnnotationSet {
                     cfi: check_len(req_string(o, "cfi")?, MAX_CFI_CHARS, "cfi")?,
                     color: match get(o, "color") {
                         Some(v) => as_color(v)?,
-                        None => [255, 235, 120, 255],
+                        None => Color::rgba(255, 235, 120, 255),
                     },
                     note: check_len(opt_string(o, "note")?, MAX_NOTE_CHARS, "note")?,
                     text: check_len(opt_string(o, "text")?, MAX_TEXT_CHARS, "text")?,
@@ -560,10 +591,10 @@ fn push_json_string(out: &mut String, s: &str) {
     out.push('"');
 }
 
-fn push_json_color(out: &mut String, color: [u8; 4]) {
+fn push_json_color(out: &mut String, color: Color) {
     out.push_str(&format!(
         "[{}, {}, {}, {}]",
-        color[0], color[1], color[2], color[3]
+        color.r, color.g, color.b, color.a
     ));
 }
 
@@ -819,7 +850,7 @@ fn as_u32(value: &Json) -> Option<u32> {
     }
 }
 
-fn as_color(value: &Json) -> Result<[u8; 4], AnnotationError> {
+fn as_color(value: &Json) -> Result<Color, AnnotationError> {
     let arr = as_array(value)?;
     if arr.len() != 4 {
         return Err(invalid("color must have 4 channels"));
@@ -832,7 +863,7 @@ fn as_color(value: &Json) -> Result<[u8; 4], AnnotationError> {
         }
         color[i] = n as u8;
     }
-    Ok(color)
+    Ok(Color::from(color))
 }
 
 fn get<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
@@ -872,7 +903,7 @@ mod export_tests {
             markers: vec![Marker {
                 id: "m1".to_string(),
                 cfi: "epubcfi(/6/2!/4/2,/1:0,/1:3)".to_string(),
-                color: [255, 255, 0, 128],
+                color: Color::rgba(255, 255, 0, 128),
                 note: "メモ,あり".to_string(),
                 text: "朝が来た".to_string(),
                 created_at: "2026-12-09T00:00:00Z".to_string(),
@@ -905,7 +936,7 @@ mod export_tests {
             markers: vec![Marker {
                 id: "m1".to_string(),
                 cfi: "epubcfi(/6/2!/4/2) --> <b>x</b>".to_string(),
-                color: [255, 255, 0, 128],
+                color: [255, 255, 0, 128].into(),
                 note: "<img src=x onerror=alert(1)>".to_string(),
                 text: "+cmd|' /C calc'!A0 & <script>".to_string(),
                 created_at: "2026-12-09T00:00:00Z".to_string(),
@@ -931,7 +962,7 @@ mod export_tests {
             markers: vec![Marker {
                 id: "m".to_string(),
                 cfi: "epubcfi(/6/2!/4/2,/1:0,/1:3)".to_string(),
-                color: [0, 0, 0, 255],
+                color: [0, 0, 0, 255].into(),
                 note: String::new(),
                 text: "朝が来た".to_string(),
                 created_at: String::new(),

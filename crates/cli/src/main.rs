@@ -1,13 +1,13 @@
 //! PNG-output CLI for checking hayate-kumihan layout.
-//! Usage: hayate-kumihan-cli <epub> <out.png> [page] [--horizontal|--vertical] [--threads N]
-//! With `--fixed`, [page] selects a fixed-layout spread
+//! Usage: `hayate-kumihan-cli <epub> <out.png> [page] [--horizontal|--vertical] [--threads N]`
+//! With `--fixed`, `page` selects a fixed-layout spread
 //! (cover alone, then pairs) rendered from the display list
 //! `fixed_layout_spread_pages` builds, at twice the page width.
 
-use hayate_kumihan::{
-    fixed_layout_spread_pages, Engine, Highlight, LayoutSettings, SearchOptions, ThemePreset,
-    TypographyPreset, WritingMode,
-};
+use hayate_kumihan::catalog::fixed_layout_spread_pages;
+use hayate_kumihan::reading::{ThemePreset, TypographyPreset};
+use hayate_kumihan::search::search_book;
+use hayate_kumihan::{Color, Engine, Highlight, LayoutSettings, SearchOptions, WritingMode};
 use hayate_kumihan_render_tiny_skia::Renderer;
 use std::path::PathBuf;
 
@@ -27,7 +27,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    let mut engine = Engine::new();
+    let threads: Option<usize> = args
+        .iter()
+        .position(|a| a == "--threads")
+        .and_then(|pos| args.get(pos + 1))
+        .and_then(|v| v.parse().ok());
+    let mut engine = Engine::builder()
+        .max_layout_threads(threads.unwrap_or(0))
+        .build();
     let book = engine.open_book(&epub_path)?;
     println!(
         "title={:?} chapters={} vertical={} fixed_layout={}",
@@ -54,28 +61,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             entry.char_offset
         );
     }
-    let mut settings = LayoutSettings {
-        writing_mode,
-        ..LayoutSettings::default()
-    };
-    if let Some(pos) = args.iter().position(|a| a == "--threads") {
-        if let Some(n) = args.get(pos + 1).and_then(|v| v.parse().ok()) {
-            settings.max_layout_threads = n;
-        }
-    }
+    let mut settings = LayoutSettings::default();
+    settings.writing_mode = writing_mode;
+    let mut highlights: Vec<Highlight> = Vec::new();
     if let Some(pos) = args.iter().position(|a| a == "--highlight") {
         if let Some(query) = args.get(pos + 1) {
-            settings.highlights = engine
-                .search(&book, query)
+            highlights = search_book(&book, query, &SearchOptions::default())
+                .unwrap_or_default()
                 .iter()
-                .map(|h| Highlight {
-                    chapter_index: h.chapter_index,
-                    char_start: h.char_offset,
-                    char_end: h.char_offset + h.char_len,
-                    color: [255, 235, 120, 255],
+                .map(|h| {
+                    Highlight::new(
+                        h.chapter_index,
+                        h.char_offset,
+                        h.char_offset + h.char_len,
+                        Color::rgba(255, 235, 120, 255),
+                    )
                 })
                 .collect();
-            println!("highlights={}", settings.highlights.len());
+            println!("highlights={}", highlights.len());
         }
     }
     if args.iter().any(|a| a == "--dark") {
@@ -97,14 +100,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    let pages = if args.iter().any(|a| a == "--fixed") {
+    let mut pages = if args.iter().any(|a| a == "--fixed") {
         let spreads =
             fixed_layout_spread_pages(&book, settings.page_width * 2.0, settings.page_height, true);
         println!("fixed_spreads={}", spreads.len());
         spreads
     } else {
-        engine.layout(&book, &settings)
+        engine.layout(&book, &settings).unwrap_or_else(|e| {
+            eprintln!("layout failed: {e}");
+            std::process::exit(1);
+        })
     };
+    for page in &mut pages {
+        page.apply_highlights(&highlights);
+    }
     println!("pages={}", pages.len());
     for (i, p) in pages.iter().enumerate() {
         println!(
@@ -114,13 +123,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(pos) = args.iter().position(|a| a == "--search") {
         if let Some(query) = args.get(pos + 1) {
-            let options = SearchOptions {
-                case_sensitive: !args.iter().any(|a| a == "--search-ignore-case"),
-                normalize_width: args.iter().any(|a| a == "--search-normalize-width"),
-                regex: args.iter().any(|a| a == "--search-regex"),
-                ..Default::default()
-            };
-            match engine.search_with_options(&book, query, &options) {
+            let mut options = SearchOptions::default();
+            options.case_sensitive = !args.iter().any(|a| a == "--search-ignore-case");
+            options.normalize_width = args.iter().any(|a| a == "--search-normalize-width");
+            options.regex = args.iter().any(|a| a == "--search-regex");
+            match search_book(&book, query, &options) {
                 Ok(hits) => {
                     for hit in hits {
                         println!(
@@ -145,7 +152,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut renderer = Renderer::new();
-    let pixmap = renderer.render(engine.font_system_mut(), page_data);
+    let pixmap = renderer.render(page_data, engine.fonts())?;
     pixmap.save_png(&out_path)?;
     println!("wrote {}", out_path.display());
     Ok(())

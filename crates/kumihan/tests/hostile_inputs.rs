@@ -60,16 +60,14 @@ fn percent_sign_before_a_multibyte_char_does_not_panic() {
 #[test]
 fn markdown_link_with_percent_and_multibyte_does_not_panic() {
     let md = "# 題\n\n[x](%aé)\n\n![y](%aé)\n\n本文です。\n";
-    let settings = LayoutSettings {
-        max_layout_threads: 1,
-        ..small_settings()
-    };
+    let settings = small_settings();
     let (book, pages, errors, _) = open_and_layout("md", "md", md.as_bytes(), &settings);
     assert!(book.is_ok());
     assert!(!pages.is_empty(), "{errors:?}");
 }
 
 /// 目次の項目が、自分を `/First` と `/Next` の両方で指す PDF（題の有無は問わない）。
+#[cfg(feature = "pdf")]
 fn pdf_with_outline(outline_items: &str) -> Vec<u8> {
     format!(
         "%PDF-1.4\n\
@@ -85,6 +83,7 @@ trailer\n<< /Size 20 /Root 1 0 R >>\n%%EOF\n"
     .into_bytes()
 }
 
+#[cfg(feature = "pdf")]
 #[test]
 fn pdf_outline_that_points_at_itself_finishes_quickly() {
     // 題の無い項目が自分を指す。項目は 1 つも足されないので、深さと兄弟の上限だけでは止まらなかった。
@@ -151,6 +150,7 @@ fn many_closed_script_and_style_elements_are_read_in_linear_time() {
     });
 }
 
+#[cfg(feature = "cb7")]
 #[test]
 fn cb7_asking_for_a_huge_lzma2_dictionary_is_refused_before_allocating() {
     // ヘッダーが LZMA2 の辞書を 4 GiB 近くと申告する 7z。展開の前に断る。
@@ -185,86 +185,6 @@ fn cbz_declaring_more_than_the_total_image_limit_is_refused_before_reading() {
             .is_some_and(|e| e.to_string().contains("total image bytes")),
         "合計の上限で断られるはず: {err:?}"
     );
-}
-
-#[test]
-fn chapter_css_copies_are_capped_when_every_chapter_links_a_huge_sheet() {
-    // 15 MiB の空白だけの CSS を、30 の章がすべて `<link>` する。章ごとに写しを持つので、
-    // 以前は章の数 × 15 MiB を確保した（章は 5000 まで許される）。
-    let sheet = vec![b' '; 15 * 1024 * 1024];
-    let chapters = 30;
-    let mut items = Vec::new();
-    let mut files: Vec<(String, Vec<u8>)> = vec![("s.css".to_string(), sheet)];
-    for i in 0..chapters {
-        items.push((format!("c{i}"), format!("c{i}.xhtml")));
-        files.push((
-            format!("c{i}.xhtml"),
-            xhtml(
-                r#"<link rel="stylesheet" type="text/css" href="s.css"/>"#,
-                &format!("<p>章 {i}</p>"),
-            )
-            .into_bytes(),
-        ));
-    }
-    let manifest: Vec<EpubItem> = items
-        .iter()
-        .map(|(id, href)| EpubItem {
-            id,
-            href,
-            media: "application/xhtml+xml",
-        })
-        .collect();
-    let spine: Vec<&str> = items.iter().map(|(id, _)| id.as_str()).collect();
-    let refs: Vec<(&str, Vec<u8>)> = files.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
-    let epub = epub_bytes("t", &manifest, &spine, &refs);
-    let file = TempBook::new("chapter-css", "epub", &epub);
-    let book = hayate_kumihan::Engine::new()
-        .open_book(&file.0)
-        .expect("開ける");
-    assert_eq!(book.chapters.len(), chapters);
-    let copies = book.chapter_css.iter().filter(|c| c.is_some()).count();
-    let bytes: usize = book.chapter_css.iter().flatten().map(|c| c.len()).sum();
-    assert!(copies >= 1, "上限の内側の章は、自分の CSS を持つ");
-    assert!(
-        bytes <= 64 * 1024 * 1024 + 16,
-        "{bytes} バイトの写しを持った"
-    );
-}
-
-#[test]
-fn ordinary_shared_stylesheet_is_kept_for_every_chapter() {
-    let files: Vec<(String, Vec<u8>)> =
-        std::iter::once(("s.css".to_string(), b"p { color: red; }".to_vec()))
-            .chain((0..40).map(|i| {
-                (
-                    format!("c{i}.xhtml"),
-                    xhtml(r#"<link rel="stylesheet" href="s.css"/>"#, "<p>本文</p>").into_bytes(),
-                )
-            }))
-            .collect();
-    let ids: Vec<(String, String)> = (0..40)
-        .map(|i| (format!("c{i}"), format!("c{i}.xhtml")))
-        .collect();
-    let manifest: Vec<EpubItem> = ids
-        .iter()
-        .map(|(id, href)| EpubItem {
-            id,
-            href,
-            media: "application/xhtml+xml",
-        })
-        .collect();
-    let spine: Vec<&str> = ids.iter().map(|(id, _)| id.as_str()).collect();
-    let refs: Vec<(&str, Vec<u8>)> = files.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
-    let epub = epub_bytes("t", &manifest, &spine, &refs);
-    let file = TempBook::new("chapter-css-ok", "epub", &epub);
-    let book = hayate_kumihan::Engine::new()
-        .open_book(&file.0)
-        .expect("開ける");
-    assert_eq!(book.chapter_css.len(), 40);
-    assert!(book
-        .chapter_css
-        .iter()
-        .all(|c| c.as_deref().is_some_and(|c| c.contains("color: red"))));
 }
 
 #[test]
@@ -463,12 +383,9 @@ fn svg_with_a_huge_text_is_not_drawn() {
 
 fn laid_out_at(tag: &str, body: &str, page: f32) -> (usize, Vec<String>) {
     let epub = single_chapter_epub("t", "", body);
-    let settings = LayoutSettings {
-        page_width: page,
-        page_height: page,
-        max_layout_threads: 1,
-        ..LayoutSettings::default()
-    };
+    let mut settings = LayoutSettings::default();
+    settings.page_width = page;
+    settings.page_height = page;
     let (book, pages, errors, _) = open_and_layout(tag, "epub", &epub, &settings);
     assert!(book.is_ok(), "{tag}: {:?}", book.err());
     (pages.len(), errors)
@@ -536,13 +453,11 @@ fn timed_layout(
 fn a_table_with_many_rows_is_laid_out_in_reasonable_time() {
     for (writing, settings) in [
         ("horizontal", small_settings()),
-        (
-            "vertical",
-            LayoutSettings {
-                writing_mode: Some(WritingMode::Vertical),
-                ..small_settings()
-            },
-        ),
+        ("vertical", {
+            let mut settings = small_settings();
+            settings.writing_mode = Some(WritingMode::Vertical);
+            settings
+        }),
     ] {
         scaling::assert_not_quadratic(&format!("表の行数（{writing}）"), 8_000, |rows| {
             let body = format!(
@@ -605,36 +520,6 @@ fn deeply_nested_details_are_laid_out_in_reasonable_time() {
             let body = "<details><summary>x</summary>x</details>".repeat(800);
             timed_layout("flat-details", &body, "", &small_settings())
         },
-    );
-}
-
-/// 入れ子の深い章でも、ブロックと行内の文脈が写す祖先の経路の要素の数は、
-/// ブロックの数 × 深さにならず、1 章で上限（約 210 万）までに収まる。
-#[test]
-fn ancestor_paths_copied_for_a_deeply_nested_chapter_stay_bounded() {
-    let xhtml = format!(
-        "<html><body>{}</body></html>",
-        nested("<dl><dt>x</dt><dd>", "</dd></dl>", 13_000)
-    );
-    let blocks = hayate_kumihan::parse_chapter(&xhtml, "c.xhtml").blocks;
-    assert!(blocks.len() > 10_000, "{}", blocks.len());
-    let copied: usize = blocks
-        .iter()
-        .map(|b| {
-            b.path.len()
-                + b.inlines
-                    .iter()
-                    .map(|i| match i {
-                        hayate_kumihan::Inline::Text { ctx, .. } => ctx.path.len(),
-                        _ => 0,
-                    })
-                    .sum::<usize>()
-        })
-        .sum();
-    assert!(
-        copied < 2_500_000,
-        "経路の写しが {copied} 要素ある（ブロック {}）",
-        blocks.len()
     );
 }
 

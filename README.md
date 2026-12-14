@@ -10,6 +10,8 @@ EPUB・青空文庫・PDF・MOBI など多くの形式を開き、縦書きと�
 組んだ結果は、文字・矩形・画像・リンクの当たり判定を並べた表示リストで、描画の方法には依りません。
 WebView は使わず、ネットワークにも出ません。
 
+公開 API は、0.2.0 を公開するまで変わります。
+
 **日本語** | [English](README.en.md)
 
 [特徴](#特徴) · [開ける形式](#開ける形式) · [使い方](#使い方) · [紹介ページ](https://hayatedayon.github.io/hayate-kumihan/) · [開発](#開発)
@@ -30,10 +32,12 @@ WebView は使わず、ネットワークにも出ません。
 - MOBI・AZW・AZW3・PRC・PalmDOC の PDB と、DRM のない KFX。
 - HTML・Markdown・FB2・reStructuredText・Org・AsciiDoc・TeX。
 - PDF（文字の抽出と、画像とベクタの描画）、RTF・DOCX・ODT・XPS。
-- コミックの CBZ・CB7・CBR と、DjVu。
+- コミックの CBZ・CB7。
 - Calibre のライブラリ（`metadata.db`）。
 
 DRM のある本は、復号せずにエラーにします。
+CBR と DjVu は開けず、対応していない形式のエラーにします。
+EPUB などの中の AVIF の画像は、大きさだけを読み、描きません。
 
 ## 使い方
 
@@ -48,9 +52,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let book = engine.open_book("book.epub")?;
     println!("{} ({} chapters)", book.title, book.chapters.len());
 
-    let pages = engine.layout(&book, &LayoutSettings::default());
+    let pages = engine.layout(&book, &LayoutSettings::default())?;
     let mut renderer = Renderer::new();
-    let pixmap = renderer.render(engine.font_system_mut(), &pages[0]);
+    let pixmap = renderer.render(&pages[0], engine.fonts())?;
     pixmap.save_png("page.png")?;
     Ok(())
 }
@@ -58,7 +62,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 クレートはまだ crates.io に公開していないので、`cargo add` では入りません。
 フォントは OS のものを使い、`load_user_font_file` で足せます。
-フォントが 1 つも無い環境では、組版に入らずに空のページとエラーのメッセージを返します。
+フォントが 1 つも無い環境では、組版に入らず、`layout` が `ErrorKind::NoFonts` のエラーを返します。
+PDF と CB7 は、既定で有効な Cargo の feature（`pdf`・`cb7`）で入ります。
+`default-features = false` で外すと依存が減り、外した形式は対応していない形式のエラー（`ErrorKind::Unsupported`）になります。
 確認用の CLI は、`cargo run -p hayate-kumihan-cli -- book.epub page.png` で動かせます。
 
 ## クレートの構成
@@ -67,20 +73,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `hayate-kumihan-render-tiny-skia`（`crates/render-tiny-skia`）は、表示リストを tiny-skia で描く参照の描画器です。
 - `hayate-kumihan-cli`（`crates/cli`）は、組版の結果を PNG にする確認用の CLI で、ライブラリには含まれません。
 
-## feature と Rust の版
+## Rust の版
 
 必要な Rust は 1.96 以上です。
-
-- `djvu` は既定で有効です。DjVu を使わないなら、`default-features = false` で外せます。
-- `avif` は既定で無効です。AVIF の画像を復号するときに有効にし、Rust 1.100.1 以上が要ります。
-
-`avif` を有効にしなくても、AVIF の画像の大きさは分かります。
 
 ## 安全のための対策
 
 本は信頼できない入力として扱います。
 細工された本に備え、zip の項目数、章の数、展開後の大きさ、画像の大きさ、組版の要素数などに上限を置き、超えた分は打ち切るか、エラーにします。
-公開の入口では panic を受け止めて `Error::Panicked` にし、呼び出し側へ unwind させません。
+公開の入口では panic を受け止めて `ErrorKind::Panicked` のエラーにし、呼び出し側へ unwind させません。
 ネットワークには出ず、SVG などから本の外のファイルを読むこともなく、スクリプトも実行しません。
 脅威と対策の一覧は [crates/kumihan/docs/security.md](crates/kumihan/docs/security.md) に、EPUB の対応範囲の一覧は [crates/kumihan/docs/epub-coverage.md](crates/kumihan/docs/epub-coverage.md) にあります。
 

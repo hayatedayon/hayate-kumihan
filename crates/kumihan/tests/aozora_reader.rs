@@ -4,9 +4,10 @@
 //! 文字位置の数え方も同じになること。Hayate Reader が保存した読書位置としおりは、Reader の変換が作る
 //! HTML の文字の数え方で決まるので、変換が少しでも違うと、保存した位置が別の場所を指す。
 
+use hayate_kumihan::formats::{open_aozora, open_zip_book, parse_aozora_text};
 use hayate_kumihan::{
-    open_aozora, open_zip_book, parse_aozora_text, reader_text_of_xhtml, Book, DisplayItem, Engine,
-    LayoutSettings, TextPositionMap, WritingMode,
+    reader_text_of_xhtml, Book, DisplayItem, Engine, LayoutSettings, TextPositionMap, Utf16Offset,
+    WritingMode,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -143,7 +144,7 @@ fn every_sample_converts_to_what_hayate_reader_wrote() {
         assert!(book.vertical, "{name}");
         assert_eq!(
             book.page_progression,
-            hayate_kumihan::PageProgressionDirection::Rtl,
+            hayate_kumihan::book::PageProgressionDirection::Rtl,
             "{name}"
         );
 
@@ -196,8 +197,7 @@ fn every_sample_converts_to_what_hayate_reader_wrote() {
             .collect();
         entries.sort_unstable();
         entries.dedup();
-        let mut keys: Vec<&str> = book.images.keys().map(String::as_str).collect();
-        keys.sort_unstable();
+        let keys: Vec<&str> = book.image_hrefs().collect();
         assert_eq!(keys, entries, "{name}: images");
         if !entries.is_empty() {
             let path = directory()
@@ -211,7 +211,10 @@ fn every_sample_converts_to_what_hayate_reader_wrote() {
                     .unwrap()
                     .read_to_end(&mut bytes)
                     .unwrap();
-                assert!(book.images[entry] == bytes, "{name}: {entry}");
+                assert!(
+                    book.image(entry).unwrap()[..] == bytes[..],
+                    "{name}: {entry}"
+                );
             }
         }
 
@@ -235,7 +238,7 @@ fn every_sample_converts_to_what_hayate_reader_wrote() {
             for ch in text.chars() {
                 if !ch.is_whitespace() {
                     assert_eq!(
-                        core.get(map.reader_to_core(at)),
+                        core.get(map.reader_to_core(Utf16Offset(at)).get()),
                         Some(&ch),
                         "{name}: chapter {index}: offset {at}"
                     );
@@ -254,20 +257,18 @@ fn every_sample_can_be_typeset_vertically_and_horizontally() {
     const MAX_PAGES: usize = 100_000;
     let mut engine = Engine::new();
     let font = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fonts/HayateTestSerif.ttf");
-    let family = engine.load_user_font_file(font).unwrap().remove(0);
+    let family = engine.load_user_font_file(font).unwrap().families.remove(0);
     let corpus = corpus();
     for case in corpus["cases"].as_array().unwrap() {
         let name = case["name"].as_str().unwrap();
         let book = open_case(case);
         for mode in [WritingMode::Vertical, WritingMode::Horizontal] {
-            let settings = LayoutSettings {
-                font_family: family.clone(),
-                writing_mode: Some(mode),
-                ..LayoutSettings::default()
-            };
-            let pages = engine.layout(&book, &settings);
+            let mut settings = LayoutSettings::default();
+            settings.font_family = family.clone();
+            settings.writing_mode = Some(mode);
+            let pages = engine.layout(&book, &settings).unwrap();
             assert!(
-                engine.take_layout_errors().is_empty(),
+                engine.take_layout_warnings().is_empty(),
                 "{name}: {mode:?}: layout error"
             );
             assert!(
@@ -276,7 +277,7 @@ fn every_sample_can_be_typeset_vertically_and_horizontally() {
             );
             let items: usize = pages.iter().map(|page| page.items.len()).sum();
             // 注記が指した画像は、本の中の画像として見つかり、組まれる
-            if !book.images.is_empty() {
+            if book.image_hrefs().next().is_some() {
                 let images = pages
                     .iter()
                     .flat_map(|page| &page.items)

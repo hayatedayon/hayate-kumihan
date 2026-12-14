@@ -4,11 +4,20 @@
 //!
 //! Everything converts into the same [`Book`] shape (chapters of
 //! XHTML), so layout/search/CFI/annotations work unchanged.
-//! MOBI/AZW3 lives in [`crate::mobi`] (PalmDB container with
-//! its own compression and index records).
+//! MOBI/AZW3 ([`open_mobi`], a PalmDB container with its own compression
+//! and index records) is opened here too.
 
-use crate::aozora::decode_text_bytes;
+// Every way to open a book other than `Engine::open_book`, in one place. The
+// engine registers the embedded fonts of a book from any of them when it
+// first lays the book out.
+pub use crate::aozora::{decode_text_bytes, open_aozora, parse_aozora_text};
+pub use crate::documents::{open_docx, open_odt, open_rtf, open_xps};
+pub use crate::epub::{list_renditions, open_epub_bytes, open_with_options};
 use crate::epub::{Book, Chapter, Error, Metadata, PageProgressionDirection, Result, TocEntry};
+pub use crate::kfx::{open_kfx, parse_kfx_book};
+use crate::location::CharOffset;
+pub use crate::mobi::{open_mobi, parse_mobi_book};
+pub use crate::pdf::{open_pdf, parse_pdf_book};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
@@ -22,13 +31,84 @@ const MAX_CHAPTERS: usize = 5_000;
 fn read_capped(path: &Path) -> Result<Vec<u8>> {
     let metadata = std::fs::metadata(path)?;
     if metadata.len() > MAX_FILE_BYTES {
-        return Err(Error::LimitExceeded("file size"));
+        return Err(Error::limit_exceeded("file size"));
     }
     let bytes = std::fs::read(path)?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(Error::LimitExceeded("file size"));
+        return Err(Error::limit_exceeded("file size"));
     }
     Ok(bytes)
+}
+
+/// The format of a book held in memory, for [`Engine::open_bytes`].
+///
+/// A file path says its format by its extension; bytes in memory do not,
+/// so the caller says it.
+///
+/// [`Engine::open_bytes`]: crate::Engine::open_bytes
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Format {
+    /// EPUB (a zip with `META-INF/container.xml`).
+    Epub,
+    /// Aozora Bunko text, in any encoding [`decode_text_bytes`] knows.
+    Aozora,
+    /// A single HTML document.
+    Html,
+    /// A single Markdown document.
+    Markdown,
+    /// FictionBook 2.
+    Fb2,
+    /// MOBI, AZW and AZW3.
+    Mobi,
+    /// KFX.
+    Kfx,
+    /// PalmDOC (PDB).
+    Pdb,
+    /// PDF.
+    Pdf,
+}
+
+/// Open a book from bytes in memory. See [`Engine::open_bytes`].
+///
+/// [`Engine::open_bytes`]: crate::Engine::open_bytes
+pub fn open_bytes(bytes: &[u8], format: Format) -> Result<Book> {
+    open_bytes_within(bytes, format, MAX_FILE_BYTES)
+}
+
+/// [`open_bytes`] with a stricter limit on single-file text books.
+pub(crate) fn open_bytes_within(bytes: &[u8], format: Format, max_text_bytes: u64) -> Result<Book> {
+    const NO_TITLE: &str = "無題";
+    let text_limit = |bytes: &[u8]| {
+        if bytes.len() as u64 > max_text_bytes.min(MAX_FILE_BYTES) {
+            Err(Error::limit_exceeded("file size"))
+        } else {
+            Ok(())
+        }
+    };
+    crate::epub::guard(|| match format {
+        Format::Epub => open_epub_bytes(bytes, &crate::OpenOptions::default()),
+        Format::Aozora => {
+            text_limit(bytes)?;
+            Ok(parse_aozora_text(&decode_text_bytes(bytes), None))
+        }
+        Format::Html => {
+            text_limit(bytes)?;
+            Ok(parse_html_book(&decode_text_bytes(bytes), NO_TITLE))
+        }
+        Format::Markdown => {
+            text_limit(bytes)?;
+            Ok(parse_markdown_book(&decode_text_bytes(bytes), NO_TITLE))
+        }
+        Format::Fb2 => {
+            text_limit(bytes)?;
+            Ok(parse_fb2_book(&fb2_text(bytes), NO_TITLE))
+        }
+        Format::Mobi => parse_mobi_book(bytes, NO_TITLE),
+        Format::Kfx => parse_kfx_book(bytes),
+        Format::Pdb => parse_pdb_book(bytes, NO_TITLE),
+        Format::Pdf => parse_pdf_book(bytes, Path::new("")),
+    })
 }
 
 fn title_hint(path: &Path) -> String {
@@ -121,7 +201,7 @@ fn heading_toc(book: &Book, href: &str) -> Vec<TocEntry> {
             fragment: None,
             level: (level - 1) as usize,
             chapter_index: Some(0),
-            char_offset: offset,
+            char_offset: offset.map(CharOffset),
             epub_type: None,
         });
     }
@@ -209,6 +289,7 @@ fn open_html_unguarded(path: &Path) -> Result<Book> {
     Ok(parse_html_book(&text, &title_hint(path)))
 }
 
+/// Convert one HTML document into a [`Book`]. `title_hint` names the book when the document has no title of its own.
 pub fn parse_html_book(html: &str, title_hint: &str) -> Book {
     crate::epub::guarded_default(|| {
         let lower = html.to_ascii_lowercase();
@@ -267,6 +348,7 @@ pub fn parse_html_book(html: &str, title_hint: &str) -> Book {
 
 // ---------- Markdown ----------
 
+/// Open a Markdown file as a book.
 pub fn open_markdown(path: &Path) -> Result<Book> {
     crate::epub::guard(|| open_markdown_unguarded(path))
 }
@@ -541,23 +623,27 @@ fn md_emphasis(text: &str) -> String {
 
 // ---------- FB2 ----------
 
+/// Open a FictionBook 2 (`.fb2`) file.
 pub fn open_fb2(path: &Path) -> Result<Book> {
     crate::epub::guard(|| open_fb2_unguarded(path))
 }
 
 fn open_fb2_unguarded(path: &Path) -> Result<Book> {
     let bytes = read_capped(path)?;
-    // FB2 declares its encoding in the XML prolog; honour the
-    // common ones, else fall back to the text decoder.
+    Ok(parse_fb2_book(&fb2_text(&bytes), &title_hint(path)))
+}
+
+/// FB2 declares its encoding in the XML prolog; honour the common ones,
+/// else fall back to the text decoder.
+fn fb2_text(bytes: &[u8]) -> String {
     let head = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]).to_ascii_lowercase();
-    let text = if head.contains("windows-1251") {
-        encoding_rs::WINDOWS_1251.decode(&bytes).0.into_owned()
+    if head.contains("windows-1251") {
+        encoding_rs::WINDOWS_1251.decode(bytes).0.into_owned()
     } else if head.contains("iso-8859-1") || head.contains("windows-1252") {
-        encoding_rs::WINDOWS_1252.decode(&bytes).0.into_owned()
+        encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned()
     } else {
-        decode_text_bytes(&bytes)
-    };
-    Ok(parse_fb2_book(&text, &title_hint(path)))
+        decode_text_bytes(bytes)
+    }
 }
 
 /// FictionBook 2 subset: title-info metadata, body sections as
@@ -614,7 +700,7 @@ pub fn parse_fb2_book(xml: &str, title_hint: &str) -> Book {
                     fragment: None,
                     level: 0,
                     chapter_index: Some(index),
-                    char_offset: Some(0),
+                    char_offset: Some(CharOffset(0)),
                     epub_type: None,
                 });
             }
@@ -806,7 +892,7 @@ pub fn parse_fb2_book(xml: &str, title_hint: &str) -> Book {
             title: title.clone(),
             chapters,
             toc,
-            images: binaries,
+            images: crate::epub::shared_images(binaries),
             cover,
             metadata: Metadata {
                 titles: vec![title],
@@ -857,11 +943,11 @@ const MAX_ARCHIVE_TOTAL_BYTES: usize = 512 * 1024 * 1024;
 fn read_archive_capped(path: &Path) -> Result<Vec<u8>> {
     let metadata = std::fs::metadata(path)?;
     if metadata.len() > MAX_ARCHIVE_FILE_BYTES {
-        return Err(Error::LimitExceeded("file size"));
+        return Err(Error::limit_exceeded("file size"));
     }
     let bytes = std::fs::read(path)?;
     if bytes.len() as u64 > MAX_ARCHIVE_FILE_BYTES {
-        return Err(Error::LimitExceeded("file size"));
+        return Err(Error::limit_exceeded("file size"));
     }
     Ok(bytes)
 }
@@ -1074,13 +1160,13 @@ fn book_from_web_parts(parts: Vec<WebPart>, title_hint: &str) -> Result<Book> {
         }
     }
     if chapters.is_empty() {
-        return Err(Error::Missing("html part"));
+        return Err(Error::missing("html part"));
     }
     let title = title.unwrap_or_else(|| title_hint.to_string());
     let mut book = Book {
         title: title.clone(),
         chapters,
-        images,
+        images: crate::epub::shared_images(images),
         css,
         metadata: Metadata {
             titles: vec![title],
@@ -1110,13 +1196,13 @@ fn open_mhtml_unguarded(path: &Path) -> Result<Book> {
         if text.to_ascii_lowercase().contains("<html") {
             return Ok(parse_html_book(&text, &title_hint(path)));
         }
-        return Err(Error::Unsupported("mhtml without multipart body"));
+        return Err(Error::unsupported("mhtml without multipart body"));
     }
     let boundary = header_param(
         header_value(&headers, "content-type").unwrap_or(""),
         "boundary",
     )
-    .ok_or(Error::Missing("multipart boundary"))?;
+    .ok_or(Error::missing("multipart boundary"))?;
     let delimiter = format!("--{boundary}").into_bytes();
     let body = &bytes[body_start..];
     let mut parts: Vec<WebPart> = Vec::new();
@@ -1153,7 +1239,7 @@ fn open_mhtml_unguarded(path: &Path) -> Result<Book> {
         );
         total = total.saturating_add(decoded.len());
         if total > MAX_ARCHIVE_TOTAL_BYTES {
-            return Err(Error::LimitExceeded("archive total size"));
+            return Err(Error::limit_exceeded("archive total size"));
         }
         parts.push(WebPart {
             content_type: part_type,
@@ -1165,7 +1251,7 @@ fn open_mhtml_unguarded(path: &Path) -> Result<Book> {
         });
     }
     if parts.is_empty() {
-        return Err(Error::Missing("multipart parts"));
+        return Err(Error::missing("multipart parts"));
     }
     book_from_web_parts(parts, &title_hint(path))
 }
@@ -1247,7 +1333,7 @@ pub fn open_warc(path: &Path) -> Result<Book> {
 fn open_warc_unguarded(path: &Path) -> Result<Book> {
     let raw = read_archive_capped(path)?;
     let bytes = if raw.starts_with(&[0x1f, 0x8b]) {
-        gunzip_capped(&raw).ok_or(Error::LimitExceeded("warc gzip size"))?
+        gunzip_capped(&raw).ok_or(Error::limit_exceeded("warc gzip size"))?
     } else {
         raw
     };
@@ -1315,7 +1401,7 @@ fn open_warc_unguarded(path: &Path) -> Result<Book> {
         };
         total = total.saturating_add(body.len());
         if total > MAX_ARCHIVE_TOTAL_BYTES {
-            return Err(Error::LimitExceeded("archive total size"));
+            return Err(Error::limit_exceeded("archive total size"));
         }
         parts.push(WebPart {
             content_type: http_type,
@@ -1326,7 +1412,7 @@ fn open_warc_unguarded(path: &Path) -> Result<Book> {
         });
     }
     if parts.is_empty() {
-        return Err(Error::Missing("warc records"));
+        return Err(Error::missing("warc records"));
     }
     book_from_web_parts(parts, &title_hint(path))
 }
@@ -1407,9 +1493,9 @@ fn read_zip_text<R: Read + std::io::Seek>(
     index: usize,
     budget: &mut u64,
 ) -> Result<Vec<u8>> {
-    let entry = zip.by_index(index)?;
+    let entry = zip.by_index(index).map_err(Error::zip)?;
     if entry.size() > MAX_FILE_BYTES {
-        return Err(Error::LimitExceeded("zip text entry size"));
+        return Err(Error::limit_exceeded("zip text entry size"));
     }
     let limit = MAX_FILE_BYTES.min(*budget);
     let cap = entry.size().min(limit).min(4 * 1024 * 1024) as usize;
@@ -1417,7 +1503,7 @@ fn read_zip_text<R: Read + std::io::Seek>(
     entry.take(limit + 1).read_to_end(&mut bytes)?;
     let read = bytes.len() as u64;
     if read > MAX_FILE_BYTES || read > *budget {
-        return Err(Error::LimitExceeded("zip text entry size"));
+        return Err(Error::limit_exceeded("zip text entry size"));
     }
     *budget -= read;
     Ok(bytes)
@@ -1425,7 +1511,7 @@ fn read_zip_text<R: Read + std::io::Seek>(
 
 fn classify_zip<R: Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>) -> Result<ZipKind> {
     if zip.len() > MAX_ZIP_KIND_ENTRIES {
-        return Err(Error::LimitExceeded("zip entry count"));
+        return Err(Error::limit_exceeded("zip entry count"));
     }
     let mut texts: Vec<usize> = Vec::new();
     let mut pictures = 0usize;
@@ -1441,7 +1527,7 @@ fn classify_zip<R: Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>) -> Result
         }
     }
     if texts.len() > MAX_ZIP_TEXT_ENTRIES {
-        return Err(Error::LimitExceeded("zip text entry count"));
+        return Err(Error::limit_exceeded("zip text entry count"));
     }
     let mut budget = MAX_ZIP_TOTAL_TEXT_BYTES;
     let mut single_text = None;
@@ -1450,7 +1536,7 @@ fn classify_zip<R: Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>) -> Result
         let name = zip
             .name_for_index(index)
             .and_then(std::result::Result::ok)
-            .ok_or(Error::Missing("zip text entry name"))?
+            .ok_or(Error::missing("zip text entry name"))?
             .into_owned();
         if crate::aozora::looks_like_aozora(&bytes) {
             // 凡例や底本の無い短い作品もある。残りを説明と決めて黙って捨てない。
@@ -1488,14 +1574,14 @@ pub fn open_zip_book(path: &Path) -> Result<Book> {
 
 fn open_zip_book_unguarded(path: &Path) -> Result<Book> {
     let file = std::io::BufReader::new(std::fs::File::open(path)?);
-    let mut zip = zip::ZipArchive::new(file)?;
+    let mut zip = zip::ZipArchive::new(file).map_err(Error::zip)?;
     match classify_zip(&mut zip)? {
         ZipKind::Aozora(name, bytes) | ZipKind::Text(name, bytes) => {
             Ok(crate::aozora::open_zip_text(path, &bytes, &name, zip))
         }
         ZipKind::Comic => crate::epub::open_cbz(path),
-        ZipKind::ManyTexts => Err(Error::Missing("a single text in the zip")),
-        ZipKind::NoBook => Err(Error::Missing("zip book contents")),
+        ZipKind::ManyTexts => Err(Error::missing("a single text in the zip")),
+        ZipKind::NoBook => Err(Error::missing("zip book contents")),
     }
 }
 
@@ -1513,15 +1599,16 @@ fn open_pdb_unguarded(path: &Path) -> Result<Book> {
     const MAX_PDB_FILE_BYTES: u64 = 128 * 1024 * 1024;
     let meta = std::fs::metadata(path)?;
     if meta.len() > MAX_PDB_FILE_BYTES {
-        return Err(Error::LimitExceeded("pdb file size"));
+        return Err(Error::limit_exceeded("pdb file size"));
     }
     let bytes = std::fs::read(path)?;
     if bytes.len() as u64 > MAX_PDB_FILE_BYTES {
-        return Err(Error::LimitExceeded("pdb file size"));
+        return Err(Error::limit_exceeded("pdb file size"));
     }
     parse_pdb_book(&bytes, &title_hint(path))
 }
 
+/// Convert a PalmDOC (PDB) file held in memory into a [`Book`]. `title_hint` names the book when the file has none.
 pub fn parse_pdb_book(bytes: &[u8], title_hint: &str) -> Result<Book> {
     crate::epub::guard(|| parse_pdb_book_unguarded(bytes, title_hint))
 }
@@ -1530,7 +1617,7 @@ fn parse_pdb_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
     const MAX_PDB_TEXT_BYTES: usize = 64 * 1024 * 1024;
     const MAX_PDB_RECORDS: usize = 100_000;
     if bytes.len() < 78 {
-        return Err(Error::Missing("pdb header"));
+        return Err(Error::missing("pdb header"));
     }
     let kind = &bytes[60..68];
     if kind == b"BOOKMOBI" {
@@ -1546,22 +1633,22 @@ fn parse_pdb_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
         };
         let record_count = be_u16(76).unwrap_or(0) as usize;
         if record_count == 0 || record_count > MAX_PDB_RECORDS {
-            return Err(Error::LimitExceeded("pdb record count"));
+            return Err(Error::limit_exceeded("pdb record count"));
         }
         if 78usize
             .checked_add(record_count * 8)
             .is_none_or(|end| end > bytes.len())
         {
-            return Err(Error::Missing("pdb record table"));
+            return Err(Error::missing("pdb record table"));
         }
         let mut offsets = Vec::with_capacity(record_count);
         for i in 0..record_count {
-            offsets.push(be_u32(78 + i * 8).ok_or(Error::Missing("pdb record offset"))? as usize);
+            offsets.push(be_u32(78 + i * 8).ok_or(Error::missing("pdb record offset"))? as usize);
         }
         return parse_ereader_book(bytes, &offsets, title_hint);
     }
     if kind != b"TEXtREAd" {
-        return Err(Error::Unsupported("pdb database type"));
+        return Err(Error::unsupported("pdb database type"));
     }
     let be_u16 = |at: usize| -> Option<u16> {
         Some(u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
@@ -1571,17 +1658,17 @@ fn parse_pdb_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
     };
     let record_count = be_u16(76).unwrap_or(0) as usize;
     if record_count == 0 || record_count > MAX_PDB_RECORDS {
-        return Err(Error::LimitExceeded("pdb record count"));
+        return Err(Error::limit_exceeded("pdb record count"));
     }
     let table_end = 78usize
         .checked_add(record_count * 8)
-        .ok_or(Error::LimitExceeded("pdb record table"))?;
+        .ok_or(Error::limit_exceeded("pdb record table"))?;
     if table_end > bytes.len() {
-        return Err(Error::Missing("pdb record table"));
+        return Err(Error::missing("pdb record table"));
     }
     let mut offsets = Vec::with_capacity(record_count);
     for i in 0..record_count {
-        offsets.push(be_u32(78 + i * 8).ok_or(Error::Missing("pdb record offset"))? as usize);
+        offsets.push(be_u32(78 + i * 8).ok_or(Error::missing("pdb record offset"))? as usize);
     }
     let record = |index: usize| -> Option<&[u8]> {
         let start = *offsets.get(index)?;
@@ -1591,9 +1678,9 @@ fn parse_pdb_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
         }
         bytes.get(start..end)
     };
-    let header = record(0).ok_or(Error::Missing("palmdoc header record"))?;
+    let header = record(0).ok_or(Error::missing("palmdoc header record"))?;
     if header.len() < 16 {
-        return Err(Error::Missing("palmdoc header record"));
+        return Err(Error::missing("palmdoc header record"));
     }
     let h_u16 = |at: usize| u16::from_be_bytes([header[at], header[at + 1]]);
     let h_u32 = |at: usize| {
@@ -1603,24 +1690,24 @@ fn parse_pdb_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
     let text_len = h_u32(4) as usize;
     let text_records = h_u16(8) as usize;
     if text_len > MAX_PDB_TEXT_BYTES {
-        return Err(Error::LimitExceeded("palmdoc text size"));
+        return Err(Error::limit_exceeded("palmdoc text size"));
     }
     if text_records == 0 || text_records + 1 > record_count {
-        return Err(Error::Missing("palmdoc text records"));
+        return Err(Error::missing("palmdoc text records"));
     }
     let mut raw = Vec::with_capacity(text_len);
     for i in 1..=text_records {
-        let data = record(i).ok_or(Error::Missing("palmdoc text record"))?;
+        let data = record(i).ok_or(Error::missing("palmdoc text record"))?;
         let remaining = MAX_PDB_TEXT_BYTES - raw.len();
         let chunk = match compression {
             1 => {
                 if data.len() > remaining {
-                    return Err(Error::LimitExceeded("palmdoc text size"));
+                    return Err(Error::limit_exceeded("palmdoc text size"));
                 }
                 data.to_vec()
             }
             2 => crate::mobi::palmdoc_decompress(data, remaining)?,
-            _ => return Err(Error::Unsupported("palmdoc compression")),
+            _ => return Err(Error::unsupported("palmdoc compression")),
         };
         raw.extend(chunk);
     }
@@ -1659,12 +1746,12 @@ fn parse_pdb_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
             }
             body.push_str(&format!("<p>{}</p>", escape_html(para)));
             if body.len() > MAX_PDB_TEXT_BYTES * 2 {
-                return Err(Error::LimitExceeded("palmdoc text size"));
+                return Err(Error::limit_exceeded("palmdoc text size"));
             }
         }
     }
     if body.is_empty() {
-        return Err(Error::Missing("palmdoc text"));
+        return Err(Error::missing("palmdoc text"));
     }
     Ok(Book {
         title: title.clone(),
@@ -1681,7 +1768,7 @@ fn parse_pdb_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
 
 /// Open a CBT comic: a tar archive (plain, or gzip-compressed
 /// for `.cbt.gz` / `.tar.gz`) of page images plus an optional
-/// `ComicInfo.xml`, assembled exactly like CBZ/CB7/CBR. The tar
+/// `ComicInfo.xml`, assembled exactly like CBZ/CB7. The tar
 /// reader is hand-written (ustar prefix, GNU long names and pax
 /// `path=` records) so no new dependency enters the core; header
 /// checksums are verified and every size is capped before use.
@@ -1693,15 +1780,16 @@ fn open_cbt_unguarded(path: &Path) -> Result<Book> {
     const MAX_CBT_FILE_BYTES: u64 = 1024 * 1024 * 1024;
     let meta = std::fs::metadata(path)?;
     if meta.len() > MAX_CBT_FILE_BYTES {
-        return Err(Error::LimitExceeded("cbt file size"));
+        return Err(Error::limit_exceeded("cbt file size"));
     }
     let bytes = std::fs::read(path)?;
     if bytes.len() as u64 > MAX_CBT_FILE_BYTES {
-        return Err(Error::LimitExceeded("cbt file size"));
+        return Err(Error::limit_exceeded("cbt file size"));
     }
     parse_cbt_book(&bytes, path)
 }
 
+/// Convert a tar archive of images (`.cbt`) held in memory into a [`Book`]. `path` names the file for error messages and the title.
 pub fn parse_cbt_book(bytes: &[u8], path: &Path) -> Result<Book> {
     crate::epub::guard(|| parse_cbt_book_unguarded(bytes, path))
 }
@@ -1714,9 +1802,9 @@ fn parse_cbt_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
         flate2::read::GzDecoder::new(bytes)
             .take(MAX_TAR_BYTES as u64 + 1)
             .read_to_end(&mut expanded)
-            .map_err(|_| Error::Unsupported("cbt gzip stream"))?;
+            .map_err(|_| Error::unsupported("cbt gzip stream"))?;
         if expanded.len() > MAX_TAR_BYTES {
-            return Err(Error::LimitExceeded("cbt tar size"));
+            return Err(Error::limit_exceeded("cbt tar size"));
         }
         owned = expanded;
         &owned
@@ -1736,7 +1824,7 @@ fn parse_cbt_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
         }
         // Verify the header checksum (field counted as spaces)
         // so a non-tar file is rejected instead of misread.
-        let stored = tar_octal(&header[148..156]).ok_or(Error::Unsupported("cbt tar header"))?;
+        let stored = tar_octal(&header[148..156]).ok_or(Error::unsupported("cbt tar header"))?;
         let sum: u64 = header
             .iter()
             .enumerate()
@@ -1760,13 +1848,13 @@ fn parse_cbt_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
             })
             .sum();
         if stored != sum && stored as i64 != signed_sum {
-            return Err(Error::Unsupported("cbt tar checksum"));
+            return Err(Error::unsupported("cbt tar checksum"));
         }
         count += 1;
         if count > MAX_ZIP_ENTRIES {
-            return Err(Error::LimitExceeded("cbt entry count"));
+            return Err(Error::limit_exceeded("cbt entry count"));
         }
-        let size = tar_size(&header[124..136]).ok_or(Error::Unsupported("cbt tar size"))?;
+        let size = tar_size(&header[124..136]).ok_or(Error::unsupported("cbt tar size"))?;
         let typeflag = header[156];
         let name_field = tar_text(&header[0..100]);
         let prefix = if &header[257..262] == b"ustar" {
@@ -1787,13 +1875,13 @@ fn parse_cbt_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
         let body_end = body_start
             .checked_add(size)
             .filter(|end| *end <= data.len())
-            .ok_or(Error::Missing("cbt entry body"))?;
+            .ok_or(Error::missing("cbt entry body"))?;
         let body = &data[body_start..body_end];
         match typeflag {
             b'L' => {
                 // GNU long name for the next entry.
                 if size > 64 * 1024 {
-                    return Err(Error::LimitExceeded("cbt long name"));
+                    return Err(Error::limit_exceeded("cbt long name"));
                 }
                 long_name = Some(
                     String::from_utf8_lossy(body)
@@ -1804,7 +1892,7 @@ fn parse_cbt_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
             b'x' | b'g' => {
                 // pax extended header: `len key=value\n` records.
                 if size > 1024 * 1024 {
-                    return Err(Error::LimitExceeded("cbt pax header"));
+                    return Err(Error::limit_exceeded("cbt pax header"));
                 }
                 if typeflag == b'x' {
                     if let Some(pax_path) = pax_value(body, "path") {
@@ -1819,19 +1907,19 @@ fn parse_cbt_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
                     && !name.ends_with('/');
                 if wanted && base.eq_ignore_ascii_case("comicinfo.xml") {
                     if size > 4 * 1024 * 1024 {
-                        return Err(Error::LimitExceeded("comicinfo size"));
+                        return Err(Error::limit_exceeded("comicinfo size"));
                     }
                     comic_info = Some(String::from_utf8_lossy(body).into_owned());
                 } else if wanted && is_image_name(&name) {
                     if entries.len() >= MAX_CHAPTERS {
-                        return Err(Error::LimitExceeded("comic page count"));
+                        return Err(Error::limit_exceeded("comic page count"));
                     }
                     if size > MAX_IMAGE_BYTES {
-                        return Err(Error::LimitExceeded("cbt entry bytes"));
+                        return Err(Error::limit_exceeded("cbt entry bytes"));
                     }
                     total = total.saturating_add(size);
                     if total > MAX_TOTAL_IMAGE_BYTES {
-                        return Err(Error::LimitExceeded("total image bytes"));
+                        return Err(Error::limit_exceeded("total image bytes"));
                     }
                     entries.push((name, body.to_vec()));
                 }
@@ -1841,10 +1929,10 @@ fn parse_cbt_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
         let padded = size.div_ceil(512) * 512;
         pos = body_start
             .checked_add(padded)
-            .ok_or(Error::LimitExceeded("cbt tar size"))?;
+            .ok_or(Error::limit_exceeded("cbt tar size"))?;
     }
     if entries.is_empty() {
-        return Err(Error::Missing("comic pages"));
+        return Err(Error::missing("comic pages"));
     }
     crate::epub::comic_book(path, "application/x-cbt", entries, comic_info)
 }
@@ -1910,28 +1998,28 @@ pub fn open_fbz(path: &Path) -> Result<Book> {
 
 fn open_fbz_unguarded(path: &Path) -> Result<Book> {
     let file = std::fs::File::open(path)?;
-    let mut zip = zip::ZipArchive::new(file)?;
+    let mut zip = zip::ZipArchive::new(file).map_err(Error::zip)?;
     if zip.len() > MAX_ZIP_ENTRIES {
-        return Err(Error::LimitExceeded("zip entry count"));
+        return Err(Error::limit_exceeded("zip entry count"));
     }
     let mut fb2_name: Option<String> = None;
     for i in 0..zip.len() {
-        let entry = zip.by_index(i)?;
-        let name = entry.name()?.replace('\\', "/");
+        let entry = zip.by_index(i).map_err(Error::zip)?;
+        let name = entry.name().map_err(Error::zip)?.replace('\\', "/");
         if name.to_ascii_lowercase().ends_with(".fb2") {
             fb2_name = Some(name);
             break;
         }
     }
-    let name = fb2_name.ok_or(Error::Missing("fb2 document in fbz"))?;
-    let entry = zip.by_name(&name)?;
+    let name = fb2_name.ok_or(Error::missing("fb2 document in fbz"))?;
+    let entry = zip.by_name(&name).map_err(Error::zip)?;
     if entry.size() > MAX_FILE_BYTES {
-        return Err(Error::LimitExceeded("fb2 document size"));
+        return Err(Error::limit_exceeded("fb2 document size"));
     }
     let mut buf = Vec::new();
     entry.take(MAX_FILE_BYTES + 1).read_to_end(&mut buf)?;
     if buf.len() as u64 > MAX_FILE_BYTES {
-        return Err(Error::LimitExceeded("fb2 document size"));
+        return Err(Error::limit_exceeded("fb2 document size"));
     }
     let xml = decode_text_bytes(&buf);
     Ok(parse_fb2_book(&xml, &title_hint(path)))
@@ -2210,9 +2298,9 @@ pub fn open_webpub(path: &Path) -> Result<Book> {
 
 fn open_webpub_unguarded(path: &Path) -> Result<Book> {
     let file = std::fs::File::open(path)?;
-    let mut zip = zip::ZipArchive::new(file)?;
+    let mut zip = zip::ZipArchive::new(file).map_err(Error::zip)?;
     if zip.len() > MAX_ZIP_ENTRIES {
-        return Err(Error::LimitExceeded("zip entry count"));
+        return Err(Error::limit_exceeded("zip entry count"));
     }
     let read_named =
         |zip: &mut zip::ZipArchive<std::fs::File>, name: &str, cap: u64| -> Option<Vec<u8>> {
@@ -2225,9 +2313,9 @@ fn open_webpub_unguarded(path: &Path) -> Result<Book> {
             (buf.len() as u64 <= cap).then_some(buf)
         };
     let manifest_bytes = read_named(&mut zip, "manifest.json", MAX_FILE_BYTES)
-        .ok_or(Error::Missing("webpub manifest.json"))?;
+        .ok_or(Error::missing("webpub manifest.json"))?;
     let manifest =
-        parse_json(&manifest_bytes).map_err(|_| Error::Unsupported("webpub manifest json"))?;
+        parse_json(&manifest_bytes).map_err(|_| Error::unsupported("webpub manifest json"))?;
     let metadata_json = manifest.get("metadata").cloned().unwrap_or(Json::Null);
     let title = metadata_json
         .get("title")
@@ -2275,7 +2363,7 @@ fn open_webpub_unguarded(path: &Path) -> Result<Book> {
         .unwrap_or(&[])
     {
         if chapters.len() >= MAX_CHAPTERS {
-            return Err(Error::LimitExceeded("webpub chapter count"));
+            return Err(Error::limit_exceeded("webpub chapter count"));
         }
         let Some(href) = href_of(link) else { continue };
         let Some(bytes) = read_named(&mut zip, &href, MAX_FILE_BYTES) else {
@@ -2283,7 +2371,7 @@ fn open_webpub_unguarded(path: &Path) -> Result<Book> {
         };
         total_chapter_bytes = total_chapter_bytes.saturating_add(bytes.len());
         if total_chapter_bytes > 256 * 1024 * 1024 {
-            return Err(Error::LimitExceeded("webpub chapter bytes"));
+            return Err(Error::limit_exceeded("webpub chapter bytes"));
         }
         let text = decode_text_bytes(&bytes);
         let lower = href.to_ascii_lowercase();
@@ -2308,7 +2396,7 @@ fn open_webpub_unguarded(path: &Path) -> Result<Book> {
         chapters.push(chapter(&href, xhtml, index));
     }
     if chapters.is_empty() {
-        return Err(Error::Missing("webpub reading order chapters"));
+        return Err(Error::missing("webpub reading order chapters"));
     }
     // Resources: images, stylesheet and cover.
     let mut images: HashMap<String, Vec<u8>> = HashMap::new();
@@ -2329,7 +2417,7 @@ fn open_webpub_unguarded(path: &Path) -> Result<Book> {
             if let Some(bytes) = read_named(&mut zip, &href, MAX_IMAGE_BYTES as u64) {
                 total_image_bytes = total_image_bytes.saturating_add(bytes.len());
                 if total_image_bytes > MAX_TOTAL_IMAGE_BYTES {
-                    return Err(Error::LimitExceeded("total image bytes"));
+                    return Err(Error::limit_exceeded("total image bytes"));
                 }
                 if rels.iter().any(|r| r == "cover") && cover.is_none() {
                     cover = Some(crate::epub::Cover {
@@ -2372,7 +2460,7 @@ fn open_webpub_unguarded(path: &Path) -> Result<Book> {
                     fragment,
                     level,
                     chapter_index,
-                    char_offset: Some(0),
+                    char_offset: Some(CharOffset(0)),
                     epub_type: None,
                 });
             }
@@ -2393,7 +2481,7 @@ fn open_webpub_unguarded(path: &Path) -> Result<Book> {
                     fragment: None,
                     level: 0,
                     chapter_index: Some(i),
-                    char_offset: Some(0),
+                    char_offset: Some(CharOffset(0)),
                     epub_type: None,
                 });
             }
@@ -2413,7 +2501,7 @@ fn open_webpub_unguarded(path: &Path) -> Result<Book> {
             PageProgressionDirection::Ltr
         },
         css,
-        images,
+        images: crate::epub::shared_images(images),
         toc,
         metadata,
         cover,
@@ -2451,13 +2539,19 @@ pub(crate) fn percent_decode(s: &str) -> String {
 /// should read. Only the common heading/paragraph/list/emphasis
 /// core is converted; macros and includes are never executed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MarkupKind {
+    /// reStructuredText.
     RestructuredText,
+    /// Org mode.
     Org,
+    /// AsciiDoc.
     AsciiDoc,
+    /// TeX / LaTeX.
     Tex,
 }
 
+/// Open a file of the given markup dialect as a book.
 pub fn open_markup(path: &Path, kind: MarkupKind) -> Result<Book> {
     crate::epub::guard(|| open_markup_unguarded(path, kind))
 }
@@ -2468,6 +2562,7 @@ fn open_markup_unguarded(path: &Path, kind: MarkupKind) -> Result<Book> {
     Ok(parse_markup_book(&text, &title_hint(path), kind))
 }
 
+/// Convert markup text of the given dialect into a [`Book`]. `title_hint` names the book when the text has none.
 pub fn parse_markup_book(text: &str, title_hint: &str, kind: MarkupKind) -> Book {
     crate::epub::guarded_default(|| {
         let lines: Vec<&str> = text.lines().collect();
@@ -2899,17 +2994,17 @@ fn parse_ereader_book(bytes: &[u8], offsets: &[usize], title_hint: &str) -> Resu
         }
         bytes.get(start..end)
     };
-    let header = record(0).ok_or(Error::Missing("ereader header record"))?;
+    let header = record(0).ok_or(Error::missing("ereader header record"))?;
     if header.len() < 54 {
-        return Err(Error::Missing("ereader header record"));
+        return Err(Error::missing("ereader header record"));
     }
     let h_u16 = |at: usize| -> usize { u16::from_be_bytes([header[at], header[at + 1]]) as usize };
     let compression = h_u16(0);
     if compression == 260 || compression == 272 {
-        return Err(Error::Unsupported("ereader drm"));
+        return Err(Error::unsupported("ereader drm"));
     }
     if !matches!(compression, 1 | 2 | 10) {
-        return Err(Error::Unsupported("ereader compression"));
+        return Err(Error::unsupported("ereader compression"));
     }
     let non_text_start = h_u16(12);
     let image_count = h_u16(20);
@@ -2926,7 +3021,7 @@ fn parse_ereader_book(bytes: &[u8], offsets: &[usize], title_hint: &str) -> Resu
         match compression {
             1 => {
                 if data.len() > cap {
-                    Err(Error::LimitExceeded("ereader text size"))
+                    Err(Error::limit_exceeded("ereader text size"))
                 } else {
                     Ok(data.to_vec())
                 }
@@ -2937,9 +3032,9 @@ fn parse_ereader_book(bytes: &[u8], offsets: &[usize], title_hint: &str) -> Resu
                 flate2::read::ZlibDecoder::new(data)
                     .take(cap as u64 + 1)
                     .read_to_end(&mut out)
-                    .map_err(|_| Error::Unsupported("ereader zlib record"))?;
+                    .map_err(|_| Error::unsupported("ereader zlib record"))?;
                 if out.len() > cap {
-                    return Err(Error::LimitExceeded("ereader text size"));
+                    return Err(Error::limit_exceeded("ereader text size"));
                 }
                 Ok(out)
             }
@@ -2958,11 +3053,11 @@ fn parse_ereader_book(bytes: &[u8], offsets: &[usize], title_hint: &str) -> Resu
         }
     }
     if text_end <= 1 || text_end > record_count {
-        return Err(Error::Missing("ereader text records"));
+        return Err(Error::missing("ereader text records"));
     }
     let mut raw = Vec::new();
     for i in 1..text_end {
-        let data = record(i).ok_or(Error::Missing("ereader text record"))?;
+        let data = record(i).ok_or(Error::missing("ereader text record"))?;
         let chunk = decompress(data, MAX_TEXT_BYTES - raw.len())?;
         raw.extend(chunk);
     }
@@ -3002,7 +3097,7 @@ fn parse_ereader_book(bytes: &[u8], offsets: &[usize], title_hint: &str) -> Resu
             }
             total_image_bytes = total_image_bytes.saturating_add(png.len());
             if total_image_bytes > MAX_TOTAL_IMAGE_BYTES {
-                return Err(Error::LimitExceeded("total image bytes"));
+                return Err(Error::limit_exceeded("total image bytes"));
             }
             images.insert(name, png.to_vec());
         }
@@ -3092,7 +3187,7 @@ fn parse_ereader_book(bytes: &[u8], offsets: &[usize], title_hint: &str) -> Resu
 
     let (chapters, toc) = pml_to_chapters(&pml, &title, &footnotes, &sidebars);
     if chapters.is_empty() {
-        return Err(Error::Missing("ereader text"));
+        return Err(Error::missing("ereader text"));
     }
     let cover = images
         .keys()
@@ -3104,7 +3199,7 @@ fn parse_ereader_book(bytes: &[u8], offsets: &[usize], title_hint: &str) -> Resu
     Ok(Book {
         title,
         chapters,
-        images,
+        images: crate::epub::shared_images(images),
         toc,
         metadata,
         cover,
@@ -3202,7 +3297,7 @@ fn pml_to_chapters(
                 fragment: None,
                 level: *level,
                 chapter_index: Some(index),
-                char_offset: Some(0),
+                char_offset: Some(CharOffset(0)),
                 epub_type: None,
             });
         }
@@ -3905,6 +4000,29 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn open_bytes_reads_each_format_from_memory() {
+        let md = open_bytes(b"# Heading\n\nBody.", Format::Markdown).unwrap();
+        assert!(!md.chapters.is_empty());
+        let html = open_bytes(
+            "<html><body><p>本文</p></body></html>".as_bytes(),
+            Format::Html,
+        )
+        .unwrap();
+        assert!(html.chapters[0].xhtml.contains("本文"));
+        let aozora = open_bytes("題名\n著者\n\n本文です。".as_bytes(), Format::Aozora).unwrap();
+        assert!(!aozora.chapters.is_empty());
+        let mobi = include_bytes!("../tests/fixtures/sample.mobi");
+        let from_memory = open_bytes(mobi, Format::Mobi).unwrap();
+        assert!(!from_memory.chapters.is_empty());
+        // Wrong format for the bytes: an error, not a panic.
+        assert!(open_bytes(b"plain text", Format::Mobi).is_err());
+        assert!(open_bytes(b"plain text", Format::Epub).is_err());
+        assert!(open_bytes(b"plain text", Format::Pdf).is_err());
+        assert!(open_bytes(b"plain text", Format::Pdb).is_err());
+        assert!(open_bytes(b"plain text", Format::Kfx).is_err());
+    }
     use std::io::Write;
 
     #[test]
@@ -3918,8 +4036,8 @@ mod tests {
         assert!(book.css.contains("color:red"));
         assert_eq!(book.toc.len(), 2);
         assert_eq!(book.toc[0].label, "第一章");
-        assert_eq!(book.toc[0].char_offset, Some(0));
-        assert!(book.toc[1].char_offset.unwrap() > 0);
+        assert_eq!(book.toc[0].char_offset, Some(CharOffset(0)));
+        assert!(book.toc[1].char_offset.unwrap() > CharOffset(0));
     }
 
     #[test]

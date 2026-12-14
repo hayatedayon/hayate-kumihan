@@ -11,6 +11,7 @@
 
 use crate::epub::{Book, Chapter, Error, Metadata, PageProgressionDirection, Result, TocEntry};
 use crate::formats::{decode_entities, escape_html};
+use crate::location::CharOffset;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
@@ -57,7 +58,7 @@ fn finish_book(
         chapters,
         vertical: false,
         page_progression: PageProgressionDirection::Ltr,
-        images,
+        images: crate::epub::shared_images(images),
         toc,
         metadata: Metadata {
             titles: vec![title],
@@ -74,17 +75,17 @@ fn finish_book(
 fn read_zip(path: &Path) -> Result<HashMap<String, Vec<u8>>> {
     let metadata = std::fs::metadata(path)?;
     if metadata.len() > MAX_FILE_BYTES {
-        return Err(Error::LimitExceeded("file size"));
+        return Err(Error::limit_exceeded("file size"));
     }
     let file = std::fs::File::open(path)?;
-    let mut zip = zip::ZipArchive::new(file)?;
+    let mut zip = zip::ZipArchive::new(file).map_err(Error::zip)?;
     if zip.len() > MAX_ZIP_ENTRIES {
-        return Err(Error::LimitExceeded("zip entry count"));
+        return Err(Error::limit_exceeded("zip entry count"));
     }
     let mut out = HashMap::new();
     let mut total = 0usize;
     for i in 0..zip.len() {
-        let mut entry = zip.by_index(i)?;
+        let mut entry = zip.by_index(i).map_err(Error::zip)?;
         if entry.is_dir() {
             continue;
         }
@@ -101,11 +102,11 @@ fn read_zip(path: &Path) -> Result<HashMap<String, Vec<u8>>> {
             .take((MAX_ENTRY_BYTES + 1) as u64)
             .read_to_end(&mut bytes)?;
         if bytes.len() > MAX_ENTRY_BYTES {
-            return Err(Error::LimitExceeded("zip entry size"));
+            return Err(Error::limit_exceeded("zip entry size"));
         }
         total = total.saturating_add(bytes.len());
         if total > MAX_TOTAL_BYTES {
-            return Err(Error::LimitExceeded("zip total size"));
+            return Err(Error::limit_exceeded("zip total size"));
         }
         out.insert(name, bytes);
     }
@@ -159,13 +160,14 @@ fn collect_images(files: &HashMap<String, Vec<u8>>, prefix: &str) -> HashMap<Str
 
 // ---------- DOCX ----------
 
+/// Open a Word (`.docx`) file as a book.
 pub fn open_docx(path: &Path) -> Result<Book> {
     crate::epub::guard(|| open_docx_unguarded(path))
 }
 
 fn open_docx_unguarded(path: &Path) -> Result<Book> {
     let files = read_zip(path)?;
-    let document = xml_text(&files, "word/document.xml").ok_or(Error::Missing("document.xml"))?;
+    let document = xml_text(&files, "word/document.xml").ok_or(Error::missing("document.xml"))?;
     // Relationship id -> target (images, hyperlinks). External
     // targets are kept as link hrefs only, never fetched.
     let mut rels: HashMap<String, String> = HashMap::new();
@@ -373,13 +375,14 @@ fn docx_body(xml: &str, rels: &HashMap<String, String>) -> String {
 
 // ---------- ODT ----------
 
+/// Open an OpenDocument text (`.odt`) file as a book.
 pub fn open_odt(path: &Path) -> Result<Book> {
     crate::epub::guard(|| open_odt_unguarded(path))
 }
 
 fn open_odt_unguarded(path: &Path) -> Result<Book> {
     let files = read_zip(path)?;
-    let content = xml_text(&files, "content.xml").ok_or(Error::Missing("content.xml"))?;
+    let content = xml_text(&files, "content.xml").ok_or(Error::missing("content.xml"))?;
     let (mut title, mut creators) = (title_hint(path), Vec::new());
     if let Some(meta) = xml_text(&files, "meta.xml") {
         let mut reader = quick_xml::Reader::from_str(&meta);
@@ -538,6 +541,7 @@ fn odt_body(xml: &str) -> String {
 
 // ---------- XPS / OXPS ----------
 
+/// Open an XPS (`.xps`, `.oxps`) file as a book.
 pub fn open_xps(path: &Path) -> Result<Book> {
     crate::epub::guard(|| open_xps_unguarded(path))
 }
@@ -583,10 +587,10 @@ fn open_xps_unguarded(path: &Path) -> Result<Book> {
         page_names = names;
     }
     if page_names.is_empty() {
-        return Err(Error::Missing("FixedPage"));
+        return Err(Error::missing("FixedPage"));
     }
     if page_names.len() > MAX_CHAPTERS {
-        return Err(Error::LimitExceeded("page count"));
+        return Err(Error::limit_exceeded("page count"));
     }
     let title = title_hint(path);
     let mut chapters = Vec::new();
@@ -611,7 +615,7 @@ fn open_xps_unguarded(path: &Path) -> Result<Book> {
         ));
     }
     if chapters.is_empty() {
-        return Err(Error::Missing("FixedPage content"));
+        return Err(Error::missing("FixedPage content"));
     }
     Ok(finish_book(title, Vec::new(), chapters, images, Vec::new()))
 }
@@ -1067,6 +1071,7 @@ fn xps_page_body(xml: &str) -> (String, Option<Vec<u8>>) {
 
 // ---------- RTF ----------
 
+/// Open an RTF (`.rtf`) file as a book.
 pub fn open_rtf(path: &Path) -> Result<Book> {
     crate::epub::guard(|| open_rtf_unguarded(path))
 }
@@ -1074,7 +1079,7 @@ pub fn open_rtf(path: &Path) -> Result<Book> {
 fn open_rtf_unguarded(path: &Path) -> Result<Book> {
     let metadata = std::fs::metadata(path)?;
     if metadata.len() > MAX_FILE_BYTES {
-        return Err(Error::LimitExceeded("file size"));
+        return Err(Error::limit_exceeded("file size"));
     }
     let bytes = std::fs::read(path)?;
     let (title, creators, body, images) = parse_rtf(&bytes, &title_hint(path));
@@ -1707,7 +1712,7 @@ fn heading_toc(book: &Book) -> Vec<TocEntry> {
             fragment: None,
             level: (level - 1) as usize,
             chapter_index: Some(0),
-            char_offset: offset,
+            char_offset: offset.map(CharOffset),
             epub_type: None,
         });
     }

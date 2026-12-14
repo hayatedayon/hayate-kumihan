@@ -5,40 +5,133 @@
 
 use crate::annotations::AnnotationSet;
 use crate::epub::{parse_chapter, Book, Inline};
+use crate::location::{CharOffset, TextRange};
 use crate::search::SearchHit;
-use crate::Highlight;
+use crate::{Color, Highlight};
 use std::collections::HashMap;
 
 // ---------- accessibility tree ----------
 
+/// The role of an [`A11yNode`], as a screen reader announces it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum A11yRole {
+    /// A heading (`h1` to `h6`).
     Heading,
+    /// A paragraph of text.
     Paragraph,
+    /// A list item.
     ListItem,
+    /// A block quotation.
     BlockQuote,
+    /// A table data cell.
     TableCell,
+    /// A table header cell.
     TableHeader,
+    /// A figure (`figure`).
     Figure,
+    /// An image.
     Image,
+    /// A caption (`figcaption`, `caption`).
     Caption,
+    /// A note (`aside`).
     Note,
+    /// A separator (`hr`).
     Separator,
 }
 
+/// One block of a chapter in the order a screen reader reads it; see [`accessibility_tree`].
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct A11yNode {
+    /// What kind of block it is.
     pub role: A11yRole,
     /// Heading level (1-6) for headings, 0 otherwise.
     pub level: usize,
     /// Spoken text: ruby readings follow their base in
     /// parentheses, images speak their alt text.
     pub text: String,
+    /// Chapter of the block.
     pub chapter_index: usize,
-    pub char_start: usize,
-    pub char_end: usize,
+    /// Offset of the first character of the block.
+    pub char_start: CharOffset,
+    /// Offset after the last character of the block.
+    pub char_end: CharOffset,
     /// `epub:type` values on the block, when declared.
     pub epub_types: Vec<String>,
+}
+
+/// The reading of one ruby annotation in a chapter, with the text it sits
+/// over.
+///
+/// The plain text of a chapter ([`chapter_plain_text`](crate::chapter_plain_text))
+/// keeps the base and leaves the reading out, so a reading is found by its
+/// position in that text, not in the text itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RubyReading {
+    /// Where the base text is, counted in the chapter's plain text.
+    pub range: TextRange,
+    /// The text the reading sits over (the characters in `range`).
+    pub base: String,
+    /// The reading itself, as written in the `rt` element.
+    pub reading: String,
+}
+
+/// The ruby readings of one chapter, in reading order.
+///
+/// Positions are those of the chapter's plain text, so `range` can be
+/// compared with the offsets of a search hit, a page or a bookmark. A ruby
+/// without a reading is left out, because there is nothing to read in its
+/// place. An unknown chapter gives an empty list.
+///
+/// ```
+/// use hayate_kumihan::assist::ruby_readings;
+/// use hayate_kumihan::{Book, Chapter};
+///
+/// let mut chapter = Chapter::default();
+/// chapter.xhtml =
+///     "<html><body><p>本<ruby>気<rt>マジ</rt></ruby>だ。</p></body></html>".to_string();
+/// let mut book = Book::default();
+/// book.chapters.push(chapter);
+///
+/// let readings = ruby_readings(&book, 0);
+/// assert_eq!(readings.len(), 1);
+/// assert_eq!(readings[0].base, "気");
+/// assert_eq!(readings[0].reading, "マジ");
+/// assert_eq!((readings[0].range.start.get(), readings[0].range.end.get()), (1, 2));
+/// ```
+pub fn ruby_readings(book: &Book, chapter_index: usize) -> Vec<RubyReading> {
+    crate::epub::guarded_default(|| {
+        let Some(chapter) = book.chapters.get(chapter_index) else {
+            return Vec::new();
+        };
+        let parsed = parse_chapter(&chapter.xhtml, &chapter.href);
+        parsed
+            .blocks
+            .iter()
+            .flat_map(|block| &block.inlines)
+            .filter_map(ruby_reading_of)
+            .collect()
+    })
+}
+
+/// The reading an inline carries, when it is a ruby with a reading. Both
+/// [`ruby_readings`] and [`accessibility_tree`] take readings from here, so
+/// they cannot disagree.
+fn ruby_reading_of(inline: &Inline) -> Option<RubyReading> {
+    let Inline::Ruby { base, rt, .. } = inline else {
+        return None;
+    };
+    if rt.is_empty() {
+        return None;
+    }
+    let start = CharOffset(inline.char_offset());
+    Some(RubyReading {
+        range: TextRange::new(start, start + inline.char_len()),
+        base: base.clone(),
+        reading: rt.clone(),
+    })
 }
 
 /// Structured reading order for one chapter, for screen readers
@@ -68,14 +161,11 @@ pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Vec<A11yNode> {
                         char_end = char_end.max(char_offset + t.chars().count());
                     }
                     Inline::Ruby {
-                        base,
-                        rt,
-                        char_offset,
-                        ..
+                        base, char_offset, ..
                     } => {
                         text.push_str(base);
-                        if !rt.is_empty() {
-                            text.push_str(&format!("（{rt}）"));
+                        if let Some(ruby) = ruby_reading_of(inline) {
+                            text.push_str(&format!("（{}）", ruby.reading));
                         }
                         char_start.get_or_insert(*char_offset);
                         char_end = char_end.max(char_offset + base.chars().count());
@@ -121,8 +211,8 @@ pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Vec<A11yNode> {
                     level,
                     text: trimmed,
                     chapter_index,
-                    char_start: char_start.unwrap_or(0),
-                    char_end,
+                    char_start: CharOffset(char_start.unwrap_or(0)),
+                    char_end: CharOffset(char_end),
                     epub_types: epub_types.clone(),
                 });
             }
@@ -136,8 +226,8 @@ pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Vec<A11yNode> {
                         alt
                     },
                     chapter_index,
-                    char_start: at,
-                    char_end: at,
+                    char_start: CharOffset(at),
+                    char_end: CharOffset(at),
                     epub_types: epub_types.clone(),
                 });
             }
@@ -148,11 +238,16 @@ pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Vec<A11yNode> {
 
 // ---------- dictionary ----------
 
+/// The word at a position with the text around it; see [`dictionary_lookup`].
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct DictionaryLookup {
+    /// Chapter of the word.
     pub chapter_index: usize,
-    pub char_start: usize,
-    pub char_end: usize,
+    /// Offset of the first character of the word.
+    pub char_start: CharOffset,
+    /// Offset after the last character of the word.
+    pub char_end: CharOffset,
     /// The word at the caret, expanded to script boundaries.
     pub word: String,
     /// Lemma candidates, most likely first (the word itself is
@@ -160,7 +255,9 @@ pub struct DictionaryLookup {
     /// common Japanese verb/adjective endings. A real
     /// morphological analyser belongs in the host.
     pub lemma_candidates: Vec<String>,
+    /// Text just before the word (a window of the size asked for).
     pub before: String,
+    /// Text just after the word (a window of the size asked for).
     pub after: String,
 }
 
@@ -190,7 +287,7 @@ fn script_of(c: char) -> Script {
 pub fn dictionary_lookup(
     book: &Book,
     chapter_index: usize,
-    char_offset: usize,
+    char_offset: CharOffset,
     context_chars: usize,
 ) -> Option<DictionaryLookup> {
     crate::epub::guarded_default(|| {
@@ -199,7 +296,7 @@ pub fn dictionary_lookup(
         if plain.is_empty() {
             return None;
         }
-        let mut at = char_offset.min(plain.len() - 1);
+        let mut at = char_offset.get().min(plain.len() - 1);
         if script_of(plain[at]) == Script::Other && at > 0 {
             at -= 1;
         }
@@ -268,8 +365,8 @@ pub fn dictionary_lookup(
             .collect();
         Some(DictionaryLookup {
             chapter_index,
-            char_start: start,
-            char_end: end,
+            char_start: CharOffset(start),
+            char_end: CharOffset(end),
             lemma_candidates: lemma_candidates(&word),
             word,
             before,
@@ -367,7 +464,7 @@ fn lemma_candidates(word: &str) -> Vec<String> {
 
 /// All search hits as layout highlights in one colour, for
 /// `LayoutSettings::highlights`.
-pub fn search_highlights(hits: &[SearchHit], color: [u8; 4]) -> Vec<Highlight> {
+pub fn search_highlights(hits: &[SearchHit], color: Color) -> Vec<Highlight> {
     hits.iter()
         .map(|hit| Highlight {
             chapter_index: hit.chapter_index,
@@ -387,8 +484,8 @@ pub fn hit_context(
 ) -> Option<(String, String, String)> {
     let chapter = book.chapters.get(hit.chapter_index)?;
     let plain: Vec<char> = crate::epub::chapter_plain_text(chapter).chars().collect();
-    let start = hit.char_offset.min(plain.len());
-    let end = (hit.char_offset + hit.char_len).min(plain.len());
+    let start = hit.char_offset.get().min(plain.len());
+    let end = (hit.char_offset.get() + hit.char_len).min(plain.len());
     let before: String = plain[start.saturating_sub(context_chars)..start]
         .iter()
         .collect();
@@ -448,19 +545,48 @@ pub fn prerender_plan(
 /// durable anchor; chapter/offset and progress are conveniences
 /// for hosts that have not opened the book yet.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ReadingPositionSync {
+    /// Identifier of the book, host-assigned.
     pub book_id: Option<String>,
+    /// EPUB CFI of the position.
     pub cfi: String,
+    /// Chapter of the position.
     pub chapter_index: usize,
-    pub char_offset: usize,
+    /// Character offset of the position in the chapter.
+    pub char_offset: CharOffset,
     /// 0.0-1.0 through the book.
     pub progress: f64,
     /// RFC 3339 timestamp, host-assigned.
     pub updated_at: String,
+    /// Identifier of the device that wrote the position.
     pub device_id: String,
 }
 
 impl ReadingPositionSync {
+    /// A position to hand to another device. `progress` is 0.0-1.0
+    /// through the book; `updated_at` is an RFC 3339 timestamp.
+    pub fn new(
+        book_id: Option<String>,
+        cfi: impl Into<String>,
+        chapter_index: usize,
+        char_offset: CharOffset,
+        progress: f64,
+        updated_at: impl Into<String>,
+        device_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            book_id,
+            cfi: cfi.into(),
+            chapter_index,
+            char_offset,
+            progress,
+            updated_at: updated_at.into(),
+            device_id: device_id.into(),
+        }
+    }
+
+    /// The position as a JSON object.
     pub fn to_json(&self) -> String {
         fn esc(s: &str) -> String {
             let mut out = String::new();
@@ -595,15 +721,65 @@ mod tests {
     }
 
     #[test]
+    fn ruby_readings_point_at_the_base_in_the_plain_text() {
+        let book = book(
+            "<html><body><p>これは<ruby>漢字<rt>かんじ</rt></ruby>と<ruby>本気<rt>マジ</rt></ruby>。</p>\
+             <p><ruby>無<rt></rt></ruby>い。</p><p>終わり<ruby>海<rt>うみ</rt></ruby></p></body></html>",
+        );
+        let plain = crate::epub::chapter_plain_text(&book.chapters[0]);
+        let readings = ruby_readings(&book, 0);
+        assert_eq!(readings.len(), 3, "the ruby without a reading is left out");
+        for ruby in &readings {
+            let found: String = plain
+                .chars()
+                .skip(ruby.range.start.get())
+                .take(ruby.range.len())
+                .collect();
+            assert_eq!(found, ruby.base, "the range holds the base text");
+        }
+        assert_eq!(readings[0].reading, "かんじ");
+        assert_eq!(
+            readings[0].range,
+            TextRange::new(CharOffset(3), CharOffset(5))
+        );
+        assert_eq!(readings[1].reading, "マジ");
+        assert_eq!(
+            readings[1].range,
+            TextRange::new(CharOffset(6), CharOffset(8))
+        );
+        assert_eq!(readings[2].base, "海");
+        assert!(readings
+            .windows(2)
+            .all(|w| w[0].range.end <= w[1].range.start));
+    }
+
+    #[test]
+    fn ruby_readings_of_an_unknown_chapter_or_a_chapter_without_ruby_are_empty() {
+        let book = book("<html><body><p>ルビの無い本文。</p></body></html>");
+        assert!(ruby_readings(&book, 0).is_empty());
+        assert!(ruby_readings(&book, 7).is_empty());
+    }
+
+    #[test]
+    fn the_accessibility_tree_and_ruby_readings_agree() {
+        let book =
+            book("<html><body><p>これは<ruby>漢字<rt>かんじ</rt></ruby>だ。</p></body></html>");
+        let ruby = &ruby_readings(&book, 0)[0];
+        let nodes = accessibility_tree(&book, 0);
+        let spoken = format!("{}（{}）", ruby.base, ruby.reading);
+        assert!(nodes[0].text.contains(&spoken), "{:?}", nodes[0].text);
+    }
+
+    #[test]
     fn dictionary_word_and_lemmas() {
         let book = book("<html><body><p>彼は本を読んだ。Running quickly.</p></body></html>");
         let plain = crate::epub::chapter_plain_text(&book.chapters[0]);
         let at = plain.chars().position(|c| c == '読').unwrap();
-        let lookup = dictionary_lookup(&book, 0, at, 4).unwrap();
+        let lookup = dictionary_lookup(&book, 0, CharOffset(at), 4).unwrap();
         assert_eq!(lookup.word, "読んだ");
         assert!(lookup.lemma_candidates.contains(&"読む".to_string()));
         let at = plain.chars().position(|c| c == 'R').unwrap();
-        let lookup = dictionary_lookup(&book, 0, at, 4).unwrap();
+        let lookup = dictionary_lookup(&book, 0, CharOffset(at), 4).unwrap();
         assert_eq!(lookup.word, "Running");
         assert!(lookup.lemma_candidates.contains(&"run".to_string()));
     }
@@ -615,13 +791,13 @@ mod tests {
         assert!(prerender_plan(0, 0, 2, 2, false).is_empty());
         let hits = vec![SearchHit {
             chapter_index: 0,
-            char_offset: 3,
+            char_offset: CharOffset(3),
             char_len: 2,
             snippet: String::new(),
         }];
-        let highlights = search_highlights(&hits, [255, 255, 0, 128]);
-        assert_eq!(highlights[0].char_start, 3);
-        assert_eq!(highlights[0].char_end, 5);
+        let highlights = search_highlights(&hits, Color::rgba(255, 255, 0, 128));
+        assert_eq!(highlights[0].char_start, CharOffset(3));
+        assert_eq!(highlights[0].char_end, CharOffset(5));
     }
 
     #[test]
@@ -630,7 +806,7 @@ mod tests {
             book_id: None,
             cfi: "epubcfi(/6/2)".to_string(),
             chapter_index: 0,
-            char_offset: 0,
+            char_offset: CharOffset(0),
             progress: 0.9,
             updated_at: "2026-12-08T10:00:00+09:00".to_string(),
             device_id: "a".to_string(),

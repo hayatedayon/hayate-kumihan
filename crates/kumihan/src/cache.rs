@@ -16,34 +16,124 @@
 
 use crate::display::Page;
 use crate::epub::Book;
-use crate::LayoutSettings;
-use std::hash::{Hash, Hasher};
+use crate::location::CharOffset;
+use crate::{Color, LayoutSettings};
 
-pub const PAGINATION_CACHE_VERSION: u32 = 3;
+/// Version of the serialised form, of the keys it holds and of the pages
+/// a layout produces.
+///
+/// Raised whenever a saved cache could no longer be trusted: to 2 and 3
+/// when a fix changed where pages break (vertical text-combine, then Latin
+/// word grouping and quotation marks), and to 4 when the keys became stable.
+/// The keys used the standard library's `DefaultHasher` (whose algorithm is
+/// not promised) and walked the images in a `HashMap`'s order, so one book
+/// could give different keys.
+pub const PAGINATION_CACHE_VERSION: u32 = 4;
+
+/// FNV-1a over 64 bits, fed through explicit methods.
+///
+/// The cache keys are saved to disk, so they must not depend on the Rust
+/// version, the platform's byte order or its pointer width. That rules out
+/// `std::hash::Hash`, whose output is not promised to stay the same, so
+/// every value is written here as bytes of a fixed layout: integers
+/// little-endian, strings with their length in front, `Option`s with a
+/// one-byte tag.
+struct KeyWriter(u64);
+
+impl KeyWriter {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 ^= u64::from(byte);
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn u8(&mut self, value: u8) {
+        self.bytes(&[value]);
+    }
+
+    fn u64(&mut self, value: u64) {
+        self.bytes(&value.to_le_bytes());
+    }
+
+    fn usize(&mut self, value: usize) {
+        self.u64(value as u64);
+    }
+
+    fn bool(&mut self, value: bool) {
+        self.u8(u8::from(value));
+    }
+
+    fn f32(&mut self, value: f32) {
+        self.bytes(&value.to_bits().to_le_bytes());
+    }
+
+    fn str(&mut self, value: &str) {
+        self.usize(value.len());
+        self.bytes(value.as_bytes());
+    }
+
+    fn color(&mut self, value: Color) {
+        self.bytes(&value.to_array());
+    }
+
+    fn option<T>(&mut self, value: Option<T>, write: impl FnOnce(&mut Self, T)) {
+        match value {
+            None => self.u8(0),
+            Some(value) => {
+                self.u8(1);
+                write(self, value);
+            }
+        }
+    }
+}
+
 const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CACHED_PAGES: usize = 200_000;
 
 /// One cached page boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CachedPage {
+    /// Chapter of the page.
     pub chapter_index: usize,
-    pub char_start: usize,
-    pub char_end: usize,
+    /// Offset of the first character on the page.
+    pub char_start: CharOffset,
+    /// Offset after the last character on the page.
+    pub char_end: CharOffset,
+    /// Whether the page is laid out vertically.
     pub vertical: bool,
 }
 
 /// Page boundaries for one (book, settings) pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PaginationCache {
+    /// Version of the cache format; a cache of another version does not match.
     pub version: u32,
-    pub book_fingerprint: u64,
-    pub settings_fingerprint: u64,
+    /// [`book_cache_key`] of the book the cache was made for.
+    pub book_cache_key: u64,
+    /// [`settings_cache_key`] of the settings the cache was made for.
+    pub settings_cache_key: u64,
+    /// The page boundaries in reading order.
     pub pages: Vec<CachedPage>,
 }
 
+/// Why a [`PaginationCache`] could not be read or used.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CacheError {
+    /// Malformed text or a violation of the format.
     Invalid(String),
+    /// A cache version this build does not understand.
     UnsupportedVersion(u32),
     /// Cache belongs to another book or other settings.
     Mismatch,
@@ -63,44 +153,76 @@ impl std::fmt::Display for CacheError {
 
 impl std::error::Error for CacheError {}
 
-// テスト用：`book_fingerprint` が本の中身を全部なめた回数（スレッドごと）。
+// テスト用：`book_cache_key` が本の中身を全部なめた回数（スレッドごと）。
 #[cfg(test)]
 thread_local! {
     pub(crate) static FINGERPRINT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Fingerprint of the book identity and chapter shape. Two
+/// Key of the book identity and chapter shape. Two
 /// different editions of a book (different chapter lengths)
 /// must not share a cache.
-pub fn book_fingerprint(book: &Book) -> u64 {
+///
+/// The same book gives the same key on every run, Rust version and
+/// platform, so a key saved in a [`PaginationCache`] can be compared with
+/// one computed later. This key and [`crate::shared_book_fingerprint`] are
+/// different things: this one is made from an opened [`Book`] and only
+/// says whether a saved page layout still fits; the other is made from
+/// the file and names the book when a reading position is shared.
+pub fn book_cache_key(book: &Book) -> u64 {
     #[cfg(test)]
     FINGERPRINT_CALLS.with(|c| c.set(c.get() + 1));
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    book.title.hash(&mut h);
-    book.metadata.identifier.hash(&mut h);
-    book.chapters.len().hash(&mut h);
+    let mut h = KeyWriter::new();
+    h.str(&book.title);
+    h.option(book.metadata.identifier.as_deref(), KeyWriter::str);
+    h.usize(book.chapters.len());
     for chapter in &book.chapters {
-        chapter.href.hash(&mut h);
+        h.str(&chapter.href);
         // Hash the content itself, not just its length: two
         // different books (or editions) with equal-length
         // chapters must not share cached pages.
-        chapter.xhtml.hash(&mut h);
-        chapter.linear.hash(&mut h);
+        h.str(&chapter.xhtml);
+        h.bool(chapter.linear);
     }
-    book.css.hash(&mut h);
-    book.vertical.hash(&mut h);
-    book.images.len().hash(&mut h);
-    for (href, bytes) in &book.images {
-        href.hash(&mut h);
-        bytes.len().hash(&mut h);
+    h.str(&book.css);
+    h.bool(book.vertical);
+    // Walk the images by href: a `HashMap` has no stable order.
+    let hrefs: Vec<&str> = book.image_hrefs().collect();
+    h.usize(hrefs.len());
+    for href in hrefs {
+        h.str(href);
+        h.usize(book.image(href).map_or(0, |bytes| bytes.len()));
     }
     h.finish()
 }
 
-/// Fingerprint of every layout-affecting setting. Highlight
+/// Key of what decides which embedded fonts a book brings: its font files
+/// (names and sizes) and its style sheets. Much cheaper than
+/// [`book_cache_key`], which reads every chapter; the engine uses it to
+/// register a book's fonts once.
+pub(crate) fn book_fonts_key(book: &Book) -> u64 {
+    let mut h = KeyWriter::new();
+    let mut fonts: Vec<(&String, usize)> = book.fonts.iter().map(|(k, v)| (k, v.len())).collect();
+    fonts.sort();
+    h.usize(fonts.len());
+    for (href, len) in fonts {
+        h.str(href);
+        h.usize(len);
+    }
+    h.usize(book.css_files.len());
+    for (href, text) in &book.css_files {
+        h.str(href);
+        h.str(text);
+    }
+    h.finish()
+}
+
+/// Key of every layout-affecting setting. Highlight
 /// ranges are excluded: they do not move page boundaries.
-pub fn settings_fingerprint(settings: &LayoutSettings) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+///
+/// Stable in the same way as [`book_cache_key`].
+pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
+    let mut h = KeyWriter::new();
     for v in [
         settings.page_width,
         settings.page_height,
@@ -109,13 +231,11 @@ pub fn settings_fingerprint(settings: &LayoutSettings) -> u64 {
         settings.ruby_scale,
         settings.letter_spacing,
     ] {
-        v.to_bits().hash(&mut h);
+        h.f32(v);
     }
-    settings.font_family.hash(&mut h);
-    settings.line_pitch.map(f32::to_bits).hash(&mut h);
-    (settings.writing_mode as Option<crate::WritingMode>)
-        .map(|m| m as u8)
-        .hash(&mut h);
+    h.str(&settings.font_family);
+    h.option(settings.line_pitch, KeyWriter::f32);
+    h.option(settings.writing_mode, |h, mode| h.u8(mode as u8));
     for v in [
         settings.margin_top,
         settings.margin_right,
@@ -123,18 +243,18 @@ pub fn settings_fingerprint(settings: &LayoutSettings) -> u64 {
         settings.margin_left,
         settings.max_line_length,
     ] {
-        v.map(f32::to_bits).hash(&mut h);
+        h.option(v, KeyWriter::f32);
     }
-    settings.gutter.to_bits().hash(&mut h);
-    (settings.page_side as u8).hash(&mut h);
-    settings.ruby_visible.hash(&mut h);
-    settings.text_color.hash(&mut h);
-    settings.background_color.hash(&mut h);
-    settings.override_css_color.hash(&mut h);
-    // Hashed only for `InFlow`, so a cache made under the default
+    h.f32(settings.gutter);
+    h.u8(settings.page_side as u8);
+    h.bool(settings.ruby_visible);
+    h.option(settings.text_color, KeyWriter::color);
+    h.option(settings.background_color, KeyWriter::color);
+    h.bool(settings.override_css_color);
+    // Written only for `InFlow`, so a cache made under the default
     // stays valid and the two values never share one.
     if settings.non_linear == crate::NonLinear::InFlow {
-        "non-linear-in-flow".hash(&mut h);
+        h.str("non-linear-in-flow");
     }
     h.finish()
 }
@@ -144,15 +264,15 @@ impl PaginationCache {
     pub fn from_pages(book: &Book, settings: &LayoutSettings, pages: &[Page]) -> Self {
         Self {
             version: PAGINATION_CACHE_VERSION,
-            book_fingerprint: book_fingerprint(book),
-            settings_fingerprint: settings_fingerprint(settings),
+            book_cache_key: book_cache_key(book),
+            settings_cache_key: settings_cache_key(settings),
             pages: pages
                 .iter()
                 .take(MAX_CACHED_PAGES)
                 .map(|p| CachedPage {
                     chapter_index: p.chapter_index,
-                    char_start: p.char_start,
-                    char_end: p.char_end,
+                    char_start: CharOffset(p.char_start.get()),
+                    char_end: CharOffset(p.char_end.get()),
                     vertical: p.vertical,
                 })
                 .collect(),
@@ -163,10 +283,11 @@ impl PaginationCache {
     /// these settings.
     pub fn matches(&self, book: &Book, settings: &LayoutSettings) -> bool {
         self.version == PAGINATION_CACHE_VERSION
-            && self.book_fingerprint == book_fingerprint(book)
-            && self.settings_fingerprint == settings_fingerprint(settings)
+            && self.book_cache_key == book_cache_key(book)
+            && self.settings_cache_key == settings_cache_key(settings)
     }
 
+    /// Whether the cache can be used for `book` under `settings`, as an error that says why not.
     pub fn check(&self, book: &Book, settings: &LayoutSettings) -> Result<(), CacheError> {
         if self.version != PAGINATION_CACHE_VERSION {
             return Err(CacheError::UnsupportedVersion(self.version));
@@ -179,7 +300,11 @@ impl PaginationCache {
     }
 
     /// Page index holding a position, from boundaries alone.
-    pub fn page_for_position(&self, chapter_index: usize, char_offset: usize) -> Option<usize> {
+    pub fn page_for_position(
+        &self,
+        chapter_index: usize,
+        char_offset: CharOffset,
+    ) -> Option<usize> {
         self.pages
             .iter()
             .position(|p| {
@@ -200,8 +325,8 @@ impl PaginationCache {
         out.push_str(&format!(
             "hayate-pagination-cache {}\nbook {:016x}\nsettings {:016x}\npages {}\n",
             self.version,
-            self.book_fingerprint,
-            self.settings_fingerprint,
+            self.book_cache_key,
+            self.settings_cache_key,
             self.pages.len()
         ));
         for p in &self.pages {
@@ -237,8 +362,8 @@ impl PaginationCache {
                 .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
                 .ok_or_else(|| CacheError::Invalid(format!("bad {key} line")))
         };
-        let book_fingerprint = parse_hex(lines.next(), "book ")?;
-        let settings_fingerprint = parse_hex(lines.next(), "settings ")?;
+        let book_cache_key = parse_hex(lines.next(), "book ")?;
+        let settings_cache_key = parse_hex(lines.next(), "settings ")?;
         let count: usize = lines
             .next()
             .and_then(|l| l.strip_prefix("pages "))
@@ -268,15 +393,15 @@ impl PaginationCache {
             }
             pages.push(CachedPage {
                 chapter_index,
-                char_start,
-                char_end,
+                char_start: CharOffset(char_start),
+                char_end: CharOffset(char_end),
                 vertical,
             });
         }
         Ok(Self {
             version,
-            book_fingerprint,
-            settings_fingerprint,
+            book_cache_key,
+            settings_cache_key,
             pages,
         })
     }
@@ -286,6 +411,53 @@ impl PaginationCache {
 mod tests {
     use super::*;
     use crate::epub::Chapter;
+
+    fn book_with_images(count: usize) -> Book {
+        let mut book = Book {
+            title: "t".into(),
+            ..Book::default()
+        };
+        for i in 0..count {
+            book.insert_image(format!("images/{i:02}.png"), vec![i as u8; i + 1]);
+        }
+        book
+    }
+
+    #[test]
+    fn the_book_key_does_not_depend_on_the_order_images_were_added() {
+        // Every `HashMap` has its own random order, so building the same
+        // book many times would give different keys if the key followed it.
+        let first = book_cache_key(&book_with_images(16));
+        for _ in 0..20 {
+            assert_eq!(book_cache_key(&book_with_images(16)), first);
+        }
+        let mut reversed = Book {
+            title: "t".into(),
+            ..Book::default()
+        };
+        for i in (0..16).rev() {
+            reversed.insert_image(format!("images/{i:02}.png"), vec![i as u8; i + 1]);
+        }
+        assert_eq!(book_cache_key(&reversed), first);
+        assert_ne!(book_cache_key(&book_with_images(15)), first);
+    }
+
+    #[test]
+    fn the_keys_are_fixed_numbers() {
+        // The keys are saved to disk, so these values must not change with
+        // the Rust version or the platform. Change them only together with
+        // `PAGINATION_CACHE_VERSION`.
+        assert_eq!(book_cache_key(&Book::default()), BOOK_KEY_OF_AN_EMPTY_BOOK);
+        assert_eq!(
+            settings_cache_key(&LayoutSettings::default()),
+            SETTINGS_KEY_OF_THE_DEFAULTS
+        );
+    }
+
+    /// FNV-1a over the bytes described on [`KeyWriter`], worked out by hand
+    /// in a separate script, not by this code.
+    const BOOK_KEY_OF_AN_EMPTY_BOOK: u64 = 13_055_558_309_906_261_613;
+    const SETTINGS_KEY_OF_THE_DEFAULTS: u64 = 5_818_190_870_254_421_025;
 
     #[test]
     fn cache_round_trip_and_match() {
@@ -308,8 +480,8 @@ mod tests {
             items: Vec::new(),
             links: Vec::new(),
             chapter_index: 0,
-            char_start: 0,
-            char_end: 2,
+            char_start: CharOffset(0),
+            char_end: CharOffset(2),
             vertical: true,
             background: None,
         }];
@@ -317,7 +489,7 @@ mod tests {
         let restored = PaginationCache::from_text(&cache.to_text()).unwrap();
         assert_eq!(restored, cache);
         assert!(restored.matches(&book, &settings));
-        assert_eq!(restored.page_for_position(0, 1), Some(0));
+        assert_eq!(restored.page_for_position(0, CharOffset(1)), Some(0));
         let other = LayoutSettings {
             font_size: 20.0,
             ..LayoutSettings::default()
@@ -330,7 +502,7 @@ mod tests {
     /// 版 1 と版 2 の記録は読まない。
     #[test]
     fn a_cache_from_a_previous_version_is_not_reused() {
-        for old in [1, 2] {
+        for old in [1, 2, 3] {
             let text = format!(
                 "hayate-pagination-cache {old}\nbook 0000000000000000\nsettings 0000000000000000\npages 0\n"
             );
@@ -339,6 +511,6 @@ mod tests {
                 Err(CacheError::UnsupportedVersion(old))
             );
         }
-        assert_eq!(PAGINATION_CACHE_VERSION, 3);
+        assert_eq!(PAGINATION_CACHE_VERSION, 4);
     }
 }

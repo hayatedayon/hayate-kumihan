@@ -13,15 +13,19 @@
 //! - Each chapter starts on a new page; headings get no first-line indent.
 //! - `text-align` start/end/center/justify applies per block.
 
+use crate::color::Color;
 use crate::css::{
     AlignItems, Clear, ComputedStyle, Display, FlexDirection, Float, JustifyContent, Position,
     ResolveContext, StyleSheet, TextAlign, TrackSize, TransformFn,
 };
 use crate::display::{
     ClipPath, DecodedImage, DisplayEffects, DisplayItem, FilterFn, GlyphPlacement, Gradient,
-    ImageMeta, ImagePlacement, LinkRect, Page, RectPlacement, Shadow, Transform,
+    ImageHandle, ImageId, ImageMeta, ImagePlacement, LinkRect, Page, RectPlacement, Shadow,
+    Transform,
 };
 use crate::epub::{Block, Book, ElemRef, Inline};
+use crate::fonts::{FontId, FontWeight, GlyphFlags};
+use crate::location::CharOffset;
 use crate::whitespace;
 use crate::{FontAlias, LayoutSettings, PageSide, WritingMode};
 use cosmic_text::{
@@ -201,7 +205,7 @@ enum Item {
     /// Inline image marker (`list-style-image`), sized to the
     /// font size; annotation only, never plain text.
     InlineImage {
-        image: Arc<DecodedImage>,
+        image: ImageHandle,
         size: f32,
     },
     /// Alignment change at a block boundary inside a merged
@@ -351,7 +355,7 @@ enum Segment {
         first_line: Option<Box<ComputedStyle>>,
     },
     Image {
-        image: Arc<DecodedImage>,
+        image: ImageHandle,
         chapter: usize,
         float: Float,
         /// CSS width/height in page px, when specified.
@@ -615,7 +619,7 @@ impl RunStyle {
         // Theme colour: overrides CSS when asked, otherwise only
         // replaces the unset default (link colour etc. survive).
         let mut color = match settings.text_color {
-            Some(theme) if settings.override_css_color || !style.color_set => theme,
+            Some(theme) if settings.override_css_color || !style.color_set => theme.to_array(),
             _ => style.color,
         };
         color[3] = (f32::from(color[3]) * style.opacity.clamp(0.0, 1.0)) as u8;
@@ -2551,9 +2555,20 @@ type SvgFontCache = Option<(
 /// Shared image decoding for reflow layout and fixed-layout
 /// display lists (`catalog::fixed_layout_spread_page`): one
 /// path, so both inherit the same format support (raster, SVG/
-/// SVGZ, AVIF) and the same security caps above. `None` on any
-/// failure; callers drop the image, never the page or book.
+/// SVGZ) and the same security caps above. AVIF と HEIF は画素を
+/// 復号せず `None` を返す（縦横だけは `epub::image_dimensions` が
+/// 読む）。失敗のときは `None` で、呼び出し側は画像だけを捨て、
+/// ページも本も捨てない。
 pub(crate) fn decode_image(
+    bytes: &[u8],
+    svg_fonts: Option<&Arc<resvg::usvg::fontdb::Database>>,
+) -> Option<ImageHandle> {
+    decode_pixels(bytes, svg_fonts)
+        .map(|pixels| ImageHandle::from_decoded(ImageId::of_bytes(bytes), pixels))
+}
+
+/// The pixels of [`decode_image`], before they get an id.
+pub(crate) fn decode_pixels(
     bytes: &[u8],
     svg_fonts: Option<&Arc<resvg::usvg::fontdb::Database>>,
 ) -> Option<Arc<DecodedImage>> {
@@ -2568,9 +2583,6 @@ fn decode_image_unmetered(
 ) -> Option<Arc<DecodedImage>> {
     if let Some(svg) = decode_svg(bytes, svg_fonts) {
         return Some(svg);
-    }
-    if let Some(avif) = decode_avif(bytes) {
-        return Some(avif);
     }
     // 残りに収まらない大きさの画像は、画素を作る前に（寸法だけ読んで）断る。
     if let Ok((w, h)) = image::ImageReader::new(std::io::Cursor::new(bytes))
@@ -2608,49 +2620,6 @@ fn premultiply(mut rgba: Vec<u8>) -> Vec<u8> {
         px[2] = (px[2] as u32 * a / 255) as u8;
     }
     rgba
-}
-
-/// Decode an AVIF still image with av1oxide (pure-Rust AV1
-/// decoder, BSD-2-Clause; no C codec or system library).
-/// Returns None for non-AVIF input. The same caps as other
-/// raster formats apply: the decoder is told the pixel and
-/// allocation ceilings up front, and the result is checked
-/// again before use. Animated AVIS sequences decode to their
-/// first frame only through the still-image path; a sequence
-/// that has no still item is rejected.
-#[cfg(not(feature = "avif"))]
-fn decode_avif(_bytes: &[u8]) -> Option<Arc<DecodedImage>> {
-    // Built without the `avif` feature: dimensions are still
-    // reported from the ispe box, pixels are not decoded.
-    None
-}
-
-#[cfg(feature = "avif")]
-fn decode_avif(bytes: &[u8]) -> Option<Arc<DecodedImage>> {
-    if !av1oxide::avif::probe(bytes) {
-        return None;
-    }
-    let config = av1oxide::avif::AvifDecodeConfig {
-        // Layout may already run chapters in parallel; keep
-        // image decoding single-threaded to bound memory.
-        n_threads: 1,
-        max_pixels: (MAX_IMAGE_DIMENSION as u64) * (MAX_IMAGE_DIMENSION as u64),
-        allocation_limit: Some(MAX_IMAGE_ALLOC as usize),
-        ..Default::default()
-    };
-    let img = av1oxide::avif::decode_with(bytes, &config).ok()?;
-    if img.width() > MAX_IMAGE_DIMENSION || img.height() > MAX_IMAGE_DIMENSION {
-        return None;
-    }
-    let rgba = img.to_rgba8().ok()?;
-    if rgba.pixels.len() != (rgba.width as usize) * (rgba.height as usize) * 4 {
-        return None;
-    }
-    Some(Arc::new(DecodedImage {
-        width: rgba.width,
-        height: rgba.height,
-        rgba: premultiply(rgba.pixels),
-    }))
 }
 
 /// Rasterise an SVG image with resvg (tiny-skia based). Returns
@@ -3344,11 +3313,11 @@ fn style_has_box(style: &ComputedStyle) -> bool {
 fn box_images(
     style: &ComputedStyle,
     book: &Book,
-    cache: &mut HashMap<String, Option<Arc<DecodedImage>>>,
+    cache: &mut HashMap<String, Option<ImageHandle>>,
 ) -> (
-    Option<Arc<DecodedImage>>,
-    Option<Arc<DecodedImage>>,
-    Option<Arc<DecodedImage>>,
+    Option<ImageHandle>,
+    Option<ImageHandle>,
+    Option<ImageHandle>,
 ) {
     (
         resolve_bg_image(style, book, cache),
@@ -3370,9 +3339,9 @@ fn paint_box(
     y: f32,
     w: f32,
     h: f32,
-    bg_image: Option<&Arc<DecodedImage>>,
-    border_image: Option<&Arc<DecodedImage>>,
-    mask_image: Option<&Arc<DecodedImage>>,
+    bg_image: Option<&ImageHandle>,
+    border_image: Option<&ImageHandle>,
+    mask_image: Option<&ImageHandle>,
 ) -> Vec<DisplayItem> {
     let mut items = Vec::new();
     if w <= 0.0 || h <= 0.0 {
@@ -3410,7 +3379,7 @@ fn paint_box(
             y,
             w,
             h,
-            color,
+            color: color.into(),
             radius: style.border_radius,
             radii,
             effects: DisplayEffects {
@@ -3430,7 +3399,7 @@ fn paint_box(
     }
     if let Some(img) = bg_image {
         // background-size / position / repeat tiling.
-        let (iw, ih) = (img.width as f32, img.height as f32);
+        let (iw, ih) = (img.width() as f32, img.height() as f32);
         let (mut tw, mut th) = match style.background_size.as_deref() {
             Some("cover") => {
                 let scale = (w / iw).max(h / ih);
@@ -3501,8 +3470,8 @@ fn paint_box(
                     h: th,
                     image: img.clone(),
                     meta: None,
-                    intrinsic_width: img.width,
-                    intrinsic_height: img.height,
+                    intrinsic_width: img.width(),
+                    intrinsic_height: img.height(),
                     radius: style.border_radius,
                     effects: DisplayEffects {
                         transform: segment_transform(tx, ty),
@@ -3556,7 +3525,7 @@ fn paint_box(
                 (w / 3.0).min(32.0)
             },
         ];
-        let (iw, ih) = (img.width as f32, img.height as f32);
+        let (iw, ih) = (img.width() as f32, img.height() as f32);
         let sl = style.border_image_slice;
         let src_x = [0.0, sl[3] * iw, iw - sl[1] * iw, iw];
         let src_y = [0.0, sl[0] * ih, ih - sl[2] * ih, ih];
@@ -3617,8 +3586,8 @@ fn paint_box(
                             alt: String::new(),
                             crop: Some(crop),
                         })),
-                        intrinsic_width: img.width,
-                        intrinsic_height: img.height,
+                        intrinsic_width: img.width(),
+                        intrinsic_height: img.height(),
                         radius: 0.0,
                         effects: DisplayEffects {
                             transform: segment_transform(tx, ty),
@@ -3711,7 +3680,7 @@ fn paint_box(
                 y: ry,
                 w: rw,
                 h: rh,
-                color,
+                color: color.into(),
                 radius: 0.0,
                 radii: [0.0; 4],
                 effects: DisplayEffects {
@@ -3739,7 +3708,7 @@ fn paint_box(
             (x - off - ow, y - off, ow, h + off * 2.0),
             (x + w + off, y - off, ow, h + off * 2.0),
         ] {
-            let mut rect = RectPlacement::new(rx, ry, rw, rh, color);
+            let mut rect = RectPlacement::new(rx, ry, rw, rh, color.into());
             rect.effects_mut().transform = segment_transform(rx, ry);
             items.push(DisplayItem::Rect(rect));
         }
@@ -3980,8 +3949,8 @@ fn apply_counters(style: &ComputedStyle, counters: &mut HashMap<String, Vec<i64>
 fn resolve_bg_image(
     style: &ComputedStyle,
     book: &Book,
-    cache: &mut HashMap<String, Option<Arc<DecodedImage>>>,
-) -> Option<Arc<DecodedImage>> {
+    cache: &mut HashMap<String, Option<ImageHandle>>,
+) -> Option<ImageHandle> {
     resolve_image_url(style.background_image.as_deref()?, book, cache)
 }
 
@@ -3991,8 +3960,8 @@ fn resolve_bg_image(
 fn resolve_image_url(
     url: &str,
     book: &Book,
-    cache: &mut HashMap<String, Option<Arc<DecodedImage>>>,
-) -> Option<Arc<DecodedImage>> {
+    cache: &mut HashMap<String, Option<ImageHandle>>,
+) -> Option<ImageHandle> {
     let url = &url.to_string();
     if let Some(cached) = cache.get(url) {
         return cached.clone();
@@ -4064,6 +4033,84 @@ fn max_display_items() -> usize {
         return n;
     }
     MAX_DISPLAY_ITEMS
+}
+
+/// 1 回の組版で作るページ数の上限。細工された本（終わらない改ページや画像）が
+/// ページを際限なく作らないようにする。実在の本よりずっと大きい。
+const MAX_PAGES: usize = 100_000;
+
+#[cfg(test)]
+thread_local! {
+    /// テストでページ数の上限を小さくする（スレッドごとの値）。
+    pub(crate) static TEST_PAGE_CEILING: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn max_pages() -> usize {
+    #[cfg(test)]
+    if let Some(n) = TEST_PAGE_CEILING.with(|c| c.get()) {
+        return n;
+    }
+    MAX_PAGES
+}
+
+/// テストで小さくした上限（表示項目、ページ数）を、並列に組む別のスレッドへ渡すための
+/// 取り出しと設定。上限はスレッドごとの値なので、渡さないと worker には効かない。
+#[cfg(test)]
+pub(crate) fn test_ceilings() -> (Option<usize>, Option<usize>) {
+    (
+        TEST_ITEM_CEILING.with(|c| c.get()),
+        TEST_PAGE_CEILING.with(|c| c.get()),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_ceilings((items, pages): (Option<usize>, Option<usize>)) {
+    TEST_ITEM_CEILING.with(|c| c.set(items));
+    TEST_PAGE_CEILING.with(|c| c.set(pages));
+}
+
+/// 組版が打ち切られた上限。値は、そのとき効いていた上限。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LayoutCeiling {
+    /// 表示項目の数の上限（`MAX_DISPLAY_ITEMS`）。章の残りは組まない。
+    DisplayItems(usize),
+    /// ページ数の上限（`MAX_PAGES`）。章の残りは組まない。
+    Pages(usize),
+    /// 1 つのブロックが作る項目の数の上限。そのブロックの本文だけを手前で切り、
+    /// 章の残りのブロックは組み続ける。
+    BlockItems(usize),
+}
+
+/// 章の組版の結果。上限で打ち切ったときは、どの上限で打ち切ったかを `cut` に入れる
+/// （章の残りを組まなかったときと、1 つのブロックの本文だけを切ったときがある）。
+/// 打ち切らなかった組版では `None`。
+#[derive(Debug, Default)]
+pub(crate) struct LayoutOutcome {
+    pub(crate) pages: Vec<Page>,
+    pub(crate) cut: Option<LayoutCeiling>,
+}
+
+thread_local! {
+    /// いま組んでいる章が上限で止まったことの控え。組版の途中の深い所（1 つの段落の中）でも
+    /// 止まるので、関数の戻り値でなく、組み始めに空にして組み終わりに取り出す。
+    static CUT: std::cell::Cell<Option<LayoutCeiling>> = const { std::cell::Cell::new(None) };
+}
+
+/// 上限で止まったことを控える（最初の 1 件だけを残す）。ただし、1 つのブロックだけを
+/// 切った控えは、そのあとで章の残りを組まなかったときの控えに置き換える（章が途中まで
+/// になったほうが、使う側に伝える内容として重い）。
+fn note_cut(ceiling: LayoutCeiling) {
+    CUT.with(|c| match (c.get(), ceiling) {
+        (None, _) => c.set(Some(ceiling)),
+        (
+            Some(LayoutCeiling::BlockItems(_)),
+            LayoutCeiling::DisplayItems(_) | LayoutCeiling::Pages(_),
+        ) => {
+            c.set(Some(ceiling));
+        }
+        _ => {}
+    });
 }
 
 /// Identity key of a flex/grid container: the chapter plus the
@@ -4192,7 +4239,7 @@ fn chapter_segments(
     resolve_ctx: &ResolveContext,
     font_aliases: &[FontAlias],
     vertical: bool,
-    image_cache: &mut HashMap<String, Option<Arc<DecodedImage>>>,
+    image_cache: &mut HashMap<String, Option<ImageHandle>>,
     svg_fonts: &mut SvgFontCache,
 ) -> Vec<Segment> {
     let mut segments = Vec::new();
@@ -4608,7 +4655,11 @@ fn chapter_segments(
         let block_item_limit = max_display_items();
         for (inline_index, inline) in block.inlines.iter().enumerate() {
             ws_carry_update(&mut ws_carry, inline);
-            if content_replacement.is_some() || items.len() >= block_item_limit {
+            if content_replacement.is_some() {
+                break;
+            }
+            if items.len() >= block_item_limit {
+                note_cut(LayoutCeiling::BlockItems(block_item_limit));
                 break;
             }
             match inline {
@@ -4619,7 +4670,11 @@ fn chapter_segments(
                 } => {
                     // 項目は 1 文字に 1 つ以上できるので、残りの項目の数より長い本文は、
                     // その長さ（バイト）で切る。
-                    let text = &text[..text.floor_char_boundary(block_item_limit - items.len())];
+                    let keep = text.floor_char_boundary(block_item_limit - items.len());
+                    if keep < text.len() {
+                        note_cut(LayoutCeiling::BlockItems(block_item_limit));
+                    }
+                    let text = &text[..keep];
                     let style = resolve_cached(
                         &mut style_cache,
                         css,
@@ -5037,7 +5092,7 @@ fn chapter_segments(
                         let bytes: Option<&[u8]> = if is_svg_markup {
                             Some(src.as_bytes())
                         } else {
-                            book.images.get(src).map(|b| b.as_slice())
+                            book.images.get(src).map(|b| &b[..])
                         };
                         let decoded = bytes.and_then(|b| {
                             if svg_has_text(b) {
@@ -5488,7 +5543,7 @@ impl<'a> LineBreaker<'a> {
 
 fn placement(g: &Glyph, x: f32, y: f32, cell_w: f32, cell_h: f32, rotate: bool) -> DisplayItem {
     DisplayItem::Glyph(GlyphPlacement {
-        font_id: g.font_id,
+        font_id: FontId(g.font_id),
         effects: g.effects.clone(),
         x,
         y,
@@ -5497,11 +5552,11 @@ fn placement(g: &Glyph, x: f32, y: f32, cell_w: f32, cell_h: f32, rotate: bool) 
         font_size: g.font_size,
         char_offset: g.char_offset,
         z_index: g.z_index,
-        color: g.color,
+        color: g.color.into(),
         ch: g.ch,
-        flags: g.flags,
+        flags: GlyphFlags::from_cache_key_flags(g.flags),
         glyph_id: g.glyph_id,
-        weight: g.weight,
+        weight: FontWeight(g.weight.0),
         char_len: g.char_len,
         rotate_cw: rotate,
         annotation: g.annotation,
@@ -5723,7 +5778,7 @@ impl LinkTracker {
                 y: y0,
                 w: 2.0,
                 h: y1 - y0,
-                color,
+                color: color.into(),
                 radius: 0.0,
                 radii: [0.0; 4],
                 effects: None,
@@ -5735,7 +5790,7 @@ impl LinkTracker {
                 y: y1 + 3.0,
                 w: x1 - x0,
                 h: 2.0,
-                color,
+                color: color.into(),
                 radius: 0.0,
                 radii: [0.0; 4],
                 effects: None,
@@ -5762,8 +5817,13 @@ impl LinkTracker {
 /// own underline is skipped to avoid doubling.
 fn decorate(page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32, vertical: bool) {
     if let Some(color) = g.background() {
-        page.items
-            .push(DisplayItem::Rect(RectPlacement::new(x, y, w, h, color)));
+        page.items.push(DisplayItem::Rect(RectPlacement::new(
+            x,
+            y,
+            w,
+            h,
+            color.into(),
+        )));
     }
     let t = g
         .decoration_thickness()
@@ -5777,9 +5837,9 @@ fn decorate(page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32, vertical
         let (flow_len, flow_start) = if vertical { (h, y) } else { (w, x) };
         let push = |page: &mut Page, flow: f32, len: f32, cross_off: f32, thick: f32| {
             let rect = if vertical {
-                RectPlacement::new(x + cross_off, flow, thick, len, color)
+                RectPlacement::new(x + cross_off, flow, thick, len, color.into())
             } else {
-                RectPlacement::new(flow, y + cross_off, len, thick, color)
+                RectPlacement::new(flow, y + cross_off, len, thick, color.into())
             };
             page.items.push(DisplayItem::Rect(rect));
         };
@@ -6024,7 +6084,7 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
                             y: y + rx,
                             w: *rh,
                             h: *rw,
-                            color: *color,
+                            color: (*color).into(),
                             radius: 0.0,
                             radii: [0.0; 4],
                             effects: None,
@@ -6054,7 +6114,7 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
                         y: y + ascent + ry,
                         w: *rw,
                         h: *rh,
-                        color: *color,
+                        color: (*color).into(),
                         radius: 0.0,
                         radii: [0.0; 4],
                         effects: None,
@@ -6112,8 +6172,8 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
                     h: *size,
                     image: image.clone(),
                     meta: None,
-                    intrinsic_width: image.width,
-                    intrinsic_height: image.height,
+                    intrinsic_width: image.width(),
+                    intrinsic_height: image.height(),
                     radius: 0.0,
                     effects: None,
                     z_index: 0,
@@ -6273,7 +6333,7 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, margin: f32, pitch: f32, m
                         y: baseline + ry,
                         w: *rw,
                         h: *rh,
-                        color: *color,
+                        color: (*color).into(),
                         radius: 0.0,
                         radii: [0.0; 4],
                         effects: None,
@@ -6301,8 +6361,8 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, margin: f32, pitch: f32, m
                     h: *size,
                     image: image.clone(),
                     meta: None,
-                    intrinsic_width: image.width,
-                    intrinsic_height: image.height,
+                    intrinsic_width: image.width(),
+                    intrinsic_height: image.height(),
                     radius: 0.0,
                     effects: None,
                     z_index: 0,
@@ -6326,8 +6386,8 @@ fn push_page(pages: &mut Vec<Page>, page: &mut Page, cursor: &mut f32, settings:
                 items: Vec::new(),
                 links: Vec::new(),
                 chapter_index: page.chapter_index,
-                char_start: 0,
-                char_end: 0,
+                char_start: CharOffset(0),
+                char_end: CharOffset(0),
                 vertical: page.vertical,
                 background: page.background,
             },
@@ -6651,8 +6711,13 @@ fn border_rects(page: &mut Page, x: f32, y: f32, w: f32, h: f32, border: (f32, [
         (x, y, bw, h),
         (x + w - bw, y, bw, h),
     ] {
-        page.items
-            .push(DisplayItem::Rect(RectPlacement::new(x, y, w, h, color)));
+        page.items.push(DisplayItem::Rect(RectPlacement::new(
+            x,
+            y,
+            w,
+            h,
+            color.into(),
+        )));
     }
 }
 
@@ -6813,7 +6878,7 @@ fn emit_table(
                         y: y0,
                         w,
                         h,
-                        color,
+                        color: color.into(),
                         radius: 0.0,
                         radii: [0.0; 4],
                         effects: None,
@@ -6897,7 +6962,7 @@ fn emit_table(
                         y,
                         w,
                         h,
-                        color,
+                        color: color.into(),
                         radius: 0.0,
                         radii: [0.0; 4],
                         effects: None,
@@ -6989,7 +7054,7 @@ fn merge_multicol_segments(segments: Vec<Segment>) -> Vec<Segment> {
 struct BoxContent {
     items: Vec<Item>,
     align: TextAlign,
-    image: Option<(Arc<DecodedImage>, Option<String>, String)>,
+    image: Option<(ImageHandle, Option<String>, String)>,
     style: ComputedStyle,
     background: Option<[u8; 4]>,
     border: Option<(f32, [u8; 4])>,
@@ -7071,7 +7136,7 @@ fn break_lines_styled(
 fn content_inline_size(content: &BoxContent) -> f32 {
     let (is, ie, _, _) = box_insets(&content.style, false);
     if let Some((img, _, _)) = &content.image {
-        return img.width as f32 + is + ie;
+        return img.width() as f32 + is + ie;
     }
     // Longest unbreakable run is the min-content; total advance
     // is the max-content. Flex basis auto uses max-content
@@ -7095,8 +7160,8 @@ fn item_cross_size_v(
     let (is, ie, cs, ce) = box_insets(&content.style, vertical);
     let content_inline = (inline_size - is - ie).max(10.0);
     if let Some((img, _, _)) = &content.image {
-        let h = if img.width > 0 {
-            img.height as f32 * content_inline / img.width as f32
+        let h = if img.width() > 0 {
+            img.height() as f32 * content_inline / img.width() as f32
         } else {
             content_inline
         };
@@ -7814,15 +7879,15 @@ fn layout_grid(
 /// callers can cache per chapter and lay out lazily (first display
 /// of a large book does not shape every chapter). Link targets
 /// still resolve against the whole book.
-pub fn layout_chapter(
+pub(crate) fn layout_chapter(
     fs: &mut FontSystem,
     book: &Book,
     chapter_index: usize,
     settings: &LayoutSettings,
     font_aliases: &[FontAlias],
-) -> Vec<Page> {
+) -> LayoutOutcome {
     if chapter_index >= book.chapters.len() {
-        return Vec::new();
+        return LayoutOutcome::default();
     }
     layout_chapters(fs, book, settings, font_aliases, &[chapter_index])
 }
@@ -7894,11 +7959,14 @@ fn layout_chapters(
     settings: &LayoutSettings,
     font_aliases: &[FontAlias],
     range: &[usize],
-) -> Vec<Page> {
+) -> LayoutOutcome {
     let _budget = DecodeBudgetGuard::per_chapter();
     let _match_work =
         crate::css::MatchWorkGuard::per_chapter(crate::css::MAX_MATCH_WORK_PER_CHAPTER);
-    layout_chapters_inner(fs, book, settings, font_aliases, range, true, None)
+    CUT.with(|c| c.set(None));
+    let pages = layout_chapters_inner(fs, book, settings, font_aliases, range, true, None);
+    let cut = CUT.with(|c| c.take());
+    LayoutOutcome { pages, cut }
 }
 
 fn layout_chapters_inner(
@@ -8016,8 +8084,8 @@ fn layout_chapters_inner(
     let text_h = (settings.page_height - margin * 2.0).max(10.0);
 
     let mut shaper = Shaper::new(fs);
-    let mut image_cache: HashMap<String, Option<Arc<DecodedImage>>> = HashMap::new();
-    let mut bg_cache: HashMap<String, Option<Arc<DecodedImage>>> = HashMap::new();
+    let mut image_cache: HashMap<String, Option<ImageHandle>> = HashMap::new();
+    let mut bg_cache: HashMap<String, Option<ImageHandle>> = HashMap::new();
     let mut svg_fonts: SvgFontCache = None;
     let mut segments: Vec<Segment> = Vec::new();
     // Chapter-declared stylesheets (link/style/@import) replace
@@ -8076,10 +8144,12 @@ fn layout_chapters_inner(
         items: Vec::new(),
         links: Vec::new(),
         chapter_index: range.first().copied().unwrap_or(0),
-        char_start: 0,
-        char_end: 0,
+        char_start: CharOffset(0),
+        char_end: CharOffset(0),
         vertical,
-        background: settings.background_color.or(body_style.background_color),
+        background: settings
+            .background_color
+            .or(body_style.background_color.map(Color::from)),
     };
     // Cursor: cross-axis position in px from the start edge
     // (right edge for vertical, top for horizontal). Columns/rows
@@ -8110,21 +8180,20 @@ fn layout_chapters_inner(
     let mut floats: Vec<FloatState> = Vec::new();
     let mut line_no = 0usize;
 
-    // Page ceiling: crafted content (endless breaks/images)
-    // must not mint unbounded pages. Far above any real book.
-    const MAX_PAGES: usize = 100_000;
-    // Display-list ceiling for one layout call. The page ceiling
-    // alone does not bound memory (a page can hold many items), so
-    // output that keeps growing is cut off here: the rest of the
-    // chapter is dropped and the pages built so far are returned,
-    // which keeps the book readable up to that point.
+    // ページ数の上限。細工された本（終わらない改ページや画像）がページを
+    // 際限なく作らないようにする。
+    // 表示項目の上限は 1 回の組版ぶん。ページ数の上限だけではメモリを抑えられない
+    // （1 ページに多くの項目が入る）ので、出力が増え続ける本はここで打ち切る。
+    // 残りは捨て、ここまでに組めたページを返す。
+    // どちらで止まったかは `note_cut` で控え、呼び出し元が知らせにする。
+    let page_ceiling = max_pages();
     let item_ceiling = max_display_items();
     let mut counted_pages = 0usize;
     let mut finished_items = 0usize;
     let mut seg_idx = 0usize;
     // 表示項目を手放した区間の数。`seg_idx` より前の区間は読み終えている。
     let mut released_segments = 0usize;
-    while seg_idx < segments.len() && pages.len() < MAX_PAGES {
+    while seg_idx < segments.len() && pages.len() < page_ceiling {
         // 改ページは `seg_idx` より前の区間を読み返さない（先読みもすべて
         // `seg_idx` を進めて消費する）。読み終えた区間の表示項目はここで
         // 手放し、章全体の中間データが組み終わるまで残らないようにする。
@@ -8140,6 +8209,7 @@ fn layout_chapters_inner(
             counted_pages += 1;
         }
         if finished_items + page.items.len() >= item_ceiling {
+            note_cut(LayoutCeiling::DisplayItems(item_ceiling));
             break;
         }
         let segment = &segments[seg_idx];
@@ -8377,8 +8447,8 @@ fn layout_chapters_inner(
                                     alt: alt.clone(),
                                     crop: None,
                                 })),
-                                intrinsic_width: img.width,
-                                intrinsic_height: img.height,
+                                intrinsic_width: img.width(),
+                                intrinsic_height: img.height(),
                                 radius: content.radius,
                                 effects: DisplayEffects {
                                     shadow: content.shadow.clone(),
@@ -9060,8 +9130,13 @@ fn layout_chapters_inner(
                                         col_height,
                                     )
                                 };
-                                page.items
-                                    .push(DisplayItem::Rect(RectPlacement::new(x, y, w, h, color)));
+                                page.items.push(DisplayItem::Rect(RectPlacement::new(
+                                    x,
+                                    y,
+                                    w,
+                                    h,
+                                    color.into(),
+                                )));
                             }
                         }
                         cursor += col_height;
@@ -9108,7 +9183,7 @@ fn layout_chapters_inner(
                                         y0,
                                         x1 - x0,
                                         y1 - y0,
-                                        color,
+                                        color.into(),
                                     )));
                                 }
                                 if let Some((bw, color)) = *border {
@@ -9119,7 +9194,11 @@ fn layout_chapters_inner(
                                         (x1 - bw, y0, bw, y1 - y0),
                                     ] {
                                         rects.push(DisplayItem::Rect(RectPlacement::new(
-                                            x, y, w, h, color,
+                                            x,
+                                            y,
+                                            w,
+                                            h,
+                                            color.into(),
                                         )));
                                     }
                                 }
@@ -9263,10 +9342,10 @@ fn layout_chapters_inner(
                                 for item in &mut page.items[emit_start..] {
                                     if let DisplayItem::Glyph(g) = item {
                                         if fl.color_set {
-                                            g.color = fl.color;
+                                            g.color = fl.color.into();
                                         }
                                         if fl.font_weight > 400 {
-                                            g.weight = Weight(fl.font_weight);
+                                            g.weight = FontWeight(fl.font_weight);
                                         }
                                         if fl.underline {
                                             // Decoration rects are
@@ -9329,7 +9408,7 @@ fn layout_chapters_inner(
                                     y0,
                                     x1 - x0,
                                     y1 - y0,
-                                    color,
+                                    color.into(),
                                 )));
                             }
                             if let Some((bw, color)) = *border {
@@ -9340,7 +9419,11 @@ fn layout_chapters_inner(
                                     (x1 - bw, y0, bw, y1 - y0),
                                 ] {
                                     rects.push(DisplayItem::Rect(RectPlacement::new(
-                                        x, y, w, h, color,
+                                        x,
+                                        y,
+                                        w,
+                                        h,
+                                        color.into(),
                                     )));
                                 }
                             }
@@ -9391,7 +9474,7 @@ fn layout_chapters_inner(
                 if page.items.is_empty() {
                     page.chapter_index = *chapter;
                 }
-                let (iw, ih) = (img.width as f32, img.height as f32);
+                let (iw, ih) = (img.width() as f32, img.height() as f32);
                 // Display size: CSS size wins, else intrinsic capped
                 // to the text area (never upscale raster images).
                 let (mut w, mut h) = match (width, height) {
@@ -9496,8 +9579,8 @@ fn layout_chapters_inner(
                             alt: alt.clone(),
                             crop,
                         })),
-                        intrinsic_width: img.width,
-                        intrinsic_height: img.height,
+                        intrinsic_width: img.width(),
+                        intrinsic_height: img.height(),
                         radius: img_style
                             .as_deref()
                             .map(|st| st.border_radius)
@@ -9573,8 +9656,8 @@ fn layout_chapters_inner(
                             alt: alt.clone(),
                             crop,
                         })),
-                        intrinsic_width: img.width,
-                        intrinsic_height: img.height,
+                        intrinsic_width: img.width(),
+                        intrinsic_height: img.height(),
                         radius: img_style
                             .as_deref()
                             .map(|st| st.border_radius)
@@ -9617,6 +9700,11 @@ fn layout_chapters_inner(
             }
         }
     }
+    // 項目の上限で止まったときは上で控えてある。ここで残りの区間が余っているのは、
+    // ページ数の上限でループを抜けたとき。
+    if seg_idx < segments.len() {
+        note_cut(LayoutCeiling::Pages(page_ceiling));
+    }
     if !page.items.is_empty() || pages.is_empty() {
         pages.push(page);
     }
@@ -9637,28 +9725,8 @@ fn layout_chapters_inner(
             }
         }
         if let Some((lo, hi)) = range {
-            page.char_start = lo;
-            page.char_end = hi;
-        }
-    }
-
-    // Highlight/marker backgrounds go behind the glyphs.
-    if !settings.highlights.is_empty() {
-        for page in &mut pages {
-            let mut rects: Vec<DisplayItem> = Vec::new();
-            for hl in &settings.highlights {
-                if hl.chapter_index == page.chapter_index {
-                    rects.extend(
-                        page.highlight_rects(hl.char_start, hl.char_end, hl.color)
-                            .into_iter()
-                            .map(DisplayItem::Rect),
-                    );
-                }
-            }
-            if !rects.is_empty() {
-                rects.append(&mut page.items);
-                page.items = rects;
-            }
+            page.char_start = CharOffset(lo);
+            page.char_end = CharOffset(hi);
         }
     }
 
@@ -9735,8 +9803,9 @@ fn layout_chapters_inner(
                                 )
                             })
                             .get(frag)
-                            .copied(),
-                        None => Some(0),
+                            .copied()
+                            .map(CharOffset),
+                        None => Some(CharOffset(0)),
                     };
                 }
             }
@@ -10000,8 +10069,8 @@ mod hyphen_tests {
 mod security_tests {
     use super::*;
 
-    fn is_blank(img: &DecodedImage) -> bool {
-        img.rgba.chunks(4).all(|px| px[3] == 0)
+    fn is_blank(img: &ImageHandle) -> bool {
+        img.decode().unwrap().rgba.chunks(4).all(|px| px[3] == 0)
     }
 
     #[test]
@@ -10046,7 +10115,7 @@ mod security_tests {
             img.write_to(&mut std::io::Cursor::new(&mut bytes), format)
                 .unwrap();
             let decoded = decode_image(&bytes, None).expect("decodes");
-            assert_eq!((decoded.width, decoded.height), (6, 4), "{format:?}");
+            assert_eq!((decoded.width(), decoded.height()), (6, 4), "{format:?}");
         }
         // SVGZ: gzip-compressed SVG renders like plain SVG.
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="red"/></svg>"#;
@@ -10058,26 +10127,25 @@ mod security_tests {
             encoder.finish().unwrap();
         }
         let decoded = decode_image(&gz, None).expect("svgz renders");
-        assert_eq!((decoded.width, decoded.height), (10, 10));
+        assert_eq!((decoded.width(), decoded.height()), (10, 10));
         assert!(!is_blank(&decoded));
     }
 
     #[test]
-    #[cfg(feature = "avif")]
-    fn avif_decodes() {
-        // Self-generated fixture (tools/make_sample_avif.sh):
-        // 64x48 gradient, no alpha.
+    fn avif_is_not_decoded_but_dimensions_are_read() {
+        // 自前の見本（tools/make_sample_avif.sh）: 64x48 のグラデーション、
+        // 透明度なし。AVIF の画素は復号しないので、`decode_image` は `None`、
+        // 縦横だけは ispe の箱から読める。壊れた中身でも落ちない。
         let bytes = include_bytes!("../tests/fixtures/sample.avif");
-        let decoded = decode_image(bytes, None).expect("avif decodes");
-        assert_eq!((decoded.width, decoded.height), (64, 48));
-        assert!(!is_blank(&decoded));
-        // Truncated / garbage AVIF must fail cleanly, not panic.
+        assert!(decode_image(bytes, None).is_none());
+        assert_eq!(crate::epub::image_dimensions(bytes), Some((64, 48)));
         assert!(decode_image(&bytes[..bytes.len() / 2], None).is_none());
         let mut garbage = bytes.to_vec();
         for b in &mut garbage[40..] {
             *b = b.wrapping_mul(31).wrapping_add(7);
         }
-        let _ = decode_image(&garbage, None);
+        assert!(decode_image(&garbage, None).is_none());
+        let _ = crate::epub::image_dimensions(&garbage);
     }
 
     #[test]

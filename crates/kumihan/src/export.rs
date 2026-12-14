@@ -6,47 +6,73 @@
 use crate::catalog::{book_stats, BookStats};
 use crate::epub::Book;
 use crate::reading::speech_segments;
+use std::sync::Arc;
 
 /// Caps for untrusted catalogue documents.
 const MAX_OPDS_BYTES: usize = 16 * 1024 * 1024;
 const MAX_OPDS_ENTRIES: usize = 10_000;
 const MAX_FIELD_CHARS: usize = 8_192;
 
+/// A link of an OPDS feed (`atom:link`).
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct OpdsLink {
+    /// Relation of the link (`rel`).
     pub rel: String,
+    /// Target of the link.
     pub href: String,
+    /// Media type of the target, when declared.
     pub media_type: Option<String>,
+    /// Title of the link, when declared.
     pub title: Option<String>,
 }
 
+/// One entry of an OPDS feed: a book, or a link to another shelf.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct OpdsEntry {
+    /// Identifier of the entry.
     pub id: String,
+    /// Title.
     pub title: String,
+    /// Authors.
     pub authors: Vec<String>,
+    /// Summary or description.
     pub summary: Option<String>,
+    /// Language.
     pub language: Option<String>,
+    /// Publisher.
     pub publisher: Option<String>,
+    /// Date of first publication, as written in the feed.
     pub issued: Option<String>,
+    /// Date of the last update, as written in the feed.
     pub updated: Option<String>,
+    /// Categories (subjects).
     pub categories: Vec<String>,
     /// Acquisition links (`rel` contains `acquisition`).
     pub acquisitions: Vec<OpdsLink>,
     /// Cover / thumbnail image hrefs, when declared.
     pub cover: Option<String>,
+    /// Thumbnail image href, when declared.
     pub thumbnail: Option<String>,
     /// Navigation link to a sub-catalogue, when this entry is a
     /// shelf rather than a book.
     pub navigation: Option<String>,
 }
 
+/// An OPDS catalogue: the feed document with its links and entries. See [`parse_opds_catalog`] and [`parse_opds2_catalog`].
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct OpdsCatalog {
+    /// Identifier of the feed.
     pub id: String,
+    /// Title of the feed.
     pub title: String,
+    /// Date of the last update, as written in the feed.
     pub updated: Option<String>,
+    /// Links of the feed itself (paging, search, ...).
     pub links: Vec<OpdsLink>,
+    /// The entries of the feed.
     pub entries: Vec<OpdsEntry>,
     /// `opensearch:totalResults`, when declared.
     pub total_results: Option<u64>,
@@ -69,105 +95,107 @@ fn attr(e: &quick_xml::events::BytesStart, key: &str) -> Option<String> {
 /// JSON (detected by the leading `{`). Acquisition
 /// hrefs are returned as written; resolving or fetching them is
 /// the host's job — this core does no network access.
-pub fn parse_opds_catalog(bytes: &[u8]) -> Result<OpdsCatalog, String> {
-    crate::epub::guard_string(|| {
-        if bytes.len() > MAX_OPDS_BYTES {
-            return Err("opds catalog too large".to_string());
-        }
-        // OPDS 2.0 feeds are JSON; OPDS 1.x feeds are Atom XML.
-        if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
-            return parse_opds2_catalog(bytes);
-        }
-        let text = String::from_utf8_lossy(bytes);
-        let mut reader = quick_xml::Reader::from_str(&text);
-        reader.config_mut().trim_text(false);
-        let mut catalog = OpdsCatalog::default();
-        let mut entry: Option<OpdsEntry> = None;
-        let mut in_author = false;
-        // (element local name, accumulated text)
-        let mut capture: Option<(String, String)> = None;
-        loop {
-            match reader.read_event() {
-                Ok(quick_xml::events::Event::Start(e)) => {
-                    let name = local_name(e.name().as_ref());
-                    match name.as_str() {
-                        "entry" => {
-                            if catalog.entries.len() >= MAX_OPDS_ENTRIES {
-                                return Err("opds entry count".to_string());
-                            }
-                            entry = Some(OpdsEntry::default());
+pub fn parse_opds_catalog(bytes: &[u8]) -> crate::Result<OpdsCatalog> {
+    crate::epub::guard_text(|| parse_opds_catalog_impl(bytes))
+}
+
+fn parse_opds_catalog_impl(bytes: &[u8]) -> Result<OpdsCatalog, String> {
+    if bytes.len() > MAX_OPDS_BYTES {
+        return Err("opds catalog too large".to_string());
+    }
+    // OPDS 2.0 feeds are JSON; OPDS 1.x feeds are Atom XML.
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
+        return parse_opds2_catalog_impl(bytes);
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let mut reader = quick_xml::Reader::from_str(&text);
+    reader.config_mut().trim_text(false);
+    let mut catalog = OpdsCatalog::default();
+    let mut entry: Option<OpdsEntry> = None;
+    let mut in_author = false;
+    // (element local name, accumulated text)
+    let mut capture: Option<(String, String)> = None;
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Start(e)) => {
+                let name = local_name(e.name().as_ref());
+                match name.as_str() {
+                    "entry" => {
+                        if catalog.entries.len() >= MAX_OPDS_ENTRIES {
+                            return Err("opds entry count".to_string());
                         }
-                        "author" => in_author = true,
-                        "link" => push_link(&mut catalog, &mut entry, &e),
-                        "category" => {
-                            if let (Some(en), Some(term)) = (&mut entry, attr(&e, "term")) {
-                                if en.categories.len() < 256 {
-                                    en.categories.push(term);
-                                }
-                            }
-                        }
-                        _ => capture = Some((name, String::new())),
+                        entry = Some(OpdsEntry::default());
                     }
-                }
-                Ok(quick_xml::events::Event::Empty(e)) => {
-                    let name = local_name(e.name().as_ref());
-                    if name == "link" {
-                        push_link(&mut catalog, &mut entry, &e);
-                    } else if name == "category" {
+                    "author" => in_author = true,
+                    "link" => push_link(&mut catalog, &mut entry, &e),
+                    "category" => {
                         if let (Some(en), Some(term)) = (&mut entry, attr(&e, "term")) {
                             if en.categories.len() < 256 {
                                 en.categories.push(term);
                             }
                         }
                     }
+                    _ => capture = Some((name, String::new())),
                 }
-                Ok(quick_xml::events::Event::Text(t)) => {
-                    if let Some((_, buf)) = &mut capture {
-                        if buf.len() < MAX_FIELD_CHARS * 4 {
-                            buf.push_str(&crate::epub::decode_entities(&t));
-                        }
-                    }
-                }
-                Ok(quick_xml::events::Event::GeneralRef(t)) => {
-                    if let Some((_, buf)) = &mut capture {
-                        buf.push_str(&crate::epub::decode_entities(&format!("&{};", &*t)));
-                    }
-                }
-                Ok(quick_xml::events::Event::CData(t)) => {
-                    if let Some((_, buf)) = &mut capture {
-                        if buf.len() < MAX_FIELD_CHARS * 4 {
-                            buf.push_str(&t);
-                        }
-                    }
-                }
-                Ok(quick_xml::events::Event::End(e)) => {
-                    let name = local_name(e.name().as_ref());
-                    if name == "entry" {
-                        if let Some(en) = entry.take() {
-                            catalog.entries.push(en);
-                        }
-                        capture = None;
-                        continue;
-                    }
-                    if name == "author" {
-                        in_author = false;
-                    }
-                    if let Some((cap_name, buf)) = capture.take() {
-                        if cap_name == name {
-                            let value: String = buf.trim().chars().take(MAX_FIELD_CHARS).collect();
-                            assign_field(&mut catalog, &mut entry, in_author, &name, value);
-                        } else {
-                            capture = Some((cap_name, buf));
-                        }
-                    }
-                }
-                Ok(quick_xml::events::Event::Eof) => break,
-                Err(err) => return Err(format!("opds xml: {err}")),
-                _ => {}
             }
+            Ok(quick_xml::events::Event::Empty(e)) => {
+                let name = local_name(e.name().as_ref());
+                if name == "link" {
+                    push_link(&mut catalog, &mut entry, &e);
+                } else if name == "category" {
+                    if let (Some(en), Some(term)) = (&mut entry, attr(&e, "term")) {
+                        if en.categories.len() < 256 {
+                            en.categories.push(term);
+                        }
+                    }
+                }
+            }
+            Ok(quick_xml::events::Event::Text(t)) => {
+                if let Some((_, buf)) = &mut capture {
+                    if buf.len() < MAX_FIELD_CHARS * 4 {
+                        buf.push_str(&crate::epub::decode_entities(&t));
+                    }
+                }
+            }
+            Ok(quick_xml::events::Event::GeneralRef(t)) => {
+                if let Some((_, buf)) = &mut capture {
+                    buf.push_str(&crate::epub::decode_entities(&format!("&{};", &*t)));
+                }
+            }
+            Ok(quick_xml::events::Event::CData(t)) => {
+                if let Some((_, buf)) = &mut capture {
+                    if buf.len() < MAX_FIELD_CHARS * 4 {
+                        buf.push_str(&t);
+                    }
+                }
+            }
+            Ok(quick_xml::events::Event::End(e)) => {
+                let name = local_name(e.name().as_ref());
+                if name == "entry" {
+                    if let Some(en) = entry.take() {
+                        catalog.entries.push(en);
+                    }
+                    capture = None;
+                    continue;
+                }
+                if name == "author" {
+                    in_author = false;
+                }
+                if let Some((cap_name, buf)) = capture.take() {
+                    if cap_name == name {
+                        let value: String = buf.trim().chars().take(MAX_FIELD_CHARS).collect();
+                        assign_field(&mut catalog, &mut entry, in_author, &name, value);
+                    } else {
+                        capture = Some((cap_name, buf));
+                    }
+                }
+            }
+            Ok(quick_xml::events::Event::Eof) => break,
+            Err(err) => return Err(format!("opds xml: {err}")),
+            _ => {}
         }
-        Ok(catalog)
-    })
+    }
+    Ok(catalog)
 }
 
 fn push_link(
@@ -337,6 +365,7 @@ pub fn stats_json(book: &Book) -> String {
     stats_json_from(book, &book_stats(book))
 }
 
+/// The same as [`stats_json`], from statistics you already have.
 pub fn stats_json_from(book: &Book, stats: &BookStats) -> String {
     crate::epub::guarded_default(|| {
         let authors: Vec<String> = book
@@ -444,236 +473,236 @@ fn safe_href(href: &str, used: &mut std::collections::HashSet<String>) -> String
 /// XHTML, stylesheet, images, fonts and cover. Works for books
 /// opened from any format, so hosts can convert e.g. MOBI or
 /// DOCX input into EPUB. The result re-opens with this core.
-pub fn export_epub(book: &Book) -> Result<Vec<u8>, String> {
-    crate::epub::guard_string(|| {
-        use std::io::Write;
-        let mut used = std::collections::HashSet::new();
-        let mut manifest: Vec<(String, String, String, Option<String>)> = Vec::new();
-        let mut spine: Vec<(String, bool)> = Vec::new();
-        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+pub fn export_epub(book: &Book) -> crate::Result<Vec<u8>> {
+    crate::epub::guard_text(|| export_epub_impl(book))
+}
 
-        let mut chapter_hrefs: Vec<String> = Vec::new();
-        for (i, chapter) in book.chapters.iter().enumerate() {
-            let href = if chapter.href.is_empty() {
-                safe_href(&format!("chapter{}.xhtml", i + 1), &mut used)
-            } else {
-                safe_href(&chapter.href, &mut used)
-            };
-            let id = format!("chap{}", i + 1);
-            manifest.push((
-                id.clone(),
-                href.clone(),
-                "application/xhtml+xml".to_string(),
-                None,
-            ));
-            spine.push((id, chapter.linear));
-            let xhtml = if chapter.xhtml.trim_start().starts_with("<?xml") {
-                chapter.xhtml.clone()
-            } else {
-                format!(
-                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}",
-                    chapter.xhtml
-                )
-            };
-            files.push((href.clone(), xhtml.into_bytes()));
-            chapter_hrefs.push(href);
-        }
-        if !book.css.trim().is_empty() {
-            let href = safe_href("style.css", &mut used);
-            manifest.push((
-                "css".to_string(),
-                href.clone(),
-                "text/css".to_string(),
-                None,
-            ));
-            files.push((href, book.css.clone().into_bytes()));
-        }
-        let cover_href = book.cover.as_ref().map(|c| c.href.clone());
-        let mut image_names: Vec<String> = book.images.keys().cloned().collect();
-        image_names.sort();
-        for (i, name) in image_names.iter().enumerate() {
-            let href = safe_href(name, &mut used);
-            let properties = if cover_href.as_deref() == Some(name.as_str()) {
-                Some("cover-image".to_string())
-            } else {
-                None
-            };
-            manifest.push((
-                format!("img{}", i + 1),
-                href.clone(),
-                media_type_for(name).to_string(),
-                properties,
-            ));
-            files.push((href, book.images[name].clone()));
-        }
-        let mut font_names: Vec<String> = book.fonts.keys().cloned().collect();
-        font_names.sort();
-        for (i, name) in font_names.iter().enumerate() {
-            let href = safe_href(name, &mut used);
-            manifest.push((
-                format!("font{}", i + 1),
-                href.clone(),
-                media_type_for(name).to_string(),
-                None,
-            ));
-            files.push((href, book.fonts[name].clone()));
-        }
+fn export_epub_impl(book: &Book) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+    let mut used = std::collections::HashSet::new();
+    let mut manifest: Vec<(String, String, String, Option<String>)> = Vec::new();
+    let mut spine: Vec<(String, bool)> = Vec::new();
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
 
-        // Nav document from the TOC, falling back to chapter list.
-        let mut nav_items = String::new();
-        if book.toc.is_empty() {
-            for (i, href) in chapter_hrefs.iter().enumerate() {
-                nav_items.push_str(&format!(
-                    "<li><a href=\"{}\">{}</a></li>\n",
-                    xml_escape(href),
-                    xml_escape(&format!("{} {}", book.title, i + 1))
-                ));
-            }
+    let mut chapter_hrefs: Vec<String> = Vec::new();
+    for (i, chapter) in book.chapters.iter().enumerate() {
+        let href = if chapter.href.is_empty() {
+            safe_href(&format!("chapter{}.xhtml", i + 1), &mut used)
         } else {
-            for entry in &book.toc {
-                let href = entry
-                    .chapter_index
-                    .and_then(|i| chapter_hrefs.get(i))
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        safe_href(&entry.href, &mut std::collections::HashSet::new())
-                    });
-                let fragment = entry
-                    .fragment
-                    .as_ref()
-                    .map(|f| format!("#{}", xml_escape(f)))
-                    .unwrap_or_default();
-                nav_items.push_str(&format!(
-                    "<li class=\"level-{}\"><a href=\"{}{}\">{}</a></li>\n",
-                    entry.level,
-                    xml_escape(&href),
-                    fragment,
-                    xml_escape(&entry.label)
-                ));
-            }
+            safe_href(&chapter.href, &mut used)
+        };
+        let id = format!("chap{}", i + 1);
+        manifest.push((
+            id.clone(),
+            href.clone(),
+            "application/xhtml+xml".to_string(),
+            None,
+        ));
+        spine.push((id, chapter.linear));
+        let xhtml = if chapter.xhtml.trim_start().starts_with("<?xml") {
+            chapter.xhtml.clone()
+        } else {
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}",
+                chapter.xhtml
+            )
+        };
+        files.push((href.clone(), xhtml.into_bytes()));
+        chapter_hrefs.push(href);
+    }
+    if !book.css.trim().is_empty() {
+        let href = safe_href("style.css", &mut used);
+        manifest.push((
+            "css".to_string(),
+            href.clone(),
+            "text/css".to_string(),
+            None,
+        ));
+        files.push((href, book.css.clone().into_bytes()));
+    }
+    let cover_href = book.cover.as_ref().map(|c| c.href.clone());
+    let mut image_names: Vec<String> = book.images.keys().cloned().collect();
+    image_names.sort();
+    for (i, name) in image_names.iter().enumerate() {
+        let href = safe_href(name, &mut used);
+        let properties = if cover_href.as_deref() == Some(name.as_str()) {
+            Some("cover-image".to_string())
+        } else {
+            None
+        };
+        manifest.push((
+            format!("img{}", i + 1),
+            href.clone(),
+            media_type_for(name).to_string(),
+            properties,
+        ));
+        files.push((href, book.images[name].to_vec()));
+    }
+    let mut font_names: Vec<String> = book.fonts.keys().cloned().collect();
+    font_names.sort();
+    for (i, name) in font_names.iter().enumerate() {
+        let href = safe_href(name, &mut used);
+        manifest.push((
+            format!("font{}", i + 1),
+            href.clone(),
+            media_type_for(name).to_string(),
+            None,
+        ));
+        files.push((href, book.fonts[name].clone()));
+    }
+
+    // Nav document from the TOC, falling back to chapter list.
+    let mut nav_items = String::new();
+    if book.toc.is_empty() {
+        for (i, href) in chapter_hrefs.iter().enumerate() {
+            nav_items.push_str(&format!(
+                "<li><a href=\"{}\">{}</a></li>\n",
+                xml_escape(href),
+                xml_escape(&format!("{} {}", book.title, i + 1))
+            ));
         }
-        let nav_href = safe_href("nav.xhtml", &mut used);
-        let nav = format!(
+    } else {
+        for entry in &book.toc {
+            let href = entry
+                .chapter_index
+                .and_then(|i| chapter_hrefs.get(i))
+                .cloned()
+                .unwrap_or_else(|| safe_href(&entry.href, &mut std::collections::HashSet::new()));
+            let fragment = entry
+                .fragment
+                .as_ref()
+                .map(|f| format!("#{}", xml_escape(f)))
+                .unwrap_or_default();
+            nav_items.push_str(&format!(
+                "<li class=\"level-{}\"><a href=\"{}{}\">{}</a></li>\n",
+                entry.level,
+                xml_escape(&href),
+                fragment,
+                xml_escape(&entry.label)
+            ));
+        }
+    }
+    let nav_href = safe_href("nav.xhtml", &mut used);
+    let nav = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\"><head><title>{}</title></head><body><nav epub:type=\"toc\"><ol>\n{}</ol></nav></body></html>",
         xml_escape(&book.title),
         nav_items
     );
-        manifest.push((
-            "nav".to_string(),
-            nav_href.clone(),
-            "application/xhtml+xml".to_string(),
-            Some("nav".to_string()),
-        ));
-        files.push((nav_href, nav.into_bytes()));
+    manifest.push((
+        "nav".to_string(),
+        nav_href.clone(),
+        "application/xhtml+xml".to_string(),
+        Some("nav".to_string()),
+    ));
+    files.push((nav_href, nav.into_bytes()));
 
-        let identifier = book
-            .metadata
-            .identifier
-            .clone()
-            .unwrap_or_else(|| "urn:hayate:export".to_string());
-        let language = book.metadata.language.as_deref().unwrap_or("ja");
-        let mut metadata = String::new();
+    let identifier = book
+        .metadata
+        .identifier
+        .clone()
+        .unwrap_or_else(|| "urn:hayate:export".to_string());
+    let language = book.metadata.language.as_deref().unwrap_or("ja");
+    let mut metadata = String::new();
+    metadata.push_str(&format!(
+        "<dc:identifier id=\"bookid\">{}</dc:identifier>\n",
+        xml_escape(&identifier)
+    ));
+    metadata.push_str(&format!(
+        "<dc:title>{}</dc:title>\n",
+        xml_escape(&book.title)
+    ));
+    metadata.push_str(&format!(
+        "<dc:language>{}</dc:language>\n",
+        xml_escape(language)
+    ));
+    for creator in &book.metadata.creators {
         metadata.push_str(&format!(
-            "<dc:identifier id=\"bookid\">{}</dc:identifier>\n",
-            xml_escape(&identifier)
+            "<dc:creator>{}</dc:creator>\n",
+            xml_escape(creator)
         ));
+    }
+    if let Some(publisher) = &book.metadata.publisher {
         metadata.push_str(&format!(
-            "<dc:title>{}</dc:title>\n",
-            xml_escape(&book.title)
+            "<dc:publisher>{}</dc:publisher>\n",
+            xml_escape(publisher)
         ));
+    }
+    if let Some(description) = &book.metadata.description {
         metadata.push_str(&format!(
-            "<dc:language>{}</dc:language>\n",
-            xml_escape(language)
+            "<dc:description>{}</dc:description>\n",
+            xml_escape(description)
         ));
-        for creator in &book.metadata.creators {
-            metadata.push_str(&format!(
-                "<dc:creator>{}</dc:creator>\n",
-                xml_escape(creator)
-            ));
-        }
-        if let Some(publisher) = &book.metadata.publisher {
-            metadata.push_str(&format!(
-                "<dc:publisher>{}</dc:publisher>\n",
-                xml_escape(publisher)
-            ));
-        }
-        if let Some(description) = &book.metadata.description {
-            metadata.push_str(&format!(
-                "<dc:description>{}</dc:description>\n",
-                xml_escape(description)
-            ));
-        }
-        metadata.push_str("<meta property=\"dcterms:modified\">2026-01-01T00:00:00Z</meta>\n");
-        if book.fixed_layout {
-            metadata.push_str("<meta property=\"rendition:layout\">pre-paginated</meta>\n");
-        }
-        let mut manifest_xml = String::new();
-        for (id, href, media_type, properties) in &manifest {
-            let props = properties
-                .as_ref()
-                .map(|p| format!(" properties=\"{}\"", xml_escape(p)))
-                .unwrap_or_default();
-            manifest_xml.push_str(&format!(
-                "<item id=\"{}\" href=\"{}\" media-type=\"{}\"{} />\n",
-                xml_escape(id),
-                xml_escape(href),
-                xml_escape(media_type),
-                props
-            ));
-        }
-        let mut spine_xml = String::new();
-        for (id, linear) in &spine {
-            let linear_attr = if *linear { "" } else { " linear=\"no\"" };
-            spine_xml.push_str(&format!(
-                "<itemref idref=\"{}\"{} />\n",
-                xml_escape(id),
-                linear_attr
-            ));
-        }
-        let progression = match book.page_progression {
-            crate::epub::PageProgressionDirection::Rtl => " page-progression-direction=\"rtl\"",
-            crate::epub::PageProgressionDirection::Ltr => "",
-        };
-        let opf = format!(
+    }
+    metadata.push_str("<meta property=\"dcterms:modified\">2026-01-01T00:00:00Z</meta>\n");
+    if book.fixed_layout {
+        metadata.push_str("<meta property=\"rendition:layout\">pre-paginated</meta>\n");
+    }
+    let mut manifest_xml = String::new();
+    for (id, href, media_type, properties) in &manifest {
+        let props = properties
+            .as_ref()
+            .map(|p| format!(" properties=\"{}\"", xml_escape(p)))
+            .unwrap_or_default();
+        manifest_xml.push_str(&format!(
+            "<item id=\"{}\" href=\"{}\" media-type=\"{}\"{} />\n",
+            xml_escape(id),
+            xml_escape(href),
+            xml_escape(media_type),
+            props
+        ));
+    }
+    let mut spine_xml = String::new();
+    for (id, linear) in &spine {
+        let linear_attr = if *linear { "" } else { " linear=\"no\"" };
+        spine_xml.push_str(&format!(
+            "<itemref idref=\"{}\"{} />\n",
+            xml_escape(id),
+            linear_attr
+        ));
+    }
+    let progression = match book.page_progression {
+        crate::epub::PageProgressionDirection::Rtl => " page-progression-direction=\"rtl\"",
+        crate::epub::PageProgressionDirection::Ltr => "",
+    };
+    let opf = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<package xmlns=\"http://www.idpf.org/2007/opf\" unique-identifier=\"bookid\" version=\"3.0\">\n<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n{}</metadata>\n<manifest>\n{}</manifest>\n<spine{}>\n{}</spine>\n</package>",
         metadata, manifest_xml, progression, spine_xml
     );
-        let container = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>";
+    let container = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>";
 
-        let mut cursor = std::io::Cursor::new(Vec::new());
-        {
-            let mut writer = zip::ZipWriter::new(&mut cursor);
-            let stored = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Stored);
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        writer
+            .start_file("mimetype", stored)
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_all(b"application/epub+zip")
+            .map_err(|e| e.to_string())?;
+        let deflated = zip::write::SimpleFileOptions::default();
+        writer
+            .start_file("META-INF/container.xml", deflated)
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_all(container.as_bytes())
+            .map_err(|e| e.to_string())?;
+        writer
+            .start_file("OEBPS/content.opf", deflated)
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_all(opf.as_bytes())
+            .map_err(|e| e.to_string())?;
+        for (href, bytes) in &files {
             writer
-                .start_file("mimetype", stored)
+                .start_file(format!("OEBPS/{href}"), deflated)
                 .map_err(|e| e.to_string())?;
-            writer
-                .write_all(b"application/epub+zip")
-                .map_err(|e| e.to_string())?;
-            let deflated = zip::write::SimpleFileOptions::default();
-            writer
-                .start_file("META-INF/container.xml", deflated)
-                .map_err(|e| e.to_string())?;
-            writer
-                .write_all(container.as_bytes())
-                .map_err(|e| e.to_string())?;
-            writer
-                .start_file("OEBPS/content.opf", deflated)
-                .map_err(|e| e.to_string())?;
-            writer
-                .write_all(opf.as_bytes())
-                .map_err(|e| e.to_string())?;
-            for (href, bytes) in &files {
-                writer
-                    .start_file(format!("OEBPS/{href}"), deflated)
-                    .map_err(|e| e.to_string())?;
-                writer.write_all(bytes).map_err(|e| e.to_string())?;
-            }
-            writer.finish().map_err(|e| e.to_string())?;
+            writer.write_all(bytes).map_err(|e| e.to_string())?;
         }
-        Ok(cursor.into_inner())
-    })
+        writer.finish().map_err(|e| e.to_string())?;
+    }
+    Ok(cursor.into_inner())
 }
 
 // ---------- OPDS 2.0 (JSON) ----------
@@ -684,91 +713,93 @@ pub fn export_epub(book: &Book) -> Result<Vec<u8>, String> {
 /// group publications are flattened into entries; acquisition,
 /// cover and thumbnail links keep their roles. Nothing is
 /// fetched.
-pub fn parse_opds2_catalog(bytes: &[u8]) -> Result<OpdsCatalog, String> {
-    crate::epub::guard_string(|| {
-        if bytes.len() > MAX_OPDS_BYTES {
-            return Err("opds catalog too large".to_string());
+pub fn parse_opds2_catalog(bytes: &[u8]) -> crate::Result<OpdsCatalog> {
+    crate::epub::guard_text(|| parse_opds2_catalog_impl(bytes))
+}
+
+fn parse_opds2_catalog_impl(bytes: &[u8]) -> Result<OpdsCatalog, String> {
+    if bytes.len() > MAX_OPDS_BYTES {
+        return Err("opds catalog too large".to_string());
+    }
+    let root = crate::formats::parse_json(bytes)?;
+    let mut catalog = OpdsCatalog::default();
+    if let Some(metadata) = root.get("metadata") {
+        catalog.title = metadata
+            .get("title")
+            .and_then(|v| v.as_text())
+            .unwrap_or_default();
+        catalog.id = metadata
+            .get("identifier")
+            .and_then(|v| v.as_text())
+            .unwrap_or_default();
+        catalog.updated = metadata.get("modified").and_then(|v| v.as_text());
+        catalog.total_results = metadata.get("numberOfItems").and_then(|v| match v {
+            crate::formats::Json::Num(n) if *n >= 0.0 => Some(*n as u64),
+            _ => None,
+        });
+    }
+    for link in root.get("links").map(|v| v.as_arr()).unwrap_or(&[]) {
+        if let Some(link) = opds2_link(link) {
+            if catalog.links.len() < 1024 {
+                catalog.links.push(link);
+            }
         }
-        let root = crate::formats::parse_json(bytes)?;
-        let mut catalog = OpdsCatalog::default();
-        if let Some(metadata) = root.get("metadata") {
-            catalog.title = metadata
-                .get("title")
-                .and_then(|v| v.as_text())
-                .unwrap_or_default();
-            catalog.id = metadata
-                .get("identifier")
-                .and_then(|v| v.as_text())
-                .unwrap_or_default();
-            catalog.updated = metadata.get("modified").and_then(|v| v.as_text());
-            catalog.total_results = metadata.get("numberOfItems").and_then(|v| match v {
-                crate::formats::Json::Num(n) if *n >= 0.0 => Some(*n as u64),
-                _ => None,
-            });
+    }
+    fn push_publications(
+        items: &[crate::formats::Json],
+        catalog: &mut OpdsCatalog,
+    ) -> Result<(), String> {
+        for item in items {
+            if catalog.entries.len() >= MAX_OPDS_ENTRIES {
+                return Err("opds entry count".to_string());
+            }
+            catalog.entries.push(opds2_publication(item));
         }
-        for link in root.get("links").map(|v| v.as_arr()).unwrap_or(&[]) {
+        Ok(())
+    }
+    fn push_navigation(
+        items: &[crate::formats::Json],
+        catalog: &mut OpdsCatalog,
+    ) -> Result<(), String> {
+        for item in items {
+            if catalog.entries.len() >= MAX_OPDS_ENTRIES {
+                return Err("opds entry count".to_string());
+            }
+            if let Some(link) = opds2_link(item) {
+                catalog.entries.push(OpdsEntry {
+                    title: link.title.clone().unwrap_or_default(),
+                    navigation: Some(link.href),
+                    ..OpdsEntry::default()
+                });
+            }
+        }
+        Ok(())
+    }
+    if let Some(items) = root.get("publications") {
+        push_publications(items.as_arr(), &mut catalog)?;
+    }
+    if let Some(items) = root.get("navigation") {
+        push_navigation(items.as_arr(), &mut catalog)?;
+    }
+    for group in root.get("groups").map(|v| v.as_arr()).unwrap_or(&[]) {
+        if let Some(items) = group.get("publications") {
+            push_publications(items.as_arr(), &mut catalog)?;
+        }
+        if let Some(items) = group.get("navigation") {
+            push_navigation(items.as_arr(), &mut catalog)?;
+        }
+    }
+    // Facet links are catalogue-level navigation aids.
+    for facet in root.get("facets").map(|v| v.as_arr()).unwrap_or(&[]) {
+        for link in facet.get("links").map(|v| v.as_arr()).unwrap_or(&[]) {
             if let Some(link) = opds2_link(link) {
                 if catalog.links.len() < 1024 {
                     catalog.links.push(link);
                 }
             }
         }
-        fn push_publications(
-            items: &[crate::formats::Json],
-            catalog: &mut OpdsCatalog,
-        ) -> Result<(), String> {
-            for item in items {
-                if catalog.entries.len() >= MAX_OPDS_ENTRIES {
-                    return Err("opds entry count".to_string());
-                }
-                catalog.entries.push(opds2_publication(item));
-            }
-            Ok(())
-        }
-        fn push_navigation(
-            items: &[crate::formats::Json],
-            catalog: &mut OpdsCatalog,
-        ) -> Result<(), String> {
-            for item in items {
-                if catalog.entries.len() >= MAX_OPDS_ENTRIES {
-                    return Err("opds entry count".to_string());
-                }
-                if let Some(link) = opds2_link(item) {
-                    catalog.entries.push(OpdsEntry {
-                        title: link.title.clone().unwrap_or_default(),
-                        navigation: Some(link.href),
-                        ..OpdsEntry::default()
-                    });
-                }
-            }
-            Ok(())
-        }
-        if let Some(items) = root.get("publications") {
-            push_publications(items.as_arr(), &mut catalog)?;
-        }
-        if let Some(items) = root.get("navigation") {
-            push_navigation(items.as_arr(), &mut catalog)?;
-        }
-        for group in root.get("groups").map(|v| v.as_arr()).unwrap_or(&[]) {
-            if let Some(items) = group.get("publications") {
-                push_publications(items.as_arr(), &mut catalog)?;
-            }
-            if let Some(items) = group.get("navigation") {
-                push_navigation(items.as_arr(), &mut catalog)?;
-            }
-        }
-        // Facet links are catalogue-level navigation aids.
-        for facet in root.get("facets").map(|v| v.as_arr()).unwrap_or(&[]) {
-            for link in facet.get("links").map(|v| v.as_arr()).unwrap_or(&[]) {
-                if let Some(link) = opds2_link(link) {
-                    if catalog.links.len() < 1024 {
-                        catalog.links.push(link);
-                    }
-                }
-            }
-        }
-        Ok(catalog)
-    })
+    }
+    Ok(catalog)
 }
 
 fn opds2_link(link: &crate::formats::Json) -> Option<OpdsLink> {
@@ -919,89 +950,91 @@ pub fn export_text(book: &Book) -> String {
 /// reading direction). Uses fixed-layout pages when present,
 /// otherwise the book's images in path order. Errors when the
 /// book has no page images.
-pub fn export_cbz(book: &Book) -> Result<Vec<u8>, String> {
-    crate::epub::guard_string(|| {
-        use std::io::Write;
-        let mut pages: Vec<(String, &[u8])> = Vec::new();
-        if !book.fixed_layout_pages.is_empty() {
-            for page in &book.fixed_layout_pages {
-                if let Some(image) = &page.image {
-                    if let Some(bytes) = book.images.get(&image.href) {
-                        pages.push((image.href.clone(), bytes));
-                    }
+pub fn export_cbz(book: &Book) -> crate::Result<Vec<u8>> {
+    crate::epub::guard_text(|| export_cbz_impl(book))
+}
+
+fn export_cbz_impl(book: &Book) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+    let mut pages: Vec<(String, &[u8])> = Vec::new();
+    if !book.fixed_layout_pages.is_empty() {
+        for page in &book.fixed_layout_pages {
+            if let Some(image) = &page.image {
+                if let Some(bytes) = book.images.get(&image.href) {
+                    pages.push((image.href.clone(), bytes));
                 }
             }
         }
-        if pages.is_empty() {
-            let mut names: Vec<&String> = book.images.keys().collect();
-            names.sort();
-            for name in names {
-                pages.push((name.clone(), &book.images[name]));
-            }
+    }
+    if pages.is_empty() {
+        let mut names: Vec<&String> = book.images.keys().collect();
+        names.sort();
+        for name in names {
+            pages.push((name.clone(), &book.images[name]));
         }
-        if pages.is_empty() {
-            return Err("no page images to export as cbz".to_string());
-        }
-        let mut info = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ComicInfo>\n");
-        info.push_str(&format!("<Title>{}</Title>\n", xml_escape(&book.title)));
-        if let Some(series) = &book.metadata.series {
-            info.push_str(&format!("<Series>{}</Series>\n", xml_escape(series)));
-        }
-        if let Some(index) = &book.metadata.series_index {
-            info.push_str(&format!("<Number>{}</Number>\n", xml_escape(index)));
-        }
-        if !book.metadata.creators.is_empty() {
-            info.push_str(&format!(
-                "<Writer>{}</Writer>\n",
-                xml_escape(&book.metadata.creators.join(", "))
-            ));
-        }
-        if let Some(language) = &book.metadata.language {
-            info.push_str(&format!(
-                "<LanguageISO>{}</LanguageISO>\n",
-                xml_escape(language)
-            ));
-        }
-        if let Some(description) = &book.metadata.description {
-            info.push_str(&format!("<Summary>{}</Summary>\n", xml_escape(description)));
-        }
-        let manga = match book.page_progression {
-            crate::epub::PageProgressionDirection::Rtl => "YesAndRightToLeft",
-            crate::epub::PageProgressionDirection::Ltr => "No",
-        };
-        info.push_str(&format!("<Manga>{manga}</Manga>\n</ComicInfo>\n"));
+    }
+    if pages.is_empty() {
+        return Err("no page images to export as cbz".to_string());
+    }
+    let mut info = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ComicInfo>\n");
+    info.push_str(&format!("<Title>{}</Title>\n", xml_escape(&book.title)));
+    if let Some(series) = &book.metadata.series {
+        info.push_str(&format!("<Series>{}</Series>\n", xml_escape(series)));
+    }
+    if let Some(index) = &book.metadata.series_index {
+        info.push_str(&format!("<Number>{}</Number>\n", xml_escape(index)));
+    }
+    if !book.metadata.creators.is_empty() {
+        info.push_str(&format!(
+            "<Writer>{}</Writer>\n",
+            xml_escape(&book.metadata.creators.join(", "))
+        ));
+    }
+    if let Some(language) = &book.metadata.language {
+        info.push_str(&format!(
+            "<LanguageISO>{}</LanguageISO>\n",
+            xml_escape(language)
+        ));
+    }
+    if let Some(description) = &book.metadata.description {
+        info.push_str(&format!("<Summary>{}</Summary>\n", xml_escape(description)));
+    }
+    let manga = match book.page_progression {
+        crate::epub::PageProgressionDirection::Rtl => "YesAndRightToLeft",
+        crate::epub::PageProgressionDirection::Ltr => "No",
+    };
+    info.push_str(&format!("<Manga>{manga}</Manga>\n</ComicInfo>\n"));
 
-        let mut cursor = std::io::Cursor::new(Vec::new());
-        {
-            let mut writer = zip::ZipWriter::new(&mut cursor);
-            let stored = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Stored);
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        writer
+            .start_file("ComicInfo.xml", stored)
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_all(info.as_bytes())
+            .map_err(|e| e.to_string())?;
+        let width = pages.len().to_string().len().max(4);
+        for (i, (href, bytes)) in pages.iter().enumerate() {
+            let ext = href
+                .rsplit('.')
+                .next()
+                .filter(|e| e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+                .unwrap_or("png")
+                .to_ascii_lowercase();
             writer
-                .start_file("ComicInfo.xml", stored)
+                .start_file(
+                    format!("page{:0width$}.{ext}", i + 1, width = width),
+                    stored,
+                )
                 .map_err(|e| e.to_string())?;
-            writer
-                .write_all(info.as_bytes())
-                .map_err(|e| e.to_string())?;
-            let width = pages.len().to_string().len().max(4);
-            for (i, (href, bytes)) in pages.iter().enumerate() {
-                let ext = href
-                    .rsplit('.')
-                    .next()
-                    .filter(|e| e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()))
-                    .unwrap_or("png")
-                    .to_ascii_lowercase();
-                writer
-                    .start_file(
-                        format!("page{:0width$}.{ext}", i + 1, width = width),
-                        stored,
-                    )
-                    .map_err(|e| e.to_string())?;
-                writer.write_all(bytes).map_err(|e| e.to_string())?;
-            }
-            writer.finish().map_err(|e| e.to_string())?;
+            writer.write_all(bytes).map_err(|e| e.to_string())?;
         }
-        Ok(cursor.into_inner())
-    })
+        writer.finish().map_err(|e| e.to_string())?;
+    }
+    Ok(cursor.into_inner())
 }
 
 // ---------- DOCX export ----------
@@ -1011,106 +1044,108 @@ pub fn export_cbz(book: &Book) -> Result<Vec<u8>, String> {
 /// core properties. Images and tables are flattened to their
 /// text/alt text; the result re-opens with this core's DOCX
 /// reader.
-pub fn export_docx(book: &Book) -> Result<Vec<u8>, String> {
-    crate::epub::guard_string(|| {
-        use std::io::Write;
-        let mut body = String::new();
-        body.push_str(&format!(
+pub fn export_docx(book: &Book) -> crate::Result<Vec<u8>> {
+    crate::epub::guard_text(|| export_docx_impl(book))
+}
+
+fn export_docx_impl(book: &Book) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+    let mut body = String::new();
+    body.push_str(&format!(
         "<w:p><w:pPr><w:pStyle w:val=\"Title\"/></w:pPr><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
         xml_escape(&book.title)
     ));
-        if !book.metadata.creators.is_empty() {
-            body.push_str(&format!(
-                "<w:p><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
-                xml_escape(&book.metadata.creators.join(", "))
-            ));
+    if !book.metadata.creators.is_empty() {
+        body.push_str(&format!(
+            "<w:p><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
+            xml_escape(&book.metadata.creators.join(", "))
+        ));
+    }
+    for chapter in &book.chapters {
+        if !chapter.linear {
+            continue;
         }
-        for chapter in &book.chapters {
-            if !chapter.linear {
+        for block in crate::epub::parse_blocks(&chapter.xhtml, &chapter.href) {
+            let mut runs = String::new();
+            for inline in &block.inlines {
+                match inline {
+                    crate::epub::Inline::Text { text, ctx, .. } => {
+                        runs.push_str(&docx_run(
+                            text,
+                            inline_is(ctx, &["strong", "b"]),
+                            inline_is(ctx, &["em", "i"]),
+                        ));
+                    }
+                    crate::epub::Inline::Ruby { base, rt, ctx, .. } => {
+                        runs.push_str(&docx_run(
+                            base,
+                            inline_is(ctx, &["strong", "b"]),
+                            inline_is(ctx, &["em", "i"]),
+                        ));
+                        if !rt.is_empty() {
+                            runs.push_str(&docx_run(&format!("（{rt}）"), false, false));
+                        }
+                    }
+                    crate::epub::Inline::Image { alt, .. } => {
+                        if !alt.is_empty() {
+                            runs.push_str(&docx_run(&format!("[画像: {alt}]"), false, false));
+                        }
+                    }
+                    crate::epub::Inline::Math { text, .. } => {
+                        runs.push_str(&docx_run(text, false, false));
+                    }
+                    _ => {}
+                }
+            }
+            if runs.is_empty() {
                 continue;
             }
-            for block in crate::epub::parse_blocks(&chapter.xhtml, &chapter.href) {
-                let mut runs = String::new();
-                for inline in &block.inlines {
-                    match inline {
-                        crate::epub::Inline::Text { text, ctx, .. } => {
-                            runs.push_str(&docx_run(
-                                text,
-                                inline_is(ctx, &["strong", "b"]),
-                                inline_is(ctx, &["em", "i"]),
-                            ));
-                        }
-                        crate::epub::Inline::Ruby { base, rt, ctx, .. } => {
-                            runs.push_str(&docx_run(
-                                base,
-                                inline_is(ctx, &["strong", "b"]),
-                                inline_is(ctx, &["em", "i"]),
-                            ));
-                            if !rt.is_empty() {
-                                runs.push_str(&docx_run(&format!("（{rt}）"), false, false));
-                            }
-                        }
-                        crate::epub::Inline::Image { alt, .. } => {
-                            if !alt.is_empty() {
-                                runs.push_str(&docx_run(&format!("[画像: {alt}]"), false, false));
-                            }
-                        }
-                        crate::epub::Inline::Math { text, .. } => {
-                            runs.push_str(&docx_run(text, false, false));
-                        }
-                        _ => {}
-                    }
-                }
-                if runs.is_empty() {
-                    continue;
-                }
-                let style = match block.tag.as_str() {
-                    "h1" => Some("Heading1"),
-                    "h2" => Some("Heading2"),
-                    "h3" => Some("Heading3"),
-                    "h4" => Some("Heading4"),
-                    "h5" => Some("Heading5"),
-                    "h6" => Some("Heading6"),
-                    "li" => Some("ListParagraph"),
-                    _ => None,
-                };
-                match style {
-                    Some(style) => body.push_str(&format!(
-                        "<w:p><w:pPr><w:pStyle w:val=\"{style}\"/></w:pPr>{runs}</w:p>"
-                    )),
-                    None => body.push_str(&format!("<w:p>{runs}</w:p>")),
-                }
+            let style = match block.tag.as_str() {
+                "h1" => Some("Heading1"),
+                "h2" => Some("Heading2"),
+                "h3" => Some("Heading3"),
+                "h4" => Some("Heading4"),
+                "h5" => Some("Heading5"),
+                "h6" => Some("Heading6"),
+                "li" => Some("ListParagraph"),
+                _ => None,
+            };
+            match style {
+                Some(style) => body.push_str(&format!(
+                    "<w:p><w:pPr><w:pStyle w:val=\"{style}\"/></w:pPr>{runs}</w:p>"
+                )),
+                None => body.push_str(&format!("<w:p>{runs}</w:p>")),
             }
         }
-        let document = format!(
+    }
+    let document = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>{body}</w:body></w:document>"
     );
-        let content_types = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/><Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/></Types>";
-        let rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/></Relationships>";
-        let core = format!(
+    let content_types = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/><Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/></Types>";
+    let rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/></Relationships>";
+    let core = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>{}</dc:title><dc:creator>{}</dc:creator></cp:coreProperties>",
         xml_escape(&book.title),
         xml_escape(&book.metadata.creators.join(", "))
     );
-        let mut cursor = std::io::Cursor::new(Vec::new());
-        {
-            let mut writer = zip::ZipWriter::new(&mut cursor);
-            let options = zip::write::SimpleFileOptions::default();
-            for (name, bytes) in [
-                ("[Content_Types].xml", content_types.as_bytes()),
-                ("_rels/.rels", rels.as_bytes()),
-                ("word/document.xml", document.as_bytes()),
-                ("docProps/core.xml", core.as_bytes()),
-            ] {
-                writer
-                    .start_file(name, options)
-                    .map_err(|e| e.to_string())?;
-                writer.write_all(bytes).map_err(|e| e.to_string())?;
-            }
-            writer.finish().map_err(|e| e.to_string())?;
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, bytes) in [
+            ("[Content_Types].xml", content_types.as_bytes()),
+            ("_rels/.rels", rels.as_bytes()),
+            ("word/document.xml", document.as_bytes()),
+            ("docProps/core.xml", core.as_bytes()),
+        ] {
+            writer
+                .start_file(name, options)
+                .map_err(|e| e.to_string())?;
+            writer.write_all(bytes).map_err(|e| e.to_string())?;
         }
-        Ok(cursor.into_inner())
-    })
+        writer.finish().map_err(|e| e.to_string())?;
+    }
+    Ok(cursor.into_inner())
 }
 
 fn docx_run(text: &str, bold: bool, italic: bool) -> String {
@@ -1147,195 +1182,197 @@ fn docx_run(text: &str, bold: bool, italic: bool) -> String {
 /// converter to validate against would produce files other
 /// readers may reject, while MOBI 6 is the documented legacy
 /// interchange form.
-pub fn export_mobi(book: &Book) -> Result<Vec<u8>, String> {
-    crate::epub::guard_string(|| {
-        // Image records in deterministic order; cover first.
-        let mut image_names: Vec<String> = Vec::new();
-        if let Some(cover) = &book.cover {
-            if book.images.contains_key(&cover.href) {
-                image_names.push(cover.href.clone());
-            }
-        }
-        let mut rest: Vec<&String> = book
-            .images
-            .keys()
-            .filter(|name| !image_names.contains(name))
-            .collect();
-        rest.sort();
-        image_names.extend(rest.into_iter().cloned());
-        let image_index = |href: &str| -> Option<usize> {
-            image_names
-                .iter()
-                .position(|name| name == href)
-                .map(|i| i + 1)
-        };
+pub fn export_mobi(book: &Book) -> crate::Result<Vec<u8>> {
+    crate::epub::guard_text(|| export_mobi_impl(book))
+}
 
-        // HTML flow: chapter XHTML bodies with image sources
-        // rewritten to recindex references.
-        let mut html = String::new();
-        html.push_str("<html><head><title>");
-        html.push_str(&xml_escape(&book.title));
-        html.push_str("</title></head><body>");
-        let mut first = true;
-        for chapter in &book.chapters {
-            if !chapter.linear {
-                continue;
-            }
-            if !first {
-                html.push_str("<mbp:pagebreak/>");
-            }
-            first = false;
-            html.push_str(&mobi_rewrite_images(&chapter.xhtml, &image_index));
+fn export_mobi_impl(book: &Book) -> Result<Vec<u8>, String> {
+    // Image records in deterministic order; cover first.
+    let mut image_names: Vec<String> = Vec::new();
+    if let Some(cover) = &book.cover {
+        if book.images.contains_key(&cover.href) {
+            image_names.push(cover.href.clone());
         }
-        if first {
-            // Fixed-layout-only book: one image per page.
-            for page in &book.fixed_layout_pages {
-                if let Some(image) = &page.image {
-                    if let Some(index) = image_index(&image.href) {
-                        if !first {
-                            html.push_str("<mbp:pagebreak/>");
-                        }
-                        first = false;
-                        html.push_str(&format!("<p><img recindex=\"{index:05}\"/></p>"));
+    }
+    let mut rest: Vec<&String> = book
+        .images
+        .keys()
+        .filter(|name| !image_names.contains(name))
+        .collect();
+    rest.sort();
+    image_names.extend(rest.into_iter().cloned());
+    let image_index = |href: &str| -> Option<usize> {
+        image_names
+            .iter()
+            .position(|name| name == href)
+            .map(|i| i + 1)
+    };
+
+    // HTML flow: chapter XHTML bodies with image sources
+    // rewritten to recindex references.
+    let mut html = String::new();
+    html.push_str("<html><head><title>");
+    html.push_str(&xml_escape(&book.title));
+    html.push_str("</title></head><body>");
+    let mut first = true;
+    for chapter in &book.chapters {
+        if !chapter.linear {
+            continue;
+        }
+        if !first {
+            html.push_str("<mbp:pagebreak/>");
+        }
+        first = false;
+        html.push_str(&mobi_rewrite_images(&chapter.xhtml, &image_index));
+    }
+    if first {
+        // Fixed-layout-only book: one image per page.
+        for page in &book.fixed_layout_pages {
+            if let Some(image) = &page.image {
+                if let Some(index) = image_index(&image.href) {
+                    if !first {
+                        html.push_str("<mbp:pagebreak/>");
                     }
+                    first = false;
+                    html.push_str(&format!("<p><img recindex=\"{index:05}\"/></p>"));
                 }
             }
         }
-        html.push_str("</body></html>");
-        let text = html.into_bytes();
-        if text.len() > 256 * 1024 * 1024 {
-            return Err("mobi text too large".to_string());
-        }
-        let text_records: Vec<&[u8]> = text.chunks(4096).collect();
-        let first_image_record = 1 + text_records.len();
+    }
+    html.push_str("</body></html>");
+    let text = html.into_bytes();
+    if text.len() > 256 * 1024 * 1024 {
+        return Err("mobi text too large".to_string());
+    }
+    let text_records: Vec<&[u8]> = text.chunks(4096).collect();
+    let first_image_record = 1 + text_records.len();
 
-        // EXTH metadata.
-        let mut exth_records: Vec<(u32, Vec<u8>)> = Vec::new();
-        for author in &book.metadata.creators {
-            exth_records.push((100, author.clone().into_bytes()));
+    // EXTH metadata.
+    let mut exth_records: Vec<(u32, Vec<u8>)> = Vec::new();
+    for author in &book.metadata.creators {
+        exth_records.push((100, author.clone().into_bytes()));
+    }
+    if let Some(publisher) = &book.metadata.publisher {
+        exth_records.push((101, publisher.clone().into_bytes()));
+    }
+    if let Some(description) = &book.metadata.description {
+        exth_records.push((103, description.clone().into_bytes()));
+    }
+    if let Some(isbn) = &book.metadata.identifier {
+        exth_records.push((104, isbn.clone().into_bytes()));
+    }
+    for subject in &book.metadata.subjects {
+        exth_records.push((105, subject.clone().into_bytes()));
+    }
+    if let Some(date) = &book.metadata.date {
+        exth_records.push((106, date.clone().into_bytes()));
+    }
+    if book.cover.is_some() && !image_names.is_empty() {
+        exth_records.push((201, 0u32.to_be_bytes().to_vec()));
+        exth_records.push((202, 0u32.to_be_bytes().to_vec()));
+    }
+    exth_records.push((503, book.title.clone().into_bytes()));
+    let mut exth = Vec::new();
+    exth.extend_from_slice(b"EXTH");
+    let exth_len = 12
+        + exth_records
+            .iter()
+            .map(|(_, v)| 8 + v.len() + (4 - (8 + v.len()) % 4) % 4)
+            .sum::<usize>();
+    exth.extend_from_slice(&(exth_len as u32).to_be_bytes());
+    exth.extend_from_slice(&(exth_records.len() as u32).to_be_bytes());
+    for (kind, value) in &exth_records {
+        // Record length covers the 4-byte alignment padding.
+        let len = (8 + value.len()).div_ceil(4) * 4;
+        exth.extend_from_slice(&kind.to_be_bytes());
+        exth.extend_from_slice(&(len as u32).to_be_bytes());
+        exth.extend_from_slice(value);
+        while exth.len() % 4 != 0 {
+            exth.push(0);
         }
-        if let Some(publisher) = &book.metadata.publisher {
-            exth_records.push((101, publisher.clone().into_bytes()));
-        }
-        if let Some(description) = &book.metadata.description {
-            exth_records.push((103, description.clone().into_bytes()));
-        }
-        if let Some(isbn) = &book.metadata.identifier {
-            exth_records.push((104, isbn.clone().into_bytes()));
-        }
-        for subject in &book.metadata.subjects {
-            exth_records.push((105, subject.clone().into_bytes()));
-        }
-        if let Some(date) = &book.metadata.date {
-            exth_records.push((106, date.clone().into_bytes()));
-        }
-        if book.cover.is_some() && !image_names.is_empty() {
-            exth_records.push((201, 0u32.to_be_bytes().to_vec()));
-            exth_records.push((202, 0u32.to_be_bytes().to_vec()));
-        }
-        exth_records.push((503, book.title.clone().into_bytes()));
-        let mut exth = Vec::new();
-        exth.extend_from_slice(b"EXTH");
-        let exth_len = 12
-            + exth_records
-                .iter()
-                .map(|(_, v)| 8 + v.len() + (4 - (8 + v.len()) % 4) % 4)
-                .sum::<usize>();
-        exth.extend_from_slice(&(exth_len as u32).to_be_bytes());
-        exth.extend_from_slice(&(exth_records.len() as u32).to_be_bytes());
-        for (kind, value) in &exth_records {
-            // Record length covers the 4-byte alignment padding.
-            let len = (8 + value.len()).div_ceil(4) * 4;
-            exth.extend_from_slice(&kind.to_be_bytes());
-            exth.extend_from_slice(&(len as u32).to_be_bytes());
-            exth.extend_from_slice(value);
-            while exth.len() % 4 != 0 {
-                exth.push(0);
-            }
-        }
+    }
 
-        // Record 0: PalmDOC header (16) + MOBI header (232) +
-        // EXTH + full name.
-        const MOBI_HEADER_LEN: usize = 232;
-        let full_name = book.title.as_bytes();
-        let name_offset = 16 + MOBI_HEADER_LEN + exth.len();
-        let mut record0 = vec![0u8; name_offset + full_name.len()];
-        let put_u16 = |buf: &mut [u8], at: usize, v: u16| {
-            buf[at..at + 2].copy_from_slice(&v.to_be_bytes());
-        };
-        let put_u32 = |buf: &mut [u8], at: usize, v: u32| {
-            buf[at..at + 4].copy_from_slice(&v.to_be_bytes());
-        };
-        put_u16(&mut record0, 0, 1); // no compression
-        put_u32(&mut record0, 4, text.len() as u32);
-        put_u16(&mut record0, 8, text_records.len() as u16);
-        put_u16(&mut record0, 10, 4096);
-        put_u16(&mut record0, 12, 0); // no encryption
-        record0[16..20].copy_from_slice(b"MOBI");
-        put_u32(&mut record0, 20, MOBI_HEADER_LEN as u32);
-        put_u32(&mut record0, 24, 2); // mobi type: book
-        put_u32(&mut record0, 28, 65001); // UTF-8
-        put_u32(&mut record0, 32, 0x4d4f_4249); // unique id seed
-        put_u32(&mut record0, 36, 6); // file version (MOBI 6)
-        put_u32(&mut record0, 16 + 68, name_offset as u32);
-        put_u32(&mut record0, 16 + 72, full_name.len() as u32);
-        // Locale: Japanese (0x411) when declared, else neutral.
-        let locale = if book
-            .metadata
-            .language
-            .as_deref()
-            .is_some_and(|l| l.starts_with("ja"))
-        {
-            0x411
-        } else {
-            0
-        };
-        put_u32(&mut record0, 16 + 76, locale);
-        if !image_names.is_empty() {
-            put_u32(&mut record0, 16 + 92, first_image_record as u32);
-        } else {
-            put_u32(&mut record0, 16 + 92, 0xFFFF_FFFF);
-        }
-        put_u32(&mut record0, 16 + 96, 0xFFFF_FFFF); // no HUFF
-        put_u32(&mut record0, 16 + 112, 0x40); // EXTH present
-                                               // Index slots default to NULL_INDEX.
-        for at in [
-            176usize, 180, 184, 188, 192, 196, 200, 204, 208, 212, 216, 220, 228,
-        ] {
-            put_u32(&mut record0, 16 + at, 0xFFFF_FFFF);
-        }
-        record0[16 + MOBI_HEADER_LEN..16 + MOBI_HEADER_LEN + exth.len()].copy_from_slice(&exth);
-        record0[name_offset..].copy_from_slice(full_name);
+    // Record 0: PalmDOC header (16) + MOBI header (232) +
+    // EXTH + full name.
+    const MOBI_HEADER_LEN: usize = 232;
+    let full_name = book.title.as_bytes();
+    let name_offset = 16 + MOBI_HEADER_LEN + exth.len();
+    let mut record0 = vec![0u8; name_offset + full_name.len()];
+    let put_u16 = |buf: &mut [u8], at: usize, v: u16| {
+        buf[at..at + 2].copy_from_slice(&v.to_be_bytes());
+    };
+    let put_u32 = |buf: &mut [u8], at: usize, v: u32| {
+        buf[at..at + 4].copy_from_slice(&v.to_be_bytes());
+    };
+    put_u16(&mut record0, 0, 1); // no compression
+    put_u32(&mut record0, 4, text.len() as u32);
+    put_u16(&mut record0, 8, text_records.len() as u16);
+    put_u16(&mut record0, 10, 4096);
+    put_u16(&mut record0, 12, 0); // no encryption
+    record0[16..20].copy_from_slice(b"MOBI");
+    put_u32(&mut record0, 20, MOBI_HEADER_LEN as u32);
+    put_u32(&mut record0, 24, 2); // mobi type: book
+    put_u32(&mut record0, 28, 65001); // UTF-8
+    put_u32(&mut record0, 32, 0x4d4f_4249); // unique id seed
+    put_u32(&mut record0, 36, 6); // file version (MOBI 6)
+    put_u32(&mut record0, 16 + 68, name_offset as u32);
+    put_u32(&mut record0, 16 + 72, full_name.len() as u32);
+    // Locale: Japanese (0x411) when declared, else neutral.
+    let locale = if book
+        .metadata
+        .language
+        .as_deref()
+        .is_some_and(|l| l.starts_with("ja"))
+    {
+        0x411
+    } else {
+        0
+    };
+    put_u32(&mut record0, 16 + 76, locale);
+    if !image_names.is_empty() {
+        put_u32(&mut record0, 16 + 92, first_image_record as u32);
+    } else {
+        put_u32(&mut record0, 16 + 92, 0xFFFF_FFFF);
+    }
+    put_u32(&mut record0, 16 + 96, 0xFFFF_FFFF); // no HUFF
+    put_u32(&mut record0, 16 + 112, 0x40); // EXTH present
+                                           // Index slots default to NULL_INDEX.
+    for at in [
+        176usize, 180, 184, 188, 192, 196, 200, 204, 208, 212, 216, 220, 228,
+    ] {
+        put_u32(&mut record0, 16 + at, 0xFFFF_FFFF);
+    }
+    record0[16 + MOBI_HEADER_LEN..16 + MOBI_HEADER_LEN + exth.len()].copy_from_slice(&exth);
+    record0[name_offset..].copy_from_slice(full_name);
 
-        // PalmDB container.
-        let mut records: Vec<Vec<u8>> = Vec::new();
-        records.push(record0);
-        for chunk in &text_records {
-            records.push(chunk.to_vec());
-        }
-        for name in &image_names {
-            records.push(book.images[name].clone());
-        }
-        records.push(vec![0xe9, 0x8e, 0x0d, 0x0a]); // EOF record
-        let mut out = vec![0u8; 78];
-        let db_name: String = book.title.chars().take(31).collect();
-        let name_bytes = db_name.as_bytes();
-        let name_len = name_bytes.len().min(31);
-        out[..name_len].copy_from_slice(&name_bytes[..name_len]);
-        out[60..68].copy_from_slice(b"BOOKMOBI");
-        out[76..78].copy_from_slice(&(records.len() as u16).to_be_bytes());
-        let mut offset = 78 + records.len() * 8 + 2;
-        for record in &records {
-            out.extend_from_slice(&(offset as u32).to_be_bytes());
-            out.extend_from_slice(&[0, 0, 0, 0]);
-            offset += record.len();
-        }
-        out.extend_from_slice(&[0, 0]);
-        for record in &records {
-            out.extend_from_slice(record);
-        }
-        Ok(out)
-    })
+    // PalmDB container.
+    let mut records: Vec<Vec<u8>> = Vec::new();
+    records.push(record0);
+    for chunk in &text_records {
+        records.push(chunk.to_vec());
+    }
+    for name in &image_names {
+        records.push(book.images[name].to_vec());
+    }
+    records.push(vec![0xe9, 0x8e, 0x0d, 0x0a]); // EOF record
+    let mut out = vec![0u8; 78];
+    let db_name: String = book.title.chars().take(31).collect();
+    let name_bytes = db_name.as_bytes();
+    let name_len = name_bytes.len().min(31);
+    out[..name_len].copy_from_slice(&name_bytes[..name_len]);
+    out[60..68].copy_from_slice(b"BOOKMOBI");
+    out[76..78].copy_from_slice(&(records.len() as u16).to_be_bytes());
+    let mut offset = 78 + records.len() * 8 + 2;
+    for record in &records {
+        out.extend_from_slice(&(offset as u32).to_be_bytes());
+        out.extend_from_slice(&[0, 0, 0, 0]);
+        offset += record.len();
+    }
+    out.extend_from_slice(&[0, 0]);
+    for record in &records {
+        out.extend_from_slice(record);
+    }
+    Ok(out)
 }
 
 fn mobi_rewrite_images(xhtml: &str, image_index: &dyn Fn(&str) -> Option<usize>) -> String {
@@ -1385,28 +1422,30 @@ fn mobi_rewrite_images(xhtml: &str, image_index: &dyn Fn(&str) -> Option<usize>)
 /// (Ryumin-Light, UniJIS-UCS2-H) with a ToUnicode map, so no
 /// font file is embedded and Japanese text stays selectable;
 /// viewers without CJK fonts substitute their own.
-pub fn export_pdf(book: &Book) -> Result<Vec<u8>, String> {
-    crate::epub::guard_string(|| {
-        let mut pages: Vec<PdfPage> = Vec::new();
-        if !book.fixed_layout_pages.is_empty() {
-            for page in &book.fixed_layout_pages {
-                if let Some(image) = &page.image {
-                    if let Some(bytes) = book.images.get(&image.href) {
-                        if let Some(page) = pdf_image_page(bytes) {
-                            pages.push(page);
-                        }
+pub fn export_pdf(book: &Book) -> crate::Result<Vec<u8>> {
+    crate::epub::guard_text(|| export_pdf_impl(book))
+}
+
+fn export_pdf_impl(book: &Book) -> Result<Vec<u8>, String> {
+    let mut pages: Vec<PdfPage> = Vec::new();
+    if !book.fixed_layout_pages.is_empty() {
+        for page in &book.fixed_layout_pages {
+            if let Some(image) = &page.image {
+                if let Some(bytes) = book.images.get(&image.href) {
+                    if let Some(page) = pdf_image_page(bytes) {
+                        pages.push(page);
                     }
                 }
             }
         }
-        if pages.is_empty() {
-            pages = pdf_text_pages(book);
-        }
-        if pages.is_empty() {
-            return Err("nothing to export as pdf".to_string());
-        }
-        Ok(assemble_pdf(book, &pages))
-    })
+    }
+    if pages.is_empty() {
+        pages = pdf_text_pages(book);
+    }
+    if pages.is_empty() {
+        return Err("nothing to export as pdf".to_string());
+    }
+    Ok(assemble_pdf(book, &pages))
 }
 
 struct PdfPage {
@@ -1441,7 +1480,7 @@ fn pdf_image_page(bytes: &[u8]) -> Option<PdfPage> {
             });
         }
     }
-    let decoded = crate::layout::decode_image(bytes, None)?;
+    let decoded = crate::layout::decode_pixels(bytes, None)?;
     let (w, h) = (decoded.width, decoded.height);
     if w == 0 || h == 0 {
         return None;
@@ -1803,12 +1842,18 @@ pub fn export_calibre_opf(book: &Book) -> String {
 
 /// Cover image with its facts, for library grids.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct CoverImage {
+    /// Archive path of the image.
     pub href: String,
+    /// Media type of the image.
     pub media_type: String,
+    /// Pixel width, when known.
     pub width: Option<u32>,
+    /// Pixel height, when known.
     pub height: Option<u32>,
-    pub bytes: Vec<u8>,
+    /// The encoded image, shared with the book.
+    pub bytes: Arc<[u8]>,
 }
 
 /// Extract the declared cover (bytes + media type + size).
@@ -1818,7 +1863,7 @@ pub struct CoverImage {
 pub fn cover_image(book: &Book) -> Option<CoverImage> {
     crate::epub::guarded_default(|| {
         let cover = book.cover.as_ref()?;
-        let bytes = book.images.get(&cover.href)?.clone();
+        let bytes = book.image(&cover.href)?;
         let info = book.image_info(&cover.href);
         Some(CoverImage {
             href: cover.href.clone(),
@@ -1832,8 +1877,8 @@ pub fn cover_image(book: &Book) -> Option<CoverImage> {
 
 /// PNG thumbnail of the cover, scaled to fit `max_width` x
 /// `max_height` (never upscaled). Decoding uses the same path
-/// and caps as layout (PNG/JPEG/WebP/GIF first frame/BMP/SVG/
-/// AVIF); `None` when there is no cover or it does not decode.
+/// and caps as layout (PNG/JPEG/WebP/GIF first frame/BMP/SVG;
+/// AVIF is not decoded); `None` when there is no cover or it does not decode.
 pub fn cover_thumbnail_png(book: &Book, max_width: u32, max_height: u32) -> Option<Vec<u8>> {
     crate::epub::guarded_default(|| {
         let cover = cover_image(book)?;
@@ -1842,7 +1887,7 @@ pub fn cover_thumbnail_png(book: &Book, max_width: u32, max_height: u32) -> Opti
 }
 
 /// PNG thumbnail of one fixed-layout page image (comic/PDF/
-/// DjVu/KFX page), for page grids.
+/// KFX page), for page grids.
 pub fn page_thumbnail_png(
     book: &Book,
     page_index: usize,
@@ -1864,7 +1909,7 @@ pub fn image_thumbnail_png(bytes: &[u8], max_width: u32, max_height: u32) -> Opt
         if max_width == 0 || max_height == 0 || max_width > 8192 || max_height > 8192 {
             return None;
         }
-        let decoded = crate::layout::decode_image(bytes, None)?;
+        let decoded = crate::layout::decode_pixels(bytes, None)?;
         let (w, h) = (decoded.width, decoded.height);
         if w == 0 || h == 0 {
             return None;
@@ -1969,7 +2014,7 @@ mod tests {
         book.chapters[0].xhtml =
             "<html><body><h1>第一章</h1><p>朝が<strong>来た</strong>。<ruby>海<rt>うみ</rt></ruby>が見えた。</p><p><img src=\"cover.png\" alt=\"表紙\"/></p></body></html>"
                 .to_string();
-        book.images.insert("cover.png".to_string(), png.clone());
+        book.insert_image("cover.png".to_string(), png.clone());
         book.cover = Some(crate::epub::Cover {
             href: "cover.png".to_string(),
             media_type: "image/png".to_string(),
@@ -2018,8 +2063,18 @@ mod tests {
         // parseable PDF for this core's reader.
         let pdf = export_pdf(&book).unwrap();
         assert!(pdf.starts_with(b"%PDF-"));
-        let reopened = crate::pdf::parse_pdf_book(&pdf, std::path::Path::new("x.pdf")).unwrap();
-        assert!(!reopened.chapters.is_empty());
+        #[cfg(feature = "pdf")]
+        {
+            let reopened = crate::pdf::parse_pdf_book(&pdf, std::path::Path::new("x.pdf")).unwrap();
+            assert!(!reopened.chapters.is_empty());
+        }
+        #[cfg(not(feature = "pdf"))]
+        assert_eq!(
+            crate::pdf::parse_pdf_book(&pdf, std::path::Path::new("x.pdf"))
+                .unwrap_err()
+                .kind(),
+            crate::ErrorKind::Unsupported
+        );
         let mut comic_book = Book {
             title: "漫画".to_string(),
             fixed_layout: true,
@@ -2041,7 +2096,7 @@ mod tests {
             }],
             ..Book::default()
         };
-        comic_book.images.insert("p1.png".to_string(), png);
+        comic_book.insert_image("p1.png".to_string(), png);
         let pdf = export_pdf(&comic_book).unwrap();
         assert!(pdf.starts_with(b"%PDF-"));
         assert!(String::from_utf8_lossy(&pdf).contains("/Subtype /Image"));
