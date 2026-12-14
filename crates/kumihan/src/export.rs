@@ -440,6 +440,9 @@ fn media_type_for(href: &str) -> &'static str {
     }
 }
 
+/// The package document's name inside `OEBPS/`, written by `export_epub` itself.
+const OPF_NAME: &str = "content.opf";
+
 /// Make an archive path safe and unique for export.
 fn safe_href(href: &str, used: &mut std::collections::HashSet<String>) -> String {
     let mut cleaned: String = href
@@ -479,7 +482,9 @@ pub fn export_epub(book: &Book) -> crate::Result<Vec<u8>> {
 
 fn export_epub_impl(book: &Book) -> Result<Vec<u8>, String> {
     use std::io::Write;
-    let mut used = std::collections::HashSet::new();
+    // 書き出し側が自分で置く `OEBPS/content.opf` の名前は、先に使われたことにして、
+    // 本の中身の名前（章や画像が `content.opf` という名前でも）と重ならないようにする。
+    let mut used: std::collections::HashSet<String> = [OPF_NAME.to_string()].into_iter().collect();
     let mut manifest: Vec<(String, String, String, Option<String>)> = Vec::new();
     let mut spine: Vec<(String, bool)> = Vec::new();
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
@@ -689,7 +694,7 @@ fn export_epub_impl(book: &Book) -> Result<Vec<u8>, String> {
             .write_all(container.as_bytes())
             .map_err(|e| e.to_string())?;
         writer
-            .start_file("OEBPS/content.opf", deflated)
+            .start_file(format!("OEBPS/{OPF_NAME}"), deflated)
             .map_err(|e| e.to_string())?;
         writer
             .write_all(opf.as_bytes())
@@ -1201,12 +1206,13 @@ fn export_mobi_impl(book: &Book) -> Result<Vec<u8>, String> {
         .collect();
     rest.sort();
     image_names.extend(rest.into_iter().cloned());
-    let image_index = |href: &str| -> Option<usize> {
-        image_names
-            .iter()
-            .position(|name| name == href)
-            .map(|i| i + 1)
-    };
+    // 名前から recindex（1 始まり）への表。画像の数が多くても、引くのは 1 回ずつで済む。
+    let image_positions: std::collections::HashMap<&str, usize> = image_names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (name.as_str(), i + 1))
+        .collect();
+    let image_index = |href: &str| -> Option<usize> { image_positions.get(href).copied() };
 
     // HTML flow: chapter XHTML bodies with image sources
     // rewritten to recindex references.
@@ -1246,6 +1252,15 @@ fn export_mobi_impl(book: &Book) -> Result<Vec<u8>, String> {
     }
     let text_records: Vec<&[u8]> = text.chunks(4096).collect();
     let first_image_record = 1 + text_records.len();
+    // PalmDB の記録の数は 16 ビットで書く（記録 0、本文、画像、最後の 1 つ）。
+    // あふれたまま書くと、数が小さく書かれて壊れたファイルになる。
+    let record_count = first_image_record + image_names.len() + 1;
+    if record_count > usize::from(u16::MAX) {
+        return Err(format!(
+            "mobi record count too large ({record_count}, at most {})",
+            u16::MAX
+        ));
+    }
 
     // EXTH metadata.
     let mut exth_records: Vec<(u32, Vec<u8>)> = Vec::new();
@@ -2182,6 +2197,46 @@ mod tests {
             }],
             ..Book::default()
         }
+    }
+
+    #[test]
+    fn exported_epub_names_never_collide_with_the_package_document() {
+        let mut book = sample_book();
+        book.chapters[0].href = "content.opf".to_string();
+        book.images
+            .insert("content.opf".to_string(), vec![1, 2, 3].into());
+        let bytes = export_epub(&book).unwrap();
+        let archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut names: Vec<String> = archive
+            .file_names()
+            .map(|name| name.unwrap().into_owned())
+            .collect();
+        let count = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), count, "重複した名前がある: {names:?}");
+        for expected in [
+            "OEBPS/content.opf",
+            "OEBPS/content.opf-2",
+            "OEBPS/content.opf-3",
+        ] {
+            assert!(names.iter().any(|n| n == expected), "{expected}: {names:?}");
+        }
+    }
+
+    #[test]
+    fn mobi_with_too_many_records_is_an_error_not_a_broken_file() {
+        let mut book = sample_book();
+        // 記録は、記録 0 と本文 1 つと画像と最後の 1 つ。画像が 65,532 枚までなら 65,535 に収まる。
+        for i in 0..65_532 {
+            book.images.insert(format!("i{i}.png"), vec![0u8].into());
+        }
+        let bytes = export_mobi(&book).expect("65,535 records fit");
+        assert_eq!(u16::from_be_bytes([bytes[76], bytes[77]]), u16::MAX);
+        book.images
+            .insert("one-more.png".to_string(), vec![0u8].into());
+        let error = export_mobi(&book).expect_err("65,536 records do not fit");
+        assert_eq!(error.kind(), crate::ErrorKind::LimitExceeded, "{error}");
     }
 
     #[test]
