@@ -4035,6 +4035,73 @@ fn max_display_items() -> usize {
     MAX_DISPLAY_ITEMS
 }
 
+/// 1 回の組版で作るページ数の上限。細工された本（終わらない改ページや画像）が
+/// ページを際限なく作らないようにする。実在の本よりずっと大きい。
+const MAX_PAGES: usize = 100_000;
+
+#[cfg(test)]
+thread_local! {
+    /// テストでページ数の上限を小さくする（スレッドごとの値）。
+    pub(crate) static TEST_PAGE_CEILING: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn max_pages() -> usize {
+    #[cfg(test)]
+    if let Some(n) = TEST_PAGE_CEILING.with(|c| c.get()) {
+        return n;
+    }
+    MAX_PAGES
+}
+
+/// テストで小さくした上限（表示項目、ページ数）を、並列に組む別のスレッドへ渡すための
+/// 取り出しと設定。上限はスレッドごとの値なので、渡さないと worker には効かない。
+#[cfg(test)]
+pub(crate) fn test_ceilings() -> (Option<usize>, Option<usize>) {
+    (
+        TEST_ITEM_CEILING.with(|c| c.get()),
+        TEST_PAGE_CEILING.with(|c| c.get()),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_ceilings((items, pages): (Option<usize>, Option<usize>)) {
+    TEST_ITEM_CEILING.with(|c| c.set(items));
+    TEST_PAGE_CEILING.with(|c| c.set(pages));
+}
+
+/// 組版が打ち切られた上限。値は、そのとき効いていた上限。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LayoutCeiling {
+    /// 表示項目の数の上限（`MAX_DISPLAY_ITEMS`）。
+    DisplayItems(usize),
+    /// ページ数の上限（`MAX_PAGES`）。
+    Pages(usize),
+}
+
+/// 章の組版の結果。上限で打ち切ったときは、組めたページまでを返し、
+/// どの上限で止まったかを `cut` に入れる。止まらなかった組版では `None`。
+#[derive(Debug, Default)]
+pub(crate) struct LayoutOutcome {
+    pub(crate) pages: Vec<Page>,
+    pub(crate) cut: Option<LayoutCeiling>,
+}
+
+thread_local! {
+    /// いま組んでいる章が上限で止まったことの控え。組版の途中の深い所（1 つの段落の中）でも
+    /// 止まるので、関数の戻り値でなく、組み始めに空にして組み終わりに取り出す。
+    static CUT: std::cell::Cell<Option<LayoutCeiling>> = const { std::cell::Cell::new(None) };
+}
+
+/// 上限で止まったことを控える（最初の 1 件だけを残す）。
+fn note_cut(ceiling: LayoutCeiling) {
+    CUT.with(|c| {
+        if c.get().is_none() {
+            c.set(Some(ceiling));
+        }
+    });
+}
+
 /// Identity key of a flex/grid container: the chapter plus the
 /// element path down to it. Built from each element's tag,
 /// position among siblings, id and class, which is enough to
@@ -4577,7 +4644,11 @@ fn chapter_segments(
         let block_item_limit = max_display_items();
         for (inline_index, inline) in block.inlines.iter().enumerate() {
             ws_carry_update(&mut ws_carry, inline);
-            if content_replacement.is_some() || items.len() >= block_item_limit {
+            if content_replacement.is_some() {
+                break;
+            }
+            if items.len() >= block_item_limit {
+                note_cut(LayoutCeiling::DisplayItems(block_item_limit));
                 break;
             }
             match inline {
@@ -4588,7 +4659,11 @@ fn chapter_segments(
                 } => {
                     // 項目は 1 文字に 1 つ以上できるので、残りの項目の数より長い本文は、
                     // その長さ（バイト）で切る。
-                    let text = &text[..text.floor_char_boundary(block_item_limit - items.len())];
+                    let keep = text.floor_char_boundary(block_item_limit - items.len());
+                    if keep < text.len() {
+                        note_cut(LayoutCeiling::DisplayItems(block_item_limit));
+                    }
+                    let text = &text[..keep];
                     let style = resolve_cached(
                         &mut style_cache,
                         css,
@@ -7793,15 +7868,15 @@ fn layout_grid(
 /// callers can cache per chapter and lay out lazily (first display
 /// of a large book does not shape every chapter). Link targets
 /// still resolve against the whole book.
-pub fn layout_chapter(
+pub(crate) fn layout_chapter(
     fs: &mut FontSystem,
     book: &Book,
     chapter_index: usize,
     settings: &LayoutSettings,
     font_aliases: &[FontAlias],
-) -> Vec<Page> {
+) -> LayoutOutcome {
     if chapter_index >= book.chapters.len() {
-        return Vec::new();
+        return LayoutOutcome::default();
     }
     layout_chapters(fs, book, settings, font_aliases, &[chapter_index])
 }
@@ -7873,11 +7948,14 @@ fn layout_chapters(
     settings: &LayoutSettings,
     font_aliases: &[FontAlias],
     range: &[usize],
-) -> Vec<Page> {
+) -> LayoutOutcome {
     let _budget = DecodeBudgetGuard::per_chapter();
     let _match_work =
         crate::css::MatchWorkGuard::per_chapter(crate::css::MAX_MATCH_WORK_PER_CHAPTER);
-    layout_chapters_inner(fs, book, settings, font_aliases, range, true, None)
+    CUT.with(|c| c.set(None));
+    let pages = layout_chapters_inner(fs, book, settings, font_aliases, range, true, None);
+    let cut = CUT.with(|c| c.take());
+    LayoutOutcome { pages, cut }
 }
 
 fn layout_chapters_inner(
@@ -8091,21 +8169,20 @@ fn layout_chapters_inner(
     let mut floats: Vec<FloatState> = Vec::new();
     let mut line_no = 0usize;
 
-    // Page ceiling: crafted content (endless breaks/images)
-    // must not mint unbounded pages. Far above any real book.
-    const MAX_PAGES: usize = 100_000;
-    // Display-list ceiling for one layout call. The page ceiling
-    // alone does not bound memory (a page can hold many items), so
-    // output that keeps growing is cut off here: the rest of the
-    // chapter is dropped and the pages built so far are returned,
-    // which keeps the book readable up to that point.
+    // ページ数の上限。細工された本（終わらない改ページや画像）がページを
+    // 際限なく作らないようにする。
+    // 表示項目の上限は 1 回の組版ぶん。ページ数の上限だけではメモリを抑えられない
+    // （1 ページに多くの項目が入る）ので、出力が増え続ける本はここで打ち切る。
+    // 残りは捨て、ここまでに組めたページを返す。
+    // どちらで止まったかは `note_cut` で控え、呼び出し元が知らせにする。
+    let page_ceiling = max_pages();
     let item_ceiling = max_display_items();
     let mut counted_pages = 0usize;
     let mut finished_items = 0usize;
     let mut seg_idx = 0usize;
     // 表示項目を手放した区間の数。`seg_idx` より前の区間は読み終えている。
     let mut released_segments = 0usize;
-    while seg_idx < segments.len() && pages.len() < MAX_PAGES {
+    while seg_idx < segments.len() && pages.len() < page_ceiling {
         // 改ページは `seg_idx` より前の区間を読み返さない（先読みもすべて
         // `seg_idx` を進めて消費する）。読み終えた区間の表示項目はここで
         // 手放し、章全体の中間データが組み終わるまで残らないようにする。
@@ -8121,6 +8198,7 @@ fn layout_chapters_inner(
             counted_pages += 1;
         }
         if finished_items + page.items.len() >= item_ceiling {
+            note_cut(LayoutCeiling::DisplayItems(item_ceiling));
             break;
         }
         let segment = &segments[seg_idx];
@@ -9610,6 +9688,11 @@ fn layout_chapters_inner(
                 }
             }
         }
+    }
+    // 項目の上限で止まったときは上で控えてある。ここで残りの区間が余っているのは、
+    // ページ数の上限でループを抜けたとき。
+    if seg_idx < segments.len() {
+        note_cut(LayoutCeiling::Pages(page_ceiling));
     }
     if !page.items.is_empty() || pages.is_empty() {
         pages.push(page);

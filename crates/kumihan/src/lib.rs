@@ -397,6 +397,13 @@ pub(crate) struct FontAlias {
     pub unicode_ranges: Vec<(u32, u32)>,
 }
 
+/// キャッシュに入れる章。上限で途中までになった章は、どの上限かも一緒に持ち、
+/// キャッシュから返すときにも、組んだときと同じ知らせを出せるようにする。
+struct CachedChapter {
+    pages: std::sync::Arc<Vec<Page>>,
+    cut: Option<layout::LayoutCeiling>,
+}
+
 /// ページが持つ復号済みの画像の画素データの合計（同じ画像は 1 回だけ数える）。
 fn cached_image_bytes_of(pages: &[Page]) -> usize {
     let mut seen = std::collections::HashSet::new();
@@ -441,7 +448,7 @@ pub struct Engine {
     /// pages. A settings change re-typesets only chapters as
     /// they are requested again; unchanged chapters under the
     /// same settings are reused. Bounded (see layout_chapter).
-    chapter_cache: std::collections::HashMap<(u64, u64, usize), std::sync::Arc<Vec<Page>>>,
+    chapter_cache: std::collections::HashMap<(u64, u64, usize), CachedChapter>,
     cached_page_total: usize,
     /// キャッシュのページが持つ、復号した画像の画素データの合計（同じ画像は 1 回だけ数える）。
     cached_image_bytes: usize,
@@ -954,9 +961,10 @@ impl Engine {
         if threads > 1 && misses.len() > 1 && work_bytes >= 16 * 1024 && worth_parallel {
             let results =
                 self.layout_chapters_parallel(book, settings, &misses, threads, &shared_budget);
-            for (chapter_index, pages) in misses.iter().zip(results) {
-                if let Some(pages) = pages {
-                    self.insert_cached_chapter(book_fp, settings, *chapter_index, pages);
+            for (chapter_index, outcome) in misses.iter().zip(results) {
+                if let Some(outcome) = outcome {
+                    self.note_cut(*chapter_index, outcome.cut);
+                    self.insert_cached_chapter(book_fp, settings, *chapter_index, outcome);
                 }
             }
         }
@@ -978,7 +986,7 @@ impl Engine {
         chapters: &[usize],
         threads: usize,
         shared_budget: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    ) -> Vec<Option<Vec<Page>>> {
+    ) -> Vec<Option<layout::LayoutOutcome>> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         // Reuse pooled workers while the font database is
         // unchanged; rebuild when it grows.
@@ -1005,8 +1013,10 @@ impl Engine {
         }
         workers.truncate(threads);
         let font_aliases = &self.font_aliases;
+        #[cfg(test)]
+        let test_ceilings = layout::test_ceilings();
         let next = AtomicUsize::new(0);
-        let results: Vec<std::sync::Mutex<Option<Vec<Page>>>> = chapters
+        let results: Vec<std::sync::Mutex<Option<layout::LayoutOutcome>>> = chapters
             .iter()
             .map(|_| std::sync::Mutex::new(None))
             .collect();
@@ -1018,6 +1028,8 @@ impl Engine {
                     let results = &results;
                     scope.spawn(move || {
                         let _shared = layout::SharedDecodeGuard::install(shared_budget.clone());
+                        #[cfg(test)]
+                        layout::set_test_ceilings(test_ceilings);
                         loop {
                             let slot = next.fetch_add(1, Ordering::Relaxed);
                             let Some(&chapter_index) = chapters.get(slot) else {
@@ -1027,7 +1039,7 @@ impl Engine {
                             // take down the whole layout; the
                             // caller redoes failed chapters
                             // serially.
-                            let pages =
+                            let outcome =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     layout::layout_chapter(
                                         &mut fs,
@@ -1037,9 +1049,9 @@ impl Engine {
                                         font_aliases,
                                     )
                                 }));
-                            if let Ok(pages) = pages {
+                            if let Ok(outcome) = outcome {
                                 if let Ok(mut cell) = results[slot].lock() {
-                                    *cell = Some(pages);
+                                    *cell = Some(outcome);
                                 }
                             }
                         }
@@ -1079,8 +1091,9 @@ impl Engine {
         book_key: u64,
         settings: &LayoutSettings,
         chapter_index: usize,
-        pages: Vec<Page>,
+        outcome: layout::LayoutOutcome,
     ) {
+        let layout::LayoutOutcome { pages, cut } = outcome;
         // Bound the cache: a long reading session across many
         // books/settings must not retain unbounded pages.
         let max_chapters = self.limits.max_cached_chapters();
@@ -1098,7 +1111,13 @@ impl Engine {
             self.cached_page_total += pages.len();
             self.cached_image_bytes += image_bytes;
             let key = self.chapter_cache_key(book_key, settings, chapter_index);
-            self.chapter_cache.insert(key, std::sync::Arc::new(pages));
+            self.chapter_cache.insert(
+                key,
+                CachedChapter {
+                    pages: std::sync::Arc::new(pages),
+                    cut,
+                },
+            );
         }
     }
 
@@ -1179,8 +1198,11 @@ impl Engine {
         }
         self.ensure_book_fonts(book);
         let key = self.chapter_cache_key(book_key, settings, chapter_index);
-        if let Some(pages) = self.chapter_cache.get(&key) {
-            return Ok((**pages).clone());
+        if let Some(cached) = self.chapter_cache.get(&key) {
+            let (pages, cut) = ((*cached.pages).clone(), cached.cut);
+            // キャッシュから返すときも、組んだときと同じ知らせを出す。
+            self.note_cut(chapter_index, cut);
+            return Ok(pages);
         }
         // 1 つの章の組版が落ちても、本全体を 0 ページにしない。落ちた章は
         // 「表示できません」の代わりの表示にして、残りの章は組む。
@@ -1193,8 +1215,11 @@ impl Engine {
                 &self.font_aliases,
             )
         }));
-        let pages = match laid_out {
-            Ok(pages) => pages,
+        let outcome = match laid_out {
+            Ok(outcome) => {
+                self.note_cut(chapter_index, outcome.cut);
+                outcome
+            }
             Err(payload) => {
                 self.layout_warnings.push(LayoutWarning {
                     kind: LayoutWarningKind::ChapterFailed,
@@ -1204,11 +1229,38 @@ impl Engine {
                         epub::panic_message(payload.as_ref())
                     ),
                 });
-                self.unavailable_chapter_pages(book, chapter_index, settings)
+                layout::LayoutOutcome {
+                    pages: self.unavailable_chapter_pages(book, chapter_index, settings),
+                    cut: None,
+                }
             }
         };
-        self.insert_cached_chapter(book_key, settings, chapter_index, pages.clone());
+        let pages = outcome.pages.clone();
+        self.insert_cached_chapter(book_key, settings, chapter_index, outcome);
         Ok(pages)
+    }
+
+    /// 章が上限で途中までになったことを、`take_layout_warnings` で取れる知らせに入れる。
+    /// まだ取り出されていない同じ知らせは重ねない（キャッシュから返し続けても増えない）。
+    fn note_cut(&mut self, chapter_index: usize, cut: Option<layout::LayoutCeiling>) {
+        let Some(cut) = cut else {
+            return;
+        };
+        let (what, count, unit) = match cut {
+            layout::LayoutCeiling::DisplayItems(n) => ("display item", n, "items"),
+            layout::LayoutCeiling::Pages(n) => ("page", n, "pages"),
+        };
+        let warning = LayoutWarning {
+            kind: LayoutWarningKind::LimitReached,
+            chapter_index: Some(chapter_index),
+            message: format!(
+                "chapter {chapter_index} was cut at the {what} limit ({count} {unit}): \
+                 the rest of the chapter is dropped"
+            ),
+        };
+        if !self.layout_warnings.contains(&warning) {
+            self.layout_warnings.push(warning);
+        }
     }
 
     /// 組版が落ちた章の代わりに出す、「この章は表示できません」の 1 ページ。
@@ -1239,7 +1291,7 @@ impl Engine {
                 &self.font_aliases,
             )
         }));
-        let mut pages = laid_out.unwrap_or_default();
+        let mut pages = laid_out.map(|outcome| outcome.pages).unwrap_or_default();
         if pages.is_empty() {
             pages.push(Page::new(settings.page_width, settings.page_height));
         }
@@ -5029,6 +5081,131 @@ mod coverage_tests {
             cut_items < 500 + 1500,
             "stops near the ceiling: {cut_items}"
         );
+    }
+
+    /// 上限で章が途中までになったことは、`take_layout_warnings` で取れる。
+    #[test]
+    fn a_chapter_cut_at_the_display_item_limit_is_reported() {
+        let body: String = (0..400)
+            .map(|i| format!("<p>段落{i}の本文です。</p>"))
+            .collect();
+        let book = book_with(&body, "");
+
+        // 上限に届かないときは、知らせは無い。
+        let mut engine = Engine::new();
+        engine.layout(&book, &LayoutSettings::default()).unwrap();
+        assert!(engine.take_layout_warnings().is_empty());
+
+        layout::TEST_ITEM_CEILING.with(|c| c.set(Some(500)));
+        let mut engine = Engine::new();
+        engine.layout(&book, &LayoutSettings::default()).unwrap();
+        layout::TEST_ITEM_CEILING.with(|c| c.set(None));
+        let warnings = engine.take_layout_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].kind, LayoutWarningKind::LimitReached);
+        assert_eq!(warnings[0].chapter_index, Some(0));
+        assert!(
+            warnings[0]
+                .message
+                .contains("display item limit (500 items)"),
+            "{}",
+            warnings[0].message
+        );
+        assert!(
+            engine.take_layout_warnings().is_empty(),
+            "取り出すと空になる"
+        );
+
+        // キャッシュから返すときも、組んだときと同じ知らせが出る。
+        engine
+            .layout_chapter(&book, 0, &LayoutSettings::default())
+            .unwrap();
+        let again = engine.take_layout_warnings();
+        assert_eq!(again, warnings);
+        // 取り出さずにキャッシュから返し続けても、知らせは増えない。
+        for _ in 0..3 {
+            engine
+                .layout_chapter(&book, 0, &LayoutSettings::default())
+                .unwrap();
+        }
+        assert_eq!(engine.take_layout_warnings().len(), 1);
+    }
+
+    /// 1 つの段落の中で切れたときも知らせる。
+    #[test]
+    fn a_cut_inside_one_paragraph_is_reported() {
+        let long_text = "あ".repeat(20_000);
+        let book = book_with(&format!("<p>{long_text}</p>"), "");
+        layout::TEST_ITEM_CEILING.with(|c| c.set(Some(1000)));
+        let mut engine = Engine::new();
+        engine.layout(&book, &LayoutSettings::default()).unwrap();
+        layout::TEST_ITEM_CEILING.with(|c| c.set(None));
+        let warnings = engine.take_layout_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].kind, LayoutWarningKind::LimitReached);
+    }
+
+    /// ページ数の上限で止まったときは、ページ数の上限を知らせる。
+    #[test]
+    fn a_chapter_cut_at_the_page_limit_is_reported() {
+        let body: String = (0..400)
+            .map(|i| format!("<p>段落{i}の本文です。</p>"))
+            .collect();
+        let book = book_with(&body, "");
+        layout::TEST_PAGE_CEILING.with(|c| c.set(Some(2)));
+        let mut engine = Engine::new();
+        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+        layout::TEST_PAGE_CEILING.with(|c| c.set(None));
+        assert!(!pages.is_empty() && pages.len() <= 3, "{}", pages.len());
+        let warnings = engine.take_layout_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].kind, LayoutWarningKind::LimitReached);
+        assert!(
+            warnings[0].message.contains("page limit (2 pages)"),
+            "{}",
+            warnings[0].message
+        );
+    }
+
+    /// 並列に組んだ章でも、止まった章の番号が知らせに入る。
+    #[test]
+    fn chapters_cut_on_worker_threads_are_reported_in_order() {
+        let paragraph = "これは並列に組む章の本文です。".repeat(40);
+        let chapters: Vec<String> = (0..6)
+            .map(|i| {
+                if i % 2 == 0 {
+                    let body: String = (0..200).map(|_| format!("<p>{paragraph}</p>")).collect();
+                    format!("<html><body>{body}</body></html>")
+                } else {
+                    "<html><body><p>短い章。</p></body></html>".to_string()
+                }
+            })
+            .collect();
+        let mut book = Book::default();
+        for (i, xhtml) in chapters.into_iter().enumerate() {
+            book.chapters.push(Chapter {
+                href: format!("c{i}.xhtml"),
+                xhtml,
+                linear: true,
+                ..Default::default()
+            });
+        }
+        layout::TEST_ITEM_CEILING.with(|c| c.set(Some(3000)));
+        let mut engine = Engine::builder().max_layout_threads(3).build();
+        engine.layout(&book, &LayoutSettings::default()).unwrap();
+        layout::TEST_ITEM_CEILING.with(|c| c.set(None));
+        assert!(
+            !engine.layout_workers.is_empty(),
+            "並列用のスレッドが使われた"
+        );
+        let mut cut: Vec<usize> = engine
+            .take_layout_warnings()
+            .iter()
+            .filter(|w| w.kind == LayoutWarningKind::LimitReached)
+            .filter_map(|w| w.chapter_index)
+            .collect();
+        cut.sort_unstable();
+        assert_eq!(cut, vec![0, 2, 4]);
     }
 
     /// 1 つの段落の中でも、表示項目の上限が効く（上限は、以前はブロックの間でしか調べなかった）。
