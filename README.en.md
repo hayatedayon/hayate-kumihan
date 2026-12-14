@@ -10,6 +10,8 @@ It opens many formats, including EPUB, Aozora Bunko, PDF and MOBI, and typesets 
 The result is a display list of glyphs, rectangles, images and link hit areas, and it does not depend on how you draw it.
 It does not use a WebView, and it does not reach out to the network.
 
+The public API will change until 0.2.0 is released.
+
 [日本語](README.md) | **English**
 
 [Features](#features) · [Supported formats](#supported-formats) · [Usage](#usage) · [Project page](https://hayatedayon.github.io/hayate-kumihan/en/) · [Development](#development)
