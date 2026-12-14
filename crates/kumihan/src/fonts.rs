@@ -407,6 +407,18 @@ impl Fonts {
 
     /// Forget every glyph image that is remembered, to give the memory back.
     /// The next [`Fonts::glyph_image`] draws the glyph again.
+    ///
+    /// The images are remembered up to 32,768 images or 64 MiB (the counts are
+    /// in [`EngineStats::glyph_cache_images`] and
+    /// [`EngineStats::glyph_cache_bytes`]); past that the oldest are
+    /// forgotten first, so calling this is never needed to stay within
+    /// memory. [`Engine::clear_layout_cache`] does **not** drop the glyph
+    /// images: it only drops laid-out chapters, and a reader that calls it
+    /// for every chapter would otherwise draw the same glyphs again each time.
+    ///
+    /// [`EngineStats::glyph_cache_images`]: crate::EngineStats::glyph_cache_images
+    /// [`EngineStats::glyph_cache_bytes`]: crate::EngineStats::glyph_cache_bytes
+    /// [`Engine::clear_layout_cache`]: crate::Engine::clear_layout_cache
     pub fn clear_glyph_cache(&self) {
         self.lock().glyphs.clear();
     }

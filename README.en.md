@@ -82,6 +82,7 @@ You need Rust 1.96 or later.
 A book is treated as untrusted input.
 To prepare for a crafted book, the library sets limits on the number of zip entries, the number of chapters, the size after extraction, the size of images, the number of typeset elements and so on, and it stops at the limit or returns an error.
 At the public entry points it catches panics and turns them into an `ErrorKind::Panicked` error, so they never unwind into the caller.
+If your program is built with `panic = "abort"`, panics cannot be caught, so a panic at a public entry point ends the process.
 It does not reach out to the network, does not read files outside the book (from SVG, for example), and does not run scripts.
 The list of threats and measures is in [crates/kumihan/docs/security.md](crates/kumihan/docs/security.md), and the list of EPUB coverage is in [crates/kumihan/docs/epub-coverage.md](crates/kumihan/docs/epub-coverage.md).
 
