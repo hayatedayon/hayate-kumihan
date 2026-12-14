@@ -1256,6 +1256,11 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
                                     metadata.languages.push(text.to_string());
                                 }
                                 "cover_image" => cover_name = Some(text.to_string()),
+                                "issue_date" => {
+                                    if metadata.date.is_none() {
+                                        metadata.date = Some(text.to_string());
+                                    }
+                                }
                                 "publisher" => metadata.publisher = Some(text.to_string()),
                                 "description" => metadata.description = Some(text.to_string()),
                                 "ASIN" | "content_id" => {
@@ -4038,6 +4043,41 @@ mod tests {
         let book = toc_book(many);
         assert_eq!(book.toc.len(), MAX_TOC_ENTRIES);
         assert_eq!(book.toc[0].label, "項0");
+    }
+
+    #[test]
+    fn the_issue_date_is_the_publication_date() {
+        let mut entities = image_book_entities();
+        entities.push(entity(
+            883,
+            T_BOOK_METADATA,
+            ion_struct(&[(
+                F_CATEGORISED_METADATA,
+                ion_list(&[ion_struct(&[(
+                    F_METADATA,
+                    ion_list(&[
+                        ion_struct(&[
+                            (F_KEY, ion_str("issue_date")),
+                            (F_VALUE, ion_str("2015-03-10")),
+                        ]),
+                        // Only the first is kept.
+                        ion_struct(&[
+                            (F_KEY, ion_str("issue_date")),
+                            (F_VALUE, ion_str("2020-01-01")),
+                        ]),
+                    ]),
+                )])]),
+            )]),
+        ));
+        let data = container(
+            &["c0", "story_c0", "content_1", "img_a", "img_b", "img_c"],
+            entities,
+            false,
+        );
+        let book = parse_kfx_book(&data).unwrap();
+        assert_eq!(book.metadata.date.as_deref(), Some("2015-03-10"));
+        // No date in a book without the key.
+        assert_eq!(cover_book(None).metadata.date, None);
     }
 
     #[test]
