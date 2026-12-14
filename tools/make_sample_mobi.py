@@ -3,14 +3,17 @@
 material): a PalmDOC-compressed MOBI6, a HUFF/CDIC MOBI6, a
 KF8-only AZW3, and a dual MOBI6+KF8 file.
 
-Usage: python3 tools/make_sample_mobi.py
-Writes crates/kumihan/tests/fixtures/sample*.{mobi,azw3}.
+Usage: python3 tools/make_sample_mobi.py [output-directory]
+Writes sample.mobi, sample-huff.mobi, sample.azw3 and sample-dual.azw3 into the
+directory (created if missing). Without an argument it writes
+crates/kumihan/tests/fixtures/, which replaces the fixtures the tests read.
 """
 import struct
+import sys
 import zlib
 from pathlib import Path
 
-OUT = Path(__file__).resolve().parent.parent / "crates/kumihan/tests/fixtures"
+DEFAULT_OUT = Path(__file__).resolve().parent.parent / "crates/kumihan/tests/fixtures"
 
 
 def u16(v):
@@ -380,16 +383,17 @@ def kf8_header(info, exth_records):
     )
 
 
-def main():
-    OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / "sample.mobi").write_bytes(palmdb(TITLE, mobi6_records(2)))
-    (OUT / "sample-huff.mobi").write_bytes(palmdb(TITLE, mobi6_records(17480)))
+def main(out_dir):
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "sample.mobi").write_bytes(palmdb(TITLE, mobi6_records(2)))
+    (out / "sample-huff.mobi").write_bytes(palmdb(TITLE, mobi6_records(17480)))
 
     records, info = kf8_section()
     records[0] = kf8_header(info, [
         (100, AUTHOR.encode()), (201, u32(0)), (524, b"ja"), (527, b"rtl"),
     ])
-    (OUT / "sample.azw3").write_bytes(palmdb(TITLE, records))
+    (out / "sample.azw3").write_bytes(palmdb(TITLE, records))
 
     # Dual MOBI6+KF8: MOBI6 section, BOUNDARY, KF8 section.
     mobi6 = mobi6_records(2)
@@ -410,9 +414,9 @@ def main():
         (100, AUTHOR.encode()), (201, u32(0)), (524, b"ja"), (527, b"rtl"),
     ])
     dual = mobi6 + [b"BOUNDARY"] + kf8_records
-    (OUT / "sample-dual.azw3").write_bytes(palmdb(TITLE, dual))
-    print("wrote", sorted(p.name for p in OUT.glob("sample*")))
+    (out / "sample-dual.azw3").write_bytes(palmdb(TITLE, dual))
+    print("wrote", sorted(p.name for p in out.glob("sample*")))
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1] if len(sys.argv) > 1 else DEFAULT_OUT)

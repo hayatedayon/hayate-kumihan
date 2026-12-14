@@ -8002,6 +8002,7 @@ fn layout_chapters_inner(
             root_font_size: settings.font_size,
             page_width: settings.page_width,
             page_height: settings.page_height,
+            font_size_cap: settings.font_size_cap(),
             line_height: 1.8,
             root_line_height: 1.8,
         };
@@ -8048,6 +8049,7 @@ fn layout_chapters_inner(
         root_font_size: settings.font_size,
         page_width: settings.page_width,
         page_height: settings.page_height,
+        font_size_cap: settings.font_size_cap(),
         line_height: if vertical { 1.9 } else { 1.8 },
         root_line_height: if vertical { 1.9 } else { 1.8 },
     };
@@ -8071,7 +8073,7 @@ fn layout_chapters_inner(
                     .line_height
                     .unwrap_or(if vertical { 1.9 } else { 1.8 })
         })
-        .clamp(1.0, settings.page_width.max(settings.page_height).max(1.0));
+        .clamp(1.0, settings.font_size_cap().max(1.0));
     // `@page { margin: ... }` overrides the reader margin.
     // Asymmetric margins were routed through the adjusted
     // page box above; here the uniform case remains.

@@ -20,6 +20,14 @@ const MAX_PAGE_PIXELS: u64 = 64 * 1024 * 1024;
 const BASELINE_RATIO: f32 = 0.88;
 /// Largest temporary layer for effects, in pixels (64 MiB RGBA).
 const MAX_LAYER_PIXELS: u64 = 16 * 1024 * 1024;
+/// Most shadows drawn for one item: `box-shadow`s and `drop-shadow()`
+/// filters together, in the order they are listed. The rest are not drawn.
+const MAX_SHADOWS_PER_ITEM: usize = 8;
+/// Most effect work on one page, in layer pixels: each item with effects
+/// adds `layer width x layer height x (1 + shadows + blur filters)`, and
+/// each `backdrop-filter` adds its region's pixels x its filters. An item
+/// that would go past this is drawn without its effects.
+const MAX_PAGE_EFFECT_PIXELS: u64 = 64 * 1024 * 1024;
 
 /// Run a drawing closure, turning a panic into an error.
 ///
@@ -45,9 +53,36 @@ fn catch_render<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
 }
 
 /// Rasterises display-list pages with `tiny-skia`.
+///
+/// # Limits on effects
+///
+/// Shadows, filters, blends, masks, `border-radius` on images and
+/// `backdrop-filter` are drawn in temporary layers, and a crafted book can
+/// ask for far more of them than a page needs. The renderer bounds the work
+/// and, past a bound, draws the item **without the effect that went past it**
+/// (the item itself is still drawn). It does not return an error or a warning
+/// for this: [`Renderer::render`] and [`Renderer::render_into`] return `Ok` as
+/// before.
+///
+/// - At most 8 shadows are drawn for one item (`box-shadow`s and `drop-shadow()`
+///   filters together, in the order they are listed); the rest are not drawn.
+/// - One effect layer is at most 16 Mpx (the item's box plus the margin that
+///   its shadows and blurs need, up to 512 px on each side).
+/// - The effects on one page together are at most 64 Mpx of layer pixels. Each
+///   item with effects adds its layer's width x height x (1 + the number of
+///   shadows + the number of `blur()` filters), and each `backdrop-filter`
+///   adds its region's pixels x its number of filters. An item that would go
+///   past the total is drawn without its effects. The total starts again from
+///   zero for every page.
+///
+/// A page of ordinary text, pictures and a few shadows never reaches these
+/// bounds.
 #[derive(Debug)]
 pub struct Renderer {
-    _reserved: (),
+    /// Effect work spent on the page being drawn (see `MAX_PAGE_EFFECT_PIXELS`).
+    effect_pixels: u64,
+    /// The most `effect_pixels` may reach: `MAX_PAGE_EFFECT_PIXELS`, lower in tests.
+    effect_limit: u64,
 }
 
 impl Default for Renderer {
@@ -59,7 +94,10 @@ impl Default for Renderer {
 impl Renderer {
     /// A renderer. It holds no state between pages yet; make one and reuse it.
     pub fn new() -> Self {
-        Self { _reserved: () }
+        Self {
+            effect_pixels: 0,
+            effect_limit: MAX_PAGE_EFFECT_PIXELS,
+        }
     }
 
     /// Render one page onto its background colour (white when unset).
@@ -104,6 +142,7 @@ impl Renderer {
             Some(c) => tiny_skia::Color::from_rgba8(c.r, c.g, c.b, c.a),
             None => tiny_skia::Color::WHITE,
         });
+        self.effect_pixels = 0;
         let mut order: Vec<usize> = (0..page.items.len()).collect();
         order.sort_by_key(|&i| page.items[i].z_index());
         for i in order {
@@ -428,73 +467,88 @@ fn layer_pixels(pixmap: &tiny_skia::Pixmap) -> Vec<[u8; 4]> {
         .collect()
 }
 
+/// Blur `pixels` (straight RGBA, `w` × `h`) with two box passes in each
+/// direction, which approximates a Gaussian well enough for shadows and
+/// `filter: blur()`.
+///
+/// The cost is `w × h`, whatever the radius: every window is the previous one
+/// with one pixel added and one taken away, and the sums are integers, so the
+/// result is the same as adding up each window afresh. A radius of `max(w, h)`
+/// or more already averages whole lines, so it is not read any larger.
 fn box_blur(pixels: &mut [[u8; 4]], w: usize, h: usize, radius: usize) {
-    if radius == 0 || w == 0 || h == 0 {
+    if radius == 0 || w == 0 || h == 0 || pixels.len() < w * h {
         return;
     }
-    // Two separable passes approximate a Gaussian well enough
-    // for shadows and filter: blur().
+    let mut src = vec![[0u8; 4]; w.max(h)];
+    let mut out = vec![[0u8; 4]; w.max(h)];
+    // Two separable passes.
     for _ in 0..2 {
-        let src = pixels.to_vec();
-        for y in 0..h {
-            for x in 0..w {
-                let mut sum = [0u32; 4];
-                let mut count = 0u32;
-                for dx in -(radius as i32)..=(radius as i32) {
-                    let sx = x as i32 + dx;
-                    if sx >= 0 && (sx as usize) < w {
-                        let p = src[y * w + sx as usize];
-                        // Premultiply by alpha so transparent
-                        // pixels do not bleed colour.
-                        for c in 0..3 {
-                            sum[c] += u32::from(p[c]) * u32::from(p[3]) / 255;
-                        }
-                        sum[3] += u32::from(p[3]);
-                        count += 1;
-                    }
-                }
-                let a = sum[3] / count.max(1);
-                let mut out = [0u8; 4];
-                for c in 0..3 {
-                    out[c] = if a > 0 {
-                        ((sum[c] / count.max(1)) * 255 / a.max(1)).min(255) as u8
-                    } else {
-                        0
-                    };
-                }
-                out[3] = a as u8;
-                pixels[y * w + x] = out;
+        for row in pixels.chunks_exact_mut(w).take(h) {
+            src[..w].copy_from_slice(row);
+            blur_line(&src[..w], &mut out[..w], radius);
+            row.copy_from_slice(&out[..w]);
+        }
+        for x in 0..w {
+            for y in 0..h {
+                src[y] = pixels[y * w + x];
+            }
+            blur_line(&src[..h], &mut out[..h], radius);
+            for y in 0..h {
+                pixels[y * w + x] = out[y];
             }
         }
-        let src = pixels.to_vec();
-        for y in 0..h {
-            for x in 0..w {
-                let mut sum = [0u32; 4];
-                let mut count = 0u32;
-                for dy in -(radius as i32)..=(radius as i32) {
-                    let sy = y as i32 + dy;
-                    if sy >= 0 && (sy as usize) < h {
-                        let p = src[sy as usize * w + x];
-                        for c in 0..3 {
-                            sum[c] += u32::from(p[c]) * u32::from(p[3]) / 255;
-                        }
-                        sum[3] += u32::from(p[3]);
-                        count += 1;
-                    }
+    }
+}
+
+/// One box pass over one line: `out[i]` is the average of `src` over
+/// `i - radius ..= i + radius` (cut at the ends of the line). Colour is
+/// averaged premultiplied by alpha, so transparent pixels do not bleed colour.
+fn blur_line(src: &[[u8; 4]], out: &mut [[u8; 4]], radius: usize) {
+    let len = src.len();
+    let radius = radius.min(len);
+    let term = |p: [u8; 4]| -> [u32; 4] {
+        let a = u32::from(p[3]);
+        [
+            u32::from(p[0]) * a / 255,
+            u32::from(p[1]) * a / 255,
+            u32::from(p[2]) * a / 255,
+            a,
+        ]
+    };
+    let mut sum = [0u32; 4];
+    // The window of pixel 0 is `0 ..= radius`.
+    for p in src.iter().take(radius + 1) {
+        let t = term(*p);
+        for c in 0..4 {
+            sum[c] += t[c];
+        }
+    }
+    for i in 0..len {
+        if i > 0 {
+            if i + radius < len {
+                let t = term(src[i + radius]);
+                for c in 0..4 {
+                    sum[c] += t[c];
                 }
-                let a = sum[3] / count.max(1);
-                let mut out = [0u8; 4];
-                for c in 0..3 {
-                    out[c] = if a > 0 {
-                        ((sum[c] / count.max(1)) * 255 / a.max(1)).min(255) as u8
-                    } else {
-                        0
-                    };
+            }
+            if i > radius {
+                let t = term(src[i - radius - 1]);
+                for c in 0..4 {
+                    sum[c] -= t[c];
                 }
-                out[3] = a as u8;
-                pixels[y * w + x] = out;
             }
         }
+        let count = (i + radius).min(len - 1) - i.saturating_sub(radius) + 1;
+        let count = count as u32;
+        let a = sum[3] / count;
+        let mut px = [0u8; 4];
+        for c in 0..3 {
+            px[c] = ((sum[c] / count) * 255)
+                .checked_div(a)
+                .map_or(0, |v| v.min(255) as u8);
+        }
+        px[3] = a as u8;
+        out[i] = px;
     }
 }
 
@@ -558,7 +612,7 @@ impl Renderer {
             || matches!(item, DisplayItem::Image(img) if img.radius > 0.5);
         if let DisplayItem::Rect(r) = item {
             if !r.backdrop_filter().is_empty() {
-                apply_backdrop_filter(pixmap, r);
+                apply_backdrop_filter(pixmap, r, &mut self.effect_pixels, self.effect_limit);
             }
         }
         if !has_effects {
@@ -566,21 +620,25 @@ impl Renderer {
             return;
         }
         let (bx, by, bw, bh) = item_box(item);
+        // Shadows (under the item; inset shadows over it): the `box-shadow`s,
+        // then the `drop-shadow()` filters, at most `MAX_SHADOWS_PER_ITEM`.
+        let mut all_shadows: Vec<Shadow> = shadows.clone();
+        for filter in &filters {
+            if let FilterFn::DropShadow(s) = filter {
+                all_shadows.push(*s);
+            }
+        }
+        all_shadows.truncate(MAX_SHADOWS_PER_ITEM);
         // Layer margin covers shadow offset/blur/spread and
         // filter blur.
         let mut margin = 4.0f32;
-        for shadow in &shadows {
+        for shadow in &all_shadows {
             margin = margin.max(shadow.dx.abs() + shadow.blur + shadow.spread.abs() + 4.0);
             margin = margin.max(shadow.dy.abs() + shadow.blur + shadow.spread.abs() + 4.0);
         }
         for filter in &filters {
-            match filter {
-                FilterFn::Blur(r) => margin = margin.max(r * 2.0 + 4.0),
-                FilterFn::DropShadow(s) => {
-                    margin = margin.max(s.dx.abs() + s.blur + 4.0);
-                    margin = margin.max(s.dy.abs() + s.blur + 4.0);
-                }
-                _ => {}
+            if let FilterFn::Blur(r) = filter {
+                margin = margin.max(r * 2.0 + 4.0);
             }
         }
         let margin = margin.min(512.0);
@@ -590,9 +648,19 @@ impl Renderer {
         let lh = ((bh + margin * 2.0).ceil() as u32).clamp(1, 8192);
         // Effect layers (shadow, filter, blend) are capped at 16 Mpx;
         // an item that needs more is drawn without the effect.
-        let layer = if u64::from(lw) * u64::from(lh) > MAX_LAYER_PIXELS {
+        // The page as a whole is capped too: see `MAX_PAGE_EFFECT_PIXELS`.
+        let blur_filters = filters
+            .iter()
+            .filter(|f| matches!(f, FilterFn::Blur(_)))
+            .count() as u64;
+        let layer_area = u64::from(lw) * u64::from(lh);
+        let cost = layer_area * (1 + all_shadows.len() as u64 + blur_filters);
+        let layer = if layer_area > MAX_LAYER_PIXELS
+            || self.effect_pixels.saturating_add(cost) > self.effect_limit
+        {
             None
         } else {
+            self.effect_pixels += cost;
             tiny_skia::Pixmap::new(lw, lh)
         };
         let Some(mut layer) = layer else {
@@ -623,13 +691,6 @@ impl Renderer {
                         }
                     }
                 }
-            }
-        }
-        // Shadows (under the item; inset shadows over it).
-        let mut all_shadows: Vec<Shadow> = shadows.clone();
-        for filter in &filters {
-            if let FilterFn::DropShadow(s) = filter {
-                all_shadows.push(*s);
             }
         }
         let mut shadow_layer = vec![[0u8; 4]; lw_us * lh_us];
@@ -1030,7 +1091,12 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, radii: [f32; 4]) -> Option<
     pb.finish()
 }
 
-fn apply_backdrop_filter(pixmap: &mut tiny_skia::PixmapMut<'_>, r: &hayate_kumihan::RectPlacement) {
+fn apply_backdrop_filter(
+    pixmap: &mut tiny_skia::PixmapMut<'_>,
+    r: &hayate_kumihan::RectPlacement,
+    effect_pixels: &mut u64,
+    effect_limit: u64,
+) {
     let pw = pixmap.width() as usize;
     let ph = pixmap.height() as usize;
     let x0 = (r.x.floor() as i32).max(0) as usize;
@@ -1041,6 +1107,12 @@ fn apply_backdrop_filter(pixmap: &mut tiny_skia::PixmapMut<'_>, r: &hayate_kumih
         return;
     }
     let (w, h) = (x1 - x0, y1 - y0);
+    // The page's effect budget: a backdrop filter past it is not applied.
+    let cost = (w as u64) * (h as u64) * (r.backdrop_filter().len() as u64).max(1);
+    if effect_pixels.saturating_add(cost) > effect_limit {
+        return;
+    }
+    *effect_pixels += cost;
     let mut region: Vec<[u8; 4]> = Vec::with_capacity(w * h);
     {
         let pixels = pixmap.as_ref().pixels();
@@ -1077,6 +1149,139 @@ fn apply_backdrop_filter(pixmap: &mut tiny_skia::PixmapMut<'_>, r: &hayate_kumih
 mod tests {
     use super::*;
 
+    /// The blur as it was written before the sliding window: every window
+    /// is added up again, so the cost is `w × h × radius`.
+    fn box_blur_reference(pixels: &mut [[u8; 4]], w: usize, h: usize, radius: usize) {
+        if radius == 0 || w == 0 || h == 0 {
+            return;
+        }
+        // Two separable passes approximate a Gaussian well enough
+        // for shadows and filter: blur().
+        for _ in 0..2 {
+            let src = pixels.to_vec();
+            for y in 0..h {
+                for x in 0..w {
+                    let mut sum = [0u32; 4];
+                    let mut count = 0u32;
+                    for dx in -(radius as i32)..=(radius as i32) {
+                        let sx = x as i32 + dx;
+                        if sx >= 0 && (sx as usize) < w {
+                            let p = src[y * w + sx as usize];
+                            // Premultiply by alpha so transparent
+                            // pixels do not bleed colour.
+                            for c in 0..3 {
+                                sum[c] += u32::from(p[c]) * u32::from(p[3]) / 255;
+                            }
+                            sum[3] += u32::from(p[3]);
+                            count += 1;
+                        }
+                    }
+                    let a = sum[3] / count.max(1);
+                    let mut out = [0u8; 4];
+                    for c in 0..3 {
+                        out[c] = if a > 0 {
+                            ((sum[c] / count.max(1)) * 255 / a.max(1)).min(255) as u8
+                        } else {
+                            0
+                        };
+                    }
+                    out[3] = a as u8;
+                    pixels[y * w + x] = out;
+                }
+            }
+            let src = pixels.to_vec();
+            for y in 0..h {
+                for x in 0..w {
+                    let mut sum = [0u32; 4];
+                    let mut count = 0u32;
+                    for dy in -(radius as i32)..=(radius as i32) {
+                        let sy = y as i32 + dy;
+                        if sy >= 0 && (sy as usize) < h {
+                            let p = src[sy as usize * w + x];
+                            for c in 0..3 {
+                                sum[c] += u32::from(p[c]) * u32::from(p[3]) / 255;
+                            }
+                            sum[3] += u32::from(p[3]);
+                            count += 1;
+                        }
+                    }
+                    let a = sum[3] / count.max(1);
+                    let mut out = [0u8; 4];
+                    for c in 0..3 {
+                        out[c] = if a > 0 {
+                            ((sum[c] / count.max(1)) * 255 / a.max(1)).min(255) as u8
+                        } else {
+                            0
+                        };
+                    }
+                    out[3] = a as u8;
+                    pixels[y * w + x] = out;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_sliding_blur_is_the_same_as_adding_up_every_window() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..300 {
+            let w = 1 + (next() % 23) as usize;
+            let h = 1 + (next() % 23) as usize;
+            // radii from 1 to a few times the image, and 0 (nothing to do)
+            let radius = (next() % 70) as usize;
+            let mut image: Vec<[u8; 4]> = (0..w * h)
+                .map(|_| {
+                    let v = next();
+                    // a third of the pixels are fully transparent, the rest anything
+                    if v % 3 == 0 {
+                        [0, 0, 0, 0]
+                    } else {
+                        [
+                            (v >> 8) as u8,
+                            (v >> 16) as u8,
+                            (v >> 24) as u8,
+                            (v >> 32) as u8,
+                        ]
+                    }
+                })
+                .collect();
+            if round % 5 == 0 {
+                // opaque, so alpha is 255 everywhere
+                for p in image.iter_mut() {
+                    p[3] = 255;
+                }
+            }
+            let mut expected = image.clone();
+            box_blur_reference(&mut expected, w, h, radius);
+            let mut got = image.clone();
+            box_blur(&mut got, w, h, radius);
+            assert_eq!(got, expected, "{w}x{h} radius {radius}");
+        }
+    }
+
+    #[test]
+    fn a_huge_radius_costs_no_more_than_a_small_one() {
+        // 2000 × 2000 with a radius of 1000: 4 Mpx × 1000 steps if every window were added up again
+        let (w, h) = (2000usize, 2000usize);
+        let mut image = vec![[0u8, 0, 0, 255]; w * h];
+        image[w * h / 2] = [255, 255, 255, 255];
+        let start = std::time::Instant::now();
+        box_blur(&mut image, w, h, 1000);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "{:?}",
+            start.elapsed()
+        );
+        // the picture is opaque, and stays so
+        assert!(image.iter().all(|p| p[3] == 255));
+    }
+
     /// 縦書きの本の 1 章を、テスト用のフォントだけで組む。
     fn vertical_page(body: &str) -> (hayate_kumihan::Engine, Page) {
         use hayate_kumihan::{Book, Chapter, Engine, LayoutSettings};
@@ -1103,6 +1308,87 @@ mod tests {
         settings.font_family = family;
         let page = engine.layout(&book, &settings).expect("layout").remove(0);
         (engine, page)
+    }
+
+    /// 影のある四角を 1 つだけ組んだページ。`shadow_css` が `box-shadow` の値。
+    fn page_with_shadows(shadow_css: &str) -> (hayate_kumihan::Engine, Page) {
+        vertical_page(&format!(
+            "あ</p><div style=\"width:240px;height:240px;background:#ccc;box-shadow:{shadow_css}\">い</div><p>う"
+        ))
+    }
+
+    fn effect_rect(page: &Page) -> DisplayItem {
+        page.items
+            .iter()
+            .find(|i| matches!(i, DisplayItem::Rect(r) if !r.shadow().is_empty()))
+            .expect("a rectangle with a shadow")
+            .clone()
+    }
+
+    #[test]
+    fn shadows_past_the_eighth_are_not_drawn() {
+        let shadows = |n: usize| {
+            (0..n)
+                .map(|k| format!("{}px 0 0 0 rgb(255,0,0)", 10 + 4 * k))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let render = |css: &str| {
+            let (engine, page) = page_with_shadows(css);
+            let pixmap = Renderer::new().render(&page, engine.fonts()).unwrap();
+            pixmap.data().to_vec()
+        };
+        let eight = render(&shadows(8));
+        let nine = render(&shadows(9));
+        let twenty = render(&shadows(20));
+        let seven = render(&shadows(7));
+        assert_eq!(eight, nine, "the ninth shadow was drawn");
+        assert_eq!(eight, twenty, "a shadow past the eighth was drawn");
+        assert_ne!(eight, seven, "the eighth shadow was not drawn");
+    }
+
+    #[test]
+    fn a_page_spends_at_most_its_effect_budget() {
+        let (engine, mut page) = page_with_shadows("6px 6px 4px 0 rgba(0,0,0,0.5)");
+        let item = effect_rect(&page);
+        let mut renderer = Renderer::new();
+        renderer.render(&page, engine.fonts()).unwrap();
+        let once = renderer.effect_pixels;
+        assert!(once > 0, "an item with a shadow spends nothing");
+        assert!(once * 100 < MAX_PAGE_EFFECT_PIXELS, "{once}");
+        // a budget of 5 items, and 20 items to draw
+        let mut renderer = Renderer::new();
+        renderer.effect_limit = once * 5 + once / 2;
+        page.items = vec![item; 20];
+        renderer.render(&page, engine.fonts()).unwrap();
+        assert_eq!(renderer.effect_pixels, once * 5);
+        // the budget is the page's: the next page starts again from zero
+        renderer.render(&page, engine.fonts()).unwrap();
+        assert_eq!(renderer.effect_pixels, once * 5);
+        // the limit itself is 64 Mpx
+        assert_eq!(Renderer::new().effect_limit, 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn a_backdrop_filter_spends_from_the_same_budget() {
+        let (engine, page) = vertical_page(
+            "あ</p><div style=\"width:240px;height:240px;background:rgba(255,255,255,0.5);backdrop-filter:blur(8px)\">い</div><p>う",
+        );
+        assert!(page
+            .items
+            .iter()
+            .any(|i| matches!(i, DisplayItem::Rect(r) if !r.backdrop_filter().is_empty())));
+        let mut renderer = Renderer::new();
+        renderer.render(&page, engine.fonts()).unwrap();
+        assert!(
+            renderer.effect_pixels >= 10_000,
+            "{}",
+            renderer.effect_pixels
+        );
+        let mut renderer = Renderer::new();
+        renderer.effect_limit = 1000;
+        renderer.render(&page, engine.fonts()).unwrap();
+        assert_eq!(renderer.effect_pixels, 0);
     }
 
     /// 1 つの字だけを描いたときの、墨のある列の範囲（x の最小と最大。墨がなければ `None`）。

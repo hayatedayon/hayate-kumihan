@@ -6,10 +6,11 @@
 //! image of a glyph from its placement and the [`Fonts`] with
 //! [`Fonts::glyph_image`].
 
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use cosmic_text::{CacheKey, CacheKeyFlags, FontSystem, SwashCache, SwashContent};
+use cosmic_text::{CacheKey, CacheKeyFlags, Command, FontSystem, SwashCache, SwashContent};
 
 use crate::display::GlyphPlacement;
 
@@ -195,7 +196,124 @@ pub struct Fonts {
 
 pub(crate) struct FontState {
     pub(crate) system: FontSystem,
-    glyph_cache: SwashCache,
+    /// Only its scaling context is used: it draws a glyph without keeping the
+    /// image (`get_image_uncached`), because its own cache has no limit.
+    rasteriser: SwashCache,
+    glyphs: GlyphCache,
+}
+
+/// What [`Fonts`] remembers of drawn glyphs, with a ceiling.
+///
+/// The oldest image goes first. A glyph that was drawn and came out empty
+/// (a space) or unusable is remembered as `None`, so it is not drawn again.
+struct GlyphCache {
+    images: HashMap<CacheKey, Option<GlyphImage>>,
+    /// The keys in the order they were added; every key of `images` is here once.
+    order: VecDeque<CacheKey>,
+    bytes: usize,
+    max_bytes: usize,
+    max_entries: usize,
+}
+
+/// The most bytes of glyph images [`Fonts`] keeps (the pixels, plus
+/// [`GLYPH_ENTRY_BYTES`] for each image).
+const MAX_GLYPH_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// The most glyph images [`Fonts`] keeps. A few thousand are enough for a
+/// page of Japanese text at one size; this is room for several sizes and fonts.
+const MAX_GLYPH_CACHE_ENTRIES: usize = 32 * 1024;
+/// What an image costs besides its pixels (the key, the map and the queue).
+const GLYPH_ENTRY_BYTES: usize = 128;
+
+impl GlyphCache {
+    fn new() -> Self {
+        Self::with_ceiling(MAX_GLYPH_CACHE_BYTES, MAX_GLYPH_CACHE_ENTRIES)
+    }
+
+    fn with_ceiling(max_bytes: usize, max_entries: usize) -> Self {
+        Self {
+            images: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            max_bytes,
+            max_entries,
+        }
+    }
+
+    fn cost(image: &Option<GlyphImage>) -> usize {
+        GLYPH_ENTRY_BYTES + image.as_ref().map_or(0, |i| i.data.len())
+    }
+
+    fn insert(&mut self, key: CacheKey, image: Option<GlyphImage>) {
+        let cost = Self::cost(&image);
+        // One image larger than the whole budget is drawn but not kept.
+        if cost > self.max_bytes {
+            return;
+        }
+        while !self.order.is_empty()
+            && (self.bytes + cost > self.max_bytes || self.order.len() >= self.max_entries)
+        {
+            if let Some(old) = self.order.pop_front() {
+                if let Some(gone) = self.images.remove(&old) {
+                    self.bytes -= Self::cost(&gone);
+                }
+            }
+        }
+        if self.images.insert(key, image).is_none() {
+            self.order.push_back(key);
+        }
+        self.bytes += cost;
+    }
+
+    fn clear(&mut self) {
+        self.images.clear();
+        self.order.clear();
+        self.bytes = 0;
+    }
+}
+
+/// The most pixels the image of one glyph may have. A glyph can only get this
+/// large from a font size close to the largest page, so it never shows up in
+/// a book that is laid out for a screen.
+const MAX_GLYPH_PIXELS: u64 = 16 * 1024 * 1024;
+
+/// The pixels the outline of a glyph covers, bounded from its control points
+/// (a curve stays inside the box of its points). `Some(u64::MAX)` for
+/// coordinates that are not finite.
+fn outline_pixels(commands: &[Command]) -> Option<u64> {
+    let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+    let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let mut any = false;
+    let mut add = |x: f32, y: f32| {
+        any = true;
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    };
+    for command in commands {
+        match command {
+            Command::MoveTo(a) | Command::LineTo(a) => add(a.x, a.y),
+            Command::QuadTo(a, b) => {
+                add(a.x, a.y);
+                add(b.x, b.y);
+            }
+            Command::CurveTo(a, b, c) => {
+                add(a.x, a.y);
+                add(b.x, b.y);
+                add(c.x, c.y);
+            }
+            Command::Close => {}
+        }
+    }
+    if !any {
+        return None;
+    }
+    let (width, height) = (max_x - min_x, max_y - min_y);
+    if !width.is_finite() || !height.is_finite() {
+        return Some(u64::MAX);
+    }
+    // `f32 as u64` saturates, and the two edge pixels the rasteriser adds are counted.
+    Some((width.ceil() as u64 + 2).saturating_mul(height.ceil() as u64 + 2))
 }
 
 impl Fonts {
@@ -203,7 +321,8 @@ impl Fonts {
         Self {
             shared: Arc::new(Mutex::new(FontState {
                 system,
-                glyph_cache: SwashCache::new(),
+                rasteriser: SwashCache::new(),
+                glyphs: GlyphCache::new(),
             })),
         }
     }
@@ -220,9 +339,17 @@ impl Fonts {
     /// The image of one glyph (remembered inside for the next call).
     ///
     /// Returns `None` when the font is not in these `Fonts`, when the glyph
-    /// is empty (a space), and for sub-pixel images, which Hayate Kumihan
-    /// does not use.
+    /// is empty (a space), for sub-pixel images, which Hayate Kumihan does
+    /// not use, and when the image would have more than 16 Mpx (a glyph as
+    /// large as that is not worth drawing, and its bitmap alone would take
+    /// 16 MB to 64 MB). A renderer skips a glyph that has no image.
     pub fn glyph_image(&self, glyph: &GlyphPlacement) -> Option<GlyphImage> {
+        // The font code is given sizes and glyph numbers that a book chose; a
+        // panic in it is an empty glyph, not a crashed renderer.
+        crate::epub::guarded_default(|| self.glyph_image_unguarded(glyph))
+    }
+
+    fn glyph_image_unguarded(&self, glyph: &GlyphPlacement) -> Option<GlyphImage> {
         let (key, _, _) = CacheKey::new(
             glyph.font_id.0,
             glyph.glyph_id,
@@ -234,22 +361,76 @@ impl Fonts {
         let mut state = self.lock();
         let FontState {
             system,
-            glyph_cache,
+            rasteriser,
+            glyphs,
         } = &mut *state;
-        let image = glyph_cache.get_image(system, key).as_ref()?;
-        let kind = match image.content {
-            SwashContent::Mask => GlyphImageKind::Mask,
-            SwashContent::Color => GlyphImageKind::Color,
-            SwashContent::SubpixelMask => return None,
-        };
-        Some(GlyphImage {
-            kind,
-            left: image.placement.left,
-            top: image.placement.top,
-            width: image.placement.width,
-            height: image.placement.height,
-            data: image.data.clone(),
-        })
+        if let Some(image) = glyphs.images.get(&key) {
+            return image.clone();
+        }
+        #[cfg(test)]
+        crate::epub::fault::check("glyph");
+        // Size the outline before drawing it: the bitmap is allocated whole,
+        // and an allocation that fails ends the process, which no guard can stop.
+        let commands = rasteriser.get_outline_commands_uncached(system, key);
+        if commands
+            .as_deref()
+            .and_then(outline_pixels)
+            .is_some_and(|pixels| pixels > MAX_GLYPH_PIXELS)
+        {
+            return None;
+        }
+        let image = rasteriser
+            .get_image_uncached(system, key)
+            .and_then(|image| {
+                // An image with no pixels is an empty glyph, however it came about
+                // (a size so large that the rasteriser's box collapses to nothing).
+                let pixels = u64::from(image.placement.width) * u64::from(image.placement.height);
+                if pixels == 0 || pixels > MAX_GLYPH_PIXELS {
+                    return None;
+                }
+                let kind = match image.content {
+                    SwashContent::Mask => GlyphImageKind::Mask,
+                    SwashContent::Color => GlyphImageKind::Color,
+                    SwashContent::SubpixelMask => return None,
+                };
+                Some(GlyphImage {
+                    kind,
+                    left: image.placement.left,
+                    top: image.placement.top,
+                    width: image.placement.width,
+                    height: image.placement.height,
+                    data: image.data,
+                })
+            });
+        glyphs.insert(key, image.clone());
+        image
+    }
+
+    /// Forget every glyph image that is remembered, to give the memory back.
+    /// The next [`Fonts::glyph_image`] draws the glyph again.
+    ///
+    /// The images are remembered up to 32,768 images or 64 MiB (the counts are
+    /// in [`EngineStats::glyph_cache_images`] and
+    /// [`EngineStats::glyph_cache_bytes`]); past that the oldest are
+    /// forgotten first, so calling this is never needed to stay within
+    /// memory. [`Engine::clear_layout_cache`] does **not** drop the glyph
+    /// images: it only drops laid-out chapters, and a reader that calls it
+    /// for every chapter would otherwise draw the same glyphs again each time.
+    ///
+    /// [`EngineStats::glyph_cache_images`]: crate::EngineStats::glyph_cache_images
+    /// [`EngineStats::glyph_cache_bytes`]: crate::EngineStats::glyph_cache_bytes
+    /// [`Engine::clear_layout_cache`]: crate::Engine::clear_layout_cache
+    pub fn clear_glyph_cache(&self) {
+        self.lock().glyphs.clear();
+    }
+
+    /// How many glyph images are remembered and how many bytes they take
+    /// (the pixels, and a fixed amount for each image). Both stay under a
+    /// ceiling (32,768 images and 64 MiB): when it is reached, the oldest
+    /// images are forgotten first.
+    pub(crate) fn glyph_cache_size(&self) -> (usize, usize) {
+        let state = self.lock();
+        (state.glyphs.order.len(), state.glyphs.bytes)
     }
 }
 
@@ -378,6 +559,179 @@ mod tests {
             }
         }
         assert!(masks > 0, "テスト用の字体で字形の画像が 1 つも作れなかった");
+    }
+
+    #[test]
+    fn a_glyph_that_would_be_too_large_has_no_image() {
+        use crate::display::DisplayItem;
+        use crate::{formats::parse_markdown_book, Engine, LayoutSettings};
+        let mut engine = Engine::new();
+        let book = parse_markdown_book("Hello", "t");
+        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+        let fonts = engine.fonts();
+        let glyph = pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .find_map(|item| match item {
+                DisplayItem::Glyph(g) if g.ch == 'H' => Some(g.clone()),
+                _ => None,
+            })
+            .expect("a glyph");
+        let sized = |size: f32| {
+            let mut g = glyph.clone();
+            g.font_size = size;
+            fonts.glyph_image(&g)
+        };
+        let image = sized(200.0).expect("a glyph of 200 px is drawn");
+        assert!(u64::from(image.width) * u64::from(image.height) < MAX_GLYPH_PIXELS);
+        // 30,000 px would be hundreds of MB; it is refused before it is drawn.
+        assert!(sized(30_000.0).is_none());
+        assert!(sized(f32::MAX).is_none());
+        // not a number is not a size either; whatever comes of it stays within the cap
+        if let Some(image) = sized(f32::NAN) {
+            assert!(u64::from(image.width) * u64::from(image.height) <= MAX_GLYPH_PIXELS);
+        }
+        // whatever the size, an image that comes back has pixels and stays within the cap
+        for size in [
+            0.0,
+            -1.0,
+            -200.0,
+            1.0,
+            5_000.0,
+            1e6,
+            1e10,
+            1e20,
+            1e30,
+            f32::MAX,
+            f32::MIN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ] {
+            if let Some(image) = sized(size) {
+                let pixels = u64::from(image.width) * u64::from(image.height);
+                assert!(
+                    pixels > 0 && pixels <= MAX_GLYPH_PIXELS,
+                    "size {size}: {}x{}",
+                    image.width,
+                    image.height
+                );
+            }
+        }
+        // refusing one size does not stop the others
+        assert!(sized(200.0).is_some());
+    }
+
+    #[test]
+    fn outline_pixels_counts_the_box_of_the_points() {
+        use cosmic_text::Command;
+        assert_eq!(outline_pixels(&[]), None);
+        assert_eq!(outline_pixels(&[Command::Close]), None);
+    }
+
+    fn key(glyph_id: u16) -> CacheKey {
+        CacheKey::new(
+            cosmic_text::fontdb::ID::dummy(),
+            glyph_id,
+            20.0,
+            (0.0, 0.0),
+            cosmic_text::fontdb::Weight(400),
+            CacheKeyFlags::empty(),
+        )
+        .0
+    }
+
+    fn image(bytes: usize) -> Option<GlyphImage> {
+        Some(GlyphImage {
+            kind: GlyphImageKind::Mask,
+            left: 0,
+            top: 0,
+            width: bytes as u32,
+            height: 1,
+            data: vec![1; bytes],
+        })
+    }
+
+    #[test]
+    fn the_glyph_cache_forgets_the_oldest_first() {
+        // room for 3 images of 100 bytes
+        let mut cache = GlyphCache::with_ceiling(3 * (100 + GLYPH_ENTRY_BYTES), 1000);
+        for id in 0..5 {
+            cache.insert(key(id), image(100));
+            assert!(cache.bytes <= cache.max_bytes);
+        }
+        assert_eq!(cache.order.len(), 3);
+        assert_eq!(cache.images.len(), 3);
+        assert!(!cache.images.contains_key(&key(0)));
+        assert!(!cache.images.contains_key(&key(1)));
+        assert!(cache.images.contains_key(&key(2)));
+        assert!(cache.images.contains_key(&key(4)));
+        // by count, too, and an empty glyph (a space) is remembered as `None`
+        let mut cache = GlyphCache::with_ceiling(usize::MAX, 2);
+        cache.insert(key(0), None);
+        cache.insert(key(1), image(10));
+        cache.insert(key(2), image(10));
+        assert_eq!(cache.order.len(), 2);
+        assert!(!cache.images.contains_key(&key(0)));
+        assert_eq!(cache.bytes, 2 * GLYPH_ENTRY_BYTES + 20);
+        // an image larger than the whole budget is not kept, and nothing is thrown out for it
+        let mut cache = GlyphCache::with_ceiling(1000, 10);
+        cache.insert(key(0), image(100));
+        cache.insert(key(1), image(5000));
+        assert_eq!(cache.order.len(), 1);
+        assert!(cache.images.contains_key(&key(0)));
+        cache.clear();
+        assert_eq!(
+            (cache.order.len(), cache.images.len(), cache.bytes),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn glyph_images_are_counted_and_can_be_cleared() {
+        use crate::display::DisplayItem;
+        use crate::{formats::parse_markdown_book, Engine, LayoutSettings};
+        let mut engine = Engine::new();
+        let book = parse_markdown_book("Hello, world.", "t");
+        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+        assert_eq!(engine.stats().glyph_cache_images, 0);
+        let fonts = engine.fonts().clone();
+        for item in pages.iter().flat_map(|page| &page.items) {
+            if let DisplayItem::Glyph(g) = item {
+                let _ = fonts.glyph_image(g);
+            }
+        }
+        let stats = engine.stats();
+        assert!(stats.glyph_cache_images >= 8, "{stats:?}");
+        assert!(stats.glyph_cache_bytes > stats.glyph_cache_images * GLYPH_ENTRY_BYTES);
+        fonts.clear_glyph_cache();
+        let stats = engine.stats();
+        assert_eq!((stats.glyph_cache_images, stats.glyph_cache_bytes), (0, 0));
+    }
+
+    #[test]
+    fn a_panic_while_drawing_a_glyph_is_an_empty_glyph() {
+        use crate::display::DisplayItem;
+        use crate::{epub, formats::parse_markdown_book, Engine, LayoutSettings};
+        let mut engine = Engine::new();
+        let book = parse_markdown_book("Hello", "t");
+        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+        let glyph = pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .find_map(|item| match item {
+                DisplayItem::Glyph(g) if g.ch == 'H' => Some(g.clone()),
+                _ => None,
+            })
+            .expect("a glyph");
+        let fonts = engine.fonts();
+        epub::fault::arm("glyph");
+        let failed = fonts.glyph_image(&glyph);
+        epub::fault::disarm();
+        assert!(failed.is_none());
+        // the failure was not remembered, and the lock still works
+        assert_eq!(engine.stats().glyph_cache_images, 0);
+        assert!(fonts.glyph_image(&glyph).is_some());
     }
 
     #[test]

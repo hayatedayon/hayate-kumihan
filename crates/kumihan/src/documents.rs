@@ -11,7 +11,6 @@
 
 use crate::epub::{Book, Chapter, Error, Metadata, PageProgressionDirection, Result, TocEntry};
 use crate::formats::{decode_entities, escape_html};
-use crate::location::CharOffset;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
@@ -1659,64 +1658,8 @@ fn push_run(
 
 /// TOC from h1-h3 headings in the first chapter.
 fn heading_toc(book: &Book) -> Vec<TocEntry> {
-    let mut toc = Vec::new();
-    let Some(chapter) = book.chapters.first() else {
-        return toc;
-    };
-    let plain: Vec<char> = crate::epub::chapter_plain_text(chapter).chars().collect();
-    let lower = chapter.xhtml.to_ascii_lowercase();
-    let mut search_from = 0usize;
-    let mut pos = 0usize;
-    while pos < lower.len() && toc.len() < 10_000 {
-        let Some(rel) = lower[pos..].find("<h") else {
-            break;
-        };
-        let at = pos + rel;
-        let Some(level) = lower[at + 2..]
-            .chars()
-            .next()
-            .and_then(|c| c.to_digit(10))
-            .filter(|l| (1..=3).contains(l))
-        else {
-            pos = at + 2;
-            continue;
-        };
-        let Some(tag_end) = chapter.xhtml[at..].find('>') else {
-            break;
-        };
-        let inner_start = at + tag_end + 1;
-        let close = format!("</h{level}>");
-        let Some(close_at) = lower[inner_start..].find(&close) else {
-            break;
-        };
-        let label = crate::formats::strip_tags(&chapter.xhtml[inner_start..inner_start + close_at])
-            .trim()
-            .to_string();
-        pos = inner_start + close_at + close.len();
-        if label.is_empty() {
-            continue;
-        }
-        let label_chars: Vec<char> = label.chars().collect();
-        let offset = if label_chars.len() > plain.len() {
-            None
-        } else {
-            (search_from..=plain.len() - label_chars.len())
-                .find(|&i| plain[i..i + label_chars.len()] == label_chars[..])
-        };
-        if let Some(offset) = offset {
-            search_from = offset + label_chars.len();
-        }
-        toc.push(TocEntry {
-            label,
-            href: chapter.href.clone(),
-            fragment: None,
-            level: (level - 1) as usize,
-            chapter_index: Some(0),
-            char_offset: offset.map(CharOffset),
-            epub_type: None,
-        });
-    }
-    toc
+    let href = book.chapters.first().map_or("", |c| c.href.as_str());
+    crate::formats::heading_toc(book, href)
 }
 
 // ---------- EMF/WMF metafiles to SVG ----------

@@ -82,6 +82,7 @@ PDF と CB7 は、既定で有効な Cargo の feature（`pdf`・`cb7`）で入�
 本は信頼できない入力として扱います。
 細工された本に備え、zip の項目数、章の数、展開後の大きさ、画像の大きさ、組版の要素数などに上限を置き、超えた分は打ち切るか、エラーにします。
 公開の入口では panic を受け止めて `ErrorKind::Panicked` のエラーにし、呼び出し側へ unwind させません。
+アプリを `panic = "abort"` でビルドすると、panic を受け止められないので、公開の入口で panic が起きたときに、プロセスがそのまま終わります。
 ネットワークには出ず、SVG などから本の外のファイルを読むこともなく、スクリプトも実行しません。
 脅威と対策の一覧は [crates/kumihan/docs/security.md](crates/kumihan/docs/security.md) に、EPUB の対応範囲の一覧は [crates/kumihan/docs/epub-coverage.md](crates/kumihan/docs/epub-coverage.md) にあります。
 

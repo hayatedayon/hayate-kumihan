@@ -72,7 +72,7 @@ EngineBuilder | struct [non_exhaustive] | {  ..private }
     .max_layout_threads:fn(self: Self, threads: usize) -> Self
     .limits:fn(self: Self, limits: Limits) -> Self
     .build:fn(self: Self) -> Engine
-EngineStats | struct [non_exhaustive] | { cached_chapters: usize, cached_pages: usize, embedded_fonts: usize }
+EngineStats | struct [non_exhaustive] | { cached_chapters: usize, cached_pages: usize, embedded_fonts: usize, glyph_cache_images: usize, glyph_cache_bytes: usize }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
 Error | struct [non_exhaustive] | {  ..private }
     traits: Debug, Display, Error, From
@@ -92,6 +92,7 @@ FontWeight | struct | (pub u16)
 Fonts | struct | {  ..private }
     traits: Clone, Debug
     .glyph_image:fn(self: &Self, glyph: &GlyphPlacement) -> Option<GlyphImage>
+    .clear_glyph_cache:fn(self: &Self)
     .font_data:fn(self: &Self, id: FontId) -> Option<FontData>
 Format | enum [non_exhaustive] | { Epub, Aozora, Html, Markdown, Fb2, Mobi, Kfx, Pdb, Pdf }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
@@ -145,7 +146,7 @@ ImagePlacement | struct [non_exhaustive] | { x: f32, y: f32, w: f32, h: f32, ima
     .is_upscaled:fn(self: &Self) -> bool
     .fit_scale:fn(self: &Self, max_w: f32, max_h: f32) -> f32
     .fit_size:fn(self: &Self, max_w: f32, max_h: f32) -> (f32, f32)
-LayoutSettings | struct [non_exhaustive] | { page_width: f32, page_height: f32, margin: f32, margin_top: Option<f32>, margin_right: Option<f32>, margin_bottom: Option<f32>, margin_left: Option<f32>, gutter: f32, page_side: PageSide, max_line_length: Option<f32>, font_size: f32, font_family: String, line_pitch: Option<f32>, ruby_scale: f32, ruby_visible: bool, letter_spacing: f32, writing_mode: Option<WritingMode>, text_color: Option<Color>, background_color: Option<Color>, override_css_color: bool, non_linear: NonLinear }
+LayoutSettings | struct [non_exhaustive] | { page_width: f32, page_height: f32, margin: f32, margin_top: Option<f32>, margin_right: Option<f32>, margin_bottom: Option<f32>, margin_left: Option<f32>, gutter: f32, page_side: PageSide, max_line_length: Option<f32>, font_size: f32, font_family: String, line_pitch: Option<f32>, ruby_scale: f32, ruby_visible: bool, letter_spacing: f32, writing_mode: Option<WritingMode>, text_color: Option<Color>, background_color: Option<Color>, override_css_color: bool, non_linear: NonLinear ..private }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
 LayoutWarning | struct [non_exhaustive] | { kind: LayoutWarningKind, chapter_index: Option<usize>, message: String }
     traits: Clone, Debug, Display, Eq, PartialEq, StructuralPartialEq
@@ -568,6 +569,7 @@ fonts::FontWeight | struct | (pub u16)
 fonts::Fonts | struct | {  ..private }
     traits: Clone, Debug
     .glyph_image:fn(self: &Self, glyph: &GlyphPlacement) -> Option<GlyphImage>
+    .clear_glyph_cache:fn(self: &Self)
     .font_data:fn(self: &Self, id: FontId) -> Option<FontData>
 fonts::GlyphFlags | struct | (_)
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq

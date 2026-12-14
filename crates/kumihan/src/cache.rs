@@ -256,6 +256,12 @@ pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
     if settings.non_linear == crate::NonLinear::InFlow {
         h.str("non-linear-in-flow");
     }
+    // Written only when the cap is not the page's own, which only a scroll's
+    // strip does, so a cache made without it stays valid.
+    if let Some(cap) = settings.font_size_cap {
+        h.str("font-size-cap");
+        h.f32(cap);
+    }
     h.finish()
 }
 

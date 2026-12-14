@@ -41,8 +41,12 @@ impl Limits {
     }
 
     /// The size of the largest single-file text book (Aozora text, HTML,
-    /// Markdown, FB2) that [`Engine::open_bytes`](crate::Engine::open_bytes)
-    /// accepts (default 32 MiB).
+    /// Markdown, FB2) that [`Engine::open_bytes`](crate::Engine::open_bytes),
+    /// [`Engine::open_book`](crate::Engine::open_book) and
+    /// [`Engine::open_book_with_options`](crate::Engine::open_book_with_options)
+    /// accept (default 32 MiB). `open_book` tells a single-file text book by
+    /// the extension of the path (`txt`, `text`, `html`, `htm`, `xhtml`, `md`,
+    /// `markdown`, `fb2`).
     pub fn max_text_bytes(&self) -> u64 {
         self.max_text_bytes
     }
@@ -90,6 +94,13 @@ pub struct EngineStats {
     pub cached_pages: usize,
     /// Fonts embedded in books that the engine has registered.
     pub embedded_fonts: usize,
+    /// Glyph images that [`Fonts::glyph_image`](crate::fonts::Fonts::glyph_image)
+    /// remembers. At most 32,768: past that, the oldest are forgotten.
+    pub glyph_cache_images: usize,
+    /// Bytes those glyph images take (the pixels, and a fixed amount for each
+    /// image). At most 64 MiB, with the oldest forgotten first.
+    /// [`Fonts::clear_glyph_cache`](crate::fonts::Fonts::clear_glyph_cache) empties it.
+    pub glyph_cache_bytes: usize,
 }
 
 #[cfg(test)]

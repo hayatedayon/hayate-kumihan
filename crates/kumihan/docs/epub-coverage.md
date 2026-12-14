@@ -234,10 +234,10 @@ EPUB CSSプロファイルと電子書籍で使われるCSSを棚卸しし、
 | CHM | 未対応 | ITSF＋LZX圧縮HTML。MIT表示の純Rust実装libchmはあるが、旧版がLGPLのchmlib Cソースを同梱し、純Rust版も「port artifacts」「reference decoder」等のコメントから翻訳由来の可能性を排除できないため採用しない。lzxd（MIT/Apache）＋自前ITSFの道は残るが、検証用CHMの自前生成手段が未確保のため明示エラー |
 | PalmDOC PDB | 対応済み | `TEXtREAd`の無圧縮/PalmDOC圧縮。BOOKMOBI入りはMOBIとして開く |
 | eReader PDB | 対応済み | `PNRdPPrs`、DRMなしのみ（DRM版は明示エラー）。無圧縮/PalmDOC/zlib、PML（章・太字／斜体・脚注・サイドバー・リンク・画像）、PNG画像レコード、メタデータレコード |
-| DjVu | 未対応 | 対応しない。解析器が1.0の候補版のまま版を重ねており、保守の状況を見通せないため、対応を外した。`.djvu`・`.djv` は、対応していない形式のエラー（`Error::Unsupported`）にする |
+| DjVu | 未対応 | 対応しない。解析器が1.0の候補版のまま版を重ねており、保守の状況を見通せないため、対応を外した。`.djvu`・`.djv` は、対応していない形式のエラー（`ErrorKind::Unsupported`）にする |
 | PDF | 対応済み（抽出型） | lopdf（MIT）オブジェクト層＋自前抽出。ToUnicode対応テキスト、目次、メタデータ、埋め込み画像（DCT/Flate）を固定レイアウトページ化。ベクタ描画（m/l/c/v/y/h/re、S/s/f/f*/B/B*/b/b*/n、rg/RG/g/G/k/K、w、cm、q/Q、W/W*クリッピング、gs透明度、d破線、J/j/M線端・結合、cs/CS/sc/scn色空間、sh軸方向・放射シェーディング、タイル／シェーディングパターン、Form XObject再帰）はページごとSVG化して章に掲載（演算子・点・パス数・SVG容量・クリップ数・定義数・Form深さ／回数・パターン回数に上限、超過分は切り捨て）。ソフトマスク（SMask、Alpha/Luminosity）、ブレンドモード（BM）、メッシュシェーディング（ShadingType 4-7。Coons／テンソルパッチは双三次曲面を細分し角色を補間、辺再利用フラグ1〜3にも対応）にも対応。空パスワード暗号化は開ける（テスト固定）、実パスワード付きはエラー、DRM解除なし |
 | CB7（7zコミック） | 対応済み | sevenz-rust2（Apache-2.0）でLZMA/LZMA2/Copy。ComicInfo（題名・シリーズ巻数・著者・言語・既定右綴じ、Manga=Noで左綴じ）・自然順・上限はCBZと同じ。暗号化はエラー |
-| CBR（RARコミック） | 未対応 | 対応しない。解析器の保守の状況と、細工した書庫で最大1GiBの確保が起きる上限の問題から、対応を外した。`.cbr`・`.rar` は、対応していない形式のエラー（`Error::Unsupported`）にする |
+| CBR（RARコミック） | 未対応 | 対応しない。解析器の保守の状況と、細工した書庫で最大1GiBの確保が起きる上限の問題から、対応を外した。`.cbr`・`.rar` は、対応していない形式のエラー（`ErrorKind::Unsupported`）にする |
 | 素のZIP | 対応済み | Hayate Readerと同じ見分け方（見本は `tests/vectors/zip-kind.json`）。青空文庫のテキスト1つ（挿絵つき）・単独のテキスト・コミックを開き、複数のテキストで決められないzipと中身のないzipはエラー |
 | 青空文庫の変換 | 対応済み | Hayate Readerの変換を移したもの。章のHTML・題名・著者・識別子・目次が、Readerの出力と1バイトずつ一致することを `tests/aozora_reader.rs` で確かめる。ルビ・見出し・字下げ・字詰め・地付き・地から上げ・傍点と傍線・縦中横・上付き下付き・割り注・罫囲み・返り点と送り仮名・同行見出しと窓見出し・JIS X 0213の外字・横組み・写真とキャプションを扱い、未知の注記は本文に出さず捨てる。既定のスタイルのうち `box-decoration-break`・`text-underline-position`・`inline-size: fit-content` は解釈しない |
 | 青空文庫の挿絵注記 | 対応済み | 注記が指したZIP内の画像だけを、テキストと同じフォルダから読む。先頭のバイトでpng・jpeg・gif・webpと確かめ、1枚64MiB・合計768MiBまで。章の中の参照は項目の名前をパーセント符号化したもの |

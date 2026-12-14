@@ -42,13 +42,17 @@ Hayate Kumihan treats book files as untrusted input that anyone can craft, and i
 - ネットワークへの通信が起きる、またはスクリプトが実行される
 - `javascript:` など危険なスキームのリンクが呼び出し側に渡される
 - メモリや CPU が尽きる
-- 呼び出し側のプログラムが本を開いたときの panic で落ちる（公開の入口は panic を受け止めて `Error::Panicked` にします）
+- 呼び出し側のプログラムが本を開いたときの panic で落ちる（公開の入口は panic を受け止めて `ErrorKind::Panicked` にします）
 
 - A local file outside the book is read, for example through SVG
 - Network access or script execution takes place
 - A link with a dangerous scheme such as `javascript:` is passed to the caller
 - Memory or CPU is exhausted
-- The calling program crashes from a panic while opening a book (the public entry points catch panics and turn them into `Error::Panicked`)
+- The calling program crashes from a panic while opening a book (the public entry points catch panics and turn them into `ErrorKind::Panicked`)
+
+アプリを `panic = "abort"` でビルドすると、panic を受け止められないので、公開の入口で panic が起きたときに、プロセスがそのまま終わります。
+
+If your program is built with `panic = "abort"`, panics cannot be caught, so a panic at a public entry point ends the process.
 
 ただし、画像・フォント・SVG の解析は依存クレートの堅牢性に頼っていて、展開後の大きさや画像の大きさなどに上限を置いて被害の範囲は抑えていても、依存側の脆弱性そのものは防げません。
 脅威と対策の一覧は [crates/kumihan/docs/security.md](crates/kumihan/docs/security.md) にあります。

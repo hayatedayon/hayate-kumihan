@@ -275,6 +275,10 @@ pub struct LayoutSettings {
     /// the cache key, so changing it never reuses pages laid out
     /// under the other value.
     pub non_linear: NonLinear,
+    /// The page size a font size is capped by, when it is not the page itself.
+    /// A scroll lays out on a strip 2M px long on one axis; without this, the
+    /// cap would be 2M px and a single glyph could ask for gigabytes.
+    font_size_cap: Option<f32>,
 }
 
 /// What a [`LayoutWarning`] is about.
@@ -299,17 +303,24 @@ pub enum LayoutWarningKind {
     /// it), so its place holds a single page that says so and the
     /// other chapters are laid out as usual.
     ///
-    /// The notice comes from the call that failed. The replacement
-    /// page is kept in the layout cache like any other chapter, so a
-    /// later call with the same book and settings returns it from
-    /// the cache without a new notice (unlike
-    /// [`LimitReached`](Self::LimitReached)). Changing a setting that
+    /// The replacement page is kept in the layout cache like any other
+    /// chapter, and a later call that returns it from the cache notes it
+    /// again, so a notice is not lost when an earlier call has already handed
+    /// it over (the same as [`LimitReached`](Self::LimitReached)). A notice
+    /// that has not been taken yet is not added twice. Changing a setting that
     /// is part of the cache key typesets the chapter again.
+    ///
+    /// [`LayoutWarning::message`] of this kind is the text of the panic. It
+    /// can hold a piece of the book's content, so do not show it to the user
+    /// or send it anywhere as it is.
     ChapterFailed,
 }
 
 /// A notice about a layout result that was returned but is not
 /// complete. Read them with [`Engine::take_layout_warnings`].
+///
+/// The engine keeps at most 256 notices that have not been taken; past that,
+/// the oldest are dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LayoutWarning {
@@ -392,7 +403,18 @@ impl Default for LayoutSettings {
             background_color: None,
             override_css_color: false,
             non_linear: NonLinear::OutOfFlow,
+            font_size_cap: None,
         }
+    }
+}
+
+impl LayoutSettings {
+    /// The largest font size and line pitch a style may ask for: the larger
+    /// side of the page, or of the page a scroll's strip stands for.
+    pub(crate) fn font_size_cap(&self) -> f32 {
+        self.font_size_cap
+            .unwrap_or_else(|| self.page_width.max(self.page_height))
+            .max(1.0)
     }
 }
 
@@ -413,11 +435,17 @@ pub(crate) struct FontAlias {
 }
 
 /// キャッシュに入れる章。上限で途中までになった章は、どの上限かも一緒に持ち、
+/// 組版が落ちて代わりの表示になった章は、その知らせの文面を持ち、
 /// キャッシュから返すときにも、組んだときと同じ知らせを出せるようにする。
 struct CachedChapter {
     pages: std::sync::Arc<Vec<Page>>,
     cut: Option<layout::LayoutCeiling>,
+    /// 組版が落ちたときの `ChapterFailed` の知らせの文面。
+    failure: Option<String>,
 }
+
+/// `Engine` が持つ知らせの個数の上限。取り出されないまま超えたら、古いものから捨てる。
+const MAX_LAYOUT_WARNINGS: usize = 256;
 
 /// ページが持つ復号済みの画像の画素データの合計（同じ画像は 1 回だけ数える）。
 fn cached_image_bytes_of(pages: &[Page]) -> usize {
@@ -708,6 +736,7 @@ impl Engine {
 
     /// Open a book from a file, and register the fonts it embeds. The format is chosen by the extension of `path`. Errors are [`Error`]s; a malformed book never panics.
     pub fn open_book(&mut self, path: impl AsRef<Path>) -> epub::Result<Book> {
+        formats::check_text_book_size(path.as_ref(), self.limits.max_text_bytes())?;
         let book = epub::open(path.as_ref())?;
         self.load_embedded_fonts_guarded(&book)?;
         Ok(book)
@@ -730,6 +759,7 @@ impl Engine {
         path: impl AsRef<Path>,
         options: &OpenOptions,
     ) -> epub::Result<Book> {
+        formats::check_text_book_size(path.as_ref(), self.limits.max_text_bytes())?;
         let book = epub::open_with_options(path.as_ref(), options)?;
         self.load_embedded_fonts_guarded(&book)?;
         Ok(book)
@@ -979,7 +1009,7 @@ impl Engine {
             for (chapter_index, outcome) in misses.iter().zip(results) {
                 if let Some(outcome) = outcome {
                     self.note_cut(*chapter_index, outcome.cut);
-                    self.insert_cached_chapter(book_fp, settings, *chapter_index, outcome);
+                    self.insert_cached_chapter(book_fp, settings, *chapter_index, outcome, None);
                 }
             }
         }
@@ -1107,6 +1137,7 @@ impl Engine {
         settings: &LayoutSettings,
         chapter_index: usize,
         outcome: layout::LayoutOutcome,
+        failure: Option<String>,
     ) {
         let layout::LayoutOutcome { pages, cut } = outcome;
         // Bound the cache: a long reading session across many
@@ -1131,6 +1162,7 @@ impl Engine {
                 CachedChapter {
                     pages: std::sync::Arc::new(pages),
                     cut,
+                    failure,
                 },
             );
         }
@@ -1141,13 +1173,16 @@ impl Engine {
         &self.limits
     }
 
-    /// What the engine holds right now: the layout cache and the
-    /// registered embedded fonts.
+    /// What the engine holds right now: the layout cache, the
+    /// registered embedded fonts and the glyph images that renderers drew.
     pub fn stats(&self) -> EngineStats {
+        let (glyph_cache_images, glyph_cache_bytes) = self.fonts.glyph_cache_size();
         EngineStats {
             cached_chapters: self.chapter_cache.len(),
             cached_pages: self.cached_page_total,
             embedded_fonts: self.loaded_fonts.len(),
+            glyph_cache_images,
+            glyph_cache_bytes,
         }
     }
 
@@ -1214,9 +1249,11 @@ impl Engine {
         self.ensure_book_fonts(book);
         let key = self.chapter_cache_key(book_key, settings, chapter_index);
         if let Some(cached) = self.chapter_cache.get(&key) {
-            let (pages, cut) = ((*cached.pages).clone(), cached.cut);
+            let (pages, cut, failure) =
+                ((*cached.pages).clone(), cached.cut, cached.failure.clone());
             // キャッシュから返すときも、組んだときと同じ知らせを出す。
             self.note_cut(chapter_index, cut);
+            self.note_failure(chapter_index, failure);
             return Ok(pages);
         }
         // 1 つの章の組版が落ちても、本全体を 0 ページにしない。落ちた章は
@@ -1230,28 +1267,26 @@ impl Engine {
                 &self.font_aliases,
             )
         }));
-        let outcome = match laid_out {
+        let (outcome, failure) = match laid_out {
             Ok(outcome) => {
                 self.note_cut(chapter_index, outcome.cut);
-                outcome
+                (outcome, None)
             }
             Err(payload) => {
-                self.layout_warnings.push(LayoutWarning {
-                    kind: LayoutWarningKind::ChapterFailed,
-                    chapter_index: Some(chapter_index),
-                    message: format!(
-                        "layout_chapter {chapter_index}: {}",
-                        epub::panic_message(payload.as_ref())
-                    ),
-                });
-                layout::LayoutOutcome {
+                let message = format!(
+                    "layout_chapter {chapter_index}: {}",
+                    epub::panic_message(payload.as_ref())
+                );
+                self.note_failure(chapter_index, Some(message.clone()));
+                let outcome = layout::LayoutOutcome {
                     pages: self.unavailable_chapter_pages(book, chapter_index, settings),
                     cut: None,
-                }
+                };
+                (outcome, Some(message))
             }
         };
         let pages = outcome.pages.clone();
-        self.insert_cached_chapter(book_key, settings, chapter_index, outcome);
+        self.insert_cached_chapter(book_key, settings, chapter_index, outcome, failure);
         Ok(pages)
     }
 
@@ -1281,8 +1316,32 @@ impl Engine {
             chapter_index: Some(chapter_index),
             message,
         };
-        if !self.layout_warnings.contains(&warning) {
-            self.layout_warnings.push(warning);
+        self.push_warning(warning);
+    }
+
+    /// 章の組版が落ちて代わりの表示になったことを、`take_layout_warnings` で取れる知らせに入れる。
+    /// `note_cut` と同じく、まだ取り出されていない同じ知らせは重ねない。
+    fn note_failure(&mut self, chapter_index: usize, message: Option<String>) {
+        let Some(message) = message else {
+            return;
+        };
+        self.push_warning(LayoutWarning {
+            kind: LayoutWarningKind::ChapterFailed,
+            chapter_index: Some(chapter_index),
+            message,
+        });
+    }
+
+    /// 知らせを足す。同じ知らせが取り出されずに残っていれば足さず、
+    /// 個数が `MAX_LAYOUT_WARNINGS` を超えたら古いものから捨てる。
+    fn push_warning(&mut self, warning: LayoutWarning) {
+        if self.layout_warnings.contains(&warning) {
+            return;
+        }
+        self.layout_warnings.push(warning);
+        if self.layout_warnings.len() > MAX_LAYOUT_WARNINGS {
+            let excess = self.layout_warnings.len() - MAX_LAYOUT_WARNINGS;
+            self.layout_warnings.drain(..excess);
         }
     }
 
@@ -1523,6 +1582,7 @@ impl Engine {
             ));
         }
         let mut strip = settings.clone();
+        strip.font_size_cap = Some(settings.font_size_cap());
         // One very long strip along the flow axis. 2M px keeps
         // f32 coordinate precision sub-pixel while covering
         // chapters far beyond typical size.
@@ -3903,6 +3963,51 @@ mod layout_tests {
         assert!(gs.iter().any(|g| g.ch == '★' && g.glyph_id != 0));
     }
 
+    /// 巻物の帯は長い軸が 200 万 px だが、字の大きさの上限は、頼まれた設定のページの大きさで決まる。
+    #[test]
+    fn a_scroll_caps_the_font_size_by_the_page_not_the_strip() {
+        let mut book = book(
+            vec!["<html><body><p>あいうえお</p><h1>かきくけこ</h1></body></html>"],
+            false,
+        );
+        book.css = "p { font-size: 30000px } h1 { font: 90000px/2 serif }".to_string();
+        let settings = LayoutSettings {
+            page_width: 600.0,
+            page_height: 800.0,
+            ..LayoutSettings::default()
+        };
+        let mut engine = Engine::new();
+        for (mode, writing_mode) in [
+            (ScrollMode::Flow, WritingMode::Horizontal),
+            (ScrollMode::Flow, WritingMode::Vertical),
+            (ScrollMode::Stacked, WritingMode::Horizontal),
+        ] {
+            let settings = LayoutSettings {
+                writing_mode: Some(writing_mode),
+                ..settings.clone()
+            };
+            let page = engine
+                .layout_chapter_scroll(&book, 0, &settings, mode)
+                .unwrap();
+            let largest = glyphs(&page)
+                .iter()
+                .map(|g| g.font_size)
+                .fold(0.0, f32::max);
+            assert!(
+                largest > 0.0 && largest <= 800.0,
+                "{mode:?} {writing_mode:?}: {largest}"
+            );
+        }
+        // The pages of the same book come out at the same cap.
+        let pages = engine.layout_chapter(&book, 0, &settings).unwrap();
+        let paged_largest = pages
+            .iter()
+            .flat_map(glyphs)
+            .map(|g| g.font_size)
+            .fold(0.0, f32::max);
+        assert_eq!(paged_largest, 800.0);
+    }
+
     #[test]
     fn scroll_layout_is_one_continuous_page() {
         let text = "海が見えた。船はゆっくりと岸を離れ、波の音が近づいてくる。".repeat(30);
@@ -4228,6 +4333,50 @@ mod fuzz_tests {
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::LimitExceeded);
         assert!(engine.open_bytes(b"# a", Format::Markdown).is_ok());
+        // the same limit holds when the book is opened by path
+        let dir = std::env::temp_dir().join(format!("hayate-text-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (big, small) = (dir.join("big.md"), dir.join("small.md"));
+        std::fs::write(&big, "# 0123456789").unwrap();
+        std::fs::write(&small, "# a").unwrap();
+        type Opener = fn(&mut Engine, &std::path::Path) -> Result<Book>;
+        let openers: [Opener; 2] = [
+            |engine, path| engine.open_book(path),
+            |engine, path| engine.open_book_with_options(path, &OpenOptions::default()),
+        ];
+        for open in openers {
+            assert_eq!(
+                open(&mut engine, &big).unwrap_err().kind(),
+                ErrorKind::LimitExceeded
+            );
+            assert!(open(&mut engine, &small).is_ok());
+            assert!(open(&mut Engine::new(), &big).is_ok());
+        }
+        std::fs::remove_file(&big).ok();
+        std::fs::remove_file(&small).ok();
+        std::fs::remove_dir(&dir).ok();
+        // PDF and PDB bytes get the size limit the path side has
+        let too_big_pdb = vec![0u8; 128 * 1024 * 1024 + 1];
+        assert_eq!(
+            engine
+                .open_bytes(&too_big_pdb, Format::Pdb)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::LimitExceeded
+        );
+        drop(too_big_pdb);
+        // (without the `pdf` feature a PDF is `Unsupported` whatever its size)
+        #[cfg(feature = "pdf")]
+        {
+            let too_big_pdf = vec![0u8; 512 * 1024 * 1024 + 1];
+            assert_eq!(
+                engine
+                    .open_bytes(&too_big_pdf, Format::Pdf)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::LimitExceeded
+            );
+        }
         let fresh = Engine::new();
         assert_eq!(fresh.stats(), EngineStats::default());
         assert_eq!(fresh.limits(), &Limits::default());
@@ -4292,6 +4441,7 @@ mod fuzz_tests {
                 root_font_size: 42.0,
                 page_width: 1200.0,
                 page_height: 1600.0,
+                font_size_cap: 1600.0,
                 line_height: 1.8,
                 root_line_height: 1.8,
             };
@@ -5477,8 +5627,32 @@ mod coverage_tests {
         assert!(page_text(&pages[1..2]).contains("二つ目"));
         assert!(page_text(&pages[2..]).contains("三つ目"));
         // 同じ設定で組み直しても、代わりの表示は変わらない（キャッシュされる）。
+        // 先に取り出した知らせも、キャッシュから返すときにもう一度出る。
         let again = engine.layout(&book, &settings).unwrap();
         assert_eq!(again.len(), 3);
+        assert_eq!(engine.take_layout_warnings(), warnings);
+        assert!(engine.take_layout_warnings().is_empty());
+        // 取り出さずに返し続けても、同じ知らせは重ならない。
+        for _ in 0..3 {
+            engine.layout(&book, &settings).unwrap();
+            engine.layout_chapter(&book, 0, &settings).unwrap();
+        }
+        assert_eq!(engine.take_layout_warnings(), warnings);
+    }
+
+    /// 取り出されない知らせは 256 個までで、超えたら古いものから捨てる。
+    #[test]
+    fn layout_warnings_keep_the_newest_256() {
+        let mut engine = Engine::new();
+        for i in 0..300 {
+            engine.note_failure(i, Some(format!("layout_chapter {i}: boom")));
+        }
+        // 同じ知らせは重ならない
+        engine.note_failure(299, Some("layout_chapter 299: boom".to_string()));
+        let warnings = engine.take_layout_warnings();
+        assert_eq!(warnings.len(), MAX_LAYOUT_WARNINGS);
+        assert_eq!(warnings[0].chapter_index, Some(44));
+        assert_eq!(warnings[255].chapter_index, Some(299));
         assert!(engine.take_layout_warnings().is_empty());
     }
 
@@ -5599,6 +5773,7 @@ mod coverage_tests {
             ("assist.rs", "accessibility_tree"),
             ("assist.rs", "ruby_readings"),
             ("assist.rs", "dictionary_lookup"),
+            ("assist.rs", "hit_context"),
             ("reading.rs", "speech_segments"),
             ("reading.rs", "speech_segments_text"),
             ("reading.rs", "page_excerpt"),

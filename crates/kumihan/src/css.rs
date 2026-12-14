@@ -1021,6 +1021,11 @@ pub struct ResolveContext {
     pub root_font_size: f32,
     pub page_width: f32,
     pub page_height: f32,
+    /// The largest font size (and line pitch) a style can ask for. It is the
+    /// larger side of the page the reader asked for, which is not always
+    /// `page_width` / `page_height`: a scroll lays out on a strip that is 2M px
+    /// long on one axis, and the cap must not follow the strip.
+    pub font_size_cap: f32,
     /// Line-height ratio for `lh` units (the element's own
     /// computed line-height when known, else the book pitch
     /// ratio). `rlh` uses `root_line_height`.
@@ -1671,9 +1676,7 @@ impl StyleSheet {
         // Generated content inherits the element's font size
         // unless the pseudo rule sets its own (resolve_element
         // already inherited from `parent`).
-        probe.font_size = probe
-            .font_size
-            .clamp(1.0, ctx.page_width.max(ctx.page_height).max(1.0));
+        probe.font_size = probe.font_size.clamp(1.0, ctx.font_size_cap.max(1.0));
         Some(probe)
     }
 
@@ -1721,9 +1724,7 @@ impl StyleSheet {
         // Generated content inherits the element's font size
         // unless the pseudo rule sets its own (resolve_element
         // already inherited from `parent`).
-        probe.font_size = probe
-            .font_size
-            .clamp(1.0, ctx.page_width.max(ctx.page_height).max(1.0));
+        probe.font_size = probe.font_size.clamp(1.0, ctx.font_size_cap.max(1.0));
         Some(probe)
     }
 
@@ -2047,7 +2048,7 @@ impl StyleSheet {
                 if let Some(px) = parse_length(value, parent_font, ctx) {
                     // A glyph larger than the page is never useful
                     // and would force huge rasterisation downstream.
-                    let cap = ctx.page_width.max(ctx.page_height).max(1.0);
+                    let cap = ctx.font_size_cap.max(1.0);
                     style.font_size = px.clamp(1.0, cap);
                 }
             }
@@ -3761,7 +3762,7 @@ impl StyleSheet {
                         if let Some(px) =
                             parse_length(token.split('/').next().unwrap_or(""), parent_font, ctx)
                         {
-                            let cap = ctx.page_width.max(ctx.page_height).max(1.0);
+                            let cap = ctx.font_size_cap.max(1.0);
                             style.font_size = px.clamp(1.0, cap);
                         }
                         if let Some((_, lh)) = token.split_once('/') {
@@ -5830,6 +5831,7 @@ pub(crate) fn eval_media_query(query: &str, width: f32, height: f32) -> bool {
             root_font_size: 16.0,
             page_width: width,
             page_height: height,
+            font_size_cap: width.max(height),
             line_height: 1.8,
             root_line_height: 1.8,
         },
@@ -7469,6 +7471,7 @@ mod tests {
         ResolveContext {
             root_font_size: 40.0,
             page_width: 1200.0,
+            font_size_cap: 1200.0,
             page_height: 1600.0,
             line_height: 1.8,
             root_line_height: 1.8,
@@ -7962,6 +7965,7 @@ mod security_tests {
         ResolveContext {
             root_font_size: 40.0,
             page_width: 1200.0,
+            font_size_cap: 1200.0,
             page_height: 1600.0,
             line_height: 1.8,
             root_line_height: 1.8,
