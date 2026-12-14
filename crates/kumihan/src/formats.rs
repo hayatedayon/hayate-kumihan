@@ -23,10 +23,37 @@ use std::io::Read;
 use std::path::Path;
 
 const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+/// 大きさの上限は、PDB をパスで開くときもメモリの bytes で開くときも同じにする。
+const MAX_PDB_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ZIP_ENTRIES: usize = 10_000;
 const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES: usize = 768 * 1024 * 1024;
 const MAX_CHAPTERS: usize = 5_000;
+
+/// `path` が単一ファイルのテキストの本（青空文庫のテキスト・HTML・Markdown・FB2）の
+/// 拡張子で、大きさが `max_text_bytes`（と `MAX_FILE_BYTES`）を超えていたら、開く前に断る。
+/// `Engine::open_bytes` が bytes に掛けているのと同じ上限を、パスで開くときにも掛ける。
+pub(crate) fn check_text_book_size(path: &Path, max_text_bytes: u64) -> Result<()> {
+    let is_text = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .is_some_and(|e| {
+            matches!(
+                e.as_str(),
+                "txt" | "text" | "html" | "htm" | "xhtml" | "md" | "markdown" | "fb2"
+            )
+        });
+    if !is_text {
+        return Ok(());
+    }
+    // 大きさが読めないときは、開く側が同じ失敗を正しい種類で返す。
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.len() > max_text_bytes.min(MAX_FILE_BYTES) => {
+            Err(Error::limit_exceeded("file size"))
+        }
+        _ => Ok(()),
+    }
+}
 
 fn read_capped(path: &Path) -> Result<Vec<u8>> {
     let metadata = std::fs::metadata(path)?;
@@ -106,8 +133,20 @@ pub(crate) fn open_bytes_within(bytes: &[u8], format: Format, max_text_bytes: u6
         }
         Format::Mobi => parse_mobi_book(bytes, NO_TITLE),
         Format::Kfx => parse_kfx_book(bytes),
-        Format::Pdb => parse_pdb_book(bytes, NO_TITLE),
-        Format::Pdf => parse_pdf_book(bytes, Path::new("")),
+        Format::Pdb => {
+            if bytes.len() as u64 > MAX_PDB_FILE_BYTES {
+                return Err(Error::limit_exceeded("pdb file size"));
+            }
+            parse_pdb_book(bytes, NO_TITLE)
+        }
+        Format::Pdf => {
+            // feature `pdf` を外したビルドでは、`parse_pdf_book` が `Unsupported` を返す。
+            #[cfg(feature = "pdf")]
+            if bytes.len() as u64 > crate::pdf::MAX_PDF_BYTES {
+                return Err(Error::limit_exceeded("pdf file bytes"));
+            }
+            parse_pdf_book(bytes, Path::new(""))
+        }
     })
 }
 
@@ -1648,7 +1687,6 @@ pub fn open_pdb(path: &Path) -> Result<Book> {
 }
 
 fn open_pdb_unguarded(path: &Path) -> Result<Book> {
-    const MAX_PDB_FILE_BYTES: u64 = 128 * 1024 * 1024;
     let meta = std::fs::metadata(path)?;
     if meta.len() > MAX_PDB_FILE_BYTES {
         return Err(Error::limit_exceeded("pdb file size"));

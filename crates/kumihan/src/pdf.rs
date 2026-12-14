@@ -33,7 +33,7 @@ use crate::epub::{
 };
 use crate::location::CharOffset;
 
-const MAX_PDF_BYTES: u64 = 512 * 1024 * 1024;
+pub(crate) const MAX_PDF_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_PAGES: usize = 5_000;
 const MAX_CONTENT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_TOTAL_TEXT_CHARS: usize = 64 * 1024 * 1024;

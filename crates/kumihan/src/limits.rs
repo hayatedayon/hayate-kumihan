@@ -41,8 +41,12 @@ impl Limits {
     }
 
     /// The size of the largest single-file text book (Aozora text, HTML,
-    /// Markdown, FB2) that [`Engine::open_bytes`](crate::Engine::open_bytes)
-    /// accepts (default 32 MiB).
+    /// Markdown, FB2) that [`Engine::open_bytes`](crate::Engine::open_bytes),
+    /// [`Engine::open_book`](crate::Engine::open_book) and
+    /// [`Engine::open_book_with_options`](crate::Engine::open_book_with_options)
+    /// accept (default 32 MiB). `open_book` tells a single-file text book by
+    /// the extension of the path (`txt`, `text`, `html`, `htm`, `xhtml`, `md`,
+    /// `markdown`, `fb2`).
     pub fn max_text_bytes(&self) -> u64 {
         self.max_text_bytes
     }

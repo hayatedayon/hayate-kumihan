@@ -736,6 +736,7 @@ impl Engine {
 
     /// Open a book from a file, and register the fonts it embeds. The format is chosen by the extension of `path`. Errors are [`Error`]s; a malformed book never panics.
     pub fn open_book(&mut self, path: impl AsRef<Path>) -> epub::Result<Book> {
+        formats::check_text_book_size(path.as_ref(), self.limits.max_text_bytes())?;
         let book = epub::open(path.as_ref())?;
         self.load_embedded_fonts_guarded(&book)?;
         Ok(book)
@@ -758,6 +759,7 @@ impl Engine {
         path: impl AsRef<Path>,
         options: &OpenOptions,
     ) -> epub::Result<Book> {
+        formats::check_text_book_size(path.as_ref(), self.limits.max_text_bytes())?;
         let book = epub::open_with_options(path.as_ref(), options)?;
         self.load_embedded_fonts_guarded(&book)?;
         Ok(book)
@@ -4331,6 +4333,50 @@ mod fuzz_tests {
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::LimitExceeded);
         assert!(engine.open_bytes(b"# a", Format::Markdown).is_ok());
+        // the same limit holds when the book is opened by path
+        let dir = std::env::temp_dir().join(format!("hayate-text-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (big, small) = (dir.join("big.md"), dir.join("small.md"));
+        std::fs::write(&big, "# 0123456789").unwrap();
+        std::fs::write(&small, "# a").unwrap();
+        type Opener = fn(&mut Engine, &std::path::Path) -> Result<Book>;
+        let openers: [Opener; 2] = [
+            |engine, path| engine.open_book(path),
+            |engine, path| engine.open_book_with_options(path, &OpenOptions::default()),
+        ];
+        for open in openers {
+            assert_eq!(
+                open(&mut engine, &big).unwrap_err().kind(),
+                ErrorKind::LimitExceeded
+            );
+            assert!(open(&mut engine, &small).is_ok());
+            assert!(open(&mut Engine::new(), &big).is_ok());
+        }
+        std::fs::remove_file(&big).ok();
+        std::fs::remove_file(&small).ok();
+        std::fs::remove_dir(&dir).ok();
+        // PDF and PDB bytes get the size limit the path side has
+        let too_big_pdb = vec![0u8; 128 * 1024 * 1024 + 1];
+        assert_eq!(
+            engine
+                .open_bytes(&too_big_pdb, Format::Pdb)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::LimitExceeded
+        );
+        drop(too_big_pdb);
+        // (without the `pdf` feature a PDF is `Unsupported` whatever its size)
+        #[cfg(feature = "pdf")]
+        {
+            let too_big_pdf = vec![0u8; 512 * 1024 * 1024 + 1];
+            assert_eq!(
+                engine
+                    .open_bytes(&too_big_pdf, Format::Pdf)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::LimitExceeded
+            );
+        }
         let fresh = Engine::new();
         assert_eq!(fresh.stats(), EngineStats::default());
         assert_eq!(fresh.limits(), &Limits::default());
@@ -5727,6 +5773,7 @@ mod coverage_tests {
             ("assist.rs", "accessibility_tree"),
             ("assist.rs", "ruby_readings"),
             ("assist.rs", "dictionary_lookup"),
+            ("assist.rs", "hit_context"),
             ("reading.rs", "speech_segments"),
             ("reading.rs", "speech_segments_text"),
             ("reading.rs", "page_excerpt"),
@@ -5769,7 +5816,6 @@ mod coverage_tests {
             let body = &source[at..];
             let open = body.find(" {\n").expect(name);
             let after = body[open..].lines().nth(1).unwrap_or("");
-            ("assist.rs", "hit_context"),
             assert!(
                 after.trim_start().starts_with("crate::epub::guard"),
                 "{file}: {name} の本体が守りの入口から始まっていない: {after:?}"
