@@ -39,7 +39,8 @@
 
 use crate::epub::{
     image_dimensions, Book, Chapter, Cover, Error, FixedLayoutImage, FixedLayoutPage, Metadata,
-    PageProgressionDirection, PublicationRendition, Rendition, Result, TocEntry, MAX_TOC_ENTRIES,
+    PageProgressionDirection, PageSpreadSide, PublicationRendition, Rendition, Result, TocEntry,
+    MAX_TOC_ENTRIES,
 };
 use crate::formats::escape_html;
 use crate::location::CharOffset;
@@ -1204,6 +1205,8 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
     let mut navigation: Option<Ion> = None;
     let mut total_text = 0usize;
     let mut fixed_layout = false;
+    // Set when the metadata says the book is laid out in spreads.
+    let mut double_page_spread = false;
     // The name (a symbol's text) of the cover image's resource.
     let mut cover_name: Option<String> = None;
 
@@ -1231,18 +1234,22 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
                             ) else {
                                 continue;
                             };
-                            if key.contains("yj_fixed_layout")
-                                || key.contains("yj_pdf_support")
-                                || key.contains("yj_textbook")
-                            {
-                                let truthy = val.as_bool().unwrap_or(false)
+                            let is_set = || {
+                                val.as_bool().unwrap_or(false)
                                     || val.as_int().is_some_and(|n| n != 0)
-                                    || val.as_str().is_some_and(|v| {
-                                        v == "1" || v.eq_ignore_ascii_case("true")
-                                    });
-                                if truthy {
-                                    fixed_layout = true;
-                                }
+                                    || val
+                                        .as_str()
+                                        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                            };
+                            if (key.contains("yj_fixed_layout")
+                                || key.contains("yj_pdf_support")
+                                || key.contains("yj_textbook"))
+                                && is_set()
+                            {
+                                fixed_layout = true;
+                            }
+                            if key.contains("yj_double_page_spread") && is_set() {
+                                double_page_spread = true;
                             }
                             let Some(text) = val.as_str() else { continue };
                             match key {
@@ -1673,6 +1680,9 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
                 return Err(Error::limit_exceeded("kfx fixed page count"));
             }
         }
+        if double_page_spread {
+            assign_page_sides(&mut pages, book.page_progression);
+        }
         book.fixed_layout_pages = pages;
     }
     book.metadata = metadata;
@@ -1819,6 +1829,33 @@ struct ChapterRender<'a> {
     /// Set when `text_bytes` went over `text_limit`; the text
     /// that would have gone over is left out.
     exceeded: bool,
+}
+
+/// Which side of a spread each page is on, in a book laid out
+/// in spreads. The pages themselves carry no side: a section
+/// that shows two pages is one spread, whose first page is on
+/// the right when pages turn right to left and on the left
+/// otherwise. A section with a single page is not part of a
+/// spread, and its page is left without a side.
+fn assign_page_sides(pages: &mut [FixedLayoutPage], direction: PageProgressionDirection) {
+    let (first, second) = if direction == PageProgressionDirection::Rtl {
+        (PageSpreadSide::Right, PageSpreadSide::Left)
+    } else {
+        (PageSpreadSide::Left, PageSpreadSide::Right)
+    };
+    let mut start = 0;
+    while start < pages.len() {
+        let chapter = pages[start].chapter_index;
+        let end = pages[start..]
+            .iter()
+            .position(|page| page.chapter_index != chapter)
+            .map_or(pages.len(), |len| start + len);
+        if end - start == 2 {
+            pages[start].page_spread = Some(first);
+            pages[start + 1].page_spread = Some(second);
+        }
+        start = end;
+    }
 }
 
 /// How deep table of contents entries may nest.
@@ -4078,6 +4115,126 @@ mod tests {
         assert_eq!(book.metadata.date.as_deref(), Some("2015-03-10"));
         // No date in a book without the key.
         assert_eq!(cover_book(None).metadata.date, None);
+    }
+
+    /// A fixed-layout book of two sections: one with a single
+    /// image, one with two. `spreads` is whether the metadata
+    /// says the book is laid out in spreads, and `direction` is
+    /// the page direction symbol.
+    fn spread_book(spreads: bool, direction: u64) -> Book {
+        let flag = |key: &str| ion_struct(&[(F_KEY, ion_str(key)), (F_VALUE, ion_int(1))]);
+        let mut flags = vec![flag("yj_fixed_layout")];
+        if spreads {
+            flags.push(flag("yj_double_page_spread"));
+        }
+        let section = |name: u64, story: u64| {
+            entity(
+                name,
+                T_SECTION,
+                ion_struct(&[
+                    (F_SECTION_NAME, ion_sym(name)),
+                    (
+                        F_PAGE_TEMPLATES,
+                        ion_list(&[ion_struct(&[(F_STORY_NAME, ion_sym(story))])]),
+                    ),
+                ]),
+            )
+        };
+        let story = |name: u64, items: Vec<Vec<u8>>| {
+            entity(
+                name,
+                T_STORYLINE,
+                ion_struct(&[
+                    (F_STORY_NAME, ion_sym(name)),
+                    (F_CONTENT_LIST, ion_list(&items)),
+                ]),
+            )
+        };
+        let entities = vec![
+            entity(
+                881,
+                T_BOOK_METADATA,
+                ion_struct(&[(
+                    F_CATEGORISED_METADATA,
+                    ion_list(&[ion_struct(&[(F_METADATA, ion_list(&flags))])]),
+                )]),
+            ),
+            entity(
+                348,
+                T_METADATA,
+                ion_struct(&[(
+                    F_READING_ORDERS,
+                    ion_list(&[ion_struct(&[(
+                        F_SECTIONS,
+                        ion_list(&[ion_sym(852), ion_sym(858)]),
+                    )])]),
+                )]),
+            ),
+            entity(
+                880,
+                T_DOCUMENT_DATA,
+                ion_struct(&[
+                    (F_DIRECTION, ion_sym(direction)),
+                    (F_WRITING_MODE, ion_sym(557)),
+                ]),
+            ),
+            section(852, 853),
+            section(858, 859),
+            story(853, vec![image_item(901, 854)]),
+            story(859, vec![image_item(902, 854), image_item(903, 855)]),
+            resource_entity(854, "resource/rsrc1", "image/jpg"),
+            resource_entity(855, "resource/rsrc2", "image/png"),
+            raw_entity(856, &png_bytes(1, 2)),
+            raw_entity(857, &png_bytes(3, 4)),
+        ];
+        let data = container(
+            &[
+                "c0",
+                "story_c0",
+                "img_a",
+                "img_b",
+                "resource/rsrc1",
+                "resource/rsrc2",
+                "c1",
+                "story_c1",
+            ],
+            entities,
+            false,
+        );
+        parse_kfx_book(&data).unwrap()
+    }
+
+    #[test]
+    fn spread_sides_follow_the_page_direction() {
+        let sides = |book: &Book| -> Vec<Option<PageSpreadSide>> {
+            book.fixed_layout_pages
+                .iter()
+                .map(|page| page.page_spread)
+                .collect()
+        };
+        // Right to left: a spread's first page is on the right.
+        let book = spread_book(true, 375);
+        assert_eq!(
+            sides(&book),
+            [
+                None,
+                Some(PageSpreadSide::Right),
+                Some(PageSpreadSide::Left)
+            ]
+        );
+        // Left to right: the other way round.
+        let book = spread_book(true, 376);
+        assert_eq!(
+            sides(&book),
+            [
+                None,
+                Some(PageSpreadSide::Left),
+                Some(PageSpreadSide::Right)
+            ]
+        );
+        // Without the metadata saying so, no side is set.
+        let book = spread_book(false, 375);
+        assert_eq!(sides(&book), [None, None, None]);
     }
 
     #[test]
