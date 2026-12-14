@@ -4073,14 +4073,18 @@ pub(crate) fn set_test_ceilings((items, pages): (Option<usize>, Option<usize>)) 
 /// 組版が打ち切られた上限。値は、そのとき効いていた上限。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LayoutCeiling {
-    /// 表示項目の数の上限（`MAX_DISPLAY_ITEMS`）。
+    /// 表示項目の数の上限（`MAX_DISPLAY_ITEMS`）。章の残りは組まない。
     DisplayItems(usize),
-    /// ページ数の上限（`MAX_PAGES`）。
+    /// ページ数の上限（`MAX_PAGES`）。章の残りは組まない。
     Pages(usize),
+    /// 1 つのブロックが作る項目の数の上限。そのブロックの本文だけを手前で切り、
+    /// 章の残りのブロックは組み続ける。
+    BlockItems(usize),
 }
 
-/// 章の組版の結果。上限で打ち切ったときは、組めたページまでを返し、
-/// どの上限で止まったかを `cut` に入れる。止まらなかった組版では `None`。
+/// 章の組版の結果。上限で打ち切ったときは、どの上限で打ち切ったかを `cut` に入れる
+/// （章の残りを組まなかったときと、1 つのブロックの本文だけを切ったときがある）。
+/// 打ち切らなかった組版では `None`。
 #[derive(Debug, Default)]
 pub(crate) struct LayoutOutcome {
     pub(crate) pages: Vec<Page>,
@@ -4093,12 +4097,19 @@ thread_local! {
     static CUT: std::cell::Cell<Option<LayoutCeiling>> = const { std::cell::Cell::new(None) };
 }
 
-/// 上限で止まったことを控える（最初の 1 件だけを残す）。
+/// 上限で止まったことを控える（最初の 1 件だけを残す）。ただし、1 つのブロックだけを
+/// 切った控えは、そのあとで章の残りを組まなかったときの控えに置き換える（章が途中まで
+/// になったほうが、使う側に伝える内容として重い）。
 fn note_cut(ceiling: LayoutCeiling) {
-    CUT.with(|c| {
-        if c.get().is_none() {
+    CUT.with(|c| match (c.get(), ceiling) {
+        (None, _) => c.set(Some(ceiling)),
+        (
+            Some(LayoutCeiling::BlockItems(_)),
+            LayoutCeiling::DisplayItems(_) | LayoutCeiling::Pages(_),
+        ) => {
             c.set(Some(ceiling));
         }
+        _ => {}
     });
 }
 
@@ -4648,7 +4659,7 @@ fn chapter_segments(
                 break;
             }
             if items.len() >= block_item_limit {
-                note_cut(LayoutCeiling::DisplayItems(block_item_limit));
+                note_cut(LayoutCeiling::BlockItems(block_item_limit));
                 break;
             }
             match inline {
@@ -4661,7 +4672,7 @@ fn chapter_segments(
                     // その長さ（バイト）で切る。
                     let keep = text.floor_char_boundary(block_item_limit - items.len());
                     if keep < text.len() {
-                        note_cut(LayoutCeiling::DisplayItems(block_item_limit));
+                        note_cut(LayoutCeiling::BlockItems(block_item_limit));
                     }
                     let text = &text[..keep];
                     let style = resolve_cached(

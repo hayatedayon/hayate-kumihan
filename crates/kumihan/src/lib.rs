@@ -39,7 +39,7 @@
 //! [`kind`](Error::kind) to branch on and a message for people. A call
 //! fails only when it has nothing to return (a book that cannot be read,
 //! no font to lay out with, a panic that was caught). When it returns a
-//! result that is not complete (a chapter cut short at a safety limit),
+//! result that is not complete (part of a chapter left out at a safety limit),
 //! the engine records a [`LayoutWarning`], which
 //! [`Engine::take_layout_warnings`] hands over. A malformed book, or a
 //! bug in this crate, does not unwind into your program.
@@ -284,12 +284,27 @@ pub struct LayoutSettings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum LayoutWarningKind {
-    /// A chapter was cut short at a safety limit (for example the
-    /// cap on display items), so its pages stop before the end.
+    /// Part of a chapter was left out at a safety limit. Which part
+    /// depends on the limit: at the cap on display items or on pages,
+    /// the chapter stops before the end and its pages are the ones
+    /// laid out so far; at the cap on the items one block can make,
+    /// only that block's text is cut short and the rest of the
+    /// chapter is laid out. [`LayoutWarning::message`] says which.
+    ///
+    /// A chapter that is returned from the layout cache is noted
+    /// again, so a notice is not lost when an earlier call has
+    /// already handed it over.
     LimitReached,
     /// A chapter could not be typeset (the typesetter panicked on
     /// it), so its place holds a single page that says so and the
     /// other chapters are laid out as usual.
+    ///
+    /// The notice comes from the call that failed. The replacement
+    /// page is kept in the layout cache like any other chapter, so a
+    /// later call with the same book and settings returns it from
+    /// the cache without a new notice (unlike
+    /// [`LimitReached`](Self::LimitReached)). Changing a setting that
+    /// is part of the cache key typesets the chapter again.
     ChapterFailed,
 }
 
@@ -1246,17 +1261,25 @@ impl Engine {
         let Some(cut) = cut else {
             return;
         };
-        let (what, count, unit) = match cut {
-            layout::LayoutCeiling::DisplayItems(n) => ("display item", n, "items"),
-            layout::LayoutCeiling::Pages(n) => ("page", n, "pages"),
+        let message = match cut {
+            layout::LayoutCeiling::DisplayItems(n) => format!(
+                "chapter {chapter_index} was cut at the display item limit ({n} items): \
+                 the rest of the chapter is dropped"
+            ),
+            layout::LayoutCeiling::Pages(n) => format!(
+                "chapter {chapter_index} was cut at the page limit ({n} pages): \
+                 the rest of the chapter is dropped"
+            ),
+            layout::LayoutCeiling::BlockItems(n) => format!(
+                "chapter {chapter_index} had a block cut at the limit on the items one block \
+                 can make ({n} items): the rest of that block is dropped, and the rest of \
+                 the chapter is laid out"
+            ),
         };
         let warning = LayoutWarning {
             kind: LayoutWarningKind::LimitReached,
             chapter_index: Some(chapter_index),
-            message: format!(
-                "chapter {chapter_index} was cut at the {what} limit ({count} {unit}): \
-                 the rest of the chapter is dropped"
-            ),
+            message,
         };
         if !self.layout_warnings.contains(&warning) {
             self.layout_warnings.push(warning);
@@ -5143,6 +5166,71 @@ mod coverage_tests {
         let warnings = engine.take_layout_warnings();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert_eq!(warnings[0].kind, LayoutWarningKind::LimitReached);
+        // 章の残りを組まなかったのではなく、1 つのブロックの本文を切ったと伝える。
+        assert!(
+            warnings[0].message.contains("a block cut at the limit")
+                && warnings[0]
+                    .message
+                    .contains("the rest of that block is dropped")
+                && !warnings[0]
+                    .message
+                    .contains("the rest of the chapter is dropped"),
+            "{}",
+            warnings[0].message
+        );
+    }
+
+    /// 1 つのブロックの上限で本文を切っても、章の残りは組む。知らせも、章の残りを
+    /// 落としたとは言わない。
+    #[test]
+    fn a_cut_block_leaves_the_rest_of_the_chapter_laid_out() {
+        let long_text = "あ".repeat(20_000);
+        let book = book_with(&format!("<p>{long_text}</p><p>あとの段落</p>"), "");
+        layout::TEST_ITEM_CEILING.with(|c| c.set(Some(1000)));
+        let mut engine = Engine::new();
+        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+        layout::TEST_ITEM_CEILING.with(|c| c.set(None));
+        assert!(
+            page_text(&pages).contains("あとの段落"),
+            "章の残りは組まれる"
+        );
+        let warnings = engine.take_layout_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].message.contains(
+                "the rest of that block is dropped, and the rest of the chapter is laid out"
+            ),
+            "{}",
+            warnings[0].message
+        );
+    }
+
+    /// 1 つのブロックを切ったあとに、章全体の上限でも章の残りを組まなかったときは、
+    /// 章の残りを落としたことを伝える（ブロックだけを切ったと伝えると、実際より軽い）。
+    #[test]
+    fn a_chapter_stopped_after_a_cut_block_says_the_chapter_was_cut() {
+        let long_text = "あ".repeat(20_000);
+        let rest: String = (0..400)
+            .map(|i| format!("<p>段落{i}の本文です。</p>"))
+            .collect();
+        let book = book_with(&format!("<p>{long_text}</p>{rest}"), "");
+        layout::TEST_ITEM_CEILING.with(|c| c.set(Some(1000)));
+        let mut engine = Engine::new();
+        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+        layout::TEST_ITEM_CEILING.with(|c| c.set(None));
+        assert!(
+            !page_text(&pages).contains("段落399の本文"),
+            "章の残りは組まれない"
+        );
+        let warnings = engine.take_layout_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0]
+                .message
+                .contains("display item limit (1000 items): the rest of the chapter is dropped"),
+            "{}",
+            warnings[0].message
+        );
     }
 
     /// ページ数の上限で止まったときは、ページ数の上限を知らせる。
@@ -5198,13 +5286,13 @@ mod coverage_tests {
             !engine.layout_workers.is_empty(),
             "並列用のスレッドが使われた"
         );
-        let mut cut: Vec<usize> = engine
+        // 並べ替えずに比べる。スレッドの終わった順ではなく、章の順に入る。
+        let cut: Vec<usize> = engine
             .take_layout_warnings()
             .iter()
             .filter(|w| w.kind == LayoutWarningKind::LimitReached)
             .filter_map(|w| w.chapter_index)
             .collect();
-        cut.sort_unstable();
         assert_eq!(cut, vec![0, 2, 4]);
     }
 
