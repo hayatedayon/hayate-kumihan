@@ -482,18 +482,23 @@ pub fn hit_context(
     hit: &SearchHit,
     context_chars: usize,
 ) -> Option<(String, String, String)> {
-    let chapter = book.chapters.get(hit.chapter_index)?;
-    let plain: Vec<char> = crate::epub::chapter_plain_text(chapter).chars().collect();
-    let start = hit.char_offset.get().min(plain.len());
-    let end = (hit.char_offset.get() + hit.char_len).min(plain.len());
-    let before: String = plain[start.saturating_sub(context_chars)..start]
-        .iter()
-        .collect();
-    let matched: String = plain[start..end].iter().collect();
-    let after: String = plain[end..(end + context_chars).min(plain.len())]
-        .iter()
-        .collect();
-    Some((before, matched, after))
+    crate::epub::guarded_default(|| {
+        let chapter = book.chapters.get(hit.chapter_index)?;
+        let plain: Vec<char> = crate::epub::chapter_plain_text(chapter).chars().collect();
+        let start = hit.char_offset.get().min(plain.len());
+        let end = hit
+            .char_offset
+            .get()
+            .saturating_add(hit.char_len)
+            .min(plain.len());
+        let after_end = end.saturating_add(context_chars).min(plain.len());
+        let before: String = plain[start.saturating_sub(context_chars)..start]
+            .iter()
+            .collect();
+        let matched: String = plain[start..end].iter().collect();
+        let after: String = plain[end..after_end].iter().collect();
+        Some((before, matched, after))
+    })
 }
 
 // ---------- prerender planning ----------
@@ -610,7 +615,11 @@ impl ReadingPositionSync {
             esc(&self.cfi),
             self.chapter_index,
             self.char_offset,
-            self.progress.clamp(0.0, 1.0),
+            if self.progress.is_finite() {
+                self.progress.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
             esc(&self.updated_at),
             esc(&self.device_id),
         )
@@ -819,5 +828,46 @@ mod tests {
         };
         assert_eq!(merge_positions(&older, &newer).device_id, "b");
         assert!(newer.to_json().contains("\"device_id\":\"b\""));
+    }
+
+    #[test]
+    fn hit_context_survives_offsets_and_lengths_at_the_limits() {
+        let book = book("<html><body><p>あいうえお</p></body></html>");
+        let hit = |offset: usize, len: usize| SearchHit {
+            chapter_index: 0,
+            char_offset: CharOffset(offset),
+            char_len: len,
+            snippet: String::new(),
+        };
+        let plain = (String::new(), "いう".to_string(), "えお".to_string());
+        let found = hit_context(&book, &hit(1, 2), 2).unwrap();
+        assert_eq!(found, ("あ".to_string(), plain.1.clone(), plain.2.clone()));
+        // 足し算があふれる長さでも、パニックせず、章の終わりで切る。
+        let found = hit_context(&book, &hit(1, usize::MAX), usize::MAX).unwrap();
+        assert_eq!(found.1, "いうえお");
+        assert_eq!(found.2, "");
+        let found = hit_context(&book, &hit(usize::MAX, usize::MAX), usize::MAX).unwrap();
+        assert_eq!(found.1, "");
+        assert_eq!(found.0, "あいうえお");
+        assert!(hit_context(&book, &hit(0, 1), 1).is_some());
+    }
+
+    #[test]
+    fn a_position_that_is_not_a_number_is_written_as_zero_progress() {
+        let position = |progress: f64| ReadingPositionSync {
+            book_id: None,
+            cfi: "epubcfi(/6/2)".to_string(),
+            chapter_index: 0,
+            char_offset: CharOffset(0),
+            progress,
+            updated_at: "2026-12-08T10:00:00+09:00".to_string(),
+            device_id: "a".to_string(),
+        };
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let json = position(bad).to_json();
+            assert!(json.contains("\"progress\":0,"), "{json}");
+        }
+        assert!(position(0.5).to_json().contains("\"progress\":0.5,"));
+        assert!(position(7.0).to_json().contains("\"progress\":1,"));
     }
 }

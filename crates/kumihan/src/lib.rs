@@ -5769,6 +5769,7 @@ mod coverage_tests {
             let body = &source[at..];
             let open = body.find(" {\n").expect(name);
             let after = body[open..].lines().nth(1).unwrap_or("");
+            ("assist.rs", "hit_context"),
             assert!(
                 after.trim_start().starts_with("crate::epub::guard"),
                 "{file}: {name} の本体が守りの入口から始まっていない: {after:?}"

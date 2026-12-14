@@ -772,7 +772,7 @@ pub fn dictionary_context(
             char_start.max(char_end).get().min(plain.len()),
         );
         let context_start = lo.saturating_sub(context_chars);
-        let context_end = (hi + context_chars).min(plain.len());
+        let context_end = hi.saturating_add(context_chars).min(plain.len());
         let selected: String = plain[lo..hi].iter().collect();
         let before: String = plain[context_start..lo].iter().collect();
         let after: String = plain[hi..context_end].iter().collect();
@@ -1681,6 +1681,20 @@ mod tests {
         assert_eq!(caret.selected, "");
         assert_eq!(caret.after, "朝の");
         assert!(dictionary_context(&book, 9, CharOffset(0), CharOffset(1), 2).is_none());
+    }
+
+    #[test]
+    fn dictionary_context_with_a_huge_window_is_cut_at_the_chapter() {
+        let book = book_with_chapters(&["朝の光"]);
+        let ctx = dictionary_context(&book, 0, CharOffset(1), CharOffset(2), usize::MAX)
+            .expect("context");
+        assert_eq!(ctx.context, "朝の光");
+        assert_eq!(ctx.context_start, CharOffset(0));
+        assert_eq!(ctx.context_end, CharOffset(3));
+        let far = dictionary_context(&book, 0, CharOffset(usize::MAX), CharOffset(usize::MAX), 5)
+            .expect("context");
+        assert_eq!(far.selected, "");
+        assert_eq!(far.context, "朝の光");
     }
 
     #[test]
