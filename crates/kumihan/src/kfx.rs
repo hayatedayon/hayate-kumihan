@@ -1476,12 +1476,19 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
             element_chapter: &mut element_chapter,
             chapter_index,
             images: Vec::new(),
+            text_bytes: total_text,
+            text_limit: MAX_TEXT_BYTES,
+            exceeded: false,
         };
         if let Some(list) = storyline.field(F_CONTENT_LIST).and_then(Ion::as_list) {
             for item in list {
                 render.item(item, 0, &mut body);
             }
         }
+        if render.exceeded {
+            return Err(Error::limit_exceeded("kfx text size"));
+        }
+        total_text = render.text_bytes;
         shown_images.extend(render.images.into_iter().map(|key| (chapter_index, key)));
         let name = symbols
             .get(section_name)
@@ -1615,6 +1622,70 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
     Ok(book)
 }
 
+/// An item's inline content as positions: each character of
+/// its text takes one, and so does each inline child (an
+/// image, or a nested text item), whose XHTML is kept in
+/// `children` under its position (the slot in `chars` holds a
+/// placeholder). Style events count these positions.
+#[derive(Default)]
+struct Inline {
+    chars: Vec<char>,
+    /// (position, XHTML), in position order.
+    children: Vec<(usize, String)>,
+}
+
+impl Inline {
+    fn push_text(&mut self, text: &str) {
+        self.chars.extend(text.chars());
+    }
+
+    fn push_child(&mut self, html: String) {
+        self.children.push((self.chars.len(), html));
+        self.chars.push('\u{fffc}');
+    }
+
+    fn len(&self) -> usize {
+        self.chars.len()
+    }
+
+    /// The XHTML of positions `from..to`: text escaped, child
+    /// XHTML as it is.
+    fn html(&self, from: usize, to: usize) -> String {
+        let first = self.children.partition_point(|(at, _)| *at < from);
+        let mut out = String::new();
+        let mut pos = from;
+        for (at, html) in self.children[first..].iter().take_while(|(at, _)| *at < to) {
+            out.push_str(&escape_html(
+                &self.chars[pos..*at].iter().collect::<String>(),
+            ));
+            out.push_str(html);
+            pos = at + 1;
+        }
+        out.push_str(&escape_html(
+            &self.chars[pos..to].iter().collect::<String>(),
+        ));
+        out
+    }
+}
+
+/// A style event: a range of positions with a style class
+/// and/or a link target.
+struct Event {
+    offset: usize,
+    length: usize,
+    style: Option<u64>,
+    uri: Option<String>,
+}
+
+/// The XHTML of one item's own inline content, and whether it
+/// already includes the item's children (an item whose child
+/// list mixes text and inline children shows them in place,
+/// so they must not be rendered a second time).
+struct Text {
+    html: String,
+    children_done: bool,
+}
+
 /// What rendering one chapter's storyline needs, and what it
 /// finds: the text, link and image tables are read-only, the
 /// element IDs seen are recorded for navigation targets, and
@@ -1628,6 +1699,15 @@ struct ChapterRender<'a> {
     /// Keys (in [`Book::images`]) of the images the chapter
     /// shows, in document order.
     images: Vec<String>,
+    /// Bytes of text taken so far: the text entities already
+    /// stored, plus every piece of text a chapter puts on its
+    /// pages (a text entity referred to many times counts each
+    /// time).
+    text_bytes: usize,
+    text_limit: usize,
+    /// Set when `text_bytes` went over `text_limit`; the text
+    /// that would have gone over is left out.
+    exceeded: bool,
 }
 
 /// `path` (an archive path under [`KFX_DIR`]) as a reference
@@ -1639,9 +1719,177 @@ fn chapter_relative(path: &str) -> &str {
         .unwrap_or(path)
 }
 
+/// `inline` with the style events applied as spans and
+/// anchors. An event that starts inside the one before it is
+/// left out.
+fn apply_events(inline: &Inline, mut events: Vec<Event>) -> String {
+    if events.is_empty() {
+        return inline.html(0, inline.len());
+    }
+    events.sort_by_key(|event| event.offset);
+    let mut out = String::new();
+    let mut pos = 0usize;
+    for event in events {
+        if event.offset < pos || event.offset >= inline.len() {
+            continue;
+        }
+        let end = event.offset.saturating_add(event.length).min(inline.len());
+        out.push_str(&inline.html(pos, event.offset));
+        let inner = inline.html(event.offset, end);
+        match (event.style, event.uri) {
+            (_, Some(uri)) => {
+                out.push_str(&format!("<a href=\"{}\">{inner}</a>", escape_html(&uri)));
+            }
+            (Some(style), None) => {
+                out.push_str(&format!("<span class=\"kfx-s{style}\">{inner}</span>"));
+            }
+            (None, None) => out.push_str(&inner),
+        }
+        pos = end;
+    }
+    out.push_str(&inline.html(pos, inline.len()));
+    out
+}
+
 impl ChapterRender<'_> {
-    fn text(&self, item: &Ion) -> String {
-        item_text(item, self.contents, self.anchors)
+    /// Count `bytes` of text against the limit; false once it
+    /// is over, and the text must be left out.
+    fn take(&mut self, bytes: usize) -> bool {
+        self.text_bytes = self.text_bytes.saturating_add(bytes);
+        if self.text_bytes > self.text_limit {
+            self.exceeded = true;
+        }
+        !self.exceeded
+    }
+
+    fn events(&self, item: &Ion) -> Vec<Event> {
+        let mut events = Vec::new();
+        if let Some(list) = item.field(F_STYLE_EVENTS).and_then(Ion::as_list) {
+            for event in list {
+                let offset = event.field(F_OFFSET).and_then(Ion::as_int).unwrap_or(0);
+                let length = event.field(F_LENGTH).and_then(Ion::as_int).unwrap_or(0);
+                if offset < 0 || length <= 0 {
+                    continue;
+                }
+                events.push(Event {
+                    offset: offset as usize,
+                    length: length as usize,
+                    style: event.field(F_STYLE).and_then(Ion::as_symbol),
+                    uri: event
+                        .field(F_LINK_TO)
+                        .and_then(Ion::as_symbol)
+                        .and_then(|anchor| self.anchors.get(&anchor).cloned()),
+                });
+            }
+        }
+        events
+    }
+
+    /// The text `content` (field 145) of an item: a reference
+    /// to a string of a text entity, or the string itself.
+    fn own_text(&self, item: &Ion) -> Option<String> {
+        let content = item.field(F_CONTENT)?;
+        if let Some(text) = content.as_str() {
+            return Some(text.to_string());
+        }
+        let name = content.field(F_NAME).and_then(Ion::as_symbol)?;
+        let index = usize::try_from(content.field(F_INDEX).and_then(Ion::as_int)?).ok()?;
+        self.contents.get(&name)?.get(index).cloned()
+    }
+
+    /// Own inline content of an item, with its style events
+    /// applied.
+    fn text(&mut self, item: &Ion, depth: usize) -> Text {
+        let mixed = item
+            .field(F_CONTENT_LIST)
+            .and_then(Ion::as_list)
+            .filter(|list| list.iter().any(|entry| entry.as_str().is_some()));
+        let mut inline = Inline::default();
+        let children_done = if let Some(list) = mixed {
+            // A child list that mixes strings and inline
+            // children: the strings are text, and each child
+            // takes one position in place.
+            for entry in list {
+                match entry.as_str() {
+                    Some(text) => {
+                        if !self.take(text.len()) {
+                            break;
+                        }
+                        inline.push_text(text);
+                    }
+                    None => inline.push_child(self.inline_child(entry, depth + 1)),
+                }
+            }
+            true
+        } else {
+            if let Some(text) = self.own_text(item) {
+                if self.take(text.len()) {
+                    inline.push_text(&text);
+                }
+            }
+            false
+        };
+        Text {
+            html: apply_events(&inline, self.events(item)),
+            children_done,
+        }
+    }
+
+    /// An inline child of a text item, as XHTML for the middle
+    /// of a line.
+    fn inline_child(&mut self, child: &Ion, depth: usize) -> String {
+        if depth > 64 {
+            return String::new();
+        }
+        if let Some(id) = child.field(F_ID).and_then(Ion::as_int) {
+            self.element_chapter.insert(id, self.chapter_index);
+        }
+        match child.field(F_TYPE).and_then(Ion::as_symbol) {
+            Some(SYM_IMAGE) => self.image(child, "", false),
+            Some(SYM_TEXT) | Some(SYM_INLINE) | None => {
+                let class = child
+                    .field(F_STYLE)
+                    .and_then(Ion::as_symbol)
+                    .map(|style| format!(" class=\"kfx-s{style}\""))
+                    .unwrap_or_default();
+                let text = self.text(child, depth);
+                let mut inner = text.html;
+                if !text.children_done {
+                    self.children(child, depth, &mut inner);
+                }
+                format!("<span{class}>{inner}</span>")
+            }
+            Some(_) => {
+                let mut out = String::new();
+                self.item(child, depth, &mut out);
+                out
+            }
+        }
+    }
+
+    /// An image item as `<img>`, wrapped in a paragraph with
+    /// the item's style class unless it is inline. Empty when
+    /// the resource is not in the book.
+    fn image(&mut self, item: &Ion, class: &str, block: bool) -> String {
+        let alt = item.field(F_ALT_TEXT).and_then(Ion::as_str).unwrap_or("");
+        let Some(path) = item
+            .field(F_RESOURCE_NAME)
+            .and_then(Ion::as_symbol)
+            .and_then(|name| self.resource_paths.get(&name))
+        else {
+            return String::new();
+        };
+        let img = format!(
+            "<img src=\"{}\" alt=\"{}\"/>",
+            escape_html(chapter_relative(path)),
+            escape_html(alt)
+        );
+        self.images.push(path.clone());
+        if block {
+            format!("<p{class}>{img}</p>")
+        } else {
+            img
+        }
     }
 
     fn children(&mut self, item: &Ion, depth: usize, out: &mut String) {
@@ -1649,6 +1897,14 @@ impl ChapterRender<'_> {
             for child in children {
                 self.item(child, depth + 1, out);
             }
+        }
+    }
+
+    /// The children of `item` after its own text, unless the
+    /// text already showed them.
+    fn children_after(&mut self, item: &Ion, depth: usize, text: &Text, out: &mut String) {
+        if !text.children_done {
+            self.children(item, depth, out);
         }
     }
 
@@ -1670,21 +1926,7 @@ impl ChapterRender<'_> {
             .map(|style| format!(" class=\"kfx-s{style}\""))
             .unwrap_or_default();
         match typ {
-            Some(SYM_IMAGE) => {
-                let alt = item.field(F_ALT_TEXT).and_then(Ion::as_str).unwrap_or("");
-                if let Some(path) = item
-                    .field(F_RESOURCE_NAME)
-                    .and_then(Ion::as_symbol)
-                    .and_then(|name| self.resource_paths.get(&name))
-                {
-                    out.push_str(&format!(
-                        "<p{class}><img src=\"{}\" alt=\"{}\"/></p>",
-                        escape_html(chapter_relative(path)),
-                        escape_html(alt)
-                    ));
-                    self.images.push(path.clone());
-                }
-            }
+            Some(SYM_IMAGE) => out.push_str(&self.image(item, &class, true)),
             Some(SYM_LIST) => {
                 out.push_str(&format!("<ul{class}>"));
                 self.children(item, depth, out);
@@ -1692,8 +1934,9 @@ impl ChapterRender<'_> {
             }
             Some(SYM_LIST_ITEM) => {
                 out.push_str(&format!("<li{class}>"));
-                out.push_str(&self.text(item));
-                self.children(item, depth, out);
+                let text = self.text(item, depth);
+                out.push_str(&text.html);
+                self.children_after(item, depth, &text, out);
                 out.push_str("</li>");
             }
             Some(SYM_TABLE) => {
@@ -1708,11 +1951,11 @@ impl ChapterRender<'_> {
             Some(SYM_TABLE_ROW) => self.table_row(item, depth, out),
             Some(SYM_FOOTNOTE) => {
                 out.push_str(&format!("<aside{class} epub:type=\"footnote\">"));
-                let text = self.text(item);
-                if !text.is_empty() {
-                    out.push_str(&format!("<p>{text}</p>"));
+                let text = self.text(item, depth);
+                if !text.html.is_empty() {
+                    out.push_str(&format!("<p>{}</p>", text.html));
                 }
-                self.children(item, depth, out);
+                self.children_after(item, depth, &text, out);
                 out.push_str("</aside>");
             }
             Some(SYM_SIDEBAR) | Some(SYM_FIGURE) | Some(SYM_CONTAINER) => {
@@ -1722,17 +1965,18 @@ impl ChapterRender<'_> {
                     _ => "div",
                 };
                 out.push_str(&format!("<{tag}{class}>"));
-                let text = self.text(item);
-                if !text.is_empty() {
-                    out.push_str(&format!("<p>{text}</p>"));
+                let text = self.text(item, depth);
+                if !text.html.is_empty() {
+                    out.push_str(&format!("<p>{}</p>", text.html));
                 }
-                self.children(item, depth, out);
+                self.children_after(item, depth, &text, out);
                 out.push_str(&format!("</{tag}>"));
             }
             Some(SYM_INLINE) => {
                 out.push_str(&format!("<span{class}>"));
-                out.push_str(&self.text(item));
-                self.children(item, depth, out);
+                let text = self.text(item, depth);
+                out.push_str(&text.html);
+                self.children_after(item, depth, &text, out);
                 out.push_str("</span>");
             }
             Some(SYM_TEXT) | None => {
@@ -1740,25 +1984,25 @@ impl ChapterRender<'_> {
                     .field(F_HEADING_LEVEL)
                     .and_then(Ion::as_int)
                     .filter(|level| (1..=6).contains(level));
-                let text = self.text(item);
-                if text.is_empty() {
-                    self.children(item, depth, out);
+                let text = self.text(item, depth);
+                if text.html.is_empty() {
+                    self.children_after(item, depth, &text, out);
                     return;
                 }
                 match heading {
                     Some(level) => {
-                        out.push_str(&format!("<h{level}{class}>{text}</h{level}>"));
+                        out.push_str(&format!("<h{level}{class}>{}</h{level}>", text.html));
                     }
-                    None => out.push_str(&format!("<p{class}>{text}</p>")),
+                    None => out.push_str(&format!("<p{class}>{}</p>", text.html)),
                 }
-                self.children(item, depth, out);
+                self.children_after(item, depth, &text, out);
             }
             _ => {
-                let text = self.text(item);
-                if !text.is_empty() {
-                    out.push_str(&format!("<p{class}>{text}</p>"));
+                let text = self.text(item, depth);
+                if !text.html.is_empty() {
+                    out.push_str(&format!("<p{class}>{}</p>", text.html));
                 }
-                self.children(item, depth, out);
+                self.children_after(item, depth, &text, out);
             }
         }
     }
@@ -1801,80 +2045,14 @@ impl ChapterRender<'_> {
                     attrs.push_str(&format!(" rowspan=\"{span}\""));
                 }
                 out.push_str(&format!("<{tag}{class}{attrs}>"));
-                out.push_str(&self.text(cell));
-                self.children(cell, depth + 1, out);
+                let text = self.text(cell, depth + 1);
+                out.push_str(&text.html);
+                self.children_after(cell, depth + 1, &text, out);
                 out.push_str(&format!("</{tag}>"));
             }
         }
         out.push_str("</tr>");
     }
-}
-
-/// Text of one item with style events (inline styles and
-/// links) applied as spans/anchors. Offsets are in chars.
-fn item_text(
-    item: &Ion,
-    contents: &HashMap<u64, Vec<String>>,
-    anchors: &HashMap<u64, String>,
-) -> String {
-    let Some(content) = item.field(F_CONTENT) else {
-        return String::new();
-    };
-    let (Some(name), Some(index)) = (
-        content.field(F_NAME).and_then(Ion::as_symbol),
-        content.field(F_INDEX).and_then(Ion::as_int),
-    ) else {
-        return String::new();
-    };
-    let Some(text) = contents
-        .get(&name)
-        .and_then(|texts| texts.get(index as usize))
-    else {
-        return String::new();
-    };
-    let chars: Vec<char> = text.chars().collect();
-    let mut events: Vec<(usize, usize, Option<u64>, Option<String>)> = Vec::new();
-    if let Some(list) = item.field(F_STYLE_EVENTS).and_then(Ion::as_list) {
-        for event in list {
-            let offset = event.field(F_OFFSET).and_then(Ion::as_int).unwrap_or(0);
-            let length = event.field(F_LENGTH).and_then(Ion::as_int).unwrap_or(0);
-            if offset < 0 || length <= 0 {
-                continue;
-            }
-            let style = event.field(F_STYLE).and_then(Ion::as_symbol);
-            let uri = event
-                .field(F_LINK_TO)
-                .and_then(Ion::as_symbol)
-                .and_then(|anchor| anchors.get(&anchor).cloned());
-            events.push((offset as usize, length as usize, style, uri));
-        }
-    }
-    if events.is_empty() {
-        return escape_html(text);
-    }
-    events.sort_by_key(|(offset, _, _, _)| *offset);
-    let mut out = String::new();
-    let mut pos = 0usize;
-    for (offset, length, style, uri) in events {
-        if offset < pos || offset >= chars.len() {
-            continue;
-        }
-        let end = (offset + length).min(chars.len());
-        out.push_str(&escape_html(&chars[pos..offset].iter().collect::<String>()));
-        let inner = escape_html(&chars[offset..end].iter().collect::<String>());
-        match (style, uri) {
-            (_, Some(uri)) => {
-                out.push_str(&format!("<a href=\"{}\">{inner}</a>", escape_html(&uri)));
-            }
-            (Some(style), None) => {
-                out.push_str(&format!("<span class=\"kfx-s{style}\">{inner}</span>"));
-            }
-            (None, None) => out.push_str(&inner),
-        }
-        pos = end;
-    }
-    out.push_str(&escape_html(&chars[pos..].iter().collect::<String>()));
-    out
 }
 
 #[cfg(test)]
@@ -2836,6 +3014,180 @@ mod tests {
         assert_eq!(drawn, 2);
     }
 
+    /// An image item shown in the middle of a line.
+    fn inline_image_item(resource: u64) -> Vec<u8> {
+        ion_struct(&[
+            (F_TYPE, ion_sym(SYM_IMAGE)),
+            (F_RESOURCE_NAME, ion_sym(resource)),
+            (601, ion_sym(SYM_INLINE)),
+        ])
+    }
+
+    fn event(offset: i64, length: i64, style: u64) -> Vec<u8> {
+        ion_struct(&[
+            (F_OFFSET, ion_int(offset)),
+            (F_LENGTH, ion_int(length)),
+            (F_STYLE, ion_sym(style)),
+        ])
+    }
+
+    /// A book whose text items carry their text in the child
+    /// list or in `content` itself, next to inline images.
+    fn mixed_text_fixture() -> Vec<u8> {
+        let mixed = |id: i64, parts: Vec<Vec<u8>>, events: Vec<Vec<u8>>| {
+            let mut fields = vec![
+                (F_ID, ion_int(id)),
+                (F_TYPE, ion_sym(SYM_TEXT)),
+                (F_CONTENT_LIST, ion_list(&parts)),
+            ];
+            if !events.is_empty() {
+                fields.push((F_STYLE_EVENTS, ion_list(&events)));
+            }
+            ion_struct(&fields)
+        };
+        let items = vec![
+            // 前 [image] 後です。 with 後で styled: the image
+            // takes position 1, so the style starts at 2.
+            mixed(
+                901,
+                vec![ion_str("前"), inline_image_item(855), ion_str("後です。")],
+                vec![event(2, 2, 857)],
+            ),
+            // The same line with a style over the image too.
+            mixed(
+                902,
+                vec![ion_str("前"), inline_image_item(855), ion_str("後です。")],
+                vec![event(0, 3, 857)],
+            ),
+            // A nested inline text item with its own text.
+            mixed(
+                903,
+                vec![
+                    ion_str("見出し"),
+                    ion_struct(&[
+                        (F_TYPE, ion_sym(SYM_TEXT)),
+                        (601, ion_sym(SYM_INLINE)),
+                        (
+                            F_CONTENT,
+                            ion_struct(&[(F_NAME, ion_sym(854)), (F_INDEX, ion_int(0))]),
+                        ),
+                    ]),
+                ],
+                Vec::new(),
+            ),
+            // `content` is the string itself.
+            ion_struct(&[
+                (F_ID, ion_int(904)),
+                (F_TYPE, ion_sym(SYM_TEXT)),
+                (F_CONTENT, ion_str("直接の文字列")),
+            ]),
+        ];
+        let mut entities = image_book_entities();
+        entities[2] = entity(
+            853,
+            T_STORYLINE,
+            ion_struct(&[
+                (F_STORY_NAME, ion_sym(853)),
+                (F_CONTENT_LIST, ion_list(&items)),
+            ]),
+        );
+        entities.extend([
+            entity(
+                854,
+                T_CONTENT,
+                ion_struct(&[
+                    (F_NAME, ion_sym(854)),
+                    (F_CONTENT_LIST, ion_list(&[ion_str("12")])),
+                ]),
+            ),
+            resource_entity(855, "resource/rsrc1", "image/png"),
+            raw_entity(858, &png_bytes(1, 2)),
+        ]);
+        container(
+            &[
+                "c0",
+                "story_c0",
+                "content_1",
+                "img_a",
+                "img_b",
+                "img_c",
+                "resource/rsrc1",
+            ],
+            entities,
+            false,
+        )
+    }
+
+    #[test]
+    fn child_list_text_and_inline_children_keep_their_positions() {
+        let book = parse_kfx_book(&mixed_text_fixture()).unwrap();
+        let xhtml = &book.chapters[0].xhtml;
+        let img = "<img src=\"resource/rsrc1.png\" alt=\"\"/>";
+        // Style events count the image as one position.
+        assert!(
+            xhtml.contains(&format!(
+                "<p>前{img}<span class=\"kfx-s857\">後で</span>す。</p>"
+            )),
+            "{xhtml}"
+        );
+        assert!(
+            xhtml.contains(&format!(
+                "<p><span class=\"kfx-s857\">前{img}後</span>です。</p>"
+            )),
+            "{xhtml}"
+        );
+        // The nested inline text is shown once, in line.
+        assert!(xhtml.contains("<p>見出し<span>12</span></p>"), "{xhtml}");
+        assert_eq!(xhtml.matches("12").count(), 1);
+        // `content` given as the string itself.
+        assert!(xhtml.contains("<p>直接の文字列</p>"), "{xhtml}");
+        // Images in the middle of a line are listed for the
+        // pages like any other.
+        assert_eq!(xhtml.matches("<img").count(), 2);
+        let text = crate::book::chapter_plain_text(&book.chapters[0]);
+        assert!(text.contains("前後です。"), "{text}");
+        assert!(text.contains("見出し12"), "{text}");
+        assert!(text.contains("直接の文字列"), "{text}");
+    }
+
+    #[test]
+    fn text_is_counted_against_the_limit_every_time_it_is_shown() {
+        let contents: HashMap<u64, Vec<String>> =
+            HashMap::from([(854, vec!["あいうえお".to_string()])]);
+        let anchors = HashMap::new();
+        let resources = HashMap::new();
+        let mut element_chapter = HashMap::new();
+        let item = ion_struct(&[
+            (F_TYPE, ion_sym(SYM_TEXT)),
+            (
+                F_CONTENT,
+                ion_struct(&[(F_NAME, ion_sym(854)), (F_INDEX, ion_int(0))]),
+            ),
+        ]);
+        let item = parse_ion(&item).unwrap();
+        // 15 bytes a time against a limit of 40.
+        let mut render = ChapterRender {
+            contents: &contents,
+            anchors: &anchors,
+            resource_paths: &resources,
+            element_chapter: &mut element_chapter,
+            chapter_index: 0,
+            images: Vec::new(),
+            text_bytes: 0,
+            text_limit: 40,
+            exceeded: false,
+        };
+        let mut out = String::new();
+        for _ in 0..2 {
+            render.item(&item, 0, &mut out);
+        }
+        assert!(!render.exceeded);
+        assert_eq!(out.matches("あいうえお").count(), 2);
+        render.item(&item, 0, &mut out);
+        assert!(render.exceeded);
+        assert_eq!(out.matches("あいうえお").count(), 2);
+    }
+
     /// A fixed-layout book of two images in two sections, with
     /// a section with no storyline between them.
     fn fixed_layout_fixture() -> Vec<u8> {
@@ -3025,7 +3377,12 @@ mod tests {
     /// 範囲の検査をすり抜けて切り出しで落ちていた）。
     #[test]
     fn mutated_kfx_is_never_a_panic() {
-        let seeds = [fixture(false), image_fixture(), fixed_layout_fixture()];
+        let seeds = [
+            fixture(false),
+            image_fixture(),
+            fixed_layout_fixture(),
+            mixed_text_fixture(),
+        ];
         let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut next = move || {
             state ^= state << 13;
