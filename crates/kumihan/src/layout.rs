@@ -263,6 +263,18 @@ impl Item {
             _ => None,
         }
     }
+    /// 行頭禁則の表で調べる、項目の先頭の字。語（`Sideways`）の両端の引用符や空白は、語の字に
+    /// 付いているので調べない（ドイツ語の `„Hallo“` は、閉じに `“` を使う）。表が働くのは、
+    /// 和文の字の間の、1 字だけの引用符である。
+    fn kinsoku_head_char(&self) -> Option<char> {
+        self.first_char()
+            .filter(|&c| !(matches!(self, Item::Sideways(_)) && is_word_joiner(c)))
+    }
+    /// 行末禁則の表で調べる、項目の末尾の字（`kinsoku_head_char` と同じ扱い）。
+    fn kinsoku_tail_char(&self) -> Option<char> {
+        self.last_char()
+            .filter(|&c| !(matches!(self, Item::Sideways(_)) && is_word_joiner(c)))
+    }
     fn last_char(&self) -> Option<char> {
         match self {
             Item::Glyph(g) => Some(g.ch),
@@ -396,6 +408,8 @@ fn head_prohibited(c: char) -> bool {
         | '‥' | '…' | '―'
         // 単位・記号の後置
         | '％' | '‰' | '℃' | '°' | '%' | ',' | '.' | ':' | ';' | '!' | '?'
+        // 欧文の閉じ引用符
+        | '\u{2019}' | '\u{201d}' | '\u{bb}' | '\u{203a}'
     )
 }
 
@@ -437,6 +451,10 @@ fn head_prohibited_loose(c: char) -> bool {
             | ';'
             | '!'
             | '?'
+            | '\u{2019}'
+            | '\u{201d}'
+            | '\u{bb}'
+            | '\u{203a}'
     )
 }
 
@@ -468,6 +486,10 @@ fn end_prohibited(c: char) -> bool {
             | '$'
             | '£'
             | '€'
+            | '\u{2018}'
+            | '\u{201c}'
+            | '\u{ab}'
+            | '\u{2039}'
     )
 }
 
@@ -2112,10 +2134,10 @@ fn next_text_char(rest: &[Inline]) -> whitespace::Next {
     whitespace::Next::LineEnd
 }
 
-/// Split horizontal text into items, grouping ASCII word runs into
-/// unbreakable items so lines break at spaces (not mid-word).
-/// Shaping happens on the whole run first, preserving kerning and
-/// ligatures; grouping is by glyph class afterwards.
+/// 横書きの本文を項目に分ける。ASCII・ラテン・ギリシャ・キリルの字の並び（`is_word_letter`）と、
+/// その字に隣り合う欧文の引用符・改行できない空白（`is_word_joiner`）は、切れない 1 つの語の項目にまとめ、
+/// 行は空白のところで切れて、語の途中（`Mä|dchen`・`прив|ет`・`don|’t`）では切れない。
+/// 整形は先に run 全体で行い、カーニングと合字を保つ。語にまとめるのは、そのあとの字の種類による。
 fn push_horizontal_text(
     shaper: &mut Shaper,
     text: &str,
@@ -2146,20 +2168,87 @@ fn push_horizontal_text(
         let glyphs = shaper.shape(part, size, false, style, offset);
         offset += part.chars().count() + 1; // +1 for the soft hyphen
         let mut word: Vec<Glyph> = Vec::new();
+        // 語に字が 1 つでもあるか。引用符や空白だけの並びは語にせず、1 字ずつの項目にして禁則の表で扱う。
+        let mut has_letter = false;
         for g in glyphs {
             if style.break_all {
                 push_spaced(items, Item::Glyph(g), size, false, style.autospace);
-            } else if g.ch.is_ascii_graphic() {
+            } else if is_word_letter(g.ch) {
+                has_letter = true;
+                word.push(g);
+            } else if is_word_joiner(g.ch) {
                 word.push(g);
             } else {
-                if !word.is_empty() {
-                    push_word(shaper, std::mem::take(&mut word), size, style, items);
-                }
+                flush_word(shaper, &mut word, &mut has_letter, size, style, items);
                 push_spaced(items, Item::Glyph(g), size, false, style.autospace);
             }
         }
-        if !word.is_empty() {
-            push_word(shaper, word, size, style, items);
+        flush_word(shaper, &mut word, &mut has_letter, size, style, items);
+    }
+}
+
+/// 語の途中で改行しない字か。ASCII の記号と数字（今までどおり）、ラテン・ギリシャ・キリルの字、
+/// それらに付く結合文字。和文や、ほかの文字体系（アラビア文字・ヘブライ文字・タイ文字など。
+/// 向きや分かち書きの決まりが違う）の字は含めない。
+fn is_word_letter(c: char) -> bool {
+    if c.is_ascii_graphic() {
+        return true;
+    }
+    if c.is_ascii() {
+        return false;
+    }
+    let u = u32::from(c);
+    // 結合文字（Combining Diacritical Marks とその拡張・補助）。
+    if matches!(u, 0x0300..=0x036f | 0x1dc0..=0x1dff | 0x20d0..=0x20ff | 0xfe20..=0xfe2f) {
+        return true;
+    }
+    c.is_alphanumeric()
+        && matches!(u,
+            // ラテン: Latin-1 補助の字、拡張 A・B、IPA、修飾文字、拡張追加、拡張 C・D・E、合字
+            0x00aa | 0x00b5 | 0x00ba | 0x00c0..=0x02ff
+            | 0x1e00..=0x1eff | 0x2c60..=0x2c7f | 0xa720..=0xa7ff | 0xab30..=0xab6f
+            | 0xfb00..=0xfb06
+            // ギリシャ（拡張を含む）
+            | 0x0370..=0x03ff | 0x1f00..=0x1fff
+            // キリル（補助・拡張を含む）
+            | 0x0400..=0x052f | 0x1c80..=0x1c8f | 0x2de0..=0x2dff | 0xa640..=0xa69f)
+}
+
+/// 語の字には数えないが、隣り合う語の字から切り離さない字。欧文の引用符（U+2018〜U+201F、`«` `»`
+/// `‹` `›`）と、改行できない空白（U+00A0・U+2007・U+202F・U+2060）。Unicode の行分割の決まりでは、
+/// どちらも前後のどちらの字とも切り離さず、切れるのは通常の空白のところだけである。
+/// 語の字に隣り合うときは、その語に含める（`don’t`、`“again,”`、`„Hallo“`、`«\u{a0}bonjour\u{a0}»`）。
+fn is_word_joiner(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2018}'
+            ..='\u{201f}'
+                | '\u{ab}'
+                | '\u{bb}'
+                | '\u{2039}'
+                | '\u{203a}'
+                | '\u{a0}'
+                | '\u{2007}'
+                | '\u{202f}'
+                | '\u{2060}'
+    )
+}
+
+/// たまった語を項目にする。字が 1 つもない（引用符や空白だけの）並びは、字ごとの項目にする。
+fn flush_word(
+    shaper: &mut Shaper,
+    word: &mut Vec<Glyph>,
+    has_letter: &mut bool,
+    size: f32,
+    style: &RunStyle,
+    items: &mut Vec<Item>,
+) {
+    let glyphs = std::mem::take(word);
+    if std::mem::take(has_letter) {
+        push_word(shaper, glyphs, size, style, items);
+    } else {
+        for g in glyphs {
+            push_spaced(items, Item::Glyph(g), size, false, style.autospace);
         }
     }
 }
@@ -2176,11 +2265,20 @@ fn push_word(
     items: &mut Vec<Item>,
 ) {
     let chars: Vec<char> = word.iter().map(|g| g.ch).collect();
+    // 語の両端の引用符と空白は、ハイフンの位置の数え方に入れない（`“consecutive”` は `consecutive` と同じ位置で切る）。
+    let lead = chars.iter().take_while(|&&c| is_word_joiner(c)).count();
+    let trail = chars[lead..]
+        .iter()
+        .rev()
+        .take_while(|&&c| is_word_joiner(c))
+        .count();
+    let core = &chars[lead..chars.len() - trail];
     let (limit_word, limit_before, limit_after) = style.hyphenate_limit_chars;
-    let points = if style.hyphens && chars.len() >= limit_word {
-        hyphen_points(&chars)
+    let points = if style.hyphens && core.len() >= limit_word {
+        hyphen_points(core)
             .into_iter()
-            .filter(|&pt| pt >= limit_before && chars.len() - pt >= limit_after)
+            .filter(|&pt| pt >= limit_before && core.len() - pt >= limit_after)
+            .map(|pt| pt + lead)
             .collect()
     } else {
         Vec::new()
@@ -5293,7 +5391,7 @@ impl<'a> LineBreaker<'a> {
                         }
                     }
                 }
-                let head_char = item.first_char();
+                let head_char = item.kinsoku_head_char();
                 let prohibited = if self.line_break == "loose" {
                     head_prohibited_loose
                 } else {
@@ -5320,7 +5418,7 @@ impl<'a> LineBreaker<'a> {
                         self.pos += 1;
                         while self.pos < self.items.len()
                             && self.items[self.pos]
-                                .first_char()
+                                .kinsoku_head_char()
                                 .map(prohibited)
                                 .unwrap_or(false)
                         {
@@ -5343,7 +5441,7 @@ impl<'a> LineBreaker<'a> {
                         // an end-prohibited character.
                         if !line
                             .last()
-                            .and_then(|i| i.last_char())
+                            .and_then(|i| i.kinsoku_tail_char())
                             .map(end_prohibited)
                             .unwrap_or(false)
                         {
@@ -5361,7 +5459,7 @@ impl<'a> LineBreaker<'a> {
                 while line.len() - moved.len() > 1
                     && line
                         .last()
-                        .and_then(|i| i.last_char())
+                        .and_then(|i| i.kinsoku_tail_char())
                         .map(end_prohibited)
                         .unwrap_or(false)
                 {
@@ -5455,11 +5553,11 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Vec<f32>,
                 let mut allowed: Vec<usize> = Vec::new();
                 for i in 1..line.items.len() {
                     let prev_open = line.items[i - 1]
-                        .last_char()
+                        .kinsoku_tail_char()
                         .map(end_prohibited)
                         .unwrap_or(false);
                     let this_head = line.items[i]
-                        .first_char()
+                        .kinsoku_head_char()
                         .map(head_prohibited)
                         .unwrap_or(false);
                     let indent = matches!(line.items[i], Item::Indent(_))
@@ -6086,9 +6184,24 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, margin: f32, pitch: f32, m
                 }
                 x += span;
             }
-            Item::Tcy { glyphs, .. } | Item::Sideways(glyphs) => {
+            Item::Tcy { glyphs, .. } => {
                 for g in glyphs {
                     let gy = y_top + pitch - g.font_size - pitch * 0.12;
+                    decorate(page, g, x, gy, g.advance, g.font_size, false);
+                    links.note(page, g, x, gy, g.advance, g.font_size);
+                    page.items
+                        .push(placement(g, x, gy, g.advance, g.font_size, false));
+                    x += g.advance;
+                }
+            }
+            // 語にまとめた字も、1 字ずつの字と同じく `vertical-align` の
+            // 上げ下げ（`baseline_shift`）を基線に反映する。
+            Item::Sideways(glyphs) => {
+                for g in glyphs {
+                    let gy = y_top + pitch
+                        - g.font_size
+                        - pitch * 0.12
+                        - g.baseline_shift() * g.font_size;
                     decorate(page, g, x, gy, g.advance, g.font_size, false);
                     links.note(page, g, x, gy, g.advance, g.font_size);
                     page.items

@@ -2165,6 +2165,335 @@ mod layout_tests {
         }
     }
 
+    /// 横組みの 1 段落を組み、字（空白を除く）ごとの基線の高さを、
+    /// 字と大きさと一緒に返す。基線の高さは `y + font_size` で、字の大きさによらない。
+    fn horizontal_baselines(html_body: &str) -> Vec<(char, f32, f32)> {
+        let mut engine = Engine::new();
+        let html = format!("<html><body>{html_body}</body></html>");
+        let book = book(vec![html.as_str()], false);
+        let settings = LayoutSettings {
+            page_width: 800.0,
+            page_height: 600.0,
+            margin: 20.0,
+            font_size: 24.0,
+            ..LayoutSettings::default()
+        };
+        let pages = engine.layout(&book, &settings);
+        assert_eq!(pages.len(), 1, "text must fit on one page");
+        glyphs(&pages[0])
+            .into_iter()
+            .filter(|g| g.ch != ' ')
+            .map(|g| (g.ch, g.y + g.font_size, g.font_size))
+            .collect()
+    }
+
+    /// `<sup>` / `<sub>` の中の字がすべて、まわりの字から `shift`（字の大きさの比）だけ
+    /// 上（正）か下（負）にずれ、まわりの字は動かないことを確かめる。
+    fn assert_baseline_shift(outside: &str, inside: &str, tag: &str, shift: f32) {
+        let body = format!("<p>ab<{tag}>{inside}</{tag}>cd</p>");
+        let got = horizontal_baselines(&body);
+        let reference = got
+            .iter()
+            .find(|(c, ..)| *c == 'a')
+            .map(|g| g.1)
+            .expect("outside letter");
+        let mut n_inside = 0;
+        for (ch, base, size) in &got {
+            if outside.contains(*ch) {
+                assert!(
+                    (base - reference).abs() < 0.01,
+                    "{body}: {ch:?} outside <{tag}> moved: {base} vs {reference}"
+                );
+            } else {
+                n_inside += 1;
+                let expected = reference - shift * size;
+                assert!(
+                    (base - expected).abs() < 0.01,
+                    "{body}: {ch:?} in <{tag}> baseline {base}, expected {expected} (shift {shift})"
+                );
+            }
+        }
+        assert_eq!(n_inside, inside.chars().count(), "{body}: {got:?}");
+    }
+
+    #[test]
+    fn superscript_and_subscript_shift_ascii_words() {
+        assert_baseline_shift("abcd", "2", "sup", 0.35);
+        assert_baseline_shift("abcd", "xyz", "sup", 0.35);
+        assert_baseline_shift("abcd", "2", "sub", -0.2);
+        assert_baseline_shift("abcd", "xyz", "sub", -0.2);
+    }
+
+    #[test]
+    fn superscript_and_subscript_shift_accented_cyrillic_and_greek_words() {
+        assert_baseline_shift("abcd", "\u{e9}", "sup", 0.35);
+        assert_baseline_shift("abcd", "t\u{ea}te", "sup", 0.35);
+        assert_baseline_shift("abcd", "\u{43f}\u{440}\u{438}\u{432}", "sup", 0.35);
+        assert_baseline_shift("abcd", "\u{3b1}\u{3b2}", "sub", -0.2);
+    }
+
+    #[test]
+    fn superscript_keeps_the_word_with_quotes_around_it_together() {
+        assert_baseline_shift("abcd", "\u{201c}x\u{201d}", "sup", 0.35);
+    }
+
+    /// 1 つの段落を組み、行（縦書きは列）ごとの字を、行の中の並びで返す。
+    /// 1 ページに収まるよう、行の長さだけを `line_len` にして、もう一方は十分に大きくする。
+    fn paragraph_lines(text: &str, line_len: f32, vertical: bool) -> Vec<Vec<(char, u32)>> {
+        let mut engine = Engine::new();
+        let html = format!(
+            r#"<html><body><p style="text-indent: 0; text-align: left; hyphens: none">{text}</p></body></html>"#
+        );
+        let book = book(vec![html.as_str()], vertical);
+        let margin = 20.0;
+        let settings = if vertical {
+            LayoutSettings {
+                page_width: 6000.0,
+                page_height: line_len + margin * 2.0,
+                margin,
+                font_size: 24.0,
+                ..LayoutSettings::default()
+            }
+        } else {
+            LayoutSettings {
+                page_width: line_len + margin * 2.0,
+                page_height: 6000.0,
+                margin,
+                font_size: 24.0,
+                ..LayoutSettings::default()
+            }
+        };
+        let pages = engine.layout(&book, &settings);
+        assert_eq!(pages.len(), 1, "text must fit on one page");
+        let mut lines: std::collections::BTreeMap<i32, Vec<(f32, char, u32)>> =
+            std::collections::BTreeMap::new();
+        for g in glyphs(&pages[0]) {
+            let (across, along) = if vertical { (g.x, g.y) } else { (g.y, g.x) };
+            lines
+                .entry(across.round() as i32)
+                .or_default()
+                .push((along, g.ch, g.char_offset));
+        }
+        // 横書きは上から下、縦書きは右から左へ読む。
+        let mut ordered: Vec<Vec<(f32, char, u32)>> = lines.into_values().collect();
+        if vertical {
+            ordered.reverse();
+        }
+        ordered
+            .into_iter()
+            .map(|mut v| {
+                v.sort_by(|a, b| a.0.total_cmp(&b.0));
+                v.into_iter().map(|(_, c, o)| (c, o)).collect()
+            })
+            .collect()
+    }
+
+    /// 行の先頭の字の、1 つ前の字（段落の中での並びで）。段落の先頭の行は `None`。
+    fn char_before_line(text: &str, line: &[(char, u32)]) -> Option<char> {
+        let first = line.iter().find(|(c, _)| *c != ' ')?;
+        let at = usize::try_from(first.1).ok()?.checked_sub(1)?;
+        text.chars().nth(at)
+    }
+
+    /// 行の長さを変えながら組み、行が切れるのは空白のところだけであることを確かめる。
+    /// 字の幅（システムのフォントの有無）に頼らず、行の先頭の 1 つ前の字が空白かだけを見る。
+    fn assert_breaks_only_at_spaces(text: &str) {
+        let mut broke = 0;
+        for len in (120..=640).step_by(8) {
+            let lines = paragraph_lines(text, len as f32, false);
+            for line in lines.iter().skip(1) {
+                let before = char_before_line(text, line);
+                assert_eq!(
+                    before,
+                    Some(' '),
+                    "width {len}: a line starts mid-word at {:?} in {text:?}",
+                    line.iter().map(|(c, _)| *c).collect::<String>()
+                );
+                broke += 1;
+            }
+        }
+        assert!(
+            broke > 20,
+            "the widths must make lines break ({broke} breaks)"
+        );
+    }
+
+    #[test]
+    fn latin_words_with_accents_are_not_split() {
+        // ドイツ語・フランス語・ポーランド語の字（アクセント付きのラテン文字）。
+        assert_breaks_only_at_spaces(
+            "Mädchen Mädchen Müßiggänger Übergrößenträger Schönheitsköniginnen Mädchen Mädchen",
+        );
+        assert_breaks_only_at_spaces(
+            "café déjà vu où français garçon naïveté Être forêt café déjà vu où français",
+        );
+        assert_breaks_only_at_spaces("Łódź zażółć gęślą jaźń Łódź zażółć gęślą jaźń Łódź zażółć");
+        // 結合文字で書いたもの（a + U+0308 など）も、基底の字から切り離さない。
+        assert_breaks_only_at_spaces(
+            "Ma\u{308}dchen Ma\u{308}dchen cafe\u{301} de\u{301}ja\u{300} Ma\u{308}dchen cafe\u{301} de\u{301}ja\u{300}",
+        );
+    }
+
+    #[test]
+    fn cyrillic_and_greek_words_are_not_split() {
+        assert_breaks_only_at_spaces(
+            "Привет мир привет мир Здравствуйте, товарищи! Привет мир привет мир",
+        );
+        assert_breaks_only_at_spaces(
+            "Καλημέρα κόσμε ελληνικά γράμματα Καλημέρα κόσμε ελληνικά γράμματα",
+        );
+    }
+
+    #[test]
+    fn apostrophes_and_quotation_marks_stay_with_their_word() {
+        assert_breaks_only_at_spaces(
+            "I don\u{2019}t know, don\u{2019}t ask; don\u{2019}t tell, don\u{2019}t go, don\u{2019}t stay, they\u{2019}re here",
+        );
+        // 『不思議の国のアリス』の 1 段落目。
+        assert_breaks_only_at_spaces(
+            "Alice was beginning to get very tired of sitting by her sister on the bank, \
+             and of having nothing to do: once or twice she had peeped into the book her \
+             sister was reading, but it had no pictures or conversations in it, \u{201c}and \
+             what is the use of a book,\u{201d} thought Alice \u{201c}without pictures or \
+             conversations?\u{201d}",
+        );
+        // ドイツ語の „…“ と »…«、フランス語の « … »、スウェーデン語の ”…”。
+        assert_breaks_only_at_spaces(
+            "Er sagte \u{201e}Hallo\u{201c} und sie sagte \u{201e}Guten Tag\u{201c} und er \u{bb}Ja\u{ab} sagte",
+        );
+        assert_breaks_only_at_spaces(
+            "Il dit \u{ab}\u{a0}bonjour\u{a0}\u{bb} et elle dit \u{ab} merci \u{bb} puis il partit",
+        );
+        assert_breaks_only_at_spaces(
+            "Hon sa \u{201d}hej\u{201d} och han sa \u{201d}tack\u{201d} medan \u{2019}tis noon",
+        );
+    }
+
+    #[test]
+    fn curly_quotes_around_a_word_keep_its_hyphenation_points() {
+        // 引用符で囲んだ語も、囲まない語と同じところでハイフンを入れて切れる。
+        let hyphenated = |text: &str| {
+            let mut count = 0;
+            for len in (100..=300).step_by(4) {
+                let mut engine = Engine::new();
+                let html = format!(
+                    r#"<html><body><p style="text-indent: 0; text-align: left">{text}</p></body></html>"#
+                );
+                let book = book(vec![html.as_str()], false);
+                let settings = LayoutSettings {
+                    page_width: len as f32 + 40.0,
+                    page_height: 6000.0,
+                    margin: 20.0,
+                    font_size: 24.0,
+                    ..LayoutSettings::default()
+                };
+                let pages = engine.layout(&book, &settings);
+                count += glyphs(&pages[0])
+                    .iter()
+                    .filter(|g| g.annotation && g.ch == '-')
+                    .count();
+            }
+            count
+        };
+        let plain = hyphenated("so the internationalization of everything went on");
+        let quoted =
+            hyphenated("so the \u{201c}internationalization\u{201d} of everything went on");
+        assert!(plain > 0, "the plain word must hyphenate ({plain})");
+        assert!(quoted > 0, "the quoted word must hyphenate ({quoted})");
+    }
+
+    /// 行（縦書きは列）の先頭の字と末尾の字（空白を除く）を、行の長さごとに集めて調べる。
+    fn assert_quotes_follow_kinsoku(text: &str, vertical: bool) {
+        const CLOSING: [char; 4] = ['\u{2019}', '\u{201d}', '\u{bb}', '\u{203a}'];
+        const OPENING: [char; 4] = ['\u{2018}', '\u{201c}', '\u{ab}', '\u{2039}'];
+        let mut breaks = 0;
+        for len in (120..=640).step_by(4) {
+            let lines = paragraph_lines(text, len as f32, vertical);
+            for (i, line) in lines.iter().enumerate() {
+                let chars: Vec<char> = line.iter().map(|(c, _)| *c).filter(|c| *c != ' ').collect();
+                let shown: String = chars.iter().collect();
+                if i > 0 {
+                    breaks += 1;
+                    assert!(
+                        !CLOSING.contains(&chars[0]),
+                        "length {len}: a closing quotation mark heads the line {shown:?}"
+                    );
+                }
+                if i + 1 < lines.len() {
+                    assert!(
+                        !OPENING.contains(chars.last().unwrap()),
+                        "length {len}: an opening quotation mark ends the line {shown:?}"
+                    );
+                }
+            }
+        }
+        assert!(
+            breaks > 40,
+            "the lengths must make lines break ({breaks} breaks)"
+        );
+    }
+
+    #[test]
+    fn quotation_marks_between_japanese_characters_follow_the_kinsoku_table() {
+        let text = "彼は\u{201c}こんにちは\u{201d}と言い、\u{2018}さようなら\u{2019}と答えた。\
+                    \u{201c}ありがとう\u{201d}\u{201c}どういたしまして\u{201d}と二人は笑い、\
+                    \u{ab}はい\u{bb}\u{2039}いいえ\u{203a}と言った。"
+            .repeat(3);
+        assert_quotes_follow_kinsoku(&text, false);
+        assert_quotes_follow_kinsoku(&text, true);
+    }
+
+    #[test]
+    fn quotation_marks_in_the_first_paragraph_of_alice_follow_the_line_rules() {
+        let text = "Alice was beginning to get very tired of sitting by her sister on the bank, \
+             and of having nothing to do: once or twice she had peeped into the book her \
+             sister was reading, but it had no pictures or conversations in it, \u{201c}and \
+             what is the use of a book,\u{201d} thought Alice \u{201c}without pictures or \
+             conversations?\u{201d}";
+        assert_quotes_follow_kinsoku(text, false);
+        // 「” thought Alice」が行頭に来ない。
+        for len in (120..=640).step_by(4) {
+            for line in paragraph_lines(text, len as f32, false) {
+                let shown: String = line.iter().map(|(c, _)| *c).collect();
+                assert!(
+                    !shown.trim_start().starts_with("\u{201d} thought"),
+                    "{len}: {shown:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_word_that_starts_with_an_apostrophe_may_head_a_line() {
+        // `’tis` の ’ は語の字に付いている。行頭禁則の対象にして、前の語を次の行へ送ったり、
+        // 行の長さを超えてぶら下げたりしてはならない。
+        let text = "\u{2019}tis the season, \u{2019}tis the reason, \u{2019}tis the rhyme, \
+                    \u{2019}tis the time, \u{2019}tis here, \u{2019}tis there, \u{2019}tis all";
+        for len in (120..=640).step_by(4) {
+            let mut engine = Engine::new();
+            let html = format!(
+                r#"<html><body><p style="text-indent: 0; text-align: left; hyphens: none">{text}</p></body></html>"#
+            );
+            let book = book(vec![html.as_str()], false);
+            let settings = LayoutSettings {
+                page_width: len as f32 + 40.0,
+                page_height: 6000.0,
+                margin: 20.0,
+                font_size: 24.0,
+                ..LayoutSettings::default()
+            };
+            let pages = engine.layout(&book, &settings);
+            for g in glyphs(&pages[0]) {
+                assert!(
+                    g.x + g.cell_w <= 20.0 + len as f32 + 0.01,
+                    "length {len}: {:?} hangs past the line end ({})",
+                    g.ch,
+                    g.x + g.cell_w
+                );
+            }
+        }
+    }
+
     #[test]
     fn chapters_start_on_new_pages() {
         let mut engine = Engine::new();
