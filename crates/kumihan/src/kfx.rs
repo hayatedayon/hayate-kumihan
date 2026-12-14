@@ -76,6 +76,7 @@ const T_METADATA: u64 = 258;
 const T_STORYLINE: u64 = 259;
 const T_SECTION: u64 = 260;
 const T_ANCHOR: u64 = 266;
+const T_RUBY_READINGS: u64 = 756;
 const T_BOOK_NAVIGATION: u64 = 389;
 const T_BC_RAW_MEDIA: u64 = 417;
 const T_BOOK_METADATA: u64 = 490;
@@ -137,6 +138,9 @@ const F_KEY: u64 = 492;
 const F_CATEGORY: u64 = 495;
 const F_WRITING_MODE: u64 = 560;
 const F_ALT_TEXT: u64 = 584;
+const F_RUBY_GROUP: u64 = 757;
+const F_RUBY_INDEX: u64 = 758;
+const F_RUBY_PARTS: u64 = 759;
 const F_HEADING_LEVEL: u64 = 790;
 
 // Symbol values.
@@ -208,6 +212,14 @@ impl Ion {
     fn as_symbol(&self) -> Option<u64> {
         match self {
             Ion::Symbol(id) => Some(*id),
+            _ => None,
+        }
+    }
+    /// A symbol ID, or an integer that can be one.
+    fn as_id(&self) -> Option<u64> {
+        match self {
+            Ion::Symbol(id) => Some(*id),
+            Ion::Int(v) => u64::try_from(*v).ok(),
             _ => None,
         }
     }
@@ -1153,6 +1165,8 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
 
     // Content entities: name symbol -> text strings.
     let mut contents: HashMap<u64, Vec<String>> = HashMap::new();
+    // Ruby readings by group symbol -> reading index -> text.
+    let mut rubies: HashMap<u64, HashMap<i64, String>> = HashMap::new();
     // Styles by name symbol.
     let mut styles: HashMap<u64, KfxStyle> = HashMap::new();
     // Storylines by story name symbol.
@@ -1289,6 +1303,27 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
                         }
                     }
                     contents.insert(name, texts);
+                }
+            }
+            T_RUBY_READINGS => {
+                let Some(group) = value.field(F_RUBY_GROUP).and_then(Ion::as_id) else {
+                    continue;
+                };
+                let readings = rubies.entry(group).or_default();
+                if let Some(list) = value.field(F_CONTENT_LIST).and_then(Ion::as_list) {
+                    for item in list {
+                        let (Some(index), Some(text)) = (
+                            item.field(F_RUBY_INDEX).and_then(Ion::as_int),
+                            item.field(F_CONTENT).and_then(Ion::as_str),
+                        ) else {
+                            continue;
+                        };
+                        total_text += text.len();
+                        if total_text > MAX_TEXT_BYTES {
+                            return Err(Error::limit_exceeded("kfx text size"));
+                        }
+                        readings.insert(index, text.to_string());
+                    }
                 }
             }
             T_STYLE => {
@@ -1472,6 +1507,7 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
         let mut render = ChapterRender {
             contents: &contents,
             anchors: &anchors,
+            rubies: &rubies,
             resource_paths: &resource_paths,
             element_chapter: &mut element_chapter,
             chapter_index,
@@ -1668,13 +1704,50 @@ impl Inline {
     }
 }
 
-/// A style event: a range of positions with a style class
-/// and/or a link target.
+/// What a style event puts on its range of positions.
+#[derive(Clone)]
+enum Mark {
+    /// A link, as an `<a href>`.
+    Link(String),
+    /// A style class, as a `<span>`.
+    Style(u64),
+    /// A reading over the range, as `<ruby>`.
+    Ruby(String),
+}
+
+impl Mark {
+    /// Outer to inner: a link wraps a style, which wraps a
+    /// ruby when they start together.
+    fn rank(&self) -> u8 {
+        match self {
+            Mark::Link(_) => 0,
+            Mark::Style(_) => 1,
+            Mark::Ruby(_) => 2,
+        }
+    }
+
+    fn open(&self) -> String {
+        match self {
+            Mark::Link(uri) => format!("<a href=\"{}\">", escape_html(uri)),
+            Mark::Style(style) => format!("<span class=\"kfx-s{style}\">"),
+            Mark::Ruby(_) => "<ruby>".to_string(),
+        }
+    }
+
+    fn close(&self) -> String {
+        match self {
+            Mark::Link(_) => "</a>".to_string(),
+            Mark::Style(_) => "</span>".to_string(),
+            Mark::Ruby(reading) => format!("<rt>{}</rt></ruby>", escape_html(reading)),
+        }
+    }
+}
+
+/// A style event: a range of positions and what it puts there.
 struct Event {
     offset: usize,
     length: usize,
-    style: Option<u64>,
-    uri: Option<String>,
+    mark: Mark,
 }
 
 /// The XHTML of one item's own inline content, and whether it
@@ -1693,6 +1766,8 @@ struct Text {
 struct ChapterRender<'a> {
     contents: &'a HashMap<u64, Vec<String>>,
     anchors: &'a HashMap<u64, String>,
+    /// Ruby readings: group symbol -> reading index -> text.
+    rubies: &'a HashMap<u64, HashMap<i64, String>>,
     resource_paths: &'a HashMap<u64, String>,
     element_chapter: &'a mut HashMap<i64, usize>,
     chapter_index: usize,
@@ -1719,35 +1794,139 @@ fn chapter_relative(path: &str) -> &str {
         .unwrap_or(path)
 }
 
-/// `inline` with the style events applied as spans and
-/// anchors. An event that starts inside the one before it is
-/// left out.
-fn apply_events(inline: &Inline, mut events: Vec<Event>) -> String {
-    if events.is_empty() {
-        return inline.html(0, inline.len());
+/// How many elements one text may have open at once.
+const MAX_EVENT_DEPTH: usize = 64;
+
+/// A range of positions that is still to be opened.
+struct Span {
+    start: usize,
+    end: usize,
+    mark: Mark,
+}
+
+impl Span {
+    /// The order of opening: earlier first, then the longer
+    /// (the one that contains the other), then outer marks
+    /// before inner ones.
+    fn order(&self) -> (usize, usize, u8) {
+        (self.start, usize::MAX - self.end, self.mark.rank())
     }
-    events.sort_by_key(|event| event.offset);
+}
+
+/// Put `span` into `pending`, which is sorted so the span to
+/// open next is last.
+fn enqueue(pending: &mut Vec<Span>, span: Span) {
+    let key = span.order();
+    let at = pending.partition_point(|other| other.order() > key);
+    pending.insert(at, span);
+}
+
+/// `inline` with the style events applied as nested links,
+/// spans and ruby. Events whose ranges cross are cut where
+/// the inner one ends so the markup stays nested: a link or
+/// style is cut around a ruby (a reading is never split), and
+/// of two crossing ruby the later one stops where the earlier
+/// ends.
+fn apply_events(inline: &Inline, events: Vec<Event>) -> String {
+    let len = inline.len();
+    let mut pending: Vec<Span> = Vec::new();
+    for event in events {
+        if event.offset < len {
+            let end = event.offset.saturating_add(event.length).min(len);
+            enqueue(
+                &mut pending,
+                Span {
+                    start: event.offset,
+                    end,
+                    mark: event.mark,
+                },
+            );
+        }
+    }
+    if pending.is_empty() {
+        return inline.html(0, len);
+    }
+    // Opened elements and where each closes, innermost last.
+    let mut open: Vec<Span> = Vec::new();
+    // Cuts make more spans; this keeps the work in proportion
+    // to the events given.
+    let mut budget = pending.len().saturating_mul(4).saturating_add(64);
     let mut out = String::new();
     let mut pos = 0usize;
-    for event in events {
-        if event.offset < pos || event.offset >= inline.len() {
+    // Close what ends at or before `at`.
+    fn close_until(
+        inline: &Inline,
+        open: &mut Vec<Span>,
+        out: &mut String,
+        pos: &mut usize,
+        at: usize,
+    ) {
+        while let Some(top) = open.last() {
+            if top.end > at {
+                break;
+            }
+            out.push_str(&inline.html(*pos, top.end));
+            *pos = top.end;
+            out.push_str(&top.mark.close());
+            open.pop();
+        }
+    }
+    while let Some(mut span) = pending.pop() {
+        close_until(inline, &mut open, &mut out, &mut pos, span.start);
+        if span.end <= span.start {
             continue;
         }
-        let end = event.offset.saturating_add(event.length).min(inline.len());
-        out.push_str(&inline.html(pos, event.offset));
-        let inner = inline.html(event.offset, end);
-        match (event.style, event.uri) {
-            (_, Some(uri)) => {
-                out.push_str(&format!("<a href=\"{}\">{inner}</a>", escape_html(&uri)));
-            }
-            (Some(style), None) => {
-                out.push_str(&format!("<span class=\"kfx-s{style}\">{inner}</span>"));
-            }
-            (None, None) => out.push_str(&inner),
+        if open.len() >= MAX_EVENT_DEPTH || budget == 0 {
+            continue;
         }
-        pos = end;
+        // The elements still open end inside `span` when they
+        // end before it does.
+        while let Some(top) = open.last() {
+            if top.end >= span.end {
+                break;
+            }
+            let is_ruby = matches!(span.mark, Mark::Ruby(_));
+            let top_is_ruby = matches!(top.mark, Mark::Ruby(_));
+            if is_ruby && !top_is_ruby {
+                // Close the link or style where the ruby
+                // starts and open its rest inside the ruby.
+                out.push_str(&inline.html(pos, span.start));
+                pos = span.start;
+                let Some(top) = open.pop() else { break };
+                out.push_str(&top.mark.close());
+                enqueue(
+                    &mut pending,
+                    Span {
+                        start: span.start,
+                        end: top.end,
+                        mark: top.mark,
+                    },
+                );
+            } else if is_ruby {
+                span.end = top.end;
+                break;
+            } else {
+                let rest = Span {
+                    start: top.end,
+                    end: span.end,
+                    mark: span.mark.clone(),
+                };
+                span.end = top.end;
+                enqueue(&mut pending, rest);
+                break;
+            }
+        }
+        if span.end <= span.start {
+            continue;
+        }
+        budget -= 1;
+        out.push_str(&inline.html(pos, span.start));
+        pos = span.start;
+        out.push_str(&span.mark.open());
+        open.push(span);
     }
-    out.push_str(&inline.html(pos, inline.len()));
+    close_until(inline, &mut open, &mut out, &mut pos, usize::MAX);
+    out.push_str(&inline.html(pos, len));
     out
 }
 
@@ -1762,23 +1941,83 @@ impl ChapterRender<'_> {
         !self.exceeded
     }
 
-    fn events(&self, item: &Ion) -> Vec<Event> {
+    /// The style events of an item. A ruby reading is text
+    /// the page shows, so it counts toward the text limit; one
+    /// that would go over is left out.
+    fn events(&mut self, item: &Ion) -> Vec<Event> {
         let mut events = Vec::new();
-        if let Some(list) = item.field(F_STYLE_EVENTS).and_then(Ion::as_list) {
-            for event in list {
-                let offset = event.field(F_OFFSET).and_then(Ion::as_int).unwrap_or(0);
-                let length = event.field(F_LENGTH).and_then(Ion::as_int).unwrap_or(0);
-                if offset < 0 || length <= 0 {
-                    continue;
+        let Some(list) = item.field(F_STYLE_EVENTS).and_then(Ion::as_list) else {
+            return events;
+        };
+        for event in list {
+            let offset = event.field(F_OFFSET).and_then(Ion::as_int).unwrap_or(0);
+            let length = event.field(F_LENGTH).and_then(Ion::as_int).unwrap_or(0);
+            if offset < 0 || length <= 0 {
+                continue;
+            }
+            let (offset, length) = (offset as usize, length as usize);
+            if let Some(uri) = event
+                .field(F_LINK_TO)
+                .and_then(Ion::as_symbol)
+                .and_then(|anchor| self.anchors.get(&anchor).cloned())
+            {
+                events.push(Event {
+                    offset,
+                    length,
+                    mark: Mark::Link(uri),
+                });
+            }
+            if let Some(style) = event.field(F_STYLE).and_then(Ion::as_symbol) {
+                events.push(Event {
+                    offset,
+                    length,
+                    mark: Mark::Style(style),
+                });
+            }
+            let Some(readings) = event
+                .field(F_RUBY_GROUP)
+                .and_then(Ion::as_id)
+                .and_then(|group| self.rubies.get(&group))
+            else {
+                continue;
+            };
+            // One reading for the whole range, or one for each
+            // part of it (a part's offset counts from the
+            // start of the range).
+            let mut wanted: Vec<(usize, usize, &String)> = Vec::new();
+            if let Some(parts) = event.field(F_RUBY_PARTS).and_then(Ion::as_list) {
+                for part in parts {
+                    let (Some(at), Some(len), Some(reading)) = (
+                        part.field(F_OFFSET).and_then(Ion::as_int),
+                        part.field(F_LENGTH).and_then(Ion::as_int),
+                        part.field(F_RUBY_INDEX)
+                            .and_then(Ion::as_int)
+                            .and_then(|index| readings.get(&index)),
+                    ) else {
+                        continue;
+                    };
+                    if at < 0 || len <= 0 {
+                        continue;
+                    }
+                    wanted.push((offset.saturating_add(at as usize), len as usize, reading));
+                }
+            } else if let Some(reading) = event
+                .field(F_RUBY_INDEX)
+                .and_then(Ion::as_int)
+                .and_then(|index| readings.get(&index))
+            {
+                wanted.push((offset, length, reading));
+            }
+            for (offset, length, reading) in wanted {
+                self.text_bytes = self.text_bytes.saturating_add(reading.len());
+                if self.text_bytes > self.text_limit {
+                    self.exceeded = true;
+                    return events;
                 }
                 events.push(Event {
-                    offset: offset as usize,
-                    length: length as usize,
-                    style: event.field(F_STYLE).and_then(Ion::as_symbol),
-                    uri: event
-                        .field(F_LINK_TO)
-                        .and_then(Ion::as_symbol)
-                        .and_then(|anchor| self.anchors.get(&anchor).cloned()),
+                    offset,
+                    length,
+                    mark: Mark::Ruby(reading.clone()),
                 });
             }
         }
@@ -3150,11 +3389,341 @@ mod tests {
         assert!(text.contains("直接の文字列"), "{text}");
     }
 
+    fn ruby_event(offset: i64, length: i64, index: Option<i64>) -> Vec<u8> {
+        let mut fields = vec![
+            (F_OFFSET, ion_int(offset)),
+            (F_LENGTH, ion_int(length)),
+            (F_RUBY_GROUP, ion_sym(855)),
+        ];
+        if let Some(index) = index {
+            fields.push((F_RUBY_INDEX, ion_int(index)));
+        }
+        ion_struct(&fields)
+    }
+
+    fn link_event(offset: i64, length: i64) -> Vec<u8> {
+        ion_struct(&[
+            (F_OFFSET, ion_int(offset)),
+            (F_LENGTH, ion_int(length)),
+            (F_LINK_TO, ion_sym(856)),
+        ])
+    }
+
+    fn ruby_fixture() -> Vec<u8> {
+        let paragraph = |id: i64, text: &str, events: Vec<Vec<u8>>| {
+            ion_struct(&[
+                (F_ID, ion_int(id)),
+                (F_TYPE, ion_sym(SYM_TEXT)),
+                (F_CONTENT, ion_str(text)),
+                (F_STYLE_EVENTS, ion_list(&events)),
+            ])
+        };
+        let part = |offset: i64, length: i64, index: i64| {
+            ion_struct(&[
+                (F_OFFSET, ion_int(offset)),
+                (F_LENGTH, ion_int(length)),
+                (F_RUBY_INDEX, ion_int(index)),
+            ])
+        };
+        // A ruby event with a reading for each part: the part
+        // offsets count from the start of the event's range.
+        let parted = ion_struct(&[
+            (F_OFFSET, ion_int(0)),
+            (F_LENGTH, ion_int(3)),
+            (F_RUBY_GROUP, ion_sym(855)),
+            (F_RUBY_PARTS, ion_list(&[part(0, 1, 2), part(1, 2, 3)])),
+        ]);
+        let styled = ion_struct(&[
+            (F_OFFSET, ion_int(0)),
+            (F_LENGTH, ion_int(2)),
+            (F_STYLE, ion_sym(857)),
+            (F_RUBY_GROUP, ion_sym(855)),
+            (F_RUBY_INDEX, ion_int(1)),
+        ]);
+        let items = vec![
+            // One reading over the whole range.
+            paragraph(901, "漢字を読む", vec![ruby_event(0, 2, Some(1))]),
+            // One reading for each part of the range.
+            paragraph(902, "東京都へ", vec![parted]),
+            // A style and a reading on one range.
+            paragraph(903, "漢字を読む", vec![styled]),
+            // A reading inside a link.
+            paragraph(
+                904,
+                "漢字を読む",
+                vec![link_event(0, 4), ruby_event(0, 2, Some(1))],
+            ),
+            // A link that ends inside a reading, and a link that
+            // starts inside one.
+            paragraph(
+                905,
+                "あいうえおか",
+                vec![link_event(0, 3), ruby_event(1, 4, Some(1))],
+            ),
+            paragraph(
+                906,
+                "あいうえおか",
+                vec![ruby_event(0, 3, Some(1)), link_event(2, 3)],
+            ),
+            // A reading with markup characters.
+            paragraph(907, "文字", vec![ruby_event(0, 2, Some(4))]),
+            // A reading that is not in the book, a range past the
+            // end, and a range of no length.
+            paragraph(
+                908,
+                "読み",
+                vec![
+                    ruby_event(0, 1, Some(99)),
+                    ruby_event(5, 2, Some(1)),
+                    ruby_event(0, 0, Some(1)),
+                ],
+            ),
+        ];
+        let mut entities = image_book_entities();
+        entities[2] = entity(
+            853,
+            T_STORYLINE,
+            ion_struct(&[
+                (F_STORY_NAME, ion_sym(853)),
+                (F_CONTENT_LIST, ion_list(&items)),
+            ]),
+        );
+        let reading = |index: i64, text: &str| {
+            ion_struct(&[
+                (F_ID, ion_int(900 + index)),
+                (F_TYPE, ion_sym(SYM_TEXT)),
+                (F_RUBY_INDEX, ion_int(index)),
+                (F_CONTENT, ion_str(text)),
+            ])
+        };
+        entities.extend([
+            entity(
+                855,
+                T_RUBY_READINGS,
+                ion_struct(&[
+                    (F_RUBY_GROUP, ion_sym(855)),
+                    (
+                        F_CONTENT_LIST,
+                        ion_list(&[
+                            reading(1, "かんじ"),
+                            reading(2, "と"),
+                            reading(3, "きょうと"),
+                            reading(4, "<&>"),
+                        ]),
+                    ),
+                ]),
+            ),
+            entity(
+                856,
+                T_ANCHOR,
+                ion_struct(&[
+                    (F_ANCHOR_NAME, ion_sym(856)),
+                    (F_URI, ion_str("https://example.com/")),
+                ]),
+            ),
+        ]);
+        container(
+            &["c0", "story_c0", "content_1", "ruby_1", "anchor_1"],
+            entities,
+            false,
+        )
+    }
+
+    #[test]
+    fn ruby_readings_become_ruby_elements() {
+        let book = parse_kfx_book(&ruby_fixture()).unwrap();
+        let xhtml = &book.chapters[0].xhtml;
+        let link = "<a href=\"https://example.com/\">";
+        // The reading over the whole range.
+        assert!(
+            xhtml.contains("<p><ruby>漢字<rt>かんじ</rt></ruby>を読む</p>"),
+            "{xhtml}"
+        );
+        // A reading for each part.
+        assert!(
+            xhtml.contains("<p><ruby>東<rt>と</rt></ruby><ruby>京都<rt>きょうと</rt></ruby>へ</p>"),
+            "{xhtml}"
+        );
+        // A style and a reading on the same range: the style
+        // wraps the reading.
+        assert!(
+            xhtml.contains(
+                "<p><span class=\"kfx-s857\"><ruby>漢字<rt>かんじ</rt></ruby></span>を読む</p>"
+            ),
+            "{xhtml}"
+        );
+        // A reading inside a link.
+        assert!(
+            xhtml.contains(&format!(
+                "<p>{link}<ruby>漢字<rt>かんじ</rt></ruby>を読</a>む</p>"
+            )),
+            "{xhtml}"
+        );
+        // A link that ends inside the reading is cut around it:
+        // the reading is whole, the link is on both sides.
+        assert!(
+            xhtml.contains(&format!(
+                "<p>{link}あ</a><ruby>{link}いう</a>えお<rt>かんじ</rt></ruby>か</p>"
+            )),
+            "{xhtml}"
+        );
+        assert!(
+            xhtml.contains(&format!(
+                "<p><ruby>あい{link}う</a><rt>かんじ</rt></ruby>{link}えお</a>か</p>"
+            )),
+            "{xhtml}"
+        );
+        // Markup in a reading is escaped.
+        assert!(
+            xhtml.contains("<p><ruby>文字<rt>&lt;&amp;&gt;</rt></ruby></p>"),
+            "{xhtml}"
+        );
+        // Unknown readings, a range past the end and a range of
+        // no length leave the text as it is.
+        assert!(xhtml.contains("<p>読み</p>"), "{xhtml}");
+        // The readings are not text of the line.
+        let text = crate::book::chapter_plain_text(&book.chapters[0]);
+        assert!(text.contains("漢字を読む"), "{text}");
+        assert!(!text.contains("かんじ"), "{text}");
+    }
+
+    #[test]
+    fn crossing_events_always_nest() {
+        // Every pair of ranges over six characters, as a link
+        // and a style and a reading: the markup must stay
+        // balanced and keep the text in order.
+        let inline = {
+            let mut inline = Inline::default();
+            inline.push_text("あいうえおか");
+            inline
+        };
+        let mark = |kind: u8| match kind {
+            0 => Mark::Link("x".to_string()),
+            1 => Mark::Style(1),
+            _ => Mark::Ruby("r".to_string()),
+        };
+        for a in 0..3u8 {
+            for b in 0..3u8 {
+                for (s1, l1) in [(0, 3), (1, 3), (2, 4), (0, 6)] {
+                    for (s2, l2) in [(0, 2), (1, 4), (2, 3), (3, 3), (5, 1)] {
+                        let html = apply_events(
+                            &inline,
+                            vec![
+                                Event {
+                                    offset: s1,
+                                    length: l1,
+                                    mark: mark(a),
+                                },
+                                Event {
+                                    offset: s2,
+                                    length: l2,
+                                    mark: mark(b),
+                                },
+                            ],
+                        );
+                        let plain = html
+                            .replace("<rt>r</rt>", "")
+                            .replace("<a href=\"x\">", "")
+                            .replace("</a>", "")
+                            .replace("<span class=\"kfx-s1\">", "")
+                            .replace("</span>", "")
+                            .replace("<ruby>", "")
+                            .replace("</ruby>", "");
+                        assert_eq!(plain, "あいうえおか", "{html}");
+                        let mut depth: Vec<&str> = Vec::new();
+                        let mut rest = html.as_str();
+                        while let Some(at) = rest.find('<') {
+                            let tag_end = rest[at..].find('>').unwrap() + at;
+                            let tag = &rest[at + 1..tag_end];
+                            rest = &rest[tag_end + 1..];
+                            if tag == "rt" || tag == "/rt" {
+                                continue;
+                            }
+                            if let Some(name) = tag.strip_prefix('/') {
+                                assert_eq!(depth.pop(), Some(name), "{html}");
+                            } else {
+                                depth.push(tag.split(' ').next().unwrap());
+                            }
+                        }
+                        assert!(depth.is_empty(), "{html}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn many_crossing_events_stay_bounded() {
+        let mut inline = Inline::default();
+        inline.push_text(&"あ".repeat(2_000));
+        let events: Vec<Event> = (0..20_000usize)
+            .map(|i| Event {
+                offset: i % 1_900,
+                length: 1 + (i * 7) % 900,
+                mark: match i % 3 {
+                    0 => Mark::Link("x".to_string()),
+                    1 => Mark::Style(1),
+                    _ => Mark::Ruby("r".to_string()),
+                },
+            })
+            .collect();
+        let count = events.len();
+        let html = apply_events(&inline, events);
+        // The text is all there, and the markup is a few times
+        // the events at most (the work is capped), not their
+        // square.
+        assert_eq!(html.matches('あ').count(), 2_000);
+        assert!(
+            html.matches("</").count() <= count * 4 + 64 + 2_000,
+            "{}",
+            html.len()
+        );
+    }
+
+    #[test]
+    fn ruby_readings_are_counted_against_the_limit() {
+        let contents = HashMap::new();
+        let anchors = HashMap::new();
+        let rubies = HashMap::from([(855u64, HashMap::from([(1i64, "かんじ".to_string())]))]);
+        let resources = HashMap::new();
+        let mut element_chapter = HashMap::new();
+        let item = parse_ion(&ion_struct(&[
+            (F_TYPE, ion_sym(SYM_TEXT)),
+            (F_CONTENT, ion_str("漢字")),
+            (F_STYLE_EVENTS, ion_list(&[ruby_event(0, 2, Some(1))])),
+        ]))
+        .unwrap();
+        // The text takes 6 bytes and a reading 9: room for two
+        // lines but not a third.
+        let mut render = ChapterRender {
+            contents: &contents,
+            anchors: &anchors,
+            rubies: &rubies,
+            resource_paths: &resources,
+            element_chapter: &mut element_chapter,
+            chapter_index: 0,
+            images: Vec::new(),
+            text_bytes: 0,
+            text_limit: 40,
+            exceeded: false,
+        };
+        let mut out = String::new();
+        for _ in 0..2 {
+            render.item(&item, 0, &mut out);
+        }
+        assert!(!render.exceeded);
+        assert_eq!(out.matches("<rt>").count(), 2);
+        render.item(&item, 0, &mut out);
+        assert!(render.exceeded);
+        assert_eq!(out.matches("<rt>").count(), 2);
+    }
+
     #[test]
     fn text_is_counted_against_the_limit_every_time_it_is_shown() {
         let contents: HashMap<u64, Vec<String>> =
             HashMap::from([(854, vec!["あいうえお".to_string()])]);
         let anchors = HashMap::new();
+        let rubies = HashMap::new();
         let resources = HashMap::new();
         let mut element_chapter = HashMap::new();
         let item = ion_struct(&[
@@ -3169,6 +3738,7 @@ mod tests {
         let mut render = ChapterRender {
             contents: &contents,
             anchors: &anchors,
+            rubies: &rubies,
             resource_paths: &resources,
             element_chapter: &mut element_chapter,
             chapter_index: 0,
@@ -3382,6 +3952,7 @@ mod tests {
             image_fixture(),
             fixed_layout_fixture(),
             mixed_text_fixture(),
+            ruby_fixture(),
         ];
         let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut next = move || {
