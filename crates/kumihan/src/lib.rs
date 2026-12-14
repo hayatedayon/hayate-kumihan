@@ -303,17 +303,24 @@ pub enum LayoutWarningKind {
     /// it), so its place holds a single page that says so and the
     /// other chapters are laid out as usual.
     ///
-    /// The notice comes from the call that failed. The replacement
-    /// page is kept in the layout cache like any other chapter, so a
-    /// later call with the same book and settings returns it from
-    /// the cache without a new notice (unlike
-    /// [`LimitReached`](Self::LimitReached)). Changing a setting that
+    /// The replacement page is kept in the layout cache like any other
+    /// chapter, and a later call that returns it from the cache notes it
+    /// again, so a notice is not lost when an earlier call has already handed
+    /// it over (the same as [`LimitReached`](Self::LimitReached)). A notice
+    /// that has not been taken yet is not added twice. Changing a setting that
     /// is part of the cache key typesets the chapter again.
+    ///
+    /// [`LayoutWarning::message`] of this kind is the text of the panic. It
+    /// can hold a piece of the book's content, so do not show it to the user
+    /// or send it anywhere as it is.
     ChapterFailed,
 }
 
 /// A notice about a layout result that was returned but is not
 /// complete. Read them with [`Engine::take_layout_warnings`].
+///
+/// The engine keeps at most 256 notices that have not been taken; past that,
+/// the oldest are dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LayoutWarning {
@@ -428,11 +435,17 @@ pub(crate) struct FontAlias {
 }
 
 /// キャッシュに入れる章。上限で途中までになった章は、どの上限かも一緒に持ち、
+/// 組版が落ちて代わりの表示になった章は、その知らせの文面を持ち、
 /// キャッシュから返すときにも、組んだときと同じ知らせを出せるようにする。
 struct CachedChapter {
     pages: std::sync::Arc<Vec<Page>>,
     cut: Option<layout::LayoutCeiling>,
+    /// 組版が落ちたときの `ChapterFailed` の知らせの文面。
+    failure: Option<String>,
 }
+
+/// `Engine` が持つ知らせの個数の上限。取り出されないまま超えたら、古いものから捨てる。
+const MAX_LAYOUT_WARNINGS: usize = 256;
 
 /// ページが持つ復号済みの画像の画素データの合計（同じ画像は 1 回だけ数える）。
 fn cached_image_bytes_of(pages: &[Page]) -> usize {
@@ -994,7 +1007,7 @@ impl Engine {
             for (chapter_index, outcome) in misses.iter().zip(results) {
                 if let Some(outcome) = outcome {
                     self.note_cut(*chapter_index, outcome.cut);
-                    self.insert_cached_chapter(book_fp, settings, *chapter_index, outcome);
+                    self.insert_cached_chapter(book_fp, settings, *chapter_index, outcome, None);
                 }
             }
         }
@@ -1122,6 +1135,7 @@ impl Engine {
         settings: &LayoutSettings,
         chapter_index: usize,
         outcome: layout::LayoutOutcome,
+        failure: Option<String>,
     ) {
         let layout::LayoutOutcome { pages, cut } = outcome;
         // Bound the cache: a long reading session across many
@@ -1146,6 +1160,7 @@ impl Engine {
                 CachedChapter {
                     pages: std::sync::Arc::new(pages),
                     cut,
+                    failure,
                 },
             );
         }
@@ -1232,9 +1247,11 @@ impl Engine {
         self.ensure_book_fonts(book);
         let key = self.chapter_cache_key(book_key, settings, chapter_index);
         if let Some(cached) = self.chapter_cache.get(&key) {
-            let (pages, cut) = ((*cached.pages).clone(), cached.cut);
+            let (pages, cut, failure) =
+                ((*cached.pages).clone(), cached.cut, cached.failure.clone());
             // キャッシュから返すときも、組んだときと同じ知らせを出す。
             self.note_cut(chapter_index, cut);
+            self.note_failure(chapter_index, failure);
             return Ok(pages);
         }
         // 1 つの章の組版が落ちても、本全体を 0 ページにしない。落ちた章は
@@ -1248,28 +1265,26 @@ impl Engine {
                 &self.font_aliases,
             )
         }));
-        let outcome = match laid_out {
+        let (outcome, failure) = match laid_out {
             Ok(outcome) => {
                 self.note_cut(chapter_index, outcome.cut);
-                outcome
+                (outcome, None)
             }
             Err(payload) => {
-                self.layout_warnings.push(LayoutWarning {
-                    kind: LayoutWarningKind::ChapterFailed,
-                    chapter_index: Some(chapter_index),
-                    message: format!(
-                        "layout_chapter {chapter_index}: {}",
-                        epub::panic_message(payload.as_ref())
-                    ),
-                });
-                layout::LayoutOutcome {
+                let message = format!(
+                    "layout_chapter {chapter_index}: {}",
+                    epub::panic_message(payload.as_ref())
+                );
+                self.note_failure(chapter_index, Some(message.clone()));
+                let outcome = layout::LayoutOutcome {
                     pages: self.unavailable_chapter_pages(book, chapter_index, settings),
                     cut: None,
-                }
+                };
+                (outcome, Some(message))
             }
         };
         let pages = outcome.pages.clone();
-        self.insert_cached_chapter(book_key, settings, chapter_index, outcome);
+        self.insert_cached_chapter(book_key, settings, chapter_index, outcome, failure);
         Ok(pages)
     }
 
@@ -1299,8 +1314,32 @@ impl Engine {
             chapter_index: Some(chapter_index),
             message,
         };
-        if !self.layout_warnings.contains(&warning) {
-            self.layout_warnings.push(warning);
+        self.push_warning(warning);
+    }
+
+    /// 章の組版が落ちて代わりの表示になったことを、`take_layout_warnings` で取れる知らせに入れる。
+    /// `note_cut` と同じく、まだ取り出されていない同じ知らせは重ねない。
+    fn note_failure(&mut self, chapter_index: usize, message: Option<String>) {
+        let Some(message) = message else {
+            return;
+        };
+        self.push_warning(LayoutWarning {
+            kind: LayoutWarningKind::ChapterFailed,
+            chapter_index: Some(chapter_index),
+            message,
+        });
+    }
+
+    /// 知らせを足す。同じ知らせが取り出されずに残っていれば足さず、
+    /// 個数が `MAX_LAYOUT_WARNINGS` を超えたら古いものから捨てる。
+    fn push_warning(&mut self, warning: LayoutWarning) {
+        if self.layout_warnings.contains(&warning) {
+            return;
+        }
+        self.layout_warnings.push(warning);
+        if self.layout_warnings.len() > MAX_LAYOUT_WARNINGS {
+            let excess = self.layout_warnings.len() - MAX_LAYOUT_WARNINGS;
+            self.layout_warnings.drain(..excess);
         }
     }
 
@@ -5542,8 +5581,32 @@ mod coverage_tests {
         assert!(page_text(&pages[1..2]).contains("二つ目"));
         assert!(page_text(&pages[2..]).contains("三つ目"));
         // 同じ設定で組み直しても、代わりの表示は変わらない（キャッシュされる）。
+        // 先に取り出した知らせも、キャッシュから返すときにもう一度出る。
         let again = engine.layout(&book, &settings).unwrap();
         assert_eq!(again.len(), 3);
+        assert_eq!(engine.take_layout_warnings(), warnings);
+        assert!(engine.take_layout_warnings().is_empty());
+        // 取り出さずに返し続けても、同じ知らせは重ならない。
+        for _ in 0..3 {
+            engine.layout(&book, &settings).unwrap();
+            engine.layout_chapter(&book, 0, &settings).unwrap();
+        }
+        assert_eq!(engine.take_layout_warnings(), warnings);
+    }
+
+    /// 取り出されない知らせは 256 個までで、超えたら古いものから捨てる。
+    #[test]
+    fn layout_warnings_keep_the_newest_256() {
+        let mut engine = Engine::new();
+        for i in 0..300 {
+            engine.note_failure(i, Some(format!("layout_chapter {i}: boom")));
+        }
+        // 同じ知らせは重ならない
+        engine.note_failure(299, Some("layout_chapter 299: boom".to_string()));
+        let warnings = engine.take_layout_warnings();
+        assert_eq!(warnings.len(), MAX_LAYOUT_WARNINGS);
+        assert_eq!(warnings[0].chapter_index, Some(44));
+        assert_eq!(warnings[255].chapter_index, Some(299));
         assert!(engine.take_layout_warnings().is_empty());
     }
 
