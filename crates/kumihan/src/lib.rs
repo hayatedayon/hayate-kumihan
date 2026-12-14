@@ -1156,13 +1156,16 @@ impl Engine {
         &self.limits
     }
 
-    /// What the engine holds right now: the layout cache and the
-    /// registered embedded fonts.
+    /// What the engine holds right now: the layout cache, the
+    /// registered embedded fonts and the glyph images that renderers drew.
     pub fn stats(&self) -> EngineStats {
+        let (glyph_cache_images, glyph_cache_bytes) = self.fonts.glyph_cache_size();
         EngineStats {
             cached_chapters: self.chapter_cache.len(),
             cached_pages: self.cached_page_total,
             embedded_fonts: self.loaded_fonts.len(),
+            glyph_cache_images,
+            glyph_cache_bytes,
         }
     }
 
