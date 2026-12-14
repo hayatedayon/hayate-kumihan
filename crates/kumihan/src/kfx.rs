@@ -157,9 +157,15 @@ const SYM_FOOTNOTE: u64 = 281;
 const SYM_FIGURE: u64 = 282;
 const SYM_INLINE: u64 = 283;
 const SYM_TOC: u64 = 212;
-const SYM_RTL: u64 = 377;
+/// The page direction (field 192 of the document data) that
+/// turns pages right to left. 376 turns them left to right,
+/// and 377 is not read as a direction. The meaning of 375 is
+/// inferred, not documented. The direction of vertical text
+/// comes from the writing mode, not from this field.
+const SYM_PAGE_RTL: u64 = 375;
 const SYM_BOLD: u64 = 361;
 const SYM_ITALIC: u64 = 362;
+/// Horizontal writing (field 560); 559 is vertical writing.
 const SYM_HORIZONTAL_TB: u64 = 557;
 const UNIT_EM: u64 = 308;
 const UNIT_REM: u64 = 505;
@@ -1259,7 +1265,7 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
                     }
                 }
                 if entity.typ == T_DOCUMENT_DATA {
-                    if value.field(F_DIRECTION).and_then(Ion::as_symbol) == Some(SYM_RTL) {
+                    if value.field(F_DIRECTION).and_then(Ion::as_symbol) == Some(SYM_PAGE_RTL) {
                         book.page_progression = PageProgressionDirection::Rtl;
                     }
                     if let Some(mode) = value.field(F_WRITING_MODE).and_then(Ion::as_symbol) {
@@ -3782,6 +3788,45 @@ mod tests {
             chapter_anchors.contains_key("kfx-950"),
             "{chapter_anchors:?}"
         );
+    }
+
+    /// A book whose document data has the page direction
+    /// `direction` and the writing mode `mode`.
+    fn direction_book(direction: u64, mode: u64) -> Book {
+        let mut entities = image_book_entities();
+        entities.push(entity(
+            880,
+            T_DOCUMENT_DATA,
+            ion_struct(&[
+                (F_DIRECTION, ion_sym(direction)),
+                (F_WRITING_MODE, ion_sym(mode)),
+            ]),
+        ));
+        let data = container(
+            &["c0", "story_c0", "content_1", "img_a", "img_b", "img_c"],
+            entities,
+            false,
+        );
+        parse_kfx_book(&data).unwrap()
+    }
+
+    #[test]
+    fn page_direction_follows_the_document_data() {
+        // 375 turns pages right to left even with horizontal text.
+        let book = direction_book(375, 557);
+        assert_eq!(book.page_progression, PageProgressionDirection::Rtl);
+        assert!(!book.vertical);
+        // 376 with horizontal text turns them left to right.
+        let book = direction_book(376, 557);
+        assert_eq!(book.page_progression, PageProgressionDirection::Ltr);
+        // Vertical text turns right to left whatever the
+        // direction says.
+        let book = direction_book(376, 559);
+        assert_eq!(book.page_progression, PageProgressionDirection::Rtl);
+        assert!(book.vertical);
+        // 377 is not read as a direction.
+        let book = direction_book(377, 557);
+        assert_eq!(book.page_progression, PageProgressionDirection::Ltr);
     }
 
     #[test]
