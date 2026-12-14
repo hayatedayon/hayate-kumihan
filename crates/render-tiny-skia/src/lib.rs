@@ -428,73 +428,88 @@ fn layer_pixels(pixmap: &tiny_skia::Pixmap) -> Vec<[u8; 4]> {
         .collect()
 }
 
+/// Blur `pixels` (straight RGBA, `w` × `h`) with two box passes in each
+/// direction, which approximates a Gaussian well enough for shadows and
+/// `filter: blur()`.
+///
+/// The cost is `w × h`, whatever the radius: every window is the previous one
+/// with one pixel added and one taken away, and the sums are integers, so the
+/// result is the same as adding up each window afresh. A radius of `max(w, h)`
+/// or more already averages whole lines, so it is not read any larger.
 fn box_blur(pixels: &mut [[u8; 4]], w: usize, h: usize, radius: usize) {
-    if radius == 0 || w == 0 || h == 0 {
+    if radius == 0 || w == 0 || h == 0 || pixels.len() < w * h {
         return;
     }
-    // Two separable passes approximate a Gaussian well enough
-    // for shadows and filter: blur().
+    let mut src = vec![[0u8; 4]; w.max(h)];
+    let mut out = vec![[0u8; 4]; w.max(h)];
+    // Two separable passes.
     for _ in 0..2 {
-        let src = pixels.to_vec();
-        for y in 0..h {
-            for x in 0..w {
-                let mut sum = [0u32; 4];
-                let mut count = 0u32;
-                for dx in -(radius as i32)..=(radius as i32) {
-                    let sx = x as i32 + dx;
-                    if sx >= 0 && (sx as usize) < w {
-                        let p = src[y * w + sx as usize];
-                        // Premultiply by alpha so transparent
-                        // pixels do not bleed colour.
-                        for c in 0..3 {
-                            sum[c] += u32::from(p[c]) * u32::from(p[3]) / 255;
-                        }
-                        sum[3] += u32::from(p[3]);
-                        count += 1;
-                    }
-                }
-                let a = sum[3] / count.max(1);
-                let mut out = [0u8; 4];
-                for c in 0..3 {
-                    out[c] = if a > 0 {
-                        ((sum[c] / count.max(1)) * 255 / a.max(1)).min(255) as u8
-                    } else {
-                        0
-                    };
-                }
-                out[3] = a as u8;
-                pixels[y * w + x] = out;
+        for row in pixels.chunks_exact_mut(w).take(h) {
+            src[..w].copy_from_slice(row);
+            blur_line(&src[..w], &mut out[..w], radius);
+            row.copy_from_slice(&out[..w]);
+        }
+        for x in 0..w {
+            for y in 0..h {
+                src[y] = pixels[y * w + x];
+            }
+            blur_line(&src[..h], &mut out[..h], radius);
+            for y in 0..h {
+                pixels[y * w + x] = out[y];
             }
         }
-        let src = pixels.to_vec();
-        for y in 0..h {
-            for x in 0..w {
-                let mut sum = [0u32; 4];
-                let mut count = 0u32;
-                for dy in -(radius as i32)..=(radius as i32) {
-                    let sy = y as i32 + dy;
-                    if sy >= 0 && (sy as usize) < h {
-                        let p = src[sy as usize * w + x];
-                        for c in 0..3 {
-                            sum[c] += u32::from(p[c]) * u32::from(p[3]) / 255;
-                        }
-                        sum[3] += u32::from(p[3]);
-                        count += 1;
-                    }
+    }
+}
+
+/// One box pass over one line: `out[i]` is the average of `src` over
+/// `i - radius ..= i + radius` (cut at the ends of the line). Colour is
+/// averaged premultiplied by alpha, so transparent pixels do not bleed colour.
+fn blur_line(src: &[[u8; 4]], out: &mut [[u8; 4]], radius: usize) {
+    let len = src.len();
+    let radius = radius.min(len);
+    let term = |p: [u8; 4]| -> [u32; 4] {
+        let a = u32::from(p[3]);
+        [
+            u32::from(p[0]) * a / 255,
+            u32::from(p[1]) * a / 255,
+            u32::from(p[2]) * a / 255,
+            a,
+        ]
+    };
+    let mut sum = [0u32; 4];
+    // The window of pixel 0 is `0 ..= radius`.
+    for p in src.iter().take(radius + 1) {
+        let t = term(*p);
+        for c in 0..4 {
+            sum[c] += t[c];
+        }
+    }
+    for i in 0..len {
+        if i > 0 {
+            if i + radius < len {
+                let t = term(src[i + radius]);
+                for c in 0..4 {
+                    sum[c] += t[c];
                 }
-                let a = sum[3] / count.max(1);
-                let mut out = [0u8; 4];
-                for c in 0..3 {
-                    out[c] = if a > 0 {
-                        ((sum[c] / count.max(1)) * 255 / a.max(1)).min(255) as u8
-                    } else {
-                        0
-                    };
+            }
+            if i > radius {
+                let t = term(src[i - radius - 1]);
+                for c in 0..4 {
+                    sum[c] -= t[c];
                 }
-                out[3] = a as u8;
-                pixels[y * w + x] = out;
             }
         }
+        let count = (i + radius).min(len - 1) - i.saturating_sub(radius) + 1;
+        let count = count as u32;
+        let a = sum[3] / count;
+        let mut px = [0u8; 4];
+        for c in 0..3 {
+            px[c] = ((sum[c] / count) * 255)
+                .checked_div(a)
+                .map_or(0, |v| v.min(255) as u8);
+        }
+        px[3] = a as u8;
+        out[i] = px;
     }
 }
 
@@ -1076,6 +1091,139 @@ fn apply_backdrop_filter(pixmap: &mut tiny_skia::PixmapMut<'_>, r: &hayate_kumih
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The blur as it was written before the sliding window: every window
+    /// is added up again, so the cost is `w × h × radius`.
+    fn box_blur_reference(pixels: &mut [[u8; 4]], w: usize, h: usize, radius: usize) {
+        if radius == 0 || w == 0 || h == 0 {
+            return;
+        }
+        // Two separable passes approximate a Gaussian well enough
+        // for shadows and filter: blur().
+        for _ in 0..2 {
+            let src = pixels.to_vec();
+            for y in 0..h {
+                for x in 0..w {
+                    let mut sum = [0u32; 4];
+                    let mut count = 0u32;
+                    for dx in -(radius as i32)..=(radius as i32) {
+                        let sx = x as i32 + dx;
+                        if sx >= 0 && (sx as usize) < w {
+                            let p = src[y * w + sx as usize];
+                            // Premultiply by alpha so transparent
+                            // pixels do not bleed colour.
+                            for c in 0..3 {
+                                sum[c] += u32::from(p[c]) * u32::from(p[3]) / 255;
+                            }
+                            sum[3] += u32::from(p[3]);
+                            count += 1;
+                        }
+                    }
+                    let a = sum[3] / count.max(1);
+                    let mut out = [0u8; 4];
+                    for c in 0..3 {
+                        out[c] = if a > 0 {
+                            ((sum[c] / count.max(1)) * 255 / a.max(1)).min(255) as u8
+                        } else {
+                            0
+                        };
+                    }
+                    out[3] = a as u8;
+                    pixels[y * w + x] = out;
+                }
+            }
+            let src = pixels.to_vec();
+            for y in 0..h {
+                for x in 0..w {
+                    let mut sum = [0u32; 4];
+                    let mut count = 0u32;
+                    for dy in -(radius as i32)..=(radius as i32) {
+                        let sy = y as i32 + dy;
+                        if sy >= 0 && (sy as usize) < h {
+                            let p = src[sy as usize * w + x];
+                            for c in 0..3 {
+                                sum[c] += u32::from(p[c]) * u32::from(p[3]) / 255;
+                            }
+                            sum[3] += u32::from(p[3]);
+                            count += 1;
+                        }
+                    }
+                    let a = sum[3] / count.max(1);
+                    let mut out = [0u8; 4];
+                    for c in 0..3 {
+                        out[c] = if a > 0 {
+                            ((sum[c] / count.max(1)) * 255 / a.max(1)).min(255) as u8
+                        } else {
+                            0
+                        };
+                    }
+                    out[3] = a as u8;
+                    pixels[y * w + x] = out;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_sliding_blur_is_the_same_as_adding_up_every_window() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..300 {
+            let w = 1 + (next() % 23) as usize;
+            let h = 1 + (next() % 23) as usize;
+            // radii from 1 to a few times the image, and 0 (nothing to do)
+            let radius = (next() % 70) as usize;
+            let mut image: Vec<[u8; 4]> = (0..w * h)
+                .map(|_| {
+                    let v = next();
+                    // a third of the pixels are fully transparent, the rest anything
+                    if v % 3 == 0 {
+                        [0, 0, 0, 0]
+                    } else {
+                        [
+                            (v >> 8) as u8,
+                            (v >> 16) as u8,
+                            (v >> 24) as u8,
+                            (v >> 32) as u8,
+                        ]
+                    }
+                })
+                .collect();
+            if round % 5 == 0 {
+                // opaque, so alpha is 255 everywhere
+                for p in image.iter_mut() {
+                    p[3] = 255;
+                }
+            }
+            let mut expected = image.clone();
+            box_blur_reference(&mut expected, w, h, radius);
+            let mut got = image.clone();
+            box_blur(&mut got, w, h, radius);
+            assert_eq!(got, expected, "{w}x{h} radius {radius}");
+        }
+    }
+
+    #[test]
+    fn a_huge_radius_costs_no_more_than_a_small_one() {
+        // 2000 × 2000 with a radius of 1000: 4 Mpx × 1000 steps if every window were added up again
+        let (w, h) = (2000usize, 2000usize);
+        let mut image = vec![[0u8, 0, 0, 255]; w * h];
+        image[w * h / 2] = [255, 255, 255, 255];
+        let start = std::time::Instant::now();
+        box_blur(&mut image, w, h, 1000);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "{:?}",
+            start.elapsed()
+        );
+        // the picture is opaque, and stays so
+        assert!(image.iter().all(|p| p[3] == 255));
+    }
 
     /// 縦書きの本の 1 章を、テスト用のフォントだけで組む。
     fn vertical_page(body: &str) -> (hayate_kumihan::Engine, Page) {
