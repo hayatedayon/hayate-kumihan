@@ -98,6 +98,56 @@ macro_rules! offset_type {
 offset_type!(CharOffset);
 offset_type!(Utf16Offset);
 
+/// A range of characters in the plain text of one chapter: `start` is the
+/// first character and `end` is the offset after the last one, so the range
+/// holds `end - start` characters.
+///
+/// Whoever builds a range keeps `start <= end`; every range this crate
+/// returns does. A range with `start == end` is empty.
+///
+/// ```
+/// use hayate_kumihan::{CharOffset, TextRange};
+///
+/// let range = TextRange::new(CharOffset::new(3), CharOffset::new(5));
+/// assert_eq!(range.len(), 2);
+/// assert!(range.contains(CharOffset::new(4)));
+/// assert!(!range.contains(CharOffset::new(5)));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[allow(
+    clippy::exhaustive_structs,
+    reason = "a range is always a start and an end, and both are public on purpose"
+)]
+pub struct TextRange {
+    /// Offset of the first character.
+    pub start: CharOffset,
+    /// Offset after the last character.
+    pub end: CharOffset,
+}
+
+impl TextRange {
+    /// The range from `start` up to, and not including, `end`.
+    pub const fn new(start: CharOffset, end: CharOffset) -> Self {
+        Self { start, end }
+    }
+
+    /// The number of characters in the range (0 when `end` is not after
+    /// `start`).
+    pub const fn len(&self) -> usize {
+        self.end.0.saturating_sub(self.start.0)
+    }
+
+    /// Whether the range holds no characters.
+    pub const fn is_empty(&self) -> bool {
+        self.end.0 <= self.start.0
+    }
+
+    /// Whether the character at `offset` is inside the range.
+    pub const fn contains(&self, offset: CharOffset) -> bool {
+        self.start.0 <= offset.0 && offset.0 < self.end.0
+    }
+}
+
 /// A position in a book: a chapter and a character offset in that
 /// chapter's plain text.
 ///
@@ -167,6 +217,24 @@ mod tests {
         assert_eq!(CharOffset::from(4), CharOffset(4));
         assert_eq!(a.to_string(), "10");
         assert!(CharOffset(1) < CharOffset(2));
+    }
+
+    #[test]
+    fn a_text_range_counts_and_contains() {
+        let range = TextRange::new(CharOffset(3), CharOffset(5));
+        assert_eq!(range.len(), 2);
+        assert!(!range.is_empty());
+        assert!(range.contains(CharOffset(3)));
+        assert!(range.contains(CharOffset(4)));
+        assert!(!range.contains(CharOffset(5)));
+        assert!(!range.contains(CharOffset(2)));
+        let empty = TextRange::new(CharOffset(4), CharOffset(4));
+        assert!(empty.is_empty());
+        assert!(!empty.contains(CharOffset(4)));
+        let backwards = TextRange::new(CharOffset(5), CharOffset(3));
+        assert_eq!(backwards.len(), 0);
+        assert!(backwards.is_empty());
+        assert_eq!(TextRange::default().len(), 0);
     }
 
     #[test]

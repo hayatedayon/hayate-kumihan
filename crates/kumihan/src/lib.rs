@@ -119,7 +119,7 @@ pub use error::{Error, ErrorKind, Result};
 pub use fonts::{FontData, FontId, FontWeight, Fonts, GlyphFlags, GlyphImage, GlyphImageKind};
 pub use formats::Format;
 pub use limits::{EngineStats, Limits};
-pub use location::{BookPosition, CharOffset, Utf16Offset};
+pub use location::{BookPosition, CharOffset, TextRange, Utf16Offset};
 pub use search::{SearchHit, SearchOptions};
 
 // Reading-position and sharing names. They stay at the root until the
@@ -5221,7 +5221,7 @@ mod coverage_tests {
     /// 空の結果（または `Err`）を返す。解析の入口で落ちるように仕掛けて、全部を通す。
     #[test]
     fn public_functions_that_read_a_book_return_instead_of_panicking() {
-        use crate::assist::{accessibility_tree, dictionary_lookup};
+        use crate::assist::{accessibility_tree, dictionary_lookup, ruby_readings};
         use crate::catalog::{
             book_images, book_links, book_stats, external_links, image_only_chapters,
             is_image_only_chapter,
@@ -5263,6 +5263,7 @@ mod coverage_tests {
         let _ = cfi_for_position(&book, 0, CharOffset(1));
         let _ = cfi_for_position_with_text_assertion(&book, 0, CharOffset(1), 3);
         let _ = accessibility_tree(&book, 0);
+        let _ = ruby_readings(&book, 0);
         let _ = speech_segments(&book, 0);
         let _ = page_excerpt(&book, 0, CharOffset(0));
         let _ = bookmark_heading(&book, 0, CharOffset(0));
@@ -5331,6 +5332,7 @@ mod coverage_tests {
             ("cfi.rs", "resolve_cfi"),
             ("cfi.rs", "resolve_cfi_range"),
             ("assist.rs", "accessibility_tree"),
+            ("assist.rs", "ruby_readings"),
             ("assist.rs", "dictionary_lookup"),
             ("reading.rs", "speech_segments"),
             ("reading.rs", "speech_segments_text"),

@@ -5,7 +5,7 @@
 
 use crate::annotations::AnnotationSet;
 use crate::epub::{parse_chapter, Book, Inline};
-use crate::location::CharOffset;
+use crate::location::{CharOffset, TextRange};
 use crate::search::SearchHit;
 use crate::{Color, Highlight};
 use std::collections::HashMap;
@@ -61,6 +61,79 @@ pub struct A11yNode {
     pub epub_types: Vec<String>,
 }
 
+/// The reading of one ruby annotation in a chapter, with the text it sits
+/// over.
+///
+/// The plain text of a chapter ([`chapter_plain_text`](crate::chapter_plain_text))
+/// keeps the base and leaves the reading out, so a reading is found by its
+/// position in that text, not in the text itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RubyReading {
+    /// Where the base text is, counted in the chapter's plain text.
+    pub range: TextRange,
+    /// The text the reading sits over (the characters in `range`).
+    pub base: String,
+    /// The reading itself, as written in the `rt` element.
+    pub reading: String,
+}
+
+/// The ruby readings of one chapter, in reading order.
+///
+/// Positions are those of the chapter's plain text, so `range` can be
+/// compared with the offsets of a search hit, a page or a bookmark. A ruby
+/// without a reading is left out, because there is nothing to read in its
+/// place. An unknown chapter gives an empty list.
+///
+/// ```
+/// use hayate_kumihan::assist::ruby_readings;
+/// use hayate_kumihan::{Book, Chapter};
+///
+/// let mut chapter = Chapter::default();
+/// chapter.xhtml =
+///     "<html><body><p>本<ruby>気<rt>マジ</rt></ruby>だ。</p></body></html>".to_string();
+/// let mut book = Book::default();
+/// book.chapters.push(chapter);
+///
+/// let readings = ruby_readings(&book, 0);
+/// assert_eq!(readings.len(), 1);
+/// assert_eq!(readings[0].base, "気");
+/// assert_eq!(readings[0].reading, "マジ");
+/// assert_eq!((readings[0].range.start.get(), readings[0].range.end.get()), (1, 2));
+/// ```
+pub fn ruby_readings(book: &Book, chapter_index: usize) -> Vec<RubyReading> {
+    crate::epub::guarded_default(|| {
+        let Some(chapter) = book.chapters.get(chapter_index) else {
+            return Vec::new();
+        };
+        let parsed = parse_chapter(&chapter.xhtml, &chapter.href);
+        parsed
+            .blocks
+            .iter()
+            .flat_map(|block| &block.inlines)
+            .filter_map(ruby_reading_of)
+            .collect()
+    })
+}
+
+/// The reading an inline carries, when it is a ruby with a reading. Both
+/// [`ruby_readings`] and [`accessibility_tree`] take readings from here, so
+/// they cannot disagree.
+fn ruby_reading_of(inline: &Inline) -> Option<RubyReading> {
+    let Inline::Ruby { base, rt, .. } = inline else {
+        return None;
+    };
+    if rt.is_empty() {
+        return None;
+    }
+    let start = CharOffset(inline.char_offset());
+    Some(RubyReading {
+        range: TextRange::new(start, start + inline.char_len()),
+        base: base.clone(),
+        reading: rt.clone(),
+    })
+}
+
 /// Structured reading order for one chapter, for screen readers
 /// and other assistive hosts. Offsets use the same counting as
 /// search/selection (ruby readings excluded).
@@ -88,14 +161,11 @@ pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Vec<A11yNode> {
                         char_end = char_end.max(char_offset + t.chars().count());
                     }
                     Inline::Ruby {
-                        base,
-                        rt,
-                        char_offset,
-                        ..
+                        base, char_offset, ..
                     } => {
                         text.push_str(base);
-                        if !rt.is_empty() {
-                            text.push_str(&format!("（{rt}）"));
+                        if let Some(ruby) = ruby_reading_of(inline) {
+                            text.push_str(&format!("（{}）", ruby.reading));
                         }
                         char_start.get_or_insert(*char_offset);
                         char_end = char_end.max(char_offset + base.chars().count());
@@ -648,6 +718,56 @@ mod tests {
         assert!(nodes
             .iter()
             .any(|n| n.role == A11yRole::Image && n.text == "図の説明"));
+    }
+
+    #[test]
+    fn ruby_readings_point_at_the_base_in_the_plain_text() {
+        let book = book(
+            "<html><body><p>これは<ruby>漢字<rt>かんじ</rt></ruby>と<ruby>本気<rt>マジ</rt></ruby>。</p>\
+             <p><ruby>無<rt></rt></ruby>い。</p><p>終わり<ruby>海<rt>うみ</rt></ruby></p></body></html>",
+        );
+        let plain = crate::epub::chapter_plain_text(&book.chapters[0]);
+        let readings = ruby_readings(&book, 0);
+        assert_eq!(readings.len(), 3, "the ruby without a reading is left out");
+        for ruby in &readings {
+            let found: String = plain
+                .chars()
+                .skip(ruby.range.start.get())
+                .take(ruby.range.len())
+                .collect();
+            assert_eq!(found, ruby.base, "the range holds the base text");
+        }
+        assert_eq!(readings[0].reading, "かんじ");
+        assert_eq!(
+            readings[0].range,
+            TextRange::new(CharOffset(3), CharOffset(5))
+        );
+        assert_eq!(readings[1].reading, "マジ");
+        assert_eq!(
+            readings[1].range,
+            TextRange::new(CharOffset(6), CharOffset(8))
+        );
+        assert_eq!(readings[2].base, "海");
+        assert!(readings
+            .windows(2)
+            .all(|w| w[0].range.end <= w[1].range.start));
+    }
+
+    #[test]
+    fn ruby_readings_of_an_unknown_chapter_or_a_chapter_without_ruby_are_empty() {
+        let book = book("<html><body><p>ルビの無い本文。</p></body></html>");
+        assert!(ruby_readings(&book, 0).is_empty());
+        assert!(ruby_readings(&book, 7).is_empty());
+    }
+
+    #[test]
+    fn the_accessibility_tree_and_ruby_readings_agree() {
+        let book =
+            book("<html><body><p>これは<ruby>漢字<rt>かんじ</rt></ruby>だ。</p></body></html>");
+        let ruby = &ruby_readings(&book, 0)[0];
+        let nodes = accessibility_tree(&book, 0);
+        let spoken = format!("{}（{}）", ruby.base, ruby.reading);
+        assert!(nodes[0].text.contains(&spoken), "{:?}", nodes[0].text);
     }
 
     #[test]

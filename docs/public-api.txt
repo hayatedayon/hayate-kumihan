@@ -219,6 +219,12 @@ TextPositionMap | struct | {  ..private }
     .reader_text:fn(self: &Self) -> &str
     .core_to_reader:fn(self: &Self, core_offset: CharOffset) -> Utf16Offset
     .reader_to_core:fn(self: &Self, reader_utf16: Utf16Offset) -> CharOffset
+TextRange | struct | { start: CharOffset, end: CharOffset }
+    traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
+    .new:fn(start: CharOffset, end: CharOffset) -> Self
+    .len:fn(self: &Self) -> usize
+    .is_empty:fn(self: &Self) -> bool
+    .contains:fn(self: &Self, offset: CharOffset) -> bool
 TocEntry | struct [non_exhaustive] | { label: String, href: String, fragment: Option<String>, level: usize, chapter_index: Option<usize>, char_offset: Option<CharOffset>, epub_type: Option<String> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
 Utf16Offset | struct | (pub usize)
@@ -262,12 +268,15 @@ assist::ReadingPositionSync | struct [non_exhaustive] | { book_id: Option<String
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     .new:fn<impl Into<String>, impl Into<String>, impl Into<String>>(book_id: Option<String>, cfi: impl Into, chapter_index: usize, char_offset: CharOffset, progress: f64, updated_at: impl Into, device_id: impl Into) -> Self
     .to_json:fn(self: &Self) -> String
+assist::RubyReading | struct [non_exhaustive] | { range: TextRange, base: String, reading: String }
+    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
 assist::accessibility_tree | function | fn(book: &Book, chapter_index: usize) -> Vec<A11yNode>
 assist::dictionary_lookup | function | fn(book: &Book, chapter_index: usize, char_offset: CharOffset, context_chars: usize) -> Option<DictionaryLookup>
 assist::hit_context | function | fn(book: &Book, hit: &SearchHit, context_chars: usize) -> Option<(String, String, String)>
 assist::merge_annotation_sets | function | fn(a: &AnnotationSet, b: &AnnotationSet, deleted_bookmark_ids: &[String], deleted_marker_ids: &[String]) -> AnnotationSet
 assist::merge_positions | function | fn<>(a: &'a ReadingPositionSync, b: &'a ReadingPositionSync) -> &'a ReadingPositionSync
 assist::prerender_plan | function | fn(page_count: usize, current: usize, ahead: usize, behind: usize, spread: bool) -> Vec<usize>
+assist::ruby_readings | function | fn(book: &Book, chapter_index: usize) -> Vec<RubyReading>
 assist::search_highlights | function | fn(hits: &[SearchHit], color: Color) -> Vec<Highlight>
 book | mod | 
 book::AccessibilityMetadata | struct [non_exhaustive] | { access_modes: Vec<String>, access_mode_sufficient: Vec<Vec<String>>, features: Vec<String>, hazards: Vec<String>, summary: Option<String>, conforms_to: Vec<String>, certified_by: Option<String>, certifier_credential: Option<String>, certifier_report: Option<String> }
