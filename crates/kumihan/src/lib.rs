@@ -2165,6 +2165,171 @@ mod layout_tests {
         }
     }
 
+    /// 1 つの段落を組み、行（縦書きは列）ごとの字を、行の中の並びで返す。
+    /// 1 ページに収まるよう、行の長さだけを `line_len` にして、もう一方は十分に大きくする。
+    fn paragraph_lines(text: &str, line_len: f32, vertical: bool) -> Vec<Vec<(char, u32)>> {
+        let mut engine = Engine::new();
+        let html = format!(
+            r#"<html><body><p style="text-indent: 0; text-align: left; hyphens: none">{text}</p></body></html>"#
+        );
+        let book = book(vec![html.as_str()], vertical);
+        let margin = 20.0;
+        let settings = if vertical {
+            LayoutSettings {
+                page_width: 6000.0,
+                page_height: line_len + margin * 2.0,
+                margin,
+                font_size: 24.0,
+                ..LayoutSettings::default()
+            }
+        } else {
+            LayoutSettings {
+                page_width: line_len + margin * 2.0,
+                page_height: 6000.0,
+                margin,
+                font_size: 24.0,
+                ..LayoutSettings::default()
+            }
+        };
+        let pages = engine.layout(&book, &settings);
+        assert_eq!(pages.len(), 1, "text must fit on one page");
+        let mut lines: std::collections::BTreeMap<i32, Vec<(f32, char, u32)>> =
+            std::collections::BTreeMap::new();
+        for g in glyphs(&pages[0]) {
+            let (across, along) = if vertical { (g.x, g.y) } else { (g.y, g.x) };
+            lines
+                .entry(across.round() as i32)
+                .or_default()
+                .push((along, g.ch, g.char_offset));
+        }
+        // 横書きは上から下、縦書きは右から左へ読む。
+        let mut ordered: Vec<Vec<(f32, char, u32)>> = lines.into_values().collect();
+        if vertical {
+            ordered.reverse();
+        }
+        ordered
+            .into_iter()
+            .map(|mut v| {
+                v.sort_by(|a, b| a.0.total_cmp(&b.0));
+                v.into_iter().map(|(_, c, o)| (c, o)).collect()
+            })
+            .collect()
+    }
+
+    /// 行の先頭の字の、1 つ前の字（段落の中での並びで）。段落の先頭の行は `None`。
+    fn char_before_line(text: &str, line: &[(char, u32)]) -> Option<char> {
+        let first = line.iter().find(|(c, _)| *c != ' ')?;
+        let at = usize::try_from(first.1).ok()?.checked_sub(1)?;
+        text.chars().nth(at)
+    }
+
+    /// 行の長さを変えながら組み、行が切れるのは空白のところだけであることを確かめる。
+    /// 字の幅（システムのフォントの有無）に頼らず、行の先頭の 1 つ前の字が空白かだけを見る。
+    fn assert_breaks_only_at_spaces(text: &str) {
+        let mut broke = 0;
+        for len in (120..=640).step_by(8) {
+            let lines = paragraph_lines(text, len as f32, false);
+            for line in lines.iter().skip(1) {
+                let before = char_before_line(text, line);
+                assert_eq!(
+                    before,
+                    Some(' '),
+                    "width {len}: a line starts mid-word at {:?} in {text:?}",
+                    line.iter().map(|(c, _)| *c).collect::<String>()
+                );
+                broke += 1;
+            }
+        }
+        assert!(
+            broke > 20,
+            "the widths must make lines break ({broke} breaks)"
+        );
+    }
+
+    #[test]
+    fn latin_words_with_accents_are_not_split() {
+        // ドイツ語・フランス語・ポーランド語の字（アクセント付きのラテン文字）。
+        assert_breaks_only_at_spaces(
+            "Mädchen Mädchen Müßiggänger Übergrößenträger Schönheitsköniginnen Mädchen Mädchen",
+        );
+        assert_breaks_only_at_spaces(
+            "café déjà vu où français garçon naïveté Être forêt café déjà vu où français",
+        );
+        assert_breaks_only_at_spaces("Łódź zażółć gęślą jaźń Łódź zażółć gęślą jaźń Łódź zażółć");
+        // 結合文字で書いたもの（a + U+0308 など）も、基底の字から切り離さない。
+        assert_breaks_only_at_spaces(
+            "Ma\u{308}dchen Ma\u{308}dchen cafe\u{301} de\u{301}ja\u{300} Ma\u{308}dchen cafe\u{301} de\u{301}ja\u{300}",
+        );
+    }
+
+    #[test]
+    fn cyrillic_and_greek_words_are_not_split() {
+        assert_breaks_only_at_spaces(
+            "Привет мир привет мир Здравствуйте, товарищи! Привет мир привет мир",
+        );
+        assert_breaks_only_at_spaces(
+            "Καλημέρα κόσμε ελληνικά γράμματα Καλημέρα κόσμε ελληνικά γράμματα",
+        );
+    }
+
+    #[test]
+    fn apostrophes_and_quotation_marks_stay_with_their_word() {
+        assert_breaks_only_at_spaces(
+            "I don\u{2019}t know, don\u{2019}t ask; don\u{2019}t tell, don\u{2019}t go, don\u{2019}t stay, they\u{2019}re here",
+        );
+        // 『不思議の国のアリス』の 1 段落目。
+        assert_breaks_only_at_spaces(
+            "Alice was beginning to get very tired of sitting by her sister on the bank, \
+             and of having nothing to do: once or twice she had peeped into the book her \
+             sister was reading, but it had no pictures or conversations in it, \u{201c}and \
+             what is the use of a book,\u{201d} thought Alice \u{201c}without pictures or \
+             conversations?\u{201d}",
+        );
+        // ドイツ語の „…“ と »…«、フランス語の « … »、スウェーデン語の ”…”。
+        assert_breaks_only_at_spaces(
+            "Er sagte \u{201e}Hallo\u{201c} und sie sagte \u{201e}Guten Tag\u{201c} und er \u{bb}Ja\u{ab} sagte",
+        );
+        assert_breaks_only_at_spaces(
+            "Il dit \u{ab}\u{a0}bonjour\u{a0}\u{bb} et elle dit \u{ab} merci \u{bb} puis il partit",
+        );
+        assert_breaks_only_at_spaces(
+            "Hon sa \u{201d}hej\u{201d} och han sa \u{201d}tack\u{201d} medan \u{2019}tis noon",
+        );
+    }
+
+    #[test]
+    fn curly_quotes_around_a_word_keep_its_hyphenation_points() {
+        // 引用符で囲んだ語も、囲まない語と同じところでハイフンを入れて切れる。
+        let hyphenated = |text: &str| {
+            let mut count = 0;
+            for len in (100..=300).step_by(4) {
+                let mut engine = Engine::new();
+                let html = format!(
+                    r#"<html><body><p style="text-indent: 0; text-align: left">{text}</p></body></html>"#
+                );
+                let book = book(vec![html.as_str()], false);
+                let settings = LayoutSettings {
+                    page_width: len as f32 + 40.0,
+                    page_height: 6000.0,
+                    margin: 20.0,
+                    font_size: 24.0,
+                    ..LayoutSettings::default()
+                };
+                let pages = engine.layout(&book, &settings);
+                count += glyphs(&pages[0])
+                    .iter()
+                    .filter(|g| g.annotation && g.ch == '-')
+                    .count();
+            }
+            count
+        };
+        let plain = hyphenated("so the internationalization of everything went on");
+        let quoted =
+            hyphenated("so the \u{201c}internationalization\u{201d} of everything went on");
+        assert!(plain > 0, "the plain word must hyphenate ({plain})");
+        assert!(quoted > 0, "the quoted word must hyphenate ({quoted})");
+    }
+
     #[test]
     fn chapters_start_on_new_pages() {
         let mut engine = Engine::new();
