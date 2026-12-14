@@ -102,8 +102,9 @@ GlyphFlags | struct | (_)
     .from_bits_truncate:fn(bits: u32) -> Self
     .contains:fn(self: Self, other: Self) -> bool
     .is_empty:fn(self: Self) -> bool
-GlyphImage | struct [non_exhaustive] | { kind: GlyphImageKind, left: i32, top: i32, width: u32, height: u32, data: Vec<u8> }
+GlyphImage | struct [non_exhaustive] | { kind: GlyphImageKind, left: i32, top: i32, width: u32, height: u32 ..private }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    .data:fn(self: &Self) -> &[u8]
 GlyphImageKind | enum [non_exhaustive] | { Mask, Color }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
 GlyphPlacement | struct [non_exhaustive] | { font_id: FontId, effects: Option<Arc<DisplayEffects>>, x: f32, y: f32, cell_w: f32, cell_h: f32, font_size: f32, char_offset: u32, z_index: i32, color: Color, ch: char, flags: GlyphFlags, glyph_id: u16, weight: FontWeight, char_len: u16, rotate_cw: bool, annotation: bool }
@@ -575,8 +576,9 @@ fonts::GlyphFlags | struct | (_)
     .from_bits_truncate:fn(bits: u32) -> Self
     .contains:fn(self: Self, other: Self) -> bool
     .is_empty:fn(self: Self) -> bool
-fonts::GlyphImage | struct [non_exhaustive] | { kind: GlyphImageKind, left: i32, top: i32, width: u32, height: u32, data: Vec<u8> }
+fonts::GlyphImage | struct [non_exhaustive] | { kind: GlyphImageKind, left: i32, top: i32, width: u32, height: u32 ..private }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    .data:fn(self: &Self) -> &[u8]
 fonts::GlyphImageKind | enum [non_exhaustive] | { Mask, Color }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
 formats | mod | 

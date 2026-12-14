@@ -128,8 +128,18 @@ pub struct GlyphImage {
     pub width: u32,
     /// Height of the image in pixels.
     pub height: u32,
-    /// The pixels, `width * height` bytes for `Mask` and `width * height * 4` for `Color`.
-    pub data: Vec<u8>,
+    // Not public, so that how the pixels are kept (copied for each call, or
+    // shared with a cache) can change without changing this API.
+    data: Vec<u8>,
+}
+
+impl GlyphImage {
+    /// The pixels: `width * height` bytes for `Mask` and
+    /// `width * height * 4` bytes (RGBA) for `Color`, row by row from the
+    /// top.
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
 }
 
 /// The bytes of a font file and which face of it a [`FontId`] is, from
@@ -360,7 +370,7 @@ mod tests {
                         1
                     };
                     assert_eq!(
-                        image.data.len(),
+                        image.data().len(),
                         image.width as usize * image.height as usize * pixel
                     );
                     masks += 1;

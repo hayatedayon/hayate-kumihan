@@ -165,7 +165,7 @@ impl Renderer {
         if is_color {
             blit_color(
                 pixmap,
-                &image.data,
+                image.data(),
                 image.width,
                 image.height,
                 ox.round() as i32,
@@ -175,7 +175,7 @@ impl Renderer {
         } else {
             blit_mask(
                 pixmap,
-                &image.data,
+                image.data(),
                 image.width,
                 image.height,
                 ox.round() as i32,
