@@ -1161,6 +1161,20 @@ fn plain_path(path: &str) -> bool {
         })
 }
 
+/// The media type of an image stored under `path`, by the
+/// extension [`image_path`] gave it.
+fn image_media_type(path: &str) -> &'static str {
+    if path.ends_with(".jpg") {
+        "image/jpeg"
+    } else if path.ends_with(".gif") {
+        "image/gif"
+    } else if path.ends_with(".webp") {
+        "image/webp"
+    } else {
+        "image/png"
+    }
+}
+
 /// A symbol name that can be a chapter's file name as it is.
 fn plain_name(name: &str) -> bool {
     !name.contains('/') && plain_path(name)
@@ -1190,6 +1204,8 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
     let mut navigation: Option<Ion> = None;
     let mut total_text = 0usize;
     let mut fixed_layout = false;
+    // The name (a symbol's text) of the cover image's resource.
+    let mut cover_name: Option<String> = None;
 
     for entity in entities {
         if entity.typ == T_BC_RAW_MEDIA {
@@ -1239,6 +1255,7 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
                                     metadata.language = Some(text.to_string());
                                     metadata.languages.push(text.to_string());
                                 }
+                                "cover_image" => cover_name = Some(text.to_string()),
                                 "publisher" => metadata.publisher = Some(text.to_string()),
                                 "description" => metadata.description = Some(text.to_string()),
                                 "ASIN" | "content_id" => {
@@ -1444,21 +1461,6 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
         book.insert_image(path.clone(), *payload);
         resource_paths.insert(*name, path);
     }
-    if let Some((_, path)) = resource_paths.iter().next() {
-        let media_type = if path.ends_with(".jpg") {
-            "image/jpeg"
-        } else if path.ends_with(".gif") {
-            "image/gif"
-        } else if path.ends_with(".webp") {
-            "image/webp"
-        } else {
-            "image/png"
-        };
-        book.cover = Some(Cover {
-            href: path.clone(),
-            media_type: media_type.to_string(),
-        });
-    }
     // Print Replica with no usable storyline: hand the
     // embedded PDF to the PDF reader, keeping KFX metadata.
     if let Some(pdf) = pdf_payload {
@@ -1575,6 +1577,26 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
             semantic_types: Vec::new(),
         });
     }
+    // The cover: the resource the metadata names. Without one,
+    // the first image the chapters show, and failing that the
+    // image whose resource name has the lowest symbol ID, so the
+    // choice never depends on map order.
+    let cover_path = cover_name
+        .as_deref()
+        .and_then(|name| symbol_ids.get(name))
+        .and_then(|name| resource_paths.get(name))
+        .or_else(|| shown_images.first().map(|(_, key)| key))
+        .or_else(|| {
+            resource_names
+                .iter()
+                .find_map(|name| resource_paths.get(name))
+        });
+    if let Some(path) = cover_path {
+        book.cover = Some(Cover {
+            href: path.clone(),
+            media_type: image_media_type(path).to_string(),
+        });
+    }
     if book.chapters.is_empty() {
         return Err(Error::missing("kfx storyline content"));
     }
@@ -1652,15 +1674,7 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
                 Some((w, h)) => (Some(w), Some(h)),
                 None => (None, None),
             };
-            let media_type = if href.ends_with(".jpg") {
-                "image/jpeg"
-            } else if href.ends_with(".gif") {
-                "image/gif"
-            } else if href.ends_with(".webp") {
-                "image/webp"
-            } else {
-                "image/png"
-            };
+            let media_type = image_media_type(href);
             pages.push(FixedLayoutPage {
                 spine_index: pages.len(),
                 chapter_index: Some(*chapter_index),
@@ -3827,6 +3841,73 @@ mod tests {
         // 377 is not read as a direction.
         let book = direction_book(377, 557);
         assert_eq!(book.page_progression, PageProgressionDirection::Ltr);
+    }
+
+    /// The image book with `cover` as the metadata's cover
+    /// image name, if given.
+    fn cover_book(cover: Option<&str>) -> Book {
+        let mut entities = image_book_entities();
+        if let Some(cover) = cover {
+            entities.push(entity(
+                881,
+                T_BOOK_METADATA,
+                ion_struct(&[(
+                    F_CATEGORISED_METADATA,
+                    ion_list(&[ion_struct(&[(
+                        F_METADATA,
+                        ion_list(&[ion_struct(&[
+                            (F_KEY, ion_str("cover_image")),
+                            (F_VALUE, ion_str(cover)),
+                        ])]),
+                    )])]),
+                )]),
+            ));
+        }
+        entities.extend([
+            resource_entity(855, "resource/rsrc1", "image/jpg"),
+            resource_entity(856, "resource/rsrc2", "image/png"),
+            // A resource with no raw media entity is not used.
+            resource_entity(857, "resource/rsrc9", "image/png"),
+            raw_entity(859, &png_bytes(3, 4)),
+            raw_entity(858, &png_bytes(1, 2)),
+        ]);
+        let data = container(
+            &[
+                "c0",
+                "story_c0",
+                "content_1",
+                "img_a",
+                "img_b",
+                "img_c",
+                "resource/rsrc1",
+                "resource/rsrc2",
+                "resource/rsrc9",
+            ],
+            entities,
+            false,
+        );
+        parse_kfx_book(&data).unwrap()
+    }
+
+    #[test]
+    fn the_cover_is_the_image_the_metadata_names() {
+        // The second image, not the first the book happens to list.
+        let book = cover_book(Some("img_b"));
+        let cover = book.cover.as_ref().unwrap();
+        assert_eq!(cover.href, "kfx/resource/rsrc2.png");
+        assert_eq!(cover.media_type, "image/png");
+        assert!(book.image(&cover.href).is_some());
+        let book = cover_book(Some("img_a"));
+        assert_eq!(book.cover.unwrap().href, "kfx/resource/rsrc1.jpg");
+        // No name, an unknown name, and the name of a resource
+        // with no image all give the first image the chapters
+        // show.
+        for name in [None, Some("nothing"), Some("img_c")] {
+            let book = cover_book(name);
+            let cover = book.cover.unwrap();
+            assert_eq!(cover.href, "kfx/resource/rsrc1.jpg");
+            assert_eq!(cover.media_type, "image/jpeg");
+        }
     }
 
     #[test]
