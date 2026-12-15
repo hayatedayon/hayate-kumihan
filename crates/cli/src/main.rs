@@ -6,7 +6,7 @@
 
 use hayate_kumihan::catalog::{fixed_layout_spread_page, fixed_layout_spreads};
 use hayate_kumihan::reading::{ThemePreset, TypographyPreset};
-use hayate_kumihan::search::search_book;
+use hayate_kumihan::search::{search_book, search_highlights};
 use hayate_kumihan::{Color, Engine, Highlight, LayoutSettings, SearchOptions, WritingMode};
 use hayate_kumihan_render_tiny_skia::Renderer;
 use std::path::PathBuf;
@@ -66,18 +66,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut highlights: Vec<Highlight> = Vec::new();
     if let Some(pos) = args.iter().position(|a| a == "--highlight") {
         if let Some(query) = args.get(pos + 1) {
-            highlights = search_book(&book, query, &SearchOptions::default())
-                .unwrap_or_default()
-                .iter()
-                .map(|h| {
-                    Highlight::new(
-                        h.chapter_index,
-                        h.char_offset,
-                        h.char_offset + h.char_len,
-                        Color::rgba(255, 235, 120, 255),
-                    )
-                })
-                .collect();
+            let hits = search_book(&book, query, &SearchOptions::default()).unwrap_or_default();
+            highlights = search_highlights(&hits, Color::rgba(255, 235, 120, 255));
             println!("highlights={}", highlights.len());
         }
     }

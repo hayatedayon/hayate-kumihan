@@ -16,6 +16,7 @@
 
 use crate::epub::{self, Book, NonLinear};
 use crate::location::CharOffset;
+use crate::{Color, Highlight};
 
 /// One search hit, positioned by chapter + char offset.
 #[derive(Debug, Clone, PartialEq)]
@@ -186,6 +187,19 @@ fn make_hit(chapter_index: usize, plain: &[char], orig_start: usize, orig_end: u
     }
 }
 
+/// All search hits as highlights in one colour, ready for
+/// [`Page::apply_highlights`](crate::Page::apply_highlights).
+pub fn search_highlights(hits: &[SearchHit], color: Color) -> Vec<Highlight> {
+    hits.iter()
+        .map(|hit| Highlight {
+            chapter_index: hit.chapter_index,
+            char_start: hit.char_offset,
+            char_end: hit.char_offset + hit.char_len,
+            color,
+        })
+        .collect()
+}
+
 /// Search the book for `query` and collect the hits, in reading order. Use [`search_book_each`] to stream them.
 pub fn search_book(
     book: &Book,
@@ -346,4 +360,29 @@ pub fn search_book_each(
         }
     }
     Ok(delivered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_highlights_cover_each_hit_in_one_colour() {
+        let hit = |chapter_index, offset, len| SearchHit {
+            chapter_index,
+            char_offset: CharOffset(offset),
+            char_len: len,
+            snippet: String::new(),
+        };
+        let color = Color::rgba(255, 255, 0, 128);
+        let highlights = search_highlights(&[hit(0, 3, 2), hit(2, 0, 4)], color);
+        assert_eq!(highlights.len(), 2);
+        assert_eq!(highlights[0].chapter_index, 0);
+        assert_eq!(highlights[0].char_start, CharOffset(3));
+        assert_eq!(highlights[0].char_end, CharOffset(5));
+        assert_eq!(highlights[1].chapter_index, 2);
+        assert_eq!(highlights[1].char_end, CharOffset(4));
+        assert!(highlights.iter().all(|h| h.color == color));
+        assert!(search_highlights(&[], color).is_empty());
+    }
 }

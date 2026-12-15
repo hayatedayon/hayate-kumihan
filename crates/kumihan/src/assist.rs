@@ -7,7 +7,6 @@ use crate::annotations::AnnotationSet;
 use crate::epub::{parse_chapter, Book, Inline};
 use crate::location::{CharOffset, TextRange};
 use crate::search::SearchHit;
-use crate::{Color, Highlight};
 use std::collections::HashMap;
 
 // ---------- accessibility tree ----------
@@ -460,21 +459,6 @@ fn lemma_candidates(word: &str) -> Vec<String> {
     out
 }
 
-// ---------- search assistance ----------
-
-/// All search hits as layout highlights in one colour, for
-/// `LayoutSettings::highlights`.
-pub fn search_highlights(hits: &[SearchHit], color: Color) -> Vec<Highlight> {
-    hits.iter()
-        .map(|hit| Highlight {
-            chapter_index: hit.chapter_index,
-            char_start: hit.char_offset,
-            char_end: hit.char_offset + hit.char_len,
-            color,
-        })
-        .collect()
-}
-
 /// (before, matched, after) context for one hit, for result
 /// lists that style the match separately.
 pub fn hit_context(
@@ -816,19 +800,10 @@ mod tests {
     }
 
     #[test]
-    fn prerender_and_search_helpers() {
+    fn prerender_plan_orders_the_pages_to_draw_ahead() {
         assert_eq!(prerender_plan(10, 4, 2, 1, false), vec![4, 5, 6, 3]);
         assert_eq!(prerender_plan(10, 4, 1, 0, true), vec![4, 5]);
         assert!(prerender_plan(0, 0, 2, 2, false).is_empty());
-        let hits = vec![SearchHit {
-            chapter_index: 0,
-            char_offset: CharOffset(3),
-            char_len: 2,
-            snippet: String::new(),
-        }];
-        let highlights = search_highlights(&hits, Color::rgba(255, 255, 0, 128));
-        assert_eq!(highlights[0].char_start, CharOffset(3));
-        assert_eq!(highlights[0].char_end, CharOffset(5));
     }
 
     #[test]
