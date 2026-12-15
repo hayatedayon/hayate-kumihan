@@ -325,6 +325,29 @@ struct ContainerTag {
     new_item: bool,
 }
 
+/// 文字のブロックの float での、区間の役目。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TextFloatRole {
+    /// float の箱（ラベル）の区間。
+    Float,
+    /// float の後ろに並べる箱（`overflow` が `visible` 以外の箱）の区間。
+    Beside,
+}
+
+/// 文字のブロックの float を、横に並べて組むための印。`chapter_segments` が、float の箱とその後ろの
+/// 箱の形がそろったときだけ付ける。同じ組の区間は同じ `group` を持つ。
+#[derive(Clone, Debug)]
+struct TextFloatTag {
+    group: u32,
+    role: TextFloatRole,
+    /// float の側。縦組みでは段の頭に置くので、どちらの側でも同じ。
+    side: Float,
+    /// float の箱の、行に沿う向きの幅（行の長さの半分で抑えた後の値）。
+    width: f32,
+    /// float の箱と後ろの箱の間の余白。
+    gap: f32,
+}
+
 enum Segment {
     Text {
         items: Vec<Item>,
@@ -373,6 +396,8 @@ enum Segment {
         box_style: Option<Box<ComputedStyle>>,
         /// `::first-line` style, when a rule sets it.
         first_line: Option<Box<ComputedStyle>>,
+        /// 文字のブロックの float（ラベルの箱）か、その後ろに並べる箱の区間であることの印。
+        text_float: Option<Box<TextFloatTag>>,
     },
     Image {
         image: ImageHandle,
@@ -4556,6 +4581,356 @@ fn small_inline_image(
     Some((w, h, style.baseline_shift * style.font_size))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// テストで、文字のブロックの float を並べず、今までの普通のブロックとして組ませる
+    /// （スレッドごとの値）。落とす形が、並べない組み方と同じページの内容になることを確かめる。
+    pub(crate) static TEST_TEXT_FLOAT_OFF: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// 文字のブロックの float の箱が持てる項目の数。ラベルほどの小さい箱だけを並べる。
+const MAX_TEXT_FLOAT_ITEMS: usize = 4096;
+
+/// `chapter_segments` が `TextFloatPlanner` に渡す、章の組み方の値。
+#[derive(Clone, Copy)]
+struct TextFloatCx {
+    vertical: bool,
+    /// 行の長さ（横組みはページの本文の幅、縦組みは高さ）。
+    line_len: f32,
+    font_size: f32,
+}
+
+/// 集めている途中の、float の箱とその後ろの箱。
+struct OpenTextFloat {
+    group: u32,
+    /// float の要素の節の番号（`StyleCache` の節）と、`chain` の中の添字。
+    f_node: u32,
+    depth: usize,
+    /// float の要素の祖先の節の番号。後ろの箱が兄弟かどうかを確かめる。
+    ancestors: Vec<u32>,
+    side: Float,
+    css_width: Option<f32>,
+    gap: f32,
+    ok: bool,
+    /// float の要素か、その中に `padding` や枠があるか。
+    own_inset: bool,
+    float_segs: Vec<usize>,
+    beside: Option<BesideTextFloat>,
+}
+
+/// float の後ろに並べる箱（`overflow` が `visible` 以外の要素）に属する区間。
+struct BesideTextFloat {
+    e_node: u32,
+    e_depth: usize,
+    segs: Vec<usize>,
+}
+
+/// 文字のブロックの float（番号のラベルの `<div style="float: left">` など）と、そのすぐ後の
+/// `overflow` が `visible` 以外の箱を見つけ、横に並べて組む区間に印を付ける。`float` は継承しない
+/// ので、float は葉の `<p>` でなく祖先の要素に付く。ブロックを 1 つずつ見せると、同じ float の
+/// 要素に属する続きのブロックを 1 つの箱にまとめ、箱が閉じたときに形を確かめて印を付ける。
+/// 確かめる形が 1 つでも外れたら印を付けず、今までと同じ普通のブロックとして組まれる。
+struct TextFloatPlanner {
+    next_group: u32,
+    open: Option<OpenTextFloat>,
+    /// 直前のブロックにあった float の、親の節の番号と側（同じ側の float が続く形を落とす）。
+    prev_float: Option<(u32, Float)>,
+}
+
+fn is_table_part(tag: &str) -> bool {
+    matches!(
+        tag,
+        "table" | "tr" | "td" | "th" | "thead" | "tbody" | "tfoot" | "caption" | "colgroup" | "col"
+    )
+}
+
+impl TextFloatPlanner {
+    fn new() -> Self {
+        Self {
+            next_group: 0,
+            open: None,
+            prev_float: None,
+        }
+    }
+
+    /// このブロックの区間が、float の組に入れてよい形か。表・flex・grid・段組み・位置を指定した
+    /// 箱・ほかの書字方向の箱・画像や改ページを含むものは入れない。
+    fn block_fits(
+        chain: &[(u32, std::rc::Rc<ComputedStyle>)],
+        path: &[ElemRef],
+        from: usize,
+        segs: &[Segment],
+    ) -> bool {
+        if path.iter().any(|e| is_table_part(&e.tag)) {
+            return false;
+        }
+        for (i, (_, st)) in chain.iter().enumerate() {
+            if st.position != Position::Static
+                || matches!(
+                    st.display,
+                    Display::Flex
+                        | Display::InlineFlex
+                        | Display::Grid
+                        | Display::InlineGrid
+                        | Display::Table
+                )
+            {
+                return false;
+            }
+            // float の要素と、後ろの箱の要素に `clear` があるときは、並べない。
+            if i >= from && st.clear != Clear::None {
+                return false;
+            }
+        }
+        segs.iter().all(|seg| {
+            matches!(
+                seg,
+                Segment::Text {
+                    container: None,
+                    table_row: false,
+                    columns: None,
+                    writing_override: None,
+                    text_float: None,
+                    ..
+                }
+            )
+        })
+    }
+
+    /// 後ろの箱になる要素の添字。`from` から葉までで、いちばん外の `overflow` が `visible` 以外の要素。
+    fn beside_depth(chain: &[(u32, std::rc::Rc<ComputedStyle>)], from: usize) -> Option<usize> {
+        (from..chain.len()).find(|&k| {
+            let st = &chain[k].1;
+            st.overflow_x != "visible" || st.overflow_y != "visible"
+        })
+    }
+
+    /// `from` 以降の要素（float の要素とその中）に、`padding` か枠があるか。
+    fn has_inset(chain: &[(u32, std::rc::Rc<ComputedStyle>)], from: usize, vertical: bool) -> bool {
+        chain[from..].iter().any(|(_, st)| {
+            let (is, ie, cs, ce) = box_insets(st, vertical);
+            is + ie + cs + ce > 0.0
+        })
+    }
+
+    fn observe(
+        &mut self,
+        chain: &[(u32, std::rc::Rc<ComputedStyle>)],
+        path: &[ElemRef],
+        range: std::ops::Range<usize>,
+        segments: &mut [Segment],
+        cx: TextFloatCx,
+    ) {
+        let mut float_depths = chain
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, st))| st.float != Float::None)
+            .map(|(i, _)| i);
+        let first_float = float_depths.next();
+        let nested = float_depths.next().is_some();
+        let float_here = first_float.filter(|_| !nested);
+        let parent_of = |d: usize| if d == 0 { u32::MAX } else { chain[d - 1].0 };
+        let prev = self.prev_float;
+        self.prev_float = first_float.map(|d| (parent_of(d), chain[d].1.float));
+
+        if let Some(open) = self.open.as_mut() {
+            if let Some(beside) = open.beside.as_mut() {
+                if float_here.is_none()
+                    && !nested
+                    && chain.len() > beside.e_depth
+                    && chain[beside.e_depth].0 == beside.e_node
+                {
+                    open.ok &= Self::block_fits(chain, path, open.depth, &segments[range.clone()]);
+                    beside.segs.extend(range);
+                    return;
+                }
+            } else if float_here == Some(open.depth) && chain[open.depth].0 == open.f_node {
+                open.ok &= Self::block_fits(chain, path, open.depth, &segments[range.clone()]);
+                open.own_inset |= Self::has_inset(chain, open.depth, cx.vertical);
+                open.float_segs.extend(range);
+                return;
+            } else if open.ok
+                && first_float.is_none()
+                && chain.len() > open.depth
+                && chain[open.depth].0 != open.f_node
+                && chain[..open.depth]
+                    .iter()
+                    .map(|c| c.0)
+                    .eq(open.ancestors.iter().copied())
+            {
+                if let Some(k) = Self::beside_depth(chain, open.depth) {
+                    open.ok &= Self::block_fits(chain, path, open.depth, &segments[range.clone()]);
+                    open.beside = Some(BesideTextFloat {
+                        e_node: chain[k].0,
+                        e_depth: k,
+                        segs: range.collect(),
+                    });
+                    return;
+                }
+            }
+            // この組は、ここで閉じる。
+            self.finish(segments, cx);
+        }
+
+        let Some(d) = float_here else {
+            return;
+        };
+        let side = chain[d].1.float;
+        let continues_same_side = prev.is_some_and(|(p, s)| p == parent_of(d) && s == side);
+        let fits = Self::block_fits(chain, path, d, &segments[range.clone()]);
+        let st = &chain[d].1;
+        let idx = if cx.vertical {
+            2
+        } else if side == Float::Right {
+            3
+        } else {
+            1
+        };
+        let margin_px = [
+            st.margin_top,
+            st.margin_right,
+            st.margin_bottom,
+            st.margin_left,
+        ][idx];
+        let gap = if let Some(pct) = st.margin_pct[idx] {
+            cx.line_len * pct / 100.0
+        } else if st.margin_set[idx] {
+            margin_px
+        } else {
+            cx.font_size * 0.5
+        };
+        let gap = if gap.is_finite() {
+            gap.clamp(0.0, cx.line_len / 4.0)
+        } else {
+            0.5 * cx.font_size
+        };
+        self.open = Some(OpenTextFloat {
+            group: self.next_group,
+            f_node: chain[d].0,
+            depth: d,
+            ancestors: chain[..d].iter().map(|c| c.0).collect(),
+            side,
+            css_width: if cx.vertical { st.height } else { st.width },
+            gap,
+            ok: fits && !continues_same_side,
+            own_inset: Self::has_inset(chain, d, cx.vertical),
+            float_segs: range.collect(),
+            beside: None,
+        });
+        self.next_group += 1;
+    }
+
+    /// 組を閉じる。形がそろっていれば、区間に印を付ける。
+    fn finish(&mut self, segments: &mut [Segment], cx: TextFloatCx) {
+        let Some(open) = self.open.take() else {
+            return;
+        };
+        #[cfg(test)]
+        if TEST_TEXT_FLOAT_OFF.with(|c| c.get()) {
+            return;
+        }
+        let Some(beside) = open.beside else {
+            return;
+        };
+        if !open.ok || open.float_segs.is_empty() || beside.segs.is_empty() {
+            return;
+        }
+        // float の区間と後ろの箱の区間は、切れ目なく続いていなければならない。
+        let all: Vec<usize> = open
+            .float_segs
+            .iter()
+            .chain(beside.segs.iter())
+            .copied()
+            .collect();
+        if all.windows(2).any(|w| w[1] != w[0] + 1)
+            || all.last().is_some_and(|&i| i >= segments.len())
+        {
+            return;
+        }
+        // float の箱の字と項目。字のある箱だけ、小さい箱だけを並べる。
+        let mut has_text = false;
+        let mut item_count = 0usize;
+        let mut max_content = 0.0f32;
+        for &i in &open.float_segs {
+            let Segment::Text {
+                items, box_style, ..
+            } = &segments[i]
+            else {
+                return;
+            };
+            if let Some(st) = box_style.as_deref() {
+                // 余白や枠のある float の箱は、幅の計算を広げないよう並べない。
+                // 上の余白だけは、float の要素の外の祖先から来たものに限って許す。後ろの箱の前に
+                // 同じ量を足して、float の箱もその分だけ下げる。
+                let (is, ie, cs, ce) = box_insets(st, cx.vertical);
+                if is + ie + ce > 0.0 || (cs > 0.0 && open.own_inset) {
+                    return;
+                }
+                // 後ろの箱の 1 行目も同じ祖先の余白を足すなら、二重になるので並べない。
+                if cs > 0.0 {
+                    let beside_cs = match beside.segs.first().map(|&b| &segments[b]) {
+                        Some(Segment::Text {
+                            box_style: Some(bst),
+                            ..
+                        }) => box_insets(bst, cx.vertical).2,
+                        _ => 0.0,
+                    };
+                    if beside_cs > 0.0 {
+                        return;
+                    }
+                }
+            }
+            item_count += items.len();
+            if item_count > MAX_TEXT_FLOAT_ITEMS {
+                return;
+            }
+            has_text |= items.iter().any(|it| match it {
+                Item::Glyph(g) => !g.annotation,
+                Item::Ruby { .. }
+                | Item::Tcy { .. }
+                | Item::Sideways(_)
+                | Item::VerticalRun(_)
+                | Item::Warichu { .. }
+                | Item::Math { .. } => true,
+                _ => false,
+            });
+            let measured: Vec<Item> = items
+                .iter()
+                .filter(|it| !matches!(it, Item::Indent(_)))
+                .cloned()
+                .collect();
+            for line in break_lines(&measured, TextAlign::Start, 1.0e6) {
+                let len: f32 = line.items.iter().map(|it| it.advance()).sum();
+                max_content = max_content.max(len);
+            }
+        }
+        if !has_text {
+            return;
+        }
+        let natural = open.css_width.unwrap_or(max_content);
+        if !(natural.is_finite() && natural > 0.0) || natural > cx.line_len - 2.0 * cx.font_size {
+            return;
+        }
+        let width = natural.min(cx.line_len / 2.0);
+        for (n, &i) in all.iter().enumerate() {
+            if let Segment::Text { text_float, .. } = &mut segments[i] {
+                *text_float = Some(Box::new(TextFloatTag {
+                    group: open.group,
+                    role: if n < open.float_segs.len() {
+                        TextFloatRole::Float
+                    } else {
+                        TextFloatRole::Beside
+                    },
+                    side: open.side,
+                    width,
+                    gap: open.gap,
+                }));
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn chapter_segments(
     shaper: &mut Shaper,
@@ -4592,6 +4967,12 @@ fn chapter_segments(
     let mut first_letter_cache: HashMap<Vec<ElemRef>, Option<std::rc::Rc<ComputedStyle>>> =
         HashMap::new();
 
+    let float_cx = TextFloatCx {
+        vertical,
+        line_len: line.length,
+        font_size: settings.font_size,
+    };
+    let mut float_planner = TextFloatPlanner::new();
     let mut ol_counter = 0usize;
     let mut prev_container_key: Option<String> = None;
     // CSS counters: name -> stack of values (nested scopes).
@@ -4618,6 +4999,7 @@ fn chapter_segments(
         {
             continue;
         }
+        let block_segments_start = segments.len();
         if block_style.page_break_before {
             segments.push(Segment::PageBreak(block_style.break_before_parity.clone()));
         }
@@ -4914,6 +5296,7 @@ fn chapter_segments(
                     writing_override,
                     box_style: box_style.clone(),
                     first_line: first_line_style.clone(),
+                    text_float: None,
                 });
                 flushed += 1;
             }
@@ -5646,7 +6029,15 @@ fn chapter_segments(
         if block_style.page_break_after {
             segments.push(Segment::PageBreak(block_style.break_after_parity.clone()));
         }
+        float_planner.observe(
+            &chain,
+            &block.path,
+            block_segments_start..segments.len(),
+            &mut segments,
+            float_cx,
+        );
     }
+    float_planner.finish(&mut segments, float_cx);
     segments.append(&mut deferred_caption);
     segments
 }
@@ -8467,6 +8858,84 @@ fn adjusted_page_box(settings: &LayoutSettings, vertical: bool) -> Option<(Layou
     Some((adjusted, top - left))
 }
 
+/// 文字のブロックの float の箱の、区間ごとの行（行の送り付き）と背景。
+#[derive(Default)]
+struct TextFloatPart {
+    lines: Vec<(Line, f32)>,
+    background: Option<[u8; 4]>,
+    border: Option<(f32, [u8; 4])>,
+    box_style: Option<Box<ComputedStyle>>,
+}
+
+/// 並べている最中の、文字のブロックの float。
+struct ActiveTextFloat {
+    group: u32,
+    side: Float,
+    width: f32,
+    /// 後ろの箱の行を縮める量（行に沿う向きの頭側と終わり側）。
+    inset_start: f32,
+    inset_end: f32,
+    /// まだ置いていない float の箱。後ろの箱の 1 行目を組むときに置く。
+    pending: Option<Vec<TextFloatPart>>,
+    span: usize,
+    /// float を置いたページの番号と、float の箱の終わり（`cursor` の値）、置いたときの行の番号。
+    page_idx: usize,
+    bottom: f32,
+    line_no0: usize,
+}
+
+/// ブロックの背景と枠の表示項目。`rect` は（左, 上, 右, 下）。
+fn block_box_items(
+    style: Option<&ComputedStyle>,
+    background: Option<[u8; 4]>,
+    border: Option<(f32, [u8; 4])>,
+    rect: (f32, f32, f32, f32),
+    book: &Book,
+    bg_cache: &mut HashMap<String, Option<ImageHandle>>,
+) -> Vec<DisplayItem> {
+    let (x0, y0, x1, y1) = rect;
+    if let Some(st) = style {
+        let (bg, border_img, mask_img) = box_images(st, book, bg_cache);
+        return paint_box(
+            st,
+            x0,
+            y0,
+            x1 - x0,
+            y1 - y0,
+            bg.as_ref(),
+            border_img.as_ref(),
+            mask_img.as_ref(),
+        );
+    }
+    let mut rects = Vec::new();
+    if let Some(color) = background {
+        rects.push(DisplayItem::Rect(RectPlacement::new(
+            x0,
+            y0,
+            x1 - x0,
+            y1 - y0,
+            color.into(),
+        )));
+    }
+    if let Some((bw, color)) = border {
+        for (x, y, w, h) in [
+            (x0, y0, x1 - x0, bw),
+            (x0, y1 - bw, x1 - x0, bw),
+            (x0, y0, bw, y1 - y0),
+            (x1 - bw, y0, bw, y1 - y0),
+        ] {
+            rects.push(DisplayItem::Rect(RectPlacement::new(
+                x,
+                y,
+                w,
+                h,
+                color.into(),
+            )));
+        }
+    }
+    rects
+}
+
 fn layout_chapters(
     fs: &mut FontSystem,
     book: &Book,
@@ -8699,6 +9168,9 @@ fn layout_chapters_inner(
     }
     let mut floats: Vec<FloatState> = Vec::new();
     let mut line_no = 0usize;
+    // 文字のブロックの float: 並べている組と、並べるのをやめた組。
+    let mut text_float: Option<ActiveTextFloat> = None;
+    let mut rejected_text_float: Option<u32> = None;
 
     // ページ数の上限。細工された本（終わらない改ページや画像）がページを
     // 際限なく作らないようにする。
@@ -9294,6 +9766,97 @@ fn layout_chapters_inner(
             );
             continue;
         }
+        // 文字のブロックの float（ラベルの箱）: 行を組んで預け、後ろの箱の 1 行目を組むときに
+        // 置く。置けない形なら、普通のブロックとして組む。
+        if let Segment::Text {
+            text_float: Some(tag),
+            ..
+        } = segment
+        {
+            if tag.role == TextFloatRole::Float && rejected_text_float != Some(tag.group) {
+                let (group, side, width, gap) = (tag.group, tag.side, tag.width, tag.gap);
+                let first = seg_idx - 1;
+                let in_group = |seg: &Segment, role: TextFloatRole| {
+                    matches!(seg, Segment::Text { text_float: Some(t), .. }
+                        if t.group == group && t.role == role)
+                };
+                let mut end = seg_idx;
+                while end < segments.len() && in_group(&segments[end], TextFloatRole::Float) {
+                    end += 1;
+                }
+                let has_beside = segments
+                    .get(end)
+                    .is_some_and(|seg| in_group(seg, TextFloatRole::Beside));
+                floats.retain(|f| f.start_line + f.span > line_no);
+                let inline_full = if vertical { text_h } else { text_w };
+                let cross_full = if vertical { text_w } else { text_h };
+                let mut parts: Vec<TextFloatPart> = Vec::new();
+                let mut height = 0.0f32;
+                let usable = has_beside
+                    && floats.is_empty()
+                    && text_float.is_none()
+                    && inline_full - (width + gap) >= 2.0 * settings.font_size;
+                if usable {
+                    for seg in &segments[first..end] {
+                        if let Segment::Text {
+                            items,
+                            align,
+                            background,
+                            border,
+                            box_style,
+                            heading,
+                            ..
+                        } = seg
+                        {
+                            // 字下げは、ラベルの字を下げないよう使わない。
+                            let items: Vec<Item> = items
+                                .iter()
+                                .filter(|i| !matches!(i, Item::Indent(_)))
+                                .cloned()
+                                .collect();
+                            let mut lines = Vec::new();
+                            for line in break_lines(&items, *align, width) {
+                                let mut advance = line_cross_advance(&line, pitch);
+                                if *heading {
+                                    advance = (advance / pitch).ceil() * pitch;
+                                }
+                                height += advance;
+                                lines.push((line, advance));
+                            }
+                            parts.push(TextFloatPart {
+                                lines,
+                                background: *background,
+                                border: *border,
+                                box_style: box_style.clone(),
+                            });
+                        }
+                    }
+                }
+                if usable && height > 0.0 && height <= cross_full + 0.5 {
+                    let span = ((height / pitch).ceil() as usize).max(1);
+                    let (inset_start, inset_end) = if !vertical && side == Float::Right {
+                        (0.0, width + gap)
+                    } else {
+                        (width + gap, 0.0)
+                    };
+                    text_float = Some(ActiveTextFloat {
+                        group,
+                        side,
+                        width,
+                        inset_start,
+                        inset_end,
+                        pending: Some(parts),
+                        span,
+                        page_idx: 0,
+                        bottom: 0.0,
+                        line_no0: 0,
+                    });
+                    seg_idx = end;
+                    continue;
+                }
+                rejected_text_float = Some(group);
+            }
+        }
         match segment {
             Segment::PageBreak(parity) => {
                 floats.clear();
@@ -9328,11 +9891,21 @@ fn layout_chapters_inner(
                 widows,
                 box_style,
                 first_line,
+                text_float: seg_text_float,
                 ..
             } => {
                 if page.items.is_empty() {
                     page.chapter_index = *chapter;
                 }
+                // 後ろの箱の区間は、float の幅と余白だけ縮める（`hanging` に足す）。
+                let beside_group = seg_text_float
+                    .as_deref()
+                    .filter(|t| t.role == TextFloatRole::Beside)
+                    .map(|t| t.group);
+                let (inset_start, inset_end, beside_active) = match (&text_float, beside_group) {
+                    (Some(a), Some(g)) if a.group == g => (a.inset_start, a.inset_end, true),
+                    _ => (0.0, 0.0, false),
+                };
                 // `clear`: push the cursor past the matching
                 // floats so this block starts below them. Vertical
                 // floats sit at the column head regardless of side,
@@ -9754,6 +10327,115 @@ fn layout_chapters_inner(
                     let full_len = (if vertical { text_h } else { text_w }) - pad_is - pad_ie;
                     let mut breaker = LineBreaker::with_style(items, *align, style_ref);
                     let mut first_line_pending = first_line.is_some();
+                    // float の箱を置く。後ろの箱の 1 行目と同じページに置くので、入らなければ、
+                    // 両方を次のページの頭へ送る。
+                    if let Some(active) = text_float
+                        .as_mut()
+                        .filter(|a| beside_active && a.pending.is_some())
+                    {
+                        let parts = active.pending.take().unwrap_or_default();
+                        // float の箱だけの上の余白（親の `padding-top` など）は、後ろの箱の 1 行目が
+                        // 同じ量を足すので、float の箱もそれだけ下げて、行をそろえる。
+                        let fpad = parts
+                            .first()
+                            .and_then(|p| p.box_style.as_deref())
+                            .map_or(0.0, |st| box_insets(st, vertical).2);
+                        let probe_len = (full_len - *hanging - inset_start - inset_end).max(10.0);
+                        let first_advance = {
+                            let mut probe = LineBreaker::with_style(items, *align, style_ref);
+                            probe.next_line(probe_len).map_or(0.0, |l| {
+                                let a = line_cross_advance(&l, pitch);
+                                if *heading {
+                                    (a / pitch).ceil() * pitch
+                                } else {
+                                    a
+                                }
+                            })
+                        };
+                        let cross_len = if vertical { text_w } else { text_h };
+                        let need = (fpad + active.span as f32 * pitch).max(pad_cs + first_advance);
+                        if cursor > 0.0 && cursor + need > cross_len + 0.5 {
+                            floats.clear();
+                            line_no = 0;
+                            new_page(&mut pages, &mut page, &mut cursor);
+                        }
+                        let fcur = cursor + fpad;
+                        let x = if !vertical && active.side == Float::Right {
+                            settings.page_width - margin - active.width
+                        } else {
+                            margin
+                        };
+                        let mut acc = 0.0f32;
+                        for part in &parts {
+                            let at = page.items.len();
+                            let part_start = acc;
+                            for (line, advance) in &part.lines {
+                                if vertical {
+                                    let x_center =
+                                        settings.page_width - margin - fcur - acc - advance / 2.0;
+                                    emit_column(&mut page, line, x_center, margin, active.width);
+                                } else {
+                                    emit_row(
+                                        &mut page,
+                                        line,
+                                        margin + fcur + acc,
+                                        x,
+                                        *advance,
+                                        active.width,
+                                    );
+                                }
+                                acc += advance;
+                            }
+                            let style = part.box_style.as_deref();
+                            if acc > part_start
+                                && (part.background.is_some()
+                                    || part.border.is_some()
+                                    || style.is_some())
+                            {
+                                let (x0, y0, x1, y1) = if vertical {
+                                    (
+                                        settings.page_width - margin - fcur - acc,
+                                        margin,
+                                        settings.page_width - margin - fcur - part_start,
+                                        margin + active.width,
+                                    )
+                                } else {
+                                    (
+                                        x,
+                                        margin + fcur + part_start,
+                                        x + active.width,
+                                        margin + fcur + acc,
+                                    )
+                                };
+                                let rects = block_box_items(
+                                    style,
+                                    part.background,
+                                    part.border,
+                                    (x0, y0, x1, y1),
+                                    book,
+                                    &mut bg_cache,
+                                );
+                                let count = rects.len();
+                                let tail = page.items.split_off(at);
+                                page.items.extend(rects);
+                                page.items.extend(tail);
+                                if let Some(st) = style {
+                                    apply_block_paint(
+                                        &mut page.items[at + count..],
+                                        st,
+                                        x0,
+                                        y0,
+                                        x1 - x0,
+                                        y1 - y0,
+                                    );
+                                }
+                            }
+                        }
+                        active.page_idx = pages.len();
+                        active.bottom = fcur + active.span as f32 * pitch;
+                        active.line_no0 = line_no;
+                        cursor += fpad;
+                    }
                     // Cross-start padding inside the box.
                     let frag_start_cursor = cursor;
                     cursor += pad_cs;
@@ -9765,20 +10447,23 @@ fn layout_chapters_inner(
                                 .filter(|f| f.start_line <= line_no)
                                 .map(|f| f.offset)
                                 .fold(0.0, f32::max)
-                                .max(*hanging);
-                            ((full_len - off).max(10.0), off + pad_is)
+                                .max(*hanging)
+                                + inset_start;
+                            ((full_len - off - inset_end).max(10.0), off + pad_is)
                         } else {
                             let left = floats
                                 .iter()
                                 .filter(|f| f.start_line <= line_no && f.side == Float::Left)
                                 .map(|f| f.offset)
                                 .fold(0.0, f32::max)
-                                .max(*hanging);
+                                .max(*hanging)
+                                + inset_start;
                             let right = floats
                                 .iter()
                                 .filter(|f| f.start_line <= line_no && f.side == Float::Right)
                                 .map(|f| f.offset)
-                                .fold(0.0, f32::max);
+                                .fold(0.0, f32::max)
+                                + inset_end;
                             ((full_len - left - right).max(10.0), left + pad_is)
                         };
                         let Some(line) = breaker.next_line(max_len) else {
@@ -9896,15 +10581,15 @@ fn layout_chapters_inner(
                         let (x0, y0, x1, y1) = if vertical {
                             (
                                 settings.page_width - margin - f.end_cursor,
-                                margin,
+                                margin + inset_start,
                                 settings.page_width - margin - f.start_cursor,
-                                margin + text_h,
+                                margin + text_h - inset_end,
                             )
                         } else {
                             (
-                                margin,
+                                margin + inset_start,
                                 margin + f.start_cursor,
-                                margin + text_w,
+                                margin + text_w - inset_end,
                                 margin + f.end_cursor,
                             )
                         };
@@ -9976,6 +10661,22 @@ fn layout_chapters_inner(
                 }
                 if *block_after > 0.0 {
                     cursor += block_after;
+                }
+                // 後ろの箱が float より短いとき、後の流れは float の下から始まる。
+                if beside_active {
+                    let last = !segments.get(seg_idx).is_some_and(|seg| {
+                        matches!(seg, Segment::Text { text_float: Some(t), .. }
+                            if Some(t.group) == beside_group && t.role == TextFloatRole::Beside)
+                    });
+                    if last {
+                        if let Some(a) = text_float.take() {
+                            if a.pending.is_none() && pages.len() == a.page_idx && cursor < a.bottom
+                            {
+                                line_no = line_no.max(a.line_no0 + a.span);
+                                cursor = a.bottom;
+                            }
+                        }
+                    }
                 }
             }
             Segment::Image {
