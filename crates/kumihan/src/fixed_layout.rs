@@ -720,6 +720,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "svg")]
     fn fixed_spread_page_places_decoded_images() {
         let book = fixed_book();
         let spreads = fixed_layout_spreads(&book, 800.0, 600.0, false);
@@ -771,6 +772,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "svg")]
     fn fixed_spread_pages_and_single_page() {
         let book = fixed_book();
         // Cover alone: [0], [1, 2]; the second spread keeps the
@@ -802,6 +804,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "svg")]
     fn fixed_page_decode_failure_empties_only_that_side() {
         let mut book = fixed_book();
         // Corrupt bytes and a missing archive entry: neither
@@ -827,6 +830,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "svg")]
     fn fixed_spread_pages_fail_when_the_decoded_images_reach_the_limit() {
         use crate::layout::TEST_DECODE_LIMITS;
         // 4 ページ（見開き 2 つ）。画素は、1 つ目の見開きが PNG の 14,000 バイトと

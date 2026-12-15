@@ -312,6 +312,7 @@ fn svg_with_a_deep_clip_path_chain_is_not_drawn() {
 }
 
 #[test]
+#[cfg(feature = "svg")]
 fn svg_with_a_few_clip_paths_filters_and_text_is_drawn() {
     let svg = format!(
         "{SVG_HEAD}<defs>\

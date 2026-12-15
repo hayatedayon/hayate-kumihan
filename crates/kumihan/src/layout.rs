@@ -2646,6 +2646,34 @@ fn charge_decoded_bytes(bytes: usize) -> bool {
     true
 }
 
+/// The font database SVG `<text>` resolves its fonts from. Without the `svg`
+/// feature no SVG is drawn, so this is an empty type that is never built.
+#[cfg(feature = "svg")]
+pub(crate) type SvgFontDb = resvg::usvg::fontdb::Database;
+#[cfg(not(feature = "svg"))]
+pub(crate) struct SvgFontDb;
+
+/// Without the `svg` feature an SVG is not an image: the caller drops it, as it drops
+/// any image it cannot decode.
+#[cfg(not(feature = "svg"))]
+fn decode_svg(
+    _bytes: &[u8],
+    _svg_fonts: Option<&Arc<SvgFontDb>>,
+    _book_images: Option<&SvgBookImages<'_>>,
+) -> Option<Arc<DecodedImage>> {
+    None
+}
+
+#[cfg(not(feature = "svg"))]
+fn build_svg_font_db(
+    _fs: &FontSystem,
+    _wanted: &std::collections::HashSet<String>,
+    _bold: bool,
+    _italic: bool,
+) -> Arc<SvgFontDb> {
+    Arc::new(SvgFontDb)
+}
+
 /// SVG documents above this size, or with more elements than
 /// this, are not rendered (parser CPU/memory guard).
 const MAX_SVG_BYTES: usize = 8 * 1024 * 1024;
@@ -2679,7 +2707,7 @@ pub(crate) struct SvgBookImages<'a> {
 /// Cached SVG font database: (db, families covered, bold covered,
 /// italic covered). Rebuilt only when a document asks for more.
 type SvgFontCache = Option<(
-    Arc<resvg::usvg::fontdb::Database>,
+    Arc<SvgFontDb>,
     std::collections::HashSet<String>,
     bool,
     bool,
@@ -2694,7 +2722,7 @@ type SvgFontCache = Option<(
 /// ページも本も捨てない。
 pub(crate) fn decode_image(
     bytes: &[u8],
-    svg_fonts: Option<&Arc<resvg::usvg::fontdb::Database>>,
+    svg_fonts: Option<&Arc<SvgFontDb>>,
 ) -> Option<ImageHandle> {
     decode_pixels(bytes, svg_fonts)
         .map(|pixels| ImageHandle::from_decoded(ImageId::of_bytes(bytes), pixels))
@@ -2704,7 +2732,7 @@ pub(crate) fn decode_image(
 /// `<image>` は、`book_images` に載っている本の中のラスタ画像だけを引ける。
 pub(crate) fn decode_inline_svg(
     markup: &[u8],
-    svg_fonts: Option<&Arc<resvg::usvg::fontdb::Database>>,
+    svg_fonts: Option<&Arc<SvgFontDb>>,
     book_images: &SvgBookImages<'_>,
 ) -> Option<ImageHandle> {
     let decoded = decode_svg(markup, svg_fonts, Some(book_images))?;
@@ -2719,7 +2747,7 @@ pub(crate) fn decode_inline_svg(
 /// The pixels of [`decode_image`], before they get an id.
 pub(crate) fn decode_pixels(
     bytes: &[u8],
-    svg_fonts: Option<&Arc<resvg::usvg::fontdb::Database>>,
+    svg_fonts: Option<&Arc<SvgFontDb>>,
 ) -> Option<Arc<DecodedImage>> {
     let decoded = decode_image_unmetered(bytes, svg_fonts)?;
     // 復号した合計の上限（`DecodeBudgetGuard` の間だけ効く）。
@@ -2728,7 +2756,7 @@ pub(crate) fn decode_pixels(
 
 fn decode_image_unmetered(
     bytes: &[u8],
-    svg_fonts: Option<&Arc<resvg::usvg::fontdb::Database>>,
+    svg_fonts: Option<&Arc<SvgFontDb>>,
 ) -> Option<Arc<DecodedImage>> {
     if let Some(svg) = decode_svg(bytes, svg_fonts, None) {
         return Some(svg);
@@ -2776,9 +2804,10 @@ fn premultiply(mut rgba: Vec<u8>) -> Vec<u8> {
 /// 1600px on the long side; pixmap data is premultiplied RGBA.
 /// `<text>` elements resolve fonts from `svg_fonts` (the engine's
 /// font database, system + embedded faces) when provided.
+#[cfg(feature = "svg")]
 fn decode_svg(
     bytes: &[u8],
-    svg_fonts: Option<&Arc<resvg::usvg::fontdb::Database>>,
+    svg_fonts: Option<&Arc<SvgFontDb>>,
     book_images: Option<&SvgBookImages<'_>>,
 ) -> Option<Arc<DecodedImage>> {
     // SVGZ is gzip-compressed SVG; expand bounded, then treat
@@ -2855,9 +2884,10 @@ fn decode_svg(
 /// `file:` or a network URL resolves to nothing, so sub-documents
 /// cannot recurse. Scripts, event handlers and foreignObject are
 /// never executed/rendered by usvg in the first place.
+#[cfg(feature = "svg")]
 fn parse_svg(
     bytes: &[u8],
-    svg_fonts: Option<&Arc<resvg::usvg::fontdb::Database>>,
+    svg_fonts: Option<&Arc<SvgFontDb>>,
     book_images: Option<&SvgBookImages<'_>>,
     raster: bool,
 ) -> Option<(resvg::usvg::Tree, usize)> {
@@ -2895,11 +2925,13 @@ fn parse_svg(
 
 /// 1 つの SVG が引いたラスタ画像の数と、写した符号化済みのバイト数。
 #[derive(Default)]
+#[cfg(feature = "svg")]
 struct SvgRasterUse {
     count: std::sync::atomic::AtomicUsize,
     encoded: std::sync::atomic::AtomicUsize,
 }
 
+#[cfg(feature = "svg")]
 impl SvgRasterUse {
     fn resolved(&self) -> usize {
         self.count
@@ -2955,6 +2987,7 @@ impl SvgRasterUse {
 /// 木を描くときに復号するラスタ画像の画素のバイト数（RGBA）の合計。`<use>`・マスク・
 /// クリップ・パターン・`feImage` が同じ画像を何度も指すときは、描くたびに復号するので、
 /// 参照のたびに数える。たどる量が上限を超えるときは `None`。
+#[cfg(feature = "svg")]
 fn svg_raster_bytes(tree: &resvg::usvg::Tree) -> Option<u64> {
     let mut acc = SvgRasterWalk::default();
     acc.group(tree.root(), 0)?;
@@ -2962,11 +2995,13 @@ fn svg_raster_bytes(tree: &resvg::usvg::Tree) -> Option<u64> {
 }
 
 #[derive(Default)]
+#[cfg(feature = "svg")]
 struct SvgRasterWalk {
     bytes: u64,
     visits: usize,
 }
 
+#[cfg(feature = "svg")]
 impl SvgRasterWalk {
     fn group(&mut self, group: &resvg::usvg::Group, depth: usize) -> Option<()> {
         use resvg::usvg::filtra_types::Primitive;
@@ -3057,6 +3092,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// `usvg` が木にした SVG を描く費用が上限の内側かを、描く前に見積もる。
 /// 参照の鎖（`clip-path`・`mask`）の深さと、フィルターの費用の合計を調べる。
+#[cfg(feature = "svg")]
 fn svg_render_cost_within_limits(tree: &resvg::usvg::Tree, scale: f32) -> bool {
     // 鎖の深さは、繰り返しで数える（木を再帰でたどる前に、深い鎖を断つ）。
     for clip in tree.clip_paths() {
@@ -3089,6 +3125,7 @@ fn svg_render_cost_within_limits(tree: &resvg::usvg::Tree, scale: f32) -> bool {
     svg_filter_cost(tree.root(), &mut cost, 0) && cost.cost <= MAX_SVG_FILTER_COST
 }
 
+#[cfg(feature = "svg")]
 struct SvgFilterCost {
     scale2: f64,
     cost: f64,
@@ -3097,6 +3134,7 @@ struct SvgFilterCost {
     visits: usize,
 }
 
+#[cfg(feature = "svg")]
 fn svg_filter_cost(group: &resvg::usvg::Group, acc: &mut SvgFilterCost, depth: usize) -> bool {
     use resvg::usvg::filtra_types::Primitive;
     acc.visits += 1;
@@ -3216,12 +3254,13 @@ fn svg_font_emphasis(bytes: &[u8]) -> (bool, bool) {
 /// Japanese. Bold/italic collections load only when the
 /// document asks for them. Built once per layout and cached by
 /// the caller; the family set accumulates across documents.
+#[cfg(feature = "svg")]
 fn build_svg_font_db(
     fs: &FontSystem,
     wanted: &std::collections::HashSet<String>,
     bold: bool,
     italic: bool,
-) -> Arc<resvg::usvg::fontdb::Database> {
+) -> Arc<SvgFontDb> {
     use cosmic_text::fontdb::Source as Src;
     use resvg::usvg::fontdb::Source as Dst;
     let mut db = resvg::usvg::fontdb::Database::new();
@@ -5854,7 +5893,7 @@ fn chapter_segments(
                             book.images.get(src).map(|b| &b[..])
                         };
                         let decoded = bytes.and_then(|b| {
-                            if svg_has_text(b) {
+                            if cfg!(feature = "svg") && svg_has_text(b) {
                                 let mut families = svg_font_families(b);
                                 families.insert(settings.font_family.to_ascii_lowercase());
                                 let (bold, italic) = svg_font_emphasis(b);
@@ -11297,6 +11336,7 @@ mod security_tests {
     }
 
     #[test]
+    #[cfg(feature = "svg")]
     fn svg_image_href_does_not_read_local_files() {
         // A real PNG on disk, referenced by absolute path and by
         // file:// URL. usvg's default resolver would read it;
@@ -11374,6 +11414,7 @@ mod security_tests {
         r#"xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink""#;
 
     #[test]
+    #[cfg(feature = "svg")]
     fn svg_image_draws_a_raster_image_of_the_book() {
         let images = book_images(&[
             (
@@ -11418,6 +11459,7 @@ mod security_tests {
     }
 
     #[test]
+    #[cfg(feature = "svg")]
     fn svg_image_does_not_draw_what_is_not_a_raster_image_of_the_book() {
         let inner_svg: Arc<[u8]> = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="red"/></svg>"#[..].into();
         let images = book_images(&[
@@ -11464,6 +11506,7 @@ mod security_tests {
     }
 
     #[test]
+    #[cfg(feature = "svg")]
     fn svg_image_counts_only_the_first_sixteen_images() {
         let images = book_images(&[(
             "OEBPS/img/a.png",
@@ -11491,6 +11534,7 @@ mod security_tests {
     }
 
     #[test]
+    #[cfg(feature = "svg")]
     fn svg_image_is_counted_in_the_decode_budget() {
         let images = book_images(&[(
             "OEBPS/img/a.png",
@@ -11527,6 +11571,7 @@ mod security_tests {
     }
 
     #[test]
+    #[cfg(feature = "svg")]
     fn svg_image_used_many_times_is_not_decoded_that_many_times() {
         // 2000×2000（RGBA で 16 MB）の画像を `<use>` で 100 回置くと、描くたびに復号するので
         // 1.6 GB になる。1 つの SVG の上限（128 MiB）を超えるので、画像は描かない。
@@ -11549,6 +11594,7 @@ mod security_tests {
     }
 
     #[test]
+    #[cfg(feature = "svg")]
     fn svg_data_uri_image_is_drawn_but_not_when_it_claims_too_large_a_size() {
         fn b64(bytes: &[u8]) -> String {
             const T: &[u8; 64] =
@@ -11589,6 +11635,7 @@ mod security_tests {
     }
 
     #[test]
+    #[cfg(feature = "svg")]
     fn svg_image_larger_than_the_decoder_cap_is_not_drawn() {
         // IHDR だけが 9000×9000 を名乗る PNG。1 辺の上限（8192）で、中身を読む前に断る。
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
@@ -11609,6 +11656,7 @@ mod security_tests {
     }
 
     #[test]
+    #[cfg(feature = "svg")]
     fn webp_gif_bmp_and_svgz_decode() {
         let img = image::RgbaImage::from_pixel(6, 4, image::Rgba([0, 128, 255, 255]));
         for format in [
@@ -11654,6 +11702,7 @@ mod security_tests {
     }
 
     #[test]
+    #[cfg(feature = "svg")]
     fn svg_script_and_foreign_object_do_not_render() {
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><script>alert(1)</script><foreignObject width="16" height="16"><div xmlns="http://www.w3.org/1999/xhtml">x</div></foreignObject></svg>"#;
         let decoded = decode_image(svg, None).expect("svg renders");
@@ -11661,6 +11710,7 @@ mod security_tests {
     }
 
     #[test]
+    #[cfg(feature = "svg")]
     fn svg_nested_data_uri_is_rejected() {
         // data:image/svg+xml inside SVG would recurse into
         // sub-documents; only raster data URIs are honoured.

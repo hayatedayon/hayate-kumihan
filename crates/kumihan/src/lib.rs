@@ -2165,7 +2165,7 @@ mod tests {
     }
 
     #[test]
-    fn search_options_case_width_regex() {
+    fn search_options_case_and_width() {
         let book = book_with(
             "<html><body><p>ＡＢＣとabcとｶﾞﾝﾊﾞﾙとガンバル。第3章と第12章。</p></body></html>",
         );
@@ -2207,6 +2207,14 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].char_offset, CharOffset(0));
         assert_eq!(hits[0].char_len, 3);
+    }
+
+    #[cfg(feature = "regex")]
+    #[test]
+    fn search_options_regex() {
+        let book = book_with(
+            "<html><body><p>ＡＢＣとabcとｶﾞﾝﾊﾞﾙとガンバル。第3章と第12章。</p></body></html>",
+        );
         // Regex.
         let opts = SearchOptions {
             regex: true,
@@ -2222,6 +2230,22 @@ mod tests {
         ));
         // Empty regex matches are skipped.
         assert_eq!(search_book(&book, "x*", &opts).unwrap().len(), 0);
+    }
+
+    #[cfg(not(feature = "regex"))]
+    #[test]
+    fn a_regex_search_without_the_feature_is_refused() {
+        let book = book_with(
+            "<html><body><p>ＡＢＣとabcとｶﾞﾝﾊﾞﾙとガンバル。第3章と第12章。</p></body></html>",
+        );
+        let opts = SearchOptions {
+            regex: true,
+            ..Default::default()
+        };
+        match search_book(&book, "第[0-9]+章", &opts) {
+            Err(SearchError::InvalidRegex(message)) => assert!(message.contains("`regex`")),
+            other => panic!("expected the feature to be named, got {other:?}"),
+        }
     }
 
     #[test]
