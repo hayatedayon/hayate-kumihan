@@ -72,6 +72,40 @@
 // 使われないまま残る。使われない部品の検査は、全部を有効にした（`full`）ビルドで行う。
 #![cfg_attr(not(feature = "full"), allow(dead_code, unused_imports))]
 
+// Items that need the `zip` crate, which only the formats kept in a ZIP bring in.
+macro_rules! cfg_zip {
+    ($($item:item)*) => {
+        $(
+            #[cfg(any(
+                feature = "epub",
+                feature = "comic",
+                feature = "aozora",
+                feature = "kfx",
+                feature = "fb2",
+                feature = "documents",
+                feature = "web"
+            ))]
+            $item
+        )*
+    };
+}
+
+// Items that need the `quick-xml` crate, which only the formats written in XML bring in.
+macro_rules! cfg_xml {
+    ($($item:item)*) => {
+        $(
+            #[cfg(any(
+                feature = "epub",
+                feature = "comic",
+                feature = "aozora",
+                feature = "fb2",
+                feature = "documents"
+            ))]
+            $item
+        )*
+    };
+}
+
 #[cfg(feature = "aozora")]
 mod aozora;
 pub mod assist;

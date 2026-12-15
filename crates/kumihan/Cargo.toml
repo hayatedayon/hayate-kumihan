@@ -17,23 +17,23 @@ full = [
     "markup", "svg", "regex",
 ]
 # EPUB 2・3。
-epub = []
+epub = ["dep:zip", "dep:quick-xml"]
 # CBZ・CBT と ComicInfo。
-comic = []
+comic = ["dep:zip", "dep:quick-xml"]
 # CB7。`comic` も有効になる。
 cb7 = ["comic", "dep:sevenz-rust2"]
 # 青空文庫と普通のテキスト、`.zip` の種類の見分け。
-aozora = []
+aozora = ["dep:zip", "dep:quick-xml"]
 pdf = ["dep:lopdf"]
 # MOBI・AZW・AZW3・PRC と、Palm の PDB。
 mobi = []
-kfx = []
+kfx = ["dep:zip"]
 # FB2 と FBZ。
-fb2 = []
+fb2 = ["dep:zip", "dep:quick-xml"]
 # DOCX・ODT・RTF・XPS。
-documents = []
+documents = ["dep:zip", "dep:quick-xml"]
 # HTML のファイル、MHTML、WARC、WebPub。
-web = []
+web = ["dep:zip"]
 # Markdown・reStructuredText・Org・AsciiDoc・TeX。
 markup = []
 # SVG の画像と、章の中の SVG の描画。
@@ -42,8 +42,10 @@ svg = ["dep:resvg"]
 regex = ["dep:regex"]
 
 [dependencies]
-zip.workspace = true
-quick-xml.workspace = true
+# ZIP を読む形式（EPUB・コミック・青空文庫・KFX・FB2・文書・Web）と、XML を読む形式の
+# feature だけが入れる。
+zip = { workspace = true, optional = true }
+quick-xml = { workspace = true, optional = true }
 cosmic-text.workspace = true
 image.workspace = true
 # `raster-images` は、SVG の `<image>` が JPEG・PNG・GIF・WebP を描くために要る。
@@ -74,3 +76,5 @@ sevenz-rust2 = { version = "0.27", default-features = false, optional = true }
 # the shared vectors (MIT or Apache-2.0). Test-only: nothing in the
 # library depends on it.
 serde_json = "1"
+# テストが、どの feature でも ZIP の本を作れるように。
+zip.workspace = true

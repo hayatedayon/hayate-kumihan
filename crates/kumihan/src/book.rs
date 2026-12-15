@@ -751,6 +751,7 @@ pub(crate) const MAX_TOTAL_CHAPTER_CSS_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_TOC_ENTRIES: usize = 10_000;
 pub(crate) const MAX_METADATA_VALUES: usize = 256;
 pub(crate) const MAX_METADATA_VALUE_BYTES: usize = 64 * 1024;
+cfg_zip! {
 
 pub(crate) fn read_entry<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
@@ -769,6 +770,8 @@ pub(crate) fn read_entry<R: Read + Seek>(
     }
     Ok(buf)
 }
+}
+cfg_zip! {
 
 pub(crate) fn read_resource<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
@@ -787,7 +790,9 @@ pub(crate) fn read_resource<R: Read + Seek>(
     }
     Some(buf)
 }
+}
 
+cfg_zip! {
 /// 章が読む CSS を、同じファイルは 1 度だけ読んで返す。読んだ量の合計が
 /// `MAX_TOTAL_CHAPTER_CSS_BYTES` を超えるファイルは、無いものとして扱う。
 pub(crate) fn load_linked_sheet<R: Read + Seek>(
@@ -814,6 +819,7 @@ pub(crate) fn load_linked_sheet<R: Read + Seek>(
     }
     raw_cache.insert(href.to_string(), loaded.clone());
     loaded
+}
 }
 
 /// Resolve `href` relative to the directory of `base` inside the archive.
@@ -956,6 +962,7 @@ pub(crate) fn percent_decode(s: &str) -> String {
     }
     String::from_utf8_lossy(&out).into_owned()
 }
+cfg_xml! {
 
 pub(crate) fn attr(e: &quick_xml::events::BytesStart<'_>, name: &str) -> Option<String> {
     e.attributes().flatten().find_map(|a| {
@@ -965,6 +972,7 @@ pub(crate) fn attr(e: &quick_xml::events::BytesStart<'_>, name: &str) -> Option<
             None
         }
     })
+}
 }
 
 /// (label, `href#fragment`, depth, `epub:type`) of a table-of-contents
