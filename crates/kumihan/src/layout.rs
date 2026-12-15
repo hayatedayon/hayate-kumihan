@@ -534,6 +534,10 @@ struct RunStyle {
     /// entry, or the reader font).
     unicode_ranges: Vec<(u32, u32)>,
     fallback_family: FamilyChoice,
+    /// The `font-family` entries after the first, in order. When the first
+    /// family is not installed, the first of these that is installed (or a
+    /// generic family) is used (see `Shaper::usable_family`).
+    family_rest: Vec<FamilyChoice>,
     weight: u16,
     italic: bool,
     color: [u8; 4],
@@ -574,6 +578,10 @@ struct RunStyle {
     /// annotations so they never pollute char ranges/search.
     annotation: bool,
 }
+
+/// How many `font-family` entries after the first are kept to look for an
+/// installed one.
+const MAX_FAMILY_CANDIDATES: usize = 8;
 
 #[derive(Clone)]
 enum FamilyChoice {
@@ -624,6 +632,12 @@ impl RunStyle {
         };
         let (family, unicode_ranges) = pick(families.first().copied());
         let (fallback_family, _) = pick(families.get(1).copied());
+        let family_rest: Vec<FamilyChoice> = families
+            .iter()
+            .skip(1)
+            .take(MAX_FAMILY_CANDIDATES)
+            .map(|name| pick(Some(name)).0)
+            .collect();
         // Theme colour: overrides CSS when asked, otherwise only
         // replaces the unset default (link colour etc. survive).
         let mut color = match settings.text_color {
@@ -651,6 +665,7 @@ impl RunStyle {
             family,
             unicode_ranges,
             fallback_family,
+            family_rest,
             weight,
             italic,
             color,
@@ -899,11 +914,51 @@ struct Shaper<'a> {
     fs: &'a mut FontSystem,
     /// 再利用する整形バッファ。再帰呼び出し時は一時的に取り出して戻す。
     buffer: Option<Buffer>,
+    /// 字体の名前（小文字）が、字体の一覧にあるか。
+    installed: HashMap<String, bool>,
 }
 
 impl<'a> Shaper<'a> {
     fn new(fs: &'a mut FontSystem) -> Self {
-        Self { fs, buffer: None }
+        Self {
+            fs,
+            buffer: None,
+            installed: HashMap::new(),
+        }
+    }
+
+    /// 字体の名前の字体が、字体の一覧にあるか。
+    fn is_installed(&mut self, name: &str) -> bool {
+        let key = name.to_ascii_lowercase();
+        if let Some(&known) = self.installed.get(&key) {
+            return known;
+        }
+        let found = self.fs.db().faces().any(|face| {
+            face.families
+                .iter()
+                .any(|(family, _)| family.eq_ignore_ascii_case(name))
+        });
+        self.installed.insert(key, found);
+        found
+    }
+
+    /// `font-family` の先頭から見て、使える最初の字体か総称。先頭の字体が無いときは、
+    /// 後ろの字体のうち、ある字体か総称（`monospace` など）を使う。どれも無ければ先頭のまま
+    /// にして、あとは cosmic-text の代替に任せる。
+    fn usable_family<'s>(&mut self, style: &'s RunStyle) -> &'s FamilyChoice {
+        let FamilyChoice::Name(first) = &style.family else {
+            return &style.family;
+        };
+        if self.is_installed(first) {
+            return &style.family;
+        }
+        for candidate in &style.family_rest {
+            match candidate {
+                FamilyChoice::Name(name) if !self.is_installed(name) => continue,
+                other => return other,
+            }
+        }
+        &style.family
     }
 }
 
@@ -985,7 +1040,7 @@ impl Shaper<'_> {
                 buf
             }
         };
-        let family = match &style.family {
+        let family = match self.usable_family(style) {
             FamilyChoice::Name(name) => Family::Name(name),
             FamilyChoice::Serif => Family::Serif,
             FamilyChoice::SansSerif => Family::SansSerif,
@@ -10338,6 +10393,7 @@ mod hyphen_tests {
             family: FamilyChoice::Serif,
             unicode_ranges: Vec::new(),
             fallback_family: FamilyChoice::Serif,
+            family_rest: Vec::new(),
             weight: 400,
             italic: false,
             color: [0, 0, 0, 255],
@@ -10962,5 +11018,63 @@ mod glyph_tests {
             })
             .expect("ハイフンの記号がある");
         assert_eq!((hyphen.char_offset, hyphen.char_len), (u32::MAX, 0));
+    }
+
+    /// 字体の選び方を、字の幅ではなく選ばれた字体で確かめる（テストの字体の一覧には
+    /// 試験用の字体 1 つしか無く、OS の字体に頼れない）。
+    #[test]
+    fn font_family_list_picks_the_first_installed_font_or_generic() {
+        let mut fs = FontSystem::new_with_locale_and_db(
+            "en-US".to_string(),
+            cosmic_text::fontdb::Database::new(),
+        );
+        fs.db_mut()
+            .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
+        let installed = fs
+            .db()
+            .faces()
+            .next()
+            .and_then(|face| face.families.first().map(|(name, _)| name.clone()))
+            .expect("試験用の字体が 1 つある");
+        let mut shaper = Shaper::new(&mut fs);
+        let pick = |shaper: &mut Shaper, list: &str| -> String {
+            let style = ComputedStyle {
+                font_family: Some(list.to_string()),
+                ..ComputedStyle::default()
+            };
+            let run = RunStyle::from_computed(&style, &LayoutSettings::default(), &[]);
+            match shaper.usable_family(&run) {
+                FamilyChoice::Name(name) => format!("name:{name}"),
+                FamilyChoice::Serif => "serif".to_string(),
+                FamilyChoice::SansSerif => "sans-serif".to_string(),
+                FamilyChoice::Monospace => "monospace".to_string(),
+            }
+        };
+        // 先頭が無く、2 番目も無いときは、3 番目の総称を使う。
+        assert_eq!(
+            pick(&mut shaper, "Courier New, Courier, monospace"),
+            "monospace"
+        );
+        // 4 番目以降の総称も見る。
+        assert_eq!(pick(&mut shaper, "A, B, C, D, monospace"), "monospace");
+        // 最初に見つかった総称を使う。
+        assert_eq!(pick(&mut shaper, "A, sans-serif, monospace"), "sans-serif");
+        // 総称より前にある字体は、あれば使う。
+        assert_eq!(
+            pick(
+                &mut shaper,
+                &format!("A, {}, monospace", installed.to_ascii_uppercase())
+            ),
+            format!("name:{}", installed.to_ascii_uppercase())
+        );
+        // 先頭の字体があれば、後ろは見ない。
+        assert_eq!(
+            pick(&mut shaper, &format!("{installed}, monospace")),
+            format!("name:{installed}")
+        );
+        // 総称だけのときも、そのまま。
+        assert_eq!(pick(&mut shaper, "monospace"), "monospace");
+        // どれも無いときは、先頭のまま（あとは cosmic-text の代替に任せる）。
+        assert_eq!(pick(&mut shaper, "A, B"), "name:A");
     }
 }
