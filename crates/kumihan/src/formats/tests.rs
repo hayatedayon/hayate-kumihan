@@ -1029,6 +1029,8 @@ fn every_format_opens_from_bytes_the_way_it_opens_from_a_path() {
         ("b.zip", Format::Zip, cbz),
     ];
     // A format whose feature is off is `Unsupported`, which `a_disabled_format_is_unsupported` checks.
+    #[allow(clippy::match_like_matches_macro)]
+    // each arm is a different feature, and with none on they all read false
     let on = |format: Format| match format {
         Format::Cbz | Format::Cbt => cfg!(feature = "comic"),
         Format::Cb7 => cfg!(feature = "cb7"),

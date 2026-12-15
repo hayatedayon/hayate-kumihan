@@ -11,5 +11,5 @@ name = "hayate-kumihan-cli"
 path = "src/main.rs"
 
 [dependencies]
-hayate-kumihan = { path = "../kumihan", version = "0.1.0" }
+hayate-kumihan = { path = "../kumihan", version = "0.1.0", features = ["full"] }
 hayate-kumihan-render-tiny-skia = { path = "../render-tiny-skia", version = "0.1.0" }

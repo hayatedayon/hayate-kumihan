@@ -10,7 +10,8 @@ license.workspace = true
 # 開ける形式と機能を、feature で選ぶ。名前が形式なら、その形式の解析器がビルドに入る。
 # 無効な形式も `Format` の変種と関数は残り、開こうとすると `ErrorKind::Unsupported` を
 # 返す（公開の API は feature で変わらない）。
-default = ["full"]
+# 既定は、EPUB・コミック（CBZ・CBT）・青空文庫と、SVG・正規表現の検索。
+default = ["epub", "aozora", "comic", "svg", "regex"]
 # 全部。
 full = [
     "epub", "comic", "cb7", "aozora", "pdf", "mobi", "kfx", "fb2", "documents", "web",

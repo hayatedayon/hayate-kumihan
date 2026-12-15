@@ -7,5 +7,5 @@ description = "tiny-skia renderer for hayate-kumihan display lists"
 license.workspace = true
 
 [dependencies]
-hayate-kumihan = { path = "../kumihan", version = "0.1.0" }
+hayate-kumihan = { path = "../kumihan", version = "0.1.0", default-features = false }
 tiny-skia.workspace = true

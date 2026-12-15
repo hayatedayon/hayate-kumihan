@@ -49,14 +49,29 @@
 //!
 //! # Features
 //!
-//! Cargo features that are on by default and can be turned off with
-//! `default-features = false` to leave out their dependencies:
+//! Each format has a Cargo feature that puts its parser in the build. The
+//! default is `epub`, `aozora` (Aozora Bunko and plain text, and the kind of a
+//! `.zip`), `comic` (CBZ and CBT), `svg` and `regex`. The rest are off until you
+//! ask for them, and `full` turns on all of them:
 //!
+//! - `cb7`: comic archives in 7z (the `sevenz-rust2` crate); it turns on `comic`.
 //! - `pdf`: PDF (the `lopdf` crate).
-//! - `cb7`: comic archives in 7z (the `sevenz-rust2` crate).
+//! - `mobi`: MOBI, AZW, PRC and PDB.
+//! - `kfx`: KFX.
+//! - `fb2`: FB2 and FBZ.
+//! - `documents`: DOCX, ODT, RTF and XPS.
+//! - `web`: HTML files, MHTML, WARC and WebPub.
+//! - `markup`: Markdown, reStructuredText, Org, AsciiDoc and TeX.
 //!
-//! With a feature off, opening such a file is an
-//! [`ErrorKind::Unsupported`] error.
+//! `svg` draws SVG images and the SVG in a chapter (the `resvg` crate), and
+//! `regex` searches with regular expressions (the `regex` crate). The modules `cfi`, `notes`, `lazy` and
+//! `media_overlay` belong to `epub`, so a build with `aozora` and without `epub`
+//! has no EPUB CFI.
+//!
+//! With a feature off, `Format` still has its variant and the functions still
+//! exist: opening such a file is an [`ErrorKind::Unsupported`] error that names
+//! the feature, drawing an SVG leaves it out, and a regular-expression search
+//! returns [`SearchError::InvalidRegex`].
 //!
 //! # Threads
 //!
