@@ -79,6 +79,9 @@ const T_SECTION: u64 = 260;
 const T_ANCHOR: u64 = 266;
 const T_RUBY_READINGS: u64 = 756;
 const T_BOOK_NAVIGATION: u64 = 389;
+/// A navigation container kept as an entity of its own, which the
+/// navigation entity names by symbol.
+const T_NAV_CONTAINER: u64 = 391;
 const T_BC_RAW_MEDIA: u64 = 417;
 const T_BOOK_METADATA: u64 = 490;
 const T_DOCUMENT_DATA: u64 = 538;
@@ -1203,6 +1206,7 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
     let mut raw_media: HashMap<u64, &[u8]> = HashMap::new();
     let mut reading_order: Vec<u64> = Vec::new();
     let mut navigation: Option<Ion> = None;
+    let mut nav_containers: HashMap<u64, Ion> = HashMap::new();
     let mut total_text = 0usize;
     let mut fixed_layout = false;
     // Set when the metadata says the book is laid out in spreads.
@@ -1306,6 +1310,9 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
                 }
             }
             T_BOOK_NAVIGATION => navigation = Some(value),
+            T_NAV_CONTAINER => {
+                nav_containers.insert(entity.id, value);
+            }
             T_SECTION => {
                 if let Some(name) = value.field(F_SECTION_NAME).and_then(Ion::as_symbol) {
                     let story = value
@@ -1622,6 +1629,15 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
                     continue;
                 };
                 for container in containers {
+                    // A container is either written out in place or
+                    // named by the symbol of its own entity.
+                    let container = match container.as_symbol() {
+                        Some(id) => match nav_containers.get(&id) {
+                            Some(found) => found,
+                            None => continue,
+                        },
+                        None => container,
+                    };
                     if container.field(F_NAV_TYPE).and_then(Ion::as_symbol) != Some(SYM_TOC) {
                         continue;
                     }
@@ -4014,6 +4030,56 @@ mod tests {
             false,
         );
         parse_kfx_book(&data).unwrap()
+    }
+
+    #[test]
+    fn a_container_named_by_symbol_is_read_from_its_entity() {
+        // The navigation entity lists the containers by the
+        // symbols of their own entities (883 and 884).
+        let mut entities = image_book_entities();
+        entities.push(entity(
+            882,
+            T_BOOK_NAVIGATION,
+            ion_list(&[ion_struct(&[(
+                F_NAV_CONTAINERS,
+                ion_list(&[ion_sym(884), ion_sym(883), ion_sym(885)]),
+            )])]),
+        ));
+        entities.push(entity(
+            883,
+            T_NAV_CONTAINER,
+            ion_struct(&[
+                (F_NAV_TYPE, ion_sym(SYM_TOC)),
+                (
+                    F_ENTRIES,
+                    ion_list(&[
+                        toc_entry("表紙", 901, Vec::new()),
+                        toc_entry("本文", 902, Vec::new()),
+                    ]),
+                ),
+            ]),
+        ));
+        // Another kind of container, which is left out.
+        entities.push(entity(
+            884,
+            T_NAV_CONTAINER,
+            ion_struct(&[
+                (F_NAV_TYPE, ion_sym(SYM_TOC + 1)),
+                (
+                    F_ENTRIES,
+                    ion_list(&[toc_entry("別の目次", 901, Vec::new())]),
+                ),
+            ]),
+        ));
+        let data = container(
+            &["c0", "story_c0", "content_1", "img_a", "img_b", "img_c"],
+            entities,
+            false,
+        );
+        let book = parse_kfx_book(&data).unwrap();
+        let labels: Vec<&str> = book.toc.iter().map(|e| e.label.as_str()).collect();
+        // 885 names no entity and is skipped.
+        assert_eq!(labels, ["表紙", "本文"]);
     }
 
     #[test]
