@@ -31,8 +31,8 @@ use std::io::{Read, Seek};
 use std::path::Path;
 
 use crate::book::{Book, Chapter as BookChapter, Creator, Error, Metadata, Result};
+pub use crate::text_decode::decode_text_bytes;
 use markup::Piece;
-pub use text::decode_text_bytes;
 pub(crate) use text::{looks_like_aozora, MAX_TEXT_BYTES};
 
 /// 章は、ページを数える前にまるごと組むので、改ページの無い作品も、

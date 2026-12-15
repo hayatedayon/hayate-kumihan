@@ -3,22 +3,6 @@
 use super::common::*;
 use super::*;
 
-/// Which lightweight markup dialect [`parse_markup_book`]
-/// should read. Only the common heading/paragraph/list/emphasis
-/// core is converted; macros and includes are never executed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum MarkupKind {
-    /// reStructuredText.
-    RestructuredText,
-    /// Org mode.
-    Org,
-    /// AsciiDoc.
-    AsciiDoc,
-    /// TeX / LaTeX.
-    Tex,
-}
-
 /// Open a file of the given markup dialect as a book.
 pub(crate) fn open_markup(path: &Path, kind: MarkupKind) -> Result<Book> {
     crate::book::guard(|| open_markup_unguarded(path, kind))

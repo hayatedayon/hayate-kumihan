@@ -233,3 +233,32 @@ pub(crate) fn is_image_name(name: &str) -> bool {
     .iter()
     .any(|ext| lower.ends_with(ext))
 }
+
+pub(crate) fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let mut table = [255u8; 256];
+    for (i, c) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        .iter()
+        .enumerate()
+    {
+        table[*c as usize] = i as u8;
+    }
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for &b in text.as_bytes() {
+        if b == b'=' {
+            break;
+        }
+        let value = table[b as usize];
+        if value == 255 {
+            continue;
+        }
+        acc = (acc << 6) | value as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}

@@ -80,6 +80,7 @@ pub mod contents;
 pub mod cover;
 mod css;
 pub mod display;
+#[cfg(feature = "documents")]
 mod documents;
 mod epub;
 mod error;
@@ -88,19 +89,18 @@ pub mod fonts;
 pub mod formats;
 mod html;
 mod image;
+#[cfg(feature = "kfx")]
 mod kfx;
 mod layout;
 pub mod lazy;
 mod limits;
 mod location;
 pub mod media_overlay;
+#[cfg(feature = "mobi")]
 mod mobi;
 pub mod notes;
 mod package;
 #[cfg(feature = "pdf")]
-mod pdf;
-#[cfg(not(feature = "pdf"))]
-#[path = "pdf_disabled.rs"]
 mod pdf;
 pub mod reading;
 pub mod search;
@@ -149,6 +149,7 @@ mod test_scaling_check {
 }
 #[cfg(test)]
 mod test_vectors;
+mod text_decode;
 #[cfg(test)]
 mod text_float_tests;
 mod whitespace;
@@ -170,7 +171,7 @@ pub use search::{SearchHit, SearchOptions};
 // Names the crate's own modules reach as `crate::Name`.
 #[allow(unused_imports)]
 use {
-    aozora::{decode_text_bytes, open_aozora, parse_aozora_text},
+    aozora::{open_aozora, parse_aozora_text},
     book::{
         AccessibilityMetadata, Cover, Creator, FixedLayoutImage, FixedLayoutPage, GuideEntry,
         ImageInfo, MediaOverlay, OverlayClip, PageProgressionDirection, PageSpreadSide,
@@ -197,6 +198,7 @@ use {
     },
     notes::{Footnote, NoteKind, NoteReference},
     search::{search_book, search_book_each, SearchError},
+    text_decode::decode_text_bytes,
 };
 
 use std::path::Path;
@@ -4613,14 +4615,14 @@ mod fuzz_tests {
         assert_eq!(engine.limits().max_cached_chapters(), 1);
         // a text book above the limit is refused, one below it is not
         let err = engine
-            .open_bytes(b"# 0123456789", Format::Markdown)
+            .open_bytes(b"# 0123456789", Format::Aozora)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::LimitExceeded);
-        assert!(engine.open_bytes(b"# a", Format::Markdown).is_ok());
+        assert!(engine.open_bytes(b"# a", Format::Aozora).is_ok());
         // the same limit holds when the book is opened by path
         let dir = std::env::temp_dir().join(format!("hayate-text-limit-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let (big, small) = (dir.join("big.md"), dir.join("small.md"));
+        let (big, small) = (dir.join("big.txt"), dir.join("small.txt"));
         std::fs::write(&big, "# 0123456789").unwrap();
         std::fs::write(&small, "# a").unwrap();
         type Opener = fn(&mut Engine, &std::path::Path) -> Result<Book>;
@@ -4640,15 +4642,18 @@ mod fuzz_tests {
         std::fs::remove_file(&small).ok();
         std::fs::remove_dir(&dir).ok();
         // PDF and PDB bytes get the size limit the path side has
-        let too_big_pdb = vec![0u8; 128 * 1024 * 1024 + 1];
-        assert_eq!(
-            engine
-                .open_bytes(&too_big_pdb, Format::Pdb)
-                .unwrap_err()
-                .kind(),
-            ErrorKind::LimitExceeded
-        );
-        drop(too_big_pdb);
+        // (without the `mobi` feature a PDB is `Unsupported` whatever its size)
+        #[cfg(feature = "mobi")]
+        {
+            let too_big_pdb = vec![0u8; 128 * 1024 * 1024 + 1];
+            assert_eq!(
+                engine
+                    .open_bytes(&too_big_pdb, Format::Pdb)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::LimitExceeded
+            );
+        }
         // (without the `pdf` feature a PDF is `Unsupported` whatever its size)
         #[cfg(feature = "pdf")]
         {
@@ -5972,7 +5977,7 @@ mod coverage_tests {
     /// 公開関数を足したら、ここに加えて同じ入口を通す。
     #[test]
     fn functions_that_read_a_book_start_inside_a_guard() {
-        let sources: [(&str, &str); 19] = [
+        let sources: [(&str, &str); 20] = [
             ("book.rs", include_str!("book.rs")),
             ("html.rs", include_str!("html.rs")),
             ("search.rs", include_str!("search.rs")),
@@ -5993,6 +5998,7 @@ mod coverage_tests {
             ("formats/markup.rs", include_str!("formats/markup.rs")),
             ("aozora/mod.rs", include_str!("aozora/mod.rs")),
             ("aozora/text.rs", include_str!("aozora/text.rs")),
+            ("text_decode.rs", include_str!("text_decode.rs")),
             ("lazy.rs", include_str!("lazy.rs")),
             ("speech.rs", include_str!("speech.rs")),
         ];
@@ -6043,7 +6049,7 @@ mod coverage_tests {
             ("formats/fb2.rs", "parse_fb2_book"),
             ("formats/markup.rs", "parse_markup_book"),
             ("aozora/mod.rs", "parse_aozora_text"),
-            ("aozora/text.rs", "decode_text_bytes"),
+            ("text_decode.rs", "decode_text_bytes"),
             ("lazy.rs", "load_chapter_xhtml"),
         ];
         for (file, name) in guarded {

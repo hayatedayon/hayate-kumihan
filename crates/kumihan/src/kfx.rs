@@ -1485,7 +1485,7 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
     // embedded PDF to the PDF reader, keeping KFX metadata.
     if let Some(pdf) = pdf_payload {
         if storylines.is_empty() {
-            let mut pdf_book = crate::pdf::parse_pdf_book(pdf, Path::new("print-replica.pdf"))?;
+            let mut pdf_book = crate::formats::parse_pdf_book(pdf, Path::new("print-replica.pdf"))?;
             if !book.title.is_empty() {
                 pdf_book.title = book.title.clone();
                 metadata.titles = vec![book.title.clone()];

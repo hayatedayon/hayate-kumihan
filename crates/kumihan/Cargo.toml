@@ -7,11 +7,39 @@ description = "Japanese typesetting library for e-books and documents: vertical 
 license.workspace = true
 
 [features]
-# PDF と CB7 は、それぞれの解析器（lopdf・sevenz-rust2）を丸ごと外せる単位。
-# どちらも既定で有効。切ると、その形式は `ErrorKind::Unsupported` で断る。
-default = ["pdf", "cb7"]
+# 開ける形式と機能を、feature で選ぶ。名前が形式なら、その形式の解析器がビルドに入る。
+# 無効な形式も `Format` の変種と関数は残り、開こうとすると `ErrorKind::Unsupported` を
+# 返す（公開の API は feature で変わらない）。
+default = ["full"]
+# 全部。
+full = [
+    "epub", "comic", "cb7", "aozora", "pdf", "mobi", "kfx", "fb2", "documents", "web",
+    "markup", "svg", "regex",
+]
+# EPUB 2・3。
+epub = []
+# CBZ・CBT と ComicInfo。
+comic = []
+# CB7。`comic` も有効になる。
+cb7 = ["comic", "dep:sevenz-rust2"]
+# 青空文庫と普通のテキスト、`.zip` の種類の見分け。
+aozora = []
 pdf = ["dep:lopdf"]
-cb7 = ["dep:sevenz-rust2"]
+# MOBI・AZW・AZW3・PRC と、Palm の PDB。
+mobi = []
+kfx = []
+# FB2 と FBZ。
+fb2 = []
+# DOCX・ODT・RTF・XPS。
+documents = []
+# HTML のファイル、MHTML、WARC、WebPub。
+web = []
+# Markdown・reStructuredText・Org・AsciiDoc・TeX。
+markup = []
+# SVG の画像と、章の中の SVG の描画。
+svg = []
+# 検索の正規表現。
+regex = []
 
 [dependencies]
 zip.workspace = true

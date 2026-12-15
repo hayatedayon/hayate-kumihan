@@ -57,6 +57,7 @@ fn percent_sign_before_a_multibyte_char_does_not_panic() {
     ok_and_laid_out("pct-manifest", &epub);
 }
 
+#[cfg(feature = "markup")]
 #[test]
 fn markdown_link_with_percent_and_multibyte_does_not_panic() {
     let md = "# 題\n\n[x](%aé)\n\n![y](%aé)\n\n本文です。\n";
@@ -402,7 +403,12 @@ fn paragraph_separators_between_directions_do_not_stop_the_layout() {
 #[test]
 fn paragraph_separators_in_plain_text_formats_do_not_stop_the_layout() {
     let text = "x\u{2029}ا\n\nا\u{85}x\n\nا\u{1e}x\n";
-    for ext in ["md", "txt", "rst", "org", "adoc", "tex"] {
+    let exts: &[&str] = if cfg!(feature = "markup") {
+        &["md", "txt", "rst", "org", "adoc", "tex"]
+    } else {
+        &["txt"]
+    };
+    for ext in exts.iter().copied() {
         let (book, pages, errors, _) =
             open_and_layout("sep-text", ext, text.as_bytes(), &small_settings());
         assert!(book.is_ok(), "{ext}: {:?}", book.err());
