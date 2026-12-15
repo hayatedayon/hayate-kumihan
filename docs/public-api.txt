@@ -223,16 +223,11 @@ assist::A11yRole | enum [non_exhaustive] | { Heading, Paragraph, ListItem, Block
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
 assist::DictionaryLookup | struct [non_exhaustive] | { chapter_index: usize, char_start: CharOffset, char_end: CharOffset, word: String, lemma_candidates: Vec<String>, before: String, after: String }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
-assist::ReadingPositionSync | struct [non_exhaustive] | { book_id: Option<String>, cfi: String, chapter_index: usize, char_offset: CharOffset, progress: f64, updated_at: String, device_id: String }
-    traits: Clone, Debug, PartialEq, StructuralPartialEq
-    .new:fn<impl Into<String>, impl Into<String>, impl Into<String>>(book_id: Option<String>, cfi: impl Into, chapter_index: usize, char_offset: CharOffset, progress: f64, updated_at: impl Into, device_id: impl Into) -> Self
-    .to_json:fn(self: &Self) -> String
 assist::RubyReading | struct [non_exhaustive] | { range: TextRange, base: String, reading: String }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
 assist::accessibility_tree | function | fn(book: &Book, chapter_index: usize) -> Vec<A11yNode>
 assist::dictionary_lookup | function | fn(book: &Book, chapter_index: usize, char_offset: CharOffset, context_chars: usize) -> Option<DictionaryLookup>
 assist::hit_context | function | fn(book: &Book, hit: &SearchHit, context_chars: usize) -> Option<(String, String, String)>
-assist::merge_positions | function | fn<>(a: &'a ReadingPositionSync, b: &'a ReadingPositionSync) -> &'a ReadingPositionSync
 assist::prerender_plan | function | fn(page_count: usize, current: usize, ahead: usize, behind: usize, spread: bool) -> Vec<usize>
 assist::ruby_readings | function | fn(book: &Book, chapter_index: usize) -> Vec<RubyReading>
 book | mod | 
@@ -577,7 +572,7 @@ formats::parse_mobi_book | function | fn(bytes: &[u8], title_hint: &str) -> Resu
 formats::parse_pdb_book | function | fn(bytes: &[u8], title_hint: &str) -> Result<Book>
 formats::parse_pdf_book | function | fn(bytes: &[u8], path: &Path) -> Result<Book>
 lazy | mod | 
-lazy::BookInfo | struct [non_exhaustive] | { title: String, metadata: Metadata, toc: Vec<TocEntry>, chapters: Vec<ChapterInfo>, fixed_layout: bool, rtl: bool, cover_href: Option<String>, fingerprint: Option<String>, entry_count: usize }
+lazy::BookInfo | struct [non_exhaustive] | { title: String, metadata: Metadata, toc: Vec<TocEntry>, chapters: Vec<ChapterInfo>, fixed_layout: bool, rtl: bool, cover_href: Option<String>, entry_count: usize }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     .load_chapter_xhtml:fn(self: &Self, path: &Path, chapter_index: usize) -> Result<String>
 lazy::ChapterInfo | struct [non_exhaustive] | { href: String, linear: bool, spine_index: usize, idref: Option<String> }
@@ -710,21 +705,6 @@ search::SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normal
 search::search_book | function | fn(book: &Book, query: &str, options: &SearchOptions) -> Result<Vec<SearchHit>, SearchError>
 search::search_book_each | function | fn(book: &Book, query: &str, options: &SearchOptions, on_hit: &mut dyn FnMut) -> Result<usize, SearchError>
 search::search_highlights | function | fn(hits: &[SearchHit], color: Color) -> Vec<Highlight>
-shared | mod | 
-shared::shared_aozora_identifier | function | fn(title: &str, author: &str) -> String
-shared::shared_book_fingerprint | function | fn(bytes: &[u8]) -> String
-shared::shared_fingerprint_is_valid | function | fn(fingerprint: &str) -> bool
-shared::shared_fingerprint_length | function | fn(fingerprint: &str) -> Option<u64>
-shared::shared_fingerprint_of_file | function | fn(path: &Path) -> Option<String>
-shared::shared_fingerprint_of_reader | function | fn<impl Read + Seek>(reader: &mut impl Read+Seek, len: u64) -> Result<String>
-shared::shared_hash_hex | function | fn(bytes: &[u8]) -> String
-shared_aozora_identifier | function | fn(title: &str, author: &str) -> String
-shared_book_fingerprint | function | fn(bytes: &[u8]) -> String
-shared_fingerprint_is_valid | function | fn(fingerprint: &str) -> bool
-shared_fingerprint_length | function | fn(fingerprint: &str) -> Option<u64>
-shared_fingerprint_of_file | function | fn(path: &Path) -> Option<String>
-shared_fingerprint_of_reader | function | fn<impl Read + Seek>(reader: &mut impl Read+Seek, len: u64) -> Result<String>
-shared_hash_hex | function | fn(bytes: &[u8]) -> String
 speech | mod | 
 speech::SpeechSegment | struct [non_exhaustive] | { chapter_index: usize, char_start: CharOffset, char_end: CharOffset, text: String }
     traits: Clone, Debug, PartialEq, StructuralPartialEq

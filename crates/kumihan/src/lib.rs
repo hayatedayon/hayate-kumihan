@@ -100,7 +100,6 @@ mod pdf;
 mod pdf;
 pub mod reading;
 pub mod search;
-pub mod shared;
 pub mod speech;
 #[cfg(test)]
 mod test_scaling;
@@ -171,17 +170,11 @@ pub use cfi::{
     resolve_cfi_range, CfiRange,
 };
 pub use compat::{reader_chapter_text, reader_text_of_xhtml, TextPositionMap};
-pub use shared::{
-    shared_aozora_identifier, shared_book_fingerprint, shared_fingerprint_is_valid,
-    shared_fingerprint_length, shared_fingerprint_of_file, shared_fingerprint_of_reader,
-    shared_hash_hex,
-};
 
 // Names the crate's own modules reach as `crate::Name`.
 #[allow(unused_imports)]
 use {
     aozora::{decode_text_bytes, open_aozora, parse_aozora_text},
-    assist::ReadingPositionSync,
     cache::{book_cache_key, settings_cache_key},
     catalog::{
         effective_page_progression, fixed_layout_single_page, fixed_layout_spread_page,

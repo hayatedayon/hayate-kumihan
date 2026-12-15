@@ -158,6 +158,18 @@ pub(crate) fn open_zip_text<R: Read + Seek>(
     book
 }
 
+/// 青空文庫のテキストの識別子。題名の前後の空白を除いて、空なら空の文字列、そうでなければ
+/// `aozora:<題名>:<著者>`（著者の前後の空白も除く）にする。Hayate Reader・Hayate Library が
+/// 保存する識別子と同じなので、変えると保存した記録が本に結び付かなくなる。
+pub(crate) fn shared_aozora_identifier(title: &str, author: &str) -> String {
+    let title = title.trim();
+    if title.is_empty() {
+        String::new()
+    } else {
+        format!("aozora:{title}:{}", author.trim())
+    }
+}
+
 fn build(
     document: text::Document,
     title_hint: Option<&str>,
@@ -176,7 +188,7 @@ fn build(
     } else {
         document.title.clone()
     };
-    let identifier = crate::shared::shared_aozora_identifier(&document.title, &document.author);
+    let identifier = shared_aozora_identifier(&document.title, &document.author);
 
     let chapters: Vec<BookChapter> = sections
         .iter()
@@ -924,7 +936,7 @@ mod tests {
             let name = string(&case["name"], "name");
             let doc = text::parse(&text::decode(&from_hex(string(&case["hex"], "hex"))));
             assert_eq!(
-                crate::shared::shared_aozora_identifier(&doc.title, &doc.author),
+                super::shared_aozora_identifier(&doc.title, &doc.author),
                 string(&case["identifier"], "identifier"),
                 "aozora-header.json: {name}: identifier"
             );
