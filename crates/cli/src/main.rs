@@ -5,7 +5,6 @@
 //! `fixed_layout_spread_page` builds for that one spread, at twice the page width.
 
 use hayate_kumihan::catalog::{fixed_layout_spread_page, fixed_layout_spreads};
-use hayate_kumihan::reading::{ThemePreset, TypographyPreset};
 use hayate_kumihan::search::{search_book, search_highlights};
 use hayate_kumihan::{Color, Engine, Highlight, LayoutSettings, SearchOptions, WritingMode};
 use hayate_kumihan_render_tiny_skia::Renderer;
@@ -72,21 +71,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     if args.iter().any(|a| a == "--dark") {
-        ThemePreset::Dark.theme().apply(&mut settings);
+        apply_theme("dark", &mut settings);
     }
     if let Some(pos) = args.iter().position(|a| a == "--theme") {
         if let Some(name) = args.get(pos + 1) {
-            match ThemePreset::from_name(name) {
-                Some(preset) => preset.theme().apply(&mut settings),
-                None => eprintln!("unknown theme {name:?} (white/sepia/dark/black)"),
+            if !apply_theme(name, &mut settings) {
+                eprintln!("unknown theme {name:?} (white/sepia/dark/black)");
             }
         }
     }
     if let Some(pos) = args.iter().position(|a| a == "--preset") {
         if let Some(name) = args.get(pos + 1) {
-            match TypographyPreset::from_name(name) {
-                Some(preset) => preset.typography().apply(&mut settings),
-                None => eprintln!("unknown preset {name:?} (small/standard/large/extra-large)"),
+            if !apply_typography(name, &mut settings) {
+                eprintln!("unknown preset {name:?} (small/standard/large/extra-large)");
             }
         }
     }
@@ -158,4 +155,99 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     pixmap.save_png(&out_path)?;
     println!("wrote {}", out_path.display());
     Ok(())
+}
+
+/// Colour sets for `--theme` and `--dark`: name, text colour and page background (RGB).
+const THEMES: [(&str, [u8; 3], [u8; 3]); 4] = [
+    ("white", [26, 26, 26], [255, 255, 255]),
+    ("sepia", [62, 47, 35], [244, 236, 216]),
+    ("dark", [232, 232, 232], [26, 26, 30]),
+    ("black", [204, 204, 204], [0, 0, 0]),
+];
+
+/// Size sets for `--preset`: name, font size, line pitch as a multiple of the
+/// font size, and margin. Lengths are for a 1200px-wide page and scale with the page.
+const TYPOGRAPHY: [(&str, f32, f32, f32); 4] = [
+    ("small", 34.0, 1.8, 72.0),
+    ("standard", 42.0, 1.9, 90.0),
+    ("large", 52.0, 1.9, 96.0),
+    ("extra-large", 64.0, 2.0, 108.0),
+];
+
+/// Apply the theme called `name` (case-insensitive), overriding the book's own
+/// colours. Returns `false` when there is no such theme.
+fn apply_theme(name: &str, settings: &mut LayoutSettings) -> bool {
+    let name = name.to_ascii_lowercase();
+    let Some((_, text, background)) = THEMES.iter().find(|(n, _, _)| *n == name) else {
+        return false;
+    };
+    let rgba = |c: &[u8; 3]| Color::rgba(c[0], c[1], c[2], 255).to_array().into();
+    settings.text_color = Some(rgba(text));
+    settings.background_color = Some(rgba(background));
+    settings.override_css_color = true;
+    true
+}
+
+/// Apply the size set called `name` (case-insensitive), scaled by the page width
+/// against 1200px. Returns `false` when there is no such set.
+fn apply_typography(name: &str, settings: &mut LayoutSettings) -> bool {
+    let name = name.to_ascii_lowercase();
+    let Some(&(_, font_size, line_pitch_ratio, margin)) =
+        TYPOGRAPHY.iter().find(|(n, _, _, _)| *n == name)
+    else {
+        return false;
+    };
+    let scale = (settings.page_width / 1200.0).clamp(0.25, 4.0);
+    settings.font_size = font_size * scale;
+    settings.line_pitch = Some(settings.font_size * line_pitch_ratio);
+    settings.margin = margin * scale;
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_names_and_colours_are_the_documented_ones() {
+        let applied = |name: &str| {
+            let mut settings = LayoutSettings::default();
+            assert!(apply_theme(name, &mut settings), "{name}");
+            assert!(settings.override_css_color);
+            (settings.text_color, settings.background_color)
+        };
+        let color = |r, g, b| Some(Color::rgba(r, g, b, 255).to_array().into());
+        assert_eq!(applied("white"), (color(26, 26, 26), color(255, 255, 255)));
+        assert_eq!(applied("Sepia"), (color(62, 47, 35), color(244, 236, 216)));
+        assert_eq!(applied("DARK"), (color(232, 232, 232), color(26, 26, 30)));
+        assert_eq!(applied("black"), (color(204, 204, 204), color(0, 0, 0)));
+        let mut untouched = LayoutSettings::default();
+        assert!(!apply_theme("blue", &mut untouched));
+        assert!(!untouched.override_css_color);
+    }
+
+    #[test]
+    fn size_names_and_values_scale_with_the_page_width() {
+        let mut settings = LayoutSettings::default();
+        settings.page_width = 600.0;
+        assert!(apply_typography("Extra-Large", &mut settings));
+        assert_eq!(settings.font_size, 32.0);
+        assert_eq!(settings.line_pitch, Some(64.0));
+        assert_eq!(settings.margin, 54.0);
+        settings.page_width = 1200.0;
+        assert!(apply_typography("small", &mut settings));
+        assert_eq!(settings.font_size, 34.0);
+        assert_eq!(settings.line_pitch, Some(34.0 * 1.8));
+        assert_eq!(settings.margin, 72.0);
+        // The scale stops at a quarter and at four times the reference width.
+        settings.page_width = 100.0;
+        assert!(apply_typography("standard", &mut settings));
+        assert_eq!(settings.font_size, 42.0 * 0.25);
+        settings.page_width = 100_000.0;
+        assert!(apply_typography("large", &mut settings));
+        assert_eq!(settings.font_size, 52.0 * 4.0);
+        let before = settings.font_size;
+        assert!(!apply_typography("huge", &mut settings));
+        assert_eq!(settings.font_size, before);
+    }
 }
