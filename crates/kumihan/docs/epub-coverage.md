@@ -61,7 +61,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | ルビ（rt/rp、左ルビ） | 対応済み | `rb`/`rtc`も処理（第2注釈は本文・検索を汚さない）。`ruby-overhang: none`は注釈を親文字幅へ圧縮 |
 | 脚注（noteref/footnote/aside） | 対応済み | ポップアップ用本文取得 |
 | 画像（img/image、picture内img） | 対応済み | alt保持、拡大支援、float回り込み。`srcset`（w/x記述子）と`picture/source`選択に対応 |
-| インラインSVG・SVG内文字 | 対応済み | 入れ子含む |
+| インラインSVG・SVG内文字 | 対応済み | 入れ子含む。`<svg>` の中の `<image>` は、本の中の JPEG・PNG・GIF・WebP と `data:` の画像を描き、1 つの `<svg>` に 16 枚まで |
 | MathML | 対応済み | 分数・根号・上下付き・行列・上下限。伸縮演算子は部品合成（⎛⎜⎝等）、mtable列揃え（columnalign）対応 |
 | figure/figcaption、details/summary | 対応済み | |
 | header/footer/main/nav/address等 | 対応済み | ブロックとして組版 |
@@ -112,7 +112,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | ページ寸法・画像参照・見開き左右 | 対応済み | |
 | 見開き配置計算 | 対応済み | `fixed_layout_spreads`、center単独、右綴じ |
 | CBZ取り込み | 対応済み | 自然順、ComicInfo題名・右開き |
-| 画像ページの表示リスト化 | 対応済み | `fixed_layout_spread_page`／`fixed_layout_spread_pages`／`fixed_layout_single_page`。リフローと同じ `Page`（`ImagePlacement`）で返し、復号は組版と同じ経路・同じセキュリティ上限（SVG含む）。`href`・`alt`・intrinsic寸法保持 |
+| 画像ページの表示リスト化 | 対応済み | `fixed_layout_spread_page`／`fixed_layout_spread_pages`／`fixed_layout_single_page`。リフローと同じ `Page`（`ImagePlacement`）で返し、復号は組版と同じ経路・同じセキュリティ上限（SVG含む）。復号の合計が上限に届くと、`fixed_layout_spread_pages` は空の見開きを返さず、`ErrorKind::LimitExceeded` を返す。`href`・`alt`・intrinsic寸法保持 |
 | 画像のない固定ページ／復号失敗 | 対応済み | 基本の表示リスト化では空ページ（反対側と全体は失敗しない）。`Engine::fixed_layout_spread_page_typeset`／`fixed_layout_single_page_typeset` ではテキストのみ章を宣言寸法で組版して配置へ拡大縮小しリンクも載せる。元の固定配置そのものの再現ではない |
 
 ## メディアオーバーレイ
@@ -243,7 +243,7 @@ EPUB CSSプロファイルと電子書籍で使われるCSSを棚卸しし、
 | 青空文庫の挿絵注記 | 対応済み | 注記が指したZIP内の画像だけを、テキストと同じフォルダから読む。先頭のバイトでpng・jpeg・gif・webpと確かめ、1枚64MiB・合計768MiBまで。章の中の参照は項目の名前をパーセント符号化したもの |
 | WebP/GIF/BMP/SVGZ描画 | 対応済み | GIFは先頭フレーム（アニメーションは対象外）。CBZ/CBT/CB7内のWebP・SVG・SVGZページも同じ経路 |
 | AVIF | 未対応 | 縦横のみ読む。画素は復号せず、画像は描かない（組版は画像だけを捨て、ページと本は残る）。縦横は`ispe`の箱から読む（HEIFも同じ）。復号器の公開から日が浅く、動かすのに新しいRustが要るため、復号を外した |
-| MOBI/AZW3 | 対応済み | DRMなしのみ（DRM付きはエラー）。PalmDOC/HUFF圧縮、EXTH、NCX、KF8再構成、二重形式。FONTレコード対応（zlib＋先頭1040バイトXOR難読化。鍵はレコード内蔵でDRMではない） |
+| MOBI/AZW3 | 対応済み | DRMなしのみ（DRM付きはエラー）。PalmDOC/HUFF圧縮、EXTH、NCX、KF8再構成、二重形式。FONTレコード対応（zlib＋先頭1040バイトXOR難読化。鍵はレコード内蔵でDRMではない）。`kindle:flow:` が指す SVG のページに入った絵は、描かない |
 | KFX (Kindle Format 10) | 対応済み | DRMなしのみ（DRM付きはエラー）。Ionバイナリ＋CONTコンテナ自前実装。メタデータ・読み順・ストーリーライン（表・脚注・サイドバー・図・行内）・スタイル・目次・画像。固定レイアウト検出とページ画像化、印刷レプリカの埋め込みPDF経路に対応。辞書は対象外。断片形式KFX-ZIP（複数CONT）はローカルシンボルを名前で統一して統合（名前の無いものはCONTごとに別ID）。ルビは、読みだけを持つ別のエンティティを、本文の位置の範囲から引いて `<ruby>` に再構成する。リンクや書式の範囲がルビと交わるときは、ルビを割らずに、リンクと書式をルビの外側で切って入れ子にする。内部リンクは、章のファイル名と要素の ID で結び、リンク先の要素の中の位置は使わずに要素の先頭へ飛ぶ。ページの向きは記号 375 を右から左として読み、表紙はメタデータが名指しする画像にする。固定レイアウトの見開きの本では、メタデータの `yj_double_page_spread` が立ち、章が 2 ページを出すときに、ページの向きから左右を決めて入れる。目次は項目の深さを `level` にして入れ子のまま読み、出版日はメタデータの `issue_date` から読む。既存実装はGPL-3.0のため不採用 |
 | アクセシビリティツリー | 対応済み | 役割・見出しレベル・ルビ読み・画像alt |
 | 辞書引き | 対応済み | 単語境界＋原形候補（形態素解析はアプリ側） |

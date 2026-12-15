@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Generate self-made MOBI/AZW3 test fixtures (no third-party
 material): a PalmDOC-compressed MOBI6, a HUFF/CDIC MOBI6, a
-KF8-only AZW3, and a dual MOBI6+KF8 file.
+KF8-only AZW3, a dual MOBI6+KF8 file, and a KF8-only AZW3 that
+is HUFF/CDIC compressed (see `main`).
 
 Usage: python3 tools/make_sample_mobi.py [output-directory]
-Writes sample.mobi, sample-huff.mobi, sample.azw3 and sample-dual.azw3 into the
-directory (created if missing). Without an argument it writes
-crates/kumihan/tests/fixtures/, which replaces the fixtures the tests read.
+Writes sample.mobi, sample-huff.mobi, sample.azw3, sample-dual.azw3 and
+sample-huff-kf8.azw3 into the directory (created if missing). Without an
+argument it writes crates/kumihan/tests/fixtures/, which replaces the
+fixtures the tests read.
 """
 import struct
 import sys
@@ -107,7 +109,14 @@ def text_records(data, compression):
     records = []
     for at in range(0, max(len(data), 1), 4096):
         chunk = data[at:at + 4096]
-        records.append(palmdoc_compress(chunk) if compression == 2 else chunk)
+        if compression == 2:
+            records.append(palmdoc_compress(chunk))
+        elif compression == 17480:
+            # HUFF の符号は 1 バイトずつ。実物と同じく、終わりに詰め物の符号を 1 つ足す
+            # （読む側は、データの終わりに届く符号を捨てる）。
+            records.append(chunk + b"\0")
+        else:
+            records.append(chunk)
     return records
 
 
@@ -282,7 +291,9 @@ def huff_records():
     huff = b"HUFF" + u32(0x18) + u32(16) + u32(16 + len(dict1)) + bytes(dict1) + bytes(minmax)
     offsets = []
     phrases = bytearray()
-    base = 16 + 256 * 2
+    # The offsets count from the end of the 16-byte CDIC header, so
+    # the first phrase (right after the 256 offsets) is at 256 * 2.
+    base = 256 * 2
     for b in range(256):
         offsets.append(base + len(phrases))
         phrases += u16(0x8000 | 1) + bytes([255 - b])
@@ -302,9 +313,12 @@ KF8_CHAPTERS = [
 KF8_CSS = "body { writing-mode: vertical-rl; } p { text-indent: 1em; }"
 
 
-def kf8_section():
+def kf8_section(compression=2, first_flow_text_len=False):
     """Returns (records, info) for a KF8 section whose header
-    record is records[0]; index fields are section-relative."""
+    record is records[0]; index fields are section-relative.
+    `first_flow_text_len` puts only the HTML flow in the PalmDOC text
+    length, as real KF8 files do (the CSS flow comes after it and is
+    found through FDST)."""
     flow = bytearray()
     skeletons = []
     fragments = []
@@ -330,8 +344,14 @@ def kf8_section():
         })
     html_len = len(flow)
     flow += KF8_CSS.encode()
-    texts = text_records(bytes(flow), 2)
+    texts = text_records(bytes(flow), compression)
     records = [None] + texts
+    huff_offset = 0xFFFFFFFF
+    huff_count = 0
+    if compression == 17480:
+        huff_offset = len(records)
+        records += huff_records()
+        huff_count = 2
     first_image = len(records)
     records.append(PNG)
     fragment_at = len(records)
@@ -365,7 +385,9 @@ def kf8_section():
                    + u32(0) + u32(html_len)
                    + u32(html_len) + u32(len(flow)))
     info = {
-        "text_len": len(flow), "text_records": len(texts),
+        "text_len": html_len if first_flow_text_len else len(flow),
+        "text_records": len(texts), "compression": compression,
+        "huff_offset": huff_offset, "huff_count": huff_count,
         "first_image": first_image, "fragment": fragment_at,
         "skeleton": skeleton_at, "ncx": ncx_at, "fdst": fdst_at,
     }
@@ -374,7 +396,9 @@ def kf8_section():
 
 def kf8_header(info, exth_records):
     return record0(
-        compression=2, text_len=info["text_len"],
+        compression=info.get("compression", 2),
+        huff_offset=info.get("huff_offset", 0xFFFFFFFF),
+        huff_count=info.get("huff_count", 0), text_len=info["text_len"],
         text_records=info["text_records"], version=8,
         first_image=info["first_image"], full_name=TITLE,
         ncx=info["ncx"], fragment=info["fragment"],
@@ -415,6 +439,16 @@ def main(out_dir):
     ])
     dual = mobi6 + [b"BOUNDARY"] + kf8_records
     (out / "sample-dual.azw3").write_bytes(palmdb(TITLE, dual))
+    # KF8-only, HUFF/CDIC compressed, as the books Kindle sells are: the
+    # PalmDOC text length covers only the HTML flow (the CSS flow follows
+    # it), and EXTH 121 is present but names a record that is not a KF8
+    # header (here the first image), so it must not be read as one.
+    records, info = kf8_section(17480, first_flow_text_len=True)
+    records[0] = kf8_header(info, [
+        (100, AUTHOR.encode()), (121, u32(info["first_image"])),
+        (201, u32(0)), (524, b"ja"), (527, b"rtl"),
+    ])
+    (out / "sample-huff-kf8.azw3").write_bytes(palmdb(TITLE, records))
     print("wrote", sorted(p.name for p in out.glob("sample*")))
 
 

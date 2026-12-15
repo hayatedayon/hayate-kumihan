@@ -300,7 +300,8 @@ pub struct Book {
 }
 
 /// Which side of a spread a fixed-layout page belongs on
-/// (`rendition:page-spread-left/right/center`).
+/// (`page-spread-left/right/center`, with or without the
+/// `rendition:` prefix).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PageSpreadSide {
@@ -865,6 +866,44 @@ fn resolve(base: &str, href: &str) -> String {
         Some(pos) => normalize_str(&format!("{}/{}", &base[..pos], decoded)),
         None => normalize_str(&decoded),
     }
+}
+
+/// 本の中の名前を引くための `resolve`。スキームを持つ参照（`file:`・`http:` など）と、
+/// アーカイブの根より上へ出る `..` は、本の外を指すので `None` にする（`resolve` は
+/// `..` を根で止めるが、こちらは断る）。`#` 以降と `?` 以降は落とす。
+pub(crate) fn resolve_inside_book(base: &str, href: &str) -> Option<String> {
+    let href = href.trim();
+    if href.is_empty() || href.starts_with("//") || url_scheme(href).is_some() {
+        return None;
+    }
+    let href = href.split('#').next().unwrap_or(href);
+    let href = href.split('?').next().unwrap_or(href);
+    let decoded = percent_decode(href).replace('\\', "/");
+    // 復号した後にスキームや `//` が現れる形（`%66ile:` など）も断る。
+    if decoded.starts_with("//") || url_scheme(&decoded).is_some() {
+        return None;
+    }
+    let joined = match decoded.strip_prefix('/') {
+        Some(rooted) => rooted.to_string(),
+        None => match base.rfind('/') {
+            Some(pos) => format!("{}/{}", &base[..pos], decoded),
+            None => decoded,
+        },
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in joined.split('/') {
+        match comp {
+            ".." => {
+                parts.pop()?;
+            }
+            "." | "" => {}
+            s => parts.push(s),
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
 }
 
 fn normalize_str(path: &str) -> String {
@@ -2573,9 +2612,13 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
                 let href = resolve(&opf_path, &item.href);
                 let chapter_index = chapters.iter().position(|c| c.spine_index == spine_index);
                 let page_spread = properties.split_whitespace().find_map(|prop| match prop {
-                    "rendition:page-spread-left" => Some(PageSpreadSide::Left),
-                    "rendition:page-spread-right" => Some(PageSpreadSide::Right),
-                    "rendition:page-spread-center" => Some(PageSpreadSide::Center),
+                    "page-spread-left" | "rendition:page-spread-left" => Some(PageSpreadSide::Left),
+                    "page-spread-right" | "rendition:page-spread-right" => {
+                        Some(PageSpreadSide::Right)
+                    }
+                    "page-spread-center" | "rendition:page-spread-center" => {
+                        Some(PageSpreadSide::Center)
+                    }
                     _ => None,
                 });
                 let image_href = if item.media.starts_with("image/") {
@@ -6950,6 +6993,78 @@ mod metadata_tests {
         assert_eq!((second.width, second.height), (Some(1200), Some(1600)));
         let image2 = second.image.as_ref().expect("image page");
         assert_eq!((image2.width, image2.height), (Some(1024), Some(1536)));
+    }
+
+    #[test]
+    fn fixed_layout_spread_side_is_read_with_or_without_the_rendition_prefix() {
+        let container = r#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#;
+        let opf = r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:title>漫画</dc:title><dc:language>ja</dc:language>
+<meta property="rendition:layout">pre-paginated</meta>
+<meta property="rendition:viewport">width=1200, height=1600</meta>
+</metadata>
+<manifest>
+<item id="a" href="a.png" media-type="image/png"/>
+<item id="b" href="b.png" media-type="image/png"/>
+<item id="c" href="c.png" media-type="image/png"/>
+<item id="d" href="d.png" media-type="image/png"/>
+<item id="e" href="e.png" media-type="image/png"/>
+<item id="f" href="f.png" media-type="image/png"/>
+</manifest>
+<spine page-progression-direction="rtl">
+<itemref idref="a" properties="page-spread-right"/>
+<itemref idref="b" properties="page-spread-left"/>
+<itemref idref="c" properties="page-spread-center"/>
+<itemref idref="d" properties="rendition:layout-pre-paginated page-spread-left"/>
+<itemref idref="e" properties="page-spread-rightish"/>
+<itemref idref="f"/>
+</spine>
+</package>"#;
+        let mut buf = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            let mut files = vec![
+                ("META-INF/container.xml", container.as_bytes().to_vec()),
+                ("content.opf", opf.as_bytes().to_vec()),
+            ];
+            for name in ["a.png", "b.png", "c.png", "d.png", "e.png", "f.png"] {
+                files.push((name, png_header(800, 1200)));
+            }
+            for (name, data) in files {
+                zip.start_file(name, opts).unwrap();
+                zip.write_all(&data).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let path = std::env::temp_dir().join(format!(
+            "hayate-native-test-{}-fxl-unprefixed.epub",
+            std::process::id()
+        ));
+        std::fs::write(&path, buf).unwrap();
+        let book = open(&path).expect("opens");
+        let _ = std::fs::remove_file(path);
+        let sides: Vec<_> = book
+            .fixed_layout_pages
+            .iter()
+            .map(|page| page.page_spread)
+            .collect();
+        assert_eq!(
+            sides,
+            [
+                Some(PageSpreadSide::Right),
+                Some(PageSpreadSide::Left),
+                Some(PageSpreadSide::Center),
+                Some(PageSpreadSide::Left),
+                None,
+                None,
+            ]
+        );
     }
 
     #[test]

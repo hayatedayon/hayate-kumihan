@@ -2,9 +2,9 @@
 //! Usage: `hayate-kumihan-cli <epub> <out.png> [page] [--horizontal|--vertical] [--threads N]`
 //! With `--fixed`, `page` selects a fixed-layout spread
 //! (cover alone, then pairs) rendered from the display list
-//! `fixed_layout_spread_pages` builds, at twice the page width.
+//! `fixed_layout_spread_page` builds for that one spread, at twice the page width.
 
-use hayate_kumihan::catalog::fixed_layout_spread_pages;
+use hayate_kumihan::catalog::{fixed_layout_spread_page, fixed_layout_spreads};
 use hayate_kumihan::reading::{ThemePreset, TypographyPreset};
 use hayate_kumihan::search::search_book;
 use hayate_kumihan::{Color, Engine, Highlight, LayoutSettings, SearchOptions, WritingMode};
@@ -100,16 +100,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    let mut pages = if args.iter().any(|a| a == "--fixed") {
-        let spreads =
-            fixed_layout_spread_pages(&book, settings.page_width * 2.0, settings.page_height, true);
+    // `--fixed` は、選んだ見開き 1 つだけを作る（全部を作ると、画像を全部持ち続ける）。
+    // そのとき `pages` は選んだ見開き 1 つだけで、番号は `first_index` から数える。
+    let (mut pages, first_index) = if args.iter().any(|a| a == "--fixed") {
+        let (width, height) = (settings.page_width * 2.0, settings.page_height);
+        let spreads = fixed_layout_spreads(&book, width, height, true);
         println!("fixed_spreads={}", spreads.len());
-        spreads
+        let spread = spreads
+            .get(page)
+            .ok_or_else(|| format!("page {page} out of range ({} spreads)", spreads.len()))?;
+        (
+            vec![fixed_layout_spread_page(&book, spread, width, height)],
+            page,
+        )
     } else {
-        engine.layout(&book, &settings).unwrap_or_else(|e| {
+        let pages = engine.layout(&book, &settings).unwrap_or_else(|e| {
             eprintln!("layout failed: {e}");
             std::process::exit(1);
-        })
+        });
+        (pages, 0)
     };
     for page in &mut pages {
         page.apply_highlights(&highlights);
@@ -118,7 +127,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (i, p) in pages.iter().enumerate() {
         println!(
             "page {} chapter={} chars={}..{}",
-            i, p.chapter_index, p.char_start, p.char_end
+            first_index + i,
+            p.chapter_index,
+            p.char_start,
+            p.char_end
         );
     }
     if let Some(pos) = args.iter().position(|a| a == "--search") {
@@ -141,7 +153,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let page_data = pages
-        .get(page)
+        .get(page - first_index)
         .ok_or_else(|| format!("page {page} out of range ({} pages)", pages.len()))?;
     println!("page {} items={}", page, page_data.items.len());
     for link in &page_data.links {

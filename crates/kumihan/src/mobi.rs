@@ -230,15 +230,20 @@ fn strip_trailing(mut data: &[u8], flags: u32) -> &[u8] {
     let mut test = flags >> 1;
     while test != 0 {
         if test & 1 != 0 {
-            // Trailing entry size is a forward VWI stored at
-            // the very end; its first byte has the high bit set.
-            let window = &data[data.len().saturating_sub(4)..];
+            // 末尾の項目の大きさは、末尾から後ろ向きに読む可変長の整数で、
+            // 先頭のバイトだけ上位ビットが立つ。その手前の本文のバイトにも上位ビットが立つので、
+            // 末尾から見て最初に上位ビットが立つバイトで止める（最大 4 バイト）。
             let mut size = 0usize;
+            let mut shift = 0;
+            let mut at = data.len();
             let mut found = false;
-            for &b in window {
-                if found || b & 0x80 != 0 {
+            while at > 0 && shift < 28 {
+                at -= 1;
+                size |= ((data[at] & 0x7F) as usize) << shift;
+                shift += 7;
+                if data[at] & 0x80 != 0 {
                     found = true;
-                    size = (size << 7) | (b & 0x7F) as usize;
+                    break;
                 }
             }
             if !found || size > data.len() {
@@ -311,7 +316,8 @@ pub(crate) fn palmdoc_decompress(data: &[u8], cap: usize) -> Result<Vec<u8>> {
 struct Huff {
     /// Per leading byte: (code length, terminal, max code).
     dict1: [(u32, bool, u32); 256],
-    min_codes: [u32; 32],
+    /// 長さごとの最小の符号（左に詰めた値）。表の値が大きいときも切り捨てず、64 ビットで比べる。
+    min_codes: [u64; 32],
     max_codes: [u32; 32],
     phrases: Vec<(bool, Vec<u8>)>,
 }
@@ -335,18 +341,14 @@ impl Huff {
             let max_code = (((v >> 8) as u64 + 1) << (32 - code_len)) - 1;
             *entry = (code_len, term, max_code.min(0xFFFF_FFFF) as u32);
         }
-        let mut min_codes = [0u32; 32];
+        let mut min_codes = [0u64; 32];
         let mut max_codes = [0u32; 32];
         for i in 0..32 {
             let len = (i + 1) as u32;
             let min_v = be_u32(huff, minmax_at + i * 8).ok_or(Error::missing("HUFF min/max"))?;
             let max_v =
                 be_u32(huff, minmax_at + i * 8 + 4).ok_or(Error::missing("HUFF min/max"))?;
-            min_codes[i] = if len >= 32 {
-                min_v
-            } else {
-                min_v << (32 - len)
-            };
+            min_codes[i] = (min_v as u64) << (32 - len);
             max_codes[i] = if len >= 32 {
                 0xFFFF_FFFF
             } else {
@@ -368,8 +370,9 @@ impl Huff {
                 return Err(Error::limit_exceeded("CDIC phrase count"));
             }
             for j in 0..available {
-                let offset =
-                    be_u16(cdic, 16 + j * 2).ok_or(Error::missing("CDIC offset table"))? as usize;
+                // フレーズの位置は、16 バイトのヘッダの後ろからの相対（表そのものもヘッダの後ろにある）。
+                let offset = 16
+                    + be_u16(cdic, 16 + j * 2).ok_or(Error::missing("CDIC offset table"))? as usize;
                 let head = be_u16(cdic, offset).ok_or(Error::missing("CDIC phrase"))?;
                 let compressed = head & 0x8000 == 0;
                 let len = (head & 0x7FFF) as usize;
@@ -416,20 +419,26 @@ impl Huff {
             let code = if shift == 0 {
                 u32::from_be_bytes(window[0..4].try_into().unwrap())
             } else {
+                // 5 バイト（40 ビット）のうち、`shift` ビット目から 32 ビットを取る。
                 let wide = u64::from_be_bytes([
-                    window[0], window[1], window[2], window[3], window[4], 0, 0, 0,
+                    0, 0, 0, window[0], window[1], window[2], window[3], window[4],
                 ]);
-                (wide >> (40 - 32 - shift)) as u32
+                (wide >> (8 - shift)) as u32
             };
             let (mut code_len, term, mut max_code) = self.dict1[(code >> 24) as usize];
             if !term {
-                while code_len < 32 && code < self.min_codes[(code_len - 1) as usize] {
+                while code_len < 32 && u64::from(code) < self.min_codes[(code_len - 1) as usize] {
                     code_len += 1;
                 }
                 if code_len > 31 {
                     return Err(Error::missing("HUFF code"));
                 }
                 max_code = self.max_codes[(code_len - 1) as usize];
+            }
+            // 終わりの符号は、データの終わりに届く（またはそれを越える）ものを、詰め物として捨てる。
+            // 捨てないと、詰めたビットを符号として読んで、でたらめな語句を出す。
+            if bit + code_len as usize >= total_bits {
+                break;
             }
             if code > max_code {
                 return Err(Error::missing("HUFF code"));
@@ -460,12 +469,53 @@ impl Huff {
     }
 }
 
+/// FDST の流れの数の上限。固定レイアウトの KF8 は、ページごとに流れ（SVG のページなど）を持つので、
+/// 流れの数はページ数に比例して増える。流れの合計の大きさは `MAX_TEXT_BYTES` が抑えるので、
+/// 数を増やしてもメモリの上限は変わらない。
+const MAX_FDST_FLOWS: usize = 4096;
+
+/// KF8 の FDST（本文の流れの表）の、流れごとの (始まり, 終わり)（本文の中のバイト位置）。
+/// 表が無い・壊れている・流れの数が 1〜`MAX_FDST_FLOWS` の外のときは `None`。値は信用せず、
+/// 使う側が本文の大きさで切る。
+fn fdst_flows(db: &PalmDb, base: usize, header: &Header) -> Option<Vec<(usize, usize)>> {
+    let record = db.record(base + header.fdst_index?)?;
+    if record.len() < 12 || &record[0..4] != b"FDST" {
+        return None;
+    }
+    let flows = be_u32(record, 8)? as usize;
+    if !(1..=MAX_FDST_FLOWS).contains(&flows) || record.len() < 12 + flows * 8 {
+        return None;
+    }
+    (0..flows)
+        .map(|i| {
+            Some((
+                be_u32(record, 12 + i * 8)? as usize,
+                be_u32(record, 16 + i * 8)? as usize,
+            ))
+        })
+        .collect()
+}
+
 /// Decompress the text flow of one section (records
 /// `base+1 ..= base+record_count`).
+///
+/// KF8 は、PalmDOC ヘッダの本文の長さが最初の流れ（HTML）の長さだけで、後ろの流れ（CSS・SVG の
+/// ページ）がその先にある。そのため KF8 は、FDST の流れの終わりまでを本文にする
+/// （FDST の値は信用せず、`MAX_TEXT_BYTES` と復号の上限で抑える）。
+/// MOBI 6 と、二重の本の MOBI 6 の側は、本文の長さで切る。
 fn section_text(db: &PalmDb, base: usize, header: &Header) -> Result<Vec<u8>> {
     if header.text_length > MAX_TEXT_BYTES {
         return Err(Error::limit_exceeded("mobi text size"));
     }
+    let text_end = if header.version >= 8 {
+        fdst_flows(db, base, header)
+            .and_then(|flows| flows.iter().map(|&(_, end)| end).max())
+            .map_or(header.text_length, |end| {
+                end.min(MAX_TEXT_BYTES).max(header.text_length)
+            })
+    } else {
+        header.text_length
+    };
     if header.record_count > MAX_RECORDS {
         return Err(Error::limit_exceeded("mobi text record count"));
     }
@@ -482,7 +532,8 @@ fn section_text(db: &PalmDb, base: usize, header: &Header) -> Result<Vec<u8>> {
     } else {
         None
     };
-    let cap = header.text_length.max(4096);
+    let cap = text_end.max(4096);
+    // 確保は本文の長さまでにして、FDST が大きい値を言っても、先に大きく確保しない。
     let mut out: Vec<u8> = Vec::with_capacity(header.text_length.min(MAX_TEXT_BYTES));
     for i in 1..=header.record_count {
         let raw = db
@@ -504,8 +555,8 @@ fn section_text(db: &PalmDb, base: usize, header: &Header) -> Result<Vec<u8>> {
             return Err(Error::limit_exceeded("mobi text size"));
         }
     }
-    if header.text_length > 0 && out.len() > header.text_length {
-        out.truncate(header.text_length);
+    if text_end > 0 && out.len() > text_end {
+        out.truncate(text_end);
     }
     Ok(out)
 }
@@ -1174,11 +1225,21 @@ fn parse_mobi_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
     // Dual MOBI6+KF8: EXTH 121 in record 0 points at the KF8
     // section header record; its index fields are relative to
     // that record, while image resources live in the MOBI6
-    // section. KF8-only files have the KF8 header at record 0.
+    // section. KF8-only files have the KF8 header at record 0,
+    // and some of them carry an EXTH 121 too, naming a record that
+    // is not a KF8 header (an image, for example). So 121 counts
+    // only when the record before it is the BOUNDARY marker and
+    // the record itself holds a MOBI header (at byte 16).
     let boundary = header0
         .exth_u32(121)
         .map(|v| v as usize)
-        .filter(|&b| b > 0 && b < db.records.len());
+        .filter(|&b| b > 0 && b < db.records.len())
+        .filter(|&b| {
+            db.record(b - 1).is_some_and(|r| r.starts_with(b"BOUNDARY"))
+                && db
+                    .record(b)
+                    .is_some_and(|r| r.get(16..20) == Some(b"MOBI".as_slice()))
+        });
     let (base, header, fallback) = match boundary {
         Some(b) => {
             let kf8 = Header::parse(db.record(b).ok_or(Error::missing("KF8 header record"))?)?;
@@ -1322,27 +1383,20 @@ fn build_kf8(
     // FDST splits the flow into HTML (flow 0) and CSS flows.
     let mut html_end = flow.len();
     let mut css = String::new();
-    if let Some(fdst_at) = header.fdst_index {
-        if let Some(record) = db.record(base + fdst_at) {
-            if record.len() >= 12 && &record[0..4] == b"FDST" {
-                let flows = be_u32(record, 8).unwrap_or(0) as usize;
-                if (1..=100).contains(&flows) {
-                    let mut ranges = Vec::new();
-                    for i in 0..flows {
-                        let start = be_u32(record, 12 + i * 8).unwrap_or(0) as usize;
-                        let end = be_u32(record, 16 + i * 8).unwrap_or(0) as usize;
-                        ranges.push((start.min(flow.len()), end.min(flow.len())));
-                    }
-                    if let Some(&(_, end)) = ranges.first() {
-                        html_end = end;
-                    }
-                    for &(start, end) in &ranges[1..] {
-                        if end > start && css.len() < MAX_CSS_BYTES {
-                            css.push_str(&decode_text(&flow[start..end], header.encoding));
-                            css.push('\n');
-                        }
-                    }
-                }
+    if let Some(flows) = fdst_flows(db, base, header) {
+        let ranges: Vec<(usize, usize)> = flows
+            .iter()
+            .map(|&(start, end)| (start.min(flow.len()), end.min(flow.len())))
+            .collect();
+        if let Some(&(_, end)) = ranges.first() {
+            html_end = end;
+        }
+        // 2 つ目以降の流れは CSS として読む。SVG のページの流れ（`kindle:flow:` の参照）は
+        // まだ描かない。
+        for &(start, end) in &ranges[1..] {
+            if end > start && css.len() < MAX_CSS_BYTES {
+                css.push_str(&decode_text(&flow[start..end], header.encoding));
+                css.push('\n');
             }
         }
     }
@@ -1524,6 +1578,15 @@ mod tests {
         // flags=2: one TBS entry, size VWI at end (0x83 = 3).
         assert_eq!(strip_trailing(b"helloXY\x83", 2), b"hello");
         assert_eq!(strip_trailing(b"hello", 0), b"hello");
+        // 項目の手前の本文のバイトにも上位ビットが立っているときは、末尾から見て最初に立つバイトまでが大きさ。
+        assert_eq!(
+            strip_trailing(&[b'a', 0x90, 0x91, b'X', b'Y', 0x83], 2),
+            [b'a', 0x90, 0x91]
+        );
+        // 大きさが 2 バイトの項目: 0x81 0x03 は 1 << 7 | 3 = 131。
+        let mut long = vec![b'z'; 140];
+        long.extend_from_slice(&[0x81, 0x03]);
+        assert_eq!(strip_trailing(&long, 2).len(), 142 - 131);
     }
 
     #[test]
@@ -1575,6 +1638,208 @@ mod tests {
         assert_eq!(book.chapters.len(), 2);
         assert!(book.chapters[0].xhtml.contains("AZW3の確認用本文"));
         assert_eq!(book.images.len(), 1);
+    }
+
+    /// 見本のバイト列で、`marker` が最初に現れる位置（無ければ panic）。
+    fn find_at(bytes: &[u8], marker: &[u8]) -> usize {
+        bytes
+            .windows(marker.len())
+            .position(|w| w == marker)
+            .expect("marker in the fixture")
+    }
+
+    #[test]
+    fn huff_cdic_phrase_offsets_count_from_after_the_header() {
+        // 見本の CDIC のフレーズの位置は、16 バイトのヘッダの後ろからの相対で書いてある。
+        // 位置をレコードの先頭からと読むと、フレーズの頭（長さ 1 の文字 = 0x8001）に当たらない。
+        let bytes = include_bytes!("../tests/fixtures/sample-huff.mobi");
+        let db = PalmDb::parse(bytes).unwrap();
+        let cdic = (0..db.records.len())
+            .filter_map(|i| db.record(i))
+            .find(|r| r.starts_with(b"CDIC"))
+            .expect("CDIC record");
+        let phrases = be_u32(cdic, 8).unwrap() as usize;
+        assert_eq!(phrases, 256);
+        let (mut right, mut old) = (0, 0);
+        for j in 0..phrases {
+            let offset = be_u16(cdic, 16 + j * 2).unwrap() as usize;
+            if be_u16(cdic, 16 + offset) == Some(0x8001) {
+                right += 1;
+            }
+            if be_u16(cdic, offset) == Some(0x8001) {
+                old += 1;
+            }
+        }
+        assert_eq!(right, phrases);
+        assert_eq!(old, 0);
+    }
+
+    #[test]
+    fn huff_drops_the_code_that_reaches_the_end_of_the_data() {
+        // 終わりに届く符号は詰め物として捨てる。見本の符号は 1 バイトずつなので、
+        // 「ab」の後ろに詰め物を 1 バイト足すと「ab」になり、足さなければ最後の「b」が捨てられる。
+        let bytes = include_bytes!("../tests/fixtures/sample-huff.mobi");
+        let db = PalmDb::parse(bytes).unwrap();
+        let header0 = Header::parse(db.record(0).unwrap()).unwrap();
+        let first = header0.huff_offset.expect("huff index");
+        let records: Vec<&[u8]> = (first..first + header0.huff_count)
+            .map(|i| db.record(i).unwrap())
+            .collect();
+        let mut huff = Huff::parse(&records).unwrap();
+        assert_eq!(huff.decompress(b"ab\0", 1 << 20).unwrap(), b"ab");
+        assert_eq!(huff.decompress(b"ab", 1 << 20).unwrap(), b"a");
+    }
+
+    #[test]
+    fn huff_reads_codes_that_do_not_start_on_a_byte_boundary() {
+        // 符号が全部 4 ビットの表。符号 15-i が語句 i（'a' + i）。奇数番目の符号は、
+        // バイトの途中から始まる。
+        let mut huff = Huff {
+            dict1: [(4, true, 0xFFFF_FFFF); 256],
+            min_codes: [0; 32],
+            max_codes: [0; 32],
+            phrases: (0..16).map(|i| (false, vec![b'a' + i])).collect(),
+        };
+        // 'a' 'b' 'c' = 15 14 13、続く 0 は詰め物。
+        assert_eq!(huff.decompress(&[0xFE, 0xD0], 1 << 20).unwrap(), b"abc");
+        // 'a'..'e' = 15 14 13 12 11、続く 0 は詰め物。
+        assert_eq!(
+            huff.decompress(&[0xFE, 0xDC, 0xB0], 1 << 20).unwrap(),
+            b"abcde"
+        );
+    }
+
+    #[test]
+    fn huff_kf8_fixture_opens_with_its_css_flow() {
+        // KF8 だけの本（EXTH 121 は画像のレコードを指す）で、HUFF/CDIC 圧縮、PalmDOC の本文の長さは
+        // HTML の流れだけ。CSS の流れは FDST から読む。
+        let bytes = include_bytes!("../tests/fixtures/sample-huff-kf8.azw3");
+        let db = PalmDb::parse(bytes).unwrap();
+        let header0 = Header::parse(db.record(0).unwrap()).unwrap();
+        assert_eq!(header0.compression, 17480);
+        let fdst = &db.record(header0.fdst_index.unwrap()).unwrap();
+        let html_len = be_u32(fdst, 16).unwrap() as usize;
+        assert_eq!(header0.text_length, html_len);
+        assert!(html_len < be_u32(fdst, 24).unwrap() as usize);
+        let image = header0.exth_u32(121).unwrap() as usize;
+        assert!(db.record(image).unwrap().starts_with(b"\x89PNG"));
+
+        let book = parse_mobi_book(bytes, "x").expect("huff kf8 opens");
+        assert_eq!(book.title, "サンプル物語");
+        assert_eq!(book.chapters.len(), 2);
+        assert!(book.chapters[0].xhtml.contains("AZW3の確認用本文"));
+        assert!(book.chapters[1].xhtml.contains("縦書きで組まれる"));
+        assert!(book.css.contains("vertical-rl"));
+        assert!(book.vertical);
+        assert_eq!(book.toc.len(), 2);
+        assert_eq!(book.images.len(), 1);
+    }
+
+    #[test]
+    fn kf8_text_is_read_to_the_end_of_the_fdst_flows() {
+        // PalmDOC の本文の長さを HTML の流れだけにしても、CSS の流れ（FDST の 2 つ目）は読める。
+        let mut bytes = include_bytes!("../tests/fixtures/sample.azw3").to_vec();
+        let fdst_at = find_at(&bytes, b"FDST");
+        let html_len = be_u32(&bytes, fdst_at + 16).unwrap();
+        let record0_at = be_u32(&bytes, 78).unwrap() as usize;
+        assert!(html_len < be_u32(&bytes, record0_at + 4).unwrap());
+        bytes[record0_at + 4..record0_at + 8].copy_from_slice(&html_len.to_be_bytes());
+        let book = parse_mobi_book(&bytes, "x").expect("opens");
+        assert!(book.css.contains("vertical-rl"));
+        assert!(book.vertical);
+        // FDST が無い（壊れている）ときは、これまでどおり本文の長さで切り、CSS は無い。
+        bytes[fdst_at..fdst_at + 4].copy_from_slice(b"XXXX");
+        let book = parse_mobi_book(&bytes, "x").expect("opens");
+        assert!(book.css.is_empty());
+        assert!(!book.vertical);
+    }
+
+    #[test]
+    fn exth_121_counts_only_when_it_names_a_kf8_header_after_a_boundary() {
+        let dual = include_bytes!("../tests/fixtures/sample-dual.azw3");
+        let db = PalmDb::parse(dual).unwrap();
+        let header0 = Header::parse(db.record(0).unwrap()).unwrap();
+        let boundary = header0.exth_u32(121).unwrap() as usize;
+        assert!(db.record(boundary - 1).unwrap().starts_with(b"BOUNDARY"));
+        // 見本の 121 は KF8 のヘッダを指すので、KF8 の章が読める（`dual_fixture_opens_kf8_section`）。
+        // 121 を、BOUNDARY の次の（MOBI のヘッダでない）レコードに向けると、KF8 のヘッダとして
+        // 読まず、record 0（MOBI 6）の本を開く。
+        for wrong in [boundary + 1, boundary - 1, boundary + 2] {
+            let mut bytes = dual.to_vec();
+            let at = find_at(&bytes, &[0, 0, 0, 121, 0, 0, 0, 12]) + 8;
+            bytes[at..at + 4].copy_from_slice(&(wrong as u32).to_be_bytes());
+            let book = parse_mobi_book(&bytes, "x").expect("opens");
+            assert!(
+                book.chapters[0].xhtml.contains("MOBIの確認用本文"),
+                "121 = {wrong}"
+            );
+        }
+        // 範囲の外の 121 も同じ。
+        let mut bytes = dual.to_vec();
+        let at = find_at(&bytes, &[0, 0, 0, 121, 0, 0, 0, 12]) + 8;
+        bytes[at..at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        let book = parse_mobi_book(&bytes, "x").expect("opens");
+        assert!(book.chapters[0].xhtml.contains("MOBIの確認用本文"));
+    }
+
+    /// 与えたレコードを持つ PalmDB（`PalmDb::parse` が読める最小の形）。
+    fn palmdb_with(records: &[&[u8]]) -> Vec<u8> {
+        let mut out = vec![0u8; 78];
+        out[60..68].copy_from_slice(b"BOOKMOBI");
+        out[76..78].copy_from_slice(&(records.len() as u16).to_be_bytes());
+        let mut offset = 78 + records.len() * 8 + 2;
+        for record in records {
+            out.extend_from_slice(&(offset as u32).to_be_bytes());
+            out.extend_from_slice(&[0; 4]);
+            offset += record.len();
+        }
+        out.extend_from_slice(&[0, 0]);
+        for record in records {
+            out.extend_from_slice(record);
+        }
+        out
+    }
+
+    fn fdst_record(flows: usize, declared: u32) -> Vec<u8> {
+        let mut record = b"FDST".to_vec();
+        record.extend_from_slice(&12u32.to_be_bytes());
+        record.extend_from_slice(&declared.to_be_bytes());
+        for i in 0..flows as u32 {
+            record.extend_from_slice(&(i * 10).to_be_bytes());
+            record.extend_from_slice(&(i * 10 + 10).to_be_bytes());
+        }
+        record
+    }
+
+    #[test]
+    fn fdst_reads_the_flows_of_a_fixed_layout_book() {
+        let header = Header {
+            version: 8,
+            fdst_index: Some(1),
+            ..Default::default()
+        };
+        // 固定レイアウトの KF8 は、ページごとに流れを持つので、数百ページの本では流れも数百になる。
+        // 100 は、上限を上げる前の値。
+        for flows in [1, 100, 101, 800, MAX_FDST_FLOWS] {
+            let bytes = palmdb_with(&[b"x", &fdst_record(flows, flows as u32)]);
+            let db = PalmDb::parse(&bytes).unwrap();
+            let got = fdst_flows(&db, 0, &header).expect("flows");
+            assert_eq!(got.len(), flows);
+            assert_eq!(got.last(), Some(&((flows - 1) * 10, flows * 10)));
+        }
+        // 数が 0・上限より多い・record の大きさに足りない・印が違うものは読まない。
+        for record in [
+            fdst_record(1, 0),
+            fdst_record(MAX_FDST_FLOWS + 1, (MAX_FDST_FLOWS + 1) as u32),
+            fdst_record(2, 3),
+            fdst_record(2, u32::MAX),
+            b"FDST".to_vec(),
+            [b"XXXX".as_slice(), &fdst_record(2, 2)[4..]].concat(),
+        ] {
+            let bytes = palmdb_with(&[b"x", &record]);
+            let db = PalmDb::parse(&bytes).unwrap();
+            assert!(fdst_flows(&db, 0, &header).is_none());
+        }
     }
 
     #[test]

@@ -18,7 +18,10 @@ zip.workspace = true
 quick-xml.workspace = true
 cosmic-text.workspace = true
 image.workspace = true
-resvg = { version = "0.51", default-features = false, features = ["text", "fontdb", "memmap-fonts"] }
+# `raster-images` は、SVG の `<image>` が JPEG・PNG・GIF・WebP を描くために要る。
+# 外すと SVG の中のラスタ画像は、`data:` のものも含めて何も描かれない（`gif`・`image-webp`・
+# `zune-jpeg` を足すが、どれも `image` の依存として、すでに入っている）。
+resvg = { version = "0.51", default-features = false, features = ["text", "fontdb", "memmap-fonts", "raster-images"] }
 flate2 = "1"
 wuff = { version = "0.2", default-features = false, features = ["brotli"] }
 encoding_rs = "0.8"
