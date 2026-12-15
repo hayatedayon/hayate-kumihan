@@ -87,19 +87,73 @@ jobs:
       - name: Tests
         run: cargo test --workspace --locked
 
-      # ワークスペースのテストは `full` で動く（PNG を出す道具が有効にする）ので、既定の
-      # feature のライブラリは `-p` で別に確かめる。
-      - name: Tests with the default features
-        run: cargo test -p hayate-kumihan --locked
+  # feature の組ごとのテスト。ワークスペースのテストは、PNG を出す道具が `full` を有効にするので、
+  # 既定の feature・何も有効にしない場合・全部を有効にする場合は、ライブラリを `-p` で別に動かす。
+  # feature の組が変わると依存とライブラリを作り直すので、組ごとにジョブを分けて並べ、
+  # キャッシュも組ごとに持つ。
+  test-features:
+    name: Test features (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: default
+            flags: ''
+          - name: every
+            flags: --all-features
+          - name: none
+            flags: --no-default-features
 
-      - name: Tests with every feature
-        run: cargo test -p hayate-kumihan --all-features --locked
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Tests without the optional formats
-        run: cargo test -p hayate-kumihan --no-default-features --locked
+      - name: Install Rust 1.96
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.96'
 
-      # feature を 1 つずつ有効にしても、ビルドが通ること。13 個とも、依存を共有するので、
-      # 1 分ほどで済む（テストは含めない）。
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test-features-${{ matrix.name }}
+
+      - name: Tests
+        env:
+          FLAGS: ${{ matrix.flags }}
+        # FLAGS は空のこともあるので、引用符で囲まずに単語に分ける。
+        run: |
+          # shellcheck disable=SC2086
+          cargo test -p hayate-kumihan $FLAGS --locked
+
+  # feature を 1 つずつ有効にしてもビルドが通ることと、公開の API の一覧が今の API と合っていること。
+  # テストは含めないので、依存を共有して短く済む。
+  feature-builds:
+    name: Features and public API (Rust 1.96)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.96
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.96'
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: feature-builds
+
+      # 13 個の feature を 1 つずつ。
       - name: Each feature builds alone
         run: |
           for feature in epub comic cb7 aozora pdf mobi kfx fb2 documents web markup svg regex; do
@@ -108,10 +162,10 @@ jobs:
             echo "::endgroup::"
           done
 
-      # `docs/public-api.txt` が、今の公開の API と合っていること。
+      # `docs/public-api.txt` が、今の公開の API と合っていること（rustdoc の JSON は、
+      # tools/public-api.sh が 1.96 に RUSTC_BOOTSTRAP=1 を渡して出す）。
       - name: Public API list
         run: tools/public-api.sh --check
-
 
   dependencies:
     name: Dependencies (${{ matrix.checks }})
@@ -208,6 +262,8 @@ jobs:
     needs:
       - lint
       - test
+      - test-features
+      - feature-builds
       - dependencies
       - secrets
       - workflows
