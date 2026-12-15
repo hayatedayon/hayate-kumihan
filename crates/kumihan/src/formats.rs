@@ -11,9 +11,9 @@
 // engine registers the embedded fonts of a book from any of them when it
 // first lays the book out.
 pub use crate::aozora::{decode_text_bytes, open_aozora, parse_aozora_text};
+use crate::book::{Book, Chapter, Error, Metadata, PageProgressionDirection, Result, TocEntry};
 pub use crate::documents::{open_docx, open_odt, open_rtf, open_xps};
 pub use crate::epub::{list_renditions, open_epub_bytes, open_with_options};
-use crate::epub::{Book, Chapter, Error, Metadata, PageProgressionDirection, Result, TocEntry};
 pub use crate::kfx::{open_kfx, parse_kfx_book};
 use crate::location::CharOffset;
 pub use crate::mobi::{open_mobi, parse_mobi_book};
@@ -113,7 +113,7 @@ pub(crate) fn open_bytes_within(bytes: &[u8], format: Format, max_text_bytes: u6
             Ok(())
         }
     };
-    crate::epub::guard(|| match format {
+    crate::book::guard(|| match format {
         Format::Epub => open_epub_bytes(bytes, &crate::OpenOptions::default()),
         Format::Aozora => {
             text_limit(bytes)?;
@@ -257,7 +257,7 @@ pub(crate) fn heading_toc(book: &Book, href: &str) -> Vec<TocEntry> {
     let Some(chapter) = book.chapters.first() else {
         return toc;
     };
-    let plain = crate::epub::chapter_plain_text(chapter);
+    let plain = crate::book::chapter_plain_text(chapter);
     let mut finder = HeadingFinder::new(&plain);
     let lower = chapter.xhtml.to_ascii_lowercase();
     let mut pos = 0usize;
@@ -355,7 +355,7 @@ pub(crate) fn decode_entities(s: &str) -> String {
 /// book stylesheet; scripts are never run (the layout parser
 /// drops script bodies, as with EPUB).
 pub fn open_html(path: &Path) -> Result<Book> {
-    crate::epub::guard(|| open_html_unguarded(path))
+    crate::book::guard(|| open_html_unguarded(path))
 }
 
 fn open_html_unguarded(path: &Path) -> Result<Book> {
@@ -382,7 +382,7 @@ fn open_html_unguarded(path: &Path) -> Result<Book> {
 
 /// Convert one HTML document into a [`Book`]. `title_hint` names the book when the document has no title of its own.
 pub fn parse_html_book(html: &str, title_hint: &str) -> Book {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         let lower = html.to_ascii_lowercase();
         let extract = |tag: &str| -> Option<String> {
             let open = format!("<{tag}");
@@ -441,7 +441,7 @@ pub fn parse_html_book(html: &str, title_hint: &str) -> Book {
 
 /// Open a Markdown file as a book.
 pub fn open_markdown(path: &Path) -> Result<Book> {
-    crate::epub::guard(|| open_markdown_unguarded(path))
+    crate::book::guard(|| open_markdown_unguarded(path))
 }
 
 fn open_markdown_unguarded(path: &Path) -> Result<Book> {
@@ -453,7 +453,7 @@ fn open_markdown_unguarded(path: &Path) -> Result<Book> {
 /// paragraphs, lists, blockquotes, fenced code, tables, hr, and
 /// inline emphasis/code/links/images. Raw HTML lines pass through.
 pub fn parse_markdown_book(markdown: &str, title_hint: &str) -> Book {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         let mut title: Option<String> = None;
         let mut author: Option<String> = None;
         let mut lines: Vec<&str> = markdown.lines().collect();
@@ -716,7 +716,7 @@ fn md_emphasis(text: &str) -> String {
 
 /// Open a FictionBook 2 (`.fb2`) file.
 pub fn open_fb2(path: &Path) -> Result<Book> {
-    crate::epub::guard(|| open_fb2_unguarded(path))
+    crate::book::guard(|| open_fb2_unguarded(path))
 }
 
 fn open_fb2_unguarded(path: &Path) -> Result<Book> {
@@ -741,7 +741,7 @@ fn fb2_text(bytes: &[u8]) -> String {
 /// chapters, paragraphs/subtitles/empty lines, emphasis/strong/
 /// links, inline images and the coverpage binary.
 pub fn parse_fb2_book(xml: &str, title_hint: &str) -> Book {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         use quick_xml::events::Event;
         let mut reader = quick_xml::Reader::from_str(xml);
         let mut title = String::new();
@@ -974,7 +974,7 @@ pub fn parse_fb2_book(xml: &str, title_hint: &str) -> Book {
             title
         };
         let cover = cover_id.as_ref().and_then(|id| {
-            binaries.get(id).map(|_| crate::epub::Cover {
+            binaries.get(id).map(|_| crate::book::Cover {
                 href: id.clone(),
                 media_type: "image/jpeg".to_string(),
             })
@@ -983,7 +983,7 @@ pub fn parse_fb2_book(xml: &str, title_hint: &str) -> Book {
             title: title.clone(),
             chapters,
             toc,
-            images: crate::epub::shared_images(binaries),
+            images: crate::book::shared_images(binaries),
             cover,
             metadata: Metadata {
                 titles: vec![title],
@@ -1257,7 +1257,7 @@ fn book_from_web_parts(parts: Vec<WebPart>, title_hint: &str) -> Result<Book> {
     let mut book = Book {
         title: title.clone(),
         chapters,
-        images: crate::epub::shared_images(images),
+        images: crate::book::shared_images(images),
         css,
         metadata: Metadata {
             titles: vec![title],
@@ -1272,7 +1272,7 @@ fn book_from_web_parts(parts: Vec<WebPart>, title_hint: &str) -> Result<Book> {
 /// Open an MHTML web archive (`.mhtml`/`.mht`): MIME
 /// multipart/related with HTML, image and CSS parts.
 pub fn open_mhtml(path: &Path) -> Result<Book> {
-    crate::epub::guard(|| open_mhtml_unguarded(path))
+    crate::book::guard(|| open_mhtml_unguarded(path))
 }
 
 fn open_mhtml_unguarded(path: &Path) -> Result<Book> {
@@ -1418,7 +1418,7 @@ fn gunzip_capped(bytes: &[u8]) -> Option<Vec<u8>> {
 /// as `.warc.gz`): response/resource records carrying HTTP
 /// responses become chapters and images. Nothing is fetched.
 pub fn open_warc(path: &Path) -> Result<Book> {
-    crate::epub::guard(|| open_warc_unguarded(path))
+    crate::book::guard(|| open_warc_unguarded(path))
 }
 
 fn open_warc_unguarded(path: &Path) -> Result<Book> {
@@ -1660,7 +1660,7 @@ fn classify_zip<R: Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>) -> Result
 /// images, many images make a comic, and an ambiguous archive
 /// is an error rather than a guess.
 pub fn open_zip_book(path: &Path) -> Result<Book> {
-    crate::epub::guard(|| open_zip_book_unguarded(path))
+    crate::book::guard(|| open_zip_book_unguarded(path))
 }
 
 fn open_zip_book_unguarded(path: &Path) -> Result<Book> {
@@ -1683,7 +1683,7 @@ fn open_zip_book_unguarded(path: &Path) -> Result<Book> {
 /// (`PNRdPPrs`) is read as PML; other Palm database types are
 /// reported unsupported rather than guessed at.
 pub fn open_pdb(path: &Path) -> Result<Book> {
-    crate::epub::guard(|| open_pdb_unguarded(path))
+    crate::book::guard(|| open_pdb_unguarded(path))
 }
 
 fn open_pdb_unguarded(path: &Path) -> Result<Book> {
@@ -1700,7 +1700,7 @@ fn open_pdb_unguarded(path: &Path) -> Result<Book> {
 
 /// Convert a PalmDOC (PDB) file held in memory into a [`Book`]. `title_hint` names the book when the file has none.
 pub fn parse_pdb_book(bytes: &[u8], title_hint: &str) -> Result<Book> {
-    crate::epub::guard(|| parse_pdb_book_unguarded(bytes, title_hint))
+    crate::book::guard(|| parse_pdb_book_unguarded(bytes, title_hint))
 }
 
 fn parse_pdb_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
@@ -1863,7 +1863,7 @@ fn parse_pdb_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
 /// `path=` records) so no new dependency enters the core; header
 /// checksums are verified and every size is capped before use.
 pub fn open_cbt(path: &Path) -> Result<Book> {
-    crate::epub::guard(|| open_cbt_unguarded(path))
+    crate::book::guard(|| open_cbt_unguarded(path))
 }
 
 fn open_cbt_unguarded(path: &Path) -> Result<Book> {
@@ -1881,7 +1881,7 @@ fn open_cbt_unguarded(path: &Path) -> Result<Book> {
 
 /// Convert a tar archive of images (`.cbt`) held in memory into a [`Book`]. `path` names the file for error messages and the title.
 pub fn parse_cbt_book(bytes: &[u8], path: &Path) -> Result<Book> {
-    crate::epub::guard(|| parse_cbt_book_unguarded(bytes, path))
+    crate::book::guard(|| parse_cbt_book_unguarded(bytes, path))
 }
 
 fn parse_cbt_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
@@ -2083,7 +2083,7 @@ fn pax_value(body: &[u8], key: &str) -> Option<String> {
 /// Open an `.fbz`: a zip holding one FictionBook (`.fb2`)
 /// document, the packaging Calibre and FBReader produce.
 pub fn open_fbz(path: &Path) -> Result<Book> {
-    crate::epub::guard(|| open_fbz_unguarded(path))
+    crate::book::guard(|| open_fbz_unguarded(path))
 }
 
 fn open_fbz_unguarded(path: &Path) -> Result<Book> {
@@ -2383,7 +2383,7 @@ pub(crate) fn parse_json(bytes: &[u8]) -> std::result::Result<Json, String> {
 /// External (http/https) resources are never fetched; a package
 /// whose reading order is entirely external is an error.
 pub fn open_webpub(path: &Path) -> Result<Book> {
-    crate::epub::guard(|| open_webpub_unguarded(path))
+    crate::book::guard(|| open_webpub_unguarded(path))
 }
 
 fn open_webpub_unguarded(path: &Path) -> Result<Book> {
@@ -2510,7 +2510,7 @@ fn open_webpub_unguarded(path: &Path) -> Result<Book> {
                     return Err(Error::limit_exceeded("total image bytes"));
                 }
                 if rels.iter().any(|r| r == "cover") && cover.is_none() {
-                    cover = Some(crate::epub::Cover {
+                    cover = Some(crate::book::Cover {
                         href: href.clone(),
                         media_type: if media.is_empty() {
                             "image/png".to_string()
@@ -2591,7 +2591,7 @@ fn open_webpub_unguarded(path: &Path) -> Result<Book> {
             PageProgressionDirection::Ltr
         },
         css,
-        images: crate::epub::shared_images(images),
+        images: crate::book::shared_images(images),
         toc,
         metadata,
         cover,
@@ -2643,7 +2643,7 @@ pub enum MarkupKind {
 
 /// Open a file of the given markup dialect as a book.
 pub fn open_markup(path: &Path, kind: MarkupKind) -> Result<Book> {
-    crate::epub::guard(|| open_markup_unguarded(path, kind))
+    crate::book::guard(|| open_markup_unguarded(path, kind))
 }
 
 fn open_markup_unguarded(path: &Path, kind: MarkupKind) -> Result<Book> {
@@ -2654,7 +2654,7 @@ fn open_markup_unguarded(path: &Path, kind: MarkupKind) -> Result<Book> {
 
 /// Convert markup text of the given dialect into a [`Book`]. `title_hint` names the book when the text has none.
 pub fn parse_markup_book(text: &str, title_hint: &str, kind: MarkupKind) -> Book {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         let lines: Vec<&str> = text.lines().collect();
         let mut title = title_hint.to_string();
         let mut creators: Vec<String> = Vec::new();
@@ -3282,14 +3282,14 @@ fn parse_ereader_book(bytes: &[u8], offsets: &[usize], title_hint: &str) -> Resu
     let cover = images
         .keys()
         .find(|name| name.eq_ignore_ascii_case("cover.png"))
-        .map(|name| crate::epub::Cover {
+        .map(|name| crate::book::Cover {
             href: name.clone(),
             media_type: "image/png".to_string(),
         });
     Ok(Book {
         title,
         chapters,
-        images: crate::epub::shared_images(images),
+        images: crate::book::shared_images(images),
         toc,
         metadata,
         cover,
@@ -3922,7 +3922,7 @@ mod tests {
         assert_eq!(book.fixed_layout_pages[0].href, "p1.avif");
         assert_eq!(
             book.page_progression,
-            crate::epub::PageProgressionDirection::Ltr
+            crate::book::PageProgressionDirection::Ltr
         );
         // Gzip variant.
         use std::io::Write as _;
@@ -4190,7 +4190,7 @@ mod tests {
             ]
         );
         // 1 文字ずつ探していた実装と同じ位置になる。
-        let plain = crate::epub::chapter_plain_text(&book.chapters[0]);
+        let plain = crate::book::chapter_plain_text(&book.chapters[0]);
         let labels: Vec<String> = book.toc.iter().map(|e| e.label.clone()).collect();
         let expected = heading_offsets_reference(&plain, &labels);
         let actual: Vec<Option<usize>> = book
@@ -4293,7 +4293,7 @@ mod tests {
             let xhtml = &book.chapters[0].xhtml;
             assert!(xhtml.contains("<hr/>"), "{rule}: {xhtml}");
             assert_eq!(
-                crate::epub::chapter_plain_text(&book.chapters[0]),
+                crate::book::chapter_plain_text(&book.chapters[0]),
                 "前の段落\n後の段落",
                 "{rule}"
             );
@@ -4316,7 +4316,7 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(
-                crate::epub::chapter_plain_text(&book.chapters[0]),
+                crate::book::chapter_plain_text(&book.chapters[0]),
                 "前の段落\n後の段落",
                 "{command}"
             );
@@ -4511,7 +4511,7 @@ mod tests {
         assert!(book.images.contains_key("pic.png"));
         assert!(book.chapters[0].xhtml.contains("pic.png"));
         assert!(!book.chapters[0].xhtml.contains("example.invalid/pic.png"));
-        assert!(crate::epub::chapter_plain_text(&book.chapters[0]).contains("朝が来た"));
+        assert!(crate::book::chapter_plain_text(&book.chapters[0]).contains("朝が来た"));
 
         let html =
             "<html><head><title>WARCの頁</title></head><body><p>海が見えた。</p></body></html>";
@@ -4527,7 +4527,7 @@ mod tests {
         std::fs::write(&path, &warc).unwrap();
         let book = open_warc(&path).unwrap();
         assert_eq!(book.title, "WARCの頁");
-        assert!(crate::epub::chapter_plain_text(&book.chapters[0]).contains("海が見えた"));
+        assert!(crate::book::chapter_plain_text(&book.chapters[0]).contains("海が見えた"));
 
         // Broken archives error, never panic.
         let path = dir.join("broken.mhtml");

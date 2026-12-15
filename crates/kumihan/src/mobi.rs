@@ -13,7 +13,7 @@
 //! DRM-encrypted books are rejected with a clear error; no
 //! decryption is attempted.
 
-use crate::epub::{
+use crate::book::{
     Book, Chapter, Cover, Error, Metadata, PageProgressionDirection, Result, TocEntry,
 };
 use crate::formats::escape_html;
@@ -1094,7 +1094,7 @@ fn ncx_toc(
         // Resolve the label inside the chapter plain text for
         // a character offset, when it appears verbatim.
         let char_offset = chapter_index.and_then(|ci| {
-            let plain = crate::epub::chapter_plain_text(chapters.get(ci)?);
+            let plain = crate::book::chapter_plain_text(chapters.get(ci)?);
             let label_chars: Vec<char> = label.trim().chars().collect();
             let plain_chars: Vec<char> = plain.chars().collect();
             if label_chars.is_empty() || label_chars.len() > plain_chars.len() {
@@ -1191,7 +1191,7 @@ fn metadata_from(header: &Header, fallback: Option<&Header>) -> Metadata {
 
 /// Open a MOBI/AZW3 file by path.
 pub fn open_mobi(path: &Path) -> Result<Book> {
-    crate::epub::guard(|| open_mobi_unguarded(path))
+    crate::book::guard(|| open_mobi_unguarded(path))
 }
 
 fn open_mobi_unguarded(path: &Path) -> Result<Book> {
@@ -1210,7 +1210,7 @@ fn open_mobi_unguarded(path: &Path) -> Result<Book> {
 /// Parse MOBI/AZW3 bytes into a [`Book`]. DRM-encrypted
 /// books return [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported).
 pub fn parse_mobi_book(bytes: &[u8], title_hint: &str) -> Result<Book> {
-    crate::epub::guard(|| parse_mobi_book_unguarded(bytes, title_hint))
+    crate::book::guard(|| parse_mobi_book_unguarded(bytes, title_hint))
 }
 
 fn parse_mobi_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
@@ -1271,7 +1271,7 @@ fn parse_mobi_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
     let mut book = Book {
         title: title.clone(),
         metadata: metadata_from(&header, fallback.as_ref()),
-        images: crate::epub::shared_images(images),
+        images: crate::book::shared_images(images),
         fonts,
         ..Default::default()
     };
@@ -1400,7 +1400,7 @@ fn build_kf8(
             }
         }
     }
-    crate::epub::truncate_to_char_boundary(&mut css, MAX_CSS_BYTES);
+    crate::book::truncate_to_char_boundary(&mut css, MAX_CSS_BYTES);
     // @font-face sources reference FONT records through
     // kindle:embed; point them at the collected fonts.
     let no_chapter = |_: usize| -> Option<usize> { None };

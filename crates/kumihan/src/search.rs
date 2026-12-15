@@ -14,7 +14,8 @@
 //! halfwidth `ABC` matches fullwidth `ＡＢＣ` when
 //! `normalize_width` is on).
 
-use crate::epub::{self, Book, NonLinear};
+use crate::book::{Book, NonLinear};
+use crate::html;
 use crate::location::CharOffset;
 use crate::{Color, Highlight};
 
@@ -206,7 +207,7 @@ pub fn search_book(
     query: &str,
     options: &SearchOptions,
 ) -> Result<Vec<SearchHit>, SearchError> {
-    crate::epub::guarded(
+    crate::book::guarded(
         || Ok(Vec::new()),
         || {
             let mut hits = Vec::new();
@@ -294,7 +295,7 @@ pub fn search_book_each(
         if !options.non_linear.includes(chapter) {
             continue;
         }
-        let plain: Vec<char> = epub::chapter_plain_text(chapter).chars().collect();
+        let plain: Vec<char> = html::chapter_plain_text(chapter).chars().collect();
         let input: Vec<(char, usize)> = plain
             .iter()
             .copied()

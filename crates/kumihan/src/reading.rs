@@ -4,8 +4,8 @@
 //! [`Book`] / [`Page`], so hosts can call them without the
 //! layout engine.
 
+use crate::book::{chapter_plain_text, Book, NonLinear};
 use crate::display::Page;
-use crate::epub::{chapter_plain_text, Book, NonLinear};
 use crate::{CharOffset, WritingMode};
 
 // ---------------------------------------------------------------- spread
@@ -315,7 +315,7 @@ pub struct PageLabel {
 /// page-list where declared (numeric labels increment across
 /// unlisted pages), sequential numbers elsewhere.
 pub fn page_labels(book: &Book, pages: &[Page]) -> Vec<PageLabel> {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         // (chapter, offset, label) in document order.
         let mut breaks: Vec<(usize, CharOffset, String)> = book
             .page_list
@@ -427,7 +427,7 @@ pub fn dictionary_context(
     char_end: CharOffset,
     context_chars: usize,
 ) -> Option<DictionaryContext> {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         let chapter = book.chapters.get(chapter_index)?;
         let plain: Vec<char> = chapter_plain_text(chapter).chars().collect();
         let (lo, hi) = (
@@ -474,7 +474,7 @@ pub(crate) fn tidy_excerpt(text: &str, max_chars: usize) -> String {
 /// its chapter, for telling bookmarks apart in a list.
 /// Ruby readings are excluded, as in every offset here.
 pub fn page_excerpt(book: &Book, chapter_index: usize, char_offset: CharOffset) -> String {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         let Some(chapter) = book.chapters.get(chapter_index) else {
             return String::new();
         };
@@ -534,7 +534,7 @@ pub fn bookmark_heading(
     chapter_index: usize,
     char_offset: CharOffset,
 ) -> Option<String> {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         let path = crate::contents::toc_path_at(book, chapter_index, char_offset);
         let label = path.last()?.label.trim().to_string();
         if label.is_empty() {
@@ -578,7 +578,7 @@ pub fn joins_spread(mode: WritingMode, gutter: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::epub::{Chapter, TocEntry};
+    use crate::book::{Chapter, TocEntry};
     use crate::BookPosition;
 
     fn book_with_chapters(texts: &[&str]) -> Book {

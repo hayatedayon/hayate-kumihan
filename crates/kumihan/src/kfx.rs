@@ -37,11 +37,12 @@
 //! table gets a fresh unified ID per fragment, so unnamed
 //! symbols from different fragments are never conflated.
 
-use crate::epub::{
-    image_dimensions, Book, Chapter, Cover, Error, FixedLayoutImage, FixedLayoutPage, Metadata,
+use crate::book::{
+    Book, Chapter, Cover, Error, FixedLayoutImage, FixedLayoutPage, Metadata,
     PageProgressionDirection, PageSpreadSide, PublicationRendition, Rendition, Result, TocEntry,
     MAX_TOC_ENTRIES,
 };
+use crate::epub::image_dimensions;
 use crate::formats::escape_html;
 use crate::location::CharOffset;
 use std::collections::{HashMap, HashSet};
@@ -1001,7 +1002,7 @@ fn length_em(value: &Ion) -> Option<f64> {
 
 /// Open a KFX file from disk.
 pub fn open_kfx(path: &Path) -> Result<Book> {
-    crate::epub::guard(|| open_kfx_unguarded(path))
+    crate::book::guard(|| open_kfx_unguarded(path))
 }
 
 fn open_kfx_unguarded(path: &Path) -> Result<Book> {
@@ -1017,7 +1018,7 @@ fn open_kfx_unguarded(path: &Path) -> Result<Book> {
 /// KFX-ZIP wrapping one or more CONT fragments) into a
 /// [`Book`].
 pub fn parse_kfx_book(bytes: &[u8]) -> Result<Book> {
-    crate::epub::guard(|| parse_kfx_book_unguarded(bytes))
+    crate::book::guard(|| parse_kfx_book_unguarded(bytes))
 }
 
 fn parse_kfx_book_unguarded(bytes: &[u8]) -> Result<Book> {
@@ -3430,7 +3431,7 @@ mod tests {
         ] {
             assert!(chapter.xhtml.contains(&format!("src=\"{src}\"")), "{src}");
             // What the layout does with the `src`.
-            let resolved = crate::epub::resolve_href(&chapter.href, src);
+            let resolved = crate::book::resolve_href(&chapter.href, src);
             assert_eq!(resolved, key);
             assert!(book.image(&resolved).is_some());
         }
@@ -3889,7 +3890,7 @@ mod tests {
         );
         assert!(first.contains("<p id=\"kfx-940\">"), "{first}");
         // The layout finds every one of these.
-        let chapter_anchors = crate::epub::parse_chapter_anchors(second, &book.chapters[1].href);
+        let chapter_anchors = crate::html::parse_chapter_anchors(second, &book.chapters[1].href);
         assert!(
             chapter_anchors.contains_key("kfx-950"),
             "{chapter_anchors:?}"

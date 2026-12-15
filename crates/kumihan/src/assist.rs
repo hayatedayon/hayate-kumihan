@@ -2,7 +2,8 @@
 //! boundaries, search-hit highlights/context, page prerender
 //! planning.
 
-use crate::epub::{parse_chapter, Book, Inline};
+use crate::book::Book;
+use crate::html::{parse_chapter, Inline};
 use crate::location::{CharOffset, TextRange};
 use crate::search::SearchHit;
 
@@ -98,7 +99,7 @@ pub struct RubyReading {
 /// assert_eq!((readings[0].range.start.get(), readings[0].range.end.get()), (1, 2));
 /// ```
 pub fn ruby_readings(book: &Book, chapter_index: usize) -> Vec<RubyReading> {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         let Some(chapter) = book.chapters.get(chapter_index) else {
             return Vec::new();
         };
@@ -134,7 +135,7 @@ fn ruby_reading_of(inline: &Inline) -> Option<RubyReading> {
 /// and other assistive hosts. Offsets use the same counting as
 /// search/selection (ruby readings excluded).
 pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Vec<A11yNode> {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         let Some(chapter) = book.chapters.get(chapter_index) else {
             return Vec::new();
         };
@@ -286,9 +287,9 @@ pub fn dictionary_lookup(
     char_offset: CharOffset,
     context_chars: usize,
 ) -> Option<DictionaryLookup> {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         let chapter = book.chapters.get(chapter_index)?;
-        let plain: Vec<char> = crate::epub::chapter_plain_text(chapter).chars().collect();
+        let plain: Vec<char> = crate::book::chapter_plain_text(chapter).chars().collect();
         if plain.is_empty() {
             return None;
         }
@@ -463,9 +464,9 @@ pub fn hit_context(
     hit: &SearchHit,
     context_chars: usize,
 ) -> Option<(String, String, String)> {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         let chapter = book.chapters.get(hit.chapter_index)?;
-        let plain: Vec<char> = crate::epub::chapter_plain_text(chapter).chars().collect();
+        let plain: Vec<char> = crate::book::chapter_plain_text(chapter).chars().collect();
         let start = hit.char_offset.get().min(plain.len());
         let end = hit
             .char_offset
@@ -485,7 +486,7 @@ pub fn hit_context(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::epub::Chapter;
+    use crate::book::Chapter;
 
     fn book(xhtml: &str) -> Book {
         Book {
@@ -546,7 +547,7 @@ mod tests {
             "<html><body><p>これは<ruby>漢字<rt>かんじ</rt></ruby>と<ruby>本気<rt>マジ</rt></ruby>。</p>\
              <p><ruby>無<rt></rt></ruby>い。</p><p>終わり<ruby>海<rt>うみ</rt></ruby></p></body></html>",
         );
-        let plain = crate::epub::chapter_plain_text(&book.chapters[0]);
+        let plain = crate::book::chapter_plain_text(&book.chapters[0]);
         let readings = ruby_readings(&book, 0);
         assert_eq!(readings.len(), 3, "the ruby without a reading is left out");
         for ruby in &readings {
@@ -593,7 +594,7 @@ mod tests {
     #[test]
     fn dictionary_word_and_lemmas() {
         let book = book("<html><body><p>彼は本を読んだ。Running quickly.</p></body></html>");
-        let plain = crate::epub::chapter_plain_text(&book.chapters[0]);
+        let plain = crate::book::chapter_plain_text(&book.chapters[0]);
         let at = plain.chars().position(|c| c == '読').unwrap();
         let lookup = dictionary_lookup(&book, 0, CharOffset(at), 4).unwrap();
         assert_eq!(lookup.word, "読んだ");

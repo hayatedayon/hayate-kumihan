@@ -30,7 +30,7 @@ mod text;
 use std::io::{Read, Seek};
 use std::path::Path;
 
-use crate::epub::{Book, Chapter as BookChapter, Creator, Error, Metadata, Result};
+use crate::book::{Book, Chapter as BookChapter, Creator, Error, Metadata, Result};
 use markup::Piece;
 pub use text::decode_text_bytes;
 pub(crate) use text::{looks_like_aozora, MAX_TEXT_BYTES};
@@ -106,7 +106,7 @@ struct Heading {
 
 /// Open an Aozora-format text file as a book.
 pub fn open_aozora(path: &Path) -> Result<Book> {
-    crate::epub::guard(|| open_aozora_unguarded(path))
+    crate::book::guard(|| open_aozora_unguarded(path))
 }
 
 fn open_aozora_unguarded(path: &Path) -> Result<Book> {
@@ -129,7 +129,7 @@ fn open_aozora_unguarded(path: &Path) -> Result<Book> {
 /// Parse Aozora-format text into a book. `title_hint` (usually
 /// the file name) is used when the text carries no header.
 pub fn parse_aozora_text(text: &str, title_hint: Option<&str>) -> Book {
-    crate::epub::guarded_default(|| build(text::parse(text), title_hint, &mut |_| None))
+    crate::book::guarded_default(|| build(text::parse(text), title_hint, &mut |_| None))
 }
 
 /// 青空文庫のテキストを入れた zip の中の単独のテキストを、青空文庫の印が無くても直接の
@@ -154,7 +154,7 @@ pub(crate) fn open_zip_text<R: Read + Seek>(
                 .map(|entry| images::source_of(&entry))
         },
     );
-    book.images = crate::epub::shared_images(zip_images.into_images());
+    book.images = crate::book::shared_images(zip_images.into_images());
     book
 }
 
@@ -208,7 +208,7 @@ fn build(
         title,
         chapters,
         vertical: true,
-        page_progression: crate::epub::PageProgressionDirection::Rtl,
+        page_progression: crate::book::PageProgressionDirection::Rtl,
         css: default_css(),
         css_files: vec![("aozora/style.css".to_string(), default_css())],
         toc,

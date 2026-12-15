@@ -14,8 +14,8 @@
 //! bounded parsing, because cache files may come from sync or
 //! import and are untrusted input.
 
+use crate::book::Book;
 use crate::display::Page;
-use crate::epub::Book;
 use crate::location::CharOffset;
 use crate::{Color, LayoutSettings};
 
@@ -417,7 +417,7 @@ impl PaginationCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::epub::Chapter;
+    use crate::book::Chapter;
 
     fn book_with_images(count: usize) -> Book {
         let mut book = Book {

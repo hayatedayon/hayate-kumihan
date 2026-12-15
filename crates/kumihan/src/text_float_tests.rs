@@ -2,8 +2,8 @@
 //!
 //! 画面は 600×800、余白 50、字の大きさ 40 で、行の送りは 72、行の長さは 500（縦組みは 700）。
 
+use crate::book::{Book, Chapter};
 use crate::display::{DisplayItem, GlyphPlacement, Page};
-use crate::epub::{Book, Chapter};
 use crate::layout::TEST_TEXT_FLOAT_OFF;
 use crate::location::CharOffset;
 use crate::search::{search_book, SearchOptions};
@@ -62,7 +62,7 @@ fn all_glyphs(pages: &[Page]) -> Vec<&GlyphPlacement> {
 }
 
 fn plain_text(body: &str, css: &str) -> Vec<char> {
-    crate::epub::chapter_plain_text(&book(body, css, false).chapters[0])
+    crate::book::chapter_plain_text(&book(body, css, false).chapters[0])
         .chars()
         .collect()
 }

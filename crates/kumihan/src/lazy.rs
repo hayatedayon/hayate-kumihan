@@ -14,9 +14,9 @@
 //! The types here will change shape with the lazy-loading work that is
 //! still to come, so do not build on their fields yet.
 
+use crate::book::{normalize_role, Creator, Error, Metadata, Result, TocEntry};
 use crate::epub::{
-    cover_effective_item, effective_item, normalize_role, spine_chapter_entries, Creator, Error,
-    Manifest, ManifestItem, Metadata, Result, TocEntry,
+    cover_effective_item, effective_item, spine_chapter_entries, Manifest, ManifestItem,
 };
 use std::io::Read;
 use std::path::Path;
@@ -36,7 +36,7 @@ pub struct ChapterInfo {
     pub linear: bool,
     /// Zero-based position in the spine once `itemref`s that name no
     /// manifest item are left out, the same value as
-    /// [`crate::epub::Chapter::spine_index`]. For a book with no such
+    /// [`crate::book::Chapter::spine_index`]. For a book with no such
     /// `itemref`, this is the position in the OPF `<spine>`. The spine
     /// step of an EPUB CFI is built from this value, not from the
     /// chapter index. Comic archives number their pages in order.
@@ -70,7 +70,7 @@ pub struct BookInfo {
 impl BookInfo {
     /// Fetch one chapter's XHTML from the archive, bounded.
     pub fn load_chapter_xhtml(&self, path: &Path, chapter_index: usize) -> Result<String> {
-        crate::epub::guard(|| {
+        crate::book::guard(|| {
             let chapter = self
                 .chapters
                 .get(chapter_index)
@@ -85,7 +85,7 @@ impl BookInfo {
 /// 64 MiB. The name must match an entry exactly; no path
 /// traversal is possible because nothing is extracted.
 pub fn load_book_resource(path: &Path, href: &str) -> Result<Vec<u8>> {
-    crate::epub::guard(|| load_book_resource_unguarded(path, href))
+    crate::book::guard(|| load_book_resource_unguarded(path, href))
 }
 
 fn load_book_resource_unguarded(path: &Path, href: &str) -> Result<Vec<u8>> {
@@ -141,14 +141,14 @@ fn attr(e: &quick_xml::events::BytesStart<'_>, name: &str) -> Option<String> {
 }
 
 fn resolve(base: &str, href: &str) -> String {
-    crate::epub::resolve_href(base, href)
+    crate::book::resolve_href(base, href)
 }
 
 /// Open book structure lazily. EPUB and CBZ/ZIP archives are
 /// supported; other formats return an error (open them fully
 /// with `open_book`).
 pub fn open_book_info(path: &Path) -> Result<BookInfo> {
-    crate::epub::guard(|| open_book_info_unguarded(path))
+    crate::book::guard(|| open_book_info_unguarded(path))
 }
 
 fn open_book_info_unguarded(path: &Path) -> Result<BookInfo> {
@@ -262,7 +262,7 @@ fn simple_elements(xml: &str) -> Vec<(String, String)> {
             }
             Ok(quick_xml::events::Event::Text(t)) => {
                 if let Some(tag) = &capture {
-                    let value = crate::epub::decode_entities(&t).trim().to_string();
+                    let value = crate::html::decode_entities(&t).trim().to_string();
                     if !value.is_empty() && out.len() < 256 {
                         out.push((tag.clone(), value));
                     }
@@ -316,7 +316,7 @@ fn epub_info<R: Read + std::io::Seek>(
                 match e.name().as_ref() {
                     "item" => {
                         if let (Some(id), Some(href)) = (attr(&e, "id"), attr(&e, "href")) {
-                            let href = crate::epub::decode_entities(&href);
+                            let href = crate::html::decode_entities(&href);
                             let media = attr(&e, "media-type").unwrap_or_default();
                             let properties = attr(&e, "properties").unwrap_or_default();
                             if manifest.len() < MAX_ENTRIES {
@@ -365,7 +365,7 @@ fn epub_info<R: Read + std::io::Seek>(
             }
             Ok(quick_xml::events::Event::Text(t)) => {
                 if let Some((name, role, file_as)) = &capture {
-                    let value = crate::epub::decode_entities(&t).trim().to_string();
+                    let value = crate::html::decode_entities(&t).trim().to_string();
                     if !value.is_empty() {
                         match name.as_str() {
                             "dc:title" if info.title.is_empty() => {
@@ -456,7 +456,7 @@ fn parse_nav_toc(xml: &str, nav_href: &str, chapters: &[ChapterInfo]) -> Vec<Toc
             }
             Ok(quick_xml::events::Event::Text(t)) => {
                 if let Some((_, label)) = &mut current {
-                    label.push_str(&crate::epub::decode_entities(&t));
+                    label.push_str(&crate::html::decode_entities(&t));
                 }
             }
             Ok(quick_xml::events::Event::End(e)) if e.name().as_ref() == "a" => {

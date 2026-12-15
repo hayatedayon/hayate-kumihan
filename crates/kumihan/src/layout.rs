@@ -13,6 +13,7 @@
 //! - Each chapter starts on a new page; headings get no first-line indent.
 //! - `text-align` start/end/center/justify applies per block.
 
+use crate::book::Book;
 use crate::color::Color;
 use crate::css::{
     AlignItems, Clear, ComputedStyle, Display, FlexDirection, Float, JustifyContent, Position,
@@ -23,8 +24,8 @@ use crate::display::{
     ImageHandle, ImageId, ImageMeta, ImagePlacement, LinkRect, Page, RectPlacement, Shadow,
     Transform,
 };
-use crate::epub::{Block, Book, ElemRef, Inline};
 use crate::fonts::{FontId, FontWeight, GlyphFlags};
+use crate::html::{Block, ElemRef, Inline};
 use crate::location::CharOffset;
 use crate::whitespace;
 use crate::{FontAlias, LayoutSettings, PageSide, WritingMode};
@@ -93,7 +94,7 @@ struct Glyph {
     color: [u8; 4],
     /// 区間で共有するまれな装飾。装飾が無ければ `None`。
     deco: Option<Arc<GlyphDeco>>,
-    /// Char offset in the chapter plain text (see epub::chapter_plain_text).
+    /// Char offset in the chapter plain text (see html::chapter_plain_text).
     /// 表示項目（`GlyphPlacement`）と同じ `u32` で持ち、届かない大きさは `u32::MAX` で止める。
     char_offset: u32,
     /// Chars this glyph covers (ligatures cover several).
@@ -1393,7 +1394,7 @@ fn math_attrs(tag: &str) -> Vec<(String, String)> {
         };
         let value = &after[1..1 + end];
         if !name.is_empty() && out.len() < 32 {
-            out.push((name, crate::epub::decode_entities(value)));
+            out.push((name, crate::html::decode_entities(value)));
         }
         rest = &after[1 + end + 1..];
     }
@@ -1417,14 +1418,14 @@ fn parse_math_elems(markup: &str) -> Option<MathElem> {
     while let Some(lt) = rest.find('<') {
         let (text, tail) = rest.split_at(lt);
         if let Some(top) = stack.last_mut() {
-            top.text.push_str(&crate::epub::decode_entities(text));
+            top.text.push_str(&crate::html::decode_entities(text));
         }
         let Some(gt) = tail.find('>') else { break };
         let tag = &tail[1..gt];
         rest = &tail[gt + 1..];
         let closing = tag.starts_with('/');
         let self_closing = tag.ends_with('/');
-        let name = crate::epub::tag_local_name(tag);
+        let name = crate::html::tag_local_name(tag);
         if name.is_empty() || name == "math" && !closing {
             continue;
         }
@@ -2873,7 +2874,7 @@ fn parse_svg(
                 return None;
             }
             let source = book_images?;
-            let name = crate::epub::resolve_inside_book(source.chapter_href, href)?;
+            let name = crate::book::resolve_inside_book(source.chapter_href, href)?;
             used.accept(source.images.get(&name)?)
         }),
     };
@@ -5394,7 +5395,7 @@ fn chapter_segments(
                 break;
             }
             // `<hr>`: 前までの本文を 1 つの区間にして、罫線だけの区間を足す。
-            if crate::epub::is_rule_mark(inline) {
+            if crate::html::is_rule_mark(inline) {
                 ws_carry = whitespace::Carry::LINE_START;
                 if let Inline::Text { ctx, .. } = inline {
                     let rule_style = resolve_cached(
@@ -9024,7 +9025,7 @@ fn layout_chapters_inner(
         return pages;
     }
     #[cfg(test)]
-    crate::epub::fault::check("layout");
+    crate::book::fault::check("layout");
     debug_rss("layout start");
     let css = parsed_css.unwrap_or_else(|| StyleSheet::parse(&book.css));
     debug_rss("css parsed");
@@ -9096,7 +9097,7 @@ fn layout_chapters_inner(
             });
         let active_sheet = chapter_sheet.as_deref().unwrap_or(&css);
         debug_rss("before parse_blocks");
-        let (blocks, chapter_anchors) = crate::epub::parse_blocks_for_layout(
+        let (blocks, chapter_anchors) = crate::html::parse_blocks_for_layout(
             &chapter.xhtml,
             &chapter.href,
             active_sheet.selector_relations(),
@@ -11018,7 +11019,7 @@ fn layout_chapters_inner(
                         Some(frag) => anchors_cache
                             .entry(ci)
                             .or_insert_with(|| {
-                                crate::epub::parse_chapter_anchors(
+                                crate::html::parse_chapter_anchors(
                                     &book.chapters[ci].xhtml,
                                     &book.chapters[ci].href,
                                 )

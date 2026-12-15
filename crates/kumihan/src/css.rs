@@ -16,7 +16,7 @@
 
 use crate::color::Color;
 use crate::display::{ClipCoord, ClipPath, FilterFn, Gradient, GradientKind, Shadow};
-use crate::epub::ElemRef;
+use crate::html::ElemRef;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -4502,8 +4502,8 @@ fn parse_compound(s: &str) -> Option<Compound> {
 }
 
 fn elem_from_summary(
-    summary: &crate::epub::ElemSummary,
-    prev: Vec<std::sync::Arc<crate::epub::ElemSummary>>,
+    summary: &crate::html::ElemSummary,
+    prev: Vec<std::sync::Arc<crate::html::ElemSummary>>,
 ) -> ElemRef {
     ElemRef {
         tag: summary.tag.clone(),
@@ -4673,7 +4673,7 @@ fn has_matches(
     mctx: MatchCtx,
 ) -> bool {
     let anchor_depth = elem.depth;
-    let summaries: &[std::sync::Arc<crate::epub::ElemSummary>] = match comb {
+    let summaries: &[std::sync::Arc<crate::html::ElemSummary>] = match comb {
         Some(Combinator::Adjacent) | Some(Combinator::Sibling) => &elem.following,
         Some(Combinator::Child) if !elem.children.is_empty() => &elem.children,
         _ if !elem.descendants.is_empty() => &elem.descendants,
@@ -7533,7 +7533,7 @@ fn parse_clip_path(v: &str, em: f32, ctx: &ResolveContext) -> Option<ClipPath> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::epub::ElemRef;
+    use crate::html::ElemRef;
 
     fn elem(tag: &str, class: Option<&str>) -> ElemRef {
         ElemRef {
@@ -7639,7 +7639,7 @@ mod tests {
              p:nth-child(odd of :not(.a)) { color: green; }
              p:nth-child(2 of .a + p) { text-indent: 1em; }",
         );
-        let parsed = crate::epub::parse_chapter(
+        let parsed = crate::html::parse_chapter(
             "<html><body><p class=\"a\">1</p><p>2</p><p class=\"a\">3</p>\
              <p class=\"a\">4</p><p>5</p><p class=\"a\">6</p></body></html>",
             "c.xhtml",
@@ -7665,7 +7665,7 @@ mod tests {
         let css = StyleSheet::parse(&"p:nth-child(2n+1 of .a){color:red}".repeat(rules));
         let body = "<p class=\"a\">x</p>".repeat(siblings);
         let parsed =
-            crate::epub::parse_chapter(&format!("<html><body>{body}</body></html>"), "c.xhtml");
+            crate::html::parse_chapter(&format!("<html><body>{body}</body></html>"), "c.xhtml");
         assert_eq!(parsed.blocks.len(), siblings);
         const LIMIT: u64 = u64::MAX / 2;
         let _guard = MatchWorkGuard::per_chapter(LIMIT);
@@ -8033,7 +8033,7 @@ mod tests {
 #[cfg(test)]
 mod security_tests {
     use super::*;
-    use crate::epub::ElemRef;
+    use crate::html::ElemRef;
 
     fn elem(tag: &str, class: Option<&str>) -> ElemRef {
         ElemRef {
@@ -8231,7 +8231,7 @@ mod security_tests {
 
         // :has with a child image summary.
         let mut div = elem("div", None);
-        div.children = vec![std::sync::Arc::new(crate::epub::ElemSummary {
+        div.children = vec![std::sync::Arc::new(crate::html::ElemSummary {
             tag: "img".to_string(),
             class: None,
             id: None,
@@ -8253,7 +8253,7 @@ mod security_tests {
 
         // Adjacent sibling.
         let mut p = elem("p", Some("keep"));
-        p.prev_siblings = vec![std::sync::Arc::new(crate::epub::ElemSummary {
+        p.prev_siblings = vec![std::sync::Arc::new(crate::html::ElemSummary {
             tag: "h1".to_string(),
             class: None,
             id: None,

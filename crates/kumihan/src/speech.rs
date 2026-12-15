@@ -2,7 +2,7 @@
 //! chapter text, so a host can highlight while speaking) and SSML built
 //! from those sentences.
 
-use crate::epub::{chapter_plain_text, Book};
+use crate::book::{chapter_plain_text, Book};
 use crate::CharOffset;
 
 /// One sentence of chapter text for text-to-speech, with char
@@ -27,7 +27,7 @@ const MAX_SPEECH_CHARS: usize = 120;
 
 /// Split one chapter's plain text into sentences.
 pub fn speech_segments(book: &Book, chapter_index: usize) -> Vec<SpeechSegment> {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         let Some(chapter) = book.chapters.get(chapter_index) else {
             return Vec::new();
         };
@@ -40,7 +40,7 @@ pub fn speech_segments(book: &Book, chapter_index: usize) -> Vec<SpeechSegment> 
 /// sentence, decimals and ellipses not treated as ends,
 /// paragraph breaks end sentences).
 pub fn speech_segments_text(plain: &str, chapter_index: usize) -> Vec<SpeechSegment> {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         let chars: Vec<char> = plain.chars().collect();
         let mut segments = Vec::new();
         let mut start = 0usize;
@@ -139,7 +139,7 @@ fn xml_escape(s: &str) -> String {
 /// the chapter, which keeps the base text of ruby and leaves the
 /// readings out.
 pub fn chapter_ssml(book: &Book, chapter_index: usize) -> String {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         let lang = book.metadata.language.as_deref().unwrap_or("ja");
         let mut out = String::new();
         out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -160,7 +160,7 @@ pub fn chapter_ssml(book: &Book, chapter_index: usize) -> String {
 
 /// SSML for the whole book, one `<p>` per linear chapter.
 pub fn book_ssml(book: &Book) -> String {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         let lang = book.metadata.language.as_deref().unwrap_or("ja");
         let mut out = String::new();
         out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -189,7 +189,7 @@ pub fn book_ssml(book: &Book) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::epub::Chapter;
+    use crate::book::Chapter;
 
     fn book_of(xhtml: &str) -> Book {
         Book {

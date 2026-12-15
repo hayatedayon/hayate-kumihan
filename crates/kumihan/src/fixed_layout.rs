@@ -7,10 +7,11 @@
 
 use std::collections::HashMap;
 
+use crate::book::{Book, FixedLayoutPage};
 use crate::contents::spread_direction_for_book;
 use crate::display::{DisplayItem, ImageHandle, ImageMeta, ImagePlacement, Page};
-use crate::epub::{parse_chapter, Book, FixedLayoutPage, Inline};
 use crate::error::{Error, Result};
+use crate::html::{parse_chapter, Inline};
 use crate::layout::decode_image;
 use crate::location::CharOffset;
 use crate::reading::SpreadDirection;
@@ -197,7 +198,7 @@ pub fn fixed_layout_spreads_with_options(
     viewport_height: f32,
     options: &FixedSpreadOptions,
 ) -> Vec<FixedSpread> {
-    use crate::epub::PageSpreadSide;
+    use crate::book::PageSpreadSide;
     let pages = &book.fixed_layout_pages;
     if pages.is_empty()
         || !viewport_width.is_finite()
@@ -437,7 +438,7 @@ pub fn fixed_layout_spread_page(
     viewport_width: f32,
     viewport_height: f32,
 ) -> Page {
-    crate::epub::guarded(
+    crate::book::guarded(
         || Page::new(viewport_width, viewport_height),
         || {
             let mut items = Vec::with_capacity(spread.placements.len());
@@ -530,7 +531,7 @@ pub fn fixed_layout_spread_pages(
     viewport_height: f32,
     cover_alone: bool,
 ) -> Result<Vec<Page>> {
-    crate::epub::guard(|| {
+    crate::book::guard(|| {
         // 全ページの画像を持ち続けるので、復号した合計に上限を置く。
         // 超えたら、後ろの見開きを黙って空にせず、そこで打ち切って知らせる。
         let _budget = crate::layout::DecodeBudgetGuard::per_chapter();
@@ -567,7 +568,7 @@ pub fn fixed_layout_single_page(
     viewport_width: f32,
     viewport_height: f32,
 ) -> Option<Page> {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         let page = book.fixed_layout_pages.get(page_index)?;
         if sane_viewport(viewport_width) <= 0.0 || sane_viewport(viewport_height) <= 0.0 {
             return None;
@@ -630,7 +631,7 @@ fn fixed_page_image_alt(book: &Book, page: &FixedLayoutPage, href: &str) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::epub::{Chapter, FixedLayoutImage, PageProgressionDirection, PageSpreadSide};
+    use crate::book::{Chapter, FixedLayoutImage, PageProgressionDirection, PageSpreadSide};
 
     fn chapter(href: &str, body: &str) -> Chapter {
         Chapter {
