@@ -29,8 +29,9 @@ use crate::{Color, LayoutSettings};
 /// not promised) and walked the images in a `HashMap`'s order, so one book
 /// could give different keys. To 5 when a rule (`<hr>`), a small image in a
 /// line and the choice of a later `font-family` entry changed where pages
-/// break and what they hold.
-pub const PAGINATION_CACHE_VERSION: u32 = 5;
+/// break and what they hold. To 6 when a floated block of text began to sit
+/// beside the box after it, which changes line widths and where pages break.
+pub const PAGINATION_CACHE_VERSION: u32 = 6;
 
 /// FNV-1a over 64 bits, fed through explicit methods.
 ///
@@ -510,7 +511,7 @@ mod tests {
     /// 版 1 と版 2 の記録は読まない。
     #[test]
     fn a_cache_from_a_previous_version_is_not_reused() {
-        for old in [1, 2, 3, 4] {
+        for old in [1, 2, 3, 4, 5] {
             let text = format!(
                 "hayate-pagination-cache {old}\nbook 0000000000000000\nsettings 0000000000000000\npages 0\n"
             );
@@ -519,6 +520,6 @@ mod tests {
                 Err(CacheError::UnsupportedVersion(old))
             );
         }
-        assert_eq!(PAGINATION_CACHE_VERSION, 5);
+        assert_eq!(PAGINATION_CACHE_VERSION, 6);
     }
 }

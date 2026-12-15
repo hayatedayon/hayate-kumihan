@@ -573,6 +573,12 @@ pub struct ComputedStyle {
     pub margin_bottom: f32,
     pub margin_left: f32,
     pub margin_right: f32,
+    /// 辺ごと（上・右・下・左）の、`margin` が `%` で書かれていたときの値（`1.5%` なら 1.5）。
+    /// `margin_*` の px は `%` を字の大きさに対して解くので、行の長さに対する割合が要る
+    /// 文字のブロックの float の余白は、ここから決める。公開しない。
+    pub(crate) margin_pct: [Option<f32>; 4],
+    /// 辺ごとに、`margin` が書かれていたか（`0` と書かれたのと、書かれていないのを分ける）。公開しない。
+    pub(crate) margin_set: [bool; 4],
     /// `margin-inline-start` / `padding-inline-start` in px:
     /// every line of the block starts this far from the inline
     /// start edge (hanging indent when combined with a smaller
@@ -842,6 +848,8 @@ impl Default for ComputedStyle {
             margin_bottom: 0.0,
             margin_left: 0.0,
             margin_right: 0.0,
+            margin_pct: [None; 4],
+            margin_set: [false; 4],
             inline_start_indent: 0.0,
             ruby_under: false,
             line_height: None,
@@ -2057,6 +2065,9 @@ impl StyleSheet {
         for (_, _, _, _, _, prop, value) in &matched {
             let prop: &str = prop.as_ref();
             let v = value.trim();
+            if prop == "margin" || prop.starts_with("margin-") {
+                note_margin_spec(&mut style, prop, v, em, ctx);
+            }
             match prop {
                 "font-size" => {}
                 "font-family" => {
@@ -6601,6 +6612,77 @@ fn parse_page_rule(selector: Option<String>, body: &str) -> PageRule {
         }
     }
     rule
+}
+
+/// `10%` のように、`%` だけの長さの値（単位が `%` の 1 つの数）。
+fn pure_percent(v: &str) -> Option<f32> {
+    let n: f32 = v.trim().strip_suffix('%')?.trim().parse().ok()?;
+    n.is_finite().then_some(n)
+}
+
+/// `margin` の宣言を、辺ごとの「書かれたか」と「`%` の値」に控える。`margin_*` の px は、`%` を
+/// 字の大きさに対して解いてしまうので、別に持つ。どの辺に何が入るかは、宣言を読む側
+/// （`margin`・`margin-block` など）と同じ並べ方にする。
+fn note_margin_spec(style: &mut ComputedStyle, prop: &str, v: &str, em: f32, ctx: &ResolveContext) {
+    // （辺の番号の並び, 値）。辺は上 0・右 1・下 2・左 3。
+    let mut put = |sides: &[usize], token: &str| {
+        for &i in sides {
+            style.margin_set[i] = true;
+            style.margin_pct[i] = pure_percent(token);
+        }
+    };
+    match prop {
+        "margin" => {
+            let tokens: Vec<&str> = v
+                .split_whitespace()
+                .filter(|t| parse_length(t, em, ctx).is_some())
+                .collect();
+            match tokens.len() {
+                1 => put(&[0, 1, 2, 3], tokens[0]),
+                2 => {
+                    put(&[0, 2], tokens[0]);
+                    put(&[1, 3], tokens[1]);
+                }
+                3 => {
+                    put(&[0], tokens[0]);
+                    put(&[1, 3], tokens[1]);
+                    put(&[2], tokens[2]);
+                }
+                4.. => {
+                    put(&[0], tokens[0]);
+                    put(&[1], tokens[1]);
+                    put(&[2], tokens[2]);
+                    put(&[3], tokens[3]);
+                }
+                _ => {}
+            }
+        }
+        "margin-top" | "margin-right" | "margin-bottom" | "margin-left" | "margin-block-start"
+        | "margin-block-end"
+            if parse_length(v, em, ctx).is_some() =>
+        {
+            let sides: &[usize] = match prop {
+                "margin-top" => &[0],
+                "margin-right" => &[1],
+                "margin-bottom" => &[2],
+                "margin-left" => &[3],
+                "margin-block-start" => &[0, 1],
+                _ => &[2, 3],
+            };
+            put(sides, v);
+        }
+        "margin-block" => {
+            let tokens: Vec<String> = split_value_tokens(v)
+                .into_iter()
+                .filter(|t| parse_length(t, em, ctx).is_some())
+                .collect();
+            if let Some(first) = tokens.first() {
+                put(&[0, 1], first);
+                put(&[2, 3], tokens.get(1).unwrap_or(first));
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Split a declaration value into top-level whitespace tokens

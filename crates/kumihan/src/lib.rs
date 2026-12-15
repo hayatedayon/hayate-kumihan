@@ -146,6 +146,8 @@ mod test_scaling_check {
 }
 #[cfg(test)]
 mod test_vectors;
+#[cfg(test)]
+mod text_float_tests;
 mod whitespace;
 
 // The names a program needs first. Everything else is reached through its

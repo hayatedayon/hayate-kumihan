@@ -89,7 +89,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | writing-mode（要素単位の切替） | 対応済み | ブロック単位の方向切替ボックスとインライン切替（縦書きスパン／横倒し） |
 | text-combine-upright（縦中横） | 対応済み | |
 | text-emphasis（圏点）、割注（class慣習） | 対応済み | |
-| float/clear、段組み | 対応済み | 縦横両方、段内float |
+| float/clear、段組み | 対応済み | 縦横両方、段内float。文字のブロックのfloatは、すぐ後ろの兄弟のブロックが `overflow` を `visible` 以外にしているときだけ横に並べる（番号のラベルと本文の形）。範囲外は、後ろが `overflow: visible` の段落の回り込み、右と左のfloatの組み合わせ、floatの中のfloat、`shape-outside`、行内のfloat、段組み・表・flex・grid の中のfloat（いずれもfloatを使わず縦に積む普通のブロックと同じに組む） |
 | display:none、visibility、opacity | 対応済み | visibility:hiddenは空間を保持、collapseは詰める |
 | text-transform、small-caps | 対応済み | 小文字を縮小した大文字で組む（all-small-caps含む） |
 | white-space、word-break、hyphens | 対応済み | ハイフネーションは辞書なし保守規則＋ソフトハイフン |
