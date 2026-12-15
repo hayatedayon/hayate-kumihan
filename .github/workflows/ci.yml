@@ -53,6 +53,14 @@ jobs:
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # ワークスペースの検査は、PNG を出す道具が `full` を有効にするので、全部の feature で動く。
+      # ライブラリ単体の、何も有効にしない場合と全部を有効にする場合は、別に確かめる。
+      - name: clippy without any feature
+        run: cargo clippy -p hayate-kumihan --no-default-features --all-targets --locked -- -D warnings
+
+      - name: clippy with every feature
+        run: cargo clippy -p hayate-kumihan --all-features --all-targets --locked -- -D warnings
+
   # 最低の Rust の版 (1.96) で、ビルドとテストが通ること。
   test:
     name: Test (Rust 1.96)
@@ -79,8 +87,30 @@ jobs:
       - name: Tests
         run: cargo test --workspace --locked
 
+      # ワークスペースのテストは `full` で動く（PNG を出す道具が有効にする）ので、既定の
+      # feature のライブラリは `-p` で別に確かめる。
+      - name: Tests with the default features
+        run: cargo test -p hayate-kumihan --locked
+
+      - name: Tests with every feature
+        run: cargo test -p hayate-kumihan --all-features --locked
+
       - name: Tests without the optional formats
         run: cargo test -p hayate-kumihan --no-default-features --locked
+
+      # feature を 1 つずつ有効にしても、ビルドが通ること。13 個とも、依存を共有するので、
+      # 1 分ほどで済む（テストは含めない）。
+      - name: Each feature builds alone
+        run: |
+          for feature in epub comic cb7 aozora pdf mobi kfx fb2 documents web markup svg regex; do
+            echo "::group::feature $feature"
+            cargo check -p hayate-kumihan --no-default-features --features "$feature" --locked
+            echo "::endgroup::"
+          done
+
+      # `docs/public-api.txt` が、今の公開の API と合っていること。
+      - name: Public API list
+        run: tools/public-api.sh --check
 
 
   dependencies:
