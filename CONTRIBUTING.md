@@ -141,7 +141,7 @@ Every pull request, every push to `main` and a weekly scheduled run execute thes
 | **Lint** | rustfmt と `clippy -D warnings` を stable で実行 / rustfmt and `clippy -D warnings` on stable |
 | **Test (Rust 1.96)** | 最低の Rust の版（1.96）で、`cargo check` とワークスペースのテストを実行 / `cargo check` and the workspace tests on the minimum Rust version (1.96) |
 | **Test features** | 最低の Rust の版（1.96）で、ライブラリのテストを、既定・全部・何も有効にしない feature の組ごとに別のジョブで実行 / the library's tests on the minimum Rust version (1.96), one job for each of the default features, every feature and no feature |
-| **Features and public API (Rust 1.96)** | 最低の Rust の版（1.96）で、feature を 1 つずつ有効にしたビルドと、公開 API の一覧の検査を実行 / on the minimum Rust version (1.96), a build with each feature turned on alone, and the check of the public API list |
+| **Features and public API (Rust 1.96)** | 最低の Rust の版（1.96）で、テストは動かさず、feature を 1 つずつ有効にしたビルドと、公開 API の一覧の検査を実行 / on the minimum Rust version (1.96), without running tests: a build with each feature turned on alone, and the check of the public API list |
 | **Dependencies** | [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) で、勧告（`advisories`。失敗にせず警告）と、`bans`・`licenses`・`sources` を検査 / [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) over advisories (a warning, not a failure) and over `bans`, `licenses` and `sources` |
 | **Secret scan** | betterleaks で全履歴と作業ツリーを検査 / betterleaks over the whole history and the working tree |
 | **Workflow lint** | actionlint と zizmor でワークフローを検査 / actionlint and zizmor over the workflows |
