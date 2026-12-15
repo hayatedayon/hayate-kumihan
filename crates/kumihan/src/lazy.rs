@@ -11,12 +11,24 @@
 //! typesetting still goes through `open_book`, whose chapter
 //! cache already avoids re-shaping unchanged chapters.
 //!
+//! The package (container, OPF, manifest, spine, writing direction and the
+//! table of contents from the nav or the NCX) is read by the functions in
+//! `crate::package`, the same ones the full opening uses, so a book gives
+//! the same title, metadata, reading order and table of contents either way.
+//! Only what needs a chapter's text is left out: a table-of-contents entry
+//! that points to a fragment has no character offset, and a stylesheet that
+//! only a chapter links to does not set [`BookInfo::vertical`].
+//!
 //! The types here will change shape with the lazy-loading work that is
 //! still to come, so do not build on their fields yet.
 
-use crate::book::{normalize_role, Creator, Error, Metadata, Result, TocEntry};
-use crate::epub::{
-    cover_effective_item, effective_item, spine_chapter_entries, Manifest, ManifestItem,
+use crate::book::{
+    Creator, Error, Metadata, OpenOptions, PageProgressionDirection, Result, TocEntry,
+};
+use crate::formats::{classify_archive, ArchiveKind, ZipKind};
+use crate::package::{
+    cover_effective_item, locate_package, parse_package, read_manifest_css, read_toc_source,
+    resolve_toc, spine_chapter_entries, LocatedPackage, Package,
 };
 use std::io::Read;
 use std::path::Path;
@@ -61,6 +73,11 @@ pub struct BookInfo {
     pub fixed_layout: bool,
     /// Right-to-left page progression declared in the spine.
     pub rtl: bool,
+    /// Whether the book is set vertically: a right-to-left spine, or a
+    /// stylesheet in the manifest with a vertical `writing-mode`. A
+    /// stylesheet that only a chapter links to is not looked at without
+    /// opening the chapter.
+    pub vertical: bool,
     /// Archive path of the cover image, if declared.
     pub cover_href: Option<String>,
     /// Archive entry count (EPUB/CBZ).
@@ -130,16 +147,6 @@ fn read_entry_text<R: Read + std::io::Seek>(
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn attr(e: &quick_xml::events::BytesStart<'_>, name: &str) -> Option<String> {
-    e.attributes().flatten().find_map(|a| {
-        if a.key.as_ref() == name {
-            Some(a.value.clone().into_owned())
-        } else {
-            None
-        }
-    })
-}
-
 fn resolve(base: &str, href: &str) -> String {
     crate::book::resolve_href(base, href)
 }
@@ -162,8 +169,20 @@ fn open_book_info_unguarded(path: &Path) -> Result<BookInfo> {
         return Err(Error::limit_exceeded("zip entry count"));
     }
     let entry_count = zip.len();
-    if ext == "cbz" || (ext == "zip" && zip.by_name("META-INF/container.xml").is_err()) {
+    if ext == "cbz" {
         return comic_info(&mut zip, entry_count);
+    }
+    if ext == "zip" {
+        // The same question the full opening asks of a `.zip`.
+        match classify_archive(&mut zip)? {
+            ArchiveKind::Epub => {}
+            ArchiveKind::Zip(ZipKind::Comic) => return comic_info(&mut zip, entry_count),
+            ArchiveKind::Zip(_) => {
+                return Err(Error::unsupported(
+                    "a zip that is neither an EPUB nor a comic; open it with open_book",
+                ))
+            }
+        }
     }
     epub_info(&mut zip, entry_count)
 }
@@ -280,142 +299,37 @@ fn epub_info<R: Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
     entry_count: usize,
 ) -> Result<BookInfo> {
-    let container = read_entry_text(zip, "META-INF/container.xml", MAX_OPF_BYTES)?;
-    let opf_path = {
-        let mut found = None;
-        let mut reader = quick_xml::Reader::from_str(&container);
-        loop {
-            match reader.read_event() {
-                Ok(quick_xml::events::Event::Start(e)) | Ok(quick_xml::events::Event::Empty(e))
-                    if e.name().as_ref() == "rootfile" =>
-                {
-                    found = attr(&e, "full-path");
-                    break;
-                }
-                Ok(quick_xml::events::Event::Eof) | Err(_) => break,
-                _ => {}
-            }
-        }
-        found.ok_or(Error::missing("container rootfile"))?
-    };
-    let opf = read_entry_text(zip, &opf_path, MAX_OPF_BYTES)?;
-
+    // The package is read by the same functions as the full opening
+    // (`crate::package`): the same rendition, metadata, reading order, CSS
+    // direction and table of contents, with the same limits and errors.
+    let LocatedPackage { opf_path, opf, .. } = locate_package(zip, &OpenOptions::default())?;
+    let Package {
+        title,
+        metadata,
+        manifest,
+        spine,
+        spine_toc,
+        cover_id,
+        fixed_layout,
+        vertical,
+        page_progression,
+        ..
+    } = parse_package(&opf)?;
+    let css = read_manifest_css(zip, &opf_path, &manifest)?;
     let mut info = BookInfo {
+        title,
+        metadata,
+        fixed_layout,
+        rtl: page_progression == PageProgressionDirection::Rtl,
+        vertical: vertical || css.vertical,
         entry_count,
         ..Default::default()
     };
-    // Manifest id -> item, as the full opening reads it.
-    let mut manifest = Manifest::default();
-    let mut spine: Vec<(String, bool)> = Vec::new();
-    let mut cover_id: Option<String> = None;
-    let mut capture: Option<(String, Option<String>, Option<String>)> = None;
-    let mut reader = quick_xml::Reader::from_str(&opf);
-    loop {
-        match reader.read_event() {
-            Ok(quick_xml::events::Event::Start(e)) | Ok(quick_xml::events::Event::Empty(e)) => {
-                match e.name().as_ref() {
-                    "item" => {
-                        if let (Some(id), Some(href)) = (attr(&e, "id"), attr(&e, "href")) {
-                            let href = crate::html::decode_entities(&href);
-                            let media = attr(&e, "media-type").unwrap_or_default();
-                            let properties = attr(&e, "properties").unwrap_or_default();
-                            if manifest.len() < MAX_ENTRIES {
-                                manifest.insert(
-                                    id,
-                                    ManifestItem {
-                                        href,
-                                        media,
-                                        properties,
-                                        fallback: attr(&e, "fallback"),
-                                        media_overlay: None,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                    "itemref" => {
-                        if let Some(idref) = attr(&e, "idref") {
-                            if spine.len() < MAX_CHAPTERS {
-                                spine.push((idref, attr(&e, "linear").as_deref() != Some("no")));
-                            }
-                        }
-                    }
-                    "spine" => {
-                        if attr(&e, "page-progression-direction").as_deref() == Some("rtl") {
-                            info.rtl = true;
-                        }
-                    }
-                    "meta" => {
-                        if attr(&e, "name").as_deref() == Some("cover") {
-                            cover_id = attr(&e, "content");
-                        }
-                        if attr(&e, "property").as_deref() == Some("rendition:layout") {
-                            capture = Some(("meta".into(), None, None));
-                        }
-                    }
-                    name if name.starts_with("dc:") => {
-                        capture = Some((
-                            name.to_string(),
-                            attr(&e, "opf:role"),
-                            attr(&e, "opf:file-as"),
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-            Ok(quick_xml::events::Event::Text(t)) => {
-                if let Some((name, role, file_as)) = &capture {
-                    let value = crate::html::decode_entities(&t).trim().to_string();
-                    if !value.is_empty() {
-                        match name.as_str() {
-                            "dc:title" if info.title.is_empty() => {
-                                info.title = value.clone();
-                                info.metadata.titles.push(value);
-                            }
-                            "dc:creator" => {
-                                let name = value.split_whitespace().collect::<Vec<_>>().join(" ");
-                                info.metadata.creators.push(name.clone());
-                                info.metadata.creator_details.push(Creator {
-                                    name,
-                                    role: role.as_deref().and_then(normalize_role),
-                                    file_as: file_as.clone(),
-                                    id: None,
-                                });
-                            }
-                            "dc:language" => {
-                                info.metadata.language.get_or_insert(value);
-                            }
-                            "dc:identifier" => {
-                                info.metadata.identifier.get_or_insert(value);
-                            }
-                            "dc:publisher" => {
-                                info.metadata.publisher.get_or_insert(value);
-                            }
-                            "dc:description" => {
-                                info.metadata.description.get_or_insert(value);
-                            }
-                            "meta" if value == "pre-paginated" => {
-                                info.fixed_layout = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            Ok(quick_xml::events::Event::End(_)) => capture = None,
-            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
-            _ => {}
-        }
-    }
-    // 表紙と目次の文書は、`epub::open` と同じ規則で選ぶ。表紙は
-    // `Manifest::cover_item` と `cover_effective_item`（画像を優先して
-    // `fallback` をたどる）、目次の文書は `Manifest::nav_item` と `effective_item`。
+    // 表紙は、`epub::open` と同じ規則で選ぶ（`Manifest::cover_item` と
+    // `cover_effective_item`: 画像を優先して `fallback` をたどる）。
     info.cover_href = manifest
         .cover_item(cover_id.as_deref())
         .map(|item| resolve(&opf_path, &cover_effective_item(&manifest, item).href));
-    let nav_href = manifest
-        .nav_item()
-        .map(|item| resolve(&opf_path, &effective_item(&manifest, item).href));
     // The same chapter list as `epub::open` builds (see
     // `spine_chapter_entries`); like `epub::open`, it leaves out a chapter
     // whose document is not in the archive, and keeps the spine numbers.
@@ -424,7 +338,7 @@ fn epub_info<R: Read + std::io::Seek>(
         &manifest,
         spine
             .iter()
-            .map(|(idref, linear)| (idref.as_str(), *linear)),
+            .map(|(idref, linear, _properties)| (idref.as_str(), *linear)),
     ) {
         if zip.by_name(&entry.href).is_err() {
             continue;
@@ -436,56 +350,13 @@ fn epub_info<R: Read + std::io::Seek>(
             idref: Some(entry.idref),
         });
     }
-    if let Some(nav) = nav_href {
-        if let Ok(xml) = read_entry_text(zip, &nav, MAX_OPF_BYTES) {
-            info.toc = parse_nav_toc(&xml, &nav, &info.chapters);
-        }
-    }
+    // The table of contents (nav, else NCX) is read and resolved by the
+    // functions the full opening uses. An entry whose fragment points into a
+    // chapter has no `char_offset` here: that needs the chapter's text.
+    let source = read_toc_source(zip, &opf_path, &manifest, spine_toc.as_deref());
+    let hrefs: Vec<&str> = info.chapters.iter().map(|c| c.href.as_str()).collect();
+    info.toc = resolve_toc(source.toc, &source.toc_base, &hrefs, &mut |_, _| None);
     Ok(info)
-}
-
-/// Flat TOC from a nav document's anchors (labels + targets).
-fn parse_nav_toc(xml: &str, nav_href: &str, chapters: &[ChapterInfo]) -> Vec<TocEntry> {
-    let mut out = Vec::new();
-    let mut reader = quick_xml::Reader::from_str(xml);
-    let mut current: Option<(String, String)> = None;
-    loop {
-        match reader.read_event() {
-            Ok(quick_xml::events::Event::Start(e)) if e.name().as_ref() == "a" => {
-                current = attr(&e, "href").map(|href| (href, String::new()));
-            }
-            Ok(quick_xml::events::Event::Text(t)) => {
-                if let Some((_, label)) = &mut current {
-                    label.push_str(&crate::html::decode_entities(&t));
-                }
-            }
-            Ok(quick_xml::events::Event::End(e)) if e.name().as_ref() == "a" => {
-                if let Some((href, label)) = current.take() {
-                    let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
-                    if !label.is_empty() && out.len() < MAX_CHAPTERS {
-                        let resolved = resolve(nav_href, &href);
-                        let fragment = href
-                            .split_once('#')
-                            .map(|(_, f)| f.to_string())
-                            .filter(|f| !f.is_empty());
-                        let chapter_index = chapters.iter().position(|c| c.href == resolved);
-                        out.push(TocEntry {
-                            label,
-                            href: resolved,
-                            fragment,
-                            level: 0,
-                            chapter_index,
-                            char_offset: None,
-                            ..Default::default()
-                        });
-                    }
-                }
-            }
-            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
-            _ => {}
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -813,5 +684,279 @@ mod tests {
             assert_eq!(info.cover_href.as_deref(), Some(href), "{name}");
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    /// An EPUB with the given package document, nav (or none), NCX (or none)
+    /// and extra files, opened through a path with the given name.
+    fn package_book(name: &str, opf: &str, extra: &[(&str, &str)]) -> std::path::PathBuf {
+        let page = "<html><body><p id=\"a\">本文</p></body></html>";
+        let mut entries: Vec<(&str, &str)> = vec![
+            ("META-INF/container.xml", CONTAINER),
+            ("content.opf", opf),
+            ("a.xhtml", page),
+            ("b.xhtml", page),
+        ];
+        entries.extend_from_slice(extra);
+        zip_file(name, &entries)
+    }
+
+    fn opf_with(version: &str, metadata: &str, manifest: &str, spine: &str) -> String {
+        format!(
+            r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="{version}" unique-identifier="uid">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">{metadata}</metadata>
+<manifest>{manifest}</manifest>
+{spine}
+</package>"#
+        )
+    }
+
+    /// An EPUB 2 book has only an NCX. Its table of contents is the one the
+    /// full opening reads: same labels, levels, targets and fragments.
+    #[test]
+    fn an_ncx_only_epub2_has_the_table_of_contents_of_the_full_opening() {
+        let opf = opf_with(
+            "2.0",
+            "<dc:title>NCX の本</dc:title><dc:identifier id=\"uid\">u</dc:identifier>",
+            r#"<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+<item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>
+<item id="b" href="b.xhtml" media-type="application/xhtml+xml"/>"#,
+            r#"<spine toc="ncx"><itemref idref="a"/><itemref idref="b"/></spine>"#,
+        );
+        let ncx = r##"<?xml version="1.0"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><navMap>
+<navPoint id="p1" playOrder="1"><navLabel><text>第一部</text></navLabel><content src="a.xhtml"/>
+<navPoint id="p2" playOrder="2"><navLabel><text>第一章</text></navLabel><content src="a.xhtml#a"/></navPoint>
+</navPoint>
+<navPoint id="p3" playOrder="3"><navLabel><text>第二部</text></navLabel><content src="b.xhtml"/></navPoint>
+<navPoint id="p4" playOrder="4"><navLabel><text>外</text></navLabel><content src="https://example.com/x"/></navPoint>
+</navMap></ncx>"##;
+        let path = package_book("ncx-only.epub", &opf, &[("toc.ncx", ncx)]);
+        let book = crate::epub::open(&path).unwrap();
+        let info = open_book_info(&path).unwrap();
+        assert_eq!(book.toc.len(), 4);
+        let shape = |toc: &[TocEntry]| {
+            toc.iter()
+                .map(|e| {
+                    (
+                        e.label.clone(),
+                        e.level,
+                        e.href.clone(),
+                        e.fragment.clone(),
+                        e.chapter_index,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shape(&info.toc), shape(&book.toc));
+        assert_eq!(info.toc[1].level, 1);
+        assert_eq!(info.toc[1].fragment.as_deref(), Some("a"));
+        assert_eq!(info.toc[3].href, "https://example.com/x");
+        // The position of a fragment needs the chapter's text, which the lazy
+        // opening does not read. An entry without a fragment starts the chapter.
+        assert_eq!(info.toc[0].char_offset, book.toc[0].char_offset);
+        assert!(book.toc[1].char_offset.is_some());
+        assert_eq!(info.toc[1].char_offset, None);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Several titles, creators, subjects and contributors, a publisher, a
+    /// date, a series, and a refining role and file-as: the metadata is what
+    /// the full opening reads.
+    #[test]
+    fn metadata_is_the_metadata_of_the_full_opening() {
+        let metadata = r##"<dc:title>主題</dc:title><dc:title>副題</dc:title>
+<dc:identifier id="uid">urn:uuid:1</dc:identifier>
+<dc:language>ja</dc:language><dc:language>en</dc:language>
+<dc:creator id="c1">山田 太郎</dc:creator><dc:creator id="c2">鈴木 花子</dc:creator>
+<dc:contributor id="t1">佐藤 次郎</dc:contributor>
+<dc:subject>小説</dc:subject><dc:subject>旅</dc:subject>
+<dc:publisher>出版社</dc:publisher><dc:date>2020-01-02</dc:date>
+<meta property="role" refines="#c1">aut</meta>
+<meta property="file-as" refines="#c1">ヤマダ, タロウ</meta>
+<meta property="role" refines="#t1">trl</meta>
+<meta property="belongs-to-collection">叢書</meta><meta property="group-position">3</meta>
+<meta property="schema:accessMode">textual</meta>
+<meta property="schema:accessibilityFeature">tableOfContents</meta>
+<meta property="dcterms:modified">2021-01-02T00:00:00Z</meta>"##;
+        let opf = opf_with(
+            "3.0",
+            metadata,
+            r#"<item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>"#,
+            r#"<spine><itemref idref="a"/></spine>"#,
+        );
+        let path = package_book("metadata.epub", &opf, &[]);
+        let book = crate::epub::open(&path).unwrap();
+        let info = open_book_info(&path).unwrap();
+        assert_eq!(info.title, book.title);
+        assert_eq!(info.metadata, book.metadata);
+        assert_eq!(info.metadata.titles, ["主題", "副題"]);
+        assert_eq!(info.metadata.creators, ["山田 太郎", "鈴木 花子"]);
+        assert_eq!(info.metadata.contributors, ["佐藤 次郎"]);
+        assert_eq!(info.metadata.subjects, ["小説", "旅"]);
+        assert_eq!(info.metadata.languages, ["ja", "en"]);
+        assert_eq!(info.metadata.series.as_deref(), Some("叢書"));
+        assert_eq!(
+            info.metadata.creator_details[0].file_as.as_deref(),
+            Some("ヤマダ, タロウ")
+        );
+        assert!(info.metadata.creator_details[0].role.is_some());
+        assert!(info.metadata.contributor_details[0].role.is_some());
+        assert_eq!(info.metadata.accessibility.access_modes, ["textual"]);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// A fixed layout declared only on an `itemref` is found.
+    #[test]
+    fn an_itemref_property_makes_the_book_fixed_layout() {
+        let opf = |properties: &str| {
+            opf_with(
+                "3.0",
+                "<dc:title>固定</dc:title>",
+                r#"<item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>"#,
+                &format!(r#"<spine><itemref idref="a" {properties}/></spine>"#),
+            )
+        };
+        for (name, properties, fixed) in [
+            (
+                "itemref-fixed.epub",
+                r#"properties="rendition:layout-pre-paginated""#,
+                true,
+            ),
+            (
+                "itemref-plain.epub",
+                r#"properties="page-spread-left""#,
+                false,
+            ),
+        ] {
+            let path = package_book(name, &opf(properties), &[]);
+            let book = crate::epub::open(&path).unwrap();
+            let info = open_book_info(&path).unwrap();
+            assert_eq!(book.fixed_layout, fixed, "{name}");
+            assert_eq!(info.fixed_layout, fixed, "{name}");
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// A vertical `writing-mode` in a manifest stylesheet makes the book
+    /// vertical, with or without a right-to-left spine.
+    #[test]
+    fn a_vertical_stylesheet_in_the_manifest_makes_the_book_vertical() {
+        let opf = |spine_attr: &str| {
+            opf_with(
+                "3.0",
+                "<dc:title>縦</dc:title>",
+                r#"<item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>
+<item id="css" href="style.css" media-type="text/css"/>"#,
+                &format!(r#"<spine {spine_attr}><itemref idref="a"/></spine>"#),
+            )
+        };
+        for (name, spine_attr, css, vertical, rtl) in [
+            (
+                "css-vertical.epub",
+                "",
+                "body { writing-mode: vertical-rl; }",
+                true,
+                false,
+            ),
+            (
+                "css-horizontal.epub",
+                "",
+                "body { color: black; }",
+                false,
+                false,
+            ),
+            (
+                "spine-rtl.epub",
+                r#"page-progression-direction="rtl""#,
+                "body { color: black; }",
+                true,
+                true,
+            ),
+        ] {
+            let path = package_book(name, &opf(spine_attr), &[("style.css", css)]);
+            let book = crate::epub::open(&path).unwrap();
+            let info = open_book_info(&path).unwrap();
+            assert_eq!(book.vertical, vertical, "{name}");
+            assert_eq!(info.vertical, vertical, "{name}");
+            assert_eq!(info.rtl, rtl, "{name}");
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// A `.zip` is classified once, for both openings. A `.zip` that holds an
+    /// EPUB is an EPUB; a `.zip` of Aozora text is neither an EPUB nor a comic,
+    /// so the lazy opening refuses it instead of listing it as comic pages.
+    #[test]
+    fn a_zip_is_classified_the_same_way_for_both_openings() {
+        use crate::formats::{classify_archive, ArchiveKind, ZipKind};
+        let opf = opf_with(
+            "3.0",
+            "<dc:title>zip の EPUB</dc:title>",
+            r#"<item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>"#,
+            r#"<spine><itemref idref="a"/></spine>"#,
+        );
+        let epub = package_book("renamed-epub.zip", &opf, &[]);
+        let book = crate::formats::open_with_options(&epub, &Default::default()).unwrap();
+        let info = open_book_info(&epub).unwrap();
+        assert_eq!(info.title, "zip の EPUB");
+        assert_eq!(info.title, book.title);
+        assert_eq!(info.chapters.len(), book.chapters.len());
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&epub).unwrap()).unwrap();
+        assert_eq!(classify_archive(&mut archive).unwrap(), ArchiveKind::Epub);
+        let _ = std::fs::remove_file(epub);
+
+        let aozora = zip_file(
+            "aozora-text.zip",
+            &[("work.txt", "題名\n著者\n\n本文です。\n\n底本：テスト全集\n")],
+        );
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&aozora).unwrap()).unwrap();
+        assert!(matches!(
+            classify_archive(&mut archive).unwrap(),
+            ArchiveKind::Zip(ZipKind::Aozora(..))
+        ));
+        let error = open_book_info(&aozora).unwrap_err();
+        assert_eq!(error.kind(), crate::error::ErrorKind::Unsupported);
+        // The full opening opens it as Aozora text.
+        assert!(crate::formats::open_with_options(&aozora, &Default::default()).is_ok());
+        let _ = std::fs::remove_file(aozora);
+
+        // Images only: a comic, which the lazy opening still lists.
+        let comic = zip_file("pages.zip", &[("1.png", "x"), ("2.png", "x")]);
+        let info = open_book_info(&comic).unwrap();
+        assert_eq!(info.chapters.len(), 2);
+        let _ = std::fs::remove_file(comic);
+    }
+
+    /// A manifest over the limit is `LimitExceeded` for both openings: the
+    /// lazy opening no longer lists the first part of it silently.
+    #[test]
+    fn a_manifest_over_the_limit_is_an_error_for_both_openings() {
+        use crate::error::ErrorKind;
+        let items: String = (0..=crate::book::MAX_MANIFEST_ITEMS)
+            .map(|i| format!(r#"<item id="i{i}" href="f{i}.png" media-type="image/png"/>"#))
+            .collect();
+        let opf = opf_with(
+            "3.0",
+            "<dc:title>多すぎる</dc:title>",
+            &format!(r#"<item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>{items}"#),
+            r#"<spine><itemref idref="a"/></spine>"#,
+        );
+        let path = package_book("many-items.epub", &opf, &[]);
+        let book_error = crate::epub::open(&path).err().unwrap();
+        let info_error = open_book_info(&path).unwrap_err();
+        assert_eq!(book_error.kind(), ErrorKind::LimitExceeded);
+        assert_eq!(info_error.kind(), ErrorKind::LimitExceeded);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// A malformed package document is an error for both openings.
+    #[test]
+    fn a_malformed_package_is_an_error_for_both_openings() {
+        let opf = r#"<?xml version="1.0"?><package><metadata><dc:title>壊れ</metadata></package>"#;
+        let path = package_book("malformed.epub", opf, &[]);
+        assert!(crate::epub::open(&path).is_err());
+        assert!(open_book_info(&path).is_err());
+        let _ = std::fs::remove_file(path);
     }
 }

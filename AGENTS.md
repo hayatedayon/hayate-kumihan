@@ -9,7 +9,7 @@ EPUB・青空文庫・PDF・MOBI・KFX・DOCX・CBZ などを開き、縦書き�
 | 場所 | 役割 |
 | --- | --- |
 | `crates/kumihan`（`hayate-kumihan`） | ライブラリ本体。本を開き、組み、表示リストにする。検索・文字位置・CFI・読書の計算も持つ |
-| `crates/kumihan/src/book.rs`・`html.rs`・`epub.rs`・`comic.rs`・`css.rs`・`layout.rs` | 本の型と上限、章の HTML の解析、EPUB と CBZ・CB7・CBT を開く処理、CSS の解釈、縦書き・横書きの組版 |
+| `crates/kumihan/src/book.rs`・`html.rs`・`epub.rs`・`package.rs`・`comic.rs`・`css.rs`・`layout.rs` | 本の型と上限、章の HTML の解析、EPUB と CBZ・CB7・CBT を開く処理、CSS の解釈、縦書き・横書きの組版 |
 | `crates/kumihan/src/display.rs` | 表示リストの型。公開する API の中心 |
 | `crates/kumihan/src/aozora/`・`formats.rs`・`mobi.rs`・`kfx.rs`・`pdf.rs`・`documents.rs` | EPUB 以外の形式を開く処理。結果は同じ `Book` の形（章の並び）にして、同じ経路で組む |
 | `crates/kumihan/src/cfi.rs`・`search.rs`・`reading.rs`・`contents.rs`・`fixed_layout.rs`・`media_overlay.rs`・`speech.rs` | 保存する記録に関わる計算と、読書の計算と、読み上げの文の切り分け |

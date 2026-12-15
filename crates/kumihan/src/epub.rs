@@ -12,14 +12,7 @@ use crate::book::*;
 use crate::comic::*;
 use crate::html::*;
 use crate::location::CharOffset;
-
-const MAX_RENDITIONS: usize = 64;
-
-fn push_capped(list: &mut Vec<String>, value: String) {
-    if list.len() < MAX_METADATA_VALUES && !list.contains(&value) {
-        list.push(value);
-    }
-}
+use crate::package::*;
 
 /// All `epub:type` values in a document, deduplicated in
 /// document order (capped). A lightweight attribute scan; the
@@ -51,173 +44,6 @@ fn scan_epub_types(xhtml: &str) -> Vec<String> {
         rest = &after_eq[1 + end..];
     }
     types
-}
-
-/// Parse container.xml rootfiles into rendition descriptors.
-/// Attribute values are length-capped like other metadata.
-fn parse_container(container: &str) -> Vec<PublicationRendition> {
-    let cap = |v: Option<String>| {
-        v.map(|mut s| {
-            truncate_to_char_boundary(&mut s, 4096);
-            decode_entities(&s)
-        })
-    };
-    let mut renditions = Vec::new();
-    let mut reader = quick_xml::Reader::from_str(container);
-    loop {
-        match reader.read_event() {
-            Ok(quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e))
-                if e.name().as_ref() == "rootfile" =>
-            {
-                if renditions.len() >= MAX_RENDITIONS {
-                    break;
-                }
-                let Some(package_href) = cap(attr(&e, "full-path")) else {
-                    continue;
-                };
-                renditions.push(PublicationRendition {
-                    index: renditions.len(),
-                    package_href,
-                    media_type: cap(attr(&e, "media-type")).unwrap_or_default(),
-                    layout: cap(attr(&e, "rendition:layout")),
-                    language: cap(attr(&e, "rendition:language")),
-                    access_modes: cap(attr(&e, "rendition:accessMode"))
-                        .map(|v| {
-                            v.split_whitespace()
-                                .take(32)
-                                .map(|s| s.to_string())
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    label: cap(attr(&e, "rendition:label")),
-                    media: cap(attr(&e, "rendition:media")),
-                    title: None,
-                    selected: false,
-                });
-            }
-            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
-            _ => {}
-        }
-    }
-    renditions
-}
-
-/// Fill rendition descriptors from each package document's
-/// metadata (title/language/layout/access modes) when the
-/// container attributes did not declare them. Unreadable
-/// renditions keep their container-level data.
-fn enrich_renditions<R: Read + Seek>(
-    zip: &mut zip::ZipArchive<R>,
-    renditions: &mut [PublicationRendition],
-) {
-    for rendition in renditions.iter_mut() {
-        let Ok(opf) = read_entry(zip, &rendition.package_href) else {
-            continue;
-        };
-        let mut reader = quick_xml::Reader::from_str(&opf);
-        let mut capture: Option<String> = None;
-        loop {
-            match reader.read_event() {
-                Ok(quick_xml::events::Event::Start(e)) => {
-                    let name = e.name();
-                    match name.as_ref() {
-                        "dc:title" | "dc:language" => {
-                            capture = Some(name.as_ref().to_string());
-                        }
-                        "meta" => {
-                            if let Some(prop) = attr(&e, "property") {
-                                if matches!(prop.as_str(), "rendition:layout" | "schema:accessMode")
-                                {
-                                    capture = Some(prop);
-                                }
-                            }
-                        }
-                        // Metadata is over; stop scanning.
-                        "manifest" | "spine" => break,
-                        _ => {}
-                    }
-                }
-                Ok(quick_xml::events::Event::Text(t)) => {
-                    if let Some(name) = &capture {
-                        let value = decode_entities(&t).trim().to_string();
-                        if !value.is_empty() && value.len() <= MAX_METADATA_VALUE_BYTES {
-                            match name.as_str() {
-                                "dc:title" => {
-                                    rendition.title.get_or_insert(value);
-                                }
-                                "dc:language" => {
-                                    rendition.language.get_or_insert(value);
-                                }
-                                "rendition:layout" => {
-                                    rendition.layout.get_or_insert(value);
-                                }
-                                "schema:accessMode"
-                                    if rendition.access_modes.len() < 32
-                                        && !rendition.access_modes.contains(&value) =>
-                                {
-                                    rendition.access_modes.push(value);
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                Ok(quick_xml::events::Event::End(_)) => capture = None,
-                Ok(quick_xml::events::Event::Eof) | Err(_) => break,
-                _ => {}
-            }
-        }
-    }
-}
-
-/// Choose a rendition: explicit index (validated), else the
-/// best preference score, else the first rootfile.
-fn select_rendition(renditions: &[PublicationRendition], options: &OpenOptions) -> Result<usize> {
-    if renditions.is_empty() {
-        return Err(Error::missing("rootfile"));
-    }
-    if let Some(index) = options.rendition_index {
-        if index >= renditions.len() {
-            return Err(Error::missing("rendition index out of range"));
-        }
-        return Ok(index);
-    }
-    let mut best = 0usize;
-    let mut best_score = i64::MIN;
-    for (i, rendition) in renditions.iter().enumerate() {
-        let mut score = 0i64;
-        if let Some(layout) = &options.prefer_layout {
-            if rendition.layout.as_deref() == Some(layout.as_str()) {
-                score += 4;
-            }
-        }
-        if let Some(language) = &options.prefer_language {
-            if let Some(declared) = &rendition.language {
-                let declared = declared.to_ascii_lowercase();
-                let wanted = language.to_ascii_lowercase();
-                if declared == wanted || declared.starts_with(&format!("{wanted}-")) {
-                    score += 2;
-                }
-            }
-        }
-        if let Some(mode) = &options.prefer_access_mode {
-            if rendition.access_modes.iter().any(|m| m == mode) {
-                score += 1;
-            }
-        }
-        if let (Some((w, h)), Some(media)) = (options.viewport, &rendition.media) {
-            if crate::css::eval_media_query(media, w, h) {
-                score += 8;
-            } else {
-                score -= 8;
-            }
-        }
-        if score > best_score {
-            best_score = score;
-            best = i;
-        }
-    }
-    Ok(best)
 }
 
 /// List the renditions of an EPUB without opening one.
@@ -437,13 +263,17 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
         Some("zip") => {
             // An EPUB renamed .zip still opens as EPUB; anything
             // else follows the plain-ZIP rules in formats/zip_book.rs (the
-            // same discrimination as Hayate Reader's).
-            let is_epub = std::fs::File::open(path)
-                .and_then(|f| zip::ZipArchive::new(f).map_err(std::io::Error::other))
-                .map(|mut z| z.by_name("META-INF/container.xml").is_ok())
-                .unwrap_or(false);
-            if !is_epub {
+            // same discrimination as Hayate Reader's, and the one the lazy
+            // opening asks too).
+            let file = std::io::BufReader::new(std::fs::File::open(path)?);
+            let Ok(mut zip) = zip::ZipArchive::new(file) else {
                 return crate::formats::open_zip_book(path);
+            };
+            match crate::formats::classify_archive(&mut zip)? {
+                crate::formats::ArchiveKind::Epub => {}
+                crate::formats::ArchiveKind::Zip(kind) => {
+                    return crate::formats::open_zip_kind(path, zip, kind);
+                }
             }
         }
         _ => {}
@@ -465,440 +295,41 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
     }
 
     // container.xml -> renditions -> selected OPF path
-    let container = read_entry(&mut zip, "META-INF/container.xml")?;
-    let mut renditions = parse_container(&container);
-    if renditions.is_empty() {
-        return Err(Error::missing("rootfile"));
-    }
-    enrich_renditions(&mut zip, &mut renditions);
-    let selected_rendition = select_rendition(&renditions, options)?;
-    renditions[selected_rendition].selected = true;
-    let opf_path = renditions[selected_rendition].package_href.clone();
-    let opf = read_entry(&mut zip, &opf_path)?;
+    let LocatedPackage {
+        renditions,
+        selected: selected_rendition,
+        opf_path,
+        opf,
+    } = locate_package(&mut zip, options)?;
 
-    // OPF: manifest, spine, title, progression direction
-    let mut reader = quick_xml::Reader::from_str(&opf);
-    let mut manifest = Manifest::default();
-    // (idref, linear, itemref properties)
-    let mut spine: Vec<(String, bool, String)> = Vec::new();
-    let mut spine_toc: Option<String> = None;
-    // CFI step of the spine element among package children.
-    let mut spine_cfi_step = 6usize;
-    let mut package_depth = 0usize;
-    let mut package_children = 0usize;
-    let mut title = String::new();
-    let mut metadata = Metadata::default();
-    let mut cover_id: Option<String> = None;
-    let mut fixed_layout = false;
-    let mut vertical = false;
-    let mut page_progression = PageProgressionDirection::Ltr;
-    let mut rendition = Rendition::default();
-    let mut guide_raw: Vec<(String, String, String)> = Vec::new();
-    let mut unique_identifier_id: Option<String> = None;
-    let mut identifiers: Vec<(Option<String>, String)> = Vec::new();
-    let mut overlay_durations: HashMap<String, u64> = HashMap::new();
-    // Element whose text is being captured, plus its `property`
-    // attribute for <meta property="rendition:layout"> and its
-    // `id` for dc:identifier selection.
-    // (element, property, id, opf:role, opf:file-as)
-    #[allow(clippy::type_complexity)]
-    let mut capture: Option<(
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    )> = None;
-    // Refining role/file-as metas, applied after the parse.
-    let mut refinements: Vec<(String, String, String)> = Vec::new();
-    loop {
-        let event = reader.read_event().map_err(Error::xml)?;
-        let is_empty = matches!(event, quick_xml::events::Event::Empty(_));
-        match event {
-            quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e) => {
-                // Track direct package children so the CFI spine
-                // step is right even with extra package elements.
-                if e.name().as_ref() == "package" {
-                    package_depth = 1;
-                } else if package_depth == 1 {
-                    package_children += 1;
-                    if e.name().as_ref() == "spine" {
-                        spine_cfi_step = package_children * 2;
-                    }
-                    if !is_empty {
-                        package_depth = 2;
-                    }
-                } else if package_depth > 1 && !is_empty {
-                    package_depth += 1;
-                }
-                match e.name().as_ref() {
-                    "package" => {
-                        unique_identifier_id = attr(&e, "unique-identifier");
-                    }
-                    "reference" => {
-                        if guide_raw.len() < MAX_TOC_ENTRIES {
-                            if let Some(href) = attr(&e, "href") {
-                                guide_raw.push((
-                                    attr(&e, "type").unwrap_or_default(),
-                                    attr(&e, "title").unwrap_or_default(),
-                                    decode_entities(&href),
-                                ));
-                            }
-                        }
-                    }
-                    "item" => {
-                        if manifest.len() >= MAX_MANIFEST_ITEMS {
-                            return Err(Error::limit_exceeded("manifest item count"));
-                        }
-                        if let (Some(id), Some(href)) = (attr(&e, "id"), attr(&e, "href")) {
-                            manifest.insert(
-                                id,
-                                ManifestItem {
-                                    href: decode_entities(&href),
-                                    media: attr(&e, "media-type").unwrap_or_default(),
-                                    properties: attr(&e, "properties").unwrap_or_default(),
-                                    fallback: attr(&e, "fallback"),
-                                    media_overlay: attr(&e, "media-overlay"),
-                                },
-                            );
-                        }
-                    }
-                    "itemref" => {
-                        let itemref_properties = attr(&e, "properties").unwrap_or_default();
-                        {
-                            for prop in itemref_properties.split_whitespace() {
-                                match prop {
-                                    "rendition:layout-pre-paginated" => {
-                                        fixed_layout = true;
-                                        rendition
-                                            .layout
-                                            .get_or_insert_with(|| "pre-paginated".to_string());
-                                    }
-                                    _ => {
-                                        if let Some(v) = prop.strip_prefix("rendition:orientation-")
-                                        {
-                                            rendition
-                                                .orientation
-                                                .get_or_insert_with(|| v.to_string());
-                                        } else if let Some(v) =
-                                            prop.strip_prefix("rendition:spread-")
-                                        {
-                                            rendition.spread.get_or_insert_with(|| v.to_string());
-                                        } else if let Some(v) = prop.strip_prefix("rendition:flow-")
-                                        {
-                                            rendition.flow.get_or_insert_with(|| v.to_string());
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if spine.len() >= MAX_SPINE_ITEMS {
-                            return Err(Error::limit_exceeded("spine item count"));
-                        }
-                        if let Some(idref) = attr(&e, "idref") {
-                            let linear = attr(&e, "linear").as_deref() != Some("no");
-                            spine.push((idref, linear, itemref_properties));
-                        }
-                    }
-                    "spine" => {
-                        match attr(&e, "page-progression-direction").as_deref() {
-                            Some("rtl") => {
-                                vertical = true;
-                                page_progression = PageProgressionDirection::Rtl;
-                            }
-                            Some("ltr") => {
-                                page_progression = PageProgressionDirection::Ltr;
-                            }
-                            _ => {}
-                        }
-                        spine_toc = attr(&e, "toc");
-                    }
-                    "meta" => {
-                        if attr(&e, "name").as_deref() == Some("cover") {
-                            cover_id = attr(&e, "content");
-                        }
-                        if let Some(prop) = attr(&e, "property") {
-                            let refines =
-                                attr(&e, "refines").map(|r| r.trim_start_matches('#').to_string());
-                            capture = Some(("meta".to_string(), Some(prop), refines, None, None));
-                        }
-                    }
-                    name if name.starts_with("dc:") => {
-                        capture = Some((
-                            name.to_string(),
-                            None,
-                            attr(&e, "id"),
-                            attr(&e, "opf:role"),
-                            attr(&e, "opf:file-as"),
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-            quick_xml::events::Event::Text(t) => {
-                if let Some((name, prop, elem_id, elem_role, elem_file_as)) = &capture {
-                    let mut value = decode_entities(&t).trim().to_string();
-                    truncate_to_char_boundary(&mut value, MAX_METADATA_VALUE_BYTES);
-                    if !value.is_empty() {
-                        match (name.as_str(), prop.as_deref()) {
-                            ("dc:title", _) => {
-                                if metadata.titles.len() < MAX_METADATA_VALUES {
-                                    metadata.titles.push(value.clone());
-                                }
-                                if title.is_empty() {
-                                    title = value;
-                                }
-                            }
-                            ("dc:creator", _) => {
-                                let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
-                                if metadata.creators.len() < MAX_METADATA_VALUES {
-                                    metadata.creators.push(value.clone());
-                                    metadata.creator_details.push(Creator {
-                                        name: value,
-                                        role: elem_role.as_deref().and_then(normalize_role),
-                                        file_as: elem_file_as.clone(),
-                                        id: elem_id.clone(),
-                                    });
-                                }
-                            }
-                            ("dc:language", _) => {
-                                if metadata.languages.len() < MAX_METADATA_VALUES {
-                                    metadata.languages.push(value.clone());
-                                }
-                                metadata.language.get_or_insert(value);
-                            }
-                            ("dc:identifier", _) => {
-                                if identifiers.len() < MAX_METADATA_VALUES {
-                                    identifiers.push((elem_id.clone(), value.clone()));
-                                }
-                                if metadata.identifiers.len() < MAX_METADATA_VALUES {
-                                    metadata.identifiers.push(value.clone());
-                                }
-                                metadata.identifier.get_or_insert(value);
-                            }
-                            ("dc:subject", _) => {
-                                if metadata.subjects.len() < MAX_METADATA_VALUES {
-                                    metadata.subjects.push(value)
-                                }
-                            }
-                            ("dc:contributor", _) => {
-                                let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
-                                if metadata.contributors.len() < MAX_METADATA_VALUES {
-                                    metadata.contributors.push(value.clone());
-                                    metadata.contributor_details.push(Creator {
-                                        name: value,
-                                        role: elem_role.as_deref().and_then(normalize_role),
-                                        file_as: elem_file_as.clone(),
-                                        id: elem_id.clone(),
-                                    });
-                                }
-                            }
-                            ("dc:type", _) => {
-                                metadata.dc_type.get_or_insert(value);
-                            }
-                            ("dc:format", _) => {
-                                metadata.format.get_or_insert(value);
-                            }
-                            ("dc:source", _) => {
-                                metadata.source.get_or_insert(value);
-                            }
-                            ("dc:relation", _) => {
-                                metadata.relation.get_or_insert(value);
-                            }
-                            ("dc:coverage", _) => {
-                                metadata.coverage.get_or_insert(value);
-                            }
-                            ("dc:rights", _) => {
-                                metadata.rights.get_or_insert(value);
-                            }
-                            ("dc:publisher", _) => {
-                                metadata.publisher.get_or_insert(value);
-                            }
-                            ("dc:description", _) => {
-                                metadata.description.get_or_insert(value);
-                            }
-                            ("dc:date", _) => {
-                                metadata.date.get_or_insert(value);
-                            }
-                            ("meta", Some("rendition:layout")) => {
-                                if value == "pre-paginated" {
-                                    fixed_layout = true;
-                                }
-                                rendition.layout.get_or_insert(value);
-                            }
-                            ("meta", Some("rendition:orientation")) => {
-                                rendition.orientation.get_or_insert(value);
-                            }
-                            ("meta", Some("rendition:spread")) => {
-                                rendition.spread.get_or_insert(value);
-                            }
-                            ("meta", Some("rendition:flow")) => {
-                                rendition.flow.get_or_insert(value);
-                            }
-                            ("meta", Some("media:duration")) => {
-                                if let (Some(id), Some(ms)) =
-                                    (elem_id.clone(), parse_clock_ms(&value))
-                                {
-                                    overlay_durations.insert(id, ms);
-                                }
-                            }
-                            ("meta", Some("schema:accessMode")) => {
-                                push_capped(&mut metadata.accessibility.access_modes, value);
-                            }
-                            ("meta", Some("schema:accessModeSufficient")) => {
-                                if metadata.accessibility.access_mode_sufficient.len()
-                                    < MAX_METADATA_VALUES
-                                {
-                                    metadata.accessibility.access_mode_sufficient.push(
-                                        value
-                                            .split(',')
-                                            .map(|v| v.trim().to_string())
-                                            .filter(|v| !v.is_empty())
-                                            .collect(),
-                                    );
-                                }
-                            }
-                            ("meta", Some("schema:accessibilityFeature")) => {
-                                push_capped(&mut metadata.accessibility.features, value);
-                            }
-                            ("meta", Some("schema:accessibilityHazard")) => {
-                                push_capped(&mut metadata.accessibility.hazards, value);
-                            }
-                            ("meta", Some("schema:accessibilitySummary")) => {
-                                metadata.accessibility.summary.get_or_insert(value);
-                            }
-                            ("meta", Some("dcterms:conformsTo")) => {
-                                push_capped(&mut metadata.accessibility.conforms_to, value);
-                            }
-                            ("meta", Some("a11y:certifiedBy")) => {
-                                metadata.accessibility.certified_by.get_or_insert(value);
-                            }
-                            ("meta", Some("a11y:certifierCredential")) => {
-                                metadata
-                                    .accessibility
-                                    .certifier_credential
-                                    .get_or_insert(value);
-                            }
-                            ("meta", Some("a11y:certifierReport")) => {
-                                metadata.accessibility.certifier_report.get_or_insert(value);
-                            }
-                            ("meta", Some("rendition:viewport"))
-                                if rendition.viewport.is_none() =>
-                            {
-                                rendition.viewport = parse_viewport(&value);
-                            }
-                            ("meta", Some(prop @ ("role" | "file-as"))) => {
-                                if let Some(target) = elem_id {
-                                    if refinements.len() < MAX_METADATA_VALUES {
-                                        refinements.push((target.clone(), prop.to_string(), value));
-                                    }
-                                }
-                            }
-                            ("meta", Some(prop)) => match prop {
-                                "dcterms:modified" => {
-                                    metadata.modified.get_or_insert(value);
-                                }
-                                "belongs-to-collection" => {
-                                    metadata.series.get_or_insert(value);
-                                }
-                                "group-position" => {
-                                    metadata.series_index.get_or_insert(value);
-                                }
-                                _ => {
-                                    if metadata.meta_properties.len() < MAX_METADATA_VALUES {
-                                        metadata.meta_properties.push((prop.to_string(), value));
-                                    }
-                                }
-                            },
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            quick_xml::events::Event::End(e) => {
-                package_depth = package_depth.saturating_sub(1);
-                if capture
-                    .as_ref()
-                    .map(|(name, _, _, _, _)| name.as_str() == e.name().as_ref())
-                    .unwrap_or(false)
-                {
-                    capture = None;
-                }
-            }
-            quick_xml::events::Event::Eof => break,
-            _ => {}
-        }
-    }
-
-    // An itemref whose idref names no manifest item is not part of the
-    // reading order: Hayate Reader drops it before numbering the spine, and
-    // `spine_index` (and so the chapter numbers and CFI steps built on it)
-    // must count the same items.
-    spine.retain(|(idref, _, _)| manifest.contains_key(idref));
-
-    for (target, prop, value) in refinements {
-        for creator in metadata
-            .creator_details
-            .iter_mut()
-            .chain(metadata.contributor_details.iter_mut())
-        {
-            if creator.id.as_deref() == Some(target.as_str()) {
-                match prop.as_str() {
-                    // A refining role wins over opf:role, the
-                    // last one wins, and a value that is not a
-                    // role code removes the role.
-                    "role" => creator.role = normalize_role(&value),
-                    _ => creator.file_as = Some(value.clone()),
-                }
-            }
-        }
-    }
-
-    // Unique identifier for font deobfuscation: the dc:identifier
-    // named by package/@unique-identifier, else the first one.
-    let unique_id: Option<String> = unique_identifier_id
-        .as_ref()
-        .and_then(|id| {
-            identifiers
-                .iter()
-                .find(|(elem_id, _)| elem_id.as_deref() == Some(id.as_str()))
-                .map(|(_, value)| value.clone())
-        })
-        .or_else(|| identifiers.first().map(|(_, value)| value.clone()));
+    let Package {
+        title,
+        mut metadata,
+        manifest,
+        spine,
+        spine_toc,
+        spine_cfi_step,
+        cover_id,
+        fixed_layout,
+        mut vertical,
+        page_progression,
+        rendition,
+        guide_raw,
+        unique_id,
+        overlay_durations,
+    } = parse_package(&opf)?;
     let obfuscated = read_entry(&mut zip, "META-INF/encryption.xml")
         .map(|xml| parse_encryption(&xml, &opf_path))
         .unwrap_or_default();
 
     // Collect CSS text; scan it for writing-mode. manifest に書かれた順に
     // 集める（CSS は後に書いたものが勝つので、順が表示を決める）。
-    let css_hrefs: Vec<String> = manifest
-        .values()
-        .map(|item| effective_item(&manifest, item))
-        .filter(|item| item.media == "text/css")
-        .map(|item| resolve(&opf_path, &item.href))
-        .collect();
-    let mut css_all = String::new();
-    let mut css_files: Vec<(String, String)> = Vec::new();
-    let mut seen_css: std::collections::HashSet<String> = Default::default();
-    for href in css_hrefs {
-        if !seen_css.insert(href.clone()) {
-            continue;
-        }
-        if let Ok(css) = read_entry(&mut zip, &href) {
-            if css_all.len() + css.len() > MAX_TOTAL_CSS_BYTES {
-                return Err(Error::limit_exceeded("total CSS size"));
-            }
-            let squashed: String = css.chars().filter(|c| !c.is_whitespace()).collect();
-            if squashed.contains("writing-mode:vertical")
-                || squashed.contains("-epub-writing-mode:vertical")
-            {
-                vertical = true;
-            }
-            css_all.push_str(&css);
-            css_all.push('\n');
-            css_files.push((href, css));
-        }
-    }
+    let ManifestCss {
+        all: css_all,
+        files: mut css_files,
+        vertical: css_vertical,
+    } = read_manifest_css(&mut zip, &opf_path, &manifest)?;
+    vertical |= css_vertical;
 
     // Collect font resources.
     let mut fonts: HashMap<String, Vec<u8>> = HashMap::new();
@@ -1213,243 +644,6 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
     })
 }
 
-#[derive(Clone)]
-pub(crate) struct ManifestItem {
-    pub(crate) href: String,
-    pub(crate) media: String,
-    pub(crate) properties: String,
-    pub(crate) fallback: Option<String>,
-    pub(crate) media_overlay: Option<String>,
-}
-
-/// OPF の manifest。項目を id で引けて、`values()` は
-/// manifest に書かれた順（文書の順）に回る。
-///
-/// `HashMap` で持つと並びが実行ごとに変わり、CSS を集める順（後に書いた
-/// ものが勝つ）や、同じ性質の項目が複数あるときにどれを選ぶかが実行ごとに
-/// 変わる。同じ id が 2 回書かれたときは、項目の中身は後のもので置き換え、
-/// 位置は最初に書かれた所のままにする（`get` が返す中身は `HashMap` のときと同じ）。
-#[derive(Default)]
-pub(crate) struct Manifest {
-    /// 書かれた順の項目。
-    items: Vec<ManifestItem>,
-    /// id から `items` の位置への索引。id の文字列はここだけに持つ。
-    index: HashMap<String, usize>,
-}
-
-impl Manifest {
-    /// 異なる id の数。
-    pub(crate) fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    /// 項目を足す。同じ id があれば、位置を保ったまま中身を置き換える。
-    pub(crate) fn insert(&mut self, id: String, item: ManifestItem) {
-        match self.index.get(&id) {
-            Some(&position) => self.items[position] = item,
-            None => {
-                self.index.insert(id, self.items.len());
-                self.items.push(item);
-            }
-        }
-    }
-
-    pub(crate) fn get(&self, id: &str) -> Option<&ManifestItem> {
-        self.index.get(id).map(|&position| &self.items[position])
-    }
-
-    pub(crate) fn contains_key(&self, id: &str) -> bool {
-        self.index.contains_key(id)
-    }
-
-    /// 表紙の項目。`cover-image` を持つ項目のうち書かれた順の最初のもの。
-    /// 無ければ、`<meta name="cover" content="id">` が指す項目。
-    /// `epub::open` と `lazy::epub_info` が同じ規則で選ぶための入口。
-    pub(crate) fn cover_item(&self, cover_meta_id: Option<&str>) -> Option<&ManifestItem> {
-        self.values()
-            .find(|item| {
-                item.properties
-                    .split_whitespace()
-                    .any(|p| p == "cover-image")
-            })
-            .or_else(|| cover_meta_id.and_then(|id| self.get(id)))
-    }
-
-    /// 目次の文書（`nav` を持つ項目のうち書かれた順の最初のもの）。
-    pub(crate) fn nav_item(&self) -> Option<&ManifestItem> {
-        self.values()
-            .find(|item| item.properties.split_whitespace().any(|p| p == "nav"))
-    }
-
-    /// 書かれた順の項目。
-    pub(crate) fn values(&self) -> impl Iterator<Item = &ManifestItem> {
-        self.items.iter()
-    }
-}
-
-impl std::ops::Index<&str> for Manifest {
-    type Output = ManifestItem;
-
-    fn index(&self, id: &str) -> &ManifestItem {
-        // 呼ぶ側は `contains_key` で確かめてから引く（`HashMap` の添字と同じ約束）。
-        &self.items[self.index[id]]
-    }
-}
-
-/// One spine item that is a chapter.
-pub(crate) struct SpineChapterEntry {
-    /// Archive path of the chapter document.
-    pub(crate) href: String,
-    pub(crate) idref: String,
-    pub(crate) linear: bool,
-    /// Position in the spine without the `itemref`s that name no manifest
-    /// item (see [`Chapter::spine_index`]).
-    pub(crate) spine_index: usize,
-}
-
-/// The chapters of a spine, with the rules both [`open`] and the lazy
-/// opening share: an `itemref` that names no manifest item is not part of
-/// the reading order and is not counted in `spine_index`; the item's
-/// fallback chain picks the document actually read; XHTML, DTBook, legacy
-/// HTML and SVG documents are chapters, other items (raster images, ...)
-/// are not.
-pub(crate) fn spine_chapter_entries<'a>(
-    opf_path: &str,
-    manifest: &Manifest,
-    spine: impl Iterator<Item = (&'a str, bool)>,
-) -> Vec<SpineChapterEntry> {
-    let mut out = Vec::new();
-    let known = spine.filter(|(idref, _)| manifest.contains_key(idref));
-    for (spine_index, (idref, linear)) in known.enumerate() {
-        let item = effective_item(manifest, &manifest[idref]);
-        if matches!(
-            item.media.as_str(),
-            "application/xhtml+xml"
-                | "application/x-dtbook+xml"
-                | "text/html"
-                | "text/x-oeb1-document"
-                // An SVG document in the spine is a chapter of its own
-                // (Hayate Reader reads it as one); its `<svg>` becomes
-                // one inline image.
-                | "image/svg+xml"
-        ) {
-            out.push(SpineChapterEntry {
-                href: resolve(opf_path, &item.href),
-                idref: idref.to_string(),
-                linear,
-                spine_index,
-            });
-        }
-    }
-    out
-}
-
-/// Media types this core can consume directly. Manifest items of
-/// other types are followed through their `fallback` chain.
-fn media_supported(media: &str) -> bool {
-    matches!(
-        media,
-        "application/xhtml+xml"
-            | "application/x-dtbook+xml"
-            | "text/html"
-            | "text/x-oeb1-document"
-            | "text/css"
-            | "application/x-dtbncx+xml"
-            | "application/smil+xml"
-            | "image/png"
-            | "image/jpeg"
-            | "image/gif"
-            | "image/webp"
-            | "image/svg+xml"
-    ) || media.starts_with("font/")
-        || media.starts_with("application/font")
-        || media.starts_with("application/x-font")
-        || media == "application/vnd.ms-opentype"
-}
-
-/// 項目から `fallback` をたどった鎖（先頭は項目自身）。たどるのは最大 16 回で、
-/// 循環と、manifest に無い id で止まる。
-fn fallback_chain<'a>(manifest: &'a Manifest, item: &'a ManifestItem) -> Vec<&'a ManifestItem> {
-    let mut chain: Vec<&ManifestItem> = vec![item];
-    let mut seen: Vec<&str> = Vec::new();
-    let mut current = item;
-    for _ in 0..16 {
-        let Some(next_id) = current.fallback.as_deref() else {
-            break;
-        };
-        if seen.contains(&next_id) {
-            break;
-        }
-        seen.push(next_id);
-        match manifest.get(next_id) {
-            Some(next) => {
-                chain.push(next);
-                current = next;
-            }
-            None => break,
-        }
-    }
-    chain
-}
-
-/// Follow a manifest item's fallback chain to the first item
-/// whose media type is supported. Cycle-safe, depth-capped.
-pub(crate) fn effective_item<'a>(
-    manifest: &'a Manifest,
-    item: &'a ManifestItem,
-) -> &'a ManifestItem {
-    // Walk the fallback chain once, collecting candidates.
-    let chain = fallback_chain(manifest, item);
-    // XHTML is richer than DTBook/OEB text: when a DTBook (or
-    // legacy HTML) item falls back to XHTML, prefer the XHTML.
-    if item.media != "application/xhtml+xml" {
-        if let Some(xhtml) = chain
-            .iter()
-            .find(|candidate| candidate.media == "application/xhtml+xml")
-        {
-            return xhtml;
-        }
-    }
-    chain
-        .into_iter()
-        .find(|candidate| media_supported(&candidate.media))
-        .unwrap_or(item)
-}
-
-/// 表紙の項目の、実際に使う項目。表紙は画像そのものが目的なので、
-/// `effective_item` の「XHTML の代替を優先する」規則（spine の文書向け）は当てず、
-/// 項目自身から `fallback` をたどって最初の対応する画像を返す。
-/// 鎖に画像が無ければ `effective_item` と同じ項目を返す。
-pub(crate) fn cover_effective_item<'a>(
-    manifest: &'a Manifest,
-    item: &'a ManifestItem,
-) -> &'a ManifestItem {
-    fallback_chain(manifest, item)
-        .into_iter()
-        .find(|candidate| {
-            matches!(
-                candidate.media.as_str(),
-                "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/svg+xml"
-            )
-        })
-        .unwrap_or_else(|| effective_item(manifest, item))
-}
-
-/// Parse `rendition:viewport` content (`width=1200, height=1600`).
-fn parse_viewport(value: &str) -> Option<(u32, u32)> {
-    let mut width = None;
-    let mut height = None;
-    for part in value.split(',') {
-        let (k, v) = part.split_once('=')?;
-        match k.trim() {
-            "width" => width = v.trim().parse().ok(),
-            "height" => height = v.trim().parse().ok(),
-            _ => {}
-        }
-    }
-    Some((width?, height?))
-}
-
 /// SHA-1 (FIPS 180-1), implemented locally to avoid a new
 /// dependency for one 20-byte key derivation.
 fn sha1(data: &[u8]) -> [u8; 20] {
@@ -1601,41 +795,11 @@ fn load_toc<R: Read + Seek>(
     spine_toc: Option<&str>,
     chapters: &[Chapter],
 ) -> (Vec<TocEntry>, Vec<TocEntry>, Vec<TocEntry>) {
-    let mut raw: Vec<(String, String, usize, Option<String>)> = Vec::new();
-    let mut landmarks_raw: Vec<(String, String, usize, Option<String>)> = Vec::new();
-    let mut page_list_raw: Vec<(String, String, usize, Option<String>)> = Vec::new();
-    let mut base_path = String::new();
-    let mut nav_base = String::new();
-
-    if let Some(item) = manifest.nav_item() {
-        let item = effective_item(manifest, item);
-        base_path = resolve(opf_path, &item.href);
-        nav_base = base_path.clone();
-        if let Ok(nav) = read_entry(zip, &base_path) {
-            raw = parse_nav(&nav);
-            landmarks_raw = parse_nav_typed(&nav, "landmarks");
-            page_list_raw = parse_nav_typed(&nav, "page-list");
-        }
-    }
-    if raw.is_empty() {
-        let ncx_item = spine_toc.and_then(|id| manifest.get(id)).or_else(|| {
-            manifest
-                .values()
-                .find(|i| i.media == "application/x-dtbncx+xml")
-        });
-        if let Some(item) = ncx_item {
-            let item = effective_item(manifest, item);
-            base_path = resolve(opf_path, &item.href);
-            if let Ok(ncx) = read_entry(zip, &base_path) {
-                raw = parse_ncx(&ncx);
-            }
-        }
-    }
-
+    let source = read_toc_source(zip, opf_path, manifest, spine_toc);
     (
-        resolve_entries(raw, &base_path, chapters),
-        resolve_entries(landmarks_raw, &nav_base, chapters),
-        resolve_entries(page_list_raw, &nav_base, chapters),
+        resolve_entries(source.toc, &source.toc_base, chapters),
+        resolve_entries(source.landmarks, &source.nav_base, chapters),
+        resolve_entries(source.page_list, &source.nav_base, chapters),
     )
 }
 
@@ -1651,54 +815,21 @@ pub(crate) fn resolve_toc_entries(
 
 /// Resolve raw (label, href, level) entries against chapters,
 /// computing fragment char offsets.
-fn resolve_entries(
-    mut raw: Vec<(String, String, usize, Option<String>)>,
-    base_path: &str,
-    chapters: &[Chapter],
-) -> Vec<TocEntry> {
-    raw.truncate(MAX_TOC_ENTRIES);
+fn resolve_entries(raw: Vec<RawTocEntry>, base_path: &str, chapters: &[Chapter]) -> Vec<TocEntry> {
+    let hrefs: Vec<&str> = chapters.iter().map(|c| c.href.as_str()).collect();
     // Anchor offsets per chapter, computed lazily only for chapters the
     // entries actually point into with a fragment.
     let mut anchors_cache: HashMap<usize, HashMap<String, usize>> = HashMap::new();
-    raw.into_iter()
-        .map(|(label, href, level, epub_type)| {
-            let (path_part, fragment) = match href.split_once('#') {
-                Some((p, f)) => (p.to_string(), Some(percent_decode(f))),
-                None => (href.clone(), None),
-            };
-            let resolved = match url_scheme(&path_part) {
-                // Allowed external schemes pass through raw;
-                // dangerous ones (javascript:, file:, data:, ...)
-                // are dropped to an empty href.
-                Some(scheme) if scheme_allowed(&scheme) => path_part,
-                Some(_) => String::new(),
-                None if path_part.is_empty() => base_path.to_string(),
-                None => resolve(base_path, &path_part),
-            };
-            let chapter_index = chapters.iter().position(|c| c.href == resolved);
-            let char_offset = match (chapter_index, &fragment) {
-                (Some(ci), Some(frag)) => anchors_cache
-                    .entry(ci)
-                    .or_insert_with(|| {
-                        // 行き先に要るのは id の文字位置だけなので、本文や意味情報を作らない軽い解析を使う。
-                        parse_chapter_anchors(&chapters[ci].xhtml, &chapters[ci].href)
-                    })
-                    .get(frag)
-                    .copied(),
-                (Some(_), None) => Some(0),
-                _ => None,
-            };
-            TocEntry {
-                label,
-                href: resolved,
-                fragment,
-                level,
-                chapter_index,
-                char_offset: char_offset.map(CharOffset),
-                epub_type,
-            }
-        })
-        .collect()
+    resolve_toc(raw, base_path, &hrefs, &mut |ci, frag| {
+        anchors_cache
+            .entry(ci)
+            .or_insert_with(|| {
+                // 行き先に要るのは id の文字位置だけなので、本文や意味情報を作らない軽い解析を使う。
+                parse_chapter_anchors(&chapters[ci].xhtml, &chapters[ci].href)
+            })
+            .get(frag)
+            .copied()
+    })
 }
 
 /// Resolve EPUB 2 guide references against chapters.
@@ -1725,7 +856,7 @@ fn resolve_guide(
 
 /// Parse a SMIL clock value (`1:02:03.5`, `02:03.5`, `12.5s`,
 /// `500ms`, `2min`, `1h`) into milliseconds.
-fn parse_clock_ms(value: &str) -> Option<u64> {
+pub(crate) fn parse_clock_ms(value: &str) -> Option<u64> {
     let v = value.trim();
     if let Some(n) = v.strip_suffix("ms") {
         return n.trim().parse::<f64>().ok().map(|n| n.max(0.0) as u64);
@@ -2010,180 +1141,6 @@ fn extract_css_url(statement: &str) -> Option<String> {
     } else {
         Some(url.to_string())
     }
-}
-
-/// Parse an EPUB 3 nav document: the `epub:type="toc"` nav (or the
-/// first nav), nested `ol`/`li`/`a`. Returns (label, href, level).
-fn parse_nav(xhtml: &str) -> Vec<(String, String, usize, Option<String>)> {
-    // Pick the toc nav region when several navs exist.
-    let region = nav_region(xhtml).unwrap_or(xhtml);
-    parse_nav_entries(region)
-}
-
-fn parse_nav_entries(region: &str) -> Vec<(String, String, usize, Option<String>)> {
-    let mut entries = Vec::new();
-    let mut ol_depth = 0usize;
-    let mut link: Option<(String, String, Option<String>)> = None; // (href, label, epub:type)
-    let mut rest = region;
-    while let Some(lt) = rest.find('<') {
-        let (text, tail) = rest.split_at(lt);
-        if let Some((_, label, _)) = &mut link {
-            label.push_str(&decode_entities(text));
-        }
-        let Some(gt) = tail.find('>') else { break };
-        let tag = &tail[1..gt];
-        rest = &tail[gt + 1..];
-        let closing = tag.starts_with('/');
-        let name: String = tag
-            .trim_start_matches('/')
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric())
-            .collect::<String>()
-            .to_ascii_lowercase();
-        match name.as_str() {
-            "ol" | "ul" => {
-                if closing {
-                    ol_depth = ol_depth.saturating_sub(1);
-                } else if !tag.ends_with('/') {
-                    ol_depth += 1;
-                }
-            }
-            "a" => {
-                if closing {
-                    if let Some((href, label, epub_type)) = link.take() {
-                        let label = collapse_ws(&label);
-                        if !href.is_empty() && !label.is_empty() && entries.len() < MAX_TOC_ENTRIES
-                        {
-                            entries.push((label, href, ol_depth.saturating_sub(1), epub_type));
-                        }
-                    }
-                } else if let Some(href) = tag_attr(tag, "href") {
-                    link = Some((
-                        decode_entities(&href),
-                        String::new(),
-                        tag_attr(tag, "epub:type"),
-                    ));
-                }
-            }
-            _ => {}
-        }
-    }
-    entries
-}
-
-/// Slice out the `<nav epub:type="toc">...</nav>` region if present.
-fn nav_region(xhtml: &str) -> Option<&str> {
-    nav_region_typed(xhtml, "toc").or_else(|| {
-        // Fall back to the first nav of any type.
-        let start = xhtml.find("<nav")?;
-        let end = xhtml[start..]
-            .find("</nav>")
-            .map(|e| start + e + "</nav>".len())
-            .unwrap_or(xhtml.len());
-        Some(&xhtml[start..end])
-    })
-}
-
-/// Slice out the nav region whose `epub:type` contains `kind`
-/// (`toc`, `landmarks`, `page-list`).
-fn nav_region_typed<'a>(xhtml: &'a str, kind: &str) -> Option<&'a str> {
-    let mut search_from = 0;
-    while let Some(pos) = xhtml[search_from..].find("<nav") {
-        let start = search_from + pos;
-        let Some(gt) = xhtml[start..].find('>') else {
-            break;
-        };
-        let open_tag = &xhtml[start..start + gt];
-        let end = xhtml[start..]
-            .find("</nav>")
-            .map(|e| start + e + "</nav>".len())
-            .unwrap_or(xhtml.len());
-        if tag_attr(open_tag, "epub:type")
-            .map(|t| t.split_whitespace().any(|x| x == kind))
-            .unwrap_or(false)
-        {
-            return Some(&xhtml[start..end]);
-        }
-        search_from = end;
-    }
-    None
-}
-
-/// Parse a typed nav (`landmarks` / `page-list`); empty when the
-/// nav document has no such section.
-fn parse_nav_typed(xhtml: &str, kind: &str) -> Vec<(String, String, usize, Option<String>)> {
-    match nav_region_typed(xhtml, kind) {
-        Some(region) => parse_nav_entries(region),
-        None => Vec::new(),
-    }
-}
-
-/// Parse an EPUB 2 NCX: nested `navPoint` under `navMap`.
-fn parse_ncx(ncx: &str) -> Vec<(String, String, usize, Option<String>)> {
-    // Stack of open navPoints: (open sequence, label, href, level).
-    // Entries close child-first, so sort by open sequence at the end
-    // to restore document order.
-    let mut stack: Vec<(usize, Option<String>, Option<String>, usize)> = Vec::new();
-    let mut done: Vec<(usize, String, String, usize)> = Vec::new();
-    let mut seq = 0usize;
-    let mut in_text = false;
-    let mut rest = ncx;
-    while let Some(lt) = rest.find('<') {
-        let (text, tail) = rest.split_at(lt);
-        if in_text {
-            if let Some((_, label, _, _)) = stack.last_mut() {
-                let decoded = decode_entities(text);
-                match label {
-                    Some(l) => l.push_str(&decoded),
-                    None => *label = Some(decoded),
-                }
-            }
-        }
-        let Some(gt) = tail.find('>') else { break };
-        let tag = &tail[1..gt];
-        rest = &tail[gt + 1..];
-        let closing = tag.starts_with('/');
-        let name: String = tag
-            .trim_start_matches('/')
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric())
-            .collect::<String>()
-            .to_ascii_lowercase();
-        match name.as_str() {
-            "navpoint" => {
-                if closing {
-                    if let Some((seq, label, href, level)) = stack.pop() {
-                        if let (Some(label), Some(href)) = (label, href) {
-                            let label = collapse_ws(&label);
-                            if !label.is_empty() && !href.is_empty() {
-                                done.push((seq, label, href, level));
-                            }
-                        }
-                    }
-                } else if !tag.ends_with('/') && stack.len() < MAX_ELEMENT_DEPTH {
-                    let level = stack.len();
-                    stack.push((seq, None, None, level));
-                    seq += 1;
-                }
-            }
-            "text" => in_text = !closing,
-            "content" if !closing => {
-                if let (Some(src), Some((_, _, href, _))) = (tag_attr(tag, "src"), stack.last_mut())
-                {
-                    *href = Some(decode_entities(&src));
-                }
-            }
-            _ => {}
-        }
-    }
-    done.sort_by_key(|(seq, _, _, _)| *seq);
-    done.into_iter()
-        .map(|(_, label, href, level)| (label, href, level, None))
-        .collect()
-}
-
-fn collapse_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
