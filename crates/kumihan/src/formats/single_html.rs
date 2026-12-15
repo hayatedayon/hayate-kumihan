@@ -6,10 +6,12 @@ use super::*;
 /// Open a single HTML/XHTML file. `<style>` content becomes the
 /// book stylesheet; scripts are never run (the layout parser
 /// drops script bodies, as with EPUB).
+#[cfg(feature = "web")]
 pub(crate) fn open_html(path: &Path) -> Result<Book> {
     crate::book::guard(|| open_html_unguarded(path))
 }
 
+#[cfg(feature = "web")]
 pub(crate) fn open_html_unguarded(path: &Path) -> Result<Book> {
     let bytes = read_capped(path)?;
     // Honour a declared <meta charset> / http-equiv charset in
@@ -37,7 +39,8 @@ pub fn parse_html_book(html: &str, title_hint: &str) -> Result<Book> {
     crate::book::guard(|| Ok(html_book(html, title_hint)))
 }
 
-fn html_book(html: &str, title_hint: &str) -> Book {
+/// The book [`Book::from_html`] returns, before the guard.
+pub(crate) fn html_book(html: &str, title_hint: &str) -> Book {
     let lower = html.to_ascii_lowercase();
     let extract = |tag: &str| -> Option<String> {
         let open = format!("<{tag}");

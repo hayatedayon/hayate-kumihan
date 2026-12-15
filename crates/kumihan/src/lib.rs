@@ -49,14 +49,29 @@
 //!
 //! # Features
 //!
-//! Cargo features that are on by default and can be turned off with
-//! `default-features = false` to leave out their dependencies:
+//! Each format has a Cargo feature that puts its parser in the build. The
+//! default is `epub`, `aozora` (Aozora Bunko and plain text, and the kind of a
+//! `.zip`), `comic` (CBZ and CBT), `svg` and `regex`. The rest are off until you
+//! ask for them, and `full` turns on all of them:
 //!
+//! - `cb7`: comic archives in 7z (the `sevenz-rust2` crate); it turns on `comic`.
 //! - `pdf`: PDF (the `lopdf` crate).
-//! - `cb7`: comic archives in 7z (the `sevenz-rust2` crate).
+//! - `mobi`: MOBI, AZW, PRC and PDB.
+//! - `kfx`: KFX.
+//! - `fb2`: FB2 and FBZ.
+//! - `documents`: DOCX, ODT, RTF and XPS.
+//! - `web`: HTML files, MHTML, WARC and WebPub.
+//! - `markup`: Markdown, reStructuredText, Org, AsciiDoc and TeX.
 //!
-//! With a feature off, opening such a file is an
-//! [`ErrorKind::Unsupported`] error.
+//! `svg` draws SVG images and the SVG in a chapter (the `resvg` crate), and
+//! `regex` searches with regular expressions (the `regex` crate). The modules `cfi`, `notes`, `lazy` and
+//! `media_overlay` belong to `epub`, so a build with `aozora` and without `epub`
+//! has no EPUB CFI.
+//!
+//! With a feature off, `Format` still has its variant and the functions still
+//! exist: opening such a file is an [`ErrorKind::Unsupported`] error that names
+//! the feature, drawing an SVG leaves it out, and a regular-expression search
+//! returns [`SearchError::InvalidRegex`].
 //!
 //! # Threads
 //!
@@ -68,38 +83,84 @@
 
 #![warn(missing_docs)]
 #![warn(clippy::exhaustive_structs, clippy::exhaustive_enums)]
+// 形式や機能の feature を一部だけ有効にしたビルドでは、無効な feature の形式だけが使う部品は
+// 使われないまま残る。使われない部品の検査は、全部を有効にした（`full`）ビルドで行う。
+#![cfg_attr(not(feature = "full"), allow(dead_code, unused_imports))]
 
+// Items that need the `zip` crate, which only the formats kept in a ZIP bring in.
+macro_rules! cfg_zip {
+    ($($item:item)*) => {
+        $(
+            #[cfg(any(
+                feature = "epub",
+                feature = "comic",
+                feature = "aozora",
+                feature = "kfx",
+                feature = "fb2",
+                feature = "documents",
+                feature = "web"
+            ))]
+            $item
+        )*
+    };
+}
+
+// Items that need the `quick-xml` crate, which only the formats written in XML bring in.
+macro_rules! cfg_xml {
+    ($($item:item)*) => {
+        $(
+            #[cfg(any(
+                feature = "epub",
+                feature = "comic",
+                feature = "aozora",
+                feature = "fb2",
+                feature = "documents"
+            ))]
+            $item
+        )*
+    };
+}
+
+#[cfg(feature = "aozora")]
 mod aozora;
 pub mod assist;
 pub mod book;
 pub mod cache;
+#[cfg(feature = "epub")]
 pub mod cfi;
 mod color;
+#[cfg(feature = "comic")]
 mod comic;
 pub mod contents;
 pub mod cover;
 mod css;
 pub mod display;
+#[cfg(feature = "documents")]
 mod documents;
+#[cfg(feature = "epub")]
 mod epub;
 mod error;
 pub mod fixed_layout;
 pub mod fonts;
 pub mod formats;
 mod html;
+mod image;
+#[cfg(feature = "kfx")]
 mod kfx;
 mod layout;
+#[cfg(feature = "epub")]
 pub mod lazy;
 mod limits;
 mod location;
+#[cfg(feature = "epub")]
 pub mod media_overlay;
+#[cfg(feature = "mobi")]
 mod mobi;
+#[cfg(feature = "epub")]
 pub mod notes;
+#[cfg(feature = "epub")]
 mod package;
 #[cfg(feature = "pdf")]
-mod pdf;
-#[cfg(not(feature = "pdf"))]
-#[path = "pdf_disabled.rs"]
 mod pdf;
 pub mod reading;
 pub mod search;
@@ -148,6 +209,7 @@ mod test_scaling_check {
 }
 #[cfg(test)]
 mod test_vectors;
+mod text_decode;
 #[cfg(test)]
 mod text_float_tests;
 mod whitespace;
@@ -167,9 +229,11 @@ pub use location::{BookPosition, CharOffset, TextRange, Utf16Offset};
 pub use search::{SearchHit, SearchOptions};
 
 // Names the crate's own modules reach as `crate::Name`.
+#[cfg(feature = "epub")]
+#[allow(unused_imports)]
+use notes::{Footnote, NoteKind, NoteReference};
 #[allow(unused_imports)]
 use {
-    aozora::{decode_text_bytes, open_aozora, parse_aozora_text},
     book::{
         AccessibilityMetadata, Cover, Creator, FixedLayoutImage, FixedLayoutPage, GuideEntry,
         ImageInfo, MediaOverlay, OverlayClip, PageProgressionDirection, PageSpreadSide,
@@ -185,17 +249,17 @@ use {
         ClipCoord, ClipPath, DecodedImage, DisplayEffects, FilterFn, Gradient, GradientKind,
         ImageId, ImageMeta, Shadow, Transform,
     },
-    epub::{list_renditions, open_with_options},
     fixed_layout::{
         fixed_layout_single_page, fixed_layout_spread_page, fixed_layout_spread_pages,
         FixedPagePlacement, FixedSpread, FixedSpreadOptions,
     },
+    formats::{list_renditions, open_with_options},
     html::{
         chapter_plain_text, parse_chapter, Block, ElemRef, ElemSummary, Inline, InlineContext,
         ParsedChapter, SemanticEntry,
     },
-    notes::{Footnote, NoteKind, NoteReference},
     search::{search_book, search_book_each, SearchError},
+    text_decode::decode_text_bytes,
 };
 
 use std::path::Path;
@@ -770,7 +834,7 @@ impl Engine {
     /// Open a book from a file, and register the fonts it embeds. The format is chosen by the extension of `path` ([`Format::from_path`]); an extension that is not known is an [`ErrorKind::Unsupported`] error. Errors are [`Error`]s; a malformed book never panics.
     pub fn open_book(&mut self, path: impl AsRef<Path>) -> book::Result<Book> {
         formats::check_text_book_size(path.as_ref(), self.limits.max_text_bytes())?;
-        let book = epub::open(path.as_ref())?;
+        let book = formats::open(path.as_ref())?;
         self.load_embedded_fonts_guarded(&book)?;
         Ok(book)
     }
@@ -793,7 +857,7 @@ impl Engine {
         options: &OpenOptions,
     ) -> book::Result<Book> {
         formats::check_text_book_size(path.as_ref(), self.limits.max_text_bytes())?;
-        let book = epub::open_with_options(path.as_ref(), options)?;
+        let book = formats::open_with_options(path.as_ref(), options)?;
         self.load_embedded_fonts_guarded(&book)?;
         Ok(book)
     }
@@ -2150,7 +2214,7 @@ mod tests {
     }
 
     #[test]
-    fn search_options_case_width_regex() {
+    fn search_options_case_and_width() {
         let book = book_with(
             "<html><body><p>ＡＢＣとabcとｶﾞﾝﾊﾞﾙとガンバル。第3章と第12章。</p></body></html>",
         );
@@ -2192,6 +2256,14 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].char_offset, CharOffset(0));
         assert_eq!(hits[0].char_len, 3);
+    }
+
+    #[cfg(feature = "regex")]
+    #[test]
+    fn search_options_regex() {
+        let book = book_with(
+            "<html><body><p>ＡＢＣとabcとｶﾞﾝﾊﾞﾙとガンバル。第3章と第12章。</p></body></html>",
+        );
         // Regex.
         let opts = SearchOptions {
             regex: true,
@@ -2207,6 +2279,22 @@ mod tests {
         ));
         // Empty regex matches are skipped.
         assert_eq!(search_book(&book, "x*", &opts).unwrap().len(), 0);
+    }
+
+    #[cfg(not(feature = "regex"))]
+    #[test]
+    fn a_regex_search_without_the_feature_is_refused() {
+        let book = book_with(
+            "<html><body><p>ＡＢＣとabcとｶﾞﾝﾊﾞﾙとガンバル。第3章と第12章。</p></body></html>",
+        );
+        let opts = SearchOptions {
+            regex: true,
+            ..Default::default()
+        };
+        match search_book(&book, "第[0-9]+章", &opts) {
+            Err(SearchError::InvalidRegex(message)) => assert!(message.contains("`regex`")),
+            other => panic!("expected the feature to be named, got {other:?}"),
+        }
     }
 
     #[test]
@@ -4584,6 +4672,7 @@ mod fuzz_tests {
         @media print { p { margin: 1em; } }
     "#;
 
+    #[cfg(feature = "aozora")]
     #[test]
     fn stricter_limits_bound_the_cache_and_text_books() {
         let chapter = |n: usize| Chapter {
@@ -4612,14 +4701,14 @@ mod fuzz_tests {
         assert_eq!(engine.limits().max_cached_chapters(), 1);
         // a text book above the limit is refused, one below it is not
         let err = engine
-            .open_bytes(b"# 0123456789", Format::Markdown)
+            .open_bytes(b"# 0123456789", Format::Aozora)
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::LimitExceeded);
-        assert!(engine.open_bytes(b"# a", Format::Markdown).is_ok());
+        assert!(engine.open_bytes(b"# a", Format::Aozora).is_ok());
         // the same limit holds when the book is opened by path
         let dir = std::env::temp_dir().join(format!("hayate-text-limit-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let (big, small) = (dir.join("big.md"), dir.join("small.md"));
+        let (big, small) = (dir.join("big.txt"), dir.join("small.txt"));
         std::fs::write(&big, "# 0123456789").unwrap();
         std::fs::write(&small, "# a").unwrap();
         type Opener = fn(&mut Engine, &std::path::Path) -> Result<Book>;
@@ -4639,15 +4728,18 @@ mod fuzz_tests {
         std::fs::remove_file(&small).ok();
         std::fs::remove_dir(&dir).ok();
         // PDF and PDB bytes get the size limit the path side has
-        let too_big_pdb = vec![0u8; 128 * 1024 * 1024 + 1];
-        assert_eq!(
-            engine
-                .open_bytes(&too_big_pdb, Format::Pdb)
-                .unwrap_err()
-                .kind(),
-            ErrorKind::LimitExceeded
-        );
-        drop(too_big_pdb);
+        // (without the `mobi` feature a PDB is `Unsupported` whatever its size)
+        #[cfg(feature = "mobi")]
+        {
+            let too_big_pdb = vec![0u8; 128 * 1024 * 1024 + 1];
+            assert_eq!(
+                engine
+                    .open_bytes(&too_big_pdb, Format::Pdb)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::LimitExceeded
+            );
+        }
         // (without the `pdf` feature a PDF is `Unsupported` whatever its size)
         #[cfg(feature = "pdf")]
         {
@@ -5801,6 +5893,7 @@ mod coverage_tests {
     /// A panic inside an open or layout entry point becomes an error
     /// (open) or an empty result plus a message (layout), not an
     /// unwind into the host.
+    #[cfg(feature = "aozora")]
     #[test]
     fn panics_at_entry_points_become_errors() {
         let dir = std::env::temp_dir().join(format!("hayate-panic-test-{}", std::process::id()));
@@ -5908,11 +6001,13 @@ mod coverage_tests {
     #[test]
     fn public_functions_that_read_a_book_return_instead_of_panicking() {
         use crate::assist::{accessibility_tree, dictionary_lookup, ruby_readings};
+        #[cfg(feature = "epub")]
         use crate::cfi::{cfi_for_position, cfi_for_position_with_text_assertion, CfiRange};
         use crate::contents::{
             book_images, book_links, book_stats, external_links, image_only_chapters,
             is_image_only_chapter,
         };
+        #[cfg(feature = "epub")]
         use crate::notes::{footnote_for_href, footnotes, note_references};
         use crate::reading::{bookmark_heading, dictionary_context, page_excerpt, page_labels};
         use crate::speech::{book_ssml, chapter_ssml, speech_segments};
@@ -5930,28 +6025,34 @@ mod coverage_tests {
         let _ = html::parse_chapter(&chapter.xhtml, &chapter.href);
         let _ = search_book(&book, "本文", &options);
         let _ = search_book(&book, "本.", &regex);
-        let _ = footnotes(&book);
-        let _ = note_references(&book);
-        let _ = footnote_for_href(&book, "c.xhtml#a");
+        #[cfg(feature = "epub")]
+        {
+            let _ = footnotes(&book);
+            let _ = note_references(&book);
+            let _ = footnote_for_href(&book, "c.xhtml#a");
+        }
         let _ = book_stats(&book);
         let _ = book_links(&book);
         let _ = external_links(&book);
         let _ = book_images(&book);
         let _ = is_image_only_chapter(&book, 0);
         let _ = image_only_chapters(&book);
-        let _ = cfi_for_position(&book, 0, CharOffset(1));
-        let _ = cfi_for_position_with_text_assertion(&book, 0, CharOffset(1), 3);
-        let _ = CfiRange {
-            start: BookPosition {
-                chapter_index: 0,
-                char_offset: CharOffset(0),
-            },
-            end: BookPosition {
-                chapter_index: 0,
-                char_offset: CharOffset(2),
-            },
+        #[cfg(feature = "epub")]
+        {
+            let _ = cfi_for_position(&book, 0, CharOffset(1));
+            let _ = cfi_for_position_with_text_assertion(&book, 0, CharOffset(1), 3);
+            let _ = CfiRange {
+                start: BookPosition {
+                    chapter_index: 0,
+                    char_offset: CharOffset(0),
+                },
+                end: BookPosition {
+                    chapter_index: 0,
+                    char_offset: CharOffset(2),
+                },
+            }
+            .chapter_ranges(&book);
         }
-        .chapter_ranges(&book);
         let _ = accessibility_tree(&book, 0);
         let _ = ruby_readings(&book, 0);
         let _ = speech_segments(&book, 0);
@@ -5971,7 +6072,7 @@ mod coverage_tests {
     /// 公開関数を足したら、ここに加えて同じ入口を通す。
     #[test]
     fn functions_that_read_a_book_start_inside_a_guard() {
-        let sources: [(&str, &str); 19] = [
+        let sources: [(&str, &str); 20] = [
             ("book.rs", include_str!("book.rs")),
             ("html.rs", include_str!("html.rs")),
             ("search.rs", include_str!("search.rs")),
@@ -5992,6 +6093,7 @@ mod coverage_tests {
             ("formats/markup.rs", include_str!("formats/markup.rs")),
             ("aozora/mod.rs", include_str!("aozora/mod.rs")),
             ("aozora/text.rs", include_str!("aozora/text.rs")),
+            ("text_decode.rs", include_str!("text_decode.rs")),
             ("lazy.rs", include_str!("lazy.rs")),
             ("speech.rs", include_str!("speech.rs")),
         ];
@@ -6036,12 +6138,13 @@ mod coverage_tests {
             ("cover.rs", "cover_thumbnail_png"),
             ("cover.rs", "page_thumbnail_png"),
             ("cover.rs", "image_thumbnail_png"),
+            ("book.rs", "from_html"),
             ("formats/single_html.rs", "parse_html_book"),
             ("formats/markdown.rs", "parse_markdown_book"),
             ("formats/fb2.rs", "parse_fb2_book"),
             ("formats/markup.rs", "parse_markup_book"),
             ("aozora/mod.rs", "parse_aozora_text"),
-            ("aozora/text.rs", "decode_text_bytes"),
+            ("text_decode.rs", "decode_text_bytes"),
             ("lazy.rs", "load_chapter_xhtml"),
         ];
         for (file, name) in guarded {

@@ -1,6 +1,11 @@
 # cargo-deny: https://embarkstudios.github.io/cargo-deny/
 # 手元では `cargo deny check` で動かす。
 
+[graph]
+# 任意の依存（feature の後ろの `lopdf`・`sevenz-rust2`・`resvg`・`regex`）も、feature を
+# 有効にしたときに入るので、全部を有効にした依存の木を調べる。
+all-features = true
+
 [advisories]
 # 保守されていないクレートは、このワークスペースが直接頼るものだけ知らせる。間接の
 # もの（例: cosmic-text 経由の ttf-parser）はここからは置き換えられない。脆弱性は

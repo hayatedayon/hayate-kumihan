@@ -1,5 +1,6 @@
 // ---- markup_inline: 深さと作業量の上限を置く前の実装と、普通の入力で同じ出力になること ----
 
+#[cfg(feature = "markup")]
 fn markup_inline_reference(text: &str, kind: MarkupKind) -> String {
     let mut out = String::new();
     let chars: Vec<char> = text.chars().collect();
@@ -72,6 +73,7 @@ fn markup_inline_reference(text: &str, kind: MarkupKind) -> String {
     out
 }
 
+#[cfg(feature = "markup")]
 #[test]
 fn markup_inline_matches_the_reference_on_small_inputs() {
     // 記号の組み合わせを総当たりする（長さ 8 まで、約 8 万通り）。
@@ -122,6 +124,7 @@ fn markup_inline_matches_the_reference_on_small_inputs() {
     }
 }
 
+#[cfg(feature = "markup")]
 #[test]
 fn tex_commands_use_the_matching_brace() {
     let tex = |t: &str| markup_inline(t, MarkupKind::Tex);
@@ -137,6 +140,7 @@ fn tex_commands_use_the_matching_brace() {
     assert_eq!(tex(r"\textbf{閉じない"), "{閉じない");
 }
 
+#[cfg(feature = "markup")]
 #[test]
 fn nested_tex_commands_stay_linear() {
     crate::test_scaling::assert_not_quadratic("入れ子の TeX の命令", 10_000, |depth| {
@@ -152,6 +156,7 @@ fn nested_tex_commands_stay_linear() {
     assert!(out.len() < begins.len() * 8, "{} バイト", out.len());
 }
 
+#[cfg(feature = "mobi")]
 #[test]
 fn pml_meta_value_cut_inside_a_multibyte_char_does_not_panic() {
     // 8192 バイトの上限が 3 バイト文字の途中に当たる。
@@ -163,6 +168,7 @@ fn pml_meta_value_cut_inside_a_multibyte_char_does_not_panic() {
     );
 }
 
+#[cfg(feature = "comic")]
 #[test]
 fn cbt_tar_comic_and_gzip() {
     // Self-generated tar with ComicInfo + two pages.
@@ -216,6 +222,7 @@ fn cbt_tar_comic_and_gzip() {
     assert!(parse_cbt_book(b"not a tar", Path::new("x.cbt")).is_err());
 }
 
+#[cfg(feature = "mobi")]
 #[test]
 fn ereader_pdb_pml_book() {
     // Self-generated DRM-free eReader PDB: zlib PML text,
@@ -299,8 +306,9 @@ fn ereader_pdb_pml_book() {
     assert!(parse_pdb_book(&drm, "hint").is_err());
 }
 
+#[cfg(feature = "fb2")]
 #[test]
-fn fbz_webpub_and_markup_books() {
+fn fbz_book() {
     let dir = std::env::temp_dir().join("hayate-formats-test2");
     std::fs::create_dir_all(&dir).unwrap();
     // FBZ: zip holding one .fb2.
@@ -314,6 +322,13 @@ fn fbz_webpub_and_markup_books() {
     );
     let book = open_fbz(&fbz).unwrap();
     assert_eq!(book.title, "自前FBZ");
+}
+
+#[cfg(feature = "web")]
+#[test]
+fn webpub_book() {
+    let dir = std::env::temp_dir().join("hayate-formats-test2");
+    std::fs::create_dir_all(&dir).unwrap();
 
     // WebPub: manifest + XHTML chapter + cover.
     let webpub = dir.join("book.webpub");
@@ -337,7 +352,11 @@ fn fbz_webpub_and_markup_books() {
     assert!(book.vertical);
     assert_eq!(book.toc.len(), 1);
     assert!(book.cover.is_some());
+}
 
+#[cfg(feature = "markup")]
+#[test]
+fn lightweight_markup_books() {
     // Lightweight markup dialects.
     let rst = parse_markup_book(
         "題名\n====\n\n第一章\n------\n\n本文**太字**です。\n\n- 一つ\n- 二つ\n",
@@ -377,19 +396,31 @@ use super::*;
 
 #[test]
 fn open_bytes_reads_each_format_from_memory() {
-    let md = open_bytes(b"# Heading\n\nBody.", Format::Markdown).unwrap();
-    assert!(!md.chapters.is_empty());
-    let html = open_bytes(
-        "<html><body><p>本文</p></body></html>".as_bytes(),
-        Format::Html,
-    )
-    .unwrap();
-    assert!(html.chapters[0].xhtml.contains("本文"));
-    let aozora = open_bytes("題名\n著者\n\n本文です。".as_bytes(), Format::Aozora).unwrap();
-    assert!(!aozora.chapters.is_empty());
-    let mobi = include_bytes!("../../tests/fixtures/sample.mobi");
-    let from_memory = open_bytes(mobi, Format::Mobi).unwrap();
-    assert!(!from_memory.chapters.is_empty());
+    #[cfg(feature = "markup")]
+    {
+        let md = open_bytes(b"# Heading\n\nBody.", Format::Markdown).unwrap();
+        assert!(!md.chapters.is_empty());
+    }
+    #[cfg(feature = "web")]
+    {
+        let html = open_bytes(
+            "<html><body><p>本文</p></body></html>".as_bytes(),
+            Format::Html,
+        )
+        .unwrap();
+        assert!(html.chapters[0].xhtml.contains("本文"));
+    }
+    #[cfg(feature = "aozora")]
+    {
+        let aozora = open_bytes("題名\n著者\n\n本文です。".as_bytes(), Format::Aozora).unwrap();
+        assert!(!aozora.chapters.is_empty());
+    }
+    #[cfg(feature = "mobi")]
+    {
+        let mobi = include_bytes!("../../tests/fixtures/sample.mobi");
+        let from_memory = open_bytes(mobi, Format::Mobi).unwrap();
+        assert!(!from_memory.chapters.is_empty());
+    }
     // Wrong format for the bytes: an error, not a panic.
     assert!(open_bytes(b"plain text", Format::Mobi).is_err());
     assert!(open_bytes(b"plain text", Format::Epub).is_err());
@@ -534,6 +565,7 @@ fn html_book_title_style_toc() {
     assert!(book.toc[1].char_offset.unwrap() > CharOffset(0));
 }
 
+#[cfg(feature = "markup")]
 #[test]
 fn markdown_book_blocks_and_inline() {
     let book = parse_markdown_book(
@@ -551,6 +583,7 @@ fn markdown_book_blocks_and_inline() {
 }
 
 /// 章の本文を組み、`<hr>` の罫線（細い長方形）の数と、本文の文字を返す。
+#[cfg(any(feature = "markup", feature = "mobi"))]
 fn rules_and_text(book: &Book) -> (usize, String) {
     let pages = crate::Engine::new()
         .layout(book, &crate::LayoutSettings::default())
@@ -571,6 +604,7 @@ fn rules_and_text(book: &Book) -> (usize, String) {
     (rules, text)
 }
 
+#[cfg(feature = "markup")]
 #[test]
 fn markdown_thematic_breaks_are_rules_that_add_no_characters() {
     for rule in ["---", "***", "___"] {
@@ -587,6 +621,7 @@ fn markdown_thematic_breaks_are_rules_that_add_no_characters() {
     }
 }
 
+#[cfg(feature = "mobi")]
 #[test]
 fn pml_rule_commands_are_rules_that_add_no_characters() {
     for command in ["\\p", "\\w=\"50%\""] {
@@ -610,6 +645,7 @@ fn pml_rule_commands_are_rules_that_add_no_characters() {
     }
 }
 
+#[cfg(feature = "fb2")]
 #[test]
 fn fb2_book_sections_and_metadata() {
     let xml = r##"<?xml version="1.0" encoding="utf-8"?>
@@ -632,6 +668,7 @@ fn fb2_book_sections_and_metadata() {
     assert!(book.images.contains_key("cover.jpg"));
 }
 
+#[cfg(feature = "mobi")]
 #[test]
 fn palmdoc_pdb_book() {
     // Self-generated PalmDOC PDB: uncompressed and
@@ -691,6 +728,7 @@ fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
     zip.finish().unwrap();
 }
 
+#[cfg(all(feature = "aozora", feature = "comic"))]
 #[test]
 fn zip_aozora_with_illustration_and_comic_fallback() {
     let dir = std::env::temp_dir().join("hayate-formats-test");
@@ -729,6 +767,7 @@ fn zip_aozora_with_illustration_and_comic_fallback() {
 
 /// `.zip` の見分けは、Hayate Reader・Hayate Library と共有する見本
 /// (`tests/vectors/zip-kind.json`) どおり。
+#[cfg(feature = "aozora")]
 #[test]
 fn a_zip_is_told_apart_the_shared_way() {
     use crate::test_vectors::{array, string, vectors, zip_entries};
@@ -781,6 +820,7 @@ fn a_zip_is_told_apart_the_shared_way() {
     std::fs::remove_dir(&dir).unwrap();
 }
 
+#[cfg(feature = "web")]
 #[test]
 fn mhtml_and_warc_parse() {
     let dir = std::env::temp_dir().join("hayate-formats-test");
@@ -894,7 +934,7 @@ fn an_unknown_or_unsupported_extension_is_unsupported_and_never_an_epub() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("book.unknown");
     std::fs::write(&path, b"PK\x03\x04").unwrap();
-    let error = crate::epub::open(&path).err().unwrap();
+    let error = crate::formats::open(&path).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::Unsupported);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -988,7 +1028,23 @@ fn every_format_opens_from_bytes_the_way_it_opens_from_a_path() {
         ("a.zip", Format::Zip, aozora_zip),
         ("b.zip", Format::Zip, cbz),
     ];
-    for (name, format, bytes) in cases {
+    // A format whose feature is off is `Unsupported`, which `a_disabled_format_is_unsupported` checks.
+    #[allow(clippy::match_like_matches_macro)]
+    // each arm is a different feature, and with none on they all read false
+    let on = |format: Format| match format {
+        Format::Cbz | Format::Cbt => cfg!(feature = "comic"),
+        Format::Cb7 => cfg!(feature = "cb7"),
+        Format::Mhtml | Format::Warc | Format::Webpub => cfg!(feature = "web"),
+        Format::Fbz => cfg!(feature = "fb2"),
+        Format::Rst | Format::Org | Format::AsciiDoc | Format::Tex => cfg!(feature = "markup"),
+        Format::Rtf | Format::Docx | Format::Odt | Format::Xps => cfg!(feature = "documents"),
+        Format::Zip => cfg!(feature = "aozora"),
+        _ => true,
+    };
+    for (name, format, bytes) in cases
+        .into_iter()
+        .filter(|(name, format, _)| on(*format) && (*name != "b.zip" || cfg!(feature = "comic")))
+    {
         let path = dir.join(name);
         std::fs::write(&path, &bytes).unwrap();
         let from_path = open_path(&path, format, &Default::default()).unwrap();
@@ -1029,4 +1085,69 @@ fn every_format_opens_from_bytes_the_way_it_opens_from_a_path() {
         assert!(open_bytes(b"not an archive", format).is_err(), "{format:?}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_book_comes_from_one_html_document_without_any_feature() {
+    let book = Book::from_html(
+        "<html><head><title>題</title><style>p{color:red}</style></head><body><h1>見出し</h1><p>本文。</p></body></html>",
+        "hint",
+    )
+    .unwrap();
+    assert_eq!(book.title, "題");
+    assert!(book.css.contains("color:red"));
+    assert_eq!(book.chapters.len(), 1);
+    assert_eq!(book.toc.len(), 1);
+    // A document with no title takes the hint.
+    assert_eq!(
+        Book::from_html("<p>本文</p>", "hint").unwrap().title,
+        "hint"
+    );
+}
+
+/// A format whose feature is off keeps its `Format` variant and its functions,
+/// and says in the error which feature to turn on.
+#[test]
+fn a_format_whose_feature_is_off_is_unsupported_and_names_the_feature() {
+    use crate::ErrorKind;
+    let cases: Vec<(Format, bool, &str)> = vec![
+        (Format::Pdf, cfg!(feature = "pdf"), "pdf"),
+        (Format::Mobi, cfg!(feature = "mobi"), "mobi"),
+        (Format::Pdb, cfg!(feature = "mobi"), "mobi"),
+        (Format::Kfx, cfg!(feature = "kfx"), "kfx"),
+        (Format::Fb2, cfg!(feature = "fb2"), "fb2"),
+        (Format::Fbz, cfg!(feature = "fb2"), "fb2"),
+        (Format::Docx, cfg!(feature = "documents"), "documents"),
+        (Format::Rtf, cfg!(feature = "documents"), "documents"),
+        (Format::Html, cfg!(feature = "web"), "web"),
+        (Format::Warc, cfg!(feature = "web"), "web"),
+        (Format::Markdown, cfg!(feature = "markup"), "markup"),
+        (Format::Tex, cfg!(feature = "markup"), "markup"),
+    ];
+    let dir = std::env::temp_dir().join("hayate-formats-test-disabled");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (format, enabled, feature) in cases {
+        if enabled {
+            continue;
+        }
+        let error = open_bytes(b"x", format).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{format:?}");
+        assert!(error.to_string().contains(feature), "{format:?}: {error}");
+        let path = dir.join("book.bin");
+        std::fs::write(&path, b"x").unwrap();
+        let error = open_path(&path, format, &Default::default()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{format:?}");
+        assert!(error.to_string().contains(feature), "{format:?}: {error}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    #[cfg(not(feature = "markup"))]
+    assert_eq!(
+        parse_markdown_book("# a", "t").unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    #[cfg(not(feature = "mobi"))]
+    assert_eq!(
+        parse_mobi_book(b"x", "t").unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
 }

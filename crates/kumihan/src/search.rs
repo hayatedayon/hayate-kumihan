@@ -94,6 +94,28 @@ impl std::fmt::Display for SearchError {
 
 impl std::error::Error for SearchError {}
 
+/// Stands in for a compiled regular expression when the `regex` feature is off. It is
+/// never built (a regular-expression search is refused first), and it finds nothing.
+#[cfg(not(feature = "regex"))]
+struct NoRegex;
+#[cfg(not(feature = "regex"))]
+struct NoMatch;
+#[cfg(not(feature = "regex"))]
+impl NoMatch {
+    fn start(&self) -> usize {
+        0
+    }
+    fn end(&self) -> usize {
+        0
+    }
+}
+#[cfg(not(feature = "regex"))]
+impl NoRegex {
+    fn find_iter(&self, _text: &str) -> std::iter::Empty<NoMatch> {
+        std::iter::empty()
+    }
+}
+
 const MAX_SEARCH_HITS: usize = 10_000;
 const MAX_PLAIN_QUERY_CHARS: usize = 256;
 const MAX_REGEX_QUERY_CHARS: usize = 1024;
@@ -246,6 +268,7 @@ pub fn search_book_each(
         return Err(SearchError::QueryTooLong);
     }
 
+    #[cfg(feature = "regex")]
     let compiled = if options.regex {
         Some(
             regex::RegexBuilder::new(query)
@@ -258,6 +281,16 @@ pub fn search_book_each(
     } else {
         None
     };
+    // Without the `regex` feature a regular-expression search is refused, so the
+    // caller learns the feature is off instead of getting no hits.
+    #[cfg(not(feature = "regex"))]
+    if options.regex {
+        return Err(SearchError::InvalidRegex(
+            "regular expressions (feature `regex` is disabled)".to_string(),
+        ));
+    }
+    #[cfg(not(feature = "regex"))]
+    let compiled: Option<NoRegex> = None;
 
     let plain_query: Vec<char> = if options.regex {
         Vec::new()

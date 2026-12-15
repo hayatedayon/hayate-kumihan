@@ -32,7 +32,6 @@ use std::path::Path;
 
 use crate::book::{Book, Chapter as BookChapter, Creator, Error, Metadata, Result};
 use markup::Piece;
-pub use text::decode_text_bytes;
 pub(crate) use text::{looks_like_aozora, MAX_TEXT_BYTES};
 
 /// 章は、ページを数える前にまるごと組むので、改ページの無い作品も、
@@ -202,7 +201,7 @@ fn build(
             ..Default::default()
         })
         .collect();
-    let toc = crate::epub::resolve_toc_entries(toc(&sections), &chapters);
+    let toc = crate::book::resolve_toc_entries(toc(&sections), &chapters);
 
     Book {
         title,

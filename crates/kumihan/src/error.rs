@@ -96,12 +96,16 @@ impl Error {
         }
     }
 
-    pub(crate) fn zip(error: zip::result::ZipError) -> Self {
-        Self::new(ErrorKind::Corrupt, format!("zip: {error}"))
+    cfg_zip! {
+        pub(crate) fn zip(error: zip::result::ZipError) -> Self {
+            Self::new(ErrorKind::Corrupt, format!("zip: {error}"))
+        }
     }
 
-    pub(crate) fn xml(error: quick_xml::Error) -> Self {
-        Self::new(ErrorKind::Corrupt, format!("xml: {error}"))
+    cfg_xml! {
+        pub(crate) fn xml(error: quick_xml::Error) -> Self {
+            Self::new(ErrorKind::Corrupt, format!("xml: {error}"))
+        }
     }
 
     pub(crate) fn corrupt(message: impl Into<String>) -> Self {

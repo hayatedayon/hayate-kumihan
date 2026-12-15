@@ -61,9 +61,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 The crates are not published on crates.io yet, so `cargo add` cannot install them.
 The library uses the fonts of the OS, and you can add more with `load_user_font_file`.
 In an environment with no fonts at all, it skips typesetting and `layout` returns an `ErrorKind::NoFonts` error.
-PDF and CB7 come in through Cargo features (`pdf` and `cb7`) that are enabled by default.
-If you turn them off with `default-features = false`, the dependencies shrink, and the formats you turned off fail with an unsupported-format error (`ErrorKind::Unsupported`).
+Each format has its own Cargo feature, and the features enabled by default are `epub` for EPUB, `aozora` for Aozora Bunko text and telling a `.zip` apart, `comic` for CBZ and CBT comics, `svg` for SVG, and `regex` for regular-expression search.
+You can open MOBI (`mobi`), KFX (`kfx`), FB2 (`fb2`), PDF (`pdf`), CB7 (`cb7`), DOCX and the like (`documents`), HTML files and the like (`web`), and Markdown and the like (`markup`) by adding the feature to `features` in `Cargo.toml`, and you can open every format by adding `full`.
+If you try to open a format whose feature is not enabled, you get an unsupported-format error (`ErrorKind::Unsupported`) that names the feature.
+`cfi`, `notes`, `lazy` and `media_overlay` are inside `epub`, so a build with `aozora` and without `epub` has no EPUB CFI.
 You can run the checking CLI with `cargo run -p hayate-kumihan-cli -- book.epub page.png`.
+The checking CLI enables `full`, so it opens every format.
 
 ## Crates
 

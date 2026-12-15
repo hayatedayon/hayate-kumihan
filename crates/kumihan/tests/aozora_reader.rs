@@ -1,6 +1,7 @@
 //! Hayate Reader の青空文庫の変換が書き出した結果（`tests/aozora-reader/`）の読み込み。
 //!
 //! 見本のどれも、このライブラリの変換の結果が Hayate Reader の変換の出力と 1 バイトずつ同じになること。
+#![cfg(feature = "aozora")]
 
 use hayate_kumihan::formats::{open_with_options, parse_aozora_text};
 use hayate_kumihan::{Book, DisplayItem, Engine, LayoutSettings, WritingMode};

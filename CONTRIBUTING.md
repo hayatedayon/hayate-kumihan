@@ -70,7 +70,13 @@ cargo +stable fmt --check
 cargo +stable clippy --workspace --all-targets --locked -- -D warnings
 cargo +1.96 check --workspace --all-targets --locked
 cargo +1.96 test --workspace --locked
+cargo +1.96 test -p hayate-kumihan --locked
+cargo +1.96 test -p hayate-kumihan --all-features --locked
 cargo +1.96 test -p hayate-kumihan --no-default-features --locked
+for feature in epub comic cb7 aozora pdf mobi kfx fb2 documents web markup svg regex; do
+  cargo +1.96 check -p hayate-kumihan --no-default-features --features "$feature" --locked
+done
+tools/public-api.sh --check
 cargo deny check
 ```
 
@@ -79,7 +85,10 @@ cargo deny check
 | `cargo +stable fmt --check` | 書式の検査 / formatting |
 | `cargo +stable clippy … -D warnings` | lint。警告も失敗にする / lint, with warnings as errors |
 | `cargo +1.96 check`・`cargo +1.96 test` / `cargo +1.96 check` and `cargo +1.96 test` | 最低の Rust の版でのビルドとテスト / build and tests on the minimum Rust version |
-| `cargo +1.96 test -p hayate-kumihan --no-default-features` | `pdf` と `cb7` の feature を外した組み合わせでのテスト / tests with the `pdf` and `cb7` features turned off |
+| `cargo +1.96 test -p hayate-kumihan --no-default-features` | 形式の feature を何も有効にしない組み合わせでのテスト / tests with no format feature turned on |
+| `cargo +1.96 test -p hayate-kumihan`・`cargo +1.96 test -p hayate-kumihan --all-features` | 既定の feature と、全部の feature でのテスト / tests with the default features, and with every feature |
+| `cargo +1.96 check -p hayate-kumihan --no-default-features --features <name>` | feature を 1 つずつ有効にしたビルドの確認 / a build check with each feature turned on alone |
+| `tools/public-api.sh --check` | 公開 API の一覧（`docs/public-api.txt`）が、今の公開 API と合っているかの検査 / a check that the public API list (`docs/public-api.txt`) matches the current public API |
 | `cargo deny check` | 依存の脆弱性・ライセンス・取得元 / advisories, licenses and sources of dependencies |
 
 確認用の CLI で、本を組んで PNG に描けます。
@@ -130,7 +139,9 @@ Every pull request, every push to `main` and a weekly scheduled run execute thes
 | ジョブ / Job | 内容 / What it does |
 | --- | --- |
 | **Lint** | rustfmt と `clippy -D warnings` を stable で実行 / rustfmt and `clippy -D warnings` on stable |
-| **Test (Rust 1.96)** | 最低の Rust の版（1.96）で、`cargo check` とテストを実行し、`pdf` と `cb7` を外したテストも実行 / `cargo check` and the tests on the minimum Rust version (1.96), plus the tests with `pdf` and `cb7` turned off |
+| **Test (Rust 1.96)** | 最低の Rust の版（1.96）で、`cargo check` とワークスペースのテストを実行 / `cargo check` and the workspace tests on the minimum Rust version (1.96) |
+| **Test features** | 最低の Rust の版（1.96）で、ライブラリのテストを、既定・全部・何も有効にしない feature の組ごとに別のジョブで実行 / the library's tests on the minimum Rust version (1.96), one job for each of the default features, every feature and no feature |
+| **Features and public API (Rust 1.96)** | 最低の Rust の版（1.96）で、テストは動かさず、feature を 1 つずつ有効にしたビルドと、公開 API の一覧の検査を実行 / on the minimum Rust version (1.96), without running tests: a build with each feature turned on alone, and the check of the public API list |
 | **Dependencies** | [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) で、勧告（`advisories`。失敗にせず警告）と、`bans`・`licenses`・`sources` を検査 / [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) over advisories (a warning, not a failure) and over `bans`, `licenses` and `sources` |
 | **Secret scan** | betterleaks で全履歴と作業ツリーを検査 / betterleaks over the whole history and the working tree |
 | **Workflow lint** | actionlint と zizmor でワークフローを検査 / actionlint and zizmor over the workflows |

@@ -3,14 +3,15 @@
 //! [`Book`] and the types it holds. The most used ones are also at the
 //! crate root; the rest are here. These types are the same whichever format
 //! the book was opened from.
+#![cfg_attr(not(feature = "epub"), allow(dead_code))]
 
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::sync::Arc;
 
-use crate::comic::{guess_image_media_type, image_dimensions, svg_dimensions};
 pub(crate) use crate::error::{Error, Result};
 pub use crate::html::{chapter_plain_text, SemanticEntry};
+use crate::image::{guess_image_media_type, image_dimensions, svg_dimensions};
 use crate::location::CharOffset;
 
 /// Image bytes of a loader, in the shape [`Book`] keeps them.
@@ -487,6 +488,15 @@ pub struct ImageInfo {
 }
 
 impl Book {
+    /// Build a book from one HTML document, with no feature needed. The
+    /// `<title>` names the book; `title_hint` names it when the document has
+    /// none. `<style>` content becomes the book stylesheet, and scripts are
+    /// never run. A panic while building is an
+    /// [`ErrorKind::Panicked`](crate::ErrorKind::Panicked) error.
+    pub fn from_html(html: &str, title_hint: &str) -> Result<Book> {
+        crate::book::guard(|| Ok(crate::formats::html_book(html, title_hint)))
+    }
+
     /// Plain text of a char range in one chapter, for copying a
     /// selection made with [`Page::caret_offset_at_point`](crate::Page::caret_offset_at_point).
     /// Out-of-range ends are clamped, and the ends may be given in either
@@ -741,6 +751,7 @@ pub(crate) const MAX_TOTAL_CHAPTER_CSS_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_TOC_ENTRIES: usize = 10_000;
 pub(crate) const MAX_METADATA_VALUES: usize = 256;
 pub(crate) const MAX_METADATA_VALUE_BYTES: usize = 64 * 1024;
+cfg_zip! {
 
 pub(crate) fn read_entry<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
@@ -759,6 +770,8 @@ pub(crate) fn read_entry<R: Read + Seek>(
     }
     Ok(buf)
 }
+}
+cfg_zip! {
 
 pub(crate) fn read_resource<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
@@ -777,7 +790,9 @@ pub(crate) fn read_resource<R: Read + Seek>(
     }
     Some(buf)
 }
+}
 
+cfg_zip! {
 /// 章が読む CSS を、同じファイルは 1 度だけ読んで返す。読んだ量の合計が
 /// `MAX_TOTAL_CHAPTER_CSS_BYTES` を超えるファイルは、無いものとして扱う。
 pub(crate) fn load_linked_sheet<R: Read + Seek>(
@@ -804,6 +819,7 @@ pub(crate) fn load_linked_sheet<R: Read + Seek>(
     }
     raw_cache.insert(href.to_string(), loaded.clone());
     loaded
+}
 }
 
 /// Resolve `href` relative to the directory of `base` inside the archive.
@@ -946,6 +962,7 @@ pub(crate) fn percent_decode(s: &str) -> String {
     }
     String::from_utf8_lossy(&out).into_owned()
 }
+cfg_xml! {
 
 pub(crate) fn attr(e: &quick_xml::events::BytesStart<'_>, name: &str) -> Option<String> {
     e.attributes().flatten().find_map(|a| {
@@ -954,5 +971,87 @@ pub(crate) fn attr(e: &quick_xml::events::BytesStart<'_>, name: &str) -> Option<
         } else {
             None
         }
+    })
+}
+}
+
+/// (label, `href#fragment`, depth, `epub:type`) of a table-of-contents
+/// entry before its target is resolved.
+pub(crate) type RawTocEntry = (String, String, usize, Option<String>);
+
+/// Resolve raw entries against the chapters' archive paths. `anchor_offset`
+/// gives the character offset of a fragment inside a chapter (by chapter
+/// index); the opening that does not read chapter text returns `None`.
+pub(crate) fn resolve_toc(
+    mut raw: Vec<RawTocEntry>,
+    base_path: &str,
+    chapter_hrefs: &[&str],
+    anchor_offset: &mut dyn FnMut(usize, &str) -> Option<usize>,
+) -> Vec<TocEntry> {
+    raw.truncate(MAX_TOC_ENTRIES);
+    raw.into_iter()
+        .map(|(label, href, level, epub_type)| {
+            let (path_part, fragment) = match href.split_once('#') {
+                Some((p, f)) => (p.to_string(), Some(percent_decode(f))),
+                None => (href.clone(), None),
+            };
+            let resolved = match url_scheme(&path_part) {
+                // Allowed external schemes pass through raw;
+                // dangerous ones (javascript:, file:, data:, ...)
+                // are dropped to an empty href.
+                Some(scheme) if scheme_allowed(&scheme) => path_part,
+                Some(_) => String::new(),
+                None if path_part.is_empty() => base_path.to_string(),
+                None => resolve(base_path, &path_part),
+            };
+            let chapter_index = chapter_hrefs.iter().position(|c| *c == resolved);
+            let char_offset = match (chapter_index, &fragment) {
+                (Some(ci), Some(frag)) => anchor_offset(ci, frag),
+                (Some(_), None) => Some(0),
+                _ => None,
+            };
+            TocEntry {
+                label,
+                href: resolved,
+                fragment,
+                level,
+                chapter_index,
+                char_offset: char_offset.map(crate::location::CharOffset),
+                epub_type,
+            }
+        })
+        .collect()
+}
+
+/// Table-of-contents entries for a converter that builds its own
+/// chapters (Aozora text): raw (label, `href#fragment`, depth, type)
+/// tuples resolved against `chapters` with fragment char offsets.
+pub(crate) fn resolve_toc_entries(
+    raw: Vec<(String, String, usize, Option<String>)>,
+    chapters: &[Chapter],
+) -> Vec<TocEntry> {
+    resolve_entries(raw, "", chapters)
+}
+
+/// Resolve raw (label, href, level) entries against chapters,
+/// computing fragment char offsets.
+pub(crate) fn resolve_entries(
+    raw: Vec<RawTocEntry>,
+    base_path: &str,
+    chapters: &[Chapter],
+) -> Vec<TocEntry> {
+    let hrefs: Vec<&str> = chapters.iter().map(|c| c.href.as_str()).collect();
+    // Anchor offsets per chapter, computed lazily only for chapters the
+    // entries actually point into with a fragment.
+    let mut anchors_cache: HashMap<usize, HashMap<String, usize>> = HashMap::new();
+    resolve_toc(raw, base_path, &hrefs, &mut |ci, frag| {
+        anchors_cache
+            .entry(ci)
+            .or_insert_with(|| {
+                // 行き先に要るのは id の文字位置だけなので、本文や意味情報を作らない軽い解析を使う。
+                crate::html::parse_chapter_anchors(&chapters[ci].xhtml, &chapters[ci].href)
+            })
+            .get(frag)
+            .copied()
     })
 }

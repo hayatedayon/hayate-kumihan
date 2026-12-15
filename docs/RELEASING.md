@@ -61,7 +61,7 @@ PR のタイトルは `chore(release): X.Y.Z を公開する` とし、本文に
 - 手元で `cargo +1.96 test --workspace --locked` が通り、`cargo deny check` が通ります。
 - 保存した記録の意味になる計算を変えた版は、Y が上がっていて、移行の方法がリリースノートと文書にあります。
 - 公開する API を変えた版は、Y が上がっていて、リリースノートの「更新の前に」に使う側の直し方があります。
-- `tools/public-api.sh --check` が通り、`docs/public-api.txt` が今の公開 API と同じです。この確認は CI では行わないので、リリースの前に手元で行います。
+- `tools/public-api.sh --check` が通り、`docs/public-api.txt` が今の公開 API と同じです。この確認は CI でも行うので、リリースの前に手元で行うと、通らない原因を早く見つけられます。
 - `cargo +1.96` が通る最低の Rust の版が、`Cargo.toml` の `rust-version`・CI・README・CONTRIBUTING・AGENTS で同じです。
 - `gh workflow list --all` で定期実行が `active` かを確かめ、`disabled_inactivity` なら `gh workflow enable <ファイル名>` で戻します。公開リポジトリでは 60 日間動きがないと定期実行が停止します。
 

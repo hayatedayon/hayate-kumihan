@@ -7,28 +7,59 @@ description = "Japanese typesetting library for e-books and documents: vertical 
 license.workspace = true
 
 [features]
-# PDF と CB7 は、それぞれの解析器（lopdf・sevenz-rust2）を丸ごと外せる単位。
-# どちらも既定で有効。切ると、その形式は `ErrorKind::Unsupported` で断る。
-default = ["pdf", "cb7"]
+# 開ける形式と機能を、feature で選ぶ。名前が形式なら、その形式の解析器がビルドに入る。
+# 無効な形式も `Format` の変種と関数は残り、開こうとすると `ErrorKind::Unsupported` を
+# 返す（公開の API は feature で変わらない）。
+# 既定は、EPUB・コミック（CBZ・CBT）・青空文庫と、SVG・正規表現の検索。
+default = ["epub", "aozora", "comic", "svg", "regex"]
+# 全部。
+full = [
+    "epub", "comic", "cb7", "aozora", "pdf", "mobi", "kfx", "fb2", "documents", "web",
+    "markup", "svg", "regex",
+]
+# EPUB 2・3。
+epub = ["dep:zip", "dep:quick-xml"]
+# CBZ・CBT と ComicInfo。
+comic = ["dep:zip", "dep:quick-xml"]
+# CB7。`comic` も有効になる。
+cb7 = ["comic", "dep:sevenz-rust2"]
+# 青空文庫と普通のテキスト、`.zip` の種類の見分け。
+aozora = ["dep:zip", "dep:quick-xml"]
 pdf = ["dep:lopdf"]
-cb7 = ["dep:sevenz-rust2"]
+# MOBI・AZW・AZW3・PRC と、Palm の PDB。
+mobi = []
+kfx = ["dep:zip"]
+# FB2 と FBZ。
+fb2 = ["dep:zip", "dep:quick-xml"]
+# DOCX・ODT・RTF・XPS。
+documents = ["dep:zip", "dep:quick-xml"]
+# HTML のファイル、MHTML、WARC、WebPub。
+web = ["dep:zip"]
+# Markdown・reStructuredText・Org・AsciiDoc・TeX。
+markup = []
+# SVG の画像と、章の中の SVG の描画。
+svg = ["dep:resvg"]
+# 検索の正規表現。
+regex = ["dep:regex"]
 
 [dependencies]
-zip.workspace = true
-quick-xml.workspace = true
+# ZIP を読む形式（EPUB・コミック・青空文庫・KFX・FB2・文書・Web）と、XML を読む形式の
+# feature だけが入れる。
+zip = { workspace = true, optional = true }
+quick-xml = { workspace = true, optional = true }
 cosmic-text.workspace = true
 image.workspace = true
 # `raster-images` は、SVG の `<image>` が JPEG・PNG・GIF・WebP を描くために要る。
 # 外すと SVG の中のラスタ画像は、`data:` のものも含めて何も描かれない（`gif`・`image-webp`・
 # `zune-jpeg` を足すが、どれも `image` の依存として、すでに入っている）。
-resvg = { version = "0.51", default-features = false, features = ["text", "fontdb", "memmap-fonts", "raster-images"] }
+resvg = { version = "0.51", default-features = false, features = ["text", "fontdb", "memmap-fonts", "raster-images"], optional = true }
 flate2 = "1"
 wuff = { version = "0.2", default-features = false, features = ["brotli"] }
 encoding_rs = "0.8"
 # Aozora notes name their illustrations by archive entry; the chapter
 # HTML carries the percent-encoded name (MIT or Apache-2.0).
 percent-encoding = "2.3"
-regex = { version = "1", default-features = false, features = ["std", "unicode"] }
+regex = { version = "1", default-features = false, features = ["std", "unicode"], optional = true }
 # Already pulled in by fontdb (memmap-fonts); direct use shares
 # system font files with the SVG fontdb instead of copying them.
 memmap2 = "0.9"
@@ -46,3 +77,5 @@ sevenz-rust2 = { version = "0.27", default-features = false, optional = true }
 # the shared vectors (MIT or Apache-2.0). Test-only: nothing in the
 # library depends on it.
 serde_json = "1"
+# テストが、どの feature でも ZIP の本を作れるように。
+zip.workspace = true
