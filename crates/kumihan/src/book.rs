@@ -8,9 +8,9 @@ use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::sync::Arc;
 
-use crate::comic::{guess_image_media_type, image_dimensions, svg_dimensions};
 pub(crate) use crate::error::{Error, Result};
 pub use crate::html::{chapter_plain_text, SemanticEntry};
+use crate::image::{guess_image_media_type, image_dimensions, svg_dimensions};
 use crate::location::CharOffset;
 
 /// Image bytes of a loader, in the shape [`Book`] keeps them.

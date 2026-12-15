@@ -2689,7 +2689,7 @@ type SvgFontCache = Option<(
 /// display lists (`fixed_layout::fixed_layout_spread_page`): one
 /// path, so both inherit the same format support (raster, SVG/
 /// SVGZ) and the same security caps above. AVIF と HEIF は画素を
-/// 復号せず `None` を返す（縦横だけは `comic::image_dimensions` が
+/// 復号せず `None` を返す（縦横だけは `image::image_dimensions` が
 /// 読む）。失敗のときは `None` で、呼び出し側は画像だけを捨て、
 /// ページも本も捨てない。
 pub(crate) fn decode_image(
@@ -11643,14 +11643,14 @@ mod security_tests {
         // 縦横だけは ispe の箱から読める。壊れた中身でも落ちない。
         let bytes = include_bytes!("../tests/fixtures/sample.avif");
         assert!(decode_image(bytes, None).is_none());
-        assert_eq!(crate::comic::image_dimensions(bytes), Some((64, 48)));
+        assert_eq!(crate::image::image_dimensions(bytes), Some((64, 48)));
         assert!(decode_image(&bytes[..bytes.len() / 2], None).is_none());
         let mut garbage = bytes.to_vec();
         for b in &mut garbage[40..] {
             *b = b.wrapping_mul(31).wrapping_add(7);
         }
         assert!(decode_image(&garbage, None).is_none());
-        let _ = crate::comic::image_dimensions(&garbage);
+        let _ = crate::image::image_dimensions(&garbage);
     }
 
     #[test]

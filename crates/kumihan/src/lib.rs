@@ -87,6 +87,7 @@ pub mod fixed_layout;
 pub mod fonts;
 pub mod formats;
 mod html;
+mod image;
 mod kfx;
 mod layout;
 pub mod lazy;

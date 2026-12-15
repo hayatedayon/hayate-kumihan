@@ -42,8 +42,8 @@ use crate::book::{
     PageProgressionDirection, PageSpreadSide, PublicationRendition, Rendition, Result, TocEntry,
     MAX_TOC_ENTRIES,
 };
-use crate::comic::image_dimensions;
 use crate::formats::escape_html;
+use crate::image::image_dimensions;
 use crate::location::CharOffset;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

@@ -9,8 +9,8 @@ use std::io::{Read, Seek};
 use std::path::Path;
 
 use crate::book::*;
-use crate::comic::*;
 use crate::html::*;
+use crate::image::image_dimensions;
 use crate::location::CharOffset;
 use crate::package::*;
 
