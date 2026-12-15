@@ -13,9 +13,6 @@ BookPosition | struct [non_exhaustive] | { chapter_index: usize, char_offset: Ch
     .new:fn(chapter_index: usize, char_offset: CharOffset) -> Self
     .at_page:fn(pages: &[Page], page_index: usize) -> Option<Self>
     .page_in:fn(self: &Self, pages: &[Page]) -> Option<usize>
-CfiRange | struct [non_exhaustive] | { start: BookPosition, end: BookPosition }
-    traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
-    .chapter_ranges:fn(self: &Self, book: &Book) -> Vec<(usize, TextRange)>
 Chapter | struct [non_exhaustive] | { href: String, xhtml: String, linear: bool, spine_index: usize, idref: Option<String>, semantic_types: Vec<String> }
     traits: Clone, Debug, Default
 CharOffset | struct | (pub usize)
@@ -297,9 +294,6 @@ cfi::cfi_for_position_with_text_assertion | function | fn(book: &Book, chapter_i
 cfi::cfi_for_range | function | fn(book: &Book, start: BookPosition, end: BookPosition) -> Option<String>
 cfi::resolve_cfi | function | fn(book: &Book, cfi: &str) -> Option<BookPosition>
 cfi::resolve_cfi_range | function | fn(book: &Book, cfi: &str) -> Option<CfiRange>
-cfi_for_position | function | fn(book: &Book, chapter_index: usize, char_offset: CharOffset) -> Option<String>
-cfi_for_position_with_text_assertion | function | fn(book: &Book, chapter_index: usize, char_offset: CharOffset, context_chars: usize) -> Option<String>
-cfi_for_range | function | fn(book: &Book, start: BookPosition, end: BookPosition) -> Option<String>
 contents | mod | 
 contents::BookLink | struct [non_exhaustive] | { chapter_index: usize, char_offset: CharOffset, text: String, href: String, kind: LinkKind, target_chapter: Option<usize>, target_offset: Option<CharOffset> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
@@ -578,8 +572,6 @@ reading::reading_progress_with | function | fn(book: &Book, chapter_index: usize
 reading::spread_for_page | function | fn(spreads: &[Spread], page_index: usize) -> Option<usize>
 reading::spread_gutter | function | fn(mode: WritingMode, gutter: f32, font_size: f32) -> f32
 reading::spread_layout | function | fn(page_count: usize, options: &SpreadOptions) -> Vec<Spread>
-resolve_cfi | function | fn(book: &Book, cfi: &str) -> Option<BookPosition>
-resolve_cfi_range | function | fn(book: &Book, cfi: &str) -> Option<CfiRange>
 search | mod | 
 search::SearchError | enum [non_exhaustive] | { InvalidRegex(String), QueryTooLong }
     traits: Clone, Debug, Display, Eq, Error, PartialEq, StructuralPartialEq

@@ -163,13 +163,6 @@ pub use limits::{EngineStats, Limits};
 pub use location::{BookPosition, CharOffset, TextRange, Utf16Offset};
 pub use search::{SearchHit, SearchOptions};
 
-// Reading-position and sharing names. They stay at the root until the
-// module layout around them is settled.
-pub use cfi::{
-    cfi_for_position, cfi_for_position_with_text_assertion, cfi_for_range, resolve_cfi,
-    resolve_cfi_range, CfiRange,
-};
-
 // Names the crate's own modules reach as `crate::Name`.
 #[allow(unused_imports)]
 use {
@@ -5909,6 +5902,7 @@ mod coverage_tests {
     #[test]
     fn public_functions_that_read_a_book_return_instead_of_panicking() {
         use crate::assist::{accessibility_tree, dictionary_lookup, ruby_readings};
+        use crate::cfi::{cfi_for_position, cfi_for_position_with_text_assertion, CfiRange};
         use crate::contents::{
             book_images, book_links, book_stats, external_links, image_only_chapters,
             is_image_only_chapter,
