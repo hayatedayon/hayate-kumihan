@@ -1030,3 +1030,21 @@ fn every_format_opens_from_bytes_the_way_it_opens_from_a_path() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_book_comes_from_one_html_document_without_any_feature() {
+    let book = Book::from_html(
+        "<html><head><title>題</title><style>p{color:red}</style></head><body><h1>見出し</h1><p>本文。</p></body></html>",
+        "hint",
+    )
+    .unwrap();
+    assert_eq!(book.title, "題");
+    assert!(book.css.contains("color:red"));
+    assert_eq!(book.chapters.len(), 1);
+    assert_eq!(book.toc.len(), 1);
+    // A document with no title takes the hint.
+    assert_eq!(
+        Book::from_html("<p>本文</p>", "hint").unwrap().title,
+        "hint"
+    );
+}

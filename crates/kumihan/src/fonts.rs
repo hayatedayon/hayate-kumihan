@@ -508,9 +508,9 @@ mod tests {
     #[test]
     fn font_data_is_the_file_behind_a_glyph() {
         use crate::display::DisplayItem;
-        use crate::{formats::parse_markdown_book, Engine, LayoutSettings};
+        use crate::{Book, Engine, LayoutSettings};
         let mut engine = Engine::new();
-        let book = parse_markdown_book("# Title\n\nHello, world.", "t").unwrap();
+        let book = Book::from_html("<h1>Title</h1><p>Hello, world.</p>", "t").unwrap();
         let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
         let fonts = engine.fonts();
         let glyph = pages
@@ -536,9 +536,9 @@ mod tests {
     #[test]
     fn glyph_image_comes_from_a_loaded_font() {
         use crate::display::DisplayItem;
-        use crate::{formats::parse_markdown_book, Engine, LayoutSettings};
+        use crate::{Book, Engine, LayoutSettings};
         let mut engine = Engine::new();
-        let book = parse_markdown_book("# Title\n\nHello, world.", "t").unwrap();
+        let book = Book::from_html("<h1>Title</h1><p>Hello, world.</p>", "t").unwrap();
         let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
         let fonts = engine.fonts();
         let mut masks = 0;
@@ -564,9 +564,9 @@ mod tests {
     #[test]
     fn a_glyph_that_would_be_too_large_has_no_image() {
         use crate::display::DisplayItem;
-        use crate::{formats::parse_markdown_book, Engine, LayoutSettings};
+        use crate::{Book, Engine, LayoutSettings};
         let mut engine = Engine::new();
-        let book = parse_markdown_book("Hello", "t").unwrap();
+        let book = Book::from_html("<p>Hello</p>", "t").unwrap();
         let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
         let fonts = engine.fonts();
         let glyph = pages
@@ -690,9 +690,9 @@ mod tests {
     #[test]
     fn glyph_images_are_counted_and_can_be_cleared() {
         use crate::display::DisplayItem;
-        use crate::{formats::parse_markdown_book, Engine, LayoutSettings};
+        use crate::{Book, Engine, LayoutSettings};
         let mut engine = Engine::new();
-        let book = parse_markdown_book("Hello, world.", "t").unwrap();
+        let book = Book::from_html("<p>Hello, world.</p>", "t").unwrap();
         let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
         assert_eq!(engine.stats().glyph_cache_images, 0);
         let fonts = engine.fonts().clone();
@@ -712,9 +712,9 @@ mod tests {
     #[test]
     fn a_panic_while_drawing_a_glyph_is_an_empty_glyph() {
         use crate::display::DisplayItem;
-        use crate::{book, formats::parse_markdown_book, Engine, LayoutSettings};
+        use crate::{book, Book, Engine, LayoutSettings};
         let mut engine = Engine::new();
-        let book = parse_markdown_book("Hello", "t").unwrap();
+        let book = Book::from_html("<p>Hello</p>", "t").unwrap();
         let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
         let glyph = pages
             .iter()
@@ -737,9 +737,9 @@ mod tests {
     #[test]
     fn glyphs_still_draw_after_a_panic_inside_a_layout() {
         use crate::display::DisplayItem;
-        use crate::{book, formats::parse_markdown_book, Engine, LayoutSettings};
+        use crate::{book, Book, Engine, LayoutSettings};
         let mut engine = Engine::new();
-        let book = parse_markdown_book("# Title\n\nHello, world.", "t").unwrap();
+        let book = Book::from_html("<h1>Title</h1><p>Hello, world.</p>", "t").unwrap();
         // The fault fires while the font lock is held, which poisons it.
         book::fault::arm("layout");
         let failed = engine.layout(&book, &LayoutSettings::default());
@@ -766,12 +766,12 @@ mod tests {
 
     #[test]
     fn clones_share_the_fonts_and_cross_threads() {
-        use crate::{formats::parse_markdown_book, Engine, LayoutSettings};
+        use crate::{Book, Engine, LayoutSettings};
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<Fonts>();
         let mut engine = Engine::new();
         let early = engine.fonts().clone();
-        let book = parse_markdown_book("Hello", "t").unwrap();
+        let book = Book::from_html("<p>Hello</p>", "t").unwrap();
         let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
         let glyphs: Vec<_> = pages
             .iter()

@@ -1495,9 +1495,9 @@ mod tests {
 
     #[test]
     fn render_into_draws_the_same_pixels_as_render() {
-        use hayate_kumihan::{formats::parse_markdown_book, Engine, LayoutSettings};
+        use hayate_kumihan::{Book, Engine, LayoutSettings};
         let mut engine = Engine::new();
-        let book = parse_markdown_book("# 見出し\n\n本文のページです。", "t").unwrap();
+        let book = Book::from_html("<h1>見出し</h1><p>本文のページです。</p>", "t").unwrap();
         let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
         let page = &pages[0];
         let fonts = engine.fonts();

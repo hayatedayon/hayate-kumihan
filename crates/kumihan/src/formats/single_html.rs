@@ -37,7 +37,8 @@ pub fn parse_html_book(html: &str, title_hint: &str) -> Result<Book> {
     crate::book::guard(|| Ok(html_book(html, title_hint)))
 }
 
-fn html_book(html: &str, title_hint: &str) -> Book {
+/// The book [`Book::from_html`] returns, before the guard.
+pub(crate) fn html_book(html: &str, title_hint: &str) -> Book {
     let lower = html.to_ascii_lowercase();
     let extract = |tag: &str| -> Option<String> {
         let open = format!("<{tag}");

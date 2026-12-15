@@ -1,6 +1,7 @@
 # hayate-kumihan
 Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, vertical: bool, page_progression: PageProgressionDirection, toc: Vec<TocEntry>, metadata: Metadata, cover: Option<Cover>, fixed_layout: bool, landmarks: Vec<TocEntry>, page_list: Vec<TocEntry>, guide: Vec<GuideEntry>, rendition: Rendition, media_overlays: Vec<MediaOverlay>, spine_cfi_step: usize, fixed_layout_pages: Vec<FixedLayoutPage>, renditions: Vec<PublicationRendition>, selected_rendition: usize, unknown_annotations: Vec<String>, content_features: Vec<String> ..private }
     traits: Clone, Debug, Default
+    .from_html:fn(html: &str, title_hint: &str) -> Result<Book>
     .text_range:fn(self: &Self, chapter_index: usize, start: CharOffset, end: CharOffset) -> String
     .image_info:fn(self: &Self, href: &str) -> Option<ImageInfo>
     .image_infos:fn(self: &Self) -> Vec<ImageInfo>
@@ -225,6 +226,7 @@ book::AccessibilityMetadata | struct [non_exhaustive] | { access_modes: Vec<Stri
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
 book::Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, vertical: bool, page_progression: PageProgressionDirection, toc: Vec<TocEntry>, metadata: Metadata, cover: Option<Cover>, fixed_layout: bool, landmarks: Vec<TocEntry>, page_list: Vec<TocEntry>, guide: Vec<GuideEntry>, rendition: Rendition, media_overlays: Vec<MediaOverlay>, spine_cfi_step: usize, fixed_layout_pages: Vec<FixedLayoutPage>, renditions: Vec<PublicationRendition>, selected_rendition: usize, unknown_annotations: Vec<String>, content_features: Vec<String> ..private }
     traits: Clone, Debug, Default
+    .from_html:fn(html: &str, title_hint: &str) -> Result<Book>
     .text_range:fn(self: &Self, chapter_index: usize, start: CharOffset, end: CharOffset) -> String
     .image_info:fn(self: &Self, href: &str) -> Option<ImageInfo>
     .image_infos:fn(self: &Self) -> Vec<ImageInfo>

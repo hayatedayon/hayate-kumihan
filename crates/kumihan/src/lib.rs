@@ -6037,6 +6037,7 @@ mod coverage_tests {
             ("cover.rs", "cover_thumbnail_png"),
             ("cover.rs", "page_thumbnail_png"),
             ("cover.rs", "image_thumbnail_png"),
+            ("book.rs", "from_html"),
             ("formats/single_html.rs", "parse_html_book"),
             ("formats/markdown.rs", "parse_markdown_book"),
             ("formats/fb2.rs", "parse_fb2_book"),

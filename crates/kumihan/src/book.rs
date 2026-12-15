@@ -487,6 +487,15 @@ pub struct ImageInfo {
 }
 
 impl Book {
+    /// Build a book from one HTML document, with no feature needed. The
+    /// `<title>` names the book; `title_hint` names it when the document has
+    /// none. `<style>` content becomes the book stylesheet, and scripts are
+    /// never run. A panic while building is an
+    /// [`ErrorKind::Panicked`](crate::ErrorKind::Panicked) error.
+    pub fn from_html(html: &str, title_hint: &str) -> Result<Book> {
+        crate::book::guard(|| Ok(crate::formats::html_book(html, title_hint)))
+    }
+
     /// Plain text of a char range in one chapter, for copying a
     /// selection made with [`Page::caret_offset_at_point`](crate::Page::caret_offset_at_point).
     /// Out-of-range ends are clamped, and the ends may be given in either

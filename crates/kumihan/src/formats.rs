@@ -375,6 +375,7 @@ mod zip_book;
 #[cfg(test)]
 pub(crate) use self::common::percent_decode;
 pub(crate) use self::common::{decode_entities, escape_html, heading_toc, is_image_name};
+pub(crate) use self::single_html::html_book;
 pub(crate) use self::zip_book::{classify_archive, open_zip_kind, ArchiveKind, ZipKind};
 #[cfg(test)]
 use self::{common::*, markup::*, zip_book::*};
