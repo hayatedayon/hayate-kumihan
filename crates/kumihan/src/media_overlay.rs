@@ -1,0 +1,195 @@
+//! Media-overlay synchronisation lookups: which audio clip plays at a time,
+//! and the time at which a text position is read.
+
+use crate::epub::Book;
+use crate::location::CharOffset;
+
+// ---------------------------------------------------------------- media overlay sync
+
+/// Playback position inside a media overlay at a given time.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct OverlayPosition {
+    /// Chapter of the active clip.
+    pub chapter_index: usize,
+    /// Index of the active clip inside its overlay.
+    pub clip_index: usize,
+    /// Char offset of the active clip's text anchor.
+    pub char_offset: Option<CharOffset>,
+    /// Archive path of the audio resource.
+    pub audio_href: String,
+    /// Milliseconds into the active clip.
+    pub clip_elapsed_ms: u64,
+}
+
+/// Where playback is at `time_ms` in the overlay attached to
+/// `chapter_index`: the clip whose [begin, end) contains the
+/// time (a clip without an explicit end runs to the next
+/// clip's begin or the overlay duration). Times before the
+/// first clip resolve to the first clip; times past the end
+/// resolve to the last clip. `None` when the chapter has no
+/// overlay or the overlay has no clips.
+pub fn overlay_position_at(
+    book: &Book,
+    chapter_index: usize,
+    time_ms: u64,
+) -> Option<OverlayPosition> {
+    let overlay = book
+        .media_overlays
+        .iter()
+        .find(|o| o.chapter_index == Some(chapter_index))?;
+    if overlay.clips.is_empty() {
+        return None;
+    }
+    let mut chosen = overlay.clips.len() - 1;
+    for (i, clip) in overlay.clips.iter().enumerate() {
+        let end = clip
+            .clip_end_ms
+            .or_else(|| overlay.clips.get(i + 1).map(|c| c.clip_begin_ms))
+            .or(overlay.duration_ms)
+            .unwrap_or(u64::MAX);
+        if time_ms < clip.clip_begin_ms {
+            chosen = i;
+            break;
+        }
+        if time_ms < end {
+            chosen = i;
+            break;
+        }
+    }
+    let clip = &overlay.clips[chosen];
+    Some(OverlayPosition {
+        chapter_index,
+        clip_index: chosen,
+        char_offset: clip.char_offset,
+        audio_href: clip.audio_href.clone(),
+        clip_elapsed_ms: time_ms.saturating_sub(clip.clip_begin_ms),
+    })
+}
+
+/// Inverse lookup for tap-to-play: the overlay time at which
+/// the text at (`chapter_index`, `char_offset`) starts being
+/// spoken. The last clip anchored at or before the offset
+/// wins; `None` when no clip covers it.
+pub fn overlay_time_for_offset(
+    book: &Book,
+    chapter_index: usize,
+    char_offset: CharOffset,
+) -> Option<u64> {
+    let overlay = book
+        .media_overlays
+        .iter()
+        .find(|o| o.chapter_index == Some(chapter_index))?;
+    let mut best: Option<u64> = None;
+    for clip in &overlay.clips {
+        if let Some(offset) = clip.char_offset {
+            if offset <= char_offset {
+                best = Some(clip.clip_begin_ms);
+            }
+        }
+    }
+    best
+}
+
+/// Total overlay duration across the book, milliseconds
+/// (sum of declared `media:duration`, falling back to the
+/// last clip end per overlay).
+pub fn overlay_total_duration_ms(book: &Book) -> u64 {
+    book.media_overlays
+        .iter()
+        .map(|o| {
+            o.duration_ms.unwrap_or_else(|| {
+                o.clips
+                    .iter()
+                    .filter_map(|c| c.clip_end_ms)
+                    .max()
+                    .unwrap_or(0)
+            })
+        })
+        .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::epub::{Chapter, MediaOverlay, OverlayClip, TocEntry};
+
+    fn chapter(href: &str, body: &str) -> Chapter {
+        Chapter {
+            href: href.to_string(),
+            xhtml: format!("<html><body>{body}</body></html>"),
+            linear: true,
+            spine_index: 0,
+            idref: None,
+            semantic_types: Vec::new(),
+        }
+    }
+
+    fn sample_book() -> Book {
+        let mut book = Book {
+            title: "t".to_string(),
+            chapters: vec![
+                chapter(
+                    "c1.xhtml",
+                    "<h1 id=\"a\">一章</h1><p>本文<a href=\"c2.xhtml#x\">次へ</a>と<a href=\"https://example.com/\">外</a></p><p><img src=\"i.png\" alt=\"挿絵\"/></p>",
+                ),
+                chapter("c2.xhtml", "<h1 id=\"x\">二章</h1><p>続き</p>"),
+                chapter("c3.xhtml", "<p><img src=\"only.png\" alt=\"\"/></p>"),
+            ],
+            toc: vec![
+                TocEntry {
+                    label: "一章".into(),
+                    chapter_index: Some(0),
+                    char_offset: Some(CharOffset(0)),
+                    level: 0,
+                    ..Default::default()
+                },
+                TocEntry {
+                    label: "二章".into(),
+                    chapter_index: Some(1),
+                    char_offset: Some(CharOffset(0)),
+                    level: 0,
+                    ..Default::default()
+                },
+            ],
+            ..Book::default()
+        };
+        book.media_overlays.push(MediaOverlay {
+            chapter_index: Some(0),
+            smil_href: "o.smil".into(),
+            duration_ms: Some(10_000),
+            clips: vec![
+                OverlayClip {
+                    fragment: Some("a".into()),
+                    char_offset: Some(CharOffset(0)),
+                    audio_href: "a.mp3".into(),
+                    clip_begin_ms: 0,
+                    clip_end_ms: Some(4_000),
+                },
+                OverlayClip {
+                    fragment: None,
+                    char_offset: Some(CharOffset(10)),
+                    audio_href: "a.mp3".into(),
+                    clip_begin_ms: 4_000,
+                    clip_end_ms: None,
+                },
+            ],
+        });
+        book
+    }
+
+    #[test]
+    fn overlay_sync_both_ways() {
+        let book = sample_book();
+        let pos = overlay_position_at(&book, 0, 5_000).unwrap();
+        assert_eq!(pos.clip_index, 1);
+        assert_eq!(pos.clip_elapsed_ms, 1_000);
+        assert_eq!(overlay_position_at(&book, 0, 0).unwrap().clip_index, 0);
+        assert_eq!(
+            overlay_time_for_offset(&book, 0, CharOffset(12)),
+            Some(4_000)
+        );
+        assert_eq!(overlay_total_duration_ms(&book), 10_000);
+        assert!(overlay_position_at(&book, 1, 0).is_none());
+    }
+}

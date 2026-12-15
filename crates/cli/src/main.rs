@@ -4,7 +4,7 @@
 //! (cover alone, then pairs) rendered from the display list
 //! `fixed_layout_spread_page` builds for that one spread, at twice the page width.
 
-use hayate_kumihan::catalog::{fixed_layout_spread_page, fixed_layout_spreads};
+use hayate_kumihan::fixed_layout::{fixed_layout_spread_page, fixed_layout_spreads};
 use hayate_kumihan::search::{search_book, search_highlights};
 use hayate_kumihan::{Color, Engine, Highlight, LayoutSettings, SearchOptions, WritingMode};
 use hayate_kumihan_render_tiny_skia::Renderer;

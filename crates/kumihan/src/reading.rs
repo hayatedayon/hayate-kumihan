@@ -535,7 +535,7 @@ pub fn bookmark_heading(
     char_offset: CharOffset,
 ) -> Option<String> {
     crate::epub::guarded_default(|| {
-        let path = crate::catalog::toc_path_at(book, chapter_index, char_offset);
+        let path = crate::contents::toc_path_at(book, chapter_index, char_offset);
         let label = path.last()?.label.trim().to_string();
         if label.is_empty() {
             return None;

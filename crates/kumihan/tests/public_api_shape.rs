@@ -5,7 +5,7 @@
 //! (a `Default`, a `new` or another constructor), and a `match` on an enum
 //! must compile with a wildcard arm.
 
-use hayate_kumihan::catalog::FixedSpreadOptions;
+use hayate_kumihan::fixed_layout::FixedSpreadOptions;
 use hayate_kumihan::{
     Book, BookPosition, Chapter, CharOffset, Color, DisplayItem, Engine, EngineBuilder,
     EngineStats, Error, ErrorKind, FontData, Fonts, Format, Highlight, ImageHandle, LayoutSettings,

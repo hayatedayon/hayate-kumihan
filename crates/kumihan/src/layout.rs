@@ -2685,7 +2685,7 @@ type SvgFontCache = Option<(
 )>;
 
 /// Shared image decoding for reflow layout and fixed-layout
-/// display lists (`catalog::fixed_layout_spread_page`): one
+/// display lists (`fixed_layout::fixed_layout_spread_page`): one
 /// path, so both inherit the same format support (raster, SVG/
 /// SVGZ) and the same security caps above. AVIF と HEIF は画素を
 /// 復号せず `None` を返す（縦横だけは `epub::image_dimensions` が

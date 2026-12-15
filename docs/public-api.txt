@@ -288,59 +288,6 @@ cache::PaginationCache | struct [non_exhaustive] | { version: u32, book_cache_ke
     .from_text:fn(text: &str) -> Result<Self, CacheError>
 cache::book_cache_key | function | fn(book: &Book) -> u64
 cache::settings_cache_key | function | fn(settings: &LayoutSettings) -> u64
-catalog | mod | 
-catalog::BookLink | struct [non_exhaustive] | { chapter_index: usize, char_offset: CharOffset, text: String, href: String, kind: LinkKind, target_chapter: Option<usize>, target_offset: Option<CharOffset> }
-    traits: Clone, Debug, PartialEq, StructuralPartialEq
-catalog::BookStats | struct [non_exhaustive] | { chapters: Vec<ChapterStats>, total_chars: usize, total_chars_all: usize, total_images: usize, total_links: usize, toc_entries: usize, estimated_minutes: f32 }
-    traits: Clone, Debug, PartialEq, StructuralPartialEq
-catalog::ChapterImage | struct [non_exhaustive] | { chapter_index: usize, char_offset: CharOffset, href: String, alt: String, inline_svg: bool }
-    traits: Clone, Debug, PartialEq, StructuralPartialEq
-catalog::ChapterStats | struct [non_exhaustive] | { chapter_index: usize, href: String, linear: bool, chars: usize, images: usize, links: usize }
-    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
-catalog::DEFAULT_CHARS_PER_MINUTE | constant | f32
-catalog::FixedPagePlacement | struct [non_exhaustive] | { page_index: usize, x: f32, y: f32, width: f32, height: f32, scale: f32 }
-    traits: Clone, Debug, PartialEq, StructuralPartialEq
-catalog::FixedSpread | struct [non_exhaustive] | { placements: Vec<FixedPagePlacement> }
-    traits: Clone, Debug, PartialEq, StructuralPartialEq
-catalog::FixedSpreadOptions | struct [non_exhaustive] | { cover_alone: bool, shifted: bool, direction: Option<SpreadDirection> }
-    traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
-catalog::FixedViewMode | enum [non_exhaustive] | { Fit, Width, Scroll }
-    traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
-catalog::LinkKind | enum [non_exhaustive] | { Internal, External }
-    traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
-catalog::OverlayPosition | struct [non_exhaustive] | { chapter_index: usize, clip_index: usize, char_offset: Option<CharOffset>, audio_href: String, clip_elapsed_ms: u64 }
-    traits: Clone, Debug, PartialEq, StructuralPartialEq
-catalog::SpreadThresholds | struct [non_exhaustive] | { both: f32, landscape: f32, portrait: f32 }
-    traits: Clone, Copy, Debug, Default, PartialEq, StructuralPartialEq
-    .new:fn(both: f32, landscape: f32, portrait: f32) -> Self
-catalog::book_images | function | fn(book: &Book) -> Vec<ChapterImage>
-catalog::book_links | function | fn(book: &Book) -> Vec<BookLink>
-catalog::book_stats | function | fn(book: &Book) -> BookStats
-catalog::book_stats_at_speed | function | fn(book: &Book, chars_per_minute: f32) -> BookStats
-catalog::can_choose_fixed_view | function | fn(book: &Book) -> bool
-catalog::can_shift_fixed_spread | function | fn(book: &Book) -> bool
-catalog::effective_page_progression | function | fn(book: &Book) -> PageProgressionDirection
-catalog::estimated_reading_minutes | function | fn(chars: usize, chars_per_minute: f32) -> f32
-catalog::external_links | function | fn(book: &Book) -> Vec<BookLink>
-catalog::fixed_layout_scroll_placements | function | fn(book: &Book, viewport_width: f32, zoom: f32) -> Vec<FixedPagePlacement>
-catalog::fixed_layout_single_page | function | fn(book: &Book, page_index: usize, viewport_width: f32, viewport_height: f32) -> Option<Page>
-catalog::fixed_layout_spread_page | function | fn(book: &Book, spread: &FixedSpread, viewport_width: f32, viewport_height: f32) -> Page
-catalog::fixed_layout_spread_pages | function | fn(book: &Book, viewport_width: f32, viewport_height: f32, cover_alone: bool) -> Result<Vec<Page>>
-catalog::fixed_layout_spreads | function | fn(book: &Book, viewport_width: f32, viewport_height: f32, cover_alone: bool) -> Vec<FixedSpread>
-catalog::fixed_layout_spreads_with_options | function | fn(book: &Book, viewport_width: f32, viewport_height: f32, options: &FixedSpreadOptions) -> Vec<FixedSpread>
-catalog::fixed_layout_width_placement | function | fn(book: &Book, page_index: usize, viewport_width: f32, zoom: f32) -> Option<FixedPagePlacement>
-catalog::fixed_page_at_scroll_offset | function | fn(placements: &[FixedPagePlacement], scroll_top: f32, viewport_height: f32) -> Option<usize>
-catalog::image_only_chapters | function | fn(book: &Book) -> Vec<usize>
-catalog::is_image_only_chapter | function | fn(book: &Book, chapter_index: usize) -> bool
-catalog::link_kind | function | fn(href: &str) -> LinkKind
-catalog::overlay_position_at | function | fn(book: &Book, chapter_index: usize, time_ms: u64) -> Option<OverlayPosition>
-catalog::overlay_time_for_offset | function | fn(book: &Book, chapter_index: usize, char_offset: CharOffset) -> Option<u64>
-catalog::overlay_total_duration_ms | function | fn(book: &Book) -> u64
-catalog::should_show_spread | function | fn(book: &Book, user_spread: bool, container_width: f32, landscape: bool, thresholds: &SpreadThresholds) -> bool
-catalog::spread_direction_for_book | function | fn(book: &Book) -> SpreadDirection
-catalog::toc_entry_at | function | fn(book: &Book, chapter_index: usize, char_offset: CharOffset) -> Option<&TocEntry>
-catalog::toc_entry_index_at | function | fn(book: &Book, chapter_index: usize, char_offset: CharOffset) -> Option<usize>
-catalog::toc_path_at | function | fn(book: &Book, chapter_index: usize, char_offset: CharOffset) -> Vec<&TocEntry>
 cfi | mod | 
 cfi::CfiRange | struct [non_exhaustive] | { start: BookPosition, end: BookPosition }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
@@ -353,6 +300,32 @@ cfi::resolve_cfi_range | function | fn(book: &Book, cfi: &str) -> Option<CfiRang
 cfi_for_position | function | fn(book: &Book, chapter_index: usize, char_offset: CharOffset) -> Option<String>
 cfi_for_position_with_text_assertion | function | fn(book: &Book, chapter_index: usize, char_offset: CharOffset, context_chars: usize) -> Option<String>
 cfi_for_range | function | fn(book: &Book, start: BookPosition, end: BookPosition) -> Option<String>
+contents | mod | 
+contents::BookLink | struct [non_exhaustive] | { chapter_index: usize, char_offset: CharOffset, text: String, href: String, kind: LinkKind, target_chapter: Option<usize>, target_offset: Option<CharOffset> }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+contents::BookStats | struct [non_exhaustive] | { chapters: Vec<ChapterStats>, total_chars: usize, total_chars_all: usize, total_images: usize, total_links: usize, toc_entries: usize, estimated_minutes: f32 }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+contents::ChapterImage | struct [non_exhaustive] | { chapter_index: usize, char_offset: CharOffset, href: String, alt: String, inline_svg: bool }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+contents::ChapterStats | struct [non_exhaustive] | { chapter_index: usize, href: String, linear: bool, chars: usize, images: usize, links: usize }
+    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+contents::DEFAULT_CHARS_PER_MINUTE | constant | f32
+contents::LinkKind | enum [non_exhaustive] | { Internal, External }
+    traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+contents::book_images | function | fn(book: &Book) -> Vec<ChapterImage>
+contents::book_links | function | fn(book: &Book) -> Vec<BookLink>
+contents::book_stats | function | fn(book: &Book) -> BookStats
+contents::book_stats_at_speed | function | fn(book: &Book, chars_per_minute: f32) -> BookStats
+contents::effective_page_progression | function | fn(book: &Book) -> PageProgressionDirection
+contents::estimated_reading_minutes | function | fn(chars: usize, chars_per_minute: f32) -> f32
+contents::external_links | function | fn(book: &Book) -> Vec<BookLink>
+contents::image_only_chapters | function | fn(book: &Book) -> Vec<usize>
+contents::is_image_only_chapter | function | fn(book: &Book, chapter_index: usize) -> bool
+contents::link_kind | function | fn(href: &str) -> LinkKind
+contents::spread_direction_for_book | function | fn(book: &Book) -> SpreadDirection
+contents::toc_entry_at | function | fn(book: &Book, chapter_index: usize, char_offset: CharOffset) -> Option<&TocEntry>
+contents::toc_entry_index_at | function | fn(book: &Book, chapter_index: usize, char_offset: CharOffset) -> Option<usize>
+contents::toc_path_at | function | fn(book: &Book, chapter_index: usize, char_offset: CharOffset) -> Vec<&TocEntry>
 display | mod | 
 display::ClipCoord | struct | { value: f32, percent: bool }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
@@ -463,6 +436,29 @@ export::cover_image | function | fn(book: &Book) -> Option<CoverImage>
 export::cover_thumbnail_png | function | fn(book: &Book, max_width: u32, max_height: u32) -> Option<Vec<u8>>
 export::image_thumbnail_png | function | fn(bytes: &[u8], max_width: u32, max_height: u32) -> Option<Vec<u8>>
 export::page_thumbnail_png | function | fn(book: &Book, page_index: usize, max_width: u32, max_height: u32) -> Option<Vec<u8>>
+fixed_layout | mod | 
+fixed_layout::FixedPagePlacement | struct [non_exhaustive] | { page_index: usize, x: f32, y: f32, width: f32, height: f32, scale: f32 }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+fixed_layout::FixedSpread | struct [non_exhaustive] | { placements: Vec<FixedPagePlacement> }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+fixed_layout::FixedSpreadOptions | struct [non_exhaustive] | { cover_alone: bool, shifted: bool, direction: Option<SpreadDirection> }
+    traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
+fixed_layout::FixedViewMode | enum [non_exhaustive] | { Fit, Width, Scroll }
+    traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+fixed_layout::SpreadThresholds | struct [non_exhaustive] | { both: f32, landscape: f32, portrait: f32 }
+    traits: Clone, Copy, Debug, Default, PartialEq, StructuralPartialEq
+    .new:fn(both: f32, landscape: f32, portrait: f32) -> Self
+fixed_layout::can_choose_fixed_view | function | fn(book: &Book) -> bool
+fixed_layout::can_shift_fixed_spread | function | fn(book: &Book) -> bool
+fixed_layout::fixed_layout_scroll_placements | function | fn(book: &Book, viewport_width: f32, zoom: f32) -> Vec<FixedPagePlacement>
+fixed_layout::fixed_layout_single_page | function | fn(book: &Book, page_index: usize, viewport_width: f32, viewport_height: f32) -> Option<Page>
+fixed_layout::fixed_layout_spread_page | function | fn(book: &Book, spread: &FixedSpread, viewport_width: f32, viewport_height: f32) -> Page
+fixed_layout::fixed_layout_spread_pages | function | fn(book: &Book, viewport_width: f32, viewport_height: f32, cover_alone: bool) -> Result<Vec<Page>>
+fixed_layout::fixed_layout_spreads | function | fn(book: &Book, viewport_width: f32, viewport_height: f32, cover_alone: bool) -> Vec<FixedSpread>
+fixed_layout::fixed_layout_spreads_with_options | function | fn(book: &Book, viewport_width: f32, viewport_height: f32, options: &FixedSpreadOptions) -> Vec<FixedSpread>
+fixed_layout::fixed_layout_width_placement | function | fn(book: &Book, page_index: usize, viewport_width: f32, zoom: f32) -> Option<FixedPagePlacement>
+fixed_layout::fixed_page_at_scroll_offset | function | fn(placements: &[FixedPagePlacement], scroll_top: f32, viewport_height: f32) -> Option<usize>
+fixed_layout::should_show_spread | function | fn(book: &Book, user_spread: bool, container_width: f32, landscape: bool, thresholds: &SpreadThresholds) -> bool
 fonts | mod | 
 fonts::FontData | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug
@@ -536,6 +532,12 @@ lazy::ChapterInfo | struct [non_exhaustive] | { href: String, linear: bool, spin
     traits: Clone, Debug, PartialEq, StructuralPartialEq
 lazy::load_book_resource | function | fn(path: &Path, href: &str) -> Result<Vec<u8>>
 lazy::open_book_info | function | fn(path: &Path) -> Result<BookInfo>
+media_overlay | mod | 
+media_overlay::OverlayPosition | struct [non_exhaustive] | { chapter_index: usize, clip_index: usize, char_offset: Option<CharOffset>, audio_href: String, clip_elapsed_ms: u64 }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+media_overlay::overlay_position_at | function | fn(book: &Book, chapter_index: usize, time_ms: u64) -> Option<OverlayPosition>
+media_overlay::overlay_time_for_offset | function | fn(book: &Book, chapter_index: usize, char_offset: CharOffset) -> Option<u64>
+media_overlay::overlay_total_duration_ms | function | fn(book: &Book) -> u64
 notes | mod | 
 notes::Footnote | struct [non_exhaustive] | { kind: NoteKind, id: Option<String>, chapter_index: usize, char_start: CharOffset, char_end: CharOffset, text: String, truncated: bool }
     traits: Clone, Debug, PartialEq, StructuralPartialEq

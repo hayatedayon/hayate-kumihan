@@ -1,0 +1,560 @@
+//! What a host UI shows about a book without typesetting it: the current
+//! table-of-contents entry, the default page progression, reading
+//! statistics, and link and image inventories (including image-only
+//! chapter detection).
+//!
+//! Everything here is derived from the parsed [`Book`] without typesetting,
+//! so hosts can populate sidebars and menus before (or without) laying the
+//! book out.
+
+use crate::epub::parse_chapter;
+use crate::epub::{Book, Inline, PageProgressionDirection, TocEntry};
+use crate::location::CharOffset;
+use crate::reading::SpreadDirection;
+
+const MAX_CATALOG_ITEMS: usize = 100_000;
+
+// ---------------------------------------------------------------- progression
+
+/// Spread direction implied by the book's declared page
+/// progression, falling back to the writing mode when the book
+/// declares the EPUB default but is vertical (Japanese books
+/// often omit the attribute and rely on `writing-mode`).
+pub fn spread_direction_for_book(book: &Book) -> SpreadDirection {
+    if book.page_progression.is_rtl() || book.vertical {
+        SpreadDirection::RightToLeft
+    } else {
+        SpreadDirection::LeftToRight
+    }
+}
+
+/// Effective progression for page-turn keys: declared direction,
+/// with vertical books treated as right-to-left even when the
+/// attribute is absent (the common Japanese EPUB shape).
+pub fn effective_page_progression(book: &Book) -> PageProgressionDirection {
+    if book.page_progression.is_rtl() || book.vertical {
+        PageProgressionDirection::Rtl
+    } else {
+        PageProgressionDirection::Ltr
+    }
+}
+
+// ---------------------------------------------------------------- toc position
+
+/// Index into `book.toc` of the entry governing a reading
+/// position: the last entry at or before (`chapter_index`,
+/// `char_offset`) in reading order. `None` before the first
+/// entry or when the book has no table of contents. This is the
+/// "highlight the current chapter in the sidebar" lookup.
+pub fn toc_entry_index_at(
+    book: &Book,
+    chapter_index: usize,
+    char_offset: CharOffset,
+) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for (i, entry) in book.toc.iter().enumerate() {
+        let Some(entry_chapter) = entry.chapter_index else {
+            continue;
+        };
+        let entry_offset = entry.char_offset.unwrap_or(CharOffset(0));
+        if entry_chapter < chapter_index
+            || (entry_chapter == chapter_index && entry_offset <= char_offset)
+        {
+            best = Some(i);
+        }
+    }
+    best
+}
+
+/// The governing TOC entry itself; see [`toc_entry_index_at`].
+pub fn toc_entry_at(
+    book: &Book,
+    chapter_index: usize,
+    char_offset: CharOffset,
+) -> Option<&TocEntry> {
+    toc_entry_index_at(book, chapter_index, char_offset).map(|i| &book.toc[i])
+}
+
+/// Breadcrumb of TOC entries from the top level down to the
+/// governing entry (e.g. part > chapter > section), for headers
+/// that show where the reader currently is.
+pub fn toc_path_at(book: &Book, chapter_index: usize, char_offset: CharOffset) -> Vec<&TocEntry> {
+    let Some(mut index) = toc_entry_index_at(book, chapter_index, char_offset) else {
+        return Vec::new();
+    };
+    let mut path = vec![&book.toc[index]];
+    let mut level = book.toc[index].level;
+    while level > 0 && index > 0 {
+        index -= 1;
+        if book.toc[index].level < level {
+            level = book.toc[index].level;
+            path.push(&book.toc[index]);
+        }
+    }
+    path.reverse();
+    path
+}
+
+// ---------------------------------------------------------------- statistics
+
+/// Per-chapter character counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ChapterStats {
+    /// Index of the chapter in the book.
+    pub chapter_index: usize,
+    /// Archive path of the chapter.
+    pub href: String,
+    /// Whether the chapter is in the main reading flow.
+    pub linear: bool,
+    /// Plain-text characters (ruby readings excluded).
+    pub chars: usize,
+    /// Images in the chapter.
+    pub images: usize,
+    /// Links in the chapter.
+    pub links: usize,
+}
+
+/// Whole-book statistics for library / progress displays.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct BookStats {
+    /// Counts for each chapter.
+    pub chapters: Vec<ChapterStats>,
+    /// Characters in linear chapters (the reading flow).
+    pub total_chars: usize,
+    /// Characters in all chapters including non-linear ones.
+    pub total_chars_all: usize,
+    /// Images in all chapters.
+    pub total_images: usize,
+    /// Links in all chapters.
+    pub total_links: usize,
+    /// Entries in the table of contents.
+    pub toc_entries: usize,
+    /// Estimated reading time for the linear flow at the given
+    /// speed. Japanese prose averages roughly 400-600
+    /// characters per minute for most readers.
+    pub estimated_minutes: f32,
+}
+
+/// Default reading speed assumption, characters per minute.
+pub const DEFAULT_CHARS_PER_MINUTE: f32 = 500.0;
+
+/// Statistics of the book, with the estimated reading time at [`DEFAULT_CHARS_PER_MINUTE`].
+pub fn book_stats(book: &Book) -> BookStats {
+    book_stats_at_speed(book, DEFAULT_CHARS_PER_MINUTE)
+}
+
+/// Statistics of the book, with the estimated reading time at `chars_per_minute`.
+pub fn book_stats_at_speed(book: &Book, chars_per_minute: f32) -> BookStats {
+    crate::epub::guarded(
+        || BookStats {
+            chapters: Vec::new(),
+            total_chars: 0,
+            total_chars_all: 0,
+            total_images: 0,
+            total_links: 0,
+            toc_entries: 0,
+            estimated_minutes: 0.0,
+        },
+        || {
+            let mut chapters = Vec::with_capacity(book.chapters.len());
+            let mut total_chars = 0usize;
+            let mut total_chars_all = 0usize;
+            let mut total_images = 0usize;
+            let mut total_links = 0usize;
+            for (i, chapter) in book.chapters.iter().enumerate() {
+                let parsed = parse_chapter(&chapter.xhtml, &chapter.href);
+                let chars = parsed.plain_text.chars().count();
+                let mut images = 0usize;
+                let mut links = 0usize;
+                let mut prev_link: Option<&str> = None;
+                for block in &parsed.blocks {
+                    for inline in &block.inlines {
+                        match inline {
+                            Inline::Image { .. } | Inline::Svg { .. } => images += 1,
+                            _ => {}
+                        }
+                        let link = inline_link(inline);
+                        if link.is_some() && link != prev_link {
+                            links += 1;
+                        }
+                        prev_link = link;
+                    }
+                }
+                total_chars_all += chars;
+                if chapter.linear {
+                    total_chars += chars;
+                }
+                total_images += images;
+                total_links += links;
+                chapters.push(ChapterStats {
+                    chapter_index: i,
+                    href: chapter.href.clone(),
+                    linear: chapter.linear,
+                    chars,
+                    images,
+                    links,
+                });
+            }
+            let speed = if chars_per_minute.is_finite() && chars_per_minute > 0.0 {
+                chars_per_minute
+            } else {
+                DEFAULT_CHARS_PER_MINUTE
+            };
+            BookStats {
+                chapters,
+                total_chars,
+                total_chars_all,
+                total_images,
+                total_links,
+                toc_entries: book.toc.len(),
+                estimated_minutes: total_chars as f32 / speed,
+            }
+        },
+    )
+}
+
+/// Estimated minutes to read `chars` characters at `speed`
+/// characters per minute (invalid speeds use the default).
+pub fn estimated_reading_minutes(chars: usize, chars_per_minute: f32) -> f32 {
+    let speed = if chars_per_minute.is_finite() && chars_per_minute > 0.0 {
+        chars_per_minute
+    } else {
+        DEFAULT_CHARS_PER_MINUTE
+    };
+    chars as f32 / speed
+}
+
+fn inline_link(inline: &Inline) -> Option<&str> {
+    match inline {
+        Inline::Text { ctx, .. }
+        | Inline::Ruby { ctx, .. }
+        | Inline::Image { ctx, .. }
+        | Inline::Math { ctx, .. }
+        | Inline::Svg { ctx, .. }
+        | Inline::CellEnd { ctx, .. } => ctx.link.as_deref(),
+        Inline::Break { .. } => None,
+    }
+}
+
+fn inline_text(inline: &Inline) -> &str {
+    match inline {
+        Inline::Text { text, .. } | Inline::Math { text, .. } => text,
+        Inline::Ruby { base, .. } => base,
+        Inline::Image { alt, .. } => alt,
+        _ => "",
+    }
+}
+
+// ---------------------------------------------------------------- links
+
+/// Whether a link stays inside the book or leaves it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LinkKind {
+    /// The target is inside the book.
+    Internal,
+    /// The target is outside the book (a URL).
+    External,
+}
+
+/// One link occurrence in reading order.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct BookLink {
+    /// Chapter holding the link.
+    pub chapter_index: usize,
+    /// Character offset of the link in the chapter.
+    pub char_offset: CharOffset,
+    /// Link text as written (may be empty for image links).
+    pub text: String,
+    /// Resolved archive path (+fragment) for internal links,
+    /// raw URL for external ones.
+    pub href: String,
+    /// Whether the link stays in the book.
+    pub kind: LinkKind,
+    /// Target chapter for internal links, when resolvable.
+    pub target_chapter: Option<usize>,
+    /// Target char offset for internal links, when resolvable.
+    pub target_offset: Option<CharOffset>,
+}
+
+/// Classify a resolved href: external when it carries an
+/// allowed scheme (http/https/mailto/tel — dangerous schemes
+/// were already dropped at parse time).
+pub fn link_kind(href: &str) -> LinkKind {
+    let lower = href.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("tel:")
+    {
+        LinkKind::External
+    } else {
+        LinkKind::Internal
+    }
+}
+
+/// Every link in the book, in reading order, with consecutive
+/// inlines of one anchor merged into a single entry.
+pub fn book_links(book: &Book) -> Vec<BookLink> {
+    crate::epub::guarded_default(|| {
+        let mut out: Vec<BookLink> = Vec::new();
+        for (chapter_index, chapter) in book.chapters.iter().enumerate() {
+            let parsed = parse_chapter(&chapter.xhtml, &chapter.href);
+            for block in &parsed.blocks {
+                for inline in &block.inlines {
+                    let Some(href) = inline_link(inline) else {
+                        continue;
+                    };
+                    let offset = inline.char_offset();
+                    if let Some(last) = out.last_mut() {
+                        if last.chapter_index == chapter_index && last.href == href {
+                            // Same anchor continuing: extend its text.
+                            let text = inline_text(inline);
+                            if last.text.len() + text.len() <= 4096 {
+                                last.text.push_str(text);
+                            }
+                            continue;
+                        }
+                    }
+                    if out.len() >= MAX_CATALOG_ITEMS {
+                        return out;
+                    }
+                    let kind = link_kind(href);
+                    let (target_chapter, target_offset) = if kind == LinkKind::Internal {
+                        resolve_internal_target(book, href)
+                    } else {
+                        (None, None)
+                    };
+                    out.push(BookLink {
+                        chapter_index,
+                        char_offset: CharOffset(offset),
+                        text: inline_text(inline).chars().take(1024).collect(),
+                        href: href.to_string(),
+                        kind,
+                        target_chapter,
+                        target_offset,
+                    });
+                }
+            }
+        }
+        out
+    })
+}
+
+/// Only the external links (for a "links in this book" list or
+/// a privacy check that the book points outside).
+pub fn external_links(book: &Book) -> Vec<BookLink> {
+    crate::epub::guarded_default(|| {
+        book_links(book)
+            .into_iter()
+            .filter(|l| l.kind == LinkKind::External)
+            .collect()
+    })
+}
+
+fn resolve_internal_target(book: &Book, href: &str) -> (Option<usize>, Option<CharOffset>) {
+    let (path, fragment) = match href.split_once('#') {
+        Some((p, f)) => (p, Some(f)),
+        None => (href, None),
+    };
+    let Some(chapter_index) = book.chapters.iter().position(|c| c.href == path) else {
+        return (None, None);
+    };
+    let offset = fragment.and_then(|frag| {
+        let chapter = &book.chapters[chapter_index];
+        parse_chapter(&chapter.xhtml, &chapter.href)
+            .anchors
+            .get(frag)
+            .copied()
+            .map(CharOffset)
+    });
+    (Some(chapter_index), offset)
+}
+
+// ---------------------------------------------------------------- images
+
+/// One image occurrence with its alternative text, for
+/// accessibility listings and image galleries.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ChapterImage {
+    /// Chapter holding the image.
+    pub chapter_index: usize,
+    /// Character offset of the image in the chapter.
+    pub char_offset: CharOffset,
+    /// Archive path of the image (see [`Book::image`](crate::Book::image)); empty for inline SVG.
+    pub href: String,
+    /// `alt` text as written (empty when absent — itself an
+    /// accessibility signal hosts may surface).
+    pub alt: String,
+    /// Whether the image is inline SVG markup instead of a file.
+    pub inline_svg: bool,
+}
+
+/// Every image in reading order, with alt text.
+pub fn book_images(book: &Book) -> Vec<ChapterImage> {
+    crate::epub::guarded_default(|| {
+        let mut out = Vec::new();
+        for (chapter_index, chapter) in book.chapters.iter().enumerate() {
+            let parsed = parse_chapter(&chapter.xhtml, &chapter.href);
+            for block in &parsed.blocks {
+                for inline in &block.inlines {
+                    match inline {
+                        Inline::Image {
+                            src,
+                            alt,
+                            char_offset,
+                            ..
+                        } => out.push(ChapterImage {
+                            chapter_index,
+                            char_offset: CharOffset(*char_offset),
+                            href: src.clone(),
+                            alt: alt.clone(),
+                            inline_svg: false,
+                        }),
+                        Inline::Svg { char_offset, .. } => out.push(ChapterImage {
+                            chapter_index,
+                            char_offset: CharOffset(*char_offset),
+                            href: String::new(),
+                            alt: String::new(),
+                            inline_svg: true,
+                        }),
+                        _ => {}
+                    }
+                    if out.len() >= MAX_CATALOG_ITEMS {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
+    })
+}
+
+/// True when a chapter carries no readable text (only images /
+/// SVG / whitespace): illustration pages, cover chapters and
+/// the like. Hosts use this to suppress progress footers and
+/// text-selection affordances on such pages.
+pub fn is_image_only_chapter(book: &Book, chapter_index: usize) -> bool {
+    crate::epub::guarded_default(|| {
+        let Some(chapter) = book.chapters.get(chapter_index) else {
+            return false;
+        };
+        let parsed = parse_chapter(&chapter.xhtml, &chapter.href);
+        if !parsed.plain_text.trim().is_empty() {
+            return false;
+        }
+        parsed.blocks.iter().any(|block| {
+            block
+                .inlines
+                .iter()
+                .any(|i| matches!(i, Inline::Image { .. } | Inline::Svg { .. }))
+        })
+    })
+}
+
+/// Indices of all image-only chapters.
+pub fn image_only_chapters(book: &Book) -> Vec<usize> {
+    crate::epub::guarded_default(|| {
+        (0..book.chapters.len())
+            .filter(|&i| is_image_only_chapter(book, i))
+            .collect()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::epub::Chapter;
+
+    fn chapter(href: &str, body: &str) -> Chapter {
+        Chapter {
+            href: href.to_string(),
+            xhtml: format!("<html><body>{body}</body></html>"),
+            linear: true,
+            spine_index: 0,
+            idref: None,
+            semantic_types: Vec::new(),
+        }
+    }
+
+    fn sample_book() -> Book {
+        Book {
+            title: "t".to_string(),
+            chapters: vec![
+                chapter(
+                    "c1.xhtml",
+                    "<h1 id=\"a\">一章</h1><p>本文<a href=\"c2.xhtml#x\">次へ</a>と<a href=\"https://example.com/\">外</a></p><p><img src=\"i.png\" alt=\"挿絵\"/></p>",
+                ),
+                chapter("c2.xhtml", "<h1 id=\"x\">二章</h1><p>続き</p>"),
+                chapter("c3.xhtml", "<p><img src=\"only.png\" alt=\"\"/></p>"),
+            ],
+            toc: vec![
+                TocEntry {
+                    label: "一章".into(),
+                    chapter_index: Some(0),
+                    char_offset: Some(CharOffset(0)),
+                    level: 0,
+                    ..Default::default()
+                },
+                TocEntry {
+                    label: "二章".into(),
+                    chapter_index: Some(1),
+                    char_offset: Some(CharOffset(0)),
+                    level: 0,
+                    ..Default::default()
+                },
+            ],
+            ..Book::default()
+        }
+    }
+
+    #[test]
+    fn toc_position_and_path() {
+        let book = sample_book();
+        assert_eq!(toc_entry_index_at(&book, 0, CharOffset(0)), Some(0));
+        assert_eq!(toc_entry_index_at(&book, 1, CharOffset(5)), Some(1));
+        assert_eq!(toc_entry_at(&book, 2, CharOffset(0)).unwrap().label, "二章");
+        assert_eq!(toc_path_at(&book, 1, CharOffset(0)).len(), 1);
+    }
+
+    #[test]
+    fn stats_links_images() {
+        let book = sample_book();
+        let stats = book_stats(&book);
+        assert_eq!(stats.chapters.len(), 3);
+        assert!(stats.total_chars > 0);
+        assert_eq!(stats.total_images, 2);
+        let links = book_links(&book);
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].kind, LinkKind::Internal);
+        assert_eq!(links[0].target_chapter, Some(1));
+        assert_eq!(external_links(&book).len(), 1);
+        let images = book_images(&book);
+        assert_eq!(images[0].alt, "挿絵");
+        assert!(is_image_only_chapter(&book, 2));
+        assert!(!is_image_only_chapter(&book, 0));
+        assert_eq!(image_only_chapters(&book), vec![2]);
+    }
+
+    #[test]
+    fn progression_defaults() {
+        let mut book = sample_book();
+        assert_eq!(
+            effective_page_progression(&book),
+            PageProgressionDirection::Ltr
+        );
+        book.vertical = true;
+        assert_eq!(
+            effective_page_progression(&book),
+            PageProgressionDirection::Rtl
+        );
+        assert_eq!(
+            spread_direction_for_book(&book),
+            SpreadDirection::RightToLeft
+        );
+    }
+}
