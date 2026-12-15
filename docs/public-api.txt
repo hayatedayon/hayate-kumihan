@@ -321,6 +321,9 @@ catalog::LinkKind | enum [non_exhaustive] | { Internal, External }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
 catalog::OverlayPosition | struct [non_exhaustive] | { chapter_index: usize, clip_index: usize, char_offset: Option<CharOffset>, audio_href: String, clip_elapsed_ms: u64 }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+catalog::SpreadThresholds | struct [non_exhaustive] | { both: f32, landscape: f32, portrait: f32 }
+    traits: Clone, Copy, Debug, Default, PartialEq, StructuralPartialEq
+    .new:fn(both: f32, landscape: f32, portrait: f32) -> Self
 catalog::book_images | function | fn(book: &Book) -> Vec<ChapterImage>
 catalog::book_links | function | fn(book: &Book) -> Vec<BookLink>
 catalog::book_stats | function | fn(book: &Book) -> BookStats
@@ -344,7 +347,7 @@ catalog::link_kind | function | fn(href: &str) -> LinkKind
 catalog::overlay_position_at | function | fn(book: &Book, chapter_index: usize, time_ms: u64) -> Option<OverlayPosition>
 catalog::overlay_time_for_offset | function | fn(book: &Book, chapter_index: usize, char_offset: CharOffset) -> Option<u64>
 catalog::overlay_total_duration_ms | function | fn(book: &Book) -> u64
-catalog::should_show_spread | function | fn(book: &Book, user_spread: bool, container_width: f32, landscape: bool) -> bool
+catalog::should_show_spread | function | fn(book: &Book, user_spread: bool, container_width: f32, landscape: bool, thresholds: &SpreadThresholds) -> bool
 catalog::spread_direction_for_book | function | fn(book: &Book) -> SpreadDirection
 catalog::toc_entry_at | function | fn(book: &Book, chapter_index: usize, char_offset: CharOffset) -> Option<&TocEntry>
 catalog::toc_entry_index_at | function | fn(book: &Book, chapter_index: usize, char_offset: CharOffset) -> Option<usize>
