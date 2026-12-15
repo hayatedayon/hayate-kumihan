@@ -436,7 +436,7 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
         }
         Some("zip") => {
             // An EPUB renamed .zip still opens as EPUB; anything
-            // else follows the plain-ZIP rules in formats.rs (the
+            // else follows the plain-ZIP rules in formats/zip_book.rs (the
             // same discrimination as Hayate Reader's).
             let is_epub = std::fs::File::open(path)
                 .and_then(|f| zip::ZipArchive::new(f).map_err(std::io::Error::other))

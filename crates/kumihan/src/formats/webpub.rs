@@ -1,0 +1,226 @@
+//! Readium Web Publication manifests (`.webpub`).
+
+use super::common::*;
+use super::*;
+
+/// Open a `.webpub` package: a zip with a Readium Web
+/// Publication Manifest (`manifest.json`) whose `readingOrder`
+/// resources are XHTML/HTML chapters inside the same zip.
+/// External (http/https) resources are never fetched; a package
+/// whose reading order is entirely external is an error.
+pub fn open_webpub(path: &Path) -> Result<Book> {
+    crate::book::guard(|| open_webpub_unguarded(path))
+}
+
+pub(crate) fn open_webpub_unguarded(path: &Path) -> Result<Book> {
+    let file = std::fs::File::open(path)?;
+    let mut zip = zip::ZipArchive::new(file).map_err(Error::zip)?;
+    if zip.len() > MAX_ZIP_ENTRIES {
+        return Err(Error::limit_exceeded("zip entry count"));
+    }
+    let read_named =
+        |zip: &mut zip::ZipArchive<std::fs::File>, name: &str, cap: u64| -> Option<Vec<u8>> {
+            let entry = zip.by_name(name).ok()?;
+            if entry.size() > cap {
+                return None;
+            }
+            let mut buf = Vec::new();
+            entry.take(cap + 1).read_to_end(&mut buf).ok()?;
+            (buf.len() as u64 <= cap).then_some(buf)
+        };
+    let manifest_bytes = read_named(&mut zip, "manifest.json", MAX_FILE_BYTES)
+        .ok_or(Error::missing("webpub manifest.json"))?;
+    let manifest =
+        parse_json(&manifest_bytes).map_err(|_| Error::unsupported("webpub manifest json"))?;
+    let metadata_json = manifest.get("metadata").cloned().unwrap_or(Json::Null);
+    let title = metadata_json
+        .get("title")
+        .and_then(|v| v.as_text())
+        .unwrap_or_else(|| title_hint(path));
+    let mut metadata = Metadata {
+        titles: vec![title.clone()],
+        creators: metadata_json
+            .get("author")
+            .map(|v| v.as_texts())
+            .unwrap_or_default(),
+        language: metadata_json.get("language").and_then(|v| v.as_text()),
+        identifier: metadata_json.get("identifier").and_then(|v| v.as_text()),
+        publisher: metadata_json.get("publisher").and_then(|v| v.as_text()),
+        description: metadata_json.get("description").and_then(|v| v.as_text()),
+        date: metadata_json.get("published").and_then(|v| v.as_text()),
+        subjects: metadata_json
+            .get("subject")
+            .map(|v| v.as_texts())
+            .unwrap_or_default(),
+        series: metadata_json
+            .get("belongsTo")
+            .and_then(|v| v.get("series"))
+            .and_then(|v| v.as_text()),
+        ..Metadata::default()
+    };
+    if metadata.creators.len() > 256 {
+        metadata.creators.truncate(256);
+    }
+
+    let href_of = |link: &Json| -> Option<String> {
+        let href = link.get("href").and_then(|v| v.as_str())?;
+        let href = href.split('#').next().unwrap_or(href);
+        if href.contains("://") || href.starts_with("//") {
+            return None;
+        }
+        Some(percent_decode(href.trim_start_matches('/')))
+    };
+    let mut chapters: Vec<Chapter> = Vec::new();
+    let mut chapter_titles: Vec<String> = Vec::new();
+    let mut total_chapter_bytes = 0usize;
+    for link in manifest
+        .get("readingOrder")
+        .map(|v| v.as_arr())
+        .unwrap_or(&[])
+    {
+        if chapters.len() >= MAX_CHAPTERS {
+            return Err(Error::limit_exceeded("webpub chapter count"));
+        }
+        let Some(href) = href_of(link) else { continue };
+        let Some(bytes) = read_named(&mut zip, &href, MAX_FILE_BYTES) else {
+            continue;
+        };
+        total_chapter_bytes = total_chapter_bytes.saturating_add(bytes.len());
+        if total_chapter_bytes > 256 * 1024 * 1024 {
+            return Err(Error::limit_exceeded("webpub chapter bytes"));
+        }
+        let text = decode_text_bytes(&bytes);
+        let lower = href.to_ascii_lowercase();
+        let xhtml = if lower.ends_with(".txt") || lower.ends_with(".text") {
+            let mut body = String::new();
+            for para in text.split("\n\n") {
+                let para = para.trim();
+                if !para.is_empty() {
+                    body.push_str(&format!("<p>{}</p>", escape_html(para)));
+                }
+            }
+            wrap_xhtml(&title, &body)
+        } else {
+            text
+        };
+        chapter_titles.push(
+            link.get("title")
+                .and_then(|v| v.as_text())
+                .unwrap_or_default(),
+        );
+        let index = chapters.len();
+        chapters.push(chapter(&href, xhtml, index));
+    }
+    if chapters.is_empty() {
+        return Err(Error::missing("webpub reading order chapters"));
+    }
+    // Resources: images, stylesheet and cover.
+    let mut images: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut css = String::new();
+    let mut cover = None;
+    let mut total_image_bytes = 0usize;
+    let mut resource_links: Vec<Json> = Vec::new();
+    for key in ["resources", "links"] {
+        if let Some(items) = manifest.get(key) {
+            resource_links.extend(items.as_arr().iter().cloned());
+        }
+    }
+    for link in &resource_links {
+        let Some(href) = href_of(link) else { continue };
+        let rels: Vec<String> = link.get("rel").map(|v| v.as_texts()).unwrap_or_default();
+        let media = link.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if is_image_name(&href) || media.starts_with("image/") {
+            if let Some(bytes) = read_named(&mut zip, &href, MAX_IMAGE_BYTES as u64) {
+                total_image_bytes = total_image_bytes.saturating_add(bytes.len());
+                if total_image_bytes > MAX_TOTAL_IMAGE_BYTES {
+                    return Err(Error::limit_exceeded("total image bytes"));
+                }
+                if rels.iter().any(|r| r == "cover") && cover.is_none() {
+                    cover = Some(crate::book::Cover {
+                        href: href.clone(),
+                        media_type: if media.is_empty() {
+                            "image/png".to_string()
+                        } else {
+                            media.to_string()
+                        },
+                    });
+                }
+                images.insert(href, bytes);
+            }
+        } else if href.to_ascii_lowercase().ends_with(".css") && css.len() < 16 * 1024 * 1024 {
+            if let Some(bytes) = read_named(&mut zip, &href, 16 * 1024 * 1024) {
+                css.push_str(&decode_text_bytes(&bytes));
+                css.push('\n');
+            }
+        }
+    }
+    // TOC from the manifest, else reading-order titles.
+    let mut toc: Vec<TocEntry> = Vec::new();
+    fn walk_toc(items: &[Json], chapters: &[Chapter], level: usize, toc: &mut Vec<TocEntry>) {
+        for item in items {
+            if toc.len() >= 10_000 || level > 32 {
+                return;
+            }
+            let label = item.get("title").and_then(|v| v.as_text());
+            let href = item.get("href").and_then(|v| v.as_str());
+            if let (Some(label), Some(href)) = (label, href) {
+                let (path, fragment) = match href.split_once('#') {
+                    Some((p, f)) => (p.to_string(), Some(f.to_string())),
+                    None => (href.to_string(), None),
+                };
+                let path = percent_decode(path.trim_start_matches('/'));
+                let chapter_index = chapters.iter().position(|c| c.href == path);
+                toc.push(TocEntry {
+                    label,
+                    href: path,
+                    fragment,
+                    level,
+                    chapter_index,
+                    char_offset: Some(CharOffset(0)),
+                    epub_type: None,
+                });
+            }
+            if let Some(children) = item.get("children") {
+                walk_toc(children.as_arr(), chapters, level + 1, toc);
+            }
+        }
+    }
+    if let Some(items) = manifest.get("toc") {
+        walk_toc(items.as_arr(), &chapters, 0, &mut toc);
+    }
+    if toc.is_empty() {
+        for (i, (chapter, label)) in chapters.iter().zip(chapter_titles.iter()).enumerate() {
+            if !label.trim().is_empty() {
+                toc.push(TocEntry {
+                    label: label.clone(),
+                    href: chapter.href.clone(),
+                    fragment: None,
+                    level: 0,
+                    chapter_index: Some(i),
+                    char_offset: Some(CharOffset(0)),
+                    epub_type: None,
+                });
+            }
+        }
+    }
+    let vertical = metadata_json
+        .get("readingProgression")
+        .and_then(|v| v.as_str())
+        == Some("rtl");
+    Ok(Book {
+        title,
+        chapters,
+        vertical,
+        page_progression: if vertical {
+            PageProgressionDirection::Rtl
+        } else {
+            PageProgressionDirection::Ltr
+        },
+        css,
+        images: crate::book::shared_images(images),
+        toc,
+        metadata,
+        cover,
+        ..Book::default()
+    })
+}

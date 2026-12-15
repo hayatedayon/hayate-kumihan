@@ -5970,7 +5970,7 @@ mod coverage_tests {
     /// 公開関数を足したら、ここに加えて同じ入口を通す。
     #[test]
     fn functions_that_read_a_book_start_inside_a_guard() {
-        let sources: [(&str, &str); 16] = [
+        let sources: [(&str, &str); 19] = [
             ("book.rs", include_str!("book.rs")),
             ("html.rs", include_str!("html.rs")),
             ("search.rs", include_str!("search.rs")),
@@ -5982,7 +5982,13 @@ mod coverage_tests {
             ("assist.rs", include_str!("assist.rs")),
             ("reading.rs", include_str!("reading.rs")),
             ("cover.rs", include_str!("cover.rs")),
-            ("formats.rs", include_str!("formats.rs")),
+            (
+                "formats/single_html.rs",
+                include_str!("formats/single_html.rs"),
+            ),
+            ("formats/markdown.rs", include_str!("formats/markdown.rs")),
+            ("formats/fb2.rs", include_str!("formats/fb2.rs")),
+            ("formats/markup.rs", include_str!("formats/markup.rs")),
             ("aozora/mod.rs", include_str!("aozora/mod.rs")),
             ("aozora/text.rs", include_str!("aozora/text.rs")),
             ("lazy.rs", include_str!("lazy.rs")),
@@ -6029,10 +6035,10 @@ mod coverage_tests {
             ("cover.rs", "cover_thumbnail_png"),
             ("cover.rs", "page_thumbnail_png"),
             ("cover.rs", "image_thumbnail_png"),
-            ("formats.rs", "parse_html_book"),
-            ("formats.rs", "parse_markdown_book"),
-            ("formats.rs", "parse_fb2_book"),
-            ("formats.rs", "parse_markup_book"),
+            ("formats/single_html.rs", "parse_html_book"),
+            ("formats/markdown.rs", "parse_markdown_book"),
+            ("formats/fb2.rs", "parse_fb2_book"),
+            ("formats/markup.rs", "parse_markup_book"),
             ("aozora/mod.rs", "parse_aozora_text"),
             ("aozora/text.rs", "decode_text_bytes"),
             ("lazy.rs", "load_chapter_xhtml"),

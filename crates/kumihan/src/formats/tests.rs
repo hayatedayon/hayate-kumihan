@@ -1,0 +1,819 @@
+// ---- markup_inline: 深さと作業量の上限を置く前の実装と、普通の入力で同じ出力になること ----
+
+fn markup_inline_reference(text: &str, kind: MarkupKind) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let rest: String = chars[i..].iter().collect();
+        let mut handled = false;
+        if kind == MarkupKind::Tex && chars[i] == '\\' {
+            for (command, tag) in [
+                ("textbf", "strong"),
+                ("emph", "em"),
+                ("textit", "em"),
+                ("texttt", "code"),
+                ("underline", "u"),
+            ] {
+                if let Some(inner) = tex_arg(&rest, command) {
+                    let consumed = rest.find('}').map(|p| p + 1).unwrap_or(rest.len());
+                    out.push_str(&format!(
+                        "<{tag}>{}</{tag}>",
+                        markup_inline_reference(&inner, kind)
+                    ));
+                    i += rest[..consumed].chars().count();
+                    handled = true;
+                    break;
+                }
+            }
+            if handled {
+                continue;
+            }
+            // Unknown command: drop the command name, keep a
+            // braced argument as plain text.
+            let name_len = rest[1..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphabetic())
+                .count();
+            if name_len > 0 {
+                let after: String = rest.chars().skip(1 + name_len).collect();
+                if let Some(inner) = after
+                    .strip_prefix('{')
+                    .and_then(|s| s.rfind('}').map(|end| s[..end].to_string()))
+                {
+                    out.push_str(&markup_inline_reference(&inner, kind));
+                    i += 1 + name_len + inner.chars().count() + 2;
+                } else {
+                    i += 1 + name_len;
+                }
+                continue;
+            }
+        }
+        for (marker, tag) in [("**", "strong"), ("``", "code"), ("*", "em")] {
+            let found = rest
+                .strip_prefix(marker)
+                .and_then(|tail| tail.find(marker).filter(|end| *end > 0));
+            if let Some(end) = found {
+                let inner = &rest[marker.len()..marker.len() + end];
+                if !inner.contains('\n') {
+                    out.push_str(&format!("<{tag}>{}</{tag}>", escape_html(inner)));
+                    i += marker.len() + inner.chars().count() + marker.len();
+                    handled = true;
+                    break;
+                }
+            }
+        }
+        if handled {
+            continue;
+        }
+        out.push_str(&escape_html(&chars[i].to_string()));
+        i += 1;
+    }
+    out
+}
+
+#[test]
+fn markup_inline_matches_the_reference_on_small_inputs() {
+    // 記号の組み合わせを総当たりする（長さ 8 まで、約 8 万通り）。
+    let alphabet = ['\\', '{', '}', '*', 'a', ' ', 'é', '`'];
+    let mut count = 0usize;
+    let mut buf = Vec::new();
+    fn go(buf: &mut Vec<usize>, alphabet: &[char], left: usize, count: &mut usize) {
+        let text: String = buf.iter().map(|&i| alphabet[i]).collect();
+        // 変更前は、`{` と `}` の対応を取らず、1 行に `}` が 2 つ以上あると同じ文字列を
+        // 繰り返し出した（直した）。突き合わせるのは、`{…}` が高々 1 組で対応の取れた入力と、
+        // TeX 以外の記法。
+        let pairs = brace_matches(&text).len();
+        let braces_agree =
+            pairs <= 1 && text.matches('{').count() == pairs && text.matches('}').count() == pairs;
+        for kind in [MarkupKind::Tex, MarkupKind::Org] {
+            if kind == MarkupKind::Tex && !braces_agree {
+                continue;
+            }
+            assert_eq!(
+                markup_inline(&text, kind),
+                markup_inline_reference(&text, kind),
+                "{text:?} {kind:?}"
+            );
+        }
+        *count += 1;
+        if left == 0 {
+            return;
+        }
+        for i in 0..alphabet.len() {
+            buf.push(i);
+            go(buf, alphabet, left - 1, count);
+            buf.pop();
+        }
+    }
+    go(&mut buf, &alphabet, 6, &mut count);
+    assert!(count > 100_000);
+    for text in [
+        r"\textbf{太字} です。",
+        r"\section{見出し} 本文 *em* **strong** ``code``",
+        "日本語の *強調* と **太字** と ``等幅`` の段落。",
+    ] {
+        for kind in [MarkupKind::Tex, MarkupKind::Org] {
+            assert_eq!(
+                markup_inline(text, kind),
+                markup_inline_reference(text, kind)
+            );
+        }
+    }
+}
+
+#[test]
+fn tex_commands_use_the_matching_brace() {
+    let tex = |t: &str| markup_inline(t, MarkupKind::Tex);
+    assert_eq!(
+        tex(r"\textbf{太字} と \emph{強調} と \texttt{code} です。"),
+        "<strong>太字</strong> と <em>強調</em> と <code>code</code> です。"
+    );
+    assert_eq!(
+        tex(r"\textbf{a \textit{b} c} d"),
+        "<strong>a <em>b</em> c</strong> d"
+    );
+    assert_eq!(tex(r"\unknown{引数} と \other{x}"), "引数 と x");
+    assert_eq!(tex(r"\textbf{閉じない"), "{閉じない");
+}
+
+#[test]
+fn nested_tex_commands_stay_linear() {
+    crate::test_scaling::assert_not_quadratic("入れ子の TeX の命令", 10_000, |depth| {
+        let text = format!("{}x{}", "\\textbf{".repeat(depth), "}".repeat(depth));
+        let start = std::time::Instant::now();
+        let out = markup_inline(&text, MarkupKind::Tex);
+        let took = start.elapsed();
+        assert!(out.len() < text.len() * 8, "{} バイト", out.len());
+        took
+    });
+    let begins = "\\begin{".repeat(60_000);
+    let out = markup_inline(&begins, MarkupKind::Tex);
+    assert!(out.len() < begins.len() * 8, "{} バイト", out.len());
+}
+
+#[test]
+fn pml_meta_value_cut_inside_a_multibyte_char_does_not_panic() {
+    // 8192 バイトの上限が 3 バイト文字の途中に当たる。
+    let pml = format!("{}title=\"題\"", "あ".repeat(2731));
+    assert!(super::pml_meta_value(&pml, "title").is_none());
+    assert_eq!(
+        super::pml_meta_value("title=\"題\"", "title").as_deref(),
+        Some("題")
+    );
+}
+
+#[test]
+fn cbt_tar_comic_and_gzip() {
+    // Self-generated tar with ComicInfo + two pages.
+    fn tar_entry(name: &str, data: &[u8]) -> Vec<u8> {
+        let mut header = vec![0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        header[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        for b in &mut header[148..156] {
+            *b = b' ';
+        }
+        let sum: u32 = header.iter().map(|b| u32::from(*b)).sum();
+        header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        let mut out = header;
+        out.extend_from_slice(data);
+        out.resize(out.len().div_ceil(512) * 512, 0);
+        out
+    }
+    let png = b"\x89PNG\r\n\x1a\n";
+    let mut tar = Vec::new();
+    tar.extend(tar_entry(
+        "ComicInfo.xml",
+        "<ComicInfo><Title>自前漫画</Title><Manga>No</Manga></ComicInfo>".as_bytes(),
+    ));
+    tar.extend(tar_entry("p2.webp", png));
+    tar.extend(tar_entry("p1.avif", png));
+    tar.extend(vec![0u8; 1024]);
+    let book = parse_cbt_book(&tar, Path::new("comic.cbt")).unwrap();
+    assert_eq!(book.title, "自前漫画");
+    assert!(book.fixed_layout);
+    assert_eq!(book.fixed_layout_pages.len(), 2);
+    assert_eq!(book.fixed_layout_pages[0].href, "p1.avif");
+    assert_eq!(
+        book.page_progression,
+        crate::book::PageProgressionDirection::Ltr
+    );
+    // Gzip variant.
+    use std::io::Write as _;
+    let mut gz = Vec::new();
+    flate2::write::GzEncoder::new(&mut gz, flate2::Compression::default())
+        .write_all(&tar)
+        .unwrap();
+    let book = parse_cbt_book(&gz, Path::new("comic.cbt.gz")).unwrap();
+    assert_eq!(book.fixed_layout_pages.len(), 2);
+    assert!(parse_cbt_book(b"not a tar", Path::new("x.cbt")).is_err());
+}
+
+#[test]
+fn ereader_pdb_pml_book() {
+    // Self-generated DRM-free eReader PDB: zlib PML text,
+    // one PNG image record, metadata + footnote records.
+    use std::io::Write as _;
+    let zlib = |data: &[u8]| -> Vec<u8> {
+        let mut out = Vec::new();
+        flate2::write::ZlibEncoder::new(&mut out, flate2::Compression::default())
+            .write_all(data)
+            .unwrap();
+        out
+    };
+    let pml = "\\vTITLE=\"自前eReader\" AUTHOR=\"自前 太郎\"\\v\n\
+               \\x第一章\\x\n朝が\\B来た\\B。\\Fn=\"n1\"1\\Fn\n\n\
+               \\m=\"cover.png\"\n\\x第二章\\x\n海が\\i見えた\\i。\n";
+    let png = b"\x89PNG\r\n\x1a\n";
+    let mut image_record = Vec::new();
+    image_record.extend_from_slice(b"PNG ");
+    let mut name = b"cover.png".to_vec();
+    name.resize(32, 0);
+    image_record.extend_from_slice(&name);
+    image_record.resize(58, 0);
+    image_record.extend_from_slice(&1u16.to_be_bytes());
+    image_record.extend_from_slice(&1u16.to_be_bytes());
+    image_record.extend_from_slice(png);
+    // Records: 0 header, 1 text, 2 image, 3 metadata,
+    // 4 MeTaInFo, 5 footnote ids, 6 footnote text.
+    let mut header = vec![0u8; 132];
+    let put = |header: &mut Vec<u8>, at: usize, v: u16| {
+        header[at..at + 2].copy_from_slice(&v.to_be_bytes());
+    };
+    put(&mut header, 0, 10); // zlib
+    put(&mut header, 6, 2515);
+    put(&mut header, 12, 2); // first non-text record
+    put(&mut header, 20, 1); // images
+    put(&mut header, 24, 1); // metadata present
+    put(&mut header, 28, 1); // footnotes
+    put(&mut header, 34, 2560);
+    put(&mut header, 40, 2); // image start
+    put(&mut header, 44, 3); // metadata start
+    put(&mut header, 48, 5); // footnote start
+    put(&mut header, 50, 7); // sidebar start (none)
+    put(&mut header, 52, 6); // last data record
+    let metadata = "自前eReader\0自前 太郎\0\0自前出版\0isbn-1\0".as_bytes();
+    let records: Vec<Vec<u8>> = vec![
+        header,
+        zlib(pml.as_bytes()),
+        image_record,
+        metadata.to_vec(),
+        b"MeTaInFo\0".to_vec(),
+        b"n1\0".to_vec(),
+        zlib("注の本文です。".as_bytes()),
+    ];
+    let mut out = vec![0u8; 78];
+    out[60..68].copy_from_slice(b"PNRdPPrs");
+    out[76..78].copy_from_slice(&(records.len() as u16).to_be_bytes());
+    let mut offset = 78 + records.len() * 8 + 2;
+    for record in &records {
+        out.extend((offset as u32).to_be_bytes());
+        out.extend([0, 0, 0, 1]);
+        offset += record.len();
+    }
+    out.extend([0, 0]);
+    for record in &records {
+        out.extend(record);
+    }
+    let book = parse_pdb_book(&out, "hint").unwrap();
+    assert_eq!(book.title, "自前eReader");
+    assert_eq!(book.metadata.creators, vec!["自前 太郎"]);
+    assert_eq!(book.metadata.publisher.as_deref(), Some("自前出版"));
+    assert_eq!(book.chapters.len(), 2);
+    assert_eq!(book.toc.len(), 2);
+    assert!(book.chapters[0].xhtml.contains("<strong>来た</strong>"));
+    assert!(book.chapters[0].xhtml.contains("cover.png"));
+    assert!(book.cover.is_some());
+    assert!(book.chapters[1].xhtml.contains("注の本文です。"));
+    // DRM variant is rejected.
+    let mut drm = out.clone();
+    let header_at = 78 + records.len() * 8 + 2;
+    drm[header_at..header_at + 2].copy_from_slice(&260u16.to_be_bytes());
+    assert!(parse_pdb_book(&drm, "hint").is_err());
+}
+
+#[test]
+fn fbz_webpub_and_markup_books() {
+    let dir = std::env::temp_dir().join("hayate-formats-test2");
+    std::fs::create_dir_all(&dir).unwrap();
+    // FBZ: zip holding one .fb2.
+    let fbz = dir.join("book.fbz");
+    write_zip(
+        &fbz,
+        &[(
+            "book.fb2",
+            "<FictionBook><description><title-info><book-title>自前FBZ</book-title></title-info></description><body><section><p>本文です。</p></section></body></FictionBook>".as_bytes(),
+        )],
+    );
+    let book = open_fbz(&fbz).unwrap();
+    assert_eq!(book.title, "自前FBZ");
+
+    // WebPub: manifest + XHTML chapter + cover.
+    let webpub = dir.join("book.webpub");
+    write_zip(
+        &webpub,
+        &[
+            (
+                "manifest.json",
+                r#"{"metadata":{"title":"自前WebPub","author":"自前 太郎","language":"ja","readingProgression":"rtl"},"readingOrder":[{"href":"c1.xhtml","type":"application/xhtml+xml","title":"第一章"}],"resources":[{"href":"cover.png","type":"image/png","rel":"cover"}],"toc":[{"title":"第一章","href":"c1.xhtml"}]}"#.as_bytes(),
+            ),
+            (
+                "c1.xhtml",
+                "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><h1>第一章</h1><p>朝が来た。</p></body></html>".as_bytes(),
+            ),
+            ("cover.png", b"\x89PNG\r\n\x1a\n"),
+        ],
+    );
+    let book = open_webpub(&webpub).unwrap();
+    assert_eq!(book.title, "自前WebPub");
+    assert_eq!(book.metadata.creators, vec!["自前 太郎"]);
+    assert!(book.vertical);
+    assert_eq!(book.toc.len(), 1);
+    assert!(book.cover.is_some());
+
+    // Lightweight markup dialects.
+    let rst = parse_markup_book(
+        "題名\n====\n\n第一章\n------\n\n本文**太字**です。\n\n- 一つ\n- 二つ\n",
+        "hint",
+        MarkupKind::RestructuredText,
+    );
+    assert_eq!(rst.title, "題名");
+    assert!(rst.chapters[0].xhtml.contains("<strong>太字</strong>"));
+    assert!(rst.chapters[0].xhtml.contains("<li>一つ</li>"));
+    let org = parse_markup_book(
+        "#+TITLE: Org題\n#+AUTHOR: 著者\n* 第一章\n本文です。\n",
+        "hint",
+        MarkupKind::Org,
+    );
+    assert_eq!(org.title, "Org題");
+    assert_eq!(org.metadata.creators, vec!["著者"]);
+    let adoc = parse_markup_book(
+        "= 題\n\n== 節\n\n本文です。\n",
+        "hint",
+        MarkupKind::AsciiDoc,
+    );
+    assert_eq!(adoc.title, "題");
+    assert!(adoc.chapters[0].xhtml.contains("<h2>節</h2>"));
+    let tex = parse_markup_book(
+        "\\title{TeX題}\n\\author{著者}\n\\begin{document}\n\\chapter{第一章}\n本文\\textbf{太字}です。\n\\end{document}\n",
+        "hint",
+        MarkupKind::Tex,
+    );
+    assert_eq!(tex.title, "TeX題");
+    assert!(tex.chapters[0].xhtml.contains("<strong>太字</strong>"));
+}
+
+use super::*;
+
+#[test]
+fn open_bytes_reads_each_format_from_memory() {
+    let md = open_bytes(b"# Heading\n\nBody.", Format::Markdown).unwrap();
+    assert!(!md.chapters.is_empty());
+    let html = open_bytes(
+        "<html><body><p>本文</p></body></html>".as_bytes(),
+        Format::Html,
+    )
+    .unwrap();
+    assert!(html.chapters[0].xhtml.contains("本文"));
+    let aozora = open_bytes("題名\n著者\n\n本文です。".as_bytes(), Format::Aozora).unwrap();
+    assert!(!aozora.chapters.is_empty());
+    let mobi = include_bytes!("../../tests/fixtures/sample.mobi");
+    let from_memory = open_bytes(mobi, Format::Mobi).unwrap();
+    assert!(!from_memory.chapters.is_empty());
+    // Wrong format for the bytes: an error, not a panic.
+    assert!(open_bytes(b"plain text", Format::Mobi).is_err());
+    assert!(open_bytes(b"plain text", Format::Epub).is_err());
+    assert!(open_bytes(b"plain text", Format::Pdf).is_err());
+    assert!(open_bytes(b"plain text", Format::Pdb).is_err());
+    assert!(open_bytes(b"plain text", Format::Kfx).is_err());
+}
+use std::io::Write;
+
+// ---- heading_toc: 探し方を線形にする前の実装と、同じ目次になること ----
+
+/// 線形の探し方にする前の、1 文字ずつずらして比べる実装。
+fn heading_offsets_reference(plain: &str, labels: &[String]) -> Vec<Option<usize>> {
+    let plain: Vec<char> = plain.chars().collect();
+    let mut search_from = 0usize;
+    let mut out = Vec::new();
+    for label in labels {
+        let label_chars: Vec<char> = label.chars().collect();
+        let offset = if label_chars.len() > plain.len() {
+            None
+        } else {
+            (search_from..=plain.len() - label_chars.len())
+                .find(|&i| plain[i..i + label_chars.len()] == label_chars[..])
+        };
+        if let Some(offset) = offset {
+            search_from = offset + label_chars.len();
+        }
+        out.push(offset);
+    }
+    out
+}
+
+#[test]
+fn heading_finder_agrees_with_the_one_character_at_a_time_search() {
+    // 小さな文字の集合から、くり返しと重なりの多い本文と見出しを作る。
+    let alphabet = ['a', 'b', 'あ', '漢', 'é', '\u{1F600}'];
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for _ in 0..400 {
+        let plain: String = (0..next(60))
+            .map(|_| alphabet[next(alphabet.len())])
+            .collect();
+        let labels: Vec<String> = (0..next(8))
+            .map(|_| {
+                (0..1 + next(5))
+                    .map(|_| alphabet[next(alphabet.len())])
+                    .collect()
+            })
+            .collect();
+        let expected = heading_offsets_reference(&plain, &labels);
+        let mut finder = HeadingFinder::new(&plain);
+        let got: Vec<Option<usize>> = labels.iter().map(|l| finder.find(l)).collect();
+        assert_eq!(got, expected, "plain={plain:?} labels={labels:?}");
+    }
+}
+
+#[test]
+fn heading_toc_keeps_its_offsets() {
+    let html =
+        "<html><body><h1>第一章</h1><p>はじめ。</p><h2><ruby>節<rt>ふ</rt></ruby></h2><p>つづき。</p>\
+<h2>さいご</h2><p>おわり。</p><h3>第一章</h3><h2></h2><h4>見出しでない</h4></body></html>";
+    let book = parse_html_book(html, "hint");
+    let got: Vec<(&str, usize, Option<usize>)> = book
+        .toc
+        .iter()
+        .map(|e| (e.label.as_str(), e.level, e.char_offset.map(|o| o.get())))
+        .collect();
+    // 「節ふ」は本文に無い（ルビの読みは本文に入らない）ので位置が無く、
+    // 位置が無い見出しは、次の見出しを探す出発点を動かさない。
+    assert_eq!(
+        got,
+        vec![
+            ("第一章", 0, Some(0)),
+            ("節ふ", 1, None),
+            ("さいご", 1, Some(16)),
+            ("第一章", 2, Some(25)),
+        ]
+    );
+    // 1 文字ずつ探していた実装と同じ位置になる。
+    let plain = crate::book::chapter_plain_text(&book.chapters[0]);
+    let labels: Vec<String> = book.toc.iter().map(|e| e.label.clone()).collect();
+    let expected = heading_offsets_reference(&plain, &labels);
+    let actual: Vec<Option<usize>> = book
+        .toc
+        .iter()
+        .map(|e| e.char_offset.map(|o| o.get()))
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn heading_finder_stops_reading_when_its_budget_is_used_up() {
+    let plain = "a".repeat(1000) + "bc";
+    // 1 つ目は見つからず、残り全部の 1002 バイトを読む。
+    let mut finder = HeadingFinder::with_budget(&plain, 1500);
+    assert_eq!(finder.find("zz"), None);
+    // 2 つ目は見つかるが、読む量がもう足りないので探さない。
+    assert_eq!(finder.find("bc"), None);
+    // 予算が足りていれば見つかる。
+    let mut finder = HeadingFinder::with_budget(&plain, 5000);
+    assert_eq!(finder.find("zz"), None);
+    assert_eq!(finder.find("bc"), Some(1000));
+}
+
+/// 見出しの数が多く、どれも本文に見つからない入力でも、探す量に上限があるので終わる。
+#[test]
+fn many_headings_that_are_not_in_the_text_do_not_make_the_toc_quadratic() {
+    let mut html = String::from("<html><body>");
+    for i in 0..2000 {
+        html.push_str(&format!("<h1><ruby>a<rt>zz</rt></ruby>q{i}</h1>"));
+    }
+    html.push_str(&format!("<p>{}</p></body></html>", "a".repeat(200_000)));
+    let start = std::time::Instant::now();
+    let book = parse_html_book(&html, "hint");
+    assert_eq!(book.toc.len(), 2000);
+    assert!(book.toc.iter().all(|e| e.char_offset.is_none()));
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(20),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn html_book_title_style_toc() {
+    let book = parse_html_book(
+        "<html><head><title>題名</title><style>p{color:red}</style></head>\
+<body><h1>第一章</h1><p>本文です。</p><h2>節</h2><p>続き。</p></body></html>",
+        "hint",
+    );
+    assert_eq!(book.title, "題名");
+    assert!(book.css.contains("color:red"));
+    assert_eq!(book.toc.len(), 2);
+    assert_eq!(book.toc[0].label, "第一章");
+    assert_eq!(book.toc[0].char_offset, Some(CharOffset(0)));
+    assert!(book.toc[1].char_offset.unwrap() > CharOffset(0));
+}
+
+#[test]
+fn markdown_book_blocks_and_inline() {
+    let book = parse_markdown_book(
+"---\ntitle: 題\nauthor: 著者\n---\n# 見出し\n\n**太字**と[リンク](https://example.com)と`code`。\n\n- 一つ\n- 二つ\n\n| 列 | 値 |\n|---|---|\n| a | 1 |\n",
+"hint",
+);
+    assert_eq!(book.title, "題");
+    assert_eq!(book.metadata.creators, vec!["著者"]);
+    let xhtml = &book.chapters[0].xhtml;
+    assert!(xhtml.contains("<strong>太字</strong>"));
+    assert!(xhtml.contains("<a href=\"https://example.com\">リンク</a>"));
+    assert!(xhtml.contains("<li>一つ</li>"));
+    assert!(xhtml.contains("<th>列</th>"));
+    assert_eq!(book.toc[0].label, "見出し");
+}
+
+/// 章の本文を組み、`<hr>` の罫線（細い長方形）の数と、本文の文字を返す。
+fn rules_and_text(book: &Book) -> (usize, String) {
+    let pages = crate::Engine::new()
+        .layout(book, &crate::LayoutSettings::default())
+        .unwrap();
+    let rules = pages
+        .iter()
+        .flat_map(|p| &p.items)
+        .filter(|i| matches!(i, crate::DisplayItem::Rect(r) if r.h <= 1.0 || r.w <= 1.0))
+        .count();
+    let text = pages
+        .iter()
+        .flat_map(|p| &p.items)
+        .filter_map(|i| match i {
+            crate::DisplayItem::Glyph(g) if !g.annotation => Some(g.ch),
+            _ => None,
+        })
+        .collect();
+    (rules, text)
+}
+
+#[test]
+fn markdown_thematic_breaks_are_rules_that_add_no_characters() {
+    for rule in ["---", "***", "___"] {
+        let book = parse_markdown_book(&format!("前の段落\n\n{rule}\n\n後の段落\n"), "hint");
+        let xhtml = &book.chapters[0].xhtml;
+        assert!(xhtml.contains("<hr/>"), "{rule}: {xhtml}");
+        assert_eq!(
+            crate::book::chapter_plain_text(&book.chapters[0]),
+            "前の段落\n後の段落",
+            "{rule}"
+        );
+        assert_eq!(rules_and_text(&book), (1, "前の段落後の段落".to_string()));
+    }
+}
+
+#[test]
+fn pml_rule_commands_are_rules_that_add_no_characters() {
+    for command in ["\\p", "\\w=\"50%\""] {
+        let html = pml_body_html(&format!("前の段落\n\n{command}\n後の段落\n"));
+        assert!(html.contains("<hr/>"), "{command}: {html}");
+        let book = Book {
+            chapters: vec![Chapter {
+                href: "c.xhtml".to_string(),
+                xhtml: format!("<html><body>{html}</body></html>"),
+                linear: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::book::chapter_plain_text(&book.chapters[0]),
+            "前の段落\n後の段落",
+            "{command}"
+        );
+        assert_eq!(rules_and_text(&book), (1, "前の段落後の段落".to_string()));
+    }
+}
+
+#[test]
+fn fb2_book_sections_and_metadata() {
+    let xml = r##"<?xml version="1.0" encoding="utf-8"?>
+<FictionBook><description><title-info>
+<author><first-name>太郎</first-name><last-name>山田</last-name></author>
+<book-title>題名</book-title><lang>ja</lang>
+<coverpage><image l:href="#cover.jpg"/></coverpage>
+</title-info></description>
+<body><section><title><p>第一章</p></title><p>本文<emphasis>強調</emphasis>です。</p></section>
+<section><title><p>第二章</p></title><p>続き。</p></section></body>
+<binary id="cover.jpg" content-type="image/jpeg">/9j/2Q==</binary>
+</FictionBook>"##;
+    let book = parse_fb2_book(xml, "hint");
+    assert_eq!(book.title, "題名");
+    assert_eq!(book.metadata.creators, vec!["太郎 山田"]);
+    assert_eq!(book.chapters.len(), 2);
+    assert_eq!(book.toc.len(), 2);
+    assert!(book.chapters[0].xhtml.contains("<em>強調</em>"));
+    assert!(book.cover.is_some());
+    assert!(book.images.contains_key("cover.jpg"));
+}
+
+#[test]
+fn palmdoc_pdb_book() {
+    // Self-generated PalmDOC PDB: uncompressed and
+    // PalmDOC-compressed variants of the same text.
+    let build = |compression: u16, record: &[u8]| -> Vec<u8> {
+        let text = "第一段落です。\nSecond paragraph.\n";
+        let mut header = vec![0u8; 16];
+        header[0..2].copy_from_slice(&compression.to_be_bytes());
+        header[4..8].copy_from_slice(&(text.len() as u32).to_be_bytes());
+        header[8..10].copy_from_slice(&1u16.to_be_bytes());
+        header[10..12].copy_from_slice(&4096u16.to_be_bytes());
+        let records: Vec<&[u8]> = vec![&header, record];
+        let mut out = vec![0u8; 78];
+        out[..9].copy_from_slice("自前PDB".as_bytes());
+        out[60..68].copy_from_slice(b"TEXtREAd");
+        out[76..78].copy_from_slice(&2u16.to_be_bytes());
+        let mut offset = 78 + records.len() * 8 + 2;
+        for record in &records {
+            out.extend((offset as u32).to_be_bytes());
+            out.extend([0, 0, 0, 1]);
+            offset += record.len();
+        }
+        out.extend([0, 0]);
+        for record in records {
+            out.extend(record);
+        }
+        out
+    };
+    let text = "第一段落です。\nSecond paragraph.\n";
+    let book = parse_pdb_book(&build(1, text.as_bytes()), "hint").unwrap();
+    assert_eq!(book.title, "自前PDB");
+    assert!(book.chapters[0].xhtml.contains("第一段落です。"));
+    assert!(book.chapters[0].xhtml.contains("Second paragraph."));
+    // PalmDOC literal run: length byte then raw bytes.
+    let mut compressed = Vec::new();
+    for chunk in text.as_bytes().chunks(8) {
+        compressed.push(chunk.len() as u8);
+        compressed.extend(chunk);
+    }
+    let book = parse_pdb_book(&build(2, &compressed), "hint").unwrap();
+    assert!(book.chapters[0].xhtml.contains("第一段落です。"));
+    // Unknown Palm database types error, never panic.
+    let mut other = build(1, text.as_bytes());
+    other[60..68].copy_from_slice(b"PNRdPPrs");
+    assert!(parse_pdb_book(&other, "hint").is_err());
+    assert!(parse_pdb_book(b"tiny", "hint").is_err());
+}
+
+fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
+    let file = std::fs::File::create(path).unwrap();
+    let mut zip = zip::ZipWriter::new(file);
+    for (name, bytes) in entries {
+        zip.start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap();
+}
+
+#[test]
+fn zip_aozora_with_illustration_and_comic_fallback() {
+    let dir = std::env::temp_dir().join("hayate-formats-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let aozora = "題名\n著者\n-------------------------------------------------------\n\n-------------------------------------------------------\n本文です。\n［＃挿絵（fig01.png）入る］\n底本：「本」\n入力：誰か\n";
+    let path = dir.join("aozora.zip");
+    write_zip(
+        &path,
+        &[
+            ("book.txt", aozora.as_bytes()),
+            ("fig01.png", b"\x89PNG\r\n\x1a\nbody"),
+        ],
+    );
+    let book = open_zip_book(&path).unwrap();
+    assert_eq!(book.title, "題名");
+    assert!(book.images.contains_key("fig01.png"));
+    // 章の中の画像の URL は、項目の名前をパーセント符号化した相対の参照
+    assert!(book.chapters[0].xhtml.contains("src=\"fig01%2Epng\""));
+
+    let comic = dir.join("comic.zip");
+    write_zip(&comic, &[("p1.png", b"\x89PNG"), ("p2.png", b"\x89PNG")]);
+    let book = open_zip_book(&comic).unwrap();
+    assert!(book.fixed_layout);
+    assert_eq!(book.fixed_layout_pages.len(), 2);
+
+    let ambiguous = dir.join("ambiguous.zip");
+    write_zip(
+        &ambiguous,
+        &[
+            ("a.txt", "ただの文".as_bytes()),
+            ("b.txt", "別の文".as_bytes()),
+        ],
+    );
+    assert!(open_zip_book(&ambiguous).is_err());
+}
+
+/// `.zip` の見分けは、Hayate Reader・Hayate Library と共有する見本
+/// (`tests/vectors/zip-kind.json`) どおり。
+#[test]
+fn a_zip_is_told_apart_the_shared_way() {
+    use crate::test_vectors::{array, string, vectors, zip_entries};
+    let file = vectors("zip-kind");
+    let cases = array(&file["cases"], "cases");
+    assert!(cases.len() >= 57);
+    let dir = std::env::temp_dir().join(format!("hayate-zip-kind-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for case in cases {
+        let name = string(&case["name"], "name");
+        let path = dir.join("a.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        for (entry, data) in zip_entries(case) {
+            if entry.ends_with('/') {
+                zip.add_directory(entry.as_str(), options).unwrap();
+            } else {
+                zip.start_file(entry.as_str(), options).unwrap();
+                zip.write_all(&data).unwrap();
+            }
+        }
+        zip.finish().unwrap();
+        let label = format!("zip-kind.json: {name}");
+        let mut archive =
+            zip::ZipArchive::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()))
+                .unwrap();
+        let kind = classify_zip(&mut archive).unwrap();
+        let expected = &case["reader"];
+        match string(&expected["kind"], "kind") {
+            "aozora" => {
+                assert!(matches!(kind, ZipKind::Aozora(..)), "{label}: {kind:?}");
+                let book = open_zip_book(&path).unwrap();
+                assert_eq!(book.title, string(&expected["title"], "title"), "{label}");
+            }
+            "text" => assert!(matches!(kind, ZipKind::Text(..)), "{label}: {kind:?}"),
+            "comic" => assert_eq!(kind, ZipKind::Comic, "{label}"),
+            "none" => {
+                let want = match string(&expected["error"], "error") {
+                    "manyTexts" => ZipKind::ManyTexts,
+                    "noBook" => ZipKind::NoBook,
+                    other => panic!("{label}: 知らない error {other}"),
+                };
+                assert_eq!(kind, want, "{label}");
+                assert!(open_zip_book(&path).is_err(), "{label}");
+            }
+            other => panic!("{label}: 知らない kind {other}"),
+        }
+    }
+    std::fs::remove_file(dir.join("a.zip")).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn mhtml_and_warc_parse() {
+    let dir = std::env::temp_dir().join("hayate-formats-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    // 1x1 PNG, base64.
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let mhtml = format!(
+        "MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"BOUNDARY\"\r\n\r\n--BOUNDARY\r\nContent-Type: text/html; charset=\"utf-8\"\r\nContent-Location: https://example.invalid/index.html\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n<html><head><title>=E8=87=AA=E5=89=8D=E3=81=AE=E9=A0=81</title></head><body><h1>=E8=87=AA=E5=89=8D=E3=81=AE=E9=A0=81</h1><p>=E6=9C=9D=E3=81=8C=E6=9D=A5=E3=81=9F=E3=80=82</p><img src=3D\"https://example.invalid/pic.png\"/></body></html>\r\n--BOUNDARY\r\nContent-Type: image/png\r\nContent-Location: https://example.invalid/pic.png\r\nContent-Transfer-Encoding: base64\r\n\r\n{png_b64}\r\n--BOUNDARY--\r\n"
+    );
+    let path = dir.join("sample.mhtml");
+    std::fs::write(&path, &mhtml).unwrap();
+    let book = open_mhtml(&path).unwrap();
+    assert_eq!(book.title, "自前の頁");
+    assert!(book.images.contains_key("pic.png"));
+    assert!(book.chapters[0].xhtml.contains("pic.png"));
+    assert!(!book.chapters[0].xhtml.contains("example.invalid/pic.png"));
+    assert!(crate::book::chapter_plain_text(&book.chapters[0]).contains("朝が来た"));
+
+    let html = "<html><head><title>WARCの頁</title></head><body><p>海が見えた。</p></body></html>";
+    let http = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{html}",
+        html.len()
+    );
+    let warc = format!(
+        "WARC/1.0\r\nWARC-Type: warcinfo\r\nContent-Type: application/warc-fields\r\nContent-Length: 4\r\n\r\ninfo\r\n\r\nWARC/1.0\r\nWARC-Type: response\r\nWARC-Target-URI: https://example.invalid/\r\nContent-Type: application/http; msgtype=response\r\nContent-Length: {}\r\n\r\n{http}\r\n\r\n",
+        http.len()
+    );
+    let path = dir.join("sample.warc");
+    std::fs::write(&path, &warc).unwrap();
+    let book = open_warc(&path).unwrap();
+    assert_eq!(book.title, "WARCの頁");
+    assert!(crate::book::chapter_plain_text(&book.chapters[0]).contains("海が見えた"));
+
+    // Broken archives error, never panic.
+    let path = dir.join("broken.mhtml");
+    std::fs::write(&path, b"not mime at all").unwrap();
+    assert!(open_mhtml(&path).is_err());
+    let path = dir.join("broken.warc");
+    std::fs::write(&path, b"WARC/1.0\r\nContent-Length: 999999\r\n\r\nshort").unwrap();
+    assert!(open_warc(&path).is_err());
+}
