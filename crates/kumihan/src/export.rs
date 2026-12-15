@@ -5,7 +5,6 @@
 
 use crate::catalog::{book_stats, BookStats};
 use crate::epub::Book;
-use crate::reading::speech_segments;
 use std::sync::Arc;
 
 /// What the text-only exports write for a thematic break. The chapter text has no
@@ -296,58 +295,6 @@ fn xml_escape(s: &str) -> String {
         }
     }
     out
-}
-
-/// SSML 1.1 document for one chapter's read-aloud segments.
-/// Each sentence is a `<s>` inside a `<p>`, with a short break
-/// between sentences; ruby readings already replaced the base
-/// text in the plain-text extraction.
-pub fn chapter_ssml(book: &Book, chapter_index: usize) -> String {
-    crate::epub::guarded_default(|| {
-        let lang = book.metadata.language.as_deref().unwrap_or("ja");
-        let mut out = String::new();
-        out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-        out.push_str(&format!(
-        "<speak version=\"1.1\" xmlns=\"http://www.w3.org/2001/10/synthesis\" xml:lang=\"{}\">\n<p>\n",
-        xml_escape(lang)
-    ));
-        for seg in speech_segments(book, chapter_index) {
-            out.push_str(&format!(
-                "<s>{}</s><break time=\"300ms\"/>\n",
-                xml_escape(&seg.text)
-            ));
-        }
-        out.push_str("</p>\n</speak>\n");
-        out
-    })
-}
-
-/// SSML for the whole book, one `<p>` per linear chapter.
-pub fn book_ssml(book: &Book) -> String {
-    crate::epub::guarded_default(|| {
-        let lang = book.metadata.language.as_deref().unwrap_or("ja");
-        let mut out = String::new();
-        out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-        out.push_str(&format!(
-        "<speak version=\"1.1\" xmlns=\"http://www.w3.org/2001/10/synthesis\" xml:lang=\"{}\">\n",
-        xml_escape(lang)
-    ));
-        for (i, chapter) in book.chapters.iter().enumerate() {
-            if !chapter.linear {
-                continue;
-            }
-            out.push_str("<p>\n");
-            for seg in speech_segments(book, i) {
-                out.push_str(&format!(
-                    "<s>{}</s><break time=\"300ms\"/>\n",
-                    xml_escape(&seg.text)
-                ));
-            }
-            out.push_str("</p>\n");
-        }
-        out.push_str("</speak>\n");
-        out
-    })
 }
 
 fn json_escape(s: &str) -> String {
@@ -2277,13 +2224,8 @@ mod tests {
     }
 
     #[test]
-    fn ssml_and_stats_export() {
+    fn epub_round_trip_and_stats_export() {
         let book = sample_book();
-        let ssml = chapter_ssml(&book, 0);
-        assert!(ssml.contains("xml:lang=\"ja\""));
-        assert!(ssml.contains("<s>朝が来た。</s>"));
-        assert!(ssml.contains("<s>鳥が鳴く！</s>"));
-        assert!(book_ssml(&book).contains("<p>"));
         // EPUB export round-trips through this core.
         let epub_bytes = export_epub(&book).unwrap();
         let path =

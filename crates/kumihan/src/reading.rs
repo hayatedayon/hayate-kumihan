@@ -1,7 +1,6 @@
 //! Reading-experience helpers built on the core types:
 //! spread (two-page) placement, reading progress, page-number
-//! labels, theme presets, speech (TTS) sentence segmentation
-//! and dictionary-lookup context. All pure functions over
+//! labels, theme presets and dictionary-lookup context. All pure functions over
 //! [`Book`] / [`Page`], so hosts can call them without the
 //! layout engine.
 
@@ -611,120 +610,6 @@ impl Typography {
         settings.line_pitch = Some(settings.font_size * self.line_pitch_ratio);
         settings.margin = self.margin * scale;
     }
-}
-
-// ---------------------------------------------------------------- speech
-
-/// One sentence of chapter text for text-to-speech, with char
-/// offsets into the chapter plain text so the host can
-/// highlight while speaking.
-#[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
-pub struct SpeechSegment {
-    /// Chapter of the sentence.
-    pub chapter_index: usize,
-    /// Offset of the first character.
-    pub char_start: CharOffset,
-    /// Offset after the last character.
-    pub char_end: CharOffset,
-    /// The sentence.
-    pub text: String,
-}
-
-/// Longest sentence handed to TTS before splitting at a clause
-/// boundary.
-const MAX_SPEECH_CHARS: usize = 120;
-
-/// Split one chapter's plain text into sentences.
-pub fn speech_segments(book: &Book, chapter_index: usize) -> Vec<SpeechSegment> {
-    crate::epub::guarded_default(|| {
-        let Some(chapter) = book.chapters.get(chapter_index) else {
-            return Vec::new();
-        };
-        speech_segments_text(&chapter_plain_text(chapter), chapter_index)
-    })
-}
-
-/// Sentence-split plain text (Japanese and English
-/// punctuation, closing quotes/brackets kept with their
-/// sentence, decimals and ellipses not treated as ends,
-/// paragraph breaks end sentences).
-pub fn speech_segments_text(plain: &str, chapter_index: usize) -> Vec<SpeechSegment> {
-    crate::epub::guarded_default(|| {
-        let chars: Vec<char> = plain.chars().collect();
-        let mut segments = Vec::new();
-        let mut start = 0usize;
-        let mut i = 0usize;
-        let push = |segments: &mut Vec<SpeechSegment>, from: usize, to: usize| {
-            // Trim surrounding whitespace, adjusting offsets.
-            let mut from = from;
-            let mut to = to;
-            while from < to && chars[from].is_whitespace() {
-                from += 1;
-            }
-            while to > from && chars[to - 1].is_whitespace() {
-                to -= 1;
-            }
-            if from < to {
-                segments.push(SpeechSegment {
-                    chapter_index,
-                    char_start: CharOffset(from),
-                    char_end: CharOffset(to),
-                    text: chars[from..to].iter().collect(),
-                });
-            }
-        };
-        while i < chars.len() {
-            let c = chars[i];
-            if c == '\n' {
-                push(&mut segments, start, i);
-                start = i + 1;
-                i += 1;
-                continue;
-            }
-            let sentence_end = match c {
-                '。' | '！' | '？' | '!' | '?' => true,
-                '.' => {
-                    // Not a decimal point or ellipsis.
-                    let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
-                    let next_digit = chars.get(i + 1).is_some_and(|n| n.is_ascii_digit());
-                    let next_dot = chars.get(i + 1) == Some(&'.');
-                    !(prev_digit && next_digit) && !next_dot
-                }
-                '…' => {
-                    // Ellipsis ends a sentence only before a break
-                    // or a closing quote followed by one.
-                    matches!(chars.get(i + 1), None | Some('\n'))
-                }
-                _ => false,
-            };
-            if sentence_end {
-                // Absorb closing quotes/brackets and repeated marks.
-                let mut end = i + 1;
-                while end < chars.len()
-                    && matches!(
-                        chars[end],
-                        '」' | '』' | '）' | ')' | '】' | '"' | '\'' | '！' | '？' | '!' | '?'
-                    )
-                {
-                    end += 1;
-                }
-                push(&mut segments, start, end);
-                start = end;
-                i = end;
-                continue;
-            }
-            // Over-long sentence: split at the last clause boundary
-            // within the limit.
-            if i - start >= MAX_SPEECH_CHARS && matches!(c, '、' | '，' | ',' | '；' | ';') {
-                push(&mut segments, start, i + 1);
-                start = i + 1;
-            }
-            i += 1;
-        }
-        push(&mut segments, start, chars.len());
-        segments
-    })
 }
 
 // ---------------------------------------------------------------- dictionary
@@ -1645,28 +1530,6 @@ mod tests {
         assert_eq!(ThemePreset::from_name("dark"), Some(ThemePreset::Dark));
         assert_eq!(ThemePreset::from_name("nope"), None);
         assert_eq!(ThemePreset::all().len(), 4);
-    }
-
-    #[test]
-    fn speech_sentence_splitting() {
-        let segments = speech_segments_text(
-            "海が見えた。「行こう！」と彼は言った。値は3.5倍である。次は…まだ続く。\n新しい段落です",
-            0,
-        );
-        let texts: Vec<&str> = segments.iter().map(|s| s.text.as_str()).collect();
-        assert_eq!(
-            texts,
-            vec![
-                "海が見えた。",
-                "「行こう！」",
-                "と彼は言った。",
-                "値は3.5倍である。",
-                "次は…まだ続く。",
-                "新しい段落です",
-            ]
-        );
-        // Offsets map back to the plain text.
-        assert_eq!(segments[1].char_start, CharOffset(6));
     }
 
     #[test]

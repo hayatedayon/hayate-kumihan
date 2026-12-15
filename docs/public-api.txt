@@ -541,8 +541,6 @@ export::OpdsEntry | struct [non_exhaustive] | { id: String, title: String, autho
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
 export::OpdsLink | struct [non_exhaustive] | { rel: String, href: String, media_type: Option<String>, title: Option<String> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
-export::book_ssml | function | fn(book: &Book) -> String
-export::chapter_ssml | function | fn(book: &Book, chapter_index: usize) -> String
 export::cover_image | function | fn(book: &Book) -> Option<CoverImage>
 export::cover_thumbnail_png | function | fn(book: &Book, max_width: u32, max_height: u32) -> Option<Vec<u8>>
 export::export_calibre_opf | function | fn(book: &Book) -> String
@@ -684,8 +682,6 @@ reading::ReadingPace | struct [non_exhaustive] | { chars_per_minute: f32, chars_
     .minutes_left:fn(self: &Self, pages: usize, chars_on_screen: Option<usize>) -> u64
 reading::ReadingProgress | struct [non_exhaustive] | { chapter_index: usize, char_offset: CharOffset, chapter_fraction: f32, book_fraction: f32, chars_before: usize, total_chars: usize, remaining_chars: usize, page_index: Option<usize>, total_pages: Option<usize>, remaining_pages: Option<usize> }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
-reading::SpeechSegment | struct [non_exhaustive] | { chapter_index: usize, char_start: CharOffset, char_end: CharOffset, text: String }
-    traits: Clone, Debug, PartialEq, StructuralPartialEq
 reading::Spread | struct [non_exhaustive] | { index: usize, left_page: Option<usize>, right_page: Option<usize>, placements: Vec<SpreadPlacement> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
 reading::SpreadDirection | enum [non_exhaustive] | { RightToLeft, LeftToRight }
@@ -742,8 +738,6 @@ reading::reading_progress_with | function | fn(book: &Book, chapter_index: usize
 reading::reflow_pane_width | function | fn(container_width: f32, container_height: f32, pane_count: usize, mode: PageWidthMode, max_width: Option<f32>) -> f32
 reading::relative_luminance | function | fn(color: Color) -> f32
 reading::rename_display_preset | function | fn(presets: &mut [DisplayPreset], id: &str, name: &str) -> bool
-reading::speech_segments | function | fn(book: &Book, chapter_index: usize) -> Vec<SpeechSegment>
-reading::speech_segments_text | function | fn(plain: &str, chapter_index: usize) -> Vec<SpeechSegment>
 reading::split_minutes | function | fn(minutes: u64) -> (u64, u64)
 reading::spread_for_page | function | fn(spreads: &[Spread], page_index: usize) -> Option<usize>
 reading::spread_gutter | function | fn(mode: WritingMode, gutter: f32, font_size: f32) -> f32
@@ -776,6 +770,13 @@ shared_fingerprint_length | function | fn(fingerprint: &str) -> Option<u64>
 shared_fingerprint_of_file | function | fn(path: &Path) -> Option<String>
 shared_fingerprint_of_reader | function | fn<impl Read + Seek>(reader: &mut impl Read+Seek, len: u64) -> Result<String>
 shared_hash_hex | function | fn(bytes: &[u8]) -> String
+speech | mod | 
+speech::SpeechSegment | struct [non_exhaustive] | { chapter_index: usize, char_start: CharOffset, char_end: CharOffset, text: String }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+speech::book_ssml | function | fn(book: &Book) -> String
+speech::chapter_ssml | function | fn(book: &Book, chapter_index: usize) -> String
+speech::speech_segments | function | fn(book: &Book, chapter_index: usize) -> Vec<SpeechSegment>
+speech::speech_segments_text | function | fn(plain: &str, chapter_index: usize) -> Vec<SpeechSegment>
 # hayate-kumihan-render-tiny-skia
 Renderer | struct | {  ..private }
     traits: Debug, Default

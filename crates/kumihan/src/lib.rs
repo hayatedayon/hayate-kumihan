@@ -102,6 +102,7 @@ mod pdf;
 pub mod reading;
 pub mod search;
 pub mod shared;
+pub mod speech;
 #[cfg(test)]
 mod test_scaling;
 #[cfg(test)]
@@ -6117,13 +6118,12 @@ mod coverage_tests {
             is_image_only_chapter,
         };
         use crate::export::{
-            book_ssml, chapter_ssml, export_calibre_opf, export_cbz, export_docx, export_epub,
-            export_mobi, export_pdf, export_text, stats_json,
+            export_calibre_opf, export_cbz, export_docx, export_epub, export_mobi, export_pdf,
+            export_text, stats_json,
         };
         use crate::notes::{footnote_for_href, footnotes, note_references};
-        use crate::reading::{
-            bookmark_heading, dictionary_context, page_excerpt, page_labels, speech_segments,
-        };
+        use crate::reading::{bookmark_heading, dictionary_context, page_excerpt, page_labels};
+        use crate::speech::{book_ssml, chapter_ssml, speech_segments};
         let book = book_with("<p>本文です。</p><p><a href=\"#a\">注</a></p>", "");
         let settings = LayoutSettings::default();
         let options = SearchOptions::default();
@@ -6190,7 +6190,7 @@ mod coverage_tests {
     /// 公開関数を足したら、ここに加えて同じ入口を通す。
     #[test]
     fn functions_that_read_a_book_start_inside_a_guard() {
-        let sources: [(&str, &str); 14] = [
+        let sources: [(&str, &str); 15] = [
             ("epub.rs", include_str!("epub.rs")),
             ("compat.rs", include_str!("compat.rs")),
             ("search.rs", include_str!("search.rs")),
@@ -6205,6 +6205,7 @@ mod coverage_tests {
             ("aozora/mod.rs", include_str!("aozora/mod.rs")),
             ("aozora/text.rs", include_str!("aozora/text.rs")),
             ("lazy.rs", include_str!("lazy.rs")),
+            ("speech.rs", include_str!("speech.rs")),
         ];
         let guarded: &[(&str, &str)] = &[
             ("epub.rs", "chapter_plain_text"),
@@ -6237,14 +6238,14 @@ mod coverage_tests {
             ("assist.rs", "ruby_readings"),
             ("assist.rs", "dictionary_lookup"),
             ("assist.rs", "hit_context"),
-            ("reading.rs", "speech_segments"),
-            ("reading.rs", "speech_segments_text"),
+            ("speech.rs", "speech_segments"),
+            ("speech.rs", "speech_segments_text"),
             ("reading.rs", "page_excerpt"),
             ("reading.rs", "bookmark_heading"),
             ("reading.rs", "dictionary_context"),
             ("reading.rs", "page_labels"),
-            ("export.rs", "chapter_ssml"),
-            ("export.rs", "book_ssml"),
+            ("speech.rs", "chapter_ssml"),
+            ("speech.rs", "book_ssml"),
             ("export.rs", "stats_json_from"),
             ("export.rs", "export_text"),
             ("export.rs", "export_calibre_opf"),
