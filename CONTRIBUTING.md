@@ -70,7 +70,13 @@ cargo +stable fmt --check
 cargo +stable clippy --workspace --all-targets --locked -- -D warnings
 cargo +1.96 check --workspace --all-targets --locked
 cargo +1.96 test --workspace --locked
+cargo +1.96 test -p hayate-kumihan --locked
+cargo +1.96 test -p hayate-kumihan --all-features --locked
 cargo +1.96 test -p hayate-kumihan --no-default-features --locked
+for feature in epub comic cb7 aozora pdf mobi kfx fb2 documents web markup svg regex; do
+  cargo +1.96 check -p hayate-kumihan --no-default-features --features "$feature" --locked
+done
+tools/public-api.sh --check
 cargo deny check
 ```
 
@@ -79,7 +85,10 @@ cargo deny check
 | `cargo +stable fmt --check` | 書式の検査 / formatting |
 | `cargo +stable clippy … -D warnings` | lint。警告も失敗にする / lint, with warnings as errors |
 | `cargo +1.96 check`・`cargo +1.96 test` / `cargo +1.96 check` and `cargo +1.96 test` | 最低の Rust の版でのビルドとテスト / build and tests on the minimum Rust version |
-| `cargo +1.96 test -p hayate-kumihan --no-default-features` | `pdf` と `cb7` の feature を外した組み合わせでのテスト / tests with the `pdf` and `cb7` features turned off |
+| `cargo +1.96 test -p hayate-kumihan --no-default-features` | 形式の feature を何も有効にしない組み合わせでのテスト / tests with no format feature turned on |
+| `cargo +1.96 test -p hayate-kumihan`・`cargo +1.96 test -p hayate-kumihan --all-features` | 既定の feature と、全部の feature でのテスト / tests with the default features, and with every feature |
+| `cargo +1.96 check -p hayate-kumihan --no-default-features --features <name>` | feature を 1 つずつ有効にしたビルドの確認 / a build check with each feature turned on alone |
+| `tools/public-api.sh --check` | 公開 API の一覧（`docs/public-api.txt`）が、今の公開 API と合っているかの検査 / a check that the public API list (`docs/public-api.txt`) matches the current public API |
 | `cargo deny check` | 依存の脆弱性・ライセンス・取得元 / advisories, licenses and sources of dependencies |
 
 確認用の CLI で、本を組んで PNG に描けます。

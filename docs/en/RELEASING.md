@@ -62,7 +62,7 @@ Proceed only when all of the following hold.
 - On your machine, `cargo +1.96 test --workspace --locked` passes, and `cargo deny check` passes.
 - If a calculation that gives saved records their meaning changed, Y has been incremented, and the release notes and the documentation describe how to migrate.
 - If the public API changed, Y has been incremented, and “Before updating” in the release notes describes how callers must adapt.
-- `tools/public-api.sh --check` passes, and `docs/public-api.txt` matches the current public API. CI does not run this check, so run it on your machine before the release.
+- `tools/public-api.sh --check` passes, and `docs/public-api.txt` matches the current public API. CI runs this check too, so run it on your machine before the release to find the cause early if it fails.
 - The minimum Rust version for which `cargo +1.96` passes is the same in `rust-version` in `Cargo.toml`, CI, the READMEs, CONTRIBUTING, and AGENTS.
 - Check with `gh workflow list --all` that the scheduled run is `active`, and if it is `disabled_inactivity`, restore it with `gh workflow enable <file name>`. In a public repository, scheduled runs stop after 60 days without activity.
 

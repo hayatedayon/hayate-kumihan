@@ -33,7 +33,8 @@ cargo deny check
 
 - 変更したら、上のコマンドをすべて通すこと（CI と同じ）。
 - clippy は stable で動かす。ビルドとテストは最低の Rust の版（1.96）で動かす。
-- `pdf` と `cb7` の feature を外した組み合わせも、`cargo +1.96 test -p hayate-kumihan --no-default-features --locked` で確かめる。
+- feature の組み合わせも確かめる。何も有効にしない組は `cargo +1.96 test -p hayate-kumihan --no-default-features --locked`、既定の組は `cargo +1.96 test -p hayate-kumihan --locked`、全部の組は `--all-features` を付けて、feature を 1 つずつ有効にした組は `cargo +1.96 check -p hayate-kumihan --no-default-features --features <名前> --locked` で確かめる。
+- `--workspace` の検査は、確認用の CLI が `full` を有効にするので `full` の組で動き、既定の組は `-p hayate-kumihan` で別に確かめる。
 - 確認用の CLI は `python3 tools/make_sample_epub.py sample.epub` で作った EPUB を、`cargo run -p hayate-kumihan-cli -- sample.epub page.png` で組んで PNG にする。組版を変えたら、見本を描いて目で見る。
 - 検査のツール（betterleaks・actionlint・shellcheck・zizmor）は `tools/install-ci-tools.sh` が、版を固定して公式のリリースから SHA-256 を照合して入れる。上げるときは版・資産の名前・SHA-256 を一緒に直す。GitHub Actions は commit SHA で固定する。`dtolnay/rust-toolchain` だけはタグが無く `@stable` のブランチは書き換えられるので、master のコミットで固定して `toolchain:` を入力で渡す。
 - 依存の更新は Dependabot が毎週で、minor と patch は CI が通ると自動でマージされる（コミットの決まりの例外は docs/RELEASING.md の「Dependabot の PR」）。メジャー更新は `-review` で終わるグループの確認用の PR（自動ではマージされない）として届くので、変更履歴を読んで手で 1 つずつ上げ、PR は閉じる。

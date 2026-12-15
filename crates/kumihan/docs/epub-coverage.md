@@ -213,6 +213,9 @@ EPUB CSSプロファイルと電子書籍で使われるCSSを棚卸しし、
 
 ## 追加形式・支援API（2026-12-08、2026-12-09最終監査で更新）
 
+形式の解析器は、形式ごとの Cargo の feature が有効なときだけビルドに入り、無効な形式を開こうとすると、feature の名前を入れた `Unsupported` を返す。
+`cfi`・`notes`・`lazy`・`media_overlay` は `epub` の下にあるので、`aozora` だけを有効にしたビルドには EPUB CFI が無い。
+
 | 機能 | 状態 | 備考 |
 | --- | --- | --- |
 | 単体HTML | 対応済み | title/style/見出し目次 |
