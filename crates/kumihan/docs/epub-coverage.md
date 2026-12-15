@@ -60,13 +60,13 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | 見出し・段落・リスト・引用・表 | 対応済み | colspan/rowspan、セル幅配分、罫線 |
 | ルビ（rt/rp、左ルビ） | 対応済み | `rb`/`rtc`も処理（第2注釈は本文・検索を汚さない）。`ruby-overhang: none`は注釈を親文字幅へ圧縮 |
 | 脚注（noteref/footnote/aside） | 対応済み | ポップアップ用本文取得 |
-| 画像（img/image、picture内img） | 対応済み | alt保持、拡大支援、float回り込み。`srcset`（w/x記述子）と`picture/source`選択に対応 |
+| 画像（img/image、picture内img） | 対応済み | alt保持、拡大支援、float回り込み。文字のある段落の中の、floatのない1行に収まる画像は、行の中の字と字の間に置く。`srcset`（w/x記述子）と`picture/source`選択に対応 |
 | インラインSVG・SVG内文字 | 対応済み | 入れ子含む。`<svg>` の中の `<image>` は、本の中の JPEG・PNG・GIF・WebP と `data:` の画像を描き、1 つの `<svg>` に 16 枚まで |
 | MathML | 対応済み | 分数・根号・上下付き・行列・上下限。伸縮演算子は部品合成（⎛⎜⎝等）、mtable列揃え（columnalign）対応 |
 | figure/figcaption、details/summary | 対応済み | |
 | header/footer/main/nav/address等 | 対応済み | ブロックとして組版 |
 | q（引用符）、mark、code/kbd/samp/var、dfn/cite、abbr | 対応済み | UAスタイル |
-| hr、wbr、br | 対応済み | |
+| hr、wbr、br | 対応済み | `<hr>`は本のCSSの罫線で描き（縦組みは縦の線）、本文に字を足さない |
 | audio/video | 対象外 | 方針としてデータ公開はしない。poster画像とフォールバック文の表示は従来どおり |
 | iframe/object/embed/canvas | 対象外 | 対応しない方針。フォールバック文の表示は従来どおり |
 | form/input/button | 対象外 | 方針としてデータ公開はしない。値・ラベル文の表示は従来どおり |
@@ -183,7 +183,7 @@ EPUB CSSプロファイルと電子書籍で使われるCSSを棚卸しし、
 | border-image、outline（offset含む）、border各辺・角丸各角 | 対応済み | border-imageは9スライス（slice割合・repeat/roundの辺タイル、中央は描かない）。border-image-width/outsetは未対応。破線・点線・二重線は近似描画 |
 | filter（blur/brightness/contrast/grayscale/sepia/opacity/drop-shadow等）、backdrop-filter、mix-blend-mode、mask、clip-path基本形、isolation | 対応済み | 切り抜き合成で実装。maskはグラデーション＋mask-image（輝度×アルファ、箱全体へ伸縮）。mask-size/repeat/position/mode・mask-border、文字へのmask-imageは未対応 |
 | テキスト（text-overflow、overflow-wrap、line-break、text-justify、text-align-last、hanging-punctuation、word-spacing、quotes、unicode-bidi、text-orientation） | 対応済み | hanging-punctuationは行末ぶら下げ（firstの行頭ぶら下げは未対応）。line-break: looseは小書き仮名・長音等の行頭を許容。text-spacing-trim（space-all/space-firstで約物詰め無効化）・text-autospace（no-autospace）和欧間隔・text-wrap（nowrap/balance/pretty）・tab-size・orphans/widows・initial-letter（字形拡大のみ、回り込みなし）に対応 |
-| フォント（font-variant系、font-feature-settings、font-kerning、font-stretch、font-variation-settings、@font-feature-values） | 対応済み | featureはOpenTypeタグへ写像。variationは登録軸を写像、カスタム軸はcosmic-textに経路がなく落とす。@font-face unicode-range（範囲外はfont-family次候補へ）・font-display（同期読込のため全値block相当）・font-stretch記述子（解析のみ、面選択には未使用）に対応。font-paletteの字形パレット選択は描画経路がなく未対応 |
+| フォント（font-variant系、font-feature-settings、font-kerning、font-stretch、font-variation-settings、@font-feature-values） | 対応済み | featureはOpenTypeタグへ写像。variationは登録軸を写像、カスタム軸はcosmic-textに経路がなく落とす。@font-face unicode-range（範囲外はfont-family次候補へ）・font-display（同期読込のため全値block相当）・font-stretch記述子（解析のみ、面選択には未使用）に対応。font-familyは、先頭の字体が実行環境に無いとき、後ろの指定から最初にある字体か総称（serif・sans-serif・monospace）を使う。font-paletteの字形パレット選択は描画経路がなく未対応 |
 | ボックス（box-sizing、overflow切り抜き、aspect-ratio、padding各辺） | 対応済み | flex/grid・方向切替・通常ブロックすべて内側余白を適用 |
 | flex/grid細部（align-content、place-items、grid-area、grid-template-areas、auto-flow dense/column、明示配置） | 対応済み | |
 | 表（table-layout、border-collapse/spacing、caption-side、empty-cells） | 対応済み | |
