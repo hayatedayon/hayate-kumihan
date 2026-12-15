@@ -202,11 +202,23 @@ enum Item {
         sideways: bool,
         color: [u8; 4],
     },
-    /// Inline image marker (`list-style-image`), sized to the
-    /// font size; annotation only, never plain text.
+    /// An image in the line: a list marker (`list-style-image`) or a small
+    /// `<img>` that sits in the text. Never plain text, so it takes no
+    /// character position.
     InlineImage {
         image: ImageHandle,
-        size: f32,
+        /// Drawn size.
+        width: f32,
+        height: f32,
+        /// Space the image takes along the line (a marker leaves a gap after it).
+        advance: f32,
+        /// Size across the line: the height in horizontal text, the width in vertical text.
+        cross: f32,
+        /// `Some(rise)`: the bottom edge sits `rise` above the baseline
+        /// (`vertical-align`). `None`: centred on the line (a marker).
+        lift: Option<f32>,
+        /// Source and `alt` for the placed image; `None` for a marker.
+        meta: Option<Box<ImageMeta>>,
     },
     /// `<hr>`: a rule across the line (a column's length in vertical
     /// text). It takes no width of its own, so the line holds nothing
@@ -251,7 +263,7 @@ impl Item {
                 .map(|r| r.iter().map(|g| g.advance).sum::<f32>())
                 .fold(0.0, f32::max),
             Item::Math { advance, .. } => *advance,
-            Item::InlineImage { size, .. } => *size * 1.2,
+            Item::InlineImage { advance, .. } => *advance,
             Item::Indent(px) | Item::Space(px) => *px,
             Item::Hyphen { glyph, active } => {
                 if *active {
@@ -4493,6 +4505,57 @@ fn resolve_cached(
     style
 }
 
+/// The size of a line of the book's text: what an image has to fit to sit in the text.
+#[derive(Clone, Copy)]
+struct LineExtent {
+    /// The line advance (across the line).
+    pitch: f32,
+    /// The length of a line (along the line).
+    length: f32,
+}
+
+/// The size an `<img>` takes when it sits in the line of text, or `None` when it keeps its own
+/// block: with an effect that needs its own box (`object-fit`, a transform, a shadow, ...), or too big
+/// for a line. The size is the CSS size, else the intrinsic size scaled to the one CSS length.
+fn small_inline_image(
+    image: &ImageHandle,
+    style: &ComputedStyle,
+    vertical: bool,
+    line: LineExtent,
+) -> Option<(f32, f32, f32)> {
+    if style.object_fit.is_some()
+        || style.aspect_ratio.is_some()
+        || style.position != Position::Static
+        || style.border_radius > 0.0
+        || !style.box_shadow.is_empty()
+        || !style.transform.is_empty()
+        || style.clip_path.is_some()
+        || !style.filter.is_empty()
+        || style.mix_blend_mode.is_some()
+        || style.mask_gradient.is_some()
+    {
+        return None;
+    }
+    let (iw, ih) = (image.width() as f32, image.height() as f32);
+    if iw < 1.0 || ih < 1.0 {
+        return None;
+    }
+    let (w, h) = match (style.width, style.height) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, ih * w / iw),
+        (None, Some(h)) => (iw * h / ih, h),
+        (None, None) => (iw, ih),
+    };
+    if !(w > 0.0 && h > 0.0) {
+        return None;
+    }
+    let (along, cross) = if vertical { (h, w) } else { (w, h) };
+    if cross > line.pitch || along > line.length {
+        return None;
+    }
+    Some((w, h, style.baseline_shift * style.font_size))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn chapter_segments(
     shaper: &mut Shaper,
@@ -4506,6 +4569,7 @@ fn chapter_segments(
     vertical: bool,
     image_cache: &mut HashMap<String, Option<ImageHandle>>,
     svg_fonts: &mut SvgFontCache,
+    line: LineExtent,
 ) -> Vec<Segment> {
     let mut segments = Vec::new();
     // 計算済みスタイルは Rc で共有し、ヒット時のパス複製と構造体複製を避ける。
@@ -4643,9 +4707,15 @@ fn chapter_segments(
                 .as_deref()
                 .and_then(|url| resolve_image_url(url, book, image_cache));
             if let Some(image) = marker_image {
+                let size = block_style.font_size * 0.9;
                 items.push(Item::InlineImage {
                     image,
-                    size: block_style.font_size * 0.9,
+                    width: size,
+                    height: size,
+                    advance: size * 1.2,
+                    cross: size,
+                    lift: None,
+                    meta: None,
                 });
             } else if vertical && marker.len() > 1 {
                 let mut item = shaper.shape_tcy(&marker, block_style.font_size, &run, 0);
@@ -4925,6 +4995,12 @@ fn chapter_segments(
         // 1 つのブロックが作る項目の数にも、表示項目の上限と同じ値を置く（組版の呼び出し全体の
         // 上限は、ブロックの間でしか調べないので、1 つの段落の中では効かない）。
         let block_item_limit = max_display_items();
+        // 文字のある段落の中の小さい画像は、行の中に置く。
+        let block_has_text = block.inlines.iter().any(|i| match i {
+            Inline::Text { text, .. } => !text.trim().is_empty(),
+            Inline::Ruby { .. } | Inline::Math { .. } => true,
+            _ => false,
+        });
         for (inline_index, inline) in block.inlines.iter().enumerate() {
             ws_carry_update(&mut ws_carry, inline);
             if content_replacement.is_some() {
@@ -5447,6 +5523,25 @@ fn chapter_segments(
                         } else {
                             block_style.float
                         };
+                        let in_line = (block_has_text && !is_svg_markup && float == Float::None)
+                            .then(|| small_inline_image(&img, &img_style, vertical, line))
+                            .flatten();
+                        if let Some((width, height, rise)) = in_line {
+                            items.push(Item::InlineImage {
+                                image: img,
+                                width,
+                                height,
+                                advance: if vertical { height } else { width },
+                                cross: if vertical { width } else { height },
+                                lift: Some(rise),
+                                meta: Some(Box::new(ImageMeta {
+                                    href: Some(src.clone()),
+                                    alt,
+                                    crop: None,
+                                })),
+                            });
+                            continue;
+                        }
                         flush_text(&mut segments, &mut items);
                         segments.push(Segment::Image {
                             image: img,
@@ -6020,7 +6115,8 @@ fn line_max_font(line: &Line) -> f32 {
             // Cross size converted back through the 1.35 factor
             // in line_cross_advance.
             Item::Math { cross, .. } => cross / 1.35,
-            Item::InlineImage { size, .. } => *size,
+            // `line_cross_advance` multiplies by 1.35 again; the image takes its own extent.
+            Item::InlineImage { cross, .. } => *cross / 1.35,
             _ => 0.0,
         })
         .fold(0.0, f32::max)
@@ -6533,21 +6629,28 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
                     y += g.advance;
                 }
             }
-            Item::InlineImage { image, size } => {
+            Item::InlineImage {
+                image,
+                width,
+                height,
+                advance,
+                meta,
+                ..
+            } => {
                 page.items.push(DisplayItem::Image(ImagePlacement {
-                    x: x_center - size / 2.0,
+                    x: x_center - width / 2.0,
                     y,
-                    w: *size,
-                    h: *size,
+                    w: *width,
+                    h: *height,
                     image: image.clone(),
-                    meta: None,
+                    meta: meta.clone(),
                     intrinsic_width: image.width(),
                     intrinsic_height: image.height(),
                     radius: 0.0,
                     effects: None,
                     z_index: 0,
                 }));
-                y += size * 1.2;
+                y += advance;
             }
             Item::Rule {
                 thickness,
@@ -6736,21 +6839,35 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, margin: f32, pitch: f32, m
                 }
                 x += advance;
             }
-            Item::InlineImage { image, size } => {
+            Item::InlineImage {
+                image,
+                width,
+                height,
+                advance,
+                lift,
+                meta,
+                ..
+            } => {
+                let top = match lift {
+                    // The bottom edge on the baseline (the same line as the glyphs'),
+                    // kept inside the row.
+                    Some(rise) => (y_top + pitch - pitch * 0.12 - rise - height).max(y_top),
+                    None => y_top + (pitch - height) / 2.0,
+                };
                 page.items.push(DisplayItem::Image(ImagePlacement {
                     x,
-                    y: y_top + (pitch - size) / 2.0,
-                    w: *size,
-                    h: *size,
+                    y: top,
+                    w: *width,
+                    h: *height,
                     image: image.clone(),
-                    meta: None,
+                    meta: meta.clone(),
                     intrinsic_width: image.width(),
                     intrinsic_height: image.height(),
                     radius: 0.0,
                     effects: None,
                     z_index: 0,
                 }));
-                x += size * 1.2;
+                x += advance;
             }
             Item::Rule {
                 thickness,
@@ -8529,6 +8646,10 @@ fn layout_chapters_inner(
             vertical,
             &mut image_cache,
             &mut svg_fonts,
+            LineExtent {
+                pitch,
+                length: if vertical { text_h } else { text_w },
+            },
         ));
     }
 
