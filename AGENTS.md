@@ -12,8 +12,8 @@ EPUB・青空文庫・PDF・MOBI・KFX・DOCX・CBZ などを開き、縦書き�
 | `crates/kumihan/src/epub.rs`・`css.rs`・`layout.rs` | EPUB と CBZ を開く処理、CSS の解釈、縦書き・横書きの組版 |
 | `crates/kumihan/src/display.rs` | 表示リストの型。公開する API の中心 |
 | `crates/kumihan/src/aozora/`・`formats.rs`・`mobi.rs`・`kfx.rs`・`pdf.rs`・`documents.rs` | EPUB 以外の形式を開く処理。結果は同じ `Book` の形（章の並び）にして、同じ経路で組む |
-| `crates/kumihan/src/cfi.rs`・`search.rs`・`reading.rs`・`catalog.rs`・`speech.rs` | 保存する記録に関わる計算と、読書の計算と、読み上げの文の切り分け |
-| `crates/kumihan/src/export.rs` | 表紙と PNG のサムネイルを取り出す処理 |
+| `crates/kumihan/src/cfi.rs`・`search.rs`・`reading.rs`・`contents.rs`・`fixed_layout.rs`・`media_overlay.rs`・`speech.rs` | 保存する記録に関わる計算と、読書の計算と、読み上げの文の切り分け |
+| `crates/kumihan/src/cover.rs` | 表紙と PNG のサムネイルを取り出す処理 |
 | `crates/kumihan/docs/` | セキュリティ対策の一覧（`security.md`）と EPUB の対応表（`epub-coverage.md`） |
 | `crates/render-tiny-skia`（`hayate-kumihan-render-tiny-skia`） | 表示リストを tiny-skia で描く参照の描画器 |
 | `crates/cli`（`hayate-kumihan-cli`） | 組版の結果を PNG にする確認用の CLI。ライブラリには含まれない |
