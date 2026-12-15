@@ -299,13 +299,6 @@ cache::PaginationCache | struct [non_exhaustive] | { version: u32, book_cache_ke
     .from_text:fn(text: &str) -> Result<Self, CacheError>
 cache::book_cache_key | function | fn(book: &Book) -> u64
 cache::settings_cache_key | function | fn(settings: &LayoutSettings) -> u64
-calibre | mod | 
-calibre::CalibreBook | struct [non_exhaustive] | { id: i64, title: String, authors: Vec<String>, series: Option<String>, series_index: Option<f64>, tags: Vec<String>, publisher: Option<String>, language: Option<String>, description: Option<String>, identifiers: Vec<(String, String)>, relative_dir: String, formats: Vec<CalibreFormat>, cover_relative_path: Option<String> }
-    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
-calibre::CalibreFormat | struct [non_exhaustive] | { format: String, relative_path: String }
-    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
-calibre::open_calibre_library | function | fn(dir: &Path) -> Result<Vec<CalibreBook>>
-calibre::parse_calibre_library | function | fn(db: &[u8], wal: Option<&[u8]>) -> Result<Vec<CalibreBook>>
 catalog | mod | 
 catalog::BookLink | struct [non_exhaustive] | { chapter_index: usize, char_offset: CharOffset, text: String, href: String, kind: LinkKind, target_chapter: Option<usize>, target_offset: Option<CharOffset> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
@@ -485,12 +478,6 @@ display::Transform | struct | (pub [f32; 6])
 export | mod | 
 export::CoverImage | struct [non_exhaustive] | { href: String, media_type: String, width: Option<u32>, height: Option<u32>, bytes: Arc<[u8]> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
-export::OpdsCatalog | struct [non_exhaustive] | { id: String, title: String, updated: Option<String>, links: Vec<OpdsLink>, entries: Vec<OpdsEntry>, total_results: Option<u64> }
-    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
-export::OpdsEntry | struct [non_exhaustive] | { id: String, title: String, authors: Vec<String>, summary: Option<String>, language: Option<String>, publisher: Option<String>, issued: Option<String>, updated: Option<String>, categories: Vec<String>, acquisitions: Vec<OpdsLink>, cover: Option<String>, thumbnail: Option<String>, navigation: Option<String> }
-    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
-export::OpdsLink | struct [non_exhaustive] | { rel: String, href: String, media_type: Option<String>, title: Option<String> }
-    traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
 export::cover_image | function | fn(book: &Book) -> Option<CoverImage>
 export::cover_thumbnail_png | function | fn(book: &Book, max_width: u32, max_height: u32) -> Option<Vec<u8>>
 export::export_calibre_opf | function | fn(book: &Book) -> String
@@ -502,8 +489,6 @@ export::export_pdf | function | fn(book: &Book) -> Result<Vec<u8>>
 export::export_text | function | fn(book: &Book) -> String
 export::image_thumbnail_png | function | fn(bytes: &[u8], max_width: u32, max_height: u32) -> Option<Vec<u8>>
 export::page_thumbnail_png | function | fn(book: &Book, page_index: usize, max_width: u32, max_height: u32) -> Option<Vec<u8>>
-export::parse_opds2_catalog | function | fn(bytes: &[u8]) -> Result<OpdsCatalog>
-export::parse_opds_catalog | function | fn(bytes: &[u8]) -> Result<OpdsCatalog>
 export::stats_json | function | fn(book: &Book) -> String
 export::stats_json_from | function | fn(book: &Book, stats: &BookStats) -> String
 fonts | mod | 

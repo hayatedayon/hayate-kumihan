@@ -73,7 +73,6 @@ mod aozora;
 pub mod assist;
 pub mod book;
 pub mod cache;
-pub mod calibre;
 pub mod catalog;
 pub mod cfi;
 mod color;
@@ -6039,7 +6038,7 @@ mod coverage_tests {
     /// 公開関数を足したら、ここに加えて同じ入口を通す。
     #[test]
     fn functions_that_read_a_book_start_inside_a_guard() {
-        let sources: [(&str, &str); 15] = [
+        let sources: [(&str, &str); 14] = [
             ("epub.rs", include_str!("epub.rs")),
             ("compat.rs", include_str!("compat.rs")),
             ("search.rs", include_str!("search.rs")),
@@ -6049,7 +6048,6 @@ mod coverage_tests {
             ("assist.rs", include_str!("assist.rs")),
             ("reading.rs", include_str!("reading.rs")),
             ("export.rs", include_str!("export.rs")),
-            ("calibre.rs", include_str!("calibre.rs")),
             ("formats.rs", include_str!("formats.rs")),
             ("aozora/mod.rs", include_str!("aozora/mod.rs")),
             ("aozora/text.rs", include_str!("aozora/text.rs")),
@@ -6107,10 +6105,6 @@ mod coverage_tests {
             ("export.rs", "export_docx"),
             ("export.rs", "export_mobi"),
             ("export.rs", "export_pdf"),
-            ("export.rs", "parse_opds_catalog"),
-            ("export.rs", "parse_opds2_catalog"),
-            ("calibre.rs", "parse_calibre_library"),
-            ("calibre.rs", "open_calibre_library"),
             ("formats.rs", "parse_html_book"),
             ("formats.rs", "parse_markdown_book"),
             ("formats.rs", "parse_fb2_book"),
