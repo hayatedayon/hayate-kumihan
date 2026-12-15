@@ -3,7 +3,7 @@
 //! images) using the same ZIP discrimination as Hayate Reader.
 //!
 //! Everything converts into the same [`Book`] shape (chapters of
-//! XHTML), so layout/search/CFI/annotations work unchanged.
+//! XHTML), so layout/search/CFI work unchanged.
 //! MOBI/AZW3 ([`open_mobi`], a PalmDB container with its own compression
 //! and index records) is opened here too.
 

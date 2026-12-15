@@ -1,15 +1,4 @@
 # hayate-kumihan
-AnnotationError | enum [non_exhaustive] | { Invalid(String), UnsupportedVersion(u32) }
-    traits: Clone, Debug, Display, Eq, Error, PartialEq, StructuralPartialEq
-AnnotationSet | struct [non_exhaustive] | { version: u32, book_id: Option<String>, bookmarks: Vec<Bookmark>, markers: Vec<Marker> }
-    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
-    .new:fn(book: &Book) -> AnnotationSet
-    .highlights:fn(self: &Self, book: &Book) -> Vec<Highlight>
-    .to_markdown:fn(self: &Self, book_title: &str, book: Option<&Book>) -> String
-    .to_html:fn(self: &Self, book_title: &str) -> String
-    .to_csv:fn(self: &Self) -> String
-    .to_json:fn(self: &Self) -> String
-    .from_json:fn(json: &str) -> Result<AnnotationSet, AnnotationError>
 Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, vertical: bool, page_progression: PageProgressionDirection, toc: Vec<TocEntry>, metadata: Metadata, cover: Option<Cover>, fixed_layout: bool, landmarks: Vec<TocEntry>, page_list: Vec<TocEntry>, guide: Vec<GuideEntry>, rendition: Rendition, media_overlays: Vec<MediaOverlay>, spine_cfi_step: usize, fixed_layout_pages: Vec<FixedLayoutPage>, renditions: Vec<PublicationRendition>, selected_rendition: usize, unknown_annotations: Vec<String>, content_features: Vec<String> ..private }
     traits: Clone, Debug, Default
     .text_range:fn(self: &Self, chapter_index: usize, start: CharOffset, end: CharOffset) -> String
@@ -24,10 +13,6 @@ BookPosition | struct [non_exhaustive] | { chapter_index: usize, char_offset: Ch
     .new:fn(chapter_index: usize, char_offset: CharOffset) -> Self
     .at_page:fn(pages: &[Page], page_index: usize) -> Option<Self>
     .page_in:fn(self: &Self, pages: &[Page]) -> Option<usize>
-Bookmark | struct [non_exhaustive] | { id: String, cfi: String, label: String, note: String, color: Option<Color>, created_at: String }
-    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
-    .at:fn<impl Into<String>, impl Into<String>, impl Into<String>>(book: &Book, chapter_index: usize, char_offset: CharOffset, id: impl Into, label: impl Into, created_at: impl Into) -> Option<Bookmark>
-    .resolve:fn(self: &Self, book: &Book) -> Option<BookPosition>
 CfiRange | struct [non_exhaustive] | { start: BookPosition, end: BookPosition }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
     .chapter_ranges:fn(self: &Self, book: &Book) -> Vec<(usize, TextRange)>
@@ -165,12 +150,6 @@ LinkRect | struct [non_exhaustive] | { x: f32, y: f32, w: f32, h: f32, href: Str
     traits: Clone, Debug
 LoadedFont | struct [non_exhaustive] | { families: Vec<String> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
-Marker | struct [non_exhaustive] | { id: String, cfi: String, color: Color, note: String, text: String, created_at: String }
-    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
-    .for_range:fn<impl Into<String>, impl Into<String>>(book: &Book, start: BookPosition, end: BookPosition, id: impl Into, color: Color, created_at: impl Into) -> Option<Marker>
-    .resolve_range:fn(self: &Self, book: &Book) -> Option<CfiRange>
-    .highlight:fn(self: &Self, book: &Book) -> Option<Highlight>
-    .highlights:fn(self: &Self, book: &Book) -> Vec<Highlight>
 Metadata | struct [non_exhaustive] | { creators: Vec<String>, creator_details: Vec<Creator>, language: Option<String>, identifier: Option<String>, publisher: Option<String>, description: Option<String>, date: Option<String>, subjects: Vec<String>, contributors: Vec<String>, contributor_details: Vec<Creator>, dc_type: Option<String>, format: Option<String>, source: Option<String>, relation: Option<String>, coverage: Option<String>, rights: Option<String>, accessibility: AccessibilityMetadata, titles: Vec<String>, languages: Vec<String>, identifiers: Vec<String>, modified: Option<String>, series: Option<String>, series_index: Option<String>, meta_properties: Vec<(String, String)> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
 NonLinear | enum | { OutOfFlow, InFlow }
@@ -237,29 +216,6 @@ Utf16Offset | struct | (pub usize)
     .saturating_sub:fn(self: Self, count: usize) -> Self
 WritingMode | enum | { Vertical, Horizontal }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
-annotations | mod | 
-annotations::ANNOTATION_FORMAT_VERSION | constant | u32
-annotations::AnnotationError | enum [non_exhaustive] | { Invalid(String), UnsupportedVersion(u32) }
-    traits: Clone, Debug, Display, Eq, Error, PartialEq, StructuralPartialEq
-annotations::AnnotationSet | struct [non_exhaustive] | { version: u32, book_id: Option<String>, bookmarks: Vec<Bookmark>, markers: Vec<Marker> }
-    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
-    .new:fn(book: &Book) -> AnnotationSet
-    .highlights:fn(self: &Self, book: &Book) -> Vec<Highlight>
-    .to_markdown:fn(self: &Self, book_title: &str, book: Option<&Book>) -> String
-    .to_html:fn(self: &Self, book_title: &str) -> String
-    .to_csv:fn(self: &Self) -> String
-    .to_json:fn(self: &Self) -> String
-    .from_json:fn(json: &str) -> Result<AnnotationSet, AnnotationError>
-annotations::Bookmark | struct [non_exhaustive] | { id: String, cfi: String, label: String, note: String, color: Option<Color>, created_at: String }
-    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
-    .at:fn<impl Into<String>, impl Into<String>, impl Into<String>>(book: &Book, chapter_index: usize, char_offset: CharOffset, id: impl Into, label: impl Into, created_at: impl Into) -> Option<Bookmark>
-    .resolve:fn(self: &Self, book: &Book) -> Option<BookPosition>
-annotations::Marker | struct [non_exhaustive] | { id: String, cfi: String, color: Color, note: String, text: String, created_at: String }
-    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
-    .for_range:fn<impl Into<String>, impl Into<String>>(book: &Book, start: BookPosition, end: BookPosition, id: impl Into, color: Color, created_at: impl Into) -> Option<Marker>
-    .resolve_range:fn(self: &Self, book: &Book) -> Option<CfiRange>
-    .highlight:fn(self: &Self, book: &Book) -> Option<Highlight>
-    .highlights:fn(self: &Self, book: &Book) -> Vec<Highlight>
 assist | mod | 
 assist::A11yNode | struct [non_exhaustive] | { role: A11yRole, level: usize, text: String, chapter_index: usize, char_start: CharOffset, char_end: CharOffset, epub_types: Vec<String> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
@@ -276,7 +232,6 @@ assist::RubyReading | struct [non_exhaustive] | { range: TextRange, base: String
 assist::accessibility_tree | function | fn(book: &Book, chapter_index: usize) -> Vec<A11yNode>
 assist::dictionary_lookup | function | fn(book: &Book, chapter_index: usize, char_offset: CharOffset, context_chars: usize) -> Option<DictionaryLookup>
 assist::hit_context | function | fn(book: &Book, hit: &SearchHit, context_chars: usize) -> Option<(String, String, String)>
-assist::merge_annotation_sets | function | fn(a: &AnnotationSet, b: &AnnotationSet, deleted_bookmark_ids: &[String], deleted_marker_ids: &[String]) -> AnnotationSet
 assist::merge_positions | function | fn<>(a: &'a ReadingPositionSync, b: &'a ReadingPositionSync) -> &'a ReadingPositionSync
 assist::prerender_plan | function | fn(page_count: usize, current: usize, ahead: usize, behind: usize, spread: bool) -> Vec<usize>
 assist::ruby_readings | function | fn(book: &Book, chapter_index: usize) -> Vec<RubyReading>

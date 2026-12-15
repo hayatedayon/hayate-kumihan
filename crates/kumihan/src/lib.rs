@@ -20,7 +20,7 @@
 //!    [`Fonts::font_data`]) using the [`Fonts`] of [`Engine::fonts`].
 //! 4. **Remember where the reader is** with a [`BookPosition`], which does
 //!    not depend on the page size or the font size, and save it as an EPUB CFI
-//!    ([`cfi`]) together with bookmarks and markers ([`annotations`]).
+//!    ([`cfi`]).
 //!
 //! ```no_run
 //! use hayate_kumihan::{Engine, LayoutSettings};
@@ -69,7 +69,6 @@
 #![warn(missing_docs)]
 #![warn(clippy::exhaustive_structs, clippy::exhaustive_enums)]
 
-pub mod annotations;
 mod aozora;
 pub mod assist;
 pub mod book;
@@ -167,7 +166,6 @@ pub use search::{SearchHit, SearchOptions};
 
 // Reading-position and sharing names. They stay at the root until the
 // module layout around them is settled.
-pub use annotations::{AnnotationError, AnnotationSet, Bookmark, Marker};
 pub use cfi::{
     cfi_for_position, cfi_for_position_with_text_assertion, cfi_for_range, resolve_cfi,
     resolve_cfi_range, CfiRange,
@@ -2217,148 +2215,6 @@ mod tests {
         ));
         // Empty regex matches are skipped.
         assert_eq!(search_book(&book, "x*", &opts).unwrap().len(), 0);
-    }
-
-    #[test]
-    fn annotations_json_round_trip_and_resolve() {
-        let mut book =
-            book_with("<html><body><p>港町の路地を歩く。猫が昼寝をしていた。</p></body></html>");
-        book.metadata.identifier = Some("urn:uuid:test-book".to_string());
-        let mut set = AnnotationSet::new(&book);
-        let mut bookmark = Bookmark::at(
-            &book,
-            0,
-            CharOffset(3),
-            "bm-1",
-            "路地",
-            "2026-12-08T12:00:00+09:00",
-        )
-        .unwrap();
-        bookmark.note = "メモ\"引用\"と改行\nあり".to_string();
-        bookmark.color = Some(Color::rgba(255, 0, 0, 255));
-        set.bookmarks.push(bookmark);
-        let marker = Marker::for_range(
-            &book,
-            BookPosition {
-                chapter_index: 0,
-                char_offset: CharOffset(9),
-            },
-            BookPosition {
-                chapter_index: 0,
-                char_offset: CharOffset(11),
-            },
-            "mk-1",
-            Color::rgba(120, 200, 255, 200),
-            "2026-12-08T12:01:00+09:00",
-        )
-        .unwrap();
-        assert_eq!(marker.text, "猫が");
-        set.markers.push(marker);
-
-        let json = set.to_json();
-        let restored = AnnotationSet::from_json(&json).unwrap();
-        assert_eq!(restored, set);
-        assert_eq!(restored.book_id.as_deref(), Some("urn:uuid:test-book"));
-        // Positions resolve back through the CFIs.
-        assert_eq!(
-            restored.bookmarks[0].resolve(&book),
-            Some(BookPosition {
-                chapter_index: 0,
-                char_offset: CharOffset(3)
-            })
-        );
-        let highlights = restored.highlights(&book);
-        assert_eq!(highlights.len(), 1);
-        assert_eq!(highlights[0].char_start, CharOffset(9));
-        assert_eq!(highlights[0].char_end, CharOffset(11));
-        assert_eq!(highlights[0].color, Color::rgba(120, 200, 255, 200));
-
-        // Malformed / hostile inputs are errors, never panics.
-        assert!(AnnotationSet::from_json("not json").is_err());
-        assert!(AnnotationSet::from_json("{\"version\": 99}").is_err());
-        assert!(matches!(
-            AnnotationSet::from_json("{\"version\": 99}"),
-            Err(AnnotationError::UnsupportedVersion(99))
-        ));
-        assert!(AnnotationSet::from_json(
-            "{\"version\":1,\"markers\":[{\"id\":\"x\",\"cfi\":\"epubcfi(/6/2)\",\"color\":[999,0,0,0]}]}"
-        )
-        .is_err());
-        let deep = format!("{{\"version\":1,\"x\":{}}}", "[".repeat(100));
-        assert!(AnnotationSet::from_json(&deep).is_err());
-        // Unknown fields are ignored (forward compatibility).
-        let ok = AnnotationSet::from_json(
-            "{\"version\":1,\"future\":true,\"bookmarks\":[],\"markers\":[]}",
-        )
-        .unwrap();
-        assert!(ok.bookmarks.is_empty());
-    }
-
-    #[test]
-    fn cross_chapter_marker_splits_into_highlights() {
-        let mut book = book_with("<html><body><p>あいうえお</p></body></html>");
-        for (href, text) in [
-            ("OEBPS/chap2.xhtml", "かきくけこ"),
-            ("OEBPS/chap3.xhtml", "さしすせそ"),
-        ] {
-            book.chapters.push(Chapter {
-                href: href.to_string(),
-                xhtml: format!("<html><body><p>{text}</p></body></html>"),
-                linear: true,
-                ..Default::default()
-            });
-        }
-        let marker = Marker::for_range(
-            &book,
-            BookPosition {
-                chapter_index: 0,
-                char_offset: CharOffset(3),
-            },
-            BookPosition {
-                chapter_index: 2,
-                char_offset: CharOffset(2),
-            },
-            "mk-x",
-            Color::rgba(255, 220, 0, 180),
-            "2026-12-08T12:02:00+09:00",
-        )
-        .unwrap();
-        // Single-highlight form cannot represent the span...
-        assert!(marker.highlight(&book).is_none());
-        // ...but the splitting form returns one piece per chapter.
-        let pieces = marker.highlights(&book);
-        assert_eq!(pieces.len(), 3);
-        assert_eq!(
-            (
-                pieces[0].chapter_index,
-                pieces[0].char_start,
-                pieces[0].char_end
-            ),
-            (0, CharOffset(3), CharOffset(5))
-        );
-        assert_eq!(
-            (
-                pieces[1].chapter_index,
-                pieces[1].char_start,
-                pieces[1].char_end
-            ),
-            (1, CharOffset(0), CharOffset(5))
-        );
-        assert_eq!(
-            (
-                pieces[2].chapter_index,
-                pieces[2].char_start,
-                pieces[2].char_end
-            ),
-            (2, CharOffset(0), CharOffset(2))
-        );
-        assert!(pieces
-            .iter()
-            .all(|h| h.color == Color::rgba(255, 220, 0, 180)));
-        // AnnotationSet::highlights flattens the split pieces.
-        let mut set = AnnotationSet::new(&book);
-        set.markers.push(marker);
-        assert_eq!(set.highlights(&book).len(), 3);
     }
 
     #[test]

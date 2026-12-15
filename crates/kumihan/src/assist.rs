@@ -1,13 +1,10 @@
 //! Host-assistance APIs: accessibility tree, dictionary word
 //! boundaries, search-hit highlights/context, page prerender
-//! planning, and device-sync merge rules for reading position
-//! and annotations.
+//! planning, and device-sync merge rules for reading position.
 
-use crate::annotations::AnnotationSet;
 use crate::epub::{parse_chapter, Book, Inline};
 use crate::location::{CharOffset, TextRange};
 use crate::search::SearchHit;
-use std::collections::HashMap;
 
 // ---------- accessibility tree ----------
 
@@ -627,53 +624,6 @@ pub fn merge_positions<'a>(
                 a
             }
         }
-    }
-}
-
-/// Merge two annotation sets for sync: union by id, the later
-/// `created_at` wins per id, and ids in either tombstone list
-/// are removed. Order is by id for stable output.
-pub fn merge_annotation_sets(
-    a: &AnnotationSet,
-    b: &AnnotationSet,
-    deleted_bookmark_ids: &[String],
-    deleted_marker_ids: &[String],
-) -> AnnotationSet {
-    let mut bookmarks: HashMap<&str, &crate::annotations::Bookmark> = HashMap::new();
-    for bookmark in a.bookmarks.iter().chain(b.bookmarks.iter()) {
-        match bookmarks.get(bookmark.id.as_str()) {
-            Some(existing) if existing.created_at >= bookmark.created_at => {}
-            _ => {
-                bookmarks.insert(bookmark.id.as_str(), bookmark);
-            }
-        }
-    }
-    let mut markers: HashMap<&str, &crate::annotations::Marker> = HashMap::new();
-    for marker in a.markers.iter().chain(b.markers.iter()) {
-        match markers.get(marker.id.as_str()) {
-            Some(existing) if existing.created_at >= marker.created_at => {}
-            _ => {
-                markers.insert(marker.id.as_str(), marker);
-            }
-        }
-    }
-    let mut bookmark_list: Vec<_> = bookmarks
-        .into_values()
-        .filter(|b| !deleted_bookmark_ids.contains(&b.id))
-        .cloned()
-        .collect();
-    let mut marker_list: Vec<_> = markers
-        .into_values()
-        .filter(|m| !deleted_marker_ids.contains(&m.id))
-        .cloned()
-        .collect();
-    bookmark_list.sort_by(|x, y| x.id.cmp(&y.id));
-    marker_list.sort_by(|x, y| x.id.cmp(&y.id));
-    AnnotationSet {
-        version: a.version.max(b.version),
-        book_id: a.book_id.clone().or_else(|| b.book_id.clone()),
-        bookmarks: bookmark_list,
-        markers: marker_list,
     }
 }
 

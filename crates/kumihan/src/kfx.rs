@@ -9,7 +9,7 @@
 //! clean-room reader for the reflowable subset: it parses Ion
 //! and the container itself and converts storylines into the
 //! same [`Book`] shape (chapters of XHTML) as every other
-//! format, so layout/search/CFI/annotations work unchanged.
+//! format, so layout/search/CFI work unchanged.
 //!
 //! The available open-source KFX implementations (jhowell's
 //! Calibre KFX Input/Output `kfxlib`, boko, kfxgen, deckle)
