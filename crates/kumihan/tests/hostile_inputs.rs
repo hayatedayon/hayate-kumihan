@@ -1,6 +1,7 @@
 //! 細工した（敵意のある）本を開く・組む・読む回帰テスト。
 //! 入力はテストの中で小さく作る。落ちる・止まる・メモリを使い果たす問題が、
 //! 直ったあとに戻らないことを確かめる。
+#![cfg(feature = "epub")]
 mod common;
 
 use common::*;
@@ -145,6 +146,7 @@ fn cb7_asking_for_a_huge_lzma2_dictionary_is_refused_before_allocating() {
     assert!(book.is_ok(), "{:?}", book.err());
 }
 
+#[cfg(feature = "comic")]
 #[test]
 fn cbz_declaring_more_than_the_total_image_limit_is_refused_before_reading() {
     // 中央ディレクトリが、63 MiB の「画像」を合計の上限（768 MiB）を超える数だけ申告する CBZ。
@@ -403,12 +405,14 @@ fn paragraph_separators_between_directions_do_not_stop_the_layout() {
 #[test]
 fn paragraph_separators_in_plain_text_formats_do_not_stop_the_layout() {
     let text = "x\u{2029}ا\n\nا\u{85}x\n\nا\u{1e}x\n";
-    let exts: &[&str] = if cfg!(feature = "markup") {
-        &["md", "txt", "rst", "org", "adoc", "tex"]
-    } else {
-        &["txt"]
-    };
-    for ext in exts.iter().copied() {
+    let mut exts: Vec<&str> = Vec::new();
+    if cfg!(feature = "markup") {
+        exts.extend(["md", "rst", "org", "adoc", "tex"]);
+    }
+    if cfg!(feature = "aozora") {
+        exts.push("txt");
+    }
+    for ext in exts {
         let (book, pages, errors, _) =
             open_and_layout("sep-text", ext, text.as_bytes(), &small_settings());
         assert!(book.is_ok(), "{ext}: {:?}", book.err());

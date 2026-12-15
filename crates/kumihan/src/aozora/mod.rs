@@ -31,7 +31,6 @@ use std::io::{Read, Seek};
 use std::path::Path;
 
 use crate::book::{Book, Chapter as BookChapter, Creator, Error, Metadata, Result};
-pub use crate::text_decode::decode_text_bytes;
 use markup::Piece;
 pub(crate) use text::{looks_like_aozora, MAX_TEXT_BYTES};
 
@@ -202,7 +201,7 @@ fn build(
             ..Default::default()
         })
         .collect();
-    let toc = crate::epub::resolve_toc_entries(toc(&sections), &chapters);
+    let toc = crate::book::resolve_toc_entries(toc(&sections), &chapters);
 
     Book {
         title,

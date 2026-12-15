@@ -1137,10 +1137,6 @@ pub(crate) fn read_manifest_css<R: Read + Seek>(
     Ok(found)
 }
 
-/// (label, `href#fragment`, depth, `epub:type`) of a table-of-contents
-/// entry before its target is resolved.
-pub(crate) type RawTocEntry = (String, String, usize, Option<String>);
-
 /// The table of contents, landmarks and page list as the package
 /// declares them, not yet resolved against the chapters.
 pub(crate) struct TocSource {
@@ -1194,48 +1190,4 @@ pub(crate) fn read_toc_source<R: Read + Seek>(
         }
     }
     source
-}
-
-/// Resolve raw entries against the chapters' archive paths. `anchor_offset`
-/// gives the character offset of a fragment inside a chapter (by chapter
-/// index); the opening that does not read chapter text returns `None`.
-pub(crate) fn resolve_toc(
-    mut raw: Vec<RawTocEntry>,
-    base_path: &str,
-    chapter_hrefs: &[&str],
-    anchor_offset: &mut dyn FnMut(usize, &str) -> Option<usize>,
-) -> Vec<TocEntry> {
-    raw.truncate(MAX_TOC_ENTRIES);
-    raw.into_iter()
-        .map(|(label, href, level, epub_type)| {
-            let (path_part, fragment) = match href.split_once('#') {
-                Some((p, f)) => (p.to_string(), Some(percent_decode(f))),
-                None => (href.clone(), None),
-            };
-            let resolved = match url_scheme(&path_part) {
-                // Allowed external schemes pass through raw;
-                // dangerous ones (javascript:, file:, data:, ...)
-                // are dropped to an empty href.
-                Some(scheme) if scheme_allowed(&scheme) => path_part,
-                Some(_) => String::new(),
-                None if path_part.is_empty() => base_path.to_string(),
-                None => resolve(base_path, &path_part),
-            };
-            let chapter_index = chapter_hrefs.iter().position(|c| *c == resolved);
-            let char_offset = match (chapter_index, &fragment) {
-                (Some(ci), Some(frag)) => anchor_offset(ci, frag),
-                (Some(_), None) => Some(0),
-                _ => None,
-            };
-            TocEntry {
-                label,
-                href: resolved,
-                fragment,
-                level,
-                chapter_index,
-                char_offset: char_offset.map(crate::location::CharOffset),
-                epub_type,
-            }
-        })
-        .collect()
 }

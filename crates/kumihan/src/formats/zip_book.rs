@@ -176,17 +176,24 @@ pub(crate) fn open_zip_book_unguarded(path: &Path) -> Result<Book> {
 
 /// Open a `.zip` held in memory, telling an EPUB from the plain-ZIP kinds the
 /// same way as a file ([`classify_archive`]).
+#[cfg_attr(not(feature = "epub"), allow(unused_variables))]
 pub(crate) fn open_zip_bytes(bytes: &[u8], options: &crate::OpenOptions) -> Result<Book> {
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(Error::zip)?;
     let no_title = Path::new(super::NO_TITLE);
     match classify_archive(&mut zip)? {
+        #[cfg(feature = "epub")]
         ArchiveKind::Epub => crate::epub::open_epub_bytes(bytes, options),
+        #[cfg(not(feature = "epub"))]
+        ArchiveKind::Epub => Err(super::stub::disabled!("epub")),
         ArchiveKind::Zip(ZipKind::Aozora(name, text) | ZipKind::Text(name, text)) => {
             Ok(crate::aozora::open_zip_text(no_title, &text, &name, zip))
         }
+        #[cfg(feature = "comic")]
         ArchiveKind::Zip(ZipKind::Comic) => {
             crate::comic::open_cbz_reader(std::io::Cursor::new(bytes), no_title)
         }
+        #[cfg(not(feature = "comic"))]
+        ArchiveKind::Zip(ZipKind::Comic) => Err(super::stub::disabled!("comic")),
         ArchiveKind::Zip(ZipKind::ManyTexts) => Err(Error::missing("a single text in the zip")),
         ArchiveKind::Zip(ZipKind::NoBook) => Err(Error::missing("zip book contents")),
     }
@@ -202,7 +209,10 @@ pub(crate) fn open_zip_kind(
         ZipKind::Aozora(name, bytes) | ZipKind::Text(name, bytes) => {
             Ok(crate::aozora::open_zip_text(path, &bytes, &name, zip))
         }
+        #[cfg(feature = "comic")]
         ZipKind::Comic => crate::comic::open_cbz(path),
+        #[cfg(not(feature = "comic"))]
+        ZipKind::Comic => Err(super::stub::disabled!("comic")),
         ZipKind::ManyTexts => Err(Error::missing("a single text in the zip")),
         ZipKind::NoBook => Err(Error::missing("zip book contents")),
     }

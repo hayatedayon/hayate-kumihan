@@ -14,16 +14,21 @@
 // Every way to open a book other than `Engine::open_book`, in one place. The
 // engine registers the embedded fonts of a book from any of them when it
 // first lays the book out.
+#[cfg(feature = "aozora")]
 pub(crate) use crate::aozora::open_aozora;
-pub use crate::aozora::{decode_text_bytes, parse_aozora_text};
+#[cfg(feature = "aozora")]
+pub use crate::aozora::parse_aozora_text;
 use crate::book::{
     Book, Chapter, Error, Metadata, OpenOptions, PageProgressionDirection, Result, TocEntry,
 };
+#[cfg(feature = "comic")]
 pub(crate) use crate::comic::open_cbt;
+#[cfg(feature = "comic")]
 pub use crate::comic::parse_cbt_book;
 #[cfg(feature = "documents")]
 pub(crate) use crate::documents::{open_docx, open_odt, open_rtf, open_xps};
-pub use crate::epub::{list_renditions, open_epub_bytes, open_with_options};
+#[cfg(feature = "epub")]
+pub use crate::epub::{list_renditions, open_epub_bytes};
 #[cfg(feature = "kfx")]
 pub(crate) use crate::kfx::open_kfx;
 #[cfg(feature = "kfx")]
@@ -37,8 +42,10 @@ pub use crate::mobi::parse_mobi_book;
 pub(crate) use crate::pdf::open_pdf;
 #[cfg(feature = "pdf")]
 pub use crate::pdf::parse_pdf_book;
+pub use crate::text_decode::decode_text_bytes;
 #[cfg_attr(not(feature = "full"), allow(dead_code, unused_imports))]
 use std::collections::HashMap;
+#[cfg_attr(not(feature = "full"), allow(unused_imports))]
 use std::io::Read;
 use std::path::Path;
 
@@ -234,22 +241,54 @@ impl Format {
     }
 }
 
+/// Open a book from a file, choosing the format by its extension. See [`Format::from_path`].
+pub(crate) fn open(path: &Path) -> Result<Book> {
+    open_with_options(path, &OpenOptions::default())
+}
+
+/// Open a book from a file, choosing a rendition when an EPUB has several (the
+/// default is the first rootfile in container.xml). The format is chosen by the
+/// extension of `path`.
+pub fn open_with_options(path: &Path, options: &OpenOptions) -> Result<Book> {
+    crate::book::guard(|| open_with_options_unguarded(path, options))
+}
+
+fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Book> {
+    #[cfg(test)]
+    crate::book::fault::check("open");
+    // The extension says the format; an extension this crate does not know
+    // is `Unsupported`, never an EPUB (see `Format::from_path`).
+    let format = crate::formats::Format::from_path(path)?;
+    crate::formats::open_path(path, format, options)
+}
+
 /// Open the file at `path` as `format`. A plain `.zip` is told apart here:
 /// an EPUB renamed `.zip` still opens as an EPUB.
+#[allow(unused_variables)] // どの feature も無効だと、どの枝も引数を使わない
 pub(crate) fn open_path(path: &Path, format: Format, options: &OpenOptions) -> Result<Book> {
     match format {
+        #[cfg(feature = "epub")]
         Format::Epub => crate::epub::open_epub_path(path, options),
+        #[cfg(not(feature = "epub"))]
+        Format::Epub => Err(stub::disabled!("epub")),
+        #[cfg(feature = "aozora")]
         Format::Zip => {
             let file = std::io::BufReader::new(std::fs::File::open(path)?);
             let Ok(mut zip) = zip::ZipArchive::new(file) else {
                 return open_zip_book(path);
             };
             match classify_archive(&mut zip)? {
+                #[cfg(feature = "epub")]
                 ArchiveKind::Epub => crate::epub::open_epub_path(path, options),
+                #[cfg(not(feature = "epub"))]
+                ArchiveKind::Epub => Err(stub::disabled!("epub")),
                 ArchiveKind::Zip(kind) => open_zip_kind(path, zip, kind),
             }
         }
+        #[cfg(feature = "aozora")]
         Format::Aozora => open_aozora(path),
+        #[cfg(not(feature = "aozora"))]
+        Format::Aozora | Format::Zip => Err(stub::disabled!("aozora")),
         #[cfg(feature = "web")]
         Format::Html => open_html(path),
         #[cfg(not(feature = "web"))]
@@ -280,9 +319,16 @@ pub(crate) fn open_path(path: &Path, format: Format, options: &OpenOptions) -> R
         Format::Pdf => open_pdf(path),
         #[cfg(not(feature = "pdf"))]
         Format::Pdf => Err(stub::disabled!("pdf")),
+        #[cfg(feature = "comic")]
         Format::Cbz => crate::comic::open_cbz(path),
+        #[cfg(feature = "comic")]
         Format::Cb7 => crate::comic::open_cb7(path),
+        #[cfg(feature = "comic")]
         Format::Cbt => open_cbt(path),
+        #[cfg(not(feature = "comic"))]
+        Format::Cbz | Format::Cbt => Err(stub::disabled!("comic")),
+        #[cfg(not(feature = "comic"))]
+        Format::Cb7 => Err(stub::disabled!("cb7")),
         #[cfg(feature = "web")]
         Format::Mhtml => open_mhtml(path),
         #[cfg(feature = "web")]
@@ -324,6 +370,7 @@ pub fn open_bytes(bytes: &[u8], format: Format) -> Result<Book> {
 }
 
 /// [`open_bytes`] with a stricter limit on single-file text books.
+#[allow(unused_variables)] // どの feature も無効だと、どの枝も引数を使わない
 pub(crate) fn open_bytes_within(bytes: &[u8], format: Format, max_text_bytes: u64) -> Result<Book> {
     let text_limit = |bytes: &[u8]| {
         if bytes.len() as u64 > max_text_bytes.min(MAX_FILE_BYTES) {
@@ -334,11 +381,17 @@ pub(crate) fn open_bytes_within(bytes: &[u8], format: Format, max_text_bytes: u6
     };
     let no_title = Path::new(NO_TITLE);
     crate::book::guard(|| match format {
+        #[cfg(feature = "epub")]
         Format::Epub => open_epub_bytes(bytes, &OpenOptions::default()),
+        #[cfg(not(feature = "epub"))]
+        Format::Epub => Err(stub::disabled!("epub")),
+        #[cfg(feature = "aozora")]
         Format::Aozora => {
             text_limit(bytes)?;
             parse_aozora_text(&decode_text_bytes(bytes), None)
         }
+        #[cfg(not(feature = "aozora"))]
+        Format::Aozora | Format::Zip => Err(stub::disabled!("aozora")),
         #[cfg(feature = "web")]
         Format::Html => {
             text_limit(bytes)?;
@@ -386,14 +439,21 @@ pub(crate) fn open_bytes_within(bytes: &[u8], format: Format, max_text_bytes: u6
         }
         #[cfg(not(feature = "pdf"))]
         Format::Pdf => Err(stub::disabled!("pdf")),
+        #[cfg(feature = "comic")]
         Format::Cbz => crate::comic::open_cbz_reader(std::io::Cursor::new(bytes), no_title),
+        #[cfg(feature = "comic")]
         Format::Cb7 => crate::comic::open_cb7_reader(std::io::Cursor::new(bytes), no_title),
+        #[cfg(feature = "comic")]
         Format::Cbt => {
             if bytes.len() as u64 > crate::comic::MAX_CBT_FILE_BYTES {
                 return Err(Error::limit_exceeded("cbt file size"));
             }
             parse_cbt_book(bytes, no_title)
         }
+        #[cfg(not(feature = "comic"))]
+        Format::Cbz | Format::Cbt => Err(stub::disabled!("comic")),
+        #[cfg(not(feature = "comic"))]
+        Format::Cb7 => Err(stub::disabled!("cb7")),
         #[cfg(feature = "web")]
         Format::Mhtml | Format::Warc => {
             if bytes.len() as u64 > web_archive::MAX_ARCHIVE_FILE_BYTES {
@@ -442,6 +502,7 @@ pub(crate) fn open_bytes_within(bytes: &[u8], format: Format, max_text_bytes: u6
         }
         #[cfg(not(feature = "documents"))]
         Format::Rtf | Format::Docx | Format::Odt | Format::Xps => Err(stub::disabled!("documents")),
+        #[cfg(feature = "aozora")]
         Format::Zip => zip_book::open_zip_bytes(bytes, &OpenOptions::default()),
     })
 }
@@ -468,10 +529,13 @@ mod tests;
 mod web_archive;
 #[cfg(feature = "web")]
 mod webpub;
+#[cfg(feature = "aozora")]
 mod zip_book;
 
 #[cfg(test)]
 pub(crate) use self::common::percent_decode;
+#[cfg(test)]
+use self::common::*;
 #[cfg_attr(not(feature = "full"), allow(dead_code, unused_imports))]
 pub(crate) use self::common::{decode_entities, escape_html, heading_toc, is_image_name};
 #[cfg(feature = "mobi")]
@@ -494,10 +558,12 @@ pub(crate) use self::single_html::html_book;
 pub use self::single_html::parse_html_book;
 #[allow(unused_imports)]
 pub use self::stub::*;
+#[cfg(feature = "aozora")]
 pub(crate) use self::zip_book::open_zip_book;
+#[cfg(all(test, feature = "aozora"))]
+use self::zip_book::*;
+#[cfg(feature = "aozora")]
 pub(crate) use self::zip_book::{classify_archive, open_zip_kind, ArchiveKind, ZipKind};
-#[cfg(test)]
-use self::{common::*, zip_book::*};
 #[cfg(feature = "markup")]
 pub(crate) use self::{markdown::open_markdown, markup::open_markup};
 #[cfg(feature = "markup")]

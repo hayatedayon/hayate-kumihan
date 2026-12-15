@@ -68,13 +68,19 @@
 
 #![warn(missing_docs)]
 #![warn(clippy::exhaustive_structs, clippy::exhaustive_enums)]
+// 形式や機能の feature を一部だけ有効にしたビルドでは、無効な feature の形式だけが使う部品は
+// 使われないまま残る。使われない部品の検査は、全部を有効にした（`full`）ビルドで行う。
+#![cfg_attr(not(feature = "full"), allow(dead_code, unused_imports))]
 
+#[cfg(feature = "aozora")]
 mod aozora;
 pub mod assist;
 pub mod book;
 pub mod cache;
+#[cfg(feature = "epub")]
 pub mod cfi;
 mod color;
+#[cfg(feature = "comic")]
 mod comic;
 pub mod contents;
 pub mod cover;
@@ -82,6 +88,7 @@ mod css;
 pub mod display;
 #[cfg(feature = "documents")]
 mod documents;
+#[cfg(feature = "epub")]
 mod epub;
 mod error;
 pub mod fixed_layout;
@@ -92,13 +99,17 @@ mod image;
 #[cfg(feature = "kfx")]
 mod kfx;
 mod layout;
+#[cfg(feature = "epub")]
 pub mod lazy;
 mod limits;
 mod location;
+#[cfg(feature = "epub")]
 pub mod media_overlay;
 #[cfg(feature = "mobi")]
 mod mobi;
+#[cfg(feature = "epub")]
 pub mod notes;
+#[cfg(feature = "epub")]
 mod package;
 #[cfg(feature = "pdf")]
 mod pdf;
@@ -169,9 +180,11 @@ pub use location::{BookPosition, CharOffset, TextRange, Utf16Offset};
 pub use search::{SearchHit, SearchOptions};
 
 // Names the crate's own modules reach as `crate::Name`.
+#[cfg(feature = "epub")]
+#[allow(unused_imports)]
+use notes::{Footnote, NoteKind, NoteReference};
 #[allow(unused_imports)]
 use {
-    aozora::{open_aozora, parse_aozora_text},
     book::{
         AccessibilityMetadata, Cover, Creator, FixedLayoutImage, FixedLayoutPage, GuideEntry,
         ImageInfo, MediaOverlay, OverlayClip, PageProgressionDirection, PageSpreadSide,
@@ -187,16 +200,15 @@ use {
         ClipCoord, ClipPath, DecodedImage, DisplayEffects, FilterFn, Gradient, GradientKind,
         ImageId, ImageMeta, Shadow, Transform,
     },
-    epub::{list_renditions, open_with_options},
     fixed_layout::{
         fixed_layout_single_page, fixed_layout_spread_page, fixed_layout_spread_pages,
         FixedPagePlacement, FixedSpread, FixedSpreadOptions,
     },
+    formats::{list_renditions, open_with_options},
     html::{
         chapter_plain_text, parse_chapter, Block, ElemRef, ElemSummary, Inline, InlineContext,
         ParsedChapter, SemanticEntry,
     },
-    notes::{Footnote, NoteKind, NoteReference},
     search::{search_book, search_book_each, SearchError},
     text_decode::decode_text_bytes,
 };
@@ -773,7 +785,7 @@ impl Engine {
     /// Open a book from a file, and register the fonts it embeds. The format is chosen by the extension of `path` ([`Format::from_path`]); an extension that is not known is an [`ErrorKind::Unsupported`] error. Errors are [`Error`]s; a malformed book never panics.
     pub fn open_book(&mut self, path: impl AsRef<Path>) -> book::Result<Book> {
         formats::check_text_book_size(path.as_ref(), self.limits.max_text_bytes())?;
-        let book = epub::open(path.as_ref())?;
+        let book = formats::open(path.as_ref())?;
         self.load_embedded_fonts_guarded(&book)?;
         Ok(book)
     }
@@ -796,7 +808,7 @@ impl Engine {
         options: &OpenOptions,
     ) -> book::Result<Book> {
         formats::check_text_book_size(path.as_ref(), self.limits.max_text_bytes())?;
-        let book = epub::open_with_options(path.as_ref(), options)?;
+        let book = formats::open_with_options(path.as_ref(), options)?;
         self.load_embedded_fonts_guarded(&book)?;
         Ok(book)
     }
@@ -4587,6 +4599,7 @@ mod fuzz_tests {
         @media print { p { margin: 1em; } }
     "#;
 
+    #[cfg(feature = "aozora")]
     #[test]
     fn stricter_limits_bound_the_cache_and_text_books() {
         let chapter = |n: usize| Chapter {
@@ -5807,6 +5820,7 @@ mod coverage_tests {
     /// A panic inside an open or layout entry point becomes an error
     /// (open) or an empty result plus a message (layout), not an
     /// unwind into the host.
+    #[cfg(feature = "aozora")]
     #[test]
     fn panics_at_entry_points_become_errors() {
         let dir = std::env::temp_dir().join(format!("hayate-panic-test-{}", std::process::id()));
@@ -5914,11 +5928,13 @@ mod coverage_tests {
     #[test]
     fn public_functions_that_read_a_book_return_instead_of_panicking() {
         use crate::assist::{accessibility_tree, dictionary_lookup, ruby_readings};
+        #[cfg(feature = "epub")]
         use crate::cfi::{cfi_for_position, cfi_for_position_with_text_assertion, CfiRange};
         use crate::contents::{
             book_images, book_links, book_stats, external_links, image_only_chapters,
             is_image_only_chapter,
         };
+        #[cfg(feature = "epub")]
         use crate::notes::{footnote_for_href, footnotes, note_references};
         use crate::reading::{bookmark_heading, dictionary_context, page_excerpt, page_labels};
         use crate::speech::{book_ssml, chapter_ssml, speech_segments};
@@ -5936,28 +5952,34 @@ mod coverage_tests {
         let _ = html::parse_chapter(&chapter.xhtml, &chapter.href);
         let _ = search_book(&book, "本文", &options);
         let _ = search_book(&book, "本.", &regex);
-        let _ = footnotes(&book);
-        let _ = note_references(&book);
-        let _ = footnote_for_href(&book, "c.xhtml#a");
+        #[cfg(feature = "epub")]
+        {
+            let _ = footnotes(&book);
+            let _ = note_references(&book);
+            let _ = footnote_for_href(&book, "c.xhtml#a");
+        }
         let _ = book_stats(&book);
         let _ = book_links(&book);
         let _ = external_links(&book);
         let _ = book_images(&book);
         let _ = is_image_only_chapter(&book, 0);
         let _ = image_only_chapters(&book);
-        let _ = cfi_for_position(&book, 0, CharOffset(1));
-        let _ = cfi_for_position_with_text_assertion(&book, 0, CharOffset(1), 3);
-        let _ = CfiRange {
-            start: BookPosition {
-                chapter_index: 0,
-                char_offset: CharOffset(0),
-            },
-            end: BookPosition {
-                chapter_index: 0,
-                char_offset: CharOffset(2),
-            },
+        #[cfg(feature = "epub")]
+        {
+            let _ = cfi_for_position(&book, 0, CharOffset(1));
+            let _ = cfi_for_position_with_text_assertion(&book, 0, CharOffset(1), 3);
+            let _ = CfiRange {
+                start: BookPosition {
+                    chapter_index: 0,
+                    char_offset: CharOffset(0),
+                },
+                end: BookPosition {
+                    chapter_index: 0,
+                    char_offset: CharOffset(2),
+                },
+            }
+            .chapter_ranges(&book);
         }
-        .chapter_ranges(&book);
         let _ = accessibility_tree(&book, 0);
         let _ = ruby_readings(&book, 0);
         let _ = speech_segments(&book, 0);

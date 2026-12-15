@@ -64,3 +64,27 @@ pub fn parse_markdown_book(_markdown: &str, _title_hint: &str) -> Result<Book> {
 pub fn parse_markup_book(_text: &str, _title_hint: &str, _kind: MarkupKind) -> Result<Book> {
     Err(disabled!("markup"))
 }
+
+/// 青空文庫のテキストから本を作る。feature `aozora` が無効なので、常に `Unsupported` を返す。
+#[cfg(not(feature = "aozora"))]
+pub fn parse_aozora_text(_text: &str, _title_hint: Option<&str>) -> Result<Book> {
+    Err(disabled!("aozora"))
+}
+
+/// CBT のバイト列から本を作る。feature `comic` が無効なので、常に `Unsupported` を返す。
+#[cfg(not(feature = "comic"))]
+pub fn parse_cbt_book(_bytes: &[u8], _path: &Path) -> Result<Book> {
+    Err(disabled!("comic"))
+}
+
+/// メモリの EPUB から本を作る。feature `epub` が無効なので、常に `Unsupported` を返す。
+#[cfg(not(feature = "epub"))]
+pub fn open_epub_bytes(_bytes: &[u8], _options: &crate::OpenOptions) -> Result<Book> {
+    Err(disabled!("epub"))
+}
+
+/// EPUB の rendition の一覧を返す。feature `epub` が無効なので、常に `Unsupported` を返す。
+#[cfg(not(feature = "epub"))]
+pub fn list_renditions(_path: &Path) -> Result<Vec<crate::book::PublicationRendition>> {
+    Err(disabled!("epub"))
+}

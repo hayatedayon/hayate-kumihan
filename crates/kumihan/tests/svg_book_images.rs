@@ -1,5 +1,6 @@
 //! 章に書かれた `<svg>` の中の `<image>` が、本の中の画像を描くことを確かめる。
 //! 本は、テストの中で小さく作る。
+#![cfg(all(feature = "epub", feature = "svg"))]
 mod common;
 
 use common::*;

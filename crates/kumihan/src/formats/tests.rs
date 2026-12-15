@@ -168,6 +168,7 @@ fn pml_meta_value_cut_inside_a_multibyte_char_does_not_panic() {
     );
 }
 
+#[cfg(feature = "comic")]
 #[test]
 fn cbt_tar_comic_and_gzip() {
     // Self-generated tar with ComicInfo + two pages.
@@ -409,8 +410,11 @@ fn open_bytes_reads_each_format_from_memory() {
         .unwrap();
         assert!(html.chapters[0].xhtml.contains("本文"));
     }
-    let aozora = open_bytes("題名\n著者\n\n本文です。".as_bytes(), Format::Aozora).unwrap();
-    assert!(!aozora.chapters.is_empty());
+    #[cfg(feature = "aozora")]
+    {
+        let aozora = open_bytes("題名\n著者\n\n本文です。".as_bytes(), Format::Aozora).unwrap();
+        assert!(!aozora.chapters.is_empty());
+    }
     #[cfg(feature = "mobi")]
     {
         let mobi = include_bytes!("../../tests/fixtures/sample.mobi");
@@ -724,6 +728,7 @@ fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
     zip.finish().unwrap();
 }
 
+#[cfg(all(feature = "aozora", feature = "comic"))]
 #[test]
 fn zip_aozora_with_illustration_and_comic_fallback() {
     let dir = std::env::temp_dir().join("hayate-formats-test");
@@ -762,6 +767,7 @@ fn zip_aozora_with_illustration_and_comic_fallback() {
 
 /// `.zip` の見分けは、Hayate Reader・Hayate Library と共有する見本
 /// (`tests/vectors/zip-kind.json`) どおり。
+#[cfg(feature = "aozora")]
 #[test]
 fn a_zip_is_told_apart_the_shared_way() {
     use crate::test_vectors::{array, string, vectors, zip_entries};
@@ -928,7 +934,7 @@ fn an_unknown_or_unsupported_extension_is_unsupported_and_never_an_epub() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("book.unknown");
     std::fs::write(&path, b"PK\x03\x04").unwrap();
-    let error = crate::epub::open(&path).err().unwrap();
+    let error = crate::formats::open(&path).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::Unsupported);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1030,9 +1036,13 @@ fn every_format_opens_from_bytes_the_way_it_opens_from_a_path() {
         Format::Fbz => cfg!(feature = "fb2"),
         Format::Rst | Format::Org | Format::AsciiDoc | Format::Tex => cfg!(feature = "markup"),
         Format::Rtf | Format::Docx | Format::Odt | Format::Xps => cfg!(feature = "documents"),
+        Format::Zip => cfg!(feature = "aozora"),
         _ => true,
     };
-    for (name, format, bytes) in cases.into_iter().filter(|(_, format, _)| on(*format)) {
+    for (name, format, bytes) in cases
+        .into_iter()
+        .filter(|(name, format, _)| on(*format) && (*name != "b.zip" || cfg!(feature = "comic")))
+    {
         let path = dir.join(name);
         std::fs::write(&path, &bytes).unwrap();
         let from_path = open_path(&path, format, &Default::default()).unwrap();
