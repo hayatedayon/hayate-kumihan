@@ -163,7 +163,7 @@ pub(crate) fn classify_archive<R: Read + std::io::Seek>(
 /// single Aozora text (with its illustrations) wins over
 /// images, many images make a comic, and an ambiguous archive
 /// is an error rather than a guess.
-pub fn open_zip_book(path: &Path) -> Result<Book> {
+pub(crate) fn open_zip_book(path: &Path) -> Result<Book> {
     crate::book::guard(|| open_zip_book_unguarded(path))
 }
 

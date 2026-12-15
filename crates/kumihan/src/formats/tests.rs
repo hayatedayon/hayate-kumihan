@@ -343,7 +343,8 @@ fn fbz_webpub_and_markup_books() {
         "題名\n====\n\n第一章\n------\n\n本文**太字**です。\n\n- 一つ\n- 二つ\n",
         "hint",
         MarkupKind::RestructuredText,
-    );
+    )
+    .unwrap();
     assert_eq!(rst.title, "題名");
     assert!(rst.chapters[0].xhtml.contains("<strong>太字</strong>"));
     assert!(rst.chapters[0].xhtml.contains("<li>一つ</li>"));
@@ -351,21 +352,23 @@ fn fbz_webpub_and_markup_books() {
         "#+TITLE: Org題\n#+AUTHOR: 著者\n* 第一章\n本文です。\n",
         "hint",
         MarkupKind::Org,
-    );
+    )
+    .unwrap();
     assert_eq!(org.title, "Org題");
     assert_eq!(org.metadata.creators, vec!["著者"]);
     let adoc = parse_markup_book(
         "= 題\n\n== 節\n\n本文です。\n",
         "hint",
         MarkupKind::AsciiDoc,
-    );
+    )
+    .unwrap();
     assert_eq!(adoc.title, "題");
     assert!(adoc.chapters[0].xhtml.contains("<h2>節</h2>"));
     let tex = parse_markup_book(
         "\\title{TeX題}\n\\author{著者}\n\\begin{document}\n\\chapter{第一章}\n本文\\textbf{太字}です。\n\\end{document}\n",
         "hint",
         MarkupKind::Tex,
-    );
+    ).unwrap();
     assert_eq!(tex.title, "TeX題");
     assert!(tex.chapters[0].xhtml.contains("<strong>太字</strong>"));
 }
@@ -453,7 +456,7 @@ fn heading_toc_keeps_its_offsets() {
     let html =
         "<html><body><h1>第一章</h1><p>はじめ。</p><h2><ruby>節<rt>ふ</rt></ruby></h2><p>つづき。</p>\
 <h2>さいご</h2><p>おわり。</p><h3>第一章</h3><h2></h2><h4>見出しでない</h4></body></html>";
-    let book = parse_html_book(html, "hint");
+    let book = parse_html_book(html, "hint").unwrap();
     let got: Vec<(&str, usize, Option<usize>)> = book
         .toc
         .iter()
@@ -505,7 +508,7 @@ fn many_headings_that_are_not_in_the_text_do_not_make_the_toc_quadratic() {
     }
     html.push_str(&format!("<p>{}</p></body></html>", "a".repeat(200_000)));
     let start = std::time::Instant::now();
-    let book = parse_html_book(&html, "hint");
+    let book = parse_html_book(&html, "hint").unwrap();
     assert_eq!(book.toc.len(), 2000);
     assert!(book.toc.iter().all(|e| e.char_offset.is_none()));
     assert!(
@@ -521,7 +524,8 @@ fn html_book_title_style_toc() {
         "<html><head><title>題名</title><style>p{color:red}</style></head>\
 <body><h1>第一章</h1><p>本文です。</p><h2>節</h2><p>続き。</p></body></html>",
         "hint",
-    );
+    )
+    .unwrap();
     assert_eq!(book.title, "題名");
     assert!(book.css.contains("color:red"));
     assert_eq!(book.toc.len(), 2);
@@ -535,7 +539,7 @@ fn markdown_book_blocks_and_inline() {
     let book = parse_markdown_book(
 "---\ntitle: 題\nauthor: 著者\n---\n# 見出し\n\n**太字**と[リンク](https://example.com)と`code`。\n\n- 一つ\n- 二つ\n\n| 列 | 値 |\n|---|---|\n| a | 1 |\n",
 "hint",
-);
+).unwrap();
     assert_eq!(book.title, "題");
     assert_eq!(book.metadata.creators, vec!["著者"]);
     let xhtml = &book.chapters[0].xhtml;
@@ -570,7 +574,8 @@ fn rules_and_text(book: &Book) -> (usize, String) {
 #[test]
 fn markdown_thematic_breaks_are_rules_that_add_no_characters() {
     for rule in ["---", "***", "___"] {
-        let book = parse_markdown_book(&format!("前の段落\n\n{rule}\n\n後の段落\n"), "hint");
+        let book =
+            parse_markdown_book(&format!("前の段落\n\n{rule}\n\n後の段落\n"), "hint").unwrap();
         let xhtml = &book.chapters[0].xhtml;
         assert!(xhtml.contains("<hr/>"), "{rule}: {xhtml}");
         assert_eq!(
@@ -617,7 +622,7 @@ fn fb2_book_sections_and_metadata() {
 <section><title><p>第二章</p></title><p>続き。</p></section></body>
 <binary id="cover.jpg" content-type="image/jpeg">/9j/2Q==</binary>
 </FictionBook>"##;
-    let book = parse_fb2_book(xml, "hint");
+    let book = parse_fb2_book(xml, "hint").unwrap();
     assert_eq!(book.title, "題名");
     assert_eq!(book.metadata.creators, vec!["太郎 山田"]);
     assert_eq!(book.chapters.len(), 2);

@@ -8,7 +8,7 @@ use super::*;
 /// resources are XHTML/HTML chapters inside the same zip.
 /// External (http/https) resources are never fetched; a package
 /// whose reading order is entirely external is an error.
-pub fn open_webpub(path: &Path) -> Result<Book> {
+pub(crate) fn open_webpub(path: &Path) -> Result<Book> {
     crate::book::guard(|| open_webpub_unguarded(path))
 }
 

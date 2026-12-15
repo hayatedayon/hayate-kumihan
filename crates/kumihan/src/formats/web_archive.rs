@@ -213,7 +213,7 @@ pub(crate) fn book_from_web_parts(parts: Vec<WebPart>, title_hint: &str) -> Resu
             break;
         }
         let html = rewrite(&decode_charset(&part.body, part.charset.as_deref()));
-        let parsed = parse_html_book(&html, title_hint);
+        let parsed = parse_html_book(&html, title_hint)?;
         if title.is_none() {
             title = Some(parsed.title.clone());
         }
@@ -247,7 +247,7 @@ pub(crate) fn book_from_web_parts(parts: Vec<WebPart>, title_hint: &str) -> Resu
 
 /// Open an MHTML web archive (`.mhtml`/`.mht`): MIME
 /// multipart/related with HTML, image and CSS parts.
-pub fn open_mhtml(path: &Path) -> Result<Book> {
+pub(crate) fn open_mhtml(path: &Path) -> Result<Book> {
     crate::book::guard(|| open_mhtml_unguarded(path))
 }
 
@@ -261,7 +261,7 @@ pub(crate) fn open_mhtml_unguarded(path: &Path) -> Result<Book> {
         // A bare HTML file renamed .mhtml still opens as HTML.
         let text = decode_text_bytes(&bytes);
         if text.to_ascii_lowercase().contains("<html") {
-            return Ok(parse_html_book(&text, &title_hint(path)));
+            return parse_html_book(&text, &title_hint(path));
         }
         return Err(Error::unsupported("mhtml without multipart body"));
     }
@@ -393,7 +393,7 @@ pub(crate) fn gunzip_capped(bytes: &[u8]) -> Option<Vec<u8>> {
 /// Open a WARC web archive (`.warc`, optionally gzip-compressed
 /// as `.warc.gz`): response/resource records carrying HTTP
 /// responses become chapters and images. Nothing is fetched.
-pub fn open_warc(path: &Path) -> Result<Book> {
+pub(crate) fn open_warc(path: &Path) -> Result<Book> {
     crate::book::guard(|| open_warc_unguarded(path))
 }
 

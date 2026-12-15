@@ -546,7 +546,7 @@ pub(crate) fn open_cb7(path: &Path) -> Result<Book> {
 /// reader is hand-written (ustar prefix, GNU long names and pax
 /// `path=` records) so no new dependency enters the core; header
 /// checksums are verified and every size is capped before use.
-pub fn open_cbt(path: &Path) -> Result<Book> {
+pub(crate) fn open_cbt(path: &Path) -> Result<Book> {
     crate::book::guard(|| open_cbt_unguarded(path))
 }
 

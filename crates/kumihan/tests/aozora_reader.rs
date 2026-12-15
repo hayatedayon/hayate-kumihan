@@ -2,7 +2,7 @@
 //!
 //! 見本のどれも、このライブラリの変換の結果が Hayate Reader の変換の出力と 1 バイトずつ同じになること。
 
-use hayate_kumihan::formats::{open_aozora, open_zip_book, parse_aozora_text};
+use hayate_kumihan::formats::{open_with_options, parse_aozora_text};
 use hayate_kumihan::{Book, DisplayItem, Engine, LayoutSettings, WritingMode};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -64,11 +64,8 @@ fn the_recorded_output_is_well_formed() {
 fn open_case(case: &Value) -> Book {
     if let Some(file) = case["file"].as_str() {
         let path = directory().join("samples").join(file);
-        if file.ends_with(".zip") {
-            open_zip_book(&path).unwrap()
-        } else {
-            open_aozora(&path).unwrap()
-        }
+        // The extension (`.zip` or `.txt`) picks the way it is opened.
+        open_with_options(&path, &Default::default()).unwrap()
     } else if let Some(lines) = case["lines"].as_array() {
         let mut text = HEADER.to_string();
         for line in lines {
@@ -76,9 +73,9 @@ fn open_case(case: &Value) -> Book {
             text.push('\n');
         }
         text.push_str("\n底本：テスト\n");
-        parse_aozora_text(&text, Some("sample"))
+        parse_aozora_text(&text, Some("sample")).unwrap()
     } else {
-        parse_aozora_text(case["text"].as_str().unwrap(), Some("sample"))
+        parse_aozora_text(case["text"].as_str().unwrap(), Some("sample")).unwrap()
     }
 }
 

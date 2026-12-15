@@ -160,7 +160,7 @@ fn collect_images(files: &HashMap<String, Vec<u8>>, prefix: &str) -> HashMap<Str
 // ---------- DOCX ----------
 
 /// Open a Word (`.docx`) file as a book.
-pub fn open_docx(path: &Path) -> Result<Book> {
+pub(crate) fn open_docx(path: &Path) -> Result<Book> {
     crate::book::guard(|| open_docx_unguarded(path))
 }
 
@@ -375,7 +375,7 @@ fn docx_body(xml: &str, rels: &HashMap<String, String>) -> String {
 // ---------- ODT ----------
 
 /// Open an OpenDocument text (`.odt`) file as a book.
-pub fn open_odt(path: &Path) -> Result<Book> {
+pub(crate) fn open_odt(path: &Path) -> Result<Book> {
     crate::book::guard(|| open_odt_unguarded(path))
 }
 
@@ -541,7 +541,7 @@ fn odt_body(xml: &str) -> String {
 // ---------- XPS / OXPS ----------
 
 /// Open an XPS (`.xps`, `.oxps`) file as a book.
-pub fn open_xps(path: &Path) -> Result<Book> {
+pub(crate) fn open_xps(path: &Path) -> Result<Book> {
     crate::book::guard(|| open_xps_unguarded(path))
 }
 
@@ -1071,7 +1071,7 @@ fn xps_page_body(xml: &str) -> (String, Option<Vec<u8>>) {
 // ---------- RTF ----------
 
 /// Open an RTF (`.rtf`) file as a book.
-pub fn open_rtf(path: &Path) -> Result<Book> {
+pub(crate) fn open_rtf(path: &Path) -> Result<Book> {
     crate::book::guard(|| open_rtf_unguarded(path))
 }
 

@@ -490,35 +490,16 @@ formats::MarkupKind | enum [non_exhaustive] | { RestructuredText, Org, AsciiDoc,
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
 formats::decode_text_bytes | function | fn(bytes: &[u8]) -> String
 formats::list_renditions | function | fn(path: &Path) -> Result<Vec<PublicationRendition>>
-formats::open_aozora | function | fn(path: &Path) -> Result<Book>
 formats::open_bytes | function | fn(bytes: &[u8], format: Format) -> Result<Book>
-formats::open_cbt | function | fn(path: &Path) -> Result<Book>
-formats::open_docx | function | fn(path: &Path) -> Result<Book>
 formats::open_epub_bytes | function | fn(bytes: &[u8], options: &OpenOptions) -> Result<Book>
-formats::open_fb2 | function | fn(path: &Path) -> Result<Book>
-formats::open_fbz | function | fn(path: &Path) -> Result<Book>
-formats::open_html | function | fn(path: &Path) -> Result<Book>
-formats::open_kfx | function | fn(path: &Path) -> Result<Book>
-formats::open_markdown | function | fn(path: &Path) -> Result<Book>
-formats::open_markup | function | fn(path: &Path, kind: MarkupKind) -> Result<Book>
-formats::open_mhtml | function | fn(path: &Path) -> Result<Book>
-formats::open_mobi | function | fn(path: &Path) -> Result<Book>
-formats::open_odt | function | fn(path: &Path) -> Result<Book>
-formats::open_pdb | function | fn(path: &Path) -> Result<Book>
-formats::open_pdf | function | fn(path: &Path) -> Result<Book>
-formats::open_rtf | function | fn(path: &Path) -> Result<Book>
-formats::open_warc | function | fn(path: &Path) -> Result<Book>
-formats::open_webpub | function | fn(path: &Path) -> Result<Book>
 formats::open_with_options | function | fn(path: &Path, options: &OpenOptions) -> Result<Book>
-formats::open_xps | function | fn(path: &Path) -> Result<Book>
-formats::open_zip_book | function | fn(path: &Path) -> Result<Book>
-formats::parse_aozora_text | function | fn(text: &str, title_hint: Option<&str>) -> Book
+formats::parse_aozora_text | function | fn(text: &str, title_hint: Option<&str>) -> Result<Book>
 formats::parse_cbt_book | function | fn(bytes: &[u8], path: &Path) -> Result<Book>
-formats::parse_fb2_book | function | fn(xml: &str, title_hint: &str) -> Book
-formats::parse_html_book | function | fn(html: &str, title_hint: &str) -> Book
+formats::parse_fb2_book | function | fn(xml: &str, title_hint: &str) -> Result<Book>
+formats::parse_html_book | function | fn(html: &str, title_hint: &str) -> Result<Book>
 formats::parse_kfx_book | function | fn(bytes: &[u8]) -> Result<Book>
-formats::parse_markdown_book | function | fn(markdown: &str, title_hint: &str) -> Book
-formats::parse_markup_book | function | fn(text: &str, title_hint: &str, kind: MarkupKind) -> Book
+formats::parse_markdown_book | function | fn(markdown: &str, title_hint: &str) -> Result<Book>
+formats::parse_markup_book | function | fn(text: &str, title_hint: &str, kind: MarkupKind) -> Result<Book>
 formats::parse_mobi_book | function | fn(bytes: &[u8], title_hint: &str) -> Result<Book>
 formats::parse_pdb_book | function | fn(bytes: &[u8], title_hint: &str) -> Result<Book>
 formats::parse_pdf_book | function | fn(bytes: &[u8], path: &Path) -> Result<Book>

@@ -58,7 +58,7 @@ const MAX_PATTERN_INVOCATIONS: usize = 256;
 const MAX_COORDINATE: f64 = 1_000_000.0;
 
 /// Open a PDF file as a book.
-pub fn open_pdf(path: &Path) -> Result<Book> {
+pub(crate) fn open_pdf(path: &Path) -> Result<Book> {
     crate::book::guard(|| open_pdf_unguarded(path))
 }
 

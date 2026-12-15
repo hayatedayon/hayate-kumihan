@@ -20,219 +20,218 @@ pub enum MarkupKind {
 }
 
 /// Open a file of the given markup dialect as a book.
-pub fn open_markup(path: &Path, kind: MarkupKind) -> Result<Book> {
+pub(crate) fn open_markup(path: &Path, kind: MarkupKind) -> Result<Book> {
     crate::book::guard(|| open_markup_unguarded(path, kind))
 }
 
 pub(crate) fn open_markup_unguarded(path: &Path, kind: MarkupKind) -> Result<Book> {
     let bytes = read_capped(path)?;
     let text = decode_text_bytes(&bytes);
-    Ok(parse_markup_book(&text, &title_hint(path), kind))
+    parse_markup_book(&text, &title_hint(path), kind)
 }
 
 /// Convert markup text of the given dialect into a [`Book`]. `title_hint` names the book when the text has none.
-pub fn parse_markup_book(text: &str, title_hint: &str, kind: MarkupKind) -> Book {
-    crate::book::guarded_default(|| {
-        let lines: Vec<&str> = text.lines().collect();
-        let mut title = title_hint.to_string();
-        let mut creators: Vec<String> = Vec::new();
-        let mut body = String::new();
-        let mut para: Vec<String> = Vec::new();
-        let mut list_open = false;
-        let mut in_literal = false;
-        let flush_para = |body: &mut String, para: &mut Vec<String>| {
-            if !para.is_empty() {
-                body.push_str(&format!("<p>{}</p>", markup_inline(&para.join(" "), kind)));
-                para.clear();
-            }
-        };
-        let close_list = |body: &mut String, open: &mut bool| {
-            if *open {
-                body.push_str("</ul>");
-                *open = false;
-            }
-        };
-        let mut i = 0usize;
-        while i < lines.len() {
-            let raw = lines[i];
-            let line = raw.trim_end();
-            let trimmed = line.trim();
-            i += 1;
-            // Metadata headers.
-            match kind {
-                MarkupKind::Org if trimmed.to_ascii_lowercase().starts_with("#+title:") => {
-                    title = trimmed[8..].trim().to_string();
-                    continue;
-                }
-                MarkupKind::Org if trimmed.to_ascii_lowercase().starts_with("#+author:") => {
-                    creators.push(trimmed[9..].trim().to_string());
-                    continue;
-                }
-                MarkupKind::Tex if trimmed.starts_with("\\title{") => {
-                    if let Some(inner) = tex_arg(trimmed, "title") {
-                        title = inner;
-                    }
-                    continue;
-                }
-                MarkupKind::Tex if trimmed.starts_with("\\author{") => {
-                    if let Some(inner) = tex_arg(trimmed, "author") {
-                        creators.push(inner);
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-            if in_literal {
-                if (kind == MarkupKind::Org && trimmed.to_ascii_lowercase().starts_with("#+end_"))
-                    || (kind == MarkupKind::AsciiDoc && trimmed == "....")
-                    || (kind == MarkupKind::Tex && trimmed.starts_with("\\end{verbatim}"))
-                {
-                    body.push_str("</pre>");
-                    in_literal = false;
-                } else {
-                    body.push_str(&escape_html(raw));
-                    body.push('\n');
-                }
-                continue;
-            }
-            if (kind == MarkupKind::Org
-                && (trimmed.to_ascii_lowercase().starts_with("#+begin_src")
-                    || trimmed.to_ascii_lowercase().starts_with("#+begin_example")))
-                || (kind == MarkupKind::AsciiDoc && trimmed == "....")
-                || (kind == MarkupKind::Tex && trimmed.starts_with("\\begin{verbatim}"))
-            {
-                flush_para(&mut body, &mut para);
-                close_list(&mut body, &mut list_open);
-                body.push_str("<pre>");
-                in_literal = true;
-                continue;
-            }
-            // Comments / directives that carry no body text.
-            let is_comment = match kind {
-                MarkupKind::Org => trimmed.starts_with("#+") || trimmed.starts_with("# "),
-                MarkupKind::AsciiDoc => trimmed.starts_with("//"),
-                MarkupKind::Tex => {
-                    trimmed.starts_with('%')
-                        || trimmed.starts_with("\\documentclass")
-                        || trimmed.starts_with("\\usepackage")
-                        || trimmed.starts_with("\\begin{document}")
-                        || trimmed.starts_with("\\end{document}")
-                        || trimmed.starts_with("\\maketitle")
-                        || trimmed.starts_with("\\tableofcontents")
-                }
-                MarkupKind::RestructuredText => {
-                    trimmed.starts_with(".. ") && !trimmed.starts_with(".. _")
-                }
-            };
-            if is_comment {
-                continue;
-            }
-            // Headings.
-            let heading: Option<(usize, String)> = match kind {
-                MarkupKind::Org => {
-                    let stars = line.chars().take_while(|c| *c == '*').count();
-                    if stars >= 1 && line[stars..].starts_with(' ') && stars <= 6 {
-                        Some((stars, line[stars..].trim().to_string()))
-                    } else {
-                        None
-                    }
-                }
-                MarkupKind::AsciiDoc => {
-                    let eqs = line.chars().take_while(|c| *c == '=').count();
-                    if eqs >= 1 && line[eqs..].starts_with(' ') && eqs <= 6 {
-                        Some((eqs, line[eqs..].trim().to_string()))
-                    } else {
-                        None
-                    }
-                }
-                MarkupKind::Tex => ["chapter", "section", "subsection", "subsubsection"]
-                    .iter()
-                    .enumerate()
-                    .find_map(|(level, name)| {
-                        tex_arg(trimmed, name).map(|inner| (level + 1, inner))
-                    }),
-                MarkupKind::RestructuredText => {
-                    // Underline (and optional overline) of one
-                    // repeated punctuation character.
-                    let next = lines.get(i).map(|l| l.trim()).unwrap_or("");
-                    let level = rst_underline_level(next, trimmed.chars().count());
-                    if let Some(level) = level.filter(|_| !trimmed.is_empty()) {
-                        i += 1; // consume the underline
-                        Some((level, trimmed.to_string()))
-                    } else if rst_underline_level(trimmed, 1).is_some()
-                        && lines
-                            .get(i + 1)
-                            .is_some_and(|l| rst_underline_level(l.trim(), 1).is_some())
-                    {
-                        // Overline + title + underline.
-                        let label = lines[i].trim().to_string();
-                        let level =
-                            rst_underline_level(trimmed, label.chars().count()).unwrap_or(1);
-                        i += 2;
-                        Some((level, label))
-                    } else {
-                        None
-                    }
-                }
-            };
-            if let Some((level, label)) = heading {
-                flush_para(&mut body, &mut para);
-                close_list(&mut body, &mut list_open);
-                let level = level.clamp(1, 6);
-                if level == 1 && body.is_empty() && title == title_hint {
-                    title = strip_tags(&markup_inline(&label, kind));
-                }
-                body.push_str(&format!(
-                    "<h{level}>{}</h{level}>",
-                    markup_inline(&label, kind)
-                ));
-                continue;
-            }
-            if trimmed.is_empty() {
-                flush_para(&mut body, &mut para);
-                close_list(&mut body, &mut list_open);
-                continue;
-            }
-            // List items.
-            let item = match kind {
-                MarkupKind::Tex => trimmed.strip_prefix("\\item").map(|s| s.trim()),
-                _ => ["- ", "* ", "+ "]
-                    .iter()
-                    .find_map(|marker| trimmed.strip_prefix(marker)),
-            };
-            if let Some(item) = item {
-                flush_para(&mut body, &mut para);
-                if !list_open {
-                    body.push_str("<ul>");
-                    list_open = true;
-                }
-                body.push_str(&format!("<li>{}</li>", markup_inline(item, kind)));
-                continue;
-            }
-            close_list(&mut body, &mut list_open);
-            para.push(trimmed.to_string());
+pub fn parse_markup_book(text: &str, title_hint: &str, kind: MarkupKind) -> Result<Book> {
+    crate::book::guard(|| Ok(markup_book(text, title_hint, kind)))
+}
+
+fn markup_book(text: &str, title_hint: &str, kind: MarkupKind) -> Book {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut title = title_hint.to_string();
+    let mut creators: Vec<String> = Vec::new();
+    let mut body = String::new();
+    let mut para: Vec<String> = Vec::new();
+    let mut list_open = false;
+    let mut in_literal = false;
+    let flush_para = |body: &mut String, para: &mut Vec<String>| {
+        if !para.is_empty() {
+            body.push_str(&format!("<p>{}</p>", markup_inline(&para.join(" "), kind)));
+            para.clear();
         }
-        flush_para(&mut body, &mut para);
-        close_list(&mut body, &mut list_open);
+    };
+    let close_list = |body: &mut String, open: &mut bool| {
+        if *open {
+            body.push_str("</ul>");
+            *open = false;
+        }
+    };
+    let mut i = 0usize;
+    while i < lines.len() {
+        let raw = lines[i];
+        let line = raw.trim_end();
+        let trimmed = line.trim();
+        i += 1;
+        // Metadata headers.
+        match kind {
+            MarkupKind::Org if trimmed.to_ascii_lowercase().starts_with("#+title:") => {
+                title = trimmed[8..].trim().to_string();
+                continue;
+            }
+            MarkupKind::Org if trimmed.to_ascii_lowercase().starts_with("#+author:") => {
+                creators.push(trimmed[9..].trim().to_string());
+                continue;
+            }
+            MarkupKind::Tex if trimmed.starts_with("\\title{") => {
+                if let Some(inner) = tex_arg(trimmed, "title") {
+                    title = inner;
+                }
+                continue;
+            }
+            MarkupKind::Tex if trimmed.starts_with("\\author{") => {
+                if let Some(inner) = tex_arg(trimmed, "author") {
+                    creators.push(inner);
+                }
+                continue;
+            }
+            _ => {}
+        }
         if in_literal {
-            body.push_str("</pre>");
+            if (kind == MarkupKind::Org && trimmed.to_ascii_lowercase().starts_with("#+end_"))
+                || (kind == MarkupKind::AsciiDoc && trimmed == "....")
+                || (kind == MarkupKind::Tex && trimmed.starts_with("\\end{verbatim}"))
+            {
+                body.push_str("</pre>");
+                in_literal = false;
+            } else {
+                body.push_str(&escape_html(raw));
+                body.push('\n');
+            }
+            continue;
         }
-        if body.is_empty() {
-            body.push_str("<p></p>");
+        if (kind == MarkupKind::Org
+            && (trimmed.to_ascii_lowercase().starts_with("#+begin_src")
+                || trimmed.to_ascii_lowercase().starts_with("#+begin_example")))
+            || (kind == MarkupKind::AsciiDoc && trimmed == "....")
+            || (kind == MarkupKind::Tex && trimmed.starts_with("\\begin{verbatim}"))
+        {
+            flush_para(&mut body, &mut para);
+            close_list(&mut body, &mut list_open);
+            body.push_str("<pre>");
+            in_literal = true;
+            continue;
         }
-        let mut book = Book {
-            title: title.clone(),
-            chapters: vec![chapter("index.html", wrap_xhtml(&title, &body), 0)],
-            metadata: Metadata {
-                titles: vec![title],
-                creators,
-                ..Metadata::default()
-            },
-            ..Book::default()
+        // Comments / directives that carry no body text.
+        let is_comment = match kind {
+            MarkupKind::Org => trimmed.starts_with("#+") || trimmed.starts_with("# "),
+            MarkupKind::AsciiDoc => trimmed.starts_with("//"),
+            MarkupKind::Tex => {
+                trimmed.starts_with('%')
+                    || trimmed.starts_with("\\documentclass")
+                    || trimmed.starts_with("\\usepackage")
+                    || trimmed.starts_with("\\begin{document}")
+                    || trimmed.starts_with("\\end{document}")
+                    || trimmed.starts_with("\\maketitle")
+                    || trimmed.starts_with("\\tableofcontents")
+            }
+            MarkupKind::RestructuredText => {
+                trimmed.starts_with(".. ") && !trimmed.starts_with(".. _")
+            }
         };
-        book.toc = heading_toc(&book, "index.html");
-        book
-    })
+        if is_comment {
+            continue;
+        }
+        // Headings.
+        let heading: Option<(usize, String)> = match kind {
+            MarkupKind::Org => {
+                let stars = line.chars().take_while(|c| *c == '*').count();
+                if stars >= 1 && line[stars..].starts_with(' ') && stars <= 6 {
+                    Some((stars, line[stars..].trim().to_string()))
+                } else {
+                    None
+                }
+            }
+            MarkupKind::AsciiDoc => {
+                let eqs = line.chars().take_while(|c| *c == '=').count();
+                if eqs >= 1 && line[eqs..].starts_with(' ') && eqs <= 6 {
+                    Some((eqs, line[eqs..].trim().to_string()))
+                } else {
+                    None
+                }
+            }
+            MarkupKind::Tex => ["chapter", "section", "subsection", "subsubsection"]
+                .iter()
+                .enumerate()
+                .find_map(|(level, name)| tex_arg(trimmed, name).map(|inner| (level + 1, inner))),
+            MarkupKind::RestructuredText => {
+                // Underline (and optional overline) of one
+                // repeated punctuation character.
+                let next = lines.get(i).map(|l| l.trim()).unwrap_or("");
+                let level = rst_underline_level(next, trimmed.chars().count());
+                if let Some(level) = level.filter(|_| !trimmed.is_empty()) {
+                    i += 1; // consume the underline
+                    Some((level, trimmed.to_string()))
+                } else if rst_underline_level(trimmed, 1).is_some()
+                    && lines
+                        .get(i + 1)
+                        .is_some_and(|l| rst_underline_level(l.trim(), 1).is_some())
+                {
+                    // Overline + title + underline.
+                    let label = lines[i].trim().to_string();
+                    let level = rst_underline_level(trimmed, label.chars().count()).unwrap_or(1);
+                    i += 2;
+                    Some((level, label))
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some((level, label)) = heading {
+            flush_para(&mut body, &mut para);
+            close_list(&mut body, &mut list_open);
+            let level = level.clamp(1, 6);
+            if level == 1 && body.is_empty() && title == title_hint {
+                title = strip_tags(&markup_inline(&label, kind));
+            }
+            body.push_str(&format!(
+                "<h{level}>{}</h{level}>",
+                markup_inline(&label, kind)
+            ));
+            continue;
+        }
+        if trimmed.is_empty() {
+            flush_para(&mut body, &mut para);
+            close_list(&mut body, &mut list_open);
+            continue;
+        }
+        // List items.
+        let item = match kind {
+            MarkupKind::Tex => trimmed.strip_prefix("\\item").map(|s| s.trim()),
+            _ => ["- ", "* ", "+ "]
+                .iter()
+                .find_map(|marker| trimmed.strip_prefix(marker)),
+        };
+        if let Some(item) = item {
+            flush_para(&mut body, &mut para);
+            if !list_open {
+                body.push_str("<ul>");
+                list_open = true;
+            }
+            body.push_str(&format!("<li>{}</li>", markup_inline(item, kind)));
+            continue;
+        }
+        close_list(&mut body, &mut list_open);
+        para.push(trimmed.to_string());
+    }
+    flush_para(&mut body, &mut para);
+    close_list(&mut body, &mut list_open);
+    if in_literal {
+        body.push_str("</pre>");
+    }
+    if body.is_empty() {
+        body.push_str("<p></p>");
+    }
+    let mut book = Book {
+        title: title.clone(),
+        chapters: vec![chapter("index.html", wrap_xhtml(&title, &body), 0)],
+        metadata: Metadata {
+            titles: vec![title],
+            creators,
+            ..Metadata::default()
+        },
+        ..Book::default()
+    };
+    book.toc = heading_toc(&book, "index.html");
+    book
 }
 
 pub(crate) fn rst_underline_level(line: &str, min_len: usize) -> Option<usize> {

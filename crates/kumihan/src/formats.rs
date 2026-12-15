@@ -4,23 +4,32 @@
 //!
 //! Everything converts into the same [`Book`] shape (chapters of
 //! XHTML), so layout/search/CFI work unchanged.
-//! MOBI/AZW3 ([`open_mobi`], a PalmDB container with its own compression
-//! and index records) is opened here too.
+//! MOBI/AZW3 (a PalmDB container with its own compression and index
+//! records, read by [`parse_mobi_book`]) is opened here too.
+//!
+//! A file is opened through [`Format::from_path`] and `Engine::open_book`;
+//! memory is opened through [`open_bytes`]. The `parse_*` functions turn text
+//! or bytes the caller already holds into a [`Book`].
 
 // Every way to open a book other than `Engine::open_book`, in one place. The
 // engine registers the embedded fonts of a book from any of them when it
 // first lays the book out.
-pub use crate::aozora::{decode_text_bytes, open_aozora, parse_aozora_text};
+pub(crate) use crate::aozora::open_aozora;
+pub use crate::aozora::{decode_text_bytes, parse_aozora_text};
 use crate::book::{
     Book, Chapter, Error, Metadata, OpenOptions, PageProgressionDirection, Result, TocEntry,
 };
-pub use crate::comic::{open_cbt, parse_cbt_book};
-pub use crate::documents::{open_docx, open_odt, open_rtf, open_xps};
+pub(crate) use crate::comic::open_cbt;
+pub use crate::comic::parse_cbt_book;
+pub(crate) use crate::documents::{open_docx, open_odt, open_rtf, open_xps};
 pub use crate::epub::{list_renditions, open_epub_bytes, open_with_options};
-pub use crate::kfx::{open_kfx, parse_kfx_book};
+pub(crate) use crate::kfx::open_kfx;
+pub use crate::kfx::parse_kfx_book;
 use crate::location::CharOffset;
-pub use crate::mobi::{open_mobi, parse_mobi_book};
-pub use crate::pdf::{open_pdf, parse_pdf_book};
+pub(crate) use crate::mobi::open_mobi;
+pub use crate::mobi::parse_mobi_book;
+pub(crate) use crate::pdf::open_pdf;
+pub use crate::pdf::parse_pdf_book;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
@@ -272,19 +281,19 @@ pub(crate) fn open_bytes_within(bytes: &[u8], format: Format, max_text_bytes: u6
         Format::Epub => open_epub_bytes(bytes, &crate::OpenOptions::default()),
         Format::Aozora => {
             text_limit(bytes)?;
-            Ok(parse_aozora_text(&decode_text_bytes(bytes), None))
+            parse_aozora_text(&decode_text_bytes(bytes), None)
         }
         Format::Html => {
             text_limit(bytes)?;
-            Ok(parse_html_book(&decode_text_bytes(bytes), NO_TITLE))
+            parse_html_book(&decode_text_bytes(bytes), NO_TITLE)
         }
         Format::Markdown => {
             text_limit(bytes)?;
-            Ok(parse_markdown_book(&decode_text_bytes(bytes), NO_TITLE))
+            parse_markdown_book(&decode_text_bytes(bytes), NO_TITLE)
         }
         Format::Fb2 => {
             text_limit(bytes)?;
-            Ok(parse_fb2_book(&fb2_text(bytes), NO_TITLE))
+            parse_fb2_book(&fb2_text(bytes), NO_TITLE)
         }
         Format::Mobi => parse_mobi_book(bytes, NO_TITLE),
         Format::Kfx => parse_kfx_book(bytes),
@@ -331,11 +340,18 @@ pub(crate) use self::zip_book::{classify_archive, open_zip_kind, ArchiveKind, Zi
 use self::{common::*, markup::*, zip_book::*};
 use self::{ereader::*, fb2::*, json::*};
 pub use self::{
-    fb2::{open_fb2, open_fbz, parse_fb2_book},
-    markdown::{open_markdown, parse_markdown_book},
-    markup::{open_markup, parse_markup_book, MarkupKind},
-    palmdoc::{open_pdb, parse_pdb_book},
-    single_html::{open_html, parse_html_book},
+    fb2::parse_fb2_book,
+    markdown::parse_markdown_book,
+    markup::{parse_markup_book, MarkupKind},
+    palmdoc::parse_pdb_book,
+    single_html::parse_html_book,
+};
+pub(crate) use self::{
+    fb2::{open_fb2, open_fbz},
+    markdown::open_markdown,
+    markup::open_markup,
+    palmdoc::open_pdb,
+    single_html::open_html,
     web_archive::{open_mhtml, open_warc},
     webpub::open_webpub,
     zip_book::open_zip_book,
