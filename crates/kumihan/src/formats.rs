@@ -4265,6 +4265,65 @@ mod tests {
         assert_eq!(book.toc[0].label, "見出し");
     }
 
+    /// 章の本文を組み、`<hr>` の罫線（細い長方形）の数と、本文の文字を返す。
+    fn rules_and_text(book: &Book) -> (usize, String) {
+        let pages = crate::Engine::new()
+            .layout(book, &crate::LayoutSettings::default())
+            .unwrap();
+        let rules = pages
+            .iter()
+            .flat_map(|p| &p.items)
+            .filter(|i| matches!(i, crate::DisplayItem::Rect(r) if r.h <= 1.0 || r.w <= 1.0))
+            .count();
+        let text = pages
+            .iter()
+            .flat_map(|p| &p.items)
+            .filter_map(|i| match i {
+                crate::DisplayItem::Glyph(g) if !g.annotation => Some(g.ch),
+                _ => None,
+            })
+            .collect();
+        (rules, text)
+    }
+
+    #[test]
+    fn markdown_thematic_breaks_are_rules_that_add_no_characters() {
+        for rule in ["---", "***", "___"] {
+            let book = parse_markdown_book(&format!("前の段落\n\n{rule}\n\n後の段落\n"), "hint");
+            let xhtml = &book.chapters[0].xhtml;
+            assert!(xhtml.contains("<hr/>"), "{rule}: {xhtml}");
+            assert_eq!(
+                crate::epub::chapter_plain_text(&book.chapters[0]),
+                "前の段落\n後の段落",
+                "{rule}"
+            );
+            assert_eq!(rules_and_text(&book), (1, "前の段落後の段落".to_string()));
+        }
+    }
+
+    #[test]
+    fn pml_rule_commands_are_rules_that_add_no_characters() {
+        for command in ["\\p", "\\w=\"50%\""] {
+            let html = pml_body_html(&format!("前の段落\n\n{command}\n後の段落\n"));
+            assert!(html.contains("<hr/>"), "{command}: {html}");
+            let book = Book {
+                chapters: vec![Chapter {
+                    href: "c.xhtml".to_string(),
+                    xhtml: format!("<html><body>{html}</body></html>"),
+                    linear: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            assert_eq!(
+                crate::epub::chapter_plain_text(&book.chapters[0]),
+                "前の段落\n後の段落",
+                "{command}"
+            );
+            assert_eq!(rules_and_text(&book), (1, "前の段落後の段落".to_string()));
+        }
+    }
+
     #[test]
     fn fb2_book_sections_and_metadata() {
         let xml = r##"<?xml version="1.0" encoding="utf-8"?>

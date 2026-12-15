@@ -383,6 +383,54 @@ mod tests {
     }
 
     #[test]
+    fn positions_across_an_hr_map_to_the_same_reader_offsets() {
+        // Reader の文字列には `<hr>` の字が無い。core の文字列にも、罫線は字を足さない。
+        // 字ごとの Reader の位置（UTF-16）は、罫線の前後で手で数えた値と一致する。
+        type Case<'a> = (&'a str, &'a str, &'a [(char, usize, usize)]);
+        let cases: [Case; 4] = [
+            // (本文, core の文字列, [(字, core の位置, Reader の位置)])
+            (
+                "<p>あいう</p><hr/><p>えおか</p>",
+                "あいう\nえおか",
+                &[('う', 2, 2), ('え', 4, 3), ('か', 6, 5)],
+            ),
+            (
+                "<hr/><p>きくけ</p>",
+                "きくけ",
+                &[('き', 0, 0), ('け', 2, 2)],
+            ),
+            (
+                "<p>すせそ</p><hr/><hr/><p>たちつ</p>",
+                "すせそ\nたちつ",
+                &[('そ', 2, 2), ('た', 4, 3), ('つ', 6, 5)],
+            ),
+            (
+                "<p>のは<hr/>ひふ</p>",
+                "のはひふ",
+                &[('は', 1, 1), ('ひ', 2, 2), ('ふ', 3, 3)],
+            ),
+        ];
+        for (body, core, chars) in cases {
+            let ch = chapter(&format!("<html><body>{body}</body></html>"));
+            let map = TextPositionMap::new(&ch);
+            assert_eq!(map.core_text(), core, "{body}");
+            for &(c, core_at, reader_at) in chars {
+                assert_eq!(map.core_text().chars().nth(core_at), Some(c), "{body}");
+                assert_eq!(
+                    map.core_to_reader(CharOffset(core_at)),
+                    Utf16Offset(reader_at),
+                    "{body} {c}"
+                );
+                assert_eq!(
+                    map.reader_to_core(Utf16Offset(reader_at)),
+                    CharOffset(core_at),
+                    "{body} {c}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn reader_text_follows_frozen_definition() {
         let ch = chapter(
             "<html><head><title>題</title><style>p{}</style></head><body>\n<p>本文<ruby>漢字<rt>かんじ</rt><rp>(</rp></ruby>です。</p>\n<p>海𐮷が見えた。</p>\n</body></html>",

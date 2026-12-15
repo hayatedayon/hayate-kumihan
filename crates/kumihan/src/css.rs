@@ -1053,6 +1053,7 @@ abbr { text-decoration: underline; }
 figcaption, caption { font-size: 0.9em; text-align: center; }
 summary { font-weight: bold; }
 pre { white-space: pre-wrap; font-family: monospace; }
+hr { border-top: 1px solid; }
 blockquote { margin-left: 1em; margin-right: 1em; }
 sub { font-size: 0.7em; vertical-align: sub; }
 sup { font-size: 0.7em; vertical-align: super; }

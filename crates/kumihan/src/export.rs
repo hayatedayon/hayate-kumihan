@@ -8,6 +8,15 @@ use crate::epub::Book;
 use crate::reading::speech_segments;
 use std::sync::Arc;
 
+/// What the text-only exports write for a thematic break. The chapter text has no
+/// character for it, so this line exists only in the exported file.
+const RULE_TEXT: &str = "＊　＊　＊";
+
+/// A block that holds a thematic break and nothing else.
+fn is_rule_block(block: &crate::epub::Block) -> bool {
+    block.inlines.iter().any(crate::epub::is_rule_mark)
+}
+
 /// Caps for untrusted catalogue documents.
 const MAX_OPDS_BYTES: usize = 16 * 1024 * 1024;
 const MAX_OPDS_ENTRIES: usize = 10_000;
@@ -932,6 +941,11 @@ pub fn export_text(book: &Book) -> String {
                     }
                 }
                 let line = line.trim();
+                let line = if line.is_empty() && is_rule_block(&block) {
+                    RULE_TEXT
+                } else {
+                    line
+                };
                 if !line.is_empty() {
                     out.push_str(line);
                     out.push_str("\n\n");
@@ -1101,6 +1115,9 @@ fn export_docx_impl(book: &Book) -> Result<Vec<u8>, String> {
                     }
                     _ => {}
                 }
+            }
+            if runs.is_empty() && is_rule_block(&block) {
+                runs.push_str(&docx_run(RULE_TEXT, false, false));
             }
             if runs.is_empty() {
                 continue;
@@ -1621,7 +1638,10 @@ fn pdf_text_pages(book: &Book) -> Vec<PdfPage> {
                     _ => {}
                 }
             }
-            let text = text.trim().to_string();
+            let mut text = text.trim().to_string();
+            if text.is_empty() && is_rule_block(&block) {
+                text = RULE_TEXT.to_string();
+            }
             if text.is_empty() {
                 continue;
             }
@@ -2016,6 +2036,23 @@ mod tests {
         assert_eq!(cat.entries[1].navigation.as_deref(), Some("/opds2/shelf"));
         assert_eq!(cat.entries[2].title, "二冊目");
         assert!(parse_opds2_catalog(b"{broken").is_err());
+    }
+
+    #[test]
+    fn text_export_keeps_a_line_for_a_thematic_break() {
+        // 章の本文には罫線の字が無い。書き出したファイルにだけ、区切りの 1 行を残す。
+        let mut book = sample_book();
+        book.chapters[0].xhtml =
+            "<html><body><p>前の場面</p><hr/><p>次の場面</p></body></html>".to_string();
+        assert_eq!(
+            crate::epub::chapter_plain_text(&book.chapters[0]),
+            "前の場面\n次の場面"
+        );
+        let text = export_text(&book);
+        assert!(
+            text.contains("前の場面\n\n＊　＊　＊\n\n次の場面"),
+            "{text}"
+        );
     }
 
     #[test]

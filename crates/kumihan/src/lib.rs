@@ -2391,6 +2391,236 @@ mod layout_tests {
         }
     }
 
+    fn rects(page: &Page) -> Vec<RectPlacement> {
+        page.items
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::Rect(r) => Some(r.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn hr_is_drawn_as_a_rule_across_the_line_in_horizontal_text() {
+        let mut engine = Engine::new();
+        let html = "<html><body><p>前の段落</p><hr/><p>後の段落</p></body></html>";
+        let book = book(vec![html], false);
+        let settings = small_settings();
+        let pages = engine.layout(&book, &settings).unwrap();
+        let text: String = glyphs(&pages[0]).iter().map(|g| g.ch).collect();
+        assert_eq!(text, "前の段落後の段落");
+        let rules = rects(&pages[0]);
+        assert_eq!(rules.len(), 1, "{rules:?}");
+        let rule = &rules[0];
+        assert_eq!(rule.h, 1.0);
+        assert_eq!(rule.x, settings.margin);
+        assert_eq!(rule.w, settings.page_width - 2.0 * settings.margin);
+        let before = glyphs(&pages[0])
+            .into_iter()
+            .find(|g| g.ch == '前')
+            .unwrap();
+        let after = glyphs(&pages[0])
+            .into_iter()
+            .find(|g| g.ch == '後')
+            .unwrap();
+        assert!(before.y < rule.y && rule.y < after.y, "{rule:?}");
+    }
+
+    #[test]
+    fn hr_is_drawn_as_a_vertical_rule_in_vertical_text() {
+        let mut engine = Engine::new();
+        let html = "<html><body><p>前の段落</p><hr/><p>後の段落</p></body></html>";
+        let book = book(vec![html], true);
+        let settings = small_settings();
+        let pages = engine.layout(&book, &settings).unwrap();
+        let text: String = glyphs(&pages[0]).iter().map(|g| g.ch).collect();
+        assert_eq!(text, "前の段落後の段落");
+        let rules = rects(&pages[0]);
+        assert_eq!(rules.len(), 1, "{rules:?}");
+        let rule = &rules[0];
+        assert_eq!(rule.w, 1.0);
+        assert_eq!(rule.y, settings.margin);
+        assert_eq!(rule.h, settings.page_height - 2.0 * settings.margin);
+        let before = glyphs(&pages[0])
+            .into_iter()
+            .find(|g| g.ch == '前')
+            .unwrap();
+        let after = glyphs(&pages[0])
+            .into_iter()
+            .find(|g| g.ch == '後')
+            .unwrap();
+        assert!(before.x > rule.x && rule.x > after.x, "{rule:?}");
+    }
+
+    #[test]
+    fn hr_adds_no_character_to_text_positions_search_or_page_ranges() {
+        for vertical in [false, true] {
+            let html = "<html><body><p>前の段落</p><hr/><hr/><p>後の段落</p></body></html>";
+            let book = book(vec![html], vertical);
+            // 区切りの改行 1 つだけが段落の間に入り、罫線は文字を足さない。
+            assert_eq!(
+                epub::chapter_plain_text(&book.chapters[0]),
+                "前の段落\n後の段落"
+            );
+            let pages = Engine::new().layout(&book, &small_settings()).unwrap();
+            let after = glyphs(&pages[0])
+                .into_iter()
+                .find(|g| g.ch == '後')
+                .unwrap();
+            assert_eq!(after.char_offset, 5, "vertical={vertical}");
+            let hits = search_book(&book, "後の", &SearchOptions::default()).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].char_offset, CharOffset(5));
+            assert_eq!(
+                page_for_offset(&pages, 0, hits[0].char_offset),
+                Some(0),
+                "vertical={vertical}"
+            );
+            // 罫線は 2 本。ページの範囲は字から決まり、罫線は広げない。
+            assert_eq!(rects(&pages[0]).len(), 2, "vertical={vertical}");
+            assert_eq!(
+                (pages[0].char_start, pages[0].char_end),
+                (CharOffset(0), CharOffset(9))
+            );
+        }
+    }
+
+    #[test]
+    fn a_page_that_starts_with_an_hr_starts_at_the_next_character() {
+        let html =
+            "<html><body><p>前</p><hr style=\"page-break-before:always\"/><p>後</p></body></html>";
+        let book = book(vec![html], false);
+        let pages = Engine::new().layout(&book, &small_settings()).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert_eq!(
+            (pages[0].char_start, pages[0].char_end),
+            (CharOffset(0), CharOffset(1))
+        );
+        assert_eq!(rects(&pages[0]).len(), 0);
+        // 2 ページ目は罫線から始まり、字は「後」だけ（区切りの改行の次）。
+        assert_eq!(rects(&pages[1]).len(), 1);
+        assert_eq!(
+            (pages[1].char_start, pages[1].char_end),
+            (CharOffset(2), CharOffset(3))
+        );
+        assert_eq!(page_for_offset(&pages, 0, CharOffset(2)), Some(1));
+    }
+
+    #[test]
+    fn a_page_with_only_an_hr_has_no_characters() {
+        let html = "<html><body><p>前</p><hr style=\"page-break-before:always;page-break-after:always\"/><p>後</p></body></html>";
+        let book = book(vec![html], false);
+        let pages = Engine::new().layout(&book, &small_settings()).unwrap();
+        assert_eq!(pages.len(), 3);
+        assert_eq!(rects(&pages[1]).len(), 1);
+        assert!(glyphs(&pages[1]).is_empty());
+        assert_eq!(pages[1].char_start, pages[1].char_end);
+        // 字を探す位置は、罫線だけのページを飛ばして字のあるページに着く。
+        assert_eq!(page_for_offset(&pages, 0, CharOffset(2)), Some(2));
+        assert_eq!(
+            (pages[2].char_start, pages[2].char_end),
+            (CharOffset(2), CharOffset(3))
+        );
+    }
+
+    #[test]
+    fn an_hr_inside_a_paragraph_does_not_split_the_text() {
+        let html = "<html><body><p>前の<hr/>後</p></body></html>";
+        let book = book(vec![html], false);
+        assert_eq!(epub::chapter_plain_text(&book.chapters[0]), "前の後");
+        let pages = Engine::new().layout(&book, &small_settings()).unwrap();
+        assert_eq!(rects(&pages[0]).len(), 1);
+        let after = glyphs(&pages[0])
+            .into_iter()
+            .find(|g| g.ch == '後')
+            .unwrap();
+        assert_eq!(after.char_offset, 2);
+    }
+
+    #[test]
+    fn hr_follows_the_book_css() {
+        let settings = small_settings();
+        let layout = |css: &str, hr: &str, settings: &LayoutSettings| {
+            let html = format!(
+                "<html><head><style>{css}</style></head><body><p>前</p>{hr}<p>後</p></body></html>"
+            );
+            let mut b = book(vec![html.as_str()], false);
+            b.css = css.to_string();
+            let pages = Engine::new().layout(&b, settings).unwrap();
+            rects(&pages[0])
+        };
+        // 何も指定しないときは、本文の色の細い線。
+        let plain = layout("", "<hr/>", &settings);
+        assert_eq!((plain.len(), plain[0].h), (1, 1.0));
+        assert_eq!(plain[0].color, Color::rgba(0, 0, 0, 255));
+        // 太さと色は、本の CSS の罫線に従う。
+        let styled = layout(
+            "hr{border:0;border-bottom:3px solid #336699}",
+            "<hr/>",
+            &settings,
+        );
+        assert_eq!((styled.len(), styled[0].h), (1, 3.0));
+        assert_eq!(styled[0].color, Color::rgba(0x33, 0x66, 0x99, 255));
+        // 罫線の色が無ければ、本文の色（`color`）を使う。
+        let colored = layout("hr{color:#cc0000}", "<hr/>", &settings);
+        assert_eq!(colored[0].color, Color::rgba(0xcc, 0, 0, 255));
+        // `border: 0` に高さと背景色を足した形は、その高さと色の線になる。
+        let bg = layout(
+            "hr{border:0;height:2px;background-color:#00aa00}",
+            "<hr/>",
+            &settings,
+        );
+        assert_eq!(
+            (bg.len(), bg[0].h, bg[0].color),
+            (1, 2.0, Color::rgba(0, 0xaa, 0, 255))
+        );
+        // 幅を決めると、その長さで中央に置く。
+        let narrow = layout("hr{width:100px}", "<hr/>", &settings);
+        assert_eq!(narrow[0].w, 100.0);
+        assert_eq!(
+            narrow[0].x,
+            settings.margin + (settings.page_width - 2.0 * settings.margin - 100.0) / 2.0
+        );
+        // 描かないもの。
+        for (css, hr) in [
+            ("", "<hr hidden=\"hidden\"/>"),
+            ("hr{display:none}", "<hr/>"),
+            ("hr{border:none}", "<hr/>"),
+            ("hr{border:0}", "<hr/>"),
+            ("hr{border:0;height:2px}", "<hr/>"),
+        ] {
+            assert!(layout(css, hr, &settings).is_empty(), "{css} {hr}");
+        }
+        // 読み手の色が本の色に勝つときは、罫線もその色になる。
+        let theme = LayoutSettings {
+            text_color: Some(Color::rgba(10, 20, 30, 255)),
+            override_css_color: true,
+            ..settings.clone()
+        };
+        let themed = layout("hr{border:0;border-top:3px solid #336699}", "<hr/>", &theme);
+        assert_eq!(themed[0].color, Color::rgba(10, 20, 30, 255));
+        let themed_bg = layout(
+            "hr{border:0;height:2px;background:#00aa00}",
+            "<hr/>",
+            &theme,
+        );
+        assert_eq!(themed_bg[0].color, Color::rgba(10, 20, 30, 255));
+    }
+
+    #[test]
+    fn hr_in_vertical_text_is_a_vertical_rule_that_follows_the_css() {
+        let settings = small_settings();
+        let html = "<html><body><p>前</p><hr/><p>後</p></body></html>";
+        let mut b = book(vec![html], true);
+        b.css = "hr{border:0;border-left:4px solid #336699;height:200px}".to_string();
+        let pages = Engine::new().layout(&b, &settings).unwrap();
+        let rules = rects(&pages[0]);
+        assert_eq!(rules.len(), 1);
+        assert_eq!((rules[0].w, rules[0].h), (4.0, 200.0));
+        assert_eq!(rules[0].color, Color::rgba(0x33, 0x66, 0x99, 255));
+    }
+
     /// 横組みの 1 段落を組み、字（空白を除く）ごとの基線の高さを、
     /// 字と大きさと一緒に返す。基線の高さは `y + font_size` で、字の大きさによらない。
     fn horizontal_baselines(html_body: &str) -> Vec<(char, f32, f32)> {
@@ -5184,6 +5414,14 @@ mod coverage_tests {
         for expected in ["図の説明", "概要", "詳細", "「引用」", "印", "後"] {
             assert!(text.contains(expected), "{expected} in {text}");
         }
+        // `<hr/>` は字ではなく罫線（細い長方形）で描く。
+        assert!(!text.contains('＊'), "{text}");
+        let rules = pages
+            .iter()
+            .flat_map(|p| &p.items)
+            .filter(|i| matches!(i, DisplayItem::Rect(r) if r.h <= 1.0))
+            .count();
+        assert_eq!(rules, 1);
     }
     #[test]
     fn flex_row_and_grid_place_items_side_by_side() {

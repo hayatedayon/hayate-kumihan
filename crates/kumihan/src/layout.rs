@@ -208,6 +208,14 @@ enum Item {
         image: ImageHandle,
         size: f32,
     },
+    /// `<hr>`: a rule across the line (a column's length in vertical
+    /// text). It takes no width of its own, so the line holds nothing
+    /// else; `length` shortens it, centred, when the element sets a width.
+    Rule {
+        thickness: f32,
+        color: [u8; 4],
+        length: Option<f32>,
+    },
     /// Alignment change at a block boundary inside a merged
     /// multi-column segment; consumed by the line breaker.
     AlignChange(TextAlign),
@@ -252,7 +260,7 @@ impl Item {
                     0.0
                 }
             }
-            Item::Break | Item::CellEnd { .. } | Item::AlignChange(_) => 0.0,
+            Item::Break | Item::CellEnd { .. } | Item::AlignChange(_) | Item::Rule { .. } => 0.0,
         }
     }
     fn first_char(&self) -> Option<char> {
@@ -4515,7 +4523,7 @@ fn chapter_segments(
         // counts as set when non-zero).
         let indent = if let Some(px) = block_style.text_indent {
             px
-        } else if block.is_heading() || block.tag == "tr" {
+        } else if block.is_heading() || block.tag == "tr" || block.tag == "hr" {
             0.0
         } else {
             block_style.font_size
@@ -4610,6 +4618,10 @@ fn chapter_segments(
         let mut block_radius = 0.0f32;
         let mut box_style_rc: Option<std::rc::Rc<ComputedStyle>> = None;
         for depth in 1..=block.path.len() {
+            // A rule draws its own border and background as the line.
+            if block.tag == "hr" && depth == block.path.len() {
+                break;
+            }
             let st = std::rc::Rc::clone(&chain[depth - 1].1);
             if st.background_color.is_some() {
                 block_background = st.background_color;
@@ -4627,9 +4639,11 @@ fn chapter_segments(
                 box_style_rc = Some(st);
             }
         }
-        let box_style: Option<Box<ComputedStyle>> = box_style_rc
-            .map(|st| Box::new((*st).clone()))
-            .or_else(|| style_has_box(&block_style).then(|| Box::new((*block_style).clone())));
+        let box_style: Option<Box<ComputedStyle>> =
+            box_style_rc.map(|st| Box::new((*st).clone())).or_else(|| {
+                (block.tag != "hr" && style_has_box(&block_style))
+                    .then(|| Box::new((*block_style).clone()))
+            });
         let first_line_style = if !has_first_line {
             None
         } else if let Some(cached) = first_line_cache.get(block.path.as_slice()) {
@@ -4725,6 +4739,7 @@ fn chapter_segments(
                         | Item::VerticalRun(_)
                         | Item::Warichu { .. }
                         | Item::CellEnd { .. }
+                        | Item::Rule { .. }
                 )
             });
             if meaningful {
@@ -4863,6 +4878,26 @@ fn chapter_segments(
             if items.len() >= block_item_limit {
                 note_cut(LayoutCeiling::BlockItems(block_item_limit));
                 break;
+            }
+            // `<hr>`: 前までの本文を 1 つの区間にして、罫線だけの区間を足す。
+            if crate::epub::is_rule_mark(inline) {
+                ws_carry = whitespace::Carry::LINE_START;
+                if let Inline::Text { ctx, .. } = inline {
+                    let rule_style = resolve_cached(
+                        &mut style_cache,
+                        css,
+                        resolve_ctx,
+                        &root_default,
+                        &ctx.path,
+                    );
+                    if !(rule_style.display_none || rule_style.visibility_hidden) {
+                        flush_text(&mut segments, &mut items);
+                        items.extend(rule_item(&rule_style, settings, font_aliases, vertical));
+                        items.push(Item::Break);
+                        flush_text(&mut segments, &mut items);
+                    }
+                }
+                continue;
             }
             match inline {
                 Inline::Text {
@@ -5464,6 +5499,64 @@ fn chapter_segments(
     }
     segments.append(&mut deferred_caption);
     segments
+}
+
+/// The rule an `<hr>` draws, from its computed style: the widest border
+/// side, else a background of the element's own thickness (`border: 0;
+/// height: 2px; background: …`). `None` when the style draws nothing
+/// (`border: none`, `display: none` is dropped earlier). The colour is the
+/// border's, or the text colour when the border sets none; the reader's
+/// theme colour replaces both when it overrides the book's colours.
+fn rule_item(
+    style: &ComputedStyle,
+    settings: &LayoutSettings,
+    font_aliases: &[FontAlias],
+    vertical: bool,
+) -> Option<Item> {
+    let text = RunStyle::from_computed(style, settings, font_aliases).color;
+    let theme = settings.override_css_color && settings.text_color.is_some();
+    let with_opacity = |mut c: [u8; 4]| {
+        c[3] = (f32::from(c[3]) * style.opacity.clamp(0.0, 1.0)) as u8;
+        c
+    };
+    let mut best: Option<(f32, [u8; 4])> = None;
+    for side in 0..4 {
+        let width = style.border_widths[side];
+        if width <= 0.0
+            || matches!(
+                style.border_styles[side].as_deref(),
+                Some("none" | "hidden")
+            )
+        {
+            continue;
+        }
+        if best.is_some_and(|(w, _)| w >= width) {
+            continue;
+        }
+        let color = match style.border_colors[side].or(style.border_color) {
+            Some(c) if !theme => with_opacity(c),
+            _ => text,
+        };
+        best = Some((width, color));
+    }
+    let (across, along) = if vertical {
+        (style.width, style.height)
+    } else {
+        (style.height, style.width)
+    };
+    if best.is_none() {
+        if let (Some(bg), Some(thickness)) = (style.background_color, across) {
+            if thickness > 0.0 {
+                best = Some((thickness, if theme { text } else { with_opacity(bg) }));
+            }
+        }
+    }
+    let (thickness, color) = best?;
+    Some(Item::Rule {
+        thickness: thickness.min(settings.font_size * 4.0),
+        color,
+        length: along.filter(|l| *l > 0.0),
+    })
 }
 
 struct Line {
@@ -6401,6 +6494,20 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
                 }));
                 y += size * 1.2;
             }
+            Item::Rule {
+                thickness,
+                color,
+                length,
+            } => {
+                let len = length.map_or(max_len, |l| l.min(max_len));
+                page.items.push(DisplayItem::Rect(RectPlacement::new(
+                    x_center - thickness / 2.0,
+                    margin + (max_len - len) / 2.0,
+                    *thickness,
+                    len,
+                    (*color).into(),
+                )));
+            }
             Item::Indent(px) | Item::Space(px) => y += px,
             // Hyphen points only exist in horizontal text.
             Item::Hyphen { .. } | Item::AlignChange(_) | Item::Break | Item::CellEnd { .. } => {}
@@ -6589,6 +6696,20 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, margin: f32, pitch: f32, m
                     z_index: 0,
                 }));
                 x += size * 1.2;
+            }
+            Item::Rule {
+                thickness,
+                color,
+                length,
+            } => {
+                let len = length.map_or(max_len, |l| l.min(max_len));
+                page.items.push(DisplayItem::Rect(RectPlacement::new(
+                    margin + (max_len - len) / 2.0,
+                    y_top + (pitch - thickness) / 2.0,
+                    len,
+                    *thickness,
+                    (*color).into(),
+                )));
             }
             Item::Indent(px) | Item::Space(px) => x += px,
             Item::AlignChange(_) | Item::Break | Item::CellEnd { .. } => {}

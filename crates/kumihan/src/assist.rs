@@ -730,6 +730,28 @@ mod tests {
     }
 
     #[test]
+    fn an_hr_is_a_separator_node_that_holds_no_text() {
+        let book = book("<html><body><p>前</p><hr/><p>後</p></body></html>");
+        let nodes = accessibility_tree(&book, 0);
+        let roles: Vec<A11yRole> = nodes.iter().map(|n| n.role).collect();
+        assert_eq!(
+            roles,
+            [
+                A11yRole::Paragraph,
+                A11yRole::Separator,
+                A11yRole::Paragraph
+            ]
+        );
+        // 罫線は字を持たない。位置は、その後ろの本文が始まる所にある。
+        assert_eq!(nodes[1].text, "");
+        assert_eq!(
+            (nodes[1].char_start, nodes[1].char_end),
+            (CharOffset(2), CharOffset(2))
+        );
+        assert_eq!(nodes[2].char_start, CharOffset(2));
+    }
+
+    #[test]
     fn ruby_readings_point_at_the_base_in_the_plain_text() {
         let book = book(
             "<html><body><p>これは<ruby>漢字<rt>かんじ</rt></ruby>と<ruby>本気<rt>マジ</rt></ruby>。</p>\
