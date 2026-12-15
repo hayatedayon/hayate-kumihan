@@ -76,7 +76,6 @@ pub mod cache;
 pub mod catalog;
 pub mod cfi;
 mod color;
-pub mod compat;
 mod css;
 pub mod display;
 mod documents;
@@ -149,7 +148,7 @@ mod text_float_tests;
 mod whitespace;
 
 // The names a program needs first. Everything else is reached through its
-// module (`hayate_kumihan::reading::max_pane_width`, `display::Gradient`, ...).
+// module (`hayate_kumihan::reading::spread_layout`, `display::Gradient`, ...).
 pub use book::{Book, Chapter, Metadata, NonLinear, OpenOptions, TocEntry};
 pub use color::Color;
 pub use display::{
@@ -168,7 +167,6 @@ pub use cfi::{
     cfi_for_position, cfi_for_position_with_text_assertion, cfi_for_range, resolve_cfi,
     resolve_cfi_range, CfiRange,
 };
-pub use compat::{reader_chapter_text, reader_text_of_xhtml, TextPositionMap};
 
 // Names the crate's own modules reach as `crate::Name`.
 #[allow(unused_imports)]
@@ -188,11 +186,11 @@ use {
         ImageId, ImageMeta, Shadow, Transform,
     },
     epub::{
-        authors_display, chapter_plain_text, list_renditions, normalize_role, open_with_options,
-        parse_chapter, AccessibilityMetadata, Block, Cover, Creator, ElemRef, ElemSummary,
-        FixedLayoutImage, FixedLayoutPage, GuideEntry, ImageInfo, Inline, InlineContext,
-        MediaOverlay, OverlayClip, PageProgressionDirection, PageSpreadSide, ParsedChapter,
-        PublicationRendition, Rendition, SemanticEntry,
+        chapter_plain_text, list_renditions, open_with_options, parse_chapter,
+        AccessibilityMetadata, Block, Cover, Creator, ElemRef, ElemSummary, FixedLayoutImage,
+        FixedLayoutPage, GuideEntry, ImageInfo, Inline, InlineContext, MediaOverlay, OverlayClip,
+        PageProgressionDirection, PageSpreadSide, ParsedChapter, PublicationRendition, Rendition,
+        SemanticEntry,
     },
     notes::{Footnote, NoteKind, NoteReference},
     search::{search_book, search_book_each, SearchError},
@@ -5138,20 +5136,6 @@ mod linear_tests {
         }
     }
 
-    // Hayate Reader's `computeProgress` and `isFinished`
-    // (src/reader/readingState.ts), written out here so the
-    // numbers can be compared with this crate's.
-    fn reader_progress(current_page: usize, total_pages: usize) -> f64 {
-        if total_pages <= 1 {
-            return 0.0;
-        }
-        (current_page as f64 / (total_pages - 1) as f64).clamp(0.0, 1.0)
-    }
-
-    fn reader_is_finished(current_page: usize, total_pages: usize, complete: bool) -> bool {
-        complete && total_pages > 1 && current_page + 1 >= total_pages
-    }
-
     fn pages_per_chapter(pages: &[Page], chapters: usize) -> Vec<Option<usize>> {
         (0..chapters)
             .map(|i| {
@@ -5245,42 +5229,13 @@ mod linear_tests {
     }
 
     #[test]
-    fn in_flow_progress_matches_hayate_reader() {
+    fn in_flow_progress_counts_the_non_linear_chapter() {
         let book = flow_book();
         let mut engine = Engine::new();
         let settings = in_flow(small());
         let pages = engine.layout(&book, &settings).unwrap();
-        let counts = pages_per_chapter(&pages, book.chapters.len());
         let total = pages.len();
         for (page_index, page) in pages.iter().enumerate() {
-            // The page number of every position agrees with
-            // Reader's `computeBookPosition`: chapters are
-            // counted in spine order and the non-linear one is
-            // one of them.
-            let reader = reading::compute_book_position(
-                &counts,
-                book.chapters.len(),
-                page.chapter_index,
-                page_index
-                    - pages
-                        .iter()
-                        .position(|p| p.chapter_index == page.chapter_index)
-                        .unwrap(),
-            );
-            assert_eq!(reader.current_page, page_index);
-            assert_eq!(reader.total_pages, total);
-            assert!(reader.is_page_count_complete);
-            assert_eq!(
-                reading::locate_book_page(&counts, book.chapters.len(), page_index),
-                Some((
-                    page.chapter_index,
-                    page_index
-                        - pages
-                            .iter()
-                            .position(|p| p.chapter_index == page.chapter_index)
-                            .unwrap()
-                ))
-            );
             let progress = reading::reading_progress_with(
                 &book,
                 page.chapter_index,
@@ -5291,17 +5246,7 @@ mod linear_tests {
             assert_eq!(progress.page_index, Some(page_index));
             assert_eq!(progress.total_pages, Some(total));
             assert_eq!(progress.remaining_pages, Some(total - 1 - page_index));
-            // Reader's saved `progress` and `finished`, from the page number.
-            let saved = reader_progress(page_index, total);
-            assert!((0.0..=1.0).contains(&saved));
-            assert_eq!(
-                reader_is_finished(page_index, total, true),
-                page_index + 1 >= total
-            );
         }
-        // Reader's progress is 0 at the first page and 1 at the last.
-        assert_eq!(reader_progress(0, total), 0.0);
-        assert_eq!(reader_progress(total - 1, total), 1.0);
         // Character totals count the non-linear chapter too.
         let chars = |i: usize| epub::chapter_plain_text(&book.chapters[i]).chars().count();
         let all: usize = (0..4).map(chars).sum();
@@ -5980,9 +5925,6 @@ mod coverage_tests {
         let _ = epub::chapter_plain_text(chapter);
         let _ = epub::parse_blocks(&chapter.xhtml, &chapter.href);
         let _ = epub::parse_chapter(&chapter.xhtml, &chapter.href);
-        let _ = reader_chapter_text(chapter);
-        let _ = reader_text_of_xhtml(&chapter.xhtml);
-        let _ = TextPositionMap::new(chapter);
         let _ = search_book(&book, "本文", &options);
         let _ = search_book(&book, "本.", &regex);
         let _ = footnotes(&book);
@@ -6026,9 +5968,8 @@ mod coverage_tests {
     /// 公開関数を足したら、ここに加えて同じ入口を通す。
     #[test]
     fn functions_that_read_a_book_start_inside_a_guard() {
-        let sources: [(&str, &str); 14] = [
+        let sources: [(&str, &str); 13] = [
             ("epub.rs", include_str!("epub.rs")),
-            ("compat.rs", include_str!("compat.rs")),
             ("search.rs", include_str!("search.rs")),
             ("notes.rs", include_str!("notes.rs")),
             ("catalog.rs", include_str!("catalog.rs")),
@@ -6048,8 +5989,6 @@ mod coverage_tests {
             ("epub.rs", "parse_chapter"),
             ("epub.rs", "image_info"),
             ("epub.rs", "image_infos"),
-            ("compat.rs", "reader_chapter_text"),
-            ("compat.rs", "reader_text_of_xhtml"),
             ("search.rs", "search_book"),
             ("notes.rs", "footnotes"),
             ("notes.rs", "note_references"),

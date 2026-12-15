@@ -646,49 +646,13 @@ pub struct Creator {
 /// Hayate Library (shared-format vectors/creators.json), so the
 /// same code gives the same role in all of them: trim, lowercase,
 /// and keep only 1-8 ASCII letters; anything else is no role.
-pub fn normalize_role(role: &str) -> Option<String> {
+pub(crate) fn normalize_role(role: &str) -> Option<String> {
     let role = role.trim().to_ascii_lowercase();
     if !role.is_empty() && role.len() <= 8 && role.bytes().all(|b| b.is_ascii_alphabetic()) {
         Some(role)
     } else {
         None
     }
-}
-
-/// Display string for a creator list, following the shared
-/// rule: document order joined with ", ", with a role word
-/// appended only for translator/illustrator/editor, and never
-/// repeated when the name already ends with that word.
-/// `language` starting with "ja" selects Japanese role words;
-/// anything else uses English.
-pub fn authors_display(creators: &[Creator], language: &str) -> String {
-    let japanese = language.starts_with("ja");
-    creators
-        .iter()
-        .filter(|c| !c.name.trim().is_empty())
-        .map(|c| {
-            let label = match (c.role.as_deref(), japanese) {
-                (Some("trl"), true) => Some("訳"),
-                (Some("ill"), true) => Some("絵"),
-                (Some("edt"), true) => Some("編"),
-                (Some("trl"), false) => Some("translator"),
-                (Some("ill"), false) => Some("illustrator"),
-                (Some("edt"), false) => Some("editor"),
-                _ => None,
-            };
-            match label {
-                Some(label) if !c.name.ends_with(label) => {
-                    if japanese {
-                        format!("{}（{label}）", c.name)
-                    } else {
-                        format!("{} ({label})", c.name)
-                    }
-                }
-                _ => c.name.clone(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 /// Accessibility metadata from OPF `meta` properties.
@@ -6960,14 +6924,6 @@ mod metadata_tests {
         assert_eq!(details[0].file_as.as_deref(), Some("Doe, John"));
         assert_eq!(details[1].role.as_deref(), Some("trl"));
         assert_eq!(details[2].role, None);
-        assert_eq!(
-            authors_display(details, "ja"),
-            "John Doe, 神西清（訳）, Sixth"
-        );
-        assert_eq!(
-            authors_display(details, "en"),
-            "John Doe, 神西清 (translator), Sixth"
-        );
         assert_eq!(
             book.metadata.contributor_details[0].role.as_deref(),
             Some("pbl")

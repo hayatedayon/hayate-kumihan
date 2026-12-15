@@ -6,7 +6,6 @@
 //! must compile with a wildcard arm.
 
 use hayate_kumihan::catalog::FixedSpreadOptions;
-use hayate_kumihan::reading::{DisplayPreset, DisplayValues, Theme, Typography};
 use hayate_kumihan::{
     Book, BookPosition, Chapter, CharOffset, Color, DisplayItem, Engine, EngineBuilder,
     EngineStats, Error, ErrorKind, FontData, Fonts, Format, Highlight, ImageHandle, LayoutSettings,
@@ -49,22 +48,6 @@ fn output_types_a_test_needs_to_build_have_a_way() {
     chapter.xhtml = "<p>x</p>".to_string();
     book.chapters.push(chapter);
     assert_eq!(book.chapters.len(), 1);
-}
-
-#[test]
-fn reading_values_a_host_stores_can_be_built() {
-    let theme = Theme::new(
-        "night",
-        Color::rgb(1, 1, 1),
-        Color::rgb(0, 0, 0),
-        Color::rgb(2, 2, 2),
-        Color::rgb(3, 3, 3),
-    );
-    let typography = Typography::new("mine", 40.0, 1.8, 80.0);
-    let preset = DisplayPreset::new("id", "name", DisplayValues::default());
-    assert_eq!(theme.name, "night");
-    assert_eq!(typography.font_size, 40.0);
-    assert_eq!(preset.name, "name");
 }
 
 fn describe_kind(kind: ErrorKind) -> &'static str {

@@ -482,49 +482,6 @@ pub fn hit_context(
     })
 }
 
-// ---------- prerender planning ----------
-
-/// Page indices to render ahead, in priority order: the
-/// current page (and its spread partner), then forward pages,
-/// then backward. `spread` renders facing pairs together.
-pub fn prerender_plan(
-    page_count: usize,
-    current: usize,
-    ahead: usize,
-    behind: usize,
-    spread: bool,
-) -> Vec<usize> {
-    if page_count == 0 {
-        return Vec::new();
-    }
-    let current = current.min(page_count - 1);
-    let mut plan: Vec<usize> = Vec::new();
-    let push = |plan: &mut Vec<usize>, index: usize| {
-        if index < page_count && !plan.contains(&index) {
-            plan.push(index);
-        }
-    };
-    push(&mut plan, current);
-    if spread {
-        push(&mut plan, current ^ 1);
-    }
-    for step in 1..=ahead {
-        push(&mut plan, current + step);
-        if spread {
-            push(&mut plan, (current + step) ^ 1);
-        }
-    }
-    for step in 1..=behind {
-        if current >= step {
-            push(&mut plan, current - step);
-            if spread {
-                push(&mut plan, (current - step) ^ 1);
-            }
-        }
-    }
-    plan
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -645,13 +602,6 @@ mod tests {
         let lookup = dictionary_lookup(&book, 0, CharOffset(at), 4).unwrap();
         assert_eq!(lookup.word, "Running");
         assert!(lookup.lemma_candidates.contains(&"run".to_string()));
-    }
-
-    #[test]
-    fn prerender_plan_orders_the_pages_to_draw_ahead() {
-        assert_eq!(prerender_plan(10, 4, 2, 1, false), vec![4, 5, 6, 3]);
-        assert_eq!(prerender_plan(10, 4, 1, 0, true), vec![4, 5]);
-        assert!(prerender_plan(0, 0, 2, 2, false).is_empty());
     }
 
     #[test]

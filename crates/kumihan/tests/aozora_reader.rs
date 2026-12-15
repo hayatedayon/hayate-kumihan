@@ -1,14 +1,9 @@
 //! Hayate Reader の青空文庫の変換が書き出した結果（`tests/aozora-reader/`）の読み込み。
 //!
-//! 見本のどれも、このライブラリの変換の結果が Hayate Reader の変換の出力と 1 バイトずつ同じで、
-//! 文字位置の数え方も同じになること。Hayate Reader が保存した読書位置としおりは、Reader の変換が作る
-//! HTML の文字の数え方で決まるので、変換が少しでも違うと、保存した位置が別の場所を指す。
+//! 見本のどれも、このライブラリの変換の結果が Hayate Reader の変換の出力と 1 バイトずつ同じになること。
 
 use hayate_kumihan::formats::{open_aozora, open_zip_book, parse_aozora_text};
-use hayate_kumihan::{
-    reader_text_of_xhtml, Book, DisplayItem, Engine, LayoutSettings, TextPositionMap, Utf16Offset,
-    WritingMode,
-};
+use hayate_kumihan::{Book, DisplayItem, Engine, LayoutSettings, WritingMode};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::io::Read;
@@ -215,35 +210,6 @@ fn every_sample_converts_to_what_hayate_reader_wrote() {
                     book.image(entry).unwrap()[..] == bytes[..],
                     "{name}: {entry}"
                 );
-            }
-        }
-
-        // 文字位置: Hayate Reader の定義で数えた文字の列と同じで、核の位置と結べる
-        for (index, readable) in expected["readable"].as_array().unwrap().iter().enumerate() {
-            let text = readable["text"].as_str().unwrap();
-            let chapter = &book.chapters[index];
-            assert!(
-                reader_text_of_xhtml(&chapter.xhtml) == text,
-                "{name}: chapter {index}: readable text"
-            );
-            let map = TextPositionMap::new(chapter);
-            assert_eq!(
-                map.reader_text().encode_utf16().count() as u64,
-                readable["utf16"]
-            );
-            // Hayate Reader の位置 (UTF-16) にある文字は、核の位置に直しても同じ文字になる
-            // (章の本文の改行だけは、核が足した区切りと並べ直すので除く)
-            let core: Vec<char> = map.core_text().chars().collect();
-            let mut at = 0usize;
-            for ch in text.chars() {
-                if !ch.is_whitespace() {
-                    assert_eq!(
-                        core.get(map.reader_to_core(Utf16Offset(at)).get()),
-                        Some(&ch),
-                        "{name}: chapter {index}: offset {at}"
-                    );
-                }
-                at += ch.len_utf16();
             }
         }
     }
