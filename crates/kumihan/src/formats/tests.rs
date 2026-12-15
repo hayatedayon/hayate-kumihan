@@ -817,3 +817,105 @@ fn mhtml_and_warc_parse() {
     std::fs::write(&path, b"WARC/1.0\r\nContent-Length: 999999\r\n\r\nshort").unwrap();
     assert!(open_warc(&path).is_err());
 }
+
+// ---- Format::from_path / from_extension ----
+
+#[test]
+fn a_format_comes_from_the_extension_and_the_name_without_reading_the_file() {
+    // None of these files exist: the name is all that is looked at.
+    for (name, format) in [
+        ("a.epub", Format::Epub),
+        ("a.EPUB", Format::Epub),
+        ("a.kepub", Format::Epub),
+        ("a.txt", Format::Aozora),
+        ("a.html", Format::Html),
+        ("a.md", Format::Markdown),
+        ("a.fb2", Format::Fb2),
+        ("a.fbz", Format::Fbz),
+        ("a.azw3", Format::Mobi),
+        ("a.kfx", Format::Kfx),
+        ("a.pdb", Format::Pdb),
+        ("a.pdf", Format::Pdf),
+        ("a.cbz", Format::Cbz),
+        ("a.7z", Format::Cb7),
+        ("a.cbt", Format::Cbt),
+        ("a.tar.gz", Format::Cbt),
+        ("a.mhtml", Format::Mhtml),
+        ("a.warc", Format::Warc),
+        ("a.WARC.GZ", Format::Warc),
+        ("a.webpub", Format::Webpub),
+        ("a.rst", Format::Rst),
+        ("a.org", Format::Org),
+        ("a.adoc", Format::AsciiDoc),
+        ("a.tex", Format::Tex),
+        ("a.rtf", Format::Rtf),
+        ("a.docx", Format::Docx),
+        ("a.odt", Format::Odt),
+        ("a.oxps", Format::Xps),
+        ("a.zip", Format::Zip),
+        ("dir.with.dots/a.pdf", Format::Pdf),
+    ] {
+        assert_eq!(
+            Format::from_path(Path::new(name)).unwrap(),
+            format,
+            "{name}"
+        );
+    }
+    assert_eq!(Format::from_extension(".EPUB").unwrap(), Format::Epub);
+    assert_eq!(Format::from_extension("md").unwrap(), Format::Markdown);
+}
+
+#[test]
+fn an_unknown_or_unsupported_extension_is_unsupported_and_never_an_epub() {
+    use crate::error::ErrorKind;
+    for name in [
+        "book",
+        "book.unknown",
+        "book.gz",
+        "book.djvu",
+        "book.cbr",
+        "book.chm",
+        "book.lit",
+        "book.iba",
+        "book.azw4",
+        ".hidden",
+    ] {
+        let error = Format::from_path(Path::new(name)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{name}");
+    }
+    // Opening a file with an unknown extension fails the same way, even
+    // when its content is an EPUB.
+    let dir = std::env::temp_dir().join(format!("hayate-format-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("book.unknown");
+    std::fs::write(&path, b"PK\x03\x04").unwrap();
+    let error = crate::epub::open(&path).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_format_that_opens_only_from_a_path_is_unsupported_from_bytes() {
+    use crate::error::ErrorKind;
+    for format in [
+        Format::Cbz,
+        Format::Cb7,
+        Format::Cbt,
+        Format::Mhtml,
+        Format::Warc,
+        Format::Webpub,
+        Format::Fbz,
+        Format::Rst,
+        Format::Org,
+        Format::AsciiDoc,
+        Format::Tex,
+        Format::Rtf,
+        Format::Docx,
+        Format::Odt,
+        Format::Xps,
+        Format::Zip,
+    ] {
+        let error = open_bytes(b"x", format).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{format:?}");
+    }
+}

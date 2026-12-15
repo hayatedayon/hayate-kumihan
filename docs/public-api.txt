@@ -77,8 +77,10 @@ Fonts | struct | {  ..private }
     .glyph_image:fn(self: &Self, glyph: &GlyphPlacement) -> Option<GlyphImage>
     .clear_glyph_cache:fn(self: &Self)
     .font_data:fn(self: &Self, id: FontId) -> Option<FontData>
-Format | enum [non_exhaustive] | { Epub, Aozora, Html, Markdown, Fb2, Mobi, Kfx, Pdb, Pdf }
+Format | enum [non_exhaustive] | { Epub, Aozora, Html, Markdown, Fb2, Mobi, Kfx, Pdb, Pdf, Cbz, Cb7, Cbt, Mhtml, Warc, Webpub, Fbz, Rst, Org, AsciiDoc, Tex, Rtf, Docx, Odt, Xps, Zip }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    .from_path:fn(path: &Path) -> Result<Format>
+    .from_extension:fn(extension: &str) -> Result<Format>
 GlyphFlags | struct | (_)
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     .empty:fn() -> Self
@@ -480,8 +482,10 @@ fonts::GlyphImage | struct [non_exhaustive] | { kind: GlyphImageKind, left: i32,
 fonts::GlyphImageKind | enum [non_exhaustive] | { Mask, Color }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
 formats | mod | 
-formats::Format | enum [non_exhaustive] | { Epub, Aozora, Html, Markdown, Fb2, Mobi, Kfx, Pdb, Pdf }
+formats::Format | enum [non_exhaustive] | { Epub, Aozora, Html, Markdown, Fb2, Mobi, Kfx, Pdb, Pdf, Cbz, Cb7, Cbt, Mhtml, Warc, Webpub, Fbz, Rst, Org, AsciiDoc, Tex, Rtf, Docx, Odt, Xps, Zip }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    .from_path:fn(path: &Path) -> Result<Format>
+    .from_extension:fn(extension: &str) -> Result<Format>
 formats::MarkupKind | enum [non_exhaustive] | { RestructuredText, Org, AsciiDoc, Tex }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
 formats::decode_text_bytes | function | fn(bytes: &[u8]) -> String

@@ -11,7 +11,9 @@
 // engine registers the embedded fonts of a book from any of them when it
 // first lays the book out.
 pub use crate::aozora::{decode_text_bytes, open_aozora, parse_aozora_text};
-use crate::book::{Book, Chapter, Error, Metadata, PageProgressionDirection, Result, TocEntry};
+use crate::book::{
+    Book, Chapter, Error, Metadata, OpenOptions, PageProgressionDirection, Result, TocEntry,
+};
 pub use crate::comic::{open_cbt, parse_cbt_book};
 pub use crate::documents::{open_docx, open_odt, open_rtf, open_xps};
 pub use crate::epub::{list_renditions, open_epub_bytes, open_with_options};
@@ -68,10 +70,10 @@ fn read_capped(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// The format of a book held in memory, for [`Engine::open_bytes`].
+/// The format of a book.
 ///
-/// A file path says its format by its extension; bytes in memory do not,
-/// so the caller says it.
+/// A file path says its format by its extension ([`Format::from_path`]);
+/// bytes in memory do not, so the caller says it ([`Engine::open_bytes`]).
 ///
 /// [`Engine::open_bytes`]: crate::Engine::open_bytes
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -95,6 +97,158 @@ pub enum Format {
     Pdb,
     /// PDF.
     Pdf,
+    /// A zip of comic pages (CBZ).
+    Cbz,
+    /// A 7-zip of comic pages (CB7).
+    Cb7,
+    /// A tar of comic pages (CBT), plain or gzipped.
+    Cbt,
+    /// An MHTML web archive.
+    Mhtml,
+    /// A WARC web archive, plain or gzipped.
+    Warc,
+    /// A Readium Web Publication (`.webpub`).
+    Webpub,
+    /// A zipped FictionBook 2 (`.fbz`).
+    Fbz,
+    /// reStructuredText.
+    Rst,
+    /// Org mode.
+    Org,
+    /// AsciiDoc.
+    AsciiDoc,
+    /// TeX and LaTeX.
+    Tex,
+    /// Rich Text Format.
+    Rtf,
+    /// Word (`.docx`).
+    Docx,
+    /// OpenDocument text (`.odt`).
+    Odt,
+    /// XML Paper Specification (`.xps`, `.oxps`).
+    Xps,
+    /// A plain `.zip`: an EPUB, Aozora text with illustrations, comic
+    /// pages or one text file. Which one it is, is decided when the file is
+    /// opened.
+    Zip,
+}
+
+impl Format {
+    /// The format a file name says it has, from its extension and name only.
+    /// The file is not read, and need not exist.
+    ///
+    /// An extension this crate does not know, and one it knows but does not
+    /// support (DjVu, CBR, CHM, LIT and DRM wrappers), is an
+    /// [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported) error, never
+    /// a guess that the file is an EPUB.
+    pub fn from_path(path: &Path) -> Result<Format> {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if name.ends_with(".warc.gz") {
+            return Ok(Format::Warc);
+        }
+        if name.ends_with(".cbt.gz") || name.ends_with(".tar.gz") {
+            return Ok(Format::Cbt);
+        }
+        match path.extension() {
+            Some(extension) => Format::from_extension(&extension.to_string_lossy()),
+            None => Err(Error::unsupported("file without an extension")),
+        }
+    }
+
+    /// The format an extension says, without the dot and in any case
+    /// (`"epub"`, `"EPUB"`). See [`Format::from_path`] for the errors.
+    pub fn from_extension(extension: &str) -> Result<Format> {
+        let extension = extension.trim_start_matches('.').to_ascii_lowercase();
+        Ok(match extension.as_str() {
+            "epub" | "kepub" | "ibooks" => Format::Epub,
+            "txt" | "text" => Format::Aozora,
+            "html" | "htm" | "xhtml" => Format::Html,
+            "md" | "markdown" => Format::Markdown,
+            "fb2" => Format::Fb2,
+            "fbz" => Format::Fbz,
+            "mobi" | "azw" | "azw3" | "prc" => Format::Mobi,
+            "kfx" | "azw8" | "kfx-zip" => Format::Kfx,
+            "pdb" => Format::Pdb,
+            "pdf" => Format::Pdf,
+            "cbz" => Format::Cbz,
+            "cb7" | "7z" => Format::Cb7,
+            "cbt" | "tar" => Format::Cbt,
+            "mhtml" | "mht" => Format::Mhtml,
+            "warc" => Format::Warc,
+            "webpub" => Format::Webpub,
+            "rst" => Format::Rst,
+            "org" => Format::Org,
+            "adoc" | "asciidoc" => Format::AsciiDoc,
+            "tex" | "latex" => Format::Tex,
+            "rtf" => Format::Rtf,
+            "docx" => Format::Docx,
+            "odt" => Format::Odt,
+            "xps" | "oxps" => Format::Xps,
+            "zip" => Format::Zip,
+            // DjVu は、解析器の保守の状況から対応を外した。
+            "djvu" | "djv" => return Err(Error::unsupported("djvu format")),
+            // CBR（RAR の漫画）は、解析器の保守の状況と上限の問題から対応を外した。
+            "cbr" | "rar" => return Err(Error::unsupported("cbr format")),
+            // Microsoft Compiled HTML Help: the LZX-compressed container has
+            // no reader with a clear provenance; see docs/epub-coverage.md.
+            "chm" => return Err(Error::unsupported("chm format")),
+            // Microsoft Reader LIT: not supported by policy.
+            "lit" => return Err(Error::unsupported("lit format")),
+            // iBooks Author project: a proprietary layout document, not a
+            // reading format. The exported `.ibooks` package is an EPUB.
+            "iba" => return Err(Error::unsupported("iba format")),
+            // DRM wrappers and proprietary containers with no DRM-free
+            // reading path in this core.
+            "azw4" | "azw1" | "tpz" | "topaz" | "acsm" | "lrf" | "cba" | "cbc" => {
+                return Err(Error::unsupported("drm or proprietary ebook format"))
+            }
+            _ => return Err(Error::unsupported("unknown file extension")),
+        })
+    }
+}
+
+/// Open the file at `path` as `format`. A plain `.zip` is told apart here:
+/// an EPUB renamed `.zip` still opens as an EPUB.
+pub(crate) fn open_path(path: &Path, format: Format, options: &OpenOptions) -> Result<Book> {
+    match format {
+        Format::Epub => crate::epub::open_epub_path(path, options),
+        Format::Zip => {
+            let file = std::io::BufReader::new(std::fs::File::open(path)?);
+            let Ok(mut zip) = zip::ZipArchive::new(file) else {
+                return open_zip_book(path);
+            };
+            match classify_archive(&mut zip)? {
+                ArchiveKind::Epub => crate::epub::open_epub_path(path, options),
+                ArchiveKind::Zip(kind) => open_zip_kind(path, zip, kind),
+            }
+        }
+        Format::Aozora => open_aozora(path),
+        Format::Html => open_html(path),
+        Format::Markdown => open_markdown(path),
+        Format::Fb2 => open_fb2(path),
+        Format::Fbz => open_fbz(path),
+        Format::Mobi => open_mobi(path),
+        Format::Kfx => open_kfx(path),
+        Format::Pdb => open_pdb(path),
+        Format::Pdf => open_pdf(path),
+        Format::Cbz => crate::comic::open_cbz(path),
+        Format::Cb7 => crate::comic::open_cb7(path),
+        Format::Cbt => open_cbt(path),
+        Format::Mhtml => open_mhtml(path),
+        Format::Warc => open_warc(path),
+        Format::Webpub => open_webpub(path),
+        Format::Rst => open_markup(path, MarkupKind::RestructuredText),
+        Format::Org => open_markup(path, MarkupKind::Org),
+        Format::AsciiDoc => open_markup(path, MarkupKind::AsciiDoc),
+        Format::Tex => open_markup(path, MarkupKind::Tex),
+        Format::Rtf => open_rtf(path),
+        Format::Docx => open_docx(path),
+        Format::Odt => open_odt(path),
+        Format::Xps => open_xps(path),
+    }
 }
 
 /// Open a book from bytes in memory. See [`Engine::open_bytes`].
@@ -148,6 +302,10 @@ pub(crate) fn open_bytes_within(bytes: &[u8], format: Format, max_text_bytes: u6
             }
             parse_pdf_book(bytes, Path::new(""))
         }
+        // The other formats are read from a file, not from memory.
+        _ => Err(Error::unsupported(
+            "this format opens only from a path; use Engine::open_book",
+        )),
     })
 }
 
