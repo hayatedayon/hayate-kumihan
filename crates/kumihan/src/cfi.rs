@@ -1194,6 +1194,109 @@ mod tests {
         }
     }
 
+    /// 罫線（`<hr>`）のまわりの本。期待する CFI は、EPUB CFI の決まりどおりに XHTML の木から
+    /// 手で数えた値（`body` は `html` の 2 番目の要素なので `/4`、要素の子は偶数、文字の節は
+    /// `/1`・`/3`…）。位置の数え方（core の文字数）から作った値ではない。
+    fn book_with_rules() -> Book {
+        let chapter = |xhtml: &str, spine_index: usize, idref: &str| Chapter {
+            href: format!("OEBPS/{idref}.xhtml"),
+            xhtml: xhtml.to_string(),
+            linear: true,
+            spine_index,
+            idref: Some(idref.to_string()),
+            ..Default::default()
+        };
+        let head = "<head><title>x</title></head>";
+        Book {
+            chapters: vec![
+                chapter(
+                    &format!("<html>{head}<body><p>あいう</p><hr/><p>えおか</p></body></html>"),
+                    0,
+                    "a",
+                ),
+                chapter(
+                    &format!("<html>{head}<body><p>す</p><hr/><hr/><p>た</p></body></html>"),
+                    1,
+                    "b",
+                ),
+                chapter(
+                    &format!("<html>{head}<body><p>の<hr/>ひ</p></body></html>"),
+                    2,
+                    "c",
+                ),
+                chapter(
+                    &format!("<html>{head}<body><hr/><p>き</p></body></html>"),
+                    3,
+                    "d",
+                ),
+            ],
+            spine_cfi_step: 6,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cfi_around_an_hr_follows_the_dom() {
+        let book = book_with_rules();
+        // (章, 字, core の位置, 期待する CFI)
+        let cases = [
+            (0, 'あ', 0, "epubcfi(/6/2[a]!/4/2/1:0)"),
+            (0, 'う', 2, "epubcfi(/6/2[a]!/4/2/1:2)"),
+            (0, 'え', 4, "epubcfi(/6/2[a]!/4/6/1:0)"),
+            (0, 'か', 6, "epubcfi(/6/2[a]!/4/6/1:2)"),
+            (1, 'す', 0, "epubcfi(/6/4[b]!/4/2/1:0)"),
+            (1, 'た', 2, "epubcfi(/6/4[b]!/4/8/1:0)"),
+            (2, 'の', 0, "epubcfi(/6/6[c]!/4/2/1:0)"),
+            (2, 'ひ', 1, "epubcfi(/6/6[c]!/4/2/3:0)"),
+            (3, 'き', 0, "epubcfi(/6/8[d]!/4/4/1:0)"),
+        ];
+        for (chapter, ch, offset, expected) in cases {
+            let plain: Vec<char> = chapter_plain_text(&book.chapters[chapter])
+                .chars()
+                .collect();
+            assert_eq!(plain[offset], ch, "章 {chapter} の {offset} 字目");
+            assert_eq!(
+                cfi_for_position(&book, chapter, CharOffset(offset)).as_deref(),
+                Some(expected),
+                "{ch}"
+            );
+            assert_eq!(
+                resolve_cfi(&book, expected),
+                Some(BookPosition {
+                    chapter_index: chapter,
+                    char_offset: CharOffset(offset)
+                }),
+                "{expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cfi_made_before_hr_added_no_characters_still_resolves() {
+        // 罫線が字を足していたころは、罫線より後ろの字の CFI が、どれも本文の端
+        // （`/4/6/1:3`）になっていた。その形の CFI は、今も落ちずに、CFI が指す本文の位置に解ける。
+        let book = book_with_rules();
+        assert_eq!(
+            resolve_cfi(&book, "epubcfi(/6/2[a]!/4/6/1:3)"),
+            Some(BookPosition {
+                chapter_index: 0,
+                char_offset: CharOffset(7)
+            })
+        );
+        for old in [
+            "epubcfi(/6/4[b]!/4/8/1:3)",
+            "epubcfi(/6/6[c]!/4/2/3:2)",
+            "epubcfi(/6/8[d]!/4/4/1:3)",
+            "epubcfi(/6/2[a]!/4/6/1:99)",
+        ] {
+            let resolved = resolve_cfi(&book, old).expect(old);
+            let end = chapter_plain_text(&book.chapters[resolved.chapter_index])
+                .chars()
+                .count();
+            assert!(resolved.char_offset.get() <= end, "{old}");
+        }
+    }
+
     #[test]
     fn cfi_text_assertion_roundtrips_and_relocates() {
         let book = book();

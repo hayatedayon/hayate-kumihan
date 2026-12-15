@@ -777,8 +777,7 @@ const MAX_TOTAL_FONT_BYTES: usize = 128 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES: usize = 768 * 1024 * 1024;
 /// 章ごとに持つ CSS（`<link>` と `<style>` をつないだもの）の合計と、章が読む CSS ファイルの
 /// 合計の上限。章は最大 5000 あり、1 つの CSS（最大 16 MiB）を全章から読めるので、
-/// 上限が無いと章の数 × 16 MiB を確保する。手元の見本 12 冊では、章ごとの CSS の合計が
-/// 最大 1.6 MB だった。
+/// 上限が無いと章の数 × 16 MiB を確保する。
 const MAX_TOTAL_CHAPTER_CSS_BYTES: usize = 64 * 1024 * 1024;
 /// CB7（7z）の展開器が使うメモリ（辞書・モデル・ヘッダーの buffer）の上限（KiB）。
 /// 7-Zip の既定から最大圧縮までの LZMA2 の辞書は 16〜64 MiB なので、256 MiB に十分収まる。
@@ -4069,6 +4068,16 @@ impl Inline {
     }
 }
 
+/// The empty text an `<hr>` leaves in its block (see `parse_chapter`).
+pub(crate) fn is_rule_mark(inline: &Inline) -> bool {
+    matches!(inline, Inline::Text { text, ctx, .. }
+        if text.is_empty() && ctx.path.last().is_some_and(|e| e.tag == "hr"))
+}
+
+fn is_blank_text(inline: &Inline) -> bool {
+    matches!(inline, Inline::Text { text, .. } if text.trim().is_empty())
+}
+
 /// Characters counted in plain text: everything except `\n`/`\r`/`\t`.
 pub fn plain_char_count(s: &str) -> usize {
     s.chars()
@@ -4087,6 +4096,8 @@ fn plain_text_of(s: &str) -> String {
 #[non_exhaustive]
 pub struct Block {
     /// Lower-cased tag name (`p`, `h1`, `div`, ...; `body` for loose text).
+    /// `hr` is a thematic break between blocks: its one inline is an empty
+    /// text, so the block adds no character to the chapter text.
     pub tag: String,
     pub class: Option<String>,
     /// Ancestor chain including this block element (last entry), for
@@ -5366,6 +5377,8 @@ fn parse_chapter_inner(xhtml: &str, chapter_href: &str, opts: ParseChapterOpts) 
     // (types, tag, id, block index, inline index)
     type SemanticMark = (Vec<String>, String, Option<String>, usize, usize);
     let mut semantic_marks: Vec<SemanticMark> = Vec::new();
+    // Blocks that hold only an `<hr>` mark, in order.
+    let mut rule_blocks: Vec<usize> = Vec::new();
 
     let flush = |blocks: &mut Vec<Block>,
                  tag: &str,
@@ -5764,18 +5777,44 @@ fn parse_chapter_inner(xhtml: &str, chapter_href: &str, opts: ParseChapterOpts) 
             }
             "br" => current.push(Inline::Break { char_offset: 0 }),
             "hr" => {
-                // Thematic break: a centred rule line as text, so
-                // it survives every renderer and plain-text export.
+                // Thematic break. The inline is an empty text that marks the
+                // place: the layout draws the rule from the element's style,
+                // and it adds no character (not even a block separator) to
+                // the chapter text, so offsets are the same with or without
+                // it. Between blocks the mark gets a block of its own, so the
+                // rule takes the element's margins; inside running text it
+                // stays in the block, so the text around it is not split.
+                let alone = current.iter().all(is_blank_text);
+                if alone {
+                    flush(&mut blocks, &cur_tag, &cur_class, &cur_path, &mut current);
+                }
                 let mut ctx = context(&stack, chapter_href);
                 if opts.build_blocks {
                     ctx.path.push(elem.clone());
                 }
+                let rule_path = ctx.path.clone();
                 current.push(Inline::Text {
-                    text: "＊　＊　＊".to_string(),
+                    text: String::new(),
                     ctx,
                     char_offset: 0,
                 });
-                current.push(Inline::Break { char_offset: 0 });
+                if alone {
+                    // The element's own `id` points at its block, not at the
+                    // blank text before it.
+                    if let (Some(id), Some(mark)) = (tag_attr(tag, "id"), anchor_marks.last_mut()) {
+                        if mark.0 == id {
+                            *mark = (id, blocks.len(), 0);
+                        }
+                    }
+                    rule_blocks.push(blocks.len());
+                    flush(
+                        &mut blocks,
+                        "hr",
+                        &tag_attr(tag, "class"),
+                        &rule_path,
+                        &mut current,
+                    );
+                }
             }
             "wbr" => {
                 // Break opportunity: zero-width space, which the
@@ -5992,6 +6031,29 @@ fn parse_chapter_inner(xhtml: &str, chapter_href: &str, opts: ParseChapterOpts) 
         pos_at.push(positions);
     }
 
+    // A rule between blocks has no character of its own: a position on it
+    // is where the text after it starts, as for the rule's own place on the
+    // page. (With nothing after it, it stays at the end.)
+    {
+        let mut pending = rule_blocks.iter().rev().peekable();
+        let mut next_start: Option<usize> = None;
+        for idx in (0..blocks.len()).rev() {
+            if has_content(&blocks[idx]) {
+                next_start = pos_at[idx].first().copied();
+            } else if pending.peek().is_some_and(|&&b| b == idx) {
+                pending.next();
+                if let Some(start) = next_start {
+                    pos_at[idx].iter_mut().for_each(|p| *p = start);
+                    for inline in &mut blocks[idx].inlines {
+                        if let Inline::Text { char_offset, .. } = inline {
+                            *char_offset = start;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut anchors = HashMap::new();
     for (id, block_idx, inline_idx) in anchor_marks {
         let offset = pos_at
@@ -6040,7 +6102,7 @@ fn parse_chapter_inner(xhtml: &str, chapter_href: &str, opts: ParseChapterOpts) 
     };
 
     if opts.build_blocks {
-        blocks.retain(|b| has_content(b));
+        blocks.retain(|b| has_content(b) || b.inlines.iter().any(is_rule_mark));
     } else {
         blocks.clear();
     }
@@ -6287,6 +6349,35 @@ mod tests {
             .unwrap();
         assert_eq!(ruby.char_offset(), 6);
         assert_eq!(ruby.char_len(), 2);
+    }
+
+    #[test]
+    fn hr_adds_no_characters_and_its_anchor_is_where_the_text_after_it_starts() {
+        let xhtml =
+            "<html><body><p>前</p>\n<hr id=\"a\"/>\n<p id=\"b\">後</p><hr id=\"c\"/></body></html>";
+        let parsed = parse_chapter(xhtml, "c.xhtml");
+        assert_eq!(parsed.plain_text, "前\n後");
+        // 罫線の前の字は 0、後ろの字は 2（段落の区切りの改行 1 つ分だけ）。
+        assert_eq!(parsed.anchors.get("a"), Some(&2));
+        assert_eq!(parsed.anchors.get("b"), Some(&2));
+        // 後ろに本文が無い罫線は、本文の終わりを指す。
+        assert_eq!(parsed.anchors.get("c"), Some(&3));
+        let tags: Vec<&str> = parsed.blocks.iter().map(|b| b.tag.as_str()).collect();
+        assert_eq!(tags, ["p", "hr", "p", "hr"]);
+        let rule = &parsed.blocks[1];
+        assert_eq!(rule.inlines.len(), 1);
+        assert!(is_rule_mark(&rule.inlines[0]));
+        assert_eq!(rule.inlines[0].char_len(), 0);
+        assert_eq!(rule.path.last().map(|e| e.tag.as_str()), Some("hr"));
+        assert_eq!(parse_chapter_anchors(xhtml, "c.xhtml"), parsed.anchors);
+        // 段落の中の罫線は、段落を分けず、字も足さない。
+        let inner = parse_chapter(
+            "<html><body><p id=\"p\">前<hr id=\"h\"/>後</p></body></html>",
+            "c.xhtml",
+        );
+        assert_eq!(inner.plain_text, "前後");
+        assert_eq!(inner.anchors.get("h"), Some(&1));
+        assert_eq!(inner.blocks.len(), 1);
     }
 
     #[test]

@@ -27,8 +27,10 @@ use crate::{Color, LayoutSettings};
 /// word grouping and quotation marks), and to 4 when the keys became stable.
 /// The keys used the standard library's `DefaultHasher` (whose algorithm is
 /// not promised) and walked the images in a `HashMap`'s order, so one book
-/// could give different keys.
-pub const PAGINATION_CACHE_VERSION: u32 = 4;
+/// could give different keys. To 5 when a rule (`<hr>`), a small image in a
+/// line and the choice of a later `font-family` entry changed where pages
+/// break and what they hold.
+pub const PAGINATION_CACHE_VERSION: u32 = 5;
 
 /// FNV-1a over 64 bits, fed through explicit methods.
 ///
@@ -508,7 +510,7 @@ mod tests {
     /// 版 1 と版 2 の記録は読まない。
     #[test]
     fn a_cache_from_a_previous_version_is_not_reused() {
-        for old in [1, 2, 3] {
+        for old in [1, 2, 3, 4] {
             let text = format!(
                 "hayate-pagination-cache {old}\nbook 0000000000000000\nsettings 0000000000000000\npages 0\n"
             );
@@ -517,6 +519,6 @@ mod tests {
                 Err(CacheError::UnsupportedVersion(old))
             );
         }
-        assert_eq!(PAGINATION_CACHE_VERSION, 4);
+        assert_eq!(PAGINATION_CACHE_VERSION, 5);
     }
 }

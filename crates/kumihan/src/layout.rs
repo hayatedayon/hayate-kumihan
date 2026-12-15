@@ -202,11 +202,31 @@ enum Item {
         sideways: bool,
         color: [u8; 4],
     },
-    /// Inline image marker (`list-style-image`), sized to the
-    /// font size; annotation only, never plain text.
+    /// An image in the line: a list marker (`list-style-image`) or a small
+    /// `<img>` that sits in the text. Never plain text, so it takes no
+    /// character position.
     InlineImage {
         image: ImageHandle,
-        size: f32,
+        /// Drawn size.
+        width: f32,
+        height: f32,
+        /// Space the image takes along the line (a marker leaves a gap after it).
+        advance: f32,
+        /// Size across the line: the height in horizontal text, the width in vertical text.
+        cross: f32,
+        /// `Some(rise)`: the bottom edge sits `rise` above the baseline
+        /// (`vertical-align`). `None`: centred on the line (a marker).
+        lift: Option<f32>,
+        /// Source and `alt` for the placed image; `None` for a marker.
+        meta: Option<Box<ImageMeta>>,
+    },
+    /// `<hr>`: a rule across the line (a column's length in vertical
+    /// text). It takes no width of its own, so the line holds nothing
+    /// else; `length` shortens it, centred, when the element sets a width.
+    Rule {
+        thickness: f32,
+        color: [u8; 4],
+        length: Option<f32>,
     },
     /// Alignment change at a block boundary inside a merged
     /// multi-column segment; consumed by the line breaker.
@@ -243,7 +263,7 @@ impl Item {
                 .map(|r| r.iter().map(|g| g.advance).sum::<f32>())
                 .fold(0.0, f32::max),
             Item::Math { advance, .. } => *advance,
-            Item::InlineImage { size, .. } => *size * 1.2,
+            Item::InlineImage { advance, .. } => *advance,
             Item::Indent(px) | Item::Space(px) => *px,
             Item::Hyphen { glyph, active } => {
                 if *active {
@@ -252,7 +272,7 @@ impl Item {
                     0.0
                 }
             }
-            Item::Break | Item::CellEnd { .. } | Item::AlignChange(_) => 0.0,
+            Item::Break | Item::CellEnd { .. } | Item::AlignChange(_) | Item::Rule { .. } => 0.0,
         }
     }
     fn first_char(&self) -> Option<char> {
@@ -526,6 +546,10 @@ struct RunStyle {
     /// entry, or the reader font).
     unicode_ranges: Vec<(u32, u32)>,
     fallback_family: FamilyChoice,
+    /// The `font-family` entries after the first, in order. When the first
+    /// family is not installed, the first of these that is installed (or a
+    /// generic family) is used (see `Shaper::usable_family`).
+    family_rest: Vec<FamilyChoice>,
     weight: u16,
     italic: bool,
     color: [u8; 4],
@@ -566,6 +590,10 @@ struct RunStyle {
     /// annotations so they never pollute char ranges/search.
     annotation: bool,
 }
+
+/// How many `font-family` entries after the first are kept to look for an
+/// installed one.
+const MAX_FAMILY_CANDIDATES: usize = 8;
 
 #[derive(Clone)]
 enum FamilyChoice {
@@ -616,6 +644,12 @@ impl RunStyle {
         };
         let (family, unicode_ranges) = pick(families.first().copied());
         let (fallback_family, _) = pick(families.get(1).copied());
+        let family_rest: Vec<FamilyChoice> = families
+            .iter()
+            .skip(1)
+            .take(MAX_FAMILY_CANDIDATES)
+            .map(|name| pick(Some(name)).0)
+            .collect();
         // Theme colour: overrides CSS when asked, otherwise only
         // replaces the unset default (link colour etc. survive).
         let mut color = match settings.text_color {
@@ -643,6 +677,7 @@ impl RunStyle {
             family,
             unicode_ranges,
             fallback_family,
+            family_rest,
             weight,
             italic,
             color,
@@ -891,11 +926,51 @@ struct Shaper<'a> {
     fs: &'a mut FontSystem,
     /// 再利用する整形バッファ。再帰呼び出し時は一時的に取り出して戻す。
     buffer: Option<Buffer>,
+    /// 字体の名前（小文字）が、字体の一覧にあるか。
+    installed: HashMap<String, bool>,
 }
 
 impl<'a> Shaper<'a> {
     fn new(fs: &'a mut FontSystem) -> Self {
-        Self { fs, buffer: None }
+        Self {
+            fs,
+            buffer: None,
+            installed: HashMap::new(),
+        }
+    }
+
+    /// 字体の名前の字体が、字体の一覧にあるか。
+    fn is_installed(&mut self, name: &str) -> bool {
+        let key = name.to_ascii_lowercase();
+        if let Some(&known) = self.installed.get(&key) {
+            return known;
+        }
+        let found = self.fs.db().faces().any(|face| {
+            face.families
+                .iter()
+                .any(|(family, _)| family.eq_ignore_ascii_case(name))
+        });
+        self.installed.insert(key, found);
+        found
+    }
+
+    /// `font-family` の先頭から見て、使える最初の字体か総称。先頭の字体が無いときは、
+    /// 後ろの字体のうち、ある字体か総称（`monospace` など）を使う。どれも無ければ先頭のまま
+    /// にして、あとは cosmic-text の代替に任せる。
+    fn usable_family<'s>(&mut self, style: &'s RunStyle) -> &'s FamilyChoice {
+        let FamilyChoice::Name(first) = &style.family else {
+            return &style.family;
+        };
+        if self.is_installed(first) {
+            return &style.family;
+        }
+        for candidate in &style.family_rest {
+            match candidate {
+                FamilyChoice::Name(name) if !self.is_installed(name) => continue,
+                other => return other,
+            }
+        }
+        &style.family
     }
 }
 
@@ -977,7 +1052,7 @@ impl Shaper<'_> {
                 buf
             }
         };
-        let family = match &style.family {
+        let family = match self.usable_family(style) {
             FamilyChoice::Name(name) => Family::Name(name),
             FamilyChoice::Serif => Family::Serif,
             FamilyChoice::SansSerif => Family::SansSerif,
@@ -2397,7 +2472,7 @@ const MAX_IMAGE_ALLOC: u64 = 128 * 1024 * 1024;
 /// 1 回の組版（1 章分）で復号する画像の画素データ（RGBA）の合計の上限。
 /// 1 枚ごとの上限（128 MiB）だけでは、小さい PNG を多数並べた章で合計が数 GB になる。
 /// 超える画像は、復号せずに捨てる（その画像だけが出ず、章と本は組める）。
-/// 手元の見本 12 冊で、本全体の復号後の合計は最大 439 MiB（164 枚の挿絵を持つ本）だった。
+/// RGBA は 1 画素 4 バイトなので、512 MiB は 1600×1200 画素の画像で約 70 枚分。
 pub(crate) const MAX_DECODED_IMAGE_BYTES: usize = 512 * 1024 * 1024;
 /// 本 1 冊を 1 回の `layout` で組むときの、復号した画素データの合計の上限。章ごとの上限だけでは、
 /// 章の数だけ上限まで使えるので、章をまたぐ合計にも上限を置く（超えた後の章の画像は描かない）。
@@ -4430,6 +4505,57 @@ fn resolve_cached(
     style
 }
 
+/// The size of a line of the book's text: what an image has to fit to sit in the text.
+#[derive(Clone, Copy)]
+struct LineExtent {
+    /// The line advance (across the line).
+    pitch: f32,
+    /// The length of a line (along the line).
+    length: f32,
+}
+
+/// The size an `<img>` takes when it sits in the line of text, or `None` when it keeps its own
+/// block: with an effect that needs its own box (`object-fit`, a transform, a shadow, ...), or too big
+/// for a line. The size is the CSS size, else the intrinsic size scaled to the one CSS length.
+fn small_inline_image(
+    image: &ImageHandle,
+    style: &ComputedStyle,
+    vertical: bool,
+    line: LineExtent,
+) -> Option<(f32, f32, f32)> {
+    if style.object_fit.is_some()
+        || style.aspect_ratio.is_some()
+        || style.position != Position::Static
+        || style.border_radius > 0.0
+        || !style.box_shadow.is_empty()
+        || !style.transform.is_empty()
+        || style.clip_path.is_some()
+        || !style.filter.is_empty()
+        || style.mix_blend_mode.is_some()
+        || style.mask_gradient.is_some()
+    {
+        return None;
+    }
+    let (iw, ih) = (image.width() as f32, image.height() as f32);
+    if iw < 1.0 || ih < 1.0 {
+        return None;
+    }
+    let (w, h) = match (style.width, style.height) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, ih * w / iw),
+        (None, Some(h)) => (iw * h / ih, h),
+        (None, None) => (iw, ih),
+    };
+    if !(w > 0.0 && h > 0.0) {
+        return None;
+    }
+    let (along, cross) = if vertical { (h, w) } else { (w, h) };
+    if cross > line.pitch || along > line.length {
+        return None;
+    }
+    Some((w, h, style.baseline_shift * style.font_size))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn chapter_segments(
     shaper: &mut Shaper,
@@ -4443,6 +4569,7 @@ fn chapter_segments(
     vertical: bool,
     image_cache: &mut HashMap<String, Option<ImageHandle>>,
     svg_fonts: &mut SvgFontCache,
+    line: LineExtent,
 ) -> Vec<Segment> {
     let mut segments = Vec::new();
     // 計算済みスタイルは Rc で共有し、ヒット時のパス複製と構造体複製を避ける。
@@ -4515,7 +4642,7 @@ fn chapter_segments(
         // counts as set when non-zero).
         let indent = if let Some(px) = block_style.text_indent {
             px
-        } else if block.is_heading() || block.tag == "tr" {
+        } else if block.is_heading() || block.tag == "tr" || block.tag == "hr" {
             0.0
         } else {
             block_style.font_size
@@ -4580,9 +4707,15 @@ fn chapter_segments(
                 .as_deref()
                 .and_then(|url| resolve_image_url(url, book, image_cache));
             if let Some(image) = marker_image {
+                let size = block_style.font_size * 0.9;
                 items.push(Item::InlineImage {
                     image,
-                    size: block_style.font_size * 0.9,
+                    width: size,
+                    height: size,
+                    advance: size * 1.2,
+                    cross: size,
+                    lift: None,
+                    meta: None,
                 });
             } else if vertical && marker.len() > 1 {
                 let mut item = shaper.shape_tcy(&marker, block_style.font_size, &run, 0);
@@ -4610,6 +4743,10 @@ fn chapter_segments(
         let mut block_radius = 0.0f32;
         let mut box_style_rc: Option<std::rc::Rc<ComputedStyle>> = None;
         for depth in 1..=block.path.len() {
+            // A rule draws its own border and background as the line.
+            if block.tag == "hr" && depth == block.path.len() {
+                break;
+            }
             let st = std::rc::Rc::clone(&chain[depth - 1].1);
             if st.background_color.is_some() {
                 block_background = st.background_color;
@@ -4627,9 +4764,11 @@ fn chapter_segments(
                 box_style_rc = Some(st);
             }
         }
-        let box_style: Option<Box<ComputedStyle>> = box_style_rc
-            .map(|st| Box::new((*st).clone()))
-            .or_else(|| style_has_box(&block_style).then(|| Box::new((*block_style).clone())));
+        let box_style: Option<Box<ComputedStyle>> =
+            box_style_rc.map(|st| Box::new((*st).clone())).or_else(|| {
+                (block.tag != "hr" && style_has_box(&block_style))
+                    .then(|| Box::new((*block_style).clone()))
+            });
         let first_line_style = if !has_first_line {
             None
         } else if let Some(cached) = first_line_cache.get(block.path.as_slice()) {
@@ -4725,6 +4864,7 @@ fn chapter_segments(
                         | Item::VerticalRun(_)
                         | Item::Warichu { .. }
                         | Item::CellEnd { .. }
+                        | Item::Rule { .. }
                 )
             });
             if meaningful {
@@ -4855,6 +4995,12 @@ fn chapter_segments(
         // 1 つのブロックが作る項目の数にも、表示項目の上限と同じ値を置く（組版の呼び出し全体の
         // 上限は、ブロックの間でしか調べないので、1 つの段落の中では効かない）。
         let block_item_limit = max_display_items();
+        // 文字のある段落の中の小さい画像は、行の中に置く。
+        let block_has_text = block.inlines.iter().any(|i| match i {
+            Inline::Text { text, .. } => !text.trim().is_empty(),
+            Inline::Ruby { .. } | Inline::Math { .. } => true,
+            _ => false,
+        });
         for (inline_index, inline) in block.inlines.iter().enumerate() {
             ws_carry_update(&mut ws_carry, inline);
             if content_replacement.is_some() {
@@ -4863,6 +5009,26 @@ fn chapter_segments(
             if items.len() >= block_item_limit {
                 note_cut(LayoutCeiling::BlockItems(block_item_limit));
                 break;
+            }
+            // `<hr>`: 前までの本文を 1 つの区間にして、罫線だけの区間を足す。
+            if crate::epub::is_rule_mark(inline) {
+                ws_carry = whitespace::Carry::LINE_START;
+                if let Inline::Text { ctx, .. } = inline {
+                    let rule_style = resolve_cached(
+                        &mut style_cache,
+                        css,
+                        resolve_ctx,
+                        &root_default,
+                        &ctx.path,
+                    );
+                    if !(rule_style.display_none || rule_style.visibility_hidden) {
+                        flush_text(&mut segments, &mut items);
+                        items.extend(rule_item(&rule_style, settings, font_aliases, vertical));
+                        items.push(Item::Break);
+                        flush_text(&mut segments, &mut items);
+                    }
+                }
+                continue;
             }
             match inline {
                 Inline::Text {
@@ -5357,6 +5523,25 @@ fn chapter_segments(
                         } else {
                             block_style.float
                         };
+                        let in_line = (block_has_text && !is_svg_markup && float == Float::None)
+                            .then(|| small_inline_image(&img, &img_style, vertical, line))
+                            .flatten();
+                        if let Some((width, height, rise)) = in_line {
+                            items.push(Item::InlineImage {
+                                image: img,
+                                width,
+                                height,
+                                advance: if vertical { height } else { width },
+                                cross: if vertical { width } else { height },
+                                lift: Some(rise),
+                                meta: Some(Box::new(ImageMeta {
+                                    href: Some(src.clone()),
+                                    alt,
+                                    crop: None,
+                                })),
+                            });
+                            continue;
+                        }
                         flush_text(&mut segments, &mut items);
                         segments.push(Segment::Image {
                             image: img,
@@ -5464,6 +5649,64 @@ fn chapter_segments(
     }
     segments.append(&mut deferred_caption);
     segments
+}
+
+/// The rule an `<hr>` draws, from its computed style: the widest border
+/// side, else a background of the element's own thickness (`border: 0;
+/// height: 2px; background: …`). `None` when the style draws nothing
+/// (`border: none`, `display: none` is dropped earlier). The colour is the
+/// border's, or the text colour when the border sets none; the reader's
+/// theme colour replaces both when it overrides the book's colours.
+fn rule_item(
+    style: &ComputedStyle,
+    settings: &LayoutSettings,
+    font_aliases: &[FontAlias],
+    vertical: bool,
+) -> Option<Item> {
+    let text = RunStyle::from_computed(style, settings, font_aliases).color;
+    let theme = settings.override_css_color && settings.text_color.is_some();
+    let with_opacity = |mut c: [u8; 4]| {
+        c[3] = (f32::from(c[3]) * style.opacity.clamp(0.0, 1.0)) as u8;
+        c
+    };
+    let mut best: Option<(f32, [u8; 4])> = None;
+    for side in 0..4 {
+        let width = style.border_widths[side];
+        if width <= 0.0
+            || matches!(
+                style.border_styles[side].as_deref(),
+                Some("none" | "hidden")
+            )
+        {
+            continue;
+        }
+        if best.is_some_and(|(w, _)| w >= width) {
+            continue;
+        }
+        let color = match style.border_colors[side].or(style.border_color) {
+            Some(c) if !theme => with_opacity(c),
+            _ => text,
+        };
+        best = Some((width, color));
+    }
+    let (across, along) = if vertical {
+        (style.width, style.height)
+    } else {
+        (style.height, style.width)
+    };
+    if best.is_none() {
+        if let (Some(bg), Some(thickness)) = (style.background_color, across) {
+            if thickness > 0.0 {
+                best = Some((thickness, if theme { text } else { with_opacity(bg) }));
+            }
+        }
+    }
+    let (thickness, color) = best?;
+    Some(Item::Rule {
+        thickness: thickness.min(settings.font_size * 4.0),
+        color,
+        length: along.filter(|l| *l > 0.0),
+    })
 }
 
 struct Line {
@@ -5872,7 +6115,8 @@ fn line_max_font(line: &Line) -> f32 {
             // Cross size converted back through the 1.35 factor
             // in line_cross_advance.
             Item::Math { cross, .. } => cross / 1.35,
-            Item::InlineImage { size, .. } => *size,
+            // `line_cross_advance` multiplies by 1.35 again; the image takes its own extent.
+            Item::InlineImage { cross, .. } => *cross / 1.35,
             _ => 0.0,
         })
         .fold(0.0, f32::max)
@@ -6385,21 +6629,42 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
                     y += g.advance;
                 }
             }
-            Item::InlineImage { image, size } => {
+            Item::InlineImage {
+                image,
+                width,
+                height,
+                advance,
+                meta,
+                ..
+            } => {
                 page.items.push(DisplayItem::Image(ImagePlacement {
-                    x: x_center - size / 2.0,
+                    x: x_center - width / 2.0,
                     y,
-                    w: *size,
-                    h: *size,
+                    w: *width,
+                    h: *height,
                     image: image.clone(),
-                    meta: None,
+                    meta: meta.clone(),
                     intrinsic_width: image.width(),
                     intrinsic_height: image.height(),
                     radius: 0.0,
                     effects: None,
                     z_index: 0,
                 }));
-                y += size * 1.2;
+                y += advance;
+            }
+            Item::Rule {
+                thickness,
+                color,
+                length,
+            } => {
+                let len = length.map_or(max_len, |l| l.min(max_len));
+                page.items.push(DisplayItem::Rect(RectPlacement::new(
+                    x_center - thickness / 2.0,
+                    margin + (max_len - len) / 2.0,
+                    *thickness,
+                    len,
+                    (*color).into(),
+                )));
             }
             Item::Indent(px) | Item::Space(px) => y += px,
             // Hyphen points only exist in horizontal text.
@@ -6574,21 +6839,49 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, margin: f32, pitch: f32, m
                 }
                 x += advance;
             }
-            Item::InlineImage { image, size } => {
+            Item::InlineImage {
+                image,
+                width,
+                height,
+                advance,
+                lift,
+                meta,
+                ..
+            } => {
+                let top = match lift {
+                    // The bottom edge on the baseline (the same line as the glyphs'),
+                    // kept inside the row.
+                    Some(rise) => (y_top + pitch - pitch * 0.12 - rise - height).max(y_top),
+                    None => y_top + (pitch - height) / 2.0,
+                };
                 page.items.push(DisplayItem::Image(ImagePlacement {
                     x,
-                    y: y_top + (pitch - size) / 2.0,
-                    w: *size,
-                    h: *size,
+                    y: top,
+                    w: *width,
+                    h: *height,
                     image: image.clone(),
-                    meta: None,
+                    meta: meta.clone(),
                     intrinsic_width: image.width(),
                     intrinsic_height: image.height(),
                     radius: 0.0,
                     effects: None,
                     z_index: 0,
                 }));
-                x += size * 1.2;
+                x += advance;
+            }
+            Item::Rule {
+                thickness,
+                color,
+                length,
+            } => {
+                let len = length.map_or(max_len, |l| l.min(max_len));
+                page.items.push(DisplayItem::Rect(RectPlacement::new(
+                    margin + (max_len - len) / 2.0,
+                    y_top + (pitch - thickness) / 2.0,
+                    len,
+                    *thickness,
+                    (*color).into(),
+                )));
             }
             Item::Indent(px) | Item::Space(px) => x += px,
             Item::AlignChange(_) | Item::Break | Item::CellEnd { .. } => {}
@@ -8353,6 +8646,10 @@ fn layout_chapters_inner(
             vertical,
             &mut image_cache,
             &mut svg_fonts,
+            LineExtent {
+                pitch,
+                length: if vertical { text_h } else { text_w },
+            },
         ));
     }
 
@@ -10217,6 +10514,7 @@ mod hyphen_tests {
             family: FamilyChoice::Serif,
             unicode_ranges: Vec::new(),
             fallback_family: FamilyChoice::Serif,
+            family_rest: Vec::new(),
             weight: 400,
             italic: false,
             color: [0, 0, 0, 255],
@@ -10841,5 +11139,63 @@ mod glyph_tests {
             })
             .expect("ハイフンの記号がある");
         assert_eq!((hyphen.char_offset, hyphen.char_len), (u32::MAX, 0));
+    }
+
+    /// 字体の選び方を、字の幅ではなく選ばれた字体で確かめる（テストの字体の一覧には
+    /// 試験用の字体 1 つしか無く、OS の字体に頼れない）。
+    #[test]
+    fn font_family_list_picks_the_first_installed_font_or_generic() {
+        let mut fs = FontSystem::new_with_locale_and_db(
+            "en-US".to_string(),
+            cosmic_text::fontdb::Database::new(),
+        );
+        fs.db_mut()
+            .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
+        let installed = fs
+            .db()
+            .faces()
+            .next()
+            .and_then(|face| face.families.first().map(|(name, _)| name.clone()))
+            .expect("試験用の字体が 1 つある");
+        let mut shaper = Shaper::new(&mut fs);
+        let pick = |shaper: &mut Shaper, list: &str| -> String {
+            let style = ComputedStyle {
+                font_family: Some(list.to_string()),
+                ..ComputedStyle::default()
+            };
+            let run = RunStyle::from_computed(&style, &LayoutSettings::default(), &[]);
+            match shaper.usable_family(&run) {
+                FamilyChoice::Name(name) => format!("name:{name}"),
+                FamilyChoice::Serif => "serif".to_string(),
+                FamilyChoice::SansSerif => "sans-serif".to_string(),
+                FamilyChoice::Monospace => "monospace".to_string(),
+            }
+        };
+        // 先頭が無く、2 番目も無いときは、3 番目の総称を使う。
+        assert_eq!(
+            pick(&mut shaper, "Courier New, Courier, monospace"),
+            "monospace"
+        );
+        // 4 番目以降の総称も見る。
+        assert_eq!(pick(&mut shaper, "A, B, C, D, monospace"), "monospace");
+        // 最初に見つかった総称を使う。
+        assert_eq!(pick(&mut shaper, "A, sans-serif, monospace"), "sans-serif");
+        // 総称より前にある字体は、あれば使う。
+        assert_eq!(
+            pick(
+                &mut shaper,
+                &format!("A, {}, monospace", installed.to_ascii_uppercase())
+            ),
+            format!("name:{}", installed.to_ascii_uppercase())
+        );
+        // 先頭の字体があれば、後ろは見ない。
+        assert_eq!(
+            pick(&mut shaper, &format!("{installed}, monospace")),
+            format!("name:{installed}")
+        );
+        // 総称だけのときも、そのまま。
+        assert_eq!(pick(&mut shaper, "monospace"), "monospace");
+        // どれも無いときは、先頭のまま（あとは cosmic-text の代替に任せる）。
+        assert_eq!(pick(&mut shaper, "A, B"), "name:A");
     }
 }

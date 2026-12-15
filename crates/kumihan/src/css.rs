@@ -1053,6 +1053,7 @@ abbr { text-decoration: underline; }
 figcaption, caption { font-size: 0.9em; text-align: center; }
 summary { font-weight: bold; }
 pre { white-space: pre-wrap; font-family: monospace; }
+hr { border-top: 1px solid; }
 blockquote { margin-left: 1em; margin-right: 1em; }
 sub { font-size: 0.7em; vertical-align: sub; }
 sup { font-size: 0.7em; vertical-align: super; }
@@ -1075,7 +1076,6 @@ const MAX_SELECTOR_PARTS: usize = 32;
 /// `:not(:is(:has(…)))` のように括弧でくるむ入れ子の深さの上限。
 /// 解析も照合も入れ子の深さだけ再帰するので、上限が無いと
 /// 数 KB の CSS でスタックがあふれて落ちる（`catch_unwind` では受けられない）。
-/// 実際の本の CSS は 3 段を超えない。
 const MAX_SELECTOR_NESTING: usize = 16;
 const MAX_DECLS_PER_RULE: usize = 256;
 const MAX_FONT_FACES: usize = 128;
