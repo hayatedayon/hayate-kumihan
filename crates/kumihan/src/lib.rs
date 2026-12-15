@@ -95,6 +95,7 @@ mod location;
 pub mod media_overlay;
 mod mobi;
 pub mod notes;
+mod package;
 #[cfg(feature = "pdf")]
 mod pdf;
 #[cfg(not(feature = "pdf"))]

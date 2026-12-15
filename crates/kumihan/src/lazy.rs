@@ -11,12 +11,24 @@
 //! typesetting still goes through `open_book`, whose chapter
 //! cache already avoids re-shaping unchanged chapters.
 //!
+//! The package (container, OPF, manifest, spine, writing direction and the
+//! table of contents from the nav or the NCX) is read by the functions in
+//! `crate::package`, the same ones the full opening uses, so a book gives
+//! the same title, metadata, reading order and table of contents either way.
+//! Only what needs a chapter's text is left out: a table-of-contents entry
+//! that points to a fragment has no character offset, and a stylesheet that
+//! only a chapter links to does not set [`BookInfo::vertical`].
+//!
 //! The types here will change shape with the lazy-loading work that is
 //! still to come, so do not build on their fields yet.
 
-use crate::book::{normalize_role, Creator, Error, Metadata, Result, TocEntry};
-use crate::epub::{
-    cover_effective_item, effective_item, spine_chapter_entries, Manifest, ManifestItem,
+use crate::book::{
+    Creator, Error, Metadata, OpenOptions, PageProgressionDirection, Result, TocEntry,
+};
+use crate::formats::{classify_archive, ArchiveKind, ZipKind};
+use crate::package::{
+    cover_effective_item, locate_package, parse_package, read_manifest_css, read_toc_source,
+    resolve_toc, spine_chapter_entries, LocatedPackage, Package,
 };
 use std::io::Read;
 use std::path::Path;
@@ -61,6 +73,11 @@ pub struct BookInfo {
     pub fixed_layout: bool,
     /// Right-to-left page progression declared in the spine.
     pub rtl: bool,
+    /// Whether the book is set vertically: a right-to-left spine, or a
+    /// stylesheet in the manifest with a vertical `writing-mode`. A
+    /// stylesheet that only a chapter links to is not looked at without
+    /// opening the chapter.
+    pub vertical: bool,
     /// Archive path of the cover image, if declared.
     pub cover_href: Option<String>,
     /// Archive entry count (EPUB/CBZ).
@@ -130,16 +147,6 @@ fn read_entry_text<R: Read + std::io::Seek>(
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn attr(e: &quick_xml::events::BytesStart<'_>, name: &str) -> Option<String> {
-    e.attributes().flatten().find_map(|a| {
-        if a.key.as_ref() == name {
-            Some(a.value.clone().into_owned())
-        } else {
-            None
-        }
-    })
-}
-
 fn resolve(base: &str, href: &str) -> String {
     crate::book::resolve_href(base, href)
 }
@@ -162,8 +169,20 @@ fn open_book_info_unguarded(path: &Path) -> Result<BookInfo> {
         return Err(Error::limit_exceeded("zip entry count"));
     }
     let entry_count = zip.len();
-    if ext == "cbz" || (ext == "zip" && zip.by_name("META-INF/container.xml").is_err()) {
+    if ext == "cbz" {
         return comic_info(&mut zip, entry_count);
+    }
+    if ext == "zip" {
+        // The same question the full opening asks of a `.zip`.
+        match classify_archive(&mut zip)? {
+            ArchiveKind::Epub => {}
+            ArchiveKind::Zip(ZipKind::Comic) => return comic_info(&mut zip, entry_count),
+            ArchiveKind::Zip(_) => {
+                return Err(Error::unsupported(
+                    "a zip that is neither an EPUB nor a comic; open it with open_book",
+                ))
+            }
+        }
     }
     epub_info(&mut zip, entry_count)
 }
@@ -280,142 +299,37 @@ fn epub_info<R: Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
     entry_count: usize,
 ) -> Result<BookInfo> {
-    let container = read_entry_text(zip, "META-INF/container.xml", MAX_OPF_BYTES)?;
-    let opf_path = {
-        let mut found = None;
-        let mut reader = quick_xml::Reader::from_str(&container);
-        loop {
-            match reader.read_event() {
-                Ok(quick_xml::events::Event::Start(e)) | Ok(quick_xml::events::Event::Empty(e))
-                    if e.name().as_ref() == "rootfile" =>
-                {
-                    found = attr(&e, "full-path");
-                    break;
-                }
-                Ok(quick_xml::events::Event::Eof) | Err(_) => break,
-                _ => {}
-            }
-        }
-        found.ok_or(Error::missing("container rootfile"))?
-    };
-    let opf = read_entry_text(zip, &opf_path, MAX_OPF_BYTES)?;
-
+    // The package is read by the same functions as the full opening
+    // (`crate::package`): the same rendition, metadata, reading order, CSS
+    // direction and table of contents, with the same limits and errors.
+    let LocatedPackage { opf_path, opf, .. } = locate_package(zip, &OpenOptions::default())?;
+    let Package {
+        title,
+        metadata,
+        manifest,
+        spine,
+        spine_toc,
+        cover_id,
+        fixed_layout,
+        vertical,
+        page_progression,
+        ..
+    } = parse_package(&opf)?;
+    let css = read_manifest_css(zip, &opf_path, &manifest)?;
     let mut info = BookInfo {
+        title,
+        metadata,
+        fixed_layout,
+        rtl: page_progression == PageProgressionDirection::Rtl,
+        vertical: vertical || css.vertical,
         entry_count,
         ..Default::default()
     };
-    // Manifest id -> item, as the full opening reads it.
-    let mut manifest = Manifest::default();
-    let mut spine: Vec<(String, bool)> = Vec::new();
-    let mut cover_id: Option<String> = None;
-    let mut capture: Option<(String, Option<String>, Option<String>)> = None;
-    let mut reader = quick_xml::Reader::from_str(&opf);
-    loop {
-        match reader.read_event() {
-            Ok(quick_xml::events::Event::Start(e)) | Ok(quick_xml::events::Event::Empty(e)) => {
-                match e.name().as_ref() {
-                    "item" => {
-                        if let (Some(id), Some(href)) = (attr(&e, "id"), attr(&e, "href")) {
-                            let href = crate::html::decode_entities(&href);
-                            let media = attr(&e, "media-type").unwrap_or_default();
-                            let properties = attr(&e, "properties").unwrap_or_default();
-                            if manifest.len() < MAX_ENTRIES {
-                                manifest.insert(
-                                    id,
-                                    ManifestItem {
-                                        href,
-                                        media,
-                                        properties,
-                                        fallback: attr(&e, "fallback"),
-                                        media_overlay: None,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                    "itemref" => {
-                        if let Some(idref) = attr(&e, "idref") {
-                            if spine.len() < MAX_CHAPTERS {
-                                spine.push((idref, attr(&e, "linear").as_deref() != Some("no")));
-                            }
-                        }
-                    }
-                    "spine" => {
-                        if attr(&e, "page-progression-direction").as_deref() == Some("rtl") {
-                            info.rtl = true;
-                        }
-                    }
-                    "meta" => {
-                        if attr(&e, "name").as_deref() == Some("cover") {
-                            cover_id = attr(&e, "content");
-                        }
-                        if attr(&e, "property").as_deref() == Some("rendition:layout") {
-                            capture = Some(("meta".into(), None, None));
-                        }
-                    }
-                    name if name.starts_with("dc:") => {
-                        capture = Some((
-                            name.to_string(),
-                            attr(&e, "opf:role"),
-                            attr(&e, "opf:file-as"),
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-            Ok(quick_xml::events::Event::Text(t)) => {
-                if let Some((name, role, file_as)) = &capture {
-                    let value = crate::html::decode_entities(&t).trim().to_string();
-                    if !value.is_empty() {
-                        match name.as_str() {
-                            "dc:title" if info.title.is_empty() => {
-                                info.title = value.clone();
-                                info.metadata.titles.push(value);
-                            }
-                            "dc:creator" => {
-                                let name = value.split_whitespace().collect::<Vec<_>>().join(" ");
-                                info.metadata.creators.push(name.clone());
-                                info.metadata.creator_details.push(Creator {
-                                    name,
-                                    role: role.as_deref().and_then(normalize_role),
-                                    file_as: file_as.clone(),
-                                    id: None,
-                                });
-                            }
-                            "dc:language" => {
-                                info.metadata.language.get_or_insert(value);
-                            }
-                            "dc:identifier" => {
-                                info.metadata.identifier.get_or_insert(value);
-                            }
-                            "dc:publisher" => {
-                                info.metadata.publisher.get_or_insert(value);
-                            }
-                            "dc:description" => {
-                                info.metadata.description.get_or_insert(value);
-                            }
-                            "meta" if value == "pre-paginated" => {
-                                info.fixed_layout = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            Ok(quick_xml::events::Event::End(_)) => capture = None,
-            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
-            _ => {}
-        }
-    }
-    // 表紙と目次の文書は、`epub::open` と同じ規則で選ぶ。表紙は
-    // `Manifest::cover_item` と `cover_effective_item`（画像を優先して
-    // `fallback` をたどる）、目次の文書は `Manifest::nav_item` と `effective_item`。
+    // 表紙は、`epub::open` と同じ規則で選ぶ（`Manifest::cover_item` と
+    // `cover_effective_item`: 画像を優先して `fallback` をたどる）。
     info.cover_href = manifest
         .cover_item(cover_id.as_deref())
         .map(|item| resolve(&opf_path, &cover_effective_item(&manifest, item).href));
-    let nav_href = manifest
-        .nav_item()
-        .map(|item| resolve(&opf_path, &effective_item(&manifest, item).href));
     // The same chapter list as `epub::open` builds (see
     // `spine_chapter_entries`); like `epub::open`, it leaves out a chapter
     // whose document is not in the archive, and keeps the spine numbers.
@@ -424,7 +338,7 @@ fn epub_info<R: Read + std::io::Seek>(
         &manifest,
         spine
             .iter()
-            .map(|(idref, linear)| (idref.as_str(), *linear)),
+            .map(|(idref, linear, _properties)| (idref.as_str(), *linear)),
     ) {
         if zip.by_name(&entry.href).is_err() {
             continue;
@@ -436,56 +350,13 @@ fn epub_info<R: Read + std::io::Seek>(
             idref: Some(entry.idref),
         });
     }
-    if let Some(nav) = nav_href {
-        if let Ok(xml) = read_entry_text(zip, &nav, MAX_OPF_BYTES) {
-            info.toc = parse_nav_toc(&xml, &nav, &info.chapters);
-        }
-    }
+    // The table of contents (nav, else NCX) is read and resolved by the
+    // functions the full opening uses. An entry whose fragment points into a
+    // chapter has no `char_offset` here: that needs the chapter's text.
+    let source = read_toc_source(zip, &opf_path, &manifest, spine_toc.as_deref());
+    let hrefs: Vec<&str> = info.chapters.iter().map(|c| c.href.as_str()).collect();
+    info.toc = resolve_toc(source.toc, &source.toc_base, &hrefs, &mut |_, _| None);
     Ok(info)
-}
-
-/// Flat TOC from a nav document's anchors (labels + targets).
-fn parse_nav_toc(xml: &str, nav_href: &str, chapters: &[ChapterInfo]) -> Vec<TocEntry> {
-    let mut out = Vec::new();
-    let mut reader = quick_xml::Reader::from_str(xml);
-    let mut current: Option<(String, String)> = None;
-    loop {
-        match reader.read_event() {
-            Ok(quick_xml::events::Event::Start(e)) if e.name().as_ref() == "a" => {
-                current = attr(&e, "href").map(|href| (href, String::new()));
-            }
-            Ok(quick_xml::events::Event::Text(t)) => {
-                if let Some((_, label)) = &mut current {
-                    label.push_str(&crate::html::decode_entities(&t));
-                }
-            }
-            Ok(quick_xml::events::Event::End(e)) if e.name().as_ref() == "a" => {
-                if let Some((href, label)) = current.take() {
-                    let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
-                    if !label.is_empty() && out.len() < MAX_CHAPTERS {
-                        let resolved = resolve(nav_href, &href);
-                        let fragment = href
-                            .split_once('#')
-                            .map(|(_, f)| f.to_string())
-                            .filter(|f| !f.is_empty());
-                        let chapter_index = chapters.iter().position(|c| c.href == resolved);
-                        out.push(TocEntry {
-                            label,
-                            href: resolved,
-                            fragment,
-                            level: 0,
-                            chapter_index,
-                            char_offset: None,
-                            ..Default::default()
-                        });
-                    }
-                }
-            }
-            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
-            _ => {}
-        }
-    }
-    out
 }
 
 #[cfg(test)]

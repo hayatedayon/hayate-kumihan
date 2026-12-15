@@ -139,6 +139,25 @@ pub(crate) fn classify_zip<R: Read + std::io::Seek>(
     )
 }
 
+/// What an archive on disk is: an EPUB (it has `META-INF/container.xml`,
+/// whatever its extension) or one of the plain-ZIP kinds. Both the full
+/// opening and the lazy opening ask this one question, so a `.zip` is never
+/// an EPUB for one and a comic for the other.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ArchiveKind {
+    Epub,
+    Zip(ZipKind),
+}
+
+pub(crate) fn classify_archive<R: Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+) -> Result<ArchiveKind> {
+    if zip.by_name("META-INF/container.xml").is_ok() {
+        return Ok(ArchiveKind::Epub);
+    }
+    classify_zip(zip).map(ArchiveKind::Zip)
+}
+
 /// Open a plain `.zip` with the same discrimination as Hayate
 /// Reader. An EPUB inside is handled by the caller; here a
 /// single Aozora text (with its illustrations) wins over
@@ -151,7 +170,17 @@ pub fn open_zip_book(path: &Path) -> Result<Book> {
 pub(crate) fn open_zip_book_unguarded(path: &Path) -> Result<Book> {
     let file = std::io::BufReader::new(std::fs::File::open(path)?);
     let mut zip = zip::ZipArchive::new(file).map_err(Error::zip)?;
-    match classify_zip(&mut zip)? {
+    let kind = classify_zip(&mut zip)?;
+    open_zip_kind(path, zip, kind)
+}
+
+/// Open a plain `.zip` whose kind is already known.
+pub(crate) fn open_zip_kind(
+    path: &Path,
+    zip: zip::ZipArchive<std::io::BufReader<std::fs::File>>,
+    kind: ZipKind,
+) -> Result<Book> {
+    match kind {
         ZipKind::Aozora(name, bytes) | ZipKind::Text(name, bytes) => {
             Ok(crate::aozora::open_zip_text(path, &bytes, &name, zip))
         }

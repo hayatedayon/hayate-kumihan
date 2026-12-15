@@ -519,7 +519,7 @@ formats::parse_mobi_book | function | fn(bytes: &[u8], title_hint: &str) -> Resu
 formats::parse_pdb_book | function | fn(bytes: &[u8], title_hint: &str) -> Result<Book>
 formats::parse_pdf_book | function | fn(bytes: &[u8], path: &Path) -> Result<Book>
 lazy | mod | 
-lazy::BookInfo | struct [non_exhaustive] | { title: String, metadata: Metadata, toc: Vec<TocEntry>, chapters: Vec<ChapterInfo>, fixed_layout: bool, rtl: bool, cover_href: Option<String>, entry_count: usize }
+lazy::BookInfo | struct [non_exhaustive] | { title: String, metadata: Metadata, toc: Vec<TocEntry>, chapters: Vec<ChapterInfo>, fixed_layout: bool, rtl: bool, vertical: bool, cover_href: Option<String>, entry_count: usize }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     .load_chapter_xhtml:fn(self: &Self, path: &Path, chapter_index: usize) -> Result<String>
 lazy::ChapterInfo | struct [non_exhaustive] | { href: String, linear: bool, spine_index: usize, idref: Option<String> }
