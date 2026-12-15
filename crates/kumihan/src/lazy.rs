@@ -10,6 +10,9 @@
 //! [`BookInfo::load_chapter_xhtml`], each bounded. Full
 //! typesetting still goes through `open_book`, whose chapter
 //! cache already avoids re-shaping unchanged chapters.
+//!
+//! The types here will change shape with the lazy-loading work that is
+//! still to come, so do not build on their fields yet.
 
 use crate::epub::{
     cover_effective_item, effective_item, normalize_role, spine_chapter_entries, Creator, Error,

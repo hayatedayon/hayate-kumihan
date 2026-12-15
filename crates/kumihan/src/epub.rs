@@ -243,7 +243,7 @@ pub struct Book {
     /// (`rendition:layout` = `pre-paginated`, globally or on a
     /// spine item). This core typesets reflowable text only;
     /// fixed-layout page images reach the renderer as a display
-    /// list via `catalog::fixed_layout_spread_pages`.
+    /// list via `fixed_layout::fixed_layout_spread_pages`.
     pub fixed_layout: bool,
     /// EPUB 3 nav landmarks (`epub:type="landmarks"`), separate
     /// from the table of contents.
@@ -268,7 +268,7 @@ pub struct Book {
     /// fixed-layout books as images. Empty for reflowable books.
     /// This core does not typeset these pages; their images are
     /// placed into a display list by
-    /// `catalog::fixed_layout_spread_page` (pages without a
+    /// `fixed_layout::fixed_layout_spread_page` (pages without a
     /// decodable image become empty pages there).
     pub fixed_layout_pages: Vec<FixedLayoutPage>,
     /// All renditions declared in container.xml (multiple

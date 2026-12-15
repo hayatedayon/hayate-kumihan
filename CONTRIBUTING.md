@@ -111,10 +111,10 @@ This is a Cargo workspace with three crates and some tools that make samples.
 | `site/` | `scripts/landing/` が作った紹介のページで、直すときは作り直す / The project page that `scripts/landing/` generated; to change it, regenerate it |
 | `crates/kumihan/docs/` | セキュリティ対策（`security.md`）と EPUB の対応表（`epub-coverage.md`） / The security measures (`security.md`) and the EPUB coverage table (`epub-coverage.md`) |
 
-ライブラリの中は、本を開くモジュール（`epub.rs`・`aozora/`・`formats.rs`・`mobi.rs`・`kfx.rs`・`pdf.rs`・`documents.rs`）、CSS の解釈（`css.rs`）、組版（`layout.rs`）、表示リストの型（`display.rs`）、読書の計算（`search.rs`・`cfi.rs`・`reading.rs`・`catalog.rs`・`notes.rs`・`assist.rs`・`speech.rs`）、表紙の取り出し（`export.rs`）に分かれます。
+ライブラリの中は、本を開くモジュール（`epub.rs`・`aozora/`・`formats.rs`・`mobi.rs`・`kfx.rs`・`pdf.rs`・`documents.rs`）、CSS の解釈（`css.rs`）、組版（`layout.rs`）、表示リストの型（`display.rs`）、読書の計算（`search.rs`・`cfi.rs`・`reading.rs`・`contents.rs`・`fixed_layout.rs`・`media_overlay.rs`・`notes.rs`・`assist.rs`・`speech.rs`）、表紙の取り出し（`cover.rs`）に分かれます。
 公開する型の置き場として、本のデータの `book.rs`、エラーの `error.rs`、字体の `fonts.rs`、上限と統計の `limits.rs`、文字位置の `location.rs`、色の `color.rs` があります。
 
-Inside the library, the modules open books (`epub.rs`, `aozora/`, `formats.rs`, `mobi.rs`, `kfx.rs`, `pdf.rs`, `documents.rs`), interpret CSS (`css.rs`), typeset (`layout.rs`), define the display-list types (`display.rs`), provide the calculations a reading app relies on (`search.rs`, `cfi.rs`, `reading.rs`, `catalog.rs`, `notes.rs`, `assist.rs`, `speech.rs`), and take out covers (`export.rs`).
+Inside the library, the modules open books (`epub.rs`, `aozora/`, `formats.rs`, `mobi.rs`, `kfx.rs`, `pdf.rs`, `documents.rs`), interpret CSS (`css.rs`), typeset (`layout.rs`), define the display-list types (`display.rs`), provide the calculations a reading app relies on (`search.rs`, `cfi.rs`, `reading.rs`, `contents.rs`, `fixed_layout.rs`, `media_overlay.rs`, `notes.rs`, `assist.rs`, `speech.rs`), and take out covers (`cover.rs`).
 The public types live in `book.rs` (book data), `error.rs` (errors), `fonts.rs` (fonts), `limits.rs` (limits and statistics), `location.rs` (text positions) and `color.rs` (colors).
 
 本のファイルは信頼できない入力です。上限と対策は `crates/kumihan/docs/security.md` に一覧があり、変更するときは [AGENTS.md](AGENTS.md) の「必ず守ること」に従ってください。

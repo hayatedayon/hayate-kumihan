@@ -73,15 +73,16 @@ mod aozora;
 pub mod assist;
 pub mod book;
 pub mod cache;
-pub mod catalog;
 pub mod cfi;
 mod color;
+pub mod contents;
+pub mod cover;
 mod css;
 pub mod display;
 mod documents;
 mod epub;
 mod error;
-pub mod export;
+pub mod fixed_layout;
 pub mod fonts;
 pub mod formats;
 mod kfx;
@@ -89,6 +90,7 @@ mod layout;
 pub mod lazy;
 mod limits;
 mod location;
+pub mod media_overlay;
 mod mobi;
 pub mod notes;
 #[cfg(feature = "pdf")]
@@ -161,22 +163,12 @@ pub use limits::{EngineStats, Limits};
 pub use location::{BookPosition, CharOffset, TextRange, Utf16Offset};
 pub use search::{SearchHit, SearchOptions};
 
-// Reading-position and sharing names. They stay at the root until the
-// module layout around them is settled.
-pub use cfi::{
-    cfi_for_position, cfi_for_position_with_text_assertion, cfi_for_range, resolve_cfi,
-    resolve_cfi_range, CfiRange,
-};
-
 // Names the crate's own modules reach as `crate::Name`.
 #[allow(unused_imports)]
 use {
     aozora::{decode_text_bytes, open_aozora, parse_aozora_text},
     cache::{book_cache_key, settings_cache_key},
-    catalog::{
-        effective_page_progression, fixed_layout_single_page, fixed_layout_spread_page,
-        fixed_layout_spread_pages, FixedPagePlacement, FixedSpread, FixedSpreadOptions,
-    },
+    contents::effective_page_progression,
     css::{
         AlignItems, Clear, ComputedStyle, Display, FlexDirection, Float, FontFace, JustifyContent,
         ResolveContext, StyleSheet, TextAlign, TrackSize,
@@ -191,6 +183,10 @@ use {
         FixedLayoutPage, GuideEntry, ImageInfo, Inline, InlineContext, MediaOverlay, OverlayClip,
         PageProgressionDirection, PageSpreadSide, ParsedChapter, PublicationRendition, Rendition,
         SemanticEntry,
+    },
+    fixed_layout::{
+        fixed_layout_single_page, fixed_layout_spread_page, fixed_layout_spread_pages,
+        FixedPagePlacement, FixedSpread, FixedSpreadOptions,
     },
     notes::{Footnote, NoteKind, NoteReference},
     search::{search_book, search_book_each, SearchError},
@@ -5906,7 +5902,8 @@ mod coverage_tests {
     #[test]
     fn public_functions_that_read_a_book_return_instead_of_panicking() {
         use crate::assist::{accessibility_tree, dictionary_lookup, ruby_readings};
-        use crate::catalog::{
+        use crate::cfi::{cfi_for_position, cfi_for_position_with_text_assertion, CfiRange};
+        use crate::contents::{
             book_images, book_links, book_stats, external_links, image_only_chapters,
             is_image_only_chapter,
         };
@@ -5968,15 +5965,17 @@ mod coverage_tests {
     /// 公開関数を足したら、ここに加えて同じ入口を通す。
     #[test]
     fn functions_that_read_a_book_start_inside_a_guard() {
-        let sources: [(&str, &str); 13] = [
+        let sources: [(&str, &str); 15] = [
             ("epub.rs", include_str!("epub.rs")),
             ("search.rs", include_str!("search.rs")),
             ("notes.rs", include_str!("notes.rs")),
-            ("catalog.rs", include_str!("catalog.rs")),
+            ("contents.rs", include_str!("contents.rs")),
+            ("fixed_layout.rs", include_str!("fixed_layout.rs")),
+            ("media_overlay.rs", include_str!("media_overlay.rs")),
             ("cfi.rs", include_str!("cfi.rs")),
             ("assist.rs", include_str!("assist.rs")),
             ("reading.rs", include_str!("reading.rs")),
-            ("export.rs", include_str!("export.rs")),
+            ("cover.rs", include_str!("cover.rs")),
             ("formats.rs", include_str!("formats.rs")),
             ("aozora/mod.rs", include_str!("aozora/mod.rs")),
             ("aozora/text.rs", include_str!("aozora/text.rs")),
@@ -5993,15 +5992,15 @@ mod coverage_tests {
             ("notes.rs", "footnotes"),
             ("notes.rs", "note_references"),
             ("notes.rs", "footnote_for_href"),
-            ("catalog.rs", "book_stats_at_speed"),
-            ("catalog.rs", "book_links"),
-            ("catalog.rs", "external_links"),
-            ("catalog.rs", "book_images"),
-            ("catalog.rs", "is_image_only_chapter"),
-            ("catalog.rs", "image_only_chapters"),
-            ("catalog.rs", "fixed_layout_spread_page"),
-            ("catalog.rs", "fixed_layout_spread_pages"),
-            ("catalog.rs", "fixed_layout_single_page"),
+            ("contents.rs", "book_stats_at_speed"),
+            ("contents.rs", "book_links"),
+            ("contents.rs", "external_links"),
+            ("contents.rs", "book_images"),
+            ("contents.rs", "is_image_only_chapter"),
+            ("contents.rs", "image_only_chapters"),
+            ("fixed_layout.rs", "fixed_layout_spread_page"),
+            ("fixed_layout.rs", "fixed_layout_spread_pages"),
+            ("fixed_layout.rs", "fixed_layout_single_page"),
             ("cfi.rs", "cfi_for_position"),
             ("cfi.rs", "cfi_for_position_with_text_assertion"),
             ("cfi.rs", "cfi_for_range"),
@@ -6020,10 +6019,10 @@ mod coverage_tests {
             ("reading.rs", "page_labels"),
             ("speech.rs", "chapter_ssml"),
             ("speech.rs", "book_ssml"),
-            ("export.rs", "cover_image"),
-            ("export.rs", "cover_thumbnail_png"),
-            ("export.rs", "page_thumbnail_png"),
-            ("export.rs", "image_thumbnail_png"),
+            ("cover.rs", "cover_image"),
+            ("cover.rs", "cover_thumbnail_png"),
+            ("cover.rs", "page_thumbnail_png"),
+            ("cover.rs", "image_thumbnail_png"),
             ("formats.rs", "parse_html_book"),
             ("formats.rs", "parse_markdown_book"),
             ("formats.rs", "parse_fb2_book"),
