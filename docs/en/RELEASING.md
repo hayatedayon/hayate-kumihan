@@ -14,13 +14,15 @@ hayate-kumihan is a library, so all it distributes is a tag and the notes of a G
 
 ### Calculations that give saved records their meaning
 
-Do not change, after release, a calculation that gives saved records their meaning.
-The places that an app's saved reading positions, bookmarks, and markers point to are determined by how character positions are counted (`TextPositionMap` in `compat.rs` and the way a chapter's text is counted, which includes the Aozora Bunko identifier (`shared_aozora_identifier`) and the chapter HTML (the conversion in `aozora/`)), how CFIs are built and read (`cfi.rs`), and the book fingerprint (`v1` in `shared.rs`), so changing them would make saved records point to other places.
+Change a calculation that gives saved records their meaning only when the result gets better, and only after release.
+The places that an app's saved reading positions and the like point to are determined by how character positions are counted (a chapter's text is counted in Unicode scalar values), how CFIs are built and read (`cfi.rs`), the Aozora Bunko conversion and how its title, author and identifier are read (`aozora/`), the list of chapters and `spine_index`, and how the kind of a ZIP is told, so changing them would make saved records point to other places.
+The records that Hayate Reader saved were built by putting Reader's `TextPositionMap` on top of this way of counting character positions.
 The way chapters and pages are counted under `NonLinear::InFlow` (the progress that Hayate Reader saves counts `linear="no"` chapters too) is also one of the calculations that determine what saved records point to.
-The same goes for the saved form of bookmarks and markers (`ANNOTATION_FORMAT_VERSION` in `annotations.rs`): increment the version even to add a field, and keep reading records from older versions.
-If you must change one, increment Y and describe in the release notes and the documentation how to migrate records saved by older versions.
-When you change the definition of the fingerprint, also increment its version mark (`v1`).
-Before you change a calculation that must give the same result as Hayate Reader and Hayate Library (such as the fingerprint, the normalization of role codes, and the conversion of character positions), check that it still matches the samples in `shared-format/vectors/` of both apps.
+When you change one, increment Y, prepare a way to migrate the records saved by the previous version, and add a pair of a saved record and the same record after migration as a sample of the migration.
+Describe how to migrate in the release notes and the documentation.
+The Aozora Bunko conversion must stay byte for byte the same as the frozen sample (`tests/aozora-reader/reader-output.json`).
+The promise about CFIs covers only EPUB and Aozora Bunko.
+Before you change them, check that the shared samples (`aozora-header.json` and `zip-kind.json` in `tests/vectors/`) still give the same result as Hayate Reader and Hayate Library.
 
 ### Responsibilities and permission
 
