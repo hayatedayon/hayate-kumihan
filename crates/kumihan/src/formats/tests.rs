@@ -899,28 +899,134 @@ fn an_unknown_or_unsupported_extension_is_unsupported_and_never_an_epub() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, bytes) in entries {
+        zip.start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
 #[test]
-fn a_format_that_opens_only_from_a_path_is_unsupported_from_bytes() {
-    use crate::error::ErrorKind;
+fn every_format_opens_from_bytes_the_way_it_opens_from_a_path() {
+    let dir = std::env::temp_dir().join("hayate-formats-test-bytes");
+    std::fs::create_dir_all(&dir).unwrap();
+    let fb2 = "<FictionBook><description><title-info><book-title>自前FBZ</book-title></title-info></description><body><section><p>本文です。</p></section></body></FictionBook>";
+    let manifest = r#"{"metadata":{"title":"自前WebPub","language":"ja"},"readingOrder":[{"href":"c1.xhtml","type":"application/xhtml+xml","title":"第一章"}]}"#;
+    let chapter = "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><h1>第一章</h1><p>朝が来た。</p></body></html>";
+    let html = "<html><head><title>WARCの頁</title></head><body><p>海が見えた。</p></body></html>";
+    let http = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{html}",
+        html.len()
+    );
+    let warc = format!(
+        "WARC/1.0\r\nWARC-Type: response\r\nWARC-Target-URI: https://example.invalid/\r\nContent-Type: application/http; msgtype=response\r\nContent-Length: {}\r\n\r\n{http}\r\n\r\n",
+        http.len()
+    );
+    let mhtml = "MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"B\"\r\n\r\n--B\r\nContent-Type: text/html; charset=\"utf-8\"\r\nContent-Location: https://example.invalid/index.html\r\n\r\n<html><head><title>MHTMLの頁</title></head><body><p>朝が来た。</p></body></html>\r\n--B--\r\n";
+    let rtf = r"{\rtf1\ansi{\info{\title 自前の文書}}\pard 朝が来た。\par}";
+    let docx = zip_bytes(&[(
+        "word/document.xml",
+        r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>朝が来た</w:t></w:r></w:p></w:body></w:document>"#.as_bytes(),
+    )]);
+    let odt = zip_bytes(&[(
+        "content.xml",
+        r#"<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:text><text:p>朝が来た。</text:p></office:text></office:body></office:document-content>"#.as_bytes(),
+    )]);
+    let xps = zip_bytes(&[
+        ("FixedDocumentSequence.fdseq", br#"<?xml version="1.0"?><FixedDocumentSequence xmlns="http://schemas.microsoft.com/xps/2005/06"><DocumentReference Source="/Documents/1/FixedDocument.fdoc"/></FixedDocumentSequence>"#),
+        ("Documents/1/FixedDocument.fdoc", br#"<?xml version="1.0"?><FixedDocument xmlns="http://schemas.microsoft.com/xps/2005/06"><PageContent Source="Pages/1.fpage"/></FixedDocument>"#),
+        ("Documents/1/Pages/1.fpage", "<?xml version=\"1.0\"?><FixedPage xmlns=\"http://schemas.microsoft.com/xps/2005/06\" Width=\"816\" Height=\"1056\"><Canvas><Glyphs UnicodeString=\"朝が来た。\"/></Canvas></FixedPage>".as_bytes()),
+    ]);
+    let cbz = zip_bytes(&[("p1.png", b"\x89PNG"), ("p2.png", b"\x89PNG")]);
+    let aozora_zip = zip_bytes(&[("book.txt", "題名\n著者\n\n本文です。\n".as_bytes())]);
+    let cases: Vec<(&str, Format, Vec<u8>)> = vec![
+        ("a.cbz", Format::Cbz, cbz.clone()),
+        (
+            "a.fbz",
+            Format::Fbz,
+            zip_bytes(&[("book.fb2", fb2.as_bytes())]),
+        ),
+        (
+            "a.webpub",
+            Format::Webpub,
+            zip_bytes(&[
+                ("manifest.json", manifest.as_bytes()),
+                ("c1.xhtml", chapter.as_bytes()),
+            ]),
+        ),
+        ("a.mhtml", Format::Mhtml, mhtml.as_bytes().to_vec()),
+        ("a.warc", Format::Warc, warc.into_bytes()),
+        (
+            "a.rst",
+            Format::Rst,
+            "題名\n====\n\n本文です。\n".as_bytes().to_vec(),
+        ),
+        (
+            "a.org",
+            Format::Org,
+            "#+TITLE: Org題\n* 章\n本文です。\n".as_bytes().to_vec(),
+        ),
+        (
+            "a.adoc",
+            Format::AsciiDoc,
+            "= 題\n\n== 節\n\n本文です。\n".as_bytes().to_vec(),
+        ),
+        (
+            "a.tex",
+            Format::Tex,
+            "\\title{TeX題}\n\\begin{document}\n本文です。\n\\end{document}\n"
+                .as_bytes()
+                .to_vec(),
+        ),
+        ("a.rtf", Format::Rtf, rtf.as_bytes().to_vec()),
+        ("a.docx", Format::Docx, docx),
+        ("a.odt", Format::Odt, odt),
+        ("a.xps", Format::Xps, xps),
+        ("a.zip", Format::Zip, aozora_zip),
+        ("b.zip", Format::Zip, cbz),
+    ];
+    for (name, format, bytes) in cases {
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let from_path = open_path(&path, format, &Default::default()).unwrap();
+        let from_bytes = open_bytes(&bytes, format).unwrap();
+        assert_eq!(
+            from_bytes.chapters.len(),
+            from_path.chapters.len(),
+            "{name}"
+        );
+        assert_eq!(
+            from_bytes.fixed_layout_pages.len(),
+            from_path.fixed_layout_pages.len(),
+            "{name}"
+        );
+        assert!(
+            !from_bytes.chapters.is_empty() || !from_bytes.fixed_layout_pages.is_empty(),
+            "{name}"
+        );
+        // Bytes carry no file name, so a title that came from the name differs.
+        if !from_path.title.is_empty() && from_path.title != "a" && from_path.title != "b" {
+            assert_eq!(from_bytes.title, from_path.title, "{name}");
+        }
+    }
+    // Wrong bytes for a format are an error, never a panic.
     for format in [
         Format::Cbz,
         Format::Cb7,
         Format::Cbt,
-        Format::Mhtml,
-        Format::Warc,
-        Format::Webpub,
         Format::Fbz,
-        Format::Rst,
-        Format::Org,
-        Format::AsciiDoc,
-        Format::Tex,
-        Format::Rtf,
+        Format::Webpub,
         Format::Docx,
         Format::Odt,
         Format::Xps,
         Format::Zip,
+        Format::Warc,
+        Format::Mhtml,
     ] {
-        let error = open_bytes(b"x", format).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Unsupported, "{format:?}");
+        assert!(open_bytes(b"not an archive", format).is_err(), "{format:?}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -174,6 +174,24 @@ pub(crate) fn open_zip_book_unguarded(path: &Path) -> Result<Book> {
     open_zip_kind(path, zip, kind)
 }
 
+/// Open a `.zip` held in memory, telling an EPUB from the plain-ZIP kinds the
+/// same way as a file ([`classify_archive`]).
+pub(crate) fn open_zip_bytes(bytes: &[u8], options: &crate::OpenOptions) -> Result<Book> {
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(Error::zip)?;
+    let no_title = Path::new(super::NO_TITLE);
+    match classify_archive(&mut zip)? {
+        ArchiveKind::Epub => crate::epub::open_epub_bytes(bytes, options),
+        ArchiveKind::Zip(ZipKind::Aozora(name, text) | ZipKind::Text(name, text)) => {
+            Ok(crate::aozora::open_zip_text(no_title, &text, &name, zip))
+        }
+        ArchiveKind::Zip(ZipKind::Comic) => {
+            crate::comic::open_cbz_reader(std::io::Cursor::new(bytes), no_title)
+        }
+        ArchiveKind::Zip(ZipKind::ManyTexts) => Err(Error::missing("a single text in the zip")),
+        ArchiveKind::Zip(ZipKind::NoBook) => Err(Error::missing("zip book contents")),
+    }
+}
+
 /// Open a plain `.zip` whose kind is already known.
 pub(crate) fn open_zip_kind(
     path: &Path,

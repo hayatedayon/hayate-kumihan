@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 
-const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_ZIP_ENTRIES: usize = 10_000;
 const MAX_ENTRY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TOTAL_BYTES: usize = 512 * 1024 * 1024;
@@ -76,8 +76,11 @@ fn read_zip(path: &Path) -> Result<HashMap<String, Vec<u8>>> {
     if metadata.len() > MAX_FILE_BYTES {
         return Err(Error::limit_exceeded("file size"));
     }
-    let file = std::fs::File::open(path)?;
-    let mut zip = zip::ZipArchive::new(file).map_err(Error::zip)?;
+    read_zip_reader(std::fs::File::open(path)?)
+}
+
+fn read_zip_reader<R: Read + std::io::Seek>(source: R) -> Result<HashMap<String, Vec<u8>>> {
+    let mut zip = zip::ZipArchive::new(source).map_err(Error::zip)?;
     if zip.len() > MAX_ZIP_ENTRIES {
         return Err(Error::limit_exceeded("zip entry count"));
     }
@@ -165,7 +168,17 @@ pub(crate) fn open_docx(path: &Path) -> Result<Book> {
 }
 
 fn open_docx_unguarded(path: &Path) -> Result<Book> {
-    let files = read_zip(path)?;
+    docx_book(read_zip(path)?, path)
+}
+
+/// The book of a `.docx` held in memory.
+pub(crate) fn docx_from_bytes(bytes: &[u8], path: &Path) -> Result<Book> {
+    docx_book(read_zip_reader(std::io::Cursor::new(bytes))?, path)
+}
+
+/// The book of a `.docx` whose entries are already read. `path` only names
+/// the book when the document has no title.
+pub(crate) fn docx_book(files: HashMap<String, Vec<u8>>, path: &Path) -> Result<Book> {
     let document = xml_text(&files, "word/document.xml").ok_or(Error::missing("document.xml"))?;
     // Relationship id -> target (images, hyperlinks). External
     // targets are kept as link hrefs only, never fetched.
@@ -380,7 +393,17 @@ pub(crate) fn open_odt(path: &Path) -> Result<Book> {
 }
 
 fn open_odt_unguarded(path: &Path) -> Result<Book> {
-    let files = read_zip(path)?;
+    odt_book(read_zip(path)?, path)
+}
+
+/// The book of a `.odt` held in memory.
+pub(crate) fn odt_from_bytes(bytes: &[u8], path: &Path) -> Result<Book> {
+    odt_book(read_zip_reader(std::io::Cursor::new(bytes))?, path)
+}
+
+/// The book of a `.odt` whose entries are already read. `path` only names
+/// the book when the document has no title.
+pub(crate) fn odt_book(files: HashMap<String, Vec<u8>>, path: &Path) -> Result<Book> {
     let content = xml_text(&files, "content.xml").ok_or(Error::missing("content.xml"))?;
     let (mut title, mut creators) = (title_hint(path), Vec::new());
     if let Some(meta) = xml_text(&files, "meta.xml") {
@@ -546,7 +569,17 @@ pub(crate) fn open_xps(path: &Path) -> Result<Book> {
 }
 
 fn open_xps_unguarded(path: &Path) -> Result<Book> {
-    let files = read_zip(path)?;
+    xps_book(read_zip(path)?, path)
+}
+
+/// The book of a `.xps` held in memory.
+pub(crate) fn xps_from_bytes(bytes: &[u8], path: &Path) -> Result<Book> {
+    xps_book(read_zip_reader(std::io::Cursor::new(bytes))?, path)
+}
+
+/// The book of a `.xps` whose entries are already read. `path` only names
+/// the book when the document has no title.
+pub(crate) fn xps_book(files: HashMap<String, Vec<u8>>, path: &Path) -> Result<Book> {
     // FixedDocumentSequence -> FixedDocument -> FixedPage, in
     // declared order; fall back to sorted FixedPage parts.
     let mut page_names: Vec<String> = Vec::new();
@@ -1080,8 +1113,13 @@ fn open_rtf_unguarded(path: &Path) -> Result<Book> {
     if metadata.len() > MAX_FILE_BYTES {
         return Err(Error::limit_exceeded("file size"));
     }
-    let bytes = std::fs::read(path)?;
-    let (title, creators, body, images) = parse_rtf(&bytes, &title_hint(path));
+    rtf_book(&std::fs::read(path)?, path)
+}
+
+/// The book of an RTF document held in memory. `path` only names the book
+/// when the document has no title.
+pub(crate) fn rtf_book(bytes: &[u8], path: &Path) -> Result<Book> {
+    let (title, creators, body, images) = parse_rtf(bytes, &title_hint(path));
     let chapters = vec![chapter("document.xhtml", &title, &body, 0)];
     let mut book = finish_book(title, creators, chapters, images, Vec::new());
     book.toc = heading_toc(&book);

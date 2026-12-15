@@ -26,7 +26,13 @@ pub(crate) fn open_markup(path: &Path, kind: MarkupKind) -> Result<Book> {
 
 pub(crate) fn open_markup_unguarded(path: &Path, kind: MarkupKind) -> Result<Book> {
     let bytes = read_capped(path)?;
-    let text = decode_text_bytes(&bytes);
+    markup_from_bytes(&bytes, path, kind)
+}
+
+/// The book of markup text held in memory. `path` only names the book when
+/// the text has no title.
+pub(crate) fn markup_from_bytes(bytes: &[u8], path: &Path, kind: MarkupKind) -> Result<Book> {
+    let text = decode_text_bytes(bytes);
     parse_markup_book(&text, &title_hint(path), kind)
 }
 

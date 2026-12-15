@@ -323,8 +323,13 @@ pub(crate) fn open_fbz(path: &Path) -> Result<Book> {
 }
 
 pub(crate) fn open_fbz_unguarded(path: &Path) -> Result<Book> {
-    let file = std::fs::File::open(path)?;
-    let mut zip = zip::ZipArchive::new(file).map_err(Error::zip)?;
+    open_fbz_reader(std::fs::File::open(path)?, path)
+}
+
+/// [`open_fbz`] for any archive that can be read and sought. `path` only
+/// names the book when the document has no title.
+pub(crate) fn open_fbz_reader<R: Read + std::io::Seek>(source: R, path: &Path) -> Result<Book> {
+    let mut zip = zip::ZipArchive::new(source).map_err(Error::zip)?;
     if zip.len() > MAX_ZIP_ENTRIES {
         return Err(Error::limit_exceeded("zip entry count"));
     }

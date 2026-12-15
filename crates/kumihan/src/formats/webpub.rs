@@ -13,21 +13,25 @@ pub(crate) fn open_webpub(path: &Path) -> Result<Book> {
 }
 
 pub(crate) fn open_webpub_unguarded(path: &Path) -> Result<Book> {
-    let file = std::fs::File::open(path)?;
-    let mut zip = zip::ZipArchive::new(file).map_err(Error::zip)?;
+    open_webpub_reader(std::fs::File::open(path)?, path)
+}
+
+/// [`open_webpub`] for any archive that can be read and sought. `path` only
+/// names the book when the manifest has no title.
+pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(source: R, path: &Path) -> Result<Book> {
+    let mut zip = zip::ZipArchive::new(source).map_err(Error::zip)?;
     if zip.len() > MAX_ZIP_ENTRIES {
         return Err(Error::limit_exceeded("zip entry count"));
     }
-    let read_named =
-        |zip: &mut zip::ZipArchive<std::fs::File>, name: &str, cap: u64| -> Option<Vec<u8>> {
-            let entry = zip.by_name(name).ok()?;
-            if entry.size() > cap {
-                return None;
-            }
-            let mut buf = Vec::new();
-            entry.take(cap + 1).read_to_end(&mut buf).ok()?;
-            (buf.len() as u64 <= cap).then_some(buf)
-        };
+    let read_named = |zip: &mut zip::ZipArchive<R>, name: &str, cap: u64| -> Option<Vec<u8>> {
+        let entry = zip.by_name(name).ok()?;
+        if entry.size() > cap {
+            return None;
+        }
+        let mut buf = Vec::new();
+        entry.take(cap + 1).read_to_end(&mut buf).ok()?;
+        (buf.len() as u64 <= cap).then_some(buf)
+    };
     let manifest_bytes = read_named(&mut zip, "manifest.json", MAX_FILE_BYTES)
         .ok_or(Error::missing("webpub manifest.json"))?;
     let manifest =

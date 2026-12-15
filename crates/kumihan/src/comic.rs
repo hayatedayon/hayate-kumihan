@@ -409,8 +409,16 @@ pub(crate) fn comic_entry_wanted(name: &str) -> bool {
 /// `ComicInfo.xml`, when present, supplies title and reading
 /// direction; the first page is the cover.
 pub(crate) fn open_cbz(path: &Path) -> Result<Book> {
-    let file = std::fs::File::open(path)?;
-    let mut zip = zip::ZipArchive::new(file).map_err(Error::zip)?;
+    open_cbz_reader(std::fs::File::open(path)?, path)
+}
+
+/// [`open_cbz`] for any archive that can be read and sought. `path` only
+/// names the book (its title) when the comic has no title of its own.
+pub(crate) fn open_cbz_reader<R: std::io::Read + std::io::Seek>(
+    source: R,
+    path: &Path,
+) -> Result<Book> {
+    let mut zip = zip::ZipArchive::new(source).map_err(Error::zip)?;
     if zip.len() > MAX_ZIP_ENTRIES {
         return Err(Error::limit_exceeded("zip entry count"));
     }
@@ -463,19 +471,37 @@ pub(crate) fn open_cbz(path: &Path) -> Result<Book> {
 /// as CBZ. Declared entry sizes are not trusted: each entry is
 /// read through a bounded reader and the running total is
 /// capped. Encrypted archives error out (no password support).
+pub(crate) fn open_cb7(path: &Path) -> Result<Book> {
+    #[cfg(feature = "cb7")]
+    {
+        open_cb7_reader(std::fs::File::open(path)?, path)
+    }
+    #[cfg(not(feature = "cb7"))]
+    {
+        let _ = path;
+        Err(Error::unsupported("cb7 (feature `cb7` is disabled)"))
+    }
+}
+
+/// [`open_cb7`] for any archive that can be read and sought.
 #[cfg(not(feature = "cb7"))]
-pub(crate) fn open_cb7(_path: &Path) -> Result<Book> {
+pub(crate) fn open_cb7_reader<R: std::io::Read + std::io::Seek>(
+    _source: R,
+    _path: &Path,
+) -> Result<Book> {
     Err(Error::unsupported("cb7 (feature `cb7` is disabled)"))
 }
 
 #[cfg(feature = "cb7")]
-pub(crate) fn open_cb7(path: &Path) -> Result<Book> {
+pub(crate) fn open_cb7_reader<R: std::io::Read + std::io::Seek>(
+    source: R,
+    path: &Path,
+) -> Result<Book> {
     use std::io::Read as _;
     // 辞書（LZMA2）・モデル（PPMd）の確保量を、ヘッダーが申告した値のまま
     // 受けると 4 GiB ほどを確保しようとする。上限を渡して、確保の前に断る。
-    let file = std::fs::File::open(path)?;
     let mut reader = sevenz_rust2::ArchiveReader::new_with_memory_limit(
-        file,
+        source,
         sevenz_rust2::Password::empty(),
         MAX_CB7_DECODER_MEMORY_KIB,
     )
@@ -546,12 +572,13 @@ pub(crate) fn open_cb7(path: &Path) -> Result<Book> {
 /// reader is hand-written (ustar prefix, GNU long names and pax
 /// `path=` records) so no new dependency enters the core; header
 /// checksums are verified and every size is capped before use.
+pub(crate) const MAX_CBT_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+
 pub(crate) fn open_cbt(path: &Path) -> Result<Book> {
     crate::book::guard(|| open_cbt_unguarded(path))
 }
 
 pub(crate) fn open_cbt_unguarded(path: &Path) -> Result<Book> {
-    const MAX_CBT_FILE_BYTES: u64 = 1024 * 1024 * 1024;
     let meta = std::fs::metadata(path)?;
     if meta.len() > MAX_CBT_FILE_BYTES {
         return Err(Error::limit_exceeded("cbt file size"));

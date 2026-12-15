@@ -35,6 +35,8 @@ use std::io::Read;
 use std::path::Path;
 
 const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+/// The title of a book held in memory that has none of its own.
+pub(crate) const NO_TITLE: &str = "無題";
 /// 大きさの上限は、PDB をパスで開くときもメモリの bytes で開くときも同じにする。
 const MAX_PDB_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ZIP_ENTRIES: usize = 10_000;
@@ -269,7 +271,6 @@ pub fn open_bytes(bytes: &[u8], format: Format) -> Result<Book> {
 
 /// [`open_bytes`] with a stricter limit on single-file text books.
 pub(crate) fn open_bytes_within(bytes: &[u8], format: Format, max_text_bytes: u64) -> Result<Book> {
-    const NO_TITLE: &str = "無題";
     let text_limit = |bytes: &[u8]| {
         if bytes.len() as u64 > max_text_bytes.min(MAX_FILE_BYTES) {
             Err(Error::limit_exceeded("file size"))
@@ -277,8 +278,9 @@ pub(crate) fn open_bytes_within(bytes: &[u8], format: Format, max_text_bytes: u6
             Ok(())
         }
     };
+    let no_title = Path::new(NO_TITLE);
     crate::book::guard(|| match format {
-        Format::Epub => open_epub_bytes(bytes, &crate::OpenOptions::default()),
+        Format::Epub => open_epub_bytes(bytes, &OpenOptions::default()),
         Format::Aozora => {
             text_limit(bytes)?;
             parse_aozora_text(&decode_text_bytes(bytes), None)
@@ -311,10 +313,48 @@ pub(crate) fn open_bytes_within(bytes: &[u8], format: Format, max_text_bytes: u6
             }
             parse_pdf_book(bytes, Path::new(""))
         }
-        // The other formats are read from a file, not from memory.
-        _ => Err(Error::unsupported(
-            "this format opens only from a path; use Engine::open_book",
-        )),
+        Format::Cbz => crate::comic::open_cbz_reader(std::io::Cursor::new(bytes), no_title),
+        Format::Cb7 => crate::comic::open_cb7_reader(std::io::Cursor::new(bytes), no_title),
+        Format::Cbt => {
+            if bytes.len() as u64 > crate::comic::MAX_CBT_FILE_BYTES {
+                return Err(Error::limit_exceeded("cbt file size"));
+            }
+            parse_cbt_book(bytes, no_title)
+        }
+        Format::Mhtml | Format::Warc => {
+            if bytes.len() as u64 > web_archive::MAX_ARCHIVE_FILE_BYTES {
+                return Err(Error::limit_exceeded("file size"));
+            }
+            if format == Format::Mhtml {
+                web_archive::mhtml_from_bytes(bytes, no_title)
+            } else {
+                web_archive::warc_from_bytes(bytes.to_vec(), no_title)
+            }
+        }
+        Format::Webpub => webpub::open_webpub_reader(std::io::Cursor::new(bytes), no_title),
+        Format::Fbz => open_fbz_reader(std::io::Cursor::new(bytes), no_title),
+        Format::Rst | Format::Org | Format::AsciiDoc | Format::Tex => {
+            text_limit(bytes)?;
+            let kind = match format {
+                Format::Rst => MarkupKind::RestructuredText,
+                Format::Org => MarkupKind::Org,
+                Format::AsciiDoc => MarkupKind::AsciiDoc,
+                _ => MarkupKind::Tex,
+            };
+            markup::markup_from_bytes(bytes, no_title, kind)
+        }
+        Format::Rtf | Format::Docx | Format::Odt | Format::Xps => {
+            if bytes.len() as u64 > crate::documents::MAX_FILE_BYTES {
+                return Err(Error::limit_exceeded("file size"));
+            }
+            match format {
+                Format::Rtf => crate::documents::rtf_book(bytes, no_title),
+                Format::Docx => crate::documents::docx_from_bytes(bytes, no_title),
+                Format::Odt => crate::documents::odt_from_bytes(bytes, no_title),
+                _ => crate::documents::xps_from_bytes(bytes, no_title),
+            }
+        }
+        Format::Zip => zip_book::open_zip_bytes(bytes, &OpenOptions::default()),
     })
 }
 
