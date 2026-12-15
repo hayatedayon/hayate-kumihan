@@ -76,12 +76,12 @@ pub mod cache;
 pub mod cfi;
 mod color;
 pub mod contents;
+pub mod cover;
 mod css;
 pub mod display;
 mod documents;
 mod epub;
 mod error;
-pub mod export;
 pub mod fixed_layout;
 pub mod fonts;
 pub mod formats;
@@ -5981,7 +5981,7 @@ mod coverage_tests {
             ("cfi.rs", include_str!("cfi.rs")),
             ("assist.rs", include_str!("assist.rs")),
             ("reading.rs", include_str!("reading.rs")),
-            ("export.rs", include_str!("export.rs")),
+            ("cover.rs", include_str!("cover.rs")),
             ("formats.rs", include_str!("formats.rs")),
             ("aozora/mod.rs", include_str!("aozora/mod.rs")),
             ("aozora/text.rs", include_str!("aozora/text.rs")),
@@ -6025,10 +6025,10 @@ mod coverage_tests {
             ("reading.rs", "page_labels"),
             ("speech.rs", "chapter_ssml"),
             ("speech.rs", "book_ssml"),
-            ("export.rs", "cover_image"),
-            ("export.rs", "cover_thumbnail_png"),
-            ("export.rs", "page_thumbnail_png"),
-            ("export.rs", "image_thumbnail_png"),
+            ("cover.rs", "cover_image"),
+            ("cover.rs", "cover_thumbnail_png"),
+            ("cover.rs", "page_thumbnail_png"),
+            ("cover.rs", "image_thumbnail_png"),
             ("formats.rs", "parse_html_book"),
             ("formats.rs", "parse_markdown_book"),
             ("formats.rs", "parse_fb2_book"),

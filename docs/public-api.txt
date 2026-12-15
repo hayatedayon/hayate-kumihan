@@ -326,6 +326,13 @@ contents::spread_direction_for_book | function | fn(book: &Book) -> SpreadDirect
 contents::toc_entry_at | function | fn(book: &Book, chapter_index: usize, char_offset: CharOffset) -> Option<&TocEntry>
 contents::toc_entry_index_at | function | fn(book: &Book, chapter_index: usize, char_offset: CharOffset) -> Option<usize>
 contents::toc_path_at | function | fn(book: &Book, chapter_index: usize, char_offset: CharOffset) -> Vec<&TocEntry>
+cover | mod | 
+cover::CoverImage | struct [non_exhaustive] | { href: String, media_type: String, width: Option<u32>, height: Option<u32>, bytes: Arc<[u8]> }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+cover::cover_image | function | fn(book: &Book) -> Option<CoverImage>
+cover::cover_thumbnail_png | function | fn(book: &Book, max_width: u32, max_height: u32) -> Option<Vec<u8>>
+cover::image_thumbnail_png | function | fn(bytes: &[u8], max_width: u32, max_height: u32) -> Option<Vec<u8>>
+cover::page_thumbnail_png | function | fn(book: &Book, page_index: usize, max_width: u32, max_height: u32) -> Option<Vec<u8>>
 display | mod | 
 display::ClipCoord | struct | { value: f32, percent: bool }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
@@ -429,13 +436,6 @@ display::Transform | struct | (pub [f32; 6])
     .then:fn(self: Self, other: Transform) -> Transform
     .apply:fn(self: &Self, x: f32, y: f32) -> (f32, f32)
     .is_identity:fn(self: &Self) -> bool
-export | mod | 
-export::CoverImage | struct [non_exhaustive] | { href: String, media_type: String, width: Option<u32>, height: Option<u32>, bytes: Arc<[u8]> }
-    traits: Clone, Debug, PartialEq, StructuralPartialEq
-export::cover_image | function | fn(book: &Book) -> Option<CoverImage>
-export::cover_thumbnail_png | function | fn(book: &Book, max_width: u32, max_height: u32) -> Option<Vec<u8>>
-export::image_thumbnail_png | function | fn(bytes: &[u8], max_width: u32, max_height: u32) -> Option<Vec<u8>>
-export::page_thumbnail_png | function | fn(book: &Book, page_index: usize, max_width: u32, max_height: u32) -> Option<Vec<u8>>
 fixed_layout | mod | 
 fixed_layout::FixedPagePlacement | struct [non_exhaustive] | { page_index: usize, x: f32, y: f32, width: f32, height: f32, scale: f32 }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
