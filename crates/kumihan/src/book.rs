@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::sync::Arc;
 
-use crate::epub::{guess_image_media_type, image_dimensions, svg_dimensions};
+use crate::comic::{guess_image_media_type, image_dimensions, svg_dimensions};
 pub(crate) use crate::error::{Error, Result};
 pub use crate::html::{chapter_plain_text, SemanticEntry};
 use crate::location::CharOffset;
@@ -738,10 +738,6 @@ pub(crate) const MAX_TOTAL_IMAGE_BYTES: usize = 768 * 1024 * 1024;
 /// 合計の上限。章は最大 5000 あり、1 つの CSS（最大 16 MiB）を全章から読めるので、
 /// 上限が無いと章の数 × 16 MiB を確保する。
 pub(crate) const MAX_TOTAL_CHAPTER_CSS_BYTES: usize = 64 * 1024 * 1024;
-/// CB7（7z）の展開器が使うメモリ（辞書・モデル・ヘッダーの buffer）の上限（KiB）。
-/// 7-Zip の既定から最大圧縮までの LZMA2 の辞書は 16〜64 MiB なので、256 MiB に十分収まる。
-#[cfg(feature = "cb7")]
-pub(crate) const MAX_CB7_DECODER_MEMORY_KIB: usize = 256 * 1024;
 pub(crate) const MAX_TOC_ENTRIES: usize = 10_000;
 pub(crate) const MAX_METADATA_VALUES: usize = 256;
 pub(crate) const MAX_METADATA_VALUE_BYTES: usize = 64 * 1024;

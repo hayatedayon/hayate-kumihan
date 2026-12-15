@@ -12,6 +12,7 @@
 // first lays the book out.
 pub use crate::aozora::{decode_text_bytes, open_aozora, parse_aozora_text};
 use crate::book::{Book, Chapter, Error, Metadata, PageProgressionDirection, Result, TocEntry};
+pub use crate::comic::{open_cbt, parse_cbt_book};
 pub use crate::documents::{open_docx, open_odt, open_rtf, open_xps};
 pub use crate::epub::{list_renditions, open_epub_bytes, open_with_options};
 pub use crate::kfx::{open_kfx, parse_kfx_book};
@@ -26,7 +27,7 @@ const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// 大きさの上限は、PDB をパスで開くときもメモリの bytes で開くときも同じにする。
 const MAX_PDB_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ZIP_ENTRIES: usize = 10_000;
-const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES: usize = 768 * 1024 * 1024;
 const MAX_CHAPTERS: usize = 5_000;
 
@@ -1510,7 +1511,7 @@ fn open_warc_unguarded(path: &Path) -> Result<Book> {
 
 // ---------- plain ZIP ----------
 
-fn is_image_name(name: &str) -> bool {
+pub(crate) fn is_image_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     [
         ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".avif", ".svg", ".svgz",
@@ -1670,7 +1671,7 @@ fn open_zip_book_unguarded(path: &Path) -> Result<Book> {
         ZipKind::Aozora(name, bytes) | ZipKind::Text(name, bytes) => {
             Ok(crate::aozora::open_zip_text(path, &bytes, &name, zip))
         }
-        ZipKind::Comic => crate::epub::open_cbz(path),
+        ZipKind::Comic => crate::comic::open_cbz(path),
         ZipKind::ManyTexts => Err(Error::missing("a single text in the zip")),
         ZipKind::NoBook => Err(Error::missing("zip book contents")),
     }
@@ -1852,230 +1853,6 @@ fn parse_pdb_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
         },
         ..Book::default()
     })
-}
-
-// ---------- CBT (tar comic) ----------
-
-/// Open a CBT comic: a tar archive (plain, or gzip-compressed
-/// for `.cbt.gz` / `.tar.gz`) of page images plus an optional
-/// `ComicInfo.xml`, assembled exactly like CBZ/CB7. The tar
-/// reader is hand-written (ustar prefix, GNU long names and pax
-/// `path=` records) so no new dependency enters the core; header
-/// checksums are verified and every size is capped before use.
-pub fn open_cbt(path: &Path) -> Result<Book> {
-    crate::book::guard(|| open_cbt_unguarded(path))
-}
-
-fn open_cbt_unguarded(path: &Path) -> Result<Book> {
-    const MAX_CBT_FILE_BYTES: u64 = 1024 * 1024 * 1024;
-    let meta = std::fs::metadata(path)?;
-    if meta.len() > MAX_CBT_FILE_BYTES {
-        return Err(Error::limit_exceeded("cbt file size"));
-    }
-    let bytes = std::fs::read(path)?;
-    if bytes.len() as u64 > MAX_CBT_FILE_BYTES {
-        return Err(Error::limit_exceeded("cbt file size"));
-    }
-    parse_cbt_book(&bytes, path)
-}
-
-/// Convert a tar archive of images (`.cbt`) held in memory into a [`Book`]. `path` names the file for error messages and the title.
-pub fn parse_cbt_book(bytes: &[u8], path: &Path) -> Result<Book> {
-    crate::book::guard(|| parse_cbt_book_unguarded(bytes, path))
-}
-
-fn parse_cbt_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
-    const MAX_TAR_BYTES: usize = 1024 * 1024 * 1024;
-    let owned;
-    let data: &[u8] = if bytes.starts_with(&[0x1f, 0x8b]) {
-        let mut expanded = Vec::new();
-        flate2::read::GzDecoder::new(bytes)
-            .take(MAX_TAR_BYTES as u64 + 1)
-            .read_to_end(&mut expanded)
-            .map_err(|_| Error::unsupported("cbt gzip stream"))?;
-        if expanded.len() > MAX_TAR_BYTES {
-            return Err(Error::limit_exceeded("cbt tar size"));
-        }
-        owned = expanded;
-        &owned
-    } else {
-        bytes
-    };
-    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut comic_info: Option<String> = None;
-    let mut total = 0usize;
-    let mut count = 0usize;
-    let mut long_name: Option<String> = None;
-    let mut pos = 0usize;
-    while pos + 512 <= data.len() {
-        let header = &data[pos..pos + 512];
-        if header.iter().all(|b| *b == 0) {
-            break;
-        }
-        // Verify the header checksum (field counted as spaces)
-        // so a non-tar file is rejected instead of misread.
-        let stored = tar_octal(&header[148..156]).ok_or(Error::unsupported("cbt tar header"))?;
-        let sum: u64 = header
-            .iter()
-            .enumerate()
-            .map(|(i, b)| {
-                if (148..156).contains(&i) {
-                    u64::from(b' ')
-                } else {
-                    u64::from(*b)
-                }
-            })
-            .sum();
-        let signed_sum: i64 = header
-            .iter()
-            .enumerate()
-            .map(|(i, b)| {
-                if (148..156).contains(&i) {
-                    i64::from(b' ')
-                } else {
-                    i64::from(*b as i8)
-                }
-            })
-            .sum();
-        if stored != sum && stored as i64 != signed_sum {
-            return Err(Error::unsupported("cbt tar checksum"));
-        }
-        count += 1;
-        if count > MAX_ZIP_ENTRIES {
-            return Err(Error::limit_exceeded("cbt entry count"));
-        }
-        let size = tar_size(&header[124..136]).ok_or(Error::unsupported("cbt tar size"))?;
-        let typeflag = header[156];
-        let name_field = tar_text(&header[0..100]);
-        let prefix = if &header[257..262] == b"ustar" {
-            tar_text(&header[345..500])
-        } else {
-            String::new()
-        };
-        let mut name = if prefix.is_empty() {
-            name_field
-        } else {
-            format!("{prefix}/{name_field}")
-        };
-        if let Some(long) = long_name.take() {
-            name = long;
-        }
-        let name = name.replace('\\', "/");
-        let body_start = pos + 512;
-        let body_end = body_start
-            .checked_add(size)
-            .filter(|end| *end <= data.len())
-            .ok_or(Error::missing("cbt entry body"))?;
-        let body = &data[body_start..body_end];
-        match typeflag {
-            b'L' => {
-                // GNU long name for the next entry.
-                if size > 64 * 1024 {
-                    return Err(Error::limit_exceeded("cbt long name"));
-                }
-                long_name = Some(
-                    String::from_utf8_lossy(body)
-                        .trim_end_matches('\0')
-                        .to_string(),
-                );
-            }
-            b'x' | b'g' => {
-                // pax extended header: `len key=value\n` records.
-                if size > 1024 * 1024 {
-                    return Err(Error::limit_exceeded("cbt pax header"));
-                }
-                if typeflag == b'x' {
-                    if let Some(pax_path) = pax_value(body, "path") {
-                        long_name = Some(pax_path);
-                    }
-                }
-            }
-            b'0' | 0 => {
-                let base = name.rsplit('/').next().unwrap_or(&name);
-                let wanted = !name.starts_with("__MACOSX/")
-                    && !base.starts_with('.')
-                    && !name.ends_with('/');
-                if wanted && base.eq_ignore_ascii_case("comicinfo.xml") {
-                    if size > 4 * 1024 * 1024 {
-                        return Err(Error::limit_exceeded("comicinfo size"));
-                    }
-                    comic_info = Some(String::from_utf8_lossy(body).into_owned());
-                } else if wanted && is_image_name(&name) {
-                    if entries.len() >= MAX_CHAPTERS {
-                        return Err(Error::limit_exceeded("comic page count"));
-                    }
-                    if size > MAX_IMAGE_BYTES {
-                        return Err(Error::limit_exceeded("cbt entry bytes"));
-                    }
-                    total = total.saturating_add(size);
-                    if total > MAX_TOTAL_IMAGE_BYTES {
-                        return Err(Error::limit_exceeded("total image bytes"));
-                    }
-                    entries.push((name, body.to_vec()));
-                }
-            }
-            _ => {}
-        }
-        let padded = size.div_ceil(512) * 512;
-        pos = body_start
-            .checked_add(padded)
-            .ok_or(Error::limit_exceeded("cbt tar size"))?;
-    }
-    if entries.is_empty() {
-        return Err(Error::missing("comic pages"));
-    }
-    crate::epub::comic_book(path, "application/x-cbt", entries, comic_info)
-}
-
-fn tar_text(field: &[u8]) -> String {
-    let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
-    String::from_utf8_lossy(&field[..end]).trim().to_string()
-}
-
-fn tar_octal(field: &[u8]) -> Option<u64> {
-    let text = std::str::from_utf8(field).ok()?;
-    let text = text.trim_matches(|c| c == ' ' || c == '\0');
-    if text.is_empty() {
-        return Some(0);
-    }
-    u64::from_str_radix(text, 8).ok()
-}
-
-/// Tar numeric field: octal, or GNU base-256 when the high bit
-/// of the first byte is set.
-fn tar_size(field: &[u8]) -> Option<usize> {
-    if field.first().is_some_and(|b| b & 0x80 != 0) {
-        let mut value: u128 = u128::from(field[0] & 0x7f);
-        for b in &field[1..] {
-            value = (value << 8) | u128::from(*b);
-            if value > (usize::MAX as u128) {
-                return None;
-            }
-        }
-        usize::try_from(value).ok()
-    } else {
-        usize::try_from(tar_octal(field)?).ok()
-    }
-}
-
-fn pax_value(body: &[u8], key: &str) -> Option<String> {
-    let mut pos = 0usize;
-    while pos < body.len() {
-        let space = body[pos..].iter().position(|b| *b == b' ')? + pos;
-        let len: usize = std::str::from_utf8(&body[pos..space]).ok()?.parse().ok()?;
-        if len == 0 || pos + len > body.len() {
-            return None;
-        }
-        let record = &body[space + 1..pos + len];
-        let record = record.strip_suffix(b"\n").unwrap_or(record);
-        if let Some(eq) = record.iter().position(|b| *b == b'=') {
-            if &record[..eq] == key.as_bytes() {
-                return Some(String::from_utf8_lossy(&record[eq + 1..]).into_owned());
-            }
-        }
-        pos += len;
-    }
-    None
 }
 
 // ---------- FB2 in zip (.fbz) ----------

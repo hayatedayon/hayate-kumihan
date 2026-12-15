@@ -75,6 +75,7 @@ pub mod book;
 pub mod cache;
 pub mod cfi;
 mod color;
+mod comic;
 pub mod contents;
 pub mod cover;
 mod css;

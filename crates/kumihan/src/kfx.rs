@@ -42,7 +42,7 @@ use crate::book::{
     PageProgressionDirection, PageSpreadSide, PublicationRendition, Rendition, Result, TocEntry,
     MAX_TOC_ENTRIES,
 };
-use crate::epub::image_dimensions;
+use crate::comic::image_dimensions;
 use crate::formats::escape_html;
 use crate::location::CharOffset;
 use std::collections::{HashMap, HashSet};
