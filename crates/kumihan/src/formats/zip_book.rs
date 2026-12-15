@@ -163,7 +163,7 @@ pub(crate) fn classify_archive<R: Read + std::io::Seek>(
 /// single Aozora text (with its illustrations) wins over
 /// images, many images make a comic, and an ambiguous archive
 /// is an error rather than a guess.
-pub fn open_zip_book(path: &Path) -> Result<Book> {
+pub(crate) fn open_zip_book(path: &Path) -> Result<Book> {
     crate::book::guard(|| open_zip_book_unguarded(path))
 }
 
@@ -172,6 +172,24 @@ pub(crate) fn open_zip_book_unguarded(path: &Path) -> Result<Book> {
     let mut zip = zip::ZipArchive::new(file).map_err(Error::zip)?;
     let kind = classify_zip(&mut zip)?;
     open_zip_kind(path, zip, kind)
+}
+
+/// Open a `.zip` held in memory, telling an EPUB from the plain-ZIP kinds the
+/// same way as a file ([`classify_archive`]).
+pub(crate) fn open_zip_bytes(bytes: &[u8], options: &crate::OpenOptions) -> Result<Book> {
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(Error::zip)?;
+    let no_title = Path::new(super::NO_TITLE);
+    match classify_archive(&mut zip)? {
+        ArchiveKind::Epub => crate::epub::open_epub_bytes(bytes, options),
+        ArchiveKind::Zip(ZipKind::Aozora(name, text) | ZipKind::Text(name, text)) => {
+            Ok(crate::aozora::open_zip_text(no_title, &text, &name, zip))
+        }
+        ArchiveKind::Zip(ZipKind::Comic) => {
+            crate::comic::open_cbz_reader(std::io::Cursor::new(bytes), no_title)
+        }
+        ArchiveKind::Zip(ZipKind::ManyTexts) => Err(Error::missing("a single text in the zip")),
+        ArchiveKind::Zip(ZipKind::NoBook) => Err(Error::missing("zip book contents")),
+    }
 }
 
 /// Open a plain `.zip` whose kind is already known.

@@ -510,7 +510,7 @@ mod tests {
         use crate::display::DisplayItem;
         use crate::{formats::parse_markdown_book, Engine, LayoutSettings};
         let mut engine = Engine::new();
-        let book = parse_markdown_book("# Title\n\nHello, world.", "t");
+        let book = parse_markdown_book("# Title\n\nHello, world.", "t").unwrap();
         let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
         let fonts = engine.fonts();
         let glyph = pages
@@ -538,7 +538,7 @@ mod tests {
         use crate::display::DisplayItem;
         use crate::{formats::parse_markdown_book, Engine, LayoutSettings};
         let mut engine = Engine::new();
-        let book = parse_markdown_book("# Title\n\nHello, world.", "t");
+        let book = parse_markdown_book("# Title\n\nHello, world.", "t").unwrap();
         let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
         let fonts = engine.fonts();
         let mut masks = 0;
@@ -566,7 +566,7 @@ mod tests {
         use crate::display::DisplayItem;
         use crate::{formats::parse_markdown_book, Engine, LayoutSettings};
         let mut engine = Engine::new();
-        let book = parse_markdown_book("Hello", "t");
+        let book = parse_markdown_book("Hello", "t").unwrap();
         let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
         let fonts = engine.fonts();
         let glyph = pages
@@ -692,7 +692,7 @@ mod tests {
         use crate::display::DisplayItem;
         use crate::{formats::parse_markdown_book, Engine, LayoutSettings};
         let mut engine = Engine::new();
-        let book = parse_markdown_book("Hello, world.", "t");
+        let book = parse_markdown_book("Hello, world.", "t").unwrap();
         let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
         assert_eq!(engine.stats().glyph_cache_images, 0);
         let fonts = engine.fonts().clone();
@@ -714,7 +714,7 @@ mod tests {
         use crate::display::DisplayItem;
         use crate::{book, formats::parse_markdown_book, Engine, LayoutSettings};
         let mut engine = Engine::new();
-        let book = parse_markdown_book("Hello", "t");
+        let book = parse_markdown_book("Hello", "t").unwrap();
         let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
         let glyph = pages
             .iter()
@@ -739,7 +739,7 @@ mod tests {
         use crate::display::DisplayItem;
         use crate::{book, formats::parse_markdown_book, Engine, LayoutSettings};
         let mut engine = Engine::new();
-        let book = parse_markdown_book("# Title\n\nHello, world.", "t");
+        let book = parse_markdown_book("# Title\n\nHello, world.", "t").unwrap();
         // The fault fires while the font lock is held, which poisons it.
         book::fault::arm("layout");
         let failed = engine.layout(&book, &LayoutSettings::default());
@@ -771,7 +771,7 @@ mod tests {
         assert_send_sync::<Fonts>();
         let mut engine = Engine::new();
         let early = engine.fonts().clone();
-        let book = parse_markdown_book("Hello", "t");
+        let book = parse_markdown_book("Hello", "t").unwrap();
         let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
         let glyphs: Vec<_> = pages
             .iter()

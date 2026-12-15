@@ -213,7 +213,7 @@ pub(crate) fn book_from_web_parts(parts: Vec<WebPart>, title_hint: &str) -> Resu
             break;
         }
         let html = rewrite(&decode_charset(&part.body, part.charset.as_deref()));
-        let parsed = parse_html_book(&html, title_hint);
+        let parsed = parse_html_book(&html, title_hint)?;
         if title.is_none() {
             title = Some(parsed.title.clone());
         }
@@ -247,21 +247,25 @@ pub(crate) fn book_from_web_parts(parts: Vec<WebPart>, title_hint: &str) -> Resu
 
 /// Open an MHTML web archive (`.mhtml`/`.mht`): MIME
 /// multipart/related with HTML, image and CSS parts.
-pub fn open_mhtml(path: &Path) -> Result<Book> {
+pub(crate) fn open_mhtml(path: &Path) -> Result<Book> {
     crate::book::guard(|| open_mhtml_unguarded(path))
 }
 
 pub(crate) fn open_mhtml_unguarded(path: &Path) -> Result<Book> {
-    let bytes = read_archive_capped(path)?;
-    let (headers, body_start) = parse_headers(&bytes);
+    mhtml_from_bytes(&read_archive_capped(path)?, path)
+}
+
+/// The book of an MHTML archive held in memory. `path` only names the book.
+pub(crate) fn mhtml_from_bytes(bytes: &[u8], path: &Path) -> Result<Book> {
+    let (headers, body_start) = parse_headers(bytes);
     let content_type = header_value(&headers, "content-type")
         .unwrap_or("")
         .to_ascii_lowercase();
     if !content_type.starts_with("multipart/") {
         // A bare HTML file renamed .mhtml still opens as HTML.
-        let text = decode_text_bytes(&bytes);
+        let text = decode_text_bytes(bytes);
         if text.to_ascii_lowercase().contains("<html") {
-            return Ok(parse_html_book(&text, &title_hint(path)));
+            return parse_html_book(&text, &title_hint(path));
         }
         return Err(Error::unsupported("mhtml without multipart body"));
     }
@@ -393,12 +397,17 @@ pub(crate) fn gunzip_capped(bytes: &[u8]) -> Option<Vec<u8>> {
 /// Open a WARC web archive (`.warc`, optionally gzip-compressed
 /// as `.warc.gz`): response/resource records carrying HTTP
 /// responses become chapters and images. Nothing is fetched.
-pub fn open_warc(path: &Path) -> Result<Book> {
+pub(crate) fn open_warc(path: &Path) -> Result<Book> {
     crate::book::guard(|| open_warc_unguarded(path))
 }
 
 pub(crate) fn open_warc_unguarded(path: &Path) -> Result<Book> {
-    let raw = read_archive_capped(path)?;
+    warc_from_bytes(read_archive_capped(path)?, path)
+}
+
+/// The book of a WARC archive (plain or gzipped) held in memory. `path` only
+/// names the book.
+pub(crate) fn warc_from_bytes(raw: Vec<u8>, path: &Path) -> Result<Book> {
     let bytes = if raw.starts_with(&[0x1f, 0x8b]) {
         gunzip_capped(&raw).ok_or(Error::limit_exceeded("warc gzip size"))?
     } else {

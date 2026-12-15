@@ -1190,7 +1190,7 @@ fn metadata_from(header: &Header, fallback: Option<&Header>) -> Metadata {
 }
 
 /// Open a MOBI/AZW3 file by path.
-pub fn open_mobi(path: &Path) -> Result<Book> {
+pub(crate) fn open_mobi(path: &Path) -> Result<Book> {
     crate::book::guard(|| open_mobi_unguarded(path))
 }
 

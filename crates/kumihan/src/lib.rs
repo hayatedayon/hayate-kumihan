@@ -767,7 +767,7 @@ impl Engine {
         }
     }
 
-    /// Open a book from a file, and register the fonts it embeds. The format is chosen by the extension of `path`. Errors are [`Error`]s; a malformed book never panics.
+    /// Open a book from a file, and register the fonts it embeds. The format is chosen by the extension of `path` ([`Format::from_path`]); an extension that is not known is an [`ErrorKind::Unsupported`] error. Errors are [`Error`]s; a malformed book never panics.
     pub fn open_book(&mut self, path: impl AsRef<Path>) -> book::Result<Book> {
         formats::check_text_book_size(path.as_ref(), self.limits.max_text_bytes())?;
         let book = epub::open(path.as_ref())?;

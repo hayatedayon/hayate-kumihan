@@ -1001,7 +1001,7 @@ fn length_em(value: &Ion) -> Option<f64> {
 }
 
 /// Open a KFX file from disk.
-pub fn open_kfx(path: &Path) -> Result<Book> {
+pub(crate) fn open_kfx(path: &Path) -> Result<Book> {
     crate::book::guard(|| open_kfx_unguarded(path))
 }
 

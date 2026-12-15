@@ -4,13 +4,13 @@ use super::common::*;
 use super::*;
 
 /// Open a FictionBook 2 (`.fb2`) file.
-pub fn open_fb2(path: &Path) -> Result<Book> {
+pub(crate) fn open_fb2(path: &Path) -> Result<Book> {
     crate::book::guard(|| open_fb2_unguarded(path))
 }
 
 pub(crate) fn open_fb2_unguarded(path: &Path) -> Result<Book> {
     let bytes = read_capped(path)?;
-    Ok(parse_fb2_book(&fb2_text(&bytes), &title_hint(path)))
+    parse_fb2_book(&fb2_text(&bytes), &title_hint(path))
 }
 
 /// FB2 declares its encoding in the XML prolog; honour the common ones,
@@ -29,260 +29,262 @@ pub(crate) fn fb2_text(bytes: &[u8]) -> String {
 /// FictionBook 2 subset: title-info metadata, body sections as
 /// chapters, paragraphs/subtitles/empty lines, emphasis/strong/
 /// links, inline images and the coverpage binary.
-pub fn parse_fb2_book(xml: &str, title_hint: &str) -> Book {
-    crate::book::guarded_default(|| {
-        use quick_xml::events::Event;
-        let mut reader = quick_xml::Reader::from_str(xml);
-        let mut title = String::new();
-        let mut authors: Vec<String> = Vec::new();
-        let mut language = None;
-        let mut binaries: HashMap<String, Vec<u8>> = HashMap::new();
-        let mut cover_id: Option<String> = None;
-        let mut chapters: Vec<Chapter> = Vec::new();
-        let mut toc: Vec<TocEntry> = Vec::new();
+pub fn parse_fb2_book(xml: &str, title_hint: &str) -> Result<Book> {
+    crate::book::guard(|| Ok(fb2_book(xml, title_hint)))
+}
 
-        let mut stack: Vec<String> = Vec::new();
-        let mut capture: Option<String> = None;
-        let mut author_parts: Vec<String> = Vec::new();
-        let mut section_depth = 0usize;
-        let mut section_html = String::new();
-        let mut section_title = String::new();
-        let mut in_section_title = false;
-        let mut binary_id: Option<String> = None;
-        let mut binary_text = String::new();
-        let mut paragraph: Option<String> = None;
+fn fb2_book(xml: &str, title_hint: &str) -> Book {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut title = String::new();
+    let mut authors: Vec<String> = Vec::new();
+    let mut language = None;
+    let mut binaries: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut cover_id: Option<String> = None;
+    let mut chapters: Vec<Chapter> = Vec::new();
+    let mut toc: Vec<TocEntry> = Vec::new();
 
-        let finish_section = |chapters: &mut Vec<Chapter>,
-                              toc: &mut Vec<TocEntry>,
-                              html: &mut String,
-                              sec_title: &mut String| {
-            if html.trim().is_empty() && sec_title.trim().is_empty() {
-                return;
-            }
-            if chapters.len() >= MAX_CHAPTERS {
-                return;
-            }
-            let index = chapters.len();
-            let heading = if sec_title.trim().is_empty() {
-                String::new()
-            } else {
-                format!("<h2>{}</h2>", escape_html(sec_title.trim()))
-            };
-            chapters.push(chapter(
-                &format!("section{index}.xhtml"),
-                wrap_xhtml(sec_title.trim(), &format!("{heading}{html}")),
-                index,
-            ));
-            if !sec_title.trim().is_empty() {
-                toc.push(TocEntry {
-                    label: sec_title.trim().to_string(),
-                    href: format!("section{index}.xhtml"),
-                    fragment: None,
-                    level: 0,
-                    chapter_index: Some(index),
-                    char_offset: Some(CharOffset(0)),
-                    epub_type: None,
-                });
-            }
-            html.clear();
-            sec_title.clear();
+    let mut stack: Vec<String> = Vec::new();
+    let mut capture: Option<String> = None;
+    let mut author_parts: Vec<String> = Vec::new();
+    let mut section_depth = 0usize;
+    let mut section_html = String::new();
+    let mut section_title = String::new();
+    let mut in_section_title = false;
+    let mut binary_id: Option<String> = None;
+    let mut binary_text = String::new();
+    let mut paragraph: Option<String> = None;
+
+    let finish_section = |chapters: &mut Vec<Chapter>,
+                          toc: &mut Vec<TocEntry>,
+                          html: &mut String,
+                          sec_title: &mut String| {
+        if html.trim().is_empty() && sec_title.trim().is_empty() {
+            return;
+        }
+        if chapters.len() >= MAX_CHAPTERS {
+            return;
+        }
+        let index = chapters.len();
+        let heading = if sec_title.trim().is_empty() {
+            String::new()
+        } else {
+            format!("<h2>{}</h2>", escape_html(sec_title.trim()))
         };
+        chapters.push(chapter(
+            &format!("section{index}.xhtml"),
+            wrap_xhtml(sec_title.trim(), &format!("{heading}{html}")),
+            index,
+        ));
+        if !sec_title.trim().is_empty() {
+            toc.push(TocEntry {
+                label: sec_title.trim().to_string(),
+                href: format!("section{index}.xhtml"),
+                fragment: None,
+                level: 0,
+                chapter_index: Some(index),
+                char_offset: Some(CharOffset(0)),
+                epub_type: None,
+            });
+        }
+        html.clear();
+        sec_title.clear();
+    };
 
-        loop {
-            match reader.read_event() {
-                Ok(Event::Start(e)) => {
-                    let name = e.name().as_ref().to_string();
-                    stack.push(name.clone());
-                    match name.as_str() {
-                        "book-title" | "lang" | "first-name" | "middle-name" | "last-name"
-                        | "nickname" => capture = Some(name.clone()),
-                        "author" if stack.iter().any(|s| s == "title-info") => author_parts.clear(),
-                        "section" => {
-                            if section_depth == 0 {
-                                section_html.clear();
-                                section_title.clear();
-                            }
-                            section_depth += 1;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let name = e.name().as_ref().to_string();
+                stack.push(name.clone());
+                match name.as_str() {
+                    "book-title" | "lang" | "first-name" | "middle-name" | "last-name"
+                    | "nickname" => capture = Some(name.clone()),
+                    "author" if stack.iter().any(|s| s == "title-info") => author_parts.clear(),
+                    "section" => {
+                        if section_depth == 0 {
+                            section_html.clear();
+                            section_title.clear();
                         }
-                        "title" if section_depth > 0 => in_section_title = true,
-                        "p" | "subtitle" if section_depth > 0 && !in_section_title => {
-                            paragraph = Some(String::new())
+                        section_depth += 1;
+                    }
+                    "title" if section_depth > 0 => in_section_title = true,
+                    "p" | "subtitle" if section_depth > 0 && !in_section_title => {
+                        paragraph = Some(String::new())
+                    }
+                    "emphasis" => {
+                        if let Some(p) = &mut paragraph {
+                            p.push_str("<em>")
                         }
-                        "emphasis" => {
-                            if let Some(p) = &mut paragraph {
-                                p.push_str("<em>")
-                            }
+                    }
+                    "strong" => {
+                        if let Some(p) = &mut paragraph {
+                            p.push_str("<strong>")
                         }
-                        "strong" => {
-                            if let Some(p) = &mut paragraph {
-                                p.push_str("<strong>")
-                            }
-                        }
-                        "a" => {
-                            if let Some(p) = &mut paragraph {
-                                let href = e
-                                    .attributes()
-                                    .flatten()
-                                    .find(|a| a.key.as_ref().ends_with("href"))
-                                    .map(|a| a.value.clone().into_owned())
-                                    .unwrap_or_default();
-                                p.push_str(&format!("<a href=\"{}\">", escape_html(&href)));
-                            }
-                        }
-                        "binary" => {
-                            binary_id = e
+                    }
+                    "a" => {
+                        if let Some(p) = &mut paragraph {
+                            let href = e
                                 .attributes()
                                 .flatten()
-                                .find(|a| a.key.as_ref() == "id")
-                                .map(|a| a.value.clone().into_owned());
-                            binary_text.clear();
+                                .find(|a| a.key.as_ref().ends_with("href"))
+                                .map(|a| a.value.clone().into_owned())
+                                .unwrap_or_default();
+                            p.push_str(&format!("<a href=\"{}\">", escape_html(&href)));
                         }
-                        _ => {}
                     }
+                    "binary" => {
+                        binary_id = e
+                            .attributes()
+                            .flatten()
+                            .find(|a| a.key.as_ref() == "id")
+                            .map(|a| a.value.clone().into_owned());
+                        binary_text.clear();
+                    }
+                    _ => {}
                 }
-                Ok(Event::Empty(e)) => {
-                    let name = e.name().as_ref().to_string();
-                    let href = e
-                        .attributes()
-                        .flatten()
-                        .find(|a| a.key.as_ref().ends_with("href"))
-                        .map(|a| a.value.clone().into_owned());
-                    match name.as_str() {
-                        "image" => {
-                            if stack.iter().any(|s| s == "coverpage") {
-                                cover_id = href.map(|h| h.trim_start_matches('#').to_string());
-                            } else if let (Some(p), Some(href)) = (&mut paragraph, href.clone()) {
-                                p.push_str(&format!(
-                                    "<img src=\"{}\"/>",
+            }
+            Ok(Event::Empty(e)) => {
+                let name = e.name().as_ref().to_string();
+                let href = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.as_ref().ends_with("href"))
+                    .map(|a| a.value.clone().into_owned());
+                match name.as_str() {
+                    "image" => {
+                        if stack.iter().any(|s| s == "coverpage") {
+                            cover_id = href.map(|h| h.trim_start_matches('#').to_string());
+                        } else if let (Some(p), Some(href)) = (&mut paragraph, href.clone()) {
+                            p.push_str(&format!(
+                                "<img src=\"{}\"/>",
+                                escape_html(href.trim_start_matches('#'))
+                            ));
+                        } else if section_depth > 0 {
+                            if let Some(href) = href {
+                                section_html.push_str(&format!(
+                                    "<p><img src=\"{}\"/></p>",
                                     escape_html(href.trim_start_matches('#'))
                                 ));
-                            } else if section_depth > 0 {
-                                if let Some(href) = href {
-                                    section_html.push_str(&format!(
-                                        "<p><img src=\"{}\"/></p>",
-                                        escape_html(href.trim_start_matches('#'))
-                                    ));
-                                }
                             }
                         }
-                        "empty-line" if section_depth > 0 => {
-                            section_html.push_str("<p></p>");
-                        }
-                        _ => {}
                     }
-                }
-                Ok(Event::Text(t)) => {
-                    let text = decode_entities(&t);
-                    if binary_id.is_some() {
-                        if binary_text.len() < MAX_IMAGE_BYTES * 2 {
-                            binary_text.push_str(text.trim());
-                        }
-                    } else if let Some(field) = &capture {
-                        match field.as_str() {
-                            "book-title" => title.push_str(text.trim()),
-                            "lang" => language = Some(text.trim().to_string()),
-                            _ => {
-                                if !text.trim().is_empty() {
-                                    author_parts.push(text.trim().to_string())
-                                }
-                            }
-                        }
-                    } else if in_section_title {
-                        section_title.push_str(&text);
-                    } else if let Some(p) = &mut paragraph {
-                        p.push_str(&escape_html(&text));
+                    "empty-line" if section_depth > 0 => {
+                        section_html.push_str("<p></p>");
                     }
+                    _ => {}
                 }
-                Ok(Event::End(e)) => {
-                    let name = e.name().as_ref().to_string();
-                    match name.as_str() {
-                        "book-title" | "lang" | "first-name" | "middle-name" | "last-name"
-                        | "nickname" => capture = None,
-                        "author" if stack.iter().any(|s| s == "title-info") => {
-                            if !author_parts.is_empty() && authors.len() < 256 {
-                                authors.push(author_parts.join(" "));
-                            }
-                        }
-                        "title" => in_section_title = false,
-                        "p" | "subtitle" => {
-                            if let Some(p) = paragraph.take() {
-                                let tag = if name == "subtitle" { "h3" } else { "p" };
-                                section_html.push_str(&format!("<{tag}>{p}</{tag}>"));
-                            }
-                        }
-                        "emphasis" => {
-                            if let Some(p) = &mut paragraph {
-                                p.push_str("</em>")
-                            }
-                        }
-                        "strong" => {
-                            if let Some(p) = &mut paragraph {
-                                p.push_str("</strong>")
-                            }
-                        }
-                        "a" => {
-                            if let Some(p) = &mut paragraph {
-                                p.push_str("</a>")
-                            }
-                        }
-                        "binary" => {
-                            if let Some(id) = binary_id.take() {
-                                if let Some(bytes) = base64_decode(&binary_text) {
-                                    if bytes.len() <= MAX_IMAGE_BYTES {
-                                        binaries.insert(id, bytes);
-                                    }
-                                }
-                            }
-                            binary_text.clear();
-                        }
-                        "section" => {
-                            section_depth = section_depth.saturating_sub(1);
-                            if section_depth == 0 {
-                                finish_section(
-                                    &mut chapters,
-                                    &mut toc,
-                                    &mut section_html,
-                                    &mut section_title,
-                                );
-                            }
-                        }
-                        _ => {}
-                    }
-                    stack.pop();
-                }
-                Ok(Event::Eof) | Err(_) => break,
-                _ => {}
             }
+            Ok(Event::Text(t)) => {
+                let text = decode_entities(&t);
+                if binary_id.is_some() {
+                    if binary_text.len() < MAX_IMAGE_BYTES * 2 {
+                        binary_text.push_str(text.trim());
+                    }
+                } else if let Some(field) = &capture {
+                    match field.as_str() {
+                        "book-title" => title.push_str(text.trim()),
+                        "lang" => language = Some(text.trim().to_string()),
+                        _ => {
+                            if !text.trim().is_empty() {
+                                author_parts.push(text.trim().to_string())
+                            }
+                        }
+                    }
+                } else if in_section_title {
+                    section_title.push_str(&text);
+                } else if let Some(p) = &mut paragraph {
+                    p.push_str(&escape_html(&text));
+                }
+            }
+            Ok(Event::End(e)) => {
+                let name = e.name().as_ref().to_string();
+                match name.as_str() {
+                    "book-title" | "lang" | "first-name" | "middle-name" | "last-name"
+                    | "nickname" => capture = None,
+                    "author" if stack.iter().any(|s| s == "title-info") => {
+                        if !author_parts.is_empty() && authors.len() < 256 {
+                            authors.push(author_parts.join(" "));
+                        }
+                    }
+                    "title" => in_section_title = false,
+                    "p" | "subtitle" => {
+                        if let Some(p) = paragraph.take() {
+                            let tag = if name == "subtitle" { "h3" } else { "p" };
+                            section_html.push_str(&format!("<{tag}>{p}</{tag}>"));
+                        }
+                    }
+                    "emphasis" => {
+                        if let Some(p) = &mut paragraph {
+                            p.push_str("</em>")
+                        }
+                    }
+                    "strong" => {
+                        if let Some(p) = &mut paragraph {
+                            p.push_str("</strong>")
+                        }
+                    }
+                    "a" => {
+                        if let Some(p) = &mut paragraph {
+                            p.push_str("</a>")
+                        }
+                    }
+                    "binary" => {
+                        if let Some(id) = binary_id.take() {
+                            if let Some(bytes) = base64_decode(&binary_text) {
+                                if bytes.len() <= MAX_IMAGE_BYTES {
+                                    binaries.insert(id, bytes);
+                                }
+                            }
+                        }
+                        binary_text.clear();
+                    }
+                    "section" => {
+                        section_depth = section_depth.saturating_sub(1);
+                        if section_depth == 0 {
+                            finish_section(
+                                &mut chapters,
+                                &mut toc,
+                                &mut section_html,
+                                &mut section_title,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                stack.pop();
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
         }
-        if chapters.is_empty() {
-            chapters.push(chapter("section0.xhtml", wrap_xhtml(title_hint, ""), 0));
-        }
-        let title = if title.is_empty() {
-            title_hint.to_string()
-        } else {
-            title
-        };
-        let cover = cover_id.as_ref().and_then(|id| {
-            binaries.get(id).map(|_| crate::book::Cover {
-                href: id.clone(),
-                media_type: "image/jpeg".to_string(),
-            })
-        });
-        Book {
-            title: title.clone(),
-            chapters,
-            toc,
-            images: crate::book::shared_images(binaries),
-            cover,
-            metadata: Metadata {
-                titles: vec![title],
-                creators: authors,
-                language,
-                ..Metadata::default()
-            },
-            ..Book::default()
-        }
-    })
+    }
+    if chapters.is_empty() {
+        chapters.push(chapter("section0.xhtml", wrap_xhtml(title_hint, ""), 0));
+    }
+    let title = if title.is_empty() {
+        title_hint.to_string()
+    } else {
+        title
+    };
+    let cover = cover_id.as_ref().and_then(|id| {
+        binaries.get(id).map(|_| crate::book::Cover {
+            href: id.clone(),
+            media_type: "image/jpeg".to_string(),
+        })
+    });
+    Book {
+        title: title.clone(),
+        chapters,
+        toc,
+        images: crate::book::shared_images(binaries),
+        cover,
+        metadata: Metadata {
+            titles: vec![title],
+            creators: authors,
+            language,
+            ..Metadata::default()
+        },
+        ..Book::default()
+    }
 }
 
 pub(crate) fn base64_decode(text: &str) -> Option<Vec<u8>> {
@@ -316,13 +318,18 @@ pub(crate) fn base64_decode(text: &str) -> Option<Vec<u8>> {
 
 /// Open an `.fbz`: a zip holding one FictionBook (`.fb2`)
 /// document, the packaging Calibre and FBReader produce.
-pub fn open_fbz(path: &Path) -> Result<Book> {
+pub(crate) fn open_fbz(path: &Path) -> Result<Book> {
     crate::book::guard(|| open_fbz_unguarded(path))
 }
 
 pub(crate) fn open_fbz_unguarded(path: &Path) -> Result<Book> {
-    let file = std::fs::File::open(path)?;
-    let mut zip = zip::ZipArchive::new(file).map_err(Error::zip)?;
+    open_fbz_reader(std::fs::File::open(path)?, path)
+}
+
+/// [`open_fbz`] for any archive that can be read and sought. `path` only
+/// names the book when the document has no title.
+pub(crate) fn open_fbz_reader<R: Read + std::io::Seek>(source: R, path: &Path) -> Result<Book> {
+    let mut zip = zip::ZipArchive::new(source).map_err(Error::zip)?;
     if zip.len() > MAX_ZIP_ENTRIES {
         return Err(Error::limit_exceeded("zip entry count"));
     }
@@ -346,5 +353,5 @@ pub(crate) fn open_fbz_unguarded(path: &Path) -> Result<Book> {
         return Err(Error::limit_exceeded("fb2 document size"));
     }
     let xml = decode_text_bytes(&buf);
-    Ok(parse_fb2_book(&xml, &title_hint(path)))
+    parse_fb2_book(&xml, &title_hint(path))
 }

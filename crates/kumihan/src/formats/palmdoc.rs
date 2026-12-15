@@ -7,7 +7,7 @@ use super::*;
 /// (`BOOKMOBI`) is handed to the MOBI reader; DRM-free eReader
 /// (`PNRdPPrs`) is read as PML; other Palm database types are
 /// reported unsupported rather than guessed at.
-pub fn open_pdb(path: &Path) -> Result<Book> {
+pub(crate) fn open_pdb(path: &Path) -> Result<Book> {
     crate::book::guard(|| open_pdb_unguarded(path))
 }
 

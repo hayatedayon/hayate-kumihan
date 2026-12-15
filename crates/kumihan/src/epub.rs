@@ -160,124 +160,14 @@ pub fn open_with_options(path: &Path, options: &OpenOptions) -> Result<Book> {
 fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Book> {
     #[cfg(test)]
     fault::check("open");
-    // Aozora-format plain text is dispatched by extension; a
-    // broken .epub still errors as a zip, never as text.
-    if path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("txt") || e.eq_ignore_ascii_case("text"))
-    {
-        return crate::aozora::open_aozora(path);
-    }
-    if path.file_name().is_some_and(|n| {
-        n.to_string_lossy()
-            .to_ascii_lowercase()
-            .ends_with(".warc.gz")
-    }) {
-        return crate::formats::open_warc(path);
-    }
-    if path.file_name().is_some_and(|n| {
-        let name = n.to_string_lossy().to_ascii_lowercase();
-        name.ends_with(".cbt.gz") || name.ends_with(".tar.gz")
-    }) {
-        return crate::formats::open_cbt(path);
-    }
-    if path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("cbz"))
-    {
-        return open_cbz(path);
-    }
-    if path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("cb7") || e.eq_ignore_ascii_case("7z"))
-    {
-        return open_cb7(path);
-    }
-    // Single HTML / Markdown / FB2, dispatched by extension.
-    match path
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("html" | "htm" | "xhtml") => return crate::formats::open_html(path),
-        Some("mhtml" | "mht") => return crate::formats::open_mhtml(path),
-        Some("warc") => return crate::formats::open_warc(path),
-        Some("md" | "markdown") => return crate::formats::open_markdown(path),
-        Some("fb2") => return crate::formats::open_fb2(path),
-        Some("mobi" | "azw" | "azw3" | "prc") => return crate::mobi::open_mobi(path),
-        Some("pdb") => return crate::formats::open_pdb(path),
-        Some("pdf") => return crate::pdf::open_pdf(path),
-        Some("djvu" | "djv") => {
-            // DjVu は、解析器の保守の状況から対応を外した。
-            // 壊れた zip として失敗させず、対応していない形式として返す。
-            return Err(Error::unsupported("djvu format"));
-        }
-        Some("cbr" | "rar") => {
-            // CBR（RAR の漫画）は、解析器の保守の状況と上限の問題から対応を外した。
-            return Err(Error::unsupported("cbr format"));
-        }
-        Some("rtf") => return crate::documents::open_rtf(path),
-        Some("docx") => return crate::documents::open_docx(path),
-        Some("odt") => return crate::documents::open_odt(path),
-        Some("xps" | "oxps") => return crate::documents::open_xps(path),
-        Some("chm") => {
-            // Microsoft Compiled HTML Help: ITSF container with
-            // LZX-compressed HTML. The MIT-labelled libchm has
-            // unclear provenance (formerly vendored LGPL chmlib
-            // C sources), so CHM is reported unsupported
-            // explicitly; see docs/epub-coverage.md.
-            return Err(Error::unsupported("chm format"));
-        }
-        Some("lit") => {
-            // Microsoft Reader LIT: not supported by policy.
-            // Reported unsupported explicitly instead of
-            // failing as a broken zip.
-            return Err(Error::unsupported("lit format"));
-        }
-        Some("kfx" | "azw8" | "kfx-zip") => return crate::kfx::open_kfx(path),
-        Some("cbt" | "tar") => return crate::formats::open_cbt(path),
-        Some("fbz") => return crate::formats::open_fbz(path),
-        Some("webpub") => return crate::formats::open_webpub(path),
-        Some("rst") => {
-            return crate::formats::open_markup(path, crate::formats::MarkupKind::RestructuredText)
-        }
-        Some("org") => return crate::formats::open_markup(path, crate::formats::MarkupKind::Org),
-        Some("adoc" | "asciidoc") => {
-            return crate::formats::open_markup(path, crate::formats::MarkupKind::AsciiDoc)
-        }
-        Some("tex" | "latex") => {
-            return crate::formats::open_markup(path, crate::formats::MarkupKind::Tex)
-        }
-        Some("iba") => {
-            // iBooks Author project: proprietary index.xml
-            // layout document, not a reading format. The
-            // exported .ibooks package is EPUB-shaped and opens
-            // through the EPUB path below.
-            return Err(Error::unsupported("iba format"));
-        }
-        Some("azw4" | "azw1" | "tpz" | "topaz" | "acsm" | "lrf" | "cba" | "cbc") => {
-            // DRM wrappers / proprietary containers with no
-            // DRM-free reading path in this core.
-            return Err(Error::unsupported("drm or proprietary ebook format"));
-        }
-        Some("zip") => {
-            // An EPUB renamed .zip still opens as EPUB; anything
-            // else follows the plain-ZIP rules in formats/zip_book.rs (the
-            // same discrimination as Hayate Reader's, and the one the lazy
-            // opening asks too).
-            let file = std::io::BufReader::new(std::fs::File::open(path)?);
-            let Ok(mut zip) = zip::ZipArchive::new(file) else {
-                return crate::formats::open_zip_book(path);
-            };
-            match crate::formats::classify_archive(&mut zip)? {
-                crate::formats::ArchiveKind::Epub => {}
-                crate::formats::ArchiveKind::Zip(kind) => {
-                    return crate::formats::open_zip_kind(path, zip, kind);
-                }
-            }
-        }
-        _ => {}
-    }
+    // The extension says the format; an extension this crate does not know
+    // is `Unsupported`, never an EPUB (see `Format::from_path`).
+    let format = crate::formats::Format::from_path(path)?;
+    crate::formats::open_path(path, format, options)
+}
+
+/// Open the EPUB file at `path`.
+pub(crate) fn open_epub_path(path: &Path, options: &OpenOptions) -> Result<Book> {
     let file = std::fs::File::open(path)?;
     open_epub_archive(file, options)
 }
