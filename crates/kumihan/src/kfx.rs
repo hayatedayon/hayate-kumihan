@@ -39,11 +39,12 @@
 
 use crate::epub::{
     image_dimensions, Book, Chapter, Cover, Error, FixedLayoutImage, FixedLayoutPage, Metadata,
-    PageProgressionDirection, PublicationRendition, Rendition, Result, TocEntry,
+    PageProgressionDirection, PageSpreadSide, PublicationRendition, Rendition, Result, TocEntry,
+    MAX_TOC_ENTRIES,
 };
 use crate::formats::escape_html;
 use crate::location::CharOffset;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
@@ -52,6 +53,10 @@ const MAX_ION_NODES: usize = 2_000_000;
 const MAX_ION_DEPTH: usize = 64;
 const MAX_TEXT_BYTES: usize = 256 * 1024 * 1024;
 const MAX_CHAPTERS: usize = 5_000;
+/// The archive directory the converted chapters and images
+/// live in. Chapters link to images and to each other with
+/// paths relative to it.
+const KFX_DIR: &str = "kfx";
 const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES: usize = 768 * 1024 * 1024;
 /// Cap on the shared (YJ) symbol table size a container may
@@ -72,7 +77,11 @@ const T_METADATA: u64 = 258;
 const T_STORYLINE: u64 = 259;
 const T_SECTION: u64 = 260;
 const T_ANCHOR: u64 = 266;
+const T_RUBY_READINGS: u64 = 756;
 const T_BOOK_NAVIGATION: u64 = 389;
+/// A navigation container kept as an entity of its own, which the
+/// navigation entity names by symbol.
+const T_NAV_CONTAINER: u64 = 391;
 const T_BC_RAW_MEDIA: u64 = 417;
 const T_BOOK_METADATA: u64 = 490;
 const T_DOCUMENT_DATA: u64 = 538;
@@ -110,6 +119,7 @@ const F_READING_ORDER_NAME: u64 = 178;
 const F_LINK_TO: u64 = 179;
 const F_ANCHOR_NAME: u64 = 180;
 const F_URI: u64 = 186;
+const F_POSITION: u64 = 183;
 const F_DIRECTION: u64 = 192;
 const F_NAV_TYPE: u64 = 235;
 const F_REPRESENTATION: u64 = 241;
@@ -133,6 +143,9 @@ const F_KEY: u64 = 492;
 const F_CATEGORY: u64 = 495;
 const F_WRITING_MODE: u64 = 560;
 const F_ALT_TEXT: u64 = 584;
+const F_RUBY_GROUP: u64 = 757;
+const F_RUBY_INDEX: u64 = 758;
+const F_RUBY_PARTS: u64 = 759;
 const F_HEADING_LEVEL: u64 = 790;
 
 // Symbol values.
@@ -148,9 +161,15 @@ const SYM_FOOTNOTE: u64 = 281;
 const SYM_FIGURE: u64 = 282;
 const SYM_INLINE: u64 = 283;
 const SYM_TOC: u64 = 212;
-const SYM_RTL: u64 = 377;
+/// The page direction (field 192 of the document data) that
+/// turns pages right to left. 376 turns them left to right,
+/// and 377 is not read as a direction. The meaning of 375 is
+/// inferred, not documented. The direction of vertical text
+/// comes from the writing mode, not from this field.
+const SYM_PAGE_RTL: u64 = 375;
 const SYM_BOLD: u64 = 361;
 const SYM_ITALIC: u64 = 362;
+/// Horizontal writing (field 560); 559 is vertical writing.
 const SYM_HORIZONTAL_TB: u64 = 557;
 const UNIT_EM: u64 = 308;
 const UNIT_REM: u64 = 505;
@@ -204,6 +223,14 @@ impl Ion {
     fn as_symbol(&self) -> Option<u64> {
         match self {
             Ion::Symbol(id) => Some(*id),
+            _ => None,
+        }
+    }
+    /// A symbol ID, or an integer that can be one.
+    fn as_id(&self) -> Option<u64> {
+        match self {
+            Ion::Symbol(id) => Some(*id),
+            Ion::Int(v) => u64::try_from(*v).ok(),
             _ => None,
         }
     }
@@ -414,7 +441,6 @@ fn parse_ion(bytes: &[u8]) -> Result<Ion> {
 }
 
 struct Entity {
-    #[allow(dead_code)]
     id: u64,
     typ: u64,
     /// Ion payload after the ENTY envelope (raw bytes for
@@ -1091,32 +1117,106 @@ fn ion_contains_string(value: &Ion, needle: &str, depth: usize) -> bool {
     }
 }
 
+/// The file extension for an image whose MIME type is
+/// missing or unknown, from its first bytes (`bin` when it is
+/// none of the formats the viewer decodes).
+fn sniffed_image_extension(payload: &[u8]) -> &'static str {
+    if payload.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "png"
+    } else if payload.starts_with(&[0xff, 0xd8, 0xff]) {
+        "jpg"
+    } else if payload.starts_with(b"GIF8") {
+        "gif"
+    } else if payload.len() >= 12 && payload.starts_with(b"RIFF") && &payload[8..12] == b"WEBP" {
+        "webp"
+    } else {
+        "bin"
+    }
+}
+
+/// The key a resource's bytes are stored under in
+/// [`Book::images`]. It follows the resource's `location`
+/// when that is a plain relative path (letters, digits,
+/// `_`, `-`, `.` and `/`, no empty or dot segments), so the
+/// key survives the layout's percent-decoding and `..`
+/// handling unchanged; any other name gets a key made from
+/// the resource's symbol ID instead.
+fn image_path(location: &str, name: u64, ext: &str) -> String {
+    if plain_path(location) {
+        format!("{KFX_DIR}/{location}.{ext}")
+    } else {
+        format!("{KFX_DIR}/resource/r{name}.{ext}")
+    }
+}
+
+/// True for a relative path made only of letters, digits,
+/// `_`, `-` and `.`, in non-empty segments that are not `.`
+/// or `..`: the layout's resolution of it (percent-decoding,
+/// dot segments) gives the same path back.
+fn plain_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.split('/').all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        })
+}
+
+/// The media type of an image stored under `path`, by the
+/// extension [`image_path`] gave it.
+fn image_media_type(path: &str) -> &'static str {
+    if path.ends_with(".jpg") {
+        "image/jpeg"
+    } else if path.ends_with(".gif") {
+        "image/gif"
+    } else if path.ends_with(".webp") {
+        "image/webp"
+    } else {
+        "image/png"
+    }
+}
+
+/// A symbol name that can be a chapter's file name as it is.
+fn plain_name(name: &str) -> bool {
+    !name.contains('/') && plain_path(name)
+}
+
 fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Book> {
     let mut book = Book::default();
     let mut metadata = Metadata::default();
 
     // Content entities: name symbol -> text strings.
     let mut contents: HashMap<u64, Vec<String>> = HashMap::new();
+    // Ruby readings by group symbol -> reading index -> text.
+    let mut rubies: HashMap<u64, HashMap<i64, String>> = HashMap::new();
     // Styles by name symbol.
     let mut styles: HashMap<u64, KfxStyle> = HashMap::new();
     // Storylines by story name symbol.
     let mut storylines: HashMap<u64, Ion> = HashMap::new();
     // Sections by section name symbol -> story name symbol.
     let mut sections: HashMap<u64, u64> = HashMap::new();
-    // Anchors by anchor name symbol -> URI.
-    let mut anchors: HashMap<u64, String> = HashMap::new();
-    // External resources by resource name symbol -> location.
-    let mut resources: HashMap<u64, (String, Option<String>)> = HashMap::new();
-    // Raw media payloads in entity order.
-    let mut raw_media: Vec<&[u8]> = Vec::new();
+    // Anchors by anchor name symbol -> where they lead.
+    let mut anchors: HashMap<u64, Anchor> = HashMap::new();
+    // External resources by resource name symbol -> (location, MIME type).
+    let mut resources: HashMap<u64, (Option<String>, Option<String>)> = HashMap::new();
+    // Raw media payloads by entity ID.
+    let mut raw_media: HashMap<u64, &[u8]> = HashMap::new();
     let mut reading_order: Vec<u64> = Vec::new();
     let mut navigation: Option<Ion> = None;
+    let mut nav_containers: HashMap<u64, Ion> = HashMap::new();
     let mut total_text = 0usize;
     let mut fixed_layout = false;
+    // Set when the metadata says the book is laid out in spreads.
+    let mut double_page_spread = false;
+    // The name (a symbol's text) of the cover image's resource.
+    let mut cover_name: Option<String> = None;
 
     for entity in entities {
         if entity.typ == T_BC_RAW_MEDIA {
-            raw_media.push(&entity.data);
+            raw_media.insert(entity.id, &entity.data);
             continue;
         }
         let Ok(value) = parse_ion(&entity.data) else {
@@ -1138,18 +1238,22 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
                             ) else {
                                 continue;
                             };
-                            if key.contains("yj_fixed_layout")
-                                || key.contains("yj_pdf_support")
-                                || key.contains("yj_textbook")
-                            {
-                                let truthy = val.as_bool().unwrap_or(false)
+                            let is_set = || {
+                                val.as_bool().unwrap_or(false)
                                     || val.as_int().is_some_and(|n| n != 0)
-                                    || val.as_str().is_some_and(|v| {
-                                        v == "1" || v.eq_ignore_ascii_case("true")
-                                    });
-                                if truthy {
-                                    fixed_layout = true;
-                                }
+                                    || val
+                                        .as_str()
+                                        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                            };
+                            if (key.contains("yj_fixed_layout")
+                                || key.contains("yj_pdf_support")
+                                || key.contains("yj_textbook"))
+                                && is_set()
+                            {
+                                fixed_layout = true;
+                            }
+                            if key.contains("yj_double_page_spread") && is_set() {
+                                double_page_spread = true;
                             }
                             let Some(text) = val.as_str() else { continue };
                             match key {
@@ -1161,6 +1265,12 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
                                 "language" => {
                                     metadata.language = Some(text.to_string());
                                     metadata.languages.push(text.to_string());
+                                }
+                                "cover_image" => cover_name = Some(text.to_string()),
+                                "issue_date" => {
+                                    if metadata.date.is_none() {
+                                        metadata.date = Some(text.to_string());
+                                    }
                                 }
                                 "publisher" => metadata.publisher = Some(text.to_string()),
                                 "description" => metadata.description = Some(text.to_string()),
@@ -1188,7 +1298,7 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
                     }
                 }
                 if entity.typ == T_DOCUMENT_DATA {
-                    if value.field(F_DIRECTION).and_then(Ion::as_symbol) == Some(SYM_RTL) {
+                    if value.field(F_DIRECTION).and_then(Ion::as_symbol) == Some(SYM_PAGE_RTL) {
                         book.page_progression = PageProgressionDirection::Rtl;
                     }
                     if let Some(mode) = value.field(F_WRITING_MODE).and_then(Ion::as_symbol) {
@@ -1200,6 +1310,9 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
                 }
             }
             T_BOOK_NAVIGATION => navigation = Some(value),
+            T_NAV_CONTAINER => {
+                nav_containers.insert(entity.id, value);
+            }
             T_SECTION => {
                 if let Some(name) = value.field(F_SECTION_NAME).and_then(Ion::as_symbol) {
                     let story = value
@@ -1235,6 +1348,27 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
                     contents.insert(name, texts);
                 }
             }
+            T_RUBY_READINGS => {
+                let Some(group) = value.field(F_RUBY_GROUP).and_then(Ion::as_id) else {
+                    continue;
+                };
+                let readings = rubies.entry(group).or_default();
+                if let Some(list) = value.field(F_CONTENT_LIST).and_then(Ion::as_list) {
+                    for item in list {
+                        let (Some(index), Some(text)) = (
+                            item.field(F_RUBY_INDEX).and_then(Ion::as_int),
+                            item.field(F_CONTENT).and_then(Ion::as_str),
+                        ) else {
+                            continue;
+                        };
+                        total_text += text.len();
+                        if total_text > MAX_TEXT_BYTES {
+                            return Err(Error::limit_exceeded("kfx text size"));
+                        }
+                        readings.insert(index, text.to_string());
+                    }
+                }
+            }
             T_STYLE => {
                 if let Some(name) = value.field(F_STYLE_NAME).and_then(Ion::as_symbol) {
                     let style = KfxStyle {
@@ -1253,11 +1387,17 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
                 }
             }
             T_ANCHOR => {
-                if let (Some(name), Some(uri)) = (
-                    value.field(F_ANCHOR_NAME).and_then(Ion::as_symbol),
-                    value.field(F_URI).and_then(Ion::as_str),
-                ) {
-                    anchors.insert(name, uri.to_string());
+                let Some(name) = value.field(F_ANCHOR_NAME).and_then(Ion::as_symbol) else {
+                    continue;
+                };
+                if let Some(uri) = value.field(F_URI).and_then(Ion::as_str) {
+                    anchors.insert(name, Anchor::External(uri.to_string()));
+                } else if let Some(element) = value
+                    .field(F_POSITION)
+                    .and_then(|position| position.field(F_ID))
+                    .and_then(Ion::as_int)
+                {
+                    anchors.insert(name, Anchor::Element(element));
                 }
             }
             T_EXTERNAL_RESOURCE => {
@@ -1265,8 +1405,7 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
                     let location = value
                         .field(F_LOCATION)
                         .and_then(Ion::as_str)
-                        .unwrap_or("resource")
-                        .to_string();
+                        .map(str::to_string);
                     let mime = value
                         .field(F_MIME)
                         .and_then(Ion::as_str)
@@ -1284,18 +1423,37 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
         }
     }
 
-    // Pair external resources with raw media payloads in
-    // entity order (the container carries no explicit link).
+    // Pair each external resource with its raw media payload.
+    // The resource's `location` is the name of a symbol, and
+    // the raw media entity carries that symbol's ID as its
+    // entity ID. A resource with no such entity is not used:
+    // the two lists are never paired by position, because
+    // nothing makes their orders agree. `symbols` is already
+    // the unified table when fragments were merged, and the
+    // entity IDs were remapped with it.
+    let mut symbol_ids: HashMap<&str, u64> = HashMap::new();
+    for (id, name) in symbols {
+        symbol_ids
+            .entry(name.as_str())
+            .and_modify(|current| *current = (*current).min(*id))
+            .or_insert(*id);
+    }
     let mut resource_paths: HashMap<u64, String> = HashMap::new();
     let mut pdf_payload: Option<&[u8]> = None;
     let mut total_image = 0usize;
     let mut resource_names: Vec<u64> = resources.keys().copied().collect();
     resource_names.sort_unstable();
-    for (i, name) in resource_names.iter().enumerate() {
-        let Some(payload) = raw_media.get(i) else {
-            break;
-        };
+    for name in &resource_names {
         let (location, mime) = &resources[name];
+        let Some(location) = location else {
+            continue;
+        };
+        let Some(payload) = symbol_ids
+            .get(location.as_str())
+            .and_then(|id| raw_media.get(id))
+        else {
+            continue;
+        };
         if payload.starts_with(b"%PDF-") || mime.as_deref() == Some("application/pdf") {
             // Print Replica: the embedded PDF is the book.
             if pdf_payload.is_none_or(|current| payload.len() > current.len()) {
@@ -1313,29 +1471,14 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
         }
         let ext = match mime.as_deref() {
             Some("image/png") => "png",
-            Some("image/jpeg") => "jpg",
+            Some("image/jpeg" | "image/jpg") => "jpg",
             Some("image/gif") => "gif",
             Some("image/webp") => "webp",
-            _ => "bin",
+            _ => sniffed_image_extension(payload),
         };
-        let path = format!("kfx/{location}.{ext}");
+        let path = image_path(location, *name, ext);
         book.insert_image(path.clone(), *payload);
         resource_paths.insert(*name, path);
-    }
-    if let Some((_, path)) = resource_paths.iter().next() {
-        let media_type = if path.ends_with(".jpg") {
-            "image/jpeg"
-        } else if path.ends_with(".gif") {
-            "image/gif"
-        } else if path.ends_with(".webp") {
-            "image/webp"
-        } else {
-            "image/png"
-        };
-        book.cover = Some(Cover {
-            href: path.clone(),
-            media_type: media_type.to_string(),
-        });
     }
     // Print Replica with no usable storyline: hand the
     // embedded PDF to the PDF reader, keeping KFX metadata.
@@ -1379,35 +1522,70 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
     if section_order.len() > MAX_CHAPTERS {
         return Err(Error::limit_exceeded("kfx chapter count"));
     }
-    // Element ID -> chapter index, for navigation targets.
-    let mut element_chapter: HashMap<i64, usize> = HashMap::new();
-    for (chapter_index, section_name) in section_order.iter().enumerate() {
-        let Some(story_name) = sections.get(section_name) else {
+    // The chapters, in reading order: sections without a
+    // storyline leave none. Each has the file name it will be
+    // given.
+    let mut plan: Vec<(&Ion, String)> = Vec::new();
+    for (section_index, section_name) in section_order.iter().enumerate() {
+        let Some(storyline) = sections
+            .get(section_name)
+            .and_then(|story| storylines.get(story))
+        else {
             continue;
         };
-        let Some(storyline) = storylines.get(story_name) else {
-            continue;
-        };
-        let mut body = String::new();
-        if let Some(list) = storyline.field(F_CONTENT_LIST).and_then(Ion::as_list) {
-            for item in list {
-                render_item(
-                    item,
-                    &contents,
-                    &anchors,
-                    &resource_paths,
-                    &mut element_chapter,
-                    chapter_index,
-                    &mut body,
-                );
-            }
-        }
         let name = symbols
             .get(section_name)
+            .filter(|name| plain_name(name))
             .cloned()
-            .unwrap_or_else(|| format!("section{chapter_index}"));
+            .unwrap_or_else(|| format!("section{section_index}"));
+        plan.push((storyline, format!("{name}.xhtml")));
+    }
+    // Element ID -> chapter index, for navigation targets and
+    // links (which may lead forward).
+    let mut element_chapter: HashMap<i64, usize> = HashMap::new();
+    for (chapter_index, (storyline, _)) in plan.iter().enumerate() {
+        collect_element_ids(storyline, 0, chapter_index, &mut element_chapter);
+    }
+    let chapter_files: Vec<String> = plan.iter().map(|(_, file)| file.clone()).collect();
+    // The elements links lead to get an `id`.
+    let targets: HashSet<i64> = anchors
+        .values()
+        .filter_map(|anchor| match anchor {
+            Anchor::Element(id) => Some(*id),
+            Anchor::External(_) => None,
+        })
+        .collect();
+    // (chapter index, image key) of every image shown, in
+    // reading order, for the fixed-layout pages.
+    let mut shown_images: Vec<(usize, String)> = Vec::new();
+    for (chapter_index, (storyline, file)) in plan.iter().enumerate() {
+        let mut body = String::new();
+        let mut render = ChapterRender {
+            contents: &contents,
+            anchors: &anchors,
+            targets: &targets,
+            chapter_files: &chapter_files,
+            rubies: &rubies,
+            resource_paths: &resource_paths,
+            element_chapter: &mut element_chapter,
+            chapter_index,
+            images: Vec::new(),
+            text_bytes: total_text,
+            text_limit: MAX_TEXT_BYTES,
+            exceeded: false,
+        };
+        if let Some(list) = storyline.field(F_CONTENT_LIST).and_then(Ion::as_list) {
+            for item in list {
+                render.item(item, 0, &mut body);
+            }
+        }
+        if render.exceeded {
+            return Err(Error::limit_exceeded("kfx text size"));
+        }
+        total_text = render.text_bytes;
+        shown_images.extend(render.images.into_iter().map(|key| (chapter_index, key)));
         book.chapters.push(Chapter {
-            href: format!("kfx/{name}.xhtml"),
+            href: format!("{KFX_DIR}/{file}"),
             xhtml: format!(
                 "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>{}</title></head><body>{body}</body></html>",
                 escape_html(&book.title)
@@ -1418,11 +1596,32 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
             semantic_types: Vec::new(),
         });
     }
+    // The cover: the resource the metadata names. Without one,
+    // the first image the chapters show, and failing that the
+    // image whose resource name has the lowest symbol ID, so the
+    // choice never depends on map order.
+    let cover_path = cover_name
+        .as_deref()
+        .and_then(|name| symbol_ids.get(name))
+        .and_then(|name| resource_paths.get(name))
+        .or_else(|| shown_images.first().map(|(_, key)| key))
+        .or_else(|| {
+            resource_names
+                .iter()
+                .find_map(|name| resource_paths.get(name))
+        });
+    if let Some(path) = cover_path {
+        book.cover = Some(Cover {
+            href: path.clone(),
+            media_type: image_media_type(path).to_string(),
+        });
+    }
     if book.chapters.is_empty() {
         return Err(Error::missing("kfx storyline content"));
     }
 
     // Table of contents from the navigation entity.
+    let mut toc: Vec<TocEntry> = Vec::new();
     if let Some(nav) = &navigation {
         if let Some(orders) = nav.as_list() {
             for order in orders {
@@ -1430,45 +1629,26 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
                     continue;
                 };
                 for container in containers {
+                    // A container is either written out in place or
+                    // named by the symbol of its own entity.
+                    let container = match container.as_symbol() {
+                        Some(id) => match nav_containers.get(&id) {
+                            Some(found) => found,
+                            None => continue,
+                        },
+                        None => container,
+                    };
                     if container.field(F_NAV_TYPE).and_then(Ion::as_symbol) != Some(SYM_TOC) {
                         continue;
                     }
                     if let Some(entries) = container.field(F_ENTRIES).and_then(Ion::as_list) {
-                        for entry in entries {
-                            let label = entry
-                                .field(F_REPRESENTATION)
-                                .and_then(|rep| rep.field(F_LABEL))
-                                .and_then(Ion::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            let target_id = entry
-                                .field(F_TARGET_POSITION)
-                                .and_then(|pos| pos.field(F_ID))
-                                .and_then(Ion::as_int);
-                            let chapter_index = target_id
-                                .and_then(|id| element_chapter.get(&id).copied())
-                                .unwrap_or(0);
-                            if !label.is_empty() {
-                                book.toc.push(TocEntry {
-                                    label,
-                                    href: book
-                                        .chapters
-                                        .get(chapter_index)
-                                        .map(|c| c.href.clone())
-                                        .unwrap_or_default(),
-                                    fragment: None,
-                                    level: 0,
-                                    chapter_index: Some(chapter_index),
-                                    char_offset: Some(CharOffset(0)),
-                                    epub_type: None,
-                                });
-                            }
-                        }
+                        read_toc_entries(entries, 0, &element_chapter, &book.chapters, &mut toc);
                     }
                 }
             }
         }
     }
+    book.toc = toc;
 
     if fixed_layout {
         book.fixed_layout = true;
@@ -1484,51 +1664,40 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
             selected: true,
             ..PublicationRendition::default()
         }];
-        // Page images in chapter order become fixed-layout
+        // Page images in reading order become fixed-layout
         // pages; text chapters stay for search/read-aloud.
         let mut pages = Vec::new();
-        for (chapter_index, chapter) in book.chapters.iter().enumerate() {
-            let mut rest = chapter.xhtml.as_str();
-            while let Some(at) = rest.find("<img src=\"") {
-                let after = &rest[at + 10..];
-                let Some(end) = after.find('"') else { break };
-                let href = &after[..end];
-                if let Some(bytes) = book.images.get(href) {
-                    let (width, height) = match image_dimensions(bytes) {
-                        Some((w, h)) => (Some(w), Some(h)),
-                        None => (None, None),
-                    };
-                    let media_type = if href.ends_with(".jpg") {
-                        "image/jpeg"
-                    } else if href.ends_with(".gif") {
-                        "image/gif"
-                    } else if href.ends_with(".webp") {
-                        "image/webp"
-                    } else {
-                        "image/png"
-                    };
-                    pages.push(FixedLayoutPage {
-                        spine_index: pages.len(),
-                        chapter_index: Some(chapter_index),
-                        href: href.to_string(),
-                        idref: None,
-                        linear: true,
-                        width,
-                        height,
-                        image: Some(FixedLayoutImage {
-                            href: href.to_string(),
-                            media_type: media_type.to_string(),
-                            width,
-                            height,
-                        }),
-                        page_spread: None,
-                    });
-                    if pages.len() > MAX_CHAPTERS {
-                        return Err(Error::limit_exceeded("kfx fixed page count"));
-                    }
-                }
-                rest = &after[end..];
+        for (chapter_index, href) in &shown_images {
+            let Some(bytes) = book.images.get(href) else {
+                continue;
+            };
+            let (width, height) = match image_dimensions(bytes) {
+                Some((w, h)) => (Some(w), Some(h)),
+                None => (None, None),
+            };
+            let media_type = image_media_type(href);
+            pages.push(FixedLayoutPage {
+                spine_index: pages.len(),
+                chapter_index: Some(*chapter_index),
+                href: href.clone(),
+                idref: None,
+                linear: true,
+                width,
+                height,
+                image: Some(FixedLayoutImage {
+                    href: href.clone(),
+                    media_type: media_type.to_string(),
+                    width,
+                    height,
+                }),
+                page_spread: None,
+            });
+            if pages.len() > MAX_CHAPTERS {
+                return Err(Error::limit_exceeded("kfx fixed page count"));
             }
+        }
+        if double_page_spread {
+            assign_page_sides(&mut pages, book.page_progression);
         }
         book.fixed_layout_pages = pages;
     }
@@ -1539,397 +1708,788 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
     Ok(book)
 }
 
-/// Render one storyline content item (paragraph, heading,
-/// image, list, table, footnote, or nested container) as
-/// XHTML. Unknown element types keep their text and children
-/// rather than dropping content.
-#[allow(clippy::too_many_arguments)]
-fn render_item(
-    item: &Ion,
-    contents: &HashMap<u64, Vec<String>>,
-    anchors: &HashMap<u64, String>,
-    resource_paths: &HashMap<u64, String>,
-    element_chapter: &mut HashMap<i64, usize>,
-    chapter_index: usize,
-    out: &mut String,
-) {
-    render_item_depth(
-        item,
-        contents,
-        anchors,
-        resource_paths,
-        element_chapter,
-        chapter_index,
-        0,
-        out,
-    );
+/// An item's inline content as positions: each character of
+/// its text takes one, and so does each inline child (an
+/// image, or a nested text item), whose XHTML is kept in
+/// `children` under its position (the slot in `chars` holds a
+/// placeholder). Style events count these positions.
+#[derive(Default)]
+struct Inline {
+    chars: Vec<char>,
+    /// (position, XHTML), in position order.
+    children: Vec<(usize, String)>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_children(
-    item: &Ion,
-    contents: &HashMap<u64, Vec<String>>,
-    anchors: &HashMap<u64, String>,
-    resource_paths: &HashMap<u64, String>,
-    element_chapter: &mut HashMap<i64, usize>,
-    chapter_index: usize,
-    depth: usize,
-    out: &mut String,
-) {
-    if let Some(children) = item.field(F_CONTENT_LIST).and_then(Ion::as_list) {
-        for child in children {
-            render_item_depth(
-                child,
-                contents,
-                anchors,
-                resource_paths,
-                element_chapter,
-                chapter_index,
-                depth + 1,
-                out,
-            );
+impl Inline {
+    fn push_text(&mut self, text: &str) {
+        self.chars.extend(text.chars());
+    }
+
+    fn push_child(&mut self, html: String) {
+        self.children.push((self.chars.len(), html));
+        self.chars.push('\u{fffc}');
+    }
+
+    fn len(&self) -> usize {
+        self.chars.len()
+    }
+
+    /// The XHTML of positions `from..to`: text escaped, child
+    /// XHTML as it is.
+    fn html(&self, from: usize, to: usize) -> String {
+        let first = self.children.partition_point(|(at, _)| *at < from);
+        let mut out = String::new();
+        let mut pos = from;
+        for (at, html) in self.children[first..].iter().take_while(|(at, _)| *at < to) {
+            out.push_str(&escape_html(
+                &self.chars[pos..*at].iter().collect::<String>(),
+            ));
+            out.push_str(html);
+            pos = at + 1;
+        }
+        out.push_str(&escape_html(
+            &self.chars[pos..to].iter().collect::<String>(),
+        ));
+        out
+    }
+}
+
+/// What a style event puts on its range of positions.
+#[derive(Clone)]
+enum Mark {
+    /// A link, as an `<a href>`.
+    Link(String),
+    /// A style class, as a `<span>`.
+    Style(u64),
+    /// A reading over the range, as `<ruby>`.
+    Ruby(String),
+}
+
+impl Mark {
+    /// Outer to inner: a link wraps a style, which wraps a
+    /// ruby when they start together.
+    fn rank(&self) -> u8 {
+        match self {
+            Mark::Link(_) => 0,
+            Mark::Style(_) => 1,
+            Mark::Ruby(_) => 2,
+        }
+    }
+
+    fn open(&self) -> String {
+        match self {
+            Mark::Link(uri) => format!("<a href=\"{}\">", escape_html(uri)),
+            Mark::Style(style) => format!("<span class=\"kfx-s{style}\">"),
+            Mark::Ruby(_) => "<ruby>".to_string(),
+        }
+    }
+
+    fn close(&self) -> String {
+        match self {
+            Mark::Link(_) => "</a>".to_string(),
+            Mark::Style(_) => "</span>".to_string(),
+            Mark::Ruby(reading) => format!("<rt>{}</rt></ruby>", escape_html(reading)),
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_item_depth(
-    item: &Ion,
-    contents: &HashMap<u64, Vec<String>>,
-    anchors: &HashMap<u64, String>,
-    resource_paths: &HashMap<u64, String>,
-    element_chapter: &mut HashMap<i64, usize>,
+/// A style event: a range of positions and what it puts there.
+struct Event {
+    offset: usize,
+    length: usize,
+    mark: Mark,
+}
+
+/// The XHTML of one item's own inline content, and whether it
+/// already includes the item's children (an item whose child
+/// list mixes text and inline children shows them in place,
+/// so they must not be rendered a second time).
+struct Text {
+    html: String,
+    children_done: bool,
+}
+
+/// Where an anchor (a link target) leads.
+enum Anchor {
+    /// An address outside the book, used as it is.
+    External(String),
+    /// A content element of the book, by its ID.
+    Element(i64),
+}
+
+/// What rendering one chapter's storyline needs, and what it
+/// finds: the text, link and image tables are read-only, the
+/// element IDs seen are recorded for navigation targets, and
+/// the images shown are listed in document order.
+struct ChapterRender<'a> {
+    contents: &'a HashMap<u64, Vec<String>>,
+    anchors: &'a HashMap<u64, Anchor>,
+    /// Element IDs that links lead to: these get an `id`.
+    targets: &'a HashSet<i64>,
+    /// File name of each chapter, from the chapter directory.
+    chapter_files: &'a [String],
+    /// Ruby readings: group symbol -> reading index -> text.
+    rubies: &'a HashMap<u64, HashMap<i64, String>>,
+    resource_paths: &'a HashMap<u64, String>,
+    element_chapter: &'a mut HashMap<i64, usize>,
     chapter_index: usize,
-    depth: usize,
-    out: &mut String,
+    /// Keys (in [`Book::images`]) of the images the chapter
+    /// shows, in document order.
+    images: Vec<String>,
+    /// Bytes of text taken so far: the text entities already
+    /// stored, plus every piece of text a chapter puts on its
+    /// pages (a text entity referred to many times counts each
+    /// time).
+    text_bytes: usize,
+    text_limit: usize,
+    /// Set when `text_bytes` went over `text_limit`; the text
+    /// that would have gone over is left out.
+    exceeded: bool,
+}
+
+/// Which side of a spread each page is on, in a book laid out
+/// in spreads. The pages themselves carry no side: a section
+/// that shows two pages is one spread, whose first page is on
+/// the right when pages turn right to left and on the left
+/// otherwise. A section with a single page is not part of a
+/// spread, and its page is left without a side.
+fn assign_page_sides(pages: &mut [FixedLayoutPage], direction: PageProgressionDirection) {
+    let (first, second) = if direction == PageProgressionDirection::Rtl {
+        (PageSpreadSide::Right, PageSpreadSide::Left)
+    } else {
+        (PageSpreadSide::Left, PageSpreadSide::Right)
+    };
+    let mut start = 0;
+    while start < pages.len() {
+        let chapter = pages[start].chapter_index;
+        let end = pages[start..]
+            .iter()
+            .position(|page| page.chapter_index != chapter)
+            .map_or(pages.len(), |len| start + len);
+        if end - start == 2 {
+            pages[start].page_spread = Some(first);
+            pages[start + 1].page_spread = Some(second);
+        }
+        start = end;
+    }
+}
+
+/// How deep table of contents entries may nest.
+const MAX_TOC_DEPTH: usize = 64;
+
+/// Read `entries` and the entries nested in them, in order,
+/// each after its parent. `level` is the nesting depth of
+/// `entries`; at most [`MAX_TOC_ENTRIES`] are kept, and
+/// entries nested deeper than [`MAX_TOC_DEPTH`] are left out.
+fn read_toc_entries(
+    entries: &[Ion],
+    level: usize,
+    element_chapter: &HashMap<i64, usize>,
+    chapters: &[Chapter],
+    toc: &mut Vec<TocEntry>,
 ) {
+    if level >= MAX_TOC_DEPTH {
+        return;
+    }
+    for entry in entries {
+        if toc.len() >= MAX_TOC_ENTRIES {
+            return;
+        }
+        let label = entry
+            .field(F_REPRESENTATION)
+            .and_then(|rep| rep.field(F_LABEL))
+            .and_then(Ion::as_str)
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let target_id = entry
+            .field(F_TARGET_POSITION)
+            .and_then(|pos| pos.field(F_ID))
+            .and_then(Ion::as_int);
+        let chapter_index = target_id
+            .and_then(|id| element_chapter.get(&id).copied())
+            .unwrap_or(0);
+        // An entry with no label is left out, and the entries
+        // inside it stay at its level.
+        let child_level = if label.is_empty() {
+            level
+        } else {
+            toc.push(TocEntry {
+                label,
+                href: chapters
+                    .get(chapter_index)
+                    .map(|c| c.href.clone())
+                    .unwrap_or_default(),
+                fragment: None,
+                level,
+                chapter_index: Some(chapter_index),
+                char_offset: Some(CharOffset(0)),
+                epub_type: None,
+            });
+            level + 1
+        };
+        if let Some(children) = entry.field(F_ENTRIES).and_then(Ion::as_list) {
+            read_toc_entries(children, child_level, element_chapter, chapters, toc);
+        }
+    }
+}
+
+/// The `id` attribute value of the content element `element`.
+fn element_id(element: i64) -> String {
+    format!("kfx-{element}")
+}
+
+/// Record the chapter of `item` and of everything inside it.
+fn collect_element_ids(item: &Ion, depth: usize, chapter: usize, ids: &mut HashMap<i64, usize>) {
     if depth > 64 {
         return;
     }
     if let Some(id) = item.field(F_ID).and_then(Ion::as_int) {
-        element_chapter.insert(id, chapter_index);
+        ids.entry(id).or_insert(chapter);
     }
-    let typ = item.field(F_TYPE).and_then(Ion::as_symbol);
-    let class = item
-        .field(F_STYLE)
-        .and_then(Ion::as_symbol)
-        .map(|style| format!(" class=\"kfx-s{style}\""))
-        .unwrap_or_default();
-    match typ {
-        Some(SYM_IMAGE) => {
-            let alt = item.field(F_ALT_TEXT).and_then(Ion::as_str).unwrap_or("");
-            if let Some(path) = item
-                .field(F_RESOURCE_NAME)
-                .and_then(Ion::as_symbol)
-                .and_then(|name| resource_paths.get(&name))
-            {
-                out.push_str(&format!(
-                    "<p{class}><img src=\"{}\" alt=\"{}\"/></p>",
-                    escape_html(path),
-                    escape_html(alt)
-                ));
+    if let Some(children) = item.field(F_CONTENT_LIST).and_then(Ion::as_list) {
+        for child in children {
+            collect_element_ids(child, depth + 1, chapter, ids);
+        }
+    }
+}
+
+/// `path` (an archive path under [`KFX_DIR`]) as a reference
+/// from a chapter, which lives in the same directory: the
+/// layout resolves it against the chapter's own path.
+fn chapter_relative(path: &str) -> &str {
+    path.strip_prefix(KFX_DIR)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .unwrap_or(path)
+}
+
+/// How many elements one text may have open at once.
+const MAX_EVENT_DEPTH: usize = 64;
+
+/// A range of positions that is still to be opened.
+struct Span {
+    start: usize,
+    end: usize,
+    mark: Mark,
+}
+
+impl Span {
+    /// The order of opening: earlier first, then the longer
+    /// (the one that contains the other), then outer marks
+    /// before inner ones.
+    fn order(&self) -> (usize, usize, u8) {
+        (self.start, usize::MAX - self.end, self.mark.rank())
+    }
+}
+
+/// Put `span` into `pending`, which is sorted so the span to
+/// open next is last.
+fn enqueue(pending: &mut Vec<Span>, span: Span) {
+    let key = span.order();
+    let at = pending.partition_point(|other| other.order() > key);
+    pending.insert(at, span);
+}
+
+/// `inline` with the style events applied as nested links,
+/// spans and ruby. Events whose ranges cross are cut where
+/// the inner one ends so the markup stays nested: a link or
+/// style is cut around a ruby (a reading is never split), and
+/// of two crossing ruby the later one stops where the earlier
+/// ends.
+fn apply_events(inline: &Inline, events: Vec<Event>) -> String {
+    let len = inline.len();
+    let mut pending: Vec<Span> = Vec::new();
+    for event in events {
+        if event.offset < len {
+            let end = event.offset.saturating_add(event.length).min(len);
+            enqueue(
+                &mut pending,
+                Span {
+                    start: event.offset,
+                    end,
+                    mark: event.mark,
+                },
+            );
+        }
+    }
+    if pending.is_empty() {
+        return inline.html(0, len);
+    }
+    // Opened elements and where each closes, innermost last.
+    let mut open: Vec<Span> = Vec::new();
+    // Cuts make more spans; this keeps the work in proportion
+    // to the events given.
+    let mut budget = pending.len().saturating_mul(4).saturating_add(64);
+    let mut out = String::new();
+    let mut pos = 0usize;
+    // Close what ends at or before `at`.
+    fn close_until(
+        inline: &Inline,
+        open: &mut Vec<Span>,
+        out: &mut String,
+        pos: &mut usize,
+        at: usize,
+    ) {
+        while let Some(top) = open.last() {
+            if top.end > at {
+                break;
             }
+            out.push_str(&inline.html(*pos, top.end));
+            *pos = top.end;
+            out.push_str(&top.mark.close());
+            open.pop();
         }
-        Some(SYM_LIST) => {
-            out.push_str(&format!("<ul{class}>"));
-            render_children(
-                item,
-                contents,
-                anchors,
-                resource_paths,
-                element_chapter,
-                chapter_index,
-                depth,
-                out,
-            );
-            out.push_str("</ul>");
+    }
+    while let Some(mut span) = pending.pop() {
+        close_until(inline, &mut open, &mut out, &mut pos, span.start);
+        if span.end <= span.start {
+            continue;
         }
-        Some(SYM_LIST_ITEM) => {
-            out.push_str(&format!("<li{class}>"));
-            out.push_str(&item_text(item, contents, anchors));
-            render_children(
-                item,
-                contents,
-                anchors,
-                resource_paths,
-                element_chapter,
-                chapter_index,
-                depth,
-                out,
-            );
-            out.push_str("</li>");
+        if open.len() >= MAX_EVENT_DEPTH || budget == 0 {
+            continue;
         }
-        Some(SYM_TABLE) => {
-            out.push_str(&format!("<table{class}>"));
-            if let Some(rows) = item.field(F_CONTENT_LIST).and_then(Ion::as_list) {
-                for row in rows.iter().take(4096) {
-                    render_table_row(
-                        row,
-                        contents,
-                        anchors,
-                        resource_paths,
-                        element_chapter,
-                        chapter_index,
-                        depth,
-                        out,
-                    );
-                }
+        // The elements still open end inside `span` when they
+        // end before it does.
+        while let Some(top) = open.last() {
+            if top.end >= span.end {
+                break;
             }
-            out.push_str("</table>");
-        }
-        Some(SYM_TABLE_ROW) => {
-            render_table_row(
-                item,
-                contents,
-                anchors,
-                resource_paths,
-                element_chapter,
-                chapter_index,
-                depth,
-                out,
-            );
-        }
-        Some(SYM_FOOTNOTE) => {
-            out.push_str(&format!("<aside{class} epub:type=\"footnote\">"));
-            let text = item_text(item, contents, anchors);
-            if !text.is_empty() {
-                out.push_str(&format!("<p>{text}</p>"));
-            }
-            render_children(
-                item,
-                contents,
-                anchors,
-                resource_paths,
-                element_chapter,
-                chapter_index,
-                depth,
-                out,
-            );
-            out.push_str("</aside>");
-        }
-        Some(SYM_SIDEBAR) | Some(SYM_FIGURE) | Some(SYM_CONTAINER) => {
-            let tag = match typ {
-                Some(SYM_SIDEBAR) => "aside",
-                Some(SYM_FIGURE) => "figure",
-                _ => "div",
-            };
-            out.push_str(&format!("<{tag}{class}>"));
-            let text = item_text(item, contents, anchors);
-            if !text.is_empty() {
-                out.push_str(&format!("<p>{text}</p>"));
-            }
-            render_children(
-                item,
-                contents,
-                anchors,
-                resource_paths,
-                element_chapter,
-                chapter_index,
-                depth,
-                out,
-            );
-            out.push_str(&format!("</{tag}>"));
-        }
-        Some(SYM_INLINE) => {
-            out.push_str(&format!("<span{class}>"));
-            out.push_str(&item_text(item, contents, anchors));
-            render_children(
-                item,
-                contents,
-                anchors,
-                resource_paths,
-                element_chapter,
-                chapter_index,
-                depth,
-                out,
-            );
-            out.push_str("</span>");
-        }
-        Some(SYM_TEXT) | None => {
-            let heading = item
-                .field(F_HEADING_LEVEL)
-                .and_then(Ion::as_int)
-                .filter(|level| (1..=6).contains(level));
-            let text = item_text(item, contents, anchors);
-            if text.is_empty() {
-                render_children(
-                    item,
-                    contents,
-                    anchors,
-                    resource_paths,
-                    element_chapter,
-                    chapter_index,
-                    depth,
-                    out,
+            let is_ruby = matches!(span.mark, Mark::Ruby(_));
+            let top_is_ruby = matches!(top.mark, Mark::Ruby(_));
+            if is_ruby && !top_is_ruby {
+                // Close the link or style where the ruby
+                // starts and open its rest inside the ruby.
+                out.push_str(&inline.html(pos, span.start));
+                pos = span.start;
+                let Some(top) = open.pop() else { break };
+                out.push_str(&top.mark.close());
+                enqueue(
+                    &mut pending,
+                    Span {
+                        start: span.start,
+                        end: top.end,
+                        mark: top.mark,
+                    },
                 );
-                return;
+            } else if is_ruby {
+                span.end = top.end;
+                break;
+            } else {
+                let rest = Span {
+                    start: top.end,
+                    end: span.end,
+                    mark: span.mark.clone(),
+                };
+                span.end = top.end;
+                enqueue(&mut pending, rest);
+                break;
             }
-            match heading {
-                Some(level) => {
-                    out.push_str(&format!("<h{level}{class}>{text}</h{level}>"));
-                }
-                None => out.push_str(&format!("<p{class}>{text}</p>")),
-            }
-            render_children(
-                item,
-                contents,
-                anchors,
-                resource_paths,
-                element_chapter,
-                chapter_index,
-                depth,
-                out,
-            );
         }
-        _ => {
-            let text = item_text(item, contents, anchors);
-            if !text.is_empty() {
-                out.push_str(&format!("<p{class}>{text}</p>"));
-            }
-            render_children(
-                item,
-                contents,
-                anchors,
-                resource_paths,
-                element_chapter,
-                chapter_index,
-                depth,
-                out,
-            );
+        if span.end <= span.start {
+            continue;
         }
+        budget -= 1;
+        out.push_str(&inline.html(pos, span.start));
+        pos = span.start;
+        out.push_str(&span.mark.open());
+        open.push(span);
     }
+    close_until(inline, &mut open, &mut out, &mut pos, usize::MAX);
+    out.push_str(&inline.html(pos, len));
+    out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_table_row(
-    row: &Ion,
-    contents: &HashMap<u64, Vec<String>>,
-    anchors: &HashMap<u64, String>,
-    resource_paths: &HashMap<u64, String>,
-    element_chapter: &mut HashMap<i64, usize>,
-    chapter_index: usize,
-    depth: usize,
-    out: &mut String,
-) {
-    if depth > 64 {
-        return;
+impl ChapterRender<'_> {
+    /// Count `bytes` of text against the limit; false once it
+    /// is over, and the text must be left out.
+    fn take(&mut self, bytes: usize) -> bool {
+        self.text_bytes = self.text_bytes.saturating_add(bytes);
+        if self.text_bytes > self.text_limit {
+            self.exceeded = true;
+        }
+        !self.exceeded
     }
-    if let Some(id) = row.field(F_ID).and_then(Ion::as_int) {
-        element_chapter.insert(id, chapter_index);
-    }
-    out.push_str("<tr>");
-    if let Some(cells) = row.field(F_CONTENT_LIST).and_then(Ion::as_list) {
-        for cell in cells.iter().take(1024) {
-            if let Some(id) = cell.field(F_ID).and_then(Ion::as_int) {
-                element_chapter.insert(id, chapter_index);
+
+    /// The `href` of a link to `anchor`: an outside address as
+    /// it is, an element of the book as the file name of its
+    /// chapter and the `id` the element is given. None when the
+    /// element is in no chapter.
+    fn link(&self, anchor: u64) -> Option<String> {
+        match self.anchors.get(&anchor)? {
+            Anchor::External(uri) => Some(uri.clone()),
+            Anchor::Element(element) => {
+                let chapter = self.element_chapter.get(element)?;
+                let file = self.chapter_files.get(*chapter)?;
+                Some(format!("{file}#{}", element_id(*element)))
             }
-            let header = cell.field(F_HEADER).is_some_and(|v| {
-                v.as_bool().unwrap_or(false) || v.as_int().is_some_and(|n| n != 0)
-            });
-            let tag = if header { "th" } else { "td" };
-            let class = cell
-                .field(F_STYLE)
-                .and_then(Ion::as_symbol)
-                .map(|style| format!(" class=\"kfx-s{style}\""))
-                .unwrap_or_default();
-            let mut attrs = String::new();
-            if let Some(span) = cell
-                .field(F_TABLE_COLUMN_SPAN)
-                .and_then(Ion::as_int)
-                .filter(|span| (2..=64).contains(span))
-            {
-                attrs.push_str(&format!(" colspan=\"{span}\""));
-            }
-            if let Some(span) = cell
-                .field(F_TABLE_ROW_SPAN)
-                .and_then(Ion::as_int)
-                .filter(|span| (2..=64).contains(span))
-            {
-                attrs.push_str(&format!(" rowspan=\"{span}\""));
-            }
-            out.push_str(&format!("<{tag}{class}{attrs}>"));
-            out.push_str(&item_text(cell, contents, anchors));
-            render_children(
-                cell,
-                contents,
-                anchors,
-                resource_paths,
-                element_chapter,
-                chapter_index,
-                depth + 1,
-                out,
-            );
-            out.push_str(&format!("</{tag}>"));
         }
     }
-    out.push_str("</tr>");
-}
 
-/// Text of one item with style events (inline styles and
-/// links) applied as spans/anchors. Offsets are in chars.
-fn item_text(
-    item: &Ion,
-    contents: &HashMap<u64, Vec<String>>,
-    anchors: &HashMap<u64, String>,
-) -> String {
-    let Some(content) = item.field(F_CONTENT) else {
-        return String::new();
-    };
-    let (Some(name), Some(index)) = (
-        content.field(F_NAME).and_then(Ion::as_symbol),
-        content.field(F_INDEX).and_then(Ion::as_int),
-    ) else {
-        return String::new();
-    };
-    let Some(text) = contents
-        .get(&name)
-        .and_then(|texts| texts.get(index as usize))
-    else {
-        return String::new();
-    };
-    let chars: Vec<char> = text.chars().collect();
-    let mut events: Vec<(usize, usize, Option<u64>, Option<String>)> = Vec::new();
-    if let Some(list) = item.field(F_STYLE_EVENTS).and_then(Ion::as_list) {
+    /// The style events of an item. A ruby reading is text
+    /// the page shows, so it counts toward the text limit; one
+    /// that would go over is left out.
+    fn events(&mut self, item: &Ion) -> Vec<Event> {
+        let mut events = Vec::new();
+        let Some(list) = item.field(F_STYLE_EVENTS).and_then(Ion::as_list) else {
+            return events;
+        };
         for event in list {
             let offset = event.field(F_OFFSET).and_then(Ion::as_int).unwrap_or(0);
             let length = event.field(F_LENGTH).and_then(Ion::as_int).unwrap_or(0);
             if offset < 0 || length <= 0 {
                 continue;
             }
-            let style = event.field(F_STYLE).and_then(Ion::as_symbol);
-            let uri = event
+            let (offset, length) = (offset as usize, length as usize);
+            if let Some(uri) = event
                 .field(F_LINK_TO)
                 .and_then(Ion::as_symbol)
-                .and_then(|anchor| anchors.get(&anchor).cloned());
-            events.push((offset as usize, length as usize, style, uri));
-        }
-    }
-    if events.is_empty() {
-        return escape_html(text);
-    }
-    events.sort_by_key(|(offset, _, _, _)| *offset);
-    let mut out = String::new();
-    let mut pos = 0usize;
-    for (offset, length, style, uri) in events {
-        if offset < pos || offset >= chars.len() {
-            continue;
-        }
-        let end = (offset + length).min(chars.len());
-        out.push_str(&escape_html(&chars[pos..offset].iter().collect::<String>()));
-        let inner = escape_html(&chars[offset..end].iter().collect::<String>());
-        match (style, uri) {
-            (_, Some(uri)) => {
-                out.push_str(&format!("<a href=\"{}\">{inner}</a>", escape_html(&uri)));
+                .and_then(|anchor| self.link(anchor))
+            {
+                events.push(Event {
+                    offset,
+                    length,
+                    mark: Mark::Link(uri),
+                });
             }
-            (Some(style), None) => {
-                out.push_str(&format!("<span class=\"kfx-s{style}\">{inner}</span>"));
+            if let Some(style) = event.field(F_STYLE).and_then(Ion::as_symbol) {
+                events.push(Event {
+                    offset,
+                    length,
+                    mark: Mark::Style(style),
+                });
             }
-            (None, None) => out.push_str(&inner),
+            let Some(readings) = event
+                .field(F_RUBY_GROUP)
+                .and_then(Ion::as_id)
+                .and_then(|group| self.rubies.get(&group))
+            else {
+                continue;
+            };
+            // One reading for the whole range, or one for each
+            // part of it (a part's offset counts from the
+            // start of the range).
+            let mut wanted: Vec<(usize, usize, &String)> = Vec::new();
+            if let Some(parts) = event.field(F_RUBY_PARTS).and_then(Ion::as_list) {
+                for part in parts {
+                    let (Some(at), Some(len), Some(reading)) = (
+                        part.field(F_OFFSET).and_then(Ion::as_int),
+                        part.field(F_LENGTH).and_then(Ion::as_int),
+                        part.field(F_RUBY_INDEX)
+                            .and_then(Ion::as_int)
+                            .and_then(|index| readings.get(&index)),
+                    ) else {
+                        continue;
+                    };
+                    if at < 0 || len <= 0 {
+                        continue;
+                    }
+                    wanted.push((offset.saturating_add(at as usize), len as usize, reading));
+                }
+            } else if let Some(reading) = event
+                .field(F_RUBY_INDEX)
+                .and_then(Ion::as_int)
+                .and_then(|index| readings.get(&index))
+            {
+                wanted.push((offset, length, reading));
+            }
+            for (offset, length, reading) in wanted {
+                self.text_bytes = self.text_bytes.saturating_add(reading.len());
+                if self.text_bytes > self.text_limit {
+                    self.exceeded = true;
+                    return events;
+                }
+                events.push(Event {
+                    offset,
+                    length,
+                    mark: Mark::Ruby(reading.clone()),
+                });
+            }
         }
-        pos = end;
+        events
     }
-    out.push_str(&escape_html(&chars[pos..].iter().collect::<String>()));
-    out
+
+    /// The text `content` (field 145) of an item: a reference
+    /// to a string of a text entity, or the string itself.
+    fn own_text(&self, item: &Ion) -> Option<String> {
+        let content = item.field(F_CONTENT)?;
+        if let Some(text) = content.as_str() {
+            return Some(text.to_string());
+        }
+        let name = content.field(F_NAME).and_then(Ion::as_symbol)?;
+        let index = usize::try_from(content.field(F_INDEX).and_then(Ion::as_int)?).ok()?;
+        self.contents.get(&name)?.get(index).cloned()
+    }
+
+    /// Own inline content of an item, with its style events
+    /// applied.
+    fn text(&mut self, item: &Ion, depth: usize) -> Text {
+        let mixed = item
+            .field(F_CONTENT_LIST)
+            .and_then(Ion::as_list)
+            .filter(|list| list.iter().any(|entry| entry.as_str().is_some()));
+        let mut inline = Inline::default();
+        let children_done = if let Some(list) = mixed {
+            // A child list that mixes strings and inline
+            // children: the strings are text, and each child
+            // takes one position in place.
+            for entry in list {
+                match entry.as_str() {
+                    Some(text) => {
+                        if !self.take(text.len()) {
+                            break;
+                        }
+                        inline.push_text(text);
+                    }
+                    None => inline.push_child(self.inline_child(entry, depth + 1)),
+                }
+            }
+            true
+        } else {
+            if let Some(text) = self.own_text(item) {
+                if self.take(text.len()) {
+                    inline.push_text(&text);
+                }
+            }
+            false
+        };
+        Text {
+            html: apply_events(&inline, self.events(item)),
+            children_done,
+        }
+    }
+
+    /// An inline child of a text item, as XHTML for the middle
+    /// of a line.
+    fn inline_child(&mut self, child: &Ion, depth: usize) -> String {
+        if depth > 64 {
+            return String::new();
+        }
+        if let Some(id) = child.field(F_ID).and_then(Ion::as_int) {
+            self.element_chapter.entry(id).or_insert(self.chapter_index);
+        }
+        match child.field(F_TYPE).and_then(Ion::as_symbol) {
+            Some(SYM_IMAGE) => self.image(child, "", false),
+            Some(SYM_TEXT) | Some(SYM_INLINE) | None => {
+                let class = self.attributes(child);
+                let text = self.text(child, depth);
+                let mut inner = text.html;
+                if !text.children_done {
+                    self.children(child, depth, &mut inner);
+                }
+                format!("<span{class}>{inner}</span>")
+            }
+            Some(_) => {
+                let mut out = String::new();
+                self.item(child, depth, &mut out);
+                out
+            }
+        }
+    }
+
+    /// An image item as `<img>`, wrapped in a paragraph with
+    /// the item's style class unless it is inline. Empty when
+    /// the resource is not in the book.
+    fn image(&mut self, item: &Ion, class: &str, block: bool) -> String {
+        let alt = item.field(F_ALT_TEXT).and_then(Ion::as_str).unwrap_or("");
+        let Some(path) = item
+            .field(F_RESOURCE_NAME)
+            .and_then(Ion::as_symbol)
+            .and_then(|name| self.resource_paths.get(&name))
+        else {
+            return String::new();
+        };
+        let img = format!(
+            "<img src=\"{}\" alt=\"{}\"/>",
+            escape_html(chapter_relative(path)),
+            escape_html(alt)
+        );
+        self.images.push(path.clone());
+        if block {
+            format!("<p{class}>{img}</p>")
+        } else {
+            img
+        }
+    }
+
+    fn children(&mut self, item: &Ion, depth: usize, out: &mut String) {
+        if let Some(children) = item.field(F_CONTENT_LIST).and_then(Ion::as_list) {
+            for child in children {
+                self.item(child, depth + 1, out);
+            }
+        }
+    }
+
+    /// The children of `item` after its own text, unless the
+    /// text already showed them.
+    fn children_after(&mut self, item: &Ion, depth: usize, text: &Text, out: &mut String) {
+        if !text.children_done {
+            self.children(item, depth, out);
+        }
+    }
+
+    /// The `class` and `id` attributes of an item's element: the
+    /// class of its style, and an `id` when a link leads to it.
+    fn attributes(&self, item: &Ion) -> String {
+        let mut attrs = String::new();
+        if let Some(style) = item.field(F_STYLE).and_then(Ion::as_symbol) {
+            attrs.push_str(&format!(" class=\"kfx-s{style}\""));
+        }
+        if let Some(id) = item
+            .field(F_ID)
+            .and_then(Ion::as_int)
+            .filter(|id| *id >= 0 && self.targets.contains(id))
+        {
+            attrs.push_str(&format!(" id=\"{}\"", element_id(id)));
+        }
+        attrs
+    }
+
+    /// Render one storyline content item (paragraph, heading,
+    /// image, list, table, footnote, or nested container) as
+    /// XHTML. Unknown element types keep their text and
+    /// children rather than dropping content.
+    fn item(&mut self, item: &Ion, depth: usize, out: &mut String) {
+        if depth > 64 {
+            return;
+        }
+        if let Some(id) = item.field(F_ID).and_then(Ion::as_int) {
+            self.element_chapter.entry(id).or_insert(self.chapter_index);
+        }
+        let typ = item.field(F_TYPE).and_then(Ion::as_symbol);
+        let attrs = self.attributes(item);
+        match typ {
+            Some(SYM_IMAGE) => out.push_str(&self.image(item, &attrs, true)),
+            Some(SYM_LIST) => {
+                out.push_str(&format!("<ul{attrs}>"));
+                self.children(item, depth, out);
+                out.push_str("</ul>");
+            }
+            Some(SYM_LIST_ITEM) => {
+                out.push_str(&format!("<li{attrs}>"));
+                let text = self.text(item, depth);
+                out.push_str(&text.html);
+                self.children_after(item, depth, &text, out);
+                out.push_str("</li>");
+            }
+            Some(SYM_TABLE) => {
+                out.push_str(&format!("<table{attrs}>"));
+                if let Some(rows) = item.field(F_CONTENT_LIST).and_then(Ion::as_list) {
+                    for row in rows.iter().take(4096) {
+                        self.table_row(row, depth, out);
+                    }
+                }
+                out.push_str("</table>");
+            }
+            Some(SYM_TABLE_ROW) => self.table_row(item, depth, out),
+            Some(SYM_FOOTNOTE) => {
+                out.push_str(&format!("<aside{attrs} epub:type=\"footnote\">"));
+                let text = self.text(item, depth);
+                if !text.html.is_empty() {
+                    out.push_str(&format!("<p>{}</p>", text.html));
+                }
+                self.children_after(item, depth, &text, out);
+                out.push_str("</aside>");
+            }
+            Some(SYM_SIDEBAR) | Some(SYM_FIGURE) | Some(SYM_CONTAINER) => {
+                let tag = match typ {
+                    Some(SYM_SIDEBAR) => "aside",
+                    Some(SYM_FIGURE) => "figure",
+                    _ => "div",
+                };
+                out.push_str(&format!("<{tag}{attrs}>"));
+                let text = self.text(item, depth);
+                if !text.html.is_empty() {
+                    out.push_str(&format!("<p>{}</p>", text.html));
+                }
+                self.children_after(item, depth, &text, out);
+                out.push_str(&format!("</{tag}>"));
+            }
+            Some(SYM_INLINE) => {
+                out.push_str(&format!("<span{attrs}>"));
+                let text = self.text(item, depth);
+                out.push_str(&text.html);
+                self.children_after(item, depth, &text, out);
+                out.push_str("</span>");
+            }
+            Some(SYM_TEXT) | None => {
+                let heading = item
+                    .field(F_HEADING_LEVEL)
+                    .and_then(Ion::as_int)
+                    .filter(|level| (1..=6).contains(level));
+                let text = self.text(item, depth);
+                if text.html.is_empty() {
+                    // Nothing to show, but a link may lead here.
+                    if attrs.contains(" id=") {
+                        out.push_str(&format!("<span{attrs}></span>"));
+                    }
+                    self.children_after(item, depth, &text, out);
+                    return;
+                }
+                match heading {
+                    Some(level) => {
+                        out.push_str(&format!("<h{level}{attrs}>{}</h{level}>", text.html));
+                    }
+                    None => out.push_str(&format!("<p{attrs}>{}</p>", text.html)),
+                }
+                self.children_after(item, depth, &text, out);
+            }
+            _ => {
+                let text = self.text(item, depth);
+                if !text.html.is_empty() {
+                    out.push_str(&format!("<p{attrs}>{}</p>", text.html));
+                }
+                self.children_after(item, depth, &text, out);
+            }
+        }
+    }
+
+    fn table_row(&mut self, row: &Ion, depth: usize, out: &mut String) {
+        if depth > 64 {
+            return;
+        }
+        if let Some(id) = row.field(F_ID).and_then(Ion::as_int) {
+            self.element_chapter.entry(id).or_insert(self.chapter_index);
+        }
+        out.push_str("<tr>");
+        if let Some(cells) = row.field(F_CONTENT_LIST).and_then(Ion::as_list) {
+            for cell in cells.iter().take(1024) {
+                if let Some(id) = cell.field(F_ID).and_then(Ion::as_int) {
+                    self.element_chapter.entry(id).or_insert(self.chapter_index);
+                }
+                let header = cell.field(F_HEADER).is_some_and(|v| {
+                    v.as_bool().unwrap_or(false) || v.as_int().is_some_and(|n| n != 0)
+                });
+                let tag = if header { "th" } else { "td" };
+                let class = cell
+                    .field(F_STYLE)
+                    .and_then(Ion::as_symbol)
+                    .map(|style| format!(" class=\"kfx-s{style}\""))
+                    .unwrap_or_default();
+                let mut attrs = String::new();
+                if let Some(span) = cell
+                    .field(F_TABLE_COLUMN_SPAN)
+                    .and_then(Ion::as_int)
+                    .filter(|span| (2..=64).contains(span))
+                {
+                    attrs.push_str(&format!(" colspan=\"{span}\""));
+                }
+                if let Some(span) = cell
+                    .field(F_TABLE_ROW_SPAN)
+                    .and_then(Ion::as_int)
+                    .filter(|span| (2..=64).contains(span))
+                {
+                    attrs.push_str(&format!(" rowspan=\"{span}\""));
+                }
+                out.push_str(&format!("<{tag}{class}{attrs}>"));
+                let text = self.text(cell, depth + 1);
+                out.push_str(&text.html);
+                self.children_after(cell, depth + 1, &text, out);
+                out.push_str(&format!("</{tag}>"));
+            }
+        }
+        out.push_str("</tr>");
+    }
 }
 
 #[cfg(test)]
@@ -2686,6 +3246,1487 @@ mod tests {
         assert_eq!(parse_ion(&bytes).unwrap(), value);
     }
 
+    /// A raw media entity (`bcRawMedia`): the ENTY envelope
+    /// followed by the payload bytes, with no Ion in it.
+    fn raw_entity(id: u64, payload: &[u8]) -> (u64, u64, Vec<u8>) {
+        let (id, typ, mut data) = entity(id, T_BC_RAW_MEDIA, Vec::new());
+        data.truncate(21);
+        data.extend(payload);
+        (id, typ, data)
+    }
+
+    /// A real, decodable PNG of the given size, so a size
+    /// identifies it and the layout can draw it.
+    fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::RgbImage::from_pixel(width, height, image::Rgb([200, 30, 30]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        bytes
+    }
+
+    /// An external-resource entity: the name symbol the
+    /// storyline refers to, the `location` string that names
+    /// the raw media's symbol, and a MIME type.
+    fn resource_entity(name: u64, location: &str, mime: &str) -> (u64, u64, Vec<u8>) {
+        entity(
+            name,
+            T_EXTERNAL_RESOURCE,
+            ion_struct(&[
+                (F_RESOURCE_NAME, ion_sym(name)),
+                (F_LOCATION, ion_str(location)),
+                (F_MIME, ion_str(mime)),
+            ]),
+        )
+    }
+
+    fn image_item(id: i64, resource: u64) -> Vec<u8> {
+        ion_struct(&[
+            (F_ID, ion_int(id)),
+            (F_TYPE, ion_sym(SYM_IMAGE)),
+            (F_RESOURCE_NAME, ion_sym(resource)),
+        ])
+    }
+
+    /// Entities of a one-section book whose storyline shows
+    /// the resources `img_a` (852+3) and `img_b` (852+4).
+    fn image_book_entities() -> Vec<(u64, u64, Vec<u8>)> {
+        vec![
+            entity(
+                348,
+                T_METADATA,
+                ion_struct(&[(
+                    F_READING_ORDERS,
+                    ion_list(&[ion_struct(&[(F_SECTIONS, ion_list(&[ion_sym(852)]))])]),
+                )]),
+            ),
+            entity(
+                852,
+                T_SECTION,
+                ion_struct(&[
+                    (F_SECTION_NAME, ion_sym(852)),
+                    (
+                        F_PAGE_TEMPLATES,
+                        ion_list(&[ion_struct(&[
+                            (F_ID, ion_int(900)),
+                            (F_STORY_NAME, ion_sym(853)),
+                            (F_TYPE, ion_sym(SYM_TEXT)),
+                        ])]),
+                    ),
+                ]),
+            ),
+            entity(
+                853,
+                T_STORYLINE,
+                ion_struct(&[
+                    (F_STORY_NAME, ion_sym(853)),
+                    (
+                        F_CONTENT_LIST,
+                        ion_list(&[image_item(901, 855), image_item(902, 856)]),
+                    ),
+                ]),
+            ),
+        ]
+    }
+
+    /// Resources whose names sort in the opposite order to
+    /// their raw media in the file: pairing by position would
+    /// swap the two images.
+    fn image_fixture() -> Vec<u8> {
+        let mut entities = image_book_entities();
+        entities.extend([
+            resource_entity(855, "resource/rsrc1", "image/jpg"),
+            resource_entity(856, "resource/rsrc2", "image/png"),
+            // A resource with no raw media entity is not used.
+            resource_entity(857, "resource/rsrc9", "image/png"),
+            // Raw media listed in the opposite order.
+            raw_entity(859, &png_bytes(3, 4)),
+            raw_entity(858, &png_bytes(1, 2)),
+            // Raw media with no resource name is not used.
+            raw_entity(860, &png_bytes(5, 6)),
+        ]);
+        container(
+            &[
+                "c0",
+                "story_c0",
+                "content_1",
+                "img_a",
+                "img_b",
+                "img_c",
+                "resource/rsrc1",
+                "resource/rsrc2",
+                "resource/rsrc8",
+            ],
+            entities,
+            false,
+        )
+    }
+
+    fn image_size(book: &Book, href: &str) -> Option<(u32, u32)> {
+        book.image(href).and_then(|bytes| image_dimensions(&bytes))
+    }
+
+    #[test]
+    fn images_pair_by_location_symbol_not_by_position() {
+        let book = parse_kfx_book(&image_fixture()).unwrap();
+        // `resource/rsrc1` is the symbol 852+6 and `rsrc2` is
+        // 852+7; the raw media entities carry those IDs even
+        // though rsrc2's comes first in the file.
+        assert_eq!(image_size(&book, "kfx/resource/rsrc1.jpg"), Some((1, 2)));
+        assert_eq!(image_size(&book, "kfx/resource/rsrc2.png"), Some((3, 4)));
+        // No payload for rsrc9, and rsrc8's payload has no name.
+        assert_eq!(
+            book.image_hrefs().collect::<Vec<_>>(),
+            vec!["kfx/resource/rsrc1.jpg", "kfx/resource/rsrc2.png"]
+        );
+    }
+
+    /// The same two images in two fragments whose local symbol
+    /// tables disagree: the merge renumbers the symbols, so
+    /// the raw media IDs have to be compared after that.
+    #[test]
+    fn images_pair_after_fragments_are_merged() {
+        let mut head_entities = image_book_entities();
+        head_entities.extend([
+            resource_entity(855, "resource/rsrc1", "image/jpg"),
+            resource_entity(856, "resource/rsrc2", "image/png"),
+        ]);
+        // Here 852 is the section and 856, 857 are image names.
+        let head = container(
+            &["c0", "story_c0", "content_1", "img_a", "img_b"],
+            head_entities,
+            false,
+        );
+        // Here 852 and 853 are the raw media's own symbols, in
+        // the opposite order to the names in the first.
+        let media = container(
+            &["resource/rsrc2", "resource/rsrc1"],
+            vec![
+                raw_entity(852, &png_bytes(3, 4)),
+                raw_entity(853, &png_bytes(1, 2)),
+            ],
+            false,
+        );
+        for fragments in [[&head, &media], [&media, &head]] {
+            let zip = make_zip(&[("a.kfx", fragments[0]), ("b.kfx", fragments[1])]);
+            let book = parse_kfx_book(&zip).unwrap();
+            assert_eq!(image_size(&book, "kfx/resource/rsrc1.jpg"), Some((1, 2)));
+            assert_eq!(image_size(&book, "kfx/resource/rsrc2.png"), Some((3, 4)));
+            assert_eq!(book.image_hrefs().count(), 2);
+        }
+    }
+
+    #[test]
+    fn chapter_images_resolve_against_the_chapter() {
+        let book = parse_kfx_book(&image_fixture()).unwrap();
+        let chapter = &book.chapters[0];
+        assert_eq!(chapter.href, "kfx/c0.xhtml");
+        for (src, key) in [
+            ("resource/rsrc1.jpg", "kfx/resource/rsrc1.jpg"),
+            ("resource/rsrc2.png", "kfx/resource/rsrc2.png"),
+        ] {
+            assert!(chapter.xhtml.contains(&format!("src=\"{src}\"")), "{src}");
+            // What the layout does with the `src`.
+            let resolved = crate::epub::resolve_href(&chapter.href, src);
+            assert_eq!(resolved, key);
+            assert!(book.image(&resolved).is_some());
+        }
+    }
+
+    #[test]
+    fn reflowable_chapter_images_are_drawn() {
+        let book = parse_kfx_book(&image_fixture()).unwrap();
+        let mut engine = crate::Engine::new();
+        let pages = engine
+            .layout(&book, &crate::LayoutSettings::default())
+            .unwrap();
+        let drawn = pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .filter(|item| matches!(item, crate::DisplayItem::Image(_)))
+            .count();
+        assert_eq!(drawn, 2);
+    }
+
+    /// An image item shown in the middle of a line.
+    fn inline_image_item(resource: u64) -> Vec<u8> {
+        ion_struct(&[
+            (F_TYPE, ion_sym(SYM_IMAGE)),
+            (F_RESOURCE_NAME, ion_sym(resource)),
+            (601, ion_sym(SYM_INLINE)),
+        ])
+    }
+
+    fn event(offset: i64, length: i64, style: u64) -> Vec<u8> {
+        ion_struct(&[
+            (F_OFFSET, ion_int(offset)),
+            (F_LENGTH, ion_int(length)),
+            (F_STYLE, ion_sym(style)),
+        ])
+    }
+
+    /// A book whose text items carry their text in the child
+    /// list or in `content` itself, next to inline images.
+    fn mixed_text_fixture() -> Vec<u8> {
+        let mixed = |id: i64, parts: Vec<Vec<u8>>, events: Vec<Vec<u8>>| {
+            let mut fields = vec![
+                (F_ID, ion_int(id)),
+                (F_TYPE, ion_sym(SYM_TEXT)),
+                (F_CONTENT_LIST, ion_list(&parts)),
+            ];
+            if !events.is_empty() {
+                fields.push((F_STYLE_EVENTS, ion_list(&events)));
+            }
+            ion_struct(&fields)
+        };
+        let items = vec![
+            // 前 [image] 後です。 with 後で styled: the image
+            // takes position 1, so the style starts at 2.
+            mixed(
+                901,
+                vec![ion_str("前"), inline_image_item(855), ion_str("後です。")],
+                vec![event(2, 2, 857)],
+            ),
+            // The same line with a style over the image too.
+            mixed(
+                902,
+                vec![ion_str("前"), inline_image_item(855), ion_str("後です。")],
+                vec![event(0, 3, 857)],
+            ),
+            // A nested inline text item with its own text.
+            mixed(
+                903,
+                vec![
+                    ion_str("見出し"),
+                    ion_struct(&[
+                        (F_TYPE, ion_sym(SYM_TEXT)),
+                        (601, ion_sym(SYM_INLINE)),
+                        (
+                            F_CONTENT,
+                            ion_struct(&[(F_NAME, ion_sym(854)), (F_INDEX, ion_int(0))]),
+                        ),
+                    ]),
+                ],
+                Vec::new(),
+            ),
+            // `content` is the string itself.
+            ion_struct(&[
+                (F_ID, ion_int(904)),
+                (F_TYPE, ion_sym(SYM_TEXT)),
+                (F_CONTENT, ion_str("直接の文字列")),
+            ]),
+        ];
+        let mut entities = image_book_entities();
+        entities[2] = entity(
+            853,
+            T_STORYLINE,
+            ion_struct(&[
+                (F_STORY_NAME, ion_sym(853)),
+                (F_CONTENT_LIST, ion_list(&items)),
+            ]),
+        );
+        entities.extend([
+            entity(
+                854,
+                T_CONTENT,
+                ion_struct(&[
+                    (F_NAME, ion_sym(854)),
+                    (F_CONTENT_LIST, ion_list(&[ion_str("12")])),
+                ]),
+            ),
+            resource_entity(855, "resource/rsrc1", "image/png"),
+            raw_entity(858, &png_bytes(1, 2)),
+        ]);
+        container(
+            &[
+                "c0",
+                "story_c0",
+                "content_1",
+                "img_a",
+                "img_b",
+                "img_c",
+                "resource/rsrc1",
+            ],
+            entities,
+            false,
+        )
+    }
+
+    #[test]
+    fn child_list_text_and_inline_children_keep_their_positions() {
+        let book = parse_kfx_book(&mixed_text_fixture()).unwrap();
+        let xhtml = &book.chapters[0].xhtml;
+        let img = "<img src=\"resource/rsrc1.png\" alt=\"\"/>";
+        // Style events count the image as one position.
+        assert!(
+            xhtml.contains(&format!(
+                "<p>前{img}<span class=\"kfx-s857\">後で</span>す。</p>"
+            )),
+            "{xhtml}"
+        );
+        assert!(
+            xhtml.contains(&format!(
+                "<p><span class=\"kfx-s857\">前{img}後</span>です。</p>"
+            )),
+            "{xhtml}"
+        );
+        // The nested inline text is shown once, in line.
+        assert!(xhtml.contains("<p>見出し<span>12</span></p>"), "{xhtml}");
+        assert_eq!(xhtml.matches("12").count(), 1);
+        // `content` given as the string itself.
+        assert!(xhtml.contains("<p>直接の文字列</p>"), "{xhtml}");
+        // Images in the middle of a line are listed for the
+        // pages like any other.
+        assert_eq!(xhtml.matches("<img").count(), 2);
+        let text = crate::book::chapter_plain_text(&book.chapters[0]);
+        assert!(text.contains("前後です。"), "{text}");
+        assert!(text.contains("見出し12"), "{text}");
+        assert!(text.contains("直接の文字列"), "{text}");
+    }
+
+    fn ruby_event(offset: i64, length: i64, index: Option<i64>) -> Vec<u8> {
+        let mut fields = vec![
+            (F_OFFSET, ion_int(offset)),
+            (F_LENGTH, ion_int(length)),
+            (F_RUBY_GROUP, ion_sym(855)),
+        ];
+        if let Some(index) = index {
+            fields.push((F_RUBY_INDEX, ion_int(index)));
+        }
+        ion_struct(&fields)
+    }
+
+    fn link_event(offset: i64, length: i64) -> Vec<u8> {
+        ion_struct(&[
+            (F_OFFSET, ion_int(offset)),
+            (F_LENGTH, ion_int(length)),
+            (F_LINK_TO, ion_sym(856)),
+        ])
+    }
+
+    fn ruby_fixture() -> Vec<u8> {
+        let paragraph = |id: i64, text: &str, events: Vec<Vec<u8>>| {
+            ion_struct(&[
+                (F_ID, ion_int(id)),
+                (F_TYPE, ion_sym(SYM_TEXT)),
+                (F_CONTENT, ion_str(text)),
+                (F_STYLE_EVENTS, ion_list(&events)),
+            ])
+        };
+        let part = |offset: i64, length: i64, index: i64| {
+            ion_struct(&[
+                (F_OFFSET, ion_int(offset)),
+                (F_LENGTH, ion_int(length)),
+                (F_RUBY_INDEX, ion_int(index)),
+            ])
+        };
+        // A ruby event with a reading for each part: the part
+        // offsets count from the start of the event's range.
+        let parted = ion_struct(&[
+            (F_OFFSET, ion_int(0)),
+            (F_LENGTH, ion_int(3)),
+            (F_RUBY_GROUP, ion_sym(855)),
+            (F_RUBY_PARTS, ion_list(&[part(0, 1, 2), part(1, 2, 3)])),
+        ]);
+        let styled = ion_struct(&[
+            (F_OFFSET, ion_int(0)),
+            (F_LENGTH, ion_int(2)),
+            (F_STYLE, ion_sym(857)),
+            (F_RUBY_GROUP, ion_sym(855)),
+            (F_RUBY_INDEX, ion_int(1)),
+        ]);
+        let items = vec![
+            // One reading over the whole range.
+            paragraph(901, "漢字を読む", vec![ruby_event(0, 2, Some(1))]),
+            // One reading for each part of the range.
+            paragraph(902, "東京都へ", vec![parted]),
+            // A style and a reading on one range.
+            paragraph(903, "漢字を読む", vec![styled]),
+            // A reading inside a link.
+            paragraph(
+                904,
+                "漢字を読む",
+                vec![link_event(0, 4), ruby_event(0, 2, Some(1))],
+            ),
+            // A link that ends inside a reading, and a link that
+            // starts inside one.
+            paragraph(
+                905,
+                "あいうえおか",
+                vec![link_event(0, 3), ruby_event(1, 4, Some(1))],
+            ),
+            paragraph(
+                906,
+                "あいうえおか",
+                vec![ruby_event(0, 3, Some(1)), link_event(2, 3)],
+            ),
+            // A reading with markup characters.
+            paragraph(907, "文字", vec![ruby_event(0, 2, Some(4))]),
+            // A reading that is not in the book, a range past the
+            // end, and a range of no length.
+            paragraph(
+                908,
+                "読み",
+                vec![
+                    ruby_event(0, 1, Some(99)),
+                    ruby_event(5, 2, Some(1)),
+                    ruby_event(0, 0, Some(1)),
+                ],
+            ),
+        ];
+        let mut entities = image_book_entities();
+        entities[2] = entity(
+            853,
+            T_STORYLINE,
+            ion_struct(&[
+                (F_STORY_NAME, ion_sym(853)),
+                (F_CONTENT_LIST, ion_list(&items)),
+            ]),
+        );
+        let reading = |index: i64, text: &str| {
+            ion_struct(&[
+                (F_ID, ion_int(900 + index)),
+                (F_TYPE, ion_sym(SYM_TEXT)),
+                (F_RUBY_INDEX, ion_int(index)),
+                (F_CONTENT, ion_str(text)),
+            ])
+        };
+        entities.extend([
+            entity(
+                855,
+                T_RUBY_READINGS,
+                ion_struct(&[
+                    (F_RUBY_GROUP, ion_sym(855)),
+                    (
+                        F_CONTENT_LIST,
+                        ion_list(&[
+                            reading(1, "かんじ"),
+                            reading(2, "と"),
+                            reading(3, "きょうと"),
+                            reading(4, "<&>"),
+                        ]),
+                    ),
+                ]),
+            ),
+            entity(
+                856,
+                T_ANCHOR,
+                ion_struct(&[
+                    (F_ANCHOR_NAME, ion_sym(856)),
+                    (F_URI, ion_str("https://example.com/")),
+                ]),
+            ),
+        ]);
+        container(
+            &["c0", "story_c0", "content_1", "ruby_1", "anchor_1"],
+            entities,
+            false,
+        )
+    }
+
+    fn link_fixture() -> Vec<u8> {
+        let link = |offset: i64, length: i64, anchor: u64| {
+            ion_struct(&[
+                (F_OFFSET, ion_int(offset)),
+                (F_LENGTH, ion_int(length)),
+                (F_LINK_TO, ion_sym(anchor)),
+            ])
+        };
+        let paragraph = |id: i64, text: Option<&str>, events: Vec<Vec<u8>>| {
+            let mut fields = vec![(F_ID, ion_int(id)), (F_TYPE, ion_sym(SYM_TEXT))];
+            if let Some(text) = text {
+                fields.push((F_CONTENT, ion_str(text)));
+            }
+            if !events.is_empty() {
+                fields.push((F_STYLE_EVENTS, ion_list(&events)));
+            }
+            ion_struct(&fields)
+        };
+        let section = |name: u64, story: u64| {
+            entity(
+                name,
+                T_SECTION,
+                ion_struct(&[
+                    (F_SECTION_NAME, ion_sym(name)),
+                    (
+                        F_PAGE_TEMPLATES,
+                        ion_list(&[ion_struct(&[(F_STORY_NAME, ion_sym(story))])]),
+                    ),
+                ]),
+            )
+        };
+        let story = |name: u64, items: Vec<Vec<u8>>| {
+            entity(
+                name,
+                T_STORYLINE,
+                ion_struct(&[
+                    (F_STORY_NAME, ion_sym(name)),
+                    (F_CONTENT_LIST, ion_list(&items)),
+                ]),
+            )
+        };
+        let element_anchor = |name: u64, element: i64| {
+            entity(
+                name,
+                T_ANCHOR,
+                ion_struct(&[
+                    (F_ANCHOR_NAME, ion_sym(name)),
+                    (
+                        F_POSITION,
+                        ion_struct(&[(F_ID, ion_int(element)), (F_OFFSET, ion_int(0))]),
+                    ),
+                ]),
+            )
+        };
+        let entities = vec![
+            entity(
+                348,
+                T_METADATA,
+                ion_struct(&[(
+                    F_READING_ORDERS,
+                    ion_list(&[ion_struct(&[(
+                        F_SECTIONS,
+                        ion_list(&[ion_sym(852), ion_sym(857)]),
+                    )])]),
+                )]),
+            ),
+            section(852, 853),
+            section(857, 858),
+            story(
+                853,
+                vec![
+                    // To the next chapter.
+                    paragraph(940, Some("次の章へ"), vec![link(0, 2, 854)]),
+                    // To an element of this chapter.
+                    paragraph(941, Some("同じ章へ"), vec![link(0, 3, 855)]),
+                    paragraph(951, Some("同じ章の行き先"), Vec::new()),
+                    // To an element that is in no chapter.
+                    paragraph(942, Some("消えた先へ"), vec![link(0, 2, 856)]),
+                    // To an address outside the book.
+                    paragraph(943, Some("外へ"), vec![link(0, 1, 859)]),
+                    // To an element with nothing to show.
+                    paragraph(944, Some("空へ"), vec![link(0, 1, 860)]),
+                ],
+            ),
+            story(
+                858,
+                vec![
+                    paragraph(950, Some("次の章の行き先"), Vec::new()),
+                    paragraph(953, None, Vec::new()),
+                    // Back to the first chapter.
+                    paragraph(954, Some("戻る"), vec![link(0, 2, 861)]),
+                ],
+            ),
+            element_anchor(854, 950),
+            element_anchor(855, 951),
+            element_anchor(856, 9999),
+            entity(
+                859,
+                T_ANCHOR,
+                ion_struct(&[
+                    (F_ANCHOR_NAME, ion_sym(859)),
+                    (F_URI, ion_str("https://example.com/?a=1&b=2")),
+                ]),
+            ),
+            element_anchor(860, 953),
+            element_anchor(861, 940),
+        ];
+        container(
+            &[
+                "c0", "story_c0", "a_1", "a_2", "a_3", "c1", "story_c1", "a_4", "a_5", "a_6",
+            ],
+            entities,
+            false,
+        )
+    }
+
+    #[test]
+    fn internal_links_lead_to_ids_in_the_chapters() {
+        let book = parse_kfx_book(&link_fixture()).unwrap();
+        let first = &book.chapters[0].xhtml;
+        let second = &book.chapters[1].xhtml;
+        assert_eq!(book.chapters[1].href, "kfx/c1.xhtml");
+        // Forward, within the chapter, and to an outside address.
+        assert!(
+            first.contains("<a href=\"c1.xhtml#kfx-950\">次の</a>章へ</p>"),
+            "{first}"
+        );
+        assert!(
+            first.contains("<p><a href=\"c0.xhtml#kfx-951\">同じ章</a>へ</p>"),
+            "{first}"
+        );
+        assert!(
+            first.contains("<a href=\"https://example.com/?a=1&amp;b=2\">外</a>"),
+            "{first}"
+        );
+        // An element in no chapter gives no link.
+        assert!(first.contains("<p>消えた先へ</p>"), "{first}");
+        // The elements links lead to carry the `id`; the others
+        // do not.
+        assert!(
+            first.contains("<p id=\"kfx-951\">同じ章の行き先</p>"),
+            "{first}"
+        );
+        assert!(
+            second.contains("<p id=\"kfx-950\">次の章の行き先</p>"),
+            "{second}"
+        );
+        assert!(!first.contains("kfx-941"), "{first}");
+        assert!(!first.contains("kfx-9999"), "{first}");
+        // A target with nothing to show still has its `id`.
+        assert!(
+            first.contains("<a href=\"c1.xhtml#kfx-953\">空</a>へ"),
+            "{first}"
+        );
+        assert!(second.contains("<span id=\"kfx-953\"></span>"), "{second}");
+        // A link back to an earlier chapter.
+        assert!(
+            second.contains("<a href=\"c0.xhtml#kfx-940\">戻る</a>"),
+            "{second}"
+        );
+        assert!(first.contains("<p id=\"kfx-940\">"), "{first}");
+        // The layout finds every one of these.
+        let chapter_anchors = crate::epub::parse_chapter_anchors(second, &book.chapters[1].href);
+        assert!(
+            chapter_anchors.contains_key("kfx-950"),
+            "{chapter_anchors:?}"
+        );
+    }
+
+    /// A book whose document data has the page direction
+    /// `direction` and the writing mode `mode`.
+    fn direction_book(direction: u64, mode: u64) -> Book {
+        let mut entities = image_book_entities();
+        entities.push(entity(
+            880,
+            T_DOCUMENT_DATA,
+            ion_struct(&[
+                (F_DIRECTION, ion_sym(direction)),
+                (F_WRITING_MODE, ion_sym(mode)),
+            ]),
+        ));
+        let data = container(
+            &["c0", "story_c0", "content_1", "img_a", "img_b", "img_c"],
+            entities,
+            false,
+        );
+        parse_kfx_book(&data).unwrap()
+    }
+
+    #[test]
+    fn page_direction_follows_the_document_data() {
+        // 375 turns pages right to left even with horizontal text.
+        let book = direction_book(375, 557);
+        assert_eq!(book.page_progression, PageProgressionDirection::Rtl);
+        assert!(!book.vertical);
+        // 376 with horizontal text turns them left to right.
+        let book = direction_book(376, 557);
+        assert_eq!(book.page_progression, PageProgressionDirection::Ltr);
+        // Vertical text turns right to left whatever the
+        // direction says.
+        let book = direction_book(376, 559);
+        assert_eq!(book.page_progression, PageProgressionDirection::Rtl);
+        assert!(book.vertical);
+        // 377 is not read as a direction.
+        let book = direction_book(377, 557);
+        assert_eq!(book.page_progression, PageProgressionDirection::Ltr);
+    }
+
+    /// The image book with `cover` as the metadata's cover
+    /// image name, if given.
+    fn cover_book(cover: Option<&str>) -> Book {
+        let mut entities = image_book_entities();
+        if let Some(cover) = cover {
+            entities.push(entity(
+                881,
+                T_BOOK_METADATA,
+                ion_struct(&[(
+                    F_CATEGORISED_METADATA,
+                    ion_list(&[ion_struct(&[(
+                        F_METADATA,
+                        ion_list(&[ion_struct(&[
+                            (F_KEY, ion_str("cover_image")),
+                            (F_VALUE, ion_str(cover)),
+                        ])]),
+                    )])]),
+                )]),
+            ));
+        }
+        entities.extend([
+            resource_entity(855, "resource/rsrc1", "image/jpg"),
+            resource_entity(856, "resource/rsrc2", "image/png"),
+            // A resource with no raw media entity is not used.
+            resource_entity(857, "resource/rsrc9", "image/png"),
+            raw_entity(859, &png_bytes(3, 4)),
+            raw_entity(858, &png_bytes(1, 2)),
+        ]);
+        let data = container(
+            &[
+                "c0",
+                "story_c0",
+                "content_1",
+                "img_a",
+                "img_b",
+                "img_c",
+                "resource/rsrc1",
+                "resource/rsrc2",
+                "resource/rsrc9",
+            ],
+            entities,
+            false,
+        );
+        parse_kfx_book(&data).unwrap()
+    }
+
+    #[test]
+    fn the_cover_is_the_image_the_metadata_names() {
+        // The second image, not the first the book happens to list.
+        let book = cover_book(Some("img_b"));
+        let cover = book.cover.as_ref().unwrap();
+        assert_eq!(cover.href, "kfx/resource/rsrc2.png");
+        assert_eq!(cover.media_type, "image/png");
+        assert!(book.image(&cover.href).is_some());
+        let book = cover_book(Some("img_a"));
+        assert_eq!(book.cover.unwrap().href, "kfx/resource/rsrc1.jpg");
+        // No name, an unknown name, and the name of a resource
+        // with no image all give the first image the chapters
+        // show.
+        for name in [None, Some("nothing"), Some("img_c")] {
+            let book = cover_book(name);
+            let cover = book.cover.unwrap();
+            assert_eq!(cover.href, "kfx/resource/rsrc1.jpg");
+            assert_eq!(cover.media_type, "image/jpeg");
+        }
+    }
+
+    fn toc_entry(label: &str, element: i64, children: Vec<Vec<u8>>) -> Vec<u8> {
+        let mut fields = vec![
+            (F_REPRESENTATION, ion_struct(&[(F_LABEL, ion_str(label))])),
+            (F_TARGET_POSITION, ion_struct(&[(F_ID, ion_int(element))])),
+        ];
+        if !children.is_empty() {
+            fields.push((F_ENTRIES, ion_list(&children)));
+        }
+        ion_struct(&fields)
+    }
+
+    fn toc_book(entries: Vec<Vec<u8>>) -> Book {
+        let mut entities = image_book_entities();
+        entities.push(entity(
+            882,
+            T_BOOK_NAVIGATION,
+            ion_list(&[ion_struct(&[(
+                F_NAV_CONTAINERS,
+                ion_list(&[ion_struct(&[
+                    (F_NAV_TYPE, ion_sym(SYM_TOC)),
+                    (F_ENTRIES, ion_list(&entries)),
+                ])]),
+            )])]),
+        ));
+        let data = container(
+            &["c0", "story_c0", "content_1", "img_a", "img_b", "img_c"],
+            entities,
+            false,
+        );
+        parse_kfx_book(&data).unwrap()
+    }
+
+    #[test]
+    fn a_container_named_by_symbol_is_read_from_its_entity() {
+        // The navigation entity lists the containers by the
+        // symbols of their own entities (883 and 884).
+        let mut entities = image_book_entities();
+        entities.push(entity(
+            882,
+            T_BOOK_NAVIGATION,
+            ion_list(&[ion_struct(&[(
+                F_NAV_CONTAINERS,
+                ion_list(&[ion_sym(884), ion_sym(883), ion_sym(885)]),
+            )])]),
+        ));
+        entities.push(entity(
+            883,
+            T_NAV_CONTAINER,
+            ion_struct(&[
+                (F_NAV_TYPE, ion_sym(SYM_TOC)),
+                (
+                    F_ENTRIES,
+                    ion_list(&[
+                        toc_entry("表紙", 901, Vec::new()),
+                        toc_entry("本文", 902, Vec::new()),
+                    ]),
+                ),
+            ]),
+        ));
+        // Another kind of container, which is left out.
+        entities.push(entity(
+            884,
+            T_NAV_CONTAINER,
+            ion_struct(&[
+                (F_NAV_TYPE, ion_sym(SYM_TOC + 1)),
+                (
+                    F_ENTRIES,
+                    ion_list(&[toc_entry("別の目次", 901, Vec::new())]),
+                ),
+            ]),
+        ));
+        let data = container(
+            &["c0", "story_c0", "content_1", "img_a", "img_b", "img_c"],
+            entities,
+            false,
+        );
+        let book = parse_kfx_book(&data).unwrap();
+        let labels: Vec<&str> = book.toc.iter().map(|e| e.label.as_str()).collect();
+        // 885 names no entity and is skipped.
+        assert_eq!(labels, ["表紙", "本文"]);
+    }
+
+    #[test]
+    fn nested_toc_entries_keep_their_levels() {
+        // Element 901 is in the first chapter (see the image
+        // book's storyline).
+        let book = toc_book(vec![
+            toc_entry(
+                "第一部",
+                901,
+                vec![
+                    toc_entry("第一章", 901, vec![toc_entry("第一節", 902, Vec::new())]),
+                    // No label: left out, its children stay at its level.
+                    toc_entry("", 901, vec![toc_entry("無名の子", 901, Vec::new())]),
+                    toc_entry("第二章", 902, Vec::new()),
+                ],
+            ),
+            toc_entry("あとがき", 902, Vec::new()),
+        ]);
+        let got: Vec<(&str, usize)> = book
+            .toc
+            .iter()
+            .map(|entry| (entry.label.as_str(), entry.level))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("第一部", 0),
+                ("第一章", 1),
+                ("第一節", 2),
+                ("無名の子", 1),
+                ("第二章", 1),
+                ("あとがき", 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn toc_labels_have_their_spaces_trimmed_and_collapsed() {
+        let book = toc_book(vec![
+            toc_entry("  第一章\u{3000}はじめに ", 901, Vec::new()),
+            toc_entry("第二章   の  続き", 902, Vec::new()),
+            // Only spaces: no label, so the entry is left out.
+            toc_entry(" \u{3000} ", 902, Vec::new()),
+        ]);
+        let labels: Vec<&str> = book.toc.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, ["第一章 はじめに", "第二章 の 続き"]);
+    }
+
+    #[test]
+    fn toc_nesting_and_size_are_limited() {
+        // Nested 100 deep, built as values since the Ion reader
+        // stops short of that itself: the entries past the depth
+        // limit are left out.
+        let mut entry = Ion::Struct(vec![(
+            F_REPRESENTATION,
+            Ion::Struct(vec![(F_LABEL, Ion::Str("深い".to_string()))]),
+        )]);
+        for _ in 0..100 {
+            entry = Ion::Struct(vec![
+                (
+                    F_REPRESENTATION,
+                    Ion::Struct(vec![(F_LABEL, Ion::Str("深い".to_string()))]),
+                ),
+                (F_ENTRIES, Ion::List(vec![entry])),
+            ]);
+        }
+        let mut toc = Vec::new();
+        read_toc_entries(&[entry], 0, &HashMap::new(), &[], &mut toc);
+        assert_eq!(toc.len(), MAX_TOC_DEPTH);
+        assert_eq!(toc.iter().map(|e| e.level).max(), Some(MAX_TOC_DEPTH - 1));
+        // Far more entries than the limit: the first ones stay.
+        let many: Vec<Vec<u8>> = (0..MAX_TOC_ENTRIES + 500)
+            .map(|i| toc_entry(&format!("項{i}"), 901, Vec::new()))
+            .collect();
+        let book = toc_book(many);
+        assert_eq!(book.toc.len(), MAX_TOC_ENTRIES);
+        assert_eq!(book.toc[0].label, "項0");
+    }
+
+    #[test]
+    fn the_issue_date_is_the_publication_date() {
+        let mut entities = image_book_entities();
+        entities.push(entity(
+            883,
+            T_BOOK_METADATA,
+            ion_struct(&[(
+                F_CATEGORISED_METADATA,
+                ion_list(&[ion_struct(&[(
+                    F_METADATA,
+                    ion_list(&[
+                        ion_struct(&[
+                            (F_KEY, ion_str("issue_date")),
+                            (F_VALUE, ion_str("2015-03-10")),
+                        ]),
+                        // Only the first is kept.
+                        ion_struct(&[
+                            (F_KEY, ion_str("issue_date")),
+                            (F_VALUE, ion_str("2020-01-01")),
+                        ]),
+                    ]),
+                )])]),
+            )]),
+        ));
+        let data = container(
+            &["c0", "story_c0", "content_1", "img_a", "img_b", "img_c"],
+            entities,
+            false,
+        );
+        let book = parse_kfx_book(&data).unwrap();
+        assert_eq!(book.metadata.date.as_deref(), Some("2015-03-10"));
+        // No date in a book without the key.
+        assert_eq!(cover_book(None).metadata.date, None);
+    }
+
+    /// A fixed-layout book of two sections: one with a single
+    /// image, one with two. `spreads` is whether the metadata
+    /// says the book is laid out in spreads, and `direction` is
+    /// the page direction symbol.
+    fn spread_book(spreads: bool, direction: u64) -> Book {
+        let flag = |key: &str| ion_struct(&[(F_KEY, ion_str(key)), (F_VALUE, ion_int(1))]);
+        let mut flags = vec![flag("yj_fixed_layout")];
+        if spreads {
+            flags.push(flag("yj_double_page_spread"));
+        }
+        let section = |name: u64, story: u64| {
+            entity(
+                name,
+                T_SECTION,
+                ion_struct(&[
+                    (F_SECTION_NAME, ion_sym(name)),
+                    (
+                        F_PAGE_TEMPLATES,
+                        ion_list(&[ion_struct(&[(F_STORY_NAME, ion_sym(story))])]),
+                    ),
+                ]),
+            )
+        };
+        let story = |name: u64, items: Vec<Vec<u8>>| {
+            entity(
+                name,
+                T_STORYLINE,
+                ion_struct(&[
+                    (F_STORY_NAME, ion_sym(name)),
+                    (F_CONTENT_LIST, ion_list(&items)),
+                ]),
+            )
+        };
+        let entities = vec![
+            entity(
+                881,
+                T_BOOK_METADATA,
+                ion_struct(&[(
+                    F_CATEGORISED_METADATA,
+                    ion_list(&[ion_struct(&[(F_METADATA, ion_list(&flags))])]),
+                )]),
+            ),
+            entity(
+                348,
+                T_METADATA,
+                ion_struct(&[(
+                    F_READING_ORDERS,
+                    ion_list(&[ion_struct(&[(
+                        F_SECTIONS,
+                        ion_list(&[ion_sym(852), ion_sym(858)]),
+                    )])]),
+                )]),
+            ),
+            entity(
+                880,
+                T_DOCUMENT_DATA,
+                ion_struct(&[
+                    (F_DIRECTION, ion_sym(direction)),
+                    (F_WRITING_MODE, ion_sym(557)),
+                ]),
+            ),
+            section(852, 853),
+            section(858, 859),
+            story(853, vec![image_item(901, 854)]),
+            story(859, vec![image_item(902, 854), image_item(903, 855)]),
+            resource_entity(854, "resource/rsrc1", "image/jpg"),
+            resource_entity(855, "resource/rsrc2", "image/png"),
+            raw_entity(856, &png_bytes(1, 2)),
+            raw_entity(857, &png_bytes(3, 4)),
+        ];
+        let data = container(
+            &[
+                "c0",
+                "story_c0",
+                "img_a",
+                "img_b",
+                "resource/rsrc1",
+                "resource/rsrc2",
+                "c1",
+                "story_c1",
+            ],
+            entities,
+            false,
+        );
+        parse_kfx_book(&data).unwrap()
+    }
+
+    #[test]
+    fn spread_sides_follow_the_page_direction() {
+        let sides = |book: &Book| -> Vec<Option<PageSpreadSide>> {
+            book.fixed_layout_pages
+                .iter()
+                .map(|page| page.page_spread)
+                .collect()
+        };
+        // Right to left: a spread's first page is on the right.
+        let book = spread_book(true, 375);
+        assert_eq!(
+            sides(&book),
+            [
+                None,
+                Some(PageSpreadSide::Right),
+                Some(PageSpreadSide::Left)
+            ]
+        );
+        // Left to right: the other way round.
+        let book = spread_book(true, 376);
+        assert_eq!(
+            sides(&book),
+            [
+                None,
+                Some(PageSpreadSide::Left),
+                Some(PageSpreadSide::Right)
+            ]
+        );
+        // Without the metadata saying so, no side is set.
+        let book = spread_book(false, 375);
+        assert_eq!(sides(&book), [None, None, None]);
+    }
+
+    #[test]
+    fn ruby_readings_become_ruby_elements() {
+        let book = parse_kfx_book(&ruby_fixture()).unwrap();
+        let xhtml = &book.chapters[0].xhtml;
+        let link = "<a href=\"https://example.com/\">";
+        // The reading over the whole range.
+        assert!(
+            xhtml.contains("<p><ruby>漢字<rt>かんじ</rt></ruby>を読む</p>"),
+            "{xhtml}"
+        );
+        // A reading for each part.
+        assert!(
+            xhtml.contains("<p><ruby>東<rt>と</rt></ruby><ruby>京都<rt>きょうと</rt></ruby>へ</p>"),
+            "{xhtml}"
+        );
+        // A style and a reading on the same range: the style
+        // wraps the reading.
+        assert!(
+            xhtml.contains(
+                "<p><span class=\"kfx-s857\"><ruby>漢字<rt>かんじ</rt></ruby></span>を読む</p>"
+            ),
+            "{xhtml}"
+        );
+        // A reading inside a link.
+        assert!(
+            xhtml.contains(&format!(
+                "<p>{link}<ruby>漢字<rt>かんじ</rt></ruby>を読</a>む</p>"
+            )),
+            "{xhtml}"
+        );
+        // A link that ends inside the reading is cut around it:
+        // the reading is whole, the link is on both sides.
+        assert!(
+            xhtml.contains(&format!(
+                "<p>{link}あ</a><ruby>{link}いう</a>えお<rt>かんじ</rt></ruby>か</p>"
+            )),
+            "{xhtml}"
+        );
+        assert!(
+            xhtml.contains(&format!(
+                "<p><ruby>あい{link}う</a><rt>かんじ</rt></ruby>{link}えお</a>か</p>"
+            )),
+            "{xhtml}"
+        );
+        // Markup in a reading is escaped.
+        assert!(
+            xhtml.contains("<p><ruby>文字<rt>&lt;&amp;&gt;</rt></ruby></p>"),
+            "{xhtml}"
+        );
+        // Unknown readings, a range past the end and a range of
+        // no length leave the text as it is.
+        assert!(xhtml.contains("<p>読み</p>"), "{xhtml}");
+        // The readings are not text of the line.
+        let text = crate::book::chapter_plain_text(&book.chapters[0]);
+        assert!(text.contains("漢字を読む"), "{text}");
+        assert!(!text.contains("かんじ"), "{text}");
+    }
+
+    #[test]
+    fn crossing_events_always_nest() {
+        // Every pair of ranges over six characters, as a link
+        // and a style and a reading: the markup must stay
+        // balanced and keep the text in order.
+        let inline = {
+            let mut inline = Inline::default();
+            inline.push_text("あいうえおか");
+            inline
+        };
+        let mark = |kind: u8| match kind {
+            0 => Mark::Link("x".to_string()),
+            1 => Mark::Style(1),
+            _ => Mark::Ruby("r".to_string()),
+        };
+        for a in 0..3u8 {
+            for b in 0..3u8 {
+                for (s1, l1) in [(0, 3), (1, 3), (2, 4), (0, 6)] {
+                    for (s2, l2) in [(0, 2), (1, 4), (2, 3), (3, 3), (5, 1)] {
+                        let html = apply_events(
+                            &inline,
+                            vec![
+                                Event {
+                                    offset: s1,
+                                    length: l1,
+                                    mark: mark(a),
+                                },
+                                Event {
+                                    offset: s2,
+                                    length: l2,
+                                    mark: mark(b),
+                                },
+                            ],
+                        );
+                        let plain = html
+                            .replace("<rt>r</rt>", "")
+                            .replace("<a href=\"x\">", "")
+                            .replace("</a>", "")
+                            .replace("<span class=\"kfx-s1\">", "")
+                            .replace("</span>", "")
+                            .replace("<ruby>", "")
+                            .replace("</ruby>", "");
+                        assert_eq!(plain, "あいうえおか", "{html}");
+                        let mut depth: Vec<&str> = Vec::new();
+                        let mut rest = html.as_str();
+                        while let Some(at) = rest.find('<') {
+                            let tag_end = rest[at..].find('>').unwrap() + at;
+                            let tag = &rest[at + 1..tag_end];
+                            rest = &rest[tag_end + 1..];
+                            if tag == "rt" || tag == "/rt" {
+                                continue;
+                            }
+                            if let Some(name) = tag.strip_prefix('/') {
+                                assert_eq!(depth.pop(), Some(name), "{html}");
+                            } else {
+                                depth.push(tag.split(' ').next().unwrap());
+                            }
+                        }
+                        assert!(depth.is_empty(), "{html}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn many_crossing_events_stay_bounded() {
+        let mut inline = Inline::default();
+        inline.push_text(&"あ".repeat(2_000));
+        let events: Vec<Event> = (0..20_000usize)
+            .map(|i| Event {
+                offset: i % 1_900,
+                length: 1 + (i * 7) % 900,
+                mark: match i % 3 {
+                    0 => Mark::Link("x".to_string()),
+                    1 => Mark::Style(1),
+                    _ => Mark::Ruby("r".to_string()),
+                },
+            })
+            .collect();
+        let count = events.len();
+        let html = apply_events(&inline, events);
+        // The text is all there, and the markup is a few times
+        // the events at most (the work is capped), not their
+        // square.
+        assert_eq!(html.matches('あ').count(), 2_000);
+        assert!(
+            html.matches("</").count() <= count * 4 + 64 + 2_000,
+            "{}",
+            html.len()
+        );
+    }
+
+    #[test]
+    fn ruby_readings_are_counted_against_the_limit() {
+        let contents = HashMap::new();
+        let anchors = HashMap::new();
+        let targets = HashSet::new();
+        let rubies = HashMap::from([(855u64, HashMap::from([(1i64, "かんじ".to_string())]))]);
+        let resources = HashMap::new();
+        let mut element_chapter = HashMap::new();
+        let item = parse_ion(&ion_struct(&[
+            (F_TYPE, ion_sym(SYM_TEXT)),
+            (F_CONTENT, ion_str("漢字")),
+            (F_STYLE_EVENTS, ion_list(&[ruby_event(0, 2, Some(1))])),
+        ]))
+        .unwrap();
+        // The text takes 6 bytes and a reading 9: room for two
+        // lines but not a third.
+        let mut render = ChapterRender {
+            contents: &contents,
+            anchors: &anchors,
+            targets: &targets,
+            chapter_files: &[],
+            rubies: &rubies,
+            resource_paths: &resources,
+            element_chapter: &mut element_chapter,
+            chapter_index: 0,
+            images: Vec::new(),
+            text_bytes: 0,
+            text_limit: 40,
+            exceeded: false,
+        };
+        let mut out = String::new();
+        for _ in 0..2 {
+            render.item(&item, 0, &mut out);
+        }
+        assert!(!render.exceeded);
+        assert_eq!(out.matches("<rt>").count(), 2);
+        render.item(&item, 0, &mut out);
+        assert!(render.exceeded);
+        assert_eq!(out.matches("<rt>").count(), 2);
+    }
+
+    #[test]
+    fn text_is_counted_against_the_limit_every_time_it_is_shown() {
+        let contents: HashMap<u64, Vec<String>> =
+            HashMap::from([(854, vec!["あいうえお".to_string()])]);
+        let anchors = HashMap::new();
+        let targets = HashSet::new();
+        let rubies = HashMap::new();
+        let resources = HashMap::new();
+        let mut element_chapter = HashMap::new();
+        let item = ion_struct(&[
+            (F_TYPE, ion_sym(SYM_TEXT)),
+            (
+                F_CONTENT,
+                ion_struct(&[(F_NAME, ion_sym(854)), (F_INDEX, ion_int(0))]),
+            ),
+        ]);
+        let item = parse_ion(&item).unwrap();
+        // 15 bytes a time against a limit of 40.
+        let mut render = ChapterRender {
+            contents: &contents,
+            anchors: &anchors,
+            targets: &targets,
+            chapter_files: &[],
+            rubies: &rubies,
+            resource_paths: &resources,
+            element_chapter: &mut element_chapter,
+            chapter_index: 0,
+            images: Vec::new(),
+            text_bytes: 0,
+            text_limit: 40,
+            exceeded: false,
+        };
+        let mut out = String::new();
+        for _ in 0..2 {
+            render.item(&item, 0, &mut out);
+        }
+        assert!(!render.exceeded);
+        assert_eq!(out.matches("あいうえお").count(), 2);
+        render.item(&item, 0, &mut out);
+        assert!(render.exceeded);
+        assert_eq!(out.matches("あいうえお").count(), 2);
+    }
+
+    /// A fixed-layout book of two images in two sections, with
+    /// a section with no storyline between them.
+    fn fixed_layout_fixture() -> Vec<u8> {
+        let mut entities = vec![
+            entity(
+                348,
+                T_BOOK_METADATA,
+                ion_struct(&[(
+                    F_CATEGORISED_METADATA,
+                    ion_list(&[ion_struct(&[(
+                        F_METADATA,
+                        ion_list(&[ion_struct(&[
+                            (F_KEY, ion_str("yj_fixed_layout")),
+                            (F_VALUE, ion_int(1)),
+                        ])]),
+                    )])]),
+                )]),
+            ),
+            entity(
+                348,
+                T_METADATA,
+                ion_struct(&[(
+                    F_READING_ORDERS,
+                    ion_list(&[ion_struct(&[(
+                        F_SECTIONS,
+                        ion_list(&[ion_sym(852), ion_sym(870), ion_sym(871)]),
+                    )])]),
+                )]),
+            ),
+        ];
+        for (section, story, resource) in [(852, 853, 855), (871, 872, 856)] {
+            entities.push(entity(
+                section,
+                T_SECTION,
+                ion_struct(&[
+                    (F_SECTION_NAME, ion_sym(section)),
+                    (
+                        F_PAGE_TEMPLATES,
+                        ion_list(&[ion_struct(&[(F_STORY_NAME, ion_sym(story))])]),
+                    ),
+                ]),
+            ));
+            entities.push(entity(
+                story,
+                T_STORYLINE,
+                ion_struct(&[
+                    (F_STORY_NAME, ion_sym(story)),
+                    (
+                        F_CONTENT_LIST,
+                        ion_list(&[image_item(900 + resource as i64, resource)]),
+                    ),
+                ]),
+            ));
+        }
+        // Section 870 points at a storyline that is not there.
+        entities.push(entity(
+            870,
+            T_SECTION,
+            ion_struct(&[
+                (F_SECTION_NAME, ion_sym(870)),
+                (
+                    F_PAGE_TEMPLATES,
+                    ion_list(&[ion_struct(&[(F_STORY_NAME, ion_sym(879))])]),
+                ),
+            ]),
+        ));
+        entities.extend([
+            resource_entity(855, "resource/rsrc1", "image/jpg"),
+            resource_entity(856, "resource/rsrc2", "image/png"),
+            raw_entity(859, &png_bytes(3, 4)),
+            raw_entity(858, &png_bytes(1, 2)),
+        ]);
+        container(
+            &[
+                "c0",
+                "story_c0",
+                "content_1",
+                "img_a",
+                "img_b",
+                "img_c",
+                "resource/rsrc1",
+                "resource/rsrc2",
+            ],
+            entities,
+            false,
+        )
+    }
+
+    #[test]
+    fn fixed_layout_pages_follow_the_images_in_reading_order() {
+        let book = parse_kfx_book(&fixed_layout_fixture()).unwrap();
+        assert!(book.fixed_layout);
+        // The section with no storyline leaves no chapter, and
+        // the chapter numbers count the chapters that exist.
+        assert_eq!(book.chapters.len(), 2);
+        assert_eq!(book.chapters[1].spine_index, 1);
+        let pages = &book.fixed_layout_pages;
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].href, "kfx/resource/rsrc1.jpg");
+        assert_eq!((pages[0].width, pages[0].height), (Some(1), Some(2)));
+        assert_eq!(pages[0].chapter_index, Some(0));
+        assert_eq!(pages[1].href, "kfx/resource/rsrc2.png");
+        assert_eq!((pages[1].width, pages[1].height), (Some(3), Some(4)));
+        assert_eq!(pages[1].chapter_index, Some(1));
+        assert_eq!(
+            pages[1].image.as_ref().map(|i| i.media_type.as_str()),
+            Some("image/png")
+        );
+        assert!(book.image(&pages[1].href).is_some());
+    }
+
+    /// Print Replica: the embedded PDF is found through the
+    /// same name-to-symbol pairing as an image, and a
+    /// resource that is only an image next to it stays out.
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn print_replica_pdf_is_found_by_location_symbol() {
+        let pdf = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>\nendobj\n4 0 obj\n<< /Length 31 >>\nstream\nBT 72 720 Td (Hello) Tj ET\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n";
+        let entities = vec![
+            entity(
+                348,
+                T_BOOK_METADATA,
+                ion_struct(&[(
+                    F_CATEGORISED_METADATA,
+                    ion_list(&[ion_struct(&[(
+                        F_METADATA,
+                        ion_list(&[ion_struct(&[
+                            (F_KEY, ion_str("title")),
+                            (F_VALUE, ion_str("複製本")),
+                        ])]),
+                    )])]),
+                )]),
+            ),
+            resource_entity(853, "resource/rsrc1", "application/pdf"),
+            resource_entity(854, "resource/rsrc2", "image/png"),
+            // The PDF's raw media comes after the image's.
+            raw_entity(856, &png_bytes(1, 2)),
+            raw_entity(855, pdf),
+        ];
+        let bytes = container(
+            &["name_pdf", "name_png", "resource/rsrc1", "resource/rsrc2"],
+            entities,
+            false,
+        );
+        let book = parse_kfx_book(&bytes).unwrap();
+        assert!(book.fixed_layout);
+        assert_eq!(book.title, "複製本");
+        assert!(!book.chapters.is_empty());
+    }
+
+    #[test]
+    fn image_keys_survive_odd_locations() {
+        assert_eq!(
+            image_path("resource/a-b_c.1", 7, "png"),
+            "kfx/resource/a-b_c.1.png"
+        );
+        for odd in [
+            "",
+            "resource/../x",
+            "/abs",
+            "a%20b",
+            "a b",
+            "a//b",
+            "résumé",
+            "./x",
+        ] {
+            assert_eq!(image_path(odd, 7, "png"), "kfx/resource/r7.png", "{odd:?}");
+        }
+        assert_eq!(sniffed_image_extension(&png_bytes(1, 1)), "png");
+        assert_eq!(sniffed_image_extension(&[0xff, 0xd8, 0xff, 0xe0]), "jpg");
+        assert_eq!(sniffed_image_extension(b"GIF89a"), "gif");
+        assert_eq!(sniffed_image_extension(b"RIFF\0\0\0\0WEBPVP8 "), "webp");
+        assert_eq!(sniffed_image_extension(b"junk"), "bin");
+    }
+
     #[test]
     fn rejects_garbage() {
         assert!(parse_kfx_book(b"not a book").is_err());
@@ -2700,7 +4741,14 @@ mod tests {
     /// 範囲の検査をすり抜けて切り出しで落ちていた）。
     #[test]
     fn mutated_kfx_is_never_a_panic() {
-        let seed = fixture(false);
+        let seeds = [
+            fixture(false),
+            image_fixture(),
+            fixed_layout_fixture(),
+            mixed_text_fixture(),
+            ruby_fixture(),
+            link_fixture(),
+        ];
         let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut next = move || {
             state ^= state << 13;
@@ -2709,7 +4757,7 @@ mod tests {
             state
         };
         for round in 0..20_000usize {
-            let mut data = seed.clone();
+            let mut data = seeds[round % seeds.len()].clone();
             for _ in 0..1 + (next() % 6) {
                 let at = (next() as usize) % data.len();
                 match next() % 5 {
