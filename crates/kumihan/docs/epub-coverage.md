@@ -61,7 +61,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | ルビ（rt/rp、左ルビ） | 対応済み | `rb`/`rtc`も処理（第2注釈は本文・検索を汚さない）。`ruby-overhang: none`は注釈を親文字幅へ圧縮 |
 | 脚注（noteref/footnote/aside） | 対応済み | ポップアップ用本文取得 |
 | 画像（img/image、picture内img） | 対応済み | alt保持、拡大支援、float回り込み。`srcset`（w/x記述子）と`picture/source`選択に対応 |
-| インラインSVG・SVG内文字 | 対応済み | 入れ子含む |
+| インラインSVG・SVG内文字 | 対応済み | 入れ子含む。`<svg>` の中の `<image>` は、本の中の JPEG・PNG・GIF・WebP と `data:` の画像を描き、1 つの `<svg>` に 16 枚まで |
 | MathML | 対応済み | 分数・根号・上下付き・行列・上下限。伸縮演算子は部品合成（⎛⎜⎝等）、mtable列揃え（columnalign）対応 |
 | figure/figcaption、details/summary | 対応済み | |
 | header/footer/main/nav/address等 | 対応済み | ブロックとして組版 |

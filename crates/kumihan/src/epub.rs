@@ -867,6 +867,44 @@ fn resolve(base: &str, href: &str) -> String {
     }
 }
 
+/// 本の中の名前を引くための `resolve`。スキームを持つ参照（`file:`・`http:` など）と、
+/// アーカイブの根より上へ出る `..` は、本の外を指すので `None` にする（`resolve` は
+/// `..` を根で止めるが、こちらは断る）。`#` 以降と `?` 以降は落とす。
+pub(crate) fn resolve_inside_book(base: &str, href: &str) -> Option<String> {
+    let href = href.trim();
+    if href.is_empty() || href.starts_with("//") || url_scheme(href).is_some() {
+        return None;
+    }
+    let href = href.split('#').next().unwrap_or(href);
+    let href = href.split('?').next().unwrap_or(href);
+    let decoded = percent_decode(href).replace('\\', "/");
+    // 復号した後にスキームや `//` が現れる形（`%66ile:` など）も断る。
+    if decoded.starts_with("//") || url_scheme(&decoded).is_some() {
+        return None;
+    }
+    let joined = match decoded.strip_prefix('/') {
+        Some(rooted) => rooted.to_string(),
+        None => match base.rfind('/') {
+            Some(pos) => format!("{}/{}", &base[..pos], decoded),
+            None => decoded,
+        },
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in joined.split('/') {
+        match comp {
+            ".." => {
+                parts.pop()?;
+            }
+            "." | "" => {}
+            s => parts.push(s),
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
 fn normalize_str(path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for comp in path.split('/') {

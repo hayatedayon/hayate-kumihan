@@ -2543,6 +2543,21 @@ const MAX_SVG_FILTER_COST: f64 = 4.0e8;
 /// 要素の外に書かれた文字（`<text>` の中身）の、空白を除いた字数の上限。
 const MAX_SVG_TEXT_CHARS: usize = 20_000;
 
+/// 1 つの `<svg>` が引けるラスタ画像（`<image>`）の数の上限。超えた分は描かず、
+/// 文書の順で先頭の分だけを描く。
+const MAX_SVG_BOOK_IMAGES: usize = 16;
+/// 1 つの `<svg>` が引く画像の、符号化されたままの大きさの合計の上限（usvg に渡すため写す）。
+const MAX_SVG_ENCODED_BYTES: usize = 64 * 1024 * 1024;
+
+/// 章の本文に書かれた `<svg>` の `<image>` が引く、本の中の画像。
+pub(crate) struct SvgBookImages<'a> {
+    /// 本の中の画像（アーカイブの中の名前から、符号化されたままの中身）。引くのはこの表だけで、
+    /// ファイルのパスとしては開かない。
+    pub(crate) images: &'a HashMap<String, Arc<[u8]>>,
+    /// `<svg>` を含む章の、アーカイブの中の名前（相対の参照の基準）。
+    pub(crate) chapter_href: &'a str,
+}
+
 /// Cached SVG font database: (db, families covered, bold covered,
 /// italic covered). Rebuilt only when a document asks for more.
 type SvgFontCache = Option<(
@@ -2567,6 +2582,22 @@ pub(crate) fn decode_image(
         .map(|pixels| ImageHandle::from_decoded(ImageId::of_bytes(bytes), pixels))
 }
 
+/// 章の本文に書かれた `<svg>` を画像にする。`decode_image` と同じだが、`<svg>` の中の
+/// `<image>` は、`book_images` に載っている本の中のラスタ画像だけを引ける。
+pub(crate) fn decode_inline_svg(
+    markup: &[u8],
+    svg_fonts: Option<&Arc<resvg::usvg::fontdb::Database>>,
+    book_images: &SvgBookImages<'_>,
+) -> Option<ImageHandle> {
+    let decoded = decode_svg(markup, svg_fonts, Some(book_images))?;
+    // 復号した合計の上限（`DecodeBudgetGuard` の間だけ効く）。
+    charge_decoded_bytes(decoded.rgba.len()).then_some(())?;
+    Some(ImageHandle::from_decoded(
+        ImageId::of_bytes(markup),
+        decoded,
+    ))
+}
+
 /// The pixels of [`decode_image`], before they get an id.
 pub(crate) fn decode_pixels(
     bytes: &[u8],
@@ -2581,7 +2612,7 @@ fn decode_image_unmetered(
     bytes: &[u8],
     svg_fonts: Option<&Arc<resvg::usvg::fontdb::Database>>,
 ) -> Option<Arc<DecodedImage>> {
-    if let Some(svg) = decode_svg(bytes, svg_fonts) {
+    if let Some(svg) = decode_svg(bytes, svg_fonts, None) {
         return Some(svg);
     }
     // 残りに収まらない大きさの画像は、画素を作る前に（寸法だけ読んで）断る。
@@ -2630,6 +2661,7 @@ fn premultiply(mut rgba: Vec<u8>) -> Vec<u8> {
 fn decode_svg(
     bytes: &[u8],
     svg_fonts: Option<&Arc<resvg::usvg::fontdb::Database>>,
+    book_images: Option<&SvgBookImages<'_>>,
 ) -> Option<Arc<DecodedImage>> {
     // SVGZ is gzip-compressed SVG; expand bounded, then treat
     // as SVG. The cap is on the expanded size, so a zip bomb
@@ -2644,7 +2676,7 @@ fn decode_svg(
         if expanded.len() > MAX_SVG_BYTES {
             return None;
         }
-        return decode_svg(&expanded, svg_fonts);
+        return decode_svg(&expanded, svg_fonts, book_images);
     }
     if bytes.len() > MAX_SVG_BYTES {
         return None;
@@ -2657,44 +2689,21 @@ fn decode_svg(
     if bytes.iter().filter(|&&b| b == b'<').count() > MAX_SVG_ELEMENTS {
         return None;
     }
-    // SECURITY: usvg's default image-href resolver treats hrefs as
-    // local file paths and reads them from disk, so a crafted EPUB
-    // could display arbitrary local image files. Only data: URIs
-    // with raster payloads are honoured; string hrefs (paths,
-    // file://, http://, archive-relative) resolve to nothing, and
-    // nested SVG data URIs are rejected so sub-documents cannot
-    // recurse. Scripts, event handlers and foreignObject are
-    // never executed/rendered by usvg in the first place.
-    let image_href = resvg::usvg::ImageHrefResolver {
-        resolve_data: Box::new(|mime, data, _, _| {
-            if data.len() > MAX_SVG_BYTES {
-                return None;
-            }
-            match mime {
-                "image/jpg" | "image/jpeg" => Some(resvg::usvg::ImageKind::JPEG(data)),
-                "image/png" => Some(resvg::usvg::ImageKind::PNG(data)),
-                "image/gif" => Some(resvg::usvg::ImageKind::GIF(data)),
-                "image/webp" => Some(resvg::usvg::ImageKind::WEBP(data)),
-                _ => None,
-            }
-        }),
-        resolve_string: Box::new(|_, _, _| None),
-    };
-    let empty_db = Arc::new(resvg::usvg::fontdb::Database::new());
-    let db = svg_fonts.cloned().unwrap_or(empty_db);
-    let font_resolver = resvg::usvg::FontdbResolver::new(move || db);
-    let resolvers = resvg::usvg::Resolvers {
-        image_href,
-        font: &font_resolver,
-    };
-    let options = resvg::usvg::Options {
-        max_depth: 256,
-        ..Default::default()
-    };
     if svg_text_chars(bytes) > MAX_SVG_TEXT_CHARS {
         return None;
     }
-    let tree = resvg::usvg::Tree::from_data(bytes, &options, &resolvers).ok()?;
+    // ラスタ画像を引く解析を先に試す。引いた画像の復号の費用（下の `svg_raster_bytes`）が
+    // 上限を超えるとき、または残りに収まらないときは、画像を引かずに解析し直す
+    // （SVG の図形は描くが、ラスタ画像は描かない）。
+    let (mut tree, resolved) = parse_svg(bytes, svg_fonts, book_images, true)?;
+    if resolved > 0 {
+        let fits = svg_raster_bytes(&tree)
+            .filter(|&bytes| bytes <= MAX_IMAGE_ALLOC)
+            .is_some_and(|bytes| charge_decoded_bytes(bytes as usize));
+        if !fits {
+            tree = parse_svg(bytes, svg_fonts, book_images, false)?.0;
+        }
+    }
     let size = tree.size();
     let scale = (1600.0 / size.width().max(size.height())).min(1.0);
     if !svg_render_cost_within_limits(&tree, scale) {
@@ -2713,6 +2722,182 @@ fn decode_svg(
         height: h,
         rgba: pixmap.take(),
     }))
+}
+
+/// SVG を usvg の木にする。2 つ目の値は、`<image>` が引いて受け取れた画像の数。
+///
+/// SECURITY: usvg's default image-href resolver treats hrefs as
+/// local file paths and reads them from disk, so a crafted EPUB
+/// could display arbitrary local image files. Ours never opens a
+/// path. With `raster` false every `<image>` resolves to nothing.
+/// With `raster` true, a `data:` URI and (only when `book_images` is
+/// given, i.e. the SVG is written in a chapter) a string href that
+/// names an image of the book resolve to a JPEG/PNG/GIF/WebP, checked
+/// by `SvgRasterUse::accept`; an `<image>` that holds an SVG, a path,
+/// `file:` or a network URL resolves to nothing, so sub-documents
+/// cannot recurse. Scripts, event handlers and foreignObject are
+/// never executed/rendered by usvg in the first place.
+fn parse_svg(
+    bytes: &[u8],
+    svg_fonts: Option<&Arc<resvg::usvg::fontdb::Database>>,
+    book_images: Option<&SvgBookImages<'_>>,
+    raster: bool,
+) -> Option<(resvg::usvg::Tree, usize)> {
+    let used = SvgRasterUse::default();
+    let image_href = resvg::usvg::ImageHrefResolver {
+        resolve_data: Box::new(|_mime, data, _, _| {
+            if !raster || data.len() > MAX_SVG_BYTES {
+                return None;
+            }
+            used.accept(&data)
+        }),
+        resolve_string: Box::new(|href, _, _| {
+            if !raster {
+                return None;
+            }
+            let source = book_images?;
+            let name = crate::epub::resolve_inside_book(source.chapter_href, href)?;
+            used.accept(source.images.get(&name)?)
+        }),
+    };
+    let empty_db = Arc::new(resvg::usvg::fontdb::Database::new());
+    let db = svg_fonts.cloned().unwrap_or(empty_db);
+    let font_resolver = resvg::usvg::FontdbResolver::new(move || db);
+    let resolvers = resvg::usvg::Resolvers {
+        image_href,
+        font: &font_resolver,
+    };
+    let options = resvg::usvg::Options {
+        max_depth: 256,
+        ..Default::default()
+    };
+    let tree = resvg::usvg::Tree::from_data(bytes, &options, &resolvers).ok()?;
+    Some((tree, used.resolved()))
+}
+
+/// 1 つの SVG が引いたラスタ画像の数と、写した符号化済みのバイト数。
+#[derive(Default)]
+struct SvgRasterUse {
+    count: std::sync::atomic::AtomicUsize,
+    encoded: std::sync::atomic::AtomicUsize,
+}
+
+impl SvgRasterUse {
+    fn resolved(&self) -> usize {
+        self.count
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .min(MAX_SVG_BOOK_IMAGES)
+    }
+
+    /// 画像の中身がラスタ画像（JPEG・PNG・GIF・WebP）で、辺と画素の上限の内側なら、
+    /// usvg に渡す形にする。形式は先頭のバイトで決め（SVG・不明な形式は受けない）、
+    /// 縦横はヘッダだけから読むので、画素は作らない。数と写すバイト数にも上限を置く。
+    /// 描く費用は、木にした後に `svg_raster_bytes` で数える。
+    fn accept(&self, bytes: &[u8]) -> Option<resvg::usvg::ImageKind> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let format = image::guess_format(bytes).ok()?;
+        if !matches!(
+            format,
+            image::ImageFormat::Jpeg
+                | image::ImageFormat::Png
+                | image::ImageFormat::Gif
+                | image::ImageFormat::WebP
+        ) {
+            return None;
+        }
+        let (w, h) = image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
+            .into_dimensions()
+            .ok()?;
+        if w == 0
+            || h == 0
+            || w > MAX_IMAGE_DIMENSION
+            || h > MAX_IMAGE_DIMENSION
+            || u64::from(w) * u64::from(h) * 4 > MAX_IMAGE_ALLOC
+        {
+            return None;
+        }
+        // 数える（同じ画像の繰り返しも 1 つずつ）。超えた分は引かず、先頭の分だけが描かれる。
+        if self.count.fetch_add(1, Relaxed) >= MAX_SVG_BOOK_IMAGES {
+            return None;
+        }
+        // usvg は所有する `Vec` を持つので写す。写す量の合計にも上限を置く。
+        if self.encoded.fetch_add(bytes.len(), Relaxed) + bytes.len() > MAX_SVG_ENCODED_BYTES {
+            return None;
+        }
+        let data = Arc::new(bytes.to_vec());
+        Some(match format {
+            image::ImageFormat::Jpeg => resvg::usvg::ImageKind::JPEG(data),
+            image::ImageFormat::Png => resvg::usvg::ImageKind::PNG(data),
+            image::ImageFormat::Gif => resvg::usvg::ImageKind::GIF(data),
+            _ => resvg::usvg::ImageKind::WEBP(data),
+        })
+    }
+}
+
+/// 木を描くときに復号するラスタ画像の画素のバイト数（RGBA）の合計。`<use>`・マスク・
+/// クリップ・パターン・`feImage` が同じ画像を何度も指すときは、描くたびに復号するので、
+/// 参照のたびに数える。たどる量が上限を超えるときは `None`。
+fn svg_raster_bytes(tree: &resvg::usvg::Tree) -> Option<u64> {
+    let mut acc = SvgRasterWalk::default();
+    acc.group(tree.root(), 0)?;
+    Some(acc.bytes)
+}
+
+#[derive(Default)]
+struct SvgRasterWalk {
+    bytes: u64,
+    visits: usize,
+}
+
+impl SvgRasterWalk {
+    fn group(&mut self, group: &resvg::usvg::Group, depth: usize) -> Option<()> {
+        use resvg::usvg::filtra_types::Primitive;
+        self.visits += 1;
+        if depth > 256 || self.visits > 4 * MAX_SVG_ELEMENTS || self.bytes > MAX_IMAGE_ALLOC {
+            return None;
+        }
+        for filter in group.filters() {
+            for node in filter.nodes() {
+                if let Primitive::Image(root) = &node.primitive {
+                    self.group(root, depth + 1)?;
+                }
+            }
+        }
+        if let Some(clip) = group.clip_path() {
+            self.group(clip.root(), depth + 1)?;
+        }
+        if let Some(mask) = group.mask() {
+            self.group(mask.root(), depth + 1)?;
+        }
+        for child in group.children() {
+            match child {
+                resvg::usvg::Node::Group(g) => self.group(g, depth + 1)?,
+                resvg::usvg::Node::Image(image) => {
+                    if !matches!(image.kind(), resvg::usvg::ImageKind::SVG(_)) {
+                        let size = image.size();
+                        self.bytes += (f64::from(size.width()) * f64::from(size.height()) * 4.0)
+                            .min(u64::MAX as f64 / 2.0)
+                            as u64;
+                    }
+                }
+                resvg::usvg::Node::Path(path) => {
+                    for paint in [
+                        path.fill().map(|f| f.paint()),
+                        path.stroke().map(|s| s.paint()),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        if let resvg::usvg::Paint::Pattern(pattern) = paint {
+                            self.group(pattern.root(), depth + 1)?;
+                        }
+                    }
+                }
+                resvg::usvg::Node::Text(_) => {}
+            }
+        }
+        Some(())
+    }
 }
 
 /// タグの外にある、空白を除いた文字のバイト数（CDATA の中身も数える）。
@@ -5080,9 +5265,16 @@ fn chapter_segments(
                         _ => unreachable!(),
                     };
                     let is_svg_markup = matches!(inline, Inline::Svg { .. });
+                    let chapter_href = book
+                        .chapters
+                        .get(chapter)
+                        .map(|c| c.href.as_str())
+                        .unwrap_or_default();
                     let cache_key = if is_svg_markup {
                         use std::hash::{Hash, Hasher};
                         let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                        // 中の `<image>` の参照は章の場所が基準なので、章の名前もキーに入れる。
+                        chapter_href.hash(&mut hasher);
                         src.hash(&mut hasher);
                         format!("inline-svg:{:x}", hasher.finish())
                     } else {
@@ -5118,7 +5310,19 @@ fn chapter_segments(
                                     *svg_fonts = Some((db, all, bold, italic));
                                 }
                             }
-                            decode_image(b, svg_fonts.as_ref().map(|(db, ..)| db))
+                            let fonts = svg_fonts.as_ref().map(|(db, ..)| db);
+                            if is_svg_markup {
+                                decode_inline_svg(
+                                    b,
+                                    fonts,
+                                    &SvgBookImages {
+                                        images: &book.images,
+                                        chapter_href,
+                                    },
+                                )
+                            } else {
+                                decode_image(b, fonts)
+                            }
                         });
                         image_cache.insert(cache_key.clone(), decoded);
                     }
@@ -10103,6 +10307,288 @@ mod security_tests {
             assert!(is_blank(&decoded), "href {href} leaked into the page");
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn solid(format: image::ImageFormat, w: u32, h: u32, rgba: [u8; 4]) -> Arc<[u8]> {
+        let mut bytes = Vec::new();
+        let img =
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(w, h, image::Rgba(rgba)));
+        // JPEG はアルファを持てないので、RGB にしてから書く。
+        let img = if format == image::ImageFormat::Jpeg {
+            image::DynamicImage::ImageRgb8(img.to_rgb8())
+        } else {
+            img
+        };
+        img.write_to(&mut std::io::Cursor::new(&mut bytes), format)
+            .unwrap();
+        bytes.into()
+    }
+
+    fn book_images(entries: &[(&str, Arc<[u8]>)]) -> HashMap<String, Arc<[u8]>> {
+        entries
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect()
+    }
+
+    /// `markup` を、`OEBPS/text/c.xhtml` の中の `<svg>` として描いた画素。
+    fn render_in_book(
+        markup: &str,
+        images: &HashMap<String, Arc<[u8]>>,
+    ) -> Option<Arc<DecodedImage>> {
+        let source = SvgBookImages {
+            images,
+            chapter_href: "OEBPS/text/c.xhtml",
+        };
+        decode_inline_svg(markup.as_bytes(), None, &source).map(|h| h.decode().unwrap())
+    }
+
+    fn pixel(img: &DecodedImage, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * img.width + x) * 4) as usize;
+        [
+            img.rgba[i],
+            img.rgba[i + 1],
+            img.rgba[i + 2],
+            img.rgba[i + 3],
+        ]
+    }
+
+    const SVG_NS: &str =
+        r#"xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink""#;
+
+    #[test]
+    fn svg_image_draws_a_raster_image_of_the_book() {
+        let images = book_images(&[
+            (
+                "OEBPS/img/a.png",
+                solid(image::ImageFormat::Png, 8, 8, [255, 0, 0, 255]),
+            ),
+            (
+                "OEBPS/img/b.gif",
+                solid(image::ImageFormat::Gif, 8, 8, [0, 0, 255, 255]),
+            ),
+            (
+                "OEBPS/img/c.webp",
+                solid(image::ImageFormat::WebP, 8, 8, [0, 255, 0, 255]),
+            ),
+            (
+                "OEBPS/img/d.jpg",
+                solid(image::ImageFormat::Jpeg, 8, 8, [0, 0, 0, 255]),
+            ),
+        ]);
+        // `xlink:href`・`href` のどちらでも、章からの相対と、アーカイブの根からの絶対で引ける。
+        for (attr, name, expect) in [
+            ("xlink:href", "../img/a.png", [255, 0, 0, 255]),
+            ("href", "../img/a.png", [255, 0, 0, 255]),
+            ("href", "/OEBPS/img/a.png", [255, 0, 0, 255]),
+            ("xlink:href", "../img/b.gif", [0, 0, 255, 255]),
+            ("xlink:href", "../img/c.webp", [0, 255, 0, 255]),
+            ("xlink:href", "../img/d.jpg", [0, 0, 0, 255]),
+            ("xlink:href", "../img/%61.png", [255, 0, 0, 255]),
+        ] {
+            let markup = format!(
+                r#"<svg {SVG_NS} width="16" height="16" viewBox="0 0 16 16"><image {attr}="{name}" width="16" height="16"/></svg>"#
+            );
+            let img = render_in_book(&markup, &images).expect("svg renders");
+            let px = pixel(&img, 8, 8);
+            for (got, want) in px.iter().zip(expect) {
+                assert!(
+                    got.abs_diff(want) <= 3,
+                    "{attr}={name}: {px:?} != {expect:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn svg_image_does_not_draw_what_is_not_a_raster_image_of_the_book() {
+        let inner_svg: Arc<[u8]> = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="red"/></svg>"#[..].into();
+        let images = book_images(&[
+            (
+                "OEBPS/img/a.png",
+                solid(image::ImageFormat::Png, 8, 8, [255, 0, 0, 255]),
+            ),
+            ("OEBPS/img/nested.svg", inner_svg.clone()),
+            // 拡張子は png だが、中身は SVG・文字列。
+            ("OEBPS/img/fake.png", inner_svg),
+            ("OEBPS/img/text.png", b"not an image"[..].into()),
+            (
+                "outside.png",
+                solid(image::ImageFormat::Png, 8, 8, [255, 0, 0, 255]),
+            ),
+        ]);
+        for href in [
+            // 本の外を指す・スキームを持つ・ファイルのパスらしいもの。
+            "../../../outside.png",
+            "..%2F..%2F..%2Foutside.png",
+            "file:///etc/hostname",
+            "file:../img/a.png",
+            "http://example.com/a.png",
+            "//example.com/a.png",
+            "%66ile:///etc/hostname",
+            "",
+            // 本の中にあるが、ラスタ画像でないもの。
+            "../img/nested.svg",
+            "../img/fake.png",
+            "../img/text.png",
+            "../img/missing.png",
+            // 章の下の相対ではなく、根からでもない名前。
+            "a.png",
+        ] {
+            let markup = format!(
+                r#"<svg {SVG_NS} width="16" height="16"><image xlink:href="{href}" width="16" height="16"/></svg>"#
+            );
+            let img = render_in_book(&markup, &images).expect("svg renders");
+            assert!(
+                img.rgba.chunks(4).all(|px| px[3] == 0),
+                "href {href:?} was drawn"
+            );
+        }
+    }
+
+    #[test]
+    fn svg_image_counts_only_the_first_sixteen_images() {
+        let images = book_images(&[(
+            "OEBPS/img/a.png",
+            solid(image::ImageFormat::Png, 4, 4, [255, 0, 0, 255]),
+        )]);
+        let n = MAX_SVG_BOOK_IMAGES + 1;
+        let cells: String = (0..n)
+            .map(|i| {
+                format!(
+                    r#"<image xlink:href="../img/a.png" x="{}" y="0" width="10" height="10"/>"#,
+                    i * 10
+                )
+            })
+            .collect();
+        let markup = format!(
+            r#"<svg {SVG_NS} width="{}" height="10" viewBox="0 0 {} 10">{cells}</svg>"#,
+            n * 10,
+            n * 10
+        );
+        let img = render_in_book(&markup, &images).expect("svg renders");
+        for i in 0..n {
+            let drawn = pixel(&img, (i * 10 + 5) as u32, 5)[3] != 0;
+            assert_eq!(drawn, i < MAX_SVG_BOOK_IMAGES, "image {i}");
+        }
+    }
+
+    #[test]
+    fn svg_image_is_counted_in_the_decode_budget() {
+        let images = book_images(&[(
+            "OEBPS/img/a.png",
+            solid(image::ImageFormat::Png, 100, 100, [255, 0, 0, 255]),
+        )]);
+        let markup = format!(
+            r#"<svg {SVG_NS} width="16" height="16"><image xlink:href="../img/a.png" width="16" height="16"/></svg>"#
+        );
+        // 画像の画素（100×100×4 = 40,000 バイト）に足りない残りでは、SVG の図形だけが描かれ、
+        // 画像は描かれない。
+        TEST_DECODE_LIMITS.with(|c| c.set(Some((30_000, 30_000))));
+        let small = {
+            let _budget = DecodeBudgetGuard::per_chapter();
+            render_in_book(&markup, &images)
+        };
+        // 画像の画素と、描いた SVG の画素（16×16×4）の両方が収まる残りでは画像も描かれ、
+        // その分だけ残りが減る。
+        TEST_DECODE_LIMITS.with(|c| c.set(Some((41_100, 1_000_000))));
+        let large = {
+            let _budget = DecodeBudgetGuard::per_chapter();
+            let img = render_in_book(&markup, &images);
+            let left = DECODE_BUDGET.with(|b| b.get());
+            (img, left)
+        };
+        TEST_DECODE_LIMITS.with(|c| c.set(None));
+        assert!(small
+            .expect("svg renders")
+            .rgba
+            .chunks(4)
+            .all(|p| p[3] == 0));
+        let (img, left) = large;
+        assert_ne!(pixel(&img.expect("svg renders"), 8, 8)[3], 0);
+        assert_eq!(left, Some(41_100 - 40_000 - 16 * 16 * 4));
+    }
+
+    #[test]
+    fn svg_image_used_many_times_is_not_decoded_that_many_times() {
+        // 2000×2000（RGBA で 16 MB）の画像を `<use>` で 100 回置くと、描くたびに復号するので
+        // 1.6 GB になる。1 つの SVG の上限（128 MiB）を超えるので、画像は描かない。
+        let images = book_images(&[(
+            "OEBPS/img/a.png",
+            solid(image::ImageFormat::Png, 2000, 2000, [255, 0, 0, 255]),
+        )]);
+        let uses: String = (0..100).map(|_| r##"<use xlink:href="#i"/>"##).collect();
+        let markup = format!(
+            r#"<svg {SVG_NS} width="16" height="16" viewBox="0 0 16 16"><defs><image id="i" xlink:href="../img/a.png" width="16" height="16"/></defs>{uses}</svg>"#
+        );
+        let start = std::time::Instant::now();
+        let img = render_in_book(&markup, &images).expect("svg renders");
+        assert!(img.rgba.chunks(4).all(|px| px[3] == 0));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        // 少ない回数なら描かれる。
+        let few = markup.replace(&uses, &r##"<use xlink:href="#i"/>"##.repeat(3));
+        let img = render_in_book(&few, &images).expect("svg renders");
+        assert_ne!(pixel(&img, 8, 8)[3], 0);
+    }
+
+    #[test]
+    fn svg_data_uri_image_is_drawn_but_not_when_it_claims_too_large_a_size() {
+        fn b64(bytes: &[u8]) -> String {
+            const T: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for c in bytes.chunks(3) {
+                let n = (u32::from(c[0]) << 16)
+                    | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+                    | u32::from(*c.get(2).unwrap_or(&0));
+                for i in 0..4 {
+                    if i <= c.len() {
+                        out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+                    } else {
+                        out.push('=');
+                    }
+                }
+            }
+            out
+        }
+        let png = solid(image::ImageFormat::Png, 8, 8, [255, 0, 0, 255]);
+        let markup = format!(
+            r#"<svg {SVG_NS} width="16" height="16"><image href="data:image/png;base64,{}" width="16" height="16"/></svg>"#,
+            b64(&png)
+        );
+        let img = decode_image(markup.as_bytes(), None).expect("svg renders");
+        assert_eq!(pixel(&img.decode().unwrap(), 8, 8), [255, 0, 0, 255]);
+        // IHDR だけが 100000×100000 を名乗る PNG は、復号の前に断る。
+        let mut huge = png[..16].to_vec();
+        huge.extend_from_slice(&100_000u32.to_be_bytes());
+        huge.extend_from_slice(&100_000u32.to_be_bytes());
+        huge.extend_from_slice(&png[24..]);
+        let markup = format!(
+            r#"<svg {SVG_NS} width="16" height="16"><image href="data:image/png;base64,{}" width="16" height="16"/></svg>"#,
+            b64(&huge)
+        );
+        let img = decode_image(markup.as_bytes(), None).expect("svg renders");
+        assert!(img.decode().unwrap().rgba.chunks(4).all(|px| px[3] == 0));
+    }
+
+    #[test]
+    fn svg_image_larger_than_the_decoder_cap_is_not_drawn() {
+        // IHDR だけが 9000×9000 を名乗る PNG。1 辺の上限（8192）で、中身を読む前に断る。
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&9000u32.to_be_bytes());
+        ihdr.extend_from_slice(&9000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        png.extend_from_slice(&(ihdr.len() as u32).to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&ihdr);
+        png.extend_from_slice(&[0, 0, 0, 0]);
+        let images = book_images(&[("OEBPS/img/big.png", png.into())]);
+        let markup = format!(
+            r#"<svg {SVG_NS} width="16" height="16"><image xlink:href="../img/big.png" width="16" height="16"/></svg>"#
+        );
+        let img = render_in_book(&markup, &images).expect("svg renders");
+        assert!(img.rgba.chunks(4).all(|px| px[3] == 0));
     }
 
     #[test]
