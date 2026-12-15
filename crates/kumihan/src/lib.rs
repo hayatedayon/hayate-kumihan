@@ -4532,6 +4532,15 @@ mod fuzz_tests {
                 include_bytes!("../tests/fixtures/sample-dual.azw3").to_vec(),
             ),
             (
+                // HUFF/CDIC で圧縮した MOBI 6 と KF8（FDST の流れの表、EXTH 121）。
+                "mobi",
+                include_bytes!("../tests/fixtures/sample-huff.mobi").to_vec(),
+            ),
+            (
+                "azw3",
+                include_bytes!("../tests/fixtures/sample-huff-kf8.azw3").to_vec(),
+            ),
+            (
                 "cb7",
                 include_bytes!("../tests/fixtures/sample.cb7").to_vec(),
             ),
