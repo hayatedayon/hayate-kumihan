@@ -168,10 +168,8 @@ thread_local! {
 ///
 /// The same book gives the same key on every run, Rust version and
 /// platform, so a key saved in a [`PaginationCache`] can be compared with
-/// one computed later. This key and [`crate::shared_book_fingerprint`] are
-/// different things: this one is made from an opened [`Book`] and only
-/// says whether a saved page layout still fits; the other is made from
-/// the file and names the book when a reading position is shared.
+/// one computed later. It is made from an opened [`Book`] and only says
+/// whether a saved page layout still fits.
 pub fn book_cache_key(book: &Book) -> u64 {
     #[cfg(test)]
     FINGERPRINT_CALLS.with(|c| c.set(c.get() + 1));

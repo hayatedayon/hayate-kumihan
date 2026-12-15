@@ -1,14 +1,10 @@
 //! Host-assistance APIs: accessibility tree, dictionary word
 //! boundaries, search-hit highlights/context, page prerender
-//! planning, and device-sync merge rules for reading position
-//! and annotations.
+//! planning.
 
-use crate::annotations::AnnotationSet;
 use crate::epub::{parse_chapter, Book, Inline};
 use crate::location::{CharOffset, TextRange};
 use crate::search::SearchHit;
-use crate::{Color, Highlight};
-use std::collections::HashMap;
 
 // ---------- accessibility tree ----------
 
@@ -460,21 +456,6 @@ fn lemma_candidates(word: &str) -> Vec<String> {
     out
 }
 
-// ---------- search assistance ----------
-
-/// All search hits as layout highlights in one colour, for
-/// `LayoutSettings::highlights`.
-pub fn search_highlights(hits: &[SearchHit], color: Color) -> Vec<Highlight> {
-    hits.iter()
-        .map(|hit| Highlight {
-            chapter_index: hit.chapter_index,
-            char_start: hit.char_offset,
-            char_end: hit.char_offset + hit.char_len,
-            color,
-        })
-        .collect()
-}
-
 /// (before, matched, after) context for one hit, for result
 /// lists that style the match separately.
 pub fn hit_context(
@@ -499,198 +480,6 @@ pub fn hit_context(
         let after: String = plain[end..after_end].iter().collect();
         Some((before, matched, after))
     })
-}
-
-// ---------- prerender planning ----------
-
-/// Page indices to render ahead, in priority order: the
-/// current page (and its spread partner), then forward pages,
-/// then backward. `spread` renders facing pairs together.
-pub fn prerender_plan(
-    page_count: usize,
-    current: usize,
-    ahead: usize,
-    behind: usize,
-    spread: bool,
-) -> Vec<usize> {
-    if page_count == 0 {
-        return Vec::new();
-    }
-    let current = current.min(page_count - 1);
-    let mut plan: Vec<usize> = Vec::new();
-    let push = |plan: &mut Vec<usize>, index: usize| {
-        if index < page_count && !plan.contains(&index) {
-            plan.push(index);
-        }
-    };
-    push(&mut plan, current);
-    if spread {
-        push(&mut plan, current ^ 1);
-    }
-    for step in 1..=ahead {
-        push(&mut plan, current + step);
-        if spread {
-            push(&mut plan, (current + step) ^ 1);
-        }
-    }
-    for step in 1..=behind {
-        if current >= step {
-            push(&mut plan, current - step);
-            if spread {
-                push(&mut plan, (current - step) ^ 1);
-            }
-        }
-    }
-    plan
-}
-
-// ---------- sync ----------
-
-/// Reading position as exchanged between devices. CFI is the
-/// durable anchor; chapter/offset and progress are conveniences
-/// for hosts that have not opened the book yet.
-#[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
-pub struct ReadingPositionSync {
-    /// Identifier of the book, host-assigned.
-    pub book_id: Option<String>,
-    /// EPUB CFI of the position.
-    pub cfi: String,
-    /// Chapter of the position.
-    pub chapter_index: usize,
-    /// Character offset of the position in the chapter.
-    pub char_offset: CharOffset,
-    /// 0.0-1.0 through the book.
-    pub progress: f64,
-    /// RFC 3339 timestamp, host-assigned.
-    pub updated_at: String,
-    /// Identifier of the device that wrote the position.
-    pub device_id: String,
-}
-
-impl ReadingPositionSync {
-    /// A position to hand to another device. `progress` is 0.0-1.0
-    /// through the book; `updated_at` is an RFC 3339 timestamp.
-    pub fn new(
-        book_id: Option<String>,
-        cfi: impl Into<String>,
-        chapter_index: usize,
-        char_offset: CharOffset,
-        progress: f64,
-        updated_at: impl Into<String>,
-        device_id: impl Into<String>,
-    ) -> Self {
-        Self {
-            book_id,
-            cfi: cfi.into(),
-            chapter_index,
-            char_offset,
-            progress,
-            updated_at: updated_at.into(),
-            device_id: device_id.into(),
-        }
-    }
-
-    /// The position as a JSON object.
-    pub fn to_json(&self) -> String {
-        fn esc(s: &str) -> String {
-            let mut out = String::new();
-            for c in s.chars() {
-                match c {
-                    '"' => out.push_str("\\\""),
-                    '\\' => out.push_str("\\\\"),
-                    '\n' => out.push_str("\\n"),
-                    c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-                    c => out.push(c),
-                }
-            }
-            out
-        }
-        let book_id = match &self.book_id {
-            Some(id) => format!("\"{}\"", esc(id)),
-            None => "null".to_string(),
-        };
-        format!(
-            "{{\"version\":1,\"book_id\":{book_id},\"cfi\":\"{}\",\"chapter_index\":{},\"char_offset\":{},\"progress\":{},\"updated_at\":\"{}\",\"device_id\":\"{}\"}}",
-            esc(&self.cfi),
-            self.chapter_index,
-            self.char_offset,
-            if self.progress.is_finite() {
-                self.progress.clamp(0.0, 1.0)
-            } else {
-                0.0
-            },
-            esc(&self.updated_at),
-            esc(&self.device_id),
-        )
-    }
-}
-
-/// Which position wins a sync conflict: the later update, with
-/// further progress breaking ties (a device that read further
-/// at the same timestamp is the one to resume from).
-pub fn merge_positions<'a>(
-    a: &'a ReadingPositionSync,
-    b: &'a ReadingPositionSync,
-) -> &'a ReadingPositionSync {
-    match a.updated_at.cmp(&b.updated_at) {
-        std::cmp::Ordering::Greater => a,
-        std::cmp::Ordering::Less => b,
-        std::cmp::Ordering::Equal => {
-            if b.progress > a.progress {
-                b
-            } else {
-                a
-            }
-        }
-    }
-}
-
-/// Merge two annotation sets for sync: union by id, the later
-/// `created_at` wins per id, and ids in either tombstone list
-/// are removed. Order is by id for stable output.
-pub fn merge_annotation_sets(
-    a: &AnnotationSet,
-    b: &AnnotationSet,
-    deleted_bookmark_ids: &[String],
-    deleted_marker_ids: &[String],
-) -> AnnotationSet {
-    let mut bookmarks: HashMap<&str, &crate::annotations::Bookmark> = HashMap::new();
-    for bookmark in a.bookmarks.iter().chain(b.bookmarks.iter()) {
-        match bookmarks.get(bookmark.id.as_str()) {
-            Some(existing) if existing.created_at >= bookmark.created_at => {}
-            _ => {
-                bookmarks.insert(bookmark.id.as_str(), bookmark);
-            }
-        }
-    }
-    let mut markers: HashMap<&str, &crate::annotations::Marker> = HashMap::new();
-    for marker in a.markers.iter().chain(b.markers.iter()) {
-        match markers.get(marker.id.as_str()) {
-            Some(existing) if existing.created_at >= marker.created_at => {}
-            _ => {
-                markers.insert(marker.id.as_str(), marker);
-            }
-        }
-    }
-    let mut bookmark_list: Vec<_> = bookmarks
-        .into_values()
-        .filter(|b| !deleted_bookmark_ids.contains(&b.id))
-        .cloned()
-        .collect();
-    let mut marker_list: Vec<_> = markers
-        .into_values()
-        .filter(|m| !deleted_marker_ids.contains(&m.id))
-        .cloned()
-        .collect();
-    bookmark_list.sort_by(|x, y| x.id.cmp(&y.id));
-    marker_list.sort_by(|x, y| x.id.cmp(&y.id));
-    AnnotationSet {
-        version: a.version.max(b.version),
-        book_id: a.book_id.clone().or_else(|| b.book_id.clone()),
-        bookmarks: bookmark_list,
-        markers: marker_list,
-    }
 }
 
 #[cfg(test)]
@@ -816,43 +605,6 @@ mod tests {
     }
 
     #[test]
-    fn prerender_and_search_helpers() {
-        assert_eq!(prerender_plan(10, 4, 2, 1, false), vec![4, 5, 6, 3]);
-        assert_eq!(prerender_plan(10, 4, 1, 0, true), vec![4, 5]);
-        assert!(prerender_plan(0, 0, 2, 2, false).is_empty());
-        let hits = vec![SearchHit {
-            chapter_index: 0,
-            char_offset: CharOffset(3),
-            char_len: 2,
-            snippet: String::new(),
-        }];
-        let highlights = search_highlights(&hits, Color::rgba(255, 255, 0, 128));
-        assert_eq!(highlights[0].char_start, CharOffset(3));
-        assert_eq!(highlights[0].char_end, CharOffset(5));
-    }
-
-    #[test]
-    fn sync_merge_rules() {
-        let older = ReadingPositionSync {
-            book_id: None,
-            cfi: "epubcfi(/6/2)".to_string(),
-            chapter_index: 0,
-            char_offset: CharOffset(0),
-            progress: 0.9,
-            updated_at: "2026-12-08T10:00:00+09:00".to_string(),
-            device_id: "a".to_string(),
-        };
-        let newer = ReadingPositionSync {
-            progress: 0.1,
-            updated_at: "2026-12-08T11:00:00+09:00".to_string(),
-            device_id: "b".to_string(),
-            ..older.clone()
-        };
-        assert_eq!(merge_positions(&older, &newer).device_id, "b");
-        assert!(newer.to_json().contains("\"device_id\":\"b\""));
-    }
-
-    #[test]
     fn hit_context_survives_offsets_and_lengths_at_the_limits() {
         let book = book("<html><body><p>あいうえお</p></body></html>");
         let hit = |offset: usize, len: usize| SearchHit {
@@ -872,24 +624,5 @@ mod tests {
         assert_eq!(found.1, "");
         assert_eq!(found.0, "あいうえお");
         assert!(hit_context(&book, &hit(0, 1), 1).is_some());
-    }
-
-    #[test]
-    fn a_position_that_is_not_a_number_is_written_as_zero_progress() {
-        let position = |progress: f64| ReadingPositionSync {
-            book_id: None,
-            cfi: "epubcfi(/6/2)".to_string(),
-            chapter_index: 0,
-            char_offset: CharOffset(0),
-            progress,
-            updated_at: "2026-12-08T10:00:00+09:00".to_string(),
-            device_id: "a".to_string(),
-        };
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let json = position(bad).to_json();
-            assert!(json.contains("\"progress\":0,"), "{json}");
-        }
-        assert!(position(0.5).to_json().contains("\"progress\":0.5,"));
-        assert!(position(7.0).to_json().contains("\"progress\":1,"));
     }
 }

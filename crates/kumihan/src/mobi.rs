@@ -9,7 +9,7 @@
 //! and panic-free parsing on untrusted input.
 //!
 //! Everything converts into the same [`Book`] shape (chapters
-//! of XHTML), so layout/search/CFI/annotations work unchanged.
+//! of XHTML), so layout/search/CFI work unchanged.
 //! DRM-encrypted books are rejected with a clear error; no
 //! decryption is attempted.
 

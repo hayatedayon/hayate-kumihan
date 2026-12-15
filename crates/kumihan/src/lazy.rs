@@ -60,8 +60,6 @@ pub struct BookInfo {
     pub rtl: bool,
     /// Archive path of the cover image, if declared.
     pub cover_href: Option<String>,
-    /// Shared-format fingerprint of the file, when readable.
-    pub fingerprint: Option<String>,
     /// Archive entry count (EPUB/CBZ).
     pub entry_count: usize,
 }
@@ -161,17 +159,15 @@ fn open_book_info_unguarded(path: &Path) -> Result<BookInfo> {
         return Err(Error::limit_exceeded("zip entry count"));
     }
     let entry_count = zip.len();
-    let fingerprint = crate::shared::shared_fingerprint_of_file(path);
     if ext == "cbz" || (ext == "zip" && zip.by_name("META-INF/container.xml").is_err()) {
-        return comic_info(&mut zip, entry_count, fingerprint);
+        return comic_info(&mut zip, entry_count);
     }
-    epub_info(&mut zip, entry_count, fingerprint)
+    epub_info(&mut zip, entry_count)
 }
 
 fn comic_info<R: Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
     entry_count: usize,
-    fingerprint: Option<String>,
 ) -> Result<BookInfo> {
     let mut images: Vec<String> = Vec::new();
     let mut comic_info_name: Option<String> = None;
@@ -203,7 +199,6 @@ fn comic_info<R: Read + std::io::Seek>(
                 idref: None,
             })
             .collect(),
-        fingerprint,
         entry_count,
         ..Default::default()
     };
@@ -281,7 +276,6 @@ fn simple_elements(xml: &str) -> Vec<(String, String)> {
 fn epub_info<R: Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
     entry_count: usize,
-    fingerprint: Option<String>,
 ) -> Result<BookInfo> {
     let container = read_entry_text(zip, "META-INF/container.xml", MAX_OPF_BYTES)?;
     let opf_path = {
@@ -304,7 +298,6 @@ fn epub_info<R: Read + std::io::Seek>(
     let opf = read_entry_text(zip, &opf_path, MAX_OPF_BYTES)?;
 
     let mut info = BookInfo {
-        fingerprint,
         entry_count,
         ..Default::default()
     };
@@ -553,7 +546,6 @@ mod tests {
         assert!(!info.chapters[1].linear);
         assert_eq!(info.toc.len(), 1);
         assert_eq!(info.toc[0].chapter_index, Some(0));
-        assert!(info.fingerprint.is_some());
         let xhtml = info.load_chapter_xhtml(&path, 1).unwrap();
         assert!(xhtml.contains('二'));
         assert!(load_book_resource(&path, "../etc/passwd").is_err());

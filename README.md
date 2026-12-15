@@ -20,9 +20,8 @@ WebView は使わず、ネットワークにも出ません。
 
 - 縦書きと横書き、禁則、ルビ、縦中横、傍点、段組み、表、flex と grid、MathML、SVG を組めます。
 - 縦書きの中の英単語を、横に倒して組めます（横倒し）。
-- 全文検索、文字位置の変換、EPUB CFI、しおりとマーカーの保存、見開きと進み具合の計算など、読書アプリが頼る計算を備えます。
+- 全文検索、見開きと進み具合の計算、EPUB CFI で位置を表せることなど、読書アプリが頼る機能を備えます。
 - `linear="no"` の章（注釈など）は、既定では本の流れと検索から外します。`LayoutSettings` と `SearchOptions` の `non_linear` に `NonLinear::InFlow` を渡すと、全章を spine の順に流れへ入れ、検索の対象にも含めます。
-- 開いた本は EPUB・テキスト・CBZ・DOCX・MOBI・PDF に書き出せ、OPDS の目録も読めます。
 - 表示リストを描く参照の描画器（tiny-skia）と、確認用の CLI も同梱しています。
 
 ## 開ける形式
@@ -33,7 +32,6 @@ WebView は使わず、ネットワークにも出ません。
 - HTML・Markdown・FB2・reStructuredText・Org・AsciiDoc・TeX。
 - PDF（文字の抽出と、画像とベクタの描画）、RTF・DOCX・ODT・XPS。
 - コミックの CBZ・CB7。
-- Calibre のライブラリ（`metadata.db`）。
 
 DRM のある本は、復号せずにエラーにします。
 CBR と DjVu は開けず、対応していない形式のエラーにします。

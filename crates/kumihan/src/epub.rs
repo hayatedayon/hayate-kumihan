@@ -59,12 +59,6 @@ pub(crate) fn guarded_default<T: Default>(f: impl FnOnce() -> T) -> T {
     guarded(T::default, f)
 }
 
-/// 失敗を文字列で返す内部の処理（`export`・`calibre` など）を `guard` で守り、
-/// 失敗は `Error::from_text` で種類をつけて返す。パニックは `ErrorKind::Panicked` になる。
-pub(crate) fn guard_text<T>(f: impl FnOnce() -> std::result::Result<T, String>) -> Result<T> {
-    guard(|| f().map_err(Error::from_text))
-}
-
 /// Test-only fault injection: makes a chosen entry point panic, to
 /// check that the guard turns it into an error.
 #[cfg(test)]
@@ -652,49 +646,13 @@ pub struct Creator {
 /// Hayate Library (shared-format vectors/creators.json), so the
 /// same code gives the same role in all of them: trim, lowercase,
 /// and keep only 1-8 ASCII letters; anything else is no role.
-pub fn normalize_role(role: &str) -> Option<String> {
+pub(crate) fn normalize_role(role: &str) -> Option<String> {
     let role = role.trim().to_ascii_lowercase();
     if !role.is_empty() && role.len() <= 8 && role.bytes().all(|b| b.is_ascii_alphabetic()) {
         Some(role)
     } else {
         None
     }
-}
-
-/// Display string for a creator list, following the shared
-/// rule: document order joined with ", ", with a role word
-/// appended only for translator/illustrator/editor, and never
-/// repeated when the name already ends with that word.
-/// `language` starting with "ja" selects Japanese role words;
-/// anything else uses English.
-pub fn authors_display(creators: &[Creator], language: &str) -> String {
-    let japanese = language.starts_with("ja");
-    creators
-        .iter()
-        .filter(|c| !c.name.trim().is_empty())
-        .map(|c| {
-            let label = match (c.role.as_deref(), japanese) {
-                (Some("trl"), true) => Some("訳"),
-                (Some("ill"), true) => Some("絵"),
-                (Some("edt"), true) => Some("編"),
-                (Some("trl"), false) => Some("translator"),
-                (Some("ill"), false) => Some("illustrator"),
-                (Some("edt"), false) => Some("editor"),
-                _ => None,
-            };
-            match label {
-                Some(label) if !c.name.ends_with(label) => {
-                    if japanese {
-                        format!("{}（{label}）", c.name)
-                    } else {
-                        format!("{} ({label})", c.name)
-                    }
-                }
-                _ => c.name.clone(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 /// Accessibility metadata from OPF `meta` properties.
@@ -4839,6 +4797,7 @@ pub fn chapter_plain_text(chapter: &Chapter) -> String {
 /// document. `chapter_href` is the archive path of the document, used to
 /// resolve relative image sources. Deliberately minimal: no nested-block
 /// layout; block tags simply delimit blocks and carry tag/class for CSS.
+#[cfg(test)]
 pub fn parse_blocks(xhtml: &str, chapter_href: &str) -> Vec<Block> {
     crate::epub::guarded_default(|| parse_chapter(xhtml, chapter_href).blocks)
 }
@@ -6965,14 +6924,6 @@ mod metadata_tests {
         assert_eq!(details[0].file_as.as_deref(), Some("Doe, John"));
         assert_eq!(details[1].role.as_deref(), Some("trl"));
         assert_eq!(details[2].role, None);
-        assert_eq!(
-            authors_display(details, "ja"),
-            "John Doe, 神西清（訳）, Sixth"
-        );
-        assert_eq!(
-            authors_display(details, "en"),
-            "John Doe, 神西清 (translator), Sixth"
-        );
         assert_eq!(
             book.metadata.contributor_details[0].role.as_deref(),
             Some("pbl")

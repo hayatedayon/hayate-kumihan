@@ -130,19 +130,16 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | --- | --- | --- |
 | 縦書き・右綴じ自動判定 | vertical＋page_progression | 対応済み |
 | 縦横切替（本ごと） | writing_mode強制 | 対応済み |
-| 文字サイズ・行間・余白・文字間 | LayoutSettings＋プリセット | 対応済み |
+| 文字サイズ・行間・余白・文字間 | LayoutSettings | 対応済み |
 | フォント選択（同梱・端末） | ユーザーフォント読み込み＋一覧 | 対応済み |
 | ルビ表示/非表示 | `ruby_visible` 設定 | 対応済み |
-| テーマ（ライト/ダーク/セピア/カスタム） | ThemePreset＋色上書き | 対応済み |
+| テーマ（ライト/ダーク/セピア/カスタム） | LayoutSettings の色（`background_color`・`override_css_color` など） | 対応済み |
 | 見開き/1ページ、中央余白 | spread_layout | 対応済み |
 | 目次の現在章印 | toc_entry_at | 対応済み |
 | 位置スライダー・残りページ・% | reading_progress＋組版キャッシュ | 対応済み |
-| しおり・マーカー・メモ | AnnotationSet JSON＋Markdown書き出し | 対応済み |
 | 本文検索 | 正規化・正規表現含む | 対応済み。章範囲・件数上限・ストリーミング（`search_each`、途中停止可） |
-| 文字位置のHayate Reader互換 | 対応済み | Hayate ReaderはDOMテキスト連結・UTF-16単位・段落区切り0文字・空白ノード計上・rt/rp/script/style/title除外。`TextPositionMap` でこのライブラリの文字オフセットと相互変換（サロゲートペア内部も対応） |
 | 遅延オープン | 対応済み | `open_book_info`（EPUBはcontainer/OPF/navのみ、CBZは目録＋ComicInfoのみ）＋上限付き個別取得 `load_book_resource` |
-| 著者役割・表示 | 対応済み | opf:role／refining meta（refines優先・最後優先・不正値は役割除去）、shared-format規則で正規化、`authors_display` |
-| 指紋・青空文庫識別子 | 対応済み | shared-format凍結仕様（FNV-1a、先頭＋末尾64KiB、検証ベクタ一致） |
+| 著者役割・表示 | 対応済み | opf:role／refining meta（refines優先・最後優先・不正値は役割除去）、shared-format規則で正規化 |
 | 表示設定（辺別余白・gutter・最大行長） | 対応済み | `margin_top`等、`gutter`＋`page_side`、`max_line_length`（超過分は両側余白へ） |
 | 注ポップアップ | footnotes API | 対応済み |
 | リンク・注のキー選択 | LinkRect＋リンク一覧 | 対応済み |
@@ -153,11 +150,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | 辞書引き | dictionary_context | 対応済み |
 | 見開きを1ページずらす・綴じ方向切替（本ごと） | `FixedSpreadOptions`（shifted／direction上書き、宣言済みpage-spread左右の反転含む）＋`can_shift_fixed_spread` | 対応済み |
 | 固定レイアウト表示（窓に収める／幅に合わせる／縦に続ける） | `FixedViewMode`＋幅合わせ・縦積み配置・中央ページ判定、`can_choose_fixed_view`、`should_show_spread`（rendition:spread判定） | 対応済み（配置計算まで。拡大カメラ・パン操作はアプリ側） |
-| 読む速さの学習・残り時間 | `ReadingPace`（読んだページ判定・移動平均・章／本の残りページ・残り分） | 対応済み |
-| 名前付き表示プリセット | `DisplayPreset`／`DisplayValues`（最大20件、追加・改名・上書き・削除・一致判定、組版設定への適用） | 対応済み（保存はアプリ側） |
-| 自作テーマのコントラスト警告 | `contrast_ratio`／`Theme::is_readable`（WCAG AA 4.5:1等） | 対応済み |
 | しおりの抜き書き・見出し | `page_excerpt`（60字）＋`bookmark_heading`（番号だけの見出しに上位を添える） | 対応済み |
-| 選択文字で検索 | `query_from_selection`（改行を空白化、100字上限） | 対応済み |
 | キーボード/スワイプ/フルスクリーン | UI操作 | アプリ側 |
 | ファイル関連付け・ウィンドウ復元 | OS連携 | アプリ側 |
 
@@ -248,14 +241,7 @@ EPUB CSSプロファイルと電子書籍で使われるCSSを棚卸しし、
 | アクセシビリティツリー | 対応済み | 役割・見出しレベル・ルビ読み・画像alt |
 | 辞書引き | 対応済み | 単語境界＋原形候補（形態素解析はアプリ側） |
 | 検索ハイライト一括・文脈 | 対応済み | |
-| 先読み計画 | 対応済み | 見開き対応の優先順 |
-| 同期マージ | 対応済み | 位置は更新時刻優先、注釈はID和集合＋墓標 |
-| Calibreライブラリ | 対応済み | metadata.dbを自前SQLiteスキャンで読む（WAL適用、ビュー不使用）。著者・シリーズ・タグ・形式パス・表紙 |
-| OPDSカタログ解析 | 対応済み | OPDS 1.x AtomとOPDS 2.0 JSON（`parse_opds_catalog`が自動判定、`parse_opds2_catalog`単体も公開）。publications／navigation／groups／facets、取得リンク・表紙・棚を返すだけ、外部接続はしない |
 | SSML書き出し | 対応済み | 章単位・全編、文ごとに`<s>`とbreak |
-| 読書統計JSON書き出し | 対応済み | 総文字数・章別・推定読了時間 |
-| EPUB書き出し | 対応済み | メタデータ・nav目次・章・CSS・画像・フォント・表紙。他形式で開いた本もEPUB 3へ変換でき、このライブラリで開き直す往復テスト付き |
-| 注釈HTML／CSV書き出し | 対応済み | Markdownに加えてHTML文書とCSV（RFC 4180引用） |
 | LIT（Microsoft Reader） | 対象外 | 対応しない（方針）。明示エラーにする。ITOL/ITLS＋LZX＋バイナリHTML、販売本はDES DRM、通常の無料・自作本もDESで封印（sealed、鍵はファイル内蔵）。2012年終了形式 |
 | CBT（tarコミック） | 対応済み | `.cbt`／`.tar`／gzip版。ustar・GNUロングネーム・pax path、チェックサム検証、ComicInfo、自然順、上限はCBZと同じ |
 | FBZ | 対応済み | ZIP内のFB2を開く |
@@ -263,12 +249,6 @@ EPUB CSSプロファイルと電子書籍で使われるCSSを棚卸しし、
 | 軽量マークアップ | 対応済み | reStructuredText（`.rst`）・Org（`.org`）・AsciiDoc（`.adoc`）・TeX（`.tex`）。見出し・リスト・強調・等幅ブロック・題名／著者。includeやマクロは実行しない |
 | Apple Books `.ibooks` | 対応済み | EPUB互換ZIP（mimetype `application/x-ibooks+zip`）としてEPUB経路で開く。iBooks Author作業ファイル`.iba`は独自レイアウト形式のため明示エラー |
 | Google Play Books | 対応済み（整理） | 固有の読書形式はなく、取り込み・配布はEPUB/PDF等。このライブラリのEPUB/PDF経路で扱う |
-| TXT書き出し | 対応済み | 題名／著者・章・ルビ（親文字（読み））・画像プレースホルダ |
-| CBZ書き出し | 対応済み | 固定レイアウトページ（無ければ画像）＋ComicInfo.xml。このライブラリで開き直す往復テスト付き |
-| DOCX書き出し | 対応済み | 見出し・太字／斜体・リスト・ルビ・題名／著者。このライブラリのDOCX読取で往復テスト付き |
-| MOBI書き出し | 対応済み | DRMなしMOBI 6（EXTH・画像レコード・表紙）。このライブラリのMOBI読取で往復テスト付き。AZW3/KF8書き出しは未対応: スケルトン／フラグメント／INDX／FDST生成を参照変換器なしで検証できず、他リーダーが拒否するファイルを作る恐れがあるため。MOBI 6で代替 |
-| PDF書き出し | 対応済み | 固定レイアウト／画像本はページ画像（JPEGはそのまま、他は復号してFlate）、テキスト本はA4に標準CJKフォント（Ryumin-Light、埋め込みなし）＋ToUnicode |
-| Calibre書き出し | 対応済み（支援） | `metadata.opf`生成（シリーズ・巻数・表紙参照含む）と表紙抽出API。ライブラリDBへの書き込みはアプリ側 |
 | 表紙抽出・サムネイル | 対応済み | `cover_image`（寸法・メディア型・バイト列）、表紙／ページ／任意画像のPNGサムネイル（拡大なし、組版と同じ復号経路と上限） |
 | DRM・独自形式の明示エラー | 対象外 | `.azw4`（PDFラッパーDRM）・`.azw1`/`.tpz`/`.topaz`（Topaz DRM）・`.acsm`（Adobe DRMトークン）・`.lrf`（Sony BBeB）・`.cba`/`.cbc`（ACE/ComicBookCollection独自コンテナ）・`.iba`。DRMなしの読書経路が無いため明示エラー |
 | KFX辞書 | 対象外 | SQLite＋暗号化断片で、DRMなし読書経路として実装できない |

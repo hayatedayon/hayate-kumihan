@@ -129,27 +129,6 @@ fn chapter_full_of_unclosed_style_tags_opens_in_linear_time() {
     });
 }
 
-#[test]
-fn many_closed_script_and_style_elements_are_read_in_linear_time() {
-    // 文字位置の数え方（保存した記録の意味）に使う関数も、閉じた script・style を線形で読む。
-    scaling::assert_not_quadratic("閉じた script・style の数", 1 << 14, |pairs| {
-        let body = "<style></style><script></script>".repeat(pairs);
-        let epub = single_chapter_epub("t", "", &format!("{body}<p>本文です。</p>"));
-        let file = TempBook::new("style-closed", "epub", &epub);
-        let book = hayate_kumihan::Engine::new()
-            .open_book(&file.0)
-            .expect("開ける");
-        // 小さい方の測定が手元のデバッグビルドで 100 ミリ秒ほどになる回数だけ読む。
-        scaling::repeat_timed(2, || {
-            let started = std::time::Instant::now();
-            let text = hayate_kumihan::reader_chapter_text(&book.chapters[0]);
-            let took = started.elapsed();
-            assert!(text.contains("本文です。"));
-            took
-        })
-    });
-}
-
 #[cfg(feature = "cb7")]
 #[test]
 fn cb7_asking_for_a_huge_lzma2_dictionary_is_refused_before_allocating() {

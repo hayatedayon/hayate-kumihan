@@ -20,9 +20,8 @@ The public API will change until 0.2.0 is released.
 
 - It typesets vertical and horizontal text, line-breaking rules (kinsoku), ruby, tate-chu-yoko, emphasis dots, multiple columns, tables, flex and grid, MathML and SVG.
 - It typesets English words inside vertical text sideways (yokodaoshi).
-- It provides the calculations a reading app relies on, such as full-text search, character-position conversion, EPUB CFI, saving bookmarks and markers, and spread and progress calculations.
+- It provides the features a reading app relies on, such as full-text search, spread and progress calculations, and the ability to express a position with an EPUB CFI.
 - `linear="no"` chapters (such as notes) are left out of the book's flow and of search by default. Pass `NonLinear::InFlow` in the `non_linear` field of `LayoutSettings` and `SearchOptions` to put every chapter in the flow, in spine order, and in search.
-- It can export an opened book to EPUB, text, CBZ, DOCX, MOBI and PDF, and it can read OPDS catalogs.
 - It also ships a reference renderer that draws display lists (tiny-skia) and a CLI for checking.
 
 ## Supported formats
@@ -33,7 +32,6 @@ The public API will change until 0.2.0 is released.
 - HTML, Markdown, FB2, reStructuredText, Org, AsciiDoc and TeX.
 - PDF (text extraction, and drawing of images and vector graphics), RTF, DOCX, ODT and XPS.
 - CBZ and CB7 comics.
-- Calibre libraries (`metadata.db`).
 
 A book with DRM is rejected with an error, without being decrypted.
 CBR and DjVu cannot be opened, and a file of either kind is rejected with an unsupported-format error.

@@ -24,7 +24,7 @@
 //! return `None`; CFIs are untrusted input like the book itself.
 
 use crate::epub::{decode_entities, Book, Chapter, BLOCK_TAGS};
-use crate::location::{BookPosition, CharOffset};
+use crate::location::{BookPosition, CharOffset, TextRange};
 
 /// A range between two positions (marker / selection span).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +34,51 @@ pub struct CfiRange {
     pub start: BookPosition,
     /// End of the range.
     pub end: BookPosition,
+}
+
+impl CfiRange {
+    /// The part of the range inside each chapter, as
+    /// `(chapter_index, characters)` in chapter order.
+    ///
+    /// A range that ends before it starts is read from its earlier end.
+    /// The first chapter runs from the start offset to its end, a chapter
+    /// in the middle is whole, and the last chapter runs up to the end
+    /// offset. An offset past the end of its chapter stops at that end. A
+    /// chapter missing from `book` is skipped, and so is a chapter where
+    /// the range holds no characters.
+    pub fn chapter_ranges(&self, book: &Book) -> Vec<(usize, TextRange)> {
+        crate::epub::guarded_default(|| {
+            let (start, end) = if (self.start.chapter_index, self.start.char_offset)
+                <= (self.end.chapter_index, self.end.char_offset)
+            {
+                (self.start, self.end)
+            } else {
+                (self.end, self.start)
+            };
+            let mut out = Vec::new();
+            for chapter_index in start.chapter_index..=end.chapter_index {
+                let Some(chapter) = book.chapters.get(chapter_index) else {
+                    continue;
+                };
+                let chapter_len =
+                    CharOffset(crate::epub::chapter_plain_text(chapter).chars().count());
+                let from = if chapter_index == start.chapter_index {
+                    start.char_offset.min(chapter_len)
+                } else {
+                    CharOffset(0)
+                };
+                let to = if chapter_index == end.chapter_index {
+                    end.char_offset.min(chapter_len)
+                } else {
+                    chapter_len
+                };
+                if from < to {
+                    out.push((chapter_index, TextRange::new(from, to)));
+                }
+            }
+            out
+        })
+    }
 }
 
 const MAX_CFI_BYTES: usize = 8192;
@@ -1431,5 +1476,106 @@ mod tests {
             assert_eq!(resolve_cfi(&book, bad), None, "{bad:.60}");
         }
         assert_eq!(cfi_for_position(&book, 99, CharOffset(0)), None);
+    }
+
+    /// 5 字の章を 3 つ並べた本（各章の本文は `<p>` 1 つ）。
+    fn three_chapter_book() -> Book {
+        let chapter = |href: &str, text: &str, spine_index: usize| Chapter {
+            href: href.to_string(),
+            xhtml: format!("<html><body><p>{text}</p></body></html>"),
+            linear: true,
+            spine_index,
+            ..Default::default()
+        };
+        Book {
+            chapters: vec![
+                chapter("OEBPS/chap1.xhtml", "あいうえお", 0),
+                chapter("OEBPS/chap2.xhtml", "かきくけこ", 1),
+                chapter("OEBPS/chap3.xhtml", "さしすせそ", 2),
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn at(chapter_index: usize, char_offset: usize) -> BookPosition {
+        BookPosition {
+            chapter_index,
+            char_offset: CharOffset(char_offset),
+        }
+    }
+
+    fn range(start: usize, end: usize) -> TextRange {
+        TextRange::new(CharOffset(start), CharOffset(end))
+    }
+
+    #[test]
+    fn chapter_ranges_split_a_range_across_chapters() {
+        let book = three_chapter_book();
+        let spanning = CfiRange {
+            start: at(0, 3),
+            end: at(2, 2),
+        };
+        assert_eq!(
+            spanning.chapter_ranges(&book),
+            vec![(0, range(3, 5)), (1, range(0, 5)), (2, range(0, 2))]
+        );
+        let inside = CfiRange {
+            start: at(1, 1),
+            end: at(1, 4),
+        };
+        assert_eq!(inside.chapter_ranges(&book), vec![(1, range(1, 4))]);
+    }
+
+    #[test]
+    fn chapter_ranges_read_a_backwards_range_from_its_earlier_end() {
+        let book = three_chapter_book();
+        let backwards = CfiRange {
+            start: at(2, 2),
+            end: at(0, 3),
+        };
+        let forwards = CfiRange {
+            start: at(0, 3),
+            end: at(2, 2),
+        };
+        assert_eq!(
+            backwards.chapter_ranges(&book),
+            forwards.chapter_ranges(&book)
+        );
+        let same_chapter = CfiRange {
+            start: at(1, 4),
+            end: at(1, 1),
+        };
+        assert_eq!(same_chapter.chapter_ranges(&book), vec![(1, range(1, 4))]);
+    }
+
+    #[test]
+    fn chapter_ranges_clamp_offsets_and_skip_empty_pieces() {
+        let book = three_chapter_book();
+        // An offset past the chapter's end stops at the end.
+        let past_end = CfiRange {
+            start: at(0, 2),
+            end: at(0, 99),
+        };
+        assert_eq!(past_end.chapter_ranges(&book), vec![(0, range(2, 5))]);
+        // A start at the end of its chapter leaves nothing in that chapter.
+        let from_end = CfiRange {
+            start: at(0, 5),
+            end: at(1, 2),
+        };
+        assert_eq!(from_end.chapter_ranges(&book), vec![(1, range(0, 2))]);
+        // An empty range, and a range in a chapter the book does not have.
+        let empty = CfiRange {
+            start: at(1, 2),
+            end: at(1, 2),
+        };
+        assert!(empty.chapter_ranges(&book).is_empty());
+        let missing = CfiRange {
+            start: at(1, 3),
+            end: at(7, 1),
+        };
+        assert_eq!(
+            missing.chapter_ranges(&book),
+            vec![(1, range(3, 5)), (2, range(0, 5))]
+        );
     }
 }

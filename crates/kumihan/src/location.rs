@@ -9,7 +9,7 @@ use std::ops::{Add, AddAssign, Sub};
 ///
 /// This is the unit the whole crate uses. Hayate Reader counts UTF-16 code
 /// units instead; those are [`Utf16Offset`], and the two cannot be mixed up
-/// because they are different types. `TextPositionMap` converts between them.
+/// because they are different types.
 ///
 /// ```
 /// use hayate_kumihan::CharOffset;

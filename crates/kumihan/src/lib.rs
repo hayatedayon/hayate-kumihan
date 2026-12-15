@@ -20,7 +20,7 @@
 //!    [`Fonts::font_data`]) using the [`Fonts`] of [`Engine::fonts`].
 //! 4. **Remember where the reader is** with a [`BookPosition`], which does
 //!    not depend on the page size or the font size, and save it as an EPUB CFI
-//!    ([`cfi`]) together with bookmarks and markers ([`annotations`]).
+//!    ([`cfi`]).
 //!
 //! ```no_run
 //! use hayate_kumihan::{Engine, LayoutSettings};
@@ -69,16 +69,13 @@
 #![warn(missing_docs)]
 #![warn(clippy::exhaustive_structs, clippy::exhaustive_enums)]
 
-pub mod annotations;
 mod aozora;
 pub mod assist;
 pub mod book;
 pub mod cache;
-pub mod calibre;
 pub mod catalog;
 pub mod cfi;
 mod color;
-pub mod compat;
 mod css;
 pub mod display;
 mod documents;
@@ -101,7 +98,7 @@ mod pdf;
 mod pdf;
 pub mod reading;
 pub mod search;
-pub mod shared;
+pub mod speech;
 #[cfg(test)]
 mod test_scaling;
 #[cfg(test)]
@@ -151,7 +148,7 @@ mod text_float_tests;
 mod whitespace;
 
 // The names a program needs first. Everything else is reached through its
-// module (`hayate_kumihan::reading::max_pane_width`, `display::Gradient`, ...).
+// module (`hayate_kumihan::reading::spread_layout`, `display::Gradient`, ...).
 pub use book::{Book, Chapter, Metadata, NonLinear, OpenOptions, TocEntry};
 pub use color::Color;
 pub use display::{
@@ -166,23 +163,15 @@ pub use search::{SearchHit, SearchOptions};
 
 // Reading-position and sharing names. They stay at the root until the
 // module layout around them is settled.
-pub use annotations::{AnnotationError, AnnotationSet, Bookmark, Marker};
 pub use cfi::{
     cfi_for_position, cfi_for_position_with_text_assertion, cfi_for_range, resolve_cfi,
     resolve_cfi_range, CfiRange,
-};
-pub use compat::{reader_chapter_text, reader_text_of_xhtml, TextPositionMap};
-pub use shared::{
-    shared_aozora_identifier, shared_book_fingerprint, shared_fingerprint_is_valid,
-    shared_fingerprint_length, shared_fingerprint_of_file, shared_fingerprint_of_reader,
-    shared_hash_hex,
 };
 
 // Names the crate's own modules reach as `crate::Name`.
 #[allow(unused_imports)]
 use {
     aozora::{decode_text_bytes, open_aozora, parse_aozora_text},
-    assist::ReadingPositionSync,
     cache::{book_cache_key, settings_cache_key},
     catalog::{
         effective_page_progression, fixed_layout_single_page, fixed_layout_spread_page,
@@ -197,11 +186,11 @@ use {
         ImageId, ImageMeta, Shadow, Transform,
     },
     epub::{
-        authors_display, chapter_plain_text, list_renditions, normalize_role, open_with_options,
-        parse_chapter, AccessibilityMetadata, Block, Cover, Creator, ElemRef, ElemSummary,
-        FixedLayoutImage, FixedLayoutPage, GuideEntry, ImageInfo, Inline, InlineContext,
-        MediaOverlay, OverlayClip, PageProgressionDirection, PageSpreadSide, ParsedChapter,
-        PublicationRendition, Rendition, SemanticEntry,
+        chapter_plain_text, list_renditions, open_with_options, parse_chapter,
+        AccessibilityMetadata, Block, Cover, Creator, ElemRef, ElemSummary, FixedLayoutImage,
+        FixedLayoutPage, GuideEntry, ImageInfo, Inline, InlineContext, MediaOverlay, OverlayClip,
+        PageProgressionDirection, PageSpreadSide, ParsedChapter, PublicationRendition, Rendition,
+        SemanticEntry,
     },
     notes::{Footnote, NoteKind, NoteReference},
     search::{search_book, search_book_each, SearchError},
@@ -2216,148 +2205,6 @@ mod tests {
         ));
         // Empty regex matches are skipped.
         assert_eq!(search_book(&book, "x*", &opts).unwrap().len(), 0);
-    }
-
-    #[test]
-    fn annotations_json_round_trip_and_resolve() {
-        let mut book =
-            book_with("<html><body><p>港町の路地を歩く。猫が昼寝をしていた。</p></body></html>");
-        book.metadata.identifier = Some("urn:uuid:test-book".to_string());
-        let mut set = AnnotationSet::new(&book);
-        let mut bookmark = Bookmark::at(
-            &book,
-            0,
-            CharOffset(3),
-            "bm-1",
-            "路地",
-            "2026-12-08T12:00:00+09:00",
-        )
-        .unwrap();
-        bookmark.note = "メモ\"引用\"と改行\nあり".to_string();
-        bookmark.color = Some(Color::rgba(255, 0, 0, 255));
-        set.bookmarks.push(bookmark);
-        let marker = Marker::for_range(
-            &book,
-            BookPosition {
-                chapter_index: 0,
-                char_offset: CharOffset(9),
-            },
-            BookPosition {
-                chapter_index: 0,
-                char_offset: CharOffset(11),
-            },
-            "mk-1",
-            Color::rgba(120, 200, 255, 200),
-            "2026-12-08T12:01:00+09:00",
-        )
-        .unwrap();
-        assert_eq!(marker.text, "猫が");
-        set.markers.push(marker);
-
-        let json = set.to_json();
-        let restored = AnnotationSet::from_json(&json).unwrap();
-        assert_eq!(restored, set);
-        assert_eq!(restored.book_id.as_deref(), Some("urn:uuid:test-book"));
-        // Positions resolve back through the CFIs.
-        assert_eq!(
-            restored.bookmarks[0].resolve(&book),
-            Some(BookPosition {
-                chapter_index: 0,
-                char_offset: CharOffset(3)
-            })
-        );
-        let highlights = restored.highlights(&book);
-        assert_eq!(highlights.len(), 1);
-        assert_eq!(highlights[0].char_start, CharOffset(9));
-        assert_eq!(highlights[0].char_end, CharOffset(11));
-        assert_eq!(highlights[0].color, Color::rgba(120, 200, 255, 200));
-
-        // Malformed / hostile inputs are errors, never panics.
-        assert!(AnnotationSet::from_json("not json").is_err());
-        assert!(AnnotationSet::from_json("{\"version\": 99}").is_err());
-        assert!(matches!(
-            AnnotationSet::from_json("{\"version\": 99}"),
-            Err(AnnotationError::UnsupportedVersion(99))
-        ));
-        assert!(AnnotationSet::from_json(
-            "{\"version\":1,\"markers\":[{\"id\":\"x\",\"cfi\":\"epubcfi(/6/2)\",\"color\":[999,0,0,0]}]}"
-        )
-        .is_err());
-        let deep = format!("{{\"version\":1,\"x\":{}}}", "[".repeat(100));
-        assert!(AnnotationSet::from_json(&deep).is_err());
-        // Unknown fields are ignored (forward compatibility).
-        let ok = AnnotationSet::from_json(
-            "{\"version\":1,\"future\":true,\"bookmarks\":[],\"markers\":[]}",
-        )
-        .unwrap();
-        assert!(ok.bookmarks.is_empty());
-    }
-
-    #[test]
-    fn cross_chapter_marker_splits_into_highlights() {
-        let mut book = book_with("<html><body><p>あいうえお</p></body></html>");
-        for (href, text) in [
-            ("OEBPS/chap2.xhtml", "かきくけこ"),
-            ("OEBPS/chap3.xhtml", "さしすせそ"),
-        ] {
-            book.chapters.push(Chapter {
-                href: href.to_string(),
-                xhtml: format!("<html><body><p>{text}</p></body></html>"),
-                linear: true,
-                ..Default::default()
-            });
-        }
-        let marker = Marker::for_range(
-            &book,
-            BookPosition {
-                chapter_index: 0,
-                char_offset: CharOffset(3),
-            },
-            BookPosition {
-                chapter_index: 2,
-                char_offset: CharOffset(2),
-            },
-            "mk-x",
-            Color::rgba(255, 220, 0, 180),
-            "2026-12-08T12:02:00+09:00",
-        )
-        .unwrap();
-        // Single-highlight form cannot represent the span...
-        assert!(marker.highlight(&book).is_none());
-        // ...but the splitting form returns one piece per chapter.
-        let pieces = marker.highlights(&book);
-        assert_eq!(pieces.len(), 3);
-        assert_eq!(
-            (
-                pieces[0].chapter_index,
-                pieces[0].char_start,
-                pieces[0].char_end
-            ),
-            (0, CharOffset(3), CharOffset(5))
-        );
-        assert_eq!(
-            (
-                pieces[1].chapter_index,
-                pieces[1].char_start,
-                pieces[1].char_end
-            ),
-            (1, CharOffset(0), CharOffset(5))
-        );
-        assert_eq!(
-            (
-                pieces[2].chapter_index,
-                pieces[2].char_start,
-                pieces[2].char_end
-            ),
-            (2, CharOffset(0), CharOffset(2))
-        );
-        assert!(pieces
-            .iter()
-            .all(|h| h.color == Color::rgba(255, 220, 0, 180)));
-        // AnnotationSet::highlights flattens the split pieces.
-        let mut set = AnnotationSet::new(&book);
-        set.markers.push(marker);
-        assert_eq!(set.highlights(&book).len(), 3);
     }
 
     #[test]
@@ -5289,20 +5136,6 @@ mod linear_tests {
         }
     }
 
-    // Hayate Reader's `computeProgress` and `isFinished`
-    // (src/reader/readingState.ts), written out here so the
-    // numbers can be compared with this crate's.
-    fn reader_progress(current_page: usize, total_pages: usize) -> f64 {
-        if total_pages <= 1 {
-            return 0.0;
-        }
-        (current_page as f64 / (total_pages - 1) as f64).clamp(0.0, 1.0)
-    }
-
-    fn reader_is_finished(current_page: usize, total_pages: usize, complete: bool) -> bool {
-        complete && total_pages > 1 && current_page + 1 >= total_pages
-    }
-
     fn pages_per_chapter(pages: &[Page], chapters: usize) -> Vec<Option<usize>> {
         (0..chapters)
             .map(|i| {
@@ -5396,42 +5229,13 @@ mod linear_tests {
     }
 
     #[test]
-    fn in_flow_progress_matches_hayate_reader() {
+    fn in_flow_progress_counts_the_non_linear_chapter() {
         let book = flow_book();
         let mut engine = Engine::new();
         let settings = in_flow(small());
         let pages = engine.layout(&book, &settings).unwrap();
-        let counts = pages_per_chapter(&pages, book.chapters.len());
         let total = pages.len();
         for (page_index, page) in pages.iter().enumerate() {
-            // The page number of every position agrees with
-            // Reader's `computeBookPosition`: chapters are
-            // counted in spine order and the non-linear one is
-            // one of them.
-            let reader = reading::compute_book_position(
-                &counts,
-                book.chapters.len(),
-                page.chapter_index,
-                page_index
-                    - pages
-                        .iter()
-                        .position(|p| p.chapter_index == page.chapter_index)
-                        .unwrap(),
-            );
-            assert_eq!(reader.current_page, page_index);
-            assert_eq!(reader.total_pages, total);
-            assert!(reader.is_page_count_complete);
-            assert_eq!(
-                reading::locate_book_page(&counts, book.chapters.len(), page_index),
-                Some((
-                    page.chapter_index,
-                    page_index
-                        - pages
-                            .iter()
-                            .position(|p| p.chapter_index == page.chapter_index)
-                            .unwrap()
-                ))
-            );
             let progress = reading::reading_progress_with(
                 &book,
                 page.chapter_index,
@@ -5442,17 +5246,7 @@ mod linear_tests {
             assert_eq!(progress.page_index, Some(page_index));
             assert_eq!(progress.total_pages, Some(total));
             assert_eq!(progress.remaining_pages, Some(total - 1 - page_index));
-            // Reader's saved `progress` and `finished`, from the page number.
-            let saved = reader_progress(page_index, total);
-            assert!((0.0..=1.0).contains(&saved));
-            assert_eq!(
-                reader_is_finished(page_index, total, true),
-                page_index + 1 >= total
-            );
         }
-        // Reader's progress is 0 at the first page and 1 at the last.
-        assert_eq!(reader_progress(0, total), 0.0);
-        assert_eq!(reader_progress(total - 1, total), 1.0);
         // Character totals count the non-linear chapter too.
         let chars = |i: usize| epub::chapter_plain_text(&book.chapters[i]).chars().count();
         let all: usize = (0..4).map(chars).sum();
@@ -6116,14 +5910,9 @@ mod coverage_tests {
             book_images, book_links, book_stats, external_links, image_only_chapters,
             is_image_only_chapter,
         };
-        use crate::export::{
-            book_ssml, chapter_ssml, export_calibre_opf, export_cbz, export_docx, export_epub,
-            export_mobi, export_pdf, export_text, stats_json,
-        };
         use crate::notes::{footnote_for_href, footnotes, note_references};
-        use crate::reading::{
-            bookmark_heading, dictionary_context, page_excerpt, page_labels, speech_segments,
-        };
+        use crate::reading::{bookmark_heading, dictionary_context, page_excerpt, page_labels};
+        use crate::speech::{book_ssml, chapter_ssml, speech_segments};
         let book = book_with("<p>本文です。</p><p><a href=\"#a\">注</a></p>", "");
         let settings = LayoutSettings::default();
         let options = SearchOptions::default();
@@ -6136,9 +5925,6 @@ mod coverage_tests {
         let _ = epub::chapter_plain_text(chapter);
         let _ = epub::parse_blocks(&chapter.xhtml, &chapter.href);
         let _ = epub::parse_chapter(&chapter.xhtml, &chapter.href);
-        let _ = reader_chapter_text(chapter);
-        let _ = reader_text_of_xhtml(&chapter.xhtml);
-        let _ = TextPositionMap::new(chapter);
         let _ = search_book(&book, "本文", &options);
         let _ = search_book(&book, "本.", &regex);
         let _ = footnotes(&book);
@@ -6152,6 +5938,17 @@ mod coverage_tests {
         let _ = image_only_chapters(&book);
         let _ = cfi_for_position(&book, 0, CharOffset(1));
         let _ = cfi_for_position_with_text_assertion(&book, 0, CharOffset(1), 3);
+        let _ = CfiRange {
+            start: BookPosition {
+                chapter_index: 0,
+                char_offset: CharOffset(0),
+            },
+            end: BookPosition {
+                chapter_index: 0,
+                char_offset: CharOffset(2),
+            },
+        }
+        .chapter_ranges(&book);
         let _ = accessibility_tree(&book, 0);
         let _ = ruby_readings(&book, 0);
         let _ = speech_segments(&book, 0);
@@ -6159,16 +5956,8 @@ mod coverage_tests {
         let _ = bookmark_heading(&book, 0, CharOffset(0));
         let _ = dictionary_context(&book, 0, CharOffset(0), CharOffset(2), 3);
         let _ = dictionary_lookup(&book, 0, CharOffset(0), 3);
-        let _ = export_text(&book);
         let _ = book_ssml(&book);
         let _ = chapter_ssml(&book, 0);
-        let _ = stats_json(&book);
-        let _ = export_calibre_opf(&book);
-        let _ = export_epub(&book);
-        let _ = export_docx(&book);
-        let _ = export_pdf(&book);
-        let _ = export_mobi(&book);
-        let _ = export_cbz(&book);
         let mut engine = Engine::new();
         let pages = engine.layout(&book, &settings).unwrap();
         let _ = page_labels(&book, &pages);
@@ -6179,9 +5968,8 @@ mod coverage_tests {
     /// 公開関数を足したら、ここに加えて同じ入口を通す。
     #[test]
     fn functions_that_read_a_book_start_inside_a_guard() {
-        let sources: [(&str, &str); 14] = [
+        let sources: [(&str, &str); 13] = [
             ("epub.rs", include_str!("epub.rs")),
-            ("compat.rs", include_str!("compat.rs")),
             ("search.rs", include_str!("search.rs")),
             ("notes.rs", include_str!("notes.rs")),
             ("catalog.rs", include_str!("catalog.rs")),
@@ -6189,11 +5977,11 @@ mod coverage_tests {
             ("assist.rs", include_str!("assist.rs")),
             ("reading.rs", include_str!("reading.rs")),
             ("export.rs", include_str!("export.rs")),
-            ("calibre.rs", include_str!("calibre.rs")),
             ("formats.rs", include_str!("formats.rs")),
             ("aozora/mod.rs", include_str!("aozora/mod.rs")),
             ("aozora/text.rs", include_str!("aozora/text.rs")),
             ("lazy.rs", include_str!("lazy.rs")),
+            ("speech.rs", include_str!("speech.rs")),
         ];
         let guarded: &[(&str, &str)] = &[
             ("epub.rs", "chapter_plain_text"),
@@ -6201,8 +5989,6 @@ mod coverage_tests {
             ("epub.rs", "parse_chapter"),
             ("epub.rs", "image_info"),
             ("epub.rs", "image_infos"),
-            ("compat.rs", "reader_chapter_text"),
-            ("compat.rs", "reader_text_of_xhtml"),
             ("search.rs", "search_book"),
             ("notes.rs", "footnotes"),
             ("notes.rs", "note_references"),
@@ -6221,34 +6007,23 @@ mod coverage_tests {
             ("cfi.rs", "cfi_for_range"),
             ("cfi.rs", "resolve_cfi"),
             ("cfi.rs", "resolve_cfi_range"),
+            ("cfi.rs", "chapter_ranges"),
             ("assist.rs", "accessibility_tree"),
             ("assist.rs", "ruby_readings"),
             ("assist.rs", "dictionary_lookup"),
             ("assist.rs", "hit_context"),
-            ("reading.rs", "speech_segments"),
-            ("reading.rs", "speech_segments_text"),
+            ("speech.rs", "speech_segments"),
+            ("speech.rs", "speech_segments_text"),
             ("reading.rs", "page_excerpt"),
             ("reading.rs", "bookmark_heading"),
             ("reading.rs", "dictionary_context"),
             ("reading.rs", "page_labels"),
-            ("export.rs", "chapter_ssml"),
-            ("export.rs", "book_ssml"),
-            ("export.rs", "stats_json_from"),
-            ("export.rs", "export_text"),
-            ("export.rs", "export_calibre_opf"),
+            ("speech.rs", "chapter_ssml"),
+            ("speech.rs", "book_ssml"),
             ("export.rs", "cover_image"),
             ("export.rs", "cover_thumbnail_png"),
             ("export.rs", "page_thumbnail_png"),
             ("export.rs", "image_thumbnail_png"),
-            ("export.rs", "export_epub"),
-            ("export.rs", "export_cbz"),
-            ("export.rs", "export_docx"),
-            ("export.rs", "export_mobi"),
-            ("export.rs", "export_pdf"),
-            ("export.rs", "parse_opds_catalog"),
-            ("export.rs", "parse_opds2_catalog"),
-            ("calibre.rs", "parse_calibre_library"),
-            ("calibre.rs", "open_calibre_library"),
             ("formats.rs", "parse_html_book"),
             ("formats.rs", "parse_markdown_book"),
             ("formats.rs", "parse_fb2_book"),

@@ -117,6 +117,7 @@ TEXT = {
         "sub": "EPUB・青空文庫・PDF・MOBI など、多くの形式の本を開けます。",
         "points": ["縦書きの文章を、|ルビを付けて|組めます。", "WebView は使わず、|ネットワークにも|出ません。", "MIT ライセンスで|使えます。"],
         "note": "crates.io にはまだ公開していないので、Git から入れます。",
+        "note_api": "公開 API は、0.2.0 を公開するまで変わります。",
         "install_link": "Git から入れる",
         "samples_h": "組版の|見本",
         "ruby_h": "縦書きとルビ",
@@ -129,14 +130,14 @@ TEXT = {
         "cli_note": "見本の画像は、同梱の確認用 CLI で描きました。",
         "calc_h": "読書アプリのための|計算",
         "calc": ["組んだ結果は、文字・矩形・画像・リンクの当たり判定を並べた表示リストで、描き方には依りません。",
-                 "全文検索、文字位置の変換、EPUB CFI、しおりとマーカーの保存、見開きと進み具合の計算など、読書アプリが頼る計算を備えます。",
+                 "全文検索、見開きと進み具合の計算、EPUB CFI で位置を表せることなど、読書アプリが頼る機能を備えます。",
                  "表示リストを描く参照の描画器（tiny-skia）と、確認用の CLI も同梱しています。"],
         "formats_h": "開ける|形式",
         "formats": ["EPUB 2 と 3（固定レイアウトと複数のレンディションを含む）と、青空文庫形式のテキスト。",
                     "MOBI・AZW・AZW3・PRC・PalmDOC の PDB と、DRM のない KFX。",
                     "HTML・Markdown・FB2・reStructuredText・Org・AsciiDoc・TeX。",
                     "PDF（文字の抽出と、画像とベクタの描画）、RTF・DOCX・ODT・XPS。",
-                    "コミックの CBZ・CB7・CBR と、DjVu。"],
+                    "コミックの CBZ・CB7。"],
         "drm": "DRM のある本は、復号せずにエラーにします。",
         "reader_h": "Hayate Reader との|関係",
         "reader": ["青空文庫形式のテキスト（<code>.txt</code>、またはテキスト 1 つと挿絵を入れた <code>.zip</code>）は、Hayate Reader と同じ変換で読みます。",
@@ -153,6 +154,7 @@ TEXT = {
         "sub": "It opens books in many formats, including EPUB, Aozora Bunko, PDF and MOBI.",
         "points": ["Typesets vertical text and ruby.", "Uses no WebView and makes no network connections.", "Free to use under the MIT license."],
         "note": "It is not on crates.io yet, so install it from Git.",
+        "note_api": "The public API will change until 0.2.0 is released.",
         "install_link": "Install from Git",
         "samples_h": "Typesetting samples",
         "ruby_h": "Vertical text and ruby",
@@ -165,14 +167,14 @@ TEXT = {
         "cli_note": "The sample images were drawn with the bundled checking CLI.",
         "calc_h": "Calculations for reading apps",
         "calc": ["The result is a display list of glyphs, rectangles, images and link hit areas, and it does not depend on how you draw it.",
-                 "It provides the calculations a reading app relies on, such as full-text search, character-position conversion, EPUB CFI, saving bookmarks and markers, and spread and progress calculations.",
+                 "It provides the features a reading app relies on, such as full-text search, spread and progress calculations, and the ability to express a position with an EPUB CFI.",
                  "It also ships a reference renderer that draws display lists (tiny-skia) and a CLI for checking."],
         "formats_h": "Supported formats",
         "formats": ["EPUB 2 and 3 (including fixed layout and multiple renditions), and Aozora Bunko text.",
                     "MOBI, AZW, AZW3, PRC, PalmDOC PDB, and DRM-free KFX.",
                     "HTML, Markdown, FB2, reStructuredText, Org, AsciiDoc and TeX.",
                     "PDF (text extraction, and drawing of images and vector graphics), RTF, DOCX, ODT and XPS.",
-                    "CBZ, CB7 and CBR comics, and DjVu."],
+                    "CBZ and CB7 comics."],
         "drm": "A book with DRM is rejected with an error, without being decrypted.",
         "reader_h": "Relation to Hayate Reader",
         "reader": ["Aozora Bunko text (a <code>.txt</code>, or a <code>.zip</code> holding one text and its illustrations) is read with the same conversion as Hayate Reader.",
@@ -205,7 +207,7 @@ def main_showcase(lang: str, imgs: dict) -> str:
 
     points = '<ul class="points">' + "".join(f"<li>{ph(x)}</li>" for x in T["points"]) + "</ul>"
     actions = (f'<div class="actions"><a class="btn dl-default" href="#install">{T["install_link"]}</a>'
-               f'<a href="{REPOSITORY}">{t["github"]}</a></div><p class="dl-note">{ph(T["note"])}</p>')
+               f'<a href="{REPOSITORY}">{t["github"]}</a></div><p class="dl-note">{ph(T["note"])}</p><p class="dl-note">{ph(T["note_api"])}</p>')
     hero = (f'<section class="band hero-band"><div class="wrap"><p class="eyebrow"><img src="{{base}}assets/series-kumihan.svg" width="112" height="112" alt="">'
             f'<span>Hayate <span class="wordmark-accent">Kumihan</span></span></p>'
             f'<h1>{ph_html(T["h1"])}</h1><p class="sub kind">{ph(T["kind"])}</p><p class="sub">{ph(T["sub"])}</p>{points}{actions}'

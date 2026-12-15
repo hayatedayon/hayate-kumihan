@@ -505,9 +505,8 @@ pub struct FixedSpread {
 
 /// Options for [`fixed_layout_spreads_with_options`]: the
 /// per-book choices a reading app can offer for comics and
-/// fixed-layout books, as Hayate Reader does (spread shifted by
-/// one page, page-turn direction reversed against the book's
-/// declaration).
+/// fixed-layout books (spread shifted by one page, page-turn
+/// direction reversed against the book's declaration).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FixedSpreadOptions {
@@ -561,28 +560,61 @@ pub fn can_choose_fixed_view(book: &Book) -> bool {
     })
 }
 
+/// The container widths [`should_show_spread`] compares against, in the
+/// host's display units. [`Default`] gives 600, 900 and 600.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct SpreadThresholds {
+    /// A book that declares `rendition:spread` as `both` spreads in a
+    /// container wider than this.
+    pub both: f32,
+    /// `landscape`, and a book that declares nothing, spread in a
+    /// landscape container wider than this.
+    pub landscape: f32,
+    /// `portrait` spreads in a portrait container wider than this.
+    pub portrait: f32,
+}
+
+impl SpreadThresholds {
+    /// Thresholds for `both`, `landscape` and `portrait` containers.
+    pub fn new(both: f32, landscape: f32, portrait: f32) -> Self {
+        Self {
+            both,
+            landscape,
+            portrait,
+        }
+    }
+}
+
+impl Default for SpreadThresholds {
+    fn default() -> Self {
+        Self::new(600.0, 900.0, 600.0)
+    }
+}
+
 /// Whether two pages should be shown side by side, from the
 /// book's `rendition:spread` declaration, the reader's spread
-/// preference and the container shape. Uses Hayate Reader's
-/// thresholds so that both give the same answer: `both` needs a container wider than
-/// 600, `landscape`/`auto` a landscape container wider than
-/// 900, `portrait` a portrait container wider than 600, and
-/// `none` never spreads.
+/// preference and the container shape. With the default
+/// [`SpreadThresholds`], `both` needs a container wider than
+/// 600, `landscape` (and a book that declares nothing) a
+/// landscape container wider than 900, `portrait` a portrait
+/// container wider than 600, and `none` never spreads.
 pub fn should_show_spread(
     book: &Book,
     user_spread: bool,
     container_width: f32,
     landscape: bool,
+    thresholds: &SpreadThresholds,
 ) -> bool {
     if !user_spread {
         return false;
     }
     match book.rendition.spread.as_deref() {
         Some("none") => false,
-        Some("both") => container_width > 600.0,
-        Some("landscape") => landscape && container_width > 900.0,
-        Some("portrait") => !landscape && container_width > 600.0,
-        _ => landscape && container_width > 900.0,
+        Some("both") => container_width > thresholds.both,
+        Some("landscape") => landscape && container_width > thresholds.landscape,
+        Some("portrait") => !landscape && container_width > thresholds.portrait,
+        _ => landscape && container_width > thresholds.landscape,
     }
 }
 
@@ -614,8 +646,7 @@ pub fn fixed_layout_spreads(
 }
 
 /// [`fixed_layout_spreads`] with the per-book choices of
-/// [`FixedSpreadOptions`]. Pairing is the same as Hayate Reader's, so that both
-/// a declared `page-spread-left/right` pair wins over the
+/// [`FixedSpreadOptions`]. A declared `page-spread-left/right` pair wins over the
 /// cover/shift parity, a centre page stands alone, and
 /// undeclared pages pair only with undeclared neighbours
 /// (cover alone, then (1,2), (3,4), ...; shifted pairs
@@ -736,7 +767,7 @@ pub fn fixed_layout_spreads_with_options(
 }
 
 /// How a fixed-layout book fills the viewport, as a reading app
-/// can offer it per book (Hayate Reader does).
+/// can offer it per book.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FixedViewMode {
@@ -1595,17 +1626,29 @@ mod tests {
         // Bottom of the strip counts as the last page.
         assert_eq!(fixed_page_at_scroll_offset(&strip, 2760.0, 600.0), Some(2));
         // rendition:spread thresholds.
+        let defaults = SpreadThresholds::default();
+        assert_eq!(defaults, SpreadThresholds::new(600.0, 900.0, 600.0));
         book.rendition.spread = Some("none".to_string());
-        assert!(!should_show_spread(&book, true, 2000.0, true));
+        assert!(!should_show_spread(&book, true, 2000.0, true, &defaults));
         book.rendition.spread = Some("both".to_string());
-        assert!(should_show_spread(&book, true, 601.0, false));
-        assert!(!should_show_spread(&book, false, 2000.0, true));
+        assert!(should_show_spread(&book, true, 601.0, false, &defaults));
+        assert!(!should_show_spread(&book, true, 600.0, false, &defaults));
+        assert!(!should_show_spread(&book, false, 2000.0, true, &defaults));
         book.rendition.spread = Some("landscape".to_string());
-        assert!(should_show_spread(&book, true, 901.0, true));
-        assert!(!should_show_spread(&book, true, 901.0, false));
+        assert!(should_show_spread(&book, true, 901.0, true, &defaults));
+        assert!(!should_show_spread(&book, true, 901.0, false, &defaults));
         book.rendition.spread = Some("portrait".to_string());
-        assert!(should_show_spread(&book, true, 601.0, false));
+        assert!(should_show_spread(&book, true, 601.0, false, &defaults));
+        assert!(!should_show_spread(&book, true, 601.0, true, &defaults));
         book.rendition.spread = None;
-        assert!(!should_show_spread(&book, true, 800.0, true));
+        assert!(!should_show_spread(&book, true, 800.0, true, &defaults));
+        // The widths come from the thresholds that are passed in.
+        let narrow = SpreadThresholds::new(300.0, 500.0, 400.0);
+        assert!(should_show_spread(&book, true, 501.0, true, &narrow));
+        book.rendition.spread = Some("both".to_string());
+        assert!(should_show_spread(&book, true, 301.0, false, &narrow));
+        book.rendition.spread = Some("portrait".to_string());
+        assert!(should_show_spread(&book, true, 401.0, false, &narrow));
+        assert!(!should_show_spread(&book, true, 400.0, false, &narrow));
     }
 }
