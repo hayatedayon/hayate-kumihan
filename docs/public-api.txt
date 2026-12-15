@@ -390,7 +390,7 @@ catalog::external_links | function | fn(book: &Book) -> Vec<BookLink>
 catalog::fixed_layout_scroll_placements | function | fn(book: &Book, viewport_width: f32, zoom: f32) -> Vec<FixedPagePlacement>
 catalog::fixed_layout_single_page | function | fn(book: &Book, page_index: usize, viewport_width: f32, viewport_height: f32) -> Option<Page>
 catalog::fixed_layout_spread_page | function | fn(book: &Book, spread: &FixedSpread, viewport_width: f32, viewport_height: f32) -> Page
-catalog::fixed_layout_spread_pages | function | fn(book: &Book, viewport_width: f32, viewport_height: f32, cover_alone: bool) -> Vec<Page>
+catalog::fixed_layout_spread_pages | function | fn(book: &Book, viewport_width: f32, viewport_height: f32, cover_alone: bool) -> Result<Vec<Page>>
 catalog::fixed_layout_spreads | function | fn(book: &Book, viewport_width: f32, viewport_height: f32, cover_alone: bool) -> Vec<FixedSpread>
 catalog::fixed_layout_spreads_with_options | function | fn(book: &Book, viewport_width: f32, viewport_height: f32, options: &FixedSpreadOptions) -> Vec<FixedSpread>
 catalog::fixed_layout_width_placement | function | fn(book: &Book, page_index: usize, viewport_width: f32, zoom: f32) -> Option<FixedPagePlacement>

@@ -17,6 +17,7 @@ use crate::display::{DisplayItem, ImageHandle, ImageMeta, ImagePlacement, Page};
 use crate::epub::{
     parse_chapter, Book, FixedLayoutPage, Inline, PageProgressionDirection, TocEntry,
 };
+use crate::error::{Error, Result};
 use crate::layout::decode_image;
 use crate::location::CharOffset;
 use crate::reading::SpreadDirection;
@@ -942,24 +943,44 @@ pub fn fixed_layout_spread_page(
 /// [`fixed_layout_spread_page`] for each. Empty when the book
 /// has no fixed-layout pages or the viewport is not positive.
 /// See [`fixed_layout_spread_page`] for empty-page and
-/// decode-failure behaviour; note this decodes every page
-/// image up front, so large comics are usually better served
-/// by building spreads on demand.
+/// decode-failure behaviour.
+///
+/// Every returned page keeps its decoded images, so the total
+/// size of the decoded pixels of the whole book is limited
+/// (512 MiB). When the images of the book would need more, the
+/// call fails with [`ErrorKind::LimitExceeded`](crate::ErrorKind::LimitExceeded)
+/// instead of returning empty spreads for the rest of the book.
+/// Large comics should be built one spread at a time with
+/// [`fixed_layout_spreads`] and [`fixed_layout_spread_page`],
+/// which keeps only the spreads the caller holds.
 pub fn fixed_layout_spread_pages(
     book: &Book,
     viewport_width: f32,
     viewport_height: f32,
     cover_alone: bool,
-) -> Vec<Page> {
-    crate::epub::guarded_default(|| {
-        // 全ページの画像を先に復号するので、復号した合計に上限を置く（超えたページは空になる）。
+) -> Result<Vec<Page>> {
+    crate::epub::guard(|| {
+        // 全ページの画像を持ち続けるので、復号した合計に上限を置く。
+        // 超えたら、後ろの見開きを黙って空にせず、そこで打ち切って知らせる。
         let _budget = crate::layout::DecodeBudgetGuard::per_chapter();
         let _shared =
             crate::layout::SharedDecodeGuard::install(crate::layout::new_shared_decode_budget());
-        fixed_layout_spreads(book, viewport_width, viewport_height, cover_alone)
-            .iter()
-            .map(|spread| fixed_layout_spread_page(book, spread, viewport_width, viewport_height))
-            .collect()
+        let spreads = fixed_layout_spreads(book, viewport_width, viewport_height, cover_alone);
+        let mut pages = Vec::with_capacity(spreads.len());
+        for spread in &spreads {
+            pages.push(fixed_layout_spread_page(
+                book,
+                spread,
+                viewport_width,
+                viewport_height,
+            ));
+            if crate::layout::decode_budget_refused() {
+                return Err(Error::limit_exceeded(
+                    "decoded image bytes of the fixed-layout pages",
+                ));
+            }
+        }
+        Ok(pages)
     })
 }
 
@@ -1377,12 +1398,18 @@ mod tests {
         let book = fixed_book();
         // Cover alone: [0], [1, 2]; the second spread keeps the
         // SVG and leaves the imageless side empty.
-        let pages = fixed_layout_spread_pages(&book, 800.0, 600.0, true);
+        let pages = fixed_layout_spread_pages(&book, 800.0, 600.0, true).unwrap();
         assert_eq!(pages.len(), 2);
         assert_eq!(pages[0].images().count(), 1);
         assert_eq!(pages[1].images().count(), 1);
-        assert!(fixed_layout_spread_pages(&book, 0.0, 600.0, true).is_empty());
-        assert!(fixed_layout_spread_pages(&sample_book(), 800.0, 600.0, true).is_empty());
+        assert!(fixed_layout_spread_pages(&book, 0.0, 600.0, true)
+            .unwrap()
+            .is_empty());
+        assert!(
+            fixed_layout_spread_pages(&sample_book(), 800.0, 600.0, true)
+                .unwrap()
+                .is_empty()
+        );
 
         let single = fixed_layout_single_page(&book, 1, 800.0, 600.0).unwrap();
         let image = single.images().next().unwrap();
@@ -1409,7 +1436,7 @@ mod tests {
             width: None,
             height: None,
         });
-        let pages = fixed_layout_spread_pages(&book, 800.0, 600.0, false);
+        let pages = fixed_layout_spread_pages(&book, 800.0, 600.0, false).unwrap();
         assert_eq!(pages.len(), 2);
         let hrefs: Vec<Option<&str>> = pages[0].images().map(|i| i.href()).collect();
         assert_eq!(hrefs, vec![Some("img/p1.svg")]);
@@ -1417,9 +1444,46 @@ mod tests {
 
         // A centre page stands alone and still renders.
         book.fixed_layout_pages[1].page_spread = Some(PageSpreadSide::Center);
-        let pages = fixed_layout_spread_pages(&book, 800.0, 600.0, false);
+        let pages = fixed_layout_spread_pages(&book, 800.0, 600.0, false).unwrap();
         assert_eq!(pages.len(), 3);
         assert_eq!(pages[1].images().count(), 1);
+    }
+
+    #[test]
+    fn fixed_spread_pages_fail_when_the_decoded_images_reach_the_limit() {
+        use crate::layout::TEST_DECODE_LIMITS;
+        // 4 ページ（見開き 2 つ）。画素は、1 つ目の見開きが PNG の 14,000 バイトと
+        // SVG の 56,000 バイト、2 つ目が PNG の 14,000 バイト（2 ページ目は画像なし）。
+        let mut book = fixed_book();
+        book.fixed_layout_pages
+            .push(fixed_page(3, None, Some(("img/p3.png", 100, 140))));
+        book.insert_image(
+            "img/p3.png".to_string(),
+            png_bytes(50, 70, [40, 40, 200, 255]),
+        );
+        // 1 つ目の見開き（70,000 バイト）が収まり、2 つ目の見開きで尽きる残り:
+        // 黙って空の見開きを返さず、`LimitExceeded` の `Err` にする。
+        TEST_DECODE_LIMITS.with(|c| c.set(Some((75_000, 1_000_000))));
+        let tight = fixed_layout_spread_pages(&book, 800.0, 600.0, false);
+        // 十分な残りなら、全部が描かれる。
+        TEST_DECODE_LIMITS.with(|c| c.set(Some((1_000_000, 1_000_000))));
+        let roomy = fixed_layout_spread_pages(&book, 800.0, 600.0, false);
+        // 壊れた画像は上限のせいではないので、`Err` にならず、その側が空になる。
+        TEST_DECODE_LIMITS.with(|c| c.set(Some((75_000, 1_000_000))));
+        book.insert_image("img/p3.png".to_string(), b"not a png".to_vec());
+        let broken = fixed_layout_spread_pages(&book, 800.0, 600.0, false);
+        TEST_DECODE_LIMITS.with(|c| c.set(None));
+        assert_eq!(
+            tight.expect_err("limit").kind(),
+            crate::ErrorKind::LimitExceeded
+        );
+        let roomy = roomy.unwrap();
+        assert_eq!(roomy.len(), 2);
+        assert_eq!(roomy[0].images().count(), 2);
+        assert_eq!(roomy[1].images().count(), 1);
+        let broken = broken.unwrap();
+        assert_eq!(broken.len(), 2);
+        assert_eq!(broken[1].images().count(), 0);
     }
 
     #[test]

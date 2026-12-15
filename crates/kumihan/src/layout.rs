@@ -2409,6 +2409,9 @@ thread_local! {
     /// 1 回の `layout`（複数のスレッドで章を組むときも）で共有する、復号できる残りのバイト数。
     static SHARED_DECODE_BUDGET: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicUsize>>> =
         const { std::cell::RefCell::new(None) };
+    /// 今のスレッドで、復号した合計の上限のために画像を断ったか（`DecodeBudgetGuard` を置いた後）。
+    /// 画像が壊れていて復号できなかったときは立てない。
+    static DECODE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -2442,8 +2445,17 @@ impl DecodeBudgetGuard {
                 false
             }
         });
+        if installed {
+            DECODE_REFUSED.with(|r| r.set(false));
+        }
         DecodeBudgetGuard(installed)
     }
+}
+
+/// 今の `DecodeBudgetGuard` を置いてから、復号した合計の上限のために画像を断ったか。
+/// 断った画像は描かれないので、呼び出し側が黙って空にせず、上限に当たったと知らせるために使う。
+pub(crate) fn decode_budget_refused() -> bool {
+    DECODE_REFUSED.with(|r| r.get())
 }
 
 impl Drop for DecodeBudgetGuard {
@@ -2487,12 +2499,16 @@ impl Drop for SharedDecodeGuard {
 
 /// `bytes` の画素データを持てるか（数えない）。
 fn decoded_bytes_fit(bytes: usize) -> bool {
-    DECODE_BUDGET.with(|b| b.get().is_none_or(|remaining| bytes <= remaining))
+    let fits = DECODE_BUDGET.with(|b| b.get().is_none_or(|remaining| bytes <= remaining))
         && SHARED_DECODE_BUDGET.with(|s| {
             s.borrow()
                 .as_ref()
                 .is_none_or(|a| bytes <= a.load(std::sync::atomic::Ordering::Relaxed))
-        })
+        });
+    if !fits {
+        DECODE_REFUSED.with(|r| r.set(true));
+    }
+    fits
 }
 
 /// 復号した画像の `bytes` を残りから引く。足りなければ引かずに `false`。
@@ -2518,6 +2534,7 @@ fn charge_decoded_bytes(bytes: usize) -> bool {
         }
     });
     if !shared_ok {
+        DECODE_REFUSED.with(|r| r.set(true));
         return false;
     }
     DECODE_BUDGET.with(|b| {

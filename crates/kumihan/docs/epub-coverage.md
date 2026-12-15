@@ -112,7 +112,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | ページ寸法・画像参照・見開き左右 | 対応済み | |
 | 見開き配置計算 | 対応済み | `fixed_layout_spreads`、center単独、右綴じ |
 | CBZ取り込み | 対応済み | 自然順、ComicInfo題名・右開き |
-| 画像ページの表示リスト化 | 対応済み | `fixed_layout_spread_page`／`fixed_layout_spread_pages`／`fixed_layout_single_page`。リフローと同じ `Page`（`ImagePlacement`）で返し、復号は組版と同じ経路・同じセキュリティ上限（SVG含む）。`href`・`alt`・intrinsic寸法保持 |
+| 画像ページの表示リスト化 | 対応済み | `fixed_layout_spread_page`／`fixed_layout_spread_pages`／`fixed_layout_single_page`。リフローと同じ `Page`（`ImagePlacement`）で返し、復号は組版と同じ経路・同じセキュリティ上限（SVG含む）。復号の合計が上限に届くと、`fixed_layout_spread_pages` は空の見開きを返さず、`ErrorKind::LimitExceeded` を返す。`href`・`alt`・intrinsic寸法保持 |
 | 画像のない固定ページ／復号失敗 | 対応済み | 基本の表示リスト化では空ページ（反対側と全体は失敗しない）。`Engine::fixed_layout_spread_page_typeset`／`fixed_layout_single_page_typeset` ではテキストのみ章を宣言寸法で組版して配置へ拡大縮小しリンクも載せる。元の固定配置そのものの再現ではない |
 
 ## メディアオーバーレイ
