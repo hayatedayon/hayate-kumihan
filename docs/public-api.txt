@@ -30,6 +30,7 @@ Bookmark | struct [non_exhaustive] | { id: String, cfi: String, label: String, n
     .resolve:fn(self: &Self, book: &Book) -> Option<BookPosition>
 CfiRange | struct [non_exhaustive] | { start: BookPosition, end: BookPosition }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    .chapter_ranges:fn(self: &Self, book: &Book) -> Vec<(usize, TextRange)>
 Chapter | struct [non_exhaustive] | { href: String, xhtml: String, linear: bool, spine_index: usize, idref: Option<String>, semantic_types: Vec<String> }
     traits: Clone, Debug, Default
 CharOffset | struct | (pub usize)
@@ -409,6 +410,7 @@ catalog::toc_path_at | function | fn(book: &Book, chapter_index: usize, char_off
 cfi | mod | 
 cfi::CfiRange | struct [non_exhaustive] | { start: BookPosition, end: BookPosition }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    .chapter_ranges:fn(self: &Self, book: &Book) -> Vec<(usize, TextRange)>
 cfi::cfi_for_position | function | fn(book: &Book, chapter_index: usize, char_offset: CharOffset) -> Option<String>
 cfi::cfi_for_position_with_text_assertion | function | fn(book: &Book, chapter_index: usize, char_offset: CharOffset, context_chars: usize) -> Option<String>
 cfi::cfi_for_range | function | fn(book: &Book, start: BookPosition, end: BookPosition) -> Option<String>

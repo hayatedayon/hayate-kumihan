@@ -6152,6 +6152,17 @@ mod coverage_tests {
         let _ = image_only_chapters(&book);
         let _ = cfi_for_position(&book, 0, CharOffset(1));
         let _ = cfi_for_position_with_text_assertion(&book, 0, CharOffset(1), 3);
+        let _ = CfiRange {
+            start: BookPosition {
+                chapter_index: 0,
+                char_offset: CharOffset(0),
+            },
+            end: BookPosition {
+                chapter_index: 0,
+                char_offset: CharOffset(2),
+            },
+        }
+        .chapter_ranges(&book);
         let _ = accessibility_tree(&book, 0);
         let _ = ruby_readings(&book, 0);
         let _ = speech_segments(&book, 0);
@@ -6221,6 +6232,7 @@ mod coverage_tests {
             ("cfi.rs", "cfi_for_range"),
             ("cfi.rs", "resolve_cfi"),
             ("cfi.rs", "resolve_cfi_range"),
+            ("cfi.rs", "chapter_ranges"),
             ("assist.rs", "accessibility_tree"),
             ("assist.rs", "ruby_readings"),
             ("assist.rs", "dictionary_lookup"),
