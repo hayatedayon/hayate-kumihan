@@ -777,8 +777,7 @@ const MAX_TOTAL_FONT_BYTES: usize = 128 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES: usize = 768 * 1024 * 1024;
 /// 章ごとに持つ CSS（`<link>` と `<style>` をつないだもの）の合計と、章が読む CSS ファイルの
 /// 合計の上限。章は最大 5000 あり、1 つの CSS（最大 16 MiB）を全章から読めるので、
-/// 上限が無いと章の数 × 16 MiB を確保する。手元の見本 12 冊では、章ごとの CSS の合計が
-/// 最大 1.6 MB だった。
+/// 上限が無いと章の数 × 16 MiB を確保する。
 const MAX_TOTAL_CHAPTER_CSS_BYTES: usize = 64 * 1024 * 1024;
 /// CB7（7z）の展開器が使うメモリ（辞書・モデル・ヘッダーの buffer）の上限（KiB）。
 /// 7-Zip の既定から最大圧縮までの LZMA2 の辞書は 16〜64 MiB なので、256 MiB に十分収まる。
