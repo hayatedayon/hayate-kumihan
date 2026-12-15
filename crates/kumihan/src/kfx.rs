@@ -1900,7 +1900,9 @@ fn read_toc_entries(
             .and_then(|rep| rep.field(F_LABEL))
             .and_then(Ion::as_str)
             .unwrap_or("")
-            .to_string();
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         let target_id = entry
             .field(F_TARGET_POSITION)
             .and_then(|pos| pos.field(F_ID))
@@ -4115,6 +4117,18 @@ mod tests {
                 ("あとがき", 0),
             ]
         );
+    }
+
+    #[test]
+    fn toc_labels_have_their_spaces_trimmed_and_collapsed() {
+        let book = toc_book(vec![
+            toc_entry("  第一章\u{3000}はじめに ", 901, Vec::new()),
+            toc_entry("第二章   の  続き", 902, Vec::new()),
+            // Only spaces: no label, so the entry is left out.
+            toc_entry(" \u{3000} ", 902, Vec::new()),
+        ]);
+        let labels: Vec<&str> = book.toc.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, ["第一章 はじめに", "第二章 の 続き"]);
     }
 
     #[test]
