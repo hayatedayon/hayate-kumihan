@@ -59,12 +59,6 @@ pub(crate) fn guarded_default<T: Default>(f: impl FnOnce() -> T) -> T {
     guarded(T::default, f)
 }
 
-/// 失敗を文字列で返す内部の処理（`export`・`calibre` など）を `guard` で守り、
-/// 失敗は `Error::from_text` で種類をつけて返す。パニックは `ErrorKind::Panicked` になる。
-pub(crate) fn guard_text<T>(f: impl FnOnce() -> std::result::Result<T, String>) -> Result<T> {
-    guard(|| f().map_err(Error::from_text))
-}
-
 /// Test-only fault injection: makes a chosen entry point panic, to
 /// check that the guard turns it into an error.
 #[cfg(test)]
@@ -4839,6 +4833,7 @@ pub fn chapter_plain_text(chapter: &Chapter) -> String {
 /// document. `chapter_href` is the archive path of the document, used to
 /// resolve relative image sources. Deliberately minimal: no nested-block
 /// layout; block tags simply delimit blocks and carry tag/class for CSS.
+#[cfg(test)]
 pub fn parse_blocks(xhtml: &str, chapter_href: &str) -> Vec<Block> {
     crate::epub::guarded_default(|| parse_chapter(xhtml, chapter_href).blocks)
 }

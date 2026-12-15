@@ -5965,10 +5965,6 @@ mod coverage_tests {
             book_images, book_links, book_stats, external_links, image_only_chapters,
             is_image_only_chapter,
         };
-        use crate::export::{
-            export_calibre_opf, export_cbz, export_docx, export_epub, export_mobi, export_pdf,
-            export_text, stats_json,
-        };
         use crate::notes::{footnote_for_href, footnotes, note_references};
         use crate::reading::{bookmark_heading, dictionary_context, page_excerpt, page_labels};
         use crate::speech::{book_ssml, chapter_ssml, speech_segments};
@@ -6018,16 +6014,8 @@ mod coverage_tests {
         let _ = bookmark_heading(&book, 0, CharOffset(0));
         let _ = dictionary_context(&book, 0, CharOffset(0), CharOffset(2), 3);
         let _ = dictionary_lookup(&book, 0, CharOffset(0), 3);
-        let _ = export_text(&book);
         let _ = book_ssml(&book);
         let _ = chapter_ssml(&book, 0);
-        let _ = stats_json(&book);
-        let _ = export_calibre_opf(&book);
-        let _ = export_epub(&book);
-        let _ = export_docx(&book);
-        let _ = export_pdf(&book);
-        let _ = export_mobi(&book);
-        let _ = export_cbz(&book);
         let mut engine = Engine::new();
         let pages = engine.layout(&book, &settings).unwrap();
         let _ = page_labels(&book, &pages);
@@ -6093,18 +6081,10 @@ mod coverage_tests {
             ("reading.rs", "page_labels"),
             ("speech.rs", "chapter_ssml"),
             ("speech.rs", "book_ssml"),
-            ("export.rs", "stats_json_from"),
-            ("export.rs", "export_text"),
-            ("export.rs", "export_calibre_opf"),
             ("export.rs", "cover_image"),
             ("export.rs", "cover_thumbnail_png"),
             ("export.rs", "page_thumbnail_png"),
             ("export.rs", "image_thumbnail_png"),
-            ("export.rs", "export_epub"),
-            ("export.rs", "export_cbz"),
-            ("export.rs", "export_docx"),
-            ("export.rs", "export_mobi"),
-            ("export.rs", "export_pdf"),
             ("formats.rs", "parse_html_book"),
             ("formats.rs", "parse_markdown_book"),
             ("formats.rs", "parse_fb2_book"),

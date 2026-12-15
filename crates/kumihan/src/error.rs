@@ -104,24 +104,6 @@ impl Error {
         Self::new(ErrorKind::Corrupt, format!("xml: {error}"))
     }
 
-    /// Wraps the plain-text failures of the internal parsers and
-    /// writers (opds, calibre, export). A message about a size, a
-    /// count or a depth is a resource limit; one that says there is
-    /// nothing to export is unsupported; every other one is damaged
-    /// input.
-    pub(crate) fn from_text(message: String) -> Self {
-        const LIMIT_WORDS: [&str; 6] = ["too large", "count", "size", "depth", "cycle", "nesting"];
-        let kind = if LIMIT_WORDS.iter().any(|w| message.contains(w)) {
-            ErrorKind::LimitExceeded
-        } else if message.starts_with("no page images") || message.starts_with("nothing to export")
-        {
-            ErrorKind::Unsupported
-        } else {
-            ErrorKind::Corrupt
-        };
-        Self::new(kind, message)
-    }
-
     pub(crate) fn corrupt(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Corrupt, message)
     }
@@ -233,22 +215,6 @@ mod tests {
         let other = Error::missing("x");
         assert_eq!(other.io_error_kind(), None);
         assert!(other.source().is_none());
-    }
-
-    #[test]
-    fn text_failures_are_sorted_by_what_they_say() {
-        assert_eq!(
-            Error::from_text("opds catalog too large".into()).kind(),
-            ErrorKind::LimitExceeded
-        );
-        assert_eq!(
-            Error::from_text("no page images to export as cbz".into()).kind(),
-            ErrorKind::Unsupported
-        );
-        assert_eq!(
-            Error::from_text("opds xml: bad".into()).kind(),
-            ErrorKind::Corrupt
-        );
     }
 
     #[test]

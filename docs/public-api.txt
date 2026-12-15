@@ -480,17 +480,8 @@ export::CoverImage | struct [non_exhaustive] | { href: String, media_type: Strin
     traits: Clone, Debug, PartialEq, StructuralPartialEq
 export::cover_image | function | fn(book: &Book) -> Option<CoverImage>
 export::cover_thumbnail_png | function | fn(book: &Book, max_width: u32, max_height: u32) -> Option<Vec<u8>>
-export::export_calibre_opf | function | fn(book: &Book) -> String
-export::export_cbz | function | fn(book: &Book) -> Result<Vec<u8>>
-export::export_docx | function | fn(book: &Book) -> Result<Vec<u8>>
-export::export_epub | function | fn(book: &Book) -> Result<Vec<u8>>
-export::export_mobi | function | fn(book: &Book) -> Result<Vec<u8>>
-export::export_pdf | function | fn(book: &Book) -> Result<Vec<u8>>
-export::export_text | function | fn(book: &Book) -> String
 export::image_thumbnail_png | function | fn(bytes: &[u8], max_width: u32, max_height: u32) -> Option<Vec<u8>>
 export::page_thumbnail_png | function | fn(book: &Book, page_index: usize, max_width: u32, max_height: u32) -> Option<Vec<u8>>
-export::stats_json | function | fn(book: &Book) -> String
-export::stats_json_from | function | fn(book: &Book, stats: &BookStats) -> String
 fonts | mod | 
 fonts::FontData | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug
