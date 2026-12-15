@@ -4,9 +4,955 @@
 //! crate root; the rest are here. These types are the same whichever format
 //! the book was opened from.
 
-pub use crate::epub::{
-    chapter_plain_text, AccessibilityMetadata, Book, Chapter, Cover, Creator, FixedLayoutImage,
-    FixedLayoutPage, GuideEntry, ImageInfo, MediaOverlay, Metadata, NonLinear, OpenOptions,
-    OverlayClip, PageProgressionDirection, PageSpreadSide, PublicationRendition, Rendition,
-    SemanticEntry, TocEntry,
-};
+use std::collections::HashMap;
+use std::io::{Read, Seek};
+use std::sync::Arc;
+
+use crate::comic::{guess_image_media_type, image_dimensions, svg_dimensions};
+pub(crate) use crate::error::{Error, Result};
+pub use crate::html::{chapter_plain_text, SemanticEntry};
+use crate::location::CharOffset;
+
+/// Image bytes of a loader, in the shape [`Book`] keeps them.
+pub(crate) fn shared_images(images: HashMap<String, Vec<u8>>) -> HashMap<String, Arc<[u8]>> {
+    images.into_iter().map(|(k, v)| (k, v.into())).collect()
+}
+
+/// Text of a panic payload (`&str` or `String`), for error
+/// messages.
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
+/// Run an open/parse operation and turn a panic inside it into
+/// [`Error::Panicked`]. Every public function that opens or parses
+/// untrusted book data goes through this, so a panic in an external
+/// parser (lopdf, sevenz-rust2, ...)
+/// or in our own code reaches the host as an ordinary error.
+///
+/// `AssertUnwindSafe` is sound here: the closure only borrows its
+/// arguments immutably or owns the data it builds (paths, byte
+/// slices, a fresh `Book`), and on a panic the half-built value is
+/// dropped without being returned, so no caller can observe state
+/// that was left inconsistent. Locks are not held across the call.
+pub(crate) fn guard<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(result) => result,
+        Err(payload) => Err(Error::panicked(panic_message(payload.as_ref()))),
+    }
+}
+
+/// 戻り値が `Result` でない公開関数を守る。パニックしたら、`fallback` が作る
+/// 「何も見つからなかった」ときの値を返す。`guard` と同じ理由で
+/// `AssertUnwindSafe` は問題ない（引数は借りるだけで、途中の値は捨てる）。
+pub(crate) fn guarded<T>(fallback: impl FnOnce() -> T, f: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| fallback())
+}
+
+/// [`guarded`] の、空の値（`Default`）を返す形。
+pub(crate) fn guarded_default<T: Default>(f: impl FnOnce() -> T) -> T {
+    guarded(T::default, f)
+}
+
+/// Test-only fault injection: makes a chosen entry point panic, to
+/// check that the guard turns it into an error.
+#[cfg(test)]
+pub(crate) mod fault {
+    use std::cell::Cell;
+    thread_local! {
+        static SITE: Cell<Option<&'static str>> = const { Cell::new(None) };
+        static ONCE: Cell<bool> = const { Cell::new(false) };
+    }
+    pub(crate) fn arm(site: &'static str) {
+        SITE.with(|c| c.set(Some(site)));
+        ONCE.with(|c| c.set(false));
+    }
+    /// Like [`arm`], but only the first call to `check(site)` panics.
+    pub(crate) fn arm_once(site: &'static str) {
+        SITE.with(|c| c.set(Some(site)));
+        ONCE.with(|c| c.set(true));
+    }
+    pub(crate) fn disarm() {
+        SITE.with(|c| c.set(None));
+        ONCE.with(|c| c.set(false));
+    }
+    /// Panics when `site` is the armed one.
+    pub(crate) fn check(site: &'static str) {
+        if SITE.with(|c| c.get()) == Some(site) {
+            if ONCE.with(|c| c.get()) {
+                SITE.with(|c| c.set(None));
+            }
+            panic!("injected fault at {site}");
+        }
+    }
+}
+
+/// How chapters whose spine `linear` attribute is `"no"`
+/// (notes, answers, ...) take part in the reading flow.
+///
+/// The EPUB specification keeps them out of the main flow, which
+/// is the default. Hayate Reader instead reads every spine item in
+/// spine order, so it picks [`NonLinear::InFlow`]. The same value
+/// is accepted by [`crate::LayoutSettings`] (pages),
+/// [`crate::SearchOptions`] (search) and
+/// [`crate::reading::reading_progress_with`] (progress), and must
+/// be the same in all three for a book to be counted one way.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[allow(
+    clippy::exhaustive_enums,
+    reason = "a chapter is either in the reading flow or out of it"
+)]
+pub enum NonLinear {
+    /// Non-linear chapters are left out of whole-book layout,
+    /// search and the reading-progress totals, but stay reachable
+    /// by index (links, [`crate::Engine::layout_chapter`]).
+    #[default]
+    OutOfFlow,
+    /// Non-linear chapters are treated like any other chapter, in
+    /// spine order.
+    InFlow,
+}
+
+impl NonLinear {
+    /// True when `chapter` belongs to the reading flow under
+    /// this setting.
+    pub fn includes(self, chapter: &Chapter) -> bool {
+        chapter.linear || self == NonLinear::InFlow
+    }
+}
+
+/// One document of the reading order (a spine item): an XHTML page the layout turns into pages.
+///
+/// The text is XHTML whatever the source format was: other formats are
+/// converted into it when the book is opened, so layout, search and CFI
+/// work the same for all of them.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct Chapter {
+    /// Archive path of the document, the key other items refer to.
+    pub href: String,
+    /// The XHTML text of the chapter.
+    pub xhtml: String,
+    /// Spine `linear` attribute. Non-linear chapters (notes,
+    /// answers, ...) are excluded from the main reading flow
+    /// ([`crate::Engine::layout`]) by default but stay
+    /// addressable by index for links and explicit
+    /// [`crate::Engine::layout_chapter`]. [`NonLinear::InFlow`]
+    /// in the settings puts them back into the flow.
+    pub linear: bool,
+    /// Zero-based position in the spine once `itemref`s that name no
+    /// manifest item are left out (Hayate Reader numbers the spine the
+    /// same way). For a book with no such `itemref`, this is the position
+    /// in the OPF `<spine>`. It differs from the chapter index when the
+    /// spine also holds items that are not chapters (raster images, ...).
+    /// The spine step of an EPUB CFI is built from this value, not from
+    /// the chapter index.
+    pub spine_index: usize,
+    /// Manifest id referenced by the spine `itemref`, used as the
+    /// CFI ID assertion when present.
+    pub idref: Option<String>,
+    /// `epub:type` semantic values declared in this chapter
+    /// (deduplicated, document order): `chapter`, `footnote`,
+    /// `cover`, `toc`, ... Empty when none are declared.
+    pub semantic_types: Vec<String>,
+}
+
+/// Spine `page-progression-direction`: which way pages turn.
+/// `Rtl` is the usual Japanese vertical / manga binding (first
+/// page on the right, advance leftward); `Ltr` is the EPUB
+/// default when the attribute is absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(
+    clippy::exhaustive_enums,
+    reason = "a page progresses left to right or right to left (or not declared)"
+)]
+pub enum PageProgressionDirection {
+    /// Pages go from left to right (the default when not declared).
+    #[default]
+    Ltr,
+    /// Pages go from right to left.
+    Rtl,
+}
+
+impl PageProgressionDirection {
+    /// Whether this is [`PageProgressionDirection::Rtl`].
+    pub fn is_rtl(self) -> bool {
+        self == Self::Rtl
+    }
+}
+
+/// A book that has been opened: its chapters, metadata, table of contents and resources.
+///
+/// Open one with [`Engine::open_book`](crate::Engine::open_book) or a function
+/// of [`formats`](crate::formats). The resources (images, fonts, style
+/// sheets) are private; read them through the accessors such as
+/// [`Book::image`] and [`Book::cover_bytes`].
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct Book {
+    /// Title of the book.
+    pub title: String,
+    /// The chapters in reading order.
+    pub chapters: Vec<Chapter>,
+    /// True when CSS or OPF declares vertical writing / rtl progression.
+    pub vertical: bool,
+    /// Declared page progression (`page-progression-direction`,
+    /// ComicInfo `Manga=RightToLeft`, or Rtl for Aozora text).
+    /// Separate from `vertical`: a horizontal book can still be
+    /// right-bound, and hosts need this for page-turn keys,
+    /// spread pairing and progress bars.
+    pub page_progression: PageProgressionDirection,
+    /// Concatenated text of all `text/css` resources in the manifest.
+    pub(crate) css: String,
+    /// CSS resources as (archive path, text) pairs, so `@font-face`
+    /// `src` URLs can be resolved relative to their stylesheet.
+    pub(crate) css_files: Vec<(String, String)>,
+    /// Per-chapter stylesheet text (linked sheets and `<style>`
+    /// elements in document order, internal `@import` expanded),
+    /// parallel to `chapters`. `None` (or a short vector) means
+    /// the chapter declared no stylesheet of its own and the
+    /// book-wide `css` applies; `Some("")` means it declared
+    /// stylesheets that resolved to nothing. Without this, a
+    /// chapter-specific sheet leaked into every chapter.
+    pub(crate) chapter_css: Vec<Option<String>>,
+    /// Font resources keyed by archive path (TTF/OTF/TTC bytes).
+    /// Obfuscated (IDPF/XOR) and WOFF/WOFF2 fonts are collected too
+    /// but cannot be loaded; see README.
+    pub(crate) fonts: HashMap<String, Vec<u8>>,
+    /// Image resources keyed by archive path (e.g. `OEBPS/img/a.png`).
+    /// Encoded bytes. Not public: a caller
+    /// reads them through [`Book::image`] so the book stays free to load
+    /// them lazily.
+    pub(crate) images: HashMap<String, Arc<[u8]>>,
+    /// Table of contents from the EPUB 3 nav document, falling back to
+    /// the EPUB 2 NCX. Empty when the book declares neither.
+    pub toc: Vec<TocEntry>,
+    /// Dublin Core metadata from the OPF.
+    pub metadata: Metadata,
+    /// Cover image, when declared (`properties="cover-image"` or
+    /// the EPUB 2 `<meta name="cover">`). Bytes are in
+    /// the book's images under `cover.href` ([`Book::image`]), or via
+    /// [`Book::cover_bytes`].
+    pub cover: Option<Cover>,
+    /// True when the book declares fixed layout
+    /// (`rendition:layout` = `pre-paginated`, globally or on a
+    /// spine item). This core typesets reflowable text only;
+    /// fixed-layout page images reach the renderer as a display
+    /// list via `fixed_layout::fixed_layout_spread_pages`.
+    pub fixed_layout: bool,
+    /// EPUB 3 nav landmarks (`epub:type="landmarks"`), separate
+    /// from the table of contents.
+    pub landmarks: Vec<TocEntry>,
+    /// EPUB 3 nav page list (`epub:type="page-list"`): print
+    /// page-break targets in order.
+    pub page_list: Vec<TocEntry>,
+    /// EPUB 2 `<guide>` references.
+    pub guide: Vec<GuideEntry>,
+    /// Rendition properties (`rendition:layout/orientation/
+    /// spread/flow`, viewport) as declared.
+    pub rendition: Rendition,
+    /// Media overlays (SMIL synchronisation), parsed for the
+    /// host application to play; this core does not play audio.
+    pub media_overlays: Vec<MediaOverlay>,
+    /// CFI step that addresses the `spine` element inside the
+    /// package document (normally 6: metadata, manifest, spine).
+    /// Zero in a hand-built `Book` means the usual 6.
+    pub spine_cfi_step: usize,
+    /// Fixed-layout (pre-paginated) pages in spine order: page
+    /// dimensions and the page image, for hosts that display
+    /// fixed-layout books as images. Empty for reflowable books.
+    /// This core does not typeset these pages; their images are
+    /// placed into a display list by
+    /// `fixed_layout::fixed_layout_spread_page` (pages without a
+    /// decodable image become empty pages there).
+    pub fixed_layout_pages: Vec<FixedLayoutPage>,
+    /// All renditions declared in container.xml (multiple
+    /// renditions). The opened rendition is
+    /// `renditions[selected_rendition]`; a single-rendition book
+    /// has one entry.
+    pub renditions: Vec<PublicationRendition>,
+    /// Index into `renditions` of the rendition that was opened.
+    pub selected_rendition: usize,
+    /// Aozora annotations the converter did not recognise
+    /// (deduplicated, capped). The Aozora converter drops
+    /// unknown annotations without recording them, so this is
+    /// always empty for now.
+    pub unknown_annotations: Vec<String>,
+    /// Manifest `properties` values declared anywhere in the
+    /// package (`nav`, `cover-image`, `scripted`, `mathml`,
+    /// `svg`, `remote-resources`, `media-overlay` targets...),
+    /// sorted and deduplicated. Hosts use this to warn about
+    /// scripted or remote-resource books; this core never runs
+    /// scripts or fetches remote resources, and scripted
+    /// chapters still typeset their static text.
+    pub content_features: Vec<String>,
+}
+
+/// Which side of a spread a fixed-layout page belongs on
+/// (`page-spread-left/right/center`, with or without the
+/// `rendition:` prefix).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PageSpreadSide {
+    /// Shown on the left.
+    Left,
+    /// Shown on the right.
+    Right,
+    /// Shown alone, in the middle.
+    Center,
+}
+
+/// One pre-paginated page of a fixed-layout book.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct FixedLayoutPage {
+    /// Position in the OPF spine.
+    pub spine_index: usize,
+    /// Index into [`Book::chapters`] when the page is also a
+    /// text chapter; `None` for image-only spine items.
+    pub chapter_index: Option<usize>,
+    /// Archive path of the page document (XHTML/SVG/image).
+    pub href: String,
+    /// Manifest id from the spine itemref.
+    pub idref: Option<String>,
+    /// Whether the page is in the main reading flow (spine `linear`).
+    pub linear: bool,
+    /// Declared page width (viewport meta / SVG size /
+    /// rendition viewport / image header, in that order).
+    pub width: Option<u32>,
+    /// Declared page height; see `width`.
+    pub height: Option<u32>,
+    /// The page image, when the page is or contains one.
+    /// Bytes are in the book's images under `image.href` ([`Book::image`]).
+    pub image: Option<FixedLayoutImage>,
+    /// Which side of a spread the page belongs on, when declared.
+    pub page_spread: Option<PageSpreadSide>,
+}
+
+/// The image backing a fixed-layout page.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct FixedLayoutImage {
+    /// Archive path of the image.
+    pub href: String,
+    /// Media type of the image.
+    pub media_type: String,
+    /// Pixel dimensions from the image header, when parseable.
+    pub width: Option<u32>,
+    /// Pixel height; see `width`.
+    pub height: Option<u32>,
+}
+
+/// One rendition of a multiple-rendition publication, from a
+/// `rootfile` element in container.xml plus OPF metadata.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct PublicationRendition {
+    /// Position of the rendition among the rootfiles, counted from 0.
+    pub index: usize,
+    /// Archive path of the package document (OPF).
+    pub package_href: String,
+    /// Media type of the package document.
+    pub media_type: String,
+    /// `rendition:layout` (container attribute or OPF meta).
+    pub layout: Option<String>,
+    /// `rendition:language` / `dc:language`.
+    pub language: Option<String>,
+    /// `rendition:accessMode` values.
+    pub access_modes: Vec<String>,
+    /// `rendition:label`.
+    pub label: Option<String>,
+    /// `rendition:media` query.
+    pub media: Option<String>,
+    /// `dc:title` of this rendition's package document.
+    pub title: Option<String>,
+    /// True for the rendition that was opened.
+    pub selected: bool,
+}
+
+/// Options for opening a book, mainly rendition selection.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct OpenOptions {
+    /// Open exactly this rendition index (error when out of
+    /// range). Takes precedence over preferences.
+    pub rendition_index: Option<usize>,
+    /// Prefer a rendition with this layout
+    /// (`pre-paginated` / `reflowable`).
+    pub prefer_layout: Option<String>,
+    /// Prefer a rendition in this language (prefix match, so
+    /// `ja` matches `ja-JP`).
+    pub prefer_language: Option<String>,
+    /// Prefer a rendition declaring this access mode
+    /// (e.g. `textual`, `visual`, `auditory`).
+    pub prefer_access_mode: Option<String>,
+    /// Viewport (width, height) in px for evaluating
+    /// `rendition:media` queries during selection. When set,
+    /// a rendition whose media query matches is preferred
+    /// and one whose query does not match is deprioritised.
+    pub viewport: Option<(f32, f32)>,
+}
+
+/// One EPUB 2 `<guide><reference>` entry.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct GuideEntry {
+    /// Reference type (`toc`, `cover`, `text`, `notes`, ...).
+    pub kind: String,
+    /// Title of the entry.
+    pub title: String,
+    /// Archive path of the target (fragment in `fragment`).
+    pub href: String,
+    /// Fragment (`#...`) of the target, if any.
+    pub fragment: Option<String>,
+    /// Chapter of the target, when it could be resolved.
+    pub chapter_index: Option<usize>,
+    /// Character offset of the target in the chapter's plain text, when it could be resolved.
+    pub char_offset: Option<CharOffset>,
+}
+
+/// Rendition properties from OPF metadata / spine itemrefs.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct Rendition {
+    /// `rendition:layout`: `reflowable` / `pre-paginated`.
+    pub layout: Option<String>,
+    /// `rendition:orientation`: `portrait` / `landscape` / `auto`.
+    pub orientation: Option<String>,
+    /// `rendition:spread`: `none` / `landscape` / `portrait` /
+    /// `both` / `auto`.
+    pub spread: Option<String>,
+    /// `rendition:flow`: `paginated` / `scrolled-continuous` /
+    /// `scrolled-doc` / `auto`.
+    pub flow: Option<String>,
+    /// `rendition:viewport` as (width, height) when parseable.
+    pub viewport: Option<(u32, u32)>,
+}
+
+/// One media overlay document (SMIL) and its synchronisation
+/// clips in document order.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct MediaOverlay {
+    /// Index into [`Book::chapters`] of the content document the
+    /// overlay is attached to, when resolvable.
+    pub chapter_index: Option<usize>,
+    /// Archive path of the SMIL document.
+    pub smil_href: String,
+    /// Total duration from `media:duration`, milliseconds.
+    pub duration_ms: Option<u64>,
+    /// The clips in document order.
+    pub clips: Vec<OverlayClip>,
+}
+
+/// One synchronised text/audio clip (`<par>` in SMIL).
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct OverlayClip {
+    /// Fragment id in the content document.
+    pub fragment: Option<String>,
+    /// Char offset of the fragment anchor in the chapter plain
+    /// text, when resolvable.
+    pub char_offset: Option<CharOffset>,
+    /// Archive path of the audio resource.
+    pub audio_href: String,
+    /// Start of the audio clip, in milliseconds.
+    pub clip_begin_ms: u64,
+    /// End of the audio clip in milliseconds; `None` plays to the end of the audio.
+    pub clip_end_ms: Option<u64>,
+}
+
+/// Source-image facts for zoom display, without decoding.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ImageInfo {
+    /// Archive path of the image, the key for [`Book::image`].
+    pub href: String,
+    /// Media type guessed from the extension / magic bytes
+    /// (`image/png`, `image/jpeg`, `image/svg+xml`, ...).
+    pub media_type: String,
+    /// Encoded byte length of the source image.
+    pub byte_len: usize,
+    /// Intrinsic pixel dimensions from the header (SVG:
+    /// `width`/`height` attributes or `viewBox`), when parseable.
+    pub width: Option<u32>,
+    /// Pixel height; see `width`.
+    pub height: Option<u32>,
+}
+
+impl Book {
+    /// Plain text of a char range in one chapter, for copying a
+    /// selection made with [`Page::caret_offset_at_point`](crate::Page::caret_offset_at_point).
+    /// Out-of-range ends are clamped, and the ends may be given in either
+    /// order. An unknown chapter gives an empty string.
+    pub fn text_range(&self, chapter_index: usize, start: CharOffset, end: CharOffset) -> String {
+        let Some(chapter) = self.chapters.get(chapter_index) else {
+            return String::new();
+        };
+        let plain: Vec<char> = chapter_plain_text(chapter).chars().collect();
+        let (lo, hi) = (
+            start.min(end).get().min(plain.len()),
+            start.max(end).get().min(plain.len()),
+        );
+        plain[lo..hi].iter().collect()
+    }
+
+    /// Facts about one source image, for zoom display from the
+    /// original bytes (see [`Book::image`]).
+    pub fn image_info(&self, href: &str) -> Option<ImageInfo> {
+        crate::book::guarded_default(|| {
+            let bytes = self.images.get(href)?;
+            let (width, height) = match image_dimensions(bytes) {
+                Some((w, h)) => (Some(w), Some(h)),
+                None => match svg_dimensions(bytes) {
+                    Some((w, h)) => (Some(w), Some(h)),
+                    None => (None, None),
+                },
+            };
+            Some(ImageInfo {
+                href: href.to_string(),
+                media_type: guess_image_media_type(href, bytes),
+                byte_len: bytes.len(),
+                width,
+                height,
+            })
+        })
+    }
+
+    /// Facts about every image in the book, sorted by path.
+    pub fn image_infos(&self) -> Vec<ImageInfo> {
+        crate::book::guarded_default(|| {
+            let mut hrefs: Vec<&String> = self.images.keys().collect();
+            hrefs.sort();
+            hrefs
+                .into_iter()
+                .filter_map(|href| self.image_info(href))
+                .collect()
+        })
+    }
+
+    /// Cover image bytes (encoded, as stored in the book), when a cover is
+    /// declared and present.
+    pub fn cover_bytes(&self) -> Option<Arc<[u8]>> {
+        self.cover
+            .as_ref()
+            .and_then(|cover| self.images.get(&cover.href))
+            .cloned()
+    }
+
+    /// The encoded bytes of the image stored under `href` (an archive
+    /// path such as `OEBPS/img/a.png`). Cloning is cheap: the bytes are
+    /// shared with the book.
+    pub fn image(&self, href: &str) -> Option<Arc<[u8]>> {
+        self.images.get(href).cloned()
+    }
+
+    /// The archive paths of the book's images, sorted.
+    pub fn image_hrefs(&self) -> impl Iterator<Item = &str> {
+        let mut hrefs: Vec<&str> = self.images.keys().map(String::as_str).collect();
+        hrefs.sort_unstable();
+        hrefs.into_iter()
+    }
+
+    /// Store an image under `href`, replacing one that is already there.
+    /// For building a `Book` by hand.
+    pub fn insert_image(&mut self, href: impl Into<String>, bytes: impl Into<Arc<[u8]>>) {
+        self.images.insert(href.into(), bytes.into());
+    }
+}
+
+/// Dublin Core metadata from the OPF package document.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct Metadata {
+    /// `dc:creator` values in document order (all roles; the
+    /// common case is authors only).
+    pub creators: Vec<String>,
+    /// `dc:creator` entries with role (`opf:role` or a refining
+    /// `role` meta, MARC relator codes such as `aut`/`ill`/`trl`)
+    /// and sort name (`opf:file-as` / refining `file-as` meta).
+    pub creator_details: Vec<Creator>,
+    /// First `dc:language` (e.g. `ja`), when present.
+    pub language: Option<String>,
+    /// First `dc:identifier` (often a URN/ISBN), when present.
+    pub identifier: Option<String>,
+    /// Publisher (`dc:publisher`).
+    pub publisher: Option<String>,
+    /// Description (`dc:description`).
+    pub description: Option<String>,
+    /// First `dc:date` as written (ISO 8601 in well-formed books).
+    pub date: Option<String>,
+    /// `dc:subject` values in document order.
+    pub subjects: Vec<String>,
+    /// `dc:contributor` values in document order.
+    pub contributors: Vec<String>,
+    /// `dc:contributor` entries with role and sort name, like
+    /// [`Metadata::creator_details`].
+    pub contributor_details: Vec<Creator>,
+    /// First `dc:type`.
+    pub dc_type: Option<String>,
+    /// First `dc:format`.
+    pub format: Option<String>,
+    /// First `dc:source`.
+    pub source: Option<String>,
+    /// First `dc:relation`.
+    pub relation: Option<String>,
+    /// First `dc:coverage`.
+    pub coverage: Option<String>,
+    /// First `dc:rights`.
+    pub rights: Option<String>,
+    /// Accessibility metadata (`schema:accessMode` and friends).
+    pub accessibility: AccessibilityMetadata,
+    /// All `dc:title` values (main title first as declared).
+    pub titles: Vec<String>,
+    /// All `dc:language` values.
+    pub languages: Vec<String>,
+    /// All `dc:identifier` values.
+    pub identifiers: Vec<String>,
+    /// `dcterms:modified` (EPUB 3 last-modified timestamp).
+    pub modified: Option<String>,
+    /// `belongs-to-collection` name (series), when declared.
+    pub series: Option<String>,
+    /// `group-position` within the series, as written.
+    pub series_index: Option<String>,
+    /// Every other OPF `meta property` as (property, value)
+    /// pairs, so nothing the package declares is silently
+    /// dropped (rendition/media/schema/a11y values that have
+    /// typed fields above are not repeated here).
+    pub meta_properties: Vec<(String, String)>,
+}
+
+/// One `dc:creator` / `dc:contributor` entry with its role.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct Creator {
+    /// Name of the person or body.
+    pub name: String,
+    /// MARC relator code (`aut`, `ill`, `trl`, `edt`, ...) from
+    /// `opf:role` or a refining `role` meta, when declared.
+    pub role: Option<String>,
+    /// Sort name from `opf:file-as` or a refining `file-as` meta.
+    pub file_as: Option<String>,
+    /// OPF element `id`, when declared (refines target).
+    pub id: Option<String>,
+}
+
+/// Normalise a MARC relator code the same way as Hayate Reader and
+/// Hayate Library (shared-format vectors/creators.json), so the
+/// same code gives the same role in all of them: trim, lowercase,
+/// and keep only 1-8 ASCII letters; anything else is no role.
+pub(crate) fn normalize_role(role: &str) -> Option<String> {
+    let role = role.trim().to_ascii_lowercase();
+    if !role.is_empty() && role.len() <= 8 && role.bytes().all(|b| b.is_ascii_alphabetic()) {
+        Some(role)
+    } else {
+        None
+    }
+}
+
+/// Accessibility metadata from OPF `meta` properties.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct AccessibilityMetadata {
+    /// `schema:accessMode` values (`textual`, `visual`,
+    /// `auditory`, `tactile`).
+    pub access_modes: Vec<String>,
+    /// `schema:accessModeSufficient` value sets, each a list of
+    /// modes that together suffice (e.g. `["textual"]`).
+    pub access_mode_sufficient: Vec<Vec<String>>,
+    /// `schema:accessibilityFeature` values (`alternativeText`,
+    /// `readingOrder`, `structuralNavigation`, ...).
+    pub features: Vec<String>,
+    /// `schema:accessibilityHazard` values (`none`,
+    /// `flashing`, ...).
+    pub hazards: Vec<String>,
+    /// `schema:accessibilitySummary`.
+    pub summary: Option<String>,
+    /// `dcterms:conformsTo` conformance claims.
+    pub conforms_to: Vec<String>,
+    /// `a11y:certifiedBy`.
+    pub certified_by: Option<String>,
+    /// `a11y:certifierCredential`.
+    pub certifier_credential: Option<String>,
+    /// `a11y:certifierReport`.
+    pub certifier_report: Option<String>,
+}
+
+/// A declared cover image.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct Cover {
+    /// Archive path of the image, the key for [`Book::image`].
+    pub href: String,
+    /// Media type of the image.
+    pub media_type: String,
+}
+
+/// One table-of-contents entry, in document order.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct TocEntry {
+    /// Text of the entry.
+    pub label: String,
+    /// Archive path of the target document (fragment stripped), or the
+    /// raw href for external targets.
+    pub href: String,
+    /// Fragment (`#...`) inside the target document, if any.
+    pub fragment: Option<String>,
+    /// Nesting depth, 0 for top-level entries.
+    pub level: usize,
+    /// Index into [`Book::chapters`] when the target is a spine chapter.
+    pub chapter_index: Option<usize>,
+    /// Character offset of the fragment anchor inside the chapter's
+    /// plain text (see [`chapter_plain_text`]), when resolvable.
+    pub char_offset: Option<CharOffset>,
+    /// `epub:type` on the nav link, when declared (landmarks
+    /// carry values like `bodymatter`, `toc`, `cover`).
+    pub epub_type: Option<String>,
+}
+
+/// Per-entry decompression cap: a crafted EPUB (zip bomb) must
+/// not exhaust memory. Legitimate chapters/CSS are far below this.
+pub(crate) const MAX_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_RESOURCE_BYTES: u64 = 64 * 1024 * 1024;
+/// Aggregate caps. Per-entry caps alone do not stop a book with
+/// ten thousand 64 MiB images, or a spine repeating one 32 MiB
+/// chapter ten thousand times (amplification). The whole book is
+/// held in memory, so totals are bounded; values sit far above
+/// legitimate books (including image-heavy manga EPUBs).
+pub(crate) const MAX_ZIP_ENTRIES: usize = 10_000;
+pub(crate) const MAX_MANIFEST_ITEMS: usize = 10_000;
+pub(crate) const MAX_SPINE_ITEMS: usize = 5_000;
+pub(crate) const MAX_CHAPTERS: usize = 5_000;
+pub(crate) const MAX_TOTAL_CHAPTER_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_TOTAL_CSS_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_TOTAL_FONT_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const MAX_TOTAL_IMAGE_BYTES: usize = 768 * 1024 * 1024;
+/// 章ごとに持つ CSS（`<link>` と `<style>` をつないだもの）の合計と、章が読む CSS ファイルの
+/// 合計の上限。章は最大 5000 あり、1 つの CSS（最大 16 MiB）を全章から読めるので、
+/// 上限が無いと章の数 × 16 MiB を確保する。
+pub(crate) const MAX_TOTAL_CHAPTER_CSS_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_TOC_ENTRIES: usize = 10_000;
+pub(crate) const MAX_METADATA_VALUES: usize = 256;
+pub(crate) const MAX_METADATA_VALUE_BYTES: usize = 64 * 1024;
+
+pub(crate) fn read_entry<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    name: &str,
+) -> Result<String> {
+    let file = zip.by_name(name).map_err(Error::zip)?;
+    // Reject on the declared size before spending decompression
+    // CPU; the take() cap below still guards a lying header.
+    if file.size() > MAX_ENTRY_BYTES {
+        return Err(Error::limit_exceeded("entry size"));
+    }
+    let mut buf = String::new();
+    file.take(MAX_ENTRY_BYTES + 1).read_to_string(&mut buf)?;
+    if buf.len() as u64 > MAX_ENTRY_BYTES {
+        return Err(Error::limit_exceeded("entry size"));
+    }
+    Ok(buf)
+}
+
+pub(crate) fn read_resource<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    name: &str,
+) -> Option<Vec<u8>> {
+    let file = zip.by_name(name).ok()?;
+    if file.size() > MAX_RESOURCE_BYTES {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_RESOURCE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_RESOURCE_BYTES {
+        return None;
+    }
+    Some(buf)
+}
+
+/// 章が読む CSS を、同じファイルは 1 度だけ読んで返す。読んだ量の合計が
+/// `MAX_TOTAL_CHAPTER_CSS_BYTES` を超えるファイルは、無いものとして扱う。
+pub(crate) fn load_linked_sheet<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    raw_cache: &mut HashMap<String, Option<String>>,
+    css_files: &mut Vec<(String, String)>,
+    linked_bytes: &mut usize,
+    href: &str,
+) -> Option<String> {
+    if let Some(cached) = raw_cache.get(href) {
+        return cached.clone();
+    }
+    let loaded = read_entry(zip, href).ok().filter(|css| {
+        if linked_bytes.saturating_add(css.len()) > MAX_TOTAL_CHAPTER_CSS_BYTES {
+            return false;
+        }
+        *linked_bytes += css.len();
+        true
+    });
+    if let Some(css) = &loaded {
+        if !css_files.iter().any(|(h, _)| h == href) {
+            css_files.push((href.to_string(), css.clone()));
+        }
+    }
+    raw_cache.insert(href.to_string(), loaded.clone());
+    loaded
+}
+
+/// Resolve `href` relative to the directory of `base` inside the archive.
+/// Resolve `href` relative to the archive path `base` (fragment stripped).
+pub(crate) fn resolve_href(base: &str, href: &str) -> String {
+    resolve(base, href)
+}
+
+pub(crate) fn resolve(base: &str, href: &str) -> String {
+    let href = href.split('#').next().unwrap_or(href);
+    let href = href.split('?').next().unwrap_or(href);
+    let decoded = percent_decode(href).replace('\\', "/");
+    // Archive-absolute hrefs resolve from the archive root, never
+    // from the host filesystem: entries are only ever looked up
+    // by name inside the zip, and `..` is clamped at the root.
+    if let Some(rooted) = decoded.strip_prefix('/') {
+        return normalize_str(rooted);
+    }
+    match base.rfind('/') {
+        Some(pos) => normalize_str(&format!("{}/{}", &base[..pos], decoded)),
+        None => normalize_str(&decoded),
+    }
+}
+
+/// 本の中の名前を引くための `resolve`。スキームを持つ参照（`file:`・`http:` など）と、
+/// アーカイブの根より上へ出る `..` は、本の外を指すので `None` にする（`resolve` は
+/// `..` を根で止めるが、こちらは断る）。`#` 以降と `?` 以降は落とす。
+pub(crate) fn resolve_inside_book(base: &str, href: &str) -> Option<String> {
+    let href = href.trim();
+    if href.is_empty() || href.starts_with("//") || url_scheme(href).is_some() {
+        return None;
+    }
+    let href = href.split('#').next().unwrap_or(href);
+    let href = href.split('?').next().unwrap_or(href);
+    let decoded = percent_decode(href).replace('\\', "/");
+    // 復号した後にスキームや `//` が現れる形（`%66ile:` など）も断る。
+    if decoded.starts_with("//") || url_scheme(&decoded).is_some() {
+        return None;
+    }
+    let joined = match decoded.strip_prefix('/') {
+        Some(rooted) => rooted.to_string(),
+        None => match base.rfind('/') {
+            Some(pos) => format!("{}/{}", &base[..pos], decoded),
+            None => decoded,
+        },
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in joined.split('/') {
+        match comp {
+            ".." => {
+                parts.pop()?;
+            }
+            "." | "" => {}
+            s => parts.push(s),
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+pub(crate) fn normalize_str(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in path.split('/') {
+        match comp {
+            ".." => {
+                parts.pop();
+            }
+            "." | "" => {}
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+
+/// The URL scheme of `href`, normalised the way browsers do
+/// before scheme dispatch: leading C0 controls/space stripped,
+/// tab/newline/carriage-return removed anywhere, lowercased.
+/// `None` for relative references.
+pub(crate) fn url_scheme(href: &str) -> Option<String> {
+    let stripped: String = href
+        .trim_start_matches(|c: char| (c as u32) <= 0x20)
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let colon = stripped.find(':')?;
+    let scheme = &stripped[..colon];
+    if scheme.is_empty()
+        || !scheme
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    // A colon after a path separator is not a scheme.
+    if stripped[..colon].contains(['/', '?', '#']) {
+        return None;
+    }
+    Some(scheme.to_ascii_lowercase())
+}
+
+/// Schemes a link may carry out of the book. Everything else
+/// (`javascript:`, `data:`, `file:`, `vbscript:`, `blob:`, ...)
+/// is dropped so a crafted book cannot hand the host application
+/// a dangerous URL to open.
+pub(crate) fn scheme_allowed(scheme: &str) -> bool {
+    matches!(scheme, "http" | "https" | "mailto" | "tel")
+}
+
+/// `s` を `max` バイト以下に、文字の境界で切り詰める。
+/// `String::truncate` は境界でない位置を渡すと panic するので、入力の長さを
+/// 抑えるときは必ずこちらを使う。
+pub(crate) fn truncate_to_char_boundary(s: &mut String, max: usize) {
+    if s.len() > max {
+        s.truncate(s.floor_char_boundary(max));
+    }
+}
+
+pub(crate) fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            // 2 バイトが文字の途中で切れていても panic しないよう、バイト列のまま読む。
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub(crate) fn attr(e: &quick_xml::events::BytesStart<'_>, name: &str) -> Option<String> {
+    e.attributes().flatten().find_map(|a| {
+        if a.key.as_ref() == name {
+            Some(a.value.clone().into_owned())
+        } else {
+            None
+        }
+    })
+}

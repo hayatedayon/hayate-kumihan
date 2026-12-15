@@ -75,6 +75,7 @@ pub mod book;
 pub mod cache;
 pub mod cfi;
 mod color;
+mod comic;
 pub mod contents;
 pub mod cover;
 mod css;
@@ -85,6 +86,7 @@ mod error;
 pub mod fixed_layout;
 pub mod fonts;
 pub mod formats;
+mod html;
 mod kfx;
 mod layout;
 pub mod lazy;
@@ -167,6 +169,11 @@ pub use search::{SearchHit, SearchOptions};
 #[allow(unused_imports)]
 use {
     aozora::{decode_text_bytes, open_aozora, parse_aozora_text},
+    book::{
+        AccessibilityMetadata, Cover, Creator, FixedLayoutImage, FixedLayoutPage, GuideEntry,
+        ImageInfo, MediaOverlay, OverlayClip, PageProgressionDirection, PageSpreadSide,
+        PublicationRendition, Rendition,
+    },
     cache::{book_cache_key, settings_cache_key},
     contents::effective_page_progression,
     css::{
@@ -177,16 +184,14 @@ use {
         ClipCoord, ClipPath, DecodedImage, DisplayEffects, FilterFn, Gradient, GradientKind,
         ImageId, ImageMeta, Shadow, Transform,
     },
-    epub::{
-        chapter_plain_text, list_renditions, open_with_options, parse_chapter,
-        AccessibilityMetadata, Block, Cover, Creator, ElemRef, ElemSummary, FixedLayoutImage,
-        FixedLayoutPage, GuideEntry, ImageInfo, Inline, InlineContext, MediaOverlay, OverlayClip,
-        PageProgressionDirection, PageSpreadSide, ParsedChapter, PublicationRendition, Rendition,
-        SemanticEntry,
-    },
+    epub::{list_renditions, open_with_options},
     fixed_layout::{
         fixed_layout_single_page, fixed_layout_spread_page, fixed_layout_spread_pages,
         FixedPagePlacement, FixedSpread, FixedSpreadOptions,
+    },
+    html::{
+        chapter_plain_text, parse_chapter, Block, ElemRef, ElemSummary, Inline, InlineContext,
+        ParsedChapter, SemanticEntry,
     },
     notes::{Footnote, NoteKind, NoteReference},
     search::{search_book, search_book_each, SearchError},
@@ -717,7 +722,7 @@ impl Engine {
                 self.layout_workers.clear();
                 Err(Error::panicked(format!(
                     "{site}: {}",
-                    epub::panic_message(payload.as_ref())
+                    book::panic_message(payload.as_ref())
                 )))
             }
         }
@@ -733,8 +738,8 @@ impl Engine {
         std::mem::take(&mut self.layout_warnings)
     }
 
-    fn load_embedded_fonts_guarded(&mut self, book: &Book) -> epub::Result<()> {
-        epub::guard(|| {
+    fn load_embedded_fonts_guarded(&mut self, book: &Book) -> book::Result<()> {
+        book::guard(|| {
             self.ensure_book_fonts(book);
             Ok(())
         })
@@ -762,7 +767,7 @@ impl Engine {
     }
 
     /// Open a book from a file, and register the fonts it embeds. The format is chosen by the extension of `path`. Errors are [`Error`]s; a malformed book never panics.
-    pub fn open_book(&mut self, path: impl AsRef<Path>) -> epub::Result<Book> {
+    pub fn open_book(&mut self, path: impl AsRef<Path>) -> book::Result<Book> {
         formats::check_text_book_size(path.as_ref(), self.limits.max_text_bytes())?;
         let book = epub::open(path.as_ref())?;
         self.load_embedded_fonts_guarded(&book)?;
@@ -785,7 +790,7 @@ impl Engine {
         &mut self,
         path: impl AsRef<Path>,
         options: &OpenOptions,
-    ) -> epub::Result<Book> {
+    ) -> book::Result<Book> {
         formats::check_text_book_size(path.as_ref(), self.limits.max_text_bytes())?;
         let book = epub::open_with_options(path.as_ref(), options)?;
         self.load_embedded_fonts_guarded(&book)?;
@@ -801,7 +806,7 @@ impl Engine {
     /// panic. The same bytes loaded twice register once.
     pub fn load_user_font_bytes(&mut self, bytes: &[u8]) -> Result<LoadedFont> {
         // 外部の字体の解析器（WOFF2 の展開など）が落ちても、呼ぶ側へ出さない。
-        crate::epub::guard(|| {
+        crate::book::guard(|| {
             use std::hash::{Hash, Hasher};
             const MAX_USER_FONT_BYTES: usize = 64 * 1024 * 1024;
             if bytes.is_empty() || bytes.len() > MAX_USER_FONT_BYTES {
@@ -895,7 +900,7 @@ impl Engine {
                 if face.src.starts_with("data:") || face.src.contains("://") {
                     continue;
                 }
-                let path = epub::resolve_href(css_href, &face.src);
+                let path = book::resolve_href(css_href, &face.src);
                 let Some(bytes) = book.fonts.get(&path) else {
                     continue;
                 };
@@ -1302,7 +1307,7 @@ impl Engine {
             Err(payload) => {
                 let message = format!(
                     "layout_chapter {chapter_index}: {}",
-                    epub::panic_message(payload.as_ref())
+                    book::panic_message(payload.as_ref())
                 );
                 self.note_failure(chapter_index, Some(message.clone()));
                 let outcome = layout::LayoutOutcome {
@@ -2029,7 +2034,7 @@ mod tests {
         let mut engine = Engine::new();
         let mut book = book_with("<html><body><p>固定の本文です。</p></body></html>");
         book.fixed_layout = true;
-        book.fixed_layout_pages = vec![crate::epub::FixedLayoutPage {
+        book.fixed_layout_pages = vec![crate::book::FixedLayoutPage {
             spine_index: 0,
             chapter_index: Some(0),
             href: "OEBPS/chap1.xhtml".to_string(),
@@ -2345,7 +2350,7 @@ mod layout_tests {
             let book = book(vec![html], vertical);
             // 区切りの改行 1 つだけが段落の間に入り、罫線は文字を足さない。
             assert_eq!(
-                epub::chapter_plain_text(&book.chapters[0]),
+                html::chapter_plain_text(&book.chapters[0]),
                 "前の段落\n後の段落"
             );
             let pages = Engine::new().layout(&book, &small_settings()).unwrap();
@@ -2413,7 +2418,7 @@ mod layout_tests {
     fn an_hr_inside_a_paragraph_does_not_split_the_text() {
         let html = "<html><body><p>前の<hr/>後</p></body></html>";
         let book = book(vec![html], false);
-        assert_eq!(epub::chapter_plain_text(&book.chapters[0]), "前の後");
+        assert_eq!(html::chapter_plain_text(&book.chapters[0]), "前の後");
         let pages = Engine::new().layout(&book, &small_settings()).unwrap();
         assert_eq!(rects(&pages[0]).len(), 1);
         let after = glyphs(&pages[0])
@@ -3878,7 +3883,7 @@ mod layout_tests {
             false,
         );
         assert_eq!(
-            epub::chapter_plain_text(&book.chapters[0]),
+            html::chapter_plain_text(&book.chapters[0]),
             "式 a/b+x^2+√(y) 終"
         );
         let pages = engine.layout(&book, &small_settings()).unwrap();
@@ -4707,7 +4712,7 @@ mod fuzz_tests {
             let mut xhtml = XHTML.as_bytes().to_vec();
             mutate(&mut rng, &mut xhtml);
             let xhtml = String::from_utf8_lossy(&xhtml).into_owned();
-            let parsed = epub::parse_chapter(&xhtml, "OEBPS/chap1.xhtml");
+            let parsed = html::parse_chapter(&xhtml, "OEBPS/chap1.xhtml");
             let _ = parsed.plain_text.chars().count();
 
             let mut css = CSS.as_bytes().to_vec();
@@ -5244,7 +5249,7 @@ mod linear_tests {
             assert_eq!(progress.remaining_pages, Some(total - 1 - page_index));
         }
         // Character totals count the non-linear chapter too.
-        let chars = |i: usize| epub::chapter_plain_text(&book.chapters[i]).chars().count();
+        let chars = |i: usize| html::chapter_plain_text(&book.chapters[i]).chars().count();
         let all: usize = (0..4).map(chars).sum();
         let at_notes = reading::reading_progress_with(
             &book,
@@ -5803,22 +5808,22 @@ mod coverage_tests {
         std::fs::write(&path, "本文です。").unwrap();
 
         let mut engine = Engine::new();
-        epub::fault::arm("open");
+        book::fault::arm("open");
         let opened = engine.open_book(&path);
-        epub::fault::disarm();
+        book::fault::disarm();
         match opened {
             Err(e) if e.kind() == ErrorKind::Panicked => {
                 assert!(e.to_string().contains("injected fault at open"))
             }
             other => panic!("expected Panicked, got {other:?}"),
         }
-        let shown = format!("{}", epub::Error::panicked("boom"));
+        let shown = format!("{}", book::Error::panicked("boom"));
         assert!(shown.contains("boom"));
 
         let book = engine.open_book(&path).expect("opens once disarmed");
-        epub::fault::arm("layout");
+        book::fault::arm("layout");
         let failed = engine.layout(&book, &LayoutSettings::default());
-        epub::fault::disarm();
+        book::fault::disarm();
         // 章の組版が落ちても、その章は 1 ページの代わりの表示になる（本全体は 0 ページにならない）。
         let pages = failed.expect("a chapter that panics is replaced, not returned as an error");
         assert_eq!(pages.len(), 1);
@@ -5851,9 +5856,9 @@ mod coverage_tests {
         }
         let settings = LayoutSettings::default();
         let mut engine = Engine::builder().max_layout_threads(1).build();
-        epub::fault::arm_once("layout");
+        book::fault::arm_once("layout");
         let pages = engine.layout(&book, &settings).unwrap();
-        epub::fault::disarm();
+        book::fault::disarm();
         let warnings = engine.take_layout_warnings();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert_eq!(warnings[0].kind, LayoutWarningKind::ChapterFailed);
@@ -5918,10 +5923,10 @@ mod coverage_tests {
             ..SearchOptions::default()
         };
         let chapter = &book.chapters[0];
-        epub::fault::arm("content");
-        let _ = epub::chapter_plain_text(chapter);
-        let _ = epub::parse_blocks(&chapter.xhtml, &chapter.href);
-        let _ = epub::parse_chapter(&chapter.xhtml, &chapter.href);
+        book::fault::arm("content");
+        let _ = html::chapter_plain_text(chapter);
+        let _ = html::parse_blocks(&chapter.xhtml, &chapter.href);
+        let _ = html::parse_chapter(&chapter.xhtml, &chapter.href);
         let _ = search_book(&book, "本文", &options);
         let _ = search_book(&book, "本.", &regex);
         let _ = footnotes(&book);
@@ -5958,15 +5963,16 @@ mod coverage_tests {
         let mut engine = Engine::new();
         let pages = engine.layout(&book, &settings).unwrap();
         let _ = page_labels(&book, &pages);
-        epub::fault::disarm();
+        book::fault::disarm();
     }
 
     /// 本の中身を読む公開関数の本体が、守りの入口（`guard*`）から始まっていること。
     /// 公開関数を足したら、ここに加えて同じ入口を通す。
     #[test]
     fn functions_that_read_a_book_start_inside_a_guard() {
-        let sources: [(&str, &str); 15] = [
-            ("epub.rs", include_str!("epub.rs")),
+        let sources: [(&str, &str); 19] = [
+            ("book.rs", include_str!("book.rs")),
+            ("html.rs", include_str!("html.rs")),
             ("search.rs", include_str!("search.rs")),
             ("notes.rs", include_str!("notes.rs")),
             ("contents.rs", include_str!("contents.rs")),
@@ -5976,18 +5982,24 @@ mod coverage_tests {
             ("assist.rs", include_str!("assist.rs")),
             ("reading.rs", include_str!("reading.rs")),
             ("cover.rs", include_str!("cover.rs")),
-            ("formats.rs", include_str!("formats.rs")),
+            (
+                "formats/single_html.rs",
+                include_str!("formats/single_html.rs"),
+            ),
+            ("formats/markdown.rs", include_str!("formats/markdown.rs")),
+            ("formats/fb2.rs", include_str!("formats/fb2.rs")),
+            ("formats/markup.rs", include_str!("formats/markup.rs")),
             ("aozora/mod.rs", include_str!("aozora/mod.rs")),
             ("aozora/text.rs", include_str!("aozora/text.rs")),
             ("lazy.rs", include_str!("lazy.rs")),
             ("speech.rs", include_str!("speech.rs")),
         ];
         let guarded: &[(&str, &str)] = &[
-            ("epub.rs", "chapter_plain_text"),
-            ("epub.rs", "parse_blocks"),
-            ("epub.rs", "parse_chapter"),
-            ("epub.rs", "image_info"),
-            ("epub.rs", "image_infos"),
+            ("html.rs", "chapter_plain_text"),
+            ("html.rs", "parse_blocks"),
+            ("html.rs", "parse_chapter"),
+            ("book.rs", "image_info"),
+            ("book.rs", "image_infos"),
             ("search.rs", "search_book"),
             ("notes.rs", "footnotes"),
             ("notes.rs", "note_references"),
@@ -6023,10 +6035,10 @@ mod coverage_tests {
             ("cover.rs", "cover_thumbnail_png"),
             ("cover.rs", "page_thumbnail_png"),
             ("cover.rs", "image_thumbnail_png"),
-            ("formats.rs", "parse_html_book"),
-            ("formats.rs", "parse_markdown_book"),
-            ("formats.rs", "parse_fb2_book"),
-            ("formats.rs", "parse_markup_book"),
+            ("formats/single_html.rs", "parse_html_book"),
+            ("formats/markdown.rs", "parse_markdown_book"),
+            ("formats/fb2.rs", "parse_fb2_book"),
+            ("formats/markup.rs", "parse_markup_book"),
             ("aozora/mod.rs", "parse_aozora_text"),
             ("aozora/text.rs", "decode_text_bytes"),
             ("lazy.rs", "load_chapter_xhtml"),
@@ -6042,7 +6054,7 @@ mod coverage_tests {
             let open = body.find(" {\n").expect(name);
             let after = body[open..].lines().nth(1).unwrap_or("");
             assert!(
-                after.trim_start().starts_with("crate::epub::guard"),
+                after.trim_start().starts_with("crate::book::guard"),
                 "{file}: {name} の本体が守りの入口から始まっていない: {after:?}"
             );
         }

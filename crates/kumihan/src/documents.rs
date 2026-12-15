@@ -9,7 +9,7 @@
 //! translation origin cannot be ruled out and it is not used
 //! in this MIT core.
 
-use crate::epub::{Book, Chapter, Error, Metadata, PageProgressionDirection, Result, TocEntry};
+use crate::book::{Book, Chapter, Error, Metadata, PageProgressionDirection, Result, TocEntry};
 use crate::formats::{decode_entities, escape_html};
 use std::collections::HashMap;
 use std::io::Read;
@@ -57,7 +57,7 @@ fn finish_book(
         chapters,
         vertical: false,
         page_progression: PageProgressionDirection::Ltr,
-        images: crate::epub::shared_images(images),
+        images: crate::book::shared_images(images),
         toc,
         metadata: Metadata {
             titles: vec![title],
@@ -161,7 +161,7 @@ fn collect_images(files: &HashMap<String, Vec<u8>>, prefix: &str) -> HashMap<Str
 
 /// Open a Word (`.docx`) file as a book.
 pub fn open_docx(path: &Path) -> Result<Book> {
-    crate::epub::guard(|| open_docx_unguarded(path))
+    crate::book::guard(|| open_docx_unguarded(path))
 }
 
 fn open_docx_unguarded(path: &Path) -> Result<Book> {
@@ -376,7 +376,7 @@ fn docx_body(xml: &str, rels: &HashMap<String, String>) -> String {
 
 /// Open an OpenDocument text (`.odt`) file as a book.
 pub fn open_odt(path: &Path) -> Result<Book> {
-    crate::epub::guard(|| open_odt_unguarded(path))
+    crate::book::guard(|| open_odt_unguarded(path))
 }
 
 fn open_odt_unguarded(path: &Path) -> Result<Book> {
@@ -542,7 +542,7 @@ fn odt_body(xml: &str) -> String {
 
 /// Open an XPS (`.xps`, `.oxps`) file as a book.
 pub fn open_xps(path: &Path) -> Result<Book> {
-    crate::epub::guard(|| open_xps_unguarded(path))
+    crate::book::guard(|| open_xps_unguarded(path))
 }
 
 fn open_xps_unguarded(path: &Path) -> Result<Book> {
@@ -1072,7 +1072,7 @@ fn xps_page_body(xml: &str) -> (String, Option<Vec<u8>>) {
 
 /// Open an RTF (`.rtf`) file as a book.
 pub fn open_rtf(path: &Path) -> Result<Book> {
-    crate::epub::guard(|| open_rtf_unguarded(path))
+    crate::book::guard(|| open_rtf_unguarded(path))
 }
 
 fn open_rtf_unguarded(path: &Path) -> Result<Book> {
@@ -2949,7 +2949,7 @@ mod tests {
         let book = open_rtf(&path).unwrap();
         assert_eq!(book.title, "自前の文書");
         assert_eq!(book.metadata.creators, vec!["自前 太郎"]);
-        let plain = crate::epub::chapter_plain_text(&book.chapters[0]);
+        let plain = crate::book::chapter_plain_text(&book.chapters[0]);
         assert!(plain.contains("朝が来た"), "{plain}");
         assert!(book.chapters[0].xhtml.contains("<strong>太字</strong>"));
         assert!(book.chapters[0].xhtml.contains("<em>斜体</em>"));
@@ -2973,7 +2973,7 @@ mod tests {
         assert!(xhtml.contains("colspan=\"2\""), "{xhtml}");
         assert!(xhtml.contains("見出し1"), "{xhtml}");
         assert!(xhtml.contains("丙"), "{xhtml}");
-        let plain = crate::epub::chapter_plain_text(&book.chapters[0]);
+        let plain = crate::book::chapter_plain_text(&book.chapters[0]);
         assert!(plain.contains("後文"), "{plain}");
         std::fs::remove_file(path).ok();
     }
@@ -3033,8 +3033,8 @@ mod tests {
         let path = temp_file("sample.xps", &bytes);
         let book = open_xps(&path).unwrap();
         assert_eq!(book.chapters.len(), 2);
-        assert!(crate::epub::chapter_plain_text(&book.chapters[0]).contains("朝が来た"));
-        assert!(crate::epub::chapter_plain_text(&book.chapters[1]).contains("鳥が鳴く"));
+        assert!(crate::book::chapter_plain_text(&book.chapters[0]).contains("朝が来た"));
+        assert!(crate::book::chapter_plain_text(&book.chapters[1]).contains("鳥が鳴く"));
         std::fs::remove_file(path).ok();
     }
 
@@ -3053,7 +3053,7 @@ mod tests {
         assert!(svg.contains("url(#xps-grad-1)"), "{svg}");
         assert!(svg.contains("matrix(1 0 0 1 10 20)"), "{svg}");
         assert!(book.chapters[0].xhtml.contains("xps-page-1.svg"));
-        assert!(crate::epub::chapter_plain_text(&book.chapters[0]).contains("図形の頁"));
+        assert!(crate::book::chapter_plain_text(&book.chapters[0]).contains("図形の頁"));
         std::fs::remove_file(path).ok();
     }
 

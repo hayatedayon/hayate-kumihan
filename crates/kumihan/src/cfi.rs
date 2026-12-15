@@ -23,7 +23,8 @@
 //! nearest plain-text position. Malformed or oversized CFIs
 //! return `None`; CFIs are untrusted input like the book itself.
 
-use crate::epub::{decode_entities, Book, Chapter, BLOCK_TAGS};
+use crate::book::{Book, Chapter};
+use crate::html::{decode_entities, BLOCK_TAGS};
 use crate::location::{BookPosition, CharOffset, TextRange};
 
 /// A range between two positions (marker / selection span).
@@ -47,7 +48,7 @@ impl CfiRange {
     /// chapter missing from `book` is skipped, and so is a chapter where
     /// the range holds no characters.
     pub fn chapter_ranges(&self, book: &Book) -> Vec<(usize, TextRange)> {
-        crate::epub::guarded_default(|| {
+        crate::book::guarded_default(|| {
             let (start, end) = if (self.start.chapter_index, self.start.char_offset)
                 <= (self.end.chapter_index, self.end.char_offset)
             {
@@ -61,7 +62,7 @@ impl CfiRange {
                     continue;
                 };
                 let chapter_len =
-                    CharOffset(crate::epub::chapter_plain_text(chapter).chars().count());
+                    CharOffset(crate::book::chapter_plain_text(chapter).chars().count());
                 let from = if chapter_index == start.chapter_index {
                     start.char_offset.min(chapter_len)
                 } else {
@@ -94,7 +95,7 @@ pub fn cfi_for_position(
     chapter_index: usize,
     char_offset: CharOffset,
 ) -> Option<String> {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         let point = point_for_position(book, chapter_index, char_offset.get())?;
         Some(format!("epubcfi({})", format_components(&point)))
     })
@@ -112,10 +113,10 @@ pub fn cfi_for_position_with_text_assertion(
     char_offset: CharOffset,
     context_chars: usize,
 ) -> Option<String> {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         let mut point = point_for_position(book, chapter_index, char_offset.get())?;
         let chapter = book.chapters.get(chapter_index)?;
-        let plain = crate::epub::chapter_plain_text(chapter);
+        let plain = crate::book::chapter_plain_text(chapter);
         let chars: Vec<char> = plain.chars().collect();
         let offset = char_offset.get().min(chars.len());
         let context = context_chars.min(64);
@@ -141,7 +142,7 @@ pub fn cfi_for_position_with_text_assertion(
 /// Generate a range CFI between two positions. Endpoints are
 /// ordered automatically when given backwards.
 pub fn cfi_for_range(book: &Book, start: BookPosition, end: BookPosition) -> Option<String> {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         let (start, end) =
             if (end.chapter_index, end.char_offset) < (start.chapter_index, start.char_offset) {
                 (end, start)
@@ -178,7 +179,7 @@ pub fn cfi_for_range(book: &Book, start: BookPosition, end: BookPosition) -> Opt
 /// Resolve a point CFI to a chapter + char offset position.
 /// Range CFIs resolve to their start point.
 pub fn resolve_cfi(book: &Book, cfi: &str) -> Option<BookPosition> {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         let (start, _) = parse_cfi(cfi)?;
         resolve_point(book, &start)
     })
@@ -187,7 +188,7 @@ pub fn resolve_cfi(book: &Book, cfi: &str) -> Option<BookPosition> {
 /// Resolve a range CFI. A point CFI resolves to an empty range
 /// at that point.
 pub fn resolve_cfi_range(book: &Book, cfi: &str) -> Option<CfiRange> {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         let (start, end) = parse_cfi(cfi)?;
         let start = resolve_point(book, &start)?;
         let end = match &end {
@@ -552,7 +553,7 @@ fn resolve_point(book: &Book, components: &[Component]) -> Option<BookPosition> 
     // the asserted context and move to the nearest match.
     if let Some(Component::TextOffset { before, after, .. }) = content.last() {
         if !(before.is_empty() && after.is_empty()) {
-            let plain = crate::epub::chapter_plain_text(chapter);
+            let plain = crate::book::chapter_plain_text(chapter);
             let chars: Vec<char> = plain.chars().collect();
             let before_chars: Vec<char> = before.chars().collect();
             let after_chars: Vec<char> = after.chars().collect();
@@ -654,7 +655,7 @@ fn parse_attrs(tag: &str) -> Vec<(String, String)> {
                 value = tag[value_start..i].to_string();
             }
         }
-        crate::epub::truncate_to_char_boundary(&mut value, 8192);
+        crate::book::truncate_to_char_boundary(&mut value, 8192);
         if !name.is_empty() {
             attrs.push((name, decode_entities(&value)));
         }
@@ -1207,7 +1208,7 @@ fn plain_within_text(text: &str, utf16_offset: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::epub::chapter_plain_text;
+    use crate::book::chapter_plain_text;
 
     fn book() -> Book {
         let chapter = |href: &str, xhtml: &str, spine_index: usize, idref: &str| Chapter {

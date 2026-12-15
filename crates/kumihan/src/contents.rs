@@ -7,8 +7,9 @@
 //! so hosts can populate sidebars and menus before (or without) laying the
 //! book out.
 
-use crate::epub::parse_chapter;
-use crate::epub::{Book, Inline, PageProgressionDirection, TocEntry};
+use crate::book::{Book, PageProgressionDirection, TocEntry};
+use crate::html::parse_chapter;
+use crate::html::Inline;
 use crate::location::CharOffset;
 use crate::reading::SpreadDirection;
 
@@ -147,7 +148,7 @@ pub fn book_stats(book: &Book) -> BookStats {
 
 /// Statistics of the book, with the estimated reading time at `chars_per_minute`.
 pub fn book_stats_at_speed(book: &Book, chars_per_minute: f32) -> BookStats {
-    crate::epub::guarded(
+    crate::book::guarded(
         || BookStats {
             chapters: Vec::new(),
             total_chars: 0,
@@ -299,7 +300,7 @@ pub fn link_kind(href: &str) -> LinkKind {
 /// Every link in the book, in reading order, with consecutive
 /// inlines of one anchor merged into a single entry.
 pub fn book_links(book: &Book) -> Vec<BookLink> {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         let mut out: Vec<BookLink> = Vec::new();
         for (chapter_index, chapter) in book.chapters.iter().enumerate() {
             let parsed = parse_chapter(&chapter.xhtml, &chapter.href);
@@ -347,7 +348,7 @@ pub fn book_links(book: &Book) -> Vec<BookLink> {
 /// Only the external links (for a "links in this book" list or
 /// a privacy check that the book points outside).
 pub fn external_links(book: &Book) -> Vec<BookLink> {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         book_links(book)
             .into_iter()
             .filter(|l| l.kind == LinkKind::External)
@@ -396,7 +397,7 @@ pub struct ChapterImage {
 
 /// Every image in reading order, with alt text.
 pub fn book_images(book: &Book) -> Vec<ChapterImage> {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         let mut out = Vec::new();
         for (chapter_index, chapter) in book.chapters.iter().enumerate() {
             let parsed = parse_chapter(&chapter.xhtml, &chapter.href);
@@ -439,7 +440,7 @@ pub fn book_images(book: &Book) -> Vec<ChapterImage> {
 /// the like. Hosts use this to suppress progress footers and
 /// text-selection affordances on such pages.
 pub fn is_image_only_chapter(book: &Book, chapter_index: usize) -> bool {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         let Some(chapter) = book.chapters.get(chapter_index) else {
             return false;
         };
@@ -458,7 +459,7 @@ pub fn is_image_only_chapter(book: &Book, chapter_index: usize) -> bool {
 
 /// Indices of all image-only chapters.
 pub fn image_only_chapters(book: &Book) -> Vec<usize> {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         (0..book.chapters.len())
             .filter(|&i| is_image_only_chapter(book, i))
             .collect()
@@ -468,7 +469,7 @@ pub fn image_only_chapters(book: &Book) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::epub::Chapter;
+    use crate::book::Chapter;
 
     fn chapter(href: &str, body: &str) -> Chapter {
         Chapter {

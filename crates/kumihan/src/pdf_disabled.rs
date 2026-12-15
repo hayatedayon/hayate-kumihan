@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use crate::epub::{Book, Error, Result};
+use crate::book::{Book, Error, Result};
 
 /// PDF を開く。feature `pdf` が無効なので、常に `Unsupported` を返す。
 pub fn open_pdf(_path: &Path) -> Result<Book> {

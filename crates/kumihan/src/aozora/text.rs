@@ -173,7 +173,7 @@ pub(super) fn decode(bytes: &[u8]) -> String {
 /// then ISO-2022-JP escape detection, else Shift_JIS. (A general
 /// text decoder: the other plain-text formats use it too.)
 pub fn decode_text_bytes(bytes: &[u8]) -> String {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
             return String::from_utf8_lossy(rest).into_owned();
         }

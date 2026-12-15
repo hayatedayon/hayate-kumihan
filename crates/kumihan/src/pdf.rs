@@ -27,7 +27,7 @@ use std::path::Path;
 
 use lopdf::{Dictionary, Document, Object, ObjectId};
 
-use crate::epub::{
+use crate::book::{
     Book, Chapter, Cover, Error, FixedLayoutImage, FixedLayoutPage, Metadata, PublicationRendition,
     Rendition, Result, TocEntry,
 };
@@ -59,7 +59,7 @@ const MAX_COORDINATE: f64 = 1_000_000.0;
 
 /// Open a PDF file as a book.
 pub fn open_pdf(path: &Path) -> Result<Book> {
-    crate::epub::guard(|| open_pdf_unguarded(path))
+    crate::book::guard(|| open_pdf_unguarded(path))
 }
 
 fn open_pdf_unguarded(path: &Path) -> Result<Book> {
@@ -3019,7 +3019,7 @@ fn outline_toc(doc: &Document, page_index: &HashMap<ObjectId, usize>) -> Vec<Toc
 
 /// Convert a PDF held in memory into a [`Book`]. `path` names the file for error messages and the title.
 pub fn parse_pdf_book(bytes: &[u8], path: &Path) -> Result<Book> {
-    crate::epub::guard(|| parse_pdf_book_unguarded(bytes, path))
+    crate::book::guard(|| parse_pdf_book_unguarded(bytes, path))
 }
 
 fn parse_pdf_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
@@ -3245,7 +3245,7 @@ fn parse_pdf_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
         title,
         chapters,
         metadata,
-        images: crate::epub::shared_images(images),
+        images: crate::book::shared_images(images),
         cover,
         toc,
         fixed_layout,

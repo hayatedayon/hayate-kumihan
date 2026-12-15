@@ -8,7 +8,8 @@
 //! `noteref` link. Char offsets index into the chapter plain
 //! text, like everywhere else in this crate.
 
-use crate::epub::{parse_chapter, Book, Inline, ParsedChapter};
+use crate::book::Book;
+use crate::html::{parse_chapter, Inline, ParsedChapter};
 use crate::location::CharOffset;
 
 /// What kind of note a body is, from its `epub:type`.
@@ -217,7 +218,7 @@ fn typed_notes(chapter_index: usize, parsed: &ParsedChapter) -> Vec<Footnote> {
 /// notes in non-linear chapters (the usual home of endnotes)
 /// and `noteref` targets that carry no note `epub:type`.
 pub fn footnotes(book: &Book) -> Vec<Footnote> {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         let parsed: Vec<ParsedChapter> = book
             .chapters
             .iter()
@@ -383,7 +384,7 @@ fn resolve_target(
 /// `epub:type="noteref"`; plain links to a note body are also
 /// reported (books that omit the type on the reference).
 pub fn note_references(book: &Book) -> Vec<NoteReference> {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         let parsed: Vec<ParsedChapter> = book
             .chapters
             .iter()
@@ -451,7 +452,7 @@ pub fn note_references(book: &Book) -> Vec<NoteReference> {
 /// host activates a [`crate::LinkRect`]. `href` is the resolved
 /// target as carried on the link rectangle.
 pub fn footnote_for_href(book: &Book, href: &str) -> Option<Footnote> {
-    crate::epub::guarded_default(|| {
+    crate::book::guarded_default(|| {
         let parsed: Vec<ParsedChapter> = book
             .chapters
             .iter()
@@ -468,7 +469,7 @@ pub fn footnote_for_href(book: &Book, href: &str) -> Option<Footnote> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::epub::Chapter;
+    use crate::book::Chapter;
 
     fn book(chapters: Vec<&str>) -> Book {
         Book {

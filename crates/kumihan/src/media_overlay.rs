@@ -1,7 +1,7 @@
 //! Media-overlay synchronisation lookups: which audio clip plays at a time,
 //! and the time at which a text position is read.
 
-use crate::epub::Book;
+use crate::book::Book;
 use crate::location::CharOffset;
 
 // ---------------------------------------------------------------- media overlay sync
@@ -112,7 +112,7 @@ pub fn overlay_total_duration_ms(book: &Book) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::epub::{Chapter, MediaOverlay, OverlayClip, TocEntry};
+    use crate::book::{Chapter, MediaOverlay, OverlayClip, TocEntry};
 
     fn chapter(href: &str, body: &str) -> Chapter {
         Chapter {

@@ -346,7 +346,7 @@ impl Fonts {
     pub fn glyph_image(&self, glyph: &GlyphPlacement) -> Option<GlyphImage> {
         // The font code is given sizes and glyph numbers that a book chose; a
         // panic in it is an empty glyph, not a crashed renderer.
-        crate::epub::guarded_default(|| self.glyph_image_unguarded(glyph))
+        crate::book::guarded_default(|| self.glyph_image_unguarded(glyph))
     }
 
     fn glyph_image_unguarded(&self, glyph: &GlyphPlacement) -> Option<GlyphImage> {
@@ -368,7 +368,7 @@ impl Fonts {
             return image.clone();
         }
         #[cfg(test)]
-        crate::epub::fault::check("glyph");
+        crate::book::fault::check("glyph");
         // Size the outline before drawing it: the bitmap is allocated whole,
         // and an allocation that fails ends the process, which no guard can stop.
         let commands = rasteriser.get_outline_commands_uncached(system, key);
@@ -712,7 +712,7 @@ mod tests {
     #[test]
     fn a_panic_while_drawing_a_glyph_is_an_empty_glyph() {
         use crate::display::DisplayItem;
-        use crate::{epub, formats::parse_markdown_book, Engine, LayoutSettings};
+        use crate::{book, formats::parse_markdown_book, Engine, LayoutSettings};
         let mut engine = Engine::new();
         let book = parse_markdown_book("Hello", "t");
         let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
@@ -725,9 +725,9 @@ mod tests {
             })
             .expect("a glyph");
         let fonts = engine.fonts();
-        epub::fault::arm("glyph");
+        book::fault::arm("glyph");
         let failed = fonts.glyph_image(&glyph);
-        epub::fault::disarm();
+        book::fault::disarm();
         assert!(failed.is_none());
         // the failure was not remembered, and the lock still works
         assert_eq!(engine.stats().glyph_cache_images, 0);
@@ -737,13 +737,13 @@ mod tests {
     #[test]
     fn glyphs_still_draw_after_a_panic_inside_a_layout() {
         use crate::display::DisplayItem;
-        use crate::{epub, formats::parse_markdown_book, Engine, LayoutSettings};
+        use crate::{book, formats::parse_markdown_book, Engine, LayoutSettings};
         let mut engine = Engine::new();
         let book = parse_markdown_book("# Title\n\nHello, world.", "t");
         // The fault fires while the font lock is held, which poisons it.
-        epub::fault::arm("layout");
+        book::fault::arm("layout");
         let failed = engine.layout(&book, &LayoutSettings::default());
-        epub::fault::disarm();
+        book::fault::disarm();
         // A chapter that panics is replaced by a page that says so, not returned as an error.
         assert!(failed.is_ok());
         assert!(engine.fonts().shared.is_poisoned());
