@@ -105,6 +105,46 @@ pub mod shared;
 #[cfg(test)]
 mod test_scaling;
 #[cfg(test)]
+mod test_scaling_check {
+    use std::hint::black_box;
+    use std::time::{Duration, Instant};
+
+    /// 大きさ `n` に対して、`n * n` 回の足し算をする（2 乗の処理）。
+    fn quadratic(n: usize) -> Duration {
+        let start = Instant::now();
+        let mut sum = 0usize;
+        for i in 0..n {
+            for j in 0..n {
+                sum = black_box(sum.wrapping_add(i ^ j));
+            }
+        }
+        black_box(sum);
+        start.elapsed()
+    }
+
+    /// 大きさ `n` に対して、`n` 回の足し算をする（線形の処理）。
+    fn linear(n: usize) -> Duration {
+        let start = Instant::now();
+        let mut sum = 0usize;
+        for i in 0..n * 400 {
+            sum = black_box(sum.wrapping_add(i));
+        }
+        black_box(sum);
+        start.elapsed()
+    }
+
+    #[test]
+    #[should_panic(expected = "2 乗に近い増え方をしている")]
+    fn a_quadratic_function_fails() {
+        crate::test_scaling::assert_not_quadratic("2 乗の処理", 600, quadratic);
+    }
+
+    #[test]
+    fn a_linear_function_passes() {
+        crate::test_scaling::assert_not_quadratic("線形の処理", 20_000, linear);
+    }
+}
+#[cfg(test)]
 mod test_vectors;
 mod whitespace;
 
