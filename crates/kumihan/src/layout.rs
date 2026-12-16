@@ -9015,7 +9015,11 @@ fn layout_chapters(
     let _match_work =
         crate::css::MatchWorkGuard::per_chapter(crate::css::MAX_MATCH_WORK_PER_CHAPTER);
     CUT.with(|c| c.set(None));
-    let pages = layout_chapters_inner(fs, book, settings, font_aliases, range, true, None);
+    let mut pages = layout_chapters_inner(fs, book, settings, font_aliases, range, true, None);
+    // The pages are composed now: put each page's items in painting order.
+    for page in &mut pages {
+        page.sort_by_paint_order();
+    }
     let cut = CUT.with(|c| c.take());
     LayoutOutcome { pages, cut }
 }

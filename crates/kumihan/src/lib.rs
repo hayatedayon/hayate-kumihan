@@ -1568,6 +1568,8 @@ impl Engine {
                 page.background = first.background;
             }
         }
+        // The images and the typeset pages are composed: order them as one.
+        page.sort_by_paint_order();
         Ok(page)
     }
 
@@ -1985,6 +1987,8 @@ fn merge_scroll_pages(
             merged.height = bounds.3 + settings.margin;
         }
     }
+    // The bands are composed: order the whole page, not each band.
+    merged.sort_by_paint_order();
     merged
 }
 
@@ -2631,6 +2635,118 @@ mod layout_tests {
         b.css = css.to_string();
         b.insert_image("OEBPS/img/a.png".to_string(), dot_png());
         Engine::new().layout(&b, &small_settings()).unwrap()
+    }
+
+    /// 矩形の色（描く順を見るための目印）。
+    fn rect_index(page: &Page, color: Color) -> usize {
+        page.items
+            .iter()
+            .position(|i| matches!(i, DisplayItem::Rect(r) if r.color == color))
+            .unwrap_or_else(|| panic!("{color:?} の矩形がある"))
+    }
+
+    #[test]
+    fn items_come_out_in_painting_order() {
+        let (red, blue, green) = (
+            Color::rgba(255, 0, 0, 255),
+            Color::rgba(0, 0, 255, 255),
+            Color::rgba(0, 255, 0, 255),
+        );
+        let pages = laid_out_with_image(
+            "<p class=\"r\">赤</p><p class=\"b\">青</p><p class=\"g\">緑</p><p class=\"g2\">緑 2</p>",
+            ".r{position:relative;z-index:2;background:#f00}.b{position:relative;z-index:1;background:#00f}.g{background:#0f0}.g2{background:#0f0;position:relative;z-index:1}",
+            false,
+        );
+        // 文書の順は 赤（2）・青（1）・緑（0）。描く順は値の小さい順で、同じ値は文書の順。
+        let page = &pages[0];
+        assert!(rect_index(page, green) < rect_index(page, blue));
+        assert!(rect_index(page, blue) < rect_index(page, red));
+        let rects: Vec<Color> = page
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::Rect(r) => Some(r.color),
+                _ => None,
+            })
+            .collect();
+        // 青（1）と 2 つ目の緑（1）は同じ値なので、文書の順（青が先）のまま。
+        assert_eq!(rects, vec![green, blue, green, red]);
+    }
+
+    #[test]
+    fn a_scrolled_page_orders_items_across_bands() {
+        // 帯をつなげた後に全体で並べる。1 枚目の帯の赤（5）は、後の帯の青（0）より後に描く。
+        let filler = "<p>行です。</p>".repeat(40);
+        let html = format!(
+            "<html><body><p style=\"position:relative;z-index:5;background:#f00\">赤</p>{filler}<p style=\"position:relative;background:#00f\">青</p></body></html>"
+        );
+        let book = book(vec![html.as_str()], false);
+        let mut settings = small_settings();
+        settings.page_height = 200.0;
+        let mut engine = Engine::new();
+        assert!(engine.layout(&book, &settings).unwrap().len() >= 2);
+        for mode in [ScrollMode::Stacked, ScrollMode::Flow] {
+            let page = engine
+                .layout_chapter_scroll(&book, 0, &settings, mode)
+                .unwrap();
+            let (red, blue) = (
+                rect_index(&page, Color::rgba(255, 0, 0, 255)),
+                rect_index(&page, Color::rgba(0, 0, 255, 255)),
+            );
+            assert!(blue < red, "{mode:?}: 青 {blue}、赤 {red}");
+        }
+    }
+
+    #[test]
+    fn a_fixed_layout_spread_orders_images_and_typeset_text_together() {
+        let mut engine = Engine::new();
+        let mut book = book(
+            vec!["<html><body><div style=\"position:relative;z-index:-1;background:#00f\">うしろ</div><p>本文</p></body></html>"],
+            false,
+        );
+        book.fixed_layout = true;
+        book.insert_image("OEBPS/img/a.png".to_string(), dot_png());
+        let page_of = |chapter_index, image| crate::book::FixedLayoutPage {
+            spine_index: 0,
+            chapter_index,
+            href: "OEBPS/chap1.xhtml".to_string(),
+            idref: None,
+            linear: true,
+            width: Some(600),
+            height: Some(800),
+            image,
+            page_spread: None,
+        };
+        book.fixed_layout_pages = vec![
+            // 画像のページ（z は 0）が先、文字のページ（-1 の箱）が後に組まれる。
+            page_of(
+                None,
+                Some(crate::book::FixedLayoutImage {
+                    href: "OEBPS/img/a.png".to_string(),
+                    media_type: "image/png".to_string(),
+                    width: Some(1),
+                    height: Some(1),
+                }),
+            ),
+            page_of(Some(0), None),
+        ];
+        let spreads = crate::fixed_layout::fixed_layout_spreads(&book, 1200.0, 800.0, false);
+        let page = engine
+            .fixed_layout_spread_page_typeset(
+                &book,
+                &spreads[0],
+                1200.0,
+                800.0,
+                &LayoutSettings::default(),
+            )
+            .unwrap();
+        let image = page
+            .items
+            .iter()
+            .position(|i| matches!(i, DisplayItem::Image(_)))
+            .expect("画像がある");
+        let back = rect_index(&page, Color::rgba(0, 0, 255, 255));
+        assert!(back < image, "うしろの箱 {back}、画像 {image}");
     }
 
     #[test]

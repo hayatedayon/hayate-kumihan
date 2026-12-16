@@ -3,7 +3,8 @@
 //! 本の入った場所を環境変数 `VERIFY_BOOKS` で渡す。本は読むだけで、公開しない。
 //! `VERIFY_MODE` が `h` または `v` のときは、書字方向を固定する。
 //! `VERIFY_LAYOUT` が `flow`・`stacked` のときは章ごとのスクロール表示を、`fixed` のときは固定レイアウトの本を組む。
-//! `VERIFY_FORMAT` が `v2` のときは、写し方を v2 にする（項目を `z_index` で安定に並べ替えてから書き、`z_index` は書かない）。
+//! 写し方は v2（項目は並びのまま書き、`z_index` と v1 の合成した `radius` は書かない）。
+//! 凍結した v2 の基準は、描く順を変える前のコードで、項目を `z_index` で安定に並べ替えて書いたもの。
 //!
 //! ```text
 //! verify snapshot <dir>    全ページの表示リストを <dir> に書く（基準を取る）
@@ -178,9 +179,6 @@ impl<W: Write> BinWriter<W> {
         self.w.write_all(&v.to_le_bytes()).unwrap();
     }
     fn u32(&mut self, v: u32) {
-        self.w.write_all(&v.to_le_bytes()).unwrap();
-    }
-    fn i32(&mut self, v: i32) {
         self.w.write_all(&v.to_le_bytes()).unwrap();
     }
     fn u64(&mut self, v: u64) {
@@ -446,7 +444,7 @@ fn write_effects<W: Write>(bw: &mut BinWriter<W>, e: &DisplayEffects) {
     }
 }
 
-fn write_glyph<W: Write>(bw: &mut BinWriter<W>, g: &GlyphPlacement, v2: bool) {
+fn write_glyph<W: Write>(bw: &mut BinWriter<W>, g: &GlyphPlacement) {
     let cell = g.cell();
     let range = g.text_range();
     bw.str(&format!("{:?}", g.font()));
@@ -457,9 +455,6 @@ fn write_glyph<W: Write>(bw: &mut BinWriter<W>, g: &GlyphPlacement, v2: bool) {
     bw.f32(cell.height);
     bw.f32(g.font_size());
     bw.u32(range.start.get() as u32);
-    if !v2 {
-        bw.i32(g.z_index());
-    }
     bw.rgba(g.color());
     bw.u32(g.source_char() as u32);
     bw.u32(g.flags().bits());
@@ -470,24 +465,16 @@ fn write_glyph<W: Write>(bw: &mut BinWriter<W>, g: &GlyphPlacement, v2: bool) {
     bw.bool(g.role() == GlyphRole::Annotation);
 }
 
-fn write_rect<W: Write>(bw: &mut BinWriter<W>, r: &RectPlacement, v2: bool) {
+fn write_rect<W: Write>(bw: &mut BinWriter<W>, r: &RectPlacement) {
     bw.f32(r.rect.x);
     bw.f32(r.rect.y);
     bw.f32(r.rect.width);
     bw.f32(r.rect.height);
     bw.rgba(r.color);
-    if !v2 {
-        // v1 の `radius`（四隅が同じときの値）は、四隅の値から作る。
-        let [a, b, c, d] = r.corner_radii;
-        bw.f32(if a == b && b == c && c == d { a } else { 0.0 });
-    }
     for &rad in &r.corner_radii {
         bw.f32(rad);
     }
     write_effects(bw, r.effects());
-    if !v2 {
-        bw.i32(r.z_index);
-    }
 }
 
 fn write_image_meta<W: Write>(bw: &mut BinWriter<W>, m: Option<&ImageMeta>) {
@@ -510,7 +497,7 @@ fn write_image_meta<W: Write>(bw: &mut BinWriter<W>, m: Option<&ImageMeta>) {
     }
 }
 
-fn write_image<W: Write>(bw: &mut BinWriter<W>, img: &ImagePlacement, v2: bool) {
+fn write_image<W: Write>(bw: &mut BinWriter<W>, img: &ImagePlacement) {
     bw.f32(img.rect.x);
     bw.f32(img.rect.y);
     bw.f32(img.rect.width);
@@ -521,9 +508,6 @@ fn write_image<W: Write>(bw: &mut BinWriter<W>, img: &ImagePlacement, v2: bool) 
     bw.u32(img.intrinsic_height);
     bw.f32(img.corner_radius);
     write_effects(bw, img.effects());
-    if !v2 {
-        bw.i32(img.z_index);
-    }
 }
 
 fn write_link<W: Write>(bw: &mut BinWriter<W>, l: &LinkArea) {
@@ -550,18 +534,7 @@ fn write_link<W: Write>(bw: &mut BinWriter<W>, l: &LinkArea) {
     }
 }
 
-/// 写し方を `VERIFY_FORMAT` で選ぶ。`v2` のときは、項目を `z_index` で安定に並べ替えてから書き、
-/// `z_index` と v1 の合成した `radius` は書かない。それ以外は v1。
-fn is_v2() -> bool {
-    static V2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V2.get_or_init(|| std::env::var("VERIFY_FORMAT").as_deref() == Ok("v2"))
-}
-
 fn encode_page(page: &Page) -> Vec<u8> {
-    encode_page_as(page, is_v2())
-}
-
-fn encode_page_as(page: &Page, v2: bool) -> Vec<u8> {
     let mut buf = Vec::with_capacity(page.items.len() * 64 + 64);
     let mut bw = BinWriter { w: &mut buf };
     bw.f32(page.width);
@@ -582,23 +555,19 @@ fn encode_page_as(page: &Page, v2: bool) -> Vec<u8> {
         write_link(&mut bw, l);
     }
     bw.u64(page.items.len() as u64);
-    let mut items: Vec<&DisplayItem> = page.items.iter().collect();
-    if v2 {
-        items.sort_by_key(|item| item.z_index());
-    }
-    for item in items {
+    for item in &page.items {
         match item {
             DisplayItem::Glyph(g) => {
                 bw.u8(1);
-                write_glyph(&mut bw, g, v2);
+                write_glyph(&mut bw, g);
             }
             DisplayItem::Rect(r) => {
                 bw.u8(2);
-                write_rect(&mut bw, r, v2);
+                write_rect(&mut bw, r);
             }
             DisplayItem::Image(img) => {
                 bw.u8(3);
-                write_image(&mut bw, img, v2);
+                write_image(&mut bw, img);
             }
             _ => panic!("unknown variant"),
         }
@@ -1107,27 +1076,9 @@ mod tests {
         }
     }
 
+    /// 合成した固定レイアウトの本の文字のページで、`z-index` の違う箱が、値の小さい順に並ぶこと。
     #[test]
-    fn v2_sorts_items_by_z_index_and_leaves_it_out() {
-        let rect = |x: f32, z: i32| {
-            let mut r = RectPlacement::new(x, 0.0, 10.0, 10.0, hayate_kumihan::Color::BLACK);
-            r.z_index = z;
-            DisplayItem::Rect(r)
-        };
-        let mut a = Page::new(100.0, 100.0);
-        a.items = vec![rect(1.0, 2), rect(2.0, 0), rect(3.0, 2), rect(4.0, 0)];
-        let mut b = Page::new(100.0, 100.0);
-        b.items = vec![rect(2.0, 5), rect(4.0, 5), rect(1.0, 6), rect(3.0, 6)];
-        assert_eq!(encode_page_as(&a, true), encode_page_as(&b, true));
-        assert_ne!(encode_page_as(&a, false), encode_page_as(&b, false));
-        let mut c = Page::new(100.0, 100.0);
-        c.items = vec![rect(4.0, 0), rect(2.0, 0), rect(1.0, 2), rect(3.0, 2)];
-        assert_ne!(encode_page_as(&a, true), encode_page_as(&c, true));
-    }
-
-    /// 合成した固定レイアウトの本が、並べ替えで順が変わる（`z_index` の違う）項目を持つこと。
-    #[test]
-    fn the_synthetic_fixed_book_has_items_whose_order_depends_on_z_index() {
+    fn the_synthetic_fixed_book_paints_boxes_in_z_index_order() {
         let dir = std::env::temp_dir().join(format!("kumihan-verify-fixed-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("fixed.epub");
@@ -1144,12 +1095,20 @@ mod tests {
             .fixed_layout_single_page_typeset(&book, 1, 1000.0, 1400.0, &settings)
             .expect("組む")
             .expect("ページがある");
-        let order: Vec<i32> = page.items.iter().map(DisplayItem::z_index).collect();
-        assert!(order.iter().any(|&z| z < 0) && order.iter().any(|&z| z > 0));
-        assert!(
-            order.windows(2).any(|w| w[0] > w[1]),
-            "並べ替えが要る並び: {order:?}"
+        // 文書の中では、うしろ（-1）・前（3）・間（1）・手前（2）の順に書いてある。
+        let position = |rgb: [u8; 3]| {
+            page.items
+                .iter()
+                .position(|item| matches!(item, DisplayItem::Rect(r) if [r.color.r, r.color.g, r.color.b] == rgb))
+                .expect("箱がある")
+        };
+        let (back, between, front, top) = (
+            position([0xcc, 0xdd, 0xee]),
+            position([0xdd, 0xff, 0xdd]),
+            position([0xdd, 0xdd, 0xff]),
+            position([0xff, 0xdd, 0xdd]),
         );
+        assert!(back < between && between < front && front < top);
     }
 
     #[test]
