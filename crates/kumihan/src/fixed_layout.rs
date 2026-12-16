@@ -507,6 +507,7 @@ pub fn fixed_layout_spread_page(
                 char_end: CharOffset::new(0),
                 vertical: book.vertical,
                 background: None,
+                lease: None,
             }
         },
     )

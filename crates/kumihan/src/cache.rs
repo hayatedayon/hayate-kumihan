@@ -695,6 +695,7 @@ mod tests {
             char_end: CharOffset::new(2),
             vertical: true,
             background: None,
+            lease: None,
         }];
         let cache = PaginationCache::from_pages(&book, &settings, &pages);
         let restored = PaginationCache::from_text(&cache.to_text()).unwrap();

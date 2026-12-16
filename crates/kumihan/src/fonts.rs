@@ -251,6 +251,57 @@ pub(crate) struct BookFont {
     /// 最初の面の太さと、斜体か。`@font-face` に指定が無いときに使う。
     pub(crate) weight: u16,
     pub(crate) italic: bool,
+    /// データベースに入れた面（TTC なら複数）。
+    pub(crate) ids: Vec<cosmic_text::fontdb::ID>,
+    /// この字体を借りている [`FontLease`] の数。0 になったら面を外す。
+    pub(crate) refs: usize,
+}
+
+/// 本の字体を借りている印。session が 1 つ、組んだ各ページが 1 つずつ持ち、最後の持ち手が
+/// 落ちたときに、借りた字体の参照を 1 つずつ返して、0 になった字体の面を外す。
+///
+/// 持ち手は `Arc` で共有するので、ページを複製しても、session を先に落としても、ページが
+/// 残る間は字体が残る。
+pub(crate) struct FontLease {
+    fonts: Fonts,
+    /// 借りた字体。1 つの印で同じ字体を 2 度は借りない。
+    keys: Vec<FontKey>,
+}
+
+impl FontLease {
+    pub(crate) fn new(fonts: &Fonts) -> Self {
+        Self {
+            fonts: fonts.clone(),
+            keys: Vec::new(),
+        }
+    }
+
+    pub(crate) fn holds(&self, key: &FontKey) -> bool {
+        self.keys.contains(key)
+    }
+
+    /// 参照を 1 つ借りた字体を、返す印に足す。
+    pub(crate) fn add(&mut self, key: FontKey) {
+        self.keys.push(key);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+}
+
+impl Drop for FontLease {
+    /// 巻き戻しの途中でも呼ばれるので、失敗しても panic を重ねない。
+    fn drop(&mut self) {
+        if self.keys.is_empty() {
+            return;
+        }
+        let keys = std::mem::take(&mut self.keys);
+        let fonts = &self.fonts;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fonts.release_book_fonts(&keys);
+        }));
+    }
 }
 
 /// FNV-1a 64。バイト列の指紋で、実行のたびに同じ値になる。
@@ -355,6 +406,22 @@ impl GlyphCache {
         self.bytes += cost;
     }
 
+    /// 外した字体の画像だけを捨てる。ほかの字体の画像と、その順番は残す。
+    fn forget_fonts(&mut self, gone: &[cosmic_text::fontdb::ID]) {
+        let before = self.images.len();
+        self.images.retain(|key, image| {
+            let keep = !gone.contains(&key.font_id);
+            if !keep {
+                self.bytes -= Self::cost(image);
+            }
+            keep
+        });
+        if self.images.len() != before {
+            let images = &self.images;
+            self.order.retain(|key| images.contains_key(key));
+        }
+    }
+
     fn clear(&mut self) {
         self.images.clear();
         self.order.clear();
@@ -436,15 +503,83 @@ impl Fonts {
         self.lock().system.db().faces().next().is_some()
     }
 
-    /// 本の字体を、内部の家族名で字体のデータベースに登録する。同じ中身の字体が登録済みなら、
-    /// 何もせずその登録を返す。読めない字体は `None`。
+    /// 借りていた本の字体の参照を返し、参照が 0 になった字体の面を外す。
+    ///
+    /// 面を外すときは、残す面だけの新しい `FontSystem` を先に組んでから入れ替える（途中で
+    /// 失敗しても、元のままが残る）。字形の画像は外した字体の分だけ捨て、置き場の作業者は
+    /// 世代が変わるので捨てる。古い `FontSystem` と作業者は、ロックの外で落とす。
+    pub(crate) fn release_book_fonts(&self, keys: &[FontKey]) {
+        let stale_workers;
+        let old_system;
+        {
+            let mut state = self.lock();
+            // 参照が 0 になる字体と、その面を調べる。ここではまだ何も変えない。
+            let gone: Vec<FontKey> = keys
+                .iter()
+                .filter(|key| state.book_fonts.get(key).is_some_and(|font| font.refs <= 1))
+                .copied()
+                .collect();
+            let gone_ids: Vec<cosmic_text::fontdb::ID> = gone
+                .iter()
+                .flat_map(|key| state.book_fonts[key].ids.iter().copied())
+                .collect();
+            let new_system = (!gone_ids.is_empty()).then(|| {
+                let mut db = state.system.db().clone();
+                for id in &gone_ids {
+                    db.remove_face(*id);
+                }
+                FontSystem::new_with_locale_and_db(state.system.locale().to_string(), db)
+            });
+            #[cfg(test)]
+            crate::book::fault::check("font_release");
+            // ここから先は失敗しない。
+            for key in keys {
+                if let Some(font) = state.book_fonts.get_mut(key) {
+                    font.refs = font.refs.saturating_sub(1);
+                }
+            }
+            for key in &gone {
+                state.book_fonts.remove(key);
+            }
+            match new_system {
+                Some(system) => {
+                    stale_workers = state.layout_workers.take();
+                    old_system = Some(std::mem::replace(&mut state.system, system));
+                    state.glyphs.forget_fonts(&gone_ids);
+                    state.generation += 1;
+                }
+                None => {
+                    stale_workers = None;
+                    old_system = None;
+                }
+            }
+        }
+        drop(stale_workers);
+        drop(old_system);
+    }
+
+    /// 登録済みの本の字体の参照を 1 つ借りて返す。無ければ `None`。
+    pub(crate) fn acquire_book_font(&self, key: FontKey) -> Option<BookFont> {
+        let mut state = self.lock();
+        let font = state.book_fonts.get_mut(&key)?;
+        font.refs += 1;
+        Some(font.clone())
+    }
+
+    /// 登録済みの本の字体を、参照を借りずに返す。
+    pub(crate) fn book_font(&self, key: FontKey) -> Option<BookFont> {
+        self.lock().book_fonts.get(&key).cloned()
+    }
+
+    /// 本の字体を、内部の家族名で字体のデータベースに登録して、参照を 1 つ借りる。同じ中身の字体が
+    /// 登録済みなら、面は足さず参照だけを借りる。読めない字体は `None`。
     ///
     /// 面は一時のデータベースで読み、家族名だけを内部の名前に替えて本体へ入れる。
     /// 家族名で引くと、前に開いた別の本の字体と取り違えないようにするため。
     pub(crate) fn add_book_font(&self, key: FontKey, sfnt: Arc<Vec<u8>>) -> Option<BookFont> {
         use cosmic_text::fontdb::{Database, Language, Source, Style};
-        if let Some(known) = self.lock().book_fonts.get(&key) {
-            return Some(known.clone());
+        if let Some(known) = self.acquire_book_font(key) {
+            return Some(known);
         }
         let mut scratch = Database::new();
         let ids = scratch.load_font_source(Source::Binary(sfnt));
@@ -460,18 +595,22 @@ impl Fonts {
             face.families = vec![(internal.clone(), Language::English_UnitedStates)];
         }
         let mut state = self.lock();
-        // 別のスレッドが先に登録したときは、その登録を使う。
-        if let Some(known) = state.book_fonts.get(&key) {
+        // 別のスレッドが先に登録したときは、その登録の参照を借りる。
+        if let Some(known) = state.book_fonts.get_mut(&key) {
+            known.refs += 1;
             return Some(known.clone());
         }
-        for face in faces {
-            state.system.db_mut().push_face_info(face);
-        }
+        let ids = faces
+            .into_iter()
+            .map(|face| state.system.db_mut().push_face_info(face))
+            .collect();
         state.generation += 1;
         let font = BookFont {
             internal,
             weight,
             italic,
+            ids,
+            refs: 1,
         };
         state.book_fonts.insert(key, font.clone());
         Some(font)

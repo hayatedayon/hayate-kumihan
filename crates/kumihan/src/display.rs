@@ -13,6 +13,7 @@
 //! comes from a device (a click, a touch) is divided by the scale before it is
 //! used, and a rectangle is multiplied by the scale to draw it.
 
+use std::fmt;
 use std::sync::Arc;
 
 use crate::color::Color;
@@ -20,7 +21,11 @@ use crate::fonts::{FontId, FontWeight, GlyphFlags};
 use crate::location::{CharOffset, TextRange};
 
 /// One laid-out page.
-#[derive(Debug, Clone)]
+///
+/// A page keeps the fonts of its book alive: they stay in the engine's
+/// [`Fonts`](crate::Fonts) until the session and every page laid out by it
+/// (and every clone of such a page) are dropped.
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct Page {
     /// Width of the page in page units.
@@ -59,6 +64,25 @@ pub struct Page {
     /// Page background colour from the theme or CSS, when set.
     /// Renderers fill with this instead of white.
     pub background: Option<Color>,
+    /// The fonts of the book this page was laid out from, kept while the page
+    /// lives. Not part of what a page says: it is left out of `Debug`.
+    pub(crate) lease: Option<Arc<crate::fonts::FontLease>>,
+}
+
+impl fmt::Debug for Page {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Page")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("items", &self.items)
+            .field("links", &self.links)
+            .field("chapter_index", &self.chapter_index)
+            .field("char_start", &self.char_start)
+            .field("char_end", &self.char_end)
+            .field("vertical", &self.vertical)
+            .field("background", &self.background)
+            .finish()
+    }
 }
 
 /// Axis-aligned rectangle in page coordinates.
@@ -103,6 +127,7 @@ impl Page {
             char_end: CharOffset::new(0),
             vertical: false,
             background: None,
+            lease: None,
         }
     }
 

@@ -7382,6 +7382,7 @@ fn push_page(pages: &mut Vec<Page>, page: &mut Page, cursor: &mut f32, settings:
                 char_end: CharOffset::new(0),
                 vertical: page.vertical,
                 background: page.background,
+                lease: None,
             },
         ));
     }
@@ -9241,6 +9242,7 @@ fn layout_chapters_inner(
         background: settings
             .background_color
             .or(body_style.background_color.map(Color::from)),
+        lease: None,
     };
     // Cursor: cross-axis position in px from the start edge
     // (right edge for vertical, top for horizontal). Columns/rows

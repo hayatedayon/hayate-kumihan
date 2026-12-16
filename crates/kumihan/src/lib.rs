@@ -829,15 +829,17 @@ impl Engine {
         families
     }
 
-    /// What the engine holds right now: the registered embedded fonts and the
-    /// glyph images that renderers drew.
+    /// What the engine holds right now: the fonts added with `load_user_font_*`, the
+    /// fonts that open books borrow, and the glyph images that renderers drew.
     pub fn stats(&self) -> EngineStats {
         let (glyph_cache_images, glyph_cache_bytes) = self.fonts.glyph_cache_size();
+        let (user_fonts, book_fonts) = {
+            let state = self.fonts.lock();
+            (state.loaded_fonts.len(), state.book_fonts.len())
+        };
         EngineStats {
-            embedded_fonts: {
-                let state = self.fonts.lock();
-                state.loaded_fonts.len() + state.book_fonts.len()
-            },
+            user_fonts,
+            book_fonts,
             glyph_cache_images,
             glyph_cache_bytes,
         }
@@ -1009,6 +1011,7 @@ fn merge_scroll_pages(
         char_end: CharOffset::new(0),
         vertical,
         background: settings.background_color,
+        lease: None,
     };
     if pages.is_empty() {
         return merged;
@@ -1467,6 +1470,7 @@ mod tests {
             char_end: CharOffset::new(char_end),
             vertical: true,
             background: None,
+            lease: None,
         };
         let pages = vec![mk(0, 0, 100), mk(0, 100, 200), mk(1, 0, 50)];
         assert_eq!(
@@ -4798,7 +4802,7 @@ mod fuzz_tests {
     }
 
     /// 字体を 1 つも持たない `Engine`。テストでは `build` が必ず小さな字体を登録するので、外す。
-    fn engine_without_fonts() -> Engine {
+    pub(crate) fn engine_without_fonts() -> Engine {
         let engine = Engine::builder().system_fonts(false).build();
         let ids: Vec<_> = engine
             .fonts
@@ -4870,7 +4874,8 @@ mod fuzz_tests {
 
         // 先に字体を登録しておいた `Engine` と、同じページ列になる。
         let registered = engine_without_fonts();
-        session::register_book_fonts(&registered.fonts, &book);
+        let mut lease = fonts::FontLease::new(&registered.fonts);
+        session::register_book_fonts(&registered.fonts, &book, &mut lease);
         let pages = registered
             .session(book.clone())
             .unwrap()
