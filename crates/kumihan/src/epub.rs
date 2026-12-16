@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::book::*;
 use crate::html::*;
@@ -203,7 +204,7 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
     vertical |= css_vertical;
 
     // Collect font resources.
-    let mut fonts: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut fonts: HashMap<String, Arc<Vec<u8>>> = HashMap::new();
     let mut total_font_bytes = 0usize;
     for item in manifest.values() {
         let item = effective_item(&manifest, item);
@@ -225,7 +226,7 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
                 if let (Some(algo), Some(uid)) = (obfuscated.get(&full), unique_id.as_deref()) {
                     deobfuscate_font(&mut buf, *algo, uid);
                 }
-                fonts.insert(full, buf);
+                fonts.insert(full, Arc::new(buf));
             }
         }
     }
@@ -2521,7 +2522,10 @@ mod epub_feature_tests {
         assert_eq!(overlay.clips[1].clip_end_ms, Some(5000));
         assert!(overlay.clips[0].char_offset.is_some());
         // Deobfuscated font restored.
-        assert_eq!(book.fonts.get("OEBPS/fonts/obf.ttf"), Some(&plain_font));
+        assert_eq!(
+            book.fonts.get("OEBPS/fonts/obf.ttf").map(|f| f.as_slice()),
+            Some(plain_font.as_slice())
+        );
     }
 
     /// 目次・ランドマーク・ページ一覧・ガイド・メディアオーバーレイの行き先の文字位置が、

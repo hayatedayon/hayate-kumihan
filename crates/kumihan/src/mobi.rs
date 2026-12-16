@@ -20,6 +20,7 @@ use crate::formats::escape_html;
 use crate::location::CharOffset;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_RECORDS: usize = 100_000;
@@ -825,7 +826,7 @@ fn font_ext(font: &[u8]) -> &'static str {
 /// path (image or font).
 type ResourceMaps = (
     HashMap<String, Vec<u8>>,
-    HashMap<String, Vec<u8>>,
+    HashMap<String, Arc<Vec<u8>>>,
     Vec<Option<String>>,
 );
 
@@ -864,7 +865,7 @@ fn collect_resources(db: &PalmDb, first_image: Option<usize>) -> ResourceMaps {
                 break;
             }
             let href = format!("fonts/font{:05}.{}", index + 1, font_ext(&font));
-            fonts.insert(href.clone(), font);
+            fonts.insert(href.clone(), Arc::new(font));
             by_index.push(Some(href));
             misses = 0;
         } else {

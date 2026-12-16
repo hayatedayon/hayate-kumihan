@@ -4765,7 +4765,8 @@ mod fuzz_tests {
             )],
             ..Default::default()
         };
-        book.fonts.insert("f.ttf".to_string(), font);
+        book.fonts
+            .insert("f.ttf".to_string(), std::sync::Arc::new(font));
         // `Book` fields are private to the crate, so a test here builds
         // the book directly instead of opening a file; the engine never
         // saw it through `open`.
@@ -4824,7 +4825,8 @@ mod fuzz_tests {
             )],
             ..Default::default()
         };
-        book.fonts.insert("f.ttf".to_string(), font);
+        book.fonts
+            .insert("f.ttf".to_string(), std::sync::Arc::new(font));
         book
     }
 

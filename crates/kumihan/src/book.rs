@@ -226,7 +226,7 @@ pub struct Book {
     /// Font resources keyed by archive path (TTF/OTF/TTC bytes).
     /// Obfuscated (IDPF/XOR) and WOFF/WOFF2 fonts are collected too
     /// but cannot be loaded; see README.
-    pub(crate) fonts: HashMap<String, Vec<u8>>,
+    pub(crate) fonts: HashMap<String, Arc<Vec<u8>>>,
     /// Image resources keyed by archive path (e.g. `OEBPS/img/a.png`).
     /// Encoded bytes. Not public: a caller
     /// reads them through [`Book::image`] so the book stays free to load

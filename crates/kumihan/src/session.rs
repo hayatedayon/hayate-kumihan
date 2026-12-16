@@ -829,24 +829,26 @@ fn load_embedded_fonts(fonts: &Fonts, book: &Book) {
             let known = match cached {
                 Some(info) => Some(info),
                 None => {
+                    // A plain font is shared with the book, not copied; a WOFF
+                    // file is kept compressed in the book and expanded here.
                     let sfnt = if bytes.starts_with(b"wOFF") {
                         match decode_woff(bytes) {
-                            Some(decoded) => decoded,
+                            Some(decoded) => Arc::new(decoded),
                             None => continue,
                         }
                     } else if bytes.starts_with(b"wOF2") {
                         match decode_woff2(bytes) {
-                            Some(decoded) => decoded,
+                            Some(decoded) => Arc::new(decoded),
                             None => continue,
                         }
                     } else {
-                        bytes.clone()
+                        Arc::clone(bytes)
                     };
                     let ids = fonts
                         .lock()
                         .system
                         .db_mut()
-                        .load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(sfnt)));
+                        .load_font_source(cosmic_text::fontdb::Source::Binary(sfnt));
                     let info = ids.first().and_then(|id| {
                         fonts.lock().system.db().face(*id).and_then(|face| {
                             face.families.first().map(|(actual, _)| {
@@ -964,7 +966,7 @@ mod tests {
             )],
             ..Default::default()
         };
-        book.fonts.insert("f.ttf".to_string(), font);
+        book.fonts.insert("f.ttf".to_string(), Arc::new(font));
         book
     }
 
@@ -992,6 +994,27 @@ mod tests {
             });
         }
         book
+    }
+
+    /// 本の字体は複製しても共有され、字体のデータベースもそのバイト列を共有する（コピーしない）。
+    #[test]
+    fn a_book_font_is_shared_by_clones_and_by_the_font_database() {
+        let book = book_with_font("Emb", font_with_widths("HayateSwapFont_", 100), "abc");
+        let copy = book.clone();
+        let original = &book.fonts["f.ttf"];
+        assert!(Arc::ptr_eq(original, &copy.fonts["f.ttf"]));
+        assert_eq!(format!("{:?}", book.fonts), format!("{:?}", copy.fonts));
+        assert_eq!(**original, *copy.fonts["f.ttf"]);
+
+        let engine = Engine::new();
+        let before = Arc::strong_count(original);
+        let session = engine.session(copy).unwrap();
+        // 字体のデータベースが、同じバイト列を持っている。
+        assert!(
+            Arc::strong_count(original) > before,
+            "the database copied the font"
+        );
+        drop(session);
     }
 
     /// 字体の幅だけが違う同じ家族名の本を、同じ `Engine` で続けて開く。
@@ -1027,7 +1050,7 @@ mod tests {
         let mut book = many_chapters(12);
         book.fonts.insert(
             "f.ttf".to_string(),
-            font_with_widths("HayateSwapFont_", 100),
+            Arc::new(font_with_widths("HayateSwapFont_", 100)),
         );
         book.css_files.push((
             "s.css".to_string(),
