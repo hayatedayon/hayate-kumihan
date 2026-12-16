@@ -172,31 +172,17 @@ pub mod speech;
 mod test_scaling;
 #[cfg(test)]
 mod test_scaling_check {
-    use std::hint::black_box;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
-    /// 大きさ `n` に対して、`n * n` 回の足し算をする（2 乗の処理）。
+    /// 道具の判定を確かめるテストなので、実際の時間は測らず、大きさ `n` に対して `n * n` ナノ秒かかったことにする（2 乗の処理）。
+    /// 実時間で測ると、小さい方の測定が 1 回邪魔されただけで、線形の処理が落ちたり、2 乗の処理が通ったりする。
     fn quadratic(n: usize) -> Duration {
-        let start = Instant::now();
-        let mut sum = 0usize;
-        for i in 0..n {
-            for j in 0..n {
-                sum = black_box(sum.wrapping_add(i ^ j));
-            }
-        }
-        black_box(sum);
-        start.elapsed()
+        Duration::from_nanos((n * n) as u64)
     }
 
-    /// 大きさ `n` に対して、`n` 回の足し算をする（線形の処理）。
+    /// 大きさ `n` に対して `n * 400` ナノ秒かかったことにする（線形の処理）。
     fn linear(n: usize) -> Duration {
-        let start = Instant::now();
-        let mut sum = 0usize;
-        for i in 0..n * 400 {
-            sum = black_box(sum.wrapping_add(i));
-        }
-        black_box(sum);
-        start.elapsed()
+        Duration::from_nanos(n as u64 * 400)
     }
 
     #[test]
