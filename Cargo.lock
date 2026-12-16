@@ -583,6 +583,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hayate-kumihan-verify"
+version = "0.1.0"
+dependencies = [
+ "hayate-kumihan",
+ "hayate-kumihan-render-tiny-skia",
+]
+
+[[package]]
 name = "hybrid-array"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
