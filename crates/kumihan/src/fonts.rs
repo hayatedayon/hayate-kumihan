@@ -221,6 +221,20 @@ impl fmt::Debug for FontData {
 /// calls are kept here too, so every [`BookSession`](crate::BookSession) of
 /// the engine shares them, and they are released only when the last clone of
 /// the `Fonts` is dropped.
+///
+/// The fonts a book embeds are borrowed from here by its
+/// [`BookSession`](crate::BookSession) and by every [`Page`](crate::Page) it
+/// returned, and they leave when the last of those is dropped. A page that
+/// outlives its session keeps the fonts it needs, and a glyph of a page whose
+/// book was closed (with its pages) has no image. A book that lacks a glyph
+/// may be drawn with the font of another book that is open, because a missing
+/// glyph is looked up in every font of the engine. An engine that has no font
+/// but those of its open books has none once they are closed, and laying out
+/// then fails with [`ErrorKind::NoFonts`](crate::ErrorKind::NoFonts).
+///
+/// The lock is held for the whole layout of one chapter, so drawing a glyph
+/// waits for it, and dropping the last page or session of a book waits for the
+/// chapters that other sessions are laying out at that moment.
 #[derive(Clone)]
 pub struct Fonts {
     shared: Arc<Mutex<FontState>>,
@@ -491,9 +505,11 @@ impl Fonts {
 
     /// Take the lock. This is the only place that does, and it ignores
     /// poisoning: a panic while the lock was held (a caught panic inside a
-    /// layout) leaves a font database that only ever grows and glyph caches
-    /// that can be rebuilt, so the data is still sound and refusing it would
-    /// make every glyph of every later page fail to draw.
+    /// layout, or inside a release of fonts, which changes the state only
+    /// after everything that can fail has been done) leaves a font database
+    /// that is whole, and glyph caches that can be rebuilt, so the data is
+    /// still sound and refusing it would make every glyph of every later page
+    /// fail to draw.
     pub(crate) fn lock(&self) -> MutexGuard<'_, FontState> {
         self.shared.lock().unwrap_or_else(PoisonError::into_inner)
     }

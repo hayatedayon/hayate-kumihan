@@ -106,6 +106,12 @@ impl Engine {
     /// make a session (the book may bring its own fonts); laying out without
     /// any font is an [`ErrorKind::NoFonts`](crate::ErrorKind::NoFonts) error.
     ///
+    /// The session and the pages it returns borrow these fonts, and they stay
+    /// registered until the last of them is dropped. A font that cannot be
+    /// read, a WOFF that fails to unpack, and the `@font-face` rules past 128
+    /// are skipped without a notice. A glyph that the book's fonts lack may be
+    /// drawn with the font of another book that is open in the same engine.
+    ///
     /// `book` is a [`Book`] or an `Arc<Book>`: give an `Arc` to share one book
     /// between sessions.
     pub fn session(&self, book: impl Into<Arc<Book>>) -> Result<BookSession> {
@@ -183,7 +189,8 @@ impl BookSession {
     /// [`ErrorKind::Panicked`](crate::ErrorKind::Panicked).
     ///
     /// `AssertUnwindSafe` is sound here: the session has no mutable state of its
-    /// own, and the font database only grows. The workers a call took from the
+    /// own, and the font database changes only when a face is added or when
+    /// fonts are released, which does its changes last. The workers a call took from the
     /// engine's pool are local to it and are dropped when the panic unwinds, so
     /// nothing built by the interrupted call is reused, and the call returns
     /// the error instead of a result. The fonts the book registered stay,
