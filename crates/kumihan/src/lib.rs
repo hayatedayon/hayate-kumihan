@@ -858,6 +858,10 @@ impl Engine {
     /// caller names the [`Format`], because bytes have no
     /// extension to read it from. Embedded fonts are registered, as with
     /// [`Engine::open_book`].
+    ///
+    /// The size limit for a single-text-file book is [`Limits::max_text_bytes`].
+    /// [`formats::open_bytes`] opens the same bytes with a fixed 32 MiB limit and
+    /// without registering the embedded fonts.
     pub fn open_bytes(&mut self, bytes: &[u8], format: formats::Format) -> Result<Book> {
         let book = formats::open_bytes_within(bytes, format, self.limits.max_text_bytes())?;
         self.load_embedded_fonts_guarded(&book)?;

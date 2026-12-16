@@ -362,9 +362,20 @@ pub(crate) fn open_path(path: &Path, format: Format, options: &OpenOptions) -> R
     }
 }
 
-/// Open a book from bytes in memory. See [`Engine::open_bytes`].
+/// Open a book from bytes in memory, without an [`Engine`].
 ///
+/// This differs from [`Engine::open_bytes`] in two ways:
+///
+/// - The size limit for a book written as a single text file (Aozora Bunko
+///   text, HTML, Markdown and the like) is fixed at 32 MiB. `Engine::open_bytes`
+///   uses [`Limits::max_text_bytes`], which can be lowered but never raised
+///   above that.
+/// - Fonts embedded in the book are not registered. Only `Engine::open_bytes`
+///   makes them available for typesetting.
+///
+/// [`Engine`]: crate::Engine
 /// [`Engine::open_bytes`]: crate::Engine::open_bytes
+/// [`Limits::max_text_bytes`]: crate::Limits::max_text_bytes
 pub fn open_bytes(bytes: &[u8], format: Format) -> Result<Book> {
     open_bytes_within(bytes, format, MAX_FILE_BYTES)
 }
