@@ -3,32 +3,29 @@
 
 import html
 
-from build import ph, ph_html, band, series_section, story, figure
+from build import ph, ph_html, band, story, figure
+import series  # build が shared/ を import の道に足している
 
 REPOSITORY = "https://github.com/hayatedayon/hayate-kumihan"
 READER = "https://hayatedayon.github.io/hayate-reader/"
-LIBRARY = "https://hayatedayon.github.io/hayate-library/"
 FONTS = "https://hayatedayon.github.io/dokusho-ud-fonts/"
 PAGES = "https://hayatedayon.github.io/hayate-kumihan/"
+
+_MINE = next(i for i in series.DATA["items"] if i["key"] == "kumihan")
 
 APP = {
     "name": "Hayate Kumihan",
     "pages": PAGES,
     "repository": REPOSITORY,
     "releases": f"{REPOSITORY}/releases/latest",
-    "icon": "scripts/landing/icons/kumihan.svg",  # 印の SVG から 32x32 の PNG を作る (build.py)
+    "icon": "scripts/landing/shared/marks/kumihan.svg",  # 印の SVG から 32x32 の PNG を作る (build.py)
     # 「製品の画面で語る」骨組み (build.py)。差し色はロゴの紫 (文字とのコントラスト比は明暗とも 4.5:1 以上。ボタンの地と文字も)
     "layout": "showcase",
     "key": "kumihan",
     "wordmark_accent": "#7a5cff",
-    "accent": {"light": {"accent": "#5b3fe0", "btn_bg": "#5b3fe0", "btn_ink": "#ffffff"},  # ロゴの暗い面の紫。和紙の地・帯・カードの上で 5.1:1 以上、白い文字は 6.5:1
-               "dark": {"accent": "#9d86ff", "btn_bg": "#9d86ff", "btn_ink": "#0f0a26"}},  # ロゴの明るい面 #7a5cff より明るい。墨の地・帯・カードの上で 5.4:1 以上
-    "series": [
-        {"key": "reader", "icon": "series-reader.svg", "name": "Hayate Reader", "url": {"ja": READER, "en": READER + "en/"}},
-        {"key": "library", "icon": "series-library.svg", "name": "Hayate Library", "url": {"ja": LIBRARY, "en": LIBRARY + "en/"}},
-        {"key": "kumihan", "icon": "series-kumihan.svg", "name": "Hayate Kumihan", "url": {"ja": PAGES, "en": PAGES + "en/"}},
-        {"key": "fonts", "name": {"ja": "読書 UD", "en": "Dokusho UD"}, "url": {"ja": FONTS, "en": FONTS + "en/"}},
-    ],
+    # 差し色の文字用の色は、シリーズの一覧 (shared/series.json) の文字用の色。ボタンの文字は、ボタンの地の上で読める色
+    "accent": {"light": {"accent": _MINE["color"]["text"]["light"], "btn_bg": _MINE["color"]["text"]["light"], "btn_ink": "#ffffff"},
+               "dark": {"accent": _MINE["color"]["text"]["dark"], "btn_bg": _MINE["color"]["text"]["dark"], "btn_ink": "#0f0a26"}},
     "crops": {},
     # ページの OGP 画像 (1200x630)。見開きの見本から切り出す
     "og": {"src": "docs/landing/sample-spread-light.png", "box": (0, 60, 2400, 1260), "name": "og.jpg",
@@ -57,7 +54,6 @@ APP = {
     "text": {
         "ja": {
             "name": "Hayate Kumihan",
-            "series_label": "Hayate シリーズ",
             "title": "Hayate Kumihan - 日本語の本を組む Rust のライブラリ",
             "description": "日本語の本を組んで、画面に描ける形にする Rust のライブラリです。EPUB・青空文庫・PDF・MOBI など、多くの形式の本を開けます。",
             "skip": "本文へ",
@@ -74,7 +70,6 @@ APP = {
         },
         "en": {
             "name": "Hayate Kumihan",
-            "series_label": "The Hayate series",
             "title": "Hayate Kumihan - a Rust library that typesets Japanese books",
             "description": "A Rust library that typesets Japanese books into a form that can be drawn on a screen. It opens books in many formats, including EPUB, Aozora Bunko, PDF and MOBI.",
             "skip": "Skip to content",
@@ -103,8 +98,6 @@ APP["extra_css"] = """
 .wrap>.prose{max-width:44em}
 .hero-band .sub{max-width:40em}
 .hero-band .sub.kind{margin-bottom:.5rem}
-@media (min-width:52.01rem){.sxs{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media (min-width:64rem){.sxs{grid-template-columns:repeat(4,minmax(0,1fr))}}
 .hero-band .points{margin-top:1rem}
 """
 
@@ -228,5 +221,5 @@ def main_showcase(lang: str, imgs: dict) -> str:
     install = band(T["install_h"], f'<div class="prose"><p>{i[0]}</p>{cmd(CARGO_ADD)}<p>{i[1]}</p><p>{i[2]}</p><p>{i[3]}</p>{cmd(CLI_RUN)}</div>',
                    "install", sub="Install")
     gh = f'<p class="note"><a href="{REPOSITORY}">{t["github"]}</a></p>'
-    series = band(T["series_h"], series_section(APP["series"], "kumihan", lang, base) + gh, alt=True, sub="The series")
-    return hero + samples + calc + formats + reader + install + series
+    series_band = band(T["series_h"], series.cards("kumihan", lang, base + "assets/") + gh, alt=True, sub="The series")
+    return hero + samples + calc + formats + reader + install + series_band
