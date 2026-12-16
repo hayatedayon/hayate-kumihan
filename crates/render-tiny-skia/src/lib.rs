@@ -10,7 +10,7 @@ use hayate_kumihan::{
     DisplayItem, Error, ErrorKind, Fonts, GlyphImageKind, GlyphPlacement, Page, Result,
 };
 
-use hayate_kumihan::display::{BlendMode, GlyphOrientation};
+use hayate_kumihan::display::{BlendMode, ClipCoord, DisplayEffects, GlyphOrientation, Shadow};
 
 /// The `tiny-skia` this renderer draws with, re-exported so callers use the
 /// same version for the [`Pixmap`](tiny_skia::Pixmap) that `render` returns.
@@ -28,6 +28,34 @@ const MAX_SHADOWS_PER_ITEM: usize = 8;
 /// each `backdrop-filter` adds its region's pixels x its filters. An item
 /// that would go past this is drawn without its effects.
 const MAX_PAGE_EFFECT_PIXELS: u64 = 64 * 1024 * 1024;
+
+/// The scale must be a number a glyph can be drawn at (see `MIN_SCALE`).
+fn check_scale(scale: f32) -> Result<()> {
+    if (hayate_kumihan::MIN_SCALE..=hayate_kumihan::MAX_SCALE).contains(&scale) {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "drawing scale {scale} is not a number from {} to {}",
+                hayate_kumihan::MIN_SCALE,
+                hayate_kumihan::MAX_SCALE
+            ),
+        ))
+    }
+}
+
+/// How many device pixels a length of `len` page units takes at `scale`: the
+/// product rounded up, between 1 and 16384.
+///
+/// `len` and `scale` are `f32`, so a product that should be a whole number
+/// (`600 x 1.1`) can come out a hair above it, and rounding that up would add
+/// a column of pixels. The product is made in `f64` and an excess of a
+/// thousandth of a pixel is not counted.
+fn device_length(len: f32, scale: f32) -> u32 {
+    let product = f64::from(len) * f64::from(scale);
+    (product - 0.001).ceil().clamp(1.0, 16384.0) as u32
+}
 
 /// Run a drawing closure, turning a panic into an error.
 ///
@@ -105,19 +133,47 @@ impl Renderer {
     /// `fonts` must be the fonts the page was laid out with (for example
     /// `engine.fonts()`): glyphs are looked up there.
     ///
+    /// `scale` is the number of device pixels for one page unit (one CSS
+    /// pixel): `1.0` makes a pixmap as many pixels wide as the page is wide,
+    /// `2.0` one twice as wide, and a screen with a device pixel ratio of
+    /// 1.5 passes `1.5`. A page is laid out once, in page units, whatever the
+    /// scale, and the layout settings are never multiplied by it. Glyphs are
+    /// drawn at the scaled size, not stretched from a smaller drawing, and
+    /// every length of an item (rectangles, shadow offsets, blur radii,
+    /// corner radii, clip shapes) is multiplied by the scale. The pixmap is
+    /// `ceil(page width x scale)` by `ceil(page height x scale)` pixels (a
+    /// product that is a whole number up to rounding is not rounded up), at
+    /// least 1 and at most 16384 on a side.
+    ///
+    /// A point on the pixmap (a click) is a point on the page after it is
+    /// divided by `scale`; use that point with the display list's own
+    /// functions, such as [`Page::image_at_point`].
+    ///
     /// # Errors
     ///
-    /// [`ErrorKind::LimitExceeded`] when the page is too large to
-    /// allocate, and [`ErrorKind::Panicked`] when drawing panicked (a
-    /// glyph rasteriser or tiny-skia bug on odd input); the panic is
-    /// caught and the renderer stays usable.
-    pub fn render(&mut self, page: &Page, fonts: &Fonts) -> Result<tiny_skia::Pixmap> {
-        catch_render(|| self.render_unguarded(fonts, page))
+    /// [`ErrorKind::InvalidInput`] when `scale` is not a number from
+    /// [`hayate_kumihan::MIN_SCALE`] (1/64) to [`hayate_kumihan::MAX_SCALE`]
+    /// (64). [`ErrorKind::LimitExceeded`] when the pixmap, after the page is
+    /// multiplied by `scale`, is more than 64 Mpx or cannot be allocated; a
+    /// page that fits at `1.0` can be too large at a larger scale, and a
+    /// screen of 5K pixels at a scale of 3 has to be drawn in parts. The
+    /// bounds on effects below are in device pixels too, so a larger scale
+    /// reaches them sooner. [`ErrorKind::Panicked`] when drawing panicked (a
+    /// glyph rasteriser or tiny-skia bug on odd input); the panic is caught
+    /// and the renderer stays usable.
+    pub fn render(&mut self, page: &Page, fonts: &Fonts, scale: f32) -> Result<tiny_skia::Pixmap> {
+        check_scale(scale)?;
+        catch_render(|| self.render_unguarded(fonts, page, scale))
     }
 
-    fn render_unguarded(&mut self, fonts: &Fonts, page: &Page) -> Result<tiny_skia::Pixmap> {
-        let w = (page.width as u32).clamp(1, 16384);
-        let h = (page.height as u32).clamp(1, 16384);
+    fn render_unguarded(
+        &mut self,
+        fonts: &Fonts,
+        page: &Page,
+        scale: f32,
+    ) -> Result<tiny_skia::Pixmap> {
+        let w = device_length(page.width, scale);
+        let h = device_length(page.height, scale);
         // A page can be at most 64 Mpx (256 MiB of RGBA). Larger pages
         // and failed allocations are errors, not a placeholder image.
         let too_big = u64::from(w) * u64::from(h) > MAX_PAGE_PIXELS;
@@ -132,12 +188,18 @@ impl Renderer {
                 format!("page of {w}x{h} pixels is too large to render"),
             ));
         };
-        self.draw_page(fonts, &mut pixmap.as_mut(), page);
+        self.draw_page(fonts, &mut pixmap.as_mut(), page, scale);
         Ok(pixmap)
     }
 
     /// Background colour, then the items in z order.
-    fn draw_page(&mut self, fonts: &Fonts, pixmap: &mut tiny_skia::PixmapMut<'_>, page: &Page) {
+    fn draw_page(
+        &mut self,
+        fonts: &Fonts,
+        pixmap: &mut tiny_skia::PixmapMut<'_>,
+        page: &Page,
+        scale: f32,
+    ) {
         pixmap.fill(match page.background {
             Some(c) => tiny_skia::Color::from_rgba8(c.r, c.g, c.b, c.a),
             None => tiny_skia::Color::WHITE,
@@ -145,7 +207,7 @@ impl Renderer {
         self.effect_pixels = 0;
         // `page.items` is already in painting order.
         for item in &page.items {
-            self.draw_item(fonts, pixmap, item);
+            self.draw_item(fonts, pixmap, item, scale);
         }
     }
 
@@ -155,21 +217,31 @@ impl Renderer {
     ///
     /// The buffer is filled with the page's background and the page is
     /// drawn from its top-left corner. It should be the size of the page
-    /// (`page.width` x `page.height`); a smaller buffer shows the top-left
-    /// part and a larger one is left with background around the page.
+    /// (`page.width` x `page.height` times `scale`, as for [`Renderer::render`]);
+    /// a smaller buffer shows the top-left part and a larger one is left with
+    /// background around the page.
+    ///
+    /// `scale` is the same as for [`Renderer::render`]: device pixels for one
+    /// page unit. The buffer is yours, so its size is not checked against the
+    /// 64 Mpx bound that `render` keeps; the bounds on effects hold.
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::Panicked`] when drawing panicked; the panic is caught,
-    /// the renderer stays usable, and the buffer is left partly drawn.
+    /// [`ErrorKind::InvalidInput`] when `scale` is not a number from
+    /// [`hayate_kumihan::MIN_SCALE`] to [`hayate_kumihan::MAX_SCALE`]; the buffer
+    /// is not touched. [`ErrorKind::Panicked`] when drawing panicked; the panic
+    /// is caught, the renderer stays usable, and the buffer is left partly
+    /// drawn.
     pub fn render_into(
         &mut self,
         page: &Page,
         fonts: &Fonts,
         target: &mut tiny_skia::PixmapMut<'_>,
+        scale: f32,
     ) -> Result<()> {
+        check_scale(scale)?;
         catch_render(|| {
-            self.draw_page(fonts, target, page);
+            self.draw_page(fonts, target, page, scale);
             Ok(())
         })
     }
@@ -179,8 +251,9 @@ impl Renderer {
         fonts: &Fonts,
         pixmap: &mut tiny_skia::PixmapMut<'_>,
         g: &GlyphPlacement,
+        scale: f32,
     ) {
-        let Some(image) = fonts.glyph_image(g) else {
+        let Some(image) = fonts.glyph_image(g, scale) else {
             return;
         };
         // Colour glyphs (CBDT/COLR emoji) arrive as RGBA images;
@@ -360,19 +433,140 @@ fn blit_color(
 // page. This keeps the base painters simple and gives every
 // effect the same semantics for glyphs, rects and images.
 
-use hayate_kumihan::display::{ClipPath, FilterFn, Shadow, Transform};
+use hayate_kumihan::display::{ClipPath, FilterFn, Transform};
 
-fn item_box(item: &DisplayItem) -> (f32, f32, f32, f32) {
+/// The box of an item in device pixels. A glyph still has its place in page
+/// units (see [`scaled_item`]), so its box is multiplied here.
+fn item_box(item: &DisplayItem, scale: f32) -> (f32, f32, f32, f32) {
     let b = item.bounds();
     match item {
         DisplayItem::Glyph(g) => (
-            b.x,
-            b.y,
-            b.width.max(g.font_size()),
-            b.height.max(g.font_size()),
+            b.x * scale,
+            b.y * scale,
+            (b.width * scale).max(g.font_size() * scale),
+            (b.height * scale).max(g.font_size() * scale),
         ),
         _ => (b.x, b.y, b.width, b.height),
     }
+}
+
+fn scale_shadow(shadow: &mut Shadow, scale: f32) {
+    shadow.dx *= scale;
+    shadow.dy *= scale;
+    shadow.blur *= scale;
+    shadow.spread *= scale;
+}
+
+fn scale_clip_coord(coord: &mut ClipCoord, scale: f32) {
+    if !coord.percent {
+        coord.value *= scale;
+    }
+}
+
+/// The decorations in device pixels: every length is multiplied by `scale`
+/// (offsets, blur and spread radii, the translation of a `transform`, the
+/// lengths of a clip shape). Gradients and masks are laid over the item box
+/// as fractions, and the colour filters have no length, so they stay.
+fn scale_effects(effects: &DisplayEffects, scale: f32) -> DisplayEffects {
+    let mut out = effects.clone();
+    for shadow in &mut out.shadow {
+        scale_shadow(shadow, scale);
+    }
+    if let Some(transform) = &mut out.transform {
+        transform.0[4] *= scale;
+        transform.0[5] *= scale;
+    }
+    if let Some(clip) = &mut out.clip {
+        match clip {
+            ClipPath::Inset {
+                top,
+                right,
+                bottom,
+                left,
+                radius,
+            } => {
+                for coord in [top, right, bottom, left] {
+                    scale_clip_coord(coord, scale);
+                }
+                *radius *= scale;
+            }
+            ClipPath::Circle { radius, cx, cy } => {
+                for coord in [radius, cx, cy] {
+                    scale_clip_coord(coord, scale);
+                }
+            }
+            ClipPath::Ellipse { rx, ry, cx, cy } => {
+                for coord in [rx, ry, cx, cy] {
+                    scale_clip_coord(coord, scale);
+                }
+            }
+            ClipPath::Polygon(points) => {
+                for (x, y) in points {
+                    scale_clip_coord(x, scale);
+                    scale_clip_coord(y, scale);
+                }
+            }
+            ClipPath::PageRect { x, y, w, h } => {
+                for v in [x, y, w, h] {
+                    *v *= scale;
+                }
+            }
+            _ => {}
+        }
+    }
+    for filter in out.filter.iter_mut().chain(out.backdrop_filter.iter_mut()) {
+        match filter {
+            FilterFn::Blur(radius) => *radius *= scale,
+            FilterFn::DropShadow(shadow) => scale_shadow(shadow, scale),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The item in device pixels, for a scale other than 1.
+///
+/// A rectangle and an image have their rectangle, corner radii and effects
+/// multiplied by `scale`. A glyph is **not** moved: its place stays in page
+/// units, because the glyph's image and its position come from
+/// `Fonts::glyph_image(glyph, scale)` and `GlyphPlacement::image_position`,
+/// which apply the scale themselves. Only its effects are multiplied.
+fn scaled_item(item: &DisplayItem, scale: f32) -> DisplayItem {
+    let mut item = item.clone();
+    match &mut item {
+        DisplayItem::Glyph(g) => {
+            if !g.effects().is_empty() {
+                let effects = scale_effects(g.effects(), scale);
+                *g.effects_mut() = effects;
+            }
+        }
+        DisplayItem::Rect(r) => {
+            r.rect.x *= scale;
+            r.rect.y *= scale;
+            r.rect.width *= scale;
+            r.rect.height *= scale;
+            for radius in &mut r.corner_radii {
+                *radius *= scale;
+            }
+            if !r.effects().is_empty() {
+                let effects = scale_effects(r.effects(), scale);
+                *r.effects_mut() = effects;
+            }
+        }
+        DisplayItem::Image(img) => {
+            img.rect.x *= scale;
+            img.rect.y *= scale;
+            img.rect.width *= scale;
+            img.rect.height *= scale;
+            img.corner_radius *= scale;
+            if !img.effects().is_empty() {
+                let effects = scale_effects(img.effects(), scale);
+                *img.effects_mut() = effects;
+            }
+        }
+        _ => {}
+    }
+    item
 }
 
 type ItemEffects = (
@@ -403,7 +597,13 @@ fn item_effects(item: &DisplayItem) -> ItemEffects {
     )
 }
 
-fn shift_item(item: &DisplayItem, dx: f32, dy: f32) -> DisplayItem {
+/// Move an item by `dx` and `dy` device pixels (a glyph's place is in page
+/// units, so it moves by those divided by `scale`).
+fn shift_item(item: &DisplayItem, dx: f32, dy: f32, scale: f32) -> DisplayItem {
+    let (dx, dy) = match item {
+        DisplayItem::Glyph(_) => (dx / scale, dy / scale),
+        _ => (dx, dy),
+    };
     let mut page = Page::new(0.0, 0.0);
     page.items.push(item.clone());
     page.translate(dx, dy);
@@ -559,7 +759,16 @@ impl Renderer {
         fonts: &Fonts,
         pixmap: &mut tiny_skia::PixmapMut<'_>,
         item: &DisplayItem,
+        scale: f32,
     ) {
+        // From here on the item is in device pixels (a glyph apart: see `scaled_item`).
+        let scaled;
+        let item = if scale == 1.0 {
+            item
+        } else {
+            scaled = scaled_item(item, scale);
+            &scaled
+        };
         let (shadows, transform, clip, filters, blend, mask_gradient, mask_image) =
             item_effects(item);
         let has_effects = !shadows.is_empty()
@@ -576,10 +785,10 @@ impl Renderer {
             }
         }
         if !has_effects {
-            self.draw_item_base(fonts, pixmap, item);
+            self.draw_item_base(fonts, pixmap, item, scale);
             return;
         }
-        let (bx, by, bw, bh) = item_box(item);
+        let (bx, by, bw, bh) = item_box(item, scale);
         // Shadows (under the item; inset shadows over it): the `box-shadow`s,
         // then the `drop-shadow()` filters, at most `MAX_SHADOWS_PER_ITEM`.
         let mut all_shadows: Vec<Shadow> = shadows.clone();
@@ -624,11 +833,11 @@ impl Renderer {
             tiny_skia::Pixmap::new(lw, lh)
         };
         let Some(mut layer) = layer else {
-            self.draw_item_base(fonts, pixmap, item);
+            self.draw_item_base(fonts, pixmap, item, scale);
             return;
         };
-        let shifted = shift_item(item, -ox, -oy);
-        self.draw_item_base(fonts, &mut layer.as_mut(), &shifted);
+        let shifted = shift_item(item, -ox, -oy, scale);
+        self.draw_item_base(fonts, &mut layer.as_mut(), &shifted, scale);
         let (lw_us, lh_us) = (lw as usize, lh as usize);
         let mut pixels = layer_pixels(&layer);
         // Image border-radius clip.
@@ -912,9 +1121,10 @@ impl Renderer {
         fonts: &Fonts,
         pixmap: &mut tiny_skia::PixmapMut<'_>,
         item: &DisplayItem,
+        scale: f32,
     ) {
         match item {
-            DisplayItem::Glyph(g) => self.draw_glyph(fonts, pixmap, g),
+            DisplayItem::Glyph(g) => self.draw_glyph(fonts, pixmap, g, scale),
             DisplayItem::Rect(r) => draw_rect(pixmap, r),
             DisplayItem::Image(img) => draw_image(pixmap, img),
             _ => {}
@@ -1297,7 +1507,7 @@ mod tests {
         };
         let render = |css: &str| {
             let (engine, page) = page_with_shadows(css);
-            let pixmap = Renderer::new().render(&page, engine.fonts()).unwrap();
+            let pixmap = Renderer::new().render(&page, engine.fonts(), 1.0).unwrap();
             pixmap.data().to_vec()
         };
         let eight = render(&shadows(8));
@@ -1314,7 +1524,7 @@ mod tests {
         let (engine, mut page) = page_with_shadows("6px 6px 4px 0 rgba(0,0,0,0.5)");
         let item = effect_rect(&page);
         let mut renderer = Renderer::new();
-        renderer.render(&page, engine.fonts()).unwrap();
+        renderer.render(&page, engine.fonts(), 1.0).unwrap();
         let once = renderer.effect_pixels;
         assert!(once > 0, "an item with a shadow spends nothing");
         assert!(once * 100 < MAX_PAGE_EFFECT_PIXELS, "{once}");
@@ -1322,10 +1532,10 @@ mod tests {
         let mut renderer = Renderer::new();
         renderer.effect_limit = once * 5 + once / 2;
         page.items = vec![item; 20];
-        renderer.render(&page, engine.fonts()).unwrap();
+        renderer.render(&page, engine.fonts(), 1.0).unwrap();
         assert_eq!(renderer.effect_pixels, once * 5);
         // the budget is the page's: the next page starts again from zero
-        renderer.render(&page, engine.fonts()).unwrap();
+        renderer.render(&page, engine.fonts(), 1.0).unwrap();
         assert_eq!(renderer.effect_pixels, once * 5);
         // the limit itself is 64 Mpx
         assert_eq!(Renderer::new().effect_limit, 64 * 1024 * 1024);
@@ -1341,7 +1551,7 @@ mod tests {
             .iter()
             .any(|i| matches!(i, DisplayItem::Rect(r) if !r.effects().backdrop_filter.is_empty())));
         let mut renderer = Renderer::new();
-        renderer.render(&page, engine.fonts()).unwrap();
+        renderer.render(&page, engine.fonts(), 1.0).unwrap();
         assert!(
             renderer.effect_pixels >= 10_000,
             "{}",
@@ -1349,7 +1559,7 @@ mod tests {
         );
         let mut renderer = Renderer::new();
         renderer.effect_limit = 1000;
-        renderer.render(&page, engine.fonts()).unwrap();
+        renderer.render(&page, engine.fonts(), 1.0).unwrap();
         assert_eq!(renderer.effect_pixels, 0);
     }
 
@@ -1362,7 +1572,7 @@ mod tests {
         let mut alone = page.clone();
         alone.items = vec![item.clone()];
         let pixmap = Renderer::new()
-            .render(&alone, engine.fonts())
+            .render(&alone, engine.fonts(), 1.0)
             .expect("render");
         let width = pixmap.width();
         let mut range: Option<(u32, u32)> = None;
@@ -1443,7 +1653,7 @@ mod tests {
         let mut renderer = Renderer::new();
         let fonts = hayate_kumihan::Engine::new().fonts().clone();
         let page = Page::new(16384.0, 16384.0);
-        let error = renderer.render(&page, &fonts).unwrap_err();
+        let error = renderer.render(&page, &fonts, 1.0).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::LimitExceeded);
     }
 
@@ -1452,7 +1662,7 @@ mod tests {
         let mut renderer = Renderer::new();
         let fonts = hayate_kumihan::Engine::new().fonts().clone();
         let page = Page::new(8.0, 4.0);
-        let pixmap = renderer.render(&page, &fonts).unwrap();
+        let pixmap = renderer.render(&page, &fonts, 1.0).unwrap();
         assert_eq!((pixmap.width(), pixmap.height()), (8, 4));
     }
 
@@ -1465,13 +1675,415 @@ mod tests {
         let page = &pages[0];
         let fonts = engine.fonts();
         let mut renderer = Renderer::new();
-        let expected = renderer.render(page, fonts).unwrap();
+        let expected = renderer.render(page, fonts, 1.0).unwrap();
         // A reused buffer that holds an older page is overdrawn fully.
         let mut buffer = tiny_skia::Pixmap::new(expected.width(), expected.height()).unwrap();
         buffer.fill(tiny_skia::Color::BLACK);
         renderer
-            .render_into(page, fonts, &mut buffer.as_mut())
+            .render_into(page, fonts, &mut buffer.as_mut(), 1.0)
             .unwrap();
         assert_eq!(buffer.data(), expected.data());
+    }
+
+    /// `factor` 倍の大きさの縦書きのページ。ページの大きさ・字の大きさ・余白と、本文の CSS の
+    /// 長さ（`css` の `{}` に `factor` 倍の px を入れる）を同じ倍にして、倍率 `factor` で描いた絵と
+    /// 比べる相手を作る。
+    fn page_scaled_by(body: &str, factor: f32) -> (hayate_kumihan::Engine, Page) {
+        use hayate_kumihan::{Book, Chapter, Engine, LayoutSettings};
+        let mut engine = Engine::builder().max_layout_threads(1).build();
+        let family = engine
+            .load_user_font_bytes(include_bytes!(
+                "../../kumihan/tests/fonts/HayateTestSerif.ttf"
+            ))
+            .expect("test font")
+            .families
+            .remove(0);
+        let mut chapter = Chapter::default();
+        chapter.href = "OEBPS/chap1.xhtml".to_string();
+        chapter.xhtml = format!("<html><body>{body}</body></html>");
+        chapter.linear = true;
+        let mut book = Book::default();
+        book.chapters = vec![chapter];
+        book.vertical = true;
+        let mut settings = LayoutSettings::default();
+        settings.page_width = 400.0 * factor;
+        settings.page_height = 600.0 * factor;
+        settings.margin = 40.0 * factor;
+        settings.font_size = 40.0 * factor;
+        settings.font_family = family;
+        let page = engine.layout(&book, &settings).expect("layout").remove(0);
+        (engine, page)
+    }
+
+    /// 四角と影・角の丸み・ぼかしだけのページ（字は除く）。
+    fn boxes_only(page: &mut Page) {
+        page.items
+            .retain(|item| matches!(item, DisplayItem::Rect(_) | DisplayItem::Image(_)));
+    }
+
+    #[test]
+    fn the_pixmap_is_the_page_times_the_scale_rounded_up() {
+        let fonts = hayate_kumihan::Engine::new().fonts().clone();
+        let size = |w: f32, h: f32, scale: f32| {
+            let pixmap = Renderer::new()
+                .render(&Page::new(w, h), &fonts, scale)
+                .unwrap();
+            (pixmap.width(), pixmap.height())
+        };
+        assert_eq!(size(600.0, 800.0, 1.0), (600, 800));
+        assert_eq!(size(600.0, 800.0, 1.25), (750, 1000));
+        assert_eq!(size(600.0, 800.0, 1.5), (900, 1200));
+        assert_eq!(size(600.0, 800.0, 2.0), (1200, 1600));
+        assert_eq!(size(600.0, 800.0, 3.0), (1800, 2400));
+        // A page that is not a whole number of device pixels has the next one.
+        assert_eq!(size(600.5, 800.0, 2.0), (1201, 1600));
+        assert_eq!(size(10.2, 10.0, 1.0), (11, 10));
+        // A product that is a whole number up to `f32` rounding does not get
+        // a column of pixels more: 1.1 and 0.1 are not exact in `f32`, and
+        // `1000 x 1.1` is 1100.00002 there.
+        assert_eq!(size(1000.0, 3000.0, 1.1), (1100, 3300));
+        assert_eq!(size(30.0, 3.0, 0.1), (3, 1));
+        assert_eq!(size(3.0, 3.0, 1.0 / 3.0), (1, 1));
+        // 1/3 of 600 is 200 whatever the rounding of the scale.
+        for scale in [1.0f32 / 3.0, 1.0 / 7.0, 0.7, 1.15, 1.35, 2.2, 2.75] {
+            let expected = (f64::from(600.0f32) * f64::from(scale) - 0.001).ceil() as u32;
+            assert_eq!(size(600.0, 4.0, scale).0, expected, "{scale}");
+        }
+    }
+
+    #[test]
+    fn a_scale_that_is_not_a_number_to_draw_at_is_an_error() {
+        let fonts = hayate_kumihan::Engine::new().fonts().clone();
+        let page = Page::new(8.0, 4.0);
+        let mut renderer = Renderer::new();
+        for scale in [
+            0.0,
+            -1.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            hayate_kumihan::MAX_SCALE * 1.01,
+            hayate_kumihan::MIN_SCALE * 0.99,
+            f32::MAX,
+        ] {
+            let error = renderer.render(&page, &fonts, scale).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{scale}");
+            let mut buffer = tiny_skia::Pixmap::new(8, 4).unwrap();
+            buffer.fill(tiny_skia::Color::BLACK);
+            let error = renderer
+                .render_into(&page, &fonts, &mut buffer.as_mut(), scale)
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{scale}");
+            assert!(
+                buffer
+                    .pixels()
+                    .iter()
+                    .all(|p| p.red() == 0 && p.alpha() == 255),
+                "the buffer was drawn on at {scale}"
+            );
+        }
+        // the ends of the range are scales
+        for scale in [hayate_kumihan::MIN_SCALE, 1.0, 16.0] {
+            renderer
+                .render(&Page::new(8.0, 4.0), &fonts, scale)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_page_that_is_too_large_only_after_the_scale_is_a_limit_error() {
+        let fonts = hayate_kumihan::Engine::new().fonts().clone();
+        let mut renderer = Renderer::new();
+        // 4000 x 4000 is 16 Mpx; at 3 it is 144 Mpx (and 12000 on a side), past the 64 Mpx.
+        let page = Page::new(4000.0, 4000.0);
+        let error = renderer.render(&page, &fonts, 3.0).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+        assert!(error.to_string().contains("12000x12000"), "{error}");
+        // The limit is 64 Mpi (8192 x 8192): a page of one pixel more is past it,
+        // at a scale of 1 and when it is made so by the scale.
+        let error = renderer
+            .render(&Page::new(8193.0, 8192.0), &fonts, 1.0)
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+        let error = renderer
+            .render(&Page::new(4097.0, 4096.0), &fonts, 2.0)
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+    }
+
+    /// 四角・影・ぼかし・角の丸みは、ページを `factor` 倍に組んだものを倍率 1 で描いた絵と、
+    /// ページを 1 倍に組んで倍率 `factor` で描いた絵が、1 画素も違わない。
+    #[test]
+    fn boxes_and_shadows_scale_like_a_page_laid_out_larger() {
+        let css = |f: u32| {
+            format!(
+                "<div style=\"width:{}px;height:{}px;background:#ccc;border-radius:{}px;\
+                 box-shadow:{}px {}px {}px {}px rgba(0,0,0,0.5)\">い</div>",
+                120 * f,
+                80 * f,
+                10 * f,
+                6 * f,
+                4 * f,
+                8 * f,
+                2 * f
+            )
+        };
+        for factor in [2u32, 3] {
+            let (engine1, mut small) = page_scaled_by(&css(1), 1.0);
+            let (engine2, mut large) = page_scaled_by(&css(factor), factor as f32);
+            boxes_only(&mut small);
+            boxes_only(&mut large);
+            assert!(
+                small
+                    .items
+                    .iter()
+                    .any(|i| matches!(i, DisplayItem::Rect(r) if !r.effects().shadow.is_empty())),
+                "no rectangle with a shadow"
+            );
+            let drawn_larger = Renderer::new()
+                .render(&small, engine1.fonts(), factor as f32)
+                .unwrap();
+            let laid_larger = Renderer::new()
+                .render(&large, engine2.fonts(), 1.0)
+                .unwrap();
+            assert_eq!(
+                (drawn_larger.width(), drawn_larger.height()),
+                (laid_larger.width(), laid_larger.height())
+            );
+            assert!(
+                drawn_larger.data() == laid_larger.data(),
+                "factor {factor}: a box drawn at a scale differs from one laid out that large"
+            );
+        }
+    }
+
+    /// 影以外の飾り（ぼかしの `filter`・`transform` の移動・`clip-path` の長さ）も倍率を掛ける。
+    #[test]
+    fn filters_transforms_and_clips_scale_with_the_page() {
+        let css = |f: u32| {
+            format!(
+                "<div style=\"width:{}px;height:{}px;background:#369;filter:blur({}px);\
+                 transform:translate({}px,{}px)\">い</div>\
+                 <div style=\"width:{}px;height:{}px;background:#936;\
+                 clip-path:inset({}px {}px {}px {}px)\">う</div>",
+                100 * f,
+                60 * f,
+                4 * f,
+                8 * f,
+                6 * f,
+                100 * f,
+                60 * f,
+                5 * f,
+                7 * f,
+                9 * f,
+                11 * f
+            )
+        };
+        let (engine1, mut small) = page_scaled_by(&css(1), 1.0);
+        let (engine2, mut large) = page_scaled_by(&css(2), 2.0);
+        boxes_only(&mut small);
+        boxes_only(&mut large);
+        let has = |page: &Page, f: &dyn Fn(&DisplayEffects) -> bool| {
+            page.items.iter().any(|i| f(i.effects()))
+        };
+        assert!(has(&small, &|e| !e.filter.is_empty()), "no blur filter");
+        assert!(has(&small, &|e| e.transform.is_some()), "no transform");
+        assert!(has(&small, &|e| e.clip.is_some()), "no clip path");
+        let drawn_larger = Renderer::new()
+            .render(&small, engine1.fonts(), 2.0)
+            .unwrap();
+        let laid_larger = Renderer::new()
+            .render(&large, engine2.fonts(), 1.0)
+            .unwrap();
+        assert!(
+            drawn_larger.data() == laid_larger.data(),
+            "a blur, a transform or a clip drawn at a scale differs from one laid out that large"
+        );
+    }
+
+    fn first_glyph_of(page: &Page) -> hayate_kumihan::GlyphPlacement {
+        page.items
+            .iter()
+            .find_map(|i| match i {
+                DisplayItem::Glyph(g) if g.role() == hayate_kumihan::display::GlyphRole::Base => {
+                    Some(g.clone())
+                }
+                _ => None,
+            })
+            .expect("a glyph")
+    }
+
+    /// 字の画像は拡大した画像ではなく、倍率を掛けた大きさで描いた画像。
+    /// 字の大きさ 20 を倍率 2 で描いた画像は、字の大きさ 40 を倍率 1 で描いた画像と同じ。
+    #[test]
+    fn a_glyph_is_drawn_at_the_scaled_size() {
+        let (engine20, page20) = page_scaled_by("<p>あHい</p>", 0.5);
+        let (engine40, page40) = page_scaled_by("<p>あHい</p>", 1.0);
+        let glyphs = |page: &Page| -> Vec<hayate_kumihan::GlyphPlacement> {
+            page.items
+                .iter()
+                .filter_map(|i| match i {
+                    DisplayItem::Glyph(g) => Some(g.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let (small, large) = (glyphs(&page20), glyphs(&page40));
+        assert_eq!(small.len(), large.len());
+        assert!(small.len() >= 3);
+        for (a, b) in small.iter().zip(&large) {
+            let drawn = engine20.fonts().glyph_image(a, 2.0);
+            let direct = engine40.fonts().glyph_image(b, 1.0);
+            assert_eq!(drawn.is_some(), direct.is_some(), "{:?}", a.source_char());
+            let (Some(drawn), Some(direct)) = (drawn, direct) else {
+                continue;
+            };
+            assert_eq!(drawn.scale(), 2.0);
+            assert_eq!(direct.scale(), 1.0);
+            assert_eq!(
+                (
+                    drawn.left,
+                    drawn.top,
+                    drawn.width,
+                    drawn.height,
+                    drawn.data()
+                ),
+                (
+                    direct.left,
+                    direct.top,
+                    direct.width,
+                    direct.height,
+                    direct.data()
+                ),
+                "{:?}",
+                a.source_char()
+            );
+        }
+    }
+
+    /// 倍率 1.25・1.5・2 で、字の画像と置く点の組が、倍率 1 の絵を倍にした所にある。
+    #[test]
+    fn the_image_and_its_position_go_together_at_every_scale() {
+        let (engine, page) = page_scaled_by("<p>あHい</p><p>Hello</p>", 1.0);
+        let fonts = engine.fonts();
+        let mut checked = 0;
+        for item in &page.items {
+            let DisplayItem::Glyph(g) = item else {
+                continue;
+            };
+            let Some(one) = fonts.glyph_image(g, 1.0) else {
+                continue;
+            };
+            let centre = |image: &hayate_kumihan::GlyphImage| {
+                let pos = g.image_position(image);
+                let (w, h) = if g.orientation() == GlyphOrientation::Sideways {
+                    (image.height as f32, image.width as f32)
+                } else {
+                    (image.width as f32, image.height as f32)
+                };
+                (pos.x + w / 2.0, pos.y + h / 2.0)
+            };
+            let (cx1, cy1) = centre(&one);
+            for scale in [1.25f32, 1.5, 2.0] {
+                let image = fonts.glyph_image(g, scale).expect("an image at the scale");
+                assert_eq!(image.scale(), scale);
+                let (cx, cy) = centre(&image);
+                // The centre of the image is where it was, times the scale, up to
+                // the rounding of the outline to pixels (a pixel or two).
+                assert!(
+                    (cx - cx1 * scale).abs() <= 2.0 && (cy - cy1 * scale).abs() <= 2.0,
+                    "{:?} at {scale}: ({cx}, {cy}) against ({}, {})",
+                    g.source_char(),
+                    cx1 * scale,
+                    cy1 * scale
+                );
+                // And the image is about `scale` times as large.
+                let ratio = image.width as f32 / one.width as f32;
+                assert!(
+                    (ratio - scale).abs() < 0.35,
+                    "{:?} at {scale}: width {} against {}",
+                    g.source_char(),
+                    image.width,
+                    one.width
+                );
+            }
+            checked += 1;
+        }
+        assert!(checked >= 6, "{checked}");
+    }
+
+    /// 当たり判定の座標は倍率で割ると、倍率 1 のときの座標に戻る。
+    #[test]
+    fn a_point_on_the_pixmap_divided_by_the_scale_finds_the_same_glyph() {
+        let (engine, page) = page_scaled_by("<p>あいうえおかきくけこ</p>", 1.0);
+        let fonts = engine.fonts();
+        for scale in [1.25f32, 1.5, 2.0] {
+            let mut checked = 0;
+            for item in &page.items {
+                let DisplayItem::Glyph(g) = item else {
+                    continue;
+                };
+                let Some(image) = fonts.glyph_image(g, scale) else {
+                    continue;
+                };
+                // The middle of the glyph's image on the pixmap, as a click.
+                let pos = g.image_position(&image);
+                let (px, py) = (
+                    pos.x + image.width as f32 / 2.0,
+                    pos.y + image.height as f32 / 2.0,
+                );
+                let offset = page
+                    .caret_offset_at_point(px / scale, py / scale)
+                    .expect("a caret");
+                let range = g.text_range();
+                assert!(
+                    offset >= range.start && offset <= range.end,
+                    "{:?} at {scale}: {offset:?} not in {range:?}",
+                    g.source_char()
+                );
+                // The page's own answer is the same for the unscaled point of the cell.
+                let cell = g.cell();
+                let at_one = page
+                    .caret_offset_at_point(cell.x + cell.width / 2.0, cell.y + cell.height / 2.0)
+                    .expect("a caret");
+                assert!(at_one >= range.start && at_one <= range.end);
+                checked += 1;
+            }
+            assert!(checked >= 8, "{checked}");
+        }
+    }
+
+    /// 倍率 2 で描くと、ページの大きさを倍にして組んだものを倍率 1 で描いた絵に近い
+    /// （字の位置が 1 画素か 2 画素ずれる程度で、墨のある所は同じ）。
+    #[test]
+    fn a_page_drawn_at_two_is_close_to_one_laid_out_twice_as_large() {
+        let (engine1, small) = page_scaled_by("<p>東京の朝は早い。</p><p>Hello, world.</p>", 1.0);
+        let (engine2, large) = page_scaled_by("<p>東京の朝は早い。</p><p>Hello, world.</p>", 2.0);
+        let drawn = Renderer::new()
+            .render(&small, engine1.fonts(), 2.0)
+            .unwrap();
+        let laid = Renderer::new()
+            .render(&large, engine2.fonts(), 1.0)
+            .unwrap();
+        assert_eq!(
+            (drawn.width(), drawn.height()),
+            (laid.width(), laid.height())
+        );
+        let ink = |p: &tiny_skia::Pixmap| p.pixels().iter().filter(|p| p.red() < 128).count();
+        let (a, b) = (ink(&drawn) as f32, ink(&laid) as f32);
+        assert!(
+            a > 1000.0 && (a - b).abs() / b < 0.03,
+            "ink {a} against {b}"
+        );
+        // The same glyphs are placed at the same places: the first glyph's image
+        // is at the doubled position, to a pixel.
+        let (g1, g2) = (first_glyph_of(&small), first_glyph_of(&large));
+        let one = engine1.fonts().glyph_image(&g1, 2.0).unwrap();
+        let two = engine2.fonts().glyph_image(&g2, 1.0).unwrap();
+        let (p1, p2) = (g1.image_position(&one), g2.image_position(&two));
+        assert!(
+            (p1.x - p2.x).abs() <= 1.0 && (p1.y - p2.y).abs() <= 1.0,
+            "{p1:?} {p2:?}"
+        );
     }
 }

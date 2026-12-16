@@ -34,6 +34,9 @@ pub enum ErrorKind {
     /// A panic inside the library was caught at a public entry
     /// point and turned into this error.
     Panicked,
+    /// An argument has a value that is never valid, such as a drawing scale
+    /// that is zero, negative, not a number or far outside the supported range.
+    InvalidInput,
 }
 
 /// The error of every fallible public function that opens, lays out

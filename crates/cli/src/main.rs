@@ -1,8 +1,14 @@
 //! PNG-output CLI for checking hayate-kumihan layout.
-//! Usage: `hayate-kumihan-cli <epub> <out.png> [page] [--horizontal|--vertical] [--threads N]`
+//! Usage: `hayate-kumihan-cli <epub> <out.png> [page] [--horizontal|--vertical] [--threads N] [--scale S]`
 //! With `--fixed`, `page` selects a fixed-layout spread
 //! (cover alone, then pairs) rendered from the display list
 //! `fixed_layout_spread_page` builds for that one spread, at twice the page width.
+//!
+//! The layout is in CSS pixels: the page, the font size and the margin are the
+//! library's defaults (or the sizes of `--preset`), whatever `--scale` is.
+//! `--scale S` (default 1) is the number of device pixels for one CSS pixel
+//! that the PNG is drawn at, so `--scale 2` writes a PNG twice as wide and as
+//! high as the default, with the same page breaks.
 
 use hayate_kumihan::fixed_layout::{fixed_layout_spread_page, fixed_layout_spreads};
 use hayate_kumihan::search::{search_book, search_highlights};
@@ -60,6 +66,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             entry.char_offset
         );
     }
+    let scale: f32 = match args.iter().position(|a| a == "--scale") {
+        Some(pos) => args
+            .get(pos + 1)
+            .and_then(|v| v.parse().ok())
+            .ok_or("--scale needs a number, such as 1.5")?,
+        None => 1.0,
+    };
     let mut settings = LayoutSettings::default();
     settings.writing_mode = writing_mode;
     let mut highlights: Vec<Highlight> = Vec::new();
@@ -168,7 +181,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut renderer = Renderer::new();
-    let pixmap = renderer.render(page_data, engine.fonts())?;
+    let pixmap = renderer.render(page_data, engine.fonts(), scale)?;
     pixmap.save_png(&out_path)?;
     println!("wrote {}", out_path.display());
     Ok(())
@@ -182,13 +195,14 @@ const THEMES: [(&str, [u8; 3], [u8; 3]); 4] = [
     ("black", [204, 204, 204], [0, 0, 0]),
 ];
 
-/// Size sets for `--preset`: name, font size, line pitch as a multiple of the
-/// font size, and margin. Lengths are for a 1200px-wide page and scale with the page.
+/// Size sets for `--preset`: name, font size in CSS pixels, line pitch as a
+/// multiple of the font size, and margin in CSS pixels. `standard` is the
+/// library's default.
 const TYPOGRAPHY: [(&str, f32, f32, f32); 4] = [
-    ("small", 34.0, 1.8, 72.0),
-    ("standard", 42.0, 1.9, 90.0),
-    ("large", 52.0, 1.9, 96.0),
-    ("extra-large", 64.0, 2.0, 108.0),
+    ("small", 17.0, 1.8, 36.0),
+    ("standard", 21.0, 1.9, 45.0),
+    ("large", 26.0, 1.9, 48.0),
+    ("extra-large", 32.0, 2.0, 54.0),
 ];
 
 /// Apply the theme called `name` (case-insensitive), overriding the book's own
@@ -205,8 +219,9 @@ fn apply_theme(name: &str, settings: &mut LayoutSettings) -> bool {
     true
 }
 
-/// Apply the size set called `name` (case-insensitive), scaled by the page width
-/// against 1200px. Returns `false` when there is no such set.
+/// Apply the size set called `name` (case-insensitive). The lengths are CSS
+/// pixels and do not depend on the page width or on `--scale`. Returns `false`
+/// when there is no such set.
 fn apply_typography(name: &str, settings: &mut LayoutSettings) -> bool {
     let name = name.to_ascii_lowercase();
     let Some(&(_, font_size, line_pitch_ratio, margin)) =
@@ -214,10 +229,9 @@ fn apply_typography(name: &str, settings: &mut LayoutSettings) -> bool {
     else {
         return false;
     };
-    let scale = (settings.page_width / 1200.0).clamp(0.25, 4.0);
-    settings.font_size = font_size * scale;
-    settings.line_pitch = Some(settings.font_size * line_pitch_ratio);
-    settings.margin = margin * scale;
+    settings.font_size = font_size;
+    settings.line_pitch = Some(font_size * line_pitch_ratio);
+    settings.margin = margin;
     true
 }
 
@@ -244,25 +258,26 @@ mod tests {
     }
 
     #[test]
-    fn size_names_and_values_scale_with_the_page_width() {
+    fn size_names_and_values_are_css_pixels() {
         let mut settings = LayoutSettings::default();
-        settings.page_width = 600.0;
         assert!(apply_typography("Extra-Large", &mut settings));
         assert_eq!(settings.font_size, 32.0);
         assert_eq!(settings.line_pitch, Some(64.0));
         assert_eq!(settings.margin, 54.0);
-        settings.page_width = 1200.0;
         assert!(apply_typography("small", &mut settings));
-        assert_eq!(settings.font_size, 34.0);
-        assert_eq!(settings.line_pitch, Some(34.0 * 1.8));
-        assert_eq!(settings.margin, 72.0);
-        // The scale stops at a quarter and at four times the reference width.
+        assert_eq!(settings.font_size, 17.0);
+        assert_eq!(settings.line_pitch, Some(17.0 * 1.8));
+        assert_eq!(settings.margin, 36.0);
+        // The page width does not change them.
         settings.page_width = 100.0;
-        assert!(apply_typography("standard", &mut settings));
-        assert_eq!(settings.font_size, 42.0 * 0.25);
-        settings.page_width = 100_000.0;
         assert!(apply_typography("large", &mut settings));
-        assert_eq!(settings.font_size, 52.0 * 4.0);
+        assert_eq!(settings.font_size, 26.0);
+        assert_eq!(settings.margin, 48.0);
+        // `standard` is the library's default.
+        let mut standard = LayoutSettings::default();
+        assert!(apply_typography("standard", &mut standard));
+        assert_eq!(standard.font_size, LayoutSettings::default().font_size);
+        assert_eq!(standard.margin, LayoutSettings::default().margin);
         let before = settings.font_size;
         assert!(!apply_typography("huge", &mut settings));
         assert_eq!(settings.font_size, before);

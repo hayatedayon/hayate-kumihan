@@ -90,7 +90,8 @@ def main() -> None:
 
         def draw(book: str, page: int, theme: str) -> Path:
             png = tmp / f"{book}-{page}-{theme}.png"
-            cmd = [str(args.cli), str(tmp / f"{book}.epub"), str(png), str(page)] + (["--dark"] if theme == "dark" else [])
+            # 組版は CSS の px（既定は 600x800）で、`--scale 2` で 1200x1600 の画像にする
+            cmd = [str(args.cli), str(tmp / f"{book}.epub"), str(png), str(page), "--scale", "2"] + (["--dark"] if theme == "dark" else [])
             subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
             return png
 

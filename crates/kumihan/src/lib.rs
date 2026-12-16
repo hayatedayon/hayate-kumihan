@@ -18,6 +18,12 @@
 //!    renderer of your own turns each glyph into an image with
 //!    [`Fonts::glyph_image`] (or reads the font file with
 //!    [`Fonts::font_data`]) using the [`Fonts`] of [`Engine::fonts`].
+//!    The lengths of a page are CSS pixels, whatever the screen is: a screen
+//!    with more pixels draws the same page at a **scale**
+//!    (`Renderer::render(page, fonts, scale)`, [`Fonts::glyph_image`]). The
+//!    scale is applied when the page is drawn and nowhere else: do not
+//!    multiply the lengths of [`LayoutSettings`] by it, and divide a point of
+//!    the screen by it before you ask the page what is there.
 //! 4. **Remember where the reader is** with a [`BookPosition`], which does
 //!    not depend on the page size or the font size, and save it as an EPUB CFI
 //!    ([`cfi`]).
@@ -222,7 +228,10 @@ pub use display::{
     DisplayItem, GlyphPlacement, ImageHandle, ImagePlacement, LinkArea, Page, Rect, RectPlacement,
 };
 pub use error::{Error, ErrorKind, Result};
-pub use fonts::{FontData, FontId, FontWeight, Fonts, GlyphFlags, GlyphImage, GlyphImageKind};
+pub use fonts::{
+    FontData, FontId, FontWeight, Fonts, GlyphFlags, GlyphImage, GlyphImageKind, MAX_SCALE,
+    MIN_SCALE,
+};
 pub use formats::Format;
 pub use limits::{EngineStats, Limits};
 pub use location::{BookPosition, CharOffset, TextRange, Utf16Offset};
@@ -311,15 +320,32 @@ pub enum ScrollMode {
     Stacked,
 }
 
-/// Layout parameters. Lengths are abstract pixels in page space.
+/// Layout parameters.
+///
+/// A length is in page units, and one page unit is one CSS pixel: a font size
+/// of 21 is what `font-size: 21px` means in a book's style sheet, and the
+/// default page, 600 x 800, is the size of a small e-reader screen. The
+/// settings describe the page, not the screen it is shown on. A screen that
+/// has more pixels than that **does not change these numbers**: the page is
+/// laid out once, and the renderer multiplies it by a scale when it draws (see
+/// `Renderer::render` in `hayate-kumihan-render-tiny-skia`, and
+/// [`Fonts::glyph_image`]). Do not multiply a length here by the scale as
+/// well; the page would be laid out for a larger screen and then drawn larger
+/// again, and the page breaks would change with the screen.
+///
+/// The default is a page of 600 x 800 with a font size of 21 and a margin of
+/// 45: half of each length of the earlier default (1200 x 1600, 42 and 90), so
+/// the proportions of the page and the number of characters in a line stay the
+/// same.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct LayoutSettings {
-    /// Page width in page units.
+    /// Page width in page units (CSS pixels). The default is 600.
     pub page_width: f32,
-    /// Page height in page units.
+    /// Page height in page units (CSS pixels). The default is 800.
     pub page_height: f32,
-    /// Margin on every side, unless a per-side override is set.
+    /// Margin on every side in page units, unless a per-side override is set.
+    /// The default is 45.
     pub margin: f32,
     /// Per-side margin overrides; `None` uses `margin`.
     pub margin_top: Option<f32>,
@@ -339,7 +365,8 @@ pub struct LayoutSettings {
     /// area is longer, the excess is added evenly to both
     /// inline-axis margins, centring the text block.
     pub max_line_length: Option<f32>,
-    /// Base font size; CSS `font-size` in em/% resolves against this.
+    /// Base font size in page units; CSS `font-size` in em/% resolves against
+    /// this. The default is 21.
     pub font_size: f32,
     /// Font family name. The default is `Noto Serif CJK JP`; where no font of the name is installed, the engine falls back to another font, and the page breaks then differ from a machine that has it.
     pub font_family: String,
@@ -470,9 +497,9 @@ impl Highlight {
 impl Default for LayoutSettings {
     fn default() -> Self {
         Self {
-            page_width: 1200.0,
-            page_height: 1600.0,
-            margin: 90.0,
+            page_width: 600.0,
+            page_height: 800.0,
+            margin: 45.0,
             margin_top: None,
             margin_right: None,
             margin_bottom: None,
@@ -480,7 +507,7 @@ impl Default for LayoutSettings {
             gutter: 0.0,
             page_side: PageSide::Single,
             max_line_length: None,
-            font_size: 42.0,
+            font_size: 21.0,
             font_family: "Noto Serif CJK JP".to_string(),
             line_pitch: None,
             ruby_scale: 0.5,
@@ -1692,7 +1719,7 @@ impl Engine {
     }
 
     /// The engine's fonts, to hand to a renderer
-    /// (`Renderer::render(page, engine.fonts())`). Clone the result
+    /// (`Renderer::render(page, engine.fonts(), 1.0)`). Clone the result
     /// to give it to another thread.
     pub fn fonts(&self) -> &Fonts {
         &self.fonts
@@ -1961,6 +1988,20 @@ fn merge_scroll_pages(
     merged
 }
 
+/// The settings that were the default before the default became the size of
+/// CSS pixels (a page of 1200 x 1600, a font size of 42 and a margin of 90).
+/// A test that checks a position by its number in that page keeps them.
+#[cfg(test)]
+fn earlier_default_settings() -> LayoutSettings {
+    LayoutSettings {
+        page_width: 1200.0,
+        page_height: 1600.0,
+        margin: 90.0,
+        font_size: 42.0,
+        ..LayoutSettings::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2128,7 +2169,7 @@ mod tests {
             writing_mode: Some(WritingMode::Horizontal),
             margin: 50.0,
             margin_left: Some(300.0),
-            ..LayoutSettings::default()
+            ..earlier_default_settings()
         };
         let pages = engine.layout(&book, &settings).unwrap();
         assert_eq!(pages[0].width, settings.page_width);
@@ -2142,7 +2183,7 @@ mod tests {
             writing_mode: Some(WritingMode::Horizontal),
             margin: 50.0,
             max_line_length: Some(400.0),
-            ..LayoutSettings::default()
+            ..earlier_default_settings()
         };
         let pages = engine.layout(&book, &settings).unwrap();
         let bounds = glyph_bounds(&pages);
@@ -2154,7 +2195,7 @@ mod tests {
             margin: 50.0,
             gutter: 200.0,
             page_side: PageSide::Right,
-            ..LayoutSettings::default()
+            ..earlier_default_settings()
         };
         let pages = engine.layout(&book, &settings).unwrap();
         assert!(
@@ -4945,7 +4986,7 @@ mod layout_tests {
             true,
         );
         let mut engine = Engine::new();
-        let settings = LayoutSettings::default();
+        let settings = earlier_default_settings();
         let pages = engine.layout_chapter(&book1, 0, &settings).unwrap();
         let glyphs: Vec<&GlyphPlacement> = pages[0]
             .items

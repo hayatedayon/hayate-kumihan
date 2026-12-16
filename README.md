@@ -52,12 +52,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let pages = engine.layout(&book, &LayoutSettings::default())?;
     let mut renderer = Renderer::new();
-    let pixmap = renderer.render(&pages[0], engine.fonts())?;
+    let pixmap = renderer.render(&pages[0], engine.fonts(), 1.0)?;
     pixmap.save_png("page.png")?;
     Ok(())
 }
 ```
 
+`render` の第 3 引数は倍率で、ページの 1 CSS px を何画素で描くかを表します。
+`LayoutSettings` の長さはどの画面でも CSS の px のままで、画素の多い画面では、この倍率だけを上げて、設定の長さには掛けません。
+既定の設定は、ページが 600×800、字の大きさが 21、余白が 45 です。
 クレートはまだ crates.io に公開していないので、`cargo add` では入りません。
 フォントは OS のものを使い、`load_user_font_file` で足せます。
 フォントが 1 つも無い環境では、組版に入らず、`layout` が `ErrorKind::NoFonts` のエラーを返します。

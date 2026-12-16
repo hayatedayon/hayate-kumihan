@@ -4,6 +4,14 @@
 //! same abstract pixel used by [`crate::LayoutSettings`]. A renderer
 //! (tiny-skia, Slint, wgpu, ...) consumes a [`Page`] plus the
 //! fonts ([`crate::Fonts`]) owned by [`crate::Engine`] and rasterises glyphs.
+//!
+//! The unit is the CSS pixel, and a page is not tied to a screen's density:
+//! a renderer draws it at a scale (device pixels per page unit) of its own,
+//! which is **not** applied to the numbers here. Everything that answers
+//! "where on the page" ([`Page::image_at_point`], [`Page::caret_offset_at_point`],
+//! the rectangles of [`LinkArea`]) takes and gives page units, so a point that
+//! comes from a device (a click, a touch) is divided by the scale before it is
+//! used, and a rectangle is multiplied by the scale to draw it.
 
 use std::sync::Arc;
 
@@ -126,7 +134,7 @@ impl Page {
     /// origin, then translate by (`dx`, `dy`). Glyph font sizes
     /// and shadow offsets scale too; `transform` effects are
     /// about each item's centre and need no change.
-    pub fn scale_translate(&mut self, scale: f32, dx: f32, dy: f32) {
+    pub(crate) fn scale_translate(&mut self, scale: f32, dx: f32, dy: f32) {
         fn scale_effects(effects: &mut Option<Arc<DisplayEffects>>, scale: f32) {
             if let Some(effects) = effects {
                 let effects = Arc::make_mut(effects);
@@ -584,7 +592,14 @@ impl GlyphPlacement {
     }
 
     /// Where to put the top-left corner of the glyph's image (from
-    /// [`crate::Fonts::glyph_image`]) on the page.
+    /// [`crate::Fonts::glyph_image`]) on the page, in device pixels.
+    ///
+    /// The image remembers the scale it was drawn at, and the point is the
+    /// glyph's place on the page multiplied by that scale, so the image and the
+    /// point always agree and a scale cannot be passed twice or mixed up. The
+    /// other rules below hold in page units and carry over to device pixels
+    /// unchanged. To find the glyph again from a point in device pixels (a
+    /// click), divide the point by the scale first.
     ///
     /// An upright glyph's baseline lies `0.88` of the font size below the top
     /// of its cell, and the image sits `left` right of the cell's left edge.
@@ -596,17 +611,20 @@ impl GlyphPlacement {
     /// returned for a sideways glyph is the top-left corner of the image
     /// after it has been turned.
     pub fn image_position(&self, image: &crate::GlyphImage) -> Point {
+        let scale = image.scale();
+        let (x, y) = (self.x * scale, self.y * scale);
+        let (cell_w, cell_h) = (self.cell_w * scale, self.cell_h * scale);
+        let font_size = self.font_size * scale;
         if self.rotate_cw {
-            let baseline_x =
-                self.x + (self.cell_w + self.font_size) / 2.0 - self.font_size * BASELINE_RATIO;
+            let baseline_x = x + (cell_w + font_size) / 2.0 - font_size * BASELINE_RATIO;
             Point {
                 x: baseline_x + image.top as f32 - image.height as f32,
-                y: self.y + (self.cell_h - image.width as f32) / 2.0,
+                y: y + (cell_h - image.width as f32) / 2.0,
             }
         } else {
-            let baseline = self.y + self.font_size * BASELINE_RATIO;
+            let baseline = y + font_size * BASELINE_RATIO;
             Point {
-                x: self.x + image.left as f32,
+                x: x + image.left as f32,
                 y: baseline - image.top as f32,
             }
         }

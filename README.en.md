@@ -52,12 +52,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let pages = engine.layout(&book, &LayoutSettings::default())?;
     let mut renderer = Renderer::new();
-    let pixmap = renderer.render(&pages[0], engine.fonts())?;
+    let pixmap = renderer.render(&pages[0], engine.fonts(), 1.0)?;
     pixmap.save_png("page.png")?;
     Ok(())
 }
 ```
 
+The third argument of `render` is the scale, the number of pixels in which one CSS px of the page is drawn.
+The lengths of `LayoutSettings` stay in CSS px on every screen, and on a screen with more pixels you raise only this scale and do not multiply the lengths of the settings by it.
+The default settings are a page of 600×800, a font size of 21 and a margin of 45.
 The crates are not published on crates.io yet, so `cargo add` cannot install them.
 The library uses the fonts of the OS, and you can add more with `load_user_font_file`.
 In an environment with no fonts at all, it skips typesetting and `layout` returns an `ErrorKind::NoFonts` error.

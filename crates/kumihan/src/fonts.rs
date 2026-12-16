@@ -115,7 +115,25 @@ pub enum GlyphImageKind {
     Color,
 }
 
+/// The smallest drawing scale [`Fonts::glyph_image`] accepts (and a renderer
+/// should accept): 1/64.
+pub const MIN_SCALE: f32 = 1.0 / 64.0;
+/// The largest drawing scale [`Fonts::glyph_image`] accepts (and a renderer
+/// should accept): 64.
+pub const MAX_SCALE: f32 = 64.0;
+
+/// Whether `scale` is a drawing scale: a finite number from [`MIN_SCALE`] to
+/// [`MAX_SCALE`].
+pub(crate) fn is_valid_scale(scale: f32) -> bool {
+    (MIN_SCALE..=MAX_SCALE).contains(&scale)
+}
+
 /// The image of a glyph, from [`Fonts::glyph_image`].
+///
+/// The pixels are in device pixels: the image was drawn at the scale that was
+/// given to [`Fonts::glyph_image`], which [`GlyphImage::scale`] returns, and
+/// [`GlyphPlacement::image_position`](crate::GlyphPlacement::image_position)
+/// uses the same scale to say where the image goes.
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub struct GlyphImage {
@@ -132,9 +150,18 @@ pub struct GlyphImage {
     // Not public, so that how the pixels are kept (copied for each call, or
     // shared with a cache) can change without changing this API.
     data: Vec<u8>,
+    // The bits of the scale the image was drawn at (`f32` is not `Eq`). Not
+    // public, so that it cannot be changed to a value the pixels were not
+    // drawn at.
+    scale_bits: u32,
 }
 
 impl GlyphImage {
+    /// The scale the image was drawn at: device pixels per page unit.
+    pub fn scale(&self) -> f32 {
+        f32::from_bits(self.scale_bits)
+    }
+
     /// The pixels: `width * height` bytes for `Mask` and
     /// `width * height * 4` bytes (RGBA) for `Color`, row by row from the
     /// top.
@@ -336,24 +363,41 @@ impl Fonts {
         self.shared.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The image of one glyph (remembered inside for the next call).
+    /// The image of one glyph drawn at `scale` device pixels per page unit
+    /// (remembered inside for the next call).
     ///
-    /// Returns `None` when the font is not in these `Fonts`, when the glyph
+    /// A page is laid out in page units (CSS pixels), and `scale` is what a
+    /// renderer multiplies them by to get device pixels: `1.0` draws the glyph
+    /// at its font size in pixels, `2.0` at twice that. The glyph is drawn at
+    /// the scaled size, not drawn at one size and stretched, so a larger scale
+    /// gives a sharper image. Put the image on the page at
+    /// [`GlyphPlacement::image_position`](crate::GlyphPlacement::image_position),
+    /// which uses the scale kept in the image.
+    ///
+    /// Returns `None` when `scale` is not a number from [`MIN_SCALE`] to
+    /// [`MAX_SCALE`], when the font is not in these `Fonts`, when the glyph
     /// is empty (a space), for sub-pixel images, which Hayate Kumihan does
     /// not use, and when the image would have more than 16 Mpx (a glyph as
     /// large as that is not worth drawing, and its bitmap alone would take
     /// 16 MB to 64 MB). A renderer skips a glyph that has no image.
-    pub fn glyph_image(&self, glyph: &GlyphPlacement) -> Option<GlyphImage> {
+    pub fn glyph_image(&self, glyph: &GlyphPlacement, scale: f32) -> Option<GlyphImage> {
+        if !is_valid_scale(scale) {
+            return None;
+        }
         // The font code is given sizes and glyph numbers that a book chose; a
         // panic in it is an empty glyph, not a crashed renderer.
-        crate::book::guarded_default(|| self.glyph_image_unguarded(glyph))
+        crate::book::guarded_default(|| self.glyph_image_unguarded(glyph, scale))
     }
 
-    fn glyph_image_unguarded(&self, glyph: &GlyphPlacement) -> Option<GlyphImage> {
+    fn glyph_image_unguarded(&self, glyph: &GlyphPlacement, scale: f32) -> Option<GlyphImage> {
+        let device_size = glyph.font_size * scale;
+        if !device_size.is_finite() {
+            return None;
+        }
         let (key, _, _) = CacheKey::new(
             glyph.font_id.0,
             glyph.glyph_id,
-            glyph.font_size,
+            device_size,
             (0.0, 0.0),
             cosmic_text::fontdb::Weight(glyph.weight.0),
             glyph.flags.to_cache_key_flags(),
@@ -365,7 +409,10 @@ impl Fonts {
             glyphs,
         } = &mut *state;
         if let Some(image) = glyphs.images.get(&key) {
-            return image.clone();
+            return image.clone().map(|image| GlyphImage {
+                scale_bits: scale.to_bits(),
+                ..image
+            });
         }
         #[cfg(test)]
         crate::book::fault::check("glyph");
@@ -400,6 +447,7 @@ impl Fonts {
                     width: image.placement.width,
                     height: image.placement.height,
                     data: image.data,
+                    scale_bits: scale.to_bits(),
                 })
             });
         glyphs.insert(key, image.clone());
@@ -544,7 +592,7 @@ mod tests {
         let mut masks = 0;
         for item in pages.iter().flat_map(|page| &page.items) {
             if let DisplayItem::Glyph(g) = item {
-                if let Some(image) = fonts.glyph_image(g) {
+                if let Some(image) = fonts.glyph_image(g, 1.0) {
                     let pixel = if image.kind == GlyphImageKind::Color {
                         4
                     } else {
@@ -580,7 +628,7 @@ mod tests {
         let sized = |size: f32| {
             let mut g = glyph.clone();
             g.font_size = size;
-            fonts.glyph_image(&g)
+            fonts.glyph_image(&g, 1.0)
         };
         let image = sized(200.0).expect("a glyph of 200 px is drawn");
         assert!(u64::from(image.width) * u64::from(image.height) < MAX_GLYPH_PIXELS);
@@ -649,6 +697,7 @@ mod tests {
             width: bytes as u32,
             height: 1,
             data: vec![1; bytes],
+            scale_bits: 1.0f32.to_bits(),
         })
     }
 
@@ -698,7 +747,7 @@ mod tests {
         let fonts = engine.fonts().clone();
         for item in pages.iter().flat_map(|page| &page.items) {
             if let DisplayItem::Glyph(g) = item {
-                let _ = fonts.glyph_image(g);
+                let _ = fonts.glyph_image(g, 1.0);
             }
         }
         let stats = engine.stats();
@@ -707,6 +756,120 @@ mod tests {
         fonts.clear_glyph_cache();
         let stats = engine.stats();
         assert_eq!((stats.glyph_cache_images, stats.glyph_cache_bytes), (0, 0));
+    }
+
+    #[test]
+    fn a_scale_that_is_not_a_scale_gives_no_image() {
+        use crate::display::DisplayItem;
+        use crate::{Book, Engine, LayoutSettings};
+        let mut engine = Engine::new();
+        let book = Book::from_html("<p>Hello</p>", "t").unwrap();
+        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+        let glyph = pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .find_map(|item| match item {
+                DisplayItem::Glyph(g) if g.ch == 'H' => Some(g.clone()),
+                _ => None,
+            })
+            .expect("a glyph");
+        let fonts = engine.fonts();
+        for scale in [
+            0.0,
+            -1.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MAX,
+            MAX_SCALE * 1.01,
+            MIN_SCALE * 0.99,
+        ] {
+            assert!(fonts.glyph_image(&glyph, scale).is_none(), "{scale}");
+        }
+        // Nothing was remembered for them.
+        assert_eq!(engine.stats().glyph_cache_images, 0);
+        for scale in [MIN_SCALE, 0.5, 1.0, 1.25, 1.5, 2.0, 3.0, MAX_SCALE] {
+            if let Some(image) = fonts.glyph_image(&glyph, scale) {
+                assert_eq!(image.scale(), scale);
+            }
+        }
+    }
+
+    /// The same size of glyph is one image whichever way the size is reached: a
+    /// font size of 20 at the scale 2 and a font size of 40 at the scale 1 share
+    /// an entry, and each call is given the scale it asked for.
+    #[test]
+    fn glyphs_of_one_device_size_share_an_image_and_each_has_its_scale() {
+        use crate::display::DisplayItem;
+        use crate::{Book, Engine, LayoutSettings};
+        let mut engine = Engine::new();
+        let book = Book::from_html("<p>Hello</p>", "t").unwrap();
+        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+        let glyph = pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .find_map(|item| match item {
+                DisplayItem::Glyph(g) if g.ch == 'H' => Some(g.clone()),
+                _ => None,
+            })
+            .expect("a glyph");
+        let fonts = engine.fonts();
+        let mut small = glyph.clone();
+        small.font_size = glyph.font_size / 2.0;
+        let twice = fonts.glyph_image(&small, 2.0).expect("an image");
+        let after_one = engine.stats().glyph_cache_images;
+        let once = fonts.glyph_image(&glyph, 1.0).expect("an image");
+        assert_eq!(engine.stats().glyph_cache_images, after_one, "one entry");
+        assert_eq!((twice.scale(), once.scale()), (2.0, 1.0));
+        assert_eq!(twice.data(), once.data());
+        // and again, from the cache, the scale is the one asked for
+        assert_eq!(fonts.glyph_image(&small, 2.0).unwrap().scale(), 2.0);
+        assert_eq!(fonts.glyph_image(&glyph, 1.0).unwrap().scale(), 1.0);
+    }
+
+    /// Drawing the same page at two scales over and over keeps the images of
+    /// those two scales and no more, and drawing at many scales stays under
+    /// the ceiling of the cache.
+    #[test]
+    fn alternating_scales_do_not_grow_the_glyph_cache() {
+        use crate::display::DisplayItem;
+        use crate::{Book, Engine, LayoutSettings};
+        let mut engine = Engine::new();
+        let book = Book::from_html("<p>Hello, world. 東京の朝は早い。</p>", "t").unwrap();
+        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+        let fonts = engine.fonts().clone();
+        let draw_all = |scale: f32| {
+            for item in pages.iter().flat_map(|page| &page.items) {
+                if let DisplayItem::Glyph(g) = item {
+                    let _ = fonts.glyph_image(g, scale);
+                }
+            }
+        };
+        draw_all(1.0);
+        draw_all(2.0);
+        let settled = engine.stats();
+        assert!(settled.glyph_cache_images >= 16, "{settled:?}");
+        for _ in 0..400 {
+            draw_all(1.0);
+            draw_all(2.0);
+        }
+        let after = engine.stats();
+        assert_eq!(
+            (after.glyph_cache_images, after.glyph_cache_bytes),
+            (settled.glyph_cache_images, settled.glyph_cache_bytes),
+            "the cache grew while two scales alternated"
+        );
+        // Many different scales: more images, never past the ceiling.
+        for i in 0..300 {
+            draw_all(1.0 + i as f32 * 0.01);
+        }
+        let many = engine.stats();
+        assert!(many.glyph_cache_images > settled.glyph_cache_images);
+        assert!(
+            many.glyph_cache_images <= MAX_GLYPH_CACHE_ENTRIES,
+            "{many:?}"
+        );
+        assert!(many.glyph_cache_bytes <= MAX_GLYPH_CACHE_BYTES, "{many:?}");
     }
 
     #[test]
@@ -726,12 +889,12 @@ mod tests {
             .expect("a glyph");
         let fonts = engine.fonts();
         book::fault::arm("glyph");
-        let failed = fonts.glyph_image(&glyph);
+        let failed = fonts.glyph_image(&glyph, 1.0);
         book::fault::disarm();
         assert!(failed.is_none());
         // the failure was not remembered, and the lock still works
         assert_eq!(engine.stats().glyph_cache_images, 0);
-        assert!(fonts.glyph_image(&glyph).is_some());
+        assert!(fonts.glyph_image(&glyph, 1.0).is_some());
     }
 
     #[test]
@@ -754,7 +917,7 @@ mod tests {
             .iter()
             .flat_map(|page| &page.items)
             .filter_map(|item| match item {
-                DisplayItem::Glyph(g) => engine.fonts().glyph_image(g),
+                DisplayItem::Glyph(g) => engine.fonts().glyph_image(g, 1.0),
                 _ => None,
             })
             .count();
@@ -784,7 +947,7 @@ mod tests {
         let drawn = std::thread::spawn(move || {
             glyphs
                 .iter()
-                .filter(|g| early.glyph_image(g).is_some())
+                .filter(|g| early.glyph_image(g, 1.0).is_some())
                 .count()
         })
         .join()
