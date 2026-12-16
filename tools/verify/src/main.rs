@@ -46,6 +46,14 @@ fn fixed_mode() -> Option<WritingMode> {
 /// 公開の欄を全部この道具が決める。
 fn verify_settings() -> LayoutSettings {
     let explicit_mode = fixed_mode();
+    // `VERIFY_DEFAULTS=1`: ライブラリの既定の設定で組む（既定の数を変えたときに、変わる所と
+    // 変わらない所を調べるため。基準を作るときには使わない）。
+    if std::env::var_os("VERIFY_DEFAULTS").is_some() {
+        let mut s = LayoutSettings::default();
+        s.writing_mode = explicit_mode;
+        s.non_linear = NonLinear::InFlow;
+        return s;
+    }
     let viewport = (900u32, 700u32);
     let font_size = 18.0f32;
     let line_height = 1.8f32;
@@ -79,6 +87,14 @@ fn verify_settings() -> LayoutSettings {
     s.override_css_color = false;
     s.non_linear = NonLinear::InFlow;
     s
+}
+
+/// 描くときの倍率。`VERIFY_SCALE`（既定は 1）。
+fn verify_scale() -> f32 {
+    std::env::var("VERIFY_SCALE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1.0)
 }
 
 fn list_books() -> Vec<PathBuf> {
@@ -785,7 +801,9 @@ fn pixsum(out: &Path) {
         let (engine, pages) = layout_book(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
         let mut renderer = hayate_kumihan_render_tiny_skia::Renderer::new();
         for (i, p) in pages.iter().enumerate() {
-            let pm = renderer.render(p, engine.fonts()).expect("描く");
+            let pm = renderer
+                .render(p, engine.fonts(), verify_scale())
+                .expect("描く");
             let rotated = p
                 .items
                 .iter()

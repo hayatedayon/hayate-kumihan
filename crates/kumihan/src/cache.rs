@@ -33,8 +33,11 @@ use crate::{Color, LayoutSettings, NonLinear, PageSide, WritingMode};
 /// beside the box after it, which changes line widths and where pages break.
 /// To 7 when a page with no text began to have a range of its own (empty, at its
 /// image or where the previous page ended) and the cache began to tell whether
-/// a page has text.
-pub const PAGINATION_CACHE_VERSION: u32 = 7;
+/// a page has text. To 8 when the default `LayoutSettings` became 600 x 800 with
+/// a font size of 21 and a margin of 45 (half of each length), so that a cache
+/// saved for the earlier default is not read and every cache is made again for
+/// the new one.
+pub const PAGINATION_CACHE_VERSION: u32 = 8;
 
 /// FNV-1a over 64 bits, fed through explicit methods.
 ///
@@ -488,12 +491,28 @@ mod tests {
         assert_ne!(book_cache_key(&book_with_images(15)), first);
     }
 
+    /// The settings that were the default when the fixed keys below were taken
+    /// (a page of 1200 x 1600, a font size of 42 and a margin of 90).
+    fn earlier_default_settings() -> LayoutSettings {
+        LayoutSettings {
+            page_width: 1200.0,
+            page_height: 1600.0,
+            margin: 90.0,
+            font_size: 42.0,
+            ..LayoutSettings::default()
+        }
+    }
+
     #[test]
     fn the_keys_are_fixed_numbers() {
         // The keys are saved to disk, so these values must not change with
         // the Rust version or the platform. Change them only together with
         // `PAGINATION_CACHE_VERSION`.
         assert_eq!(book_cache_key(&Book::default()), BOOK_KEY_OF_AN_EMPTY_BOOK);
+        assert_eq!(
+            settings_cache_key(&earlier_default_settings()),
+            SETTINGS_KEY_OF_THE_EARLIER_DEFAULTS
+        );
         assert_eq!(
             settings_cache_key(&LayoutSettings::default()),
             SETTINGS_KEY_OF_THE_DEFAULTS
@@ -505,7 +524,9 @@ mod tests {
     /// from the code that read the fields one by one, before the key was
     /// written as a destructuring of every field, and must not change.
     fn one_field_changed() -> Vec<(&'static str, LayoutSettings, u64)> {
-        let base = LayoutSettings::default;
+        // From the settings that were the default when the keys were taken: the
+        // keys do not follow a change of the default.
+        let base = earlier_default_settings;
         let mut cases = Vec::new();
         let mut add = |name: &'static str, change: &dyn Fn(&mut LayoutSettings), key: u64| {
             let mut settings = base();
@@ -657,7 +678,7 @@ mod tests {
 
     #[test]
     fn one_changed_field_gives_its_own_fixed_key() {
-        let defaults = settings_cache_key(&LayoutSettings::default());
+        let defaults = settings_cache_key(&earlier_default_settings());
         for (name, settings, key) in one_field_changed() {
             assert_eq!(settings_cache_key(&settings), key, "{name}");
             assert_ne!(key, defaults, "{name} must change the key");
@@ -667,7 +688,8 @@ mod tests {
     /// FNV-1a over the bytes described on [`KeyWriter`], worked out by hand
     /// in a separate script, not by this code.
     const BOOK_KEY_OF_AN_EMPTY_BOOK: u64 = 13_055_558_309_906_261_613;
-    const SETTINGS_KEY_OF_THE_DEFAULTS: u64 = 5_818_190_870_254_421_025;
+    const SETTINGS_KEY_OF_THE_EARLIER_DEFAULTS: u64 = 5_818_190_870_254_421_025;
+    const SETTINGS_KEY_OF_THE_DEFAULTS: u64 = 2_371_675_553_544_355_402;
 
     #[test]
     fn cache_round_trip_and_match() {
@@ -715,7 +737,7 @@ mod tests {
     /// 版 1 と版 2 の記録は読まない。
     #[test]
     fn a_cache_from_a_previous_version_is_not_reused() {
-        for old in [1, 2, 3, 4, 5] {
+        for old in [1, 2, 3, 4, 5, 6, 7] {
             let text = format!(
                 "hayate-pagination-cache {old}\nbook 0000000000000000\nsettings 0000000000000000\npages 0\n"
             );
@@ -724,6 +746,6 @@ mod tests {
                 Err(CacheError::UnsupportedVersion(old))
             );
         }
-        assert_eq!(PAGINATION_CACHE_VERSION, 7);
+        assert_eq!(PAGINATION_CACHE_VERSION, 8);
     }
 }
