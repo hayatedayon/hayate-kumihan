@@ -417,7 +417,8 @@ pub struct LayoutSettings {
 /// A safety limit on the size of a laid-out chapter.
 ///
 /// Reaching one cuts the chapter short and is reported as
-/// [`LayoutWarningKind::LimitReached`].
+/// [`LayoutWarningKind::LimitReached`]. Other limits are not reported; see
+/// [`LayoutWarning`] for the list.
 ///
 /// New limits may be added in a minor release, so a `match` needs a
 /// wildcard arm.
@@ -461,6 +462,28 @@ pub enum LayoutWarningKind {
 /// A notice about a layout result that was returned but is not
 /// complete. A layout call returns them next to its result
 /// ([`Layout::warnings`], [`PageLayout::warnings`]).
+///
+/// # An empty list does not mean nothing was left out
+///
+/// Only the limits of [`Limit`] and a chapter that could not be typeset
+/// ([`LayoutWarningKind::ChapterFailed`]) are reported. These limits are not reported:
+///
+/// - Decoded images: 512 MiB for one chapter and 1 GiB for one book.
+/// - The matching work of the CSS selectors: 50 million steps for one
+///   chapter.
+/// - One style sheet: it is cut at 4 MiB. Selectors nest to 16 levels and
+///   elements to 256 levels.
+/// - SVG: the size of an image, the number of elements, the depth of
+///   references, the amount of filter work, the length of text, and the number
+///   of images in a book each have a limit.
+/// - When a book is opened: the style sheets of a book (16 MiB in all and
+///   64 MiB for one chapter), the number of chapters (5,000) and the length of
+///   the table of contents (10,000 entries) are cut before the book is
+///   returned.
+/// - Fonts: a font that cannot be read, and a WOFF that fails to unpack, are
+///   skipped. At most 128 `@font-face` rules are used.
+///
+/// The renderer has limits of its own; see its documentation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LayoutWarning {
