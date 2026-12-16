@@ -3694,17 +3694,105 @@ mod layout_tests {
         let laid_out_items = pages[0].items.len();
         pages[0].apply_highlights(&highlights);
         assert_eq!(pages[0].items.len(), laid_out_items + 2);
-        // Highlight rects come before any glyph item.
-        let first_glyph = pages[0]
+        // Each highlight rect sits right before the first glyph it covers.
+        for hit in &hits {
+            let at = pages[0]
+                .items
+                .iter()
+                .position(|i| matches!(i, DisplayItem::Glyph(g) if g.char_offset as usize == hit.char_offset.get()))
+                .unwrap();
+            assert!(
+                matches!(&pages[0].items[at - 1], DisplayItem::Rect(r) if r.color == Color::rgba(255, 235, 120, 255)),
+                "ハイライトの矩形は {} 文字目の字の直前",
+                hit.char_offset
+            );
+        }
+        let rects = pages[0]
             .items
-            .iter()
-            .position(|i| matches!(i, DisplayItem::Glyph(_)))
-            .unwrap();
-        let rects_before = pages[0].items[..first_glyph]
             .iter()
             .filter(|i| matches!(i, DisplayItem::Rect(_)))
             .count();
-        assert_eq!(rects_before, 2);
+        assert_eq!(rects, 2);
+    }
+
+    #[test]
+    fn highlights_paint_over_paragraph_backgrounds_and_under_the_text() {
+        let mut engine = Engine::new();
+        let mut book = book(
+            vec!["<html><body><p class=\"a\">最初の段落。</p><p class=\"b\">次の段落の本文。</p></body></html>"],
+            false,
+        );
+        book.css = ".a{background:#ccf}.b{background:#cfc}".to_string();
+        let settings = small_settings();
+        let mut page = engine.layout(&book, &settings).unwrap().remove(0);
+        let laid_out = page.items.clone();
+        let (blue, green, yellow) = (
+            Color::rgba(0xcc, 0xcc, 0xff, 255),
+            Color::rgba(0xcc, 0xff, 0xcc, 255),
+            Color::rgba(255, 235, 120, 255),
+        );
+        let background = |items: &[DisplayItem], color: Color| {
+            items
+                .iter()
+                .position(|i| matches!(i, DisplayItem::Rect(r) if r.color == color))
+                .unwrap_or_else(|| panic!("{color:?} の背景がある"))
+        };
+        // 1 つ目の段落（背景あり）の「最初」と、2 つ目の段落（背景あり）の「本文」。
+        let plain = "最初の段落。次の段落の本文。";
+        let first = plain.chars().position(|c| c == '最').unwrap();
+        let second = plain.chars().position(|c| c == '本').unwrap();
+        page.apply_highlights(&[
+            Highlight::new(0, CharOffset(first), CharOffset(first + 2), yellow),
+            Highlight::new(0, CharOffset(second), CharOffset(second + 2), yellow),
+        ]);
+        let yellow_at: Vec<usize> = page
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| matches!(i, DisplayItem::Rect(r) if r.color == yellow))
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(yellow_at.len(), 2);
+        for (&at, background_color) in yellow_at.iter().zip([blue, green]) {
+            // 自分の段落の背景より後（背景の上）、字より前（字の下）。
+            assert!(background(&page.items, background_color) < at);
+            assert!(matches!(&page.items[at + 1], DisplayItem::Glyph(_)));
+        }
+        // 2 つ目のハイライトは、1 つ目の段落の字の後ろ（2 つ目の段落の背景の上）にある。
+        assert!(yellow_at[0] < background(&page.items, green));
+        assert!(background(&page.items, green) < yellow_at[1]);
+        // ハイライトを除くと、もとの並びのまま。
+        let without: Vec<&DisplayItem> = page
+            .items
+            .iter()
+            .filter(|i| !matches!(i, DisplayItem::Rect(r) if r.color == yellow))
+            .collect();
+        assert_eq!(without.len(), laid_out.len());
+        for (a, b) in without.iter().zip(&laid_out) {
+            assert_eq!(a.bounds(), b.bounds());
+        }
+    }
+
+    #[test]
+    fn applying_no_highlight_leaves_the_items_alone() {
+        let mut engine = Engine::new();
+        let book = book(
+            vec!["<html><body><p style=\"background:#fcc\">本文です。</p></body></html>"],
+            false,
+        );
+        let mut page = engine.layout(&book, &small_settings()).unwrap().remove(0);
+        let before: Vec<Rect> = page.items.iter().map(DisplayItem::bounds).collect();
+        page.apply_highlights(&[]);
+        // 別の章のハイライトも使わない。
+        page.apply_highlights(&[Highlight::new(
+            3,
+            CharOffset(0),
+            CharOffset(2),
+            Color::rgba(1, 2, 3, 255),
+        )]);
+        page.insert_behind_text(Vec::new());
+        let after: Vec<Rect> = page.items.iter().map(DisplayItem::bounds).collect();
+        assert_eq!(before, after);
     }
 
     #[test]

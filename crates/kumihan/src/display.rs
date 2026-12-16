@@ -251,8 +251,8 @@ impl Page {
     }
 
     /// Background rectangles for a highlight/marker over the char
-    /// range, ready to insert at the front of `items` (behind the
-    /// glyphs) or to draw as an overlay.
+    /// range, ready for [`Page::insert_behind_text`] (behind the glyphs)
+    /// or to draw as an overlay.
     pub fn highlight_rects(
         &self,
         start: CharOffset,
@@ -265,25 +265,55 @@ impl Page {
             .collect()
     }
 
+    /// Insert rectangles behind the text of this page. Each rectangle goes
+    /// just before the first glyph it covers (a glyph whose cell centre lies
+    /// inside it), so it paints over the backgrounds laid out before that
+    /// glyph and under the glyph. A rectangle that covers no glyph goes
+    /// before the first glyph of the page, or at the end of the items when
+    /// the page has no glyph. Rectangles that end up in front of the same
+    /// glyph keep the order they were given in. The page's own items keep
+    /// their order, so inserting nothing leaves `items` unchanged.
+    pub fn insert_behind_text(&mut self, rects: Vec<RectPlacement>) {
+        for rect in rects {
+            let area = rect.rect;
+            let covers = |glyph: &GlyphPlacement| {
+                let cell = glyph.cell();
+                let (cx, cy) = (cell.x + cell.width / 2.0, cell.y + cell.height / 2.0);
+                cx >= area.x
+                    && cx <= area.x + area.width
+                    && cy >= area.y
+                    && cy <= area.y + area.height
+            };
+            let glyph_at = |covering: bool| {
+                self.items.iter().position(|item| match item {
+                    DisplayItem::Glyph(glyph) => !covering || covers(glyph),
+                    _ => false,
+                })
+            };
+            let index = glyph_at(true)
+                .or_else(|| glyph_at(false))
+                .unwrap_or(self.items.len());
+            self.items.insert(index, DisplayItem::Rect(rect));
+        }
+    }
+
     /// Draw highlights (search hits, markers) as background rectangles
-    /// behind the glyphs of this page. Only the highlights of this page's
+    /// behind the glyphs of this page, with
+    /// [`Page::insert_behind_text`]. Only the highlights of this page's
     /// chapter are used. Call it on a page you got from the engine; the
     /// page boundaries do not change.
     pub fn apply_highlights(&mut self, highlights: &[crate::Highlight]) {
-        let mut rects: Vec<DisplayItem> = Vec::new();
+        let mut rects: Vec<RectPlacement> = Vec::new();
         for highlight in highlights {
             if highlight.chapter_index == self.chapter_index {
-                rects.extend(
-                    self.highlight_rects(highlight.char_start, highlight.char_end, highlight.color)
-                        .into_iter()
-                        .map(DisplayItem::Rect),
-                );
+                rects.extend(self.highlight_rects(
+                    highlight.char_start,
+                    highlight.char_end,
+                    highlight.color,
+                ));
             }
         }
-        if !rects.is_empty() {
-            rects.append(&mut self.items);
-            self.items = rects;
-        }
+        self.insert_behind_text(rects);
     }
 
     /// Put the items in painting order: a stable sort by `z-index`, so items
