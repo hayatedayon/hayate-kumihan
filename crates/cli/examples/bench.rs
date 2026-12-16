@@ -124,7 +124,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let engine = by_threads
             .entry(threads)
             .or_insert_with(|| Engine::builder().max_layout_threads(threads).build());
-        engine.clear_layout_cache();
         let t = Instant::now();
         let pages = engine.layout(&many_book, &settings).expect("layout");
         println!(
@@ -134,12 +133,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             rss_mib()
         );
     }
-    // Sample book serial vs parallel (cache cleared between).
+    // Sample book serial vs parallel.
     for threads in [1usize, 4, 4] {
         let engine = by_threads
             .entry(threads)
             .or_insert_with(|| Engine::builder().max_layout_threads(threads).build());
-        engine.clear_layout_cache();
         let t = Instant::now();
         let pages = engine.layout(&book, &settings).expect("layout");
         println!(

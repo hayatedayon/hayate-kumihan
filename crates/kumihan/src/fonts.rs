@@ -461,13 +461,12 @@ impl Fonts {
     /// in [`EngineStats::glyph_cache_images`] and
     /// [`EngineStats::glyph_cache_bytes`]); past that the oldest are
     /// forgotten first, so calling this is never needed to stay within
-    /// memory. [`Engine::clear_layout_cache`] does **not** drop the glyph
-    /// images: it only drops laid-out chapters, and a reader that calls it
-    /// for every chapter would otherwise draw the same glyphs again each time.
+    /// memory. Laying out a chapter does **not** drop the glyph images, so a
+    /// reader that lays out chapter after chapter does not draw the same
+    /// glyphs again each time.
     ///
     /// [`EngineStats::glyph_cache_images`]: crate::EngineStats::glyph_cache_images
     /// [`EngineStats::glyph_cache_bytes`]: crate::EngineStats::glyph_cache_bytes
-    /// [`Engine::clear_layout_cache`]: crate::Engine::clear_layout_cache
     pub fn clear_glyph_cache(&self) {
         self.lock().glyphs.clear();
     }
@@ -910,8 +909,6 @@ mod tests {
         // A chapter that panics is replaced by a page that says so, not returned as an error.
         assert!(failed.is_ok());
         assert!(engine.fonts().shared.is_poisoned());
-        // The replacement pages are cached like any other, so lay out afresh.
-        engine.clear_layout_cache();
         let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
         let drawn = pages
             .iter()

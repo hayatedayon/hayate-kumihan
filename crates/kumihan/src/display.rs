@@ -1069,11 +1069,6 @@ impl ImageHandle {
         self.inner.id
     }
 
-    /// The decoded pixels, shared (to count and compare what a page holds).
-    pub(crate) fn pixels_arc(&self) -> &Arc<DecodedImage> {
-        &self.inner.pixels
-    }
-
     /// The decoded pixels. Cloning the result is cheap.
     ///
     /// Fails with [`ErrorKind::Corrupt`](crate::ErrorKind::Corrupt),
