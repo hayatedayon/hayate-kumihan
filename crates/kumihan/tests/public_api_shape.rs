@@ -9,7 +9,7 @@ use hayate_kumihan::fixed_layout::FixedSpreadOptions;
 use hayate_kumihan::{
     Book, BookPosition, Chapter, CharOffset, Color, DisplayItem, Engine, EngineBuilder,
     EngineStats, Error, ErrorKind, FontData, Fonts, Format, Highlight, ImageHandle, LayoutSettings,
-    LayoutWarning, Limits, OpenOptions, Page, SearchOptions, TextRange, Utf16Offset,
+    LayoutWarning, OpenOptions, Page, SearchOptions, TextRange, Utf16Offset,
 };
 
 #[test]
@@ -89,7 +89,6 @@ fn the_main_types_are_send_and_sync() {
     assert::<Error>();
     assert::<Color>();
     assert::<FontData>();
-    assert::<Limits>();
     assert::<EngineStats>();
     assert::<Format>();
     assert::<BookPosition>();

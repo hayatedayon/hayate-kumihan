@@ -40,10 +40,7 @@ Engine | struct | {  ..private }
     .load_user_font_file:fn<impl AsRef<Path>>(self: &mut Self, path: impl AsRef) -> Result<LoadedFont>
     .available_font_families:fn(self: &Self) -> Vec<String>
     .layout:fn(self: &mut Self, book: &Book, settings: &LayoutSettings) -> Result<Vec<Page>>
-    .limits:fn(self: &Self) -> &Limits
     .stats:fn(self: &Self) -> EngineStats
-    .cached_chapter_count:fn(self: &Self) -> usize
-    .clear_layout_cache:fn(self: &mut Self)
     .layout_chapter:fn(self: &mut Self, book: &Book, chapter_index: usize, settings: &LayoutSettings) -> Result<Vec<Page>>
     .fixed_layout_spread_page_typeset:fn(self: &mut Self, book: &Book, spread: &FixedSpread, viewport_width: f32, viewport_height: f32, settings: &LayoutSettings) -> Result<Page>
     .fixed_layout_single_page_typeset:fn(self: &mut Self, book: &Book, page_index: usize, viewport_width: f32, viewport_height: f32, settings: &LayoutSettings) -> Result<Option<Page>>
@@ -53,9 +50,8 @@ EngineBuilder | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug, Default
     .system_fonts:fn(self: Self, enabled: bool) -> Self
     .max_layout_threads:fn(self: Self, threads: usize) -> Self
-    .limits:fn(self: Self, limits: Limits) -> Self
     .build:fn(self: Self) -> Engine
-EngineStats | struct [non_exhaustive] | { cached_chapters: usize, cached_pages: usize, embedded_fonts: usize, glyph_cache_images: usize, glyph_cache_bytes: usize }
+EngineStats | struct [non_exhaustive] | { embedded_fonts: usize, glyph_cache_images: usize, glyph_cache_bytes: usize }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
 Error | struct [non_exhaustive] | {  ..private }
     traits: Debug, Display, Error, From
@@ -137,12 +133,6 @@ LayoutWarning | struct [non_exhaustive] | { kind: LayoutWarningKind, chapter_ind
     traits: Clone, Debug, Display, Eq, PartialEq, StructuralPartialEq
 LayoutWarningKind | enum [non_exhaustive] | { LimitReached, ChapterFailed }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
-Limits | struct [non_exhaustive] | {  ..private }
-    traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
-    .max_cached_chapters:fn(self: &Self) -> usize
-    .max_cached_pages:fn(self: &Self) -> usize
-    .with_max_cached_chapters:fn(self: Self, chapters: usize) -> Self
-    .with_max_cached_pages:fn(self: Self, pages: usize) -> Self
 LinkArea | struct [non_exhaustive] | { rect: Rect, target: LinkTarget }
     traits: Clone, Debug
 LoadedFont | struct [non_exhaustive] | { families: Vec<String> }

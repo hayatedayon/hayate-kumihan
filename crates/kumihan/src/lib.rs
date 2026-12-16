@@ -156,7 +156,6 @@ mod image;
 mod kfx;
 mod layout;
 pub mod lazy;
-mod limits;
 mod location;
 pub mod media_overlay;
 #[cfg(feature = "mobi")]
@@ -169,6 +168,7 @@ mod pdf;
 pub mod reading;
 pub mod search;
 pub mod speech;
+mod stats;
 #[cfg(test)]
 mod test_scaling;
 #[cfg(test)]
@@ -240,9 +240,9 @@ pub fn open(path: impl AsRef<Path>) -> Result<Book> {
 pub fn open_bytes(bytes: &[u8], format: Format) -> Result<Book> {
     OpenOptions::default().open_bytes(bytes, format)
 }
-pub use limits::{EngineStats, Limits};
 pub use location::{BookPosition, CharOffset, TextRange, Utf16Offset};
 pub use search::{SearchHit, SearchOptions};
+pub use stats::EngineStats;
 
 // Names the crate's own modules reach as `crate::Name`.
 #[allow(unused_imports)]
@@ -424,21 +424,13 @@ pub enum LayoutWarningKind {
     /// laid out so far; at the cap on the items one block can make,
     /// only that block's text is cut short and the rest of the
     /// chapter is laid out. [`LayoutWarning::message`] says which.
-    ///
-    /// A chapter that is returned from the layout cache is noted
-    /// again, so a notice is not lost when an earlier call has
-    /// already handed it over.
     LimitReached,
     /// A chapter could not be typeset (the typesetter panicked on
     /// it), so its place holds a single page that says so and the
     /// other chapters are laid out as usual.
     ///
-    /// The replacement page is kept in the layout cache like any other
-    /// chapter, and a later call that returns it from the cache notes it
-    /// again, so a notice is not lost when an earlier call has already handed
-    /// it over (the same as [`LimitReached`](Self::LimitReached)). A notice
-    /// that has not been taken yet is not added twice. Changing a setting that
-    /// is part of the cache key typesets the chapter again.
+    /// Every call that typesets the chapter again notes it again. A notice
+    /// that has not been taken yet is not added twice.
     ///
     /// [`LayoutWarning::message`] of this kind is the text of the panic. It
     /// can hold a piece of the book's content, so do not show it to the user
@@ -555,34 +547,8 @@ pub(crate) struct FontAlias {
     pub unicode_ranges: Vec<(u32, u32)>,
 }
 
-/// キャッシュに入れる章。上限で途中までになった章は、どの上限かも一緒に持ち、
-/// 組版が落ちて代わりの表示になった章は、その知らせの文面を持ち、
-/// キャッシュから返すときにも、組んだときと同じ知らせを出せるようにする。
-struct CachedChapter {
-    pages: std::sync::Arc<Vec<Page>>,
-    cut: Option<layout::LayoutCeiling>,
-    /// 組版が落ちたときの `ChapterFailed` の知らせの文面。
-    failure: Option<String>,
-}
-
 /// `Engine` が持つ知らせの個数の上限。取り出されないまま超えたら、古いものから捨てる。
 const MAX_LAYOUT_WARNINGS: usize = 256;
-
-/// ページが持つ復号済みの画像の画素データの合計（同じ画像は 1 回だけ数える）。
-fn cached_image_bytes_of(pages: &[Page]) -> usize {
-    let mut seen = std::collections::HashSet::new();
-    let mut total = 0usize;
-    for page in pages {
-        for item in &page.items {
-            if let DisplayItem::Image(placement) = item {
-                if seen.insert(std::sync::Arc::as_ptr(placement.image.pixels_arc())) {
-                    total = total.saturating_add(placement.image.pixels_arc().rgba.len());
-                }
-            }
-        }
-    }
-    total
-}
 
 /// The typesetting engine: opens books, lays them out into pages of
 /// display-list items, and owns the fonts ([`Fonts`]) the glyphs of
@@ -596,7 +562,6 @@ pub struct Engine {
     fonts: Fonts,
     /// Upper bound on layout worker threads; `0` is automatic.
     max_layout_threads: usize,
-    limits: Limits,
     /// `@font-face` faces loaded from books opened so far.
     font_aliases: Vec<FontAlias>,
     /// Embedded font payload hash -> (actual family, weight,
@@ -608,14 +573,6 @@ pub struct Engine {
     /// `cache::book_fonts_key`), so a book opened by any route is
     /// registered once, at its first layout at the latest.
     fonts_registered_for: std::collections::HashSet<u64>,
-    /// Incremental layout cache: (book, settings, chapter) ->
-    /// pages. A settings change re-typesets only chapters as
-    /// they are requested again; unchanged chapters under the
-    /// same settings are reused. Bounded (see layout_chapter).
-    chapter_cache: std::collections::HashMap<(u64, u64, usize), CachedChapter>,
-    cached_page_total: usize,
-    /// キャッシュのページが持つ、復号した画像の画素データの合計（同じ画像は 1 回だけ数える）。
-    cached_image_bytes: usize,
     /// Worker font systems for parallel whole-book layout,
     /// kept between calls so their font-matching and glyph
     /// caches stay warm (a cold worker re-matches against
@@ -657,8 +614,6 @@ impl std::fmt::Debug for Engine {
         f.debug_struct("Engine")
             .field("fonts", &self.fonts)
             .field("max_layout_threads", &self.max_layout_threads)
-            .field("cached_chapters", &self.chapter_cache.len())
-            .field("cached_pages", &self.cached_page_total)
             .finish_non_exhaustive()
     }
 }
@@ -680,7 +635,6 @@ impl std::fmt::Debug for Engine {
 pub struct EngineBuilder {
     system_fonts: bool,
     max_layout_threads: usize,
-    limits: Limits,
 }
 
 impl Default for EngineBuilder {
@@ -688,7 +642,6 @@ impl Default for EngineBuilder {
         Self {
             system_fonts: true,
             max_layout_threads: 0,
-            limits: Limits::default(),
         }
     }
 }
@@ -717,13 +670,6 @@ impl EngineBuilder {
         self
     }
 
-    /// The limits the engine keeps to (see [`Limits`]). Limits can only be
-    /// made stricter than the defaults.
-    pub fn limits(mut self, limits: Limits) -> Self {
-        self.limits = limits;
-        self
-    }
-
     /// Build the engine.
     pub fn build(self) -> Engine {
         let system = if self.system_fonts {
@@ -739,13 +685,9 @@ impl EngineBuilder {
         let mut engine = Engine {
             fonts: Fonts::new(system),
             max_layout_threads: self.max_layout_threads,
-            limits: self.limits,
             font_aliases: Vec::new(),
             loaded_fonts: std::collections::HashMap::new(),
             fonts_registered_for: std::collections::HashSet::new(),
-            chapter_cache: std::collections::HashMap::new(),
-            cached_page_total: 0,
-            cached_image_bytes: 0,
             layout_workers: Vec::new(),
             layout_workers_signature: (0, 0),
             layout_warnings: Vec::new(),
@@ -792,11 +734,11 @@ impl Engine {
     /// [`ErrorKind::Panicked`].
     ///
     /// `AssertUnwindSafe` is sound here: the engine's mutable state
-    /// is caches (shaped runs, per-chapter pages, worker font
-    /// systems) that can be rebuilt, and the font database only
-    /// grows. After a panic the chapter cache and the worker pool
-    /// are dropped, so nothing built by the interrupted call is
-    /// reused, and the call returns the error instead of a result.
+    /// is caches (shaped runs, worker font systems) that can be
+    /// rebuilt, and the font database only grows. After a panic the
+    /// worker pool is dropped, so nothing built by the interrupted
+    /// call is reused, and the call returns the error instead of a
+    /// result.
     fn catch_panic<T>(
         &mut self,
         site: &'static str,
@@ -805,9 +747,6 @@ impl Engine {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))) {
             Ok(value) => value,
             Err(payload) => {
-                self.chapter_cache.clear();
-                self.cached_page_total = 0;
-                self.cached_image_bytes = 0;
                 self.layout_workers.clear();
                 Err(Error::panicked(format!(
                     "{site}: {}",
@@ -897,9 +836,6 @@ impl Engine {
             if families.is_empty() {
                 return Err(Error::corrupt("no usable font face in input"));
             }
-            // A new face can change fallback shaping under the
-            // same settings; cached pages may be stale.
-            self.clear_layout_cache();
             let first = ids.first().and_then(|id| {
                 self.fonts.lock().system.db().face(*id).map(|face| {
                     (
@@ -1026,8 +962,7 @@ impl Engine {
     /// `linear="no"` are skipped unless
     /// [`LayoutSettings::non_linear`] is [`NonLinear::InFlow`].
     ///
-    /// Chapters not already in the incremental cache are
-    /// typeset in parallel across worker threads when the book
+    /// The chapters are typeset in parallel across worker threads when the book
     /// is large enough to amortise them (see
     /// [`EngineBuilder::max_layout_threads`]). Each worker
     /// gets its own font system built on a clone of the font
@@ -1050,9 +985,6 @@ impl Engine {
         if !self.has_fonts() {
             return Err(Error::no_fonts());
         }
-        // Whole-book layout goes through the per-chapter cache
-        // so repeat layouts (and settings round-trips) reuse
-        // chapters instead of re-shaping the whole book.
         let linear: Vec<usize> = book
             .chapters
             .iter()
@@ -1060,21 +992,11 @@ impl Engine {
             .filter(|(_, chapter)| settings.non_linear.includes(chapter))
             .map(|(i, _)| i)
             .collect();
-        let book_fp = book_cache_key(book);
-        let misses: Vec<usize> = linear
-            .iter()
-            .copied()
-            .filter(|&i| {
-                !self
-                    .chapter_cache
-                    .contains_key(&self.chapter_cache_key(book_fp, settings, i))
-            })
-            .collect();
         // 本全体で、復号する画像の合計に上限を置く（並列に組む各スレッドも同じ残りを使う）。
         let shared_budget = layout::new_shared_decode_budget();
         let _shared = layout::SharedDecodeGuard::install(shared_budget.clone());
-        let threads = layout_thread_count(self.max_layout_threads, misses.len());
-        let work_bytes: usize = misses.iter().map(|&i| book.chapters[i].xhtml.len()).sum();
+        let threads = layout_thread_count(self.max_layout_threads, linear.len());
+        let work_bytes: usize = linear.iter().map(|&i| book.chapters[i].xhtml.len()).sum();
         // Automatic mode is conservative: a cold worker pool
         // costs ~0.25s per worker in first-shaping font
         // matching (measured), which only pays off on large
@@ -1087,19 +1009,17 @@ impl Engine {
                     self.loaded_fonts.len(),
                 );
         let worth_parallel = self.max_layout_threads > 1 || pool_warm || work_bytes >= 1024 * 1024;
-        if threads > 1 && misses.len() > 1 && work_bytes >= 16 * 1024 && worth_parallel {
-            let results =
-                self.layout_chapters_parallel(book, settings, &misses, threads, &shared_budget);
-            for (chapter_index, outcome) in misses.iter().zip(results) {
-                if let Some(outcome) = outcome {
-                    self.note_cut(*chapter_index, outcome.cut);
-                    self.insert_cached_chapter(book_fp, settings, *chapter_index, outcome, None);
-                }
-            }
-        }
+        // 並列に組んだ結果は、そのまま章の順に使う。組み直すのは、worker で落ちた章だけ。
+        let mut laid_out =
+            if threads > 1 && linear.len() > 1 && work_bytes >= 16 * 1024 && worth_parallel {
+                self.layout_chapters_parallel(book, settings, &linear, threads, &shared_budget)
+            } else {
+                Vec::new()
+            };
+        laid_out.resize_with(linear.len(), || None);
         let mut pages = Vec::new();
-        for i in linear {
-            pages.extend(self.layout_chapter_keyed(book, book_fp, i, settings)?);
+        for (slot, &chapter_index) in linear.iter().enumerate() {
+            pages.extend(self.chapter_pages(book, chapter_index, settings, laid_out[slot].take()));
         }
         Ok(pages)
     }
@@ -1144,6 +1064,8 @@ impl Engine {
         let font_aliases = &self.font_aliases;
         #[cfg(test)]
         let test_ceilings = layout::test_ceilings();
+        #[cfg(test)]
+        let test_counter = layout::test_chapter_counter();
         let next = AtomicUsize::new(0);
         let results: Vec<std::sync::Mutex<Option<layout::LayoutOutcome>>> = chapters
             .iter()
@@ -1155,10 +1077,14 @@ impl Engine {
                 .map(|mut fs| {
                     let next = &next;
                     let results = &results;
+                    #[cfg(test)]
+                    let test_counter = test_counter.clone();
                     scope.spawn(move || {
                         let _shared = layout::SharedDecodeGuard::install(shared_budget.clone());
                         #[cfg(test)]
                         layout::set_test_ceilings(test_ceilings);
+                        #[cfg(test)]
+                        layout::set_test_chapter_counter(test_counter.clone());
                         loop {
                             let slot = next.fetch_add(1, Ordering::Relaxed);
                             let Some(&chapter_index) = chapters.get(slot) else {
@@ -1200,91 +1126,18 @@ impl Engine {
             .collect()
     }
 
-    /// `book_key` は本の中身を全部なめるので、呼ぶ側が 1 回の操作につき 1 回だけ
-    /// 計算して渡す（章ごとに計算すると、章の数 × 本の大きさの時間がかかる）。
-    fn chapter_cache_key(
-        &self,
-        book_key: u64,
-        settings: &LayoutSettings,
-        chapter_index: usize,
-    ) -> (u64, u64, usize) {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        settings_cache_key(settings).hash(&mut h);
-        self.font_aliases.len().hash(&mut h);
-        (book_key, h.finish(), chapter_index)
-    }
-
-    fn insert_cached_chapter(
-        &mut self,
-        book_key: u64,
-        settings: &LayoutSettings,
-        chapter_index: usize,
-        outcome: layout::LayoutOutcome,
-        failure: Option<String>,
-    ) {
-        let layout::LayoutOutcome { pages, cut } = outcome;
-        // Bound the cache: a long reading session across many
-        // books/settings must not retain unbounded pages.
-        let max_chapters = self.limits.max_cached_chapters();
-        let max_pages = self.limits.max_cached_pages();
-        // 復号した画像も、章の数・ページ数の上限とは別に、キャッシュ全体で数える。
-        const MAX_CACHED_IMAGE_BYTES: usize = layout::MAX_DECODED_IMAGE_BYTES_PER_LAYOUT;
-        let image_bytes = cached_image_bytes_of(&pages);
-        if self.chapter_cache.len() >= max_chapters
-            || self.cached_page_total + pages.len() > max_pages
-            || self.cached_image_bytes + image_bytes > MAX_CACHED_IMAGE_BYTES
-        {
-            self.clear_layout_cache();
-        }
-        if max_chapters > 0 && pages.len() <= max_pages && image_bytes <= MAX_CACHED_IMAGE_BYTES {
-            self.cached_page_total += pages.len();
-            self.cached_image_bytes += image_bytes;
-            let key = self.chapter_cache_key(book_key, settings, chapter_index);
-            self.chapter_cache.insert(
-                key,
-                CachedChapter {
-                    pages: std::sync::Arc::new(pages),
-                    cut,
-                    failure,
-                },
-            );
-        }
-    }
-
-    /// The limits this engine keeps to.
-    pub fn limits(&self) -> &Limits {
-        &self.limits
-    }
-
-    /// What the engine holds right now: the layout cache, the
-    /// registered embedded fonts and the glyph images that renderers drew.
+    /// What the engine holds right now: the registered embedded fonts and the
+    /// glyph images that renderers drew.
     pub fn stats(&self) -> EngineStats {
         let (glyph_cache_images, glyph_cache_bytes) = self.fonts.glyph_cache_size();
         EngineStats {
-            cached_chapters: self.chapter_cache.len(),
-            cached_pages: self.cached_page_total,
             embedded_fonts: self.loaded_fonts.len(),
             glyph_cache_images,
             glyph_cache_bytes,
         }
     }
 
-    /// Number of chapters currently held in the incremental
-    /// layout cache (for hosts/tests observing reuse).
-    pub fn cached_chapter_count(&self) -> usize {
-        self.chapter_cache.len()
-    }
-
-    /// Drop the incremental layout cache (e.g. after loading a
-    /// user font that changes shaping under the same settings).
-    pub fn clear_layout_cache(&mut self) {
-        self.chapter_cache.clear();
-        self.cached_page_total = 0;
-        self.cached_image_bytes = 0;
-    }
-
-    /// Lay out one chapter only, for lazy/cached display of large
+    /// Lay out one chapter only, for lazy display of large
     /// books: opening a book and showing the first chapter does
     /// not shape the rest. Pages carry `chapter_index` set to the
     /// requested chapter, and concatenating every chapter's pages
@@ -1308,27 +1161,6 @@ impl Engine {
         chapter_index: usize,
         settings: &LayoutSettings,
     ) -> Result<Vec<Page>> {
-        if chapter_index >= book.chapters.len() {
-            // 範囲外の章の空の結果（と、フォントが無いときの `Err`）は、`layout_chapter_keyed` が返す。
-            return self.layout_chapter_keyed(book, 0, chapter_index, settings);
-        }
-        // 本の字体を登録した後で数える。
-        self.ensure_book_fonts(book);
-        if !self.has_fonts() {
-            return Err(Error::no_fonts());
-        }
-        self.layout_chapter_keyed(book, book_cache_key(book), chapter_index, settings)
-    }
-
-    /// 1 章を組む（キャッシュに無ければ）。章の組版が落ちても、その章を代わりの表示にして
-    /// 返す。`book_key` は呼ぶ側が計算して渡す。
-    fn layout_chapter_keyed(
-        &mut self,
-        book: &Book,
-        book_key: u64,
-        chapter_index: usize,
-        settings: &LayoutSettings,
-    ) -> Result<Vec<Page>> {
         // 本の字体を登録した後で数える。
         self.ensure_book_fonts(book);
         if !self.has_fonts() {
@@ -1337,14 +1169,21 @@ impl Engine {
         if chapter_index >= book.chapters.len() {
             return Ok(Vec::new());
         }
-        let key = self.chapter_cache_key(book_key, settings, chapter_index);
-        if let Some(cached) = self.chapter_cache.get(&key) {
-            let (pages, cut, failure) =
-                ((*cached.pages).clone(), cached.cut, cached.failure.clone());
-            // キャッシュから返すときも、組んだときと同じ知らせを出す。
-            self.note_cut(chapter_index, cut);
-            self.note_failure(chapter_index, failure);
-            return Ok(pages);
+        Ok(self.chapter_pages(book, chapter_index, settings, None))
+    }
+
+    /// 1 章のページを返す。`ready` は worker が先に組んだ結果で、あればそのまま使う。
+    /// 無ければここで組む。章の組版が落ちても、その章を代わりの表示にして返す。
+    fn chapter_pages(
+        &mut self,
+        book: &Book,
+        chapter_index: usize,
+        settings: &LayoutSettings,
+        ready: Option<layout::LayoutOutcome>,
+    ) -> Vec<Page> {
+        if let Some(outcome) = ready {
+            self.note_cut(chapter_index, outcome.cut);
+            return outcome.pages;
         }
         // 1 つの章の組版が落ちても、本全体を 0 ページにしない。落ちた章は
         // 「表示できません」の代わりの表示にして、残りの章は組む。
@@ -1357,31 +1196,24 @@ impl Engine {
                 &self.font_aliases,
             )
         }));
-        let (outcome, failure) = match laid_out {
+        match laid_out {
             Ok(outcome) => {
                 self.note_cut(chapter_index, outcome.cut);
-                (outcome, None)
+                outcome.pages
             }
             Err(payload) => {
                 let message = format!(
                     "layout_chapter {chapter_index}: {}",
                     book::panic_message(payload.as_ref())
                 );
-                self.note_failure(chapter_index, Some(message.clone()));
-                let outcome = layout::LayoutOutcome {
-                    pages: self.unavailable_chapter_pages(book, chapter_index, settings),
-                    cut: None,
-                };
-                (outcome, Some(message))
+                self.note_failure(chapter_index, Some(message));
+                self.unavailable_chapter_pages(book, chapter_index, settings)
             }
-        };
-        let pages = outcome.pages.clone();
-        self.insert_cached_chapter(book_key, settings, chapter_index, outcome, failure);
-        Ok(pages)
+        }
     }
 
     /// 章が上限で途中までになったことを、`take_layout_warnings` で取れる知らせに入れる。
-    /// まだ取り出されていない同じ知らせは重ねない（キャッシュから返し続けても増えない）。
+    /// まだ取り出されていない同じ知らせは重ねない。
     fn note_cut(&mut self, chapter_index: usize, cut: Option<layout::LayoutCeiling>) {
         let Some(cut) = cut else {
             return;
@@ -3654,7 +3486,7 @@ mod layout_tests {
     }
 
     #[test]
-    fn layout_cache_reuses_chapters_until_settings_change() {
+    fn laying_out_the_same_book_again_gives_the_same_pages() {
         let mut engine = Engine::new();
         let book1 = book(
             vec![
@@ -3665,22 +3497,16 @@ mod layout_tests {
         );
         let settings = small_settings();
         let first = engine.layout(&book1, &settings).unwrap();
-        assert_eq!(engine.cached_chapter_count(), 2);
         let second = engine.layout(&book1, &settings).unwrap();
-        assert_eq!(first.len(), second.len());
-        assert_eq!(engine.cached_chapter_count(), 2, "reuse, no new entries");
+        assert_eq!(format!("{first:?}"), format!("{second:?}"));
         let bigger = LayoutSettings {
             font_size: 48.0,
             ..small_settings()
         };
-        let _ = engine.layout(&book1, &bigger).unwrap();
-        assert_eq!(
-            engine.cached_chapter_count(),
-            4,
-            "new settings typeset anew"
-        );
-        engine.clear_layout_cache();
-        assert_eq!(engine.cached_chapter_count(), 0);
+        let other = engine.layout(&book1, &bigger).unwrap();
+        assert_ne!(format!("{first:?}"), format!("{other:?}"));
+        let again = engine.layout(&book1, &settings).unwrap();
+        assert_eq!(format!("{first:?}"), format!("{again:?}"));
     }
 
     #[test]
@@ -3698,8 +3524,8 @@ mod layout_tests {
             assert_eq!(page.items.capacity(), page.items.len());
             assert_eq!(page.links.capacity(), page.links.len());
         }
-        let cached = engine.layout_chapter(&book, 0, &small_settings()).unwrap();
-        for page in &cached {
+        let chapter = engine.layout_chapter(&book, 0, &small_settings()).unwrap();
+        for page in &chapter {
             assert_eq!(page.items.capacity(), page.items.len());
         }
     }
@@ -5032,8 +4858,7 @@ mod layout_tests {
         let parallel_settings = small_settings();
         let mut engine = Engine::builder().max_layout_threads(4).build();
         let parallel = engine.layout(&book, &parallel_settings).unwrap();
-        // Second run comes from the chapter cache.
-        let parallel_cached = engine.layout(&book, &parallel_settings).unwrap();
+        let parallel_again = engine.layout(&book, &parallel_settings).unwrap();
 
         let fingerprint = |pages: &[Page]| {
             pages
@@ -5066,7 +4891,7 @@ mod layout_tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(fingerprint(&serial), fingerprint(&parallel));
-        assert_eq!(fingerprint(&parallel), fingerprint(&parallel_cached));
+        assert_eq!(fingerprint(&parallel), fingerprint(&parallel_again));
         assert!(serial.len() > 6, "pages {}", serial.len());
     }
 
@@ -5181,27 +5006,7 @@ mod fuzz_tests {
     "#;
 
     #[test]
-    fn stricter_limits_bound_the_cache() {
-        let chapter = |n: usize| Chapter {
-            href: format!("c{n}.xhtml"),
-            xhtml: format!("<html><body><p>本文{n}</p></body></html>"),
-            linear: true,
-            ..Default::default()
-        };
-        let book = Book {
-            chapters: vec![chapter(0), chapter(1), chapter(2)],
-            ..Default::default()
-        };
-        let mut engine = Engine::builder()
-            .limits(Limits::default().with_max_cached_chapters(1))
-            .build();
-        let settings = LayoutSettings::default();
-        for chapter in 0..book.chapters.len() {
-            engine.layout_chapter(&book, chapter, &settings).unwrap();
-            assert!(engine.stats().cached_chapters <= 1);
-        }
-        assert!(book.chapters.len() >= 2);
-        assert_eq!(engine.limits().max_cached_chapters(), 1);
+    fn size_limits_hold_at_the_bytes_entry_points() {
         // PDF and PDB bytes get the size limit the path side has
         // (without the `mobi` feature a PDB is `Unsupported` whatever its size)
         #[cfg(feature = "mobi")]
@@ -5223,7 +5028,6 @@ mod fuzz_tests {
         }
         let fresh = Engine::new();
         assert_eq!(fresh.stats(), EngineStats::default());
-        assert_eq!(fresh.limits(), &Limits::default());
     }
 
     #[test]
@@ -5964,10 +5768,7 @@ mod linear_tests {
             saved.check(&book, &inside),
             Err(cache::CacheError::Mismatch)
         );
-        // The in-memory per-chapter cache is split as well.
-        let before = engine.cached_chapter_count();
         let in_pages = engine.layout(&book, &inside).unwrap();
-        assert!(engine.cached_chapter_count() > before);
         assert!(in_pages.len() > out_pages.len());
         let restored = cache::PaginationCache::from_pages(&book, &inside, &in_pages);
         assert!(restored.matches(&book, &inside));
@@ -6191,18 +5992,20 @@ mod coverage_tests {
             "取り出すと空になる"
         );
 
-        // キャッシュから返すときも、組んだときと同じ知らせが出る。
+        // 章を組み直すたびに、同じ知らせがまた出る。
+        layout::TEST_ITEM_CEILING.with(|c| c.set(Some(500)));
         engine
             .layout_chapter(&book, 0, &LayoutSettings::default())
             .unwrap();
         let again = engine.take_layout_warnings();
         assert_eq!(again, warnings);
-        // 取り出さずにキャッシュから返し続けても、知らせは増えない。
+        // 取り出さずに組み直し続けても、同じ知らせは増えない。
         for _ in 0..3 {
             engine
                 .layout_chapter(&book, 0, &LayoutSettings::default())
                 .unwrap();
         }
+        layout::TEST_ITEM_CEILING.with(|c| c.set(None));
         assert_eq!(engine.take_layout_warnings().len(), 1);
     }
 
@@ -6399,9 +6202,9 @@ mod coverage_tests {
     }
 
     /// 復号した画像の合計は、章ごとだけでなく、本 1 冊を 1 回組む間（並列に組むときも）
-    /// と、組んだ章をキャッシュに持つ間も、上限を超えない。
+    /// 上限を超えない。
     #[test]
-    fn decoded_images_are_capped_across_chapters_and_in_the_cache() {
+    fn decoded_images_are_capped_across_chapters() {
         let png = tiny_png(1000, 1000); // 復号後は 4,000,000 バイト
         let mut book = Book {
             vertical: false,
@@ -6441,16 +6244,139 @@ mod coverage_tests {
                 5,
                 "threads={threads}: 12 枚のうち、合計の上限の内側の 5 枚だけが描かれる"
             );
-            assert!(
-                engine.cached_image_bytes <= layout::MAX_DECODED_IMAGE_BYTES_PER_LAYOUT,
-                "{}",
-                engine.cached_image_bytes
-            );
         }
         // 上限が普通なら、12 枚とも描かれる。
         let mut engine = Engine::new();
         let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
         assert_eq!(drawn(&pages), 12);
+    }
+
+    /// 章が多い合成の本。`image` が真なら、各章に 1 枚ずつ、別の名前の画像を置く。
+    fn many_chapters(count: usize, image: Option<&[u8]>) -> Book {
+        let mut book = Book {
+            vertical: false,
+            ..Book::default()
+        };
+        for c in 0..count {
+            let figure = if image.is_some() {
+                format!("<p><img src=\"i{c}.png\" alt=\"図\"/></p>")
+            } else {
+                String::new()
+            };
+            book.chapters.push(Chapter {
+                href: format!("c{c}.xhtml"),
+                xhtml: format!(
+                    "<html><body>{figure}<p>{c} 番目の章の本文です。{}</p></body></html>",
+                    "章を順に組む。".repeat(12)
+                ),
+                linear: true,
+                ..Default::default()
+            });
+            if let Some(png) = image {
+                book.images.insert(format!("i{c}.png"), png.to_vec().into());
+            }
+        }
+        book
+    }
+
+    /// 本全体の組版は、1 つの章を 1 回だけ組む（並列に組んだ結果をそのまま使い、
+    /// 直列で組み直すのは、worker で落ちた章だけ）。
+    #[test]
+    fn whole_book_layout_lays_out_each_chapter_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for chapters in [129usize, 200] {
+            let book = many_chapters(chapters, None);
+            for threads in [1usize, 4] {
+                let counter = std::sync::Arc::new(AtomicUsize::new(0));
+                layout::set_test_chapter_counter(Some(counter.clone()));
+                let mut engine = Engine::builder()
+                    .system_fonts(false)
+                    .max_layout_threads(threads)
+                    .build();
+                let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+                layout::set_test_chapter_counter(None);
+                assert!(pages.len() >= chapters, "{}", pages.len());
+                assert_eq!(
+                    counter.load(Ordering::Relaxed),
+                    chapters,
+                    "chapters={chapters} threads={threads}"
+                );
+                if threads > 1 {
+                    assert!(
+                        !engine.layout_workers.is_empty(),
+                        "chapters={chapters}: 並列の道を通っていない"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `layout_chapter` を章ごとに呼ぶときも、呼んだ回数だけ組む。
+    #[test]
+    fn laying_out_a_chapter_again_lays_it_out_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let book = many_chapters(3, None);
+        let counter = std::sync::Arc::new(AtomicUsize::new(0));
+        layout::set_test_chapter_counter(Some(counter.clone()));
+        let mut engine = Engine::builder().system_fonts(false).build();
+        let settings = LayoutSettings::default();
+        let first = engine.layout_chapter(&book, 1, &settings).unwrap();
+        let second = engine.layout_chapter(&book, 1, &settings).unwrap();
+        layout::set_test_chapter_counter(None);
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+        assert_eq!(format!("{first:?}"), format!("{second:?}"));
+    }
+
+    /// 並列（4）と直列（1）で、同じ本から同じページが同じ順に出る。時間は測らない。
+    #[test]
+    fn parallel_and_serial_layout_give_the_same_pages_in_order() {
+        let book = many_chapters(40, None);
+        let settings = LayoutSettings::default();
+        let layout_with = |threads: usize| {
+            let mut engine = Engine::builder()
+                .system_fonts(false)
+                .max_layout_threads(threads)
+                .build();
+            let pages = engine.layout(&book, &settings).unwrap();
+            assert!(engine.take_layout_warnings().is_empty());
+            pages
+        };
+        let serial = layout_with(1);
+        let parallel = layout_with(4);
+        assert_eq!(serial.len(), parallel.len());
+        let order: Vec<usize> = parallel.iter().map(|p| p.chapter_index).collect();
+        assert!(order.windows(2).all(|w| w[0] <= w[1]), "章の順が崩れた");
+        assert_eq!(format!("{serial:?}"), format!("{parallel:?}"));
+    }
+
+    /// 復号した画像の予算を、ちょうど 1 回の組版の分にしても、章が 129 で並列（3）でも
+    /// 直列（1）でも、画像は全部（129 枚）描かれる。並列に組んだ後で組み直して、
+    /// 予算を 2 回使うことは無い。
+    #[test]
+    fn the_image_budget_is_spent_once_for_a_book_with_many_chapters() {
+        let png = tiny_png(8, 8); // 復号後は 256 バイト
+        let chapters = 129;
+        let book = many_chapters(chapters, Some(&png));
+        let drawn = |pages: &[Page]| {
+            pages
+                .iter()
+                .flat_map(|p| &p.items)
+                .filter(|i| matches!(i, DisplayItem::Image(_)))
+                .count()
+        };
+        for threads in [3usize, 1] {
+            layout::TEST_DECODE_LIMITS.with(|c| c.set(Some((100_000_000, chapters * 8 * 8 * 4))));
+            let mut engine = Engine::builder()
+                .system_fonts(false)
+                .max_layout_threads(threads)
+                .build();
+            let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+            layout::TEST_DECODE_LIMITS.with(|c| c.set(None));
+            assert_eq!(drawn(&pages), chapters, "threads={threads}");
+            if threads > 1 {
+                assert!(!engine.layout_workers.is_empty(), "並列の道を通っていない");
+            }
+        }
     }
 
     /// The four ways to open a book (`open`, `open_bytes`, `OpenOptions::open`,
@@ -6568,18 +6494,11 @@ mod coverage_tests {
         assert!(page_text(&pages[..1]).contains("この章は表示できません"));
         assert!(page_text(&pages[1..2]).contains("二つ目"));
         assert!(page_text(&pages[2..]).contains("三つ目"));
-        // 同じ設定で組み直しても、代わりの表示は変わらない（キャッシュされる）。
-        // 先に取り出した知らせも、キャッシュから返すときにもう一度出る。
+        // 次の組版は章を組み直すので、落ちなければ代わりの表示は出ず、知らせも無い。
         let again = engine.layout(&book, &settings).unwrap();
         assert_eq!(again.len(), 3);
-        assert_eq!(engine.take_layout_warnings(), warnings);
+        assert!(page_text(&again[..1]).contains("最初の章"));
         assert!(engine.take_layout_warnings().is_empty());
-        // 取り出さずに返し続けても、同じ知らせは重ならない。
-        for _ in 0..3 {
-            engine.layout(&book, &settings).unwrap();
-            engine.layout_chapter(&book, 0, &settings).unwrap();
-        }
-        assert_eq!(engine.take_layout_warnings(), warnings);
     }
 
     /// 取り出されない知らせは 256 個までで、超えたら古いものから捨てる。
@@ -6773,10 +6692,10 @@ mod coverage_tests {
         }
     }
 
-    /// 本全体の組版は、章の数に関わらず、本の中身を全部なめる指紋の計算を一定の回数に抑える
+    /// 本全体の組版は、本の中身を全部なめる指紋を計算しない
     /// （章ごとに計算すると、章の数 × 本の大きさの時間がかかる）。
     #[test]
-    fn whole_book_layout_hashes_the_book_a_constant_number_of_times() {
+    fn whole_book_layout_does_not_hash_the_book() {
         let mut book = book_with("<p>最初の章です。</p>", "");
         for i in 0..60 {
             book.chapters.push(Chapter {
@@ -6790,9 +6709,12 @@ mod coverage_tests {
         let mut engine = Engine::builder().max_layout_threads(1).build();
         cache::FINGERPRINT_CALLS.with(|c| c.set(0));
         let pages = engine.layout(&book, &settings).unwrap();
+        for chapter in 0..book.chapters.len() {
+            engine.layout_chapter(&book, chapter, &settings).unwrap();
+        }
         let calls = cache::FINGERPRINT_CALLS.with(|c| c.get());
         assert!(pages.len() >= 61, "{}", pages.len());
-        assert_eq!(calls, 1, "指紋を {calls} 回計算した（章は 61）");
+        assert_eq!(calls, 0, "指紋を {calls} 回計算した（章は 61）");
     }
 
     /// Glyph ranges from the shaper can end inside a multi-byte

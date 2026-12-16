@@ -4429,6 +4429,24 @@ pub(crate) fn set_test_ceilings((items, pages): (Option<usize>, Option<usize>)) 
     TEST_PAGE_CEILING.with(|c| c.set(pages));
 }
 
+// テストで、`layout_chapter` を呼んだ回数を数える（呼び出しの数え方は、テストのときだけ入る）。
+// 並列に組む別のスレッドへは、`test_chapter_counter` で取り出して `set_test_chapter_counter` で渡す。
+#[cfg(test)]
+thread_local! {
+    static TEST_CHAPTER_COUNTER: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicUsize>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_chapter_counter() -> Option<Arc<std::sync::atomic::AtomicUsize>> {
+    TEST_CHAPTER_COUNTER.with(|c| c.borrow().clone())
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_chapter_counter(counter: Option<Arc<std::sync::atomic::AtomicUsize>>) {
+    TEST_CHAPTER_COUNTER.with(|c| *c.borrow_mut() = counter);
+}
+
 /// 組版が打ち切られた上限。値は、そのとき効いていた上限。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LayoutCeiling {
@@ -8865,6 +8883,12 @@ pub(crate) fn layout_chapter(
     if chapter_index >= book.chapters.len() {
         return LayoutOutcome::default();
     }
+    #[cfg(test)]
+    TEST_CHAPTER_COUNTER.with(|c| {
+        if let Some(counter) = c.borrow().as_ref() {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
     layout_chapters(fs, book, settings, font_aliases, &[chapter_index])
 }
 
