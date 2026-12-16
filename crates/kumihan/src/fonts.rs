@@ -216,13 +216,33 @@ impl fmt::Debug for FontData {
 /// engine. Rasterised glyphs are remembered inside, behind a lock; laying out
 /// a chapter holds the same lock, so a glyph is not drawn while a chapter is
 /// being laid out on another thread. The contents are not public.
+///
+/// The worker threads' font systems that a whole-book layout keeps between
+/// calls are kept here too, so every [`BookSession`](crate::BookSession) of
+/// the engine shares them, and they are released only when the last clone of
+/// the `Fonts` is dropped.
 #[derive(Clone)]
 pub struct Fonts {
     shared: Arc<Mutex<FontState>>,
 }
 
+/// Font systems of the worker threads of a parallel whole-book layout, kept
+/// between calls so their font-matching caches stay warm (a cold worker
+/// re-matches against every system face and takes longer than a serial
+/// layout would). Each holds a clone of the font database as it was when the
+/// pool was built, so the pool is good only while the database is the same:
+/// `signature` is (face count, loaded fonts) at that time.
+pub(crate) struct WorkerPool {
+    pub(crate) signature: (usize, usize),
+    pub(crate) workers: Vec<FontSystem>,
+}
+
 pub(crate) struct FontState {
     pub(crate) system: FontSystem,
+    /// The worker font systems no layout is using now. A layout takes what it
+    /// needs and puts them back when it ends normally; one that finds the
+    /// pool empty builds its own and never waits.
+    pub(crate) layout_workers: Option<WorkerPool>,
     /// 埋め込みの字体の中身の指紋 → (実際の家族名、太さ、斜体)。同じ字体を 2 度開いても
     /// 面を二重に登録せず、別名は字体ごとに引けるようにする。
     pub(crate) loaded_fonts: HashMap<u64, (String, u16, bool)>,
@@ -355,6 +375,7 @@ impl Fonts {
         Self {
             shared: Arc::new(Mutex::new(FontState {
                 system,
+                layout_workers: None,
                 loaded_fonts: HashMap::new(),
                 font_aliases: Vec::new(),
                 fonts_registered_for: HashSet::new(),

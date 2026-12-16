@@ -10,6 +10,7 @@ use std::sync::Arc;
 use crate::css::StyleSheet;
 use crate::display::Page;
 use crate::fixed_layout::{fixed_layout_spread_page, FixedPagePlacement, FixedSpread};
+use crate::fonts::WorkerPool;
 use crate::{
     book, cache, decode_woff, decode_woff2, layout, merge_scroll_pages, Book, Chapter, Engine,
     Error, FontAlias, Fonts, LayoutSettings, LayoutWarning, LayoutWarningKind, Limit, Result,
@@ -51,21 +52,16 @@ pub struct PageLayout {
 /// borrow the engine: both can be used (and sent to other threads) on their
 /// own, and the [`Fonts`] of [`BookSession::fonts`] draw its pages.
 ///
-/// Laying out takes `&mut self`, so one thread uses a session at a time. A
-/// session keeps the font systems of its worker threads between calls, so a
-/// second whole-book layout in the same session starts warm.
+/// Laying out takes `&mut self`, so one thread uses a session at a time. The
+/// font systems of the worker threads of a whole-book layout are kept in the
+/// engine's [`Fonts`], not in the session, so a whole-book layout that starts
+/// later (of another book, or in another session of the same engine) starts
+/// warm.
 pub struct BookSession {
     book: Arc<Book>,
     fonts: Fonts,
     /// Upper bound on layout worker threads; `0` is automatic.
     max_layout_threads: usize,
-    /// Worker font systems for parallel whole-book layout, kept between calls
-    /// so their font-matching caches stay warm (a cold worker re-matches
-    /// against every system face and is slower than serial layout). Dropped
-    /// when the font database changes, since their cloned databases would be
-    /// stale. The signature is (face count, loaded fonts).
-    layout_workers: Vec<cosmic_text::FontSystem>,
-    layout_workers_signature: (usize, usize),
 }
 
 impl std::fmt::Debug for BookSession {
@@ -125,15 +121,18 @@ impl BookSession {
             book,
             fonts,
             max_layout_threads,
-            layout_workers: Vec::new(),
-            layout_workers_signature: (0, 0),
         }
     }
 
-    /// Whether the session holds worker font systems from a parallel layout.
+    /// Whether worker font systems from a parallel layout are waiting in the
+    /// engine's fonts.
     #[cfg(test)]
     pub(crate) fn has_workers(&self) -> bool {
-        !self.layout_workers.is_empty()
+        self.fonts
+            .lock()
+            .layout_workers
+            .as_ref()
+            .is_some_and(|pool| !pool.workers.is_empty())
     }
 
     /// The book of this session.
@@ -151,12 +150,12 @@ impl BookSession {
     /// Run a layout entry point and turn a panic inside it into
     /// [`ErrorKind::Panicked`](crate::ErrorKind::Panicked).
     ///
-    /// `AssertUnwindSafe` is sound here: the session's mutable state is worker
-    /// font systems that can be rebuilt, and the font database only grows.
-    /// After a panic the worker pool is dropped, so nothing built by the
-    /// interrupted call is reused, and the call returns the error instead of a
-    /// result. The fonts the book registered stay, because the book is still
-    /// open.
+    /// `AssertUnwindSafe` is sound here: the session has no mutable state of its
+    /// own, and the font database only grows. The workers a call took from the
+    /// engine's pool are local to it and are dropped when the panic unwinds, so
+    /// nothing built by the interrupted call is reused, and the call returns
+    /// the error instead of a result. The fonts the book registered stay,
+    /// because the book is still open.
     fn catch_panic<T>(
         &mut self,
         site: &'static str,
@@ -164,13 +163,10 @@ impl BookSession {
     ) -> Result<T> {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))) {
             Ok(value) => value,
-            Err(payload) => {
-                self.layout_workers.clear();
-                Err(Error::panicked(format!(
-                    "{site}: {}",
-                    book::panic_message(payload.as_ref())
-                )))
-            }
+            Err(payload) => Err(Error::panicked(format!(
+                "{site}: {}",
+                book::panic_message(payload.as_ref())
+            ))),
         }
     }
 
@@ -225,8 +221,13 @@ impl BookSession {
         // matching (measured), which only pays off on large
         // books or once the pool is warm. An explicit thread
         // count always parallelises.
-        let pool_warm =
-            !self.layout_workers.is_empty() && self.layout_workers_signature == self.signature();
+        let pool_warm = {
+            let state = self.fonts.lock();
+            state
+                .layout_workers
+                .as_ref()
+                .is_some_and(|pool| pool.signature == signature_of(&state))
+        };
         let worth_parallel = self.max_layout_threads > 1 || pool_warm || work_bytes >= 1024 * 1024;
         // 並列に組んだ結果は、そのまま章の順に使う。組み直すのは、worker で落ちた章だけ。
         let mut laid_out =
@@ -248,13 +249,6 @@ impl BookSession {
         Ok(result)
     }
 
-    /// The font database's face count and loaded font count: what tells a
-    /// worker's copy of the database that it is out of date.
-    fn signature(&self) -> (usize, usize) {
-        let state = self.fonts.lock();
-        (state.system.db().faces().count(), state.loaded_fonts.len())
-    }
-
     /// Typeset `chapters` on `threads` workers. Returns one
     /// slot per requested chapter; `None` means that chapter
     /// failed on a worker and the caller should redo it
@@ -268,33 +262,55 @@ impl BookSession {
         shared_budget: &Arc<std::sync::atomic::AtomicUsize>,
     ) -> Vec<Option<layout::LayoutOutcome>> {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        // Reuse pooled workers while the font database is
-        // unchanged; rebuild when it grows.
-        let signature = self.signature();
-        if signature != self.layout_workers_signature {
-            self.layout_workers.clear();
-            self.layout_workers_signature = signature;
-        }
-        let (locale, font_aliases) = {
-            let state = self.fonts.lock();
+        // One lock takes what the pool holds, the signature it is good for, and
+        // one copy of the database to build more workers from, so that the
+        // workers made here and their signature agree even when another
+        // thread registers a font meanwhile. A pool that is out of date is
+        // dropped after the lock is released.
+        let mut stale = Vec::new();
+        let (mut workers, signature, locale, font_aliases, db) = {
+            let mut state = self.fonts.lock();
+            let signature = signature_of(&state);
+            let mut workers = Vec::new();
+            if let Some(pool) = state.layout_workers.take() {
+                if pool.signature == signature {
+                    let mut all = pool.workers;
+                    let keep = all.len().saturating_sub(threads);
+                    workers = all.split_off(keep);
+                    if !all.is_empty() {
+                        state.layout_workers = Some(WorkerPool {
+                            signature,
+                            workers: all,
+                        });
+                    }
+                } else {
+                    stale = pool.workers;
+                }
+            }
+            let db = (workers.len() < threads).then(|| state.system.db().clone());
             (
+                workers,
+                signature,
                 state.system.locale().to_string(),
                 state.font_aliases.clone(),
+                db,
             )
         };
-        let mut workers = std::mem::take(&mut self.layout_workers);
+        drop(stale);
+        #[cfg(test)]
+        crate::book::fault::check("session_workers");
         while workers.len() < threads {
             // Clone the database per worker: slotmap keys
             // (font IDs) survive the clone, embedded font
             // payloads are Arc-shared, and system faces are
             // file references, so this is far cheaper than
             // rescanning system fonts.
+            let Some(db) = db.as_ref() else { break };
             workers.push(cosmic_text::FontSystem::new_with_locale_and_db(
                 locale.clone(),
-                self.fonts.lock().system.db().clone(),
+                db.clone(),
             ));
         }
-        workers.truncate(threads);
         let font_aliases = &font_aliases;
         #[cfg(test)]
         let test_ceilings = layout::test_ceilings();
@@ -305,7 +321,7 @@ impl BookSession {
             .iter()
             .map(|_| std::sync::Mutex::new(None))
             .collect();
-        let returned: Vec<cosmic_text::FontSystem> = std::thread::scope(|scope| {
+        let returned: Vec<(cosmic_text::FontSystem, bool)> = std::thread::scope(|scope| {
             let handles: Vec<_> = workers
                 .into_iter()
                 .map(|mut fs| {
@@ -319,6 +335,9 @@ impl BookSession {
                         layout::set_test_ceilings(test_ceilings);
                         #[cfg(test)]
                         layout::set_test_chapter_counter(test_counter.clone());
+                        // A font system that was inside a chapter that panicked
+                        // is not put back: it may hold half-built state.
+                        let mut panicked = false;
                         loop {
                             let slot = next.fetch_add(1, Ordering::Relaxed);
                             let Some(&chapter_index) = chapters.get(slot) else {
@@ -338,13 +357,16 @@ impl BookSession {
                                         font_aliases,
                                     )
                                 }));
-                            if let Ok(outcome) = outcome {
-                                if let Ok(mut cell) = results[slot].lock() {
-                                    *cell = Some(outcome);
+                            match outcome {
+                                Ok(outcome) => {
+                                    if let Ok(mut cell) = results[slot].lock() {
+                                        *cell = Some(outcome);
+                                    }
                                 }
+                                Err(_) => panicked = true,
                             }
                         }
-                        fs
+                        (fs, panicked)
                     })
                 })
                 .collect();
@@ -353,7 +375,35 @@ impl BookSession {
                 .filter_map(|handle| handle.join().ok())
                 .collect()
         });
-        self.layout_workers = returned;
+        // Put the workers back, only if the database is still the one they
+        // were cloned from. When another layout put its own back meanwhile,
+        // keep the larger set (at most 8, the most threads ever used).
+        let returned: Vec<_> = returned
+            .into_iter()
+            .filter_map(|(fs, panicked)| (!panicked).then_some(fs))
+            .collect();
+        let mut spare = Vec::new();
+        {
+            let mut state = self.fonts.lock();
+            if signature_of(&state) == signature {
+                let mut all = returned;
+                match state.layout_workers.take() {
+                    Some(pool) if pool.signature == signature => {
+                        all.extend(pool.workers);
+                        spare = all.split_off(all.len().min(8));
+                    }
+                    Some(pool) => spare = pool.workers,
+                    None => {}
+                }
+                state.layout_workers = Some(WorkerPool {
+                    signature,
+                    workers: all,
+                });
+            } else {
+                spare = returned;
+            }
+        }
+        drop(spare);
         results
             .into_iter()
             .map(|cell| cell.into_inner().unwrap_or(None))
@@ -726,6 +776,12 @@ fn cut_warning(chapter_index: usize, cut: Option<layout::LayoutCeiling>) -> Opti
     })
 }
 
+/// What tells a worker's copy of the font database that it is out of date: the
+/// face count and the number of loaded fonts.
+fn signature_of(state: &crate::fonts::FontState) -> (usize, usize) {
+    (state.system.db().faces().count(), state.loaded_fonts.len())
+}
+
 /// Register the fonts a book embeds, unless that was done already.
 /// Called when a session is made, so a book opened by [`open`](crate::open) or
 /// [`OpenOptions::open`](crate::OpenOptions::open) (or for another engine) is
@@ -965,9 +1021,9 @@ mod tests {
         assert_eq!(format!("{:?}", after.pages), format!("{:?}", alone.pages));
     }
 
-    /// 組む途中で panic しても、作業者は捨てられ、本の字体は残り、次の組版は動く。
+    /// 作業者を取り出している間に panic したら、取り出した作業者は置き場に戻らない。本の字体は残り、次の組版は動く。
     #[test]
-    fn a_panic_drops_the_workers_and_keeps_the_fonts_of_the_book() {
+    fn a_panic_while_workers_are_taken_does_not_put_them_back() {
         let mut book = many_chapters(12);
         book.fonts.insert(
             "f.ttf".to_string(),
@@ -984,19 +1040,86 @@ mod tests {
         let registered = engine.fonts.lock().fonts_registered_for.len();
         assert_eq!(registered, 1);
 
+        // 取り出す前に落ちたときは、置き場にそのまま残る。
         fault::arm("session_layout");
         let failed = session.layout(&settings());
         fault::disarm();
-        let error = failed.expect_err("a panic outside a chapter is an error");
+        assert_eq!(
+            failed.expect_err("a panic outside a chapter").kind(),
+            ErrorKind::Panicked
+        );
+        assert!(session.has_workers(), "nothing was taken yet");
+
+        // 取り出したあとに落ちたときは、戻らない。
+        fault::arm("session_workers");
+        let failed = session.layout(&settings());
+        fault::disarm();
+        let error = failed.expect_err("a panic while the workers are taken");
         assert_eq!(error.kind(), ErrorKind::Panicked);
         assert!(error
             .to_string()
-            .contains("injected fault at session_layout"));
-        assert!(!session.has_workers(), "the workers are dropped");
+            .contains("injected fault at session_workers"));
+        assert!(!session.has_workers(), "the taken workers are not put back");
         assert_eq!(engine.fonts.lock().fonts_registered_for.len(), registered);
 
         let again = session.layout(&settings()).unwrap();
         assert_eq!(format!("{:?}", again.pages), format!("{:?}", whole.pages));
+        assert!(session.has_workers());
+    }
+
+    /// 作業者は Engine 側にあるので、本を替えても使い回され、結果は新しい `Engine` で組んだものと同じになる。
+    #[test]
+    fn workers_are_reused_for_the_next_book_and_the_result_is_the_same() {
+        let engine = Engine::builder().max_layout_threads(3).build();
+        let first = many_chapters(12);
+        let mut second = many_chapters(9);
+        second.title = "B".to_string();
+        let mut a = engine.session(first).unwrap();
+        a.layout(&settings()).unwrap();
+        assert!(a.has_workers());
+        drop(a);
+        let mut b = engine.session(second.clone()).unwrap();
+        let on_shared = b.layout(&settings()).unwrap();
+        assert!(b.has_workers(), "the workers went back for the next one");
+
+        let fresh = Engine::builder().max_layout_threads(3).build();
+        let alone = fresh.session(second).unwrap().layout(&settings()).unwrap();
+        assert_eq!(
+            format!("{:?}", on_shared.pages),
+            format!("{:?}", alone.pages)
+        );
+    }
+
+    /// 同じ `Engine` の 2 つの session が同時に並列で組んでも、結果は 1 つずつ組んだものと同じで、置き場は壊れない。
+    #[test]
+    fn two_sessions_of_one_engine_can_lay_out_in_parallel_at_once() {
+        let engine = Engine::builder().max_layout_threads(3).build();
+        let book_a = Arc::new(many_chapters(12));
+        let book_b = Arc::new(many_chapters(10));
+        let reference = |book: &Arc<Book>| {
+            let fresh = Engine::builder().max_layout_threads(3).build();
+            let laid = fresh
+                .session(book.clone())
+                .unwrap()
+                .layout(&settings())
+                .unwrap();
+            format!("{:?}", laid.pages)
+        };
+        let (want_a, want_b) = (reference(&book_a), reference(&book_b));
+        for _ in 0..3 {
+            let mut sa = engine.session(book_a.clone()).unwrap();
+            let mut sb = engine.session(book_b.clone()).unwrap();
+            let (got_a, got_b) = std::thread::scope(|scope| {
+                let a = scope.spawn(|| format!("{:?}", sa.layout(&settings()).unwrap().pages));
+                let b = scope.spawn(|| format!("{:?}", sb.layout(&settings()).unwrap().pages));
+                (a.join().unwrap(), b.join().unwrap())
+            });
+            assert_eq!(got_a, want_a);
+            assert_eq!(got_b, want_b);
+        }
+        let pool = engine.fonts.lock();
+        let held = pool.layout_workers.as_ref().map_or(0, |p| p.workers.len());
+        assert!(held <= 8, "{held} workers are kept");
     }
 
     /// session は `Engine` を借りない。`Engine` を先に落としても、組めて、描ける字体も残る。
