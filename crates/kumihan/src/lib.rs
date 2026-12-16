@@ -414,6 +414,27 @@ pub struct LayoutSettings {
     font_size_cap: Option<f32>,
 }
 
+/// A safety limit on the size of a laid-out chapter.
+///
+/// Reaching one cuts the chapter short and is reported as
+/// [`LayoutWarningKind::LimitReached`].
+///
+/// New limits may be added in a minor release, so a `match` needs a
+/// wildcard arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Limit {
+    /// The cap on the display items of one chapter. The chapter stops
+    /// before the end and its pages are the ones laid out so far.
+    DisplayItems,
+    /// The cap on the pages of one chapter. The chapter stops before
+    /// the end and its pages are the ones laid out so far.
+    Pages,
+    /// The cap on the items one block can make. Only that block's
+    /// text is cut short and the rest of the chapter is laid out.
+    BlockItems,
+}
+
 /// What a [`LayoutWarning`] is about.
 ///
 /// New kinds may be added in a minor release, so a `match` needs a
@@ -421,13 +442,10 @@ pub struct LayoutSettings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum LayoutWarningKind {
-    /// Part of a chapter was left out at a safety limit. Which part
-    /// depends on the limit: at the cap on display items or on pages,
-    /// the chapter stops before the end and its pages are the ones
-    /// laid out so far; at the cap on the items one block can make,
-    /// only that block's text is cut short and the rest of the
-    /// chapter is laid out. [`LayoutWarning::message`] says which.
-    LimitReached,
+    /// Part of a chapter was left out at a safety limit. The
+    /// [`Limit`] says which one; [`LayoutWarning::message`] gives the
+    /// chapter and the value of the limit.
+    LimitReached(Limit),
     /// A chapter could not be typeset (the typesetter panicked on
     /// it), so its place holds a single page that says so and the
     /// other chapters are laid out as usual.
@@ -5783,7 +5801,10 @@ mod coverage_tests {
         layout::TEST_ITEM_CEILING.with(|c| c.set(None));
         let warnings = cut.warnings;
         assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert_eq!(warnings[0].kind, LayoutWarningKind::LimitReached);
+        assert_eq!(
+            warnings[0].kind,
+            LayoutWarningKind::LimitReached(Limit::DisplayItems)
+        );
         assert_eq!(warnings[0].chapter_index, Some(0));
         assert!(
             warnings[0]
@@ -5826,7 +5847,10 @@ mod coverage_tests {
             .warnings;
         layout::TEST_ITEM_CEILING.with(|c| c.set(None));
         assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert_eq!(warnings[0].kind, LayoutWarningKind::LimitReached);
+        assert_eq!(
+            warnings[0].kind,
+            LayoutWarningKind::LimitReached(Limit::BlockItems)
+        );
         // 章の残りを組まなかったのではなく、1 つのブロックの本文を切ったと伝える。
         assert!(
             warnings[0].message.contains("a block cut at the limit")
@@ -5917,7 +5941,10 @@ mod coverage_tests {
         layout::TEST_PAGE_CEILING.with(|c| c.set(None));
         assert!(!pages.is_empty() && pages.len() <= 3, "{}", pages.len());
         assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert_eq!(warnings[0].kind, LayoutWarningKind::LimitReached);
+        assert_eq!(
+            warnings[0].kind,
+            LayoutWarningKind::LimitReached(Limit::Pages)
+        );
         assert!(
             warnings[0].message.contains("page limit (2 pages)"),
             "{}",
@@ -5958,7 +5985,7 @@ mod coverage_tests {
         let cut: Vec<usize> = laid
             .warnings
             .iter()
-            .filter(|w| w.kind == LayoutWarningKind::LimitReached)
+            .filter(|w| w.kind == LayoutWarningKind::LimitReached(Limit::DisplayItems))
             .filter_map(|w| w.chapter_index)
             .collect();
         assert_eq!(cut, vec![0, 2, 4]);

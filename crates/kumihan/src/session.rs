@@ -12,8 +12,8 @@ use crate::display::Page;
 use crate::fixed_layout::{fixed_layout_spread_page, FixedPagePlacement, FixedSpread};
 use crate::{
     book, cache, decode_woff, decode_woff2, layout, merge_scroll_pages, Book, Chapter, Engine,
-    Error, FontAlias, Fonts, LayoutSettings, LayoutWarning, LayoutWarningKind, Result, ScrollMode,
-    WritingMode,
+    Error, FontAlias, Fonts, LayoutSettings, LayoutWarning, LayoutWarningKind, Limit, Result,
+    ScrollMode, WritingMode,
 };
 
 /// The pages of a whole book or of one chapter, with the warnings of the call
@@ -694,23 +694,33 @@ impl BookSession {
 
 /// 章が上限で途中までになったときの知らせ。
 fn cut_warning(chapter_index: usize, cut: Option<layout::LayoutCeiling>) -> Option<LayoutWarning> {
-    let message = match cut? {
-        layout::LayoutCeiling::DisplayItems(n) => format!(
-            "chapter {chapter_index} was cut at the display item limit ({n} items): \
+    let cut = cut?;
+    let (limit, message) = match cut {
+        layout::LayoutCeiling::DisplayItems(n) => (
+            Limit::DisplayItems,
+            format!(
+                "chapter {chapter_index} was cut at the display item limit ({n} items): \
              the rest of the chapter is dropped"
+            ),
         ),
-        layout::LayoutCeiling::Pages(n) => format!(
-            "chapter {chapter_index} was cut at the page limit ({n} pages): \
+        layout::LayoutCeiling::Pages(n) => (
+            Limit::Pages,
+            format!(
+                "chapter {chapter_index} was cut at the page limit ({n} pages): \
              the rest of the chapter is dropped"
+            ),
         ),
-        layout::LayoutCeiling::BlockItems(n) => format!(
-            "chapter {chapter_index} had a block cut at the limit on the items one block \
+        layout::LayoutCeiling::BlockItems(n) => (
+            Limit::BlockItems,
+            format!(
+                "chapter {chapter_index} had a block cut at the limit on the items one block \
              can make ({n} items): the rest of that block is dropped, and the rest of \
              the chapter is laid out"
+            ),
         ),
     };
     Some(LayoutWarning {
-        kind: LayoutWarningKind::LimitReached,
+        kind: LayoutWarningKind::LimitReached(limit),
         chapter_index: Some(chapter_index),
         message,
     })

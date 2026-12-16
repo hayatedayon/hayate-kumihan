@@ -137,7 +137,9 @@ LayoutSettings | struct [non_exhaustive] | { page_width: f32, page_height: f32, 
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
 LayoutWarning | struct [non_exhaustive] | { kind: LayoutWarningKind, chapter_index: Option<usize>, message: String }
     traits: Clone, Debug, Display, Eq, PartialEq, StructuralPartialEq
-LayoutWarningKind | enum [non_exhaustive] | { LimitReached, ChapterFailed }
+LayoutWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterFailed }
+    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+Limit | enum [non_exhaustive] | { DisplayItems, Pages, BlockItems }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 LinkArea | struct [non_exhaustive] | { rect: Rect, target: LinkTarget }
     traits: Clone, Debug
