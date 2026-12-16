@@ -867,7 +867,6 @@ pub(crate) fn register_book_fonts(
                 weight_max: face.weight_max.unwrap_or(weight),
                 italic: face.italic.unwrap_or(font.italic),
                 actual: font.internal,
-                face_weight: font.weight,
                 unicode_ranges: face.unicode_ranges.clone(),
             };
             if !aliases.contains(&alias) {
@@ -1774,12 +1773,9 @@ mod tests {
              <i>italic</i> <code>code</code></p><p style=\"font-family: serif\">serif</p>\
              <p style=\"font-family: NoSuchFamily\">none</p></body></html>"
             .to_string();
-        let pages = engine
-            .session(book)
-            .unwrap()
-            .layout(&settings())
-            .unwrap()
-            .pages;
+        let laid = engine.session(book).unwrap().layout(&settings()).unwrap();
+        assert!(laid.warnings.is_empty(), "{:?}", laid.warnings);
+        let pages = laid.pages;
         assert!(drawable_glyphs(engine.fonts(), &pages) > 0);
         let state = engine.fonts.lock();
         let families: std::collections::HashSet<_> = pages
@@ -1795,6 +1791,195 @@ mod tests {
             })
             .collect();
         assert_eq!(families.len(), 1, "every glyph is set in the one book font");
+    }
+
+    /// 組んだページの字の、字体の家族名（`Fonts` の中の最初の名前）。
+    fn glyph_families(fonts: &Fonts, pages: &[Page]) -> Vec<String> {
+        let state = fonts.lock();
+        pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .filter_map(|item| match item {
+                DisplayItem::Glyph(glyph) => state
+                    .system
+                    .db()
+                    .face(glyph.font_id.0)
+                    .map(|face| face.families[0].0.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// システムや利用者の字体が無い `Engine` では、本の字体を、字体が持つ太さで引いて組む。太さが要求と
+    /// 合わなくても、名指しの有無、総称、見つからない名前、太さの範囲の宣言、`wght` の指定によらず、
+    /// どれも本の字体で組めて、panic しない。
+    #[test]
+    fn a_book_font_sets_every_weight_form_on_an_engine_without_other_fonts() {
+        let font = || font_with_widths("HayateSwapFont_", 100);
+        let range_css =
+            "@font-face { font-family: \"Emb\"; font-weight: 100 900; src: url(f.ttf); } \
+                         p.e { font-family: Emb; }";
+        let forms: [(&str, Option<&str>, &str); 5] = [
+            (
+                "unnamed heading",
+                None,
+                "<h1>heading</h1><p class=\"e\">x</p>",
+            ),
+            (
+                "generic family",
+                None,
+                "<p style=\"font-family: serif\"><b>bold</b></p><p class=\"e\">x</p>",
+            ),
+            (
+                "range on a static font",
+                Some(range_css),
+                "<p class=\"e\"><b>bold</b></p>",
+            ),
+            (
+                "wght setting",
+                None,
+                "<p style=\"font-variation-settings: 'wght' 650\">weight</p><p class=\"e\">x</p>",
+            ),
+            (
+                "unknown first family",
+                None,
+                "<p style=\"font-family: Nope, Emb\"><b>bold</b></p>",
+            ),
+        ];
+        for (what, css, body) in forms {
+            let engine = engine_without_fonts();
+            let mut book = book_with_font("Emb", font(), "x");
+            if let Some(css) = css {
+                book.css_files[0].1 = css.to_string();
+            }
+            book.chapters[0].xhtml = format!("<html><body>{body}</body></html>");
+            let laid = engine
+                .session(book)
+                .unwrap()
+                .layout(&settings())
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(laid.warnings.is_empty(), "{what}: {:?}", laid.warnings);
+            let pages = laid.pages;
+            let families = glyph_families(engine.fonts(), &pages);
+            assert!(!families.is_empty(), "{what}");
+            let book_font = families
+                .iter()
+                .all(|f| f.starts_with(crate::fonts::BOOK_FAMILY_PREFIX));
+            assert!(book_font, "{what}: a glyph was not set in the book font");
+            assert!(drawable_glyphs(engine.fonts(), &pages) > 0, "{what}");
+        }
+    }
+
+    /// システムや利用者の字体がある `Engine` で、400 だけの本の字体を名指しした段落の太字は、本の字体に
+    /// 要求の太さが無いので、本の字体でなく、システムや利用者の要求の太さの字体で組まれる。
+    #[test]
+    fn bold_text_in_a_regular_only_book_font_uses_the_system_font() {
+        let engine = Engine::new();
+        let mut book = book_with_font("Emb", font_with_widths("HayateSwapFont_", 100), "x");
+        book.chapters[0].xhtml =
+            "<html><body><p class=\"e\"><b>bold</b></p></body></html>".to_string();
+        let pages = engine
+            .session(book)
+            .unwrap()
+            .layout(&settings())
+            .unwrap()
+            .pages;
+        let families = glyph_families(engine.fonts(), &pages);
+        assert!(!families.is_empty());
+        assert!(
+            families
+                .iter()
+                .all(|f| !f.starts_with(crate::fonts::BOOK_FAMILY_PREFIX)),
+            "{families:?}"
+        );
+    }
+
+    /// 本の字体の内部の家族名は、style sheet からは名指しできない。名指しても、無い名前として扱う。
+    #[test]
+    fn a_style_sheet_cannot_name_the_internal_family_of_a_book_font() {
+        let engine = Engine::new();
+        let _a = engine
+            .session(book_with_font(
+                "EmbA",
+                font_with_widths("HayateSwapFont_", 100),
+                "abc",
+            ))
+            .unwrap();
+        let internal = engine
+            .fonts
+            .lock()
+            .book_fonts
+            .values()
+            .next()
+            .unwrap()
+            .internal
+            .clone();
+        let mut other = many_chapters(1);
+        other.chapters[0].xhtml = format!(
+            "<html><body><p style=\"font-family: '{internal}'\">naming another book</p></body></html>"
+        );
+        let pages = engine
+            .session(other)
+            .unwrap()
+            .layout(&settings())
+            .unwrap()
+            .pages;
+        let families = glyph_families(engine.fonts(), &pages);
+        assert!(!families.is_empty());
+        assert!(families
+            .iter()
+            .all(|f| !f.starts_with(crate::fonts::BOOK_FAMILY_PREFIX)));
+    }
+
+    /// SVG の `<text>` も、ほかの開いている本の字体を使わない。A を閉じたあとに並列で組んだ SVG の画素が、
+    /// 新しい `Engine` で組んだものと同じになる。
+    #[cfg(feature = "svg")]
+    #[test]
+    fn svg_text_does_not_use_the_fonts_of_other_open_books() {
+        let svg_book = |width: u32| {
+            let mut book = many_chapters_with_font(
+                4,
+                "HayateSwapFont_",
+                font_with_widths("HayateSwapFont_", width),
+            );
+            for chapter in &mut book.chapters {
+                chapter.xhtml = "<html><body><svg width=\"300\" height=\"80\" \
+                     xmlns=\"http://www.w3.org/2000/svg\"><text x=\"10\" y=\"50\" \
+                     font-size=\"40\" font-family=\"HayateSwapFont_\">wide</text></svg></body></html>"
+                    .to_string();
+            }
+            book
+        };
+        let pixels = |pages: &[Page]| -> Vec<Vec<u8>> {
+            pages
+                .iter()
+                .flat_map(|page| &page.items)
+                .filter_map(|item| match item {
+                    DisplayItem::Image(image) => Some(image.image.decode().unwrap().rgba.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let fresh = Engine::builder().max_layout_threads(2).build();
+        let want = pixels(
+            &fresh
+                .session(svg_book(50))
+                .unwrap()
+                .layout(&settings())
+                .unwrap()
+                .pages,
+        );
+        assert!(!want.is_empty());
+        let engine = Engine::builder().max_layout_threads(2).build();
+        let a = engine.session(svg_book(200)).unwrap();
+        let mut b = engine.session(svg_book(50)).unwrap();
+        drop(a);
+        let got = pixels(&b.layout(&settings()).unwrap().pages);
+        assert_eq!(got, want);
+        let a_open = engine.session(svg_book(200)).unwrap();
+        let again = pixels(&b.layout(&settings()).unwrap().pages);
+        assert_eq!(again, want, "with another book open");
+        drop(a_open);
     }
 
     /// 作業者を取り出している間に panic したら、取り出した作業者は置き場に戻らない。本の字体は残り、次の組版は動く。

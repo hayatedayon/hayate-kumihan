@@ -647,22 +647,14 @@ impl RunStyle {
                     .collect()
             })
             .unwrap_or_default();
-        let pick = |name: Option<&str>| -> (FamilyChoice, Vec<(u32, u32)>, Option<&FontAlias>) {
+        let pick = |name: Option<&str>| -> (FamilyChoice, Vec<(u32, u32)>) {
             match name {
-                None => (
-                    FamilyChoice::Name(settings.font_family.clone()),
-                    Vec::new(),
-                    None,
-                ),
+                None => (FamilyChoice::Name(settings.font_family.clone()), Vec::new()),
                 Some(name) => match name.to_ascii_lowercase().as_str() {
-                    "serif" => (
-                        FamilyChoice::Name(settings.font_family.clone()),
-                        Vec::new(),
-                        None,
-                    ),
-                    "sans-serif" | "sans" => (FamilyChoice::SansSerif, Vec::new(), None),
-                    "monospace" | "mono" => (FamilyChoice::Monospace, Vec::new(), None),
-                    "cursive" | "fantasy" => (FamilyChoice::Serif, Vec::new(), None),
+                    "serif" => (FamilyChoice::Name(settings.font_family.clone()), Vec::new()),
+                    "sans-serif" | "sans" => (FamilyChoice::SansSerif, Vec::new()),
+                    "monospace" | "mono" => (FamilyChoice::Monospace, Vec::new()),
+                    "cursive" | "fantasy" => (FamilyChoice::Serif, Vec::new()),
                     _ => match resolve_font_alias_entry(
                         font_aliases,
                         name,
@@ -672,15 +664,19 @@ impl RunStyle {
                         Some(alias) => (
                             FamilyChoice::Name(alias.actual.clone()),
                             alias.unicode_ranges.clone(),
-                            Some(alias),
                         ),
-                        None => (FamilyChoice::Name(name.to_string()), Vec::new(), None),
+                        // The internal name of a book font is not a name a style sheet
+                        // can use: it counts as a family that is not installed.
+                        None if name.starts_with(crate::fonts::BOOK_FAMILY_PREFIX) => {
+                            (FamilyChoice::Name(String::new()), Vec::new())
+                        }
+                        None => (FamilyChoice::Name(name.to_string()), Vec::new()),
                     },
                 },
             }
         };
-        let (family, unicode_ranges, primary_alias) = pick(families.first().copied());
-        let (fallback_family, _, _) = pick(families.get(1).copied());
+        let (family, unicode_ranges) = pick(families.first().copied());
+        let (fallback_family, _) = pick(families.get(1).copied());
         let family_rest: Vec<FamilyChoice> = families
             .iter()
             .skip(1)
@@ -709,15 +705,6 @@ impl RunStyle {
                 "slnt" if *value != 0.0 => italic = true,
                 _ => {}
             }
-        }
-        // A book font is looked up at the weight of the file, unless the rule
-        // declares a range (a variable font), where the request stays inside it.
-        if let Some(alias) = primary_alias {
-            weight = if alias.weight == alias.weight_max {
-                alias.face_weight
-            } else {
-                weight.clamp(alias.weight, alias.weight_max)
-            };
         }
         Self {
             family,
@@ -968,6 +955,9 @@ fn cjk_latin_boundary(a: char, b: char) -> bool {
     (cjk(a) && latin(b)) || (latin(a) && cjk(b))
 }
 
+/// 字体が持つ太さと、可変の字体の `wght` 軸の範囲。
+type BookWeight = (u16, Option<(u16, u16)>);
+
 struct Shaper<'a> {
     fs: &'a mut FontSystem,
     /// 再利用する整形バッファ。再帰呼び出し時は一時的に取り出して戻す。
@@ -979,6 +969,8 @@ struct Shaper<'a> {
     has_other_fonts: bool,
     /// 組む本の最初の字体（`has_other_fonts` が偽のときの、最後の頼み）。
     own: Option<FamilyChoice>,
+    /// 本の字体の内部の家族名ごとの、字体が持つ太さと、可変の字体の `wght` 軸の範囲。
+    book_weights: HashMap<String, Option<BookWeight>>,
 }
 
 impl<'a> Shaper<'a> {
@@ -993,6 +985,41 @@ impl<'a> Shaper<'a> {
             installed: HashMap::new(),
             has_other_fonts,
             own: None,
+            book_weights: HashMap::new(),
+        }
+    }
+
+    /// システムや利用者の字体が無いときに、本の字体を引く太さ。この字体を探す道は、要求の太さと字体の
+    /// 太さが同じか、可変の字体の軸の範囲に入るときしか、名指しの面を選ばず、代わりの字体も無いので、
+    /// 字体が持つ太さ（可変なら軸の範囲に収めた太さ）で引く。本の字体でなければ要求のまま。
+    fn book_weight(&mut self, name: &str, requested: u16) -> u16 {
+        if !self.book_weights.contains_key(name) {
+            let found = self
+                .fs
+                .db()
+                .faces()
+                .find(|face| {
+                    crate::fonts::is_book_face(face)
+                        && face.families.first().is_some_and(|(n, _)| n == name)
+                })
+                .map(|face| (face.id, face.weight));
+            let entry = found.map(|(id, weight)| {
+                let wght = u32::from_be_bytes(*b"wght");
+                let axis = self.fs.get_font(id, weight).and_then(|font| {
+                    font.as_swash()
+                        .variations()
+                        .find(|axis| axis.tag() == wght)
+                        .map(|axis| (axis.min_value(), axis.max_value()))
+                });
+                let range = axis.map(|(lo, hi)| (lo.ceil() as u16, hi.floor() as u16));
+                (weight.0, range)
+            });
+            self.book_weights.insert(name.to_string(), entry);
+        }
+        match self.book_weights[name] {
+            Some((_, Some((lo, hi)))) if lo <= hi => requested.clamp(lo, hi),
+            Some((face_weight, _)) => face_weight,
+            None => requested,
         }
     }
 
@@ -1136,6 +1163,18 @@ impl Shaper<'_> {
                 buf
             }
         };
+        let weight = if self.has_other_fonts {
+            style.weight
+        } else {
+            let name = match self.usable_family(style) {
+                FamilyChoice::Name(name) => Some(name.clone()),
+                _ => None,
+            };
+            match name {
+                Some(name) => self.book_weight(&name, style.weight),
+                None => style.weight,
+            }
+        };
         let family = match self.usable_family(style) {
             FamilyChoice::Name(name) => Family::Name(name),
             FamilyChoice::Serif => Family::Serif,
@@ -1144,7 +1183,7 @@ impl Shaper<'_> {
         };
         let mut attrs = Attrs::new()
             .family(family)
-            .weight(Weight(style.weight))
+            .weight(Weight(weight))
             .style(if style.italic {
                 Style::Italic
             } else {
@@ -2725,6 +2764,7 @@ fn decode_svg(
 #[cfg(not(feature = "svg"))]
 fn build_svg_font_db(
     _fs: &FontSystem,
+    _own: &[FontAlias],
     _wanted: &std::collections::HashSet<String>,
     _bold: bool,
     _italic: bool,
@@ -3315,6 +3355,7 @@ fn svg_font_emphasis(bytes: &[u8]) -> (bool, bool) {
 #[cfg(feature = "svg")]
 fn build_svg_font_db(
     fs: &FontSystem,
+    own: &[FontAlias],
     wanted: &std::collections::HashSet<String>,
     bold: bool,
     italic: bool,
@@ -3385,6 +3426,16 @@ fn build_svg_font_db(
     };
     let mut seen: std::collections::HashSet<String> = Default::default();
     for face in fs.db().faces() {
+        // The fonts of other open books stay out: the SVG text of this book must
+        // not depend on which other books are open.
+        if crate::fonts::is_book_face(face)
+            && !face
+                .families
+                .first()
+                .is_some_and(|(name, _)| own.iter().any(|alias| alias.actual == *name))
+        {
+            continue;
+        }
         let embedded = matches!(face.source, Src::Binary(_));
         if !embedded {
             // Skip heavy emphasis collections unless asked for.
@@ -6003,7 +6054,13 @@ fn chapter_segments(
                                         .unwrap_or_default();
                                     all.extend(families);
                                     let (bold, italic) = (bold || kb, italic || ki);
-                                    let db = build_svg_font_db(shaper.fs, &all, bold, italic);
+                                    let db = build_svg_font_db(
+                                        shaper.fs,
+                                        font_aliases,
+                                        &all,
+                                        bold,
+                                        italic,
+                                    );
                                     *svg_fonts = Some((db, all, bold, italic));
                                 }
                             }
@@ -11249,7 +11306,6 @@ mod font_alias_tests {
             weight_max,
             italic,
             actual: actual.to_string(),
-            face_weight: weight,
             unicode_ranges: Vec::new(),
         }
     }

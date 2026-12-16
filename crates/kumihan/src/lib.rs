@@ -584,11 +584,6 @@ pub(crate) struct FontAlias {
     pub weight_max: u16,
     pub italic: bool,
     pub actual: String,
-    /// The weight the font file itself reports. Text in this font is shaped at
-    /// this weight when the rule names one weight, because the font lookup
-    /// accepts the face for a request at that weight only (a book font is not
-    /// picked as a stand-in for another family's weight).
-    pub face_weight: u16,
     /// `unicode-range` of the face; empty = all codepoints.
     pub unicode_ranges: Vec<(u32, u32)>,
 }
