@@ -3018,7 +3018,7 @@ fn outline_toc(doc: &Document, page_index: &HashMap<ObjectId, usize>) -> Vec<Toc
 }
 
 /// Convert a PDF held in memory into a [`Book`]. `path` names the file for error messages and the title.
-pub fn parse_pdf_book(bytes: &[u8], path: &Path) -> Result<Book> {
+pub(crate) fn parse_pdf_book(bytes: &[u8], path: &Path) -> Result<Book> {
     crate::book::guard(|| parse_pdf_book_unguarded(bytes, path))
 }
 

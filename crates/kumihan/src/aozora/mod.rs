@@ -127,7 +127,7 @@ fn open_aozora_unguarded(path: &Path) -> Result<Book> {
 
 /// Parse Aozora-format text into a book. `title_hint` (usually
 /// the file name) is used when the text carries no header.
-pub fn parse_aozora_text(text: &str, title_hint: Option<&str>) -> Result<Book> {
+pub(crate) fn parse_aozora_text(text: &str, title_hint: Option<&str>) -> Result<Book> {
     crate::book::guard(|| Ok(build(text::parse(text), title_hint, &mut |_| None)))
 }
 

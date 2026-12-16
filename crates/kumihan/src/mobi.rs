@@ -1209,7 +1209,7 @@ fn open_mobi_unguarded(path: &Path) -> Result<Book> {
 
 /// Parse MOBI/AZW3 bytes into a [`Book`]. DRM-encrypted
 /// books return [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported).
-pub fn parse_mobi_book(bytes: &[u8], title_hint: &str) -> Result<Book> {
+pub(crate) fn parse_mobi_book(bytes: &[u8], title_hint: &str) -> Result<Book> {
     crate::book::guard(|| parse_mobi_book_unguarded(bytes, title_hint))
 }
 

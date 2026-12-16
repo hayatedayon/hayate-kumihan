@@ -216,6 +216,29 @@ pub use fonts::{
     MIN_SCALE,
 };
 pub use formats::Format;
+
+/// Open a book from a file. The format is chosen by the extension of `path`
+/// ([`Format::from_path`]); an extension that is not known is an
+/// [`ErrorKind::Unsupported`] error. A zip is told apart by what it holds, so
+/// an EPUB renamed `.zip` still opens as an EPUB.
+///
+/// The failure of a malformed book is an [`Error`]; it never panics. To choose a
+/// rendition of an EPUB or lower the limit on a single-text-file book, use
+/// [`OpenOptions::open`].
+pub fn open(path: impl AsRef<Path>) -> Result<Book> {
+    OpenOptions::default().open(path)
+}
+
+/// Open a book held in memory, for hosts that get the bytes from somewhere
+/// other than a file (a download, an archive, a test). The caller names the
+/// [`Format`], because bytes have no extension to read it from.
+///
+/// The size limit for a book written as a single text file (Aozora Bunko text,
+/// HTML, Markdown and the like) is 32 MiB; [`OpenOptions::max_text_bytes`] can
+/// lower it. See [`OpenOptions::open_bytes`].
+pub fn open_bytes(bytes: &[u8], format: Format) -> Result<Book> {
+    OpenOptions::default().open_bytes(bytes, format)
+}
 pub use limits::{EngineStats, Limits};
 pub use location::{BookPosition, CharOffset, TextRange, Utf16Offset};
 pub use search::{SearchHit, SearchOptions};
@@ -244,7 +267,7 @@ use {
         fixed_layout_single_page, fixed_layout_spread_page, fixed_layout_spread_pages,
         FixedPagePlacement, FixedSpread, FixedSpreadOptions,
     },
-    formats::{list_renditions, open_with_options},
+    formats::list_renditions,
     html::{
         chapter_plain_text, parse_chapter, Block, ElemRef, ElemSummary, Inline, InlineContext,
         ParsedChapter, SemanticEntry,
@@ -831,12 +854,22 @@ impl Engine {
         }
     }
 
+    /// The options of an open call, with the single-text-file limit of this
+    /// engine ([`Limits::max_text_bytes`]) applied on top of the caller's.
+    fn open_options_within_limits(&self, options: &OpenOptions) -> OpenOptions {
+        let mut options = options.clone();
+        let engine_limit = self.limits.max_text_bytes();
+        options.max_text_bytes = Some(
+            options
+                .max_text_bytes
+                .map_or(engine_limit, |l| l.min(engine_limit)),
+        );
+        options
+    }
+
     /// Open a book from a file, and register the fonts it embeds. The format is chosen by the extension of `path` ([`Format::from_path`]); an extension that is not known is an [`ErrorKind::Unsupported`] error. Errors are [`Error`]s; a malformed book never panics.
     pub fn open_book(&mut self, path: impl AsRef<Path>) -> book::Result<Book> {
-        formats::check_text_book_size(path.as_ref(), self.limits.max_text_bytes())?;
-        let book = formats::open(path.as_ref())?;
-        self.load_embedded_fonts_guarded(&book)?;
-        Ok(book)
+        self.open_book_with_options(path, &OpenOptions::default())
     }
 
     /// Open a book held in memory, for hosts that get the bytes from
@@ -846,11 +879,12 @@ impl Engine {
     /// [`Engine::open_book`].
     ///
     /// The size limit for a single-text-file book is [`Limits::max_text_bytes`].
-    /// [`formats::open_bytes`] opens the same bytes with a fixed 32 MiB limit.
+    /// [`open_bytes`] opens the same bytes with a fixed 32 MiB limit.
     /// A book opened either way gets its embedded fonts registered when the engine
     /// typesets it.
     pub fn open_bytes(&mut self, bytes: &[u8], format: formats::Format) -> Result<Book> {
-        let book = formats::open_bytes_within(bytes, format, self.limits.max_text_bytes())?;
+        let options = self.open_options_within_limits(&OpenOptions::default());
+        let book = options.open_bytes(bytes, format)?;
         self.load_embedded_fonts_guarded(&book)?;
         Ok(book)
     }
@@ -861,8 +895,7 @@ impl Engine {
         path: impl AsRef<Path>,
         options: &OpenOptions,
     ) -> book::Result<Book> {
-        formats::check_text_book_size(path.as_ref(), self.limits.max_text_bytes())?;
-        let book = formats::open_with_options(path.as_ref(), options)?;
+        let book = self.open_options_within_limits(options).open(path)?;
         self.load_embedded_fonts_guarded(&book)?;
         Ok(book)
     }
@@ -6511,6 +6544,45 @@ mod coverage_tests {
         assert_eq!(drawn(&pages), 12);
     }
 
+    /// The four ways to open a book (`open`, `open_bytes`, `OpenOptions::open`,
+    /// `OpenOptions::open_bytes`) turn a panic into an error.
+    #[cfg(feature = "aozora")]
+    #[test]
+    fn panics_at_the_open_entry_points_become_errors() {
+        let dir = std::env::temp_dir().join(format!("hayate-open-panic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("book.txt");
+        std::fs::write(&path, "本文です。").unwrap();
+        let options = OpenOptions::default();
+        let bytes = "本文です。".as_bytes();
+        type Opened = Result<Book>;
+        let by_path: [(&str, &dyn Fn() -> Opened); 2] = [
+            ("open", &|| open(&path)),
+            ("OpenOptions::open", &|| options.open(&path)),
+        ];
+        let by_bytes: [(&str, &dyn Fn() -> Opened); 2] = [
+            ("open_bytes", &|| open_bytes(bytes, Format::Aozora)),
+            ("OpenOptions::open_bytes", &|| {
+                options.open_bytes(bytes, Format::Aozora)
+            }),
+        ];
+        for (site, entries) in [("open", by_path), ("open_bytes", by_bytes)] {
+            for (name, entry) in entries {
+                book::fault::arm(site);
+                let opened = entry();
+                book::fault::disarm();
+                match opened {
+                    Err(e) if e.kind() == ErrorKind::Panicked => {
+                        assert!(e.to_string().contains(site), "{name}: {e}")
+                    }
+                    other => panic!("{name}: expected Panicked, got {other:?}"),
+                }
+                assert!(entry().is_ok(), "{name} opens once disarmed");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A panic inside an open or layout entry point becomes an error
     /// (open) or an empty result plus a message (layout), not an
     /// unwind into the host.
@@ -6765,6 +6837,8 @@ mod coverage_tests {
             ("cover.rs", "page_thumbnail_png"),
             ("cover.rs", "image_thumbnail_png"),
             ("book.rs", "from_html"),
+            ("book.rs", "open"),
+            ("book.rs", "open_bytes"),
             ("formats/single_html.rs", "parse_html_book"),
             ("formats/markdown.rs", "parse_markdown_book"),
             ("formats/fb2.rs", "parse_fb2_book"),
@@ -6775,7 +6849,7 @@ mod coverage_tests {
         ];
         for (file, name) in guarded {
             let source = sources.iter().find(|(f, _)| f == file).expect(file).1;
-            let head = format!("pub fn {name}(");
+            let head = format!("fn {name}(");
             let at = source
                 .find(&head)
                 .unwrap_or_else(|| panic!("{file}: {name} がない"));

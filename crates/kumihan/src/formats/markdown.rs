@@ -16,7 +16,7 @@ pub(crate) fn open_markdown_unguarded(path: &Path) -> Result<Book> {
 /// Markdown subset: front matter (title/author), ATX headings,
 /// paragraphs, lists, blockquotes, fenced code, tables, hr, and
 /// inline emphasis/code/links/images. Raw HTML lines pass through.
-pub fn parse_markdown_book(markdown: &str, title_hint: &str) -> Result<Book> {
+pub(crate) fn parse_markdown_book(markdown: &str, title_hint: &str) -> Result<Book> {
     crate::book::guard(|| Ok(markdown_book(markdown, title_hint)))
 }
 

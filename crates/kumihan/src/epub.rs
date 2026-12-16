@@ -154,7 +154,7 @@ pub(crate) fn open_epub_path(path: &Path, options: &OpenOptions) -> Result<Book>
 }
 
 /// Open an EPUB held in memory, with the same checks as a file.
-pub fn open_epub_bytes(bytes: &[u8], options: &OpenOptions) -> Result<Book> {
+pub(crate) fn open_epub_bytes(bytes: &[u8], options: &OpenOptions) -> Result<Book> {
     crate::book::guard(|| open_epub_archive(std::io::Cursor::new(bytes), options))
 }
 
@@ -1361,7 +1361,7 @@ mod manifest_order_tests {
         let path =
             std::env::temp_dir().join(format!("hayate-native-test-{}-{name}", std::process::id()));
         std::fs::write(&path, buf).unwrap();
-        let book = crate::formats::open(&path).expect("opens");
+        let book = crate::open(&path).expect("opens");
         let _ = std::fs::remove_file(path);
         book
     }
@@ -1562,7 +1562,7 @@ mod open_error_tests {
             zip.finish().unwrap();
         }
         let path = temp_file("comic.cbz", &buf);
-        let book = crate::formats::open(&path).unwrap();
+        let book = crate::open(&path).unwrap();
         assert_eq!(book.title, "Test Series 3");
         assert_eq!(book.metadata.creators, ["Author A", "Author B"]);
         assert_eq!(book.metadata.language.as_deref(), Some("ja"));
@@ -1588,7 +1588,7 @@ mod open_error_tests {
         // ComicInfo.xml with a right-to-left declaration.
         let bytes = include_bytes!("../tests/fixtures/sample.cb7");
         let path = temp_file("comic.cb7", bytes);
-        let book = crate::formats::open(&path).unwrap();
+        let book = crate::open(&path).unwrap();
         assert_eq!(book.title, "自前CB7");
         assert!(book.fixed_layout);
         assert!(book.vertical);
@@ -1602,7 +1602,7 @@ mod open_error_tests {
         assert_eq!(book.cover.as_ref().unwrap().href, "001.png");
         // Garbage .cb7 errors, never panics.
         let bad = temp_file("bad.cb7", b"not a 7z archive at all");
-        assert!(crate::formats::open(&bad).is_err());
+        assert!(crate::open(&bad).is_err());
     }
 
     #[cfg(not(feature = "cb7"))]
@@ -1610,7 +1610,7 @@ mod open_error_tests {
     fn cb7_without_the_feature_is_unsupported() {
         let bytes = include_bytes!("../tests/fixtures/sample.cb7");
         let path = temp_file("comic-off.cb7", bytes);
-        let err = crate::formats::open(&path).unwrap_err();
+        let err = crate::open(&path).unwrap_err();
         assert_eq!(err.kind(), crate::ErrorKind::Unsupported);
     }
 
@@ -1633,7 +1633,7 @@ mod open_error_tests {
         ];
         for (name, bytes, what) in cases {
             let path = temp_file(name, bytes);
-            match crate::formats::open(&path) {
+            match crate::open(&path) {
                 Err(e) if e.kind() == crate::ErrorKind::Unsupported => {
                     assert_eq!(e.to_string(), format!("unsupported: {what}"), "{name}")
                 }
@@ -1646,19 +1646,19 @@ mod open_error_tests {
     #[test]
     fn broken_zip_is_error_not_panic() {
         let path = temp_file("broken.epub", b"this is not a zip file at all");
-        assert!(crate::formats::open(&path).is_err());
+        assert!(crate::open(&path).is_err());
         let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn missing_file_is_error() {
-        assert!(crate::formats::open(Path::new("/nonexistent/book.epub")).is_err());
+        assert!(crate::open(Path::new("/nonexistent/book.epub")).is_err());
     }
 
     #[test]
     fn zip_without_container_is_error() {
         let path = temp_file("nocontainer.epub", &zip_with(&[("hello.txt", "hi")]));
-        assert!(crate::formats::open(&path).is_err());
+        assert!(crate::open(&path).is_err());
         let _ = std::fs::remove_file(path);
     }
 
@@ -1672,7 +1672,7 @@ mod open_error_tests {
             "noopf.epub",
             &zip_with(&[("META-INF/container.xml", container)]),
         );
-        assert!(crate::formats::open(&path).is_err());
+        assert!(crate::open(&path).is_err());
         let _ = std::fs::remove_file(path);
     }
 
@@ -1691,7 +1691,7 @@ mod open_error_tests {
             "empty.epub",
             &zip_with(&[("META-INF/container.xml", container), ("content.opf", opf)]),
         );
-        let book = crate::formats::open(&path).expect("empty book opens");
+        let book = crate::open(&path).expect("empty book opens");
         assert_eq!(book.title, "空の本");
         assert!(book.chapters.is_empty());
         assert!(book.toc.is_empty());
@@ -1749,7 +1749,7 @@ mod metadata_tests {
 <spine><itemref idref="c"/></spine>
 </package>"#;
         let path = epub_with_opf("fixed.epub", opf);
-        let book = crate::formats::open(&path).expect("opens");
+        let book = crate::open(&path).expect("opens");
         assert!(book.fixed_layout);
         assert_eq!(book.metadata.creators, vec!["著者一", "著者二"]);
         assert_eq!(book.metadata.language.as_deref(), Some("ja"));
@@ -1779,7 +1779,7 @@ mod metadata_tests {
 <spine><itemref idref="ghost"/><itemref idref="cov"/><itemref idref="ghost2"/><itemref idref="c"/></spine>
 </package>"#;
         let path = epub_with_opf("ghost-itemref.epub", opf);
-        let book = crate::formats::open(&path).expect("opens");
+        let book = crate::open(&path).expect("opens");
         assert_eq!(book.chapters.len(), 1);
         assert_eq!(book.chapters[0].spine_index, 1);
         assert_eq!(book.chapters[0].idref.as_deref(), Some("c"));
@@ -1807,7 +1807,7 @@ mod metadata_tests {
 <spine><itemref idref="c"/></spine>
 </package>"##;
         let path = epub_with_opf("roles.epub", opf);
-        let book = crate::formats::open(&path).expect("opens");
+        let book = crate::open(&path).expect("opens");
         let details = &book.metadata.creator_details;
         assert_eq!(details.len(), 3);
         assert_eq!(details[0].name, "John Doe");
@@ -1837,7 +1837,7 @@ mod metadata_tests {
 <spine><itemref idref="c" properties="rendition:layout-pre-paginated"/></spine>
 </package>"#;
         let path = epub_with_opf("epub2.epub", opf);
-        let book = crate::formats::open(&path).expect("opens");
+        let book = crate::open(&path).expect("opens");
         assert!(book.fixed_layout);
         assert_eq!(
             book.cover.as_ref().map(|c| c.href.as_str()),
@@ -1905,7 +1905,7 @@ mod metadata_tests {
             std::process::id()
         ));
         std::fs::write(&path, buf).unwrap();
-        let book = crate::formats::open(&path).expect("opens");
+        let book = crate::open(&path).expect("opens");
         let _ = std::fs::remove_file(path);
         assert!(book.fixed_layout);
         assert_eq!(book.fixed_layout_pages.len(), 2);
@@ -1980,7 +1980,7 @@ mod metadata_tests {
             std::process::id()
         ));
         std::fs::write(&path, buf).unwrap();
-        let book = crate::formats::open(&path).expect("opens");
+        let book = crate::open(&path).expect("opens");
         let _ = std::fs::remove_file(path);
         let sides: Vec<_> = book
             .fixed_layout_pages
@@ -2062,7 +2062,7 @@ mod metadata_tests {
         assert_eq!(renditions[1].label.as_deref(), Some("Fixed"));
 
         // Default: first rootfile.
-        let book = crate::formats::open(&path).expect("default opens");
+        let book = crate::open(&path).expect("default opens");
         assert_eq!(book.title, "リフロー版");
         assert_eq!(book.selected_rendition, 0);
         assert_eq!(book.renditions.len(), 2);
@@ -2220,7 +2220,7 @@ mod security_tests {
         let path =
             std::env::temp_dir().join(format!("hayate-native-sec-{}-{name}", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
-        let result = crate::formats::open(&path);
+        let result = crate::open(&path);
         let _ = std::fs::remove_file(path);
         result
     }
@@ -2480,7 +2480,7 @@ mod epub_feature_tests {
         let path =
             std::env::temp_dir().join(format!("hayate-native-feat-{}.epub", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
-        let book = crate::formats::open(&path).expect("opens");
+        let book = crate::open(&path).expect("opens");
         let _ = std::fs::remove_file(path);
 
         // Chapters: fallback resolved chap2, notes non-linear.
@@ -2640,7 +2640,7 @@ line2</pre>
         let path =
             std::env::temp_dir().join(format!("hayate-toc-anchors-{}.epub", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
-        let book = crate::formats::open(&path).expect("opens");
+        let book = crate::open(&path).expect("opens");
         let _ = std::fs::remove_file(path);
 
         let full: Vec<HashMap<String, usize>> = book
@@ -2767,7 +2767,7 @@ mod legacy_tests {
                 ("p2.svg", svg),
             ],
         );
-        let book = crate::formats::open(&path).expect("opens");
+        let book = crate::open(&path).expect("opens");
         let spine: Vec<_> = book.chapters.iter().map(|c| c.spine_index).collect();
         assert_eq!(spine, [0, 1, 2]);
         let blocks = parse_blocks(&book.chapters[0].xhtml, &book.chapters[0].href);
@@ -2812,7 +2812,7 @@ mod legacy_tests {
                 ),
             ],
         );
-        let book = crate::formats::open(&path).expect("EPUB2 opens");
+        let book = crate::open(&path).expect("EPUB2 opens");
         let _ = std::fs::remove_file(path);
         assert_eq!(book.title, "旧形式の本");
         assert_eq!(book.chapters.len(), 1);
@@ -2849,7 +2849,7 @@ mod legacy_tests {
                 ),
             ],
         );
-        let book = crate::formats::open(&path).expect("guide-only opens");
+        let book = crate::open(&path).expect("guide-only opens");
         let _ = std::fs::remove_file(path);
         assert_eq!(book.chapters.len(), 1);
         assert!(book.toc.is_empty());
@@ -2895,7 +2895,7 @@ mod legacy_tests {
                 ("book.xml", dtbook),
             ],
         );
-        let book = crate::formats::open(&path).expect("DAISY opens");
+        let book = crate::open(&path).expect("DAISY opens");
         let _ = std::fs::remove_file(path);
         assert_eq!(book.chapters.len(), 1);
         let plain = chapter_plain_text(&book.chapters[0]);
@@ -2952,7 +2952,7 @@ mod legacy_tests {
                 ("chap1.xhtml", chap),
             ],
         );
-        let book = crate::formats::open(&path).expect("opens");
+        let book = crate::open(&path).expect("opens");
         let _ = std::fs::remove_file(path);
         // Chapter-level semantic types.
         assert_eq!(
@@ -3112,7 +3112,7 @@ mod chapter_css_tests {
             30,
             vec![b' '; 15 * 1024 * 1024],
         );
-        let book = crate::formats::open(&path).expect("開ける");
+        let book = crate::open(&path).expect("開ける");
         std::fs::remove_file(&path).ok();
         assert_eq!(book.chapters.len(), 30);
         let copies = book.chapter_css.iter().filter(|c| c.is_some()).count();
@@ -3131,7 +3131,7 @@ mod chapter_css_tests {
             40,
             b"p { color: red; }".to_vec(),
         );
-        let book = crate::formats::open(&path).expect("開ける");
+        let book = crate::open(&path).expect("開ける");
         std::fs::remove_file(&path).ok();
         assert_eq!(book.chapter_css.len(), 40);
         assert!(book

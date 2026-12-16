@@ -427,7 +427,7 @@ pub(crate) fn open_cbt_unguarded(path: &Path) -> Result<Book> {
 }
 
 /// Convert a tar archive of images (`.cbt`) held in memory into a [`Book`]. `path` names the file for error messages and the title.
-pub fn parse_cbt_book(bytes: &[u8], path: &Path) -> Result<Book> {
+pub(crate) fn parse_cbt_book(bytes: &[u8], path: &Path) -> Result<Book> {
     crate::book::guard(|| parse_cbt_book_unguarded(bytes, path))
 }
 

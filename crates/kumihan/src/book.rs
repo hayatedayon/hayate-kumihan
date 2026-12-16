@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Seek};
+use std::path::Path;
 use std::sync::Arc;
 
 pub(crate) use crate::error::{Error, Result};
@@ -398,6 +399,46 @@ pub struct OpenOptions {
     /// a rendition whose media query matches is preferred
     /// and one whose query does not match is deprioritised.
     pub viewport: Option<(f32, f32)>,
+    /// The largest book written as a single text file (Aozora Bunko text,
+    /// HTML, Markdown, FB2 and the lightweight markups) to open, in bytes.
+    /// A larger book is refused with [`ErrorKind::LimitExceeded`](crate::ErrorKind::LimitExceeded), before it is
+    /// read when it is opened by path.
+    ///
+    /// `None` (the default) keeps the fixed limit of 32 MiB. A value can lower
+    /// the limit but never raise it: a larger value is rounded down to the
+    /// fixed limit. It does not apply to the other formats, which have limits
+    /// of their own.
+    pub max_text_bytes: Option<u64>,
+}
+
+impl OpenOptions {
+    /// Open a book from a file. The format is chosen by the extension of
+    /// `path` ([`Format::from_path`](crate::formats::Format::from_path)); an
+    /// extension that is not known is an [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported) error.
+    /// A zip is told apart by what it holds, so an EPUB renamed `.zip` still
+    /// opens as an EPUB.
+    ///
+    /// The options choose a rendition when an EPUB has several (the default is
+    /// the first rootfile in `container.xml`) and set
+    /// [`max_text_bytes`](OpenOptions::max_text_bytes). A malformed book never
+    /// panics: the failure is an [`Error`].
+    pub fn open(&self, path: impl AsRef<Path>) -> Result<Book> {
+        crate::book::guard(|| crate::formats::open_with_options(path.as_ref(), self))
+    }
+
+    /// Open a book held in memory, for hosts that get the bytes from somewhere
+    /// other than a file (a download, an archive, a test). The caller names the
+    /// [`Format`](crate::formats::Format), because bytes have no extension to
+    /// read it from.
+    ///
+    /// Text formats are read as UTF-8 when the bytes are valid UTF-8, and
+    /// otherwise as one of the encodings
+    /// [`decode_text_bytes`](crate::formats::decode_text_bytes) knows. Fonts
+    /// embedded in the book are registered by the [`Engine`](crate::Engine)
+    /// when it typesets the book.
+    pub fn open_bytes(&self, bytes: &[u8], format: crate::formats::Format) -> Result<Book> {
+        crate::book::guard(|| crate::formats::open_bytes_with(bytes, format, self))
+    }
 }
 
 /// One EPUB 2 `<guide><reference>` entry.
