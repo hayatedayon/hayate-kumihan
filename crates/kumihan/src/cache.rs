@@ -418,6 +418,7 @@ impl PaginationCache {
 mod tests {
     use super::*;
     use crate::book::Chapter;
+    use crate::{NonLinear, PageSide, WritingMode};
 
     fn book_with_images(count: usize) -> Book {
         let mut book = Book {
@@ -459,6 +460,170 @@ mod tests {
             settings_cache_key(&LayoutSettings::default()),
             SETTINGS_KEY_OF_THE_DEFAULTS
         );
+    }
+
+    /// The settings with one field changed from the defaults, each with the
+    /// key it must give. The keys are saved to disk, so they were taken once
+    /// from the code that read the fields one by one, before the key was
+    /// written as a destructuring of every field, and must not change.
+    fn one_field_changed() -> Vec<(&'static str, LayoutSettings, u64)> {
+        let base = LayoutSettings::default;
+        let mut cases = Vec::new();
+        let mut add = |name: &'static str, change: &dyn Fn(&mut LayoutSettings), key: u64| {
+            let mut settings = base();
+            change(&mut settings);
+            cases.push((name, settings, key));
+        };
+        add(
+            "page_width",
+            &|s| s.page_width = 1000.0,
+            7_046_303_301_111_960_085,
+        );
+        add(
+            "page_height",
+            &|s| s.page_height = 1500.0,
+            17_789_904_806_611_625_316,
+        );
+        add("margin", &|s| s.margin = 80.0, 15_775_273_978_740_624_125);
+        add(
+            "margin_top",
+            &|s| s.margin_top = Some(11.0),
+            9_269_046_522_084_454_561,
+        );
+        add(
+            "margin_right",
+            &|s| s.margin_right = Some(12.0),
+            557_919_194_999_582_161,
+        );
+        add(
+            "margin_bottom",
+            &|s| s.margin_bottom = Some(13.0),
+            11_479_843_179_032_220_673,
+        );
+        add(
+            "margin_left",
+            &|s| s.margin_left = Some(14.0),
+            13_264_841_217_242_388_529,
+        );
+        add("gutter", &|s| s.gutter = 15.0, 2_084_627_665_368_740_008);
+        add(
+            "page_side_left",
+            &|s| s.page_side = PageSide::Left,
+            2_123_421_793_968_682_338,
+        );
+        add(
+            "page_side_right",
+            &|s| s.page_side = PageSide::Right,
+            7_646_025_962_320_976_103,
+        );
+        add(
+            "max_line_length",
+            &|s| s.max_line_length = Some(700.0),
+            8_818_386_048_840_370_345,
+        );
+        add(
+            "font_size",
+            &|s| s.font_size = 40.0,
+            1_415_926_466_853_216_857,
+        );
+        add(
+            "font_family",
+            &|s| s.font_family = "Other Serif".to_string(),
+            215_002_684_829_506_625,
+        );
+        add(
+            "line_pitch",
+            &|s| s.line_pitch = Some(60.0),
+            2_845_614_535_421_693_954,
+        );
+        add(
+            "ruby_scale",
+            &|s| s.ruby_scale = 0.4,
+            7_171_466_041_074_996_855,
+        );
+        add(
+            "ruby_visible",
+            &|s| s.ruby_visible = false,
+            12_737_219_595_949_688_720,
+        );
+        add(
+            "letter_spacing",
+            &|s| s.letter_spacing = 2.0,
+            17_655_839_612_612_466_785,
+        );
+        add(
+            "writing_mode_vertical",
+            &|s| s.writing_mode = Some(WritingMode::Vertical),
+            14_218_424_452_391_990_624,
+        );
+        add(
+            "writing_mode_horizontal",
+            &|s| s.writing_mode = Some(WritingMode::Horizontal),
+            16_384_688_736_044_216_903,
+        );
+        add(
+            "text_color",
+            &|s| s.text_color = Some(Color::rgb(1, 2, 3)),
+            9_104_962_947_367_618_799,
+        );
+        add(
+            "background_color",
+            &|s| s.background_color = Some(Color::rgba(4, 5, 6, 7)),
+            17_767_210_585_863_063_432,
+        );
+        add(
+            "override_css_color",
+            &|s| s.override_css_color = true,
+            5_818_189_770_742_792_814,
+        );
+        add(
+            "non_linear_in_flow",
+            &|s| s.non_linear = NonLinear::InFlow,
+            9_723_275_622_535_001_543,
+        );
+        add(
+            "font_size_cap",
+            &|s| s.font_size_cap = Some(900.0),
+            14_557_509_925_811_883_733,
+        );
+        add(
+            "every_field",
+            &|s| {
+                s.page_width = 1000.0;
+                s.page_height = 1500.0;
+                s.margin = 80.0;
+                s.margin_top = Some(11.0);
+                s.margin_right = Some(12.0);
+                s.margin_bottom = Some(13.0);
+                s.margin_left = Some(14.0);
+                s.gutter = 15.0;
+                s.page_side = PageSide::Right;
+                s.max_line_length = Some(700.0);
+                s.font_size = 40.0;
+                s.font_family = "Other Serif".to_string();
+                s.line_pitch = Some(60.0);
+                s.ruby_scale = 0.4;
+                s.ruby_visible = false;
+                s.letter_spacing = 2.0;
+                s.writing_mode = Some(WritingMode::Vertical);
+                s.text_color = Some(Color::rgb(1, 2, 3));
+                s.background_color = Some(Color::rgba(4, 5, 6, 7));
+                s.override_css_color = true;
+                s.non_linear = NonLinear::InFlow;
+                s.font_size_cap = Some(900.0);
+            },
+            5_841_098_154_600_433_430,
+        );
+        cases
+    }
+
+    #[test]
+    fn one_changed_field_gives_its_own_fixed_key() {
+        let defaults = settings_cache_key(&LayoutSettings::default());
+        for (name, settings, key) in one_field_changed() {
+            assert_eq!(settings_cache_key(&settings), key, "{name}");
+            assert_ne!(key, defaults, "{name} must change the key");
+        }
     }
 
     /// FNV-1a over the bytes described on [`KeyWriter`], worked out by hand
