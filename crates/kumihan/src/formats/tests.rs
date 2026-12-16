@@ -586,8 +586,11 @@ fn markdown_book_blocks_and_inline() {
 #[cfg(any(feature = "markup", feature = "mobi"))]
 fn rules_and_text(book: &Book) -> (usize, String) {
     let pages = crate::Engine::new()
-        .layout(book, &crate::LayoutSettings::default())
-        .unwrap();
+        .session(book.clone())
+        .unwrap()
+        .layout(&crate::LayoutSettings::default())
+        .unwrap()
+        .pages;
     let rules = pages
         .iter()
         .flat_map(|p| &p.items)

@@ -1371,10 +1371,13 @@ mod manifest_order_tests {
     }
 
     fn visible(book: &Book) -> bool {
-        let mut engine = crate::Engine::new();
+        let engine = crate::Engine::new();
         let pages = engine
-            .layout(book, &crate::LayoutSettings::default())
-            .unwrap();
+            .session(book.clone())
+            .unwrap()
+            .layout(&crate::LayoutSettings::default())
+            .unwrap()
+            .pages;
         let text: String = pages
             .iter()
             .flat_map(|p| &p.items)

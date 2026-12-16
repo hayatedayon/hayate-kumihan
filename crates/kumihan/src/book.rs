@@ -113,7 +113,7 @@ pub(crate) mod fault {
 pub enum NonLinear {
     /// Non-linear chapters are left out of whole-book layout,
     /// search and the reading-progress totals, but stay reachable
-    /// by index (links, [`crate::Engine::layout_chapter`]).
+    /// by index (links, [`crate::BookSession::layout_chapter`]).
     #[default]
     OutOfFlow,
     /// Non-linear chapters are treated like any other chapter, in
@@ -143,9 +143,9 @@ pub struct Chapter {
     pub xhtml: String,
     /// Spine `linear` attribute. Non-linear chapters (notes,
     /// answers, ...) are excluded from the main reading flow
-    /// ([`crate::Engine::layout`]) by default but stay
+    /// ([`crate::BookSession::layout`]) by default but stay
     /// addressable by index for links and explicit
-    /// [`crate::Engine::layout_chapter`]. [`NonLinear::InFlow`]
+    /// [`crate::BookSession::layout_chapter`]. [`NonLinear::InFlow`]
     /// in the settings puts them back into the flow.
     pub linear: bool,
     /// Zero-based position in the spine once `itemref`s that name no

@@ -3,6 +3,8 @@
 //! 本の入った場所を環境変数 `VERIFY_BOOKS` で渡す。本は読むだけで、公開しない。
 //! `VERIFY_MODE` が `h` または `v` のときは、書字方向を固定する。
 //! `VERIFY_LAYOUT` が `flow`・`stacked` のときは章ごとのスクロール表示を、`fixed` のときは固定レイアウトの本を組む。
+//! 引数のどこかに `--font-names` を付けると、字体の番号の代わりに、字体の面が持つ実際の家族名・太さ・傾きを書く
+//! （字体を登録する順や入れ方が変わっても、絵が同じなら同じになる。内部の名前は書かない）。
 //! 写し方は v2（項目は並びのまま書き、`z_index` と v1 の合成した `radius` は書かない）。
 //! 凍結した v2 の基準は、描く順を変える前のコードで、項目を `z_index` で安定に並べ替えて書いたもの。
 //!
@@ -16,6 +18,8 @@
 //! verify pagedetail <本のファイル名> <章:開始,...> <out.txt>  指定したページの字を 1 行ずつ書く
 //! ```
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -26,7 +30,9 @@ use hayate_kumihan::display::{
     LinkArea, LinkTarget, Page, RectPlacement, Shadow, Transform,
 };
 use hayate_kumihan::fixed_layout::fixed_layout_spreads;
-use hayate_kumihan::{Engine, LayoutSettings, NonLinear, PageSide, ScrollMode, WritingMode};
+use hayate_kumihan::{
+    Engine, FontId, Fonts, LayoutSettings, NonLinear, PageSide, ScrollMode, WritingMode,
+};
 
 /// 本の入った場所。環境変数で必ず渡す（道具の中に既定の場所は持たない）。
 fn books_dir() -> String {
@@ -132,51 +138,157 @@ const FIXED_VIEWPORT: (f32, f32) = (1000.0, 1400.0);
 
 /// 本を開いて組み、警告があれば `Err` で返す。
 fn layout_book(path: &Path) -> Result<(Engine, Vec<Page>), String> {
-    let mut engine = Engine::new();
+    let engine = Engine::new();
     let book = hayate_kumihan::open(path).expect("本を開く");
+    let mut session = engine.session(book).expect("本を開く");
     let settings = verify_settings();
+    let mut warnings = Vec::new();
     let pages = match layout_kind() {
-        LayoutKind::Pages => engine.layout(&book, &settings).expect("組む"),
+        LayoutKind::Pages => {
+            let laid = session.layout(&settings).expect("組む");
+            warnings.extend(laid.warnings);
+            laid.pages
+        }
         LayoutKind::Flow | LayoutKind::Stacked => {
             let mode = if layout_kind() == LayoutKind::Flow {
                 ScrollMode::Flow
             } else {
                 ScrollMode::Stacked
             };
-            (0..book.chapters.len())
-                .map(|chapter| {
-                    engine
-                        .layout_chapter_scroll(&book, chapter, &settings, mode)
-                        .expect("スクロールで組む")
-                })
-                .collect()
+            let mut pages = Vec::new();
+            for chapter in 0..session.book().chapters.len() {
+                let laid = session
+                    .layout_chapter_scroll(chapter, &settings, mode)
+                    .expect("スクロールで組む");
+                warnings.extend(laid.warnings);
+                pages.push(laid.page);
+            }
+            pages
         }
         LayoutKind::Fixed => {
             let (w, h) = FIXED_VIEWPORT;
             let mut pages = Vec::new();
-            for spread in fixed_layout_spreads(&book, w, h, true) {
-                pages.push(
-                    engine
-                        .fixed_layout_spread_page_typeset(&book, &spread, w, h, &settings)
-                        .expect("見開きを組む"),
-                );
+            let spreads = fixed_layout_spreads(session.book(), w, h, true);
+            for spread in spreads {
+                let laid = session
+                    .fixed_layout_spread_page_typeset(&spread, w, h, &settings)
+                    .expect("見開きを組む");
+                warnings.extend(laid.warnings);
+                pages.push(laid.page);
             }
-            for index in 0..book.fixed_layout_pages.len() {
-                pages.extend(
-                    engine
-                        .fixed_layout_single_page_typeset(&book, index, w, h, &settings)
-                        .expect("1 ページを組む"),
-                );
+            for index in 0..session.book().fixed_layout_pages.len() {
+                let laid = session
+                    .fixed_layout_single_page_typeset(index, w, h, &settings)
+                    .expect("1 ページを組む");
+                if let Some(laid) = laid {
+                    warnings.extend(laid.warnings);
+                    pages.push(laid.page);
+                }
             }
             pages
         }
     };
-    let warnings = engine.take_layout_warnings();
     if warnings.is_empty() {
+        if font_names() {
+            FONT_NAMES.with(|f| *f.borrow_mut() = Some((session.fonts().clone(), HashMap::new())));
+        }
         Ok((engine, pages))
     } else {
         Err(format!("{warnings:?}"))
     }
+}
+
+/// `--font-names` が付いているか。
+fn font_names() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::args().any(|a| a == "--font-names"))
+}
+
+thread_local! {
+    /// `--font-names` で字体の名前を引くための、直近に組んだ本の字体と、引いた結果。
+    static FONT_NAMES: RefCell<Option<(Fonts, HashMap<FontId, String>)>> =
+        const { RefCell::new(None) };
+}
+
+/// 字体の面の名前を `家族名/太さ/傾き` の形で返す。引けないときは `?` を返す。
+fn font_name(id: FontId) -> String {
+    FONT_NAMES.with(|f| {
+        let mut f = f.borrow_mut();
+        let Some((fonts, cache)) = f.as_mut() else {
+            return "?".to_string();
+        };
+        cache
+            .entry(id)
+            .or_insert_with(|| match fonts.font_data(id) {
+                Some(d) => face_name(d.bytes(), d.face_index()).unwrap_or_else(|| "?".into()),
+                None => "?".into(),
+            })
+            .clone()
+    })
+}
+
+fn be16(b: &[u8], at: usize) -> Option<usize> {
+    Some(u16::from_be_bytes(b.get(at..at + 2)?.try_into().ok()?) as usize)
+}
+
+fn be32(b: &[u8], at: usize) -> Option<usize> {
+    Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize)
+}
+
+/// フォントのファイルから、面の家族名（名前表の 16、なければ 1）・太さ（OS/2）・傾き（OS/2 か head）を読む。
+fn face_name(bytes: &[u8], face_index: u32) -> Option<String> {
+    let base = if bytes.get(0..4)? == b"ttcf" {
+        be32(bytes, 12 + 4 * face_index as usize)?
+    } else {
+        0
+    };
+    let count = be16(bytes, base + 4)?;
+    let table = |tag: &[u8; 4]| -> Option<usize> {
+        (0..count).find_map(|i| {
+            let rec = base + 12 + 16 * i;
+            (bytes.get(rec..rec + 4)? == tag).then(|| be32(bytes, rec + 8))?
+        })
+    };
+    let name = table(b"name")?;
+    let n = be16(bytes, name + 2)?;
+    let strings = name + be16(bytes, name + 4)?;
+    let mut best: Option<(u8, String)> = None;
+    for i in 0..n {
+        let r = name + 6 + 12 * i;
+        let (platform, id) = (be16(bytes, r)?, be16(bytes, r + 6)?);
+        if id != 1 && id != 16 {
+            continue;
+        }
+        let (len, off) = (be16(bytes, r + 8)?, be16(bytes, r + 10)?);
+        let raw = bytes.get(strings + off..strings + off + len)?;
+        let text = if platform == 3 || platform == 0 {
+            let units: Vec<u16> = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_be_bytes(*c))
+                .collect();
+            String::from_utf16_lossy(&units)
+        } else {
+            String::from_utf8_lossy(raw).into_owned()
+        };
+        let rank = u8::from(id == 16) * 2 + u8::from(platform == 3);
+        if best.as_ref().is_none_or(|(b, _)| rank > *b) {
+            best = Some((rank, text));
+        }
+    }
+    let (_, family) = best?;
+    let (mut weight, mut italic) = (400, false);
+    if let Some(os2) = table(b"OS/2") {
+        weight = be16(bytes, os2 + 4)?;
+        italic = be16(bytes, os2 + 62)? & 1 != 0;
+    } else if let Some(head) = table(b"head") {
+        italic = be16(bytes, head + 44)? & 2 != 0;
+    }
+    Some(format!(
+        "{family}/{weight}/{}",
+        if italic { "italic" } else { "upright" }
+    ))
 }
 
 // === Canonical binary encoder for exact Page display list comparison ===
@@ -463,7 +575,11 @@ fn write_effects<W: Write>(bw: &mut BinWriter<W>, e: &DisplayEffects) {
 fn write_glyph<W: Write>(bw: &mut BinWriter<W>, g: &GlyphPlacement) {
     let cell = g.cell();
     let range = g.text_range();
-    bw.str(&format!("{:?}", g.font()));
+    if font_names() {
+        bw.str(&font_name(g.font()));
+    } else {
+        bw.str(&format!("{:?}", g.font()));
+    }
     write_effects(bw, g.effects());
     bw.f32(cell.x);
     bw.f32(cell.y);
@@ -1035,7 +1151,7 @@ fn make_scroll(dir: &Path) {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = std::env::args().filter(|a| a != "--font-names").collect();
     let arg = |i: usize| args.get(i).unwrap_or_else(|| usage());
     match args.get(1).map(String::as_str) {
         Some("snapshot") => snapshot_all(Path::new(arg(2))),
@@ -1054,7 +1170,7 @@ fn main() {
 }
 
 fn usage() -> ! {
-    eprintln!("使い方: verify <snapshot DIR | compare DIR | pagesum OUT | pixsum OUT | makefixed DIR | makescroll DIR | pagedetail 本 章:開始,... OUT>（本の場所は VERIFY_BOOKS）");
+    eprintln!("使い方: verify [--font-names] <snapshot DIR | compare DIR | pagesum OUT | pixsum OUT | makefixed DIR | makescroll DIR | pagedetail 本 章:開始,... OUT>（本の場所は VERIFY_BOOKS）");
     std::process::exit(2);
 }
 
@@ -1073,7 +1189,21 @@ mod tests {
             Book::from_html("<p>吾輩は猫である。名前はまだ無い。</p>", "t").expect("本を作る");
         let mut settings = verify_settings();
         settings.font_family = font.families[0].clone();
-        engine.layout(&book, &settings).expect("組む")
+        engine
+            .session(book)
+            .expect("本を開く")
+            .layout(&settings)
+            .expect("組む")
+            .pages
+    }
+
+    #[test]
+    fn a_face_is_named_by_its_own_family_weight_and_slant() {
+        let mut engine = Engine::new();
+        let font = engine.load_user_font_bytes(TEST_FONT).expect("字体を読む");
+        let name = face_name(TEST_FONT, 0).expect("名前を読む");
+        assert_eq!(name, format!("{}/400/upright", font.families[0]));
+        assert_eq!(face_name(&TEST_FONT[..40], 0), None);
     }
 
     #[test]
@@ -1110,9 +1240,12 @@ mod tests {
         let mut settings = verify_settings();
         settings.font_family = font.families[0].clone();
         let page = engine
-            .fixed_layout_single_page_typeset(&book, 1, 1000.0, 1400.0, &settings)
+            .session(book)
+            .expect("本を開く")
+            .fixed_layout_single_page_typeset(1, 1000.0, 1400.0, &settings)
             .expect("組む")
-            .expect("ページがある");
+            .expect("ページがある")
+            .page;
         // 文書の中では、うしろ（-1）・前（3）・間（1）・手前（2）の順に書いてある。
         let position = |rgb: [u8; 3]| {
             page.items

@@ -1,0 +1,1207 @@
+//! A book that is open for laying out: [`BookSession`].
+//!
+//! A session holds one [`Book`] and the state that laying it out needs (the
+//! worker font systems of a whole-book layout). Every call that typesets
+//! returns its warnings next to its result, so nothing is kept between calls
+//! for the caller to take later.
+
+use std::sync::Arc;
+
+use crate::css::StyleSheet;
+use crate::display::Page;
+use crate::fixed_layout::{fixed_layout_spread_page, FixedPagePlacement, FixedSpread};
+use crate::fonts::WorkerPool;
+use crate::{
+    book, cache, decode_woff, decode_woff2, layout, merge_scroll_pages, Book, Chapter, Engine,
+    Error, FontAlias, Fonts, LayoutSettings, LayoutWarning, LayoutWarningKind, Limit, Result,
+    ScrollMode, WritingMode,
+};
+
+/// The pages of a whole book or of one chapter, with the warnings of the call
+/// that laid them out.
+///
+/// An empty [`warnings`](Layout::warnings) means the book was laid out
+/// as written. A warning means part of it was not: the call still returned its
+/// pages, and the warning says what was left out.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Layout {
+    /// The pages, in reading order. Each carries the index of its chapter.
+    pub pages: Vec<Page>,
+    /// What this call could not lay out completely (a chapter that stopped at
+    /// a safety limit, a chapter that could not be typeset). Only this call's:
+    /// laying out the same chapter again gives the same warnings again.
+    pub warnings: Vec<LayoutWarning>,
+}
+
+/// One page, with the warnings of the call that laid it out. The result of
+/// [`BookSession::layout_chapter_scroll`] and of the fixed-layout calls.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct PageLayout {
+    /// The page.
+    pub page: Page,
+    /// What this call could not lay out completely. See [`Layout::warnings`].
+    pub warnings: Vec<LayoutWarning>,
+}
+
+/// An open book that can be laid out: a [`Book`] and the state a layout of it
+/// needs. Make one with [`Engine::session`].
+///
+/// The session lays out with the fonts of the engine that made it. It does not
+/// borrow the engine: both can be used (and sent to other threads) on their
+/// own, and the [`Fonts`] of [`BookSession::fonts`] draw its pages.
+///
+/// Laying out takes `&mut self`, so one thread uses a session at a time. The
+/// font systems of the worker threads of a whole-book layout are kept in the
+/// engine's [`Fonts`], not in the session, so a whole-book layout that starts
+/// later (of another book, or in another session of the same engine) starts
+/// warm.
+pub struct BookSession {
+    book: Arc<Book>,
+    fonts: Fonts,
+    /// Upper bound on layout worker threads; `0` is automatic.
+    max_layout_threads: usize,
+}
+
+impl std::fmt::Debug for BookSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BookSession")
+            .field("title", &self.book.title)
+            .field("chapters", &self.book.chapters.len())
+            .field("max_layout_threads", &self.max_layout_threads)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Worker count for whole-book layout: automatic mode caps
+/// at 4 (cold-worker cost and per-worker font caches grow
+/// with the count), an explicit cap is honoured up to 8, and
+/// never more workers than chapters waiting.
+fn layout_thread_count(max_layout_threads: usize, chapters: usize) -> usize {
+    let available = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let cap = if max_layout_threads == 0 {
+        available.min(4)
+    } else {
+        max_layout_threads.min(8)
+    };
+    cap.min(chapters.max(1))
+}
+
+impl Engine {
+    /// Open `book` for laying out: a [`BookSession`] that lays it out with this
+    /// engine's fonts.
+    ///
+    /// The fonts the book embeds are registered here, so a book opened by
+    /// [`open`](crate::open) or [`OpenOptions::open`](crate::OpenOptions::open)
+    /// is typeset with its own fonts. An engine with no font at all can still
+    /// make a session (the book may bring its own fonts); laying out without
+    /// any font is an [`ErrorKind::NoFonts`](crate::ErrorKind::NoFonts) error.
+    ///
+    /// `book` is a [`Book`] or an `Arc<Book>`: give an `Arc` to share one book
+    /// between sessions.
+    pub fn session(&self, book: impl Into<Arc<Book>>) -> Result<BookSession> {
+        crate::book::guard(|| {
+            let book = book.into();
+            ensure_book_fonts(&self.fonts, &book);
+            Ok(BookSession::new(
+                book.clone(),
+                self.fonts.clone(),
+                self.max_layout_threads,
+            ))
+        })
+    }
+}
+
+impl BookSession {
+    fn new(book: Arc<Book>, fonts: Fonts, max_layout_threads: usize) -> Self {
+        Self {
+            book,
+            fonts,
+            max_layout_threads,
+        }
+    }
+
+    /// Whether worker font systems from a parallel layout are waiting in the
+    /// engine's fonts.
+    #[cfg(test)]
+    pub(crate) fn has_workers(&self) -> bool {
+        self.fonts
+            .lock()
+            .layout_workers
+            .as_ref()
+            .is_some_and(|pool| !pool.workers.is_empty())
+    }
+
+    /// The book of this session.
+    pub fn book(&self) -> &Arc<Book> {
+        &self.book
+    }
+
+    /// The fonts the pages of this session refer to, to hand to a renderer
+    /// (`Renderer::render(page, session.fonts(), 1.0)`). Clone the result to
+    /// give it to another thread.
+    pub fn fonts(&self) -> &Fonts {
+        &self.fonts
+    }
+
+    /// Run a layout entry point and turn a panic inside it into
+    /// [`ErrorKind::Panicked`](crate::ErrorKind::Panicked).
+    ///
+    /// `AssertUnwindSafe` is sound here: the session has no mutable state of its
+    /// own, and the font database only grows. The workers a call took from the
+    /// engine's pool are local to it and are dropped when the panic unwinds, so
+    /// nothing built by the interrupted call is reused, and the call returns
+    /// the error instead of a result. The fonts the book registered stay,
+    /// because the book is still open.
+    fn catch_panic<T>(
+        &mut self,
+        site: &'static str,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))) {
+            Ok(value) => value,
+            Err(payload) => Err(Error::panicked(format!(
+                "{site}: {}",
+                book::panic_message(payload.as_ref())
+            ))),
+        }
+    }
+
+    /// Lay out the whole book into pages of display-list items.
+    /// Each chapter starts on a new page. Chapters with spine
+    /// `linear="no"` are skipped unless
+    /// [`LayoutSettings::non_linear`] is [`NonLinear::InFlow`](crate::NonLinear::InFlow).
+    ///
+    /// The chapters are typeset in parallel across worker threads when the book
+    /// is large enough to amortise them (see
+    /// [`EngineBuilder::max_layout_threads`](crate::EngineBuilder::max_layout_threads)).
+    /// Each worker gets its own font system built on a clone of the font
+    /// database, so glyph font IDs match the engine's exactly and the result is
+    /// identical to serial layout. A worker failure falls back to serial layout
+    /// for that chapter.
+    ///
+    /// The session keeps no laid-out chapters. Laying out the same book
+    /// again typesets every chapter again, and the call takes as long as
+    /// the first one did; keep the pages if you need them twice.
+    ///
+    /// Fails with [`ErrorKind::NoFonts`](crate::ErrorKind::NoFonts) when no
+    /// font is available, and with
+    /// [`ErrorKind::Panicked`](crate::ErrorKind::Panicked) when a panic inside
+    /// the layout was caught; both return no pages at all.
+    pub fn layout(&mut self, settings: &LayoutSettings) -> Result<Layout> {
+        self.catch_panic(stringify!(layout), |session| {
+            session.layout_unguarded(settings)
+        })
+    }
+
+    fn layout_unguarded(&mut self, settings: &LayoutSettings) -> Result<Layout> {
+        #[cfg(test)]
+        crate::book::fault::check("session_layout");
+        if !self.fonts.has_fonts() {
+            return Err(Error::no_fonts());
+        }
+        let book = Arc::clone(&self.book);
+        let linear: Vec<usize> = book
+            .chapters
+            .iter()
+            .enumerate()
+            .filter(|(_, chapter)| settings.non_linear.includes(chapter))
+            .map(|(i, _)| i)
+            .collect();
+        // 本全体で、復号する画像の合計に上限を置く（並列に組む各スレッドも同じ残りを使う）。
+        let shared_budget = layout::new_shared_decode_budget();
+        let _shared = layout::SharedDecodeGuard::install(shared_budget.clone());
+        let threads = layout_thread_count(self.max_layout_threads, linear.len());
+        let work_bytes: usize = linear.iter().map(|&i| book.chapters[i].xhtml.len()).sum();
+        // Automatic mode is conservative: a cold worker pool
+        // costs ~0.25s per worker in first-shaping font
+        // matching (measured), which only pays off on large
+        // books or once the pool is warm. An explicit thread
+        // count always parallelises.
+        let pool_warm = {
+            let state = self.fonts.lock();
+            state
+                .layout_workers
+                .as_ref()
+                .is_some_and(|pool| pool.signature == signature_of(&state))
+        };
+        let worth_parallel = self.max_layout_threads > 1 || pool_warm || work_bytes >= 1024 * 1024;
+        // 並列に組んだ結果は、そのまま章の順に使う。組み直すのは、worker で落ちた章だけ。
+        let mut laid_out =
+            if threads > 1 && linear.len() > 1 && work_bytes >= 16 * 1024 && worth_parallel {
+                self.layout_chapters_parallel(&book, settings, &linear, threads, &shared_budget)
+            } else {
+                Vec::new()
+            };
+        laid_out.resize_with(linear.len(), || None);
+        let mut result = Layout {
+            pages: Vec::new(),
+            warnings: Vec::new(),
+        };
+        for (slot, &chapter_index) in linear.iter().enumerate() {
+            let chapter = self.chapter_pages(chapter_index, settings, laid_out[slot].take());
+            result.pages.extend(chapter.pages);
+            result.warnings.extend(chapter.warnings);
+        }
+        Ok(result)
+    }
+
+    /// Typeset `chapters` on `threads` workers. Returns one
+    /// slot per requested chapter; `None` means that chapter
+    /// failed on a worker and the caller should redo it
+    /// serially.
+    fn layout_chapters_parallel(
+        &mut self,
+        book: &Book,
+        settings: &LayoutSettings,
+        chapters: &[usize],
+        threads: usize,
+        shared_budget: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Vec<Option<layout::LayoutOutcome>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // One lock takes what the pool holds, the signature it is good for, and
+        // one copy of the database to build more workers from, so that the
+        // workers made here and their signature agree even when another
+        // thread registers a font meanwhile. A pool that is out of date is
+        // dropped after the lock is released.
+        let mut stale = Vec::new();
+        let (mut workers, signature, locale, font_aliases, db) = {
+            let mut state = self.fonts.lock();
+            let signature = signature_of(&state);
+            let mut workers = Vec::new();
+            if let Some(pool) = state.layout_workers.take() {
+                if pool.signature == signature {
+                    let mut all = pool.workers;
+                    let keep = all.len().saturating_sub(threads);
+                    workers = all.split_off(keep);
+                    if !all.is_empty() {
+                        state.layout_workers = Some(WorkerPool {
+                            signature,
+                            workers: all,
+                        });
+                    }
+                } else {
+                    stale = pool.workers;
+                }
+            }
+            let db = (workers.len() < threads).then(|| state.system.db().clone());
+            (
+                workers,
+                signature,
+                state.system.locale().to_string(),
+                state.font_aliases.clone(),
+                db,
+            )
+        };
+        drop(stale);
+        #[cfg(test)]
+        crate::book::fault::check("session_workers");
+        while workers.len() < threads {
+            // Clone the database per worker: slotmap keys
+            // (font IDs) survive the clone, embedded font
+            // payloads are Arc-shared, and system faces are
+            // file references, so this is far cheaper than
+            // rescanning system fonts.
+            let Some(db) = db.as_ref() else { break };
+            workers.push(cosmic_text::FontSystem::new_with_locale_and_db(
+                locale.clone(),
+                db.clone(),
+            ));
+        }
+        let font_aliases = &font_aliases;
+        #[cfg(test)]
+        let test_ceilings = layout::test_ceilings();
+        #[cfg(test)]
+        let test_counter = layout::test_chapter_counter();
+        let next = AtomicUsize::new(0);
+        let results: Vec<std::sync::Mutex<Option<layout::LayoutOutcome>>> = chapters
+            .iter()
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        let returned: Vec<(cosmic_text::FontSystem, bool)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = workers
+                .into_iter()
+                .map(|mut fs| {
+                    let next = &next;
+                    let results = &results;
+                    #[cfg(test)]
+                    let test_counter = test_counter.clone();
+                    scope.spawn(move || {
+                        let _shared = layout::SharedDecodeGuard::install(shared_budget.clone());
+                        #[cfg(test)]
+                        layout::set_test_ceilings(test_ceilings);
+                        #[cfg(test)]
+                        layout::set_test_chapter_counter(test_counter.clone());
+                        // A font system that was inside a chapter that panicked
+                        // is not put back: it may hold half-built state.
+                        let mut panicked = false;
+                        loop {
+                            let slot = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&chapter_index) = chapters.get(slot) else {
+                                break;
+                            };
+                            // A panic in one chapter must not
+                            // take down the whole layout; the
+                            // caller redoes failed chapters
+                            // serially.
+                            let outcome =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    layout::layout_chapter(
+                                        &mut fs,
+                                        book,
+                                        chapter_index,
+                                        settings,
+                                        font_aliases,
+                                    )
+                                }));
+                            match outcome {
+                                Ok(outcome) => {
+                                    if let Ok(mut cell) = results[slot].lock() {
+                                        *cell = Some(outcome);
+                                    }
+                                }
+                                Err(_) => panicked = true,
+                            }
+                        }
+                        (fs, panicked)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().ok())
+                .collect()
+        });
+        // Put the workers back, only if the database is still the one they
+        // were cloned from. When another layout put its own back meanwhile,
+        // keep the larger set (at most 8, the most threads ever used).
+        let returned: Vec<_> = returned
+            .into_iter()
+            .filter_map(|(fs, panicked)| (!panicked).then_some(fs))
+            .collect();
+        let mut spare = Vec::new();
+        {
+            let mut state = self.fonts.lock();
+            if signature_of(&state) == signature {
+                let mut all = returned;
+                match state.layout_workers.take() {
+                    Some(pool) if pool.signature == signature => {
+                        all.extend(pool.workers);
+                        spare = all.split_off(all.len().min(8));
+                    }
+                    Some(pool) => spare = pool.workers,
+                    None => {}
+                }
+                state.layout_workers = Some(WorkerPool {
+                    signature,
+                    workers: all,
+                });
+            } else {
+                spare = returned;
+            }
+        }
+        drop(spare);
+        results
+            .into_iter()
+            .map(|cell| cell.into_inner().unwrap_or(None))
+            .collect()
+    }
+
+    /// Lay out one chapter only, for lazy display of large
+    /// books: opening a book and showing the first chapter does
+    /// not shape the rest. Pages carry `chapter_index` set to the
+    /// requested chapter, and concatenating every chapter's pages
+    /// in order equals [`BookSession::layout`]. Out-of-range chapters
+    /// yield `Ok` with no pages. Errors are the same as
+    /// [`BookSession::layout`].
+    ///
+    /// The session keeps no laid-out chapters: asking for the same
+    /// chapter again typesets it again, in the same time. The time to
+    /// typeset one chapter does not depend on how many chapters the book has.
+    pub fn layout_chapter(
+        &mut self,
+        chapter_index: usize,
+        settings: &LayoutSettings,
+    ) -> Result<Layout> {
+        self.catch_panic(stringify!(layout_chapter), |session| {
+            session.layout_chapter_unguarded(chapter_index, settings)
+        })
+    }
+
+    fn layout_chapter_unguarded(
+        &mut self,
+        chapter_index: usize,
+        settings: &LayoutSettings,
+    ) -> Result<Layout> {
+        if !self.fonts.has_fonts() {
+            return Err(Error::no_fonts());
+        }
+        if chapter_index >= self.book.chapters.len() {
+            return Ok(Layout {
+                pages: Vec::new(),
+                warnings: Vec::new(),
+            });
+        }
+        Ok(self.chapter_pages(chapter_index, settings, None))
+    }
+
+    /// 1 章のページを返す。`ready` は worker が先に組んだ結果で、あればそのまま使う。
+    /// 無ければここで組む。章の組版が落ちても、その章を代わりの表示にして返す。
+    fn chapter_pages(
+        &mut self,
+        chapter_index: usize,
+        settings: &LayoutSettings,
+        ready: Option<layout::LayoutOutcome>,
+    ) -> Layout {
+        if let Some(outcome) = ready {
+            return self.finish_chapter(chapter_index, outcome);
+        }
+        // 1 つの章の組版が落ちても、本全体を 0 ページにしない。落ちた章は
+        // 「表示できません」の代わりの表示にして、残りの章は組む。
+        let book = Arc::clone(&self.book);
+        let laid_out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut state = self.fonts.lock();
+            let state = &mut *state;
+            layout::layout_chapter(
+                &mut state.system,
+                &book,
+                chapter_index,
+                settings,
+                &state.font_aliases,
+            )
+        }));
+        match laid_out {
+            Ok(outcome) => self.finish_chapter(chapter_index, outcome),
+            Err(payload) => {
+                let message = format!(
+                    "layout_chapter {chapter_index}: {}",
+                    book::panic_message(payload.as_ref())
+                );
+                let warning = LayoutWarning {
+                    kind: LayoutWarningKind::ChapterFailed,
+                    chapter_index: Some(chapter_index),
+                    message,
+                };
+                Layout {
+                    pages: self.unavailable_chapter_pages(&book, chapter_index, settings),
+                    warnings: vec![warning],
+                }
+            }
+        }
+    }
+
+    /// 組んだ章の結果を `Layout` にする。上限で切れていれば知らせを付ける。
+    fn finish_chapter(&self, chapter_index: usize, outcome: layout::LayoutOutcome) -> Layout {
+        Layout {
+            pages: outcome.pages,
+            warnings: cut_warning(chapter_index, outcome.cut)
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    /// 組版が落ちた章の代わりに出す、「この章は表示できません」の 1 ページ。
+    /// 代わりの組版も落ちたときは、章の番号だけを持つ空白のページにする。
+    fn unavailable_chapter_pages(
+        &mut self,
+        book: &Book,
+        chapter_index: usize,
+        settings: &LayoutSettings,
+    ) -> Vec<Page> {
+        let notice = Book {
+            vertical: book.vertical,
+            page_progression: book.page_progression,
+            chapters: vec![Chapter {
+                href: "unavailable.xhtml".to_string(),
+                xhtml: "<html><body><p>この章は表示できません。</p></body></html>".to_string(),
+                linear: true,
+                ..Default::default()
+            }],
+            ..Book::default()
+        };
+        let laid_out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut state = self.fonts.lock();
+            let state = &mut *state;
+            layout::layout_chapter(&mut state.system, &notice, 0, settings, &state.font_aliases)
+        }));
+        let mut pages = laid_out.map(|outcome| outcome.pages).unwrap_or_default();
+        if pages.is_empty() {
+            pages.push(Page::new(settings.page_width, settings.page_height));
+        }
+        for page in &mut pages {
+            page.chapter_index = chapter_index;
+        }
+        pages
+    }
+
+    /// Fixed-layout spread as a display list, typesetting
+    /// text-only pages (no page image) instead of leaving
+    /// them empty. Image pages behave exactly like
+    /// [`fixed_layout_spread_page`]; a text page is typeset
+    /// at its declared page size with `settings` (margin
+    /// scaled to that size) and the resulting first page is
+    /// scaled into its placement, links included. Content
+    /// beyond one declared page is not shown, matching the
+    /// fixed-layout contract. Errors are the same as
+    /// [`BookSession::layout`].
+    pub fn fixed_layout_spread_page_typeset(
+        &mut self,
+        spread: &FixedSpread,
+        viewport_width: f32,
+        viewport_height: f32,
+        settings: &LayoutSettings,
+    ) -> Result<PageLayout> {
+        self.catch_panic(stringify!(fixed_layout_spread_page_typeset), |session| {
+            session.fixed_layout_spread_page_typeset_unguarded(
+                spread,
+                viewport_width,
+                viewport_height,
+                settings,
+            )
+        })
+    }
+
+    fn fixed_layout_spread_page_typeset_unguarded(
+        &mut self,
+        spread: &FixedSpread,
+        viewport_width: f32,
+        viewport_height: f32,
+        settings: &LayoutSettings,
+    ) -> Result<PageLayout> {
+        let book = Arc::clone(&self.book);
+        let mut page = fixed_layout_spread_page(&book, spread, viewport_width, viewport_height);
+        let mut warnings = Vec::new();
+        for placement in &spread.placements {
+            let Some(fixed) = book.fixed_layout_pages.get(placement.page_index) else {
+                continue;
+            };
+            if fixed.image.is_some() {
+                continue;
+            }
+            let Some(chapter_index) = fixed.chapter_index else {
+                continue;
+            };
+            if !placement.width.is_finite()
+                || !placement.height.is_finite()
+                || placement.width <= 0.0
+                || placement.height <= 0.0
+            {
+                continue;
+            }
+            let declared_w = fixed.width.filter(|&w| w > 0).unwrap_or(1000) as f32;
+            let declared_h = fixed.height.filter(|&h| h > 0).unwrap_or(1400) as f32;
+            let mut page_settings = settings.clone();
+            page_settings.page_width = declared_w;
+            page_settings.page_height = declared_h;
+            let margin_scale = if settings.page_width > 0.0 {
+                declared_w / settings.page_width
+            } else {
+                1.0
+            };
+            page_settings.margin *= margin_scale;
+            page_settings.margin_top = page_settings.margin_top.map(|v| v * margin_scale);
+            page_settings.margin_right = page_settings.margin_right.map(|v| v * margin_scale);
+            page_settings.margin_bottom = page_settings.margin_bottom.map(|v| v * margin_scale);
+            page_settings.margin_left = page_settings.margin_left.map(|v| v * margin_scale);
+            page_settings.gutter = 0.0;
+            page_settings.max_line_length = None;
+            page_settings.font_size *= margin_scale;
+            if let Some(pitch) = page_settings.line_pitch {
+                page_settings.line_pitch = Some(pitch * margin_scale);
+            }
+            let chapter = self.layout_chapter(chapter_index, &page_settings)?;
+            warnings.extend(chapter.warnings);
+            let Some(mut first) = chapter.pages.into_iter().next() else {
+                continue;
+            };
+            let scale = (placement.width / declared_w).min(placement.height / declared_h);
+            first.scale_translate(scale, placement.x, placement.y);
+            page.items.extend(first.items);
+            page.links.extend(first.links);
+            if page.background.is_none() {
+                page.background = first.background;
+            }
+        }
+        // The images and the typeset pages are composed: order them as one.
+        page.sort_by_paint_order();
+        Ok(PageLayout { page, warnings })
+    }
+
+    /// Single fixed-layout page, typesetting text-only pages;
+    /// see [`BookSession::fixed_layout_spread_page_typeset`]. `Ok(None)`
+    /// when the page does not exist or the viewport is empty.
+    pub fn fixed_layout_single_page_typeset(
+        &mut self,
+        page_index: usize,
+        viewport_width: f32,
+        viewport_height: f32,
+        settings: &LayoutSettings,
+    ) -> Result<Option<PageLayout>> {
+        self.catch_panic(stringify!(fixed_layout_single_page_typeset), |session| {
+            session.fixed_layout_single_page_typeset_unguarded(
+                page_index,
+                viewport_width,
+                viewport_height,
+                settings,
+            )
+        })
+    }
+
+    fn fixed_layout_single_page_typeset_unguarded(
+        &mut self,
+        page_index: usize,
+        viewport_width: f32,
+        viewport_height: f32,
+        settings: &LayoutSettings,
+    ) -> Result<Option<PageLayout>> {
+        let book = Arc::clone(&self.book);
+        let Some(fixed) = book.fixed_layout_pages.get(page_index) else {
+            return Ok(None);
+        };
+        if !(viewport_width.is_finite() && viewport_width > 0.0)
+            || !(viewport_height.is_finite() && viewport_height > 0.0)
+        {
+            return Ok(None);
+        }
+        let pw = fixed.width.filter(|&w| w > 0).unwrap_or(1000) as f32;
+        let ph = fixed.height.filter(|&h| h > 0).unwrap_or(1400) as f32;
+        let scale = (viewport_width / pw).min(viewport_height / ph);
+        let (w, h) = (pw * scale, ph * scale);
+        let spread = FixedSpread {
+            placements: vec![FixedPagePlacement {
+                page_index,
+                x: (viewport_width - w) / 2.0,
+                y: (viewport_height - h) / 2.0,
+                width: w,
+                height: h,
+                scale,
+            }],
+        };
+        self.fixed_layout_spread_page_typeset(&spread, viewport_width, viewport_height, settings)
+            .map(Some)
+    }
+
+    /// Lay out one chapter as a single continuous display list
+    /// for scroll display, without page splitting. Horizontal
+    /// writing grows downward (scroll vertically); vertical
+    /// writing grows leftward from the first column (scroll
+    /// horizontally, first column at the right). The returned
+    /// page is trimmed to the content plus margins. Chapters too
+    /// long for one strip are stitched from page bands.
+    ///
+    /// With [`ScrollMode::Stacked`], normal pages are laid out and stacked
+    /// downward, which is how most vertical-writing readers offer vertical
+    /// scrolling. Errors are the same as [`BookSession::layout`].
+    pub fn layout_chapter_scroll(
+        &mut self,
+        chapter_index: usize,
+        settings: &LayoutSettings,
+        mode: ScrollMode,
+    ) -> Result<PageLayout> {
+        self.catch_panic(stringify!(layout_chapter_scroll), |session| {
+            session.layout_chapter_scroll_unguarded(chapter_index, settings, mode)
+        })
+    }
+
+    fn layout_chapter_scroll_unguarded(
+        &mut self,
+        chapter_index: usize,
+        settings: &LayoutSettings,
+        mode: ScrollMode,
+    ) -> Result<PageLayout> {
+        let vertical = match settings.writing_mode {
+            Some(WritingMode::Vertical) => true,
+            Some(WritingMode::Horizontal) => false,
+            None => self.book.vertical,
+        };
+        if mode == ScrollMode::Stacked {
+            let chapter = self.layout_chapter(chapter_index, settings)?;
+            return Ok(PageLayout {
+                page: merge_scroll_pages(chapter.pages, chapter_index, settings, vertical, true),
+                warnings: chapter.warnings,
+            });
+        }
+        let mut strip = settings.clone();
+        strip.font_size_cap = Some(settings.font_size_cap());
+        // One very long strip along the flow axis. 2M px keeps
+        // f32 coordinate precision sub-pixel while covering
+        // chapters far beyond typical size.
+        if vertical {
+            strip.page_width = 2_000_000.0;
+        } else {
+            strip.page_height = 2_000_000.0;
+        }
+        let chapter = self.layout_chapter(chapter_index, &strip)?;
+        Ok(PageLayout {
+            page: merge_scroll_pages(chapter.pages, chapter_index, settings, vertical, false),
+            warnings: chapter.warnings,
+        })
+    }
+}
+
+/// 章が上限で途中までになったときの知らせ。
+fn cut_warning(chapter_index: usize, cut: Option<layout::LayoutCeiling>) -> Option<LayoutWarning> {
+    let cut = cut?;
+    let (limit, message) = match cut {
+        layout::LayoutCeiling::DisplayItems(n) => (
+            Limit::DisplayItems,
+            format!(
+                "chapter {chapter_index} was cut at the display item limit ({n} items): \
+             the rest of the chapter is dropped"
+            ),
+        ),
+        layout::LayoutCeiling::Pages(n) => (
+            Limit::Pages,
+            format!(
+                "chapter {chapter_index} was cut at the page limit ({n} pages): \
+             the rest of the chapter is dropped"
+            ),
+        ),
+        layout::LayoutCeiling::BlockItems(n) => (
+            Limit::BlockItems,
+            format!(
+                "chapter {chapter_index} had a block cut at the limit on the items one block \
+             can make ({n} items): the rest of that block is dropped, and the rest of \
+             the chapter is laid out"
+            ),
+        ),
+    };
+    Some(LayoutWarning {
+        kind: LayoutWarningKind::LimitReached(limit),
+        chapter_index: Some(chapter_index),
+        message,
+    })
+}
+
+/// What tells a worker's copy of the font database that it is out of date: the
+/// face count and the number of loaded fonts.
+fn signature_of(state: &crate::fonts::FontState) -> (usize, usize) {
+    (state.system.db().faces().count(), state.loaded_fonts.len())
+}
+
+/// Register the fonts a book embeds, unless that was done already.
+/// Called when a session is made, so a book opened by [`open`](crate::open) or
+/// [`OpenOptions::open`](crate::OpenOptions::open) (or for another engine) is
+/// typeset with its own fonts.
+pub(crate) fn ensure_book_fonts(fonts: &Fonts, book: &Book) {
+    if book.fonts.is_empty() {
+        return;
+    }
+    let key = cache::book_fonts_key(book);
+    let first_time = {
+        let mut state = fonts.lock();
+        // The set only holds numbers; resetting it at worst repeats a
+        // registration, which `loaded_fonts` makes a no-op.
+        if state.fonts_registered_for.len() >= 1024 {
+            state.fonts_registered_for.clear();
+        }
+        state.fonts_registered_for.insert(key)
+    };
+    if first_time {
+        load_embedded_fonts(fonts, book);
+    }
+}
+
+/// Load `@font-face` fonts embedded in the book into the font
+/// system and remember CSS family -> actual family aliases.
+/// WOFF (v1) and WOFF2 are decompressed to sfnt first. Faces
+/// that fail to parse (IDPF/XOR-obfuscated, corrupt) are
+/// skipped silently; text falls back to system fonts.
+fn load_embedded_fonts(fonts: &Fonts, book: &Book) {
+    use std::hash::{Hash, Hasher};
+    for (css_href, css_text) in &book.css_files {
+        let sheet = StyleSheet::parse(css_text);
+        for face in &sheet.font_faces {
+            if face.src.starts_with("data:") || face.src.contains("://") {
+                continue;
+            }
+            let path = book::resolve_href(css_href, &face.src);
+            let Some(bytes) = book.fonts.get(&path) else {
+                continue;
+            };
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            bytes.hash(&mut hasher);
+            let hash = hasher.finish();
+            let cached = fonts.lock().loaded_fonts.get(&hash).cloned();
+            let known = match cached {
+                Some(info) => Some(info),
+                None => {
+                    let sfnt = if bytes.starts_with(b"wOFF") {
+                        match decode_woff(bytes) {
+                            Some(decoded) => decoded,
+                            None => continue,
+                        }
+                    } else if bytes.starts_with(b"wOF2") {
+                        match decode_woff2(bytes) {
+                            Some(decoded) => decoded,
+                            None => continue,
+                        }
+                    } else {
+                        bytes.clone()
+                    };
+                    let ids = fonts
+                        .lock()
+                        .system
+                        .db_mut()
+                        .load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(sfnt)));
+                    let info = ids.first().and_then(|id| {
+                        fonts.lock().system.db().face(*id).and_then(|face| {
+                            face.families.first().map(|(actual, _)| {
+                                (
+                                    actual.clone(),
+                                    face.weight.0,
+                                    face.style != cosmic_text::fontdb::Style::Normal,
+                                )
+                            })
+                        })
+                    });
+                    if let Some(info) = &info {
+                        fonts.lock().loaded_fonts.insert(hash, info.clone());
+                    }
+                    info
+                }
+            };
+            if let Some((actual, face_weight, face_italic)) = known {
+                // Descriptors win over the file's own metadata:
+                // CSS font matching is defined on descriptors.
+                let weight = face.weight.unwrap_or(face_weight);
+                let alias = FontAlias {
+                    family: face.family.to_ascii_lowercase(),
+                    weight,
+                    weight_max: face.weight_max.unwrap_or(weight),
+                    italic: face.italic.unwrap_or(face_italic),
+                    actual,
+                    unicode_ranges: face.unicode_ranges.clone(),
+                };
+                let mut state = fonts.lock();
+                if !state.font_aliases.iter().any(|a| {
+                    a.family == alias.family
+                        && a.weight == alias.weight
+                        && a.weight_max == alias.weight_max
+                        && a.italic == alias.italic
+                        && a.actual == alias.actual
+                        && a.unicode_ranges == alias.unicode_ranges
+                }) {
+                    state.font_aliases.push(alias);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::book::fault;
+    use crate::{DisplayItem, ErrorKind};
+
+    const TEST_FONT: &[u8] = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
+
+    /// テスト用の字体を、字の幅を `percent` % にし、家族名を `family`（15 文字）に変えて作る。
+    /// 同じ家族名で幅の違う 2 つの字体は、家族名だけで引くと取り違える。
+    fn font_with_widths(family: &str, percent: u32) -> Vec<u8> {
+        assert_eq!(family.len(), "HayateTestSerif".len());
+        let mut font = TEST_FONT.to_vec();
+        let old = "HayateTestSerif";
+        let utf16 =
+            |name: &str| -> Vec<u8> { name.encode_utf16().flat_map(u16::to_be_bytes).collect() };
+        for (from, to) in [
+            (old.as_bytes().to_vec(), family.as_bytes().to_vec()),
+            (utf16(old), utf16(family)),
+        ] {
+            let mut at = 0;
+            while let Some(found) = font[at..].windows(from.len()).position(|w| w == from) {
+                font[at + found..at + found + from.len()].copy_from_slice(&to);
+                at += found + from.len();
+            }
+        }
+        // `hmtx` の前進幅（4 バイトずつの組の先頭の 2 バイト）を変える。
+        let tables = u16::from_be_bytes([font[4], font[5]]) as usize;
+        let (offset, length) = (0..tables)
+            .find_map(|i| {
+                let record = &font[12 + 16 * i..28 + 16 * i];
+                (&record[..4] == b"hmtx").then(|| {
+                    let word = |at: usize| {
+                        u32::from_be_bytes([
+                            record[at],
+                            record[at + 1],
+                            record[at + 2],
+                            record[at + 3],
+                        ]) as usize
+                    };
+                    (word(8), word(12))
+                })
+            })
+            .expect("hmtx");
+        for metric in font[offset..offset + length].as_chunks_mut::<4>().0 {
+            let advance = u32::from(u16::from_be_bytes([metric[0], metric[1]]));
+            let scaled = (advance * percent / 100).min(u32::from(u16::MAX)) as u16;
+            metric[..2].copy_from_slice(&scaled.to_be_bytes());
+        }
+        font
+    }
+
+    /// 本に字体を埋め込む。CSS の家族名は `css_family`。
+    fn book_with_font(css_family: &str, font: Vec<u8>, text: &str) -> Book {
+        let mut book = Book {
+            title: "t".to_string(),
+            chapters: vec![Chapter {
+                href: "c.xhtml".to_string(),
+                xhtml: format!("<html><body><p class=\"e\">{text}</p></body></html>"),
+                linear: true,
+                ..Default::default()
+            }],
+            css: format!("p.e {{ font-family: {css_family}; }}"),
+            css_files: vec![(
+                "s.css".to_string(),
+                format!(
+                    "@font-face {{ font-family: \"{css_family}\"; src: url(f.ttf); }} \
+                     p.e {{ font-family: {css_family}; }}"
+                ),
+            )],
+            ..Default::default()
+        };
+        book.fonts.insert("f.ttf".to_string(), font);
+        book
+    }
+
+    fn settings() -> LayoutSettings {
+        LayoutSettings {
+            page_width: 600.0,
+            page_height: 800.0,
+            margin: 50.0,
+            font_size: 40.0,
+            ..LayoutSettings::default()
+        }
+    }
+
+    fn many_chapters(count: usize) -> Book {
+        let mut book = Book::default();
+        for i in 0..count {
+            book.chapters.push(Chapter {
+                href: format!("c{i}.xhtml"),
+                xhtml: format!(
+                    "<html><body><p>{i} 番目の章の本文です。{}</p></body></html>",
+                    "章を順に組む。".repeat(120)
+                ),
+                linear: true,
+                ..Default::default()
+            });
+        }
+        book
+    }
+
+    /// 字体の幅だけが違う同じ家族名の本を、同じ `Engine` で続けて開く。
+    /// 2 冊目は、新しい `Engine` で組んだ結果と同じになる。
+    ///
+    /// 今は、前に開いた本の字体が家族名で先に当たるので、同じにならない。
+    #[test]
+    #[ignore = "a book's fonts are not kept apart from the fonts of books opened before it"]
+    fn a_second_book_is_laid_out_as_on_a_new_engine() {
+        let text = "the quick brown fox jumps over the lazy dog. ".repeat(40);
+        let first = book_with_font("EmbA", font_with_widths("HayateSwapFont_", 60), &text);
+        let second = book_with_font("EmbB", font_with_widths("HayateSwapFont_", 140), &text);
+        let alone = Engine::new()
+            .session(second.clone())
+            .unwrap()
+            .layout(&settings())
+            .unwrap();
+        let engine = Engine::new();
+        let before = engine.session(first).unwrap().layout(&settings()).unwrap();
+        let after = engine.session(second).unwrap().layout(&settings()).unwrap();
+        assert_ne!(
+            before.pages.len(),
+            alone.pages.len(),
+            "the two fonts differ"
+        );
+        assert_eq!(after.pages.len(), alone.pages.len());
+        assert_eq!(format!("{:?}", after.pages), format!("{:?}", alone.pages));
+    }
+
+    /// 作業者を取り出している間に panic したら、取り出した作業者は置き場に戻らない。本の字体は残り、次の組版は動く。
+    #[test]
+    fn a_panic_while_workers_are_taken_does_not_put_them_back() {
+        let mut book = many_chapters(12);
+        book.fonts.insert(
+            "f.ttf".to_string(),
+            font_with_widths("HayateSwapFont_", 100),
+        );
+        book.css_files.push((
+            "s.css".to_string(),
+            "@font-face { font-family: \"Emb\"; src: url(f.ttf); }".to_string(),
+        ));
+        let engine = Engine::builder().max_layout_threads(3).build();
+        let mut session = engine.session(book).unwrap();
+        let whole = session.layout(&settings()).unwrap();
+        assert!(session.has_workers(), "the parallel path was taken");
+        let registered = engine.fonts.lock().fonts_registered_for.len();
+        assert_eq!(registered, 1);
+
+        // 取り出す前に落ちたときは、置き場にそのまま残る。
+        fault::arm("session_layout");
+        let failed = session.layout(&settings());
+        fault::disarm();
+        assert_eq!(
+            failed.expect_err("a panic outside a chapter").kind(),
+            ErrorKind::Panicked
+        );
+        assert!(session.has_workers(), "nothing was taken yet");
+
+        // 取り出したあとに落ちたときは、戻らない。
+        fault::arm("session_workers");
+        let failed = session.layout(&settings());
+        fault::disarm();
+        let error = failed.expect_err("a panic while the workers are taken");
+        assert_eq!(error.kind(), ErrorKind::Panicked);
+        assert!(error
+            .to_string()
+            .contains("injected fault at session_workers"));
+        assert!(!session.has_workers(), "the taken workers are not put back");
+        assert_eq!(engine.fonts.lock().fonts_registered_for.len(), registered);
+
+        let again = session.layout(&settings()).unwrap();
+        assert_eq!(format!("{:?}", again.pages), format!("{:?}", whole.pages));
+        assert!(session.has_workers());
+    }
+
+    /// 作業者は Engine 側にあるので、本を替えても使い回され、結果は新しい `Engine` で組んだものと同じになる。
+    #[test]
+    fn workers_are_reused_for_the_next_book_and_the_result_is_the_same() {
+        let engine = Engine::builder().max_layout_threads(3).build();
+        let first = many_chapters(12);
+        let mut second = many_chapters(9);
+        second.title = "B".to_string();
+        let mut a = engine.session(first).unwrap();
+        a.layout(&settings()).unwrap();
+        assert!(a.has_workers());
+        drop(a);
+        let mut b = engine.session(second.clone()).unwrap();
+        let on_shared = b.layout(&settings()).unwrap();
+        assert!(b.has_workers(), "the workers went back for the next one");
+
+        let fresh = Engine::builder().max_layout_threads(3).build();
+        let alone = fresh.session(second).unwrap().layout(&settings()).unwrap();
+        assert_eq!(
+            format!("{:?}", on_shared.pages),
+            format!("{:?}", alone.pages)
+        );
+    }
+
+    /// 同じ `Engine` の 2 つの session が同時に並列で組んでも、結果は 1 つずつ組んだものと同じで、置き場は壊れない。
+    #[test]
+    fn two_sessions_of_one_engine_can_lay_out_in_parallel_at_once() {
+        let engine = Engine::builder().max_layout_threads(3).build();
+        let book_a = Arc::new(many_chapters(12));
+        let book_b = Arc::new(many_chapters(10));
+        let reference = |book: &Arc<Book>| {
+            let fresh = Engine::builder().max_layout_threads(3).build();
+            let laid = fresh
+                .session(book.clone())
+                .unwrap()
+                .layout(&settings())
+                .unwrap();
+            format!("{:?}", laid.pages)
+        };
+        let (want_a, want_b) = (reference(&book_a), reference(&book_b));
+        for _ in 0..3 {
+            let mut sa = engine.session(book_a.clone()).unwrap();
+            let mut sb = engine.session(book_b.clone()).unwrap();
+            let (got_a, got_b) = std::thread::scope(|scope| {
+                let a = scope.spawn(|| format!("{:?}", sa.layout(&settings()).unwrap().pages));
+                let b = scope.spawn(|| format!("{:?}", sb.layout(&settings()).unwrap().pages));
+                (a.join().unwrap(), b.join().unwrap())
+            });
+            assert_eq!(got_a, want_a);
+            assert_eq!(got_b, want_b);
+        }
+        let pool = engine.fonts.lock();
+        let held = pool.layout_workers.as_ref().map_or(0, |p| p.workers.len());
+        assert!(held <= 8, "{held} workers are kept");
+    }
+
+    /// session は `Engine` を借りない。`Engine` を先に落としても、組めて、描ける字体も残る。
+    #[test]
+    fn a_session_does_not_borrow_its_engine() {
+        let book = book_with_font(
+            "Emb",
+            font_with_widths("HayateSwapFont_", 100),
+            "あいうえお",
+        );
+        let mut session = {
+            let engine = Engine::new();
+            engine.session(book).unwrap()
+        };
+        let pages = session.layout(&settings()).unwrap().pages;
+        let glyph = pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .find_map(|item| match item {
+                DisplayItem::Glyph(g) => Some(g),
+                _ => None,
+            })
+            .expect("a glyph");
+        assert!(session.fonts().glyph_image(glyph, 1.0).is_some());
+    }
+
+    /// `Arc<Book>` を渡すと、同じ本を共有する。
+    #[test]
+    fn a_session_shares_the_book_it_is_given() {
+        let book = Arc::new(many_chapters(2));
+        let engine = Engine::new();
+        let first = engine.session(Arc::clone(&book)).unwrap();
+        let second = engine.session(Arc::clone(&book)).unwrap();
+        assert!(Arc::ptr_eq(first.book(), &book));
+        assert!(Arc::ptr_eq(second.book(), &book));
+    }
+
+    /// 字体が 1 つも無い `Engine` でも session は作れ、組むときに `NoFonts` を返す。
+    #[test]
+    fn a_session_can_be_made_without_any_font() {
+        let engine = Engine::builder().system_fonts(false).build();
+        let ids: Vec<_> = engine
+            .fonts
+            .lock()
+            .system
+            .db()
+            .faces()
+            .map(|f| f.id)
+            .collect();
+        for id in ids {
+            engine.fonts.lock().system.db_mut().remove_face(id);
+        }
+        let mut session = engine.session(many_chapters(1)).expect("a session");
+        let error = session.layout(&settings()).expect_err("no font");
+        assert_eq!(error.kind(), ErrorKind::NoFonts);
+    }
+
+    /// 組む 5 つの入口は、守りの入口（`catch_panic`）から始まる。
+    #[test]
+    fn the_layout_entry_points_start_inside_the_panic_guard() {
+        let source = include_str!("session.rs");
+        let production = &source[..source.find("#[cfg(test)]\nmod tests").unwrap()];
+        for name in [
+            "layout",
+            "layout_chapter",
+            "layout_chapter_scroll",
+            "fixed_layout_spread_page_typeset",
+            "fixed_layout_single_page_typeset",
+        ] {
+            let head = format!("pub fn {name}(");
+            let at = production
+                .find(&head)
+                .unwrap_or_else(|| panic!("{name} がない"));
+            let body = &production[at..];
+            let open = body.find(" {\n").expect(name);
+            let first = body[open..].lines().nth(1).unwrap_or("");
+            assert!(
+                first
+                    .trim_start()
+                    .starts_with(&format!("self.catch_panic(stringify!({name})")),
+                "{name} の本体が守りの入口から始まっていない: {first:?}"
+            );
+        }
+    }
+}

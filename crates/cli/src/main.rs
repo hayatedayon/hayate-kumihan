@@ -37,7 +37,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .position(|a| a == "--threads")
         .and_then(|pos| args.get(pos + 1))
         .and_then(|v| v.parse().ok());
-    let mut engine = Engine::builder()
+    let engine = Engine::builder()
         .max_layout_threads(threads.unwrap_or(0))
         .build();
     let book = hayate_kumihan::open(&epub_path)?;
@@ -114,11 +114,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             page,
         )
     } else {
-        let pages = engine.layout(&book, &settings).unwrap_or_else(|e| {
-            eprintln!("layout failed: {e}");
-            std::process::exit(1);
-        });
-        (pages, 0)
+        let laid = engine
+            .session(book.clone())
+            .and_then(|mut session| session.layout(&settings))
+            .unwrap_or_else(|e| {
+                eprintln!("layout failed: {e}");
+                std::process::exit(1);
+            });
+        (laid.pages, 0)
     };
     for page in &mut pages {
         page.apply_highlights(&highlights);

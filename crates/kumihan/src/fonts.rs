@@ -6,7 +6,7 @@
 //! image of a glyph from its placement and the [`Fonts`] with
 //! [`Fonts::glyph_image`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -216,13 +216,40 @@ impl fmt::Debug for FontData {
 /// engine. Rasterised glyphs are remembered inside, behind a lock; laying out
 /// a chapter holds the same lock, so a glyph is not drawn while a chapter is
 /// being laid out on another thread. The contents are not public.
+///
+/// The worker threads' font systems that a whole-book layout keeps between
+/// calls are kept here too, so every [`BookSession`](crate::BookSession) of
+/// the engine shares them, and they are released only when the last clone of
+/// the `Fonts` is dropped.
 #[derive(Clone)]
 pub struct Fonts {
     shared: Arc<Mutex<FontState>>,
 }
 
+/// Font systems of the worker threads of a parallel whole-book layout, kept
+/// between calls so their font-matching caches stay warm (a cold worker
+/// re-matches against every system face and takes longer than a serial
+/// layout would). Each holds a clone of the font database as it was when the
+/// pool was built, so the pool is good only while the database is the same:
+/// `signature` is (face count, loaded fonts) at that time.
+pub(crate) struct WorkerPool {
+    pub(crate) signature: (usize, usize),
+    pub(crate) workers: Vec<FontSystem>,
+}
+
 pub(crate) struct FontState {
     pub(crate) system: FontSystem,
+    /// The worker font systems no layout is using now. A layout takes what it
+    /// needs and puts them back when it ends normally; one that finds the
+    /// pool empty builds its own and never waits.
+    pub(crate) layout_workers: Option<WorkerPool>,
+    /// 埋め込みの字体の中身の指紋 → (実際の家族名、太さ、斜体)。同じ字体を 2 度開いても
+    /// 面を二重に登録せず、別名は字体ごとに引けるようにする。
+    pub(crate) loaded_fonts: HashMap<u64, (String, u16, bool)>,
+    /// 本の `@font-face` から作った、CSS の家族名 → 実際の家族名の対応。
+    pub(crate) font_aliases: Vec<crate::FontAlias>,
+    /// 字体を登録した本（`cache::book_fonts_key`）。同じ本の字体を二度登録しない。
+    pub(crate) fonts_registered_for: HashSet<u64>,
     /// Only its scaling context is used: it draws a glyph without keeping the
     /// image (`get_image_uncached`), because its own cache has no limit.
     rasteriser: SwashCache,
@@ -348,6 +375,10 @@ impl Fonts {
         Self {
             shared: Arc::new(Mutex::new(FontState {
                 system,
+                layout_workers: None,
+                loaded_fonts: HashMap::new(),
+                font_aliases: Vec::new(),
+                fonts_registered_for: HashSet::new(),
                 rasteriser: SwashCache::new(),
                 glyphs: GlyphCache::new(),
             })),
@@ -361,6 +392,11 @@ impl Fonts {
     /// make every glyph of every later page fail to draw.
     pub(crate) fn lock(&self) -> MutexGuard<'_, FontState> {
         self.shared.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 字体の面が 1 つでもあるか。
+    pub(crate) fn has_fonts(&self) -> bool {
+        self.lock().system.db().faces().next().is_some()
     }
 
     /// The image of one glyph drawn at `scale` device pixels per page unit
@@ -407,6 +443,7 @@ impl Fonts {
             system,
             rasteriser,
             glyphs,
+            ..
         } = &mut *state;
         if let Some(image) = glyphs.images.get(&key) {
             return image.clone().map(|image| GlyphImage {
@@ -556,9 +593,14 @@ mod tests {
     fn font_data_is_the_file_behind_a_glyph() {
         use crate::display::DisplayItem;
         use crate::{Book, Engine, LayoutSettings};
-        let mut engine = Engine::new();
+        let engine = Engine::new();
         let book = Book::from_html("<h1>Title</h1><p>Hello, world.</p>", "t").unwrap();
-        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+        let pages = engine
+            .session(book.clone())
+            .unwrap()
+            .layout(&LayoutSettings::default())
+            .unwrap()
+            .pages;
         let fonts = engine.fonts();
         let glyph = pages
             .iter()
@@ -584,9 +626,14 @@ mod tests {
     fn glyph_image_comes_from_a_loaded_font() {
         use crate::display::DisplayItem;
         use crate::{Book, Engine, LayoutSettings};
-        let mut engine = Engine::new();
+        let engine = Engine::new();
         let book = Book::from_html("<h1>Title</h1><p>Hello, world.</p>", "t").unwrap();
-        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+        let pages = engine
+            .session(book.clone())
+            .unwrap()
+            .layout(&LayoutSettings::default())
+            .unwrap()
+            .pages;
         let fonts = engine.fonts();
         let mut masks = 0;
         for item in pages.iter().flat_map(|page| &page.items) {
@@ -612,9 +659,14 @@ mod tests {
     fn a_glyph_that_would_be_too_large_has_no_image() {
         use crate::display::DisplayItem;
         use crate::{Book, Engine, LayoutSettings};
-        let mut engine = Engine::new();
+        let engine = Engine::new();
         let book = Book::from_html("<p>Hello</p>", "t").unwrap();
-        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+        let pages = engine
+            .session(book.clone())
+            .unwrap()
+            .layout(&LayoutSettings::default())
+            .unwrap()
+            .pages;
         let fonts = engine.fonts();
         let glyph = pages
             .iter()
@@ -739,9 +791,14 @@ mod tests {
     fn glyph_images_are_counted_and_can_be_cleared() {
         use crate::display::DisplayItem;
         use crate::{Book, Engine, LayoutSettings};
-        let mut engine = Engine::new();
+        let engine = Engine::new();
         let book = Book::from_html("<p>Hello, world.</p>", "t").unwrap();
-        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+        let pages = engine
+            .session(book.clone())
+            .unwrap()
+            .layout(&LayoutSettings::default())
+            .unwrap()
+            .pages;
         assert_eq!(engine.stats().glyph_cache_images, 0);
         let fonts = engine.fonts().clone();
         for item in pages.iter().flat_map(|page| &page.items) {
@@ -761,9 +818,14 @@ mod tests {
     fn a_scale_that_is_not_a_scale_gives_no_image() {
         use crate::display::DisplayItem;
         use crate::{Book, Engine, LayoutSettings};
-        let mut engine = Engine::new();
+        let engine = Engine::new();
         let book = Book::from_html("<p>Hello</p>", "t").unwrap();
-        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+        let pages = engine
+            .session(book.clone())
+            .unwrap()
+            .layout(&LayoutSettings::default())
+            .unwrap()
+            .pages;
         let glyph = pages
             .iter()
             .flat_map(|page| &page.items)
@@ -801,9 +863,14 @@ mod tests {
     fn glyphs_of_one_device_size_share_an_image_and_each_has_its_scale() {
         use crate::display::DisplayItem;
         use crate::{Book, Engine, LayoutSettings};
-        let mut engine = Engine::new();
+        let engine = Engine::new();
         let book = Book::from_html("<p>Hello</p>", "t").unwrap();
-        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+        let pages = engine
+            .session(book.clone())
+            .unwrap()
+            .layout(&LayoutSettings::default())
+            .unwrap()
+            .pages;
         let glyph = pages
             .iter()
             .flat_map(|page| &page.items)
@@ -833,9 +900,14 @@ mod tests {
     fn alternating_scales_do_not_grow_the_glyph_cache() {
         use crate::display::DisplayItem;
         use crate::{Book, Engine, LayoutSettings};
-        let mut engine = Engine::new();
+        let engine = Engine::new();
         let book = Book::from_html("<p>Hello, world. 東京の朝は早い。</p>", "t").unwrap();
-        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+        let pages = engine
+            .session(book.clone())
+            .unwrap()
+            .layout(&LayoutSettings::default())
+            .unwrap()
+            .pages;
         let fonts = engine.fonts().clone();
         let draw_all = |scale: f32| {
             for item in pages.iter().flat_map(|page| &page.items) {
@@ -875,9 +947,14 @@ mod tests {
     fn a_panic_while_drawing_a_glyph_is_an_empty_glyph() {
         use crate::display::DisplayItem;
         use crate::{book, Book, Engine, LayoutSettings};
-        let mut engine = Engine::new();
+        let engine = Engine::new();
         let book = Book::from_html("<p>Hello</p>", "t").unwrap();
-        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+        let pages = engine
+            .session(book.clone())
+            .unwrap()
+            .layout(&LayoutSettings::default())
+            .unwrap()
+            .pages;
         let glyph = pages
             .iter()
             .flat_map(|page| &page.items)
@@ -900,16 +977,24 @@ mod tests {
     fn glyphs_still_draw_after_a_panic_inside_a_layout() {
         use crate::display::DisplayItem;
         use crate::{book, Book, Engine, LayoutSettings};
-        let mut engine = Engine::new();
+        let engine = Engine::new();
         let book = Book::from_html("<h1>Title</h1><p>Hello, world.</p>", "t").unwrap();
         // The fault fires while the font lock is held, which poisons it.
         book::fault::arm("layout");
-        let failed = engine.layout(&book, &LayoutSettings::default());
+        let failed = engine
+            .session(book.clone())
+            .unwrap()
+            .layout(&LayoutSettings::default());
         book::fault::disarm();
         // A chapter that panics is replaced by a page that says so, not returned as an error.
         assert!(failed.is_ok());
         assert!(engine.fonts().shared.is_poisoned());
-        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+        let pages = engine
+            .session(book.clone())
+            .unwrap()
+            .layout(&LayoutSettings::default())
+            .unwrap()
+            .pages;
         let drawn = pages
             .iter()
             .flat_map(|page| &page.items)
@@ -929,10 +1014,15 @@ mod tests {
         use crate::{Book, Engine, LayoutSettings};
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<Fonts>();
-        let mut engine = Engine::new();
+        let engine = Engine::new();
         let early = engine.fonts().clone();
         let book = Book::from_html("<p>Hello</p>", "t").unwrap();
-        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+        let pages = engine
+            .session(book.clone())
+            .unwrap()
+            .layout(&LayoutSettings::default())
+            .unwrap()
+            .pages;
         let glyphs: Vec<_> = pages
             .iter()
             .flat_map(|page| &page.items)

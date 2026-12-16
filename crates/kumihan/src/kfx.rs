@@ -3451,10 +3451,13 @@ mod tests {
     #[test]
     fn reflowable_chapter_images_are_drawn() {
         let book = parse_kfx_book(&image_fixture()).unwrap();
-        let mut engine = crate::Engine::new();
+        let engine = crate::Engine::new();
         let pages = engine
-            .layout(&book, &crate::LayoutSettings::default())
-            .unwrap();
+            .session(book)
+            .unwrap()
+            .layout(&crate::LayoutSettings::default())
+            .unwrap()
+            .pages;
         let drawn = pages
             .iter()
             .flat_map(|page| &page.items)

@@ -8,7 +8,7 @@
 //! cache knows the page count, progress and the page holding
 //! any position immediately after restart, and only typesets
 //! chapters as they are displayed
-//! ([`crate::Engine::layout_chapter`]).
+//! ([`crate::BookSession::layout_chapter`]).
 //!
 //! The serialised form is a small line-based text format with
 //! bounded parsing, because cache files may come from sync or

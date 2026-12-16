@@ -110,22 +110,26 @@ pub fn open_and_layout(
     settings: &LayoutSettings,
 ) -> (Result<Book, String>, Vec<Page>, Vec<String>, Duration) {
     let file = TempBook::new(tag, ext, bytes);
-    let mut engine = Engine::builder().max_layout_threads(1).build();
+    let engine = Engine::builder().max_layout_threads(1).build();
     let start = Instant::now();
     match hayate_kumihan::open(&file.0) {
         Ok(book) => {
-            let (pages, mut errors) = match engine.layout(&book, settings) {
-                Ok(pages) => (pages, Vec::new()),
+            let laid = engine
+                .session(book.clone())
+                .and_then(|mut session| session.layout(settings));
+            let (pages, errors) = match laid {
+                Ok(layout) => {
+                    // 章の組版が落ちた知らせだけを「エラー」として返す（上限の知らせは数えない）。
+                    let failed = layout
+                        .warnings
+                        .into_iter()
+                        .filter(|w| w.kind == LayoutWarningKind::ChapterFailed)
+                        .map(|w| w.message)
+                        .collect();
+                    (layout.pages, failed)
+                }
                 Err(e) => (Vec::new(), vec![e.to_string()]),
             };
-            // 章の組版が落ちた知らせだけを「エラー」として返す（上限の知らせは数えない）。
-            errors.extend(
-                engine
-                    .take_layout_warnings()
-                    .into_iter()
-                    .filter(|w| w.kind == LayoutWarningKind::ChapterFailed)
-                    .map(|w| w.message),
-            );
             (Ok(book), pages, errors, start.elapsed())
         }
         Err(e) => (Err(e.to_string()), Vec::new(), Vec::new(), start.elapsed()),
