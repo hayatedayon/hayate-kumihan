@@ -970,6 +970,10 @@ impl Engine {
     /// and the result is identical to serial layout. A worker
     /// failure falls back to serial layout for that chapter.
     ///
+    /// The engine keeps no laid-out chapters. Laying out the same book
+    /// again typesets every chapter again, and the call takes as long as
+    /// the first one did; keep the pages if you need them twice.
+    ///
     /// Fails with [`ErrorKind::NoFonts`] when no font is available,
     /// and with [`ErrorKind::Panicked`] when a panic inside the
     /// layout was caught; both return no pages at all.
@@ -1144,6 +1148,10 @@ impl Engine {
     /// in order equals [`Engine::layout`]. Out-of-range chapters
     /// yield `Ok` with no pages. Errors are the same as
     /// [`Engine::layout`].
+    ///
+    /// The engine keeps no laid-out chapters: asking for the same
+    /// chapter again typesets it again, in the same time. The time to
+    /// typeset one chapter does not depend on how many chapters the book has.
     pub fn layout_chapter(
         &mut self,
         book: &Book,
