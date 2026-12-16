@@ -16,7 +16,7 @@
 
 use crate::book::Book;
 use crate::display::Page;
-use crate::location::{BookPosition, CharOffset};
+use crate::location::{BookPosition, CharOffset, PageBounds};
 use crate::{Color, LayoutSettings, NonLinear, PageSide, WritingMode};
 
 /// Version of the serialised form, of the keys it holds and of the pages
@@ -31,7 +31,10 @@ use crate::{Color, LayoutSettings, NonLinear, PageSide, WritingMode};
 /// line and the choice of a later `font-family` entry changed where pages
 /// break and what they hold. To 6 when a floated block of text began to sit
 /// beside the box after it, which changes line widths and where pages break.
-pub const PAGINATION_CACHE_VERSION: u32 = 6;
+/// To 7 when a page with no text began to have a range of its own (empty, at its
+/// image or where the previous page ended) and the cache began to tell whether
+/// a page has text.
+pub const PAGINATION_CACHE_VERSION: u32 = 7;
 
 /// FNV-1a over 64 bits, fed through explicit methods.
 ///
@@ -110,8 +113,12 @@ pub struct CachedPage {
     pub chapter_index: usize,
     /// Offset of the first character on the page.
     pub char_start: CharOffset,
-    /// Offset after the last character on the page.
+    /// Offset after the last character on the page. A page with no text has
+    /// an empty range; see [`Page::char_start`].
     pub char_end: CharOffset,
+    /// Whether the page draws text (see [`Page::has_text`]). The range does
+    /// not tell: a page of images has an empty range too.
+    pub has_text: bool,
     /// Whether the page is laid out vertically.
     pub vertical: bool,
 }
@@ -316,6 +323,7 @@ impl PaginationCache {
                     chapter_index: p.chapter_index,
                     char_start: CharOffset::new(p.char_start.get()),
                     char_end: CharOffset::new(p.char_end.get()),
+                    has_text: p.char_start < p.char_end || p.has_text(),
                     vertical: p.vertical,
                 })
                 .collect(),
@@ -346,11 +354,12 @@ impl PaginationCache {
     /// answer as [`BookPosition::page_in`] does for the pages these boundaries
     /// were made from.
     pub fn page_for_position(&self, position: BookPosition) -> Option<usize> {
-        position.page_among(
-            self.pages
-                .iter()
-                .map(|p| (p.chapter_index, p.char_start, p.char_end)),
-        )
+        position.page_among(self.pages.iter().map(|p| PageBounds {
+            chapter_index: p.chapter_index,
+            start: p.char_start,
+            end: p.char_end,
+            has_text: p.has_text,
+        }))
     }
 
     /// Serialise to the line-based cache format.
@@ -365,10 +374,11 @@ impl PaginationCache {
         ));
         for p in &self.pages {
             out.push_str(&format!(
-                "{} {} {} {}\n",
+                "{} {} {} {} {}\n",
                 p.chapter_index,
                 p.char_start,
                 p.char_end,
+                u8::from(p.has_text),
                 u8::from(p.vertical)
             ));
         }
@@ -421,6 +431,7 @@ impl PaginationCache {
             let chapter_index = next_usize()?;
             let char_start = next_usize()?;
             let char_end = next_usize()?;
+            let has_text = next_usize()? != 0;
             let vertical = next_usize()? != 0;
             if char_end < char_start {
                 return Err(CacheError::Invalid("inverted char range".into()));
@@ -429,6 +440,7 @@ impl PaginationCache {
                 chapter_index,
                 char_start: CharOffset::new(char_start),
                 char_end: CharOffset::new(char_end),
+                has_text,
                 vertical,
             });
         }
@@ -712,6 +724,6 @@ mod tests {
                 Err(CacheError::UnsupportedVersion(old))
             );
         }
-        assert_eq!(PAGINATION_CACHE_VERSION, 6);
+        assert_eq!(PAGINATION_CACHE_VERSION, 7);
     }
 }

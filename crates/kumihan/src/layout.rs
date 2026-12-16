@@ -403,6 +403,8 @@ enum Segment {
     Image {
         image: ImageHandle,
         chapter: usize,
+        /// Where the image sits in the chapter's plain text.
+        char_offset: usize,
         float: Float,
         /// CSS width/height in page px, when specified.
         width: Option<f32>,
@@ -5984,6 +5986,7 @@ fn chapter_segments(
                         segments.push(Segment::Image {
                             image: img,
                             chapter,
+                            char_offset: inline.char_offset(),
                             float,
                             width: img_style.width,
                             height: img_style.height,
@@ -9199,6 +9202,9 @@ fn layout_chapters_inner(
     debug_rss("segments merged");
 
     let mut pages: Vec<Page> = Vec::new();
+    // Block images as (index of the page they land on, offset in the chapter's
+    // text), to give a page that holds no text the position of its image.
+    let mut image_marks: Vec<(usize, usize)> = Vec::new();
     let mut page = Page {
         width: settings.page_width,
         height: settings.page_height,
@@ -10761,6 +10767,7 @@ fn layout_chapters_inner(
             Segment::Image {
                 image: img,
                 chapter,
+                char_offset,
                 float,
                 width,
                 height,
@@ -10868,6 +10875,7 @@ fn layout_chapters_inner(
                         new_page(&mut pages, &mut page, &mut cursor);
                     }
                     let x_right = settings.page_width - margin - cursor - pitch * queued as f32;
+                    image_marks.push((pages.len(), *char_offset));
                     page.items.push(DisplayItem::Image(ImagePlacement {
                         rect: Rect {
                             x: x_right - w + fit_dx,
@@ -10947,6 +10955,7 @@ fn layout_chapters_inner(
                     } else {
                         margin
                     };
+                    image_marks.push((pages.len(), *char_offset));
                     page.items.push(DisplayItem::Image(ImagePlacement {
                         rect: Rect {
                             x: x + fit_dx,
@@ -11013,8 +11022,11 @@ fn layout_chapters_inner(
         pages.push(page);
     }
 
-    // Page char ranges from glyph offsets.
-    for page in &mut pages {
+    // Page char ranges from glyph offsets. A page with no text gets an empty
+    // range: at its first block image when it has one, else where the
+    // previous page of the chapter ended (0 for the chapter's first page).
+    let mut previous_end: Option<(usize, usize)> = None;
+    for (index, page) in pages.iter_mut().enumerate() {
         let mut range: Option<(usize, usize)> = None;
         for item in &page.items {
             if let DisplayItem::Glyph(g) = item {
@@ -11028,10 +11040,22 @@ fn layout_chapters_inner(
                 });
             }
         }
-        if let Some((lo, hi)) = range {
-            page.char_start = CharOffset::new(lo);
-            page.char_end = CharOffset::new(hi);
-        }
+        let after = match previous_end {
+            Some((chapter, end)) if chapter == page.chapter_index => end,
+            _ => 0,
+        };
+        let (lo, hi) = range.unwrap_or_else(|| {
+            let at = image_marks
+                .iter()
+                .filter(|(page_index, _)| *page_index == index)
+                .map(|(_, offset)| *offset)
+                .min()
+                .map_or(after, |offset| offset.max(after));
+            (at, at)
+        });
+        page.char_start = CharOffset::new(lo);
+        page.char_end = CharOffset::new(hi);
+        previous_end = Some((page.chapter_index, hi));
     }
 
     // `@page` margin boxes (running heads / page numbers).
