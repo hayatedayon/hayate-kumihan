@@ -14,6 +14,15 @@ BookPosition | struct [non_exhaustive] | { chapter_index: usize, char_offset: Ch
     .new:fn(chapter_index: usize, char_offset: CharOffset) -> Self
     .at_page:fn(pages: &[Page], page_index: usize) -> Option<Self>
     .page_in:fn(self: &Self, pages: &[Page]) -> Option<usize>
+BookSession | struct | {  ..private }
+    traits: Debug
+    .book:fn(self: &Self) -> &Arc<Book>
+    .fonts:fn(self: &Self) -> &Fonts
+    .layout:fn(self: &mut Self, settings: &LayoutSettings) -> Result<Layout>
+    .layout_chapter:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings) -> Result<Layout>
+    .fixed_layout_spread_page_typeset:fn(self: &mut Self, spread: &FixedSpread, viewport_width: f32, viewport_height: f32, settings: &LayoutSettings) -> Result<PageLayout>
+    .fixed_layout_single_page_typeset:fn(self: &mut Self, page_index: usize, viewport_width: f32, viewport_height: f32, settings: &LayoutSettings) -> Result<Option<PageLayout>>
+    .layout_chapter_scroll:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings, mode: ScrollMode) -> Result<PageLayout>
 Chapter | struct [non_exhaustive] | { href: String, xhtml: String, linear: bool, spine_index: usize, idref: Option<String>, semantic_types: Vec<String> }
     traits: Clone, Debug, Default
 CharOffset | struct | (_)
@@ -33,18 +42,13 @@ DisplayItem | enum [non_exhaustive] | { Glyph(GlyphPlacement), Rect(RectPlacemen
     .effects:fn(self: &Self) -> &DisplayEffects
 Engine | struct | {  ..private }
     traits: Debug, Default
+    .session:fn<impl Into<Arc<Book>>>(self: &Self, book: impl Into) -> Result<BookSession>
     .new:fn() -> Self
     .builder:fn() -> EngineBuilder
-    .take_layout_warnings:fn(self: &mut Self) -> Vec<LayoutWarning>
     .load_user_font_bytes:fn(self: &mut Self, bytes: &[u8]) -> Result<LoadedFont>
     .load_user_font_file:fn<impl AsRef<Path>>(self: &mut Self, path: impl AsRef) -> Result<LoadedFont>
     .available_font_families:fn(self: &Self) -> Vec<String>
-    .layout:fn(self: &mut Self, book: &Book, settings: &LayoutSettings) -> Result<Vec<Page>>
     .stats:fn(self: &Self) -> EngineStats
-    .layout_chapter:fn(self: &mut Self, book: &Book, chapter_index: usize, settings: &LayoutSettings) -> Result<Vec<Page>>
-    .fixed_layout_spread_page_typeset:fn(self: &mut Self, book: &Book, spread: &FixedSpread, viewport_width: f32, viewport_height: f32, settings: &LayoutSettings) -> Result<Page>
-    .fixed_layout_single_page_typeset:fn(self: &mut Self, book: &Book, page_index: usize, viewport_width: f32, viewport_height: f32, settings: &LayoutSettings) -> Result<Option<Page>>
-    .layout_chapter_scroll:fn(self: &mut Self, book: &Book, chapter_index: usize, settings: &LayoutSettings, mode: ScrollMode) -> Result<Page>
     .fonts:fn(self: &Self) -> &Fonts
 EngineBuilder | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug, Default
@@ -127,6 +131,8 @@ ImagePlacement | struct [non_exhaustive] | { rect: Rect, image: ImageHandle, met
     .is_upscaled:fn(self: &Self) -> bool
     .fit_scale:fn(self: &Self, max_w: f32, max_h: f32) -> f32
     .fit_size:fn(self: &Self, max_w: f32, max_h: f32) -> (f32, f32)
+Layout | struct [non_exhaustive] | { pages: Vec<Page>, warnings: Vec<LayoutWarning> }
+    traits: Clone, Debug
 LayoutSettings | struct [non_exhaustive] | { page_width: f32, page_height: f32, margin: f32, margin_top: Option<f32>, margin_right: Option<f32>, margin_bottom: Option<f32>, margin_left: Option<f32>, gutter: f32, page_side: PageSide, max_line_length: Option<f32>, font_size: f32, font_family: String, line_pitch: Option<f32>, ruby_scale: f32, ruby_visible: bool, letter_spacing: f32, writing_mode: Option<WritingMode>, text_color: Option<Color>, background_color: Option<Color>, override_css_color: bool, non_linear: NonLinear ..private }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
 LayoutWarning | struct [non_exhaustive] | { kind: LayoutWarningKind, chapter_index: Option<usize>, message: String }
@@ -160,6 +166,8 @@ Page | struct [non_exhaustive] | { width: f32, height: f32, items: Vec<DisplayIt
     .apply_highlights:fn(self: &mut Self, highlights: &[Highlight])
     .images:fn(self: &Self) -> impl Iterator
     .image_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&ImagePlacement>
+PageLayout | struct [non_exhaustive] | { page: Page, warnings: Vec<LayoutWarning> }
+    traits: Clone, Debug
 PageSide | enum | { Single, Left, Right }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
 Rect | struct | { x: f32, y: f32, width: f32, height: f32 }

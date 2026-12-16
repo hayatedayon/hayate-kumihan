@@ -132,46 +132,56 @@ const FIXED_VIEWPORT: (f32, f32) = (1000.0, 1400.0);
 
 /// 本を開いて組み、警告があれば `Err` で返す。
 fn layout_book(path: &Path) -> Result<(Engine, Vec<Page>), String> {
-    let mut engine = Engine::new();
+    let engine = Engine::new();
     let book = hayate_kumihan::open(path).expect("本を開く");
+    let mut session = engine.session(book).expect("本を開く");
     let settings = verify_settings();
+    let mut warnings = Vec::new();
     let pages = match layout_kind() {
-        LayoutKind::Pages => engine.layout(&book, &settings).expect("組む"),
+        LayoutKind::Pages => {
+            let laid = session.layout(&settings).expect("組む");
+            warnings.extend(laid.warnings);
+            laid.pages
+        }
         LayoutKind::Flow | LayoutKind::Stacked => {
             let mode = if layout_kind() == LayoutKind::Flow {
                 ScrollMode::Flow
             } else {
                 ScrollMode::Stacked
             };
-            (0..book.chapters.len())
-                .map(|chapter| {
-                    engine
-                        .layout_chapter_scroll(&book, chapter, &settings, mode)
-                        .expect("スクロールで組む")
-                })
-                .collect()
+            let mut pages = Vec::new();
+            for chapter in 0..session.book().chapters.len() {
+                let laid = session
+                    .layout_chapter_scroll(chapter, &settings, mode)
+                    .expect("スクロールで組む");
+                warnings.extend(laid.warnings);
+                pages.push(laid.page);
+            }
+            pages
         }
         LayoutKind::Fixed => {
             let (w, h) = FIXED_VIEWPORT;
             let mut pages = Vec::new();
-            for spread in fixed_layout_spreads(&book, w, h, true) {
-                pages.push(
-                    engine
-                        .fixed_layout_spread_page_typeset(&book, &spread, w, h, &settings)
-                        .expect("見開きを組む"),
-                );
+            let spreads = fixed_layout_spreads(session.book(), w, h, true);
+            for spread in spreads {
+                let laid = session
+                    .fixed_layout_spread_page_typeset(&spread, w, h, &settings)
+                    .expect("見開きを組む");
+                warnings.extend(laid.warnings);
+                pages.push(laid.page);
             }
-            for index in 0..book.fixed_layout_pages.len() {
-                pages.extend(
-                    engine
-                        .fixed_layout_single_page_typeset(&book, index, w, h, &settings)
-                        .expect("1 ページを組む"),
-                );
+            for index in 0..session.book().fixed_layout_pages.len() {
+                let laid = session
+                    .fixed_layout_single_page_typeset(index, w, h, &settings)
+                    .expect("1 ページを組む");
+                if let Some(laid) = laid {
+                    warnings.extend(laid.warnings);
+                    pages.push(laid.page);
+                }
             }
             pages
         }
     };
-    let warnings = engine.take_layout_warnings();
     if warnings.is_empty() {
         Ok((engine, pages))
     } else {
@@ -1073,7 +1083,12 @@ mod tests {
             Book::from_html("<p>吾輩は猫である。名前はまだ無い。</p>", "t").expect("本を作る");
         let mut settings = verify_settings();
         settings.font_family = font.families[0].clone();
-        engine.layout(&book, &settings).expect("組む")
+        engine
+            .session(book)
+            .expect("本を開く")
+            .layout(&settings)
+            .expect("組む")
+            .pages
     }
 
     #[test]
@@ -1110,9 +1125,12 @@ mod tests {
         let mut settings = verify_settings();
         settings.font_family = font.families[0].clone();
         let page = engine
-            .fixed_layout_single_page_typeset(&book, 1, 1000.0, 1400.0, &settings)
+            .session(book)
+            .expect("本を開く")
+            .fixed_layout_single_page_typeset(1, 1000.0, 1400.0, &settings)
             .expect("組む")
-            .expect("ページがある");
+            .expect("ページがある")
+            .page;
         // 文書の中では、うしろ（-1）・前（3）・間（1）・手前（2）の順に書いてある。
         let position = |rgb: [u8; 3]| {
             page.items

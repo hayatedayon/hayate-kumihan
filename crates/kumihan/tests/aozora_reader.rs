@@ -245,11 +245,13 @@ fn every_sample_can_be_typeset_vertically_and_horizontally() {
             let mut settings = LayoutSettings::default();
             settings.font_family = family.clone();
             settings.writing_mode = Some(mode);
-            let pages = engine.layout(&book, &settings).unwrap();
-            assert!(
-                engine.take_layout_warnings().is_empty(),
-                "{name}: {mode:?}: layout error"
-            );
+            let laid = engine
+                .session(book.clone())
+                .unwrap()
+                .layout(&settings)
+                .unwrap();
+            assert!(laid.warnings.is_empty(), "{name}: {mode:?}: layout error");
+            let pages = laid.pages;
             assert!(
                 !pages.is_empty() && pages.len() <= MAX_PAGES,
                 "{name}: {mode:?}"

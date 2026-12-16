@@ -2,7 +2,7 @@
 //! self-generated Aozora text, and page rendering.
 //! Run: cargo run --release --example bench -- sample.epub
 
-use hayate_kumihan::{Engine, LayoutSettings};
+use hayate_kumihan::{BookSession, Engine, LayoutSettings};
 use hayate_kumihan_render_tiny_skia::Renderer;
 use std::time::Instant;
 
@@ -26,7 +26,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let settings = LayoutSettings::default();
 
     let t = Instant::now();
-    let mut engine = Engine::new();
+    let engine = Engine::new();
     println!(
         "engine_new={:.3}s rss={:.1}MiB",
         t.elapsed().as_secs_f64(),
@@ -42,9 +42,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rss_mib()
     );
 
+    let mut session = engine.session(book.clone()).expect("session");
     for i in 0..3 {
         let t = Instant::now();
-        let pages = engine.layout(&book, &settings).expect("layout");
+        let pages = session.layout(&settings).expect("layout").pages;
         println!(
             "layout_sample[{i}]={:.3}s pages={} rss={:.1}MiB",
             t.elapsed().as_secs_f64(),
@@ -81,9 +82,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         text.chars().count(),
         rss_mib()
     );
+    let mut session = engine.session(long_book).expect("session");
     for i in 0..3 {
         let t = Instant::now();
-        let pages = engine.layout(&long_book, &settings).expect("layout");
+        let pages = session.layout(&settings).expect("layout").pages;
         println!(
             "layout_long[{i}]={:.3}s pages={} rss={:.1}MiB",
             t.elapsed().as_secs_f64(),
@@ -120,12 +122,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         many.chars().count()
     );
     let mut by_threads: std::collections::HashMap<usize, Engine> = std::collections::HashMap::new();
+    let mut many_sessions: std::collections::HashMap<usize, BookSession> =
+        std::collections::HashMap::new();
     for threads in [1usize, 4, 4] {
         let engine = by_threads
             .entry(threads)
             .or_insert_with(|| Engine::builder().max_layout_threads(threads).build());
+        let session = many_sessions
+            .entry(threads)
+            .or_insert_with(|| engine.session(many_book.clone()).expect("session"));
         let t = Instant::now();
-        let pages = engine.layout(&many_book, &settings).expect("layout");
+        let pages = session.layout(&settings).expect("layout").pages;
         println!(
             "layout_many[threads={threads}]={:.3}s pages={} rss={:.1}MiB",
             t.elapsed().as_secs_f64(),
@@ -134,12 +141,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     // Sample book serial vs parallel.
+    let mut sample_sessions: std::collections::HashMap<usize, BookSession> =
+        std::collections::HashMap::new();
     for threads in [1usize, 4, 4] {
         let engine = by_threads
             .entry(threads)
             .or_insert_with(|| Engine::builder().max_layout_threads(threads).build());
+        let session = sample_sessions
+            .entry(threads)
+            .or_insert_with(|| engine.session(book.clone()).expect("session"));
         let t = Instant::now();
-        let pages = engine.layout(&book, &settings).expect("layout");
+        let pages = session.layout(&settings).expect("layout").pages;
         println!(
             "layout_sample[threads={threads}]={:.3}s pages={} rss={:.1}MiB",
             t.elapsed().as_secs_f64(),

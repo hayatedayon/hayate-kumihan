@@ -35,8 +35,11 @@ fn settings() -> LayoutSettings {
 
 fn lay(body: &str, css: &str, vertical: bool) -> Vec<Page> {
     Engine::new()
-        .layout(&book(body, css, vertical), &settings())
+        .session(book(body, css, vertical))
         .unwrap()
+        .layout(&settings())
+        .unwrap()
+        .pages
 }
 
 /// 文字のブロックの float を並べないで（今までの普通のブロックとして）組む。
@@ -524,7 +527,12 @@ fn search_hits_and_selection_rectangles_land_on_the_right_glyphs() {
         &format!("{}ほまれ{}", kana(40), kana(20)),
     );
     let b = book(&html, LABEL_CSS, false);
-    let pages = Engine::new().layout(&b, &settings()).unwrap();
+    let pages = Engine::new()
+        .session(b.clone())
+        .unwrap()
+        .layout(&settings())
+        .unwrap()
+        .pages;
     // 本文の中の検索。
     let hits = search_book(&b, "ほまれ", &SearchOptions::default()).unwrap();
     assert_eq!(hits.len(), 1);
@@ -609,7 +617,12 @@ fn a_float_image_that_still_wraps_the_text_keeps_the_label_an_ordinary_block() {
         let mut b = book(&html, &css, false);
         b.insert_image("OEBPS/img/a.png".to_string(), png.clone());
         TEST_TEXT_FLOAT_OFF.with(|c| c.set(plain));
-        let pages = Engine::new().layout(&b, &settings()).unwrap();
+        let pages = Engine::new()
+            .session(b.clone())
+            .unwrap()
+            .layout(&settings())
+            .unwrap()
+            .pages;
         TEST_TEXT_FLOAT_OFF.with(|c| c.set(false));
         format!("{pages:?}")
     };

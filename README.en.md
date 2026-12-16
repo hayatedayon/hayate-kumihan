@@ -47,12 +47,13 @@ use hayate_kumihan_render_tiny_skia::Renderer;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let book = hayate_kumihan::open("book.epub")?;
-    let mut engine = Engine::new();
     println!("{} ({} chapters)", book.title, book.chapters.len());
 
-    let pages = engine.layout(&book, &LayoutSettings::default())?;
+    let engine = Engine::new();
+    let mut session = engine.session(book)?;
+    let pages = session.layout(&LayoutSettings::default())?.pages;
     let mut renderer = Renderer::new();
-    let pixmap = renderer.render(&pages[0], engine.fonts(), 1.0)?;
+    let pixmap = renderer.render(&pages[0], session.fonts(), 1.0)?;
     pixmap.save_png("page.png")?;
     Ok(())
 }

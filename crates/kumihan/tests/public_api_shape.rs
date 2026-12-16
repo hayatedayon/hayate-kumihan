@@ -7,9 +7,10 @@
 
 use hayate_kumihan::fixed_layout::FixedSpreadOptions;
 use hayate_kumihan::{
-    Book, BookPosition, Chapter, CharOffset, Color, DisplayItem, Engine, EngineBuilder,
-    EngineStats, Error, ErrorKind, FontData, Fonts, Format, Highlight, ImageHandle, LayoutSettings,
-    LayoutWarning, OpenOptions, Page, SearchOptions, TextRange, Utf16Offset,
+    Book, BookPosition, BookSession, Chapter, CharOffset, Color, DisplayItem, Engine,
+    EngineBuilder, EngineStats, Error, ErrorKind, FontData, Fonts, Format, Highlight, ImageHandle,
+    Layout, LayoutSettings, LayoutWarning, OpenOptions, Page, PageLayout, SearchOptions, TextRange,
+    Utf16Offset,
 };
 
 #[test]
@@ -80,6 +81,9 @@ fn the_main_types_are_send_and_sync() {
     assert::<Engine>();
     assert::<EngineBuilder>();
     assert::<Fonts>();
+    assert::<BookSession>();
+    assert::<Layout>();
+    assert::<PageLayout>();
     assert::<Book>();
     assert::<Page>();
     assert::<DisplayItem>();
@@ -120,7 +124,9 @@ fn an_engine_without_system_fonts_has_no_fonts_until_one_is_loaded() {
     chapter.linear = true;
     book.chapters.push(chapter);
     let error = engine
-        .layout(&book, &LayoutSettings::default())
+        .session(book.clone())
+        .unwrap()
+        .layout(&LayoutSettings::default())
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::NoFonts);
     let font = std::fs::read(concat!(
@@ -132,5 +138,68 @@ fn an_engine_without_system_fonts_has_no_fonts_until_one_is_loaded() {
     assert!(!loaded.families.is_empty());
     let mut settings = LayoutSettings::default();
     settings.font_family = loaded.families[0].clone();
-    assert!(!engine.layout(&book, &settings).unwrap().is_empty());
+    assert!(!engine
+        .session(book.clone())
+        .unwrap()
+        .layout(&settings)
+        .unwrap()
+        .pages
+        .is_empty());
+}
+
+#[test]
+fn a_session_takes_a_book_or_a_shared_book_and_returns_warnings_next_to_the_pages() {
+    use hayate_kumihan::ScrollMode;
+    use std::sync::Arc;
+
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let font = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fonts/HayateTestSerif.ttf"
+    ))
+    .unwrap();
+    let loaded = engine.load_user_font_bytes(&font).unwrap();
+    let mut settings = LayoutSettings::default();
+    settings.font_family = loaded.families[0].clone();
+
+    let mut book = Book::default();
+    let mut chapter = Chapter::default();
+    chapter.xhtml = "<p>text</p>".to_string();
+    chapter.linear = true;
+    book.chapters.push(chapter);
+    let shared = Arc::new(book);
+
+    let mut owned = engine.session(shared.as_ref().clone()).unwrap();
+    let mut session = engine.session(Arc::clone(&shared)).unwrap();
+    assert!(Arc::ptr_eq(session.book(), &shared));
+    assert_eq!(owned.book().chapters.len(), 1);
+
+    let whole = session.layout(&settings).unwrap();
+    assert!(!whole.pages.is_empty());
+    assert!(whole.warnings.is_empty());
+    let chapter = session.layout_chapter(0, &settings).unwrap();
+    assert_eq!(chapter.pages.len(), whole.pages.len());
+    let scroll = owned
+        .layout_chapter_scroll(0, &settings, ScrollMode::Flow)
+        .unwrap();
+    assert!(scroll.page.has_text());
+    assert!(scroll.warnings.is_empty());
+    // A page that does not exist is `None`, not an error.
+    let missing = session
+        .fixed_layout_single_page_typeset(0, 1000.0, 1400.0, &settings)
+        .unwrap();
+    assert!(missing.is_none());
+    // The fonts of the session draw its pages.
+    let glyph = chapter.pages[0]
+        .items
+        .iter()
+        .find_map(|item| match item {
+            DisplayItem::Glyph(g) => Some(g),
+            _ => None,
+        })
+        .expect("a glyph");
+    assert!(session.fonts().glyph_image(glyph, 1.0).is_some());
 }

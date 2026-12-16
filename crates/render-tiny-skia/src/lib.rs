@@ -1478,7 +1478,13 @@ mod tests {
         settings.margin = 40.0;
         settings.font_size = 40.0;
         settings.font_family = family;
-        let page = engine.layout(&book, &settings).expect("layout").remove(0);
+        let page = engine
+            .session(book.clone())
+            .unwrap()
+            .layout(&settings)
+            .expect("layout")
+            .pages
+            .remove(0);
         (engine, page)
     }
 
@@ -1669,9 +1675,14 @@ mod tests {
     #[test]
     fn render_into_draws_the_same_pixels_as_render() {
         use hayate_kumihan::{Book, Engine, LayoutSettings};
-        let mut engine = Engine::new();
+        let engine = Engine::new();
         let book = Book::from_html("<h1>見出し</h1><p>本文のページです。</p>", "t").unwrap();
-        let pages = engine.layout(&book, &LayoutSettings::default()).unwrap();
+        let pages = engine
+            .session(book.clone())
+            .unwrap()
+            .layout(&LayoutSettings::default())
+            .unwrap()
+            .pages;
         let page = &pages[0];
         let fonts = engine.fonts();
         let mut renderer = Renderer::new();
@@ -1711,7 +1722,13 @@ mod tests {
         settings.margin = 40.0 * factor;
         settings.font_size = 40.0 * factor;
         settings.font_family = family;
-        let page = engine.layout(&book, &settings).expect("layout").remove(0);
+        let page = engine
+            .session(book.clone())
+            .unwrap()
+            .layout(&settings)
+            .expect("layout")
+            .pages
+            .remove(0);
         (engine, page)
     }
 
