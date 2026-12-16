@@ -495,8 +495,6 @@ formats::Format | enum [non_exhaustive] | { Epub, Aozora, Html, Markdown, Fb2, M
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     .from_path:fn(path: &Path) -> Result<Format>
     .from_extension:fn(extension: &str) -> Result<Format>
-formats::MarkupKind | enum [non_exhaustive] | { RestructuredText, Org, AsciiDoc, Tex }
-    traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
 formats::decode_text_bytes | function | fn(bytes: &[u8]) -> String
 formats::list_renditions | function | fn(path: &Path) -> Result<Vec<PublicationRendition>>
 lazy | mod | 

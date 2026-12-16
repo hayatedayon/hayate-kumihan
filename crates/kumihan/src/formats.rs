@@ -588,8 +588,7 @@ pub(crate) use self::{
 /// read as. Only the common heading/paragraph/list/emphasis
 /// core is converted; macros and includes are never executed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum MarkupKind {
+pub(crate) enum MarkupKind {
     /// reStructuredText.
     RestructuredText,
     /// Org mode.
