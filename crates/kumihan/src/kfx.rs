@@ -1925,7 +1925,7 @@ fn read_toc_entries(
                 fragment: None,
                 level,
                 chapter_index: Some(chapter_index),
-                char_offset: Some(CharOffset(0)),
+                char_offset: Some(CharOffset::new(0)),
                 epub_type: None,
             });
             level + 1

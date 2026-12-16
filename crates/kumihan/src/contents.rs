@@ -10,7 +10,7 @@
 use crate::book::{Book, PageProgressionDirection, TocEntry};
 use crate::html::parse_chapter;
 use crate::html::Inline;
-use crate::location::CharOffset;
+use crate::location::{BookPosition, CharOffset};
 use crate::reading::SpreadDirection;
 
 const MAX_CATALOG_ITEMS: usize = 100_000;
@@ -43,24 +43,17 @@ pub fn effective_page_progression(book: &Book) -> PageProgressionDirection {
 // ---------------------------------------------------------------- toc position
 
 /// Index into `book.toc` of the entry governing a reading
-/// position: the last entry at or before (`chapter_index`,
-/// `char_offset`) in reading order. `None` before the first
+/// position: the last entry at or before `position` in reading order. `None` before the first
 /// entry or when the book has no table of contents. This is the
 /// "highlight the current chapter in the sidebar" lookup.
-pub fn toc_entry_index_at(
-    book: &Book,
-    chapter_index: usize,
-    char_offset: CharOffset,
-) -> Option<usize> {
+pub fn toc_entry_index_at(book: &Book, position: BookPosition) -> Option<usize> {
     let mut best: Option<usize> = None;
     for (i, entry) in book.toc.iter().enumerate() {
         let Some(entry_chapter) = entry.chapter_index else {
             continue;
         };
-        let entry_offset = entry.char_offset.unwrap_or(CharOffset(0));
-        if entry_chapter < chapter_index
-            || (entry_chapter == chapter_index && entry_offset <= char_offset)
-        {
+        let entry_offset = entry.char_offset.unwrap_or(CharOffset::new(0));
+        if BookPosition::new(entry_chapter, entry_offset) <= position {
             best = Some(i);
         }
     }
@@ -68,19 +61,15 @@ pub fn toc_entry_index_at(
 }
 
 /// The governing TOC entry itself; see [`toc_entry_index_at`].
-pub fn toc_entry_at(
-    book: &Book,
-    chapter_index: usize,
-    char_offset: CharOffset,
-) -> Option<&TocEntry> {
-    toc_entry_index_at(book, chapter_index, char_offset).map(|i| &book.toc[i])
+pub fn toc_entry_at(book: &Book, position: BookPosition) -> Option<&TocEntry> {
+    toc_entry_index_at(book, position).map(|i| &book.toc[i])
 }
 
 /// Breadcrumb of TOC entries from the top level down to the
 /// governing entry (e.g. part > chapter > section), for headers
 /// that show where the reader currently is.
-pub fn toc_path_at(book: &Book, chapter_index: usize, char_offset: CharOffset) -> Vec<&TocEntry> {
-    let Some(mut index) = toc_entry_index_at(book, chapter_index, char_offset) else {
+pub fn toc_path_at(book: &Book, position: BookPosition) -> Vec<&TocEntry> {
+    let Some(mut index) = toc_entry_index_at(book, position) else {
         return Vec::new();
     };
     let mut path = vec![&book.toc[index]];
@@ -331,7 +320,7 @@ pub fn book_links(book: &Book) -> Vec<BookLink> {
                     };
                     out.push(BookLink {
                         chapter_index,
-                        char_offset: CharOffset(offset),
+                        char_offset: CharOffset::new(offset),
                         text: inline_text(inline).chars().take(1024).collect(),
                         href: href.to_string(),
                         kind,
@@ -370,7 +359,7 @@ fn resolve_internal_target(book: &Book, href: &str) -> (Option<usize>, Option<Ch
             .anchors
             .get(frag)
             .copied()
-            .map(CharOffset)
+            .map(CharOffset::new)
     });
     (Some(chapter_index), offset)
 }
@@ -411,14 +400,14 @@ pub fn book_images(book: &Book) -> Vec<ChapterImage> {
                             ..
                         } => out.push(ChapterImage {
                             chapter_index,
-                            char_offset: CharOffset(*char_offset),
+                            char_offset: CharOffset::new(*char_offset),
                             href: src.clone(),
                             alt: alt.clone(),
                             inline_svg: false,
                         }),
                         Inline::Svg { char_offset, .. } => out.push(ChapterImage {
                             chapter_index,
-                            char_offset: CharOffset(*char_offset),
+                            char_offset: CharOffset::new(*char_offset),
                             href: String::new(),
                             alt: String::new(),
                             inline_svg: true,
@@ -497,14 +486,14 @@ mod tests {
                 TocEntry {
                     label: "一章".into(),
                     chapter_index: Some(0),
-                    char_offset: Some(CharOffset(0)),
+                    char_offset: Some(CharOffset::new(0)),
                     level: 0,
                     ..Default::default()
                 },
                 TocEntry {
                     label: "二章".into(),
                     chapter_index: Some(1),
-                    char_offset: Some(CharOffset(0)),
+                    char_offset: Some(CharOffset::new(0)),
                     level: 0,
                     ..Default::default()
                 },
@@ -516,10 +505,24 @@ mod tests {
     #[test]
     fn toc_position_and_path() {
         let book = sample_book();
-        assert_eq!(toc_entry_index_at(&book, 0, CharOffset(0)), Some(0));
-        assert_eq!(toc_entry_index_at(&book, 1, CharOffset(5)), Some(1));
-        assert_eq!(toc_entry_at(&book, 2, CharOffset(0)).unwrap().label, "二章");
-        assert_eq!(toc_path_at(&book, 1, CharOffset(0)).len(), 1);
+        assert_eq!(
+            toc_entry_index_at(&book, BookPosition::new(0, CharOffset::new(0))),
+            Some(0)
+        );
+        assert_eq!(
+            toc_entry_index_at(&book, BookPosition::new(1, CharOffset::new(5))),
+            Some(1)
+        );
+        assert_eq!(
+            toc_entry_at(&book, BookPosition::new(2, CharOffset::new(0)))
+                .unwrap()
+                .label,
+            "二章"
+        );
+        assert_eq!(
+            toc_path_at(&book, BookPosition::new(1, CharOffset::new(0))).len(),
+            1
+        );
     }
 
     #[test]

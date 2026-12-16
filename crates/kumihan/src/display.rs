@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::color::Color;
 use crate::fonts::{FontId, FontWeight, GlyphFlags};
-use crate::location::CharOffset;
+use crate::location::{CharOffset, TextRange};
 
 /// One laid-out page.
 #[derive(Debug, Clone)]
@@ -82,8 +82,8 @@ impl Page {
             items: Vec::new(),
             links: Vec::new(),
             chapter_index: 0,
-            char_start: CharOffset(0),
-            char_end: CharOffset(0),
+            char_start: CharOffset::new(0),
+            char_end: CharOffset::new(0),
             vertical: false,
             background: None,
         }
@@ -196,19 +196,20 @@ impl Page {
         } else {
             x > g.x + g.cell_w / 2.0
         };
-        Some(CharOffset(if after {
+        Some(CharOffset::new(if after {
             g.char_offset as usize + g.char_len as usize
         } else {
             g.char_offset as usize
         }))
     }
 
-    /// Rectangles covering the char range `[start, end)` on this
+    /// Rectangles covering the chars of `range` on this
     /// page, merged per column/row segment. Used for selection and
     /// marker/highlight backgrounds. Ranges are clamped to the
     /// page; an empty or off-page range yields no rectangles.
-    pub fn rects_for_range(&self, start: CharOffset, end: CharOffset) -> Vec<Rect> {
-        if start >= end {
+    pub fn rects_for_range(&self, range: TextRange) -> Vec<Rect> {
+        let (start, end) = (range.start, range.end);
+        if range.is_empty() {
             return Vec::new();
         }
         let mut rects: Vec<Rect> = Vec::new();
@@ -253,13 +254,8 @@ impl Page {
     /// Background rectangles for a highlight/marker over the char
     /// range, ready for [`Page::insert_behind_text`] (behind the glyphs)
     /// or to draw as an overlay.
-    pub fn highlight_rects(
-        &self,
-        start: CharOffset,
-        end: CharOffset,
-        color: Color,
-    ) -> Vec<RectPlacement> {
-        self.rects_for_range(start, end)
+    pub fn highlight_rects(&self, range: TextRange, color: Color) -> Vec<RectPlacement> {
+        self.rects_for_range(range)
             .into_iter()
             .map(|r| RectPlacement::new(r.x, r.y, r.width, r.height, color))
             .collect()
@@ -306,11 +302,7 @@ impl Page {
         let mut rects: Vec<RectPlacement> = Vec::new();
         for highlight in highlights {
             if highlight.chapter_index == self.chapter_index {
-                rects.extend(self.highlight_rects(
-                    highlight.char_start,
-                    highlight.char_end,
-                    highlight.color,
-                ));
+                rects.extend(self.highlight_rects(highlight.range, highlight.color));
             }
         }
         self.insert_behind_text(rects);
@@ -565,8 +557,8 @@ impl GlyphPlacement {
     pub fn text_range(&self) -> crate::TextRange {
         let start = self.char_offset as usize;
         crate::TextRange::new(
-            CharOffset(start),
-            CharOffset(start + self.char_len as usize),
+            CharOffset::new(start),
+            CharOffset::new(start + self.char_len as usize),
         )
     }
 

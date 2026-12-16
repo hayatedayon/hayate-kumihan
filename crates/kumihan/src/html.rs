@@ -2411,7 +2411,7 @@ pub(crate) fn parse_chapter_inner(
                     types,
                     tag,
                     id,
-                    char_offset: CharOffset(char_offset),
+                    char_offset: CharOffset::new(char_offset),
                 }
             })
             .collect()

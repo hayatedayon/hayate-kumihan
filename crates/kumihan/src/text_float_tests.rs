@@ -5,7 +5,7 @@
 use crate::book::{Book, Chapter};
 use crate::display::{DisplayItem, GlyphPlacement, Page};
 use crate::layout::TEST_TEXT_FLOAT_OFF;
-use crate::location::CharOffset;
+use crate::location::{CharOffset, TextRange};
 use crate::search::{search_book, SearchOptions};
 use crate::{Engine, LayoutSettings};
 
@@ -510,8 +510,8 @@ fn character_offsets_follow_the_document_order_whatever_the_float() {
                 gs.iter().map(|g| g.char_offset).min(),
                 gs.iter().map(|g| g.char_offset + g.char_len as u32).max(),
             ) {
-                assert_eq!(page.char_start, CharOffset(lo as usize));
-                assert_eq!(page.char_end, CharOffset(hi as usize));
+                assert_eq!(page.char_start, CharOffset::new(lo as usize));
+                assert_eq!(page.char_end, CharOffset::new(hi as usize));
             }
         }
     }
@@ -528,17 +528,21 @@ fn search_hits_and_selection_rectangles_land_on_the_right_glyphs() {
     // 本文の中の検索。
     let hits = search_book(&b, "ほまれ", &SearchOptions::default()).unwrap();
     assert_eq!(hits.len(), 1);
-    let hit = hits[0].char_offset.get() as u32;
+    let hit = hits[0].position.char_offset.get() as u32;
     let g = glyph_at(&pages, hit);
     assert_eq!(g.ch, 'ほ');
     assert_eq!(glyph_at(&pages, hit + 1).ch, 'ま');
     // ラベルの中の検索。
     let hits = search_book(&b, "三", &SearchOptions::default()).unwrap();
-    assert_eq!(glyph_at(&pages, hits[0].char_offset.get() as u32).ch, '三');
+    assert_eq!(
+        glyph_at(&pages, hits[0].position.char_offset.get() as u32).ch,
+        '三'
+    );
     // ラベルから本文へ選ぶと、矩形が字の上にある。
     let start = offset_of(&html, "一") as usize;
     let end = offset_of(&html, "ほまれ") as usize + 3;
-    let rects = pages[0].rects_for_range(CharOffset(start), CharOffset(end));
+    let rects =
+        pages[0].rects_for_range(TextRange::new(CharOffset::new(start), CharOffset::new(end)));
     assert!(
         rects.len() >= 3,
         "label rows and body rows: {}",

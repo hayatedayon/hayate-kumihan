@@ -561,8 +561,8 @@ fn html_book_title_style_toc() {
     assert!(book.css.contains("color:red"));
     assert_eq!(book.toc.len(), 2);
     assert_eq!(book.toc[0].label, "第一章");
-    assert_eq!(book.toc[0].char_offset, Some(CharOffset(0)));
-    assert!(book.toc[1].char_offset.unwrap() > CharOffset(0));
+    assert_eq!(book.toc[0].char_offset, Some(CharOffset::new(0)));
+    assert!(book.toc[1].char_offset.unwrap() > CharOffset::new(0));
 }
 
 #[cfg(feature = "markup")]

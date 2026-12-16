@@ -163,8 +163,8 @@ fn make_footnote(
         kind,
         id,
         chapter_index,
-        char_start: CharOffset(start),
-        char_end: CharOffset(end),
+        char_start: CharOffset::new(start),
+        char_end: CharOffset::new(end),
         text: plain[start..text_end].iter().collect(),
         truncated,
     }
@@ -333,9 +333,9 @@ fn raw_references(book: &Book, parsed: &[ParsedChapter]) -> Vec<NoteReference> {
                 if let Some(last) = refs.last_mut() {
                     if last.chapter_index == ci
                         && last.href == *href
-                        && last.char_end == CharOffset(start)
+                        && last.char_end == CharOffset::new(start)
                     {
-                        last.char_end = CharOffset(end);
+                        last.char_end = CharOffset::new(end);
                         last.label.push_str(&label);
                         continue;
                     }
@@ -346,8 +346,8 @@ fn raw_references(book: &Book, parsed: &[ParsedChapter]) -> Vec<NoteReference> {
                 let (target_chapter, target_offset) = resolve_target(book, parsed, href);
                 refs.push(NoteReference {
                     chapter_index: ci,
-                    char_start: CharOffset(start),
-                    char_end: CharOffset(end),
+                    char_start: CharOffset::new(start),
+                    char_end: CharOffset::new(end),
                     label,
                     href: href.clone(),
                     target_chapter,
@@ -376,7 +376,7 @@ fn resolve_target(
         Some(frag) => parsed.get(ci).and_then(|p| p.anchors.get(frag).copied()),
         None => Some(0),
     };
-    (Some(ci), offset.map(CharOffset))
+    (Some(ci), offset.map(CharOffset::new))
 }
 
 /// All note references in the book with their note bodies
@@ -408,7 +408,7 @@ pub fn note_references(book: &Book) -> Vec<NoteReference> {
                     let start = inline.char_offset();
                     if refs
                         .iter()
-                        .any(|r| r.chapter_index == ci && r.char_start == CharOffset(start))
+                        .any(|r| r.chapter_index == ci && r.char_start == CharOffset::new(start))
                     {
                         continue;
                     }
@@ -424,8 +424,8 @@ pub fn note_references(book: &Book) -> Vec<NoteReference> {
                     }
                     refs.push(NoteReference {
                         chapter_index: ci,
-                        char_start: CharOffset(start),
-                        char_end: CharOffset(start + inline.char_len()),
+                        char_start: CharOffset::new(start),
+                        char_end: CharOffset::new(start + inline.char_len()),
                         label,
                         href: href.clone(),
                         target_chapter,

@@ -12,7 +12,7 @@ use std::sync::Arc;
 pub(crate) use crate::error::{Error, Result};
 pub use crate::html::{chapter_plain_text, SemanticEntry};
 use crate::image::{guess_image_media_type, image_dimensions, svg_dimensions};
-use crate::location::CharOffset;
+use crate::location::{CharOffset, TextRange};
 
 /// Image bytes of a loader, in the shape [`Book`] keeps them.
 pub(crate) fn shared_images(images: HashMap<String, Vec<u8>>) -> HashMap<String, Arc<[u8]>> {
@@ -501,7 +501,8 @@ impl Book {
     /// selection made with [`Page::caret_offset_at_point`](crate::Page::caret_offset_at_point).
     /// Out-of-range ends are clamped, and the ends may be given in either
     /// order. An unknown chapter gives an empty string.
-    pub fn text_range(&self, chapter_index: usize, start: CharOffset, end: CharOffset) -> String {
+    pub fn text_range(&self, chapter_index: usize, range: TextRange) -> String {
+        let (start, end) = (range.start, range.end);
         let Some(chapter) = self.chapters.get(chapter_index) else {
             return String::new();
         };
@@ -1016,7 +1017,7 @@ pub(crate) fn resolve_toc(
                 fragment,
                 level,
                 chapter_index,
-                char_offset: char_offset.map(crate::location::CharOffset),
+                char_offset: char_offset.map(crate::location::CharOffset::new),
                 epub_type,
             }
         })

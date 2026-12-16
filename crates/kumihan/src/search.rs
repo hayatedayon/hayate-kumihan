@@ -16,17 +16,15 @@
 
 use crate::book::{Book, NonLinear};
 use crate::html;
-use crate::location::CharOffset;
+use crate::location::{BookPosition, CharOffset, TextRange};
 use crate::{Color, Highlight};
 
 /// One search hit, positioned by chapter + char offset.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct SearchHit {
-    /// Chapter holding the hit.
-    pub chapter_index: usize,
-    /// Character offset of the first character of the hit in the chapter.
-    pub char_offset: CharOffset,
+    /// Where the hit starts: its chapter and the offset of its first character.
+    pub position: BookPosition,
     /// Length of the hit in characters.
     pub char_len: usize,
     /// Surrounding plain text (about 20 chars each side).
@@ -203,8 +201,7 @@ fn make_hit(chapter_index: usize, plain: &[char], orig_start: usize, orig_end: u
     let snip_lo = orig_start.saturating_sub(20);
     let snip_hi = (orig_end + 20).min(plain.len());
     SearchHit {
-        chapter_index,
-        char_offset: CharOffset(orig_start),
+        position: BookPosition::new(chapter_index, CharOffset::new(orig_start)),
         char_len: orig_end.saturating_sub(orig_start),
         snippet: plain[snip_lo..snip_hi].iter().collect(),
     }
@@ -215,9 +212,11 @@ fn make_hit(chapter_index: usize, plain: &[char], orig_start: usize, orig_end: u
 pub fn search_highlights(hits: &[SearchHit], color: Color) -> Vec<Highlight> {
     hits.iter()
         .map(|hit| Highlight {
-            chapter_index: hit.chapter_index,
-            char_start: hit.char_offset,
-            char_end: hit.char_offset + hit.char_len,
+            chapter_index: hit.position.chapter_index,
+            range: TextRange::new(
+                hit.position.char_offset,
+                hit.position.char_offset + hit.char_len,
+            ),
             color,
         })
         .collect()
@@ -403,8 +402,7 @@ mod tests {
     #[test]
     fn search_highlights_cover_each_hit_in_one_colour() {
         let hit = |chapter_index, offset, len| SearchHit {
-            chapter_index,
-            char_offset: CharOffset(offset),
+            position: BookPosition::new(chapter_index, CharOffset::new(offset)),
             char_len: len,
             snippet: String::new(),
         };
@@ -412,10 +410,12 @@ mod tests {
         let highlights = search_highlights(&[hit(0, 3, 2), hit(2, 0, 4)], color);
         assert_eq!(highlights.len(), 2);
         assert_eq!(highlights[0].chapter_index, 0);
-        assert_eq!(highlights[0].char_start, CharOffset(3));
-        assert_eq!(highlights[0].char_end, CharOffset(5));
+        assert_eq!(
+            highlights[0].range,
+            TextRange::new(CharOffset::new(3), CharOffset::new(5))
+        );
         assert_eq!(highlights[1].chapter_index, 2);
-        assert_eq!(highlights[1].char_end, CharOffset(4));
+        assert_eq!(highlights[1].range.end, CharOffset::new(4));
         assert!(highlights.iter().all(|h| h.color == color));
         assert!(search_highlights(&[], color).is_empty());
     }
