@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use crate::book::{Book, FixedLayoutPage};
 use crate::contents::spread_direction_for_book;
-use crate::display::{DisplayItem, ImageHandle, ImageMeta, ImagePlacement, Page};
+use crate::display::{DisplayItem, ImageHandle, ImageMeta, ImagePlacement, Page, Rect};
 use crate::error::{Error, Result};
 use crate::html::{parse_chapter, Inline};
 use crate::layout::decode_image;
@@ -472,10 +472,12 @@ pub fn fixed_layout_spread_page(
                     continue;
                 };
                 items.push(DisplayItem::Image(ImagePlacement {
-                    x: placement.x,
-                    y: placement.y,
-                    w: placement.width,
-                    h: placement.height,
+                    rect: Rect {
+                        x: placement.x,
+                        y: placement.y,
+                        width: placement.width,
+                        height: placement.height,
+                    },
                     intrinsic_width: decoded_image.width(),
                     intrinsic_height: decoded_image.height(),
                     image: decoded_image,
@@ -484,7 +486,7 @@ pub fn fixed_layout_spread_page(
                         alt: fixed_page_image_alt(book, page, &image.href),
                         crop: None,
                     })),
-                    radius: 0.0,
+                    corner_radius: 0.0,
                     effects: None,
                     z_index: order as i32,
                 }));
@@ -740,12 +742,17 @@ mod tests {
         // the placement `fixed_layout_spreads` computed.
         for (image, placement) in images.iter().zip(&spreads[0].placements) {
             assert_eq!(
-                (image.x, image.y, image.w, image.h),
+                (
+                    image.rect.x,
+                    image.rect.y,
+                    image.rect.width,
+                    image.rect.height
+                ),
                 (placement.x, placement.y, placement.width, placement.height)
             );
         }
-        assert!(images[0].x >= 400.0);
-        assert!(images[1].x + images[1].w <= 400.0);
+        assert!(images[0].rect.x >= 400.0);
+        assert!(images[1].rect.x + images[1].rect.width <= 400.0);
         // href / alt / intrinsic size survive; intrinsic is the
         // decoded size (50x70), not the declared page size.
         assert_eq!(images[0].href(), Some("img/p0.png"));
@@ -793,9 +800,9 @@ mod tests {
         let single = fixed_layout_single_page(&book, 1, 800.0, 600.0).unwrap();
         let image = single.images().next().unwrap();
         // 100x140 fitted into 800x600 and centred.
-        assert!((image.h - 600.0).abs() < 0.01);
-        assert!((image.x - (800.0 - image.w) / 2.0).abs() < 0.01);
-        assert_eq!(image.y, 0.0);
+        assert!((image.rect.height - 600.0).abs() < 0.01);
+        assert!((image.rect.x - (800.0 - image.rect.width) / 2.0).abs() < 0.01);
+        assert_eq!(image.rect.y, 0.0);
         // Imageless page: empty page, still `Some`.
         let empty = fixed_layout_single_page(&book, 2, 800.0, 600.0).unwrap();
         assert!(empty.items.is_empty());

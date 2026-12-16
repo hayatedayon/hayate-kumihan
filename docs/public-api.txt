@@ -29,6 +29,8 @@ Color | struct | { r: u8, g: u8, b: u8, a: u8 }
 DisplayItem | enum [non_exhaustive] | { Glyph(GlyphPlacement), Rect(RectPlacement), Image(ImagePlacement) }
     traits: Clone, Debug
     .z_index:fn(self: &Self) -> i32
+    .bounds:fn(self: &Self) -> Rect
+    .effects:fn(self: &Self) -> &DisplayEffects
 Engine | struct | {  ..private }
     traits: Debug, Default
     .new:fn() -> Self
@@ -94,14 +96,22 @@ GlyphImage | struct [non_exhaustive] | { kind: GlyphImageKind, left: i32, top: i
     .data:fn(self: &Self) -> &[u8]
 GlyphImageKind | enum [non_exhaustive] | { Mask, Color }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
-GlyphPlacement | struct [non_exhaustive] | { font_id: FontId, effects: Option<Arc<DisplayEffects>>, x: f32, y: f32, cell_w: f32, cell_h: f32, font_size: f32, char_offset: u32, z_index: i32, color: Color, ch: char, flags: GlyphFlags, glyph_id: u16, weight: FontWeight, char_len: u16, rotate_cw: bool, annotation: bool }
+GlyphPlacement | struct | {  ..private }
     traits: Clone, Debug
-    .text_shadow:fn(self: &Self) -> &[Shadow]
-    .transform:fn(self: &Self) -> Option<Transform>
-    .clip:fn(self: &Self) -> Option<&ClipPath>
-    .filter:fn(self: &Self) -> &[FilterFn]
-    .mask:fn(self: &Self) -> Option<&Gradient>
-    .mask_image:fn(self: &Self) -> Option<&ImageHandle>
+    .font:fn(self: &Self) -> FontId
+    .glyph_id:fn(self: &Self) -> u16
+    .font_size:fn(self: &Self) -> f32
+    .z_index:fn(self: &Self) -> i32
+    .weight:fn(self: &Self) -> FontWeight
+    .flags:fn(self: &Self) -> GlyphFlags
+    .color:fn(self: &Self) -> Color
+    .cell:fn(self: &Self) -> Rect
+    .orientation:fn(self: &Self) -> GlyphOrientation
+    .role:fn(self: &Self) -> GlyphRole
+    .text_range:fn(self: &Self) -> TextRange
+    .source_char:fn(self: &Self) -> char
+    .image_position:fn(self: &Self, image: &GlyphImage) -> Point
+    .effects:fn(self: &Self) -> &DisplayEffects
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
 Highlight | struct [non_exhaustive] | { chapter_index: usize, char_start: CharOffset, char_end: CharOffset, color: Color }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
@@ -112,21 +122,13 @@ ImageHandle | struct | {  ..private }
     .height:fn(self: &Self) -> u32
     .id:fn(self: &Self) -> ImageId
     .decode:fn(self: &Self) -> Result<Arc<DecodedImage>>
-ImagePlacement | struct [non_exhaustive] | { x: f32, y: f32, w: f32, h: f32, image: ImageHandle, meta: Option<Box<ImageMeta>>, intrinsic_width: u32, intrinsic_height: u32, radius: f32, effects: Option<Arc<DisplayEffects>>, z_index: i32 }
+ImagePlacement | struct [non_exhaustive] | { rect: Rect, image: ImageHandle, meta: Option<Box<ImageMeta>>, intrinsic_width: u32, intrinsic_height: u32, corner_radius: f32, effects: Option<Arc<DisplayEffects>>, z_index: i32 }
     traits: Clone, Debug
     .href:fn(self: &Self) -> Option<&str>
     .alt:fn(self: &Self) -> &str
     .crop:fn(self: &Self) -> Option<Rect>
-    .shadow:fn(self: &Self) -> &[Shadow]
-    .transform:fn(self: &Self) -> Option<Transform>
-    .clip:fn(self: &Self) -> Option<&ClipPath>
-    .filter:fn(self: &Self) -> &[FilterFn]
-    .blend_mode:fn(self: &Self) -> Option<&str>
-    .mask:fn(self: &Self) -> Option<&Gradient>
-    .mask_image:fn(self: &Self) -> Option<&ImageHandle>
-    .backdrop_filter:fn(self: &Self) -> &[FilterFn]
+    .effects:fn(self: &Self) -> &DisplayEffects
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
-    .rect:fn(self: &Self) -> Rect
     .contains:fn(self: &Self, x: f32, y: f32) -> bool
     .aspect_ratio:fn(self: &Self) -> f32
     .is_upscaled:fn(self: &Self) -> bool
@@ -146,7 +148,7 @@ Limits | struct [non_exhaustive] | {  ..private }
     .with_max_cached_chapters:fn(self: Self, chapters: usize) -> Self
     .with_max_cached_pages:fn(self: Self, pages: usize) -> Self
     .with_max_text_bytes:fn(self: Self, bytes: u64) -> Self
-LinkRect | struct [non_exhaustive] | { x: f32, y: f32, w: f32, h: f32, href: String, chapter_index: Option<usize>, char_offset: Option<CharOffset> }
+LinkArea | struct [non_exhaustive] | { rect: Rect, target: LinkTarget }
     traits: Clone, Debug
 LoadedFont | struct [non_exhaustive] | { families: Vec<String> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
@@ -157,7 +159,7 @@ NonLinear | enum | { OutOfFlow, InFlow }
     .includes:fn(self: Self, chapter: &Chapter) -> bool
 OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<(f32, f32)> }
     traits: Clone, Debug, Default
-Page | struct [non_exhaustive] | { width: f32, height: f32, items: Vec<DisplayItem>, links: Vec<LinkRect>, chapter_index: usize, char_start: CharOffset, char_end: CharOffset, vertical: bool, background: Option<Color> }
+Page | struct [non_exhaustive] | { width: f32, height: f32, items: Vec<DisplayItem>, links: Vec<LinkArea>, chapter_index: usize, char_start: CharOffset, char_end: CharOffset, vertical: bool, background: Option<Color> }
     traits: Clone, Debug
     .new:fn(width: f32, height: f32) -> Self
     .translate:fn(self: &mut Self, dx: f32, dy: f32)
@@ -170,21 +172,13 @@ Page | struct [non_exhaustive] | { width: f32, height: f32, items: Vec<DisplayIt
     .image_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&ImagePlacement>
 PageSide | enum | { Single, Left, Right }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
-Rect | struct | { x: f32, y: f32, w: f32, h: f32 }
+Rect | struct | { x: f32, y: f32, width: f32, height: f32 }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
-RectPlacement | struct [non_exhaustive] | { x: f32, y: f32, w: f32, h: f32, color: Color, radius: f32, radii: [f32; 4], effects: Option<Arc<DisplayEffects>>, z_index: i32 }
+RectPlacement | struct [non_exhaustive] | { rect: Rect, color: Color, corner_radii: [f32; 4], effects: Option<Arc<DisplayEffects>>, z_index: i32 }
     traits: Clone, Debug
-    .gradient:fn(self: &Self) -> Option<&Gradient>
-    .shadow:fn(self: &Self) -> &[Shadow]
-    .transform:fn(self: &Self) -> Option<Transform>
-    .clip:fn(self: &Self) -> Option<&ClipPath>
-    .filter:fn(self: &Self) -> &[FilterFn]
-    .blend_mode:fn(self: &Self) -> Option<&str>
-    .mask:fn(self: &Self) -> Option<&Gradient>
-    .mask_image:fn(self: &Self) -> Option<&ImageHandle>
-    .backdrop_filter:fn(self: &Self) -> &[FilterFn]
+    .effects:fn(self: &Self) -> &DisplayEffects
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
-    .new:fn(x: f32, y: f32, w: f32, h: f32, color: Color) -> Self
+    .new:fn(x: f32, y: f32, width: f32, height: f32, color: Color) -> Self
     .rounded:fn(self: Self, radius: f32) -> Self
 Result | type_alias | = Result<T, E>
 ScrollMode | enum [non_exhaustive] | { Flow, Stacked }
@@ -332,6 +326,10 @@ cover::cover_thumbnail_png | function | fn(book: &Book, max_width: u32, max_heig
 cover::image_thumbnail_png | function | fn(bytes: &[u8], max_width: u32, max_height: u32) -> Option<Vec<u8>>
 cover::page_thumbnail_png | function | fn(book: &Book, page_index: usize, max_width: u32, max_height: u32) -> Option<Vec<u8>>
 display | mod | 
+display::BlendMode | enum [non_exhaustive] | { Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight, Difference, Exclusion, Hue, Saturation, Color, Luminosity }
+    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    .from_css:fn(keyword: &str) -> Option<Self>
+    .css_keyword:fn(self: Self) -> &'static str
 display::ClipCoord | struct | { value: f32, percent: bool }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
     .resolve:fn(self: &Self, base: f32) -> f32
@@ -341,25 +339,39 @@ display::ClipPath | enum [non_exhaustive] | { Inset{top: ClipCoord, right: ClipC
 display::DecodedImage | struct [non_exhaustive] | { width: u32, height: u32, rgba: Vec<u8> }
     traits: Debug
     .new:fn(width: u32, height: u32, rgba: Vec<u8>) -> Self
-display::DisplayEffects | struct [non_exhaustive] | { shadow: Vec<Shadow>, transform: Option<Transform>, clip: Option<ClipPath>, filter: Vec<FilterFn>, mask: Option<Gradient>, mask_image: Option<ImageHandle>, gradient: Option<Gradient>, blend_mode: Option<String>, backdrop_filter: Vec<FilterFn> }
+display::DisplayEffects | struct [non_exhaustive] | { shadow: Vec<Shadow>, transform: Option<Transform>, clip: Option<ClipPath>, filter: Vec<FilterFn>, mask: Option<Gradient>, mask_image: Option<ImageHandle>, gradient: Option<Gradient>, blend_mode: Option<BlendMode>, backdrop_filter: Vec<FilterFn> }
     traits: Clone, Debug, Default
     .is_empty:fn(self: &Self) -> bool
     .into_arc:fn(self: Self) -> Option<Arc<Self>>
 display::DisplayItem | enum [non_exhaustive] | { Glyph(GlyphPlacement), Rect(RectPlacement), Image(ImagePlacement) }
     traits: Clone, Debug
     .z_index:fn(self: &Self) -> i32
+    .bounds:fn(self: &Self) -> Rect
+    .effects:fn(self: &Self) -> &DisplayEffects
 display::FilterFn | enum [non_exhaustive] | { Blur(f32), Brightness(f32), Contrast(f32), Grayscale(f32), Sepia(f32), Saturate(f32), HueRotate(f32), Invert(f32), Opacity(f32), DropShadow(Shadow) }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
     .apply_pixel:fn(self: &Self, px: [u8; 4]) -> [u8; 4]
-display::GlyphPlacement | struct [non_exhaustive] | { font_id: FontId, effects: Option<Arc<DisplayEffects>>, x: f32, y: f32, cell_w: f32, cell_h: f32, font_size: f32, char_offset: u32, z_index: i32, color: Color, ch: char, flags: GlyphFlags, glyph_id: u16, weight: FontWeight, char_len: u16, rotate_cw: bool, annotation: bool }
+display::GlyphOrientation | enum [non_exhaustive] | { Upright, Sideways }
+    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+display::GlyphPlacement | struct | {  ..private }
     traits: Clone, Debug
-    .text_shadow:fn(self: &Self) -> &[Shadow]
-    .transform:fn(self: &Self) -> Option<Transform>
-    .clip:fn(self: &Self) -> Option<&ClipPath>
-    .filter:fn(self: &Self) -> &[FilterFn]
-    .mask:fn(self: &Self) -> Option<&Gradient>
-    .mask_image:fn(self: &Self) -> Option<&ImageHandle>
+    .font:fn(self: &Self) -> FontId
+    .glyph_id:fn(self: &Self) -> u16
+    .font_size:fn(self: &Self) -> f32
+    .z_index:fn(self: &Self) -> i32
+    .weight:fn(self: &Self) -> FontWeight
+    .flags:fn(self: &Self) -> GlyphFlags
+    .color:fn(self: &Self) -> Color
+    .cell:fn(self: &Self) -> Rect
+    .orientation:fn(self: &Self) -> GlyphOrientation
+    .role:fn(self: &Self) -> GlyphRole
+    .text_range:fn(self: &Self) -> TextRange
+    .source_char:fn(self: &Self) -> char
+    .image_position:fn(self: &Self, image: &GlyphImage) -> Point
+    .effects:fn(self: &Self) -> &DisplayEffects
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
+display::GlyphRole | enum [non_exhaustive] | { Base, Annotation }
+    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 display::Gradient | struct [non_exhaustive] | { kind: GradientKind, stops: Vec<(f32, Color)>, repeating: bool }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     .sample:fn(self: &Self, fx: f32, fy: f32) -> Color
@@ -376,29 +388,25 @@ display::ImageId | struct | (_)
     .get:fn(self: Self) -> u64
 display::ImageMeta | struct [non_exhaustive] | { href: Option<String>, alt: String, crop: Option<Rect> }
     traits: Clone, Debug, Default
-display::ImagePlacement | struct [non_exhaustive] | { x: f32, y: f32, w: f32, h: f32, image: ImageHandle, meta: Option<Box<ImageMeta>>, intrinsic_width: u32, intrinsic_height: u32, radius: f32, effects: Option<Arc<DisplayEffects>>, z_index: i32 }
+display::ImagePlacement | struct [non_exhaustive] | { rect: Rect, image: ImageHandle, meta: Option<Box<ImageMeta>>, intrinsic_width: u32, intrinsic_height: u32, corner_radius: f32, effects: Option<Arc<DisplayEffects>>, z_index: i32 }
     traits: Clone, Debug
     .href:fn(self: &Self) -> Option<&str>
     .alt:fn(self: &Self) -> &str
     .crop:fn(self: &Self) -> Option<Rect>
-    .shadow:fn(self: &Self) -> &[Shadow]
-    .transform:fn(self: &Self) -> Option<Transform>
-    .clip:fn(self: &Self) -> Option<&ClipPath>
-    .filter:fn(self: &Self) -> &[FilterFn]
-    .blend_mode:fn(self: &Self) -> Option<&str>
-    .mask:fn(self: &Self) -> Option<&Gradient>
-    .mask_image:fn(self: &Self) -> Option<&ImageHandle>
-    .backdrop_filter:fn(self: &Self) -> &[FilterFn]
+    .effects:fn(self: &Self) -> &DisplayEffects
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
-    .rect:fn(self: &Self) -> Rect
     .contains:fn(self: &Self, x: f32, y: f32) -> bool
     .aspect_ratio:fn(self: &Self) -> f32
     .is_upscaled:fn(self: &Self) -> bool
     .fit_scale:fn(self: &Self, max_w: f32, max_h: f32) -> f32
     .fit_size:fn(self: &Self, max_w: f32, max_h: f32) -> (f32, f32)
-display::LinkRect | struct [non_exhaustive] | { x: f32, y: f32, w: f32, h: f32, href: String, chapter_index: Option<usize>, char_offset: Option<CharOffset> }
+display::LinkArea | struct [non_exhaustive] | { rect: Rect, target: LinkTarget }
     traits: Clone, Debug
-display::Page | struct [non_exhaustive] | { width: f32, height: f32, items: Vec<DisplayItem>, links: Vec<LinkRect>, chapter_index: usize, char_start: CharOffset, char_end: CharOffset, vertical: bool, background: Option<Color> }
+display::LinkTarget | enum [non_exhaustive] | { Internal{href: String, chapter_index: usize, char_offset: Option<CharOffset>}, External{href: String} }
+    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+    .href:fn(self: &Self) -> &str
+    .position:fn(self: &Self) -> Option<BookPosition>
+display::Page | struct [non_exhaustive] | { width: f32, height: f32, items: Vec<DisplayItem>, links: Vec<LinkArea>, chapter_index: usize, char_start: CharOffset, char_end: CharOffset, vertical: bool, background: Option<Color> }
     traits: Clone, Debug
     .new:fn(width: f32, height: f32) -> Self
     .translate:fn(self: &mut Self, dx: f32, dy: f32)
@@ -409,21 +417,15 @@ display::Page | struct [non_exhaustive] | { width: f32, height: f32, items: Vec<
     .apply_highlights:fn(self: &mut Self, highlights: &[Highlight])
     .images:fn(self: &Self) -> impl Iterator
     .image_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&ImagePlacement>
-display::Rect | struct | { x: f32, y: f32, w: f32, h: f32 }
+display::Point | struct | { x: f32, y: f32 }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
-display::RectPlacement | struct [non_exhaustive] | { x: f32, y: f32, w: f32, h: f32, color: Color, radius: f32, radii: [f32; 4], effects: Option<Arc<DisplayEffects>>, z_index: i32 }
+display::Rect | struct | { x: f32, y: f32, width: f32, height: f32 }
+    traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
+display::RectPlacement | struct [non_exhaustive] | { rect: Rect, color: Color, corner_radii: [f32; 4], effects: Option<Arc<DisplayEffects>>, z_index: i32 }
     traits: Clone, Debug
-    .gradient:fn(self: &Self) -> Option<&Gradient>
-    .shadow:fn(self: &Self) -> &[Shadow]
-    .transform:fn(self: &Self) -> Option<Transform>
-    .clip:fn(self: &Self) -> Option<&ClipPath>
-    .filter:fn(self: &Self) -> &[FilterFn]
-    .blend_mode:fn(self: &Self) -> Option<&str>
-    .mask:fn(self: &Self) -> Option<&Gradient>
-    .mask_image:fn(self: &Self) -> Option<&ImageHandle>
-    .backdrop_filter:fn(self: &Self) -> &[FilterFn]
+    .effects:fn(self: &Self) -> &DisplayEffects
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
-    .new:fn(x: f32, y: f32, w: f32, h: f32, color: Color) -> Self
+    .new:fn(x: f32, y: f32, width: f32, height: f32, color: Color) -> Self
     .rounded:fn(self: Self, radius: f32) -> Self
 display::Shadow | struct | { dx: f32, dy: f32, blur: f32, spread: f32, color: Color, inset: bool }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq

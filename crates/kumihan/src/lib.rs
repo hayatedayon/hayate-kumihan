@@ -219,7 +219,7 @@ mod whitespace;
 pub use book::{Book, Chapter, Metadata, NonLinear, OpenOptions, TocEntry};
 pub use color::Color;
 pub use display::{
-    DisplayItem, GlyphPlacement, ImageHandle, ImagePlacement, LinkRect, Page, Rect, RectPlacement,
+    DisplayItem, GlyphPlacement, ImageHandle, ImagePlacement, LinkArea, Page, Rect, RectPlacement,
 };
 pub use error::{Error, ErrorKind, Result};
 pub use fonts::{FontData, FontId, FontWeight, Fonts, GlyphFlags, GlyphImage, GlyphImageKind};
@@ -1921,19 +1921,19 @@ fn merge_scroll_pages(
                     g.y += dy;
                 }
                 DisplayItem::Rect(r) => {
-                    r.x += dx;
-                    r.y += dy;
+                    r.rect.x += dx;
+                    r.rect.y += dy;
                 }
                 DisplayItem::Image(img) => {
-                    img.x += dx;
-                    img.y += dy;
+                    img.rect.x += dx;
+                    img.rect.y += dy;
                 }
             }
             merged.items.push(item);
         }
         for mut link in page.links {
-            link.x += dx;
-            link.y += dy;
+            link.rect.x += dx;
+            link.rect.y += dy;
             merged.links.push(link);
         }
     }
@@ -1948,11 +1948,12 @@ fn merge_scroll_pages(
             f32::NEG_INFINITY,
         ),
         |(min_x, min_y, max_x, max_y), item| {
-            let (x, y, w, h) = match item {
-                DisplayItem::Glyph(g) => (g.x, g.y, g.cell_w, g.cell_h),
-                DisplayItem::Rect(r) => (r.x, r.y, r.w, r.h),
-                DisplayItem::Image(img) => (img.x, img.y, img.w, img.h),
-            };
+            let Rect {
+                x,
+                y,
+                width: w,
+                height: h,
+            } = item.bounds();
             (
                 min_x.min(x),
                 min_y.min(y),
@@ -1970,12 +1971,12 @@ fn merge_scroll_pages(
             for item in &mut merged.items {
                 match item {
                     DisplayItem::Glyph(g) => g.x += shift,
-                    DisplayItem::Rect(r) => r.x += shift,
-                    DisplayItem::Image(img) => img.x += shift,
+                    DisplayItem::Rect(r) => r.rect.x += shift,
+                    DisplayItem::Image(img) => img.rect.x += shift,
                 }
             }
             for link in &mut merged.links {
-                link.x += shift;
+                link.rect.x += shift;
             }
             merged.width = (bounds.2 - bounds.0) + settings.margin * 2.0;
             merged.height = settings.page_height;
@@ -2392,9 +2393,9 @@ mod layout_tests {
         let rules = rects(&pages[0]);
         assert_eq!(rules.len(), 1, "{rules:?}");
         let rule = &rules[0];
-        assert_eq!(rule.h, 1.0);
-        assert_eq!(rule.x, settings.margin);
-        assert_eq!(rule.w, settings.page_width - 2.0 * settings.margin);
+        assert_eq!(rule.rect.height, 1.0);
+        assert_eq!(rule.rect.x, settings.margin);
+        assert_eq!(rule.rect.width, settings.page_width - 2.0 * settings.margin);
         let before = glyphs(&pages[0])
             .into_iter()
             .find(|g| g.ch == '前')
@@ -2403,7 +2404,7 @@ mod layout_tests {
             .into_iter()
             .find(|g| g.ch == '後')
             .unwrap();
-        assert!(before.y < rule.y && rule.y < after.y, "{rule:?}");
+        assert!(before.y < rule.rect.y && rule.rect.y < after.y, "{rule:?}");
     }
 
     #[test]
@@ -2418,9 +2419,12 @@ mod layout_tests {
         let rules = rects(&pages[0]);
         assert_eq!(rules.len(), 1, "{rules:?}");
         let rule = &rules[0];
-        assert_eq!(rule.w, 1.0);
-        assert_eq!(rule.y, settings.margin);
-        assert_eq!(rule.h, settings.page_height - 2.0 * settings.margin);
+        assert_eq!(rule.rect.width, 1.0);
+        assert_eq!(rule.rect.y, settings.margin);
+        assert_eq!(
+            rule.rect.height,
+            settings.page_height - 2.0 * settings.margin
+        );
         let before = glyphs(&pages[0])
             .into_iter()
             .find(|g| g.ch == '前')
@@ -2429,7 +2433,7 @@ mod layout_tests {
             .into_iter()
             .find(|g| g.ch == '後')
             .unwrap();
-        assert!(before.x > rule.x && rule.x > after.x, "{rule:?}");
+        assert!(before.x > rule.rect.x && rule.rect.x > after.x, "{rule:?}");
     }
 
     #[test]
@@ -2531,7 +2535,7 @@ mod layout_tests {
         };
         // 何も指定しないときは、本文の色の細い線。
         let plain = layout("", "<hr/>", &settings);
-        assert_eq!((plain.len(), plain[0].h), (1, 1.0));
+        assert_eq!((plain.len(), plain[0].rect.height), (1, 1.0));
         assert_eq!(plain[0].color, Color::rgba(0, 0, 0, 255));
         // 太さと色は、本の CSS の罫線に従う。
         let styled = layout(
@@ -2539,7 +2543,7 @@ mod layout_tests {
             "<hr/>",
             &settings,
         );
-        assert_eq!((styled.len(), styled[0].h), (1, 3.0));
+        assert_eq!((styled.len(), styled[0].rect.height), (1, 3.0));
         assert_eq!(styled[0].color, Color::rgba(0x33, 0x66, 0x99, 255));
         // 罫線の色が無ければ、本文の色（`color`）を使う。
         let colored = layout("hr{color:#cc0000}", "<hr/>", &settings);
@@ -2551,14 +2555,14 @@ mod layout_tests {
             &settings,
         );
         assert_eq!(
-            (bg.len(), bg[0].h, bg[0].color),
+            (bg.len(), bg[0].rect.height, bg[0].color),
             (1, 2.0, Color::rgba(0, 0xaa, 0, 255))
         );
         // 幅を決めると、その長さで中央に置く。
         let narrow = layout("hr{width:100px}", "<hr/>", &settings);
-        assert_eq!(narrow[0].w, 100.0);
+        assert_eq!(narrow[0].rect.width, 100.0);
         assert_eq!(
-            narrow[0].x,
+            narrow[0].rect.x,
             settings.margin + (settings.page_width - 2.0 * settings.margin - 100.0) / 2.0
         );
         // 描かないもの。
@@ -2596,7 +2600,7 @@ mod layout_tests {
         let pages = Engine::new().layout(&b, &settings).unwrap();
         let rules = rects(&pages[0]);
         assert_eq!(rules.len(), 1);
-        assert_eq!((rules[0].w, rules[0].h), (4.0, 200.0));
+        assert_eq!((rules[0].rect.width, rules[0].rect.height), (4.0, 200.0));
         assert_eq!(rules[0].color, Color::rgba(0x33, 0x66, 0x99, 255));
     }
 
@@ -2644,14 +2648,17 @@ mod layout_tests {
         // 画像は行の中の字と字の間にあり、同じ行に残る。
         let im = images(&pages[0]);
         assert_eq!(im.len(), 1);
-        assert!(before.x + before.cell_w <= im[0].x + 0.01 && im[0].x + im[0].w <= after.x + 0.01);
+        assert!(
+            before.x + before.cell_w <= im[0].rect.x + 0.01
+                && im[0].rect.x + im[0].rect.width <= after.x + 0.01
+        );
         assert_eq!(before.y, after.y);
         // 下の端は字の基線に載り、大きさは CSS の 1em。
-        assert_eq!((im[0].w, im[0].h), (40.0, 40.0));
+        assert_eq!((im[0].rect.width, im[0].rect.height), (40.0, 40.0));
         assert!(
-            (im[0].y + im[0].h - (before.y + before.font_size)).abs() < 0.01,
+            (im[0].rect.y + im[0].rect.height - (before.y + before.font_size)).abs() < 0.01,
             "{:?}",
-            im[0].y
+            im[0].rect.y
         );
         // 画像は字の位置を取らず、zoom 用の元の画像と alt を持つ。
         assert_eq!((before.char_offset, after.char_offset), (0, 1));
@@ -2675,8 +2682,13 @@ mod layout_tests {
         assert_eq!(im.len(), 1);
         // 同じ列で、「前」の下、「後」の上。字と同じ中心に立てて置く。
         assert_eq!(before.x, after.x);
-        assert!(before.y + before.cell_h <= im[0].y + 0.01 && im[0].y + im[0].h <= after.y + 0.01);
-        assert!((im[0].x + im[0].w / 2.0 - (before.x + before.cell_w / 2.0)).abs() < 0.01);
+        assert!(
+            before.y + before.cell_h <= im[0].rect.y + 0.01
+                && im[0].rect.y + im[0].rect.height <= after.y + 0.01
+        );
+        assert!(
+            (im[0].rect.x + im[0].rect.width / 2.0 - (before.x + before.cell_w / 2.0)).abs() < 0.01
+        );
         assert_eq!((before.char_offset, after.char_offset), (0, 1));
     }
 
@@ -2691,8 +2703,14 @@ mod layout_tests {
         let gs = glyphs(&tall[0]);
         let im = images(&tall[0]);
         assert_eq!(im.len(), 1);
-        assert!(gs[0].y + gs[0].cell_h <= im[0].y + 0.01, "前の下に画像");
-        assert!(im[0].y + im[0].h <= gs[1].y + 0.01, "画像の下に後");
+        assert!(
+            gs[0].y + gs[0].cell_h <= im[0].rect.y + 0.01,
+            "前の下に画像"
+        );
+        assert!(
+            im[0].rect.y + im[0].rect.height <= gs[1].y + 0.01,
+            "画像の下に後"
+        );
         // 文字の無い段落の画像は、1em でも別の行のまま（大きさは CSS のまま、余白の左端に置く）。
         let alone = laid_out_with_image(
             "<p><img class=\"i\" src=\"img/a.png\"/></p>",
@@ -2701,7 +2719,7 @@ mod layout_tests {
         );
         let im = images(&alone[0]);
         assert_eq!(im.len(), 1);
-        assert_eq!(im[0].x, small_settings().margin);
+        assert_eq!(im[0].rect.x, small_settings().margin);
         // 回り込む画像は、文字があっても別のまま。
         let floated = laid_out_with_image(
             "<p>前<img class=\"i\" src=\"img/a.png\"/>後</p>",
@@ -2710,7 +2728,10 @@ mod layout_tests {
         );
         let im = images(&floated[0]);
         assert_eq!(im.len(), 1);
-        assert!(im[0].x + im[0].w > small_settings().page_width - small_settings().margin - 1.0);
+        assert!(
+            im[0].rect.x + im[0].rect.width
+                > small_settings().page_width - small_settings().margin - 1.0
+        );
     }
 
     #[test]
@@ -3525,7 +3546,7 @@ mod layout_tests {
         // Rects for a 3-char range in one column merge into one.
         let rects = page.rects_for_range(CharOffset(1), CharOffset(4));
         assert_eq!(rects.len(), 1);
-        assert!(rects[0].h >= third.cell_h * 2.5);
+        assert!(rects[0].height >= third.cell_h * 2.5);
         assert_eq!(page.rects_for_range(CharOffset(4), CharOffset(4)).len(), 0);
         assert_eq!(book.text_range(0, CharOffset(1), CharOffset(4)), "いうえ");
         assert_eq!(book.text_range(0, CharOffset(4), CharOffset(1)), "いうえ");
@@ -3621,7 +3642,12 @@ mod layout_tests {
             })
             .collect();
         // Underline rects (thin, vertical), inline bg, block bg, border.
-        assert!(rects.iter().any(|r| r.w < 4.0 && r.h > 20.0), "underline");
+        assert!(
+            rects
+                .iter()
+                .any(|r| r.rect.width < 4.0 && r.rect.height > 20.0),
+            "underline"
+        );
         assert!(
             rects
                 .iter()
@@ -3709,7 +3735,7 @@ mod layout_tests {
             .iter()
             .filter(|page| {
                 page.items.iter().any(|i| {
-                    matches!(i, DisplayItem::Rect(r) if r.color == Color::rgba(245, 240, 230, 255) && r.w > 50.0)
+                    matches!(i, DisplayItem::Rect(r) if r.color == Color::rgba(245, 240, 230, 255) && r.rect.width > 50.0)
                 }) && page.items.iter().any(|i| {
                     matches!(i, DisplayItem::Rect(r) if r.color == Color::rgba(181, 137, 0, 255))
                 })
@@ -3723,7 +3749,7 @@ mod layout_tests {
         // background rect precedes the quote glyphs it backs.
         for page in &pages {
             if let Some(bg) = page.items.iter().position(|i| {
-                matches!(i, DisplayItem::Rect(r) if r.color == Color::rgba(245, 240, 230, 255) && r.w > 50.0)
+                matches!(i, DisplayItem::Rect(r) if r.color == Color::rgba(245, 240, 230, 255) && r.rect.width > 50.0)
             }) {
                 assert!(
                     page.items[bg..]
@@ -3785,8 +3811,8 @@ mod layout_tests {
                 .filter_map(|i| match i {
                     DisplayItem::Rect(r)
                         if r.color == Color::rgba(238, 238, 238, 255)
-                            && r.w > 50.0
-                            && r.h > 50.0 =>
+                            && r.rect.width > 50.0
+                            && r.rect.height > 50.0 =>
                     {
                         Some(r)
                     }
@@ -3796,16 +3822,30 @@ mod layout_tests {
             assert_eq!(bg.len(), 2, "two header cells vertical={vertical}");
             let span_rect = bg
                 .iter()
-                .max_by(|a, b| (a.w * a.h).partial_cmp(&(b.w * b.h)).unwrap())
+                .max_by(|a, b| {
+                    (a.rect.width * a.rect.height)
+                        .partial_cmp(&(b.rect.width * b.rect.height))
+                        .unwrap()
+                })
                 .unwrap();
             let single = bg
                 .iter()
-                .min_by(|a, b| (a.w * a.h).partial_cmp(&(b.w * b.h)).unwrap())
+                .min_by(|a, b| {
+                    (a.rect.width * a.rect.height)
+                        .partial_cmp(&(b.rect.width * b.rect.height))
+                        .unwrap()
+                })
                 .unwrap();
             if vertical {
-                assert!(span_rect.h > single.h * 1.4, "colspan taller");
+                assert!(
+                    span_rect.rect.height > single.rect.height * 1.4,
+                    "colspan taller"
+                );
             } else {
-                assert!(span_rect.w > single.w * 1.4, "colspan wider");
+                assert!(
+                    span_rect.rect.width > single.rect.width * 1.4,
+                    "colspan wider"
+                );
             }
         }
     }
@@ -3853,7 +3893,10 @@ mod layout_tests {
         assert_eq!((img.intrinsic_width, img.intrinsic_height), (1, 1));
         // Tap-to-zoom hit test.
         let hit = page
-            .image_at_point(img.x + img.w / 2.0, img.y + img.h / 2.0)
+            .image_at_point(
+                img.rect.x + img.rect.width / 2.0,
+                img.rect.y + img.rect.height / 2.0,
+            )
             .expect("image hit");
         assert_eq!(hit.href(), img.href());
         assert!(page.image_at_point(1.0, 1.0).is_none());
@@ -3986,7 +4029,11 @@ mod layout_tests {
             .items
             .iter()
             .filter_map(|i| match i {
-                crate::display::DisplayItem::Rect(r) if r.h < 4.0 && r.w > 20.0 => Some(r),
+                crate::display::DisplayItem::Rect(r)
+                    if r.rect.height < 4.0 && r.rect.width > 20.0 =>
+                {
+                    Some(r)
+                }
                 _ => None,
             })
             .collect();
@@ -4043,11 +4090,11 @@ mod layout_tests {
         );
         let (a, b) = (imgs[0], imgs[1]);
         assert!(
-            b.x + b.w <= a.x + 0.5,
+            b.rect.x + b.rect.width <= a.rect.x + 0.5,
             "second float queues left of first: a.x={} b.x={} b.w={}",
-            a.x,
-            b.x,
-            b.w
+            a.rect.x,
+            b.rect.x,
+            b.rect.width
         );
     }
 
@@ -4083,12 +4130,15 @@ mod layout_tests {
         let gs = glyphs(&pages[0]);
         let beside = gs.iter().find(|g| g.ch == '短').unwrap();
         let cleared = gs.iter().find(|g| g.ch == '回').unwrap();
-        assert!(beside.y < img.y + img.h, "first paragraph beside float");
         assert!(
-            cleared.y >= img.y + img.h - 1.0,
+            beside.y < img.rect.y + img.rect.height,
+            "first paragraph beside float"
+        );
+        assert!(
+            cleared.y >= img.rect.y + img.rect.height - 1.0,
             "clear paragraph below float: cleared.y={} img bottom={}",
             cleared.y,
-            img.y + img.h
+            img.rect.y + img.rect.height
         );
     }
 
@@ -4129,21 +4179,23 @@ mod layout_tests {
             let gs = glyphs(&pages[0]);
             assert!(!gs.is_empty(), "vertical={vertical}");
             for g in &gs {
-                let overlap = g.x < img.x + img.w - 1.0
-                    && g.x + g.cell_w > img.x + 1.0
-                    && g.y < img.y + img.h - 1.0
-                    && g.y + g.cell_h > img.y + 1.0;
+                let overlap = g.x < img.rect.x + img.rect.width - 1.0
+                    && g.x + g.cell_w > img.rect.x + 1.0
+                    && g.y < img.rect.y + img.rect.height - 1.0
+                    && g.y + g.cell_h > img.rect.y + 1.0;
                 assert!(
                     !overlap,
                     "vertical={vertical} glyph {} at ({},{}) overlaps float ({},{} {}x{})",
-                    g.ch, g.x, g.y, img.x, img.y, img.w, img.h
+                    g.ch, g.x, g.y, img.rect.x, img.rect.y, img.rect.width, img.rect.height
                 );
             }
             // Some text sits beside the float (not cleared below).
             let beside = if vertical {
-                gs.iter().any(|g| g.x >= img.x && g.x < img.x + img.w)
+                gs.iter()
+                    .any(|g| g.x >= img.rect.x && g.x < img.rect.x + img.rect.width)
             } else {
-                gs.iter().any(|g| g.y >= img.y && g.y < img.y + img.h)
+                gs.iter()
+                    .any(|g| g.y >= img.rect.y && g.y < img.rect.y + img.rect.height)
             };
             assert!(beside, "vertical={vertical} text beside float");
         }
@@ -4546,10 +4598,13 @@ mod layout_tests {
                                     g.font_id, g.glyph_id, g.ch, g.x, g.y
                                 ),
                                 DisplayItem::Rect(r) => {
-                                    format!("r{:.2}/{:.2}/{:.2}/{:.2}", r.x, r.y, r.w, r.h)
+                                    format!(
+                                        "r{:.2}/{:.2}/{:.2}/{:.2}",
+                                        r.rect.x, r.rect.y, r.rect.width, r.rect.height
+                                    )
                                 }
                                 DisplayItem::Image(img) => {
-                                    format!("i{:.2}/{:.2}", img.x, img.y)
+                                    format!("i{:.2}/{:.2}", img.rect.x, img.rect.y)
                                 }
                             })
                             .collect::<Vec<_>>(),
@@ -5511,7 +5566,7 @@ mod coverage_tests {
         let rules = pages
             .iter()
             .flat_map(|p| &p.items)
-            .filter(|i| matches!(i, DisplayItem::Rect(r) if r.h <= 1.0))
+            .filter(|i| matches!(i, DisplayItem::Rect(r) if r.rect.height <= 1.0))
             .count();
         assert_eq!(rules, 1);
     }
@@ -6322,7 +6377,7 @@ mod coverage_tests {
             .items
             .iter()
             .filter_map(|i| match i {
-                DisplayItem::Rect(r) if r.w > 50.0 && r.h > 50.0 => Some(r),
+                DisplayItem::Rect(r) if r.rect.width > 50.0 && r.rect.height > 50.0 => Some(r),
                 _ => None,
             })
             .collect();
@@ -6337,10 +6392,10 @@ mod coverage_tests {
             .next()
             .expect("glyph");
         assert!(
-            first.x >= rects[0].x + 25.0,
+            first.x >= rects[0].rect.x + 25.0,
             "padding insets glyph: glyph x {} box x {}",
             first.x,
-            rects[0].x
+            rects[0].rect.x
         );
 
         // Counters + ::before and nested <q> quotes.
