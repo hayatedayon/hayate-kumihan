@@ -194,48 +194,67 @@ impl BookPosition {
     /// chapter's first or last page when the offset falls outside it (for
     /// example when the book changed under a saved position).
     ///
-    /// When an empty page and a page with text start at the same offset, the
-    /// position is found on the page that holds the offset, and an empty page
-    /// is found only by its index.
+    /// A page with text holds the offsets of its range, and an offset between
+    /// two pages with text belongs to the later one. A page with no text (an
+    /// image, a rule, a blank page; see [`Page::has_text`]) has an empty range
+    /// and holds only the offset it sits at. When a page with text starts at
+    /// that same offset, the position is found on the page with text, and the
+    /// page without text is found only by its index.
     pub fn page_in(&self, pages: &[Page]) -> Option<usize> {
-        self.page_among(
-            pages
-                .iter()
-                .map(|page| (page.chapter_index, page.char_start, page.char_end)),
-        )
+        self.page_among(pages.iter().map(|page| PageBounds {
+            chapter_index: page.chapter_index,
+            start: page.char_start,
+            end: page.char_end,
+            has_text: page.char_start < page.char_end || page.has_text(),
+        }))
     }
 
     /// The index of the page that holds this position, given each page's
-    /// chapter and character range in page order. Both [`BookPosition::page_in`]
-    /// and the pagination cache search through this one function.
+    /// bounds in page order. Both [`BookPosition::page_in`] and the pagination
+    /// cache search through this one function.
     ///
-    /// Offsets before the first page of the chapter map to that page; offsets
-    /// past its end map to its last page; a page with an empty range holds
-    /// only the offset it starts at.
-    pub(crate) fn page_among(
-        &self,
-        bounds: impl Iterator<Item = (usize, CharOffset, CharOffset)>,
-    ) -> Option<usize> {
+    /// Offsets before the first page with text map to it, and offsets past
+    /// the end of the chapter map to its last page with text. The page without
+    /// text that sits at the offset wins only when no page with text starts
+    /// there or earlier. A chapter without any text maps to the page without
+    /// text at the offset, else to its last page.
+    pub(crate) fn page_among(&self, bounds: impl Iterator<Item = PageBounds>) -> Option<usize> {
+        let offset = self.char_offset;
         let mut first = None;
         let mut last = None;
-        for (i, (chapter_index, start, end)) in bounds.enumerate() {
-            if chapter_index != self.chapter_index {
+        let mut last_with_text = None;
+        let mut sitting_here = None;
+        for (i, page) in bounds.enumerate() {
+            if page.chapter_index != self.chapter_index {
                 continue;
             }
-            if first.is_none() {
-                first = Some(i);
-            }
+            first.get_or_insert(i);
             last = Some(i);
-            let offset = self.char_offset;
-            if offset >= start && offset < end.max(start + 1) {
+            if !page.has_text {
+                if offset == page.start {
+                    sitting_here.get_or_insert(i);
+                }
+                continue;
+            }
+            last_with_text = Some(i);
+            if offset >= page.start && offset < page.end.max(page.start + 1) {
                 return Some(i);
             }
-            if offset < start {
-                return Some(i);
+            if offset < page.start {
+                return sitting_here.or(Some(i));
             }
         }
-        last.or(first)
+        sitting_here.or(last_with_text).or(last).or(first)
     }
+}
+
+/// What the search for the page of a position needs to know of one page.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PageBounds {
+    pub(crate) chapter_index: usize,
+    pub(crate) start: CharOffset,
+    pub(crate) end: CharOffset,
+    pub(crate) has_text: bool,
 }
 
 #[cfg(test)]

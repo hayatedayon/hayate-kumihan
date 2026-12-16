@@ -2427,16 +2427,20 @@ mod layout_tests {
             page.char_end = CharOffset::new(end);
             page
         };
+        // A page whose range is empty and that draws no text, as a picture or a
+        // rule does.
         let pages = vec![
-            // a chapter whose first page is empty
+            // a chapter whose first page has no text
             page(0, 0, 0),
             page(0, 0, 10),
-            // an empty page between two pages, and a gap before the next page
+            // a page with no text between two pages, and a gap before the next
             page(0, 10, 10),
             page(0, 12, 20),
-            // an empty page where the chapter ends
+            // a page with no text where the chapter ends
             page(0, 20, 20),
-            // a chapter that has only an empty page
+            // a page with no text that no page with text starts after
+            page(0, 20, 20),
+            // a chapter that has only a page with no text
             page(1, 0, 0),
             // a chapter with one page
             page(2, 0, 5),
@@ -2444,12 +2448,139 @@ mod layout_tests {
         assert_both_routes_agree(&book, &pages, &settings);
         let found =
             |chapter, offset| BookPosition::new(chapter, CharOffset::new(offset)).page_in(&pages);
-        assert_eq!(found(0, 0), Some(0));
+        // The page with text that starts at the same offset wins.
+        assert_eq!(found(0, 0), Some(1));
+        assert_eq!(found(0, 9), Some(1));
+        // Where no page with text starts, the page with no text holds its own offset.
         assert_eq!(found(0, 10), Some(2));
         assert_eq!(found(0, 11), Some(3));
-        assert_eq!(found(0, 999), Some(4));
-        assert_eq!(found(1, 3), Some(5));
+        assert_eq!(found(0, 20), Some(4));
+        // Past the end of the chapter, the last page with text.
+        assert_eq!(found(0, 999), Some(3));
+        assert_eq!(found(1, 3), Some(6));
         assert_eq!(found(3, 0), None);
+    }
+
+    #[test]
+    fn a_page_with_text_beats_a_page_without_one_that_starts_at_the_same_offset() {
+        let settings = small_settings();
+        let book = Book::from_html("<html><body><p>あ</p></body></html>", "t").unwrap();
+        let blank = |start: usize| {
+            let mut page = Page::new(100.0, 100.0);
+            page.char_start = CharOffset::new(start);
+            page.char_end = CharOffset::new(start);
+            page
+        };
+        let text = |start: usize, end: usize| {
+            let mut page = blank(start);
+            page.char_end = CharOffset::new(end);
+            page
+        };
+        // Pages with no text, one after another, and a page with text at the
+        // same offset after them.
+        let pages = vec![text(0, 4), blank(4), blank(4), text(4, 9), blank(9)];
+        assert_both_routes_agree(&book, &pages, &settings);
+        let found = |offset| BookPosition::new(0, CharOffset::new(offset)).page_in(&pages);
+        assert_eq!(found(4), Some(3));
+        assert_eq!(found(3), Some(0));
+        assert_eq!(found(9), Some(4));
+        // A page with text that has an empty range (a hyphen alone, say) still
+        // counts as one that has text.
+        let mut hyphen = blank(4);
+        hyphen.items.push(DisplayItem::Glyph(
+            Engine::new()
+                .layout(&book, &settings)
+                .unwrap()
+                .iter()
+                .find_map(|p| {
+                    p.items.iter().find_map(|i| match i {
+                        DisplayItem::Glyph(g) => Some(g.clone()),
+                        _ => None,
+                    })
+                })
+                .unwrap(),
+        ));
+        assert!(hyphen.has_text());
+        assert!(!blank(4).has_text());
+        let pages = vec![blank(4), hyphen];
+        assert_both_routes_agree(&book, &pages, &settings);
+        assert_eq!(found_in(&pages, 4), Some(1));
+    }
+
+    fn found_in(pages: &[Page], offset: usize) -> Option<usize> {
+        BookPosition::new(0, CharOffset::new(offset)).page_in(pages)
+    }
+
+    #[test]
+    fn a_page_of_a_picture_sits_at_the_picture_and_the_position_finds_the_text() {
+        let settings = small_settings();
+        let paragraphs: String = (0..12)
+            .map(|i| {
+                format!("<p>これは{i}番目の段落で、ページをまたぐくらいの長さがあります。</p>")
+            })
+            .collect();
+        let picture = "<img src=\"a.png\" style=\"width:500px;height:700px\"/>";
+        let html = format!(
+            "<html><body>{picture}{paragraphs}{picture}<p>画像の次の段落。</p>{picture}</body></html>"
+        );
+        let mut book = Book::from_html(&html, "t").unwrap();
+        let href = book.chapters[0].href.clone();
+        let image_href = href
+            .rsplit_once('/')
+            .map_or("a.png".to_string(), |(dir, _)| format!("{dir}/a.png"));
+        book.insert_image(image_href, dot_png());
+        for vertical in [false, true] {
+            let settings = LayoutSettings {
+                writing_mode: Some(if vertical {
+                    WritingMode::Vertical
+                } else {
+                    WritingMode::Horizontal
+                }),
+                ..settings.clone()
+            };
+            let pages = Engine::new().layout(&book, &settings).unwrap();
+            assert_both_routes_agree(&book, &pages, &settings);
+            let pictures: Vec<usize> = (0..pages.len()).filter(|&i| !pages[i].has_text()).collect();
+            assert_eq!(pictures.len(), 3, "{vertical}: {pictures:?}");
+            // The chapter's range never goes backwards, and a page with no text
+            // has an empty one.
+            for window in pages.windows(2) {
+                assert!(window[0].char_start <= window[1].char_start);
+                assert!(window[0].char_end <= window[1].char_end);
+            }
+            for &i in &pictures {
+                assert_eq!(pages[i].char_start, pages[i].char_end, "page {i}");
+            }
+            // The first page is a picture at the start of the chapter.
+            assert_eq!(pictures[0], 0);
+            assert_eq!(pages[0].char_start, CharOffset::new(0));
+            // The picture after the paragraphs sits between the end of the text
+            // before it and the start of the text after it (the break between
+            // blocks is a character of its own, so the ends need not be equal).
+            let after_text = pictures[1];
+            assert!(pages[after_text].char_start >= pages[after_text - 1].char_end);
+            assert!(pages[after_text].char_start <= pages[after_text + 1].char_start);
+            // The last picture sits at the end of the chapter's text.
+            let last = pictures[2];
+            assert_eq!(last, pages.len() - 1);
+            assert!(pages[last].char_start >= pages[last - 1].char_end);
+            // Asking for a position finds the page with text, whichever of the
+            // two starts there, and the pages with text come back from their own start.
+            for (i, page) in pages.iter().enumerate() {
+                let position = BookPosition::at_page(&pages, i).unwrap();
+                let found = position.page_in(&pages).unwrap();
+                if page.has_text() {
+                    assert_eq!(found, i, "page {i}");
+                } else if i + 1 < pages.len() && pages[i + 1].char_start == page.char_start {
+                    assert_eq!(found, i + 1, "page {i}");
+                    assert!(pages[found].has_text());
+                } else {
+                    // No page with text starts at the picture, so the picture
+                    // holds its own offset.
+                    assert_eq!(found, i, "page {i}");
+                }
+            }
+        }
     }
 
     fn rects(page: &Page) -> Vec<RectPlacement> {

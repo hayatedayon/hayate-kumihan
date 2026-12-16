@@ -332,12 +332,10 @@ pub fn page_labels(book: &Book, pages: &[Page]) -> Vec<PageLabel> {
                     Some((break_index, (_, _, print))) => {
                         // Pages since the break's own page increment
                         // a trailing number in the print label.
-                        let break_page = pages.iter().position(|p| {
-                            let (chapter, offset, _) = &breaks[break_index];
-                            p.chapter_index == *chapter
-                                && *offset >= p.char_start
-                                && (*offset < p.char_end || p.char_end == p.char_start)
-                        });
+                        let (chapter, offset, _) = &breaks[break_index];
+                        let break_page = BookPosition::new(*chapter, *offset)
+                            .page_in(pages)
+                            .filter(|&i| pages[i].chapter_index == *chapter);
                         let delta = break_page.map(|bp| page_index.saturating_sub(bp));
                         let label = match delta {
                             Some(0) | None => print.clone(),
@@ -693,6 +691,23 @@ mod tests {
         assert_eq!(labels[2].label, "13");
         assert_eq!(labels[2].print_label.as_deref(), Some("12"));
         assert_eq!(labels[2].source, PageLabelSource::Print);
+    }
+
+    #[test]
+    fn a_print_break_is_on_the_page_with_text_not_on_a_page_without_text_at_the_same_offset() {
+        let mut book = book_with_chapters(&["あいうえおかきくけこ"]);
+        // A picture page sits at offset 3, where the next page with text starts.
+        let pages = vec![page(0, 0, 3), page(0, 3, 3), page(0, 3, 6), page(0, 6, 10)];
+        book.page_list = vec![TocEntry {
+            label: "12".to_string(),
+            href: "chap0.xhtml".to_string(),
+            chapter_index: Some(0),
+            char_offset: Some(CharOffset::new(3)),
+            ..Default::default()
+        }];
+        let labels = page_labels(&book, &pages);
+        assert_eq!(labels[2].label, "12");
+        assert_eq!(labels[3].label, "13");
     }
 
     #[test]

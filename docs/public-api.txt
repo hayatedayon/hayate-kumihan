@@ -163,6 +163,7 @@ Page | struct [non_exhaustive] | { width: f32, height: f32, items: Vec<DisplayIt
     .new:fn(width: f32, height: f32) -> Self
     .translate:fn(self: &mut Self, dx: f32, dy: f32)
     .scale_translate:fn(self: &mut Self, scale: f32, dx: f32, dy: f32)
+    .has_text:fn(self: &Self) -> bool
     .caret_offset_at_point:fn(self: &Self, x: f32, y: f32) -> Option<CharOffset>
     .rects_for_range:fn(self: &Self, range: TextRange) -> Vec<Rect>
     .highlight_rects:fn(self: &Self, range: TextRange, color: Color) -> Vec<RectPlacement>
@@ -271,7 +272,7 @@ book::chapter_plain_text | function | fn(chapter: &Chapter) -> String
 cache | mod | 
 cache::CacheError | enum [non_exhaustive] | { Invalid(String), UnsupportedVersion(u32), Mismatch }
     traits: Clone, Debug, Display, Eq, Error, PartialEq, StructuralPartialEq
-cache::CachedPage | struct [non_exhaustive] | { chapter_index: usize, char_start: CharOffset, char_end: CharOffset, vertical: bool }
+cache::CachedPage | struct [non_exhaustive] | { chapter_index: usize, char_start: CharOffset, char_end: CharOffset, has_text: bool, vertical: bool }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
 cache::PAGINATION_CACHE_VERSION | constant | u32
 cache::PaginationCache | struct [non_exhaustive] | { version: u32, book_cache_key: u64, settings_cache_key: u64, pages: Vec<CachedPage> }
@@ -410,6 +411,7 @@ display::Page | struct [non_exhaustive] | { width: f32, height: f32, items: Vec<
     .new:fn(width: f32, height: f32) -> Self
     .translate:fn(self: &mut Self, dx: f32, dy: f32)
     .scale_translate:fn(self: &mut Self, scale: f32, dx: f32, dy: f32)
+    .has_text:fn(self: &Self) -> bool
     .caret_offset_at_point:fn(self: &Self, x: f32, y: f32) -> Option<CharOffset>
     .rects_for_range:fn(self: &Self, range: TextRange) -> Vec<Rect>
     .highlight_rects:fn(self: &Self, range: TextRange, color: Color) -> Vec<RectPlacement>

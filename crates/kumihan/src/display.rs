@@ -32,7 +32,16 @@ pub struct Page {
     /// so a page never spans two chapters).
     pub chapter_index: usize,
     /// Char offset range [start, end) of this page's text inside the
-    /// chapter plain text. Both 0 for image-only pages.
+    /// chapter plain text.
+    ///
+    /// A page that holds no text still has a range, and it is empty
+    /// (`char_start == char_end`): a page of images only sits at the place of
+    /// its first image in the text, and a page of nothing else (a rule, a
+    /// blank page) sits where the previous page of the chapter ended, or at 0
+    /// when it is the chapter's first page. So the ranges of a chapter's pages
+    /// never go backwards. Whether the page holds text is not told by the
+    /// range being empty; ask [`Page::has_text`]. A fixed-layout page has no
+    /// place in the text, and its range is 0 to 0.
     pub char_start: CharOffset,
     /// End of the range (exclusive); see `char_start`.
     pub char_end: CharOffset,
@@ -165,6 +174,13 @@ impl Page {
             link.rect.width *= scale;
             link.rect.height *= scale;
         }
+    }
+
+    /// Whether the page draws any text of the book. A page of images, rules
+    /// or nothing does not, and its range of text is empty; a page of text
+    /// does, whether or not its range is.
+    pub fn has_text(&self) -> bool {
+        self.base_glyphs().next().is_some()
     }
 
     fn base_glyphs(&self) -> impl Iterator<Item = &GlyphPlacement> {
