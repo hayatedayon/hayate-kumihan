@@ -846,8 +846,9 @@ impl Engine {
     /// [`Engine::open_book`].
     ///
     /// The size limit for a single-text-file book is [`Limits::max_text_bytes`].
-    /// [`formats::open_bytes`] opens the same bytes with a fixed 32 MiB limit and
-    /// without registering the embedded fonts.
+    /// [`formats::open_bytes`] opens the same bytes with a fixed 32 MiB limit.
+    /// A book opened either way gets its embedded fonts registered when the engine
+    /// typesets it.
     pub fn open_bytes(&mut self, bytes: &[u8], format: formats::Format) -> Result<Book> {
         let book = formats::open_bytes_within(bytes, format, self.limits.max_text_bytes())?;
         self.load_embedded_fonts_guarded(&book)?;
@@ -1063,10 +1064,11 @@ impl Engine {
     }
 
     fn layout_unguarded(&mut self, book: &Book, settings: &LayoutSettings) -> Result<Vec<Page>> {
+        // 本の字体を登録した後で数える。字体を埋め込んだ本は、システムの字体が無くても組める。
+        self.ensure_book_fonts(book);
         if !self.has_fonts() {
             return Err(Error::no_fonts());
         }
-        self.ensure_book_fonts(book);
         // Whole-book layout goes through the per-chapter cache
         // so repeat layouts (and settings round-trips) reuse
         // chapters instead of re-shaping the whole book.
@@ -1325,9 +1327,14 @@ impl Engine {
         chapter_index: usize,
         settings: &LayoutSettings,
     ) -> Result<Vec<Page>> {
-        if !self.has_fonts() || chapter_index >= book.chapters.len() {
-            // フォントが無いときの `Err` も、範囲外の章の空の結果も、`layout_chapter_keyed` が返す。
+        if chapter_index >= book.chapters.len() {
+            // 範囲外の章の空の結果（と、フォントが無いときの `Err`）は、`layout_chapter_keyed` が返す。
             return self.layout_chapter_keyed(book, 0, chapter_index, settings);
+        }
+        // 本の字体を登録した後で数える。
+        self.ensure_book_fonts(book);
+        if !self.has_fonts() {
+            return Err(Error::no_fonts());
         }
         self.layout_chapter_keyed(book, book_cache_key(book), chapter_index, settings)
     }
@@ -1341,13 +1348,14 @@ impl Engine {
         chapter_index: usize,
         settings: &LayoutSettings,
     ) -> Result<Vec<Page>> {
+        // 本の字体を登録した後で数える。
+        self.ensure_book_fonts(book);
         if !self.has_fonts() {
             return Err(Error::no_fonts());
         }
         if chapter_index >= book.chapters.len() {
             return Ok(Vec::new());
         }
-        self.ensure_book_fonts(book);
         let key = self.chapter_cache_key(book_key, settings, chapter_index);
         if let Some(cached) = self.chapter_cache.get(&key) {
             let (pages, cut, failure) =
@@ -5314,6 +5322,101 @@ mod fuzz_tests {
             .unwrap();
         assert_eq!(engine.font_aliases.len(), 1);
         assert_eq!(engine.fonts_registered_for.len(), 1);
+    }
+
+    /// 字体を 1 つも持たない `Engine`。テストでは `build` が必ず小さな字体を登録するので、外す。
+    fn engine_without_fonts() -> Engine {
+        let engine = Engine::builder().system_fonts(false).build();
+        let ids: Vec<_> = engine
+            .fonts
+            .lock()
+            .system
+            .db()
+            .faces()
+            .map(|f| f.id)
+            .collect();
+        for id in ids {
+            engine.fonts.lock().system.db_mut().remove_face(id);
+        }
+        engine
+    }
+
+    /// 字体を埋め込んだ本を、`Book` を直接作って返す（`Book` の欄はこのクレートの外から作れない）。
+    fn book_with_embedded_font() -> Book {
+        let font = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fonts/HayateTestSerif.ttf"
+        ))
+        .unwrap();
+        let mut book = Book {
+            title: "f".to_string(),
+            chapters: vec![Chapter {
+                href: "c.xhtml".to_string(),
+                xhtml: "<html><body><p class=\"e\">あいうえお</p></body></html>".to_string(),
+                linear: true,
+                ..Default::default()
+            }],
+            css_files: vec![(
+                "s.css".to_string(),
+                "@font-face { font-family: \"Emb\"; src: url(f.ttf); } p.e { font-family: Emb; }"
+                    .to_string(),
+            )],
+            ..Default::default()
+        };
+        book.fonts.insert("f.ttf".to_string(), font);
+        book
+    }
+
+    #[test]
+    fn a_book_with_its_own_fonts_is_typeset_on_an_engine_without_system_fonts() {
+        let book = book_with_embedded_font();
+        let settings = LayoutSettings::default();
+
+        // 字体の無い `Engine` は、本の字体を登録してから字体を数えるので、組める。
+        let mut engine = engine_without_fonts();
+        assert!(!engine.has_fonts());
+        let whole = engine.layout(&book, &settings).expect("本の字体で組める");
+        assert!(!whole.is_empty());
+        assert!(engine.has_fonts());
+
+        // 章ごとに組む道も同じ（別の `Engine` で、最初の呼び出しが章ごとの組版）。
+        let mut by_chapter = engine_without_fonts();
+        let chapter = by_chapter
+            .layout_chapter(&book, 0, &settings)
+            .expect("本の字体で組める");
+        assert_eq!(format!("{chapter:?}"), format!("{whole:?}"));
+
+        // 先に字体を登録しておいた `Engine`（`Engine::open_bytes` が本を開くときの状態）と、同じページ列になる。
+        let mut registered = engine_without_fonts();
+        registered.ensure_book_fonts(&book);
+        let pages = registered.layout(&book, &settings).unwrap();
+        assert_eq!(format!("{pages:?}"), format!("{whole:?}"));
+
+        // 範囲外の章は、字体を登録した後で数えるので、空の結果になる。
+        let mut out_of_range = engine_without_fonts();
+        assert!(out_of_range
+            .layout_chapter(&book, 9, &settings)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_book_without_fonts_still_fails_with_no_fonts_on_an_engine_without_system_fonts() {
+        let mut book = book_with_embedded_font();
+        book.fonts.clear();
+        let mut engine = engine_without_fonts();
+        let settings = LayoutSettings::default();
+        assert_eq!(
+            engine.layout(&book, &settings).unwrap_err().kind(),
+            ErrorKind::NoFonts
+        );
+        assert_eq!(
+            engine
+                .layout_chapter(&book, 0, &settings)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NoFonts
+        );
     }
 
     #[test]
