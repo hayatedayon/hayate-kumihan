@@ -22,13 +22,11 @@
 pub struct Limits {
     max_cached_chapters: usize,
     max_cached_pages: usize,
-    max_text_bytes: u64,
 }
 
 impl Limits {
     const DEFAULT_CACHED_CHAPTERS: usize = 128;
     const DEFAULT_CACHED_PAGES: usize = 4000;
-    const DEFAULT_TEXT_BYTES: u64 = 32 * 1024 * 1024;
 
     /// How many laid-out chapters the layout cache keeps (default 128).
     pub fn max_cached_chapters(&self) -> usize {
@@ -38,17 +36,6 @@ impl Limits {
     /// How many laid-out pages the layout cache keeps (default 4000).
     pub fn max_cached_pages(&self) -> usize {
         self.max_cached_pages
-    }
-
-    /// The size of the largest single-file text book (Aozora text, HTML,
-    /// Markdown, FB2) that [`Engine::open_bytes`](crate::Engine::open_bytes),
-    /// [`Engine::open_book`](crate::Engine::open_book) and
-    /// [`Engine::open_book_with_options`](crate::Engine::open_book_with_options)
-    /// accept (default 32 MiB). `open_book` tells a single-file text book by
-    /// the extension of the path (`txt`, `text`, `html`, `htm`, `xhtml`, `md`,
-    /// `markdown`, `fb2`).
-    pub fn max_text_bytes(&self) -> u64 {
-        self.max_text_bytes
     }
 
     /// Keep at most `chapters` chapters in the layout cache. A value above
@@ -64,13 +51,6 @@ impl Limits {
         self.max_cached_pages = pages.min(Self::DEFAULT_CACHED_PAGES);
         self
     }
-
-    /// Accept single-file text books up to `bytes` long. A value above the
-    /// default is lowered to it.
-    pub fn with_max_text_bytes(mut self, bytes: u64) -> Self {
-        self.max_text_bytes = bytes.min(Self::DEFAULT_TEXT_BYTES);
-        self
-    }
 }
 
 impl Default for Limits {
@@ -78,7 +58,6 @@ impl Default for Limits {
         Self {
             max_cached_chapters: Self::DEFAULT_CACHED_CHAPTERS,
             max_cached_pages: Self::DEFAULT_CACHED_PAGES,
-            max_text_bytes: Self::DEFAULT_TEXT_BYTES,
         }
     }
 }
@@ -112,15 +91,12 @@ mod tests {
         let defaults = Limits::default();
         let lower = Limits::default()
             .with_max_cached_chapters(2)
-            .with_max_cached_pages(10)
-            .with_max_text_bytes(1024);
+            .with_max_cached_pages(10);
         assert_eq!(lower.max_cached_chapters(), 2);
         assert_eq!(lower.max_cached_pages(), 10);
-        assert_eq!(lower.max_text_bytes(), 1024);
         let higher = Limits::default()
             .with_max_cached_chapters(usize::MAX)
-            .with_max_cached_pages(usize::MAX)
-            .with_max_text_bytes(u64::MAX);
+            .with_max_cached_pages(usize::MAX);
         assert_eq!(higher, defaults);
     }
 }

@@ -34,7 +34,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let t = Instant::now();
-    let book = engine.open_book(&sample)?;
+    let book = hayate_kumihan::open(&sample)?;
     println!(
         "open_sample={:.3}s chapters={} rss={:.1}MiB",
         t.elapsed().as_secs_f64(),
@@ -74,7 +74,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::temp_dir().join("hayate-bench-long.txt");
     std::fs::write(&path, &text)?;
     let t = Instant::now();
-    let long_book = engine.open_book(&path)?;
+    let long_book = hayate_kumihan::open(&path)?;
     println!(
         "open_long={:.3}s chars={} rss={:.1}MiB",
         t.elapsed().as_secs_f64(),
@@ -113,7 +113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let many_path = std::env::temp_dir().join("hayate-bench-many.txt");
     std::fs::write(&many_path, &many)?;
-    let many_book = engine.open_book(&many_path)?;
+    let many_book = hayate_kumihan::open(&many_path)?;
     println!(
         "open_many={} chapters chars={}",
         many_book.chapters.len(),

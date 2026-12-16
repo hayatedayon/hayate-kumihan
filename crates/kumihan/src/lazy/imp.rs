@@ -91,7 +91,7 @@ pub(super) fn open_book_info_unguarded(path: &Path) -> Result<BookInfo> {
             ArchiveKind::Zip(ZipKind::Comic) => return comic_info(&mut zip, entry_count),
             ArchiveKind::Zip(_) => {
                 return Err(Error::unsupported(
-                    "a zip that is neither an EPUB nor a comic; open it with open_book",
+                    "a zip that is neither an EPUB nor a comic; open it with open",
                 ))
             }
         }

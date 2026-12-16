@@ -8,7 +8,7 @@
 //! cost. Chapter XHTML and resources are then fetched one at
 //! a time with [`load_book_resource`] /
 //! [`BookInfo::load_chapter_xhtml`], each bounded. Full
-//! typesetting still goes through `open_book`, whose chapter
+//! typesetting still goes through [`crate::open`], whose chapter
 //! cache already avoids re-shaping unchanged chapters.
 //!
 //! The package (container, OPF, manifest, spine, writing direction and the
@@ -105,7 +105,7 @@ pub fn load_book_resource(path: &Path, href: &str) -> Result<Vec<u8>> {
 
 /// Open book structure lazily. EPUB and CBZ/ZIP archives are
 /// supported; other formats return an error (open them fully
-/// with `open_book`).
+/// with [`crate::open`]).
 ///
 /// Without the `epub` feature this always returns `Unsupported`.
 pub fn open_book_info(path: &Path) -> Result<BookInfo> {

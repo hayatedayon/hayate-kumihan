@@ -36,9 +36,6 @@ Engine | struct | {  ..private }
     .new:fn() -> Self
     .builder:fn() -> EngineBuilder
     .take_layout_warnings:fn(self: &mut Self) -> Vec<LayoutWarning>
-    .open_book:fn<impl AsRef<Path>>(self: &mut Self, path: impl AsRef) -> Result<Book>
-    .open_bytes:fn(self: &mut Self, bytes: &[u8], format: Format) -> Result<Book>
-    .open_book_with_options:fn<impl AsRef<Path>>(self: &mut Self, path: impl AsRef, options: &OpenOptions) -> Result<Book>
     .load_user_font_bytes:fn(self: &mut Self, bytes: &[u8]) -> Result<LoadedFont>
     .load_user_font_file:fn<impl AsRef<Path>>(self: &mut Self, path: impl AsRef) -> Result<LoadedFont>
     .available_font_families:fn(self: &Self) -> Vec<String>
@@ -144,10 +141,8 @@ Limits | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
     .max_cached_chapters:fn(self: &Self) -> usize
     .max_cached_pages:fn(self: &Self) -> usize
-    .max_text_bytes:fn(self: &Self) -> u64
     .with_max_cached_chapters:fn(self: Self, chapters: usize) -> Self
     .with_max_cached_pages:fn(self: Self, pages: usize) -> Self
-    .with_max_text_bytes:fn(self: Self, bytes: u64) -> Self
 LinkArea | struct [non_exhaustive] | { rect: Rect, target: LinkTarget }
     traits: Clone, Debug
 LoadedFont | struct [non_exhaustive] | { families: Vec<String> }

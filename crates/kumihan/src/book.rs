@@ -191,8 +191,8 @@ impl PageProgressionDirection {
 
 /// A book that has been opened: its chapters, metadata, table of contents and resources.
 ///
-/// Open one with [`Engine::open_book`](crate::Engine::open_book) or a function
-/// of [`formats`](crate::formats). The resources (images, fonts, style
+/// Open one with [`open`](crate::open), [`open_bytes`](crate::open_bytes) or the
+/// same methods of [`OpenOptions`]. The resources (images, fonts, style
 /// sheets) are private; read them through the accessors such as
 /// [`Book::image`] and [`Book::cover_bytes`].
 #[derive(Debug, Clone, Default)]

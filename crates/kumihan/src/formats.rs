@@ -69,7 +69,7 @@ const MAX_CHAPTERS: usize = 5_000;
 
 /// `path` が単一ファイルのテキストの本（青空文庫のテキスト・HTML・Markdown・FB2）の
 /// 拡張子で、大きさが `max_text_bytes`（と `MAX_FILE_BYTES`）を超えていたら、開く前に断る。
-/// `Engine::open_bytes` が bytes に掛けているのと同じ上限を、パスで開くときにも掛ける。
+/// `open_bytes` が bytes に掛けているのと同じ上限を、パスで開くときにも掛ける。
 pub(crate) fn check_text_book_size(path: &Path, max_text_bytes: u64) -> Result<()> {
     let is_text = path
         .extension()

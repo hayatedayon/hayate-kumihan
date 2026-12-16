@@ -6,9 +6,10 @@
 //!
 //! # The way through the crate
 //!
-//! 1. **Open** a book with [`Engine::open_book`] (a file) or
-//!    [`Engine::open_bytes`] (bytes in memory and a [`Format`]). The
-//!    functions of [`formats`] open a book without an engine.
+//! 1. **Open** a book with [`open`] (a file) or [`open_bytes`] (bytes in
+//!    memory and a [`Format`]). To choose a rendition or to lower the limit on
+//!    a single-text-file book, use [`OpenOptions::open`] and
+//!    [`OpenOptions::open_bytes`]. Opening needs no engine.
 //! 2. **Lay it out** with [`Engine::layout`] (the whole book) or
 //!    [`Engine::layout_chapter`] (one chapter, for a lazy reader). Both
 //!    return [`Page`]s, whose [`DisplayItem`]s are glyphs, rectangles and
@@ -29,10 +30,10 @@
 //!    ([`cfi`]).
 //!
 //! ```no_run
-//! use hayate_kumihan::{Engine, LayoutSettings};
+//! use hayate_kumihan::{open, Engine, LayoutSettings};
 //!
+//! let book = open("book.epub").unwrap();
 //! let mut engine = Engine::new();
-//! let book = engine.open_book("book.epub").unwrap();
 //! println!("{} ({} chapters)", book.title, book.chapters.len());
 //! let settings = LayoutSettings::default();
 //! let pages = engine.layout(&book, &settings).unwrap();
@@ -826,17 +827,10 @@ impl Engine {
         std::mem::take(&mut self.layout_warnings)
     }
 
-    fn load_embedded_fonts_guarded(&mut self, book: &Book) -> book::Result<()> {
-        book::guard(|| {
-            self.ensure_book_fonts(book);
-            Ok(())
-        })
-    }
-
     /// Register the fonts a book embeds, unless that was done already.
-    /// Called when a book is opened through the engine and again at every
-    /// layout, so a book opened by a free function in [`formats`] (or by
-    /// another engine) is typeset with its own fonts all the same.
+    /// Called at every layout, so a book opened by [`open`] or
+    /// [`OpenOptions::open`] (or by another engine) is typeset with its own
+    /// fonts.
     fn ensure_book_fonts(&mut self, book: &Book) {
         if book.fonts.is_empty() {
             return;
@@ -852,52 +846,6 @@ impl Engine {
         {
             self.load_embedded_fonts(book);
         }
-    }
-
-    /// The options of an open call, with the single-text-file limit of this
-    /// engine ([`Limits::max_text_bytes`]) applied on top of the caller's.
-    fn open_options_within_limits(&self, options: &OpenOptions) -> OpenOptions {
-        let mut options = options.clone();
-        let engine_limit = self.limits.max_text_bytes();
-        options.max_text_bytes = Some(
-            options
-                .max_text_bytes
-                .map_or(engine_limit, |l| l.min(engine_limit)),
-        );
-        options
-    }
-
-    /// Open a book from a file, and register the fonts it embeds. The format is chosen by the extension of `path` ([`Format::from_path`]); an extension that is not known is an [`ErrorKind::Unsupported`] error. Errors are [`Error`]s; a malformed book never panics.
-    pub fn open_book(&mut self, path: impl AsRef<Path>) -> book::Result<Book> {
-        self.open_book_with_options(path, &OpenOptions::default())
-    }
-
-    /// Open a book held in memory, for hosts that get the bytes from
-    /// somewhere other than a file (a download, an archive, a test). The
-    /// caller names the [`Format`], because bytes have no
-    /// extension to read it from. Embedded fonts are registered, as with
-    /// [`Engine::open_book`].
-    ///
-    /// The size limit for a single-text-file book is [`Limits::max_text_bytes`].
-    /// [`open_bytes`] opens the same bytes with a fixed 32 MiB limit.
-    /// A book opened either way gets its embedded fonts registered when the engine
-    /// typesets it.
-    pub fn open_bytes(&mut self, bytes: &[u8], format: formats::Format) -> Result<Book> {
-        let options = self.open_options_within_limits(&OpenOptions::default());
-        let book = options.open_bytes(bytes, format)?;
-        self.load_embedded_fonts_guarded(&book)?;
-        Ok(book)
-    }
-
-    /// Open a book choosing a rendition (multiple renditions).
-    pub fn open_book_with_options(
-        &mut self,
-        path: impl AsRef<Path>,
-        options: &OpenOptions,
-    ) -> book::Result<Book> {
-        let book = self.open_options_within_limits(options).open(path)?;
-        self.load_embedded_fonts_guarded(&book)?;
-        Ok(book)
     }
 
     /// Load a user-chosen font (e.g. a reading UD font the host
@@ -5232,9 +5180,8 @@ mod fuzz_tests {
         @media print { p { margin: 1em; } }
     "#;
 
-    #[cfg(feature = "aozora")]
     #[test]
-    fn stricter_limits_bound_the_cache_and_text_books() {
+    fn stricter_limits_bound_the_cache() {
         let chapter = |n: usize| Chapter {
             href: format!("c{n}.xhtml"),
             xhtml: format!("<html><body><p>本文{n}</p></body></html>"),
@@ -5246,11 +5193,7 @@ mod fuzz_tests {
             ..Default::default()
         };
         let mut engine = Engine::builder()
-            .limits(
-                Limits::default()
-                    .with_max_cached_chapters(1)
-                    .with_max_text_bytes(8),
-            )
+            .limits(Limits::default().with_max_cached_chapters(1))
             .build();
         let settings = LayoutSettings::default();
         for chapter in 0..book.chapters.len() {
@@ -5259,44 +5202,13 @@ mod fuzz_tests {
         }
         assert!(book.chapters.len() >= 2);
         assert_eq!(engine.limits().max_cached_chapters(), 1);
-        // a text book above the limit is refused, one below it is not
-        let err = engine
-            .open_bytes(b"# 0123456789", Format::Aozora)
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::LimitExceeded);
-        assert!(engine.open_bytes(b"# a", Format::Aozora).is_ok());
-        // the same limit holds when the book is opened by path
-        let dir = std::env::temp_dir().join(format!("hayate-text-limit-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (big, small) = (dir.join("big.txt"), dir.join("small.txt"));
-        std::fs::write(&big, "# 0123456789").unwrap();
-        std::fs::write(&small, "# a").unwrap();
-        type Opener = fn(&mut Engine, &std::path::Path) -> Result<Book>;
-        let openers: [Opener; 2] = [
-            |engine, path| engine.open_book(path),
-            |engine, path| engine.open_book_with_options(path, &OpenOptions::default()),
-        ];
-        for open in openers {
-            assert_eq!(
-                open(&mut engine, &big).unwrap_err().kind(),
-                ErrorKind::LimitExceeded
-            );
-            assert!(open(&mut engine, &small).is_ok());
-            assert!(open(&mut Engine::new(), &big).is_ok());
-        }
-        std::fs::remove_file(&big).ok();
-        std::fs::remove_file(&small).ok();
-        std::fs::remove_dir(&dir).ok();
         // PDF and PDB bytes get the size limit the path side has
         // (without the `mobi` feature a PDB is `Unsupported` whatever its size)
         #[cfg(feature = "mobi")]
         {
             let too_big_pdb = vec![0u8; 128 * 1024 * 1024 + 1];
             assert_eq!(
-                engine
-                    .open_bytes(&too_big_pdb, Format::Pdb)
-                    .unwrap_err()
-                    .kind(),
+                open_bytes(&too_big_pdb, Format::Pdb).unwrap_err().kind(),
                 ErrorKind::LimitExceeded
             );
         }
@@ -5305,10 +5217,7 @@ mod fuzz_tests {
         {
             let too_big_pdf = vec![0u8; 512 * 1024 * 1024 + 1];
             assert_eq!(
-                engine
-                    .open_bytes(&too_big_pdf, Format::Pdf)
-                    .unwrap_err()
-                    .kind(),
+                open_bytes(&too_big_pdf, Format::Pdf).unwrap_err().kind(),
                 ErrorKind::LimitExceeded
             );
         }
@@ -5342,7 +5251,7 @@ mod fuzz_tests {
         book.fonts.insert("f.ttf".to_string(), font);
         // `Book` fields are private to the crate, so a test here builds
         // the book directly instead of opening a file; the engine never
-        // saw it through `open_book`.
+        // saw it through `open`.
         let mut engine = Engine::new();
         assert!(engine.font_aliases.is_empty());
         engine.layout(&book, &LayoutSettings::default()).unwrap();
@@ -5419,7 +5328,7 @@ mod fuzz_tests {
             .expect("本の字体で組める");
         assert_eq!(format!("{chapter:?}"), format!("{whole:?}"));
 
-        // 先に字体を登録しておいた `Engine`（`Engine::open_bytes` が本を開くときの状態）と、同じページ列になる。
+        // 先に字体を登録しておいた `Engine` と、同じページ列になる。
         let mut registered = engine_without_fonts();
         registered.ensure_book_fonts(&book);
         let pages = registered.layout(&book, &settings).unwrap();
@@ -5529,7 +5438,7 @@ mod fuzz_tests {
             mutate(&mut rng, &mut data);
             std::fs::write(&path, &data).unwrap();
             // Ok or Err are both fine; panic/hang is not.
-            if let Ok(book) = engine.open_book(&path) {
+            if let Ok(book) = crate::open(&path) {
                 let _ = engine.layout(&book, &LayoutSettings::default()).unwrap();
             }
         }
@@ -5537,7 +5446,7 @@ mod fuzz_tests {
         for _ in 0..50 {
             let data: Vec<u8> = (0..rng.below(4096)).map(|_| rng.next() as u8).collect();
             std::fs::write(&path, &data).unwrap();
-            let _ = engine.open_book(&path);
+            let _ = crate::open(&path);
         }
         let _ = std::fs::remove_file(path);
     }
@@ -5696,7 +5605,7 @@ mod fuzz_tests {
             // Truncations at a spread of lengths.
             for keep in (0..=seed.len()).step_by((seed.len() / 16).max(1)) {
                 std::fs::write(&path, &seed[..keep]).unwrap();
-                if let Ok(book) = engine.open_book(&path) {
+                if let Ok(book) = crate::open(&path) {
                     assert!(book.chapters.len() <= 5_000);
                     let _ = engine.layout(&book, &settings).unwrap();
                 }
@@ -5705,7 +5614,7 @@ mod fuzz_tests {
                 let mut data = seed.clone();
                 mutate(&mut rng, &mut data);
                 std::fs::write(&path, &data).unwrap();
-                match engine.open_book(&path) {
+                match crate::open(&path) {
                     Ok(book) => {
                         assert!(book.chapters.len() <= 5_000);
                         let pages = engine.layout(&book, &settings).unwrap();
@@ -6596,7 +6505,7 @@ mod coverage_tests {
 
         let mut engine = Engine::new();
         book::fault::arm("open");
-        let opened = engine.open_book(&path);
+        let opened = crate::open(&path);
         book::fault::disarm();
         match opened {
             Err(e) if e.kind() == ErrorKind::Panicked => {
@@ -6607,7 +6516,7 @@ mod coverage_tests {
         let shown = format!("{}", book::Error::panicked("boom"));
         assert!(shown.contains("boom"));
 
-        let book = engine.open_book(&path).expect("opens once disarmed");
+        let book = crate::open(&path).expect("opens once disarmed");
         book::fault::arm("layout");
         let failed = engine.layout(&book, &LayoutSettings::default());
         book::fault::disarm();
