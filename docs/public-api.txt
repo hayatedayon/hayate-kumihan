@@ -28,7 +28,6 @@ Color | struct | { r: u8, g: u8, b: u8, a: u8 }
     .to_array:fn(self: Self) -> [u8; 4]
 DisplayItem | enum [non_exhaustive] | { Glyph(GlyphPlacement), Rect(RectPlacement), Image(ImagePlacement) }
     traits: Clone, Debug
-    .z_index:fn(self: &Self) -> i32
     .bounds:fn(self: &Self) -> Rect
     .effects:fn(self: &Self) -> &DisplayEffects
 Engine | struct | {  ..private }
@@ -101,7 +100,6 @@ GlyphPlacement | struct | {  ..private }
     .font:fn(self: &Self) -> FontId
     .glyph_id:fn(self: &Self) -> u16
     .font_size:fn(self: &Self) -> f32
-    .z_index:fn(self: &Self) -> i32
     .weight:fn(self: &Self) -> FontWeight
     .flags:fn(self: &Self) -> GlyphFlags
     .color:fn(self: &Self) -> Color
@@ -122,7 +120,7 @@ ImageHandle | struct | {  ..private }
     .height:fn(self: &Self) -> u32
     .id:fn(self: &Self) -> ImageId
     .decode:fn(self: &Self) -> Result<Arc<DecodedImage>>
-ImagePlacement | struct [non_exhaustive] | { rect: Rect, image: ImageHandle, meta: Option<Box<ImageMeta>>, intrinsic_width: u32, intrinsic_height: u32, corner_radius: f32, effects: Option<Arc<DisplayEffects>>, z_index: i32 }
+ImagePlacement | struct [non_exhaustive] | { rect: Rect, image: ImageHandle, meta: Option<Box<ImageMeta>>, intrinsic_width: u32, intrinsic_height: u32, corner_radius: f32, effects: Option<Arc<DisplayEffects>> ..private }
     traits: Clone, Debug
     .href:fn(self: &Self) -> Option<&str>
     .alt:fn(self: &Self) -> &str
@@ -167,6 +165,7 @@ Page | struct [non_exhaustive] | { width: f32, height: f32, items: Vec<DisplayIt
     .caret_offset_at_point:fn(self: &Self, x: f32, y: f32) -> Option<CharOffset>
     .rects_for_range:fn(self: &Self, start: CharOffset, end: CharOffset) -> Vec<Rect>
     .highlight_rects:fn(self: &Self, start: CharOffset, end: CharOffset, color: Color) -> Vec<RectPlacement>
+    .insert_behind_text:fn(self: &mut Self, rects: Vec<RectPlacement>)
     .apply_highlights:fn(self: &mut Self, highlights: &[Highlight])
     .images:fn(self: &Self) -> impl Iterator
     .image_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&ImagePlacement>
@@ -174,7 +173,7 @@ PageSide | enum | { Single, Left, Right }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
 Rect | struct | { x: f32, y: f32, width: f32, height: f32 }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
-RectPlacement | struct [non_exhaustive] | { rect: Rect, color: Color, corner_radii: [f32; 4], effects: Option<Arc<DisplayEffects>>, z_index: i32 }
+RectPlacement | struct [non_exhaustive] | { rect: Rect, color: Color, corner_radii: [f32; 4], effects: Option<Arc<DisplayEffects>> ..private }
     traits: Clone, Debug
     .effects:fn(self: &Self) -> &DisplayEffects
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
@@ -345,7 +344,6 @@ display::DisplayEffects | struct [non_exhaustive] | { shadow: Vec<Shadow>, trans
     .into_arc:fn(self: Self) -> Option<Arc<Self>>
 display::DisplayItem | enum [non_exhaustive] | { Glyph(GlyphPlacement), Rect(RectPlacement), Image(ImagePlacement) }
     traits: Clone, Debug
-    .z_index:fn(self: &Self) -> i32
     .bounds:fn(self: &Self) -> Rect
     .effects:fn(self: &Self) -> &DisplayEffects
 display::FilterFn | enum [non_exhaustive] | { Blur(f32), Brightness(f32), Contrast(f32), Grayscale(f32), Sepia(f32), Saturate(f32), HueRotate(f32), Invert(f32), Opacity(f32), DropShadow(Shadow) }
@@ -358,7 +356,6 @@ display::GlyphPlacement | struct | {  ..private }
     .font:fn(self: &Self) -> FontId
     .glyph_id:fn(self: &Self) -> u16
     .font_size:fn(self: &Self) -> f32
-    .z_index:fn(self: &Self) -> i32
     .weight:fn(self: &Self) -> FontWeight
     .flags:fn(self: &Self) -> GlyphFlags
     .color:fn(self: &Self) -> Color
@@ -388,7 +385,7 @@ display::ImageId | struct | (_)
     .get:fn(self: Self) -> u64
 display::ImageMeta | struct [non_exhaustive] | { href: Option<String>, alt: String, crop: Option<Rect> }
     traits: Clone, Debug, Default
-display::ImagePlacement | struct [non_exhaustive] | { rect: Rect, image: ImageHandle, meta: Option<Box<ImageMeta>>, intrinsic_width: u32, intrinsic_height: u32, corner_radius: f32, effects: Option<Arc<DisplayEffects>>, z_index: i32 }
+display::ImagePlacement | struct [non_exhaustive] | { rect: Rect, image: ImageHandle, meta: Option<Box<ImageMeta>>, intrinsic_width: u32, intrinsic_height: u32, corner_radius: f32, effects: Option<Arc<DisplayEffects>> ..private }
     traits: Clone, Debug
     .href:fn(self: &Self) -> Option<&str>
     .alt:fn(self: &Self) -> &str
@@ -414,6 +411,7 @@ display::Page | struct [non_exhaustive] | { width: f32, height: f32, items: Vec<
     .caret_offset_at_point:fn(self: &Self, x: f32, y: f32) -> Option<CharOffset>
     .rects_for_range:fn(self: &Self, start: CharOffset, end: CharOffset) -> Vec<Rect>
     .highlight_rects:fn(self: &Self, start: CharOffset, end: CharOffset, color: Color) -> Vec<RectPlacement>
+    .insert_behind_text:fn(self: &mut Self, rects: Vec<RectPlacement>)
     .apply_highlights:fn(self: &mut Self, highlights: &[Highlight])
     .images:fn(self: &Self) -> impl Iterator
     .image_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&ImagePlacement>
@@ -421,7 +419,7 @@ display::Point | struct | { x: f32, y: f32 }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
 display::Rect | struct | { x: f32, y: f32, width: f32, height: f32 }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
-display::RectPlacement | struct [non_exhaustive] | { rect: Rect, color: Color, corner_radii: [f32; 4], effects: Option<Arc<DisplayEffects>>, z_index: i32 }
+display::RectPlacement | struct [non_exhaustive] | { rect: Rect, color: Color, corner_radii: [f32; 4], effects: Option<Arc<DisplayEffects>> ..private }
     traits: Clone, Debug
     .effects:fn(self: &Self) -> &DisplayEffects
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects

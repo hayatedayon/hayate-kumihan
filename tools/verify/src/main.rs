@@ -2,13 +2,17 @@
 //!
 //! 本の入った場所を環境変数 `VERIFY_BOOKS` で渡す。本は読むだけで、公開しない。
 //! `VERIFY_MODE` が `h` または `v` のときは、書字方向を固定する。
-//! `VERIFY_FORMAT` が `v2` のときは、写し方を v2 にする（項目を `z_index` で安定に並べ替えてから書き、`z_index` は書かない）。
+//! `VERIFY_LAYOUT` が `flow`・`stacked` のときは章ごとのスクロール表示を、`fixed` のときは固定レイアウトの本を組む。
+//! 写し方は v2（項目は並びのまま書き、`z_index` と v1 の合成した `radius` は書かない）。
+//! 凍結した v2 の基準は、描く順を変える前のコードで、項目を `z_index` で安定に並べ替えて書いたもの。
 //!
 //! ```text
 //! verify snapshot <dir>    全ページの表示リストを <dir> に書く（基準を取る）
 //! verify compare <dir>     今の組版を <dir> の基準と比べる（違えば終了コード 1）
 //! verify pagesum <out.tsv> ページごとの範囲・項目数・ハッシュの表を書く
 //! verify pixsum <out.tsv>  ページごとの画素のハッシュの表を書く
+//! verify makefixed <dir>   固定レイアウトの合成の本を <dir> に書く（`VERIFY_LAYOUT=fixed` で組む）
+//! verify makescroll <dir>  スクロール表示の確かめに使う合成の本を <dir> に書く（`VERIFY_LAYOUT=flow`・`stacked` で組む）
 //! verify pagedetail <本のファイル名> <章:開始,...> <out.txt>  指定したページの字を 1 行ずつ書く
 //! ```
 
@@ -21,7 +25,8 @@ use hayate_kumihan::display::{
     GlyphOrientation, GlyphPlacement, GlyphRole, Gradient, GradientKind, ImageMeta, ImagePlacement,
     LinkArea, LinkTarget, Page, RectPlacement, Shadow, Transform,
 };
-use hayate_kumihan::{Engine, LayoutSettings, NonLinear, PageSide, WritingMode};
+use hayate_kumihan::fixed_layout::fixed_layout_spreads;
+use hayate_kumihan::{Engine, LayoutSettings, NonLinear, PageSide, ScrollMode, WritingMode};
 
 /// 本の入った場所。環境変数で必ず渡す（道具の中に既定の場所は持たない）。
 fn books_dir() -> String {
@@ -86,12 +91,70 @@ fn list_books() -> Vec<PathBuf> {
     paths
 }
 
+/// 何を組んで比べるかを `VERIFY_LAYOUT` で選ぶ。
+/// `pages`（既定）はページ割り、`flow`・`stacked` は章ごとのスクロール表示、
+/// `fixed` は固定レイアウトの本の見開きと 1 ページずつ。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayoutKind {
+    Pages,
+    Flow,
+    Stacked,
+    Fixed,
+}
+
+fn layout_kind() -> LayoutKind {
+    match std::env::var("VERIFY_LAYOUT").as_deref() {
+        Ok("flow") => LayoutKind::Flow,
+        Ok("stacked") => LayoutKind::Stacked,
+        Ok("fixed") => LayoutKind::Fixed,
+        _ => LayoutKind::Pages,
+    }
+}
+
+/// 固定レイアウトの確かめで使う、見る枠の大きさ。
+const FIXED_VIEWPORT: (f32, f32) = (1000.0, 1400.0);
+
 /// 本を開いて組み、警告があれば `Err` で返す。
 fn layout_book(path: &Path) -> Result<(Engine, Vec<Page>), String> {
     let mut engine = Engine::new();
     let book = engine.open_book(path).expect("本を開く");
     let settings = verify_settings();
-    let pages = engine.layout(&book, &settings).expect("組む");
+    let pages = match layout_kind() {
+        LayoutKind::Pages => engine.layout(&book, &settings).expect("組む"),
+        LayoutKind::Flow | LayoutKind::Stacked => {
+            let mode = if layout_kind() == LayoutKind::Flow {
+                ScrollMode::Flow
+            } else {
+                ScrollMode::Stacked
+            };
+            (0..book.chapters.len())
+                .map(|chapter| {
+                    engine
+                        .layout_chapter_scroll(&book, chapter, &settings, mode)
+                        .expect("スクロールで組む")
+                })
+                .collect()
+        }
+        LayoutKind::Fixed => {
+            let (w, h) = FIXED_VIEWPORT;
+            let mut pages = Vec::new();
+            for spread in fixed_layout_spreads(&book, w, h, true) {
+                pages.push(
+                    engine
+                        .fixed_layout_spread_page_typeset(&book, &spread, w, h, &settings)
+                        .expect("見開きを組む"),
+                );
+            }
+            for index in 0..book.fixed_layout_pages.len() {
+                pages.extend(
+                    engine
+                        .fixed_layout_single_page_typeset(&book, index, w, h, &settings)
+                        .expect("1 ページを組む"),
+                );
+            }
+            pages
+        }
+    };
     let warnings = engine.take_layout_warnings();
     if warnings.is_empty() {
         Ok((engine, pages))
@@ -116,9 +179,6 @@ impl<W: Write> BinWriter<W> {
         self.w.write_all(&v.to_le_bytes()).unwrap();
     }
     fn u32(&mut self, v: u32) {
-        self.w.write_all(&v.to_le_bytes()).unwrap();
-    }
-    fn i32(&mut self, v: i32) {
         self.w.write_all(&v.to_le_bytes()).unwrap();
     }
     fn u64(&mut self, v: u64) {
@@ -384,7 +444,7 @@ fn write_effects<W: Write>(bw: &mut BinWriter<W>, e: &DisplayEffects) {
     }
 }
 
-fn write_glyph<W: Write>(bw: &mut BinWriter<W>, g: &GlyphPlacement, v2: bool) {
+fn write_glyph<W: Write>(bw: &mut BinWriter<W>, g: &GlyphPlacement) {
     let cell = g.cell();
     let range = g.text_range();
     bw.str(&format!("{:?}", g.font()));
@@ -395,9 +455,6 @@ fn write_glyph<W: Write>(bw: &mut BinWriter<W>, g: &GlyphPlacement, v2: bool) {
     bw.f32(cell.height);
     bw.f32(g.font_size());
     bw.u32(range.start.get() as u32);
-    if !v2 {
-        bw.i32(g.z_index());
-    }
     bw.rgba(g.color());
     bw.u32(g.source_char() as u32);
     bw.u32(g.flags().bits());
@@ -408,24 +465,16 @@ fn write_glyph<W: Write>(bw: &mut BinWriter<W>, g: &GlyphPlacement, v2: bool) {
     bw.bool(g.role() == GlyphRole::Annotation);
 }
 
-fn write_rect<W: Write>(bw: &mut BinWriter<W>, r: &RectPlacement, v2: bool) {
+fn write_rect<W: Write>(bw: &mut BinWriter<W>, r: &RectPlacement) {
     bw.f32(r.rect.x);
     bw.f32(r.rect.y);
     bw.f32(r.rect.width);
     bw.f32(r.rect.height);
     bw.rgba(r.color);
-    if !v2 {
-        // v1 の `radius`（四隅が同じときの値）は、四隅の値から作る。
-        let [a, b, c, d] = r.corner_radii;
-        bw.f32(if a == b && b == c && c == d { a } else { 0.0 });
-    }
     for &rad in &r.corner_radii {
         bw.f32(rad);
     }
     write_effects(bw, r.effects());
-    if !v2 {
-        bw.i32(r.z_index);
-    }
 }
 
 fn write_image_meta<W: Write>(bw: &mut BinWriter<W>, m: Option<&ImageMeta>) {
@@ -448,7 +497,7 @@ fn write_image_meta<W: Write>(bw: &mut BinWriter<W>, m: Option<&ImageMeta>) {
     }
 }
 
-fn write_image<W: Write>(bw: &mut BinWriter<W>, img: &ImagePlacement, v2: bool) {
+fn write_image<W: Write>(bw: &mut BinWriter<W>, img: &ImagePlacement) {
     bw.f32(img.rect.x);
     bw.f32(img.rect.y);
     bw.f32(img.rect.width);
@@ -459,9 +508,6 @@ fn write_image<W: Write>(bw: &mut BinWriter<W>, img: &ImagePlacement, v2: bool) 
     bw.u32(img.intrinsic_height);
     bw.f32(img.corner_radius);
     write_effects(bw, img.effects());
-    if !v2 {
-        bw.i32(img.z_index);
-    }
 }
 
 fn write_link<W: Write>(bw: &mut BinWriter<W>, l: &LinkArea) {
@@ -488,18 +534,7 @@ fn write_link<W: Write>(bw: &mut BinWriter<W>, l: &LinkArea) {
     }
 }
 
-/// 写し方を `VERIFY_FORMAT` で選ぶ。`v2` のときは、項目を `z_index` で安定に並べ替えてから書き、
-/// `z_index` と v1 の合成した `radius` は書かない。それ以外は v1。
-fn is_v2() -> bool {
-    static V2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V2.get_or_init(|| std::env::var("VERIFY_FORMAT").as_deref() == Ok("v2"))
-}
-
 fn encode_page(page: &Page) -> Vec<u8> {
-    encode_page_as(page, is_v2())
-}
-
-fn encode_page_as(page: &Page, v2: bool) -> Vec<u8> {
     let mut buf = Vec::with_capacity(page.items.len() * 64 + 64);
     let mut bw = BinWriter { w: &mut buf };
     bw.f32(page.width);
@@ -520,23 +555,19 @@ fn encode_page_as(page: &Page, v2: bool) -> Vec<u8> {
         write_link(&mut bw, l);
     }
     bw.u64(page.items.len() as u64);
-    let mut items: Vec<&DisplayItem> = page.items.iter().collect();
-    if v2 {
-        items.sort_by_key(|item| item.z_index());
-    }
-    for item in items {
+    for item in &page.items {
         match item {
             DisplayItem::Glyph(g) => {
                 bw.u8(1);
-                write_glyph(&mut bw, g, v2);
+                write_glyph(&mut bw, g);
             }
             DisplayItem::Rect(r) => {
                 bw.u8(2);
-                write_rect(&mut bw, r, v2);
+                write_rect(&mut bw, r);
             }
             DisplayItem::Image(img) => {
                 bw.u8(3);
-                write_image(&mut bw, img, v2);
+                write_image(&mut bw, img);
             }
             _ => panic!("unknown variant"),
         }
@@ -773,6 +804,218 @@ fn pixsum(out: &Path) {
     }
 }
 
+// === 固定レイアウトの本を作る（外の本を使わず、描く順を確かめるための合成の本） ===
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in data {
+        a = (a + u32::from(x)) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+/// 縮めない（stored）の zlib で包んだ、`width` × `height` の RGBA の PNG。
+fn png(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
+    let mut raw = Vec::new();
+    for y in 0..height {
+        raw.push(0);
+        for x in 0..width {
+            let shade = ((x + y) % 4) as u8 * 16;
+            raw.extend_from_slice(&[
+                color[0].saturating_sub(shade),
+                color[1].saturating_sub(shade),
+                color[2].saturating_sub(shade),
+                color[3],
+            ]);
+        }
+    }
+    let mut z = vec![0x78, 0x01];
+    let mut chunks = raw.chunks(65535).peekable();
+    while let Some(chunk) = chunks.next() {
+        z.push(u8::from(chunks.peek().is_none()));
+        z.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+        z.extend_from_slice(&(!(chunk.len() as u16)).to_le_bytes());
+        z.extend_from_slice(chunk);
+    }
+    z.extend_from_slice(&adler32(&raw).to_be_bytes());
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    let mut chunk = |kind: &[u8; 4], data: &[u8]| {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend_from_slice(data);
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&crc32(&body).to_be_bytes());
+    };
+    let mut header = Vec::new();
+    header.extend_from_slice(&width.to_be_bytes());
+    header.extend_from_slice(&height.to_be_bytes());
+    header.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(b"IHDR", &header);
+    chunk(b"IDAT", &z);
+    chunk(b"IEND", &[]);
+    out
+}
+
+/// 縮めない（stored）ZIP を作る。
+fn stored_zip(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut directory = Vec::new();
+    for (name, data) in files {
+        let offset = out.len() as u32;
+        let crc = crc32(data);
+        let mut local = Vec::new();
+        local.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        local.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        local.extend_from_slice(&crc.to_le_bytes());
+        local.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        local.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        local.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        local.extend_from_slice(&[0, 0]);
+        local.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&local);
+        out.extend_from_slice(data);
+        let mut entry = Vec::new();
+        entry.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        entry.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        entry.extend_from_slice(&crc.to_le_bytes());
+        entry.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        entry.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        entry.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        entry.extend_from_slice(&[0; 12]);
+        entry.extend_from_slice(&offset.to_le_bytes());
+        entry.extend_from_slice(name.as_bytes());
+        directory.extend_from_slice(&entry);
+    }
+    let start = out.len() as u32;
+    out.extend_from_slice(&directory);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(directory.len() as u32).to_le_bytes());
+    out.extend_from_slice(&start.to_le_bytes());
+    out.extend_from_slice(&[0, 0]);
+    out
+}
+
+/// 固定レイアウトの EPUB を 1 冊作る。画像だけのページと、`z-index` の違う箱・段落が
+/// 重なる文字のページ、右ページと左ページの対を含む。
+fn synthetic_fixed_epub() -> Vec<u8> {
+    let container = r#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#;
+    let opf = r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:title>固定レイアウトの確かめ</dc:title><dc:language>ja</dc:language>
+<meta property="rendition:layout">pre-paginated</meta>
+<meta property="rendition:viewport">width=600, height=800</meta>
+</metadata>
+<manifest>
+<item id="p1" href="p1.xhtml" media-type="application/xhtml+xml"/>
+<item id="p2" href="p2.xhtml" media-type="application/xhtml+xml"/>
+<item id="p3" href="p3.xhtml" media-type="application/xhtml+xml"/>
+<item id="a" href="img/a.png" media-type="image/png"/>
+<item id="b" href="img/b.png" media-type="image/png"/>
+</manifest>
+<spine page-progression-direction="rtl">
+<itemref idref="p1"/>
+<itemref idref="p2" properties="rendition:page-spread-right"/>
+<itemref idref="p3" properties="rendition:page-spread-left"/>
+</spine>
+</package>"#;
+    let head = r#"<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><meta name="viewport" content="width=600, height=800"/><title>t</title></head>"#;
+    let p1 = format!(
+        r#"{head}<body><img src="img/a.png" style="width:600px;height:800px"/></body></html>"#
+    );
+    let p2 = format!(
+        r#"{head}<body><div style="background:#cde;z-index:-1;padding:8px;position:relative">うしろの箱</div><p style="position:relative;z-index:3;background:#fdd">前の段落です。</p><p>本文は、描く順を確かめるための短い文である。</p><div style="position:relative;z-index:1;background:#dfd">間の箱</div><div style="position:relative;z-index:2;background:#ddf;margin-top:-20px">手前の箱</div></body></html>"#
+    );
+    let p3 = format!(
+        r#"{head}<body><p>三ページ目の本文。</p><img src="img/a.png" style="width:300px;height:300px"/></body></html>"#
+    );
+    stored_zip(&[
+        ("mimetype", b"application/epub+zip".to_vec()),
+        ("META-INF/container.xml", container.as_bytes().to_vec()),
+        ("content.opf", opf.as_bytes().to_vec()),
+        ("p1.xhtml", p1.into_bytes()),
+        ("p2.xhtml", p2.into_bytes()),
+        ("p3.xhtml", p3.into_bytes()),
+        ("img/a.png", png(24, 32, [200, 120, 80, 255])),
+        ("img/b.png", png(16, 16, [60, 120, 200, 255])),
+    ])
+}
+
+fn make_fixed(dir: &Path) {
+    fs::create_dir_all(dir).expect("フォルダを作る");
+    fs::write(dir.join("fixed-synthetic.epub"), synthetic_fixed_epub()).expect("本を書く");
+}
+
+/// スクロール表示の確かめに使う、`z-index` の違う段落が章をまたいで並ぶ合成の EPUB。
+/// 帯をつなげて 1 枚にしたとき、帯ごとでなく全体で並べ替えないと順が変わる。
+fn synthetic_scroll_epub() -> Vec<u8> {
+    let container = r#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#;
+    let opf = r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:title>スクロールの確かめ</dc:title><dc:language>ja</dc:language>
+</metadata>
+<manifest>
+<item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>
+<item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/>
+</manifest>
+<spine>
+<itemref idref="c1"/>
+<itemref idref="c2"/>
+</spine>
+</package>"#;
+    let chapter = |tag: &str| {
+        let mut body = String::new();
+        for i in 0..60 {
+            let z = [5, -2, 0, 3, 1][i % 5];
+            let color = ["#fdd", "#dfd", "#ddf", "#ffd", "#dff"][i % 5];
+            body.push_str(&format!(
+                r#"<p style="position:relative;z-index:{z};background:{color}">{tag}の{i}番目の段落です。重なる順を確かめるために、少し長めの文を置いておきます。</p>"#
+            ));
+        }
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>t</title></head><body>{body}</body></html>"#
+        )
+    };
+    stored_zip(&[
+        ("mimetype", b"application/epub+zip".to_vec()),
+        ("META-INF/container.xml", container.as_bytes().to_vec()),
+        ("content.opf", opf.as_bytes().to_vec()),
+        ("c1.xhtml", chapter("前の章").into_bytes()),
+        ("c2.xhtml", chapter("後の章").into_bytes()),
+    ])
+}
+
+fn make_scroll(dir: &Path) {
+    fs::create_dir_all(dir).expect("フォルダを作る");
+    fs::write(dir.join("scroll-synthetic.epub"), synthetic_scroll_epub()).expect("本を書く");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let arg = |i: usize| args.get(i).unwrap_or_else(|| usage());
@@ -785,13 +1028,15 @@ fn main() {
         }
         Some("pagesum") => pagesum(Path::new(arg(2))),
         Some("pixsum") => pixsum(Path::new(arg(2))),
+        Some("makescroll") => make_scroll(Path::new(arg(2))),
+        Some("makefixed") => make_fixed(Path::new(arg(2))),
         Some("pagedetail") => pagedetail(arg(2), arg(3), Path::new(arg(4))),
         _ => usage(),
     }
 }
 
 fn usage() -> ! {
-    eprintln!("使い方: verify <snapshot DIR | compare DIR | pagesum OUT | pixsum OUT | pagedetail 本 章:開始,... OUT>（本の場所は VERIFY_BOOKS）");
+    eprintln!("使い方: verify <snapshot DIR | compare DIR | pagesum OUT | pixsum OUT | makefixed DIR | makescroll DIR | pagedetail 本 章:開始,... OUT>（本の場所は VERIFY_BOOKS）");
     std::process::exit(2);
 }
 
@@ -831,22 +1076,39 @@ mod tests {
         }
     }
 
+    /// 合成した固定レイアウトの本の文字のページで、`z-index` の違う箱が、値の小さい順に並ぶこと。
     #[test]
-    fn v2_sorts_items_by_z_index_and_leaves_it_out() {
-        let rect = |x: f32, z: i32| {
-            let mut r = RectPlacement::new(x, 0.0, 10.0, 10.0, hayate_kumihan::Color::BLACK);
-            r.z_index = z;
-            DisplayItem::Rect(r)
+    fn the_synthetic_fixed_book_paints_boxes_in_z_index_order() {
+        let dir = std::env::temp_dir().join(format!("kumihan-verify-fixed-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("fixed.epub");
+        fs::write(&file, synthetic_fixed_epub()).unwrap();
+        let mut engine = Engine::new();
+        let font = engine.load_user_font_bytes(TEST_FONT).expect("字体を読む");
+        let book = engine.open_book(&file).expect("本を開く");
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(book.fixed_layout);
+        assert_eq!(book.fixed_layout_pages.len(), 3);
+        let mut settings = verify_settings();
+        settings.font_family = font.families[0].clone();
+        let page = engine
+            .fixed_layout_single_page_typeset(&book, 1, 1000.0, 1400.0, &settings)
+            .expect("組む")
+            .expect("ページがある");
+        // 文書の中では、うしろ（-1）・前（3）・間（1）・手前（2）の順に書いてある。
+        let position = |rgb: [u8; 3]| {
+            page.items
+                .iter()
+                .position(|item| matches!(item, DisplayItem::Rect(r) if [r.color.r, r.color.g, r.color.b] == rgb))
+                .expect("箱がある")
         };
-        let mut a = Page::new(100.0, 100.0);
-        a.items = vec![rect(1.0, 2), rect(2.0, 0), rect(3.0, 2), rect(4.0, 0)];
-        let mut b = Page::new(100.0, 100.0);
-        b.items = vec![rect(2.0, 5), rect(4.0, 5), rect(1.0, 6), rect(3.0, 6)];
-        assert_eq!(encode_page_as(&a, true), encode_page_as(&b, true));
-        assert_ne!(encode_page_as(&a, false), encode_page_as(&b, false));
-        let mut c = Page::new(100.0, 100.0);
-        c.items = vec![rect(4.0, 0), rect(2.0, 0), rect(1.0, 2), rect(3.0, 2)];
-        assert_ne!(encode_page_as(&a, true), encode_page_as(&c, true));
+        let (back, between, front, top) = (
+            position([0xcc, 0xdd, 0xee]),
+            position([0xdd, 0xff, 0xdd]),
+            position([0xdd, 0xdd, 0xff]),
+            position([0xff, 0xdd, 0xdd]),
+        );
+        assert!(back < between && between < front && front < top);
     }
 
     #[test]

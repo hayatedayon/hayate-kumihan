@@ -143,10 +143,9 @@ impl Renderer {
             None => tiny_skia::Color::WHITE,
         });
         self.effect_pixels = 0;
-        let mut order: Vec<usize> = (0..page.items.len()).collect();
-        order.sort_by_key(|&i| page.items[i].z_index());
-        for i in order {
-            self.draw_item(fonts, pixmap, &page.items[i]);
+        // `page.items` is already in painting order.
+        for item in &page.items {
+            self.draw_item(fonts, pixmap, item);
         }
     }
 

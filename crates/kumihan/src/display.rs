@@ -19,7 +19,11 @@ pub struct Page {
     pub width: f32,
     /// Height of the page in page units.
     pub height: f32,
-    /// What to draw, in painting order (see [`DisplayItem::z_index`] for stacking).
+    /// What to draw, in painting order: draw them from first to last, so the
+    /// last item is on top. Hit testing ([`Page::image_at_point`]) goes the
+    /// other way and finds the topmost item first. The order already
+    /// includes the `z-index` of the book's styles, so there is nothing for
+    /// a renderer to sort.
     pub items: Vec<DisplayItem>,
     /// Link hit rectangles on this page (one per line segment of a
     /// link; a link wrapping across columns/rows yields several).
@@ -247,8 +251,8 @@ impl Page {
     }
 
     /// Background rectangles for a highlight/marker over the char
-    /// range, ready to insert at the front of `items` (behind the
-    /// glyphs) or to draw as an overlay.
+    /// range, ready for [`Page::insert_behind_text`] (behind the glyphs)
+    /// or to draw as an overlay.
     pub fn highlight_rects(
         &self,
         start: CharOffset,
@@ -261,24 +265,67 @@ impl Page {
             .collect()
     }
 
+    /// Insert rectangles behind the text of this page. Each rectangle goes
+    /// just before the first glyph it covers (a glyph whose cell centre lies
+    /// inside it), so it paints over the backgrounds laid out before that
+    /// glyph and under the glyph. A rectangle that covers no glyph goes
+    /// before the first glyph of the page, or at the end of the items when
+    /// the page has no glyph. Rectangles that end up in front of the same
+    /// glyph keep the order they were given in. The page's own items keep
+    /// their order, so inserting nothing leaves `items` unchanged.
+    pub fn insert_behind_text(&mut self, rects: Vec<RectPlacement>) {
+        for rect in rects {
+            let area = rect.rect;
+            let covers = |glyph: &GlyphPlacement| {
+                let cell = glyph.cell();
+                let (cx, cy) = (cell.x + cell.width / 2.0, cell.y + cell.height / 2.0);
+                cx >= area.x
+                    && cx <= area.x + area.width
+                    && cy >= area.y
+                    && cy <= area.y + area.height
+            };
+            let glyph_at = |covering: bool| {
+                self.items.iter().position(|item| match item {
+                    DisplayItem::Glyph(glyph) => !covering || covers(glyph),
+                    _ => false,
+                })
+            };
+            let index = glyph_at(true)
+                .or_else(|| glyph_at(false))
+                .unwrap_or(self.items.len());
+            self.items.insert(index, DisplayItem::Rect(rect));
+        }
+    }
+
     /// Draw highlights (search hits, markers) as background rectangles
-    /// behind the glyphs of this page. Only the highlights of this page's
+    /// behind the glyphs of this page, with
+    /// [`Page::insert_behind_text`]. Only the highlights of this page's
     /// chapter are used. Call it on a page you got from the engine; the
     /// page boundaries do not change.
     pub fn apply_highlights(&mut self, highlights: &[crate::Highlight]) {
-        let mut rects: Vec<DisplayItem> = Vec::new();
+        let mut rects: Vec<RectPlacement> = Vec::new();
         for highlight in highlights {
             if highlight.chapter_index == self.chapter_index {
-                rects.extend(
-                    self.highlight_rects(highlight.char_start, highlight.char_end, highlight.color)
-                        .into_iter()
-                        .map(DisplayItem::Rect),
-                );
+                rects.extend(self.highlight_rects(
+                    highlight.char_start,
+                    highlight.char_end,
+                    highlight.color,
+                ));
             }
         }
-        if !rects.is_empty() {
-            rects.append(&mut self.items);
-            self.items = rects;
+        self.insert_behind_text(rects);
+    }
+
+    /// Put the items in painting order: a stable sort by `z-index`, so items
+    /// with the same value keep the order they were laid out in. The engine
+    /// calls this once on every page it hands out, after the page is composed.
+    pub(crate) fn sort_by_paint_order(&mut self) {
+        if !self
+            .items
+            .windows(2)
+            .all(|w| w[0].z_index() <= w[1].z_index())
+        {
+            self.items.sort_by_key(DisplayItem::z_index);
         }
     }
 
@@ -423,7 +470,8 @@ pub struct GlyphPlacement {
     /// emphasis marks carry their base character's offset.
     /// Chapters are capped far below `u32::MAX` chars.
     pub(crate) char_offset: u32,
-    /// `z-index` stacking order within the page (stable).
+    /// `z-index` stacking order, used only while a page is composed: the
+    /// items of a finished page are already in painting order.
     pub(crate) z_index: i32,
     /// Text color, RGBA 0..=255 per channel.
     pub(crate) color: Color,
@@ -463,11 +511,6 @@ impl GlyphPlacement {
     /// Font size in page units.
     pub fn font_size(&self) -> f32 {
         self.font_size
-    }
-
-    /// Paint order among the items of a page: a higher value paints later.
-    pub fn z_index(&self) -> i32 {
-        self.z_index
     }
 
     /// The weight to draw with (the `wght` axis of a variable font).
@@ -744,8 +787,9 @@ pub struct RectPlacement {
     /// Shared decorations (gradient/shadow/transform/clip/
     /// filter/blend/mask/backdrop); `None` for a plain box.
     pub effects: Option<Arc<DisplayEffects>>,
-    /// `z-index` stacking order within the page (stable).
-    pub z_index: i32,
+    /// `z-index` stacking order, used only while a page is composed: the
+    /// items of a finished page are already in painting order.
+    pub(crate) z_index: i32,
 }
 
 impl RectPlacement {
@@ -807,8 +851,9 @@ pub struct ImagePlacement {
     /// Shared decorations (shadow/transform/clip/filter/blend/
     /// mask/backdrop); `None` for a plain image.
     pub effects: Option<Arc<DisplayEffects>>,
-    /// `z-index` stacking order within the page (stable).
-    pub z_index: i32,
+    /// `z-index` stacking order, used only while a page is composed: the
+    /// items of a finished page are already in painting order.
+    pub(crate) z_index: i32,
 }
 
 /// Boxed per-image metadata (see [`ImagePlacement::meta`]).
@@ -1423,8 +1468,8 @@ impl FilterFn {
 }
 
 impl DisplayItem {
-    /// `z-index` stacking order of the item within the page.
-    pub fn z_index(&self) -> i32 {
+    /// `z-index` stacking order of the item, used while a page is composed.
+    pub(crate) fn z_index(&self) -> i32 {
         match self {
             DisplayItem::Glyph(g) => g.z_index,
             DisplayItem::Rect(r) => r.z_index,
@@ -1465,5 +1510,61 @@ mod tests {
         assert!(std::mem::size_of::<RectPlacement>() <= 64);
         assert!(std::mem::size_of::<ImagePlacement>() <= 64);
         assert!(std::mem::size_of::<DisplayItem>() <= 72);
+    }
+
+    fn image(x: f32, y: f32, z_index: i32, tag: u8) -> ImagePlacement {
+        let pixels = Arc::new(DecodedImage::new(1, 1, vec![tag; 4]));
+        let handle = ImageHandle::from_decoded(ImageId::of_bytes(&[tag]), pixels);
+        ImagePlacement {
+            rect: Rect {
+                x,
+                y,
+                width: 20.0,
+                height: 20.0,
+            },
+            intrinsic_width: 1,
+            intrinsic_height: 1,
+            image: handle,
+            meta: None,
+            corner_radius: 0.0,
+            effects: None,
+            z_index,
+        }
+    }
+
+    /// 重なる画像では、`items` の後ろ（上に描かれるもの）に当たる。
+    #[test]
+    fn a_point_on_overlapping_images_hits_the_one_painted_on_top() {
+        let mut page = Page::new(100.0, 100.0);
+        page.items = vec![
+            DisplayItem::Image(image(0.0, 0.0, 0, 1)),
+            DisplayItem::Image(image(10.0, 10.0, 0, 2)),
+        ];
+        let id = |p: &Page, x, y| p.image_at_point(x, y).map(|i| i.image.id());
+        let (below, above) = (ImageId::of_bytes(&[1]), ImageId::of_bytes(&[2]));
+        assert_eq!(id(&page, 15.0, 15.0), Some(above));
+        assert_eq!(id(&page, 5.0, 5.0), Some(below));
+        assert_eq!(id(&page, 25.0, 25.0), Some(above));
+        assert_eq!(id(&page, 50.0, 50.0), None);
+    }
+
+    /// 描く順は `z_index` の小さい順で、同じ値は組んだ順のまま。
+    #[test]
+    fn sorting_by_paint_order_is_stable() {
+        let mut page = Page::new(100.0, 100.0);
+        let order = [(0.0, 2), (1.0, 0), (2.0, 2), (3.0, -1), (4.0, 0)];
+        page.items = order
+            .iter()
+            .map(|&(x, z)| DisplayItem::Image(image(x, 0.0, z, 9)))
+            .collect();
+        page.sort_by_paint_order();
+        let xs: Vec<f32> = page.items.iter().map(|i| i.bounds().x).collect();
+        assert_eq!(xs, vec![3.0, 1.0, 4.0, 0.0, 2.0]);
+        // もう並んでいれば何も動かさない。
+        page.sort_by_paint_order();
+        assert_eq!(
+            page.items.iter().map(|i| i.bounds().x).collect::<Vec<_>>(),
+            xs
+        );
     }
 }
