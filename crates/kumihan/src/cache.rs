@@ -16,7 +16,7 @@
 
 use crate::book::Book;
 use crate::display::Page;
-use crate::location::CharOffset;
+use crate::location::{BookPosition, CharOffset};
 use crate::{Color, LayoutSettings, NonLinear, PageSide, WritingMode};
 
 /// Version of the serialised form, of the keys it holds and of the pages
@@ -314,8 +314,8 @@ impl PaginationCache {
                 .take(MAX_CACHED_PAGES)
                 .map(|p| CachedPage {
                     chapter_index: p.chapter_index,
-                    char_start: CharOffset(p.char_start.get()),
-                    char_end: CharOffset(p.char_end.get()),
+                    char_start: CharOffset::new(p.char_start.get()),
+                    char_end: CharOffset::new(p.char_end.get()),
                     vertical: p.vertical,
                 })
                 .collect(),
@@ -342,24 +342,15 @@ impl PaginationCache {
         }
     }
 
-    /// Page index holding a position, from boundaries alone.
-    pub fn page_for_position(
-        &self,
-        chapter_index: usize,
-        char_offset: CharOffset,
-    ) -> Option<usize> {
-        self.pages
-            .iter()
-            .position(|p| {
-                p.chapter_index == chapter_index
-                    && char_offset >= p.char_start
-                    && (char_offset < p.char_end || p.char_end == p.char_start)
-            })
-            .or_else(|| {
-                self.pages
-                    .iter()
-                    .rposition(|p| p.chapter_index == chapter_index)
-            })
+    /// Page index holding a position, from boundaries alone. It gives the same
+    /// answer as [`BookPosition::page_in`] does for the pages these boundaries
+    /// were made from.
+    pub fn page_for_position(&self, position: BookPosition) -> Option<usize> {
+        position.page_among(
+            self.pages
+                .iter()
+                .map(|p| (p.chapter_index, p.char_start, p.char_end)),
+        )
     }
 
     /// Serialise to the line-based cache format.
@@ -436,8 +427,8 @@ impl PaginationCache {
             }
             pages.push(CachedPage {
                 chapter_index,
-                char_start: CharOffset(char_start),
-                char_end: CharOffset(char_end),
+                char_start: CharOffset::new(char_start),
+                char_end: CharOffset::new(char_end),
                 vertical,
             });
         }
@@ -687,8 +678,8 @@ mod tests {
             items: Vec::new(),
             links: Vec::new(),
             chapter_index: 0,
-            char_start: CharOffset(0),
-            char_end: CharOffset(2),
+            char_start: CharOffset::new(0),
+            char_end: CharOffset::new(2),
             vertical: true,
             background: None,
         }];
@@ -696,7 +687,10 @@ mod tests {
         let restored = PaginationCache::from_text(&cache.to_text()).unwrap();
         assert_eq!(restored, cache);
         assert!(restored.matches(&book, &settings));
-        assert_eq!(restored.page_for_position(0, CharOffset(1)), Some(0));
+        assert_eq!(
+            restored.page_for_position(BookPosition::new(0, CharOffset::new(1))),
+            Some(0)
+        );
         let other = LayoutSettings {
             font_size: 20.0,
             ..LayoutSettings::default()

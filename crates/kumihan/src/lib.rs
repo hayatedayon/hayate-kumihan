@@ -450,27 +450,18 @@ pub struct LoadedFont {
 pub struct Highlight {
     /// Chapter of the range.
     pub chapter_index: usize,
-    /// Offset of the first character.
-    pub char_start: CharOffset,
-    /// Offset after the last character.
-    pub char_end: CharOffset,
+    /// The highlighted characters of that chapter.
+    pub range: TextRange,
     /// RGBA; alpha below 255 blends over the page background.
     pub color: Color,
 }
 
 impl Highlight {
-    /// A highlight over the char range `char_start..char_end` of one
-    /// chapter, drawn in `color` (RGBA).
-    pub fn new(
-        chapter_index: usize,
-        char_start: CharOffset,
-        char_end: CharOffset,
-        color: Color,
-    ) -> Self {
+    /// A highlight over `range` of one chapter, drawn in `color` (RGBA).
+    pub fn new(chapter_index: usize, range: TextRange, color: Color) -> Self {
         Self {
             chapter_index,
-            char_start,
-            char_end,
+            range,
             color,
         }
     }
@@ -1848,34 +1839,6 @@ fn sfnt_checksum(data: &[u8]) -> u32 {
     sum
 }
 
-/// Find the page containing `char_offset` of `chapter_index`.
-/// Offsets before the first page of the chapter map to that page;
-/// offsets past the end map to its last page.
-pub fn page_for_offset(
-    pages: &[Page],
-    chapter_index: usize,
-    char_offset: CharOffset,
-) -> Option<usize> {
-    let mut first = None;
-    let mut last = None;
-    for (i, page) in pages.iter().enumerate() {
-        if page.chapter_index != chapter_index {
-            continue;
-        }
-        if first.is_none() {
-            first = Some(i);
-        }
-        last = Some(i);
-        if char_offset >= page.char_start && char_offset < page.char_end.max(page.char_start + 1) {
-            return Some(i);
-        }
-        if char_offset < page.char_start {
-            return Some(i);
-        }
-    }
-    last.or(first)
-}
-
 /// Merge strip pages into one trimmed continuous page.
 fn merge_scroll_pages(
     pages: Vec<Page>,
@@ -1890,8 +1853,8 @@ fn merge_scroll_pages(
         items: Vec::new(),
         links: Vec::new(),
         chapter_index,
-        char_start: CharOffset(0),
-        char_end: CharOffset(0),
+        char_start: CharOffset::new(0),
+        char_end: CharOffset::new(0),
         vertical,
         background: settings.background_color,
     };
@@ -1899,8 +1862,14 @@ fn merge_scroll_pages(
         return merged;
     }
     merged.background = pages[0].background.or(settings.background_color);
-    merged.char_start = pages.first().map(|p| p.char_start).unwrap_or(CharOffset(0));
-    merged.char_end = pages.last().map(|p| p.char_end).unwrap_or(CharOffset(0));
+    merged.char_start = pages
+        .first()
+        .map(|p| p.char_start)
+        .unwrap_or(CharOffset::new(0));
+    merged.char_end = pages
+        .last()
+        .map(|p| p.char_end)
+        .unwrap_or(CharOffset::new(0));
     let band = if vertical && !stacked {
         settings.page_width
     } else {
@@ -2083,7 +2052,7 @@ mod tests {
         );
         let hits = search_book(&book, "漢字", &SearchOptions::default()).unwrap_or_default();
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].char_offset, CharOffset(2));
+        assert_eq!(hits[0].position.char_offset, CharOffset::new(2));
         // Query whitespace matches a whitespace run in the text.
         assert_eq!(
             search_book(&book, "行 へ", &SearchOptions::default())
@@ -2200,12 +2169,12 @@ mod tests {
         let book = book_with("<html><body><p>海と海と海。</p></body></html>");
         let mut seen = Vec::new();
         let delivered = search_book_each(&book, "海", &SearchOptions::default(), &mut |hit| {
-            seen.push(hit.char_offset);
+            seen.push(hit.position.char_offset);
             seen.len() < 2
         })
         .unwrap();
         assert_eq!(delivered, 2);
-        assert_eq!(seen, vec![CharOffset(0), CharOffset(2)]);
+        assert_eq!(seen, vec![CharOffset::new(0), CharOffset::new(2)]);
         let opts = SearchOptions {
             max_hits: 1,
             ..Default::default()
@@ -2259,7 +2228,7 @@ mod tests {
         };
         let hits = search_book(&book, "abc", &opts).unwrap();
         assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].char_offset, CharOffset(0));
+        assert_eq!(hits[0].position.char_offset, CharOffset::new(0));
         assert_eq!(hits[0].char_len, 3);
     }
 
@@ -2303,24 +2272,39 @@ mod tests {
     }
 
     #[test]
-    fn page_for_offset_maps_into_chapter_pages() {
+    fn page_in_maps_into_chapter_pages() {
         let mk = |chapter_index, char_start, char_end| Page {
             width: 0.0,
             height: 0.0,
             items: Vec::new(),
             links: Vec::new(),
             chapter_index,
-            char_start: CharOffset(char_start),
-            char_end: CharOffset(char_end),
+            char_start: CharOffset::new(char_start),
+            char_end: CharOffset::new(char_end),
             vertical: true,
             background: None,
         };
         let pages = vec![mk(0, 0, 100), mk(0, 100, 200), mk(1, 0, 50)];
-        assert_eq!(page_for_offset(&pages, 0, CharOffset(0)), Some(0));
-        assert_eq!(page_for_offset(&pages, 0, CharOffset(150)), Some(1));
-        assert_eq!(page_for_offset(&pages, 0, CharOffset(999)), Some(1));
-        assert_eq!(page_for_offset(&pages, 1, CharOffset(10)), Some(2));
-        assert_eq!(page_for_offset(&pages, 2, CharOffset(0)), None);
+        assert_eq!(
+            BookPosition::new(0, CharOffset::new(0)).page_in(&pages),
+            Some(0)
+        );
+        assert_eq!(
+            BookPosition::new(0, CharOffset::new(150)).page_in(&pages),
+            Some(1)
+        );
+        assert_eq!(
+            BookPosition::new(0, CharOffset::new(999)).page_in(&pages),
+            Some(1)
+        );
+        assert_eq!(
+            BookPosition::new(1, CharOffset::new(10)).page_in(&pages),
+            Some(2)
+        );
+        assert_eq!(
+            BookPosition::new(2, CharOffset::new(0)).page_in(&pages),
+            None
+        );
     }
 }
 
@@ -2373,6 +2357,99 @@ mod layout_tests {
             font_size: 40.0,
             ..LayoutSettings::default()
         }
+    }
+
+    /// Every position of the book, from before the first chapter to past the
+    /// last one, found through both routes: the pages themselves and the
+    /// pagination cache made from them.
+    fn assert_both_routes_agree(book: &Book, pages: &[Page], settings: &LayoutSettings) {
+        let cache = crate::cache::PaginationCache::from_pages(book, settings, pages);
+        let chapters = pages.iter().map(|p| p.chapter_index).max().unwrap_or(0) + 2;
+        let longest = pages.iter().map(|p| p.char_end.get()).max().unwrap_or(0) + 3;
+        for chapter in 0..chapters {
+            for offset in 0..=longest {
+                let position = BookPosition::new(chapter, CharOffset::new(offset));
+                assert_eq!(
+                    position.page_in(pages),
+                    cache.page_for_position(position),
+                    "chapter {chapter}, offset {offset}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_pages_and_the_cache_find_the_same_page_for_every_position() {
+        let settings = small_settings();
+        let paragraphs: String = (0..40)
+            .map(|i| {
+                format!("<p>これは{i}番目の段落で、折り返しが起きるくらいの長さがあります。</p>")
+            })
+            .collect();
+        let html = format!(
+            "<html><body><h1>見出し</h1>{paragraphs}<img src=\"a.png\"/><p>画像の次の段落。</p></body></html>"
+        );
+        let mut book = Book::from_html(&html, "t").unwrap();
+        let href = book.chapters[0].href.clone();
+        let image_href = href
+            .rsplit_once('/')
+            .map_or("a.png".to_string(), |(dir, _)| format!("{dir}/a.png"));
+        book.insert_image(image_href, dot_png());
+        for vertical in [false, true] {
+            let settings = LayoutSettings {
+                writing_mode: Some(if vertical {
+                    WritingMode::Vertical
+                } else {
+                    WritingMode::Horizontal
+                }),
+                ..settings.clone()
+            };
+            let pages = Engine::new().layout(&book, &settings).unwrap();
+            assert!(pages.len() >= 3, "{} pages", pages.len());
+            assert!(
+                pages
+                    .iter()
+                    .any(|p| p.items.iter().any(|i| matches!(i, DisplayItem::Image(_)))),
+                "the book has a picture"
+            );
+            assert_both_routes_agree(&book, &pages, &settings);
+        }
+    }
+
+    #[test]
+    fn the_pages_and_the_cache_agree_on_chapter_ends_empty_pages_and_gaps() {
+        let settings = small_settings();
+        let book = Book::from_html("<html><body><p>あ</p></body></html>", "t").unwrap();
+        let page = |chapter_index: usize, start: usize, end: usize| {
+            let mut page = Page::new(100.0, 100.0);
+            page.chapter_index = chapter_index;
+            page.char_start = CharOffset::new(start);
+            page.char_end = CharOffset::new(end);
+            page
+        };
+        let pages = vec![
+            // a chapter whose first page is empty
+            page(0, 0, 0),
+            page(0, 0, 10),
+            // an empty page between two pages, and a gap before the next page
+            page(0, 10, 10),
+            page(0, 12, 20),
+            // an empty page where the chapter ends
+            page(0, 20, 20),
+            // a chapter that has only an empty page
+            page(1, 0, 0),
+            // a chapter with one page
+            page(2, 0, 5),
+        ];
+        assert_both_routes_agree(&book, &pages, &settings);
+        let found =
+            |chapter, offset| BookPosition::new(chapter, CharOffset::new(offset)).page_in(&pages);
+        assert_eq!(found(0, 0), Some(0));
+        assert_eq!(found(0, 10), Some(2));
+        assert_eq!(found(0, 11), Some(3));
+        assert_eq!(found(0, 999), Some(4));
+        assert_eq!(found(1, 3), Some(5));
+        assert_eq!(found(3, 0), None);
     }
 
     fn rects(page: &Page) -> Vec<RectPlacement> {
@@ -2458,9 +2535,9 @@ mod layout_tests {
             assert_eq!(after.char_offset, 5, "vertical={vertical}");
             let hits = search_book(&book, "後の", &SearchOptions::default()).unwrap();
             assert_eq!(hits.len(), 1);
-            assert_eq!(hits[0].char_offset, CharOffset(5));
+            assert_eq!(hits[0].position.char_offset, CharOffset::new(5));
             assert_eq!(
-                page_for_offset(&pages, 0, hits[0].char_offset),
+                hits[0].position.page_in(&pages),
                 Some(0),
                 "vertical={vertical}"
             );
@@ -2468,7 +2545,7 @@ mod layout_tests {
             assert_eq!(rects(&pages[0]).len(), 2, "vertical={vertical}");
             assert_eq!(
                 (pages[0].char_start, pages[0].char_end),
-                (CharOffset(0), CharOffset(9))
+                (CharOffset::new(0), CharOffset::new(9))
             );
         }
     }
@@ -2482,16 +2559,19 @@ mod layout_tests {
         assert_eq!(pages.len(), 2);
         assert_eq!(
             (pages[0].char_start, pages[0].char_end),
-            (CharOffset(0), CharOffset(1))
+            (CharOffset::new(0), CharOffset::new(1))
         );
         assert_eq!(rects(&pages[0]).len(), 0);
         // 2 ページ目は罫線から始まり、字は「後」だけ（区切りの改行の次）。
         assert_eq!(rects(&pages[1]).len(), 1);
         assert_eq!(
             (pages[1].char_start, pages[1].char_end),
-            (CharOffset(2), CharOffset(3))
+            (CharOffset::new(2), CharOffset::new(3))
         );
-        assert_eq!(page_for_offset(&pages, 0, CharOffset(2)), Some(1));
+        assert_eq!(
+            BookPosition::new(0, CharOffset::new(2)).page_in(&pages),
+            Some(1)
+        );
     }
 
     #[test]
@@ -2504,10 +2584,13 @@ mod layout_tests {
         assert!(glyphs(&pages[1]).is_empty());
         assert_eq!(pages[1].char_start, pages[1].char_end);
         // 字を探す位置は、罫線だけのページを飛ばして字のあるページに着く。
-        assert_eq!(page_for_offset(&pages, 0, CharOffset(2)), Some(2));
+        assert_eq!(
+            BookPosition::new(0, CharOffset::new(2)).page_in(&pages),
+            Some(2)
+        );
         assert_eq!(
             (pages[2].char_start, pages[2].char_end),
-            (CharOffset(2), CharOffset(3))
+            (CharOffset::new(2), CharOffset::new(3))
         );
     }
 
@@ -3242,7 +3325,7 @@ mod layout_tests {
         assert_eq!(pages.len(), 2);
         assert_eq!(pages[0].chapter_index, 0);
         assert_eq!(pages[1].chapter_index, 1);
-        assert_eq!(pages[1].char_start, CharOffset(0));
+        assert_eq!(pages[1].char_start, CharOffset::new(0));
     }
 
     #[test]
@@ -3653,20 +3736,33 @@ mod layout_tests {
         // bottom half: after it (vertical flow runs downwards).
         assert_eq!(
             page.caret_offset_at_point(third.x + 1.0, third.y + 1.0),
-            Some(CharOffset(third.char_offset as usize))
+            Some(CharOffset::new(third.char_offset as usize))
         );
         assert_eq!(
             page.caret_offset_at_point(third.x + 1.0, third.y + third.cell_h - 1.0),
-            Some(CharOffset(third.char_offset as usize + 1))
+            Some(CharOffset::new(third.char_offset as usize + 1))
         );
         // Rects for a 3-char range in one column merge into one.
-        let rects = page.rects_for_range(CharOffset(1), CharOffset(4));
+        let rects = page.rects_for_range(TextRange::new(CharOffset::new(1), CharOffset::new(4)));
         assert_eq!(rects.len(), 1);
         assert!(rects[0].height >= third.cell_h * 2.5);
-        assert_eq!(page.rects_for_range(CharOffset(4), CharOffset(4)).len(), 0);
-        assert_eq!(book.text_range(0, CharOffset(1), CharOffset(4)), "いうえ");
-        assert_eq!(book.text_range(0, CharOffset(4), CharOffset(1)), "いうえ");
-        assert_eq!(book.text_range(9, CharOffset(0), CharOffset(3)), "");
+        assert_eq!(
+            page.rects_for_range(TextRange::new(CharOffset::new(4), CharOffset::new(4)))
+                .len(),
+            0
+        );
+        assert_eq!(
+            book.text_range(0, TextRange::new(CharOffset::new(1), CharOffset::new(4))),
+            "いうえ"
+        );
+        assert_eq!(
+            book.text_range(0, TextRange::new(CharOffset::new(4), CharOffset::new(1))),
+            "いうえ"
+        );
+        assert_eq!(
+            book.text_range(9, TextRange::new(CharOffset::new(0), CharOffset::new(3))),
+            ""
+        );
     }
 
     #[test]
@@ -3682,9 +3778,8 @@ mod layout_tests {
             .iter()
             .map(|h| {
                 Highlight::new(
-                    h.chapter_index,
-                    h.char_offset,
-                    h.char_offset + h.char_len,
+                    h.position.chapter_index,
+                    TextRange::new(h.position.char_offset, h.position.char_offset + h.char_len),
                     Color::rgba(255, 235, 120, 255),
                 )
             })
@@ -3699,12 +3794,12 @@ mod layout_tests {
             let at = pages[0]
                 .items
                 .iter()
-                .position(|i| matches!(i, DisplayItem::Glyph(g) if g.char_offset as usize == hit.char_offset.get()))
+                .position(|i| matches!(i, DisplayItem::Glyph(g) if g.char_offset as usize == hit.position.char_offset.get()))
                 .unwrap();
             assert!(
                 matches!(&pages[0].items[at - 1], DisplayItem::Rect(r) if r.color == Color::rgba(255, 235, 120, 255)),
                 "ハイライトの矩形は {} 文字目の字の直前",
-                hit.char_offset
+                hit.position.char_offset
             );
         }
         let rects = pages[0]
@@ -3742,8 +3837,16 @@ mod layout_tests {
         let first = plain.chars().position(|c| c == '最').unwrap();
         let second = plain.chars().position(|c| c == '本').unwrap();
         page.apply_highlights(&[
-            Highlight::new(0, CharOffset(first), CharOffset(first + 2), yellow),
-            Highlight::new(0, CharOffset(second), CharOffset(second + 2), yellow),
+            Highlight::new(
+                0,
+                TextRange::new(CharOffset::new(first), CharOffset::new(first + 2)),
+                yellow,
+            ),
+            Highlight::new(
+                0,
+                TextRange::new(CharOffset::new(second), CharOffset::new(second + 2)),
+                yellow,
+            ),
         ]);
         let yellow_at: Vec<usize> = page
             .items
@@ -3786,8 +3889,7 @@ mod layout_tests {
         // 別の章のハイライトも使わない。
         page.apply_highlights(&[Highlight::new(
             3,
-            CharOffset(0),
-            CharOffset(2),
+            TextRange::new(CharOffset::new(0), CharOffset::new(2)),
             Color::rgba(1, 2, 3, 255),
         )]);
         page.insert_behind_text(Vec::new());
@@ -3913,7 +4015,7 @@ mod layout_tests {
             }
             // Plain-text offsets unchanged by the cell separator.
             assert_eq!(
-                book.text_range(0, CharOffset(0), CharOffset(3)),
+                book.text_range(0, TextRange::new(CharOffset::new(0), CharOffset::new(3))),
                 "時刻\u{3000}"
             );
         }
@@ -4657,7 +4759,7 @@ mod layout_tests {
             .layout_chapter_scroll(&book, 0, &settings, ScrollMode::Flow)
             .unwrap();
         assert!(scroll.vertical);
-        assert_eq!(scroll.char_start, CharOffset(0));
+        assert_eq!(scroll.char_start, CharOffset::new(0));
         assert!(scroll.char_end >= paged.last().unwrap().char_end);
         // Continuous strip: wider than one page, glyphs inside.
         assert!(scroll.width > settings.page_width, "{}", scroll.width);
@@ -5560,10 +5662,10 @@ mod linear_tests {
             .is_empty());
         let hits = search_book(&book, "注釈", &in_flow).unwrap();
         assert_eq!(hits.len(), 60);
-        assert!(hits.iter().all(|h| h.chapter_index == 1));
+        assert!(hits.iter().all(|h| h.position.chapter_index == 1));
         // Hits come in spine order across the whole book.
         let all = search_book(&book, "です", &in_flow).unwrap();
-        let chapters: Vec<usize> = all.iter().map(|h| h.chapter_index).collect();
+        let chapters: Vec<usize> = all.iter().map(|h| h.position.chapter_index).collect();
         assert!(chapters.windows(2).all(|w| w[0] <= w[1]));
         assert_eq!(all.len(), 240);
         assert_eq!(
@@ -5591,8 +5693,7 @@ mod linear_tests {
         for (page_index, page) in pages.iter().enumerate() {
             let progress = reading::reading_progress_with(
                 &book,
-                page.chapter_index,
-                page.char_start,
+                BookPosition::new(page.chapter_index, page.char_start),
                 Some(&pages),
                 NonLinear::InFlow,
             );
@@ -5605,8 +5706,7 @@ mod linear_tests {
         let all: usize = (0..4).map(chars).sum();
         let at_notes = reading::reading_progress_with(
             &book,
-            1,
-            CharOffset(10),
+            BookPosition::new(1, CharOffset::new(10)),
             Some(&pages),
             NonLinear::InFlow,
         );
@@ -5614,18 +5714,19 @@ mod linear_tests {
         assert_eq!(at_notes.chars_before, chars(0) + 10);
         let last = reading::reading_progress_with(
             &book,
-            3,
-            CharOffset(0),
+            BookPosition::new(3, CharOffset::new(0)),
             Some(&pages),
             NonLinear::InFlow,
         );
         assert_eq!(last.chars_before, chars(0) + chars(1) + chars(2));
         // The default counts the main flow only, and
         // `reading_progress` keeps doing so.
-        let default = reading::reading_progress(&book, 3, CharOffset(0), None);
+        let default =
+            reading::reading_progress(&book, BookPosition::new(3, CharOffset::new(0)), None);
         assert_eq!(default.total_chars, all - chars(1));
         assert_eq!(default.chars_before, chars(0) + chars(2));
-        let notes_default = reading::reading_progress(&book, 1, CharOffset(10), None);
+        let notes_default =
+            reading::reading_progress(&book, BookPosition::new(1, CharOffset::new(10)), None);
         assert_eq!(notes_default.chars_before, chars(0));
     }
 
@@ -6298,16 +6399,20 @@ mod coverage_tests {
         let _ = image_only_chapters(&book);
         #[cfg(feature = "epub")]
         {
-            let _ = cfi_for_position(&book, 0, CharOffset(1));
-            let _ = cfi_for_position_with_text_assertion(&book, 0, CharOffset(1), 3);
+            let _ = cfi_for_position(&book, BookPosition::new(0, CharOffset::new(1)));
+            let _ = cfi_for_position_with_text_assertion(
+                &book,
+                BookPosition::new(0, CharOffset::new(1)),
+                3,
+            );
             let _ = CfiRange {
                 start: BookPosition {
                     chapter_index: 0,
-                    char_offset: CharOffset(0),
+                    char_offset: CharOffset::new(0),
                 },
                 end: BookPosition {
                     chapter_index: 0,
-                    char_offset: CharOffset(2),
+                    char_offset: CharOffset::new(2),
                 },
             }
             .chapter_ranges(&book);
@@ -6315,10 +6420,15 @@ mod coverage_tests {
         let _ = accessibility_tree(&book, 0);
         let _ = ruby_readings(&book, 0);
         let _ = speech_segments(&book, 0);
-        let _ = page_excerpt(&book, 0, CharOffset(0));
-        let _ = bookmark_heading(&book, 0, CharOffset(0));
-        let _ = dictionary_context(&book, 0, CharOffset(0), CharOffset(2), 3);
-        let _ = dictionary_lookup(&book, 0, CharOffset(0), 3);
+        let _ = page_excerpt(&book, BookPosition::new(0, CharOffset::new(0)));
+        let _ = bookmark_heading(&book, BookPosition::new(0, CharOffset::new(0)));
+        let _ = dictionary_context(
+            &book,
+            0,
+            TextRange::new(CharOffset::new(0), CharOffset::new(2)),
+            3,
+        );
+        let _ = dictionary_lookup(&book, BookPosition::new(0, CharOffset::new(0)), 3);
         let _ = book_ssml(&book);
         let _ = chapter_ssml(&book, 0);
         let mut engine = Engine::new();

@@ -49,9 +49,7 @@ impl CfiRange {
     /// the range holds no characters.
     pub fn chapter_ranges(&self, book: &Book) -> Vec<(usize, TextRange)> {
         crate::book::guarded_default(|| {
-            let (start, end) = if (self.start.chapter_index, self.start.char_offset)
-                <= (self.end.chapter_index, self.end.char_offset)
-            {
+            let (start, end) = if self.start <= self.end {
                 (self.start, self.end)
             } else {
                 (self.end, self.start)
@@ -62,11 +60,11 @@ impl CfiRange {
                     continue;
                 };
                 let chapter_len =
-                    CharOffset(crate::book::chapter_plain_text(chapter).chars().count());
+                    CharOffset::new(crate::book::chapter_plain_text(chapter).chars().count());
                 let from = if chapter_index == start.chapter_index {
                     start.char_offset.min(chapter_len)
                 } else {
-                    CharOffset(0)
+                    CharOffset::new(0)
                 };
                 let to = if chapter_index == end.chapter_index {
                     end.char_offset.min(chapter_len)
@@ -88,15 +86,11 @@ const MAX_CFI_OFFSET: usize = 10_000_000;
 const MAX_DOM_DEPTH: usize = 256;
 const MAX_DOM_NODES: usize = 1_000_000;
 
-/// Generate the CFI for a chapter + char offset position.
+/// Generate the CFI for a position.
 /// Offsets past the chapter end clamp to the end.
-pub fn cfi_for_position(
-    book: &Book,
-    chapter_index: usize,
-    char_offset: CharOffset,
-) -> Option<String> {
+pub fn cfi_for_position(book: &Book, position: BookPosition) -> Option<String> {
     crate::book::guarded_default(|| {
-        let point = point_for_position(book, chapter_index, char_offset.get())?;
+        let point = point_for_position(book, position.chapter_index, position.char_offset.get())?;
         Some(format!("epubcfi({})", format_components(&point)))
     })
 }
@@ -109,11 +103,11 @@ pub fn cfi_for_position(
 /// excluded, matching this core's position model).
 pub fn cfi_for_position_with_text_assertion(
     book: &Book,
-    chapter_index: usize,
-    char_offset: CharOffset,
+    position: BookPosition,
     context_chars: usize,
 ) -> Option<String> {
     crate::book::guarded_default(|| {
+        let (chapter_index, char_offset) = (position.chapter_index, position.char_offset);
         let mut point = point_for_position(book, chapter_index, char_offset.get())?;
         let chapter = book.chapters.get(chapter_index)?;
         let plain = crate::book::chapter_plain_text(chapter);
@@ -143,12 +137,11 @@ pub fn cfi_for_position_with_text_assertion(
 /// ordered automatically when given backwards.
 pub fn cfi_for_range(book: &Book, start: BookPosition, end: BookPosition) -> Option<String> {
     crate::book::guarded_default(|| {
-        let (start, end) =
-            if (end.chapter_index, end.char_offset) < (start.chapter_index, start.char_offset) {
-                (end, start)
-            } else {
-                (start, end)
-            };
+        let (start, end) = if end < start {
+            (end, start)
+        } else {
+            (start, end)
+        };
         let a = point_for_position(book, start.chapter_index, start.char_offset.get())?;
         let b = point_for_position(book, end.chapter_index, end.char_offset.get())?;
         // Longest common prefix, but never absorb a terminating
@@ -195,12 +188,11 @@ pub fn resolve_cfi_range(book: &Book, cfi: &str) -> Option<CfiRange> {
             Some(end) => resolve_point(book, end)?,
             None => start,
         };
-        let (start, end) =
-            if (end.chapter_index, end.char_offset) < (start.chapter_index, start.char_offset) {
-                (end, start)
-            } else {
-                (start, end)
-            };
+        let (start, end) = if end < start {
+            (end, start)
+        } else {
+            (start, end)
+        };
         Some(CfiRange { start, end })
     })
 }
@@ -580,7 +572,7 @@ fn resolve_point(book: &Book, components: &[Component]) -> Option<BookPosition> 
     }
     Some(BookPosition {
         chapter_index,
-        char_offset: CharOffset(char_offset),
+        char_offset: CharOffset::new(char_offset),
     })
 }
 
@@ -1302,7 +1294,8 @@ mod tests {
                 .collect();
             assert_eq!(plain[offset], ch, "章 {chapter} の {offset} 字目");
             assert_eq!(
-                cfi_for_position(&book, chapter, CharOffset(offset)).as_deref(),
+                cfi_for_position(&book, BookPosition::new(chapter, CharOffset::new(offset)))
+                    .as_deref(),
                 Some(expected),
                 "{ch}"
             );
@@ -1310,7 +1303,7 @@ mod tests {
                 resolve_cfi(&book, expected),
                 Some(BookPosition {
                     chapter_index: chapter,
-                    char_offset: CharOffset(offset)
+                    char_offset: CharOffset::new(offset)
                 }),
                 "{expected}"
             );
@@ -1326,7 +1319,7 @@ mod tests {
             resolve_cfi(&book, "epubcfi(/6/2[a]!/4/6/1:3)"),
             Some(BookPosition {
                 chapter_index: 0,
-                char_offset: CharOffset(7)
+                char_offset: CharOffset::new(7)
             })
         );
         for old in [
@@ -1348,14 +1341,18 @@ mod tests {
         let book = book();
         let plain = chapter_plain_text(&book.chapters[0]);
         let offset = plain.chars().position(|c| c == '海').expect("umi");
-        let cfi =
-            cfi_for_position_with_text_assertion(&book, 0, CharOffset(offset), 4).expect("cfi");
+        let cfi = cfi_for_position_with_text_assertion(
+            &book,
+            BookPosition::new(0, CharOffset::new(offset)),
+            4,
+        )
+        .expect("cfi");
         assert!(cfi.contains('[') && cfi.contains(','), "{cfi}");
         assert_eq!(
             resolve_cfi(&book, &cfi),
             Some(BookPosition {
                 chapter_index: 0,
-                char_offset: CharOffset(offset)
+                char_offset: CharOffset::new(offset)
             })
         );
         // Drifted numeric offset: the assertion relocates to
@@ -1367,7 +1364,7 @@ mod tests {
             resolve_cfi(&book, &drifted),
             Some(BookPosition {
                 chapter_index: 0,
-                char_offset: CharOffset(offset)
+                char_offset: CharOffset::new(offset)
             }),
             "drifted {drifted}"
         );
@@ -1379,13 +1376,14 @@ mod tests {
         for (ci, chapter) in book.chapters.iter().enumerate() {
             let plain = chapter_plain_text(chapter);
             for offset in 0..=plain.chars().count() {
-                let cfi = cfi_for_position(&book, ci, CharOffset(offset)).expect("cfi");
+                let cfi = cfi_for_position(&book, BookPosition::new(ci, CharOffset::new(offset)))
+                    .expect("cfi");
                 let resolved = resolve_cfi(&book, &cfi).expect("resolves");
                 assert_eq!(
                     resolved,
                     BookPosition {
                         chapter_index: ci,
-                        char_offset: CharOffset(offset)
+                        char_offset: CharOffset::new(offset)
                     },
                     "offset {offset} cfi {cfi} plain {plain:?}"
                 );
@@ -1398,18 +1396,19 @@ mod tests {
         let book = book();
         let plain = chapter_plain_text(&book.chapters[0]);
         // Spine index 1 (a cover item precedes it) -> step /4.
-        let start = cfi_for_position(&book, 0, CharOffset(0)).unwrap();
+        let start = cfi_for_position(&book, BookPosition::new(0, CharOffset::new(0))).unwrap();
         assert!(
             start.starts_with("epubcfi(/6/4[chap01ref]!/4[body01]/"),
             "{start}"
         );
         // Offset just after the emoji: UTF-16 units, not chars.
         let emoji = plain.chars().position(|c| c == '😀').unwrap();
-        let cfi = cfi_for_position(&book, 0, CharOffset(emoji + 1)).unwrap();
+        let cfi =
+            cfi_for_position(&book, BookPosition::new(0, CharOffset::new(emoji + 1))).unwrap();
         assert!(cfi.ends_with(":7)"), "{cfi}");
         assert_eq!(
             resolve_cfi(&book, &cfi).unwrap().char_offset,
-            CharOffset(emoji + 1)
+            CharOffset::new(emoji + 1)
         );
         // External CFI with text assertion and side bias parses.
         let external = "epubcfi(/6/4[chap01ref]!/4[body01]/4[para05]/1:2[彼は,漢字;s=b])";
@@ -1422,7 +1421,10 @@ mod tests {
         );
         // Full fragment URI form.
         let uri = format!("book.epub#{start}");
-        assert_eq!(resolve_cfi(&book, &uri).unwrap().char_offset, CharOffset(0));
+        assert_eq!(
+            resolve_cfi(&book, &uri).unwrap().char_offset,
+            CharOffset::new(0)
+        );
     }
 
     #[test]
@@ -1433,11 +1435,11 @@ mod tests {
         let range = CfiRange {
             start: BookPosition {
                 chapter_index: 0,
-                char_offset: CharOffset(sea),
+                char_offset: CharOffset::new(sea),
             },
             end: BookPosition {
                 chapter_index: 0,
-                char_offset: CharOffset(sea + 3),
+                char_offset: CharOffset::new(sea + 3),
             },
         };
         let cfi = cfi_for_range(&book, range.start, range.end).unwrap();
@@ -1446,11 +1448,11 @@ mod tests {
         let cross = CfiRange {
             start: BookPosition {
                 chapter_index: 0,
-                char_offset: CharOffset(sea),
+                char_offset: CharOffset::new(sea),
             },
             end: BookPosition {
                 chapter_index: 1,
-                char_offset: CharOffset(3),
+                char_offset: CharOffset::new(3),
             },
         };
         let cfi = cfi_for_range(&book, cross.start, cross.end).unwrap();
@@ -1476,7 +1478,10 @@ mod tests {
         ] {
             assert_eq!(resolve_cfi(&book, bad), None, "{bad:.60}");
         }
-        assert_eq!(cfi_for_position(&book, 99, CharOffset(0)), None);
+        assert_eq!(
+            cfi_for_position(&book, BookPosition::new(99, CharOffset::new(0))),
+            None
+        );
     }
 
     /// 5 字の章を 3 つ並べた本（各章の本文は `<p>` 1 つ）。
@@ -1501,12 +1506,12 @@ mod tests {
     fn at(chapter_index: usize, char_offset: usize) -> BookPosition {
         BookPosition {
             chapter_index,
-            char_offset: CharOffset(char_offset),
+            char_offset: CharOffset::new(char_offset),
         }
     }
 
     fn range(start: usize, end: usize) -> TextRange {
-        TextRange::new(CharOffset(start), CharOffset(end))
+        TextRange::new(CharOffset::new(start), CharOffset::new(end))
     }
 
     #[test]

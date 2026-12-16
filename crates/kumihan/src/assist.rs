@@ -4,7 +4,7 @@
 
 use crate::book::Book;
 use crate::html::{parse_chapter, Inline};
-use crate::location::{CharOffset, TextRange};
+use crate::location::{BookPosition, CharOffset, TextRange};
 use crate::search::SearchHit;
 
 // ---------- accessibility tree ----------
@@ -123,7 +123,7 @@ fn ruby_reading_of(inline: &Inline) -> Option<RubyReading> {
     if rt.is_empty() {
         return None;
     }
-    let start = CharOffset(inline.char_offset());
+    let start = CharOffset::new(inline.char_offset());
     Some(RubyReading {
         range: TextRange::new(start, start + inline.char_len()),
         base: base.clone(),
@@ -208,8 +208,8 @@ pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Vec<A11yNode> {
                     level,
                     text: trimmed,
                     chapter_index,
-                    char_start: CharOffset(char_start.unwrap_or(0)),
-                    char_end: CharOffset(char_end),
+                    char_start: CharOffset::new(char_start.unwrap_or(0)),
+                    char_end: CharOffset::new(char_end),
                     epub_types: epub_types.clone(),
                 });
             }
@@ -223,8 +223,8 @@ pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Vec<A11yNode> {
                         alt
                     },
                     chapter_index,
-                    char_start: CharOffset(at),
-                    char_end: CharOffset(at),
+                    char_start: CharOffset::new(at),
+                    char_end: CharOffset::new(at),
                     epub_types: epub_types.clone(),
                 });
             }
@@ -283,11 +283,11 @@ fn script_of(c: char) -> Script {
 /// candidates for dictionary lookup.
 pub fn dictionary_lookup(
     book: &Book,
-    chapter_index: usize,
-    char_offset: CharOffset,
+    position: BookPosition,
     context_chars: usize,
 ) -> Option<DictionaryLookup> {
     crate::book::guarded_default(|| {
+        let (chapter_index, char_offset) = (position.chapter_index, position.char_offset);
         let chapter = book.chapters.get(chapter_index)?;
         let plain: Vec<char> = crate::book::chapter_plain_text(chapter).chars().collect();
         if plain.is_empty() {
@@ -362,8 +362,8 @@ pub fn dictionary_lookup(
             .collect();
         Some(DictionaryLookup {
             chapter_index,
-            char_start: CharOffset(start),
-            char_end: CharOffset(end),
+            char_start: CharOffset::new(start),
+            char_end: CharOffset::new(end),
             lemma_candidates: lemma_candidates(&word),
             word,
             before,
@@ -465,10 +465,11 @@ pub fn hit_context(
     context_chars: usize,
 ) -> Option<(String, String, String)> {
     crate::book::guarded_default(|| {
-        let chapter = book.chapters.get(hit.chapter_index)?;
+        let chapter = book.chapters.get(hit.position.chapter_index)?;
         let plain: Vec<char> = crate::book::chapter_plain_text(chapter).chars().collect();
-        let start = hit.char_offset.get().min(plain.len());
+        let start = hit.position.char_offset.get().min(plain.len());
         let end = hit
+            .position
             .char_offset
             .get()
             .saturating_add(hit.char_len)
@@ -536,9 +537,9 @@ mod tests {
         assert_eq!(nodes[1].text, "");
         assert_eq!(
             (nodes[1].char_start, nodes[1].char_end),
-            (CharOffset(2), CharOffset(2))
+            (CharOffset::new(2), CharOffset::new(2))
         );
-        assert_eq!(nodes[2].char_start, CharOffset(2));
+        assert_eq!(nodes[2].char_start, CharOffset::new(2));
     }
 
     #[test]
@@ -561,12 +562,12 @@ mod tests {
         assert_eq!(readings[0].reading, "かんじ");
         assert_eq!(
             readings[0].range,
-            TextRange::new(CharOffset(3), CharOffset(5))
+            TextRange::new(CharOffset::new(3), CharOffset::new(5))
         );
         assert_eq!(readings[1].reading, "マジ");
         assert_eq!(
             readings[1].range,
-            TextRange::new(CharOffset(6), CharOffset(8))
+            TextRange::new(CharOffset::new(6), CharOffset::new(8))
         );
         assert_eq!(readings[2].base, "海");
         assert!(readings
@@ -596,11 +597,13 @@ mod tests {
         let book = book("<html><body><p>彼は本を読んだ。Running quickly.</p></body></html>");
         let plain = crate::book::chapter_plain_text(&book.chapters[0]);
         let at = plain.chars().position(|c| c == '読').unwrap();
-        let lookup = dictionary_lookup(&book, 0, CharOffset(at), 4).unwrap();
+        let lookup =
+            dictionary_lookup(&book, BookPosition::new(0, CharOffset::new(at)), 4).unwrap();
         assert_eq!(lookup.word, "読んだ");
         assert!(lookup.lemma_candidates.contains(&"読む".to_string()));
         let at = plain.chars().position(|c| c == 'R').unwrap();
-        let lookup = dictionary_lookup(&book, 0, CharOffset(at), 4).unwrap();
+        let lookup =
+            dictionary_lookup(&book, BookPosition::new(0, CharOffset::new(at)), 4).unwrap();
         assert_eq!(lookup.word, "Running");
         assert!(lookup.lemma_candidates.contains(&"run".to_string()));
     }
@@ -609,8 +612,7 @@ mod tests {
     fn hit_context_survives_offsets_and_lengths_at_the_limits() {
         let book = book("<html><body><p>あいうえお</p></body></html>");
         let hit = |offset: usize, len: usize| SearchHit {
-            chapter_index: 0,
-            char_offset: CharOffset(offset),
+            position: BookPosition::new(0, CharOffset::new(offset)),
             char_len: len,
             snippet: String::new(),
         };

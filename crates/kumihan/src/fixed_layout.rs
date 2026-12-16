@@ -503,8 +503,8 @@ pub fn fixed_layout_spread_page(
                 items,
                 links: Vec::new(),
                 chapter_index,
-                char_start: CharOffset(0),
-                char_end: CharOffset(0),
+                char_start: CharOffset::new(0),
+                char_end: CharOffset::new(0),
                 vertical: book.vertical,
                 background: None,
             }
@@ -732,7 +732,7 @@ mod tests {
         assert_eq!(page.chapter_index, 0);
         assert_eq!(
             (page.char_start, page.char_end),
-            (CharOffset(0), CharOffset(0))
+            (CharOffset::new(0), CharOffset::new(0))
         );
         assert!(page.links.is_empty());
         let images: Vec<&ImagePlacement> = page.images().collect();

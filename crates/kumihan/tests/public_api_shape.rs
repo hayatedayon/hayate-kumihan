@@ -9,7 +9,7 @@ use hayate_kumihan::fixed_layout::FixedSpreadOptions;
 use hayate_kumihan::{
     Book, BookPosition, Chapter, CharOffset, Color, DisplayItem, Engine, EngineBuilder,
     EngineStats, Error, ErrorKind, FontData, Fonts, Format, Highlight, ImageHandle, LayoutSettings,
-    LayoutWarning, Limits, OpenOptions, Page, SearchOptions, Utf16Offset,
+    LayoutWarning, Limits, OpenOptions, Page, SearchOptions, TextRange, Utf16Offset,
 };
 
 #[test]
@@ -29,11 +29,10 @@ fn input_types_are_built_from_default_and_assignment() {
 
     let highlight = Highlight::new(
         1,
-        CharOffset(2),
-        CharOffset(3),
+        TextRange::new(CharOffset::new(2), CharOffset::new(3)),
         Color::rgba(255, 235, 120, 255),
     );
-    assert_eq!(highlight.char_end, CharOffset(3));
+    assert_eq!(highlight.range.end, CharOffset::new(3));
 }
 
 #[test]

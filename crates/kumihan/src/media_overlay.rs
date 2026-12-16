@@ -2,7 +2,7 @@
 //! and the time at which a text position is read.
 
 use crate::book::Book;
-use crate::location::CharOffset;
+use crate::location::{BookPosition, CharOffset};
 
 // ---------------------------------------------------------------- media overlay sync
 
@@ -68,14 +68,11 @@ pub fn overlay_position_at(
 }
 
 /// Inverse lookup for tap-to-play: the overlay time at which
-/// the text at (`chapter_index`, `char_offset`) starts being
+/// the text at `position` starts being
 /// spoken. The last clip anchored at or before the offset
 /// wins; `None` when no clip covers it.
-pub fn overlay_time_for_offset(
-    book: &Book,
-    chapter_index: usize,
-    char_offset: CharOffset,
-) -> Option<u64> {
+pub fn overlay_time_for_offset(book: &Book, position: BookPosition) -> Option<u64> {
+    let (chapter_index, char_offset) = (position.chapter_index, position.char_offset);
     let overlay = book
         .media_overlays
         .iter()
@@ -140,14 +137,14 @@ mod tests {
                 TocEntry {
                     label: "一章".into(),
                     chapter_index: Some(0),
-                    char_offset: Some(CharOffset(0)),
+                    char_offset: Some(CharOffset::new(0)),
                     level: 0,
                     ..Default::default()
                 },
                 TocEntry {
                     label: "二章".into(),
                     chapter_index: Some(1),
-                    char_offset: Some(CharOffset(0)),
+                    char_offset: Some(CharOffset::new(0)),
                     level: 0,
                     ..Default::default()
                 },
@@ -161,14 +158,14 @@ mod tests {
             clips: vec![
                 OverlayClip {
                     fragment: Some("a".into()),
-                    char_offset: Some(CharOffset(0)),
+                    char_offset: Some(CharOffset::new(0)),
                     audio_href: "a.mp3".into(),
                     clip_begin_ms: 0,
                     clip_end_ms: Some(4_000),
                 },
                 OverlayClip {
                     fragment: None,
-                    char_offset: Some(CharOffset(10)),
+                    char_offset: Some(CharOffset::new(10)),
                     audio_href: "a.mp3".into(),
                     clip_begin_ms: 4_000,
                     clip_end_ms: None,
@@ -186,7 +183,7 @@ mod tests {
         assert_eq!(pos.clip_elapsed_ms, 1_000);
         assert_eq!(overlay_position_at(&book, 0, 0).unwrap().clip_index, 0);
         assert_eq!(
-            overlay_time_for_offset(&book, 0, CharOffset(12)),
+            overlay_time_for_offset(&book, BookPosition::new(0, CharOffset::new(12))),
             Some(4_000)
         );
         assert_eq!(overlay_total_duration_ms(&book), 10_000);

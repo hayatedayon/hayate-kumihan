@@ -1111,7 +1111,7 @@ fn ncx_toc(
             fragment: None,
             level: depth.min(10),
             chapter_index,
-            char_offset: char_offset.map(CharOffset),
+            char_offset: char_offset.map(CharOffset::new),
             epub_type: None,
         });
         if toc.len() >= 10_000 {

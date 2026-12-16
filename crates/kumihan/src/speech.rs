@@ -58,8 +58,8 @@ pub fn speech_segments_text(plain: &str, chapter_index: usize) -> Vec<SpeechSegm
             if from < to {
                 segments.push(SpeechSegment {
                     chapter_index,
-                    char_start: CharOffset(from),
-                    char_end: CharOffset(to),
+                    char_start: CharOffset::new(from),
+                    char_end: CharOffset::new(to),
                     text: chars[from..to].iter().collect(),
                 });
             }
@@ -222,7 +222,7 @@ mod tests {
             ]
         );
         // Offsets map back to the plain text.
-        assert_eq!(segments[1].char_start, CharOffset(6));
+        assert_eq!(segments[1].char_start, CharOffset::new(6));
     }
 
     #[test]

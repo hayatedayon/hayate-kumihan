@@ -803,7 +803,7 @@ fn load_media_overlays<R: Read + Seek>(
                             };
                             clips.push(OverlayClip {
                                 fragment,
-                                char_offset: char_offset.map(CharOffset),
+                                char_offset: char_offset.map(CharOffset::new),
                                 audio_href: attr(&e, "src")
                                     .map(|s| resolve(&smil_href, &decode_entities(&s)))
                                     .unwrap_or_default(),
@@ -2650,8 +2650,8 @@ line2</pre>
             .collect();
         let expected = |chapter: Option<usize>, fragment: &Option<String>| match (chapter, fragment)
         {
-            (Some(ci), Some(frag)) => full[ci].get(frag).copied().map(CharOffset),
-            (Some(_), None) => Some(CharOffset(0)),
+            (Some(ci), Some(frag)) => full[ci].get(frag).copied().map(CharOffset::new),
+            (Some(_), None) => Some(CharOffset::new(0)),
             _ => None,
         };
 

@@ -144,7 +144,7 @@ pub(crate) fn heading_toc(book: &Book, href: &str) -> Vec<TocEntry> {
             fragment: None,
             level: (level - 1) as usize,
             chapter_index: Some(0),
-            char_offset: offset.map(CharOffset),
+            char_offset: offset.map(CharOffset::new),
             epub_type: None,
         });
     }

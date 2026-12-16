@@ -83,7 +83,7 @@ fn fb2_book(xml: &str, title_hint: &str) -> Book {
                 fragment: None,
                 level: 0,
                 chapter_index: Some(index),
-                char_offset: Some(CharOffset(0)),
+                char_offset: Some(CharOffset::new(0)),
                 epub_type: None,
             });
         }

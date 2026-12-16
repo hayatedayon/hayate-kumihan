@@ -2997,7 +2997,7 @@ fn outline_toc(doc: &Document, page_index: &HashMap<ObjectId, usize>) -> Vec<Toc
                     fragment: None,
                     level,
                     chapter_index,
-                    char_offset: Some(CharOffset(0)),
+                    char_offset: Some(CharOffset::new(0)),
                     epub_type: None,
                 });
             }

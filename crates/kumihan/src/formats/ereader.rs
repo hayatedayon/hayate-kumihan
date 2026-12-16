@@ -326,7 +326,7 @@ pub(crate) fn pml_to_chapters(
                 fragment: None,
                 level: *level,
                 chapter_index: Some(index),
-                char_offset: Some(CharOffset(0)),
+                char_offset: Some(CharOffset::new(0)),
                 epub_type: None,
             });
         }
