@@ -6,7 +6,7 @@
 //! image of a glyph from its placement and the [`Fonts`] with
 //! [`Fonts::glyph_image`].
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -237,19 +237,52 @@ pub(crate) struct WorkerPool {
     pub(crate) workers: Vec<FontSystem>,
 }
 
+/// 本の字体の中身を見分ける印: (バイト列の FNV-1a 64, 長さ)。
+pub(crate) type FontKey = (u64, usize);
+
+/// 本の字体を、字体のデータベースで呼ぶ内部の家族名の頭。利用者に見せる一覧には出さない。
+pub(crate) const BOOK_FAMILY_PREFIX: &str = "\u{1}kumihan-book-";
+
+/// 本の字体 1 つ（1 つのファイル）の、データベースでの登録。
+#[derive(Clone)]
+pub(crate) struct BookFont {
+    /// データベースの面につけた内部の家族名。
+    pub(crate) internal: String,
+    /// 最初の面の太さと、斜体か。`@font-face` に指定が無いときに使う。
+    pub(crate) weight: u16,
+    pub(crate) italic: bool,
+}
+
+/// FNV-1a 64。バイト列の指紋で、実行のたびに同じ値になる。
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+pub(crate) fn font_key(bytes: &[u8]) -> FontKey {
+    (fnv1a64(bytes), bytes.len())
+}
+
+/// 同じバイト列は同じ名前になり、別のバイト列は（64 ビットの衝突を除いて）別の名前になる。
+pub(crate) fn internal_family_name(key: FontKey) -> String {
+    format!("{BOOK_FAMILY_PREFIX}{:016x}-{:x}", key.0, key.1)
+}
+
 pub(crate) struct FontState {
     pub(crate) system: FontSystem,
     /// The worker font systems no layout is using now. A layout takes what it
     /// needs and puts them back when it ends normally; one that finds the
     /// pool empty builds its own and never waits.
     pub(crate) layout_workers: Option<WorkerPool>,
-    /// 埋め込みの字体の中身の指紋 → (実際の家族名、太さ、斜体)。同じ字体を 2 度開いても
-    /// 面を二重に登録せず、別名は字体ごとに引けるようにする。
+    /// 利用者が足した字体の中身の指紋（FNV-1a 64）→ (実際の家族名、太さ、斜体)。同じ字体を
+    /// 2 度足しても面を二重に登録しない。
     pub(crate) loaded_fonts: HashMap<u64, (String, u16, bool)>,
-    /// 本の `@font-face` から作った、CSS の家族名 → 実際の家族名の対応。
-    pub(crate) font_aliases: Vec<crate::FontAlias>,
-    /// 字体を登録した本（`cache::book_fonts_key`）。同じ本の字体を二度登録しない。
-    pub(crate) fonts_registered_for: HashSet<u64>,
+    /// 本の字体。中身が同じ字体は、何冊の本が使っても面を 1 つだけ、内部の家族名で登録する。
+    pub(crate) book_fonts: HashMap<FontKey, BookFont>,
     /// Only its scaling context is used: it draws a glyph without keeping the
     /// image (`get_image_uncached`), because its own cache has no limit.
     rasteriser: SwashCache,
@@ -377,8 +410,7 @@ impl Fonts {
                 system,
                 layout_workers: None,
                 loaded_fonts: HashMap::new(),
-                font_aliases: Vec::new(),
-                fonts_registered_for: HashSet::new(),
+                book_fonts: HashMap::new(),
                 rasteriser: SwashCache::new(),
                 glyphs: GlyphCache::new(),
             })),
@@ -397,6 +429,46 @@ impl Fonts {
     /// 字体の面が 1 つでもあるか。
     pub(crate) fn has_fonts(&self) -> bool {
         self.lock().system.db().faces().next().is_some()
+    }
+
+    /// 本の字体を、内部の家族名で字体のデータベースに登録する。同じ中身の字体が登録済みなら、
+    /// 何もせずその登録を返す。読めない字体は `None`。
+    ///
+    /// 面は一時のデータベースで読み、家族名だけを内部の名前に替えて本体へ入れる。
+    /// 家族名で引くと、前に開いた別の本の字体と取り違えないようにするため。
+    pub(crate) fn add_book_font(&self, key: FontKey, sfnt: Arc<Vec<u8>>) -> Option<BookFont> {
+        use cosmic_text::fontdb::{Database, Language, Source, Style};
+        if let Some(known) = self.lock().book_fonts.get(&key) {
+            return Some(known.clone());
+        }
+        let mut scratch = Database::new();
+        let ids = scratch.load_font_source(Source::Binary(sfnt));
+        let mut faces: Vec<_> = ids
+            .iter()
+            .filter_map(|id| scratch.face(*id).cloned())
+            .collect();
+        let first = faces.first()?;
+        first.families.first()?;
+        let (weight, italic) = (first.weight.0, first.style != Style::Normal);
+        let internal = internal_family_name(key);
+        for face in &mut faces {
+            face.families = vec![(internal.clone(), Language::English_UnitedStates)];
+        }
+        let mut state = self.lock();
+        // 別のスレッドが先に登録したときは、その登録を使う。
+        if let Some(known) = state.book_fonts.get(&key) {
+            return Some(known.clone());
+        }
+        for face in faces {
+            state.system.db_mut().push_face_info(face);
+        }
+        let font = BookFont {
+            internal,
+            weight,
+            italic,
+        };
+        state.book_fonts.insert(key, font.clone());
+        Some(font)
     }
 
     /// The image of one glyph drawn at `scale` device pixels per page unit

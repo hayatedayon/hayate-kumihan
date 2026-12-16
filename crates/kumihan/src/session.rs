@@ -10,11 +10,11 @@ use std::sync::Arc;
 use crate::css::StyleSheet;
 use crate::display::Page;
 use crate::fixed_layout::{fixed_layout_spread_page, FixedPagePlacement, FixedSpread};
-use crate::fonts::WorkerPool;
+use crate::fonts::{font_key, BookFont, FontKey, WorkerPool};
 use crate::{
-    book, cache, decode_woff, decode_woff2, layout, merge_scroll_pages, Book, Chapter, Engine,
-    Error, FontAlias, Fonts, LayoutSettings, LayoutWarning, LayoutWarningKind, Limit, Result,
-    ScrollMode, WritingMode,
+    book, decode_woff, decode_woff2, layout, merge_scroll_pages, Book, Chapter, Engine, Error,
+    FontAlias, Fonts, LayoutSettings, LayoutWarning, LayoutWarningKind, Limit, Result, ScrollMode,
+    WritingMode,
 };
 
 /// The pages of a whole book or of one chapter, with the warnings of the call
@@ -60,6 +60,9 @@ pub struct PageLayout {
 pub struct BookSession {
     book: Arc<Book>,
     fonts: Fonts,
+    /// The book's CSS family names, and the names its fonts have in the
+    /// database. Made when the session is, from this book only.
+    font_aliases: Vec<FontAlias>,
     /// Upper bound on layout worker threads; `0` is automatic.
     max_layout_threads: usize,
 }
@@ -105,10 +108,11 @@ impl Engine {
     pub fn session(&self, book: impl Into<Arc<Book>>) -> Result<BookSession> {
         crate::book::guard(|| {
             let book = book.into();
-            ensure_book_fonts(&self.fonts, &book);
+            let aliases = register_book_fonts(&self.fonts, &book);
             Ok(BookSession::new(
                 book.clone(),
                 self.fonts.clone(),
+                aliases,
                 self.max_layout_threads,
             ))
         })
@@ -116,10 +120,16 @@ impl Engine {
 }
 
 impl BookSession {
-    fn new(book: Arc<Book>, fonts: Fonts, max_layout_threads: usize) -> Self {
+    fn new(
+        book: Arc<Book>,
+        fonts: Fonts,
+        font_aliases: Vec<FontAlias>,
+        max_layout_threads: usize,
+    ) -> Self {
         Self {
             book,
             fonts,
+            font_aliases,
             max_layout_threads,
         }
     }
@@ -292,7 +302,7 @@ impl BookSession {
                 workers,
                 signature,
                 state.system.locale().to_string(),
-                state.font_aliases.clone(),
+                self.font_aliases.clone(),
                 db,
             )
         };
@@ -470,7 +480,7 @@ impl BookSession {
                 &book,
                 chapter_index,
                 settings,
-                &state.font_aliases,
+                &self.font_aliases,
             )
         }));
         match laid_out {
@@ -525,7 +535,7 @@ impl BookSession {
         let laid_out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut state = self.fonts.lock();
             let state = &mut *state;
-            layout::layout_chapter(&mut state.system, &notice, 0, settings, &state.font_aliases)
+            layout::layout_chapter(&mut state.system, &notice, 0, settings, &self.font_aliases)
         }));
         let mut pages = laid_out.map(|outcome| outcome.pages).unwrap_or_default();
         if pages.is_empty() {
@@ -782,36 +792,22 @@ fn signature_of(state: &crate::fonts::FontState) -> (usize, usize) {
     (state.system.db().faces().count(), state.loaded_fonts.len())
 }
 
-/// Register the fonts a book embeds, unless that was done already.
-/// Called when a session is made, so a book opened by [`open`](crate::open) or
+/// Register the fonts a book embeds and make the aliases that turn its CSS
+/// family names into the names the font database knows them by. Called when a
+/// session is made, so a book opened by [`open`](crate::open) or
 /// [`OpenOptions::open`](crate::OpenOptions::open) (or for another engine) is
 /// typeset with its own fonts.
-pub(crate) fn ensure_book_fonts(fonts: &Fonts, book: &Book) {
+///
+/// Every font is registered under a name of its own, made from its bytes: two
+/// books that embed different fonts under the same family name do not share a
+/// face, and a family the user loaded does not stand in for a book's font.
+pub(crate) fn register_book_fonts(fonts: &Fonts, book: &Book) -> Vec<FontAlias> {
+    let mut aliases: Vec<FontAlias> = Vec::new();
     if book.fonts.is_empty() {
-        return;
+        return aliases;
     }
-    let key = cache::book_fonts_key(book);
-    let first_time = {
-        let mut state = fonts.lock();
-        // The set only holds numbers; resetting it at worst repeats a
-        // registration, which `loaded_fonts` makes a no-op.
-        if state.fonts_registered_for.len() >= 1024 {
-            state.fonts_registered_for.clear();
-        }
-        state.fonts_registered_for.insert(key)
-    };
-    if first_time {
-        load_embedded_fonts(fonts, book);
-    }
-}
-
-/// Load `@font-face` fonts embedded in the book into the font
-/// system and remember CSS family -> actual family aliases.
-/// WOFF (v1) and WOFF2 are decompressed to sfnt first. Faces
-/// that fail to parse (IDPF/XOR-obfuscated, corrupt) are
-/// skipped silently; text falls back to system fonts.
-fn load_embedded_fonts(fonts: &Fonts, book: &Book) {
-    use std::hash::{Hash, Hasher};
+    // Fonts that could not be read: tried once for this book.
+    let mut unreadable = std::collections::HashSet::new();
     for (css_href, css_text) in &book.css_files {
         let sheet = StyleSheet::parse(css_text);
         for face in &sheet.font_faces {
@@ -822,76 +818,51 @@ fn load_embedded_fonts(fonts: &Fonts, book: &Book) {
             let Some(bytes) = book.fonts.get(&path) else {
                 continue;
             };
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            bytes.hash(&mut hasher);
-            let hash = hasher.finish();
-            let cached = fonts.lock().loaded_fonts.get(&hash).cloned();
-            let known = match cached {
-                Some(info) => Some(info),
-                None => {
-                    // A plain font is shared with the book, not copied; a WOFF
-                    // file is kept compressed in the book and expanded here.
-                    let sfnt = if bytes.starts_with(b"wOFF") {
-                        match decode_woff(bytes) {
-                            Some(decoded) => Arc::new(decoded),
-                            None => continue,
-                        }
-                    } else if bytes.starts_with(b"wOF2") {
-                        match decode_woff2(bytes) {
-                            Some(decoded) => Arc::new(decoded),
-                            None => continue,
-                        }
-                    } else {
-                        Arc::clone(bytes)
-                    };
-                    let ids = fonts
-                        .lock()
-                        .system
-                        .db_mut()
-                        .load_font_source(cosmic_text::fontdb::Source::Binary(sfnt));
-                    let info = ids.first().and_then(|id| {
-                        fonts.lock().system.db().face(*id).and_then(|face| {
-                            face.families.first().map(|(actual, _)| {
-                                (
-                                    actual.clone(),
-                                    face.weight.0,
-                                    face.style != cosmic_text::fontdb::Style::Normal,
-                                )
-                            })
-                        })
-                    });
-                    if let Some(info) = &info {
-                        fonts.lock().loaded_fonts.insert(hash, info.clone());
-                    }
-                    info
-                }
+            let key = font_key(bytes);
+            if unreadable.contains(&key) {
+                continue;
+            }
+            let Some(font) = register_book_font(fonts, key, bytes) else {
+                unreadable.insert(key);
+                continue;
             };
-            if let Some((actual, face_weight, face_italic)) = known {
-                // Descriptors win over the file's own metadata:
-                // CSS font matching is defined on descriptors.
-                let weight = face.weight.unwrap_or(face_weight);
-                let alias = FontAlias {
-                    family: face.family.to_ascii_lowercase(),
-                    weight,
-                    weight_max: face.weight_max.unwrap_or(weight),
-                    italic: face.italic.unwrap_or(face_italic),
-                    actual,
-                    unicode_ranges: face.unicode_ranges.clone(),
-                };
-                let mut state = fonts.lock();
-                if !state.font_aliases.iter().any(|a| {
-                    a.family == alias.family
-                        && a.weight == alias.weight
-                        && a.weight_max == alias.weight_max
-                        && a.italic == alias.italic
-                        && a.actual == alias.actual
-                        && a.unicode_ranges == alias.unicode_ranges
-                }) {
-                    state.font_aliases.push(alias);
-                }
+            // Descriptors win over the file's own metadata:
+            // CSS font matching is defined on descriptors.
+            let weight = face.weight.unwrap_or(font.weight);
+            let alias = FontAlias {
+                family: face.family.to_ascii_lowercase(),
+                weight,
+                weight_max: face.weight_max.unwrap_or(weight),
+                italic: face.italic.unwrap_or(font.italic),
+                actual: font.internal,
+                unicode_ranges: face.unicode_ranges.clone(),
+            };
+            if !aliases.contains(&alias) {
+                aliases.push(alias);
             }
         }
     }
+    aliases
+}
+
+/// One font of a book in the database: the registration that exists, or a new
+/// one. A font that cannot be read (IDPF/XOR-obfuscated, corrupt, a WOFF that
+/// does not expand) is skipped silently and the text falls back to the other
+/// fonts.
+fn register_book_font(fonts: &Fonts, key: FontKey, bytes: &Arc<Vec<u8>>) -> Option<BookFont> {
+    if let Some(known) = fonts.lock().book_fonts.get(&key) {
+        return Some(known.clone());
+    }
+    // A plain font is shared with the book, not copied; a WOFF file is kept
+    // compressed in the book and expanded here.
+    let sfnt = if bytes.starts_with(b"wOFF") {
+        Arc::new(decode_woff(bytes)?)
+    } else if bytes.starts_with(b"wOF2") {
+        Arc::new(decode_woff2(bytes)?)
+    } else {
+        Arc::clone(bytes)
+    };
+    fonts.add_book_font(key, sfnt)
 }
 
 #[cfg(test)]
@@ -1017,17 +988,37 @@ mod tests {
         drop(session);
     }
 
+    /// 組んだページを、字体の番号（`Engine` ごとに違う）の代わりに、字体につけた家族名で書いた文字列にする。
+    fn with_family_names(fonts: &Fonts, pages: &[Page]) -> String {
+        let mut pages = pages.to_vec();
+        let mut families = Vec::new();
+        let state = fonts.lock();
+        for page in &mut pages {
+            for item in &mut page.items {
+                if let DisplayItem::Glyph(glyph) = item {
+                    let family = state
+                        .system
+                        .db()
+                        .face(glyph.font_id.0)
+                        .map(|face| face.families[0].0.clone())
+                        .expect("the face of a placed glyph is in the database");
+                    families.push(family);
+                    glyph.font_id = crate::FontId(cosmic_text::fontdb::ID::dummy());
+                }
+            }
+        }
+        format!("{pages:?}{families:?}")
+    }
+
     /// 字体の幅だけが違う同じ家族名の本を、同じ `Engine` で続けて開く。
     /// 2 冊目は、新しい `Engine` で組んだ結果と同じになる。
-    ///
-    /// 今は、前に開いた本の字体が家族名で先に当たるので、同じにならない。
     #[test]
-    #[ignore = "a book's fonts are not kept apart from the fonts of books opened before it"]
     fn a_second_book_is_laid_out_as_on_a_new_engine() {
         let text = "the quick brown fox jumps over the lazy dog. ".repeat(40);
         let first = book_with_font("EmbA", font_with_widths("HayateSwapFont_", 60), &text);
         let second = book_with_font("EmbB", font_with_widths("HayateSwapFont_", 140), &text);
-        let alone = Engine::new()
+        let alone_engine = Engine::new();
+        let alone = alone_engine
             .session(second.clone())
             .unwrap()
             .layout(&settings())
@@ -1041,7 +1032,136 @@ mod tests {
             "the two fonts differ"
         );
         assert_eq!(after.pages.len(), alone.pages.len());
-        assert_eq!(format!("{:?}", after.pages), format!("{:?}", alone.pages));
+        assert_eq!(
+            with_family_names(engine.fonts(), &after.pages),
+            with_family_names(alone_engine.fonts(), &alone.pages)
+        );
+    }
+
+    /// 利用者が足した字体と同じ家族名を本が埋め込んでも、本は自分の字体で組まれる。
+    #[test]
+    fn a_book_font_wins_over_a_user_font_of_the_same_family() {
+        let text = "the quick brown fox jumps over the lazy dog. ".repeat(40);
+        let book = book_with_font("Emb", font_with_widths("HayateSwapFont_", 140), &text);
+        let alone_engine = Engine::new();
+        let alone = alone_engine
+            .session(book.clone())
+            .unwrap()
+            .layout(&settings())
+            .unwrap();
+        let mut engine = Engine::new();
+        let user = engine
+            .load_user_font_bytes(&font_with_widths("HayateSwapFont_", 60))
+            .unwrap();
+        assert_eq!(user.families, ["HayateSwapFont_"]);
+        let laid = engine.session(book).unwrap().layout(&settings()).unwrap();
+        assert_eq!(
+            with_family_names(engine.fonts(), &laid.pages),
+            with_family_names(alone_engine.fonts(), &alone.pages)
+        );
+    }
+
+    /// 本の字体の内部の名前は、利用者に見せる家族名の一覧に出ない。利用者の字体は出る。
+    #[test]
+    fn the_internal_names_of_book_fonts_are_not_listed() {
+        let book = book_with_font("Emb", font_with_widths("HayateSwapFont_", 100), "abc");
+        let mut engine = Engine::new();
+        let before = engine.available_font_families();
+        let _session = engine.session(book).unwrap();
+        assert_eq!(engine.available_font_families(), before);
+        assert!(engine
+            .fonts
+            .lock()
+            .system
+            .db()
+            .faces()
+            .any(|face| face.families[0]
+                .0
+                .starts_with(crate::fonts::BOOK_FAMILY_PREFIX)));
+        engine
+            .load_user_font_bytes(&font_with_widths("HayateUserFont_", 100))
+            .unwrap();
+        assert!(engine
+            .available_font_families()
+            .contains(&"HayateUserFont_".to_string()));
+        assert!(engine
+            .available_font_families()
+            .iter()
+            .all(|name| !name.starts_with(crate::fonts::BOOK_FAMILY_PREFIX)));
+    }
+
+    /// 同じ中身の字体は、何冊の本が使っても面を 1 つだけ登録する。読めない字体は登録しない。
+    #[test]
+    fn a_font_is_registered_once_and_an_unreadable_one_not_at_all() {
+        let engine = Engine::new();
+        let font = font_with_widths("HayateSwapFont_", 100);
+        let faces = |engine: &Engine| engine.fonts.lock().system.db().faces().count();
+        let before = faces(&engine);
+        let _a = engine
+            .session(book_with_font("A", font.clone(), "abc"))
+            .unwrap();
+        let after_first = faces(&engine);
+        assert!(after_first > before);
+        let _b = engine.session(book_with_font("B", font, "abc")).unwrap();
+        assert_eq!(faces(&engine), after_first, "the same font twice");
+        let _c = engine
+            .session(book_with_font("C", b"this is not a font".to_vec(), "abc"))
+            .unwrap();
+        assert_eq!(faces(&engine), after_first, "an unreadable font");
+        assert_eq!(engine.fonts.lock().book_fonts.len(), 1);
+    }
+
+    /// SVG の `<text>` は、本の字体を、字体のファイルが持つ家族名で引く（内部の名前でなく）。
+    #[cfg(feature = "svg")]
+    #[test]
+    fn svg_text_finds_the_font_of_the_book_by_its_own_family_name() {
+        let svg = |family: &str| {
+            format!(
+                "<html><body><svg width=\"300\" height=\"80\" xmlns=\"http://www.w3.org/2000/svg\">\
+                 <text x=\"10\" y=\"50\" font-size=\"40\" font-family=\"{family}\">wide</text></svg></body></html>"
+            )
+        };
+        // SVG は画像に描かれるので、画素を取り出して比べる。
+        let render = |engine: &Engine, family: &str, font: Vec<u8>| {
+            let mut book = book_with_font("Emb", font, "x");
+            book.chapters[0].xhtml = svg(family);
+            let pages = engine
+                .session(book)
+                .unwrap()
+                .layout(&settings())
+                .unwrap()
+                .pages;
+            pages
+                .iter()
+                .flat_map(|page| &page.items)
+                .find_map(|item| match item {
+                    DisplayItem::Image(image) => Some(image.image.decode().unwrap().rgba.clone()),
+                    _ => None,
+                })
+                .expect("the SVG is an image")
+        };
+        // 幅の違う 2 つの字体は、SVG の字を違う幅で描く。字体のファイルの家族名で引けていれば、結果が分かれる。
+        let wide = render(
+            &Engine::new(),
+            "HayateSwapFont_",
+            font_with_widths("HayateSwapFont_", 200),
+        );
+        let narrow = render(
+            &Engine::new(),
+            "HayateSwapFont_",
+            font_with_widths("HayateSwapFont_", 50),
+        );
+        assert_ne!(
+            wide, narrow,
+            "the SVG text did not use the font of the book"
+        );
+        // 本の字体を持たない側（家族名が見つからない）とも違う: 字は本の字体で描かれている。
+        let none = render(
+            &Engine::new(),
+            "NoSuchFamily",
+            font_with_widths("HayateSwapFont_", 200),
+        );
+        assert_ne!(wide, none);
     }
 
     /// 作業者を取り出している間に panic したら、取り出した作業者は置き場に戻らない。本の字体は残り、次の組版は動く。
@@ -1060,7 +1180,7 @@ mod tests {
         let mut session = engine.session(book).unwrap();
         let whole = session.layout(&settings()).unwrap();
         assert!(session.has_workers(), "the parallel path was taken");
-        let registered = engine.fonts.lock().fonts_registered_for.len();
+        let registered = engine.fonts.lock().book_fonts.len();
         assert_eq!(registered, 1);
 
         // 取り出す前に落ちたときは、置き場にそのまま残る。
@@ -1083,7 +1203,7 @@ mod tests {
             .to_string()
             .contains("injected fault at session_workers"));
         assert!(!session.has_workers(), "the taken workers are not put back");
-        assert_eq!(engine.fonts.lock().fonts_registered_for.len(), registered);
+        assert_eq!(engine.fonts.lock().book_fonts.len(), registered);
 
         let again = session.layout(&settings()).unwrap();
         assert_eq!(format!("{:?}", again.pages), format!("{:?}", whole.pages));
