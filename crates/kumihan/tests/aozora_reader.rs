@@ -3,8 +3,7 @@
 //! 見本のどれも、このライブラリの変換の結果が Hayate Reader の変換の出力と 1 バイトずつ同じになること。
 #![cfg(feature = "aozora")]
 
-use hayate_kumihan::formats::{open_with_options, parse_aozora_text};
-use hayate_kumihan::{Book, DisplayItem, Engine, LayoutSettings, WritingMode};
+use hayate_kumihan::{open, Book, DisplayItem, Engine, LayoutSettings, WritingMode};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::io::Read;
@@ -61,12 +60,28 @@ fn the_recorded_output_is_well_formed() {
     }
 }
 
+/// 青空文庫のテキストを、`sample.txt` として開く（題名が無いときの名前が、ファイルの名前から付く）
+fn open_text(text: &str) -> Book {
+    // テストは並列に動くので、開くたびに別のフォルダを使う。
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("kumihan-aozora-reader-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("sample.txt");
+    std::fs::write(&path, text).unwrap();
+    let book = open(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(&dir);
+    book
+}
+
 /// 見本の入力を、このライブラリで開く
 fn open_case(case: &Value) -> Book {
     if let Some(file) = case["file"].as_str() {
         let path = directory().join("samples").join(file);
         // The extension (`.zip` or `.txt`) picks the way it is opened.
-        open_with_options(&path, &Default::default()).unwrap()
+        open(&path).unwrap()
     } else if let Some(lines) = case["lines"].as_array() {
         let mut text = HEADER.to_string();
         for line in lines {
@@ -74,9 +89,9 @@ fn open_case(case: &Value) -> Book {
             text.push('\n');
         }
         text.push_str("\n底本：テスト\n");
-        parse_aozora_text(&text, Some("sample")).unwrap()
+        open_text(&text)
     } else {
-        parse_aozora_text(case["text"].as_str().unwrap(), Some("sample")).unwrap()
+        open_text(case["text"].as_str().unwrap())
     }
 }
 

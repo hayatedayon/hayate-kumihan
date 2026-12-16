@@ -934,7 +934,7 @@ fn an_unknown_or_unsupported_extension_is_unsupported_and_never_an_epub() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("book.unknown");
     std::fs::write(&path, b"PK\x03\x04").unwrap();
-    let error = crate::formats::open(&path).err().unwrap();
+    let error = crate::open(&path).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::Unsupported);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1142,12 +1142,238 @@ fn a_format_whose_feature_is_off_is_unsupported_and_names_the_feature() {
     let _ = std::fs::remove_dir_all(&dir);
     #[cfg(not(feature = "markup"))]
     assert_eq!(
-        parse_markdown_book("# a", "t").unwrap_err().kind(),
+        open_bytes(b"# a", Format::Markdown).unwrap_err().kind(),
         ErrorKind::Unsupported
     );
     #[cfg(not(feature = "mobi"))]
     assert_eq!(
-        parse_mobi_book(b"x", "t").unwrap_err().kind(),
+        open_bytes(b"x", Format::Mobi).unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+}
+
+use crate::ErrorKind;
+
+// ---- 入口: `max_text_bytes` と、`open_bytes` が `parse_*` と同じ本を作ること ----
+
+/// 単一ファイルのテキストの本になる形式のうち、feature が有効なもの。
+#[allow(clippy::vec_init_then_push)]
+fn text_formats() -> Vec<(Format, &'static str)> {
+    #[allow(unused_mut)]
+    let mut formats = Vec::new();
+    #[cfg(feature = "aozora")]
+    formats.push((Format::Aozora, "txt"));
+    #[cfg(feature = "web")]
+    formats.push((Format::Html, "html"));
+    #[cfg(feature = "markup")]
+    formats.push((Format::Markdown, "md"));
+    formats
+}
+
+fn a_text_book(format: Format, body: &str) -> String {
+    match format {
+        Format::Html => format!("<html><body><p>{body}</p></body></html>"),
+        _ => format!("題名\n著者\n\n{body}\n"),
+    }
+}
+
+/// 試験用のフォルダに本を書いて、そのパスを返す。
+fn write_book(
+    name: &str,
+    extension: &str,
+    bytes: &[u8],
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "hayate-formats-entry-{name}-{}-{extension}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("book.{extension}"));
+    std::fs::write(&path, bytes).unwrap();
+    (dir, path)
+}
+
+#[test]
+fn max_text_bytes_lowers_the_limit_for_bytes_and_for_paths() {
+    for (format, extension) in text_formats() {
+        let text = a_text_book(format, "本文です。");
+        let bytes = text.as_bytes();
+        let mut options = OpenOptions {
+            max_text_bytes: Some(bytes.len() as u64 - 1),
+            ..Default::default()
+        };
+        let error = options.open_bytes(bytes, format).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::LimitExceeded, "{format:?} bytes");
+        let (dir, path) = write_book("lower", extension, bytes);
+        let error = options.open(&path).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::LimitExceeded, "{format:?} path");
+        // ちょうど入る大きさなら開ける。
+        options.max_text_bytes = Some(bytes.len() as u64);
+        assert!(
+            options.open_bytes(bytes, format).is_ok(),
+            "{format:?} bytes"
+        );
+        assert!(options.open(&path).is_ok(), "{format:?} path");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn max_text_bytes_never_raises_the_fixed_limit() {
+    let Some((format, extension)) = text_formats().into_iter().next() else {
+        return;
+    };
+    let mut text = a_text_book(format, "本文です。");
+    let padding = MAX_FILE_BYTES as usize + 1 - text.len();
+    text.push_str(&" ".repeat(padding));
+    assert_eq!(text.len() as u64, MAX_FILE_BYTES + 1);
+    for limit in [
+        None,
+        Some(MAX_FILE_BYTES),
+        Some(MAX_FILE_BYTES + 1),
+        Some(u64::MAX),
+    ] {
+        let options = OpenOptions {
+            max_text_bytes: limit,
+            ..Default::default()
+        };
+        let error = options.open_bytes(text.as_bytes(), format).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::LimitExceeded, "{limit:?} bytes");
+    }
+    let (dir, path) = write_book("raise", extension, text.as_bytes());
+    let options = OpenOptions {
+        max_text_bytes: Some(u64::MAX),
+        ..Default::default()
+    };
+    assert_eq!(
+        options.open(&path).unwrap_err().kind(),
+        ErrorKind::LimitExceeded
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_default_options_refuse_no_text_book() {
+    assert_eq!(OpenOptions::default().max_text_bytes, None);
+    for (format, extension) in text_formats() {
+        let text = a_text_book(format, "本文です。");
+        assert!(
+            OpenOptions::default()
+                .open_bytes(text.as_bytes(), format)
+                .is_ok(),
+            "{format:?} bytes"
+        );
+        let (dir, path) = write_book("default", extension, text.as_bytes());
+        assert!(crate::open(&path).is_ok(), "{format:?} path");
+        assert!(
+            OpenOptions::default().open(&path).is_ok(),
+            "{format:?} path"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn max_text_bytes_leaves_the_other_formats_alone() {
+    #[cfg(feature = "mobi")]
+    {
+        let options = OpenOptions {
+            max_text_bytes: Some(1),
+            ..Default::default()
+        };
+        let mobi = include_bytes!("../../tests/fixtures/sample.mobi");
+        assert!(options.open_bytes(mobi, Format::Mobi).is_ok());
+    }
+}
+
+/// UTF-8 のバイト列は、文字コードの見分けを通っても、そのまま読まれる。
+#[test]
+fn utf8_text_is_not_mistaken_for_another_encoding() {
+    // Shift_JIS や EUC-JP として読むと化ける、仮名・漢字・記号・絵文字を含む。
+    let body = "吾輩は猫である。名前はまだ無い。ｱｲｳ ①②③ 髙﨑 😀";
+    for (format, _) in text_formats() {
+        let text = a_text_book(format, body);
+        let book = crate::open_bytes(text.as_bytes(), format).unwrap();
+        let all: String = book.chapters.iter().map(|c| c.xhtml.as_str()).collect();
+        assert!(all.contains(body), "{format:?}: {all}");
+    }
+}
+
+/// `open_bytes` が内部で渡す題名の既定は、`NO_TITLE`。
+#[test]
+fn open_bytes_builds_the_same_book_as_the_parsers() {
+    fn same(a: &Book, b: &Book, what: &str) {
+        assert_eq!(a.title, b.title, "{what}");
+        assert_eq!(a.chapters.len(), b.chapters.len(), "{what}");
+        for (x, y) in a.chapters.iter().zip(&b.chapters) {
+            assert_eq!(x.xhtml, y.xhtml, "{what}");
+        }
+    }
+    #[allow(unused_variables)]
+    let body = "本文です。";
+    #[cfg(feature = "aozora")]
+    {
+        let text = a_text_book(Format::Aozora, body);
+        let by_bytes = crate::open_bytes(text.as_bytes(), Format::Aozora).unwrap();
+        same(
+            &by_bytes,
+            &parse_aozora_text(&text, None).unwrap(),
+            "aozora",
+        );
+    }
+    #[cfg(feature = "web")]
+    {
+        let text = a_text_book(Format::Html, body);
+        let by_bytes = crate::open_bytes(text.as_bytes(), Format::Html).unwrap();
+        same(
+            &by_bytes,
+            &parse_html_book(&text, NO_TITLE).unwrap(),
+            "html",
+        );
+    }
+    #[cfg(feature = "markup")]
+    {
+        let text = format!("# 見出し\n\n{body}\n");
+        let by_bytes = crate::open_bytes(text.as_bytes(), Format::Markdown).unwrap();
+        same(
+            &by_bytes,
+            &parse_markdown_book(&text, NO_TITLE).unwrap(),
+            "markdown",
+        );
+        let by_bytes = crate::open_bytes(text.as_bytes(), Format::Rst).unwrap();
+        same(
+            &by_bytes,
+            &parse_markup_book(&text, NO_TITLE, MarkupKind::RestructuredText).unwrap(),
+            "rst",
+        );
+    }
+    #[cfg(feature = "fb2")]
+    {
+        let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><FictionBook xmlns=\"http://www.gribuser.ru/xml/fictionbook/2.0\"><description><title-info><book-title>題</book-title></title-info></description><body><section><p>本文です。</p></section></body></FictionBook>";
+        let by_bytes = crate::open_bytes(xml.as_bytes(), Format::Fb2).unwrap();
+        same(&by_bytes, &parse_fb2_book(xml, NO_TITLE).unwrap(), "fb2");
+    }
+    #[cfg(feature = "mobi")]
+    {
+        let mobi = include_bytes!("../../tests/fixtures/sample.mobi");
+        let by_bytes = crate::open_bytes(mobi, Format::Mobi).unwrap();
+        same(&by_bytes, &parse_mobi_book(mobi, NO_TITLE).unwrap(), "mobi");
+    }
+}
+
+/// どの入口も、壊れた本を `Err` にして、落ちない。
+#[test]
+fn every_entry_returns_an_error_for_a_broken_book() {
+    let options = OpenOptions {
+        max_text_bytes: Some(8),
+        ..Default::default()
+    };
+    assert!(crate::open_bytes(b"not a book", Format::Epub).is_err());
+    assert!(options.open_bytes(b"not a book", Format::Epub).is_err());
+    assert!(crate::open("/nonexistent/book.epub").is_err());
+    assert!(options.open("/nonexistent/book.epub").is_err());
+    assert_eq!(
+        crate::open("book-without-an-extension").unwrap_err().kind(),
         ErrorKind::Unsupported
     );
 }

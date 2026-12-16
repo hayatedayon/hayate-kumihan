@@ -1014,10 +1014,21 @@ fn open_kfx_unguarded(path: &Path) -> Result<Book> {
     parse_kfx_book(&bytes)
 }
 
+/// Print Replica に埋め込まれた PDF を、PDF の読み手で本にする。読み手が無い構成（feature `pdf` が無効）では `Unsupported` で断る。
+#[cfg(feature = "pdf")]
+fn print_replica_pdf(pdf: &[u8]) -> Result<Book> {
+    crate::formats::parse_pdf_book(pdf, Path::new("print-replica.pdf"))
+}
+
+#[cfg(not(feature = "pdf"))]
+fn print_replica_pdf(_pdf: &[u8]) -> Result<Book> {
+    Err(Error::unsupported("pdf (feature `pdf` is disabled)"))
+}
+
 /// Parse DRM-free KFX bytes (a CONT container, or a
 /// KFX-ZIP wrapping one or more CONT fragments) into a
 /// [`Book`].
-pub fn parse_kfx_book(bytes: &[u8]) -> Result<Book> {
+pub(crate) fn parse_kfx_book(bytes: &[u8]) -> Result<Book> {
     crate::book::guard(|| parse_kfx_book_unguarded(bytes))
 }
 
@@ -1485,7 +1496,7 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
     // embedded PDF to the PDF reader, keeping KFX metadata.
     if let Some(pdf) = pdf_payload {
         if storylines.is_empty() {
-            let mut pdf_book = crate::formats::parse_pdf_book(pdf, Path::new("print-replica.pdf"))?;
+            let mut pdf_book = print_replica_pdf(pdf)?;
             if !book.title.is_empty() {
                 pdf_book.title = book.title.clone();
                 metadata.titles = vec![book.title.clone()];

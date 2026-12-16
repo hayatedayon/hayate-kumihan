@@ -112,7 +112,7 @@ pub fn open_and_layout(
     let file = TempBook::new(tag, ext, bytes);
     let mut engine = Engine::builder().max_layout_threads(1).build();
     let start = Instant::now();
-    match engine.open_book(&file.0) {
+    match hayate_kumihan::open(&file.0) {
         Ok(book) => {
             let (pages, mut errors) = match engine.layout(&book, settings) {
                 Ok(pages) => (pages, Vec::new()),

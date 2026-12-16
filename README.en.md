@@ -46,8 +46,8 @@ use hayate_kumihan::{Engine, LayoutSettings};
 use hayate_kumihan_render_tiny_skia::Renderer;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let book = hayate_kumihan::open("book.epub")?;
     let mut engine = Engine::new();
-    let book = engine.open_book("book.epub")?;
     println!("{} ({} chapters)", book.title, book.chapters.len());
 
     let pages = engine.layout(&book, &LayoutSettings::default())?;

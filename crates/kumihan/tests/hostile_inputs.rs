@@ -123,7 +123,7 @@ fn chapter_full_of_unclosed_style_tags_opens_in_linear_time() {
         // 開く処理だけを測る。小さい方の測定が手元のデバッグビルドで 100 ミリ秒ほどになる回数だけ開く。
         scaling::repeat_timed(3, || {
             let started = std::time::Instant::now();
-            let book = hayate_kumihan::Engine::new().open_book(&file.0);
+            let book = hayate_kumihan::open(&file.0);
             let took = started.elapsed();
             assert!(book.is_ok(), "{:?}", book.err());
             took
@@ -142,7 +142,7 @@ fn cb7_asking_for_a_huge_lzma2_dictionary_is_refused_before_allocating() {
     // 同じ作りで辞書が小さければ、普通に開く（作りが壊れていないことの対照）。
     let ok = sevenz_with_lzma2_dictionary("page.png", png, 18);
     let file = TempBook::new("cb7-ok", "cb7", &ok);
-    let book = hayate_kumihan::Engine::new().open_book(&file.0);
+    let book = hayate_kumihan::open(&file.0);
     assert!(book.is_ok(), "{:?}", book.err());
 }
 
@@ -161,7 +161,7 @@ fn cbz_declaring_more_than_the_total_image_limit_is_refused_before_reading() {
     let mut cbz = zip_bytes(&refs, false);
     set_declared_sizes(&mut cbz, 63 * 1024 * 1024);
     let file = TempBook::new("cbz-over", "cbz", &cbz);
-    let err = hayate_kumihan::Engine::new().open_book(&file.0).err();
+    let err = hayate_kumihan::open(&file.0).err();
     assert!(
         err.as_ref()
             .is_some_and(|e| e.to_string().contains("total image bytes")),

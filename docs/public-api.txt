@@ -36,9 +36,6 @@ Engine | struct | {  ..private }
     .new:fn() -> Self
     .builder:fn() -> EngineBuilder
     .take_layout_warnings:fn(self: &mut Self) -> Vec<LayoutWarning>
-    .open_book:fn<impl AsRef<Path>>(self: &mut Self, path: impl AsRef) -> Result<Book>
-    .open_bytes:fn(self: &mut Self, bytes: &[u8], format: Format) -> Result<Book>
-    .open_book_with_options:fn<impl AsRef<Path>>(self: &mut Self, path: impl AsRef, options: &OpenOptions) -> Result<Book>
     .load_user_font_bytes:fn(self: &mut Self, bytes: &[u8]) -> Result<LoadedFont>
     .load_user_font_file:fn<impl AsRef<Path>>(self: &mut Self, path: impl AsRef) -> Result<LoadedFont>
     .available_font_families:fn(self: &Self) -> Vec<String>
@@ -144,10 +141,8 @@ Limits | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
     .max_cached_chapters:fn(self: &Self) -> usize
     .max_cached_pages:fn(self: &Self) -> usize
-    .max_text_bytes:fn(self: &Self) -> u64
     .with_max_cached_chapters:fn(self: Self, chapters: usize) -> Self
     .with_max_cached_pages:fn(self: Self, pages: usize) -> Self
-    .with_max_text_bytes:fn(self: Self, bytes: u64) -> Self
 LinkArea | struct [non_exhaustive] | { rect: Rect, target: LinkTarget }
     traits: Clone, Debug
 LoadedFont | struct [non_exhaustive] | { families: Vec<String> }
@@ -159,8 +154,10 @@ Metadata | struct [non_exhaustive] | { creators: Vec<String>, creator_details: V
 NonLinear | enum | { OutOfFlow, InFlow }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     .includes:fn(self: Self, chapter: &Chapter) -> bool
-OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<(f32, f32)> }
+OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<(f32, f32)>, max_text_bytes: Option<u64> }
     traits: Clone, Debug, Default
+    .open:fn<impl AsRef<Path>>(self: &Self, path: impl AsRef) -> Result<Book>
+    .open_bytes:fn(self: &Self, bytes: &[u8], format: Format) -> Result<Book>
 Page | struct [non_exhaustive] | { width: f32, height: f32, items: Vec<DisplayItem>, links: Vec<LinkArea>, chapter_index: usize, char_start: CharOffset, char_end: CharOffset, vertical: bool, background: Option<Color> }
     traits: Clone, Debug
     .new:fn(width: f32, height: f32) -> Self
@@ -253,8 +250,10 @@ book::Metadata | struct [non_exhaustive] | { creators: Vec<String>, creator_deta
 book::NonLinear | enum | { OutOfFlow, InFlow }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     .includes:fn(self: Self, chapter: &Chapter) -> bool
-book::OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<(f32, f32)> }
+book::OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<(f32, f32)>, max_text_bytes: Option<u64> }
     traits: Clone, Debug, Default
+    .open:fn<impl AsRef<Path>>(self: &Self, path: impl AsRef) -> Result<Book>
+    .open_bytes:fn(self: &Self, bytes: &[u8], format: Format) -> Result<Book>
 book::OverlayClip | struct [non_exhaustive] | { fragment: Option<String>, char_offset: Option<CharOffset>, audio_href: String, clip_begin_ms: u64, clip_end_ms: Option<u64> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
 book::PageProgressionDirection | enum | { Ltr, Rtl }
@@ -496,23 +495,8 @@ formats::Format | enum [non_exhaustive] | { Epub, Aozora, Html, Markdown, Fb2, M
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     .from_path:fn(path: &Path) -> Result<Format>
     .from_extension:fn(extension: &str) -> Result<Format>
-formats::MarkupKind | enum [non_exhaustive] | { RestructuredText, Org, AsciiDoc, Tex }
-    traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
 formats::decode_text_bytes | function | fn(bytes: &[u8]) -> String
 formats::list_renditions | function | fn(path: &Path) -> Result<Vec<PublicationRendition>>
-formats::open_bytes | function | fn(bytes: &[u8], format: Format) -> Result<Book>
-formats::open_epub_bytes | function | fn(bytes: &[u8], options: &OpenOptions) -> Result<Book>
-formats::open_with_options | function | fn(path: &Path, options: &OpenOptions) -> Result<Book>
-formats::parse_aozora_text | function | fn(text: &str, title_hint: Option<&str>) -> Result<Book>
-formats::parse_cbt_book | function | fn(bytes: &[u8], path: &Path) -> Result<Book>
-formats::parse_fb2_book | function | fn(xml: &str, title_hint: &str) -> Result<Book>
-formats::parse_html_book | function | fn(html: &str, title_hint: &str) -> Result<Book>
-formats::parse_kfx_book | function | fn(bytes: &[u8]) -> Result<Book>
-formats::parse_markdown_book | function | fn(markdown: &str, title_hint: &str) -> Result<Book>
-formats::parse_markup_book | function | fn(text: &str, title_hint: &str, kind: MarkupKind) -> Result<Book>
-formats::parse_mobi_book | function | fn(bytes: &[u8], title_hint: &str) -> Result<Book>
-formats::parse_pdb_book | function | fn(bytes: &[u8], title_hint: &str) -> Result<Book>
-formats::parse_pdf_book | function | fn(bytes: &[u8], path: &Path) -> Result<Book>
 lazy | mod | 
 lazy::BookInfo | struct [non_exhaustive] | { title: String, metadata: Metadata, toc: Vec<TocEntry>, chapters: Vec<ChapterInfo>, fixed_layout: bool, rtl: bool, vertical: bool, cover_href: Option<String>, entry_count: usize }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
@@ -538,6 +522,8 @@ notes::NoteReference | struct [non_exhaustive] | { chapter_index: usize, char_st
 notes::footnote_for_href | function | fn(book: &Book, href: &str) -> Option<Footnote>
 notes::footnotes | function | fn(book: &Book) -> Vec<Footnote>
 notes::note_references | function | fn(book: &Book) -> Vec<NoteReference>
+open | function | fn<impl AsRef<Path>>(path: impl AsRef) -> Result<Book>
+open_bytes | function | fn(bytes: &[u8], format: Format) -> Result<Book>
 reading | mod | 
 reading::DictionaryContext | struct [non_exhaustive] | { chapter_index: usize, selection_start: CharOffset, selection_end: CharOffset, selected: String, before: String, after: String, context: String, context_start: CharOffset, context_end: CharOffset }
     traits: Clone, Debug, PartialEq, StructuralPartialEq

@@ -40,7 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut engine = Engine::builder()
         .max_layout_threads(threads.unwrap_or(0))
         .build();
-    let book = engine.open_book(&epub_path)?;
+    let book = hayate_kumihan::open(&epub_path)?;
     println!(
         "title={:?} chapters={} vertical={} fixed_layout={}",
         book.title,

@@ -21,7 +21,7 @@ pub(crate) fn markup_from_bytes(bytes: &[u8], path: &Path, kind: MarkupKind) -> 
 }
 
 /// Convert markup text of the given dialect into a [`Book`]. `title_hint` names the book when the text has none.
-pub fn parse_markup_book(text: &str, title_hint: &str, kind: MarkupKind) -> Result<Book> {
+pub(crate) fn parse_markup_book(text: &str, title_hint: &str, kind: MarkupKind) -> Result<Book> {
     crate::book::guard(|| Ok(markup_book(text, title_hint, kind)))
 }
 

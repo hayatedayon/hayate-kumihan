@@ -91,7 +91,7 @@ pub(super) fn open_book_info_unguarded(path: &Path) -> Result<BookInfo> {
             ArchiveKind::Zip(ZipKind::Comic) => return comic_info(&mut zip, entry_count),
             ArchiveKind::Zip(_) => {
                 return Err(Error::unsupported(
-                    "a zip that is neither an EPUB nor a comic; open it with open_book",
+                    "a zip that is neither an EPUB nor a comic; open it with open",
                 ))
             }
         }
@@ -370,7 +370,7 @@ mod tests {
                 ("sp ace.xhtml", page),
             ],
         );
-        let book = crate::formats::open(&path).unwrap();
+        let book = crate::open(&path).unwrap();
         let info = open_book_info(&path).unwrap();
         let from_book: Vec<_> = book
             .chapters
@@ -516,7 +516,7 @@ mod tests {
             ("two-items-rev.epub", true, "cover2.png", "二つ目の目次"),
         ] {
             let path = two_cover_two_nav_book(name, reversed);
-            let book = crate::formats::open(&path).unwrap();
+            let book = crate::open(&path).unwrap();
             let info = open_book_info(&path).unwrap();
             // どちらの本でも、書かれた順の最初の項目（fallback をたどった先）が選ばれる。
             assert_eq!(book.cover.as_ref().map(|c| c.href.as_str()), Some(cover));
@@ -588,7 +588,7 @@ mod tests {
                     ("cover.xhtml", "<html><body/></html>"),
                 ],
             );
-            let book = crate::formats::open(&path).unwrap();
+            let book = crate::open(&path).unwrap();
             let info = open_book_info(&path).unwrap();
             let cover = book.cover.as_ref().expect(name);
             assert_eq!(
@@ -647,7 +647,7 @@ mod tests {
 <navPoint id="p4" playOrder="4"><navLabel><text>外</text></navLabel><content src="https://example.com/x"/></navPoint>
 </navMap></ncx>"##;
         let path = package_book("ncx-only.epub", &opf, &[("toc.ncx", ncx)]);
-        let book = crate::formats::open(&path).unwrap();
+        let book = crate::open(&path).unwrap();
         let info = open_book_info(&path).unwrap();
         assert_eq!(book.toc.len(), 4);
         let shape = |toc: &[TocEntry]| {
@@ -701,7 +701,7 @@ mod tests {
             r#"<spine><itemref idref="a"/></spine>"#,
         );
         let path = package_book("metadata.epub", &opf, &[]);
-        let book = crate::formats::open(&path).unwrap();
+        let book = crate::open(&path).unwrap();
         let info = open_book_info(&path).unwrap();
         assert_eq!(info.title, book.title);
         assert_eq!(info.metadata, book.metadata);
@@ -745,7 +745,7 @@ mod tests {
             ),
         ] {
             let path = package_book(name, &opf(properties), &[]);
-            let book = crate::formats::open(&path).unwrap();
+            let book = crate::open(&path).unwrap();
             let info = open_book_info(&path).unwrap();
             assert_eq!(book.fixed_layout, fixed, "{name}");
             assert_eq!(info.fixed_layout, fixed, "{name}");
@@ -790,7 +790,7 @@ mod tests {
             ),
         ] {
             let path = package_book(name, &opf(spine_attr), &[("style.css", css)]);
-            let book = crate::formats::open(&path).unwrap();
+            let book = crate::open(&path).unwrap();
             let info = open_book_info(&path).unwrap();
             assert_eq!(book.vertical, vertical, "{name}");
             assert_eq!(info.vertical, vertical, "{name}");
@@ -859,7 +859,7 @@ mod tests {
             r#"<spine><itemref idref="a"/></spine>"#,
         );
         let path = package_book("many-items.epub", &opf, &[]);
-        let book_error = crate::formats::open(&path).err().unwrap();
+        let book_error = crate::open(&path).err().unwrap();
         let info_error = open_book_info(&path).unwrap_err();
         assert_eq!(book_error.kind(), ErrorKind::LimitExceeded);
         assert_eq!(info_error.kind(), ErrorKind::LimitExceeded);
@@ -871,7 +871,7 @@ mod tests {
     fn a_malformed_package_is_an_error_for_both_openings() {
         let opf = r#"<?xml version="1.0"?><package><metadata><dc:title>壊れ</metadata></package>"#;
         let path = package_book("malformed.epub", opf, &[]);
-        assert!(crate::formats::open(&path).is_err());
+        assert!(crate::open(&path).is_err());
         assert!(open_book_info(&path).is_err());
         let _ = std::fs::remove_file(path);
     }

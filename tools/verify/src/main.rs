@@ -133,7 +133,7 @@ const FIXED_VIEWPORT: (f32, f32) = (1000.0, 1400.0);
 /// 本を開いて組み、警告があれば `Err` で返す。
 fn layout_book(path: &Path) -> Result<(Engine, Vec<Page>), String> {
     let mut engine = Engine::new();
-    let book = engine.open_book(path).expect("本を開く");
+    let book = hayate_kumihan::open(path).expect("本を開く");
     let settings = verify_settings();
     let pages = match layout_kind() {
         LayoutKind::Pages => engine.layout(&book, &settings).expect("組む"),
@@ -1103,7 +1103,7 @@ mod tests {
         fs::write(&file, synthetic_fixed_epub()).unwrap();
         let mut engine = Engine::new();
         let font = engine.load_user_font_bytes(TEST_FONT).expect("字体を読む");
-        let book = engine.open_book(&file).expect("本を開く");
+        let book = hayate_kumihan::open(&file).expect("本を開く");
         fs::remove_dir_all(&dir).unwrap();
         assert!(book.fixed_layout);
         assert_eq!(book.fixed_layout_pages.len(), 3);

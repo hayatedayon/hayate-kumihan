@@ -24,7 +24,7 @@ pub(crate) fn open_pdb_unguarded(path: &Path) -> Result<Book> {
 }
 
 /// Convert a PalmDOC (PDB) file held in memory into a [`Book`]. `title_hint` names the book when the file has none.
-pub fn parse_pdb_book(bytes: &[u8], title_hint: &str) -> Result<Book> {
+pub(crate) fn parse_pdb_book(bytes: &[u8], title_hint: &str) -> Result<Book> {
     crate::book::guard(|| parse_pdb_book_unguarded(bytes, title_hint))
 }
 

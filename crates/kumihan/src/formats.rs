@@ -5,49 +5,53 @@
 //! Everything converts into the same [`Book`] shape (chapters of
 //! XHTML), so layout/search/CFI work unchanged.
 //! MOBI/AZW3 (a PalmDB container with its own compression and index
-//! records, read by [`parse_mobi_book`]) is opened here too.
+//! records) is opened here too.
 //!
-//! A file is opened through [`Format::from_path`] and `Engine::open_book`;
-//! memory is opened through [`open_bytes`]. The `parse_*` functions turn text
-//! or bytes the caller already holds into a [`Book`].
+//! A file is opened with [`crate::open`], and memory with [`crate::open_bytes`];
+//! [`crate::OpenOptions`] opens either with options. The format of a file is
+//! chosen by [`Format::from_path`].
 
-// Every way to open a book other than `Engine::open_book`, in one place. The
-// engine registers the embedded fonts of a book from any of them when it
-// first lays the book out.
+// Every way to open a book, in one place. The engine registers the embedded
+// fonts of a book from any of them when it first lays the book out.
 #[cfg(feature = "aozora")]
 pub(crate) use crate::aozora::open_aozora;
 #[cfg(feature = "aozora")]
-pub use crate::aozora::parse_aozora_text;
+pub(crate) use crate::aozora::parse_aozora_text;
 use crate::book::{
     Book, Chapter, Error, Metadata, OpenOptions, PageProgressionDirection, Result, TocEntry,
 };
 #[cfg(feature = "comic")]
 pub(crate) use crate::comic::open_cbt;
 #[cfg(feature = "comic")]
-pub use crate::comic::parse_cbt_book;
+pub(crate) use crate::comic::parse_cbt_book;
 #[cfg(feature = "documents")]
 pub(crate) use crate::documents::{open_docx, open_odt, open_rtf, open_xps};
 #[cfg(feature = "epub")]
-pub use crate::epub::{list_renditions, open_epub_bytes};
+pub use crate::epub::list_renditions;
+#[cfg(feature = "epub")]
+pub(crate) use crate::epub::open_epub_bytes;
 #[cfg(feature = "kfx")]
 pub(crate) use crate::kfx::open_kfx;
 #[cfg(feature = "kfx")]
-pub use crate::kfx::parse_kfx_book;
+pub(crate) use crate::kfx::parse_kfx_book;
 use crate::location::CharOffset;
 #[cfg(feature = "mobi")]
 pub(crate) use crate::mobi::open_mobi;
 #[cfg(feature = "mobi")]
-pub use crate::mobi::parse_mobi_book;
+pub(crate) use crate::mobi::parse_mobi_book;
 #[cfg(feature = "pdf")]
 pub(crate) use crate::pdf::open_pdf;
 #[cfg(feature = "pdf")]
-pub use crate::pdf::parse_pdf_book;
+pub(crate) use crate::pdf::parse_pdf_book;
 pub use crate::text_decode::decode_text_bytes;
 #[cfg_attr(not(feature = "full"), allow(dead_code, unused_imports))]
 use std::collections::HashMap;
 #[cfg_attr(not(feature = "full"), allow(unused_imports))]
 use std::io::Read;
 use std::path::Path;
+
+#[cfg(test)]
+use crate::open_bytes;
 
 const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// The title of a book held in memory that has none of its own.
@@ -65,7 +69,7 @@ const MAX_CHAPTERS: usize = 5_000;
 
 /// `path` が単一ファイルのテキストの本（青空文庫のテキスト・HTML・Markdown・FB2）の
 /// 拡張子で、大きさが `max_text_bytes`（と `MAX_FILE_BYTES`）を超えていたら、開く前に断る。
-/// `Engine::open_bytes` が bytes に掛けているのと同じ上限を、パスで開くときにも掛ける。
+/// `open_bytes` が bytes に掛けているのと同じ上限を、パスで開くときにも掛ける。
 pub(crate) fn check_text_book_size(path: &Path, max_text_bytes: u64) -> Result<()> {
     let is_text = path
         .extension()
@@ -104,9 +108,7 @@ fn read_capped(path: &Path) -> Result<Vec<u8>> {
 /// The format of a book.
 ///
 /// A file path says its format by its extension ([`Format::from_path`]);
-/// bytes in memory do not, so the caller says it ([`Engine::open_bytes`]).
-///
-/// [`Engine::open_bytes`]: crate::Engine::open_bytes
+/// bytes in memory do not, so the caller says it ([`crate::open_bytes`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Format {
@@ -241,16 +243,23 @@ impl Format {
     }
 }
 
-/// Open a book from a file, choosing the format by its extension. See [`Format::from_path`].
-pub(crate) fn open(path: &Path) -> Result<Book> {
-    open_with_options(path, &OpenOptions::default())
+/// Open a book from a file with `options`. The format is chosen by the extension of `path`.
+/// A book written as a single text file that is larger than the text limit of `options` is
+/// refused before it is read.
+///
+/// This does not catch a panic; the public entry points ([`OpenOptions::open`] and the
+/// functions built on it) do.
+pub(crate) fn open_with_options(path: &Path, options: &OpenOptions) -> Result<Book> {
+    check_text_book_size(path, text_limit(options))?;
+    open_with_options_unguarded(path, options)
 }
 
-/// Open a book from a file, choosing a rendition when an EPUB has several (the
-/// default is the first rootfile in container.xml). The format is chosen by the
-/// extension of `path`.
-pub fn open_with_options(path: &Path, options: &OpenOptions) -> Result<Book> {
-    crate::book::guard(|| open_with_options_unguarded(path, options))
+/// The largest single-text-file book `options` allows: the fixed limit, or the lower limit the
+/// caller asked for.
+pub(crate) fn text_limit(options: &OpenOptions) -> u64 {
+    options
+        .max_text_bytes
+        .map_or(MAX_FILE_BYTES, |limit| limit.min(MAX_FILE_BYTES))
 }
 
 fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Book> {
@@ -362,38 +371,25 @@ pub(crate) fn open_path(path: &Path, format: Format, options: &OpenOptions) -> R
     }
 }
 
-/// Open a book from bytes in memory, without an [`Engine`].
+/// Open a book held in memory with `options`. See [`OpenOptions::open_bytes`].
 ///
-/// This differs from [`Engine::open_bytes`] in two ways:
-///
-/// - The size limit for a book written as a single text file (Aozora Bunko
-///   text, HTML, Markdown and the like) is fixed at 32 MiB. `Engine::open_bytes`
-///   uses [`Limits::max_text_bytes`], which can be lowered but never raised
-///   above that.
-/// - Fonts embedded in the book are not registered. Only `Engine::open_bytes`
-///   makes them available for typesetting.
-///
-/// [`Engine`]: crate::Engine
-/// [`Engine::open_bytes`]: crate::Engine::open_bytes
-/// [`Limits::max_text_bytes`]: crate::Limits::max_text_bytes
-pub fn open_bytes(bytes: &[u8], format: Format) -> Result<Book> {
-    open_bytes_within(bytes, format, MAX_FILE_BYTES)
-}
-
-/// [`open_bytes`] with a stricter limit on single-file text books.
+/// This does not catch a panic; the public entry points do.
 #[allow(unused_variables)] // どの feature も無効だと、どの枝も引数を使わない
-pub(crate) fn open_bytes_within(bytes: &[u8], format: Format, max_text_bytes: u64) -> Result<Book> {
+pub(crate) fn open_bytes_with(bytes: &[u8], format: Format, options: &OpenOptions) -> Result<Book> {
+    let max_text_bytes = text_limit(options);
     let text_limit = |bytes: &[u8]| {
-        if bytes.len() as u64 > max_text_bytes.min(MAX_FILE_BYTES) {
+        if bytes.len() as u64 > max_text_bytes {
             Err(Error::limit_exceeded("file size"))
         } else {
             Ok(())
         }
     };
+    #[cfg(test)]
+    crate::book::fault::check("open_bytes");
     let no_title = Path::new(NO_TITLE);
-    crate::book::guard(|| match format {
+    match format {
         #[cfg(feature = "epub")]
-        Format::Epub => open_epub_bytes(bytes, &OpenOptions::default()),
+        Format::Epub => open_epub_bytes(bytes, options),
         #[cfg(not(feature = "epub"))]
         Format::Epub => Err(stub::disabled!("epub")),
         #[cfg(feature = "aozora")]
@@ -514,8 +510,8 @@ pub(crate) fn open_bytes_within(bytes: &[u8], format: Format, max_text_bytes: u6
         #[cfg(not(feature = "documents"))]
         Format::Rtf | Format::Docx | Format::Odt | Format::Xps => Err(stub::disabled!("documents")),
         #[cfg(feature = "aozora")]
-        Format::Zip => zip_book::open_zip_bytes(bytes, &OpenOptions::default()),
-    })
+        Format::Zip => zip_book::open_zip_bytes(bytes, options),
+    }
 }
 
 #[cfg_attr(not(feature = "full"), allow(dead_code, unused_imports))]
@@ -552,21 +548,25 @@ pub(crate) use self::common::{decode_entities, escape_html, heading_toc, is_imag
 #[cfg(feature = "mobi")]
 use self::ereader::*;
 #[cfg(feature = "fb2")]
-pub use self::fb2::parse_fb2_book;
+pub(crate) use self::fb2::parse_fb2_book;
 #[cfg(feature = "fb2")]
 use self::fb2::*;
 #[cfg(feature = "fb2")]
 pub(crate) use self::fb2::{open_fb2, open_fbz};
 #[cfg_attr(not(feature = "full"), allow(dead_code, unused_imports))]
 use self::json::*;
+#[cfg(feature = "markup")]
+pub(crate) use self::markdown::parse_markdown_book;
+#[cfg(all(test, feature = "markup"))]
+pub(crate) use self::markup::parse_markup_book;
 #[cfg(all(test, feature = "markup"))]
 use self::markup::*;
 #[cfg(feature = "mobi")]
 pub(crate) use self::palmdoc::open_pdb;
 #[cfg(feature = "mobi")]
-pub use self::palmdoc::parse_pdb_book;
+pub(crate) use self::palmdoc::parse_pdb_book;
 pub(crate) use self::single_html::html_book;
-pub use self::single_html::parse_html_book;
+pub(crate) use self::single_html::parse_html_book;
 #[allow(unused_imports)]
 pub use self::stub::*;
 #[cfg(feature = "aozora")]
@@ -577,8 +577,6 @@ use self::zip_book::*;
 pub(crate) use self::zip_book::{classify_archive, open_zip_kind, ArchiveKind, ZipKind};
 #[cfg(feature = "markup")]
 pub(crate) use self::{markdown::open_markdown, markup::open_markup};
-#[cfg(feature = "markup")]
-pub use self::{markdown::parse_markdown_book, markup::parse_markup_book};
 #[cfg(feature = "web")]
 pub(crate) use self::{
     single_html::open_html,
@@ -586,12 +584,11 @@ pub(crate) use self::{
     webpub::open_webpub,
 };
 
-/// Which lightweight markup dialect [`parse_markup_book`]
-/// should read. Only the common heading/paragraph/list/emphasis
+/// Which lightweight markup dialect a Rst, Org, AsciiDoc or Tex book is
+/// read as. Only the common heading/paragraph/list/emphasis
 /// core is converted; macros and includes are never executed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum MarkupKind {
+pub(crate) enum MarkupKind {
     /// reStructuredText.
     RestructuredText,
     /// Org mode.

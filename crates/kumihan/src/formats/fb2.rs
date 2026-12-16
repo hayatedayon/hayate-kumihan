@@ -29,7 +29,7 @@ pub(crate) fn fb2_text(bytes: &[u8]) -> String {
 /// FictionBook 2 subset: title-info metadata, body sections as
 /// chapters, paragraphs/subtitles/empty lines, emphasis/strong/
 /// links, inline images and the coverpage binary.
-pub fn parse_fb2_book(xml: &str, title_hint: &str) -> Result<Book> {
+pub(crate) fn parse_fb2_book(xml: &str, title_hint: &str) -> Result<Book> {
     crate::book::guard(|| Ok(fb2_book(xml, title_hint)))
 }
 

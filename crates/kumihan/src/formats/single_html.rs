@@ -35,7 +35,7 @@ pub(crate) fn open_html_unguarded(path: &Path) -> Result<Book> {
 }
 
 /// Convert one HTML document into a [`Book`]. `title_hint` names the book when the document has no title of its own.
-pub fn parse_html_book(html: &str, title_hint: &str) -> Result<Book> {
+pub(crate) fn parse_html_book(html: &str, title_hint: &str) -> Result<Book> {
     crate::book::guard(|| Ok(html_book(html, title_hint)))
 }
 
