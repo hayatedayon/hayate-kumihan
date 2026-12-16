@@ -1,0 +1,17 @@
+[package]
+name = "hayate-kumihan-verify"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Byte-for-byte check that a layout has not changed (not part of the library)"
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "verify"
+path = "src/main.rs"
+
+# 本は Engine で開くので `full`。外の依存は足さない（std とこのワークスペースのクレートだけ）。
+[dependencies]
+hayate-kumihan = { path = "../../crates/kumihan", version = "0.1.0", features = ["full"] }
+hayate-kumihan-render-tiny-skia = { path = "../../crates/render-tiny-skia", version = "0.1.0" }
