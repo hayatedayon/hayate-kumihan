@@ -17,7 +17,7 @@
 use crate::book::Book;
 use crate::display::Page;
 use crate::location::CharOffset;
-use crate::{Color, LayoutSettings};
+use crate::{Color, LayoutSettings, NonLinear, PageSide, WritingMode};
 
 /// Version of the serialised form, of the keys it holds and of the pages
 /// a layout produces.
@@ -223,45 +223,81 @@ pub(crate) fn book_fonts_key(book: &Book) -> u64 {
 ///
 /// Stable in the same way as [`book_cache_key`].
 pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
+    // 欄を 1 つ足すと、ここがコンパイルエラーになるように、`..` を付けずに
+    // すべての欄を取り出す。鍵に入れる欄は、ここで決める。
+    let LayoutSettings {
+        page_width,
+        page_height,
+        margin,
+        margin_top,
+        margin_right,
+        margin_bottom,
+        margin_left,
+        gutter,
+        page_side,
+        max_line_length,
+        font_size,
+        font_family,
+        line_pitch,
+        ruby_scale,
+        ruby_visible,
+        letter_spacing,
+        writing_mode,
+        text_color,
+        background_color,
+        override_css_color,
+        non_linear,
+        font_size_cap,
+    } = settings;
     let mut h = KeyWriter::new();
     for v in [
-        settings.page_width,
-        settings.page_height,
-        settings.margin,
-        settings.font_size,
-        settings.ruby_scale,
-        settings.letter_spacing,
+        page_width,
+        page_height,
+        margin,
+        font_size,
+        ruby_scale,
+        letter_spacing,
     ] {
-        h.f32(v);
+        h.f32(*v);
     }
-    h.str(&settings.font_family);
-    h.option(settings.line_pitch, KeyWriter::f32);
-    h.option(settings.writing_mode, |h, mode| h.u8(mode as u8));
+    h.str(font_family);
+    h.option(*line_pitch, KeyWriter::f32);
+    // 列挙の番号は保存されるので、並び順に頼らず、ここで固定する。
+    h.option(*writing_mode, |h, mode| {
+        h.u8(match mode {
+            WritingMode::Vertical => 0,
+            WritingMode::Horizontal => 1,
+        });
+    });
     for v in [
-        settings.margin_top,
-        settings.margin_right,
-        settings.margin_bottom,
-        settings.margin_left,
-        settings.max_line_length,
+        margin_top,
+        margin_right,
+        margin_bottom,
+        margin_left,
+        max_line_length,
     ] {
-        h.option(v, KeyWriter::f32);
+        h.option(*v, KeyWriter::f32);
     }
-    h.f32(settings.gutter);
-    h.u8(settings.page_side as u8);
-    h.bool(settings.ruby_visible);
-    h.option(settings.text_color, KeyWriter::color);
-    h.option(settings.background_color, KeyWriter::color);
-    h.bool(settings.override_css_color);
+    h.f32(*gutter);
+    h.u8(match page_side {
+        PageSide::Single => 0,
+        PageSide::Left => 1,
+        PageSide::Right => 2,
+    });
+    h.bool(*ruby_visible);
+    h.option(*text_color, KeyWriter::color);
+    h.option(*background_color, KeyWriter::color);
+    h.bool(*override_css_color);
     // Written only for `InFlow`, so a cache made under the default
     // stays valid and the two values never share one.
-    if settings.non_linear == crate::NonLinear::InFlow {
+    if *non_linear == NonLinear::InFlow {
         h.str("non-linear-in-flow");
     }
     // Written only when the cap is not the page's own, which only a scroll's
     // strip does, so a cache made without it stays valid.
-    if let Some(cap) = settings.font_size_cap {
+    if let Some(cap) = font_size_cap {
         h.str("font-size-cap");
-        h.f32(cap);
+        h.f32(*cap);
     }
     h.finish()
 }
@@ -418,7 +454,6 @@ impl PaginationCache {
 mod tests {
     use super::*;
     use crate::book::Chapter;
-    use crate::{NonLinear, PageSide, WritingMode};
 
     fn book_with_images(count: usize) -> Book {
         let mut book = Book {
