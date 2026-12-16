@@ -231,9 +231,9 @@ pub struct Fonts {
 /// re-matches against every system face and takes longer than a serial
 /// layout would). Each holds a clone of the font database as it was when the
 /// pool was built, so the pool is good only while the database is the same:
-/// `signature` is (face count, loaded fonts) at that time.
+/// `generation` is [`FontState::generation`] at that time.
 pub(crate) struct WorkerPool {
-    pub(crate) signature: (usize, usize),
+    pub(crate) generation: u64,
     pub(crate) workers: Vec<FontSystem>,
 }
 
@@ -283,6 +283,10 @@ pub(crate) struct FontState {
     pub(crate) loaded_fonts: HashMap<u64, (String, u16, bool)>,
     /// 本の字体。中身が同じ字体は、何冊の本が使っても面を 1 つだけ、内部の家族名で登録する。
     pub(crate) book_fonts: HashMap<FontKey, BookFont>,
+    /// 字体のデータベースに面を足した・外したときだけ増える番号。作業者の写しが古いかは、
+    /// 写しを取ったときの番号と比べて見分ける。面を足さなかった・外さなかった（読めない字体、
+    /// 登録済みの字体、参照の数の増減）ときは増やさない。
+    pub(crate) generation: u64,
     /// Only its scaling context is used: it draws a glyph without keeping the
     /// image (`get_image_uncached`), because its own cache has no limit.
     rasteriser: SwashCache,
@@ -411,6 +415,7 @@ impl Fonts {
                 layout_workers: None,
                 loaded_fonts: HashMap::new(),
                 book_fonts: HashMap::new(),
+                generation: 0,
                 rasteriser: SwashCache::new(),
                 glyphs: GlyphCache::new(),
             })),
@@ -462,6 +467,7 @@ impl Fonts {
         for face in faces {
             state.system.db_mut().push_face_info(face);
         }
+        state.generation += 1;
         let font = BookFont {
             internal,
             weight,

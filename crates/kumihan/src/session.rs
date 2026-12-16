@@ -236,7 +236,7 @@ impl BookSession {
             state
                 .layout_workers
                 .as_ref()
-                .is_some_and(|pool| pool.signature == signature_of(&state))
+                .is_some_and(|pool| pool.generation == state.generation)
         };
         let worth_parallel = self.max_layout_threads > 1 || pool_warm || work_bytes >= 1024 * 1024;
         // 並列に組んだ結果は、そのまま章の順に使う。組み直すのは、worker で落ちた章だけ。
@@ -272,24 +272,24 @@ impl BookSession {
         shared_budget: &Arc<std::sync::atomic::AtomicUsize>,
     ) -> Vec<Option<layout::LayoutOutcome>> {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        // One lock takes what the pool holds, the signature it is good for, and
-        // one copy of the database to build more workers from, so that the
-        // workers made here and their signature agree even when another
-        // thread registers a font meanwhile. A pool that is out of date is
-        // dropped after the lock is released.
+        // One lock takes what the pool holds, the generation of the database
+        // it was made from, and one copy of the database to build more
+        // workers from, so that the workers made here and their generation
+        // agree even when another thread registers a font meanwhile. A pool
+        // that is out of date is dropped after the lock is released.
         let mut stale = Vec::new();
-        let (mut workers, signature, locale, font_aliases, db) = {
+        let (mut workers, generation, locale, font_aliases, db) = {
             let mut state = self.fonts.lock();
-            let signature = signature_of(&state);
+            let generation = state.generation;
             let mut workers = Vec::new();
             if let Some(pool) = state.layout_workers.take() {
-                if pool.signature == signature {
+                if pool.generation == generation {
                     let mut all = pool.workers;
                     let keep = all.len().saturating_sub(threads);
                     workers = all.split_off(keep);
                     if !all.is_empty() {
                         state.layout_workers = Some(WorkerPool {
-                            signature,
+                            generation,
                             workers: all,
                         });
                     }
@@ -300,7 +300,7 @@ impl BookSession {
             let db = (workers.len() < threads).then(|| state.system.db().clone());
             (
                 workers,
-                signature,
+                generation,
                 state.system.locale().to_string(),
                 self.font_aliases.clone(),
                 db,
@@ -395,10 +395,10 @@ impl BookSession {
         let mut spare = Vec::new();
         {
             let mut state = self.fonts.lock();
-            if signature_of(&state) == signature {
+            if state.generation == generation {
                 let mut all = returned;
                 match state.layout_workers.take() {
-                    Some(pool) if pool.signature == signature => {
+                    Some(pool) if pool.generation == generation => {
                         all.extend(pool.workers);
                         spare = all.split_off(all.len().min(8));
                     }
@@ -406,7 +406,7 @@ impl BookSession {
                     None => {}
                 }
                 state.layout_workers = Some(WorkerPool {
-                    signature,
+                    generation,
                     workers: all,
                 });
             } else {
@@ -786,12 +786,6 @@ fn cut_warning(chapter_index: usize, cut: Option<layout::LayoutCeiling>) -> Opti
     })
 }
 
-/// What tells a worker's copy of the font database that it is out of date: the
-/// face count and the number of loaded fonts.
-fn signature_of(state: &crate::fonts::FontState) -> (usize, usize) {
-    (state.system.db().faces().count(), state.loaded_fonts.len())
-}
-
 /// Register the fonts a book embeds and make the aliases that turn its CSS
 /// family names into the names the font database knows them by. Called when a
 /// session is made, so a book opened by [`open`](crate::open) or
@@ -1162,6 +1156,130 @@ mod tests {
             font_with_widths("HayateSwapFont_", 200),
         );
         assert_ne!(wide, none);
+    }
+
+    /// 字体を持ち、並列に組める大きさの本。字は ASCII だけにして、字体の違いが代わりの字体の選び方に出ないようにする。
+    fn many_chapters_with_font(count: usize, family: &str, font: Vec<u8>) -> Book {
+        let mut book = book_with_font(family, font, "x");
+        book.chapters = (0..count)
+            .map(|i| Chapter {
+                href: format!("c{i}.xhtml"),
+                xhtml: format!(
+                    "<html><body><p class=\"e\">chapter {i} {}</p></body></html>",
+                    "lorem ipsum dolor sit amet. ".repeat(250)
+                ),
+                linear: true,
+                ..Default::default()
+            })
+            .collect();
+        book
+    }
+
+    fn generation(engine: &Engine) -> u64 {
+        engine.fonts.lock().generation
+    }
+
+    /// 世代は、字体のデータベースに面を足したときだけ増える。
+    #[test]
+    fn the_generation_changes_only_when_a_face_is_added() {
+        let mut engine = Engine::builder().max_layout_threads(2).build();
+        let start = generation(&engine);
+
+        // 字体を持たない本は、何冊開いても、組んでも変わらない。
+        for _ in 0..3 {
+            engine
+                .session(many_chapters(4))
+                .unwrap()
+                .layout(&settings())
+                .unwrap();
+        }
+        assert_eq!(generation(&engine), start);
+
+        // 字体を持つ本は 1 回だけ。同じ字体の本をもう一度開いても、別の名前の本でも変わらない。
+        let font = font_with_widths("HayateSwapFont_", 100);
+        let _a = engine
+            .session(book_with_font("A", font.clone(), "abc"))
+            .unwrap();
+        assert_eq!(generation(&engine), start + 1);
+        let _b = engine
+            .session(book_with_font("B", font.clone(), "def"))
+            .unwrap();
+        assert_eq!(generation(&engine), start + 1, "the same font again");
+
+        // 読めない字体と、展開できない WOFF は面を足さない。
+        let _c = engine
+            .session(book_with_font("C", b"this is not a font".to_vec(), "abc"))
+            .unwrap();
+        let _d = engine
+            .session(book_with_font("D", b"wOFFnot really".to_vec(), "abc"))
+            .unwrap();
+        assert_eq!(generation(&engine), start + 1, "unreadable fonts");
+
+        // 別の字体は面を足す。
+        let _e = engine
+            .session(book_with_font(
+                "E",
+                font_with_widths("HayateSwapFont_", 140),
+                "abc",
+            ))
+            .unwrap();
+        assert_eq!(generation(&engine), start + 2);
+
+        // 利用者の字体も、足したときだけ。同じ字体をもう一度足しても、読めない字体でも変わらない。
+        let user = font_with_widths("HayateUserFont_", 100);
+        engine.load_user_font_bytes(&user).unwrap();
+        assert_eq!(generation(&engine), start + 3);
+        engine.load_user_font_bytes(&user).unwrap();
+        assert!(engine.load_user_font_bytes(b"not a font").is_err());
+        assert_eq!(generation(&engine), start + 3);
+    }
+
+    /// 作業者を作ったあとに字体が足されたら、次の並列の組版は作業者を作り直し、結果は新しい `Engine` で組んだものと同じになる。
+    #[test]
+    fn workers_made_before_a_font_was_added_are_not_reused() {
+        let font_b = font_with_widths("HayateSwapFont_", 120);
+        let book_b = Arc::new(many_chapters_with_font(12, "EmbB", font_b));
+        let alone_engine = Engine::builder().max_layout_threads(3).build();
+        let alone = alone_engine
+            .session(book_b.clone())
+            .unwrap()
+            .layout(&settings())
+            .unwrap();
+
+        let engine = Engine::builder().max_layout_threads(3).build();
+        let mut b = engine.session(book_b.clone()).unwrap();
+        b.layout(&settings()).unwrap();
+        let warm = engine.fonts.lock();
+        let pool = warm.layout_workers.as_ref().expect("a warm pool");
+        assert_eq!(pool.generation, warm.generation);
+        drop(warm);
+
+        // 別の本の字体が足される。
+        let _c = engine
+            .session(many_chapters_with_font(
+                2,
+                "EmbC",
+                font_with_widths("HayateSwapFont_", 60),
+            ))
+            .unwrap();
+        let state = engine.fonts.lock();
+        assert_ne!(
+            state.layout_workers.as_ref().unwrap().generation,
+            state.generation
+        );
+        drop(state);
+
+        let again = b.layout(&settings()).unwrap();
+        assert_eq!(
+            with_family_names(engine.fonts(), &again.pages),
+            with_family_names(alone_engine.fonts(), &alone.pages)
+        );
+        let state = engine.fonts.lock();
+        let pool = state.layout_workers.as_ref().expect("a pool again");
+        assert_eq!(
+            pool.generation, state.generation,
+            "a pool of the new generation"
+        );
     }
 
     /// 作業者を取り出している間に panic したら、取り出した作業者は置き場に戻らない。本の字体は残り、次の組版は動く。

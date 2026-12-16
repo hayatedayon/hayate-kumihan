@@ -760,9 +760,18 @@ impl Engine {
             } else {
                 bytes.to_vec()
             };
-            let ids = self.fonts.lock().system.db_mut().load_font_source(
-                cosmic_text::fontdb::Source::Binary(std::sync::Arc::new(sfnt)),
-            );
+            let ids =
+                {
+                    let mut state = self.fonts.lock();
+                    let ids = state.system.db_mut().load_font_source(
+                        cosmic_text::fontdb::Source::Binary(std::sync::Arc::new(sfnt)),
+                    );
+                    // 面を足したときだけ、作業者の写しを古くする。
+                    if !ids.is_empty() {
+                        state.generation += 1;
+                    }
+                    ids
+                };
             let mut families: Vec<String> = Vec::new();
             for id in &ids {
                 if let Some(face) = self.fonts.lock().system.db().face(*id) {
