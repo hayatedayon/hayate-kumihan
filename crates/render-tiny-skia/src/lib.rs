@@ -10,14 +10,14 @@ use hayate_kumihan::{
     DisplayItem, Error, ErrorKind, Fonts, GlyphImageKind, GlyphPlacement, Page, Result,
 };
 
+use hayate_kumihan::display::{BlendMode, GlyphOrientation};
+
 /// The `tiny-skia` this renderer draws with, re-exported so callers use the
 /// same version for the [`Pixmap`](tiny_skia::Pixmap) that `render` returns.
 pub use tiny_skia;
 
 /// Largest page pixmap `render` allocates, in pixels (256 MiB RGBA).
 const MAX_PAGE_PIXELS: u64 = 64 * 1024 * 1024;
-/// 箱の上端から基線までの長さの、font_size に対する比（cosmic-text が対象のフォントで使う ascent の比）。
-const BASELINE_RATIO: f32 = 0.88;
 /// Largest temporary layer for effects, in pixels (64 MiB RGBA).
 const MAX_LAYER_PIXELS: u64 = 16 * 1024 * 1024;
 /// Most shadows drawn for one item: `box-shadow`s and `drop-shadow()`
@@ -187,20 +187,9 @@ impl Renderer {
         // Colour glyphs (CBDT/COLR emoji) arrive as RGBA images;
         // monochrome glyphs as alpha masks.
         let is_color = image.kind == GlyphImageKind::Color;
-        let (ox, oy) = if g.rotate_cw {
-            // 横に倒した字は、em の箱（一辺が font_size）を枠の幅の中央に置き、
-            // その中の基線（箱の上端から 0.88em）に字の基線をそろえる。
-            // 倒すと箱の上端が右に来るので、基線は箱の右端から 0.88em 左になる。
-            // 字の画像の大きさで中央に置くと、大文字は基線より下に、小文字は上に浮く。
-            let baseline_x = g.x + (g.cell_w + g.font_size) / 2.0 - g.font_size * BASELINE_RATIO;
-            (
-                baseline_x + image.top as f32 - image.height as f32,
-                g.y + (g.cell_h - image.width as f32) / 2.0,
-            )
-        } else {
-            let baseline = g.y + g.font_size * BASELINE_RATIO;
-            (g.x + image.left as f32, baseline - image.top as f32)
-        };
+        let rotated = g.orientation() == GlyphOrientation::Sideways;
+        let pos = g.image_position(&image);
+        let (ox, oy) = (pos.x, pos.y);
         if is_color {
             blit_color(
                 pixmap,
@@ -209,7 +198,7 @@ impl Renderer {
                 image.height,
                 ox.round() as i32,
                 oy.round() as i32,
-                g.rotate_cw,
+                rotated,
             );
         } else {
             blit_mask(
@@ -219,8 +208,8 @@ impl Renderer {
                 image.height,
                 ox.round() as i32,
                 oy.round() as i32,
-                g.rotate_cw,
-                g.color.to_array(),
+                rotated,
+                g.color().to_array(),
             );
         }
     }
@@ -276,7 +265,7 @@ fn draw_image(pixmap: &mut tiny_skia::PixmapMut<'_>, img: &hayate_kumihan::Image
     // object-fit crop: draw only the crop rectangle of the
     // source, scaled to the placement box.
     let (cx, cy, cw, ch) = match img.crop() {
-        Some(c) => (c.x, c.y, c.w, c.h),
+        Some(c) => (c.x, c.y, c.width, c.height),
         None => (0.0, 0.0, src.width as f32, src.height as f32),
     };
     if cw <= 0.0 || ch <= 0.0 {
@@ -286,15 +275,17 @@ fn draw_image(pixmap: &mut tiny_skia::PixmapMut<'_>, img: &hayate_kumihan::Image
     else {
         return;
     };
-    let scale_x = img.w / cw;
-    let scale_y = img.h / ch;
+    let scale_x = img.rect.width / cw;
+    let scale_y = img.rect.height / ch;
     let transform = tiny_skia::Transform::from_scale(scale_x, scale_y)
-        .post_translate(img.x - cx * scale_x, img.y - cy * scale_y);
+        .post_translate(img.rect.x - cx * scale_x, img.rect.y - cy * scale_y);
     // Clip to the placement box so the cropped-out parts of the
     // source do not spill over neighbouring text.
     let mut mask = tiny_skia::Mask::new(pixmap.width(), pixmap.height());
     if let Some(mask) = &mut mask {
-        if let Some(rect) = tiny_skia::Rect::from_xywh(img.x, img.y, img.w, img.h) {
+        if let Some(rect) =
+            tiny_skia::Rect::from_xywh(img.rect.x, img.rect.y, img.rect.width, img.rect.height)
+        {
             let mut pb = tiny_skia::PathBuilder::new();
             pb.push_rect(rect);
             if let Some(path) = pb.finish() {
@@ -373,17 +364,15 @@ fn blit_color(
 use hayate_kumihan::display::{ClipPath, FilterFn, Shadow, Transform};
 
 fn item_box(item: &DisplayItem) -> (f32, f32, f32, f32) {
+    let b = item.bounds();
     match item {
         DisplayItem::Glyph(g) => (
-            g.x,
-            g.y,
-            g.cell_w.max(g.font_size),
-            g.cell_h.max(g.font_size),
+            b.x,
+            b.y,
+            b.width.max(g.font_size()),
+            b.height.max(g.font_size()),
         ),
-        DisplayItem::Rect(r) => (r.x, r.y, r.w, r.h),
-        DisplayItem::Image(img) => (img.x, img.y, img.w, img.h),
-        // An item kind this renderer does not know has no box to draw.
-        _ => (0.0, 0.0, 0.0, 0.0),
+        _ => (b.x, b.y, b.width, b.height),
     }
 }
 
@@ -392,62 +381,34 @@ type ItemEffects = (
     Option<Transform>,
     Option<ClipPath>,
     Vec<FilterFn>,
-    Option<String>,
+    Option<BlendMode>,
     Option<hayate_kumihan::display::Gradient>,
     Option<std::sync::Arc<hayate_kumihan::display::DecodedImage>>,
 );
 
 fn item_effects(item: &DisplayItem) -> ItemEffects {
-    match item {
-        DisplayItem::Glyph(g) => (
-            g.text_shadow().to_vec(),
-            g.transform(),
-            g.clip().cloned(),
-            g.filter().to_vec(),
-            None,
-            g.mask().cloned(),
-            g.mask_image().and_then(|m| m.decode().ok()),
-        ),
-        DisplayItem::Rect(r) => (
-            r.shadow().to_vec(),
-            r.transform(),
-            r.clip().cloned(),
-            r.filter().to_vec(),
-            r.blend_mode().map(str::to_owned),
-            r.mask().cloned(),
-            r.mask_image().and_then(|m| m.decode().ok()),
-        ),
-        DisplayItem::Image(img) => (
-            img.shadow().to_vec(),
-            img.transform(),
-            img.clip().cloned(),
-            img.filter().to_vec(),
-            img.blend_mode().map(str::to_owned),
-            img.mask().cloned(),
-            img.mask_image().and_then(|m| m.decode().ok()),
-        ),
-        _ => (Vec::new(), None, None, Vec::new(), None, None, None),
-    }
+    let e = item.effects();
+    // Only rectangles and images carry a blend mode on the page.
+    let blend = match item {
+        DisplayItem::Glyph(_) => None,
+        _ => e.blend_mode,
+    };
+    (
+        e.shadow.clone(),
+        e.transform,
+        e.clip.clone(),
+        e.filter.clone(),
+        blend,
+        e.mask.clone(),
+        e.mask_image.as_ref().and_then(|m| m.decode().ok()),
+    )
 }
 
 fn shift_item(item: &DisplayItem, dx: f32, dy: f32) -> DisplayItem {
-    let mut item = item.clone();
-    match &mut item {
-        DisplayItem::Glyph(g) => {
-            g.x += dx;
-            g.y += dy;
-        }
-        DisplayItem::Rect(r) => {
-            r.x += dx;
-            r.y += dy;
-        }
-        DisplayItem::Image(img) => {
-            img.x += dx;
-            img.y += dy;
-        }
-        _ => {}
-    }
-    item
+    let mut page = Page::new(0.0, 0.0);
+    page.items.push(item.clone());
+    page.translate(dx, dy);
+    page.items.pop().unwrap_or_else(|| item.clone())
 }
 
 fn layer_pixels(pixmap: &tiny_skia::Pixmap) -> Vec<[u8; 4]> {
@@ -552,43 +513,43 @@ fn blur_line(src: &[[u8; 4]], out: &mut [[u8; 4]], radius: usize) {
     }
 }
 
-fn blend_channel(mode: &str, dst: f32, src: f32) -> f32 {
+fn blend_channel(mode: BlendMode, dst: f32, src: f32) -> f32 {
     match mode {
-        "multiply" => dst * src,
-        "screen" => 1.0 - (1.0 - dst) * (1.0 - src),
-        "overlay" => {
+        BlendMode::Multiply => dst * src,
+        BlendMode::Screen => 1.0 - (1.0 - dst) * (1.0 - src),
+        BlendMode::Overlay => {
             if dst < 0.5 {
                 2.0 * dst * src
             } else {
                 1.0 - 2.0 * (1.0 - dst) * (1.0 - src)
             }
         }
-        "darken" => dst.min(src),
-        "lighten" => dst.max(src),
-        "color-dodge" => {
+        BlendMode::Darken => dst.min(src),
+        BlendMode::Lighten => dst.max(src),
+        BlendMode::ColorDodge => {
             if src >= 1.0 {
                 1.0
             } else {
                 (dst / (1.0 - src)).min(1.0)
             }
         }
-        "color-burn" => {
+        BlendMode::ColorBurn => {
             if src <= 0.0 {
                 0.0
             } else {
                 1.0 - ((1.0 - dst) / src).min(1.0)
             }
         }
-        "hard-light" => {
+        BlendMode::HardLight => {
             if src < 0.5 {
                 2.0 * dst * src
             } else {
                 1.0 - 2.0 * (1.0 - dst) * (1.0 - src)
             }
         }
-        "soft-light" => (1.0 - 2.0 * src) * dst * dst + 2.0 * src * dst,
-        "difference" => (dst - src).abs(),
-        "exclusion" => dst + src - 2.0 * dst * src,
+        BlendMode::SoftLight => (1.0 - 2.0 * src) * dst * dst + 2.0 * src * dst,
+        BlendMode::Difference => (dst - src).abs(),
+        BlendMode::Exclusion => dst + src - 2.0 * dst * src,
         _ => src,
     }
 }
@@ -609,9 +570,9 @@ impl Renderer {
             || blend.is_some()
             || mask_gradient.is_some()
             || mask_image.is_some()
-            || matches!(item, DisplayItem::Image(img) if img.radius > 0.5);
+            || matches!(item, DisplayItem::Image(img) if img.corner_radius > 0.5);
         if let DisplayItem::Rect(r) = item {
-            if !r.backdrop_filter().is_empty() {
+            if !r.effects().backdrop_filter.is_empty() {
                 apply_backdrop_filter(pixmap, r, &mut self.effect_pixels, self.effect_limit);
             }
         }
@@ -673,8 +634,8 @@ impl Renderer {
         let mut pixels = layer_pixels(&layer);
         // Image border-radius clip.
         if let DisplayItem::Image(img) = item {
-            if img.radius > 0.5 {
-                let r = img.radius.min(bw / 2.0).min(bh / 2.0);
+            if img.corner_radius > 0.5 {
+                let r = img.corner_radius.min(bw / 2.0).min(bh / 2.0);
                 for y in 0..lh_us {
                     for x in 0..lw_us {
                         let px = x as f32 + ox;
@@ -930,7 +891,7 @@ impl Renderer {
                     let dst_c = [dst.red(), dst.green(), dst.blue()][c];
                     let blended = match &blend {
                         Some(mode) => (blend_channel(
-                            mode,
+                            *mode,
                             f32::from(dst_c) / 255.0,
                             f32::from(src[c]) / 255.0,
                         ) * 255.0)
@@ -963,29 +924,37 @@ impl Renderer {
 }
 
 fn draw_rect(pixmap: &mut tiny_skia::PixmapMut<'_>, r: &hayate_kumihan::RectPlacement) {
-    if r.w <= 0.0 || r.h <= 0.0 {
+    if r.rect.width <= 0.0 || r.rect.height <= 0.0 {
         return;
     }
-    if let Some(gradient) = r.gradient() {
+    if let Some(gradient) = r.effects().gradient.as_ref() {
         // Per-pixel gradient sampling (boxes are page-bounded).
         let pw = pixmap.width() as i32;
         let ph = pixmap.height() as i32;
-        let radii = effective_radii(r);
+        let radii = r.corner_radii;
         let pixels = pixmap.pixels_mut();
-        let x0 = r.x.floor() as i32;
-        let y0 = r.y.floor() as i32;
-        let x1 = (r.x + r.w).ceil() as i32;
-        let y1 = (r.y + r.h).ceil() as i32;
+        let x0 = r.rect.x.floor() as i32;
+        let y0 = r.rect.y.floor() as i32;
+        let x1 = (r.rect.x + r.rect.width).ceil() as i32;
+        let y1 = (r.rect.y + r.rect.height).ceil() as i32;
         for py in y0..y1 {
             for px in x0..x1 {
                 if px < 0 || py < 0 || px >= pw || py >= ph {
                     continue;
                 }
-                if !inside_rounded(r.x, r.y, r.w, r.h, radii, px as f32 + 0.5, py as f32 + 0.5) {
+                if !inside_rounded(
+                    r.rect.x,
+                    r.rect.y,
+                    r.rect.width,
+                    r.rect.height,
+                    radii,
+                    px as f32 + 0.5,
+                    py as f32 + 0.5,
+                ) {
                     continue;
                 }
-                let fx = (px as f32 + 0.5 - r.x) / r.w;
-                let fy = (py as f32 + 0.5 - r.y) / r.h;
+                let fx = (px as f32 + 0.5 - r.rect.x) / r.rect.width;
+                let fy = (py as f32 + 0.5 - r.rect.y) / r.rect.height;
                 let color = gradient.sample(fx, fy);
                 let a = u32::from(color.a);
                 if a == 0 {
@@ -1010,9 +979,9 @@ fn draw_rect(pixmap: &mut tiny_skia::PixmapMut<'_>, r: &hayate_kumihan::RectPlac
     let mut paint = tiny_skia::Paint::default();
     paint.set_color_rgba8(r.color.r, r.color.g, r.color.b, r.color.a);
     paint.anti_alias = true;
-    let radii = effective_radii(r);
+    let radii = r.corner_radii;
     if radii.iter().any(|rad| *rad > 0.5) {
-        let path = rounded_rect_path(r.x, r.y, r.w, r.h, radii);
+        let path = rounded_rect_path(r.rect.x, r.rect.y, r.rect.width, r.rect.height, radii);
         if let Some(path) = path {
             pixmap.fill_path(
                 &path,
@@ -1022,16 +991,10 @@ fn draw_rect(pixmap: &mut tiny_skia::PixmapMut<'_>, r: &hayate_kumihan::RectPlac
                 None,
             );
         }
-    } else if let Some(rect) = tiny_skia::Rect::from_xywh(r.x, r.y, r.w, r.h) {
+    } else if let Some(rect) =
+        tiny_skia::Rect::from_xywh(r.rect.x, r.rect.y, r.rect.width, r.rect.height)
+    {
         pixmap.fill_rect(rect, &paint, tiny_skia::Transform::identity(), None);
-    }
-}
-
-fn effective_radii(r: &hayate_kumihan::RectPlacement) -> [f32; 4] {
-    if r.radii.iter().any(|rad| *rad > 0.0) {
-        r.radii
-    } else {
-        [r.radius; 4]
     }
 }
 
@@ -1099,16 +1062,16 @@ fn apply_backdrop_filter(
 ) {
     let pw = pixmap.width() as usize;
     let ph = pixmap.height() as usize;
-    let x0 = (r.x.floor() as i32).max(0) as usize;
-    let y0 = (r.y.floor() as i32).max(0) as usize;
-    let x1 = ((r.x + r.w).ceil() as i32).clamp(0, pw as i32) as usize;
-    let y1 = ((r.y + r.h).ceil() as i32).clamp(0, ph as i32) as usize;
+    let x0 = (r.rect.x.floor() as i32).max(0) as usize;
+    let y0 = (r.rect.y.floor() as i32).max(0) as usize;
+    let x1 = ((r.rect.x + r.rect.width).ceil() as i32).clamp(0, pw as i32) as usize;
+    let y1 = ((r.rect.y + r.rect.height).ceil() as i32).clamp(0, ph as i32) as usize;
     if x1 <= x0 || y1 <= y0 {
         return;
     }
     let (w, h) = (x1 - x0, y1 - y0);
     // The page's effect budget: a backdrop filter past it is not applied.
-    let cost = (w as u64) * (h as u64) * (r.backdrop_filter().len() as u64).max(1);
+    let cost = (w as u64) * (h as u64) * (r.effects().backdrop_filter.len() as u64).max(1);
     if effect_pixels.saturating_add(cost) > effect_limit {
         return;
     }
@@ -1123,7 +1086,7 @@ fn apply_backdrop_filter(
             }
         }
     }
-    for filter in r.backdrop_filter() {
+    for filter in &r.effects().backdrop_filter {
         match filter {
             FilterFn::Blur(radius) => {
                 box_blur(&mut region, w, h, (radius / 2.0).round().max(1.0) as usize);
@@ -1320,7 +1283,7 @@ mod tests {
     fn effect_rect(page: &Page) -> DisplayItem {
         page.items
             .iter()
-            .find(|i| matches!(i, DisplayItem::Rect(r) if !r.shadow().is_empty()))
+            .find(|i| matches!(i, DisplayItem::Rect(r) if !r.effects().shadow.is_empty()))
             .expect("a rectangle with a shadow")
             .clone()
     }
@@ -1377,7 +1340,7 @@ mod tests {
         assert!(page
             .items
             .iter()
-            .any(|i| matches!(i, DisplayItem::Rect(r) if !r.backdrop_filter().is_empty())));
+            .any(|i| matches!(i, DisplayItem::Rect(r) if !r.effects().backdrop_filter.is_empty())));
         let mut renderer = Renderer::new();
         renderer.render(&page, engine.fonts()).unwrap();
         assert!(
@@ -1421,22 +1384,22 @@ mod tests {
             .items
             .iter()
             .filter_map(|i| match i {
-                DisplayItem::Glyph(g) if g.rotate_cw => Some(g),
+                DisplayItem::Glyph(g) if g.orientation() == GlyphOrientation::Sideways => Some(g),
                 _ => None,
             })
             .collect();
         assert_eq!(
-            glyphs.iter().map(|g| g.ch).collect::<String>(),
+            glyphs.iter().map(|g| g.source_char()).collect::<String>(),
             "HayateKumihan"
         );
         // 倒した字の左の端が基線の側。基線に平らに乗る字（H K i m h n u）は、
         // 字の画像の大きさにかかわらず同じ列から墨が始まる。
         let mut flat = Vec::new();
         for g in &glyphs {
-            if "HKimhnu".contains(g.ch) {
+            if "HKimhnu".contains(g.source_char()) {
                 let item = DisplayItem::Glyph((*g).clone());
                 let (left, _) = ink_columns(&mut engine, &page, &item).expect("ink");
-                flat.push((g.ch, left));
+                flat.push((g.source_char(), left));
             }
         }
         assert_eq!(flat.len(), 7, "H K u m i h n の 7 字: {flat:?}");
@@ -1449,19 +1412,20 @@ mod tests {
         }
         // 丸い字（a t e）は基線をわずかに越えるだけで、基線から 2px 以内に収まる。
         for g in &glyphs {
-            if "ate".contains(g.ch) {
+            if "ate".contains(g.source_char()) {
                 let item = DisplayItem::Glyph((*g).clone());
                 let (left, _) = ink_columns(&mut engine, &page, &item).expect("ink");
                 assert!(
                     (left as i32 - base).abs() <= 2,
                     "{} の基線側の端 x={left} が基線 x={base} から離れている",
-                    g.ch
+                    g.source_char()
                 );
             }
         }
         // 基線は枠の中の 0.88em の位置（font_size 40 で枠の左端から 4.8px）にある。
         let g = glyphs[0];
-        let expected = g.x + (g.cell_w + g.font_size) / 2.0 - g.font_size * 0.88;
+        let cell = g.cell();
+        let expected = cell.x + (cell.width + g.font_size()) / 2.0 - g.font_size() * 0.88;
         assert!(
             (base as f32 - expected).abs() <= 1.5,
             "基線 x={base} が式の値 {expected} と合わない"

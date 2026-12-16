@@ -2,6 +2,7 @@
 //!
 //! 本の入った場所を環境変数 `VERIFY_BOOKS` で渡す。本は読むだけで、公開しない。
 //! `VERIFY_MODE` が `h` または `v` のときは、書字方向を固定する。
+//! `VERIFY_FORMAT` が `v2` のときは、写し方を v2 にする（項目を `z_index` で安定に並べ替えてから書き、`z_index` は書かない）。
 //!
 //! ```text
 //! verify snapshot <dir>    全ページの表示リストを <dir> に書く（基準を取る）
@@ -16,9 +17,9 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use hayate_kumihan::display::{
-    ClipCoord, ClipPath, DecodedImage, DisplayEffects, DisplayItem, FilterFn, GlyphPlacement,
-    Gradient, GradientKind, ImageMeta, ImagePlacement, LinkRect, Page, RectPlacement, Shadow,
-    Transform,
+    BlendMode, ClipCoord, ClipPath, DecodedImage, DisplayEffects, DisplayItem, FilterFn,
+    GlyphOrientation, GlyphPlacement, GlyphRole, Gradient, GradientKind, ImageMeta, ImagePlacement,
+    LinkArea, LinkTarget, Page, RectPlacement, Shadow, Transform,
 };
 use hayate_kumihan::{Engine, LayoutSettings, NonLinear, PageSide, WritingMode};
 
@@ -315,11 +316,23 @@ fn write_decoded_image<W: Write>(bw: &mut BinWriter<W>, img: &DecodedImage) {
     bw.u64(fnv1a_64(&img.rgba));
 }
 
-fn write_effects<W: Write>(bw: &mut BinWriter<W>, e: Option<&DisplayEffects>) {
-    let Some(e) = e else {
+fn effects_are_empty(e: &DisplayEffects) -> bool {
+    e.shadow.is_empty()
+        && e.transform.is_none()
+        && e.clip.is_none()
+        && e.filter.is_empty()
+        && e.mask.is_none()
+        && e.mask_image.is_none()
+        && e.gradient.is_none()
+        && e.blend_mode.is_none()
+        && e.backdrop_filter.is_empty()
+}
+
+fn write_effects<W: Write>(bw: &mut BinWriter<W>, e: &DisplayEffects) {
+    if effects_are_empty(e) {
         bw.u8(0);
         return;
-    };
+    }
     bw.u8(1);
     bw.u64(e.shadow.len() as u64);
     for s in &e.shadow {
@@ -364,45 +377,55 @@ fn write_effects<W: Write>(bw: &mut BinWriter<W>, e: Option<&DisplayEffects>) {
             write_gradient(bw, g);
         }
     }
-    bw.opt_str(e.blend_mode.as_deref());
+    bw.opt_str(e.blend_mode.map(BlendMode::css_keyword));
     bw.u64(e.backdrop_filter.len() as u64);
     for f in &e.backdrop_filter {
         write_filter(bw, f);
     }
 }
 
-fn write_glyph<W: Write>(bw: &mut BinWriter<W>, g: &GlyphPlacement) {
-    bw.str(&format!("{:?}", g.font_id));
-    write_effects(bw, g.effects.as_deref());
-    bw.f32(g.x);
-    bw.f32(g.y);
-    bw.f32(g.cell_w);
-    bw.f32(g.cell_h);
-    bw.f32(g.font_size);
-    bw.u32(g.char_offset);
-    bw.i32(g.z_index);
-    bw.rgba(g.color);
-    bw.u32(g.ch as u32);
-    bw.u32(g.flags.bits());
-    bw.u16(g.glyph_id);
-    bw.u16(g.weight.0);
-    bw.u16(g.char_len);
-    bw.bool(g.rotate_cw);
-    bw.bool(g.annotation);
+fn write_glyph<W: Write>(bw: &mut BinWriter<W>, g: &GlyphPlacement, v2: bool) {
+    let cell = g.cell();
+    let range = g.text_range();
+    bw.str(&format!("{:?}", g.font()));
+    write_effects(bw, g.effects());
+    bw.f32(cell.x);
+    bw.f32(cell.y);
+    bw.f32(cell.width);
+    bw.f32(cell.height);
+    bw.f32(g.font_size());
+    bw.u32(range.start.get() as u32);
+    if !v2 {
+        bw.i32(g.z_index());
+    }
+    bw.rgba(g.color());
+    bw.u32(g.source_char() as u32);
+    bw.u32(g.flags().bits());
+    bw.u16(g.glyph_id());
+    bw.u16(g.weight().0);
+    bw.u16((range.end.get() - range.start.get()) as u16);
+    bw.bool(g.orientation() == GlyphOrientation::Sideways);
+    bw.bool(g.role() == GlyphRole::Annotation);
 }
 
-fn write_rect<W: Write>(bw: &mut BinWriter<W>, r: &RectPlacement) {
-    bw.f32(r.x);
-    bw.f32(r.y);
-    bw.f32(r.w);
-    bw.f32(r.h);
+fn write_rect<W: Write>(bw: &mut BinWriter<W>, r: &RectPlacement, v2: bool) {
+    bw.f32(r.rect.x);
+    bw.f32(r.rect.y);
+    bw.f32(r.rect.width);
+    bw.f32(r.rect.height);
     bw.rgba(r.color);
-    bw.f32(r.radius);
-    for &rad in &r.radii {
+    if !v2 {
+        // v1 の `radius`（四隅が同じときの値）は、四隅の値から作る。
+        let [a, b, c, d] = r.corner_radii;
+        bw.f32(if a == b && b == c && c == d { a } else { 0.0 });
+    }
+    for &rad in &r.corner_radii {
         bw.f32(rad);
     }
-    write_effects(bw, r.effects.as_deref());
-    bw.i32(r.z_index);
+    write_effects(bw, r.effects());
+    if !v2 {
+        bw.i32(r.z_index);
+    }
 }
 
 fn write_image_meta<W: Write>(bw: &mut BinWriter<W>, m: Option<&ImageMeta>) {
@@ -419,37 +442,64 @@ fn write_image_meta<W: Write>(bw: &mut BinWriter<W>, m: Option<&ImageMeta>) {
             bw.u8(1);
             bw.f32(c.x);
             bw.f32(c.y);
-            bw.f32(c.w);
-            bw.f32(c.h);
+            bw.f32(c.width);
+            bw.f32(c.height);
         }
     }
 }
 
-fn write_image<W: Write>(bw: &mut BinWriter<W>, img: &ImagePlacement) {
-    bw.f32(img.x);
-    bw.f32(img.y);
-    bw.f32(img.w);
-    bw.f32(img.h);
+fn write_image<W: Write>(bw: &mut BinWriter<W>, img: &ImagePlacement, v2: bool) {
+    bw.f32(img.rect.x);
+    bw.f32(img.rect.y);
+    bw.f32(img.rect.width);
+    bw.f32(img.rect.height);
     write_decoded_image(bw, &img.image.decode().expect("decode"));
     write_image_meta(bw, img.meta.as_deref());
     bw.u32(img.intrinsic_width);
     bw.u32(img.intrinsic_height);
-    bw.f32(img.radius);
-    write_effects(bw, img.effects.as_deref());
-    bw.i32(img.z_index);
+    bw.f32(img.corner_radius);
+    write_effects(bw, img.effects());
+    if !v2 {
+        bw.i32(img.z_index);
+    }
 }
 
-fn write_link<W: Write>(bw: &mut BinWriter<W>, l: &LinkRect) {
-    bw.f32(l.x);
-    bw.f32(l.y);
-    bw.f32(l.w);
-    bw.f32(l.h);
-    bw.str(&l.href);
-    bw.opt_usize(l.chapter_index);
-    bw.opt_usize(l.char_offset.map(|c| c.get()));
+fn write_link<W: Write>(bw: &mut BinWriter<W>, l: &LinkArea) {
+    bw.f32(l.rect.x);
+    bw.f32(l.rect.y);
+    bw.f32(l.rect.width);
+    bw.f32(l.rect.height);
+    match &l.target {
+        LinkTarget::Internal {
+            href,
+            chapter_index,
+            char_offset,
+        } => {
+            bw.str(href);
+            bw.opt_usize(Some(*chapter_index));
+            bw.opt_usize(char_offset.map(|c| c.get()));
+        }
+        LinkTarget::External { href } => {
+            bw.str(href);
+            bw.opt_usize(None);
+            bw.opt_usize(None);
+        }
+        _ => panic!("unknown variant"),
+    }
+}
+
+/// 写し方を `VERIFY_FORMAT` で選ぶ。`v2` のときは、項目を `z_index` で安定に並べ替えてから書き、
+/// `z_index` と v1 の合成した `radius` は書かない。それ以外は v1。
+fn is_v2() -> bool {
+    static V2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V2.get_or_init(|| std::env::var("VERIFY_FORMAT").as_deref() == Ok("v2"))
 }
 
 fn encode_page(page: &Page) -> Vec<u8> {
+    encode_page_as(page, is_v2())
+}
+
+fn encode_page_as(page: &Page, v2: bool) -> Vec<u8> {
     let mut buf = Vec::with_capacity(page.items.len() * 64 + 64);
     let mut bw = BinWriter { w: &mut buf };
     bw.f32(page.width);
@@ -470,19 +520,23 @@ fn encode_page(page: &Page) -> Vec<u8> {
         write_link(&mut bw, l);
     }
     bw.u64(page.items.len() as u64);
-    for item in &page.items {
+    let mut items: Vec<&DisplayItem> = page.items.iter().collect();
+    if v2 {
+        items.sort_by_key(|item| item.z_index());
+    }
+    for item in items {
         match item {
             DisplayItem::Glyph(g) => {
                 bw.u8(1);
-                write_glyph(&mut bw, g);
+                write_glyph(&mut bw, g, v2);
             }
             DisplayItem::Rect(r) => {
                 bw.u8(2);
-                write_rect(&mut bw, r);
+                write_rect(&mut bw, r, v2);
             }
             DisplayItem::Image(img) => {
                 bw.u8(3);
-                write_image(&mut bw, img);
+                write_image(&mut bw, img, v2);
             }
             _ => panic!("unknown variant"),
         }
@@ -623,7 +677,7 @@ fn pagesum(out: &Path) {
             for it in &p.items {
                 if let DisplayItem::Glyph(g) = it {
                     glyphs += 1;
-                    if g.rotate_cw {
+                    if g.orientation() == GlyphOrientation::Sideways {
                         rotated += 1;
                     }
                 }
@@ -676,15 +730,15 @@ fn pagedetail(book_name: &str, keys: &str, out: &Path) {
                 writeln!(
                     w,
                     "G {:?} off={} x={:.2} y={:.2} cw={:.2} ch={:.2} fs={:.2} rot={} ann={}",
-                    g.ch,
-                    g.char_offset,
-                    g.x,
-                    g.y,
-                    g.cell_w,
-                    g.cell_h,
-                    g.font_size,
-                    g.rotate_cw,
-                    g.annotation
+                    g.source_char(),
+                    g.text_range().start.get(),
+                    g.cell().x,
+                    g.cell().y,
+                    g.cell().width,
+                    g.cell().height,
+                    g.font_size(),
+                    g.orientation() == GlyphOrientation::Sideways,
+                    g.role() == GlyphRole::Annotation
                 )
                 .unwrap();
             }
@@ -704,7 +758,7 @@ fn pixsum(out: &Path) {
             let rotated = p
                 .items
                 .iter()
-                .filter(|it| matches!(it, DisplayItem::Glyph(g) if g.rotate_cw))
+                .filter(|it| matches!(it, DisplayItem::Glyph(g) if g.orientation() == GlyphOrientation::Sideways))
                 .count();
             writeln!(
                 w,
@@ -775,6 +829,24 @@ mod tests {
             assert!(!encode_page(a).is_empty());
             assert_eq!(encode_page(a), encode_page(b));
         }
+    }
+
+    #[test]
+    fn v2_sorts_items_by_z_index_and_leaves_it_out() {
+        let rect = |x: f32, z: i32| {
+            let mut r = RectPlacement::new(x, 0.0, 10.0, 10.0, hayate_kumihan::Color::BLACK);
+            r.z_index = z;
+            DisplayItem::Rect(r)
+        };
+        let mut a = Page::new(100.0, 100.0);
+        a.items = vec![rect(1.0, 2), rect(2.0, 0), rect(3.0, 2), rect(4.0, 0)];
+        let mut b = Page::new(100.0, 100.0);
+        b.items = vec![rect(2.0, 5), rect(4.0, 5), rect(1.0, 6), rect(3.0, 6)];
+        assert_eq!(encode_page_as(&a, true), encode_page_as(&b, true));
+        assert_ne!(encode_page_as(&a, false), encode_page_as(&b, false));
+        let mut c = Page::new(100.0, 100.0);
+        c.items = vec![rect(4.0, 0), rect(2.0, 0), rect(1.0, 2), rect(3.0, 2)];
+        assert_ne!(encode_page_as(&a, true), encode_page_as(&c, true));
     }
 
     #[test]

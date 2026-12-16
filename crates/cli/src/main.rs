@@ -144,9 +144,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or_else(|| format!("page {page} out of range ({} pages)", pages.len()))?;
     println!("page {} items={}", page, page_data.items.len());
     for link in &page_data.links {
+        let (chapter, offset) = match &link.target {
+            hayate_kumihan::display::LinkTarget::Internal {
+                chapter_index,
+                char_offset,
+                ..
+            } => (Some(*chapter_index), *char_offset),
+            _ => (None, None),
+        };
         println!(
             "link ({:.0},{:.0} {:.0}x{:.0}) -> {} chapter={:?} offset={:?}",
-            link.x, link.y, link.w, link.h, link.href, link.chapter_index, link.char_offset
+            link.rect.x,
+            link.rect.y,
+            link.rect.width,
+            link.rect.height,
+            link.target.href(),
+            chapter,
+            offset
         );
     }
 

@@ -591,7 +591,7 @@ fn rules_and_text(book: &Book) -> (usize, String) {
     let rules = pages
         .iter()
         .flat_map(|p| &p.items)
-        .filter(|i| matches!(i, crate::DisplayItem::Rect(r) if r.h <= 1.0 || r.w <= 1.0))
+        .filter(|i| matches!(i, crate::DisplayItem::Rect(r) if r.rect.height <= 1.0 || r.rect.width <= 1.0))
         .count();
     let text = pages
         .iter()

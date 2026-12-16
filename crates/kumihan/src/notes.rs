@@ -449,7 +449,7 @@ pub fn note_references(book: &Book) -> Vec<NoteReference> {
 }
 
 /// The note body a link points at, for popup display when the
-/// host activates a [`crate::LinkRect`]. `href` is the resolved
+/// host activates a [`crate::LinkArea`]. `href` is the resolved
 /// target as carried on the link rectangle.
 pub fn footnote_for_href(book: &Book, href: &str) -> Option<Footnote> {
     crate::book::guarded_default(|| {

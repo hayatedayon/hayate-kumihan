@@ -20,9 +20,9 @@ use crate::css::{
     ResolveContext, StyleSheet, TextAlign, TrackSize, TransformFn,
 };
 use crate::display::{
-    ClipPath, DecodedImage, DisplayEffects, DisplayItem, FilterFn, GlyphPlacement, Gradient,
-    ImageHandle, ImageId, ImageMeta, ImagePlacement, LinkRect, Page, RectPlacement, Shadow,
-    Transform,
+    BlendMode, ClipPath, DecodedImage, DisplayEffects, DisplayItem, FilterFn, GlyphPlacement,
+    Gradient, ImageHandle, ImageId, ImageMeta, ImagePlacement, LinkArea, LinkTarget, Page, Rect,
+    RectPlacement, Shadow, Transform,
 };
 use crate::fonts::{FontId, FontWeight, GlyphFlags};
 use crate::html::{Block, ElemRef, Inline};
@@ -3717,20 +3717,24 @@ fn paint_box(
         let mut color = style.background_color.unwrap_or([0, 0, 0, 0]);
         color[3] = (f32::from(color[3]) * style.opacity.clamp(0.0, 1.0)) as u8;
         items.push(DisplayItem::Rect(RectPlacement {
-            x,
-            y,
-            w,
-            h,
+            rect: Rect {
+                x,
+                y,
+                width: w,
+                height: h,
+            },
             color: color.into(),
-            radius: style.border_radius,
-            radii,
+            corner_radii: radii,
             effects: DisplayEffects {
                 gradient: style.background_gradient.clone(),
                 shadow: style.box_shadow.clone(),
                 transform,
                 clip: style.clip_path.clone(),
                 filter: style.filter.clone(),
-                blend_mode: style.mix_blend_mode.clone(),
+                blend_mode: style
+                    .mix_blend_mode
+                    .as_deref()
+                    .and_then(BlendMode::from_css),
                 mask: style.mask_gradient.clone(),
                 mask_image: mask_image.cloned(),
                 backdrop_filter: style.backdrop_filter.clone(),
@@ -3806,20 +3810,25 @@ fn paint_box(
             };
             while tx < x + w && tiles < 4096 {
                 items.push(DisplayItem::Image(ImagePlacement {
-                    x: tx,
-                    y: ty,
-                    w: tw,
-                    h: th,
+                    rect: Rect {
+                        x: tx,
+                        y: ty,
+                        width: tw,
+                        height: th,
+                    },
                     image: img.clone(),
                     meta: None,
                     intrinsic_width: img.width(),
                     intrinsic_height: img.height(),
-                    radius: style.border_radius,
+                    corner_radius: style.border_radius,
                     effects: DisplayEffects {
                         transform: segment_transform(tx, ty),
                         clip: Some(ClipPath::PageRect { x, y, w, h }),
                         filter: style.filter.clone(),
-                        blend_mode: style.background_blend_mode.clone(),
+                        blend_mode: style
+                            .background_blend_mode
+                            .as_deref()
+                            .and_then(BlendMode::from_css),
                         mask: style.mask_gradient.clone(),
                         mask_image: mask_image.cloned(),
                         ..DisplayEffects::default()
@@ -3883,13 +3892,13 @@ fn paint_box(
                 if dw <= 0.0 || dh <= 0.0 {
                     continue;
                 }
-                let crop = crate::display::Rect {
+                let crop = Rect {
                     x: src_x[col],
                     y: src_y[row],
-                    w: (src_x[col + 1] - src_x[col]).max(0.0),
-                    h: (src_y[row + 1] - src_y[row]).max(0.0),
+                    width: (src_x[col + 1] - src_x[col]).max(0.0),
+                    height: (src_y[row + 1] - src_y[row]).max(0.0),
                 };
-                if crop.w <= 0.0 || crop.h <= 0.0 {
+                if crop.width <= 0.0 || crop.height <= 0.0 {
                     continue;
                 }
                 // repeat/round: tile edge crops along the edge.
@@ -3899,9 +3908,9 @@ fn paint_box(
                 ) && (row == 1) != (col == 1);
                 let tiles = if tiling {
                     let natural = if row == 1 {
-                        crop.w * dh / crop.h
+                        crop.width * dh / crop.height
                     } else {
-                        crop.h * dw / crop.w
+                        crop.height * dw / crop.width
                     };
                     ((if row == 1 { dw } else { dh }) / natural.max(1.0))
                         .round()
@@ -3918,10 +3927,12 @@ fn paint_box(
                         (dx, dy, dw, dh)
                     };
                     items.push(DisplayItem::Image(ImagePlacement {
-                        x: tx,
-                        y: ty,
-                        w: tw,
-                        h: th,
+                        rect: Rect {
+                            x: tx,
+                            y: ty,
+                            width: tw,
+                            height: th,
+                        },
                         image: img.clone(),
                         meta: Some(Box::new(ImageMeta {
                             href: None,
@@ -3930,7 +3941,7 @@ fn paint_box(
                         })),
                         intrinsic_width: img.width(),
                         intrinsic_height: img.height(),
-                        radius: 0.0,
+                        corner_radius: 0.0,
                         effects: DisplayEffects {
                             transform: segment_transform(tx, ty),
                             clip: style.clip_path.clone(),
@@ -4018,19 +4029,23 @@ fn paint_box(
         };
         for (rx, ry, rw, rh) in segments {
             items.push(DisplayItem::Rect(RectPlacement {
-                x: rx,
-                y: ry,
-                w: rw,
-                h: rh,
+                rect: Rect {
+                    x: rx,
+                    y: ry,
+                    width: rw,
+                    height: rh,
+                },
                 color: color.into(),
-                radius: 0.0,
-                radii: [0.0; 4],
+                corner_radii: [0.0; 4],
                 effects: DisplayEffects {
                     gradient: style.border_image_gradient.clone(),
                     transform: segment_transform(rx, ry),
                     clip: style.clip_path.clone(),
                     filter: style.filter.clone(),
-                    blend_mode: style.mix_blend_mode.clone(),
+                    blend_mode: style
+                        .mix_blend_mode
+                        .as_deref()
+                        .and_then(BlendMode::from_css),
                     mask: style.mask_gradient.clone(),
                     ..DisplayEffects::default()
                 }
@@ -4067,12 +4082,12 @@ fn shift_items(items: &mut [DisplayItem], dx: f32, dy: f32) {
                 g.y += dy;
             }
             DisplayItem::Rect(r) => {
-                r.x += dx;
-                r.y += dy;
+                r.rect.x += dx;
+                r.rect.y += dy;
             }
             DisplayItem::Image(img) => {
-                img.x += dx;
-                img.y += dy;
+                img.rect.x += dx;
+                img.rect.y += dy;
             }
         }
     }
@@ -4121,7 +4136,7 @@ fn apply_block_paint(
                     g.font_size,
                     g.font_size,
                 );
-                let already = match (g.transform(), own) {
+                let already = match (g.effects().transform, own) {
                     (Some(a), Some(b)) => {
                         a.0.iter()
                             .zip(b.0.iter())
@@ -4129,21 +4144,21 @@ fn apply_block_paint(
                     }
                     _ => false,
                 };
-                let composed = match g.transform() {
+                let composed = match g.effects().transform {
                     Some(existing) if !already => existing.then(local),
                     _ => local,
                 };
                 g.effects_mut().transform = Some(composed);
             }
-            if g.clip().is_none() {
+            if g.effects().clip.is_none() {
                 if let Some(clip) = overflow_clip.clone().or_else(|| style.clip_path.clone()) {
                     g.effects_mut().clip = Some(clip);
                 }
             }
-            if g.filter().is_empty() && !style.filter.is_empty() {
+            if g.effects().filter.is_empty() && !style.filter.is_empty() {
                 g.effects_mut().filter = style.filter.clone();
             }
-            if g.mask().is_none() && style.mask_gradient.is_some() {
+            if g.effects().mask.is_none() && style.mask_gradient.is_some() {
                 g.effects_mut().mask = style.mask_gradient.clone();
             }
             if style.z_index != 0 {
@@ -6670,38 +6685,42 @@ impl LinkTracker {
         // baseline (horizontal).
         let underline = if self.vertical {
             RectPlacement {
-                x: x1 + 2.0,
-                y: y0,
-                w: 2.0,
-                h: y1 - y0,
+                rect: Rect {
+                    x: x1 + 2.0,
+                    y: y0,
+                    width: 2.0,
+                    height: y1 - y0,
+                },
                 color: color.into(),
-                radius: 0.0,
-                radii: [0.0; 4],
+                corner_radii: [0.0; 4],
                 effects: None,
                 z_index: 0,
             }
         } else {
             RectPlacement {
-                x: x0,
-                y: y1 + 3.0,
-                w: x1 - x0,
-                h: 2.0,
+                rect: Rect {
+                    x: x0,
+                    y: y1 + 3.0,
+                    width: x1 - x0,
+                    height: 2.0,
+                },
                 color: color.into(),
-                radius: 0.0,
-                radii: [0.0; 4],
+                corner_radii: [0.0; 4],
                 effects: None,
                 z_index: 0,
             }
         };
         page.items.push(DisplayItem::Rect(underline));
-        page.links.push(LinkRect {
-            x: x0,
-            y: y0,
-            w: x1 - x0,
-            h: y1 - y0,
-            href: href.to_string(),
-            chapter_index: None,
-            char_offset: None,
+        page.links.push(LinkArea {
+            rect: Rect {
+                x: x0,
+                y: y0,
+                width: x1 - x0,
+                height: y1 - y0,
+            },
+            target: LinkTarget::External {
+                href: href.to_string(),
+            },
         });
     }
 }
@@ -6976,13 +6995,14 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
                     for (rx, ry, rw, rh) in rects {
                         let v = ascent + ry;
                         page.items.push(DisplayItem::Rect(RectPlacement {
-                            x: x_center + height / 2.0 - (v + rh),
-                            y: y + rx,
-                            w: *rh,
-                            h: *rw,
+                            rect: Rect {
+                                x: x_center + height / 2.0 - (v + rh),
+                                y: y + rx,
+                                width: *rh,
+                                height: *rw,
+                            },
                             color: (*color).into(),
-                            radius: 0.0,
-                            radii: [0.0; 4],
+                            corner_radii: [0.0; 4],
                             effects: None,
                             z_index: 0,
                         }));
@@ -7006,13 +7026,14 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
                 let left = x_center - width / 2.0;
                 for (rx, ry, rw, rh) in rects {
                     page.items.push(DisplayItem::Rect(RectPlacement {
-                        x: left + rx,
-                        y: y + ascent + ry,
-                        w: *rw,
-                        h: *rh,
+                        rect: Rect {
+                            x: left + rx,
+                            y: y + ascent + ry,
+                            width: *rw,
+                            height: *rh,
+                        },
                         color: (*color).into(),
-                        radius: 0.0,
-                        radii: [0.0; 4],
+                        corner_radii: [0.0; 4],
                         effects: None,
                         z_index: 0,
                     }));
@@ -7069,15 +7090,17 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
                 ..
             } => {
                 page.items.push(DisplayItem::Image(ImagePlacement {
-                    x: x_center - width / 2.0,
-                    y,
-                    w: *width,
-                    h: *height,
+                    rect: Rect {
+                        x: x_center - width / 2.0,
+                        y,
+                        width: *width,
+                        height: *height,
+                    },
                     image: image.clone(),
                     meta: meta.clone(),
                     intrinsic_width: image.width(),
                     intrinsic_height: image.height(),
-                    radius: 0.0,
+                    corner_radius: 0.0,
                     effects: None,
                     z_index: 0,
                 }));
@@ -7246,13 +7269,14 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, margin: f32, pitch: f32, m
                 let baseline = y_top + pitch - pitch * 0.12 - size * 0.2;
                 for (rx, ry, rw, rh) in rects {
                     page.items.push(DisplayItem::Rect(RectPlacement {
-                        x: x + rx,
-                        y: baseline + ry,
-                        w: *rw,
-                        h: *rh,
+                        rect: Rect {
+                            x: x + rx,
+                            y: baseline + ry,
+                            width: *rw,
+                            height: *rh,
+                        },
                         color: (*color).into(),
-                        radius: 0.0,
-                        radii: [0.0; 4],
+                        corner_radii: [0.0; 4],
                         effects: None,
                         z_index: 0,
                     }));
@@ -7286,15 +7310,17 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, margin: f32, pitch: f32, m
                     None => y_top + (pitch - height) / 2.0,
                 };
                 page.items.push(DisplayItem::Image(ImagePlacement {
-                    x,
-                    y: top,
-                    w: *width,
-                    h: *height,
+                    rect: Rect {
+                        x,
+                        y: top,
+                        width: *width,
+                        height: *height,
+                    },
                     image: image.clone(),
                     meta: meta.clone(),
                     intrinsic_width: image.width(),
                     intrinsic_height: image.height(),
-                    radius: 0.0,
+                    corner_radius: 0.0,
                     effects: None,
                     z_index: 0,
                 }));
@@ -7819,13 +7845,14 @@ fn emit_table(
                     .all(|i| matches!(i, Item::Break | Item::Space(_)));
                 if let Some(color) = pc.cell.background.filter(|_| !(empty_hide && cell_empty)) {
                     page.items.push(DisplayItem::Rect(RectPlacement {
-                        x,
-                        y: y0,
-                        w,
-                        h,
+                        rect: Rect {
+                            x,
+                            y: y0,
+                            width: w,
+                            height: h,
+                        },
                         color: color.into(),
-                        radius: 0.0,
-                        radii: [0.0; 4],
+                        corner_radii: [0.0; 4],
                         effects: None,
                         z_index: 0,
                     }));
@@ -7903,13 +7930,14 @@ fn emit_table(
                     .all(|i| matches!(i, Item::Break | Item::Space(_)));
                 if let Some(color) = pc.cell.background.filter(|_| !(empty_hide && cell_empty)) {
                     page.items.push(DisplayItem::Rect(RectPlacement {
-                        x: x_right - w,
-                        y,
-                        w,
-                        h,
+                        rect: Rect {
+                            x: x_right - w,
+                            y,
+                            width: w,
+                            height: h,
+                        },
                         color: color.into(),
-                        radius: 0.0,
-                        radii: [0.0; 4],
+                        corner_radii: [0.0; 4],
                         effects: None,
                         z_index: 0,
                     }));
@@ -9469,10 +9497,14 @@ fn layout_chapters_inner(
                                 )
                             };
                             page.items.push(DisplayItem::Image(ImagePlacement {
-                                x: ix + if vertical { ce } else { is },
-                                y: iy + if vertical { is } else { cs },
-                                w: (iw2 - if vertical { cs + ce } else { is + ie }).max(1.0),
-                                h: (ih2 - if vertical { is + ie } else { cs + ce }).max(1.0),
+                                rect: Rect {
+                                    x: ix + if vertical { ce } else { is },
+                                    y: iy + if vertical { is } else { cs },
+                                    width: (iw2 - if vertical { cs + ce } else { is + ie })
+                                        .max(1.0),
+                                    height: (ih2 - if vertical { is + ie } else { cs + ce })
+                                        .max(1.0),
+                                },
                                 image: img.clone(),
                                 meta: Some(Box::new(ImageMeta {
                                     href: href.clone(),
@@ -9481,7 +9513,7 @@ fn layout_chapters_inner(
                                 })),
                                 intrinsic_width: img.width(),
                                 intrinsic_height: img.height(),
-                                radius: content.radius,
+                                corner_radius: content.radius,
                                 effects: DisplayEffects {
                                     shadow: content.shadow.clone(),
                                     transform: resolve_transform(
@@ -9492,7 +9524,10 @@ fn layout_chapters_inner(
                                     ),
                                     clip: content.clip.clone(),
                                     filter: content.filter.clone(),
-                                    blend_mode: content.blend_mode.clone(),
+                                    blend_mode: content
+                                        .blend_mode
+                                        .as_deref()
+                                        .and_then(BlendMode::from_css),
                                     mask: content.mask.clone(),
                                     ..DisplayEffects::default()
                                 }
@@ -10771,11 +10806,11 @@ fn layout_chapters_inner(
                             let scale = (w / iw).max(h / ih);
                             let cw = w / scale;
                             let ch = h / scale;
-                            crop = Some(crate::display::Rect {
+                            crop = Some(Rect {
                                 x: (iw - cw) * object_position.0,
                                 y: (ih - ch) * object_position.1,
-                                w: cw,
-                                h: ch,
+                                width: cw,
+                                height: ch,
                             });
                         }
                         Some("contain") | Some("scale-down") => {
@@ -10792,11 +10827,11 @@ fn layout_chapters_inner(
                         Some("none") => {
                             let cw = w.min(iw);
                             let ch = h.min(ih);
-                            crop = Some(crate::display::Rect {
+                            crop = Some(Rect {
                                 x: (iw - cw) * object_position.0,
                                 y: (ih - ch) * object_position.1,
-                                w: cw,
-                                h: ch,
+                                width: cw,
+                                height: ch,
                             });
                             w = cw;
                             h = ch;
@@ -10830,10 +10865,12 @@ fn layout_chapters_inner(
                     }
                     let x_right = settings.page_width - margin - cursor - pitch * queued as f32;
                     page.items.push(DisplayItem::Image(ImagePlacement {
-                        x: x_right - w + fit_dx,
-                        y: margin + fit_dy,
-                        w,
-                        h,
+                        rect: Rect {
+                            x: x_right - w + fit_dx,
+                            y: margin + fit_dy,
+                            width: w,
+                            height: h,
+                        },
                         image: img.clone(),
                         meta: Some(Box::new(ImageMeta {
                             href: href.clone(),
@@ -10842,7 +10879,7 @@ fn layout_chapters_inner(
                         })),
                         intrinsic_width: img.width(),
                         intrinsic_height: img.height(),
-                        radius: img_style
+                        corner_radius: img_style
                             .as_deref()
                             .map(|st| st.border_radius)
                             .unwrap_or(0.0),
@@ -10859,9 +10896,9 @@ fn layout_chapters_inner(
                                 .as_deref()
                                 .map(|st| st.filter.clone())
                                 .unwrap_or_default(),
-                            blend_mode: img_style
-                                .as_deref()
-                                .and_then(|st| st.mix_blend_mode.clone()),
+                            blend_mode: img_style.as_deref().and_then(|st| {
+                                st.mix_blend_mode.as_deref().and_then(BlendMode::from_css)
+                            }),
                             mask: img_style.as_deref().and_then(|st| st.mask_gradient.clone()),
                             ..DisplayEffects::default()
                         }
@@ -10907,10 +10944,12 @@ fn layout_chapters_inner(
                         margin
                     };
                     page.items.push(DisplayItem::Image(ImagePlacement {
-                        x: x + fit_dx,
-                        y: margin + cursor + pitch * queued as f32 + fit_dy,
-                        w,
-                        h,
+                        rect: Rect {
+                            x: x + fit_dx,
+                            y: margin + cursor + pitch * queued as f32 + fit_dy,
+                            width: w,
+                            height: h,
+                        },
                         image: img.clone(),
                         meta: Some(Box::new(ImageMeta {
                             href: href.clone(),
@@ -10919,7 +10958,7 @@ fn layout_chapters_inner(
                         })),
                         intrinsic_width: img.width(),
                         intrinsic_height: img.height(),
-                        radius: img_style
+                        corner_radius: img_style
                             .as_deref()
                             .map(|st| st.border_radius)
                             .unwrap_or(0.0),
@@ -10936,9 +10975,9 @@ fn layout_chapters_inner(
                                 .as_deref()
                                 .map(|st| st.filter.clone())
                                 .unwrap_or_default(),
-                            blend_mode: img_style
-                                .as_deref()
-                                .and_then(|st| st.mix_blend_mode.clone()),
+                            blend_mode: img_style.as_deref().and_then(|st| {
+                                st.mix_blend_mode.as_deref().and_then(BlendMode::from_css)
+                            }),
                             mask: img_style.as_deref().and_then(|st| st.mask_gradient.clone()),
                             ..DisplayEffects::default()
                         }
@@ -11048,13 +11087,13 @@ fn layout_chapters_inner(
         }
         for page in &mut pages {
             for link in &mut page.links {
-                let (path, fragment) = match link.href.split_once('#') {
+                let href = link.target.href();
+                let (path, fragment) = match href.split_once('#') {
                     Some((p, f)) => (p, Some(f)),
-                    None => (link.href.as_str(), None),
+                    None => (href, None),
                 };
                 if let Some(&ci) = href_to_chapter.get(path) {
-                    link.chapter_index = Some(ci);
-                    link.char_offset = match fragment {
+                    let char_offset = match fragment {
                         Some(frag) => anchors_cache
                             .entry(ci)
                             .or_insert_with(|| {
@@ -11067,6 +11106,11 @@ fn layout_chapters_inner(
                             .copied()
                             .map(CharOffset),
                         None => Some(CharOffset(0)),
+                    };
+                    link.target = LinkTarget::Internal {
+                        href: href.to_string(),
+                        chapter_index: ci,
+                        char_offset,
                     };
                 }
             }

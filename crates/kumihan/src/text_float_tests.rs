@@ -551,7 +551,7 @@ fn search_hits_and_selection_rectangles_land_on_the_right_glyphs() {
             assert!(
                 rects
                     .iter()
-                    .any(|r| cx >= r.x && cx <= r.x + r.w && cy >= r.y && cy <= r.y + r.h),
+                    .any(|r| cx >= r.x && cx <= r.x + r.width && cy >= r.y && cy <= r.y + r.height),
                 "glyph {} at offset {o} is covered",
                 g.ch
             );
@@ -575,9 +575,15 @@ fn the_label_and_the_body_paint_their_backgrounds_at_their_own_widths() {
         })
     };
     let red = rect_of(255, 0).expect("the label background");
-    assert!(close(red.x, 50.0) && close(red.w, 80.0), "{red:?}");
+    assert!(
+        close(red.rect.x, 50.0) && close(red.rect.width, 80.0),
+        "{red:?}"
+    );
     let green = rect_of(0, 255).expect("the body background");
-    assert!(close(green.x, 155.0) && close(green.w, 395.0), "{green:?}");
+    assert!(
+        close(green.rect.x, 155.0) && close(green.rect.width, 395.0),
+        "{green:?}"
+    );
 }
 
 #[test]

@@ -142,7 +142,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | 著者役割・表示 | 対応済み | opf:role／refining meta（refines優先・最後優先・不正値は役割除去）、shared-format規則で正規化 |
 | 表示設定（辺別余白・gutter・最大行長） | 対応済み | `margin_top`等、`gutter`＋`page_side`、`max_line_length`（超過分は両側余白へ） |
 | 注ポップアップ | footnotes API | 対応済み |
-| リンク・注のキー選択 | LinkRect＋リンク一覧 | 対応済み |
+| リンク・注のキー選択 | LinkArea＋リンク一覧 | 対応済み |
 | 画像拡大 | image_at_point＋原寸情報 | 対応済み |
 | コミック右開き・方向切替 | page_progression＋見開き配置 | 対応済み |
 | 読書記録・同期 | CFI＋注釈JSON＋キャッシュ | 対応済み |
