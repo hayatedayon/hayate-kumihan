@@ -5,8 +5,6 @@ import html
 
 from build import ph, ph_html, band, series_section, story, figure
 
-# 読書 UD の woff2 は Hayate Reader が同梱している。隣に Reader のリポジトリが無いときは `--fonts フォルダ` で指定する
-FONT_DIRS = ["../hayate-reader/public/fonts/DokushoUD"]
 REPOSITORY = "https://github.com/hayatedayon/hayate-kumihan"
 READER = "https://hayatedayon.github.io/hayate-reader/"
 LIBRARY = "https://hayatedayon.github.io/hayate-library/"
@@ -72,7 +70,7 @@ APP = {
                 '（<a href="' + REPOSITORY + '/blob/main/TRADEMARKS.md">TRADEMARKS.md</a>）。</p>'
                 '<p>見本の本は、夏目漱石『吾輩は猫である』とルイス・キャロル『不思議の国のアリス』の冒頭で、どちらもパブリックドメインです。'
                 '「縦中横と横倒し」の文は、見本のために書いたもので、本ではありません。</p>'
-                '<p>このページの文字は、<a href="' + FONTS + '">読書 UD</a> で組んでいます（<a href="assets/fonts/OFL.txt">SIL Open Font License 1.1</a>）。</p>'),
+                '<p>このページの文字は、<a href="' + FONTS + '">読書 UD</a> で組んでいます（<a href="' + FONTS + 'OFL.txt">SIL Open Font License 1.1</a>）。</p>'),
         },
         "en": {
             "name": "Hayate Kumihan",
@@ -89,7 +87,7 @@ APP = {
                 '(<a href="' + REPOSITORY + '/blob/main/TRADEMARKS.md">TRADEMARKS.md</a>).</p>'
                 '<p>The sample books are the openings of Natsume Soseki\'s I Am a Cat and Lewis Carroll\'s Alice\'s Adventures in Wonderland, both in the public domain. '
                 'The sentences under "Digits and sideways text" were written for this sample and are not from a book.</p>'
-                '<p>This page is set in <a href="' + FONTS + 'en/">Dokusho UD</a> (<a href="../assets/fonts/OFL.txt">SIL Open Font License 1.1</a>).</p>'),
+                '<p>This page is set in <a href="' + FONTS + 'en/">Dokusho UD</a> (<a href="' + FONTS + 'OFL.txt">SIL Open Font License 1.1</a>).</p>'),
         },
     },
 }
