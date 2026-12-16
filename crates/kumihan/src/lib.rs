@@ -70,9 +70,10 @@
 //! - `markup`: Markdown, reStructuredText, Org, AsciiDoc and TeX.
 //!
 //! `svg` draws SVG images and the SVG in a chapter (the `resvg` crate), and
-//! `regex` searches with regular expressions (the `regex` crate). The modules `cfi`, `notes`, `lazy` and
-//! `media_overlay` belong to `epub`, so a build with `aozora` and without `epub`
-//! has no EPUB CFI.
+//! `regex` searches with regular expressions (the `regex` crate). The modules `cfi`, `notes` and
+//! `media_overlay` work without `epub`, so a build with `aozora` and without `epub`
+//! still has EPUB CFI. The module `lazy` works only with `epub`; without it, its
+//! functions return [`ErrorKind::Unsupported`].
 //!
 //! With a feature off, `Format` still has its variant and the functions still
 //! exist: opening such a file is an [`ErrorKind::Unsupported`] error that names
@@ -132,7 +133,6 @@ mod aozora;
 pub mod assist;
 pub mod book;
 pub mod cache;
-#[cfg(feature = "epub")]
 pub mod cfi;
 mod color;
 #[cfg(feature = "comic")]
@@ -154,15 +154,12 @@ mod image;
 #[cfg(feature = "kfx")]
 mod kfx;
 mod layout;
-#[cfg(feature = "epub")]
 pub mod lazy;
 mod limits;
 mod location;
-#[cfg(feature = "epub")]
 pub mod media_overlay;
 #[cfg(feature = "mobi")]
 mod mobi;
-#[cfg(feature = "epub")]
 pub mod notes;
 #[cfg(feature = "epub")]
 mod package;
@@ -238,7 +235,6 @@ pub use location::{BookPosition, CharOffset, TextRange, Utf16Offset};
 pub use search::{SearchHit, SearchOptions};
 
 // Names the crate's own modules reach as `crate::Name`.
-#[cfg(feature = "epub")]
 #[allow(unused_imports)]
 use notes::{Footnote, NoteKind, NoteReference};
 #[allow(unused_imports)]
@@ -6533,13 +6529,11 @@ mod coverage_tests {
     #[test]
     fn public_functions_that_read_a_book_return_instead_of_panicking() {
         use crate::assist::{accessibility_tree, dictionary_lookup, ruby_readings};
-        #[cfg(feature = "epub")]
         use crate::cfi::{cfi_for_position, cfi_for_position_with_text_assertion, CfiRange};
         use crate::contents::{
             book_images, book_links, book_stats, external_links, image_only_chapters,
             is_image_only_chapter,
         };
-        #[cfg(feature = "epub")]
         use crate::notes::{footnote_for_href, footnotes, note_references};
         use crate::reading::{bookmark_heading, dictionary_context, page_excerpt, page_labels};
         use crate::speech::{book_ssml, chapter_ssml, speech_segments};
@@ -6557,7 +6551,6 @@ mod coverage_tests {
         let _ = html::parse_chapter(&chapter.xhtml, &chapter.href);
         let _ = search_book(&book, "本文", &options);
         let _ = search_book(&book, "本.", &regex);
-        #[cfg(feature = "epub")]
         {
             let _ = footnotes(&book);
             let _ = note_references(&book);
@@ -6569,7 +6562,6 @@ mod coverage_tests {
         let _ = book_images(&book);
         let _ = is_image_only_chapter(&book, 0);
         let _ = image_only_chapters(&book);
-        #[cfg(feature = "epub")]
         {
             let _ = cfi_for_position(&book, BookPosition::new(0, CharOffset::new(1)));
             let _ = cfi_for_position_with_text_assertion(

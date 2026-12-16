@@ -67,7 +67,8 @@ In an environment with no fonts at all, it skips typesetting and `layout` return
 Each format has its own Cargo feature, and the features enabled by default are `epub` for EPUB, `aozora` for Aozora Bunko text and telling a `.zip` apart, `comic` for CBZ and CBT comics, `svg` for SVG, and `regex` for regular-expression search.
 You can open MOBI (`mobi`), KFX (`kfx`), FB2 (`fb2`), PDF (`pdf`), CB7 (`cb7`), DOCX and the like (`documents`), HTML files and the like (`web`), and Markdown and the like (`markup`) by adding the feature to `features` in `Cargo.toml`, and you can open every format by adding `full`.
 If you try to open a format whose feature is not enabled, you get an unsupported-format error (`ErrorKind::Unsupported`) that names the feature.
-`cfi`, `notes`, `lazy` and `media_overlay` are inside `epub`, so a build with `aozora` and without `epub` has no EPUB CFI.
+`cfi`, `notes` and `media_overlay` work without `epub`, so a build with `aozora` and without `epub` still has EPUB CFI.
+`lazy` works only when `epub` is enabled, and without it its functions return `Unsupported`.
 You can run the checking CLI with `cargo run -p hayate-kumihan-cli -- book.epub page.png`.
 The checking CLI enables `full`, so it opens every format.
 
