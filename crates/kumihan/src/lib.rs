@@ -584,6 +584,11 @@ pub(crate) struct FontAlias {
     pub weight_max: u16,
     pub italic: bool,
     pub actual: String,
+    /// The weight the font file itself reports. Text in this font is shaped at
+    /// this weight when the rule names one weight, because the font lookup
+    /// accepts the face for a request at that weight only (a book font is not
+    /// picked as a stand-in for another family's weight).
+    pub face_weight: u16,
     /// `unicode-range` of the face; empty = all codepoints.
     pub unicode_ranges: Vec<(u32, u32)>,
 }
@@ -671,14 +676,12 @@ impl EngineBuilder {
 
     /// Build the engine.
     pub fn build(self) -> Engine {
-        let system = if self.system_fonts {
-            cosmic_text::FontSystem::new()
+        let (locale, db) = if self.system_fonts {
+            cosmic_text::FontSystem::new().into_locale_and_db()
         } else {
-            cosmic_text::FontSystem::new_with_locale_and_db(
-                "en-US".to_string(),
-                cosmic_text::fontdb::Database::new(),
-            )
+            ("en-US".to_string(), cosmic_text::fontdb::Database::new())
         };
+        let system = fonts::new_font_system(locale, db);
         // `mut` is only needed by the test-font registration below.
         #[cfg_attr(not(test), allow(unused_mut))]
         let mut engine = Engine {
@@ -718,10 +721,10 @@ impl Engine {
         EngineBuilder::default()
     }
 
-    /// True when the font database holds at least one face.
+    /// True when the font database holds at least one face that is not a book's.
     #[cfg(test)]
     fn has_fonts(&self) -> bool {
-        self.fonts.has_fonts()
+        self.fonts.has_fonts(false)
     }
 
     /// Load a user-chosen font (e.g. a reading UD font the host
@@ -4850,7 +4853,7 @@ mod fuzz_tests {
         let book = book_with_embedded_font();
         let settings = LayoutSettings::default();
 
-        // 字体の無い `Engine` は、本の字体を登録してから字体を数えるので、組める。
+        // システムや利用者の字体が無い `Engine` でも、その本が字体を持てば組める。
         let engine = engine_without_fonts();
         assert!(!engine.has_fonts());
         let whole = engine
@@ -4860,7 +4863,8 @@ mod fuzz_tests {
             .expect("本の字体で組める")
             .pages;
         assert!(!whole.is_empty());
-        assert!(engine.has_fonts());
+        // 本の字体は、システムや利用者の字体には数えない。
+        assert!(!engine.has_fonts());
 
         // 章ごとに組む道も同じ（別の `Engine` で、最初の呼び出しが章ごとの組版）。
         let by_chapter = engine_without_fonts();

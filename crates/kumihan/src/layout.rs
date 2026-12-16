@@ -647,14 +647,22 @@ impl RunStyle {
                     .collect()
             })
             .unwrap_or_default();
-        let pick = |name: Option<&str>| -> (FamilyChoice, Vec<(u32, u32)>) {
+        let pick = |name: Option<&str>| -> (FamilyChoice, Vec<(u32, u32)>, Option<&FontAlias>) {
             match name {
-                None => (FamilyChoice::Name(settings.font_family.clone()), Vec::new()),
+                None => (
+                    FamilyChoice::Name(settings.font_family.clone()),
+                    Vec::new(),
+                    None,
+                ),
                 Some(name) => match name.to_ascii_lowercase().as_str() {
-                    "serif" => (FamilyChoice::Name(settings.font_family.clone()), Vec::new()),
-                    "sans-serif" | "sans" => (FamilyChoice::SansSerif, Vec::new()),
-                    "monospace" | "mono" => (FamilyChoice::Monospace, Vec::new()),
-                    "cursive" | "fantasy" => (FamilyChoice::Serif, Vec::new()),
+                    "serif" => (
+                        FamilyChoice::Name(settings.font_family.clone()),
+                        Vec::new(),
+                        None,
+                    ),
+                    "sans-serif" | "sans" => (FamilyChoice::SansSerif, Vec::new(), None),
+                    "monospace" | "mono" => (FamilyChoice::Monospace, Vec::new(), None),
+                    "cursive" | "fantasy" => (FamilyChoice::Serif, Vec::new(), None),
                     _ => match resolve_font_alias_entry(
                         font_aliases,
                         name,
@@ -664,14 +672,15 @@ impl RunStyle {
                         Some(alias) => (
                             FamilyChoice::Name(alias.actual.clone()),
                             alias.unicode_ranges.clone(),
+                            Some(alias),
                         ),
-                        None => (FamilyChoice::Name(name.to_string()), Vec::new()),
+                        None => (FamilyChoice::Name(name.to_string()), Vec::new(), None),
                     },
                 },
             }
         };
-        let (family, unicode_ranges) = pick(families.first().copied());
-        let (fallback_family, _) = pick(families.get(1).copied());
+        let (family, unicode_ranges, primary_alias) = pick(families.first().copied());
+        let (fallback_family, _, _) = pick(families.get(1).copied());
         let family_rest: Vec<FamilyChoice> = families
             .iter()
             .skip(1)
@@ -700,6 +709,15 @@ impl RunStyle {
                 "slnt" if *value != 0.0 => italic = true,
                 _ => {}
             }
+        }
+        // A book font is looked up at the weight of the file, unless the rule
+        // declares a range (a variable font), where the request stays inside it.
+        if let Some(alias) = primary_alias {
+            weight = if alias.weight == alias.weight_max {
+                alias.face_weight
+            } else {
+                weight.clamp(alias.weight, alias.weight_max)
+            };
         }
         Self {
             family,
@@ -956,15 +974,32 @@ struct Shaper<'a> {
     buffer: Option<Buffer>,
     /// 字体の名前（小文字）が、字体の一覧にあるか。
     installed: HashMap<String, bool>,
+    /// システムや利用者の字体の面があるか。無いと、代わりの字体を探しても何も見つからない（本の字体は
+    /// その本が名指ししたときしか使わない）ので、字体を決められない字は `own` で組む。
+    has_other_fonts: bool,
+    /// 組む本の最初の字体（`has_other_fonts` が偽のときの、最後の頼み）。
+    own: Option<FamilyChoice>,
 }
 
 impl<'a> Shaper<'a> {
     fn new(fs: &'a mut FontSystem) -> Self {
+        let has_other_fonts = fs
+            .db()
+            .faces()
+            .any(|face| !crate::fonts::is_book_face(face));
         Self {
             fs,
             buffer: None,
             installed: HashMap::new(),
+            has_other_fonts,
+            own: None,
         }
+    }
+
+    /// 組む本の字体のうち、最初のものの内部の家族名を渡す。
+    fn with_own_family(mut self, name: Option<&str>) -> Self {
+        self.own = name.map(|name| FamilyChoice::Name(name.to_string()));
+        self
     }
 
     /// 字体の名前の字体が、字体の一覧にあるか。
@@ -985,7 +1020,26 @@ impl<'a> Shaper<'a> {
     /// `font-family` の先頭から見て、使える最初の字体か総称。先頭の字体が無いときは、
     /// 後ろの字体のうち、ある字体か総称（`monospace` など）を使う。どれも無ければ先頭のまま
     /// にして、あとは cosmic-text の代替に任せる。
-    fn usable_family<'s>(&mut self, style: &'s RunStyle) -> &'s FamilyChoice {
+    ///
+    /// システムや利用者の字体が 1 つも無いときは、代わりの字体が見つからないので、本の最初の字体に向ける
+    /// （総称の `serif` などと、見つからない名前も）。総称の `monospace` を引く道は、データベースの
+    /// 等幅の面を見るので、本の等幅の字体は選ばれうる（`monospaced` の面は印の家族名があっても入る）。
+    fn usable_family<'x>(&'x mut self, style: &'x RunStyle) -> &'x FamilyChoice {
+        let chosen = self.usable_family_of(style);
+        if self.has_other_fonts || self.own.is_none() {
+            return chosen;
+        }
+        let found = match chosen {
+            FamilyChoice::Name(name) => self.is_installed(name),
+            _ => false,
+        };
+        match (&self.own, found) {
+            (Some(own), false) => own,
+            _ => chosen,
+        }
+    }
+
+    fn usable_family_of<'s>(&mut self, style: &'s RunStyle) -> &'s FamilyChoice {
         let FamilyChoice::Name(first) = &style.family else {
             return &style.family;
         };
@@ -1075,7 +1129,9 @@ impl Shaper<'_> {
                 buf
             }
             None => {
-                let mut buf = Buffer::new(self.fs, Metrics::new(size, size));
+                // `Buffer::new` shapes an empty text with the default font, which
+                // does not exist when only books' fonts are registered.
+                let mut buf = Buffer::new_empty(Metrics::new(size, size));
                 buf.set_size(None, None);
                 buf
             }
@@ -9168,7 +9224,8 @@ fn layout_chapters_inner(
     let text_w = (settings.page_width - margin * 2.0).max(10.0);
     let text_h = (settings.page_height - margin * 2.0).max(10.0);
 
-    let mut shaper = Shaper::new(fs);
+    let mut shaper =
+        Shaper::new(fs).with_own_family(font_aliases.first().map(|a| a.actual.as_str()));
     let mut image_cache: HashMap<String, Option<ImageHandle>> = HashMap::new();
     let mut bg_cache: HashMap<String, Option<ImageHandle>> = HashMap::new();
     let mut svg_fonts: SvgFontCache = None;
@@ -11192,6 +11249,7 @@ mod font_alias_tests {
             weight_max,
             italic,
             actual: actual.to_string(),
+            face_weight: weight,
             unicode_ranges: Vec::new(),
         }
     }

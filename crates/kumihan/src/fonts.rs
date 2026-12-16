@@ -226,11 +226,17 @@ impl fmt::Debug for FontData {
 /// [`BookSession`](crate::BookSession) and by every [`Page`](crate::Page) it
 /// returned, and they leave when the last of those is dropped. A page that
 /// outlives its session keeps the fonts it needs, and a glyph of a page whose
-/// book was closed (with its pages) has no image. A book that lacks a glyph
-/// may be drawn with the font of another book that is open, because a missing
-/// glyph is looked up in every font of the engine. An engine that has no font
-/// but those of its open books has none once they are closed, and laying out
-/// then fails with [`ErrorKind::NoFonts`](crate::ErrorKind::NoFonts).
+/// book was closed (with its pages) has no image. The fonts of a book are used
+/// only for text that names them: a glyph that a book's fonts lack is looked up
+/// in the system and user fonts, never in the fonts of another open book, so
+/// the pages of a book do not depend on which other books are open. (The
+/// generic `monospace` can still pick a monospaced font of a book, because it
+/// looks at every monospaced font.) An engine that has no system or user
+/// font cannot lay out a book that brings no font of its own
+/// ([`ErrorKind::NoFonts`](crate::ErrorKind::NoFonts)), even while other books
+/// are open. A page holds a clone of these `Fonts`, so the fonts, the glyph
+/// images and the layout workers stay while any page of the engine is alive,
+/// even after the `Engine` is dropped.
 ///
 /// The lock is held for the whole layout of one chapter, so drawing a glyph
 /// waits for it, and dropping the last page or session of a book waits for the
@@ -256,6 +262,60 @@ pub(crate) type FontKey = (u64, usize);
 
 /// 本の字体を、字体のデータベースで呼ぶ内部の家族名の頭。利用者に見せる一覧には出さない。
 pub(crate) const BOOK_FAMILY_PREFIX: &str = "\u{1}kumihan-book-";
+
+/// 本の字体の面すべてが 2 つ目の家族名として持つ、全本共通の印。代わりの字体を探す最後の総当たりが
+/// 本の面を選ばないように、`BookFallback` がこの名前を禁じる。`BOOK_FAMILY_PREFIX` で始まるので、
+/// 利用者に見せる一覧には出ない（本ごとの名前は 16 桁の 16 進数なので、これとは重ならない）。
+pub(crate) const BOOK_FAMILY_MARKER: &str = "\u{1}kumihan-book-any";
+
+/// 代わりの字体の探し方。プラットフォームの既定に、本の字体を使わない決まりを足す。
+///
+/// 組版が代わりの字体を探すときは、最後に字体のデータベースの全部の面を順に試す。それが別の本の
+/// 字体を選ぶと、組んだ字がその本を閉じたときに消え、組版も開いている本の組み合わせで変わる。
+/// 本の字体は、その本の `font-family` で名指しされたときだけ使う。
+///
+/// `FontSystem` を作る場所は `new_font_system` の 1 つだけにする。この決まりは cosmic-text の
+/// `Fallback` の仕組みに依るので、cosmic-text をやめるときは、この型と関数を書き直す。
+struct BookFallback {
+    inner: cosmic_text::PlatformFallback,
+    forbidden: Vec<&'static str>,
+}
+
+impl BookFallback {
+    fn new() -> Self {
+        use cosmic_text::Fallback;
+        let inner = cosmic_text::PlatformFallback;
+        let mut forbidden = inner.forbidden_fallback().to_vec();
+        forbidden.push(BOOK_FAMILY_MARKER);
+        Self { inner, forbidden }
+    }
+}
+
+impl cosmic_text::Fallback for BookFallback {
+    fn common_fallback(&self) -> &[&'static str] {
+        self.inner.common_fallback()
+    }
+
+    fn forbidden_fallback(&self) -> &[&'static str] {
+        &self.forbidden
+    }
+
+    fn script_fallback(&self, script: unicode_script::Script, locale: &str) -> &[&'static str] {
+        self.inner.script_fallback(script, locale)
+    }
+}
+
+/// `FontSystem` を作る（主の `FontSystem`、作業者、字体を外したあとの作り直しのすべてがここを通る）。
+pub(crate) fn new_font_system(locale: String, db: cosmic_text::fontdb::Database) -> FontSystem {
+    FontSystem::new_with_locale_and_db_and_fallback(locale, db, BookFallback::new())
+}
+
+/// 面が本の字体のものか。
+pub(crate) fn is_book_face(face: &cosmic_text::fontdb::FaceInfo) -> bool {
+    face.families
+        .iter()
+        .any(|(name, _)| name == BOOK_FAMILY_MARKER)
+}
 
 /// 本の字体 1 つ（1 つのファイル）の、データベースでの登録。
 #[derive(Clone)]
@@ -514,16 +574,22 @@ impl Fonts {
         self.shared.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// 字体の面が 1 つでもあるか。
-    pub(crate) fn has_fonts(&self) -> bool {
-        self.lock().system.db().faces().next().is_some()
+    /// 組める字体があるか。システムや利用者の字体の面があるか、組む本が自分の字体を持つとき（`own`）。
+    /// 本の字体は、その本の `font-family` で名指しされたときしか使わないので、ほかの本の字体は数えない。
+    pub(crate) fn has_fonts(&self, own: bool) -> bool {
+        own || self
+            .lock()
+            .system
+            .db()
+            .faces()
+            .any(|face| !is_book_face(face))
     }
 
     /// 借りていた本の字体の参照を返し、参照が 0 になった字体の面を外す。
     ///
     /// 面を外すときは、残す面だけの新しい `FontSystem` を先に組んでから入れ替える（途中で
-    /// 失敗しても、元のままが残る）。字形の画像は外した字体の分だけ捨て、置き場の作業者は
-    /// 世代が変わるので捨てる。古い `FontSystem` と作業者は、ロックの外で落とす。
+    /// 失敗しても、元のままが残る）。字形の画像は外した字体の分だけ捨てる。置き場の作業者は、外した面に
+    /// 等幅のものがあるときだけ、世代を進めて捨てる。古い `FontSystem` と作業者は、ロックの外で落とす。
     pub(crate) fn release_book_fonts(&self, keys: &[FontKey]) {
         let stale_workers;
         let old_system;
@@ -544,7 +610,7 @@ impl Fonts {
                 for id in &gone_ids {
                     db.remove_face(*id);
                 }
-                FontSystem::new_with_locale_and_db(state.system.locale().to_string(), db)
+                new_font_system(state.system.locale().to_string(), db)
             });
             #[cfg(test)]
             crate::book::fault::check("font_release");
@@ -559,10 +625,24 @@ impl Fonts {
             }
             match new_system {
                 Some(system) => {
-                    stale_workers = state.layout_workers.take();
+                    // 作業者の写しは、外した面を持ったままでよい。本の面は代わりの字体に選ばれず、家族名も
+                    // 本ごとに別なので、使われないから。ただし総称の `monospace` は、データベースの等幅の面を
+                    // 全部見るので、等幅の面を外したときだけは、作業者を捨てて世代を進める。
+                    let monospaced = gone_ids.iter().any(|id| {
+                        state
+                            .system
+                            .db()
+                            .face(*id)
+                            .is_some_and(|face| face.monospaced)
+                    });
+                    if monospaced {
+                        stale_workers = state.layout_workers.take();
+                        state.generation += 1;
+                    } else {
+                        stale_workers = None;
+                    }
                     old_system = Some(std::mem::replace(&mut state.system, system));
                     state.glyphs.forget_fonts(&gone_ids);
-                    state.generation += 1;
                 }
                 None => {
                     stale_workers = None;
@@ -608,7 +688,13 @@ impl Fonts {
         let (weight, italic) = (first.weight.0, first.style != Style::Normal);
         let internal = internal_family_name(key);
         for face in &mut faces {
-            face.families = vec![(internal.clone(), Language::English_UnitedStates)];
+            face.families = vec![
+                (internal.clone(), Language::English_UnitedStates),
+                (
+                    BOOK_FAMILY_MARKER.to_string(),
+                    Language::English_UnitedStates,
+                ),
+            ];
         }
         let mut state = self.lock();
         // 別のスレッドが先に登録したときは、その登録の参照を借りる。

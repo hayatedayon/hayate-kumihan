@@ -562,6 +562,7 @@ dependencies = [
  "resvg",
  "serde_json",
  "sevenz-rust2",
+ "unicode-script",
  "wuff",
  "zip",
 ]
