@@ -493,7 +493,15 @@ fn point_for_position(
         Component::Indirection,
     ];
     let mapped = ChapterMap::build(chapter);
-    components.extend(mapped.components_for_offset(char_offset));
+    let content = mapped.components_for_offset(char_offset);
+    // In a chapter nested beyond the depth cap, the tree is flattened and a path can
+    // lead back to another position. Such a position gets no CFI.
+    if mapped.flattened
+        && mapped.offset_for_components(&content) != char_offset.min(mapped.plain_len)
+    {
+        return None;
+    }
+    components.extend(content);
     Some(components)
 }
 
@@ -689,7 +697,7 @@ fn push_text(parent: &mut Node, text: String) {
 /// Tolerant XHTML -> DOM tree. The root is a synthetic
 /// `#document` node; malformed markup degrades to a flattened
 /// tree instead of failing, mirroring `parse_chapter`.
-fn parse_dom(xhtml: &str) -> Node {
+fn parse_dom(xhtml: &str) -> (Node, bool) {
     let mut stack: Vec<Node> = vec![Node {
         tag: "#document".to_string(),
         id: None,
@@ -698,6 +706,7 @@ fn parse_dom(xhtml: &str) -> Node {
     }];
     let mut rest = xhtml;
     let mut node_count = 0usize;
+    let mut flattened = false;
     while let Some(lt) = rest.find('<') {
         node_count += 1;
         if node_count > MAX_DOM_NODES {
@@ -778,6 +787,7 @@ fn parse_dom(xhtml: &str) -> Node {
             stack.push(node);
         } else if let Some(parent) = stack.last_mut() {
             // Flatten beyond the depth cap, like parse_chapter.
+            flattened = true;
             parent.children.push(Child::Element(node));
         }
     }
@@ -792,7 +802,7 @@ fn parse_dom(xhtml: &str) -> Node {
             parent.children.push(Child::Element(node));
         }
     }
-    stack.pop().expect("document root")
+    (stack.pop().expect("document root"), flattened)
 }
 
 /// The content-document root element: `<html>` when present,
@@ -839,6 +849,9 @@ struct Segment {
 struct ChapterMap {
     segments: Vec<Segment>,
     plain_len: usize,
+    /// Some elements were nested beyond [`MAX_DOM_DEPTH`] and flattened, so the tree
+    /// does not follow the markup there.
+    flattened: bool,
 }
 
 struct RawSegment {
@@ -904,7 +917,7 @@ fn math_text(node: &Node) -> String {
 
 impl ChapterMap {
     fn build(chapter: &Chapter) -> Self {
-        let document = parse_dom(&chapter.xhtml);
+        let (document, flattened) = parse_dom(&chapter.xhtml);
         let root = content_root(&document).clone();
         let mut groups: Vec<Vec<RawSegment>> = Vec::new();
         let mut current: Vec<RawSegment> = Vec::new();
@@ -943,6 +956,7 @@ impl ChapterMap {
         Self {
             segments,
             plain_len: pos,
+            flattened,
         }
     }
 
@@ -1582,6 +1596,59 @@ mod tests {
         assert_eq!(
             missing.chapter_ranges(&book),
             vec![(1, range(3, 5)), (2, range(0, 5))]
+        );
+    }
+
+    /// 空の表のセルを深く入れ子にした章。深さの上限（256 段）を超える。
+    fn nested_empty_tables(depth: usize) -> Book {
+        let mut xhtml = String::from("<html><body><p>あ</p>");
+        xhtml.push_str(&"<table><tr><td>".repeat(depth));
+        xhtml.push_str(&"</td></tr></table>".repeat(depth));
+        xhtml.push_str("<p>い</p></body></html>");
+        Book {
+            chapters: vec![Chapter {
+                href: "OEBPS/deep.xhtml".to_string(),
+                xhtml,
+                linear: true,
+                spine_index: 0,
+                idref: Some("deep".to_string()),
+                ..Default::default()
+            }],
+            spine_cfi_step: 6,
+            ..Default::default()
+        }
+    }
+
+    /// 深さの上限を超えた章では、CFI を作れる位置は、読み戻すと同じ位置へ戻り、
+    /// 戻らない位置では CFI を作らない（別の位置へ戻る CFI を渡さない）。
+    #[test]
+    fn a_cfi_in_a_chapter_nested_beyond_the_cap_returns_to_its_position_or_is_not_made() {
+        let depth = MAX_DOM_DEPTH + 44;
+        let book = nested_empty_tables(depth);
+        let total = chapter_plain_text(&book.chapters[0]).chars().count();
+        let mut made = 0;
+        let mut refused = 0;
+        let probes = (0..=total)
+            .filter(|o| *o < 6 || *o % 37 == 0 || *o + 40 >= total)
+            .collect::<Vec<_>>();
+        for offset in probes {
+            let position = BookPosition::new(0, CharOffset::new(offset));
+            match cfi_for_position(&book, position) {
+                Some(cfi) => {
+                    made += 1;
+                    assert_eq!(
+                        resolve_cfi(&book, &cfi),
+                        Some(position),
+                        "offset {offset} cfi {cfi}"
+                    );
+                }
+                None => refused += 1,
+            }
+        }
+        assert!(made > 0, "the first paragraph must still get a CFI");
+        assert!(
+            refused > 0,
+            "the chapter has positions that cannot round-trip"
         );
     }
 }
