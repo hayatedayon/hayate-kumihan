@@ -25,7 +25,8 @@ CFI の約束の範囲は、EPUB と青空文庫だけです。
 共有の見本（`tests/vectors/` の `aozora-header.json` と `zip-kind.json`）は、変える前に、Hayate Reader・Hayate Library と同じ結果になるかを確かめます。
 
 ページの境を保存する `PaginationCache` は、ページの境が変わる直しと、字体の環境の鍵の作り方を変える直しのたびに `PAGINATION_CACHE_VERSION` を上げ、前の版の記録は読まずに断ります。
-字体の環境の鍵（`FontEnvironmentKey`）は、別の字体を見分けるためのもので、記録を書き換えた人を見つけるものではなく、システムの字体が名前・太さ・傾き・幅・面の番号を変えずに中身だけ更新されたときは見分けません。利用者が足した字体は足した順で見分けますが、システムの字体は並び順を見分けないので、並び順で代わりの字体が変わるまれな場合は、同じ鍵でもページの境が違うことがあります。
+字体の環境の鍵（`FontEnvironmentKey`）は、別の字体を見分けるためのもので、記録を書き換えた人を見つけるものではなく、システムの字体が名前・太さ・傾き・幅・面の番号を変えずに中身だけ更新されたときは見分けません。利用者が足した字体は足した順で見分けますが、本を閉じた後に足した字体は、先に足した字体より前に入ることがあり、鍵は実際の順に付きます。
+システムの字体は並び順を見分けないので、並び順で代わりの字体が変わるまれな場合は、同じ鍵でもページの境が違うことがあります。
 
 ### 担当と許可
 
@@ -162,6 +163,16 @@ Claude の共著行には、`Claude Opus 5.5` のように先頭が `Claude` の
 | 修正した不具合（あるときだけ） | 「修正した不具合の書き方」を参照 | `fix` |
 | 既知の問題（あるときだけ） | 残っている不具合と避け方 | — |
 | 全変更へのリンク | 「ノートの突き合わせとリンク」を参照 | — |
+
+### 0.2.0 の「更新の前に」に書く直し方
+
+- `Engine::open_book`・`open_bytes`・`open_book_with_options` は、ルートの `open`・`open_bytes` と、`OpenOptions::open`・`OpenOptions::open_bytes` に移りました。
+- `formats::parse_*` と `open_epub_bytes` は非公開になり、本を開く入口はルートの `open`・`open_bytes` と `OpenOptions` のメソッドだけです。
+- `Limits` と `Engine::clear_layout_cache` は無くなり、単一ファイルの本の大きさの上限は `OpenOptions::max_text_bytes` で下げます。
+- `Engine::layout` などの組版は、`Engine::session` が作る `BookSession` のメソッドに移り、`Layout` や `PageLayout` を返します。
+- `Engine::take_layout_warnings` は無くなり、警告は `Layout::warnings` と `PageLayout::warnings` で受け取ります。
+- `EngineStats::embedded_fonts` は `user_fonts` と `book_fonts` に分かれ、章のキャッシュの欄は無くなりました。
+- `PaginationCache` の `from_pages`・`matches`・`check` は字体の環境の鍵を引数に取り、保存の形は版 9 になって、版 8 以前の記録は読みません。
 
 ### 修正した不具合の書き方
 

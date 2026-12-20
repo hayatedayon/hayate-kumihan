@@ -25,7 +25,8 @@ The promise about CFIs covers only EPUB and Aozora Bunko.
 Before you change them, check that the shared samples (`aozora-header.json` and `zip-kind.json` in `tests/vectors/`) still give the same result as Hayate Reader and Hayate Library.
 
 `PaginationCache`, which saves page boundaries, raises `PAGINATION_CACHE_VERSION` whenever a change moves the page boundaries or changes how the font environment key is made, and it refuses records of an earlier version without reading them.
-The font environment key (`FontEnvironmentKey`) tells different fonts apart; it does not detect that someone rewrote a record, and it cannot tell apart a system font that was updated in place while keeping its name, weight, style, width and face index. Fonts you load yourself are told apart by the order you added them, but the order of the fonts of the system is not, so in the rare case where that order decides which font stands in for another, one key can go with different page boundaries.
+The font environment key (`FontEnvironmentKey`) tells different fonts apart; it does not detect that someone rewrote a record, and it cannot tell apart a system font that was updated in place while keeping its name, weight, style, width and face index. Fonts you load yourself are told apart by the order you added them, and a font you load after a book was closed can take a place before the fonts you loaded earlier, so the key follows the order they really have.
+The order of the fonts of the system is not told apart, so in the rare case where that order decides which font stands in for another, one key can go with different page boundaries.
 
 ### Responsibilities and permission
 
@@ -163,6 +164,16 @@ Follow the table from top to bottom and omit sections marked “when applicable�
 | Bug fixes (when applicable) | See “Writing about bug fixes” | `fix` |
 | Known issues (when applicable) | Remaining bugs and workarounds | — |
 | Link to all changes | See “Checking the notes against commits and adding links” | — |
+
+### What to write under “Before updating” for 0.2.0
+
+- `Engine::open_book`, `open_bytes` and `open_book_with_options` moved to the root functions `open` and `open_bytes` and to `OpenOptions::open` and `OpenOptions::open_bytes`.
+- `formats::parse_*` and `open_epub_bytes` are now private, and the only ways to open a book are the root `open` and `open_bytes` and the methods of `OpenOptions`.
+- `Limits` and `Engine::clear_layout_cache` are gone, and you lower the size limit of a single-file book with `OpenOptions::max_text_bytes`.
+- Typesetting such as `Engine::layout` moved to the methods of the `BookSession` that `Engine::session` makes, and returns a `Layout` or a `PageLayout`.
+- `Engine::take_layout_warnings` is gone, and you receive the warnings in `Layout::warnings` and `PageLayout::warnings`.
+- `EngineStats::embedded_fonts` is split into `user_fonts` and `book_fonts`, and the fields about the chapter cache are gone.
+- `from_pages`, `matches` and `check` of `PaginationCache` take the font environment key as an argument, the saved form is now version 9, and records of version 8 and earlier are not read.
 
 ### Writing about bug fixes
 
