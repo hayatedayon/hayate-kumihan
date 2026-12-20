@@ -577,7 +577,7 @@ impl LayoutSettings {
 /// font file itself reports. Several faces may share one CSS
 /// family (regular/bold/italic); layout picks the closest match
 /// for the run's weight and slant.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FontAlias {
     pub family: String, // lowercased CSS family
     pub weight: u16,
@@ -671,14 +671,12 @@ impl EngineBuilder {
 
     /// Build the engine.
     pub fn build(self) -> Engine {
-        let system = if self.system_fonts {
-            cosmic_text::FontSystem::new()
+        let (locale, db) = if self.system_fonts {
+            cosmic_text::FontSystem::new().into_locale_and_db()
         } else {
-            cosmic_text::FontSystem::new_with_locale_and_db(
-                "en-US".to_string(),
-                cosmic_text::fontdb::Database::new(),
-            )
+            ("en-US".to_string(), cosmic_text::fontdb::Database::new())
         };
+        let system = fonts::new_font_system(locale, db);
         // `mut` is only needed by the test-font registration below.
         #[cfg_attr(not(test), allow(unused_mut))]
         let mut engine = Engine {
@@ -718,10 +716,10 @@ impl Engine {
         EngineBuilder::default()
     }
 
-    /// True when the font database holds at least one face.
+    /// True when the font database holds at least one face that is not a book's.
     #[cfg(test)]
     fn has_fonts(&self) -> bool {
-        self.fonts.has_fonts()
+        self.fonts.has_fonts(false)
     }
 
     /// Load a user-chosen font (e.g. a reading UD font the host
@@ -734,7 +732,6 @@ impl Engine {
     pub fn load_user_font_bytes(&mut self, bytes: &[u8]) -> Result<LoadedFont> {
         // 外部の字体の解析器（WOFF2 の展開など）が落ちても、呼ぶ側へ出さない。
         crate::book::guard(|| {
-            use std::hash::{Hash, Hasher};
             const MAX_USER_FONT_BYTES: usize = 64 * 1024 * 1024;
             if bytes.is_empty() || bytes.len() > MAX_USER_FONT_BYTES {
                 return Err(Error::new(
@@ -742,9 +739,7 @@ impl Engine {
                     "font size out of range",
                 ));
             }
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            bytes.hash(&mut hasher);
-            let hash = hasher.finish();
+            let hash = fonts::fnv1a64(bytes);
             let known = self
                 .fonts
                 .lock()
@@ -763,9 +758,18 @@ impl Engine {
             } else {
                 bytes.to_vec()
             };
-            let ids = self.fonts.lock().system.db_mut().load_font_source(
-                cosmic_text::fontdb::Source::Binary(std::sync::Arc::new(sfnt)),
-            );
+            let ids =
+                {
+                    let mut state = self.fonts.lock();
+                    let ids = state.system.db_mut().load_font_source(
+                        cosmic_text::fontdb::Source::Binary(std::sync::Arc::new(sfnt)),
+                    );
+                    // 面を足したときだけ、作業者の写しを古くする。
+                    if !ids.is_empty() {
+                        state.generation += 1;
+                    }
+                    ids
+                };
             let mut families: Vec<String> = Vec::new();
             for id in &ids {
                 if let Some(face) = self.fonts.lock().system.db().face(*id) {
@@ -810,6 +814,10 @@ impl Engine {
         let mut families: Vec<String> = Vec::new();
         for face in self.fonts.lock().system.db().faces() {
             for (family, _) in &face.families {
+                // 本の字体につけた内部の名前は、利用者に見せない。
+                if family.starts_with(fonts::BOOK_FAMILY_PREFIX) {
+                    continue;
+                }
                 if !families.contains(family) {
                     families.push(family.clone());
                 }
@@ -819,12 +827,17 @@ impl Engine {
         families
     }
 
-    /// What the engine holds right now: the registered embedded fonts and the
-    /// glyph images that renderers drew.
+    /// What the engine holds right now: the fonts added with `load_user_font_*`, the
+    /// fonts that open books borrow, and the glyph images that renderers drew.
     pub fn stats(&self) -> EngineStats {
         let (glyph_cache_images, glyph_cache_bytes) = self.fonts.glyph_cache_size();
+        let (user_fonts, book_fonts) = {
+            let state = self.fonts.lock();
+            (state.loaded_fonts.len(), state.book_fonts.len())
+        };
         EngineStats {
-            embedded_fonts: self.fonts.lock().loaded_fonts.len(),
+            user_fonts,
+            book_fonts,
             glyph_cache_images,
             glyph_cache_bytes,
         }
@@ -996,6 +1009,7 @@ fn merge_scroll_pages(
         char_end: CharOffset::new(0),
         vertical,
         background: settings.background_color,
+        lease: None,
     };
     if pages.is_empty() {
         return merged;
@@ -1454,6 +1468,7 @@ mod tests {
             char_end: CharOffset::new(char_end),
             vertical: true,
             background: None,
+            lease: None,
         };
         let pages = vec![mk(0, 0, 100), mk(0, 100, 200), mk(1, 0, 50)];
         assert_eq!(
@@ -4765,28 +4780,27 @@ mod fuzz_tests {
             )],
             ..Default::default()
         };
-        book.fonts.insert("f.ttf".to_string(), font);
+        book.fonts
+            .insert("f.ttf".to_string(), std::sync::Arc::new(font));
         // `Book` fields are private to the crate, so a test here builds
         // the book directly instead of opening a file; the engine never
         // saw it through `open`.
         let engine = Engine::new();
-        assert!(engine.fonts.lock().font_aliases.is_empty());
+        assert!(engine.fonts.lock().book_fonts.is_empty());
         let mut session = engine.session(book.clone()).unwrap();
         session.layout(&LayoutSettings::default()).unwrap();
-        assert_eq!(engine.fonts.lock().font_aliases.len(), 1);
-        assert_eq!(engine.fonts.lock().fonts_registered_for.len(), 1);
+        assert_eq!(engine.fonts.lock().book_fonts.len(), 1);
         // Later sessions, layouts and chapters do not register it again.
         session.layout(&LayoutSettings::default()).unwrap();
         session
             .layout_chapter(0, &LayoutSettings::default())
             .unwrap();
         engine.session(book.clone()).unwrap();
-        assert_eq!(engine.fonts.lock().font_aliases.len(), 1);
-        assert_eq!(engine.fonts.lock().fonts_registered_for.len(), 1);
+        assert_eq!(engine.fonts.lock().book_fonts.len(), 1);
     }
 
     /// 字体を 1 つも持たない `Engine`。テストでは `build` が必ず小さな字体を登録するので、外す。
-    fn engine_without_fonts() -> Engine {
+    pub(crate) fn engine_without_fonts() -> Engine {
         let engine = Engine::builder().system_fonts(false).build();
         let ids: Vec<_> = engine
             .fonts
@@ -4824,7 +4838,8 @@ mod fuzz_tests {
             )],
             ..Default::default()
         };
-        book.fonts.insert("f.ttf".to_string(), font);
+        book.fonts
+            .insert("f.ttf".to_string(), std::sync::Arc::new(font));
         book
     }
 
@@ -4833,7 +4848,7 @@ mod fuzz_tests {
         let book = book_with_embedded_font();
         let settings = LayoutSettings::default();
 
-        // 字体の無い `Engine` は、本の字体を登録してから字体を数えるので、組める。
+        // システムや利用者の字体が無い `Engine` でも、その本が字体を持てば組める。
         let engine = engine_without_fonts();
         assert!(!engine.has_fonts());
         let whole = engine
@@ -4843,7 +4858,8 @@ mod fuzz_tests {
             .expect("本の字体で組める")
             .pages;
         assert!(!whole.is_empty());
-        assert!(engine.has_fonts());
+        // 本の字体は、システムや利用者の字体には数えない。
+        assert!(!engine.has_fonts());
 
         // 章ごとに組む道も同じ（別の `Engine` で、最初の呼び出しが章ごとの組版）。
         let by_chapter = engine_without_fonts();
@@ -4857,7 +4873,8 @@ mod fuzz_tests {
 
         // 先に字体を登録しておいた `Engine` と、同じページ列になる。
         let registered = engine_without_fonts();
-        session::ensure_book_fonts(&registered.fonts, &book);
+        let mut lease = fonts::FontLease::new(&registered.fonts);
+        session::register_book_fonts(&registered.fonts, &book, &mut lease);
         let pages = registered
             .session(book.clone())
             .unwrap()

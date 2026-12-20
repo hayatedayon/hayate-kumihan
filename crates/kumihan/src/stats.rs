@@ -5,8 +5,12 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct EngineStats {
-    /// Fonts embedded in books that the engine has registered.
-    pub embedded_fonts: usize,
+    /// Fonts added with `Engine::load_user_font_bytes` and `load_user_font_file`. They stay until the engine is
+    /// dropped.
+    pub user_fonts: usize,
+    /// Fonts of books that are open now. A font leaves this count when the
+    /// last session and the last page of the books that bring it are dropped.
+    pub book_fonts: usize,
     /// Glyph images that [`Fonts::glyph_image`](crate::fonts::Fonts::glyph_image)
     /// remembers. At most 32,768: past that, the oldest are forgotten.
     pub glyph_cache_images: usize,

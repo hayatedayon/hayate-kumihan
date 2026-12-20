@@ -55,7 +55,7 @@ EngineBuilder | struct [non_exhaustive] | {  ..private }
     .system_fonts:fn(self: Self, enabled: bool) -> Self
     .max_layout_threads:fn(self: Self, threads: usize) -> Self
     .build:fn(self: Self) -> Engine
-EngineStats | struct [non_exhaustive] | { embedded_fonts: usize, glyph_cache_images: usize, glyph_cache_bytes: usize }
+EngineStats | struct [non_exhaustive] | { user_fonts: usize, book_fonts: usize, glyph_cache_images: usize, glyph_cache_bytes: usize }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
 Error | struct [non_exhaustive] | {  ..private }
     traits: Debug, Display, Error, From
@@ -156,7 +156,7 @@ OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer
     traits: Clone, Debug, Default
     .open:fn<impl AsRef<Path>>(self: &Self, path: impl AsRef) -> Result<Book>
     .open_bytes:fn(self: &Self, bytes: &[u8], format: Format) -> Result<Book>
-Page | struct [non_exhaustive] | { width: f32, height: f32, items: Vec<DisplayItem>, links: Vec<LinkArea>, chapter_index: usize, char_start: CharOffset, char_end: CharOffset, vertical: bool, background: Option<Color> }
+Page | struct [non_exhaustive] | { width: f32, height: f32, items: Vec<DisplayItem>, links: Vec<LinkArea>, chapter_index: usize, char_start: CharOffset, char_end: CharOffset, vertical: bool, background: Option<Color> ..private }
     traits: Clone, Debug
     .new:fn(width: f32, height: f32) -> Self
     .translate:fn(self: &mut Self, dx: f32, dy: f32)
@@ -407,7 +407,7 @@ display::LinkTarget | enum [non_exhaustive] | { Internal{href: String, chapter_i
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
     .href:fn(self: &Self) -> &str
     .position:fn(self: &Self) -> Option<BookPosition>
-display::Page | struct [non_exhaustive] | { width: f32, height: f32, items: Vec<DisplayItem>, links: Vec<LinkArea>, chapter_index: usize, char_start: CharOffset, char_end: CharOffset, vertical: bool, background: Option<Color> }
+display::Page | struct [non_exhaustive] | { width: f32, height: f32, items: Vec<DisplayItem>, links: Vec<LinkArea>, chapter_index: usize, char_start: CharOffset, char_end: CharOffset, vertical: bool, background: Option<Color> ..private }
     traits: Clone, Debug
     .new:fn(width: f32, height: f32) -> Self
     .translate:fn(self: &mut Self, dx: f32, dy: f32)

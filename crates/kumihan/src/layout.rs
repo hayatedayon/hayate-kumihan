@@ -626,6 +626,11 @@ const MAX_FAMILY_CANDIDATES: usize = 8;
 #[derive(Clone)]
 enum FamilyChoice {
     Name(String),
+    /// 本の字体の面。`weights` は、その面を選んだ `@font-face` が示す太さの範囲。
+    Book {
+        name: String,
+        weights: (u16, u16),
+    },
     Serif,
     SansSerif,
     Monospace,
@@ -662,9 +667,17 @@ impl RunStyle {
                         style.italic,
                     ) {
                         Some(alias) => (
-                            FamilyChoice::Name(alias.actual.clone()),
+                            FamilyChoice::Book {
+                                name: alias.actual.clone(),
+                                weights: (alias.weight, alias.weight_max),
+                            },
                             alias.unicode_ranges.clone(),
                         ),
+                        // The internal name of a book font is not a name a style sheet
+                        // can use: it counts as a family that is not installed.
+                        None if name.starts_with(crate::fonts::BOOK_FAMILY_PREFIX) => {
+                            (FamilyChoice::Name(String::new()), Vec::new())
+                        }
                         None => (FamilyChoice::Name(name.to_string()), Vec::new()),
                     },
                 },
@@ -765,13 +778,41 @@ fn resolve_font_alias_entry<'a>(
         .iter()
         .filter(|a| a.family == family)
         .min_by_key(|a| {
-            let slant_penalty = u32::from(a.italic != italic) * 100_000;
-            let dist = a
-                .weight
-                .saturating_sub(weight)
-                .max(weight.saturating_sub(a.weight_max));
-            slant_penalty + u32::from(dist)
+            let slant_penalty = u32::from(a.italic != italic) * 1_000_000;
+            slant_penalty + css_weight_rank(weight, a.weight, a.weight_max)
         })
+}
+
+/// CSS の font-weight の照合で、面（太さの範囲が `lo..=hi`）が要求の太さ `desired` にどれだけ遠いか。
+/// 小さいほど先に選ばれる。要求が範囲に入る面がいちばん近く、そのあとは、要求が 400 未満なら軽い方（近い順）→
+/// 重い方、500 より大きければ重い方→軽い方、400〜500 なら 500 までの重い方→軽い方→500 より重い方の順。
+fn css_weight_rank(desired: u16, lo: u16, hi: u16) -> u32 {
+    let (lo, hi) = (lo.min(hi), lo.max(hi));
+    if (lo..=hi).contains(&desired) {
+        return 0;
+    }
+    let below = hi < desired;
+    let distance = u32::from(if below { desired - hi } else { lo - desired });
+    let tier: u32 = if desired < 400 {
+        if below {
+            1
+        } else {
+            2
+        }
+    } else if desired > 500 {
+        if below {
+            2
+        } else {
+            1
+        }
+    } else if !below && lo <= 500 {
+        1
+    } else if below {
+        2
+    } else {
+        3
+    };
+    tier * 100_000 + distance
 }
 
 /// Resolve a CSS transform list into an affine matrix about the
@@ -950,21 +991,110 @@ fn cjk_latin_boundary(a: char, b: char) -> bool {
     (cjk(a) && latin(b)) || (latin(a) && cjk(b))
 }
 
+/// 字体が持つ太さと、可変の字体の `wght` 軸の範囲。
+type BookWeight = (u16, Option<(u16, u16)>);
+
 struct Shaper<'a> {
     fs: &'a mut FontSystem,
     /// 再利用する整形バッファ。再帰呼び出し時は一時的に取り出して戻す。
     buffer: Option<Buffer>,
     /// 字体の名前（小文字）が、字体の一覧にあるか。
     installed: HashMap<String, bool>,
+    /// システムや利用者の字体の面があるか。無いと、代わりの字体を探しても何も見つからない（本の字体は
+    /// その本が名指ししたときしか使わない）ので、字体を決められない字は `own` で組む。
+    has_other_fonts: bool,
+    /// 組む本の `@font-face` の面（`has_other_fonts` が偽のときの、最後の頼み）。名指しの無い字は、
+    /// 最初の面の家族の面から、要求の太さにいちばん近いものを選ぶ。
+    own: Vec<FontAlias>,
+    /// 本の字体の内部の家族名ごとの、字体が持つ太さと、可変の字体の `wght` 軸の範囲。
+    book_weights: HashMap<String, Option<BookWeight>>,
 }
 
 impl<'a> Shaper<'a> {
     fn new(fs: &'a mut FontSystem) -> Self {
+        let has_other_fonts = fs
+            .db()
+            .faces()
+            .any(|face| !crate::fonts::is_book_face(face));
         Self {
             fs,
             buffer: None,
             installed: HashMap::new(),
+            has_other_fonts,
+            own: Vec::new(),
+            book_weights: HashMap::new(),
         }
+    }
+
+    /// 本の字体の面を引く太さ。cosmic-text は、名指しの面を、要求の太さが面の太さと同じか、可変の字体の軸の
+    /// 範囲に入るときしか選ばないので、面が持つ太さ（可変なら要求を軸の範囲に収めた太さ）で引く。
+    /// どの面を使うか（CSS の照合と、太字を任せるか）は、これより前に決めてある。
+    fn book_weight(&mut self, name: &str, requested: u16) -> u16 {
+        if !self.book_weights.contains_key(name) {
+            let found = self
+                .fs
+                .db()
+                .faces()
+                .find(|face| {
+                    crate::fonts::is_book_face(face)
+                        && face.families.first().is_some_and(|(n, _)| n == name)
+                })
+                .map(|face| (face.id, face.weight));
+            let entry = found.map(|(id, weight)| {
+                let wght = u32::from_be_bytes(*b"wght");
+                let axis = self.fs.get_font(id, weight).and_then(|font| {
+                    font.as_swash()
+                        .variations()
+                        .find(|axis| axis.tag() == wght)
+                        .map(|axis| (axis.min_value(), axis.max_value()))
+                });
+                let range = axis.map(|(lo, hi)| (lo.ceil() as u16, hi.floor() as u16));
+                (weight.0, range)
+            });
+            self.book_weights.insert(name.to_string(), entry);
+        }
+        match self.book_weights[name] {
+            Some((_, Some((lo, hi)))) if lo <= hi => requested.clamp(lo, hi),
+            Some((face_weight, _)) => face_weight,
+            None => requested,
+        }
+    }
+
+    /// 面が、太字を出せないシステムや利用者の字体か。本の字体と、可変で軸が 700 を含む字体は、
+    /// 太字を出せる。それ以外は、字体が持つ太さが 600 未満のとき。
+    fn face_is_thin(&mut self, id: cosmic_text::fontdb::ID) -> bool {
+        let Some(face) = self.fs.db().face(id) else {
+            return false;
+        };
+        if crate::fonts::is_book_face(face) || face.weight.0 >= 600 {
+            return false;
+        }
+        let weight = face.weight;
+        let wght = u32::from_be_bytes(*b"wght");
+        let covers_bold = self.fs.get_font(id, weight).is_some_and(|font| {
+            font.as_swash()
+                .variations()
+                .find(|axis| axis.tag() == wght)
+                .is_some_and(|axis| axis.min_value() <= 700.0 && 700.0 <= axis.max_value())
+        });
+        !covers_bold
+    }
+
+    /// 組む本の字体のうち、最初のものの内部の家族名を渡す。
+    fn with_own_fonts(mut self, aliases: &[FontAlias]) -> Self {
+        self.own = aliases.to_vec();
+        self
+    }
+
+    /// 字体を決められない字を組む、本の字体の面。
+    fn own_face(&self, style: &RunStyle) -> Option<FamilyChoice> {
+        let first = self.own.first()?;
+        let alias = resolve_font_alias_entry(&self.own, &first.family, style.weight, style.italic)
+            .unwrap_or(first);
+        Some(FamilyChoice::Book {
+            name: alias.actual.clone(),
+            weights: (alias.weight, alias.weight_max),
+        })
     }
 
     /// 字体の名前の字体が、字体の一覧にあるか。
@@ -985,7 +1115,27 @@ impl<'a> Shaper<'a> {
     /// `font-family` の先頭から見て、使える最初の字体か総称。先頭の字体が無いときは、
     /// 後ろの字体のうち、ある字体か総称（`monospace` など）を使う。どれも無ければ先頭のまま
     /// にして、あとは cosmic-text の代替に任せる。
-    fn usable_family<'s>(&mut self, style: &'s RunStyle) -> &'s FamilyChoice {
+    ///
+    /// システムや利用者の字体が 1 つも無いときは、代わりの字体が見つからないので、本の最初の字体に向ける
+    /// （総称の `serif` などと、見つからない名前も）。総称の `monospace` を引く道は、データベースの
+    /// 等幅の面を見るので、本の等幅の字体は選ばれうる（`monospaced` の面は印の家族名があっても入る）。
+    fn usable_family(&mut self, style: &RunStyle) -> FamilyChoice {
+        let chosen = self.usable_family_of(style).clone();
+        if self.has_other_fonts || self.own.is_empty() {
+            return chosen;
+        }
+        let found = match &chosen {
+            FamilyChoice::Name(name) => self.is_installed(name),
+            FamilyChoice::Book { .. } => true,
+            _ => false,
+        };
+        match (self.own_face(style), found) {
+            (Some(own), false) => own,
+            _ => chosen,
+        }
+    }
+
+    fn usable_family_of<'s>(&mut self, style: &'s RunStyle) -> &'s FamilyChoice {
         let FamilyChoice::Name(first) = &style.family else {
             return &style.family;
         };
@@ -1075,20 +1225,48 @@ impl Shaper<'_> {
                 buf
             }
             None => {
-                let mut buf = Buffer::new(self.fs, Metrics::new(size, size));
+                // `Buffer::new` shapes an empty text with the default font, which
+                // does not exist when only books' fonts are registered.
+                let mut buf = Buffer::new_empty(Metrics::new(size, size));
                 buf.set_size(None, None);
                 buf
             }
         };
-        let family = match self.usable_family(style) {
-            FamilyChoice::Name(name) => Family::Name(name),
-            FamilyChoice::Serif => Family::Serif,
-            FamilyChoice::SansSerif => Family::SansSerif,
-            FamilyChoice::Monospace => Family::Monospace,
+        // 本の字体の面を引く太さと、システムや利用者の字体に任せる場合。
+        let chosen = self.usable_family(style);
+        let mut weight = style.weight;
+        // 本の字体に太字が無くてシステムや利用者の字体に任せた面と、その面の太さ。
+        let mut left_to_system: Option<(FamilyChoice, u16)> = None;
+        let family_name = match &chosen {
+            FamilyChoice::Name(name) => Some(name.clone()),
+            FamilyChoice::Book { name, weights } => {
+                let matched = style
+                    .weight
+                    .clamp(weights.0.min(weights.1), weights.0.max(weights.1));
+                if self.has_other_fonts && style.weight >= 600 && matched < 600 {
+                    // 本の字体に太字が無いので、字体の無い名前にして、システムや利用者の字体の
+                    // 太字に任せる。
+                    left_to_system = Some((chosen.clone(), matched));
+                    // 代わりの字体の探し方は、太さちょうどの面しか選ばないので、要求が 600〜900 の
+                    // どれでも 700 で引き、太字の字体が太さによって別の家族にならないようにする。
+                    weight = 700;
+                    Some(String::new())
+                } else {
+                    weight = self.book_weight(name, style.weight);
+                    Some(name.clone())
+                }
+            }
+            _ => None,
+        };
+        let family = match (&family_name, &chosen) {
+            (Some(name), _) => Family::Name(name),
+            (None, FamilyChoice::Serif) => Family::Serif,
+            (None, FamilyChoice::SansSerif) => Family::SansSerif,
+            _ => Family::Monospace,
         };
         let mut attrs = Attrs::new()
             .family(family)
-            .weight(Weight(style.weight))
+            .weight(Weight(weight))
             .style(if style.italic {
                 Style::Italic
             } else {
@@ -1215,6 +1393,70 @@ impl Shaper<'_> {
             }
         }
         self.buffer = Some(buffer);
+        // 太字をシステムや利用者の字体に任せたとき、任せた先に太字が無い（選ばれた面の太さが 600 未満）か、
+        // その字体に無い字は、本の字体にあればその字で組む（本の字体は、代わりの字体の探し方からは
+        // 使えないので、ここで本の字体を引き直す）。
+        if let Some((book, matched)) = left_to_system {
+            let mut book_style = style.clone();
+            book_style.family = book;
+            book_style.weight = matched;
+            book_style.unicode_ranges = Vec::new();
+            // 一続きの組み直しは、圏点も付けるので、`emphasis` は元のまま。字ごとの引き直しは字だけ。
+            let mut again_style = book_style.clone();
+            book_style.emphasis = false;
+            let mut thin_faces: HashMap<cosmic_text::fontdb::ID, bool> = HashMap::new();
+            let mut is_thin = |this: &mut Self, g: &Glyph| -> bool {
+                if g.ch.is_whitespace() || g.glyph_id == 0 {
+                    return false;
+                }
+                *thin_faces
+                    .entry(g.font_id)
+                    .or_insert_with(|| this.face_is_thin(g.font_id))
+            };
+            let thin_flags: Vec<bool> = glyphs.iter().map(|g| is_thin(self, g)).collect();
+            let visible = glyphs.iter().filter(|g| !g.ch.is_whitespace()).count();
+            if visible > 0 && thin_flags.iter().filter(|t| **t).count() == visible {
+                // どの字も、太字の無い面で組まれた。本の字体で組み直して、字がすべて有ればそれを使う。
+                again_style.emphasis = style.emphasis;
+                let again = self.shape(text, size, vertical, &again_style, base_offset);
+                if again
+                    .iter()
+                    .all(|g| g.glyph_id != 0 || g.ch.is_whitespace())
+                {
+                    return again;
+                }
+            }
+            // まとまり（基底の字と結合文字、合字など、同じ文字の位置から始まる字形）ごとに、本の字体で
+            // 引き直す。2 つ目以降の字形は、まとまりの組み直しの結果で置き換え、基底の字では置き換えない。
+            let mut i = 0;
+            while i < glyphs.len() {
+                let offset = glyphs[i].char_offset;
+                let mut j = i + 1;
+                while j < glyphs.len() && glyphs[j].char_offset == offset {
+                    j += 1;
+                }
+                let needs = !glyphs[i].ch.is_whitespace()
+                    && (i..j).any(|k| glyphs[k].glyph_id == 0 || thin_flags[k]);
+                if needs {
+                    let len = glyphs[i..j].iter().map(|g| g.char_len).max().unwrap_or(1);
+                    let first = (offset as usize).saturating_sub(base_offset);
+                    let cluster: String = text.chars().skip(first).take(len as usize).collect();
+                    let found = self.shape(&cluster, size, vertical, &book_style, 0);
+                    if found.len() == j - i {
+                        for (g, found) in glyphs[i..j].iter_mut().zip(&found) {
+                            if found.glyph_id != 0 {
+                                g.font_id = found.font_id;
+                                g.glyph_id = found.glyph_id;
+                                g.flags = found.flags;
+                                g.weight = found.weight;
+                                g.advance = found.advance;
+                            }
+                        }
+                    }
+                }
+                i = j;
+            }
+        }
         // Missing glyphs (.notdef) would render as blank gaps;
         // substitute U+FFFD so the reader sees something is there.
         // Fallback itself is cosmic-text/fontdb's job: symbols and
@@ -2669,6 +2911,7 @@ fn decode_svg(
 #[cfg(not(feature = "svg"))]
 fn build_svg_font_db(
     _fs: &FontSystem,
+    _own: &[FontAlias],
     _wanted: &std::collections::HashSet<String>,
     _bold: bool,
     _italic: bool,
@@ -3259,6 +3502,7 @@ fn svg_font_emphasis(bytes: &[u8]) -> (bool, bool) {
 #[cfg(feature = "svg")]
 fn build_svg_font_db(
     fs: &FontSystem,
+    own: &[FontAlias],
     wanted: &std::collections::HashSet<String>,
     bold: bool,
     italic: bool,
@@ -3329,6 +3573,16 @@ fn build_svg_font_db(
     };
     let mut seen: std::collections::HashSet<String> = Default::default();
     for face in fs.db().faces() {
+        // The fonts of other open books stay out: the SVG text of this book must
+        // not depend on which other books are open.
+        if crate::fonts::is_book_face(face)
+            && !face
+                .families
+                .first()
+                .is_some_and(|(name, _)| own.iter().any(|alias| alias.actual == *name))
+        {
+            continue;
+        }
         let embedded = matches!(face.source, Src::Binary(_));
         if !embedded {
             // Skip heavy emphasis collections unless asked for.
@@ -5947,7 +6201,13 @@ fn chapter_segments(
                                         .unwrap_or_default();
                                     all.extend(families);
                                     let (bold, italic) = (bold || kb, italic || ki);
-                                    let db = build_svg_font_db(shaper.fs, &all, bold, italic);
+                                    let db = build_svg_font_db(
+                                        shaper.fs,
+                                        font_aliases,
+                                        &all,
+                                        bold,
+                                        italic,
+                                    );
                                     *svg_fonts = Some((db, all, bold, italic));
                                 }
                             }
@@ -7382,6 +7642,7 @@ fn push_page(pages: &mut Vec<Page>, page: &mut Page, cursor: &mut f32, settings:
                 char_end: CharOffset::new(0),
                 vertical: page.vertical,
                 background: page.background,
+                lease: None,
             },
         ));
     }
@@ -9167,7 +9428,7 @@ fn layout_chapters_inner(
     let text_w = (settings.page_width - margin * 2.0).max(10.0);
     let text_h = (settings.page_height - margin * 2.0).max(10.0);
 
-    let mut shaper = Shaper::new(fs);
+    let mut shaper = Shaper::new(fs).with_own_fonts(font_aliases);
     let mut image_cache: HashMap<String, Option<ImageHandle>> = HashMap::new();
     let mut bg_cache: HashMap<String, Option<ImageHandle>> = HashMap::new();
     let mut svg_fonts: SvgFontCache = None;
@@ -9241,6 +9502,7 @@ fn layout_chapters_inner(
         background: settings
             .background_color
             .or(body_style.background_color.map(Color::from)),
+        lease: None,
     };
     // Cursor: cross-axis position in px from the start edge
     // (right edge for vertical, top for horizontal). Columns/rows
@@ -11210,6 +11472,36 @@ mod font_alias_tests {
         );
     }
 
+    /// CSS の font-weight の照合の順（要求が 400 未満なら軽い方→重い方、400〜500 なら 500 までの重い方→
+    /// 軽い方→500 より重い方、500 より大きければ重い方→軽い方）。
+    #[test]
+    fn picks_a_face_in_the_css_font_matching_order() {
+        let pick = |weights: &[u16], want: u16| {
+            let aliases: Vec<_> = weights
+                .iter()
+                .map(|&w| alias(w, w, false, &format!("w{w}")))
+                .collect();
+            resolve_font_alias_entry(&aliases, "samplesans", want, false)
+                .unwrap()
+                .actual
+                .clone()
+        };
+        // 400 未満: 軽い方（遠くても）が先。無ければ重い方。
+        assert_eq!(pick(&[100, 350, 700], 300), "w100");
+        assert_eq!(pick(&[200, 400], 300), "w200");
+        assert_eq!(pick(&[400, 700], 300), "w400");
+        // 400〜500: 要求から 500 までの重い方、次に軽い方、最後に 500 より重い方。
+        assert_eq!(pick(&[300, 450, 600], 400), "w450");
+        assert_eq!(pick(&[300, 600], 400), "w300");
+        assert_eq!(pick(&[600, 800], 400), "w600");
+        assert_eq!(pick(&[300, 600], 500), "w300");
+        assert_eq!(pick(&[100, 400, 900], 500), "w400");
+        // 500 より大きい: 重い方（遠くても）が先。無ければ軽い方。
+        assert_eq!(pick(&[500, 800], 600), "w800");
+        assert_eq!(pick(&[300, 500], 600), "w500");
+        assert_eq!(pick(&[300, 500], 900), "w500");
+    }
+
     #[test]
     fn picks_closest_face_by_weight_and_slant() {
         let aliases = vec![
@@ -12012,8 +12304,9 @@ mod glyph_tests {
                 ..ComputedStyle::default()
             };
             let run = RunStyle::from_computed(&style, &LayoutSettings::default(), &[]);
-            match shaper.usable_family(&run) {
+            match &shaper.usable_family(&run) {
                 FamilyChoice::Name(name) => format!("name:{name}"),
+                FamilyChoice::Book { name, .. } => format!("name:{name}"),
                 FamilyChoice::Serif => "serif".to_string(),
                 FamilyChoice::SansSerif => "sans-serif".to_string(),
                 FamilyChoice::Monospace => "monospace".to_string(),

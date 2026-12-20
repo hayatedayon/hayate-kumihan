@@ -591,6 +591,7 @@ mod tests {
             char_end: CharOffset::new(char_end),
             vertical: true,
             background: None,
+            lease: None,
         }
     }
 
