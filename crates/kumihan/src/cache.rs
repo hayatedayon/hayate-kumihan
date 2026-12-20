@@ -135,7 +135,8 @@ pub struct CachedPage {
     pub vertical: bool,
 }
 
-/// Page boundaries for one (book, settings) pair.
+/// Page boundaries for one book, one set of settings and one font
+/// environment: the [`FontEnvironmentKey`] of the layout the pages came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PaginationCache {

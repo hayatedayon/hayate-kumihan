@@ -82,7 +82,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | 機能 | 状態 | 備考 |
 | --- | --- | --- |
 | セレクタ・詳細度・継承・!important | 対応済み | 子孫・子・カンマ列挙 |
-| font-size/family/weight/style、@font-face | 対応済み | TTF/OTF/TTC/WOFF/WOFF2、面の選び分け |
+| font-size/family/weight/style、@font-face | 対応済み | TTF/OTF/TTC/WOFF/WOFF2、面の選び分け。太字は本の字体の面を CSS の照合で選び、本の字体に太字が無く、システムや利用者の字体があるときだけ、その字体に太さ 700 で任せる |
 | color/background/border/padding/margin | 対応済み | ブロック方向マージン、ページまたぎ背景・枠線 |
 | text-align/indent、line-height、letter-spacing | 対応済み | 両端揃えは単語間隔・文字間調整 |
 | writing-mode（本全体） | 対応済み | 縦横強制切替含む |
@@ -113,7 +113,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | 見開き配置計算 | 対応済み | `fixed_layout_spreads`、center単独、右綴じ |
 | CBZ取り込み | 対応済み | 自然順、ComicInfo題名・右開き |
 | 画像ページの表示リスト化 | 対応済み | `fixed_layout_spread_page`／`fixed_layout_spread_pages`／`fixed_layout_single_page`。リフローと同じ `Page`（`ImagePlacement`）で返し、復号は組版と同じ経路・同じセキュリティ上限（SVG含む）。復号の合計が上限に届くと、`fixed_layout_spread_pages` は空の見開きを返さず、`ErrorKind::LimitExceeded` を返す。`href`・`alt`・intrinsic寸法保持 |
-| 画像のない固定ページ／復号失敗 | 対応済み | 基本の表示リスト化では空ページ（反対側と全体は失敗しない）。`Engine::fixed_layout_spread_page_typeset`／`fixed_layout_single_page_typeset` ではテキストのみ章を宣言寸法で組版して配置へ拡大縮小しリンクも載せる。元の固定配置そのものの再現ではない |
+| 画像のない固定ページ／復号失敗 | 対応済み | 基本の表示リスト化では空ページ（反対側と全体は失敗しない）。`BookSession::fixed_layout_spread_page_typeset`／`fixed_layout_single_page_typeset` ではテキストのみ章を宣言寸法で組版して配置へ拡大縮小しリンクも載せる。元の固定配置そのものの再現ではない |
 
 ## メディアオーバーレイ
 
