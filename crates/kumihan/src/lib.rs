@@ -15,7 +15,9 @@
 //!    or [`BookSession::layout_chapter`] (one chapter, for a lazy reader).
 //!    Both return a [`Layout`] of [`Page`]s, whose [`DisplayItem`]s are glyphs,
 //!    rectangles and images at positions on the page, and of the
-//!    [`LayoutWarning`]s of that call.
+//!    [`LayoutWarning`]s of that call. The session and every page it returns
+//!    borrow the fonts the book embeds, and the fonts leave the engine when
+//!    the last of them is dropped.
 //! 3. **Draw** the pages. This crate does not draw; the
 //!    `hayate-kumihan-render-tiny-skia` crate is a reference renderer. A
 //!    renderer of your own turns each glyph into an image with
@@ -86,9 +88,11 @@
 //!
 //! Everything public is `Send + Sync`. [`BookSession`] lays out with `&mut self`,
 //! so one thread uses it at a time; [`Fonts`] is a shared handle (clone it),
-//! so a renderer can draw pages on another thread while the session lays out
-//! the next chapter. Drawing and laying out take the same lock for a glyph
-//! at a time, so they overlap only partly.
+//! so a renderer can draw pages on another thread. The fonts are behind one
+//! lock, and laying out a chapter holds it for the whole chapter: a glyph is
+//! not drawn while another thread lays out a chapter, and dropping the last
+//! page or session of a book waits for the chapters that other sessions are
+//! laying out at that moment (see [`Fonts`]).
 
 #![warn(missing_docs)]
 #![warn(clippy::exhaustive_structs, clippy::exhaustive_enums)]

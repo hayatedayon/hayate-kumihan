@@ -41,7 +41,9 @@ use crate::display::GlyphPlacement;
 /// The order of the fonts is told apart for the fonts you load and not for the
 /// fonts of the system. Two fonts you load give another key when they are
 /// added in the other order, because a tie between two fonts that fit equally
-/// well goes to the one added first. The faces of the system are put in order
+/// well goes to the one added first. A font you load after a book was closed
+/// can take a place before the fonts you loaded earlier, and the key follows
+/// the order the fonts really have. The faces of the system are put in order
 /// before they are mixed in, so the order the system lists them in (for
 /// example, the order a directory is read in) does not change the key. In the
 /// rare case where that order decides which font stands in for another, one
