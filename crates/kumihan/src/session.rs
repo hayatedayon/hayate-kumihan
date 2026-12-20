@@ -1793,6 +1793,282 @@ mod tests {
         assert_eq!(families.len(), 1, "every glyph is set in the one book font");
     }
 
+    /// 字体の表（4 文字の名前の表）の、ファイルの中の位置と長さ。
+    fn table_range(font: &[u8], tag: &[u8; 4]) -> Option<(usize, usize)> {
+        let tables = u16::from_be_bytes([font[4], font[5]]) as usize;
+        (0..tables).find_map(|i| {
+            let record = &font[12 + 16 * i..28 + 16 * i];
+            (&record[..4] == tag).then(|| {
+                let word = |at: usize| {
+                    u32::from_be_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]])
+                        as usize
+                };
+                (word(8), word(12))
+            })
+        })
+    }
+
+    /// 字体が持つ太さ（`OS/2` の `usWeightClass`）が `class` で、家族名が `family` の字体。
+    fn static_font(family: &str, class: u16) -> Vec<u8> {
+        let mut font = font_with_widths(family, 100);
+        let (offset, _) = table_range(&font, b"OS/2").expect("OS/2");
+        font[offset + 4..offset + 6].copy_from_slice(&class.to_be_bytes());
+        font
+    }
+
+    /// `wght` 軸が `lo` から `hi` までの可変の字体（軸の表だけを足す）。
+    fn variable_font(family: &str, lo: u16, hi: u16) -> Vec<u8> {
+        let font = static_font(family, lo);
+        let tables = u16::from_be_bytes([font[4], font[5]]) as usize;
+        let fixed = |v: u16| (u32::from(v) << 16).to_be_bytes();
+        let mut fvar = Vec::new();
+        fvar.extend_from_slice(&[0, 1, 0, 0, 0, 16, 0, 2, 0, 1, 0, 20, 0, 0, 0, 4]);
+        fvar.extend_from_slice(b"wght");
+        fvar.extend_from_slice(&fixed(lo));
+        fvar.extend_from_slice(&fixed(lo));
+        fvar.extend_from_slice(&fixed(hi));
+        fvar.extend_from_slice(&[0, 0, 1, 0]);
+        // 表の並びを足したあとの位置に直して、`fvar` を最後に足す。
+        let mut out = font[..12].to_vec();
+        out[4..6].copy_from_slice(&((tables + 1) as u16).to_be_bytes());
+        let mut records: Vec<[u8; 16]> = (0..tables)
+            .map(|i| {
+                let mut record = [0u8; 16];
+                record.copy_from_slice(&font[12 + 16 * i..28 + 16 * i]);
+                let offset = u32::from_be_bytes([record[8], record[9], record[10], record[11]]);
+                record[8..12].copy_from_slice(&(offset + 16).to_be_bytes());
+                record
+            })
+            .collect();
+        let mut at = font.len() + 16;
+        at += (4 - at % 4) % 4;
+        let mut record = [0u8; 16];
+        record[..4].copy_from_slice(b"fvar");
+        record[8..12].copy_from_slice(&(at as u32).to_be_bytes());
+        record[12..16].copy_from_slice(&(fvar.len() as u32).to_be_bytes());
+        records.push(record);
+        records.sort_by_key(|r| [r[0], r[1], r[2], r[3]]);
+        for record in &records {
+            out.extend_from_slice(record);
+        }
+        out.extend_from_slice(&font[12 + 16 * tables..]);
+        out.resize(at, 0);
+        out.extend_from_slice(&fvar);
+        out
+    }
+
+    /// `variable_font` が作る字体は、字体を読む側から `wght` 軸を持つ字体として見える。
+    #[test]
+    fn the_test_variable_font_has_a_weight_axis() {
+        let mut db = cosmic_text::fontdb::Database::new();
+        let ids = db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(
+            variable_font("HayateSwapFont_", 200, 800),
+        )));
+        let mut fs = cosmic_text::FontSystem::new_with_locale_and_db("en-US".to_string(), db);
+        let font = fs.get_font(ids[0], cosmic_text::Weight(200)).unwrap();
+        let axes: Vec<_> = font
+            .as_swash()
+            .variations()
+            .map(|axis| (axis.tag(), axis.min_value(), axis.max_value()))
+            .collect();
+        assert_eq!(axes, vec![(u32::from_be_bytes(*b"wght"), 200.0, 800.0)]);
+    }
+
+    /// 利用者の字体が 1 つだけの `Engine` で、400 だけの本の字体の太字を、利用者の字体で組むとき、利用者の字体に
+    /// 無い字（`~`）は、代わりの字（置き換えの印）にならず、本の字体の字で組む。
+    #[test]
+    fn a_glyph_the_user_font_lacks_is_set_in_the_book_font() {
+        for weight in [400, 700] {
+            let mut engine = engine_without_fonts();
+            engine
+                .load_user_font_bytes(&font_without_tilde("HayateUserFont_", 100))
+                .unwrap();
+            let book = book_with_faces(
+                vec![("r.ttf", "400", static_font("HayateSwapFont_", 400))],
+                &format!("<p class=\"e\" style=\"font-weight: {weight}\">a~b</p>"),
+            );
+            let laid = engine.session(book).unwrap().layout(&settings()).unwrap();
+            let state = engine.fonts.lock();
+            let mut seen = std::collections::HashMap::new();
+            for item in laid.pages.iter().flat_map(|p| &p.items) {
+                if let DisplayItem::Glyph(g) = item {
+                    let face = state.system.db().face(g.font_id.0).unwrap();
+                    let book_face = face.families[0]
+                        .0
+                        .starts_with(crate::fonts::BOOK_FAMILY_PREFIX);
+                    seen.insert(g.ch, (book_face, g.glyph_id));
+                }
+            }
+            // 400 は、すべて本の字体。700 は、利用者の字体にある字は利用者の字体、無い `~` だけ本の字体。
+            assert!(seen[&'~'].0, "weight {weight}");
+            assert_eq!(seen[&'a'].0, weight == 400, "weight {weight}");
+            // 本の字体の `~` の字（置き換えの印の字ではない）。
+            assert_eq!(seen[&'~'].1, 95, "weight {weight}");
+        }
+    }
+
+    /// 家族 `Emb` の `@font-face` を面ごとに持つ本。`faces` は (字体のファイル, `font-weight` の宣言, 字体)。
+    fn book_with_faces(faces: Vec<(&str, &str, Vec<u8>)>, body: &str) -> Book {
+        let mut book = book_with_font("Emb", Vec::new(), "x");
+        book.fonts.clear();
+        let mut css = String::new();
+        for (file, weight, font) in faces {
+            css.push_str(&format!(
+                "@font-face {{ font-family: \"Emb\"; font-weight: {weight}; src: url({file}); }} "
+            ));
+            book.fonts.insert(file.to_string(), Arc::new(font));
+        }
+        css.push_str("p.e { font-family: Emb; }");
+        book.css_files[0].1 = css;
+        book.chapters[0].xhtml = format!("<html><body>{body}</body></html>");
+        book
+    }
+
+    /// 組んだページの字ごとの、(本の字体か、字体が持つ太さ)。
+    fn glyph_faces(fonts: &Fonts, pages: &[Page]) -> Vec<(bool, u16)> {
+        let state = fonts.lock();
+        pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .filter_map(|item| match item {
+                DisplayItem::Glyph(glyph) => state.system.db().face(glyph.font_id.0).map(|face| {
+                    (
+                        face.families[0]
+                            .0
+                            .starts_with(crate::fonts::BOOK_FAMILY_PREFIX),
+                        face.weight.0,
+                    )
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 100〜900 の太さで、欧文とかなの段落を `Emb` で組んだときの字体。`None` はシステムや利用者の字体、
+    /// `Some(n)` は字体が持つ太さ `n` の本の字体。字ごとに同じ字体になることも確かめる。
+    fn faces_by_weight(engine: &Engine, faces: &[(&str, &str, Vec<u8>)]) -> Vec<Option<u16>> {
+        (1..=9)
+            .map(|step| {
+                let body = format!(
+                    "<p class=\"e\" style=\"font-weight: {}\">abc \u{3042}\u{3044}</p>",
+                    step * 100
+                );
+                let book = book_with_faces(faces.to_vec(), &body);
+                let laid = engine.session(book).unwrap().layout(&settings()).unwrap();
+                assert!(laid.warnings.is_empty(), "{:?}", laid.warnings);
+                let found = glyph_faces(engine.fonts(), &laid.pages);
+                assert!(!found.is_empty());
+                assert!(
+                    found.iter().all(|f| *f == found[0]),
+                    "weight {}: {found:?}",
+                    step * 100
+                );
+                found[0].0.then_some(found[0].1)
+            })
+            .collect()
+    }
+
+    const BOOK: Option<u16> = Some(0);
+
+    /// 本の字体 (`Some(太さ)`) か、システムや利用者の字体 (`None`) か。太さは、本の字体のときだけ比べる。
+    fn expect_faces(got: &[Option<u16>], want: [Option<u16>; 9]) {
+        assert_eq!(got.len(), 9);
+        for (step, (got, want)) in got.iter().zip(want).enumerate() {
+            let weight = (step + 1) * 100;
+            match (got, want) {
+                (None, None) => {}
+                (Some(got), Some(want)) if want == 0 || *got == want => {}
+                _ => panic!("font-weight {weight}: got {got:?}, want {want:?}"),
+            }
+        }
+    }
+
+    /// 本の字体を名指しした段落の太さが 100〜900 のとき、どの字体で組まれるか。400 だけの本の字体は、
+    /// 要求が 600 以上（太字）のときだけシステムや利用者の字体、ほかは本の字体。
+    #[test]
+    fn a_regular_only_book_font_is_used_up_to_weight_500() {
+        let engine = Engine::builder().system_fonts(false).build();
+        let faces = vec![("r.ttf", "400", static_font("HayateSwapFont_", 400))];
+        let got = faces_by_weight(&engine, &faces);
+        expect_faces(&got, [BOOK, BOOK, BOOK, BOOK, BOOK, None, None, None, None]);
+    }
+
+    /// 400 と 700 の本の字体は、CSS の font-weight の照合で選ばれる。400 以上 500 以下の要求は 500 までの重い方、
+    /// 軽い方、500 より重い方の順、500 より大きければ重い方、軽い方の順、400 未満なら軽い方、重い方の順。
+    #[test]
+    fn a_book_font_with_regular_and_bold_follows_css_font_matching() {
+        let engine = Engine::builder().system_fonts(false).build();
+        let faces = vec![
+            ("r.ttf", "400", static_font("HayateSwapFont_", 400)),
+            ("b.ttf", "700", static_font("HayateSwapFontB", 700)),
+        ];
+        let got = faces_by_weight(&engine, &faces);
+        let (r, b) = (Some(400), Some(700));
+        expect_faces(&got, [r, r, r, r, r, b, b, b, b]);
+        // 300 と 500 だけの本の字体では、400 は 500、600 以上は 500 までしか無いのでシステムの字体。
+        let faces = vec![
+            ("l.ttf", "300", static_font("HayateSwapFont_", 300)),
+            ("m.ttf", "500", static_font("HayateSwapFontB", 500)),
+        ];
+        let got = faces_by_weight(&engine, &faces);
+        let (l, m) = (Some(300), Some(500));
+        expect_faces(&got, [l, l, l, m, m, None, None, None, None]);
+    }
+
+    /// 可変の本の字体は、軸の範囲に要求が入れば本の字体で組む。範囲の上端が 600 未満なら、太字は
+    /// システムや利用者の字体。
+    #[test]
+    fn a_variable_book_font_is_used_inside_its_axis_range() {
+        let engine = Engine::builder().system_fonts(false).build();
+        let faces = vec![(
+            "v.ttf",
+            "100 900",
+            variable_font("HayateSwapFont_", 100, 900),
+        )];
+        let got = faces_by_weight(&engine, &faces);
+        expect_faces(&got, [BOOK; 9]);
+        let faces = vec![(
+            "v.ttf",
+            "100 500",
+            variable_font("HayateSwapFont_", 100, 500),
+        )];
+        let got = faces_by_weight(&engine, &faces);
+        expect_faces(&got, [BOOK, BOOK, BOOK, BOOK, BOOK, None, None, None, None]);
+    }
+
+    /// システムや利用者の字体が無い `Engine` では、どの太さでも、選んだ本の字体で組む。名指しの無い太字も、
+    /// 本の 700 の面があればそれで組む。
+    #[test]
+    fn without_other_fonts_the_chosen_book_face_is_always_used() {
+        let engine = engine_without_fonts();
+        let faces = vec![("r.ttf", "400", static_font("HayateSwapFont_", 400))];
+        let got = faces_by_weight(&engine, &faces);
+        expect_faces(&got, [BOOK; 9]);
+        let faces = vec![
+            ("r.ttf", "400", static_font("HayateSwapFont_", 400)),
+            ("b.ttf", "700", static_font("HayateSwapFontB", 700)),
+        ];
+        let got = faces_by_weight(&engine, &faces);
+        let (r, b) = (Some(400), Some(700));
+        expect_faces(&got, [r, r, r, r, r, b, b, b, b]);
+        let got = faces_by_weight(
+            &engine,
+            &[(
+                "v.ttf",
+                "100 900",
+                variable_font("HayateSwapFont_", 100, 900),
+            )],
+        );
+        expect_faces(&got, [BOOK; 9]);
+        // 名指しの無い太字（見出し）は、本の 700 の面で組む。
+        let book = book_with_faces(faces, "<h1>heading</h1>");
+        let laid = engine.session(book).unwrap().layout(&settings()).unwrap();
+        assert!(laid.warnings.is_empty(), "{:?}", laid.warnings);
+        let found = glyph_faces(engine.fonts(), &laid.pages);
+        assert!(!found.is_empty());
+        assert!(found.iter().all(|f| *f == (true, 700)), "{found:?}");
+    }
+
     /// 組んだページの字の、字体の家族名（`Fonts` の中の最初の名前）。
     fn glyph_families(fonts: &Fonts, pages: &[Page]) -> Vec<String> {
         let state = fonts.lock();
