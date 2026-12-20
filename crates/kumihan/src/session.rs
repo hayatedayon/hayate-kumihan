@@ -2016,6 +2016,60 @@ mod tests {
         );
     }
 
+    /// 太字を任せた先の字体がすべて太字の無い面（利用者の字体が 400 だけ）で、本の字体に組み直すときも、圏点は
+    /// 付く。太字と圏点の段落は、400 のときと同じ数の字形（字と圏点）になる。
+    #[test]
+    fn emphasis_marks_stay_when_bold_text_is_redrawn_in_the_book_font() {
+        let engine = Engine::builder().system_fonts(false).build();
+        let count = |weight: u16| {
+            let body = format!(
+                "<p class=\"e\" style=\"font-weight: {weight}; text-emphasis-style: filled dot\">\u{3042}\u{3044}\u{3046}</p>"
+            );
+            let book = book_with_faces(
+                vec![("r.ttf", "400", static_font("HayateSwapFont_", 400))],
+                &body,
+            );
+            let laid = engine.session(book).unwrap().layout(&settings()).unwrap();
+            let faces = glyph_faces(engine.fonts(), &laid.pages);
+            assert!(faces.iter().all(|f| f.0), "{weight}: {faces:?}");
+            faces.len()
+        };
+        assert_eq!(count(400), 6);
+        assert_eq!(count(700), 6);
+    }
+
+    /// 太字を出せる可変のシステムや利用者の字体（軸が 700 を含む）は、既定の太さが 400 でも、太字の無い面とは
+    /// 見なさない。太字を任せた字は、その字体で組む。
+    #[test]
+    fn a_variable_user_font_that_reaches_bold_keeps_the_bold_text() {
+        let mut engine = engine_without_fonts();
+        engine
+            .load_user_font_bytes(&variable_font("HayateUserFont_", 100, 900))
+            .unwrap();
+        let faces = vec![("r.ttf", "400", static_font("HayateSwapFont_", 400))];
+        let got = faces_by_weight(&engine, &faces);
+        expect_faces(&got, [BOOK, BOOK, BOOK, BOOK, BOOK, None, None, None, None]);
+    }
+
+    /// 本の字体に無い字が 1 つでも混ざって、一続きの組み直しが通らないときも、基底の字と結合文字のまとまりの
+    /// 先頭（`d`）は、任せた先の字体のまま残さず、本の字体で引き直す。
+    #[test]
+    fn the_head_of_a_cluster_is_redrawn_in_the_book_font() {
+        let mut engine = engine_without_fonts();
+        engine
+            .load_user_font_bytes(&static_font("HayateUserFont_", 500))
+            .unwrap();
+        let book = book_with_faces(
+            vec![("r.ttf", "400", static_font("HayateSwapFont_", 400))],
+            "<p class=\"e\" style=\"font-weight: 700\">d\u{301}e</p>",
+        );
+        let laid = engine.session(book).unwrap().layout(&settings()).unwrap();
+        let faces = glyph_faces(engine.fonts(), &laid.pages);
+        assert!(faces.len() >= 3, "{faces:?}");
+        assert!(faces[0].0, "the head of the cluster: {faces:?}");
+        assert!(faces[faces.len() - 1].0, "{faces:?}");
+    }
+
     /// 家族 `Emb` の `@font-face` を面ごとに持つ本。`faces` は (字体のファイル, `font-weight` の宣言, 字体)。
     fn book_with_faces(faces: Vec<(&str, &str, Vec<u8>)>, body: &str) -> Book {
         let mut book = book_with_font("Emb", Vec::new(), "x");

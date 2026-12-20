@@ -1060,6 +1060,26 @@ impl<'a> Shaper<'a> {
         }
     }
 
+    /// 面が、太字を出せないシステムや利用者の字体か。本の字体と、可変で軸が 700 を含む字体は、
+    /// 太字を出せる。それ以外は、字体が持つ太さが 600 未満のとき。
+    fn face_is_thin(&mut self, id: cosmic_text::fontdb::ID) -> bool {
+        let Some(face) = self.fs.db().face(id) else {
+            return false;
+        };
+        if crate::fonts::is_book_face(face) || face.weight.0 >= 600 {
+            return false;
+        }
+        let weight = face.weight;
+        let wght = u32::from_be_bytes(*b"wght");
+        let covers_bold = self.fs.get_font(id, weight).is_some_and(|font| {
+            font.as_swash()
+                .variations()
+                .find(|axis| axis.tag() == wght)
+                .is_some_and(|axis| axis.min_value() <= 700.0 && 700.0 <= axis.max_value())
+        });
+        !covers_bold
+    }
+
     /// 組む本の字体のうち、最初のものの内部の家族名を渡す。
     fn with_own_fonts(mut self, aliases: &[FontAlias]) -> Self {
         self.own = aliases.to_vec();
@@ -1381,19 +1401,24 @@ impl Shaper<'_> {
             book_style.family = book;
             book_style.weight = matched;
             book_style.unicode_ranges = Vec::new();
+            // 一続きの組み直しは、圏点も付けるので、`emphasis` は元のまま。字ごとの引き直しは字だけ。
+            let mut again_style = book_style.clone();
             book_style.emphasis = false;
-            let thin = |fs: &FontSystem, g: &Glyph| {
-                !g.ch.is_whitespace()
-                    && g.glyph_id != 0
-                    && fs
-                        .db()
-                        .face(g.font_id)
-                        .is_some_and(|f| !crate::fonts::is_book_face(f) && f.weight.0 < 600)
+            let mut thin_faces: HashMap<cosmic_text::fontdb::ID, bool> = HashMap::new();
+            let mut is_thin = |this: &mut Self, g: &Glyph| -> bool {
+                if g.ch.is_whitespace() || g.glyph_id == 0 {
+                    return false;
+                }
+                *thin_faces
+                    .entry(g.font_id)
+                    .or_insert_with(|| this.face_is_thin(g.font_id))
             };
+            let thin_flags: Vec<bool> = glyphs.iter().map(|g| is_thin(self, g)).collect();
             let visible = glyphs.iter().filter(|g| !g.ch.is_whitespace()).count();
-            if visible > 0 && glyphs.iter().filter(|g| thin(self.fs, g)).count() == visible {
+            if visible > 0 && thin_flags.iter().filter(|t| **t).count() == visible {
                 // どの字も、太字の無い面で組まれた。本の字体で組み直して、字がすべて有ればそれを使う。
-                let again = self.shape(text, size, vertical, &book_style, base_offset);
+                again_style.emphasis = style.emphasis;
+                let again = self.shape(text, size, vertical, &again_style, base_offset);
                 if again
                     .iter()
                     .all(|g| g.glyph_id != 0 || g.ch.is_whitespace())
@@ -1401,27 +1426,35 @@ impl Shaper<'_> {
                     return again;
                 }
             }
-            let mut previous = None;
-            for g in &mut glyphs {
-                // まとまり（基底の字と結合文字など）の 2 つ目以降の字形は引き直さない。
-                let tail = g.char_len >= 2 || previous == Some(g.char_offset);
-                previous = Some(g.char_offset);
-                if tail || !(g.glyph_id == 0 || thin(self.fs, g)) || g.ch.is_whitespace() {
-                    continue;
+            // まとまり（基底の字と結合文字、合字など、同じ文字の位置から始まる字形）ごとに、本の字体で
+            // 引き直す。2 つ目以降の字形は、まとまりの組み直しの結果で置き換え、基底の字では置き換えない。
+            let mut i = 0;
+            while i < glyphs.len() {
+                let offset = glyphs[i].char_offset;
+                let mut j = i + 1;
+                while j < glyphs.len() && glyphs[j].char_offset == offset {
+                    j += 1;
                 }
-                let one = g.ch.to_string();
-                let found = self
-                    .shape(&one, size, vertical, &book_style, 0)
-                    .into_iter()
-                    .next()
-                    .filter(|found| found.glyph_id != 0);
-                if let Some(found) = found {
-                    g.font_id = found.font_id;
-                    g.glyph_id = found.glyph_id;
-                    g.flags = found.flags;
-                    g.weight = found.weight;
-                    g.advance = found.advance;
+                let needs = !glyphs[i].ch.is_whitespace()
+                    && (i..j).any(|k| glyphs[k].glyph_id == 0 || thin_flags[k]);
+                if needs {
+                    let len = glyphs[i..j].iter().map(|g| g.char_len).max().unwrap_or(1);
+                    let first = (offset as usize).saturating_sub(base_offset);
+                    let cluster: String = text.chars().skip(first).take(len as usize).collect();
+                    let found = self.shape(&cluster, size, vertical, &book_style, 0);
+                    if found.len() == j - i {
+                        for (g, found) in glyphs[i..j].iter_mut().zip(&found) {
+                            if found.glyph_id != 0 {
+                                g.font_id = found.font_id;
+                                g.glyph_id = found.glyph_id;
+                                g.flags = found.flags;
+                                g.weight = found.weight;
+                                g.advance = found.advance;
+                            }
+                        }
+                    }
                 }
+                i = j;
             }
         }
         // Missing glyphs (.notdef) would render as blank gaps;
