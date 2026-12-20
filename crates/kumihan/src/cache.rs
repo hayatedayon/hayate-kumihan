@@ -47,33 +47,33 @@ pub const PAGINATION_CACHE_VERSION: u32 = 8;
 /// every value is written here as bytes of a fixed layout: integers
 /// little-endian, strings with their length in front, `Option`s with a
 /// one-byte tag.
-struct KeyWriter(u64);
+pub(crate) struct KeyWriter(u64);
 
 impl KeyWriter {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(0xcbf2_9ce4_8422_2325)
     }
 
-    fn finish(&self) -> u64 {
+    pub(crate) fn finish(&self) -> u64 {
         self.0
     }
 
-    fn bytes(&mut self, bytes: &[u8]) {
+    pub(crate) fn bytes(&mut self, bytes: &[u8]) {
         for &byte in bytes {
             self.0 ^= u64::from(byte);
             self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
         }
     }
 
-    fn u8(&mut self, value: u8) {
+    pub(crate) fn u8(&mut self, value: u8) {
         self.bytes(&[value]);
     }
 
-    fn u64(&mut self, value: u64) {
+    pub(crate) fn u64(&mut self, value: u64) {
         self.bytes(&value.to_le_bytes());
     }
 
-    fn usize(&mut self, value: usize) {
+    pub(crate) fn usize(&mut self, value: usize) {
         self.u64(value as u64);
     }
 
@@ -85,7 +85,7 @@ impl KeyWriter {
         self.bytes(&value.to_bits().to_le_bytes());
     }
 
-    fn str(&mut self, value: &str) {
+    pub(crate) fn str(&mut self, value: &str) {
         self.usize(value.len());
         self.bytes(value.as_bytes());
     }

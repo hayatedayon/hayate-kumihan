@@ -17,6 +17,7 @@ BookPosition | struct [non_exhaustive] | { chapter_index: usize, char_offset: Ch
 BookSession | struct | {  ..private }
     traits: Debug
     .book:fn(self: &Self) -> &Arc<Book>
+    .font_environment_key:fn(self: &Self) -> FontEnvironmentKey
     .fonts:fn(self: &Self) -> &Fonts
     .layout:fn(self: &mut Self, settings: &LayoutSettings) -> Result<Layout>
     .layout_chapter:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings) -> Result<Layout>
@@ -48,6 +49,7 @@ Engine | struct | {  ..private }
     .load_user_font_bytes:fn(self: &mut Self, bytes: &[u8]) -> Result<LoadedFont>
     .load_user_font_file:fn<impl AsRef<Path>>(self: &mut Self, path: impl AsRef) -> Result<LoadedFont>
     .available_font_families:fn(self: &Self) -> Vec<String>
+    .font_environment_key:fn(self: &Self) -> FontEnvironmentKey
     .stats:fn(self: &Self) -> EngineStats
     .fonts:fn(self: &Self) -> &Fonts
 EngineBuilder | struct [non_exhaustive] | {  ..private }
@@ -68,6 +70,8 @@ FontData | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug
     .bytes:fn(self: &Self) -> &[u8]
     .face_index:fn(self: &Self) -> u32
+FontEnvironmentKey | struct | (_)
+    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 FontId | struct | (_)
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 FontWeight | struct | (pub u16)
@@ -131,8 +135,9 @@ ImagePlacement | struct [non_exhaustive] | { rect: Rect, image: ImageHandle, met
     .is_upscaled:fn(self: &Self) -> bool
     .fit_scale:fn(self: &Self, max_w: f32, max_h: f32) -> f32
     .fit_size:fn(self: &Self, max_w: f32, max_h: f32) -> (f32, f32)
-Layout | struct [non_exhaustive] | { pages: Vec<Page>, warnings: Vec<LayoutWarning> }
+Layout | struct [non_exhaustive] | { pages: Vec<Page>, warnings: Vec<LayoutWarning> ..private }
     traits: Clone, Debug
+    .font_environment_key:fn(self: &Self) -> FontEnvironmentKey
 LayoutSettings | struct [non_exhaustive] | { page_width: f32, page_height: f32, margin: f32, margin_top: Option<f32>, margin_right: Option<f32>, margin_bottom: Option<f32>, margin_left: Option<f32>, gutter: f32, page_side: PageSide, max_line_length: Option<f32>, font_size: f32, font_family: String, line_pitch: Option<f32>, ruby_scale: f32, ruby_visible: bool, letter_spacing: f32, writing_mode: Option<WritingMode>, text_color: Option<Color>, background_color: Option<Color>, override_css_color: bool, non_linear: NonLinear ..private }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
 LayoutWarning | struct [non_exhaustive] | { kind: LayoutWarningKind, chapter_index: Option<usize>, message: String }
@@ -168,8 +173,9 @@ Page | struct [non_exhaustive] | { width: f32, height: f32, items: Vec<DisplayIt
     .apply_highlights:fn(self: &mut Self, highlights: &[Highlight])
     .images:fn(self: &Self) -> impl Iterator
     .image_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&ImagePlacement>
-PageLayout | struct [non_exhaustive] | { page: Page, warnings: Vec<LayoutWarning> }
+PageLayout | struct [non_exhaustive] | { page: Page, warnings: Vec<LayoutWarning> ..private }
     traits: Clone, Debug
+    .font_environment_key:fn(self: &Self) -> FontEnvironmentKey
 PageSide | enum | { Single, Left, Right }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
 Rect | struct | { x: f32, y: f32, width: f32, height: f32 }
@@ -466,6 +472,8 @@ fonts::FontData | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug
     .bytes:fn(self: &Self) -> &[u8]
     .face_index:fn(self: &Self) -> u32
+fonts::FontEnvironmentKey | struct | (_)
+    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 fonts::FontId | struct | (_)
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 fonts::FontWeight | struct | (pub u16)
