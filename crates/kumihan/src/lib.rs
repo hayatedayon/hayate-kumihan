@@ -215,8 +215,8 @@ pub use display::{
 };
 pub use error::{Error, ErrorKind, Result};
 pub use fonts::{
-    FontData, FontId, FontWeight, Fonts, GlyphFlags, GlyphImage, GlyphImageKind, MAX_SCALE,
-    MIN_SCALE,
+    FontData, FontEnvironmentKey, FontId, FontWeight, Fonts, GlyphFlags, GlyphImage,
+    GlyphImageKind, MAX_SCALE, MIN_SCALE,
 };
 pub use formats::Format;
 
@@ -695,6 +695,7 @@ impl EngineBuilder {
                 .system
                 .db_mut()
                 .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
+            engine.fonts.lock().refresh_environment_key();
             if let Some(path) = std::env::var_os("HAYATE_TEST_FONT") {
                 let _ = engine.load_user_font_file(path);
             }
@@ -739,13 +740,13 @@ impl Engine {
                     "font size out of range",
                 ));
             }
-            let hash = fonts::fnv1a64(bytes);
+            let key = fonts::font_key(bytes);
             let known = self
                 .fonts
                 .lock()
                 .loaded_fonts
-                .get(&hash)
-                .map(|(family, _, _)| family.clone());
+                .get(&key)
+                .map(|font| font.family.clone());
             if let Some(family) = known {
                 return Ok(LoadedFont {
                     families: vec![family],
@@ -758,21 +759,22 @@ impl Engine {
             } else {
                 bytes.to_vec()
             };
-            let ids =
-                {
-                    let mut state = self.fonts.lock();
-                    let ids = state.system.db_mut().load_font_source(
-                        cosmic_text::fontdb::Source::Binary(std::sync::Arc::new(sfnt)),
-                    );
-                    // 面を足したときだけ、作業者の写しを古くする。
-                    if !ids.is_empty() {
-                        state.generation += 1;
-                    }
-                    ids
-                };
+            // 面を足してから、利用者の字体として覚え、鍵を作り直すまでを、1 度のロックの中で行う。
+            // 途中の状態を、組版が見ないようにするため。
+            let mut state = self.fonts.lock();
+            let ids = state
+                .system
+                .db_mut()
+                .load_font_source(cosmic_text::fontdb::Source::Binary(std::sync::Arc::new(
+                    sfnt,
+                )));
+            // 面を足したときだけ、作業者の写しを古くする。
+            if !ids.is_empty() {
+                state.generation += 1;
+            }
             let mut families: Vec<String> = Vec::new();
             for id in &ids {
-                if let Some(face) = self.fonts.lock().system.db().face(*id) {
+                if let Some(face) = state.system.db().face(*id) {
                     for (family, _) in &face.families {
                         if !families.contains(family) {
                             families.push(family.clone());
@@ -781,22 +783,17 @@ impl Engine {
                 }
             }
             if families.is_empty() {
+                state.refresh_environment_key();
                 return Err(Error::corrupt("no usable font face in input"));
             }
-            let first = ids.first().and_then(|id| {
-                self.fonts.lock().system.db().face(*id).map(|face| {
-                    (
-                        face.weight.0,
-                        face.style != cosmic_text::fontdb::Style::Normal,
-                    )
-                })
-            });
-            if let Some((weight, italic)) = first {
-                self.fonts
-                    .lock()
-                    .loaded_fonts
-                    .insert(hash, (families[0].clone(), weight, italic));
-            }
+            state.loaded_fonts.insert(
+                key,
+                fonts::UserFont {
+                    family: families[0].clone(),
+                    ids: ids.to_vec(),
+                },
+            );
+            state.refresh_environment_key();
             Ok(LoadedFont { families })
         })
     }
@@ -825,6 +822,17 @@ impl Engine {
         }
         families.sort();
         families
+    }
+
+    /// The key of the fonts this engine has for any book: the fonts of the
+    /// system and the ones added with [`Engine::load_user_font_bytes`]. It
+    /// changes when a font is added, and it is the same on another engine of
+    /// a machine with the same fonts. The fonts that books embed are not part
+    /// of it, so opening or closing a book does not change it; for the key of
+    /// the fonts one book is laid out with, see
+    /// [`BookSession::font_environment_key`]. See [`FontEnvironmentKey`].
+    pub fn font_environment_key(&self) -> FontEnvironmentKey {
+        self.fonts.environment_key()
     }
 
     /// What the engine holds right now: the fonts added with `load_user_font_*`, the
@@ -1549,7 +1557,8 @@ mod layout_tests {
     /// last one, found through both routes: the pages themselves and the
     /// pagination cache made from them.
     fn assert_both_routes_agree(book: &Book, pages: &[Page], settings: &LayoutSettings) {
-        let cache = crate::cache::PaginationCache::from_pages(book, settings, pages);
+        let key = crate::fonts::FontEnvironmentKey(0);
+        let cache = crate::cache::PaginationCache::from_pages(book, settings, key, pages);
         let chapters = pages.iter().map(|p| p.chapter_index).max().unwrap_or(0) + 2;
         let longest = pages.iter().map(|p| p.char_end.get()).max().unwrap_or(0) + 3;
         for chapter in 0..chapters {
@@ -5574,17 +5583,18 @@ mod linear_tests {
         );
         // Persisted page boundaries made under one value are
         // refused under the other.
+        let key = engine.font_environment_key();
         let out_pages = engine
             .session(book.clone())
             .unwrap()
             .layout(&out)
             .unwrap()
             .pages;
-        let saved = cache::PaginationCache::from_pages(&book, &out, &out_pages);
-        assert!(saved.matches(&book, &out));
-        assert!(!saved.matches(&book, &inside));
+        let saved = cache::PaginationCache::from_pages(&book, &out, key, &out_pages);
+        assert!(saved.matches(&book, &out, key));
+        assert!(!saved.matches(&book, &inside, key));
         assert_eq!(
-            saved.check(&book, &inside),
+            saved.check(&book, &inside, key),
             Err(cache::CacheError::Mismatch)
         );
         let in_pages = engine
@@ -5594,9 +5604,9 @@ mod linear_tests {
             .unwrap()
             .pages;
         assert!(in_pages.len() > out_pages.len());
-        let restored = cache::PaginationCache::from_pages(&book, &inside, &in_pages);
-        assert!(restored.matches(&book, &inside));
-        assert!(!restored.matches(&book, &out));
+        let restored = cache::PaginationCache::from_pages(&book, &inside, key, &in_pages);
+        assert!(restored.matches(&book, &inside, key));
+        assert!(!restored.matches(&book, &out, key));
     }
 
     #[test]
@@ -5913,7 +5923,9 @@ mod coverage_tests {
         let book = book_with(&format!("<p>{long_text}</p><p>あとの段落</p>"), "");
         layout::TEST_ITEM_CEILING.with(|c| c.set(Some(1000)));
         let engine = Engine::new();
-        let Layout { pages, warnings } = engine
+        let Layout {
+            pages, warnings, ..
+        } = engine
             .session(book.clone())
             .unwrap()
             .layout(&LayoutSettings::default())
@@ -5944,7 +5956,9 @@ mod coverage_tests {
         let book = book_with(&format!("<p>{long_text}</p>{rest}"), "");
         layout::TEST_ITEM_CEILING.with(|c| c.set(Some(1000)));
         let engine = Engine::new();
-        let Layout { pages, warnings } = engine
+        let Layout {
+            pages, warnings, ..
+        } = engine
             .session(book.clone())
             .unwrap()
             .layout(&LayoutSettings::default())
@@ -5973,7 +5987,9 @@ mod coverage_tests {
         let book = book_with(&body, "");
         layout::TEST_PAGE_CEILING.with(|c| c.set(Some(2)));
         let engine = Engine::new();
-        let Layout { pages, warnings } = engine
+        let Layout {
+            pages, warnings, ..
+        } = engine
             .session(book.clone())
             .unwrap()
             .layout(&LayoutSettings::default())
@@ -6366,8 +6382,9 @@ mod coverage_tests {
             .layout(&LayoutSettings::default());
         book::fault::disarm();
         // 章の組版が落ちても、その章は 1 ページの代わりの表示になる（本全体は 0 ページにならない）。
-        let Layout { pages, warnings } =
-            failed.expect("a chapter that panics is replaced, not returned as an error");
+        let Layout {
+            pages, warnings, ..
+        } = failed.expect("a chapter that panics is replaced, not returned as an error");
         assert_eq!(pages.len(), 1);
         assert!(pages[0].items.is_empty(), "代わりの表示も落ちたときは空白");
         assert!(!warnings.is_empty(), "the caught panic is reported");
@@ -6405,7 +6422,9 @@ mod coverage_tests {
         let settings = LayoutSettings::default();
         let engine = Engine::builder().max_layout_threads(1).build();
         book::fault::arm_once("layout");
-        let Layout { pages, warnings } = engine
+        let Layout {
+            pages, warnings, ..
+        } = engine
             .session(book.clone())
             .unwrap()
             .layout(&settings)
@@ -6676,7 +6695,9 @@ mod coverage_tests {
     fn glyph_offsets_keep_growing_across_a_newline() {
         let book = book_with("<pre>ab\ncd\nef</pre>", "");
         let engine = Engine::new();
-        let Layout { pages, warnings } = engine
+        let Layout {
+            pages, warnings, ..
+        } = engine
             .session(book.clone())
             .unwrap()
             .layout(&LayoutSettings::default())

@@ -24,6 +24,9 @@ The Aozora Bunko conversion must stay byte for byte the same as the frozen sampl
 The promise about CFIs covers only EPUB and Aozora Bunko.
 Before you change them, check that the shared samples (`aozora-header.json` and `zip-kind.json` in `tests/vectors/`) still give the same result as Hayate Reader and Hayate Library.
 
+`PaginationCache`, which saves page boundaries, raises `PAGINATION_CACHE_VERSION` whenever a change moves the page boundaries or changes how the font environment key is made, and it refuses records of an earlier version without reading them.
+The font environment key (`FontEnvironmentKey`) tells different fonts apart; it does not detect that someone rewrote a record, and it cannot tell apart a system font that was updated in place while keeping its name, weight, style, width and face index. Fonts you load yourself are told apart by the order you added them, but the order of the fonts of the system is not, so in the rare case where that order decides which font stands in for another, one key can go with different page boundaries.
+
 ### Responsibilities and permission
 
 - The maintainer is the repository owner (hayatedayon), and users are people who use this library.
