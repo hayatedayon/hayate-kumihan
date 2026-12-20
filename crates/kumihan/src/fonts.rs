@@ -50,8 +50,8 @@ use crate::display::GlyphPlacement;
 /// key can go with different page boundaries.
 ///
 /// The key does not look inside the fonts of the system, so a system font that
-/// is updated in place under the same name, weight, style and width gives the
-/// same key. It is a
+/// is updated in place under the same name, weight, style, width and face
+/// number gives the same key. It is a
 /// way to tell different fonts apart, not a protection against someone who
 /// builds a font to collide with another: it is 64 bits, and a cache file that
 /// was edited by hand is not detected by it.
@@ -264,8 +264,10 @@ impl fmt::Debug for FontData {
 /// (fonts the engine loads later are visible to clones taken earlier), and it
 /// is `Send + Sync`, so a renderer can live on another thread than the
 /// engine. Rasterised glyphs are remembered inside, behind a lock; laying out
-/// a chapter holds the same lock, so a glyph is not drawn while a chapter is
-/// being laid out on another thread. The contents are not public.
+/// a chapter on the thread that called holds the same lock, so a glyph is not
+/// drawn while such a chapter is being laid out on another thread. The chapters
+/// that the worker threads of a whole-book layout lay out use font systems of
+/// their own and do not hold it. The contents are not public.
 ///
 /// The worker threads' font systems that a whole-book layout keeps between
 /// calls are kept here too, so every [`BookSession`](crate::BookSession) of
@@ -288,9 +290,10 @@ impl fmt::Debug for FontData {
 /// images and the layout workers stay while any page of the engine is alive,
 /// even after the `Engine` is dropped.
 ///
-/// The lock is held for the whole layout of one chapter, so drawing a glyph
-/// waits for it, and dropping the last page or session of a book waits for the
-/// chapters that other sessions are laying out at that moment.
+/// The lock is held for the whole layout of one chapter that is laid out on the
+/// thread that called, so drawing a glyph waits for it, and dropping the last
+/// page or session of a book waits for the chapters that other sessions are
+/// laying out that way at that moment.
 #[derive(Clone)]
 pub struct Fonts {
     shared: Arc<Mutex<FontState>>,

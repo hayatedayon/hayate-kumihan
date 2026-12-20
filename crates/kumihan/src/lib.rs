@@ -89,10 +89,12 @@
 //! Everything public is `Send + Sync`. [`BookSession`] lays out with `&mut self`,
 //! so one thread uses it at a time; [`Fonts`] is a shared handle (clone it),
 //! so a renderer can draw pages on another thread. The fonts are behind one
-//! lock, and laying out a chapter holds it for the whole chapter: a glyph is
-//! not drawn while another thread lays out a chapter, and dropping the last
-//! page or session of a book waits for the chapters that other sessions are
-//! laying out at that moment (see [`Fonts`]).
+//! lock, and a chapter that is laid out on the thread that called holds it for
+//! the whole chapter: a glyph is not drawn while another thread lays out such a
+//! chapter, and dropping the last page or session of a book waits for the
+//! chapters that other sessions are laying out that way at that moment. The
+//! chapters that the worker threads of a whole-book layout lay out use font
+//! systems of their own and do not hold it (see [`Fonts`]).
 
 #![warn(missing_docs)]
 #![warn(clippy::exhaustive_structs, clippy::exhaustive_enums)]
