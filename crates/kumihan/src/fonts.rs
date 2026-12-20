@@ -28,14 +28,21 @@ use crate::display::GlyphPlacement;
 /// [`PaginationCache`](crate::cache::PaginationCache) keeps it next to the book
 /// and the settings.
 ///
-/// Two keys are equal when the fonts that matter are the same: the font
-/// families, weights, styles and widths of the fonts of the system (and the
-/// locale they are matched in), the bytes of every font loaded with
-/// [`Engine::load_user_font_bytes`](crate::Engine::load_user_font_bytes), and,
-/// for a session, the bytes of the fonts the book embeds. Fonts of other open
-/// books do not count, because a book never uses them. The key does not look
-/// inside the fonts of the system, so a system font that is updated in place
-/// under the same name, weight, style and width gives the same key. It is a
+/// Two keys are equal when the fonts that matter are the same: for each font
+/// of the system, its family names, weight, style, width, face number (the
+/// index inside a font collection), whether it is monospaced and its PostScript
+/// name (the faces are put in order first, so the order the system lists them
+/// in does not matter); the locale the fonts are matched in; the families the
+/// generic names `serif`, `sans-serif`, `monospace`, `cursive` and `fantasy`
+/// point to; the bytes of every font loaded with
+/// [`Engine::load_user_font_bytes`](crate::Engine::load_user_font_bytes), taken
+/// in the order the fonts were added (the same fonts added in another order
+/// give another key, because a tie between two fonts that fit equally well goes
+/// to the one added first); and, for a session, the bytes of the fonts the
+/// book embeds. Fonts of other open books do not count, because a book never
+/// uses them. The key does not look inside the fonts of the system, so a
+/// system font that is updated in place under the same name, weight, style and
+/// width gives the same key. It is a
 /// way to tell different fonts apart, not a protection against someone who
 /// builds a font to collide with another: it is 64 bits, and a cache file that
 /// was edited by hand is not detected by it.
@@ -597,7 +604,7 @@ fn outline_pixels(commands: &[Command]) -> Option<u64> {
     Some((width.ceil() as u64 + 2).saturating_mul(height.ceil() as u64 + 2))
 }
 
-/// 字体の環境の鍵のうち、システムの字体の部分。家族名・太さ・傾き・幅・面の番号を面ごとに混ぜてから、
+/// 字体の環境の鍵のうち、システムの字体の部分。家族名・太さ・傾き・幅・面の番号・等幅か・PostScript 名を面ごとに混ぜてから、
 /// 面の並びに依らないよう整列して使う。字体の中身は読まない（読まずに長さが分からない物があるので）。
 /// 本の字体と、利用者が足した字体（そちらは中身で見分ける）は含めない。
 ///
@@ -627,6 +634,9 @@ fn system_faces_key(system: &FontSystem, user: &HashMap<FontKey, UserFont>, h: &
             });
             f.u8(face.stretch as u8);
             f.u64(u64::from(face.index));
+            f.u8(u8::from(face.monospaced));
+            // 代わりの字体の順位づけに使われる名前（絵文字の字体の判定）。
+            f.str(&face.post_script_name);
             f.finish()
         })
         .collect();
@@ -648,10 +658,29 @@ fn environment_key_of(
     // 代わりの字体の選び方が、ロケールで変わる（漢字の字体の地域の割り当て）。
     h.str(system.locale());
     system_faces_key(system, user, &mut h);
-    let mut users: Vec<FontKey> = user.keys().copied().collect();
+    // 総称の家族名（serif などの行き先）。面が同じでも行き先が違えば、選ばれる字体が変わる。
+    {
+        use cosmic_text::fontdb::Family;
+        let db = system.db();
+        for family in [
+            Family::Serif,
+            Family::SansSerif,
+            Family::Monospace,
+            Family::Cursive,
+            Family::Fantasy,
+        ] {
+            h.str(db.family_name(&family));
+        }
+    }
+    // 利用者の字体は、面の番号の順に混ぜる。同じ点数の字体は面の番号の小さいほうが選ばれるので、
+    // 足した順（番号の順）が違えば組みが変わりうる。番号は同じ Engine の中でだけ比べる。
+    let mut users: Vec<(cosmic_text::fontdb::ID, FontKey)> = user
+        .iter()
+        .filter_map(|(key, font)| font.ids.iter().min().map(|id| (*id, *key)))
+        .collect();
     users.sort_unstable();
     h.usize(users.len());
-    for (hash, len) in users {
+    for (_, (hash, len)) in users {
         h.u64(hash);
         h.usize(len);
     }
@@ -682,13 +711,14 @@ impl Fonts {
         }
     }
 
-    /// システムと利用者の字体の環境の鍵。
+    /// システムと利用者の字体の環境の鍵。`Fonts::lock` を持ったまま呼ばない（ここで同じ錠を取るので、
+    /// 持ったまま呼ぶと固まる）。
     pub(crate) fn environment_key(&self) -> FontEnvironmentKey {
         self.lock().environment_key
     }
 
     /// システムと利用者の字体に、本が借りている字体（`books`）を足した環境の鍵。本の字体が無ければ、
-    /// システムと利用者の字体の鍵のまま。
+    /// システムと利用者の字体の鍵のまま。`Fonts::lock` を持ったまま呼ばない（`environment_key` と同じ）。
     pub(crate) fn environment_key_with(&self, books: &[FontKey]) -> FontEnvironmentKey {
         let base = self.environment_key();
         if books.is_empty() {

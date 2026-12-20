@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use crate::cache::KeyWriter;
 use crate::css::StyleSheet;
 use crate::display::Page;
 use crate::fixed_layout::{fixed_layout_spread_page, FixedPagePlacement, FixedSpread};
@@ -38,11 +39,15 @@ pub struct Layout {
 
 impl Layout {
     /// The key of the fonts this layout was made with: the key
-    /// [`BookSession::font_environment_key`] had when the call began. Give it to
+    /// [`BookSession::font_environment_key`] had during the whole call. Give it to
     /// [`PaginationCache::from_pages`](crate::cache::PaginationCache::from_pages)
     /// with the pages: the cache then says it was made for these fonts even if a
     /// font was added after the layout, and a cache made for a chapter at a time
     /// can be joined into one when the keys of the chapters are equal.
+    ///
+    /// If a font was added while the call was running, the pages may be a mix of
+    /// the fonts before and after, so the key is a value no set of fonts has: a
+    /// cache made with it matches no later key, and the layout must be made again.
     pub fn font_environment_key(&self) -> FontEnvironmentKey {
         self.font_environment_key
     }
@@ -66,6 +71,21 @@ impl PageLayout {
     pub fn font_environment_key(&self) -> FontEnvironmentKey {
         self.font_environment_key
     }
+}
+
+/// The key of a layout that began with the fonts of `before` and ended with
+/// those of `after`. When they differ, some pages may have been laid out with
+/// the old fonts and some with the new, so no key of a real set of fonts is
+/// right: the result is a value that no later key equals.
+fn settled_key(before: FontEnvironmentKey, after: FontEnvironmentKey) -> FontEnvironmentKey {
+    if before == after {
+        return before;
+    }
+    let mut h = KeyWriter::new();
+    h.str("font-environment-changed-during-layout");
+    h.u64(before.0);
+    h.u64(after.0);
+    FontEnvironmentKey(h.finish())
 }
 
 /// The pages of a layout before the key and the borrowed fonts are put on them.
@@ -252,16 +272,20 @@ impl BookSession {
     /// the error instead of a result. The fonts the book registered stay,
     /// because the book is still open.
     ///
-    /// The result comes with the key of the fonts as the call began (see
-    /// [`Layout::font_environment_key`]).
+    /// The result comes with the key of the fonts. The key is taken before the
+    /// call and again after it; if they differ (a font was added while it ran),
+    /// the key is one no set of fonts has (see [`Layout::font_environment_key`]).
     fn catch_panic<T>(
         &mut self,
         site: &'static str,
         f: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<(FontEnvironmentKey, T)> {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let key = self.font_environment_key();
-            f(self).map(|value| (key, value))
+            let before = self.font_environment_key();
+            f(self).map(|value| {
+                let after = self.font_environment_key();
+                (settled_key(before, after), value)
+            })
         }));
         match outcome {
             Ok(value) => value,
@@ -996,6 +1020,8 @@ mod tests {
     use crate::{DisplayItem, ErrorKind};
 
     const TEST_FONT: &[u8] = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
+    /// `the_key_is_a_fixed_number` が求める値。
+    const FIXED_KEY: u64 = 0x680f_32e4_337a_c534;
 
     /// テスト用の字体を、字の幅を `percent` % にし、家族名を `family`（15 文字）に変えて作る。
     /// 同じ家族名で幅の違う 2 つの字体は、家族名だけで引くと取り違える。
@@ -2750,17 +2776,21 @@ mod tests {
         );
     }
 
+    /// 利用者の字体は足した順（面の番号の順）に鍵へ入る。同じ点数の字体は番号の小さいほうが選ばれるので、
+    /// 順が違えば組みが変わりうる。同じ順なら同じ鍵になる。
     #[test]
-    fn the_key_does_not_depend_on_the_order_fonts_were_loaded() {
+    fn the_key_depends_on_the_order_user_fonts_were_loaded() {
         let a = font_with_widths("HayateSwapFont_", 100);
         let b = font_with_widths("HayateOtherFnt_", 90);
-        let mut first = Engine::builder().system_fonts(false).build();
-        first.load_user_font_bytes(&a).unwrap();
-        first.load_user_font_bytes(&b).unwrap();
-        let mut second = Engine::builder().system_fonts(false).build();
-        second.load_user_font_bytes(&b).unwrap();
-        second.load_user_font_bytes(&a).unwrap();
-        assert_eq!(first.font_environment_key(), second.font_environment_key());
+        let keyed = |order: [&Vec<u8>; 2]| {
+            let mut engine = Engine::builder().system_fonts(false).build();
+            engine.load_user_font_bytes(order[0]).unwrap();
+            engine.load_user_font_bytes(order[1]).unwrap();
+            engine.font_environment_key()
+        };
+        assert_eq!(keyed([&a, &b]), keyed([&a, &b]));
+        assert_eq!(keyed([&b, &a]), keyed([&b, &a]));
+        assert_ne!(keyed([&a, &b]), keyed([&b, &a]));
     }
 
     /// システムの字体の集まりが変わると変わる。名前・太さ・傾きのどれが変わっても。
@@ -2921,16 +2951,185 @@ mod tests {
         assert_eq!(again.font_environment_key(), after);
     }
 
+    /// 総称（serif など）の行き先を、直接変える（鍵を作り直す）。
+    fn set_generic_families(engine: &Engine, names: [&str; 5]) {
+        let mut state = engine.fonts.lock();
+        let db = state.system.db_mut();
+        db.set_serif_family(names[0]);
+        db.set_sans_serif_family(names[1]);
+        db.set_monospace_family(names[2]);
+        db.set_cursive_family(names[3]);
+        db.set_fantasy_family(names[4]);
+        state.refresh_environment_key();
+    }
+
     /// 鍵は保存した記録に入るので、実行・Rust の版・環境が変わっても、同じ字体には同じ値になる。この値は、
-    /// 計算の手順（家族名・太さ・傾き・幅・面の番号を面ごとに混ぜ、整列し、ロケールと並べる）を、
-    /// このコードと別の短い書き方（Python）で確かめて決めた。変えるときは、版も上げる。
+    /// 計算の手順（家族名・太さ・傾き・幅・面の番号・等幅か・PostScript 名を面ごとに混ぜ、整列し、
+    /// ロケール・総称の行き先と並べる）を、このコードと別の短い書き方（Python）で確かめて決めた。
+    /// 総称の行き先は既定が環境で違うので、テストの中で決めている。変えるときは、版も上げる。
     #[test]
     fn the_key_is_a_fixed_number() {
         if std::env::var_os("HAYATE_TEST_FONT").is_some() {
             return;
         }
         let engine = Engine::builder().system_fonts(false).build();
-        assert_eq!(engine.font_environment_key().0, 0x2ece_83a6_16cf_df91);
+        set_generic_families(
+            &engine,
+            [
+                "FixedSerif",
+                "FixedSans",
+                "FixedMono",
+                "FixedCursive",
+                "FixedFantasy",
+            ],
+        );
+        assert_eq!(engine.font_environment_key().0, FIXED_KEY);
+    }
+
+    /// 面が同じで、総称の行き先だけが違う `Engine` は、別の鍵になる。5 つのどれでも。
+    #[test]
+    fn where_the_generic_families_point_changes_the_key() {
+        let same = ["FamA", "FamB", "FamC", "FamD", "FamE"];
+        let key = |names: [&str; 5]| {
+            let engine = Engine::builder().system_fonts(false).build();
+            set_generic_families(&engine, names);
+            engine.font_environment_key()
+        };
+        assert_eq!(key(same), key(same));
+        for i in 0..5 {
+            let mut other = same;
+            other[i] = "FamOther";
+            assert_ne!(key(same), key(other), "generic family {i}");
+        }
+    }
+
+    /// 面の等幅の印と PostScript 名も鍵に入る（同じ家族名・太さ・傾き・幅でも）。
+    #[test]
+    fn the_monospaced_flag_and_the_postscript_name_change_the_key() {
+        let key = |font: Vec<u8>| {
+            let engine = Engine::builder().system_fonts(false).build();
+            add_system_face(&engine, font);
+            engine.font_environment_key()
+        };
+        let plain = static_font("HayateWeightFnt", 400);
+        assert_eq!(key(plain.clone()), key(plain.clone()));
+        assert_ne!(key(plain.clone()), key(monospaced(plain.clone())));
+        // PostScript 名（"…-Regular"）だけを変える。名前表には 1 バイトの綴りと UTF-16 の綴りがある。
+        let mut renamed = plain.clone();
+        let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_be_bytes).collect() };
+        for (from, to) in [
+            (b"-Regular".to_vec(), b"-Special".to_vec()),
+            (utf16("-Regular"), utf16("-Special")),
+        ] {
+            let mut at = 0;
+            while let Some(i) = renamed[at..].windows(from.len()).position(|w| w == from) {
+                renamed[at + i..at + i + from.len()].copy_from_slice(&to);
+                at += i + from.len();
+            }
+        }
+        assert_ne!(renamed, plain);
+        assert_ne!(key(plain), key(renamed));
+    }
+
+    /// 組んでいる途中に字体が足されたら、結果の鍵は、組み始めの鍵でも組み終わりの鍵でもなく、
+    /// どの字体の集まりにも合わない値になる。足す時機は、組みの途中の決まった場所（試験用の
+    /// 引っかけ）で決めるので、時間には頼らない。
+    fn font_added_while_laying_out(engine: &Engine, hook: &'static str) {
+        let fonts = engine.fonts.clone();
+        crate::book::fault::hook(hook, move || {
+            let mut state = fonts.lock();
+            state
+                .system
+                .db_mut()
+                .load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(static_font(
+                    "HayateMidLayout",
+                    400,
+                ))));
+            state.refresh_environment_key();
+        });
+    }
+
+    fn assert_mixed_key(
+        key: FontEnvironmentKey,
+        before: FontEnvironmentKey,
+        after: FontEnvironmentKey,
+    ) {
+        assert_ne!(before, after);
+        assert_ne!(key, before);
+        assert_ne!(key, after);
+        assert_eq!(key, settled_key(before, after));
+    }
+
+    #[test]
+    fn a_font_added_during_a_serial_layout_gives_a_key_that_matches_nothing() {
+        let engine = Engine::builder().system_fonts(false).build();
+        let book = Arc::new(book_with_font(
+            "Emb",
+            font_with_widths("HayateSwapFont_", 100),
+            "abc",
+        ));
+        let mut session = engine.session(book.clone()).unwrap();
+        let before = session.font_environment_key();
+        // 何も足さなければ、組み始めの鍵のまま。
+        let quiet = session.layout(&settings()).unwrap();
+        assert_eq!(quiet.font_environment_key(), before);
+        font_added_while_laying_out(&engine, "session_layout");
+        let mixed = session.layout(&settings()).unwrap();
+        let after = session.font_environment_key();
+        assert_mixed_key(mixed.font_environment_key(), before, after);
+        // この鍵で作った記録は、足す前の鍵にも足したあとの鍵にも合わない。
+        let cache = crate::cache::PaginationCache::from_pages(
+            &book,
+            &settings(),
+            mixed.font_environment_key(),
+            &mixed.pages,
+        );
+        assert!(!cache.matches(&book, &settings(), before));
+        assert!(!cache.matches(&book, &settings(), after));
+        // 組み直せば、足したあとの鍵になる。
+        let again = session.layout(&settings()).unwrap();
+        assert_eq!(again.font_environment_key(), after);
+    }
+
+    #[test]
+    fn a_font_added_during_a_parallel_layout_gives_a_key_that_matches_nothing() {
+        let engine = Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(3)
+            .build();
+        let mut session = engine
+            .session(many_chapters_with_font(
+                12,
+                "EmbB",
+                font_with_widths("HayateSwapFont_", 120),
+            ))
+            .unwrap();
+        let before = session.font_environment_key();
+        font_added_while_laying_out(&engine, "session_workers");
+        let mixed = session.layout(&settings()).unwrap();
+        let after = session.font_environment_key();
+        assert_mixed_key(mixed.font_environment_key(), before, after);
+    }
+
+    #[test]
+    fn a_font_added_during_a_chapter_layout_gives_a_key_that_matches_nothing() {
+        let engine = Engine::builder().system_fonts(false).build();
+        let mut session = engine
+            .session(book_with_font(
+                "Emb",
+                font_with_widths("HayateSwapFont_", 100),
+                "abc",
+            ))
+            .unwrap();
+        let before = session.font_environment_key();
+        font_added_while_laying_out(&engine, "session_layout");
+        // 章ごとの入口は `session_layout` の引っかけを通らないので、守りの入口に直接つなぐ。
+        let result = session.catch_panic("probe", |session| {
+            crate::book::fault::check("session_layout");
+            session.layout_chapter_unguarded(0, &settings())
+        });
+        let (key, _) = result.unwrap();
+        assert_mixed_key(key, before, session.font_environment_key());
     }
 
     /// 組んだあとで字体を足しても、`from_pages` に組んだときの鍵を渡せば、足したあとの鍵では合わない
