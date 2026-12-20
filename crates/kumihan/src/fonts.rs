@@ -31,18 +31,25 @@ use crate::display::GlyphPlacement;
 /// Two keys are equal when the fonts that matter are the same: for each font
 /// of the system, its family names, weight, style, width, face number (the
 /// index inside a font collection), whether it is monospaced and its PostScript
-/// name (the faces are put in order first, so the order the system lists them
-/// in does not matter); the locale the fonts are matched in; the families the
-/// generic names `serif`, `sans-serif`, `monospace`, `cursive` and `fantasy`
-/// point to; the bytes of every font loaded with
-/// [`Engine::load_user_font_bytes`](crate::Engine::load_user_font_bytes), taken
-/// in the order the fonts were added (the same fonts added in another order
-/// give another key, because a tie between two fonts that fit equally well goes
-/// to the one added first); and, for a session, the bytes of the fonts the
-/// book embeds. Fonts of other open books do not count, because a book never
-/// uses them. The key does not look inside the fonts of the system, so a
-/// system font that is updated in place under the same name, weight, style and
-/// width gives the same key. It is a
+/// name; the locale the fonts are matched in; the families the generic names
+/// `serif`, `sans-serif`, `monospace`, `cursive` and `fantasy` point to; the
+/// bytes of every font loaded with
+/// [`Engine::load_user_font_bytes`](crate::Engine::load_user_font_bytes); and,
+/// for a session, the bytes of the fonts the book embeds. Fonts of other open
+/// books do not count, because a book never uses them.
+///
+/// The order of the fonts is told apart for the fonts you load and not for the
+/// fonts of the system. Two fonts you load give another key when they are
+/// added in the other order, because a tie between two fonts that fit equally
+/// well goes to the one added first. The faces of the system are put in order
+/// before they are mixed in, so the order the system lists them in (for
+/// example, the order a directory is read in) does not change the key. In the
+/// rare case where that order decides which font stands in for another, one
+/// key can go with different page boundaries.
+///
+/// The key does not look inside the fonts of the system, so a system font that
+/// is updated in place under the same name, weight, style and width gives the
+/// same key. It is a
 /// way to tell different fonts apart, not a protection against someone who
 /// builds a font to collide with another: it is 64 bits, and a cache file that
 /// was edited by hand is not detected by it.
