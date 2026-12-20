@@ -82,7 +82,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | 機能 | 状態 | 備考 |
 | --- | --- | --- |
 | セレクタ・詳細度・継承・!important | 対応済み | 子孫・子・カンマ列挙 |
-| font-size/family/weight/style、@font-face | 対応済み | TTF/OTF/TTC/WOFF/WOFF2、面の選び分け。太字は本の字体の面を CSS の照合で選び、本の字体に太字が無いときだけ、システムや利用者の字体に太さ 700 で任せる |
+| font-size/family/weight/style、@font-face | 対応済み | TTF/OTF/TTC/WOFF/WOFF2、面の選び分け。太字は本の字体の面を CSS の照合で選び、本の字体に太字が無く、システムや利用者の字体があるときだけ、その字体に太さ 700 で任せる |
 | color/background/border/padding/margin | 対応済み | ブロック方向マージン、ページまたぎ背景・枠線 |
 | text-align/indent、line-height、letter-spacing | 対応済み | 両端揃えは単語間隔・文字間調整 |
 | writing-mode（本全体） | 対応済み | 縦横強制切替含む |
