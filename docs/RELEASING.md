@@ -24,6 +24,9 @@ Hayate Reader が保存した記録は、この文字位置の数え方の上に
 CFI の約束の範囲は、EPUB と青空文庫だけです。
 共有の見本（`tests/vectors/` の `aozora-header.json` と `zip-kind.json`）は、変える前に、Hayate Reader・Hayate Library と同じ結果になるかを確かめます。
 
+ページの境を保存する `PaginationCache` は、ページの境が変わる直しと、字体の環境の鍵の作り方を変える直しのたびに `PAGINATION_CACHE_VERSION` を上げ、前の版の記録は読まずに断ります。
+字体の環境の鍵（`FontEnvironmentKey`）は、別の字体を見分けるためのもので、記録を書き換えた人を見つけるものではなく、システムの字体が名前・太さ・傾き・幅・面の番号を変えずに中身だけ更新されたときは見分けません。
+
 ### 担当と許可
 
 - ここでいうメンテナーはリポジトリの持ち主（hayatedayon）、利用者はこのライブラリを使う人です。

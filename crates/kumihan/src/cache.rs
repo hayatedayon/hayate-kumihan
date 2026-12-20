@@ -10,6 +10,12 @@
 //! chapters as they are displayed
 //! ([`crate::BookSession::layout_chapter`]).
 //!
+//! The boundaries also depend on the fonts, so the cache keeps the
+//! [`FontEnvironmentKey`] of the layout they came from, and
+//! [`PaginationCache::matches`] is false once the fonts are not the same. The
+//! key tells different fonts apart; it does not protect against a cache file
+//! that was edited.
+//!
 //! The serialised form is a small line-based text format with
 //! bounded parsing, because cache files may come from sync or
 //! import and are untrusted input.

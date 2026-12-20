@@ -42,7 +42,9 @@ use crate::display::GlyphPlacement;
 ///
 /// The value is the same on every run, Rust version and platform for the same
 /// fonts, but it is opaque: compare keys, and keep them inside a
-/// [`PaginationCache`](crate::cache::PaginationCache).
+/// [`PaginationCache`](crate::cache::PaginationCache), which saves it in the form
+/// of version 9 of the cache (a `fonts` line of 16 hexadecimal digits). A key
+/// saved by another version of the cache is not read.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct FontEnvironmentKey(pub(crate) u64);
 
