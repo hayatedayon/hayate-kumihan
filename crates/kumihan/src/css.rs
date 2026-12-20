@@ -132,6 +132,9 @@ pub struct FontFace {
     pub weight: Option<u16>,
     /// High end of a `font-weight` range descriptor, if given.
     pub weight_max: Option<u16>,
+    /// `font-weight` descriptor is absent, `auto` or `normal`. A variable font then answers for
+    /// the whole range of its `wght` axis (CSS Fonts 4, `auto`).
+    pub weight_auto: bool,
     /// `font-style` descriptor; `None` when not declared.
     pub italic: Option<bool>,
     /// `unicode-range` descriptor as inclusive codepoint
@@ -4009,6 +4012,7 @@ fn parse_font_face(body: &str) -> Option<FontFace> {
         }
         None => (None, None),
     };
+    let weight_auto = get("font-weight").is_none_or(|v| matches!(v.trim(), "normal" | "auto"));
     let italic = get("font-style").map(|v| v.starts_with("italic") || v.starts_with("oblique"));
     let unicode_ranges = get("unicode-range")
         .map(|v| parse_unicode_ranges(&v))
@@ -4045,6 +4049,7 @@ fn parse_font_face(body: &str) -> Option<FontFace> {
         src,
         weight,
         weight_max,
+        weight_auto,
         italic,
         unicode_ranges,
         display,

@@ -667,6 +667,21 @@ impl Fonts {
         self.lock().book_fonts.get(&key).cloned()
     }
 
+    /// 可変の本の字体の `wght` 軸の範囲。可変でなければ `None`。
+    pub(crate) fn weight_axis(&self, font: &BookFont) -> Option<(u16, u16)> {
+        let id = *font.ids.first()?;
+        let mut state = self.lock();
+        let weight = state.system.db().face(id)?.weight;
+        let loaded = state.system.get_font(id, weight)?;
+        let wght = u32::from_be_bytes(*b"wght");
+        let (lo, hi) = loaded
+            .as_swash()
+            .variations()
+            .find(|axis| axis.tag() == wght)
+            .map(|axis| (axis.min_value(), axis.max_value()))?;
+        Some((lo.ceil() as u16, hi.floor() as u16))
+    }
+
     /// 本の字体を、内部の家族名で字体のデータベースに登録して、参照を 1 つ借りる。同じ中身の字体が
     /// 登録済みなら、面は足さず参照だけを借りる。読めない字体は `None`。
     ///

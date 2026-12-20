@@ -1225,8 +1225,11 @@ impl Shaper<'_> {
                     .clamp(weights.0.min(weights.1), weights.0.max(weights.1));
                 if self.has_other_fonts && style.weight >= 600 && matched < 600 {
                     // 本の字体に太字が無いので、字体の無い名前にして、システムや利用者の字体の
-                    // 要求の太さの字体に任せる。
+                    // 太字に任せる。
                     left_to_system = Some((chosen.clone(), matched));
+                    // 代わりの字体の探し方は、太さちょうどの面しか選ばないので、要求が 600〜900 の
+                    // どれでも 700 で引き、太字の字体が太さによって別の家族にならないようにする。
+                    weight = 700;
                     Some(String::new())
                 } else {
                     weight = self.book_weight(name, style.weight);
@@ -1370,35 +1373,54 @@ impl Shaper<'_> {
             }
         }
         self.buffer = Some(buffer);
-        // 太字をシステムや利用者の字体に任せたとき、その字体に無い字は、本の字体にあればその字で組む
-        // （本の字体は、代わりの字体の探し方からは使えないので、ここで本の字体を引き直す）。
+        // 太字をシステムや利用者の字体に任せたとき、任せた先に太字が無い（選ばれた面の太さが 600 未満）か、
+        // その字体に無い字は、本の字体にあればその字で組む（本の字体は、代わりの字体の探し方からは
+        // 使えないので、ここで本の字体を引き直す）。
         if let Some((book, matched)) = left_to_system {
-            if glyphs
-                .iter()
-                .any(|g| g.glyph_id == 0 && !g.ch.is_whitespace())
-            {
-                let mut book_style = style.clone();
-                book_style.family = book;
-                book_style.weight = matched;
-                book_style.unicode_ranges = Vec::new();
-                book_style.emphasis = false;
-                for g in &mut glyphs {
-                    if g.glyph_id != 0 || g.ch.is_whitespace() {
-                        continue;
-                    }
-                    let one = g.ch.to_string();
-                    let found = self
-                        .shape(&one, size, vertical, &book_style, 0)
-                        .into_iter()
-                        .next()
-                        .filter(|found| found.glyph_id != 0);
-                    if let Some(found) = found {
-                        g.font_id = found.font_id;
-                        g.glyph_id = found.glyph_id;
-                        g.flags = found.flags;
-                        g.weight = found.weight;
-                        g.advance = found.advance;
-                    }
+            let mut book_style = style.clone();
+            book_style.family = book;
+            book_style.weight = matched;
+            book_style.unicode_ranges = Vec::new();
+            book_style.emphasis = false;
+            let thin = |fs: &FontSystem, g: &Glyph| {
+                !g.ch.is_whitespace()
+                    && g.glyph_id != 0
+                    && fs
+                        .db()
+                        .face(g.font_id)
+                        .is_some_and(|f| !crate::fonts::is_book_face(f) && f.weight.0 < 600)
+            };
+            let visible = glyphs.iter().filter(|g| !g.ch.is_whitespace()).count();
+            if visible > 0 && glyphs.iter().filter(|g| thin(self.fs, g)).count() == visible {
+                // どの字も、太字の無い面で組まれた。本の字体で組み直して、字がすべて有ればそれを使う。
+                let again = self.shape(text, size, vertical, &book_style, base_offset);
+                if again
+                    .iter()
+                    .all(|g| g.glyph_id != 0 || g.ch.is_whitespace())
+                {
+                    return again;
+                }
+            }
+            let mut previous = None;
+            for g in &mut glyphs {
+                // まとまり（基底の字と結合文字など）の 2 つ目以降の字形は引き直さない。
+                let tail = g.char_len >= 2 || previous == Some(g.char_offset);
+                previous = Some(g.char_offset);
+                if tail || !(g.glyph_id == 0 || thin(self.fs, g)) || g.ch.is_whitespace() {
+                    continue;
+                }
+                let one = g.ch.to_string();
+                let found = self
+                    .shape(&one, size, vertical, &book_style, 0)
+                    .into_iter()
+                    .next()
+                    .filter(|found| found.glyph_id != 0);
+                if let Some(found) = found {
+                    g.font_id = found.font_id;
+                    g.glyph_id = found.glyph_id;
+                    g.flags = found.flags;
+                    g.weight = found.weight;
+                    g.advance = found.advance;
                 }
             }
         }

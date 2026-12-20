@@ -860,11 +860,21 @@ pub(crate) fn register_book_fonts(
             };
             // Descriptors win over the file's own metadata:
             // CSS font matching is defined on descriptors.
-            let weight = face.weight.unwrap_or(font.weight);
+            let declared = face.weight.unwrap_or(font.weight);
+            // 太さを宣言していない（`auto`、`normal` を含む）可変の字体は、軸の範囲を宣言として扱う。
+            let axis = if face.weight_auto {
+                fonts.weight_axis(&font)
+            } else {
+                None
+            };
+            let (weight, weight_max) = match axis {
+                Some((lo, hi)) if lo <= hi => (lo, hi),
+                _ => (declared, face.weight_max.unwrap_or(declared)),
+            };
             let alias = FontAlias {
                 family: face.family.to_ascii_lowercase(),
                 weight,
-                weight_max: face.weight_max.unwrap_or(weight),
+                weight_max,
                 italic: face.italic.unwrap_or(font.italic),
                 actual: font.internal,
                 unicode_ranges: face.unicode_ranges.clone(),
@@ -1811,9 +1821,22 @@ mod tests {
     /// 字体が持つ太さ（`OS/2` の `usWeightClass`）が `class` で、家族名が `family` の字体。
     fn static_font(family: &str, class: u16) -> Vec<u8> {
         let mut font = font_with_widths(family, 100);
-        let (offset, _) = table_range(&font, b"OS/2").expect("OS/2");
-        font[offset + 4..offset + 6].copy_from_slice(&class.to_be_bytes());
+        set_weight_class(&mut font, class);
         font
+    }
+
+    fn set_weight_class(font: &mut [u8], class: u16) {
+        let (offset, _) = table_range(font, b"OS/2").expect("OS/2");
+        font[offset + 4..offset + 6].copy_from_slice(&class.to_be_bytes());
+    }
+
+    /// 利用者の字体が、太さ 700 の 1 つだけの `Engine`。400 だけの本の字体の太字は、この字体に任せる。
+    fn engine_with_bold_user_font() -> Engine {
+        let mut engine = engine_without_fonts();
+        engine
+            .load_user_font_bytes(&static_font("HayateUserFont_", 700))
+            .unwrap();
+        engine
     }
 
     /// `wght` 軸が `lo` から `hi` までの可変の字体（軸の表だけを足す）。
@@ -1880,9 +1903,9 @@ mod tests {
     fn a_glyph_the_user_font_lacks_is_set_in_the_book_font() {
         for weight in [400, 700] {
             let mut engine = engine_without_fonts();
-            engine
-                .load_user_font_bytes(&font_without_tilde("HayateUserFont_", 100))
-                .unwrap();
+            let mut user = font_without_tilde("HayateUserFont_", 100);
+            set_weight_class(&mut user, 700);
+            engine.load_user_font_bytes(&user).unwrap();
             let book = book_with_faces(
                 vec![("r.ttf", "400", static_font("HayateSwapFont_", 400))],
                 &format!("<p class=\"e\" style=\"font-weight: {weight}\">a~b</p>"),
@@ -1907,14 +1930,105 @@ mod tests {
         }
     }
 
+    /// 太字を任せた先の字体にも太字が無い（利用者の字体が 400 の 1 つだけ）ときは、本の字体を残す。
+    #[test]
+    fn bold_text_stays_in_the_book_font_when_the_user_font_has_no_bold() {
+        let engine = Engine::builder().system_fonts(false).build();
+        let faces = vec![("r.ttf", "400", static_font("HayateSwapFont_", 400))];
+        let got = faces_by_weight(&engine, &faces);
+        expect_faces(&got, [BOOK; 9]);
+    }
+
+    /// 太さを宣言していない（`normal` を含む）可変の本の字体は、軸の範囲を宣言として扱うので、どの太さでも
+    /// 本の字体。明示の 400 は宣言どおりで、600 以上は太字を任せる。
+    #[test]
+    fn a_variable_book_font_without_a_weight_declaration_answers_for_its_axis() {
+        let engine = engine_with_bold_user_font();
+        for declared in ["", "normal", "auto"] {
+            let faces = vec![(
+                "v.ttf",
+                declared,
+                variable_font("HayateSwapFont_", 100, 900),
+            )];
+            let got = faces_by_weight(&engine, &faces);
+            expect_faces(&got, [BOOK; 9]);
+        }
+        let faces = vec![("v.ttf", "400", variable_font("HayateSwapFont_", 100, 900))];
+        let got = faces_by_weight(&engine, &faces);
+        expect_faces(&got, [BOOK, BOOK, BOOK, BOOK, BOOK, None, None, None, None]);
+    }
+
+    /// 太字を任せて引き直すとき、基底の字と結合文字のまとまりの 2 つ目以降の字形（`d` に U+0301、`か` に
+    /// U+309A）は、基底の字に置き換えない。
+    #[test]
+    fn redrawing_does_not_replace_a_combining_mark_with_its_base() {
+        let engine = Engine::builder().system_fonts(false).build();
+        for (base, mark) in [('d', '\u{301}'), ('\u{304b}', '\u{309a}')] {
+            let book = book_with_faces(
+                vec![("r.ttf", "400", static_font("HayateSwapFont_", 400))],
+                &format!("<p class=\"e\" style=\"font-weight: 700\">{base}{mark}</p>"),
+            );
+            let laid = engine.session(book).unwrap().layout(&settings()).unwrap();
+            let ids: Vec<u16> = laid
+                .pages
+                .iter()
+                .flat_map(|p| &p.items)
+                .filter_map(|item| match item {
+                    DisplayItem::Glyph(g) => Some(g.glyph_id),
+                    _ => None,
+                })
+                .collect();
+            // 先頭は基底の字。同じ字形が 2 度並んだら、結合文字が基底の字に置き換わっている。
+            assert_eq!(
+                ids.iter().filter(|&&id| id == ids[0]).count(),
+                1,
+                "{base:?} {ids:?}"
+            );
+        }
+    }
+
+    /// 太字を任せるときは、要求が 600〜900 のどれでも 700 で引くので、欧文もかなも、太さ 700 のときと同じ字体になる
+    /// （利用者の字体が、太さ 700 と 900 の 2 つあっても、900 の面を選ばない）。
+    #[test]
+    fn bold_text_left_to_the_system_is_always_drawn_at_700() {
+        let mut engine = engine_without_fonts();
+        engine
+            .load_user_font_bytes(&static_font("HayateUserFont_", 700))
+            .unwrap();
+        engine
+            .load_user_font_bytes(&static_font("HayateUserFontB", 900))
+            .unwrap();
+        let mut families = Vec::new();
+        for weight in [600, 700, 800, 900] {
+            let book = book_with_faces(
+                vec![("r.ttf", "400", static_font("HayateSwapFont_", 400))],
+                &format!("<p class=\"e\" style=\"font-weight: {weight}\">abc \u{3042}\u{3044}</p>"),
+            );
+            let laid = engine.session(book).unwrap().layout(&settings()).unwrap();
+            let found = glyph_families(engine.fonts(), &laid.pages);
+            assert!(!found.is_empty());
+            assert!(found.iter().all(|f| *f == found[0]), "{weight}: {found:?}");
+            families.push(found[0].clone());
+        }
+        assert!(
+            families.iter().all(|f| f == "HayateUserFont_"),
+            "{families:?}"
+        );
+    }
+
     /// 家族 `Emb` の `@font-face` を面ごとに持つ本。`faces` は (字体のファイル, `font-weight` の宣言, 字体)。
     fn book_with_faces(faces: Vec<(&str, &str, Vec<u8>)>, body: &str) -> Book {
         let mut book = book_with_font("Emb", Vec::new(), "x");
         book.fonts.clear();
         let mut css = String::new();
         for (file, weight, font) in faces {
+            let weight = if weight.is_empty() {
+                String::new()
+            } else {
+                format!("font-weight: {weight}; ")
+            };
             css.push_str(&format!(
-                "@font-face {{ font-family: \"Emb\"; font-weight: {weight}; src: url({file}); }} "
+                "@font-face {{ font-family: \"Emb\"; {weight}src: url({file}); }} "
             ));
             book.fonts.insert(file.to_string(), Arc::new(font));
         }
@@ -1987,7 +2101,7 @@ mod tests {
     /// 要求が 600 以上（太字）のときだけシステムや利用者の字体、ほかは本の字体。
     #[test]
     fn a_regular_only_book_font_is_used_up_to_weight_500() {
-        let engine = Engine::builder().system_fonts(false).build();
+        let engine = engine_with_bold_user_font();
         let faces = vec![("r.ttf", "400", static_font("HayateSwapFont_", 400))];
         let got = faces_by_weight(&engine, &faces);
         expect_faces(&got, [BOOK, BOOK, BOOK, BOOK, BOOK, None, None, None, None]);
@@ -1997,7 +2111,7 @@ mod tests {
     /// 軽い方、500 より重い方の順、500 より大きければ重い方、軽い方の順、400 未満なら軽い方、重い方の順。
     #[test]
     fn a_book_font_with_regular_and_bold_follows_css_font_matching() {
-        let engine = Engine::builder().system_fonts(false).build();
+        let engine = engine_with_bold_user_font();
         let faces = vec![
             ("r.ttf", "400", static_font("HayateSwapFont_", 400)),
             ("b.ttf", "700", static_font("HayateSwapFontB", 700)),
@@ -2019,7 +2133,7 @@ mod tests {
     /// システムや利用者の字体。
     #[test]
     fn a_variable_book_font_is_used_inside_its_axis_range() {
-        let engine = Engine::builder().system_fonts(false).build();
+        let engine = engine_with_bold_user_font();
         let faces = vec![(
             "v.ttf",
             "100 900",
@@ -2150,7 +2264,7 @@ mod tests {
     /// 要求の太さが無いので、本の字体でなく、システムや利用者の要求の太さの字体で組まれる。
     #[test]
     fn bold_text_in_a_regular_only_book_font_uses_the_system_font() {
-        let engine = Engine::new();
+        let engine = engine_with_bold_user_font();
         let mut book = book_with_font("Emb", font_with_widths("HayateSwapFont_", 100), "x");
         book.chapters[0].xhtml =
             "<html><body><p class=\"e\"><b>bold</b></p></body></html>".to_string();
