@@ -2932,4 +2932,67 @@ mod tests {
         let engine = Engine::builder().system_fonts(false).build();
         assert_eq!(engine.font_environment_key().0, 0x2ece_83a6_16cf_df91);
     }
+
+    /// 組んだあとで字体を足しても、`from_pages` に組んだときの鍵を渡せば、足したあとの鍵では合わない
+    /// （古い境に新しい鍵が付かない）。
+    #[test]
+    fn a_cache_made_before_a_font_was_added_does_not_match_after() {
+        use crate::cache::{CacheError, PaginationCache};
+        let mut engine = Engine::builder().system_fonts(false).build();
+        let book = many_chapters(3);
+        let mut session = engine.session(book.clone()).unwrap();
+        let laid_out = session.layout(&settings()).unwrap();
+        let cache = PaginationCache::from_pages(
+            &book,
+            &settings(),
+            laid_out.font_environment_key(),
+            &laid_out.pages,
+        );
+        assert!(cache.matches(&book, &settings(), session.font_environment_key()));
+        engine
+            .load_user_font_bytes(&font_with_widths("HayateSwapFont_", 100))
+            .unwrap();
+        let after = session.font_environment_key();
+        assert!(!cache.matches(&book, &settings(), after));
+        assert_eq!(
+            cache.check(&book, &settings(), after),
+            Err(CacheError::Mismatch)
+        );
+        // 今の鍵を渡して作った記録は、今の鍵に合う（組んだ時の鍵とは別）。
+        let remade = PaginationCache::from_pages(&book, &settings(), after, &laid_out.pages);
+        assert!(remade.matches(&book, &settings(), after));
+        assert_ne!(remade, cache);
+    }
+
+    /// 章を 1 つずつ組んでページを捨てる使い方でも、章ごとの鍵が同じなら、1 つの記録にまとめられ、
+    /// 本全体を組んだ記録と同じになる。
+    #[test]
+    fn chapters_laid_out_one_at_a_time_join_into_one_cache() {
+        use crate::cache::PaginationCache;
+        let engine = Engine::builder().system_fonts(false).build();
+        let book = many_chapters(4);
+        let mut session = engine.session(book.clone()).unwrap();
+        let whole = session.layout(&settings()).unwrap();
+        let from_whole = PaginationCache::from_pages(
+            &book,
+            &settings(),
+            whole.font_environment_key(),
+            &whole.pages,
+        );
+        let mut pages = Vec::new();
+        let mut keys = Vec::new();
+        for chapter in 0..book.chapters.len() {
+            let laid_out = session.layout_chapter(chapter, &settings()).unwrap();
+            keys.push(laid_out.font_environment_key());
+            pages.extend(laid_out.pages);
+        }
+        assert!(keys.windows(2).all(|pair| pair[0] == pair[1]));
+        assert_eq!(keys[0], whole.font_environment_key());
+        let joined = PaginationCache::from_pages(&book, &settings(), keys[0], &pages);
+        assert_eq!(joined, from_whole);
+        assert_eq!(
+            PaginationCache::from_text(&joined.to_text()).unwrap(),
+            joined
+        );
+    }
 }

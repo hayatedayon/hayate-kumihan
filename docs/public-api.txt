@@ -282,11 +282,11 @@ cache::CacheError | enum [non_exhaustive] | { Invalid(String), UnsupportedVersio
 cache::CachedPage | struct [non_exhaustive] | { chapter_index: usize, char_start: CharOffset, char_end: CharOffset, has_text: bool, vertical: bool }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
 cache::PAGINATION_CACHE_VERSION | constant | u32
-cache::PaginationCache | struct [non_exhaustive] | { version: u32, book_cache_key: u64, settings_cache_key: u64, pages: Vec<CachedPage> }
+cache::PaginationCache | struct [non_exhaustive] | { version: u32, book_cache_key: u64, settings_cache_key: u64, font_environment_key: FontEnvironmentKey, pages: Vec<CachedPage> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
-    .from_pages:fn(book: &Book, settings: &LayoutSettings, pages: &[Page]) -> Self
-    .matches:fn(self: &Self, book: &Book, settings: &LayoutSettings) -> bool
-    .check:fn(self: &Self, book: &Book, settings: &LayoutSettings) -> Result<(), CacheError>
+    .from_pages:fn(book: &Book, settings: &LayoutSettings, font_key: FontEnvironmentKey, pages: &[Page]) -> Self
+    .matches:fn(self: &Self, book: &Book, settings: &LayoutSettings, font_key: FontEnvironmentKey) -> bool
+    .check:fn(self: &Self, book: &Book, settings: &LayoutSettings, font_key: FontEnvironmentKey) -> Result<(), CacheError>
     .page_for_position:fn(self: &Self, position: BookPosition) -> Option<usize>
     .to_text:fn(self: &Self) -> String
     .from_text:fn(text: &str) -> Result<Self, CacheError>

@@ -1557,7 +1557,8 @@ mod layout_tests {
     /// last one, found through both routes: the pages themselves and the
     /// pagination cache made from them.
     fn assert_both_routes_agree(book: &Book, pages: &[Page], settings: &LayoutSettings) {
-        let cache = crate::cache::PaginationCache::from_pages(book, settings, pages);
+        let key = crate::fonts::FontEnvironmentKey(0);
+        let cache = crate::cache::PaginationCache::from_pages(book, settings, key, pages);
         let chapters = pages.iter().map(|p| p.chapter_index).max().unwrap_or(0) + 2;
         let longest = pages.iter().map(|p| p.char_end.get()).max().unwrap_or(0) + 3;
         for chapter in 0..chapters {
@@ -5582,17 +5583,18 @@ mod linear_tests {
         );
         // Persisted page boundaries made under one value are
         // refused under the other.
+        let key = engine.font_environment_key();
         let out_pages = engine
             .session(book.clone())
             .unwrap()
             .layout(&out)
             .unwrap()
             .pages;
-        let saved = cache::PaginationCache::from_pages(&book, &out, &out_pages);
-        assert!(saved.matches(&book, &out));
-        assert!(!saved.matches(&book, &inside));
+        let saved = cache::PaginationCache::from_pages(&book, &out, key, &out_pages);
+        assert!(saved.matches(&book, &out, key));
+        assert!(!saved.matches(&book, &inside, key));
         assert_eq!(
-            saved.check(&book, &inside),
+            saved.check(&book, &inside, key),
             Err(cache::CacheError::Mismatch)
         );
         let in_pages = engine
@@ -5602,9 +5604,9 @@ mod linear_tests {
             .unwrap()
             .pages;
         assert!(in_pages.len() > out_pages.len());
-        let restored = cache::PaginationCache::from_pages(&book, &inside, &in_pages);
-        assert!(restored.matches(&book, &inside));
-        assert!(!restored.matches(&book, &out));
+        let restored = cache::PaginationCache::from_pages(&book, &inside, key, &in_pages);
+        assert!(restored.matches(&book, &inside, key));
+        assert!(!restored.matches(&book, &out, key));
     }
 
     #[test]
