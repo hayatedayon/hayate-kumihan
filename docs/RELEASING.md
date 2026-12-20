@@ -166,11 +166,17 @@ Claude の共著行には、`Claude Opus 5.5` のように先頭が `Claude` の
 
 ### 0.2.0 の「更新の前に」に書く直し方
 
+この一覧は本を開く入口、`BookSession`、字体、`PaginationCache` の変更の分だけなので、ほかの変更は別に拾い、0.2.0 を公開したらこの節を消します。
+
 - `Engine::open_book`・`open_bytes`・`open_book_with_options` は、ルートの `open`・`open_bytes` と、`OpenOptions::open`・`OpenOptions::open_bytes` に移りました。
-- `formats::parse_*` と `open_epub_bytes` は非公開になり、本を開く入口はルートの `open`・`open_bytes` と `OpenOptions` のメソッドだけです。
-- `Limits` と `Engine::clear_layout_cache` は無くなり、単一ファイルの本の大きさの上限は `OpenOptions::max_text_bytes` で下げます。
-- `Engine::layout` などの組版は、`Engine::session` が作る `BookSession` のメソッドに移り、`Layout` や `PageLayout` を返します。
+- `formats::parse_*`・`formats::open_bytes`・`formats::open_with_options`・`formats::open_epub_bytes` と `formats::MarkupKind` は非公開になり、ファイルやバイト列から本を開く入口は、ルートの `open`・`open_bytes` と `OpenOptions` のメソッドです。
+- `formats::parse_html_book` を使っていた所は `Book::from_html` に移ります。
+- `Limits`・`EngineBuilder::limits`・`Engine::limits`・`Engine::cached_chapter_count`・`Engine::clear_layout_cache` は無くなり、章のキャッシュをやめたので、`with_max_cached_chapters` と `with_max_cached_pages` に代わるものはありません。
+- 単一ファイルの本の大きさの上限は `OpenOptions::max_text_bytes` で下げます。
+- `Engine::layout` などの組版は、`Engine::session` が作る `BookSession` のメソッドに移り、本を引数に取らず、`Layout` や `PageLayout` を返します。
+- 組んだページは `Layout::pages` と `PageLayout::page` で取り出し、`fixed_layout_single_page_typeset` は `Option<PageLayout>` を返します。
 - `Engine::take_layout_warnings` は無くなり、警告は `Layout::warnings` と `PageLayout::warnings` で受け取ります。
+- `LayoutWarningKind::LimitReached` は、届いた上限を `Limit` で持つ `LimitReached(Limit)` になりました。
 - `EngineStats::embedded_fonts` は `user_fonts` と `book_fonts` に分かれ、章のキャッシュの欄は無くなりました。
 - `PaginationCache` の `from_pages`・`matches`・`check` は字体の環境の鍵を引数に取り、保存の形は版 9 になって、版 8 以前の記録は読みません。
 
