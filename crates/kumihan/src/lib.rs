@@ -163,6 +163,8 @@ mod emphasis_tests;
 mod epub;
 mod error;
 pub mod fixed_layout;
+#[cfg(test)]
+mod font_size_tests;
 pub mod fonts;
 pub mod formats;
 #[cfg(test)]
@@ -411,8 +413,15 @@ pub struct LayoutSettings {
     /// area is longer, the excess is added evenly to both
     /// inline-axis margins, centring the text block.
     pub max_line_length: Option<f32>,
-    /// Base font size in page units; CSS `font-size` in em/% resolves against
-    /// this. The default is 21.
+    /// Base font size in page units. It is the CSS `medium`: `em` and `%`
+    /// resolve against it, the keywords `xx-small` to `xxx-large` are
+    /// fractions of it, and `larger`/`smaller` follow the parent. Lengths a
+    /// book writes in absolute units for the size of letters (`font-size`,
+    /// `line-height`, `text-indent`, `letter-spacing` and `word-spacing`, in
+    /// `px`, `pt` and so on) are multiplied by this value divided by 16, so a
+    /// book that asks for `16px` gets exactly this size. Margins, widths,
+    /// borders and images are not scaled. Fixed-layout pages ignore it and
+    /// set text at 16 in the declared page. The default is 21.
     pub font_size: f32,
     /// Font family name. The default is `Noto Serif CJK JP`; where no font of the name is installed, the engine falls back to another font, and the page breaks then differ from a machine that has it.
     pub font_family: String,
@@ -5214,6 +5223,7 @@ mod fuzz_tests {
                 font_size_cap: 1600.0,
                 line_height: 1.8,
                 root_line_height: 1.8,
+                abs_scale: 1.0,
             };
             for block in &parsed.blocks {
                 let _ = sheet.resolve_path(&block.path, &ctx);

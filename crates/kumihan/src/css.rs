@@ -1614,6 +1614,9 @@ pub struct ResolveContext {
     /// ratio). `rlh` uses `root_line_height`.
     pub line_height: f32,
     pub root_line_height: f32,
+    /// 字に付く絶対の長さ（`font-size`・`line-height`・`text-indent`・`letter-spacing`・
+    /// `word-spacing` の px・pt など）に掛ける倍率。設定の字の大きさ（CSS の `medium`）を 16 で割った値。
+    pub abs_scale: f32,
 }
 
 const UA_CSS: &str = "
@@ -1630,6 +1633,14 @@ u, ins { text-decoration: underline; }
 s, del, strike { text-decoration: line-through; }
 th { font-weight: bold; }
 small { font-size: 0.8em; }
+big { font-size: larger; }
+font[size=\"0\"], font[size=\"1\"], font[size=\"-2\"], font[size=\"-3\"], font[size=\"-4\"], font[size=\"-5\"], font[size=\"-6\"], font[size=\"-7\"] { font-size: x-small; }
+font[size=\"2\"], font[size=\"-1\"] { font-size: small; }
+font[size=\"3\"] { font-size: medium; }
+font[size=\"4\"], font[size=\"+1\"] { font-size: large; }
+font[size=\"5\"], font[size=\"+2\"] { font-size: x-large; }
+font[size=\"6\"], font[size=\"+3\"] { font-size: xx-large; }
+font[size=\"7\"], font[size=\"+4\"], font[size=\"+5\"], font[size=\"+6\"], font[size=\"+7\"] { font-size: xxx-large; }
 mark { background-color: #fff3a3; }
 code, kbd, samp, var { font-family: monospace; }
 dfn, cite { font-style: italic; }
@@ -2575,7 +2586,7 @@ impl StyleSheet {
         // font-size first: other em lengths resolve against it.
         for (_, _, _, _, _, prop, value) in &matched {
             if prop == "font-size" {
-                if let Some(px) = parse_length(value, parent_font, ctx) {
+                if let Some(px) = parse_font_size(value, parent_font, ctx) {
                     // A glyph larger than the page is never useful
                     // and would force huge rasterisation downstream.
                     let cap = ctx.font_size_cap.max(1.0);
@@ -2730,8 +2741,8 @@ fn apply_font_declaration(
         parent_font,
         parent,
         ctx,
-        em,
         sheet,
+        ..
     } = *env;
     match _prop {
         "font-size" => {}
@@ -2844,8 +2855,9 @@ fn apply_font_declaration(
                             }
                         }
                         let size_part = t.split('/').next().unwrap_or("");
-                        if parse_length(size_part, parent_font, ctx).is_some()
-                            && size_part.chars().next().is_some_and(|c| c.is_ascii_digit())
+                        if is_font_size_keyword(size_part)
+                            || (parse_length(size_part, parent_font, ctx).is_some()
+                                && size_part.chars().next().is_some_and(|c| c.is_ascii_digit()))
                         {
                             size_idx = Some(i);
                             break;
@@ -2856,7 +2868,7 @@ fn apply_font_declaration(
             if let Some(i) = size_idx {
                 let token = tokens[i].clone();
                 if let Some(px) =
-                    parse_length(token.split('/').next().unwrap_or(""), parent_font, ctx)
+                    parse_font_size(token.split('/').next().unwrap_or(""), parent_font, ctx)
                 {
                     let cap = ctx.font_size_cap.max(1.0);
                     style.font_size = px.clamp(1.0, cap);
@@ -2865,7 +2877,11 @@ fn apply_font_declaration(
                     style.line_height = lh
                         .parse::<f32>()
                         .ok()
-                        .or_else(|| parse_length(lh, em, ctx).map(|px| px / em))
+                        .or_else(|| {
+                            // 比にするときの基準は、今この一括指定で決めた字の大きさ。
+                            let base = style.font_size;
+                            parse_text_length(lh, base, ctx).map(|px| px / base)
+                        })
                         .filter(|n| n.is_finite())
                         .map(|n| n.clamp(0.5, 10.0));
                 }
@@ -2890,7 +2906,7 @@ fn apply_text_layout_declaration(
     let DeclEnv { ctx, em, .. } = *env;
     match prop {
         "text-indent" => {
-            if let Some(px) = parse_length(v, em, ctx) {
+            if let Some(px) = parse_text_length(v, em, ctx) {
                 style.text_indent = Some(px);
             }
         }
@@ -2900,7 +2916,7 @@ fn apply_text_layout_declaration(
             } else if let Ok(n) = v.parse::<f32>() {
                 Some(n)
             } else {
-                parse_length(v, em, ctx).map(|px| px / em)
+                parse_text_length(v, em, ctx).map(|px| px / em)
             }
             // Zero/negative/huge line-height would make
             // the line breaker mint unbounded lines.
@@ -2953,7 +2969,7 @@ fn apply_text_layout_declaration(
         "letter-spacing" => {
             if v.eq_ignore_ascii_case("normal") {
                 style.letter_spacing = 0.0;
-            } else if let Some(px) = parse_length(v, em, ctx) {
+            } else if let Some(px) = parse_text_length(v, em, ctx) {
                 style.letter_spacing = px.clamp(-em, em * 4.0);
             }
         }
@@ -3013,7 +3029,9 @@ fn apply_text_layout_declaration(
             style.word_spacing = if v.eq_ignore_ascii_case("normal") {
                 0.0
             } else {
-                parse_length(v, em, ctx).unwrap_or(0.0).clamp(-em, em * 4.0)
+                parse_text_length(v, em, ctx)
+                    .unwrap_or(0.0)
+                    .clamp(-em, em * 4.0)
             };
         }
         "unicode-bidi" => style.unicode_bidi = UnicodeBidi::parse(&v.to_ascii_lowercase()),
@@ -6308,6 +6326,60 @@ fn parse_length(v: &str, em_base: f32, ctx: &ResolveContext) -> Option<f32> {
 }
 
 fn parse_length_pct(v: &str, em_base: f32, ctx: &ResolveContext, pct_base: f32) -> Option<f32> {
+    // 字に付く長さでない所は、絶対の長さに倍率を掛けない。
+    if ctx.abs_scale != 1.0 {
+        let plain = ResolveContext {
+            abs_scale: 1.0,
+            ..*ctx
+        };
+        return parse_scaled_length(v, em_base, &plain, pct_base);
+    }
+    parse_scaled_length(v, em_base, ctx, pct_base)
+}
+
+/// 字に付く長さ（`text-indent`・`letter-spacing`・`word-spacing`・`line-height` の長さ）を px にする。
+/// px・pt など絶対の長さと、単位の無い大きい数には `ctx.abs_scale` を掛ける。
+fn parse_text_length(v: &str, em_base: f32, ctx: &ResolveContext) -> Option<f32> {
+    parse_scaled_length(v, em_base, ctx, em_base)
+}
+
+/// `font-size` のキーワード（`font` の一括指定の大きさにも書ける）。
+fn is_font_size_keyword(v: &str) -> bool {
+    matches!(
+        v,
+        "xx-small"
+            | "x-small"
+            | "small"
+            | "medium"
+            | "large"
+            | "x-large"
+            | "xx-large"
+            | "xxx-large"
+            | "larger"
+            | "smaller"
+    )
+}
+
+/// `font-size` の値を px にする。`xx-small` から `xxx-large` は設定の字の大きさ（`medium`）に対する
+/// 割合で、親の大きさには掛けない。`larger`・`smaller` は親の 1.2 倍と 1/1.2 倍。
+fn parse_font_size(v: &str, parent_font: f32, ctx: &ResolveContext) -> Option<f32> {
+    let medium = ctx.root_font_size;
+    match v.trim().to_ascii_lowercase().as_str() {
+        "xx-small" => Some(medium * 3.0 / 5.0),
+        "x-small" => Some(medium * 3.0 / 4.0),
+        "small" => Some(medium * 8.0 / 9.0),
+        "medium" => Some(medium),
+        "large" => Some(medium * 6.0 / 5.0),
+        "x-large" => Some(medium * 3.0 / 2.0),
+        "xx-large" => Some(medium * 2.0),
+        "xxx-large" => Some(medium * 3.0),
+        "larger" => Some(parent_font * 1.2),
+        "smaller" => Some(parent_font / 1.2),
+        _ => parse_text_length(v, parent_font, ctx),
+    }
+}
+
+fn parse_scaled_length(v: &str, em_base: f32, ctx: &ResolveContext, pct_base: f32) -> Option<f32> {
     let v = v.trim().to_ascii_lowercase();
     let px = eval_length_expr(&v, em_base, ctx, pct_base, 0)?;
     // Reject inf/NaN and absurd magnitudes: layout arithmetic
@@ -6404,31 +6476,8 @@ fn eval_length_expr(
             .unwrap_or(v.len());
         (&v[..split], &v[split..])
     };
-    let n: f32 = num.trim().parse().ok().or(match v {
-        "xx-small" => Some(0.6),
-        "x-small" => Some(0.75),
-        "small" => Some(0.89),
-        "medium" => Some(1.0),
-        "large" => Some(1.2),
-        "x-large" => Some(1.5),
-        "xx-large" => Some(2.0),
-        "xxx-large" => Some(3.0),
-        _ => None,
-    })?;
+    let n: f32 = num.trim().parse().ok()?;
     if unit.is_empty() {
-        if matches!(
-            v,
-            "xx-small"
-                | "x-small"
-                | "small"
-                | "medium"
-                | "large"
-                | "x-large"
-                | "xx-large"
-                | "xxx-large"
-        ) {
-            return Some(n * em_base);
-        }
         // Unitless: small magnitudes are em (text-indent: 1
         // shorthand), larger ones px. Inside calc() a unitless
         // factor must stay a plain number for `*`/`/`; the
@@ -6442,19 +6491,24 @@ fn eval_length_expr(
         if !n.is_finite() || n.abs() > 100_000.0 {
             return None;
         }
-        return Some(if n.abs() <= 4.0 { n * em_base } else { n });
+        return Some(if n.abs() <= 4.0 {
+            n * em_base
+        } else {
+            n * ctx.abs_scale
+        });
     }
+    let abs = ctx.abs_scale;
     let px = match unit {
-        "px" => n,
+        "px" => n * abs,
         "em" => n * em_base,
         "rem" => n * ctx.root_font_size,
         "%" => n / 100.0 * pct_base,
-        "pt" => n * 96.0 / 72.0,
-        "pc" => n * 16.0,
-        "in" => n * 96.0,
-        "cm" => n * 96.0 / 2.54,
-        "mm" => n * 96.0 / 25.4,
-        "q" => n * 96.0 / 101.6,
+        "pt" => n * 96.0 / 72.0 * abs,
+        "pc" => n * 16.0 * abs,
+        "in" => n * 96.0 * abs,
+        "cm" => n * 96.0 / 2.54 * abs,
+        "mm" => n * 96.0 / 25.4 * abs,
+        "q" => n * 96.0 / 101.6 * abs,
         // Viewport units: the page box is the viewport. Small/
         // large/dynamic variants coincide in a paged reader.
         "vw" | "svw" | "lvw" | "dvw" => n / 100.0 * ctx.page_width,
@@ -6619,6 +6673,7 @@ pub(crate) fn eval_media_query(query: &str, width: f32, height: f32) -> bool {
             font_size_cap: width.max(height),
             line_height: 1.8,
             root_line_height: 1.8,
+            abs_scale: 1.0,
         },
     )
 }
@@ -8331,6 +8386,7 @@ mod tests {
             page_height: 1600.0,
             line_height: 1.8,
             root_line_height: 1.8,
+            abs_scale: 1.0,
         }
     }
 
@@ -9108,6 +9164,7 @@ mod security_tests {
             page_height: 1600.0,
             line_height: 1.8,
             root_line_height: 1.8,
+            abs_scale: 1.0,
         }
     }
 

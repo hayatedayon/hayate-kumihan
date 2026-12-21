@@ -748,10 +748,10 @@ impl BookSession {
             page_settings.margin_left = page_settings.margin_left.map(|v| v * margin_scale);
             page_settings.gutter = 0.0;
             page_settings.max_line_length = None;
-            page_settings.font_size *= margin_scale;
-            if let Some(pitch) = page_settings.line_pitch {
-                page_settings.line_pitch = Some(pitch * margin_scale);
-            }
+            // 固定レイアウトの字は、宣言の大きさの中で CSS の `medium`（16px）を基準に組む。
+            // 設定の字の大きさと行送りは、ページを縮めて置く前の宣言の大きさとは別の物差しなので使わない。
+            page_settings.font_size = 16.0;
+            page_settings.line_pitch = None;
             let chapter = self.layout_chapter(chapter_index, &page_settings)?;
             warnings.extend(chapter.warnings);
             let Some(mut first) = chapter.pages.into_iter().next() else {

@@ -660,6 +660,7 @@ mod tests {
             page_height: 1600.0,
             line_height: 1.8,
             root_line_height: 1.8,
+            abs_scale: 1.0,
         }
     }
 

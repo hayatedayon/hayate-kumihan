@@ -7483,6 +7483,7 @@ fn layout_chapters_inner(
             font_size_cap: settings.font_size_cap(),
             line_height: 1.8,
             root_line_height: 1.8,
+            abs_scale: settings.font_size / 16.0,
         };
         if let Some(m) = sheet
             .page_margins(&ctx)
@@ -7530,6 +7531,7 @@ fn layout_chapters_inner(
         font_size_cap: settings.font_size_cap(),
         line_height: if vertical { 1.9 } else { 1.8 },
         root_line_height: if vertical { 1.9 } else { 1.8 },
+        abs_scale: settings.font_size / 16.0,
     };
     let body_path = vec![ElemRef {
         tag: "body".to_string(),
