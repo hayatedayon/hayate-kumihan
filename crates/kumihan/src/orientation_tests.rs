@@ -103,3 +103,25 @@ fn horizontal_text_ignores_orientation() {
         assert!(gs.iter().all(|g| !g.rotate_cw), "{value}");
     }
 }
+
+#[test]
+fn mixed_lays_every_rotated_script_down() {
+    // UAX #50 で R の字（ASCII でないラテン・ギリシャ・キリルの字）は、ASCII と同じく横倒しになる。
+    let gs = glyphs("<p>あCaféΑθήναЖ</p>", "", true);
+    for c in ['C', 'é', 'Α', 'θ', 'ή', 'Ж'] {
+        assert!(find(&gs, c).rotate_cw, "{c} は横倒し");
+    }
+    assert!(!find(&gs, 'あ').rotate_cw);
+}
+
+#[test]
+fn upright_stands_non_ascii_letters_one_per_cell() {
+    let gs = glyphs("<p>éΑЖ</p>", "p { text-orientation: upright }", true);
+    for c in ['é', 'Α', 'Ж'] {
+        assert!(!find(&gs, c).rotate_cw, "{c} は立つ");
+    }
+    assert!(
+        find(&gs, 'Α').y > find(&gs, 'é').y + 10.0,
+        "1 字ずつ縦に並ぶ"
+    );
+}

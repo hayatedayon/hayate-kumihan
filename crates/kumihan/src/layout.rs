@@ -40,6 +40,7 @@ mod image_decode;
 mod math;
 mod shaper;
 mod svg;
+mod vertical_orientation;
 #[cfg(test)]
 use crate::display::DecodedImage;
 #[cfg(test)]
@@ -583,11 +584,15 @@ fn tcy_applies(text: &str, max_digits: Option<u8>) -> bool {
     }
 }
 
-/// Glyphs drawn rotated 90 degrees clockwise in vertical text.
-/// CJK brackets/punctuation get vertical forms from the font's `vert`
-/// feature, so only sideways Latin/ASCII remains here.
+/// 縦組みの `mixed` で横倒しにする字。UAX #50 の `R`（ラテン・ギリシャ・キリル・ヘブライ・アラビアの字、
+/// 矢印など）で、`U`・`Tu`・`Tr`（和文、縦書き用の字形を持つ括弧・句読点など）は立てる。
+/// 一般句読点（ダッシュ・引用符・リーダー・省略符号。U+2010〜2027）は R だが、和文の字体が縦書き用の
+/// 字形（`vert`）を持つので、今までどおり立てる。ASCII の記号は今までどおり横倒し。
 fn rotate_in_vertical(c: char) -> bool {
-    c.is_ascii_graphic()
+    if c.is_ascii() {
+        return c.is_ascii_graphic();
+    }
+    !matches!(u32::from(c), 0x2010..=0x2027) && vertical_orientation::is_rotated(c)
 }
 
 /// How a text run is shaped: family, weight, slant, color.
