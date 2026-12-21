@@ -81,8 +81,8 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 
 | 機能 | 状態 | 備考 |
 | --- | --- | --- |
-| セレクタ・詳細度・継承・!important | 対応済み | 子孫・子・カンマ列挙 |
-| font-size/family/weight/style、@font-face | 対応済み | TTF/OTF/TTC/WOFF/WOFF2、面の選び分け。太字は本の字体の面を CSS の照合で選び、本の字体に太字が無く、システムや利用者の字体があるときだけ、その字体に太さ 700 で任せる。`px`・`pt` などの字の大きさには設定の字の大きさ ÷ 16 を掛け、`xx-small` から `xxx-large` は設定の字の大きさに対する割合で、`larger`・`smaller` は親の 1.2 倍と 1/1.2 倍で読み、`<big>` は `larger`、`<font size>` の 1〜7 は `x-small` から `xxx-large` として組む。プロパティの文法に合わない値の宣言は捨て、前の有効な宣言を残す |
+| セレクタ・詳細度・継承・!important | 対応済み | 子孫・子・カンマ列挙。`inherit` は親の値、`initial` は初期値、`unset` は継ぐプロパティなら `inherit`・継がないなら `initial`、`revert` は UA の値に戻り（`revert-layer` は `unset` と同じ）、キーワードを写す表に無いプロパティは初期値に戻る |
+| font-size/family/weight/style、@font-face | 対応済み | TTF/OTF/TTC/WOFF/WOFF2、面の選び分け。太字は本の字体の面を CSS の照合で選び、本の字体に太字が無く、システムや利用者の字体があるときだけ、その字体に太さ 700 で任せる。`px`・`pt` などの字の大きさには設定の字の大きさ ÷ 16 を掛け、`xx-small` から `xxx-large` は設定の字の大きさに対する割合で、`larger`・`smaller` は親の 1.2 倍と 1/1.2 倍で読み、`<big>` は `larger`、`<font size>` の 1〜7 は `x-small` から `xxx-large` として組む。プロパティの文法に合わない値の宣言は捨て、前の有効な宣言を残す。`html` と `:root` の規則は根の要素に効き、`rem` は根の要素の字の大きさ（設定の字の大きさに `html` の `font-size` を当てた値）になる |
 | color/background/border/padding/margin | 対応済み | ブロック方向マージン、ページまたぎ背景・枠線 |
 | text-align/indent、line-height、letter-spacing | 対応済み | 両端揃えは単語間隔・文字間調整。本文の既定は両端揃えで、`line-height`・`text-indent`・`letter-spacing`・`word-spacing` の `px` や `pt` で書いた長さにも字の大きさと同じ倍率を掛ける |
 | writing-mode（本全体） | 対応済み | 縦横強制切替含む |
