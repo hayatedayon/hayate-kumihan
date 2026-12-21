@@ -3155,11 +3155,12 @@ fn chapter_segments(
         }
         let mut items: Vec<Item> = Vec::new();
         // Default first-line indent: 1em for body text, none for
-        // headings, unless CSS sets text-indent (inherited value
-        // counts as set when non-zero).
+        // headings and preformatted text, unless CSS sets text-indent
+        // (inherited value counts as set when non-zero).
         let indent = if let Some(px) = block_style.text_indent {
             px
-        } else if block.is_heading() || block.tag == "tr" || block.tag == "hr" {
+        } else if block.is_heading() || block.tag == "tr" || block.tag == "hr" || block.tag == "pre"
+        {
             0.0
         } else {
             block_style.font_size

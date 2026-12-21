@@ -143,3 +143,32 @@ fn newline_keeps_counting_one_position() {
     assert_eq!(glyph(&gs, 'c').char_offset, 3);
     assert_eq!(glyph(&gs, 'd').char_offset, 4);
 }
+
+/// 本文の既定の 1 字下げは、整形済みの `pre` の最初の行に掛からない。
+#[test]
+fn pre_has_no_default_first_line_indent() {
+    for vertical in [false, true] {
+        let gs = glyphs_in(
+            "<pre>ab\ncd</pre><p>ZZ</p>",
+            "pre, p { margin: 0 }",
+            vertical,
+        );
+        let (a, c) = (glyph(&gs, 'a'), glyph(&gs, 'c'));
+        let along = |g: &GlyphPlacement| if vertical { g.y } else { g.x };
+        assert_eq!(along(a), along(c), "vertical={vertical}");
+        // 本文の段落には、今までどおり 1 字下げが掛かる。
+        let z = glyph(&gs, 'Z');
+        assert!(along(z) > along(a), "vertical={vertical}");
+    }
+}
+
+/// 本の CSS が `pre` に字下げを書いたときは、その指定が効く。
+#[test]
+fn pre_keeps_an_indent_the_book_asks_for() {
+    let gs = glyphs_in(
+        "<pre>ab\ncd</pre>",
+        "pre { margin: 0; text-indent: 40px }",
+        false,
+    );
+    assert!(glyph(&gs, 'a').x > glyph(&gs, 'c').x);
+}
