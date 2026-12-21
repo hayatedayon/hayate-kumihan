@@ -56,7 +56,7 @@ cargo deny check
 
 - インデントは 4、UTF-8 / LF。`cargo +stable fmt` に従う。
 - 公開する項目の doc コメント（rustdoc）は、使う人が読むので英語で書き、`#![warn(missing_docs)]` で書き漏れを警告にする。公開しない項目のコメントと doc コメントは、これまでどおり日本語で、なぜそう書いたかを短く説明する。型の注釈・URL・識別子はそのまま書く。取り込んだ英語のコメントは、その箇所を大きく直すときに日本語にし、小さな直しでは周りに合わせて英語のままでよい。
-- テストは各モジュールの `#[cfg(test)]` と `crates/kumihan/tests/`。変更に合わせて追加・更新する。テストが使うフォントは `crates/kumihan/tests/fonts/` の `HayateTestSerif.ttf` で、OS のフォントに頼らない。
+- テストは各モジュールの `#[cfg(test)]` と `crates/kumihan/tests/`。変更に合わせて追加・更新する。テストが使うフォントは `crates/kumihan/tests/fonts/` の `HayateTestSerif.ttf` と、右から左の本が埋め込む `crates/kumihan/tests/fonts/rtl/` の `HayateTestArabic.ttf`・`HayateTestHebrew.ttf` で、OS のフォントに頼らない。
 - 日本語の文書（`README.md`・`CONTRIBUTING.md`・`docs/*.md` など）を書く・直すときは [tsuzuri](https://github.com/MaryCache/tsuzuri)（スキル）で行う。新しく書く文章は「書く」、既存の文章の直しは「人の文を読む」の手順に従う。文をまとめて書いてから記録せず、一文ずつ執筆意図を先に決める。言い回しの硬さは読み手で決める（README のような利用者向けは「読める」「使える」のような平易な言い方、仕様や手順は正確さを優先。一律に「〜することができる」「使用できる」にそろえない）。言い回しの推敲（yomiyasu）は tsuzuri の手順の中で行い、yomiyasu だけで済ませない。tsuzuri の記録（`*.tsuzuri/`）はコミットしない。
 - 英語の文書は日本語が固まってから書き、節・項目・条件をそろえ、両言語を同じ変更で更新する。突き合わせの手順は [リリースの手順](docs/RELEASING.md) の「英語の文書」に従う。
 - 利用者に見える変更を含む PR では、`README.md` と `README.en.md` の両方を更新する。
