@@ -1,2 +1,6 @@
 # 基準の値は、どの OS で取り出しても改行を LF のままにする（Windows の CI でも同じ値を比べるため）。
 /tools/verify/baseline/*.tsv text eol=lf
+
+# ソースを読んで確かめるテスト（`include_str!`）が、どの OS で取り出しても同じ文字列を見るよう、
+# ソースの改行は LF のままにする。
+*.rs text eol=lf
