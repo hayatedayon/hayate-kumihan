@@ -142,6 +142,8 @@ pub mod assist;
 #[cfg(test)]
 mod blank_line_tests;
 pub mod book;
+#[cfg(test)]
+mod break_style_tests;
 pub mod cache;
 pub mod cfi;
 mod color;

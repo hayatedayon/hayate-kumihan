@@ -430,6 +430,8 @@ enum Segment {
         /// the block itself): padding, gradient, shadow,
         /// position, transform, overflow, counters, ...
         box_style: Option<Box<ComputedStyle>>,
+        /// 行分けの指定。箱の飾りが無い段落にも付く。
+        break_style: BreakStyle,
         /// `::first-line` style, when a rule sets it.
         first_line: Option<Box<ComputedStyle>>,
         /// 文字のブロックの float（ラベルの箱）か、その後ろに並べる箱の区間であることの印。
@@ -3281,9 +3283,7 @@ fn chapter_segments(
         }
         let box_style: Option<Box<ComputedStyle>> =
             box_style_rc.map(|st| Box::new((*st).clone())).or_else(|| {
-                (block.tag != "hr"
-                    && (style_has_box(&block_style)
-                        || block_style.white_space == crate::css::WhiteSpace::PreWrap))
+                (block.tag != "hr" && style_has_box(&block_style))
                     .then(|| Box::new((*block_style).clone()))
             });
         let first_line_style = if !has_first_line {
@@ -3461,6 +3461,7 @@ fn chapter_segments(
                     }),
                     writing_override,
                     box_style: box_style.clone(),
+                    break_style: BreakStyle::of(&block_style),
                     first_line: first_line_style.clone(),
                     text_float: None,
                 });
@@ -4295,6 +4296,55 @@ struct Line {
     align: TextAlign,
 }
 
+/// 行分けに効く指定。箱の飾りの有無によらず、どの段落にも渡す（飾りの箱を作らずに済ませる小さな値）。
+#[derive(Debug, Clone, Copy)]
+struct BreakStyle {
+    /// `line-break`。
+    line_break: LineBreak,
+    /// `hanging-punctuation`。
+    hanging: bool,
+    /// `text-align-last`。
+    align_last: Option<TextAlign>,
+    /// `white-space: nowrap` / `pre`、`text-wrap: nowrap`: 行を折り返さない。
+    nowrap: bool,
+    /// `white-space: pre-wrap`・`overflow-wrap: break-word` / `anywhere`: 1 行より長い語を字の間で分ける。
+    break_long_words: bool,
+    /// `text-wrap`。
+    wrap: TextWrap,
+}
+
+impl Default for BreakStyle {
+    fn default() -> Self {
+        Self {
+            line_break: LineBreak::Normal,
+            hanging: false,
+            align_last: None,
+            nowrap: false,
+            break_long_words: false,
+            wrap: TextWrap::Wrap,
+        }
+    }
+}
+
+impl BreakStyle {
+    fn of(style: &ComputedStyle) -> Self {
+        use crate::css::{OverflowWrap, WhiteSpace};
+        Self {
+            line_break: style.line_break,
+            hanging: style.hanging_punctuation,
+            align_last: style.text_align_last,
+            nowrap: matches!(style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre)
+                || style.text_wrap == TextWrap::Nowrap,
+            break_long_words: style.white_space == WhiteSpace::PreWrap
+                || matches!(
+                    style.overflow_wrap,
+                    OverflowWrap::BreakWord | OverflowWrap::Anywhere
+                ),
+            wrap: style.text_wrap,
+        }
+    }
+}
+
 /// Incremental line breaker: yields one column/row at a time so the
 /// caller can vary `max_len` per line (float wrap-around).
 struct LineBreaker<'a> {
@@ -4363,18 +4413,13 @@ impl<'a> LineBreaker<'a> {
         }
     }
 
-    fn with_style(items: &'a [Item], align: TextAlign, style: Option<&ComputedStyle>) -> Self {
+    fn with_style(items: &'a [Item], align: TextAlign, style: &BreakStyle) -> Self {
         let mut breaker = Self::with_align(items, align);
-        if let Some(style) = style {
-            breaker.line_break = style.line_break;
-            breaker.hanging = style.hanging_punctuation;
-            breaker.align_last = style.text_align_last;
-            breaker.nowrap = matches!(
-                style.white_space,
-                crate::css::WhiteSpace::Nowrap | crate::css::WhiteSpace::Pre
-            ) || style.text_wrap == TextWrap::Nowrap;
-            breaker.break_long_words = style.white_space == crate::css::WhiteSpace::PreWrap;
-        }
+        breaker.line_break = style.line_break;
+        breaker.hanging = style.hanging;
+        breaker.align_last = style.align_last;
+        breaker.nowrap = style.nowrap;
+        breaker.break_long_words = style.break_long_words;
         breaker
     }
 
@@ -6324,15 +6369,10 @@ struct Placement {
 }
 
 fn break_lines(items: &[Item], align: TextAlign, len: f32) -> Vec<Line> {
-    break_lines_styled(items, align, len, None)
+    break_lines_styled(items, align, len, &BreakStyle::default())
 }
 
-fn break_lines_styled(
-    items: &[Item],
-    align: TextAlign,
-    len: f32,
-    style: Option<&ComputedStyle>,
-) -> Vec<Line> {
+fn break_lines_styled(items: &[Item], align: TextAlign, len: f32, style: &BreakStyle) -> Vec<Line> {
     let break_at = |width: f32| -> Vec<Line> {
         let mut breaker = LineBreaker::with_style(items, align, style);
         let mut lines = Vec::new();
@@ -6349,7 +6389,7 @@ fn break_lines_styled(
     // count would grow, evening out line lengths (headings /
     // short blocks). `pretty` only narrows enough to keep the
     // last line from being a short orphan word.
-    let wrap = style.map(|st| st.text_wrap).unwrap_or(TextWrap::Wrap);
+    let wrap = style.wrap;
     if lines.len() > 1
         && lines.len() <= 12
         && (wrap == TextWrap::Balance || wrap == TextWrap::Pretty)
@@ -6425,7 +6465,7 @@ fn item_cross_size_v(
         &content.items,
         content.align,
         content_inline,
-        Some(&content.style),
+        &BreakStyle::of(&content.style),
     );
     let mut cross = lines
         .iter()
@@ -7107,7 +7147,7 @@ fn layout_grid(
                     &contents[i].items,
                     contents[i].align,
                     (inline_size - is - ie).max(10.0),
-                    Some(&contents[i].style),
+                    &BreakStyle::of(&contents[i].style),
                 )
             },
         });
@@ -7900,6 +7940,7 @@ fn layout_chapters_inner(
             chapter,
             writing_override: Some(want_vertical),
             box_style,
+            break_style,
             ..
         } = segment
         {
@@ -7923,7 +7964,8 @@ fn layout_chapters_inner(
                 let (is, ie, cs, ce) = style
                     .map(|st| box_insets(st, true))
                     .unwrap_or((0.0, 0.0, 0.0, 0.0));
-                let lines = break_lines_styled(items, *align, (col_len - is - ie).max(10.0), style);
+                let lines =
+                    break_lines_styled(items, *align, (col_len - is - ie).max(10.0), break_style);
                 let box_w = (lines.len() as f32 * pitch + cs + ce).min(text_w);
                 let box_h = (lines
                     .iter()
@@ -7981,8 +8023,12 @@ fn layout_chapters_inner(
                 let (is, ie, cs, ce) = style
                     .map(|st| box_insets(st, false))
                     .unwrap_or((0.0, 0.0, 0.0, 0.0));
-                let lines =
-                    break_lines_styled(items, *align, (text_w * 0.85 - is - ie).max(10.0), style);
+                let lines = break_lines_styled(
+                    items,
+                    *align,
+                    (text_w * 0.85 - is - ie).max(10.0),
+                    break_style,
+                );
                 let box_w = (lines
                     .iter()
                     .map(|l| l.items.iter().map(|i| i.advance()).sum::<f32>())
@@ -8175,6 +8221,7 @@ fn layout_chapters_inner(
                             background,
                             border,
                             box_style,
+                            break_style: part_break,
                             heading,
                             ..
                         } = seg
@@ -8186,7 +8233,7 @@ fn layout_chapters_inner(
                                 .cloned()
                                 .collect();
                             let mut lines = Vec::new();
-                            for line in break_lines(&items, *align, width) {
+                            for line in break_lines_styled(&items, *align, width, part_break) {
                                 let mut advance = line_cross_advance(&line, pitch);
                                 if *heading {
                                     advance = (advance / pitch).ceil() * pitch;
@@ -8262,6 +8309,7 @@ fn layout_chapters_inner(
                 orphans,
                 widows,
                 box_style,
+                break_style,
                 first_line,
                 text_float: seg_text_float,
                 ..
@@ -8315,7 +8363,7 @@ fn layout_chapters_inner(
                 if *break_inside_avoid && cursor > 0.0 && columns.is_none() {
                     let full_len = if vertical { text_h } else { text_w };
                     let cross_full = if vertical { text_w } else { text_h };
-                    let lines = break_lines(items, *align, full_len);
+                    let lines = break_lines_styled(items, *align, full_len, break_style);
                     let needed: f32 = lines.iter().map(|l| line_cross_advance(l, pitch)).sum();
                     if needed <= cross_full && cursor + needed > cross_full + 0.5 {
                         floats.clear();
@@ -8329,38 +8377,44 @@ fn layout_chapters_inner(
                 if *break_after_avoid && cursor > 0.0 && columns.is_none() {
                     let full_len = if vertical { text_h } else { text_w };
                     let cross_full = if vertical { text_w } else { text_h };
-                    let block_cross =
-                        |items: &[Item], align: TextAlign, heading: bool, first: Option<usize>| {
-                            let lines = break_lines(items, align, full_len);
-                            let take = first.map_or(lines.len(), |n| n.min(lines.len()));
-                            lines
-                                .iter()
-                                .take(take)
-                                .map(|l| {
-                                    let a = line_cross_advance(l, pitch);
-                                    if heading {
-                                        (a / pitch).ceil() * pitch
-                                    } else {
-                                        a
-                                    }
-                                })
-                                .sum::<f32>()
-                        };
+                    let block_cross = |items: &[Item],
+                                       align: TextAlign,
+                                       bs: &BreakStyle,
+                                       heading: bool,
+                                       first: Option<usize>| {
+                        let lines = break_lines_styled(items, align, full_len, bs);
+                        let take = first.map_or(lines.len(), |n| n.min(lines.len()));
+                        lines
+                            .iter()
+                            .take(take)
+                            .map(|l| {
+                                let a = line_cross_advance(l, pitch);
+                                if heading {
+                                    (a / pitch).ceil() * pitch
+                                } else {
+                                    a
+                                }
+                            })
+                            .sum::<f32>()
+                    };
                     // 先頭の行が入らないブロックは、これまでどおり行ごとの改ページに任せる
                     // （ここで送ると、ブロックの上の余白の扱いが変わる）。入るのに後ろが入らない
                     // ときだけ、取り残しとして送る。
                     let pad_first = box_style
                         .as_deref()
                         .map_or(0.0, |st| box_insets(st, vertical).2);
-                    let first_fits =
-                        block_cross(items, *align, *heading, Some(1)) + pad_first + cursor
-                            <= cross_full + 0.5;
-                    let mut needed = block_cross(items, *align, *heading, None) + *block_after;
+                    let first_fits = block_cross(items, *align, break_style, *heading, Some(1))
+                        + pad_first
+                        + cursor
+                        <= cross_full + 0.5;
+                    let mut needed =
+                        block_cross(items, *align, break_style, *heading, None) + *block_after;
                     let mut j = seg_idx;
                     // 次が同じ指定の見出しなら、さらに次まで続けて見る。
                     while let Some(Segment::Text {
                         items: next_items,
                         align: next_align,
+                        break_style: next_break,
                         table_row: false,
                         columns: None,
                         text_float: None,
@@ -8374,14 +8428,20 @@ fn layout_chapters_inner(
                     {
                         needed += *next_before;
                         if *next_avoid {
-                            needed += block_cross(next_items, *next_align, *next_heading, None)
-                                + *next_after;
+                            needed += block_cross(
+                                next_items,
+                                *next_align,
+                                next_break,
+                                *next_heading,
+                                None,
+                            ) + *next_after;
                             j += 1;
                             continue;
                         }
                         needed += block_cross(
                             next_items,
                             *next_align,
+                            next_break,
                             *next_heading,
                             Some((*next_orphans).max(1)),
                         );
@@ -8403,7 +8463,7 @@ fn layout_chapters_inner(
                 if cursor > 0.0 && columns.is_none() && (*orphans > 1 || *widows > 1) {
                     let full_len = if vertical { text_h } else { text_w };
                     let cross_full = if vertical { text_w } else { text_h };
-                    let total = break_lines(items, *align, full_len).len();
+                    let total = break_lines_styled(items, *align, full_len, break_style).len();
                     let fitting = ((cross_full - cursor) / pitch).floor() as usize;
                     let orphan_violation = total > fitting && fitting < *orphans;
                     let widow_violation =
@@ -8453,7 +8513,7 @@ fn layout_chapters_inner(
                         })
                         .clamp(10.0, settings.page_width);
                     let content_w = (box_w - pad_is - pad_ie).max(10.0);
-                    let lines = break_lines_styled(items, *align, content_w, Some(st));
+                    let lines = break_lines_styled(items, *align, content_w, break_style);
                     let box_h = st
                         .height
                         .unwrap_or(lines.len() as f32 * pitch + pad_cs + pad_ce)
@@ -8555,7 +8615,7 @@ fn layout_chapters_inner(
                         }
                         None => None,
                     };
-                    let mut breaker = LineBreaker::with_align(items, *align);
+                    let mut breaker = LineBreaker::with_style(items, *align, break_style);
                     let mut lines: Vec<Line> = Vec::new();
                     loop {
                         let max_len = match intrusion {
@@ -8767,7 +8827,7 @@ fn layout_chapters_inner(
                     let mut frags: Vec<Frag> = Vec::new();
                     let mut frag: Option<Frag> = None;
                     let full_len = (if vertical { text_h } else { text_w }) - pad_is - pad_ie;
-                    let mut breaker = LineBreaker::with_style(items, *align, style_ref);
+                    let mut breaker = LineBreaker::with_style(items, *align, break_style);
                     let mut first_line_pending = first_line.is_some();
                     // float の箱を置く。後ろの箱の 1 行目と同じページに置くので、入らなければ、
                     // 両方を次のページの頭へ送る。
@@ -8784,7 +8844,7 @@ fn layout_chapters_inner(
                             .map_or(0.0, |st| box_insets(st, vertical).2);
                         let probe_len = (full_len - *hanging - inset_start - inset_end).max(10.0);
                         let first_advance = {
-                            let mut probe = LineBreaker::with_style(items, *align, style_ref);
+                            let mut probe = LineBreaker::with_style(items, *align, break_style);
                             probe.next_line(probe_len).map_or(0.0, |l| {
                                 let a = line_cross_advance(&l, pitch);
                                 if *heading {
