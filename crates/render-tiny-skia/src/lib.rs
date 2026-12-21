@@ -1325,6 +1325,11 @@ fn apply_backdrop_filter(
     }
 }
 
+// 時間を比で確かめる道具は、kumihan の単体テストと同じファイルを使う。
+#[cfg(test)]
+#[path = "../../kumihan/src/test_scaling.rs"]
+mod test_scaling;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1447,19 +1452,25 @@ mod tests {
 
     #[test]
     fn a_huge_radius_costs_no_more_than_a_small_one() {
-        // 2000 × 2000 with a radius of 1000: 4 Mpx × 1000 steps if every window were added up again
+        // 2000 × 2000 with a radius of 1000: 4 Mpx × 1000 steps if every window were added up again.
+        // 決まった秒数ではなく、同じ画像を半径 10 でぼかした時間との比で確かめる。
         let (w, h) = (2000usize, 2000usize);
-        let mut image = vec![[0u8, 0, 0, 255]; w * h];
-        image[w * h / 2] = [255, 255, 255, 255];
-        let start = std::time::Instant::now();
-        box_blur(&mut image, w, h, 1000);
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(20),
-            "{:?}",
-            start.elapsed()
+        let blur = |radius: usize| {
+            let mut image = vec![[0u8, 0, 0, 255]; w * h];
+            image[w * h / 2] = [255, 255, 255, 255];
+            let start = std::time::Instant::now();
+            box_blur(&mut image, w, h, radius);
+            let took = start.elapsed();
+            // the picture is opaque, and stays so
+            assert!(image.iter().all(|p| p[3] == 255));
+            took
+        };
+        crate::test_scaling::assert_within_factor(
+            "radius 1000 against radius 10",
+            4.0,
+            || blur(1000),
+            || blur(10),
         );
-        // the picture is opaque, and stays so
-        assert!(image.iter().all(|p| p[3] == 255));
     }
 
     /// 縦書きの本の 1 章を、テスト用のフォントだけで組む。

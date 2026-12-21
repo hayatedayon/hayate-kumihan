@@ -1517,11 +1517,26 @@ mod open_error_tests {
     use super::*;
     use std::io::Write;
 
-    fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+    /// 一時ファイル。テストが終わる（落ちたときも）と消す。
+    struct TempFile(std::path::PathBuf);
+
+    impl AsRef<std::path::Path> for TempFile {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn temp_file(name: &str, bytes: &[u8]) -> TempFile {
         let path =
             std::env::temp_dir().join(format!("hayate-native-test-{}-{name}", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
-        path
+        TempFile(path)
     }
 
     fn zip_with(entries: &[(&str, &str)]) -> Vec<u8> {
