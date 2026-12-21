@@ -184,6 +184,10 @@ enum Item {
         /// `ruby-overhang: none` forbids hanging into the
         /// neighbouring characters.
         overhang: bool,
+        /// How far the reading may hang over the character before and
+        /// after the base (kana and punctuation only), in px. Set by
+        /// `settle_ruby_hang` once the neighbours are known.
+        hang: [f32; 2],
     },
     /// 縦中横: glyphs set horizontally inside one cell of `cell` px.
     Tcy {
@@ -279,7 +283,12 @@ impl Item {
     fn advance(&self) -> f32 {
         match self {
             Item::Glyph(g) => g.advance,
-            Item::Ruby { base, .. } => base.iter().map(|g| g.advance).sum(),
+            Item::Ruby { base, rt, hang, .. } => {
+                let span: f32 = base.iter().map(|g| g.advance).sum();
+                let rt_total: f32 = rt.iter().map(|g| g.advance).sum();
+                let (before, after) = ruby_padding(span, rt_total, *hang);
+                before + span + after
+            }
             Item::Tcy { cell, .. } => *cell,
             Item::Sideways(glyphs) => glyphs.iter().map(|g| g.advance).sum(),
             Item::VerticalRun(glyphs) => glyphs.iter().map(|g| g.font_size).fold(0.0, f32::max),
@@ -3319,6 +3328,7 @@ fn chapter_segments(
         });
         let mut flushed = 0usize;
         let mut flush_text = |segments: &mut Vec<Segment>, items: &mut Vec<Item>| {
+            settle_ruby_hang(items);
             // Indent/margin alone (e.g. before a floated image)
             // must not consume a column.
             let meaningful = items.iter().any(|i| {
@@ -3854,6 +3864,7 @@ fn chapter_segments(
                         rt: rt_glyphs,
                         left: style.ruby_under,
                         overhang: style.ruby_overhang != RubyOverhang::None,
+                        hang: [0.0; 2],
                     });
                 }
                 Inline::Math {
@@ -4362,6 +4373,7 @@ impl<'a> LineBreaker<'a> {
                     rt,
                     left,
                     overhang,
+                    hang,
                 } = item
                 {
                     if base.len() >= 2 {
@@ -4378,12 +4390,14 @@ impl<'a> LineBreaker<'a> {
                                 rt: rt[..rt_fit.min(rt.len())].to_vec(),
                                 left: *left,
                                 overhang: *overhang,
+                                hang: [hang[0], 0.0],
                             };
                             let tail = Item::Ruby {
                                 base: base[fit..].to_vec(),
                                 rt: rt[rt_fit.min(rt.len())..].to_vec(),
                                 left: *left,
                                 overhang: *overhang,
+                                hang: [0.0, hang[1]],
                             };
                             line.push(head);
                             self.pos += 1;
@@ -4611,18 +4625,72 @@ fn line_cross_advance(line: &Line, pitch: f32) -> f32 {
     pitch.max(line_max_font(line) * 1.35)
 }
 
-/// Ruby reading step along the base span. Readings shorter
-/// than the base spread evenly over it; longer readings may
-/// overhang the neighbouring characters by at most half a
-/// base character on each side (JIS X 4051 ruby overhang),
-/// compressing the step beyond that instead of colliding
-/// with the text before/after.
-fn ruby_step(span: f32, rt_total: f32, count: usize, base_size: f32, overhang: bool) -> f32 {
+/// Ruby reading step along the base span. A reading no longer than
+/// the base spreads evenly over it (mono / group ruby). A longer one
+/// keeps its natural step: the item grows by `ruby_padding` instead of
+/// compressing the reading or laying it over the neighbours.
+fn ruby_step(span: f32, rt_total: f32, count: usize) -> f32 {
     let n = count.max(1) as f32;
-    if rt_total <= span || !overhang {
+    if rt_total <= span {
         span / n
     } else {
-        (rt_total.min(span + base_size)) / n
+        rt_total / n
+    }
+}
+
+/// Space added before and after a ruby base whose reading is longer
+/// than the base. The excess splits evenly on both sides; the part of
+/// each half that fits in `hang` (the neighbouring kana or
+/// punctuation) is not added, because the reading hangs over it.
+fn ruby_padding(span: f32, rt_total: f32, hang: [f32; 2]) -> (f32, f32) {
+    let half = ((rt_total - span) / 2.0).max(0.0);
+    (half - hang[0].min(half), half - hang[1].min(half))
+}
+
+/// A character a ruby reading may hang over: kana and the
+/// punctuation of the Japanese text around it. Kanji, and the readings
+/// of other ruby, are never covered.
+fn ruby_hang_char(c: char) -> bool {
+    matches!(c,
+        '\u{3041}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}' | '\u{FF66}'..='\u{FF9F}'
+        | '\u{3001}'..='\u{3003}' | '\u{3008}'..='\u{3011}' | '\u{3014}'..='\u{301F}'
+        | '\u{FF01}'..='\u{FF0F}' | '\u{FF1A}'..='\u{FF1F}')
+}
+
+/// Decide, for every ruby whose reading is longer than its base, how
+/// far it may hang over the item before and after. Only an adjacent
+/// kana or punctuation glyph takes the hang, at most half the base size
+/// and half that glyph (so two readings never meet over one glyph).
+fn settle_ruby_hang(items: &mut [Item]) {
+    for i in 0..items.len() {
+        let Item::Ruby {
+            base,
+            rt,
+            overhang: true,
+            ..
+        } = &items[i]
+        else {
+            continue;
+        };
+        let span: f32 = base.iter().map(|g| g.advance).sum();
+        let rt_total: f32 = rt.iter().map(|g| g.advance).sum();
+        if rt_total <= span {
+            continue;
+        }
+        let limit = base.first().map_or(0.0, |g| g.font_size) / 2.0;
+        let room = |item: Option<&Item>| match item {
+            Some(Item::Glyph(g)) if !g.annotation && ruby_hang_char(g.ch) => {
+                limit.min(g.advance / 2.0)
+            }
+            _ => 0.0,
+        };
+        let hang = [
+            room(i.checked_sub(1).and_then(|j| items.get(j))),
+            room(items.get(i + 1)),
+        ];
+        if let Item::Ruby { hang: slot, .. } = &mut items[i] {
+            *slot = hang;
+        }
     }
 }
 
@@ -4902,10 +4970,14 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
                 base,
                 rt,
                 left,
-                overhang,
+                hang,
+                ..
             } => {
                 let span: f32 = base.iter().map(|g| g.advance).sum();
                 let base_size = base.first().map(|g| g.font_size).unwrap_or(0.0);
+                let rt_total: f32 = rt.iter().map(|g| g.advance).sum();
+                let (pad_before, pad_after) = ruby_padding(span, rt_total, *hang);
+                y += pad_before;
                 let mut by = y;
                 for g in base {
                     decorate(
@@ -4936,9 +5008,8 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
                     ));
                     by += g.advance;
                 }
-                let rt_total: f32 = rt.iter().map(|g| g.advance).sum();
                 let n = rt.len().max(1) as f32;
-                let step = ruby_step(span, rt_total, rt.len(), base_size, *overhang);
+                let step = ruby_step(span, rt_total, rt.len());
                 let start_y = y + (span - step * n) / 2.0;
                 let rt_size = rt.first().map(|g| g.font_size).unwrap_or(0.0);
                 let rt_x = if *left {
@@ -4957,7 +5028,7 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
                         rotate_in_vertical(g.ch),
                     ));
                 }
-                y += span;
+                y += span + pad_after;
             }
             Item::Tcy { glyphs, cell } => {
                 let total: f32 = glyphs.iter().map(|g| g.advance).sum();
@@ -5212,10 +5283,14 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, margin: f32, pitch: f32, m
                 base,
                 rt,
                 left,
-                overhang,
+                hang,
+                ..
             } => {
                 let span: f32 = base.iter().map(|g| g.advance).sum();
                 let base_size = base.first().map(|g| g.font_size).unwrap_or(0.0);
+                let rt_total: f32 = rt.iter().map(|g| g.advance).sum();
+                let (pad_before, pad_after) = ruby_padding(span, rt_total, *hang);
+                x += pad_before;
                 let gy = y_top + pitch - base_size - pitch * 0.12;
                 let mut bx = x;
                 for g in base {
@@ -5225,10 +5300,9 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, margin: f32, pitch: f32, m
                         .push(placement(g, bx, gy, g.advance, g.font_size, false));
                     bx += g.advance;
                 }
-                let rt_total: f32 = rt.iter().map(|g| g.advance).sum();
                 let rt_size = rt.first().map(|g| g.font_size).unwrap_or(0.0);
                 let n = rt.len().max(1) as f32;
-                let step = ruby_step(span, rt_total, rt.len(), base_size, *overhang);
+                let step = ruby_step(span, rt_total, rt.len());
                 let mut rx = x + (span - step * n) / 2.0;
                 let ry = if *left {
                     gy + base_size + decoration_gap(base_size)
@@ -5241,7 +5315,7 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, margin: f32, pitch: f32, m
                         .push(placement(g, gx, ry, g.advance, g.font_size, false));
                     rx += step;
                 }
-                x += span;
+                x += span + pad_after;
             }
             Item::Tcy { glyphs, .. } => {
                 for g in glyphs {

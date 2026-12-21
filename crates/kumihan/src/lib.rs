@@ -181,6 +181,8 @@ mod package;
 #[cfg(feature = "pdf")]
 mod pdf;
 pub mod reading;
+#[cfg(test)]
+mod ruby_overhang_tests;
 pub mod search;
 mod session;
 #[cfg(test)]
