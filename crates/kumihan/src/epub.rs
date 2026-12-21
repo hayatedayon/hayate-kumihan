@@ -295,21 +295,56 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
         // CSS の合計。どちらも上限を超えたら、それ以降の章は本全体の CSS だけで組む。
         let mut linked_css_bytes = 0usize;
         let mut chapter_css_bytes = 0usize;
-        for chapter in &chapters {
+        // 同じ参照の並びを持つ章は、つないだ CSS も同じになる。全部の章が同じ大きな CSS を
+        // `<link>` する本で、章ごとに読み直し・つなぎ直し・空白の除去を繰り返さないよう、
+        // 1 度つないだ結果を覚えておく。
+        let mut joined_cache: HashMap<(Option<String>, Vec<ChapterStyleRef>), JoinedChapterCss> =
+            HashMap::new();
+        for (chapter_index, chapter) in chapters.iter().enumerate() {
             let refs = chapter_style_refs(&chapter.xhtml);
             if refs.is_empty() || chapter_css_bytes >= MAX_TOTAL_CHAPTER_CSS_BYTES {
                 chapter_css.push(None);
                 continue;
             }
+            // 相対の指し先は章のあるフォルダから解く。`<style>` の中の `@import` は、
+            // 読み込みの循環を見分けるために章のファイル名そのものも使う。
+            let scope = if refs.iter().any(|r| matches!(r, ChapterStyleRef::Inline(_))) {
+                Some(chapter.href.clone())
+            } else {
+                chapter
+                    .href
+                    .rfind('/')
+                    .map(|pos| chapter.href[..pos].to_string())
+            };
+            let cache_key = (scope, refs);
+            if let Some(known) = joined_cache.get(&cache_key) {
+                if known.vertical {
+                    vertical = true;
+                }
+                match known.source {
+                    Some(source)
+                        if chapter_css_bytes.saturating_add(known.len)
+                            <= MAX_TOTAL_CHAPTER_CSS_BYTES =>
+                    {
+                        chapter_css_bytes += known.len;
+                        let copy = chapter_css[source].clone();
+                        chapter_css.push(copy);
+                    }
+                    _ => chapter_css.push(None),
+                }
+                continue;
+            }
+            let refs = &cache_key.1;
             let mut joined = String::new();
             for style_ref in refs {
                 let (css_text, base_href, media) = match style_ref {
-                    ChapterStyleRef::Inline(css) => (css, chapter.href.clone(), None),
+                    ChapterStyleRef::Inline(css) => (css.clone(), chapter.href.clone(), None),
                     ChapterStyleRef::Link { href, media } => {
                         if href.contains("://") {
                             continue;
                         }
-                        let full = resolve(&chapter.href, &href);
+                        let media = media.clone();
+                        let full = resolve(&chapter.href, href);
                         let text = load_linked_sheet(
                             &mut zip,
                             &mut raw_cache,
@@ -350,18 +385,36 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
                 }
             }
             let squashed: String = joined.chars().filter(|c| !c.is_whitespace()).collect();
-            if squashed.contains("writing-mode:vertical")
-                || squashed.contains("-epub-writing-mode:vertical")
-            {
+            let squashed_vertical = squashed.contains("writing-mode:vertical")
+                || squashed.contains("-epub-writing-mode:vertical");
+            if squashed_vertical {
                 vertical = true;
             }
+            let len = joined.len();
+            let vertical_here = squashed_vertical;
             // 章ごとの写しは章の数だけ持つので、合計が上限を超える章は持たない。
-            if chapter_css_bytes.saturating_add(joined.len()) > MAX_TOTAL_CHAPTER_CSS_BYTES {
+            if chapter_css_bytes.saturating_add(len) > MAX_TOTAL_CHAPTER_CSS_BYTES {
                 chapter_css.push(None);
+                joined_cache.insert(
+                    cache_key,
+                    JoinedChapterCss {
+                        len,
+                        vertical: vertical_here,
+                        source: None,
+                    },
+                );
                 continue;
             }
-            chapter_css_bytes += joined.len();
+            chapter_css_bytes += len;
             chapter_css.push(Some(joined));
+            joined_cache.insert(
+                cache_key,
+                JoinedChapterCss {
+                    len,
+                    vertical: vertical_here,
+                    source: Some(chapter_index),
+                },
+            );
         }
     }
 
@@ -836,9 +889,20 @@ fn load_media_overlays<R: Read + Seek>(
 
 /// One stylesheet reference inside a content document, in
 /// document order.
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum ChapterStyleRef {
     Link { href: String, media: Option<String> },
     Inline(String),
+}
+
+/// 章の参照の並びをつないだ結果のうち、同じ並びの章が使い回す分。
+struct JoinedChapterCss {
+    /// つないだ CSS のバイト数。
+    len: usize,
+    /// `writing-mode: vertical` を含むか。
+    vertical: bool,
+    /// つないだ CSS を持つ章の番号。上限で持てなかったときは `None`。
+    source: Option<usize>,
 }
 
 /// Stylesheets a chapter declares for itself: `<link
@@ -3129,6 +3193,30 @@ mod chapter_css_tests {
             bytes <= 64 * 1024 * 1024 + 16,
             "{bytes} バイトの写しを持った"
         );
+    }
+
+    #[test]
+    fn chapters_that_share_a_sheet_get_the_same_copy_until_the_budget_runs_out() {
+        // 15 MiB の CSS を 40 の章が `<link>` する。合計の上限は 64 MiB なので、持てるのは先頭の
+        // 4 章（60 MiB）で、5 章目からは本全体の CSS で組む。使い回しても、持つ章と持たない章、
+        // 縦書きの検出は、章ごとにつないだときと同じになる。
+        let mut sheet = b"p { writing-mode: vertical-rl; } /*".to_vec();
+        sheet.resize(15 * 1024 * 1024, b'a');
+        sheet.extend_from_slice(b"*/");
+        let path = epub_where_every_chapter_links_one_sheet("chapter-css-shared.epub", 40, sheet);
+        let book = crate::open(&path).expect("開ける");
+        std::fs::remove_file(&path).ok();
+        assert_eq!(book.chapter_css.len(), 40);
+        let held: Vec<usize> = book
+            .chapter_css
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.is_some())
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(held, vec![0, 1, 2, 3]);
+        assert_eq!(book.chapter_css[0], book.chapter_css[3]);
+        assert!(book.vertical, "縦書きの指定は、持たない章でも見つかる");
     }
 
     #[test]
