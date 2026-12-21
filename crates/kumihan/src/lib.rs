@@ -165,6 +165,8 @@ pub mod formats;
 mod heading_break_tests;
 mod html;
 mod image;
+#[cfg(test)]
+mod justify_default_tests;
 #[cfg(feature = "kfx")]
 mod kfx;
 mod layout;

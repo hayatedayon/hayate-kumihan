@@ -3355,6 +3355,7 @@ fn chapter_segments(
                         match block_style.text_align {
                             TextAlign::Start if !vertical => TextAlign::End,
                             TextAlign::End if !vertical => TextAlign::Start,
+                            TextAlign::Justify if !vertical => TextAlign::JustifyLastEnd,
                             other => other,
                         }
                     } else {
@@ -4274,7 +4275,10 @@ impl<'a> LineBreaker<'a> {
 
     fn finish(&mut self, items: Vec<Item>, ends_paragraph: bool) -> Line {
         let align = if ends_paragraph {
-            self.align_last.unwrap_or(self.align)
+            self.align_last.unwrap_or(match self.align {
+                TextAlign::JustifyLastEnd => TextAlign::End,
+                other => other,
+            })
         } else {
             self.align
         };
@@ -4544,7 +4548,7 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Vec<f32>,
         TextAlign::Start => (0.0, zero, 0.0),
         TextAlign::End => (slack, zero, 0.0),
         TextAlign::Center => (slack / 2.0, zero, 0.0),
-        TextAlign::Justify => {
+        TextAlign::Justify | TextAlign::JustifyLastEnd => {
             if line.ends_paragraph || line.items.len() < 2 || len < max_len * 0.5 {
                 (0.0, zero, 0.0)
             } else {

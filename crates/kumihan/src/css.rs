@@ -438,6 +438,10 @@ pub enum TextAlign {
     End,
     Center,
     Justify,
+    /// 内部の値。右から左の横組みで両端揃えにするとき、最後の行を右の端（行頭側）に寄せる。
+    /// CSS の値としては書けず、`layout.rs` が `Justify` から作る。
+    #[doc(hidden)]
+    JustifyLastEnd,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1420,7 +1424,7 @@ impl Default for ComputedStyle {
             inline_start_indent: 0.0,
             ruby_under: false,
             line_height: None,
-            text_align: TextAlign::Start,
+            text_align: TextAlign::Justify,
             text_combine_upright: false,
             text_combine_max_digits: None,
             text_emphasis: false,
@@ -1629,7 +1633,7 @@ dfn, cite { font-style: italic; }
 abbr { text-decoration: underline; }
 figcaption, caption { font-size: 0.9em; text-align: center; }
 summary { font-weight: bold; }
-pre { white-space: pre-wrap; font-family: monospace; }
+pre { white-space: pre-wrap; font-family: monospace; text-align: start; }
 hr { border-top: 1px solid; }
 blockquote { margin-left: 1em; margin-right: 1em; }
 sub { font-size: 0.7em; vertical-align: sub; }
