@@ -1,0 +1,31 @@
+# cargo-fuzz の的。CI では回さず、手元で回す（手順は CONTRIBUTING.md の「fuzz」）。
+# ワークスペースの外に置き、本体のビルドと依存の検査には入れない。
+[package]
+name = "hayate-kumihan-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+hayate-kumihan = { path = "..", features = ["full"] }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "open_bytes"
+path = "fuzz_targets/open_bytes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "layout_html"
+path = "fuzz_targets/layout_html.rs"
+test = false
+doc = false
+bench = false

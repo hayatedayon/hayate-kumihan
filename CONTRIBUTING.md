@@ -118,6 +118,18 @@ The secret scan and the workflow lint use the same tools as CI, installed from t
 
 The synthetic books are made by `tools/verify/src/synth.rs`; write them out as EPUBs with `cargo run -p hayate-kumihan-verify -- synth <folder>` and view them with `hayate-kumihan-cli`. After adding characters to a book, run `cargo run -p hayate-kumihan-verify -- missing-chars` to check that the test font has them.
 
+組版を変えないはずの変更では、`cargo run -p hayate-kumihan-verify -- firstdiff <前の実行ファイル> <後の実行ファイル> <本のファイル>` が同じ本を両方で組んで、最初に違う項目を出します。
+
+For a change that should not alter typesetting, `cargo run -p hayate-kumihan-verify -- firstdiff <before-executable> <after-executable> <book-file>` typesets the same book with both and prints the first item that differs.
+
+### fuzz
+
+`crates/kumihan/fuzz/` に cargo-fuzz の的が 2 つ（`open_bytes` と `layout_html`）あり、CI では動かしません。
+手元では nightly の Rust と cargo-fuzz を入れ、`crates/kumihan` で `cargo +nightly fuzz run open_bytes`（もう 1 つは `layout_html`）を動かします。
+落ちた入力は `crates/kumihan/fuzz/artifacts/` に残るので、小さなテストにしてから直します。
+
+`crates/kumihan/fuzz/` holds two cargo-fuzz targets (`open_bytes` and `layout_html`); CI does not run them. Locally, install nightly Rust and cargo-fuzz, and run `cargo +nightly fuzz run open_bytes` (or `layout_html`) in `crates/kumihan`. An input that crashes a target is kept in `crates/kumihan/fuzz/artifacts/`; turn it into a small test, then fix the bug.
+
 ## 構成 / Layout
 
 Cargo のワークスペースで、3 つのクレートと、見本をつくるツールがあります。

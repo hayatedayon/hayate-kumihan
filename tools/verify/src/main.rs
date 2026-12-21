@@ -17,6 +17,8 @@
 //! verify makescroll <dir>  スクロール表示の確かめに使う合成の本を <dir> に書く（`VERIFY_LAYOUT=flow`・`stacked` で組む）
 //! verify pagedetail <本のファイル名> <章:開始,...> <out.txt>  指定したページの字を 1 行ずつ書く
 //! verify baseline check|update|list  リポジトリの中の合成の本の基準を比べる・書き直す（`baseline.rs`）
+//! verify itemdump <本> [out]  1 冊の表示リストを、項目ごとの行にして書く（`compare.rs`）
+//! verify firstdiff <前の実行ファイル> <後の実行ファイル> [本...]  同じ本を 2 つで組み、最初に違う項目を示す
 //! verify synth <dir>  基準に使う合成の本を <dir> に EPUB で書く（目で見るため）
 //! verify synth-chars  合成の本が使う字を書く
 //! verify missing-chars [字体]  合成の本が使う字のうち、字体（既定はテスト用の字体）に無い字を書く
@@ -24,6 +26,7 @@
 
 mod baseline;
 mod chars;
+mod compare;
 mod synth;
 
 use std::cell::RefCell;
@@ -1212,6 +1215,12 @@ fn main() {
         Some("makefixed") => make_fixed(Path::new(arg(2))),
         Some("pagedetail") => pagedetail(arg(2), arg(3), Path::new(arg(4))),
         Some("baseline") => baseline::run(&args[2..]),
+        Some("itemdump") => compare::itemdump(arg(2), args.get(3).map(Path::new)),
+        Some("firstdiff") => {
+            if !compare::firstdiff(arg(2), arg(3), &args[4.min(args.len())..]) {
+                std::process::exit(1);
+            }
+        }
         Some("synth") => synth::write_all(Path::new(arg(2))),
         Some("synth-chars") => chars::print_used(),
         Some("missing-chars") => chars::print_missing(args.get(2).map(String::as_str)),
@@ -1220,7 +1229,7 @@ fn main() {
 }
 
 fn usage() -> ! {
-    eprintln!("使い方: verify [--font-names] <snapshot DIR | compare DIR | pagesum OUT | pixsum OUT | makefixed DIR | makescroll DIR | pagedetail 本 章:開始,... OUT | baseline check/update/list | synth DIR | synth-chars | missing-chars [字体]>（本の場所は VERIFY_BOOKS）");
+    eprintln!("使い方: verify [--font-names] <snapshot DIR | compare DIR | pagesum OUT | pixsum OUT | makefixed DIR | makescroll DIR | pagedetail 本 章:開始,... OUT | baseline check/update/list | itemdump 本 [OUT] | firstdiff 前の実行ファイル 後の実行ファイル [本...] | synth DIR | synth-chars | missing-chars [字体]>（本の場所は VERIFY_BOOKS）");
     std::process::exit(2);
 }
 
