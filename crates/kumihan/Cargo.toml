@@ -71,7 +71,7 @@ lopdf = { version = "0.48", default-features = false, optional = true }
 # 7z archive reading for CB7 comics (Apache-2.0, pure Rust).
 # No zstd/bzip2 features: those pull in C libraries, and CB7
 # archives in practice use LZMA/LZMA2/Copy.
-sevenz-rust2 = { version = "0.27", default-features = false, optional = true }
+sevenz-rust2 = { version = "0.28", default-features = false, optional = true }
 
 [dev-dependencies]
 # tests/aozora_reader.rs reads the recorded Hayate Reader output and
