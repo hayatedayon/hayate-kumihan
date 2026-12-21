@@ -2,6 +2,7 @@
 //!
 //! 本の入った場所を環境変数 `VERIFY_BOOKS` で渡す。本は読むだけで、公開しない。
 //! `VERIFY_MODE` が `h` または `v` のときは、書字方向を固定する。
+//! `VERIFY_FONT` を渡すと、本文の字体の家族名をその名前にする（既定は `Noto Serif CJK JP`。`serif` や、無い名前を渡して、代わりの字体の道を通す）。
 //! `VERIFY_LAYOUT` が `flow`・`stacked` のときは章ごとのスクロール表示を、`fixed` のときは固定レイアウトの本を組む。
 //! 引数のどこかに `--font-names` を付けると、字体の番号の代わりに、字体の面が持つ実際の家族名・太さ・傾きを書く
 //! （字体を登録する順や入れ方が変わっても、絵が同じなら同じになる。内部の名前は書かない）。
@@ -19,6 +20,7 @@
 //! verify baseline check|update|list  リポジトリの中の合成の本の基準を比べる・書き直す（`baseline.rs`）
 //! verify itemdump <本> [out]  1 冊の表示リストを、項目ごとの行にして書く（`compare.rs`）
 //! verify firstdiff <前の実行ファイル> <後の実行ファイル> [本...]  同じ本を 2 つで組み、最初に違う項目を示す
+//! verify glyphimages  テスト用の字体で字形の画像と絵の画素の hash の表を書く（`glyphs.rs`。基準の `glyph-images.tsv` と同じ）
 //! verify synth <dir>  基準に使う合成の本を <dir> に EPUB で書く（目で見るため）
 //! verify synth-chars  合成の本が使う字を書く
 //! verify missing-chars [字体]  合成の本が使う字のうち、字体（既定はテスト用の字体）に無い字を書く
@@ -27,6 +29,7 @@
 mod baseline;
 mod chars;
 mod compare;
+mod glyphs;
 mod synth;
 
 use std::cell::RefCell;
@@ -99,7 +102,9 @@ pub(crate) fn base_settings(explicit_mode: Option<WritingMode>) -> LayoutSetting
     s.page_side = PageSide::Single;
     s.max_line_length = None;
     s.font_size = font_size;
-    s.font_family = "Noto Serif CJK JP".to_string();
+    // `VERIFY_FONT`: 本文の字体の家族名（字体の設定の違いで基準を取り分けるため。基準の既定は下の名前）。
+    s.font_family =
+        std::env::var("VERIFY_FONT").unwrap_or_else(|_| "Noto Serif CJK JP".to_string());
     s.line_pitch = Some(pitch);
     s.ruby_scale = 0.5;
     s.ruby_visible = true;
@@ -239,12 +244,12 @@ thread_local! {
 
 thread_local! {
     /// `--font-names` で字体の名前を引くための、直近に組んだ本の字体と、引いた結果。
-    static FONT_NAMES: RefCell<Option<(Fonts, HashMap<FontId, String>)>> =
+    pub(crate) static FONT_NAMES: RefCell<Option<(Fonts, HashMap<FontId, String>)>> =
         const { RefCell::new(None) };
 }
 
 /// 字体の面の名前を `家族名/太さ/傾き` の形で返す。引けないときは `?` を返す。
-fn font_name(id: FontId) -> String {
+pub(crate) fn font_name(id: FontId) -> String {
     FONT_NAMES.with(|f| {
         let mut f = f.borrow_mut();
         let Some((fonts, cache)) = f.as_mut() else {
@@ -1221,6 +1226,13 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Some("glyphimages") => match glyphs::render_glyph_images() {
+            Ok(text) => print!("{text}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        },
         Some("synth") => synth::write_all(Path::new(arg(2))),
         Some("synth-chars") => chars::print_used(),
         Some("missing-chars") => chars::print_missing(args.get(2).map(String::as_str)),

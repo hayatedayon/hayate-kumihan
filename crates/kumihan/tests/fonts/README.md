@@ -28,3 +28,14 @@ pyftsubset HayateTestSerif.ttf --text='「」あ' --name-IDs=0,13,14 --no-hintin
     --layout-features=vert --output-file=sub.ttf
 python3 -I build_quotes.py sub.ttf .
 ```
+
+## Glyph-image test fonts
+
+`HayateTestColor.ttf` and `HayateTestVariable.ttf` are small fonts for the tests and the baseline of glyph images (`tools/verify`, `glyph-images.tsv`). Both are cut from `HayateTestSerif.ttf`, so they carry the same license (`OFL.txt`).
+
+- `HayateTestColor.ttf`: U+1F600 is a colour glyph (COLR version 0: a red circle under a translucent blue star, one CPAL palette). The glyphs of the other characters are the plain outlines of the test font.
+- `HayateTestVariable.ttf`: has a `wght` axis from 100 to 900 (default 400). The glyph outlines widen and flatten as the weight goes up, so a different weight draws different pixels.
+
+```sh
+python3 -I build_render.py HayateTestSerif.ttf .
+```

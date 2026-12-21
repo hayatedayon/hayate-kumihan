@@ -127,6 +127,9 @@ pub(crate) fn render_case(case: &Case) -> Result<String, String> {
     Ok(out)
 }
 
+/// 字形の画像と絵の基準のファイル名（拡張子を除く）。
+const GLYPH_IMAGES: &str = "glyph-images";
+
 fn case_path(name: &str) -> PathBuf {
     baseline_dir().join(format!("{name}.tsv"))
 }
@@ -153,6 +156,17 @@ pub(crate) fn update() -> Result<(), String> {
         }
         names.push(format!("{}.tsv", case.name));
     }
+    // 字形の画像と絵の基準（本ではないので、別に書く）。
+    let text = crate::glyphs::render_glyph_images().map_err(|e| format!("{GLYPH_IMAGES}: {e}"))?;
+    let path = case_path(GLYPH_IMAGES);
+    let old = fs::read_to_string(&path).ok().map(|t| normalize(&t));
+    if old.as_deref() != Some(text.as_str()) {
+        fs::write(&path, &text).map_err(|e| e.to_string())?;
+        println!("更新 {GLYPH_IMAGES}（{} 行）", text.lines().count());
+    } else {
+        println!("同じ {GLYPH_IMAGES}");
+    }
+    names.push(format!("{GLYPH_IMAGES}.tsv"));
     // 今は使わない本の基準を除く（自分で作った拡張子 .tsv のものだけ）。
     for entry in fs::read_dir(&dir).map_err(|e| e.to_string())?.flatten() {
         let file = entry.file_name().to_string_lossy().into_owned();
@@ -190,6 +204,39 @@ pub(crate) fn check() -> Result<(), String> {
         if let Some(diff) = diff_text(case.name, &normalize(&want), &got) {
             report.push_str(&diff);
         }
+    }
+    expected_files.push(format!("{GLYPH_IMAGES}.tsv"));
+    match crate::glyphs::render_glyph_images() {
+        Err(e) => {
+            let _ = writeln!(report, "ERR  {GLYPH_IMAGES}: {e}");
+        }
+        Ok(got) => match fs::read_to_string(case_path(GLYPH_IMAGES)) {
+            Err(_) => {
+                let _ = writeln!(report, "NEW  {GLYPH_IMAGES}: 基準のファイルが無い");
+            }
+            Ok(want) => {
+                let want = normalize(&want);
+                if want != got {
+                    let _ = writeln!(report, "DIFF {GLYPH_IMAGES}: 字形の画像か絵が変わった");
+                    for (w, g) in want
+                        .lines()
+                        .zip(got.lines())
+                        .filter(|(w, g)| w != g)
+                        .take(8)
+                    {
+                        let _ = writeln!(report, "    基準 {w}\n    今   {g}");
+                    }
+                    if want.lines().count() != got.lines().count() {
+                        let _ = writeln!(
+                            report,
+                            "    行数 基準={} 今={}",
+                            want.lines().count(),
+                            got.lines().count()
+                        );
+                    }
+                }
+            }
+        },
     }
     if let Ok(entries) = fs::read_dir(baseline_dir()) {
         for entry in entries.flatten() {
@@ -298,7 +345,7 @@ fn diff_text(name: &str, want: &str, got: &str) -> Option<String> {
 pub(crate) fn run(args: &[String]) {
     match args.first().map(String::as_str) {
         Some("check") => match check() {
-            Ok(()) => println!("基準と同じ（{} 冊）", cases().len()),
+            Ok(()) => println!("基準と同じ（{} 冊と字形の画像）", cases().len()),
             Err(report) => {
                 print!("{report}");
                 std::process::exit(1);

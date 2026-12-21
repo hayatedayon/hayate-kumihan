@@ -39,6 +39,8 @@ use std::sync::Arc;
 mod image_decode;
 mod math;
 mod shaper;
+#[cfg(test)]
+mod shaper_compare;
 mod svg;
 mod vertical_orientation;
 #[cfg(test)]

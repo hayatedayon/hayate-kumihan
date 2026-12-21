@@ -265,6 +265,25 @@ fn long_horizontal() -> Book {
     epub("横書きの長い本", css, &[body], &[], false)
 }
 
+/// 等幅（`monospace`）の指定が多い本。等幅の面を集める道と、欧文と和文が混ざる行を通す。
+fn monospace_mix() -> Book {
+    let css = "p { margin: 0 0 0.5em; }\npre, code { font-family: monospace; }\n.k { font-family: monospace, serif; font-weight: bold; }\n";
+    let body = format!(
+        r#"<p>{} <code>let x = 10;</code> と書いて、<code>fn main() {{}}</code> を見る。</p>
+<pre>fn add(a: i32, b: i32) -> i32 {{
+    a + b
+}}
+{}</pre>
+<p class="k">{} <code>abc_123</code></p>
+<p style="font-family: monospace">{} and 123 mixed.</p>"#,
+        prose(1, 0),
+        prose(1, 1),
+        prose(1, 2),
+        prose(1, 3),
+    );
+    epub("等幅の多い本", css, &[body], &[], false)
+}
+
 /// スクロール表示の合成の本。`z-index` の違う段落が章をまたいで並ぶ。
 pub(crate) fn scroll_book(paragraphs: usize) -> Book {
     let chapter = |tag: &str| {
@@ -305,6 +324,8 @@ pub(crate) fn cases() -> Vec<Case> {
         case("h-font-face", font_face(), LayoutKind::Pages, h),
         case("h-bidi", bidi(), LayoutKind::Pages, h),
         case("h-long", long_horizontal(), LayoutKind::Pages, h),
+        case("h-monospace", monospace_mix(), LayoutKind::Pages, h),
+        case("v-monospace", monospace_mix(), LayoutKind::Pages, v),
         Case {
             name: "fixed-layout",
             epub: synthetic_fixed_epub(),
@@ -337,6 +358,7 @@ pub(crate) fn used_chars() -> std::collections::BTreeSet<char> {
         font_face(),
         bidi(),
         long_horizontal(),
+        monospace_mix(),
     ];
     for book in &books {
         set.extend(book.text.chars());

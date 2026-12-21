@@ -206,6 +206,8 @@ mod settings_tests;
 pub mod speech;
 mod stats;
 #[cfg(test)]
+mod test_faces;
+#[cfg(test)]
 mod test_scaling;
 #[cfg(test)]
 mod test_scaling_check {
