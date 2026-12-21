@@ -1051,6 +1051,62 @@ impl Engine {
 /// expansion must be bounded before allocation, not after.
 const MAX_FONT_BYTES: usize = 64 * 1024 * 1024;
 
+/// WOFF2 の表の目録に書かれた、展開した表の長さの合計。展開に必要な大きさで、`None` は目録が
+/// 読めない（切れている・数が合わない）こと。変換した表（`glyf`・`loca`・`hmtx`）は変換後の長さで数える。
+fn woff2_uncompressed_size(data: &[u8]) -> Option<u64> {
+    /// UIntBase128: 1〜5 バイト。先頭の 0x80（無駄な 0）と 32 ビットを超える値は不正。
+    fn base128(data: &[u8], at: &mut usize) -> Option<u32> {
+        let mut value: u32 = 0;
+        for i in 0..5 {
+            let byte = *data.get(*at)?;
+            *at += 1;
+            if i == 0 && byte == 0x80 {
+                return None;
+            }
+            if value > (u32::MAX >> 7) {
+                return None;
+            }
+            value = (value << 7) | u32::from(byte & 0x7f);
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    }
+    if data.len() < 48 || !data.starts_with(b"wOF2") {
+        return None;
+    }
+    let tables = usize::from(u16::from_be_bytes([data[12], data[13]]));
+    let mut at = 48;
+    let mut total: u64 = 0;
+    for _ in 0..tables {
+        let flags = *data.get(at)?;
+        at += 1;
+        let tag_index = flags & 0x3f;
+        let version = flags >> 6;
+        let mut glyf_or_loca = tag_index == 10 || tag_index == 11;
+        if tag_index == 63 {
+            let tag = data.get(at..at + 4)?;
+            glyf_or_loca = tag == b"glyf" || tag == b"loca";
+            at += 4;
+        }
+        let original = base128(data, &mut at)?;
+        // `glyf`・`loca` は版 0 が変換あり、そのほかの表は版 0 が変換なし。
+        let transformed = if glyf_or_loca {
+            version == 0
+        } else {
+            version != 0
+        };
+        let stored = if transformed {
+            base128(data, &mut at)?
+        } else {
+            original
+        };
+        total = total.checked_add(u64::from(stored))?;
+    }
+    Some(total)
+}
+
 fn decode_woff2(data: &[u8]) -> Option<Vec<u8>> {
     // WOFF2 header: totalSfntSize at offset 16. Reject fonts
     // whose declared decompressed size exceeds the cap before
@@ -1059,6 +1115,12 @@ fn decode_woff2(data: &[u8]) -> Option<Vec<u8>> {
         .get(16..20)
         .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)?;
     if declared > MAX_FONT_BYTES {
+        return None;
+    }
+    // ヘッダーの申告（totalSfntSize）は信用できない。wuff が展開に使うのは、表の目録に書かれた
+    // 長さの合計で、その上限（128 MiB）はこちらの上限より大きい。目録の合計も先に確かめ、
+    // 上限を超える字体は、wuff が展開用の領域を確保する前に断る。
+    if woff2_uncompressed_size(data)? > MAX_FONT_BYTES as u64 {
         return None;
     }
     let out = std::panic::catch_unwind(|| wuff::decompress_woff2(data).ok())
@@ -5445,6 +5507,86 @@ mod security_tests {
             // 空の表だけなので、組み直せる（桁あふれで落ちないことを確かめる）。
             assert!(decode_woff(&data).is_some(), "{num_tables} tables");
         }
+    }
+
+    /// 表が 1 つだけの WOFF2 の頭。`directory` は表の目録の中身。
+    fn woff2_head(directory: &[u8], declared: u32) -> Vec<u8> {
+        let mut data = vec![0u8; 48];
+        data[0..4].copy_from_slice(b"wOF2");
+        data[12..14].copy_from_slice(&1u16.to_be_bytes());
+        data[16..20].copy_from_slice(&declared.to_be_bytes());
+        data.extend_from_slice(directory);
+        data
+    }
+
+    /// UIntBase128（上の桁から 7 ビットずつ）。
+    fn base128(mut value: u32) -> Vec<u8> {
+        let mut groups = vec![(value & 0x7f) as u8];
+        value >>= 7;
+        while value > 0 {
+            groups.push((value & 0x7f) as u8 | 0x80);
+            value >>= 7;
+        }
+        groups.reverse();
+        groups
+    }
+
+    #[test]
+    fn woff2_directory_lengths_are_added_up_the_way_the_decoder_does() {
+        // cmap（目録の番号 0）で変換なし: 元の長さがそのまま展開後の長さ。
+        let mut directory = vec![0u8];
+        directory.extend(base128(100 * 1024 * 1024));
+        assert_eq!(
+            woff2_uncompressed_size(&woff2_head(&directory, 1)),
+            Some(100 * 1024 * 1024)
+        );
+        // glyf（番号 10）は版 0 が変換ありで、変換後の長さを数える。版 3 は変換なし。
+        let mut directory = vec![10u8];
+        directory.extend(base128(5000));
+        directory.extend(base128(300));
+        assert_eq!(
+            woff2_uncompressed_size(&woff2_head(&directory, 1)),
+            Some(300)
+        );
+        let mut directory = vec![10u8 | 0xc0];
+        directory.extend(base128(5000));
+        assert_eq!(
+            woff2_uncompressed_size(&woff2_head(&directory, 1)),
+            Some(5000)
+        );
+        // hmtx（番号 3）は版 1 が変換あり。
+        let mut directory = vec![3u8 | 0x40];
+        directory.extend(base128(900));
+        directory.extend(base128(40));
+        assert_eq!(
+            woff2_uncompressed_size(&woff2_head(&directory, 1)),
+            Some(40)
+        );
+        // 目録が切れている、長さの表し方が不正（先頭の 0x80、6 バイト以上）は読めない。
+        assert_eq!(woff2_uncompressed_size(&woff2_head(&[0u8], 1)), None);
+        assert_eq!(
+            woff2_uncompressed_size(&woff2_head(&[0u8, 0x80, 1], 1)),
+            None
+        );
+        assert_eq!(
+            woff2_uncompressed_size(&woff2_head(&[0u8, 0xff, 0xff, 0xff, 0xff, 0xff, 1], 1)),
+            None
+        );
+    }
+
+    #[test]
+    fn woff2_whose_directory_asks_for_more_than_the_cap_is_rejected_whatever_the_header_says() {
+        // ヘッダーは小さな大きさを申告し、目録は上限を超える長さを書いている。圧縮率が妥当に見える
+        // 大きさまで中身を詰めても、展開の前に断る。
+        let mut directory = vec![0u8];
+        directory.extend(base128(MAX_FONT_BYTES as u32 + 1));
+        let mut data = woff2_head(&directory, 1000);
+        data.resize(2 * 1024 * 1024, 0);
+        assert_eq!(
+            woff2_uncompressed_size(&data),
+            Some(MAX_FONT_BYTES as u64 + 1)
+        );
+        assert!(decode_woff2(&data).is_none());
     }
 
     #[test]
