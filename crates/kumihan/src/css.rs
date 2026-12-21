@@ -20,6 +20,8 @@ use crate::html::ElemRef;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+mod valid;
+
 /// スタイルシートのセレクタが要求する要素間の関係（兄弟・子孫）。
 /// 組版前の XHTML 解析で不要な関係リスト構築を省くために使う。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -551,7 +553,8 @@ pub enum TrackSize {
 
 /// キーワード 1 つで決まるプロパティの値の型を作る。`parse` は小文字にして前後の空白を除いた
 /// キーワードを受け取り、知っているキーワードのどれでもなければ `Other` にする。
-/// 値が誤っていても、前の値に戻さずに `Other` を持つ（これまでの文字列と同じ扱い）。
+/// `Other` は、そのプロパティの文法にはあるが組版が使わない値を持つための値。文法にない値の宣言は
+/// `valid::is_valid` が入口で捨てるので、ここには届かない（前の有効な宣言が残る）。
 macro_rules! css_keywords {
     ($(#[$meta:meta])* $name:ident { $($variant:ident => $keyword:literal),+ $(,)? }) => {
         $(#[$meta])*
@@ -810,8 +813,8 @@ pub enum ElementWritingMode {
     SidewaysRl,
     /// `sideways-lr`。
     SidewaysLr,
-    /// 知らない値のうち、`vertical`・`sideways` で始まるもの。表の中の向きの判定
-    /// （`is_vertical`）だけが縦として扱う。
+    /// 以前は、知らない値のうち `vertical`・`sideways` で始まるものを持っていた。文法にない値は
+    /// 宣言ごと捨てるようになったので、CSS からは作られない。
     UnknownVertical,
     /// 上のどれでもない値。
     Other,
@@ -2627,6 +2630,10 @@ struct DeclEnv<'a> {
 /// 1 つの宣言（プロパティと、`var()` を解いて前後の空白を除いた値）を `style` へ反映する。
 /// どのプロパティも 1 つのまとまりの関数だけが受け持つので、並べる順は結果に関わらない。
 fn apply_declaration(style: &mut ComputedStyle, prop: &str, v: &str, env: &DeclEnv<'_>) {
+    // 読めない値の宣言は捨てて、前の有効な宣言を残す（CSS の決まり）。
+    if !valid::is_valid(prop, v, env.em, env.ctx) {
+        return;
+    }
     let _ = apply_font_declaration(style, prop, v, env)
         || apply_text_layout_declaration(style, prop, v, env)
         || apply_text_style_declaration(style, prop, v, env)
@@ -5832,7 +5839,11 @@ fn parse_weight(v: &str, parent: u16) -> u16 {
         "bold" => 700,
         "bolder" => (parent + 300).min(900),
         "lighter" => parent.saturating_sub(300).max(100),
-        other => other.parse::<u16>().unwrap_or(parent).clamp(100, 900),
+        other => other
+            .parse::<f32>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .map_or(parent, |n| n.round().clamp(100.0, 900.0) as u16),
     }
 }
 
@@ -8854,38 +8865,124 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_keyword_replaces_the_inherited_value_with_other() {
-        // 誤った値も、前の値に戻さずに持つ。これまで文字列で持っていたときと同じ。
+    fn an_unknown_keyword_drops_the_declaration_and_keeps_the_earlier_value() {
+        // 文法にない値の宣言は捨てる。前の有効な宣言（親の値や、同じ要素の前の宣言）が残る。
         let css = StyleSheet::parse(
             "div { line-break: strict; caption-side: bottom; font-kerning: none; }
              p { line-break: bogus; caption-side: nonsense; font-kerning: nonsense; }",
         );
         let path = vec![elem("body", None), elem("div", None), elem("p", None)];
         let style = css.resolve_path(&path, &ctx());
-        assert_eq!(style.line_break, LineBreak::Other);
-        assert_eq!(style.font_kerning, FontKerning::Other);
-        // `caption-side` は継承しないので、親の値は関わらない。
-        assert_eq!(style.caption_side, CaptionSide::Other);
-        let inherited = css.resolve_path(&path[..2], &ctx());
-        assert_eq!(inherited.line_break, LineBreak::Strict);
+        assert_eq!(style.line_break, LineBreak::Strict);
+        assert_eq!(style.font_kerning, FontKerning::None);
+        assert_eq!(style.caption_side, CaptionSide::Bottom);
+        let same = style_with("caption-side: bottom; caption-side: nonsense;");
+        assert_eq!(same.caption_side, CaptionSide::Bottom);
     }
 
     #[test]
-    fn writing_mode_keeps_the_difference_between_known_and_unknown_vertical_values() {
+    fn a_declaration_with_an_unknown_value_leaves_the_earlier_one_in_place() {
+        // 本の CSS が `white-space: pre-wrap` のあとに古い接頭辞つきの値を重ねる書き方。
+        let style = style_with("white-space: pre-wrap; white-space: -moz-pre-wrap;");
+        assert_eq!(style.white_space, WhiteSpace::PreWrap);
+        let style = style_with(
+            "text-align: center; text-align: -webkit-center;
+             text-transform: uppercase; text-transform: shout;
+             direction: rtl; direction: sideways;
+             word-break: break-all; word-break: bogus;
+             hyphens: none; hyphens: bogus;
+             hanging-punctuation: first; hanging-punctuation: bogus;
+             text-align-last: center; text-align-last: bogus;
+             text-wrap: nowrap; text-wrap: bogus;
+             font-style: italic; font-style: bogus;
+             font-weight: 700; font-weight: heavy;
+             font-stretch: condensed; font-stretch: bogus;
+             line-height: 2; line-height: tall;
+             word-spacing: 3px; word-spacing: wide;
+             vertical-align: super; vertical-align: bogus;
+             float: left; float: bogus;
+             clear: both; clear: bogus;
+             display: inline; display: -webkit-box;
+             position: relative; position: bogus;
+             visibility: hidden; visibility: bogus;
+             z-index: 5; z-index: front;
+             width: 50px; width: wide;
+             height: 20px; height: tall;
+             background-color: #ff0000; background-color: bogus;
+             text-orientation: upright; text-orientation: bogus;
+             ruby-position: under; ruby-position: bogus;
+             column-span: all; column-span: bogus;
+             page-break-before: always; page-break-before: bogus;
+             break-inside: avoid; break-inside: bogus;
+             flex-direction: column; flex-direction: bogus;
+             flex-wrap: wrap; flex-wrap: bogus;
+             border-collapse: collapse; border-collapse: bogus;
+             isolation: isolate; isolation: bogus;
+             outline-width: 4px; outline-width: bogus;",
+        );
+        assert_eq!(style.text_align, TextAlign::Center);
+        assert_eq!(style.text_transform, TextTransform::Uppercase);
+        assert!(style.direction_rtl);
+        assert!(style.break_all);
+        assert!(!style.hyphens);
+        assert!(style.hanging_punctuation);
+        assert_eq!(style.text_align_last, Some(TextAlign::Center));
+        assert_eq!(style.text_wrap, TextWrap::Nowrap);
+        assert!(style.italic);
+        assert_eq!(style.font_weight, 700);
+        assert_eq!(style.font_stretch, 75.0);
+        assert_eq!(style.line_height, Some(2.0));
+        assert_eq!(style.word_spacing, 3.0);
+        assert!(style.baseline_shift > 0.0);
+        assert_eq!(style.float, Float::Left);
+        assert_eq!(style.clear, Clear::Both);
+        assert_eq!(style.display, Display::Inline);
+        assert_eq!(style.position, Position::Relative);
+        assert!(style.visibility_hidden);
+        assert_eq!(style.z_index, 5);
+        assert_eq!(style.width, Some(50.0));
+        assert_eq!(style.height, Some(20.0));
+        assert_eq!(style.background_color, Some([255, 0, 0, 255]));
+        assert_eq!(style.text_orientation, Some(TextOrientation::Upright));
+        assert!(style.ruby_under);
+        assert!(style.column_span_all);
+        assert!(style.page_break_before);
+        assert!(style.break_inside_avoid);
+        assert_eq!(style.flex_direction, FlexDirection::Column);
+        assert!(style.flex_wrap);
+        assert!(style.border_collapse);
+        assert!(style.isolation);
+        assert_eq!(style.outline_width, 4.0);
+    }
+
+    #[test]
+    fn a_shorthand_with_an_unknown_word_is_dropped_as_a_whole() {
+        let style = style_with("border: 2px solid #000000; border: 5px bogus red;");
+        assert_eq!(style.border_widths, [2.0; 4]);
+        let style = style_with("border-style: dashed; border-style: solid wiggly;");
+        assert_eq!(style.border_styles[0], Some(LineStyle::Dashed));
+    }
+
+    #[test]
+    fn a_keyword_the_grammar_has_but_layout_does_not_use_is_kept_as_other() {
+        // `block-start` は `caption-side` の値だが、組版は上と下しか使わない。
+        let style = style_with("caption-side: bottom; caption-side: block-start;");
+        assert_eq!(style.caption_side, CaptionSide::Other);
+    }
+
+    #[test]
+    fn writing_mode_keeps_the_difference_between_known_and_other_values() {
         let known = style_with("writing-mode: vertical-rl;");
         assert_eq!(known.writing_mode, Some(ElementWritingMode::VerticalRl));
         assert!(known.writing_mode.is_some_and(|m| m.is_known_vertical()));
-        // 表の中の向きは `vertical` で始まる値を縦と見るが、要素の途中での切り替えは 4 つの値だけが起こす。
-        let unknown = style_with("writing-mode: vertical-foo;");
-        assert_eq!(
-            unknown.writing_mode,
-            Some(ElementWritingMode::UnknownVertical)
-        );
-        assert!(!unknown.writing_mode.is_some_and(|m| m.is_known_vertical()));
-        assert!(is_vertical_mode(unknown.writing_mode));
+        // 古い書き方の値は文法にあるが、組版は読み分けず `Other` として持つ。
         let other = style_with("writing-mode: lr-tb;");
         assert_eq!(other.writing_mode, Some(ElementWritingMode::Other));
         assert!(!is_vertical_mode(other.writing_mode));
+        // 文法にない値は捨てて、前の宣言を残す（`vertical` で始まっていても縦にしない）。
+        let unknown = style_with("writing-mode: vertical-rl; writing-mode: vertical-foo;");
+        assert_eq!(unknown.writing_mode, Some(ElementWritingMode::VerticalRl));
+        assert_eq!(style_with("writing-mode: vertical-foo;").writing_mode, None);
     }
 
     #[test]
@@ -8921,22 +9018,13 @@ mod tests {
     #[test]
     fn font_variant_values_become_feature_lists_in_written_order() {
         let style = style_with(
-            "font-variant-numeric: tabular-nums bogus lining-nums;
-             font-variant-ligatures: none contextual;
+            "font-variant-numeric: tabular-nums lining-nums;
+             font-variant-ligatures: no-common-ligatures contextual;
              font-variant-east-asian: jis90 ruby;
              font-variant-position: super;",
         );
         assert_eq!(style.font_variant_numeric, vec![("tnum", 1), ("lnum", 1)]);
-        assert_eq!(
-            style.font_variant_ligatures,
-            vec![
-                ("liga", 0),
-                ("clig", 0),
-                ("dlig", 0),
-                ("hlig", 0),
-                ("calt", 1)
-            ]
-        );
+        assert_eq!(style.font_variant_ligatures, vec![("liga", 0), ("calt", 1)]);
         assert_eq!(
             style.font_variant_east_asian,
             vec![("jp90", 1), ("ruby", 1)]
