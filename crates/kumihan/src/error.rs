@@ -25,7 +25,7 @@ pub enum ErrorKind {
     /// compiled in (the `pdf` and `cb7` features).
     Unsupported,
     /// The input exceeded a resource limit meant to protect the
-    /// host from hostile books (see `docs/security.md`).
+    /// host from hostile books (see `crates/kumihan/docs/security.md` in the repository).
     LimitExceeded,
     /// No font is available, so nothing can be laid out. Install a
     /// system font or load one with
@@ -48,7 +48,6 @@ pub enum ErrorKind {
 /// Use [`Error::kind`] to branch; `Display` gives a message that is
 /// meant for logs and for showing to a user as is.
 #[derive(Debug)]
-#[non_exhaustive]
 pub struct Error {
     kind: ErrorKind,
     detail: Detail,

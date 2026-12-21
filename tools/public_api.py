@@ -8,12 +8,16 @@
 import json,sys
 d=json.load(open(sys.argv[1]))
 idx=d['index']; paths=d['paths']
+# このクレートの型と同じ名前の外の型（`std::io::ErrorKind` など）は、名前だけだと取り違えるので、書かれたパスで出す。
+local_names={v['path'][-1] for v in paths.values() if v['crate_id']==0}
 def ty(t):
     if t is None: return '()'
     if 'primitive' in t: return t['primitive']
     if 'generic' in t: return t['generic']
     if 'resolved_path' in t:
         r=t['resolved_path']; n=r['path'].split('::')[-1]
+        p=paths.get(str(r['id']))
+        if p and p['crate_id']!=0 and n in local_names: n=r['path']
         a=r.get('args')
         if a and 'angle_bracketed' in a:
             xs=[]

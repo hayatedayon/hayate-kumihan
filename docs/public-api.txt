@@ -59,10 +59,10 @@ EngineBuilder | struct [non_exhaustive] | {  ..private }
     .build:fn(self: Self) -> Engine
 EngineStats | struct [non_exhaustive] | { user_fonts: usize, book_fonts: usize, glyph_cache_images: usize, glyph_cache_bytes: usize }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
-Error | struct [non_exhaustive] | {  ..private }
+Error | struct | {  ..private }
     traits: Debug, Display, Error, From
     .kind:fn(self: &Self) -> ErrorKind
-    .io_error_kind:fn(self: &Self) -> Option<ErrorKind>
+    .io_error_kind:fn(self: &Self) -> Option<std::io::ErrorKind>
     .new:fn<impl Into<String>>(kind: ErrorKind, message: impl Into) -> Self
 ErrorKind | enum [non_exhaustive] | { Io, Corrupt, Unsupported, LimitExceeded, NoFonts, Panicked, InvalidInput }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
@@ -187,7 +187,7 @@ RectPlacement | struct [non_exhaustive] | { rect: Rect, color: Color, corner_rad
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
     .new:fn(x: f32, y: f32, width: f32, height: f32, color: Color) -> Self
     .rounded:fn(self: Self, radius: f32) -> Self
-Result | type_alias | = Result<T, E>
+Result | type_alias | = std::result::Result<T, E>
 ScrollMode | enum [non_exhaustive] | { Flow, Stacked }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
 SearchHit | struct [non_exhaustive] | { position: BookPosition, char_len: usize, snippet: String }

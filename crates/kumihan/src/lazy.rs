@@ -8,8 +8,9 @@
 //! cost. Chapter XHTML and resources are then fetched one at
 //! a time with [`load_book_resource`] /
 //! [`BookInfo::load_chapter_xhtml`], each bounded. Full
-//! typesetting still goes through [`crate::open`], whose chapter
-//! cache already avoids re-shaping unchanged chapters.
+//! typesetting still goes through [`crate::open`] and a
+//! [`BookSession`](crate::BookSession), which lays the chapters out afresh
+//! each time it is asked.
 //!
 //! The package (container, OPF, manifest, spine, writing direction and the
 //! table of contents from the nav or the NCX) is read by the functions in
