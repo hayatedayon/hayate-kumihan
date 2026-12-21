@@ -161,6 +161,8 @@ mod error;
 pub mod fixed_layout;
 pub mod fonts;
 pub mod formats;
+#[cfg(test)]
+mod heading_break_tests;
 mod html;
 mod image;
 #[cfg(feature = "kfx")]

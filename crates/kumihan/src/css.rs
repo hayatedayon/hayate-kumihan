@@ -1209,6 +1209,9 @@ pub struct ComputedStyle {
     /// `page-break-before/after: always` / `break-*: page`.
     pub page_break_before: bool,
     pub page_break_after: bool,
+    /// `break-after: avoid` / `page-break-after: avoid`: keep this block on the
+    /// same page as the start of the next one. The UA sheet gives headings this.
+    pub break_after_avoid: bool,
     /// `break-inside: avoid` / `page-break-inside: avoid`.
     pub break_inside_avoid: bool,
     /// `direction: rtl`.
@@ -1448,6 +1451,7 @@ impl Default for ComputedStyle {
             list_style_type: None,
             page_break_before: false,
             page_break_after: false,
+            break_after_avoid: false,
             break_inside_avoid: false,
             direction_rtl: false,
             small_caps: false,
@@ -1606,6 +1610,7 @@ pub struct ResolveContext {
 }
 
 const UA_CSS: &str = "
+h1, h2, h3, h4, h5, h6, doctitle, covertitle, bridgehead { break-after: avoid; }
 h1, doctitle, covertitle { font-size: 1.5em; font-weight: bold; }
 bridgehead { font-size: 1.3em; font-weight: bold; }
 h2 { font-size: 1.3em; font-weight: bold; }
@@ -3769,6 +3774,7 @@ fn apply_positioning_declaration(
                 _ => None,
             };
             style.break_after_column = v == "column";
+            style.break_after_avoid = matches!(v.as_str(), "avoid" | "avoid-page");
         }
         "page-break-inside" | "break-inside" => {
             style.break_inside_avoid = v.eq_ignore_ascii_case("avoid");

@@ -405,6 +405,8 @@ enum Segment {
         radius: f32,
         /// `break-inside: avoid`.
         break_inside_avoid: bool,
+        /// `break-after: avoid`: keep this block with the start of the next one.
+        break_after_avoid: bool,
         /// `orphans` / `widows` for this block.
         orphans: usize,
         widows: usize,
@@ -3291,6 +3293,7 @@ fn chapter_segments(
                     heading: block.is_heading(),
                     radius: block_radius,
                     break_inside_avoid: block_style.break_inside_avoid,
+                    break_after_avoid: block_style.break_after_avoid,
                     orphans: block_style.orphans,
                     widows: block_style.widows,
                     container: container_tag.clone().map(|mut tag| {
@@ -7970,6 +7973,7 @@ fn layout_chapters_inner(
                 heading,
                 radius: _,
                 break_inside_avoid,
+                break_after_avoid,
                 orphans,
                 widows,
                 box_style,
@@ -8029,6 +8033,76 @@ fn layout_chapters_inner(
                     let lines = break_lines(items, *align, full_len);
                     let needed: f32 = lines.iter().map(|l| line_cross_advance(l, pitch)).sum();
                     if needed <= cross_full && cursor + needed > cross_full + 0.5 {
+                        floats.clear();
+                        line_no = 0;
+                        new_page(&mut pages, &mut page, &mut cursor);
+                    }
+                }
+                // break-after: avoid（見出しなど）: 次のブロックの先頭の行（orphans 行）が
+                // 同じページに入らないなら、このブロックごと次のページへ送る。
+                // 次が文字のブロックでないとき（画像・表・改ページ）は、確かめない。
+                if *break_after_avoid && cursor > 0.0 && columns.is_none() {
+                    let full_len = if vertical { text_h } else { text_w };
+                    let cross_full = if vertical { text_w } else { text_h };
+                    let block_cross =
+                        |items: &[Item], align: TextAlign, heading: bool, first: Option<usize>| {
+                            let lines = break_lines(items, align, full_len);
+                            let take = first.map_or(lines.len(), |n| n.min(lines.len()));
+                            lines
+                                .iter()
+                                .take(take)
+                                .map(|l| {
+                                    let a = line_cross_advance(l, pitch);
+                                    if heading {
+                                        (a / pitch).ceil() * pitch
+                                    } else {
+                                        a
+                                    }
+                                })
+                                .sum::<f32>()
+                        };
+                    // 先頭の行が入らないブロックは、これまでどおり行ごとの改ページに任せる
+                    // （ここで送ると、ブロックの上の余白の扱いが変わる）。入るのに後ろが入らない
+                    // ときだけ、取り残しとして送る。
+                    let pad_first = box_style
+                        .as_deref()
+                        .map_or(0.0, |st| box_insets(st, vertical).2);
+                    let first_fits =
+                        block_cross(items, *align, *heading, Some(1)) + pad_first + cursor
+                            <= cross_full + 0.5;
+                    let mut needed = block_cross(items, *align, *heading, None) + *block_after;
+                    let mut j = seg_idx;
+                    // 次が同じ指定の見出しなら、さらに次まで続けて見る。
+                    while let Some(Segment::Text {
+                        items: next_items,
+                        align: next_align,
+                        table_row: false,
+                        columns: None,
+                        text_float: None,
+                        heading: next_heading,
+                        block_before: next_before,
+                        block_after: next_after,
+                        break_after_avoid: next_avoid,
+                        orphans: next_orphans,
+                        ..
+                    }) = segments.get(j)
+                    {
+                        needed += *next_before;
+                        if *next_avoid {
+                            needed += block_cross(next_items, *next_align, *next_heading, None)
+                                + *next_after;
+                            j += 1;
+                            continue;
+                        }
+                        needed += block_cross(
+                            next_items,
+                            *next_align,
+                            *next_heading,
+                            Some((*next_orphans).max(1)),
+                        );
+                        break;
+                    }
+                    if first_fits && needed <= cross_full && cursor + needed > cross_full + 0.5 {
                         floats.clear();
                         line_no = 0;
                         new_page(&mut pages, &mut page, &mut cursor);
