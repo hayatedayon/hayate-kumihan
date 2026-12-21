@@ -35,7 +35,10 @@ pub enum ErrorKind {
     /// point and turned into this error.
     Panicked,
     /// An argument has a value that is never valid, such as a drawing scale
-    /// that is zero, negative, not a number or far outside the supported range.
+    /// that is zero, negative, not a number or far outside the supported range,
+    /// a number in [`LayoutSettings`](crate::LayoutSettings) that cannot be laid
+    /// out (see [`LayoutSettings::validate`](crate::LayoutSettings::validate)),
+    /// or a chapter index that is not a chapter of the book.
     InvalidInput,
 }
 

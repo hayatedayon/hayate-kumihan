@@ -177,6 +177,8 @@ mod pdf;
 pub mod reading;
 pub mod search;
 mod session;
+#[cfg(test)]
+mod settings_tests;
 pub mod speech;
 mod stats;
 #[cfg(test)]
@@ -354,6 +356,13 @@ pub enum ScrollMode {
 /// 45: half of each length of the earlier default (1200 x 1600, 42 and 90), so
 /// the proportions of the page and the number of characters in a line stay the
 /// same.
+///
+/// The numbers must be laid out as they are or be brought into a range: a
+/// number that is not a number, or a size that is not above zero, is an
+/// [`ErrorKind::InvalidInput`] error from every layout method of
+/// [`BookSession`], and a number outside its range is laid out as the nearest
+/// value of the range. [`LayoutSettings::validate`] checks the settings
+/// without laying anything out, and lists the ranges.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct LayoutSettings {
@@ -570,7 +579,172 @@ impl Default for LayoutSettings {
     }
 }
 
+/// 設定の欄の範囲（`LayoutSettings::validate` の doc の表と同じ）。
+const MIN_PAGE_SIDE: f32 = 64.0;
+const MAX_PAGE_SIDE: f32 = 16384.0;
+const MIN_FONT_SIZE: f32 = 4.0;
+const MAX_FONT_FAMILY_BYTES: usize = 1024;
+
+fn invalid_setting(field: &'static str, rule: &'static str) -> Error {
+    Error::new(ErrorKind::InvalidInput, format!("{field} {rule}"))
+}
+
 impl LayoutSettings {
+    /// Checks that every number in the settings can be laid out.
+    ///
+    /// Every method of [`BookSession`] that takes settings calls this first and
+    /// returns its error, so an application can call it as well to check
+    /// what a user typed before laying anything out.
+    ///
+    /// A value that is not a number (NaN) or is infinite is an
+    /// [`ErrorKind::InvalidInput`] error, as is a size that is zero or
+    /// negative (`page_width`, `page_height`, `font_size`, `ruby_scale`,
+    /// `line_pitch`, `max_line_length`), a negative margin, and a
+    /// `font_family` longer than 1,024 bytes.
+    ///
+    /// # Ranges
+    ///
+    /// A finite value outside its range is not an error: layout uses the
+    /// nearest value of the range, and the pages show it (a page of a
+    /// `page_width` of 10 has the width 64).
+    ///
+    /// | Field | Range |
+    /// |---|---|
+    /// | `page_width`, `page_height` | 64 to 16,384 |
+    /// | `margin` | 0 up to a third of the shorter side of the page |
+    /// | `margin_top`, `margin_bottom` | 0 up to a third of the page's height |
+    /// | `margin_left`, `margin_right` | 0 up to a third of the page's width |
+    /// | `font_size` | 4 up to the shorter side of the text area (the page without its margins) |
+    /// | `line_pitch` | 0.5 to 10 times the font size |
+    /// | `ruby_scale` | 0.2 to 1 |
+    /// | `letter_spacing` | -0.5 to 2 times the font size |
+    /// | `max_line_length` | at least the font size |
+    ///
+    /// The ranges that depend on another field use the value of that field
+    /// after its own range is applied. A value inside its range is used as it
+    /// is, so settings that need no change lay out and cache exactly as
+    /// before ([`cache::settings_cache_key`] is the key of the values after
+    /// the ranges are applied).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`], with a message that names the field.
+    pub fn validate(&self) -> Result<()> {
+        // 欄を 1 つ足すと、ここがコンパイルエラーになるように、`..` を付けずに
+        // すべての欄を取り出す。検査する欄は、ここで決める。
+        let LayoutSettings {
+            page_width,
+            page_height,
+            margin,
+            margin_top,
+            margin_right,
+            margin_bottom,
+            margin_left,
+            gutter,
+            page_side: _,
+            max_line_length,
+            font_size,
+            font_family,
+            line_pitch,
+            ruby_scale,
+            ruby_visible: _,
+            letter_spacing,
+            writing_mode: _,
+            text_color: _,
+            background_color: _,
+            override_css_color: _,
+            non_linear: _,
+            font_size_cap: _,
+        } = self;
+        let positive = |name: &'static str, v: f32| -> Result<()> {
+            if v.is_finite() && v > 0.0 {
+                Ok(())
+            } else {
+                Err(invalid_setting(name, "must be a number greater than 0"))
+            }
+        };
+        let not_negative = |name: &'static str, v: f32| -> Result<()> {
+            if v.is_finite() && v >= 0.0 {
+                Ok(())
+            } else {
+                Err(invalid_setting(
+                    name,
+                    "must be a number that is not negative",
+                ))
+            }
+        };
+        positive("page_width", *page_width)?;
+        positive("page_height", *page_height)?;
+        not_negative("margin", *margin)?;
+        for (name, side) in [
+            ("margin_top", margin_top),
+            ("margin_right", margin_right),
+            ("margin_bottom", margin_bottom),
+            ("margin_left", margin_left),
+        ] {
+            if let Some(v) = side {
+                not_negative(name, *v)?;
+            }
+        }
+        if !gutter.is_finite() {
+            return Err(invalid_setting("gutter", "must be a finite number"));
+        }
+        if let Some(v) = max_line_length {
+            positive("max_line_length", *v)?;
+        }
+        positive("font_size", *font_size)?;
+        if font_family.len() > MAX_FONT_FAMILY_BYTES {
+            return Err(invalid_setting(
+                "font_family",
+                "must be at most 1,024 bytes long",
+            ));
+        }
+        if let Some(v) = line_pitch {
+            positive("line_pitch", *v)?;
+        }
+        positive("ruby_scale", *ruby_scale)?;
+        if !letter_spacing.is_finite() {
+            return Err(invalid_setting("letter_spacing", "must be a finite number"));
+        }
+        Ok(())
+    }
+
+    /// The settings with every value inside its range (see
+    /// [`LayoutSettings::validate`]). Values that are not numbers are left as
+    /// they are, so call this on settings that passed `validate`.
+    pub(crate) fn rounded(&self) -> LayoutSettings {
+        let mut out = self.clone();
+        out.page_width = self.page_width.clamp(MIN_PAGE_SIDE, MAX_PAGE_SIDE);
+        out.page_height = self.page_height.clamp(MIN_PAGE_SIDE, MAX_PAGE_SIDE);
+        let (cap_w, cap_h) = (out.page_width / 3.0, out.page_height / 3.0);
+        out.margin = self.margin.clamp(0.0, cap_w.min(cap_h));
+        // 辺ごとの余白は、`margin` と同じく、その辺の向きの 1/3 まで。
+        let side = |v: Option<f32>, cap: f32| v.map(|v| v.clamp(0.0, cap));
+        out.margin_top = side(self.margin_top, cap_h);
+        out.margin_right = side(self.margin_right, cap_w);
+        out.margin_bottom = side(self.margin_bottom, cap_h);
+        out.margin_left = side(self.margin_left, cap_w);
+        let edge = |v: Option<f32>| v.unwrap_or(out.margin);
+        let area_w = out.page_width - edge(out.margin_left) - edge(out.margin_right);
+        let area_h = out.page_height - edge(out.margin_top) - edge(out.margin_bottom);
+        out.font_size = self
+            .font_size
+            .clamp(MIN_FONT_SIZE, area_w.min(area_h).max(MIN_FONT_SIZE));
+        let size = out.font_size;
+        out.line_pitch = self.line_pitch.map(|v| v.clamp(0.5 * size, 10.0 * size));
+        out.ruby_scale = self.ruby_scale.clamp(0.2, 1.0);
+        out.letter_spacing = self.letter_spacing.clamp(-0.5 * size, 2.0 * size);
+        out.max_line_length = self.max_line_length.map(|v| v.max(size));
+        out
+    }
+
+    /// [`validate`](LayoutSettings::validate) and the ranges, in one step:
+    /// the settings a layout entry point lays out with.
+    pub(crate) fn checked(&self) -> Result<LayoutSettings> {
+        self.validate()?;
+        Ok(self.rounded())
+    }
+
     /// The largest font size and line pitch a style may ask for: the larger
     /// side of the page, or of the page a scroll's strip stands for.
     pub(crate) fn font_size_cap(&self) -> f32 {
@@ -4659,13 +4833,13 @@ mod layout_tests {
             assert_eq!(a.char_end, b.char_end);
             assert_eq!(a.items.len(), b.items.len());
         }
-        assert!(engine
+        // 範囲外の章は、空のページを返さず、`InvalidInput` にする。
+        let error = engine
             .session(book.clone())
             .unwrap()
             .layout_chapter(99, &settings)
-            .unwrap()
-            .pages
-            .is_empty());
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
     }
 
     #[test]
@@ -4900,15 +5074,14 @@ mod fuzz_tests {
             .pages;
         assert_eq!(format!("{pages:?}"), format!("{whole:?}"));
 
-        // 範囲外の章は、字体を登録した後で数えるので、空の結果になる。
+        // 範囲外の章は、字体を登録した後で数えるので、字体が無いのではなく範囲外の誤りになる。
         let out_of_range = engine_without_fonts();
-        assert!(out_of_range
+        let error = out_of_range
             .session(book.clone())
             .unwrap()
             .layout_chapter(9, &settings)
-            .unwrap()
-            .pages
-            .is_empty());
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
     }
 
     #[test]
@@ -5020,12 +5193,11 @@ mod fuzz_tests {
             std::fs::write(&path, &data).unwrap();
             // Ok or Err are both fine; panic/hang is not.
             if let Ok(book) = crate::open(&path) {
+                // 章の無い本は `InvalidInput` で返る。どちらでも、落ちたり戻らなかったりしなければよい。
                 let _ = engine
                     .session(book.clone())
                     .unwrap()
-                    .layout(&LayoutSettings::default())
-                    .unwrap()
-                    .pages;
+                    .layout(&LayoutSettings::default());
             }
         }
         // Pure random bytes too.
@@ -5193,12 +5365,7 @@ mod fuzz_tests {
                 std::fs::write(&path, &seed[..keep]).unwrap();
                 if let Ok(book) = crate::open(&path) {
                     assert!(book.chapters.len() <= 5_000);
-                    let _ = engine
-                        .session(book.clone())
-                        .unwrap()
-                        .layout(&settings)
-                        .unwrap()
-                        .pages;
+                    let _ = engine.session(book.clone()).unwrap().layout(&settings);
                 }
             }
             for _ in 0..80 {
@@ -5208,6 +5375,16 @@ mod fuzz_tests {
                 match crate::open(&path) {
                     Ok(book) => {
                         assert!(book.chapters.len() <= 5_000);
+                        // 章の無い本は、組まずに `InvalidInput` で返る。
+                        if book.chapters.is_empty() {
+                            let e = engine
+                                .session(book.clone())
+                                .unwrap()
+                                .layout(&settings)
+                                .unwrap_err();
+                            assert_eq!(e.kind(), ErrorKind::InvalidInput, "{ext} #{index}");
+                            continue;
+                        }
                         let laid = engine
                             .session(book.clone())
                             .unwrap()

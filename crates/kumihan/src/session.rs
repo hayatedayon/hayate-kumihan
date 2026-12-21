@@ -14,8 +14,8 @@ use crate::fixed_layout::{fixed_layout_spread_page, FixedPagePlacement, FixedSpr
 use crate::fonts::{font_key, BookFont, FontEnvironmentKey, FontKey, FontLease, WorkerPool};
 use crate::{
     book, decode_woff, decode_woff2, layout, merge_scroll_pages, Book, Chapter, Engine, Error,
-    FontAlias, Fonts, LayoutSettings, LayoutWarning, LayoutWarningKind, Limit, Result, ScrollMode,
-    WritingMode,
+    ErrorKind, FontAlias, Fonts, LayoutSettings, LayoutWarning, LayoutWarningKind, Limit, Result,
+    ScrollMode, WritingMode,
 };
 
 /// The pages of a whole book or of one chapter, with the warnings of the call
@@ -159,7 +159,7 @@ impl Engine {
     /// [`open`](crate::open) or [`OpenOptions::open`](crate::OpenOptions::open)
     /// is typeset with its own fonts. An engine with no font at all can still
     /// make a session (the book may bring its own fonts); laying out without
-    /// any font is an [`ErrorKind::NoFonts`](crate::ErrorKind::NoFonts) error.
+    /// any font is an [`ErrorKind::NoFonts`] error.
     ///
     /// The session and the pages it returns borrow these fonts, and they stay
     /// registered until the last of them is dropped. A font that cannot be
@@ -262,7 +262,7 @@ impl BookSession {
     }
 
     /// Run a layout entry point and turn a panic inside it into
-    /// [`ErrorKind::Panicked`](crate::ErrorKind::Panicked).
+    /// [`ErrorKind::Panicked`].
     ///
     /// `AssertUnwindSafe` is sound here: the session has no mutable state of its
     /// own, and the font database changes only when a face is added or when
@@ -313,13 +313,18 @@ impl BookSession {
     /// again typesets every chapter again, and the call takes as long as
     /// the first one did; keep the pages if you need them twice.
     ///
-    /// Fails with [`ErrorKind::NoFonts`](crate::ErrorKind::NoFonts) when no
-    /// font is available, and with
-    /// [`ErrorKind::Panicked`](crate::ErrorKind::Panicked) when a panic inside
-    /// the layout was caught; both return no pages at all.
+    /// Fails with [`ErrorKind::InvalidInput`]
+    /// when `settings` do not pass [`LayoutSettings::validate`] and when the
+    /// book has no chapters, with [`ErrorKind::NoFonts`]
+    /// when no font is available, and with
+    /// [`ErrorKind::Panicked`] when a panic inside
+    /// the layout was caught; all of them return no pages at all. Values of
+    /// `settings` outside their range are laid out as the nearest value in the
+    /// range; the pages carry the size they were laid out with.
     pub fn layout(&mut self, settings: &LayoutSettings) -> Result<Layout> {
         self.catch_panic(stringify!(layout), |session| {
-            session.layout_unguarded(settings)
+            let settings = settings.checked()?;
+            session.layout_unguarded(&settings)
         })
         .map(|(key, laid_out)| self.lent(laid_out, key))
     }
@@ -327,6 +332,12 @@ impl BookSession {
     fn layout_unguarded(&mut self, settings: &LayoutSettings) -> Result<Laid> {
         #[cfg(test)]
         crate::book::fault::check("session_layout");
+        if self.book.chapters.is_empty() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "the book has no chapters to lay out",
+            ));
+        }
         if !self.fonts.has_fonts(self.lease.is_some()) {
             return Err(Error::no_fonts());
         }
@@ -538,9 +549,10 @@ impl BookSession {
     /// books: opening a book and showing the first chapter does
     /// not shape the rest. Pages carry `chapter_index` set to the
     /// requested chapter, and concatenating every chapter's pages
-    /// in order equals [`BookSession::layout`]. Out-of-range chapters
-    /// yield `Ok` with no pages. Errors are the same as
-    /// [`BookSession::layout`].
+    /// in order equals [`BookSession::layout`]. A `chapter_index` that is
+    /// not a chapter of the book is an
+    /// [`ErrorKind::InvalidInput`] error.
+    /// The other errors are the same as [`BookSession::layout`].
     ///
     /// The session keeps no laid-out chapters: asking for the same
     /// chapter again typesets it again, in the same time. The time to
@@ -551,7 +563,8 @@ impl BookSession {
         settings: &LayoutSettings,
     ) -> Result<Layout> {
         self.catch_panic(stringify!(layout_chapter), |session| {
-            session.layout_chapter_unguarded(chapter_index, settings)
+            let settings = settings.checked()?;
+            session.layout_chapter_unguarded(chapter_index, &settings)
         })
         .map(|(key, laid_out)| self.lent(laid_out, key))
     }
@@ -565,10 +578,10 @@ impl BookSession {
             return Err(Error::no_fonts());
         }
         if chapter_index >= self.book.chapters.len() {
-            return Ok(Laid {
-                pages: Vec::new(),
-                warnings: Vec::new(),
-            });
+            return Err(chapter_out_of_range(
+                chapter_index,
+                self.book.chapters.len(),
+            ));
         }
         Ok(self.chapter_pages(chapter_index, settings, None))
     }
@@ -680,11 +693,12 @@ impl BookSession {
         settings: &LayoutSettings,
     ) -> Result<PageLayout> {
         self.catch_panic(stringify!(fixed_layout_spread_page_typeset), |session| {
+            let settings = settings.checked()?;
             session.fixed_layout_spread_page_typeset_unguarded(
                 spread,
                 viewport_width,
                 viewport_height,
-                settings,
+                &settings,
             )
         })
         .map(|(key, laid_out)| self.lent_page(laid_out, key))
@@ -767,11 +781,12 @@ impl BookSession {
         settings: &LayoutSettings,
     ) -> Result<Option<PageLayout>> {
         self.catch_panic(stringify!(fixed_layout_single_page_typeset), |session| {
+            let settings = settings.checked()?;
             session.fixed_layout_single_page_typeset_unguarded(
                 page_index,
                 viewport_width,
                 viewport_height,
-                settings,
+                &settings,
             )
         })
         .map(|(key, laid_out)| laid_out.map(|laid_out| self.lent_page(laid_out, key)))
@@ -834,7 +849,8 @@ impl BookSession {
         mode: ScrollMode,
     ) -> Result<PageLayout> {
         self.catch_panic(stringify!(layout_chapter_scroll), |session| {
-            session.layout_chapter_scroll_unguarded(chapter_index, settings, mode)
+            let settings = settings.checked()?;
+            session.layout_chapter_scroll_unguarded(chapter_index, &settings, mode)
         })
         .map(|(key, laid_out)| self.lent_page(laid_out, key))
     }
@@ -851,7 +867,7 @@ impl BookSession {
             None => self.book.vertical,
         };
         if mode == ScrollMode::Stacked {
-            let chapter = self.layout_chapter(chapter_index, settings)?;
+            let chapter = self.layout_chapter_unguarded(chapter_index, settings)?;
             return Ok(LaidPage {
                 page: merge_scroll_pages(chapter.pages, chapter_index, settings, vertical, true),
                 warnings: chapter.warnings,
@@ -867,12 +883,20 @@ impl BookSession {
         } else {
             strip.page_height = 2_000_000.0;
         }
-        let chapter = self.layout_chapter(chapter_index, &strip)?;
+        let chapter = self.layout_chapter_unguarded(chapter_index, &strip)?;
         Ok(LaidPage {
             page: merge_scroll_pages(chapter.pages, chapter_index, settings, vertical, false),
             warnings: chapter.warnings,
         })
     }
+}
+
+/// 範囲の外の章の番号を頼まれたときの誤り。空のページを返さない。
+fn chapter_out_of_range(chapter_index: usize, chapters: usize) -> Error {
+    Error::new(
+        ErrorKind::InvalidInput,
+        format!("chapter index {chapter_index} is out of range (the book has {chapters} chapters)"),
+    )
 }
 
 /// 章が上限で途中までになったときの知らせ。
