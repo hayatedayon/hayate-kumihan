@@ -128,6 +128,8 @@ struct Glyph {
     char_len: u16,
     ch: char,
     annotation: bool,
+    /// 縦組みの `“”` で、字体が縦用の字形も `〝〟` の縦用の字形も持たないので、字を 90 度回して描く。
+    turned: bool,
     /// Shared decorations for the whole shaped run (shadow /
     /// transform / clip / filter / mask); `None` when plain, so
     /// cloning a glyph for line breaking stays cheap.
@@ -136,6 +138,10 @@ struct Glyph {
 }
 
 impl Glyph {
+    /// 縦組みで字を 90 度回して描くか。
+    fn rotated_in_vertical(&self) -> bool {
+        self.turned || rotate_in_vertical(self.ch)
+    }
     fn link(&self) -> Option<&Arc<str>> {
         self.deco.as_deref().and_then(|d| d.link.as_ref())
     }
@@ -606,10 +612,15 @@ fn tcy_applies(text: &str, max_digits: Option<u8>) -> bool {
 /// 縦組みの `mixed` で横倒しにする字。UAX #50 の `R`（ラテン・ギリシャ・キリル・ヘブライ・アラビアの字、
 /// 矢印など）で、`U`・`Tu`・`Tr`（和文、縦書き用の字形を持つ括弧・句読点など）は立てる。
 /// 一般句読点（ダッシュ・引用符・リーダー・省略符号。U+2010〜2027）は R だが、和文の字体が縦書き用の
-/// 字形（`vert`）を持つので、今までどおり立てる。ASCII の記号は今までどおり横倒し。
+/// 字形（`vert`）を持つので、今までどおり立てる。ただし、片引用符（`‘’`）は縦組みの字形が無いので
+/// 横倒しにする。二重引用符（`“”`）は立てるが、字体が縦用の字形も `〝〟` の縦用の字形も持たなければ、
+/// 字形を引く所で `Glyph::turned` を立てて横倒しにする。ASCII の記号は今までどおり横倒し。
 fn rotate_in_vertical(c: char) -> bool {
     if c.is_ascii() {
         return c.is_ascii_graphic();
+    }
+    if matches!(c, '\u{2018}' | '\u{2019}') {
+        return true;
     }
     !matches!(u32::from(c), 0x2010..=0x2027) && vertical_orientation::is_rotated(c)
 }
@@ -1050,7 +1061,9 @@ fn push_upright_text(
     let flush =
         |shaper: &mut Shaper, run: &mut String, run_offset: usize, items: &mut Vec<Item>| {
             if !run.is_empty() {
-                for g in shaper.shape(run, size, true, style, run_offset) {
+                for mut g in shaper.shape(run, size, true, style, run_offset) {
+                    // `upright` は、字体が縦用の字形を持たない `“”` も回さずに立てる。
+                    g.turned = false;
                     match g.ch {
                         ' ' => items.push(Item::Space(size * 0.3)),
                         '\u{3000}' => items.push(Item::Space(size)),
@@ -5249,7 +5262,7 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
                     y,
                     g.font_size,
                     g.advance,
-                    rotate_in_vertical(g.ch),
+                    g.rotated_in_vertical(),
                 ));
                 y += g.advance;
                 if g.ch == ' ' {
@@ -5294,7 +5307,7 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
                         by,
                         g.font_size,
                         g.advance,
-                        rotate_in_vertical(g.ch),
+                        g.rotated_in_vertical(),
                     ));
                     by += g.advance;
                 }
@@ -5315,7 +5328,7 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
                         gy,
                         g.font_size,
                         g.advance,
-                        rotate_in_vertical(g.ch),
+                        g.rotated_in_vertical(),
                     ));
                 }
                 y += span + pad_after;
@@ -5391,7 +5404,7 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
                             ry,
                             g.font_size,
                             g.advance,
-                            rotate_in_vertical(g.ch),
+                            g.rotated_in_vertical(),
                         ));
                         ry += g.advance;
                     }
@@ -5496,7 +5509,7 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
                         y,
                         g.font_size,
                         g.advance,
-                        rotate_in_vertical(g.ch),
+                        g.rotated_in_vertical(),
                     ));
                     y += g.advance;
                 }
@@ -5660,7 +5673,7 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, margin: f32, pitch: f32, m
                         gy,
                         g.font_size,
                         g.advance,
-                        rotate_in_vertical(g.ch),
+                        g.rotated_in_vertical(),
                     ));
                     gy += g.advance;
                 }
@@ -10546,6 +10559,119 @@ mod glyph_tests {
             })
             .expect("ハイフンの記号がある");
         assert_eq!((hyphen.char_offset, hyphen.char_len), (u32::MAX, 0));
+    }
+
+    /// 縦組みで 1 つの字体に `text` を組み、字ごとに（本文の字、字形の番号、横倒しか、文字の位置）を返す。
+    fn vertical_glyph_forms(
+        font: &[u8],
+        family: &str,
+        text: &str,
+        orientation: TextOrientation,
+    ) -> Vec<(char, u16, bool, u32)> {
+        let mut fs = FontSystem::new_with_locale_and_db(
+            "en-US".to_string(),
+            cosmic_text::fontdb::Database::new(),
+        );
+        fs.db_mut().load_font_data(font.to_vec());
+        let mut shaper = Shaper::new(&mut fs);
+        let computed = ComputedStyle {
+            font_family: Some(family.to_string()),
+            text_orientation: Some(orientation),
+            ..ComputedStyle::default()
+        };
+        let style = RunStyle::from_computed(&computed, &LayoutSettings::default(), &[]);
+        let mut items = Vec::new();
+        push_vertical_text(&mut shaper, text, 40.0, &style, 10, &mut items);
+        items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Glyph(g) => Some((g.ch, g.glyph_id, g.rotated_in_vertical(), g.char_offset)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const QUOTE_VERT: &[u8] = include_bytes!("../tests/fonts/HayateTestQuoteVert.ttf");
+    const QUOTE_MINUTE: &[u8] = include_bytes!("../tests/fonts/HayateTestQuoteMinute.ttf");
+    const QUOTE_NONE: &[u8] = include_bytes!("../tests/fonts/HayateTestQuoteNone.ttf");
+
+    /// 字体が `“”` の縦用の字形（`vert` による置き換え）を持てば、その字形で立てる。
+    #[test]
+    fn vertical_double_quotes_use_the_font_vertical_form_when_it_has_one() {
+        let got = vertical_glyph_forms(
+            QUOTE_VERT,
+            "HayateTestQuoteVert",
+            "\u{201c}\u{201d}",
+            TextOrientation::Mixed,
+        );
+        // 字形 4・5 が、`vert` で替わった縦用の字形。
+        assert_eq!(
+            got,
+            vec![('\u{201c}', 4, false, 10), ('\u{201d}', 5, false, 11)]
+        );
+    }
+
+    /// 字体が `“”` の縦用の字形を持たず `〝〟` の縦用の字形を持てば、その字形で立てる。
+    /// 本文の字と文字の位置は元の `“”` のまま。
+    #[test]
+    fn vertical_double_quotes_borrow_the_minute_mark_form() {
+        let got = vertical_glyph_forms(
+            QUOTE_MINUTE,
+            "HayateTestQuoteMinute",
+            "\u{201c}\u{201d}",
+            TextOrientation::Mixed,
+        );
+        assert_eq!(
+            got,
+            vec![('\u{201c}', 4, false, 10), ('\u{201d}', 5, false, 11)]
+        );
+    }
+
+    /// どちらの縦用の字形も無ければ、90 度回す。字形は字体の文字表のまま。
+    #[test]
+    fn vertical_double_quotes_turn_when_the_font_has_no_vertical_form() {
+        let got = vertical_glyph_forms(
+            QUOTE_NONE,
+            "HayateTestQuoteNone",
+            "\u{201c}\u{201d}",
+            TextOrientation::Mixed,
+        );
+        assert_eq!(
+            got,
+            vec![('\u{201c}', 3, true, 10), ('\u{201d}', 3, true, 11)]
+        );
+    }
+
+    /// 縦用の字形があるかどうかに関わらず、`upright` は回さない。
+    #[test]
+    fn upright_orientation_never_turns_double_quotes() {
+        let got = vertical_glyph_forms(
+            QUOTE_NONE,
+            "HayateTestQuoteNone",
+            "\u{201c}\u{201d}",
+            TextOrientation::Upright,
+        );
+        assert!(got.iter().all(|(_, _, turned, _)| !turned), "{got:?}");
+    }
+
+    /// `‘’` は縦用の字形が無いので、字体に関わらず回す。
+    #[test]
+    fn vertical_single_quotes_are_turned() {
+        for (font, family) in [
+            (QUOTE_VERT, "HayateTestQuoteVert"),
+            (QUOTE_NONE, "HayateTestQuoteNone"),
+        ] {
+            let got =
+                vertical_glyph_forms(font, family, "\u{2018}\u{2019}", TextOrientation::Mixed);
+            assert_eq!(got.len(), 2, "{family}");
+            assert!(
+                got.iter().all(|(_, _, turned, _)| *turned),
+                "{family}: {got:?}"
+            );
+        }
+        assert!(rotate_in_vertical('\u{2018}') && rotate_in_vertical('\u{2019}'));
+        // 二重引用符と、そのほかの一般句読点は、今までどおり立てる（`“”` は字形を引く所で決める）。
+        assert!(!rotate_in_vertical('\u{201c}') && !rotate_in_vertical('\u{2014}'));
     }
 
     /// 字体の選び方を、字の幅ではなく選ばれた字体で確かめる（テストの字体の一覧には

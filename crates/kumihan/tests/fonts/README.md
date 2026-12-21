@@ -18,3 +18,13 @@ python3 -I build.py subset.ttf HayateTestSerif.ttf
 ```
 
 `HAYATE_TEST_FONT` (a path to another font file) still registers an extra font for the tests.
+
+## Vertical double-quotation-mark test fonts
+
+`HayateTestQuoteVert.ttf`, `HayateTestQuoteMinute.ttf` and `HayateTestQuoteNone.ttf` are tiny fonts (U+300C, U+300D, U+3042 and the two vertical forms) cut from `HayateTestSerif.ttf`, so they carry the same license (`OFL.txt`). Only the `cmap` differs, so a test can tell whether a vertical U+201C / U+201D takes the glyph of the font's own vertical form, the vertical form of U+301D / U+301F, or is turned sideways. `build_quotes.py` documents the mapping of each font.
+
+```sh
+pyftsubset HayateTestSerif.ttf --text='「」あ' --name-IDs=0,13,14 --no-hinting \
+    --layout-features=vert --output-file=sub.ttf
+python3 -I build_quotes.py sub.ttf .
+```

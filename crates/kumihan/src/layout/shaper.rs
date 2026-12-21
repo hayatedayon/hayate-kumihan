@@ -408,6 +408,7 @@ impl Shaper<'_> {
                     deco: deco.clone(),
                     ch,
                     annotation: style.annotation,
+                    turned: false,
                     effects: effects.clone(),
                     z_index: style.z_index,
                 });
@@ -477,6 +478,13 @@ impl Shaper<'_> {
                 }
                 i = j;
             }
+        }
+        if vertical
+            && glyphs
+                .iter()
+                .any(|g| matches!(g.ch, '\u{201c}' | '\u{201d}'))
+        {
+            self.vertical_double_quotes(&mut glyphs, size, style);
         }
         // Missing glyphs (.notdef) would render as blank gaps;
         // substitute U+FFFD so the reader sees something is there.
@@ -560,6 +568,55 @@ impl Shaper<'_> {
             }
         }
         glyphs
+    }
+
+    /// 字体が `ch` に当てる字形の番号（`vert` などの置き換えより前の、文字表の字形）。
+    fn cmap_glyph(&mut self, font_id: cosmic_text::fontdb::ID, ch: char) -> Option<u16> {
+        let weight = self.fs.db().face(font_id)?.weight;
+        let font = self.fs.get_font(font_id, weight)?;
+        Some(font.as_swash().charmap().map(ch))
+    }
+
+    /// 縦組みの `“”` の字形を決める。字体が縦用の字形（`vert` による置き換え）を持てばそのまま立て、
+    /// 持たなければ `〝〟`（U+301D・U+301F）の縦用の字形に替えて立て、それも無ければ `turned` を立てて
+    /// 横倒しにする。字の位置の番号と `ch`（本文の字）は元の `“”` のままにする。
+    fn vertical_double_quotes(&mut self, glyphs: &mut [Glyph], size: f32, style: &RunStyle) {
+        for g in glyphs.iter_mut() {
+            let substitute = match g.ch {
+                '\u{201c}' => '\u{301d}',
+                '\u{201d}' => '\u{301f}',
+                _ => continue,
+            };
+            if g.glyph_id == 0 {
+                continue;
+            }
+            if self.cmap_glyph(g.font_id, g.ch) != Some(g.glyph_id) {
+                // 字体の `vert` が、縦用の字形に置き換えた。
+                continue;
+            }
+            let mut mark_style = style.clone();
+            mark_style.emphasis = false;
+            mark_style.link = None;
+            mark_style.unicode_ranges = Vec::new();
+            let mut buf = [0u8; 4];
+            let found = self
+                .shape(substitute.encode_utf8(&mut buf), size, true, &mark_style, 0)
+                .into_iter()
+                .next()
+                .filter(|f| {
+                    f.glyph_id != 0
+                        && f.font_id == g.font_id
+                        && self.cmap_glyph(f.font_id, substitute) != Some(f.glyph_id)
+                });
+            match found {
+                Some(f) => {
+                    g.glyph_id = f.glyph_id;
+                    g.flags = f.flags;
+                    g.advance = f.advance;
+                }
+                None => g.turned = true,
+            }
+        }
     }
 
     /// Shape a 縦中横 run, shrinking the font if it exceeds the cell.
