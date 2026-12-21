@@ -1807,14 +1807,14 @@ impl StyleSheet {
         self.resolve_element_pseudo(path, parent, ctx, is_root, None)
     }
 
-    fn resolve_element_pseudo(
-        &self,
+    /// 要素（か擬似要素）に当てはまる宣言を、カスケードの順に並べて集める。
+    fn matching_declarations<'a>(
+        &'a self,
         path: &[ElemRef],
         parent: &ComputedStyle,
         ctx: &ResolveContext,
-        is_root: bool,
         pseudo: Option<&str>,
-    ) -> ComputedStyle {
+    ) -> Vec<MatchedDecl<'a>> {
         // Collect matching declarations with cascade keys:
         // (tier, layer key, specificity, scope proximity,
         // order). Tier: 0 UA, 1 author, 2 inline, 3 author
@@ -1823,15 +1823,6 @@ impl StyleSheet {
         // layered ones, while for !important the layer order
         // reverses and unlayered loses. Scope proximity (a
         // nearer @scope root) wins after specificity.
-        type MatchedDecl<'a> = (
-            u8,
-            i64,
-            (u32, u32, u32),
-            usize,
-            usize,
-            Cow<'a, str>,
-            Cow<'a, str>,
-        );
         let mut matched: Vec<MatchedDecl<'_>> = Vec::new();
         // 索引から候補ルールの添字だけを集めて照合する。
         let mut candidates: Vec<usize> = Vec::new();
@@ -1937,6 +1928,15 @@ impl StyleSheet {
         if matched.len() > 1 {
             matched.sort_by_key(|a| (a.0, a.1, a.2, a.3, a.4));
         }
+        matched
+    }
+
+    /// 宣言の値の `var()`・`env()` を解き、要素に効くカスタムプロパティの一覧を返す。
+    fn cascade_custom_properties(
+        &self,
+        parent: &ComputedStyle,
+        matched: &mut [MatchedDecl<'_>],
+    ) -> Vec<(String, String)> {
         // Custom properties first (cascade order), then var()
         // substitution in every value. @property initials seed
         // properties that are never declared.
@@ -1948,7 +1948,7 @@ impl StyleSheet {
                 }
             }
         }
-        for (_, _, _, _, _, prop, value) in &matched {
+        for (_, _, _, _, _, prop, value) in matched.iter() {
             if let Some(name) = prop.strip_prefix("--") {
                 let key = format!("--{name}");
                 if let Some(slot) = custom.iter_mut().find(|(k, _)| *k == key) {
@@ -1958,7 +1958,7 @@ impl StyleSheet {
                 }
             }
         }
-        for decl in &mut matched {
+        for decl in matched.iter_mut() {
             if decl.6.contains("var(") {
                 decl.6 = Cow::Owned(substitute_vars(&decl.6, &custom, 0));
             }
@@ -1966,6 +1966,19 @@ impl StyleSheet {
                 decl.6 = Cow::Owned(substitute_env(&decl.6));
             }
         }
+        custom
+    }
+
+    fn resolve_element_pseudo(
+        &self,
+        path: &[ElemRef],
+        parent: &ComputedStyle,
+        ctx: &ResolveContext,
+        is_root: bool,
+        pseudo: Option<&str>,
+    ) -> ComputedStyle {
+        let mut matched = self.matching_declarations(path, parent, ctx, pseudo);
+        let custom = self.cascade_custom_properties(parent, &mut matched);
 
         // `lh` resolves against the element's own line-height:
         // the cascaded declaration when present, else inherited.
@@ -1979,74 +1992,7 @@ impl StyleSheet {
             }
         }
         let ctx = &ctx_owned;
-        // Inherited properties start from the parent; the rest reset.
-        let mut style = ComputedStyle {
-            font_size: parent.font_size,
-            font_family: parent.font_family.clone(),
-            font_weight: parent.font_weight,
-            italic: parent.italic,
-            color: parent.color,
-            color_set: parent.color_set,
-            text_indent: parent.text_indent,
-            line_height: parent.line_height,
-            text_align: parent.text_align,
-            text_emphasis: parent.text_emphasis,
-            emphasis_mark: parent.emphasis_mark.clone(),
-            emphasis_color: parent.emphasis_color,
-            emphasis_under: parent.emphasis_under,
-            orphans: parent.orphans,
-            widows: parent.widows,
-            tab_size: parent.tab_size,
-            text_spacing_trim: parent.text_spacing_trim.clone(),
-            text_autospace: parent.text_autospace.clone(),
-            ruby_overhang: parent.ruby_overhang.clone(),
-            hyphenate_character: parent.hyphenate_character.clone(),
-            hyphenate_limit_chars: parent.hyphenate_limit_chars,
-            text_wrap: parent.text_wrap.clone(),
-            ruby_under: parent.ruby_under,
-            hyphens: parent.hyphens,
-            letter_spacing: parent.letter_spacing,
-            underline: parent.underline,
-            overline: parent.overline,
-            line_through: parent.line_through,
-            visibility_hidden: parent.visibility_hidden,
-            visibility_collapse: parent.visibility_collapse,
-            all_small_caps: parent.all_small_caps,
-            text_transform: parent.text_transform,
-            white_space: parent.white_space,
-            break_all: parent.break_all,
-            list_style_type: parent.list_style_type.clone(),
-            direction_rtl: parent.direction_rtl,
-            small_caps: parent.small_caps,
-            decoration_style: parent.decoration_style.clone(),
-            writing_mode: parent.writing_mode.clone(),
-            text_orientation: parent.text_orientation.clone(),
-            custom_properties: parent.custom_properties.clone(),
-            text_shadow: parent.text_shadow.clone(),
-            quotes: parent.quotes.clone(),
-            line_break: parent.line_break.clone(),
-            text_justify: parent.text_justify.clone(),
-            hanging_punctuation: parent.hanging_punctuation,
-            overflow_wrap: parent.overflow_wrap.clone(),
-            word_spacing: parent.word_spacing,
-            font_variant_numeric: parent.font_variant_numeric.clone(),
-            font_variant_ligatures: parent.font_variant_ligatures.clone(),
-            font_variant_position: parent.font_variant_position.clone(),
-            font_variant_east_asian: parent.font_variant_east_asian.clone(),
-            font_variant_alternates: parent.font_variant_alternates.clone(),
-            font_feature_settings: parent.font_feature_settings.clone(),
-            font_kerning: parent.font_kerning.clone(),
-            font_stretch: parent.font_stretch,
-            font_variation_settings: parent.font_variation_settings.clone(),
-            unicode_bidi: parent.unicode_bidi.clone(),
-            caption_side: parent.caption_side.clone(),
-            empty_cells: parent.empty_cells.clone(),
-            border_collapse: parent.border_collapse,
-            border_spacing: parent.border_spacing,
-            list_style_position: parent.list_style_position.clone(),
-            ruby_align: parent.ruby_align.clone(),
-            ..ComputedStyle::default()
-        };
+        let mut style = inherit_from_parent(parent);
         style.custom_properties = custom;
         let parent_font = if is_root {
             ctx.root_font_size
@@ -2065,1749 +2011,2012 @@ impl StyleSheet {
             }
         }
         let em = style.font_size;
+        let env = DeclEnv {
+            em,
+            parent_font,
+            ctx,
+            parent,
+            sheet: self,
+        };
         for (_, _, _, _, _, prop, value) in &matched {
             let prop: &str = prop.as_ref();
             let v = value.trim();
             if prop == "margin" || prop.starts_with("margin-") {
                 note_margin_spec(&mut style, prop, v, em, ctx);
             }
-            match prop {
-                "font-size" => {}
-                "font-family" => {
-                    // Keep the whole fallback list; layout
-                    // picks the primary and uses the rest for
-                    // unicode-range / missing-glyph fallback.
-                    let families: Vec<String> = split_top_level(v, ',')
-                        .iter()
-                        .map(|f| f.trim().trim_matches(['"', '\'']).to_string())
-                        .filter(|f| !f.is_empty())
-                        .take(16)
-                        .collect();
-                    style.font_family = if families.is_empty() {
-                        None
-                    } else {
-                        Some(families.join(", "))
-                    };
-                }
-                "font-weight" => {
-                    style.font_weight = parse_weight(v, parent.font_weight);
-                }
-                "font-style" => {
-                    style.italic = v.starts_with("italic") || v.starts_with("oblique");
-                }
-                "color" => {
-                    if let Some(c) = parse_color(v) {
-                        style.color = c;
-                        style.color_set = true;
-                    }
-                }
-                "background-color" => {
-                    style.background_color = if v.eq_ignore_ascii_case("currentcolor") {
-                        Some(style.color)
-                    } else {
-                        parse_color(v)
-                    };
-                }
-                "background" => {
-                    if let Some(gradient) = parse_gradient(v, em, ctx) {
-                        style.background_gradient = Some(gradient);
-                    }
-                    if let Some(url) = extract_url(v) {
-                        style.background_image = Some(url);
-                    }
-                    for token in split_value_tokens(v) {
-                        let t = token.to_ascii_lowercase();
-                        if let Some(c) = parse_color(&t) {
-                            style.background_color = Some(c);
-                        } else if matches!(
-                            t.as_str(),
-                            "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round"
-                        ) {
-                            style.background_repeat = t.clone();
-                        } else if matches!(t.as_str(), "cover" | "contain" | "auto") {
-                            style.background_size = Some(t.clone());
+            apply_declaration(&mut style, prop, v, &env);
+        }
+        style
+    }
+}
+
+/// カスケードで勝つ順の鍵（層・詳細度など）と、プロパティ名・値。
+type MatchedDecl<'a> = (
+    u8,
+    i64,
+    (u32, u32, u32),
+    usize,
+    usize,
+    Cow<'a, str>,
+    Cow<'a, str>,
+);
+
+/// 宣言を適用するときに、プロパティによらず使う値。
+#[derive(Clone, Copy)]
+struct DeclEnv<'a> {
+    /// この要素の `font-size`（px）。`em` はこれに対して解く。
+    em: f32,
+    /// `font-size` の `em`・`%` を解く基準（根の要素なら根の字の大きさ、そうでなければ親の字の大きさ）。
+    parent_font: f32,
+    ctx: &'a ResolveContext,
+    parent: &'a ComputedStyle,
+    /// `@font-feature-values` を引くための、いま解いているスタイルシート。
+    sheet: &'a StyleSheet,
+}
+
+/// 1 つの宣言（プロパティと、`var()` を解いて前後の空白を除いた値）を `style` へ反映する。
+/// どのプロパティも 1 つのまとまりの関数だけが受け持つので、並べる順は結果に関わらない。
+fn apply_declaration(style: &mut ComputedStyle, prop: &str, v: &str, env: &DeclEnv<'_>) {
+    let _ = apply_font_declaration(style, prop, v, env)
+        || apply_text_layout_declaration(style, prop, v, env)
+        || apply_text_style_declaration(style, prop, v, env)
+        || apply_paint_declaration(style, prop, v, env)
+        || apply_box_model_declaration(style, prop, v, env)
+        || apply_positioning_declaration(style, prop, v, env)
+        || apply_border_declaration(style, prop, v, env)
+        || apply_border_decor_declaration(style, prop, v, env)
+        || apply_flex_grid_declaration(style, prop, v, env)
+        || apply_list_table_declaration(style, prop, v, env)
+        || apply_all_declaration(style, prop, v, env);
+}
+
+/// 継承するプロパティだけを親から受け取り、残りは初期値にした計算済みのスタイル。
+fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
+    ComputedStyle {
+        font_size: parent.font_size,
+        font_family: parent.font_family.clone(),
+        font_weight: parent.font_weight,
+        italic: parent.italic,
+        color: parent.color,
+        color_set: parent.color_set,
+        text_indent: parent.text_indent,
+        line_height: parent.line_height,
+        text_align: parent.text_align,
+        text_emphasis: parent.text_emphasis,
+        emphasis_mark: parent.emphasis_mark.clone(),
+        emphasis_color: parent.emphasis_color,
+        emphasis_under: parent.emphasis_under,
+        orphans: parent.orphans,
+        widows: parent.widows,
+        tab_size: parent.tab_size,
+        text_spacing_trim: parent.text_spacing_trim.clone(),
+        text_autospace: parent.text_autospace.clone(),
+        ruby_overhang: parent.ruby_overhang.clone(),
+        hyphenate_character: parent.hyphenate_character.clone(),
+        hyphenate_limit_chars: parent.hyphenate_limit_chars,
+        text_wrap: parent.text_wrap.clone(),
+        ruby_under: parent.ruby_under,
+        hyphens: parent.hyphens,
+        letter_spacing: parent.letter_spacing,
+        underline: parent.underline,
+        overline: parent.overline,
+        line_through: parent.line_through,
+        visibility_hidden: parent.visibility_hidden,
+        visibility_collapse: parent.visibility_collapse,
+        all_small_caps: parent.all_small_caps,
+        text_transform: parent.text_transform,
+        white_space: parent.white_space,
+        break_all: parent.break_all,
+        list_style_type: parent.list_style_type.clone(),
+        direction_rtl: parent.direction_rtl,
+        small_caps: parent.small_caps,
+        decoration_style: parent.decoration_style.clone(),
+        writing_mode: parent.writing_mode.clone(),
+        text_orientation: parent.text_orientation.clone(),
+        custom_properties: parent.custom_properties.clone(),
+        text_shadow: parent.text_shadow.clone(),
+        quotes: parent.quotes.clone(),
+        line_break: parent.line_break.clone(),
+        text_justify: parent.text_justify.clone(),
+        hanging_punctuation: parent.hanging_punctuation,
+        overflow_wrap: parent.overflow_wrap.clone(),
+        word_spacing: parent.word_spacing,
+        font_variant_numeric: parent.font_variant_numeric.clone(),
+        font_variant_ligatures: parent.font_variant_ligatures.clone(),
+        font_variant_position: parent.font_variant_position.clone(),
+        font_variant_east_asian: parent.font_variant_east_asian.clone(),
+        font_variant_alternates: parent.font_variant_alternates.clone(),
+        font_feature_settings: parent.font_feature_settings.clone(),
+        font_kerning: parent.font_kerning.clone(),
+        font_stretch: parent.font_stretch,
+        font_variation_settings: parent.font_variation_settings.clone(),
+        unicode_bidi: parent.unicode_bidi.clone(),
+        caption_side: parent.caption_side.clone(),
+        empty_cells: parent.empty_cells.clone(),
+        border_collapse: parent.border_collapse,
+        border_spacing: parent.border_spacing,
+        list_style_position: parent.list_style_position.clone(),
+        ruby_align: parent.ruby_align.clone(),
+        ..ComputedStyle::default()
+    }
+}
+
+/// font-family・font-weight・font-variant など、字体に関わるプロパティを、`style` へ反映する。
+/// 扱うプロパティなら `true`、扱わないなら何もせず `false` を返す。
+fn apply_font_declaration(
+    style: &mut ComputedStyle,
+    _prop: &str,
+    v: &str,
+    env: &DeclEnv<'_>,
+) -> bool {
+    let DeclEnv {
+        parent_font,
+        parent,
+        ctx,
+        em,
+        sheet,
+    } = *env;
+    match _prop {
+        "font-size" => {}
+        "font-family" => {
+            // Keep the whole fallback list; layout
+            // picks the primary and uses the rest for
+            // unicode-range / missing-glyph fallback.
+            let families: Vec<String> = split_top_level(v, ',')
+                .iter()
+                .map(|f| f.trim().trim_matches(['"', '\'']).to_string())
+                .filter(|f| !f.is_empty())
+                .take(16)
+                .collect();
+            style.font_family = if families.is_empty() {
+                None
+            } else {
+                Some(families.join(", "))
+            };
+        }
+        "font-weight" => {
+            style.font_weight = parse_weight(v, parent.font_weight);
+        }
+        "font-style" => {
+            style.italic = v.starts_with("italic") || v.starts_with("oblique");
+        }
+        "font-variant" | "font-variant-caps" => {
+            let v = v.to_ascii_lowercase();
+            style.all_small_caps = v.contains("all-small-caps");
+            style.small_caps = style.all_small_caps || v.contains("small-caps");
+        }
+        "font-variant-numeric" => {
+            style.font_variant_numeric = v.to_ascii_lowercase();
+        }
+        "font-variant-ligatures" => {
+            style.font_variant_ligatures = v.to_ascii_lowercase();
+        }
+        "font-variant-position" => {
+            style.font_variant_position = v.to_ascii_lowercase();
+        }
+        "font-variant-east-asian" => {
+            style.font_variant_east_asian = v.to_ascii_lowercase();
+        }
+        "font-variant-alternates" => {
+            style.font_variant_alternates = v.to_ascii_lowercase();
+            // styleset(name) etc. resolve through
+            // @font-feature-values at layout time via
+            // font_feature_settings merge below.
+            for token in split_value_tokens(v) {
+                if let Some(open) = token.find('(') {
+                    if let Some(close) = token.find(')') {
+                        let name = &token[open + 1..close];
+                        if let Some(features) = sheet.font_feature_values.get(name.trim()) {
+                            style.font_feature_settings.extend(features.iter().cloned());
                         }
                     }
-                    if let Some((_, size)) = v.split_once('/') {
-                        let size = size.trim();
-                        if !size.is_empty() {
-                            style.background_size =
-                                Some(size.split_whitespace().next().unwrap_or(size).to_string());
-                        }
-                    }
                 }
-                "text-indent" => {
-                    if let Some(px) = parse_length(v, em, ctx) {
-                        style.text_indent = Some(px);
-                    }
-                }
-                "margin" => {
-                    let vals: Vec<f32> = v
-                        .split_whitespace()
-                        .filter_map(|x| parse_length(x, em, ctx))
-                        .collect();
-                    match vals.len() {
-                        1 => {
-                            style.margin_top = vals[0];
-                            style.margin_bottom = vals[0];
-                            style.margin_left = vals[0];
-                            style.margin_right = vals[0];
-                        }
-                        2 => {
-                            style.margin_top = vals[0];
-                            style.margin_bottom = vals[0];
-                            style.margin_left = vals[1];
-                            style.margin_right = vals[1];
-                        }
-                        3 => {
-                            style.margin_top = vals[0];
-                            style.margin_left = vals[1];
-                            style.margin_right = vals[1];
-                            style.margin_bottom = vals[2];
-                        }
-                        4.. => {
-                            style.margin_top = vals[0];
-                            style.margin_right = vals[1];
-                            style.margin_bottom = vals[2];
-                            style.margin_left = vals[3];
-                        }
-                        _ => {}
-                    }
-                }
-                "margin-top" => {
-                    if let Some(px) = parse_length(v, em, ctx) {
-                        style.margin_top = px;
-                    }
-                }
-                "margin-bottom" => {
-                    if let Some(px) = parse_length(v, em, ctx) {
-                        style.margin_bottom = px;
-                    }
-                }
-                "margin-left" => {
-                    if let Some(px) = parse_length(v, em, ctx) {
-                        style.margin_left = px;
-                    }
-                }
-                "margin-right" => {
-                    if let Some(px) = parse_length(v, em, ctx) {
-                        style.margin_right = px;
-                    }
-                }
-                // Block-direction logical margins: set both
-                // physical candidates; layout reads the pair for
-                // the writing mode.
-                "margin-block-start" => {
-                    if let Some(px) = parse_length(v, em, ctx) {
-                        style.margin_top = px;
-                        style.margin_right = px;
-                    }
-                }
-                "margin-block-end" => {
-                    if let Some(px) = parse_length(v, em, ctx) {
-                        style.margin_bottom = px;
-                        style.margin_left = px;
-                    }
-                }
-                "margin-inline-start" | "padding-inline-start" => {
-                    if let Some(px) = parse_length(v, em, ctx) {
-                        style.inline_start_indent = px.max(0.0);
-                    }
-                }
-                "ruby-position" => {
-                    style.ruby_under = v.to_ascii_lowercase().contains("under");
-                }
-                "line-height" => {
-                    style.line_height = if v.eq_ignore_ascii_case("normal") {
-                        None
-                    } else if let Ok(n) = v.parse::<f32>() {
-                        Some(n)
-                    } else {
-                        parse_length(v, em, ctx).map(|px| px / em)
-                    }
-                    // Zero/negative/huge line-height would make
-                    // the line breaker mint unbounded lines.
-                    .filter(|n| n.is_finite())
-                    .map(|n| n.clamp(0.5, 10.0));
-                }
-                "text-align" => {
-                    style.text_align = match v.to_ascii_lowercase().as_str() {
-                        "center" => TextAlign::Center,
-                        "right" | "end" => TextAlign::End,
-                        "justify" | "justify-all" => TextAlign::Justify,
-                        _ => TextAlign::Start,
-                    };
-                }
-                "text-combine-upright" | "-epub-text-combine" => {
-                    // `-epub-text-combine`・`-webkit-text-combine` は `normalize_property` で
-                    // `-epub-text-combine` になる。EPUB 3.0 の `horizontal`（と `horizontal 整数`）は
-                    // 「組む」、`none` は「組まない」。接頭辞のない `text-combine-upright` は
-                    // `horizontal` を読まない。
-                    let (combine, max_digits) = parse_text_combine(v, prop == "-epub-text-combine");
-                    style.text_combine_upright = combine;
-                    style.text_combine_max_digits = max_digits;
-                }
-                "text-emphasis" => {
-                    // Shorthand: <style> || <color>.
-                    let mut rest = v.trim().to_string();
-                    if let Some((mark, tail)) = parse_emphasis_style(&rest) {
-                        style.text_emphasis = mark.is_some();
-                        style.emphasis_mark = mark;
-                        rest = tail;
-                    }
-                    if let Some(color) = parse_color(rest.trim()) {
-                        style.emphasis_color = Some(color);
-                    }
-                }
-                "text-emphasis-style" => {
-                    if let Some((mark, _)) = parse_emphasis_style(v) {
-                        style.text_emphasis = mark.is_some();
-                        style.emphasis_mark = mark;
-                    }
-                }
-                "text-emphasis-color" => {
-                    style.emphasis_color = parse_color(v);
-                }
-                "text-emphasis-position" => {
-                    let v = v.to_ascii_lowercase();
-                    style.emphasis_under = v.contains("under") || v.contains("left");
-                }
-                "orphans" => {
-                    if let Ok(n) = v.trim().parse::<usize>() {
-                        style.orphans = n.clamp(1, 100);
-                    }
-                }
-                "widows" => {
-                    if let Ok(n) = v.trim().parse::<usize>() {
-                        style.widows = n.clamp(1, 100);
-                    }
-                }
-                "tab-size" => {
-                    style.tab_size = if let Ok(n) = v.trim().parse::<f32>() {
-                        n.clamp(0.0, 100.0)
-                    } else {
-                        parse_length(v, em, ctx)
-                            .map(|px| (px / (em * 0.5)).clamp(0.0, 100.0))
-                            .unwrap_or(style.tab_size)
-                    };
-                }
-                "text-spacing-trim" => {
-                    style.text_spacing_trim = v.trim().to_ascii_lowercase();
-                }
-                "text-autospace" => {
-                    style.text_autospace = v.trim().to_ascii_lowercase();
-                }
-                "ruby-overhang" => {
-                    style.ruby_overhang = v.trim().to_ascii_lowercase();
-                }
-                "initial-letter" => {
-                    // <number> [<integer>]: size in lines.
-                    style.initial_letter = v
-                        .split_whitespace()
-                        .next()
-                        .and_then(|n| n.parse::<f32>().ok())
-                        .filter(|n| *n >= 1.0)
-                        .map(|n| n.min(10.0));
-                }
-                "column-span" => {
-                    style.column_span_all = v.trim().eq_ignore_ascii_case("all");
-                }
-                "column-rule" | "column-rule-width" => {
-                    let mut width = 1.0f32;
-                    let mut color = None;
-                    for token in v.split_whitespace() {
-                        let t = token.to_ascii_lowercase();
-                        match t.as_str() {
-                            "thin" => width = 1.0,
-                            "medium" => width = 3.0,
-                            "thick" => width = 5.0,
-                            "none" | "hidden" => width = 0.0,
-                            _ => {
-                                if let Some(px) = parse_length(&t, em, ctx) {
-                                    if t.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-                                        width = px;
-                                        continue;
-                                    }
-                                }
-                                if let Some(c) = parse_color(&t) {
-                                    color = Some(c);
-                                }
+            }
+        }
+        "font-feature-settings" => {
+            style.font_feature_settings = parse_feature_settings(v);
+        }
+        "font-kerning" => style.font_kerning = v.to_ascii_lowercase(),
+        "font-stretch" | "font-width" => {
+            style.font_stretch = match v.trim().to_ascii_lowercase().as_str() {
+                "ultra-condensed" => 50.0,
+                "extra-condensed" => 62.5,
+                "condensed" => 75.0,
+                "semi-condensed" => 87.5,
+                "normal" => 100.0,
+                "semi-expanded" => 112.5,
+                "expanded" => 125.0,
+                "extra-expanded" => 150.0,
+                "ultra-expanded" => 200.0,
+                other => other
+                    .strip_suffix('%')
+                    .and_then(|n| n.parse::<f32>().ok())
+                    .unwrap_or(100.0),
+            }
+            .clamp(10.0, 400.0);
+        }
+        "font-variation-settings" => {
+            style.font_variation_settings = split_top_level(v, ',')
+                .iter()
+                .filter_map(|part| {
+                    let tokens = split_value_tokens(part.trim());
+                    let tag = tokens.first()?.trim_matches(['"', '\'']).to_string();
+                    let value = tokens.get(1)?.parse::<f32>().ok()?;
+                    Some((tag, value))
+                })
+                .take(32)
+                .collect();
+        }
+        "font-optical-sizing" => {}
+        "font" => {
+            // font: [style] [variant] [weight] size[/line-height] family
+            let tokens = split_value_tokens(v);
+            let mut size_idx = None;
+            for (i, token) in tokens.iter().enumerate() {
+                let t = token.to_ascii_lowercase();
+                match t.as_str() {
+                    "italic" | "oblique" => style.italic = true,
+                    "small-caps" => style.small_caps = true,
+                    "bold" => style.font_weight = 700,
+                    "normal" => {}
+                    _ => {
+                        if let Ok(w) = t.parse::<u16>() {
+                            if (100..=900).contains(&w) {
+                                style.font_weight = w;
+                                continue;
                             }
                         }
-                    }
-                    style.column_rule = if width > 0.0 {
-                        Some((width.min(50.0), color))
-                    } else {
-                        None
-                    };
-                }
-                "column-rule-color" => {
-                    if let Some(rule) = &mut style.column_rule {
-                        rule.1 = parse_color(v);
-                    }
-                }
-                "hyphenate-character" => {
-                    let v = v.trim();
-                    style.hyphenate_character = if v.eq_ignore_ascii_case("auto") {
-                        None
-                    } else {
-                        Some(v.trim_matches(['"', '\'']).chars().take(4).collect())
-                    };
-                }
-                "hyphenate-limit-chars" => {
-                    let nums: Vec<usize> = v
-                        .split_whitespace()
-                        .map(|t| t.parse::<usize>().unwrap_or(0))
-                        .collect();
-                    if !nums.is_empty() {
-                        style.hyphenate_limit_chars = (
-                            nums[0].clamp(1, 100),
-                            nums.get(1).copied().unwrap_or(2).clamp(1, 50),
-                            nums.get(2).copied().unwrap_or(2).clamp(1, 50),
-                        );
-                    }
-                }
-                "text-wrap" | "text-wrap-mode" | "text-wrap-style" => {
-                    let v = v.trim().to_ascii_lowercase();
-                    style.text_wrap = if v.contains("nowrap") {
-                        "nowrap".to_string()
-                    } else if v.contains("balance") {
-                        "balance".to_string()
-                    } else if v.contains("pretty") {
-                        "pretty".to_string()
-                    } else {
-                        "wrap".to_string()
-                    };
-                }
-                "page" => {
-                    let v = v.trim();
-                    style.page_name = if v.eq_ignore_ascii_case("auto") || v.is_empty() {
-                        None
-                    } else {
-                        Some(v.chars().take(64).collect())
-                    };
-                }
-                // Logical border shorthands map to physical
-                // sides through the writing mode/direction.
-                "border-inline"
-                | "border-block"
-                | "border-inline-start"
-                | "border-inline-end"
-                | "border-block-start"
-                | "border-block-end" => {
-                    let vertical = is_vertical_mode(style.writing_mode.as_deref());
-                    let rtl = style.direction_rtl;
-                    // side indices: top=0 right=1 bottom=2 left=3
-                    let sides: &[usize] = match (prop, vertical, rtl) {
-                        ("border-inline", false, _) => &[3, 1],
-                        ("border-inline", true, _) => &[0, 2],
-                        ("border-block", false, _) => &[0, 2],
-                        ("border-block", true, _) => &[1, 3],
-                        ("border-inline-start", false, false) => &[3],
-                        ("border-inline-start", false, true) => &[1],
-                        ("border-inline-start", true, _) => &[0],
-                        ("border-inline-end", false, false) => &[1],
-                        ("border-inline-end", false, true) => &[3],
-                        ("border-inline-end", true, _) => &[2],
-                        ("border-block-start", false, _) => &[0],
-                        ("border-block-start", true, _) => &[1],
-                        ("border-block-end", false, _) => &[2],
-                        ("border-block-end", true, _) => &[3],
-                        _ => &[],
-                    };
-                    let mut width = None;
-                    let mut color = None;
-                    let mut style_none = false;
-                    for token in v.split_whitespace() {
-                        let t = token.to_ascii_lowercase();
-                        match t.as_str() {
-                            "none" | "hidden" => style_none = true,
-                            "thin" => width = Some(1.0),
-                            "medium" => width = Some(3.0),
-                            "thick" => width = Some(5.0),
-                            "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge"
-                            | "inset" | "outset" => {}
-                            _ => {
-                                if let Some(px) = parse_length(&t, em, ctx) {
-                                    if t.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-                                        width = Some(px);
-                                        continue;
-                                    }
-                                }
-                                if let Some(c) = parse_color(&t) {
-                                    color = Some(c);
-                                }
-                            }
-                        }
-                    }
-                    for &side in sides {
-                        style.border_widths[side] = if style_none {
-                            0.0
-                        } else {
-                            width.unwrap_or(3.0)
-                        };
-                        if color.is_some() {
-                            style.border_colors[side] = color;
-                        }
-                    }
-                    style.border_width = style.border_widths.iter().copied().fold(0.0f32, f32::max);
-                }
-                "letter-spacing" => {
-                    if v.eq_ignore_ascii_case("normal") {
-                        style.letter_spacing = 0.0;
-                    } else if let Some(px) = parse_length(v, em, ctx) {
-                        style.letter_spacing = px.clamp(-em, em * 4.0);
-                    }
-                }
-                "hyphens" | "-epub-hyphens" | "-webkit-hyphens" => {
-                    style.hyphens = !v.eq_ignore_ascii_case("none");
-                }
-                "float" => {
-                    style.float = match v.to_ascii_lowercase().as_str() {
-                        "left" => Float::Left,
-                        "right" => Float::Right,
-                        // Logical floats resolve against the
-                        // direction; in vertical writing the
-                        // inline start is the top of the column,
-                        // approximated by the block-start side.
-                        "inline-start" => {
-                            if style.direction_rtl {
-                                Float::Right
-                            } else {
-                                Float::Left
-                            }
-                        }
-                        "inline-end" => {
-                            if style.direction_rtl {
-                                Float::Left
-                            } else {
-                                Float::Right
-                            }
-                        }
-                        _ => Float::None,
-                    };
-                }
-                "clear" => {
-                    style.clear = match v.to_ascii_lowercase().as_str() {
-                        "left" => Clear::Left,
-                        "right" => Clear::Right,
-                        "both" => Clear::Both,
-                        "inline-start" => {
-                            if style.direction_rtl {
-                                Clear::Right
-                            } else {
-                                Clear::Left
-                            }
-                        }
-                        "inline-end" => {
-                            if style.direction_rtl {
-                                Clear::Left
-                            } else {
-                                Clear::Right
-                            }
-                        }
-                        _ => Clear::None,
-                    };
-                }
-                // Percentages on box sizes refer to the page, not
-                // the font size (img width: 50%, td width: 30%).
-                "width" => style.width = parse_box_length(v, em, ctx, ctx.page_width),
-                "height" => style.height = parse_box_length(v, em, ctx, ctx.page_height),
-                "min-width" => style.min_width = parse_box_length(v, em, ctx, ctx.page_width),
-                "max-width" => style.max_width = parse_box_length(v, em, ctx, ctx.page_width),
-                // Logical sizes map through the element's
-                // writing mode (vertical: inline = height).
-                "inline-size" => {
-                    if is_vertical_mode(style.writing_mode.as_deref()) {
-                        style.height = parse_box_length(v, em, ctx, ctx.page_height);
-                    } else {
-                        style.width = parse_box_length(v, em, ctx, ctx.page_width);
-                    }
-                }
-                "block-size" => {
-                    if is_vertical_mode(style.writing_mode.as_deref()) {
-                        style.width = parse_box_length(v, em, ctx, ctx.page_width);
-                    } else {
-                        style.height = parse_box_length(v, em, ctx, ctx.page_height);
-                    }
-                }
-                "min-inline-size" => {
-                    if is_vertical_mode(style.writing_mode.as_deref()) {
-                        style.min_height = parse_box_length(v, em, ctx, ctx.page_height);
-                    } else {
-                        style.min_width = parse_box_length(v, em, ctx, ctx.page_width);
-                    }
-                }
-                "max-inline-size" => {
-                    if is_vertical_mode(style.writing_mode.as_deref()) {
-                        style.max_height = parse_box_length(v, em, ctx, ctx.page_height);
-                    } else {
-                        style.max_width = parse_box_length(v, em, ctx, ctx.page_width);
-                    }
-                }
-                "min-block-size" => {
-                    if is_vertical_mode(style.writing_mode.as_deref()) {
-                        style.min_width = parse_box_length(v, em, ctx, ctx.page_width);
-                    } else {
-                        style.min_height = parse_box_length(v, em, ctx, ctx.page_height);
-                    }
-                }
-                "max-block-size" => {
-                    if is_vertical_mode(style.writing_mode.as_deref()) {
-                        style.max_width = parse_box_length(v, em, ctx, ctx.page_width);
-                    } else {
-                        style.max_height = parse_box_length(v, em, ctx, ctx.page_height);
-                    }
-                }
-                "text-decoration" | "text-decoration-line" => {
-                    let v = v.to_ascii_lowercase();
-                    if v.trim() == "none" {
-                        style.underline = false;
-                        style.overline = false;
-                        style.line_through = false;
-                    } else {
-                        style.underline |= v.contains("underline");
-                        style.overline |= v.contains("overline");
-                        style.line_through |= v.contains("line-through");
-                    }
-                }
-                "text-decoration-color" => {
-                    style.decoration_color = parse_color(v);
-                }
-                "text-decoration-thickness" => {
-                    style.decoration_thickness =
-                        parse_length(v, em, ctx).map(|px| px.clamp(0.5, 100.0));
-                }
-                "border" => {
-                    // Shorthand: width / style / colour in any order.
-                    let mut width = None;
-                    let mut color = None;
-                    let mut style_none = false;
-                    for token in v.split_whitespace() {
-                        let t = token.to_ascii_lowercase();
-                        match t.as_str() {
-                            "none" | "hidden" => style_none = true,
-                            "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge"
-                            | "inset" | "outset" => {}
-                            "thin" => width = Some(1.0),
-                            "medium" => width = Some(3.0),
-                            "thick" => width = Some(5.0),
-                            _ => {
-                                if let Some(px) = parse_length(&t, em, ctx) {
-                                    if t.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-                                        width = Some(px);
-                                        continue;
-                                    }
-                                }
-                                if let Some(c) = parse_color(&t) {
-                                    color = Some(c);
-                                }
-                            }
-                        }
-                    }
-                    style.border_width = if style_none {
-                        0.0
-                    } else {
-                        width.unwrap_or(1.0)
-                    };
-                    style.border_widths = [style.border_width; 4];
-                    if color.is_some() {
-                        style.border_color = color;
-                        style.border_colors = [color; 4];
-                    }
-                }
-                "border-width" => {
-                    let vals: Vec<f32> = split_value_tokens(v)
-                        .iter()
-                        .filter_map(|t| match t.to_ascii_lowercase().as_str() {
-                            "thin" => Some(1.0),
-                            "medium" => Some(3.0),
-                            "thick" => Some(5.0),
-                            _ => parse_length(t, em, ctx),
-                        })
-                        .collect();
-                    style.border_widths = match vals.len() {
-                        1 => [vals[0]; 4],
-                        2 => [vals[0], vals[1], vals[0], vals[1]],
-                        3 => [vals[0], vals[1], vals[2], vals[1]],
-                        4.. => [vals[0], vals[1], vals[2], vals[3]],
-                        _ => style.border_widths,
-                    };
-                    style.border_width = style.border_widths.iter().copied().fold(0.0, f32::max);
-                }
-                "border-color" => {
-                    let vals: Vec<Option<[u8; 4]>> = split_value_tokens(v)
-                        .iter()
-                        .map(|t| parse_color(t))
-                        .collect();
-                    style.border_colors = match vals.len() {
-                        1 => [vals[0]; 4],
-                        2 => [vals[0], vals[1], vals[0], vals[1]],
-                        3 => [vals[0], vals[1], vals[2], vals[1]],
-                        4.. => [vals[0], vals[1], vals[2], vals[3]],
-                        _ => style.border_colors,
-                    };
-                    style.border_color = style.border_colors[0];
-                }
-                "padding" => {
-                    let vals: Vec<f32> = split_value_tokens(v)
-                        .iter()
-                        .filter_map(|t| parse_length(t, em, ctx))
-                        .map(|px| px.max(0.0))
-                        .collect();
-                    style.padding_sides = match vals.len() {
-                        1 => [vals[0]; 4],
-                        2 => [vals[0], vals[1], vals[0], vals[1]],
-                        3 => [vals[0], vals[1], vals[2], vals[1]],
-                        4.. => [vals[0], vals[1], vals[2], vals[3]],
-                        _ => style.padding_sides,
-                    };
-                    style.padding = style.padding_sides[0];
-                    if style.padding_sides[3] > 0.0 {
-                        style.inline_start_indent =
-                            style.inline_start_indent.max(style.padding_sides[3]);
-                    }
-                }
-                "column-count" => {
-                    style.column_count = v.trim().parse::<usize>().ok().filter(|n| *n >= 1);
-                }
-                "column-width" => {
-                    style.column_width = parse_length(v, em, ctx).filter(|w| *w > 0.0);
-                }
-                "column-gap" => {
-                    style.column_gap = parse_length(v, em, ctx).filter(|w| *w >= 0.0);
-                    if let Some(px) = style.column_gap {
-                        style.gap.1 = px;
-                    }
-                }
-                "columns" => {
-                    // Shorthand: count and/or width in any order.
-                    for token in v.split_whitespace() {
-                        if let Ok(n) = token.parse::<usize>() {
-                            if n >= 1 {
-                                style.column_count = Some(n);
-                            }
-                        } else if let Some(w) = parse_length(token, em, ctx) {
-                            if w > 0.0 {
-                                style.column_width = Some(w);
-                            }
-                        }
-                    }
-                }
-                "border-style" => {
-                    let vals: Vec<String> = split_value_tokens(v)
-                        .into_iter()
-                        .map(|t| t.to_ascii_lowercase())
-                        .collect();
-                    let styles: Vec<Option<String>> = vals.into_iter().map(Some).collect();
-                    style.border_styles = match styles.len() {
-                        1 => [
-                            styles[0].clone(),
-                            styles[0].clone(),
-                            styles[0].clone(),
-                            styles[0].clone(),
-                        ],
-                        2 => [
-                            styles[0].clone(),
-                            styles[1].clone(),
-                            styles[0].clone(),
-                            styles[1].clone(),
-                        ],
-                        3 => [
-                            styles[0].clone(),
-                            styles[1].clone(),
-                            styles[2].clone(),
-                            styles[1].clone(),
-                        ],
-                        4.. => [
-                            styles[0].clone(),
-                            styles[1].clone(),
-                            styles[2].clone(),
-                            styles[3].clone(),
-                        ],
-                        _ => style.border_styles.clone(),
-                    };
-                    for side in 0..4 {
-                        if style.border_styles[side].as_deref() == Some("none") {
-                            style.border_widths[side] = 0.0;
-                        } else if style.border_widths[side] == 0.0 {
-                            style.border_widths[side] = 1.0;
-                        }
-                    }
-                    style.border_width = style.border_widths.iter().copied().fold(0.0, f32::max);
-                }
-                "display" => {
-                    style.display = match v.to_ascii_lowercase().as_str() {
-                        "none" => Display::None,
-                        "flex" => Display::Flex,
-                        "inline-flex" => Display::InlineFlex,
-                        "grid" => Display::Grid,
-                        "inline-grid" => Display::InlineGrid,
-                        "inline" => Display::Inline,
-                        "inline-block" => Display::InlineBlock,
-                        "table" | "inline-table" => Display::Table,
-                        "list-item" => Display::ListItem,
-                        _ => Display::Block,
-                    };
-                    style.display_none = style.display == Display::None;
-                }
-                "flex-direction" => {
-                    style.flex_direction = match v.to_ascii_lowercase().as_str() {
-                        "row-reverse" => FlexDirection::RowReverse,
-                        "column" => FlexDirection::Column,
-                        "column-reverse" => FlexDirection::ColumnReverse,
-                        _ => FlexDirection::Row,
-                    };
-                }
-                "flex-wrap" => {
-                    style.flex_wrap =
-                        matches!(v.to_ascii_lowercase().as_str(), "wrap" | "wrap-reverse");
-                }
-                "flex-flow" => {
-                    for token in v.split_whitespace() {
-                        match token.to_ascii_lowercase().as_str() {
-                            "row-reverse" => style.flex_direction = FlexDirection::RowReverse,
-                            "column" => style.flex_direction = FlexDirection::Column,
-                            "column-reverse" => style.flex_direction = FlexDirection::ColumnReverse,
-                            "wrap" | "wrap-reverse" => style.flex_wrap = true,
-                            "nowrap" => style.flex_wrap = false,
-                            _ => {}
-                        }
-                    }
-                }
-                "justify-content" => {
-                    style.justify_content = parse_justify(v);
-                }
-                "align-items" => {
-                    style.align_items = parse_align(v);
-                }
-                "align-self" => {
-                    style.align_self = if v.eq_ignore_ascii_case("auto") {
-                        None
-                    } else {
-                        Some(parse_align(v))
-                    };
-                }
-                "align-content" => {
-                    style.align_content = Some(parse_justify(v));
-                }
-                "gap" | "grid-gap" => {
-                    let vals: Vec<f32> = v
-                        .split_whitespace()
-                        .filter_map(|x| parse_length(x, em, ctx))
-                        .collect();
-                    if let Some(&row) = vals.first() {
-                        style.gap = (row.max(0.0), vals.get(1).copied().unwrap_or(row).max(0.0));
-                    }
-                }
-                "row-gap" | "grid-row-gap" => {
-                    if let Some(px) = parse_length(v, em, ctx) {
-                        style.gap.0 = px.max(0.0);
-                    }
-                }
-                "flex-grow" => {
-                    if let Ok(n) = v.parse::<f32>() {
-                        if n.is_finite() {
-                            style.flex_grow = n.clamp(0.0, 1000.0);
-                        }
-                    }
-                }
-                "flex-shrink" => {
-                    if let Ok(n) = v.parse::<f32>() {
-                        if n.is_finite() {
-                            style.flex_shrink = n.clamp(0.0, 1000.0);
-                        }
-                    }
-                }
-                "flex-basis" => {
-                    style.flex_basis =
-                        parse_box_length(v, em, ctx, ctx.page_width).filter(|w| *w >= 0.0);
-                }
-                "flex" => {
-                    // Shorthand: none | <grow> [<shrink>] [<basis>].
-                    let lower = v.to_ascii_lowercase();
-                    if lower.trim() == "none" {
-                        style.flex_grow = 0.0;
-                        style.flex_shrink = 0.0;
-                    } else {
-                        let mut nums = Vec::new();
-                        for token in lower.split_whitespace() {
-                            if let Ok(n) = token.parse::<f32>() {
-                                nums.push(n);
-                            } else if let Some(px) =
-                                parse_box_length(token, em, ctx, ctx.page_width)
-                            {
-                                style.flex_basis = Some(px.max(0.0));
-                            }
-                        }
-                        if let Some(&g) = nums.first() {
-                            style.flex_grow = g.clamp(0.0, 1000.0);
-                        }
-                        if let Some(&sh) = nums.get(1) {
-                            style.flex_shrink = sh.clamp(0.0, 1000.0);
-                        }
-                        if nums.len() == 1 && style.flex_basis.is_none() {
-                            // `flex: 1` means basis 0%.
-                            style.flex_basis = Some(0.0);
-                        }
-                    }
-                }
-                "order" => {
-                    if let Ok(n) = v.parse::<i32>() {
-                        style.order = n.clamp(-100_000, 100_000);
-                    }
-                }
-                "grid-template-columns" => {
-                    style.grid_template_columns = parse_tracks(v, em, ctx);
-                }
-                "grid-template-rows" => {
-                    style.grid_template_rows = parse_tracks(v, em, ctx);
-                }
-                "grid-column" => {
-                    let parts: Vec<&str> = v.split('/').collect();
-                    style.grid_column_start = parts.first().and_then(|p| p.trim().parse().ok());
-                    style.grid_column_end = parts.get(1).and_then(|p| p.trim().parse().ok());
-                    if let Some(n) = parse_span(v) {
-                        style.grid_column_span = n;
-                    } else if let (Some(start), Some(end)) =
-                        (style.grid_column_start, style.grid_column_end)
-                    {
-                        if end > start {
-                            style.grid_column_span = ((end - start) as usize).clamp(1, 64);
-                        }
-                    }
-                }
-                "grid-column-end" => {
-                    style.grid_column_end = v.trim().parse().ok();
-                    if let Some(n) = parse_span(v) {
-                        style.grid_column_span = n;
-                    }
-                }
-                "grid-row" => {
-                    let parts: Vec<&str> = v.split('/').collect();
-                    style.grid_row_start = parts.first().and_then(|p| p.trim().parse().ok());
-                    style.grid_row_end = parts.get(1).and_then(|p| p.trim().parse().ok());
-                    if let Some(n) = parse_span(v) {
-                        style.grid_row_span = n;
-                    } else if let (Some(start), Some(end)) =
-                        (style.grid_row_start, style.grid_row_end)
-                    {
-                        if end > start {
-                            style.grid_row_span = ((end - start) as usize).clamp(1, 64);
-                        }
-                    }
-                }
-                "grid-row-end" => {
-                    style.grid_row_end = v.trim().parse().ok();
-                    if let Some(n) = parse_span(v) {
-                        style.grid_row_span = n;
-                    }
-                }
-                "visibility" => {
-                    let v = v.to_ascii_lowercase();
-                    style.visibility_hidden = v == "hidden" || v == "collapse";
-                    style.visibility_collapse = v == "collapse";
-                }
-                "opacity" => {
-                    if let Ok(n) = v.trim_end_matches('%').parse::<f32>() {
-                        let n = if v.ends_with('%') { n / 100.0 } else { n };
-                        if n.is_finite() {
-                            style.opacity = n.clamp(0.0, 1.0);
-                        }
-                    }
-                }
-                "text-transform" => {
-                    style.text_transform = match v.to_ascii_lowercase().as_str() {
-                        "uppercase" => TextTransform::Uppercase,
-                        "lowercase" => TextTransform::Lowercase,
-                        "capitalize" => TextTransform::Capitalize,
-                        "full-width" | "-epub-fullwidth" => TextTransform::FullWidth,
-                        _ => TextTransform::None,
-                    };
-                }
-                "white-space" => {
-                    style.white_space = match v.to_ascii_lowercase().as_str() {
-                        "pre" => WhiteSpace::Pre,
-                        "pre-wrap" => WhiteSpace::PreWrap,
-                        "nowrap" => WhiteSpace::Nowrap,
-                        "pre-line" => WhiteSpace::PreLine,
-                        _ => WhiteSpace::Normal,
-                    };
-                }
-                "word-break" => {
-                    style.break_all = v.eq_ignore_ascii_case("break-all");
-                }
-                "overflow-wrap" | "word-wrap" => {
-                    style.overflow_wrap = v.to_ascii_lowercase();
-                    if v.eq_ignore_ascii_case("anywhere") {
-                        style.break_all = true;
-                    }
-                }
-                "vertical-align" => {
-                    style.baseline_shift = match v.to_ascii_lowercase().as_str() {
-                        "super" => 0.35,
-                        "sub" => -0.2,
-                        _ => parse_length(v, em, ctx).map(|px| px / em).unwrap_or(0.0),
-                    }
-                    .clamp(-1.0, 1.0);
-                }
-                "list-style-type" => {
-                    // String / symbols() markers keep their case.
-                    let trimmed = v.trim();
-                    style.list_style_type = Some(
-                        if trimmed.starts_with(['"', '\''])
-                            || trimmed.to_ascii_lowercase().starts_with("symbols(")
+                        let size_part = t.split('/').next().unwrap_or("");
+                        if parse_length(size_part, parent_font, ctx).is_some()
+                            && size_part.chars().next().is_some_and(|c| c.is_ascii_digit())
                         {
-                            trimmed.to_string()
-                        } else {
-                            trimmed.to_ascii_lowercase()
-                        },
-                    );
-                }
-                "list-style" => {
-                    for token in v.split_whitespace() {
-                        let t = token.to_ascii_lowercase();
-                        if matches!(
-                            t.as_str(),
-                            "none"
-                                | "disc"
-                                | "circle"
-                                | "square"
-                                | "decimal"
-                                | "decimal-leading-zero"
-                                | "lower-alpha"
-                                | "upper-alpha"
-                                | "lower-roman"
-                                | "upper-roman"
-                                | "cjk-ideographic"
-                                | "hiragana"
-                                | "katakana"
-                        ) {
-                            style.list_style_type = Some(t);
+                            size_idx = Some(i);
+                            break;
                         }
                     }
                 }
-                "page-break-before" | "break-before" => {
-                    let v = v.to_ascii_lowercase();
-                    style.page_break_before = matches!(
-                        v.as_str(),
-                        "always" | "page" | "left" | "right" | "recto" | "verso"
-                    );
-                    style.break_before_parity = match v.as_str() {
-                        "left" | "verso" => Some("verso".to_string()),
-                        "right" | "recto" => Some("recto".to_string()),
-                        _ => None,
-                    };
-                    style.break_before_column = v == "column";
+            }
+            if let Some(i) = size_idx {
+                let token = tokens[i].clone();
+                if let Some(px) =
+                    parse_length(token.split('/').next().unwrap_or(""), parent_font, ctx)
+                {
+                    let cap = ctx.font_size_cap.max(1.0);
+                    style.font_size = px.clamp(1.0, cap);
                 }
-                "page-break-after" | "break-after" => {
-                    let v = v.to_ascii_lowercase();
-                    style.page_break_after = matches!(
-                        v.as_str(),
-                        "always" | "page" | "left" | "right" | "recto" | "verso"
-                    );
-                    style.break_after_parity = match v.as_str() {
-                        "left" | "verso" => Some("verso".to_string()),
-                        "right" | "recto" => Some("recto".to_string()),
-                        _ => None,
-                    };
-                    style.break_after_column = v == "column";
+                if let Some((_, lh)) = token.split_once('/') {
+                    style.line_height = lh
+                        .parse::<f32>()
+                        .ok()
+                        .or_else(|| parse_length(lh, em, ctx).map(|px| px / em))
+                        .filter(|n| n.is_finite())
+                        .map(|n| n.clamp(0.5, 10.0));
                 }
-                "page-break-inside" | "break-inside" => {
-                    style.break_inside_avoid = v.eq_ignore_ascii_case("avoid");
+                if i + 1 < tokens.len() {
+                    style.font_family = first_family(&tokens[i + 1..].join(" "));
                 }
-                "direction" => {
-                    style.direction_rtl = v.eq_ignore_ascii_case("rtl");
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// 行の組み方（行揃え・折り返し・禁則・書字方向・字間）に関わるプロパティを、`style` へ反映する。
+/// 扱うプロパティなら `true`、扱わないなら何もせず `false` を返す。
+fn apply_text_layout_declaration(
+    style: &mut ComputedStyle,
+    prop: &str,
+    v: &str,
+    env: &DeclEnv<'_>,
+) -> bool {
+    let DeclEnv { ctx, em, .. } = *env;
+    match prop {
+        "text-indent" => {
+            if let Some(px) = parse_length(v, em, ctx) {
+                style.text_indent = Some(px);
+            }
+        }
+        "line-height" => {
+            style.line_height = if v.eq_ignore_ascii_case("normal") {
+                None
+            } else if let Ok(n) = v.parse::<f32>() {
+                Some(n)
+            } else {
+                parse_length(v, em, ctx).map(|px| px / em)
+            }
+            // Zero/negative/huge line-height would make
+            // the line breaker mint unbounded lines.
+            .filter(|n| n.is_finite())
+            .map(|n| n.clamp(0.5, 10.0));
+        }
+        "text-align" => {
+            style.text_align = match v.to_ascii_lowercase().as_str() {
+                "center" => TextAlign::Center,
+                "right" | "end" => TextAlign::End,
+                "justify" | "justify-all" => TextAlign::Justify,
+                _ => TextAlign::Start,
+            };
+        }
+        "text-combine-upright" | "-epub-text-combine" => {
+            // `-epub-text-combine`・`-webkit-text-combine` は `normalize_property` で
+            // `-epub-text-combine` になる。EPUB 3.0 の `horizontal`（と `horizontal 整数`）は
+            // 「組む」、`none` は「組まない」。接頭辞のない `text-combine-upright` は
+            // `horizontal` を読まない。
+            let (combine, max_digits) = parse_text_combine(v, prop == "-epub-text-combine");
+            style.text_combine_upright = combine;
+            style.text_combine_max_digits = max_digits;
+        }
+        "tab-size" => {
+            style.tab_size = if let Ok(n) = v.trim().parse::<f32>() {
+                n.clamp(0.0, 100.0)
+            } else {
+                parse_length(v, em, ctx)
+                    .map(|px| (px / (em * 0.5)).clamp(0.0, 100.0))
+                    .unwrap_or(style.tab_size)
+            };
+        }
+        "hyphenate-limit-chars" => {
+            let nums: Vec<usize> = v
+                .split_whitespace()
+                .map(|t| t.parse::<usize>().unwrap_or(0))
+                .collect();
+            if !nums.is_empty() {
+                style.hyphenate_limit_chars = (
+                    nums[0].clamp(1, 100),
+                    nums.get(1).copied().unwrap_or(2).clamp(1, 50),
+                    nums.get(2).copied().unwrap_or(2).clamp(1, 50),
+                );
+            }
+        }
+        "text-wrap" | "text-wrap-mode" | "text-wrap-style" => {
+            let v = v.trim().to_ascii_lowercase();
+            style.text_wrap = if v.contains("nowrap") {
+                "nowrap".to_string()
+            } else if v.contains("balance") {
+                "balance".to_string()
+            } else if v.contains("pretty") {
+                "pretty".to_string()
+            } else {
+                "wrap".to_string()
+            };
+        }
+        "letter-spacing" => {
+            if v.eq_ignore_ascii_case("normal") {
+                style.letter_spacing = 0.0;
+            } else if let Some(px) = parse_length(v, em, ctx) {
+                style.letter_spacing = px.clamp(-em, em * 4.0);
+            }
+        }
+        "hyphens" | "-epub-hyphens" | "-webkit-hyphens" => {
+            style.hyphens = !v.eq_ignore_ascii_case("none");
+        }
+        "white-space" => {
+            style.white_space = match v.to_ascii_lowercase().as_str() {
+                "pre" => WhiteSpace::Pre,
+                "pre-wrap" => WhiteSpace::PreWrap,
+                "nowrap" => WhiteSpace::Nowrap,
+                "pre-line" => WhiteSpace::PreLine,
+                _ => WhiteSpace::Normal,
+            };
+        }
+        "word-break" => {
+            style.break_all = v.eq_ignore_ascii_case("break-all");
+        }
+        "overflow-wrap" | "word-wrap" => {
+            style.overflow_wrap = v.to_ascii_lowercase();
+            if v.eq_ignore_ascii_case("anywhere") {
+                style.break_all = true;
+            }
+        }
+        "vertical-align" => {
+            style.baseline_shift = match v.to_ascii_lowercase().as_str() {
+                "super" => 0.35,
+                "sub" => -0.2,
+                _ => parse_length(v, em, ctx).map(|px| px / em).unwrap_or(0.0),
+            }
+            .clamp(-1.0, 1.0);
+        }
+        "direction" => {
+            style.direction_rtl = v.eq_ignore_ascii_case("rtl");
+        }
+        "writing-mode" | "-epub-writing-mode" => {
+            style.writing_mode = Some(v.to_ascii_lowercase());
+        }
+        "text-orientation" => {
+            style.text_orientation = Some(v.to_ascii_lowercase());
+        }
+        "text-overflow" => style.text_overflow = v.to_ascii_lowercase(),
+        "line-break" => style.line_break = v.to_ascii_lowercase(),
+        "text-justify" => style.text_justify = v.to_ascii_lowercase(),
+        "text-align-last" => {
+            style.text_align_last = Some(match v.to_ascii_lowercase().as_str() {
+                "center" => TextAlign::Center,
+                "right" | "end" => TextAlign::End,
+                "justify" => TextAlign::Justify,
+                _ => TextAlign::Start,
+            });
+        }
+        "hanging-punctuation" => {
+            style.hanging_punctuation = !v.eq_ignore_ascii_case("none");
+        }
+        "word-spacing" => {
+            style.word_spacing = if v.eq_ignore_ascii_case("normal") {
+                0.0
+            } else {
+                parse_length(v, em, ctx).unwrap_or(0.0).clamp(-em, em * 4.0)
+            };
+        }
+        "unicode-bidi" => style.unicode_bidi = v.to_ascii_lowercase(),
+        _ => return false,
+    }
+    true
+}
+
+/// 文字の見た目（色・下線・圏点・ルビ・生成する内容・カウンター）に関わるプロパティを、`style` へ反映する。
+/// 扱うプロパティなら `true`、扱わないなら何もせず `false` を返す。
+fn apply_text_style_declaration(
+    style: &mut ComputedStyle,
+    _prop: &str,
+    v: &str,
+    env: &DeclEnv<'_>,
+) -> bool {
+    let DeclEnv { ctx, em, .. } = *env;
+    match _prop {
+        "color" => {
+            if let Some(c) = parse_color(v) {
+                style.color = c;
+                style.color_set = true;
+            }
+        }
+        "ruby-position" => {
+            style.ruby_under = v.to_ascii_lowercase().contains("under");
+        }
+        "text-emphasis" => {
+            // Shorthand: <style> || <color>.
+            let mut rest = v.trim().to_string();
+            if let Some((mark, tail)) = parse_emphasis_style(&rest) {
+                style.text_emphasis = mark.is_some();
+                style.emphasis_mark = mark;
+                rest = tail;
+            }
+            if let Some(color) = parse_color(rest.trim()) {
+                style.emphasis_color = Some(color);
+            }
+        }
+        "text-emphasis-style" => {
+            if let Some((mark, _)) = parse_emphasis_style(v) {
+                style.text_emphasis = mark.is_some();
+                style.emphasis_mark = mark;
+            }
+        }
+        "text-emphasis-color" => {
+            style.emphasis_color = parse_color(v);
+        }
+        "text-emphasis-position" => {
+            let v = v.to_ascii_lowercase();
+            style.emphasis_under = v.contains("under") || v.contains("left");
+        }
+        "text-spacing-trim" => {
+            style.text_spacing_trim = v.trim().to_ascii_lowercase();
+        }
+        "text-autospace" => {
+            style.text_autospace = v.trim().to_ascii_lowercase();
+        }
+        "ruby-overhang" => {
+            style.ruby_overhang = v.trim().to_ascii_lowercase();
+        }
+        "initial-letter" => {
+            // <number> [<integer>]: size in lines.
+            style.initial_letter = v
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<f32>().ok())
+                .filter(|n| *n >= 1.0)
+                .map(|n| n.min(10.0));
+        }
+        "hyphenate-character" => {
+            let v = v.trim();
+            style.hyphenate_character = if v.eq_ignore_ascii_case("auto") {
+                None
+            } else {
+                Some(v.trim_matches(['"', '\'']).chars().take(4).collect())
+            };
+        }
+        "text-decoration" | "text-decoration-line" => {
+            let v = v.to_ascii_lowercase();
+            if v.trim() == "none" {
+                style.underline = false;
+                style.overline = false;
+                style.line_through = false;
+            } else {
+                style.underline |= v.contains("underline");
+                style.overline |= v.contains("overline");
+                style.line_through |= v.contains("line-through");
+            }
+        }
+        "text-decoration-color" => {
+            style.decoration_color = parse_color(v);
+        }
+        "text-decoration-thickness" => {
+            style.decoration_thickness = parse_length(v, em, ctx).map(|px| px.clamp(0.5, 100.0));
+        }
+        "text-transform" => {
+            style.text_transform = match v.to_ascii_lowercase().as_str() {
+                "uppercase" => TextTransform::Uppercase,
+                "lowercase" => TextTransform::Lowercase,
+                "capitalize" => TextTransform::Capitalize,
+                "full-width" | "-epub-fullwidth" => TextTransform::FullWidth,
+                _ => TextTransform::None,
+            };
+        }
+        "text-decoration-style" => {
+            style.decoration_style = Some(v.to_ascii_lowercase());
+        }
+        "content" => {
+            style.content = Some(v.to_string());
+        }
+        "quotes" => style.quotes = parse_quotes(v),
+        "counter-reset" => style.counter_reset = parse_counter_list(v, 0),
+        "counter-increment" => style.counter_increment = parse_counter_list(v, 1),
+        "counter-set" => style.counter_set = parse_counter_list(v, 0),
+        "ruby-align" => style.ruby_align = v.to_ascii_lowercase(),
+        "text-underline-offset" => {
+            style.text_underline_offset = parse_length(v, em, ctx);
+        }
+        "text-decoration-skip-ink" => {}
+        _ => return false,
+    }
+    true
+}
+
+/// 背景・変形・影・フィルター・マスクなど、塗りに関わるプロパティを、`style` へ反映する。
+/// 扱うプロパティなら `true`、扱わないなら何もせず `false` を返す。
+fn apply_paint_declaration(
+    style: &mut ComputedStyle,
+    _prop: &str,
+    v: &str,
+    env: &DeclEnv<'_>,
+) -> bool {
+    let DeclEnv { ctx, em, .. } = *env;
+    match _prop {
+        "background-color" => {
+            style.background_color = if v.eq_ignore_ascii_case("currentcolor") {
+                Some(style.color)
+            } else {
+                parse_color(v)
+            };
+        }
+        "background" => {
+            if let Some(gradient) = parse_gradient(v, em, ctx) {
+                style.background_gradient = Some(gradient);
+            }
+            if let Some(url) = extract_url(v) {
+                style.background_image = Some(url);
+            }
+            for token in split_value_tokens(v) {
+                let t = token.to_ascii_lowercase();
+                if let Some(c) = parse_color(&t) {
+                    style.background_color = Some(c);
+                } else if matches!(
+                    t.as_str(),
+                    "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round"
+                ) {
+                    style.background_repeat = t.clone();
+                } else if matches!(t.as_str(), "cover" | "contain" | "auto") {
+                    style.background_size = Some(t.clone());
                 }
-                "font-variant" | "font-variant-caps" => {
-                    let v = v.to_ascii_lowercase();
-                    style.all_small_caps = v.contains("all-small-caps");
-                    style.small_caps = style.all_small_caps || v.contains("small-caps");
+            }
+            if let Some((_, size)) = v.split_once('/') {
+                let size = size.trim();
+                if !size.is_empty() {
+                    style.background_size =
+                        Some(size.split_whitespace().next().unwrap_or(size).to_string());
                 }
-                "min-height" => style.min_height = parse_box_length(v, em, ctx, ctx.page_height),
-                "max-height" => style.max_height = parse_box_length(v, em, ctx, ctx.page_height),
-                "border-radius" => {
-                    // 1-4 values, CSS corner order TL TR BR BL;
-                    // a `/` part (vertical radii) is ignored.
-                    let vals: Vec<f32> = v
-                        .split('/')
-                        .next()
-                        .unwrap_or("")
-                        .split_whitespace()
-                        .filter_map(|t| parse_length(t, em, ctx))
-                        .map(|px| px.clamp(0.0, 10_000.0))
-                        .collect();
-                    style.border_radii = match vals.len() {
-                        0 => [0.0; 4],
-                        1 => [vals[0]; 4],
-                        2 => [vals[0], vals[1], vals[0], vals[1]],
-                        3 => [vals[0], vals[1], vals[2], vals[1]],
-                        _ => [vals[0], vals[1], vals[2], vals[3]],
-                    };
-                    style.border_radius = style.border_radii[0];
+            }
+        }
+        "opacity" => {
+            if let Ok(n) = v.trim_end_matches('%').parse::<f32>() {
+                let n = if v.ends_with('%') { n / 100.0 } else { n };
+                if n.is_finite() {
+                    style.opacity = n.clamp(0.0, 1.0);
                 }
-                "border-top-left-radius" => {
-                    if let Some(px) = parse_length(v, em, ctx) {
-                        style.border_radii[0] = px.clamp(0.0, 10_000.0);
-                    }
-                }
-                "border-top-right-radius" => {
-                    if let Some(px) = parse_length(v, em, ctx) {
-                        style.border_radii[1] = px.clamp(0.0, 10_000.0);
-                    }
-                }
-                "border-bottom-right-radius" => {
-                    if let Some(px) = parse_length(v, em, ctx) {
-                        style.border_radii[2] = px.clamp(0.0, 10_000.0);
-                    }
-                }
-                "border-bottom-left-radius" => {
-                    if let Some(px) = parse_length(v, em, ctx) {
-                        style.border_radii[3] = px.clamp(0.0, 10_000.0);
-                    }
-                }
-                "text-decoration-style" => {
-                    style.decoration_style = Some(v.to_ascii_lowercase());
-                }
-                "object-fit" => {
-                    style.object_fit = Some(v.to_ascii_lowercase());
-                }
-                "object-position" => {
-                    let mut pos = (0.5f32, 0.5f32);
-                    for token in v.split_whitespace() {
-                        let t = token.to_ascii_lowercase();
-                        match t.as_str() {
-                            "left" => pos.0 = 0.0,
-                            "right" => pos.0 = 1.0,
-                            "top" => pos.1 = 0.0,
-                            "bottom" => pos.1 = 1.0,
-                            "center" => {}
-                            _ => {
-                                if let Some(pct) = t.strip_suffix('%') {
-                                    if let Ok(n) = pct.parse::<f32>() {
-                                        // First percentage is x,
-                                        // second is y.
-                                        if pos.0 == 0.5 && pos.1 == 0.5 {
-                                            pos.0 = (n / 100.0).clamp(0.0, 1.0);
-                                        } else {
-                                            pos.1 = (n / 100.0).clamp(0.0, 1.0);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    style.object_position = pos;
-                }
-                "writing-mode" | "-epub-writing-mode" => {
-                    style.writing_mode = Some(v.to_ascii_lowercase());
-                }
-                "text-orientation" => {
-                    style.text_orientation = Some(v.to_ascii_lowercase());
-                }
-                "content" => {
-                    style.content = Some(v.to_string());
-                }
-                "position" => {
-                    style.position = match v.to_ascii_lowercase().as_str() {
-                        "relative" => Position::Relative,
-                        "absolute" => Position::Absolute,
-                        "fixed" => Position::Fixed,
-                        "sticky" => Position::Sticky,
-                        _ => Position::Static,
-                    };
-                }
-                "top" => style.inset[0] = parse_box_length(v, em, ctx, ctx.page_height),
-                "right" => style.inset[1] = parse_box_length(v, em, ctx, ctx.page_width),
-                "bottom" => style.inset[2] = parse_box_length(v, em, ctx, ctx.page_height),
-                "left" => style.inset[3] = parse_box_length(v, em, ctx, ctx.page_width),
-                "inset" => {
-                    let vals: Vec<Option<f32>> = split_value_tokens(v)
-                        .iter()
-                        .map(|t| parse_box_length(t, em, ctx, ctx.page_width))
-                        .collect();
-                    style.inset = match vals.len() {
-                        1 => [vals[0]; 4],
-                        2 => [vals[0], vals[1], vals[0], vals[1]],
-                        3 => [vals[0], vals[1], vals[2], vals[1]],
-                        4.. => [vals[0], vals[1], vals[2], vals[3]],
-                        _ => style.inset,
-                    };
-                }
-                "inset-block-start" => {
-                    style.inset[0] = parse_box_length(v, em, ctx, ctx.page_height)
-                }
-                "inset-block-end" => style.inset[2] = parse_box_length(v, em, ctx, ctx.page_height),
-                "inset-inline-start" => {
-                    style.inset[3] = parse_box_length(v, em, ctx, ctx.page_width)
-                }
-                "inset-inline-end" => style.inset[1] = parse_box_length(v, em, ctx, ctx.page_width),
-                "z-index" => {
-                    style.z_index = if v.eq_ignore_ascii_case("auto") {
-                        0
-                    } else {
-                        v.parse::<i32>().unwrap_or(0).clamp(-100_000, 100_000)
-                    };
-                }
-                "transform" => {
-                    style.transform = parse_transform(v, em, ctx);
-                }
-                "transform-origin" => {
-                    let (fx, fy) = parse_position(v);
-                    style.transform_origin = (fx, fy, 0.0, 0.0);
-                }
-                "translate" => {
-                    let tokens = split_value_tokens(v);
-                    let len = |t: Option<&String>| -> (f32, f32) {
-                        match t {
-                            Some(t) if t.ends_with('%') => (
-                                0.0,
-                                t.strip_suffix('%')
-                                    .and_then(|n| n.parse::<f32>().ok())
-                                    .unwrap_or(0.0),
-                            ),
-                            Some(t) => (parse_length(t, em, ctx).unwrap_or(0.0), 0.0),
-                            None => (0.0, 0.0),
-                        }
-                    };
-                    let (x, xp) = len(tokens.first());
-                    let (y, yp) = len(tokens.get(1));
-                    style
-                        .transform
-                        .insert(0, TransformFn::Translate(x, xp, y, yp));
-                }
-                "rotate" => {
-                    let angle = split_value_tokens(v)
-                        .iter()
-                        .find_map(|t| parse_angle(t))
-                        .unwrap_or(0.0);
-                    style.transform.insert(0, TransformFn::Rotate(angle));
-                }
-                "scale" => {
-                    let tokens = split_value_tokens(v);
-                    let sx = tokens
-                        .first()
-                        .and_then(|t| parse_percent_or_number(t))
-                        .unwrap_or(1.0);
-                    let sy = tokens
-                        .get(1)
-                        .and_then(|t| parse_percent_or_number(t))
-                        .unwrap_or(sx);
-                    style.transform.insert(0, TransformFn::Scale(sx, sy));
-                }
-                "box-shadow" => {
-                    style.box_shadow = parse_shadows(v, em, ctx, style.color);
-                }
-                "text-shadow" => {
-                    style.text_shadow = parse_shadows(v, em, ctx, style.color);
-                }
-                "background-image" => {
-                    if v.eq_ignore_ascii_case("none") {
-                        style.background_gradient = None;
-                        style.background_image = None;
-                    } else if let Some(gradient) = parse_gradient(v, em, ctx) {
-                        style.background_gradient = Some(gradient);
-                    } else {
-                        style.background_image = extract_url(v);
-                    }
-                }
-                "background-size" => style.background_size = Some(v.to_ascii_lowercase()),
-                "background-position" => style.background_position = parse_position(v),
-                "background-repeat" => {
-                    style.background_repeat = v.to_ascii_lowercase();
-                }
-                "outline" => {
-                    for token in split_value_tokens(v) {
-                        let t = token.to_ascii_lowercase();
-                        match t.as_str() {
-                            "none" | "hidden" => style.outline_width = 0.0,
-                            "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge"
-                            | "inset" | "outset" | "auto" => {
-                                style.outline_style = Some(t.clone());
-                                if style.outline_width == 0.0 {
-                                    style.outline_width = 1.0;
-                                }
-                            }
-                            "thin" => style.outline_width = 1.0,
-                            "medium" => style.outline_width = 3.0,
-                            "thick" => style.outline_width = 5.0,
-                            _ => {
-                                if let Some(px) = parse_length(&t, em, ctx) {
-                                    if t.chars()
-                                        .next()
-                                        .is_some_and(|c| c.is_ascii_digit() || c == '.')
-                                    {
-                                        style.outline_width = px;
-                                        continue;
-                                    }
-                                }
-                                if let Some(c) = parse_color(&t) {
-                                    style.outline_color = Some(c);
-                                }
-                            }
-                        }
-                    }
-                }
-                "outline-width" => {
-                    style.outline_width = match v.to_ascii_lowercase().as_str() {
-                        "thin" => 1.0,
-                        "medium" => 3.0,
-                        "thick" => 5.0,
-                        _ => parse_length(v, em, ctx).unwrap_or(0.0),
-                    };
-                }
-                "outline-color" => {
-                    style.outline_color = parse_color(v).or(Some(style.color));
-                }
-                "outline-style" => {
-                    style.outline_style = Some(v.to_ascii_lowercase());
-                    if v.eq_ignore_ascii_case("none") {
-                        style.outline_width = 0.0;
-                    } else if style.outline_width == 0.0 {
-                        style.outline_width = 1.0;
-                    }
-                }
-                "outline-offset" => {
-                    style.outline_offset = parse_length(v, em, ctx).unwrap_or(0.0);
-                }
-                "border-image" | "border-image-source" => {
-                    if let Some(gradient) = parse_gradient(v, em, ctx) {
-                        style.border_image_gradient = Some(gradient);
-                    } else {
-                        style.border_image_source = extract_url(v);
-                    }
-                    // Shorthand may carry slice / repeat after
-                    // the source: `url(x) 30% round`.
-                    for token in split_value_tokens(v) {
-                        let t = token.to_ascii_lowercase();
-                        if matches!(t.as_str(), "stretch" | "repeat" | "round" | "space") {
-                            style.border_image_repeat = t;
-                        } else if let Some(pct) = t.strip_suffix('%') {
+            }
+        }
+        "object-fit" => {
+            style.object_fit = Some(v.to_ascii_lowercase());
+        }
+        "object-position" => {
+            let mut pos = (0.5f32, 0.5f32);
+            for token in v.split_whitespace() {
+                let t = token.to_ascii_lowercase();
+                match t.as_str() {
+                    "left" => pos.0 = 0.0,
+                    "right" => pos.0 = 1.0,
+                    "top" => pos.1 = 0.0,
+                    "bottom" => pos.1 = 1.0,
+                    "center" => {}
+                    _ => {
+                        if let Some(pct) = t.strip_suffix('%') {
                             if let Ok(n) = pct.parse::<f32>() {
-                                style.border_image_slice = [n / 100.0; 4];
-                            }
-                        }
-                    }
-                }
-                "border-image-slice" => {
-                    let vals: Vec<f32> = v
-                        .split_whitespace()
-                        .filter(|t| *t != "fill")
-                        .filter_map(|t| {
-                            t.strip_suffix('%')
-                                .and_then(|n| n.parse::<f32>().ok())
-                                .map(|n| n / 100.0)
-                                .or_else(|| t.parse::<f32>().ok().map(|n| (n / 100.0).min(1.0)))
-                        })
-                        .collect();
-                    if !vals.is_empty() {
-                        style.border_image_slice = match vals.len() {
-                            1 => [vals[0]; 4],
-                            2 => [vals[0], vals[1], vals[0], vals[1]],
-                            3 => [vals[0], vals[1], vals[2], vals[1]],
-                            _ => [vals[0], vals[1], vals[2], vals[3]],
-                        };
-                    }
-                }
-                "border-image-repeat" => {
-                    style.border_image_repeat = v.trim().to_ascii_lowercase();
-                }
-                "filter" => {
-                    style.filter = parse_filter(v, em, ctx, style.color);
-                }
-                "backdrop-filter" => {
-                    style.backdrop_filter = parse_filter(v, em, ctx, style.color);
-                }
-                "mix-blend-mode" => {
-                    style.mix_blend_mode = if v.eq_ignore_ascii_case("normal") {
-                        None
-                    } else {
-                        Some(v.to_ascii_lowercase())
-                    };
-                }
-                "background-blend-mode" => {
-                    style.background_blend_mode = if v.eq_ignore_ascii_case("normal") {
-                        None
-                    } else {
-                        Some(v.to_ascii_lowercase())
-                    };
-                }
-                "isolation" => style.isolation = v.eq_ignore_ascii_case("isolate"),
-                "clip-path" => {
-                    style.clip_path = parse_clip_path(v, em, ctx);
-                }
-                "mask" | "mask-image" | "-webkit-mask-image" => {
-                    if let Some(gradient) = parse_gradient(v, em, ctx) {
-                        style.mask_gradient = Some(gradient);
-                    } else {
-                        style.mask_image = extract_url(v);
-                    }
-                }
-                "padding-top" => {
-                    if let Some(px) = parse_length(v, em, ctx) {
-                        style.padding_sides[0] = px.max(0.0);
-                        style.padding = style.padding_sides[0];
-                    }
-                }
-                "padding-right" => {
-                    if let Some(px) = parse_length(v, em, ctx) {
-                        style.padding_sides[1] = px.max(0.0);
-                    }
-                }
-                "padding-bottom" => {
-                    if let Some(px) = parse_length(v, em, ctx) {
-                        style.padding_sides[2] = px.max(0.0);
-                    }
-                }
-                "padding-left" => {
-                    if let Some(px) = parse_length(v, em, ctx) {
-                        style.padding_sides[3] = px.max(0.0);
-                    }
-                }
-                "padding-block" => {
-                    let vals: Vec<f32> = split_value_tokens(v)
-                        .iter()
-                        .filter_map(|t| parse_length(t, em, ctx))
-                        .collect();
-                    if let Some(&first) = vals.first() {
-                        style.padding_sides[0] = first.max(0.0);
-                        style.padding_sides[2] = vals.get(1).copied().unwrap_or(first).max(0.0);
-                    }
-                }
-                "padding-inline" => {
-                    let vals: Vec<f32> = split_value_tokens(v)
-                        .iter()
-                        .filter_map(|t| parse_length(t, em, ctx))
-                        .collect();
-                    if let Some(&first) = vals.first() {
-                        style.padding_sides[3] = first.max(0.0);
-                        style.padding_sides[1] = vals.get(1).copied().unwrap_or(first).max(0.0);
-                        style.inline_start_indent = style.padding_sides[3];
-                    }
-                }
-                "padding-block-start" => {
-                    if let Some(px) = parse_length(v, em, ctx) {
-                        style.padding_sides[0] = px.max(0.0);
-                    }
-                }
-                "padding-block-end" => {
-                    if let Some(px) = parse_length(v, em, ctx) {
-                        style.padding_sides[2] = px.max(0.0);
-                    }
-                }
-                "padding-inline-end" => {
-                    if let Some(px) = parse_length(v, em, ctx) {
-                        style.padding_sides[1] = px.max(0.0);
-                    }
-                }
-                "margin-block" => {
-                    let vals: Vec<f32> = split_value_tokens(v)
-                        .iter()
-                        .filter_map(|t| parse_length(t, em, ctx))
-                        .collect();
-                    if let Some(&first) = vals.first() {
-                        style.margin_top = first;
-                        style.margin_right = first;
-                        let second = vals.get(1).copied().unwrap_or(first);
-                        style.margin_bottom = second;
-                        style.margin_left = second;
-                    }
-                }
-                "margin-inline" => {
-                    let vals: Vec<f32> = split_value_tokens(v)
-                        .iter()
-                        .filter_map(|t| parse_length(t, em, ctx))
-                        .collect();
-                    if let Some(&first) = vals.first() {
-                        style.inline_start_indent = first.max(0.0);
-                    }
-                }
-                "margin-inline-end" => {}
-                "border-top" | "border-right" | "border-bottom" | "border-left" => {
-                    let side = match prop {
-                        "border-top" => 0,
-                        "border-right" => 1,
-                        "border-bottom" => 2,
-                        _ => 3,
-                    };
-                    for token in split_value_tokens(v) {
-                        let t = token.to_ascii_lowercase();
-                        match t.as_str() {
-                            "none" | "hidden" => style.border_widths[side] = 0.0,
-                            "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge"
-                            | "inset" | "outset" => {
-                                style.border_styles[side] = Some(t.clone());
-                                if style.border_widths[side] == 0.0 {
-                                    style.border_widths[side] = 1.0;
-                                }
-                            }
-                            "thin" => style.border_widths[side] = 1.0,
-                            "medium" => style.border_widths[side] = 3.0,
-                            "thick" => style.border_widths[side] = 5.0,
-                            _ => {
-                                if let Some(px) = parse_length(&t, em, ctx) {
-                                    if t.chars()
-                                        .next()
-                                        .is_some_and(|c| c.is_ascii_digit() || c == '.')
-                                    {
-                                        style.border_widths[side] = px;
-                                        continue;
-                                    }
-                                }
-                                if let Some(c) = parse_color(&t) {
-                                    style.border_colors[side] = Some(c);
-                                }
-                            }
-                        }
-                    }
-                    style.border_width = style
-                        .border_widths
-                        .iter()
-                        .copied()
-                        .fold(style.border_width, f32::max);
-                }
-                "border-top-width"
-                | "border-right-width"
-                | "border-bottom-width"
-                | "border-left-width" => {
-                    let side = match prop {
-                        "border-top-width" => 0,
-                        "border-right-width" => 1,
-                        "border-bottom-width" => 2,
-                        _ => 3,
-                    };
-                    if let Some(px) = parse_length(v, em, ctx) {
-                        style.border_widths[side] = px.max(0.0);
-                    }
-                }
-                "border-top-color"
-                | "border-right-color"
-                | "border-bottom-color"
-                | "border-left-color" => {
-                    let side = match prop {
-                        "border-top-color" => 0,
-                        "border-right-color" => 1,
-                        "border-bottom-color" => 2,
-                        _ => 3,
-                    };
-                    style.border_colors[side] = parse_color(v);
-                }
-                "border-top-style"
-                | "border-right-style"
-                | "border-bottom-style"
-                | "border-left-style" => {
-                    let side = match prop {
-                        "border-top-style" => 0,
-                        "border-right-style" => 1,
-                        "border-bottom-style" => 2,
-                        _ => 3,
-                    };
-                    style.border_styles[side] = Some(v.to_ascii_lowercase());
-                    if v.eq_ignore_ascii_case("none") {
-                        style.border_widths[side] = 0.0;
-                    }
-                }
-                "box-sizing" => style.box_sizing = v.to_ascii_lowercase(),
-                "overflow" => {
-                    let tokens = split_value_tokens(v);
-                    if let Some(first) = tokens.first() {
-                        style.overflow_x = first.to_ascii_lowercase();
-                        style.overflow_y = tokens
-                            .get(1)
-                            .map(|t| t.to_ascii_lowercase())
-                            .unwrap_or_else(|| style.overflow_x.clone());
-                    }
-                }
-                "overflow-x" => style.overflow_x = v.to_ascii_lowercase(),
-                "overflow-y" => style.overflow_y = v.to_ascii_lowercase(),
-                "aspect-ratio" => {
-                    let v = v.trim().to_ascii_lowercase();
-                    style.aspect_ratio = if v == "auto" {
-                        None
-                    } else if let Some((a, b)) = v.split_once('/') {
-                        let a: f32 = a
-                            .trim()
-                            .trim_start_matches("auto")
-                            .trim()
-                            .parse()
-                            .unwrap_or(0.0);
-                        let b: f32 = b.trim().parse().unwrap_or(0.0);
-                        if a > 0.0 && b > 0.0 {
-                            Some(a / b)
-                        } else {
-                            None
-                        }
-                    } else {
-                        v.parse::<f32>().ok().filter(|n| *n > 0.0)
-                    };
-                }
-                "text-overflow" => style.text_overflow = v.to_ascii_lowercase(),
-                "line-break" => style.line_break = v.to_ascii_lowercase(),
-                "text-justify" => style.text_justify = v.to_ascii_lowercase(),
-                "text-align-last" => {
-                    style.text_align_last = Some(match v.to_ascii_lowercase().as_str() {
-                        "center" => TextAlign::Center,
-                        "right" | "end" => TextAlign::End,
-                        "justify" => TextAlign::Justify,
-                        _ => TextAlign::Start,
-                    });
-                }
-                "hanging-punctuation" => {
-                    style.hanging_punctuation = !v.eq_ignore_ascii_case("none");
-                }
-                "word-spacing" => {
-                    style.word_spacing = if v.eq_ignore_ascii_case("normal") {
-                        0.0
-                    } else {
-                        parse_length(v, em, ctx).unwrap_or(0.0).clamp(-em, em * 4.0)
-                    };
-                }
-                "font-variant-numeric" => {
-                    style.font_variant_numeric = v.to_ascii_lowercase();
-                }
-                "font-variant-ligatures" => {
-                    style.font_variant_ligatures = v.to_ascii_lowercase();
-                }
-                "font-variant-position" => {
-                    style.font_variant_position = v.to_ascii_lowercase();
-                }
-                "font-variant-east-asian" => {
-                    style.font_variant_east_asian = v.to_ascii_lowercase();
-                }
-                "font-variant-alternates" => {
-                    style.font_variant_alternates = v.to_ascii_lowercase();
-                    // styleset(name) etc. resolve through
-                    // @font-feature-values at layout time via
-                    // font_feature_settings merge below.
-                    for token in split_value_tokens(v) {
-                        if let Some(open) = token.find('(') {
-                            if let Some(close) = token.find(')') {
-                                let name = &token[open + 1..close];
-                                if let Some(features) = self.font_feature_values.get(name.trim()) {
-                                    style.font_feature_settings.extend(features.iter().cloned());
+                                // First percentage is x,
+                                // second is y.
+                                if pos.0 == 0.5 && pos.1 == 0.5 {
+                                    pos.0 = (n / 100.0).clamp(0.0, 1.0);
+                                } else {
+                                    pos.1 = (n / 100.0).clamp(0.0, 1.0);
                                 }
                             }
                         }
                     }
                 }
-                "font-feature-settings" => {
-                    style.font_feature_settings = parse_feature_settings(v);
-                }
-                "font-kerning" => style.font_kerning = v.to_ascii_lowercase(),
-                "font-stretch" | "font-width" => {
-                    style.font_stretch = match v.trim().to_ascii_lowercase().as_str() {
-                        "ultra-condensed" => 50.0,
-                        "extra-condensed" => 62.5,
-                        "condensed" => 75.0,
-                        "semi-condensed" => 87.5,
-                        "normal" => 100.0,
-                        "semi-expanded" => 112.5,
-                        "expanded" => 125.0,
-                        "extra-expanded" => 150.0,
-                        "ultra-expanded" => 200.0,
-                        other => other
-                            .strip_suffix('%')
+            }
+            style.object_position = pos;
+        }
+        "transform" => {
+            style.transform = parse_transform(v, em, ctx);
+        }
+        "transform-origin" => {
+            let (fx, fy) = parse_position(v);
+            style.transform_origin = (fx, fy, 0.0, 0.0);
+        }
+        "translate" => {
+            let tokens = split_value_tokens(v);
+            let len = |t: Option<&String>| -> (f32, f32) {
+                match t {
+                    Some(t) if t.ends_with('%') => (
+                        0.0,
+                        t.strip_suffix('%')
                             .and_then(|n| n.parse::<f32>().ok())
-                            .unwrap_or(100.0),
-                    }
-                    .clamp(10.0, 400.0);
+                            .unwrap_or(0.0),
+                    ),
+                    Some(t) => (parse_length(t, em, ctx).unwrap_or(0.0), 0.0),
+                    None => (0.0, 0.0),
                 }
-                "font-variation-settings" => {
-                    style.font_variation_settings = split_top_level(v, ',')
-                        .iter()
-                        .filter_map(|part| {
-                            let tokens = split_value_tokens(part.trim());
-                            let tag = tokens.first()?.trim_matches(['"', '\'']).to_string();
-                            let value = tokens.get(1)?.parse::<f32>().ok()?;
-                            Some((tag, value))
-                        })
-                        .take(32)
-                        .collect();
+            };
+            let (x, xp) = len(tokens.first());
+            let (y, yp) = len(tokens.get(1));
+            style
+                .transform
+                .insert(0, TransformFn::Translate(x, xp, y, yp));
+        }
+        "rotate" => {
+            let angle = split_value_tokens(v)
+                .iter()
+                .find_map(|t| parse_angle(t))
+                .unwrap_or(0.0);
+            style.transform.insert(0, TransformFn::Rotate(angle));
+        }
+        "scale" => {
+            let tokens = split_value_tokens(v);
+            let sx = tokens
+                .first()
+                .and_then(|t| parse_percent_or_number(t))
+                .unwrap_or(1.0);
+            let sy = tokens
+                .get(1)
+                .and_then(|t| parse_percent_or_number(t))
+                .unwrap_or(sx);
+            style.transform.insert(0, TransformFn::Scale(sx, sy));
+        }
+        "box-shadow" => {
+            style.box_shadow = parse_shadows(v, em, ctx, style.color);
+        }
+        "text-shadow" => {
+            style.text_shadow = parse_shadows(v, em, ctx, style.color);
+        }
+        "background-image" => {
+            if v.eq_ignore_ascii_case("none") {
+                style.background_gradient = None;
+                style.background_image = None;
+            } else if let Some(gradient) = parse_gradient(v, em, ctx) {
+                style.background_gradient = Some(gradient);
+            } else {
+                style.background_image = extract_url(v);
+            }
+        }
+        "background-size" => style.background_size = Some(v.to_ascii_lowercase()),
+        "background-position" => style.background_position = parse_position(v),
+        "background-repeat" => {
+            style.background_repeat = v.to_ascii_lowercase();
+        }
+        "filter" => {
+            style.filter = parse_filter(v, em, ctx, style.color);
+        }
+        "backdrop-filter" => {
+            style.backdrop_filter = parse_filter(v, em, ctx, style.color);
+        }
+        "mix-blend-mode" => {
+            style.mix_blend_mode = if v.eq_ignore_ascii_case("normal") {
+                None
+            } else {
+                Some(v.to_ascii_lowercase())
+            };
+        }
+        "background-blend-mode" => {
+            style.background_blend_mode = if v.eq_ignore_ascii_case("normal") {
+                None
+            } else {
+                Some(v.to_ascii_lowercase())
+            };
+        }
+        "isolation" => style.isolation = v.eq_ignore_ascii_case("isolate"),
+        "clip-path" => {
+            style.clip_path = parse_clip_path(v, em, ctx);
+        }
+        "mask" | "mask-image" | "-webkit-mask-image" => {
+            if let Some(gradient) = parse_gradient(v, em, ctx) {
+                style.mask_gradient = Some(gradient);
+            } else {
+                style.mask_image = extract_url(v);
+            }
+        }
+        "accent-color" => style.accent_color = parse_color(v),
+        "caret-color" => style.caret_color = parse_color(v),
+        _ => return false,
+    }
+    true
+}
+
+/// 余白・大きさ・はみ出し・`box-sizing` など、箱の寸法に関わるプロパティを、`style` へ反映する。
+/// 扱うプロパティなら `true`、扱わないなら何もせず `false` を返す。
+fn apply_box_model_declaration(
+    style: &mut ComputedStyle,
+    _prop: &str,
+    v: &str,
+    env: &DeclEnv<'_>,
+) -> bool {
+    let DeclEnv { ctx, em, .. } = *env;
+    match _prop {
+        "margin" => {
+            let vals: Vec<f32> = v
+                .split_whitespace()
+                .filter_map(|x| parse_length(x, em, ctx))
+                .collect();
+            match vals.len() {
+                1 => {
+                    style.margin_top = vals[0];
+                    style.margin_bottom = vals[0];
+                    style.margin_left = vals[0];
+                    style.margin_right = vals[0];
                 }
-                "font-optical-sizing" => {}
-                "quotes" => style.quotes = parse_quotes(v),
-                "counter-reset" => style.counter_reset = parse_counter_list(v, 0),
-                "counter-increment" => style.counter_increment = parse_counter_list(v, 1),
-                "counter-set" => style.counter_set = parse_counter_list(v, 0),
-                "unicode-bidi" => style.unicode_bidi = v.to_ascii_lowercase(),
-                "caption-side" => style.caption_side = v.to_ascii_lowercase(),
-                "empty-cells" => style.empty_cells = v.to_ascii_lowercase(),
-                "table-layout" => style.table_layout = v.to_ascii_lowercase(),
-                "border-collapse" => {
-                    style.border_collapse = v.eq_ignore_ascii_case("collapse");
+                2 => {
+                    style.margin_top = vals[0];
+                    style.margin_bottom = vals[0];
+                    style.margin_left = vals[1];
+                    style.margin_right = vals[1];
                 }
-                "border-spacing" => {
-                    let vals: Vec<f32> = split_value_tokens(v)
-                        .iter()
-                        .filter_map(|t| parse_length(t, em, ctx))
-                        .collect();
-                    if let Some(&first) = vals.first() {
-                        style.border_spacing = (
-                            first.max(0.0),
-                            vals.get(1).copied().unwrap_or(first).max(0.0),
-                        );
-                    }
+                3 => {
+                    style.margin_top = vals[0];
+                    style.margin_left = vals[1];
+                    style.margin_right = vals[1];
+                    style.margin_bottom = vals[2];
                 }
-                "justify-items" => style.justify_items = v.to_ascii_lowercase(),
-                "justify-self" => style.justify_self = v.to_ascii_lowercase(),
-                "place-items" => {
-                    let tokens = split_value_tokens(v);
-                    if let Some(first) = tokens.first() {
-                        style.align_items = parse_align(first);
-                        style.justify_items = tokens
-                            .get(1)
-                            .map(|t| t.to_ascii_lowercase())
-                            .unwrap_or_else(|| first.to_ascii_lowercase());
-                    }
-                }
-                "place-content" => {
-                    let tokens = split_value_tokens(v);
-                    if let Some(first) = tokens.first() {
-                        style.align_content = Some(parse_justify(first));
-                        style.justify_content =
-                            parse_justify(tokens.get(1).map(|t| t.as_str()).unwrap_or(first));
-                    }
-                }
-                "place-self" => {
-                    let tokens = split_value_tokens(v);
-                    if let Some(first) = tokens.first() {
-                        style.align_self = Some(parse_align(first));
-                        style.justify_self = tokens
-                            .get(1)
-                            .map(|t| t.to_ascii_lowercase())
-                            .unwrap_or_else(|| first.to_ascii_lowercase());
-                    }
-                }
-                "grid-auto-flow" => style.grid_auto_flow = v.to_ascii_lowercase(),
-                "grid-area" => style.grid_area = Some(v.trim().to_string()),
-                "grid-template-areas" => {
-                    style.grid_template_areas = split_value_tokens(v)
-                        .into_iter()
-                        .map(|row| {
-                            row.trim_matches(['"', '\''])
-                                .split_whitespace()
-                                .map(|c| c.to_string())
-                                .collect()
-                        })
-                        .take(64)
-                        .collect();
-                }
-                "grid-template" => {
-                    // "areas" rows / columns shorthand: take the
-                    // column track list after '/', area rows before.
-                    if let Some((areas, cols)) = v.split_once('/') {
-                        style.grid_template_columns = parse_tracks(cols, em, ctx);
-                        style.grid_template_areas = split_value_tokens(areas)
-                            .into_iter()
-                            .filter(|t| t.starts_with('"') || t.starts_with('\''))
-                            .map(|row| {
-                                row.trim_matches(['"', '\''])
-                                    .split_whitespace()
-                                    .map(|c| c.to_string())
-                                    .collect()
-                            })
-                            .take(64)
-                            .collect();
-                    } else {
-                        style.grid_template_rows = parse_tracks(v, em, ctx);
-                    }
-                }
-                "grid-column-start" => {
-                    style.grid_column_start = v.trim().parse().ok();
-                    if let Some(n) = parse_span(v) {
-                        style.grid_column_span = n;
-                    }
-                }
-                "grid-row-start" => {
-                    style.grid_row_start = v.trim().parse().ok();
-                    if let Some(n) = parse_span(v) {
-                        style.grid_row_span = n;
-                    }
-                }
-                "grid-auto-columns" => {
-                    style.grid_auto_columns = parse_tracks(v, em, ctx);
-                }
-                "grid-auto-rows" => {
-                    style.grid_auto_rows = parse_tracks(v, em, ctx);
-                }
-                "list-style-position" => {
-                    style.list_style_position = v.to_ascii_lowercase();
-                }
-                "list-style-image" => {
-                    style.list_style_image = extract_url(v);
-                }
-                "ruby-align" => style.ruby_align = v.to_ascii_lowercase(),
-                "text-underline-offset" => {
-                    style.text_underline_offset = parse_length(v, em, ctx);
-                }
-                "text-decoration-skip-ink" => {}
-                "accent-color" => style.accent_color = parse_color(v),
-                "caret-color" => style.caret_color = parse_color(v),
-                "font" => {
-                    // font: [style] [variant] [weight] size[/line-height] family
-                    let tokens = split_value_tokens(v);
-                    let mut size_idx = None;
-                    for (i, token) in tokens.iter().enumerate() {
-                        let t = token.to_ascii_lowercase();
-                        match t.as_str() {
-                            "italic" | "oblique" => style.italic = true,
-                            "small-caps" => style.small_caps = true,
-                            "bold" => style.font_weight = 700,
-                            "normal" => {}
-                            _ => {
-                                if let Ok(w) = t.parse::<u16>() {
-                                    if (100..=900).contains(&w) {
-                                        style.font_weight = w;
-                                        continue;
-                                    }
-                                }
-                                let size_part = t.split('/').next().unwrap_or("");
-                                if parse_length(size_part, parent_font, ctx).is_some()
-                                    && size_part.chars().next().is_some_and(|c| c.is_ascii_digit())
-                                {
-                                    size_idx = Some(i);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if let Some(i) = size_idx {
-                        let token = tokens[i].clone();
-                        if let Some(px) =
-                            parse_length(token.split('/').next().unwrap_or(""), parent_font, ctx)
-                        {
-                            let cap = ctx.font_size_cap.max(1.0);
-                            style.font_size = px.clamp(1.0, cap);
-                        }
-                        if let Some((_, lh)) = token.split_once('/') {
-                            style.line_height = lh
-                                .parse::<f32>()
-                                .ok()
-                                .or_else(|| parse_length(lh, em, ctx).map(|px| px / em))
-                                .filter(|n| n.is_finite())
-                                .map(|n| n.clamp(0.5, 10.0));
-                        }
-                        if i + 1 < tokens.len() {
-                            style.font_family = first_family(&tokens[i + 1..].join(" "));
-                        }
-                    }
-                }
-                "all" => {
-                    // all: initial/unset/inherit — reset the
-                    // non-inherited paint/box properties.
-                    let keep_custom = style.custom_properties.clone();
-                    let keep_font = style.font_size;
-                    style = ComputedStyle {
-                        font_size: keep_font,
-                        custom_properties: keep_custom,
-                        ..ComputedStyle::default()
-                    };
+                4.. => {
+                    style.margin_top = vals[0];
+                    style.margin_right = vals[1];
+                    style.margin_bottom = vals[2];
+                    style.margin_left = vals[3];
                 }
                 _ => {}
             }
         }
-        style
+        "margin-top" => {
+            if let Some(px) = parse_length(v, em, ctx) {
+                style.margin_top = px;
+            }
+        }
+        "margin-bottom" => {
+            if let Some(px) = parse_length(v, em, ctx) {
+                style.margin_bottom = px;
+            }
+        }
+        "margin-left" => {
+            if let Some(px) = parse_length(v, em, ctx) {
+                style.margin_left = px;
+            }
+        }
+        "margin-right" => {
+            if let Some(px) = parse_length(v, em, ctx) {
+                style.margin_right = px;
+            }
+        }
+        // Block-direction logical margins: set both
+        // physical candidates; layout reads the pair for
+        // the writing mode.
+        "margin-block-start" => {
+            if let Some(px) = parse_length(v, em, ctx) {
+                style.margin_top = px;
+                style.margin_right = px;
+            }
+        }
+        "margin-block-end" => {
+            if let Some(px) = parse_length(v, em, ctx) {
+                style.margin_bottom = px;
+                style.margin_left = px;
+            }
+        }
+        "margin-inline-start" | "padding-inline-start" => {
+            if let Some(px) = parse_length(v, em, ctx) {
+                style.inline_start_indent = px.max(0.0);
+            }
+        }
+        // Percentages on box sizes refer to the page, not
+        // the font size (img width: 50%, td width: 30%).
+        "width" => style.width = parse_box_length(v, em, ctx, ctx.page_width),
+        "height" => style.height = parse_box_length(v, em, ctx, ctx.page_height),
+        "min-width" => style.min_width = parse_box_length(v, em, ctx, ctx.page_width),
+        "max-width" => style.max_width = parse_box_length(v, em, ctx, ctx.page_width),
+        // Logical sizes map through the element's
+        // writing mode (vertical: inline = height).
+        "inline-size" => {
+            if is_vertical_mode(style.writing_mode.as_deref()) {
+                style.height = parse_box_length(v, em, ctx, ctx.page_height);
+            } else {
+                style.width = parse_box_length(v, em, ctx, ctx.page_width);
+            }
+        }
+        "block-size" => {
+            if is_vertical_mode(style.writing_mode.as_deref()) {
+                style.width = parse_box_length(v, em, ctx, ctx.page_width);
+            } else {
+                style.height = parse_box_length(v, em, ctx, ctx.page_height);
+            }
+        }
+        "min-inline-size" => {
+            if is_vertical_mode(style.writing_mode.as_deref()) {
+                style.min_height = parse_box_length(v, em, ctx, ctx.page_height);
+            } else {
+                style.min_width = parse_box_length(v, em, ctx, ctx.page_width);
+            }
+        }
+        "max-inline-size" => {
+            if is_vertical_mode(style.writing_mode.as_deref()) {
+                style.max_height = parse_box_length(v, em, ctx, ctx.page_height);
+            } else {
+                style.max_width = parse_box_length(v, em, ctx, ctx.page_width);
+            }
+        }
+        "min-block-size" => {
+            if is_vertical_mode(style.writing_mode.as_deref()) {
+                style.min_width = parse_box_length(v, em, ctx, ctx.page_width);
+            } else {
+                style.min_height = parse_box_length(v, em, ctx, ctx.page_height);
+            }
+        }
+        "max-block-size" => {
+            if is_vertical_mode(style.writing_mode.as_deref()) {
+                style.max_width = parse_box_length(v, em, ctx, ctx.page_width);
+            } else {
+                style.max_height = parse_box_length(v, em, ctx, ctx.page_height);
+            }
+        }
+        "padding" => {
+            let vals: Vec<f32> = split_value_tokens(v)
+                .iter()
+                .filter_map(|t| parse_length(t, em, ctx))
+                .map(|px| px.max(0.0))
+                .collect();
+            style.padding_sides = match vals.len() {
+                1 => [vals[0]; 4],
+                2 => [vals[0], vals[1], vals[0], vals[1]],
+                3 => [vals[0], vals[1], vals[2], vals[1]],
+                4.. => [vals[0], vals[1], vals[2], vals[3]],
+                _ => style.padding_sides,
+            };
+            style.padding = style.padding_sides[0];
+            if style.padding_sides[3] > 0.0 {
+                style.inline_start_indent = style.inline_start_indent.max(style.padding_sides[3]);
+            }
+        }
+        "min-height" => style.min_height = parse_box_length(v, em, ctx, ctx.page_height),
+        "max-height" => style.max_height = parse_box_length(v, em, ctx, ctx.page_height),
+        "padding-top" => {
+            if let Some(px) = parse_length(v, em, ctx) {
+                style.padding_sides[0] = px.max(0.0);
+                style.padding = style.padding_sides[0];
+            }
+        }
+        "padding-right" => {
+            if let Some(px) = parse_length(v, em, ctx) {
+                style.padding_sides[1] = px.max(0.0);
+            }
+        }
+        "padding-bottom" => {
+            if let Some(px) = parse_length(v, em, ctx) {
+                style.padding_sides[2] = px.max(0.0);
+            }
+        }
+        "padding-left" => {
+            if let Some(px) = parse_length(v, em, ctx) {
+                style.padding_sides[3] = px.max(0.0);
+            }
+        }
+        "padding-block" => {
+            let vals: Vec<f32> = split_value_tokens(v)
+                .iter()
+                .filter_map(|t| parse_length(t, em, ctx))
+                .collect();
+            if let Some(&first) = vals.first() {
+                style.padding_sides[0] = first.max(0.0);
+                style.padding_sides[2] = vals.get(1).copied().unwrap_or(first).max(0.0);
+            }
+        }
+        "padding-inline" => {
+            let vals: Vec<f32> = split_value_tokens(v)
+                .iter()
+                .filter_map(|t| parse_length(t, em, ctx))
+                .collect();
+            if let Some(&first) = vals.first() {
+                style.padding_sides[3] = first.max(0.0);
+                style.padding_sides[1] = vals.get(1).copied().unwrap_or(first).max(0.0);
+                style.inline_start_indent = style.padding_sides[3];
+            }
+        }
+        "padding-block-start" => {
+            if let Some(px) = parse_length(v, em, ctx) {
+                style.padding_sides[0] = px.max(0.0);
+            }
+        }
+        "padding-block-end" => {
+            if let Some(px) = parse_length(v, em, ctx) {
+                style.padding_sides[2] = px.max(0.0);
+            }
+        }
+        "padding-inline-end" => {
+            if let Some(px) = parse_length(v, em, ctx) {
+                style.padding_sides[1] = px.max(0.0);
+            }
+        }
+        "margin-block" => {
+            let vals: Vec<f32> = split_value_tokens(v)
+                .iter()
+                .filter_map(|t| parse_length(t, em, ctx))
+                .collect();
+            if let Some(&first) = vals.first() {
+                style.margin_top = first;
+                style.margin_right = first;
+                let second = vals.get(1).copied().unwrap_or(first);
+                style.margin_bottom = second;
+                style.margin_left = second;
+            }
+        }
+        "margin-inline" => {
+            let vals: Vec<f32> = split_value_tokens(v)
+                .iter()
+                .filter_map(|t| parse_length(t, em, ctx))
+                .collect();
+            if let Some(&first) = vals.first() {
+                style.inline_start_indent = first.max(0.0);
+            }
+        }
+        "margin-inline-end" => {}
+        "box-sizing" => style.box_sizing = v.to_ascii_lowercase(),
+        "overflow" => {
+            let tokens = split_value_tokens(v);
+            if let Some(first) = tokens.first() {
+                style.overflow_x = first.to_ascii_lowercase();
+                style.overflow_y = tokens
+                    .get(1)
+                    .map(|t| t.to_ascii_lowercase())
+                    .unwrap_or_else(|| style.overflow_x.clone());
+            }
+        }
+        "overflow-x" => style.overflow_x = v.to_ascii_lowercase(),
+        "overflow-y" => style.overflow_y = v.to_ascii_lowercase(),
+        "aspect-ratio" => {
+            let v = v.trim().to_ascii_lowercase();
+            style.aspect_ratio = if v == "auto" {
+                None
+            } else if let Some((a, b)) = v.split_once('/') {
+                let a: f32 = a
+                    .trim()
+                    .trim_start_matches("auto")
+                    .trim()
+                    .parse()
+                    .unwrap_or(0.0);
+                let b: f32 = b.trim().parse().unwrap_or(0.0);
+                if a > 0.0 && b > 0.0 {
+                    Some(a / b)
+                } else {
+                    None
+                }
+            } else {
+                v.parse::<f32>().ok().filter(|n| *n > 0.0)
+            };
+        }
+        _ => return false,
     }
+    true
+}
+
+/// `display`・`float`・`position`・段組・改ページなど、箱の置き方に関わるプロパティを、`style` へ反映する。
+/// 扱うプロパティなら `true`、扱わないなら何もせず `false` を返す。
+fn apply_positioning_declaration(
+    style: &mut ComputedStyle,
+    _prop: &str,
+    v: &str,
+    env: &DeclEnv<'_>,
+) -> bool {
+    let DeclEnv { ctx, em, .. } = *env;
+    match _prop {
+        "orphans" => {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                style.orphans = n.clamp(1, 100);
+            }
+        }
+        "widows" => {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                style.widows = n.clamp(1, 100);
+            }
+        }
+        "column-span" => {
+            style.column_span_all = v.trim().eq_ignore_ascii_case("all");
+        }
+        "column-rule" | "column-rule-width" => {
+            let mut width = 1.0f32;
+            let mut color = None;
+            for token in v.split_whitespace() {
+                let t = token.to_ascii_lowercase();
+                match t.as_str() {
+                    "thin" => width = 1.0,
+                    "medium" => width = 3.0,
+                    "thick" => width = 5.0,
+                    "none" | "hidden" => width = 0.0,
+                    _ => {
+                        if let Some(px) = parse_length(&t, em, ctx) {
+                            if t.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                                width = px;
+                                continue;
+                            }
+                        }
+                        if let Some(c) = parse_color(&t) {
+                            color = Some(c);
+                        }
+                    }
+                }
+            }
+            style.column_rule = if width > 0.0 {
+                Some((width.min(50.0), color))
+            } else {
+                None
+            };
+        }
+        "column-rule-color" => {
+            if let Some(rule) = &mut style.column_rule {
+                rule.1 = parse_color(v);
+            }
+        }
+        "page" => {
+            let v = v.trim();
+            style.page_name = if v.eq_ignore_ascii_case("auto") || v.is_empty() {
+                None
+            } else {
+                Some(v.chars().take(64).collect())
+            };
+        }
+        "float" => {
+            style.float = match v.to_ascii_lowercase().as_str() {
+                "left" => Float::Left,
+                "right" => Float::Right,
+                // Logical floats resolve against the
+                // direction; in vertical writing the
+                // inline start is the top of the column,
+                // approximated by the block-start side.
+                "inline-start" => {
+                    if style.direction_rtl {
+                        Float::Right
+                    } else {
+                        Float::Left
+                    }
+                }
+                "inline-end" => {
+                    if style.direction_rtl {
+                        Float::Left
+                    } else {
+                        Float::Right
+                    }
+                }
+                _ => Float::None,
+            };
+        }
+        "clear" => {
+            style.clear = match v.to_ascii_lowercase().as_str() {
+                "left" => Clear::Left,
+                "right" => Clear::Right,
+                "both" => Clear::Both,
+                "inline-start" => {
+                    if style.direction_rtl {
+                        Clear::Right
+                    } else {
+                        Clear::Left
+                    }
+                }
+                "inline-end" => {
+                    if style.direction_rtl {
+                        Clear::Left
+                    } else {
+                        Clear::Right
+                    }
+                }
+                _ => Clear::None,
+            };
+        }
+        "column-count" => {
+            style.column_count = v.trim().parse::<usize>().ok().filter(|n| *n >= 1);
+        }
+        "column-width" => {
+            style.column_width = parse_length(v, em, ctx).filter(|w| *w > 0.0);
+        }
+        "column-gap" => {
+            style.column_gap = parse_length(v, em, ctx).filter(|w| *w >= 0.0);
+            if let Some(px) = style.column_gap {
+                style.gap.1 = px;
+            }
+        }
+        "columns" => {
+            // Shorthand: count and/or width in any order.
+            for token in v.split_whitespace() {
+                if let Ok(n) = token.parse::<usize>() {
+                    if n >= 1 {
+                        style.column_count = Some(n);
+                    }
+                } else if let Some(w) = parse_length(token, em, ctx) {
+                    if w > 0.0 {
+                        style.column_width = Some(w);
+                    }
+                }
+            }
+        }
+        "display" => {
+            style.display = match v.to_ascii_lowercase().as_str() {
+                "none" => Display::None,
+                "flex" => Display::Flex,
+                "inline-flex" => Display::InlineFlex,
+                "grid" => Display::Grid,
+                "inline-grid" => Display::InlineGrid,
+                "inline" => Display::Inline,
+                "inline-block" => Display::InlineBlock,
+                "table" | "inline-table" => Display::Table,
+                "list-item" => Display::ListItem,
+                _ => Display::Block,
+            };
+            style.display_none = style.display == Display::None;
+        }
+        "visibility" => {
+            let v = v.to_ascii_lowercase();
+            style.visibility_hidden = v == "hidden" || v == "collapse";
+            style.visibility_collapse = v == "collapse";
+        }
+        "page-break-before" | "break-before" => {
+            let v = v.to_ascii_lowercase();
+            style.page_break_before = matches!(
+                v.as_str(),
+                "always" | "page" | "left" | "right" | "recto" | "verso"
+            );
+            style.break_before_parity = match v.as_str() {
+                "left" | "verso" => Some("verso".to_string()),
+                "right" | "recto" => Some("recto".to_string()),
+                _ => None,
+            };
+            style.break_before_column = v == "column";
+        }
+        "page-break-after" | "break-after" => {
+            let v = v.to_ascii_lowercase();
+            style.page_break_after = matches!(
+                v.as_str(),
+                "always" | "page" | "left" | "right" | "recto" | "verso"
+            );
+            style.break_after_parity = match v.as_str() {
+                "left" | "verso" => Some("verso".to_string()),
+                "right" | "recto" => Some("recto".to_string()),
+                _ => None,
+            };
+            style.break_after_column = v == "column";
+        }
+        "page-break-inside" | "break-inside" => {
+            style.break_inside_avoid = v.eq_ignore_ascii_case("avoid");
+        }
+        "position" => {
+            style.position = match v.to_ascii_lowercase().as_str() {
+                "relative" => Position::Relative,
+                "absolute" => Position::Absolute,
+                "fixed" => Position::Fixed,
+                "sticky" => Position::Sticky,
+                _ => Position::Static,
+            };
+        }
+        "top" => style.inset[0] = parse_box_length(v, em, ctx, ctx.page_height),
+        "right" => style.inset[1] = parse_box_length(v, em, ctx, ctx.page_width),
+        "bottom" => style.inset[2] = parse_box_length(v, em, ctx, ctx.page_height),
+        "left" => style.inset[3] = parse_box_length(v, em, ctx, ctx.page_width),
+        "inset" => {
+            let vals: Vec<Option<f32>> = split_value_tokens(v)
+                .iter()
+                .map(|t| parse_box_length(t, em, ctx, ctx.page_width))
+                .collect();
+            style.inset = match vals.len() {
+                1 => [vals[0]; 4],
+                2 => [vals[0], vals[1], vals[0], vals[1]],
+                3 => [vals[0], vals[1], vals[2], vals[1]],
+                4.. => [vals[0], vals[1], vals[2], vals[3]],
+                _ => style.inset,
+            };
+        }
+        "inset-block-start" => style.inset[0] = parse_box_length(v, em, ctx, ctx.page_height),
+        "inset-block-end" => style.inset[2] = parse_box_length(v, em, ctx, ctx.page_height),
+        "inset-inline-start" => style.inset[3] = parse_box_length(v, em, ctx, ctx.page_width),
+        "inset-inline-end" => style.inset[1] = parse_box_length(v, em, ctx, ctx.page_width),
+        "z-index" => {
+            style.z_index = if v.eq_ignore_ascii_case("auto") {
+                0
+            } else {
+                v.parse::<i32>().unwrap_or(0).clamp(-100_000, 100_000)
+            };
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// `border` とその辺ごとの指定を、`style` へ反映する。
+/// 扱うプロパティなら `true`、扱わないなら何もせず `false` を返す。
+fn apply_border_declaration(
+    style: &mut ComputedStyle,
+    prop: &str,
+    v: &str,
+    env: &DeclEnv<'_>,
+) -> bool {
+    let DeclEnv { ctx, em, .. } = *env;
+    match prop {
+        // Logical border shorthands map to physical
+        // sides through the writing mode/direction.
+        "border-inline"
+        | "border-block"
+        | "border-inline-start"
+        | "border-inline-end"
+        | "border-block-start"
+        | "border-block-end" => {
+            let vertical = is_vertical_mode(style.writing_mode.as_deref());
+            let rtl = style.direction_rtl;
+            // side indices: top=0 right=1 bottom=2 left=3
+            let sides: &[usize] = match (prop, vertical, rtl) {
+                ("border-inline", false, _) => &[3, 1],
+                ("border-inline", true, _) => &[0, 2],
+                ("border-block", false, _) => &[0, 2],
+                ("border-block", true, _) => &[1, 3],
+                ("border-inline-start", false, false) => &[3],
+                ("border-inline-start", false, true) => &[1],
+                ("border-inline-start", true, _) => &[0],
+                ("border-inline-end", false, false) => &[1],
+                ("border-inline-end", false, true) => &[3],
+                ("border-inline-end", true, _) => &[2],
+                ("border-block-start", false, _) => &[0],
+                ("border-block-start", true, _) => &[1],
+                ("border-block-end", false, _) => &[2],
+                ("border-block-end", true, _) => &[3],
+                _ => &[],
+            };
+            let mut width = None;
+            let mut color = None;
+            let mut style_none = false;
+            for token in v.split_whitespace() {
+                let t = token.to_ascii_lowercase();
+                match t.as_str() {
+                    "none" | "hidden" => style_none = true,
+                    "thin" => width = Some(1.0),
+                    "medium" => width = Some(3.0),
+                    "thick" => width = Some(5.0),
+                    "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset"
+                    | "outset" => {}
+                    _ => {
+                        if let Some(px) = parse_length(&t, em, ctx) {
+                            if t.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                                width = Some(px);
+                                continue;
+                            }
+                        }
+                        if let Some(c) = parse_color(&t) {
+                            color = Some(c);
+                        }
+                    }
+                }
+            }
+            for &side in sides {
+                style.border_widths[side] = if style_none {
+                    0.0
+                } else {
+                    width.unwrap_or(3.0)
+                };
+                if color.is_some() {
+                    style.border_colors[side] = color;
+                }
+            }
+            style.border_width = style.border_widths.iter().copied().fold(0.0f32, f32::max);
+        }
+        "border" => {
+            // Shorthand: width / style / colour in any order.
+            let mut width = None;
+            let mut color = None;
+            let mut style_none = false;
+            for token in v.split_whitespace() {
+                let t = token.to_ascii_lowercase();
+                match t.as_str() {
+                    "none" | "hidden" => style_none = true,
+                    "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset"
+                    | "outset" => {}
+                    "thin" => width = Some(1.0),
+                    "medium" => width = Some(3.0),
+                    "thick" => width = Some(5.0),
+                    _ => {
+                        if let Some(px) = parse_length(&t, em, ctx) {
+                            if t.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                                width = Some(px);
+                                continue;
+                            }
+                        }
+                        if let Some(c) = parse_color(&t) {
+                            color = Some(c);
+                        }
+                    }
+                }
+            }
+            style.border_width = if style_none {
+                0.0
+            } else {
+                width.unwrap_or(1.0)
+            };
+            style.border_widths = [style.border_width; 4];
+            if color.is_some() {
+                style.border_color = color;
+                style.border_colors = [color; 4];
+            }
+        }
+        "border-width" => {
+            let vals: Vec<f32> = split_value_tokens(v)
+                .iter()
+                .filter_map(|t| match t.to_ascii_lowercase().as_str() {
+                    "thin" => Some(1.0),
+                    "medium" => Some(3.0),
+                    "thick" => Some(5.0),
+                    _ => parse_length(t, em, ctx),
+                })
+                .collect();
+            style.border_widths = match vals.len() {
+                1 => [vals[0]; 4],
+                2 => [vals[0], vals[1], vals[0], vals[1]],
+                3 => [vals[0], vals[1], vals[2], vals[1]],
+                4.. => [vals[0], vals[1], vals[2], vals[3]],
+                _ => style.border_widths,
+            };
+            style.border_width = style.border_widths.iter().copied().fold(0.0, f32::max);
+        }
+        "border-color" => {
+            let vals: Vec<Option<[u8; 4]>> = split_value_tokens(v)
+                .iter()
+                .map(|t| parse_color(t))
+                .collect();
+            style.border_colors = match vals.len() {
+                1 => [vals[0]; 4],
+                2 => [vals[0], vals[1], vals[0], vals[1]],
+                3 => [vals[0], vals[1], vals[2], vals[1]],
+                4.. => [vals[0], vals[1], vals[2], vals[3]],
+                _ => style.border_colors,
+            };
+            style.border_color = style.border_colors[0];
+        }
+        "border-style" => {
+            let vals: Vec<String> = split_value_tokens(v)
+                .into_iter()
+                .map(|t| t.to_ascii_lowercase())
+                .collect();
+            let styles: Vec<Option<String>> = vals.into_iter().map(Some).collect();
+            style.border_styles = match styles.len() {
+                1 => [
+                    styles[0].clone(),
+                    styles[0].clone(),
+                    styles[0].clone(),
+                    styles[0].clone(),
+                ],
+                2 => [
+                    styles[0].clone(),
+                    styles[1].clone(),
+                    styles[0].clone(),
+                    styles[1].clone(),
+                ],
+                3 => [
+                    styles[0].clone(),
+                    styles[1].clone(),
+                    styles[2].clone(),
+                    styles[1].clone(),
+                ],
+                4.. => [
+                    styles[0].clone(),
+                    styles[1].clone(),
+                    styles[2].clone(),
+                    styles[3].clone(),
+                ],
+                _ => style.border_styles.clone(),
+            };
+            for side in 0..4 {
+                if style.border_styles[side].as_deref() == Some("none") {
+                    style.border_widths[side] = 0.0;
+                } else if style.border_widths[side] == 0.0 {
+                    style.border_widths[side] = 1.0;
+                }
+            }
+            style.border_width = style.border_widths.iter().copied().fold(0.0, f32::max);
+        }
+        "border-top" | "border-right" | "border-bottom" | "border-left" => {
+            let side = match prop {
+                "border-top" => 0,
+                "border-right" => 1,
+                "border-bottom" => 2,
+                _ => 3,
+            };
+            for token in split_value_tokens(v) {
+                let t = token.to_ascii_lowercase();
+                match t.as_str() {
+                    "none" | "hidden" => style.border_widths[side] = 0.0,
+                    "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset"
+                    | "outset" => {
+                        style.border_styles[side] = Some(t.clone());
+                        if style.border_widths[side] == 0.0 {
+                            style.border_widths[side] = 1.0;
+                        }
+                    }
+                    "thin" => style.border_widths[side] = 1.0,
+                    "medium" => style.border_widths[side] = 3.0,
+                    "thick" => style.border_widths[side] = 5.0,
+                    _ => {
+                        if let Some(px) = parse_length(&t, em, ctx) {
+                            if t.chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_digit() || c == '.')
+                            {
+                                style.border_widths[side] = px;
+                                continue;
+                            }
+                        }
+                        if let Some(c) = parse_color(&t) {
+                            style.border_colors[side] = Some(c);
+                        }
+                    }
+                }
+            }
+            style.border_width = style
+                .border_widths
+                .iter()
+                .copied()
+                .fold(style.border_width, f32::max);
+        }
+        "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width" => {
+            let side = match prop {
+                "border-top-width" => 0,
+                "border-right-width" => 1,
+                "border-bottom-width" => 2,
+                _ => 3,
+            };
+            if let Some(px) = parse_length(v, em, ctx) {
+                style.border_widths[side] = px.max(0.0);
+            }
+        }
+        "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color" => {
+            let side = match prop {
+                "border-top-color" => 0,
+                "border-right-color" => 1,
+                "border-bottom-color" => 2,
+                _ => 3,
+            };
+            style.border_colors[side] = parse_color(v);
+        }
+        "border-top-style" | "border-right-style" | "border-bottom-style" | "border-left-style" => {
+            let side = match prop {
+                "border-top-style" => 0,
+                "border-right-style" => 1,
+                "border-bottom-style" => 2,
+                _ => 3,
+            };
+            style.border_styles[side] = Some(v.to_ascii_lowercase());
+            if v.eq_ignore_ascii_case("none") {
+                style.border_widths[side] = 0.0;
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// 角丸・`outline`・`border-image`を、`style` へ反映する。
+/// 扱うプロパティなら `true`、扱わないなら何もせず `false` を返す。
+fn apply_border_decor_declaration(
+    style: &mut ComputedStyle,
+    _prop: &str,
+    v: &str,
+    env: &DeclEnv<'_>,
+) -> bool {
+    let DeclEnv { ctx, em, .. } = *env;
+    match _prop {
+        "border-radius" => {
+            // 1-4 values, CSS corner order TL TR BR BL;
+            // a `/` part (vertical radii) is ignored.
+            let vals: Vec<f32> = v
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .filter_map(|t| parse_length(t, em, ctx))
+                .map(|px| px.clamp(0.0, 10_000.0))
+                .collect();
+            style.border_radii = match vals.len() {
+                0 => [0.0; 4],
+                1 => [vals[0]; 4],
+                2 => [vals[0], vals[1], vals[0], vals[1]],
+                3 => [vals[0], vals[1], vals[2], vals[1]],
+                _ => [vals[0], vals[1], vals[2], vals[3]],
+            };
+            style.border_radius = style.border_radii[0];
+        }
+        "border-top-left-radius" => {
+            if let Some(px) = parse_length(v, em, ctx) {
+                style.border_radii[0] = px.clamp(0.0, 10_000.0);
+            }
+        }
+        "border-top-right-radius" => {
+            if let Some(px) = parse_length(v, em, ctx) {
+                style.border_radii[1] = px.clamp(0.0, 10_000.0);
+            }
+        }
+        "border-bottom-right-radius" => {
+            if let Some(px) = parse_length(v, em, ctx) {
+                style.border_radii[2] = px.clamp(0.0, 10_000.0);
+            }
+        }
+        "border-bottom-left-radius" => {
+            if let Some(px) = parse_length(v, em, ctx) {
+                style.border_radii[3] = px.clamp(0.0, 10_000.0);
+            }
+        }
+        "outline" => {
+            for token in split_value_tokens(v) {
+                let t = token.to_ascii_lowercase();
+                match t.as_str() {
+                    "none" | "hidden" => style.outline_width = 0.0,
+                    "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset"
+                    | "outset" | "auto" => {
+                        style.outline_style = Some(t.clone());
+                        if style.outline_width == 0.0 {
+                            style.outline_width = 1.0;
+                        }
+                    }
+                    "thin" => style.outline_width = 1.0,
+                    "medium" => style.outline_width = 3.0,
+                    "thick" => style.outline_width = 5.0,
+                    _ => {
+                        if let Some(px) = parse_length(&t, em, ctx) {
+                            if t.chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_digit() || c == '.')
+                            {
+                                style.outline_width = px;
+                                continue;
+                            }
+                        }
+                        if let Some(c) = parse_color(&t) {
+                            style.outline_color = Some(c);
+                        }
+                    }
+                }
+            }
+        }
+        "outline-width" => {
+            style.outline_width = match v.to_ascii_lowercase().as_str() {
+                "thin" => 1.0,
+                "medium" => 3.0,
+                "thick" => 5.0,
+                _ => parse_length(v, em, ctx).unwrap_or(0.0),
+            };
+        }
+        "outline-color" => {
+            style.outline_color = parse_color(v).or(Some(style.color));
+        }
+        "outline-style" => {
+            style.outline_style = Some(v.to_ascii_lowercase());
+            if v.eq_ignore_ascii_case("none") {
+                style.outline_width = 0.0;
+            } else if style.outline_width == 0.0 {
+                style.outline_width = 1.0;
+            }
+        }
+        "outline-offset" => {
+            style.outline_offset = parse_length(v, em, ctx).unwrap_or(0.0);
+        }
+        "border-image" | "border-image-source" => {
+            if let Some(gradient) = parse_gradient(v, em, ctx) {
+                style.border_image_gradient = Some(gradient);
+            } else {
+                style.border_image_source = extract_url(v);
+            }
+            // Shorthand may carry slice / repeat after
+            // the source: `url(x) 30% round`.
+            for token in split_value_tokens(v) {
+                let t = token.to_ascii_lowercase();
+                if matches!(t.as_str(), "stretch" | "repeat" | "round" | "space") {
+                    style.border_image_repeat = t;
+                } else if let Some(pct) = t.strip_suffix('%') {
+                    if let Ok(n) = pct.parse::<f32>() {
+                        style.border_image_slice = [n / 100.0; 4];
+                    }
+                }
+            }
+        }
+        "border-image-slice" => {
+            let vals: Vec<f32> = v
+                .split_whitespace()
+                .filter(|t| *t != "fill")
+                .filter_map(|t| {
+                    t.strip_suffix('%')
+                        .and_then(|n| n.parse::<f32>().ok())
+                        .map(|n| n / 100.0)
+                        .or_else(|| t.parse::<f32>().ok().map(|n| (n / 100.0).min(1.0)))
+                })
+                .collect();
+            if !vals.is_empty() {
+                style.border_image_slice = match vals.len() {
+                    1 => [vals[0]; 4],
+                    2 => [vals[0], vals[1], vals[0], vals[1]],
+                    3 => [vals[0], vals[1], vals[2], vals[1]],
+                    _ => [vals[0], vals[1], vals[2], vals[3]],
+                };
+            }
+        }
+        "border-image-repeat" => {
+            style.border_image_repeat = v.trim().to_ascii_lowercase();
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// flex・grid・配置（`justify-*`・`align-*`・`place-*`）を、`style` へ反映する。
+/// 扱うプロパティなら `true`、扱わないなら何もせず `false` を返す。
+fn apply_flex_grid_declaration(
+    style: &mut ComputedStyle,
+    _prop: &str,
+    v: &str,
+    env: &DeclEnv<'_>,
+) -> bool {
+    let DeclEnv { ctx, em, .. } = *env;
+    match _prop {
+        "flex-direction" => {
+            style.flex_direction = match v.to_ascii_lowercase().as_str() {
+                "row-reverse" => FlexDirection::RowReverse,
+                "column" => FlexDirection::Column,
+                "column-reverse" => FlexDirection::ColumnReverse,
+                _ => FlexDirection::Row,
+            };
+        }
+        "flex-wrap" => {
+            style.flex_wrap = matches!(v.to_ascii_lowercase().as_str(), "wrap" | "wrap-reverse");
+        }
+        "flex-flow" => {
+            for token in v.split_whitespace() {
+                match token.to_ascii_lowercase().as_str() {
+                    "row-reverse" => style.flex_direction = FlexDirection::RowReverse,
+                    "column" => style.flex_direction = FlexDirection::Column,
+                    "column-reverse" => style.flex_direction = FlexDirection::ColumnReverse,
+                    "wrap" | "wrap-reverse" => style.flex_wrap = true,
+                    "nowrap" => style.flex_wrap = false,
+                    _ => {}
+                }
+            }
+        }
+        "justify-content" => {
+            style.justify_content = parse_justify(v);
+        }
+        "align-items" => {
+            style.align_items = parse_align(v);
+        }
+        "align-self" => {
+            style.align_self = if v.eq_ignore_ascii_case("auto") {
+                None
+            } else {
+                Some(parse_align(v))
+            };
+        }
+        "align-content" => {
+            style.align_content = Some(parse_justify(v));
+        }
+        "gap" | "grid-gap" => {
+            let vals: Vec<f32> = v
+                .split_whitespace()
+                .filter_map(|x| parse_length(x, em, ctx))
+                .collect();
+            if let Some(&row) = vals.first() {
+                style.gap = (row.max(0.0), vals.get(1).copied().unwrap_or(row).max(0.0));
+            }
+        }
+        "row-gap" | "grid-row-gap" => {
+            if let Some(px) = parse_length(v, em, ctx) {
+                style.gap.0 = px.max(0.0);
+            }
+        }
+        "flex-grow" => {
+            if let Ok(n) = v.parse::<f32>() {
+                if n.is_finite() {
+                    style.flex_grow = n.clamp(0.0, 1000.0);
+                }
+            }
+        }
+        "flex-shrink" => {
+            if let Ok(n) = v.parse::<f32>() {
+                if n.is_finite() {
+                    style.flex_shrink = n.clamp(0.0, 1000.0);
+                }
+            }
+        }
+        "flex-basis" => {
+            style.flex_basis = parse_box_length(v, em, ctx, ctx.page_width).filter(|w| *w >= 0.0);
+        }
+        "flex" => {
+            // Shorthand: none | <grow> [<shrink>] [<basis>].
+            let lower = v.to_ascii_lowercase();
+            if lower.trim() == "none" {
+                style.flex_grow = 0.0;
+                style.flex_shrink = 0.0;
+            } else {
+                let mut nums = Vec::new();
+                for token in lower.split_whitespace() {
+                    if let Ok(n) = token.parse::<f32>() {
+                        nums.push(n);
+                    } else if let Some(px) = parse_box_length(token, em, ctx, ctx.page_width) {
+                        style.flex_basis = Some(px.max(0.0));
+                    }
+                }
+                if let Some(&g) = nums.first() {
+                    style.flex_grow = g.clamp(0.0, 1000.0);
+                }
+                if let Some(&sh) = nums.get(1) {
+                    style.flex_shrink = sh.clamp(0.0, 1000.0);
+                }
+                if nums.len() == 1 && style.flex_basis.is_none() {
+                    // `flex: 1` means basis 0%.
+                    style.flex_basis = Some(0.0);
+                }
+            }
+        }
+        "order" => {
+            if let Ok(n) = v.parse::<i32>() {
+                style.order = n.clamp(-100_000, 100_000);
+            }
+        }
+        "grid-template-columns" => {
+            style.grid_template_columns = parse_tracks(v, em, ctx);
+        }
+        "grid-template-rows" => {
+            style.grid_template_rows = parse_tracks(v, em, ctx);
+        }
+        "grid-column" => {
+            let parts: Vec<&str> = v.split('/').collect();
+            style.grid_column_start = parts.first().and_then(|p| p.trim().parse().ok());
+            style.grid_column_end = parts.get(1).and_then(|p| p.trim().parse().ok());
+            if let Some(n) = parse_span(v) {
+                style.grid_column_span = n;
+            } else if let (Some(start), Some(end)) =
+                (style.grid_column_start, style.grid_column_end)
+            {
+                if end > start {
+                    style.grid_column_span = ((end - start) as usize).clamp(1, 64);
+                }
+            }
+        }
+        "grid-column-end" => {
+            style.grid_column_end = v.trim().parse().ok();
+            if let Some(n) = parse_span(v) {
+                style.grid_column_span = n;
+            }
+        }
+        "grid-row" => {
+            let parts: Vec<&str> = v.split('/').collect();
+            style.grid_row_start = parts.first().and_then(|p| p.trim().parse().ok());
+            style.grid_row_end = parts.get(1).and_then(|p| p.trim().parse().ok());
+            if let Some(n) = parse_span(v) {
+                style.grid_row_span = n;
+            } else if let (Some(start), Some(end)) = (style.grid_row_start, style.grid_row_end) {
+                if end > start {
+                    style.grid_row_span = ((end - start) as usize).clamp(1, 64);
+                }
+            }
+        }
+        "grid-row-end" => {
+            style.grid_row_end = v.trim().parse().ok();
+            if let Some(n) = parse_span(v) {
+                style.grid_row_span = n;
+            }
+        }
+        "justify-items" => style.justify_items = v.to_ascii_lowercase(),
+        "justify-self" => style.justify_self = v.to_ascii_lowercase(),
+        "place-items" => {
+            let tokens = split_value_tokens(v);
+            if let Some(first) = tokens.first() {
+                style.align_items = parse_align(first);
+                style.justify_items = tokens
+                    .get(1)
+                    .map(|t| t.to_ascii_lowercase())
+                    .unwrap_or_else(|| first.to_ascii_lowercase());
+            }
+        }
+        "place-content" => {
+            let tokens = split_value_tokens(v);
+            if let Some(first) = tokens.first() {
+                style.align_content = Some(parse_justify(first));
+                style.justify_content =
+                    parse_justify(tokens.get(1).map(|t| t.as_str()).unwrap_or(first));
+            }
+        }
+        "place-self" => {
+            let tokens = split_value_tokens(v);
+            if let Some(first) = tokens.first() {
+                style.align_self = Some(parse_align(first));
+                style.justify_self = tokens
+                    .get(1)
+                    .map(|t| t.to_ascii_lowercase())
+                    .unwrap_or_else(|| first.to_ascii_lowercase());
+            }
+        }
+        "grid-auto-flow" => style.grid_auto_flow = v.to_ascii_lowercase(),
+        "grid-area" => style.grid_area = Some(v.trim().to_string()),
+        "grid-template-areas" => {
+            style.grid_template_areas = split_value_tokens(v)
+                .into_iter()
+                .map(|row| {
+                    row.trim_matches(['"', '\''])
+                        .split_whitespace()
+                        .map(|c| c.to_string())
+                        .collect()
+                })
+                .take(64)
+                .collect();
+        }
+        "grid-template" => {
+            // "areas" rows / columns shorthand: take the
+            // column track list after '/', area rows before.
+            if let Some((areas, cols)) = v.split_once('/') {
+                style.grid_template_columns = parse_tracks(cols, em, ctx);
+                style.grid_template_areas = split_value_tokens(areas)
+                    .into_iter()
+                    .filter(|t| t.starts_with('"') || t.starts_with('\''))
+                    .map(|row| {
+                        row.trim_matches(['"', '\''])
+                            .split_whitespace()
+                            .map(|c| c.to_string())
+                            .collect()
+                    })
+                    .take(64)
+                    .collect();
+            } else {
+                style.grid_template_rows = parse_tracks(v, em, ctx);
+            }
+        }
+        "grid-column-start" => {
+            style.grid_column_start = v.trim().parse().ok();
+            if let Some(n) = parse_span(v) {
+                style.grid_column_span = n;
+            }
+        }
+        "grid-row-start" => {
+            style.grid_row_start = v.trim().parse().ok();
+            if let Some(n) = parse_span(v) {
+                style.grid_row_span = n;
+            }
+        }
+        "grid-auto-columns" => {
+            style.grid_auto_columns = parse_tracks(v, em, ctx);
+        }
+        "grid-auto-rows" => {
+            style.grid_auto_rows = parse_tracks(v, em, ctx);
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// リストと表（`list-style`・`border-collapse` など）を、`style` へ反映する。
+/// 扱うプロパティなら `true`、扱わないなら何もせず `false` を返す。
+fn apply_list_table_declaration(
+    style: &mut ComputedStyle,
+    _prop: &str,
+    v: &str,
+    env: &DeclEnv<'_>,
+) -> bool {
+    let DeclEnv { ctx, em, .. } = *env;
+    match _prop {
+        "list-style-type" => {
+            // String / symbols() markers keep their case.
+            let trimmed = v.trim();
+            style.list_style_type = Some(
+                if trimmed.starts_with(['"', '\''])
+                    || trimmed.to_ascii_lowercase().starts_with("symbols(")
+                {
+                    trimmed.to_string()
+                } else {
+                    trimmed.to_ascii_lowercase()
+                },
+            );
+        }
+        "list-style" => {
+            for token in v.split_whitespace() {
+                let t = token.to_ascii_lowercase();
+                if matches!(
+                    t.as_str(),
+                    "none"
+                        | "disc"
+                        | "circle"
+                        | "square"
+                        | "decimal"
+                        | "decimal-leading-zero"
+                        | "lower-alpha"
+                        | "upper-alpha"
+                        | "lower-roman"
+                        | "upper-roman"
+                        | "cjk-ideographic"
+                        | "hiragana"
+                        | "katakana"
+                ) {
+                    style.list_style_type = Some(t);
+                }
+            }
+        }
+        "caption-side" => style.caption_side = v.to_ascii_lowercase(),
+        "empty-cells" => style.empty_cells = v.to_ascii_lowercase(),
+        "table-layout" => style.table_layout = v.to_ascii_lowercase(),
+        "border-collapse" => {
+            style.border_collapse = v.eq_ignore_ascii_case("collapse");
+        }
+        "border-spacing" => {
+            let vals: Vec<f32> = split_value_tokens(v)
+                .iter()
+                .filter_map(|t| parse_length(t, em, ctx))
+                .collect();
+            if let Some(&first) = vals.first() {
+                style.border_spacing = (
+                    first.max(0.0),
+                    vals.get(1).copied().unwrap_or(first).max(0.0),
+                );
+            }
+        }
+        "list-style-position" => {
+            style.list_style_position = v.to_ascii_lowercase();
+        }
+        "list-style-image" => {
+            style.list_style_image = extract_url(v);
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// `all` の一括リセットを、`style` へ反映する。
+/// 扱うプロパティなら `true`、扱わないなら何もせず `false` を返す。
+fn apply_all_declaration(
+    style: &mut ComputedStyle,
+    prop: &str,
+    _v: &str,
+    _env: &DeclEnv<'_>,
+) -> bool {
+    if prop != "all" {
+        return false;
+    }
+    // all: initial/unset/inherit — reset the
+    // non-inherited paint/box properties.
+    let keep_custom = style.custom_properties.clone();
+    let keep_font = style.font_size;
+    *style = ComputedStyle {
+        font_size: keep_font,
+        custom_properties: keep_custom,
+        ..ComputedStyle::default()
+    };
+    true
 }
 
 fn strip_comments(css: &str) -> String {
