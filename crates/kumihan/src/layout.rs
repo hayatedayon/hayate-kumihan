@@ -20,8 +20,8 @@ use crate::css::{
     CaptionSide, Clear, ComputedStyle, DecorationStyle, Display, ElementWritingMode, EmptyCells,
     FlexDirection, Float, FontKerning, FontVariantPosition, ItemAlignment, JustifyContent,
     LineBreak, LineStyle, ObjectFit, Overflow, PageParity, Position, ResolveContext, RubyOverhang,
-    StyleSheet, TableLayout, TextAlign, TextAutospace, TextOverflow, TextSpacingTrim, TextWrap,
-    TrackSize, TransformFn,
+    StyleSheet, TableLayout, TextAlign, TextAutospace, TextOrientation, TextOverflow,
+    TextSpacingTrim, TextWrap, TrackSize, TransformFn,
 };
 use crate::display::{
     ClipPath, DisplayEffects, DisplayItem, FilterFn, GlyphPlacement, Gradient, ImageHandle,
@@ -642,6 +642,9 @@ struct RunStyle {
     /// Generated content (::before/::after/marker): glyphs are
     /// annotations so they never pollute char ranges/search.
     annotation: bool,
+    /// `text-orientation`。縦組みの本文で、ラテン文字・数字・和文をどの向きに置くか。
+    /// 向きの決め方は `push_vertical_text` の 1 か所にまとめる。
+    text_orientation: TextOrientation,
 }
 
 /// How many `font-family` entries after the first are kept to look for an
@@ -784,6 +787,7 @@ impl RunStyle {
             font_features: effective_font_features(style),
             font_stretch,
             annotation: false,
+            text_orientation: style.text_orientation.unwrap_or(TextOrientation::Mixed),
         }
     }
 }
@@ -1006,7 +1010,58 @@ fn push_spaced(items: &mut Vec<Item>, item: Item, size: f32, vertical: bool, aut
     items.push(item);
 }
 
-/// Split vertical text into items, combining 1-2 digit runs as 縦中横.
+/// `text-orientation: upright` の本文。ASCII の字と数字は、1 字ずつ 1 字分の枠の中央に立て、
+/// ほかの字は今までどおり縦書き用の字形で並べる。
+fn push_upright_text(
+    shaper: &mut Shaper,
+    text: &str,
+    size: f32,
+    style: &RunStyle,
+    base_offset: usize,
+    items: &mut Vec<Item>,
+) {
+    let mut run = String::new();
+    let mut run_offset = base_offset;
+    let mut consumed = 0usize;
+    let flush =
+        |shaper: &mut Shaper, run: &mut String, run_offset: usize, items: &mut Vec<Item>| {
+            if !run.is_empty() {
+                for g in shaper.shape(run, size, true, style, run_offset) {
+                    match g.ch {
+                        ' ' => items.push(Item::Space(size * 0.3)),
+                        '\u{3000}' => items.push(Item::Space(size)),
+                        _ => items.push(Item::Glyph(g)),
+                    }
+                }
+                run.clear();
+            }
+        };
+    for c in text.chars() {
+        if rotate_in_vertical(c) {
+            flush(shaper, &mut run, run_offset, items);
+            let mut buf = [0u8; 4];
+            items.push(shaper.shape_tcy(
+                c.encode_utf8(&mut buf),
+                size,
+                style,
+                base_offset + consumed,
+            ));
+        } else {
+            if run.is_empty() {
+                run_offset = base_offset + consumed;
+            }
+            run.push(c);
+        }
+        consumed += 1;
+    }
+    flush(shaper, &mut run, run_offset, items);
+}
+
+/// 縦組みの本文を項目に分ける。`text-orientation` による字の向きの決め方は、ここ 1 か所にある。
+/// - `mixed`（既定）: 数字 1〜2 桁を縦中横、3 桁以上を横倒しの語、ラテン文字などの ASCII の記号を
+///   1 字ずつ横倒し、和文を立てる。
+/// - `upright`: ASCII の字と数字も 1 字ずつ立てる（縦中横にはしない）。
+/// - `sideways`: 和文も含めて、全部の字を横倒しにする（縦書き用の字形は使わない）。
 fn push_vertical_text(
     shaper: &mut Shaper,
     text: &str,
@@ -1015,6 +1070,23 @@ fn push_vertical_text(
     base_offset: usize,
     items: &mut Vec<Item>,
 ) {
+    match style.text_orientation {
+        TextOrientation::Sideways => {
+            for g in shaper.shape(text, size, false, style, base_offset) {
+                match g.ch {
+                    ' ' => items.push(Item::Space(size * 0.3)),
+                    '\u{3000}' => items.push(Item::Space(size)),
+                    _ => items.push(Item::Sideways(vec![g])),
+                }
+            }
+            return;
+        }
+        TextOrientation::Upright => {
+            push_upright_text(shaper, text, size, style, base_offset, items);
+            return;
+        }
+        TextOrientation::Mixed | TextOrientation::Other => {}
+    }
     let mut run = String::new();
     let mut run_offset = base_offset;
     let mut consumed = 0usize;
@@ -9465,6 +9537,7 @@ mod hyphen_tests {
             font_features: Vec::new(),
             font_stretch: 100.0,
             annotation: false,
+            text_orientation: TextOrientation::Mixed,
         };
         let mut items = Vec::new();
         push_horizontal_text(

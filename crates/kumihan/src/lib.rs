@@ -174,6 +174,8 @@ pub mod media_overlay;
 #[cfg(feature = "mobi")]
 mod mobi;
 pub mod notes;
+#[cfg(test)]
+mod orientation_tests;
 #[cfg(feature = "epub")]
 mod package;
 #[cfg(feature = "pdf")]
