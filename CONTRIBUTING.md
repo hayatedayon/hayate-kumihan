@@ -104,6 +104,20 @@ cargo run -p hayate-kumihan-cli -- sample.epub page.png
 
 The secret scan and the workflow lint use the same tools as CI, installed from the official releases at pinned versions (see “Check tools” under [CI](#ci)).
 
+### 合成の本の基準 / Baseline of the synthetic books
+
+`tools/verify/baseline/` には合成の本をテスト用の字体だけで組んだ、ページごとの表示リストの要約が入っています。
+`cargo test -p hayate-kumihan-verify` は今の組版をこの要約と比べ、違えばページと項目の差を出して失敗します（`cargo test --workspace` にも含まれます）。
+組版を意図して変えたときは、`cargo run -p hayate-kumihan-verify -- baseline update` で値を書き直し、その差を同じ Pull Request に入れます。
+差は 1 項目が 1 行のテキストで出るので、変わったページと項目が変えたつもりの所だけかをレビューで読めます。
+
+`tools/verify/baseline/` holds a page-by-page summary of the display lists of the synthetic books, typeset with the test font only. `cargo test -p hayate-kumihan-verify` compares the current typesetting with this summary and fails with the differing pages and items (it is also part of `cargo test --workspace`). When you change typesetting on purpose, rewrite the values with `cargo run -p hayate-kumihan-verify -- baseline update` and include the difference in the same pull request. Each item is one line of text, so a reviewer can read whether only the pages and items you meant to change have changed.
+
+合成の本は `tools/verify/src/synth.rs` が作り、`cargo run -p hayate-kumihan-verify -- synth <フォルダ>` で EPUB に書き出して、`hayate-kumihan-cli` で見られます。
+本に字を足したときは、`cargo run -p hayate-kumihan-verify -- missing-chars` でテスト用の字体に無い字がないかを確かめます。
+
+The synthetic books are made by `tools/verify/src/synth.rs`; write them out as EPUBs with `cargo run -p hayate-kumihan-verify -- synth <folder>` and view them with `hayate-kumihan-cli`. After adding characters to a book, run `cargo run -p hayate-kumihan-verify -- missing-chars` to check that the test font has them.
+
 ## 構成 / Layout
 
 Cargo のワークスペースで、3 つのクレートと、見本をつくるツールがあります。

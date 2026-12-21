@@ -1,0 +1,365 @@
+//! リポジトリの中の基準。
+//!
+//! 合成の本（`synth.rs`）をテスト用の字体だけで組み、ページごとの表示リストの要約を
+//! `tools/verify/baseline/<名前>.tsv` に置く。画素は使わない。値は全部テキストで、組版を意図して
+//! 変える PR が値を更新し、Git の差でどのページのどの項目が変わったかを読める。
+//!
+//! ```text
+//! verify baseline check     今の組版を基準と比べる（違えば、ページと項目で差を書いて終了コード 1）
+//! verify baseline update    基準を書き直す（意図して変えたときだけ）
+//! verify baseline list      合成の本の名前を書く
+//! ```
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use hayate_kumihan::display::{DisplayItem, GlyphOrientation, GlyphRole, Page};
+use hayate_kumihan::{Engine, Format, OpenOptions};
+
+use crate::synth::{cases, Case, TEST_FONT};
+use crate::{
+    base_settings, encode_item, encode_page, fnv1a_64, layout_pages, FONT_NAMES, FORCE_FONT_NAMES,
+};
+
+/// 基準のフォルダ（このクレートの `baseline/`）。
+pub(crate) fn baseline_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("baseline")
+}
+
+/// 項目 1 つの hash を 8 桁で。
+fn short_hash(bytes: &[u8]) -> String {
+    let h = fnv1a_64(bytes);
+    format!("{:08x}", (h as u32) ^ ((h >> 32) as u32))
+}
+
+/// 1 ページの要約。先頭は `P` の行（ページの範囲・項目数・全体の hash）、続いて `I` の行（項目ごと）。
+/// 数は 2 桁までを読める形で書き、末尾の hash が正確さを持つ。
+pub(crate) fn describe_page(index: usize, page: &Page) -> Vec<String> {
+    let mut lines = Vec::with_capacity(page.items.len() + 1);
+    lines.push(format!(
+        "P\t{index}\tch{}\t{}..{}\titems={}\tlinks={}\t{:016x}",
+        page.chapter_index,
+        page.char_start,
+        page.char_end,
+        page.items.len(),
+        page.links.len(),
+        fnv1a_64(&encode_page(page)),
+    ));
+    for (k, item) in page.items.iter().enumerate() {
+        let hash = short_hash(&encode_item(item));
+        let line = match item {
+            DisplayItem::Glyph(g) => {
+                let cell = g.cell();
+                let mut flags = String::new();
+                if g.orientation() == GlyphOrientation::Sideways {
+                    flags.push('s');
+                }
+                if g.role() == GlyphRole::Annotation {
+                    flags.push('a');
+                }
+                format!(
+                    "I\t{index}.{k}\tG\t{:?}\t@{}\t{:.2} {:.2} {:.2} {:.2}\tfs{:.2}\tw{}{}\t#{hash}",
+                    g.source_char(),
+                    g.text_range().start,
+                    cell.x,
+                    cell.y,
+                    cell.width,
+                    cell.height,
+                    g.font_size(),
+                    g.weight().0,
+                    if flags.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {flags}")
+                    },
+                )
+            }
+            DisplayItem::Rect(r) => {
+                format!(
+                "I\t{index}.{k}\tR\t{:.2} {:.2} {:.2} {:.2}\t#{:02x}{:02x}{:02x}{:02x}\t#{hash}",
+                r.rect.x, r.rect.y, r.rect.width, r.rect.height, r.color.r, r.color.g, r.color.b,
+                r.color.a,
+            )
+            }
+            DisplayItem::Image(img) => format!(
+                "I\t{index}.{k}\tM\t{:.2} {:.2} {:.2} {:.2}\t{}x{}\t#{hash}",
+                img.rect.x,
+                img.rect.y,
+                img.rect.width,
+                img.rect.height,
+                img.intrinsic_width,
+                img.intrinsic_height,
+            ),
+            _ => format!("I\t{index}.{k}\t?\t#{hash}"),
+        };
+        lines.push(line);
+    }
+    lines
+}
+
+/// 合成の本 1 冊を組み、基準のファイルの中身（行ごとに `\n`）を返す。
+pub(crate) fn render_case(case: &Case) -> Result<String, String> {
+    let mut engine = Engine::builder().system_fonts(false).build();
+    let font = engine
+        .load_user_font_bytes(TEST_FONT)
+        .map_err(|e| format!("字体を読めない: {e:?}"))?;
+    let book = OpenOptions::default()
+        .open_bytes(&case.epub, Format::Epub)
+        .map_err(|e| format!("本を開けない: {e:?}"))?;
+    let mut session = engine
+        .session(book)
+        .map_err(|e| format!("本を開けない: {e:?}"))?;
+    let mut settings = base_settings(case.mode);
+    settings.font_family = font.families[0].clone();
+    let pages = layout_pages(&mut session, &settings, case.kind)?;
+    FORCE_FONT_NAMES.with(|f| f.set(true));
+    FONT_NAMES.with(|f| *f.borrow_mut() = Some((session.fonts().clone(), HashMap::new())));
+    let mut out = String::new();
+    for (i, page) in pages.iter().enumerate() {
+        for line in describe_page(i, page) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    FORCE_FONT_NAMES.with(|f| f.set(false));
+    Ok(out)
+}
+
+fn case_path(name: &str) -> PathBuf {
+    baseline_dir().join(format!("{name}.tsv"))
+}
+
+/// 行末の `\r` を落とす（Windows で改行が変わって取り出されても同じに読む）。
+fn normalize(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
+/// 基準を書き直す。
+pub(crate) fn update() -> Result<(), String> {
+    let dir = baseline_dir();
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut names = Vec::new();
+    for case in cases() {
+        let text = render_case(&case).map_err(|e| format!("{}: {e}", case.name))?;
+        let path = case_path(case.name);
+        let old = fs::read_to_string(&path).ok().map(|t| normalize(&t));
+        if old.as_deref() != Some(text.as_str()) {
+            fs::write(&path, &text).map_err(|e| e.to_string())?;
+            println!("更新 {}（{} 行）", case.name, text.lines().count());
+        } else {
+            println!("同じ {}", case.name);
+        }
+        names.push(format!("{}.tsv", case.name));
+    }
+    // 今は使わない本の基準を除く（自分で作った拡張子 .tsv のものだけ）。
+    for entry in fs::read_dir(&dir).map_err(|e| e.to_string())?.flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if file.ends_with(".tsv") && !names.contains(&file) {
+            fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
+            println!("削除 {file}（合成の本の一覧に無い）");
+        }
+    }
+    Ok(())
+}
+
+/// 基準と比べる。違いがあれば、読める形の報告を返す。
+pub(crate) fn check() -> Result<(), String> {
+    let mut report = String::new();
+    let mut expected_files = Vec::new();
+    for case in cases() {
+        expected_files.push(format!("{}.tsv", case.name));
+        let got = match render_case(&case) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = writeln!(report, "ERR  {}: {e}", case.name);
+                continue;
+            }
+        };
+        let path = case_path(case.name);
+        let Ok(want) = fs::read_to_string(&path) else {
+            let _ = writeln!(
+                report,
+                "NEW  {}: 基準のファイルが無い（{}）",
+                case.name,
+                path.display()
+            );
+            continue;
+        };
+        if let Some(diff) = diff_text(case.name, &normalize(&want), &got) {
+            report.push_str(&diff);
+        }
+    }
+    if let Ok(entries) = fs::read_dir(baseline_dir()) {
+        for entry in entries.flatten() {
+            let file = entry.file_name().to_string_lossy().into_owned();
+            if file.ends_with(".tsv") && !expected_files.contains(&file) {
+                let _ = writeln!(report, "OLD  {file}: 合成の本の一覧に無い基準のファイル");
+            }
+        }
+    }
+    if report.is_empty() {
+        return Ok(());
+    }
+    report.push_str(
+        "\n意図した変更なら、基準を書き直して差をレビューに出す:\n  cargo run -p hayate-kumihan-verify -- baseline update\n",
+    );
+    Err(report)
+}
+
+/// ページごとの行の塊。
+fn split_pages(text: &str) -> Vec<Vec<&str>> {
+    let mut pages: Vec<Vec<&str>> = Vec::new();
+    for line in text.lines() {
+        if line.starts_with("P\t") || pages.is_empty() {
+            pages.push(Vec::new());
+        }
+        pages.last_mut().unwrap().push(line);
+    }
+    pages
+}
+
+/// 行の最後の `#hash` を除いた部分（hash だけが違うなら、2 桁で見えない差）。
+pub(crate) fn without_hash(line: &str) -> &str {
+    line.rsplit_once("\t#").map_or(line, |(head, _)| head)
+}
+
+/// ページと項目の違いを読める形で書く。同じなら `None`。
+fn diff_text(name: &str, want: &str, got: &str) -> Option<String> {
+    if want == got {
+        return None;
+    }
+    const MAX_ITEMS: usize = 6;
+    let (wp, gp) = (split_pages(want), split_pages(got));
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "DIFF {name}: ページ数 基準={} 今={}",
+        wp.len(),
+        gp.len()
+    );
+    let mut differing = 0;
+    for i in 0..wp.len().max(gp.len()) {
+        let (w, g) = (wp.get(i), gp.get(i));
+        if w == g {
+            continue;
+        }
+        differing += 1;
+        if differing > 8 {
+            continue;
+        }
+        fn head<'a>(p: Option<&Vec<&'a str>>) -> &'a str {
+            p.and_then(|p| p.first().copied()).unwrap_or("(無い)")
+        }
+        let _ = writeln!(out, "  ページ {i}");
+        let _ = writeln!(out, "    基準 {}", head(w));
+        let _ = writeln!(out, "    今   {}", head(g));
+        let (wi, gi) = (
+            w.map_or(&[][..], |p| &p[1.min(p.len())..]),
+            g.map_or(&[][..], |p| &p[1.min(p.len())..]),
+        );
+        let mut shown = 0;
+        let mut bits_only = 0;
+        for k in 0..wi.len().max(gi.len()) {
+            let (a, b) = (wi.get(k).copied(), gi.get(k).copied());
+            if a == b {
+                continue;
+            }
+            if let (Some(a), Some(b)) = (a, b) {
+                if without_hash(a) == without_hash(b) {
+                    bits_only += 1;
+                }
+            }
+            shown += 1;
+            if shown <= MAX_ITEMS {
+                let _ = writeln!(out, "    項目 {k}");
+                let _ = writeln!(out, "      基準 {}", a.unwrap_or("(無い)"));
+                let _ = writeln!(out, "      今   {}", b.unwrap_or("(無い)"));
+            }
+        }
+        if shown > MAX_ITEMS {
+            let _ = writeln!(out, "    …ほか {} 項目", shown - MAX_ITEMS);
+        }
+        if shown > 0 && bits_only == shown {
+            let _ = writeln!(
+                out,
+                "    注: 違う項目は全部、2 桁までの値が同じで hash だけが違う（浮動小数の最後の桁の差）"
+            );
+        }
+    }
+    if differing > 8 {
+        let _ = writeln!(out, "  …ほか {} ページ", differing - 8);
+    }
+    Some(out)
+}
+
+/// `verify baseline ...`
+pub(crate) fn run(args: &[String]) {
+    match args.first().map(String::as_str) {
+        Some("check") => match check() {
+            Ok(()) => println!("基準と同じ（{} 冊）", cases().len()),
+            Err(report) => {
+                print!("{report}");
+                std::process::exit(1);
+            }
+        },
+        Some("update") => {
+            if let Err(e) = update() {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        Some("list") => {
+            for case in cases() {
+                println!("{}", case.name);
+            }
+        }
+        _ => {
+            eprintln!("使い方: verify baseline <check | update | list>");
+            std::process::exit(2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 合成の本を組んだ結果が、リポジトリの基準と同じであること。違えば、どのページのどの項目かが出る。
+    #[test]
+    fn the_synthetic_books_match_the_baseline() {
+        if let Err(report) = check() {
+            panic!("\n{report}");
+        }
+    }
+
+    #[test]
+    fn a_layout_is_the_same_every_time() {
+        for case in cases() {
+            assert_eq!(render_case(&case), render_case(&case), "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn a_difference_names_the_page_and_the_item() {
+        let want = "P\t0\tch0\t0..3\titems=2\tlinks=0\t00aa\nI\t0.0\tG\t'あ'\t@0\t1.00 2.00 3.00 4.00\tfs18.00\tw400\t#11111111\nI\t0.1\tG\t'い'\t@1\t1.00 2.00 3.00 4.00\tfs18.00\tw400\t#22222222\n";
+        let got = want
+            .replace("#22222222", "#33333333")
+            .replace("00aa", "00bb");
+        let report = diff_text("t", want, &got).expect("違いがある");
+        assert!(
+            report.contains("ページ 0") && report.contains("項目 1"),
+            "{report}"
+        );
+        assert!(report.contains("浮動小数"), "{report}");
+        assert!(diff_text("t", want, want).is_none());
+    }
+
+    #[test]
+    fn the_baseline_has_a_file_for_each_synthetic_book() {
+        for case in cases() {
+            assert!(case_path(case.name).is_file(), "{}", case.name);
+        }
+    }
+}
