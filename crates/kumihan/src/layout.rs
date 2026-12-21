@@ -6909,6 +6909,8 @@ struct LinkRun {
     y0: f32,
     x1: f32,
     y1: f32,
+    /// The largest font size in the run; the underline's gap follows it.
+    font_size: f32,
 }
 
 struct LinkTracker {
@@ -6935,6 +6937,7 @@ impl LinkTracker {
                 run.y0 = run.y0.min(y);
                 run.x1 = run.x1.max(x + w);
                 run.y1 = run.y1.max(y + h);
+                run.font_size = run.font_size.max(g.font_size);
             }
             _ => {
                 self.flush(page);
@@ -6945,6 +6948,7 @@ impl LinkTracker {
                     y0: y,
                     x1: x + w,
                     y1: y + h,
+                    font_size: g.font_size,
                 });
             }
         }
@@ -6958,6 +6962,7 @@ impl LinkTracker {
             y0,
             x1,
             y1,
+            font_size,
         }) = self.current.take()
         else {
             return;
@@ -6967,7 +6972,7 @@ impl LinkTracker {
         let underline = if self.vertical {
             RectPlacement {
                 rect: Rect {
-                    x: x1 + 2.0,
+                    x: x1 + decoration_gap(font_size),
                     y: y0,
                     width: 2.0,
                     height: y1 - y0,
@@ -6981,7 +6986,7 @@ impl LinkTracker {
             RectPlacement {
                 rect: Rect {
                     x: x0,
-                    y: y1 + 3.0,
+                    y: y1 + decoration_gap(font_size),
                     width: x1 - x0,
                     height: 2.0,
                 },
@@ -7074,25 +7079,34 @@ fn decorate(page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32, vertical
     };
     if vertical {
         if g.underline() && g.link().is_none() {
-            line(page, w + 2.0);
+            line(page, w + decoration_gap(g.font_size));
         }
         if g.overline() {
-            line(page, -2.0 - t);
+            line(page, -decoration_gap(g.font_size) - t);
         }
         if g.line_through() {
             line(page, w / 2.0 - t / 2.0);
         }
     } else {
         if g.underline() && g.link().is_none() {
-            line(page, h + 3.0);
+            line(page, h + decoration_gap(g.font_size));
         }
         if g.overline() {
-            line(page, -3.0 - t);
+            line(page, -decoration_gap(g.font_size) - t);
         }
         if g.line_through() {
             line(page, h / 2.0 - t / 2.0);
         }
     }
+}
+
+/// Gap between a base glyph and its ruby, underline or overline, as a multiple
+/// of the base glyph's font size, so the gap follows the text size.
+const DECORATION_GAP_EM: f32 = 0.10;
+
+/// The gap in CSS pixels for a base glyph of `font_size`.
+fn decoration_gap(font_size: f32) -> f32 {
+    font_size * DECORATION_GAP_EM
 }
 
 /// Emit one vertical column into the page at column centre `x_center`.
@@ -7165,9 +7179,9 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
                 let start_y = y + (span - step * n) / 2.0;
                 let rt_size = rt.first().map(|g| g.font_size).unwrap_or(0.0);
                 let rt_x = if *left {
-                    x_center - base_size / 2.0 - 3.0 - rt_size
+                    x_center - base_size / 2.0 - decoration_gap(base_size) - rt_size
                 } else {
-                    x_center + base_size / 2.0 + 3.0
+                    x_center + base_size / 2.0 + decoration_gap(base_size)
                 };
                 for (i, g) in rt.iter().enumerate() {
                     let gy = start_y + step * i as f32 + (step - g.advance) / 2.0;
@@ -7453,9 +7467,9 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, margin: f32, pitch: f32, m
                 let step = ruby_step(span, rt_total, rt.len(), base_size, *overhang);
                 let mut rx = x + (span - step * n) / 2.0;
                 let ry = if *left {
-                    gy + base_size + 2.0
+                    gy + base_size + decoration_gap(base_size)
                 } else {
-                    gy - rt_size - 2.0
+                    gy - rt_size - decoration_gap(base_size)
                 };
                 for g in rt {
                     let gx = rx + (step - g.advance) / 2.0;

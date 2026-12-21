@@ -2,7 +2,7 @@
 """GitHub Pages に置く紹介のページ (site/) を作る。Hayate Reader・Hayate Library・Hayate Kumihan で同じ形のファイルを使う。
 
 アプリごとの違いは同じ場所の content.py に書く (名前・文言・スクリーンショット・節)。このファイルは
-ページの骨組み、CSS、フォントのサブセットと画像の書き出しをする。
+ページの骨組み、CSS、画像の書き出しをする。
 
     python3 scripts/landing/build.py
 

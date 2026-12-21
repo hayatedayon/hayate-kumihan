@@ -148,6 +148,8 @@ mod comic;
 pub mod contents;
 pub mod cover;
 mod css;
+#[cfg(test)]
+mod decoration_gap_tests;
 pub mod display;
 #[cfg(feature = "documents")]
 mod documents;
