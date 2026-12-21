@@ -117,3 +117,38 @@ fn the_underline_and_overline_gaps_are_the_same_share_of_the_base_size() {
         assert!(close(g.x - (r.x + r.width), want), "縦の上線 {size}");
     }
 }
+
+const LINK: &str = "<p><a href=\"https://example.com/\">リンク</a></p>";
+const LINK_MIXED: &str =
+    "<p><a href=\"https://example.com/\">小<span style=\"font-size:2em\">大</span></a></p>";
+
+#[test]
+fn the_link_underline_gap_is_the_same_share_of_the_base_size() {
+    for size in [20.0_f32, 30.0, 42.0] {
+        let want = size * 0.10;
+        let page = lay(LINK, false, size);
+        let (g, r) = (glyphs(&page)[0].clone(), rects(&page)[0].rect);
+        assert!(close(r.y - (g.y + g.cell_h), want), "横のリンク {size}");
+        let page = lay(LINK, true, size);
+        let (g, r) = (glyphs(&page)[0].clone(), rects(&page)[0].rect);
+        assert!(close(r.x - (g.x + g.cell_w), want), "縦のリンク {size}");
+    }
+}
+
+#[test]
+fn a_link_underline_follows_the_largest_glyph_of_the_link() {
+    // 20 px と 40 px の字が同じリンクにあるときは、大きい方（40 px）の 0.10 倍。
+    let page = lay(LINK_MIXED, false, 20.0);
+    let big = glyphs(&page)
+        .into_iter()
+        .max_by(|a, b| a.cell_h.total_cmp(&b.cell_h))
+        .unwrap()
+        .clone();
+    assert!(big.cell_h > 30.0, "大きい字が組まれている");
+    let r = rects(&page)[0].rect;
+    assert!(
+        close(r.y - (big.y + big.cell_h), 4.0),
+        "{}",
+        r.y - (big.y + big.cell_h)
+    );
+}

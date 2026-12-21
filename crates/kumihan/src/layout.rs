@@ -6909,6 +6909,8 @@ struct LinkRun {
     y0: f32,
     x1: f32,
     y1: f32,
+    /// The largest font size in the run; the underline's gap follows it.
+    font_size: f32,
 }
 
 struct LinkTracker {
@@ -6935,6 +6937,7 @@ impl LinkTracker {
                 run.y0 = run.y0.min(y);
                 run.x1 = run.x1.max(x + w);
                 run.y1 = run.y1.max(y + h);
+                run.font_size = run.font_size.max(g.font_size);
             }
             _ => {
                 self.flush(page);
@@ -6945,6 +6948,7 @@ impl LinkTracker {
                     y0: y,
                     x1: x + w,
                     y1: y + h,
+                    font_size: g.font_size,
                 });
             }
         }
@@ -6958,6 +6962,7 @@ impl LinkTracker {
             y0,
             x1,
             y1,
+            font_size,
         }) = self.current.take()
         else {
             return;
@@ -6967,7 +6972,7 @@ impl LinkTracker {
         let underline = if self.vertical {
             RectPlacement {
                 rect: Rect {
-                    x: x1 + 2.0,
+                    x: x1 + decoration_gap(font_size),
                     y: y0,
                     width: 2.0,
                     height: y1 - y0,
@@ -6981,7 +6986,7 @@ impl LinkTracker {
             RectPlacement {
                 rect: Rect {
                     x: x0,
-                    y: y1 + 3.0,
+                    y: y1 + decoration_gap(font_size),
                     width: x1 - x0,
                     height: 2.0,
                 },
