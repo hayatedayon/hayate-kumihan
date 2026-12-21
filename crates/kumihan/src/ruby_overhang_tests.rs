@@ -1,5 +1,8 @@
 //! 親文字より長いルビが、重ならずに親文字の前後を空けることのテスト。
 //! かなと約物には掛けてよく、漢字と隣のルビには掛けない。
+//!
+//! 親文字と隣の字は、テスト用の字体（`tests/fonts/HayateTestSerif.ttf`）に入っている字だけにする。
+//! 入っていない字は、機械に入っている別の字体で組まれ、縦組みの高さが機械ごとに変わる。
 
 use crate::book::{Book, Chapter};
 use crate::display::{DisplayItem, GlyphPlacement};
@@ -89,10 +92,10 @@ fn both(check: impl Fn(bool)) {
 #[test]
 fn long_reading_opens_space_beside_kanji() {
     both(|v| {
-        let gs = glyphs(&format!("<p>亜<ruby>漢<rt>{LONG}</rt></ruby>字</p>"), "", v);
+        let gs = glyphs(&format!("<p>中<ruby>漢<rt>{LONG}</rt></ruby>字</p>"), "", v);
         let half = (reading_len(&gs, v) - FONT) / 2.0;
         assert!(half > 0.0);
-        let before = along(find(&gs, '漢'), v) - along(find(&gs, '亜'), v);
+        let before = along(find(&gs, '漢'), v) - along(find(&gs, '中'), v);
         let after = along(find(&gs, '字'), v) - along(find(&gs, '漢'), v);
         assert!(close(before, FONT + half), "前 {before} (vertical={v})");
         assert!(close(after, FONT + half), "後 {after} (vertical={v})");
@@ -167,8 +170,8 @@ fn neighbouring_long_readings_do_not_overlap() {
 #[test]
 fn short_reading_does_not_change_the_advance() {
     both(|v| {
-        let gs = glyphs("<p>亜<ruby>漢<rt>か</rt></ruby>字</p>", "", v);
-        let before = along(find(&gs, '漢'), v) - along(find(&gs, '亜'), v);
+        let gs = glyphs("<p>中<ruby>漢<rt>か</rt></ruby>字</p>", "", v);
+        let before = along(find(&gs, '漢'), v) - along(find(&gs, '中'), v);
         let after = along(find(&gs, '字'), v) - along(find(&gs, '漢'), v);
         assert!(close(before, FONT) && close(after, FONT), "(vertical={v})");
     });
