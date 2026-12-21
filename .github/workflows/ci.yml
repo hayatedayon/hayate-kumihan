@@ -130,6 +130,45 @@ jobs:
           # shellcheck disable=SC2086
           cargo test -p hayate-kumihan $FLAGS --locked
 
+  # Windows と macOS でも、既定の feature のテストが通ること。組み合わせは増やさず、
+  # ライブラリのテストと、リポジトリの中の基準（tools/verify/baseline/）の比べを 1 回ずつ動かす。
+  # 基準はテスト用の字体だけで組むので、どの OS でも同じ値になるはずで、ここで確かめる。
+  # 基準の比べは、OS の違い（字体の探し方・浮動小数の扱い）で値がずれたときに、
+  # ページと項目で差を出して落ちる。
+  test-os:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-latest
+          - macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.96
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.96'
+
+      # キャッシュの鍵には OS が入るので、OS ごとに別に持つ。
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test-os
+
+      - name: Library tests (default features)
+        run: cargo test -p hayate-kumihan --locked
+
+      - name: Baseline of the synthetic books
+        run: cargo test -p hayate-kumihan-verify --locked
+
   # feature を 1 つずつ有効にしてもビルドが通ることと、公開の API の一覧が今の API と合っていること。
   # テストは含めないので、依存を共有して短く済む。
   feature-builds:
@@ -283,6 +322,7 @@ jobs:
       - lint
       - test
       - test-features
+      - test-os
       - feature-builds
       - dependencies
       - secrets
