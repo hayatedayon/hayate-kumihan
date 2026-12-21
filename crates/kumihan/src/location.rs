@@ -142,6 +142,91 @@ impl TextRange {
     }
 }
 
+/// A range of characters in one chapter: the chapter's index and a
+/// [`TextRange`] in that chapter's plain text.
+///
+/// It is what a result that says "where in the book" holds when the place
+/// is a stretch of text, such as a sentence to read aloud. Convert with
+/// [`ChapterRange::range`] to pass the characters to a function that takes
+/// a [`TextRange`], for example `Page::rects_for_range`.
+///
+/// ```
+/// use hayate_kumihan::{CharOffset, ChapterRange, TextRange};
+///
+/// let range = ChapterRange::new(2, TextRange::new(CharOffset::new(3), CharOffset::new(5)));
+/// assert_eq!(range.chapter_index(), 2);
+/// assert_eq!(range.len(), 2);
+/// assert!(range.contains(range.start()));
+/// assert!(!range.contains(range.end()));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct ChapterRange {
+    chapter_index: usize,
+    range: TextRange,
+}
+
+impl ChapterRange {
+    /// The characters `range` of chapter `chapter_index`.
+    pub const fn new(chapter_index: usize, range: TextRange) -> Self {
+        Self {
+            chapter_index,
+            range,
+        }
+    }
+
+    /// Index of the chapter in the book.
+    pub const fn chapter_index(&self) -> usize {
+        self.chapter_index
+    }
+
+    /// The characters of the range, counted in the chapter's plain text.
+    pub const fn range(&self) -> TextRange {
+        self.range
+    }
+
+    /// The position of the first character.
+    pub const fn start(&self) -> BookPosition {
+        BookPosition {
+            chapter_index: self.chapter_index,
+            char_offset: self.range.start,
+        }
+    }
+
+    /// The position after the last character.
+    pub const fn end(&self) -> BookPosition {
+        BookPosition {
+            chapter_index: self.chapter_index,
+            char_offset: self.range.end,
+        }
+    }
+
+    /// The number of characters in the range.
+    pub const fn len(&self) -> usize {
+        self.range.len()
+    }
+
+    /// Whether the range holds no characters.
+    pub const fn is_empty(&self) -> bool {
+        self.range.is_empty()
+    }
+
+    /// Whether the character at `position` is inside the range (the range
+    /// is half open, so an empty range holds nothing).
+    pub fn contains(&self, position: BookPosition) -> bool {
+        position.chapter_index == self.chapter_index && self.range.contains(position.char_offset)
+    }
+
+    /// Whether the two ranges are in the same chapter and share a character.
+    pub fn intersects(&self, other: ChapterRange) -> bool {
+        self.chapter_index == other.chapter_index
+            && !self.is_empty()
+            && !other.is_empty()
+            && self.range.start.0 < other.range.end.0
+            && other.range.start.0 < self.range.end.0
+    }
+}
+
 /// A position in a book: a chapter and a character offset in that
 /// chapter's plain text.
 ///
@@ -312,6 +397,24 @@ mod tests {
         let mut shuffled = vec![at(2, 0), at(0, 5), at(1, 9), at(0, 1)];
         shuffled.sort();
         assert_eq!(shuffled, vec![at(0, 1), at(0, 5), at(1, 9), at(2, 0)]);
+    }
+
+    #[test]
+    fn a_chapter_range_names_its_chapter_and_is_half_open() {
+        let at = |chapter, offset| BookPosition::new(chapter, CharOffset::new(offset));
+        let range = ChapterRange::new(1, TextRange::new(CharOffset::new(3), CharOffset::new(5)));
+        assert_eq!((range.start(), range.end()), (at(1, 3), at(1, 5)));
+        assert_eq!(range.len(), 2);
+        assert!(range.contains(at(1, 3)) && range.contains(at(1, 4)));
+        assert!(!range.contains(at(1, 5)) && !range.contains(at(0, 4)));
+        let empty = ChapterRange::new(1, TextRange::new(CharOffset::new(4), CharOffset::new(4)));
+        assert!(empty.is_empty() && !empty.contains(at(1, 4)));
+        let next = ChapterRange::new(1, TextRange::new(CharOffset::new(4), CharOffset::new(9)));
+        assert!(range.intersects(next) && next.intersects(range));
+        let touching = ChapterRange::new(1, TextRange::new(CharOffset::new(5), CharOffset::new(9)));
+        assert!(!range.intersects(touching));
+        assert!(!range.intersects(ChapterRange::new(2, next.range())));
+        assert!(!range.intersects(empty));
     }
 
     #[test]

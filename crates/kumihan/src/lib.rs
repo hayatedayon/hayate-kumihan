@@ -278,7 +278,7 @@ pub fn open(path: impl AsRef<Path>) -> Result<Book> {
 pub fn open_bytes(bytes: &[u8], format: Format) -> Result<Book> {
     OpenOptions::default().open_bytes(bytes, format)
 }
-pub use location::{BookPosition, CharOffset, TextRange, Utf16Offset};
+pub use location::{BookPosition, ChapterRange, CharOffset, TextRange, Utf16Offset};
 pub use search::{SearchHit, SearchOptions};
 pub use session::{BookSession, Layout, PageLayout};
 pub use stats::EngineStats;
@@ -3555,6 +3555,47 @@ mod layout_tests {
     }
 
     #[test]
+    fn speech_ranges_are_counted_like_the_page_and_give_rects() {
+        use crate::speech::{chapter_ssml, speech_segments, SpeechOptions, SsmlOptions};
+        let engine = Engine::new();
+        let book = book(
+            vec!["<html><body><p>あ<ruby>漢字<rt>かんじ</rt></ruby>いう。えおか。</p><p>きくけ。</p></body></html>"],
+            true,
+        );
+        let pages = engine
+            .session(book.clone())
+            .unwrap()
+            .layout(&small_settings())
+            .unwrap()
+            .pages;
+        let page = &pages[0];
+        let segments = speech_segments(&book, 0, &SpeechOptions::default());
+        assert_eq!(segments.len(), 3);
+        for segment in &segments {
+            // The characters of the range are the ones the page draws.
+            let rects = page.rects_for_range(segment.range.range());
+            assert!(!rects.is_empty(), "{segment:?}");
+            assert_eq!(
+                book.text_range(0, segment.range.range()),
+                segment.text,
+                "{segment:?}"
+            );
+        }
+        // A sentence after a ruby starts where the page counts it.
+        let after = glyphs(page)
+            .into_iter()
+            .find(|g| g.ch == 'え')
+            .expect("glyph");
+        assert_eq!(
+            segments[1].range.range().start,
+            CharOffset::new(after.char_offset as usize)
+        );
+        let ssml = chapter_ssml(&book, 0, &SsmlOptions::default());
+        assert!(ssml.text.contains("<sub alias=\"かんじ\">漢字</sub>"));
+        assert_eq!(ssml.marks.len(), 3);
+    }
+
+    #[test]
     fn highlights_become_background_rects() {
         let engine = Engine::new();
         let book = book(
@@ -6827,7 +6868,7 @@ mod coverage_tests {
         };
         use crate::notes::{footnote_for_href, footnotes, note_references};
         use crate::reading::{bookmark_heading, dictionary_context, page_excerpt, page_labels};
-        use crate::speech::{book_ssml, chapter_ssml, speech_segments};
+        use crate::speech::{book_ssml, chapter_ssml, speech_segments, SpeechOptions, SsmlOptions};
         let book = book_with("<p>本文です。</p><p><a href=\"#a\">注</a></p>", "");
         let settings = LayoutSettings::default();
         let options = SearchOptions::default();
@@ -6874,7 +6915,7 @@ mod coverage_tests {
         }
         let _ = accessibility_tree(&book, 0);
         let _ = ruby_readings(&book, 0);
-        let _ = speech_segments(&book, 0);
+        let _ = speech_segments(&book, 0, &SpeechOptions::default());
         let _ = page_excerpt(&book, BookPosition::new(0, CharOffset::new(0)));
         let _ = bookmark_heading(&book, BookPosition::new(0, CharOffset::new(0)));
         let _ = dictionary_context(
@@ -6884,8 +6925,8 @@ mod coverage_tests {
             3,
         );
         let _ = dictionary_lookup(&book, BookPosition::new(0, CharOffset::new(0)), 3);
-        let _ = book_ssml(&book);
-        let _ = chapter_ssml(&book, 0);
+        let _ = book_ssml(&book, &SsmlOptions::default());
+        let _ = chapter_ssml(&book, 0, &SsmlOptions::default());
         let engine = Engine::new();
         let pages = engine
             .session(book.clone())
@@ -6957,7 +6998,6 @@ mod coverage_tests {
             ("assist.rs", "dictionary_lookup"),
             ("assist.rs", "hit_context"),
             ("speech.rs", "speech_segments"),
-            ("speech.rs", "speech_segments_text"),
             ("reading.rs", "page_excerpt"),
             ("reading.rs", "bookmark_heading"),
             ("reading.rs", "dictionary_context"),
