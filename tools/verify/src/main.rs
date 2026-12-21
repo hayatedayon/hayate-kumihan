@@ -16,7 +16,18 @@
 //! verify makefixed <dir>   固定レイアウトの合成の本を <dir> に書く（`VERIFY_LAYOUT=fixed` で組む）
 //! verify makescroll <dir>  スクロール表示の確かめに使う合成の本を <dir> に書く（`VERIFY_LAYOUT=flow`・`stacked` で組む）
 //! verify pagedetail <本のファイル名> <章:開始,...> <out.txt>  指定したページの字を 1 行ずつ書く
+//! verify baseline check|update|list  リポジトリの中の合成の本の基準を比べる・書き直す（`baseline.rs`）
+//! verify itemdump <本> [out]  1 冊の表示リストを、項目ごとの行にして書く（`compare.rs`）
+//! verify firstdiff <前の実行ファイル> <後の実行ファイル> [本...]  同じ本を 2 つで組み、最初に違う項目を示す
+//! verify synth <dir>  基準に使う合成の本を <dir> に EPUB で書く（目で見るため）
+//! verify synth-chars  合成の本が使う字を書く
+//! verify missing-chars [字体]  合成の本が使う字のうち、字体（既定はテスト用の字体）に無い字を書く
 //! ```
+
+mod baseline;
+mod chars;
+mod compare;
+mod synth;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -31,7 +42,8 @@ use hayate_kumihan::display::{
 };
 use hayate_kumihan::fixed_layout::fixed_layout_spreads;
 use hayate_kumihan::{
-    Engine, FontId, Fonts, LayoutSettings, NonLinear, PageSide, ScrollMode, WritingMode,
+    BookSession, Engine, FontId, Fonts, LayoutSettings, NonLinear, PageSide, ScrollMode,
+    WritingMode,
 };
 
 /// 本の入った場所。環境変数で必ず渡す（道具の中に既定の場所は持たない）。
@@ -60,6 +72,11 @@ fn verify_settings() -> LayoutSettings {
         s.non_linear = NonLinear::InFlow;
         return s;
     }
+    base_settings(explicit_mode)
+}
+
+/// 基準に使う設定。環境変数に依らず、公開の欄を全部ここで決める。
+pub(crate) fn base_settings(explicit_mode: Option<WritingMode>) -> LayoutSettings {
     let viewport = (900u32, 700u32);
     let font_size = 18.0f32;
     let line_height = 1.8f32;
@@ -103,7 +120,7 @@ fn verify_scale() -> f32 {
         .unwrap_or(1.0)
 }
 
-fn list_books() -> Vec<PathBuf> {
+pub(crate) fn list_books() -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = fs::read_dir(books_dir())
         .expect("本のフォルダを読む")
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -117,7 +134,7 @@ fn list_books() -> Vec<PathBuf> {
 /// `pages`（既定）はページ割り、`flow`・`stacked` は章ごとのスクロール表示、
 /// `fixed` は固定レイアウトの本の見開きと 1 ページずつ。
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum LayoutKind {
+pub(crate) enum LayoutKind {
     Pages,
     Flow,
     Stacked,
@@ -141,16 +158,28 @@ fn layout_book(path: &Path) -> Result<(Engine, Vec<Page>), String> {
     let engine = Engine::new();
     let book = hayate_kumihan::open(path).expect("本を開く");
     let mut session = engine.session(book).expect("本を開く");
-    let settings = verify_settings();
+    let pages = layout_pages(&mut session, &verify_settings(), layout_kind())?;
+    if font_names() {
+        FONT_NAMES.with(|f| *f.borrow_mut() = Some((session.fonts().clone(), HashMap::new())));
+    }
+    Ok((engine, pages))
+}
+
+/// 開いた本を `kind` の形で組み、警告があれば `Err` で返す。
+pub(crate) fn layout_pages(
+    session: &mut BookSession,
+    settings: &LayoutSettings,
+    kind: LayoutKind,
+) -> Result<Vec<Page>, String> {
     let mut warnings = Vec::new();
-    let pages = match layout_kind() {
+    let pages = match kind {
         LayoutKind::Pages => {
-            let laid = session.layout(&settings).expect("組む");
+            let laid = session.layout(settings).expect("組む");
             warnings.extend(laid.warnings);
             laid.pages
         }
         LayoutKind::Flow | LayoutKind::Stacked => {
-            let mode = if layout_kind() == LayoutKind::Flow {
+            let mode = if kind == LayoutKind::Flow {
                 ScrollMode::Flow
             } else {
                 ScrollMode::Stacked
@@ -158,7 +187,7 @@ fn layout_book(path: &Path) -> Result<(Engine, Vec<Page>), String> {
             let mut pages = Vec::new();
             for chapter in 0..session.book().chapters.len() {
                 let laid = session
-                    .layout_chapter_scroll(chapter, &settings, mode)
+                    .layout_chapter_scroll(chapter, settings, mode)
                     .expect("スクロールで組む");
                 warnings.extend(laid.warnings);
                 pages.push(laid.page);
@@ -171,14 +200,14 @@ fn layout_book(path: &Path) -> Result<(Engine, Vec<Page>), String> {
             let spreads = fixed_layout_spreads(session.book(), w, h, true);
             for spread in spreads {
                 let laid = session
-                    .fixed_layout_spread_page_typeset(&spread, w, h, &settings)
+                    .fixed_layout_spread_page_typeset(&spread, w, h, settings)
                     .expect("見開きを組む");
                 warnings.extend(laid.warnings);
                 pages.push(laid.page);
             }
             for index in 0..session.book().fixed_layout_pages.len() {
                 let laid = session
-                    .fixed_layout_single_page_typeset(index, w, h, &settings)
+                    .fixed_layout_single_page_typeset(index, w, h, settings)
                     .expect("1 ページを組む");
                 if let Some(laid) = laid {
                     warnings.extend(laid.warnings);
@@ -189,10 +218,7 @@ fn layout_book(path: &Path) -> Result<(Engine, Vec<Page>), String> {
         }
     };
     if warnings.is_empty() {
-        if font_names() {
-            FONT_NAMES.with(|f| *f.borrow_mut() = Some((session.fonts().clone(), HashMap::new())));
-        }
-        Ok((engine, pages))
+        Ok(pages)
     } else {
         Err(format!("{warnings:?}"))
     }
@@ -201,7 +227,14 @@ fn layout_book(path: &Path) -> Result<(Engine, Vec<Page>), String> {
 /// `--font-names` が付いているか。
 fn font_names() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::args().any(|a| a == "--font-names"))
+    FORCE_FONT_NAMES.with(std::cell::Cell::get)
+        || *ON.get_or_init(|| std::env::args().any(|a| a == "--font-names"))
+}
+
+thread_local! {
+    /// このスレッドだけ、字体の名前で書く（`--font-names` と同じ）。リポジトリの基準が使う。
+    /// テストは並んで動くので、スレッドごとに持つ。
+    pub(crate) static FORCE_FONT_NAMES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 thread_local! {
@@ -346,7 +379,7 @@ impl<W: Write> BinWriter<W> {
     }
 }
 
-fn fnv1a_64(data: &[u8]) -> u64 {
+pub(crate) fn fnv1a_64(data: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in data {
         h ^= u64::from(b);
@@ -666,7 +699,7 @@ fn write_link<W: Write>(bw: &mut BinWriter<W>, l: &LinkArea) {
     }
 }
 
-fn encode_page(page: &Page) -> Vec<u8> {
+pub(crate) fn encode_page(page: &Page) -> Vec<u8> {
     let mut buf = Vec::with_capacity(page.items.len() * 64 + 64);
     let mut bw = BinWriter { w: &mut buf };
     bw.f32(page.width);
@@ -688,22 +721,33 @@ fn encode_page(page: &Page) -> Vec<u8> {
     }
     bw.u64(page.items.len() as u64);
     for item in &page.items {
-        match item {
-            DisplayItem::Glyph(g) => {
-                bw.u8(1);
-                write_glyph(&mut bw, g);
-            }
-            DisplayItem::Rect(r) => {
-                bw.u8(2);
-                write_rect(&mut bw, r);
-            }
-            DisplayItem::Image(img) => {
-                bw.u8(3);
-                write_image(&mut bw, img);
-            }
-            _ => panic!("unknown variant"),
-        }
+        write_item(&mut bw, item);
     }
+    buf
+}
+
+fn write_item<W: Write>(bw: &mut BinWriter<W>, item: &DisplayItem) {
+    match item {
+        DisplayItem::Glyph(g) => {
+            bw.u8(1);
+            write_glyph(bw, g);
+        }
+        DisplayItem::Rect(r) => {
+            bw.u8(2);
+            write_rect(bw, r);
+        }
+        DisplayItem::Image(img) => {
+            bw.u8(3);
+            write_image(bw, img);
+        }
+        _ => panic!("unknown variant"),
+    }
+}
+
+/// 表示項目 1 つぶんの正準のバイト列（`encode_page` が項目ごとに書くものと同じ）。
+pub(crate) fn encode_item(item: &DisplayItem) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_item(&mut BinWriter { w: &mut buf }, item);
     buf
 }
 
@@ -725,7 +769,7 @@ fn read_u64<R: Read>(r: &mut R) -> u64 {
     u64::from_le_bytes(b)
 }
 
-fn file_name(path: &Path) -> String {
+pub(crate) fn file_name(path: &Path) -> String {
     path.file_name().unwrap().to_string_lossy().to_string()
 }
 
@@ -965,7 +1009,7 @@ fn adler32(data: &[u8]) -> u32 {
 }
 
 /// 縮めない（stored）の zlib で包んだ、`width` × `height` の RGBA の PNG。
-fn png(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
+pub(crate) fn png(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
     let mut raw = Vec::new();
     for y in 0..height {
         raw.push(0);
@@ -1007,7 +1051,7 @@ fn png(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
 }
 
 /// 縮めない（stored）ZIP を作る。
-fn stored_zip(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
+pub(crate) fn stored_zip(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut directory = Vec::new();
     for (name, data) in files {
@@ -1050,7 +1094,12 @@ fn stored_zip(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
 
 /// 固定レイアウトの EPUB を 1 冊作る。画像だけのページと、`z-index` の違う箱・段落が
 /// 重なる文字のページ、右ページと左ページの対を含む。
-fn synthetic_fixed_epub() -> Vec<u8> {
+pub(crate) fn synthetic_fixed_epub() -> Vec<u8> {
+    stored_zip(&synthetic_fixed_files())
+}
+
+/// `synthetic_fixed_epub` の ZIP の中のファイル。
+pub(crate) fn synthetic_fixed_files() -> Vec<(&'static str, Vec<u8>)> {
     let container = r#"<?xml version="1.0"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
 <rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
@@ -1080,12 +1129,12 @@ fn synthetic_fixed_epub() -> Vec<u8> {
         r#"{head}<body><img src="img/a.png" style="width:600px;height:800px"/></body></html>"#
     );
     let p2 = format!(
-        r#"{head}<body><div style="background:#cde;z-index:-1;padding:8px;position:relative">うしろの箱</div><p style="position:relative;z-index:3;background:#fdd">前の段落です。</p><p>本文は、描く順を確かめるための短い文である。</p><div style="position:relative;z-index:1;background:#dfd">間の箱</div><div style="position:relative;z-index:2;background:#ddf;margin-top:-20px">手前の箱</div></body></html>"#
+        r#"{head}<body><div style="background:#cde;z-index:-1;padding:8px;position:relative">うしろの箱</div><p style="position:relative;z-index:3;background:#fdd">前の段落です。</p><p>本文は、重なりを確かめるための短い文である。</p><div style="position:relative;z-index:1;background:#dfd">中の箱</div><div style="position:relative;z-index:2;background:#ddf;margin-top:-20px">手前の箱</div></body></html>"#
     );
     let p3 = format!(
         r#"{head}<body><p>三ページ目の本文。</p><img src="img/a.png" style="width:300px;height:300px"/></body></html>"#
     );
-    stored_zip(&[
+    vec![
         ("mimetype", b"application/epub+zip".to_vec()),
         ("META-INF/container.xml", container.as_bytes().to_vec()),
         ("content.opf", opf.as_bytes().to_vec()),
@@ -1094,7 +1143,7 @@ fn synthetic_fixed_epub() -> Vec<u8> {
         ("p3.xhtml", p3.into_bytes()),
         ("img/a.png", png(24, 32, [200, 120, 80, 255])),
         ("img/b.png", png(16, 16, [60, 120, 200, 255])),
-    ])
+    ]
 }
 
 fn make_fixed(dir: &Path) {
@@ -1165,12 +1214,22 @@ fn main() {
         Some("makescroll") => make_scroll(Path::new(arg(2))),
         Some("makefixed") => make_fixed(Path::new(arg(2))),
         Some("pagedetail") => pagedetail(arg(2), arg(3), Path::new(arg(4))),
+        Some("baseline") => baseline::run(&args[2..]),
+        Some("itemdump") => compare::itemdump(arg(2), args.get(3).map(Path::new)),
+        Some("firstdiff") => {
+            if !compare::firstdiff(arg(2), arg(3), &args[4.min(args.len())..]) {
+                std::process::exit(1);
+            }
+        }
+        Some("synth") => synth::write_all(Path::new(arg(2))),
+        Some("synth-chars") => chars::print_used(),
+        Some("missing-chars") => chars::print_missing(args.get(2).map(String::as_str)),
         _ => usage(),
     }
 }
 
 fn usage() -> ! {
-    eprintln!("使い方: verify [--font-names] <snapshot DIR | compare DIR | pagesum OUT | pixsum OUT | makefixed DIR | makescroll DIR | pagedetail 本 章:開始,... OUT>（本の場所は VERIFY_BOOKS）");
+    eprintln!("使い方: verify [--font-names] <snapshot DIR | compare DIR | pagesum OUT | pixsum OUT | makefixed DIR | makescroll DIR | pagedetail 本 章:開始,... OUT | baseline check/update/list | itemdump 本 [OUT] | firstdiff 前の実行ファイル 後の実行ファイル [本...] | synth DIR | synth-chars | missing-chars [字体]>（本の場所は VERIFY_BOOKS）");
     std::process::exit(2);
 }
 

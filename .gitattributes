@@ -1,0 +1,2 @@
+# 基準の値は、どの OS で取り出しても改行を LF のままにする（Windows の CI でも同じ値を比べるため）。
+/tools/verify/baseline/*.tsv text eol=lf
