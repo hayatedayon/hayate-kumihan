@@ -184,6 +184,8 @@ mod orientation_tests;
 mod package;
 #[cfg(feature = "pdf")]
 mod pdf;
+#[cfg(test)]
+mod pre_wrap_tests;
 pub mod reading;
 #[cfg(test)]
 mod ruby_overhang_tests;

@@ -3247,7 +3247,9 @@ fn chapter_segments(
         }
         let box_style: Option<Box<ComputedStyle>> =
             box_style_rc.map(|st| Box::new((*st).clone())).or_else(|| {
-                (block.tag != "hr" && style_has_box(&block_style))
+                (block.tag != "hr"
+                    && (style_has_box(&block_style)
+                        || block_style.white_space == crate::css::WhiteSpace::PreWrap))
                     .then(|| Box::new((*block_style).clone()))
             });
         let first_line_style = if !has_first_line {
@@ -4234,6 +4236,24 @@ struct LineBreaker<'a> {
     align_last: Option<TextAlign>,
     /// `white-space: nowrap` / `pre`: no soft breaks.
     nowrap: bool,
+    /// `white-space: pre-wrap`: a word wider than a whole line is
+    /// split between its glyphs instead of running past the line end.
+    break_long_words: bool,
+}
+
+/// Split a word after the last glyph that fits in `room`, keeping at least one
+/// glyph in the head so the split always makes progress.
+fn split_word(glyphs: &[Glyph], room: f32) -> (Vec<Glyph>, Vec<Glyph>) {
+    let mut used = 0.0;
+    let mut fit = 0;
+    for g in glyphs {
+        if fit > 0 && used + g.advance > room {
+            break;
+        }
+        used += g.advance;
+        fit += 1;
+    }
+    (glyphs[..fit].to_vec(), glyphs[fit..].to_vec())
 }
 
 /// Drop trailing space items from a finished line (they would
@@ -4264,6 +4284,7 @@ impl<'a> LineBreaker<'a> {
             hanging: false,
             align_last: None,
             nowrap: false,
+            break_long_words: false,
         }
     }
 
@@ -4277,6 +4298,7 @@ impl<'a> LineBreaker<'a> {
                 style.white_space,
                 crate::css::WhiteSpace::Nowrap | crate::css::WhiteSpace::Pre
             ) || style.text_wrap == TextWrap::Nowrap;
+            breaker.break_long_words = style.white_space == crate::css::WhiteSpace::PreWrap;
         }
         breaker
     }
@@ -4304,6 +4326,14 @@ impl<'a> LineBreaker<'a> {
     fn next_line(&mut self, max_len: f32) -> Option<Line> {
         let mut line: Vec<Item> = std::mem::take(&mut self.carry);
         let mut used: f32 = line.iter().map(|i| i.advance()).sum();
+        if self.break_long_words && !self.nowrap && used > max_len {
+            // The rest of a word split on the previous line is still wider than a line.
+            if let [Item::Sideways(glyphs)] = line.as_slice() {
+                let (head, tail) = split_word(glyphs, max_len);
+                self.carry = vec![Item::Sideways(tail)];
+                return Some(self.finish(vec![Item::Sideways(head)], false));
+            }
+        }
         while self.pos < self.items.len() {
             let item = &self.items[self.pos];
             match item {
@@ -4343,6 +4373,20 @@ impl<'a> LineBreaker<'a> {
                 _ => {}
             }
             let adv = item.advance();
+            if self.break_long_words && !self.nowrap && adv > max_len {
+                if let Item::Sideways(glyphs) = item {
+                    if line
+                        .iter()
+                        .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)))
+                    {
+                        let (head, tail) = split_word(glyphs, max_len - used);
+                        line.push(Item::Sideways(head));
+                        self.pos += 1;
+                        self.carry = vec![Item::Sideways(tail)];
+                        return Some(self.finish(line, false));
+                    }
+                }
+            }
             if !self.nowrap && used + adv > max_len && !line.is_empty() {
                 // Hyphenation: the current item is the next chunk
                 // of a long word already partly on this line. Break
