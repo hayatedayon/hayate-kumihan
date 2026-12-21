@@ -21,6 +21,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 mod valid;
+mod wide;
 
 /// スタイルシートのセレクタが要求する要素間の関係（兄弟・子孫）。
 /// 組版前の XHTML 解析で不要な関係リスト構築を省くために使う。
@@ -2609,7 +2610,26 @@ impl StyleSheet {
         // font-size first: other em lengths resolve against it.
         for (_, _, _, _, _, prop, value) in &matched {
             if prop == "font-size" {
-                if let Some(px) = parse_font_size(value, parent_font, ctx) {
+                if let Some(kw) = wide::parse(value) {
+                    // `revert` は UA の `font-size` を引く。UA に無ければ `unset`。
+                    let kw = if kw == wide::Wide::Revert {
+                        match matched
+                            .iter()
+                            .rev()
+                            .find(|d| d.0 == 0 && d.5 == "font-size")
+                            .and_then(|d| parse_font_size(&d.6, parent_font, ctx))
+                        {
+                            Some(px) => {
+                                style.font_size = px.clamp(1.0, ctx.font_size_cap.max(1.0));
+                                continue;
+                            }
+                            None => wide::Wide::Unset,
+                        }
+                    } else {
+                        kw
+                    };
+                    style.font_size = wide::font_size(kw, parent.font_size, ctx.root_font_size);
+                } else if let Some(px) = parse_font_size(value, parent_font, ctx) {
                     // A glyph larger than the page is never useful
                     // and would force huge rasterisation downstream.
                     let cap = ctx.font_size_cap.max(1.0);
@@ -2625,9 +2645,43 @@ impl StyleSheet {
             parent,
             sheet: self,
         };
-        for (_, _, _, _, _, prop, value) in &matched {
+        let initial = ComputedStyle {
+            font_size: ctx.root_font_size,
+            text_indent: Some(0.0),
+            ..ComputedStyle::default()
+        };
+        for (tier, _, _, _, _, prop, value) in &matched {
             let prop: &str = prop.as_ref();
-            let v = value.trim();
+            let mut v = value.trim();
+            if let Some(mut kw) = wide::parse(v) {
+                if prop == "font-size" {
+                    continue; // 上の `font-size` の処理で済んでいる。
+                }
+                if kw == wide::Wide::Revert {
+                    // UA の同じプロパティの宣言に戻す。UA に無ければ `unset`。
+                    let ua = if *tier > 0 {
+                        matched
+                            .iter()
+                            .rev()
+                            .find(|d| d.0 == 0 && d.5 == prop)
+                            .map(|d| d.6.trim())
+                    } else {
+                        None
+                    };
+                    match ua {
+                        Some(ua) => {
+                            apply_declaration(&mut style, prop, ua, &env);
+                            continue;
+                        }
+                        None => kw = wide::Wide::Unset,
+                    }
+                }
+                if wide::apply(&mut style, prop, kw, parent, &initial) {
+                    continue;
+                }
+                // 表に無いプロパティは、今までどおり宣言として読む（初期値に戻る）。
+                v = value.trim();
+            }
             if prop == "margin" || prop.starts_with("margin-") {
                 note_margin_spec(&mut style, prop, v, em, ctx);
             }
