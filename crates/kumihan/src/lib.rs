@@ -921,6 +921,9 @@ impl EngineBuilder {
     }
 }
 
+/// The most bytes of a font file that [`Engine::load_user_font_bytes`] and [`Engine::load_user_font_file`] take.
+const MAX_USER_FONT_BYTES: usize = 64 * 1024 * 1024;
+
 impl Engine {
     /// An engine with the default settings: the machine's fonts are
     /// loaded and the number of layout threads is automatic. Same as
@@ -950,7 +953,6 @@ impl Engine {
     pub fn load_user_font_bytes(&mut self, bytes: &[u8]) -> Result<LoadedFont> {
         // 外部の字体の解析器（WOFF2 の展開など）が落ちても、呼ぶ側へ出さない。
         crate::book::guard(|| {
-            const MAX_USER_FONT_BYTES: usize = 64 * 1024 * 1024;
             if bytes.is_empty() || bytes.len() > MAX_USER_FONT_BYTES {
                 return Err(Error::new(
                     ErrorKind::LimitExceeded,
@@ -1017,7 +1019,20 @@ impl Engine {
 
     /// [`Engine::load_user_font_bytes`] from a file path.
     pub fn load_user_font_file(&mut self, path: impl AsRef<Path>) -> Result<LoadedFont> {
-        let bytes = std::fs::read(path.as_ref())?;
+        use std::io::Read as _;
+        // 大きさは読む前に確かめる（大きな物を全部メモリに読んでから断らない）。読む間に伸びた物も、
+        // 上限を 1 バイト超えたところで止める。
+        let too_large = || Error::new(ErrorKind::LimitExceeded, "font size out of range");
+        let file = std::fs::File::open(path.as_ref())?;
+        if file.metadata()?.len() > MAX_USER_FONT_BYTES as u64 {
+            return Err(too_large());
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_USER_FONT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_USER_FONT_BYTES {
+            return Err(too_large());
+        }
         self.load_user_font_bytes(&bytes)
     }
 

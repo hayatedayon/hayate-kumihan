@@ -62,13 +62,7 @@ impl<'a> Shaper<'a> {
                 })
                 .map(|face| (face.id, face.weight));
             let entry = found.map(|(id, weight)| {
-                let wght = u32::from_be_bytes(*b"wght");
-                let axis = self.fs.get_font(id, weight).and_then(|font| {
-                    font.as_swash()
-                        .variations()
-                        .find(|axis| axis.tag() == wght)
-                        .map(|axis| (axis.min_value(), axis.max_value()))
-                });
+                let axis = crate::fonts::weight_axis_of(self.fs, id);
                 let range = axis.map(|(lo, hi)| (lo.ceil() as u16, hi.floor() as u16));
                 (weight.0, range)
             });
@@ -90,14 +84,8 @@ impl<'a> Shaper<'a> {
         if crate::fonts::is_book_face(face) || face.weight.0 >= 600 {
             return false;
         }
-        let weight = face.weight;
-        let wght = u32::from_be_bytes(*b"wght");
-        let covers_bold = self.fs.get_font(id, weight).is_some_and(|font| {
-            font.as_swash()
-                .variations()
-                .find(|axis| axis.tag() == wght)
-                .is_some_and(|axis| axis.min_value() <= 700.0 && 700.0 <= axis.max_value())
-        });
+        let covers_bold = crate::fonts::weight_axis_of(self.fs, id)
+            .is_some_and(|(min, max)| min <= 700.0 && 700.0 <= max);
         !covers_bold
     }
 
@@ -572,9 +560,7 @@ impl Shaper<'_> {
 
     /// 字体が `ch` に当てる字形の番号（`vert` などの置き換えより前の、文字表の字形）。
     fn cmap_glyph(&mut self, font_id: cosmic_text::fontdb::ID, ch: char) -> Option<u16> {
-        let weight = self.fs.db().face(font_id)?.weight;
-        let font = self.fs.get_font(font_id, weight)?;
-        Some(font.as_swash().charmap().map(ch))
+        crate::fonts::cmap_glyph_of(self.fs, font_id, ch)
     }
 
     /// 縦組みの `“”` の字形を決める。字体が縦用の字形（`vert` による置き換え）を持てばそのまま立て、

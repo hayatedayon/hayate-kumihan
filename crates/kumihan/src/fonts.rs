@@ -10,7 +10,10 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use cosmic_text::{CacheKey, CacheKeyFlags, Command, FontSystem, SwashCache, SwashContent};
+use cosmic_text::{CacheKeyFlags, FontSystem};
+use swash::scale::image::Content as SwashContent;
+use swash::scale::{Render, ScaleContext, Source, StrikeWith};
+use swash::zeno::{Angle, Command, Format, Transform, Vector};
 
 use crate::cache::KeyWriter;
 use crate::display::GlyphPlacement;
@@ -119,10 +122,6 @@ impl GlyphFlags {
     pub(crate) fn from_cache_key_flags(flags: CacheKeyFlags) -> Self {
         Self::from_bits_truncate(flags.bits())
     }
-
-    fn to_cache_key_flags(self) -> CacheKeyFlags {
-        CacheKeyFlags::from_bits_truncate(self.0)
-    }
 }
 
 impl fmt::Debug for GlyphFlags {
@@ -199,7 +198,7 @@ pub struct GlyphImage {
     pub height: u32,
     // Not public, so that how the pixels are kept (copied for each call, or
     // shared with a cache) can change without changing this API.
-    data: Vec<u8>,
+    data: Arc<[u8]>,
     // The bits of the scale the image was drawn at (`f32` is not `Eq`). Not
     // public, so that it cannot be changed to a value the pixels were not
     // drawn at.
@@ -480,10 +479,92 @@ pub(crate) struct FontState {
     /// システムと利用者の字体の環境の鍵。システムの字体と利用者の字体が変わるときだけ作り直す
     /// （本の字体は鍵に入れないので、本の字体の出入りでは変わらない）。
     pub(crate) environment_key: FontEnvironmentKey,
-    /// Only its scaling context is used: it draws a glyph without keeping the
-    /// image (`get_image_uncached`), because its own cache has no limit.
-    rasteriser: SwashCache,
+    /// The scaling context of swash. A glyph is drawn without keeping the image in swash's own
+    /// cache, which has no limit; what is kept is in `glyphs`.
+    scale_context: ScaleContext,
+    /// The faces a glyph was drawn from, with the key swash tells them apart by. A face that
+    /// cannot be read is remembered as `None`. Forgotten with the glyph images of the face.
+    render_fonts: HashMap<cosmic_text::fontdb::ID, Option<RenderFont>>,
     glyphs: GlyphCache,
+}
+
+/// What a glyph image is looked up by: the face, the glyph, the size in device pixels (as bits),
+/// the weight and the flags. Two glyphs with the same key are drawn the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct GlyphKey {
+    font_id: cosmic_text::fontdb::ID,
+    glyph_id: u16,
+    size_bits: u32,
+    weight: u16,
+    flags: GlyphFlags,
+}
+
+/// A face as swash needs it: the loaded face (it keeps the bytes), the offset of the face in them
+/// and the key that swash keeps what it computed for the face under.
+struct RenderFont {
+    font: Arc<cosmic_text::Font>,
+    offset: u32,
+    key: swash::CacheKey,
+}
+
+impl RenderFont {
+    fn new(system: &mut FontSystem, id: cosmic_text::fontdb::ID) -> Option<Self> {
+        let (font, index) = loaded_face(system, id)?;
+        let font_ref = swash::FontRef::from_index(font.data(), index as usize)?;
+        let (offset, key) = (font_ref.offset, font_ref.key);
+        Some(Self { font, offset, key })
+    }
+
+    fn font_ref(&self) -> swash::FontRef<'_> {
+        swash::FontRef {
+            data: self.font.data(),
+            offset: self.offset,
+            key: self.key,
+        }
+    }
+}
+
+/// The loaded face and its index in the font file. A face that is read from a file is mapped into
+/// memory the first time it is asked for, which is why this takes the `FontSystem` mutably.
+pub(crate) fn loaded_face(
+    system: &mut FontSystem,
+    id: cosmic_text::fontdb::ID,
+) -> Option<(Arc<cosmic_text::Font>, u32)> {
+    let face = system.db().face(id)?;
+    let (index, weight) = (face.index, face.weight);
+    Some((system.get_font(id, weight)?, index))
+}
+
+/// The range of the `wght` axis of a face, or `None` for a face without the axis (or one that
+/// cannot be read).
+pub(crate) fn weight_axis_of(
+    system: &mut FontSystem,
+    id: cosmic_text::fontdb::ID,
+) -> Option<(f32, f32)> {
+    use skrifa::{FontRef, MetadataProvider as _, Tag};
+    let (font, index) = loaded_face(system, id)?;
+    let font = FontRef::from_index(font.data(), index).ok()?;
+    let axis = font
+        .axes()
+        .iter()
+        .find(|axis| axis.tag() == Tag::new(b"wght"))?;
+    Some((axis.min_value(), axis.max_value()))
+}
+
+/// The glyph a face gives to `ch` in its character map, before any substitution (`0` when it has none).
+pub(crate) fn cmap_glyph_of(
+    system: &mut FontSystem,
+    id: cosmic_text::fontdb::ID,
+    ch: char,
+) -> Option<u16> {
+    use skrifa::{FontRef, MetadataProvider as _};
+    let (font, index) = loaded_face(system, id)?;
+    let font = FontRef::from_index(font.data(), index).ok()?;
+    Some(
+        font.charmap()
+            .map(ch)
+            .map_or(0, |glyph| glyph.to_u32() as u16),
+    )
 }
 
 /// What [`Fonts`] remembers of drawn glyphs, with a ceiling.
@@ -491,9 +572,9 @@ pub(crate) struct FontState {
 /// The oldest image goes first. A glyph that was drawn and came out empty
 /// (a space) or unusable is remembered as `None`, so it is not drawn again.
 struct GlyphCache {
-    images: HashMap<CacheKey, Option<GlyphImage>>,
+    images: HashMap<GlyphKey, Option<GlyphImage>>,
     /// The keys in the order they were added; every key of `images` is here once.
-    order: VecDeque<CacheKey>,
+    order: VecDeque<GlyphKey>,
     bytes: usize,
     max_bytes: usize,
     max_entries: usize,
@@ -527,7 +608,7 @@ impl GlyphCache {
         GLYPH_ENTRY_BYTES + image.as_ref().map_or(0, |i| i.data.len())
     }
 
-    fn insert(&mut self, key: CacheKey, image: Option<GlyphImage>) {
+    fn insert(&mut self, key: GlyphKey, image: Option<GlyphImage>) {
         let cost = Self::cost(&image);
         // One image larger than the whole budget is drawn but not kept.
         if cost > self.max_bytes {
@@ -620,6 +701,73 @@ fn outline_pixels(commands: &[Command]) -> Option<u64> {
     }
     // `f32 as u64` saturates, and the two edge pixels the rasteriser adds are counted.
     Some((width.ceil() as u64 + 2).saturating_mul(height.ceil() as u64 + 2))
+}
+
+/// A scaler for the face, at the size and the weight of the key (a `wght` axis is set to the
+/// weight, kept inside its range).
+fn scaler<'a>(
+    context: &'a mut ScaleContext,
+    font: swash::FontRef<'a>,
+    key: &GlyphKey,
+) -> swash::scale::Scaler<'a> {
+    let wght = swash::Tag::from_be_bytes(*b"wght");
+    let mut builder = context
+        .builder(font)
+        .size(f32::from_bits(key.size_bits))
+        .hint(!key.flags.contains(GlyphFlags::DISABLE_HINTING));
+    if let Some(axis) = font.variations().find_by_tag(wght) {
+        builder = builder.normalized_coords(font.variations().normalized_coords([(
+            wght,
+            f32::from(key.weight).clamp(axis.min_value(), axis.max_value()),
+        )]));
+    }
+    builder.build()
+}
+
+/// The slant of a glyph drawn for a face that has no italic.
+fn fake_italic() -> Transform {
+    Transform::skew(Angle::from_degrees(14.0), Angle::from_degrees(0.0))
+}
+
+/// Draws a glyph: a colour outline with the first palette, then a colour bitmap of the best
+/// fit, then the outline.
+fn render_image(
+    context: &mut ScaleContext,
+    font: &RenderFont,
+    key: &GlyphKey,
+) -> Option<swash::scale::image::Image> {
+    let mut scaler = scaler(context, font.font_ref(), key);
+    Render::new(&[
+        Source::ColorOutline(0),
+        Source::ColorBitmap(StrikeWith::BestFit),
+        Source::Outline,
+    ])
+    .format(Format::Alpha)
+    .offset(Vector::new(0.0, 0.0))
+    .transform(
+        key.flags
+            .contains(GlyphFlags::FAKE_ITALIC)
+            .then(fake_italic),
+    )
+    .render(&mut scaler, key.glyph_id)
+}
+
+/// The commands of the outline of a glyph (used to size it before it is drawn).
+fn outline_commands(
+    context: &mut ScaleContext,
+    font: &RenderFont,
+    key: &GlyphKey,
+) -> Option<Box<[Command]>> {
+    use swash::zeno::PathData as _;
+    let mut scaler = scaler(context, font.font_ref(), key);
+    let mut outline = scaler
+        .scale_outline(key.glyph_id)
+        .or_else(|| scaler.scale_color_outline(key.glyph_id))?;
+    if key.flags.contains(GlyphFlags::FAKE_ITALIC) {
+        outline.transform(&fake_italic());
+    }
+    let commands: Box<[Command]> = outline.path().commands().collect();
+    Some(commands)
 }
 
 /// 字体の環境の鍵のうち、システムの字体の部分。家族名・太さ・傾き・幅・面の番号・等幅か・PostScript 名を面ごとに混ぜてから、
@@ -723,7 +871,8 @@ impl Fonts {
                 book_fonts: HashMap::new(),
                 generation: 0,
                 environment_key,
-                rasteriser: SwashCache::new(),
+                scale_context: ScaleContext::new(),
+                render_fonts: HashMap::new(),
                 glyphs: GlyphCache::new(),
             })),
         }
@@ -836,6 +985,9 @@ impl Fonts {
                     }
                     old_system = Some(std::mem::replace(&mut state.system, system));
                     state.glyphs.forget_fonts(&gone_ids);
+                    for id in &gone_ids {
+                        state.render_fonts.remove(id);
+                    }
                 }
                 None => {
                     stale_workers = None;
@@ -864,14 +1016,7 @@ impl Fonts {
     pub(crate) fn weight_axis(&self, font: &BookFont) -> Option<(u16, u16)> {
         let id = *font.ids.first()?;
         let mut state = self.lock();
-        let weight = state.system.db().face(id)?.weight;
-        let loaded = state.system.get_font(id, weight)?;
-        let wght = u32::from_be_bytes(*b"wght");
-        let (lo, hi) = loaded
-            .as_swash()
-            .variations()
-            .find(|axis| axis.tag() == wght)
-            .map(|axis| (axis.min_value(), axis.max_value()))?;
+        let (lo, hi) = weight_axis_of(&mut state.system, id)?;
         Some((lo.ceil() as u16, hi.floor() as u16))
     }
 
@@ -957,18 +1102,18 @@ impl Fonts {
         if !device_size.is_finite() || device_size > MAX_GLYPH_DEVICE_SIZE {
             return None;
         }
-        let (key, _, _) = CacheKey::new(
-            glyph.font_id.0,
-            glyph.glyph_id,
-            device_size,
-            (0.0, 0.0),
-            cosmic_text::fontdb::Weight(glyph.weight.0),
-            glyph.flags.to_cache_key_flags(),
-        );
+        let key = GlyphKey {
+            font_id: glyph.font_id.0,
+            glyph_id: glyph.glyph_id,
+            size_bits: device_size.to_bits(),
+            weight: glyph.weight.0,
+            flags: glyph.flags,
+        };
         let mut state = self.lock();
         let FontState {
             system,
-            rasteriser,
+            scale_context,
+            render_fonts,
             glyphs,
             ..
         } = &mut *state;
@@ -980,9 +1125,13 @@ impl Fonts {
         }
         #[cfg(test)]
         crate::book::fault::check("glyph");
+        let font = render_fonts
+            .entry(key.font_id)
+            .or_insert_with(|| RenderFont::new(system, key.font_id))
+            .as_ref();
         // Size the outline before drawing it: the bitmap is allocated whole,
         // and an allocation that fails ends the process, which no guard can stop.
-        let commands = rasteriser.get_outline_commands_uncached(system, key);
+        let commands = font.and_then(|font| outline_commands(scale_context, font, &key));
         if commands
             .as_deref()
             .and_then(outline_pixels)
@@ -990,8 +1139,8 @@ impl Fonts {
         {
             return None;
         }
-        let image = rasteriser
-            .get_image_uncached(system, key)
+        let image = font
+            .and_then(|font| render_image(scale_context, font, &key))
             .and_then(|image| {
                 // An image with no pixels is an empty glyph, however it came about
                 // (a size so large that the rasteriser's box collapses to nothing).
@@ -1010,7 +1159,7 @@ impl Fonts {
                     top: image.placement.top,
                     width: image.placement.width,
                     height: image.placement.height,
-                    data: image.data,
+                    data: image.data.into(),
                     scale_bits: scale.to_bits(),
                 })
             });
@@ -1255,16 +1404,14 @@ mod tests {
         assert_eq!(outline_pixels(&[Command::Close]), None);
     }
 
-    fn key(glyph_id: u16) -> CacheKey {
-        CacheKey::new(
-            cosmic_text::fontdb::ID::dummy(),
+    fn key(glyph_id: u16) -> GlyphKey {
+        GlyphKey {
+            font_id: cosmic_text::fontdb::ID::dummy(),
             glyph_id,
-            20.0,
-            (0.0, 0.0),
-            cosmic_text::fontdb::Weight(400),
-            CacheKeyFlags::empty(),
-        )
-        .0
+            size_bits: 20.0f32.to_bits(),
+            weight: 400,
+            flags: GlyphFlags::empty(),
+        }
     }
 
     fn image(bytes: usize) -> Option<GlyphImage> {
@@ -1274,7 +1421,7 @@ mod tests {
             top: 0,
             width: bytes as u32,
             height: 1,
-            data: vec![1; bytes],
+            data: vec![1; bytes].into(),
             scale_bits: 1.0f32.to_bits(),
         })
     }
