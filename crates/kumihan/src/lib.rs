@@ -139,6 +139,8 @@ macro_rules! cfg_xml {
 #[cfg(feature = "aozora")]
 mod aozora;
 pub mod assist;
+#[cfg(test)]
+mod blank_line_tests;
 pub mod book;
 pub mod cache;
 pub mod cfi;

@@ -387,8 +387,15 @@ pub(crate) fn is_rule_mark(inline: &Inline) -> bool {
         if text.is_empty() && ctx.path.last().is_some_and(|e| e.tag == "hr"))
 }
 
+/// A text of only collapsible white space (space, tab, line feed, form feed, carriage
+/// return). No-break and ideographic spaces are not collapsible: they are characters
+/// of their own, so a block holding only those is a blank line, not an empty block.
+fn is_collapsible_blank(text: &str) -> bool {
+    text.chars().all(|c| c.is_ascii_whitespace())
+}
+
 pub(crate) fn is_blank_text(inline: &Inline) -> bool {
-    matches!(inline, Inline::Text { text, .. } if text.trim().is_empty())
+    matches!(inline, Inline::Text { text, .. } if is_collapsible_blank(text))
 }
 
 /// Characters counted in plain text: everything except `\n`/`\r`/`\t`.
@@ -2258,7 +2265,7 @@ pub(crate) fn parse_chapter_inner(
     // advance the offset; they are dropped afterwards.
     let has_content = |b: &Block| {
         b.inlines.iter().any(|i| match i {
-            Inline::Text { text, .. } => !text.trim().is_empty(),
+            Inline::Text { text, .. } => !is_collapsible_blank(text),
             Inline::Ruby { .. }
             | Inline::Break { .. }
             | Inline::Image { .. }

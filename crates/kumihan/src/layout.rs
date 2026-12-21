@@ -3337,11 +3337,24 @@ fn chapter_segments(
             (want_vertical != vertical).then_some(want_vertical)
         });
         let mut flushed = 0usize;
+        // A block of only no-break or ideographic spaces (and `<br/>`) is a blank line. In
+        // vertical text those spaces are `Item::Space`, which has no glyph to make it count.
+        let blank_text_block = block
+            .inlines
+            .iter()
+            .any(|i| matches!(i, Inline::Text { .. }))
+            && block.inlines.iter().all(|i| match i {
+                Inline::Text { text, .. } => text
+                    .chars()
+                    .all(|c| c.is_ascii_whitespace() || matches!(c, '\u{a0}' | '\u{3000}')),
+                Inline::Break { .. } => true,
+                _ => false,
+            });
         let mut flush_text = |segments: &mut Vec<Segment>, items: &mut Vec<Item>| {
             settle_ruby_hang(items);
             // Indent/margin alone (e.g. before a floated image)
             // must not consume a column.
-            let meaningful = items.iter().any(|i| {
+            let has_text = items.iter().any(|i| {
                 matches!(
                     i,
                     Item::Glyph(_)
@@ -3354,6 +3367,18 @@ fn chapter_segments(
                         | Item::Rule { .. }
                 )
             });
+            // In vertical text a no-break or ideographic space is an `Item::Space`, which has no
+            // glyph to make the line count: a block of only those gets a forced break instead.
+            if !has_text && blank_text_block && items.iter().any(|i| matches!(i, Item::Space(_))) {
+                if let Some(last) = items.len().checked_sub(1) {
+                    items.insert(last, Item::Break);
+                }
+            }
+            // A forced break (`<br/>`) before the block's closing break is a blank line of its own.
+            let meaningful = has_text
+                || items
+                    .split_last()
+                    .is_some_and(|(_, rest)| rest.iter().any(|i| matches!(i, Item::Break)));
             if meaningful {
                 segments.push(Segment::Text {
                     items: std::mem::take(items),
@@ -4351,8 +4376,11 @@ impl<'a> LineBreaker<'a> {
                     continue;
                 }
                 Item::Break => {
+                    // A forced break ends the line it is on, also an empty one:
+                    // `<br/><br/>` and `<p><br/></p>` leave a blank line. The last break
+                    // of the items only closes the block, so it adds no empty line.
                     self.pos += 1;
-                    if !line.is_empty() {
+                    if !line.is_empty() || self.pos < self.items.len() {
                         return Some(self.finish(line, true));
                     }
                     continue;
