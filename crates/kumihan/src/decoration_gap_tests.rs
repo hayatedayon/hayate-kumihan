@@ -1,0 +1,119 @@
+//! ルビ・下線・上線と親文字の間が、親文字の大きさに比例することのテスト。
+
+use crate::book::{Book, Chapter};
+use crate::display::{DisplayItem, GlyphPlacement, Page, RectPlacement};
+use crate::{Engine, LayoutSettings};
+
+const CSS: &str = ".u{text-decoration:underline} .o{text-decoration:overline}";
+
+fn lay(body: &str, vertical: bool, font_size: f32) -> Page {
+    let book = Book {
+        chapters: vec![Chapter {
+            href: "OEBPS/c.xhtml".to_string(),
+            xhtml: format!("<html><body>{body}</body></html>"),
+            linear: true,
+            ..Default::default()
+        }],
+        vertical,
+        css: CSS.to_string(),
+        ..Default::default()
+    };
+    let settings = LayoutSettings {
+        page_width: 600.0,
+        page_height: 800.0,
+        margin: 50.0,
+        font_size,
+        ..LayoutSettings::default()
+    };
+    Engine::new()
+        .session(book)
+        .unwrap()
+        .layout(&settings)
+        .unwrap()
+        .pages
+        .remove(0)
+}
+
+fn glyphs(page: &Page) -> Vec<&GlyphPlacement> {
+    page.items
+        .iter()
+        .filter_map(|i| match i {
+            DisplayItem::Glyph(g) => Some(g),
+            _ => None,
+        })
+        .collect()
+}
+
+fn rects(page: &Page) -> Vec<&RectPlacement> {
+    page.items
+        .iter()
+        .filter_map(|i| match i {
+            DisplayItem::Rect(r) => Some(r),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 親文字（いちばん大きい字）と、ルビ（いちばん小さい字）。
+fn base_and_ruby(page: &Page) -> (&GlyphPlacement, &GlyphPlacement) {
+    let all = glyphs(page);
+    let base = all
+        .iter()
+        .copied()
+        .max_by(|a, b| a.cell_h.total_cmp(&b.cell_h))
+        .unwrap();
+    let ruby = all
+        .iter()
+        .copied()
+        .min_by(|a, b| a.cell_h.total_cmp(&b.cell_h))
+        .unwrap();
+    assert!(ruby.cell_h < base.cell_h, "ルビが組まれている");
+    (base, ruby)
+}
+
+fn close(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.01
+}
+
+const RUBY: &str = "<p><ruby>空<rt>そら</rt></ruby></p>";
+const UNDER: &str = "<p><span class=\"u\">下線</span></p>";
+const OVER: &str = "<p><span class=\"o\">上線</span></p>";
+
+#[test]
+fn the_ruby_gap_is_the_same_share_of_the_base_size_at_every_size() {
+    for size in [20.0_f32, 30.0, 42.0] {
+        let want = size * 0.10;
+        // 横書き: ルビは親文字の上。
+        let page = lay(RUBY, false, size);
+        let (base, ruby) = base_and_ruby(&page);
+        let gap = base.y - (ruby.y + ruby.cell_h);
+        assert!(close(gap, want), "横 {size}: {gap} / {want}");
+        // 縦書き: ルビは親文字の右。
+        let page = lay(RUBY, true, size);
+        let (base, ruby) = base_and_ruby(&page);
+        let gap = ruby.x - (base.x + base.cell_w);
+        assert!(close(gap, want), "縦 {size}: {gap} / {want}");
+    }
+}
+
+#[test]
+fn the_underline_and_overline_gaps_are_the_same_share_of_the_base_size() {
+    for size in [20.0_f32, 30.0, 42.0] {
+        let want = size * 0.10;
+        let first = |page: &Page| glyphs(page)[0].clone();
+        // 横書き: 下線は字の下、上線は字の上。
+        let page = lay(UNDER, false, size);
+        let (g, r) = (first(&page), rects(&page)[0].rect);
+        assert!(close(r.y - (g.y + g.cell_h), want), "横の下線 {size}");
+        let page = lay(OVER, false, size);
+        let (g, r) = (first(&page), rects(&page)[0].rect);
+        assert!(close(g.y - (r.y + r.height), want), "横の上線 {size}");
+        // 縦書き: 下線は字の右、上線は字の左。
+        let page = lay(UNDER, true, size);
+        let (g, r) = (first(&page), rects(&page)[0].rect);
+        assert!(close(r.x - (g.x + g.cell_w), want), "縦の下線 {size}");
+        let page = lay(OVER, true, size);
+        let (g, r) = (first(&page), rects(&page)[0].rect);
+        assert!(close(g.x - (r.x + r.width), want), "縦の上線 {size}");
+    }
+}
