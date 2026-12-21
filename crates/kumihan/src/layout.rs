@@ -475,13 +475,15 @@ fn debug_rss(stage: &str) {
 
 /// Characters that must not start a column/row （行頭禁則）.
 /// JIS X 4051 based: closing punctuation/brackets, small kana,
-/// prolonged-sound and iteration marks, middle dot, percent and
-/// degree signs, halfwidth forms included.
+/// prolonged-sound and iteration marks, hyphens, 連続する感嘆符・疑問符
+/// （`‼ ⁇ ⁈ ⁉`）, middle dot, percent and degree signs, halfwidth
+/// forms included.
 fn head_prohibited(c: char) -> bool {
     matches!(
         c,
         // 句読点・中点・疑問符/感嘆符
         '、' | '。' | '，' | '．' | '・' | '：' | '；' | '！' | '？'
+        | '\u{203c}' | '\u{2047}' | '\u{2048}' | '\u{2049}'
         // 閉じ括弧類
         | '）' | '〕' | '］' | '｝' | '〉' | '》' | '」' | '』' | '】'
         | '〙' | '〗' | '〟' | ')' | ']' | '}'
@@ -492,7 +494,9 @@ fn head_prohibited(c: char) -> bool {
         | 'ｧ' | 'ｨ' | 'ｩ' | 'ｪ' | 'ｫ' | 'ｯ' | 'ｬ' | 'ｭ' | 'ｮ'
         // 長音・繰り返し・波ダッシュ・三点リーダ
         | 'ー' | '々' | '〻' | 'ゝ' | 'ゞ' | 'ヽ' | 'ヾ' | '～' | '〜'
-        | '‥' | '…' | '―'
+        | '〃' | 'ゟ' | '‥' | '…' | '―'
+        // ハイフン類（ハイフン・エヌダッシュ・二重ハイフン）
+        | '\u{2010}' | '\u{2013}' | '\u{30a0}'
         // 単位・記号の後置
         | '％' | '‰' | '℃' | '°' | '%' | ',' | '.' | ':' | ';' | '!' | '?'
         // 欧文の閉じ引用符
@@ -519,6 +523,10 @@ fn head_prohibited_loose(c: char) -> bool {
             | '；'
             | '！'
             | '？'
+            | '\u{203c}'
+            | '\u{2047}'
+            | '\u{2048}'
+            | '\u{2049}'
             | '）'
             | '〕'
             | '］'

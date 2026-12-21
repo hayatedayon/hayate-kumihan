@@ -169,6 +169,8 @@ mod image;
 mod justify_default_tests;
 #[cfg(feature = "kfx")]
 mod kfx;
+#[cfg(test)]
+mod kinsoku_table_tests;
 mod layout;
 pub mod lazy;
 mod location;
