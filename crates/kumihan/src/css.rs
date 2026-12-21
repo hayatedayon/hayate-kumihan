@@ -20,6 +20,9 @@ use crate::html::ElemRef;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+mod valid;
+mod wide;
+
 /// スタイルシートのセレクタが要求する要素間の関係（兄弟・子孫）。
 /// 組版前の XHTML 解析で不要な関係リスト構築を省くために使う。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -438,6 +441,10 @@ pub enum TextAlign {
     End,
     Center,
     Justify,
+    /// 内部の値。右から左の横組みで両端揃えにするとき、最後の行を右の端（行頭側）に寄せる。
+    /// CSS の値としては書けず、`layout.rs` が `Justify` から作る。
+    #[doc(hidden)]
+    JustifyLastEnd,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -547,7 +554,8 @@ pub enum TrackSize {
 
 /// キーワード 1 つで決まるプロパティの値の型を作る。`parse` は小文字にして前後の空白を除いた
 /// キーワードを受け取り、知っているキーワードのどれでもなければ `Other` にする。
-/// 値が誤っていても、前の値に戻さずに `Other` を持つ（これまでの文字列と同じ扱い）。
+/// `Other` は、そのプロパティの文法にはあるが組版が使わない値を持つための値。文法にない値の宣言は
+/// `valid::is_valid` が入口で捨てるので、ここには届かない（前の有効な宣言が残る）。
 macro_rules! css_keywords {
     ($(#[$meta:meta])* $name:ident { $($variant:ident => $keyword:literal),+ $(,)? }) => {
         $(#[$meta])*
@@ -806,8 +814,8 @@ pub enum ElementWritingMode {
     SidewaysRl,
     /// `sideways-lr`。
     SidewaysLr,
-    /// 知らない値のうち、`vertical`・`sideways` で始まるもの。表の中の向きの判定
-    /// （`is_vertical`）だけが縦として扱う。
+    /// 以前は、知らない値のうち `vertical`・`sideways` で始まるものを持っていた。文法にない値は
+    /// 宣言ごと捨てるようになったので、CSS からは作られない。
     UnknownVertical,
     /// 上のどれでもない値。
     Other,
@@ -1209,6 +1217,9 @@ pub struct ComputedStyle {
     /// `page-break-before/after: always` / `break-*: page`.
     pub page_break_before: bool,
     pub page_break_after: bool,
+    /// `break-after: avoid` / `page-break-after: avoid`: keep this block on the
+    /// same page as the start of the next one. The UA sheet gives headings this.
+    pub break_after_avoid: bool,
     /// `break-inside: avoid` / `page-break-inside: avoid`.
     pub break_inside_avoid: bool,
     /// `direction: rtl`.
@@ -1417,7 +1428,7 @@ impl Default for ComputedStyle {
             inline_start_indent: 0.0,
             ruby_under: false,
             line_height: None,
-            text_align: TextAlign::Start,
+            text_align: TextAlign::Justify,
             text_combine_upright: false,
             text_combine_max_digits: None,
             text_emphasis: false,
@@ -1448,6 +1459,7 @@ impl Default for ComputedStyle {
             list_style_type: None,
             page_break_before: false,
             page_break_after: false,
+            break_after_avoid: false,
             break_inside_avoid: false,
             direction_rtl: false,
             small_caps: false,
@@ -1589,8 +1601,12 @@ impl Default for ComputedStyle {
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct ResolveContext {
-    /// Settings base font size: `rem` and the root element's `em`.
+    /// Settings base font size: the CSS `medium`, and what the root element's `em` and `%` follow.
     pub root_font_size: f32,
+    /// What `rem` is: the font size of the root element (`html`), which is the settings font size
+    /// with the book's `html { font-size }` applied. Equal to `root_font_size` when the book does not
+    /// set one.
+    pub rem_font_size: f32,
     pub page_width: f32,
     pub page_height: f32,
     /// The largest font size (and line pitch) a style can ask for. It is the
@@ -1603,9 +1619,13 @@ pub struct ResolveContext {
     /// ratio). `rlh` uses `root_line_height`.
     pub line_height: f32,
     pub root_line_height: f32,
+    /// 字に付く絶対の長さ（`font-size`・`line-height`・`text-indent`・`letter-spacing`・
+    /// `word-spacing` の px・pt など）に掛ける倍率。設定の字の大きさ（CSS の `medium`）を 16 で割った値。
+    pub abs_scale: f32,
 }
 
 const UA_CSS: &str = "
+h1, h2, h3, h4, h5, h6, doctitle, covertitle, bridgehead { break-after: avoid; }
 h1, doctitle, covertitle { font-size: 1.5em; font-weight: bold; }
 bridgehead { font-size: 1.3em; font-weight: bold; }
 h2 { font-size: 1.3em; font-weight: bold; }
@@ -1618,13 +1638,21 @@ u, ins { text-decoration: underline; }
 s, del, strike { text-decoration: line-through; }
 th { font-weight: bold; }
 small { font-size: 0.8em; }
+big { font-size: larger; }
+font[size=\"0\"], font[size=\"1\"], font[size=\"-2\"], font[size=\"-3\"], font[size=\"-4\"], font[size=\"-5\"], font[size=\"-6\"], font[size=\"-7\"] { font-size: x-small; }
+font[size=\"2\"], font[size=\"-1\"] { font-size: small; }
+font[size=\"3\"] { font-size: medium; }
+font[size=\"4\"], font[size=\"+1\"] { font-size: large; }
+font[size=\"5\"], font[size=\"+2\"] { font-size: x-large; }
+font[size=\"6\"], font[size=\"+3\"] { font-size: xx-large; }
+font[size=\"7\"], font[size=\"+4\"], font[size=\"+5\"], font[size=\"+6\"], font[size=\"+7\"] { font-size: xxx-large; }
 mark { background-color: #fff3a3; }
 code, kbd, samp, var { font-family: monospace; }
 dfn, cite { font-style: italic; }
 abbr { text-decoration: underline; }
 figcaption, caption { font-size: 0.9em; text-align: center; }
 summary { font-weight: bold; }
-pre { white-space: pre-wrap; font-family: monospace; }
+pre { white-space: pre-wrap; font-family: monospace; text-align: start; }
 hr { border-top: 1px solid; }
 blockquote { margin-left: 1em; margin-right: 1em; }
 sub { font-size: 0.7em; vertical-align: sub; }
@@ -2196,13 +2224,32 @@ impl StyleSheet {
             font_size: ctx.root_font_size,
             ..ComputedStyle::default()
         };
-        if path.is_empty() {
+        let Some(first) = path.first() else {
             return style;
-        }
+        };
+        let rooted = self.with_root_rem(first, ctx);
+        let ctx = &rooted;
         for depth in 1..=path.len() {
             style = self.resolve_element(&path[..depth], &style, ctx, depth == 1);
         }
         style
+    }
+
+    /// `root` が根の要素（`html`）のとき、その字の大きさを `rem` にした文脈を返す。
+    /// 根の要素の `font-size` は、設定の字の大きさ（`medium`）を親の大きさとして解く。
+    /// `rem` で書いた根の `font-size` は、初めの値（設定の字の大きさ）に対して解く。
+    pub(crate) fn with_root_rem(&self, root: &ElemRef, ctx: &ResolveContext) -> ResolveContext {
+        let mut ctx = *ctx;
+        ctx.rem_font_size = ctx.root_font_size;
+        if root.tag == "html" {
+            let initial = ComputedStyle {
+                font_size: ctx.root_font_size,
+                ..ComputedStyle::default()
+            };
+            let style = self.resolve_element(std::slice::from_ref(root), &initial, &ctx, true);
+            ctx.rem_font_size = style.font_size;
+        }
+        ctx
     }
 
     /// 指定した擬似要素を対象とするルールが 1 つでもあれば true。
@@ -2563,7 +2610,26 @@ impl StyleSheet {
         // font-size first: other em lengths resolve against it.
         for (_, _, _, _, _, prop, value) in &matched {
             if prop == "font-size" {
-                if let Some(px) = parse_length(value, parent_font, ctx) {
+                if let Some(kw) = wide::parse(value) {
+                    // `revert` は UA の `font-size` を引く。UA に無ければ `unset`。
+                    let kw = if kw == wide::Wide::Revert {
+                        match matched
+                            .iter()
+                            .rev()
+                            .find(|d| d.0 == 0 && d.5 == "font-size")
+                            .and_then(|d| parse_font_size(&d.6, parent_font, ctx))
+                        {
+                            Some(px) => {
+                                style.font_size = px.clamp(1.0, ctx.font_size_cap.max(1.0));
+                                continue;
+                            }
+                            None => wide::Wide::Unset,
+                        }
+                    } else {
+                        kw
+                    };
+                    style.font_size = wide::font_size(kw, parent.font_size, ctx.root_font_size);
+                } else if let Some(px) = parse_font_size(value, parent_font, ctx) {
                     // A glyph larger than the page is never useful
                     // and would force huge rasterisation downstream.
                     let cap = ctx.font_size_cap.max(1.0);
@@ -2579,9 +2645,43 @@ impl StyleSheet {
             parent,
             sheet: self,
         };
-        for (_, _, _, _, _, prop, value) in &matched {
+        let initial = ComputedStyle {
+            font_size: ctx.root_font_size,
+            text_indent: Some(0.0),
+            ..ComputedStyle::default()
+        };
+        for (tier, _, _, _, _, prop, value) in &matched {
             let prop: &str = prop.as_ref();
-            let v = value.trim();
+            let mut v = value.trim();
+            if let Some(mut kw) = wide::parse(v) {
+                if prop == "font-size" {
+                    continue; // 上の `font-size` の処理で済んでいる。
+                }
+                if kw == wide::Wide::Revert {
+                    // UA の同じプロパティの宣言に戻す。UA に無ければ `unset`。
+                    let ua = if *tier > 0 {
+                        matched
+                            .iter()
+                            .rev()
+                            .find(|d| d.0 == 0 && d.5 == prop)
+                            .map(|d| d.6.trim())
+                    } else {
+                        None
+                    };
+                    match ua {
+                        Some(ua) => {
+                            apply_declaration(&mut style, prop, ua, &env);
+                            continue;
+                        }
+                        None => kw = wide::Wide::Unset,
+                    }
+                }
+                if wide::apply(&mut style, prop, kw, parent, &initial) {
+                    continue;
+                }
+                // 表に無いプロパティは、今までどおり宣言として読む（初期値に戻る）。
+                v = value.trim();
+            }
             if prop == "margin" || prop.starts_with("margin-") {
                 note_margin_spec(&mut style, prop, v, em, ctx);
             }
@@ -2618,6 +2718,10 @@ struct DeclEnv<'a> {
 /// 1 つの宣言（プロパティと、`var()` を解いて前後の空白を除いた値）を `style` へ反映する。
 /// どのプロパティも 1 つのまとまりの関数だけが受け持つので、並べる順は結果に関わらない。
 fn apply_declaration(style: &mut ComputedStyle, prop: &str, v: &str, env: &DeclEnv<'_>) {
+    // 読めない値の宣言は捨てて、前の有効な宣言を残す（CSS の決まり）。
+    if !valid::is_valid(prop, v, env.em, env.ctx) {
+        return;
+    }
     let _ = apply_font_declaration(style, prop, v, env)
         || apply_text_layout_declaration(style, prop, v, env)
         || apply_text_style_declaration(style, prop, v, env)
@@ -2714,8 +2818,8 @@ fn apply_font_declaration(
         parent_font,
         parent,
         ctx,
-        em,
         sheet,
+        ..
     } = *env;
     match _prop {
         "font-size" => {}
@@ -2828,8 +2932,9 @@ fn apply_font_declaration(
                             }
                         }
                         let size_part = t.split('/').next().unwrap_or("");
-                        if parse_length(size_part, parent_font, ctx).is_some()
-                            && size_part.chars().next().is_some_and(|c| c.is_ascii_digit())
+                        if is_font_size_keyword(size_part)
+                            || (parse_length(size_part, parent_font, ctx).is_some()
+                                && size_part.chars().next().is_some_and(|c| c.is_ascii_digit()))
                         {
                             size_idx = Some(i);
                             break;
@@ -2840,7 +2945,7 @@ fn apply_font_declaration(
             if let Some(i) = size_idx {
                 let token = tokens[i].clone();
                 if let Some(px) =
-                    parse_length(token.split('/').next().unwrap_or(""), parent_font, ctx)
+                    parse_font_size(token.split('/').next().unwrap_or(""), parent_font, ctx)
                 {
                     let cap = ctx.font_size_cap.max(1.0);
                     style.font_size = px.clamp(1.0, cap);
@@ -2849,7 +2954,11 @@ fn apply_font_declaration(
                     style.line_height = lh
                         .parse::<f32>()
                         .ok()
-                        .or_else(|| parse_length(lh, em, ctx).map(|px| px / em))
+                        .or_else(|| {
+                            // 比にするときの基準は、今この一括指定で決めた字の大きさ。
+                            let base = style.font_size;
+                            parse_text_length(lh, base, ctx).map(|px| px / base)
+                        })
                         .filter(|n| n.is_finite())
                         .map(|n| n.clamp(0.5, 10.0));
                 }
@@ -2874,7 +2983,7 @@ fn apply_text_layout_declaration(
     let DeclEnv { ctx, em, .. } = *env;
     match prop {
         "text-indent" => {
-            if let Some(px) = parse_length(v, em, ctx) {
+            if let Some(px) = parse_text_length(v, em, ctx) {
                 style.text_indent = Some(px);
             }
         }
@@ -2884,7 +2993,7 @@ fn apply_text_layout_declaration(
             } else if let Ok(n) = v.parse::<f32>() {
                 Some(n)
             } else {
-                parse_length(v, em, ctx).map(|px| px / em)
+                parse_text_length(v, em, ctx).map(|px| px / em)
             }
             // Zero/negative/huge line-height would make
             // the line breaker mint unbounded lines.
@@ -2937,7 +3046,7 @@ fn apply_text_layout_declaration(
         "letter-spacing" => {
             if v.eq_ignore_ascii_case("normal") {
                 style.letter_spacing = 0.0;
-            } else if let Some(px) = parse_length(v, em, ctx) {
+            } else if let Some(px) = parse_text_length(v, em, ctx) {
                 style.letter_spacing = px.clamp(-em, em * 4.0);
             }
         }
@@ -2947,7 +3056,7 @@ fn apply_text_layout_declaration(
         "white-space" => {
             style.white_space = match v.to_ascii_lowercase().as_str() {
                 "pre" => WhiteSpace::Pre,
-                "pre-wrap" => WhiteSpace::PreWrap,
+                "pre-wrap" | "break-spaces" => WhiteSpace::PreWrap,
                 "nowrap" => WhiteSpace::Nowrap,
                 "pre-line" => WhiteSpace::PreLine,
                 _ => WhiteSpace::Normal,
@@ -2997,7 +3106,9 @@ fn apply_text_layout_declaration(
             style.word_spacing = if v.eq_ignore_ascii_case("normal") {
                 0.0
             } else {
-                parse_length(v, em, ctx).unwrap_or(0.0).clamp(-em, em * 4.0)
+                parse_text_length(v, em, ctx)
+                    .unwrap_or(0.0)
+                    .clamp(-em, em * 4.0)
             };
         }
         "unicode-bidi" => style.unicode_bidi = UnicodeBidi::parse(&v.to_ascii_lowercase()),
@@ -3769,6 +3880,7 @@ fn apply_positioning_declaration(
                 _ => None,
             };
             style.break_after_column = v == "column";
+            style.break_after_avoid = matches!(v.as_str(), "avoid" | "avoid-page");
         }
         "page-break-inside" | "break-inside" => {
             style.break_inside_avoid = v.eq_ignore_ascii_case("avoid");
@@ -5372,7 +5484,7 @@ fn pseudo_matches(pseudo: &Pseudo, elem: &ElemRef, path: &[ElemRef], mctx: Match
             nth_matches(*a, *b, index)
         }
         Pseudo::Empty => elem.is_empty,
-        Pseudo::Root => path.len() <= 1 || elem.tag == "body" && path.len() <= 2,
+        Pseudo::Root => path.len() <= 1,
         Pseudo::Scope => match mctx.scope_index {
             Some(index) => path.len() == index + 1,
             // Outside @scope/nesting, :scope is the root element.
@@ -5822,7 +5934,11 @@ fn parse_weight(v: &str, parent: u16) -> u16 {
         "bold" => 700,
         "bolder" => (parent + 300).min(900),
         "lighter" => parent.saturating_sub(300).max(100),
-        other => other.parse::<u16>().unwrap_or(parent).clamp(100, 900),
+        other => other
+            .parse::<f32>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .map_or(parent, |n| n.round().clamp(100.0, 900.0) as u16),
     }
 }
 
@@ -6287,6 +6403,60 @@ fn parse_length(v: &str, em_base: f32, ctx: &ResolveContext) -> Option<f32> {
 }
 
 fn parse_length_pct(v: &str, em_base: f32, ctx: &ResolveContext, pct_base: f32) -> Option<f32> {
+    // 字に付く長さでない所は、絶対の長さに倍率を掛けない。
+    if ctx.abs_scale != 1.0 {
+        let plain = ResolveContext {
+            abs_scale: 1.0,
+            ..*ctx
+        };
+        return parse_scaled_length(v, em_base, &plain, pct_base);
+    }
+    parse_scaled_length(v, em_base, ctx, pct_base)
+}
+
+/// 字に付く長さ（`text-indent`・`letter-spacing`・`word-spacing`・`line-height` の長さ）を px にする。
+/// px・pt など絶対の長さと、単位の無い大きい数には `ctx.abs_scale` を掛ける。
+fn parse_text_length(v: &str, em_base: f32, ctx: &ResolveContext) -> Option<f32> {
+    parse_scaled_length(v, em_base, ctx, em_base)
+}
+
+/// `font-size` のキーワード（`font` の一括指定の大きさにも書ける）。
+fn is_font_size_keyword(v: &str) -> bool {
+    matches!(
+        v,
+        "xx-small"
+            | "x-small"
+            | "small"
+            | "medium"
+            | "large"
+            | "x-large"
+            | "xx-large"
+            | "xxx-large"
+            | "larger"
+            | "smaller"
+    )
+}
+
+/// `font-size` の値を px にする。`xx-small` から `xxx-large` は設定の字の大きさ（`medium`）に対する
+/// 割合で、親の大きさには掛けない。`larger`・`smaller` は親の 1.2 倍と 1/1.2 倍。
+fn parse_font_size(v: &str, parent_font: f32, ctx: &ResolveContext) -> Option<f32> {
+    let medium = ctx.root_font_size;
+    match v.trim().to_ascii_lowercase().as_str() {
+        "xx-small" => Some(medium * 3.0 / 5.0),
+        "x-small" => Some(medium * 3.0 / 4.0),
+        "small" => Some(medium * 8.0 / 9.0),
+        "medium" => Some(medium),
+        "large" => Some(medium * 6.0 / 5.0),
+        "x-large" => Some(medium * 3.0 / 2.0),
+        "xx-large" => Some(medium * 2.0),
+        "xxx-large" => Some(medium * 3.0),
+        "larger" => Some(parent_font * 1.2),
+        "smaller" => Some(parent_font / 1.2),
+        _ => parse_text_length(v, parent_font, ctx),
+    }
+}
+
+fn parse_scaled_length(v: &str, em_base: f32, ctx: &ResolveContext, pct_base: f32) -> Option<f32> {
     let v = v.trim().to_ascii_lowercase();
     let px = eval_length_expr(&v, em_base, ctx, pct_base, 0)?;
     // Reject inf/NaN and absurd magnitudes: layout arithmetic
@@ -6383,31 +6553,8 @@ fn eval_length_expr(
             .unwrap_or(v.len());
         (&v[..split], &v[split..])
     };
-    let n: f32 = num.trim().parse().ok().or(match v {
-        "xx-small" => Some(0.6),
-        "x-small" => Some(0.75),
-        "small" => Some(0.89),
-        "medium" => Some(1.0),
-        "large" => Some(1.2),
-        "x-large" => Some(1.5),
-        "xx-large" => Some(2.0),
-        "xxx-large" => Some(3.0),
-        _ => None,
-    })?;
+    let n: f32 = num.trim().parse().ok()?;
     if unit.is_empty() {
-        if matches!(
-            v,
-            "xx-small"
-                | "x-small"
-                | "small"
-                | "medium"
-                | "large"
-                | "x-large"
-                | "xx-large"
-                | "xxx-large"
-        ) {
-            return Some(n * em_base);
-        }
         // Unitless: small magnitudes are em (text-indent: 1
         // shorthand), larger ones px. Inside calc() a unitless
         // factor must stay a plain number for `*`/`/`; the
@@ -6421,19 +6568,24 @@ fn eval_length_expr(
         if !n.is_finite() || n.abs() > 100_000.0 {
             return None;
         }
-        return Some(if n.abs() <= 4.0 { n * em_base } else { n });
+        return Some(if n.abs() <= 4.0 {
+            n * em_base
+        } else {
+            n * ctx.abs_scale
+        });
     }
+    let abs = ctx.abs_scale;
     let px = match unit {
-        "px" => n,
+        "px" => n * abs,
         "em" => n * em_base,
-        "rem" => n * ctx.root_font_size,
+        "rem" => n * ctx.rem_font_size,
         "%" => n / 100.0 * pct_base,
-        "pt" => n * 96.0 / 72.0,
-        "pc" => n * 16.0,
-        "in" => n * 96.0,
-        "cm" => n * 96.0 / 2.54,
-        "mm" => n * 96.0 / 25.4,
-        "q" => n * 96.0 / 101.6,
+        "pt" => n * 96.0 / 72.0 * abs,
+        "pc" => n * 16.0 * abs,
+        "in" => n * 96.0 * abs,
+        "cm" => n * 96.0 / 2.54 * abs,
+        "mm" => n * 96.0 / 25.4 * abs,
+        "q" => n * 96.0 / 101.6 * abs,
         // Viewport units: the page box is the viewport. Small/
         // large/dynamic variants coincide in a paged reader.
         "vw" | "svw" | "lvw" | "dvw" => n / 100.0 * ctx.page_width,
@@ -6450,7 +6602,7 @@ fn eval_length_expr(
         "cap" => n * em_base * 0.7,
         "ic" => n * em_base,
         "lh" => n * em_base * ctx.line_height.max(0.1),
-        "rlh" => n * ctx.root_font_size * ctx.root_line_height.max(0.1),
+        "rlh" => n * ctx.rem_font_size * ctx.root_line_height.max(0.1),
         _ => return None,
     };
     Some(px)
@@ -6593,11 +6745,13 @@ pub(crate) fn eval_media_query(query: &str, width: f32, height: f32) -> bool {
         query,
         &ResolveContext {
             root_font_size: 16.0,
+            rem_font_size: 16.0,
             page_width: width,
             page_height: height,
             font_size_cap: width.max(height),
             line_height: 1.8,
             root_line_height: 1.8,
+            abs_scale: 1.0,
         },
     )
 }
@@ -8305,11 +8459,13 @@ mod tests {
     fn ctx() -> ResolveContext {
         ResolveContext {
             root_font_size: 40.0,
+            rem_font_size: 40.0,
             page_width: 1200.0,
             font_size_cap: 1200.0,
             page_height: 1600.0,
             line_height: 1.8,
             root_line_height: 1.8,
+            abs_scale: 1.0,
         }
     }
 
@@ -8844,38 +9000,124 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_keyword_replaces_the_inherited_value_with_other() {
-        // 誤った値も、前の値に戻さずに持つ。これまで文字列で持っていたときと同じ。
+    fn an_unknown_keyword_drops_the_declaration_and_keeps_the_earlier_value() {
+        // 文法にない値の宣言は捨てる。前の有効な宣言（親の値や、同じ要素の前の宣言）が残る。
         let css = StyleSheet::parse(
             "div { line-break: strict; caption-side: bottom; font-kerning: none; }
              p { line-break: bogus; caption-side: nonsense; font-kerning: nonsense; }",
         );
         let path = vec![elem("body", None), elem("div", None), elem("p", None)];
         let style = css.resolve_path(&path, &ctx());
-        assert_eq!(style.line_break, LineBreak::Other);
-        assert_eq!(style.font_kerning, FontKerning::Other);
-        // `caption-side` は継承しないので、親の値は関わらない。
-        assert_eq!(style.caption_side, CaptionSide::Other);
-        let inherited = css.resolve_path(&path[..2], &ctx());
-        assert_eq!(inherited.line_break, LineBreak::Strict);
+        assert_eq!(style.line_break, LineBreak::Strict);
+        assert_eq!(style.font_kerning, FontKerning::None);
+        assert_eq!(style.caption_side, CaptionSide::Bottom);
+        let same = style_with("caption-side: bottom; caption-side: nonsense;");
+        assert_eq!(same.caption_side, CaptionSide::Bottom);
     }
 
     #[test]
-    fn writing_mode_keeps_the_difference_between_known_and_unknown_vertical_values() {
+    fn a_declaration_with_an_unknown_value_leaves_the_earlier_one_in_place() {
+        // 本の CSS が `white-space: pre-wrap` のあとに古い接頭辞つきの値を重ねる書き方。
+        let style = style_with("white-space: pre-wrap; white-space: -moz-pre-wrap;");
+        assert_eq!(style.white_space, WhiteSpace::PreWrap);
+        let style = style_with(
+            "text-align: center; text-align: -webkit-center;
+             text-transform: uppercase; text-transform: shout;
+             direction: rtl; direction: sideways;
+             word-break: break-all; word-break: bogus;
+             hyphens: none; hyphens: bogus;
+             hanging-punctuation: first; hanging-punctuation: bogus;
+             text-align-last: center; text-align-last: bogus;
+             text-wrap: nowrap; text-wrap: bogus;
+             font-style: italic; font-style: bogus;
+             font-weight: 700; font-weight: heavy;
+             font-stretch: condensed; font-stretch: bogus;
+             line-height: 2; line-height: tall;
+             word-spacing: 3px; word-spacing: wide;
+             vertical-align: super; vertical-align: bogus;
+             float: left; float: bogus;
+             clear: both; clear: bogus;
+             display: inline; display: -webkit-box;
+             position: relative; position: bogus;
+             visibility: hidden; visibility: bogus;
+             z-index: 5; z-index: front;
+             width: 50px; width: wide;
+             height: 20px; height: tall;
+             background-color: #ff0000; background-color: bogus;
+             text-orientation: upright; text-orientation: bogus;
+             ruby-position: under; ruby-position: bogus;
+             column-span: all; column-span: bogus;
+             page-break-before: always; page-break-before: bogus;
+             break-inside: avoid; break-inside: bogus;
+             flex-direction: column; flex-direction: bogus;
+             flex-wrap: wrap; flex-wrap: bogus;
+             border-collapse: collapse; border-collapse: bogus;
+             isolation: isolate; isolation: bogus;
+             outline-width: 4px; outline-width: bogus;",
+        );
+        assert_eq!(style.text_align, TextAlign::Center);
+        assert_eq!(style.text_transform, TextTransform::Uppercase);
+        assert!(style.direction_rtl);
+        assert!(style.break_all);
+        assert!(!style.hyphens);
+        assert!(style.hanging_punctuation);
+        assert_eq!(style.text_align_last, Some(TextAlign::Center));
+        assert_eq!(style.text_wrap, TextWrap::Nowrap);
+        assert!(style.italic);
+        assert_eq!(style.font_weight, 700);
+        assert_eq!(style.font_stretch, 75.0);
+        assert_eq!(style.line_height, Some(2.0));
+        assert_eq!(style.word_spacing, 3.0);
+        assert!(style.baseline_shift > 0.0);
+        assert_eq!(style.float, Float::Left);
+        assert_eq!(style.clear, Clear::Both);
+        assert_eq!(style.display, Display::Inline);
+        assert_eq!(style.position, Position::Relative);
+        assert!(style.visibility_hidden);
+        assert_eq!(style.z_index, 5);
+        assert_eq!(style.width, Some(50.0));
+        assert_eq!(style.height, Some(20.0));
+        assert_eq!(style.background_color, Some([255, 0, 0, 255]));
+        assert_eq!(style.text_orientation, Some(TextOrientation::Upright));
+        assert!(style.ruby_under);
+        assert!(style.column_span_all);
+        assert!(style.page_break_before);
+        assert!(style.break_inside_avoid);
+        assert_eq!(style.flex_direction, FlexDirection::Column);
+        assert!(style.flex_wrap);
+        assert!(style.border_collapse);
+        assert!(style.isolation);
+        assert_eq!(style.outline_width, 4.0);
+    }
+
+    #[test]
+    fn a_shorthand_with_an_unknown_word_is_dropped_as_a_whole() {
+        let style = style_with("border: 2px solid #000000; border: 5px bogus red;");
+        assert_eq!(style.border_widths, [2.0; 4]);
+        let style = style_with("border-style: dashed; border-style: solid wiggly;");
+        assert_eq!(style.border_styles[0], Some(LineStyle::Dashed));
+    }
+
+    #[test]
+    fn a_keyword_the_grammar_has_but_layout_does_not_use_is_kept_as_other() {
+        // `block-start` は `caption-side` の値だが、組版は上と下しか使わない。
+        let style = style_with("caption-side: bottom; caption-side: block-start;");
+        assert_eq!(style.caption_side, CaptionSide::Other);
+    }
+
+    #[test]
+    fn writing_mode_keeps_the_difference_between_known_and_other_values() {
         let known = style_with("writing-mode: vertical-rl;");
         assert_eq!(known.writing_mode, Some(ElementWritingMode::VerticalRl));
         assert!(known.writing_mode.is_some_and(|m| m.is_known_vertical()));
-        // 表の中の向きは `vertical` で始まる値を縦と見るが、要素の途中での切り替えは 4 つの値だけが起こす。
-        let unknown = style_with("writing-mode: vertical-foo;");
-        assert_eq!(
-            unknown.writing_mode,
-            Some(ElementWritingMode::UnknownVertical)
-        );
-        assert!(!unknown.writing_mode.is_some_and(|m| m.is_known_vertical()));
-        assert!(is_vertical_mode(unknown.writing_mode));
+        // 古い書き方の値は文法にあるが、組版は読み分けず `Other` として持つ。
         let other = style_with("writing-mode: lr-tb;");
         assert_eq!(other.writing_mode, Some(ElementWritingMode::Other));
         assert!(!is_vertical_mode(other.writing_mode));
+        // 文法にない値は捨てて、前の宣言を残す（`vertical` で始まっていても縦にしない）。
+        let unknown = style_with("writing-mode: vertical-rl; writing-mode: vertical-foo;");
+        assert_eq!(unknown.writing_mode, Some(ElementWritingMode::VerticalRl));
+        assert_eq!(style_with("writing-mode: vertical-foo;").writing_mode, None);
     }
 
     #[test]
@@ -8911,22 +9153,13 @@ mod tests {
     #[test]
     fn font_variant_values_become_feature_lists_in_written_order() {
         let style = style_with(
-            "font-variant-numeric: tabular-nums bogus lining-nums;
-             font-variant-ligatures: none contextual;
+            "font-variant-numeric: tabular-nums lining-nums;
+             font-variant-ligatures: no-common-ligatures contextual;
              font-variant-east-asian: jis90 ruby;
              font-variant-position: super;",
         );
         assert_eq!(style.font_variant_numeric, vec![("tnum", 1), ("lnum", 1)]);
-        assert_eq!(
-            style.font_variant_ligatures,
-            vec![
-                ("liga", 0),
-                ("clig", 0),
-                ("dlig", 0),
-                ("hlig", 0),
-                ("calt", 1)
-            ]
-        );
+        assert_eq!(style.font_variant_ligatures, vec![("liga", 0), ("calt", 1)]);
         assert_eq!(
             style.font_variant_east_asian,
             vec![("jp90", 1), ("ruby", 1)]
@@ -9005,11 +9238,13 @@ mod security_tests {
     fn ctx() -> ResolveContext {
         ResolveContext {
             root_font_size: 40.0,
+            rem_font_size: 40.0,
             page_width: 1200.0,
             font_size_cap: 1200.0,
             page_height: 1600.0,
             line_height: 1.8,
             root_line_height: 1.8,
+            abs_scale: 1.0,
         }
     }
 

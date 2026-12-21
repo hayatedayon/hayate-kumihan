@@ -45,8 +45,14 @@ use crate::{Color, LayoutSettings, NonLinear, PageSide, WritingMode};
 /// saved for the earlier default is not read and every cache is made again for
 /// the new one. To 9 when the cache began to keep the key of the fonts its pages
 /// were laid out with ([`FontEnvironmentKey`]), and a `fonts` line was added to
-/// the serialised form.
-pub const PAGINATION_CACHE_VERSION: u32 = 9;
+/// the serialised form. To 10 when page boundaries moved:
+/// a font size the book writes in `px` or `pt` (and a line pitch, an indent or a
+/// letter space written the same way) follows the font size of the settings, the
+/// size keywords and `<big>` take effect, long `pre` lines and words wrap,
+/// justified text is the default, long ruby no longer overlaps its neighbours,
+/// headings stay with what follows them, and declarations with a value that is
+/// not valid are dropped instead of resetting the earlier one.
+pub const PAGINATION_CACHE_VERSION: u32 = 10;
 
 /// FNV-1a over 64 bits, fed through explicit methods.
 ///
@@ -792,10 +798,10 @@ mod tests {
         assert!(PaginationCache::from_text("garbage").is_err());
     }
 
-    /// ページの区切りが変わる直しのたびに版を上げてきた。今の版（9）より前の記録は、読まずに断る。
+    /// ページの区切りが変わる直しのたびに版を上げてきた。今の版（10）より前の記録は、読まずに断る。
     #[test]
     fn a_cache_from_a_previous_version_is_not_reused() {
-        for old in [1, 2, 3, 4, 5, 6, 7, 8] {
+        for old in [1, 2, 3, 4, 5, 6, 7, 8, 9] {
             let text = format!(
                 "hayate-pagination-cache {old}\nbook 0000000000000000\nsettings 0000000000000000\npages 0\n"
             );
@@ -804,15 +810,15 @@ mod tests {
                 Err(CacheError::UnsupportedVersion(old))
             );
         }
-        assert_eq!(PAGINATION_CACHE_VERSION, 9);
+        assert_eq!(PAGINATION_CACHE_VERSION, 10);
     }
 
-    /// 版 9 で保存した記録の見本。この形のまま読めて、同じ文字列に書き戻せる。
+    /// 版 10 で保存した記録の見本。この形のまま読めて、同じ文字列に書き戻せる。
     #[test]
-    fn a_saved_cache_of_version_nine_is_read_and_written_back_as_it_is() {
-        let text = "hayate-pagination-cache 9\nbook 00000000000000aa\nsettings 00000000000000bb\nfonts 00000000000000cc\npages 2\n0 0 10 1 1\n1 10 10 0 1\n";
+    fn a_saved_cache_of_version_ten_is_read_and_written_back_as_it_is() {
+        let text = "hayate-pagination-cache 10\nbook 00000000000000aa\nsettings 00000000000000bb\nfonts 00000000000000cc\npages 2\n0 0 10 1 1\n1 10 10 0 1\n";
         let cache = PaginationCache::from_text(text).unwrap();
-        assert_eq!(cache.version, 9);
+        assert_eq!(cache.version, 10);
         assert_eq!(cache.book_cache_key, 0xaa);
         assert_eq!(cache.settings_cache_key, 0xbb);
         assert_eq!(cache.font_environment_key, FontEnvironmentKey(0xcc));
@@ -820,15 +826,15 @@ mod tests {
         assert_eq!(cache.to_text(), text);
     }
 
-    /// 版 9 の記録は、字体の鍵の行が無ければ読めない。
+    /// 版 10 の記録は、字体の鍵の行が無ければ読めない。
     #[test]
     fn a_cache_without_the_fonts_line_is_invalid() {
-        let text = "hayate-pagination-cache 9\nbook 0000000000000000\nsettings 0000000000000000\npages 0\n";
+        let text = "hayate-pagination-cache 10\nbook 0000000000000000\nsettings 0000000000000000\npages 0\n";
         assert!(matches!(
             PaginationCache::from_text(text),
             Err(CacheError::Invalid(_))
         ));
-        let text = "hayate-pagination-cache 9\nbook 0000000000000000\nsettings 0000000000000000\nfonts zz\npages 0\n";
+        let text = "hayate-pagination-cache 10\nbook 0000000000000000\nsettings 0000000000000000\nfonts zz\npages 0\n";
         assert!(matches!(
             PaginationCache::from_text(text),
             Err(CacheError::Invalid(_))

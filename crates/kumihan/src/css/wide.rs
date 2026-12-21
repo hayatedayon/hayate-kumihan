@@ -1,0 +1,289 @@
+//! 全部のプロパティに書ける `inherit`・`initial`・`unset`・`revert`。
+//!
+//! - `inherit`: 親の計算した値を取る。
+//! - `initial`: 初期値にする。
+//! - `unset`: 継ぐプロパティなら `inherit`、継がないなら `initial`。
+//! - `revert`: UA の宣言の値に戻す。UA に宣言が無ければ `unset`。
+//! - `revert-layer`: `unset` と同じに扱う（層ごとの巻き戻しは持たない）。
+//!
+//! プロパティごとに、それが書き込む `ComputedStyle` の欄と、継ぐかどうかを表で持つ。表に無い
+//! プロパティは、今までどおり宣言を値として読み、初期値に戻る。
+
+#![allow(clippy::clone_on_copy)]
+
+use super::ComputedStyle;
+
+/// `inherit` などの、全部のプロパティに書けるキーワード。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Wide {
+    Inherit,
+    Initial,
+    Unset,
+    Revert,
+}
+
+/// 宣言の値がこのキーワードなら返す。
+pub(super) fn parse(v: &str) -> Option<Wide> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "inherit" => Some(Wide::Inherit),
+        "initial" => Some(Wide::Initial),
+        "unset" | "revert-layer" => Some(Wide::Unset),
+        "revert" => Some(Wide::Revert),
+        _ => None,
+    }
+}
+
+type Copier = fn(&mut ComputedStyle, &ComputedStyle);
+
+macro_rules! cp {
+    ($d:ident, $s:ident; $($f:ident),*) => { $( $d.$f = $s.$f.clone(); )* };
+}
+
+macro_rules! table {
+    ($( [$($name:literal),+] $inh:literal => |$d:ident, $s:ident| $body:block )*) => {
+        /// プロパティの、(継ぐか, 書き込む欄を src から写す関数)。表に無ければ `None`。
+        fn lookup(prop: &str) -> Option<(bool, Copier)> {
+            match prop {
+                $( $($name)|+ => Some(($inh, |$d: &mut ComputedStyle, $s: &ComputedStyle| $body)), )*
+                _ => None,
+            }
+        }
+    };
+}
+
+table! {
+    // 文字
+    ["font-size"] true => |d, s| { cp!(d, s; font_size); }
+    ["font-family"] true => |d, s| { cp!(d, s; font_family); }
+    ["font-weight"] true => |d, s| { cp!(d, s; font_weight); }
+    ["font-style"] true => |d, s| { cp!(d, s; italic); }
+    ["font-variant-caps"] true => |d, s| { cp!(d, s; small_caps, all_small_caps); }
+    ["font-variant"] true => |d, s| {
+        cp!(d, s; small_caps, all_small_caps, font_variant_numeric, font_variant_ligatures,
+            font_variant_position, font_variant_east_asian, font_variant_alternates);
+    }
+    ["font-variant-numeric"] true => |d, s| { cp!(d, s; font_variant_numeric); }
+    ["font-variant-ligatures"] true => |d, s| { cp!(d, s; font_variant_ligatures); }
+    ["font-variant-position"] true => |d, s| { cp!(d, s; font_variant_position); }
+    ["font-variant-east-asian"] true => |d, s| { cp!(d, s; font_variant_east_asian); }
+    ["font-variant-alternates"] true => |d, s| { cp!(d, s; font_variant_alternates); }
+    ["font-feature-settings"] true => |d, s| { cp!(d, s; font_feature_settings); }
+    ["font-kerning"] true => |d, s| { cp!(d, s; font_kerning); }
+    ["font-stretch", "font-width"] true => |d, s| { cp!(d, s; font_stretch); }
+    ["font-variation-settings"] true => |d, s| { cp!(d, s; font_variation_settings); }
+    ["font"] true => |d, s| {
+        cp!(d, s; font_size, font_family, font_weight, italic, small_caps, all_small_caps,
+            font_stretch, line_height);
+    }
+    ["color"] true => |d, s| { cp!(d, s; color, color_set); }
+    ["line-height"] true => |d, s| { cp!(d, s; line_height); }
+    ["text-indent"] true => |d, s| { cp!(d, s; text_indent); }
+    ["text-align"] true => |d, s| { cp!(d, s; text_align); }
+    ["text-align-last"] true => |d, s| { cp!(d, s; text_align_last); }
+    ["text-combine-upright", "-epub-text-combine"] true => |d, s| {
+        cp!(d, s; text_combine_upright, text_combine_max_digits);
+    }
+    ["tab-size"] true => |d, s| { cp!(d, s; tab_size); }
+    ["hyphenate-limit-chars"] true => |d, s| { cp!(d, s; hyphenate_limit_chars); }
+    ["hyphenate-character"] true => |d, s| { cp!(d, s; hyphenate_character); }
+    ["text-wrap", "text-wrap-mode", "text-wrap-style"] true => |d, s| { cp!(d, s; text_wrap); }
+    ["letter-spacing"] true => |d, s| { cp!(d, s; letter_spacing); }
+    ["word-spacing"] true => |d, s| { cp!(d, s; word_spacing); }
+    ["hyphens", "-epub-hyphens", "-webkit-hyphens"] true => |d, s| { cp!(d, s; hyphens); }
+    ["white-space"] true => |d, s| { cp!(d, s; white_space); }
+    ["word-break"] true => |d, s| { cp!(d, s; break_all); }
+    ["overflow-wrap", "word-wrap"] true => |d, s| { cp!(d, s; overflow_wrap); }
+    ["line-break"] true => |d, s| { cp!(d, s; line_break); }
+    ["text-justify"] true => |d, s| { cp!(d, s; text_justify); }
+    ["hanging-punctuation"] true => |d, s| { cp!(d, s; hanging_punctuation); }
+    ["direction"] true => |d, s| { cp!(d, s; direction_rtl); }
+    ["writing-mode", "-epub-writing-mode"] true => |d, s| { cp!(d, s; writing_mode); }
+    ["text-orientation"] true => |d, s| { cp!(d, s; text_orientation); }
+    ["text-transform"] true => |d, s| { cp!(d, s; text_transform); }
+    ["text-spacing-trim"] true => |d, s| { cp!(d, s; text_spacing_trim); }
+    ["text-autospace"] true => |d, s| { cp!(d, s; text_autospace); }
+    ["ruby-overhang"] true => |d, s| { cp!(d, s; ruby_overhang); }
+    ["ruby-position"] true => |d, s| { cp!(d, s; ruby_under); }
+    ["ruby-align"] true => |d, s| { cp!(d, s; ruby_align); }
+    ["quotes"] true => |d, s| { cp!(d, s; quotes); }
+    ["text-shadow"] true => |d, s| { cp!(d, s; text_shadow); }
+    ["text-underline-offset"] true => |d, s| { cp!(d, s; text_underline_offset); }
+    ["text-emphasis"] true => |d, s| { cp!(d, s; text_emphasis, emphasis_mark, emphasis_color, emphasis_under); }
+    ["text-emphasis-style"] true => |d, s| { cp!(d, s; text_emphasis, emphasis_mark); }
+    ["text-emphasis-color"] true => |d, s| { cp!(d, s; emphasis_color); }
+    ["text-emphasis-position"] true => |d, s| { cp!(d, s; emphasis_under); }
+    ["caret-color"] true => |d, s| { cp!(d, s; caret_color); }
+    ["orphans"] true => |d, s| { cp!(d, s; orphans); }
+    ["widows"] true => |d, s| { cp!(d, s; widows); }
+    ["visibility"] true => |d, s| { cp!(d, s; visibility_hidden, visibility_collapse); }
+    ["list-style-type"] true => |d, s| { cp!(d, s; list_style_type); }
+    ["list-style-position"] true => |d, s| { cp!(d, s; list_style_position); }
+    ["list-style-image"] true => |d, s| { cp!(d, s; list_style_image); }
+    ["list-style"] true => |d, s| { cp!(d, s; list_style_type, list_style_position, list_style_image); }
+    ["caption-side"] true => |d, s| { cp!(d, s; caption_side); }
+    ["empty-cells"] true => |d, s| { cp!(d, s; empty_cells); }
+    ["border-collapse"] true => |d, s| { cp!(d, s; border_collapse); }
+    ["border-spacing"] true => |d, s| { cp!(d, s; border_spacing); }
+    // 継がない文字まわり
+    ["text-decoration", "text-decoration-line"] false => |d, s| { cp!(d, s; underline, overline, line_through); }
+    ["text-decoration-color"] false => |d, s| { cp!(d, s; decoration_color); }
+    ["text-decoration-thickness"] false => |d, s| { cp!(d, s; decoration_thickness); }
+    ["text-decoration-style"] false => |d, s| { cp!(d, s; decoration_style); }
+    ["unicode-bidi"] false => |d, s| { cp!(d, s; unicode_bidi); }
+    ["text-overflow"] false => |d, s| { cp!(d, s; text_overflow); }
+    ["vertical-align"] false => |d, s| { cp!(d, s; baseline_shift); }
+    ["initial-letter"] false => |d, s| { cp!(d, s; initial_letter); }
+    ["content"] false => |d, s| { cp!(d, s; content); }
+    ["counter-reset"] false => |d, s| { cp!(d, s; counter_reset); }
+    ["counter-increment"] false => |d, s| { cp!(d, s; counter_increment); }
+    ["counter-set"] false => |d, s| { cp!(d, s; counter_set); }
+    // 箱
+    ["margin"] false => |d, s| { cp!(d, s; margin_top, margin_bottom, margin_left, margin_right, margin_pct, margin_set); }
+    ["margin-top"] false => |d, s| { d.margin_top = s.margin_top; d.margin_pct[0] = s.margin_pct[0]; d.margin_set[0] = s.margin_set[0]; }
+    ["margin-right"] false => |d, s| { d.margin_right = s.margin_right; d.margin_pct[1] = s.margin_pct[1]; d.margin_set[1] = s.margin_set[1]; }
+    ["margin-bottom"] false => |d, s| { d.margin_bottom = s.margin_bottom; d.margin_pct[2] = s.margin_pct[2]; d.margin_set[2] = s.margin_set[2]; }
+    ["margin-left"] false => |d, s| { d.margin_left = s.margin_left; d.margin_pct[3] = s.margin_pct[3]; d.margin_set[3] = s.margin_set[3]; }
+    ["padding"] false => |d, s| { cp!(d, s; padding, padding_sides); }
+    ["padding-top"] false => |d, s| { d.padding_sides[0] = s.padding_sides[0]; }
+    ["padding-right"] false => |d, s| { d.padding_sides[1] = s.padding_sides[1]; }
+    ["padding-bottom"] false => |d, s| { d.padding_sides[2] = s.padding_sides[2]; }
+    ["padding-left"] false => |d, s| { d.padding_sides[3] = s.padding_sides[3]; }
+    ["width"] false => |d, s| { cp!(d, s; width); }
+    ["height"] false => |d, s| { cp!(d, s; height); }
+    ["min-width"] false => |d, s| { cp!(d, s; min_width); }
+    ["max-width"] false => |d, s| { cp!(d, s; max_width); }
+    ["min-height"] false => |d, s| { cp!(d, s; min_height); }
+    ["max-height"] false => |d, s| { cp!(d, s; max_height); }
+    ["box-sizing"] false => |d, s| { cp!(d, s; box_sizing); }
+    ["overflow"] false => |d, s| { cp!(d, s; overflow_x, overflow_y); }
+    ["overflow-x"] false => |d, s| { cp!(d, s; overflow_x); }
+    ["overflow-y"] false => |d, s| { cp!(d, s; overflow_y); }
+    ["aspect-ratio"] false => |d, s| { cp!(d, s; aspect_ratio); }
+    ["float"] false => |d, s| { cp!(d, s; float); }
+    ["clear"] false => |d, s| { cp!(d, s; clear); }
+    ["display"] false => |d, s| { cp!(d, s; display, display_none); }
+    ["position"] false => |d, s| { cp!(d, s; position); }
+    ["top"] false => |d, s| { d.inset[0] = s.inset[0]; }
+    ["right"] false => |d, s| { d.inset[1] = s.inset[1]; }
+    ["bottom"] false => |d, s| { d.inset[2] = s.inset[2]; }
+    ["left"] false => |d, s| { d.inset[3] = s.inset[3]; }
+    ["inset"] false => |d, s| { cp!(d, s; inset); }
+    ["z-index"] false => |d, s| { cp!(d, s; z_index); }
+    ["opacity"] false => |d, s| { cp!(d, s; opacity); }
+    ["column-count"] false => |d, s| { cp!(d, s; column_count); }
+    ["column-width"] false => |d, s| { cp!(d, s; column_width); }
+    ["column-gap"] false => |d, s| { cp!(d, s; column_gap); }
+    ["columns"] false => |d, s| { cp!(d, s; column_count, column_width); }
+    ["column-span"] false => |d, s| { cp!(d, s; column_span_all); }
+    ["column-rule"] false => |d, s| { cp!(d, s; column_rule); }
+    ["page-break-before", "break-before"] false => |d, s| { cp!(d, s; page_break_before, break_before_parity, break_before_column); }
+    ["page-break-after", "break-after"] false => |d, s| { cp!(d, s; page_break_after, break_after_avoid, break_after_parity, break_after_column); }
+    ["page-break-inside", "break-inside"] false => |d, s| { cp!(d, s; break_inside_avoid); }
+    ["page"] false => |d, s| { cp!(d, s; page_name); }
+    // 背景・枠・効果
+    ["background-color"] false => |d, s| { cp!(d, s; background_color); }
+    ["background-image"] false => |d, s| { cp!(d, s; background_gradient, background_image); }
+    ["background-size"] false => |d, s| { cp!(d, s; background_size); }
+    ["background-position"] false => |d, s| { cp!(d, s; background_position); }
+    ["background-repeat"] false => |d, s| { cp!(d, s; background_repeat); }
+    ["background"] false => |d, s| {
+        cp!(d, s; background_color, background_gradient, background_image, background_size,
+            background_position, background_repeat);
+    }
+    ["border"] false => |d, s| { cp!(d, s; border_width, border_color, border_widths, border_colors, border_styles); }
+    ["border-width"] false => |d, s| { cp!(d, s; border_width, border_widths); }
+    ["border-color"] false => |d, s| { cp!(d, s; border_color, border_colors); }
+    ["border-style"] false => |d, s| { cp!(d, s; border_styles); }
+    ["border-top"] false => |d, s| { d.border_widths[0] = s.border_widths[0]; d.border_colors[0] = s.border_colors[0]; d.border_styles[0] = s.border_styles[0]; }
+    ["border-right"] false => |d, s| { d.border_widths[1] = s.border_widths[1]; d.border_colors[1] = s.border_colors[1]; d.border_styles[1] = s.border_styles[1]; }
+    ["border-bottom"] false => |d, s| { d.border_widths[2] = s.border_widths[2]; d.border_colors[2] = s.border_colors[2]; d.border_styles[2] = s.border_styles[2]; }
+    ["border-left"] false => |d, s| { d.border_widths[3] = s.border_widths[3]; d.border_colors[3] = s.border_colors[3]; d.border_styles[3] = s.border_styles[3]; }
+    ["border-top-width"] false => |d, s| { d.border_widths[0] = s.border_widths[0]; }
+    ["border-right-width"] false => |d, s| { d.border_widths[1] = s.border_widths[1]; }
+    ["border-bottom-width"] false => |d, s| { d.border_widths[2] = s.border_widths[2]; }
+    ["border-left-width"] false => |d, s| { d.border_widths[3] = s.border_widths[3]; }
+    ["border-top-color"] false => |d, s| { d.border_colors[0] = s.border_colors[0]; }
+    ["border-right-color"] false => |d, s| { d.border_colors[1] = s.border_colors[1]; }
+    ["border-bottom-color"] false => |d, s| { d.border_colors[2] = s.border_colors[2]; }
+    ["border-left-color"] false => |d, s| { d.border_colors[3] = s.border_colors[3]; }
+    ["border-top-style"] false => |d, s| { d.border_styles[0] = s.border_styles[0]; }
+    ["border-right-style"] false => |d, s| { d.border_styles[1] = s.border_styles[1]; }
+    ["border-bottom-style"] false => |d, s| { d.border_styles[2] = s.border_styles[2]; }
+    ["border-left-style"] false => |d, s| { d.border_styles[3] = s.border_styles[3]; }
+    ["border-radius"] false => |d, s| { cp!(d, s; border_radius, border_radii); }
+    ["border-top-left-radius"] false => |d, s| { d.border_radii[0] = s.border_radii[0]; }
+    ["border-top-right-radius"] false => |d, s| { d.border_radii[1] = s.border_radii[1]; }
+    ["border-bottom-right-radius"] false => |d, s| { d.border_radii[2] = s.border_radii[2]; }
+    ["border-bottom-left-radius"] false => |d, s| { d.border_radii[3] = s.border_radii[3]; }
+    ["outline"] false => |d, s| { cp!(d, s; outline_width, outline_color, outline_style); }
+    ["outline-width"] false => |d, s| { cp!(d, s; outline_width); }
+    ["outline-color"] false => |d, s| { cp!(d, s; outline_color); }
+    ["outline-style"] false => |d, s| { cp!(d, s; outline_style); }
+    ["outline-offset"] false => |d, s| { cp!(d, s; outline_offset); }
+    ["box-shadow"] false => |d, s| { cp!(d, s; box_shadow); }
+    ["object-fit"] false => |d, s| { cp!(d, s; object_fit); }
+    ["object-position"] false => |d, s| { cp!(d, s; object_position); }
+    ["transform"] false => |d, s| { cp!(d, s; transform); }
+    ["transform-origin"] false => |d, s| { cp!(d, s; transform_origin); }
+    ["filter"] false => |d, s| { cp!(d, s; filter); }
+    ["backdrop-filter"] false => |d, s| { cp!(d, s; backdrop_filter); }
+    ["mix-blend-mode"] false => |d, s| { cp!(d, s; mix_blend_mode); }
+    ["background-blend-mode"] false => |d, s| { cp!(d, s; background_blend_mode); }
+    ["isolation"] false => |d, s| { cp!(d, s; isolation); }
+    ["clip-path"] false => |d, s| { cp!(d, s; clip_path); }
+    ["mask", "mask-image", "-webkit-mask-image"] false => |d, s| { cp!(d, s; mask_image, mask_gradient); }
+    ["accent-color"] false => |d, s| { cp!(d, s; accent_color); }
+    // 並べ方
+    ["flex-direction"] false => |d, s| { cp!(d, s; flex_direction); }
+    ["flex-wrap"] false => |d, s| { cp!(d, s; flex_wrap); }
+    ["flex-flow"] false => |d, s| { cp!(d, s; flex_direction, flex_wrap); }
+    ["justify-content"] false => |d, s| { cp!(d, s; justify_content); }
+    ["align-items"] false => |d, s| { cp!(d, s; align_items); }
+    ["align-self"] false => |d, s| { cp!(d, s; align_self); }
+    ["align-content"] false => |d, s| { cp!(d, s; align_content); }
+    ["justify-items"] false => |d, s| { cp!(d, s; justify_items); }
+    ["justify-self"] false => |d, s| { cp!(d, s; justify_self); }
+    ["gap", "grid-gap"] false => |d, s| { cp!(d, s; gap); }
+    ["row-gap", "grid-row-gap"] false => |d, s| { d.gap.0 = s.gap.0; }
+    ["flex-grow"] false => |d, s| { cp!(d, s; flex_grow); }
+    ["flex-shrink"] false => |d, s| { cp!(d, s; flex_shrink); }
+    ["flex-basis"] false => |d, s| { cp!(d, s; flex_basis); }
+    ["flex"] false => |d, s| { cp!(d, s; flex_grow, flex_shrink, flex_basis); }
+    ["order"] false => |d, s| { cp!(d, s; order); }
+    ["grid-template-columns"] false => |d, s| { cp!(d, s; grid_template_columns); }
+    ["grid-template-rows"] false => |d, s| { cp!(d, s; grid_template_rows); }
+    ["grid-auto-flow"] false => |d, s| { cp!(d, s; grid_auto_flow); }
+    ["grid-auto-columns"] false => |d, s| { cp!(d, s; grid_auto_columns); }
+    ["grid-auto-rows"] false => |d, s| { cp!(d, s; grid_auto_rows); }
+    ["table-layout"] false => |d, s| { cp!(d, s; table_layout); }
+}
+
+/// 表にあるプロパティなら、`kw` を `style` に当てて `true`。表に無いプロパティは何もせず `false`。
+/// `parent` は親の計算した値、`initial` は初期値のスタイル。`Revert` は呼ぶ側が UA の宣言に
+/// 置き換えるので、ここへ来たときは UA の宣言が無い場合で、`unset` と同じに扱う。
+pub(super) fn apply(
+    style: &mut ComputedStyle,
+    prop: &str,
+    kw: Wide,
+    parent: &ComputedStyle,
+    initial: &ComputedStyle,
+) -> bool {
+    let Some((inherited, copy)) = lookup(prop) else {
+        return false;
+    };
+    let from_parent = match kw {
+        Wide::Inherit => true,
+        Wide::Initial => false,
+        Wide::Unset | Wide::Revert => inherited,
+    };
+    copy(style, if from_parent { parent } else { initial });
+    true
+}
+
+/// `font-size` が `inherit`・`unset`（継ぐ）なら親の大きさ、`initial` なら初期の大きさ（`medium`）。
+pub(super) fn font_size(kw: Wide, parent_font_size: f32, medium: f32) -> f32 {
+    match kw {
+        Wide::Initial => medium,
+        _ => parent_font_size,
+    }
+}

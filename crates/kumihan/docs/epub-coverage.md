@@ -58,7 +58,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | 機能 | 状態 | 備考 |
 | --- | --- | --- |
 | 見出し・段落・リスト・引用・表 | 対応済み | colspan/rowspan、セル幅配分、罫線 |
-| ルビ（rt/rp、左ルビ） | 対応済み | `rb`/`rtc`も処理（第2注釈は本文・検索を汚さない）。`ruby-overhang: none`は注釈を親文字幅へ圧縮 |
+| ルビ（rt/rp、左ルビ） | 対応済み | `rb`/`rtc`も処理（第2注釈は本文・検索を汚さない）。`ruby-overhang: none`は注釈を親文字幅へ圧縮。親文字より長い読みは隣のかなに掛けて組み、漢字と隣の読みには掛けず、行頭と行末では行の外の字にも掛けない |
 | 脚注（noteref/footnote/aside） | 対応済み | ポップアップ用本文取得 |
 | 画像（img/image、picture内img） | 対応済み | alt保持、拡大支援、float回り込み。文字のある段落の中の、floatのない1行に収まる画像は、行の中の字と字の間に置く。`srcset`（w/x記述子）と`picture/source`選択に対応 |
 | インラインSVG・SVG内文字 | 対応済み | 入れ子含む。`<svg>` の中の `<image>` は、本の中の JPEG・PNG・GIF・WebP と `data:` の画像を描き、1 つの `<svg>` に 16 枚まで |
@@ -81,18 +81,19 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 
 | 機能 | 状態 | 備考 |
 | --- | --- | --- |
-| セレクタ・詳細度・継承・!important | 対応済み | 子孫・子・カンマ列挙 |
-| font-size/family/weight/style、@font-face | 対応済み | TTF/OTF/TTC/WOFF/WOFF2、面の選び分け。太字は本の字体の面を CSS の照合で選び、本の字体に太字が無く、システムや利用者の字体があるときだけ、その字体に太さ 700 で任せる |
+| セレクタ・詳細度・継承・!important | 対応済み | 子孫・子・カンマ列挙。`inherit` は親の値、`initial` は初期値、`unset` は継ぐプロパティなら `inherit`・継がないなら `initial`、`revert` は UA の値に戻り（`revert-layer` は `unset` と同じ）、キーワードを写す表に無いプロパティは初期値に戻る |
+| font-size/family/weight/style、@font-face | 対応済み | TTF/OTF/TTC/WOFF/WOFF2、面の選び分け。太字は本の字体の面を CSS の照合で選び、本の字体に太字が無く、システムや利用者の字体があるときだけ、その字体に太さ 700 で任せる。`px`・`pt` などの字の大きさには設定の字の大きさ ÷ 16 を掛け、`xx-small` から `xxx-large` は設定の字の大きさに対する割合で、`larger`・`smaller` は親の 1.2 倍と 1/1.2 倍で読み、`<big>` は `larger`、`<font size>` の 1〜7 は `x-small` から `xxx-large` として組む。プロパティの文法に合わない値の宣言は捨て、前の有効な宣言を残す。`html` と `:root` の規則は根の要素に効き、`rem` は根の要素の字の大きさ（設定の字の大きさに `html` の `font-size` を当てた値）になる |
 | color/background/border/padding/margin | 対応済み | ブロック方向マージン、ページまたぎ背景・枠線 |
-| text-align/indent、line-height、letter-spacing | 対応済み | 両端揃えは単語間隔・文字間調整 |
+| text-align/indent、line-height、letter-spacing | 対応済み | 両端揃えは単語間隔・文字間調整。本文の既定は両端揃えで、`line-height`・`text-indent`・`letter-spacing`・`word-spacing` の `px` や `pt` で書いた長さにも字の大きさと同じ倍率を掛ける |
 | writing-mode（本全体） | 対応済み | 縦横強制切替含む |
 | writing-mode（要素単位の切替） | 対応済み | ブロック単位の方向切替ボックスとインライン切替（縦書きスパン／横倒し） |
+| 縦書きの引用符 | 対応済み | `“”` は、字体が `vert` で縦用に替わる字形を持てばそれで、持たなければ `〝〟` の縦用の字形で、どちらも無ければ 90 度回して描き（本文の字と文字の位置は `“”` のまま）、`‘’` は 90 度回し、`text-orientation: upright` は回さずに立てる。 |
 | text-combine-upright（縦中横） | 対応済み | |
 | text-emphasis（圏点）、割注（class慣習） | 対応済み | |
 | float/clear、段組み | 対応済み | 縦横両方、段内float。文字のブロックのfloatは、すぐ後ろの兄弟のブロックが `overflow` を `visible` 以外にしているときだけ横に並べる（番号のラベルと本文の形）。範囲外は、後ろが `overflow: visible` の段落の回り込み、右と左のfloatの組み合わせ、floatの中のfloat、`shape-outside`、行内のfloat、段組み・表・flex・grid の中のfloat（いずれもfloatを使わず縦に積む普通のブロックと同じに組む） |
 | display:none、visibility、opacity | 対応済み | visibility:hiddenは空間を保持、collapseは詰める |
 | text-transform、small-caps | 対応済み | 小文字を縮小した大文字で組む（all-small-caps含む） |
-| white-space、word-break、hyphens | 対応済み | ハイフネーションは辞書なし保守規則＋ソフトハイフン |
+| white-space、word-break、hyphens | 対応済み | ハイフネーションは辞書なし保守規則＋ソフトハイフン。`pre` は改行で行を分け、1 行より長い語を字の間で折り返し、最初の行に本文の字下げを掛けず、`break-spaces` は `pre-wrap` と同じに読む |
 | vertical-align（super/sub） | 対応済み | sup/subのUA既定含む |
 | list-style-type | 対応済み | 十進・英字・ローマ・漢数字・かな等 |
 | page-break / break-before/after/inside | 対応済み | inside avoidは可能な範囲 |
@@ -175,7 +176,7 @@ EPUB CSSプロファイルと電子書籍で使われるCSSを棚卸しし、
 | background-image（内部参照・data URI）とsize/position/repeat | 対応済み | 外部URLは取得しない。data URIは64MiB上限 |
 | border-image、outline（offset含む）、border各辺・角丸各角 | 対応済み | border-imageは9スライス（slice割合・repeat/roundの辺タイル、中央は描かない）。border-image-width/outsetは未対応。破線・点線・二重線は近似描画 |
 | filter（blur/brightness/contrast/grayscale/sepia/opacity/drop-shadow等）、backdrop-filter、mix-blend-mode、mask、clip-path基本形、isolation | 対応済み | 切り抜き合成で実装。maskはグラデーション＋mask-image（輝度×アルファ、箱全体へ伸縮）。mask-size/repeat/position/mode・mask-border、文字へのmask-imageは未対応 |
-| テキスト（text-overflow、overflow-wrap、line-break、text-justify、text-align-last、hanging-punctuation、word-spacing、quotes、unicode-bidi、text-orientation） | 対応済み | hanging-punctuationは行末ぶら下げ（firstの行頭ぶら下げは未対応）。line-break: looseは小書き仮名・長音等の行頭を許容。text-spacing-trim（space-all/space-firstで約物詰め無効化）・text-autospace（no-autospace）和欧間隔・text-wrap（nowrap/balance/pretty）・tab-size・orphans/widows・initial-letter（字形拡大のみ、回り込みなし）に対応 |
+| テキスト（text-overflow、overflow-wrap、line-break、text-justify、text-align-last、hanging-punctuation、word-spacing、quotes、unicode-bidi、text-orientation） | 対応済み | hanging-punctuationは行末ぶら下げ（firstの行頭ぶら下げは未対応）。line-break: looseは小書き仮名・長音等の行頭を許容。text-spacing-trim（space-all/space-firstで約物詰め無効化）・text-autospace（no-autospace）和欧間隔・text-wrap（nowrap/balance/pretty）・tab-size・orphans/widows・initial-letter（字形拡大のみ、回り込みなし）に対応。`line-break`・`hanging-punctuation`・`text-align-last`・`white-space: nowrap`・`text-wrap`・`overflow-wrap` は飾りの無い段落にも効き、行頭禁則の表には `‼ ⁇ ⁈ ⁉ 〃 ゟ` とハイフン類が入っている。`text-orientation` の `upright`・`sideways`・`mixed` は縦書きの字の向きに使い、見出しは次のブロックの先頭の行と同じページに置く |
 | フォント（font-variant系、font-feature-settings、font-kerning、font-stretch、font-variation-settings、@font-feature-values） | 対応済み | featureはOpenTypeタグへ写像。variationは登録軸を写像、カスタム軸はcosmic-textに経路がなく落とす。@font-face unicode-range（範囲外はfont-family次候補へ）・font-display（同期読込のため全値block相当）・font-stretch記述子（解析のみ、面選択には未使用）に対応。font-familyは、先頭の字体が実行環境に無いとき、後ろの指定から最初にある字体か総称（serif・sans-serif・monospace）を使う。font-paletteの字形パレット選択は描画経路がなく未対応 |
 | ボックス（box-sizing、overflow切り抜き、aspect-ratio、padding各辺） | 対応済み | flex/grid・方向切替・通常ブロックすべて内側余白を適用 |
 | flex/grid細部（align-content、place-items、grid-area、grid-template-areas、auto-flow dense/column、明示配置） | 対応済み | |

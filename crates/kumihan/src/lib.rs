@@ -139,7 +139,11 @@ macro_rules! cfg_xml {
 #[cfg(feature = "aozora")]
 mod aozora;
 pub mod assist;
+#[cfg(test)]
+mod blank_line_tests;
 pub mod book;
+#[cfg(test)]
+mod break_style_tests;
 pub mod cache;
 pub mod cfi;
 mod color;
@@ -159,12 +163,20 @@ mod emphasis_tests;
 mod epub;
 mod error;
 pub mod fixed_layout;
+#[cfg(test)]
+mod font_size_tests;
 pub mod fonts;
 pub mod formats;
+#[cfg(test)]
+mod heading_break_tests;
 mod html;
 mod image;
+#[cfg(test)]
+mod justify_default_tests;
 #[cfg(feature = "kfx")]
 mod kfx;
+#[cfg(test)]
+mod kinsoku_table_tests;
 mod layout;
 pub mod lazy;
 mod location;
@@ -172,11 +184,21 @@ pub mod media_overlay;
 #[cfg(feature = "mobi")]
 mod mobi;
 pub mod notes;
+#[cfg(test)]
+mod orientation_tests;
 #[cfg(feature = "epub")]
 mod package;
 #[cfg(feature = "pdf")]
 mod pdf;
+#[cfg(test)]
+mod pre_newline_tests;
+#[cfg(test)]
+mod pre_wrap_tests;
 pub mod reading;
+#[cfg(test)]
+mod root_element_tests;
+#[cfg(test)]
+mod ruby_overhang_tests;
 pub mod search;
 mod session;
 #[cfg(test)]
@@ -217,6 +239,8 @@ mod text_decode;
 #[cfg(test)]
 mod text_float_tests;
 mod whitespace;
+#[cfg(test)]
+mod wide_keyword_tests;
 
 // The names a program needs first. Everything else is reached through its
 // module (`hayate_kumihan::reading::spread_layout`, `display::Gradient`, ...).
@@ -393,8 +417,15 @@ pub struct LayoutSettings {
     /// area is longer, the excess is added evenly to both
     /// inline-axis margins, centring the text block.
     pub max_line_length: Option<f32>,
-    /// Base font size in page units; CSS `font-size` in em/% resolves against
-    /// this. The default is 21.
+    /// Base font size in page units. It is the CSS `medium`: `em` and `%`
+    /// resolve against it, the keywords `xx-small` to `xxx-large` are
+    /// fractions of it, and `larger`/`smaller` follow the parent. Lengths a
+    /// book writes in absolute units for the size of letters (`font-size`,
+    /// `line-height`, `text-indent`, `letter-spacing` and `word-spacing`, in
+    /// `px`, `pt` and so on) are multiplied by this value divided by 16, so a
+    /// book that asks for `16px` gets exactly this size. Margins, widths,
+    /// borders and images are not scaled. Fixed-layout pages ignore it and
+    /// set text at 16 in the declared page. The default is 21.
     pub font_size: f32,
     /// Font family name. The default is `Noto Serif CJK JP`; where no font of the name is installed, the engine falls back to another font, and the page breaks then differ from a machine that has it.
     pub font_family: String,
@@ -5191,11 +5222,13 @@ mod fuzz_tests {
             let sheet = css::StyleSheet::parse(&css);
             let ctx = css::ResolveContext {
                 root_font_size: 42.0,
+                rem_font_size: 42.0,
                 page_width: 1200.0,
                 page_height: 1600.0,
                 font_size_cap: 1600.0,
                 line_height: 1.8,
                 root_line_height: 1.8,
+                abs_scale: 1.0,
             };
             for block in &parsed.blocks {
                 let _ = sheet.resolve_path(&block.path, &ctx);

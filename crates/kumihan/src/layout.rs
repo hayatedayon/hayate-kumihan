@@ -20,8 +20,8 @@ use crate::css::{
     CaptionSide, Clear, ComputedStyle, DecorationStyle, Display, ElementWritingMode, EmptyCells,
     FlexDirection, Float, FontKerning, FontVariantPosition, ItemAlignment, JustifyContent,
     LineBreak, LineStyle, ObjectFit, Overflow, PageParity, Position, ResolveContext, RubyOverhang,
-    StyleSheet, TableLayout, TextAlign, TextAutospace, TextOverflow, TextSpacingTrim, TextWrap,
-    TrackSize, TransformFn,
+    StyleSheet, TableLayout, TextAlign, TextAutospace, TextOrientation, TextOverflow,
+    TextSpacingTrim, TextWrap, TrackSize, TransformFn,
 };
 use crate::display::{
     ClipPath, DisplayEffects, DisplayItem, FilterFn, GlyphPlacement, Gradient, ImageHandle,
@@ -40,6 +40,7 @@ mod image_decode;
 mod math;
 mod shaper;
 mod svg;
+mod vertical_orientation;
 #[cfg(test)]
 use crate::display::DecodedImage;
 #[cfg(test)]
@@ -127,6 +128,8 @@ struct Glyph {
     char_len: u16,
     ch: char,
     annotation: bool,
+    /// 縦組みの `“”` で、字体が縦用の字形も `〝〟` の縦用の字形も持たないので、字を 90 度回して描く。
+    turned: bool,
     /// Shared decorations for the whole shaped run (shadow /
     /// transform / clip / filter / mask); `None` when plain, so
     /// cloning a glyph for line breaking stays cheap.
@@ -135,6 +138,10 @@ struct Glyph {
 }
 
 impl Glyph {
+    /// 縦組みで字を 90 度回して描くか。
+    fn rotated_in_vertical(&self) -> bool {
+        self.turned || rotate_in_vertical(self.ch)
+    }
     fn link(&self) -> Option<&Arc<str>> {
         self.deco.as_deref().and_then(|d| d.link.as_ref())
     }
@@ -183,6 +190,10 @@ enum Item {
         /// `ruby-overhang: none` forbids hanging into the
         /// neighbouring characters.
         overhang: bool,
+        /// How far the reading may hang over the character before and
+        /// after the base (kana and punctuation only), in px. Set by
+        /// `settle_ruby_hang` once the neighbours are known.
+        hang: [f32; 2],
     },
     /// 縦中横: glyphs set horizontally inside one cell of `cell` px.
     Tcy {
@@ -278,7 +289,12 @@ impl Item {
     fn advance(&self) -> f32 {
         match self {
             Item::Glyph(g) => g.advance,
-            Item::Ruby { base, .. } => base.iter().map(|g| g.advance).sum(),
+            Item::Ruby { base, rt, hang, .. } => {
+                let span: f32 = base.iter().map(|g| g.advance).sum();
+                let rt_total: f32 = rt.iter().map(|g| g.advance).sum();
+                let (before, after) = ruby_padding(span, rt_total, *hang);
+                before + span + after
+            }
             Item::Tcy { cell, .. } => *cell,
             Item::Sideways(glyphs) => glyphs.iter().map(|g| g.advance).sum(),
             Item::VerticalRun(glyphs) => glyphs.iter().map(|g| g.font_size).fold(0.0, f32::max),
@@ -405,6 +421,8 @@ enum Segment {
         radius: f32,
         /// `break-inside: avoid`.
         break_inside_avoid: bool,
+        /// `break-after: avoid`: keep this block with the start of the next one.
+        break_after_avoid: bool,
         /// `orphans` / `widows` for this block.
         orphans: usize,
         widows: usize,
@@ -418,6 +436,8 @@ enum Segment {
         /// the block itself): padding, gradient, shadow,
         /// position, transform, overflow, counters, ...
         box_style: Option<Box<ComputedStyle>>,
+        /// 行分けの指定。箱の飾りが無い段落にも付く。
+        break_style: BreakStyle,
         /// `::first-line` style, when a rule sets it.
         first_line: Option<Box<ComputedStyle>>,
         /// 文字のブロックの float（ラベルの箱）か、その後ろに並べる箱の区間であることの印。
@@ -463,13 +483,15 @@ fn debug_rss(stage: &str) {
 
 /// Characters that must not start a column/row （行頭禁則）.
 /// JIS X 4051 based: closing punctuation/brackets, small kana,
-/// prolonged-sound and iteration marks, middle dot, percent and
-/// degree signs, halfwidth forms included.
+/// prolonged-sound and iteration marks, hyphens, 連続する感嘆符・疑問符
+/// （`‼ ⁇ ⁈ ⁉`）, middle dot, percent and degree signs, halfwidth
+/// forms included.
 fn head_prohibited(c: char) -> bool {
     matches!(
         c,
         // 句読点・中点・疑問符/感嘆符
         '、' | '。' | '，' | '．' | '・' | '：' | '；' | '！' | '？'
+        | '\u{203c}' | '\u{2047}' | '\u{2048}' | '\u{2049}'
         // 閉じ括弧類
         | '）' | '〕' | '］' | '｝' | '〉' | '》' | '」' | '』' | '】'
         | '〙' | '〗' | '〟' | ')' | ']' | '}'
@@ -480,7 +502,9 @@ fn head_prohibited(c: char) -> bool {
         | 'ｧ' | 'ｨ' | 'ｩ' | 'ｪ' | 'ｫ' | 'ｯ' | 'ｬ' | 'ｭ' | 'ｮ'
         // 長音・繰り返し・波ダッシュ・三点リーダ
         | 'ー' | '々' | '〻' | 'ゝ' | 'ゞ' | 'ヽ' | 'ヾ' | '～' | '〜'
-        | '‥' | '…' | '―'
+        | '〃' | 'ゟ' | '‥' | '…' | '―'
+        // ハイフン類（ハイフン・エヌダッシュ・二重ハイフン）
+        | '\u{2010}' | '\u{2013}' | '\u{30a0}'
         // 単位・記号の後置
         | '％' | '‰' | '℃' | '°' | '%' | ',' | '.' | ':' | ';' | '!' | '?'
         // 欧文の閉じ引用符
@@ -507,6 +531,10 @@ fn head_prohibited_loose(c: char) -> bool {
             | '；'
             | '！'
             | '？'
+            | '\u{203c}'
+            | '\u{2047}'
+            | '\u{2048}'
+            | '\u{2049}'
             | '）'
             | '〕'
             | '］'
@@ -581,11 +609,20 @@ fn tcy_applies(text: &str, max_digits: Option<u8>) -> bool {
     }
 }
 
-/// Glyphs drawn rotated 90 degrees clockwise in vertical text.
-/// CJK brackets/punctuation get vertical forms from the font's `vert`
-/// feature, so only sideways Latin/ASCII remains here.
+/// 縦組みの `mixed` で横倒しにする字。UAX #50 の `R`（ラテン・ギリシャ・キリル・ヘブライ・アラビアの字、
+/// 矢印など）で、`U`・`Tu`・`Tr`（和文、縦書き用の字形を持つ括弧・句読点など）は立てる。
+/// 一般句読点（ダッシュ・引用符・リーダー・省略符号。U+2010〜2027）は R だが、和文の字体が縦書き用の
+/// 字形（`vert`）を持つので、今までどおり立てる。ただし、片引用符（`‘’`）は縦組みの字形が無いので
+/// 横倒しにする。二重引用符（`“”`）は立てるが、字体が縦用の字形も `〝〟` の縦用の字形も持たなければ、
+/// 字形を引く所で `Glyph::turned` を立てて横倒しにする。ASCII の記号は今までどおり横倒し。
 fn rotate_in_vertical(c: char) -> bool {
-    c.is_ascii_graphic()
+    if c.is_ascii() {
+        return c.is_ascii_graphic();
+    }
+    if matches!(c, '\u{2018}' | '\u{2019}') {
+        return true;
+    }
+    !matches!(u32::from(c), 0x2010..=0x2027) && vertical_orientation::is_rotated(c)
 }
 
 /// How a text run is shaped: family, weight, slant, color.
@@ -640,6 +677,9 @@ struct RunStyle {
     /// Generated content (::before/::after/marker): glyphs are
     /// annotations so they never pollute char ranges/search.
     annotation: bool,
+    /// `text-orientation`。縦組みの本文で、ラテン文字・数字・和文をどの向きに置くか。
+    /// 向きの決め方は `push_vertical_text` の 1 か所にまとめる。
+    text_orientation: TextOrientation,
 }
 
 /// How many `font-family` entries after the first are kept to look for an
@@ -782,6 +822,7 @@ impl RunStyle {
             font_features: effective_font_features(style),
             font_stretch,
             annotation: false,
+            text_orientation: style.text_orientation.unwrap_or(TextOrientation::Mixed),
         }
     }
 }
@@ -1004,7 +1045,60 @@ fn push_spaced(items: &mut Vec<Item>, item: Item, size: f32, vertical: bool, aut
     items.push(item);
 }
 
-/// Split vertical text into items, combining 1-2 digit runs as 縦中横.
+/// `text-orientation: upright` の本文。ASCII の字と数字は、1 字ずつ 1 字分の枠の中央に立て、
+/// ほかの字は今までどおり縦書き用の字形で並べる。
+fn push_upright_text(
+    shaper: &mut Shaper,
+    text: &str,
+    size: f32,
+    style: &RunStyle,
+    base_offset: usize,
+    items: &mut Vec<Item>,
+) {
+    let mut run = String::new();
+    let mut run_offset = base_offset;
+    let mut consumed = 0usize;
+    let flush =
+        |shaper: &mut Shaper, run: &mut String, run_offset: usize, items: &mut Vec<Item>| {
+            if !run.is_empty() {
+                for mut g in shaper.shape(run, size, true, style, run_offset) {
+                    // `upright` は、字体が縦用の字形を持たない `“”` も回さずに立てる。
+                    g.turned = false;
+                    match g.ch {
+                        ' ' => items.push(Item::Space(size * 0.3)),
+                        '\u{3000}' => items.push(Item::Space(size)),
+                        _ => items.push(Item::Glyph(g)),
+                    }
+                }
+                run.clear();
+            }
+        };
+    for c in text.chars() {
+        if rotate_in_vertical(c) {
+            flush(shaper, &mut run, run_offset, items);
+            let mut buf = [0u8; 4];
+            items.push(shaper.shape_tcy(
+                c.encode_utf8(&mut buf),
+                size,
+                style,
+                base_offset + consumed,
+            ));
+        } else {
+            if run.is_empty() {
+                run_offset = base_offset + consumed;
+            }
+            run.push(c);
+        }
+        consumed += 1;
+    }
+    flush(shaper, &mut run, run_offset, items);
+}
+
+/// 縦組みの本文を項目に分ける。`text-orientation` による字の向きの決め方は、ここ 1 か所にある。
+/// - `mixed`（既定）: 数字 1〜2 桁を縦中横、3 桁以上を横倒しの語、ラテン文字などの ASCII の記号を
+///   1 字ずつ横倒し、和文を立てる。
+/// - `upright`: ASCII の字と数字も 1 字ずつ立てる（縦中横にはしない）。
+/// - `sideways`: 和文も含めて、全部の字を横倒しにする（縦書き用の字形は使わない）。
 fn push_vertical_text(
     shaper: &mut Shaper,
     text: &str,
@@ -1013,6 +1107,23 @@ fn push_vertical_text(
     base_offset: usize,
     items: &mut Vec<Item>,
 ) {
+    match style.text_orientation {
+        TextOrientation::Sideways => {
+            for g in shaper.shape(text, size, false, style, base_offset) {
+                match g.ch {
+                    ' ' => items.push(Item::Space(size * 0.3)),
+                    '\u{3000}' => items.push(Item::Space(size)),
+                    _ => items.push(Item::Sideways(vec![g])),
+                }
+            }
+            return;
+        }
+        TextOrientation::Upright => {
+            push_upright_text(shaper, text, size, style, base_offset, items);
+            return;
+        }
+        TextOrientation::Mixed | TextOrientation::Other => {}
+    }
     let mut run = String::new();
     let mut run_offset = base_offset;
     let mut consumed = 0usize;
@@ -1112,6 +1223,40 @@ fn next_text_char(rest: &[Inline]) -> whitespace::Next {
 /// その字に隣り合う欧文の引用符・改行できない空白（`is_word_joiner`）は、切れない 1 つの語の項目にまとめ、
 /// 行は空白のところで切れて、語の途中（`Mä|dchen`・`прив|ет`・`don|’t`）では切れない。
 /// 整形は先に run 全体で行い、カーニングと合字を保つ。語にまとめるのは、そのあとの字の種類による。
+/// 空白の処理の結果を改行で分け、改行だけの [`whitespace::Run`] に直す（`pre` 系の `white-space` 用）。
+///
+/// 改行は位置を 1 字進める（今までの数え方のまま）ので、後ろの断片の `offset` はそれを含む。
+fn split_runs_at_newlines(runs: Vec<whitespace::Run>) -> Vec<whitespace::Run> {
+    let mut out = Vec::with_capacity(runs.len());
+    for run in runs {
+        if !run.text.contains('\n') {
+            out.push(run);
+            continue;
+        }
+        let total = run.text.split('\n').count();
+        let mut offset = run.offset;
+        for (i, piece) in run.text.split('\n').enumerate() {
+            if !piece.is_empty() {
+                out.push(whitespace::Run {
+                    text: piece.to_string(),
+                    offset,
+                    synth_tail: run.synth_tail && i + 1 == total,
+                });
+                offset += piece.chars().count();
+            }
+            if i + 1 < total {
+                out.push(whitespace::Run {
+                    text: "\n".to_string(),
+                    offset,
+                    synth_tail: false,
+                });
+                offset += 1;
+            }
+        }
+    }
+    out
+}
+
 fn push_horizontal_text(
     shaper: &mut Shaper,
     text: &str,
@@ -2950,6 +3095,12 @@ fn chapter_segments(
     line: LineExtent,
 ) -> Vec<Segment> {
     let mut segments = Vec::new();
+    // `rem` は根の要素（`html`）の字の大きさ。章ごとに根の要素の属性が違うので、章の最初の経路から決める。
+    let rooted_ctx = blocks
+        .first()
+        .and_then(|b| b.path.first())
+        .map(|root| css.with_root_rem(root, resolve_ctx));
+    let resolve_ctx = rooted_ctx.as_ref().unwrap_or(resolve_ctx);
     // 計算済みスタイルは Rc で共有し、ヒット時のパス複製と構造体複製を避ける。
     let mut style_cache = StyleCache::new();
     let root_default = std::rc::Rc::new(ComputedStyle {
@@ -3023,11 +3174,12 @@ fn chapter_segments(
         }
         let mut items: Vec<Item> = Vec::new();
         // Default first-line indent: 1em for body text, none for
-        // headings, unless CSS sets text-indent (inherited value
-        // counts as set when non-zero).
+        // headings and preformatted text, unless CSS sets text-indent
+        // (inherited value counts as set when non-zero).
         let indent = if let Some(px) = block_style.text_indent {
             px
-        } else if block.is_heading() || block.tag == "tr" || block.tag == "hr" {
+        } else if block.is_heading() || block.tag == "tr" || block.tag == "hr" || block.tag == "pre"
+        {
             0.0
         } else {
             block_style.font_size
@@ -3239,10 +3391,26 @@ fn chapter_segments(
             (want_vertical != vertical).then_some(want_vertical)
         });
         let mut flushed = 0usize;
+        // A block of only no-break or ideographic spaces (and `<br/>`) is a blank line. In
+        // vertical text those spaces are `Item::Space`, which has no glyph to make it count.
+        let blank_text_block = block
+            .inlines
+            .iter()
+            .any(|i| matches!(i, Inline::Text { .. }))
+            && block.inlines.iter().all(|i| match i {
+                Inline::Text { text, .. } => text
+                    .chars()
+                    .all(|c| c.is_ascii_whitespace() || matches!(c, '\u{a0}' | '\u{3000}')),
+                Inline::Break { .. } => true,
+                _ => false,
+            });
+        // その空白は字を数えない（位置は次の字に寄せてあるので、字形も長さを持たない）。
+        let positionless_blank = crate::html::is_blank_line_block(&block.inlines);
         let mut flush_text = |segments: &mut Vec<Segment>, items: &mut Vec<Item>| {
+            settle_ruby_hang(items);
             // Indent/margin alone (e.g. before a floated image)
             // must not consume a column.
-            let meaningful = items.iter().any(|i| {
+            let has_text = items.iter().any(|i| {
                 matches!(
                     i,
                     Item::Glyph(_)
@@ -3255,6 +3423,18 @@ fn chapter_segments(
                         | Item::Rule { .. }
                 )
             });
+            // In vertical text a no-break or ideographic space is an `Item::Space`, which has no
+            // glyph to make the line count: a block of only those gets a forced break instead.
+            if !has_text && blank_text_block && items.iter().any(|i| matches!(i, Item::Space(_))) {
+                if let Some(last) = items.len().checked_sub(1) {
+                    items.insert(last, Item::Break);
+                }
+            }
+            // A forced break (`<br/>`) before the block's closing break is a blank line of its own.
+            let meaningful = has_text
+                || items
+                    .split_last()
+                    .is_some_and(|(_, rest)| rest.iter().any(|i| matches!(i, Item::Break)));
             if meaningful {
                 segments.push(Segment::Text {
                     items: std::mem::take(items),
@@ -3266,6 +3446,7 @@ fn chapter_segments(
                         match block_style.text_align {
                             TextAlign::Start if !vertical => TextAlign::End,
                             TextAlign::End if !vertical => TextAlign::Start,
+                            TextAlign::Justify if !vertical => TextAlign::JustifyLastEnd,
                             other => other,
                         }
                     } else {
@@ -3291,6 +3472,7 @@ fn chapter_segments(
                     heading: block.is_heading(),
                     radius: block_radius,
                     break_inside_avoid: block_style.break_inside_avoid,
+                    break_after_avoid: block_style.break_after_avoid,
                     orphans: block_style.orphans,
                     widows: block_style.widows,
                     container: container_tag.clone().map(|mut tag| {
@@ -3301,6 +3483,7 @@ fn chapter_segments(
                     }),
                     writing_override,
                     box_style: box_style.clone(),
+                    break_style: BreakStyle::of(&block_style),
                     first_line: first_line_style.clone(),
                     text_float: None,
                 });
@@ -3561,7 +3744,23 @@ fn chapter_segments(
                         };
                         whitespace::process(text, mode, tab_width, &mut ws_carry, next_hint)
                     };
+                    // `pre` 系では本文の改行を行の区切りにする。字の位置の番号は、改行を 1 字と数える今のままにする。
+                    let keeps_newlines = matches!(
+                        style.white_space,
+                        crate::css::WhiteSpace::Pre
+                            | crate::css::WhiteSpace::PreWrap
+                            | crate::css::WhiteSpace::PreLine
+                    );
+                    let ws_runs = if keeps_newlines {
+                        split_runs_at_newlines(ws_runs)
+                    } else {
+                        ws_runs
+                    };
                     for ws_run in ws_runs {
+                        if keeps_newlines && ws_run.text == "\n" {
+                            items.push(Item::Break);
+                            continue;
+                        }
                         let raw = if style.white_space == crate::css::WhiteSpace::Nowrap {
                             ws_run.text.replace(' ', "\u{00a0}")
                         } else {
@@ -3730,6 +3929,13 @@ fn chapter_segments(
                                 &mut items,
                             );
                         }
+                        if positionless_blank {
+                            for item in &mut items[items_before..] {
+                                if let Item::Glyph(g) = item {
+                                    g.char_len = 0;
+                                }
+                            }
+                        }
                         if ws_run.synth_tail && !vertical {
                             // 改行やタブから足した空白は、本文の位置を持たない。
                             if let Some(Item::Glyph(g)) = items[items_before..].last_mut() {
@@ -3774,6 +3980,7 @@ fn chapter_segments(
                         rt: rt_glyphs,
                         left: style.ruby_under,
                         overhang: style.ruby_overhang != RubyOverhang::None,
+                        hang: [0.0; 2],
                     });
                 }
                 Inline::Math {
@@ -4118,6 +4325,55 @@ struct Line {
     align: TextAlign,
 }
 
+/// 行分けに効く指定。箱の飾りの有無によらず、どの段落にも渡す（飾りの箱を作らずに済ませる小さな値）。
+#[derive(Debug, Clone, Copy)]
+struct BreakStyle {
+    /// `line-break`。
+    line_break: LineBreak,
+    /// `hanging-punctuation`。
+    hanging: bool,
+    /// `text-align-last`。
+    align_last: Option<TextAlign>,
+    /// `white-space: nowrap` / `pre`、`text-wrap: nowrap`: 行を折り返さない。
+    nowrap: bool,
+    /// `white-space: pre-wrap`・`overflow-wrap: break-word` / `anywhere`: 1 行より長い語を字の間で分ける。
+    break_long_words: bool,
+    /// `text-wrap`。
+    wrap: TextWrap,
+}
+
+impl Default for BreakStyle {
+    fn default() -> Self {
+        Self {
+            line_break: LineBreak::Normal,
+            hanging: false,
+            align_last: None,
+            nowrap: false,
+            break_long_words: false,
+            wrap: TextWrap::Wrap,
+        }
+    }
+}
+
+impl BreakStyle {
+    fn of(style: &ComputedStyle) -> Self {
+        use crate::css::{OverflowWrap, WhiteSpace};
+        Self {
+            line_break: style.line_break,
+            hanging: style.hanging_punctuation,
+            align_last: style.text_align_last,
+            nowrap: matches!(style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre)
+                || style.text_wrap == TextWrap::Nowrap,
+            break_long_words: style.white_space == WhiteSpace::PreWrap
+                || matches!(
+                    style.overflow_wrap,
+                    OverflowWrap::BreakWord | OverflowWrap::Anywhere
+                ),
+            wrap: style.text_wrap,
+        }
+    }
+}
+
 /// Incremental line breaker: yields one column/row at a time so the
 /// caller can vary `max_len` per line (float wrap-around).
 struct LineBreaker<'a> {
@@ -4134,6 +4390,26 @@ struct LineBreaker<'a> {
     align_last: Option<TextAlign>,
     /// `white-space: nowrap` / `pre`: no soft breaks.
     nowrap: bool,
+    /// `white-space: pre-wrap`: a word wider than a whole line is
+    /// split between its glyphs instead of running past the line end.
+    break_long_words: bool,
+    /// 今の行の長さ（`finish` が、行の端のルビを直したあとの長さを確かめるのに使う）。
+    max_len: f32,
+}
+
+/// Split a word after the last glyph that fits in `room`, keeping at least one
+/// glyph in the head so the split always makes progress.
+fn split_word(glyphs: &[Glyph], room: f32) -> (Vec<Glyph>, Vec<Glyph>) {
+    let mut used = 0.0;
+    let mut fit = 0;
+    for g in glyphs {
+        if fit > 0 && used + g.advance > room {
+            break;
+        }
+        used += g.advance;
+        fit += 1;
+    }
+    (glyphs[..fit].to_vec(), glyphs[fit..].to_vec())
 }
 
 /// Drop trailing space items from a finished line (they would
@@ -4164,26 +4440,93 @@ impl<'a> LineBreaker<'a> {
             hanging: false,
             align_last: None,
             nowrap: false,
+            break_long_words: false,
+            max_len: f32::INFINITY,
         }
     }
 
-    fn with_style(items: &'a [Item], align: TextAlign, style: Option<&ComputedStyle>) -> Self {
+    fn with_style(items: &'a [Item], align: TextAlign, style: &BreakStyle) -> Self {
         let mut breaker = Self::with_align(items, align);
-        if let Some(style) = style {
-            breaker.line_break = style.line_break;
-            breaker.hanging = style.hanging_punctuation;
-            breaker.align_last = style.text_align_last;
-            breaker.nowrap = matches!(
-                style.white_space,
-                crate::css::WhiteSpace::Nowrap | crate::css::WhiteSpace::Pre
-            ) || style.text_wrap == TextWrap::Nowrap;
-        }
+        breaker.line_break = style.line_break;
+        breaker.hanging = style.hanging;
+        breaker.align_last = style.align_last;
+        breaker.nowrap = style.nowrap;
+        breaker.break_long_words = style.break_long_words;
         breaker
     }
 
-    fn finish(&mut self, items: Vec<Item>, ends_paragraph: bool) -> Line {
+    /// 行の端のルビが、行の外の隣の字へ掛からないようにする。行頭のルビは前の字へ、行末のルビは
+    /// 次の字へ掛けず、その側は親文字の外に空けておく。行末で空きが足りなくなるときは、そのルビを
+    /// 次の行へ送る（行の先頭では、前の字に掛けない形で組み直される）。
+    fn settle_line_edges(&mut self, items: &mut Vec<Item>) {
+        let first = items
+            .iter()
+            .position(|i| !matches!(i, Item::Indent(_) | Item::Space(_)));
+        if let Some(Item::Ruby { hang, .. }) = first.and_then(|i| items.get_mut(i)) {
+            hang[0] = 0.0;
+        }
+        let last = items.len().checked_sub(1);
+        let Some(Item::Ruby { hang, .. }) = last.and_then(|i| items.get(i)) else {
+            return;
+        };
+        if hang[1] <= 0.0 {
+            return;
+        }
+        let Some(Item::Ruby {
+            base,
+            rt,
+            left,
+            overhang,
+            hang,
+        }) = items.pop()
+        else {
+            return;
+        };
+        let freed = Item::Ruby {
+            base,
+            rt,
+            left,
+            overhang,
+            hang: [hang[0], 0.0],
+        };
+        let width: f32 = items.iter().map(|i| i.advance()).sum::<f32>() + freed.advance();
+        let meaningful = items
+            .iter()
+            .filter(|i| !matches!(i, Item::Indent(_) | Item::Space(_)))
+            .count();
+        if width > self.max_len + 0.01 && meaningful > 0 {
+            // 掛けていた分を空けると行に入らない。ルビを次の行の頭に送る（掛ける側は元のまま）。
+            if let Item::Ruby {
+                base,
+                rt,
+                left,
+                overhang,
+                ..
+            } = freed
+            {
+                self.carry.insert(
+                    0,
+                    Item::Ruby {
+                        base,
+                        rt,
+                        left,
+                        overhang,
+                        hang,
+                    },
+                );
+            }
+        } else {
+            items.push(freed);
+        }
+    }
+
+    fn finish(&mut self, mut items: Vec<Item>, ends_paragraph: bool) -> Line {
+        self.settle_line_edges(&mut items);
         let align = if ends_paragraph {
-            self.align_last.unwrap_or(self.align)
+            self.align_last.unwrap_or(match self.align {
+                TextAlign::JustifyLastEnd => TextAlign::End,
+                other => other,
+            })
         } else {
             self.align
         };
@@ -4199,8 +4542,17 @@ impl<'a> LineBreaker<'a> {
     }
 
     fn next_line(&mut self, max_len: f32) -> Option<Line> {
+        self.max_len = max_len;
         let mut line: Vec<Item> = std::mem::take(&mut self.carry);
         let mut used: f32 = line.iter().map(|i| i.advance()).sum();
+        if self.break_long_words && !self.nowrap && used > max_len {
+            // The rest of a word split on the previous line is still wider than a line.
+            if let [Item::Sideways(glyphs)] = line.as_slice() {
+                let (head, tail) = split_word(glyphs, max_len);
+                self.carry = vec![Item::Sideways(tail)];
+                return Some(self.finish(vec![Item::Sideways(head)], false));
+            }
+        }
         while self.pos < self.items.len() {
             let item = &self.items[self.pos];
             match item {
@@ -4218,8 +4570,11 @@ impl<'a> LineBreaker<'a> {
                     continue;
                 }
                 Item::Break => {
+                    // A forced break ends the line it is on, also an empty one:
+                    // `<br/><br/>` and `<p><br/></p>` leave a blank line. The last break
+                    // of the items only closes the block, so it adds no empty line.
                     self.pos += 1;
-                    if !line.is_empty() {
+                    if !line.is_empty() || self.pos < self.items.len() {
                         return Some(self.finish(line, true));
                     }
                     continue;
@@ -4239,7 +4594,46 @@ impl<'a> LineBreaker<'a> {
                 }
                 _ => {}
             }
+            // 行頭のルビは、前の行の字へ掛けない（その側は親文字の外に空ける）。
+            let unhung;
+            let item = match item {
+                Item::Ruby {
+                    base,
+                    rt,
+                    left,
+                    overhang,
+                    hang,
+                } if hang[0] > 0.0
+                    && line
+                        .iter()
+                        .all(|i| matches!(i, Item::Indent(_) | Item::Space(_))) =>
+                {
+                    unhung = Item::Ruby {
+                        base: base.clone(),
+                        rt: rt.clone(),
+                        left: *left,
+                        overhang: *overhang,
+                        hang: [0.0, hang[1]],
+                    };
+                    &unhung
+                }
+                _ => item,
+            };
             let adv = item.advance();
+            if self.break_long_words && !self.nowrap && adv > max_len {
+                if let Item::Sideways(glyphs) = item {
+                    if line
+                        .iter()
+                        .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)))
+                    {
+                        let (head, tail) = split_word(glyphs, max_len - used);
+                        line.push(Item::Sideways(head));
+                        self.pos += 1;
+                        self.carry = vec![Item::Sideways(tail)];
+                        return Some(self.finish(line, false));
+                    }
+                }
+            }
             if !self.nowrap && used + adv > max_len && !line.is_empty() {
                 // Hyphenation: the current item is the next chunk
                 // of a long word already partly on this line. Break
@@ -4282,6 +4676,7 @@ impl<'a> LineBreaker<'a> {
                     rt,
                     left,
                     overhang,
+                    hang,
                 } = item
                 {
                     if base.len() >= 2 {
@@ -4298,12 +4693,14 @@ impl<'a> LineBreaker<'a> {
                                 rt: rt[..rt_fit.min(rt.len())].to_vec(),
                                 left: *left,
                                 overhang: *overhang,
+                                hang: [hang[0], 0.0],
                             };
                             let tail = Item::Ruby {
                                 base: base[fit..].to_vec(),
                                 rt: rt[rt_fit.min(rt.len())..].to_vec(),
                                 left: *left,
                                 overhang: *overhang,
+                                hang: [0.0, hang[1]],
                             };
                             line.push(head);
                             self.pos += 1;
@@ -4450,7 +4847,7 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Vec<f32>,
         TextAlign::Start => (0.0, zero, 0.0),
         TextAlign::End => (slack, zero, 0.0),
         TextAlign::Center => (slack / 2.0, zero, 0.0),
-        TextAlign::Justify => {
+        TextAlign::Justify | TextAlign::JustifyLastEnd => {
             if line.ends_paragraph || line.items.len() < 2 || len < max_len * 0.5 {
                 (0.0, zero, 0.0)
             } else {
@@ -4531,18 +4928,72 @@ fn line_cross_advance(line: &Line, pitch: f32) -> f32 {
     pitch.max(line_max_font(line) * 1.35)
 }
 
-/// Ruby reading step along the base span. Readings shorter
-/// than the base spread evenly over it; longer readings may
-/// overhang the neighbouring characters by at most half a
-/// base character on each side (JIS X 4051 ruby overhang),
-/// compressing the step beyond that instead of colliding
-/// with the text before/after.
-fn ruby_step(span: f32, rt_total: f32, count: usize, base_size: f32, overhang: bool) -> f32 {
+/// Ruby reading step along the base span. A reading no longer than
+/// the base spreads evenly over it (mono / group ruby). A longer one
+/// keeps its natural step: the item grows by `ruby_padding` instead of
+/// compressing the reading or laying it over the neighbours.
+fn ruby_step(span: f32, rt_total: f32, count: usize) -> f32 {
     let n = count.max(1) as f32;
-    if rt_total <= span || !overhang {
+    if rt_total <= span {
         span / n
     } else {
-        (rt_total.min(span + base_size)) / n
+        rt_total / n
+    }
+}
+
+/// Space added before and after a ruby base whose reading is longer
+/// than the base. The excess splits evenly on both sides; the part of
+/// each half that fits in `hang` (the neighbouring kana or
+/// punctuation) is not added, because the reading hangs over it.
+fn ruby_padding(span: f32, rt_total: f32, hang: [f32; 2]) -> (f32, f32) {
+    let half = ((rt_total - span) / 2.0).max(0.0);
+    (half - hang[0].min(half), half - hang[1].min(half))
+}
+
+/// A character a ruby reading may hang over: kana and the
+/// punctuation of the Japanese text around it. Kanji, and the readings
+/// of other ruby, are never covered.
+fn ruby_hang_char(c: char) -> bool {
+    matches!(c,
+        '\u{3041}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}' | '\u{FF66}'..='\u{FF9F}'
+        | '\u{3001}'..='\u{3003}' | '\u{3008}'..='\u{3011}' | '\u{3014}'..='\u{301F}'
+        | '\u{FF01}'..='\u{FF0F}' | '\u{FF1A}'..='\u{FF1F}')
+}
+
+/// Decide, for every ruby whose reading is longer than its base, how
+/// far it may hang over the item before and after. Only an adjacent
+/// kana or punctuation glyph takes the hang, at most half the base size
+/// and half that glyph (so two readings never meet over one glyph).
+fn settle_ruby_hang(items: &mut [Item]) {
+    for i in 0..items.len() {
+        let Item::Ruby {
+            base,
+            rt,
+            overhang: true,
+            ..
+        } = &items[i]
+        else {
+            continue;
+        };
+        let span: f32 = base.iter().map(|g| g.advance).sum();
+        let rt_total: f32 = rt.iter().map(|g| g.advance).sum();
+        if rt_total <= span {
+            continue;
+        }
+        let limit = base.first().map_or(0.0, |g| g.font_size) / 2.0;
+        let room = |item: Option<&Item>| match item {
+            Some(Item::Glyph(g)) if !g.annotation && ruby_hang_char(g.ch) => {
+                limit.min(g.advance / 2.0)
+            }
+            _ => 0.0,
+        };
+        let hang = [
+            room(i.checked_sub(1).and_then(|j| items.get(j))),
+            room(items.get(i + 1)),
+        ];
+        if let Item::Ruby { hang: slot, .. } = &mut items[i] {
+            *slot = hang;
+        }
     }
 }
 
@@ -4811,7 +5262,7 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
                     y,
                     g.font_size,
                     g.advance,
-                    rotate_in_vertical(g.ch),
+                    g.rotated_in_vertical(),
                 ));
                 y += g.advance;
                 if g.ch == ' ' {
@@ -4822,10 +5273,14 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
                 base,
                 rt,
                 left,
-                overhang,
+                hang,
+                ..
             } => {
                 let span: f32 = base.iter().map(|g| g.advance).sum();
                 let base_size = base.first().map(|g| g.font_size).unwrap_or(0.0);
+                let rt_total: f32 = rt.iter().map(|g| g.advance).sum();
+                let (pad_before, pad_after) = ruby_padding(span, rt_total, *hang);
+                y += pad_before;
                 let mut by = y;
                 for g in base {
                     decorate(
@@ -4852,13 +5307,12 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
                         by,
                         g.font_size,
                         g.advance,
-                        rotate_in_vertical(g.ch),
+                        g.rotated_in_vertical(),
                     ));
                     by += g.advance;
                 }
-                let rt_total: f32 = rt.iter().map(|g| g.advance).sum();
                 let n = rt.len().max(1) as f32;
-                let step = ruby_step(span, rt_total, rt.len(), base_size, *overhang);
+                let step = ruby_step(span, rt_total, rt.len());
                 let start_y = y + (span - step * n) / 2.0;
                 let rt_size = rt.first().map(|g| g.font_size).unwrap_or(0.0);
                 let rt_x = if *left {
@@ -4874,10 +5328,10 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
                         gy,
                         g.font_size,
                         g.advance,
-                        rotate_in_vertical(g.ch),
+                        g.rotated_in_vertical(),
                     ));
                 }
-                y += span;
+                y += span + pad_after;
             }
             Item::Tcy { glyphs, cell } => {
                 let total: f32 = glyphs.iter().map(|g| g.advance).sum();
@@ -4950,7 +5404,7 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
                             ry,
                             g.font_size,
                             g.advance,
-                            rotate_in_vertical(g.ch),
+                            g.rotated_in_vertical(),
                         ));
                         ry += g.advance;
                     }
@@ -5055,7 +5509,7 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
                         y,
                         g.font_size,
                         g.advance,
-                        rotate_in_vertical(g.ch),
+                        g.rotated_in_vertical(),
                     ));
                     y += g.advance;
                 }
@@ -5132,10 +5586,14 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, margin: f32, pitch: f32, m
                 base,
                 rt,
                 left,
-                overhang,
+                hang,
+                ..
             } => {
                 let span: f32 = base.iter().map(|g| g.advance).sum();
                 let base_size = base.first().map(|g| g.font_size).unwrap_or(0.0);
+                let rt_total: f32 = rt.iter().map(|g| g.advance).sum();
+                let (pad_before, pad_after) = ruby_padding(span, rt_total, *hang);
+                x += pad_before;
                 let gy = y_top + pitch - base_size - pitch * 0.12;
                 let mut bx = x;
                 for g in base {
@@ -5145,10 +5603,9 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, margin: f32, pitch: f32, m
                         .push(placement(g, bx, gy, g.advance, g.font_size, false));
                     bx += g.advance;
                 }
-                let rt_total: f32 = rt.iter().map(|g| g.advance).sum();
                 let rt_size = rt.first().map(|g| g.font_size).unwrap_or(0.0);
                 let n = rt.len().max(1) as f32;
-                let step = ruby_step(span, rt_total, rt.len(), base_size, *overhang);
+                let step = ruby_step(span, rt_total, rt.len());
                 let mut rx = x + (span - step * n) / 2.0;
                 let ry = if *left {
                     gy + base_size + decoration_gap(base_size)
@@ -5161,7 +5618,7 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, margin: f32, pitch: f32, m
                         .push(placement(g, gx, ry, g.advance, g.font_size, false));
                     rx += step;
                 }
-                x += span;
+                x += span + pad_after;
             }
             Item::Tcy { glyphs, .. } => {
                 for g in glyphs {
@@ -5216,7 +5673,7 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, margin: f32, pitch: f32, m
                         gy,
                         g.font_size,
                         g.advance,
-                        rotate_in_vertical(g.ch),
+                        g.rotated_in_vertical(),
                     ));
                     gy += g.advance;
                 }
@@ -6036,15 +6493,10 @@ struct Placement {
 }
 
 fn break_lines(items: &[Item], align: TextAlign, len: f32) -> Vec<Line> {
-    break_lines_styled(items, align, len, None)
+    break_lines_styled(items, align, len, &BreakStyle::default())
 }
 
-fn break_lines_styled(
-    items: &[Item],
-    align: TextAlign,
-    len: f32,
-    style: Option<&ComputedStyle>,
-) -> Vec<Line> {
+fn break_lines_styled(items: &[Item], align: TextAlign, len: f32, style: &BreakStyle) -> Vec<Line> {
     let break_at = |width: f32| -> Vec<Line> {
         let mut breaker = LineBreaker::with_style(items, align, style);
         let mut lines = Vec::new();
@@ -6061,7 +6513,7 @@ fn break_lines_styled(
     // count would grow, evening out line lengths (headings /
     // short blocks). `pretty` only narrows enough to keep the
     // last line from being a short orphan word.
-    let wrap = style.map(|st| st.text_wrap).unwrap_or(TextWrap::Wrap);
+    let wrap = style.wrap;
     if lines.len() > 1
         && lines.len() <= 12
         && (wrap == TextWrap::Balance || wrap == TextWrap::Pretty)
@@ -6137,7 +6589,7 @@ fn item_cross_size_v(
         &content.items,
         content.align,
         content_inline,
-        Some(&content.style),
+        &BreakStyle::of(&content.style),
     );
     let mut cross = lines
         .iter()
@@ -6819,7 +7271,7 @@ fn layout_grid(
                     &contents[i].items,
                     contents[i].align,
                     (inline_size - is - ie).max(10.0),
-                    Some(&contents[i].style),
+                    &BreakStyle::of(&contents[i].style),
                 )
             },
         });
@@ -7045,11 +7497,13 @@ fn layout_chapters_inner(
         let sheet = parsed_css.get_or_insert_with(|| StyleSheet::parse(&book.css));
         let ctx = ResolveContext {
             root_font_size: settings.font_size,
+            rem_font_size: settings.font_size,
             page_width: settings.page_width,
             page_height: settings.page_height,
             font_size_cap: settings.font_size_cap(),
             line_height: 1.8,
             root_line_height: 1.8,
+            abs_scale: settings.font_size / 16.0,
         };
         if let Some(m) = sheet
             .page_margins(&ctx)
@@ -7092,23 +7546,28 @@ fn layout_chapters_inner(
     debug_rss("css parsed");
     let resolve_ctx = ResolveContext {
         root_font_size: settings.font_size,
+        rem_font_size: settings.font_size,
         page_width: settings.page_width,
         page_height: settings.page_height,
         font_size_cap: settings.font_size_cap(),
         line_height: if vertical { 1.9 } else { 1.8 },
         root_line_height: if vertical { 1.9 } else { 1.8 },
+        abs_scale: settings.font_size / 16.0,
     };
-    let body_path = vec![ElemRef {
-        tag: "body".to_string(),
-        class: None,
-        id: None,
-        style: None,
-        href: None,
-        colspan: 1,
-        rowspan: 1,
-        epub_type: None,
-        ..ElemRef::default()
-    }];
+    let body_path = vec![
+        ElemRef::new("html"),
+        ElemRef {
+            tag: "body".to_string(),
+            class: None,
+            id: None,
+            style: None,
+            href: None,
+            colspan: 1,
+            rowspan: 1,
+            epub_type: None,
+            ..ElemRef::default()
+        },
+    ];
     let body_style = css.resolve_path(&body_path, &resolve_ctx);
     let pitch = settings
         .line_pitch
@@ -7612,6 +8071,7 @@ fn layout_chapters_inner(
             chapter,
             writing_override: Some(want_vertical),
             box_style,
+            break_style,
             ..
         } = segment
         {
@@ -7635,7 +8095,8 @@ fn layout_chapters_inner(
                 let (is, ie, cs, ce) = style
                     .map(|st| box_insets(st, true))
                     .unwrap_or((0.0, 0.0, 0.0, 0.0));
-                let lines = break_lines_styled(items, *align, (col_len - is - ie).max(10.0), style);
+                let lines =
+                    break_lines_styled(items, *align, (col_len - is - ie).max(10.0), break_style);
                 let box_w = (lines.len() as f32 * pitch + cs + ce).min(text_w);
                 let box_h = (lines
                     .iter()
@@ -7693,8 +8154,12 @@ fn layout_chapters_inner(
                 let (is, ie, cs, ce) = style
                     .map(|st| box_insets(st, false))
                     .unwrap_or((0.0, 0.0, 0.0, 0.0));
-                let lines =
-                    break_lines_styled(items, *align, (text_w * 0.85 - is - ie).max(10.0), style);
+                let lines = break_lines_styled(
+                    items,
+                    *align,
+                    (text_w * 0.85 - is - ie).max(10.0),
+                    break_style,
+                );
                 let box_w = (lines
                     .iter()
                     .map(|l| l.items.iter().map(|i| i.advance()).sum::<f32>())
@@ -7887,6 +8352,7 @@ fn layout_chapters_inner(
                             background,
                             border,
                             box_style,
+                            break_style: part_break,
                             heading,
                             ..
                         } = seg
@@ -7898,7 +8364,7 @@ fn layout_chapters_inner(
                                 .cloned()
                                 .collect();
                             let mut lines = Vec::new();
-                            for line in break_lines(&items, *align, width) {
+                            for line in break_lines_styled(&items, *align, width, part_break) {
                                 let mut advance = line_cross_advance(&line, pitch);
                                 if *heading {
                                     advance = (advance / pitch).ceil() * pitch;
@@ -7970,9 +8436,11 @@ fn layout_chapters_inner(
                 heading,
                 radius: _,
                 break_inside_avoid,
+                break_after_avoid,
                 orphans,
                 widows,
                 box_style,
+                break_style,
                 first_line,
                 text_float: seg_text_float,
                 ..
@@ -8026,9 +8494,91 @@ fn layout_chapters_inner(
                 if *break_inside_avoid && cursor > 0.0 && columns.is_none() {
                     let full_len = if vertical { text_h } else { text_w };
                     let cross_full = if vertical { text_w } else { text_h };
-                    let lines = break_lines(items, *align, full_len);
+                    let lines = break_lines_styled(items, *align, full_len, break_style);
                     let needed: f32 = lines.iter().map(|l| line_cross_advance(l, pitch)).sum();
                     if needed <= cross_full && cursor + needed > cross_full + 0.5 {
+                        floats.clear();
+                        line_no = 0;
+                        new_page(&mut pages, &mut page, &mut cursor);
+                    }
+                }
+                // break-after: avoid（見出しなど）: 次のブロックの先頭の行（orphans 行）が
+                // 同じページに入らないなら、このブロックごと次のページへ送る。
+                // 次が文字のブロックでないとき（画像・表・改ページ）は、確かめない。
+                if *break_after_avoid && cursor > 0.0 && columns.is_none() {
+                    let full_len = if vertical { text_h } else { text_w };
+                    let cross_full = if vertical { text_w } else { text_h };
+                    let block_cross = |items: &[Item],
+                                       align: TextAlign,
+                                       bs: &BreakStyle,
+                                       heading: bool,
+                                       first: Option<usize>| {
+                        let lines = break_lines_styled(items, align, full_len, bs);
+                        let take = first.map_or(lines.len(), |n| n.min(lines.len()));
+                        lines
+                            .iter()
+                            .take(take)
+                            .map(|l| {
+                                let a = line_cross_advance(l, pitch);
+                                if heading {
+                                    (a / pitch).ceil() * pitch
+                                } else {
+                                    a
+                                }
+                            })
+                            .sum::<f32>()
+                    };
+                    // 先頭の行が入らないブロックは、これまでどおり行ごとの改ページに任せる
+                    // （ここで送ると、ブロックの上の余白の扱いが変わる）。入るのに後ろが入らない
+                    // ときだけ、取り残しとして送る。
+                    let pad_first = box_style
+                        .as_deref()
+                        .map_or(0.0, |st| box_insets(st, vertical).2);
+                    let first_fits = block_cross(items, *align, break_style, *heading, Some(1))
+                        + pad_first
+                        + cursor
+                        <= cross_full + 0.5;
+                    let mut needed =
+                        block_cross(items, *align, break_style, *heading, None) + *block_after;
+                    let mut j = seg_idx;
+                    // 次が同じ指定の見出しなら、さらに次まで続けて見る。
+                    while let Some(Segment::Text {
+                        items: next_items,
+                        align: next_align,
+                        break_style: next_break,
+                        table_row: false,
+                        columns: None,
+                        text_float: None,
+                        heading: next_heading,
+                        block_before: next_before,
+                        block_after: next_after,
+                        break_after_avoid: next_avoid,
+                        orphans: next_orphans,
+                        ..
+                    }) = segments.get(j)
+                    {
+                        needed += *next_before;
+                        if *next_avoid {
+                            needed += block_cross(
+                                next_items,
+                                *next_align,
+                                next_break,
+                                *next_heading,
+                                None,
+                            ) + *next_after;
+                            j += 1;
+                            continue;
+                        }
+                        needed += block_cross(
+                            next_items,
+                            *next_align,
+                            next_break,
+                            *next_heading,
+                            Some((*next_orphans).max(1)),
+                        );
+                        break;
+                    }
+                    if first_fits && needed <= cross_full && cursor + needed > cross_full + 0.5 {
                         floats.clear();
                         line_no = 0;
                         new_page(&mut pages, &mut page, &mut cursor);
@@ -8044,7 +8594,7 @@ fn layout_chapters_inner(
                 if cursor > 0.0 && columns.is_none() && (*orphans > 1 || *widows > 1) {
                     let full_len = if vertical { text_h } else { text_w };
                     let cross_full = if vertical { text_w } else { text_h };
-                    let total = break_lines(items, *align, full_len).len();
+                    let total = break_lines_styled(items, *align, full_len, break_style).len();
                     let fitting = ((cross_full - cursor) / pitch).floor() as usize;
                     let orphan_violation = total > fitting && fitting < *orphans;
                     let widow_violation =
@@ -8094,7 +8644,7 @@ fn layout_chapters_inner(
                         })
                         .clamp(10.0, settings.page_width);
                     let content_w = (box_w - pad_is - pad_ie).max(10.0);
-                    let lines = break_lines_styled(items, *align, content_w, Some(st));
+                    let lines = break_lines_styled(items, *align, content_w, break_style);
                     let box_h = st
                         .height
                         .unwrap_or(lines.len() as f32 * pitch + pad_cs + pad_ce)
@@ -8196,7 +8746,7 @@ fn layout_chapters_inner(
                         }
                         None => None,
                     };
-                    let mut breaker = LineBreaker::with_align(items, *align);
+                    let mut breaker = LineBreaker::with_style(items, *align, break_style);
                     let mut lines: Vec<Line> = Vec::new();
                     loop {
                         let max_len = match intrusion {
@@ -8408,7 +8958,7 @@ fn layout_chapters_inner(
                     let mut frags: Vec<Frag> = Vec::new();
                     let mut frag: Option<Frag> = None;
                     let full_len = (if vertical { text_h } else { text_w }) - pad_is - pad_ie;
-                    let mut breaker = LineBreaker::with_style(items, *align, style_ref);
+                    let mut breaker = LineBreaker::with_style(items, *align, break_style);
                     let mut first_line_pending = first_line.is_some();
                     // float の箱を置く。後ろの箱の 1 行目と同じページに置くので、入らなければ、
                     // 両方を次のページの頭へ送る。
@@ -8425,7 +8975,7 @@ fn layout_chapters_inner(
                             .map_or(0.0, |st| box_insets(st, vertical).2);
                         let probe_len = (full_len - *hanging - inset_start - inset_end).max(10.0);
                         let first_advance = {
-                            let mut probe = LineBreaker::with_style(items, *align, style_ref);
+                            let mut probe = LineBreaker::with_style(items, *align, break_style);
                             probe.next_line(probe_len).map_or(0.0, |l| {
                                 let a = line_cross_advance(&l, pitch);
                                 if *heading {
@@ -9391,6 +9941,7 @@ mod hyphen_tests {
             font_features: Vec::new(),
             font_stretch: 100.0,
             annotation: false,
+            text_orientation: TextOrientation::Mixed,
         };
         let mut items = Vec::new();
         push_horizontal_text(
@@ -10008,6 +10559,119 @@ mod glyph_tests {
             })
             .expect("ハイフンの記号がある");
         assert_eq!((hyphen.char_offset, hyphen.char_len), (u32::MAX, 0));
+    }
+
+    /// 縦組みで 1 つの字体に `text` を組み、字ごとに（本文の字、字形の番号、横倒しか、文字の位置）を返す。
+    fn vertical_glyph_forms(
+        font: &[u8],
+        family: &str,
+        text: &str,
+        orientation: TextOrientation,
+    ) -> Vec<(char, u16, bool, u32)> {
+        let mut fs = FontSystem::new_with_locale_and_db(
+            "en-US".to_string(),
+            cosmic_text::fontdb::Database::new(),
+        );
+        fs.db_mut().load_font_data(font.to_vec());
+        let mut shaper = Shaper::new(&mut fs);
+        let computed = ComputedStyle {
+            font_family: Some(family.to_string()),
+            text_orientation: Some(orientation),
+            ..ComputedStyle::default()
+        };
+        let style = RunStyle::from_computed(&computed, &LayoutSettings::default(), &[]);
+        let mut items = Vec::new();
+        push_vertical_text(&mut shaper, text, 40.0, &style, 10, &mut items);
+        items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Glyph(g) => Some((g.ch, g.glyph_id, g.rotated_in_vertical(), g.char_offset)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const QUOTE_VERT: &[u8] = include_bytes!("../tests/fonts/HayateTestQuoteVert.ttf");
+    const QUOTE_MINUTE: &[u8] = include_bytes!("../tests/fonts/HayateTestQuoteMinute.ttf");
+    const QUOTE_NONE: &[u8] = include_bytes!("../tests/fonts/HayateTestQuoteNone.ttf");
+
+    /// 字体が `“”` の縦用の字形（`vert` による置き換え）を持てば、その字形で立てる。
+    #[test]
+    fn vertical_double_quotes_use_the_font_vertical_form_when_it_has_one() {
+        let got = vertical_glyph_forms(
+            QUOTE_VERT,
+            "HayateTestQuoteVert",
+            "\u{201c}\u{201d}",
+            TextOrientation::Mixed,
+        );
+        // 字形 4・5 が、`vert` で替わった縦用の字形。
+        assert_eq!(
+            got,
+            vec![('\u{201c}', 4, false, 10), ('\u{201d}', 5, false, 11)]
+        );
+    }
+
+    /// 字体が `“”` の縦用の字形を持たず `〝〟` の縦用の字形を持てば、その字形で立てる。
+    /// 本文の字と文字の位置は元の `“”` のまま。
+    #[test]
+    fn vertical_double_quotes_borrow_the_minute_mark_form() {
+        let got = vertical_glyph_forms(
+            QUOTE_MINUTE,
+            "HayateTestQuoteMinute",
+            "\u{201c}\u{201d}",
+            TextOrientation::Mixed,
+        );
+        assert_eq!(
+            got,
+            vec![('\u{201c}', 4, false, 10), ('\u{201d}', 5, false, 11)]
+        );
+    }
+
+    /// どちらの縦用の字形も無ければ、90 度回す。字形は字体の文字表のまま。
+    #[test]
+    fn vertical_double_quotes_turn_when_the_font_has_no_vertical_form() {
+        let got = vertical_glyph_forms(
+            QUOTE_NONE,
+            "HayateTestQuoteNone",
+            "\u{201c}\u{201d}",
+            TextOrientation::Mixed,
+        );
+        assert_eq!(
+            got,
+            vec![('\u{201c}', 3, true, 10), ('\u{201d}', 3, true, 11)]
+        );
+    }
+
+    /// 縦用の字形があるかどうかに関わらず、`upright` は回さない。
+    #[test]
+    fn upright_orientation_never_turns_double_quotes() {
+        let got = vertical_glyph_forms(
+            QUOTE_NONE,
+            "HayateTestQuoteNone",
+            "\u{201c}\u{201d}",
+            TextOrientation::Upright,
+        );
+        assert!(got.iter().all(|(_, _, turned, _)| !turned), "{got:?}");
+    }
+
+    /// `‘’` は縦用の字形が無いので、字体に関わらず回す。
+    #[test]
+    fn vertical_single_quotes_are_turned() {
+        for (font, family) in [
+            (QUOTE_VERT, "HayateTestQuoteVert"),
+            (QUOTE_NONE, "HayateTestQuoteNone"),
+        ] {
+            let got =
+                vertical_glyph_forms(font, family, "\u{2018}\u{2019}", TextOrientation::Mixed);
+            assert_eq!(got.len(), 2, "{family}");
+            assert!(
+                got.iter().all(|(_, _, turned, _)| *turned),
+                "{family}: {got:?}"
+            );
+        }
+        assert!(rotate_in_vertical('\u{2018}') && rotate_in_vertical('\u{2019}'));
+        // 二重引用符と、そのほかの一般句読点は、今までどおり立てる（`“”` は字形を引く所で決める）。
+        assert!(!rotate_in_vertical('\u{201c}') && !rotate_in_vertical('\u{2014}'));
     }
 
     /// 字体の選び方を、字の幅ではなく選ばれた字体で確かめる（テストの字体の一覧には
