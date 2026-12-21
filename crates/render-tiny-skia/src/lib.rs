@@ -347,17 +347,25 @@ fn draw_image(pixmap: &mut tiny_skia::PixmapMut<'_>, img: &hayate_kumihan::Image
     else {
         return;
     };
-    let scale_x = img.rect.width / cw;
-    let scale_y = img.rect.height / ch;
+    // Round the four edges to whole device pixels first. Two images that meet at
+    // a fractional position (a spread cut in the middle of a pixel) would
+    // otherwise both be half transparent along the shared edge, and the
+    // background would show through as a line. A box thinner than a pixel
+    // keeps one pixel.
+    let left = img.rect.x.round();
+    let top = img.rect.y.round();
+    let right = (img.rect.x + img.rect.width).round().max(left + 1.0);
+    let bottom = (img.rect.y + img.rect.height).round().max(top + 1.0);
+    let (width, height) = (right - left, bottom - top);
+    let scale_x = width / cw;
+    let scale_y = height / ch;
     let transform = tiny_skia::Transform::from_scale(scale_x, scale_y)
-        .post_translate(img.rect.x - cx * scale_x, img.rect.y - cy * scale_y);
+        .post_translate(left - cx * scale_x, top - cy * scale_y);
     // Clip to the placement box so the cropped-out parts of the
     // source do not spill over neighbouring text.
     let mut mask = tiny_skia::Mask::new(pixmap.width(), pixmap.height());
     if let Some(mask) = &mut mask {
-        if let Some(rect) =
-            tiny_skia::Rect::from_xywh(img.rect.x, img.rect.y, img.rect.width, img.rect.height)
-        {
+        if let Some(rect) = tiny_skia::Rect::from_xywh(left, top, width, height) {
             let mut pb = tiny_skia::PathBuilder::new();
             pb.push_rect(rect);
             if let Some(path) = pb.finish() {
@@ -2102,5 +2110,86 @@ mod tests {
             (p1.x - p2.x).abs() <= 1.0 && (p1.y - p2.y).abs() <= 1.0,
             "{p1:?} {p2:?}"
         );
+    }
+
+    /// 黒 1 色の画像を 1 つ組み、その配置（`ImagePlacement`）を取り出す。
+    fn black_image_placement() -> hayate_kumihan::ImagePlacement {
+        use hayate_kumihan::{Book, Chapter, Engine, LayoutSettings};
+        let mut pixmap = tiny_skia::Pixmap::new(8, 8).unwrap();
+        pixmap.fill(tiny_skia::Color::BLACK);
+        let mut book = Book::default();
+        book.insert_image("OEBPS/black.png", pixmap.encode_png().unwrap());
+        let mut chapter = Chapter::default();
+        chapter.href = "OEBPS/chap1.xhtml".to_string();
+        chapter.xhtml =
+            "<html><body><p><img src=\"black.png\" style=\"width:40px;height:40px\"/></p></body></html>"
+                .to_string();
+        chapter.linear = true;
+        book.chapters = vec![chapter];
+        let mut settings = LayoutSettings::default();
+        settings.page_width = 400.0;
+        settings.page_height = 600.0;
+        let page = Engine::new()
+            .session(book)
+            .unwrap()
+            .layout(&settings)
+            .expect("layout")
+            .pages
+            .remove(0);
+        page.items
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Image(img) => Some(img.clone()),
+                _ => None,
+            })
+            .expect("an image")
+    }
+
+    /// 幅 `width` のページを、黒い画像 2 枚で左右半分ずつ隠し、倍率 `scale` で描く。
+    /// 継ぎ目の列（`seam_x` の前後）に、背景の白が少しでも出ていれば、その画素の数を返す。
+    fn white_pixels_along_the_seam(width: f32, scale: f32) -> usize {
+        let proto = black_image_placement();
+        let height = 20.0;
+        let mut page = Page::new(width, height);
+        let seam = width / 2.0;
+        for (x, w) in [(0.0, seam), (seam, width - seam)] {
+            let mut img = proto.clone();
+            img.rect.x = x;
+            img.rect.y = 0.0;
+            img.rect.width = w;
+            img.rect.height = height;
+            page.items.push(DisplayItem::Image(img));
+        }
+        let fonts = hayate_kumihan::Engine::new().fonts().clone();
+        let pixmap = Renderer::new().render(&page, &fonts, scale).unwrap();
+        let seam_px = (seam * scale) as i32;
+        let mut bad = 0;
+        for y in 0..pixmap.height() as i32 {
+            for x in (seam_px - 3)..=(seam_px + 3) {
+                let p = pixmap.pixel(x as u32, y as u32).unwrap();
+                // 黒で不透明なら、赤・緑・青が 0 で、透明度が 255。
+                if p.red() != 0 || p.green() != 0 || p.blue() != 0 || p.alpha() != 255 {
+                    bad += 1;
+                }
+            }
+        }
+        bad
+    }
+
+    #[test]
+    fn two_images_that_meet_at_a_fractional_pixel_leave_no_line() {
+        // 幅 1000 の 1.333 倍と、幅 1001 の 1・1.25・1.5 倍で、継ぎ目が画素の途中に来る。
+        for (width, scale) in [
+            (1000.0, 4.0 / 3.0),
+            (1001.0, 1.0),
+            (1001.0, 1.25),
+            (1001.0, 1.5),
+        ] {
+            assert_eq!(
+                white_pixels_along_the_seam(width, scale),
+                0,
+                "width {width} at {scale}"
+            );
+        }
     }
 }
