@@ -2956,7 +2956,7 @@ fn apply_text_layout_declaration(
         "white-space" => {
             style.white_space = match v.to_ascii_lowercase().as_str() {
                 "pre" => WhiteSpace::Pre,
-                "pre-wrap" => WhiteSpace::PreWrap,
+                "pre-wrap" | "break-spaces" => WhiteSpace::PreWrap,
                 "nowrap" => WhiteSpace::Nowrap,
                 "pre-line" => WhiteSpace::PreLine,
                 _ => WhiteSpace::Normal,

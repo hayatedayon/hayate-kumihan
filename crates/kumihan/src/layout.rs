@@ -1208,6 +1208,40 @@ fn next_text_char(rest: &[Inline]) -> whitespace::Next {
 /// その字に隣り合う欧文の引用符・改行できない空白（`is_word_joiner`）は、切れない 1 つの語の項目にまとめ、
 /// 行は空白のところで切れて、語の途中（`Mä|dchen`・`прив|ет`・`don|’t`）では切れない。
 /// 整形は先に run 全体で行い、カーニングと合字を保つ。語にまとめるのは、そのあとの字の種類による。
+/// 空白の処理の結果を改行で分け、改行だけの [`whitespace::Run`] に直す（`pre` 系の `white-space` 用）。
+///
+/// 改行は位置を 1 字進める（今までの数え方のまま）ので、後ろの断片の `offset` はそれを含む。
+fn split_runs_at_newlines(runs: Vec<whitespace::Run>) -> Vec<whitespace::Run> {
+    let mut out = Vec::with_capacity(runs.len());
+    for run in runs {
+        if !run.text.contains('\n') {
+            out.push(run);
+            continue;
+        }
+        let total = run.text.split('\n').count();
+        let mut offset = run.offset;
+        for (i, piece) in run.text.split('\n').enumerate() {
+            if !piece.is_empty() {
+                out.push(whitespace::Run {
+                    text: piece.to_string(),
+                    offset,
+                    synth_tail: run.synth_tail && i + 1 == total,
+                });
+                offset += piece.chars().count();
+            }
+            if i + 1 < total {
+                out.push(whitespace::Run {
+                    text: "\n".to_string(),
+                    offset,
+                    synth_tail: false,
+                });
+                offset += 1;
+            }
+        }
+    }
+    out
+}
+
 fn push_horizontal_text(
     shaper: &mut Shaper,
     text: &str,
@@ -3687,7 +3721,23 @@ fn chapter_segments(
                         };
                         whitespace::process(text, mode, tab_width, &mut ws_carry, next_hint)
                     };
+                    // `pre` 系では本文の改行を行の区切りにする。字の位置の番号は、改行を 1 字と数える今のままにする。
+                    let keeps_newlines = matches!(
+                        style.white_space,
+                        crate::css::WhiteSpace::Pre
+                            | crate::css::WhiteSpace::PreWrap
+                            | crate::css::WhiteSpace::PreLine
+                    );
+                    let ws_runs = if keeps_newlines {
+                        split_runs_at_newlines(ws_runs)
+                    } else {
+                        ws_runs
+                    };
                     for ws_run in ws_runs {
+                        if keeps_newlines && ws_run.text == "\n" {
+                            items.push(Item::Break);
+                            continue;
+                        }
                         let raw = if style.white_space == crate::css::WhiteSpace::Nowrap {
                             ws_run.text.replace(' ', "\u{00a0}")
                         } else {
