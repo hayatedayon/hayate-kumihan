@@ -2985,7 +2985,8 @@ impl TextFloatPlanner {
 fn chapter_segments(
     shaper: &mut Shaper,
     chapter: usize,
-    blocks: &[Block],
+    // 区間にし終えたブロックから手放すので、値で受け取る（章の終わりまで持たない）。
+    blocks: Vec<Block>,
     book: &Book,
     settings: &LayoutSettings,
     css: &StyleSheet,
@@ -7203,7 +7204,7 @@ fn layout_chapters_inner(
         segments.extend(chapter_segments(
             &mut shaper,
             i,
-            &blocks,
+            blocks,
             book,
             settings,
             active_sheet,
@@ -7220,7 +7221,20 @@ fn layout_chapters_inner(
     }
 
     debug_rss("segments built");
-    let mut segments = merge_multicol_segments(segments);
+    // 段組みの区間が 1 つも無ければ、まとめ直さない（区間の列をもう 1 つ作らない）。
+    let mut segments = if segments.iter().any(|segment| {
+        matches!(
+            segment,
+            Segment::Text {
+                columns: Some(_),
+                ..
+            }
+        )
+    }) {
+        merge_multicol_segments(segments)
+    } else {
+        segments
+    };
     debug_rss("segments merged");
 
     let mut pages: Vec<Page> = Vec::new();
