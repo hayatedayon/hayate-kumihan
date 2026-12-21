@@ -196,6 +196,8 @@ mod pre_newline_tests;
 mod pre_wrap_tests;
 pub mod reading;
 #[cfg(test)]
+mod root_element_tests;
+#[cfg(test)]
 mod ruby_overhang_tests;
 pub mod search;
 mod session;
@@ -5218,6 +5220,7 @@ mod fuzz_tests {
             let sheet = css::StyleSheet::parse(&css);
             let ctx = css::ResolveContext {
                 root_font_size: 42.0,
+                rem_font_size: 42.0,
                 page_width: 1200.0,
                 page_height: 1600.0,
                 font_size_cap: 1600.0,

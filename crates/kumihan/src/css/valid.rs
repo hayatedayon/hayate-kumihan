@@ -655,6 +655,7 @@ mod tests {
     fn ctx() -> ResolveContext {
         ResolveContext {
             root_font_size: 16.0,
+            rem_font_size: 16.0,
             page_width: 1200.0,
             font_size_cap: 1200.0,
             page_height: 1600.0,

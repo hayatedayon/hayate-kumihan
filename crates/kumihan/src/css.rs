@@ -1600,8 +1600,12 @@ impl Default for ComputedStyle {
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct ResolveContext {
-    /// Settings base font size: `rem` and the root element's `em`.
+    /// Settings base font size: the CSS `medium`, and what the root element's `em` and `%` follow.
     pub root_font_size: f32,
+    /// What `rem` is: the font size of the root element (`html`), which is the settings font size
+    /// with the book's `html { font-size }` applied. Equal to `root_font_size` when the book does not
+    /// set one.
+    pub rem_font_size: f32,
     pub page_width: f32,
     pub page_height: f32,
     /// The largest font size (and line pitch) a style can ask for. It is the
@@ -2219,13 +2223,32 @@ impl StyleSheet {
             font_size: ctx.root_font_size,
             ..ComputedStyle::default()
         };
-        if path.is_empty() {
+        let Some(first) = path.first() else {
             return style;
-        }
+        };
+        let rooted = self.with_root_rem(first, ctx);
+        let ctx = &rooted;
         for depth in 1..=path.len() {
             style = self.resolve_element(&path[..depth], &style, ctx, depth == 1);
         }
         style
+    }
+
+    /// `root` が根の要素（`html`）のとき、その字の大きさを `rem` にした文脈を返す。
+    /// 根の要素の `font-size` は、設定の字の大きさ（`medium`）を親の大きさとして解く。
+    /// `rem` で書いた根の `font-size` は、初めの値（設定の字の大きさ）に対して解く。
+    pub(crate) fn with_root_rem(&self, root: &ElemRef, ctx: &ResolveContext) -> ResolveContext {
+        let mut ctx = *ctx;
+        ctx.rem_font_size = ctx.root_font_size;
+        if root.tag == "html" {
+            let initial = ComputedStyle {
+                font_size: ctx.root_font_size,
+                ..ComputedStyle::default()
+            };
+            let style = self.resolve_element(std::slice::from_ref(root), &initial, &ctx, true);
+            ctx.rem_font_size = style.font_size;
+        }
+        ctx
     }
 
     /// 指定した擬似要素を対象とするルールが 1 つでもあれば true。
@@ -5407,7 +5430,7 @@ fn pseudo_matches(pseudo: &Pseudo, elem: &ElemRef, path: &[ElemRef], mctx: Match
             nth_matches(*a, *b, index)
         }
         Pseudo::Empty => elem.is_empty,
-        Pseudo::Root => path.len() <= 1 || elem.tag == "body" && path.len() <= 2,
+        Pseudo::Root => path.len() <= 1,
         Pseudo::Scope => match mctx.scope_index {
             Some(index) => path.len() == index + 1,
             // Outside @scope/nesting, :scope is the root element.
@@ -6501,7 +6524,7 @@ fn eval_length_expr(
     let px = match unit {
         "px" => n * abs,
         "em" => n * em_base,
-        "rem" => n * ctx.root_font_size,
+        "rem" => n * ctx.rem_font_size,
         "%" => n / 100.0 * pct_base,
         "pt" => n * 96.0 / 72.0 * abs,
         "pc" => n * 16.0 * abs,
@@ -6525,7 +6548,7 @@ fn eval_length_expr(
         "cap" => n * em_base * 0.7,
         "ic" => n * em_base,
         "lh" => n * em_base * ctx.line_height.max(0.1),
-        "rlh" => n * ctx.root_font_size * ctx.root_line_height.max(0.1),
+        "rlh" => n * ctx.rem_font_size * ctx.root_line_height.max(0.1),
         _ => return None,
     };
     Some(px)
@@ -6668,6 +6691,7 @@ pub(crate) fn eval_media_query(query: &str, width: f32, height: f32) -> bool {
         query,
         &ResolveContext {
             root_font_size: 16.0,
+            rem_font_size: 16.0,
             page_width: width,
             page_height: height,
             font_size_cap: width.max(height),
@@ -8381,6 +8405,7 @@ mod tests {
     fn ctx() -> ResolveContext {
         ResolveContext {
             root_font_size: 40.0,
+            rem_font_size: 40.0,
             page_width: 1200.0,
             font_size_cap: 1200.0,
             page_height: 1600.0,
@@ -9159,6 +9184,7 @@ mod security_tests {
     fn ctx() -> ResolveContext {
         ResolveContext {
             root_font_size: 40.0,
+            rem_font_size: 40.0,
             page_width: 1200.0,
             font_size_cap: 1200.0,
             page_height: 1600.0,

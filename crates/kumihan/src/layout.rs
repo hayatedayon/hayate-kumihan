@@ -3082,6 +3082,12 @@ fn chapter_segments(
     line: LineExtent,
 ) -> Vec<Segment> {
     let mut segments = Vec::new();
+    // `rem` は根の要素（`html`）の字の大きさ。章ごとに根の要素の属性が違うので、章の最初の経路から決める。
+    let rooted_ctx = blocks
+        .first()
+        .and_then(|b| b.path.first())
+        .map(|root| css.with_root_rem(root, resolve_ctx));
+    let resolve_ctx = rooted_ctx.as_ref().unwrap_or(resolve_ctx);
     // 計算済みスタイルは Rc で共有し、ヒット時のパス複製と構造体複製を避ける。
     let mut style_cache = StyleCache::new();
     let root_default = std::rc::Rc::new(ComputedStyle {
@@ -7478,6 +7484,7 @@ fn layout_chapters_inner(
         let sheet = parsed_css.get_or_insert_with(|| StyleSheet::parse(&book.css));
         let ctx = ResolveContext {
             root_font_size: settings.font_size,
+            rem_font_size: settings.font_size,
             page_width: settings.page_width,
             page_height: settings.page_height,
             font_size_cap: settings.font_size_cap(),
@@ -7526,6 +7533,7 @@ fn layout_chapters_inner(
     debug_rss("css parsed");
     let resolve_ctx = ResolveContext {
         root_font_size: settings.font_size,
+        rem_font_size: settings.font_size,
         page_width: settings.page_width,
         page_height: settings.page_height,
         font_size_cap: settings.font_size_cap(),
@@ -7533,17 +7541,20 @@ fn layout_chapters_inner(
         root_line_height: if vertical { 1.9 } else { 1.8 },
         abs_scale: settings.font_size / 16.0,
     };
-    let body_path = vec![ElemRef {
-        tag: "body".to_string(),
-        class: None,
-        id: None,
-        style: None,
-        href: None,
-        colspan: 1,
-        rowspan: 1,
-        epub_type: None,
-        ..ElemRef::default()
-    }];
+    let body_path = vec![
+        ElemRef::new("html"),
+        ElemRef {
+            tag: "body".to_string(),
+            class: None,
+            id: None,
+            style: None,
+            href: None,
+            colspan: 1,
+            rowspan: 1,
+            epub_type: None,
+            ..ElemRef::default()
+        },
+    ];
     let body_style = css.resolve_path(&body_path, &resolve_ctx);
     let pitch = settings
         .line_pitch

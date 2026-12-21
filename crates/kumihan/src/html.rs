@@ -1685,7 +1685,7 @@ pub(crate) fn parse_chapter_inner(
     let mut picture_source: Option<String> = None;
     let mut cur_tag = "body".to_string();
     let mut cur_class: Option<String> = None;
-    let mut cur_path: Vec<ElemRef> = vec![ElemRef::new("body")];
+    let mut cur_path: Vec<ElemRef> = vec![ElemRef::new("html"), ElemRef::new("body")];
     let mut current: Vec<Inline> = Vec::new();
     let mut skip_depth = 0usize;
     // Open `<ruby>` elements, innermost last: (base, rt, in_rt, ctx at
@@ -1693,8 +1693,10 @@ pub(crate) fn parse_chapter_inner(
     // readings follow one another, so this is a stack.
     let mut ruby: Vec<(String, String, bool, InlineContext)> = Vec::new();
     let mut rp_depth = 0usize;
-    // Open elements from <body> down (html/head excluded).
-    let mut stack: Vec<ElemRef> = Vec::new();
+    // Open elements, from the root element (`html`) down. `html` and `body` are always the first
+    // two: a document that does not write them gets plain ones, so a rule for the root element
+    // (`html`, `:root`) has an element to match and `rem` has a root to follow.
+    let mut stack: Vec<ElemRef> = vec![ElemRef::new("html"), ElemRef::new("body")];
     // ブロックと行内の文脈ごとに、祖先の経路（`stack` の写し）を持つ。入れ子の深い章では
     // 写しの要素の数が「ブロックの数 × 深さ」で増えるので、章全体で写す要素の数に
     // 上限を置き、超えたら経路の先頭側（遠い祖先）を落として末尾の数要素だけ写す。
@@ -1749,11 +1751,7 @@ pub(crate) fn parse_chapter_inner(
         if !opts.build_blocks {
             return InlineContext::default();
         }
-        let path = if stack.is_empty() {
-            vec![ElemRef::new("body")]
-        } else {
-            copy_path(stack)
-        };
+        let path = copy_path(stack);
         let link = stack.iter().rev().find_map(|e| {
             if e.tag == "a" {
                 e.href
@@ -1812,7 +1810,22 @@ pub(crate) fn parse_chapter_inner(
         let closing = tag.starts_with('/');
         let self_closing = tag.ends_with('/');
         let name = tag_local_name(tag);
-        if name.is_empty() || name == "html" {
+        if name.is_empty() {
+            continue;
+        }
+        if name == "html" {
+            // The root element keeps its place at the bottom of the stack; only its attributes
+            // (`class`, `id`, `style`) are read, for the rules that match it.
+            if !closing && opts.build_blocks {
+                stack[0] = ElemRef {
+                    tag: name.clone(),
+                    class: tag_attr(tag, "class"),
+                    id: tag_attr(tag, "id"),
+                    style: tag_attr(tag, "style"),
+                    epub_type: tag_attr(tag, "epub:type"),
+                    ..ElemRef::new("html")
+                };
+            }
             continue;
         }
         if SKIP_TAGS.contains(&name.as_str()) {
@@ -1988,8 +2001,13 @@ pub(crate) fn parse_chapter_inner(
         if closing {
             // Pop up to and including the matching open element.
             if let Some(pos) = stack.iter().rposition(|e| e.tag == name) {
-                stack.truncate(pos);
+                // `html` and `body` stay: text after `</body>` still has a root and a body.
+                stack.truncate(pos.max(2));
             }
+        } else if name == "body" && stack.len() >= 2 && stack[1].tag == "body" {
+            // `<body>` fills the place kept for it (it does not open a second one).
+            stack.truncate(2);
+            stack[1] = elem.clone();
         } else if !is_void && stack.len() < MAX_ELEMENT_DEPTH {
             stack.push(elem.clone());
         }
@@ -2256,11 +2274,7 @@ pub(crate) fn parse_chapter_inner(
                     if closing {
                         cur_tag = "body".to_string();
                         cur_class = None;
-                        cur_path = if stack.is_empty() {
-                            vec![ElemRef::new("body")]
-                        } else {
-                            copy_path(&stack)
-                        };
+                        cur_path = copy_path(&stack);
                     } else {
                         cur_tag = name.clone();
                         cur_class = tag_attr(tag, "class");

@@ -19,6 +19,7 @@ fn elem(tag: &str, class: Option<&str>, attrs: &[(&str, &str)]) -> ElemRef {
 fn ctx(f: f32) -> ResolveContext {
     ResolveContext {
         root_font_size: f,
+        rem_font_size: f,
         page_width: 1200.0,
         page_height: 1600.0,
         font_size_cap: 1600.0,
