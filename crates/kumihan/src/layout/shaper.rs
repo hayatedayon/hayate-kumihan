@@ -369,7 +369,7 @@ impl Shaper<'_> {
             overline: style.overline,
             line_through: style.line_through,
             background: style.background,
-            decoration_style: style.decoration_style.as_deref().map(Arc::from),
+            decoration_style: style.decoration_style,
             decoration_color: style.decoration_color,
             decoration_thickness: style.decoration_thickness,
             baseline_shift: style.baseline_shift,

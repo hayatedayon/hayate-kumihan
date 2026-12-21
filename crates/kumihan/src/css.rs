@@ -545,6 +545,567 @@ pub enum TrackSize {
     Auto,
 }
 
+/// キーワード 1 つで決まるプロパティの値の型を作る。`parse` は小文字にして前後の空白を除いた
+/// キーワードを受け取り、知っているキーワードのどれでもなければ `Other` にする。
+/// 値が誤っていても、前の値に戻さずに `Other` を持つ（これまでの文字列と同じ扱い）。
+macro_rules! css_keywords {
+    ($(#[$meta:meta])* $name:ident { $($variant:ident => $keyword:literal),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum $name {
+            $(
+                #[doc = concat!("`", $keyword, "`")]
+                $variant,
+            )+
+            /// 上のどれでもない値。
+            Other,
+        }
+
+        impl $name {
+            /// 小文字にして前後の空白を除いたキーワードを読む。
+            pub(crate) fn parse(keyword: &str) -> Self {
+                match keyword {
+                    $($keyword => Self::$variant,)+
+                    _ => Self::Other,
+                }
+            }
+        }
+    };
+}
+
+css_keywords! {
+    /// `background-repeat`。
+    BackgroundRepeat {
+        Repeat => "repeat",
+        NoRepeat => "no-repeat",
+        RepeatX => "repeat-x",
+        RepeatY => "repeat-y",
+        Space => "space",
+        Round => "round",
+    }
+}
+
+css_keywords! {
+    /// `border-image-repeat`。
+    BorderImageRepeat {
+        Stretch => "stretch",
+        Repeat => "repeat",
+        Round => "round",
+        Space => "space",
+    }
+}
+
+css_keywords! {
+    /// `box-sizing`。
+    BoxSizing {
+        ContentBox => "content-box",
+        BorderBox => "border-box",
+    }
+}
+
+css_keywords! {
+    /// `overflow`・`overflow-x`・`overflow-y`。
+    Overflow {
+        Visible => "visible",
+        Hidden => "hidden",
+        Clip => "clip",
+        Scroll => "scroll",
+        Auto => "auto",
+    }
+}
+
+css_keywords! {
+    /// `text-overflow`。
+    TextOverflow {
+        Clip => "clip",
+        Ellipsis => "ellipsis",
+    }
+}
+
+css_keywords! {
+    /// `line-break`。
+    LineBreak {
+        Auto => "auto",
+        Loose => "loose",
+        Normal => "normal",
+        Strict => "strict",
+        Anywhere => "anywhere",
+    }
+}
+
+css_keywords! {
+    /// `text-justify`。
+    TextJustify {
+        Auto => "auto",
+        None => "none",
+        InterWord => "inter-word",
+        InterCharacter => "inter-character",
+        Distribute => "distribute",
+    }
+}
+
+css_keywords! {
+    /// `overflow-wrap`（`word-wrap`）。
+    OverflowWrap {
+        Normal => "normal",
+        BreakWord => "break-word",
+        Anywhere => "anywhere",
+    }
+}
+
+css_keywords! {
+    /// `font-kerning`。
+    FontKerning {
+        Auto => "auto",
+        Normal => "normal",
+        None => "none",
+    }
+}
+
+css_keywords! {
+    /// `font-variant-position`。
+    FontVariantPosition {
+        Normal => "normal",
+        Sub => "sub",
+        Super => "super",
+    }
+}
+
+css_keywords! {
+    /// `unicode-bidi`。
+    UnicodeBidi {
+        Normal => "normal",
+        Embed => "embed",
+        Isolate => "isolate",
+        BidiOverride => "bidi-override",
+        IsolateOverride => "isolate-override",
+        Plaintext => "plaintext",
+    }
+}
+
+css_keywords! {
+    /// `caption-side`。
+    CaptionSide {
+        Top => "top",
+        Bottom => "bottom",
+    }
+}
+
+css_keywords! {
+    /// `empty-cells`。
+    EmptyCells {
+        Show => "show",
+        Hide => "hide",
+    }
+}
+
+css_keywords! {
+    /// `table-layout`。
+    TableLayout {
+        Auto => "auto",
+        Fixed => "fixed",
+    }
+}
+
+css_keywords! {
+    /// `list-style-position`。
+    ListStylePosition {
+        Outside => "outside",
+        Inside => "inside",
+    }
+}
+
+css_keywords! {
+    /// `ruby-align`。
+    RubyAlign {
+        Start => "start",
+        Center => "center",
+        SpaceBetween => "space-between",
+        SpaceAround => "space-around",
+    }
+}
+
+css_keywords! {
+    /// `ruby-overhang`。
+    RubyOverhang {
+        Auto => "auto",
+        None => "none",
+    }
+}
+
+css_keywords! {
+    /// `text-spacing-trim`。
+    TextSpacingTrim {
+        Normal => "normal",
+        TrimStart => "trim-start",
+        SpaceAll => "space-all",
+        SpaceFirst => "space-first",
+        TrimAll => "trim-all",
+    }
+}
+
+css_keywords! {
+    /// `text-orientation`。
+    TextOrientation {
+        Mixed => "mixed",
+        Upright => "upright",
+        Sideways => "sideways",
+    }
+}
+
+css_keywords! {
+    /// `text-decoration-style`。
+    DecorationStyle {
+        Solid => "solid",
+        Double => "double",
+        Dotted => "dotted",
+        Dashed => "dashed",
+        Wavy => "wavy",
+    }
+}
+
+css_keywords! {
+    /// `object-fit`。
+    ObjectFit {
+        Fill => "fill",
+        Contain => "contain",
+        Cover => "cover",
+        None => "none",
+        ScaleDown => "scale-down",
+    }
+}
+
+css_keywords! {
+    /// 枠線（`border-style`）と `outline-style` の線の種類。`auto` は `outline-style` だけが持つ。
+    LineStyle {
+        None => "none",
+        Hidden => "hidden",
+        Dotted => "dotted",
+        Dashed => "dashed",
+        Solid => "solid",
+        Double => "double",
+        Groove => "groove",
+        Ridge => "ridge",
+        Inset => "inset",
+        Outset => "outset",
+        Auto => "auto",
+    }
+}
+
+/// 要素に書かれた `writing-mode`。ページ全体の向き（`WritingMode`）とは別で、
+/// 要素の途中で向きを切り替えるかを決めるために持つ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElementWritingMode {
+    /// `horizontal-tb`。
+    HorizontalTb,
+    /// `vertical-rl`。
+    VerticalRl,
+    /// `vertical-lr`。
+    VerticalLr,
+    /// `sideways-rl`。
+    SidewaysRl,
+    /// `sideways-lr`。
+    SidewaysLr,
+    /// 知らない値のうち、`vertical`・`sideways` で始まるもの。表の中の向きの判定
+    /// （`is_vertical`）だけが縦として扱う。
+    UnknownVertical,
+    /// 上のどれでもない値。
+    Other,
+}
+
+impl ElementWritingMode {
+    /// 小文字にして前後の空白を除いたキーワードを読む。
+    pub(crate) fn parse(keyword: &str) -> Self {
+        match keyword {
+            "horizontal-tb" => Self::HorizontalTb,
+            "vertical-rl" => Self::VerticalRl,
+            "vertical-lr" => Self::VerticalLr,
+            "sideways-rl" => Self::SidewaysRl,
+            "sideways-lr" => Self::SidewaysLr,
+            other if other.starts_with("vertical") || other.starts_with("sideways") => {
+                Self::UnknownVertical
+            }
+            _ => Self::Other,
+        }
+    }
+
+    /// 縦に流すと決まっている 4 つの値か。
+    pub fn is_known_vertical(self) -> bool {
+        matches!(
+            self,
+            Self::VerticalRl | Self::VerticalLr | Self::SidewaysRl | Self::SidewaysLr
+        )
+    }
+
+    /// `vertical`・`sideways` で始まる値か（知らない値も含む）。
+    pub(crate) fn is_vertical(self) -> bool {
+        self.is_known_vertical() || self == Self::UnknownVertical
+    }
+}
+
+/// `justify-items`・`justify-self` の値。flex の言い方（`flex-start` など）は同じ位置にまとめる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemAlignment {
+    /// `auto`。`justify-self` のときは、`justify-items` の値に従う。
+    Auto,
+    /// `stretch`。
+    Stretch,
+    /// `start`・`flex-start`・`self-start`・`left`。
+    Start,
+    /// `end`・`flex-end`・`self-end`・`right`。
+    End,
+    /// `center`。
+    Center,
+    /// `baseline`。
+    Baseline,
+    /// 上のどれでもない値。配置としては `stretch` と同じに扱う。
+    Other,
+}
+
+impl ItemAlignment {
+    /// 小文字にして前後の空白を除いたキーワードを読む。
+    pub(crate) fn parse(keyword: &str) -> Self {
+        match keyword {
+            "auto" => Self::Auto,
+            "stretch" => Self::Stretch,
+            "start" | "flex-start" | "self-start" | "left" => Self::Start,
+            "end" | "flex-end" | "self-end" | "right" => Self::End,
+            "center" => Self::Center,
+            "baseline" => Self::Baseline,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// `text-wrap`・`text-wrap-mode`・`text-wrap-style` を 1 つにした値。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextWrap {
+    /// 既定。
+    Wrap,
+    /// `nowrap`。
+    Nowrap,
+    /// `balance`。
+    Balance,
+    /// `pretty`。
+    Pretty,
+}
+
+impl TextWrap {
+    /// 小文字にして前後の空白を除いた値を読む。キーワードを含んでいれば、その順に優先する。
+    pub(crate) fn parse(value: &str) -> Self {
+        if value.contains("nowrap") {
+            Self::Nowrap
+        } else if value.contains("balance") {
+            Self::Balance
+        } else if value.contains("pretty") {
+            Self::Pretty
+        } else {
+            Self::Wrap
+        }
+    }
+}
+
+/// `text-autospace`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAutospace {
+    /// `normal`。
+    Normal,
+    /// `no-autospace` を含む値。
+    NoAutospace,
+    /// 上のどちらでもない値（`ideograph-alpha` など）。
+    Other,
+}
+
+impl TextAutospace {
+    /// 小文字にして前後の空白を除いた値を読む。
+    pub(crate) fn parse(value: &str) -> Self {
+        if value.contains("no-autospace") {
+            Self::NoAutospace
+        } else if value == "normal" {
+            Self::Normal
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// `grid-auto-flow`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GridAutoFlow {
+    /// `column` を含むか（含まなければ `row`）。
+    pub column: bool,
+    /// `dense` を含むか。
+    pub dense: bool,
+}
+
+impl GridAutoFlow {
+    /// 小文字にして前後の空白を除いた値を読む。
+    pub(crate) fn parse(value: &str) -> Self {
+        Self {
+            column: value.contains("column"),
+            dense: value.contains("dense"),
+        }
+    }
+}
+
+/// `break-before`・`break-after` が求める、次のページの左右。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageParity {
+    /// 右ページ（奇数ページ）。
+    Recto,
+    /// 左ページ（偶数ページ）。
+    Verso,
+}
+
+/// `mix-blend-mode`・`background-blend-mode` の値（`normal` は持たず、`None` にする）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlendKeyword {
+    /// 描き方を持つ合成の名前。
+    Mode(crate::display::BlendMode),
+    /// 知らない名前。合成のグループを作るかの判定だけに使い、描き方は変えない。
+    Other,
+}
+
+impl BlendKeyword {
+    /// `normal` 以外のキーワードを読む。
+    pub(crate) fn parse(keyword: &str) -> Self {
+        crate::display::BlendMode::from_css(keyword).map_or(Self::Other, Self::Mode)
+    }
+
+    /// 描き方を持つ合成なら、その名前。
+    pub fn mode(self) -> Option<crate::display::BlendMode> {
+        match self {
+            Self::Mode(mode) => Some(mode),
+            Self::Other => None,
+        }
+    }
+}
+
+/// `background-size` の 1 辺の長さ。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SizeValue {
+    /// px。
+    Px(f32),
+    /// 背景を置く箱に対する割合（`50%` なら 50）。
+    Percent(f32),
+}
+
+impl SizeValue {
+    fn parse(token: &str) -> Option<Self> {
+        if let Some(pct) = token.strip_suffix('%') {
+            pct.parse::<f32>().ok().map(Self::Percent)
+        } else {
+            token
+                .trim_end_matches("px")
+                .parse::<f32>()
+                .ok()
+                .map(Self::Px)
+        }
+    }
+
+    /// `base`（箱の幅か高さ）に対する px。
+    pub fn resolve(self, base: f32) -> f32 {
+        match self {
+            Self::Px(px) => px,
+            Self::Percent(pct) => base * pct / 100.0,
+        }
+    }
+}
+
+/// `background-size`。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BackgroundSize {
+    /// `cover`。
+    Cover,
+    /// `contain`。
+    Contain,
+    /// 長さで決める。`auto` や読めない値の辺は `None`。
+    Explicit {
+        /// 幅。
+        width: Option<SizeValue>,
+        /// 高さ。
+        height: Option<SizeValue>,
+    },
+}
+
+impl BackgroundSize {
+    /// 値を読む。`cover`・`contain` 以外は、1 つめと 2 つめの語を長さとして読む。
+    pub(crate) fn parse(value: &str) -> Self {
+        match value {
+            "cover" => Self::Cover,
+            "contain" => Self::Contain,
+            size => {
+                let mut parts = size.split_whitespace();
+                let first = parts.next().unwrap_or("auto");
+                let second = parts.next().unwrap_or("auto");
+                Self::Explicit {
+                    width: SizeValue::parse(first),
+                    height: SizeValue::parse(second),
+                }
+            }
+        }
+    }
+}
+
+/// `font-variant-numeric` の値を、字体の機能（タグと値）の並びにする。知らない語は読み飛ばす。
+fn numeric_font_features(value: &str) -> Vec<(&'static str, u32)> {
+    let mut out = Vec::new();
+    for token in value.split_whitespace() {
+        match token {
+            "lining-nums" => out.push(("lnum", 1)),
+            "oldstyle-nums" => out.push(("onum", 1)),
+            "proportional-nums" => out.push(("pnum", 1)),
+            "tabular-nums" => out.push(("tnum", 1)),
+            "diagonal-fractions" => out.push(("frac", 1)),
+            "stacked-fractions" => out.push(("afrc", 1)),
+            "ordinal" => out.push(("ordn", 1)),
+            "slashed-zero" => out.push(("zero", 1)),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `font-variant-ligatures` の値を、字体の機能の並びにする。知らない語は読み飛ばす。
+fn ligature_font_features(value: &str) -> Vec<(&'static str, u32)> {
+    let mut out = Vec::new();
+    for token in value.split_whitespace() {
+        match token {
+            "none" => out.extend([("liga", 0), ("clig", 0), ("dlig", 0), ("hlig", 0)]),
+            "common-ligatures" => out.push(("liga", 1)),
+            "no-common-ligatures" => out.push(("liga", 0)),
+            "discretionary-ligatures" => out.push(("dlig", 1)),
+            "no-discretionary-ligatures" => out.push(("dlig", 0)),
+            "historical-ligatures" => out.push(("hlig", 1)),
+            "no-historical-ligatures" => out.push(("hlig", 0)),
+            "contextual" => out.push(("calt", 1)),
+            "no-contextual" => out.push(("calt", 0)),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `font-variant-east-asian` の値を、字体の機能の並びにする。知らない語は読み飛ばす。
+fn east_asian_font_features(value: &str) -> Vec<(&'static str, u32)> {
+    let mut out = Vec::new();
+    for token in value.split_whitespace() {
+        match token {
+            "jis78" => out.push(("jp78", 1)),
+            "jis83" => out.push(("jp83", 1)),
+            "jis90" => out.push(("jp90", 1)),
+            "jis04" => out.push(("jp04", 1)),
+            "simplified" => out.push(("smpl", 1)),
+            "traditional" => out.push(("trad", 1)),
+            "full-width" => out.push(("fwid", 1)),
+            "proportional-width" => out.push(("pwid", 1)),
+            "ruby" => out.push(("ruby", 1)),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Fully resolved style for one element in context.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -659,15 +1220,15 @@ pub struct ComputedStyle {
     /// `border-radius` in px (uniform corners).
     pub border_radius: f32,
     /// `text-decoration-style`: solid/dashed/dotted/double/wavy.
-    pub decoration_style: Option<String>,
+    pub decoration_style: Option<DecorationStyle>,
     /// `object-fit` for images: contain/cover/fill/none.
-    pub object_fit: Option<String>,
+    pub object_fit: Option<ObjectFit>,
     /// `writing-mode` declared on this element, when it differs
     /// from the book flow (recorded; per-element flow switching
     /// inside a block is approximated, see coverage doc).
-    pub writing_mode: Option<String>,
+    pub writing_mode: Option<ElementWritingMode>,
     /// `text-orientation: upright/sideways` in vertical text.
-    pub text_orientation: Option<String>,
+    pub text_orientation: Option<TextOrientation>,
     pub display: Display,
     pub flex_direction: FlexDirection,
     pub flex_wrap: bool,
@@ -716,23 +1277,23 @@ pub struct ComputedStyle {
     pub background_gradient: Option<Gradient>,
     /// `background-image: url(...)` raw reference (internal only).
     pub background_image: Option<String>,
-    pub background_size: Option<String>,
+    pub background_size: Option<BackgroundSize>,
     pub background_position: (f32, f32),
-    pub background_repeat: String,
+    pub background_repeat: BackgroundRepeat,
     pub outline_width: f32,
     pub outline_color: Option<[u8; 4]>,
-    pub outline_style: Option<String>,
+    pub outline_style: Option<LineStyle>,
     pub outline_offset: f32,
     pub border_image_gradient: Option<Gradient>,
     pub border_image_source: Option<String>,
     /// `border-image-slice` as fractions (top/right/bottom/left).
     pub border_image_slice: [f32; 4],
     /// `border-image-repeat` keyword.
-    pub border_image_repeat: String,
+    pub border_image_repeat: BorderImageRepeat,
     pub filter: Vec<FilterFn>,
     pub backdrop_filter: Vec<FilterFn>,
-    pub mix_blend_mode: Option<String>,
-    pub background_blend_mode: Option<String>,
+    pub mix_blend_mode: Option<BlendKeyword>,
+    pub background_blend_mode: Option<BlendKeyword>,
     pub isolation: bool,
     pub clip_path: Option<ClipPath>,
     pub mask_image: Option<String>,
@@ -742,25 +1303,25 @@ pub struct ComputedStyle {
     /// border widths top/right/bottom/left in px.
     pub border_widths: [f32; 4],
     pub border_colors: [Option<[u8; 4]>; 4],
-    pub border_styles: [Option<String>; 4],
-    pub box_sizing: String,
-    pub overflow_x: String,
-    pub overflow_y: String,
+    pub border_styles: [Option<LineStyle>; 4],
+    pub box_sizing: BoxSizing,
+    pub overflow_x: Overflow,
+    pub overflow_y: Overflow,
     pub aspect_ratio: Option<f32>,
-    pub text_overflow: String,
-    pub line_break: String,
-    pub text_justify: String,
+    pub text_overflow: TextOverflow,
+    pub line_break: LineBreak,
+    pub text_justify: TextJustify,
     pub text_align_last: Option<TextAlign>,
     pub hanging_punctuation: bool,
-    pub overflow_wrap: String,
+    pub overflow_wrap: OverflowWrap,
     pub word_spacing: f32,
-    pub font_variant_numeric: String,
-    pub font_variant_ligatures: String,
-    pub font_variant_position: String,
-    pub font_variant_east_asian: String,
+    pub font_variant_numeric: Vec<(&'static str, u32)>,
+    pub font_variant_ligatures: Vec<(&'static str, u32)>,
+    pub font_variant_position: FontVariantPosition,
+    pub font_variant_east_asian: Vec<(&'static str, u32)>,
     pub font_variant_alternates: String,
     pub font_feature_settings: Vec<(String, u32)>,
-    pub font_kerning: String,
+    pub font_kerning: FontKerning,
     /// `font-stretch` as a percentage (100 = normal).
     pub font_stretch: f32,
     pub font_variation_settings: Vec<(String, f32)>,
@@ -768,16 +1329,16 @@ pub struct ComputedStyle {
     pub counter_reset: Vec<(String, i32)>,
     pub counter_increment: Vec<(String, i32)>,
     pub counter_set: Vec<(String, i32)>,
-    pub unicode_bidi: String,
-    pub caption_side: String,
-    pub empty_cells: String,
-    pub table_layout: String,
+    pub unicode_bidi: UnicodeBidi,
+    pub caption_side: CaptionSide,
+    pub empty_cells: EmptyCells,
+    pub table_layout: TableLayout,
     pub border_collapse: bool,
     pub border_spacing: (f32, f32),
     pub align_content: Option<JustifyContent>,
-    pub justify_items: String,
-    pub justify_self: String,
-    pub grid_auto_flow: String,
+    pub justify_items: ItemAlignment,
+    pub justify_self: ItemAlignment,
+    pub grid_auto_flow: GridAutoFlow,
     pub grid_area: Option<String>,
     pub grid_template_areas: Vec<Vec<String>>,
     pub grid_column_start: Option<i32>,
@@ -786,9 +1347,9 @@ pub struct ComputedStyle {
     pub grid_row_end: Option<i32>,
     pub grid_auto_columns: Vec<TrackSize>,
     pub grid_auto_rows: Vec<TrackSize>,
-    pub list_style_position: String,
+    pub list_style_position: ListStylePosition,
     pub list_style_image: Option<String>,
-    pub ruby_align: String,
+    pub ruby_align: RubyAlign,
     pub text_underline_offset: Option<f32>,
     pub accent_color: Option<[u8; 4]>,
     pub caret_color: Option<[u8; 4]>,
@@ -807,12 +1368,12 @@ pub struct ComputedStyle {
     pub tab_size: f32,
     /// `text-spacing-trim`: normal/trim-start/space-all/
     /// space-first/trim-all (inherited).
-    pub text_spacing_trim: String,
+    pub text_spacing_trim: TextSpacingTrim,
     /// `text-autospace`: normal/no-autospace/ideograph-alpha/
     /// ideograph-numeric (inherited).
-    pub text_autospace: String,
+    pub text_autospace: TextAutospace,
     /// `ruby-overhang`: auto/none (inherited).
-    pub ruby_overhang: String,
+    pub ruby_overhang: RubyOverhang,
     /// `initial-letter` size in lines, when set.
     pub initial_letter: Option<f32>,
     /// `column-span: all`.
@@ -825,11 +1386,11 @@ pub struct ComputedStyle {
     pub hyphenate_limit_chars: (usize, usize, usize),
     /// `text-wrap-mode` / `text-wrap-style` / `text-wrap`
     /// keywords (inherited): nowrap/balance/pretty/stable.
-    pub text_wrap: String,
+    pub text_wrap: TextWrap,
     /// `break-before/after: recto/verso/column` (page parity
     /// and column breaks beyond plain page breaks).
-    pub break_before_parity: Option<String>,
-    pub break_after_parity: Option<String>,
+    pub break_before_parity: Option<PageParity>,
+    pub break_after_parity: Option<PageParity>,
     pub break_before_column: bool,
     pub break_after_column: bool,
     /// Named page (`page: name`), matched against `@page name`.
@@ -931,7 +1492,7 @@ impl Default for ComputedStyle {
             background_image: None,
             background_size: None,
             background_position: (0.0, 0.0),
-            background_repeat: "repeat".to_string(),
+            background_repeat: BackgroundRepeat::Repeat,
             outline_width: 0.0,
             outline_color: None,
             outline_style: None,
@@ -939,7 +1500,7 @@ impl Default for ComputedStyle {
             border_image_gradient: None,
             border_image_source: None,
             border_image_slice: [0.333, 0.333, 0.333, 0.333],
-            border_image_repeat: "stretch".to_string(),
+            border_image_repeat: BorderImageRepeat::Stretch,
             filter: Vec::new(),
             backdrop_filter: Vec::new(),
             mix_blend_mode: None,
@@ -951,41 +1512,41 @@ impl Default for ComputedStyle {
             padding_sides: [0.0; 4],
             border_widths: [0.0; 4],
             border_colors: [None; 4],
-            border_styles: [None, None, None, None],
-            box_sizing: "content-box".to_string(),
-            overflow_x: "visible".to_string(),
-            overflow_y: "visible".to_string(),
+            border_styles: [None; 4],
+            box_sizing: BoxSizing::ContentBox,
+            overflow_x: Overflow::Visible,
+            overflow_y: Overflow::Visible,
             aspect_ratio: None,
-            text_overflow: "clip".to_string(),
-            line_break: "auto".to_string(),
-            text_justify: "auto".to_string(),
+            text_overflow: TextOverflow::Clip,
+            line_break: LineBreak::Auto,
+            text_justify: TextJustify::Auto,
             text_align_last: None,
             hanging_punctuation: false,
-            overflow_wrap: "normal".to_string(),
+            overflow_wrap: OverflowWrap::Normal,
             word_spacing: 0.0,
-            font_variant_numeric: String::new(),
-            font_variant_ligatures: String::new(),
-            font_variant_position: String::new(),
-            font_variant_east_asian: String::new(),
+            font_variant_numeric: Vec::new(),
+            font_variant_ligatures: Vec::new(),
+            font_variant_position: FontVariantPosition::Normal,
+            font_variant_east_asian: Vec::new(),
             font_variant_alternates: String::new(),
             font_feature_settings: Vec::new(),
-            font_kerning: "auto".to_string(),
+            font_kerning: FontKerning::Auto,
             font_stretch: 100.0,
             font_variation_settings: Vec::new(),
             quotes: Vec::new(),
             counter_reset: Vec::new(),
             counter_increment: Vec::new(),
             counter_set: Vec::new(),
-            unicode_bidi: "normal".to_string(),
-            caption_side: "top".to_string(),
-            empty_cells: "show".to_string(),
-            table_layout: "auto".to_string(),
+            unicode_bidi: UnicodeBidi::Normal,
+            caption_side: CaptionSide::Top,
+            empty_cells: EmptyCells::Show,
+            table_layout: TableLayout::Auto,
             border_collapse: false,
             border_spacing: (0.0, 0.0),
             align_content: None,
-            justify_items: "stretch".to_string(),
-            justify_self: "auto".to_string(),
-            grid_auto_flow: "row".to_string(),
+            justify_items: ItemAlignment::Stretch,
+            justify_self: ItemAlignment::Auto,
+            grid_auto_flow: GridAutoFlow::default(),
             grid_area: None,
             grid_template_areas: Vec::new(),
             grid_column_start: None,
@@ -994,9 +1555,9 @@ impl Default for ComputedStyle {
             grid_row_end: None,
             grid_auto_columns: Vec::new(),
             grid_auto_rows: Vec::new(),
-            list_style_position: "outside".to_string(),
+            list_style_position: ListStylePosition::Outside,
             list_style_image: None,
-            ruby_align: "space-around".to_string(),
+            ruby_align: RubyAlign::SpaceAround,
             text_underline_offset: None,
             accent_color: None,
             caret_color: None,
@@ -1006,15 +1567,15 @@ impl Default for ComputedStyle {
             orphans: 2,
             widows: 2,
             tab_size: 8.0,
-            text_spacing_trim: "normal".to_string(),
-            text_autospace: "normal".to_string(),
-            ruby_overhang: "auto".to_string(),
+            text_spacing_trim: TextSpacingTrim::Normal,
+            text_autospace: TextAutospace::Normal,
+            ruby_overhang: RubyOverhang::Auto,
             initial_letter: None,
             column_span_all: false,
             column_rule: None,
             hyphenate_character: None,
             hyphenate_limit_chars: (5, 2, 2),
-            text_wrap: "wrap".to_string(),
+            text_wrap: TextWrap::Wrap,
             break_before_parity: None,
             break_after_parity: None,
             break_before_column: false,
@@ -2089,12 +2650,12 @@ fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
         orphans: parent.orphans,
         widows: parent.widows,
         tab_size: parent.tab_size,
-        text_spacing_trim: parent.text_spacing_trim.clone(),
-        text_autospace: parent.text_autospace.clone(),
-        ruby_overhang: parent.ruby_overhang.clone(),
+        text_spacing_trim: parent.text_spacing_trim,
+        text_autospace: parent.text_autospace,
+        ruby_overhang: parent.ruby_overhang,
         hyphenate_character: parent.hyphenate_character.clone(),
         hyphenate_limit_chars: parent.hyphenate_limit_chars,
-        text_wrap: parent.text_wrap.clone(),
+        text_wrap: parent.text_wrap,
         ruby_under: parent.ruby_under,
         hyphens: parent.hyphens,
         letter_spacing: parent.letter_spacing,
@@ -2110,33 +2671,33 @@ fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
         list_style_type: parent.list_style_type.clone(),
         direction_rtl: parent.direction_rtl,
         small_caps: parent.small_caps,
-        decoration_style: parent.decoration_style.clone(),
-        writing_mode: parent.writing_mode.clone(),
-        text_orientation: parent.text_orientation.clone(),
+        decoration_style: parent.decoration_style,
+        writing_mode: parent.writing_mode,
+        text_orientation: parent.text_orientation,
         custom_properties: parent.custom_properties.clone(),
         text_shadow: parent.text_shadow.clone(),
         quotes: parent.quotes.clone(),
-        line_break: parent.line_break.clone(),
-        text_justify: parent.text_justify.clone(),
+        line_break: parent.line_break,
+        text_justify: parent.text_justify,
         hanging_punctuation: parent.hanging_punctuation,
-        overflow_wrap: parent.overflow_wrap.clone(),
+        overflow_wrap: parent.overflow_wrap,
         word_spacing: parent.word_spacing,
         font_variant_numeric: parent.font_variant_numeric.clone(),
         font_variant_ligatures: parent.font_variant_ligatures.clone(),
-        font_variant_position: parent.font_variant_position.clone(),
+        font_variant_position: parent.font_variant_position,
         font_variant_east_asian: parent.font_variant_east_asian.clone(),
         font_variant_alternates: parent.font_variant_alternates.clone(),
         font_feature_settings: parent.font_feature_settings.clone(),
-        font_kerning: parent.font_kerning.clone(),
+        font_kerning: parent.font_kerning,
         font_stretch: parent.font_stretch,
         font_variation_settings: parent.font_variation_settings.clone(),
-        unicode_bidi: parent.unicode_bidi.clone(),
-        caption_side: parent.caption_side.clone(),
-        empty_cells: parent.empty_cells.clone(),
+        unicode_bidi: parent.unicode_bidi,
+        caption_side: parent.caption_side,
+        empty_cells: parent.empty_cells,
         border_collapse: parent.border_collapse,
         border_spacing: parent.border_spacing,
-        list_style_position: parent.list_style_position.clone(),
-        ruby_align: parent.ruby_align.clone(),
+        list_style_position: parent.list_style_position,
+        ruby_align: parent.ruby_align,
         ..ComputedStyle::default()
     }
 }
@@ -2186,16 +2747,16 @@ fn apply_font_declaration(
             style.small_caps = style.all_small_caps || v.contains("small-caps");
         }
         "font-variant-numeric" => {
-            style.font_variant_numeric = v.to_ascii_lowercase();
+            style.font_variant_numeric = numeric_font_features(&v.to_ascii_lowercase());
         }
         "font-variant-ligatures" => {
-            style.font_variant_ligatures = v.to_ascii_lowercase();
+            style.font_variant_ligatures = ligature_font_features(&v.to_ascii_lowercase());
         }
         "font-variant-position" => {
-            style.font_variant_position = v.to_ascii_lowercase();
+            style.font_variant_position = FontVariantPosition::parse(&v.to_ascii_lowercase());
         }
         "font-variant-east-asian" => {
-            style.font_variant_east_asian = v.to_ascii_lowercase();
+            style.font_variant_east_asian = east_asian_font_features(&v.to_ascii_lowercase());
         }
         "font-variant-alternates" => {
             style.font_variant_alternates = v.to_ascii_lowercase();
@@ -2216,7 +2777,7 @@ fn apply_font_declaration(
         "font-feature-settings" => {
             style.font_feature_settings = parse_feature_settings(v);
         }
-        "font-kerning" => style.font_kerning = v.to_ascii_lowercase(),
+        "font-kerning" => style.font_kerning = FontKerning::parse(&v.to_ascii_lowercase()),
         "font-stretch" | "font-width" => {
             style.font_stretch = match v.trim().to_ascii_lowercase().as_str() {
                 "ultra-condensed" => 50.0,
@@ -2371,15 +2932,7 @@ fn apply_text_layout_declaration(
         }
         "text-wrap" | "text-wrap-mode" | "text-wrap-style" => {
             let v = v.trim().to_ascii_lowercase();
-            style.text_wrap = if v.contains("nowrap") {
-                "nowrap".to_string()
-            } else if v.contains("balance") {
-                "balance".to_string()
-            } else if v.contains("pretty") {
-                "pretty".to_string()
-            } else {
-                "wrap".to_string()
-            };
+            style.text_wrap = TextWrap::parse(&v);
         }
         "letter-spacing" => {
             if v.eq_ignore_ascii_case("normal") {
@@ -2404,7 +2957,7 @@ fn apply_text_layout_declaration(
             style.break_all = v.eq_ignore_ascii_case("break-all");
         }
         "overflow-wrap" | "word-wrap" => {
-            style.overflow_wrap = v.to_ascii_lowercase();
+            style.overflow_wrap = OverflowWrap::parse(&v.to_ascii_lowercase());
             if v.eq_ignore_ascii_case("anywhere") {
                 style.break_all = true;
             }
@@ -2421,14 +2974,14 @@ fn apply_text_layout_declaration(
             style.direction_rtl = v.eq_ignore_ascii_case("rtl");
         }
         "writing-mode" | "-epub-writing-mode" => {
-            style.writing_mode = Some(v.to_ascii_lowercase());
+            style.writing_mode = Some(ElementWritingMode::parse(&v.to_ascii_lowercase()));
         }
         "text-orientation" => {
-            style.text_orientation = Some(v.to_ascii_lowercase());
+            style.text_orientation = Some(TextOrientation::parse(&v.to_ascii_lowercase()));
         }
-        "text-overflow" => style.text_overflow = v.to_ascii_lowercase(),
-        "line-break" => style.line_break = v.to_ascii_lowercase(),
-        "text-justify" => style.text_justify = v.to_ascii_lowercase(),
+        "text-overflow" => style.text_overflow = TextOverflow::parse(&v.to_ascii_lowercase()),
+        "line-break" => style.line_break = LineBreak::parse(&v.to_ascii_lowercase()),
+        "text-justify" => style.text_justify = TextJustify::parse(&v.to_ascii_lowercase()),
         "text-align-last" => {
             style.text_align_last = Some(match v.to_ascii_lowercase().as_str() {
                 "center" => TextAlign::Center,
@@ -2447,7 +3000,7 @@ fn apply_text_layout_declaration(
                 parse_length(v, em, ctx).unwrap_or(0.0).clamp(-em, em * 4.0)
             };
         }
-        "unicode-bidi" => style.unicode_bidi = v.to_ascii_lowercase(),
+        "unicode-bidi" => style.unicode_bidi = UnicodeBidi::parse(&v.to_ascii_lowercase()),
         _ => return false,
     }
     true
@@ -2498,13 +3051,13 @@ fn apply_text_style_declaration(
             style.emphasis_under = v.contains("under") || v.contains("left");
         }
         "text-spacing-trim" => {
-            style.text_spacing_trim = v.trim().to_ascii_lowercase();
+            style.text_spacing_trim = TextSpacingTrim::parse(&v.trim().to_ascii_lowercase());
         }
         "text-autospace" => {
-            style.text_autospace = v.trim().to_ascii_lowercase();
+            style.text_autospace = TextAutospace::parse(&v.trim().to_ascii_lowercase());
         }
         "ruby-overhang" => {
-            style.ruby_overhang = v.trim().to_ascii_lowercase();
+            style.ruby_overhang = RubyOverhang::parse(&v.trim().to_ascii_lowercase());
         }
         "initial-letter" => {
             // <number> [<integer>]: size in lines.
@@ -2551,7 +3104,7 @@ fn apply_text_style_declaration(
             };
         }
         "text-decoration-style" => {
-            style.decoration_style = Some(v.to_ascii_lowercase());
+            style.decoration_style = Some(DecorationStyle::parse(&v.to_ascii_lowercase()));
         }
         "content" => {
             style.content = Some(v.to_string());
@@ -2560,7 +3113,7 @@ fn apply_text_style_declaration(
         "counter-reset" => style.counter_reset = parse_counter_list(v, 0),
         "counter-increment" => style.counter_increment = parse_counter_list(v, 1),
         "counter-set" => style.counter_set = parse_counter_list(v, 0),
-        "ruby-align" => style.ruby_align = v.to_ascii_lowercase(),
+        "ruby-align" => style.ruby_align = RubyAlign::parse(&v.to_ascii_lowercase()),
         "text-underline-offset" => {
             style.text_underline_offset = parse_length(v, em, ctx);
         }
@@ -2602,16 +3155,17 @@ fn apply_paint_declaration(
                     t.as_str(),
                     "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round"
                 ) {
-                    style.background_repeat = t.clone();
+                    style.background_repeat = BackgroundRepeat::parse(&t);
                 } else if matches!(t.as_str(), "cover" | "contain" | "auto") {
-                    style.background_size = Some(t.clone());
+                    style.background_size = Some(BackgroundSize::parse(&t));
                 }
             }
             if let Some((_, size)) = v.split_once('/') {
                 let size = size.trim();
                 if !size.is_empty() {
-                    style.background_size =
-                        Some(size.split_whitespace().next().unwrap_or(size).to_string());
+                    style.background_size = Some(BackgroundSize::parse(
+                        size.split_whitespace().next().unwrap_or(size),
+                    ));
                 }
             }
         }
@@ -2624,7 +3178,7 @@ fn apply_paint_declaration(
             }
         }
         "object-fit" => {
-            style.object_fit = Some(v.to_ascii_lowercase());
+            style.object_fit = Some(ObjectFit::parse(&v.to_ascii_lowercase()));
         }
         "object-position" => {
             let mut pos = (0.5f32, 0.5f32);
@@ -2715,10 +3269,12 @@ fn apply_paint_declaration(
                 style.background_image = extract_url(v);
             }
         }
-        "background-size" => style.background_size = Some(v.to_ascii_lowercase()),
+        "background-size" => {
+            style.background_size = Some(BackgroundSize::parse(&v.to_ascii_lowercase()))
+        }
         "background-position" => style.background_position = parse_position(v),
         "background-repeat" => {
-            style.background_repeat = v.to_ascii_lowercase();
+            style.background_repeat = BackgroundRepeat::parse(&v.to_ascii_lowercase());
         }
         "filter" => {
             style.filter = parse_filter(v, em, ctx, style.color);
@@ -2730,14 +3286,14 @@ fn apply_paint_declaration(
             style.mix_blend_mode = if v.eq_ignore_ascii_case("normal") {
                 None
             } else {
-                Some(v.to_ascii_lowercase())
+                Some(BlendKeyword::parse(&v.to_ascii_lowercase()))
             };
         }
         "background-blend-mode" => {
             style.background_blend_mode = if v.eq_ignore_ascii_case("normal") {
                 None
             } else {
-                Some(v.to_ascii_lowercase())
+                Some(BlendKeyword::parse(&v.to_ascii_lowercase()))
             };
         }
         "isolation" => style.isolation = v.eq_ignore_ascii_case("isolate"),
@@ -2850,42 +3406,42 @@ fn apply_box_model_declaration(
         // Logical sizes map through the element's
         // writing mode (vertical: inline = height).
         "inline-size" => {
-            if is_vertical_mode(style.writing_mode.as_deref()) {
+            if is_vertical_mode(style.writing_mode) {
                 style.height = parse_box_length(v, em, ctx, ctx.page_height);
             } else {
                 style.width = parse_box_length(v, em, ctx, ctx.page_width);
             }
         }
         "block-size" => {
-            if is_vertical_mode(style.writing_mode.as_deref()) {
+            if is_vertical_mode(style.writing_mode) {
                 style.width = parse_box_length(v, em, ctx, ctx.page_width);
             } else {
                 style.height = parse_box_length(v, em, ctx, ctx.page_height);
             }
         }
         "min-inline-size" => {
-            if is_vertical_mode(style.writing_mode.as_deref()) {
+            if is_vertical_mode(style.writing_mode) {
                 style.min_height = parse_box_length(v, em, ctx, ctx.page_height);
             } else {
                 style.min_width = parse_box_length(v, em, ctx, ctx.page_width);
             }
         }
         "max-inline-size" => {
-            if is_vertical_mode(style.writing_mode.as_deref()) {
+            if is_vertical_mode(style.writing_mode) {
                 style.max_height = parse_box_length(v, em, ctx, ctx.page_height);
             } else {
                 style.max_width = parse_box_length(v, em, ctx, ctx.page_width);
             }
         }
         "min-block-size" => {
-            if is_vertical_mode(style.writing_mode.as_deref()) {
+            if is_vertical_mode(style.writing_mode) {
                 style.min_width = parse_box_length(v, em, ctx, ctx.page_width);
             } else {
                 style.min_height = parse_box_length(v, em, ctx, ctx.page_height);
             }
         }
         "max-block-size" => {
-            if is_vertical_mode(style.writing_mode.as_deref()) {
+            if is_vertical_mode(style.writing_mode) {
                 style.max_width = parse_box_length(v, em, ctx, ctx.page_width);
             } else {
                 style.max_height = parse_box_length(v, em, ctx, ctx.page_height);
@@ -2991,19 +3547,19 @@ fn apply_box_model_declaration(
             }
         }
         "margin-inline-end" => {}
-        "box-sizing" => style.box_sizing = v.to_ascii_lowercase(),
+        "box-sizing" => style.box_sizing = BoxSizing::parse(&v.to_ascii_lowercase()),
         "overflow" => {
             let tokens = split_value_tokens(v);
             if let Some(first) = tokens.first() {
-                style.overflow_x = first.to_ascii_lowercase();
+                style.overflow_x = Overflow::parse(&first.to_ascii_lowercase());
                 style.overflow_y = tokens
                     .get(1)
-                    .map(|t| t.to_ascii_lowercase())
-                    .unwrap_or_else(|| style.overflow_x.clone());
+                    .map(|t| Overflow::parse(&t.to_ascii_lowercase()))
+                    .unwrap_or(style.overflow_x);
             }
         }
-        "overflow-x" => style.overflow_x = v.to_ascii_lowercase(),
-        "overflow-y" => style.overflow_y = v.to_ascii_lowercase(),
+        "overflow-x" => style.overflow_x = Overflow::parse(&v.to_ascii_lowercase()),
+        "overflow-y" => style.overflow_y = Overflow::parse(&v.to_ascii_lowercase()),
         "aspect-ratio" => {
             let v = v.trim().to_ascii_lowercase();
             style.aspect_ratio = if v == "auto" {
@@ -3195,8 +3751,8 @@ fn apply_positioning_declaration(
                 "always" | "page" | "left" | "right" | "recto" | "verso"
             );
             style.break_before_parity = match v.as_str() {
-                "left" | "verso" => Some("verso".to_string()),
-                "right" | "recto" => Some("recto".to_string()),
+                "left" | "verso" => Some(PageParity::Verso),
+                "right" | "recto" => Some(PageParity::Recto),
                 _ => None,
             };
             style.break_before_column = v == "column";
@@ -3208,8 +3764,8 @@ fn apply_positioning_declaration(
                 "always" | "page" | "left" | "right" | "recto" | "verso"
             );
             style.break_after_parity = match v.as_str() {
-                "left" | "verso" => Some("verso".to_string()),
-                "right" | "recto" => Some("recto".to_string()),
+                "left" | "verso" => Some(PageParity::Verso),
+                "right" | "recto" => Some(PageParity::Recto),
                 _ => None,
             };
             style.break_after_column = v == "column";
@@ -3277,7 +3833,7 @@ fn apply_border_declaration(
         | "border-inline-end"
         | "border-block-start"
         | "border-block-end" => {
-            let vertical = is_vertical_mode(style.writing_mode.as_deref());
+            let vertical = is_vertical_mode(style.writing_mode);
             let rtl = style.direction_rtl;
             // side indices: top=0 right=1 bottom=2 left=3
             let sides: &[usize] = match (prop, vertical, rtl) {
@@ -3406,40 +3962,19 @@ fn apply_border_declaration(
             style.border_color = style.border_colors[0];
         }
         "border-style" => {
-            let vals: Vec<String> = split_value_tokens(v)
+            let styles: Vec<Option<LineStyle>> = split_value_tokens(v)
                 .into_iter()
-                .map(|t| t.to_ascii_lowercase())
+                .map(|t| Some(LineStyle::parse(&t.to_ascii_lowercase())))
                 .collect();
-            let styles: Vec<Option<String>> = vals.into_iter().map(Some).collect();
             style.border_styles = match styles.len() {
-                1 => [
-                    styles[0].clone(),
-                    styles[0].clone(),
-                    styles[0].clone(),
-                    styles[0].clone(),
-                ],
-                2 => [
-                    styles[0].clone(),
-                    styles[1].clone(),
-                    styles[0].clone(),
-                    styles[1].clone(),
-                ],
-                3 => [
-                    styles[0].clone(),
-                    styles[1].clone(),
-                    styles[2].clone(),
-                    styles[1].clone(),
-                ],
-                4.. => [
-                    styles[0].clone(),
-                    styles[1].clone(),
-                    styles[2].clone(),
-                    styles[3].clone(),
-                ],
-                _ => style.border_styles.clone(),
+                1 => [styles[0], styles[0], styles[0], styles[0]],
+                2 => [styles[0], styles[1], styles[0], styles[1]],
+                3 => [styles[0], styles[1], styles[2], styles[1]],
+                4.. => [styles[0], styles[1], styles[2], styles[3]],
+                _ => style.border_styles,
             };
             for side in 0..4 {
-                if style.border_styles[side].as_deref() == Some("none") {
+                if style.border_styles[side] == Some(LineStyle::None) {
                     style.border_widths[side] = 0.0;
                 } else if style.border_widths[side] == 0.0 {
                     style.border_widths[side] = 1.0;
@@ -3460,7 +3995,7 @@ fn apply_border_declaration(
                     "none" | "hidden" => style.border_widths[side] = 0.0,
                     "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset"
                     | "outset" => {
-                        style.border_styles[side] = Some(t.clone());
+                        style.border_styles[side] = Some(LineStyle::parse(&t));
                         if style.border_widths[side] == 0.0 {
                             style.border_widths[side] = 1.0;
                         }
@@ -3517,7 +4052,7 @@ fn apply_border_declaration(
                 "border-bottom-style" => 2,
                 _ => 3,
             };
-            style.border_styles[side] = Some(v.to_ascii_lowercase());
+            style.border_styles[side] = Some(LineStyle::parse(&v.to_ascii_lowercase()));
             if v.eq_ignore_ascii_case("none") {
                 style.border_widths[side] = 0.0;
             }
@@ -3584,7 +4119,7 @@ fn apply_border_decor_declaration(
                     "none" | "hidden" => style.outline_width = 0.0,
                     "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset"
                     | "outset" | "auto" => {
-                        style.outline_style = Some(t.clone());
+                        style.outline_style = Some(LineStyle::parse(&t));
                         if style.outline_width == 0.0 {
                             style.outline_width = 1.0;
                         }
@@ -3621,7 +4156,7 @@ fn apply_border_decor_declaration(
             style.outline_color = parse_color(v).or(Some(style.color));
         }
         "outline-style" => {
-            style.outline_style = Some(v.to_ascii_lowercase());
+            style.outline_style = Some(LineStyle::parse(&v.to_ascii_lowercase()));
             if v.eq_ignore_ascii_case("none") {
                 style.outline_width = 0.0;
             } else if style.outline_width == 0.0 {
@@ -3642,7 +4177,7 @@ fn apply_border_decor_declaration(
             for token in split_value_tokens(v) {
                 let t = token.to_ascii_lowercase();
                 if matches!(t.as_str(), "stretch" | "repeat" | "round" | "space") {
-                    style.border_image_repeat = t;
+                    style.border_image_repeat = BorderImageRepeat::parse(&t);
                 } else if let Some(pct) = t.strip_suffix('%') {
                     if let Ok(n) = pct.parse::<f32>() {
                         style.border_image_slice = [n / 100.0; 4];
@@ -3671,7 +4206,7 @@ fn apply_border_decor_declaration(
             }
         }
         "border-image-repeat" => {
-            style.border_image_repeat = v.trim().to_ascii_lowercase();
+            style.border_image_repeat = BorderImageRepeat::parse(&v.trim().to_ascii_lowercase());
         }
         _ => return false,
     }
@@ -3834,16 +4369,18 @@ fn apply_flex_grid_declaration(
                 style.grid_row_span = n;
             }
         }
-        "justify-items" => style.justify_items = v.to_ascii_lowercase(),
-        "justify-self" => style.justify_self = v.to_ascii_lowercase(),
+        "justify-items" => style.justify_items = ItemAlignment::parse(&v.to_ascii_lowercase()),
+        "justify-self" => style.justify_self = ItemAlignment::parse(&v.to_ascii_lowercase()),
         "place-items" => {
             let tokens = split_value_tokens(v);
             if let Some(first) = tokens.first() {
                 style.align_items = parse_align(first);
-                style.justify_items = tokens
-                    .get(1)
-                    .map(|t| t.to_ascii_lowercase())
-                    .unwrap_or_else(|| first.to_ascii_lowercase());
+                style.justify_items = ItemAlignment::parse(
+                    &tokens
+                        .get(1)
+                        .map(|t| t.to_ascii_lowercase())
+                        .unwrap_or_else(|| first.to_ascii_lowercase()),
+                );
             }
         }
         "place-content" => {
@@ -3858,13 +4395,15 @@ fn apply_flex_grid_declaration(
             let tokens = split_value_tokens(v);
             if let Some(first) = tokens.first() {
                 style.align_self = Some(parse_align(first));
-                style.justify_self = tokens
-                    .get(1)
-                    .map(|t| t.to_ascii_lowercase())
-                    .unwrap_or_else(|| first.to_ascii_lowercase());
+                style.justify_self = ItemAlignment::parse(
+                    &tokens
+                        .get(1)
+                        .map(|t| t.to_ascii_lowercase())
+                        .unwrap_or_else(|| first.to_ascii_lowercase()),
+                );
             }
         }
-        "grid-auto-flow" => style.grid_auto_flow = v.to_ascii_lowercase(),
+        "grid-auto-flow" => style.grid_auto_flow = GridAutoFlow::parse(&v.to_ascii_lowercase()),
         "grid-area" => style.grid_area = Some(v.trim().to_string()),
         "grid-template-areas" => {
             style.grid_template_areas = split_value_tokens(v)
@@ -3967,9 +4506,9 @@ fn apply_list_table_declaration(
                 }
             }
         }
-        "caption-side" => style.caption_side = v.to_ascii_lowercase(),
-        "empty-cells" => style.empty_cells = v.to_ascii_lowercase(),
-        "table-layout" => style.table_layout = v.to_ascii_lowercase(),
+        "caption-side" => style.caption_side = CaptionSide::parse(&v.to_ascii_lowercase()),
+        "empty-cells" => style.empty_cells = EmptyCells::parse(&v.to_ascii_lowercase()),
+        "table-layout" => style.table_layout = TableLayout::parse(&v.to_ascii_lowercase()),
         "border-collapse" => {
             style.border_collapse = v.eq_ignore_ascii_case("collapse");
         }
@@ -3986,7 +4525,7 @@ fn apply_list_table_declaration(
             }
         }
         "list-style-position" => {
-            style.list_style_position = v.to_ascii_lowercase();
+            style.list_style_position = ListStylePosition::parse(&v.to_ascii_lowercase());
         }
         "list-style-image" => {
             style.list_style_image = extract_url(v);
@@ -6289,8 +6828,8 @@ fn parse_emphasis_style(v: &str) -> Option<(Option<String>, String)> {
     Some((Some(mark.to_string()), tail.join(" ")))
 }
 
-fn is_vertical_mode(mode: Option<&str>) -> bool {
-    mode.is_some_and(|m| m.starts_with("vertical") || m.starts_with("sideways"))
+fn is_vertical_mode(mode: Option<ElementWritingMode>) -> bool {
+    mode.is_some_and(ElementWritingMode::is_vertical)
 }
 
 /// `env()` in a paged reader: safe-area insets are zero;
@@ -8178,7 +8717,7 @@ mod tests {
         let path = vec![elem("body", None), elem("p", None)];
         let style = css.resolve_path(&path, &ctx());
         assert!(style.text_combine_upright);
-        assert_eq!(style.line_break, "strict");
+        assert_eq!(style.line_break, LineBreak::Strict);
         assert!(style.text_emphasis);
         assert_eq!(style.emphasis_mark.as_deref(), Some("○"));
         assert_eq!(style.emphasis_color, Some([255, 0, 0, 255]));
@@ -8241,6 +8780,212 @@ mod tests {
             css.resolve_path(&path, &ctx()).font_family.as_deref(),
             Some("Sub, serif")
         );
+    }
+
+    /// 値を 1 つのプロパティに書いた `p` の、計算済みのスタイル。
+    fn style_with(decls: &str) -> ComputedStyle {
+        let css = StyleSheet::parse(&format!("p {{ {decls} }}"));
+        let path = vec![elem("body", None), elem("p", None)];
+        css.resolve_path(&path, &ctx())
+    }
+
+    #[test]
+    fn keyword_properties_are_typed_and_start_from_the_initial_value() {
+        let initial = style_with("");
+        assert_eq!(initial.box_sizing, BoxSizing::ContentBox);
+        assert_eq!(initial.overflow_x, Overflow::Visible);
+        assert_eq!(initial.line_break, LineBreak::Auto);
+        assert_eq!(initial.text_wrap, TextWrap::Wrap);
+        assert_eq!(initial.justify_items, ItemAlignment::Stretch);
+        assert_eq!(initial.justify_self, ItemAlignment::Auto);
+        assert_eq!(initial.background_repeat, BackgroundRepeat::Repeat);
+        assert_eq!(initial.border_image_repeat, BorderImageRepeat::Stretch);
+        assert_eq!(initial.grid_auto_flow, GridAutoFlow::default());
+        assert_eq!(initial.border_styles, [None; 4]);
+        assert!(initial.font_variant_numeric.is_empty());
+
+        let style = style_with(
+            "box-sizing: BORDER-BOX; overflow: hidden scroll; text-overflow: ellipsis;
+             caption-side: bottom; empty-cells: hide; table-layout: fixed;
+             ruby-overhang: none; text-spacing-trim: space-all; font-kerning: none;
+             grid-auto-flow: column dense; object-fit: scale-down;
+             text-decoration-style: wavy; outline-style: dashed;
+             border-style: solid none;",
+        );
+        assert_eq!(style.box_sizing, BoxSizing::BorderBox);
+        assert_eq!(style.overflow_x, Overflow::Hidden);
+        assert_eq!(style.overflow_y, Overflow::Scroll);
+        assert_eq!(style.text_overflow, TextOverflow::Ellipsis);
+        assert_eq!(style.caption_side, CaptionSide::Bottom);
+        assert_eq!(style.empty_cells, EmptyCells::Hide);
+        assert_eq!(style.table_layout, TableLayout::Fixed);
+        assert_eq!(style.ruby_overhang, RubyOverhang::None);
+        assert_eq!(style.text_spacing_trim, TextSpacingTrim::SpaceAll);
+        assert_eq!(style.font_kerning, FontKerning::None);
+        assert_eq!(
+            style.grid_auto_flow,
+            GridAutoFlow {
+                column: true,
+                dense: true
+            }
+        );
+        assert_eq!(style.object_fit, Some(ObjectFit::ScaleDown));
+        assert_eq!(style.decoration_style, Some(DecorationStyle::Wavy));
+        assert_eq!(style.outline_style, Some(LineStyle::Dashed));
+        assert_eq!(
+            style.border_styles,
+            [
+                Some(LineStyle::Solid),
+                Some(LineStyle::None),
+                Some(LineStyle::Solid),
+                Some(LineStyle::None)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unknown_keyword_replaces_the_inherited_value_with_other() {
+        // 誤った値も、前の値に戻さずに持つ。これまで文字列で持っていたときと同じ。
+        let css = StyleSheet::parse(
+            "div { line-break: strict; caption-side: bottom; font-kerning: none; }
+             p { line-break: bogus; caption-side: nonsense; font-kerning: nonsense; }",
+        );
+        let path = vec![elem("body", None), elem("div", None), elem("p", None)];
+        let style = css.resolve_path(&path, &ctx());
+        assert_eq!(style.line_break, LineBreak::Other);
+        assert_eq!(style.font_kerning, FontKerning::Other);
+        // `caption-side` は継承しないので、親の値は関わらない。
+        assert_eq!(style.caption_side, CaptionSide::Other);
+        let inherited = css.resolve_path(&path[..2], &ctx());
+        assert_eq!(inherited.line_break, LineBreak::Strict);
+    }
+
+    #[test]
+    fn writing_mode_keeps_the_difference_between_known_and_unknown_vertical_values() {
+        let known = style_with("writing-mode: vertical-rl;");
+        assert_eq!(known.writing_mode, Some(ElementWritingMode::VerticalRl));
+        assert!(known.writing_mode.is_some_and(|m| m.is_known_vertical()));
+        // 表の中の向きは `vertical` で始まる値を縦と見るが、要素の途中での切り替えは 4 つの値だけが起こす。
+        let unknown = style_with("writing-mode: vertical-foo;");
+        assert_eq!(
+            unknown.writing_mode,
+            Some(ElementWritingMode::UnknownVertical)
+        );
+        assert!(!unknown.writing_mode.is_some_and(|m| m.is_known_vertical()));
+        assert!(is_vertical_mode(unknown.writing_mode));
+        let other = style_with("writing-mode: lr-tb;");
+        assert_eq!(other.writing_mode, Some(ElementWritingMode::Other));
+        assert!(!is_vertical_mode(other.writing_mode));
+    }
+
+    #[test]
+    fn background_size_reads_lengths_and_keywords() {
+        assert_eq!(
+            style_with("background-size: cover;").background_size,
+            Some(BackgroundSize::Cover)
+        );
+        assert_eq!(
+            style_with("background-size: 50% 20px;").background_size,
+            Some(BackgroundSize::Explicit {
+                width: Some(SizeValue::Percent(50.0)),
+                height: Some(SizeValue::Px(20.0)),
+            })
+        );
+        assert_eq!(
+            style_with("background-size: 30px auto;").background_size,
+            Some(BackgroundSize::Explicit {
+                width: Some(SizeValue::Px(30.0)),
+                height: None,
+            })
+        );
+        // 一括指定の `/` の後ろは、小文字にせず最初の語だけを読む。
+        assert_eq!(
+            style_with("background: url(a.png) center / COVER;").background_size,
+            Some(BackgroundSize::Explicit {
+                width: None,
+                height: None,
+            })
+        );
+    }
+
+    #[test]
+    fn font_variant_values_become_feature_lists_in_written_order() {
+        let style = style_with(
+            "font-variant-numeric: tabular-nums bogus lining-nums;
+             font-variant-ligatures: none contextual;
+             font-variant-east-asian: jis90 ruby;
+             font-variant-position: super;",
+        );
+        assert_eq!(style.font_variant_numeric, vec![("tnum", 1), ("lnum", 1)]);
+        assert_eq!(
+            style.font_variant_ligatures,
+            vec![
+                ("liga", 0),
+                ("clig", 0),
+                ("dlig", 0),
+                ("hlig", 0),
+                ("calt", 1)
+            ]
+        );
+        assert_eq!(
+            style.font_variant_east_asian,
+            vec![("jp90", 1), ("ruby", 1)]
+        );
+        assert_eq!(style.font_variant_position, FontVariantPosition::Super);
+    }
+
+    #[test]
+    fn text_wrap_and_autospace_follow_the_keywords_they_contain() {
+        assert_eq!(
+            style_with("text-wrap: balance;").text_wrap,
+            TextWrap::Balance
+        );
+        assert_eq!(
+            style_with("text-wrap-mode: nowrap;").text_wrap,
+            TextWrap::Nowrap
+        );
+        assert_eq!(style_with("text-wrap: stable;").text_wrap, TextWrap::Wrap);
+        assert_eq!(
+            style_with("text-autospace: ideograph-alpha no-autospace;").text_autospace,
+            TextAutospace::NoAutospace
+        );
+        assert_eq!(
+            style_with("text-autospace: ideograph-alpha;").text_autospace,
+            TextAutospace::Other
+        );
+    }
+
+    #[test]
+    fn flex_alignment_words_share_one_position() {
+        for (word, want) in [
+            ("flex-start", ItemAlignment::Start),
+            ("self-end", ItemAlignment::End),
+            ("center", ItemAlignment::Center),
+            ("baseline", ItemAlignment::Baseline),
+            ("auto", ItemAlignment::Auto),
+            ("space-evenly", ItemAlignment::Other),
+        ] {
+            assert_eq!(
+                style_with(&format!("justify-self: {word};")).justify_self,
+                want,
+                "{word}"
+            );
+        }
+        let placed = style_with("place-items: center end;");
+        assert_eq!(placed.justify_items, ItemAlignment::End);
+    }
+
+    #[test]
+    fn break_before_asks_for_a_page_side() {
+        assert_eq!(
+            style_with("break-before: left;").break_before_parity,
+            Some(PageParity::Verso)
+        );
+        assert_eq!(
+            style_with("page-break-after: recto;").break_after_parity,
+            Some(PageParity::Recto)
+        );
+        assert_eq!(style_with("break-before: page;").break_before_parity, None);
     }
 }
 
