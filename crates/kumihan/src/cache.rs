@@ -224,8 +224,14 @@ pub fn book_cache_key(book: &Book) -> u64 {
 /// Key of every layout-affecting setting. Highlight
 /// ranges are excluded: they do not move page boundaries.
 ///
+/// The key is made from the values layout uses, after the ranges of
+/// [`LayoutSettings::validate`] are applied, so two settings that lay out the
+/// same share a key. A value inside its range is not changed.
+///
 /// Stable in the same way as [`book_cache_key`].
 pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
+    // 組版は範囲に丸めた値で行うので、鍵も丸めた値で作る（範囲の中の値は変わらない）。
+    let rounded = settings.rounded();
     // 欄を 1 つ足すと、ここがコンパイルエラーになるように、`..` を付けずに
     // すべての欄を取り出す。鍵に入れる欄は、ここで決める。
     let LayoutSettings {
@@ -251,7 +257,7 @@ pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
         override_css_color,
         non_linear,
         font_size_cap,
-    } = settings;
+    } = &rounded;
     let mut h = KeyWriter::new();
     for v in [
         page_width,

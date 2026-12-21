@@ -98,6 +98,9 @@ fn the_main_types_are_send_and_sync() {
     assert::<BookPosition>();
     assert::<CharOffset>();
     assert::<Utf16Offset>();
+    assert::<TextRange>();
+    assert::<hayate_kumihan::GlyphImage>();
+    assert::<hayate_kumihan::cache::PaginationCache>();
 }
 
 #[test]

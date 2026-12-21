@@ -479,9 +479,10 @@ pub enum GlyphRole {
 ///
 /// Its fields are not public, so that how a glyph is kept can change without
 /// changing this API (a glyph is the item of which a book has millions, and
-/// this struct is 64 bytes). Read it with [`GlyphPlacement::cell`],
-/// [`GlyphPlacement::font`] and the other methods. To draw it, get its image
-/// from [`crate::Fonts::glyph_image`] and put the image at
+/// this struct is 64 bytes, and the [`DisplayItem`] that holds it takes 72).
+/// Read it with [`GlyphPlacement::cell`], [`GlyphPlacement::font`] and the
+/// other methods. To draw it, get its image from
+/// [`crate::Fonts::glyph_image`] and put the image at
 /// [`GlyphPlacement::image_position`]: the baseline rule and the way a
 /// sideways glyph is centred in its cell are only there, so a renderer does
 /// not repeat them.

@@ -242,9 +242,10 @@ pub struct Book {
     /// stylesheets that resolved to nothing. Without this, a
     /// chapter-specific sheet leaked into every chapter.
     pub(crate) chapter_css: Vec<Option<String>>,
-    /// Font resources keyed by archive path (TTF/OTF/TTC bytes).
-    /// Obfuscated (IDPF/XOR) and WOFF/WOFF2 fonts are collected too
-    /// but cannot be loaded; see README.
+    /// Font resources keyed by archive path: TTF/OTF/TTC bytes, or WOFF/WOFF2
+    /// bytes, which are unpacked when the font is registered for layout.
+    /// Obfuscated (IDPF/Adobe) fonts are restored when the book is opened,
+    /// when the book names the identifier that the key comes from.
     pub(crate) fonts: HashMap<String, Arc<Vec<u8>>>,
     /// Image resources keyed by archive path (e.g. `OEBPS/img/a.png`).
     /// Encoded bytes. Not public: a caller

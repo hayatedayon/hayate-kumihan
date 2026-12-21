@@ -1,5 +1,36 @@
 // ---- markup_inline: 深さと作業量の上限を置く前の実装と、普通の入力で同じ出力になること ----
 
+/// 一時のフォルダ。テストが終わる（落ちたときも）と中身ごと消す。名前に実行の番号を入れるので、
+/// 同時に走るテストや前の実行の残りと混ざらない。
+struct TestDir(std::path::PathBuf);
+
+impl TestDir {
+    fn new(tag: &str) -> TestDir {
+        let dir = std::env::temp_dir().join(format!("hayate-formats-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        TestDir(dir)
+    }
+}
+
+impl std::ops::Deref for TestDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for TestDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[cfg(feature = "markup")]
 fn markup_inline_reference(text: &str, kind: MarkupKind) -> String {
     let mut out = String::new();
@@ -309,8 +340,7 @@ fn ereader_pdb_pml_book() {
 #[cfg(feature = "fb2")]
 #[test]
 fn fbz_book() {
-    let dir = std::env::temp_dir().join("hayate-formats-test2");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TestDir::new("fbz");
     // FBZ: zip holding one .fb2.
     let fbz = dir.join("book.fbz");
     write_zip(
@@ -327,8 +357,7 @@ fn fbz_book() {
 #[cfg(feature = "web")]
 #[test]
 fn webpub_book() {
-    let dir = std::env::temp_dir().join("hayate-formats-test2");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TestDir::new("webpub");
 
     // WebPub: manifest + XHTML chapter + cover.
     let webpub = dir.join("book.webpub");
@@ -530,23 +559,23 @@ fn heading_finder_stops_reading_when_its_budget_is_used_up() {
     assert_eq!(finder.find("bc"), Some(1000));
 }
 
-/// 見出しの数が多く、どれも本文に見つからない入力でも、探す量に上限があるので終わる。
+/// 見出しの数が多く、どれも本文に見つからない入力でも、探す量に上限があるので、時間が 2 乗で増えない。
+/// 本文の長さは同じまま見出しの数を 4 倍にしたときの時間の比で確かめる（決まった秒数は CI の遅さで落ちる）。
 #[test]
 fn many_headings_that_are_not_in_the_text_do_not_make_the_toc_quadratic() {
-    let mut html = String::from("<html><body>");
-    for i in 0..2000 {
-        html.push_str(&format!("<h1><ruby>a<rt>zz</rt></ruby>q{i}</h1>"));
-    }
-    html.push_str(&format!("<p>{}</p></body></html>", "a".repeat(200_000)));
-    let start = std::time::Instant::now();
-    let book = parse_html_book(&html, "hint").unwrap();
-    assert_eq!(book.toc.len(), 2000);
-    assert!(book.toc.iter().all(|e| e.char_offset.is_none()));
-    assert!(
-        start.elapsed() < std::time::Duration::from_secs(20),
-        "{:?}",
-        start.elapsed()
-    );
+    crate::test_scaling::assert_not_quadratic("本文に無い見出しの数", 500, |headings| {
+        let mut html = String::from("<html><body>");
+        for i in 0..headings {
+            html.push_str(&format!("<h1><ruby>a<rt>zz</rt></ruby>q{i}</h1>"));
+        }
+        html.push_str(&format!("<p>{}</p></body></html>", "a".repeat(200_000)));
+        let start = std::time::Instant::now();
+        let book = parse_html_book(&html, "hint").unwrap();
+        let took = start.elapsed();
+        assert_eq!(book.toc.len(), headings);
+        assert!(book.toc.iter().all(|e| e.char_offset.is_none()));
+        took
+    });
 }
 
 #[test]
@@ -734,8 +763,7 @@ fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
 #[cfg(all(feature = "aozora", feature = "comic"))]
 #[test]
 fn zip_aozora_with_illustration_and_comic_fallback() {
-    let dir = std::env::temp_dir().join("hayate-formats-test");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TestDir::new("aozora-comic");
     let aozora = "題名\n著者\n-------------------------------------------------------\n\n-------------------------------------------------------\n本文です。\n［＃挿絵（fig01.png）入る］\n底本：「本」\n入力：誰か\n";
     let path = dir.join("aozora.zip");
     write_zip(
@@ -826,8 +854,7 @@ fn a_zip_is_told_apart_the_shared_way() {
 #[cfg(feature = "web")]
 #[test]
 fn mhtml_and_warc_parse() {
-    let dir = std::env::temp_dir().join("hayate-formats-test");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TestDir::new("mhtml-warc");
     // 1x1 PNG, base64.
     let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
     let mhtml = format!(
@@ -954,8 +981,7 @@ fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
 
 #[test]
 fn every_format_opens_from_bytes_the_way_it_opens_from_a_path() {
-    let dir = std::env::temp_dir().join("hayate-formats-test-bytes");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TestDir::new("bytes");
     let fb2 = "<FictionBook><description><title-info><book-title>自前FBZ</book-title></title-info></description><body><section><p>本文です。</p></section></body></FictionBook>";
     let manifest = r#"{"metadata":{"title":"自前WebPub","language":"ja"},"readingOrder":[{"href":"c1.xhtml","type":"application/xhtml+xml","title":"第一章"}]}"#;
     let chapter = "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><h1>第一章</h1><p>朝が来た。</p></body></html>";
@@ -1127,8 +1153,7 @@ fn a_format_whose_feature_is_off_is_unsupported_and_names_the_feature() {
         (Format::Markdown, cfg!(feature = "markup"), "markup"),
         (Format::Tex, cfg!(feature = "markup"), "markup"),
     ];
-    let dir = std::env::temp_dir().join("hayate-formats-test-disabled");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TestDir::new("disabled");
     for (format, enabled, feature) in cases {
         if enabled {
             continue;

@@ -25,7 +25,7 @@ pub enum ErrorKind {
     /// compiled in (the `pdf` and `cb7` features).
     Unsupported,
     /// The input exceeded a resource limit meant to protect the
-    /// host from hostile books (see `docs/security.md`).
+    /// host from hostile books (see `crates/kumihan/docs/security.md` in the repository).
     LimitExceeded,
     /// No font is available, so nothing can be laid out. Install a
     /// system font or load one with
@@ -35,7 +35,10 @@ pub enum ErrorKind {
     /// point and turned into this error.
     Panicked,
     /// An argument has a value that is never valid, such as a drawing scale
-    /// that is zero, negative, not a number or far outside the supported range.
+    /// that is zero, negative, not a number or far outside the supported range,
+    /// a number in [`LayoutSettings`](crate::LayoutSettings) that cannot be laid
+    /// out (see [`LayoutSettings::validate`](crate::LayoutSettings::validate)),
+    /// or a chapter index that is not a chapter of the book.
     InvalidInput,
 }
 
@@ -45,7 +48,6 @@ pub enum ErrorKind {
 /// Use [`Error::kind`] to branch; `Display` gives a message that is
 /// meant for logs and for showing to a user as is.
 #[derive(Debug)]
-#[non_exhaustive]
 pub struct Error {
     kind: ErrorKind,
     detail: Detail,

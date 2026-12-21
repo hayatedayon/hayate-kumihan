@@ -227,7 +227,7 @@ fn decode_image_unmetered(
     limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
     limits.max_alloc = Some(MAX_IMAGE_ALLOC);
     reader.limits(limits);
-    let img = reader.decode().ok()?.to_rgba8();
+    let img = reader.decode().ok()?.into_rgba8();
     let (width, height) = img.dimensions();
     Some(Arc::new(DecodedImage {
         width,

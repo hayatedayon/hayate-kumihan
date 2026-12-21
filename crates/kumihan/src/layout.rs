@@ -2985,7 +2985,8 @@ impl TextFloatPlanner {
 fn chapter_segments(
     shaper: &mut Shaper,
     chapter: usize,
-    blocks: &[Block],
+    // 区間にし終えたブロックから手放すので、値で受け取る（章の終わりまで持たない）。
+    blocks: Vec<Block>,
     book: &Book,
     settings: &LayoutSettings,
     css: &StyleSheet,
@@ -4949,6 +4950,7 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
                         g.font_size,
                         g.advance,
                     );
+                    emit_emphasis_vertical(page, g, x_center, y);
                     page.items.push(placement(
                         g,
                         x_center - g.font_size / 2.0,
@@ -5220,6 +5222,7 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, margin: f32, pitch: f32, m
                         - g.baseline_shift() * g.font_size;
                     decorate(page, g, x, gy, g.advance, g.font_size, false);
                     links.note(page, g, x, gy, g.advance, g.font_size);
+                    emit_emphasis_horizontal(page, g, x, gy);
                     page.items
                         .push(placement(g, x, gy, g.advance, g.font_size, false));
                     x += g.advance;
@@ -7201,7 +7204,7 @@ fn layout_chapters_inner(
         segments.extend(chapter_segments(
             &mut shaper,
             i,
-            &blocks,
+            blocks,
             book,
             settings,
             active_sheet,
@@ -7218,7 +7221,20 @@ fn layout_chapters_inner(
     }
 
     debug_rss("segments built");
-    let mut segments = merge_multicol_segments(segments);
+    // 段組みの区間が 1 つも無ければ、まとめ直さない（区間の列をもう 1 つ作らない）。
+    let mut segments = if segments.iter().any(|segment| {
+        matches!(
+            segment,
+            Segment::Text {
+                columns: Some(_),
+                ..
+            }
+        )
+    }) {
+        merge_multicol_segments(segments)
+    } else {
+        segments
+    };
     debug_rss("segments merged");
 
     let mut pages: Vec<Page> = Vec::new();
@@ -9969,6 +9985,22 @@ mod glyph_tests {
         assert!(mark.annotation);
         assert!(!mark.underline());
         assert!(mark.emphasis().is_none());
+    }
+
+    #[test]
+    fn the_classes_of_jis_x_4051_are_punctuation_and_letters_are_not() {
+        use shaper::is_yakumono;
+        // 始め括弧類・終わり括弧類・ハイフン類・区切り約物・中点類・句点類・読点類・分離禁止の字。
+        for c in
+            "「『（［｛〔〈《【〖〘〝‘“«」』）］｝〕〉》】〗〙〟’”»〜゠！？‼⁇⁈⁉・：；。．、，―—…‥"
+                .chars()
+        {
+            assert!(is_yakumono(c), "{c}");
+        }
+        // 長音符・繰り返し記号・前置後置の記号・仮名・漢字・数字は、文字として圏点を付ける。
+        for c in "ー々ゝ¥％°℃あアa漢1　 ".chars() {
+            assert!(!is_yakumono(c), "{c:?}");
+        }
     }
 
     #[test]
