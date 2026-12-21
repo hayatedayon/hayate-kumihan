@@ -16,13 +16,16 @@
 use crate::book::Book;
 use crate::color::Color;
 use crate::css::{
-    AlignItems, Clear, ComputedStyle, Display, FlexDirection, Float, JustifyContent, Position,
-    ResolveContext, StyleSheet, TextAlign, TrackSize, TransformFn,
+    AlignItems, BackgroundRepeat, BackgroundSize, BlendKeyword, BorderImageRepeat, BoxSizing,
+    CaptionSide, Clear, ComputedStyle, DecorationStyle, Display, ElementWritingMode, EmptyCells,
+    FlexDirection, Float, FontKerning, FontVariantPosition, ItemAlignment, JustifyContent,
+    LineBreak, LineStyle, ObjectFit, Overflow, PageParity, Position, ResolveContext, RubyOverhang,
+    StyleSheet, TableLayout, TextAlign, TextAutospace, TextOverflow, TextSpacingTrim, TextWrap,
+    TrackSize, TransformFn,
 };
 use crate::display::{
-    BlendMode, ClipPath, DisplayEffects, DisplayItem, FilterFn, GlyphPlacement, Gradient,
-    ImageHandle, ImageMeta, ImagePlacement, LinkArea, LinkTarget, Page, Rect, RectPlacement,
-    Shadow, Transform,
+    ClipPath, DisplayEffects, DisplayItem, FilterFn, GlyphPlacement, Gradient, ImageHandle,
+    ImageMeta, ImagePlacement, LinkArea, LinkTarget, Page, Rect, RectPlacement, Shadow, Transform,
 };
 use crate::fonts::{FontId, FontWeight, GlyphFlags};
 use crate::html::{Block, ElemRef, Inline};
@@ -78,7 +81,7 @@ struct GlyphDeco {
     line_through: bool,
     background: Option<[u8; 4]>,
     /// `text-decoration-style` (solid/dashed/dotted/double/wavy).
-    decoration_style: Option<Arc<str>>,
+    decoration_style: Option<DecorationStyle>,
     decoration_color: Option<[u8; 4]>,
     decoration_thickness: Option<f32>,
     /// `vertical-align` baseline shift, ratio of font size.
@@ -153,10 +156,8 @@ impl Glyph {
     fn background(&self) -> Option<[u8; 4]> {
         self.deco.as_deref().and_then(|d| d.background)
     }
-    fn decoration_style(&self) -> Option<&str> {
-        self.deco
-            .as_deref()
-            .and_then(|d| d.decoration_style.as_deref())
+    fn decoration_style(&self) -> Option<DecorationStyle> {
+        self.deco.as_deref().and_then(|d| d.decoration_style)
     }
     fn decoration_color(&self) -> Option<[u8; 4]> {
         self.deco.as_deref().and_then(|d| d.decoration_color)
@@ -434,14 +435,14 @@ enum Segment {
         /// Archive path of the source image; `None` for inline SVG.
         href: Option<String>,
         alt: String,
-        object_fit: Option<String>,
+        object_fit: Option<ObjectFit>,
         object_position: (f32, f32),
         container: Option<Box<ContainerTag>>,
         /// Element style: radius/shadow/transform/filter/
         /// position/aspect-ratio for the placed image.
         style: Option<Box<ComputedStyle>>,
     },
-    PageBreak(Option<String>),
+    PageBreak(Option<PageParity>),
 }
 
 fn debug_rss(stage: &str) {
@@ -621,7 +622,7 @@ struct RunStyle {
     background: Option<[u8; 4]>,
     hyphens: bool,
     letter_spacing: f32,
-    decoration_style: Option<String>,
+    decoration_style: Option<DecorationStyle>,
     decoration_color: Option<[u8; 4]>,
     decoration_thickness: Option<f32>,
     baseline_shift: f32,
@@ -750,10 +751,10 @@ impl RunStyle {
             emphasis_color: style.emphasis_color,
             emphasis_under: style.emphasis_under,
             spacing_trim: !matches!(
-                style.text_spacing_trim.as_str(),
-                "space-all" | "space-first"
+                style.text_spacing_trim,
+                TextSpacingTrim::SpaceAll | TextSpacingTrim::SpaceFirst
             ),
-            autospace: !style.text_autospace.contains("no-autospace"),
+            autospace: style.text_autospace != TextAutospace::NoAutospace,
             hyphenate_character: style.hyphenate_character.clone(),
             hyphenate_limit_chars: style.hyphenate_limit_chars,
             underline: style.underline,
@@ -765,7 +766,7 @@ impl RunStyle {
             }),
             hyphens: style.hyphens,
             letter_spacing: style.letter_spacing + settings.letter_spacing,
-            decoration_style: style.decoration_style.clone(),
+            decoration_style: style.decoration_style,
             decoration_color: style.decoration_color,
             decoration_thickness: style.decoration_thickness,
             baseline_shift: style.baseline_shift,
@@ -894,60 +895,23 @@ fn effective_font_features(style: &ComputedStyle) -> Vec<(String, u32)> {
         features.retain(|(t, _)| t != tag);
         features.push((tag.to_string(), value));
     };
-    for token in style.font_variant_numeric.split_whitespace() {
-        match token {
-            "lining-nums" => push("lnum", 1),
-            "oldstyle-nums" => push("onum", 1),
-            "proportional-nums" => push("pnum", 1),
-            "tabular-nums" => push("tnum", 1),
-            "diagonal-fractions" => push("frac", 1),
-            "stacked-fractions" => push("afrc", 1),
-            "ordinal" => push("ordn", 1),
-            "slashed-zero" => push("zero", 1),
-            _ => {}
-        }
+    for &(tag, value) in &style.font_variant_numeric {
+        push(tag, value);
     }
-    for token in style.font_variant_ligatures.split_whitespace() {
-        match token {
-            "none" => {
-                push("liga", 0);
-                push("clig", 0);
-                push("dlig", 0);
-                push("hlig", 0);
-            }
-            "common-ligatures" => push("liga", 1),
-            "no-common-ligatures" => push("liga", 0),
-            "discretionary-ligatures" => push("dlig", 1),
-            "no-discretionary-ligatures" => push("dlig", 0),
-            "historical-ligatures" => push("hlig", 1),
-            "no-historical-ligatures" => push("hlig", 0),
-            "contextual" => push("calt", 1),
-            "no-contextual" => push("calt", 0),
-            _ => {}
-        }
+    for &(tag, value) in &style.font_variant_ligatures {
+        push(tag, value);
     }
-    match style.font_variant_position.as_str() {
-        "sub" => push("subs", 1),
-        "super" => push("sups", 1),
+    match style.font_variant_position {
+        FontVariantPosition::Sub => push("subs", 1),
+        FontVariantPosition::Super => push("sups", 1),
         _ => {}
     }
-    for token in style.font_variant_east_asian.split_whitespace() {
-        match token {
-            "jis78" => push("jp78", 1),
-            "jis83" => push("jp83", 1),
-            "jis90" => push("jp90", 1),
-            "jis04" => push("jp04", 1),
-            "simplified" => push("smpl", 1),
-            "traditional" => push("trad", 1),
-            "full-width" => push("fwid", 1),
-            "proportional-width" => push("pwid", 1),
-            "ruby" => push("ruby", 1),
-            _ => {}
-        }
+    for &(tag, value) in &style.font_variant_east_asian {
+        push(tag, value);
     }
-    if style.font_kerning == "none" {
+    if style.font_kerning == FontKerning::None {
         push("kern", 0);
-    } else if style.font_kerning == "normal" {
+    } else if style.font_kerning == FontKerning::Normal {
         push("kern", 1);
     }
     for (tag, value) in &style.font_feature_settings {
@@ -1615,8 +1579,8 @@ fn style_has_box(style: &ComputedStyle) -> bool {
         || style.position != Position::Static
         || style.z_index != 0
         || style.mix_blend_mode.is_some()
-        || style.overflow_x != "visible"
-        || style.overflow_y != "visible"
+        || style.overflow_x != Overflow::Visible
+        || style.overflow_y != Overflow::Visible
         || style.aspect_ratio.is_some()
         || style.width.is_some()
         || style.height.is_some()
@@ -1708,10 +1672,7 @@ fn paint_box(
                 transform,
                 clip: style.clip_path.clone(),
                 filter: style.filter.clone(),
-                blend_mode: style
-                    .mix_blend_mode
-                    .as_deref()
-                    .and_then(BlendMode::from_css),
+                blend_mode: style.mix_blend_mode.and_then(BlendKeyword::mode),
                 mask: style.mask_gradient.clone(),
                 mask_image: mask_image.cloned(),
                 backdrop_filter: style.backdrop_filter.clone(),
@@ -1723,27 +1684,17 @@ fn paint_box(
     if let Some(img) = bg_image {
         // background-size / position / repeat tiling.
         let (iw, ih) = (img.width() as f32, img.height() as f32);
-        let (mut tw, mut th) = match style.background_size.as_deref() {
-            Some("cover") => {
+        let (mut tw, mut th) = match style.background_size {
+            Some(BackgroundSize::Cover) => {
                 let scale = (w / iw).max(h / ih);
                 (iw * scale, ih * scale)
             }
-            Some("contain") => {
+            Some(BackgroundSize::Contain) => {
                 let scale = (w / iw).min(h / ih);
                 (iw * scale, ih * scale)
             }
-            Some(size) => {
-                let mut parts = size.split_whitespace();
-                let first = parts.next().unwrap_or("auto");
-                let second = parts.next().unwrap_or("auto");
-                let parse = |t: &str, base: f32| -> Option<f32> {
-                    if let Some(pct) = t.strip_suffix('%') {
-                        pct.parse::<f32>().ok().map(|p| base * p / 100.0)
-                    } else {
-                        t.trim_end_matches("px").parse::<f32>().ok()
-                    }
-                };
-                match (parse(first, w), parse(second, h)) {
+            Some(BackgroundSize::Explicit { width, height }) => {
+                match (width.map(|v| v.resolve(w)), height.map(|v| v.resolve(h))) {
                     (Some(a), Some(b)) => (a, b),
                     (Some(a), None) => (a, ih * a / iw),
                     (None, Some(b)) => (iw * b / ih, b),
@@ -1758,12 +1709,18 @@ fn paint_box(
         let start_x = x + (w - tw) * pos_x;
         let start_y = y + (h - th) * pos_y;
         let repeat_x = matches!(
-            style.background_repeat.as_str(),
-            "repeat" | "repeat-x" | "space" | "round"
+            style.background_repeat,
+            BackgroundRepeat::Repeat
+                | BackgroundRepeat::RepeatX
+                | BackgroundRepeat::Space
+                | BackgroundRepeat::Round
         );
         let repeat_y = matches!(
-            style.background_repeat.as_str(),
-            "repeat" | "repeat-y" | "space" | "round"
+            style.background_repeat,
+            BackgroundRepeat::Repeat
+                | BackgroundRepeat::RepeatY
+                | BackgroundRepeat::Space
+                | BackgroundRepeat::Round
         );
         let mut tiles = 0usize;
         let mut ty = if repeat_y {
@@ -1802,10 +1759,7 @@ fn paint_box(
                         transform: segment_transform(tx, ty),
                         clip: Some(ClipPath::PageRect { x, y, w, h }),
                         filter: style.filter.clone(),
-                        blend_mode: style
-                            .background_blend_mode
-                            .as_deref()
-                            .and_then(BlendMode::from_css),
+                        blend_mode: style.background_blend_mode.and_then(BlendKeyword::mode),
                         mask: style.mask_gradient.clone(),
                         mask_image: mask_image.cloned(),
                         ..DisplayEffects::default()
@@ -1880,8 +1834,8 @@ fn paint_box(
                 }
                 // repeat/round: tile edge crops along the edge.
                 let tiling = matches!(
-                    style.border_image_repeat.as_str(),
-                    "repeat" | "round" | "space"
+                    style.border_image_repeat,
+                    BorderImageRepeat::Repeat | BorderImageRepeat::Round | BorderImageRepeat::Space
                 ) && (row == 1) != (col == 1);
                 let tiles = if tiling {
                     let natural = if row == 1 {
@@ -1967,14 +1921,14 @@ fn paint_box(
             .or(style.border_color)
             .unwrap_or(style.color);
         color[3] = (f32::from(color[3]) * style.opacity.clamp(0.0, 1.0)) as u8;
-        let border_style = style.border_styles[side].as_deref().unwrap_or("solid");
-        if border_style == "none" || border_style == "hidden" {
+        let border_style = style.border_styles[side].unwrap_or(LineStyle::Solid);
+        if border_style == LineStyle::None || border_style == LineStyle::Hidden {
             continue;
         }
         let horizontal_side = side % 2 == 0;
         let segments: Vec<(f32, f32, f32, f32)> = match border_style {
-            "dashed" | "dotted" => {
-                let dash = if border_style == "dotted" {
+            LineStyle::Dashed | LineStyle::Dotted => {
+                let dash = if border_style == LineStyle::Dotted {
                     bw
                 } else {
                     bw * 3.0
@@ -1994,7 +1948,7 @@ fn paint_box(
                 }
                 out
             }
-            "double" if bw >= 3.0 => {
+            LineStyle::Double if bw >= 3.0 => {
                 let line = (bw / 3.0).max(1.0);
                 if horizontal_side {
                     vec![(sx, sy, sw, line), (sx, sy + sh - line, sw, line)]
@@ -2019,10 +1973,7 @@ fn paint_box(
                     transform: segment_transform(rx, ry),
                     clip: style.clip_path.clone(),
                     filter: style.filter.clone(),
-                    blend_mode: style
-                        .mix_blend_mode
-                        .as_deref()
-                        .and_then(BlendMode::from_css),
+                    blend_mode: style.mix_blend_mode.and_then(BlendKeyword::mode),
                     mask: style.mask_gradient.clone(),
                     ..DisplayEffects::default()
                 }
@@ -2032,7 +1983,7 @@ fn paint_box(
         }
     }
     // Outline (outside the border box, offset).
-    if style.outline_width > 0.0 && style.outline_style.as_deref() != Some("none") {
+    if style.outline_width > 0.0 && style.outline_style != Some(LineStyle::None) {
         let ow = style.outline_width;
         let off = style.outline_offset;
         let color = style.outline_color.unwrap_or(style.color);
@@ -2088,16 +2039,17 @@ fn apply_block_paint(
                 .then(m)
                 .then(Transform::translate(-box_x, -box_y))
         });
-    let overflow_clip = if style.overflow_x != "visible" || style.overflow_y != "visible" {
-        Some(ClipPath::PageRect {
-            x: box_x,
-            y: box_y,
-            w: box_w,
-            h: box_h,
-        })
-    } else {
-        None
-    };
+    let overflow_clip =
+        if style.overflow_x != Overflow::Visible || style.overflow_y != Overflow::Visible {
+            Some(ClipPath::PageRect {
+                x: box_x,
+                y: box_y,
+                w: box_w,
+                h: box_h,
+            })
+        } else {
+            None
+        };
     for item in items {
         if let DisplayItem::Glyph(g) = item {
             if let Some(block) = block_matrix {
@@ -2752,7 +2704,7 @@ impl TextFloatPlanner {
     fn beside_depth(chain: &[(u32, std::rc::Rc<ComputedStyle>)], from: usize) -> Option<usize> {
         (from..chain.len()).find(|&k| {
             let st = &chain[k].1;
-            st.overflow_x != "visible" || st.overflow_y != "visible"
+            st.overflow_x != Overflow::Visible || st.overflow_y != Overflow::Visible
         })
     }
 
@@ -3052,7 +3004,7 @@ fn chapter_segments(
         }
         let block_segments_start = segments.len();
         if block_style.page_break_before {
-            segments.push(Segment::PageBreak(block_style.break_before_parity.clone()));
+            segments.push(Segment::PageBreak(block_style.break_before_parity));
         }
         // Counter reset/set/increment on ancestors and the block
         // itself, once per element instance.
@@ -3275,10 +3227,13 @@ fn chapter_segments(
         };
         prev_container_key = container_tag.as_ref().map(|t| t.key.clone());
         // Element-level writing-mode differing from the book flow.
-        let writing_override = block_style.writing_mode.as_deref().and_then(|wm| {
+        let writing_override = block_style.writing_mode.and_then(|wm| {
             let want_vertical = match wm {
-                "vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr" => true,
-                "horizontal-tb" => false,
+                ElementWritingMode::VerticalRl
+                | ElementWritingMode::VerticalLr
+                | ElementWritingMode::SidewaysRl
+                | ElementWritingMode::SidewaysLr => true,
+                ElementWritingMode::HorizontalTb => false,
                 _ => return None,
             };
             (want_vertical != vertical).then_some(want_vertical)
@@ -3681,12 +3636,10 @@ fn chapter_segments(
                             && tcy_applies(&t, style.text_combine_max_digits)
                         {
                             items.push(shaper.shape_tcy(&t, style.font_size, &run, *char_offset));
-                        } else if style.writing_mode.as_deref().is_some_and(|wm| {
-                            matches!(
-                                wm,
-                                "vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr"
-                            ) != vertical
-                        }) {
+                        } else if style
+                            .writing_mode
+                            .is_some_and(|wm| wm.is_known_vertical() != vertical)
+                        {
                             // Inline writing-mode switch.
                             if vertical {
                                 // Horizontal span in vertical text:
@@ -3820,7 +3773,7 @@ fn chapter_segments(
                         base: shaper.shape(base, style.font_size, vertical, &run, *char_offset),
                         rt: rt_glyphs,
                         left: style.ruby_under,
-                        overhang: style.ruby_overhang != "none",
+                        overhang: style.ruby_overhang != RubyOverhang::None,
                     });
                 }
                 Inline::Math {
@@ -3996,7 +3949,7 @@ fn chapter_segments(
                                 Some(src.clone())
                             },
                             alt,
-                            object_fit: img_style.object_fit.clone(),
+                            object_fit: img_style.object_fit,
                             object_position: img_style.object_position,
                             container: container_tag.clone(),
                             style: Some(Box::new((*img_style).clone())),
@@ -4079,13 +4032,13 @@ fn chapter_segments(
             }
         }
         items.push(Item::Break);
-        if block.tag == "caption" && block_style.caption_side == "bottom" {
+        if block.tag == "caption" && block_style.caption_side == CaptionSide::Bottom {
             flush_text(&mut deferred_caption, &mut items);
         } else {
             flush_text(&mut segments, &mut items);
         }
         if block_style.page_break_after {
-            segments.push(Segment::PageBreak(block_style.break_after_parity.clone()));
+            segments.push(Segment::PageBreak(block_style.break_after_parity));
         }
         float_planner.observe(
             &chain,
@@ -4123,8 +4076,8 @@ fn rule_item(
         let width = style.border_widths[side];
         if width <= 0.0
             || matches!(
-                style.border_styles[side].as_deref(),
-                Some("none" | "hidden")
+                style.border_styles[side],
+                Some(LineStyle::None | LineStyle::Hidden)
             )
         {
             continue;
@@ -4174,7 +4127,7 @@ struct LineBreaker<'a> {
     align: TextAlign,
     pending_align: Option<TextAlign>,
     /// `line-break`: strict / loose / anywhere.
-    line_break: String,
+    line_break: LineBreak,
     /// `hanging-punctuation`: allow punctuation to hang.
     hanging: bool,
     /// `text-align-last`.
@@ -4207,7 +4160,7 @@ impl<'a> LineBreaker<'a> {
             carry: Vec::new(),
             align,
             pending_align: None,
-            line_break: "normal".to_string(),
+            line_break: LineBreak::Normal,
             hanging: false,
             align_last: None,
             nowrap: false,
@@ -4217,13 +4170,13 @@ impl<'a> LineBreaker<'a> {
     fn with_style(items: &'a [Item], align: TextAlign, style: Option<&ComputedStyle>) -> Self {
         let mut breaker = Self::with_align(items, align);
         if let Some(style) = style {
-            breaker.line_break = style.line_break.clone();
+            breaker.line_break = style.line_break;
             breaker.hanging = style.hanging_punctuation;
             breaker.align_last = style.text_align_last;
             breaker.nowrap = matches!(
                 style.white_space,
                 crate::css::WhiteSpace::Nowrap | crate::css::WhiteSpace::Pre
-            ) || style.text_wrap == "nowrap";
+            ) || style.text_wrap == TextWrap::Nowrap;
         }
         breaker
     }
@@ -4360,7 +4313,7 @@ impl<'a> LineBreaker<'a> {
                     }
                 }
                 let head_char = item.kinsoku_head_char();
-                let prohibited = if self.line_break == "loose" {
+                let prohibited = if self.line_break == LineBreak::Loose {
                     head_prohibited_loose
                 } else {
                     head_prohibited
@@ -4756,7 +4709,7 @@ fn decorate(page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32, vertical
     // `cross` (distance from the cell's cross-start edge, may be
     // negative), honouring text-decoration-style.
     let line = |page: &mut Page, cross: f32| {
-        let style = g.decoration_style().unwrap_or("solid");
+        let style = g.decoration_style().unwrap_or(DecorationStyle::Solid);
         let (flow_len, flow_start) = if vertical { (h, y) } else { (w, x) };
         let push = |page: &mut Page, flow: f32, len: f32, cross_off: f32, thick: f32| {
             let rect = if vertical {
@@ -4767,13 +4720,21 @@ fn decorate(page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32, vertical
             page.items.push(DisplayItem::Rect(rect));
         };
         match style {
-            "double" => {
+            DecorationStyle::Double => {
                 push(page, flow_start, flow_len, cross, t);
                 push(page, flow_start, flow_len, cross + t * 2.0, t);
             }
-            "dashed" | "dotted" => {
-                let dash = if style == "dashed" { t * 4.0 } else { t };
-                let gap = if style == "dashed" { t * 2.0 } else { t * 1.5 };
+            DecorationStyle::Dashed | DecorationStyle::Dotted => {
+                let dash = if style == DecorationStyle::Dashed {
+                    t * 4.0
+                } else {
+                    t
+                };
+                let gap = if style == DecorationStyle::Dashed {
+                    t * 2.0
+                } else {
+                    t * 1.5
+                };
                 let mut flow = flow_start;
                 while flow < flow_start + flow_len {
                     let len = dash.min(flow_start + flow_len - flow);
@@ -4781,7 +4742,7 @@ fn decorate(page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32, vertical
                     flow += dash + gap;
                 }
             }
-            "wavy" => {
+            DecorationStyle::Wavy => {
                 // Sine wave approximated by short segments
                 // alternating across the line position.
                 let step = (t * 2.0).max(2.0);
@@ -5744,8 +5705,8 @@ fn emit_table(
             .map(|st| st.border_spacing)
             .unwrap_or((0.0, 0.0))
     };
-    let empty_hide = table_style.is_some_and(|st| st.empty_cells == "hide");
-    let fixed_layout = table_style.is_some_and(|st| st.table_layout == "fixed");
+    let empty_hide = table_style.is_some_and(|st| st.empty_cells == EmptyCells::Hide);
+    let fixed_layout = table_style.is_some_and(|st| st.table_layout == TableLayout::Fixed);
     if cols == 0 {
         return;
     }
@@ -6059,7 +6020,7 @@ struct BoxContent {
     clip: Option<ClipPath>,
     filter: Vec<FilterFn>,
     z_index: i32,
-    blend_mode: Option<String>,
+    blend_mode: Option<BlendKeyword>,
     mask: Option<Gradient>,
     backdrop_filter: Vec<FilterFn>,
 }
@@ -6100,15 +6061,18 @@ fn break_lines_styled(
     // count would grow, evening out line lengths (headings /
     // short blocks). `pretty` only narrows enough to keep the
     // last line from being a short orphan word.
-    let wrap = style.map(|st| st.text_wrap.as_str()).unwrap_or("wrap");
-    if lines.len() > 1 && lines.len() <= 12 && (wrap == "balance" || wrap == "pretty") {
+    let wrap = style.map(|st| st.text_wrap).unwrap_or(TextWrap::Wrap);
+    if lines.len() > 1
+        && lines.len() <= 12
+        && (wrap == TextWrap::Balance || wrap == TextWrap::Pretty)
+    {
         let mut best = lines;
         for factor in [0.95f32, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65, 0.6] {
             let candidate = break_at(len * factor);
             if candidate.len() != best.len() {
                 break;
             }
-            if wrap == "balance" {
+            if wrap == TextWrap::Balance {
                 best = candidate;
             } else {
                 let last: f32 = candidate
@@ -6257,7 +6221,7 @@ fn layout_container(
                 clip: c.clip.clone(),
                 filter: c.filter.clone(),
                 z_index: c.z_index,
-                blend_mode: c.blend_mode.clone(),
+                blend_mode: c.blend_mode,
                 mask: c.mask.clone(),
                 backdrop_filter: c.backdrop_filter.clone(),
             })
@@ -6355,7 +6319,7 @@ fn layout_container(
                 item_cross_size_v(&contents[i], inline, pitch, vertical).0
             };
             let base = match specified {
-                Some(size) if style.box_sizing != "border-box" => {
+                Some(size) if style.box_sizing != BoxSizing::BorderBox => {
                     let (is, ie, cs, ce) = box_insets(style, vertical);
                     size + if row { is + ie } else { cs + ce }
                 }
@@ -6555,7 +6519,7 @@ fn specified_cross(
     let style = &contents[i].style;
     let specified = if vertical { style.height } else { style.width };
     if let Some(w) = specified {
-        let w = if style.box_sizing != "border-box" {
+        let w = if style.box_sizing != BoxSizing::BorderBox {
             let (is, ie, _, _) = box_insets(style, vertical);
             w + is + ie
         } else {
@@ -6643,8 +6607,8 @@ fn layout_grid(
     let mut cells: Vec<(usize, usize, usize, usize)> = Vec::new(); // idx,row,col,span
     let mut cursor_row = 0usize;
     let mut cursor_col = 0usize;
-    let flow_column = container.grid_auto_flow.contains("column");
-    let flow_dense = container.grid_auto_flow.contains("dense");
+    let flow_column = container.grid_auto_flow.column;
+    let flow_dense = container.grid_auto_flow.dense;
     let area_of = |name: &str| -> Option<(usize, usize, usize, usize)> {
         let mut found: Option<(usize, usize, usize, usize)> = None;
         for (r, row) in container.grid_template_areas.iter().enumerate() {
@@ -6816,15 +6780,15 @@ fn layout_grid(
             .style
             .align_self
             .unwrap_or(container.align_items);
-        let justify = match if contents[i].style.justify_self == "auto" {
-            container.justify_items.as_str()
+        let justify = match if contents[i].style.justify_self == ItemAlignment::Auto {
+            container.justify_items
         } else {
-            contents[i].style.justify_self.as_str()
+            contents[i].style.justify_self
         } {
-            "start" | "flex-start" | "self-start" | "left" => AlignItems::Start,
-            "end" | "flex-end" | "self-end" | "right" => AlignItems::End,
-            "center" => AlignItems::Center,
-            "baseline" => AlignItems::Baseline,
+            ItemAlignment::Start => AlignItems::Start,
+            ItemAlignment::End => AlignItems::End,
+            ItemAlignment::Center => AlignItems::Center,
+            ItemAlignment::Baseline => AlignItems::Baseline,
             _ => AlignItems::Stretch,
         };
         let (inline_pos, inline_size) = if justify == AlignItems::Stretch {
@@ -7390,7 +7354,7 @@ fn layout_chapters_inner(
                                 clip: tag.item.clip_path.clone(),
                                 filter: tag.item.filter.clone(),
                                 z_index: tag.item.z_index,
-                                blend_mode: tag.item.mix_blend_mode.clone(),
+                                blend_mode: tag.item.mix_blend_mode,
                                 mask: tag.item.mask_gradient.clone(),
                                 backdrop_filter: tag.item.backdrop_filter.clone(),
                             });
@@ -7424,7 +7388,7 @@ fn layout_chapters_inner(
                             clip: tag.item.clip_path.clone(),
                             filter: tag.item.filter.clone(),
                             z_index: tag.item.z_index,
-                            blend_mode: tag.item.mix_blend_mode.clone(),
+                            blend_mode: tag.item.mix_blend_mode,
                             mask: tag.item.mask_gradient.clone(),
                             backdrop_filter: tag.item.backdrop_filter.clone(),
                         });
@@ -7571,10 +7535,7 @@ fn layout_chapters_inner(
                                     ),
                                     clip: content.clip.clone(),
                                     filter: content.filter.clone(),
-                                    blend_mode: content
-                                        .blend_mode
-                                        .as_deref()
-                                        .and_then(BlendMode::from_css),
+                                    blend_mode: content.blend_mode.and_then(BlendKeyword::mode),
                                     mask: content.mask.clone(),
                                     ..DisplayEffects::default()
                                 }
@@ -7989,7 +7950,7 @@ fn layout_chapters_inner(
                 if let Some(want) = parity {
                     let page_no = pages.len() + 1;
                     let is_recto = page_no % 2 == 1;
-                    if (want == "recto") != is_recto {
+                    if (*want == PageParity::Recto) != is_recto {
                         new_page(&mut pages, &mut page, &mut cursor);
                     }
                 }
@@ -8120,7 +8081,7 @@ fn layout_chapters_inner(
                     let box_w = st
                         .width
                         .map(|w| {
-                            if st.box_sizing == "border-box" {
+                            if st.box_sizing == BoxSizing::BorderBox {
                                 w
                             } else {
                                 w + pad_is + pad_ie
@@ -8628,7 +8589,8 @@ fn layout_chapters_inner(
                         if let Some(f) = &mut frag {
                             f.max_len = f.max_len.max(line_len);
                         }
-                        let line = if style_ref.is_some_and(|st| st.text_overflow == "ellipsis")
+                        let line = if style_ref
+                            .is_some_and(|st| st.text_overflow == TextOverflow::Ellipsis)
                             && line_len > max_len
                         {
                             let mut trimmed = line.items.clone();
@@ -8849,8 +8811,8 @@ fn layout_chapters_inner(
                 let mut fit_dx = 0.0f32;
                 let mut fit_dy = 0.0f32;
                 if width.is_some() && height.is_some() {
-                    match object_fit.as_deref() {
-                        Some("cover") => {
+                    match object_fit {
+                        Some(ObjectFit::Cover) => {
                             let scale = (w / iw).max(h / ih);
                             let cw = w / scale;
                             let ch = h / scale;
@@ -8861,9 +8823,9 @@ fn layout_chapters_inner(
                                 height: ch,
                             });
                         }
-                        Some("contain") | Some("scale-down") => {
+                        Some(ObjectFit::Contain) | Some(ObjectFit::ScaleDown) => {
                             let mut scale = (w / iw).min(h / ih);
-                            if object_fit.as_deref() == Some("scale-down") {
+                            if *object_fit == Some(ObjectFit::ScaleDown) {
                                 scale = scale.min(1.0);
                             }
                             let (nw, nh) = (iw * scale, ih * scale);
@@ -8872,7 +8834,7 @@ fn layout_chapters_inner(
                             w = nw;
                             h = nh;
                         }
-                        Some("none") => {
+                        Some(ObjectFit::None) => {
                             let cw = w.min(iw);
                             let ch = h.min(ih);
                             crop = Some(Rect {
@@ -8945,9 +8907,9 @@ fn layout_chapters_inner(
                                 .as_deref()
                                 .map(|st| st.filter.clone())
                                 .unwrap_or_default(),
-                            blend_mode: img_style.as_deref().and_then(|st| {
-                                st.mix_blend_mode.as_deref().and_then(BlendMode::from_css)
-                            }),
+                            blend_mode: img_style
+                                .as_deref()
+                                .and_then(|st| st.mix_blend_mode.and_then(BlendKeyword::mode)),
                             mask: img_style.as_deref().and_then(|st| st.mask_gradient.clone()),
                             ..DisplayEffects::default()
                         }
@@ -9025,9 +8987,9 @@ fn layout_chapters_inner(
                                 .as_deref()
                                 .map(|st| st.filter.clone())
                                 .unwrap_or_default(),
-                            blend_mode: img_style.as_deref().and_then(|st| {
-                                st.mix_blend_mode.as_deref().and_then(BlendMode::from_css)
-                            }),
+                            blend_mode: img_style
+                                .as_deref()
+                                .and_then(|st| st.mix_blend_mode.and_then(BlendKeyword::mode)),
                             mask: img_style.as_deref().and_then(|st| st.mask_gradient.clone()),
                             ..DisplayEffects::default()
                         }
@@ -9935,7 +9897,7 @@ mod glyph_tests {
         style.overline = true;
         style.line_through = true;
         style.background = Some([1, 2, 3, 4]);
-        style.decoration_style = Some("wavy".to_string());
+        style.decoration_style = Some(DecorationStyle::Wavy);
         style.decoration_color = Some([5, 6, 7, 8]);
         style.decoration_thickness = Some(2.5);
         style.baseline_shift = 0.25;
@@ -9948,7 +9910,7 @@ mod glyph_tests {
             assert_eq!(g.link().map(|l| &**l), Some("chapter.xhtml#a"));
             assert!(g.underline() && g.overline() && g.line_through());
             assert_eq!(g.background(), Some([1, 2, 3, 4]));
-            assert_eq!(g.decoration_style(), Some("wavy"));
+            assert_eq!(g.decoration_style(), Some(DecorationStyle::Wavy));
             assert_eq!(g.decoration_color(), Some([5, 6, 7, 8]));
             assert_eq!(g.decoration_thickness(), Some(2.5));
             assert_eq!(g.baseline_shift(), 0.25);
