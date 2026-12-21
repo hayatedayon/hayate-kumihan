@@ -576,6 +576,12 @@ impl GlyphCache {
 /// a book that is laid out for a screen.
 const MAX_GLYPH_PIXELS: u64 = 16 * 1024 * 1024;
 
+/// The largest size, in device pixels, that a glyph is drawn at. A glyph of
+/// this size is already past [`MAX_GLYPH_PIXELS`], so a larger one is refused
+/// before the font code is asked: what the rasteriser does with a size near
+/// the end of the `f32` range is not the same on every system.
+const MAX_GLYPH_DEVICE_SIZE: f32 = 16_384.0;
+
 /// The pixels the outline of a glyph covers, bounded from its control points
 /// (a curve stays inside the box of its points). `Some(u64::MAX)` for
 /// coordinates that are not finite.
@@ -936,7 +942,7 @@ impl Fonts {
     /// is empty (a space), for sub-pixel images, which Hayate Kumihan does
     /// not use, and when the image would have more than 16 Mpx (a glyph as
     /// large as that is not worth drawing, and its bitmap alone would take
-    /// 16 MB to 64 MB). A renderer skips a glyph that has no image.
+    /// 16 MB to 64 MB), or when the size on the device is over 16,384 px. A renderer skips a glyph that has no image.
     pub fn glyph_image(&self, glyph: &GlyphPlacement, scale: f32) -> Option<GlyphImage> {
         if !is_valid_scale(scale) {
             return None;
@@ -948,7 +954,7 @@ impl Fonts {
 
     fn glyph_image_unguarded(&self, glyph: &GlyphPlacement, scale: f32) -> Option<GlyphImage> {
         let device_size = glyph.font_size * scale;
-        if !device_size.is_finite() {
+        if !device_size.is_finite() || device_size > MAX_GLYPH_DEVICE_SIZE {
             return None;
         }
         let (key, _, _) = CacheKey::new(
