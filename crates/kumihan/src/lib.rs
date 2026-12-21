@@ -153,6 +153,8 @@ mod decoration_gap_tests;
 pub mod display;
 #[cfg(feature = "documents")]
 mod documents;
+#[cfg(test)]
+mod emphasis_tests;
 #[cfg(feature = "epub")]
 mod epub;
 mod error;

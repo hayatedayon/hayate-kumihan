@@ -4949,6 +4949,7 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
                         g.font_size,
                         g.advance,
                     );
+                    emit_emphasis_vertical(page, g, x_center, y);
                     page.items.push(placement(
                         g,
                         x_center - g.font_size / 2.0,
@@ -5220,6 +5221,7 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, margin: f32, pitch: f32, m
                         - g.baseline_shift() * g.font_size;
                     decorate(page, g, x, gy, g.advance, g.font_size, false);
                     links.note(page, g, x, gy, g.advance, g.font_size);
+                    emit_emphasis_horizontal(page, g, x, gy);
                     page.items
                         .push(placement(g, x, gy, g.advance, g.font_size, false));
                     x += g.advance;
@@ -9969,6 +9971,22 @@ mod glyph_tests {
         assert!(mark.annotation);
         assert!(!mark.underline());
         assert!(mark.emphasis().is_none());
+    }
+
+    #[test]
+    fn the_classes_of_jis_x_4051_are_punctuation_and_letters_are_not() {
+        use shaper::is_yakumono;
+        // 始め括弧類・終わり括弧類・ハイフン類・区切り約物・中点類・句点類・読点類・分離禁止の字。
+        for c in
+            "「『（［｛〔〈《【〖〘〝‘“«」』）］｝〕〉》】〗〙〟’”»〜゠！？‼⁇⁈⁉・：；。．、，―—…‥"
+                .chars()
+        {
+            assert!(is_yakumono(c), "{c}");
+        }
+        // 長音符・繰り返し記号・前置後置の記号・仮名・漢字・数字は、文字として圏点を付ける。
+        for c in "ー々ゝ¥％°℃あアa漢1　 ".chars() {
+            assert!(!is_yakumono(c), "{c:?}");
+        }
     }
 
     #[test]
