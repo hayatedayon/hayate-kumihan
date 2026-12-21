@@ -4373,6 +4373,8 @@ struct LineBreaker<'a> {
     /// `white-space: pre-wrap`: a word wider than a whole line is
     /// split between its glyphs instead of running past the line end.
     break_long_words: bool,
+    /// 今の行の長さ（`finish` が、行の端のルビを直したあとの長さを確かめるのに使う）。
+    max_len: f32,
 }
 
 /// Split a word after the last glyph that fits in `room`, keeping at least one
@@ -4419,6 +4421,7 @@ impl<'a> LineBreaker<'a> {
             align_last: None,
             nowrap: false,
             break_long_words: false,
+            max_len: f32::INFINITY,
         }
     }
 
@@ -4432,7 +4435,73 @@ impl<'a> LineBreaker<'a> {
         breaker
     }
 
-    fn finish(&mut self, items: Vec<Item>, ends_paragraph: bool) -> Line {
+    /// 行の端のルビが、行の外の隣の字へ掛からないようにする。行頭のルビは前の字へ、行末のルビは
+    /// 次の字へ掛けず、その側は親文字の外に空けておく。行末で空きが足りなくなるときは、そのルビを
+    /// 次の行へ送る（行の先頭では、前の字に掛けない形で組み直される）。
+    fn settle_line_edges(&mut self, items: &mut Vec<Item>) {
+        let first = items
+            .iter()
+            .position(|i| !matches!(i, Item::Indent(_) | Item::Space(_)));
+        if let Some(Item::Ruby { hang, .. }) = first.and_then(|i| items.get_mut(i)) {
+            hang[0] = 0.0;
+        }
+        let last = items.len().checked_sub(1);
+        let Some(Item::Ruby { hang, .. }) = last.and_then(|i| items.get(i)) else {
+            return;
+        };
+        if hang[1] <= 0.0 {
+            return;
+        }
+        let Some(Item::Ruby {
+            base,
+            rt,
+            left,
+            overhang,
+            hang,
+        }) = items.pop()
+        else {
+            return;
+        };
+        let freed = Item::Ruby {
+            base,
+            rt,
+            left,
+            overhang,
+            hang: [hang[0], 0.0],
+        };
+        let width: f32 = items.iter().map(|i| i.advance()).sum::<f32>() + freed.advance();
+        let meaningful = items
+            .iter()
+            .filter(|i| !matches!(i, Item::Indent(_) | Item::Space(_)))
+            .count();
+        if width > self.max_len + 0.01 && meaningful > 0 {
+            // 掛けていた分を空けると行に入らない。ルビを次の行の頭に送る（掛ける側は元のまま）。
+            if let Item::Ruby {
+                base,
+                rt,
+                left,
+                overhang,
+                ..
+            } = freed
+            {
+                self.carry.insert(
+                    0,
+                    Item::Ruby {
+                        base,
+                        rt,
+                        left,
+                        overhang,
+                        hang,
+                    },
+                );
+            }
+        } else {
+            items.push(freed);
+        }
+    }
+
+    fn finish(&mut self, mut items: Vec<Item>, ends_paragraph: bool) -> Line {
+        self.settle_line_edges(&mut items);
         let align = if ends_paragraph {
             self.align_last.unwrap_or(match self.align {
                 TextAlign::JustifyLastEnd => TextAlign::End,
@@ -4453,6 +4522,7 @@ impl<'a> LineBreaker<'a> {
     }
 
     fn next_line(&mut self, max_len: f32) -> Option<Line> {
+        self.max_len = max_len;
         let mut line: Vec<Item> = std::mem::take(&mut self.carry);
         let mut used: f32 = line.iter().map(|i| i.advance()).sum();
         if self.break_long_words && !self.nowrap && used > max_len {
@@ -4504,6 +4574,31 @@ impl<'a> LineBreaker<'a> {
                 }
                 _ => {}
             }
+            // 行頭のルビは、前の行の字へ掛けない（その側は親文字の外に空ける）。
+            let unhung;
+            let item = match item {
+                Item::Ruby {
+                    base,
+                    rt,
+                    left,
+                    overhang,
+                    hang,
+                } if hang[0] > 0.0
+                    && line
+                        .iter()
+                        .all(|i| matches!(i, Item::Indent(_) | Item::Space(_))) =>
+                {
+                    unhung = Item::Ruby {
+                        base: base.clone(),
+                        rt: rt.clone(),
+                        left: *left,
+                        overhang: *overhang,
+                        hang: [0.0, hang[1]],
+                    };
+                    &unhung
+                }
+                _ => item,
+            };
             let adv = item.advance();
             if self.break_long_words && !self.nowrap && adv > max_len {
                 if let Item::Sideways(glyphs) = item {

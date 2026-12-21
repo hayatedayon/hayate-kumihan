@@ -173,3 +173,82 @@ fn short_reading_does_not_change_the_advance() {
         assert!(close(before, FONT) && close(after, FONT), "(vertical={v})");
     });
 }
+
+/// 行の端では、読みが行の外の隣の字へ掛からない（隣が無いものとして、親文字の外を空ける）。
+/// 本文の長さは 600 - 80 = 520 px。字 20 px の `あ` は、1 字下げの 1 行目に 25 字入る。
+const LINE_START: f32 = 40.0;
+const LINE_END: f32 = 560.0;
+
+#[test]
+fn long_reading_at_a_line_start_does_not_hang_over_the_previous_line() {
+    both(|v| {
+        // 1 字下げの後ろの 25 字に、ルビは入りきらず、2 行目の先頭に来る。
+        let body = format!("<p>{}<ruby>漢<rt>{LONG}</rt></ruby>い</p>", "あ".repeat(25));
+        let gs = glyphs(&body, "", v);
+        let (start, _) = reading_extent(&gs, LONG, v);
+        assert!(
+            start >= LINE_START - 0.01,
+            "読みの始まり {start} (vertical={v})"
+        );
+        // 親文字の前は、読みの余りの半分が空いている。
+        let half = (reading_len(&gs, v) - FONT) / 2.0;
+        assert!(
+            close(along(find(&gs, '漢'), v), LINE_START + half),
+            "親文字 {} (vertical={v})",
+            along(find(&gs, '漢'), v)
+        );
+    });
+}
+
+#[test]
+fn long_reading_at_a_line_end_does_not_hang_over_the_next_line() {
+    both(|v| {
+        // 1 字下げの後ろの 23 字に、隣のかなに掛ける形のルビがちょうど入り、次のかなは入らない。
+        let body = format!("<p>{}<ruby>漢<rt>{LONG}</rt></ruby>い</p>", "あ".repeat(23));
+        let gs = glyphs(&body, "", v);
+        let (_, end) = reading_extent(&gs, LONG, v);
+        assert!(end <= LINE_END + 0.01, "読みの終わり {end} (vertical={v})");
+    });
+}
+
+#[test]
+fn long_reading_still_hangs_over_kana_inside_the_line() {
+    both(|v| {
+        // 行の端でなければ、今までどおり隣のかなに掛かる。
+        let body = format!("<p>あ<ruby>漢<rt>{LONG}</rt></ruby>い</p>");
+        let gs = glyphs(&body, "", v);
+        let half = (reading_len(&gs, v) - FONT) / 2.0;
+        let hang = half.min(FONT / 2.0);
+        let before = along(find(&gs, '漢'), v) - along(find(&gs, 'あ'), v);
+        assert!(close(before, FONT + half - hang), "{before} (vertical={v})");
+    });
+}
+
+#[test]
+fn long_reading_at_a_line_end_stays_when_the_freed_space_fits() {
+    both(|v| {
+        // 次のかな（大きい字）が入らない行末でも、掛けていた分を空けて入るなら、ルビは行に残る。
+        let body = format!(
+            "<p>{}<ruby>漢<rt>{LONG}</rt></ruby><span style=\"font-size:50px\">い</span></p>",
+            "あ".repeat(22)
+        );
+        let gs = glyphs(&body, "", v);
+        let line_of = |g: &GlyphPlacement| if v { g.x } else { g.y };
+        assert_eq!(
+            line_of(find(&gs, '漢')),
+            line_of(find(&gs, 'あ')),
+            "vertical={v}"
+        );
+        assert_ne!(
+            line_of(find(&gs, 'い')),
+            line_of(find(&gs, 'あ')),
+            "vertical={v}"
+        );
+        let (_, end) = reading_extent(&gs, LONG, v);
+        assert!(end <= LINE_END + 0.01, "読みの終わり {end} (vertical={v})");
+        // 親文字の後ろは、読みの余りの半分が空いている（次の字に掛けない）。
+        let half = (reading_len(&gs, v) - FONT) / 2.0;
+        let base_end = along(find(&gs, '漢'), v) + FONT;
+        assert!(end <= base_end + half + 0.01, "{end} {base_end} {half}");
+    });
+}
