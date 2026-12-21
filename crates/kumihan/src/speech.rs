@@ -172,6 +172,12 @@ const BRACKETS: [(char, char); 11] = [
     ('‘', '’'),
 ];
 
+/// 傍点の記号。ルビの読みとして書かれても、読み上げる字にはしない。
+/// 字として扱われるもの（ヽ・ヾ・丶）のほかに、記号の字も並べておく。
+const EMPHASIS_MARKS: [char; 14] = [
+    '・', '﹅', '﹆', 'ヽ', 'ヾ', '丶', '●', '○', '◎', '◦', '•', '▲', '△', '◉',
+];
+
 fn is_open_bracket(c: char) -> bool {
     BRACKETS.iter().any(|&(open, _)| open == c)
 }
@@ -206,8 +212,11 @@ struct Sentence {
 /// [`SpeechOptions::max_segment_chars`] is split at the next comma.
 ///
 /// A stretch with no letter or digit in it (a paragraph of only dashes or
-/// asterisks, say) is not a sentence: it is added to the sentence before it
-/// in the same paragraph, or left out when it has none.
+/// asterisks, say, or `「……」`) is not a sentence of its own when a sentence
+/// can take it: it is added to the sentence before it in the same paragraph,
+/// or else to the head of the next sentence of the paragraph. A paragraph
+/// with nothing else gives that stretch alone as one sentence, so that its
+/// range still covers the text and can be highlighted.
 ///
 /// `options.from` and `options.to` limit the sentences: a chapter wholly
 /// before `from` or after `to` gives none, and a position in an earlier or
@@ -387,14 +396,18 @@ fn sentences_of(book: &Book, chapter_index: usize, options: &SpeechOptions) -> V
         .to
         .filter(|to| to.chapter_index == chapter_index)
         .map(|to| to.char_offset.get());
-    let mut readings: Vec<(usize, usize, String)> = if options.ruby == RubyHandling::Reading {
+    let readings: Vec<(usize, usize, String)> = if options.ruby == RubyHandling::Reading {
         parsed
             .blocks
             .iter()
             .flat_map(|block| &block.inlines)
             .filter_map(ruby_reading_of)
-            // 字も数字もない読み（傍点の「・」など）は読み上げられないので、基底の字を読む。
-            .filter(|ruby| ruby.reading.chars().any(char::is_alphanumeric))
+            // 傍点の記号だけの読み（「・」「﹅」「ヽ」など）は読み上げられないので、基底の字を読む。
+            .filter(|ruby| {
+                ruby.reading
+                    .chars()
+                    .any(|c| c.is_alphanumeric() && !EMPHASIS_MARKS.contains(&c))
+            })
             .map(|ruby| {
                 // 属性に入れても `spoken` に入れても同じ文字列になるよう、前後の空白を落とし、
                 // 空白の連なりを 1 字の空白にそろえる。
@@ -409,17 +422,37 @@ fn sentences_of(book: &Book, chapter_index: usize, options: &SpeechOptions) -> V
     } else {
         Vec::new()
     };
+    sentences_in(
+        chapter_index,
+        &chars,
+        readings,
+        max,
+        first_end_after,
+        last_start_before,
+    )
+}
+
+/// 解析した本文 `chars` を文に切り、`readings`（開始位置、終了位置、読み）をあてはめる。
+/// `first_end_after` より後に終わる文から、`last_start_before` より前に始まる文までを返す。
+fn sentences_in(
+    chapter_index: usize,
+    chars: &[char],
+    mut readings: Vec<(usize, usize, String)>,
+    max: usize,
+    first_end_after: Option<usize>,
+    last_start_before: Option<usize>,
+) -> Vec<Sentence> {
     readings.sort_by_key(|&(start, end, _)| (start, end));
     // 読みの並びは文の順に進めるので、文ごとに先頭から探し直さない。
     let mut next_reading = 0usize;
-    split_sentences(&chars, max)
+    split_sentences(chars, max)
         .into_iter()
         .filter(|&(start, end)| {
             first_end_after.is_none_or(|from| end > from)
                 && last_start_before.is_none_or(|to| start < to)
         })
         .map(|(start, end)| {
-            let parts = parts_of(&chars, start, end, &mut readings, &mut next_reading);
+            let parts = parts_of(chars, start, end, &mut readings, &mut next_reading);
             let text: String = chars[start..end].iter().collect();
             let spoken = parts
                 .iter()
@@ -482,6 +515,91 @@ fn parts_of(
     parts
 }
 
+/// 文の切れ目を集める。字も数字もない切れ（記号やダッシュ、括弧だけ）は、そのままでは文にしない。
+/// 同じ段落に前の文があればそれに付け、段落の頭にあれば次の文の頭に付け、
+/// 段落にほかの文が無ければ、その切れだけで 1 つの文にする（強調する範囲が本文を覆うように）。
+struct Spans<'a> {
+    chars: &'a [char],
+    spans: Vec<(usize, usize)>,
+    /// 今の段落で、文をもう積んだか。前の文との間に改行があるかを、なめて調べない。
+    in_paragraph: bool,
+    /// 今の段落の頭にある、字の無い切れ。次の文が来たら、その頭に付ける。
+    head: Option<(usize, usize)>,
+}
+
+impl<'a> Spans<'a> {
+    fn push(&mut self, from: usize, to: usize) {
+        let mut from = from;
+        let mut to = to;
+        // 前後の空白を除く。
+        while from < to && self.chars[from].is_whitespace() {
+            from += 1;
+        }
+        while to > from && self.chars[to - 1].is_whitespace() {
+            to -= 1;
+        }
+        if from >= to {
+            return;
+        }
+        if !self.chars[from..to].iter().any(|c| c.is_alphanumeric()) {
+            if self.in_paragraph {
+                if let Some(last) = self.spans.last_mut() {
+                    last.1 = to;
+                }
+            } else {
+                let head = self.head.get_or_insert((from, to));
+                head.1 = to;
+            }
+            return;
+        }
+        if let Some((head_from, _)) = self.head.take() {
+            from = head_from;
+        }
+        self.spans.push((from, to));
+        self.in_paragraph = true;
+    }
+
+    /// 段落が終わる。頭の字の無い切れが次の文に付かなかったときは、それだけで 1 つの文にする。
+    fn end_paragraph(&mut self) {
+        if let Some(head) = self.head.take() {
+            self.spans.push(head);
+        }
+        self.in_paragraph = false;
+    }
+}
+
+/// 文の終わりの記号か（`。！？!?` と、小数点と点の連なりを除く `.`）。
+fn is_sentence_end(chars: &[char], i: usize) -> bool {
+    match chars[i] {
+        '。' | '！' | '？' | '!' | '?' => true,
+        '.' => {
+            let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
+            let next_digit = chars.get(i + 1).is_some_and(|n| n.is_ascii_digit());
+            let next_dot = chars.get(i + 1) == Some(&'.');
+            !(prev_digit && next_digit) && !next_dot
+        }
+        _ => false,
+    }
+}
+
+/// 位置 `i` の字が括弧として数える開きか。
+fn opens_at(chars: &[char], i: usize) -> bool {
+    is_open_bracket(chars[i]) && !is_apostrophe(chars, i)
+}
+
+/// 位置 `i` の字が括弧として数える閉じか。
+fn closes_at(chars: &[char], i: usize) -> bool {
+    is_close_bracket(chars[i]) && !is_apostrophe(chars, i)
+}
+
+/// 前後がどちらも字や数字の `’`、`‘` は、英文のアポストロフィで括弧ではない。
+fn is_apostrophe(chars: &[char], i: usize) -> bool {
+    matches!(chars[i], '’' | '‘')
+        && i > 0
+        && chars[i - 1].is_alphanumeric()
+        && chars.get(i + 1).is_some_and(|c| c.is_alphanumeric())
+}
+
 /// 本文を文に切り、空白を除いた `[開始, 終了)` の字の位置を返す。
 ///
 /// 文末の記号で切るのは、括弧の外にいるときだけにする。括弧は段落ごとに先に見て、
@@ -489,41 +607,22 @@ fn parts_of(
 /// どの字も 1 回ずつ見るので、長さに比例した時間で終わる。
 fn split_sentences(chars: &[char], max_chars: usize) -> Vec<(usize, usize)> {
     let counted = counted_open_brackets(chars);
-    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut spans = Spans {
+        chars,
+        spans: Vec::new(),
+        in_paragraph: false,
+        head: None,
+    };
     let mut start = 0usize;
     let mut i = 0usize;
     let mut depth = 0usize;
     // 閉じ括弧の並びを飛ばして、その手前の字が文末の記号か。
     let mut after_end_mark = false;
-    let push = |spans: &mut Vec<(usize, usize)>, from: usize, to: usize| {
-        // 前後の空白を除く。
-        let mut from = from;
-        let mut to = to;
-        while from < to && chars[from].is_whitespace() {
-            from += 1;
-        }
-        while to > from && chars[to - 1].is_whitespace() {
-            to -= 1;
-        }
-        if from >= to {
-            return;
-        }
-        // 字も数字もない切れ（記号やダッシュ、括弧だけ）は、読み上げる文にしない。
-        // 同じ段落の前の文があればそれに付け、なければ（段落がそれだけなら）落とす。
-        if !chars[from..to].iter().any(|c| c.is_alphanumeric()) {
-            if let Some(last) = spans.last_mut() {
-                if !chars[last.1..from].contains(&'\n') {
-                    last.1 = to;
-                }
-            }
-            return;
-        }
-        spans.push((from, to));
-    };
     while i < chars.len() {
         let c = chars[i];
         if c == '\n' {
-            push(&mut spans, start, i);
+            spans.push(start, i);
+            spans.end_paragraph();
             start = i + 1;
             i += 1;
             depth = 0;
@@ -532,14 +631,14 @@ fn split_sentences(chars: &[char], max_chars: usize) -> Vec<(usize, usize)> {
         }
         if counted[i] {
             depth += 1;
-        } else if is_close_bracket(c) {
+        } else if closes_at(chars, i) {
             if depth > 0 {
                 depth -= 1;
                 // 括弧の中の文末の記号では切らず、括弧を閉じたところで切る。
                 // 「『はい。』」のように括弧が続くときも、手前の字は 1 回ずつ引き継いでいる。
                 if depth == 0 && after_end_mark {
                     let end = absorb(chars, i + 1);
-                    push(&mut spans, start, end);
+                    spans.push(start, end);
                     start = end;
                     i = end;
                     after_end_mark = false;
@@ -550,54 +649,43 @@ fn split_sentences(chars: &[char], max_chars: usize) -> Vec<(usize, usize)> {
             i += 1;
             continue;
         }
-        let sentence_end = depth == 0
-            && match c {
-                '。' | '！' | '？' | '!' | '?' => true,
-                '.' => {
-                    // 小数点と、点の連なりは文末にしない。
-                    let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
-                    let next_digit = chars.get(i + 1).is_some_and(|n| n.is_ascii_digit());
-                    let next_dot = chars.get(i + 1) == Some(&'.');
-                    !(prev_digit && next_digit) && !next_dot
-                }
-                _ => false,
-            };
-        if sentence_end {
+        if depth == 0 && is_sentence_end(chars, i) {
             let end = absorb(chars, i + 1);
-            push(&mut spans, start, end);
+            spans.push(start, end);
             start = end;
             i = end;
             after_end_mark = false;
             continue;
         }
-        after_end_mark = is_end_mark(c);
+        after_end_mark = is_sentence_end(chars, i);
         // 長すぎる文は、上限を超えたあとの最初の読点で切る。
         if i - start >= max_chars && matches!(c, '、' | '，' | ',' | '；' | ';') {
-            push(&mut spans, start, i + 1);
+            spans.push(start, i + 1);
             start = i + 1;
             after_end_mark = false;
         }
         i += 1;
     }
-    push(&mut spans, start, chars.len());
-    spans
+    spans.push(start, chars.len());
+    spans.end_paragraph();
+    spans.spans
 }
 
 /// 数える開き括弧の位置。段落の終わりまでに閉じない開き括弧は数えない。
-/// 閉じ括弧は、開きと種類が違っても、いちばん近い開きと対にする。
+/// 段落を後ろからなめ、閉じ括弧の数だけ手前の開き括弧を数える。前からスタックで対を取るのと同じ対で、
+/// 括弧の数に比例するメモリは使わない。閉じ括弧は、開きと種類が違っても対にする。
 fn counted_open_brackets(chars: &[char]) -> Vec<bool> {
     let mut counted = vec![false; chars.len()];
-    let mut open: Vec<usize> = Vec::new();
-    for (i, &c) in chars.iter().enumerate() {
-        if c == '\n' {
-            // 段落の終わりまでに閉じなかった開きは、数えないまま捨てる。
-            open.clear();
-        } else if is_open_bracket(c) {
-            open.push(i);
-        } else if is_close_bracket(c) {
-            if let Some(opening) = open.pop() {
-                counted[opening] = true;
-            }
+    let mut closers = 0usize;
+    for i in (0..chars.len()).rev() {
+        if chars[i] == '\n' {
+            // ここから前は前の段落。あとの段落の閉じ括弧は持ち越さない。
+            closers = 0;
+        } else if closes_at(chars, i) {
+            closers += 1;
+        } else if opens_at(chars, i) && closers > 0 {
+            counted[i] = true;
+            closers -= 1;
         }
     }
     counted
@@ -607,8 +695,9 @@ fn counted_open_brackets(chars: &[char]) -> Vec<bool> {
 /// 半角の引用符は、続くのが空白か段落の終わりか閉じる記号のときだけ含め、
 /// 次の文を始める引用符を取り込まない。
 fn absorb(chars: &[char], mut end: usize) -> usize {
-    while let Some(&c) = chars.get(end) {
-        let takes = is_close_bracket(c)
+    while end < chars.len() {
+        let c = chars[end];
+        let takes = closes_at(chars, end)
             || is_end_mark(c)
             || (matches!(c, '"' | '\'')
                 && chars.get(end + 1).is_none_or(|&next| {
@@ -821,6 +910,7 @@ mod tests {
         );
         // The whole document is well-formed XML for a parser that only
         // knows the five predefined entities.
+        assert_well_formed(&ssml.text);
         assert_eq!(ssml.text.matches("<sub ").count(), 1);
     }
 
@@ -999,6 +1089,15 @@ mod tests {
             // A `>` inside an attribute value would end the tag early; values are escaped.
             assert!(!tag.contains('<'), "{tag}");
             assert_eq!(tag.matches('"').count() % 2, 0, "{tag}");
+            // Attribute values hold only the predefined entities too.
+            for (at, _) in tag.match_indices('&') {
+                assert!(
+                    ["&amp;", "&lt;", "&gt;", "&quot;", "&apos;"]
+                        .iter()
+                        .any(|e| tag[at..].starts_with(e)),
+                    "{tag}"
+                );
+            }
             if tag.starts_with('?') {
                 assert!(tag.ends_with('?'), "{tag}");
             } else if let Some(name) = tag.strip_prefix('/') {
@@ -1032,7 +1131,15 @@ mod tests {
             "abcd\u{10FFFF}e\u{D7FF}"
         );
         // The checker itself refuses what it should.
-        for bad in ["<a>", "<a></b>", "x & y", "<a b=\"c></a>", "a\u{FFFF}"] {
+        for bad in [
+            "<a>",
+            "<a></b>",
+            "x & y",
+            "<a b=\"c></a>",
+            "a\u{FFFF}",
+            "<a b=\"x&y\"></a>",
+            "<a b=\"&#1;\"></a>",
+        ] {
             assert!(
                 std::panic::catch_unwind(|| assert_well_formed(bad)).is_err(),
                 "{bad}"
@@ -1041,8 +1148,10 @@ mod tests {
     }
 
     /// Runs `work` and fails when it takes far longer than a linear pass
-    /// would. The bound is loose so that a slow machine does not trip it,
-    /// and well under what a quadratic pass takes for these sizes.
+    /// would. The sizes of the callers are chosen so that a pass that is
+    /// quadratic in them takes tens of seconds even in a release build,
+    /// while a linear one takes well under a second in a debug build; the
+    /// bound is loose so that a slow machine does not trip it.
     fn in_linear_time<T>(work: impl FnOnce() -> T) -> T {
         let begin = std::time::Instant::now();
         let out = work();
@@ -1056,7 +1165,7 @@ mod tests {
 
     #[test]
     fn a_long_run_of_closing_brackets_is_split_in_linear_time() {
-        let n = 80_000;
+        let n = 400_000;
         for text in [
             "」".repeat(n),
             format!("あ。{}", "」".repeat(n)),
@@ -1083,37 +1192,126 @@ mod tests {
     }
 
     #[test]
-    fn many_sentences_with_ruby_are_read_in_linear_time() {
-        // The part of the work that matches readings to sentences, on its own
-        // so that the time of parsing the HTML is not in the bound.
-        let n = 80_000;
+    fn stretches_without_letters_after_a_long_space_are_split_in_linear_time() {
+        // A long run of blanks, then many paragraphs of marks only: each
+        // mark used to be looked for again from the end of the last
+        // sentence.
+        // The first is the shape that took the longest: a million blanks
+        // and a million paragraphs of a mark (a quadratic pass over them
+        // takes about ten times the bound even in a release build).
+        let n = 1_000_000;
+        let spaces = "　".repeat(n);
+        let big = format!("あ。{spaces}{}", "\n＊".repeat(n));
+        let n = 200_000;
+        let spaces = "　".repeat(n);
+        for text in [
+            big,
+            format!("あ。{spaces}{}", "\n＊\n".repeat(n / 2)),
+            format!("あ。{spaces}{}", "＊\n".repeat(n)),
+            format!("{spaces}{}", "＊　".repeat(n)),
+            format!("あ。{}", "＊".repeat(n)),
+        ] {
+            let chars: Vec<char> = text.chars().collect();
+            let spans = in_linear_time(|| split_sentences(&chars, 120));
+            assert!(!spans.is_empty());
+            for &(a, b) in &spans {
+                assert!(a < b && b <= chars.len());
+            }
+        }
+        // The same shape through the public function, with `<br/>`.
+        let html = format!(
+            "<p>あ。{}{}</p>",
+            "&#160;".repeat(20_000),
+            "<br/>＊".repeat(20_000)
+        );
+        let book = book_of(&html);
+        let segments = in_linear_time(|| speech_segments(&book, 0, &SpeechOptions::default()));
+        assert_eq!(segments.len(), 20_001);
+    }
+
+    #[test]
+    fn sentences_are_matched_to_readings_in_one_pass_over_a_chapter() {
+        // The step from the parsed text to the sentences, with the readings
+        // handed in, so that the time of parsing the HTML is not in the bound
+        // and a search for readings that starts over for each sentence is.
+        let n = 200_000;
         let chars: Vec<char> = "漢字。".repeat(n).chars().collect();
-        let mut readings: Vec<(usize, usize, String)> = (0..n)
+        let readings: Vec<(usize, usize, String)> = (0..n)
             .map(|i| (i * 3, i * 3 + 2, "かんじ".to_string()))
             .collect();
-        let spans = split_sentences(&chars, 120);
-        assert_eq!(spans.len(), n);
-        let mut next = 0usize;
-        let ruby = in_linear_time(|| {
-            spans
-                .iter()
-                .filter(|&&(start, end)| {
-                    let parts = parts_of(&chars, start, end, &mut readings, &mut next);
-                    matches!(parts.first(), Some(Part::Ruby { .. }))
-                })
-                .count()
-        });
-        assert_eq!(ruby, n);
-        // And through the public function, on a size that keeps the test short.
-        let n = 2_000;
+        let sentences = in_linear_time(|| sentences_in(0, &chars, readings, 120, None, None));
+        assert_eq!(sentences.len(), n);
+        assert!(sentences.iter().all(|s| s.segment.spoken == "かんじ。"));
+        // Reading only from the middle of the chapter finds the readings there.
+        let readings: Vec<(usize, usize, String)> = (0..n)
+            .map(|i| (i * 3, i * 3 + 2, "かんじ".to_string()))
+            .collect();
+        let from = Some(3 * (n - 5));
+        let tail = in_linear_time(|| sentences_in(0, &chars, readings, 120, from, None));
+        assert_eq!(tail.len(), 5);
+        assert!(tail.iter().all(|s| s.segment.spoken == "かんじ。"));
+    }
+
+    #[test]
+    fn speech_segments_reads_many_sentences_with_ruby() {
+        // Through the public function, which also parses the HTML; the
+        // growth of the work itself is in the test above.
+        let n = 10_000;
         let html = format!("<p>{}</p>", "<ruby>漢<rt>かん</rt></ruby>字。".repeat(n));
         let book = book_of(&html);
-        let segments = speech_segments(&book, 0, &SpeechOptions::default());
+        let segments = in_linear_time(|| speech_segments(&book, 0, &SpeechOptions::default()));
         assert_eq!(segments.len(), n);
         assert!(segments.iter().all(|s| s.spoken == "かん字。"));
-        let ssml = chapter_ssml(&book, 0, &SsmlOptions::default());
-        assert_eq!(ssml.marks.len(), n);
-        assert_eq!(ssml.text.matches("<sub alias=\"かん\">漢</sub>").count(), n);
+        let ssml = chapter_ssml(
+            &book_of(&format!(
+                "<p>{}</p>",
+                "<ruby>漢<rt>かん</rt></ruby>字。".repeat(2_000)
+            )),
+            0,
+            &SsmlOptions::default(),
+        );
+        assert_eq!(ssml.marks.len(), 2_000);
+        assert_eq!(
+            ssml.text.matches("<sub alias=\"かん\">漢</sub>").count(),
+            2_000
+        );
+    }
+
+    #[test]
+    fn the_brackets_to_count_are_the_ones_a_stack_would_pair() {
+        // The backward pass pairs brackets as a stack from the front would,
+        // paragraph by paragraph.
+        fn by_stack(chars: &[char]) -> Vec<bool> {
+            let mut counted = vec![false; chars.len()];
+            let mut open: Vec<usize> = Vec::new();
+            for i in 0..chars.len() {
+                if chars[i] == '\n' {
+                    open.clear();
+                } else if opens_at(chars, i) {
+                    open.push(i);
+                } else if closes_at(chars, i) {
+                    if let Some(opening) = open.pop() {
+                        counted[opening] = true;
+                    }
+                }
+            }
+            counted
+        }
+        let alphabet: Vec<char> = "「」『』（）()“”‘’a。\n \"".chars().collect();
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        for _ in 0..2_000 {
+            let len = {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (state >> 33) as usize % 40
+            };
+            let chars: Vec<char> = (0..len)
+                .map(|_| {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    alphabet[(state >> 33) as usize % alphabet.len()]
+                })
+                .collect();
+            assert_eq!(counted_open_brackets(&chars), by_stack(&chars), "{chars:?}");
+        }
     }
 
     #[test]
@@ -1219,16 +1417,26 @@ mod tests {
     }
 
     #[test]
-    fn a_stretch_without_letters_is_not_a_sentence() {
-        // In the paragraph of its own it is left out.
-        assert_eq!(split("あ。\n――\n＊\n」\nい。"), vec!["あ。", "い。"]);
-        // In the same paragraph it joins the sentence before it.
+    fn a_stretch_without_letters_joins_a_sentence_or_stands_alone() {
+        // After a sentence of the paragraph it joins that sentence.
         assert_eq!(split("あ。……。い。"), vec!["あ。……。", "い。"]);
-        assert_eq!(split("……"), Vec::<String>::new());
         assert_eq!(split("あ。！？"), vec!["あ。！？"]);
-        let book = book_of("<p>あ。</p><p>――</p><p>い。 ＊ </p>");
+        // At the head of a paragraph it joins the next sentence of it.
+        assert_eq!(
+            split("「……」と言った。次。\n「！？」と叫んだ。"),
+            vec!["「……」と言った。", "次。", "「！？」と叫んだ。"]
+        );
+        assert_eq!(split("＊　あ。"), vec!["＊　あ。"]);
+        // With nothing else in the paragraph it is a sentence of its own,
+        // and the stretch does not run over a paragraph break.
+        assert_eq!(
+            split("あ。\n――\n＊\n」\nい。"),
+            vec!["あ。", "――", "＊", "」", "い。"]
+        );
+        assert_eq!(split("……"), vec!["……"]);
+        let book = book_of("<p>あ。</p><p>――</p><p>「……」</p><p>い。 ＊ </p>");
         let segments = speech_segments(&book, 0, &SpeechOptions::default());
-        assert_eq!(texts(&segments), vec!["あ。", "い。 ＊"]);
+        assert_eq!(texts(&segments), vec!["あ。", "――", "「……」", "い。 ＊"]);
         for segment in &segments {
             assert_eq!(segment.range.len(), segment.text.chars().count());
         }
@@ -1242,6 +1450,46 @@ mod tests {
         );
         // In the middle of a paragraph it does not.
         assert_eq!(split("だが…そう思う。"), vec!["だが…そう思う。"]);
+    }
+
+    #[test]
+    fn the_marks_of_emphasis_are_not_read_as_readings() {
+        let book = book_of(
+            "<p><ruby>大<rt>ヽ</rt></ruby><ruby>事<rt>丶</rt></ruby><ruby>な<rt>ヾ</rt></ruby><ruby>点<rt>﹅</rt></ruby><ruby>だ<rt>●○◎</rt></ruby>。<ruby>本<rt>ヽほん</rt></ruby>。</p>",
+        );
+        let segments = speech_segments(&book, 0, &SpeechOptions::default());
+        assert_eq!(texts(&segments), vec!["大事な点だ。", "本。"]);
+        assert_eq!(segments[0].spoken, "大事な点だ。");
+        // A reading that has a letter besides the mark is a reading.
+        assert_eq!(segments[1].spoken, "ヽほん。");
+    }
+
+    #[test]
+    fn an_apostrophe_between_letters_is_not_a_bracket() {
+        assert_eq!(
+            split("“I don’t know. Maybe.” Then he left."),
+            vec!["“I don’t know. Maybe.”", "Then he left."]
+        );
+        assert_eq!(
+            split("(I don’t know. Maybe.) Then."),
+            vec!["(I don’t know. Maybe.)", "Then."]
+        );
+        // Used as a closing quote it still is one.
+        assert_eq!(
+            split("‘Yes. No.’ Then he left."),
+            vec!["‘Yes. No.’", "Then he left."]
+        );
+    }
+
+    #[test]
+    fn a_full_stop_before_a_closing_bracket_ends_the_sentence() {
+        assert_eq!(
+            split("“Yes. No.” Then he left. Next one."),
+            vec!["“Yes. No.”", "Then he left.", "Next one."]
+        );
+        // A decimal point and a run of dots do not.
+        assert_eq!(split("(値は3.5)倍だ。"), vec!["(値は3.5)倍だ。"]);
+        assert_eq!(split("“あ...” い。"), vec!["“あ...”", "い。"]);
     }
 
     #[test]
