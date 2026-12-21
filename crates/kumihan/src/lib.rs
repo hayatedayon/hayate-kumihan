@@ -3558,8 +3558,11 @@ mod layout_tests {
     fn speech_ranges_are_counted_like_the_page_and_give_rects() {
         use crate::speech::{chapter_ssml, speech_segments, SpeechOptions, SsmlOptions};
         let engine = Engine::new();
+        let first = "あ<ruby>漢字<rt>かんじ</rt></ruby>いう。えおか。".repeat(60);
         let book = book(
-            vec!["<html><body><p>あ<ruby>漢字<rt>かんじ</rt></ruby>いう。えおか。</p><p>きくけ。</p></body></html>"],
+            vec![&format!(
+                "<html><body><p>{first}</p><p>きくけ。</p></body></html>"
+            )],
             true,
         );
         let pages = engine
@@ -3568,31 +3571,57 @@ mod layout_tests {
             .layout(&small_settings())
             .unwrap()
             .pages;
-        let page = &pages[0];
+        // The text is long enough to run over several pages, so a sentence
+        // can sit on a later page and one can cross a page break.
+        assert!(pages.len() >= 3, "{} pages", pages.len());
         let segments = speech_segments(&book, 0, &SpeechOptions::default());
-        assert_eq!(segments.len(), 3);
+        assert_eq!(segments.len(), 60 * 2 + 1);
+        // The page each drawn character is on, by its place in the chapter text.
+        let mut page_of = std::collections::BTreeMap::new();
+        for (index, page) in pages.iter().enumerate() {
+            // The readings of ruby are drawn at their base character's offset.
+            for glyph in glyphs(page).into_iter().filter(|g| !g.annotation) {
+                page_of.insert(glyph.char_offset as usize, (index, glyph.ch));
+            }
+        }
+        let mut crossing = 0;
         for segment in &segments {
-            // The characters of the range are the ones the page draws.
-            let rects = page.rects_for_range(segment.range.range());
-            assert!(!rects.is_empty(), "{segment:?}");
             assert_eq!(
                 book.text_range(0, segment.range.range()),
                 segment.text,
                 "{segment:?}"
             );
+            let range = segment.range.range();
+            // The page's own characters at those offsets are the sentence's.
+            let drawn: String = (range.start.get()..range.end.get())
+                .map(|offset| page_of.get(&offset).map_or('\u{0}', |&(_, ch)| ch))
+                .collect();
+            assert_eq!(drawn, segment.text, "{segment:?}");
+            let on: std::collections::BTreeSet<usize> = (range.start.get()..range.end.get())
+                .map(|offset| page_of[&offset].0)
+                .collect();
+            crossing += usize::from(on.len() > 1);
+            // Every page that draws part of the sentence gives rectangles
+            // for it, and a page that draws none gives none.
+            for (index, page) in pages.iter().enumerate() {
+                let rects = page.rects_for_range(range);
+                assert_eq!(
+                    !rects.is_empty(),
+                    on.contains(&index),
+                    "{index} {segment:?}"
+                );
+            }
         }
-        // A sentence after a ruby starts where the page counts it.
-        let after = glyphs(page)
-            .into_iter()
-            .find(|g| g.ch == 'え')
-            .expect("glyph");
-        assert_eq!(
-            segments[1].range.range().start,
-            CharOffset::new(after.char_offset as usize)
-        );
+        assert!(crossing >= 1, "no sentence crosses a page");
+        // The base characters inside a ruby and the head of the second
+        // paragraph are where the page counts them.
+        let ruby = &segments[0];
+        assert_eq!(page_of[&(ruby.range.range().start.get() + 1)].1, '漢');
+        let last = segments.last().unwrap();
+        assert_eq!(page_of[&last.range.range().start.get()].1, 'き');
         let ssml = chapter_ssml(&book, 0, &SsmlOptions::default());
         assert!(ssml.text.contains("<sub alias=\"かんじ\">漢字</sub>"));
-        assert_eq!(ssml.marks.len(), 3);
+        assert_eq!(ssml.marks.len(), segments.len());
     }
 
     #[test]

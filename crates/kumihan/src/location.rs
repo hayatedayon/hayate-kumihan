@@ -160,14 +160,15 @@ impl TextRange {
 /// assert!(!range.contains(range.end()));
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
 pub struct ChapterRange {
     chapter_index: usize,
     range: TextRange,
 }
 
 impl ChapterRange {
-    /// The characters `range` of chapter `chapter_index`.
+    /// The characters `range` of chapter `chapter_index`. Like
+    /// [`TextRange::new`] it takes a `range` whose end is before its start
+    /// as it is: the range then holds no characters.
     pub const fn new(chapter_index: usize, range: TextRange) -> Self {
         Self {
             chapter_index,

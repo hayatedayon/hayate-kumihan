@@ -26,7 +26,7 @@ BookSession | struct | {  ..private }
     .layout_chapter_scroll:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings, mode: ScrollMode) -> Result<PageLayout>
 Chapter | struct [non_exhaustive] | { href: String, xhtml: String, linear: bool, spine_index: usize, idref: Option<String>, semantic_types: Vec<String> }
     traits: Clone, Debug, Default
-ChapterRange | struct [non_exhaustive] | {  ..private }
+ChapterRange | struct | {  ..private }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     .new:fn(chapter_index: usize, range: TextRange) -> Self
     .chapter_index:fn(self: &Self) -> usize
@@ -586,9 +586,9 @@ speech | mod |
 speech::RubyHandling | enum [non_exhaustive] | { Reading, Base }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
 speech::SpeechOptions | struct [non_exhaustive] | { ruby: RubyHandling, max_segment_chars: usize, from: Option<BookPosition>, to: Option<BookPosition>, non_linear: NonLinear }
-    traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
 speech::SpeechSegment | struct [non_exhaustive] | { range: ChapterRange, text: String, spoken: String }
-    traits: Clone, Debug, PartialEq, StructuralPartialEq
+    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
 speech::Ssml | struct [non_exhaustive] | { text: String, marks: Vec<SsmlMark> }
     traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
 speech::SsmlMark | struct [non_exhaustive] | { name: String, range: ChapterRange, ssml_bytes: Range<usize> }
