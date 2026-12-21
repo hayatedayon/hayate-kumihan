@@ -394,6 +394,19 @@ fn is_collapsible_blank(text: &str) -> bool {
     text.chars().all(|c| c.is_ascii_whitespace())
 }
 
+/// 改行しない空白と全角空白（と、まとまる空白）だけの段落。空行として組むが、字を数えず、
+/// 区切りの 1 字も足さない（`hr` の印と同じ。位置は次の字に寄せる）ので、保存した位置が動かない。
+/// `<br/>` を含む段落は、今までどおり字として数える。
+pub(crate) fn is_blank_line_block(inlines: &[Inline]) -> bool {
+    inlines
+        .iter()
+        .any(|i| matches!(i, Inline::Text { text, .. } if !is_collapsible_blank(text)))
+        && inlines.iter().all(|i| {
+            matches!(i, Inline::Text { text, .. }
+                if text.chars().all(|c| c.is_ascii_whitespace() || matches!(c, '\u{a0}' | '\u{3000}')))
+        })
+}
+
 pub(crate) fn is_blank_text(inline: &Inline) -> bool {
     matches!(inline, Inline::Text { text, .. } if is_collapsible_blank(text))
 }
@@ -2264,15 +2277,16 @@ pub(crate) fn parse_chapter_inner(
     // countable content (whitespace-only) neither emit a separator nor
     // advance the offset; they are dropped afterwards.
     let has_content = |b: &Block| {
-        b.inlines.iter().any(|i| match i {
-            Inline::Text { text, .. } => !is_collapsible_blank(text),
-            Inline::Ruby { .. }
-            | Inline::Break { .. }
-            | Inline::Image { .. }
-            | Inline::Math { .. }
-            | Inline::Svg { .. }
-            | Inline::CellEnd { .. } => true,
-        })
+        !is_blank_line_block(&b.inlines)
+            && b.inlines.iter().any(|i| match i {
+                Inline::Text { text, .. } => !is_collapsible_blank(text),
+                Inline::Ruby { .. }
+                | Inline::Break { .. }
+                | Inline::Image { .. }
+                | Inline::Math { .. }
+                | Inline::Svg { .. }
+                | Inline::CellEnd { .. } => true,
+            })
     };
     let mut plain_text = String::new();
     let mut pos = 0usize;
@@ -2365,8 +2379,12 @@ pub(crate) fn parse_chapter_inner(
         for idx in (0..blocks.len()).rev() {
             if has_content(&blocks[idx]) {
                 next_start = pos_at[idx].first().copied();
-            } else if pending.peek().is_some_and(|&&b| b == idx) {
-                pending.next();
+            } else if pending.peek().is_some_and(|&&b| b == idx)
+                || is_blank_line_block(&blocks[idx].inlines)
+            {
+                if pending.peek().is_some_and(|&&b| b == idx) {
+                    pending.next();
+                }
                 if let Some(start) = next_start {
                     pos_at[idx].iter_mut().for_each(|p| *p = start);
                     for inline in &mut blocks[idx].inlines {
@@ -2427,7 +2445,9 @@ pub(crate) fn parse_chapter_inner(
     };
 
     if opts.build_blocks {
-        blocks.retain(|b| has_content(b) || b.inlines.iter().any(is_rule_mark));
+        blocks.retain(|b| {
+            has_content(b) || is_blank_line_block(&b.inlines) || b.inlines.iter().any(is_rule_mark)
+        });
     } else {
         blocks.clear();
     }

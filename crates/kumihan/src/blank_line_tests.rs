@@ -101,21 +101,41 @@ fn a_single_break_only_ends_the_line() {
     assert_blank_lines("<p>AAA<br/></p><p>BBB</p>", 0.0);
 }
 
+/// `B` の字の位置の番号。
+fn offset_of_b(body: &str) -> u32 {
+    glyphs_in(body, false)
+        .iter()
+        .find(|g| g.ch == 'B')
+        .unwrap()
+        .char_offset
+}
+
 #[test]
-fn a_blank_paragraph_of_spaces_counts_as_a_block_with_one_character() {
-    let offset_of_b = |body: &str| {
-        glyphs_in(body, false)
-            .iter()
-            .find(|g| g.ch == 'B')
-            .unwrap()
-            .char_offset
-    };
+fn a_blank_paragraph_of_spaces_does_not_advance_the_char_offset() {
     let without = offset_of_b("<p>AAA</p><p>BBB</p>");
-    // 区切りの 1 字と、空白の 1 字。
+    // 字を数えず、区切りの 1 字も足さないので、後ろの字の位置は動かない。
+    assert_eq!(offset_of_b("<p>AAA</p><p>&#160;</p><p>BBB</p>"), without);
+    assert_eq!(offset_of_b("<p>AAA</p><p>\u{3000}</p><p>BBB</p>"), without);
     assert_eq!(
-        offset_of_b("<p>AAA</p><p>&#160;</p><p>BBB</p>"),
-        without + 2
+        offset_of_b("<p>AAA</p><p>&#160;</p><p>\u{3000}</p><p>BBB</p>"),
+        without
     );
-    // `<br/>` の段落は、今までも同じ数だけ進む。
+    // 先頭の空白だけの段落も同じ。
+    assert_eq!(offset_of_b("<p>&#160;</p><p>AAA</p><p>BBB</p>"), without);
+}
+
+#[test]
+fn a_blank_paragraph_of_spaces_has_no_length_and_sits_at_the_next_character() {
+    let gs = glyphs_in("<p>AAA</p><p>&#160;</p><p>BBB</p>", false);
+    let space = gs.iter().find(|g| g.ch == '\u{a0}').expect("空白の字形");
+    assert_eq!(space.char_len, 0);
+    // 位置は、次の段落の最初の字に寄る。
+    assert_eq!(space.char_offset, offset_of_b("<p>AAA</p><p>BBB</p>"));
+}
+
+#[test]
+fn a_paragraph_of_a_break_still_counts_its_characters() {
+    let without = offset_of_b("<p>AAA</p><p>BBB</p>");
+    // `<br/>` の段落は、区切りの 1 字と `<br/>` の 1 字を数える（今までどおり）。
     assert_eq!(offset_of_b("<p>AAA</p><p><br/></p><p>BBB</p>"), without + 2);
 }

@@ -3384,6 +3384,8 @@ fn chapter_segments(
                 Inline::Break { .. } => true,
                 _ => false,
             });
+        // その空白は字を数えない（位置は次の字に寄せてあるので、字形も長さを持たない）。
+        let positionless_blank = crate::html::is_blank_line_block(&block.inlines);
         let mut flush_text = |segments: &mut Vec<Segment>, items: &mut Vec<Item>| {
             settle_ruby_hang(items);
             // Indent/margin alone (e.g. before a floated image)
@@ -3906,6 +3908,13 @@ fn chapter_segments(
                                 *char_offset,
                                 &mut items,
                             );
+                        }
+                        if positionless_blank {
+                            for item in &mut items[items_before..] {
+                                if let Item::Glyph(g) = item {
+                                    g.char_len = 0;
+                                }
+                            }
                         }
                         if ws_run.synth_tail && !vertical {
                             // 改行やタブから足した空白は、本文の位置を持たない。
