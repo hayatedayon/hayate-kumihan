@@ -1,6 +1,6 @@
 //! 画像の復号と、復号した画素の合計の上限（章ごと・組版 1 回ごと）。
 
-use super::{decode_svg, SvgBookImages, SvgFontDb};
+use super::svg::{decode_svg, SvgBookImages, SvgFontDb};
 use crate::display::{DecodedImage, ImageHandle, ImageId};
 use std::sync::Arc;
 
