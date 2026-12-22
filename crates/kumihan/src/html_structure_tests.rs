@@ -26,8 +26,81 @@ fn fnv(text: &str) -> u64 {
     })
 }
 
+/// 表に書く文字列の逃がし方。Rust の版で変わる `Debug` の書き方は使わず、ここで決める。
+/// `\\`・`"`・改行・復帰・タブと、制御文字・書式文字・行や段落の区切り・私用領域・非文字は `\u{16 進}` で書く。
+/// そのほかの文字は、そのまま書く。
 fn escaped(s: &str) -> String {
-    s.chars().flat_map(char::escape_debug).collect()
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control()
+                || matches!(c as u32,
+                    0xA0 | 0xAD | 0x61C | 0x1680 | 0x180E | 0x2000..=0x200F | 0x2028..=0x202F
+                    | 0x205F | 0x3000
+                    | 0x2060..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB
+                    | 0xE000..=0xF8FF | 0xFDD0..=0xFDEF | 0xF0000..=0x10FFFF)
+                || (c as u32 & 0xFFFE) == 0xFFFE =>
+            {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// 引用符で囲んだ、逃がした文字列。
+pub(crate) fn quoted(s: &str) -> String {
+    format!("\"{}\"", escaped(s))
+}
+
+/// `Some` なら `Some(..)`、なければ `None`。
+pub(crate) fn opt_quoted(s: Option<&str>) -> String {
+    s.map_or_else(|| "None".to_string(), |s| format!("Some({})", quoted(s)))
+}
+
+/// hash に通す値の、欄ごとの決まったバイト。文字列は長さ（8 バイト、リトルエンディアン）を前に付ける。
+#[derive(Default)]
+struct Bytes(Vec<u8>);
+
+impl Bytes {
+    fn num(&mut self, n: u64) -> &mut Self {
+        self.0.extend_from_slice(&n.to_le_bytes());
+        self
+    }
+    fn text(&mut self, s: &str) -> &mut Self {
+        self.num(s.len() as u64);
+        self.0.extend_from_slice(s.as_bytes());
+        self
+    }
+    fn hash(&self) -> u64 {
+        self.0.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+}
+
+/// アンカーの表（名前の順）の、書き方と hash 用のバイト。
+fn anchors_text(anchors: &[(&String, &usize)]) -> String {
+    let items: Vec<String> = anchors
+        .iter()
+        .map(|(k, v)| format!("({}, {v})", quoted(k)))
+        .collect();
+    format!("[{}]", items.join(", "))
+}
+
+fn anchors_hash(anchors: &[(&String, &usize)]) -> u64 {
+    let mut b = Bytes::default();
+    b.num(anchors.len() as u64);
+    for (k, v) in anchors {
+        b.text(k).num(**v as u64);
+    }
+    b.hash()
 }
 
 /// 一覧を引く元（木の位置・要素の番号・窓の先頭）。
@@ -65,11 +138,20 @@ fn detail_hash(e: &ElemRef) -> u64 {
         cache.borrow_mut().insert(key, h);
         h
     });
-    fnv(&format!(
-        "{:?}|{:?}|{lists_hash}",
-        e.attrs(),
-        e.attr_namespaces()
-    ))
+    let mut b = Bytes::default();
+    b.num(e.attrs().len() as u64);
+    for (name, value) in e.attrs() {
+        b.text(name).text(value);
+    }
+    match e.namespace() {
+        Some(ns) => b.num(1).text(ns),
+        None => b.num(0),
+    };
+    b.num(e.attr_namespaces().len() as u64);
+    for (prefix, uri) in e.attr_namespaces() {
+        b.text(prefix).text(uri);
+    }
+    b.num(lists_hash).hash()
 }
 
 /// 要素 1 つの、組版と CSS の照合が読む欄。
@@ -130,8 +212,8 @@ fn inline_line(elems: &ElemTable, inline: &Inline) -> String {
             ctx,
             char_offset,
         } => format!(
-            "T@{char_offset} {:?} {}",
-            escaped(text),
+            "T@{char_offset} {} {}",
+            quoted(text),
             ctx_summary(elems, ctx)
         ),
         Inline::Ruby {
@@ -140,9 +222,9 @@ fn inline_line(elems: &ElemTable, inline: &Inline) -> String {
             ctx,
             char_offset,
         } => format!(
-            "R@{char_offset} {:?}/{:?} {}",
-            escaped(base),
-            escaped(rt),
+            "R@{char_offset} {}/{} {}",
+            quoted(base),
+            quoted(rt),
             ctx_summary(elems, ctx)
         ),
         Inline::Image {
@@ -151,8 +233,9 @@ fn inline_line(elems: &ElemTable, inline: &Inline) -> String {
             ctx,
             char_offset,
         } => format!(
-            "I@{char_offset} {src:?} {:?} {}",
-            escaped(alt),
+            "I@{char_offset} {} {} {}",
+            quoted(src),
+            quoted(alt),
             ctx_summary(elems, ctx)
         ),
         Inline::Math {
@@ -161,9 +244,9 @@ fn inline_line(elems: &ElemTable, inline: &Inline) -> String {
             ctx,
             char_offset,
         } => format!(
-            "M@{char_offset} {} {:?} {}",
+            "M@{char_offset} {} {} {}",
             fnv(markup),
-            escaped(text),
+            quoted(text),
             ctx_summary(elems, ctx)
         ),
         Inline::Svg {
@@ -235,13 +318,29 @@ fn dump_chapter(html: &str, with_all_relations: bool) -> String {
     out.push_str(&format!("plain\t{}\n", escaped(&parsed.plain_text)));
     let mut anchors: Vec<_> = parsed.anchors.iter().collect();
     anchors.sort();
-    out.push_str(&format!("anchors\t{anchors:?}\n"));
+    out.push_str(&format!("anchors\t{}\n", anchors_text(&anchors)));
     let semantics: Vec<String> = parsed
         .semantics
         .iter()
-        .map(|s| format!("{:?}/{}/{:?}/{}", s.types, s.tag, s.id, s.char_offset.get()))
+        .map(|s| {
+            let types: Vec<String> = s.types.iter().map(|t| quoted(t)).collect();
+            format!(
+                "[{}]/{}/{}/{}",
+                types.join(", "),
+                s.tag,
+                opt_quoted(s.id.as_deref()),
+                s.char_offset.get()
+            )
+        })
         .collect();
-    out.push_str(&format!("semantics\t{semantics:?}\n"));
+    out.push_str(&format!(
+        "semantics\t[{}]\n",
+        semantics
+            .iter()
+            .map(|s| quoted(s))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
     for line in block_lines(&parsed.blocks, &parsed.elems) {
         out.push_str(&line);
         out.push('\n');
@@ -256,9 +355,10 @@ fn dump_chapter(html: &str, with_all_relations: bool) -> String {
         let mut anchors: Vec<_> = anchors.iter().collect();
         anchors.sort();
         out.push_str(&format!(
-            "{name}\tblocks={} hash={:016x} anchors={anchors:?}\n",
+            "{name}\tblocks={} hash={:016x} anchors={}\n",
             blocks.len(),
-            fnv(&lines.join("\n"))
+            fnv(&lines.join("\n")),
+            anchors_text(&anchors)
         ));
     }
     out
@@ -393,7 +493,7 @@ fn large_dump() -> String {
             parsed.blocks.len(),
             fnv(&parsed.plain_text),
             parsed.anchors.len(),
-            fnv(&format!("{anchors:?}")),
+            anchors_hash(&anchors),
             fnv(&tails.join("\n")),
             fnv(&inline_tails.join("\n")),
         ));

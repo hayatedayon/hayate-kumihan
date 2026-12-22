@@ -960,10 +960,16 @@ impl ElemRef {
 impl ElemTree {
     /// 関係の一覧に入る要素 1 つの、全部の欄と親の鎖（読みの出力の表に書く形）。
     pub(crate) fn summary_line(&self, n: u32) -> String {
+        use crate::html_structure_tests::{opt_quoted, quoted};
         let node = &self.nodes[n as usize];
         let data = node.attr_data.as_deref();
         let get = |k: &str| {
-            data.and_then(|d| d.attrs.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone()))
+            data.and_then(|d| {
+                d.attrs
+                    .iter()
+                    .find(|(a, _)| a == k)
+                    .map(|(_, v)| v.as_str())
+            })
         };
         let mut parents = Vec::new();
         let mut up = self.parent_of(n);
@@ -972,15 +978,27 @@ impl ElemTree {
             parents.push(format!("{}#{}", pn.tag, pn.depth));
             up = self.parent_of(p);
         }
+        let attr_namespaces: Vec<String> = data.map_or(Vec::new(), |d| {
+            d.attr_namespaces
+                .iter()
+                .map(|(p, u)| format!("({}, {})", quoted(p), quoted(u)))
+                .collect()
+        });
+        let attrs: Vec<String> = data.map_or(Vec::new(), |d| {
+            d.attrs
+                .iter()
+                .map(|(k, v)| format!("({}, {})", quoted(k), quoted(v)))
+                .collect()
+        });
         format!(
-            "{}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{}/{}|{}/{}|{}|{}|{}",
+            "{}|{}|[{}]|{}|{}|{}|[{}]|{}/{}|{}/{}|{}|{}|{}",
             node.tag,
-            data.and_then(|d| d.namespace.clone()),
-            data.map_or(Vec::new(), |d| d.attr_namespaces.clone()),
+            opt_quoted(data.and_then(|d| d.namespace.as_deref())),
+            attr_namespaces.join(", "),
             node.depth,
-            get("class"),
-            get("id"),
-            data.map_or(Vec::new(), |d| d.attrs.to_vec()),
+            opt_quoted(get("class")),
+            opt_quoted(get("id")),
+            attrs.join(", "),
             node.pos + 1,
             node.sib_count,
             node.type_index,
