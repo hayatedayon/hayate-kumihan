@@ -174,10 +174,10 @@ pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Vec<A11yNode> {
                 }
             }
             let epub_types: Vec<String> = block
-                .epub_type()
+                .epub_type(&parsed.elems)
                 .map(|t| t.split_whitespace().map(|s| s.to_string()).collect())
                 .unwrap_or_default();
-            let in_list = block.path.iter().any(|e| e.tag == "li");
+            let in_list = parsed.elems.chain(block.elem).any(|e| e.tag == "li");
             let (role, level) = if block.is_heading() {
                 let level = block
                     .tag

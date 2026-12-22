@@ -5324,7 +5324,7 @@ mod fuzz_tests {
                 abs_scale: 1.0,
             };
             for block in &parsed.blocks {
-                let _ = sheet.resolve_path(&block.path, &ctx);
+                let _ = sheet.resolve_path_refs(&parsed.elems.chain(block.elem).refs(), &ctx);
             }
 
             // Layout the mutated pair: must terminate without panic.

@@ -28,7 +28,7 @@ use crate::display::{
     ImageMeta, ImagePlacement, LinkArea, LinkTarget, Page, Rect, RectPlacement, Shadow, Transform,
 };
 use crate::fonts::{FontId, FontWeight, GlyphFlags};
-use crate::html::{Block, ElemRef, Inline};
+use crate::html::{Block, ElemId, ElemRef, ElemTable, Inline};
 use crate::location::CharOffset;
 use crate::whitespace;
 use crate::{FontAlias, LayoutSettings, PageSide, WritingMode};
@@ -2575,7 +2575,7 @@ fn note_cut(ceiling: LayoutCeiling) {
 /// `prev_siblings` recursively, and the output grows with the
 /// number of elements before the container (a few KB of XHTML
 /// reached hundreds of MB, then several GB).
-fn container_key_for(chapter: impl std::fmt::Display, path: &[ElemRef]) -> String {
+fn container_key_for(chapter: impl std::fmt::Display, path: &[&ElemRef]) -> String {
     use std::fmt::Write as _;
     let mut key = format!("{chapter}:");
     for el in path {
@@ -2595,12 +2595,18 @@ fn container_key_for(chapter: impl std::fmt::Display, path: &[ElemRef]) -> Strin
 /// 計算済みスタイルのキャッシュ。祖先から要素までの経路を木にして、各要素を
 /// 「親の節 + その要素」で引く。経路を丸ごと複写して引くと、深い入れ子で
 /// 1 回の照会が経路の長さに比例し、先頭から全部の深さを順に引くと 2 乗になる。
+///
+/// 節は、経路の**値**が等しいものを共有する（20 万個目より後ろの要素は、関係の欄が全部同じ既定値で、
+/// 1 つの節に集まる）。要素の表の行の番号だけで引くと共有が無くなり、節が要素の数だけ増える。
+/// そこで、節は代表の行の番号を持ち、行ごとに、引いた節を覚える（同じ行を 2 度引くときは hash を作らない）。
 struct StyleCache {
-    /// 節ごとの（親の節の番号、要素、計算済みスタイル）。根の下の節の親は `u32::MAX`。
-    nodes: Vec<(u32, ElemRef, std::rc::Rc<ComputedStyle>)>,
+    /// 節ごとの（親の節の番号、代表の行、計算済みスタイル）。根の下の節の親は `u32::MAX`。
+    nodes: Vec<(u32, ElemId, std::rc::Rc<ComputedStyle>)>,
     /// （親の節の番号、要素）のハッシュ -> 節の番号。ハッシュが重なった節は全部持ち、
     /// 親の番号と要素の完全な比較で確かめる。
     index: HashMap<u64, Vec<u32>>,
+    /// 行の番号 -> 引いた節の番号（まだ引いていない行は `u32::MAX`）。
+    row_node: Vec<u32>,
     state: std::hash::RandomState,
 }
 
@@ -2609,71 +2615,113 @@ impl StyleCache {
         Self {
             nodes: Vec::new(),
             index: HashMap::new(),
+            row_node: Vec::new(),
             state: std::hash::RandomState::new(),
         }
     }
 
-    /// `parent` の下の `elem` の節を返す。無ければ `make` で作る。
-    fn child(&mut self, parent: u32, elem: &ElemRef, make: impl FnOnce() -> ComputedStyle) -> u32 {
+    /// 引いたことのある行の節の番号。
+    fn node_of(&self, row: ElemId) -> u32 {
+        self.row_node.get(row.index()).copied().unwrap_or(u32::MAX)
+    }
+
+    /// `parent` の下の、行 `row` の要素の節を返す。無ければ `make` で作る。
+    fn child(
+        &mut self,
+        table: &ElemTable,
+        parent: u32,
+        row: ElemId,
+        make: impl FnOnce() -> ComputedStyle,
+    ) -> u32 {
         use std::hash::{BuildHasher, Hash, Hasher};
+        if let Some(&node) = self.row_node.get(row.index()) {
+            if node != u32::MAX {
+                return node;
+            }
+        }
+        let elem = table.get(row);
         let mut hasher = self.state.build_hasher();
         parent.hash(&mut hasher);
         elem.hash(&mut hasher);
         let key = hasher.finish();
+        let mut found = None;
         if let Some(ids) = self.index.get(&key) {
             for &id in ids {
                 let node = &self.nodes[id as usize];
-                if node.0 == parent && node.1 == *elem {
-                    return id;
+                if node.0 == parent && table.get(node.1) == elem {
+                    found = Some(id);
+                    break;
                 }
             }
         }
-        let id = self.nodes.len() as u32;
-        self.nodes
-            .push((parent, elem.clone(), std::rc::Rc::new(make())));
-        self.index.entry(key).or_default().push(id);
+        let id = match found {
+            Some(id) => id,
+            None => {
+                let id = self.nodes.len() as u32;
+                self.nodes.push((parent, row, std::rc::Rc::new(make())));
+                self.index.entry(key).or_default().push(id);
+                id
+            }
+        };
+        if self.row_node.len() <= row.index() {
+            self.row_node
+                .resize(table.len().max(row.index() + 1), u32::MAX);
+        }
+        self.row_node[row.index()] = id;
         id
     }
 }
 
 /// 経路の各深さ（先頭から 1 要素目、2 要素目、…）の節の番号とスタイル。
-/// 長さは `path.len()`。1 回の走査で全部の深さが取れる。
+/// 長さは鎖の長さ。1 回の走査で全部の深さが取れる。
 fn resolve_chain(
     cache: &mut StyleCache,
+    table: &ElemTable,
     css: &StyleSheet,
     resolve_ctx: &ResolveContext,
     root_default: &std::rc::Rc<ComputedStyle>,
-    path: &[ElemRef],
+    rows: &[ElemId],
+    refs: &[&ElemRef],
 ) -> Vec<(u32, std::rc::Rc<ComputedStyle>)> {
-    let mut chain: Vec<(u32, std::rc::Rc<ComputedStyle>)> = Vec::with_capacity(path.len());
+    let mut out: Vec<(u32, std::rc::Rc<ComputedStyle>)> = Vec::with_capacity(rows.len());
     let mut parent_id = u32::MAX;
-    for depth in 1..=path.len() {
-        let parent_style = match chain.last() {
+    for depth in 1..=rows.len() {
+        let parent_style = match out.last() {
             Some((_, st)) => std::rc::Rc::clone(st),
             None => std::rc::Rc::clone(root_default),
         };
-        let id = cache.child(parent_id, &path[depth - 1], || {
-            css.resolve_step(&path[..depth], &parent_style, resolve_ctx, depth == 1)
+        let id = cache.child(table, parent_id, rows[depth - 1], || {
+            css.resolve_step(&refs[..depth], &parent_style, resolve_ctx, depth == 1)
         });
-        chain.push((id, std::rc::Rc::clone(&cache.nodes[id as usize].2)));
+        out.push((id, std::rc::Rc::clone(&cache.nodes[id as usize].2)));
         parent_id = id;
     }
-    chain
+    out
 }
 
 fn resolve_cached(
     cache: &mut StyleCache,
+    table: &ElemTable,
     css: &StyleSheet,
     resolve_ctx: &ResolveContext,
     root_default: &std::rc::Rc<ComputedStyle>,
-    path: &[ElemRef],
+    leaf: ElemId,
 ) -> std::rc::Rc<ComputedStyle> {
+    // 同じ行を引いたことがあれば、節からそのまま返す。
+    if let Some(&node) = cache.row_node.get(leaf.index()) {
+        if node != u32::MAX {
+            return std::rc::Rc::clone(&cache.nodes[node as usize].2);
+        }
+    }
+    let chain = table.chain(leaf);
+    let rows = chain.ids();
+    let refs = chain.refs();
     let mut parent_id = u32::MAX;
     let mut style = std::rc::Rc::clone(root_default);
-    for depth in 1..=path.len() {
+    for depth in 1..=rows.len() {
         let parent_style = style;
-        parent_id = cache.child(parent_id, &path[depth - 1], || {
-            css.resolve_step(&path[..depth], &parent_style, resolve_ctx, depth == 1)
+        parent_id = cache.child(table, parent_id, rows[depth - 1], || {
+            css.resolve_step(&refs[..depth], &parent_style, resolve_ctx, depth == 1)
         });
         style = std::rc::Rc::clone(&cache.nodes[parent_id as usize].2);
     }
@@ -2808,7 +2856,7 @@ impl TextFloatPlanner {
     /// 箱・ほかの書字方向の箱・画像や改ページを含むものは入れない。
     fn block_fits(
         chain: &[(u32, std::rc::Rc<ComputedStyle>)],
-        path: &[ElemRef],
+        path: &[&ElemRef],
         from: usize,
         segs: &[Segment],
     ) -> bool {
@@ -2867,7 +2915,7 @@ impl TextFloatPlanner {
     fn observe(
         &mut self,
         chain: &[(u32, std::rc::Rc<ComputedStyle>)],
-        path: &[ElemRef],
+        path: &[&ElemRef],
         range: std::ops::Range<usize>,
         segments: &mut [Segment],
         cx: TextFloatCx,
@@ -3087,6 +3135,7 @@ fn chapter_segments(
     chapter: usize,
     // 区間にし終えたブロックから手放すので、値で受け取る（章の終わりまで持たない）。
     blocks: Vec<Block>,
+    elems: &ElemTable,
     book: &Book,
     settings: &LayoutSettings,
     css: &StyleSheet,
@@ -3101,8 +3150,7 @@ fn chapter_segments(
     // `rem` は根の要素（`html`）の字の大きさ。章ごとに根の要素の属性が違うので、章の最初の経路から決める。
     let rooted_ctx = blocks
         .first()
-        .and_then(|b| b.path.first())
-        .map(|root| css.with_root_rem(root, resolve_ctx));
+        .map(|b| css.with_root_rem(elems.chain(b.elem).root(), resolve_ctx));
     let resolve_ctx = rooted_ctx.as_ref().unwrap_or(resolve_ctx);
     // 計算済みスタイルは Rc で共有し、ヒット時のパス複製と構造体複製を避ける。
     let mut style_cache = StyleCache::new();
@@ -3117,12 +3165,10 @@ fn chapter_segments(
     let has_first_letter = css.has_pseudo("first-letter");
     let has_before = css.has_pseudo("before");
     let has_after = css.has_pseudo("after");
-    let mut marker_cache: HashMap<Vec<ElemRef>, Option<std::rc::Rc<ComputedStyle>>> =
-        HashMap::new();
-    let mut first_line_cache: HashMap<Vec<ElemRef>, Option<std::rc::Rc<ComputedStyle>>> =
-        HashMap::new();
-    let mut first_letter_cache: HashMap<Vec<ElemRef>, Option<std::rc::Rc<ComputedStyle>>> =
-        HashMap::new();
+    // 経路の値が等しいものは、スタイルの木の同じ節に集まるので、節の番号で引く。
+    let mut marker_cache: HashMap<u32, Option<std::rc::Rc<ComputedStyle>>> = HashMap::new();
+    let mut first_line_cache: HashMap<u32, Option<std::rc::Rc<ComputedStyle>>> = HashMap::new();
+    let mut first_letter_cache: HashMap<u32, Option<std::rc::Rc<ComputedStyle>>> = HashMap::new();
 
     let float_cx = TextFloatCx {
         vertical,
@@ -3140,13 +3186,22 @@ fn chapter_segments(
     let mut deferred_caption: Vec<Segment> = Vec::new();
     for block in blocks {
         // 祖先から要素までの各深さのスタイル（1 回の走査で全部の深さを取る）。
+        let block_chain = elems.chain(block.elem);
+        let block_len = block_chain.len();
+        // 根から末尾への行の番号と要素の参照を、ブロックごとに 1 度だけ広げる。
+        let block_rows = block_chain.ids();
+        let block_refs: Vec<&ElemRef> = block_rows.iter().map(|&id| elems.get(id)).collect();
         let chain = resolve_chain(
             &mut style_cache,
+            elems,
             css,
             resolve_ctx,
             &root_default,
-            &block.path,
+            &block_rows,
+            &block_refs,
         );
+        // 経路の値が決まる節の番号（スタイルの木の節は、経路の値が等しければ同じ）。
+        let block_node = chain.last().map_or(u32::MAX, |(id, _)| *id);
         let block_style = match chain.last() {
             Some((_, st)) => std::rc::Rc::clone(st),
             None => std::rc::Rc::clone(&root_default),
@@ -3199,21 +3254,28 @@ fn chapter_segments(
             // List marker (not part of plain text / search).
             let marker_style = if !has_marker {
                 None
-            } else if let Some(cached) = marker_cache.get(block.path.as_slice()) {
+            } else if let Some(cached) = marker_cache.get(&block_node) {
                 cached.clone()
             } else {
                 let resolved = css
-                    .resolve_pseudo_with_parent(&block.path, &block_style, resolve_ctx, "marker")
+                    .resolve_pseudo_with_parent(&block_refs, &block_style, resolve_ctx, "marker")
                     .map(std::rc::Rc::new);
-                marker_cache.insert(block.path.clone(), resolved.clone());
+                marker_cache.insert(block_node, resolved.clone());
                 resolved
             };
             let effective: &ComputedStyle = marker_style.as_deref().unwrap_or(block_style.as_ref());
             let run = RunStyle::from_computed(effective, settings, font_aliases);
-            let in_ol = block.path.iter().any(|e| e.tag == "ol");
+            let in_ol = block_chain.any(|e| e.tag == "ol");
             let marker = if let Some(content) = &effective.content {
                 if content != "normal" && content != "none" {
-                    generated_content(content, block.path.last(), &counters, css, effective, 0)
+                    generated_content(
+                        content,
+                        Some(elems.get(block.elem)),
+                        &counters,
+                        css,
+                        effective,
+                        0,
+                    )
                 } else {
                     String::new()
                 }
@@ -3282,9 +3344,9 @@ fn chapter_segments(
         let mut block_columns = None;
         let mut block_radius = 0.0f32;
         let mut box_style_rc: Option<std::rc::Rc<ComputedStyle>> = None;
-        for depth in 1..=block.path.len() {
+        for depth in 1..=block_len {
             // A rule draws its own border and background as the line.
-            if block.tag == "hr" && depth == block.path.len() {
+            if block.tag == "hr" && depth == block_len {
                 break;
             }
             let st = std::rc::Rc::clone(&chain[depth - 1].1);
@@ -3311,24 +3373,24 @@ fn chapter_segments(
             });
         let first_line_style = if !has_first_line {
             None
-        } else if let Some(cached) = first_line_cache.get(block.path.as_slice()) {
+        } else if let Some(cached) = first_line_cache.get(&block_node) {
             cached.as_deref().cloned().map(Box::new)
         } else {
             let resolved = css
-                .resolve_pseudo_with_parent(&block.path, &block_style, resolve_ctx, "first-line")
+                .resolve_pseudo_with_parent(&block_refs, &block_style, resolve_ctx, "first-line")
                 .map(std::rc::Rc::new);
-            first_line_cache.insert(block.path.clone(), resolved.clone());
+            first_line_cache.insert(block_node, resolved.clone());
             resolved.as_deref().cloned().map(Box::new)
         };
         let first_letter_cached = if !has_first_letter {
             None
-        } else if let Some(cached) = first_letter_cache.get(block.path.as_slice()) {
+        } else if let Some(cached) = first_letter_cache.get(&block_node) {
             cached.clone()
         } else {
             let resolved = css
-                .resolve_pseudo_with_parent(&block.path, &block_style, resolve_ctx, "first-letter")
+                .resolve_pseudo_with_parent(&block_refs, &block_style, resolve_ctx, "first-letter")
                 .map(std::rc::Rc::new);
-            first_letter_cache.insert(block.path.clone(), resolved.clone());
+            first_letter_cache.insert(block_node, resolved.clone());
             resolved
         };
         let first_letter_style = first_letter_cached.as_deref().cloned().or_else(|| {
@@ -3356,19 +3418,19 @@ fn chapter_segments(
         // itself, for anonymous text) with display:flex/grid.
         let container_tag: Option<Box<ContainerTag>> = {
             let mut found = None;
-            for depth in 1..=block.path.len() {
+            for depth in 1..=block_len {
                 let st = std::rc::Rc::clone(&chain[depth - 1].1);
                 if matches!(
                     st.display,
                     Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
                 ) {
-                    let key = container_key_for(chapter, &block.path[..depth]);
-                    let item = if depth < block.path.len() {
+                    let key = container_key_for(chapter, &block_refs[..depth]);
+                    let item = if depth < block_len {
                         (*chain[depth].1).clone()
                     } else {
                         (*block_style).clone()
                     };
-                    let new_item = block.path.len() <= depth + 1
+                    let new_item = block_len <= depth + 1
                         || prev_container_key.as_deref() != Some(key.as_str());
                     found = Some(Box::new(ContainerTag {
                         key,
@@ -3497,13 +3559,13 @@ fn chapter_segments(
         // ::before generated content.
         if has_before {
             if let Some(before) =
-                css.resolve_pseudo_with_parent(&block.path, &block_style, resolve_ctx, "before")
+                css.resolve_pseudo_with_parent(&block_refs, &block_style, resolve_ctx, "before")
             {
                 if let Some(content) = &before.content {
                     if content != "normal" && content != "none" {
                         let text = generated_content(
                             content,
-                            block.path.last(),
+                            Some(elems.get(block.elem)),
                             &counters,
                             css,
                             &before,
@@ -3541,7 +3603,7 @@ fn chapter_segments(
             if content != "normal" && content != "none" {
                 Some(generated_content(
                     content,
-                    block.path.last(),
+                    Some(elems.get(block.elem)),
                     &counters,
                     css,
                     &block_style,
@@ -3553,7 +3615,7 @@ fn chapter_segments(
         });
         let q_depth = 0usize;
         let mut first_letter_done = false;
-        let mut inline_before_seen: std::collections::HashSet<Vec<ElemRef>> =
+        let mut inline_before_seen: std::collections::HashSet<u32> =
             std::collections::HashSet::new();
         if let Some(text) = &content_replacement {
             if !text.is_empty() {
@@ -3586,15 +3648,16 @@ fn chapter_segments(
                 break;
             }
             // `<hr>`: 前までの本文を 1 つの区間にして、罫線だけの区間を足す。
-            if crate::html::is_rule_mark(inline) {
+            if crate::html::is_rule_mark(elems, inline) {
                 ws_carry = whitespace::Carry::LINE_START;
                 if let Inline::Text { ctx, .. } = inline {
                     let rule_style = resolve_cached(
                         &mut style_cache,
+                        elems,
                         css,
                         resolve_ctx,
                         &root_default,
-                        &ctx.path,
+                        ctx.elem,
                     );
                     if !(rule_style.display_none || rule_style.visibility_hidden) {
                         flush_text(&mut segments, &mut items);
@@ -3620,10 +3683,11 @@ fn chapter_segments(
                     let text = &text[..keep];
                     let style = resolve_cached(
                         &mut style_cache,
+                        elems,
                         css,
                         resolve_ctx,
                         &root_default,
-                        &ctx.path,
+                        ctx.elem,
                     );
                     if style.display_none || (style.visibility_hidden && style.visibility_collapse)
                     {
@@ -3639,7 +3703,8 @@ fn chapter_segments(
                         run.overline = false;
                         run.line_through = false;
                     }
-                    if ctx.path == block.path {
+                    let ctx_node = style_cache.node_of(ctx.elem);
+                    if ctx_node == block_node {
                         // Block background paints as a box; the
                         // inline run must not paint it again
                         // behind each glyph.
@@ -3648,18 +3713,21 @@ fn chapter_segments(
                     run.link = ctx.link.as_deref().map(Arc::from);
                     // Inline element ::before (once per element).
                     if has_before
-                        && ctx.path.len() > block.path.len()
-                        && !inline_before_seen.contains(ctx.path.as_slice())
+                        && elems.chain(ctx.elem).len() > block_len
+                        && !inline_before_seen.contains(&ctx_node)
                     {
-                        inline_before_seen.insert(ctx.path.clone());
-                        if let Some(before) =
-                            css.resolve_pseudo_with_parent(&ctx.path, &style, resolve_ctx, "before")
-                        {
+                        inline_before_seen.insert(ctx_node);
+                        if let Some(before) = css.resolve_pseudo_with_parent(
+                            &elems.chain(ctx.elem).refs(),
+                            &style,
+                            resolve_ctx,
+                            "before",
+                        ) {
                             if let Some(content) = &before.content {
                                 if content != "normal" && content != "none" {
                                     let gen = generated_content(
                                         content,
-                                        ctx.path.last(),
+                                        Some(elems.get(ctx.elem)),
                                         &counters,
                                         css,
                                         &before,
@@ -3700,11 +3768,15 @@ fn chapter_segments(
                     let text_owned;
                     let text = if (text == "\u{300c}" || text == "\u{300d}")
                         && !style.quotes.is_empty()
-                        && ctx.path.iter().any(|e| e.tag == "q")
+                        && elems.chain(ctx.elem).any(|e| e.tag == "q")
                     {
                         // Parser-inserted opening marks carry
                         // one extra q on the path.
-                        let depth = ctx.path.iter().filter(|e| e.tag == "q").count();
+                        let mut depth = 0usize;
+                        elems.chain(ctx.elem).any(|e| {
+                            depth += usize::from(e.tag == "q");
+                            false
+                        });
                         let depth = if text == "\u{300c}" {
                             depth.saturating_sub(1).max(1)
                         } else {
@@ -3817,7 +3889,7 @@ fn chapter_segments(
                                     &mut items,
                                 );
                             }
-                        } else if ctx.has_class("warichu") {
+                        } else if ctx.has_class(elems, "warichu") {
                             // 割注 has no standard CSS property; EPUBs mark
                             // it with class="warichu" by convention.
                             let glyphs = shaper.shape(
@@ -3957,10 +4029,11 @@ fn chapter_segments(
                 } => {
                     let style = resolve_cached(
                         &mut style_cache,
+                        elems,
                         css,
                         resolve_ctx,
                         &root_default,
-                        &ctx.path,
+                        ctx.elem,
                     );
                     let mut run = RunStyle::from_computed(&style, settings, font_aliases);
                     run.link = ctx.link.as_deref().map(Arc::from);
@@ -3994,10 +4067,11 @@ fn chapter_segments(
                 } => {
                     let style = resolve_cached(
                         &mut style_cache,
+                        elems,
                         css,
                         resolve_ctx,
                         &root_default,
-                        &ctx.path,
+                        ctx.elem,
                     );
                     let mut run = RunStyle::from_computed(&style, settings, font_aliases);
                     run.link = ctx.link.as_deref().map(Arc::from);
@@ -4116,10 +4190,11 @@ fn chapter_segments(
                     if let Some(img) = decoded {
                         let img_style = resolve_cached(
                             &mut style_cache,
+                            elems,
                             css,
                             resolve_ctx,
                             &root_default,
-                            &ctx.path,
+                            ctx.elem,
                         );
                         let float = if img_style.float != Float::None {
                             img_style.float
@@ -4170,12 +4245,13 @@ fn chapter_segments(
                 Inline::CellEnd { ctx, .. } => {
                     let style = resolve_cached(
                         &mut style_cache,
+                        elems,
                         css,
                         resolve_ctx,
                         &root_default,
-                        &ctx.path,
+                        ctx.elem,
                     );
-                    let cell_elem = ctx.path.last();
+                    let cell_elem = Some(elems.get(ctx.elem));
                     items.push(Item::CellEnd {
                         width: style.width,
                         min_width: style.min_width,
@@ -4202,13 +4278,13 @@ fn chapter_segments(
         // ::after generated content.
         if has_after {
             if let Some(after) =
-                css.resolve_pseudo_with_parent(&block.path, &block_style, resolve_ctx, "after")
+                css.resolve_pseudo_with_parent(&block_refs, &block_style, resolve_ctx, "after")
             {
                 if let Some(content) = &after.content {
                     if content != "normal" && content != "none" {
                         let text = generated_content(
                             content,
-                            block.path.last(),
+                            Some(elems.get(block.elem)),
                             &counters,
                             css,
                             &after,
@@ -4252,7 +4328,7 @@ fn chapter_segments(
         }
         float_planner.observe(
             &chain,
-            &block.path,
+            &block_refs,
             block_segments_start..segments.len(),
             &mut segments,
             float_cx,
@@ -7557,7 +7633,7 @@ fn layout_chapters_inner(
         root_line_height: if vertical { 1.9 } else { 1.8 },
         abs_scale: settings.font_size / 16.0,
     };
-    let body_path = vec![
+    let body_path = [
         ElemRef::new("html"),
         ElemRef {
             tag: "body".to_string(),
@@ -7571,7 +7647,7 @@ fn layout_chapters_inner(
             ..ElemRef::default()
         },
     ];
-    let body_style = css.resolve_path(&body_path, &resolve_ctx);
+    let body_style = css.resolve_path_refs(&[&body_path[0], &body_path[1]], &resolve_ctx);
     let pitch = settings
         .line_pitch
         .unwrap_or_else(|| {
@@ -7620,7 +7696,7 @@ fn layout_chapters_inner(
             });
         let active_sheet = chapter_sheet.as_deref().unwrap_or(&css);
         debug_rss("before parse_blocks");
-        let (blocks, chapter_anchors) = crate::html::parse_blocks_for_layout(
+        let (blocks, elems, chapter_anchors) = crate::html::parse_blocks_for_layout(
             &chapter.xhtml,
             &chapter.href,
             active_sheet.selector_relations(),
@@ -7631,6 +7707,7 @@ fn layout_chapters_inner(
             &mut shaper,
             i,
             blocks,
+            &elems,
             book,
             settings,
             active_sheet,

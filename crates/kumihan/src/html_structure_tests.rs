@@ -10,8 +10,8 @@ use std::path::PathBuf;
 
 use crate::css::SelectorRelations;
 use crate::html::{
-    parse_blocks_for_layout, parse_chapter, parse_chapter_without_relations, ElemRef, ElemSummary,
-    Inline, InlineContext,
+    parse_blocks_for_layout, parse_chapter, parse_chapter_without_relations, ElemId, ElemRef,
+    ElemSummary, ElemTable, Inline, InlineContext,
 };
 
 #[allow(dead_code)]
@@ -132,8 +132,9 @@ fn describe(e: &ElemRef) -> String {
     )
 }
 
-fn path_summary(path: &[ElemRef]) -> String {
-    let all: Vec<String> = path.iter().map(describe).collect();
+fn path_summary(elems: &ElemTable, leaf: ElemId) -> String {
+    let path = elems.chain(leaf).refs();
+    let all: Vec<String> = path.iter().map(|e| describe(e)).collect();
     let tail: Vec<&str> = all.iter().rev().take(2).rev().map(String::as_str).collect();
     format!(
         "len={} hash={:016x} tail=[{}]",
@@ -143,21 +144,25 @@ fn path_summary(path: &[ElemRef]) -> String {
     )
 }
 
-fn ctx_summary(ctx: &InlineContext) -> String {
+fn ctx_summary(elems: &ElemTable, ctx: &InlineContext) -> String {
     format!(
         "link={} {}",
         ctx.link.as_deref().unwrap_or("-"),
-        path_summary(&ctx.path)
+        path_summary(elems, ctx.elem)
     )
 }
 
-fn inline_line(inline: &Inline) -> String {
+fn inline_line(elems: &ElemTable, inline: &Inline) -> String {
     match inline {
         Inline::Text {
             text,
             ctx,
             char_offset,
-        } => format!("T@{char_offset} {:?} {}", escaped(text), ctx_summary(ctx)),
+        } => format!(
+            "T@{char_offset} {:?} {}",
+            escaped(text),
+            ctx_summary(elems, ctx)
+        ),
         Inline::Ruby {
             base,
             rt,
@@ -167,7 +172,7 @@ fn inline_line(inline: &Inline) -> String {
             "R@{char_offset} {:?}/{:?} {}",
             escaped(base),
             escaped(rt),
-            ctx_summary(ctx)
+            ctx_summary(elems, ctx)
         ),
         Inline::Image {
             src,
@@ -177,7 +182,7 @@ fn inline_line(inline: &Inline) -> String {
         } => format!(
             "I@{char_offset} {src:?} {:?} {}",
             escaped(alt),
-            ctx_summary(ctx)
+            ctx_summary(elems, ctx)
         ),
         Inline::Math {
             markup,
@@ -188,21 +193,25 @@ fn inline_line(inline: &Inline) -> String {
             "M@{char_offset} {} {:?} {}",
             fnv(markup),
             escaped(text),
-            ctx_summary(ctx)
+            ctx_summary(elems, ctx)
         ),
         Inline::Svg {
             markup,
             ctx,
             char_offset,
-        } => format!("S@{char_offset} {} {}", fnv(markup), ctx_summary(ctx)),
+        } => format!(
+            "S@{char_offset} {} {}",
+            fnv(markup),
+            ctx_summary(elems, ctx)
+        ),
         Inline::Break { char_offset } => format!("BR@{char_offset}"),
         Inline::CellEnd { ctx, char_offset } => {
-            format!("CE@{char_offset} {}", ctx_summary(ctx))
+            format!("CE@{char_offset} {}", ctx_summary(elems, ctx))
         }
     }
 }
 
-fn block_lines(blocks: &[crate::html::Block]) -> Vec<String> {
+fn block_lines(blocks: &[crate::html::Block], elems: &ElemTable) -> Vec<String> {
     LIST_HASHES.with(|cache| cache.borrow_mut().clear());
     let mut out = Vec::new();
     for (i, block) in blocks.iter().enumerate() {
@@ -210,13 +219,13 @@ fn block_lines(blocks: &[crate::html::Block]) -> Vec<String> {
             "B{i} tag={} class={} {}",
             block.tag,
             block.class.as_deref().unwrap_or("-"),
-            path_summary(&block.path)
+            path_summary(elems, block.elem)
         ));
         out.extend(
             block
                 .inlines
                 .iter()
-                .map(|inline| format!("  {}", inline_line(inline))),
+                .map(|inline| format!("  {}", inline_line(elems, inline))),
         );
     }
     out
@@ -262,7 +271,7 @@ fn dump_chapter(html: &str, with_all_relations: bool) -> String {
         .map(|s| format!("{:?}/{}/{:?}/{}", s.types, s.tag, s.id, s.char_offset.get()))
         .collect();
     out.push_str(&format!("semantics\t{semantics:?}\n"));
-    for line in block_lines(&parsed.blocks) {
+    for line in block_lines(&parsed.blocks, &parsed.elems) {
         out.push_str(&line);
         out.push('\n');
     }
@@ -271,8 +280,8 @@ fn dump_chapter(html: &str, with_all_relations: bool) -> String {
         layouts.push(("layout-all", SelectorRelations::all()));
     }
     for (name, relations) in layouts {
-        let (blocks, anchors) = parse_blocks_for_layout(html, "OEBPS/c.xhtml", relations);
-        let lines = block_lines(&blocks);
+        let (blocks, elems, anchors) = parse_blocks_for_layout(html, "OEBPS/c.xhtml", relations);
+        let lines = block_lines(&blocks, &elems);
         let mut anchors: Vec<_> = anchors.iter().collect();
         anchors.sort();
         out.push_str(&format!(
@@ -361,7 +370,7 @@ fn large_chapters() -> Vec<(&'static str, String)> {
             shell(format!("<p>{}</p>", "<span>a</span>".repeat(spans))),
         ));
     }
-    // 祖先の経路を写す要素の数の上限（2^21）を超える章。深さ 100 の入れ子に、段落を 21,000 個。
+    // 深さ 100 の入れ子に、段落を 21,000 個。祖先の経路を段落ごとに写していたころは、写す要素の数の上限（2^21）を超えた形。
     out.push((
         "path-budget-exceeded",
         shell(format!(
@@ -378,16 +387,22 @@ fn large_dump() -> String {
     let mut out = String::from(
         "# 大きい章の読み（関係なし）。ブロックの数・経路の長さの合計・本文とアンカーの hash・末尾の要素の hash だけを置く。\n",
     );
-    out.push_str("# `path-budget-exceeded` は、経路の写しの予算を超えたあとの、遠い祖先が落ちた形（今の値）を含む。\n");
+    out.push_str("# `path-budget-exceeded` は、深い入れ子の下に段落を並べた章。祖先の経路は写さないので、どの段落も、根までの全部の祖先（`html`・`body`・100 個の `div`・段落）を持つ。\n");
     for (name, html) in large_chapters() {
         let parsed = parse_chapter_without_relations(&html, "OEBPS/c.xhtml");
-        let path_total: usize = parsed.blocks.iter().map(|b| b.path.len()).sum();
+        let path_total: usize = parsed
+            .blocks
+            .iter()
+            .map(|b| parsed.elems.chain(b.elem).len())
+            .sum();
         let tails: Vec<String> = parsed
             .blocks
             .iter()
             .map(|b| {
-                let tail: Vec<String> = b.path.iter().rev().take(2).map(describe).collect();
-                format!("{}:{}", b.path.len(), tail.join(","))
+                let chain = parsed.elems.chain(b.elem);
+                let refs = chain.refs();
+                let tail: Vec<String> = refs.iter().rev().take(2).map(|e| describe(e)).collect();
+                format!("{}:{}", chain.len(), tail.join(","))
             })
             .collect();
         // 行内の文脈の、末尾の要素。要素の記録の上限の境は、上限を超えた要素の欄に出る。
@@ -396,7 +411,7 @@ fn large_dump() -> String {
             .iter()
             .flat_map(|b| b.inlines.iter())
             .filter_map(|i| match i {
-                Inline::Text { ctx, .. } => ctx.path.last().map(describe),
+                Inline::Text { ctx, .. } => Some(describe(parsed.elems.get(ctx.elem))),
                 _ => None,
             })
             .collect();
@@ -417,7 +432,7 @@ fn large_dump() -> String {
 
 /// 重いので `#[ignore]`。CI の `cargo test` では動かない。
 /// 流すとき: `cargo test --release -p hayate-kumihan --lib large_chapters -- --ignored`
-/// （書き直しは `UPDATE_HTML_STRUCTURE=1` を付ける。経路の予算の章は、確保が 700 MiB ほどまで増える）。
+/// （書き直しは `UPDATE_HTML_STRUCTURE=1` を付ける。`path-budget-exceeded` は、確保が数百 MiB まで増える）。
 #[test]
 #[ignore = "heavy: allocates several hundred MiB"]
 fn large_chapters_do_not_change() {
