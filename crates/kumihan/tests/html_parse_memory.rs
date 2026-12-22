@@ -1,0 +1,214 @@
+//! 細工した章を解析したとき、確保が増える最大のバイト数を測る。
+//! 確保の最大値は割り当ての回数と大きさから数えるので、機械の速さによらず、毎回同じ値になる。
+//! 確保の数え方が他のテストに混ざらないよう、このファイルのテストは 1 つだけにする。
+//!
+//! まだ上限は置いていない（測った値を出すだけ）。重いので `#[ignore]` にしてある。1 つずつ release で流す:
+//!
+//! ```sh
+//! HTML_MEMORY_CASE=nest-2000 cargo test --release -p hayate-kumihan --test html_parse_memory \
+//!     -- --ignored --nocapture
+//! ```
+//!
+//! `HTML_MEMORY_LAYOUT=1` を付けると、`BookSession::layout` の確保の最大も測る（組版の中の章の解析は、
+//! スタイルシートが要る関係だけを作るので、`chapter_plain_text` の解析と形が違う）。
+//! `HTML_MEMORY_CASE` は章の名前（空なら全部を順に）。名前の一覧は `CASES`。
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+use hayate_kumihan::book::chapter_plain_text;
+use hayate_kumihan::{Book, Engine, LayoutSettings};
+
+// No `unsafe` was added to the library itself: the `unsafe impl` below is a
+// test-only allocator that counts allocated bytes, and a test binary is not
+// shipped.
+/// 確保しているバイト数と、その最大値を数える割り当て器。
+struct Counting;
+
+static CURRENT: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() {
+            let now = CURRENT.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
+            PEAK.fetch_max(now, Ordering::Relaxed);
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) };
+        CURRENT.fetch_sub(layout.size(), Ordering::Relaxed);
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let new = unsafe { System.realloc(ptr, layout, new_size) };
+        if !new.is_null() {
+            let now = if new_size >= layout.size() {
+                CURRENT.fetch_add(new_size - layout.size(), Ordering::Relaxed) + new_size
+                    - layout.size()
+            } else {
+                CURRENT.fetch_sub(layout.size() - new_size, Ordering::Relaxed)
+                    - (layout.size() - new_size)
+            };
+            PEAK.fetch_max(now, Ordering::Relaxed);
+        }
+        new
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// `work` の間に、確保が増えた最大のバイト数。
+fn peak_growth<T>(work: impl FnOnce() -> T) -> (T, usize) {
+    let before = CURRENT.load(Ordering::Relaxed);
+    PEAK.store(before, Ordering::Relaxed);
+    let out = work();
+    let growth = PEAK.load(Ordering::Relaxed).saturating_sub(before);
+    (out, growth)
+}
+
+/// `<ul><li>x` を `n` 段重ねた章。閉じタグは書かない。
+fn nested_lists(n: usize) -> String {
+    "<ul><li>x".repeat(n)
+}
+
+fn definition_list(pairs: usize) -> String {
+    format!("<dl>{}</dl>", "<dt>a</dt><dd>b</dd>".repeat(pairs))
+}
+
+fn paragraphs(n: usize, body: &str) -> String {
+    format!("<p>{body}</p>").repeat(n)
+}
+
+/// 属性を 31 個、値を 8,000 字ずつ持つ祖先の下に、段落を `n` 個並べた章。
+fn attribute_heavy_ancestor(n: usize) -> String {
+    let mut open = String::from("<div");
+    for i in 0..31 {
+        open.push_str(&format!(" a{i}=\"{}\"", "v".repeat(8000)));
+    }
+    open.push('>');
+    format!("{open}{}</div>", "<p>a</p>".repeat(n))
+}
+
+/// 値の空の短い属性を 31 個ずつ持つ `div` を `depth` 段重ね、その下に段落を `n` 個並べた章。
+fn short_attribute_ancestors(depth: usize, n: usize) -> String {
+    let mut open = String::new();
+    for _ in 0..depth {
+        open.push_str("<div");
+        for i in 0..31 {
+            open.push_str(&format!(" a{i}=\"\""));
+        }
+        open.push('>');
+    }
+    format!("{open}{}{}", "<p>a</p>".repeat(n), "</div>".repeat(depth))
+}
+
+/// 兄弟・子孫・`:has()` の関係を全部使うスタイルシートと、段落を `n` 個。
+/// 関係の一覧は、スタイルシートが必要とするときだけ作られるので、組版（`HTML_MEMORY_LAYOUT=1`）で測る。
+fn relation_heavy_stylesheet(n: usize) -> String {
+    format!(
+        "<style>p:has(+ p) {{ color: red }} p ~ p {{ margin: 0 }} div:has(p span) {{ color: blue }} li:nth-child(odd) {{ color: green }}</style><div>{}</div>",
+        "<p>a<span>b</span></p>".repeat(n)
+    )
+}
+
+type Case = (&'static str, fn() -> String);
+
+const CASES: &[Case] = &[
+    ("attrs-heavy-2000", || attribute_heavy_ancestor(2_000)),
+    ("attrs-short-200x2000", || {
+        short_attribute_ancestors(200, 2_000)
+    }),
+    ("attrs-short-200x64000", || {
+        short_attribute_ancestors(200, 64_000)
+    }),
+    ("i-500000", || {
+        format!("<p>{}</p>", "<i>a</i>".repeat(500_000))
+    }),
+    ("relations-all-100000", || {
+        relation_heavy_stylesheet(100_000)
+    }),
+    ("nest-2000", || nested_lists(2_000)),
+    ("nest-200000", || nested_lists(200_000)),
+    ("dl-100000", || definition_list(100_000)),
+    ("dl-300000", || definition_list(300_000)),
+    ("p-100000", || paragraphs(100_000, "a")),
+    ("p-450000", || paragraphs(450_000, "a")),
+    ("p-sentence-1900000", || paragraphs(1_900_000, "あ。")),
+    ("p-zwsp-1000000", || paragraphs(1_000_000, "&#8203;")),
+    ("br-star-2000000", || {
+        format!("<p>{}</p>", "あ。<br/>＊".repeat(2_000_000))
+    }),
+    ("ruby-period-900000", || {
+        format!(
+            "<p>{}</p>",
+            "<ruby>漢<rt>かん</rt></ruby>。".repeat(900_000)
+        )
+    }),
+];
+
+fn mib(bytes: usize) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
+#[test]
+#[ignore = "heavy: measures allocation peaks of crafted chapters; run one case at a time in release"]
+fn report_the_allocation_peak_of_parsing_crafted_chapters() {
+    let filter = std::env::var("HTML_MEMORY_CASE").unwrap_or_default();
+    for (name, build) in CASES
+        .iter()
+        .filter(|(name, _)| filter.is_empty() || *name == filter)
+    {
+        let html = format!(
+            "<html><head><title>t</title></head><body>{}</body></html>",
+            build()
+        );
+        let input = html.len();
+
+        // 本を開く（章の HTML を持つだけか、読むかは今の作り次第）。
+        let started = Instant::now();
+        let (book, open_growth) = peak_growth(|| Book::from_html(&html, "c.xhtml"));
+        let open_secs = started.elapsed().as_secs_f64();
+        let book = book.expect("the chapter opens");
+
+        // 章の全部の解析（ブロック・本文・意味の印）。`chapter_plain_text` は解析の全部を通る。
+        let started = Instant::now();
+        let (plain, parse_growth) = peak_growth(|| chapter_plain_text(&book.chapters[0]));
+        let parse_secs = started.elapsed().as_secs_f64();
+        let chars = plain.chars().count();
+        drop(plain);
+
+        let layout = if std::env::var_os("HTML_MEMORY_LAYOUT").is_some() {
+            let mut engine = Engine::new();
+            let font = engine
+                .load_user_font_bytes(include_bytes!("fonts/HayateTestSerif.ttf"))
+                .expect("the test font loads");
+            let mut settings = LayoutSettings::default();
+            settings.font_family = font.families[0].clone();
+            let mut session = engine.session(book).expect("the session opens");
+            let started = Instant::now();
+            let (laid, growth) = peak_growth(|| session.layout(&settings));
+            let pages = laid.map(|l| l.pages.len());
+            format!(
+                ", layout +{:.0} MiB ({:.1} s, pages {pages:?})",
+                mib(growth),
+                started.elapsed().as_secs_f64()
+            )
+        } else {
+            drop(book);
+            String::new()
+        };
+
+        println!(
+            "{name}: input {:.1} MiB, chars {chars}; \
+             Book::from_html +{:.0} MiB ({open_secs:.1} s), chapter_plain_text +{:.0} MiB ({parse_secs:.1} s){layout}",
+            mib(input),
+            mib(open_growth),
+            mib(parse_growth),
+        );
+    }
+}
