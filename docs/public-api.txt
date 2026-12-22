@@ -26,6 +26,17 @@ BookSession | struct | {  ..private }
     .layout_chapter_scroll:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings, mode: ScrollMode) -> Result<PageLayout>
 Chapter | struct [non_exhaustive] | { href: String, xhtml: String, linear: bool, spine_index: usize, idref: Option<String>, semantic_types: Vec<String> }
     traits: Clone, Debug, Default
+ChapterRange | struct | {  ..private }
+    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    .new:fn(chapter_index: usize, range: TextRange) -> Self
+    .chapter_index:fn(self: &Self) -> usize
+    .range:fn(self: &Self) -> TextRange
+    .start:fn(self: &Self) -> BookPosition
+    .end:fn(self: &Self) -> BookPosition
+    .len:fn(self: &Self) -> usize
+    .is_empty:fn(self: &Self) -> bool
+    .contains:fn(self: &Self, position: BookPosition) -> bool
+    .intersects:fn(self: &Self, other: ChapterRange) -> bool
 CharOffset | struct | (_)
     traits: Add, AddAssign, Clone, Copy, Debug, Default, Display, Eq, From, Hash, Ord, PartialEq, PartialOrd, StructuralPartialEq
     .new:fn(value: usize) -> Self
@@ -572,12 +583,23 @@ search::search_book | function | fn(book: &Book, query: &str, options: &SearchOp
 search::search_book_each | function | fn(book: &Book, query: &str, options: &SearchOptions, on_hit: &mut dyn FnMut) -> Result<usize, SearchError>
 search::search_highlights | function | fn(hits: &[SearchHit], color: Color) -> Vec<Highlight>
 speech | mod | 
-speech::SpeechSegment | struct [non_exhaustive] | { chapter_index: usize, char_start: CharOffset, char_end: CharOffset, text: String }
-    traits: Clone, Debug, PartialEq, StructuralPartialEq
-speech::book_ssml | function | fn(book: &Book) -> String
-speech::chapter_ssml | function | fn(book: &Book, chapter_index: usize) -> String
-speech::speech_segments | function | fn(book: &Book, chapter_index: usize) -> Vec<SpeechSegment>
-speech::speech_segments_text | function | fn(plain: &str, chapter_index: usize) -> Vec<SpeechSegment>
+speech::MAX_SENTENCES_PER_BOOK | constant | usize
+speech::MAX_SENTENCES_PER_CHAPTER | constant | usize
+speech::RubyHandling | enum [non_exhaustive] | { Reading, Base }
+    traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
+speech::SpeechOptions | struct [non_exhaustive] | { ruby: RubyHandling, max_segment_chars: usize, from: Option<BookPosition>, to: Option<BookPosition>, non_linear: NonLinear }
+    traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
+speech::SpeechSegment | struct [non_exhaustive] | { range: ChapterRange, text: String, spoken: String }
+    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+speech::Ssml | struct [non_exhaustive] | { text: String, marks: Vec<SsmlMark>, truncated: bool }
+    traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
+speech::SsmlMark | struct [non_exhaustive] | { name: String, range: ChapterRange, ssml_bytes: Range<usize> }
+    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+speech::SsmlOptions | struct [non_exhaustive] | { speech: SpeechOptions, marks: bool, sentence_break_ms: u32, language: Option<String> }
+    traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
+speech::book_ssml | function | fn(book: &Book, options: &SsmlOptions) -> Ssml
+speech::chapter_ssml | function | fn(book: &Book, chapter_index: usize, options: &SsmlOptions) -> Ssml
+speech::speech_segments | function | fn(book: &Book, chapter_index: usize, options: &SpeechOptions) -> Vec<SpeechSegment>
 # hayate-kumihan-render-tiny-skia
 Renderer | struct | {  ..private }
     traits: Debug, Default

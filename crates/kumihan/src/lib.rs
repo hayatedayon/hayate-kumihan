@@ -278,7 +278,7 @@ pub fn open(path: impl AsRef<Path>) -> Result<Book> {
 pub fn open_bytes(bytes: &[u8], format: Format) -> Result<Book> {
     OpenOptions::default().open_bytes(bytes, format)
 }
-pub use location::{BookPosition, CharOffset, TextRange, Utf16Offset};
+pub use location::{BookPosition, ChapterRange, CharOffset, TextRange, Utf16Offset};
 pub use search::{SearchHit, SearchOptions};
 pub use session::{BookSession, Layout, PageLayout};
 pub use stats::EngineStats;
@@ -3555,6 +3555,76 @@ mod layout_tests {
     }
 
     #[test]
+    fn speech_ranges_are_counted_like_the_page_and_give_rects() {
+        use crate::speech::{chapter_ssml, speech_segments, SpeechOptions, SsmlOptions};
+        let engine = Engine::new();
+        let first = "あ<ruby>漢字<rt>かんじ</rt></ruby>いう。えおか。".repeat(60);
+        let book = book(
+            vec![&format!(
+                "<html><body><p>{first}</p><p>きくけ。</p></body></html>"
+            )],
+            true,
+        );
+        let pages = engine
+            .session(book.clone())
+            .unwrap()
+            .layout(&small_settings())
+            .unwrap()
+            .pages;
+        // The text is long enough to run over several pages, so a sentence
+        // can sit on a later page and one can cross a page break.
+        assert!(pages.len() >= 3, "{} pages", pages.len());
+        let segments = speech_segments(&book, 0, &SpeechOptions::default());
+        assert_eq!(segments.len(), 60 * 2 + 1);
+        // The page each drawn character is on, by its place in the chapter text.
+        let mut page_of = std::collections::BTreeMap::new();
+        for (index, page) in pages.iter().enumerate() {
+            // The readings of ruby are drawn at their base character's offset.
+            for glyph in glyphs(page).into_iter().filter(|g| !g.annotation) {
+                page_of.insert(glyph.char_offset as usize, (index, glyph.ch));
+            }
+        }
+        let mut crossing = 0;
+        for segment in &segments {
+            assert_eq!(
+                book.text_range(0, segment.range.range()),
+                segment.text,
+                "{segment:?}"
+            );
+            let range = segment.range.range();
+            // The page's own characters at those offsets are the sentence's.
+            let drawn: String = (range.start.get()..range.end.get())
+                .map(|offset| page_of.get(&offset).map_or('\u{0}', |&(_, ch)| ch))
+                .collect();
+            assert_eq!(drawn, segment.text, "{segment:?}");
+            let on: std::collections::BTreeSet<usize> = (range.start.get()..range.end.get())
+                .map(|offset| page_of[&offset].0)
+                .collect();
+            crossing += usize::from(on.len() > 1);
+            // Every page that draws part of the sentence gives rectangles
+            // for it, and a page that draws none gives none.
+            for (index, page) in pages.iter().enumerate() {
+                let rects = page.rects_for_range(range);
+                assert_eq!(
+                    !rects.is_empty(),
+                    on.contains(&index),
+                    "{index} {segment:?}"
+                );
+            }
+        }
+        assert!(crossing >= 1, "no sentence crosses a page");
+        // The base characters inside a ruby and the head of the second
+        // paragraph are where the page counts them.
+        let ruby = &segments[0];
+        assert_eq!(page_of[&(ruby.range.range().start.get() + 1)].1, '漢');
+        let last = segments.last().unwrap();
+        assert_eq!(page_of[&last.range.range().start.get()].1, 'き');
+        let ssml = chapter_ssml(&book, 0, &SsmlOptions::default());
+        assert!(ssml.text.contains("<sub alias=\"かんじ\">漢字</sub>"));
+        assert_eq!(ssml.marks.len(), segments.len());
+    }
+
+    #[test]
     fn highlights_become_background_rects() {
         let engine = Engine::new();
         let book = book(
@@ -6827,7 +6897,7 @@ mod coverage_tests {
         };
         use crate::notes::{footnote_for_href, footnotes, note_references};
         use crate::reading::{bookmark_heading, dictionary_context, page_excerpt, page_labels};
-        use crate::speech::{book_ssml, chapter_ssml, speech_segments};
+        use crate::speech::{book_ssml, chapter_ssml, speech_segments, SpeechOptions, SsmlOptions};
         let book = book_with("<p>本文です。</p><p><a href=\"#a\">注</a></p>", "");
         let settings = LayoutSettings::default();
         let options = SearchOptions::default();
@@ -6874,7 +6944,7 @@ mod coverage_tests {
         }
         let _ = accessibility_tree(&book, 0);
         let _ = ruby_readings(&book, 0);
-        let _ = speech_segments(&book, 0);
+        let _ = speech_segments(&book, 0, &SpeechOptions::default());
         let _ = page_excerpt(&book, BookPosition::new(0, CharOffset::new(0)));
         let _ = bookmark_heading(&book, BookPosition::new(0, CharOffset::new(0)));
         let _ = dictionary_context(
@@ -6884,8 +6954,8 @@ mod coverage_tests {
             3,
         );
         let _ = dictionary_lookup(&book, BookPosition::new(0, CharOffset::new(0)), 3);
-        let _ = book_ssml(&book);
-        let _ = chapter_ssml(&book, 0);
+        let _ = book_ssml(&book, &SsmlOptions::default());
+        let _ = chapter_ssml(&book, 0, &SsmlOptions::default());
         let engine = Engine::new();
         let pages = engine
             .session(book.clone())
@@ -6957,7 +7027,6 @@ mod coverage_tests {
             ("assist.rs", "dictionary_lookup"),
             ("assist.rs", "hit_context"),
             ("speech.rs", "speech_segments"),
-            ("speech.rs", "speech_segments_text"),
             ("reading.rs", "page_excerpt"),
             ("reading.rs", "bookmark_heading"),
             ("reading.rs", "dictionary_context"),

@@ -147,7 +147,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | 画像拡大 | image_at_point＋原寸情報 | 対応済み |
 | コミック右開き・方向切替 | page_progression＋見開き配置 | 対応済み |
 | 読書記録・同期 | CFI＋注釈JSON＋キャッシュ | 対応済み |
-| 読み上げ | speech_segments | 対応済み |
+| 読み上げ | `speech_segments`（文の範囲を返し、`from`・`to` に本の中の位置を渡して読む範囲を選べる） | 対応済み |
 | 辞書引き | dictionary_context | 対応済み |
 | 見開きを1ページずらす・綴じ方向切替（本ごと） | `FixedSpreadOptions`（shifted／direction上書き、宣言済みpage-spread左右の反転含む）＋`can_shift_fixed_spread` | 対応済み |
 | 固定レイアウト表示（窓に収める／幅に合わせる／縦に続ける） | `FixedViewMode`＋幅合わせ・縦積み配置・中央ページ判定、`can_choose_fixed_view`、`should_show_spread`（rendition:spread判定） | 対応済み（配置計算まで。拡大カメラ・パン操作はアプリ側） |
@@ -246,7 +246,7 @@ EPUB CSSプロファイルと電子書籍で使われるCSSを棚卸しし、
 | アクセシビリティツリー | 対応済み | 役割・見出しレベル・ルビ読み・画像alt |
 | 辞書引き | 対応済み | 単語境界＋原形候補（形態素解析はアプリ側） |
 | 検索ハイライト一括・文脈 | 対応済み | |
-| SSML書き出し | 対応済み | 章単位・全編、文ごとに`<s>`とbreak |
+| SSML書き出し | 対応済み | 章単位・全編。文ごとに SSML の`<mark>`（文の位置の目印）・`<s>`・break を出し、ルビは`<sub alias>`で読みに置き換え、括弧の中の句点では文を切らない |
 | LIT（Microsoft Reader） | 対象外 | 対応しない（方針）。明示エラーにする。ITOL/ITLS＋LZX＋バイナリHTML、販売本はDES DRM、通常の無料・自作本もDESで封印（sealed、鍵はファイル内蔵）。2012年終了形式 |
 | CBT（tarコミック） | 対応済み | `.cbt`／`.tar`／gzip版。ustar・GNUロングネーム・pax path、チェックサム検証、ComicInfo、自然順、上限はCBZと同じ |
 | FBZ | 対応済み | ZIP内のFB2を開く |

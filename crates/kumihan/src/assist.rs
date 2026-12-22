@@ -116,7 +116,7 @@ pub fn ruby_readings(book: &Book, chapter_index: usize) -> Vec<RubyReading> {
 /// The reading an inline carries, when it is a ruby with a reading. Both
 /// [`ruby_readings`] and [`accessibility_tree`] take readings from here, so
 /// they cannot disagree.
-fn ruby_reading_of(inline: &Inline) -> Option<RubyReading> {
+pub(crate) fn ruby_reading_of(inline: &Inline) -> Option<RubyReading> {
     let Inline::Ruby { base, rt, .. } = inline else {
         return None;
     };
