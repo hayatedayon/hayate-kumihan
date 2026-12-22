@@ -1,8 +1,8 @@
 //! 字体の一覧（`fontdb::Database`）と、読み込んだ面。
 //!
 //! システムの字体は、一覧には面の名前とファイルの場所だけを持ち、面の中身は組むときに読み込む。
-//! ファイルを読み込む（メモリに写す）場所は、`map_font_file` の 1 つだけ。SVG の中の文字の
-//! 字体も、この関数を通る。
+//! ファイルを読み込む（メモリに写す）場所は、`map_font_file` の 1 つだけ。字形の描画も、
+//! SVG の中の文字の字体も、この関数が写したものを共有する。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -16,7 +16,10 @@ pub(crate) type FontBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
 ///
 /// 字体のファイルは、利用者の機械の中の、信頼してよい入力で、本の中のものではない。
 /// 写したままのメモリを読むので、ほかのプロセスが同じファイルを書き換えると、読む値が変わる
-/// （字体が壊れて見えるだけで、解析は範囲を調べて読むので落ちない）。
+/// （字体が壊れて見えるだけで、解析は範囲を調べて読むので落ちない）。写している間にファイルが
+/// 縮められると、写した範囲の外を読んだときに、プロセスが SIGBUS で終わりうる。字体のフォルダは
+/// 信頼できるものだけにする前提で、この関数は縮みを防がない。
+#[allow(unsafe_code)]
 pub(crate) fn map_font_file(path: &std::path::Path) -> std::io::Result<FontBytes> {
     let file = std::fs::File::open(path)?;
     // SAFETY: 写すのは、システムの字体のファイル（利用者の機械の、本の外のもの）だけ。
@@ -29,6 +32,8 @@ pub(crate) fn map_font_file(path: &std::path::Path) -> std::io::Result<FontBytes
 pub(crate) struct Font {
     data: FontBytes,
     index: u32,
+    /// 可変の字体の `wght` 軸の範囲（軸が無ければ `None`）。
+    weight_axis: Option<(f32, f32)>,
 }
 
 impl Font {
@@ -40,6 +45,11 @@ impl Font {
     /// 同じ中身を指す、持ち回せる参照。
     pub(crate) fn shared(&self) -> FontBytes {
         Arc::clone(&self.data)
+    }
+
+    /// 太さの軸の範囲。
+    pub(crate) fn weight_axis(&self) -> Option<(f32, f32)> {
+        self.weight_axis
     }
 
     /// 字体の集まりの中の、この面の番号。
@@ -95,6 +105,9 @@ impl Face {
         self.plans.lock().map_or(0, |plans| plans.len())
     }
 }
+
+/// 整形に使う面を覚える数の上限。超えたら覚えを捨てて、また作る。
+const FACE_LIMIT: usize = 512;
 
 /// 字体の一覧と、ロケールと、読み込んだ面。
 pub(crate) struct FontSystem {
@@ -158,6 +171,11 @@ impl FontSystem {
         &self.locale
     }
 
+    #[cfg(test)]
+    pub(crate) fn face_count(&self) -> usize {
+        self.faces.len()
+    }
+
     /// 面を読み込む。一覧に無い面、ファイルを読めない面、字体として読めない面は `None`。
     /// 一度読み込んだ面は、同じものを返す（読み込めなかった結果も覚える）。
     pub(crate) fn get_font(&mut self, id: ID) -> Option<Arc<Font>> {
@@ -173,8 +191,18 @@ impl FontSystem {
         };
         let font = data.and_then(|data| {
             // 字体として読めないものは、候補から外す。
-            skrifa::FontRef::from_index((*data).as_ref(), index).ok()?;
-            Some(Arc::new(Font { data, index }))
+            use skrifa::MetadataProvider as _;
+            let font = skrifa::FontRef::from_index((*data).as_ref(), index).ok()?;
+            let weight_axis = font
+                .axes()
+                .iter()
+                .find(|axis| axis.tag() == skrifa::raw::types::Tag::new(b"wght"))
+                .map(|axis| (axis.min_value(), axis.max_value()));
+            Some(Arc::new(Font {
+                data,
+                index,
+                weight_axis,
+            }))
         });
         self.fonts.insert(id, font.clone());
         font
@@ -185,8 +213,25 @@ impl FontSystem {
     /// 整形に使う面。読み込めない面は `None`（候補から飛ばす）。読み込んだ面は覚える。
     pub(crate) fn face(&mut self, id: ID, weight: u16) -> Option<Arc<Face>> {
         let font = self.get_font(id)?;
+        // 太さの軸の無い面は、太さによらず 1 つ。軸のある面は、軸の範囲に収めた太さごとに 1 つ。
+        // （太さの数 × 面の数だけ面を作らないため。）
+        let weight = match font.weight_axis() {
+            None => 0,
+            Some((low, high)) => {
+                let (low, high) = (low.ceil() as u16, high.floor() as u16);
+                if low <= high {
+                    weight.clamp(low, high)
+                } else {
+                    weight
+                }
+            }
+        };
         if let Some(face) = self.faces.get(&(id, weight)) {
             return face.clone();
+        }
+        if self.faces.len() >= FACE_LIMIT {
+            // 持ち出された面（`Arc`）はそのまま使える。数が増え続けないように、覚えを捨てる。
+            self.faces.clear();
         }
         let italic_or_oblique = {
             let info = self.db.face(id)?;

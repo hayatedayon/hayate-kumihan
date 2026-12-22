@@ -5,6 +5,8 @@ name: Dependabot auto-merge
 # メジャー更新などの確認が要る更新は、dependabot.yml で名前が `-review` で終わるグループ
 # (`cargo-major-review` など) にまとめて開かせる。`-review` を含むグループの PR は、人が変更履歴を読んで
 # 作業ブランチで上げるので、minor と patch だけでも自動ではマージしない。メジャーが混ざった PR も見送る。
+# 字形を作る harfrust は、patch の更新でも字形の並びが変わりうるので、セキュリティの更新の PR
+# （グループに入らず、名前に `-review` が付かない）も含め、harfrust を上げる PR は常に見送る。
 on:
   pull_request:
     types: [opened, reopened, synchronize]
@@ -50,10 +52,20 @@ jobs:
             echo "::notice::A -review group; leaving the PR for a human."
             exit 0
           fi
+          # harfrust を上げる PR は、人が記録のテストの差を読む (CONTRIBUTING.md の「字形と字体の並びの記録」)。
+          if [[ "$TITLE" == *harfrust* || "$HEAD_REF" == *harfrust* ]]; then
+            echo "::notice::A harfrust update; leaving the PR for a human."
+            exit 0
+          fi
           # Dependabot のコミットの本文には、更新した依存ごとに update-type が入る。
           # fetch-metadata (第三者の Action) を使わず、ここで読む。
-          types=$(gh api --paginate "repos/$REPO/pulls/$PR/commits?per_page=100" --jq '.[].commit.message' \
-            | grep -oE 'update-type: *version-update:semver-[a-z]+' | sed 's/.*semver-//' | sort -u || true)
+          messages=$(gh api --paginate "repos/$REPO/pulls/$PR/commits?per_page=100" --jq '.[].commit.message')
+          # タイトルやブランチ名に出ない形でも、コミットの本文が harfrust の更新を言うなら見送る。
+          if grep -qiE 'dependency-name: *harfrust|(updates|bumps) .?harfrust' <<<"$messages"; then
+            echo "::notice::A harfrust update in the commits; leaving the PR for a human."
+            exit 0
+          fi
+          types=$(grep -oE 'update-type: *version-update:semver-[a-z]+' <<<"$messages" | sed 's/.*semver-//' | sort -u || true)
           # 1 つも読めないときは、Dependabot の形ではないので、人が見る。
           if [ -z "$types" ]; then
             echo "::notice::No update-type found in the commits; leaving the PR for a human."

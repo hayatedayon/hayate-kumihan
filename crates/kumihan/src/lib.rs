@@ -97,6 +97,8 @@
 //! systems of their own and do not hold it (see [`Fonts`]).
 
 #![warn(missing_docs)]
+// `unsafe` は、システムの字体のファイルを写す 1 つの関数（`fonts/system.rs` の `map_font_file`）だけ。
+#![deny(unsafe_code)]
 #![warn(clippy::exhaustive_structs, clippy::exhaustive_enums)]
 // 形式や機能の feature を一部だけ有効にしたビルドでは、無効な feature の形式だけが使う部品は
 // 使われないまま残る。使われない部品の検査は、全部を有効にした（`full`）ビルドで行う。
@@ -163,7 +165,6 @@ mod emphasis_tests;
 mod epub;
 mod error;
 pub mod fixed_layout;
-#[allow(dead_code)]
 mod font_order;
 #[cfg(test)]
 mod font_size_tests;
@@ -476,9 +477,10 @@ pub struct LayoutSettings {
 
 /// A safety limit on the size of a laid-out chapter.
 ///
-/// Reaching one cuts the chapter short and is reported as
-/// [`LayoutWarningKind::LimitReached`]. Other limits are not reported; see
-/// [`LayoutWarning`] for the list.
+/// Reaching one is reported as [`LayoutWarningKind::LimitReached`]. Most of
+/// them cut the chapter (or a block) short; [`Limit::GlyphAllowance`] does not
+/// leave any text out. Other limits are not reported; see [`LayoutWarning`]
+/// for the list.
 ///
 /// New limits may be added in a minor release, so a `match` needs a
 /// wildcard arm.
@@ -494,6 +496,22 @@ pub enum Limit {
     /// The cap on the items one block can make. Only that block's
     /// text is cut short and the rest of the chapter is laid out.
     BlockItems,
+    /// The allowance, set for each chapter, for the glyphs a font makes
+    /// beyond one for each character. The allowance is three times the
+    /// characters of the chapter's text plus 65,536 (and at most two million);
+    /// an ordinary font uses a small part of it, because it makes about as many
+    /// glyphs as characters. A font that makes many more (a crafted font, or a
+    /// font that splits each character into many parts) uses it up.
+    ///
+    /// Once it is used up, a word whose glyphs would be more than its
+    /// characters is not shaped with that font: the next font in the list
+    /// shapes it, or, when none can, each of its characters is a missing glyph.
+    /// No text is left out and the chapter is laid out in full, so a call
+    /// need not do anything; only the glyphs of a few words differ from what
+    /// the font would have made. The warning is given once for a chapter, and
+    /// only when nothing heavier was left out ([`Limit::DisplayItems`],
+    /// [`Limit::Pages`], [`Limit::BlockItems`] come first).
+    GlyphAllowance,
 }
 
 /// What a [`LayoutWarning`] is about.
@@ -503,9 +521,11 @@ pub enum Limit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum LayoutWarningKind {
-    /// Part of a chapter was left out at a safety limit. The
-    /// [`Limit`] says which one; [`LayoutWarning::message`] gives the
-    /// chapter and the value of the limit.
+    /// Part of a chapter was left out at a safety limit, or (for
+    /// [`Limit::GlyphAllowance`]) a font was set aside for some words and no
+    /// text was left out. The [`Limit`] says which one;
+    /// [`LayoutWarning::message`] gives the chapter and the value of the
+    /// limit.
     LimitReached(Limit),
     /// A chapter could not be typeset (the typesetter panicked on
     /// it), so its place holds a single page that says so and the
@@ -6335,6 +6355,82 @@ mod coverage_tests {
             assert_eq!(more.len(), 1, "{more:?}");
         }
         layout::TEST_ITEM_CEILING.with(|c| c.set(None));
+    }
+
+    /// 後ろに付ける内容（`::after`）の整形で字形の上限に当たっても、その知らせは次のブロックに持ち越さない。
+    /// 持ち越すと、上限に当たっていない次のブロックが、最初の項目の前で切られる。
+    #[test]
+    fn the_glyph_limit_of_generated_content_does_not_cut_the_next_block() {
+        let small = include_bytes!("../tests/fonts/HayateTestBombSmall.ttf");
+        let serif = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
+        let css = format!("p.a::after {{ content: \"{}\" }}", "あ".repeat(3_000));
+        let lay = |body: &str| {
+            let mut engine = Engine::builder().system_fonts(false).build();
+            engine.load_user_font_bytes(serif).unwrap();
+            let family = engine.load_user_font_bytes(small).unwrap().families[0].clone();
+            let settings = LayoutSettings {
+                font_family: family,
+                ..LayoutSettings::default()
+            };
+            let laid = engine
+                .session(book_with(body, &css))
+                .unwrap()
+                .layout(&settings)
+                .unwrap();
+            let glyphs = laid
+                .pages
+                .iter()
+                .flat_map(|page| &page.items)
+                .filter(|item| matches!(item, crate::display::DisplayItem::Glyph(_)))
+                .count();
+            (glyphs, laid.warnings)
+        };
+        let (alone, notice) = lay("<p class=\"a\">x</p>");
+        assert_eq!(notice.len(), 1, "{notice:?}");
+        assert_eq!(
+            notice[0].kind,
+            LayoutWarningKind::LimitReached(Limit::GlyphAllowance)
+        );
+        assert_eq!(notice[0].chapter_index, Some(0));
+        let (both, again) = lay("<p class=\"a\">x</p><p>xyz</p>");
+        // 余地は章に 1 つの知らせで伝え、本文は切らない（次のブロックの字も組む）。
+        assert_eq!(again.len(), 1, "{again:?}");
+        assert!(
+            both >= alone + 3,
+            "the next block is laid out: {alone} and {both}"
+        );
+    }
+
+    /// 箇条書きの印の整形で余地を使い切っても、その項目の本文は切られない。
+    #[test]
+    fn using_up_the_glyph_allowance_in_a_marker_leaves_the_text_of_the_item() {
+        let small = include_bytes!("../tests/fonts/HayateTestBombSmall.ttf");
+        let serif = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
+        let css = format!("li {{ list-style-type: \"{}\" }}", "あ".repeat(3_000));
+        let mut engine = Engine::builder().system_fonts(false).build();
+        engine.load_user_font_bytes(serif).unwrap();
+        let family = engine.load_user_font_bytes(small).unwrap().families[0].clone();
+        let settings = LayoutSettings {
+            font_family: family,
+            ..LayoutSettings::default()
+        };
+        let laid = engine
+            .session(book_with("<ul><li>xyz</li><li>abc</li></ul>", &css))
+            .unwrap()
+            .layout(&settings)
+            .unwrap();
+        let glyphs = laid
+            .pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .filter(|item| matches!(item, crate::display::DisplayItem::Glyph(_)))
+            .count();
+        assert!(laid
+            .warnings
+            .iter()
+            .any(|w| w.kind == LayoutWarningKind::LimitReached(Limit::GlyphAllowance)));
+        // 印（3,000 字ぶん × 2）と、本文の 6 字。
+        assert!(glyphs >= 6_000 + 6, "{glyphs}");
     }
 
     /// 1 つの段落の中で切れたときも知らせる。

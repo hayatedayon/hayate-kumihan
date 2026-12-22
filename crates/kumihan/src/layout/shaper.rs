@@ -43,7 +43,7 @@ impl<'a> Shaper<'a> {
             has_other_fonts,
             own: Vec::new(),
             book_weights: HashMap::new(),
-            native: super::native_shaper::NativeShaper,
+            native: super::native_shaper::NativeShaper::new(super::max_display_items()),
         }
     }
 
@@ -90,6 +90,12 @@ impl<'a> Shaper<'a> {
     }
 
     /// 組む本の字体のうち、最初のものの内部の家族名を渡す。
+    /// 字形を増やす余地を、章の字数に比例させる。
+    pub(super) fn with_chapter_chars(mut self, chars: usize) -> Self {
+        self.native.limit_to_chapter(chars);
+        self
+    }
+
     pub(super) fn with_own_fonts(mut self, aliases: &[FontAlias]) -> Self {
         self.own = aliases.to_vec();
         self
@@ -162,6 +168,16 @@ impl<'a> Shaper<'a> {
 }
 
 impl Shaper<'_> {
+    /// 1 回の整形が字形の数の上限（表示項目の上限と同じ値）に当たって字形を切ったか。知らせたあとは下ろす。
+    pub(super) fn take_glyph_limit_hit(&mut self) -> bool {
+        self.native.take_limit_hit()
+    }
+
+    /// 章の余地の初めの値。
+    pub(super) fn glyph_allowance(&self) -> usize {
+        self.native.allowance()
+    }
+
     pub(super) fn shape(
         &mut self,
         text: &str,
@@ -581,9 +597,13 @@ impl Shaper<'_> {
         style: &RunStyle,
         base_offset: usize,
     ) -> Item {
+        let before = self.native.remaining();
         let mut glyphs = self.shape(text, size, false, style, base_offset);
         let total: f32 = glyphs.iter().map(|g| g.advance).sum();
         if let Some(fitted) = tcy_fitted_size(size, total) {
+            // 組み直すときは、1 度目の結果を使わないので、1 度目が引いた余地を戻して、2 度目だけを数える
+            // （同じ字の 2 度の整形が余地を 2 重に引かない）。
+            self.native.restore_remaining(before);
             glyphs = self.shape(text, fitted, false, style, base_offset);
         }
         Item::Tcy { glyphs, cell: size }
@@ -591,8 +611,8 @@ impl Shaper<'_> {
 }
 
 /// 縦中横が 1 マスに収まらないときに縮めて組み直す大きさ。縮めるほどの幅でない、または求めた大きさが
-/// 0・無限・非数になる（字形の幅が無限になる字体）ときは `None` で、組み直さない。大きさ 0 で組むと
-/// 整形が異常終了する。
+/// 0・無限・非数になる（字形の幅が無限になる字体）ときは `None` で、組み直さない。大きさ 0 や無限の
+/// ままでは、字形の寸法も位置も意味を持たなくなるので、通常の数のときだけ組み直す。
 fn tcy_fitted_size(size: f32, total: f32) -> Option<f32> {
     // 非数との比べは偽になるので、`total` が非数でも組み直さない。
     let fitted = (total > size).then(|| size * size / total)?;

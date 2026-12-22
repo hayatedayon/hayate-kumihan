@@ -107,6 +107,87 @@ const GOLDEN_ORDERS: &[(Os, &str, usize, u64)] = &[
     (Os::Macos, "", 10296, 0xfb29955a9a18ede1),
 ];
 
+/// 覚えを通る道（同じ `MatchCache` を使い続ける）と、通らない道（毎回新しい `MatchCache`）は、
+/// 指定・文字種・語を混ぜて続けて呼んでも、覚えの上限を超えて捨てたあとも、同じ並びを返す。
+#[test]
+fn the_remembered_order_is_the_order_of_the_first_time() {
+    let db = database();
+    let mut cache = MatchCache::default();
+    let scripts_pool = [
+        Script::Han,
+        Script::Hiragana,
+        Script::Katakana,
+        Script::Latin,
+        Script::Arabic,
+        Script::Hebrew,
+        Script::Hangul,
+        Script::Thai,
+        Script::Common,
+        Script::Yi,
+    ];
+    let words = ["見る", "", "abc", "あ"];
+    let mut calls = 0usize;
+    let mut check =
+        |cache: &mut MatchCache, os, locale, request: &Request<'_>, scripts: &[Script], word| {
+            let fresh = candidates(
+                &db,
+                os,
+                &[BOOK_FAMILY_MARKER],
+                locale,
+                request,
+                scripts,
+                word,
+            );
+            let kept = candidates_cached(
+                cache,
+                &db,
+                os,
+                &[BOOK_FAMILY_MARKER],
+                locale,
+                request,
+                scripts,
+                word,
+            )
+            .to_vec();
+            assert_eq!(fresh, kept, "{os:?} {locale:?} {scripts:?} {word:?}");
+            calls += 1;
+        };
+    // 文字種の組を、先頭の並びの覚えの上限（64 組）を超えるほど変えて、同じ指定で何度も呼ぶ。
+    for family in families() {
+        let request = Request {
+            family,
+            weight: Weight(400),
+            stretch: Stretch::Normal,
+            style: Style::Normal,
+        };
+        for a in 0..scripts_pool.len() {
+            for b in 0..scripts_pool.len() {
+                for c in [None, Some(0usize), Some(3), Some(7)] {
+                    let mut scripts = vec![scripts_pool[a], scripts_pool[b]];
+                    scripts.extend(c.map(|c| scripts_pool[c]));
+                    for word in words {
+                        check(&mut cache, Os::Unix, "ja", &request, &scripts, word);
+                    }
+                }
+            }
+        }
+    }
+    // 指定を、指定の覚えの上限（256 通り）を超えるほど変える（太さを 1 通りずつ）。
+    for weight in 1..=300u16 {
+        let request = Request {
+            family: Family::Serif,
+            weight: Weight(weight),
+            stretch: Stretch::Normal,
+            style: Style::Normal,
+        };
+        for os in [Os::Unix, Os::Windows, Os::Macos] {
+            check(&mut cache, os, "ja", &request, &[Script::Han], "見る");
+            check(&mut cache, os, "en-US", &request, &[], "abc");
+        }
+    }
+    assert!(calls > 3000, "{calls}");
+}
+
 #[test]
 fn the_order_equals_the_recorded_order_of_cosmic_text() {
     let script_sets: &[&[Script]] = &[
@@ -162,8 +243,12 @@ fn the_order_equals_the_recorded_order_of_cosmic_text() {
                 }
             }
         }
+        // 控えを意図して変えるとき（字体の一覧や表を変えたとき）は、`HAYATE_PRINT_GOLDEN=1` で新しい行を出す。
+        if std::env::var_os("HAYATE_PRINT_GOLDEN").is_some() {
+            println!("    ({os:?}, {locale:?}, {cases}, {h:#018x}),");
+        }
         assert_eq!(cases, cases_expected, "{os:?} locale={locale:?}");
-        assert_eq!(h, expected, "{os:?} locale={locale:?}");
+        assert_eq!(h, expected, "{os:?} locale={locale:?} actual={h:#018x}");
         total += cases;
     }
     assert!(total > 100_000, "{total}");

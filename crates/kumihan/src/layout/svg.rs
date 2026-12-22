@@ -28,7 +28,7 @@ pub(super) fn decode_svg(
 
 #[cfg(not(feature = "svg"))]
 pub(super) fn build_svg_font_db(
-    _fs: &FontSystem,
+    _fs: &mut FontSystem,
     _own: &[FontAlias],
     _wanted: &std::collections::HashSet<String>,
     _bold: bool,
@@ -533,7 +533,7 @@ pub(super) fn svg_font_emphasis(bytes: &[u8]) -> (bool, bool) {
 /// the caller; the family set accumulates across documents.
 #[cfg(feature = "svg")]
 pub(super) fn build_svg_font_db(
-    fs: &FontSystem,
+    fs: &mut FontSystem,
     own: &[FontAlias],
     wanted: &std::collections::HashSet<String>,
     bold: bool,
@@ -604,7 +604,9 @@ pub(super) fn build_svg_font_db(
         None
     };
     let mut seen: std::collections::HashSet<String> = Default::default();
-    for face in fs.db().faces() {
+    // 面の一覧を写して回る（回りながら、字体のファイルを `fs` に読ませるため）。
+    let infos: Vec<fontdb::FaceInfo> = fs.db().faces().cloned().collect();
+    for face in &infos {
         // The fonts of other open books stay out: the SVG text of this book must
         // not depend on which other books are open.
         if crate::fonts::is_book_face(face)
@@ -640,10 +642,11 @@ pub(super) fn build_svg_font_db(
             // SharedFile (mmap) instead of File: usvg's resolver
             // copies File sources wholesale on load, which for a
             // 26 MiB CJK collection is the RSS spike. The mapping is the
-            // one the glyph path uses (`fonts::map_font_file`).
-            Src::File(path) => crate::fonts::map_font_file(path)
-                .map(|data| Dst::SharedFile(path.clone(), data))
-                .unwrap_or_else(|_| Dst::File(path.clone())),
+            // one the glyph path uses (`FontSystem::get_font`).
+            Src::File(path) => fs
+                .get_font(face.id)
+                .map(|font| Dst::SharedFile(path.clone(), font.shared()))
+                .unwrap_or_else(|| Dst::File(path.clone())),
             Src::SharedFile(path, arc) => Dst::SharedFile(path.clone(), arc.clone()),
         };
         db.load_font_source(source);

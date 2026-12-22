@@ -35,6 +35,12 @@ confidence-threshold = 0.9
 multiple-versions = "allow"
 wildcards = "deny"
 
+# harfrust の `wasm` 機能は、字体の中の WebAssembly を動かす。字体を読むだけで、字体の中のコードを
+# 動かさない（AGENTS.md の「スクリプトを実行しない」）ので、有効にしない。
+[[bans.features]]
+crate = "harfrust"
+deny = ["wasm"]
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"

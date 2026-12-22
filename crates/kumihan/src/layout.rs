@@ -2532,6 +2532,9 @@ pub(crate) enum LayoutCeiling {
     /// 1 つのブロックが作る項目の数の上限。そのブロックの本文だけを手前で切り、
     /// 章の残りのブロックは組み続ける。
     BlockItems(usize),
+    /// 字体が字数より増やす字形の、章ごとの余地（値は、その章の余地）。使い切ったあとは、字形を
+    /// 増やす字体を次の字体に回すだけで、本文は切らない。
+    GlyphAllowance(usize),
 }
 
 /// 章の組版の結果。上限で打ち切ったときは、どの上限で打ち切ったかを `cut` に入れる
@@ -2549,19 +2552,20 @@ thread_local! {
     static CUT: std::cell::Cell<Option<LayoutCeiling>> = const { std::cell::Cell::new(None) };
 }
 
-/// 上限で止まったことを控える（最初の 1 件だけを残す）。ただし、1 つのブロックだけを
-/// 切った控えは、そのあとで章の残りを組まなかったときの控えに置き換える（章が途中まで
-/// になったほうが、使う側に伝える内容として重い）。
+/// 上限で止まったことを控える（最初の 1 件だけを残す）。ただし、重い控えが軽い控えに置き換わる
+/// ことはなく、軽いほうから `GlyphAllowance`（本文は切らない）、`BlockItems`（1 つのブロックの本文を
+/// 切る）、`DisplayItems`・`Pages`（章の残りを組まない）の順に重い。
 fn note_cut(ceiling: LayoutCeiling) {
-    CUT.with(|c| match (c.get(), ceiling) {
-        (None, _) => c.set(Some(ceiling)),
-        (
-            Some(LayoutCeiling::BlockItems(_)),
-            LayoutCeiling::DisplayItems(_) | LayoutCeiling::Pages(_),
-        ) => {
-            c.set(Some(ceiling));
+    fn weight(c: LayoutCeiling) -> u8 {
+        match c {
+            LayoutCeiling::GlyphAllowance(_) => 0,
+            LayoutCeiling::BlockItems(_) => 1,
+            LayoutCeiling::DisplayItems(_) | LayoutCeiling::Pages(_) => 2,
         }
-        _ => {}
+    }
+    CUT.with(|c| match c.get() {
+        Some(old) if weight(old) >= weight(ceiling) => {}
+        _ => c.set(Some(ceiling)),
     });
 }
 
@@ -4161,7 +4165,7 @@ fn chapter_segments(
                                     all.extend(families);
                                     let (bold, italic) = (bold || kb, italic || ki);
                                     let db = build_svg_font_db(
-                                        shaper.fs,
+                                        &mut *shaper.fs,
                                         font_aliases,
                                         &all,
                                         bold,
@@ -7545,6 +7549,22 @@ fn layout_chapters(
     LayoutOutcome { pages, cut }
 }
 
+/// 章の本文の字数のおおよそ。`<` から `>` までの印を数えない。字形を増やす余地を決めるだけに使うので、
+/// 実体参照や属性の中の `>` で多少ずれてもよい。
+fn text_chars(xhtml: &str) -> usize {
+    let mut in_tag = false;
+    let mut n = 0usize;
+    for c in xhtml.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => n += 1,
+            _ => {}
+        }
+    }
+    n
+}
+
 fn layout_chapters_inner(
     fs: &mut FontSystem,
     book: &Book,
@@ -7668,7 +7688,15 @@ fn layout_chapters_inner(
     let text_w = (settings.page_width - margin * 2.0).max(10.0);
     let text_h = (settings.page_height - margin * 2.0).max(10.0);
 
-    let mut shaper = Shaper::new(fs).with_own_fonts(font_aliases);
+    // 字形を増やす余地は、組む章の大きさに比例させる。章の結果は、章の中身と設定と字体だけで決まる。
+    let chapter_chars: usize = range
+        .iter()
+        .filter_map(|&i| book.chapters.get(i))
+        .map(|c| text_chars(&c.xhtml))
+        .fold(0, usize::saturating_add);
+    let mut shaper = Shaper::new(fs)
+        .with_own_fonts(font_aliases)
+        .with_chapter_chars(chapter_chars);
     let mut image_cache: HashMap<String, Option<ImageHandle>> = HashMap::new();
     let mut bg_cache: HashMap<String, Option<ImageHandle>> = HashMap::new();
     let mut svg_fonts: SvgFontCache = None;
@@ -9734,6 +9762,11 @@ fn layout_chapters_inner(
                 }
             }
         }
+    }
+
+    // 字体が字数より増やす字形の余地を使い切ったら、章に 1 回だけ知らせる（本文は切らない）。
+    if shaper.take_glyph_limit_hit() {
+        note_cut(LayoutCeiling::GlyphAllowance(shaper.glyph_allowance()));
     }
 
     // Resolve in-book link targets to chapter + char offset.

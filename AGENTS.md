@@ -39,7 +39,7 @@ cargo deny check
 - 確認用の CLI は `python3 tools/make_sample_epub.py sample.epub` で作った EPUB を、`cargo run -p hayate-kumihan-cli -- sample.epub page.png` で組んで PNG にする。組版を変えたら、見本を描いて目で見る。
 - 組版の結果を意図して変えたら、`cargo run -p hayate-kumihan-verify -- baseline update` で基準を書き直し、差が変えた所だけかを確かめてください。
 - 検査のツール（betterleaks・actionlint・shellcheck・zizmor）は `tools/install-ci-tools.sh` が、版を固定して公式のリリースから SHA-256 を照合して入れる。上げるときは版・資産の名前・SHA-256 を一緒に直す。GitHub Actions は commit SHA で固定する。`dtolnay/rust-toolchain` だけはタグが無く `@stable` のブランチは書き換えられるので、master のコミットで固定して `toolchain:` を入力で渡す。
-- 依存の更新は Dependabot が毎週で、minor と patch は CI が通ると自動でマージされる（コミットの決まりの例外は docs/RELEASING.md の「Dependabot の PR」）。メジャー更新は `-review` で終わるグループの確認用の PR（自動ではマージされない）として届くので、変更履歴を読んで手で 1 つずつ上げ、PR は閉じる。
+- 依存の更新は Dependabot が毎週で、minor と patch は CI が通ると自動でマージされる（コミットの決まりの例外は docs/RELEASING.md の「Dependabot の PR」）。メジャー更新は `-review` で終わるグループの確認用の PR（自動ではマージされない）として届くので、変更履歴を読んで手で 1 つずつ上げ、PR は閉じる。字形を作る harfrust だけは、patch 版の更新でも `cargo-shaper-review` グループの確認用の PR になり、セキュリティの更新の PR も自動ではマージされない。
 - 生成物には触らない。`target/`・`.tools/` は Git に入れない。
 - `scripts/landing/shared/` は hayate-shared の `landing/` の写しなので、手で直さず、元で直して置き直す。
 

@@ -11,6 +11,10 @@ updates:
   # 名前が `-review` で終わるグループは確認の要るプルリクエストで、dependabot-auto-merge.yml は
   # 自動でマージしない。人が変更履歴と破壊的変更を読み、作業ブランチで 1 つずつ上げて、
   # プルリクエストは閉じる (CONTRIBUTING.md の「依存の更新」)。
+  #
+  # 字形を作る harfrust だけは、patch の更新でも `cargo-shaper-review` グループに入れて、自動では
+  # マージしない。セキュリティの更新の PR はグループに入らないので、harfrust を上げる PR は
+  # dependabot-auto-merge.yml が名前とコミットの本文から見分けて、同じように見送る。
   - package-ecosystem: cargo
     directory: /
     schedule:
@@ -25,6 +29,12 @@ updates:
       include: scope
     open-pull-requests-limit: 3
     groups:
+      # 字形を作る harfrust は、patch の更新でも字形の並びが変わりうる。
+      # このグループは常に人が見る（tests/golden の字形の記録を照らす。CONTRIBUTING.md）。
+      # 先に書いたグループが優先されるので、ほかのグループより前に置く。
+      cargo-shaper-review:
+        patterns:
+          - harfrust
       cargo:
         patterns:
           - '*'

@@ -23,7 +23,10 @@ use unicode_script::Script;
 mod tables;
 
 /// 代わりの字体の表を持つ OS。
+///
+/// 動いている OS の分しか作らないが、ほかの OS の表も、どの OS のテストでも照らせるように持つ。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum Os {
     Unix,
     Windows,
@@ -87,7 +90,7 @@ struct MatchKey {
 }
 
 impl MatchKey {
-    fn new(request: &Request<'_>, face: &FaceInfo, db: &Database) -> Self {
+    fn new(request: &Request<'_>, face: &FaceInfo, db: &Database, axes: &mut AxisCache) -> Self {
         let weight_diff = request.weight.0.abs_diff(face.weight.0);
         let style_diff = match (request.style, face.style) {
             (Style::Normal, Style::Normal)
@@ -109,7 +112,7 @@ impl MatchKey {
             stretch: face.stretch.to_number(),
             id: face.id,
             variable_weight_match: weight_diff != 0
-                && weight_axis_includes(db, face.id, request.weight.0),
+                && weight_axis_includes(db, axes, face.id, request.weight.0),
         }
     }
 
@@ -119,22 +122,29 @@ impl MatchKey {
     }
 }
 
+/// 面ごとの太さの軸の範囲（字体のファイルを開いて読むので、1 度だけ調べて覚える）。
+type AxisCache = HashMap<ID, Option<(f32, f32)>>;
+
 /// 面に太さの軸があり、その範囲が `weight` を含むか。
-fn weight_axis_includes(db: &Database, id: ID, weight: u16) -> bool {
+fn weight_axis_includes(db: &Database, axes: &mut AxisCache, id: ID, weight: u16) -> bool {
     use skrifa::MetadataProvider;
-    db.with_face_data(id, |data, index| {
-        let font = skrifa::FontRef::from_index(data, index).ok()?;
-        let axis = font.axes().get_by_tag(skrifa::Tag::new(b"wght"))?;
-        let w = f32::from(weight);
-        Some(w >= axis.min_value() && w <= axis.max_value())
-    }) == Some(Some(true))
+    let axis = *axes.entry(id).or_insert_with(|| {
+        db.with_face_data(id, |data, index| {
+            let font = skrifa::FontRef::from_index(data, index).ok()?;
+            let axis = font.axes().get_by_tag(skrifa::Tag::new(b"wght"))?;
+            Some((axis.min_value(), axis.max_value()))
+        })
+        .flatten()
+    });
+    let w = f32::from(weight);
+    axis.is_some_and(|(low, high)| w >= low && w <= high)
 }
 
 /// 全部の面を指定に近い順に並べる。`query` が選ぶ 1 つは先頭に動かす。
-fn match_keys(db: &Database, request: &Request<'_>) -> Vec<MatchKey> {
+fn match_keys(db: &Database, axes: &mut AxisCache, request: &Request<'_>) -> Vec<MatchKey> {
     let mut keys: Vec<MatchKey> = db
         .faces()
-        .map(|face| MatchKey::new(request, face, db))
+        .map(|face| MatchKey::new(request, face, db, axes))
         .collect();
     keys.sort();
     let query = Query {
@@ -148,7 +158,7 @@ fn match_keys(db: &Database, request: &Request<'_>) -> Vec<MatchKey> {
             let key = keys.remove(i);
             keys.insert(0, key);
         } else if let Some(face) = db.face(id) {
-            keys.insert(0, MatchKey::new(request, face, db));
+            keys.insert(0, MatchKey::new(request, face, db, axes));
         }
     }
     keys
@@ -177,14 +187,16 @@ struct MonoKey {
 /// 指定ごとに覚えておく、面の並べ方と、家族ごとの最初の面と、総当たりの残り。
 struct Matches {
     keys: Vec<MatchKey>,
-    /// 家族名ごとの、条件に合う最初の面（太さが同じか、可変の軸が含む面）。
-    first: HashMap<String, Option<ID>>,
+    /// 家族名ごとの、条件に合う面（太さが同じか、可変の軸が含む面）の全部。使う側は、読み込める
+    /// 最初の面を使う（最初の面が読み込めないときは、同じ家族の次の面）。
+    first: HashMap<String, Vec<ID>>,
     /// 残りの全部の面（禁じる家族を持つ面を除く）。
     tail: Arc<[ID]>,
     /// 指定の家族の面（太さが同じ最初の面）。等幅でない指定の先頭に置く。
     default: Option<MatchKey>,
-    /// 文字種の組ごとの、先頭の並び（等幅でない指定だけ。語によらない）。覚える数に上限がある。
-    heads: HashMap<Vec<Script>, Arc<[ID]>>,
+    /// 文字種の組ごとの、先頭の並び（語によらない。等幅の指定は、語が空でないときだけ）。覚える数に
+    /// 上限がある。
+    heads: HashMap<Vec<Script>, Arc<Vec<Vec<ID>>>>,
 }
 
 /// 覚えておく先頭の並びの数の上限（指定ごと）。
@@ -192,18 +204,26 @@ const HEADS_LIMIT: usize = 64;
 
 /// 候補の並び。先頭の並びと、残りの全部の面（覚えたものを共有する）。
 pub(crate) struct Order {
-    head: Arc<[ID]>,
+    /// 先頭の並び。1 つの組は、同じ家族の面で、読み込める最初の 1 つだけを使う。
+    head: Arc<Vec<Vec<ID>>>,
     tail: Arc<[ID]>,
 }
 
 impl Order {
-    /// 使う順の面。
-    pub(crate) fn iter(&self) -> impl Iterator<Item = ID> + '_ {
-        self.head.iter().chain(self.tail.iter()).copied()
+    /// 使う順の面の組。組の中は、使う順（最初に読み込めたものを使い、残りは飛ばす）。
+    pub(crate) fn groups(&self) -> impl Iterator<Item = &[ID]> + '_ {
+        self.head
+            .iter()
+            .map(Vec::as_slice)
+            .chain(self.tail.chunks(1))
     }
 
+    /// どの面も読み込める前提の並び（組の最初の面だけ）。テストで控えと照らすのに使う。
+    #[cfg(test)]
     pub(crate) fn to_vec(&self) -> Vec<ID> {
-        self.iter().collect()
+        self.groups()
+            .filter_map(|group| group.first().copied())
+            .collect()
     }
 }
 
@@ -211,6 +231,10 @@ impl Order {
 #[derive(Default)]
 pub(crate) struct MatchCache {
     entries: HashMap<String, Matches>,
+    /// 面ごとの太さの軸の範囲。
+    axes: AxisCache,
+    /// 前に引いた指定（同じ指定が続くとき、鍵を組み立て直さない）。
+    last: Option<LastRequest>,
     /// 指定の鍵を組み立てる場所（毎回確保しない）。
     key: String,
 }
@@ -222,6 +246,70 @@ impl MatchCache {
     /// 字体の一覧が変わったとき（面を足した・外した）に呼ぶ。
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
+        self.axes.clear();
+        self.last = None;
+    }
+}
+
+/// 前に引いた指定の控え。`Request` と同じ内容を持ち、確保せずに比べられる。
+struct LastRequest {
+    os: Os,
+    extra_forbidden: Vec<String>,
+    family: OwnedFamily,
+    weight: Weight,
+    stretch: Stretch,
+    style: Style,
+}
+
+enum OwnedFamily {
+    Name(String),
+    /// 総称の家族（名前を持たないもの）の種類。
+    Generic(u8),
+}
+
+/// 総称の家族の種類（名前の家族は `None`）。
+fn generic_code(family: Family<'_>) -> Option<u8> {
+    match family {
+        Family::Name(_) => None,
+        Family::Serif => Some(0),
+        Family::SansSerif => Some(1),
+        Family::Cursive => Some(2),
+        Family::Fantasy => Some(3),
+        Family::Monospace => Some(4),
+    }
+}
+
+impl LastRequest {
+    fn of(os: Os, extra_forbidden: &[&str], request: &Request<'_>) -> Self {
+        Self {
+            os,
+            extra_forbidden: extra_forbidden.iter().map(|s| (*s).to_string()).collect(),
+            family: match (request.family, generic_code(request.family)) {
+                (Family::Name(name), _) => OwnedFamily::Name(name.to_string()),
+                (_, code) => OwnedFamily::Generic(code.unwrap_or(0)),
+            },
+            weight: request.weight,
+            stretch: request.stretch,
+            style: request.style,
+        }
+    }
+
+    fn is(&self, os: Os, extra_forbidden: &[&str], request: &Request<'_>) -> bool {
+        self.os == os
+            && self.weight == request.weight
+            && self.stretch == request.stretch
+            && self.style == request.style
+            && self.extra_forbidden.len() == extra_forbidden.len()
+            && self
+                .extra_forbidden
+                .iter()
+                .zip(extra_forbidden)
+                .all(|(a, b)| a == b)
+            && match (&self.family, request.family) {
+                (OwnedFamily::Name(a), Family::Name(b)) => a == b,
+                (OwnedFamily::Generic(a), other) => generic_code(other) == Some(*a),
+                _ => false,
+            }
     }
 }
 
@@ -246,6 +334,8 @@ fn request_key(out: &mut String, os: Os, extra_forbidden: &[&str], request: &Req
 /// あるときなど）ので、重ねずに使うかは呼ぶ側が決める。
 ///
 /// `extra_forbidden` は、OS の表の禁じる家族に足して、最後の総当たりが選ばない家族（本の字体の印）。
+/// 覚えない道なので、覚える道（`candidates_cached`）と並びが同じことを、テストで照らすのに使う。
+#[cfg(test)]
 pub(crate) fn candidates(
     db: &Database,
     os: Os,
@@ -283,9 +373,16 @@ pub(crate) fn candidates_cached(
     if cache.entries.len() >= MATCH_CACHE_LIMIT {
         cache.entries.clear();
     }
-    request_key(&mut cache.key, os, extra_forbidden, request);
+    if !cache
+        .last
+        .as_ref()
+        .is_some_and(|last| last.is(os, extra_forbidden, request))
+    {
+        request_key(&mut cache.key, os, extra_forbidden, request);
+        cache.last = Some(LastRequest::of(os, extra_forbidden, request));
+    }
     if !cache.entries.contains_key(cache.key.as_str()) {
-        let keys = match_keys(db, request);
+        let keys = match_keys(db, &mut cache.axes, request);
         let forbidden: Vec<&&str> = os.forbidden().iter().chain(extra_forbidden).collect();
         let tail: Arc<[ID]> = keys
             .iter()
@@ -313,10 +410,13 @@ pub(crate) fn candidates_cached(
             },
         );
     }
-    let matches = cache
-        .entries
-        .get_mut(cache.key.as_str())
-        .expect("入れたばかり");
+    let Some(matches) = cache.entries.get_mut(cache.key.as_str()) else {
+        // 入れたばかりなので、ここへは来ない。
+        return Order {
+            head: Arc::new(Vec::new()),
+            tail: Arc::from(Vec::new()),
+        };
+    };
     let is_mono = request.family == Family::Monospace;
     let Matches {
         keys,
@@ -325,7 +425,9 @@ pub(crate) fn candidates_cached(
         default,
         heads,
     } = matches;
-    if !is_mono {
+    // 先頭の並びは語によらない。ただし等幅の指定は、語が空のときだけ並びが違う（既定の面だけ）。
+    let cacheable = !is_mono || !word.is_empty();
+    if cacheable {
         if let Some(head) = heads.get(scripts) {
             return Order {
                 head: Arc::clone(head),
@@ -334,11 +436,11 @@ pub(crate) fn candidates_cached(
         }
     }
     let default = *default;
-    let mut out = Vec::new();
+    let mut out: Vec<Vec<ID>> = Vec::new();
 
     // 指定の家族。
     if !is_mono {
-        out.extend(default.map(|key| key.id));
+        out.extend(default.map(|key| vec![key.id]));
     } else {
         let word_chars = word.chars().count();
         let mut buffer = BTreeSet::new();
@@ -346,7 +448,7 @@ pub(crate) fn candidates_cached(
         let mut done = false;
         if let Some(key) = default {
             if word_chars == 0 {
-                out.push(key.id);
+                out.push(vec![key.id]);
                 done = true;
             } else {
                 buffer.insert(MonoKey {
@@ -368,29 +470,35 @@ pub(crate) fn candidates_cached(
                     });
                 }
             }
-            out.extend(buffer.into_iter().map(|key| key.id));
+            out.extend(buffer.into_iter().map(|key| vec![key.id]));
         }
     }
 
-    // 文字種ごとの表と、共通の表。家族ごとに、条件に合う最初の面だけを使う。
-    let mut first_of = |family: &str| -> Option<ID> {
+    // 文字種ごとの表と、共通の表。家族ごとに、条件に合う面（読み込める最初の 1 つを使う）。
+    let mut faces_of = |family: &str| -> Vec<ID> {
         if let Some(found) = first.get(family) {
-            return *found;
+            return found.clone();
         }
-        let found = first_with_family(db, keys, family);
-        first.insert(family.to_string(), found);
+        let found = faces_with_family(db, keys, family);
+        first.insert(family.to_string(), found.clone());
         found
     };
     for &script in scripts {
         for family in os.script(script, locale) {
-            out.extend(first_of(family));
+            let faces = faces_of(family);
+            if !faces.is_empty() {
+                out.push(faces);
+            }
         }
     }
     for family in os.common() {
-        out.extend(first_of(family));
+        let faces = faces_of(family);
+        if !faces.is_empty() {
+            out.push(faces);
+        }
     }
-    let head: Arc<[ID]> = out.into();
-    if !is_mono {
+    let head = Arc::new(out);
+    if cacheable {
         if heads.len() >= HEADS_LIMIT {
             heads.clear();
         }
@@ -402,11 +510,13 @@ pub(crate) fn candidates_cached(
     }
 }
 
-fn first_with_family(db: &Database, keys: &[MatchKey], family: &str) -> Option<ID> {
+/// 家族の面のうち、条件（太さが同じか、可変の軸が含む）に合うもの全部（一覧の順）。
+fn faces_with_family(db: &Database, keys: &[MatchKey], family: &str) -> Vec<ID> {
     keys.iter()
         .filter(|key| key.matches_weight(false))
-        .find(|key| face_has_family(db, key.id, family))
+        .filter(|key| face_has_family(db, key.id, family))
         .map(|key| key.id)
+        .collect()
 }
 
 #[cfg(test)]

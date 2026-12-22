@@ -296,19 +296,47 @@ mod tests {
     #[test]
     fn the_shaping_equals_the_recorded_shaping_of_cosmic_text() {
         let inputs = corpus();
+        let mut fs = engine_fonts();
+        // 控えを意図して変えるとき（harfrust を上げた、テスト用の字体や `test_faces` の一覧を変えた）は、
+        // `HAYATE_UPDATE_GOLDEN=1 cargo test ... the_shaping_equals` で控えを書き直す。書き直した差分を
+        // 見て、変わった入力が意図したものだけであることを確かめてから、コミットする。
+        if std::env::var_os("HAYATE_UPDATE_GOLDEN").is_some() {
+            let mut text = String::new();
+            for (i, input) in inputs.iter().enumerate() {
+                text.push_str(&format!(
+                    "{i}\t{}\t{:016x}\n",
+                    input.class,
+                    fnv(&shape(&mut fs, input))
+                ));
+            }
+            let path = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/golden/shaping-corpus.tsv"
+            );
+            std::fs::write(path, text).expect("控えを書く");
+            return;
+        }
         let lines: Vec<&str> = GOLDEN.lines().collect();
         assert_eq!(lines.len(), inputs.len());
-        let mut fs = engine_fonts();
         let mut wrong = Vec::new();
+        let mut detail = String::new();
         for (i, (input, line)) in inputs.iter().zip(&lines).enumerate() {
-            let expected = format!("{i}\t{}\t{:016x}", input.class, fnv(&shape(&mut fs, input)));
+            let records = shape(&mut fs, input);
+            let expected = format!("{i}\t{}\t{:016x}", input.class, fnv(&records));
             if expected != *line {
                 wrong.push(format!("{}: {expected} / {line}", input.describe()));
+                // 落ちた入力の字形の列（先頭の 3 つの入力）。何が変わったかを見るため。
+                if wrong.len() <= 3 {
+                    detail.push_str(&format!("{}\n", input.describe()));
+                    for record in &records {
+                        detail.push_str(&format!("    {record:?}\n"));
+                    }
+                }
             }
         }
         assert!(
             wrong.is_empty(),
-            "{} {:#?}",
+            "{} 件が控えと違う（意図した変更なら HAYATE_UPDATE_GOLDEN=1 で控えを書き直す）{:#?}\n{detail}",
             wrong.len(),
             &wrong[..wrong.len().min(10)]
         );
@@ -356,6 +384,76 @@ mod tests {
             .map(|g| g.char_offset)
             .collect();
         assert_eq!(offsets, vec![0, 2, 5]);
+    }
+
+    /// 等幅の指定（`font_order` の等幅の道）を通す入力。総称の `monospace` が指す家族の、指定の太さの
+    /// 面で組まれ、その面に無い字（アラビア文字）は次の面に回る。
+    #[test]
+    fn the_monospace_request_takes_the_monospace_face_of_its_weight() {
+        let mut db = fontdb::Database::new();
+        crate::test_faces::install(&mut db);
+        db.set_monospace_family("Noto Sans Mono");
+        let mut fs = crate::fonts::new_font_system("ja".to_string(), db);
+        for (text, weight, face) in [
+            ("abc 123", 400, "Noto Sans Mono/400"),
+            ("fn main() {}", 700, "Noto Sans Mono/700"),
+            ("見る abc", 400, "Noto Sans Mono/400"),
+        ] {
+            let input = Input {
+                class: "mono",
+                text: text.to_string(),
+                weight,
+                italic: false,
+                stretch: 100.0,
+                vertical: false,
+                features: Vec::new(),
+                size: 18.0,
+            };
+            let glyphs = {
+                let mut shaper = Shaper::new(&mut fs);
+                shaper.shape(
+                    &input.text,
+                    input.size,
+                    false,
+                    &input.style(FamilyChoice::Monospace),
+                    0,
+                )
+            };
+            let records = records(&fs, &glyphs);
+            assert!(!records.is_empty(), "{text:?}");
+            for record in &records {
+                assert!(record.face.starts_with(face), "{text:?} {record:?}");
+                assert_ne!(record.glyph_id, 0, "{text:?} {record:?}");
+            }
+        }
+        // 等幅の面に無い字（アラビア文字）は、次の面（アラビア文字の面）で組まれる。
+        let glyphs = {
+            let mut shaper = Shaper::new(&mut fs);
+            shaper.shape(
+                "\u{628}",
+                18.0,
+                false,
+                &Input {
+                    class: "mono",
+                    text: String::new(),
+                    weight: 400,
+                    italic: false,
+                    stretch: 100.0,
+                    vertical: false,
+                    features: Vec::new(),
+                    size: 18.0,
+                }
+                .style(FamilyChoice::Monospace),
+                0,
+            )
+        };
+        let records = records(&fs, &glyphs);
+        assert!(
+            records
+                .iter()
+                .all(|r| r.face.starts_with("Noto Sans Arabic")),
+            "{records:?}"
+        );
     }
 
     #[test]

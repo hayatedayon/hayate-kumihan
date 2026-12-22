@@ -925,6 +925,14 @@ fn cut_warning(chapter_index: usize, cut: Option<layout::LayoutCeiling>) -> Opti
              the chapter is laid out"
             ),
         ),
+        layout::LayoutCeiling::GlyphAllowance(n) => (
+            Limit::GlyphAllowance,
+            format!(
+                "chapter {chapter_index} used up the allowance for glyphs that a font makes beyond \
+             one per character ({n} glyphs): a font that makes more was set aside for the words \
+             that came after, and the text is laid out in full"
+            ),
+        ),
     };
     Some(LayoutWarning {
         kind: LayoutWarningKind::LimitReached(limit),

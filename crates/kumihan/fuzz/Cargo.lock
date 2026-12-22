@@ -554,6 +554,8 @@ dependencies = [
  "sys-locale",
  "unicode-bidi",
  "unicode-linebreak",
+ "unicode-normalization",
+ "unicode-properties",
  "unicode-script",
  "wuff",
  "zip",

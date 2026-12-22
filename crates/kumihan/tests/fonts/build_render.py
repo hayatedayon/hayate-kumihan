@@ -39,6 +39,21 @@
                           glyph past the limit is refused and that a PNG that many glyphs share is
                           decoded once.
 
+  HayateTestBomb.ttf      U+3042 only, and a `ccmp` feature that turns it into 65,536 glyphs (four stacked
+                          lookups of 16 each). Made to test that the number of glyphs is bounded.
+  HayateTestBombVar.ttf   The same font with a `wght` axis (100 to 900) and no variation data. Made to test that
+                          what is remembered about a font that makes too many glyphs does not depend on the weight.
+  HayateTestBombSmall.ttf U+3042 only, and a `ccmp` feature that turns it into 30 glyphs (under the limit of one word).
+                          Made to test that the glyphs of a whole chapter are bounded.
+  HayateTestBang.ttf      U+0021 and U+0020, and a `ccmp` feature that turns U+0021 into 256 glyphs. Made to test that
+                          a long word is not shaped in one piece.
+  HayateTestIndic.ttf     The smallest set of Thai, Lao, Devanagari, Khmer and Myanmar characters for which the shaper
+                          reorders, decomposes (SARA AM) or joins, a glyph of its own width for each, and the `GSUB`
+                          for a conjunct, a half form, a reph, a subscript and a kinzi. Made to test that these
+                          scripts shape as before and that a long word is cut where none of them is broken.
+  HayateTestIvs.ttf       The test glyphs and one pair of a `cmap` subtable of format 14: U+543E and the
+                          variation selector U+E0100 have the glyph of U+8F29.
+
   HayateTestCbdtWide.ttf   A `CBLC` of 40 strikes that all point to one array of 1000 index subtable
                           records, of which only the last covers the glyphs (all but 0), in an index
                           format 5 that lists 1000 glyph numbers (all 0xFFFF). No glyph is found, and
@@ -51,8 +66,8 @@ the family name, the glyph set and the tables below differ.
 The fonts are written to a temporary folder first and moved to the output folder at the end.
 A font that is already in the output folder is never overwritten: the script stops before it
 builds anything. Name the fonts to build (color, variable, bitmap, cbdt, hinted, bitmap-dupe,
-cbdt-ihdr, cbdt-depth, cbdt-index, bitmap-png, bitmap-big, cbdt-wide, cff, collection) to build only
-those; without names it builds all fourteen.
+cbdt-ihdr, cbdt-depth, cbdt-index, bitmap-png, bitmap-big, cbdt-wide, cff, collection, bomb, bomb-variable, bomb-small, bang, ivs, indic) to
+build only those; without names it builds all twenty.
 
 fontTools 4.61.1 built the fonts in the repository (a rebuild does not give the same bytes:
 fontTools writes the time into `head`; the tests compare pixels, not bytes).
@@ -60,7 +75,7 @@ fontTools writes the time into `head`; the tests compare pixels, not bytes).
 Usage (needs fontTools):
   python3 -I build_render.py HayateTestSerif.ttf OUTDIR [color] [variable] [bitmap] [cbdt] [hinted]
                           [bitmap-dupe] [cbdt-ihdr] [cbdt-depth] [cbdt-index] [bitmap-png]
-                          [bitmap-big] [cbdt-wide] [cff] [collection]
+                          [bitmap-big] [cbdt-wide] [cff] [collection] [bomb] [bomb-variable] [bomb-small] [bang] [ivs] [indic]
 """
 import copy
 import os
@@ -96,6 +111,12 @@ NAMES = {
     "cbdt-wide": "HayateTestCbdtWide.ttf",
     "cff": "HayateTestCff.otf",
     "collection": "HayateTestCollection.ttc",
+    "bomb": "HayateTestBomb.ttf",
+    "bomb-variable": "HayateTestBombVar.ttf",
+    "bomb-small": "HayateTestBombSmall.ttf",
+    "bang": "HayateTestBang.ttf",
+    "ivs": "HayateTestIvs.ttf",
+    "indic": "HayateTestIndic.ttf",
 }
 wanted = sys.argv[3:] or list(NAMES)
 for name in wanted:
@@ -628,6 +649,158 @@ def collection():
     ttc.save(os.path.join(outdir, "HayateTestCollection.ttc"))
 
 
+def bomb():
+    """One character (U+3042) that four stacked `ccmp` lookups turn into 16 x 16 x 16 x 16 glyphs.
+
+    The shaper stops at 65,536 glyphs for one run, so one character of this font makes that many,
+    and a paragraph of them makes far more than a book may hold. Made to test that the number of
+    glyphs a text makes is bounded; no book needs it."""
+    from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
+
+    font = cut("\u3042")
+    glyph = font.getBestCmap()[0x3042]
+    fea = "languagesystem DFLT dflt;\nlanguagesystem kana dflt;\n"
+    for i in range(4):
+        fea += "lookup l%d { sub %s by %s; } l%d;\n" % (i, glyph, " ".join([glyph] * 16), i)
+    fea += "feature ccmp {\n" + "".join(" lookup l%d;\n" % i for i in range(4)) + "} ccmp;\n"
+    addOpenTypeFeaturesFromString(font, fea)
+    rename(font, "HayateTestBomb")
+    font.save(os.path.join(outdir, "HayateTestBomb.ttf"))
+
+
+def bomb_small():
+    """One character (U+3042) that two stacked `ccmp` lookups turn into 6 x 5 = 30 glyphs: under the
+    limit of one word (8 glyphs a character and 32 more), so every word is accepted, and a text made of
+    it makes thirty times as many glyphs as characters. Made to test that the glyphs of a whole chapter
+    (ruby, tate-chu-yoko and all) are bounded."""
+    from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
+
+    font = cut("\u3042")
+    glyph = font.getBestCmap()[0x3042]
+    fea = "languagesystem DFLT dflt;\nlanguagesystem kana dflt;\n"
+    fea += "lookup l0 { sub %s by %s; } l0;\n" % (glyph, " ".join([glyph] * 6))
+    fea += "lookup l1 { sub %s by %s; } l1;\n" % (glyph, " ".join([glyph] * 5))
+    fea += "feature ccmp {\n lookup l0;\n lookup l1;\n} ccmp;\n"
+    addOpenTypeFeaturesFromString(font, fea)
+    rename(font, "HayateTestBombSmall")
+    font.save(os.path.join(outdir, "HayateTestBombSmall.ttf"))
+
+
+def bang():
+    """U+0021 and U+0020, and a `ccmp` feature that turns U+0021 into 16 x 16 = 256 glyphs.
+
+    A word is cut only before and after what the line-breaking rules allow, and no rule allows a cut
+    before `!`, so a long run of `!` (with or without spaces) is one word, and the shaper makes 256
+    glyphs of each character. Made to test that the shaper does not take a long word in one piece, so
+    what it allocates for one call stays bounded."""
+    from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
+
+    font = cut("! ")
+    glyph = font.getBestCmap()[0x21]
+    fea = "languagesystem DFLT dflt;\nlanguagesystem latn dflt;\n"
+    for i in range(2):
+        fea += "lookup l%d { sub %s by %s; } l%d;\n" % (i, glyph, " ".join([glyph] * 16), i)
+    fea += "feature ccmp {\n lookup l0;\n lookup l1;\n} ccmp;\n"
+    addOpenTypeFeaturesFromString(font, fea)
+    rename(font, "HayateTestBang")
+    font.save(os.path.join(outdir, "HayateTestBang.ttf"))
+
+
+def bomb_variable():
+    """The same font as `bomb`, with a `wght` axis (100 to 900) and no variation data. A request for
+    a different weight makes a different face of the same font, so a test can check that what is
+    remembered about a font that makes too many glyphs does not depend on the weight."""
+    from fontTools.ttLib import newTable
+    from fontTools.ttLib.tables._f_v_a_r import Axis
+
+    bomb()
+    path = os.path.join(outdir, "HayateTestBomb.ttf")
+    font = TTFont(path)
+    os.remove(path)
+    axis = Axis()
+    axis.axisTag = "wght"
+    axis.minValue, axis.defaultValue, axis.maxValue = 100, 400, 900
+    axis.axisNameID = 256
+    font["name"].setName("Weight", 256, 3, 1, 0x409)
+    fvar = newTable("fvar")
+    fvar.axes = [axis]
+    fvar.instances = []
+    font["fvar"] = fvar
+    rename(font, "HayateTestBombVar")
+    font.save(os.path.join(outdir, "HayateTestBombVar.ttf"))
+
+
+def ivs():
+    """U+543E followed by the variation selector U+E0100 has the glyph of U+8F29 (a different glyph
+    from the one of U+543E on its own): one pair of a `cmap` subtable of format 14."""
+    from fontTools.ttLib.tables._c_m_a_p import CmapSubtable
+
+    font = cut(TEXT)
+    cmap = font.getBestCmap()
+    table = CmapSubtable.newSubtable(14)
+    table.platformID, table.platEncID, table.language = 0, 5, 0
+    table.cmap = {}
+    table.uvsDict = {0xE0100: [(0x543E, cmap[0x8F29])]}
+    font["cmap"].tables.append(table)
+    rename(font, "HayateTestIvs")
+    font.save(os.path.join(outdir, "HayateTestIvs.ttf"))
+
+
+def indic():
+    """The smallest set of characters for which the shaper reorders, decomposes or joins in Thai, Lao,
+    Devanagari, Khmer and Myanmar, each with a glyph of its own width (so a test can tell glyphs
+    apart by their advance), and the `GSUB` that makes a conjunct, a reph, a subscript or a kinzi.
+
+    Thai/Lao: a consonant, a tone mark, SARA AM (which the shaper splits into a nikhahit and SARA AA and
+    moves the nikhahit before the tone mark), and the marks around them. Devanagari: consonants, the
+    virama (`akhn` makes KSSA, `half` a half form, `rphf` a reph), the vowel sign I (which moves before
+    its consonant). Khmer: the coeng (`blwf` makes a subscript RO) and the vowel sign E (before its
+    consonant). Myanmar: the medial RA (before its consonant) and the kinzi (`rphf`). Made to test that
+    a long word is cut where none of these is broken, and that these scripts shape as they did before the
+    shaper was replaced; no book needs it."""
+    import copy
+
+    from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
+    from fontTools.ttLib.tables._c_m_a_p import CmapSubtable
+
+    font = cut("A ")
+    base = font["glyf"]["A"]
+    chars = [
+        0x0E01, 0x0E02, 0x0E32, 0x0E33, 0x0E34, 0x0E40, 0x0E48, 0x0E4D,
+        0x0E81, 0x0EB2, 0x0EB3, 0x0EB4, 0x0EC9, 0x0ECD,
+        0x0915, 0x0937, 0x0930, 0x092F, 0x093E, 0x093F, 0x094D, 0x093C, 0x0902,
+        0x1780, 0x179A, 0x17D2, 0x17C1, 0x17B6, 0x17C6,
+        0x1000, 0x1004, 0x103A, 0x1039, 0x103B, 0x103C, 0x102D, 0x1031,
+        0x200C, 0x200D,
+    ]
+    extra = ["ksha", "ka_half", "reph", "ro_sub", "kinzi"]
+    names = {c: "ind%04X" % c for c in chars}
+    new = list(names.values()) + extra
+    order = font.getGlyphOrder() + new
+    font.setGlyphOrder(order)
+    for i, name in enumerate(new):
+        font["glyf"][name] = copy.deepcopy(base)
+        font["hmtx"].metrics[name] = (400 + 7 * i, 0)
+        if "vmtx" in font:
+            font["vmtx"].metrics[name] = (1000, 0)
+    font["maxp"].numGlyphs = len(order)
+    wide = CmapSubtable.newSubtable(12)
+    wide.platformID, wide.platEncID, wide.language = 3, 10, 0
+    wide.cmap = dict(font.getBestCmap())
+    wide.cmap.update({c: n for c, n in names.items()})
+    font["cmap"].tables = [wide]
+    fea = "languagesystem DFLT dflt;\n"
+    for tag in ("deva", "dev2", "khmr", "mym2", "thai", "lao "):
+        fea += "languagesystem %s dflt;\n" % tag
+    fea += "feature akhn { sub ind0915 ind094D ind0937 by ksha; } akhn;\n"
+    fea += "feature half { sub ind0915 ind094D by ka_half; } half;\n"
+    fea += "feature rphf { sub ind0930 ind094D by reph; sub ind1004 ind103A ind1039 by kinzi; } rphf;\n"
+    fea += "feature blwf { sub ind17D2 ind179A by ro_sub; } blwf;\n"
+    addOpenTypeFeaturesFromString(font, fea)
+    rename(font, "HayateTestIndic")
+    font.save(os.path.join(outdir, "HayateTestIndic.ttf"))
+
+
 BUILDERS = {
     "color": color,
     "variable": variable,
@@ -643,6 +816,12 @@ BUILDERS = {
     "cbdt-wide": cbdt_wide,
     "cff": cff,
     "collection": collection,
+    "bomb": bomb,
+    "bomb-variable": bomb_variable,
+    "bomb-small": bomb_small,
+    "bang": bang,
+    "ivs": ivs,
+    "indic": indic,
 }
 try:
     for name in wanted:

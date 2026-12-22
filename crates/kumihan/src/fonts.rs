@@ -18,7 +18,7 @@ mod cblc;
 mod color_bitmap;
 mod system;
 
-pub(crate) use system::{map_font_file, system_locale_and_db, Face, Font, FontSystem};
+pub(crate) use system::{system_locale_and_db, Face, Font, FontSystem};
 
 use crate::cache::KeyWriter;
 use crate::display::GlyphPlacement;
@@ -687,10 +687,15 @@ fn scaler<'a>(
         .size(f32::from_bits(key.size_bits))
         .hint(!key.flags.contains(GlyphFlags::DISABLE_HINTING));
     if let Some(axis) = font.variations().find_by_tag(wght) {
-        builder = builder.normalized_coords(font.variations().normalized_coords([(
-            wght,
-            f32::from(key.weight).clamp(axis.min_value(), axis.max_value()),
-        )]));
+        builder = builder.normalized_coords(
+            font.variations().normalized_coords([(
+                wght,
+                // 細工された字体は、軸の最小が最大より大きいことがある（`clamp` は、そのときパニックする）。
+                f32::from(key.weight)
+                    .max(axis.min_value())
+                    .min(axis.max_value()),
+            )]),
+        );
     }
     builder.build()
 }
@@ -1241,17 +1246,15 @@ impl Fonts {
     /// outlines itself instead of asking for [`Fonts::glyph_image`].
     ///
     /// Returns `None` when the font is not in these `Fonts`, or when its
-    /// file can no longer be read (a system font that was uninstalled).
+    /// file could not be read the first time it was needed (a system font
+    /// that was uninstalled). The file is read once and shared, so a file
+    /// that becomes unreadable later does not change the answer while these
+    /// `Fonts` live.
     pub fn font_data(&self, id: FontId) -> Option<FontData> {
-        use fontdb::Source;
-        let state = self.lock();
-        let face = state.system.db().face(id.0)?;
-        let face_index = face.index;
-        let bytes: Arc<dyn AsRef<[u8]> + Send + Sync> = match &face.source {
-            Source::Binary(data) => Arc::clone(data),
-            Source::SharedFile(_, data) => Arc::clone(data),
-            Source::File(path) => Arc::new(std::fs::read(path).ok()?),
-        };
+        let mut state = self.lock();
+        // 一度使った面は、同じ写し（mmap）を返す。ファイルを毎回読み直さない。
+        let font = state.system.get_font(id.0)?;
+        let (bytes, face_index) = (font.shared(), font.index());
         Some(FontData { bytes, face_index })
     }
 }
@@ -1268,15 +1271,10 @@ mod tests {
 
     #[test]
     fn glyph_flags_keep_the_bit_values() {
-        assert_eq!(
-            GlyphFlags::FAKE_ITALIC.bits(),
-            GlyphFlags::FAKE_ITALIC.bits()
-        );
-        assert_eq!(
-            GlyphFlags::DISABLE_HINTING.bits(),
-            GlyphFlags::DISABLE_HINTING.bits()
-        );
-        assert_eq!(GlyphFlags::PIXEL_FONT.bits(), GlyphFlags::PIXEL_FONT.bits());
+        // 旗の値は、字形の画像の鍵と公開の `bits()` に出るので、数で固定する。
+        assert_eq!(GlyphFlags::FAKE_ITALIC.bits(), 1);
+        assert_eq!(GlyphFlags::DISABLE_HINTING.bits(), 2);
+        assert_eq!(GlyphFlags::PIXEL_FONT.bits(), 4);
         let both = GlyphFlags::from_bits_truncate(3);
         assert!(both.contains(GlyphFlags::FAKE_ITALIC));
         assert!(both.contains(GlyphFlags::DISABLE_HINTING));
@@ -1329,8 +1327,27 @@ mod tests {
         ));
         assert!(data.face_index() < 64);
         assert!(format!("{data:?}").contains("face_index"));
+        // 一度使った面は、呼ぶたびに同じ中身（ファイルの字体は同じ写し）を返す。読み直さない。
+        let again = fonts.font_data(glyph.font_id).expect("font data");
+        assert_eq!(data.bytes().as_ptr(), again.bytes().as_ptr());
         let unknown = FontId(fontdb::ID::dummy());
         assert!(fonts.font_data(unknown).is_none());
+    }
+
+    /// ファイルの字体は、1 度読んだ面を同じ写しで返す（`font_data` も、整形も同じ写しを通る）。
+    #[test]
+    fn a_font_file_is_mapped_once_and_shared() {
+        let path = std::env::temp_dir().join(format!("hayate-font-map-{}.ttf", std::process::id()));
+        std::fs::write(&path, include_bytes!("../tests/fonts/HayateTestSerif.ttf")).unwrap();
+        let mut db = fontdb::Database::new();
+        db.load_font_source(fontdb::Source::File(path.clone()));
+        let id = db.faces().next().expect("a face").id;
+        let mut system = FontSystem::new_with_locale_and_db("ja".to_string(), db);
+        let first = system.get_font(id).expect("loads");
+        let second = system.get_font(id).expect("loads");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.data().as_ptr(), (*second.shared()).as_ref().as_ptr());
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
