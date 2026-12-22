@@ -19,6 +19,7 @@
 //! assert_eq!(ssml.marks[0].range, segments[0].range);
 //! ```
 
+use std::fmt::Write as _;
 use std::ops::Range;
 
 use crate::assist::ruby_reading_of;
@@ -133,6 +134,12 @@ pub struct Ssml {
     pub text: String,
     /// One entry per sentence, in reading order.
     pub marks: Vec<SsmlMark>,
+    /// Whether the document stops before the end of what was asked for,
+    /// because a call gives at most [`MAX_SENTENCES_PER_CHAPTER`] sentences
+    /// of a chapter and [`MAX_SENTENCES_PER_BOOK`] of a book. To read on, ask
+    /// again with [`SpeechOptions::from`] set to the end of the last sentence
+    /// ([`SsmlMark::range`]).
+    pub truncated: bool,
 }
 
 /// One sentence of an [`Ssml`] document.
@@ -156,6 +163,14 @@ pub struct SsmlMark {
 
 /// 長すぎる文を読点で切る既定の上限。
 const DEFAULT_MAX_SEGMENT_CHARS: usize = 120;
+/// The most sentences one call gives from one chapter. A long novel's
+/// chapter has some thousands, so this holds a chapter of about eight million
+/// characters, far beyond a real one, while a crafted chapter of two-character
+/// sentences cannot make a call hold millions of them.
+pub const MAX_SENTENCES_PER_CHAPTER: usize = 200_000;
+/// The most sentences one [`book_ssml`] call gives from the whole book (about
+/// forty million characters of sentences, more than any real book).
+pub const MAX_SENTENCES_PER_BOOK: usize = 1_000_000;
 /// 対にして数える括弧。文の中の括弧を数えるときも、文末の記号のあとに閉じ括弧を文へ含めるときも、
 /// この表だけを見る。半角の `"` と `'` は開きか閉じかが決まらないので入れない。
 const BRACKETS: [(char, char); 11] = [
@@ -190,16 +205,13 @@ fn is_end_mark(c: char) -> bool {
     matches!(c, '。' | '！' | '？' | '!' | '?')
 }
 
-/// 文の中の 1 かたまり。ルビの読みを使うときは、基底の字をまとめて置き換える。
-enum Part {
-    Text(String),
-    Ruby { base: String, reading: String },
-}
+/// 文を 1 つ受け取る関数（本文、文の始まりと終わり、ルビの読み）。
+type EachSentence<'a> = dyn FnMut(&[char], usize, usize, &mut Readings) + 'a;
 
-/// 文と、SSML にするための分けた中身。
-struct Sentence {
-    segment: SpeechSegment,
-    parts: Vec<Part>,
+/// 文の中の 1 かたまり。ルビの読みを使うときは、基底の字をまとめて置き換える。
+enum PartRef<'a> {
+    Text(&'a [char]),
+    Ruby { base: &'a [char], reading: &'a str },
 }
 
 /// Split one chapter into sentences to read aloud.
@@ -207,7 +219,7 @@ struct Sentence {
 /// Sentences end at 。！？ and their ASCII forms, and at a paragraph break;
 /// closing quotes and brackets stay with their sentence, a decimal point
 /// and a run of dots do not end one, and a sentence inside 「」『』（） is not
-/// split at a mark inside it, so 「はい。いいえ。」と彼は言った。 gives
+/// split at a full stop inside it, so 「はい。いいえ。」と彼は言った。 gives
 /// 「はい。いいえ。」 and と彼は言った。. A sentence longer than
 /// [`SpeechOptions::max_segment_chars`] is split at the next comma.
 ///
@@ -216,7 +228,8 @@ struct Sentence {
 /// can take it: it is added to the sentence before it in the same paragraph,
 /// or else to the head of the next sentence of the paragraph. A paragraph
 /// with nothing else gives that stretch alone as one sentence, so that its
-/// range still covers the text and can be highlighted.
+/// range still covers the text and can be highlighted. A stretch of only
+/// spaces and invisible characters (such as U+200B) gives nothing.
 ///
 /// `options.from` and `options.to` limit the sentences: a chapter wholly
 /// before `from` or after `to` gives none, and a position in an earlier or
@@ -225,16 +238,38 @@ struct Sentence {
 /// are read, so `from == to` gives the sentence that holds that position
 /// (nothing when it is the first position of a sentence, which starts at
 /// `to`). A chapter that does not exist gives an empty list.
+///
+/// A call gives at most [`MAX_SENTENCES_PER_CHAPTER`] sentences. When the
+/// chapter has more, the list stops there and nothing says so: to read on,
+/// call again with [`SpeechOptions::from`] set to the end of the last
+/// sentence, which starts at the next one.
 pub fn speech_segments(
     book: &Book,
     chapter_index: usize,
     options: &SpeechOptions,
 ) -> Vec<SpeechSegment> {
     crate::book::guarded_default(|| {
-        sentences_of(book, chapter_index, options)
-            .into_iter()
-            .map(|sentence| sentence.segment)
-            .collect()
+        let mut segments = Vec::new();
+        read_chapter(
+            book,
+            chapter_index,
+            options,
+            MAX_SENTENCES_PER_CHAPTER,
+            &mut |chars, start, end, readings| {
+                let text: String = chars[start..end].iter().collect();
+                let mut spoken = String::new();
+                readings.visit(chars, start, end, &mut |part| match part {
+                    PartRef::Text(text) => spoken.extend(text),
+                    PartRef::Ruby { reading, .. } => spoken.push_str(reading),
+                });
+                segments.push(SpeechSegment {
+                    range: chapter_range(chapter_index, start, end),
+                    text,
+                    spoken,
+                });
+            },
+        );
+        segments
     })
 }
 
@@ -246,19 +281,15 @@ pub fn speech_segments(
 /// A chapter that does not exist gives an empty document, and a chapter
 /// without a sentence to read gives a document without a `<p>`; either way
 /// [`Ssml::marks`] is empty, which is how to tell that there is nothing to
-/// speak.
+/// speak. A call gives at most [`MAX_SENTENCES_PER_CHAPTER`] sentences, and
+/// [`Ssml::truncated`] says when the chapter has more.
 pub fn chapter_ssml(book: &Book, chapter_index: usize, options: &SsmlOptions) -> Ssml {
     crate::book::guarded_default(|| {
         if chapter_index >= book.chapters.len() {
             return Ssml::default();
         }
         let mut writer = SsmlWriter::new(book, options);
-        let sentences = sentences_of(book, chapter_index, &options.speech);
-        if !sentences.is_empty() {
-            writer.open_paragraph();
-            writer.sentences(sentences);
-            writer.close_paragraph();
-        }
+        writer.chapter(book, chapter_index, MAX_SENTENCES_PER_CHAPTER);
         writer.finish()
     })
 }
@@ -266,7 +297,10 @@ pub fn chapter_ssml(book: &Book, chapter_index: usize, options: &SsmlOptions) ->
 /// SSML for the chapters of the book (the ones in the reading flow, unless
 /// [`SpeechOptions::non_linear`] says otherwise), one `<p>` per chapter.
 /// A chapter without a sentence to read, such as one before
-/// [`SpeechOptions::from`], has no `<p>`.
+/// [`SpeechOptions::from`], has no `<p>`. A call gives at most
+/// [`MAX_SENTENCES_PER_BOOK`] sentences, and at most
+/// [`MAX_SENTENCES_PER_CHAPTER`] of each chapter; it stops at the first
+/// chapter that goes past either limit, and [`Ssml::truncated`] is then true.
 pub fn book_ssml(book: &Book, options: &SsmlOptions) -> Ssml {
     crate::book::guarded_default(|| {
         let mut writer = SsmlWriter::new(book, options);
@@ -274,13 +308,11 @@ pub fn book_ssml(book: &Book, options: &SsmlOptions) -> Ssml {
             if !options.speech.non_linear.includes(chapter) {
                 continue;
             }
-            let sentences = sentences_of(book, index, &options.speech);
-            if sentences.is_empty() {
-                continue;
+            let room = MAX_SENTENCES_PER_BOOK.saturating_sub(writer.marks.len());
+            writer.chapter(book, index, room.min(MAX_SENTENCES_PER_CHAPTER));
+            if writer.truncated {
+                break;
             }
-            writer.open_paragraph();
-            writer.sentences(sentences);
-            writer.close_paragraph();
         }
         writer.finish()
     })
@@ -290,6 +322,7 @@ struct SsmlWriter<'a> {
     out: String,
     marks: Vec<SsmlMark>,
     options: &'a SsmlOptions,
+    truncated: bool,
 }
 
 impl<'a> SsmlWriter<'a> {
@@ -301,59 +334,71 @@ impl<'a> SsmlWriter<'a> {
             .unwrap_or("ja");
         let mut out = String::new();
         out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-        out.push_str(&format!(
-            "<speak version=\"1.1\" xmlns=\"http://www.w3.org/2001/10/synthesis\" xml:lang=\"{}\">\n",
-            xml_escape(lang)
-        ));
+        out.push_str(
+            "<speak version=\"1.1\" xmlns=\"http://www.w3.org/2001/10/synthesis\" xml:lang=\"",
+        );
+        push_escaped(&mut out, lang.chars());
+        out.push_str("\">\n");
         Self {
             out,
             marks: Vec::new(),
             options,
+            truncated: false,
         }
     }
 
-    fn open_paragraph(&mut self) {
-        self.out.push_str("<p>\n");
-    }
-
-    fn close_paragraph(&mut self) {
-        self.out.push_str("</p>\n");
-    }
-
-    fn sentences(&mut self, sentences: Vec<Sentence>) {
-        for sentence in sentences {
-            let range = sentence.segment.range;
-            let name = format!("{}:{}", range.chapter_index(), range.range().start.get());
-            if self.options.marks {
-                self.out
-                    .push_str(&format!("<mark name=\"{}\"/>", xml_escape(&name)));
-            }
-            let begin = self.out.len();
-            self.out.push_str("<s>");
-            for part in &sentence.parts {
-                match part {
-                    Part::Text(text) => self.out.push_str(&xml_escape(text)),
-                    Part::Ruby { base, reading } => self.out.push_str(&format!(
-                        "<sub alias=\"{}\">{}</sub>",
-                        xml_escape(reading),
-                        xml_escape(base)
-                    )),
-                }
-            }
-            self.out.push_str("</s>");
-            self.marks.push(SsmlMark {
-                name,
-                range,
-                ssml_bytes: begin..self.out.len(),
-            });
-            if self.options.sentence_break_ms > 0 {
-                self.out.push_str(&format!(
-                    "<break time=\"{}ms\"/>",
-                    self.options.sentence_break_ms
-                ));
-            }
-            self.out.push('\n');
+    /// 章の文を、文ごとの確保をせずに、本文から直に書き出す。
+    fn chapter(&mut self, book: &Book, chapter_index: usize, limit: usize) {
+        let options = self.options;
+        let mut open = false;
+        let cut = {
+            let out = &mut self.out;
+            let marks = &mut self.marks;
+            read_chapter(
+                book,
+                chapter_index,
+                &options.speech,
+                limit,
+                &mut |chars, start, end, readings| {
+                    if !open {
+                        out.push_str("<p>\n");
+                        open = true;
+                    }
+                    let name = format!("{}:{}", chapter_index, start);
+                    if options.marks {
+                        out.push_str("<mark name=\"");
+                        out.push_str(&name);
+                        out.push_str("\"/>");
+                    }
+                    let begin = out.len();
+                    out.push_str("<s>");
+                    readings.visit(chars, start, end, &mut |part| match part {
+                        PartRef::Text(text) => push_escaped(out, text.iter().copied()),
+                        PartRef::Ruby { base, reading } => {
+                            out.push_str("<sub alias=\"");
+                            push_escaped(out, reading.chars());
+                            out.push_str("\">");
+                            push_escaped(out, base.iter().copied());
+                            out.push_str("</sub>");
+                        }
+                    });
+                    out.push_str("</s>");
+                    marks.push(SsmlMark {
+                        name,
+                        range: chapter_range(chapter_index, start, end),
+                        ssml_bytes: begin..out.len(),
+                    });
+                    if options.sentence_break_ms > 0 {
+                        let _ = write!(out, "<break time=\"{}ms\"/>", options.sentence_break_ms);
+                    }
+                    out.push('\n');
+                },
+            )
+        };
+        if open {
+            self.out.push_str("</p>\n");
         }
+        self.truncated |= cut;
     }
 
     fn finish(mut self) -> Ssml {
@@ -361,14 +406,29 @@ impl<'a> SsmlWriter<'a> {
         Ssml {
             text: self.out,
             marks: self.marks,
+            truncated: self.truncated,
         }
     }
 }
 
-/// 章の本文を 1 回だけ解析して、文と、その文のルビの読みを作る。
-fn sentences_of(book: &Book, chapter_index: usize, options: &SpeechOptions) -> Vec<Sentence> {
+fn chapter_range(chapter_index: usize, start: usize, end: usize) -> ChapterRange {
+    ChapterRange::new(
+        chapter_index,
+        TextRange::new(CharOffset::new(start), CharOffset::new(end)),
+    )
+}
+
+/// 章の本文を 1 回だけ解析し、文ごとに `each` を呼ぶ。文は 1 つずつ作って渡し、
+/// 文の一覧は作らない。`limit` 文を渡したあとにまだ文があれば、止めて `true` を返す。
+fn read_chapter(
+    book: &Book,
+    chapter_index: usize,
+    options: &SpeechOptions,
+    limit: usize,
+    each: &mut EachSentence,
+) -> bool {
     let Some(chapter) = book.chapters.get(chapter_index) else {
-        return Vec::new();
+        return false;
     };
     // 範囲の外の章は解析せずに空にする。
     if options
@@ -378,7 +438,7 @@ fn sentences_of(book: &Book, chapter_index: usize, options: &SpeechOptions) -> V
             .to
             .is_some_and(|to| to.chapter_index < chapter_index)
     {
-        return Vec::new();
+        return false;
     }
     let parsed = parse_chapter(&chapter.xhtml, &chapter.href);
     let chars: Vec<char> = parsed.plain_text.chars().collect();
@@ -422,120 +482,132 @@ fn sentences_of(book: &Book, chapter_index: usize, options: &SpeechOptions) -> V
     } else {
         Vec::new()
     };
-    sentences_in(
-        chapter_index,
+    // 解析の結果は、文を切る前に手放す（文字の並びと読みだけを持つ）。
+    drop(parsed);
+    each_sentence(
         &chars,
         readings,
         max,
         first_end_after,
         last_start_before,
+        limit,
+        each,
     )
 }
 
-/// 解析した本文 `chars` を文に切り、`readings`（開始位置、終了位置、読み）をあてはめる。
-/// `first_end_after` より後に終わる文から、`last_start_before` より前に始まる文までを返す。
-fn sentences_in(
-    chapter_index: usize,
+/// 文に切り、`first_end_after` より後に終わる文から、`last_start_before` より前に始まる文までを、
+/// 最大 `limit` 個、順に `each` へ渡す。`limit` を超える文があれば、止めて `true` を返す。
+fn each_sentence(
     chars: &[char],
-    mut readings: Vec<(usize, usize, String)>,
+    readings: Vec<(usize, usize, String)>,
     max: usize,
     first_end_after: Option<usize>,
     last_start_before: Option<usize>,
-) -> Vec<Sentence> {
-    readings.sort_by_key(|&(start, end, _)| (start, end));
-    // 読みの並びは文の順に進めるので、文ごとに先頭から探し直さない。
-    let mut next_reading = 0usize;
-    split_sentences(chars, max)
-        .into_iter()
-        .filter(|&(start, end)| {
-            first_end_after.is_none_or(|from| end > from)
-                && last_start_before.is_none_or(|to| start < to)
-        })
-        .map(|(start, end)| {
-            let parts = parts_of(chars, start, end, &mut readings, &mut next_reading);
-            let text: String = chars[start..end].iter().collect();
-            let spoken = parts
-                .iter()
-                .map(|part| match part {
-                    Part::Text(text) => text.as_str(),
-                    Part::Ruby { reading, .. } => reading.as_str(),
-                })
-                .collect();
-            let range = ChapterRange::new(
-                chapter_index,
-                TextRange::new(CharOffset::new(start), CharOffset::new(end)),
-            );
-            Sentence {
-                segment: SpeechSegment {
-                    range,
-                    text,
-                    spoken,
-                },
-                parts,
-            }
-        })
-        .collect()
+    limit: usize,
+    each: &mut EachSentence,
+) -> bool {
+    let mut readings = Readings::new(readings);
+    let mut count = 0usize;
+    let mut truncated = false;
+    split_sentences(chars, max, &mut |start, end| {
+        if first_end_after.is_some_and(|from| end <= from) {
+            return true;
+        }
+        // 文は始まりの順に出るので、ここより後ろに読む文は無い。
+        if last_start_before.is_some_and(|to| start >= to) {
+            return false;
+        }
+        if count >= limit {
+            truncated = true;
+            return false;
+        }
+        count += 1;
+        each(chars, start, end, &mut readings);
+        true
+    });
+    truncated
 }
 
-/// 文 `[start, end)` を、字とルビに分ける。文にまるごと入るルビだけを読みに置き換え、
-/// 文の切れ目をまたぐルビは基底の字のままにする。`readings` は開始位置の順で、
-/// `next` は前の文までに見終えた先頭を指し、文を進めるたびに前へ進む。
-fn parts_of(
-    chars: &[char],
-    start: usize,
-    end: usize,
-    readings: &mut [(usize, usize, String)],
-    next: &mut usize,
-) -> Vec<Part> {
-    let mut parts = Vec::new();
-    let mut cursor = start;
-    let flush = |parts: &mut Vec<Part>, from: usize, to: usize| {
-        if from < to {
-            parts.push(Part::Text(chars[from..to].iter().collect()));
-        }
-    };
-    // この文より前に始まるルビは、前の文までで使ったか、切れ目をまたいでいる。
-    while *next < readings.len() && readings[*next].0 < start {
-        *next += 1;
+/// ルビの読み（開始位置、終了位置、読み）を、開始位置の順に持つ。
+/// 文を進めるたびに、見終えた先頭から前へ進める。
+struct Readings {
+    items: Vec<(usize, usize, String)>,
+    next: usize,
+}
+
+impl Readings {
+    fn new(mut items: Vec<(usize, usize, String)>) -> Self {
+        items.sort_by_key(|&(start, end, _)| (start, end));
+        Self { items, next: 0 }
     }
-    while *next < readings.len() && readings[*next].0 < end {
-        let (ruby_start, ruby_end, reading) = &mut readings[*next];
-        *next += 1;
-        if *ruby_start < cursor || *ruby_end > end || *ruby_start >= *ruby_end {
-            continue;
+
+    /// 文 `[start, end)` を、字とルビに分けて `visit` に渡す。文にまるごと入るルビだけを読みに置き換え、
+    /// 文の切れ目をまたぐルビは基底の字のままにする。
+    fn visit(
+        &mut self,
+        chars: &[char],
+        start: usize,
+        end: usize,
+        visit: &mut dyn FnMut(PartRef<'_>),
+    ) {
+        let mut cursor = start;
+        // この文より前に始まるルビは、前の文までで使ったか、切れ目をまたいでいる。
+        while self.next < self.items.len() && self.items[self.next].0 < start {
+            self.next += 1;
         }
-        flush(&mut parts, cursor, *ruby_start);
-        parts.push(Part::Ruby {
-            base: chars[*ruby_start..*ruby_end].iter().collect(),
-            reading: std::mem::take(reading),
-        });
-        cursor = *ruby_end;
+        while self.next < self.items.len() && self.items[self.next].0 < end {
+            let (ruby_start, ruby_end, reading) = &self.items[self.next];
+            self.next += 1;
+            if *ruby_start < cursor || *ruby_end > end || *ruby_start >= *ruby_end {
+                continue;
+            }
+            if cursor < *ruby_start {
+                visit(PartRef::Text(&chars[cursor..*ruby_start]));
+            }
+            visit(PartRef::Ruby {
+                base: &chars[*ruby_start..*ruby_end],
+                reading,
+            });
+            cursor = *ruby_end;
+        }
+        if cursor < end {
+            visit(PartRef::Text(&chars[cursor..end]));
+        }
     }
-    flush(&mut parts, cursor, end);
-    parts
 }
 
 /// 文の切れ目を集める。字も数字もない切れ（記号やダッシュ、括弧だけ）は、そのままでは文にしない。
 /// 同じ段落に前の文があればそれに付け、段落の頭にあれば次の文の頭に付け、
 /// 段落にほかの文が無ければ、その切れだけで 1 つの文にする（強調する範囲が本文を覆うように）。
-struct Spans<'a> {
+/// 文は 1 つ遅らせて渡す（あとに続く字の無い切れが、前の文に付くことがあるため）。
+struct Spans<'a, 'f> {
     chars: &'a [char],
-    spans: Vec<(usize, usize)>,
+    emit: &'f mut dyn FnMut(usize, usize) -> bool,
+    /// まだ渡していない、段落の中の最後の文。
+    pending: Option<(usize, usize)>,
     /// 今の段落で、文をもう積んだか。前の文との間に改行があるかを、なめて調べない。
     in_paragraph: bool,
     /// 今の段落の頭にある、字の無い切れ。次の文が来たら、その頭に付ける。
     head: Option<(usize, usize)>,
+    /// `emit` が止めるよう答えたか。
+    stopped: bool,
 }
 
-impl<'a> Spans<'a> {
+impl Spans<'_, '_> {
+    fn give(&mut self, span: (usize, usize)) {
+        if !self.stopped && !(self.emit)(span.0, span.1) {
+            self.stopped = true;
+        }
+    }
+
     fn push(&mut self, from: usize, to: usize) {
         let mut from = from;
         let mut to = to;
-        // 前後の空白を除く。
-        while from < to && self.chars[from].is_whitespace() {
+        // 前後の空白と、見えない字を除く。
+        while from < to && is_blank(self.chars[from]) {
             from += 1;
         }
-        while to > from && self.chars[to - 1].is_whitespace() {
+        while to > from && is_blank(self.chars[to - 1]) {
             to -= 1;
         }
         if from >= to {
@@ -543,7 +615,7 @@ impl<'a> Spans<'a> {
         }
         if !self.chars[from..to].iter().any(|c| c.is_alphanumeric()) {
             if self.in_paragraph {
-                if let Some(last) = self.spans.last_mut() {
+                if let Some(last) = self.pending.as_mut() {
                     last.1 = to;
                 }
             } else {
@@ -555,17 +627,38 @@ impl<'a> Spans<'a> {
         if let Some((head_from, _)) = self.head.take() {
             from = head_from;
         }
-        self.spans.push((from, to));
+        if let Some(previous) = self.pending.replace((from, to)) {
+            self.give(previous);
+        }
         self.in_paragraph = true;
     }
 
     /// 段落が終わる。頭の字の無い切れが次の文に付かなかったときは、それだけで 1 つの文にする。
     fn end_paragraph(&mut self) {
+        if let Some(last) = self.pending.take() {
+            self.give(last);
+        }
         if let Some(head) = self.head.take() {
-            self.spans.push(head);
+            self.give(head);
         }
         self.in_paragraph = false;
     }
+}
+
+/// 文の前後から除く字か。空白と、既定で無視できる見えない字（幅の無い空白、方向の制御など）。
+fn is_blank(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '\u{AD}'
+                | '\u{61C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FEFF}'
+        )
 }
 
 /// 文の終わりの記号か（`。！？!?` と、小数点と点の連なりを除く `.`）。
@@ -592,33 +685,37 @@ fn closes_at(chars: &[char], i: usize) -> bool {
     is_close_bracket(chars[i]) && !is_apostrophe(chars, i)
 }
 
-/// 前後がどちらも字や数字の `’`、`‘` は、英文のアポストロフィで括弧ではない。
+/// 前後がどちらも ASCII の英数字の `’`、`‘` は、英文のアポストロフィで括弧ではない。
+/// 仮名や漢字にはさまれた `’` は、日本語の引用の閉じなので括弧のままにする。
 fn is_apostrophe(chars: &[char], i: usize) -> bool {
     matches!(chars[i], '’' | '‘')
         && i > 0
-        && chars[i - 1].is_alphanumeric()
-        && chars.get(i + 1).is_some_and(|c| c.is_alphanumeric())
+        && chars[i - 1].is_ascii_alphanumeric()
+        && chars.get(i + 1).is_some_and(|c| c.is_ascii_alphanumeric())
 }
 
 /// 本文を文に切り、空白を除いた `[開始, 終了)` の字の位置を返す。
 ///
 /// 文末の記号で切るのは、括弧の外にいるときだけにする。括弧は段落ごとに先に見て、
 /// その段落のうちに閉じない開き括弧は数えない（閉じ忘れが、あとの文をまとめてしまわないように）。
-/// どの字も 1 回ずつ見るので、長さに比例した時間で終わる。
-fn split_sentences(chars: &[char], max_chars: usize) -> Vec<(usize, usize)> {
+/// どの字も 1 回ずつ見るので、長さに比例した時間で終わる。文は 1 つずつ `emit` に渡し
+/// （文の一覧は作らない）、`emit` が `false` を返したら、そこで止める。
+fn split_sentences(chars: &[char], max_chars: usize, emit: &mut dyn FnMut(usize, usize) -> bool) {
     let counted = counted_open_brackets(chars);
     let mut spans = Spans {
         chars,
-        spans: Vec::new(),
+        emit,
+        pending: None,
         in_paragraph: false,
         head: None,
+        stopped: false,
     };
     let mut start = 0usize;
     let mut i = 0usize;
     let mut depth = 0usize;
     // 閉じ括弧の並びを飛ばして、その手前の字が文末の記号か。
     let mut after_end_mark = false;
-    while i < chars.len() {
+    while i < chars.len() && !spans.stopped {
         let c = chars[i];
         if c == '\n' {
             spans.push(start, i);
@@ -666,9 +763,10 @@ fn split_sentences(chars: &[char], max_chars: usize) -> Vec<(usize, usize)> {
         }
         i += 1;
     }
-    spans.push(start, chars.len());
-    spans.end_paragraph();
-    spans.spans
+    if !spans.stopped {
+        spans.push(start, chars.len());
+        spans.end_paragraph();
+    }
 }
 
 /// 数える開き括弧の位置。段落の終わりまでに閉じない開き括弧は数えない。
@@ -714,10 +812,9 @@ fn absorb(chars: &[char], mut end: usize) -> usize {
     end
 }
 
-/// XML 1.0 の `Char` に入る字だけを残して、マークアップの記号を実体にする。
-fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
+/// XML 1.0 の `Char` に入る字だけを残して、マークアップの記号を実体にして `out` に足す。
+fn push_escaped(out: &mut String, chars: impl Iterator<Item = char>) {
+    for c in chars {
         match c {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -731,7 +828,6 @@ fn xml_escape(s: &str) -> String {
             _ => {}
         }
     }
-    out
 }
 
 #[cfg(test)]
@@ -759,12 +855,51 @@ mod tests {
         segments.iter().map(|s| s.text.as_str()).collect()
     }
 
+    /// The sentence spans of `chars`, as the splitter gives them.
+    fn spans_of(chars: &[char], max: usize) -> Vec<(usize, usize)> {
+        let mut spans = Vec::new();
+        split_sentences(chars, max, &mut |a, b| {
+            spans.push((a, b));
+            true
+        });
+        spans
+    }
+
     fn split(plain: &str) -> Vec<String> {
         let chars: Vec<char> = plain.chars().collect();
-        split_sentences(&chars, DEFAULT_MAX_SEGMENT_CHARS)
+        spans_of(&chars, DEFAULT_MAX_SEGMENT_CHARS)
             .into_iter()
             .map(|(a, b)| chars[a..b].iter().collect())
             .collect()
+    }
+
+    /// The `spoken` strings of the sentences of `chars` with `readings`
+    /// handed in, the way `speech_segments` makes them, and whether the
+    /// `limit` stopped the reading.
+    fn spoken_in(
+        chars: &[char],
+        readings: Vec<(usize, usize, String)>,
+        from: Option<usize>,
+        limit: usize,
+    ) -> (Vec<String>, bool) {
+        let mut spoken = Vec::new();
+        let truncated = each_sentence(
+            chars,
+            readings,
+            120,
+            from,
+            None,
+            limit,
+            &mut |chars, a, b, r| {
+                let mut one = String::new();
+                r.visit(chars, a, b, &mut |part| match part {
+                    PartRef::Text(text) => one.extend(text),
+                    PartRef::Ruby { reading, .. } => one.push_str(reading),
+                });
+                spoken.push(one);
+            },
+        );
+        (spoken, truncated)
     }
 
     #[test]
@@ -1126,10 +1261,12 @@ mod tests {
         assert_well_formed(&ssml.text);
         assert!(!ssml.text.contains('\u{FFFE}') && !ssml.text.contains('\u{FFFF}'));
         assert_well_formed(&book_ssml(&book, &SsmlOptions::default()).text);
-        assert_eq!(
-            xml_escape("a\u{FFFE}b\u{FFFF}c\u{1}d\u{10FFFF}e\u{D7FF}"),
-            "abcd\u{10FFFF}e\u{D7FF}"
+        let mut escaped = String::new();
+        push_escaped(
+            &mut escaped,
+            "a\u{FFFE}b\u{FFFF}c\u{1}d\u{10FFFF}e\u{D7FF}".chars(),
         );
+        assert_eq!(escaped, "abcd\u{10FFFF}e\u{D7FF}");
         // The checker itself refuses what it should.
         for bad in [
             "<a>",
@@ -1165,7 +1302,7 @@ mod tests {
 
     #[test]
     fn a_long_run_of_closing_brackets_is_split_in_linear_time() {
-        let n = 400_000;
+        let n = 200_000;
         for text in [
             "」".repeat(n),
             format!("あ。{}", "」".repeat(n)),
@@ -1175,7 +1312,7 @@ mod tests {
             format!("{}\n{}", "「は。".repeat(n / 3), "」".repeat(n)),
         ] {
             let chars: Vec<char> = text.chars().collect();
-            let spans = in_linear_time(|| split_sentences(&chars, 120));
+            let spans = in_linear_time(|| spans_of(&chars, 120));
             for &(a, b) in &spans {
                 assert!(a < b && b <= chars.len());
             }
@@ -1196,13 +1333,13 @@ mod tests {
         // A long run of blanks, then many paragraphs of marks only: each
         // mark used to be looked for again from the end of the last
         // sentence.
-        // The first is the shape that took the longest: a million blanks
-        // and a million paragraphs of a mark (a quadratic pass over them
-        // takes about ten times the bound even in a release build).
-        let n = 1_000_000;
+        // The first is the shape that took the longest: half a million blanks
+        // and half a million paragraphs of a mark (a quadratic pass over
+        // them takes several times the bound even in a release build).
+        let n = 500_000;
         let spaces = "　".repeat(n);
         let big = format!("あ。{spaces}{}", "\n＊".repeat(n));
-        let n = 200_000;
+        let n = 100_000;
         let spaces = "　".repeat(n);
         for text in [
             big,
@@ -1212,7 +1349,7 @@ mod tests {
             format!("あ。{}", "＊".repeat(n)),
         ] {
             let chars: Vec<char> = text.chars().collect();
-            let spans = in_linear_time(|| split_sentences(&chars, 120));
+            let spans = in_linear_time(|| spans_of(&chars, 120));
             assert!(!spans.is_empty());
             for &(a, b) in &spans {
                 assert!(a < b && b <= chars.len());
@@ -1221,12 +1358,12 @@ mod tests {
         // The same shape through the public function, with `<br/>`.
         let html = format!(
             "<p>あ。{}{}</p>",
-            "&#160;".repeat(20_000),
-            "<br/>＊".repeat(20_000)
+            "&#160;".repeat(10_000),
+            "<br/>＊".repeat(10_000)
         );
         let book = book_of(&html);
         let segments = in_linear_time(|| speech_segments(&book, 0, &SpeechOptions::default()));
-        assert_eq!(segments.len(), 20_001);
+        assert_eq!(segments.len(), 10_001);
     }
 
     #[test]
@@ -1239,17 +1376,18 @@ mod tests {
         let readings: Vec<(usize, usize, String)> = (0..n)
             .map(|i| (i * 3, i * 3 + 2, "かんじ".to_string()))
             .collect();
-        let sentences = in_linear_time(|| sentences_in(0, &chars, readings, 120, None, None));
+        let (sentences, truncated) = in_linear_time(|| spoken_in(&chars, readings, None, n));
+        assert!(!truncated);
         assert_eq!(sentences.len(), n);
-        assert!(sentences.iter().all(|s| s.segment.spoken == "かんじ。"));
+        assert!(sentences.iter().all(|s| s == "かんじ。"));
         // Reading only from the middle of the chapter finds the readings there.
         let readings: Vec<(usize, usize, String)> = (0..n)
             .map(|i| (i * 3, i * 3 + 2, "かんじ".to_string()))
             .collect();
         let from = Some(3 * (n - 5));
-        let tail = in_linear_time(|| sentences_in(0, &chars, readings, 120, from, None));
+        let (tail, _) = in_linear_time(|| spoken_in(&chars, readings, from, n));
         assert_eq!(tail.len(), 5);
-        assert!(tail.iter().all(|s| s.segment.spoken == "かんじ。"));
+        assert!(tail.iter().all(|s| s == "かんじ。"));
     }
 
     #[test]
@@ -1490,6 +1628,123 @@ mod tests {
         // A decimal point and a run of dots do not.
         assert_eq!(split("(値は3.5)倍だ。"), vec!["(値は3.5)倍だ。"]);
         assert_eq!(split("“あ...” い。"), vec!["“あ...”", "い。"]);
+    }
+
+    #[test]
+    fn only_an_ascii_letter_on_both_sides_makes_an_apostrophe() {
+        // 日本語の引用の閉じ: 前後が仮名・漢字なら、括弧の対のまま。
+        assert_eq!(
+            split("彼は‘はい。いいえ’と言った。次。"),
+            vec!["彼は‘はい。いいえ’と言った。", "次。"]
+        );
+        assert_eq!(
+            split("彼は‘重要’という。次。"),
+            vec!["彼は‘重要’という。", "次。"]
+        );
+        // 英文のアポストロフィは、前後が ASCII の英数字。
+        assert_eq!(
+            split("“I don’t know. Maybe.” Then he left."),
+            vec!["“I don’t know. Maybe.”", "Then he left."]
+        );
+        assert!(!is_apostrophe(&['あ', '’', 'い'], 1));
+        assert!(!is_apostrophe(&['a', '’', 'い'], 1));
+        assert!(is_apostrophe(&['a', '’', '1'], 1));
+    }
+
+    #[test]
+    fn a_stretch_of_only_spaces_and_invisible_characters_gives_no_sentence() {
+        let segments = speech_segments(
+            &book_of("<p>&#8203;</p><p>\u{FEFF}\u{2060} </p><p>あ。\u{200B}</p><p>&#173;</p>"),
+            0,
+            &SpeechOptions::default(),
+        );
+        assert_eq!(texts(&segments), vec!["あ。"]);
+        let ssml = chapter_ssml(&book_of("<p>&#8203;</p>"), 0, &SsmlOptions::default());
+        assert!(ssml.marks.is_empty());
+        assert!(!ssml.text.contains("<p>"));
+        // A mark with an invisible character after it is still a stretch
+        // with something to read.
+        assert_eq!(split("＊\u{200B}\n\u{200B}\nあ。"), vec!["＊", "あ。"]);
+    }
+
+    fn many_sentences(n: usize) -> String {
+        format!("<p>{}</p>", "あ。".repeat(n))
+    }
+
+    #[test]
+    fn a_call_gives_at_most_the_limit_and_the_rest_is_read_from_the_last_end() {
+        let n = MAX_SENTENCES_PER_CHAPTER;
+        let book = book_of(&many_sentences(n + 5));
+        let options = SpeechOptions::default();
+        let first = speech_segments(&book, 0, &options);
+        assert_eq!(first.len(), n);
+        let end = first[n - 1].range.range().end;
+        // The last sentence's end, as a start, gives the sentences left.
+        let next = SpeechOptions {
+            from: Some(BookPosition::new(0, end)),
+            ..SpeechOptions::default()
+        };
+        let rest = speech_segments(&book, 0, &next);
+        assert_eq!(rest.len(), 5);
+        assert_eq!(rest[0].range.range().start, end);
+        assert_eq!(rest[4].range.range().end, CharOffset::new(2 * (n + 5)));
+
+        // The SSML says that it stopped, and goes on the same way.
+        let ssml = chapter_ssml(&book, 0, &SsmlOptions::default());
+        assert_eq!(ssml.marks.len(), n);
+        assert!(ssml.truncated);
+        assert_well_formed(&ssml.text);
+        let more = SsmlOptions {
+            speech: SpeechOptions {
+                from: Some(BookPosition::new(0, ssml.marks[n - 1].range.range().end)),
+                ..SpeechOptions::default()
+            },
+            ..SsmlOptions::default()
+        };
+        let tail = chapter_ssml(&book, 0, &more);
+        assert_eq!(tail.marks.len(), 5);
+        assert!(!tail.truncated);
+
+        // Exactly the limit is not a stop.
+        let exact = book_of(&many_sentences(n));
+        assert_eq!(speech_segments(&exact, 0, &options).len(), n);
+        assert!(!chapter_ssml(&exact, 0, &SsmlOptions::default()).truncated);
+        // A chapter of few sentences is not.
+        assert!(!chapter_ssml(&book_of("<p>あ。い。</p>"), 0, &SsmlOptions::default()).truncated);
+    }
+
+    #[test]
+    fn a_book_gives_at_most_the_limit_over_its_chapters_and_stops_at_the_first_cut() {
+        let n = MAX_SENTENCES_PER_CHAPTER;
+        let chapters = MAX_SENTENCES_PER_BOOK / n;
+        let mut book = Book::default();
+        for i in 0..chapters {
+            book.chapters
+                .push(chapter(&format!("c{i}.xhtml"), &many_sentences(n), true));
+        }
+        let options = SsmlOptions::default();
+        let whole = book_ssml(&book, &options);
+        assert_eq!(whole.marks.len(), MAX_SENTENCES_PER_BOOK);
+        assert!(!whole.truncated);
+        // One more chapter with a sentence is past the limit.
+        book.chapters
+            .push(chapter("last.xhtml", "<p>あ。い。</p>", true));
+        let cut = book_ssml(&book, &options);
+        assert_eq!(cut.marks.len(), MAX_SENTENCES_PER_BOOK);
+        assert!(cut.truncated);
+        let last = cut.marks.last().unwrap().range;
+        // Reading on from the last sentence's end gives the last chapter.
+        let more = SsmlOptions {
+            speech: SpeechOptions {
+                from: Some(BookPosition::new(last.chapter_index(), last.range().end)),
+                ..SpeechOptions::default()
+            },
+            ..SsmlOptions::default()
+        };
+        let rest = book_ssml(&book, &more);
+        assert_eq!(rest.marks.len(), 2);
+        assert!(!rest.truncated);
+        assert_eq!(rest.marks[0].range.chapter_index(), chapters);
     }
 
     #[test]

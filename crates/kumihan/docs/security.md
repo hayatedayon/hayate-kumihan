@@ -28,6 +28,7 @@ EPUB は信頼できない入力として扱う。悪意ある本を開いても
 | 極端に大きい字形の画像・字形の画像のキャッシュの増大 | 字形の輪郭の外接矩形から数えた画素数も、作った画像の画素数も、16 Mpx を超える字形は、`Fonts::glyph_image` が画像を作らず `None` を返す。作った字形の画像は 64 MiB・32,768 件までキャッシュし、超えたら古いものから捨てる（`Fonts::clear_glyph_cache` で空にでき、章を組んでも捨てない）。字形の画像を作る処理の panic は、`Fonts::glyph_image` が受けて `None` にする | `fonts.rs` | 常に |
 | フォント展開爆弾（WOFF/WOFF2） | 展開後 64 MiB 上限。WOFF は目録の申告長で事前判定し、zlib 展開も `take` で制限。WOFF2 はヘッダの申告サイズと表の目録の長さの合計を、展開の前に上限と比べて拒否。壊れたフォントは panic せずフォールバック（WOFF2 は `catch_unwind`）。表の数が 4096 以上の WOFF も、組み直す計算が桁あふれで落ちない（規格の外の表の数でも、読み込みは続く） | `lib.rs` | 常に |
 | 検索ヒット洪水 | ヒット 1 万件・検索語 256 文字まで | `search.rs` `search_book` | 常に |
+| 読み上げの文の洪水（短い文を 32 MiB 近く並べた章で、文の数に比例してメモリを使う） | 1 回の呼び出しが返す文は、1 つの章で 20 万文、`book_ssml` では本全体で 100 万文までで、超えたところで止める。`chapter_ssml` と `book_ssml` は止めたことを `Ssml::truncated` で知らせ、`speech_segments` は止まるだけなので、続きは `from` に最後の文の終わりを渡して読む。文は 1 つずつ本文から作り、文ごとの一覧は持たない。 | `speech.rs` `MAX_SENTENCES_PER_CHAPTER`・`MAX_SENTENCES_PER_BOOK`・`read_chapter` | 常に |
 | ページ数爆発 | 10 万ページで打ち切り、打ち切った章は 組版の結果の `warnings` に `LimitReached` の知らせとして残る | `layout.rs` | 常に |
 | RTF・DOCX・ODT・XPS/OXPS | ファイル256MiB、zip項目1万、項目64MiB・展開後合計512MiB、章5000、画像1万枚・合計768MiB。マクロは実行せず、外部参照は取得しない。入口は `book::guard` で panic を `ErrorKind::Panicked` にする。CHMは対応せずエラー | `documents.rs` | `documents` |
 | 暗号化 zip | 展開に失敗してエラーになる（復号は試みない） | `epub.rs` | `epub` |
