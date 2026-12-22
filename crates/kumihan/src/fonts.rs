@@ -39,7 +39,9 @@ use crate::display::GlyphPlacement;
 /// Two keys are equal when the fonts that matter are the same: for each font
 /// of the system, its family names, weight, style, width, face number (the
 /// index inside a font collection), whether it is monospaced and its PostScript
-/// name; the locale the fonts are matched in; the families the generic names
+/// name; the region whose glyph forms stand in for Han characters (Japan,
+/// Korea, mainland China, Taiwan or Hong Kong, chosen from the locale of the
+/// system); the families the generic names
 /// `serif`, `sans-serif`, `monospace`, `cursive` and `fantasy` point to; the
 /// bytes of every font loaded with
 /// [`Engine::load_user_font_bytes`](crate::Engine::load_user_font_bytes); and,
@@ -329,6 +331,14 @@ pub(crate) const BOOK_FAMILY_MARKER: &str = "\u{1}kumihan-book-any";
 /// `BOOK_FAMILY_MARKER` を持つ面を、代わりの字体の探し方から除く）。
 pub(crate) fn new_font_system(locale: String, db: fontdb::Database) -> FontSystem {
     FontSystem::new_with_locale_and_db(locale, db)
+}
+
+/// `new_font_system` と同じで、OS の言語でなく、決めた地域を渡す（作業用の `FontSystem` と作り直し）。
+pub(crate) fn new_font_system_with_han(
+    han: crate::font_order::HanForm,
+    db: fontdb::Database,
+) -> FontSystem {
+    FontSystem::new_with_han_and_db(han, db)
 }
 
 /// 面が本の字体のものか。
@@ -850,8 +860,8 @@ fn environment_key_of(
 ) -> FontEnvironmentKey {
     let mut h = KeyWriter::new();
     h.str("font-environment");
-    // 代わりの字体の選び方が、ロケールで変わる（漢字の字体の地域の割り当て）。
-    h.str(system.locale());
+    // 代わりの字体の選び方が、漢字の字体の地域で変わる（ロケールの文字列でなく、そこから決めた地域）。
+    h.u8(system.han().code());
     system_faces_key(system, user, &mut h);
     // 総称の家族名（serif などの行き先）。面が同じでも行き先が違えば、選ばれる字体が変わる。
     {
@@ -981,7 +991,7 @@ impl Fonts {
                 for id in &gone_ids {
                     db.remove_face(*id);
                 }
-                new_font_system(state.system.locale().to_string(), db)
+                new_font_system_with_han(state.system.han(), db)
             });
             #[cfg(test)]
             crate::book::fault::check("font_release");
