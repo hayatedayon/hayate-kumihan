@@ -116,6 +116,41 @@ fn relation_heavy_stylesheet(n: usize) -> String {
     )
 }
 
+/// 属性の値が、要素ごとに違う段落を `n` 個。同じ名前（と値）を集める読みが、値が全部違う章で
+/// 前より増えないことを見る。
+fn unique_attributes(n: usize) -> String {
+    (0..n)
+        .map(|i| format!("<p id=\"i{i}\" class=\"c{i}\" data-a=\"v{i}\">a</p>"))
+        .collect()
+}
+
+/// 深さ 250 の `div` の下に、段落を `n` 個並べた章。前・次の兄弟を使うスタイルシートつき
+/// （兄弟の一覧は、スタイルシートが必要とするときだけ作られるので、組版で測る）。
+fn deep_siblings(n: usize) -> String {
+    format!(
+        "<style>p + p {{ margin: 0 }} p:nth-last-child(3) {{ color: red }}</style>{}{}{}",
+        "<div>".repeat(250),
+        "<p>a</p>".repeat(n),
+        "</div>".repeat(250)
+    )
+}
+
+/// 1 つの親に子を `n` 個並べた章。兄弟の関係・`:has()`・`:nth-last-child` を使うスタイルシートつき。
+fn many_children(n: usize) -> String {
+    format!(
+        "<style>li:has(+ li.x) {{ color: red }} li ~ li.x {{ margin: 0 }} li:nth-last-child(2) {{ color: blue }}</style><ul>{}</ul>",
+        "<li>a</li><li class=\"x\">b</li>".repeat(n / 2)
+    )
+}
+
+/// `:has()` と `:nth-last-child` を多く使うスタイルシートと、入れ子の多い段落を `n` 個。
+fn has_and_nth_last(n: usize) -> String {
+    format!(
+        "<style>div:has(> p span) {{ color: red }} p:has(span + i) {{ margin: 0 }} li:nth-last-child(odd) {{ color: blue }} li:nth-last-child(2n+1 of .k) {{ color: green }}</style><div>{}</div>",
+        "<ul><li class=\"k\">a</li><li><p><span>b</span><i>c</i></p></li></ul>".repeat(n)
+    )
+}
+
 type Case = (&'static str, fn() -> String);
 
 const CASES: &[Case] = &[
@@ -141,6 +176,16 @@ const CASES: &[Case] = &[
     ("body-class-900000", || {
         format!("{}<p>a</p>", "<body class=\"x\">".repeat(900_000))
     }),
+    // 関係（兄弟・子・子孫）を範囲で引く形の時間とメモリを見る章。`many-children-*` は、子の数を 2 倍にして、
+    // 1 要素あたりの照合が子の数に比例して増えないこと（全体が 2 乗にならないこと）を見る。
+    ("deep-siblings-100000", || deep_siblings(100_000)),
+    ("many-children-100000", || many_children(100_000)),
+    ("many-children-200000", || many_children(200_000)),
+    ("many-children-400000", || many_children(400_000)),
+    ("many-children-25000", || many_children(25_000)),
+    ("many-children-50000", || many_children(50_000)),
+    ("unique-attrs-200000", || unique_attributes(200_000)),
+    ("has-nth-last-50000", || has_and_nth_last(50_000)),
     // ふつうの長さの章（組む時間の比べに使う）。
     ("p-2000", || paragraphs(2_000, "あいうえお、かきくけこ。")),
     ("nest-2000", || nested_lists(2_000)),

@@ -2546,7 +2546,7 @@ impl StyleSheet {
             }
         }
         if pseudo.is_none() {
-            if let Some(inline) = path.last().and_then(|e| e.style.as_ref()) {
+            if let Some(inline) = path.last().and_then(|e| e.style()) {
                 for (i, (prop, value, important)) in parse_decls(inline).into_iter().enumerate() {
                     let tier = if important { 4 } else { 2 };
                     matched.push((
@@ -5394,34 +5394,6 @@ fn parse_compound(s: &str) -> Option<Compound> {
     Some(compound)
 }
 
-fn elem_from_summary(
-    summary: &crate::html::ElemSummary,
-    prev: Vec<std::sync::Arc<crate::html::ElemSummary>>,
-) -> ElemRef {
-    ElemRef {
-        tag: summary.tag.clone(),
-        namespace: summary.namespace.clone(),
-        attr_namespaces: summary.attr_namespaces.clone(),
-        depth: summary.depth,
-        class: summary.class.clone(),
-        id: summary.id.clone(),
-        attrs: summary.attrs.clone(),
-        sibling_index: summary.sibling_index,
-        sibling_count: summary.sibling_count,
-        type_index: summary.type_index,
-        type_count: summary.type_count,
-        is_empty: summary.is_empty,
-        prev_siblings: if prev.is_empty() {
-            summary.prev_siblings.clone()
-        } else {
-            prev.into()
-        },
-        colspan: 1,
-        rowspan: 1,
-        ..ElemRef::default()
-    }
-}
-
 fn attr_value<'a>(elem: &'a ElemRef, name: &str) -> Option<&'a str> {
     if let Some(v) = elem.attr(name) {
         return Some(v);
@@ -5431,9 +5403,9 @@ fn attr_value<'a>(elem: &'a ElemRef, name: &str) -> Option<&'a str> {
     match name {
         "class" => elem.class.as_deref(),
         "id" => elem.id.as_deref(),
-        "style" => elem.style.as_deref(),
-        "href" => elem.href.as_deref(),
-        "epub:type" => elem.epub_type.as_deref(),
+        "style" => elem.style(),
+        "href" => elem.href(),
+        "epub:type" => elem.epub_type(),
         _ => None,
     }
 }
@@ -5455,9 +5427,10 @@ fn pseudo_matches(pseudo: &Pseudo, elem: &ElemRef, path: &[&ElemRef], mctx: Matc
         } => {
             let index = if let Some(selectors) = of {
                 // Position among siblings matching `of S`.
-                // 兄弟の前の兄弟の一覧は、`of S` の中に `+`・`~`・`:has()`・`of S` 付きの
-                // `:nth-*()` があるときだけ読まれる。無いときは、兄弟ごとに前の兄弟の
-                // 一覧を作り直さない（作ると、1 回の照合が兄弟の数の 2 乗になる）。
+                // 兄弟の前の兄弟の窓は、`of S` の中に `+`・`~`・`:has()`・`of S` 付きの
+                // `:nth-*()` があるときだけ読まれる。無いときは、兄弟ごとに窓の先頭を渡さない。
+                // 窓は親の子の並びの範囲なので、兄弟ごとに一覧を作り直さない（作ると、1 回の照合が
+                // 兄弟の数の 2 乗になる）。
                 let mut needs = SelectorRelations::default();
                 for sel in selectors {
                     record_selector_relations(sel, &mut needs);
@@ -5480,19 +5453,19 @@ fn pseudo_matches(pseudo: &Pseudo, elem: &ElemRef, path: &[&ElemRef], mctx: Matc
                 // 数えるのは、前から数えるなら自分より前、後ろから数えるなら自分より後だけ。
                 let mut count = 0usize;
                 if *from_end {
-                    for s in elem.next_siblings.iter() {
-                        if matches_here(&elem_from_summary(s, Vec::new())) {
-                            count += 1;
+                    if let Some((tree, ids)) = elem.next_window() {
+                        for &s in ids {
+                            if matches_here(&tree.candidate(s, None)) {
+                                count += 1;
+                            }
                         }
                     }
-                } else {
-                    for (i, s) in elem.prev_siblings.iter().enumerate() {
-                        let prev = if needs_prev {
-                            elem.prev_siblings[..i].to_vec()
-                        } else {
-                            Vec::new()
-                        };
-                        if matches_here(&elem_from_summary(s, prev)) {
+                } else if let Some((tree, ids, start)) = elem.prev_window() {
+                    for &s in ids {
+                        // 前の兄弟を要素として取り出すとき、その要素の前の兄弟の窓は、
+                        // 自分の窓の先頭から（要るときだけ）。
+                        let lo = needs_prev.then_some(start);
+                        if matches_here(&tree.candidate(s, lo)) {
                             count += 1;
                         }
                     }
@@ -5500,14 +5473,15 @@ fn pseudo_matches(pseudo: &Pseudo, elem: &ElemRef, path: &[&ElemRef], mctx: Matc
                 count + 1
             } else if *of_type {
                 if *from_end {
-                    elem.type_count + 1 - elem.type_index.min(elem.type_count.max(1))
+                    (elem.type_count + 1 - elem.type_index.min(elem.type_count.max(1))) as usize
                 } else {
-                    elem.type_index.max(1)
+                    elem.type_index.max(1) as usize
                 }
             } else if *from_end {
-                elem.sibling_count + 1 - elem.sibling_index.min(elem.sibling_count.max(1))
+                (elem.sibling_count + 1 - elem.sibling_index.min(elem.sibling_count.max(1)))
+                    as usize
             } else {
-                elem.sibling_index.max(1)
+                elem.sibling_index.max(1) as usize
             };
             nth_matches(*a, *b, index)
         }
@@ -5519,7 +5493,7 @@ fn pseudo_matches(pseudo: &Pseudo, elem: &ElemRef, path: &[&ElemRef], mctx: Matc
             None => path.len() <= 1,
         },
         Pseudo::Link => {
-            elem.tag == "a" && (elem.href.is_some() || attr_value(elem, "href").is_some())
+            elem.tag == "a" && (elem.href().is_some() || attr_value(elem, "href").is_some())
         }
         Pseudo::Not(selectors) => !selectors
             .iter()
@@ -5555,7 +5529,7 @@ fn pseudo_matches(pseudo: &Pseudo, elem: &ElemRef, path: &[&ElemRef], mctx: Matc
 /// `:has()` with a complex selector: the candidate set is the
 /// anchor's descendants (or following siblings and theirs),
 /// each evaluated on its real ancestor path — intermediate
-/// ancestors come from the summary parent chain, so
+/// ancestors come from the parent chain of the element tree, so
 /// `:has(> ul li.active)` and `:has(~ div p)` resolve through
 /// the actual tree instead of a flattened approximation.
 fn has_matches(
@@ -5566,28 +5540,28 @@ fn has_matches(
     mctx: MatchCtx,
 ) -> bool {
     let anchor_depth = elem.depth;
-    let summaries: &[std::sync::Arc<crate::html::ElemSummary>] = match comb {
-        Some(Combinator::Adjacent) | Some(Combinator::Sibling) => &elem.following,
-        Some(Combinator::Child) if !elem.children.is_empty() => &elem.children,
-        _ if !elem.descendants.is_empty() => &elem.descendants,
-        _ => &elem.children,
+    let sibling = matches!(comb, Some(Combinator::Adjacent) | Some(Combinator::Sibling));
+    let Some((tree, candidates)) =
+        elem.has_candidates(sibling, matches!(comb, Some(Combinator::Child)))
+    else {
+        return false;
     };
-    for summary in summaries {
+    for first in candidates {
         // Rebuild the candidate's ancestor path: the anchor's
         // own path for descendant relations; for sibling
         // relations the shared parent path plus the chain from
         // the following sibling down to the candidate.
         let mut chain: Vec<ElemRef> = Vec::new();
-        let mut cursor = Some(summary.clone());
-        while let Some(node) = cursor {
-            if node.depth <= anchor_depth && comb.is_some() && !chain.is_empty() {
+        let mut cursor = Some(first);
+        while let Some(id) = cursor {
+            let mut candidate = tree.candidate(id, None);
+            if candidate.depth <= anchor_depth && comb.is_some() && !chain.is_empty() {
                 break;
             }
-            // A summary with no depth/parent information (depth
-            // not greater than the anchor) is taken at face
+            // A candidate whose depth is not greater than the anchor's
+            // (no usable parent information) is taken at face
             // value as a direct relation candidate.
-            let unknown_depth = node.depth <= anchor_depth;
-            let mut candidate = elem_from_summary(&node, Vec::new());
+            let unknown_depth = candidate.depth <= anchor_depth;
             if unknown_depth {
                 candidate.depth = match comb {
                     Some(Combinator::Adjacent) | Some(Combinator::Sibling) => anchor_depth,
@@ -5598,7 +5572,7 @@ fn has_matches(
             if unknown_depth {
                 break;
             }
-            cursor = node.parent.clone();
+            cursor = tree.parent_of(id);
             if chain.len() > 64 {
                 break;
             }
@@ -5693,7 +5667,7 @@ fn attr_selector_value<'a>(
             if let Some(v) = attr_value(elem, &attr.name) {
                 return Some(Cow::Borrowed(v));
             }
-            elem.attrs
+            elem.attrs()
                 .iter()
                 .find(|(k, _)| k.rsplit(':').next() == Some(attr.name.as_str()))
                 .map(|(_, v)| Cow::Borrowed(v.as_str()))
@@ -5702,11 +5676,11 @@ fn attr_selector_value<'a>(
             let uri = mctx.resolve_prefix(prefix)?;
             // epub:type is synthesised from the attribute.
             if uri == "http://www.idpf.org/2007/ops" && attr.name == "type" {
-                if let Some(v) = &elem.epub_type {
-                    return Some(Cow::Borrowed(v.as_str()));
+                if let Some(v) = elem.epub_type() {
+                    return Some(Cow::Borrowed(v));
                 }
             }
-            elem.attrs.iter().find_map(|(k, v)| {
+            elem.attrs().iter().find_map(|(k, v)| {
                 let (attr_prefix, local) = match k.split_once(':') {
                     Some((pre, local)) => (Some(pre), local),
                     None => (None, k.as_str()),
@@ -5715,9 +5689,9 @@ fn attr_selector_value<'a>(
                     return None;
                 }
                 let attr_uri = elem
-                    .attr_namespaces
+                    .attr_namespaces()
                     .iter()
-                    .find(|(name, _)| name == k)
+                    .find(|(name, _)| name.as_str() == k.as_str())
                     .map(|(_, uri)| uri.as_str());
                 match attr_uri {
                     Some(found) if found == uri => Some(Cow::Borrowed(v.as_str())),
@@ -5791,16 +5765,16 @@ fn compound_matches(
     // Namespace constraint on the type/universal selector.
     let ns_ok = match &compound.namespace {
         Some(NsSel::Any) => true,
-        Some(NsSel::None) => elem.namespace.is_none(),
+        Some(NsSel::None) => elem.namespace().is_none(),
         Some(NsSel::Prefix(prefix)) => match mctx.resolve_prefix(prefix) {
-            Some(uri) => elem.namespace.as_deref() == Some(uri),
+            Some(uri) => elem.namespace() == Some(uri),
             None => false,
         },
         None => match mctx.default_namespace() {
             // A default @namespace restricts unprefixed type
             // selectors to that namespace; a bare `*`/compound
             // without a type selector is unrestricted.
-            Some(uri) if compound.tag.is_some() => elem.namespace.as_deref() == Some(uri),
+            Some(uri) if compound.tag.is_some() => elem.namespace() == Some(uri),
             _ => true,
         },
     };
@@ -5808,7 +5782,7 @@ fn compound_matches(
         return false;
     }
     if let Some(tag) = &compound.tag {
-        if *tag != elem.tag {
+        if elem.tag != *tag {
             return false;
         }
     }
@@ -5888,24 +5862,28 @@ fn selector_matches_first(
                 path.len() > 1
                     && match_from(parts, part - 1, &path[..path.len() - 1], mctx, first_ok)
             }
-            Some(Combinator::Adjacent) => match elem.prev_siblings.last() {
-                Some(prev) => {
-                    let prev_elem = elem_from_summary(
-                        prev,
-                        elem.prev_siblings[..elem.prev_siblings.len() - 1].to_vec(),
-                    );
+            Some(Combinator::Adjacent) => match elem.prev_window() {
+                Some((tree, ids, start)) => {
+                    // 直前の兄弟。その要素の前の兄弟の窓は、自分の窓の先頭から（直前の兄弟の手前まで）。
+                    let Some(&last) = ids.last() else {
+                        return false;
+                    };
+                    let prev_elem = tree.candidate(last, Some(start));
                     let mut p = path[..path.len() - 1].to_vec();
                     p.push(&prev_elem);
                     match_from(parts, part - 1, &p, mctx, first_ok)
                 }
                 None => false,
             },
-            Some(Combinator::Sibling) => elem.prev_siblings.iter().enumerate().any(|(i, prev)| {
-                let prev_elem = elem_from_summary(prev, elem.prev_siblings[..i].to_vec());
-                let mut p = path[..path.len() - 1].to_vec();
-                p.push(&prev_elem);
-                match_from(parts, part - 1, &p, mctx, first_ok)
-            }),
+            Some(Combinator::Sibling) => match elem.prev_window() {
+                Some((tree, ids, start)) => ids.iter().any(|&prev| {
+                    let prev_elem = tree.candidate(prev, Some(start));
+                    let mut p = path[..path.len() - 1].to_vec();
+                    p.push(&prev_elem);
+                    match_from(parts, part - 1, &p, mctx, first_ok)
+                }),
+                None => false,
+            },
             _ => {
                 (1..path.len()).any(|len| match_from(parts, part - 1, &path[..len], mctx, first_ok))
             }
@@ -8476,17 +8454,9 @@ mod tests {
     use crate::html::ElemRef;
 
     fn elem(tag: &str, class: Option<&str>) -> ElemRef {
-        ElemRef {
-            tag: tag.to_string(),
-            class: class.map(|c| c.to_string()),
-            id: None,
-            style: None,
-            href: None,
-            colspan: 1,
-            rowspan: 1,
-            epub_type: None,
-            ..ElemRef::default()
-        }
+        let mut e = ElemRef::bare(tag);
+        e.class = class.map(crate::html::Tag::from);
+        e
     }
 
     fn ctx() -> ResolveContext {
@@ -8524,7 +8494,7 @@ mod tests {
         assert_eq!(css.resolve_path(&path, &ctx()).color, [0, 128, 0, 255]);
 
         let mut p = elem("p", Some("lead"));
-        p.id = Some("special".to_string());
+        p.id = Some("special".into());
         let path = vec![elem("body", None), p];
         assert_eq!(css.resolve_path(&path, &ctx()).color, [128, 0, 128, 255]);
     }
@@ -8747,14 +8717,14 @@ mod tests {
     fn important_and_inline_style() {
         let css = StyleSheet::parse("p { color: red !important; } .x { color: blue; }");
         let mut p = elem("p", Some("x"));
-        p.style = Some("color: green".to_string());
+        p.set_style(Some("color: green".to_string()));
         let path = vec![elem("body", None), p];
         assert_eq!(css.resolve_path(&path, &ctx()).color, [255, 0, 0, 255]);
 
         let css = StyleSheet::parse("p { color: red; }");
         let path = vec![elem("body", None), {
             let mut p = elem("p", None);
-            p.style = Some("color: green".to_string());
+            p.set_style(Some("color: green".to_string()));
             p
         }];
         assert_eq!(css.resolve_path(&path, &ctx()).color, [0, 128, 0, 255]);
@@ -8875,20 +8845,20 @@ mod tests {
              svg|a { color: blue; }",
         );
         let mut aside = elem("aside", None);
-        aside.epub_type = Some("footnote".to_string());
-        aside.attrs = vec![("epub:type".to_string(), "footnote".to_string())];
-        aside.attr_namespaces = vec![(
+        aside.set_epub_type(Some("footnote".to_string()));
+        aside.set_attrs(vec![("epub:type".to_string(), "footnote".to_string())]);
+        aside.set_attr_namespaces(vec![(
             "epub:type".to_string(),
             "http://www.idpf.org/2007/ops".to_string(),
-        )];
+        )]);
         let path = vec![elem("body", None), aside];
         assert_eq!(css.resolve_path(&path, &ctx()).color, [255, 0, 0, 255]);
         let mut svg_a = elem("a", None);
-        svg_a.namespace = Some("http://www.w3.org/2000/svg".to_string());
+        svg_a.set_namespace(Some("http://www.w3.org/2000/svg".to_string()));
         let path = vec![elem("body", None), svg_a];
         assert_eq!(css.resolve_path(&path, &ctx()).color, [0, 0, 255, 255]);
         let mut xhtml_a = elem("a", None);
-        xhtml_a.namespace = Some("http://www.w3.org/1999/xhtml".to_string());
+        xhtml_a.set_namespace(Some("http://www.w3.org/1999/xhtml".to_string()));
         let path = vec![elem("body", None), xhtml_a];
         assert_eq!(css.resolve_path(&path, &ctx()).color, [0, 128, 0, 255]);
     }
@@ -8925,7 +8895,7 @@ mod tests {
         assert_eq!(style.height, Some(300.0));
         // UA [hidden] hides, author rule can override colour only.
         let mut span = elem("span", None);
-        span.attrs = vec![("hidden".to_string(), String::new())];
+        span.set_attrs(vec![("hidden".to_string(), String::new())]);
         let path = vec![elem("body", None), span];
         assert!(css.resolve_path(&path, &ctx()).display_none);
     }
@@ -9264,11 +9234,9 @@ mod security_tests {
     use crate::html::ElemRef;
 
     fn elem(tag: &str, class: Option<&str>) -> ElemRef {
-        ElemRef {
-            tag: tag.to_string(),
-            class: class.map(|c| c.to_string()),
-            ..ElemRef::default()
-        }
+        let mut e = ElemRef::bare(tag);
+        e.class = class.map(crate::html::Tag::from);
+        e
     }
 
     fn ctx() -> ResolveContext {
@@ -9284,18 +9252,17 @@ mod security_tests {
         }
     }
 
+    /// 章を読み、関係の一覧を全部引ける、最初の `tag` 要素を取り出す。
+    fn parsed_elem(xhtml: &str, tag: &str) -> ElemRef {
+        let (_, elems, _) =
+            crate::html::parse_blocks_for_layout(xhtml, "c.xhtml", SelectorRelations::all());
+        elems
+            .find_for_test(tag)
+            .expect("the element is in the chapter")
+    }
+
     fn path(tag: &str) -> Vec<ElemRef> {
-        vec![ElemRef {
-            tag: tag.to_string(),
-            class: None,
-            id: None,
-            style: None,
-            href: None,
-            colspan: 1,
-            rowspan: 1,
-            epub_type: None,
-            ..ElemRef::default()
-        }]
+        vec![ElemRef::bare(tag)]
     }
 
     #[test]
@@ -9320,8 +9287,10 @@ mod security_tests {
         assert!(!sheet.has_pseudo("first-line"));
 
         let mut p = elem("p", Some("other note"));
-        p.attrs.push(("id".to_string(), "hero".to_string()));
-        p.attrs.push(("data-k".to_string(), "v".to_string()));
+        p.set_attrs(vec![
+            ("id".to_string(), "hero".to_string()),
+            ("data-k".to_string(), "v".to_string()),
+        ]);
         let chain = vec![elem("body", None), p];
         let st = sheet.resolve_path(&chain, &ctx());
         assert_eq!(st.letter_spacing, 1.0);
@@ -9448,7 +9417,7 @@ mod security_tests {
             "p[data-kind='note'] { color: red; }              p[data-kind^='no'] { font-weight: bold; }              p:first-child { text-indent: 0; }              p:nth-child(2n+1) { letter-spacing: 0.1em; }              div:has(> img) { border: 1px solid black; }              h1 + p { color: blue; }              p:not(.keep) { font-style: italic; }",
         );
         let mut p = elem("p", None);
-        p.attrs = vec![("data-kind".to_string(), "note".to_string())];
+        p.set_attrs(vec![("data-kind".to_string(), "note".to_string())]);
         p.sibling_index = 0;
         p.sibling_count = 3;
         p.type_index = 0;
@@ -9460,47 +9429,13 @@ mod security_tests {
         assert!(style.letter_spacing > 0.0);
         assert!(style.italic);
 
-        // :has with a child image summary.
-        let mut div = elem("div", None);
-        div.children = vec![std::sync::Arc::new(crate::html::ElemSummary {
-            tag: "img".to_string(),
-            class: None,
-            id: None,
-            attrs: Vec::new(),
-            sibling_index: 0,
-            sibling_count: 1,
-            type_index: 0,
-            type_count: 1,
-            is_empty: true,
-            namespace: None,
-            attr_namespaces: Vec::new(),
-            parent: None,
-            depth: 0,
-            prev_siblings: std::sync::Arc::from([]),
-        })]
-        .into();
+        // `:has(> img)`: 子に画像を持つ `div`。関係の一覧は、章の木から引く。
+        let div = parsed_elem("<div><img src=\"a.png\"/></div>", "div");
         let style = sheet.resolve_path(&[elem("body", None), div], &ctx());
         assert!(style.border_width > 0.0);
 
         // Adjacent sibling.
-        let mut p = elem("p", Some("keep"));
-        p.prev_siblings = vec![std::sync::Arc::new(crate::html::ElemSummary {
-            tag: "h1".to_string(),
-            class: None,
-            id: None,
-            attrs: Vec::new(),
-            sibling_index: 0,
-            sibling_count: 2,
-            type_index: 0,
-            type_count: 1,
-            is_empty: false,
-            namespace: None,
-            attr_namespaces: Vec::new(),
-            parent: None,
-            depth: 0,
-            prev_siblings: std::sync::Arc::from([]),
-        })]
-        .into();
+        let p = parsed_elem("<h1>t</h1><p class=\"keep\">x</p>", "p");
         let style = sheet.resolve_path(&[elem("body", None), p], &ctx());
         assert_eq!(style.color, [0, 0, 255, 255]);
         assert!(!style.italic);

@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use crate::css::SelectorRelations;
 use crate::html::{
     parse_blocks_for_layout, parse_chapter, parse_chapter_without_relations, ElemId, ElemRef,
-    ElemSummary, ElemTable, Inline, InlineContext,
+    ElemTable, Inline, InlineContext,
 };
 
 #[allow(dead_code)]
@@ -30,65 +30,35 @@ fn escaped(s: &str) -> String {
     s.chars().flat_map(char::escape_debug).collect()
 }
 
-/// 関係の一覧に入る要素 1 つの、全部の欄と親の鎖。
-fn summary_line(s: &ElemSummary) -> String {
-    let mut parents = Vec::new();
-    let mut up = s.parent.as_deref();
-    while let Some(p) = up {
-        parents.push(format!("{}#{}", p.tag, p.depth));
-        up = p.parent.as_deref();
-    }
-    format!(
-        "{}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{}/{}|{}/{}|{}|{}|{}",
-        s.tag,
-        s.namespace,
-        s.attr_namespaces,
-        s.depth,
-        s.class,
-        s.id,
-        s.attrs,
-        s.sibling_index,
-        s.sibling_count,
-        s.type_index,
-        s.type_count,
-        s.is_empty,
-        s.prev_siblings.len(),
-        parents.join("<"),
-    )
-}
+/// 一覧を引く元（木の位置・要素の番号・窓の先頭）。
+type ListSource = (usize, u32, u32);
 
 thread_local! {
-    /// 一覧の Arc の位置と長さ → 中身の hash。同じ章の要素は一覧を共有するので、1 回だけ数える。
-    /// 章を読み直すたびに、`block_lines` が空にする（Arc の位置が使い回されるため）。
-    static LIST_HASHES: std::cell::RefCell<std::collections::HashMap<Vec<(usize, usize)>, u64>> =
+    /// 一覧を引く元 → 中身の hash。同じ章の要素は同じ木を共有するので、
+    /// 1 回だけ数える。章を読み直すたびに、`block_lines` が空にする（木の位置が使い回されるため）。
+    static LIST_HASHES: std::cell::RefCell<std::collections::HashMap<Option<ListSource>, u64>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 /// 関係の一覧の中身（どの要素が、どの順で入るか）と、属性の値の hash。
 /// 一覧を木から計算し直したときの取り違えが、長さが同じでも表に出るようにする。
 fn detail_hash(e: &ElemRef) -> u64 {
-    let lists = [
-        ("prev", &e.prev_siblings),
-        ("next", &e.next_siblings),
-        ("children", &e.children),
-        ("descendants", &e.descendants),
-        ("following", &e.following),
-    ];
-    let key: Vec<(usize, usize)> = lists
-        .iter()
-        .map(|(_, l)| (l.as_ptr() as usize, l.len()))
-        .collect();
+    let lists = e.relation_lists();
+    let key = lists.as_ref().map(|(k, _, _)| *k);
     let lists_hash = LIST_HASHES.with(|cache| {
         if let Some(&h) = cache.borrow().get(&key) {
             return h;
         }
         let mut text = String::new();
-        for (name, list) in lists {
+        let names = ["prev", "next", "children", "descendants", "following"];
+        for (i, name) in names.iter().enumerate() {
             text.push_str(name);
             text.push('\n');
-            for summary in list.iter() {
-                text.push_str(&summary_line(summary));
-                text.push('\n');
+            if let Some((_, tree, lists)) = &lists {
+                for &n in &lists[i] {
+                    text.push_str(&tree.summary_line(n));
+                    text.push('\n');
+                }
             }
         }
         let h = fnv(&text);
@@ -97,7 +67,8 @@ fn detail_hash(e: &ElemRef) -> u64 {
     });
     fnv(&format!(
         "{:?}|{:?}|{lists_hash}",
-        e.attrs, e.attr_namespaces
+        e.attrs(),
+        e.attr_namespaces()
     ))
 }
 
@@ -116,18 +87,18 @@ fn describe(e: &ElemRef) -> String {
         e.type_index,
         e.type_count,
         if e.is_empty { "E" } else { "" },
-        e.namespace.as_deref().map_or("", |_| "N"),
+        e.namespace().map_or("", |_| "N"),
         e.colspan,
         e.rowspan,
-        e.style.as_deref().map_or("-", |s| s),
-        e.href.as_deref().map_or("-", |s| s),
-        e.epub_type.as_deref().map_or("-", |s| s),
-        e.attrs.len(),
-        e.attr_namespaces.len(),
-        e.prev_siblings.len(),
-        e.next_siblings.len(),
-        e.children.len(),
-        e.descendants.len() * 1000 + e.following.len(),
+        e.style().map_or("-", |s| s),
+        e.href().map_or("-", |s| s),
+        e.epub_type().map_or("-", |s| s),
+        e.attrs().len(),
+        e.attr_namespaces().len(),
+        e.relation_lens()[0],
+        e.relation_lens()[1],
+        e.relation_lens()[2],
+        e.relation_lens()[3] * 1000 + e.relation_lens()[4],
         detail_hash(e),
     )
 }
@@ -232,9 +203,9 @@ fn block_lines(blocks: &[crate::html::Block], elems: &ElemTable) -> Vec<String> 
 }
 
 /// 章の名前・今の値の注記・`html` と `body` を含む文書全体の XHTML。
-type Item = (String, &'static str, String);
+pub(crate) type Item = (String, &'static str, String);
 
-fn items() -> Vec<Item> {
+pub(crate) fn items() -> Vec<Item> {
     let mut out: Vec<Item> = cases()
         .into_iter()
         .map(|c| {

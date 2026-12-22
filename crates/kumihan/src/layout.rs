@@ -2577,10 +2577,10 @@ fn note_cut(ceiling: LayoutCeiling) {
 /// tell two containers apart within one chapter.
 ///
 /// Do not build this with `{:?}` on the `ElemRef` path: the
-/// derived `Debug` of `ElemSummary` follows `parent` and
-/// `prev_siblings` recursively, and the output grows with the
-/// number of elements before the container (a few KB of XHTML
-/// reached hundreds of MB, then several GB).
+/// sibling and parent lists an element once carried made the derived
+/// `Debug` follow `parent` and `prev_siblings` recursively, and the output
+/// grew with the number of elements before the container (a few KB of
+/// XHTML reached hundreds of MB, then several GB).
 fn container_key_for(chapter: impl std::fmt::Display, path: &[&ElemRef]) -> String {
     use std::fmt::Write as _;
     let mut key = format!("{chapter}:");
@@ -2614,7 +2614,18 @@ struct StyleCache {
     /// 行の番号 -> 引いた節の番号（まだ引いていない行は `u32::MAX`）。
     row_node: Vec<u32>,
     state: std::hash::RandomState,
+    /// 要素の完全な比べ（`==`）をした回数。比べる数が要素の数の 2 乗にならないことをテストが数える。
+    #[cfg(test)]
+    compares: u64,
+    /// 比べる数の上限に当たって、見つからなかったことにした回数。
+    #[cfg(test)]
+    capped: u64,
 }
+
+/// 同じ hash の節を、1 回の引きで比べる数の上限。上限までに見つからなければ、新しい節を作る
+/// （節が増えて共有が減るだけで、スタイルの結果は変わらない）。hash が重なる要素が大量に並んでも、
+/// 比べる数が要素の数の 2 乗にならないようにする。ふつうの章は、同じ hash の節が数個もない。
+const MAX_SAME_HASH_COMPARES: usize = 32;
 
 impl StyleCache {
     fn new() -> Self {
@@ -2623,6 +2634,10 @@ impl StyleCache {
             index: HashMap::new(),
             row_node: Vec::new(),
             state: std::hash::RandomState::new(),
+            #[cfg(test)]
+            compares: 0,
+            #[cfg(test)]
+            capped: 0,
         }
     }
 
@@ -2650,14 +2665,35 @@ impl StyleCache {
         parent.hash(&mut hasher);
         elem.hash(&mut hasher);
         let key = hasher.finish();
+        self.child_with_key(table, parent, row, key, make)
+    }
+
+    /// `child` の、hash を受け取る形。同じ hash が重なったときの動きを、テストが確かめる。
+    fn child_with_key(
+        &mut self,
+        table: &ElemTable,
+        parent: u32,
+        row: ElemId,
+        key: u64,
+        make: impl FnOnce() -> ComputedStyle,
+    ) -> u32 {
+        let elem = table.get(row);
         let mut found = None;
         if let Some(ids) = self.index.get(&key) {
-            for &id in ids {
+            for &id in ids.iter().take(MAX_SAME_HASH_COMPARES) {
                 let node = &self.nodes[id as usize];
+                #[cfg(test)]
+                {
+                    self.compares += 1;
+                }
                 if node.0 == parent && table.get(node.1) == elem {
                     found = Some(id);
                     break;
                 }
+            }
+            #[cfg(test)]
+            if found.is_none() && ids.len() > MAX_SAME_HASH_COMPARES {
+                self.capped += 1;
             }
         }
         let id = match found {
@@ -4262,8 +4298,8 @@ fn chapter_segments(
                         width: style.width,
                         min_width: style.min_width,
                         max_width: style.max_width,
-                        colspan: cell_elem.map(|e| e.colspan).unwrap_or(1),
-                        rowspan: cell_elem.map(|e| e.rowspan).unwrap_or(1),
+                        colspan: cell_elem.map(|e| usize::from(e.colspan)).unwrap_or(1),
+                        rowspan: cell_elem.map(|e| usize::from(e.rowspan)).unwrap_or(1),
                         background: style.background_color.map(|mut c| {
                             c[3] = (f32::from(c[3]) * style.opacity.clamp(0.0, 1.0)) as u8;
                             c
@@ -7655,20 +7691,7 @@ fn layout_chapters_inner(
         root_line_height: if vertical { 1.9 } else { 1.8 },
         abs_scale: settings.font_size / 16.0,
     };
-    let body_path = [
-        ElemRef::new("html"),
-        ElemRef {
-            tag: "body".to_string(),
-            class: None,
-            id: None,
-            style: None,
-            href: None,
-            colspan: 1,
-            rowspan: 1,
-            epub_type: None,
-            ..ElemRef::default()
-        },
-    ];
+    let body_path = [ElemRef::new("html"), ElemRef::bare("body")];
     let body_style = css.resolve_path_refs(&[&body_path[0], &body_path[1]], &resolve_ctx);
     let pitch = settings
         .line_pitch
@@ -10545,8 +10568,8 @@ mod glyph_tests {
     }
 
     /// 解析と組版の型の大きさが、今の値より大きくならないことを確かめる。章の解析のメモリは、
-    /// ブロックと行内の文脈が祖先の経路（`ElemRef` の列）を写す分が大きく、型が大きくなると
-    /// 章の大きさに比例して確保が増える。小さくなったときは、上限を下げる。
+    /// 要素の表の行（`ElemRef`）は、開くタグごとに 1 つ作られるので、型が大きくなると、章の大きさに
+    /// 比例して確保が増える。小さくなったときは、上限を下げる。
     #[test]
     fn the_parse_and_layout_types_do_not_grow() {
         use std::mem::size_of;
@@ -10556,7 +10579,17 @@ mod glyph_tests {
                 size_of::<crate::css::ComputedStyle>(),
                 1616,
             ),
-            ("ElemRef", size_of::<crate::html::ElemRef>(), 360),
+            ("ElemRef", size_of::<crate::html::ElemRef>(), 104),
+            (
+                "Row",
+                crate::html::ElemTable::row_and_tree_node_sizes_for_test().0,
+                112,
+            ),
+            (
+                "TreeNode",
+                crate::html::ElemTable::row_and_tree_node_sizes_for_test().1,
+                64,
+            ),
             ("Block", size_of::<crate::html::Block>(), 96),
             ("InlineContext", size_of::<crate::html::InlineContext>(), 48),
             ("Segment", size_of::<Segment>(), 160),
@@ -10871,5 +10904,248 @@ mod glyph_tests {
         assert_eq!(pick(&mut shaper, "monospace"), "monospace");
         // どれも無いときは、先頭のまま（あとは代わりの字体の探し方に任せる）。
         assert_eq!(pick(&mut shaper, "A, B"), "name:A");
+    }
+    /// 章を読み、タグが `tag` の要素を、根の下に（同じ親の節の下に）順に覚えへ入れたときの節の番号。
+    /// 同じ番号は、覚えが同じ要素とみなして節を共有したこと。
+    fn share_a_node(xhtml: &str, rel: crate::css::SelectorRelations, tag: &str) -> Vec<u32> {
+        let (_, table, _) = crate::html::parse_blocks_for_layout(xhtml, "c.xhtml", rel);
+        let mut cache = StyleCache::new();
+        table
+            .ids_for_test(tag)
+            .into_iter()
+            .map(|row| cache.child(&table, u32::MAX, row, ComputedStyle::default))
+            .collect()
+    }
+
+    fn all_relations() -> crate::css::SelectorRelations {
+        crate::css::SelectorRelations::all()
+    }
+
+    /// スタイルの覚えは、関係の一覧の中身が違う要素を、同じ節にしない（長さが同じでも）。
+    /// 兄弟の数・並び・`:has()` が読む子・`:nth-last-child` が読む数だけが違う、よく似た要素。
+    #[test]
+    fn style_cache_keeps_lookalike_elements_with_different_relations_apart() {
+        // 前の兄弟の種類だけが違う。
+        let nodes = share_a_node(
+            "<div><h1>a</h1><p>x</p></div><div><h2>a</h2><p>x</p></div>",
+            all_relations(),
+            "p",
+        );
+        assert_ne!(nodes[0], nodes[1], "前の兄弟の種類");
+        // 次の兄弟の種類だけが違う。
+        let nodes = share_a_node(
+            "<div><p>x</p><b>a</b></div><div><p>x</p><i>a</i></div>",
+            all_relations(),
+            "p",
+        );
+        assert_ne!(nodes[0], nodes[1], "次の兄弟の種類");
+        // 前の兄弟の並びだけが違う。
+        let nodes = share_a_node(
+            "<div><h1>a</h1><h2>a</h2><p>x</p></div><div><h2>a</h2><h1>a</h1><p>x</p></div>",
+            all_relations(),
+            "p",
+        );
+        assert_ne!(nodes[0], nodes[1], "兄弟の並び");
+        // `:has()` が読む子だけが違う。
+        let nodes = share_a_node(
+            "<div><p><b>x</b></p></div><div><p><i>x</i></p></div>",
+            all_relations(),
+            "p",
+        );
+        assert_ne!(nodes[0], nodes[1], "子の種類");
+        // `:nth-last-child` が読む兄弟の数だけが違う（先頭の p どうし）。
+        let nodes = share_a_node(
+            "<div><p>a</p><p>b</p></div><div><p>a</p><p>b</p><p>c</p></div>",
+            all_relations(),
+            "p",
+        );
+        assert_ne!(nodes[0], nodes[2], "兄弟の数");
+    }
+
+    /// 前の兄弟が、別の親の下の「先頭の同じ要素」のときは、同じ節を共有する（覚えが効く）。
+    #[test]
+    fn style_cache_shares_a_node_between_lookalike_elements() {
+        let rel = crate::css::SelectorRelations {
+            prev_siblings: true,
+            next_siblings: true,
+            has_tree: false,
+        };
+        let nodes = share_a_node(
+            "<div><h1>a</h1><p>x</p></div><div><h1>a</h1><p>x</p></div>",
+            rel,
+            "p",
+        );
+        assert_eq!(nodes[0], nodes[1]);
+        // 関係を引かないスタイルシートでは、位置と数が同じ要素は、章の中のどこにあっても同じ節。
+        let nodes = share_a_node(
+            "<div><p>x</p></div><div><p>x</p></div>",
+            crate::css::SelectorRelations::default(),
+            "p",
+        );
+        assert_eq!(nodes[0], nodes[1]);
+    }
+
+    /// 途中の `<body>`: 読みの鎖は `body` の行を置き直すが、木は開いている要素の子にする。
+    /// 鎖の親が同じで、関係だけが違う `body` の行が並ぶ。
+    fn mid_body_chapter(n: usize) -> String {
+        let mut xhtml = String::from("<html><body>");
+        for k in 0..n {
+            // 子の種類を 2 通りに振り分ける（値は同じで、関係の中身だけが違う）。
+            if k % 2 == 0 {
+                xhtml.push_str("<div><body><b>x</b><i>y</i></div>");
+            } else {
+                xhtml.push_str("<div><body><i>x</i><b>y</b></div>");
+            }
+        }
+        xhtml.push_str("</body></html>");
+        xhtml
+    }
+
+    /// 深さの上限の帯: 読みの鎖は `html`・`body` を含めて 256 で、木は 1 段深く積む。
+    /// 帯の要素の子（`q`）は、同じ鎖の親の下の、位置 1 の要素になる。
+    fn depth_band_chapter(n: usize) -> String {
+        let mut xhtml = String::from("<html><body>");
+        xhtml.push_str(&"<div>".repeat(253));
+        for k in 0..n {
+            if k % 2 == 0 {
+                xhtml.push_str("<span><q>か</q><b>x</b></span>");
+            } else {
+                xhtml.push_str("<span><q>か</q><i>x</i></span>");
+            }
+        }
+        xhtml.push_str(&"</div>".repeat(253));
+        xhtml.push_str("</body></html>");
+        xhtml
+    }
+
+    /// 章を読み、タグが `tag` の行を覚えへ順に入れる。節の番号と、覚えを返す。
+    /// `same_hash` が真なら、全部の行を同じ hash で引く（等しさだけが分け方を決める）。
+    fn fill_cache(xhtml: &str, tag: &str, same_hash: bool) -> (Vec<u32>, StyleCache, ElemTable) {
+        let (_, table, _) = crate::html::parse_blocks_for_layout(xhtml, "c.xhtml", all_relations());
+        let mut cache = StyleCache::new();
+        let nodes = table
+            .ids_for_test(tag)
+            .into_iter()
+            .map(|row| {
+                if same_hash {
+                    cache.child_with_key(&table, u32::MAX, row, 7, ComputedStyle::default)
+                } else {
+                    cache.child(&table, u32::MAX, row, ComputedStyle::default)
+                }
+            })
+            .collect();
+        (nodes, cache, table)
+    }
+
+    /// 同じ節に入った行どうしは、要素として等しい（共有が結果を変えない）。
+    fn assert_sharing_is_sound(nodes: &[u32], table: &ElemTable, tag: &str) {
+        let rows = table.ids_for_test(tag);
+        let mut first: HashMap<u32, usize> = HashMap::new();
+        for (i, &node) in nodes.iter().enumerate() {
+            let j = *first.entry(node).or_insert(i);
+            assert!(
+                table.get(rows[i]) == table.get(rows[j]),
+                "{tag} の {j} 番目と {i} 番目が、等しくないのに同じ節になった"
+            );
+        }
+    }
+
+    /// 鎖の親が同じで、関係だけが違う要素（途中の `<body>`、深さの帯の `q`）は、別の節になる。
+    /// 関係の等しさ（と hash）が、ふつうの木では効かない形（鎖の親と木の親が食い違う形）で効くことの試験。
+    #[test]
+    fn style_cache_keeps_lookalikes_apart_where_the_chain_and_the_tree_disagree() {
+        // 通常の hash（hash の印が分ける）と、hash を全部重ねた形（等しさだけが分ける）の両方で確かめる。
+        for same_hash in [false, true] {
+            // 途中の `<body>`: 子が `b`・`i` の行と、`i`・`b` の行。
+            let xhtml = mid_body_chapter(6);
+            let (nodes, _, table) = fill_cache(&xhtml, "body", same_hash);
+            // 本物の `body` に続いて、途中の `body` が 6 つ（読みが `body` の行を置き直すぶん、行は多い）。
+            assert!(nodes.len() >= 7, "body の行が {} しかない", nodes.len());
+            let mids = &nodes[nodes.len() - 6..];
+            let distinct: std::collections::HashSet<_> = mids.iter().collect();
+            assert_eq!(
+                distinct.len(),
+                mids.len(),
+                "途中の body は 1 つずつ別の節（hash を重ねた: {same_hash}）"
+            );
+            assert_sharing_is_sound(&nodes, &table, "body");
+            // 深さの帯: 子の `q` は、次の兄弟が `b` の行と `i` の行。
+            let xhtml = depth_band_chapter(6);
+            let (nodes, _, table) = fill_cache(&xhtml, "q", same_hash);
+            // `q` 1 つにつき 2 行で、1 行は `q` そのもの、もう 1 行は関係を持たない行（全部が 1 つの節を共有する）。
+            let own: Vec<u32> = nodes.iter().copied().step_by(2).collect();
+            let distinct: std::collections::HashSet<_> = own.iter().collect();
+            assert_eq!(own.len(), 6);
+            assert_eq!(
+                distinct.len(),
+                own.len(),
+                "帯の q は 1 つずつ別の節（hash を重ねた: {same_hash}）"
+            );
+            assert_sharing_is_sound(&nodes, &table, "q");
+        }
+    }
+
+    /// 似た要素が大量に並んでも、覚えが同じ hash の節と比べる数は、要素の数の 2 乗に増えない。
+    /// 秒ではなく比べた回数を数えるので、機械の揺れで落ちない。
+    #[test]
+    fn style_cache_compares_do_not_grow_quadratically_with_lookalikes() {
+        for (name, chapter, tag) in [
+            (
+                "途中の body",
+                mid_body_chapter as fn(usize) -> String,
+                "body",
+            ),
+            ("深さの帯", depth_band_chapter as fn(usize) -> String, "q"),
+        ] {
+            let small = fill_cache(&chapter(1_000), tag, false).1.compares;
+            let large = fill_cache(&chapter(2_000), tag, false).1.compares;
+            // 要素 1 つあたりの比べが、定数（hash が重ならない形では、ほぼ 0）に収まる。
+            assert!(
+                large <= 2 * small + 2_000,
+                "{name}: 1,000 個で {small} 回、2,000 個で {large} 回（2 乗で増えている）"
+            );
+            assert!(large <= 2_000 * 4, "{name}: 2,000 個で {large} 回は多い");
+        }
+    }
+
+    /// hash が全部重なっても、1 回の引きで比べる数は上限（`MAX_SAME_HASH_COMPARES`）まで。
+    /// 上限に達したら新しい節を作る。共有が減るだけで、等しくない要素が同じ節になることはない。
+    #[test]
+    fn style_cache_caps_the_comparisons_when_every_hash_collides() {
+        let n = 400;
+        let xhtml = mid_body_chapter(n);
+        let (_, table, _) =
+            crate::html::parse_blocks_for_layout(&xhtml, "c.xhtml", all_relations());
+        let rows = table.ids_for_test("body");
+        let mut cache = StyleCache::new();
+        let nodes: Vec<u32> = rows
+            .iter()
+            .map(|&row| cache.child_with_key(&table, u32::MAX, row, 7, ComputedStyle::default))
+            .collect();
+        assert!(
+            cache.compares <= (rows.len() * MAX_SAME_HASH_COMPARES) as u64,
+            "比べた回数 {} は、行の数 × 上限を超えた",
+            cache.compares
+        );
+        assert!(cache.capped > 0, "上限に当たる形のはずが、当たらなかった");
+        assert_sharing_is_sound(&nodes, &table, "body");
+        // 同じ行を引き直すと、同じ節に戻る（行ごとの覚え）。
+        let again = cache.child_with_key(&table, u32::MAX, rows[0], 7, ComputedStyle::default);
+        assert_eq!(again, nodes[0]);
+    }
+
+    /// ふつうの章（合成の章の全部）では、同じ hash の節が上限に届かない。
+    #[test]
+    fn style_cache_never_reaches_the_comparison_cap_on_ordinary_chapters() {
+        for (name, _, xhtml) in crate::html_structure_tests::items() {
+            let (_, table, _) =
+                crate::html::parse_blocks_for_layout(&xhtml, "c.xhtml", all_relations());
+            let mut cache = StyleCache::new();
+            for i in 0..table.len() {
+                let row = ElemId::from_index_for_test(i);
+                cache.child(&table, u32::MAX, row, ComputedStyle::default);
+            }
+            assert_eq!(cache.capped, 0, "{name}: 比べる数の上限に当たった");
+        }
     }
 }

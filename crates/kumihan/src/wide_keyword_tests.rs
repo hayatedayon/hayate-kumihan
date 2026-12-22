@@ -6,11 +6,10 @@ use crate::html::ElemRef;
 const F: f32 = 20.0;
 
 fn elem(tag: &str, class: Option<&str>) -> ElemRef {
-    ElemRef {
-        tag: tag.to_string(),
-        class: class.map(|c| c.to_string()),
-        ..ElemRef::default()
-    }
+    let mut e = ElemRef::default();
+    e.tag = tag.into();
+    e.class = class.map(crate::html::Tag::from);
+    e
 }
 
 fn ctx() -> ResolveContext {

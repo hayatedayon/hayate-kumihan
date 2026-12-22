@@ -4,14 +4,15 @@ use crate::css::{ComputedStyle, ResolveContext, StyleSheet};
 use crate::html::ElemRef;
 
 fn elem(tag: &str, class: Option<&str>, attrs: &[(&str, &str)]) -> ElemRef {
-    let mut e = ElemRef {
-        tag: tag.to_string(),
-        class: class.map(|c| c.to_string()),
-        ..ElemRef::default()
-    };
-    for (k, v) in attrs {
-        e.attrs.push((k.to_string(), v.to_string()));
-    }
+    let mut e = ElemRef::default();
+    e.tag = tag.into();
+    e.class = class.map(crate::html::Tag::from);
+    e.set_attrs(
+        attrs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    );
     e
 }
 

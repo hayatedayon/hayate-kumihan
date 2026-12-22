@@ -241,6 +241,8 @@ mod test_scaling_check {
 #[cfg(test)]
 mod html_light_tests;
 #[cfg(test)]
+mod html_relations_tests;
+#[cfg(test)]
 mod html_structure_tests;
 #[cfg(test)]
 mod html_test_inputs;
@@ -320,8 +322,8 @@ use {
     },
     formats::list_renditions,
     html::{
-        chapter_plain_text, parse_chapter, Block, ElemRef, ElemSummary, Inline, InlineContext,
-        ParsedChapter, SemanticEntry,
+        chapter_plain_text, parse_chapter, Block, ElemRef, Inline, InlineContext, ParsedChapter,
+        SemanticEntry,
     },
     search::{search_book, search_book_each, SearchError},
     text_decode::decode_text_bytes,
@@ -6291,10 +6293,11 @@ mod coverage_tests {
     }
 
     /// Regression: the flex/grid container key used to be built with
-    /// `{:?}` on the element path. `ElemSummary`'s derived `Debug`
-    /// follows `prev_siblings` recursively and each sibling lists all
-    /// of its own previous siblings, so the text doubled with every
-    /// item (a 5-item grid reached ~400 MB, 8 items several GB).
+    /// `{:?}` on the element path. The derived `Debug` of the sibling
+    /// summaries an element then carried followed `prev_siblings` recursively
+    /// and each sibling listed all of its own previous siblings, so the text
+    /// doubled with every item (a 5-item grid reached ~400 MB, 8 items
+    /// several GB).
     /// A 40-item flex row and a 40-item grid must lay out at once.
     #[test]
     fn many_item_flex_and_grid_do_not_blow_up() {
