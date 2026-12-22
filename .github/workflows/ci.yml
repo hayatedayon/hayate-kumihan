@@ -187,6 +187,13 @@ jobs:
       - name: Library tests (default features)
         run: cargo test -p hayate-kumihan --locked
 
+      # `kfx` は既定の feature ではないので、ファイルを開いたまま範囲を読む道は、ここで足して確かめる。
+      - name: KFX unit tests (kfx feature)
+        run: cargo test -p hayate-kumihan --features kfx --locked --lib kfx
+
+      - name: KFX memory test (kfx feature)
+        run: cargo test -p hayate-kumihan --features kfx --locked --test kfx_memory
+
       # この試験は、組版の基準（表示リスト）のほかに、字形の画像の基準（字形の画素と、ページの絵の
       # 画素の hash）も比べる。Windows と macOS でも画素が同じであることを、ここで確かめる。
       - name: Baseline of the synthetic books and of the glyph images
