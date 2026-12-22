@@ -109,9 +109,11 @@ impl Face {
 /// 整形に使う面を覚える数の上限。超えたら覚えを捨てて、また作る。
 const FACE_LIMIT: usize = 512;
 
-/// 字体の一覧と、ロケールと、読み込んだ面。
+/// 字体の一覧と、漢字の代わりの字体を選ぶ地域と、読み込んだ面。
 pub(crate) struct FontSystem {
-    locale: String,
+    /// 漢字の代わりの字体を選ぶ地域（OS の言語の主な言語から決め、決まらなければ日本）。作業用の
+    /// `FontSystem` を作り直すときは、この地域を渡す。
+    han: crate::font_order::HanForm,
     /// 代わりの字体の表を引く OS。動いている OS（`Os::HOST`）で、試験だけが替える。
     os: crate::font_order::Os,
     db: Database,
@@ -123,8 +125,15 @@ pub(crate) struct FontSystem {
 
 impl FontSystem {
     pub(crate) fn new_with_locale_and_db(locale: String, db: Database) -> Self {
+        let han = crate::font_order::HanForm::of_language(&locale)
+            .unwrap_or(crate::font_order::HanForm::DEFAULT);
+        Self::new_with_han_and_db(han, db)
+    }
+
+    /// 地域を決めて作る（作業用の `FontSystem`、字体を外したあとの作り直し）。
+    pub(crate) fn new_with_han_and_db(han: crate::font_order::HanForm, db: Database) -> Self {
         Self {
-            locale,
+            han,
             os: crate::font_order::Os::HOST,
             db,
             fonts: HashMap::new(),
@@ -171,15 +180,16 @@ impl FontSystem {
             &self.db,
             self.os,
             extra_forbidden,
-            &self.locale,
+            self.han,
             request,
             scripts,
             word,
         )
     }
 
-    pub(crate) fn locale(&self) -> &str {
-        &self.locale
+    /// 漢字の代わりの字体を選ぶ地域。
+    pub(crate) fn han(&self) -> crate::font_order::HanForm {
+        self.han
     }
 
     #[cfg(test)]
@@ -269,8 +279,12 @@ impl FontSystem {
 
 /// この機械のシステムの字体を読み込んだ一覧と、この機械のロケール。起動で 1 度だけ呼ぶ
 /// （機械の字体の数によっては、時間がかかる）。
+///
+/// ロケールは、機械が返す並びを先頭から見て、漢字の字体を決められる最初のもの。どれも決められなければ
+/// 最初のもの（無ければ `en-US`）。表示が英語で 2 番目が日本語の機械でも、日本語になる。
 pub(crate) fn system_locale_and_db() -> (String, Database) {
-    let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".to_string());
+    let locales: Vec<String> = sys_locale::get_locales().collect();
+    let locale = choose_locale(&locales);
     let mut db = Database::new();
     db.load_system_fonts();
     // 総称の家族が指す字体の名前。
@@ -278,4 +292,67 @@ pub(crate) fn system_locale_and_db() -> (String, Database) {
     db.set_sans_serif_family("Open Sans");
     db.set_serif_family("DejaVu Serif");
     (locale, db)
+}
+
+/// 機械が返したロケールの並びから、使う 1 つを選ぶ。先頭から見て、漢字の字体を決められる最初のもの。
+/// どれも決められなければ最初のもの（無ければ `en-US`）。
+fn choose_locale(locales: &[String]) -> String {
+    locales
+        .iter()
+        .find(|locale| crate::font_order::HanForm::of_language(locale).is_some())
+        .or_else(|| locales.first())
+        .cloned()
+        .unwrap_or_else(|| "en-US".to_string())
+}
+
+#[cfg(test)]
+mod locale_tests {
+    use super::*;
+    use crate::font_order::HanForm;
+
+    fn pick(locales: &[&str]) -> String {
+        choose_locale(&locales.iter().map(|s| (*s).to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn the_first_locale_that_tells_a_han_form_is_chosen() {
+        assert_eq!(pick(&["ja-JP", "en-US"]), "ja-JP");
+        // 表示が英語で 2 番目が日本語の機械は、日本語になる。
+        assert_eq!(pick(&["en", "ja-JP"]), "ja-JP");
+        assert_eq!(pick(&["en-US", "zh-Hant-TW", "ja"]), "zh-Hant-TW");
+        // どれも決められなければ最初のもの。無ければ `en-US`。
+        assert_eq!(pick(&["fr-FR", "en-US"]), "fr-FR");
+        assert_eq!(pick(&[]), "en-US");
+    }
+
+    #[test]
+    fn a_font_system_made_with_a_han_form_keeps_it() {
+        for han in [
+            crate::font_order::HanForm::Ja,
+            crate::font_order::HanForm::Ko,
+            crate::font_order::HanForm::Sc,
+            crate::font_order::HanForm::Tc,
+            crate::font_order::HanForm::Hk,
+        ] {
+            let system = FontSystem::new_with_han_and_db(han, Database::new());
+            assert_eq!(system.han(), han);
+        }
+    }
+
+    #[test]
+    fn the_font_system_takes_the_han_form_of_the_main_part_of_the_language() {
+        let form = |locale: &str| {
+            FontSystem::new_with_locale_and_db(locale.to_string(), Database::new()).han()
+        };
+        assert_eq!(form("ja"), HanForm::Ja);
+        assert_eq!(form("ja-JP"), HanForm::Ja);
+        assert_eq!(form("ko-KR"), HanForm::Ko);
+        assert_eq!(form("zh-Hant-TW"), HanForm::Tc);
+        assert_eq!(form("zh-HK"), HanForm::Hk);
+        assert_eq!(form("zh-CN"), HanForm::Sc);
+        // 言語が決まらないときは日本語。
+        assert_eq!(form("en-US"), HanForm::Ja);
+        assert_eq!(form(""), HanForm::Ja);
+        assert_eq!(form("C"), HanForm::Ja);
+    }
 }

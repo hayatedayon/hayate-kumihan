@@ -3,18 +3,24 @@
 //! 順は、cosmic-text の `FontFallbackIter` と `get_font_matches` が決めていたものを写して作った。
 //! 写したあと cosmic-text を外したので、そのときの結果を、控え（`GOLDEN_ORDERS`・`GOLDEN_UNIX_TABLE`）に
 //! 残して比べている。控えは、全部の組み合わせ（OS 3 つ、ロケール 8 つ、家族・太さ・幅・傾き・文字種・語）で
-//! cosmic-text が返した面の並びを、面の番号の並びにして FNV-1a 64 に通した値。
+//! 面の並びを、面の番号の並びにして FNV-1a 64 に通した値。`ja`・`zh-TW`・`zh-HK`・`ko`・`zh-CN` の 15 行は
+//! cosmic-text が返した値で、`ja-JP`・`en-US`・空の 9 行は、言語の読みの結果が日本になるので `ja` の行と
+//! 同じ値にしてある（漢字の字体を言語の主な部分で選ぶようにした）。
 //!
 //! 面は `test_faces` の合成の一覧（太さ違い、傾き、幅、等幅、絵文字、OS 3 つの表に出る家族名）に、
 //! 本の字体の印を持つ面を 1 つ足したもの。
 
 use super::*;
+
+/// ロケールの文字列から、地域（決まらなければ日本）。`FontSystem` が作るときと同じ決め方。
+fn han_of(locale: &str) -> HanForm {
+    HanForm::of_language(locale).unwrap_or(HanForm::DEFAULT)
+}
 use crate::fonts::BOOK_FAMILY_MARKER;
 use crate::test_faces;
 use fontdb::Language;
 use unicode_script::UnicodeScript;
 
-const LOCALES: &[&str] = &["ja", "ja-JP", "en-US", "zh-TW", "zh-HK", "ko", "zh-CN", ""];
 const OSES: &[Os] = &[Os::Unix, Os::Windows, Os::Macos];
 const BOOK_NAME: &str = "\u{1}kumihan-book-test";
 
@@ -79,32 +85,33 @@ fn feed(h: &mut u64, text: &str) {
 
 const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;
 
-/// OS とロケールごとの、cosmic-text が返した並びの控え（OS、ロケール、組み合わせの数、値）。
+/// OS とロケールごとの並びの控え（OS、ロケール、組み合わせの数、値）。上の説明のとおり、`ja`・`zh-TW`・
+/// `zh-HK`・`ko`・`zh-CN` の行は cosmic-text が返した値、`ja-JP`・`en-US`・空の行は `ja` の行と同じ値。
 const GOLDEN_ORDERS: &[(Os, &str, usize, u64)] = &[
     (Os::Unix, "ja", 10296, 0x5e0b0e3c4a81d429),
-    (Os::Unix, "ja-JP", 10296, 0xcb8bf374f3d48919),
-    (Os::Unix, "en-US", 10296, 0xcb8bf374f3d48919),
+    (Os::Unix, "ja-JP", 10296, 0x5e0b0e3c4a81d429),
+    (Os::Unix, "en-US", 10296, 0x5e0b0e3c4a81d429),
     (Os::Unix, "zh-TW", 10296, 0x4783119ef9cb240d),
     (Os::Unix, "zh-HK", 10296, 0x4783119ef9cb240d),
     (Os::Unix, "ko", 10296, 0x4783119ef9cb240d),
     (Os::Unix, "zh-CN", 10296, 0xcb8bf374f3d48919),
-    (Os::Unix, "", 10296, 0xcb8bf374f3d48919),
+    (Os::Unix, "", 10296, 0x5e0b0e3c4a81d429),
     (Os::Windows, "ja", 10296, 0x82d3e38527b57ca5),
-    (Os::Windows, "ja-JP", 10296, 0x716a9b0575626495),
-    (Os::Windows, "en-US", 10296, 0x716a9b0575626495),
+    (Os::Windows, "ja-JP", 10296, 0x82d3e38527b57ca5),
+    (Os::Windows, "en-US", 10296, 0x82d3e38527b57ca5),
     (Os::Windows, "zh-TW", 10296, 0xa7f4d81d510f405d),
     (Os::Windows, "zh-HK", 10296, 0xa7f4d81d510f405d),
     (Os::Windows, "ko", 10296, 0xa7f4d81d510f405d),
     (Os::Windows, "zh-CN", 10296, 0x716a9b0575626495),
-    (Os::Windows, "", 10296, 0x716a9b0575626495),
+    (Os::Windows, "", 10296, 0x82d3e38527b57ca5),
     (Os::Macos, "ja", 10296, 0x2a17b1c1d7ff89dd),
-    (Os::Macos, "ja-JP", 10296, 0xfb29955a9a18ede1),
-    (Os::Macos, "en-US", 10296, 0xfb29955a9a18ede1),
+    (Os::Macos, "ja-JP", 10296, 0x2a17b1c1d7ff89dd),
+    (Os::Macos, "en-US", 10296, 0x2a17b1c1d7ff89dd),
     (Os::Macos, "zh-TW", 10296, 0xfb29955a9a18ede1),
     (Os::Macos, "zh-HK", 10296, 0xfb29955a9a18ede1),
     (Os::Macos, "ko", 10296, 0xfb29955a9a18ede1),
     (Os::Macos, "zh-CN", 10296, 0xfb29955a9a18ede1),
-    (Os::Macos, "", 10296, 0xfb29955a9a18ede1),
+    (Os::Macos, "", 10296, 0x2a17b1c1d7ff89dd),
 ];
 
 /// 覚えを通る道（同じ `MatchCache` を使い続ける）と、通らない道（毎回新しい `MatchCache`）は、
@@ -133,7 +140,7 @@ fn the_remembered_order_is_the_order_of_the_first_time() {
                 &db,
                 os,
                 &[BOOK_FAMILY_MARKER],
-                locale,
+                han_of(locale),
                 request,
                 scripts,
                 word,
@@ -143,7 +150,7 @@ fn the_remembered_order_is_the_order_of_the_first_time() {
                 &db,
                 os,
                 &[BOOK_FAMILY_MARKER],
-                locale,
+                han_of(locale),
                 request,
                 scripts,
                 word,
@@ -189,7 +196,7 @@ fn the_remembered_order_is_the_order_of_the_first_time() {
 }
 
 #[test]
-fn the_order_equals_the_recorded_order_of_cosmic_text() {
+fn the_order_equals_the_recorded_order() {
     let script_sets: &[&[Script]] = &[
         &[],
         &[Script::Han],
@@ -227,7 +234,7 @@ fn the_order_equals_the_recorded_order_of_cosmic_text() {
                                     &db,
                                     os,
                                     &[BOOK_FAMILY_MARKER],
-                                    locale,
+                                    han_of(locale),
                                     &request,
                                     scripts,
                                     word,
@@ -269,7 +276,7 @@ fn the_orders_are_not_all_the_same() {
             &db,
             os,
             &[BOOK_FAMILY_MARKER],
-            locale,
+            han_of(locale),
             &request,
             &[Script::Han],
             "見",
@@ -277,9 +284,11 @@ fn the_orders_are_not_all_the_same() {
     };
     assert_ne!(order(Os::Unix, "ja"), order(Os::Windows, "ja"));
     assert_ne!(order(Os::Windows, "ja"), order(Os::Macos, "ja"));
-    assert_ne!(order(Os::Unix, "ja"), order(Os::Unix, "en-US"));
-    // 漢字は、ロケールがちょうど `ja` でないと中国語の字体に行く（今の動きをそのまま写した）。
-    assert_ne!(order(Os::Unix, "ja"), order(Os::Unix, "ja-JP"));
+    assert_ne!(order(Os::Unix, "ja"), order(Os::Unix, "zh-CN"));
+    // 漢字の字体は、言語の主な部分で決まる（`ja-JP` も日本語）。言語が決まらないものも日本語。
+    assert_eq!(order(Os::Unix, "ja"), order(Os::Unix, "ja-JP"));
+    assert_eq!(order(Os::Unix, "ja"), order(Os::Unix, "en-US"));
+    assert_eq!(order(Os::Unix, "ja"), order(Os::Unix, ""));
 }
 
 #[test]
@@ -301,7 +310,7 @@ fn a_book_face_is_never_a_fallback_but_can_be_named() {
             &db,
             os,
             &[BOOK_FAMILY_MARKER],
-            "ja",
+            HanForm::Ja,
             &other,
             &[Script::Han],
             "見",
@@ -315,7 +324,7 @@ fn a_book_face_is_never_a_fallback_but_can_be_named() {
             &db,
             os,
             &[BOOK_FAMILY_MARKER],
-            "ja",
+            HanForm::Ja,
             &named,
             &[Script::Han],
             "見",
@@ -324,9 +333,8 @@ fn a_book_face_is_never_a_fallback_but_can_be_named() {
     }
 }
 
-/// 表が引く文字種。名前は、`unicode_script` の版で `Debug` の綴りが変わっても控えの値が変わらないように、
-/// ここに書いた固定の文字列を使う。控えの値は、この並びの番号（0 から）を使って作る。表に文字種を足したら、
-/// 最後に足す。
+/// 表が引く文字種。控えの値は、この並びの番号（0 から）を使って作る（`unicode_script` の版で `Debug` の
+/// 綴りが変わっても、控えの値が変わらない）。名前は読む人のため。表に文字種を足したら、最後に足す。
 const TABLE_SCRIPTS: &[(Script, &str)] = &[
     (Script::Adlam, "Adlam"),
     (Script::Arabic, "Arabic"),
@@ -378,14 +386,13 @@ const TABLE_SCRIPTS: &[(Script, &str)] = &[
     (Script::Yi, "Yi"),
 ];
 
-/// 表が言語で変わる所の引き方（言語の名前、控えの値に使う固定の番号）。
-/// どの文字列も、表の中では次の 5 通りのどれかと同じ家族を返す。
-const TABLE_FORMS: &[(&str, u8)] = &[
-    ("ja", 1),
-    ("ko", 2),
-    ("zh-CN", 3),
-    ("zh-TW", 4),
-    ("zh-HK", 5),
+/// 表が言語で変わる所の引き方。控えの値には、`HanForm::code` の固定の番号を使う。
+const TABLE_FORMS: &[HanForm] = &[
+    HanForm::Ja,
+    HanForm::Ko,
+    HanForm::Sc,
+    HanForm::Tc,
+    HanForm::Hk,
 ];
 
 /// FNV-1a 64 に、バイト列を足す。
@@ -413,9 +420,9 @@ fn table_hash(os: Os) -> u64 {
     feed_families(&mut h, os.common());
     feed_families(&mut h, os.forbidden());
     for (number, &(script, _)) in TABLE_SCRIPTS.iter().enumerate() {
-        for &(locale, form) in TABLE_FORMS {
-            feed_bytes(&mut h, &[number as u8, form]);
-            feed_families(&mut h, os.script(script, locale));
+        for &form in TABLE_FORMS {
+            feed_bytes(&mut h, &[number as u8, form.code()]);
+            feed_families(&mut h, os.script(script, form));
         }
     }
     let mut seen = BTreeSet::new();
@@ -427,22 +434,24 @@ fn table_hash(os: Os) -> u64 {
         if !seen.insert(script as u8) || TABLE_SCRIPTS.iter().any(|&(s, _)| s == script) {
             continue;
         }
-        for locale in LOCALES {
-            assert!(os.script(script, locale).is_empty(), "{os:?} {script:?}");
+        for &form in TABLE_FORMS {
+            assert!(os.script(script, form).is_empty(), "{os:?} {script:?}");
         }
     }
     assert!(seen.len() > 100, "{}", seen.len());
     h
 }
 
-/// Unix の表の控え。`Debug` の綴りで作っていた前の作りの値（cosmic-text の `PlatformFallback`（Unix）が返した
-/// 値と同じことを、外す前に確かめた）が、同じ表に対して 0x8fb1_d09c_3d56_42d6 だったことを、作りを替える
-/// 前の同じ実行で確かめて、そのときの今の作りの値を控えた。
-const GOLDEN_UNIX_TABLE: u64 = 0xb923_e65d_f0d2_e5b1;
-/// Windows・macOS の表の控え。前の作りの値は 0x1f0b_6e0b_2ad8_3d4e と 0x5673_780e_0bf3_4571 で、同じ確かめを
-/// した。並びの控えと合わせて、表が変わると落ちる。
-const GOLDEN_WINDOWS_TABLE: u64 = 0x0786_5714_cf24_6113;
-const GOLDEN_MACOS_TABLE: u64 = 0xd2d7_4620_2c63_6d0d;
+/// Unix の表の控え。作りを `Debug` の綴りから欄ごとのバイトに替えたとき、前の作りの値（cosmic-text の
+/// `PlatformFallback`（Unix）が返した値と同じことを、外す前に確かめた 0x8fb1_d09c_3d56_42d6）が、同じ表に
+/// 対して今の作りの値（0xb923_e65d_f0d2_e5b1）と同じ実行で合うことを確かめた。そのあと、香港の並びに
+/// 台湾の家族を足して、次の値になった。
+const GOLDEN_UNIX_TABLE: u64 = 0xe246_4196_d6eb_ff3b;
+/// Windows・macOS の表の控え。作りを替えたときの値は 0x0786_5714_cf24_6113 と 0xd2d7_4620_2c63_6d0d
+/// （前の作りの値は 0x1f0b_6e0b_2ad8_3d4e と 0x5673_780e_0bf3_4571）で、同じ確かめをした。並びの控えと
+/// 合わせて、表が変わると落ちる。
+const GOLDEN_WINDOWS_TABLE: u64 = 0xc57f_eb4b_1b24_8f69;
+const GOLDEN_MACOS_TABLE: u64 = 0xb7b4_e0dc_5f90_b012;
 
 #[test]
 fn the_tables_are_the_recorded_tables() {
@@ -451,10 +460,420 @@ fn the_tables_are_the_recorded_tables() {
         table_hash(Os::Windows),
         table_hash(Os::Macos),
     );
+    // 控えを意図して変えるとき（表を変えたとき）は、`HAYATE_PRINT_GOLDEN=1` で新しい値を出す。
+    if std::env::var_os("HAYATE_PRINT_GOLDEN").is_some() {
+        println!("unix={unix:#018x} windows={windows:#018x} macos={macos:#018x}");
+    }
     assert_ne!(unix, windows);
     assert_ne!(windows, macos);
     assert_ne!(unix, macos);
     assert_eq!(unix, GOLDEN_UNIX_TABLE);
     assert_eq!(windows, GOLDEN_WINDOWS_TABLE);
     assert_eq!(macos, GOLDEN_MACOS_TABLE);
+}
+
+/// 言語ごとの代わりの字体の試験に使う字体の一覧。`test_faces::FACES` は変えず（足すと総当たりの並びが
+/// 変わり、上の控えが全部変わる）、ここだけで、3 つの表が言語で選ぶ家族を全部そろえる。中身は同じ
+/// 字体で、見るのは、どの家族の面が選ばれたか。
+fn han_database() -> Database {
+    let mut db = Database::new();
+    let ids = test_faces::install(&mut db);
+    let template = db.face(ids[0]).expect("面がある").clone();
+    for (family, weight) in [
+        // Unix
+        ("Noto Sans CJK KR", 400),
+        ("Noto Sans CJK HK", 400),
+        ("Noto Sans CJK TC", 400),
+        // Windows
+        ("Malgun Gothic", 400),
+        ("MingLiU_HKSCS", 400),
+        ("Microsoft JhengHei UI", 400),
+        // macOS（`Hiragino Sans` は、`FACES` では 300 と 600 だけなので、400 を足す）
+        ("Hiragino Sans", 400),
+        ("Apple SD Gothic Neo", 400),
+        ("PingFang SC", 400),
+        ("PingFang TC", 400),
+        ("PingFang HK", 400),
+    ] {
+        let mut info = template.clone();
+        info.families = vec![(family.to_string(), Language::English_UnitedStates)];
+        info.post_script_name = format!("{family}-{weight}");
+        info.weight = Weight(weight);
+        db.push_face_info(info);
+    }
+    db
+}
+
+/// 家族名で面を引く。
+fn family_of(db: &Database, id: ID) -> String {
+    db.face(id).expect("面がある").families[0].0.clone()
+}
+
+/// 漢字だけを含む語の、指定の家族に字が無いとき（`Nosuch`）の最初の候補の家族。
+fn first_han_family(db: &Database, os: Os, han: HanForm) -> String {
+    let request = Request {
+        family: Family::Name("Nosuch"),
+        weight: Weight(400),
+        stretch: Stretch::Normal,
+        style: Style::Normal,
+    };
+    let order = candidates(
+        db,
+        os,
+        &[BOOK_FAMILY_MARKER],
+        han,
+        &request,
+        &[Script::Han],
+        "見",
+    );
+    family_of(db, *order.first().expect("候補がある"))
+}
+
+#[test]
+fn each_table_picks_the_family_of_the_han_form() {
+    let db = han_database();
+    let expected: &[(Os, HanForm, &str)] = &[
+        (Os::Unix, HanForm::Ja, "Noto Sans CJK JP"),
+        (Os::Unix, HanForm::Ko, "Noto Sans CJK KR"),
+        (Os::Unix, HanForm::Sc, "Noto Sans CJK SC"),
+        (Os::Unix, HanForm::Tc, "Noto Sans CJK TC"),
+        (Os::Unix, HanForm::Hk, "Noto Sans CJK HK"),
+        (Os::Windows, HanForm::Ja, "Yu Gothic"),
+        (Os::Windows, HanForm::Ko, "Malgun Gothic"),
+        (Os::Windows, HanForm::Sc, "Microsoft YaHei UI"),
+        (Os::Windows, HanForm::Tc, "Microsoft JhengHei UI"),
+        (Os::Windows, HanForm::Hk, "MingLiU_HKSCS"),
+        (Os::Macos, HanForm::Ja, "Hiragino Sans"),
+        (Os::Macos, HanForm::Ko, "Apple SD Gothic Neo"),
+        (Os::Macos, HanForm::Sc, "PingFang SC"),
+        (Os::Macos, HanForm::Tc, "PingFang TC"),
+        (Os::Macos, HanForm::Hk, "PingFang HK"),
+    ];
+    for &(os, han, family) in expected {
+        assert_eq!(first_han_family(&db, os, han), family, "{os:?} {han:?}");
+    }
+}
+
+/// ロケールの文字列から、3 つの OS で選ばれる漢字の家族（`FontSystem` が作るときと同じ決め方）。
+#[test]
+fn a_locale_picks_the_family_by_the_main_part_of_the_language() {
+    let db = han_database();
+    // (ロケール, Unix, Windows, macOS)
+    let expected: &[(&str, &str, &str, &str)] = &[
+        ("ja", "Noto Sans CJK JP", "Yu Gothic", "Hiragino Sans"),
+        ("ja-JP", "Noto Sans CJK JP", "Yu Gothic", "Hiragino Sans"),
+        ("ja_JP", "Noto Sans CJK JP", "Yu Gothic", "Hiragino Sans"),
+        (
+            "ko-KR",
+            "Noto Sans CJK KR",
+            "Malgun Gothic",
+            "Apple SD Gothic Neo",
+        ),
+        (
+            "zh-CN",
+            "Noto Sans CJK SC",
+            "Microsoft YaHei UI",
+            "PingFang SC",
+        ),
+        (
+            "zh-Hans",
+            "Noto Sans CJK SC",
+            "Microsoft YaHei UI",
+            "PingFang SC",
+        ),
+        (
+            "zh-TW",
+            "Noto Sans CJK TC",
+            "Microsoft JhengHei UI",
+            "PingFang TC",
+        ),
+        (
+            "zh-Hant",
+            "Noto Sans CJK TC",
+            "Microsoft JhengHei UI",
+            "PingFang TC",
+        ),
+        (
+            "zh-Hant-TW",
+            "Noto Sans CJK TC",
+            "Microsoft JhengHei UI",
+            "PingFang TC",
+        ),
+        ("zh-HK", "Noto Sans CJK HK", "MingLiU_HKSCS", "PingFang HK"),
+        ("zh-MO", "Noto Sans CJK HK", "MingLiU_HKSCS", "PingFang HK"),
+        ("yue", "Noto Sans CJK HK", "MingLiU_HKSCS", "PingFang HK"),
+        // 言語が決まらないものは日本語。
+        ("en-US", "Noto Sans CJK JP", "Yu Gothic", "Hiragino Sans"),
+        ("", "Noto Sans CJK JP", "Yu Gothic", "Hiragino Sans"),
+        ("und", "Noto Sans CJK JP", "Yu Gothic", "Hiragino Sans"),
+        ("C", "Noto Sans CJK JP", "Yu Gothic", "Hiragino Sans"),
+    ];
+    for &(locale, unix, windows, macos) in expected {
+        let han = han_of(locale);
+        assert_eq!(first_han_family(&db, Os::Unix, han), unix, "{locale:?}");
+        assert_eq!(
+            first_han_family(&db, Os::Windows, han),
+            windows,
+            "{locale:?}"
+        );
+        assert_eq!(first_han_family(&db, Os::Macos, han), macos, "{locale:?}");
+    }
+}
+
+/// かなとハングルは言語によらず固定で、注音は Unix の表だけが言語で選ぶ（今までの動き）。
+#[test]
+fn only_han_and_bopomofo_follow_the_han_form() {
+    let db = han_database();
+    let request = Request {
+        family: Family::Name("Nosuch"),
+        weight: Weight(400),
+        stretch: Stretch::Normal,
+        style: Style::Normal,
+    };
+    let first = |os, han, script| {
+        let order = candidates(
+            &db,
+            os,
+            &[BOOK_FAMILY_MARKER],
+            han,
+            &request,
+            &[script],
+            "あ",
+        );
+        family_of(&db, *order.first().expect("候補がある"))
+    };
+    for os in OSES {
+        for han in [
+            HanForm::Ja,
+            HanForm::Ko,
+            HanForm::Sc,
+            HanForm::Tc,
+            HanForm::Hk,
+        ] {
+            assert_eq!(
+                first(*os, han, Script::Hiragana),
+                first(*os, HanForm::Ja, Script::Hiragana)
+            );
+            assert_eq!(
+                first(*os, han, Script::Katakana),
+                first(*os, HanForm::Ja, Script::Katakana)
+            );
+            assert_eq!(
+                first(*os, han, Script::Hangul),
+                first(*os, HanForm::Ko, Script::Hangul)
+            );
+        }
+    }
+    assert_eq!(
+        first(Os::Unix, HanForm::Tc, Script::Bopomofo),
+        "Noto Sans CJK TC"
+    );
+    assert_eq!(
+        first(Os::Unix, HanForm::Ja, Script::Bopomofo),
+        "Noto Sans CJK JP"
+    );
+}
+
+/// 同じ覚えで地域を替えながら呼んでも、先頭の並びは地域ごとに正しく、覚えを通る道と通らない道が
+/// 同じ。かなだけの語は、地域によらず同じ並びを共有する。
+#[test]
+fn the_remembered_head_follows_the_han_form() {
+    let db = han_database();
+    let mut cache = MatchCache::default();
+    let request = Request {
+        family: Family::Name("Nosuch"),
+        weight: Weight(400),
+        stretch: Stretch::Normal,
+        style: Style::Normal,
+    };
+    let forms = [
+        HanForm::Ja,
+        HanForm::Ko,
+        HanForm::Sc,
+        HanForm::Tc,
+        HanForm::Hk,
+    ];
+    for round in 0..3 {
+        for han in forms {
+            for (scripts, word) in [
+                (&[Script::Han][..], "見"),
+                (&[Script::Hiragana][..], "あ"),
+                (&[Script::Han, Script::Hiragana][..], "見あ"),
+                (&[Script::Bopomofo][..], "ㄅ"),
+            ] {
+                let fresh = candidates(
+                    &db,
+                    Os::Unix,
+                    &[BOOK_FAMILY_MARKER],
+                    han,
+                    &request,
+                    scripts,
+                    word,
+                );
+                let kept = candidates_cached(
+                    &mut cache,
+                    &db,
+                    Os::Unix,
+                    &[BOOK_FAMILY_MARKER],
+                    han,
+                    &request,
+                    scripts,
+                    word,
+                )
+                .to_vec();
+                assert_eq!(fresh, kept, "round {round} {han:?} {scripts:?}");
+            }
+        }
+    }
+    // かなだけの並びは 1 つの覚えを共有し、漢字を含む並びは地域ごとに持つ。
+    let entry = cache.entries.values().next().expect("指定の覚えがある");
+    assert_eq!(entry.heads.len(), 4);
+    let slots = |scripts: &[Script]| {
+        let slots = &entry.heads[scripts];
+        (
+            slots.by_form.iter().filter(|slot| slot.is_some()).count(),
+            slots.shared.is_some(),
+        )
+    };
+    assert_eq!(slots(&[Script::Hiragana]), (0, true));
+    assert_eq!(slots(&[Script::Han]), (HanForm::COUNT, false));
+    assert_eq!(
+        slots(&[Script::Han, Script::Hiragana]),
+        (HanForm::COUNT, false)
+    );
+}
+
+/// 地域の枠の数と添字は、地域が増えても、共有の枠や別の地域の枠と重ならない。`code` は保存する鍵の番号で、
+/// 枠の添字とは別。
+#[test]
+fn every_form_has_its_own_slot_and_its_own_code() {
+    // 地域を足すと、ここが（網羅の検査で）コンパイルエラーになる。足したら、`ALL` と `COUNT` も直す。
+    let covered = |form: HanForm| match form {
+        HanForm::Ja | HanForm::Ko | HanForm::Sc | HanForm::Tc | HanForm::Hk => (),
+    };
+    let all = [
+        HanForm::Ja,
+        HanForm::Ko,
+        HanForm::Sc,
+        HanForm::Tc,
+        HanForm::Hk,
+    ];
+    all.iter().for_each(|&form| covered(form));
+    assert_eq!(all.len(), HanForm::COUNT);
+    let mut indexes: Vec<usize> = all.iter().map(|form| form.index()).collect();
+    indexes.sort_unstable();
+    assert_eq!(indexes, (0..HanForm::COUNT).collect::<Vec<_>>());
+    let mut codes: Vec<u8> = all.iter().map(|form| form.code()).collect();
+    codes.sort_unstable();
+    codes.dedup();
+    assert_eq!(codes.len(), HanForm::COUNT);
+    // 保存する鍵の番号は固定（一度決めたら変えない）。
+    assert_eq!(
+        all.map(HanForm::code),
+        [1, 2, 3, 4, 5],
+        "保存する鍵に書く番号を変えると、保存したページ割りの鍵が合わなくなる"
+    );
+    // 並びは、`TABLE_FORMS` とも合う。
+    assert_eq!(TABLE_FORMS, &all);
+}
+
+/// 覚えてある組に別の地域の枠を足すときは、上限に達していても、ほかの組を捨てない。新しい組を足すときだけ
+/// 全部を捨てる。
+#[test]
+fn a_new_slot_of_a_remembered_set_does_not_clear_the_others() {
+    let db = han_database();
+    let mut cache = MatchCache::default();
+    let request = Request {
+        family: Family::Name("Nosuch"),
+        weight: Weight(400),
+        stretch: Stretch::Normal,
+        style: Style::Normal,
+    };
+    let call = |cache: &mut MatchCache, han, scripts: &[Script]| {
+        candidates_cached(
+            cache,
+            &db,
+            Os::Unix,
+            &[BOOK_FAMILY_MARKER],
+            han,
+            &request,
+            scripts,
+            "見",
+        )
+        .to_vec()
+    };
+    // 漢字を含む、文字種の組を、上限の数だけ作る（異なる組）。
+    let sets: Vec<Vec<Script>> = TABLE_SCRIPTS
+        .iter()
+        .flat_map(|&(a, _)| {
+            TABLE_SCRIPTS
+                .iter()
+                .map(move |&(b, _)| vec![Script::Han, a, b])
+        })
+        .filter(|set| set[1] != set[2])
+        .take(HEADS_LIMIT)
+        .collect();
+    assert_eq!(sets.len(), HEADS_LIMIT);
+    for scripts in &sets {
+        call(&mut cache, HanForm::Ja, scripts);
+    }
+    let heads = |cache: &MatchCache| cache.entries.values().next().expect("覚え").heads.len();
+    assert_eq!(heads(&cache), HEADS_LIMIT);
+    // 覚えてある組の別の地域: 捨てない。
+    call(&mut cache, HanForm::Ko, &sets[0]);
+    assert_eq!(heads(&cache), HEADS_LIMIT);
+    // 新しい組: 全部を捨てて、その 1 つだけが残る。
+    call(
+        &mut cache,
+        HanForm::Ja,
+        &[Script::Han, Script::Hiragana, Script::Katakana],
+    );
+    assert_eq!(heads(&cache), 1);
+}
+
+/// 表が地域で変えるのは漢字と注音だけで、ほかの文字種は、5 つの地域で同じ並びを返す（先頭の並びの覚えが
+/// 地域に依らない組として共有できる前提）。表に地域で変わる文字種を足したら、ここで落ちる。
+#[test]
+fn only_han_and_bopomofo_in_the_tables_depend_on_the_han_form() {
+    for os in [Os::Unix, Os::Windows, Os::Macos] {
+        for &(script, name) in TABLE_SCRIPTS {
+            let follows = matches!(script, Script::Han | Script::Bopomofo);
+            assert_eq!(depends_on_han(&[script]), follows, "{name}");
+            if !follows {
+                for &form in TABLE_FORMS {
+                    assert_eq!(
+                        os.script(script, form),
+                        os.script(script, HanForm::Ja),
+                        "{os:?} {name} {form:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// 香港の家族が入っていない機械では、香港の言語も、近い繁体字（台湾）の家族に落ちる（言語を見ない総当たりに
+/// 落ちない）。
+#[test]
+fn hong_kong_falls_back_to_the_taiwan_family() {
+    for (os, hong_kong, taiwan) in [
+        (Os::Unix, "Noto Sans CJK HK", "Noto Sans CJK TC"),
+        (Os::Windows, "MingLiU_HKSCS", "Microsoft JhengHei UI"),
+        (Os::Macos, "PingFang HK", "PingFang TC"),
+    ] {
+        let mut db = han_database();
+        assert_eq!(first_han_family(&db, os, HanForm::Hk), hong_kong);
+        let ids: Vec<ID> = db
+            .faces()
+            .filter(|face| face.families[0].0 == hong_kong)
+            .map(|face| face.id)
+            .collect();
+        assert!(!ids.is_empty());
+        for id in ids {
+            db.remove_face(id);
+        }
+        assert_eq!(first_han_family(&db, os, HanForm::Hk), taiwan, "{os:?}");
+        // 台湾の言語は、香港の家族の有無に関わらない。
+        assert_eq!(first_han_family(&db, os, HanForm::Tc), taiwan, "{os:?}");
+    }
 }

@@ -1,10 +1,11 @@
 //! 字を組む字体の候補の順。
 //!
-//! 指定の家族で組めない字は、次の順で字体を探す。この順は、以前使っていた cosmic-text の字体の探し方と同じになるように作ってあり、
-//! 控えの値（`tests.rs`）と合うことを確かめている。
+//! 指定の家族で組めない字は、次の順で字体を探す。この順は、以前使っていた cosmic-text の字体の探し方に合わせて作り、
+//! 控えの値（`tests.rs`）と合うことを確かめている。違うのは漢字の表の引き方で、漢字の字体の地域を、
+//! 言語の主な部分で決め（決まらなければ日本）、香港の並びには、近い繁体字の台湾の家族を続けた。
 //!
 //! 1. 指定の家族（太さが同じ面、または太さの軸がその太さを含む可変の面。等幅は別の道）
-//! 2. 字の文字種ごとの表（OS とロケールで決まる）
+//! 2. 字の文字種ごとの表（OS と、漢字の字体の地域（`HanForm`）で決まる）
 //! 3. 共通の表（OS で決まる）
 //! 4. 残りの全部の面（禁じる家族を持つ面を除く）
 //!
@@ -20,7 +21,10 @@ use std::sync::Arc;
 use fontdb::{Database, FaceInfo, Family, Query, Stretch, Style, Weight, ID};
 use unicode_script::Script;
 
+mod language;
 mod tables;
+
+pub(crate) use language::HanForm;
 
 /// 代わりの字体の表を持つ OS。
 ///
@@ -58,11 +62,11 @@ impl Os {
         }
     }
 
-    pub(crate) fn script(self, script: Script, locale: &str) -> &'static [&'static str] {
+    pub(crate) fn script(self, script: Script, han: HanForm) -> &'static [&'static str] {
         match self {
-            Os::Unix => tables::unix::script_fallback(script, locale),
-            Os::Windows => tables::windows::script_fallback(script, locale),
-            Os::Macos => tables::macos::script_fallback(script, locale),
+            Os::Unix => tables::unix::script_fallback(script, han),
+            Os::Windows => tables::windows::script_fallback(script, han),
+            Os::Macos => tables::macos::script_fallback(script, han),
         }
     }
 }
@@ -195,8 +199,40 @@ struct Matches {
     /// 指定の家族の面（太さが同じ最初の面）。等幅でない指定の先頭に置く。
     default: Option<MatchKey>,
     /// 文字種の組ごとの、先頭の並び（語によらない。等幅の指定は、語が空でないときだけ）。覚える数に
-    /// 上限がある。
-    heads: HashMap<Vec<Script>, Arc<Vec<Vec<ID>>>>,
+    /// 上限がある。漢字・注音を含む組は、漢字の字体の地域ごとに別の並びを持つ（`HeadSlots`）。
+    heads: HashMap<Vec<Script>, HeadSlots>,
+}
+
+/// 先頭の並びの覚え。漢字の字体の地域に依る組は地域ごとに 1 つ（`by_form`、添字は `HanForm::index`）、
+/// 依らない組（かなやハングルだけなど）は `shared` の 1 つを共有する。枠を分けてあるので、地域を足しても、
+/// 地域の枠が共有の枠と重ならない。
+#[derive(Default)]
+struct HeadSlots {
+    by_form: [Option<Arc<Vec<Vec<ID>>>>; HanForm::COUNT],
+    shared: Option<Arc<Vec<Vec<ID>>>>,
+}
+
+impl HeadSlots {
+    fn get(&self, han: Option<HanForm>) -> Option<&Arc<Vec<Vec<ID>>>> {
+        match han {
+            Some(han) => self.by_form[han.index()].as_ref(),
+            None => self.shared.as_ref(),
+        }
+    }
+
+    fn put(&mut self, han: Option<HanForm>, head: Arc<Vec<Vec<ID>>>) {
+        match han {
+            Some(han) => self.by_form[han.index()] = Some(head),
+            None => self.shared = Some(head),
+        }
+    }
+}
+
+/// 先頭の並びが、漢字の字体の地域に依る文字種か（表が地域で変わるのは、漢字と注音だけ）。
+fn depends_on_han(scripts: &[Script]) -> bool {
+    scripts
+        .iter()
+        .any(|script| matches!(script, Script::Han | Script::Bopomofo))
 }
 
 /// 覚えておく先頭の並びの数の上限（指定ごと）。
@@ -340,7 +376,7 @@ pub(crate) fn candidates(
     db: &Database,
     os: Os,
     extra_forbidden: &[&str],
-    locale: &str,
+    han: HanForm,
     request: &Request<'_>,
     scripts: &[Script],
     word: &str,
@@ -350,7 +386,7 @@ pub(crate) fn candidates(
         db,
         os,
         extra_forbidden,
-        locale,
+        han,
         request,
         scripts,
         word,
@@ -365,7 +401,7 @@ pub(crate) fn candidates_cached(
     db: &Database,
     os: Os,
     extra_forbidden: &[&str],
-    locale: &str,
+    han: HanForm,
     request: &Request<'_>,
     scripts: &[Script],
     word: &str,
@@ -427,8 +463,10 @@ pub(crate) fn candidates_cached(
     } = matches;
     // 先頭の並びは語によらない。ただし等幅の指定は、語が空のときだけ並びが違う（既定の面だけ）。
     let cacheable = !is_mono || !word.is_empty();
+    // 地域に依る組は地域の枠、依らない組は共有の枠（`None`）。
+    let slot = depends_on_han(scripts).then_some(han);
     if cacheable {
-        if let Some(head) = heads.get(scripts) {
+        if let Some(head) = heads.get(scripts).and_then(|slots| slots.get(slot)) {
             return Order {
                 head: Arc::clone(head),
                 tail: Arc::clone(tail),
@@ -484,7 +522,7 @@ pub(crate) fn candidates_cached(
         found
     };
     for &script in scripts {
-        for family in os.script(script, locale) {
+        for family in os.script(script, han) {
             let faces = faces_of(family);
             if !faces.is_empty() {
                 out.push(faces);
@@ -499,10 +537,17 @@ pub(crate) fn candidates_cached(
     }
     let head = Arc::new(out);
     if cacheable {
-        if heads.len() >= HEADS_LIMIT {
+        // 上限で捨てるのは、新しい組を足すときだけ（覚えてある組に別の地域の枠を足すときは捨てない）。
+        if !heads.contains_key(scripts) && heads.len() >= HEADS_LIMIT {
             heads.clear();
         }
-        heads.insert(scripts.to_vec(), Arc::clone(&head));
+        if let Some(slots) = heads.get_mut(scripts) {
+            slots.put(slot, Arc::clone(&head));
+        } else {
+            let mut slots = HeadSlots::default();
+            slots.put(slot, Arc::clone(&head));
+            heads.insert(scripts.to_vec(), slots);
+        }
     }
     Order {
         head,

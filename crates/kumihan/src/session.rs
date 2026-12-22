@@ -406,7 +406,7 @@ impl BookSession {
         // agree even when another thread registers a font meanwhile. A pool
         // that is out of date is dropped after the lock is released.
         let mut stale = Vec::new();
-        let (mut workers, generation, locale, font_aliases, db) = {
+        let (mut workers, generation, han, font_aliases, db) = {
             let mut state = self.fonts.lock();
             let generation = state.generation;
             let mut workers = Vec::new();
@@ -429,7 +429,7 @@ impl BookSession {
             (
                 workers,
                 generation,
-                state.system.locale().to_string(),
+                state.system.han(),
                 self.font_aliases.clone(),
                 db,
             )
@@ -444,7 +444,7 @@ impl BookSession {
             // file references, so this is far cheaper than
             // rescanning system fonts.
             let Some(db) = db.as_ref() else { break };
-            workers.push(crate::fonts::new_font_system(locale.clone(), db.clone()));
+            workers.push(crate::fonts::new_font_system_with_han(han, db.clone()));
         }
         let font_aliases = &font_aliases;
         #[cfg(test)]
@@ -1053,7 +1053,7 @@ mod tests {
 
     const TEST_FONT: &[u8] = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
     /// `the_key_is_a_fixed_number` が求める値。
-    const FIXED_KEY: u64 = 0x680f_32e4_337a_c534;
+    const FIXED_KEY: u64 = 0x510e_be7e_7661_fe2e;
 
     /// テスト用の字体を、字の幅を `percent` % にし、家族名を `family`（15 文字）に変えて作る。
     /// 同じ家族名で幅の違う 2 つの字体は、家族名だけで引くと取り違える。
@@ -2860,6 +2860,11 @@ mod tests {
         };
         assert_eq!(key("ja-JP"), key("ja-JP"));
         assert_ne!(key("ja-JP"), key("zh-CN"));
+        // 鍵に入るのは地域なので、同じ地域になる文字列は同じ鍵になる（言語が決まらないものは日本）。
+        assert_eq!(key("ja-JP"), key("ja"));
+        assert_eq!(key("ja-JP"), key("en-US"));
+        assert_ne!(key("ja-JP"), key("ko"));
+        assert_ne!(key("zh-TW"), key("zh-HK"));
     }
 
     /// 鍵は、標準ライブラリの `Hash` に依らず、字体の中身は、利用者の字体と本の字体で同じ計算
@@ -2996,7 +3001,7 @@ mod tests {
 
     /// 鍵は保存した記録に入るので、実行・Rust の版・環境が変わっても、同じ字体には同じ値になる。この値は、
     /// 計算の手順（家族名・太さ・傾き・幅・面の番号・等幅か・PostScript 名を面ごとに混ぜ、整列し、
-    /// ロケール・総称の行き先と並べる）を、このコードと別の短い書き方（Python）で確かめて決めた。
+    /// 漢字の字体の地域の番号・総称の行き先と並べる）を、このコードと別の短い書き方（Python）で確かめて決めた。
     /// 総称の行き先は既定が環境で違うので、テストの中で決めている。変えるときは、版も上げる。
     #[test]
     fn the_key_is_a_fixed_number() {
