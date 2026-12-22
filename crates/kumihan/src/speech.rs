@@ -645,20 +645,34 @@ impl Spans<'_, '_> {
     }
 }
 
-/// 文の前後から除く字か。空白と、既定で無視できる見えない字（幅の無い空白、方向の制御など）。
+/// 文の前後から除く字か。空白と、Unicode の Default_Ignorable_Code_Point を持つ字
+/// （幅の無い空白、方向の制御、異体字セレクタ、結合書記素結合子など）。
 fn is_blank(c: char) -> bool {
-    c.is_whitespace()
-        || matches!(
-            c,
-            '\u{AD}'
-                | '\u{61C}'
-                | '\u{180E}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'..='\u{206F}'
-                | '\u{3164}'
-                | '\u{FEFF}'
-        )
+    c.is_whitespace() || is_default_ignorable(c)
+}
+
+/// Unicode の Default_Ignorable_Code_Point を持つ字か（DerivedCoreProperties.txt の範囲）。
+fn is_default_ignorable(c: char) -> bool {
+    matches!(
+        c,
+        '\u{AD}'
+            | '\u{34F}'
+            | '\u{61C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFF8}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
 }
 
 /// 文の終わりの記号か（`。！？!?` と、小数点と点の連なりを除く `.`）。
@@ -1665,6 +1679,40 @@ mod tests {
         // A mark with an invisible character after it is still a stretch
         // with something to read.
         assert_eq!(split("＊\u{200B}\n\u{200B}\nあ。"), vec!["＊", "あ。"]);
+    }
+
+    #[test]
+    fn every_default_ignorable_character_counts_as_invisible() {
+        // 異体字セレクタ、結合書記素結合子、ハングルの充填、タグ文字など、
+        // 表に無かった字だけの段落も文にならない。
+        for c in [
+            '\u{34F}',
+            '\u{115F}',
+            '\u{1160}',
+            '\u{17B4}',
+            '\u{180B}',
+            '\u{180F}',
+            '\u{FE00}',
+            '\u{FE0F}',
+            '\u{FFA0}',
+            '\u{FFF0}',
+            '\u{1BCA0}',
+            '\u{1D173}',
+            '\u{E0001}',
+            '\u{E0100}',
+            '\u{E0FFF}',
+        ] {
+            assert!(is_blank(c), "U+{:04X}", c as u32);
+            let html = format!("<p>{c}</p><p>あ。{c}</p>");
+            let segments = speech_segments(&book_of(&html), 0, &SpeechOptions::default());
+            assert_eq!(texts(&segments), vec!["あ。"], "U+{:04X}", c as u32);
+        }
+        // 字の隣にある場合は、文の前後からだけ除く。
+        assert_eq!(split("\u{FE0F}あ。\u{34F}"), vec!["あ。"]);
+        // 見えない字ではない字は、表に入れない。
+        for c in ['a', 'あ', '。', '\u{300}', '\u{FE10}', '\u{E1000}'] {
+            assert!(!is_blank(c), "U+{:04X}", c as u32);
+        }
     }
 
     fn many_sentences(n: usize) -> String {
