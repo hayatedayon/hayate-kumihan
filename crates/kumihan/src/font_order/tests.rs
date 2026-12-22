@@ -324,35 +324,125 @@ fn a_book_face_is_never_a_fallback_but_can_be_named() {
     }
 }
 
-/// 表の全部（共通・禁じる家族・全部の文字種とロケールの組）を FNV-1a 64 に通した値。
+/// 表が引く文字種。名前は、`unicode_script` の版で `Debug` の綴りが変わっても控えの値が変わらないように、
+/// ここに書いた固定の文字列を使う。控えの値は、この並びの番号（0 から）を使って作る。表に文字種を足したら、
+/// 最後に足す。
+const TABLE_SCRIPTS: &[(Script, &str)] = &[
+    (Script::Adlam, "Adlam"),
+    (Script::Arabic, "Arabic"),
+    (Script::Armenian, "Armenian"),
+    (Script::Bengali, "Bengali"),
+    (Script::Bopomofo, "Bopomofo"),
+    (Script::Braille, "Braille"),
+    (Script::Buhid, "Buhid"),
+    (Script::Canadian_Aboriginal, "Canadian_Aboriginal"),
+    (Script::Chakma, "Chakma"),
+    (Script::Cherokee, "Cherokee"),
+    (Script::Deseret, "Deseret"),
+    (Script::Devanagari, "Devanagari"),
+    (Script::Ethiopic, "Ethiopic"),
+    (Script::Georgian, "Georgian"),
+    (Script::Gothic, "Gothic"),
+    (Script::Grantha, "Grantha"),
+    (Script::Gujarati, "Gujarati"),
+    (Script::Gurmukhi, "Gurmukhi"),
+    (Script::Han, "Han"),
+    (Script::Hangul, "Hangul"),
+    (Script::Hanunoo, "Hanunoo"),
+    (Script::Hebrew, "Hebrew"),
+    (Script::Hiragana, "Hiragana"),
+    (Script::Javanese, "Javanese"),
+    (Script::Kannada, "Kannada"),
+    (Script::Katakana, "Katakana"),
+    (Script::Khmer, "Khmer"),
+    (Script::Lao, "Lao"),
+    (Script::Malayalam, "Malayalam"),
+    (Script::Mongolian, "Mongolian"),
+    (Script::Myanmar, "Myanmar"),
+    (Script::Oriya, "Oriya"),
+    (Script::Runic, "Runic"),
+    (Script::Sinhala, "Sinhala"),
+    (Script::Syriac, "Syriac"),
+    (Script::Tagalog, "Tagalog"),
+    (Script::Tagbanwa, "Tagbanwa"),
+    (Script::Tai_Le, "Tai_Le"),
+    (Script::Tai_Tham, "Tai_Tham"),
+    (Script::Tai_Viet, "Tai_Viet"),
+    (Script::Tamil, "Tamil"),
+    (Script::Telugu, "Telugu"),
+    (Script::Thaana, "Thaana"),
+    (Script::Thai, "Thai"),
+    (Script::Tibetan, "Tibetan"),
+    (Script::Tifinagh, "Tifinagh"),
+    (Script::Vai, "Vai"),
+    (Script::Yi, "Yi"),
+];
+
+/// 表が言語で変わる所の引き方（言語の名前、控えの値に使う固定の番号）。
+/// どの文字列も、表の中では次の 5 通りのどれかと同じ家族を返す。
+const TABLE_FORMS: &[(&str, u8)] = &[
+    ("ja", 1),
+    ("ko", 2),
+    ("zh-CN", 3),
+    ("zh-TW", 4),
+    ("zh-HK", 5),
+];
+
+/// FNV-1a 64 に、バイト列を足す。
+fn feed_bytes(h: &mut u64, bytes: &[u8]) {
+    for &byte in bytes {
+        *h ^= u64::from(byte);
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+/// 家族名の並びを足す（件数、続けて 1 つずつ長さと中身）。長さは 4 バイトのリトルエンディアン。
+fn feed_families(h: &mut u64, families: &[&str]) {
+    feed_bytes(h, &(families.len() as u32).to_le_bytes());
+    for family in families {
+        feed_bytes(h, &(family.len() as u32).to_le_bytes());
+        feed_bytes(h, family.as_bytes());
+    }
+}
+
+/// 表の全部（共通・禁じる家族・表が引く文字種と言語の組）を FNV-1a 64 に通した値。欄ごとのバイトから
+/// 作るので、`Debug` の綴りや `unicode_script` の内部の番号に依らない。表が引かない文字種は、どの言語でも
+/// 空を返すことを、ここで確かめる。
 fn table_hash(os: Os) -> u64 {
     let mut h = FNV_START;
-    feed(&mut h, &format!("{:?}{:?}", os.common(), os.forbidden()));
+    feed_families(&mut h, os.common());
+    feed_families(&mut h, os.forbidden());
+    for (number, &(script, _)) in TABLE_SCRIPTS.iter().enumerate() {
+        for &(locale, form) in TABLE_FORMS {
+            feed_bytes(&mut h, &[number as u8, form]);
+            feed_families(&mut h, os.script(script, locale));
+        }
+    }
     let mut seen = BTreeSet::new();
     for code in 0..=0x10FFFFu32 {
         let Some(ch) = char::from_u32(code) else {
             continue;
         };
         let script = ch.script();
-        if !seen.insert(script as u8) {
+        if !seen.insert(script as u8) || TABLE_SCRIPTS.iter().any(|&(s, _)| s == script) {
             continue;
         }
         for locale in LOCALES {
-            feed(
-                &mut h,
-                &format!("{script:?}{locale}{:?}", os.script(script, locale)),
-            );
+            assert!(os.script(script, locale).is_empty(), "{os:?} {script:?}");
         }
     }
     assert!(seen.len() > 100, "{}", seen.len());
     h
 }
 
-/// Unix の表の控え。cosmic-text の `PlatformFallback`（Unix）が返した値と同じことを、外す前に確かめた。
-const GOLDEN_UNIX_TABLE: u64 = 0x8fb1d09c3d5642d6;
-/// Windows・macOS の表の控え（外した時点の写しから取った値。並びの控えと合わせて、表が変わると落ちる）。
-const GOLDEN_WINDOWS_TABLE: u64 = 0x1f0b6e0b2ad83d4e;
-const GOLDEN_MACOS_TABLE: u64 = 0x5673780e0bf34571;
+/// Unix の表の控え。`Debug` の綴りで作っていた前の作りの値（cosmic-text の `PlatformFallback`（Unix）が返した
+/// 値と同じことを、外す前に確かめた）が、同じ表に対して 0x8fb1_d09c_3d56_42d6 だったことを、作りを替える
+/// 前の同じ実行で確かめて、そのときの今の作りの値を控えた。
+const GOLDEN_UNIX_TABLE: u64 = 0xb923_e65d_f0d2_e5b1;
+/// Windows・macOS の表の控え。前の作りの値は 0x1f0b_6e0b_2ad8_3d4e と 0x5673_780e_0bf3_4571 で、同じ確かめを
+/// した。並びの控えと合わせて、表が変わると落ちる。
+const GOLDEN_WINDOWS_TABLE: u64 = 0x0786_5714_cf24_6113;
+const GOLDEN_MACOS_TABLE: u64 = 0xd2d7_4620_2c63_6d0d;
 
 #[test]
 fn the_tables_are_the_recorded_tables() {
