@@ -21,7 +21,7 @@ cosmic-text = "0.19"
 swash = { version = "0.2.10", default-features = false, features = ["std", "render", "scale"] }
 # 字体の軸・文字表・色のビットマップの大きさを読む。swash が依存する skrifa は、swash の指定
 # （`>= 0.31.1, <= 0.44`）の幅のうち、この指定が 0.44 に決める。
-skrifa = { version = "0.44", default-features = false, features = ["std"] }
+skrifa = { version = "0.50", default-features = false, features = ["std"] }
 # cosmic-text の `Fallback` の型に出てくるので、同じ版を直接使う。
 unicode-script = "0.5"
 tiny-skia = "0.12"
