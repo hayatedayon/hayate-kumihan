@@ -112,6 +112,8 @@ const FACE_LIMIT: usize = 512;
 /// 字体の一覧と、ロケールと、読み込んだ面。
 pub(crate) struct FontSystem {
     locale: String,
+    /// 代わりの字体の表を引く OS。動いている OS（`Os::HOST`）で、試験だけが替える。
+    os: crate::font_order::Os,
     db: Database,
     fonts: HashMap<ID, Option<Arc<Font>>>,
     faces: HashMap<(ID, u16), Option<Arc<Face>>>,
@@ -123,6 +125,7 @@ impl FontSystem {
     pub(crate) fn new_with_locale_and_db(locale: String, db: Database) -> Self {
         Self {
             locale,
+            os: crate::font_order::Os::HOST,
             db,
             fonts: HashMap::new(),
             faces: HashMap::new(),
@@ -135,6 +138,14 @@ impl FontSystem {
     pub(crate) fn new() -> Self {
         let (locale, db) = system_locale_and_db();
         Self::new_with_locale_and_db(locale, db)
+    }
+
+    /// 代わりの字体の表を、動いている OS のものでなく `os` のものにする（試験用）。どの OS で動かしても、
+    /// 同じ表で整形した控えと比べるために使う。
+    #[cfg(test)]
+    pub(crate) fn with_os(mut self, os: crate::font_order::Os) -> Self {
+        self.os = os;
+        self
     }
 
     pub(crate) fn db(&self) -> &Database {
@@ -158,7 +169,7 @@ impl FontSystem {
         crate::font_order::candidates_cached(
             &mut self.matches,
             &self.db,
-            crate::font_order::Os::HOST,
+            self.os,
             extra_forbidden,
             &self.locale,
             request,

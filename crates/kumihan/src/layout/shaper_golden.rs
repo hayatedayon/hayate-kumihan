@@ -271,7 +271,10 @@ mod tests {
         db.set_serif_family("HayateTestSerif");
         db.set_sans_serif_family("HayateTestSerif");
         db.set_monospace_family("HayateTestSerif");
-        crate::fonts::new_font_system("ja".to_string(), db)
+        // 控えは Linux などの表（`Os::Unix`）で取った。Windows・macOS の表には別の家族（`Segoe UI` など）が
+        // あり、合成の面にも同じ名前の家族があるので、動いている OS の表で整形すると別の面が選ばれる。
+        // どの OS で動かしても、同じ表で整形する。
+        crate::fonts::new_font_system("ja".to_string(), db).with_os(crate::font_order::Os::Unix)
     }
 
     /// 入力の字形を、比べる欄にする。
