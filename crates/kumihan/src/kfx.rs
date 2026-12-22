@@ -45,11 +45,16 @@ use crate::book::{
 use crate::formats::escape_html;
 use crate::image::image_dimensions;
 use crate::location::CharOffset;
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::io::{Read as _, Seek as _};
 use std::path::Path;
 
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_ENTITIES: usize = 100_000;
+/// ファイルから開くとき、生のメディアの封筒を読むために先に読む大きさ。
+const ENVELOPE_PEEK: usize = 4096;
 const MAX_ION_NODES: usize = 2_000_000;
 const MAX_ION_DEPTH: usize = 64;
 const MAX_TEXT_BYTES: usize = 256 * 1024 * 1024;
@@ -89,6 +94,7 @@ const T_DOCUMENT_DATA: u64 = 538;
 
 // Field IDs.
 const F_NAME: u64 = 4;
+const F_FONT_FAMILY: u64 = 11;
 const F_FONT_STYLE: u64 = 12;
 const F_FONT_WEIGHT: u64 = 13;
 const F_FONT_SIZE: u64 = 16;
@@ -441,12 +447,112 @@ fn parse_ion(bytes: &[u8]) -> Result<Ion> {
     parser.value(bytes.len(), 0)
 }
 
-struct Entity {
+struct Entity<'a> {
     id: u64,
     typ: u64,
     /// Ion payload after the ENTY envelope (raw bytes for
     /// bcRawMedia).
-    data: Vec<u8>,
+    data: Payload<'a>,
+}
+
+/// 実体の中身。元のバイト列から借りるか、書き直して持つか、ファイルの範囲だけを覚える。
+/// 範囲だけを覚えるのは、ファイルから開くときの生のメディア（画像）だけで、使うときに
+/// [`Source::read`] で読む。本の全体の写しを、開くあいだ持たないための形。
+enum Payload<'a> {
+    Bytes(Cow<'a, [u8]>),
+    /// ファイルの `[start, end)`。
+    Range {
+        start: usize,
+        end: usize,
+    },
+}
+
+impl Payload<'_> {
+    /// 持っている列（範囲だけの中身は空）。テストが中身を確かめるために使う。
+    #[cfg(test)]
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Payload::Bytes(bytes) => bytes,
+            Payload::Range { .. } => &[],
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Payload::Bytes(bytes) => bytes.len(),
+            Payload::Range { start, end } => end - start,
+        }
+    }
+}
+
+/// 本のバイト列の持ち主。メモリにある列と、ファイルとがある。
+trait Source {
+    fn len(&self) -> usize;
+    /// `[start, end)` を返す。範囲が `len` の内にあることは、呼ぶ側が確かめてある。
+    fn read(&self, start: usize, end: usize) -> Result<Cow<'_, [u8]>>;
+    /// 生のメディアを、読まずに範囲だけで持つか。
+    fn lazy_media(&self) -> bool;
+}
+
+struct MemSource<'a>(&'a [u8]);
+
+impl Source for MemSource<'_> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn read(&self, start: usize, end: usize) -> Result<Cow<'_, [u8]>> {
+        self.0
+            .get(start..end)
+            .map(Cow::Borrowed)
+            .ok_or(Error::missing("kfx byte range"))
+    }
+    fn lazy_media(&self) -> bool {
+        false
+    }
+}
+
+struct FileSource {
+    file: RefCell<std::fs::File>,
+    len: usize,
+}
+
+impl Source for FileSource {
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn read(&self, start: usize, end: usize) -> Result<Cow<'_, [u8]>> {
+        if start > end || end > self.len {
+            return Err(Error::missing("kfx byte range"));
+        }
+        let mut buffer = vec![0u8; end - start];
+        let mut file = self.file.borrow_mut();
+        file.seek(std::io::SeekFrom::Start(start as u64))?;
+        file.read_exact(&mut buffer)?;
+        Ok(Cow::Owned(buffer))
+    }
+    fn lazy_media(&self) -> bool {
+        true
+    }
+}
+
+/// 生のメディアの `[from, from + n)` ほどを返す（先頭の判別に使う）。
+fn media_head<'s>(
+    source: &'s dyn Source,
+    media: &'s Payload<'_>,
+    n: usize,
+) -> Result<Cow<'s, [u8]>> {
+    match media {
+        Payload::Bytes(bytes) => Ok(Cow::Borrowed(&bytes[..bytes.len().min(n)])),
+        Payload::Range { start, end } => source.read(*start, (*end).min(start.saturating_add(n))),
+    }
+}
+
+/// 生のメディアの全体を返す。範囲だけで持つものは、ここで読む。
+fn media_bytes<'s>(source: &'s dyn Source, media: &'s Payload<'_>) -> Result<Cow<'s, [u8]>> {
+    match media {
+        Payload::Bytes(bytes) => Ok(Cow::Borrowed(bytes)),
+        Payload::Range { start, end } => source.read(*start, *end),
+    }
 }
 
 /// One parsed `CONT` container: its entities, its document
@@ -455,29 +561,34 @@ struct Entity {
 /// or below `shared_max` mean the same in every container;
 /// IDs above it are local to this container and only have
 /// meaning through `symbols`.
-struct Container {
-    entities: Vec<Entity>,
+struct Container<'a> {
+    entities: Vec<Entity<'a>>,
     symbols: HashMap<u64, String>,
     shared_max: u64,
 }
 
 /// Parse a CONT container into entities plus the document
 /// symbol names (local symbol ID -> name).
-fn parse_container(bytes: &[u8]) -> Result<Container> {
-    if bytes.len() < 18 || &bytes[0..4] != b"CONT" {
+fn parse_container(source: &dyn Source) -> Result<Container<'_>> {
+    let total = source.len();
+    if total < 18 {
         return Err(Error::missing("KFX CONT container"));
     }
-    let le_u16 = |at: usize| u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap_or([0; 2]));
+    let head = source.read(0, 18)?;
+    if &head[0..4] != b"CONT" {
+        return Err(Error::missing("KFX CONT container"));
+    }
+    let le_u16 = |at: usize| u16::from_le_bytes(head[at..at + 2].try_into().unwrap_or([0; 2]));
     let le_u32 =
-        |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap_or([0; 4])) as usize;
+        |at: usize| u32::from_le_bytes(head[at..at + 4].try_into().unwrap_or([0; 4])) as usize;
     let _version = le_u16(4);
     let header_len = le_u32(6);
     let info_offset = le_u32(10);
     let info_length = le_u32(14);
-    if header_len > bytes.len() || info_offset + info_length > bytes.len() {
+    if header_len > total || info_offset + info_length > total {
         return Err(Error::missing("kfx container header range"));
     }
-    let info = parse_ion(&bytes[info_offset..info_offset + info_length])?;
+    let info = parse_ion(&source.read(info_offset, info_offset + info_length)?)?;
     let info_int = |id: u64| info.field(id).and_then(Ion::as_int).unwrap_or(0);
     if info_int(F_BC_DRM_SCHEME) != 0 {
         return Err(Error::unsupported("DRM-protected KFX"));
@@ -496,7 +607,7 @@ fn parse_container(bytes: &[u8]) -> Result<Container> {
     let symbol_length = position(F_BC_DOC_SYMBOL_LENGTH)?;
     if index_offset
         .checked_add(index_length)
-        .is_none_or(|end| end > bytes.len())
+        .is_none_or(|end| end > total)
         || !index_length.is_multiple_of(24)
     {
         return Err(Error::missing("kfx entity index range"));
@@ -512,8 +623,8 @@ fn parse_container(bytes: &[u8]) -> Result<Container> {
     let mut symbols: HashMap<u64, String> = HashMap::new();
     let mut shared_max: u64 = 851;
     let symbol_end = symbol_offset.checked_add(symbol_length);
-    if symbol_length > 0 && symbol_end.is_some_and(|end| end <= bytes.len()) {
-        if let Ok(table) = parse_ion(&bytes[symbol_offset..symbol_offset + symbol_length]) {
+    if symbol_length > 0 && symbol_end.is_some_and(|end| end <= total) {
+        if let Ok(table) = parse_ion(&source.read(symbol_offset, symbol_offset + symbol_length)?) {
             // A missing or implausible shared-table size falls
             // back to the known YJ table end, like an
             // unparseable table yields no local names at all.
@@ -536,30 +647,60 @@ fn parse_container(bytes: &[u8]) -> Result<Container> {
         }
     }
 
-    let mut entities = Vec::with_capacity(count);
+    let index = source.read(index_offset, index_offset + index_length)?;
+    // 索引の全部の行の範囲をまず確かめ、長さの合計がコンテナの大きさを超えるものは、何も読まずに断る。
+    // 本物のエンティティは重ならないので、合計はコンテナの大きさに収まる。重なる行を並べて、
+    // 同じ範囲を何度も読ませる（メモリと時間を使い切らせる）細工を、ファイルとバイト列の
+    // 両方の入口で同じに防ぐ。
+    let mut rows = Vec::with_capacity(count);
     for i in 0..count {
-        let entry = &bytes[index_offset + i * 24..index_offset + (i + 1) * 24];
+        let entry = &index[i * 24..(i + 1) * 24];
         let id = u32::from_le_bytes(entry[0..4].try_into().unwrap_or([0; 4])) as u64;
         let typ = u32::from_le_bytes(entry[4..8].try_into().unwrap_or([0; 4])) as u64;
         let offset = u64::from_le_bytes(entry[8..16].try_into().unwrap_or([0; 8])) as usize;
         let length = u64::from_le_bytes(entry[16..24].try_into().unwrap_or([0; 8])) as usize;
         let start = header_len
             .checked_add(offset)
-            .filter(|s| *s <= bytes.len())
+            .filter(|s| *s <= total)
             .ok_or(Error::missing("kfx entity range"))?;
         let end = start
             .checked_add(length)
-            .filter(|e| *e <= bytes.len())
+            .filter(|e| *e <= total)
             .ok_or(Error::missing("kfx entity range"))?;
-        let raw = &bytes[start..end];
+        rows.push((id, typ, start, end));
+    }
+    let mut sum = 0usize;
+    for (_, _, start, end) in &rows {
+        sum = sum
+            .checked_add(end - start)
+            .filter(|sum| *sum <= total)
+            .ok_or(Error::limit_exceeded("kfx entity size"))?;
+    }
+    let mut entities = Vec::with_capacity(count);
+    for (id, typ, start, end) in rows {
+        let length = end - start;
+        // 生のメディア（画像）は、ファイルから開くときは先頭の封筒だけを読み、中身は範囲で覚える。
+        let lazy = source.lazy_media() && typ == T_BC_RAW_MEDIA;
+        let mut read_end = if lazy {
+            end.min(start + ENVELOPE_PEEK)
+        } else {
+            end
+        };
+        let mut raw = source.read(start, read_end)?;
         // ENTY envelope: magic, version u16, header length u32,
         // then an Ion struct {compression, drm} before payload.
-        if raw.len() < 10 || &raw[0..4] != b"ENTY" {
+        if length < 10 || &raw[0..4] != b"ENTY" {
             return Err(Error::missing("kfx ENTY envelope"));
         }
         let enty_header = u32::from_le_bytes(raw[6..10].try_into().unwrap_or([0; 4])) as usize;
-        if enty_header < 10 || enty_header > raw.len() {
+        if enty_header < 10 || enty_header > length {
             return Err(Error::missing("kfx ENTY header range"));
+        }
+        // 頭が先読みより長いときだけ読み直す。行の長さの合計が上の検査でコンテナの大きさに
+        // 収まっているので、読み直しの量も合わせて、ファイル 1 つ分までに収まる。
+        if enty_header > raw.len() {
+            read_end = start + enty_header;
+            raw = source.read(start, read_end)?;
         }
         if let Ok(flags) = parse_ion(&raw[10..enty_header]) {
             if flags
@@ -579,11 +720,22 @@ fn parse_container(bytes: &[u8]) -> Result<Container> {
                 return Err(Error::unsupported("compressed KFX entity"));
             }
         }
-        entities.push(Entity {
-            id,
-            typ,
-            data: raw[enty_header..].to_vec(),
-        });
+        let data = if lazy {
+            Payload::Range {
+                start: start + enty_header,
+                end,
+            }
+        } else {
+            // 借りた列はそのまま切り出し、読んだ列は頭を詰めて持つ（写しを増やさない）。
+            Payload::Bytes(match raw {
+                Cow::Borrowed(bytes) => Cow::Borrowed(&bytes[enty_header..]),
+                Cow::Owned(mut bytes) => {
+                    bytes.drain(..enty_header);
+                    Cow::Owned(bytes)
+                }
+            })
+        };
+        entities.push(Entity { id, typ, data });
     }
     Ok(Container {
         entities,
@@ -855,7 +1007,9 @@ fn write_ion(out: &mut Vec<u8>, value: &Ion) {
 /// [`MAX_FILE_BYTES`] of entity payload across all
 /// fragments, and at most [`MAX_SYMBOLS`] distinct unified
 /// symbols.
-fn merge_containers(containers: Vec<Container>) -> Result<(Vec<Entity>, HashMap<u64, String>)> {
+fn merge_containers(
+    containers: Vec<Container<'_>>,
+) -> Result<(Vec<Entity<'_>>, HashMap<u64, String>)> {
     let mut containers = containers;
     if containers.len() == 1 {
         let container = containers.pop().ok_or(Error::missing("kfx container"))?;
@@ -925,18 +1079,20 @@ fn merge_containers(containers: Vec<Container>) -> Result<(Vec<Entity>, HashMap<
             let raw_media = entity.typ == T_BC_RAW_MEDIA && entity.typ <= container.shared_max;
             let id = remapper.remap(entity.id)?;
             let typ = remapper.remap(entity.typ)?;
-            let data = if raw_media {
-                entity.data
-            } else {
-                match parse_ion(&entity.data) {
+            let data = match entity.data {
+                // 借りたままの中身は、写さずに渡す。
+                data if raw_media => data,
+                Payload::Bytes(bytes) => match parse_ion(&bytes) {
                     Ok(mut value) => {
                         remap_ion(&mut value, &mut remapper)?;
-                        let mut rewritten = Vec::with_capacity(entity.data.len());
+                        let mut rewritten = Vec::with_capacity(bytes.len());
                         write_ion(&mut rewritten, &value);
-                        rewritten
+                        Payload::Bytes(Cow::Owned(rewritten))
                     }
-                    Err(_) => entity.data,
-                }
+                    Err(_) => Payload::Bytes(bytes),
+                },
+                // 範囲だけの中身は生のメディアに限られ、そのまま渡す。
+                data @ Payload::Range { .. } => data,
             };
             total_bytes = total_bytes
                 .checked_add(data.len())
@@ -951,6 +1107,9 @@ fn merge_containers(containers: Vec<Container>) -> Result<(Vec<Entity>, HashMap<
 /// A style entity reduced to the CSS this core can apply.
 #[derive(Default, Clone)]
 struct KfxStyle {
+    /// 書式の `font-family` が等幅（`monospace` か、等幅として知られた名前）か。
+    /// ほかの字体の名前は読まない。
+    monospace: bool,
     bold: bool,
     italic: bool,
     font_size_em: Option<f64>,
@@ -962,6 +1121,11 @@ struct KfxStyle {
 impl KfxStyle {
     fn to_css(&self) -> String {
         let mut css = String::new();
+        if self.monospace {
+            // CSS の `font-family: monospace` と同じ扱いにする。`font-size` はそのまま出し、
+            // 等幅だからと変えない（EPUB の CSS と同じ規則）。
+            css.push_str("font-family:monospace;");
+        }
         if self.bold {
             css.push_str("font-weight:bold;");
         }
@@ -990,6 +1154,43 @@ impl KfxStyle {
     }
 }
 
+/// 等幅として知られた字体の名前か。`font-family` の並びの先頭の名前が当たれば真。大文字小文字、
+/// 前後の空白、引用符は見ない。
+fn is_monospace_family(list: &str) -> bool {
+    const KNOWN: &[&str] = &[
+        "monospace",
+        "monospaced",
+        "mono",
+        "courier",
+        "courier new",
+        "couriernew",
+        "consolas",
+        "menlo",
+        "monaco",
+        "lucida console",
+        "andale mono",
+        "dejavu sans mono",
+        "liberation mono",
+        "source code pro",
+        "inconsolata",
+        "fira code",
+        "fira mono",
+        "roboto mono",
+        "ubuntu mono",
+        "noto sans mono",
+        "cascadia code",
+        "cascadia mono",
+        "sf mono",
+        "ibm plex mono",
+    ];
+    // CSS は並びの先頭の字体があればそれで組むので、先頭の名前だけで決める。
+    // `serif, monospace` のように、等幅より前に別の名前がある並びは等幅にしない。
+    list.split(',')
+        .map(|name| name.trim().trim_matches(['"', '\'']).trim())
+        .find(|name| !name.is_empty())
+        .is_some_and(|name| KNOWN.contains(&name.to_ascii_lowercase().as_str()))
+}
+
 fn length_em(value: &Ion) -> Option<f64> {
     let amount = value.field(F_VALUE)?.as_f64()?;
     match value.field(F_UNIT).and_then(Ion::as_symbol) {
@@ -1006,12 +1207,29 @@ pub(crate) fn open_kfx(path: &Path) -> Result<Book> {
 }
 
 fn open_kfx_unguarded(path: &Path) -> Result<Book> {
-    let meta = std::fs::metadata(path)?;
-    if meta.len() > MAX_FILE_BYTES {
+    let mut file = std::fs::File::open(path)?;
+    // 長さは、開いたファイルから取る（開く前に取ると、差し替えられたファイルの長さになりうる）。
+    let file_len = file.metadata()?.len();
+    if file_len > MAX_FILE_BYTES {
         return Err(Error::limit_exceeded("kfx file size"));
     }
-    let bytes = std::fs::read(path)?;
-    parse_kfx_book(&bytes)
+    // KFX-ZIP は展開して使うので、全体を読む。CONT は本文だけを読み、画像は使うときに範囲を読む。
+    let mut magic = [0u8; 4];
+    let is_zip = file.read(&mut magic)? == 4 && magic.starts_with(b"PK\x03\x04");
+    if is_zip {
+        file.seek(std::io::SeekFrom::Start(0))?;
+        let mut bytes = Vec::with_capacity(file_len as usize);
+        // 読んでいる最中に伸びるファイルでも、上限を超えて読まない。
+        file.by_ref()
+            .take(MAX_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        return parse_kfx_book(&bytes);
+    }
+    let source = FileSource {
+        file: RefCell::new(file),
+        len: file_len as usize,
+    };
+    parse_kfx_source(&source)
 }
 
 /// Print Replica に埋め込まれた PDF を、PDF の読み手で本にする。読み手が無い構成（feature `pdf` が無効）では `Unsupported` で断る。
@@ -1036,26 +1254,45 @@ fn parse_kfx_book_unguarded(bytes: &[u8]) -> Result<Book> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(Error::limit_exceeded("kfx file size"));
     }
-    // Voucher-based DRM markers anywhere in the head of the
-    // file: reject before trying to interpret ciphertext.
-    let head = &bytes[..bytes.len().min(64 * 1024)];
+    let source = MemSource(bytes);
+    check_drm_markers(&source)?;
+    if bytes.starts_with(b"PK\x03\x04") {
+        let container_bytes = extract_kfx_zip(bytes)?;
+        let sources: Vec<MemSource<'_>> = container_bytes
+            .iter()
+            .map(|fragment| MemSource(fragment))
+            .collect();
+        let containers = sources
+            .iter()
+            .map(|fragment| parse_container(fragment))
+            .collect::<Result<Vec<_>>>()?;
+        let (entities, symbols) = merge_containers(containers)?;
+        return build_book(&source, &entities, &symbols);
+    }
+    let (entities, symbols) = merge_containers(vec![parse_container(&source)?])?;
+    build_book(&source, &entities, &symbols)
+}
+
+/// CONT の本を読む。ファイルでもメモリでも、ここから先は同じ。
+fn parse_kfx_source(source: &dyn Source) -> Result<Book> {
+    if source.len() as u64 > MAX_FILE_BYTES {
+        return Err(Error::limit_exceeded("kfx file size"));
+    }
+    check_drm_markers(source)?;
+    let (entities, symbols) = merge_containers(vec![parse_container(source)?])?;
+    build_book(source, &entities, &symbols)
+}
+
+/// Voucher-based DRM markers anywhere in the head of the
+/// file: reject before trying to interpret ciphertext.
+fn check_drm_markers(source: &dyn Source) -> Result<()> {
+    let head = source.read(0, source.len().min(64 * 1024))?;
     if head.windows(13).any(|w| w == b"ProtectedData")
         || head.windows(11).any(|w| w == b"drm-voucher")
     {
         return Err(Error::unsupported("DRM-protected KFX"));
     }
-    let container_bytes: Vec<Vec<u8>>;
-    let containers: Vec<Container> = if bytes.starts_with(b"PK\x03\x04") {
-        container_bytes = extract_kfx_zip(bytes)?;
-        container_bytes
-            .iter()
-            .map(|fragment| parse_container(fragment))
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        vec![parse_container(bytes)?]
-    };
-    let (entities, symbols) = merge_containers(containers)?;
-    build_book(&entities, &symbols)
+    Ok(())
 }
 
 /// KFX-ZIP: a zip wrapping CONT containers (personal-
@@ -1067,7 +1304,7 @@ fn parse_kfx_book_unguarded(bytes: &[u8]) -> Result<Book> {
 /// capped and each entry is read through a bounded reader.
 fn extract_kfx_zip(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
     use std::io::Read as _;
-    let cursor = std::io::Cursor::new(bytes.to_vec());
+    let cursor = std::io::Cursor::new(bytes);
     let mut zip = zip::ZipArchive::new(cursor).map_err(Error::zip)?;
     if zip.len() > 10_000 {
         return Err(Error::limit_exceeded("kfx-zip entry count"));
@@ -1196,7 +1433,11 @@ fn plain_name(name: &str) -> bool {
     !name.contains('/') && plain_path(name)
 }
 
-fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Book> {
+fn build_book(
+    source: &dyn Source,
+    entities: &[Entity<'_>],
+    symbols: &HashMap<u64, String>,
+) -> Result<Book> {
     let mut book = Book::default();
     let mut metadata = Metadata::default();
 
@@ -1215,7 +1456,7 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
     // External resources by resource name symbol -> (location, MIME type).
     let mut resources: HashMap<u64, (Option<String>, Option<String>)> = HashMap::new();
     // Raw media payloads by entity ID.
-    let mut raw_media: HashMap<u64, &[u8]> = HashMap::new();
+    let mut raw_media: HashMap<u64, &Payload<'_>> = HashMap::new();
     let mut reading_order: Vec<u64> = Vec::new();
     let mut navigation: Option<Ion> = None;
     let mut nav_containers: HashMap<u64, Ion> = HashMap::new();
@@ -1231,7 +1472,10 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
             raw_media.insert(entity.id, &entity.data);
             continue;
         }
-        let Ok(value) = parse_ion(&entity.data) else {
+        let Payload::Bytes(data) = &entity.data else {
+            continue;
+        };
+        let Ok(value) = parse_ion(data) else {
             continue;
         };
         match entity.typ {
@@ -1383,7 +1627,14 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
             }
             T_STYLE => {
                 if let Some(name) = value.field(F_STYLE_NAME).and_then(Ion::as_symbol) {
+                    let family = value.field(F_FONT_FAMILY).and_then(|family| {
+                        family
+                            .as_str()
+                            .map(str::to_string)
+                            .or_else(|| family.as_symbol().and_then(|id| symbols.get(&id).cloned()))
+                    });
                     let style = KfxStyle {
+                        monospace: family.as_deref().is_some_and(is_monospace_family),
                         bold: value.field(F_FONT_WEIGHT).and_then(Ion::as_symbol) == Some(SYM_BOLD),
                         italic: value.field(F_FONT_STYLE).and_then(Ion::as_symbol)
                             == Some(SYM_ITALIC),
@@ -1451,7 +1702,8 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
             .or_insert(*id);
     }
     let mut resource_paths: HashMap<u64, String> = HashMap::new();
-    let mut pdf_payload: Option<&[u8]> = None;
+    // 使う PDF の候補（いちばん長いもの）。読むのは、使うと決まってから 1 回だけ。
+    let mut pdf_candidate: Option<&Payload<'_>> = None;
     let mut total_image = 0usize;
     let mut resource_names: Vec<u64> = resources.keys().copied().collect();
     resource_names.sort_unstable();
@@ -1460,43 +1712,49 @@ fn build_book(entities: &[Entity], symbols: &HashMap<u64, String>) -> Result<Boo
         let Some(location) = location else {
             continue;
         };
-        let Some(payload) = symbol_ids
+        let Some(media) = symbol_ids
             .get(location.as_str())
             .and_then(|id| raw_media.get(id))
+            .copied()
         else {
             continue;
         };
-        if payload.starts_with(b"%PDF-") || mime.as_deref() == Some("application/pdf") {
+        if media_head(source, media, 5)?.starts_with(b"%PDF-")
+            || mime.as_deref() == Some("application/pdf")
+        {
             // Print Replica: the embedded PDF is the book.
-            if pdf_payload.is_none_or(|current| payload.len() > current.len()) {
-                pdf_payload = Some(payload);
+            if pdf_candidate.is_none_or(|current| media.len() > current.len()) {
+                pdf_candidate = Some(media);
             }
             fixed_layout = true;
             continue;
         }
-        if payload.len() > MAX_IMAGE_BYTES {
+        if media.len() > MAX_IMAGE_BYTES {
             continue;
         }
-        total_image += payload.len();
+        total_image += media.len();
         if total_image > MAX_TOTAL_IMAGE_BYTES {
             return Err(Error::limit_exceeded("kfx image size"));
         }
+        // 画像は、ここで 1 枚ずつ読み、本に写したら手放す。
+        let payload = media_bytes(source, media)?;
         let ext = match mime.as_deref() {
             Some("image/png") => "png",
             Some("image/jpeg" | "image/jpg") => "jpg",
             Some("image/gif") => "gif",
             Some("image/webp") => "webp",
-            _ => sniffed_image_extension(payload),
+            _ => sniffed_image_extension(&payload),
         };
         let path = image_path(location, *name, ext);
-        book.insert_image(path.clone(), *payload);
+        book.insert_image(path.clone(), &payload[..]);
         resource_paths.insert(*name, path);
     }
     // Print Replica with no usable storyline: hand the
     // embedded PDF to the PDF reader, keeping KFX metadata.
-    if let Some(pdf) = pdf_payload {
+    if let Some(media) = pdf_candidate {
         if storylines.is_empty() {
-            let mut pdf_book = print_replica_pdf(pdf)?;
+            let pdf = media_bytes(source, media)?;
+            let mut pdf_book = print_replica_pdf(&pdf)?;
             if !book.title.is_empty() {
                 pdf_book.title = book.title.clone();
                 metadata.titles = vec![book.title.clone()];
@@ -2854,6 +3112,349 @@ mod tests {
         container(&["c0", "story_c0", "content_1", "s1"], entities, drm)
     }
 
+    /// 書式の `font-family` の等幅が、CSS の `font-family: monospace` と同じに組まれること。
+    /// コードの段落（等幅と `font-size`）と、行内の等幅と、等幅でない字体の名前を確かめる。
+    #[test]
+    fn a_monospace_font_family_is_set_as_css_monospace() {
+        use crate::{DisplayItem, Engine, LayoutSettings};
+        let test_font: &[u8] = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
+        // 同じ字体を、別の家族名で足し、総称の `monospace` が引く字体にする。
+        let mut mono = test_font.to_vec();
+        let (old, new) = ("HayateTestSerif", "HayateTestMonoXY");
+        assert_eq!(old.len() + 1, new.len());
+        let new = &new[..old.len()];
+        for (from, to) in [
+            (old.as_bytes().to_vec(), new.as_bytes().to_vec()),
+            (
+                old.encode_utf16()
+                    .flat_map(u16::to_be_bytes)
+                    .collect::<Vec<u8>>(),
+                new.encode_utf16()
+                    .flat_map(u16::to_be_bytes)
+                    .collect::<Vec<u8>>(),
+            ),
+        ] {
+            let mut at = 0;
+            while let Some(found) = mono[at..].windows(from.len()).position(|w| w == from) {
+                mono[at + found..at + found + from.len()].copy_from_slice(&to);
+                at += found + from.len();
+            }
+        }
+        let ion_float = |v: f64| typed(4, &v.to_be_bytes());
+        let size = |em: f64| ion_struct(&[(F_VALUE, ion_float(em)), (F_UNIT, ion_sym(UNIT_EM))]);
+        let paragraph = |id: i64, index: i64, style: Option<u64>, events: Vec<Vec<u8>>| {
+            let mut fields = vec![
+                (F_ID, ion_int(id)),
+                (F_TYPE, ion_sym(SYM_TEXT)),
+                (
+                    F_CONTENT,
+                    ion_struct(&[(F_NAME, ion_sym(854)), (F_INDEX, ion_int(index))]),
+                ),
+            ];
+            if let Some(style) = style {
+                fields.push((F_STYLE, ion_sym(style)));
+            }
+            if !events.is_empty() {
+                fields.push((F_STYLE_EVENTS, ion_list(&events)));
+            }
+            ion_struct(&fields)
+        };
+        let style = |name: u64, family: Option<&str>, size_em: Option<f64>| {
+            let mut fields = vec![(F_STYLE_NAME, ion_sym(name))];
+            if let Some(family) = family {
+                fields.push((F_FONT_FAMILY, ion_str(family)));
+            }
+            if let Some(em) = size_em {
+                fields.push((F_FONT_SIZE, size(em)));
+            }
+            entity(name, T_STYLE, ion_struct(&fields))
+        };
+        let entities = vec![
+            entity(
+                348,
+                T_METADATA,
+                ion_struct(&[(
+                    F_READING_ORDERS,
+                    ion_list(&[ion_struct(&[(F_SECTIONS, ion_list(&[ion_sym(852)]))])]),
+                )]),
+            ),
+            entity(
+                852,
+                T_SECTION,
+                ion_struct(&[
+                    (F_SECTION_NAME, ion_sym(852)),
+                    (
+                        F_PAGE_TEMPLATES,
+                        ion_list(&[ion_struct(&[
+                            (F_ID, ion_int(900)),
+                            (F_STORY_NAME, ion_sym(853)),
+                            (F_TYPE, ion_sym(SYM_TEXT)),
+                        ])]),
+                    ),
+                ]),
+            ),
+            entity(
+                853,
+                T_STORYLINE,
+                ion_struct(&[
+                    (F_STORY_NAME, ion_sym(853)),
+                    (
+                        F_CONTENT_LIST,
+                        ion_list(&[
+                            // コードの段落: 等幅と、小さい字。
+                            paragraph(901, 0, Some(855), vec![]),
+                            // 行内の等幅。
+                            paragraph(
+                                902,
+                                1,
+                                None,
+                                vec![ion_struct(&[
+                                    (F_OFFSET, ion_int(6)),
+                                    (F_LENGTH, ion_int(2)),
+                                    (F_STYLE, ion_sym(856)),
+                                ])],
+                            ),
+                            // 等幅でない名前は、読まない。
+                            paragraph(903, 2, Some(857), vec![]),
+                        ]),
+                    ),
+                ]),
+            ),
+            entity(
+                854,
+                T_CONTENT,
+                ion_struct(&[
+                    (F_NAME, ion_sym(854)),
+                    (
+                        F_CONTENT_LIST,
+                        ion_list(&[
+                            ion_str("XQZW"),
+                            ion_str("plain mm plain"),
+                            ion_str("GEORGIA"),
+                        ]),
+                    ),
+                ]),
+            ),
+            style(855, Some("Courier New"), Some(0.8)),
+            style(856, Some("monospace"), None),
+            style(857, Some("Georgia"), None),
+            // 局所の記号（名前が `monospace`）で書いた値。
+            entity(
+                858,
+                T_STYLE,
+                ion_struct(&[(F_STYLE_NAME, ion_sym(858)), (F_FONT_FAMILY, ion_sym(856))]),
+            ),
+        ];
+        let kfx = container(
+            &["c0", "story_c0", "content_1", "s1", "monospace"],
+            entities,
+            false,
+        );
+        let book = parse_kfx_book(&kfx).unwrap();
+        assert!(book
+            .css
+            .contains(".kfx-s855{font-family:monospace;font-size:0.800em;}"));
+        assert!(book.css.contains(".kfx-s856{font-family:monospace;}"));
+        assert!(book.css.contains(".kfx-s858{font-family:monospace;}"));
+        assert!(!book.css.contains("Georgia") && !book.css.contains(".kfx-s857"));
+
+        // EPUB の CSS で同じに書いた本。
+        let epub_like = Book {
+            title: "t".to_string(),
+            chapters: vec![Chapter {
+                href: "c.xhtml".to_string(),
+                xhtml: "<html><body><p class=\"k\">XQZW</p>\
+                        <p>plain <span class=\"m\">mm</span> plain</p>\
+                        <p>GEORGIA</p></body></html>"
+                    .to_string(),
+                linear: true,
+                ..Default::default()
+            }],
+            css: ".k{font-family:monospace;font-size:0.8em}.m{font-family:monospace}".to_string(),
+            ..Default::default()
+        };
+
+        let glyphs = |book: Book| {
+            let mut engine = Engine::builder()
+                .system_fonts(false)
+                .max_layout_threads(1)
+                .build();
+            engine.load_user_font_bytes(test_font).unwrap();
+            engine.load_user_font_bytes(&mono).unwrap();
+            {
+                // 総称の `monospace` が引く先を、足した等幅の字体にする。
+                let mut state = engine.fonts.lock();
+                state.system.db_mut().set_monospace_family(new);
+                state.refresh_environment_key();
+            }
+            let mut session = engine.session(book).unwrap();
+            let settings = LayoutSettings {
+                page_width: 600.0,
+                page_height: 800.0,
+                margin: 50.0,
+                font_size: 40.0,
+                ..LayoutSettings::default()
+            };
+            let layout = session.layout(&settings).unwrap();
+            let state = engine.fonts.lock();
+            let mut out = Vec::new();
+            for page in &layout.pages {
+                for item in &page.items {
+                    if let DisplayItem::Glyph(glyph) = item {
+                        let family = state
+                            .system
+                            .db()
+                            .face(glyph.font_id.0)
+                            .map(|face| face.families[0].0.clone())
+                            .unwrap();
+                        out.push((glyph.ch, family, glyph.font_size));
+                    }
+                }
+            }
+            out
+        };
+        let from_kfx = glyphs(book);
+        let from_css = glyphs(epub_like);
+        assert_eq!(from_kfx, from_css);
+        // コードの段落は等幅の字体で、小さい。
+        let code: Vec<_> = from_kfx
+            .iter()
+            .filter(|(ch, _, _)| "XQZW".contains(*ch))
+            .collect();
+        assert!(code
+            .iter()
+            .all(|(_, family, size)| family == new && *size < 40.0));
+        // 行内の `mm` だけが等幅で、まわりはふつうの字体。
+        let inline: Vec<_> = from_kfx.iter().filter(|(ch, _, _)| *ch == 'm').collect();
+        assert_eq!(inline.len(), 2);
+        assert!(inline.iter().all(|(_, family, _)| family == new));
+        assert!(from_kfx
+            .iter()
+            .filter(|(ch, _, _)| "plain".contains(*ch) && *ch != 'm')
+            .all(|(_, family, _)| family == old));
+        // 等幅でない名前の段落は、字体を変えない。
+        assert!(from_kfx
+            .iter()
+            .filter(|(ch, _, _)| "GEORI".contains(*ch))
+            .all(|(_, family, _)| family == old));
+    }
+
+    /// ファイルから開く道（本文だけを読み、画像は使うときに範囲を読む）が、バイト列から
+    /// 開く道と同じ本を作り、同じ失敗をすること。
+    #[test]
+    fn opening_from_a_file_matches_opening_from_bytes() {
+        let dir = TempDir::new("kumihan-kfx-file");
+        let open_file = |name: &str, bytes: &[u8]| {
+            let path = dir.0.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            open_kfx(&path)
+        };
+        for (name, bytes) in [
+            ("text.kfx", fixture(false)),
+            ("images.kfx", image_fixture()),
+        ] {
+            let from_file = open_file(name, &bytes).unwrap();
+            let from_bytes = parse_kfx_book(&bytes).unwrap();
+            assert_eq!(from_file.title, from_bytes.title);
+            assert_eq!(from_file.css, from_bytes.css);
+            assert_eq!(from_file.chapters.len(), from_bytes.chapters.len());
+            for (a, b) in from_file.chapters.iter().zip(&from_bytes.chapters) {
+                assert_eq!(a.xhtml, b.xhtml);
+            }
+            let mut a: Vec<_> = from_file.images.iter().collect();
+            let mut b: Vec<_> = from_bytes.images.iter().collect();
+            a.sort();
+            b.sort();
+            assert_eq!(a, b);
+        }
+        // DRM と、途中で切れたファイルは、同じように断る。
+        assert!(matches!(
+            open_file("drm.kfx", &fixture(true)),
+            Err(e) if e.kind() == crate::ErrorKind::Unsupported
+        ));
+        let whole = image_fixture();
+        for cut in [10, 17, 100, whole.len() - 3] {
+            assert_eq!(
+                open_file("cut.kfx", &whole[..cut]).is_err(),
+                parse_kfx_book(&whole[..cut]).is_err(),
+                "cut at {cut}"
+            );
+        }
+        // KFX-ZIP も同じ本になる。
+        let zip = make_zip(&[("book.kfx", &image_fixture())]);
+        assert_eq!(
+            open_file("zip.kfx", &zip).unwrap().images.len(),
+            parse_kfx_book(&zip).unwrap().images.len()
+        );
+    }
+
+    /// テストが落ちても消える、一時のフォルダ。
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 索引の行が同じ範囲を重ねて指す細工は、中身を読む前に、ファイルでもバイト列でも
+    /// 同じ `LimitExceeded` で断る。行の長さの合計は、コンテナの大きさに収まるはず。
+    #[test]
+    fn overlapping_entity_ranges_are_refused_by_both_entrances() {
+        let rows = 600;
+        let mut entities = vec![entity(852, T_CONTENT, vec![0x20; 1024])];
+        entities.extend((1..rows).map(|i| entity(852 + i as u64, T_CONTENT, Vec::new())));
+        let mut bytes = container(&[], entities, false);
+        // 2 行目からを、1 行目の範囲（位置と長さ）に向ける。
+        let first: Vec<u8> = bytes[18 + 8..18 + 24].to_vec();
+        for row in 1..rows {
+            let at = 18 + row * 24 + 8;
+            bytes[at..at + 16].copy_from_slice(&first);
+        }
+        assert!(bytes.len() < rows * 1024 / 4);
+        let refused = |result: Result<Book>| matches!(&result, Err(e) if e.kind() == crate::ErrorKind::LimitExceeded);
+        assert!(refused(parse_kfx_book(&bytes)));
+        let dir = TempDir::new("kumihan-kfx-overlap");
+        let path = dir.0.join("overlap.kfx");
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(refused(open_kfx(&path)));
+        // 重ならない本は、これまでどおり開く。
+        assert!(parse_kfx_book(&fixture(false)).is_ok());
+    }
+
+    #[test]
+    fn only_the_first_family_name_decides_monospace() {
+        for yes in [
+            "monospace",
+            "Courier New",
+            "\"Courier New\", serif",
+            "'Consolas'",
+            "  MONOSPACE , sans-serif",
+            "Courier New, monospace",
+        ] {
+            assert!(is_monospace_family(yes), "{yes}");
+        }
+        for no in [
+            "",
+            "Georgia",
+            "serif, monospace",
+            "sans-serif, mono",
+            "Georgia, monospace",
+            ", Courier New",
+        ] {
+            // 空の名前は読み飛ばすので、最後の例だけは先頭が `Courier New` として真になる。
+            assert_eq!(is_monospace_family(no), no == ", Courier New", "{no}");
+        }
+    }
+
     #[test]
     fn parses_drm_free_kfx() {
         let book = parse_kfx_book(&fixture(false)).unwrap();
@@ -3114,7 +3715,14 @@ mod tests {
         assert!(parse_kfx_book(&broken_zip).is_err());
     }
 
-    fn synthetic_container(symbols: &[(u64, &str)], entities: Vec<Entity>) -> Container {
+    fn owned(bytes: Vec<u8>) -> Payload<'static> {
+        Payload::Bytes(Cow::Owned(bytes))
+    }
+
+    fn synthetic_container(
+        symbols: &[(u64, &str)],
+        entities: Vec<Entity<'static>>,
+    ) -> Container<'static> {
         Container {
             entities,
             symbols: symbols
@@ -3135,7 +3743,7 @@ mod tests {
                 Entity {
                     id: 852,
                     typ: T_CONTENT,
-                    data: ion_annotated(
+                    data: owned(ion_annotated(
                         &[852, 999],
                         ion_struct(&[
                             (
@@ -3144,14 +3752,14 @@ mod tests {
                             ),
                             (999, ion_str("x")),
                         ]),
-                    ),
+                    )),
                 },
                 Entity {
                     id: 0,
                     typ: T_CONTENT,
                     // Does not parse as Ion: kept as-is for
                     // build_book to skip, as in one container.
-                    data: vec![0x8e],
+                    data: owned(vec![0x8e]),
                 },
             ],
         );
@@ -3162,12 +3770,12 @@ mod tests {
                 Entity {
                     id: 853,
                     typ: T_CONTENT,
-                    data: ion_struct(&[(852, ion_sym(999)), (853, ion_sym(852))]),
+                    data: owned(ion_struct(&[(852, ion_sym(999)), (853, ion_sym(852))])),
                 },
                 Entity {
                     id: 0,
                     typ: T_BC_RAW_MEDIA,
-                    data: raw.clone(),
+                    data: owned(raw.clone()),
                 },
             ],
         );
@@ -3179,7 +3787,7 @@ mod tests {
         assert_eq!(symbols.get(&853).map(String::as_str), Some("b"));
         assert_eq!(entities[0].id, 852);
         assert_eq!(
-            parse_ion(&entities[0].data).unwrap(),
+            parse_ion(entities[0].data.bytes()).unwrap(),
             Ion::Annotated(
                 vec![852, 854],
                 Box::new(Ion::Struct(vec![
@@ -3195,15 +3803,15 @@ mod tests {
                 ])),
             )
         );
-        assert_eq!(entities[1].data, vec![0x8e]);
+        assert_eq!(entities[1].data.bytes(), [0x8e]);
         assert_eq!(entities[2].id, 852);
         assert_eq!(
-            parse_ion(&entities[2].data).unwrap(),
+            parse_ion(entities[2].data.bytes()).unwrap(),
             Ion::Struct(vec![(853, Ion::Symbol(855)), (852, Ion::Symbol(853))])
         );
         // Raw media payloads are not Ion and stay untouched.
         assert_eq!(entities[3].typ, T_BC_RAW_MEDIA);
-        assert_eq!(entities[3].data, raw);
+        assert_eq!(entities[3].data.bytes(), raw);
     }
 
     #[test]
@@ -3215,7 +3823,7 @@ mod tests {
                     .map(|_| Entity {
                         id: 0,
                         typ: T_BC_RAW_MEDIA,
-                        data: Vec::new(),
+                        data: owned(Vec::new()),
                     })
                     .collect(),
             )
@@ -4715,6 +5323,58 @@ mod tests {
         assert!(book.fixed_layout);
         assert_eq!(book.title, "複製本");
         assert!(!book.chapters.is_empty());
+    }
+
+    /// Print Replica は、候補のうちいちばん長い PDF を、本の組み立てのあとで 1 回だけ読んで
+    /// 使う。ファイルから開く道（範囲を読む）とバイト列から開く道で、同じ本になること。
+    /// 短い候補は PDF として読めない中身にしてあり、取り違えれば失敗する。
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn print_replica_reads_the_longest_pdf_the_same_from_a_file_and_from_bytes() {
+        let body = "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>\nendobj\n4 0 obj\n<< /Length 31 >>\nstream\nBT 72 720 Td (Hello) Tj ET\nendstream\nendobj\n";
+        let long_pdf = format!("%PDF-1.4\n{body}trailer\n<< /Root 1 0 R >>\n%%EOF\n");
+        let short_junk = b"%PDF-1.4\nnot a document";
+        let entities = vec![
+            entity(
+                348,
+                T_BOOK_METADATA,
+                ion_struct(&[(
+                    F_CATEGORISED_METADATA,
+                    ion_list(&[ion_struct(&[(
+                        F_METADATA,
+                        ion_list(&[ion_struct(&[
+                            (F_KEY, ion_str("title")),
+                            (F_VALUE, ion_str("複製本")),
+                        ])]),
+                    )])]),
+                )]),
+            ),
+            resource_entity(853, "resource/rsrc1", "application/pdf"),
+            resource_entity(854, "resource/rsrc2", "application/pdf"),
+            raw_entity(854, short_junk),
+            raw_entity(855, long_pdf.as_bytes()),
+        ];
+        let bytes = container(
+            &[
+                "name_short",
+                "name_long",
+                "resource/rsrc1",
+                "resource/rsrc2",
+            ],
+            entities,
+            false,
+        );
+        let from_bytes = parse_kfx_book(&bytes).unwrap();
+        let dir = TempDir::new("kumihan-kfx-pdf");
+        let path = dir.0.join("replica.kfx");
+        std::fs::write(&path, &bytes).unwrap();
+        let from_file = open_kfx(&path).unwrap();
+        for book in [&from_bytes, &from_file] {
+            assert!(book.fixed_layout);
+            assert_eq!(book.title, "複製本");
+            assert!(!book.chapters.is_empty());
+        }
+        assert_eq!(from_file.chapters.len(), from_bytes.chapters.len());
     }
 
     #[test]
