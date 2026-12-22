@@ -62,13 +62,7 @@ impl<'a> Shaper<'a> {
                 })
                 .map(|face| (face.id, face.weight));
             let entry = found.map(|(id, weight)| {
-                let wght = u32::from_be_bytes(*b"wght");
-                let axis = self.fs.get_font(id, weight).and_then(|font| {
-                    font.as_swash()
-                        .variations()
-                        .find(|axis| axis.tag() == wght)
-                        .map(|axis| (axis.min_value(), axis.max_value()))
-                });
+                let axis = crate::fonts::weight_axis_of(self.fs, id);
                 let range = axis.map(|(lo, hi)| (lo.ceil() as u16, hi.floor() as u16));
                 (weight.0, range)
             });
@@ -90,14 +84,8 @@ impl<'a> Shaper<'a> {
         if crate::fonts::is_book_face(face) || face.weight.0 >= 600 {
             return false;
         }
-        let weight = face.weight;
-        let wght = u32::from_be_bytes(*b"wght");
-        let covers_bold = self.fs.get_font(id, weight).is_some_and(|font| {
-            font.as_swash()
-                .variations()
-                .find(|axis| axis.tag() == wght)
-                .is_some_and(|axis| axis.min_value() <= 700.0 && 700.0 <= axis.max_value())
-        });
+        let covers_bold = crate::fonts::weight_axis_of(self.fs, id)
+            .is_some_and(|(min, max)| min <= 700.0 && 700.0 <= max);
         !covers_bold
     }
 
@@ -572,9 +560,7 @@ impl Shaper<'_> {
 
     /// 字体が `ch` に当てる字形の番号（`vert` などの置き換えより前の、文字表の字形）。
     fn cmap_glyph(&mut self, font_id: cosmic_text::fontdb::ID, ch: char) -> Option<u16> {
-        let weight = self.fs.db().face(font_id)?.weight;
-        let font = self.fs.get_font(font_id, weight)?;
-        Some(font.as_swash().charmap().map(ch))
+        crate::fonts::cmap_glyph_of(self.fs, font_id, ch)
     }
 
     /// 縦組みの `“”` の字形を決める。字体が縦用の字形（`vert` による置き換え）を持てばそのまま立て、
@@ -629,11 +615,20 @@ impl Shaper<'_> {
     ) -> Item {
         let mut glyphs = self.shape(text, size, false, style, base_offset);
         let total: f32 = glyphs.iter().map(|g| g.advance).sum();
-        if total > size && total > 0.0 {
-            glyphs = self.shape(text, size * size / total, false, style, base_offset);
+        if let Some(fitted) = tcy_fitted_size(size, total) {
+            glyphs = self.shape(text, fitted, false, style, base_offset);
         }
         Item::Tcy { glyphs, cell: size }
     }
+}
+
+/// 縦中横が 1 マスに収まらないときに縮めて組み直す大きさ。縮めるほどの幅でない、または求めた大きさが
+/// 0・無限・非数になる（字形の幅が無限になる字体）ときは `None` で、組み直さない。大きさ 0 で組むと
+/// cosmic-text が異常終了する。
+fn tcy_fitted_size(size: f32, total: f32) -> Option<f32> {
+    // 非数との比べは偽になるので、`total` が非数でも組み直さない。
+    let fitted = (total > size).then(|| size * size / total)?;
+    fitted.is_normal().then_some(fitted)
 }
 
 /// JIS X 4051 の約物か。圏点（傍点）は約物には付けない。
@@ -667,4 +662,28 @@ pub(super) fn is_yakumono(c: char) -> bool {
             // 分離禁止の字（ダッシュ・リーダー）
             | '—' | '―' | '…' | '‥'
     )
+}
+
+#[cfg(test)]
+mod tcy_fitted_size_tests {
+    use super::tcy_fitted_size;
+
+    #[test]
+    fn a_width_that_fits_is_not_shaped_again() {
+        assert_eq!(tcy_fitted_size(20.0, 20.0), None);
+        assert_eq!(tcy_fitted_size(20.0, 10.0), None);
+        assert_eq!(tcy_fitted_size(20.0, f32::NAN), None);
+    }
+
+    #[test]
+    fn a_wide_run_is_shrunk_into_the_cell() {
+        assert_eq!(tcy_fitted_size(20.0, 40.0), Some(10.0));
+    }
+
+    #[test]
+    fn a_width_that_gives_a_size_of_zero_is_not_shaped_again() {
+        // 幅が無限なら縮めた大きさは 0 になり、0 では組めない。
+        assert_eq!(tcy_fitted_size(21.0, f32::INFINITY), None);
+        assert_eq!(tcy_fitted_size(1e-30, 1.0), None);
+    }
 }

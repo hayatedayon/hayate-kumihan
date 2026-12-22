@@ -48,6 +48,8 @@ regex = ["dep:regex"]
 zip = { workspace = true, optional = true }
 quick-xml = { workspace = true, optional = true }
 cosmic-text.workspace = true
+swash.workspace = true
+skrifa.workspace = true
 unicode-script.workspace = true
 image.workspace = true
 # `raster-images` は、SVG の `<image>` が JPEG・PNG・GIF・WebP を描くために要る。

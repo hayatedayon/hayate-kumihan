@@ -8,8 +8,8 @@ use std::sync::Arc;
 /// compressed file must not expand into a gigapixel bitmap
 /// (decompression bomb). 8192px sides and a 128 MiB allocation
 /// ceiling are far above any page illustration.
-pub(super) const MAX_IMAGE_DIMENSION: u32 = 8192;
-pub(super) const MAX_IMAGE_ALLOC: u64 = 128 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_DIMENSION: u32 = 8192;
+pub(crate) const MAX_IMAGE_ALLOC: u64 = 128 * 1024 * 1024;
 /// 1 回の組版（1 章分）で復号する画像の画素データ（RGBA）の合計の上限。
 /// 1 枚ごとの上限（128 MiB）だけでは、小さい PNG を多数並べた章で合計が数 GB になる。
 /// 超える画像は、復号せずに捨てる（その画像だけが出ず、章と本は組める）。
@@ -234,6 +234,34 @@ fn decode_image_unmetered(
         height,
         rgba: premultiply(img.into_raw()),
     }))
+}
+
+/// Decodes a PNG that a font carries (a colour bitmap glyph) to straight (not premultiplied)
+/// RGBA, under the caps of [`decode_image`]: sides up to 8192 pixels and an allocation up to
+/// 128 MiB, and the size the header gives is asked first, so a PNG that claims more is refused
+/// before anything is allocated. It is not counted in the budget of a layout: a glyph is not
+/// an image of a chapter.
+pub(crate) fn decode_font_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let reader =
+        || image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+    let (w, h) = reader().into_dimensions().ok()?;
+    if w == 0
+        || h == 0
+        || w > MAX_IMAGE_DIMENSION
+        || h > MAX_IMAGE_DIMENSION
+        || u64::from(w) * u64::from(h) * 4 > MAX_IMAGE_ALLOC
+    {
+        return None;
+    }
+    let mut reader = reader();
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_ALLOC);
+    reader.limits(limits);
+    let img = reader.decode().ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Some((width, height, img.into_raw()))
 }
 
 /// Premultiply alpha: display-list consumers (tiny-skia) expect it.

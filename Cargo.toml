@@ -14,6 +14,14 @@ rust-version = "1.96"
 zip = { version = "9", default-features = false, features = ["deflate", "deflate64"] }
 quick-xml = "0.42"
 cosmic-text = "0.19"
+# 字形の画像を描く。cosmic-text が使うのと同じ版・同じ feature を直接使う。版は `Cargo.lock` で
+# 0.2.10 に固定する（指定は `=` にしない。使う側の依存の木に、これより新しい 0.2 系を求める
+# クレートが入ったときに、解決できなくなるため）。使う側が別の版を選んで画素がずれたときは、
+# `tools/verify` の字形の画像の基準（画素の hash）の比べで気づける。
+swash = { version = "0.2.10", default-features = false, features = ["std", "render", "scale"] }
+# 字体の軸・文字表・色のビットマップの大きさを読む。swash が依存する skrifa は、swash の指定
+# （`>= 0.31.1, <= 0.44`）の幅のうち、この指定が 0.44 に決める。
+skrifa = { version = "0.44", default-features = false, features = ["std"] }
 # cosmic-text の `Fallback` の型に出てくるので、同じ版を直接使う。
 unicode-script = "0.5"
 tiny-skia = "0.12"

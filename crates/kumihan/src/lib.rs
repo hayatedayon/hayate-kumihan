@@ -206,6 +206,8 @@ mod settings_tests;
 pub mod speech;
 mod stats;
 #[cfg(test)]
+mod test_faces;
+#[cfg(test)]
 mod test_scaling;
 #[cfg(test)]
 mod test_scaling_check {
@@ -919,6 +921,9 @@ impl EngineBuilder {
     }
 }
 
+/// The most bytes of a font file that [`Engine::load_user_font_bytes`] and [`Engine::load_user_font_file`] take.
+const MAX_USER_FONT_BYTES: usize = 64 * 1024 * 1024;
+
 impl Engine {
     /// An engine with the default settings: the machine's fonts are
     /// loaded and the number of layout threads is automatic. Same as
@@ -948,7 +953,6 @@ impl Engine {
     pub fn load_user_font_bytes(&mut self, bytes: &[u8]) -> Result<LoadedFont> {
         // 外部の字体の解析器（WOFF2 の展開など）が落ちても、呼ぶ側へ出さない。
         crate::book::guard(|| {
-            const MAX_USER_FONT_BYTES: usize = 64 * 1024 * 1024;
             if bytes.is_empty() || bytes.len() > MAX_USER_FONT_BYTES {
                 return Err(Error::new(
                     ErrorKind::LimitExceeded,
@@ -1015,7 +1019,20 @@ impl Engine {
 
     /// [`Engine::load_user_font_bytes`] from a file path.
     pub fn load_user_font_file(&mut self, path: impl AsRef<Path>) -> Result<LoadedFont> {
-        let bytes = std::fs::read(path.as_ref())?;
+        use std::io::Read as _;
+        // 大きさは読む前に確かめる（大きな物を全部メモリに読んでから断らない）。読む間に伸びた物も、
+        // 上限を 1 バイト超えたところで止める。
+        let too_large = || Error::new(ErrorKind::LimitExceeded, "font size out of range");
+        let file = std::fs::File::open(path.as_ref())?;
+        if file.metadata()?.len() > MAX_USER_FONT_BYTES as u64 {
+            return Err(too_large());
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_USER_FONT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_USER_FONT_BYTES {
+            return Err(too_large());
+        }
         self.load_user_font_bytes(&bytes)
     }
 
@@ -7428,5 +7445,67 @@ mod segment_break_tests {
             }
         }
         assert_eq!(synth, 2);
+    }
+}
+
+#[cfg(test)]
+mod user_font_file_tests {
+    use super::*;
+
+    /// A file in the temporary folder that is removed when this goes away.
+    struct TempFile(std::path::PathBuf);
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// A file of `len` bytes (a sparse file where the system has them, so the size costs nothing).
+    fn file_of(name: &str, len: u64) -> TempFile {
+        let path = std::env::temp_dir().join(format!(
+            "hayate-user-font-test-{}-{name}",
+            std::process::id()
+        ));
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(len).unwrap();
+        TempFile(path)
+    }
+
+    fn engine() -> Engine {
+        Engine::builder().system_fonts(false).build()
+    }
+
+    #[test]
+    fn a_file_over_the_limit_is_refused_by_its_size() {
+        let file = file_of("over", MAX_USER_FONT_BYTES as u64 + 1);
+        let error = engine().load_user_font_file(&file.0).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+    }
+
+    #[test]
+    fn a_file_of_exactly_the_limit_is_not_refused_by_its_size() {
+        // The zeros are not a font, so it is refused for that reason, and not for the size.
+        let file = file_of("exact", MAX_USER_FONT_BYTES as u64);
+        let error = engine().load_user_font_file(&file.0).unwrap_err();
+        assert_ne!(error.kind(), ErrorKind::LimitExceeded);
+    }
+
+    #[test]
+    fn a_file_that_is_missing_is_an_io_error_and_an_empty_one_is_refused() {
+        let missing = std::env::temp_dir().join("hayate-user-font-test-missing-file");
+        let error = engine().load_user_font_file(&missing).unwrap_err();
+        assert_ne!(error.kind(), ErrorKind::LimitExceeded);
+        let empty = file_of("empty", 0);
+        let error = engine().load_user_font_file(&empty.0).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+    }
+
+    /// A device that reports no length and never ends: the read stops at one byte over the limit.
+    #[cfg(unix)]
+    #[test]
+    fn a_source_that_reports_no_length_is_stopped_when_it_reads_past_the_limit() {
+        let error = engine().load_user_font_file("/dev/zero").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::LimitExceeded);
     }
 }

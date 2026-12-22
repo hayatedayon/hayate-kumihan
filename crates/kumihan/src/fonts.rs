@@ -10,7 +10,13 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use cosmic_text::{CacheKey, CacheKeyFlags, Command, FontSystem, SwashCache, SwashContent};
+use cosmic_text::{CacheKeyFlags, FontSystem};
+use swash::scale::image::Content as SwashContent;
+use swash::scale::{Render, ScaleContext, Source, StrikeWith};
+use swash::zeno::{Command, Format, Transform, Vector};
+
+mod cblc;
+mod color_bitmap;
 
 use crate::cache::KeyWriter;
 use crate::display::GlyphPlacement;
@@ -119,10 +125,6 @@ impl GlyphFlags {
     pub(crate) fn from_cache_key_flags(flags: CacheKeyFlags) -> Self {
         Self::from_bits_truncate(flags.bits())
     }
-
-    fn to_cache_key_flags(self) -> CacheKeyFlags {
-        CacheKeyFlags::from_bits_truncate(self.0)
-    }
 }
 
 impl fmt::Debug for GlyphFlags {
@@ -199,7 +201,7 @@ pub struct GlyphImage {
     pub height: u32,
     // Not public, so that how the pixels are kept (copied for each call, or
     // shared with a cache) can change without changing this API.
-    data: Vec<u8>,
+    data: Arc<[u8]>,
     // The bits of the scale the image was drawn at (`f32` is not `Eq`). Not
     // public, so that it cannot be changed to a value the pixels were not
     // drawn at.
@@ -480,10 +482,100 @@ pub(crate) struct FontState {
     /// システムと利用者の字体の環境の鍵。システムの字体と利用者の字体が変わるときだけ作り直す
     /// （本の字体は鍵に入れないので、本の字体の出入りでは変わらない）。
     pub(crate) environment_key: FontEnvironmentKey,
-    /// Only its scaling context is used: it draws a glyph without keeping the
-    /// image (`get_image_uncached`), because its own cache has no limit.
-    rasteriser: SwashCache,
+    /// The scaling context of swash. A glyph is drawn without keeping the image in swash's own
+    /// cache, which has no limit; what is kept is in `glyphs`.
+    scale_context: ScaleContext,
+    /// The faces a glyph was drawn from, with the key swash tells them apart by. A face that is
+    /// in the database but cannot be read is remembered as `None`; a face that is not in the
+    /// database is not remembered. Forgotten with the glyph images of the face.
+    render_fonts: HashMap<cosmic_text::fontdb::ID, Option<RenderFont>>,
     glyphs: GlyphCache,
+}
+
+/// What a glyph image is looked up by: the face, the glyph, the size in device pixels (as bits),
+/// the weight and the flags. Two glyphs with the same key are drawn the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct GlyphKey {
+    font_id: cosmic_text::fontdb::ID,
+    glyph_id: u16,
+    size_bits: u32,
+    weight: u16,
+    flags: GlyphFlags,
+}
+
+/// A face as swash needs it: the loaded face (it keeps the bytes), the offset of the face in them
+/// and the key that swash keeps what it computed for the face under.
+struct RenderFont {
+    font: Arc<cosmic_text::Font>,
+    /// The index of the face in the font file.
+    index: u32,
+    offset: u32,
+    key: swash::CacheKey,
+}
+
+impl RenderFont {
+    fn new(system: &mut FontSystem, id: cosmic_text::fontdb::ID) -> Option<Self> {
+        let (font, index) = loaded_face(system, id)?;
+        let font_ref = swash::FontRef::from_index(font.data(), index as usize)?;
+        let (offset, key) = (font_ref.offset, font_ref.key);
+        Some(Self {
+            font,
+            index,
+            offset,
+            key,
+        })
+    }
+
+    fn font_ref(&self) -> swash::FontRef<'_> {
+        swash::FontRef {
+            data: self.font.data(),
+            offset: self.offset,
+            key: self.key,
+        }
+    }
+}
+
+/// The loaded face and its index in the font file. A face that is read from a file is mapped into
+/// memory the first time it is asked for, which is why this takes the `FontSystem` mutably.
+pub(crate) fn loaded_face(
+    system: &mut FontSystem,
+    id: cosmic_text::fontdb::ID,
+) -> Option<(Arc<cosmic_text::Font>, u32)> {
+    let face = system.db().face(id)?;
+    let (index, weight) = (face.index, face.weight);
+    Some((system.get_font(id, weight)?, index))
+}
+
+/// The range of the `wght` axis of a face, or `None` for a face without the axis (or one that
+/// cannot be read).
+pub(crate) fn weight_axis_of(
+    system: &mut FontSystem,
+    id: cosmic_text::fontdb::ID,
+) -> Option<(f32, f32)> {
+    use skrifa::{FontRef, MetadataProvider as _, Tag};
+    let (font, index) = loaded_face(system, id)?;
+    let font = FontRef::from_index(font.data(), index).ok()?;
+    let axis = font
+        .axes()
+        .iter()
+        .find(|axis| axis.tag() == Tag::new(b"wght"))?;
+    Some((axis.min_value(), axis.max_value()))
+}
+
+/// The glyph a face gives to `ch` in its character map, before any substitution (`0` when it has none).
+///
+/// The character map is read by swash, as it was before glyph images were drawn by swash directly:
+/// a symbol subtable first, then the last format 12 subtable, or else the first Unicode one.
+/// (skrifa chooses among several Unicode subtables in another order, and a glyph number past
+/// `u16` would have to be cut.)
+pub(crate) fn cmap_glyph_of(
+    system: &mut FontSystem,
+    id: cosmic_text::fontdb::ID,
+    ch: char,
+) -> Option<u16> {
+    let (font, index) = loaded_face(system, id)?;
+    let font = swash::FontRef::from_index(font.data(), index as usize)?;
+    Some(font.charmap().map(ch))
 }
 
 /// What [`Fonts`] remembers of drawn glyphs, with a ceiling.
@@ -491,12 +583,14 @@ pub(crate) struct FontState {
 /// The oldest image goes first. A glyph that was drawn and came out empty
 /// (a space) or unusable is remembered as `None`, so it is not drawn again.
 struct GlyphCache {
-    images: HashMap<CacheKey, Option<GlyphImage>>,
+    images: HashMap<GlyphKey, Option<GlyphImage>>,
     /// The keys in the order they were added; every key of `images` is here once.
-    order: VecDeque<CacheKey>,
+    order: VecDeque<GlyphKey>,
     bytes: usize,
     max_bytes: usize,
     max_entries: usize,
+    /// 色のビットマップで復号した PNG の、少しだけの覚え。画像の覚えと一緒に捨てる。
+    png: color_bitmap::PngCache,
 }
 
 /// The most bytes of glyph images [`Fonts`] keeps (the pixels, plus
@@ -520,6 +614,7 @@ impl GlyphCache {
             bytes: 0,
             max_bytes,
             max_entries,
+            png: color_bitmap::PngCache::new(),
         }
     }
 
@@ -527,7 +622,7 @@ impl GlyphCache {
         GLYPH_ENTRY_BYTES + image.as_ref().map_or(0, |i| i.data.len())
     }
 
-    fn insert(&mut self, key: CacheKey, image: Option<GlyphImage>) {
+    fn insert(&mut self, key: GlyphKey, image: Option<GlyphImage>) {
         let cost = Self::cost(&image);
         // One image larger than the whole budget is drawn but not kept.
         if cost > self.max_bytes {
@@ -550,6 +645,7 @@ impl GlyphCache {
 
     /// 外した字体の画像だけを捨てる。ほかの字体の画像と、その順番は残す。
     fn forget_fonts(&mut self, gone: &[cosmic_text::fontdb::ID]) {
+        self.png.forget_fonts(gone);
         let before = self.images.len();
         self.images.retain(|key, image| {
             let keep = !gone.contains(&key.font_id);
@@ -568,6 +664,7 @@ impl GlyphCache {
         self.images.clear();
         self.order.clear();
         self.bytes = 0;
+        self.png.clear();
     }
 }
 
@@ -620,6 +717,126 @@ fn outline_pixels(commands: &[Command]) -> Option<u64> {
     }
     // `f32 as u64` saturates, and the two edge pixels the rasteriser adds are counted.
     Some((width.ceil() as u64 + 2).saturating_mul(height.ceil() as u64 + 2))
+}
+
+/// A scaler for the face, at the size and the weight of the key (a `wght` axis is set to the
+/// weight, kept inside its range).
+fn scaler<'a>(
+    context: &'a mut ScaleContext,
+    font: swash::FontRef<'a>,
+    key: &GlyphKey,
+) -> swash::scale::Scaler<'a> {
+    let wght = swash::Tag::from_be_bytes(*b"wght");
+    let mut builder = context
+        .builder(font)
+        .size(f32::from_bits(key.size_bits))
+        .hint(!key.flags.contains(GlyphFlags::DISABLE_HINTING));
+    if let Some(axis) = font.variations().find_by_tag(wght) {
+        builder = builder.normalized_coords(font.variations().normalized_coords([(
+            wght,
+            f32::from(key.weight).clamp(axis.min_value(), axis.max_value()),
+        )]));
+    }
+    builder.build()
+}
+
+/// The shear of the slant of a glyph drawn for a face that has no italic: the tangent of 14
+/// degrees, as the bits of the `f32` that `Transform::skew` gives on x86-64 Linux. It is a
+/// constant, and not computed with `tan()`, because the result of `tan()` depends on the maths
+/// library of the system, and the slanted glyphs would be drawn differently from one system to
+/// the next.
+const FAKE_ITALIC_SHEAR_BITS: u32 = 0x3e7f_4fd8;
+
+/// The slant of a glyph drawn for a face that has no italic.
+fn fake_italic() -> Transform {
+    Transform {
+        xx: 1.0,
+        xy: 0.0,
+        yx: f32::from_bits(FAKE_ITALIC_SHEAR_BITS),
+        yy: 1.0,
+        x: 0.0,
+        y: 0.0,
+    }
+}
+
+/// 字形を描く。最初のパレットの色の輪郭、最も合う大きさの色のビットマップ、輪郭の順に試す。
+///
+/// 色のビットマップは swash に描かせず、[`color_bitmap`] で読み、大きさを決め、確保する前に断る
+/// （字体は、運ぶときは小さく拡大すると大きいビットマップを持てるし、実際より小さいと言い張る
+/// こともできる）。swash が描くのは輪郭だけ。
+fn render_image(
+    context: &mut ScaleContext,
+    png_cache: &mut color_bitmap::PngCache,
+    font: &RenderFont,
+    key: &GlyphKey,
+) -> Option<swash::scale::image::Image> {
+    let first = {
+        let mut scaler = scaler(context, font.font_ref(), key);
+        Render::new(&[Source::ColorOutline(0)])
+            .format(Format::Alpha)
+            .offset(Vector::new(0.0, 0.0))
+            .transform(
+                key.flags
+                    .contains(GlyphFlags::FAKE_ITALIC)
+                    .then(fake_italic),
+            )
+            .render(&mut scaler, key.glyph_id)
+    };
+    if first.is_some() {
+        return first;
+    }
+    match color_bitmap::render(
+        key.font_id,
+        font.font.data(),
+        font.index,
+        key.glyph_id,
+        f32::from_bits(key.size_bits),
+        png_cache,
+    ) {
+        color_bitmap::Drawn::Refused => return None,
+        color_bitmap::Drawn::Unusable => {}
+        color_bitmap::Drawn::Image(bitmap) => {
+            let mut image = swash::scale::image::Image::new();
+            image.placement = swash::zeno::Placement {
+                left: bitmap.left,
+                top: bitmap.top,
+                width: bitmap.width,
+                height: bitmap.height,
+            };
+            image.content = SwashContent::Color;
+            image.source = Source::ColorBitmap(StrikeWith::BestFit);
+            image.data = bitmap.rgba;
+            return Some(image);
+        }
+    }
+    let mut scaler = scaler(context, font.font_ref(), key);
+    Render::new(&[Source::Outline])
+        .format(Format::Alpha)
+        .offset(Vector::new(0.0, 0.0))
+        .transform(
+            key.flags
+                .contains(GlyphFlags::FAKE_ITALIC)
+                .then(fake_italic),
+        )
+        .render(&mut scaler, key.glyph_id)
+}
+
+/// The commands of the outline of a glyph (used to size it before it is drawn).
+fn outline_commands(
+    context: &mut ScaleContext,
+    font: &RenderFont,
+    key: &GlyphKey,
+) -> Option<Box<[Command]>> {
+    use swash::zeno::PathData as _;
+    let mut scaler = scaler(context, font.font_ref(), key);
+    let mut outline = scaler
+        .scale_outline(key.glyph_id)
+        .or_else(|| scaler.scale_color_outline(key.glyph_id))?;
+    if key.flags.contains(GlyphFlags::FAKE_ITALIC) {
+        outline.transform(&fake_italic());
+    }
+    let commands: Box<[Command]> = outline.path().commands().collect();
+    Some(commands)
 }
 
 /// 字体の環境の鍵のうち、システムの字体の部分。家族名・太さ・傾き・幅・面の番号・等幅か・PostScript 名を面ごとに混ぜてから、
@@ -723,7 +940,8 @@ impl Fonts {
                 book_fonts: HashMap::new(),
                 generation: 0,
                 environment_key,
-                rasteriser: SwashCache::new(),
+                scale_context: ScaleContext::new(),
+                render_fonts: HashMap::new(),
                 glyphs: GlyphCache::new(),
             })),
         }
@@ -836,6 +1054,9 @@ impl Fonts {
                     }
                     old_system = Some(std::mem::replace(&mut state.system, system));
                     state.glyphs.forget_fonts(&gone_ids);
+                    for id in &gone_ids {
+                        state.render_fonts.remove(id);
+                    }
                 }
                 None => {
                     stale_workers = None;
@@ -864,14 +1085,7 @@ impl Fonts {
     pub(crate) fn weight_axis(&self, font: &BookFont) -> Option<(u16, u16)> {
         let id = *font.ids.first()?;
         let mut state = self.lock();
-        let weight = state.system.db().face(id)?.weight;
-        let loaded = state.system.get_font(id, weight)?;
-        let wght = u32::from_be_bytes(*b"wght");
-        let (lo, hi) = loaded
-            .as_swash()
-            .variations()
-            .find(|axis| axis.tag() == wght)
-            .map(|axis| (axis.min_value(), axis.max_value()))?;
+        let (lo, hi) = weight_axis_of(&mut state.system, id)?;
         Some((lo.ceil() as u16, hi.floor() as u16))
     }
 
@@ -943,6 +1157,15 @@ impl Fonts {
     /// not use, and when the image would have more than 16 Mpx (a glyph as
     /// large as that is not worth drawing, and its bitmap alone would take
     /// 16 MB to 64 MB), or when the size on the device is over 16,384 px. A renderer skips a glyph that has no image.
+    ///
+    /// A glyph that a colour bitmap font (`sbix`, or `CBLC` and `CBDT`) holds as a PNG is drawn from that
+    /// PNG. It gets no image, and its outline is not drawn in its place, when the PNG says it is more
+    /// than 2,048 pixels on a side or more than 4 Mpx, when the PNG is too short to hold the pixels
+    /// that it says it has, or when the bitmap scaled to the size on the device would be over the
+    /// 16 Mpx above. The check is made from the header of the PNG, before anything is decoded. A
+    /// bitmap that is not a PNG (raw BGRA, a black and white mask), a `CBLC` strike that does not
+    /// say its bit depth is 32, and a PNG that does not decode are not used as bitmaps: a glyph
+    /// that has an outline is drawn from the outline then.
     pub fn glyph_image(&self, glyph: &GlyphPlacement, scale: f32) -> Option<GlyphImage> {
         if !is_valid_scale(scale) {
             return None;
@@ -957,18 +1180,18 @@ impl Fonts {
         if !device_size.is_finite() || device_size > MAX_GLYPH_DEVICE_SIZE {
             return None;
         }
-        let (key, _, _) = CacheKey::new(
-            glyph.font_id.0,
-            glyph.glyph_id,
-            device_size,
-            (0.0, 0.0),
-            cosmic_text::fontdb::Weight(glyph.weight.0),
-            glyph.flags.to_cache_key_flags(),
-        );
+        let key = GlyphKey {
+            font_id: glyph.font_id.0,
+            glyph_id: glyph.glyph_id,
+            size_bits: device_size.to_bits(),
+            weight: glyph.weight.0,
+            flags: glyph.flags,
+        };
         let mut state = self.lock();
         let FontState {
             system,
-            rasteriser,
+            scale_context,
+            render_fonts,
             glyphs,
             ..
         } = &mut *state;
@@ -980,9 +1203,22 @@ impl Fonts {
         }
         #[cfg(test)]
         crate::book::fault::check("glyph");
-        // Size the outline before drawing it: the bitmap is allocated whole,
-        // and an allocation that fails ends the process, which no guard can stop.
-        let commands = rasteriser.get_outline_commands_uncached(system, key);
+        // A face that is not in the database any more (a book font that was released) is not
+        // remembered, so nothing stays behind for a face that has gone.
+        let font = match render_fonts.entry(key.font_id) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut().as_ref(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let font = RenderFont::new(system, key.font_id);
+                if font.is_none() && system.db().face(key.font_id).is_none() {
+                    return None;
+                }
+                entry.insert(font).as_ref()
+            }
+        };
+        // Size the glyph before drawing it: the image is allocated whole, and an allocation
+        // that fails ends the process, which no guard can stop. An outline is sized from its
+        // points; a colour bitmap sizes itself before it is decoded.
+        let commands = font.and_then(|font| outline_commands(scale_context, font, &key));
         if commands
             .as_deref()
             .and_then(outline_pixels)
@@ -990,8 +1226,8 @@ impl Fonts {
         {
             return None;
         }
-        let image = rasteriser
-            .get_image_uncached(system, key)
+        let image = font
+            .and_then(|font| render_image(scale_context, &mut glyphs.png, font, &key))
             .and_then(|image| {
                 // An image with no pixels is an empty glyph, however it came about
                 // (a size so large that the rasteriser's box collapses to nothing).
@@ -1010,7 +1246,7 @@ impl Fonts {
                     top: image.placement.top,
                     width: image.placement.width,
                     height: image.placement.height,
-                    data: image.data,
+                    data: image.data.into(),
                     scale_bits: scale.to_bits(),
                 })
             });
@@ -1255,16 +1491,14 @@ mod tests {
         assert_eq!(outline_pixels(&[Command::Close]), None);
     }
 
-    fn key(glyph_id: u16) -> CacheKey {
-        CacheKey::new(
-            cosmic_text::fontdb::ID::dummy(),
+    fn key(glyph_id: u16) -> GlyphKey {
+        GlyphKey {
+            font_id: cosmic_text::fontdb::ID::dummy(),
             glyph_id,
-            20.0,
-            (0.0, 0.0),
-            cosmic_text::fontdb::Weight(400),
-            CacheKeyFlags::empty(),
-        )
-        .0
+            size_bits: 20.0f32.to_bits(),
+            weight: 400,
+            flags: GlyphFlags::empty(),
+        }
     }
 
     fn image(bytes: usize) -> Option<GlyphImage> {
@@ -1274,7 +1508,7 @@ mod tests {
             top: 0,
             width: bytes as u32,
             height: 1,
-            data: vec![1; bytes],
+            data: vec![1; bytes].into(),
             scale_bits: 1.0f32.to_bits(),
         })
     }
@@ -1567,5 +1801,562 @@ mod tests {
         .join()
         .unwrap();
         assert!(drawn > 0);
+    }
+
+    const BITMAP_FONT: &[u8] = include_bytes!("../tests/fonts/HayateTestBitmap.ttf");
+    const CBDT_FONT: &[u8] = include_bytes!("../tests/fonts/HayateTestCbdt.ttf");
+    const BITMAP_DUPE_FONT: &[u8] = include_bytes!("../tests/fonts/HayateTestBitmapDupe.ttf");
+    const CBDT_IHDR_FONT: &[u8] = include_bytes!("../tests/fonts/HayateTestCbdtIhdr.ttf");
+    const CBDT_DEPTH8_FONT: &[u8] = include_bytes!("../tests/fonts/HayateTestCbdtDepth8.ttf");
+    const HINTED_FONT: &[u8] = include_bytes!("../tests/fonts/HayateTestHinted.ttf");
+    const SERIF_FONT: &[u8] = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
+
+    /// The glyph of `ch` as laid out in `family` (a test font only; no system font is loaded).
+    fn test_font_glyph(font: &[u8], family: &str, ch: char) -> (crate::Engine, GlyphPlacement) {
+        use crate::display::DisplayItem;
+        use crate::{Book, Engine, LayoutSettings};
+        let mut engine = Engine::builder().system_fonts(false).build();
+        engine
+            .load_user_font_bytes(font)
+            .expect("the test font loads");
+        let html = format!("<p style=\"font-family:{family}\">{ch}</p>");
+        let book = Book::from_html(&html, "t").unwrap();
+        let pages = engine
+            .session(book)
+            .unwrap()
+            .layout(&LayoutSettings {
+                font_family: family.to_string(),
+                ..LayoutSettings::default()
+            })
+            .unwrap()
+            .pages;
+        let glyph = pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .find_map(|item| match item {
+                DisplayItem::Glyph(g) if g.ch == ch => Some(g.clone()),
+                _ => None,
+            })
+            .expect("a glyph");
+        (engine, glyph)
+    }
+
+    /// The two kinds of colour bitmap font: `sbix` and CBLC/CBDT.
+    const BITMAP_FONTS: [(&[u8], &str); 2] = [
+        (BITMAP_FONT, "HayateTestBitmap"),
+        (CBDT_FONT, "HayateTestCbdt"),
+    ];
+
+    #[test]
+    fn a_colour_bitmap_that_is_large_once_scaled_is_refused_before_it_is_drawn() {
+        // The glyph stores 255 x 255 pixels at 1 ppem. At 18 px it would be 4,590 x 4,590
+        // (21 Mpx), so it is refused: the size is asked before swash allocates the bitmap.
+        for (font, family) in BITMAP_FONTS {
+            let (engine, big) = test_font_glyph(font, family, '\u{1F600}');
+            let fonts = engine.fonts();
+            let at = |size: f32, scale: f32| {
+                let mut g = big.clone();
+                g.font_size = size;
+                fonts.glyph_image(&g, scale)
+            };
+            assert!(at(18.0, 1.0).is_none(), "{family}");
+            assert!(at(18.0, 2.0).is_none(), "{family}");
+            assert!(at(72.0, 2.0).is_none(), "{family}");
+            // A size at which the scaled bitmap is within the cap is drawn: 255 px at 1 ppem.
+            let image = at(1.0, 1.0).expect("a bitmap at its own size is drawn");
+            assert_eq!((image.width, image.height), (255, 255), "{family}");
+            assert_eq!(image.kind, GlyphImageKind::Color);
+            // The size is asked, not drawn: the refused glyphs keep no pixels, only the one that
+            // was drawn (255 x 255 x 4 bytes) is kept.
+            assert!(
+                engine.stats().glyph_cache_bytes < 255 * 255 * 4 + 64 * 1024,
+                "{family}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_size_of_a_colour_bitmap_is_asked_before_it_is_decoded() {
+        use super::color_bitmap::{drawn_size, has_bitmap, Skip};
+        for (data, family) in BITMAP_FONTS {
+            let (_engine, big) = test_font_glyph(data, family, '\u{1F600}');
+            let id = big.glyph_id;
+            // 255 x 255 as stored at 1 ppem; the same bitmap at 36 px is 9,180 x 9,180.
+            assert_eq!(
+                drawn_size(data, 0, id, 1.0),
+                Some(Ok((255, 255))),
+                "{family}"
+            );
+            assert_eq!(
+                drawn_size(data, 0, id, 36.0),
+                Some(Err(Skip::Refused)),
+                "{family}"
+            );
+            assert!(has_bitmap(data, 0, id), "{family}");
+        }
+        // A glyph that has no bitmap has none.
+        let (_engine, plain) = test_font_glyph(SERIF_FONT, "HayateTestSerif", 'A');
+        assert_eq!(drawn_size(SERIF_FONT, 0, plain.glyph_id, 18.0), None);
+        assert!(!has_bitmap(SERIF_FONT, 0, plain.glyph_id));
+    }
+
+    /// How many PNGs were decoded on this thread so far.
+    fn decoded() -> u32 {
+        color_bitmap::tests::DECODED.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn a_dupe_of_a_large_bitmap_is_refused_before_it_is_decoded() {
+        // U+1F601 is a `dupe` of the glyph of 255 x 255 pixels at 1 ppem: the glyph it points
+        // to is the one that is sized (a reader that does not follow a `dupe` sees no bitmap
+        // and draws nothing, and the glyph is still allocated by one that does).
+        use super::color_bitmap::{drawn_size, Skip};
+        let (engine, glyph) =
+            test_font_glyph(BITMAP_DUPE_FONT, "HayateTestBitmapDupe", '\u{1F601}');
+        let id = glyph.glyph_id;
+        assert_eq!(
+            drawn_size(BITMAP_DUPE_FONT, 0, id, 1.0),
+            Some(Ok((255, 255)))
+        );
+        assert_eq!(
+            drawn_size(BITMAP_DUPE_FONT, 0, id, 72.0),
+            Some(Err(Skip::Refused))
+        );
+        let before = decoded();
+        for (size, scale) in [(18.0, 2.0), (72.0, 2.0)] {
+            let mut g = glyph.clone();
+            g.font_size = size;
+            assert!(engine.fonts().glyph_image(&g, scale).is_none());
+        }
+        assert_eq!(decoded(), before, "nothing was decoded");
+        let mut g = glyph.clone();
+        g.font_size = 1.0;
+        let image = engine
+            .fonts()
+            .glyph_image(&g, 1.0)
+            .expect("at its own size");
+        assert_eq!((image.width, image.height), (255, 255));
+        assert_eq!(decoded(), before + 1);
+    }
+
+    #[test]
+    fn a_png_that_claims_more_than_it_holds_is_refused_before_it_is_decoded() {
+        // The metrics of U+1F601 say 2 x 2 pixels; the header of its PNG says 4000 x 4000, and
+        // the PNG holds the pixels of 2 x 2.
+        use super::color_bitmap::{drawn_size, Skip};
+        let (engine, glyph) = test_font_glyph(CBDT_IHDR_FONT, "HayateTestCbdtIhdr", '\u{1F601}');
+        let id = glyph.glyph_id;
+        // Scaled up it is 8,000 x 8,000; at its own size, 4,000 x 4,000 pixels from a PNG of
+        // a hundred bytes (a deflate stream does not pack that much into so little).
+        for size in [1.0, 2.0, 18.0] {
+            assert_eq!(
+                drawn_size(CBDT_IHDR_FONT, 0, id, size),
+                Some(Err(Skip::Refused)),
+                "{size}"
+            );
+        }
+        let before = decoded();
+        for (size, scale) in [(1.0, 1.0), (1.0, 2.0), (18.0, 2.0)] {
+            let mut g = glyph.clone();
+            g.font_size = size;
+            assert!(engine.fonts().glyph_image(&g, scale).is_none());
+        }
+        assert_eq!(decoded(), before, "nothing was decoded");
+        // The other glyph of the font is an honest one.
+        let (_engine, honest) = test_font_glyph(CBDT_IHDR_FONT, "HayateTestCbdtIhdr", '\u{1F600}');
+        assert_eq!(
+            drawn_size(CBDT_IHDR_FONT, 0, honest.glyph_id, 1.0),
+            Some(Ok((255, 255)))
+        );
+    }
+
+    #[test]
+    fn a_strike_that_says_its_bit_depth_is_8_has_no_colour_bitmap() {
+        // The PNGs are in colour and the strike says 8 bits: such a strike is not read as a
+        // colour bitmap, and the glyph (which has no outline) is not drawn.
+        use super::color_bitmap::has_bitmap;
+        let before = decoded();
+        for ch in ['\u{1F600}', '\u{1F601}'] {
+            let (engine, glyph) = test_font_glyph(CBDT_DEPTH8_FONT, "HayateTestCbdtDepth8", ch);
+            assert!(!has_bitmap(CBDT_DEPTH8_FONT, 0, glyph.glyph_id));
+            for (size, scale) in [(1.0, 1.0), (18.0, 2.0), (72.0, 2.0)] {
+                let mut g = glyph.clone();
+                g.font_size = size;
+                assert!(engine.fonts().glyph_image(&g, scale).is_none());
+            }
+        }
+        assert_eq!(decoded(), before, "nothing was decoded");
+    }
+
+    /// Draws every glyph of the first page of `text` set in the font of a fuzz seed (4 bytes,
+    /// the font, the text), the way the fuzz target `shape_text` does.
+    fn draw_fuzz_input(input: &[u8], scale: f32) {
+        use crate::display::DisplayItem;
+        use crate::{Book, Engine, LayoutSettings};
+        let len = usize::from(input[1]) << 16 | usize::from(input[2]) << 8 | usize::from(input[3]);
+        let (font, text) = input[4..].split_at(len);
+        let mut engine = Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .build();
+        let test = engine.load_user_font_bytes(SERIF_FONT).expect("loads");
+        let family = match engine.load_user_font_bytes(font) {
+            Ok(loaded) if !loaded.families.is_empty() => loaded.families[0].clone(),
+            _ => test.families[0].clone(),
+        };
+        let body = String::from_utf8_lossy(text);
+        let html =
+            format!("<p>{body}</p><p style=\"font-weight:700;font-style:italic\">{body}</p>");
+        let book = Book::from_html(&html, "t").expect("a book");
+        let mut session = engine.session(book).expect("a session");
+        let settings = LayoutSettings {
+            font_family: family,
+            page_width: 300.0,
+            page_height: 400.0,
+            ..LayoutSettings::default()
+        };
+        let laid = session.layout(&settings).expect("laid out");
+        let fonts = session.fonts();
+        for item in &laid.pages[0].items {
+            if let DisplayItem::Glyph(glyph) = item {
+                let _ = fonts.glyph_image(glyph, scale);
+            }
+        }
+    }
+
+    #[test]
+    fn a_font_whose_tables_are_shifted_is_drawn_in_no_time() {
+        // Two inputs that the fuzz target found: a byte was inserted in the `name` table of a
+        // font with an `sbix` table, so the tables after it were out of place. They took four
+        // minutes and 570 MB each when the bitmaps were drawn by swash, which read the shifted
+        // table as it could and allocated what it found there.
+        let seeds: [&[u8]; 2] = [
+            include_bytes!("../fuzz/seeds/shape_text/sbix-shifted-1"),
+            include_bytes!("../fuzz/seeds/shape_text/sbix-shifted-2"),
+        ];
+        let start = std::time::Instant::now();
+        for seed in seeds {
+            for scale in [1.0, 2.0] {
+                draw_fuzz_input(seed, scale);
+            }
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(60),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_colour_bitmap_is_drawn_from_the_nearest_strike() {
+        // The small bitmap (2 x 2 at 1 ppem) is drawn scaled up; the exact one (8 x 8 at 8 ppem)
+        // is drawn from its own strike.
+        for (font, family) in BITMAP_FONTS {
+            let (engine, small) = test_font_glyph(font, family, '\u{1F601}');
+            let mut g = small.clone();
+            g.font_size = 18.0;
+            let image = engine.fonts().glyph_image(&g, 1.0).expect("drawn");
+            assert_eq!(image.kind, GlyphImageKind::Color, "{family}");
+            assert_eq!((image.width, image.height), (36, 36), "{family}");
+            assert_eq!(image.data().len(), 36 * 36 * 4, "{family}");
+        }
+        let (engine, exact) = test_font_glyph(BITMAP_FONT, "HayateTestBitmap", '\u{1F602}');
+        let mut g = exact.clone();
+        g.font_size = 8.0;
+        let image = engine.fonts().glyph_image(&g, 1.0).expect("drawn");
+        assert_eq!((image.width, image.height), (8, 8));
+    }
+
+    #[test]
+    fn instructions_of_a_glyph_change_the_pixels_unless_hinting_is_disabled() {
+        // `A` of the hinted font has instructions that round every point to the grid (along y:
+        // the smooth hinting mode ignores moves along x). With hinting the outline differs from
+        // the one drawn with `DISABLE_HINTING`.
+        let drawn = |font: &[u8], family: &str, flags: GlyphFlags, size: f32| {
+            let (engine, glyph) = test_font_glyph(font, family, 'A');
+            let mut g = glyph.clone();
+            g.font_size = size;
+            g.flags = flags;
+            let image = engine.fonts().glyph_image(&g, 1.0).expect("drawn");
+            (
+                image.left,
+                image.top,
+                image.width,
+                image.height,
+                image.data().to_vec(),
+            )
+        };
+        let differs = [11.0f32, 13.0, 17.0, 23.0].iter().any(|&size| {
+            drawn(HINTED_FONT, "HayateTestHinted", GlyphFlags::empty(), size)
+                != drawn(
+                    HINTED_FONT,
+                    "HayateTestHinted",
+                    GlyphFlags::DISABLE_HINTING,
+                    size,
+                )
+        });
+        assert!(differs, "the instructions changed nothing at any size");
+    }
+
+    #[test]
+    fn the_slant_of_a_synthetic_italic_is_a_constant_next_to_the_tangent() {
+        // A constant is used so that the slant does not depend on the maths library of the
+        // system; it is the tangent of 14 degrees to within one step of an `f32`.
+        let tan = swash::zeno::Transform::skew(
+            swash::zeno::Angle::from_degrees(14.0),
+            swash::zeno::Angle::from_degrees(0.0),
+        )
+        .yx;
+        let shear = fake_italic().yx;
+        assert!(
+            (tan.to_bits() as i64 - shear.to_bits() as i64).abs() <= 1,
+            "{tan} {shear}"
+        );
+        assert_eq!(shear.to_bits(), 0x3e7f_4fd8);
+        // On the system the constant was taken from, the tangent is the constant to the bit.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert_eq!(tan.to_bits(), shear.to_bits());
+        let slant = fake_italic();
+        assert_eq!(
+            (slant.xx, slant.xy, slant.yy, slant.x, slant.y),
+            (1.0, 0.0, 1.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn a_character_that_the_face_does_not_map_has_glyph_zero() {
+        // `cmap_glyph_of` gives 0 (no glyph) for a character the face does not map (also one
+        // that is past the Basic Multilingual Plane), and the glyph for one it does.
+        let (engine, glyph) = test_font_glyph(SERIF_FONT, "HayateTestSerif", 'A');
+        let mut state = engine.fonts().lock();
+        let id = glyph.font_id.0;
+        assert_eq!(
+            cmap_glyph_of(&mut state.system, id, 'A'),
+            Some(glyph.glyph_id)
+        );
+        assert_eq!(cmap_glyph_of(&mut state.system, id, '\u{10FFFE}'), Some(0));
+    }
+
+    #[test]
+    fn a_face_that_is_gone_is_not_remembered_by_the_drawing() {
+        let (engine, glyph) = test_font_glyph(SERIF_FONT, "HayateTestSerif", 'A');
+        let fonts = engine.fonts();
+        let mut g = glyph.clone();
+        g.font_id = FontId(cosmic_text::fontdb::ID::dummy());
+        assert!(fonts.glyph_image(&g, 1.0).is_none());
+        assert!(fonts.lock().render_fonts.is_empty());
+        // A face that is there is remembered.
+        assert!(fonts.glyph_image(&glyph, 1.0).is_some());
+        assert_eq!(fonts.lock().render_fonts.len(), 1);
+    }
+
+    const CBDT_INDEX_FONT: &[u8] = include_bytes!("../tests/fonts/HayateTestCbdtIndex.ttf");
+    const BITMAP_PNG_FONT: &[u8] = include_bytes!("../tests/fonts/HayateTestBitmapPng.ttf");
+    const BITMAP_BIG_FONT: &[u8] = include_bytes!("../tests/fonts/HayateTestBitmapBig.ttf");
+    const CBDT_WIDE_FONT: &[u8] = include_bytes!("../tests/fonts/HayateTestCbdtWide.ttf");
+
+    /// The glyph of `ch` drawn at `size` pixels, and its pixels as `[r, g, b, a]` groups.
+    fn drawn_pixels(
+        engine: &crate::Engine,
+        glyph: &GlyphPlacement,
+        size: f32,
+    ) -> Option<(GlyphImage, Vec<[u8; 4]>)> {
+        let mut g = glyph.clone();
+        g.font_size = size;
+        let image = engine.fonts().glyph_image(&g, 1.0)?;
+        let pixels = image.data().as_chunks::<4>().0.to_vec();
+        Some((image, pixels))
+    }
+
+    #[test]
+    fn a_colour_bitmap_is_found_through_every_kind_of_index() {
+        // Index formats 1 to 5 of CBLC, with the image formats 17, 18 and 19 of CBDT. Each glyph
+        // is 8 x 8 pixels of a colour of its own, with the bearing (1, 7), in a strike of 8 ppem.
+        // The glyphs are, in order: index 1 (formats 17, 17, 18), index 2 (19, 19), index 3 (17,
+        // 18), index 4 (17, 17, 18; the pairs are in the order of the glyphs and the last pair of
+        // the table is only there for the end of the data), index 5 (19, a glyph with no bitmap,
+        // 19).
+        let names = [
+            "i1f17a", "i1f17b", "i1f18", "i2f19a", "i2f19b", "i3f17", "i3f18", "i4f17a", "i4f17b",
+            "i4f18", "i5f19a", "i5gap", "i5f19b",
+        ];
+        let mut drawn = 0;
+        for (n, name) in names.iter().enumerate() {
+            let ch = char::from_u32(0x1F610 + n as u32).unwrap();
+            if *name == "i5gap" {
+                // No bitmap, and no entry in the cmap.
+                continue;
+            }
+            let (engine, glyph) = test_font_glyph(CBDT_INDEX_FONT, "HayateTestCbdtIndex", ch);
+            let n = n as u32;
+            let colour = [
+                (40 + 17 * n % 200) as u8,
+                (220 - 11 * n % 200) as u8,
+                (30 + 53 * n % 220) as u8,
+                255,
+            ];
+            let (image, pixels) =
+                drawn_pixels(&engine, &glyph, 8.0).unwrap_or_else(|| panic!("{name} is drawn"));
+            assert_eq!(image.kind, GlyphImageKind::Color, "{name}");
+            assert_eq!((image.width, image.height), (8, 8), "{name}");
+            assert_eq!((image.left, image.top), (1, 7), "{name}");
+            assert!(pixels.iter().all(|p| *p == colour), "{name}: {pixels:?}");
+            // At twice the size it is scaled up from the same strike (the filter that scales it
+            // rounds, so the colour may come out a little off).
+            let (image, pixels) = drawn_pixels(&engine, &glyph, 16.0).unwrap();
+            assert_eq!((image.width, image.height), (16, 16), "{name}");
+            assert_eq!((image.left, image.top), (2, 14), "{name}");
+            assert!(
+                pixels
+                    .iter()
+                    .all(|p| p.iter().zip(colour).all(|(a, b)| a.abs_diff(b) <= 3)),
+                "{name}"
+            );
+            drawn += 1;
+        }
+        assert_eq!(drawn, 12);
+    }
+
+    #[test]
+    fn a_png_of_any_kind_of_pixel_is_drawn_in_its_colour() {
+        // 8 x 8 pixels of one colour in every kind of PNG that a bitmap font may hold: colour with
+        // or without alpha, a palette (with a transparent entry, and with 4 bits), grey (1 and
+        // 2 bytes, and 4 bits), grey with alpha, each of 8 and 16 bits where the PNG allows both.
+        // The colours come out as 8 bit RGBA that is not premultiplied (a sixteen bit sample of
+        // `v * 257` is `v`).
+        let cases: [(&str, [u8; 4]); 11] = [
+            ("rgba8", [200, 30, 30, 255]),
+            ("rgba16", [200, 30, 30, 255]),
+            ("rgb8", [10, 200, 60, 255]),
+            ("rgb16", [10, 200, 60, 255]),
+            ("palette8", [30, 30, 200, 128]),
+            ("palette4", [30, 30, 200, 255]),
+            ("grey8", [120, 120, 120, 255]),
+            ("grey4", [136, 136, 136, 255]),
+            ("grey16", [120, 120, 120, 255]),
+            ("grey-alpha8", [90, 90, 90, 200]),
+            ("grey-alpha16", [90, 90, 90, 200]),
+        ];
+        for (n, (name, colour)) in cases.into_iter().enumerate() {
+            let ch = char::from_u32(0x1F600 + n as u32).unwrap();
+            let (engine, glyph) = test_font_glyph(BITMAP_PNG_FONT, "HayateTestBitmapPng", ch);
+            let (image, pixels) =
+                drawn_pixels(&engine, &glyph, 8.0).unwrap_or_else(|| panic!("{name} is drawn"));
+            assert_eq!(image.kind, GlyphImageKind::Color, "{name}");
+            assert_eq!((image.width, image.height), (8, 8), "{name}");
+            assert!(
+                pixels.iter().all(|p| *p == colour),
+                "{name}: {:?}",
+                pixels[0]
+            );
+        }
+    }
+
+    #[test]
+    fn a_colour_bitmap_table_that_crosses_itself_gives_no_bitmap_and_the_outline_is_drawn() {
+        // 40 strikes share one array of 1000 records and one list of 1000 glyph numbers, and the
+        // glyph is in none of them. The glyph is found in no strike, so it is drawn as an outline.
+        // (How many elements are seen is counted in `fonts::cblc`.)
+        let (engine, glyph) = test_font_glyph(CBDT_WIDE_FONT, "HayateTestCbdtWide", 'あ');
+        let image = engine
+            .fonts()
+            .glyph_image(&glyph, 1.0)
+            .expect("the outline is drawn");
+        assert!(image.width > 0 && image.height > 0);
+    }
+
+    #[test]
+    fn a_png_past_the_limits_of_a_glyph_is_refused_before_it_is_decoded() {
+        // A glyph image holds at most 2048 pixels on a side and 4 Mpx (a colour emoji font has
+        // bitmaps of a few hundred pixels at the most), well under what a book's image may hold.
+        use super::color_bitmap::{drawn_size, Skip};
+        let glyph = |name_index: u32| {
+            let ch = char::from_u32(0x1F600 + name_index).unwrap();
+            test_font_glyph(BITMAP_BIG_FONT, "HayateTestBitmapBig", ch)
+        };
+        // limit (2000 x 2000 = 4 Mpx), wide (2049 x 8), tall (8 x 2049), huge (8192 x 4096).
+        let (engine, limit) = glyph(0);
+        assert_eq!(
+            drawn_size(BITMAP_BIG_FONT, 0, limit.glyph_id, 16.0),
+            Some(Ok((2000, 2000)))
+        );
+        let before = decoded();
+        for (n, why) in [(1, "wide"), (2, "tall"), (3, "huge")] {
+            let (_engine, g) = glyph(n);
+            for size in [16.0, 8.0, 1.0] {
+                assert_eq!(
+                    drawn_size(BITMAP_BIG_FONT, 0, g.glyph_id, size),
+                    Some(Err(Skip::Refused)),
+                    "{why} at {size}"
+                );
+            }
+            assert!(drawn_pixels(&engine, &g, 16.0).is_none(), "{why}");
+        }
+        assert_eq!(decoded(), before, "nothing was decoded");
+        // The one at the limit is drawn.
+        let (image, _) = drawn_pixels(&engine, &limit, 16.0).expect("the limit is drawn");
+        assert_eq!((image.width, image.height), (2000, 2000));
+        assert_eq!(decoded(), before + 1);
+    }
+
+    /// The glyphs of `chars` as laid out in one paragraph of `family` (a test font only).
+    fn test_font_glyphs(
+        font: &[u8],
+        family: &str,
+        chars: &[char],
+    ) -> (crate::Engine, Vec<GlyphPlacement>) {
+        use crate::display::DisplayItem;
+        use crate::{Book, Engine, LayoutSettings};
+        let mut engine = Engine::builder().system_fonts(false).build();
+        engine
+            .load_user_font_bytes(font)
+            .expect("the test font loads");
+        let text: String = chars.iter().collect();
+        let html = format!("<p style=\"font-family:{family}\">{text}</p>");
+        let book = Book::from_html(&html, "t").unwrap();
+        let pages = engine
+            .session(book)
+            .unwrap()
+            .layout(&LayoutSettings {
+                font_family: family.to_string(),
+                ..LayoutSettings::default()
+            })
+            .unwrap()
+            .pages;
+        let glyphs: Vec<_> = pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .filter_map(|item| match item {
+                DisplayItem::Glyph(g) => Some(g.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(glyphs.len(), chars.len());
+        (engine, glyphs)
+    }
+
+    #[test]
+    fn a_png_that_many_glyphs_share_is_decoded_once() {
+        // `d00` and the others are `dupe`s of `limit` (2000 x 2000): a font like this has one
+        // glyph for every character and one bitmap behind them all. Each glyph is drawn, and
+        // the bitmap is decoded once, not once for each glyph (the count is what is checked, not
+        // the time, which varies from machine to machine).
+        let chars: Vec<char> = (4..16)
+            .map(|n| char::from_u32(0x1F600 + n).unwrap())
+            .collect();
+        let (engine, glyphs) = test_font_glyphs(BITMAP_BIG_FONT, "HayateTestBitmapBig", &chars);
+        let before = decoded();
+        let mut first = None;
+        for glyph in &glyphs {
+            let (image, _) = drawn_pixels(&engine, glyph, 16.0).expect("a dupe is drawn");
+            assert_eq!((image.width, image.height), (2000, 2000));
+            let first = first.get_or_insert_with(|| image.data().to_vec());
+            assert!(image.data() == first.as_slice());
+        }
+        assert_eq!(decoded(), before + 1, "twelve glyphs, one PNG");
+        // Forgetting the glyph images forgets the decoded PNG too.
+        engine.fonts().clear_glyph_cache();
+        drawn_pixels(&engine, &glyphs[0], 16.0).expect("drawn again");
+        assert_eq!(decoded(), before + 2);
     }
 }

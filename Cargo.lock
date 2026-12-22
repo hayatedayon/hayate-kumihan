@@ -562,6 +562,8 @@ dependencies = [
  "resvg",
  "serde_json",
  "sevenz-rust2",
+ "skrifa 0.44.0",
+ "swash",
  "unicode-script",
  "wuff",
  "zip",

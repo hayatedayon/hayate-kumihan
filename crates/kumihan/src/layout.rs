@@ -39,19 +39,22 @@ use std::sync::Arc;
 mod image_decode;
 mod math;
 mod shaper;
+#[cfg(test)]
+mod shaper_compare;
 mod svg;
 mod vertical_orientation;
 #[cfg(test)]
 use crate::display::DecodedImage;
+use image_decode::charge_decoded_bytes;
 #[cfg(test)]
 use image_decode::DECODE_BUDGET;
 #[cfg(test)]
 pub(crate) use image_decode::TEST_DECODE_LIMITS;
-use image_decode::{charge_decoded_bytes, MAX_IMAGE_ALLOC, MAX_IMAGE_DIMENSION};
 pub(crate) use image_decode::{
     decode_budget_refused, decode_image, decode_inline_svg, decode_pixels,
     new_shared_decode_budget, DecodeBudgetGuard, SharedDecodeGuard,
 };
+pub(crate) use image_decode::{decode_font_png, MAX_IMAGE_ALLOC, MAX_IMAGE_DIMENSION};
 use math::math_item;
 use shaper::Shaper;
 use svg::{
