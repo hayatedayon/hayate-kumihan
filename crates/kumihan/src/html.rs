@@ -239,6 +239,19 @@ impl std::hash::Hash for ElemRef {
     }
 }
 
+/// 属性 1 組（名前と値の `String` 2 つ）の入れ物の大きさ（バイト）。
+const PAIR_BYTES: usize = std::mem::size_of::<(String, String)>();
+
+/// 文字列 1 つの確保のおよその大きさ。空の文字列は確保しない。
+/// 短い文字列も、確保の最小の単位と管理の分で 16 バイト単位に切り上がる。
+pub(crate) fn string_heap_bytes(s: &str) -> usize {
+    if s.is_empty() {
+        0
+    } else {
+        (s.len() + 23) & !15
+    }
+}
+
 impl ElemRef {
     pub(crate) fn new(tag: &str) -> Self {
         Self {
@@ -252,6 +265,49 @@ impl ElemRef {
             ..Self::default()
         }
     }
+    /// 写しが確保するバイト数のおよその値（`ElemRef` 本体の大きさは含まない）。
+    /// 文字列は確保の端数（16 バイト単位）まで、属性の組は入れ物（1 組 48 バイト）まで数える。
+    /// 値の空の属性を多く並べても、数えもれが出ない。
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let opt = |s: &Option<String>| s.as_ref().map_or(0, |s| string_heap_bytes(s));
+        let pairs = |v: &[(String, String)]| {
+            v.iter()
+                .map(|(k, x)| PAIR_BYTES + string_heap_bytes(k) + string_heap_bytes(x))
+                .sum::<usize>()
+        };
+        string_heap_bytes(&self.tag)
+            + opt(&self.namespace)
+            + opt(&self.class)
+            + opt(&self.id)
+            + opt(&self.style)
+            + opt(&self.href)
+            + opt(&self.epub_type)
+            + pairs(&self.attr_namespaces)
+            + pairs(&self.attrs)
+    }
+
+    /// 属性・スタイル・リンク先を落とし、クラスと `id` を短くした写し。
+    /// 経路の写しが上限を超えたあとで、文字列の大きい要素を写すときに使う。
+    fn slimmed(&self) -> ElemRef {
+        let short = |s: &Option<String>| {
+            s.as_ref().map(|v| {
+                let mut v = v.clone();
+                crate::book::truncate_to_char_boundary(&mut v, 256);
+                v
+            })
+        };
+        ElemRef {
+            class: short(&self.class),
+            id: short(&self.id),
+            style: None,
+            href: None,
+            epub_type: None,
+            attrs: Vec::new(),
+            attr_namespaces: Vec::new(),
+            ..self.clone()
+        }
+    }
+
     pub fn attr(&self, name: &str) -> Option<&str> {
         self.attrs
             .iter()
@@ -583,8 +639,14 @@ pub(crate) const MAX_ATTR_VALUE_BYTES: usize = 8192;
 pub(crate) const MAX_ELEMENT_DEPTH: usize = 256;
 /// 1 章の解析で、ブロックと行内の文脈が写す祖先の経路の要素の数の上限。
 pub(crate) const MAX_PATH_ELEMENTS_PER_CHAPTER: usize = 1 << 21;
+/// 1 章の解析で、経路の写しが確保する文字列と属性の入れ物の合計の上限（バイト）。
+/// class・`id`・`epub:type` などを数個持つ要素なら、要素の数の上限（2^21）のほうが先に当たる大きさ。
+/// 要素の数だけでは、属性の多い祖先の下に段落を並べた章で、写しの大きさが段落の数に比例して増える。
+pub(crate) const MAX_PATH_HEAP_BYTES_PER_CHAPTER: usize = 3 << 27;
 /// 上限を超えたあとに写す、経路の末尾の要素の数。
 pub(crate) const PATH_ELEMENTS_KEPT_OVER_BUDGET: usize = 2;
+/// 上限を超えたあとの写しで、文字列がこのバイト数を超える要素は、属性を落として写す。
+pub(crate) const HEAVY_ELEMENT_HEAP_BYTES: usize = 1024;
 /// Blocks + inlines per chapter. A chapter of nothing but
 /// `<br>` would otherwise mint millions of layout items/pages.
 pub(crate) const MAX_CHAPTER_NODES: usize = 1_000_000;
@@ -1164,7 +1226,17 @@ pub fn chapter_plain_text(chapter: &Chapter) -> String {
     crate::book::guarded_default(|| {
         #[cfg(test)]
         fault::check("content");
-        parse_chapter(&chapter.xhtml, &chapter.href).plain_text
+        parse_chapter_inner(
+            &chapter.xhtml,
+            &chapter.href,
+            ParseChapterOpts {
+                relations: None,
+                build_plain_text: true,
+                build_semantics: false,
+                build_blocks: false,
+            },
+        )
+        .plain_text
     })
 }
 
@@ -1644,6 +1716,13 @@ pub(crate) fn parse_chapter_anchors(xhtml: &str, chapter_href: &str) -> HashMap<
 }
 
 /// Like [`parse_blocks`], plus plain text and `id` anchors.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "呼び手は関係なしの読みに替えた。全部の関係を作る読みはテストが使う"
+    )
+)]
 pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
     crate::book::guarded(
         || ParsedChapter {
@@ -1658,6 +1737,32 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
                 chapter_href,
                 ParseChapterOpts {
                     relations: Some(crate::css::SelectorRelations::all()),
+                    build_plain_text: true,
+                    build_semantics: true,
+                    build_blocks: true,
+                },
+            )
+        },
+    )
+}
+
+/// 兄弟・子孫の一覧を作らない `parse_chapter`。
+/// 本文・ブロック・意味の印・アンカーは `parse_chapter` と同じで、要素の兄弟・子孫の一覧
+/// （`prev_siblings` など）だけが空になる。CSS を照合しない呼び手が使う。
+pub(crate) fn parse_chapter_without_relations(xhtml: &str, chapter_href: &str) -> ParsedChapter {
+    crate::book::guarded(
+        || ParsedChapter {
+            blocks: Vec::new(),
+            plain_text: String::new(),
+            anchors: HashMap::new(),
+            semantics: Vec::new(),
+        },
+        || {
+            parse_chapter_inner(
+                xhtml,
+                chapter_href,
+                ParseChapterOpts {
+                    relations: Some(crate::css::SelectorRelations::default()),
                     build_plain_text: true,
                     build_semantics: true,
                     build_blocks: true,
@@ -1701,15 +1806,31 @@ pub(crate) fn parse_chapter_inner(
     // 写しの要素の数が「ブロックの数 × 深さ」で増えるので、章全体で写す要素の数に
     // 上限を置き、超えたら経路の先頭側（遠い祖先）を落として末尾の数要素だけ写す。
     let path_budget = std::cell::Cell::new(MAX_PATH_ELEMENTS_PER_CHAPTER);
+    let heap_budget = std::cell::Cell::new(MAX_PATH_HEAP_BYTES_PER_CHAPTER);
     let copy_path = |path: &[ElemRef]| -> Vec<ElemRef> {
         let left = path_budget.get();
-        let take = if path.len() <= left {
-            path.len()
-        } else {
-            path.len().min(PATH_ELEMENTS_KEPT_OVER_BUDGET)
-        };
-        path_budget.set(left.saturating_sub(take));
-        path[path.len() - take..].to_vec()
+        let heap_left = heap_budget.get();
+        let heap: usize = path.iter().map(ElemRef::heap_bytes).sum();
+        if path.len() <= left && heap <= heap_left {
+            path_budget.set(left - path.len());
+            heap_budget.set(heap_left - heap);
+            return path.to_vec();
+        }
+        // 予算を超えたら末尾の数要素だけ写す。文字列の大きい要素は、属性を落として写す。
+        let tail = &path[path.len() - path.len().min(PATH_ELEMENTS_KEPT_OVER_BUDGET)..];
+        let copy: Vec<ElemRef> = tail
+            .iter()
+            .map(|e| {
+                if e.heap_bytes() > HEAVY_ELEMENT_HEAP_BYTES {
+                    e.slimmed()
+                } else {
+                    e.clone()
+                }
+            })
+            .collect();
+        path_budget.set(left.saturating_sub(copy.len()));
+        heap_budget.set(heap_left.saturating_sub(copy.iter().map(ElemRef::heap_bytes).sum()));
+        copy
     };
     // Anchors as (block index, inline index) at encounter time; resolved
     // to char offsets after offsets are assigned.

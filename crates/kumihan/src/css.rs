@@ -33,6 +33,10 @@ pub(crate) struct SelectorRelations {
 }
 
 impl SelectorRelations {
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "全部の関係を作る読みはテストだけが使う")
+    )]
     pub(crate) const fn all() -> Self {
         Self {
             prev_siblings: true,

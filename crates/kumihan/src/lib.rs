@@ -236,6 +236,8 @@ mod test_scaling_check {
     }
 }
 #[cfg(test)]
+mod html_light_tests;
+#[cfg(test)]
 mod test_vectors;
 mod text_decode;
 #[cfg(test)]
