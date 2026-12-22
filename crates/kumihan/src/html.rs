@@ -265,7 +265,7 @@ impl ElemRef {
             ..Self::default()
         }
     }
-    /// 写しが確保するバイト数のおよその値（`ElemRef` 本体の大きさは含まない）。
+    /// 要素が確保するバイト数のおよその値（`ElemRef` 本体の大きさは含まない）。
     /// 文字列は確保の端数（16 バイト単位）まで、属性の組は入れ物（1 組 48 バイト）まで数える。
     /// 値の空の属性を多く並べても、数えもれが出ない。
     pub(crate) fn heap_bytes(&self) -> usize {
@@ -286,8 +286,12 @@ impl ElemRef {
             + pairs(&self.attrs)
     }
 
-    /// 属性・スタイル・リンク先を落とし、クラスと `id` を短くした写し。
-    /// 経路の写しが上限を超えたあとで、文字列の大きい要素を写すときに使う。
+    /// 属性とスタイルを落とし、クラスと `id` を短くした要素。リンク先（`href`）は残す。
+    /// 表の文字列の合計が上限を超えたあとで、文字列の大きい要素を行にするときに使う。
+    /// `href` は `MAX_ATTR_VALUE_BYTES` で切れていて、その要素の開きタグ自身の文字から取った値。
+    /// 1 つの開きタグから行は高々 2 つ（本体と合成の行）なので、残しても、行の `href` の合計は
+    /// 入力の長さの 2 倍を超えない。`<html>` の作り直しで写す分は、作り直しの予算が別に抑える。
+    /// 残さないと、リンクが効かなくなる。
     fn slimmed(&self) -> ElemRef {
         let short = |s: &Option<String>| {
             s.as_ref().map(|v| {
@@ -300,7 +304,6 @@ impl ElemRef {
             class: short(&self.class),
             id: short(&self.id),
             style: None,
-            href: None,
             epub_type: None,
             attrs: Vec::new(),
             attr_namespaces: Vec::new(),
@@ -330,27 +333,203 @@ impl ElemRef {
     }
 }
 
+/// 章の要素の表の行の番号。`Block` と `InlineContext` は、祖先の経路を写さずにこの番号を持つ。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct ElemId(u32);
+
+impl ElemId {
+    pub(crate) fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// 表の 1 行。`parent` は「この要素の前に経路にあったもの」（鎖の親）で、DOM の親とは限らない。
+#[derive(Debug, Clone)]
+struct Row {
+    elem: ElemRef,
+    parent: Option<ElemId>,
+    /// 根からこの行までの鎖の長さ（この行を含む）。
+    len: u32,
+}
+
+/// 1 章の要素の表。木の要素の行のほかに、閉じタグや `q`・`video` の 2 度目の要素など、
+/// 経路にだけ現れる要素の行（合成の行）を持つ。行は作った順に並び、後から消えない。
+#[derive(Debug, Clone, Default)]
+pub struct ElemTable {
+    rows: Vec<Row>,
+    /// 行が持つ文字列と属性の入れ物の合計（バイト）。
+    heap: usize,
+}
+
+impl ElemTable {
+    /// 行の数の上限。タグ 1 つにつき行は高々 2 つ（本体と合成の行）なので、
+    /// 章の節の数の上限（`MAX_CHAPTER_NODES`）の 2 倍に、先頭の 2 行と置き換えの分を足した大きさ。
+    pub(crate) const MAX_ROWS: usize = 2 * MAX_CHAPTER_NODES + 1024;
+
+    /// 行の文字列と属性の入れ物の合計の上限（バイト）。ふつうの要素（class・`id`・`epub:type` を
+    /// 数個持つ）なら、行の数の上限（`MAX_ROWS`）のほうが先に当たる大きさ。超えたあとは、文字列が
+    /// `HEAVY_ELEMENT_HEAP_BYTES` を超える要素の行は、属性を落とし、class と `id` を短くして作る。
+    /// 行の数だけでは、属性の多い要素を並べた章で、行の大きさが入力の何倍にもなりうる。
+    pub(crate) const MAX_HEAP_BYTES: usize = 3 << 27;
+
+    pub(crate) fn push(&mut self, elem: ElemRef, parent: Option<ElemId>) -> ElemId {
+        self.push_within(elem, parent, Self::MAX_HEAP_BYTES)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_within_for_test(
+        &mut self,
+        elem: ElemRef,
+        parent: Option<ElemId>,
+        budget: usize,
+    ) -> ElemId {
+        self.push_within(elem, parent, budget)
+    }
+
+    /// `push`。文字列の合計の上限を引数で渡す（テストが小さい上限で確かめる）。
+    fn push_within(&mut self, mut elem: ElemRef, parent: Option<ElemId>, budget: usize) -> ElemId {
+        let mut heap = elem.heap_bytes();
+        if heap > HEAVY_ELEMENT_HEAP_BYTES && self.heap + heap > budget {
+            elem = elem.slimmed();
+            heap = elem.heap_bytes();
+        }
+        self.heap += heap;
+        let len = parent.map_or(1, |p| self.rows[p.index()].len + 1);
+        let id = ElemId(self.rows.len() as u32);
+        self.rows.push(Row { elem, parent, len });
+        id
+    }
+
+    /// 行の数の上限。テストは、小さい上限に替えて、上限に届いたあとの動きを小さい入力で確かめる。
+    pub(crate) fn max_rows() -> usize {
+        #[cfg(test)]
+        {
+            if let Some(n) = TEST_MAX_ROWS.with(|c| c.get()) {
+                return n;
+            }
+        }
+        Self::MAX_ROWS
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_max_rows_for_test<R>(n: usize, f: impl FnOnce() -> R) -> R {
+        TEST_MAX_ROWS.with(|c| c.set(Some(n)));
+        let out = f();
+        TEST_MAX_ROWS.with(|c| c.set(None));
+        out
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.rows.len() >= Self::max_rows()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(crate) fn get(&self, id: ElemId) -> &ElemRef {
+        &self.rows[id.index()].elem
+    }
+
+    /// 行 `leaf` までの鎖。
+    pub(crate) fn chain(&self, leaf: ElemId) -> ElemChain<'_> {
+        ElemChain { table: self, leaf }
+    }
+
+    /// 表が確保する文字列と属性の入れ物のおよその大きさ（バイト）。
+    #[cfg(test)]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.heap
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MAX_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// 根から `leaf` までの要素の鎖（`leaf` を含む）。
+#[derive(Clone, Copy)]
+pub struct ElemChain<'a> {
+    table: &'a ElemTable,
+    leaf: ElemId,
+}
+
+impl<'a> ElemChain<'a> {
+    pub(crate) fn len(&self) -> usize {
+        self.table.rows[self.leaf.index()].len as usize
+    }
+
+    /// 根から末尾へ、行の番号を並べる。
+    pub(crate) fn ids(&self) -> Vec<ElemId> {
+        let mut out = vec![self.leaf; self.len()];
+        let mut id = self.leaf;
+        for slot in out.iter_mut().rev() {
+            *slot = id;
+            match self.table.rows[id.index()].parent {
+                Some(p) => id = p,
+                None => break,
+            }
+        }
+        out
+    }
+
+    /// 根から末尾へ、要素を並べる。照合の関数が取る形。呼び出しごとに 1 度だけ広げる。
+    pub(crate) fn refs(&self) -> Vec<&'a ElemRef> {
+        self.ids()
+            .into_iter()
+            .map(|id| &self.table.rows[id.index()].elem)
+            .collect()
+    }
+
+    pub(crate) fn any(&self, mut f: impl FnMut(&ElemRef) -> bool) -> bool {
+        let mut id = Some(self.leaf);
+        while let Some(i) = id {
+            let row = &self.table.rows[i.index()];
+            if f(&row.elem) {
+                return true;
+            }
+            id = row.parent;
+        }
+        false
+    }
+
+    pub(crate) fn root(&self) -> &'a ElemRef {
+        let mut id = self.leaf;
+        while let Some(p) = self.table.rows[id.index()].parent {
+            id = p;
+        }
+        &self.table.rows[id.index()].elem
+    }
+
+    #[cfg(test)]
+    pub(crate) fn to_vec(self) -> Vec<ElemRef> {
+        self.refs().into_iter().cloned().collect()
+    }
+}
+
 /// Style/link context of an inline: the ancestor chain from `body`
 /// down to the inline element itself, plus the enclosing link target.
 #[derive(Debug, Clone, PartialEq, Default)]
 #[non_exhaustive]
 pub struct InlineContext {
-    pub path: Vec<ElemRef>,
+    /// The element the inline sits in: the end of its ancestor chain in the chapter's [`ElemTable`].
+    pub elem: ElemId,
     /// Enclosing `<a href>`, resolved to an archive path (+ `#fragment`)
     /// for in-book targets, raw for external ones.
     pub link: Option<String>,
 }
 
 impl InlineContext {
-    /// True when any element on the path carries `class`.
-    pub fn has_class(&self, class: &str) -> bool {
-        self.path.iter().any(|e| e.has_class(class))
+    /// True when any element on the chain carries `class`.
+    pub(crate) fn has_class(&self, table: &ElemTable, class: &str) -> bool {
+        table.chain(self.elem).any(|e| e.has_class(class))
     }
 
-    /// True when any element on the path declares the
+    /// True when any element on the chain declares the
     /// `epub:type` value (e.g. `footnote`, `noteref`).
-    pub fn has_epub_type(&self, value: &str) -> bool {
-        self.path.iter().any(|e| e.has_epub_type(value))
+    pub(crate) fn has_epub_type(&self, table: &ElemTable, value: &str) -> bool {
+        table.chain(self.elem).any(|e| e.has_epub_type(value))
     }
 }
 
@@ -438,9 +617,9 @@ impl Inline {
 }
 
 /// The empty text an `<hr>` leaves in its block (see `parse_chapter`).
-pub(crate) fn is_rule_mark(inline: &Inline) -> bool {
+pub(crate) fn is_rule_mark(elems: &ElemTable, inline: &Inline) -> bool {
     matches!(inline, Inline::Text { text, ctx, .. }
-        if text.is_empty() && ctx.path.last().is_some_and(|e| e.tag == "hr"))
+        if text.is_empty() && elems.get(ctx.elem).tag == "hr")
 }
 
 /// A text of only collapsible white space (space, tab, line feed, form feed, carriage
@@ -489,16 +668,16 @@ pub struct Block {
     /// text, so the block adds no character to the chapter text.
     pub tag: String,
     pub class: Option<String>,
-    /// Ancestor chain including this block element (last entry), for
-    /// CSS matching and inheritance.
-    pub path: Vec<ElemRef>,
+    /// The end of the ancestor chain (including this block element) in the chapter's
+    /// [`ElemTable`], for CSS matching and inheritance.
+    pub elem: ElemId,
     pub inlines: Vec<Inline>,
 }
 
 impl Block {
     /// `epub:type` declared on the block element itself.
-    pub fn epub_type(&self) -> Option<&str> {
-        self.path.last().and_then(|e| e.epub_type.as_deref())
+    pub(crate) fn epub_type<'a>(&self, table: &'a ElemTable) -> Option<&'a str> {
+        table.get(self.elem).epub_type.as_deref()
     }
 
     pub fn is_heading(&self) -> bool {
@@ -630,22 +809,15 @@ pub(crate) const BLOCK_TAGS: &[&str] = &[
 pub(crate) const SKIP_TAGS: &[&str] = &["head", "style", "script", "title"];
 
 /// Attribute values longer than this are truncated (a crafted
-/// 30 MiB `style`/`class` attribute must not be copied into every
-/// inline's context or re-parsed per element).
+/// 30 MiB `style`/`class` attribute must not become one huge string
+/// in the element table or be re-parsed per element).
 pub(crate) const MAX_ATTR_VALUE_BYTES: usize = 8192;
-/// Element nesting deeper than this is flattened: the ancestor
-/// path is cloned into every inline, so unbounded depth is a
-/// quadratic memory/CPU amplifier.
+/// Element nesting deeper than this is flattened: every block and inline
+/// walks its chain of ancestors (once per block for the style lookup and the
+/// selector matching), and the open-element stack grows with the depth, so
+/// unbounded depth is a CPU amplifier proportional to depth × blocks.
 pub(crate) const MAX_ELEMENT_DEPTH: usize = 256;
-/// 1 章の解析で、ブロックと行内の文脈が写す祖先の経路の要素の数の上限。
-pub(crate) const MAX_PATH_ELEMENTS_PER_CHAPTER: usize = 1 << 21;
-/// 1 章の解析で、経路の写しが確保する文字列と属性の入れ物の合計の上限（バイト）。
-/// class・`id`・`epub:type` などを数個持つ要素なら、要素の数の上限（2^21）のほうが先に当たる大きさ。
-/// 要素の数だけでは、属性の多い祖先の下に段落を並べた章で、写しの大きさが段落の数に比例して増える。
-pub(crate) const MAX_PATH_HEAP_BYTES_PER_CHAPTER: usize = 3 << 27;
-/// 上限を超えたあとに写す、経路の末尾の要素の数。
-pub(crate) const PATH_ELEMENTS_KEPT_OVER_BUDGET: usize = 2;
-/// 上限を超えたあとの写しで、文字列がこのバイト数を超える要素は、属性を落として写す。
+/// 上限を超えたあとの表の行で、文字列がこのバイト数を超える要素は、属性を落として作る。
 pub(crate) const HEAVY_ELEMENT_HEAP_BYTES: usize = 1024;
 /// Blocks + inlines per chapter. A chapter of nothing but
 /// `<br>` would otherwise mint millions of layout items/pages.
@@ -1075,6 +1247,8 @@ pub(crate) fn element_end(tail: &str, name: &str) -> Option<usize> {
 #[non_exhaustive]
 pub struct ParsedChapter {
     pub blocks: Vec<Block>,
+    /// The elements that blocks and inlines point at (see [`ElemId`]).
+    pub elems: ElemTable,
     /// Plain text of the chapter (see [`Inline`] for the counting
     /// rules). Inline `char_offset`s index into this string by char.
     pub plain_text: String,
@@ -1683,7 +1857,7 @@ pub(crate) fn parse_blocks_for_layout(
     xhtml: &str,
     chapter_href: &str,
     relations: crate::css::SelectorRelations,
-) -> (Vec<Block>, HashMap<String, usize>) {
+) -> (Vec<Block>, ElemTable, HashMap<String, usize>) {
     let parsed = parse_chapter_inner(
         xhtml,
         chapter_href,
@@ -1694,7 +1868,7 @@ pub(crate) fn parse_blocks_for_layout(
             build_blocks: true,
         },
     );
-    (parsed.blocks, parsed.anchors)
+    (parsed.blocks, parsed.elems, parsed.anchors)
 }
 
 /// 章内の `id -> 文字位置` 対応だけを抽出する。
@@ -1727,6 +1901,7 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
     crate::book::guarded(
         || ParsedChapter {
             blocks: Vec::new(),
+            elems: ElemTable::default(),
             plain_text: String::new(),
             anchors: HashMap::new(),
             semantics: Vec::new(),
@@ -1753,6 +1928,7 @@ pub(crate) fn parse_chapter_without_relations(xhtml: &str, chapter_href: &str) -
     crate::book::guarded(
         || ParsedChapter {
             blocks: Vec::new(),
+            elems: ElemTable::default(),
             plain_text: String::new(),
             anchors: HashMap::new(),
             semantics: Vec::new(),
@@ -1770,6 +1946,30 @@ pub(crate) fn parse_chapter_without_relations(xhtml: &str, chapter_href: &str) -
             )
         },
     )
+}
+
+/// `<html>` を読み直すときの作り直しの予算。1 章の合計で、行の数（新しい根の行を含む）と、
+/// 写す行の文字列のバイト数。ふつうの章の `<html>` は 1 度か 2 度で、深さ 256 でも 16 回ほどの
+/// 作り直しが収まる大きさにしてある。小さい入力から大きな確保が起きないよう、章の節の数の上限や
+/// 表の文字列の上限（`ElemTable::MAX_HEAP_BYTES`）とは別に、小さく置く。
+pub(crate) const HTML_REBUILD_MAX_ROWS: usize = 4096;
+pub(crate) const HTML_REBUILD_MAX_HEAP_BYTES: usize = 4 << 20;
+
+/// 開いている要素。`id` は表の行（軽い読みでは使わない）、`tag` は閉じタグの突き合わせに使う。
+struct Open {
+    id: ElemId,
+    tag: String,
+}
+
+/// 表に行を足す。表が上限（`ElemTable::MAX_ROWS`）に届いていたら足さず、親の行をそのまま使う。
+/// そのあとの要素は、親の要素の行を持つ（親のスタイルで組まれる）。`<html>` の作り直しの予算が
+/// 小さいので、ふつうの章や、タグを並べただけの章（1 タグにつき行は高々 2 つ）では届かない。
+fn add_row(elems: &mut ElemTable, elem: ElemRef, parent: ElemId) -> ElemId {
+    if elems.is_full() {
+        parent
+    } else {
+        elems.push(elem, Some(parent))
+    }
 }
 
 pub(crate) fn parse_chapter_inner(
@@ -1790,7 +1990,17 @@ pub(crate) fn parse_chapter_inner(
     let mut picture_source: Option<String> = None;
     let mut cur_tag = "body".to_string();
     let mut cur_class: Option<String> = None;
-    let mut cur_path: Vec<ElemRef> = vec![ElemRef::new("html"), ElemRef::new("body")];
+    // 経路の要素は章の表（`elems`）の行で持つ。`html` と `body` はいつも先頭の 2 行。
+    // 軽い読み（ブロックを作らない設定）は、行を作らず、開いている要素のタグだけを覚える。
+    let mut elems = ElemTable::default();
+    let (html_row, body_row) = if opts.build_blocks {
+        let html = elems.push(ElemRef::new("html"), None);
+        let body = elems.push(ElemRef::new("body"), Some(html));
+        (html, body)
+    } else {
+        (ElemId::default(), ElemId::default())
+    };
+    let mut cur_elem: ElemId = body_row;
     let mut current: Vec<Inline> = Vec::new();
     let mut skip_depth = 0usize;
     // Open `<ruby>` elements, innermost last: (base, rt, in_rt, ctx at
@@ -1801,37 +2011,21 @@ pub(crate) fn parse_chapter_inner(
     // Open elements, from the root element (`html`) down. `html` and `body` are always the first
     // two: a document that does not write them gets plain ones, so a rule for the root element
     // (`html`, `:root`) has an element to match and `rem` has a root to follow.
-    let mut stack: Vec<ElemRef> = vec![ElemRef::new("html"), ElemRef::new("body")];
-    // ブロックと行内の文脈ごとに、祖先の経路（`stack` の写し）を持つ。入れ子の深い章では
-    // 写しの要素の数が「ブロックの数 × 深さ」で増えるので、章全体で写す要素の数に
-    // 上限を置き、超えたら経路の先頭側（遠い祖先）を落として末尾の数要素だけ写す。
-    let path_budget = std::cell::Cell::new(MAX_PATH_ELEMENTS_PER_CHAPTER);
-    let heap_budget = std::cell::Cell::new(MAX_PATH_HEAP_BYTES_PER_CHAPTER);
-    let copy_path = |path: &[ElemRef]| -> Vec<ElemRef> {
-        let left = path_budget.get();
-        let heap_left = heap_budget.get();
-        let heap: usize = path.iter().map(ElemRef::heap_bytes).sum();
-        if path.len() <= left && heap <= heap_left {
-            path_budget.set(left - path.len());
-            heap_budget.set(heap_left - heap);
-            return path.to_vec();
-        }
-        // 予算を超えたら末尾の数要素だけ写す。文字列の大きい要素は、属性を落として写す。
-        let tail = &path[path.len() - path.len().min(PATH_ELEMENTS_KEPT_OVER_BUDGET)..];
-        let copy: Vec<ElemRef> = tail
-            .iter()
-            .map(|e| {
-                if e.heap_bytes() > HEAVY_ELEMENT_HEAP_BYTES {
-                    e.slimmed()
-                } else {
-                    e.clone()
-                }
-            })
-            .collect();
-        path_budget.set(left.saturating_sub(copy.len()));
-        heap_budget.set(heap_left.saturating_sub(copy.iter().map(ElemRef::heap_bytes).sum()));
-        copy
-    };
+    // 鎖の親は 1 つ下の要素の行で、ブロックと行内の文脈は、その時の末尾の行の番号だけを持つ（経路を写さない）。
+    let mut stack: Vec<Open> = vec![
+        Open {
+            id: html_row,
+            tag: "html".to_string(),
+        },
+        Open {
+            id: body_row,
+            tag: "body".to_string(),
+        },
+    ];
+    // `<html>` が今の根と違う値を持つたびに、開いている要素の行を作り直す。その作り直しの予算
+    // （行の数と、写す文字列のバイト数。根の行も数える）。使い切ったら、以後の `<html>` は無視する。
+    let mut html_rebuild_rows_left = HTML_REBUILD_MAX_ROWS;
+    let mut html_rebuild_heap_left = HTML_REBUILD_MAX_HEAP_BYTES;
     // Anchors as (block index, inline index) at encounter time; resolved
     // to char offsets after offsets are assigned.
     let mut anchor_marks: Vec<(String, usize, usize)> = Vec::new();
@@ -1844,7 +2038,7 @@ pub(crate) fn parse_chapter_inner(
     let flush = |blocks: &mut Vec<Block>,
                  tag: &str,
                  class: &Option<String>,
-                 path: &[ElemRef],
+                 elem: ElemId,
                  current: &mut Vec<Inline>| {
         if !current.is_empty() {
             blocks.push(Block {
@@ -1858,24 +2052,25 @@ pub(crate) fn parse_chapter_inner(
                 } else {
                     None
                 },
-                path: if opts.build_blocks {
-                    copy_path(path)
+                elem: if opts.build_blocks {
+                    elem
                 } else {
-                    Vec::new()
+                    ElemId::default()
                 },
                 inlines: std::mem::take(current),
             });
         }
     };
 
-    let context = |stack: &[ElemRef], chapter_href: &str| -> InlineContext {
+    let context = |elems: &ElemTable, stack: &[Open], chapter_href: &str| -> InlineContext {
         if !opts.build_blocks {
             return InlineContext::default();
         }
-        let path = copy_path(stack);
-        let link = stack.iter().rev().find_map(|e| {
-            if e.tag == "a" {
-                e.href
+        let link = stack.iter().rev().find_map(|open| {
+            if open.tag == "a" {
+                elems
+                    .get(open.id)
+                    .href
                     .as_ref()
                     .map(|href| resolve_link(chapter_href, href))
                     .filter(|href| !href.is_empty())
@@ -1883,10 +2078,13 @@ pub(crate) fn parse_chapter_inner(
                 None
             }
         });
-        InlineContext { path, link }
+        InlineContext {
+            elem: stack.last().map_or(ElemId::default(), |o| o.id),
+            link,
+        }
     };
 
-    let metas = match opts.relations {
+    let mut metas = match opts.relations {
         Some(rel) => element_metadata(xhtml, rel),
         None => Vec::new(),
     };
@@ -1918,7 +2116,7 @@ pub(crate) fn parse_chapter_inner(
                 } else {
                     current.push(Inline::Text {
                         text,
-                        ctx: context(&stack, chapter_href),
+                        ctx: context(&elems, &stack, chapter_href),
                         char_offset: 0,
                     });
                 }
@@ -1937,8 +2135,8 @@ pub(crate) fn parse_chapter_inner(
         if name == "html" {
             // The root element keeps its place at the bottom of the stack; only its attributes
             // (`class`, `id`, `style`) are read, for the rules that match it.
-            if !closing && opts.build_blocks {
-                stack[0] = ElemRef {
+            if !closing && opts.build_blocks && html_rebuild_rows_left > 0 {
+                let root = ElemRef {
                     tag: name.clone(),
                     class: tag_attr(tag, "class"),
                     id: tag_attr(tag, "id"),
@@ -1946,6 +2144,37 @@ pub(crate) fn parse_chapter_inner(
                     epub_type: tag_attr(tag, "epub:type"),
                     ..ElemRef::new("html")
                 };
+                // 根の値が今の根と同じなら何もしない（同じ `<html>` を繰り返しても行は増えない）。
+                // 比べるのは `ElemRef` の `PartialEq` で、レイアウトが読む欄（関係の一覧を含む）の全部。
+                if elems.get(stack[0].id) != &root {
+                    // 新しい根の行を作り、開いている要素の行を新しい根の下に作り直す。作り直しは
+                    // 「全部写すか、何もしないか」のどちらか。始める前に、行（根の行を含む）と文字列の
+                    // 両方が予算と表の上限に収まるかを見る。収まらないとき、予算は使い切ったことにして、
+                    // 以後の `<html>` は無視する（根の行も足さない）。
+                    let rows = stack.len();
+                    let heap = root.heap_bytes()
+                        + stack
+                            .iter()
+                            .skip(1)
+                            .map(|o| elems.get(o.id).heap_bytes())
+                            .sum::<usize>();
+                    if rows <= html_rebuild_rows_left
+                        && heap <= html_rebuild_heap_left
+                        && elems.len() + rows <= ElemTable::max_rows()
+                    {
+                        html_rebuild_rows_left -= rows;
+                        html_rebuild_heap_left -= heap;
+                        let mut parent = elems.push(root, None);
+                        stack[0].id = parent;
+                        for open in stack.iter_mut().skip(1) {
+                            let copy = elems.get(open.id).clone();
+                            parent = add_row(&mut elems, copy, parent);
+                            open.id = parent;
+                        }
+                    } else {
+                        html_rebuild_rows_left = 0;
+                    }
+                }
             }
             continue;
         }
@@ -2014,7 +2243,7 @@ pub(crate) fn parse_chapter_inner(
                 rest = &tail[end..];
                 let text = mathml_to_text(markup);
                 if !text.is_empty() {
-                    let ctx = context(&stack, chapter_href);
+                    let ctx = context(&elems, &stack, chapter_href);
                     if tag_attr(tag, "alttext").is_some_and(|a| !a.trim().is_empty()) {
                         current.push(Inline::Text {
                             text,
@@ -2056,13 +2285,13 @@ pub(crate) fn parse_chapter_inner(
                     String::new()
                 };
                 rest = &tail[end..];
-                let mut ctx = context(&stack, chapter_href);
+                let mut ctx = context(&elems, &stack, chapter_href);
                 if opts.build_blocks {
                     let meta = cur_seq
-                        .and_then(|s| metas.get(s))
-                        .cloned()
+                        .and_then(|s| metas.get_mut(s))
+                        .map(std::mem::take)
                         .unwrap_or_default();
-                    ctx.path.push(ElemRef {
+                    let svg = ElemRef {
                         tag: "svg".to_string(),
                         class: tag_attr(tag, "class"),
                         id: tag_attr(tag, "id"),
@@ -2072,7 +2301,8 @@ pub(crate) fn parse_chapter_inner(
                         rowspan: 1,
                         epub_type: tag_attr(tag, "epub:type"),
                         ..meta
-                    });
+                    };
+                    ctx.elem = add_row(&mut elems, svg, ctx.elem);
                 }
                 current.push(Inline::Svg {
                     markup,
@@ -2083,7 +2313,7 @@ pub(crate) fn parse_chapter_inner(
             }
         }
 
-        let elem = if opts.build_blocks {
+        let mut elem = if opts.build_blocks {
             ElemRef {
                 tag: name.clone(),
                 class: tag_attr(tag, "class"),
@@ -2098,8 +2328,8 @@ pub(crate) fn parse_chapter_inner(
                 rowspan: span_attr(tag, "rowspan"),
                 epub_type: tag_attr(tag, "epub:type"),
                 ..cur_seq
-                    .and_then(|s| metas.get(s))
-                    .cloned()
+                    .and_then(|s| metas.get_mut(s))
+                    .map(std::mem::take)
                     .unwrap_or_default()
             }
         } else {
@@ -2114,23 +2344,50 @@ pub(crate) fn parse_chapter_inner(
         ];
         let is_void = VOID_TAGS.contains(&name.as_str()) || self_closing;
 
+        // 閉じタグが指す、開いていた要素の行（`td`・`th` の閉じタグだけが使う）。
         let popped = if closing && opts.build_blocks {
-            stack.iter().rev().find(|e| e.tag == name).cloned()
+            stack.iter().rev().find(|o| o.tag == name).map(|o| o.id)
         } else {
             None
         };
+        // 行内の文脈に、いまの鎖の末尾の次の要素として足す行（`q`・`video`・`img` など）が要るタグ。
+        // 開いた要素は、積む行のほかに、同じ中身のもう 1 行を鎖の末尾に足す。
+        let adds_row = matches!(
+            name.as_str(),
+            "img" | "image" | "hr" | "wbr" | "q" | "video" | "input"
+        ) || (closing && matches!(name.as_str(), "td" | "th"));
         if closing {
             // Pop up to and including the matching open element.
-            if let Some(pos) = stack.iter().rposition(|e| e.tag == name) {
+            if let Some(pos) = stack.iter().rposition(|o| o.tag == name) {
                 // `html` and `body` stay: text after `</body>` still has a root and a body.
                 stack.truncate(pos.max(2));
             }
         } else if name == "body" && stack.len() >= 2 && stack[1].tag == "body" {
             // `<body>` fills the place kept for it (it does not open a second one).
             stack.truncate(2);
-            stack[1] = elem.clone();
+            if opts.build_blocks {
+                let row = if adds_row {
+                    elem.clone()
+                } else {
+                    std::mem::take(&mut elem)
+                };
+                stack[1].id = add_row(&mut elems, row, stack[0].id);
+            }
         } else if !is_void && stack.len() < MAX_ELEMENT_DEPTH {
-            stack.push(elem.clone());
+            let id = if opts.build_blocks {
+                let row = if adds_row {
+                    elem.clone()
+                } else {
+                    std::mem::take(&mut elem)
+                };
+                add_row(&mut elems, row, stack.last().map_or(html_row, |o| o.id))
+            } else {
+                ElemId::default()
+            };
+            stack.push(Open {
+                id,
+                tag: name.clone(),
+            });
         }
 
         match name.as_str() {
@@ -2170,7 +2427,7 @@ pub(crate) fn parse_chapter_inner(
                         String::new(),
                         String::new(),
                         false,
-                        context(&stack, chapter_href),
+                        context(&elems, &stack, chapter_href),
                     ));
                 }
             }
@@ -2200,7 +2457,7 @@ pub(crate) fn parse_chapter_inner(
                 // source whose type this core can decode and
                 // which carries no media condition (the img
                 // fallback covers conditional sources).
-                if !closing && picture_source.is_none() && stack.iter().any(|e| e.tag == "picture")
+                if !closing && picture_source.is_none() && stack.iter().any(|o| o.tag == "picture")
                 {
                     let media_ok = tag_attr(tag, "media").is_none();
                     let type_ok = tag_attr(tag, "type").is_none_or(|t| {
@@ -2231,9 +2488,9 @@ pub(crate) fn parse_chapter_inner(
                         .or_else(|| tag_attr(tag, "xlink:href"))
                         .or_else(|| tag_attr(tag, "href"))
                     {
-                        let mut ctx = context(&stack, chapter_href);
+                        let mut ctx = context(&elems, &stack, chapter_href);
                         if opts.build_blocks {
-                            ctx.path.push(elem.clone());
+                            ctx.elem = add_row(&mut elems, elem.clone(), ctx.elem);
                         }
                         current.push(Inline::Image {
                             src: if opts.build_blocks {
@@ -2263,13 +2520,13 @@ pub(crate) fn parse_chapter_inner(
                 // stays in the block, so the text around it is not split.
                 let alone = current.iter().all(is_blank_text);
                 if alone {
-                    flush(&mut blocks, &cur_tag, &cur_class, &cur_path, &mut current);
+                    flush(&mut blocks, &cur_tag, &cur_class, cur_elem, &mut current);
                 }
-                let mut ctx = context(&stack, chapter_href);
+                let mut ctx = context(&elems, &stack, chapter_href);
                 if opts.build_blocks {
-                    ctx.path.push(elem.clone());
+                    ctx.elem = add_row(&mut elems, elem.clone(), ctx.elem);
                 }
-                let rule_path = ctx.path.clone();
+                let rule_elem = ctx.elem;
                 current.push(Inline::Text {
                     text: String::new(),
                     ctx,
@@ -2288,7 +2545,7 @@ pub(crate) fn parse_chapter_inner(
                         &mut blocks,
                         "hr",
                         &tag_attr(tag, "class"),
-                        &rule_path,
+                        rule_elem,
                         &mut current,
                     );
                 }
@@ -2296,9 +2553,9 @@ pub(crate) fn parse_chapter_inner(
             "wbr" => {
                 // Break opportunity: zero-width space, which the
                 // line breaker may split at without painting.
-                let mut ctx = context(&stack, chapter_href);
+                let mut ctx = context(&elems, &stack, chapter_href);
                 if opts.build_blocks {
-                    ctx.path.push(elem.clone());
+                    ctx.elem = add_row(&mut elems, elem.clone(), ctx.elem);
                 }
                 current.push(Inline::Text {
                     text: "\u{200b}".to_string(),
@@ -2312,9 +2569,9 @@ pub(crate) fn parse_chapter_inner(
                 // approximated with Japanese corner brackets in
                 // vertical text via vert glyphs, curly otherwise
                 // is not distinguished here).
-                let mut ctx = context(&stack, chapter_href);
+                let mut ctx = context(&elems, &stack, chapter_href);
                 if opts.build_blocks {
-                    ctx.path.push(elem.clone());
+                    ctx.elem = add_row(&mut elems, elem.clone(), ctx.elem);
                 }
                 current.push(Inline::Text {
                     text: if closing { "」" } else { "「" }.to_string(),
@@ -2327,9 +2584,9 @@ pub(crate) fn parse_chapter_inner(
                 // the readable stand-in, fallback text follows
                 // as normal inlines.
                 if let Some(poster) = tag_attr(tag, "poster") {
-                    let mut ctx = context(&stack, chapter_href);
+                    let mut ctx = context(&elems, &stack, chapter_href);
                     if opts.build_blocks {
-                        ctx.path.push(elem.clone());
+                        ctx.elem = add_row(&mut elems, elem.clone(), ctx.elem);
                     }
                     current.push(Inline::Image {
                         src: if opts.build_blocks {
@@ -2358,9 +2615,9 @@ pub(crate) fn parse_chapter_inner(
                         tag_attr(tag, "value").or_else(|| tag_attr(tag, "placeholder"))
                     {
                         if !value.is_empty() {
-                            let mut ctx = context(&stack, chapter_href);
+                            let mut ctx = context(&elems, &stack, chapter_href);
                             if opts.build_blocks {
-                                ctx.path.push(elem.clone());
+                                ctx.elem = add_row(&mut elems, elem.clone(), ctx.elem);
                             }
                             current.push(Inline::Text {
                                 text: value,
@@ -2377,12 +2634,15 @@ pub(crate) fn parse_chapter_inner(
                 // Cell context must include the cell element itself
                 // for its border/background; the stack has already
                 // popped it, so append it back.
-                let mut ctx = context(&stack, chapter_href);
+                let mut ctx = context(&elems, &stack, chapter_href);
                 if opts.build_blocks {
                     // The closing tag carries no attributes; use the
-                    // opening element so colspan/rowspan survive.
-                    ctx.path
-                        .push(popped.clone().unwrap_or_else(|| elem.clone()));
+                    // opening element so colspan/rowspan survive. 開いていた行は、閉じたあとの
+                    // 鎖の末尾の子なので、そのまま鎖の末尾にできる。
+                    ctx.elem = match popped {
+                        Some(open) => open,
+                        None => add_row(&mut elems, elem.clone(), ctx.elem),
+                    };
                 }
                 current.push(Inline::CellEnd {
                     ctx,
@@ -2390,23 +2650,23 @@ pub(crate) fn parse_chapter_inner(
                 });
             }
             _ if BLOCK_TAGS.contains(&name.as_str()) => {
-                flush(&mut blocks, &cur_tag, &cur_class, &cur_path, &mut current);
+                flush(&mut blocks, &cur_tag, &cur_class, cur_elem, &mut current);
                 if opts.build_blocks {
                     if closing {
                         cur_tag = "body".to_string();
                         cur_class = None;
-                        cur_path = copy_path(&stack);
+                        cur_elem = stack.last().map_or(html_row, |o| o.id);
                     } else {
                         cur_tag = name.clone();
                         cur_class = tag_attr(tag, "class");
-                        cur_path = copy_path(&stack);
+                        cur_elem = stack.last().map_or(html_row, |o| o.id);
                     }
                 }
             }
             _ => {}
         }
     }
-    flush(&mut blocks, &cur_tag, &cur_class, &cur_path, &mut current);
+    flush(&mut blocks, &cur_tag, &cur_class, cur_elem, &mut current);
 
     // Assign char offsets and build plain text. Blocks without
     // countable content (whitespace-only) neither emit a separator nor
@@ -2581,13 +2841,16 @@ pub(crate) fn parse_chapter_inner(
 
     if opts.build_blocks {
         blocks.retain(|b| {
-            has_content(b) || is_blank_line_block(&b.inlines) || b.inlines.iter().any(is_rule_mark)
+            has_content(b)
+                || is_blank_line_block(&b.inlines)
+                || b.inlines.iter().any(|i| is_rule_mark(&elems, i))
         });
     } else {
         blocks.clear();
     }
     ParsedChapter {
         blocks,
+        elems,
         plain_text,
         anchors,
         semantics,

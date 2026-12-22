@@ -117,7 +117,10 @@ fn looks_like_note_label(label: &str) -> bool {
 }
 
 /// (kind, id) of the innermost note element on an inline's path.
-fn inline_note(inline: &Inline) -> Option<(NoteKind, Option<String>)> {
+fn inline_note(
+    elems: &crate::html::ElemTable,
+    inline: &Inline,
+) -> Option<(NoteKind, Option<String>)> {
     let ctx = match inline {
         Inline::Text { ctx, .. }
         | Inline::Ruby { ctx, .. }
@@ -127,13 +130,18 @@ fn inline_note(inline: &Inline) -> Option<(NoteKind, Option<String>)> {
         | Inline::CellEnd { ctx, .. } => ctx,
         Inline::Break { .. } => return None,
     };
-    ctx.path.iter().rev().find_map(|elem| {
-        elem.epub_type
+    // 鎖は末尾（自分）から根へ向かって、最初に注と分かる要素を探す。
+    let mut found = None;
+    elems.chain(ctx.elem).any(|elem| {
+        found = elem
+            .epub_type
             .as_deref()
             .and_then(note_kind_of)
             .or_else(|| elem.attr("role").and_then(note_kind_of))
-            .map(|kind| (kind, elem.id.clone()))
-    })
+            .map(|kind| (kind, elem.id.clone()));
+        found.is_some()
+    });
+    found
 }
 
 fn make_footnote(
@@ -188,7 +196,7 @@ fn typed_notes(chapter_index: usize, parsed: &ParsedChapter) -> Vec<Footnote> {
     };
     for block in &parsed.blocks {
         for inline in &block.inlines {
-            match inline_note(inline) {
+            match inline_note(&parsed.elems, inline) {
                 Some((kind, id)) => {
                     let start = inline.char_offset();
                     let end = start + inline.char_len();
@@ -293,7 +301,7 @@ fn block_note(
                 .map(|(_, frag)| frag.to_string());
             // An <aside> ancestor names the kind; anything else is
             // still a note body by virtue of being referenced.
-            let kind = if block.path.iter().any(|e| e.tag == "aside") {
+            let kind = if parsed.elems.chain(block.elem).any(|e| e.tag == "aside") {
                 NoteKind::Aside
             } else {
                 NoteKind::Footnote
@@ -316,8 +324,8 @@ fn raw_references(book: &Book, parsed: &[ParsedChapter]) -> Vec<NoteReference> {
                     _ => continue,
                 };
                 let Some(href) = &ctx.link else { continue };
-                let typed = ctx.has_epub_type("noteref")
-                    || ctx.path.iter().any(|e| {
+                let typed = ctx.has_epub_type(&chapter.elems, "noteref")
+                    || chapter.elems.chain(ctx.elem).any(|e| {
                         e.attr("role")
                             .is_some_and(|r| r.split_whitespace().any(|x| x == "doc-noteref"))
                     });
@@ -402,7 +410,7 @@ pub fn note_references(book: &Book) -> Vec<NoteReference> {
                         _ => continue,
                     };
                     let Some(href) = &ctx.link else { continue };
-                    if ctx.has_epub_type("noteref") {
+                    if ctx.has_epub_type(&chapter.elems, "noteref") {
                         continue;
                     }
                     let start = inline.char_offset();

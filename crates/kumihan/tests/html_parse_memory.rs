@@ -132,6 +132,17 @@ const CASES: &[Case] = &[
     ("relations-all-100000", || {
         relation_heavy_stylesheet(100_000)
     }),
+    // 中身の無い要素の行の大きさを見る章。要素の表は、中身の無い要素にも開くタグごとに行を持つので、
+    // 入力に比例して増える（行を持たなかった旧の実装との差を見る）。
+    ("empty-div-500000", || "<div></div>".repeat(500_000)),
+    ("empty-i-500000", || {
+        format!("<p>a{}</p>", "<i></i>".repeat(500_000))
+    }),
+    ("body-class-900000", || {
+        format!("{}<p>a</p>", "<body class=\"x\">".repeat(900_000))
+    }),
+    // ふつうの長さの章（組む時間の比べに使う）。
+    ("p-2000", || paragraphs(2_000, "あいうえお、かきくけこ。")),
     ("nest-2000", || nested_lists(2_000)),
     ("nest-200000", || nested_lists(200_000)),
     ("dl-100000", || definition_list(100_000)),
@@ -194,7 +205,7 @@ fn report_the_allocation_peak_of_parsing_crafted_chapters() {
             let (laid, growth) = peak_growth(|| session.layout(&settings));
             let pages = laid.map(|l| l.pages.len());
             format!(
-                ", layout +{:.0} MiB ({:.1} s, pages {pages:?})",
+                ", layout +{:.0} MiB ({:.2} s, pages {pages:?})",
                 mib(growth),
                 started.elapsed().as_secs_f64()
             )
@@ -205,7 +216,7 @@ fn report_the_allocation_peak_of_parsing_crafted_chapters() {
 
         println!(
             "{name}: input {:.1} MiB, chars {chars}; \
-             Book::from_html +{:.0} MiB ({open_secs:.1} s), chapter_plain_text +{:.0} MiB ({parse_secs:.1} s){layout}",
+             Book::from_html +{:.0} MiB ({open_secs:.2} s), chapter_plain_text +{:.0} MiB ({parse_secs:.2} s){layout}",
             mib(input),
             mib(open_growth),
             mib(parse_growth),

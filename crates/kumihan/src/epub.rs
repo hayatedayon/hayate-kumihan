@@ -1135,7 +1135,8 @@ mod tests {
             <p class="lead">本文<ruby>漢字<rt>かんじ</rt></ruby>と<span class="tcy">AB</span></p>
             <p><img src="img/a.png" alt="絵"/></p>
             </body></html>"#;
-        let blocks = parse_blocks(xhtml, "OEBPS/chap1.xhtml");
+        let parsed = parse_chapter(xhtml, "OEBPS/chap1.xhtml");
+        let blocks = &parsed.blocks;
         assert_eq!(blocks.len(), 3);
         assert!(blocks[0].is_heading());
         assert_eq!(blocks[1].class.as_deref(), Some("lead"));
@@ -1145,7 +1146,7 @@ mod tests {
             .any(|i| matches!(i, Inline::Ruby { .. })));
         assert!(blocks[1].inlines.iter().any(|i| matches!(
             i,
-            Inline::Text { ctx, .. } if ctx.has_class("tcy")
+            Inline::Text { ctx, .. } if ctx.has_class(&parsed.elems, "tcy")
         )));
         assert!(blocks[2]
             .inlines
@@ -1280,9 +1281,9 @@ mod tests {
         assert_eq!(tags, ["p", "hr", "p", "hr"]);
         let rule = &parsed.blocks[1];
         assert_eq!(rule.inlines.len(), 1);
-        assert!(is_rule_mark(&rule.inlines[0]));
+        assert!(is_rule_mark(&parsed.elems, &rule.inlines[0]));
         assert_eq!(rule.inlines[0].char_len(), 0);
-        assert_eq!(rule.path.last().map(|e| e.tag.as_str()), Some("hr"));
+        assert_eq!(parsed.elems.get(rule.elem).tag, "hr");
         assert_eq!(parse_chapter_anchors(xhtml, "c.xhtml"), parsed.anchors);
         // 段落の中の罫線は、段落を分けず、字も足さない。
         let inner = parse_chapter(
@@ -2268,10 +2269,10 @@ mod security_tests {
         let parsed = parse_chapter(&xhtml, "chap.xhtml");
         assert!(parsed.plain_text.contains("text"));
         for block in &parsed.blocks {
-            assert!(block.path.len() <= MAX_ELEMENT_DEPTH);
+            assert!(parsed.elems.chain(block.elem).len() <= MAX_ELEMENT_DEPTH);
             for inline in &block.inlines {
                 if let Inline::Text { ctx, .. } = inline {
-                    assert!(ctx.path.len() <= MAX_ELEMENT_DEPTH);
+                    assert!(parsed.elems.chain(ctx.elem).len() <= MAX_ELEMENT_DEPTH);
                 }
             }
         }
@@ -3085,14 +3086,15 @@ mod legacy_tests {
         let p1 = parse_chapter(xhtml, "c.xhtml");
 
         // 同じ解析から複製された経路と、ブロック・インライン間の同一経路で等価かつ同じハッシュになる。
-        let e1 = &p1.blocks[1].path;
+        let e1 = &p1.elems.chain(p1.blocks[1].elem).to_vec();
         let e1_clone = e1.clone();
         let Inline::Text { ctx, .. } = &p1.blocks[1].inlines[0] else {
             panic!("text inline expected");
         };
         assert_eq!(e1, &e1_clone);
-        assert_eq!(e1, &ctx.path);
-        for (a, b) in e1.iter().zip(ctx.path.iter()) {
+        let ctx_path = p1.elems.chain(ctx.elem).to_vec();
+        assert_eq!(e1, &ctx_path);
+        for (a, b) in e1.iter().zip(ctx_path.iter()) {
             assert_eq!(hash_of(a), hash_of(b));
         }
 
@@ -3110,9 +3112,9 @@ mod legacy_tests {
         assert_eq!(hash_of(&manual_a), hash_of(&manual_b));
 
         // 兄弟の要約リストが異なる要素は非等価。
-        let mut diff = p1.blocks[1].path.last().unwrap().clone();
+        let mut diff = p1.elems.get(p1.blocks[1].elem).clone();
         diff.prev_siblings = Arc::from([]);
-        assert_ne!(p1.blocks[1].path.last().unwrap(), &diff);
+        assert_ne!(p1.elems.get(p1.blocks[1].elem), &diff);
     }
 
     #[test]
@@ -3132,7 +3134,7 @@ line1</pre>
         let fast = parse_chapter_anchors(xhtml, "OEBPS/ch1.xhtml");
         assert_eq!(fast, full.anchors);
 
-        let (blocks, layout_anchors) = parse_blocks_for_layout(
+        let (blocks, _elems, layout_anchors) = parse_blocks_for_layout(
             xhtml,
             "OEBPS/ch1.xhtml",
             crate::css::SelectorRelations::default(),
@@ -3255,35 +3257,24 @@ mod chapter_css_tests {
 mod ancestor_path_tests {
     use super::*;
 
-    /// 入れ子の深い章でも、ブロックと行内の文脈が写す祖先の経路の要素の数は、
-    /// ブロックの数 × 深さにならず、1 章で上限（約 210 万）までに収まる。
+    /// 入れ子の深い章でも、祖先の経路は写さない。章が持つ要素は、タグの数に比例する表の行だけで、
+    /// ブロックの数 × 深さにならない。
     #[test]
-    fn ancestor_paths_copied_for_a_deeply_nested_chapter_stay_bounded() {
+    fn ancestor_paths_of_a_deeply_nested_chapter_are_not_copied() {
         let (open, close, depth) = ("<dl><dt>x</dt><dd>", "</dd></dl>", 13_000usize);
         let xhtml = format!(
             "<html><body>{}x{}</body></html>",
             open.repeat(depth),
             close.repeat(depth)
         );
-        let blocks = parse_chapter(&xhtml, "c.xhtml").blocks;
-        assert!(blocks.len() > 10_000, "{}", blocks.len());
-        let copied: usize = blocks
-            .iter()
-            .map(|b| {
-                b.path.len()
-                    + b.inlines
-                        .iter()
-                        .map(|i| match i {
-                            Inline::Text { ctx, .. } => ctx.path.len(),
-                            _ => 0,
-                        })
-                        .sum::<usize>()
-            })
-            .sum();
+        let parsed = parse_chapter(&xhtml, "c.xhtml");
+        assert!(parsed.blocks.len() > 10_000, "{}", parsed.blocks.len());
+        // 開くタグは 3 つ（`dl`・`dt`・`dd`）ずつ。行は html・body とそれだけ。
+        let tags = depth * 3 + 2;
         assert!(
-            copied < 2_500_000,
-            "経路の写しが {copied} 要素ある（ブロック {}）",
-            blocks.len()
+            parsed.elems.len() <= tags,
+            "表の行が {} 個ある（タグ {tags}）",
+            parsed.elems.len()
         );
     }
 }

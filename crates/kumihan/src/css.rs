@@ -2223,7 +2223,20 @@ impl StyleSheet {
     /// Resolve the computed style for the last element of `path`
     /// (ancestors first, `body` at the start), applying inheritance
     /// down the chain.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "only the tests read it since the module became private"
+        )
+    )]
     pub fn resolve_path(&self, path: &[ElemRef], ctx: &ResolveContext) -> ComputedStyle {
+        let refs: Vec<&ElemRef> = path.iter().collect();
+        self.resolve_path_refs(&refs, ctx)
+    }
+
+    /// `resolve_path` の、経路を要素の参照の並びで受け取る形。
+    pub fn resolve_path_refs(&self, path: &[&ElemRef], ctx: &ResolveContext) -> ComputedStyle {
         let mut style = ComputedStyle {
             font_size: ctx.root_font_size,
             ..ComputedStyle::default()
@@ -2250,7 +2263,7 @@ impl StyleSheet {
                 font_size: ctx.root_font_size,
                 ..ComputedStyle::default()
             };
-            let style = self.resolve_element(std::slice::from_ref(root), &initial, &ctx, true);
+            let style = self.resolve_element(&[root], &initial, &ctx, true);
             ctx.rem_font_size = style.font_size;
         }
         ctx
@@ -2269,7 +2282,7 @@ impl StyleSheet {
     /// すでに計算済みの要素スタイルを親として引き継ぎ、擬似要素を解決する。
     pub(crate) fn resolve_pseudo_with_parent(
         &self,
-        path: &[ElemRef],
+        path: &[&ElemRef],
         parent: &ComputedStyle,
         ctx: &ResolveContext,
         pseudo: &str,
@@ -2321,6 +2334,17 @@ impl StyleSheet {
         ctx: &ResolveContext,
         pseudo: &str,
     ) -> Option<ComputedStyle> {
+        let refs: Vec<&ElemRef> = path.iter().collect();
+        self.resolve_pseudo_refs(&refs, ctx, pseudo)
+    }
+
+    /// `resolve_pseudo` の、経路を要素の参照の並びで受け取る形。
+    pub fn resolve_pseudo_refs(
+        &self,
+        path: &[&ElemRef],
+        ctx: &ResolveContext,
+        pseudo: &str,
+    ) -> Option<ComputedStyle> {
         if path.is_empty() {
             return None;
         }
@@ -2342,7 +2366,7 @@ impl StyleSheet {
         if !any_match {
             return None;
         }
-        let parent = self.resolve_path(path, ctx);
+        let parent = self.resolve_path_refs(path, ctx);
         let mut probe = self.resolve_element_pseudo(path, &parent, ctx, false, Some(pseudo));
         // Generated content inherits the element's font size
         // unless the pseudo rule sets its own (resolve_element
@@ -2372,7 +2396,7 @@ impl StyleSheet {
     /// rule, or `None` when the rule is unscoped or the target
     /// is outside the scope (no root ancestor, or a scope-limit
     /// element in between). The innermost matching root wins.
-    fn scope_root_index(&self, rule: &Rule, path: &[ElemRef]) -> Option<usize> {
+    fn scope_root_index(&self, rule: &Rule, path: &[&ElemRef]) -> Option<usize> {
         let scope = rule.scope.as_ref()?;
         let mctx = MatchCtx {
             namespaces: &self.namespaces,
@@ -2401,7 +2425,7 @@ impl StyleSheet {
     /// 祖先をキャッシュしながら段階的に解決するために使う。
     pub(crate) fn resolve_step(
         &self,
-        path: &[ElemRef],
+        path: &[&ElemRef],
         parent: &ComputedStyle,
         ctx: &ResolveContext,
         is_root: bool,
@@ -2411,7 +2435,7 @@ impl StyleSheet {
 
     fn resolve_element(
         &self,
-        path: &[ElemRef],
+        path: &[&ElemRef],
         parent: &ComputedStyle,
         ctx: &ResolveContext,
         is_root: bool,
@@ -2422,7 +2446,7 @@ impl StyleSheet {
     /// 要素（か擬似要素）に当てはまる宣言を、カスケードの順に並べて集める。
     fn matching_declarations<'a>(
         &'a self,
-        path: &[ElemRef],
+        path: &[&ElemRef],
         parent: &ComputedStyle,
         ctx: &ResolveContext,
         pseudo: Option<&str>,
@@ -2583,7 +2607,7 @@ impl StyleSheet {
 
     fn resolve_element_pseudo(
         &self,
-        path: &[ElemRef],
+        path: &[&ElemRef],
         parent: &ComputedStyle,
         ctx: &ResolveContext,
         is_root: bool,
@@ -5414,7 +5438,7 @@ fn attr_value<'a>(elem: &'a ElemRef, name: &str) -> Option<&'a str> {
     }
 }
 
-fn pseudo_matches(pseudo: &Pseudo, elem: &ElemRef, path: &[ElemRef], mctx: MatchCtx) -> bool {
+fn pseudo_matches(pseudo: &Pseudo, elem: &ElemRef, path: &[&ElemRef], mctx: MatchCtx) -> bool {
     match pseudo {
         Pseudo::FirstChild => elem.sibling_index <= 1,
         Pseudo::LastChild => elem.sibling_count == 0 || elem.sibling_index >= elem.sibling_count,
@@ -5440,24 +5464,24 @@ fn pseudo_matches(pseudo: &Pseudo, elem: &ElemRef, path: &[ElemRef], mctx: Match
                 }
                 let needs_prev = needs.prev_siblings || needs.next_siblings;
                 // 兄弟を 1 つずつ、親までの経路の末尾に差し替えて調べる（兄弟ごとに経路を写さない）。
-                let mut trial: Vec<ElemRef> = path[..path.len().saturating_sub(1)].to_vec();
-                trial.push(elem.clone());
-                let last = trial.len() - 1;
-                let matches_here = |trial: &mut Vec<ElemRef>, sibling: ElemRef| -> bool {
-                    trial[last] = sibling;
+                let parents = &path[..path.len().saturating_sub(1)];
+                let matches_here = |sibling: &ElemRef| -> bool {
+                    let mut trial: Vec<&ElemRef> = Vec::with_capacity(parents.len() + 1);
+                    trial.extend_from_slice(parents);
+                    trial.push(sibling);
                     selectors
                         .iter()
-                        .any(|sel| selector_matches(sel, trial, mctx))
+                        .any(|sel| selector_matches(sel, &trial, mctx))
                 };
                 // 自分自身が `of S` に当てはまらなければ、数える前に外れる。
-                if !matches_here(&mut trial, elem.clone()) {
+                if !matches_here(elem) {
                     return false;
                 }
                 // 数えるのは、前から数えるなら自分より前、後ろから数えるなら自分より後だけ。
                 let mut count = 0usize;
                 if *from_end {
                     for s in elem.next_siblings.iter() {
-                        if matches_here(&mut trial, elem_from_summary(s, Vec::new())) {
+                        if matches_here(&elem_from_summary(s, Vec::new())) {
                             count += 1;
                         }
                     }
@@ -5468,7 +5492,7 @@ fn pseudo_matches(pseudo: &Pseudo, elem: &ElemRef, path: &[ElemRef], mctx: Match
                         } else {
                             Vec::new()
                         };
-                        if matches_here(&mut trial, elem_from_summary(s, prev)) {
+                        if matches_here(&elem_from_summary(s, prev)) {
                             count += 1;
                         }
                     }
@@ -5538,7 +5562,7 @@ fn has_matches(
     comb: &Option<Combinator>,
     sel: &Selector,
     elem: &ElemRef,
-    path: &[ElemRef],
+    path: &[&ElemRef],
     mctx: MatchCtx,
 ) -> bool {
     let anchor_depth = elem.depth;
@@ -5580,15 +5604,15 @@ fn has_matches(
             }
         }
         chain.reverse();
-        let candidate_path: Vec<ElemRef> = match comb {
+        let candidate_path: Vec<&ElemRef> = match comb {
             Some(Combinator::Adjacent) | Some(Combinator::Sibling) => {
                 let mut p = path[..path.len().saturating_sub(1)].to_vec();
-                p.extend(chain);
+                p.extend(chain.iter());
                 p
             }
             _ => {
                 let mut p = path.to_vec();
-                p.extend(chain);
+                p.extend(chain.iter());
                 p
             }
         };
@@ -5755,7 +5779,12 @@ fn charge_match_work() -> bool {
     })
 }
 
-fn compound_matches(compound: &Compound, elem: &ElemRef, path: &[ElemRef], mctx: MatchCtx) -> bool {
+fn compound_matches(
+    compound: &Compound,
+    elem: &ElemRef,
+    path: &[&ElemRef],
+    mctx: MatchCtx,
+) -> bool {
     if !charge_match_work() {
         return false;
     }
@@ -5821,7 +5850,7 @@ fn compound_matches(compound: &Compound, elem: &ElemRef, path: &[ElemRef], mctx:
         .all(|p| pseudo_matches(p, elem, path, mctx))
 }
 
-fn selector_matches(selector: &Selector, path: &[ElemRef], mctx: MatchCtx) -> bool {
+fn selector_matches(selector: &Selector, path: &[&ElemRef], mctx: MatchCtx) -> bool {
     selector_matches_first(selector, path, mctx, &|_| true)
 }
 
@@ -5830,7 +5859,7 @@ fn selector_matches(selector: &Selector, path: &[ElemRef], mctx: MatchCtx) -> bo
 /// `:has()` relation checks).
 fn selector_matches_first(
     selector: &Selector,
-    path: &[ElemRef],
+    path: &[&ElemRef],
     mctx: MatchCtx,
     first_ok: &dyn Fn(&ElemRef) -> bool,
 ) -> bool {
@@ -5840,7 +5869,7 @@ fn selector_matches_first(
     fn match_from(
         parts: &[(Option<Combinator>, Compound)],
         part: usize,
-        path: &[ElemRef],
+        path: &[&ElemRef],
         mctx: MatchCtx,
         first_ok: &dyn Fn(&ElemRef) -> bool,
     ) -> bool {
@@ -5866,7 +5895,7 @@ fn selector_matches_first(
                         elem.prev_siblings[..elem.prev_siblings.len() - 1].to_vec(),
                     );
                     let mut p = path[..path.len() - 1].to_vec();
-                    p.push(prev_elem);
+                    p.push(&prev_elem);
                     match_from(parts, part - 1, &p, mctx, first_ok)
                 }
                 None => false,
@@ -5874,7 +5903,7 @@ fn selector_matches_first(
             Some(Combinator::Sibling) => elem.prev_siblings.iter().enumerate().any(|(i, prev)| {
                 let prev_elem = elem_from_summary(prev, elem.prev_siblings[..i].to_vec());
                 let mut p = path[..path.len() - 1].to_vec();
-                p.push(prev_elem);
+                p.push(&prev_elem);
                 match_from(parts, part - 1, &p, mctx, first_ok)
             }),
             _ => {
@@ -8560,7 +8589,10 @@ mod tests {
         let colors: Vec<[u8; 4]> = parsed
             .blocks
             .iter()
-            .map(|b| css.resolve_path(&b.path, &ctx()).color)
+            .map(|b| {
+                css.resolve_path_refs(&parsed.elems.chain(b.elem).refs(), &ctx())
+                    .color
+            })
             .collect();
         let default = css.resolve_path(&[elem("body", None)], &ctx()).color;
         let (red, blue, green) = ([255, 0, 0, 255], [0, 0, 255, 255], [0, 128, 0, 255]);
@@ -8588,7 +8620,7 @@ mod tests {
             &parsed.blocks[..]
         };
         for block in blocks {
-            css.resolve_path(&block.path, &ctx());
+            css.resolve_path_refs(&parsed.elems.chain(block.elem).refs(), &ctx());
         }
         LIMIT - MATCH_WORK_LEFT.with(|w| w.get()).expect("上限を入れてある")
     }
@@ -9298,7 +9330,8 @@ mod security_tests {
         assert!(st.underline);
 
         let via_public = sheet.resolve_pseudo(&chain, &ctx(), "before");
-        let via_parent = sheet.resolve_pseudo_with_parent(&chain, &st, &ctx(), "before");
+        let chain_refs: Vec<&ElemRef> = chain.iter().collect();
+        let via_parent = sheet.resolve_pseudo_with_parent(&chain_refs, &st, &ctx(), "before");
         assert_eq!(
             via_public.as_ref().and_then(|s| s.content.as_deref()),
             Some("\">>\"")
