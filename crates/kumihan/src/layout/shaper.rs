@@ -29,6 +29,8 @@ pub(super) struct Shaper<'a> {
     book_weights: HashMap<String, Option<BookWeight>>,
     /// 整形の状態。
     native: super::native_shaper::NativeShaper,
+    /// 本か設定が決めた、漢字の代わりの字体を選ぶ地域。`None` なら、OS の言語の地域を使う。
+    han: Option<crate::font_order::HanForm>,
 }
 
 impl<'a> Shaper<'a> {
@@ -44,6 +46,7 @@ impl<'a> Shaper<'a> {
             own: Vec::new(),
             book_weights: HashMap::new(),
             native: super::native_shaper::NativeShaper::new(super::max_display_items()),
+            han: None,
         }
     }
 
@@ -93,6 +96,12 @@ impl<'a> Shaper<'a> {
     /// 字形を増やす余地を、章の字数に比例させる。
     pub(super) fn with_chapter_chars(mut self, chars: usize) -> Self {
         self.native.limit_to_chapter(chars);
+        self
+    }
+
+    /// 本の言語（なければ設定の既定の言語）から決めた地域を渡す。
+    pub(super) fn with_han(mut self, han: Option<crate::font_order::HanForm>) -> Self {
+        self.han = han;
         self
     }
 
@@ -315,6 +324,7 @@ impl Shaper<'_> {
             style: style_of,
             features: &features,
             extra_forbidden: &[crate::fonts::BOOK_FAMILY_MARKER],
+            han: self.han.unwrap_or_else(|| self.fs.han()),
         };
         let raw: Vec<RawGlyph> = self.native.shape_line(self.fs, text, &spec);
         // Byte offset -> char index map, built once: counting

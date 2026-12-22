@@ -171,6 +171,7 @@ impl FontSystem {
     pub(crate) fn candidates(
         &mut self,
         extra_forbidden: &[&str],
+        han: crate::font_order::HanForm,
         request: &crate::font_order::Request<'_>,
         scripts: &[unicode_script::Script],
         word: &str,
@@ -180,7 +181,7 @@ impl FontSystem {
             &self.db,
             self.os,
             extra_forbidden,
-            self.han,
+            han,
             request,
             scripts,
             word,

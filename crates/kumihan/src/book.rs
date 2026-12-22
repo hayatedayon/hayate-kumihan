@@ -700,6 +700,24 @@ pub struct Metadata {
     pub meta_properties: Vec<(String, String)>,
 }
 
+/// How many entries of [`Metadata::languages`] are read to decide the form of Han characters.
+pub(crate) const MAX_LANGUAGES_READ: usize = 16;
+
+impl Metadata {
+    /// The form of Han characters the book's language asks for: the first of
+    /// `language` and then the first [`MAX_LANGUAGES_READ`] of `languages` that
+    /// decides one. One place reads the book's language, so layout and the cache
+    /// key agree. A book may list far more languages than that (a KFX book adds
+    /// every one it finds); reading is bounded because it is repeated for every
+    /// chapter laid out.
+    pub(crate) fn han_form(&self) -> Option<crate::font_order::HanForm> {
+        self.language
+            .iter()
+            .chain(self.languages.iter().take(MAX_LANGUAGES_READ))
+            .find_map(|tag| crate::font_order::HanForm::of_language(tag))
+    }
+}
+
 /// One `dc:creator` / `dc:contributor` entry with its role.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]

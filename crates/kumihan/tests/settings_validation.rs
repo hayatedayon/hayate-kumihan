@@ -138,6 +138,10 @@ fn each_field_that_cannot_be_laid_out_is_named_in_the_error() {
             "font_family",
             Box::new(|s| s.font_family = "a".repeat(1025)),
         ),
+        (
+            "default_language",
+            Box::new(|s| s.default_language = Some("a".repeat(1025))),
+        ),
         ("line_pitch", Box::new(|s| s.line_pitch = Some(-1.0))),
         ("ruby_scale", Box::new(|s| s.ruby_scale = 0.0)),
         (
@@ -153,6 +157,16 @@ fn each_field_that_cannot_be_laid_out_is_named_in_the_error() {
         assert!(error.to_string().contains(field), "{field}: {error}");
     }
     assert!(LayoutSettings::default().validate().is_ok());
+    // A language of 1,024 bytes is accepted, and one that decides nothing is not an error.
+    for language in [
+        Some("a".repeat(1024)),
+        Some("not a language".to_string()),
+        None,
+    ] {
+        let mut s = LayoutSettings::default();
+        s.default_language = language;
+        assert!(s.validate().is_ok());
+    }
 }
 
 #[test]

@@ -3461,6 +3461,11 @@ mod tests {
         assert_eq!(book.title, "確認本");
         assert_eq!(book.metadata.creators, vec!["著者"]);
         assert_eq!(book.metadata.language.as_deref(), Some("ja"));
+        // 本の言語（`ja`）が、漢字の代わりの字体を選ぶところまで届く。
+        crate::layout::book_language_tests::assert_metadata_reaches_layout(
+            &book,
+            crate::font_order::HanForm::Ja,
+        );
         assert_eq!(book.chapters.len(), 1);
         assert!(book.chapters[0].xhtml.contains("<h1"));
         assert!(book.chapters[0].xhtml.contains("見出し"));
