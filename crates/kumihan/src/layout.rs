@@ -10429,6 +10429,32 @@ mod glyph_tests {
         assert_eq!(std::mem::size_of::<Item>(), 80);
     }
 
+    /// 解析と組版の型の大きさが、今の値より大きくならないことを確かめる。章の解析のメモリは、
+    /// ブロックと行内の文脈が祖先の経路（`ElemRef` の列）を写す分が大きく、型が大きくなると
+    /// 章の大きさに比例して確保が増える。小さくなったときは、上限を下げる。
+    #[test]
+    fn the_parse_and_layout_types_do_not_grow() {
+        use std::mem::size_of;
+        let sizes = [
+            (
+                "ComputedStyle",
+                size_of::<crate::css::ComputedStyle>(),
+                1616,
+            ),
+            ("ElemRef", size_of::<crate::html::ElemRef>(), 360),
+            ("Block", size_of::<crate::html::Block>(), 96),
+            ("InlineContext", size_of::<crate::html::InlineContext>(), 48),
+            ("Segment", size_of::<Segment>(), 160),
+            ("Inline", size_of::<crate::html::Inline>(), 112),
+        ];
+        for (name, now, ceiling) in sizes {
+            assert!(
+                now <= ceiling,
+                "{name} grew: {now} bytes (ceiling {ceiling})"
+            );
+        }
+    }
+
     #[test]
     fn plain_run_has_no_deco() {
         let mut fs = fonts();

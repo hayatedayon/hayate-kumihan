@@ -4,3 +4,8 @@
 # ソースを読んで確かめるテスト（`include_str!`）が、どの OS で取り出しても同じ文字列を見るよう、
 # ソースの改行は LF のままにする。
 *.rs text eol=lf
+
+# 読みの出力の基準の表（`crates/kumihan/tests/cfi-table/*.txt` と `crates/kumihan/tests/html-structure/*.txt`）は、
+# 全体を文字列で比べる。Windows の CI が改行を CRLF にして取り出すと全体の比べが落ちるので、LF のままにする。
+/crates/kumihan/tests/cfi-table/*.txt text eol=lf
+/crates/kumihan/tests/html-structure/*.txt text eol=lf
