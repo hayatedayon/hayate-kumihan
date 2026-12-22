@@ -615,11 +615,20 @@ impl Shaper<'_> {
     ) -> Item {
         let mut glyphs = self.shape(text, size, false, style, base_offset);
         let total: f32 = glyphs.iter().map(|g| g.advance).sum();
-        if total > size && total > 0.0 {
-            glyphs = self.shape(text, size * size / total, false, style, base_offset);
+        if let Some(fitted) = tcy_fitted_size(size, total) {
+            glyphs = self.shape(text, fitted, false, style, base_offset);
         }
         Item::Tcy { glyphs, cell: size }
     }
+}
+
+/// 縦中横が 1 マスに収まらないときに縮めて組み直す大きさ。縮めるほどの幅でない、または求めた大きさが
+/// 0・無限・非数になる（字形の幅が無限になる字体）ときは `None` で、組み直さない。大きさ 0 で組むと
+/// cosmic-text が異常終了する。
+fn tcy_fitted_size(size: f32, total: f32) -> Option<f32> {
+    // 非数との比べは偽になるので、`total` が非数でも組み直さない。
+    let fitted = (total > size).then(|| size * size / total)?;
+    fitted.is_normal().then_some(fitted)
 }
 
 /// JIS X 4051 の約物か。圏点（傍点）は約物には付けない。
@@ -653,4 +662,28 @@ pub(super) fn is_yakumono(c: char) -> bool {
             // 分離禁止の字（ダッシュ・リーダー）
             | '—' | '―' | '…' | '‥'
     )
+}
+
+#[cfg(test)]
+mod tcy_fitted_size_tests {
+    use super::tcy_fitted_size;
+
+    #[test]
+    fn a_width_that_fits_is_not_shaped_again() {
+        assert_eq!(tcy_fitted_size(20.0, 20.0), None);
+        assert_eq!(tcy_fitted_size(20.0, 10.0), None);
+        assert_eq!(tcy_fitted_size(20.0, f32::NAN), None);
+    }
+
+    #[test]
+    fn a_wide_run_is_shrunk_into_the_cell() {
+        assert_eq!(tcy_fitted_size(20.0, 40.0), Some(10.0));
+    }
+
+    #[test]
+    fn a_width_that_gives_a_size_of_zero_is_not_shaped_again() {
+        // 幅が無限なら縮めた大きさは 0 になり、0 では組めない。
+        assert_eq!(tcy_fitted_size(21.0, f32::INFINITY), None);
+        assert_eq!(tcy_fitted_size(1e-30, 1.0), None);
+    }
 }

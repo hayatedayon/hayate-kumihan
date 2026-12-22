@@ -7447,3 +7447,65 @@ mod segment_break_tests {
         assert_eq!(synth, 2);
     }
 }
+
+#[cfg(test)]
+mod user_font_file_tests {
+    use super::*;
+
+    /// A file in the temporary folder that is removed when this goes away.
+    struct TempFile(std::path::PathBuf);
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// A file of `len` bytes (a sparse file where the system has them, so the size costs nothing).
+    fn file_of(name: &str, len: u64) -> TempFile {
+        let path = std::env::temp_dir().join(format!(
+            "hayate-user-font-test-{}-{name}",
+            std::process::id()
+        ));
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(len).unwrap();
+        TempFile(path)
+    }
+
+    fn engine() -> Engine {
+        Engine::builder().system_fonts(false).build()
+    }
+
+    #[test]
+    fn a_file_over_the_limit_is_refused_by_its_size() {
+        let file = file_of("over", MAX_USER_FONT_BYTES as u64 + 1);
+        let error = engine().load_user_font_file(&file.0).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+    }
+
+    #[test]
+    fn a_file_of_exactly_the_limit_is_not_refused_by_its_size() {
+        // The zeros are not a font, so it is refused for that reason, and not for the size.
+        let file = file_of("exact", MAX_USER_FONT_BYTES as u64);
+        let error = engine().load_user_font_file(&file.0).unwrap_err();
+        assert_ne!(error.kind(), ErrorKind::LimitExceeded);
+    }
+
+    #[test]
+    fn a_file_that_is_missing_is_an_io_error_and_an_empty_one_is_refused() {
+        let missing = std::env::temp_dir().join("hayate-user-font-test-missing-file");
+        let error = engine().load_user_font_file(&missing).unwrap_err();
+        assert_ne!(error.kind(), ErrorKind::LimitExceeded);
+        let empty = file_of("empty", 0);
+        let error = engine().load_user_font_file(&empty.0).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+    }
+
+    /// A device that reports no length and never ends: the read stops at one byte over the limit.
+    #[cfg(unix)]
+    #[test]
+    fn a_source_that_reports_no_length_is_stopped_when_it_reads_past_the_limit() {
+        let error = engine().load_user_font_file("/dev/zero").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+    }
+}

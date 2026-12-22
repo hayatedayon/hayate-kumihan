@@ -3,16 +3,68 @@
   HayateTestColor.ttf     U+1F600 is a colour glyph (COLR v0, two layers, CPAL).
   HayateTestVariable.ttf  A variable font with a `wght` axis (100 to 900, default 400);
                           the heavier the weight, the wider and the lower the glyphs.
+  HayateTestBitmap.ttf    Colour bitmap glyphs (sbix, PNG): U+1F600 is a bitmap of 255 x 255
+                          pixels in a strike of 1 ppem (small to carry, large once scaled),
+                          U+1F601 is one of 2 x 2 pixels, U+1F602 is one of 8 x 8 pixels in a
+                          strike of 8 ppem (an exact fit).
+  HayateTestCbdt.ttf      The same two bitmaps as the first two of HayateTestBitmap.ttf, in CBLC and
+                          CBDT tables (format 17, PNG): U+1F600 is 255 x 255, U+1F601 is 2 x 2.
+  HayateTestHinted.ttf    TrueType glyphs with instructions: every point of "A" and "B" is
+                          rounded to the pixel grid, so the hinted outline differs from the
+                          unhinted one at most sizes.
+  HayateTestBitmapDupe.ttf  Like HayateTestBitmap.ttf, but U+1F601 is a `dupe` of U+1F600 (the
+                          glyph of 255 x 255 pixels in a strike of 1 ppem).
+  HayateTestCbdtIhdr.ttf  Like HayateTestCbdt.ttf, but the PNG of U+1F601 says in its header that
+                          it is 4000 x 4000 pixels (the glyph metrics say 2 x 2, and the PNG
+                          holds the pixels of 2 x 2).
+  HayateTestCbdtDepth8.ttf  Like HayateTestCbdt.ttf, but the strike says its bit depth is 8 (its
+                          PNGs are in colour).
+  The last three are made to be refused; no book needs them.
+  HayateTestCbdtIndex.ttf  Glyphs of 8 x 8 pixels (a colour of its own each, bearing (1, 7)) in a strike
+                          of 8 ppem, in every kind of CBLC index (1 to 5) with the CBDT formats 17,
+                          18 and 19. Index 4 holds the glyphs of one strike in pairs of (glyph, offset)
+                          and ends in a pair that is only there for the end of the data; index 5 has
+                          a glyph that is not in it between two that are.
+  HayateTestBitmapPng.ttf  One glyph of 8 x 8 pixels for each kind of PNG pixel that a bitmap font may
+                          hold (RGBA, RGB and grey with alpha at 8 and 16 bits, a palette of 8 and 4
+                          bits with a transparent entry, grey of 4, 8 and 16 bits), in an `sbix` strike
+                          of 8 ppem.
+  HayateTestBitmapBig.ttf  PNGs of the largest size that a glyph may have (2000 x 2000 pixels, 4 Mpx)
+                          and past it (a side of 2049, and 8192 x 4096), and 32 glyphs that are
+                          `dupe`s of the first, in an `sbix` strike of 16 ppem. Made to test that a
+                          glyph past the limit is refused and that a PNG that many glyphs share is
+                          decoded once.
 
-Both are cut from HayateTestSerif.ttf, so they carry the same license (OFL.txt); only
+  HayateTestCbdtWide.ttf   A `CBLC` of 40 strikes that all point to one array of 1000 index subtable
+                          records, of which only the last covers the glyphs (all but 0), in an index
+                          format 5 that lists 1000 glyph numbers (all 0xFFFF). No glyph is found, and
+                          the reader has to look at 40 x 2000 elements to know it. Made to test that the number
+                          of elements seen for one glyph is bounded; no book needs it.
+
+All are cut from HayateTestSerif.ttf, so they carry the same license (OFL.txt); only
 the family name, the glyph set and the tables below differ.
 
+The fonts are written to a temporary folder first and moved to the output folder at the end.
+A font that is already in the output folder is never overwritten: the script stops before it
+builds anything. Name the fonts to build (color, variable, bitmap, cbdt, hinted, bitmap-dupe,
+cbdt-ihdr, cbdt-depth, cbdt-index, bitmap-png, bitmap-big, cbdt-wide) to build only those; without
+names it builds all twelve.
+
+fontTools 4.61.1 built the fonts in the repository (a rebuild does not give the same bytes:
+fontTools writes the time into `head`; the tests compare pixels, not bytes).
+
 Usage (needs fontTools):
-  python3 -I build_render.py HayateTestSerif.ttf .
+  python3 -I build_render.py HayateTestSerif.ttf OUTDIR [color] [variable] [bitmap] [cbdt] [hinted]
+                          [bitmap-dupe] [cbdt-ihdr] [cbdt-depth] [cbdt-index] [bitmap-png]
+                          [bitmap-big] [cbdt-wide]
 """
 import copy
 import os
+import shutil
+import struct
 import sys
+import tempfile
+import zlib
 
 from fontTools import subset
 from fontTools.colorLib.builder import buildCOLR, buildCPAL
@@ -24,7 +76,30 @@ from fontTools.designspaceLib import (
 from fontTools.ttLib import TTFont
 from fontTools.varLib import build as build_variable
 
-src, outdir = sys.argv[1], sys.argv[2]
+src, final_dir = sys.argv[1], sys.argv[2]
+NAMES = {
+    "color": "HayateTestColor.ttf",
+    "variable": "HayateTestVariable.ttf",
+    "bitmap": "HayateTestBitmap.ttf",
+    "cbdt": "HayateTestCbdt.ttf",
+    "hinted": "HayateTestHinted.ttf",
+    "bitmap-dupe": "HayateTestBitmapDupe.ttf",
+    "cbdt-ihdr": "HayateTestCbdtIhdr.ttf",
+    "cbdt-depth": "HayateTestCbdtDepth8.ttf",
+    "cbdt-index": "HayateTestCbdtIndex.ttf",
+    "bitmap-png": "HayateTestBitmapPng.ttf",
+    "bitmap-big": "HayateTestBitmapBig.ttf",
+    "cbdt-wide": "HayateTestCbdtWide.ttf",
+}
+wanted = sys.argv[3:] or list(NAMES)
+for name in wanted:
+    if name not in NAMES:
+        sys.exit("unknown font: %s (choose from %s)" % (name, ", ".join(NAMES)))
+    target = os.path.join(final_dir, NAMES[name])
+    if os.path.exists(target):
+        sys.exit("%s already exists; refusing to overwrite it" % target)
+# Everything is written here first (including the masters of the variable font).
+outdir = tempfile.mkdtemp(prefix="hayate-fonts-")
 TEXT = "あいう吾輩猫ABCabc0123○★ "
 
 
@@ -125,5 +200,383 @@ def variable():
         os.remove(path)
 
 
-color()
-variable()
+
+def wide_cmap(font, extra):
+    from fontTools.ttLib.tables._c_m_a_p import CmapSubtable
+
+    cmap = font.getBestCmap()
+    wide = CmapSubtable.newSubtable(12)
+    wide.platformID, wide.platEncID, wide.language = 3, 10, 0
+    wide.cmap = dict(cmap)
+    wide.cmap.update(extra)
+    font["cmap"].tables = [wide]
+
+
+def add_empty_glyphs(font, names):
+    from fontTools.ttLib.tables._g_l_y_f import Glyph
+
+    order = font.getGlyphOrder() + list(names)
+    font.setGlyphOrder(order)
+    for name in names:
+        font["glyf"][name] = Glyph()
+        font["hmtx"].metrics[name] = (1000, 0)
+        if "vmtx" in font:
+            font["vmtx"].metrics[name] = (1000, 0)
+    font["maxp"].numGlyphs = len(order)
+
+
+def png(width, height, rgba, claimed=None):
+    """A PNG of one colour. `claimed` is the size the header says (not the size of the pixels)."""
+
+    def chunk(kind, data):
+        body = kind + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
+
+    row = b"\x00" + bytes(rgba) * width
+    claimed_width, claimed_height = claimed or (width, height)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", claimed_width, claimed_height, 8, 6, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(row * height))
+        + chunk(b"IEND", b"")
+    )
+
+
+def png_of(width, height, color_type, depth, row, palette=None, alpha=None):
+    """A PNG whose every row is `row` (the bytes of one row, without the filter byte).
+
+    `color_type` and `depth` are the ones of the PNG header (6 is RGBA, 3 is a palette, 0 is grey,
+    4 is grey with alpha, 2 is RGB). `palette` is a list of (r, g, b), and `alpha` the values of
+    the `tRNS` chunk of a palette.
+    """
+
+    def chunk(kind, data):
+        body = kind + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
+
+    out = b"\x89PNG\r\n\x1a\n"
+    out += chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, depth, color_type, 0, 0, 0))
+    if palette is not None:
+        out += chunk(b"PLTE", b"".join(bytes(c) for c in palette))
+    if alpha is not None:
+        out += chunk(b"tRNS", bytes(alpha))
+    out += chunk(b"IDAT", zlib.compress((b"\x00" + bytes(row)) * height))
+    return out + chunk(b"IEND", b"")
+
+
+def bitmap(dupe=False):
+    from fontTools.ttLib import newTable
+    from fontTools.ttLib.tables.sbixGlyph import Glyph as SbixGlyph
+    from fontTools.ttLib.tables.sbixStrike import Strike
+
+    font = cut(TEXT)
+    names = ["big", "small", "exact"]
+    add_empty_glyphs(font, names)
+    wide_cmap(font, {0x1F600: "big", 0x1F601: "small", 0x1F602: "exact"})
+    images = {
+        1: {"big": png(255, 255, (200, 30, 30, 255)), "small": png(2, 2, (30, 30, 200, 255))},
+        8: {"exact": png(8, 8, (30, 160, 60, 255))},
+    }
+    sbix = newTable("sbix")
+    sbix.version, sbix.flags, sbix.strikes = 1, 1, {}
+    for ppem, glyphs in images.items():
+        strike = Strike(ppem=ppem, resolution=72)
+        for name in font.getGlyphOrder():
+            if dupe and ppem == 1 and name == "small":
+                strike.glyphs[name] = SbixGlyph(
+                    glyphName=name, graphicType="dupe", referenceGlyphName="big"
+                )
+            elif name in glyphs:
+                strike.glyphs[name] = SbixGlyph(
+                    glyphName=name, graphicType="png ", imageData=glyphs[name]
+                )
+            else:
+                strike.glyphs[name] = SbixGlyph(glyphName=name)
+        sbix.strikes[ppem] = strike
+    font["sbix"] = sbix
+    family = "HayateTestBitmapDupe" if dupe else "HayateTestBitmap"
+    rename(font, family)
+    font.save(os.path.join(outdir, family + ".ttf"))
+
+
+def cbdt(family="HayateTestCbdt", claimed=None, depth=32):
+    import io
+
+    font = cut(TEXT)
+    names = ["big", "small"]
+    add_empty_glyphs(font, names)
+    wide_cmap(font, {0x1F600: "big", 0x1F601: "small"})
+    images = {"big": (255, png(255, 255, (200, 30, 30, 255))), "small": (2, png(2, 2, (30, 30, 200, 255), claimed))}
+    order = font.getGlyphOrder()
+    first, last = order.index("big"), order.index("small")
+
+    def metrics(tag):
+        values = dict(ascender=0, descender=0, widthMax=255, caretSlopeNumerator=0,
+                      caretSlopeDenominator=0, caretOffset=0, minOriginSB=0, minAdvanceSB=0,
+                      maxBeforeBL=0, minAfterBL=0, pad1=0, pad2=0)
+        body = "".join('<%s value="%d"/>' % kv for kv in values.items())
+        return '<sbitLineMetrics direction="%s">%s</sbitLineMetrics>' % (tag, body)
+
+    glyph_locs = "".join('<glyphLoc name="%s"/>' % n for n in order[first:last + 1])
+    data = ""
+    for name, (size, image) in images.items():
+        data += (
+            '<cbdt_bitmap_format_17 name="%s"><SmallGlyphMetrics>'
+            '<height value="%d"/><width value="%d"/><BearingX value="0"/><BearingY value="0"/>'
+            '<Advance value="%d"/></SmallGlyphMetrics><rawimagedata>%s</rawimagedata>'
+            "</cbdt_bitmap_format_17>" % (name, size, size, size, image.hex())
+        )
+    # The glyphs between "big" and "small" are only the two of them (they are added in a row).
+    assert last == first + 1
+    xml = (
+        '<ttFont><CBLC><header version="3.0"/><strike index="0"><bitmapSizeTable>'
+        + metrics("hori") + metrics("vert")
+        + '<colorRef value="0"/><startGlyphIndex value="%d"/><endGlyphIndex value="%d"/>' % (first, last)
+        + '<ppemX value="1"/><ppemY value="1"/><bitDepth value="%d"/><flags value="1"/>' % depth
+        + "</bitmapSizeTable>"
+        + '<eblc_index_sub_table_1 imageFormat="17" firstGlyphIndex="%d" lastGlyphIndex="%d">' % (first, last)
+        + glyph_locs + "</eblc_index_sub_table_1></strike></CBLC>"
+        + '<CBDT><header version="3.0"/><strikedata index="0">' + data + "</strikedata></CBDT></ttFont>"
+    )
+    font.importXML(io.StringIO(xml))
+    rename(font, family)
+    font.save(os.path.join(outdir, family + ".ttf"))
+
+
+def sbix_font(family, names, strikes):
+    """A font with an `sbix` table. `strikes` is {ppem: {glyph name: PNG bytes or ("dupe", name)}}."""
+    from fontTools.ttLib import newTable
+    from fontTools.ttLib.tables.sbixGlyph import Glyph as SbixGlyph
+    from fontTools.ttLib.tables.sbixStrike import Strike
+
+    font = cut(TEXT)
+    add_empty_glyphs(font, names)
+    wide_cmap(font, {0x1F600 + n: name for n, name in enumerate(names)})
+    sbix = newTable("sbix")
+    sbix.version, sbix.flags, sbix.strikes = 1, 1, {}
+    for ppem, glyphs in strikes.items():
+        strike = Strike(ppem=ppem, resolution=72)
+        for name in font.getGlyphOrder():
+            value = glyphs.get(name)
+            if isinstance(value, tuple):
+                strike.glyphs[name] = SbixGlyph(
+                    glyphName=name, graphicType="dupe", referenceGlyphName=value[1]
+                )
+            elif value is not None:
+                strike.glyphs[name] = SbixGlyph(
+                    glyphName=name, graphicType="png ", imageData=value
+                )
+            else:
+                strike.glyphs[name] = SbixGlyph(glyphName=name)
+        sbix.strikes[ppem] = strike
+    font["sbix"] = sbix
+    rename(font, family)
+    font.save(os.path.join(outdir, family + ".ttf"))
+
+
+def bitmap_png():
+    """Glyphs of 8 x 8 pixels in PNGs of every kind of pixel, each one colour, at 8 ppem."""
+    pixels = {
+        # name: (colour type, bit depth, one row of 8 pixels, palette, alpha)
+        "rgba8": (6, 8, bytes((200, 30, 30, 255)) * 8, None, None),
+        "rgba16": (6, 16, struct.pack(">4H", 200 * 257, 30 * 257, 30 * 257, 255 * 257) * 8, None, None),
+        "rgb8": (2, 8, bytes((10, 200, 60)) * 8, None, None),
+        "rgb16": (2, 16, struct.pack(">3H", 10 * 257, 200 * 257, 60 * 257) * 8, None, None),
+        "palette8": (3, 8, bytes((1,)) * 8, [(200, 30, 30), (30, 30, 200)], [255, 128]),
+        "palette4": (3, 4, bytes((0x11,)) * 4, [(200, 30, 30), (30, 30, 200)], None),
+        "grey8": (0, 8, bytes((120,)) * 8, None, None),
+        "grey4": (0, 4, bytes((0x88,)) * 4, None, None),
+        "grey16": (0, 16, struct.pack(">H", 120 * 257) * 8, None, None),
+        "grey-alpha8": (4, 8, bytes((90, 200)) * 8, None, None),
+        "grey-alpha16": (4, 16, struct.pack(">2H", 90 * 257, 200 * 257) * 8, None, None),
+    }
+    glyphs = {
+        name: png_of(8, 8, kind, depth, row, palette, alpha)
+        for name, (kind, depth, row, palette, alpha) in pixels.items()
+    }
+    sbix_font("HayateTestBitmapPng", list(pixels), {8: glyphs})
+
+
+def bitmap_big():
+    """Glyphs whose PNGs are as large as the glyph images may be, and larger, at 16 ppem.
+
+    `limit` is 2000 x 2000 pixels (4 Mpx) and `d00` to `d31` are `dupe`s of it. `wide` is 2049 x 8
+    (a side past 2048), `tall` is 8 x 2049, and `huge` is 8192 x 4096 (33 Mpx). All are filled
+    with one colour, so they take a few kilobytes.
+    """
+    def solid(width, height):
+        return png_of(width, height, 6, 8, bytes((200, 30, 30, 255)) * width)
+
+    names = ["limit", "wide", "tall", "huge"] + ["d%02d" % n for n in range(32)]
+    glyphs = {
+        "limit": solid(2000, 2000),
+        "wide": solid(2049, 8),
+        "tall": solid(8, 2049),
+        "huge": solid(8192, 4096),
+    }
+    glyphs.update({"d%02d" % n: ("dupe", "limit") for n in range(32)})
+    sbix_font("HayateTestBitmapBig", names, {16: glyphs})
+
+
+def cbdt_index():
+    """Glyphs in every kind of CBLC index (1 to 5) with the CBDT formats 17, 18 and 19, at 8 ppem.
+
+    Each glyph is a bitmap of 8 x 8 pixels in a colour of its own, with a bearing of (1, 7).
+    Format 17 has small metrics in CBDT, 18 big metrics in CBDT, and 19 has the metrics in the
+    index (so only the indices 2 and 5, which have one set of metrics for all glyphs, hold it).
+    """
+    import io
+
+    # (index format, image format, glyph names). The names are in the order of the glyphs.
+    groups = [
+        (1, 17, ["i1f17a", "i1f17b"]),
+        (1, 18, ["i1f18"]),
+        (2, 19, ["i2f19a", "i2f19b"]),
+        (3, 17, ["i3f17"]),
+        (3, 18, ["i3f18"]),
+        (4, 17, ["i4f17a", "i4f17b"]),
+        (4, 18, ["i4f18"]),
+        (5, 19, ["i5f19a", "i5gap", "i5f19b"]),
+    ]
+    names = [n for _, _, g in groups for n in g]
+    font = cut(TEXT)
+    add_empty_glyphs(font, names)
+    wide_cmap(font, {0x1F610 + n: name for n, name in enumerate(names) if name != "i5gap"})
+    order = font.getGlyphOrder()
+    colour = {}
+    for n, name in enumerate(names):
+        colour[name] = (40 + 17 * n % 200, 220 - 11 * n % 200, 30 + 53 * n % 220, 255)
+    image = {name: png(8, 8, colour[name]) for name in names}
+
+    def metrics(tag):
+        values = dict(ascender=0, descender=0, widthMax=8, caretSlopeNumerator=0,
+                      caretSlopeDenominator=0, caretOffset=0, minOriginSB=0, minAdvanceSB=0,
+                      maxBeforeBL=0, minAfterBL=0, pad1=0, pad2=0)
+        body = "".join('<%s value="%d"/>' % kv for kv in values.items())
+        return '<sbitLineMetrics direction="%s">%s</sbitLineMetrics>' % (tag, body)
+
+    def small():
+        return ('<SmallGlyphMetrics><height value="8"/><width value="8"/><BearingX value="1"/>'
+                '<BearingY value="7"/><Advance value="8"/></SmallGlyphMetrics>')
+
+    def big():
+        return ('<BigGlyphMetrics><height value="8"/><width value="8"/>'
+                '<horiBearingX value="1"/><horiBearingY value="7"/><horiAdvance value="8"/>'
+                '<vertBearingX value="1"/><vertBearingY value="7"/><vertAdvance value="8"/>'
+                "</BigGlyphMetrics>")
+
+    index = ""
+    data = ""
+    for index_format, image_format, group in groups:
+        ids = [order.index(n) for n in group]
+        index += '<eblc_index_sub_table_%d imageFormat="%d" firstGlyphIndex="%d" lastGlyphIndex="%d">' % (
+            index_format, image_format, ids[0], ids[-1])
+        if index_format in (2, 5):
+            size = max(len(image[n]) for n in group) + 4
+            index += '<imageSize value="%d"/>' % size + big()
+        index += "".join('<glyphLoc name="%s"/>' % n for n in group if n != "i5gap")
+        index += "</eblc_index_sub_table_%d>" % index_format
+        for name in group:
+            if name == "i5gap":
+                continue
+            if image_format == 17:
+                data += ('<cbdt_bitmap_format_17 name="%s">%s<rawimagedata>%s</rawimagedata>'
+                         "</cbdt_bitmap_format_17>" % (name, small(), image[name].hex()))
+            elif image_format == 18:
+                data += ('<cbdt_bitmap_format_18 name="%s">%s<rawimagedata>%s</rawimagedata>'
+                         "</cbdt_bitmap_format_18>" % (name, big(), image[name].hex()))
+            else:
+                data += ('<cbdt_bitmap_format_19 name="%s"><rawimagedata>%s</rawimagedata>'
+                         "</cbdt_bitmap_format_19>" % (name, image[name].hex()))
+    first, last = order.index(names[0]), order.index(names[-1])
+    xml = (
+        '<ttFont><CBLC><header version="3.0"/><strike index="0"><bitmapSizeTable>'
+        + metrics("hori") + metrics("vert")
+        + '<colorRef value="0"/><startGlyphIndex value="%d"/><endGlyphIndex value="%d"/>' % (first, last)
+        + '<ppemX value="8"/><ppemY value="8"/><bitDepth value="32"/><flags value="1"/>'
+        + "</bitmapSizeTable>" + index + "</strike></CBLC>"
+        + '<CBDT><header version="3.0"/><strikedata index="0">' + data + "</strikedata></CBDT></ttFont>"
+    )
+    font.importXML(io.StringIO(xml))
+    rename(font, "HayateTestCbdtIndex")
+    font.save(os.path.join(outdir, "HayateTestCbdtIndex.ttf"))
+
+
+def cbdt_wide():
+    """HayateTestCbdt with a `CBLC` of many strikes that cross: every strike points to one array of
+    index subtable records, and only the last record covers the glyphs (in an index format 5 whose
+    list of glyph numbers is long and never holds them)."""
+    import struct
+    from fontTools.ttLib.tables.DefaultTable import DefaultTable
+
+    cbdt("HayateTestCbdtWide")
+    path = os.path.join(outdir, "HayateTestCbdtWide.ttf")
+    font = TTFont(path)
+    strikes, records, ids = 40, 1000, 1000
+    array = 8 + strikes * 48
+    sub = array + records * 8
+    table = struct.pack(">HHI", 3, 0, strikes)
+    for _ in range(strikes):
+        bitmap_size = bytearray(48)
+        struct.pack_into(">II", bitmap_size, 0, array, 0)
+        struct.pack_into(">I", bitmap_size, 8, records)
+        struct.pack_into(">HH", bitmap_size, 40, 0, 0xFFFF)
+        bitmap_size[45], bitmap_size[46] = 8, 32
+        table += bytes(bitmap_size)
+    for i in range(records):
+        last = i + 1 == records
+        table += struct.pack(">HHI", 0, 0xFFFF if last else 0, sub - array if last else 0)
+    table += struct.pack(">HHIIxxxxxxxxI", 5, 17, 0, 4, ids) + b"\xff\xff" * ids
+    raw = DefaultTable("CBLC")
+    raw.data = table
+    font["CBLC"] = raw
+    font.save(path)
+
+
+def hinted():
+    from fontTools.ttLib.tables import ttProgram
+
+    font = cut(TEXT)
+    cmap = font.getBestCmap()
+    glyf = font["glyf"]
+    most = 0
+    for ch in "AB":
+        glyph = glyf[cmap[ord(ch)]]
+        glyph.expand(glyf)
+        points = len(glyph.coordinates)
+        program = ttProgram.Program()
+        # Hinting is vertical only (the smooth mode ignores moves along x): set the y axis,
+        # push the number of every point, then round each one to the grid (MDAP[1]).
+        lines = ["SVTCA[0]", "NPUSHW[ ]", str(points)] + [str(n) for n in range(points)]
+        lines += ["MDAP[1]"] * points
+        program.fromAssembly(lines)
+        glyph.program = program
+        most = max(most, points)
+    maxp = font["maxp"]
+    maxp.maxStackElements = max(maxp.maxStackElements, most + 8)
+    maxp.maxSizeOfInstructions = max(maxp.maxSizeOfInstructions, 2 * most + 16)
+    rename(font, "HayateTestHinted")
+    font.save(os.path.join(outdir, "HayateTestHinted.ttf"))
+
+
+BUILDERS = {
+    "color": color,
+    "variable": variable,
+    "bitmap": bitmap,
+    "cbdt": cbdt,
+    "hinted": hinted,
+    "bitmap-dupe": lambda: bitmap(dupe=True),
+    "cbdt-ihdr": lambda: cbdt("HayateTestCbdtIhdr", claimed=(4000, 4000)),
+    "cbdt-depth": lambda: cbdt("HayateTestCbdtDepth8", depth=8),
+    "cbdt-index": cbdt_index,
+    "bitmap-png": bitmap_png,
+    "bitmap-big": bitmap_big,
+    "cbdt-wide": cbdt_wide,
+}
+try:
+    for name in wanted:
+        BUILDERS[name]()
+    for name in wanted:
+        shutil.move(os.path.join(outdir, NAMES[name]), os.path.join(final_dir, NAMES[name]))
+finally:
+    shutil.rmtree(outdir, ignore_errors=True)

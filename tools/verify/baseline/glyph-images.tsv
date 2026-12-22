@@ -272,3 +272,107 @@ G	HayateTestVariable/400/upright	9	18	900	0	@1	mask 1 9 13x9 ae3bb796e4d7429c
 G	HayateTestVariable/400/upright	9	18	900	0	@2	mask 2 18 26x19 419ed4e65c9dbc4e
 S	2.0	@1	5499e20399f15100
 S	2.0	@2	9e15334931e76203
+G	HayateTestBitmap/400/upright	20	18	400	0	@1	none
+G	HayateTestBitmap/400/upright	20	18	400	0	@2	none
+G	HayateTestBitmap/400/upright	21	18	400	0	@1	color 0 36 36x36 4490dffad44b4285
+G	HayateTestBitmap/400/upright	21	18	400	0	@2	color 0 72 72x72 8a16f40fad1fc16d
+G	HayateTestBitmap/400/upright	21	9	400	0	@1	color 0 18 18x18 dcc46460335ba6d5
+G	HayateTestBitmap/400/upright	21	9	400	0	@2	color 0 36 36x36 4490dffad44b4285
+G	HayateTestBitmap/400/upright	22	18	400	0	@1	color 0 18 18x18 26790f79eb4cd54e
+G	HayateTestBitmap/400/upright	22	18	400	0	@2	color 0 36 36x36 5f642b865984985c
+G	HayateTestBitmap/400/upright	22	9	400	0	@1	color 0 9 9x9 5f33eee0a31eed0e
+G	HayateTestBitmap/400/upright	22	9	400	0	@2	color 0 18 18x18 26790f79eb4cd54e
+S	3.0	@1	0db52c3b19bca5fa
+S	3.0	@2	f4b4ae135107a7cd
+G	HayateTestCbdt/400/upright	20	18	400	0	@1	none
+G	HayateTestCbdt/400/upright	20	18	400	0	@2	none
+G	HayateTestCbdt/400/upright	21	18	400	0	@1	color 0 0 36x36 4490dffad44b4285
+G	HayateTestCbdt/400/upright	21	18	400	0	@2	color 0 0 72x72 8a16f40fad1fc16d
+G	HayateTestCbdt/400/upright	21	45	400	0	@1	color 0 0 90x90 b9481f89226f7464
+G	HayateTestCbdt/400/upright	21	45	400	0	@2	color 0 0 180x180 364c6246a3e78572
+S	4.0	@1	3d2e065afad69088
+S	4.0	@2	9e22cfa3b63a2cfd
+G	HayateTestHinted/400/upright	6	12.375	400	0	@1	mask 0 9 10x9 93d6c8b0eab459f1
+G	HayateTestHinted/400/upright	6	12.375	400	0	@2	mask 0 19 21x19 939976e24d153c69
+G	HayateTestHinted/400/upright	6	14.625	400	0	@1	mask 0 12 13x12 2ed57fc05d78c5e1
+G	HayateTestHinted/400/upright	6	14.625	400	0	@2	mask 0 22 25x22 90ad286877b6999b
+G	HayateTestHinted/400/upright	6	19.125	400	0	@1	mask 0 15 16x15 aefa40ea0ee219da
+G	HayateTestHinted/400/upright	6	19.125	400	0	@2	mask 0 29 32x29 3a8431bf1a02bc65
+G	HayateTestHinted/400/upright	6	25.875	400	0	@1	mask 0 20 22x20 2b447bbb1a50c8ad
+G	HayateTestHinted/400/upright	6	25.875	400	0	@2	mask 0 40 44x40 19befd8ca619f81c
+G	HayateTestHinted/400/upright	7	12.375	400	0	@1	mask 0 9 9x9 e6d80f74808ee044
+G	HayateTestHinted/400/upright	7	12.375	400	0	@2	mask 0 19 18x19 7dff5bb1f56ff140
+G	HayateTestHinted/400/upright	7	14.625	400	0	@1	mask 0 11 11x11 9dee489b7a7dc092
+G	HayateTestHinted/400/upright	7	14.625	400	0	@2	mask 0 22 20x22 925d35a58c3b1b9f
+G	HayateTestHinted/400/upright	7	19.125	400	0	@1	mask 0 14 13x14 b5f93a629ddd314d
+G	HayateTestHinted/400/upright	7	19.125	400	0	@2	mask 1 29 26x29 c0a813bf0ba49ef8
+G	HayateTestHinted/400/upright	7	25.875	400	0	@1	mask 0 20 18x20 1dc28ae9ef5013a3
+G	HayateTestHinted/400/upright	7	25.875	400	0	@2	mask 1 40 35x40 2725f3ca37ae46bf
+S	5.0	@1	ebcac0c0423c9832
+S	5.0	@2	e5ae0f1a94344142
+G	HayateTestCbdtIndex/400/upright	20	13.5	400	0	@1	color 1 11 13x13 aac0dd45ac189e5b
+G	HayateTestCbdtIndex/400/upright	20	13.5	400	0	@2	color 3 23 27x27 7947b39e3f14730e
+G	HayateTestCbdtIndex/400/upright	20	9	400	0	@1	color 1 7 9x9 10d997cb98851b11
+G	HayateTestCbdtIndex/400/upright	20	9	400	0	@2	color 2 15 18x18 f4dc974aea05c79c
+G	HayateTestCbdtIndex/400/upright	21	9	400	0	@1	color 1 7 9x9 3c40e1b2cf648bb9
+G	HayateTestCbdtIndex/400/upright	21	9	400	0	@2	color 2 15 18x18 9aed95180526e322
+G	HayateTestCbdtIndex/400/upright	22	9	400	0	@1	color 1 7 9x9 aeb32af2aa3aeaa2
+G	HayateTestCbdtIndex/400/upright	22	9	400	0	@2	color 2 15 18x18 a7a98b0a06d4e395
+G	HayateTestCbdtIndex/400/upright	23	13.5	400	0	@1	color 1 11 13x13 fa0bcbb99105d2bb
+G	HayateTestCbdtIndex/400/upright	23	13.5	400	0	@2	color 3 23 27x27 db64d64971432c04
+G	HayateTestCbdtIndex/400/upright	23	9	400	0	@1	color 1 7 9x9 0c64be7490a6b714
+G	HayateTestCbdtIndex/400/upright	23	9	400	0	@2	color 2 15 18x18 a07d51ad8f00262b
+G	HayateTestCbdtIndex/400/upright	24	9	400	0	@1	color 1 7 9x9 f0bd11ed6c901f3c
+G	HayateTestCbdtIndex/400/upright	24	9	400	0	@2	color 2 15 18x18 6161ca3543333da6
+G	HayateTestCbdtIndex/400/upright	25	13.5	400	0	@1	color 1 11 13x13 e89b1c7b3a2a024f
+G	HayateTestCbdtIndex/400/upright	25	13.5	400	0	@2	color 3 23 27x27 3ea954ed21fd7c45
+G	HayateTestCbdtIndex/400/upright	25	9	400	0	@1	color 1 7 9x9 de1894d7d7a31158
+G	HayateTestCbdtIndex/400/upright	25	9	400	0	@2	color 2 15 18x18 3cb6d22afa3d17b3
+G	HayateTestCbdtIndex/400/upright	26	9	400	0	@1	color 1 7 9x9 1fc2017698f20102
+G	HayateTestCbdtIndex/400/upright	26	9	400	0	@2	color 2 15 18x18 1374f9d7d892237b
+G	HayateTestCbdtIndex/400/upright	27	9	400	0	@1	color 1 7 9x9 c4a672e38e7d0a0d
+G	HayateTestCbdtIndex/400/upright	27	9	400	0	@2	color 2 15 18x18 ebb4bdfb1833ecad
+G	HayateTestCbdtIndex/400/upright	28	13.5	400	0	@1	color 1 11 13x13 2921009468bbf1dc
+G	HayateTestCbdtIndex/400/upright	28	13.5	400	0	@2	color 3 23 27x27 e3064700ff439d78
+G	HayateTestCbdtIndex/400/upright	28	9	400	0	@1	color 1 7 9x9 7a964616d4a3d09b
+G	HayateTestCbdtIndex/400/upright	28	9	400	0	@2	color 2 15 18x18 e09ecfd3e2d62775
+G	HayateTestCbdtIndex/400/upright	29	9	400	0	@1	color 1 7 9x9 0c340b2e7d3934e5
+G	HayateTestCbdtIndex/400/upright	29	9	400	0	@2	color 2 15 18x18 dcd250abac17ea8b
+G	HayateTestCbdtIndex/400/upright	30	9	400	0	@1	color 1 7 9x9 7502960a53ba260d
+G	HayateTestCbdtIndex/400/upright	30	9	400	0	@2	color 2 15 18x18 c5c8a12d690a3cb4
+G	HayateTestCbdtIndex/400/upright	32	13.5	400	0	@1	color 1 11 13x13 d565b1df72d0b0be
+G	HayateTestCbdtIndex/400/upright	32	13.5	400	0	@2	color 3 23 27x27 3a73d4f870e57cb0
+G	HayateTestCbdtIndex/400/upright	32	9	400	0	@1	color 1 7 9x9 d93ce4c3b6257003
+G	HayateTestCbdtIndex/400/upright	32	9	400	0	@2	color 2 15 18x18 38057850799a29cc
+S	6.0	@1	372c68a426fc6ed2
+S	6.0	@2	2c387bb9caa2fbfe
+G	HayateTestBitmapPng/400/upright	20	9	400	0	@1	color 0 9 9x9 def83ae11fff1869
+G	HayateTestBitmapPng/400/upright	20	9	400	0	@2	color 0 18 18x18 fb6f73211371b1e3
+G	HayateTestBitmapPng/400/upright	21	13.5	400	0	@1	color 0 13 13x13 228c6df3b1e721a0
+G	HayateTestBitmapPng/400/upright	21	13.5	400	0	@2	color 0 27 27x27 945f015980ba4042
+G	HayateTestBitmapPng/400/upright	21	9	400	0	@1	color 0 9 9x9 def83ae11fff1869
+G	HayateTestBitmapPng/400/upright	21	9	400	0	@2	color 0 18 18x18 fb6f73211371b1e3
+G	HayateTestBitmapPng/400/upright	22	9	400	0	@1	color 0 9 9x9 3459e3a06634bfb2
+G	HayateTestBitmapPng/400/upright	22	9	400	0	@2	color 0 18 18x18 98adb8d61e9c5278
+G	HayateTestBitmapPng/400/upright	23	9	400	0	@1	color 0 9 9x9 3459e3a06634bfb2
+G	HayateTestBitmapPng/400/upright	23	9	400	0	@2	color 0 18 18x18 98adb8d61e9c5278
+G	HayateTestBitmapPng/400/upright	24	13.5	400	0	@1	color 0 13 13x13 6b6dd74770aa8dad
+G	HayateTestBitmapPng/400/upright	24	13.5	400	0	@2	color 0 27 27x27 6781f88937847636
+G	HayateTestBitmapPng/400/upright	24	9	400	0	@1	color 0 9 9x9 4fb243d67d2b0ec5
+G	HayateTestBitmapPng/400/upright	24	9	400	0	@2	color 0 18 18x18 102f94e0bc6434f9
+G	HayateTestBitmapPng/400/upright	25	9	400	0	@1	color 0 9 9x9 6e748da2dbf16ded
+G	HayateTestBitmapPng/400/upright	25	9	400	0	@2	color 0 18 18x18 61d0822f164d345f
+G	HayateTestBitmapPng/400/upright	26	9	400	0	@1	color 0 9 9x9 32ef1b5b3aa3e88a
+G	HayateTestBitmapPng/400/upright	26	9	400	0	@2	color 0 18 18x18 b5608ea44fe4d877
+G	HayateTestBitmapPng/400/upright	27	9	400	0	@1	color 0 9 9x9 9a53c142ad2828e0
+G	HayateTestBitmapPng/400/upright	27	9	400	0	@2	color 0 18 18x18 44044da959a9da42
+G	HayateTestBitmapPng/400/upright	28	9	400	0	@1	color 0 9 9x9 32ef1b5b3aa3e88a
+G	HayateTestBitmapPng/400/upright	28	9	400	0	@2	color 0 18 18x18 b5608ea44fe4d877
+G	HayateTestBitmapPng/400/upright	29	9	400	0	@1	color 0 9 9x9 21030eb79bf145cf
+G	HayateTestBitmapPng/400/upright	29	9	400	0	@2	color 0 18 18x18 af41b6434b6ac805
+G	HayateTestBitmapPng/400/upright	30	13.5	400	0	@1	color 0 13 13x13 b233f632802c227f
+G	HayateTestBitmapPng/400/upright	30	13.5	400	0	@2	color 0 27 27x27 a922679e4178c771
+G	HayateTestBitmapPng/400/upright	30	9	400	0	@1	color 0 9 9x9 21030eb79bf145cf
+G	HayateTestBitmapPng/400/upright	30	9	400	0	@2	color 0 18 18x18 af41b6434b6ac805
+S	7.0	@1	7ad20ae0de0a41d3
+S	7.0	@2	635d9be530656b72

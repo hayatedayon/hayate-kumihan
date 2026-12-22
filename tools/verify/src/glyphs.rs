@@ -1,6 +1,6 @@
 //! 字形の画像と、描いた絵の基準。
 //!
-//! テスト用の字体だけで（OS の字体は使わない）、通常の字・合成の斜体・色の字形・可変の字体の太さを
+//! テスト用の字体だけで（OS の字体は使わない）、通常の字・合成の斜体・色の字形・色のビットマップ・命令を持つ字形・可変の字体の太さを
 //! 倍率 1 と 2 で描き、字形の画像（種類・位置・大きさ・画素の hash）と、ページを描いた絵の画素の hash を
 //! 表にする。字形を描く部品を入れ替える変更で、画素が 1 つも変わらないことを確かめる。
 
@@ -17,6 +17,13 @@ const SERIF: &[u8] = include_bytes!("../../../crates/kumihan/tests/fonts/HayateT
 const COLOR: &[u8] = include_bytes!("../../../crates/kumihan/tests/fonts/HayateTestColor.ttf");
 const VARIABLE: &[u8] =
     include_bytes!("../../../crates/kumihan/tests/fonts/HayateTestVariable.ttf");
+const BITMAP: &[u8] = include_bytes!("../../../crates/kumihan/tests/fonts/HayateTestBitmap.ttf");
+const CBDT: &[u8] = include_bytes!("../../../crates/kumihan/tests/fonts/HayateTestCbdt.ttf");
+const CBDT_INDEX: &[u8] =
+    include_bytes!("../../../crates/kumihan/tests/fonts/HayateTestCbdtIndex.ttf");
+const BITMAP_PNG: &[u8] =
+    include_bytes!("../../../crates/kumihan/tests/fonts/HayateTestBitmapPng.ttf");
+const HINTED: &[u8] = include_bytes!("../../../crates/kumihan/tests/fonts/HayateTestHinted.ttf");
 
 /// 字形の種類を 1 ページずつに分けた本の HTML。
 fn pages_html() -> Vec<String> {
@@ -44,13 +51,47 @@ fn pages_html() -> Vec<String> {
         r#"<p style="font-family:HayateTestVariable;font-style:italic;font-weight:300">あ吾輩猫ABC</p>"#,
     );
     pages.push(variable);
+    // 色のビットマップ（sbix）。1 つ目は大きすぎて描かれない（`none`）、あとの 2 つは描かれる。
+    pages.push(
+        r#"<p style="font-family:HayateTestBitmap">&#x1F600;&#x1F601;&#x1F602;</p>
+<p style="font-family:HayateTestBitmap;font-size:8px">&#x1F601;&#x1F602;</p>"#
+            .to_string(),
+    );
+    // 色のビットマップ（CBLC・CBDT）。
+    pages.push(
+        r#"<p style="font-family:HayateTestCbdt">&#x1F600;&#x1F601;</p>
+<p style="font-family:HayateTestCbdt;font-size:40px">&#x1F601;</p>"#
+            .to_string(),
+    );
+    // 命令を持つ字形。ヒンティングで輪郭が変わる大きさをいくつか並べる。
+    pages.push(
+        r#"<p style="font-family:HayateTestHinted;font-size:11px">AB</p>
+<p style="font-family:HayateTestHinted;font-size:13px">AB</p>
+<p style="font-family:HayateTestHinted;font-size:17px">AB</p>
+<p style="font-family:HayateTestHinted;font-size:23px">AB</p>"#
+            .to_string(),
+    );
+    // 色のビットマップ（CBLC の索引の形式 1〜5、CBDT の形式 17・18・19）。
+    pages.push(
+        r#"<p style="font-family:HayateTestCbdtIndex;font-size:8px">&#x1F610;&#x1F611;&#x1F612;&#x1F613;&#x1F614;&#x1F615;&#x1F616;&#x1F617;&#x1F618;&#x1F619;&#x1F61A;&#x1F61C;</p>
+<p style="font-family:HayateTestCbdtIndex;font-size:12px">&#x1F610;&#x1F613;&#x1F615;&#x1F618;&#x1F61C;</p>"#
+            .to_string(),
+    );
+    // 色のビットマップ（sbix）の PNG の画素の種類（8・16 ビットの色、パレット、灰、灰と透明度）。
+    pages.push(
+        r#"<p style="font-family:HayateTestBitmapPng;font-size:8px">&#x1F600;&#x1F601;&#x1F602;&#x1F603;&#x1F604;&#x1F605;&#x1F606;&#x1F607;&#x1F608;&#x1F609;&#x1F60A;</p>
+<p style="font-family:HayateTestBitmapPng;font-size:12px">&#x1F601;&#x1F604;&#x1F60A;</p>"#
+            .to_string(),
+    );
     pages
 }
 
 /// 表の本文。先頭は書式の行。
 pub(crate) fn render_glyph_images() -> Result<String, String> {
     let mut engine = Engine::builder().system_fonts(false).build();
-    for font in [SERIF, COLOR, VARIABLE] {
+    for font in [
+        SERIF, COLOR, VARIABLE, BITMAP, CBDT, CBDT_INDEX, BITMAP_PNG, HINTED,
+    ] {
         engine
             .load_user_font_bytes(font)
             .map_err(|e| format!("字体を読めない: {e:?}"))?;

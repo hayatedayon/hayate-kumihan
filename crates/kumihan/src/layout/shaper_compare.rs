@@ -1,7 +1,8 @@
 //! 整形の新旧を突き合わせる道具（テスト専用）。
 //!
 //! 同じ文字列・同じ字体の一覧を、旧（今の整形）と新（作っている整形）で整形し、字形ごとに
-//! （字体の面、字形の番号、前進幅のビット、文字の位置と長さ、旗）を比べて、最初に違う所を出す。
+//! （字体の面、字形の番号、前進幅のビット、文字と、その位置と長さ、縦組みで回すか、旗）を比べて、
+//! 最初に違う所を出す。
 //! 入力は `corpus` が持つ。文字の種類の見本を、太さ・傾き・幅・縦横・機能の組み合わせで回す。
 //!
 //! 新の整形はまだ無いので、いまは「同じ整形を 2 度」と「わざと入れた違い」で、道具が違いを見つけることを
@@ -24,6 +25,10 @@ pub(super) struct GlyphRecord {
     pub(super) flags: u32,
     pub(super) font_size_bits: u32,
     pub(super) weight: u16,
+    /// 字形の元の文字。
+    pub(super) ch: char,
+    /// 縦組みの `“”` を 90 度回して描くか。
+    pub(super) turned: bool,
 }
 
 /// 整形の結果を、比べる欄にする。
@@ -39,6 +44,8 @@ pub(super) fn records(fs: &FontSystem, glyphs: &[Glyph]) -> Vec<GlyphRecord> {
             flags: g.flags.bits(),
             font_size_bits: g.font_size.to_bits(),
             weight: g.weight.0,
+            ch: g.ch,
+            turned: g.turned,
         })
         .collect()
 }
@@ -127,6 +134,12 @@ pub(super) fn first_difference(
         }
         if a.weight != b.weight {
             return found("weight", a.weight.to_string(), b.weight.to_string());
+        }
+        if a.ch != b.ch {
+            return found("ch", format!("{:?}", a.ch), format!("{:?}", b.ch));
+        }
+        if a.turned != b.turned {
+            return found("turned", a.turned.to_string(), b.turned.to_string());
         }
     }
     (old.len() != new.len()).then(|| FirstDifference {
@@ -292,11 +305,16 @@ mod tests {
     use super::*;
     use crate::layout::shaper::Shaper;
 
+    /// テスト用の字体だけを持つ字体の一覧（OS の字体は使わない）。総称の家族（serif・sans-serif・
+    /// monospace）は、テスト用の字体に向ける。
     fn engine_fonts() -> FontSystem {
-        let mut fs = FontSystem::new();
-        fs.db_mut()
-            .load_font_data(include_bytes!("../../tests/fonts/HayateTestSerif.ttf").to_vec());
-        fs
+        let mut db = cosmic_text::fontdb::Database::new();
+        crate::test_faces::install(&mut db);
+        db.load_font_data(include_bytes!("../../tests/fonts/HayateTestSerif.ttf").to_vec());
+        db.set_serif_family("HayateTestSerif");
+        db.set_sans_serif_family("HayateTestSerif");
+        db.set_monospace_family("HayateTestSerif");
+        crate::fonts::new_font_system("ja".to_string(), db)
     }
 
     /// 今の整形で、入力の字形を比べる欄にする。
@@ -314,7 +332,9 @@ mod tests {
         records(fs, &glyphs)
     }
 
-    /// 一部の入力だけを使う（全部だと時間がかかるので、分類ごとに先頭の組み合わせを何件か）。
+    /// 一部の入力だけを使う（全部だと時間がかかるので、分類ごとに 11 件おきに取る）。入力は分類ごとに
+    /// 144 件（太さ 4 × 傾き 2 × 幅 3 × 縦横 2 × 機能 3）で、11 は 144 と互いに素なので、傾きと幅と
+    /// 縦横の組が偏らずに入る。
     fn some_inputs() -> Vec<Input> {
         let mut taken: BTreeMap<&str, usize> = BTreeMap::new();
         corpus()
@@ -322,9 +342,89 @@ mod tests {
             .filter(|input| {
                 let n = taken.entry(input.class).or_insert(0);
                 *n += 1;
-                *n % 37 == 1
+                *n % 11 == 1
             })
             .collect()
+    }
+
+    #[test]
+    fn the_chosen_inputs_have_every_axis_together() {
+        let inputs = some_inputs();
+        let has = |f: &dyn Fn(&Input) -> bool| inputs.iter().any(f);
+        assert!(has(&|i| i.italic && i.stretch < 100.0));
+        assert!(has(&|i| i.italic && i.stretch > 100.0));
+        assert!(has(&|i| !i.italic && i.stretch < 100.0 && i.vertical));
+        assert!(has(&|i| i.vertical && !i.features.is_empty()));
+        assert!(has(&|i| i.weight == 900 && i.italic));
+        for class in SCRIPT_SAMPLES.iter().map(|(class, _)| class) {
+            assert!(has(&|i| i.class == *class), "{class}");
+        }
+    }
+
+    /// `records` は、整形の結果の字形の欄を全部写す（写し忘れがあれば、ここで落ちる）。
+    #[test]
+    fn records_copies_every_compared_field() {
+        let fs = engine_fonts();
+        let id = fs.db().faces().next().expect("面がある").id;
+        let glyph = Glyph {
+            font_id: id,
+            glyph_id: 7,
+            font_size: 18.5,
+            weight: cosmic_text::fontdb::Weight(700),
+            flags: cosmic_text::CacheKeyFlags::FAKE_ITALIC,
+            advance: 9.25,
+            color: [1, 2, 3, 4],
+            deco: None,
+            char_offset: 11,
+            char_len: 2,
+            ch: '“',
+            annotation: false,
+            turned: true,
+            effects: None,
+            z_index: 0,
+        };
+        let got = records(&fs, std::slice::from_ref(&glyph));
+        assert_eq!(got.len(), 1);
+        let r = &got[0];
+        assert_eq!(r.glyph_id, 7);
+        assert_eq!(r.advance_bits, 9.25f32.to_bits());
+        assert_eq!(r.char_offset, 11);
+        assert_eq!(r.char_len, 2);
+        assert_eq!(r.flags, cosmic_text::CacheKeyFlags::FAKE_ITALIC.bits());
+        assert_eq!(r.font_size_bits, 18.5f32.to_bits());
+        assert_eq!(r.weight, 700);
+        assert_eq!(r.ch, '“');
+        assert!(r.turned);
+        assert!(r.face.contains('/'));
+        // 欄を 1 つずつ変えた字形は、records のあとでも、その欄で違うと分かる。
+        let differs = |edit: &dyn Fn(&mut Glyph)| {
+            let mut other = glyph.clone();
+            edit(&mut other);
+            first_difference(&got, &records(&fs, &[other])).map(|d| d.field)
+        };
+        assert_eq!(differs(&|g| g.glyph_id = 8), Some("glyph_id"));
+        assert_eq!(differs(&|g| g.advance = 9.5), Some("advance"));
+        assert_eq!(differs(&|g| g.char_offset = 12), Some("char_offset"));
+        assert_eq!(differs(&|g| g.char_len = 3), Some("char_len"));
+        assert_eq!(
+            differs(&|g| g.flags = cosmic_text::CacheKeyFlags::empty()),
+            Some("flags")
+        );
+        assert_eq!(differs(&|g| g.font_size = 19.0), Some("font_size"));
+        assert_eq!(
+            differs(&|g| g.weight = cosmic_text::fontdb::Weight(400)),
+            Some("weight")
+        );
+        assert_eq!(differs(&|g| g.ch = '”'), Some("ch"));
+        assert_eq!(differs(&|g| g.turned = false), Some("turned"));
+        // Only the face (the font id) changed: the labels of two faces differ, so does the record.
+        let other_face = fs
+            .db()
+            .faces()
+            .map(|face| face.id)
+            .find(|other| *other != id && face_label(&fs, *other) != r.face)
+            .expect("a second face with its own label");
+        assert_eq!(differs(&|g| g.font_id = other_face), Some("face"));
     }
 
     #[test]
@@ -411,6 +511,8 @@ mod tests {
             field(plant(&|g| g.font_size_bits ^= 1)),
             Some((5, "font_size"))
         );
+        assert_eq!(field(plant(&|g| g.ch = '?')), Some((5, "ch")));
+        assert_eq!(field(plant(&|g| g.turned = !g.turned)), Some((5, "turned")));
         // いちばん前の違いを返す（後ろにも違いがあっても）。
         let mut two = base.clone();
         two[2].glyph_id ^= 1;

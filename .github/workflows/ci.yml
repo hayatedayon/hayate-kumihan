@@ -61,6 +61,27 @@ jobs:
       - name: clippy with every feature
         run: cargo clippy -p hayate-kumihan --all-features --all-targets --locked -- -D warnings
 
+      # fuzz の的はワークスペースの外にあり、自分の `Cargo.lock` を持つ。本体の依存が変わったあとに
+      # 作り直し忘れると、手元で fuzz を作ったときに lock が書き換わるので、ここで気づく。
+      - name: Lock file of the fuzz targets
+        run: cargo metadata --locked --format-version 1 --manifest-path crates/kumihan/fuzz/Cargo.toml > /dev/null
+
+      # `--locked` は、lock が自分の `Cargo.toml` と合うことしか見ない。描画に関わる依存が、本体の lock と
+      # 違う版で fuzz されていないことは、ここで比べる。
+      - name: Versions of the fuzz targets and the crate
+        run: |
+          set -eu
+          for name in swash skrifa read-fonts zeno image png cosmic-text tiny-skia; do
+            a=$(grep -A1 "^name = \"$name\"$" Cargo.lock | grep '^version' | sort)
+            b=$(grep -A1 "^name = \"$name\"$" crates/kumihan/fuzz/Cargo.lock | grep '^version' | sort)
+            if [ "$a" != "$b" ]; then
+              echo "$name differs between Cargo.lock and crates/kumihan/fuzz/Cargo.lock" >&2
+              echo "$a" >&2
+              echo "$b" >&2
+              exit 1
+            fi
+          done
+
   # 最低の Rust の版 (1.96) で、ビルドとテストが通ること。
   test:
     name: Test (Rust 1.96)
@@ -166,7 +187,9 @@ jobs:
       - name: Library tests (default features)
         run: cargo test -p hayate-kumihan --locked
 
-      - name: Baseline of the synthetic books
+      # この試験は、組版の基準（表示リスト）のほかに、字形の画像の基準（字形の画素と、ページの絵の
+      # 画素の hash）も比べる。Windows と macOS でも画素が同じであることを、ここで確かめる。
+      - name: Baseline of the synthetic books and of the glyph images
         run: cargo test -p hayate-kumihan-verify --locked
 
   # feature を 1 つずつ有効にしてもビルドが通ることと、公開の API の一覧が今の API と合っていること。
