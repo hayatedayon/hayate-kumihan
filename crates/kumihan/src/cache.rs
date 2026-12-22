@@ -54,8 +54,9 @@ use crate::{Color, LayoutSettings, NonLinear, PageSide, WritingMode};
 /// not valid are dropped instead of resetting the earlier one. To 11 when the
 /// fonts that stand in for Han characters a font lacks began to follow the main
 /// part of the language of the system (`ja-JP` now gets the Japanese forms), and
-/// to be the Japanese forms when no language is known, so that pages made with
-/// other fonts are not read.
+/// to be the Japanese forms when no language is known, and to follow the
+/// language of the book and [`LayoutSettings::default_language`] before that of
+/// the system, so that pages made with other fonts are not read.
 pub const PAGINATION_CACHE_VERSION: u32 = 11;
 
 /// FNV-1a over 64 bits, fed through explicit methods.
@@ -221,6 +222,12 @@ pub fn book_cache_key(book: &Book) -> u64 {
     }
     h.str(&book.css);
     h.bool(book.vertical);
+    // 本の言語が決める漢字の字体の地域。言語の札そのものでなく決めた地域を書くので、同じ地域に
+    // なる札どうしは鍵が同じになる。決められない本（言語なしを含む）は何も書かず、前の鍵のまま。
+    if let Some(han) = book.metadata.han_form() {
+        h.str("han-form");
+        h.u8(han.code());
+    }
     // Walk the images by href: a `HashMap` has no stable order.
     let hrefs: Vec<&str> = book.image_hrefs().collect();
     h.usize(hrefs.len());
@@ -266,6 +273,7 @@ pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
         background_color,
         override_css_color,
         non_linear,
+        default_language: _,
         font_size_cap,
     } = &rounded;
     let mut h = KeyWriter::new();
@@ -317,6 +325,12 @@ pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
     if let Some(cap) = font_size_cap {
         h.str("font-size-cap");
         h.f32(*cap);
+    }
+    // Written only when the language decides a form of Han characters, so a cache made
+    // without it stays valid and two tags of one form share a key.
+    if let Some(han) = rounded.default_han() {
+        h.str("default-han-form");
+        h.u8(han.code());
     }
     h.finish()
 }
@@ -709,6 +723,11 @@ mod tests {
             14_557_509_925_811_883_733,
         );
         add(
+            "default_language",
+            &|s| s.default_language = Some("ko-KR".to_string()),
+            16_522_413_501_449_942_553,
+        );
+        add(
             "every_field",
             &|s| {
                 s.page_width = 1000.0;
@@ -733,10 +752,85 @@ mod tests {
                 s.override_css_color = true;
                 s.non_linear = NonLinear::InFlow;
                 s.font_size_cap = Some(900.0);
+                s.default_language = Some("ko".to_string());
             },
-            5_841_098_154_600_433_430,
+            15_537_413_735_821_662_712,
         );
         cases
+    }
+
+    /// The key holds the form of Han characters a language decides, not the tag: tags of one form
+    /// share a key, and a tag that decides none is the same as no tag.
+    #[test]
+    fn the_default_language_is_in_the_key_as_the_form_it_decides() {
+        let key = |tag: Option<&str>| {
+            let mut s = earlier_default_settings();
+            s.default_language = tag.map(str::to_string);
+            settings_cache_key(&s)
+        };
+        assert_eq!(key(Some("ko")), key(Some("ko-KR")));
+        assert_eq!(key(Some("zh-CN")), key(Some("zh-Hans")));
+        assert_eq!(key(Some("zh_TW.Big5")), key(Some("zh-Hant")));
+        assert_ne!(key(Some("ja")), key(Some("ko")));
+        assert_ne!(key(Some("zh-TW")), key(Some("zh-HK")));
+        assert_ne!(key(Some("ja")), key(None));
+        // No tag, an unknown language and text that is not a tag leave the key as it was.
+        for tag in ["en-US", "", "xx", "\u{0}", "not a tag"] {
+            assert_eq!(key(Some(tag)), key(None), "{tag:?}");
+        }
+    }
+
+    /// The language of the book is in the key as the form it decides, read by the one function
+    /// layout uses: `language`, then each of `languages`, the first that decides.
+    #[test]
+    fn the_language_of_the_book_is_in_the_key_as_the_form_it_decides() {
+        let key = |language: Option<&str>, languages: &[&str]| {
+            let mut book = Book::default();
+            book.metadata.language = language.map(str::to_string);
+            book.metadata.languages = languages.iter().map(|s| (*s).to_string()).collect();
+            book_cache_key(&book)
+        };
+        let none = key(None, &[]);
+        assert_eq!(none, BOOK_KEY_OF_AN_EMPTY_BOOK);
+        for (a, b) in [
+            (key(Some("ko"), &[]), key(Some("ko-KR"), &[])),
+            (key(Some("en"), &["en", "ko"]), key(Some("ko"), &[])),
+            (key(None, &["ja"]), key(Some("ja-JP"), &[])),
+        ] {
+            assert_eq!(a, b);
+            assert_ne!(a, none);
+        }
+        assert_ne!(key(Some("ja"), &[]), key(Some("ko"), &[]));
+        // The first that decides wins: `ja` before `ko`.
+        assert_eq!(key(Some("ja"), &["ko"]), key(Some("ja"), &[]));
+        for tag in ["en-US", "", "xx"] {
+            assert_eq!(key(Some(tag), &[]), none, "{tag:?}");
+        }
+    }
+
+    /// The five forms of Han characters give five keys, all different from each other and from
+    /// the key of a language that decides none, for the settings and for the book alike.
+    #[test]
+    fn each_of_the_five_forms_has_its_own_key() {
+        let tags = ["ja", "ko", "zh-CN", "zh-TW", "zh-HK"];
+        let settings_key = |tag: Option<&str>| {
+            let mut s = earlier_default_settings();
+            s.default_language = tag.map(str::to_string);
+            settings_cache_key(&s)
+        };
+        let book_key = |tag: Option<&str>| {
+            let mut book = Book::default();
+            book.metadata.language = tag.map(str::to_string);
+            book_cache_key(&book)
+        };
+        for key in [&settings_key as &dyn Fn(Option<&str>) -> u64, &book_key] {
+            let mut seen = vec![key(None)];
+            for tag in tags {
+                let k = key(Some(tag));
+                assert!(!seen.contains(&k), "{tag} shares a key");
+                seen.push(k);
+            }
+        }
     }
 
     #[test]

@@ -35,6 +35,8 @@ use crate::{FontAlias, LayoutSettings, PageSide, WritingMode};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[cfg(test)]
+pub(crate) mod book_language_tests;
 mod image_decode;
 mod math;
 mod native_shaper;
@@ -7694,8 +7696,11 @@ fn layout_chapters_inner(
         .filter_map(|&i| book.chapters.get(i))
         .map(|c| text_chars(&c.xhtml))
         .fold(0, usize::saturating_add);
+    // 漢字の代わりの字体は、本の言語、設定の既定の言語、OS の言語の順で決める。
+    let han = book.metadata.han_form().or_else(|| settings.default_han());
     let mut shaper = Shaper::new(fs)
         .with_own_fonts(font_aliases)
+        .with_han(han)
         .with_chapter_chars(chapter_chars);
     let mut image_cache: HashMap<String, Option<ImageHandle>> = HashMap::new();
     let mut bg_cache: HashMap<String, Option<ImageHandle>> = HashMap::new();

@@ -1605,6 +1605,12 @@ mod tests {
         assert_eq!(book.toc[1].chapter_index, Some(1));
         assert!(book.cover.is_some());
         assert_eq!(book.images.len(), 1);
+        // 本の言語（`ja`）が、漢字の代わりの字体を選ぶところまで届く。
+        assert_eq!(book.metadata.language.as_deref(), Some("ja"));
+        crate::layout::book_language_tests::assert_metadata_reaches_layout(
+            &book,
+            crate::font_order::HanForm::Ja,
+        );
     }
 
     #[test]

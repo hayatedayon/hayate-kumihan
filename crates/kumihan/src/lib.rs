@@ -469,6 +469,41 @@ pub struct LayoutSettings {
     /// the cache key, so changing it never reuses pages laid out
     /// under the other value.
     pub non_linear: NonLinear,
+    /// The language assumed for a book that does not state one.
+    ///
+    /// It decides which font draws the Han characters that the font named by
+    /// `font_family` does not have: the Japanese, Korean, Simplified Chinese,
+    /// Traditional Chinese or Hong Kong form. A font that has every CJK glyph,
+    /// such as `Noto Serif CJK JP`, is used as it is, so the page may look the
+    /// same for any value. Kana and Hangul are not affected.
+    ///
+    /// The form is decided by the first of these that decides one: the
+    /// language of the book, this field, the language of the operating system,
+    /// and then Japanese. The language of the book is `book.metadata.language`,
+    /// then the first 16 of `book.metadata.languages`.
+    ///
+    /// Give a BCP 47 tag such as `ja`, `ko`, `zh-Hans` or `zh-TW`. A value
+    /// like `zh_TW.UTF-8` is read too. `None`, the default, leaves it to the
+    /// language of the book and of the operating system. A language that
+    /// decides no form, such as `en`, is skipped like an absent one, and so is
+    /// text that is not a tag.
+    ///
+    /// To change the language of a book, set `book.metadata.language` before
+    /// the book is given to [`Engine::session`]. The `language` of
+    /// [`speech::SsmlOptions`] has the opposite priority: the option wins over
+    /// the book.
+    ///
+    /// The language of the operating system is not seen when system fonts are
+    /// turned off (`system_fonts(false)`), so set this field there to get
+    /// anything but Japanese.
+    ///
+    /// The `lang` attributes inside a chapter, `<html lang>` included, are not
+    /// read yet.
+    ///
+    /// The cache key holds the form this field decides, not the tag: `zh-CN`
+    /// and `zh-Hans` share a key, and a value that decides no form is the same
+    /// as `None`.
+    pub default_language: Option<String>,
     /// The page size a font size is capped by, when it is not the page itself.
     /// A scroll lays out on a strip 2M px long on one axis; without this, the
     /// cap would be 2M px and a single glyph could ask for gigabytes.
@@ -637,6 +672,7 @@ impl Default for LayoutSettings {
             background_color: None,
             override_css_color: false,
             non_linear: NonLinear::OutOfFlow,
+            default_language: None,
             font_size_cap: None,
         }
     }
@@ -647,6 +683,7 @@ const MIN_PAGE_SIDE: f32 = 64.0;
 const MAX_PAGE_SIDE: f32 = 16384.0;
 const MIN_FONT_SIZE: f32 = 4.0;
 const MAX_FONT_FAMILY_BYTES: usize = 1024;
+const MAX_LANGUAGE_BYTES: usize = 1024;
 
 fn invalid_setting(field: &'static str, rule: &'static str) -> Error {
     Error::new(ErrorKind::InvalidInput, format!("{field} {rule}"))
@@ -663,7 +700,7 @@ impl LayoutSettings {
     /// [`ErrorKind::InvalidInput`] error, as is a size that is zero or
     /// negative (`page_width`, `page_height`, `font_size`, `ruby_scale`,
     /// `line_pitch`, `max_line_length`), a negative margin, and a
-    /// `font_family` longer than 1,024 bytes.
+    /// `font_family` or `default_language` longer than 1,024 bytes.
     ///
     /// # Ranges
     ///
@@ -717,6 +754,7 @@ impl LayoutSettings {
             background_color: _,
             override_css_color: _,
             non_linear: _,
+            default_language,
             font_size_cap: _,
         } = self;
         let positive = |name: &'static str, v: f32| -> Result<()> {
@@ -759,6 +797,15 @@ impl LayoutSettings {
         if font_family.len() > MAX_FONT_FAMILY_BYTES {
             return Err(invalid_setting(
                 "font_family",
+                "must be at most 1,024 bytes long",
+            ));
+        }
+        if default_language
+            .as_ref()
+            .is_some_and(|tag| tag.len() > MAX_LANGUAGE_BYTES)
+        {
+            return Err(invalid_setting(
+                "default_language",
                 "must be at most 1,024 bytes long",
             ));
         }
@@ -806,6 +853,13 @@ impl LayoutSettings {
     pub(crate) fn checked(&self) -> Result<LayoutSettings> {
         self.validate()?;
         Ok(self.rounded())
+    }
+
+    /// The form of Han characters `default_language` decides, if it does.
+    pub(crate) fn default_han(&self) -> Option<crate::font_order::HanForm> {
+        self.default_language
+            .as_deref()
+            .and_then(crate::font_order::HanForm::of_language)
     }
 
     /// The largest font size and line pitch a style may ask for: the larger

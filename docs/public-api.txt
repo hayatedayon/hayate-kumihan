@@ -149,7 +149,7 @@ ImagePlacement | struct [non_exhaustive] | { rect: Rect, image: ImageHandle, met
 Layout | struct [non_exhaustive] | { pages: Vec<Page>, warnings: Vec<LayoutWarning> ..private }
     traits: Clone, Debug
     .font_environment_key:fn(self: &Self) -> FontEnvironmentKey
-LayoutSettings | struct [non_exhaustive] | { page_width: f32, page_height: f32, margin: f32, margin_top: Option<f32>, margin_right: Option<f32>, margin_bottom: Option<f32>, margin_left: Option<f32>, gutter: f32, page_side: PageSide, max_line_length: Option<f32>, font_size: f32, font_family: String, line_pitch: Option<f32>, ruby_scale: f32, ruby_visible: bool, letter_spacing: f32, writing_mode: Option<WritingMode>, text_color: Option<Color>, background_color: Option<Color>, override_css_color: bool, non_linear: NonLinear ..private }
+LayoutSettings | struct [non_exhaustive] | { page_width: f32, page_height: f32, margin: f32, margin_top: Option<f32>, margin_right: Option<f32>, margin_bottom: Option<f32>, margin_left: Option<f32>, gutter: f32, page_side: PageSide, max_line_length: Option<f32>, font_size: f32, font_family: String, line_pitch: Option<f32>, ruby_scale: f32, ruby_visible: bool, letter_spacing: f32, writing_mode: Option<WritingMode>, text_color: Option<Color>, background_color: Option<Color>, override_css_color: bool, non_linear: NonLinear, default_language: Option<String> ..private }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     .validate:fn(self: &Self) -> Result<()>
 LayoutWarning | struct [non_exhaustive] | { kind: LayoutWarningKind, chapter_index: Option<usize>, message: String }

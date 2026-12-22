@@ -74,6 +74,8 @@ pub(super) struct Spec<'a> {
     pub(super) features: &'a [([u8; 4], u32)],
     /// 本の字体の印（総当たりで選ばない家族）。
     pub(super) extra_forbidden: &'a [&'a str],
+    /// 漢字の代わりの字体を選ぶ地域。
+    pub(super) han: crate::font_order::HanForm,
 }
 
 /// 1 つの語が作ってよい字形の数（語の字数に比例する上限）。字体が 1 字に何百もの字形を作らせても
@@ -424,6 +426,7 @@ impl NativeShaper {
     ) -> crate::font_order::Order {
         fs.candidates(
             spec.extra_forbidden,
+            spec.han,
             &Request {
                 family: spec.family,
                 weight: spec.weight,
@@ -1595,6 +1598,7 @@ mod tests {
             style: fontdb::Style::Normal,
             features: &[],
             extra_forbidden: &[],
+            han: crate::font_order::HanForm::DEFAULT,
         };
         let word = "\u{64b}\u{ad}\u{301}";
         let (glyphs, missing) = super::shape_with_face(&face, word, 0, word.len(), true, &spec);
@@ -1639,6 +1643,7 @@ mod tests {
             style: fontdb::Style::Normal,
             features: &[],
             extra_forbidden: &[],
+            han: crate::font_order::HanForm::DEFAULT,
         }
     }
 

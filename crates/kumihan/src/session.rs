@@ -135,6 +135,24 @@ impl std::fmt::Debug for BookSession {
     }
 }
 
+/// 「この章は表示できません」を載せた、1 章だけの本。文が日本語なので、言語は日本語にする。
+/// 言語を持たないと、設定の既定の言語や OS の言語（韓国語の OS なら韓国語の字体）で組まれる。
+fn unavailable_notice(book: &Book) -> Book {
+    let mut notice = Book {
+        vertical: book.vertical,
+        page_progression: book.page_progression,
+        chapters: vec![Chapter {
+            href: "unavailable.xhtml".to_string(),
+            xhtml: "<html><body><p>この章は表示できません。</p></body></html>".to_string(),
+            linear: true,
+            ..Default::default()
+        }],
+        ..Book::default()
+    };
+    notice.metadata.language = Some("ja".to_string());
+    notice
+}
+
 /// Worker count for whole-book layout: automatic mode caps
 /// at 4 (cold-worker cost and per-worker font caches grow
 /// with the count), an explicit cap is honoured up to 8, and
@@ -649,17 +667,7 @@ impl BookSession {
         chapter_index: usize,
         settings: &LayoutSettings,
     ) -> Vec<Page> {
-        let notice = Book {
-            vertical: book.vertical,
-            page_progression: book.page_progression,
-            chapters: vec![Chapter {
-                href: "unavailable.xhtml".to_string(),
-                xhtml: "<html><body><p>この章は表示できません。</p></body></html>".to_string(),
-                linear: true,
-                ..Default::default()
-            }],
-            ..Book::default()
-        };
+        let notice = unavailable_notice(book);
         let laid_out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut state = self.fonts.lock();
             let state = &mut *state;
@@ -1046,6 +1054,27 @@ fn register_book_font(
 
 #[cfg(test)]
 mod tests {
+    /// 表示できない章の知らせは、日本語の文なので、設定の既定の言語や OS の言語に関わらず日本語の字体で組む。
+    #[test]
+    fn the_unavailable_notice_is_laid_out_in_japanese() {
+        use crate::font_order::{HanForm, Os};
+        use crate::layout::book_language_tests::{expected_family, first_han_family};
+        let notice = unavailable_notice(&Book::default());
+        for os in [Os::Unix, Os::Windows, Os::Macos] {
+            for (locale, default) in [
+                ("ko", Some("ko")),
+                ("zh-CN", Some("zh-TW")),
+                ("zh-CN", None),
+            ] {
+                assert_eq!(
+                    first_han_family(&notice, os, locale, default),
+                    expected_family(os, HanForm::Ja),
+                    "{os:?} {locale} {default:?}"
+                );
+            }
+        }
+    }
+
     use super::*;
     use crate::book::fault;
     use crate::fuzz_tests::engine_without_fonts;
