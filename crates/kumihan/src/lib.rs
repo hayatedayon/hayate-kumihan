@@ -163,6 +163,8 @@ mod emphasis_tests;
 mod epub;
 mod error;
 pub mod fixed_layout;
+#[allow(dead_code)]
+mod font_order;
 #[cfg(test)]
 mod font_size_tests;
 pub mod fonts;
@@ -895,9 +897,9 @@ impl EngineBuilder {
     /// Build the engine.
     pub fn build(self) -> Engine {
         let (locale, db) = if self.system_fonts {
-            cosmic_text::FontSystem::new().into_locale_and_db()
+            fonts::system_locale_and_db()
         } else {
-            ("en-US".to_string(), cosmic_text::fontdb::Database::new())
+            ("en-US".to_string(), fontdb::Database::new())
         };
         let system = fonts::new_font_system(locale, db);
         // `mut` is only needed by the test-font registration below.
@@ -990,9 +992,7 @@ impl Engine {
             let ids = state
                 .system
                 .db_mut()
-                .load_font_source(cosmic_text::fontdb::Source::Binary(std::sync::Arc::new(
-                    sfnt,
-                )));
+                .load_font_source(fontdb::Source::Binary(std::sync::Arc::new(sfnt)));
             // 面を足したときだけ、作業者の写しを古くする。
             if !ids.is_empty() {
                 state.generation += 1;
@@ -4678,7 +4678,7 @@ mod layout_tests {
 
     #[test]
     fn missing_glyphs_become_replacement_not_blank() {
-        // Symbols/emoji fall back to system fonts via cosmic-text;
+        // Symbols/emoji fall back to system fonts;
         // characters no font has (here a noncharacter) must not
         // become blank .notdef gaps.
         let engine = Engine::new();
@@ -7170,7 +7170,7 @@ mod coverage_tests {
     }
 
     /// With no font at all, layout returns an error and no pages
-    /// (cosmic-text itself panics with "no default font found").
+    /// (the shaper has no face to use).
     #[test]
     fn no_fonts_is_an_error_not_a_panic() {
         let book = book_with("<p>本文</p>", "");

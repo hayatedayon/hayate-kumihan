@@ -225,7 +225,7 @@ Every Monday at 09:00 JST Dependabot opens one pull request per ecosystem (Cargo
 - 移行の手引きと CHANGELOG を読み（このライブラリが使う機能に関わる破壊的変更だけでよい）、`Cargo.toml` の範囲を直して `cargo update -p <crate>` で上げます。 / Read the migration guide and changelog (only the breaking changes that touch what the library uses), then edit the range in `Cargo.toml` and run `cargo update -p <crate>`.
 - 「チェック」のコマンドを通し、組版の結果が変わるおそれがあるものは、確認用の CLI で見本を描いて見比べます。 / Pass the commands in “Checks,” and for anything that may change the typesetting result, draw a sample with the checking CLI and compare.
 - 直せない・直すのが大きすぎるときは、上げずに戻し、理由をコミットのメッセージに書きます。 / If it cannot be fixed cheaply, revert it and write the reason in the commit message.
-- `zip`・`quick-xml`・`cosmic-text`・`tiny-skia`・`image` はワークスペースの `[workspace.dependencies]` にあり、複数のクレートが共有します。上げるときは、全クレートでビルドとテストを通します。 / `zip`, `quick-xml`, `cosmic-text`, `tiny-skia` and `image` are in `[workspace.dependencies]` and shared by several crates; when you upgrade one, build and test every crate.
+- `zip`・`quick-xml`・`tiny-skia`・`image` はワークスペースの `[workspace.dependencies]` にあり、複数のクレートが共有します。上げるときは、全クレートでビルドとテストを通します。 / `zip`, `quick-xml`, `tiny-skia` and `image` are in `[workspace.dependencies]` and shared by several crates; when you upgrade one, build and test every crate.
 
 新しい依存を足すときは、`cargo deny check` を通し、`deny.toml` のライセンスの許可を広げません。
 ライセンスの許可が要る依存は、足す前に相談してください。

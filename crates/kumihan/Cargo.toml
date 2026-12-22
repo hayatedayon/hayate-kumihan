@@ -47,10 +47,14 @@ regex = ["dep:regex"]
 # feature だけが入れる。
 zip = { workspace = true, optional = true }
 quick-xml = { workspace = true, optional = true }
-cosmic-text.workspace = true
+fontdb.workspace = true
+sys-locale.workspace = true
 swash.workspace = true
 skrifa.workspace = true
 unicode-script.workspace = true
+harfrust.workspace = true
+unicode-linebreak.workspace = true
+unicode-bidi.workspace = true
 image.workspace = true
 # `raster-images` は、SVG の `<image>` が JPEG・PNG・GIF・WebP を描くために要る。
 # 外すと SVG の中のラスタ画像は、`data:` のものも含めて何も描かれない（`gif`・`image-webp`・

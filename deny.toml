@@ -8,7 +8,7 @@ all-features = true
 
 [advisories]
 # 保守されていないクレートは、このワークスペースが直接頼るものだけ知らせる。間接の
-# もの（例: cosmic-text 経由の ttf-parser）はここからは置き換えられない。脆弱性は
+# もの（例: fontdb 経由の ttf-parser）はここからは置き換えられない。脆弱性は
 # すべてのクレートについて知らせる。
 unmaintained = "workspace"
 ignore = []

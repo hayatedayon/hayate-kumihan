@@ -31,7 +31,7 @@ python3 -I build_quotes.py sub.ttf .
 
 ## Glyph-image test fonts
 
-`HayateTestColor.ttf`, `HayateTestVariable.ttf`, `HayateTestBitmap.ttf`, `HayateTestCbdt.ttf`, `HayateTestHinted.ttf`, the three fonts of the kinds of index and PNG that a colour bitmap font holds, `HayateTestCbdtWide.ttf`, and the three fonts built to be refused (below) are small fonts for the tests and the baseline of glyph images (`tools/verify`, `glyph-images.tsv`). All are cut from `HayateTestSerif.ttf`, so they carry the same license (`OFL.txt`).
+`HayateTestColor.ttf`, `HayateTestVariable.ttf`, `HayateTestBitmap.ttf`, `HayateTestCbdt.ttf`, `HayateTestHinted.ttf`, the three fonts of the kinds of index and PNG that a colour bitmap font holds, `HayateTestCbdtWide.ttf`, `HayateTestCff.otf`, `HayateTestCollection.ttc` and the three fonts built to be refused (below) are small fonts for the tests and the baseline of glyph images (`tools/verify`, `glyph-images.tsv`). All are cut from `HayateTestSerif.ttf`, so they carry the same license (`OFL.txt`).
 
 - `HayateTestColor.ttf`: U+1F600 is a colour glyph (COLR version 0: a red circle under a translucent blue star, one CPAL palette). The glyphs of the other characters are the plain outlines of the test font.
 - `HayateTestVariable.ttf`: has a `wght` axis from 100 to 900 (default 400). The glyph outlines widen and flatten as the weight goes up, so a different weight draws different pixels.
@@ -43,12 +43,14 @@ python3 -I build_quotes.py sub.ttf .
 - `HayateTestBitmapPng.ttf`: one glyph of 8 x 8 pixels for each kind of PNG pixel a bitmap font may hold: RGBA, RGB and grey with alpha at 8 and 16 bits, a palette of 8 and 4 bits (with a transparent entry), and grey of 4, 8 and 16 bits (an `sbix` strike of 8 ppem).
 - `HayateTestBitmapBig.ttf`: an `sbix` strike of 16 ppem with PNGs at the largest size a glyph may have (2000 x 2000 pixels, 4 Mpx), PNGs past it (a side of 2049 pixels, and 8192 x 4096), and 32 glyphs that are `dupe`s of the first one. The tests check that a glyph past the limit is refused before it is decoded and that the PNG many glyphs share is decoded once. All are filled with one colour, so the font is small.
 - `HayateTestCbdtWide.ttf`: a `CBLC` of 40 strikes that all point to one array of 1000 index subtable records, of which only the last covers the glyphs (all but 0), in an index format 5 that lists 1000 glyph numbers (all 0xFFFF). No glyph is found, and the reader has to look at 40 x 2000 elements to know it. The test counts the elements seen for one glyph; no book needs this font.
+- `HayateTestCff.otf`: the outlines of the test font as CFF (cubic) charstrings, in an OpenType font with no TrueType tables.
+- `HayateTestCollection.ttc`: two faces in one collection, `HayateTestCollA` (the test outlines) and `HayateTestCollB` (the same glyphs, 1.25 times wider and 0.8 times as tall), so that the second face of a collection is drawn.
 
 The seeds of the fuzz target `shape_text` (`crates/kumihan/fuzz/seeds/shape_text/`) each hold a copy of one of these fonts (or of the font of a test of the shaper), after four bytes and before the text, so they are under the same license (`OFL.txt`, in this folder). The name records for the copyright and the license (0, 13 and 14) are kept in every font here, and so in the seeds.
 
-`build_render.py` writes the fonts to a temporary folder and moves them into the output folder at the end. It never overwrites a font that is already there: it stops before it builds anything. Name the fonts to build (`color`, `variable`, `bitmap`, `cbdt`, `hinted`, `bitmap-dupe`, `cbdt-ihdr`, `cbdt-depth`, `cbdt-index`, `bitmap-png`, `bitmap-big`, `cbdt-wide`), or none for all twelve. The fonts in this folder were built with fontTools 4.61.1; a rebuild does not give the same bytes (fontTools writes the time into `head`), and the tests compare pixels, not bytes.
+`build_render.py` writes the fonts to a temporary folder and moves them into the output folder at the end. It never overwrites a font that is already there: it stops before it builds anything. Name the fonts to build (`color`, `variable`, `bitmap`, `cbdt`, `hinted`, `bitmap-dupe`, `cbdt-ihdr`, `cbdt-depth`, `cbdt-index`, `bitmap-png`, `bitmap-big`, `cbdt-wide`, `cff`, `collection`), or none for all fourteen. The fonts in this folder were built with fontTools 4.61.1; a rebuild does not give the same bytes (fontTools writes the time into `head`), and the tests compare pixels, not bytes.
 
 ```sh
 python3 -I build_render.py HayateTestSerif.ttf OUTDIR [color] [variable] [bitmap] [cbdt] [hinted] \
-    [bitmap-dupe] [cbdt-ihdr] [cbdt-depth] [cbdt-index] [bitmap-png] [bitmap-big] [cbdt-wide]
+    [bitmap-dupe] [cbdt-ihdr] [cbdt-depth] [cbdt-index] [bitmap-png] [bitmap-big] [cbdt-wide] [cff] [collection]
 ```

@@ -2,8 +2,9 @@
 
 use super::{charge_decoded_bytes, MAX_IMAGE_ALLOC, MAX_IMAGE_DIMENSION};
 use crate::display::DecodedImage;
+use crate::fonts::FontSystem;
 use crate::FontAlias;
-use cosmic_text::{Family, FontSystem};
+use fontdb::Family;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -538,7 +539,7 @@ pub(super) fn build_svg_font_db(
     bold: bool,
     italic: bool,
 ) -> Arc<SvgFontDb> {
-    use cosmic_text::fontdb::Source as Src;
+    use fontdb::Source as Src;
     use resvg::usvg::fontdb::Source as Dst;
     let mut db = resvg::usvg::fontdb::Database::new();
     // Resolve generic keywords to their target family; named
@@ -563,7 +564,7 @@ pub(super) fn build_svg_font_db(
             }
         }
     }
-    let face_key = |face: &cosmic_text::fontdb::FaceInfo| match &face.source {
+    let face_key = |face: &fontdb::FaceInfo| match &face.source {
         Src::File(path) | Src::SharedFile(path, _) => format!("file:{}", path.display()),
         Src::Binary(arc) => format!("bin:{:p}", Arc::as_ptr(arc)),
     };
@@ -582,7 +583,7 @@ pub(super) fn build_svg_font_db(
             .faces()
             .filter(|face| {
                 face.weight.0 <= 500
-                    && face.style == cosmic_text::fontdb::Style::Normal
+                    && face.style == fontdb::Style::Normal
                     && face.families.iter().any(|(name, _)| {
                         let name = name.to_ascii_lowercase();
                         name.ends_with("cjk jp")
@@ -620,7 +621,7 @@ pub(super) fn build_svg_font_db(
             if face.weight.0 >= 600 && !bold {
                 continue;
             }
-            if face.style != cosmic_text::fontdb::Style::Normal && !italic {
+            if face.style != fontdb::Style::Normal && !italic {
                 continue;
             }
             let named = face
@@ -638,17 +639,10 @@ pub(super) fn build_svg_font_db(
             Src::Binary(arc) => Dst::Binary(arc.clone()),
             // SharedFile (mmap) instead of File: usvg's resolver
             // copies File sources wholesale on load, which for a
-            // 26 MiB CJK collection is the RSS spike. System font
-            // files are local trusted input, and fontdb itself
-            // mmaps them under its memmap feature.
-            Src::File(path) => std::fs::File::open(path)
-                .and_then(|file| {
-                    // SAFETY: same contract as fontdb's own mmap
-                    // loading of system fonts; the file is a local
-                    // font, not book-controlled content.
-                    unsafe { memmap2::Mmap::map(&file) }
-                })
-                .map(|mmap| Dst::SharedFile(path.clone(), Arc::new(mmap)))
+            // 26 MiB CJK collection is the RSS spike. The mapping is the
+            // one the glyph path uses (`fonts::map_font_file`).
+            Src::File(path) => crate::fonts::map_font_file(path)
+                .map(|data| Dst::SharedFile(path.clone(), data))
                 .unwrap_or_else(|_| Dst::File(path.clone())),
             Src::SharedFile(path, arc) => Dst::SharedFile(path.clone(), arc.clone()),
         };

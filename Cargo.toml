@@ -13,8 +13,12 @@ rust-version = "1.96"
 [workspace.dependencies]
 zip = { version = "9", default-features = false, features = ["deflate", "deflate64"] }
 quick-xml = "0.42"
-cosmic-text = "0.19"
-# 字形の画像を描く。cosmic-text が使うのと同じ版・同じ feature を直接使う。版は `Cargo.lock` で
+# 字体の一覧（面の名前・太さ・傾き・幅と、システムの字体の探し方）。システムの字体の中身は、
+# fontdb の mmap でなく、`fonts/system.rs` の 1 つの関数が読み込む。
+fontdb = "0.23"
+# 組版の言語（ロケール）。
+sys-locale = "0.3"
+# 字形の画像を描く。版は `Cargo.lock` で
 # 0.2.10 に固定する（指定は `=` にしない。使う側の依存の木に、これより新しい 0.2 系を求める
 # クレートが入ったときに、解決できなくなるため）。使う側が別の版を選んで画素がずれたときは、
 # `tools/verify` の字形の画像の基準（画素の hash）の比べで気づける。
@@ -22,8 +26,13 @@ swash = { version = "0.2.10", default-features = false, features = ["std", "rend
 # 字体の軸・文字表・色のビットマップの大きさを読む。swash が依存する skrifa は、swash の指定
 # （`>= 0.31.1, <= 0.44`）の幅のうち、この指定が 0.44 に決める。
 skrifa = { version = "0.44", default-features = false, features = ["std"] }
-# cosmic-text の `Fallback` の型に出てくるので、同じ版を直接使う。
+# 文字の書記体系（字体の候補の順を選ぶ）。
 unicode-script = "0.5"
+# 整形に使う。harfrust は、`usvg` が使うのと同じ版にして木に 2 つの版を持たない。
+harfrust = "0.16.2"
+unicode-linebreak = "0.1.5"
+# 右から左の並べ替え。
+unicode-bidi = { version = "0.3.18", default-features = false, features = ["hardcoded-data"] }
 tiny-skia = "0.12"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 

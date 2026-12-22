@@ -1,14 +1,14 @@
-//! 文字列を cosmic-text で整形して、字形（`Glyph`）の列にする `Shaper`。
+//! 文字列を整形して、字形（`Glyph`）の列にする `Shaper`。
 
+use super::native_shaper::RawGlyph;
 use super::{
     resolve_font_alias_entry, resolve_transform, tighten_yakumono, FamilyChoice, Glyph, GlyphDeco,
     Item, RunStyle,
 };
 use crate::display::DisplayEffects;
+use crate::fonts::FontSystem;
 use crate::FontAlias;
-use cosmic_text::{
-    Attrs, Buffer, Family, FontFeatures, FontSystem, Metrics, Shaping, Style, Weight,
-};
+use fontdb::{Family, Stretch, Style, Weight};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -17,8 +17,6 @@ type BookWeight = (u16, Option<(u16, u16)>);
 
 pub(super) struct Shaper<'a> {
     pub(super) fs: &'a mut FontSystem,
-    /// 再利用する整形バッファ。再帰呼び出し時は一時的に取り出して戻す。
-    buffer: Option<Buffer>,
     /// 字体の名前（小文字）が、字体の一覧にあるか。
     installed: HashMap<String, bool>,
     /// システムや利用者の字体の面があるか。無いと、代わりの字体を探しても何も見つからない（本の字体は
@@ -29,6 +27,8 @@ pub(super) struct Shaper<'a> {
     own: Vec<FontAlias>,
     /// 本の字体の内部の家族名ごとの、字体が持つ太さと、可変の字体の `wght` 軸の範囲。
     book_weights: HashMap<String, Option<BookWeight>>,
+    /// 整形の状態。
+    native: super::native_shaper::NativeShaper,
 }
 
 impl<'a> Shaper<'a> {
@@ -39,16 +39,16 @@ impl<'a> Shaper<'a> {
             .any(|face| !crate::fonts::is_book_face(face));
         Self {
             fs,
-            buffer: None,
             installed: HashMap::new(),
             has_other_fonts,
             own: Vec::new(),
             book_weights: HashMap::new(),
+            native: super::native_shaper::NativeShaper,
         }
     }
 
-    /// 本の字体の面を引く太さ。cosmic-text は、名指しの面を、要求の太さが面の太さと同じか、可変の字体の軸の
-    /// 範囲に入るときしか選ばないので、面が持つ太さ（可変なら要求を軸の範囲に収めた太さ）で引く。
+    /// 本の字体の面を引く太さ。名指しの面は、要求の太さが面の太さと同じか、可変の字体の軸の
+    /// 範囲に入るときしか選ばれないので、面が持つ太さ（可変なら要求を軸の範囲に収めた太さ）で引く。
     /// どの面を使うか（CSS の照合と、太字を任せるか）は、これより前に決めてある。
     fn book_weight(&mut self, name: &str, requested: u16) -> u16 {
         if !self.book_weights.contains_key(name) {
@@ -77,7 +77,7 @@ impl<'a> Shaper<'a> {
 
     /// 面が、太字を出せないシステムや利用者の字体か。本の字体と、可変で軸が 700 を含む字体は、
     /// 太字を出せる。それ以外は、字体が持つ太さが 600 未満のとき。
-    fn face_is_thin(&mut self, id: cosmic_text::fontdb::ID) -> bool {
+    fn face_is_thin(&mut self, id: fontdb::ID) -> bool {
         let Some(face) = self.fs.db().face(id) else {
             return false;
         };
@@ -123,7 +123,7 @@ impl<'a> Shaper<'a> {
 
     /// `font-family` の先頭から見て、使える最初の字体か総称。先頭の字体が無いときは、
     /// 後ろの字体のうち、ある字体か総称（`monospace` など）を使う。どれも無ければ先頭のまま
-    /// にして、あとは cosmic-text の代替に任せる。
+    /// にして、あとは代わりの字体の探し方に任せる。
     ///
     /// システムや利用者の字体が 1 つも無いときは、代わりの字体が見つからないので、本の最初の字体に向ける
     /// （総称の `serif` などと、見つからない名前も）。総称の `monospace` を引く道は、データベースの
@@ -215,8 +215,8 @@ impl Shaper<'_> {
             }
             return out;
         }
-        // U+001C〜U+001E・U+0085・U+2028・U+2029 は、cosmic-text が段落の区切りとして扱い、
-        // 区切りをはさんで左右の向きが混ざると表明に当たって落ちる。
+        // U+001C〜U+001E・U+0085・U+2028・U+2029 は、向きを決める規則で段落の区切りになる。
+        // 組版では区切りでなく空白として組む（もとの組み方を変えない）。
         // 1 文字を 1 文字（空白）に置き換えるので、文字の位置は変わらない。
         const SEPARATORS: [char; 6] = [
             '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}', '\u{2029}',
@@ -227,19 +227,6 @@ impl Shaper<'_> {
             separators_replaced.as_str()
         } else {
             text
-        };
-        let mut buffer = match self.buffer.take() {
-            Some(mut buf) => {
-                buf.set_metrics(Metrics::new(size, size));
-                buf
-            }
-            None => {
-                // `Buffer::new` shapes an empty text with the default font, which
-                // does not exist when only books' fonts are registered.
-                let mut buf = Buffer::new_empty(Metrics::new(size, size));
-                buf.set_size(None, None);
-                buf
-            }
         };
         // 本の字体の面を引く太さと、システムや利用者の字体に任せる場合。
         let chosen = self.usable_family(style);
@@ -273,35 +260,24 @@ impl Shaper<'_> {
             (None, FamilyChoice::SansSerif) => Family::SansSerif,
             _ => Family::Monospace,
         };
-        let mut attrs = Attrs::new()
-            .family(family)
-            .weight(Weight(weight))
-            .style(if style.italic {
-                Style::Italic
-            } else {
-                Style::Normal
-            });
-        {
-            let mut features = FontFeatures::new();
-            if vertical {
-                features.enable(cosmic_text::FeatureTag::new(b"vert"));
-            }
-            for (tag, value) in &style.font_features {
-                if tag.len() == 4 {
-                    let mut bytes = [0u8; 4];
-                    bytes.copy_from_slice(tag.as_bytes());
-                    if *value == 0 {
-                        features.disable(cosmic_text::FeatureTag::new(&bytes));
-                    } else {
-                        features.enable(cosmic_text::FeatureTag::new(&bytes));
-                    }
-                }
-            }
-            attrs = attrs.font_features(features);
+        let style_of = if style.italic {
+            Style::Italic
+        } else {
+            Style::Normal
+        };
+        let mut features: Vec<([u8; 4], u32)> = Vec::new();
+        if vertical {
+            features.push((*b"vert", 1));
         }
-        if (style.font_stretch - 100.0).abs() > 0.5 {
-            use cosmic_text::fontdb::Stretch;
-            let stretch = match style.font_stretch {
+        for (tag, value) in &style.font_features {
+            if tag.len() == 4 {
+                let mut bytes = [0u8; 4];
+                bytes.copy_from_slice(tag.as_bytes());
+                features.push((bytes, u32::from(*value != 0)));
+            }
+        }
+        let stretch = if (style.font_stretch - 100.0).abs() > 0.5 {
+            match style.font_stretch {
                 x if x < 62.5 => Stretch::UltraCondensed,
                 x if x < 75.0 => Stretch::ExtraCondensed,
                 x if x < 87.5 => Stretch::Condensed,
@@ -311,12 +287,20 @@ impl Shaper<'_> {
                 x if x < 150.0 => Stretch::Expanded,
                 x if x < 200.0 => Stretch::ExtraExpanded,
                 _ => Stretch::UltraExpanded,
-            };
-            attrs = attrs.stretch(stretch);
-        }
-        buffer.set_text(text, &attrs, Shaping::Advanced, None);
-        let _ = &attrs;
-        buffer.shape_until_scroll(self.fs, false);
+            }
+        } else {
+            Stretch::Normal
+        };
+        let spec = super::native_shaper::Spec {
+            size,
+            family,
+            weight: Weight(weight),
+            stretch,
+            style: style_of,
+            features: &features,
+            extra_forbidden: &[crate::fonts::BOOK_FAMILY_MARKER],
+        };
+        let raw: Vec<RawGlyph> = self.native.shape_line(self.fs, text, &spec);
         // Byte offset -> char index map, built once: counting
         // chars per glyph made shaping quadratic in run length.
         // ASCII のみの区間はバイト位置と文字位置が一致するため表を作らない。
@@ -363,46 +347,30 @@ impl Shaper<'_> {
             baseline_shift: style.baseline_shift,
         };
         let deco: Option<Arc<GlyphDeco>> = (!deco.is_default()).then(|| Arc::new(deco));
-        // Glyph ranges are byte offsets within their own buffer line (the
-        // text is cut at every newline), not within `text`. Rebase them
-        // before indexing `text`, and snap to character boundaries so a
-        // range from the shaper can never split a character.
-        let mut line_starts = Vec::with_capacity(buffer.lines.len());
-        let mut line_start = 0usize;
-        for line in &buffer.lines {
-            line_starts.push(line_start);
-            line_start += line.text().len() + line.ending().as_str().len();
-        }
+        // Snap to character boundaries so a range from the shaper can never split a character.
         let mut glyphs = Vec::with_capacity(if is_ascii { text.len() } else { char_map.len() });
-        for run in buffer.layout_runs() {
-            let line_base = line_starts.get(run.line_i).copied().unwrap_or(0);
-            for g in run.glyphs {
-                let start = text.floor_char_boundary((line_base + g.start).min(text.len()));
-                let end = text
-                    .ceil_char_boundary((line_base + g.end).min(text.len()))
-                    .max(start);
-                let ch = text[start..end].chars().next().unwrap_or('\u{fffd}');
-                glyphs.push(Glyph {
-                    char_offset: u32::try_from(base_offset + char_at(start)).unwrap_or(u32::MAX),
-                    char_len: u16::try_from((char_at(end) - char_at(start)).max(1))
-                        .unwrap_or(u16::MAX),
-                    font_id: g.font_id,
-                    glyph_id: g.glyph_id,
-                    font_size: g.font_size,
-                    weight: g.font_weight,
-                    flags: g.cache_key_flags,
-                    advance: if g.w > 0.0 { g.w } else { size },
-                    color: style.color,
-                    deco: deco.clone(),
-                    ch,
-                    annotation: style.annotation,
-                    turned: false,
-                    effects: effects.clone(),
-                    z_index: style.z_index,
-                });
-            }
+        for g in &raw {
+            let start = text.floor_char_boundary(g.start.min(text.len()));
+            let end = text.ceil_char_boundary(g.end.min(text.len())).max(start);
+            let ch = text[start..end].chars().next().unwrap_or('\u{fffd}');
+            glyphs.push(Glyph {
+                char_offset: u32::try_from(base_offset + char_at(start)).unwrap_or(u32::MAX),
+                char_len: u16::try_from((char_at(end) - char_at(start)).max(1)).unwrap_or(u16::MAX),
+                font_id: g.font_id,
+                glyph_id: g.glyph_id,
+                font_size: g.font_size,
+                weight: g.font_weight,
+                flags: g.cache_key_flags,
+                advance: if g.w > 0.0 { g.w } else { size },
+                color: style.color,
+                deco: deco.clone(),
+                ch,
+                annotation: style.annotation,
+                turned: false,
+                effects: effects.clone(),
+                z_index: style.z_index,
+            });
         }
-        self.buffer = Some(buffer);
         // 太字をシステムや利用者の字体に任せたとき、任せた先に太字が無い（選ばれた面の太さが 600 未満）か、
         // その字体に無い字は、本の字体にあればその字で組む（本の字体は、代わりの字体の探し方からは
         // 使えないので、ここで本の字体を引き直す）。
@@ -414,7 +382,7 @@ impl Shaper<'_> {
             // 一続きの組み直しは、圏点も付けるので、`emphasis` は元のまま。字ごとの引き直しは字だけ。
             let mut again_style = book_style.clone();
             book_style.emphasis = false;
-            let mut thin_faces: HashMap<cosmic_text::fontdb::ID, bool> = HashMap::new();
+            let mut thin_faces: HashMap<fontdb::ID, bool> = HashMap::new();
             let mut is_thin = |this: &mut Self, g: &Glyph| -> bool {
                 if g.ch.is_whitespace() || g.glyph_id == 0 {
                     return false;
@@ -476,7 +444,7 @@ impl Shaper<'_> {
         }
         // Missing glyphs (.notdef) would render as blank gaps;
         // substitute U+FFFD so the reader sees something is there.
-        // Fallback itself is cosmic-text/fontdb's job: symbols and
+        // Fallback itself is the font order's job: symbols and
         // monochrome emoji come from system fallback fonts, colour
         // emoji fonts render as silhouettes through the mask path.
         if text != "\u{fffd}"
@@ -559,7 +527,7 @@ impl Shaper<'_> {
     }
 
     /// 字体が `ch` に当てる字形の番号（`vert` などの置き換えより前の、文字表の字形）。
-    fn cmap_glyph(&mut self, font_id: cosmic_text::fontdb::ID, ch: char) -> Option<u16> {
+    fn cmap_glyph(&mut self, font_id: fontdb::ID, ch: char) -> Option<u16> {
         crate::fonts::cmap_glyph_of(self.fs, font_id, ch)
     }
 
@@ -624,7 +592,7 @@ impl Shaper<'_> {
 
 /// 縦中横が 1 マスに収まらないときに縮めて組み直す大きさ。縮めるほどの幅でない、または求めた大きさが
 /// 0・無限・非数になる（字形の幅が無限になる字体）ときは `None` で、組み直さない。大きさ 0 で組むと
-/// cosmic-text が異常終了する。
+/// 整形が異常終了する。
 fn tcy_fitted_size(size: f32, total: f32) -> Option<f32> {
     // 非数との比べは偽になるので、`total` が非数でも組み直さない。
     let fitted = (total > size).then(|| size * size / total)?;

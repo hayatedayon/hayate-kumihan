@@ -7,7 +7,7 @@
 //!
 //! 一覧の並びは固定で、同じ一覧からは同じ順に面の番号が付く。
 
-use cosmic_text::fontdb::{Database, Family, Language, Source, Stretch, Style, Weight, ID};
+use fontdb::{Database, Family, Language, Source, Stretch, Style, Weight, ID};
 use std::sync::Arc;
 
 /// 面の元にするテスト用の字体。
@@ -162,7 +162,7 @@ pub(crate) fn install(db: &mut Database) -> Vec<ID> {
 }
 
 /// 合成の面だけを持つ字体の一覧と、その上の `FontSystem`（ロケールを渡す）。
-pub(crate) fn font_system(locale: &str) -> (cosmic_text::FontSystem, Vec<ID>) {
+pub(crate) fn font_system(locale: &str) -> (crate::fonts::FontSystem, Vec<ID>) {
     let mut db = Database::new();
     let ids = install(&mut db);
     (crate::fonts::new_font_system(locale.to_string(), db), ids)

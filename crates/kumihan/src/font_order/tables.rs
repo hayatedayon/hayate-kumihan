@@ -1,0 +1,275 @@
+//! OS ごとの、代わりの字体の名前の表。もとは cosmic-text 0.19 の表をそのまま写したデータで、3 つとも常に
+//! コンパイルする（どの表を使うかだけを `cfg` で選ぶので、Linux の CI で 3 つとも検査できる）。
+
+use unicode_script::Script;
+
+/// unix の表。
+pub(crate) mod unix {
+    use super::Script;
+
+    // Fallbacks to use after any script specific fallbacks
+    pub(crate) fn common_fallback() -> &'static [&'static str] {
+        //TODO: abstract style (sans/serif/monospaced)
+        &[
+            /* Sans-serif fallbacks */
+            "Noto Sans",
+            /* More sans-serif fallbacks */
+            "DejaVu Sans",
+            "FreeSans",
+            /* Mono fallbacks */
+            "Noto Sans Mono",
+            "DejaVu Sans Mono",
+            "FreeMono",
+            /* Symbols fallbacks */
+            "Noto Sans Symbols",
+            "Noto Sans Symbols2",
+            /* Emoji fallbacks*/
+            "Noto Color Emoji",
+            //TODO: Add CJK script here for doublewides?
+        ]
+    }
+
+    // Fallbacks to never use
+    pub(crate) fn forbidden_fallback() -> &'static [&'static str] {
+        &[]
+    }
+
+    fn han_unification(locale: &str) -> &'static [&'static str] {
+        match locale {
+            // Japan
+            "ja" => &["Noto Sans CJK JP"],
+            // Korea
+            "ko" => &["Noto Sans CJK KR"],
+            // Hong Kong
+            "zh-HK" => &["Noto Sans CJK HK"],
+            // Taiwan
+            "zh-TW" => &["Noto Sans CJK TC"],
+            // Simplified Chinese is the default (also catches "zh-CN" for China)
+            _ => &["Noto Sans CJK SC"],
+        }
+    }
+
+    // Fallbacks to use per script
+    pub(crate) fn script_fallback(script: Script, locale: &str) -> &'static [&'static str] {
+        //TODO: abstract style (sans/serif/monospaced)
+        match script {
+            Script::Adlam => &["Noto Sans Adlam", "Noto Sans Adlam Unjoined"],
+            Script::Arabic => &["Noto Sans Arabic"],
+            Script::Armenian => &["Noto Sans Armenian"],
+            Script::Bengali => &["Noto Sans Bengali"],
+            Script::Bopomofo => han_unification(locale),
+            //TODO: DejaVu Sans would typically be selected for braille characters,
+            // but this breaks alignment when used alongside monospaced text.
+            // By requesting the use of FreeMono first, this issue can be avoided.
+            Script::Braille => &["FreeMono"],
+            Script::Buhid => &["Noto Sans Buhid"],
+            Script::Chakma => &["Noto Sans Chakma"],
+            Script::Cherokee => &["Noto Sans Cherokee"],
+            Script::Deseret => &["Noto Sans Deseret"],
+            Script::Devanagari => &["Noto Sans Devanagari"],
+            Script::Ethiopic => &["Noto Sans Ethiopic"],
+            Script::Georgian => &["Noto Sans Georgian"],
+            Script::Gothic => &["Noto Sans Gothic"],
+            Script::Grantha => &["Noto Sans Grantha"],
+            Script::Gujarati => &["Noto Sans Gujarati"],
+            Script::Gurmukhi => &["Noto Sans Gurmukhi"],
+            Script::Han => han_unification(locale),
+            Script::Hangul => han_unification("ko"),
+            Script::Hanunoo => &["Noto Sans Hanunoo"],
+            Script::Hebrew => &["Noto Sans Hebrew"],
+            Script::Hiragana => han_unification("ja"),
+            Script::Javanese => &["Noto Sans Javanese"],
+            Script::Kannada => &["Noto Sans Kannada"],
+            Script::Katakana => han_unification("ja"),
+            Script::Khmer => &["Noto Sans Khmer"],
+            Script::Lao => &["Noto Sans Lao"],
+            Script::Malayalam => &["Noto Sans Malayalam"],
+            Script::Mongolian => &["Noto Sans Mongolian"],
+            Script::Myanmar => &["Noto Sans Myanmar"],
+            Script::Oriya => &["Noto Sans Oriya"],
+            Script::Runic => &["Noto Sans Runic"],
+            Script::Sinhala => &["Noto Sans Sinhala"],
+            Script::Syriac => &["Noto Sans Syriac"],
+            Script::Tagalog => &["Noto Sans Tagalog"],
+            Script::Tagbanwa => &["Noto Sans Tagbanwa"],
+            Script::Tai_Le => &["Noto Sans Tai Le"],
+            Script::Tai_Tham => &["Noto Sans Tai Tham"],
+            Script::Tai_Viet => &["Noto Sans Tai Viet"],
+            Script::Tamil => &["Noto Sans Tamil"],
+            Script::Telugu => &["Noto Sans Telugu"],
+            Script::Thaana => &["Noto Sans Thaana"],
+            Script::Thai => &["Noto Sans Thai"],
+            //TODO: no sans script?
+            Script::Tibetan => &["Noto Serif Tibetan"],
+            Script::Tifinagh => &["Noto Sans Tifinagh"],
+            Script::Vai => &["Noto Sans Vai"],
+            //TODO: Use han_unification?
+            Script::Yi => &["Noto Sans Yi", "Noto Sans CJK SC"],
+            _ => &[],
+        }
+    }
+}
+
+/// windows の表。
+pub(crate) mod windows {
+    use super::Script;
+
+    // Fallbacks to use after any script specific fallbacks
+    pub(crate) fn common_fallback() -> &'static [&'static str] {
+        //TODO: abstract style (sans/serif/monospaced)
+        &[
+            "Segoe UI",
+            "Segoe UI Emoji",
+            "Segoe UI Symbol",
+            "Segoe UI Historic",
+            //TODO: Add CJK script here for doublewides?
+        ]
+    }
+
+    // Fallbacks to never use
+    pub(crate) fn forbidden_fallback() -> &'static [&'static str] {
+        &[]
+    }
+
+    fn han_unification(locale: &str) -> &'static [&'static str] {
+        //TODO!
+        match locale {
+            // Japan
+            "ja" => &["Yu Gothic"],
+            // Korea
+            "ko" => &["Malgun Gothic"],
+            // Hong Kong"
+            "zh-HK" => &["MingLiU_HKSCS"],
+            // Taiwan
+            "zh-TW" => &["Microsoft JhengHei UI"],
+            // Simplified Chinese is the default (also catches "zh-CN" for China)
+            _ => &["Microsoft YaHei UI"],
+        }
+    }
+
+    // Fallbacks to use per script
+    pub(crate) fn script_fallback(script: Script, locale: &str) -> &'static [&'static str] {
+        //TODO: better match https://github.com/chromium/chromium/blob/master/third_party/blink/renderer/platform/fonts/win/font_fallback_win.cc#L99
+        match script {
+            Script::Adlam => &["Ebrima"],
+            Script::Bengali => &["Nirmala UI"],
+            Script::Canadian_Aboriginal => &["Gadugi"],
+            Script::Chakma => &["Nirmala UI"],
+            Script::Cherokee => &["Gadugi"],
+            Script::Devanagari => &["Nirmala UI"],
+            Script::Ethiopic => &["Ebrima"],
+            Script::Gujarati => &["Nirmala UI"],
+            Script::Gurmukhi => &["Nirmala UI"],
+            Script::Han => han_unification(locale),
+            Script::Hangul => han_unification("ko"),
+            Script::Hiragana => han_unification("ja"),
+            Script::Javanese => &["Javanese Text"],
+            Script::Kannada => &["Nirmala UI"],
+            Script::Katakana => han_unification("ja"),
+            Script::Khmer => &["Leelawadee UI"],
+            Script::Lao => &["Leelawadee UI"],
+            Script::Malayalam => &["Nirmala UI"],
+            Script::Mongolian => &["Mongolian Baiti"],
+            Script::Myanmar => &["Myanmar Text"],
+            Script::Oriya => &["Nirmala UI"],
+            Script::Sinhala => &["Nirmala UI"],
+            Script::Tamil => &["Nirmala UI"],
+            Script::Telugu => &["Nirmala UI"],
+            Script::Thaana => &["MV Boli"],
+            Script::Thai => &["Leelawadee UI"],
+            Script::Tibetan => &["Microsoft Himalaya"],
+            Script::Tifinagh => &["Ebrima"],
+            Script::Vai => &["Ebrima"],
+            Script::Yi => &["Microsoft Yi Baiti"],
+            _ => &[],
+        }
+    }
+}
+
+/// macos の表。
+pub(crate) mod macos {
+    use super::Script;
+
+    // Fallbacks to use after any script specific fallbacks
+    pub(crate) fn common_fallback() -> &'static [&'static str] {
+        &[
+            ".SF NS",
+            "Menlo",
+            "Apple Color Emoji",
+            "Geneva",
+            "Arial Unicode MS",
+        ]
+    }
+
+    // Fallbacks to never use
+    pub(crate) fn forbidden_fallback() -> &'static [&'static str] {
+        &[".LastResort"]
+    }
+
+    fn han_unification(locale: &str) -> &'static [&'static str] {
+        match locale {
+            // Japan
+            "ja" => &["Hiragino Sans"],
+            // Korea
+            "ko" => &["Apple SD Gothic Neo"],
+            // Hong Kong
+            "zh-HK" => &["PingFang HK"],
+            // Taiwan
+            "zh-TW" => &["PingFang TC"],
+            // Simplified Chinese is the default (also catches "zh-CN" for China)
+            _ => &["PingFang SC"],
+        }
+    }
+
+    // Fallbacks to use per script
+    pub(crate) fn script_fallback(script: Script, locale: &str) -> &'static [&'static str] {
+        //TODO: abstract style (sans/serif/monospaced)
+        //TODO: pull more data from about:config font.name-list.sans-serif in Firefox
+        match script {
+            Script::Adlam => &["Noto Sans Adlam"],
+            Script::Arabic => &["Geeza Pro"],
+            Script::Armenian => &["Noto Sans Armenian"],
+            Script::Bengali => &["Bangla Sangam MN"],
+            Script::Buhid => &["Noto Sans Buhid"],
+            Script::Canadian_Aboriginal => &["Euphemia UCAS"],
+            Script::Chakma => &["Noto Sans Chakma"],
+            Script::Devanagari => &["Devanagari Sangam MN"],
+            Script::Ethiopic => &["Kefa"],
+            Script::Gothic => &["Noto Sans Gothic"],
+            Script::Grantha => &["Grantha Sangam MN"],
+            Script::Gujarati => &["Gujarati Sangam MN"],
+            Script::Gurmukhi => &["Gurmukhi Sangam MN"],
+            Script::Han => han_unification(locale),
+            Script::Hangul => han_unification("ko"),
+            Script::Hanunoo => &["Noto Sans Hanunoo"],
+            Script::Hebrew => &["Arial"],
+            Script::Hiragana => han_unification("ja"),
+            Script::Javanese => &["Noto Sans Javanese"],
+            Script::Kannada => &["Noto Sans Kannada"],
+            Script::Katakana => han_unification("ja"),
+            Script::Khmer => &["Khmer Sangam MN"],
+            Script::Lao => &["Lao Sangam MN"],
+            Script::Malayalam => &["Malayalam Sangam MN"],
+            Script::Mongolian => &["Noto Sans Mongolian"],
+            Script::Myanmar => &["Noto Sans Myanmar"],
+            Script::Oriya => &["Noto Sans Oriya"],
+            Script::Sinhala => &["Sinhala Sangam MN"],
+            Script::Syriac => &["Noto Sans Syriac"],
+            Script::Tagalog => &["Noto Sans Tagalog"],
+            Script::Tagbanwa => &["Noto Sans Tagbanwa"],
+            Script::Tai_Le => &["Noto Sans Tai Le"],
+            Script::Tai_Tham => &["Noto Sans Tai Tham"],
+            Script::Tai_Viet => &["Noto Sans Tai Viet"],
+            Script::Tamil => &["InaiMathi"],
+            Script::Telugu => &["Telugu Sangam MN"],
+            Script::Thaana => &["Noto Sans Thaana"],
+            Script::Thai => &["Ayuthaya"],
+            Script::Tibetan => &["Kailasa"],
+            Script::Tifinagh => &["Noto Sans Tifinagh"],
+            Script::Vai => &["Noto Sans Vai"],
+            //TODO: Use han_unification?
+            Script::Yi => &["Noto Sans Yi", "PingFang SC"],
+            _ => &[],
+        }
+    }
+}

@@ -9,6 +9,10 @@
                           strike of 8 ppem (an exact fit).
   HayateTestCbdt.ttf      The same two bitmaps as the first two of HayateTestBitmap.ttf, in CBLC and
                           CBDT tables (format 17, PNG): U+1F600 is 255 x 255, U+1F601 is 2 x 2.
+  HayateTestCff.otf       The outlines of the test font as CFF (cubic) charstrings, no instructions.
+  HayateTestCollection.ttc  Two faces in one collection: "HayateTestCollA" (the test outlines) and
+                          "HayateTestCollB" (the same glyphs, wider and flatter), so the second
+                          face of a collection is drawn.
   HayateTestHinted.ttf    TrueType glyphs with instructions: every point of "A" and "B" is
                           rounded to the pixel grid, so the hinted outline differs from the
                           unhinted one at most sizes.
@@ -47,8 +51,8 @@ the family name, the glyph set and the tables below differ.
 The fonts are written to a temporary folder first and moved to the output folder at the end.
 A font that is already in the output folder is never overwritten: the script stops before it
 builds anything. Name the fonts to build (color, variable, bitmap, cbdt, hinted, bitmap-dupe,
-cbdt-ihdr, cbdt-depth, cbdt-index, bitmap-png, bitmap-big, cbdt-wide) to build only those; without
-names it builds all twelve.
+cbdt-ihdr, cbdt-depth, cbdt-index, bitmap-png, bitmap-big, cbdt-wide, cff, collection) to build only
+those; without names it builds all fourteen.
 
 fontTools 4.61.1 built the fonts in the repository (a rebuild does not give the same bytes:
 fontTools writes the time into `head`; the tests compare pixels, not bytes).
@@ -56,7 +60,7 @@ fontTools writes the time into `head`; the tests compare pixels, not bytes).
 Usage (needs fontTools):
   python3 -I build_render.py HayateTestSerif.ttf OUTDIR [color] [variable] [bitmap] [cbdt] [hinted]
                           [bitmap-dupe] [cbdt-ihdr] [cbdt-depth] [cbdt-index] [bitmap-png]
-                          [bitmap-big] [cbdt-wide]
+                          [bitmap-big] [cbdt-wide] [cff] [collection]
 """
 import copy
 import os
@@ -90,6 +94,8 @@ NAMES = {
     "bitmap-png": "HayateTestBitmapPng.ttf",
     "bitmap-big": "HayateTestBitmapBig.ttf",
     "cbdt-wide": "HayateTestCbdtWide.ttf",
+    "cff": "HayateTestCff.otf",
+    "collection": "HayateTestCollection.ttc",
 }
 wanted = sys.argv[3:] or list(NAMES)
 for name in wanted:
@@ -559,6 +565,69 @@ def hinted():
     font.save(os.path.join(outdir, "HayateTestHinted.ttf"))
 
 
+def cff():
+    from fontTools.fontBuilder import FontBuilder
+    from fontTools.pens.t2CharStringPen import T2CharStringPen
+
+    src_font = cut(TEXT)
+    order = src_font.getGlyphOrder()
+    glyph_set = src_font.getGlyphSet()
+    upem = src_font["head"].unitsPerEm
+    charstrings = {}
+    for name in order:
+        pen = T2CharStringPen(src_font["hmtx"][name][0], glyph_set)
+        glyph_set[name].draw(pen)
+        charstrings[name] = pen.getCharString()
+    fb = FontBuilder(upem, isTTF=False)
+    fb.setupGlyphOrder(order)
+    fb.setupCharacterMap(src_font.getBestCmap())
+    fb.setupCFF("HayateTestCff-Regular", {"FullName": "HayateTestCff Regular"}, charstrings, {})
+    fb.setupHorizontalMetrics({n: src_font["hmtx"][n] for n in order})
+    hhea = src_font["hhea"]
+    fb.setupHorizontalHeader(ascent=hhea.ascent, descent=hhea.descent)
+    fb.setupNameTable(
+        {
+            "familyName": "HayateTestCff",
+            "styleName": "Regular",
+            "psName": "HayateTestCff-Regular",
+            "fullName": "HayateTestCff Regular",
+            "version": "Version 1.000",
+        }
+    )
+    fb.setupOS2(sTypoAscender=hhea.ascent, sTypoDescender=hhea.descent, usWinAscent=hhea.ascent,
+                usWinDescent=-hhea.descent)
+    fb.setupPost()
+    font = fb.font
+    # Keep the license names of the source (name IDs 0, 13 and 14).
+    for r in src_font["name"].names:
+        if r.nameID in (0, 13, 14):
+            font["name"].setName(r.toUnicode(), r.nameID, r.platformID, r.platEncID, r.langID)
+    font.save(os.path.join(outdir, "HayateTestCff.otf"))
+
+
+def collection():
+    from fontTools.ttLib import TTCollection
+
+    first = cut(TEXT)
+    rename(first, "HayateTestCollA")
+    second = cut(TEXT)
+    glyf = second["glyf"]
+    for gname in second.getGlyphOrder():
+        glyph = glyf[gname]
+        if glyph.isComposite() or glyph.numberOfContours == 0:
+            continue
+        coords = glyph.coordinates
+        for i in range(len(coords)):
+            x, y = coords[i]
+            coords[i] = (round(x * 1.25), round(y * 0.8))
+    for gname, (adv, lsb) in list(second["hmtx"].metrics.items()):
+        second["hmtx"].metrics[gname] = (round(adv * 1.25), round(lsb * 1.25))
+    rename(second, "HayateTestCollB")
+    ttc = TTCollection()
+    ttc.fonts = [first, second]
+    ttc.save(os.path.join(outdir, "HayateTestCollection.ttc"))
+
+
 BUILDERS = {
     "color": color,
     "variable": variable,
@@ -572,6 +641,8 @@ BUILDERS = {
     "bitmap-png": bitmap_png,
     "bitmap-big": bitmap_big,
     "cbdt-wide": cbdt_wide,
+    "cff": cff,
+    "collection": collection,
 }
 try:
     for name in wanted:
