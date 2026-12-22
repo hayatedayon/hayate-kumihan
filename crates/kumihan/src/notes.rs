@@ -9,7 +9,7 @@
 //! text, like everywhere else in this crate.
 
 use crate::book::Book;
-use crate::html::{parse_chapter, Inline, ParsedChapter};
+use crate::html::{parse_chapter_without_relations, Inline, ParsedChapter};
 use crate::location::CharOffset;
 
 /// What kind of note a body is, from its `epub:type`.
@@ -222,7 +222,7 @@ pub fn footnotes(book: &Book) -> Vec<Footnote> {
         let parsed: Vec<ParsedChapter> = book
             .chapters
             .iter()
-            .map(|c| parse_chapter(&c.xhtml, &c.href))
+            .map(|c| parse_chapter_without_relations(&c.xhtml, &c.href))
             .collect();
         collect_footnotes(book, &parsed)
     })
@@ -388,7 +388,7 @@ pub fn note_references(book: &Book) -> Vec<NoteReference> {
         let parsed: Vec<ParsedChapter> = book
             .chapters
             .iter()
-            .map(|c| parse_chapter(&c.xhtml, &c.href))
+            .map(|c| parse_chapter_without_relations(&c.xhtml, &c.href))
             .collect();
         let notes = collect_footnotes(book, &parsed);
         let mut refs = raw_references(book, &parsed);
@@ -456,7 +456,7 @@ pub fn footnote_for_href(book: &Book, href: &str) -> Option<Footnote> {
         let parsed: Vec<ParsedChapter> = book
             .chapters
             .iter()
-            .map(|c| parse_chapter(&c.xhtml, &c.href))
+            .map(|c| parse_chapter_without_relations(&c.xhtml, &c.href))
             .collect();
         let (target_chapter, target_offset) = resolve_target(book, &parsed, href);
         let (tc, to) = (target_chapter?, target_offset?);

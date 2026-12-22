@@ -3,7 +3,7 @@
 //! planning.
 
 use crate::book::Book;
-use crate::html::{parse_chapter, Inline};
+use crate::html::{parse_chapter_without_relations, Inline};
 use crate::location::{BookPosition, CharOffset, TextRange};
 use crate::search::SearchHit;
 
@@ -103,7 +103,7 @@ pub fn ruby_readings(book: &Book, chapter_index: usize) -> Vec<RubyReading> {
         let Some(chapter) = book.chapters.get(chapter_index) else {
             return Vec::new();
         };
-        let parsed = parse_chapter(&chapter.xhtml, &chapter.href);
+        let parsed = parse_chapter_without_relations(&chapter.xhtml, &chapter.href);
         parsed
             .blocks
             .iter()
@@ -139,7 +139,7 @@ pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Vec<A11yNode> {
         let Some(chapter) = book.chapters.get(chapter_index) else {
             return Vec::new();
         };
-        let parsed = parse_chapter(&chapter.xhtml, &chapter.href);
+        let parsed = parse_chapter_without_relations(&chapter.xhtml, &chapter.href);
         let mut nodes = Vec::new();
         for block in &parsed.blocks {
             let mut text = String::new();

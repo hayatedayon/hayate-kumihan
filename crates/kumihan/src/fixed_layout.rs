@@ -11,7 +11,7 @@ use crate::book::{Book, FixedLayoutPage};
 use crate::contents::spread_direction_for_book;
 use crate::display::{DisplayItem, ImageHandle, ImageMeta, ImagePlacement, Page, Rect};
 use crate::error::{Error, Result};
-use crate::html::{parse_chapter, Inline};
+use crate::html::{parse_chapter_without_relations, Inline};
 use crate::layout::decode_image;
 use crate::location::CharOffset;
 use crate::reading::SpreadDirection;
@@ -618,7 +618,7 @@ fn fixed_page_image_alt(book: &Book, page: &FixedLayoutPage, href: &str) -> Stri
     else {
         return String::new();
     };
-    let parsed = parse_chapter(&chapter.xhtml, &chapter.href);
+    let parsed = parse_chapter_without_relations(&chapter.xhtml, &chapter.href);
     for block in &parsed.blocks {
         for inline in &block.inlines {
             if let Inline::Image { src, alt, .. } = inline {

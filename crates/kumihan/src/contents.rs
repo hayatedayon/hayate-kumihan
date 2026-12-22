@@ -8,7 +8,7 @@
 //! book out.
 
 use crate::book::{Book, PageProgressionDirection, TocEntry};
-use crate::html::parse_chapter;
+use crate::html::parse_chapter_without_relations;
 use crate::html::Inline;
 use crate::location::{BookPosition, CharOffset};
 use crate::reading::SpreadDirection;
@@ -154,7 +154,7 @@ pub fn book_stats_at_speed(book: &Book, chars_per_minute: f32) -> BookStats {
             let mut total_images = 0usize;
             let mut total_links = 0usize;
             for (i, chapter) in book.chapters.iter().enumerate() {
-                let parsed = parse_chapter(&chapter.xhtml, &chapter.href);
+                let parsed = parse_chapter_without_relations(&chapter.xhtml, &chapter.href);
                 let chars = parsed.plain_text.chars().count();
                 let mut images = 0usize;
                 let mut links = 0usize;
@@ -292,7 +292,7 @@ pub fn book_links(book: &Book) -> Vec<BookLink> {
     crate::book::guarded_default(|| {
         let mut out: Vec<BookLink> = Vec::new();
         for (chapter_index, chapter) in book.chapters.iter().enumerate() {
-            let parsed = parse_chapter(&chapter.xhtml, &chapter.href);
+            let parsed = parse_chapter_without_relations(&chapter.xhtml, &chapter.href);
             for block in &parsed.blocks {
                 for inline in &block.inlines {
                     let Some(href) = inline_link(inline) else {
@@ -355,7 +355,7 @@ fn resolve_internal_target(book: &Book, href: &str) -> (Option<usize>, Option<Ch
     };
     let offset = fragment.and_then(|frag| {
         let chapter = &book.chapters[chapter_index];
-        parse_chapter(&chapter.xhtml, &chapter.href)
+        parse_chapter_without_relations(&chapter.xhtml, &chapter.href)
             .anchors
             .get(frag)
             .copied()
@@ -389,7 +389,7 @@ pub fn book_images(book: &Book) -> Vec<ChapterImage> {
     crate::book::guarded_default(|| {
         let mut out = Vec::new();
         for (chapter_index, chapter) in book.chapters.iter().enumerate() {
-            let parsed = parse_chapter(&chapter.xhtml, &chapter.href);
+            let parsed = parse_chapter_without_relations(&chapter.xhtml, &chapter.href);
             for block in &parsed.blocks {
                 for inline in &block.inlines {
                     match inline {
@@ -433,7 +433,7 @@ pub fn is_image_only_chapter(book: &Book, chapter_index: usize) -> bool {
         let Some(chapter) = book.chapters.get(chapter_index) else {
             return false;
         };
-        let parsed = parse_chapter(&chapter.xhtml, &chapter.href);
+        let parsed = parse_chapter_without_relations(&chapter.xhtml, &chapter.href);
         if !parsed.plain_text.trim().is_empty() {
             return false;
         }

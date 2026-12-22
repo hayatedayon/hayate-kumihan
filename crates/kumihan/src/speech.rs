@@ -24,7 +24,7 @@ use std::ops::Range;
 
 use crate::assist::ruby_reading_of;
 use crate::book::{Book, NonLinear};
-use crate::html::parse_chapter;
+use crate::html::parse_chapter_without_relations;
 use crate::{BookPosition, ChapterRange, CharOffset, TextRange};
 
 /// How the readings of ruby are used.
@@ -440,7 +440,7 @@ fn read_chapter(
     {
         return false;
     }
-    let parsed = parse_chapter(&chapter.xhtml, &chapter.href);
+    let parsed = parse_chapter_without_relations(&chapter.xhtml, &chapter.href);
     let chars: Vec<char> = parsed.plain_text.chars().collect();
     let max = if options.max_segment_chars == 0 {
         DEFAULT_MAX_SEGMENT_CHARS
@@ -1842,7 +1842,8 @@ mod tests {
         let book = book_of(
             "<p> 空白の前。<ruby>漢字<rt>かんじ</rt></ruby>の後。 </p><p>「<ruby>本<rt>ほん</rt></ruby>当」と言った。　次の文。</p><table><tr><td><ruby>表<rt>ひょう</rt></ruby>の中。</td><td>隣。</td></tr></table>",
         );
-        let parsed = parse_chapter(&book.chapters[0].xhtml, &book.chapters[0].href);
+        let parsed =
+            parse_chapter_without_relations(&book.chapters[0].xhtml, &book.chapters[0].href);
         let chars: Vec<char> = parsed.plain_text.chars().collect();
         let segments = speech_segments(&book, 0, &SpeechOptions::default());
         assert!(segments.len() >= 5, "{:?}", texts(&segments));
