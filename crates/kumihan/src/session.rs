@@ -456,7 +456,7 @@ impl BookSession {
             .iter()
             .map(|_| std::sync::Mutex::new(None))
             .collect();
-        let returned: Vec<(cosmic_text::FontSystem, bool)> = std::thread::scope(|scope| {
+        let returned: Vec<(crate::fonts::FontSystem, bool)> = std::thread::scope(|scope| {
             let handles: Vec<_> = workers
                 .into_iter()
                 .map(|mut fs| {
@@ -925,6 +925,14 @@ fn cut_warning(chapter_index: usize, cut: Option<layout::LayoutCeiling>) -> Opti
              the chapter is laid out"
             ),
         ),
+        layout::LayoutCeiling::GlyphAllowance(n) => (
+            Limit::GlyphAllowance,
+            format!(
+                "chapter {chapter_index} used up the allowance for glyphs that a font makes beyond \
+             one per character ({n} glyphs): a font that makes more was set aside for the words \
+             that came after, and the text is laid out in full"
+            ),
+        ),
     };
     Some(LayoutWarning {
         kind: LayoutWarningKind::LimitReached(limit),
@@ -1177,7 +1185,7 @@ mod tests {
                         .map(|face| face.families[0].0.clone())
                         .expect("the face of a placed glyph is in the database");
                     families.push(family);
-                    glyph.font_id = crate::FontId(cosmic_text::fontdb::ID::dummy());
+                    glyph.font_id = crate::FontId(fontdb::ID::dummy());
                 }
             }
         }
@@ -2000,14 +2008,16 @@ mod tests {
     /// `variable_font` が作る字体は、字体を読む側から `wght` 軸を持つ字体として見える。
     #[test]
     fn the_test_variable_font_has_a_weight_axis() {
-        let mut db = cosmic_text::fontdb::Database::new();
-        let ids = db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(
-            variable_font("HayateSwapFont_", 200, 800),
-        )));
-        let mut fs = cosmic_text::FontSystem::new_with_locale_and_db("en-US".to_string(), db);
-        let font = fs.get_font(ids[0], cosmic_text::Weight(200)).unwrap();
-        let axes: Vec<_> = font
-            .as_swash()
+        let mut db = fontdb::Database::new();
+        let ids = db.load_font_source(fontdb::Source::Binary(Arc::new(variable_font(
+            "HayateSwapFont_",
+            200,
+            800,
+        ))));
+        let mut fs = crate::fonts::FontSystem::new_with_locale_and_db("en-US".to_string(), db);
+        let font = fs.get_font(ids[0]).unwrap();
+        let axes: Vec<_> = swash::FontRef::from_index(font.data(), font.index() as usize)
+            .unwrap()
             .variations()
             .map(|axis| (axis.tag(), axis.min_value(), axis.max_value()))
             .collect();
@@ -2728,18 +2738,18 @@ mod tests {
     }
 
     /// システムの字体の面を、直接足す（鍵を作り直す）。
-    fn add_system_face(engine: &Engine, font: Vec<u8>) -> Vec<cosmic_text::fontdb::ID> {
+    fn add_system_face(engine: &Engine, font: Vec<u8>) -> Vec<fontdb::ID> {
         let mut state = engine.fonts.lock();
         let ids = state
             .system
             .db_mut()
-            .load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(font)))
+            .load_font_source(fontdb::Source::Binary(Arc::new(font)))
             .to_vec();
         state.refresh_environment_key();
         ids
     }
 
-    fn remove_system_faces(engine: &Engine, ids: &[cosmic_text::fontdb::ID]) {
+    fn remove_system_faces(engine: &Engine, ids: &[fontdb::ID]) {
         let mut state = engine.fonts.lock();
         for id in ids {
             state.system.db_mut().remove_face(*id);
@@ -2845,10 +2855,7 @@ mod tests {
     #[test]
     fn the_locale_of_the_font_system_changes_the_key() {
         let key = |locale: &str| {
-            let system = crate::fonts::new_font_system(
-                locale.to_string(),
-                cosmic_text::fontdb::Database::new(),
-            );
+            let system = crate::fonts::new_font_system(locale.to_string(), fontdb::Database::new());
             Fonts::new(system).environment_key()
         };
         assert_eq!(key("ja-JP"), key("ja-JP"));
@@ -3065,7 +3072,7 @@ mod tests {
             state
                 .system
                 .db_mut()
-                .load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(static_font(
+                .load_font_source(fontdb::Source::Binary(Arc::new(static_font(
                     "HayateMidLayout",
                     400,
                 ))));

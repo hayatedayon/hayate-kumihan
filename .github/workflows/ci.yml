@@ -71,7 +71,7 @@ jobs:
       - name: Versions of the fuzz targets and the crate
         run: |
           set -eu
-          for name in swash skrifa read-fonts zeno image png cosmic-text tiny-skia; do
+          for name in swash skrifa read-fonts zeno image png tiny-skia; do
             a=$(grep -A1 "^name = \"$name\"$" Cargo.lock | grep '^version' | sort)
             b=$(grep -A1 "^name = \"$name\"$" crates/kumihan/fuzz/Cargo.lock | grep '^version' | sort)
             if [ "$a" != "$b" ]; then

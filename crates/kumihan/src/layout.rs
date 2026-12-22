@@ -1,6 +1,6 @@
 //! Typesetting: blocks -> items -> columns/rows -> display list.
 //!
-//! Approach: shape each text run horizontally with cosmic-text (with the
+//! Approach: shape each text run horizontally with harfrust (with the
 //! OpenType `vert` feature enabled for vertical writing, so brackets,
 //! long-vowel marks and punctuation get their vertical forms from the
 //! font), then transpose glyph positions into vertical columns
@@ -27,20 +27,20 @@ use crate::display::{
     ClipPath, DisplayEffects, DisplayItem, FilterFn, GlyphPlacement, Gradient, ImageHandle,
     ImageMeta, ImagePlacement, LinkArea, LinkTarget, Page, Rect, RectPlacement, Shadow, Transform,
 };
-use crate::fonts::{FontId, FontWeight, GlyphFlags};
+use crate::fonts::{FontId, FontSystem, FontWeight, GlyphFlags};
 use crate::html::{Block, ElemId, ElemRef, ElemTable, Inline};
 use crate::location::CharOffset;
 use crate::whitespace;
 use crate::{FontAlias, LayoutSettings, PageSide, WritingMode};
-use cosmic_text::{CacheKeyFlags, FontSystem};
 use std::collections::HashMap;
 use std::sync::Arc;
 
 mod image_decode;
 mod math;
+mod native_shaper;
 mod shaper;
 #[cfg(test)]
-mod shaper_compare;
+mod shaper_golden;
 mod svg;
 mod vertical_orientation;
 #[cfg(test)]
@@ -114,11 +114,11 @@ impl GlyphDeco {
 /// 装飾の欄は、字形ごとに違う値でなければ `GlyphDeco` へ置く。
 #[derive(Clone)]
 struct Glyph {
-    font_id: cosmic_text::fontdb::ID,
+    font_id: fontdb::ID,
     glyph_id: u16,
     font_size: f32,
-    weight: cosmic_text::fontdb::Weight,
-    flags: CacheKeyFlags,
+    weight: fontdb::Weight,
+    flags: GlyphFlags,
     advance: f32,
     color: [u8; 4],
     /// 区間で共有するまれな装飾。装飾が無ければ `None`。
@@ -764,9 +764,9 @@ impl RunStyle {
             _ => style.color,
         };
         color[3] = (f32::from(color[3]) * style.opacity.clamp(0.0, 1.0)) as u8;
-        // font-variation-settings: the registered axes cosmic-text
+        // font-variation-settings: the registered axes the shaper
         // can express map onto weight/stretch/slant. Custom axes
-        // have no shaping path in cosmic-text and are dropped
+        // have no shaping path and are dropped
         // (documented in docs/epub-coverage.md).
         let mut weight = style.font_weight;
         let mut italic = style.italic;
@@ -2532,6 +2532,9 @@ pub(crate) enum LayoutCeiling {
     /// 1 つのブロックが作る項目の数の上限。そのブロックの本文だけを手前で切り、
     /// 章の残りのブロックは組み続ける。
     BlockItems(usize),
+    /// 字体が字数より増やす字形の、章ごとの余地（値は、その章の余地）。使い切ったあとは、字形を
+    /// 増やす字体を次の字体に回すだけで、本文は切らない。
+    GlyphAllowance(usize),
 }
 
 /// 章の組版の結果。上限で打ち切ったときは、どの上限で打ち切ったかを `cut` に入れる
@@ -2549,19 +2552,20 @@ thread_local! {
     static CUT: std::cell::Cell<Option<LayoutCeiling>> = const { std::cell::Cell::new(None) };
 }
 
-/// 上限で止まったことを控える（最初の 1 件だけを残す）。ただし、1 つのブロックだけを
-/// 切った控えは、そのあとで章の残りを組まなかったときの控えに置き換える（章が途中まで
-/// になったほうが、使う側に伝える内容として重い）。
+/// 上限で止まったことを控える（最初の 1 件だけを残す）。ただし、重い控えが軽い控えに置き換わる
+/// ことはなく、軽いほうから `GlyphAllowance`（本文は切らない）、`BlockItems`（1 つのブロックの本文を
+/// 切る）、`DisplayItems`・`Pages`（章の残りを組まない）の順に重い。
 fn note_cut(ceiling: LayoutCeiling) {
-    CUT.with(|c| match (c.get(), ceiling) {
-        (None, _) => c.set(Some(ceiling)),
-        (
-            Some(LayoutCeiling::BlockItems(_)),
-            LayoutCeiling::DisplayItems(_) | LayoutCeiling::Pages(_),
-        ) => {
-            c.set(Some(ceiling));
+    fn weight(c: LayoutCeiling) -> u8 {
+        match c {
+            LayoutCeiling::GlyphAllowance(_) => 0,
+            LayoutCeiling::BlockItems(_) => 1,
+            LayoutCeiling::DisplayItems(_) | LayoutCeiling::Pages(_) => 2,
         }
-        _ => {}
+    }
+    CUT.with(|c| match c.get() {
+        Some(old) if weight(old) >= weight(ceiling) => {}
+        _ => c.set(Some(ceiling)),
     });
 }
 
@@ -4161,7 +4165,7 @@ fn chapter_segments(
                                     all.extend(families);
                                     let (bold, italic) = (bold || kb, italic || ki);
                                     let db = build_svg_font_db(
-                                        shaper.fs,
+                                        &mut *shaper.fs,
                                         font_aliases,
                                         &all,
                                         bold,
@@ -4896,7 +4900,7 @@ fn placement(g: &Glyph, x: f32, y: f32, cell_w: f32, cell_h: f32, rotate: bool) 
         z_index: g.z_index,
         color: g.color.into(),
         ch: g.ch,
-        flags: GlyphFlags::from_cache_key_flags(g.flags),
+        flags: g.flags,
         glyph_id: g.glyph_id,
         weight: FontWeight(g.weight.0),
         char_len: g.char_len,
@@ -7545,6 +7549,22 @@ fn layout_chapters(
     LayoutOutcome { pages, cut }
 }
 
+/// 章の本文の字数のおおよそ。`<` から `>` までの印を数えない。字形を増やす余地を決めるだけに使うので、
+/// 実体参照や属性の中の `>` で多少ずれてもよい。
+fn text_chars(xhtml: &str) -> usize {
+    let mut in_tag = false;
+    let mut n = 0usize;
+    for c in xhtml.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => n += 1,
+            _ => {}
+        }
+    }
+    n
+}
+
 fn layout_chapters_inner(
     fs: &mut FontSystem,
     book: &Book,
@@ -7668,7 +7688,15 @@ fn layout_chapters_inner(
     let text_w = (settings.page_width - margin * 2.0).max(10.0);
     let text_h = (settings.page_height - margin * 2.0).max(10.0);
 
-    let mut shaper = Shaper::new(fs).with_own_fonts(font_aliases);
+    // 字形を増やす余地は、組む章の大きさに比例させる。章の結果は、章の中身と設定と字体だけで決まる。
+    let chapter_chars: usize = range
+        .iter()
+        .filter_map(|&i| book.chapters.get(i))
+        .map(|c| text_chars(&c.xhtml))
+        .fold(0, usize::saturating_add);
+    let mut shaper = Shaper::new(fs)
+        .with_own_fonts(font_aliases)
+        .with_chapter_chars(chapter_chars);
     let mut image_cache: HashMap<String, Option<ImageHandle>> = HashMap::new();
     let mut bg_cache: HashMap<String, Option<ImageHandle>> = HashMap::new();
     let mut svg_fonts: SvgFontCache = None;
@@ -9736,6 +9764,11 @@ fn layout_chapters_inner(
         }
     }
 
+    // 字体が字数より増やす字形の余地を使い切ったら、章に 1 回だけ知らせる（本文は切らない）。
+    if shaper.take_glyph_limit_hit() {
+        note_cut(LayoutCeiling::GlyphAllowance(shaper.glyph_allowance()));
+    }
+
     // Resolve in-book link targets to chapter + char offset.
     if pages.iter().any(|p| !p.links.is_empty()) {
         let mut href_to_chapter: HashMap<&str, usize> = HashMap::with_capacity(book.chapters.len());
@@ -10674,10 +10707,8 @@ mod glyph_tests {
         text: &str,
         orientation: TextOrientation,
     ) -> Vec<(char, u16, bool, u32)> {
-        let mut fs = FontSystem::new_with_locale_and_db(
-            "en-US".to_string(),
-            cosmic_text::fontdb::Database::new(),
-        );
+        let mut fs =
+            FontSystem::new_with_locale_and_db("en-US".to_string(), fontdb::Database::new());
         fs.db_mut().load_font_data(font.to_vec());
         let mut shaper = Shaper::new(&mut fs);
         let computed = ComputedStyle {
@@ -10784,10 +10815,8 @@ mod glyph_tests {
     /// 試験用の字体 1 つしか無く、OS の字体に頼れない）。
     #[test]
     fn font_family_list_picks_the_first_installed_font_or_generic() {
-        let mut fs = FontSystem::new_with_locale_and_db(
-            "en-US".to_string(),
-            cosmic_text::fontdb::Database::new(),
-        );
+        let mut fs =
+            FontSystem::new_with_locale_and_db("en-US".to_string(), fontdb::Database::new());
         fs.db_mut()
             .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
         let installed = fs
@@ -10835,7 +10864,7 @@ mod glyph_tests {
         );
         // 総称だけのときも、そのまま。
         assert_eq!(pick(&mut shaper, "monospace"), "monospace");
-        // どれも無いときは、先頭のまま（あとは cosmic-text の代替に任せる）。
+        // どれも無いときは、先頭のまま（あとは代わりの字体の探し方に任せる）。
         assert_eq!(pick(&mut shaper, "A, B"), "name:A");
     }
 }

@@ -23,6 +23,9 @@ const CBDT_INDEX: &[u8] =
     include_bytes!("../../../crates/kumihan/tests/fonts/HayateTestCbdtIndex.ttf");
 const BITMAP_PNG: &[u8] =
     include_bytes!("../../../crates/kumihan/tests/fonts/HayateTestBitmapPng.ttf");
+const CFF: &[u8] = include_bytes!("../../../crates/kumihan/tests/fonts/HayateTestCff.otf");
+const COLLECTION: &[u8] =
+    include_bytes!("../../../crates/kumihan/tests/fonts/HayateTestCollection.ttc");
 const HINTED: &[u8] = include_bytes!("../../../crates/kumihan/tests/fonts/HayateTestHinted.ttf");
 
 /// 字形の種類を 1 ページずつに分けた本の HTML。
@@ -83,6 +86,15 @@ fn pages_html() -> Vec<String> {
 <p style="font-family:HayateTestBitmapPng;font-size:12px">&#x1F601;&#x1F604;&#x1F60A;</p>"#
             .to_string(),
     );
+    // CFF の輪郭と、字体の集まり（TTC）の 2 つ目の面。
+    pages.push(
+        r#"<p style="font-family:HayateTestCff;font-size:13px">吾輩猫ABC</p>
+<p style="font-family:HayateTestCff;font-size:30px;font-style:italic">吾輩猫ABC</p>
+<p style="font-family:HayateTestCollA">吾輩猫ABC</p>
+<p style="font-family:HayateTestCollB">吾輩猫ABC</p>
+<p style="font-family:HayateTestCollB;font-size:23px">吾輩猫ABC</p>"#
+            .to_string(),
+    );
     pages
 }
 
@@ -90,7 +102,7 @@ fn pages_html() -> Vec<String> {
 pub(crate) fn render_glyph_images() -> Result<String, String> {
     let mut engine = Engine::builder().system_fonts(false).build();
     for font in [
-        SERIF, COLOR, VARIABLE, BITMAP, CBDT, CBDT_INDEX, BITMAP_PNG, HINTED,
+        SERIF, COLOR, VARIABLE, BITMAP, CBDT, CBDT_INDEX, BITMAP_PNG, HINTED, CFF, COLLECTION,
     ] {
         engine
             .load_user_font_bytes(font)

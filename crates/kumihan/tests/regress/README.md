@@ -1,0 +1,3 @@
+# Regression fonts
+
+`glyph-id-over-u16.ttf` was found by the fuzz target `shape_text`. It is `HayateTestColor.ttf` (one of the fonts cut from `HayateTestSerif.ttf`, see `../fonts/README.md`) with bytes changed so that its `GSUB` table names a glyph number past 65,535. The shaper used to stop on such a glyph number; now the glyph counts as missing and the next face sets the character (`a_glyph_number_that_does_not_fit_16_bits_is_a_missing_glyph` in `src/layout/native_shaper.rs`). It carries the same license as the font it was made from (the SIL Open Font License 1.1, `../fonts/OFL.txt`); the name records for the copyright and the license are kept.

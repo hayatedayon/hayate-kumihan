@@ -2,8 +2,9 @@
 
 use super::{charge_decoded_bytes, MAX_IMAGE_ALLOC, MAX_IMAGE_DIMENSION};
 use crate::display::DecodedImage;
+use crate::fonts::FontSystem;
 use crate::FontAlias;
-use cosmic_text::{Family, FontSystem};
+use fontdb::Family;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -27,7 +28,7 @@ pub(super) fn decode_svg(
 
 #[cfg(not(feature = "svg"))]
 pub(super) fn build_svg_font_db(
-    _fs: &FontSystem,
+    _fs: &mut FontSystem,
     _own: &[FontAlias],
     _wanted: &std::collections::HashSet<String>,
     _bold: bool,
@@ -532,13 +533,13 @@ pub(super) fn svg_font_emphasis(bytes: &[u8]) -> (bool, bool) {
 /// the caller; the family set accumulates across documents.
 #[cfg(feature = "svg")]
 pub(super) fn build_svg_font_db(
-    fs: &FontSystem,
+    fs: &mut FontSystem,
     own: &[FontAlias],
     wanted: &std::collections::HashSet<String>,
     bold: bool,
     italic: bool,
 ) -> Arc<SvgFontDb> {
-    use cosmic_text::fontdb::Source as Src;
+    use fontdb::Source as Src;
     use resvg::usvg::fontdb::Source as Dst;
     let mut db = resvg::usvg::fontdb::Database::new();
     // Resolve generic keywords to their target family; named
@@ -563,7 +564,7 @@ pub(super) fn build_svg_font_db(
             }
         }
     }
-    let face_key = |face: &cosmic_text::fontdb::FaceInfo| match &face.source {
+    let face_key = |face: &fontdb::FaceInfo| match &face.source {
         Src::File(path) | Src::SharedFile(path, _) => format!("file:{}", path.display()),
         Src::Binary(arc) => format!("bin:{:p}", Arc::as_ptr(arc)),
     };
@@ -582,7 +583,7 @@ pub(super) fn build_svg_font_db(
             .faces()
             .filter(|face| {
                 face.weight.0 <= 500
-                    && face.style == cosmic_text::fontdb::Style::Normal
+                    && face.style == fontdb::Style::Normal
                     && face.families.iter().any(|(name, _)| {
                         let name = name.to_ascii_lowercase();
                         name.ends_with("cjk jp")
@@ -603,7 +604,9 @@ pub(super) fn build_svg_font_db(
         None
     };
     let mut seen: std::collections::HashSet<String> = Default::default();
-    for face in fs.db().faces() {
+    // 面の一覧を写して回る（回りながら、字体のファイルを `fs` に読ませるため）。
+    let infos: Vec<fontdb::FaceInfo> = fs.db().faces().cloned().collect();
+    for face in &infos {
         // The fonts of other open books stay out: the SVG text of this book must
         // not depend on which other books are open.
         if crate::fonts::is_book_face(face)
@@ -620,7 +623,7 @@ pub(super) fn build_svg_font_db(
             if face.weight.0 >= 600 && !bold {
                 continue;
             }
-            if face.style != cosmic_text::fontdb::Style::Normal && !italic {
+            if face.style != fontdb::Style::Normal && !italic {
                 continue;
             }
             let named = face
@@ -638,18 +641,12 @@ pub(super) fn build_svg_font_db(
             Src::Binary(arc) => Dst::Binary(arc.clone()),
             // SharedFile (mmap) instead of File: usvg's resolver
             // copies File sources wholesale on load, which for a
-            // 26 MiB CJK collection is the RSS spike. System font
-            // files are local trusted input, and fontdb itself
-            // mmaps them under its memmap feature.
-            Src::File(path) => std::fs::File::open(path)
-                .and_then(|file| {
-                    // SAFETY: same contract as fontdb's own mmap
-                    // loading of system fonts; the file is a local
-                    // font, not book-controlled content.
-                    unsafe { memmap2::Mmap::map(&file) }
-                })
-                .map(|mmap| Dst::SharedFile(path.clone(), Arc::new(mmap)))
-                .unwrap_or_else(|_| Dst::File(path.clone())),
+            // 26 MiB CJK collection is the RSS spike. The mapping is the
+            // one the glyph path uses (`FontSystem::get_font`).
+            Src::File(path) => fs
+                .get_font(face.id)
+                .map(|font| Dst::SharedFile(path.clone(), font.shared()))
+                .unwrap_or_else(|| Dst::File(path.clone())),
             Src::SharedFile(path, arc) => Dst::SharedFile(path.clone(), arc.clone()),
         };
         db.load_font_source(source);

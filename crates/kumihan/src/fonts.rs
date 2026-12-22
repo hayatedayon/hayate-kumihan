@@ -10,13 +10,15 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use cosmic_text::{CacheKeyFlags, FontSystem};
 use swash::scale::image::Content as SwashContent;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::{Command, Format, Transform, Vector};
 
 mod cblc;
 mod color_bitmap;
+mod system;
+
+pub(crate) use system::{system_locale_and_db, Face, Font, FontSystem};
 
 use crate::cache::KeyWriter;
 use crate::display::GlyphPlacement;
@@ -74,7 +76,7 @@ pub struct FontEnvironmentKey(pub(crate) u64);
 ///
 /// An id of another [`Fonts`] (another `Engine`) cannot be compared with it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct FontId(pub(crate) cosmic_text::fontdb::ID);
+pub struct FontId(pub(crate) fontdb::ID);
 
 impl fmt::Debug for FontId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -120,10 +122,6 @@ impl GlyphFlags {
     /// Whether no flag is set.
     pub const fn is_empty(self) -> bool {
         self.0 == 0
-    }
-
-    pub(crate) fn from_cache_key_flags(flags: CacheKeyFlags) -> Self {
-        Self::from_bits_truncate(flags.bits())
     }
 }
 
@@ -323,50 +321,18 @@ pub(crate) const BOOK_FAMILY_PREFIX: &str = "\u{1}kumihan-book-";
 /// 利用者に見せる一覧には出ない（本ごとの名前は 16 桁の 16 進数なので、これとは重ならない）。
 pub(crate) const BOOK_FAMILY_MARKER: &str = "\u{1}kumihan-book-any";
 
-/// 代わりの字体の探し方。プラットフォームの既定に、本の字体を使わない決まりを足す。
+/// `FontSystem` を作る（主の `FontSystem`、作業者、字体を外したあとの作り直しのすべてがここを通る）。
 ///
 /// 組版が代わりの字体を探すときは、最後に字体のデータベースの全部の面を順に試す。それが別の本の
 /// 字体を選ぶと、組んだ字がその本を閉じたときに消え、組版も開いている本の組み合わせで変わる。
-/// 本の字体は、その本の `font-family` で名指しされたときだけ使う。
-///
-/// `FontSystem` を作る場所は `new_font_system` の 1 つだけにする。この決まりは cosmic-text の
-/// `Fallback` の仕組みに依るので、cosmic-text をやめるときは、この型と関数を書き直す。
-struct BookFallback {
-    inner: cosmic_text::PlatformFallback,
-    forbidden: Vec<&'static str>,
-}
-
-impl BookFallback {
-    fn new() -> Self {
-        use cosmic_text::Fallback;
-        let inner = cosmic_text::PlatformFallback;
-        let mut forbidden = inner.forbidden_fallback().to_vec();
-        forbidden.push(BOOK_FAMILY_MARKER);
-        Self { inner, forbidden }
-    }
-}
-
-impl cosmic_text::Fallback for BookFallback {
-    fn common_fallback(&self) -> &[&'static str] {
-        self.inner.common_fallback()
-    }
-
-    fn forbidden_fallback(&self) -> &[&'static str] {
-        &self.forbidden
-    }
-
-    fn script_fallback(&self, script: unicode_script::Script, locale: &str) -> &[&'static str] {
-        self.inner.script_fallback(script, locale)
-    }
-}
-
-/// `FontSystem` を作る（主の `FontSystem`、作業者、字体を外したあとの作り直しのすべてがここを通る）。
-pub(crate) fn new_font_system(locale: String, db: cosmic_text::fontdb::Database) -> FontSystem {
-    FontSystem::new_with_locale_and_db_and_fallback(locale, db, BookFallback::new())
+/// 本の字体は、その本の `font-family` で名指しされたときだけ使う（`font_order` が、本の面の印
+/// `BOOK_FAMILY_MARKER` を持つ面を、代わりの字体の探し方から除く）。
+pub(crate) fn new_font_system(locale: String, db: fontdb::Database) -> FontSystem {
+    FontSystem::new_with_locale_and_db(locale, db)
 }
 
 /// 面が本の字体のものか。
-pub(crate) fn is_book_face(face: &cosmic_text::fontdb::FaceInfo) -> bool {
+pub(crate) fn is_book_face(face: &fontdb::FaceInfo) -> bool {
     face.families
         .iter()
         .any(|(name, _)| name == BOOK_FAMILY_MARKER)
@@ -381,7 +347,7 @@ pub(crate) struct BookFont {
     pub(crate) weight: u16,
     pub(crate) italic: bool,
     /// データベースに入れた面（TTC なら複数）。
-    pub(crate) ids: Vec<cosmic_text::fontdb::ID>,
+    pub(crate) ids: Vec<fontdb::ID>,
     /// この字体を借りている [`FontLease`] の数。0 になったら面を外す。
     pub(crate) refs: usize,
 }
@@ -462,7 +428,7 @@ pub(crate) struct UserFont {
     /// 最初の家族名。
     pub(crate) family: String,
     /// データベースに入れた面（TTC なら複数）。システムの字体の鍵から外すために覚える。
-    pub(crate) ids: Vec<cosmic_text::fontdb::ID>,
+    pub(crate) ids: Vec<fontdb::ID>,
 }
 
 pub(crate) struct FontState {
@@ -488,7 +454,7 @@ pub(crate) struct FontState {
     /// The faces a glyph was drawn from, with the key swash tells them apart by. A face that is
     /// in the database but cannot be read is remembered as `None`; a face that is not in the
     /// database is not remembered. Forgotten with the glyph images of the face.
-    render_fonts: HashMap<cosmic_text::fontdb::ID, Option<RenderFont>>,
+    render_fonts: HashMap<fontdb::ID, Option<RenderFont>>,
     glyphs: GlyphCache,
 }
 
@@ -496,7 +462,7 @@ pub(crate) struct FontState {
 /// the weight and the flags. Two glyphs with the same key are drawn the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct GlyphKey {
-    font_id: cosmic_text::fontdb::ID,
+    font_id: fontdb::ID,
     glyph_id: u16,
     size_bits: u32,
     weight: u16,
@@ -506,7 +472,7 @@ pub(crate) struct GlyphKey {
 /// A face as swash needs it: the loaded face (it keeps the bytes), the offset of the face in them
 /// and the key that swash keeps what it computed for the face under.
 struct RenderFont {
-    font: Arc<cosmic_text::Font>,
+    font: Arc<Font>,
     /// The index of the face in the font file.
     index: u32,
     offset: u32,
@@ -514,7 +480,7 @@ struct RenderFont {
 }
 
 impl RenderFont {
-    fn new(system: &mut FontSystem, id: cosmic_text::fontdb::ID) -> Option<Self> {
+    fn new(system: &mut FontSystem, id: fontdb::ID) -> Option<Self> {
         let (font, index) = loaded_face(system, id)?;
         let font_ref = swash::FontRef::from_index(font.data(), index as usize)?;
         let (offset, key) = (font_ref.offset, font_ref.key);
@@ -537,21 +503,14 @@ impl RenderFont {
 
 /// The loaded face and its index in the font file. A face that is read from a file is mapped into
 /// memory the first time it is asked for, which is why this takes the `FontSystem` mutably.
-pub(crate) fn loaded_face(
-    system: &mut FontSystem,
-    id: cosmic_text::fontdb::ID,
-) -> Option<(Arc<cosmic_text::Font>, u32)> {
-    let face = system.db().face(id)?;
-    let (index, weight) = (face.index, face.weight);
-    Some((system.get_font(id, weight)?, index))
+pub(crate) fn loaded_face(system: &mut FontSystem, id: fontdb::ID) -> Option<(Arc<Font>, u32)> {
+    let index = system.db().face(id)?.index;
+    Some((system.get_font(id)?, index))
 }
 
 /// The range of the `wght` axis of a face, or `None` for a face without the axis (or one that
 /// cannot be read).
-pub(crate) fn weight_axis_of(
-    system: &mut FontSystem,
-    id: cosmic_text::fontdb::ID,
-) -> Option<(f32, f32)> {
+pub(crate) fn weight_axis_of(system: &mut FontSystem, id: fontdb::ID) -> Option<(f32, f32)> {
     use skrifa::{FontRef, MetadataProvider as _, Tag};
     let (font, index) = loaded_face(system, id)?;
     let font = FontRef::from_index(font.data(), index).ok()?;
@@ -568,11 +527,7 @@ pub(crate) fn weight_axis_of(
 /// a symbol subtable first, then the last format 12 subtable, or else the first Unicode one.
 /// (skrifa chooses among several Unicode subtables in another order, and a glyph number past
 /// `u16` would have to be cut.)
-pub(crate) fn cmap_glyph_of(
-    system: &mut FontSystem,
-    id: cosmic_text::fontdb::ID,
-    ch: char,
-) -> Option<u16> {
+pub(crate) fn cmap_glyph_of(system: &mut FontSystem, id: fontdb::ID, ch: char) -> Option<u16> {
     let (font, index) = loaded_face(system, id)?;
     let font = swash::FontRef::from_index(font.data(), index as usize)?;
     Some(font.charmap().map(ch))
@@ -644,7 +599,7 @@ impl GlyphCache {
     }
 
     /// 外した字体の画像だけを捨てる。ほかの字体の画像と、その順番は残す。
-    fn forget_fonts(&mut self, gone: &[cosmic_text::fontdb::ID]) {
+    fn forget_fonts(&mut self, gone: &[fontdb::ID]) {
         self.png.forget_fonts(gone);
         let before = self.images.len();
         self.images.retain(|key, image| {
@@ -732,10 +687,15 @@ fn scaler<'a>(
         .size(f32::from_bits(key.size_bits))
         .hint(!key.flags.contains(GlyphFlags::DISABLE_HINTING));
     if let Some(axis) = font.variations().find_by_tag(wght) {
-        builder = builder.normalized_coords(font.variations().normalized_coords([(
-            wght,
-            f32::from(key.weight).clamp(axis.min_value(), axis.max_value()),
-        )]));
+        builder = builder.normalized_coords(
+            font.variations().normalized_coords([(
+                wght,
+                // 細工された字体は、軸の最小が最大より大きいことがある（`clamp` は、そのときパニックする）。
+                f32::from(key.weight)
+                    .max(axis.min_value())
+                    .min(axis.max_value()),
+            )]),
+        );
     }
     builder.build()
 }
@@ -845,7 +805,7 @@ fn outline_commands(
 ///
 /// 字体のデータベースの型に触れるのはこの関数と `environment_key_of` だけにする。
 fn system_faces_key(system: &FontSystem, user: &HashMap<FontKey, UserFont>, h: &mut KeyWriter) {
-    use cosmic_text::fontdb::Style;
+    use fontdb::Style;
     let mut faces: Vec<u64> = system
         .db()
         .faces()
@@ -895,7 +855,7 @@ fn environment_key_of(
     system_faces_key(system, user, &mut h);
     // 総称の家族名（serif などの行き先）。面が同じでも行き先が違えば、選ばれる字体が変わる。
     {
-        use cosmic_text::fontdb::Family;
+        use fontdb::Family;
         let db = system.db();
         for family in [
             Family::Serif,
@@ -909,7 +869,7 @@ fn environment_key_of(
     }
     // 利用者の字体は、面の番号の順に混ぜる。同じ点数の字体は面の番号の小さいほうが選ばれるので、
     // 足した順（番号の順）が違えば組みが変わりうる。番号は同じ Engine の中でだけ比べる。
-    let mut users: Vec<(cosmic_text::fontdb::ID, FontKey)> = user
+    let mut users: Vec<(fontdb::ID, FontKey)> = user
         .iter()
         .filter_map(|(key, font)| font.ids.iter().min().map(|id| (*id, *key)))
         .collect();
@@ -1012,7 +972,7 @@ impl Fonts {
                 .filter(|key| state.book_fonts.get(key).is_some_and(|font| font.refs <= 1))
                 .copied()
                 .collect();
-            let gone_ids: Vec<cosmic_text::fontdb::ID> = gone
+            let gone_ids: Vec<fontdb::ID> = gone
                 .iter()
                 .flat_map(|key| state.book_fonts[key].ids.iter().copied())
                 .collect();
@@ -1095,7 +1055,7 @@ impl Fonts {
     /// 面は一時のデータベースで読み、家族名だけを内部の名前に替えて本体へ入れる。
     /// 家族名で引くと、前に開いた別の本の字体と取り違えないようにするため。
     pub(crate) fn add_book_font(&self, key: FontKey, sfnt: Arc<Vec<u8>>) -> Option<BookFont> {
-        use cosmic_text::fontdb::{Database, Language, Source, Style};
+        use fontdb::{Database, Language, Source, Style};
         if let Some(known) = self.acquire_book_font(key) {
             return Some(known);
         }
@@ -1286,17 +1246,15 @@ impl Fonts {
     /// outlines itself instead of asking for [`Fonts::glyph_image`].
     ///
     /// Returns `None` when the font is not in these `Fonts`, or when its
-    /// file can no longer be read (a system font that was uninstalled).
+    /// file could not be read the first time it was needed (a system font
+    /// that was uninstalled). The file is read once and shared, so a file
+    /// that becomes unreadable later does not change the answer while these
+    /// `Fonts` live.
     pub fn font_data(&self, id: FontId) -> Option<FontData> {
-        use cosmic_text::fontdb::Source;
-        let state = self.lock();
-        let face = state.system.db().face(id.0)?;
-        let face_index = face.index;
-        let bytes: Arc<dyn AsRef<[u8]> + Send + Sync> = match &face.source {
-            Source::Binary(data) => Arc::clone(data),
-            Source::SharedFile(_, data) => Arc::clone(data),
-            Source::File(path) => Arc::new(std::fs::read(path).ok()?),
-        };
+        let mut state = self.lock();
+        // 一度使った面は、同じ写し（mmap）を返す。ファイルを毎回読み直さない。
+        let font = state.system.get_font(id.0)?;
+        let (bytes, face_index) = (font.shared(), font.index());
         Some(FontData { bytes, face_index })
     }
 }
@@ -1313,28 +1271,16 @@ mod tests {
 
     #[test]
     fn glyph_flags_keep_the_bit_values() {
-        assert_eq!(
-            GlyphFlags::FAKE_ITALIC.bits(),
-            CacheKeyFlags::FAKE_ITALIC.bits()
-        );
-        assert_eq!(
-            GlyphFlags::DISABLE_HINTING.bits(),
-            CacheKeyFlags::DISABLE_HINTING.bits()
-        );
-        assert_eq!(
-            GlyphFlags::PIXEL_FONT.bits(),
-            CacheKeyFlags::PIXEL_FONT.bits()
-        );
+        // 旗の値は、字形の画像の鍵と公開の `bits()` に出るので、数で固定する。
+        assert_eq!(GlyphFlags::FAKE_ITALIC.bits(), 1);
+        assert_eq!(GlyphFlags::DISABLE_HINTING.bits(), 2);
+        assert_eq!(GlyphFlags::PIXEL_FONT.bits(), 4);
         let both = GlyphFlags::from_bits_truncate(3);
         assert!(both.contains(GlyphFlags::FAKE_ITALIC));
         assert!(both.contains(GlyphFlags::DISABLE_HINTING));
         assert!(!both.contains(GlyphFlags::PIXEL_FONT));
         assert_eq!(GlyphFlags::from_bits_truncate(0x18), GlyphFlags::empty());
         assert!(GlyphFlags::default().is_empty());
-        assert_eq!(
-            GlyphFlags::from_cache_key_flags(CacheKeyFlags::FAKE_ITALIC),
-            GlyphFlags::FAKE_ITALIC
-        );
     }
 
     #[test]
@@ -1348,7 +1294,7 @@ mod tests {
 
     #[test]
     fn font_id_debug_matches_the_wrapped_id() {
-        let id = cosmic_text::fontdb::ID::dummy();
+        let id = fontdb::ID::dummy();
         assert_eq!(format!("{:?}", FontId(id)), format!("{id:?}"));
     }
 
@@ -1381,8 +1327,27 @@ mod tests {
         ));
         assert!(data.face_index() < 64);
         assert!(format!("{data:?}").contains("face_index"));
-        let unknown = FontId(cosmic_text::fontdb::ID::dummy());
+        // 一度使った面は、呼ぶたびに同じ中身（ファイルの字体は同じ写し）を返す。読み直さない。
+        let again = fonts.font_data(glyph.font_id).expect("font data");
+        assert_eq!(data.bytes().as_ptr(), again.bytes().as_ptr());
+        let unknown = FontId(fontdb::ID::dummy());
         assert!(fonts.font_data(unknown).is_none());
+    }
+
+    /// ファイルの字体は、1 度読んだ面を同じ写しで返す（`font_data` も、整形も同じ写しを通る）。
+    #[test]
+    fn a_font_file_is_mapped_once_and_shared() {
+        let path = std::env::temp_dir().join(format!("hayate-font-map-{}.ttf", std::process::id()));
+        std::fs::write(&path, include_bytes!("../tests/fonts/HayateTestSerif.ttf")).unwrap();
+        let mut db = fontdb::Database::new();
+        db.load_font_source(fontdb::Source::File(path.clone()));
+        let id = db.faces().next().expect("a face").id;
+        let mut system = FontSystem::new_with_locale_and_db("ja".to_string(), db);
+        let first = system.get_font(id).expect("loads");
+        let second = system.get_font(id).expect("loads");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.data().as_ptr(), (*second.shared()).as_ref().as_ptr());
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -1486,14 +1451,13 @@ mod tests {
 
     #[test]
     fn outline_pixels_counts_the_box_of_the_points() {
-        use cosmic_text::Command;
         assert_eq!(outline_pixels(&[]), None);
         assert_eq!(outline_pixels(&[Command::Close]), None);
     }
 
     fn key(glyph_id: u16) -> GlyphKey {
         GlyphKey {
-            font_id: cosmic_text::fontdb::ID::dummy(),
+            font_id: fontdb::ID::dummy(),
             glyph_id,
             size_bits: 20.0f32.to_bits(),
             weight: 400,
@@ -1808,6 +1772,8 @@ mod tests {
     const BITMAP_DUPE_FONT: &[u8] = include_bytes!("../tests/fonts/HayateTestBitmapDupe.ttf");
     const CBDT_IHDR_FONT: &[u8] = include_bytes!("../tests/fonts/HayateTestCbdtIhdr.ttf");
     const CBDT_DEPTH8_FONT: &[u8] = include_bytes!("../tests/fonts/HayateTestCbdtDepth8.ttf");
+    const CFF_FONT: &[u8] = include_bytes!("../tests/fonts/HayateTestCff.otf");
+    const COLLECTION_FONT: &[u8] = include_bytes!("../tests/fonts/HayateTestCollection.ttc");
     const HINTED_FONT: &[u8] = include_bytes!("../tests/fonts/HayateTestHinted.ttf");
     const SERIF_FONT: &[u8] = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
 
@@ -2142,7 +2108,7 @@ mod tests {
         let (engine, glyph) = test_font_glyph(SERIF_FONT, "HayateTestSerif", 'A');
         let fonts = engine.fonts();
         let mut g = glyph.clone();
-        g.font_id = FontId(cosmic_text::fontdb::ID::dummy());
+        g.font_id = FontId(fontdb::ID::dummy());
         assert!(fonts.glyph_image(&g, 1.0).is_none());
         assert!(fonts.lock().render_fonts.is_empty());
         // A face that is there is remembered.
@@ -2358,5 +2324,67 @@ mod tests {
         engine.fonts().clear_glyph_cache();
         drawn_pixels(&engine, &glyphs[0], 16.0).expect("drawn again");
         assert_eq!(decoded(), before + 2);
+    }
+
+    #[test]
+    fn a_cff_outline_is_drawn_with_and_without_hinting() {
+        let drawn = |flags: GlyphFlags| {
+            let (engine, glyph) = test_font_glyph(CFF_FONT, "HayateTestCff", 'A');
+            let mut g = glyph.clone();
+            g.font_size = 17.0;
+            g.flags = flags;
+            let image = engine.fonts().glyph_image(&g, 1.0).expect("drawn");
+            assert_eq!(image.kind, GlyphImageKind::Mask);
+            assert!(image.data().iter().any(|&p| p > 0));
+            image.data().to_vec()
+        };
+        // Both draw; whether hinting moves a pixel is up to the font code.
+        let _ = (
+            drawn(GlyphFlags::empty()),
+            drawn(GlyphFlags::DISABLE_HINTING),
+        );
+    }
+
+    #[test]
+    fn the_second_face_of_a_collection_is_drawn_from_its_own_outlines() {
+        use crate::display::DisplayItem;
+        use crate::{Book, Engine, LayoutSettings};
+        let mut engine = Engine::builder().system_fonts(false).build();
+        let loaded = engine.load_user_font_bytes(COLLECTION_FONT).expect("loads");
+        assert!(!loaded.families.is_empty());
+        let families = engine.available_font_families();
+        assert!(
+            families.contains(&"HayateTestCollA".to_string()),
+            "{families:?}"
+        );
+        assert!(
+            families.contains(&"HayateTestCollB".to_string()),
+            "{families:?}"
+        );
+        let image_of = |family: &str| {
+            let html = format!("<p style=\"font-family:{family}\">A</p>");
+            let pages = engine
+                .session(Book::from_html(&html, "t").unwrap())
+                .unwrap()
+                .layout(&LayoutSettings {
+                    font_family: family.to_string(),
+                    ..LayoutSettings::default()
+                })
+                .unwrap()
+                .pages;
+            let glyph = pages
+                .iter()
+                .flat_map(|page| &page.items)
+                .find_map(|item| match item {
+                    DisplayItem::Glyph(g) if g.ch == 'A' => Some(g.clone()),
+                    _ => None,
+                })
+                .expect("a glyph");
+            let image = engine.fonts().glyph_image(&glyph, 2.0).expect("drawn");
+            (image.width, image.height, image.data().to_vec())
+        };
+        let (a, b) = (image_of("HayateTestCollA"), image_of("HayateTestCollB"));
+        // The second face is wider and flatter.
+        assert!(b.0 > a.0 && b.1 < a.1, "{:?} {:?}", (a.0, a.1), (b.0, b.1));
     }
 }

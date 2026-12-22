@@ -78,7 +78,7 @@ struct Plan {
 /// `size` 画素の字に対する `glyph` の色のビットマップを描く。`face` は `data` を持つ面（復号した
 /// PNG を覚えるときの鍵の一部）。
 pub(super) fn render(
-    face_id: cosmic_text::fontdb::ID,
+    face_id: fontdb::ID,
     data: &[u8],
     index: u32,
     glyph: u16,
@@ -177,7 +177,7 @@ struct Decoded {
 /// 復号した PNG を見分ける鍵。同じ面の字体データの同じ位置・同じ長さは、同じ PNG。
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PngKey {
-    face: cosmic_text::fontdb::ID,
+    face: fontdb::ID,
     offset: usize,
     len: usize,
 }
@@ -233,7 +233,7 @@ impl PngCache {
     }
 
     /// 外した面の PNG だけを捨てる。
-    pub(super) fn forget_fonts(&mut self, gone: &[cosmic_text::fontdb::ID]) {
+    pub(super) fn forget_fonts(&mut self, gone: &[fontdb::ID]) {
         self.entries.retain(|(key, _)| !gone.contains(&key.face));
         self.bytes = self.entries.iter().map(|(_, d)| png_cost(d)).sum();
     }
@@ -611,7 +611,7 @@ pub(super) mod tests {
         pub(in crate::fonts) static DECODED: Cell<u32> = const { Cell::new(0) };
     }
 
-    fn key(face: cosmic_text::fontdb::ID, offset: usize) -> PngKey {
+    fn key(face: fontdb::ID, offset: usize) -> PngKey {
         PngKey {
             face,
             offset,
@@ -629,7 +629,7 @@ pub(super) mod tests {
 
     #[test]
     fn the_decoded_pngs_kept_are_few_and_the_oldest_go_first() {
-        let face = cosmic_text::fontdb::ID::dummy();
+        let face = fontdb::ID::dummy();
         let mut cache = PngCache::new();
         for n in 0..PNG_CACHE_ENTRIES + 3 {
             cache.insert(key(face, n), png_of(1000));
@@ -645,7 +645,7 @@ pub(super) mod tests {
 
     #[test]
     fn the_decoded_pngs_kept_take_a_bounded_number_of_bytes() {
-        let face = cosmic_text::fontdb::ID::dummy();
+        let face = fontdb::ID::dummy();
         let mut cache = PngCache::new();
         let third = PNG_CACHE_BYTES / 3 + 1;
         for n in 0..5 {

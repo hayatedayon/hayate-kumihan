@@ -1,0 +1,370 @@
+//! 候補の順の試験。
+//!
+//! 順は、cosmic-text の `FontFallbackIter` と `get_font_matches` が決めていたものを写して作った。
+//! 写したあと cosmic-text を外したので、そのときの結果を、控え（`GOLDEN_ORDERS`・`GOLDEN_UNIX_TABLE`）に
+//! 残して比べている。控えは、全部の組み合わせ（OS 3 つ、ロケール 8 つ、家族・太さ・幅・傾き・文字種・語）で
+//! cosmic-text が返した面の並びを、面の番号の並びにして FNV-1a 64 に通した値。
+//!
+//! 面は `test_faces` の合成の一覧（太さ違い、傾き、幅、等幅、絵文字、OS 3 つの表に出る家族名）に、
+//! 本の字体の印を持つ面を 1 つ足したもの。
+
+use super::*;
+use crate::fonts::BOOK_FAMILY_MARKER;
+use crate::test_faces;
+use fontdb::Language;
+use unicode_script::UnicodeScript;
+
+const LOCALES: &[&str] = &["ja", "ja-JP", "en-US", "zh-TW", "zh-HK", "ko", "zh-CN", ""];
+const OSES: &[Os] = &[Os::Unix, Os::Windows, Os::Macos];
+const BOOK_NAME: &str = "\u{1}kumihan-book-test";
+
+/// 合成の面と、本の字体の印を持つ面 1 つを入れたデータベース。ほかに macOS の表が禁じる
+/// `.LastResort` の面も入れる。
+fn database() -> Database {
+    let mut db = Database::new();
+    let ids = test_faces::install(&mut db);
+    let template = db.face(ids[0]).expect("面がある").clone();
+    for (families, post_script) in [
+        (
+            vec![
+                (BOOK_NAME.to_string(), Language::English_UnitedStates),
+                (
+                    BOOK_FAMILY_MARKER.to_string(),
+                    Language::English_UnitedStates,
+                ),
+            ],
+            "BookFace",
+        ),
+        (
+            vec![(".LastResort".to_string(), Language::English_UnitedStates)],
+            "LastResort",
+        ),
+    ] {
+        let mut info = template.clone();
+        info.families = families;
+        info.post_script_name = post_script.to_string();
+        db.push_face_info(info);
+    }
+    db.set_monospace_family("Noto Sans Mono");
+    db.set_sans_serif_family("Open Sans");
+    db.set_serif_family("DejaVu Serif");
+    db
+}
+
+fn families() -> Vec<Family<'static>> {
+    let mut out: Vec<Family<'static>> = test_faces::FACES
+        .iter()
+        .map(|spec| Family::Name(spec.family))
+        .collect();
+    out.dedup();
+    out.push(Family::Name("Nosuch"));
+    out.push(Family::Name(BOOK_NAME));
+    out.extend([
+        Family::Serif,
+        Family::SansSerif,
+        Family::Monospace,
+        Family::Cursive,
+        Family::Fantasy,
+    ]);
+    out
+}
+
+/// FNV-1a 64 に、文字列を足す。
+fn feed(h: &mut u64, text: &str) {
+    for byte in text.bytes() {
+        *h ^= u64::from(byte);
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// OS とロケールごとの、cosmic-text が返した並びの控え（OS、ロケール、組み合わせの数、値）。
+const GOLDEN_ORDERS: &[(Os, &str, usize, u64)] = &[
+    (Os::Unix, "ja", 10296, 0x5e0b0e3c4a81d429),
+    (Os::Unix, "ja-JP", 10296, 0xcb8bf374f3d48919),
+    (Os::Unix, "en-US", 10296, 0xcb8bf374f3d48919),
+    (Os::Unix, "zh-TW", 10296, 0x4783119ef9cb240d),
+    (Os::Unix, "zh-HK", 10296, 0x4783119ef9cb240d),
+    (Os::Unix, "ko", 10296, 0x4783119ef9cb240d),
+    (Os::Unix, "zh-CN", 10296, 0xcb8bf374f3d48919),
+    (Os::Unix, "", 10296, 0xcb8bf374f3d48919),
+    (Os::Windows, "ja", 10296, 0x82d3e38527b57ca5),
+    (Os::Windows, "ja-JP", 10296, 0x716a9b0575626495),
+    (Os::Windows, "en-US", 10296, 0x716a9b0575626495),
+    (Os::Windows, "zh-TW", 10296, 0xa7f4d81d510f405d),
+    (Os::Windows, "zh-HK", 10296, 0xa7f4d81d510f405d),
+    (Os::Windows, "ko", 10296, 0xa7f4d81d510f405d),
+    (Os::Windows, "zh-CN", 10296, 0x716a9b0575626495),
+    (Os::Windows, "", 10296, 0x716a9b0575626495),
+    (Os::Macos, "ja", 10296, 0x2a17b1c1d7ff89dd),
+    (Os::Macos, "ja-JP", 10296, 0xfb29955a9a18ede1),
+    (Os::Macos, "en-US", 10296, 0xfb29955a9a18ede1),
+    (Os::Macos, "zh-TW", 10296, 0xfb29955a9a18ede1),
+    (Os::Macos, "zh-HK", 10296, 0xfb29955a9a18ede1),
+    (Os::Macos, "ko", 10296, 0xfb29955a9a18ede1),
+    (Os::Macos, "zh-CN", 10296, 0xfb29955a9a18ede1),
+    (Os::Macos, "", 10296, 0xfb29955a9a18ede1),
+];
+
+/// 覚えを通る道（同じ `MatchCache` を使い続ける）と、通らない道（毎回新しい `MatchCache`）は、
+/// 指定・文字種・語を混ぜて続けて呼んでも、覚えの上限を超えて捨てたあとも、同じ並びを返す。
+#[test]
+fn the_remembered_order_is_the_order_of_the_first_time() {
+    let db = database();
+    let mut cache = MatchCache::default();
+    let scripts_pool = [
+        Script::Han,
+        Script::Hiragana,
+        Script::Katakana,
+        Script::Latin,
+        Script::Arabic,
+        Script::Hebrew,
+        Script::Hangul,
+        Script::Thai,
+        Script::Common,
+        Script::Yi,
+    ];
+    let words = ["見る", "", "abc", "あ"];
+    let mut calls = 0usize;
+    let mut check =
+        |cache: &mut MatchCache, os, locale, request: &Request<'_>, scripts: &[Script], word| {
+            let fresh = candidates(
+                &db,
+                os,
+                &[BOOK_FAMILY_MARKER],
+                locale,
+                request,
+                scripts,
+                word,
+            );
+            let kept = candidates_cached(
+                cache,
+                &db,
+                os,
+                &[BOOK_FAMILY_MARKER],
+                locale,
+                request,
+                scripts,
+                word,
+            )
+            .to_vec();
+            assert_eq!(fresh, kept, "{os:?} {locale:?} {scripts:?} {word:?}");
+            calls += 1;
+        };
+    // 文字種の組を、先頭の並びの覚えの上限（64 組）を超えるほど変えて、同じ指定で何度も呼ぶ。
+    for family in families() {
+        let request = Request {
+            family,
+            weight: Weight(400),
+            stretch: Stretch::Normal,
+            style: Style::Normal,
+        };
+        for a in 0..scripts_pool.len() {
+            for b in 0..scripts_pool.len() {
+                for c in [None, Some(0usize), Some(3), Some(7)] {
+                    let mut scripts = vec![scripts_pool[a], scripts_pool[b]];
+                    scripts.extend(c.map(|c| scripts_pool[c]));
+                    for word in words {
+                        check(&mut cache, Os::Unix, "ja", &request, &scripts, word);
+                    }
+                }
+            }
+        }
+    }
+    // 指定を、指定の覚えの上限（256 通り）を超えるほど変える（太さを 1 通りずつ）。
+    for weight in 1..=300u16 {
+        let request = Request {
+            family: Family::Serif,
+            weight: Weight(weight),
+            stretch: Stretch::Normal,
+            style: Style::Normal,
+        };
+        for os in [Os::Unix, Os::Windows, Os::Macos] {
+            check(&mut cache, os, "ja", &request, &[Script::Han], "見る");
+            check(&mut cache, os, "en-US", &request, &[], "abc");
+        }
+    }
+    assert!(calls > 3000, "{calls}");
+}
+
+#[test]
+fn the_order_equals_the_recorded_order_of_cosmic_text() {
+    let script_sets: &[&[Script]] = &[
+        &[],
+        &[Script::Han],
+        &[Script::Hiragana],
+        &[Script::Han, Script::Latin],
+        &[Script::Arabic],
+        &[Script::Hebrew],
+        &[Script::Hangul],
+        &[Script::Common],
+        &[Script::Han, Script::Hiragana, Script::Katakana],
+        &[Script::Yi],
+        &[Script::Thai],
+    ];
+    let words = ["見る", "", "abc"];
+    let db = database();
+    let face_ids: Vec<ID> = db.faces().map(|f| f.id).collect();
+    let index = |id: ID| face_ids.iter().position(|f| *f == id).expect("面");
+    let mut total = 0usize;
+    for &(os, locale, cases_expected, expected) in GOLDEN_ORDERS {
+        let mut h = FNV_START;
+        let mut cases = 0usize;
+        for family in families() {
+            for weight in [300, 400, 700] {
+                for stretch in [Stretch::Normal, Stretch::Condensed] {
+                    for style in [Style::Normal, Style::Italic] {
+                        let request = Request {
+                            family,
+                            weight: Weight(weight),
+                            stretch,
+                            style,
+                        };
+                        for &scripts in script_sets {
+                            for word in words {
+                                let order: Vec<usize> = candidates(
+                                    &db,
+                                    os,
+                                    &[BOOK_FAMILY_MARKER],
+                                    locale,
+                                    &request,
+                                    scripts,
+                                    word,
+                                )
+                                .into_iter()
+                                .map(index)
+                                .collect();
+                                feed(&mut h, &format!("{order:?}"));
+                                cases += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 控えを意図して変えるとき（字体の一覧や表を変えたとき）は、`HAYATE_PRINT_GOLDEN=1` で新しい行を出す。
+        if std::env::var_os("HAYATE_PRINT_GOLDEN").is_some() {
+            println!("    ({os:?}, {locale:?}, {cases}, {h:#018x}),");
+        }
+        assert_eq!(cases, cases_expected, "{os:?} locale={locale:?}");
+        assert_eq!(h, expected, "{os:?} locale={locale:?} actual={h:#018x}");
+        total += cases;
+    }
+    assert!(total > 100_000, "{total}");
+}
+
+#[test]
+fn the_orders_are_not_all_the_same() {
+    // 表が効いていること（3 つの OS と、ロケールで順が変わること）を確かめる。
+    let db = database();
+    let request = Request {
+        family: Family::Name("Nosuch"),
+        weight: Weight(400),
+        stretch: Stretch::Normal,
+        style: Style::Normal,
+    };
+    let order = |os, locale| {
+        candidates(
+            &db,
+            os,
+            &[BOOK_FAMILY_MARKER],
+            locale,
+            &request,
+            &[Script::Han],
+            "見",
+        )
+    };
+    assert_ne!(order(Os::Unix, "ja"), order(Os::Windows, "ja"));
+    assert_ne!(order(Os::Windows, "ja"), order(Os::Macos, "ja"));
+    assert_ne!(order(Os::Unix, "ja"), order(Os::Unix, "en-US"));
+    // 漢字は、ロケールがちょうど `ja` でないと中国語の字体に行く（今の動きをそのまま写した）。
+    assert_ne!(order(Os::Unix, "ja"), order(Os::Unix, "ja-JP"));
+}
+
+#[test]
+fn a_book_face_is_never_a_fallback_but_can_be_named() {
+    let db = database();
+    let book = db
+        .faces()
+        .find(|face| face.post_script_name == "BookFace")
+        .map(|face| face.id)
+        .expect("本の面がある");
+    for &os in OSES {
+        let other = Request {
+            family: Family::Name("Nosuch"),
+            weight: Weight(400),
+            stretch: Stretch::Normal,
+            style: Style::Normal,
+        };
+        let order = candidates(
+            &db,
+            os,
+            &[BOOK_FAMILY_MARKER],
+            "ja",
+            &other,
+            &[Script::Han],
+            "見",
+        );
+        assert!(!order.contains(&book), "{os:?}");
+        let named = Request {
+            family: Family::Name(BOOK_NAME),
+            ..other
+        };
+        let order = candidates(
+            &db,
+            os,
+            &[BOOK_FAMILY_MARKER],
+            "ja",
+            &named,
+            &[Script::Han],
+            "見",
+        );
+        assert_eq!(order.first(), Some(&book), "{os:?}");
+    }
+}
+
+/// 表の全部（共通・禁じる家族・全部の文字種とロケールの組）を FNV-1a 64 に通した値。
+fn table_hash(os: Os) -> u64 {
+    let mut h = FNV_START;
+    feed(&mut h, &format!("{:?}{:?}", os.common(), os.forbidden()));
+    let mut seen = BTreeSet::new();
+    for code in 0..=0x10FFFFu32 {
+        let Some(ch) = char::from_u32(code) else {
+            continue;
+        };
+        let script = ch.script();
+        if !seen.insert(script as u8) {
+            continue;
+        }
+        for locale in LOCALES {
+            feed(
+                &mut h,
+                &format!("{script:?}{locale}{:?}", os.script(script, locale)),
+            );
+        }
+    }
+    assert!(seen.len() > 100, "{}", seen.len());
+    h
+}
+
+/// Unix の表の控え。cosmic-text の `PlatformFallback`（Unix）が返した値と同じことを、外す前に確かめた。
+const GOLDEN_UNIX_TABLE: u64 = 0x8fb1d09c3d5642d6;
+/// Windows・macOS の表の控え（外した時点の写しから取った値。並びの控えと合わせて、表が変わると落ちる）。
+const GOLDEN_WINDOWS_TABLE: u64 = 0x1f0b6e0b2ad83d4e;
+const GOLDEN_MACOS_TABLE: u64 = 0x5673780e0bf34571;
+
+#[test]
+fn the_tables_are_the_recorded_tables() {
+    let (unix, windows, macos) = (
+        table_hash(Os::Unix),
+        table_hash(Os::Windows),
+        table_hash(Os::Macos),
+    );
+    assert_ne!(unix, windows);
+    assert_ne!(windows, macos);
+    assert_ne!(unix, macos);
+    assert_eq!(unix, GOLDEN_UNIX_TABLE);
+    assert_eq!(windows, GOLDEN_WINDOWS_TABLE);
+    assert_eq!(macos, GOLDEN_MACOS_TABLE);
+}

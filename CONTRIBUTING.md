@@ -122,6 +122,17 @@ The synthetic books are made by `tools/verify/src/synth.rs`; write them out as E
 
 For a change that should not alter typesetting, `cargo run -p hayate-kumihan-verify -- firstdiff <before-executable> <after-executable> <book-file>` typesets the same book with both and prints the first item that differs.
 
+### 字形と字体の並びの記録 / Records of glyph runs and font order
+
+`crates/kumihan/tests/golden/shaping-corpus.tsv` は入力ごとの字形の並び（字形を作る処理、つまり整形の結果）を、`crates/kumihan/src/font_order/tests.rs` の `GOLDEN_ORDERS` は字体を選ぶ優先順（字体の並び）を記録していて、どちらかが意図なく変わるとテストが落ちます。
+落ちたときは、失敗の出力にある最初の数件の字形の並びを読み、変えたつもりの入力の字形だけが変わっているかを確かめてください。
+意図した変更なら、`HAYATE_UPDATE_GOLDEN=1 cargo test -p hayate-kumihan --lib the_shaping_equals` で字形の記録を書き直し、その差を、理由を書いたコミットのメッセージとともに同じ Pull Request に入れてください。
+字体の並びの記録は、`HAYATE_PRINT_GOLDEN=1 cargo test -p hayate-kumihan --lib font_order` が出す行を、`GOLDEN_ORDERS` に貼って直します。
+字形を作る harfrust は、patch 版（x.y.Z の Z）の更新でも字形の並びが変わりうるので、Dependabot は harfrust だけを別のグループ（`.github/dependabot.yml` の `cargo-shaper-review`）にして、自動ではマージしません。
+harfrust を上げるときは、字形の記録と字体の並びの記録の 2 つのテストを通し、差を読んでください。
+
+`crates/kumihan/tests/golden/shaping-corpus.tsv` records the glyph run of each input (the result of shaping, the step that builds the glyphs), and `GOLDEN_ORDERS` in `crates/kumihan/src/font_order/tests.rs` records the font order (the order in which fonts are tried); the tests fail when either changes without intent. When one fails, read the first few glyph runs in the failure output and check that only the glyphs of the inputs you meant to change have changed. If the change is intended, rewrite the glyph record with `HAYATE_UPDATE_GOLDEN=1 cargo test -p hayate-kumihan --lib the_shaping_equals` and include the difference in the same pull request, with the reason in the commit message. For the font order, paste the lines printed by `HAYATE_PRINT_GOLDEN=1 cargo test -p hayate-kumihan --lib font_order` into `GOLDEN_ORDERS`. Even a patch update (the Z of x.y.Z) of harfrust, which builds the glyphs, can change glyph runs, so Dependabot opens harfrust alone in its own group (`cargo-shaper-review` in `.github/dependabot.yml`) and does not merge it automatically. When you update harfrust, pass both record tests (the glyph record and the font order record) and read the difference.
+
 ### fuzz
 
 `crates/kumihan/fuzz/` に cargo-fuzz の的が 3 つ（`open_bytes`、`layout_html`、`shape_text`）あり、CI では動かしません。
@@ -215,8 +226,9 @@ Dependencies are updated in one of two ways: the pull requests Dependabot opens 
 
 **Dependabot** は、毎週月曜の 9 時（JST）に、Cargo と GitHub Actions のそれぞれについて、minor と patch の更新を 1 つの Pull Request にまとめて開きます。
 メジャー更新は、同じ種類ごとに、名前が `-review` で終わるグループ（`cargo-major-review` など）の 1 つの Pull Request にまとめて開き、自動ではマージしません。
+字形を作る harfrust だけは、patch 版の更新でも `cargo-shaper-review` グループの確認用の Pull Request になり、セキュリティの更新の Pull Request も、`dependabot-auto-merge.yml` が名前とコミットの本文から見分けて自動ではマージしません。
 
-Every Monday at 09:00 JST Dependabot opens one pull request per ecosystem (Cargo and GitHub Actions) that groups the minor and patch updates. Major updates are opened as one pull request per kind of dependency, in a group whose name ends with `-review` (such as `cargo-major-review`), and are not merged automatically.
+Every Monday at 09:00 JST Dependabot opens one pull request per ecosystem (Cargo and GitHub Actions) that groups the minor and patch updates. Major updates are opened as one pull request per kind of dependency, in a group whose name ends with `-review` (such as `cargo-major-review`), and are not merged automatically. Only harfrust, which builds the glyphs, is opened in the `cargo-shaper-review` group even for a patch update (x.y.Z), and `dependabot-auto-merge.yml` leaves its pull requests, security updates included, to a person by looking at the title, the branch name and the commit message.
 
 - **Dependabot の Pull Request は、自動でマージされる。** minor と patch の更新は、`CI success` が通ると、**Dependabot auto-merge** が有効にした自動マージで `main` に入ります。落ちた Pull Request は自動ではマージされず、人が原因を調べます。リポジトリが非公開の間は、GitHub の制限でブランチ保護と自動マージを使えないため、`dependabot-auto-merge.yml` は動きません。その間は、人が `CI success` を確かめて Pull Request をマージします。 / **Dependabot pull requests are merged automatically.** Once `CI success` passes, the auto-merge enabled by **Dependabot auto-merge** brings the minor and patch updates into `main`. A pull request whose CI fails is not merged automatically, and a person investigates the cause. While the repository is private, GitHub's limits leave branch protection and auto-merge unavailable, so `dependabot-auto-merge.yml` does not run. Until then, a person checks `CI success` and merges the pull request.
 - **手元で更新する。** CI の枠が無いときや、更新をまとめて確かめたいときに使います。`cargo update` で `Cargo.lock` を更新し、「チェック」のコマンドを通します。範囲の外にある新しい版は `cargo update --dry-run` の `available` の行で分かります。結果は 1 つのコミットにします。 / **Updating locally**, for when there are no CI minutes or you want to check the updates together: run `cargo update` to update `Cargo.lock` and pass the commands in “Checks.” Newer versions outside the ranges show up as the `available` lines of `cargo update --dry-run`. Commit the result as one commit.
@@ -225,7 +237,7 @@ Every Monday at 09:00 JST Dependabot opens one pull request per ecosystem (Cargo
 - 移行の手引きと CHANGELOG を読み（このライブラリが使う機能に関わる破壊的変更だけでよい）、`Cargo.toml` の範囲を直して `cargo update -p <crate>` で上げます。 / Read the migration guide and changelog (only the breaking changes that touch what the library uses), then edit the range in `Cargo.toml` and run `cargo update -p <crate>`.
 - 「チェック」のコマンドを通し、組版の結果が変わるおそれがあるものは、確認用の CLI で見本を描いて見比べます。 / Pass the commands in “Checks,” and for anything that may change the typesetting result, draw a sample with the checking CLI and compare.
 - 直せない・直すのが大きすぎるときは、上げずに戻し、理由をコミットのメッセージに書きます。 / If it cannot be fixed cheaply, revert it and write the reason in the commit message.
-- `zip`・`quick-xml`・`cosmic-text`・`tiny-skia`・`image` はワークスペースの `[workspace.dependencies]` にあり、複数のクレートが共有します。上げるときは、全クレートでビルドとテストを通します。 / `zip`, `quick-xml`, `cosmic-text`, `tiny-skia` and `image` are in `[workspace.dependencies]` and shared by several crates; when you upgrade one, build and test every crate.
+- `zip`・`quick-xml`・`tiny-skia`・`image` はワークスペースの `[workspace.dependencies]` にあり、複数のクレートが共有します。上げるときは、全クレートでビルドとテストを通します。 / `zip`, `quick-xml`, `tiny-skia` and `image` are in `[workspace.dependencies]` and shared by several crates; when you upgrade one, build and test every crate.
 
 新しい依存を足すときは、`cargo deny check` を通し、`deny.toml` のライセンスの許可を広げません。
 ライセンスの許可が要る依存は、足す前に相談してください。

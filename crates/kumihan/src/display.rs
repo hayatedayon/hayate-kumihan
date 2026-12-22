@@ -535,7 +535,7 @@ pub struct GlyphPlacement {
 }
 
 /// Baseline of an upright glyph, as a fraction of the font size below the
-/// top of its cell (cosmic-text's ascent ratio for the fonts we target).
+/// top of its cell (the ascent ratio of the fonts we target).
 const BASELINE_RATIO: f32 = 0.88;
 
 impl GlyphPlacement {
