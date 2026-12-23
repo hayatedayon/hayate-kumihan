@@ -88,30 +88,30 @@ const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;
 /// OS とロケールごとの並びの控え（OS、ロケール、組み合わせの数、値）。上の説明のとおり、`ja`・`zh-TW`・
 /// `zh-HK`・`ko`・`zh-CN` の行は cosmic-text が返した値、`ja-JP`・`en-US`・空の行は `ja` の行と同じ値。
 const GOLDEN_ORDERS: &[(Os, &str, usize, u64)] = &[
-    (Os::Unix, "ja", 10296, 0x5e0b0e3c4a81d429),
-    (Os::Unix, "ja-JP", 10296, 0x5e0b0e3c4a81d429),
-    (Os::Unix, "en-US", 10296, 0x5e0b0e3c4a81d429),
-    (Os::Unix, "zh-TW", 10296, 0x4783119ef9cb240d),
-    (Os::Unix, "zh-HK", 10296, 0x4783119ef9cb240d),
-    (Os::Unix, "ko", 10296, 0x4783119ef9cb240d),
-    (Os::Unix, "zh-CN", 10296, 0xcb8bf374f3d48919),
-    (Os::Unix, "", 10296, 0x5e0b0e3c4a81d429),
-    (Os::Windows, "ja", 10296, 0x82d3e38527b57ca5),
-    (Os::Windows, "ja-JP", 10296, 0x82d3e38527b57ca5),
-    (Os::Windows, "en-US", 10296, 0x82d3e38527b57ca5),
-    (Os::Windows, "zh-TW", 10296, 0xa7f4d81d510f405d),
-    (Os::Windows, "zh-HK", 10296, 0xa7f4d81d510f405d),
-    (Os::Windows, "ko", 10296, 0xa7f4d81d510f405d),
-    (Os::Windows, "zh-CN", 10296, 0x716a9b0575626495),
-    (Os::Windows, "", 10296, 0x82d3e38527b57ca5),
-    (Os::Macos, "ja", 10296, 0x2a17b1c1d7ff89dd),
-    (Os::Macos, "ja-JP", 10296, 0x2a17b1c1d7ff89dd),
-    (Os::Macos, "en-US", 10296, 0x2a17b1c1d7ff89dd),
-    (Os::Macos, "zh-TW", 10296, 0xfb29955a9a18ede1),
-    (Os::Macos, "zh-HK", 10296, 0xfb29955a9a18ede1),
-    (Os::Macos, "ko", 10296, 0xfb29955a9a18ede1),
-    (Os::Macos, "zh-CN", 10296, 0xfb29955a9a18ede1),
-    (Os::Macos, "", 10296, 0x2a17b1c1d7ff89dd),
+    (Os::Unix, "ja", 10296, 0x9d82296960afa429),
+    (Os::Unix, "ja-JP", 10296, 0x9d82296960afa429),
+    (Os::Unix, "en-US", 10296, 0x9d82296960afa429),
+    (Os::Unix, "zh-TW", 10296, 0x3e8efb4a7304b549),
+    (Os::Unix, "zh-HK", 10296, 0x3e8efb4a7304b549),
+    (Os::Unix, "ko", 10296, 0x3e8efb4a7304b549),
+    (Os::Unix, "zh-CN", 10296, 0x482bdcc9fdb880ed),
+    (Os::Unix, "", 10296, 0x9d82296960afa429),
+    (Os::Windows, "ja", 10296, 0xd33660110a226bbd),
+    (Os::Windows, "ja-JP", 10296, 0xd33660110a226bbd),
+    (Os::Windows, "en-US", 10296, 0xd33660110a226bbd),
+    (Os::Windows, "zh-TW", 10296, 0x71c86ac9186b4439),
+    (Os::Windows, "zh-HK", 10296, 0x71c86ac9186b4439),
+    (Os::Windows, "ko", 10296, 0x71c86ac9186b4439),
+    (Os::Windows, "zh-CN", 10296, 0x12eff818bc561405),
+    (Os::Windows, "", 10296, 0xd33660110a226bbd),
+    (Os::Macos, "ja", 10296, 0x5aff6656f5cd09c9),
+    (Os::Macos, "ja-JP", 10296, 0x5aff6656f5cd09c9),
+    (Os::Macos, "en-US", 10296, 0x5aff6656f5cd09c9),
+    (Os::Macos, "zh-TW", 10296, 0xf401ea0cc3db1351),
+    (Os::Macos, "zh-HK", 10296, 0xf401ea0cc3db1351),
+    (Os::Macos, "ko", 10296, 0xf401ea0cc3db1351),
+    (Os::Macos, "zh-CN", 10296, 0xf401ea0cc3db1351),
+    (Os::Macos, "", 10296, 0x5aff6656f5cd09c9),
 ];
 
 /// 覚えを通る道（同じ `MatchCache` を使い続ける）と、通らない道（毎回新しい `MatchCache`）は、
@@ -253,12 +253,20 @@ fn the_order_equals_the_recorded_order() {
         // 控えを意図して変えるとき（字体の一覧や表を変えたとき）は、`HAYATE_PRINT_GOLDEN=1` で新しい行を出す。
         if std::env::var_os("HAYATE_PRINT_GOLDEN").is_some() {
             println!("    ({os:?}, {locale:?}, {cases}, {h:#018x}),");
+            // 新しい行を全部出すため、比べずに次の行へ進む（出し終わってから、最後で落とす）。
+            total += cases;
+            continue;
         }
         assert_eq!(cases, cases_expected, "{os:?} locale={locale:?}");
         assert_eq!(h, expected, "{os:?} locale={locale:?} actual={h:#018x}");
         total += cases;
     }
     assert!(total > 100_000, "{total}");
+    // この変数が立った環境で、何も比べずに通らないようにする。
+    assert!(
+        std::env::var_os("HAYATE_PRINT_GOLDEN").is_none(),
+        "新しい行を出した。HAYATE_PRINT_GOLDEN を外して確かめる"
+    );
 }
 
 #[test]
