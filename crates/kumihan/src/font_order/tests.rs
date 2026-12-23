@@ -877,3 +877,179 @@ fn hong_kong_falls_back_to_the_taiwan_family() {
         assert_eq!(first_han_family(&db, os, HanForm::Tc), taiwan, "{os:?}");
     }
 }
+
+/// 文字種が空の語を、どの文字種の表で引くか。
+#[test]
+fn a_word_of_punctuation_is_looked_up_as_han_or_katakana() {
+    use super::punctuation_script;
+    for decided in [false, true] {
+        // Script_Extensions が Han を含む字（欧文と共用でないもの）。
+        for word in [
+            "、",
+            "。",
+            "「」",
+            "『』",
+            "【】",
+            "〔〕",
+            "・",
+            "〜",
+            "〆",
+            "｡｢｣､･",
+        ] {
+            assert_eq!(
+                punctuation_script(word, decided),
+                Some(Script::Han),
+                "{word}"
+            );
+        }
+        // 拡張が Common だけの全角の記号・数字・英字・空白、小さい形の約物、CJK の単位の記号は、範囲で拾う。
+        for word in [
+            "！",
+            "？",
+            "（）",
+            "：；",
+            "，．",
+            "［］",
+            "｛｝",
+            "～",
+            "１００％",
+            "ＡＢ",
+            "　",
+            "〒",
+            "︰",
+            "﹐﹑﹒﹔﹕﹖﹗",
+            "﹙﹚﹛﹜﹝﹞",
+            "﹟﹠﹡",
+            "﹨﹩﹪﹫",
+            "㎏",
+            "㎝",
+            "㏄",
+            "㌀",
+            "㍿",
+            // 丸数字の続きなど、拡張が Han のほかに Latin も含む字。
+            "㉑",
+            "㉟",
+            "㊱",
+            "㊿",
+            "㉿",
+            "㋌",
+            "㋏",
+            "㊀",
+        ] {
+            assert_eq!(
+                punctuation_script(word, decided),
+                Some(Script::Han),
+                "{word}"
+            );
+        }
+        // 小さい形の約物のうち、割り当てのない U+FE53・FE67 は対象外。
+        for word in ["\u{FE53}", "\u{FE67}"] {
+            assert_eq!(punctuation_script(word, decided), None, "{word:?}");
+        }
+        // かなだけを拡張に持つ字。
+        for word in ["ー", "゛", "゜", "ーー"] {
+            assert_eq!(
+                punctuation_script(word, decided),
+                Some(Script::Katakana),
+                "{word}"
+            );
+        }
+        // 漢字の約物と一緒なら Han（かなの約物より優先）。
+        assert_eq!(punctuation_script("ー、", decided), Some(Script::Han));
+        // 欧文と共用の字、範囲の外の記号、ASCII だけ、何も無い語は対象外。
+        for word in ["·", "※", ",.!?()", "", "-", "•"] {
+            assert_eq!(punctuation_script(word, decided), None, "{word}");
+        }
+    }
+    // 欧文と共用の約物は、言語が漢字の地域を決めているときだけ対象。
+    for word in ["“”", "‘’", "…", "‥", "—", "―", "……", "——"] {
+        assert_eq!(punctuation_script(word, false), None, "{word}");
+        assert_eq!(punctuation_script(word, true), Some(Script::Han), "{word}");
+    }
+    // 「”」だけの語を ASCII の引用符と取り違えない。
+    assert_eq!(punctuation_script("\"'", true), None);
+}
+
+/// 語が欧文の字を含むか。
+#[test]
+fn a_word_with_latin_letters_is_told_from_punctuation() {
+    use super::has_latin_letters;
+    for word in ["Apple。", "iPhone（", "v1．", "x、", "Café。", "1、"] {
+        assert!(has_latin_letters(word), "{word}");
+    }
+    for word in ["、", "。", "（）", "……", "ー", "“”", "１００％"] {
+        assert!(!has_latin_letters(word), "{word}");
+    }
+}
+
+/// `AFTER_COMMON` より後ろの文字種は、共通の表の後ろで引く。前の文字種は共通の表の前。
+#[test]
+fn scripts_after_the_marker_come_after_the_common_table() {
+    let db = han_database();
+    let request = Request {
+        family: Family::Name("Nosuch"),
+        weight: Weight(400),
+        stretch: Stretch::Normal,
+        style: Style::Normal,
+    };
+    for os in OSES {
+        let han_family = expected_han(*os);
+        let common_family = os.common().iter().copied().find(|f| {
+            db.faces()
+                .any(|face| face.weight == Weight(400) && face.families.iter().any(|(n, _)| n == f))
+        });
+        let order = |scripts: &[Script]| -> Vec<String> {
+            let ordered = candidates(
+                &db,
+                *os,
+                &[BOOK_FAMILY_MARKER],
+                HanForm::Ja,
+                &request,
+                scripts,
+                "x",
+            );
+            ordered.iter().map(|id| family_of(&db, *id)).collect()
+        };
+        let before = order(&[Script::Han]);
+        let after = order(&[AFTER_COMMON, Script::Han]);
+        let position = |list: &[String], name: &str| list.iter().position(|f| f == name);
+        assert_eq!(position(&before, han_family), Some(0), "{os:?}");
+        let common = common_family.expect("共通の表の家族が一覧にある");
+        let (h, c) = (position(&after, han_family), position(&after, common));
+        assert!(c < h, "{os:?}: {after:?}");
+        // 前の文字種だけを並べたときは、共通の表の前に地域の表が来る。
+        assert!(
+            position(&before, han_family) < position(&before, common),
+            "{os:?}"
+        );
+    }
+}
+
+fn expected_han(os: Os) -> &'static str {
+    match os {
+        Os::Unix => "Noto Sans CJK JP",
+        Os::Windows => "Yu Gothic",
+        Os::Macos => "Hiragino Sans",
+    }
+}
+
+/// 前置きの検査は、`punctuation_script` が拾う字を 1 字も落とさない（全部の字で確かめる）。
+#[test]
+fn the_cheap_check_does_not_miss_a_character_the_lookup_takes() {
+    use super::{may_have_punctuation, punctuation_script};
+    let mut taken = 0;
+    for u in 0..=0x10FFFFu32 {
+        let Some(c) = char::from_u32(u) else { continue };
+        let word = c.to_string();
+        if punctuation_script(&word, true).is_some() {
+            taken += 1;
+            assert!(may_have_punctuation(&word), "U+{u:04X}");
+        }
+    }
+    assert!(taken > 500, "{taken}");
+    // 欧文以外の字だけの語は、前置きで外れる。
+    for word in ["Москва", "Αθήνα", "مرحبا", "שלום", "สวัสดี", "नमस्ते", "한글"]
+    {
+        assert!(!may_have_punctuation(word), "{word}");
+    }
+}

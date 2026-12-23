@@ -316,6 +316,7 @@ impl Shaper<'_> {
         } else {
             Stretch::Normal
         };
+        let decided_han = style.han.or(self.han);
         let spec = super::native_shaper::Spec {
             size,
             family,
@@ -324,7 +325,8 @@ impl Shaper<'_> {
             style: style_of,
             features: &features,
             extra_forbidden: &[crate::fonts::BOOK_FAMILY_MARKER],
-            han: style.han.or(self.han).unwrap_or_else(|| self.fs.han()),
+            han: decided_han.unwrap_or_else(|| self.fs.han()),
+            han_decided: decided_han.is_some() && !style.han_off,
         };
         let raw: Vec<RawGlyph> = self.native.shape_line(self.fs, text, &spec);
         // Byte offset -> char index map, built once: counting
@@ -490,6 +492,7 @@ impl Shaper<'_> {
                     if g.glyph_id == 0 && !g.ch.is_whitespace() {
                         g.font_id = replacement.font_id;
                         g.glyph_id = replacement.glyph_id;
+                        g.flags = replacement.flags;
                         if g.advance <= 0.0 {
                             g.advance = replacement.advance;
                         }
