@@ -182,6 +182,7 @@ mod justify_default_tests;
 mod kfx;
 #[cfg(test)]
 mod kinsoku_table_tests;
+mod latin_book;
 mod layout;
 pub mod lazy;
 #[cfg(test)]
@@ -452,7 +453,8 @@ pub struct LayoutSettings {
     /// installed name is used (system fonts and fonts loaded into the engine; letter case is
     /// ignored). The words `serif`, `sans-serif`, `monospace`, `cursive` and `fantasy` without
     /// quotes are the generic families of CSS: the list stops at them. `serif` means the Mincho
-    /// family described below, and the other four mean what they mean in a style sheet. Which
+    /// family described below (the generic serif family in a Latin book), and the other four mean
+    /// what they mean in a style sheet. Which
     /// installed family a generic family stands for is chosen by the engine for each operating
     /// system, and chosen again when a font is loaded into the engine.
     ///
@@ -465,19 +467,40 @@ pub struct LayoutSettings {
     /// Text whose style sheet names only families that are not installed, and no generic family, is
     /// drawn with the body family too. Where no family of that list is installed either, the text is
     /// drawn with the fallback fonts. The page breaks then differ from a machine that has the named
-    /// family. `serif` does the same when no Mincho family is installed and the language of the book
-    /// (or `default_language`) is Japanese, Chinese or Korean, so that the Latin letters do not take
-    /// another style than the Han characters; for other books it is then the generic serif family.
+    /// family.
     ///
-    /// Characters the body family does not have are drawn with the fallback fonts. So are the Han
-    /// characters after a family that comes first in the style sheet, is installed and has no Han
-    /// glyphs (`font-family: Georgia, serif`, or an embedded Latin font): they do not go to the
-    /// body family.
+    /// A Latin book is a book in a language other than Japanese, Korean and Chinese, such as `en`
+    /// or `ru`. Chinese includes Cantonese (`yue`) and Classical Chinese (`lzh`), in any script and
+    /// region, and a book that names one of these languages among others is not Latin. A tag that
+    /// names no language (`und`, `mul`, `mis`, `zxx` or text that is not a tag) counts as no
+    /// language, and for a book that states none,
+    /// [`default_language`](LayoutSettings::default_language) decides. The language of the
+    /// operating system does not make a book Latin. A book whose sample is more than 20% Han
+    /// characters, kana and Hangul is not Latin either (a book labelled with the wrong language).
+    /// The sample is up to 4,000 letters, at most 500 from a chapter, from chapters of the reading
+    /// order spread over the whole book. In a Latin book, `serif` and a list with no installed name
+    /// are the generic serif family instead of the Mincho family (the Mincho family where no
+    /// generic serif family is installed).
     ///
-    /// The text of SVG images is not moved to the Mincho family: only the families the list names
+    /// Characters the first family does not have are drawn with the fallback fonts. Han characters,
+    /// kana and Hangul are looked up in the Mincho families before the other fallback fonts when the
+    /// text asks for a serif face. For text drawn with a family or font that its style sheet names,
+    /// that is when the first generic family of its CSS `font-family` list is `serif`. For text drawn
+    /// with the body family (no family, `serif`, or only names that are not installed), and for a
+    /// list with no generic family, this setting decides: its first generic family is `serif`, or it
+    /// has no generic family and names a Mincho family or no installed family. So with `sans-serif`
+    /// or a Gothic family here, a style sheet that writes `serif` alone, or after names that are
+    /// not installed, does not turn Han characters and kana into Mincho. Han characters take the
+    /// Mincho of their region, kana the Japanese one and Hangul the Korean one.
+    /// The families that follow the first one in a CSS list are not searched for these characters
+    /// (`Georgia, "MS Gothic", serif` draws them with a Mincho family, not with `MS Gothic`).
+    ///
+    /// SVG text that names a family is not moved to the Mincho family: only the families the list names
     /// are made available to it, and `serif` in the list makes the Mincho family of the body
     /// available, not the generic serif family. When the body is drawn with a Mincho family, SVG
-    /// text that names no family is drawn with that family too.
+    /// text that names no family is drawn with that family too. In a Latin book, `serif` in the list
+    /// makes the generic serif family available, and a body drawn with it takes the SVG text that
+    /// names no family.
     ///
     /// Bold text (`font-weight` 600 and up) is drawn with a bold face; the engine never makes a face
     /// bolder by smearing or doubling it. When the family has a face at 600 or more, the nearest one is
@@ -522,6 +545,10 @@ pub struct LayoutSettings {
     pub non_linear: NonLinear,
     /// The language assumed for a book that does not state one.
     ///
+    /// A language other than Japanese, Korean and Chinese, such as `en`, makes such a book a Latin
+    /// book, unless its sample is mostly Han characters, kana and Hangul (see
+    /// [`font_family`](LayoutSettings::font_family)).
+    ///
     /// It decides which region's Mincho family the body text takes when
     /// [`font_family`](LayoutSettings::font_family) is `serif` or names no
     /// installed family, and which font draws the Han characters that the body
@@ -538,9 +565,9 @@ pub struct LayoutSettings {
     ///
     /// Give a BCP 47 tag such as `ja`, `ko`, `zh-Hans` or `zh-TW`. A value
     /// like `zh_TW.UTF-8` is read too. `None`, the default, leaves it to the
-    /// language of the book and of the operating system. A language that
-    /// decides no form, such as `en`, is skipped like an absent one, and so is
-    /// text that is not a tag.
+    /// language of the book and of the operating system. For the form of Han
+    /// characters, a language that decides no form, such as `en`, is skipped like
+    /// an absent one, and so is text that is not a tag.
     ///
     /// To change the language of a book, set `book.metadata.language` before
     /// the book is given to [`Engine::session`]. The `language` of
@@ -559,9 +586,9 @@ pub struct LayoutSettings {
     /// them) is not read: the ruby is laid out in the language of `<ruby>` and
     /// of the elements outside it.
     ///
-    /// The cache key holds the form this field decides, not the tag: `zh-CN`
-    /// and `zh-Hans` share a key, and a value that decides no form is the same
-    /// as `None`.
+    /// The cache key holds what this field decides, not the tag: `zh-CN` and
+    /// `zh-Hans` share a key, so do `en` and `fr`, and text that is not a tag,
+    /// `und` or `zxx` is the same as `None`.
     pub default_language: Option<String>,
     /// The page size a font size is capped by, when it is not the page itself.
     /// A scroll lays out on a strip 2M px long on one axis; without this, the
@@ -919,6 +946,13 @@ impl LayoutSettings {
         self.default_language
             .as_deref()
             .and_then(crate::font_order::HanForm::of_language)
+    }
+
+    /// Whether `default_language` names a language other than Japanese, Korean and Chinese.
+    pub(crate) fn default_latin(&self) -> bool {
+        self.default_language
+            .as_deref()
+            .is_some_and(crate::font_order::HanForm::names_other_language)
     }
 
     /// The largest font size and line pitch a style may ask for: the larger

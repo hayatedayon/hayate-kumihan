@@ -228,6 +228,11 @@ pub fn book_cache_key(book: &Book) -> u64 {
         h.str("han-form");
         h.u8(han.code());
     }
+    // 欧文の本は本文の家族が変わる。本の言語がそう言うときだけ書く。本文の見本は章の中身で決まり、
+    // 章は上で書いている。
+    if book.metadata.latin_by_language() == Some(true) {
+        h.str("latin-book");
+    }
     // Walk the images by href: a `HashMap` has no stable order.
     let hrefs: Vec<&str> = book.image_hrefs().collect();
     h.usize(hrefs.len());
@@ -331,6 +336,10 @@ pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
     if let Some(han) = rounded.default_han() {
         h.str("default-han-form");
         h.u8(han.code());
+    }
+    // 言語を書いていない本を欧文の本にする既定の言語。言語の名前は書かない（`en` と `fr` は同じ組み）。
+    if rounded.default_latin() {
+        h.str("default-latin");
     }
     h.finish()
 }
@@ -777,9 +786,13 @@ mod tests {
         assert_ne!(key(Some("zh-TW")), key(Some("zh-HK")));
         assert_ne!(key(Some("ja")), key(None));
         // No tag, an unknown language and text that is not a tag leave the key as it was.
-        for tag in ["en-US", "", "xx", "\u{0}", "not a tag"] {
+        for tag in ["", "\u{0}", "not a tag"] {
             assert_eq!(key(Some(tag)), key(None), "{tag:?}");
         }
+        // A language other than Japanese, Korean and Chinese makes books without a language Latin books.
+        assert_ne!(key(Some("en-US")), key(None));
+        assert_eq!(key(Some("en-US")), key(Some("fr")));
+        assert_ne!(key(Some("en-US")), key(Some("ja")));
     }
 
     /// The language of the book is in the key as the form it decides, read by the one function
@@ -805,9 +818,12 @@ mod tests {
         assert_ne!(key(Some("ja"), &[]), key(Some("ko"), &[]));
         // The first that decides wins: `ja` before `ko`.
         assert_eq!(key(Some("ja"), &["ko"]), key(Some("ja"), &[]));
-        for tag in ["en-US", "", "xx"] {
+        for tag in ["", "und"] {
             assert_eq!(key(Some(tag), &[]), none, "{tag:?}");
         }
+        // A language other than Japanese, Korean and Chinese: a Latin book, the same key for all of them.
+        assert_ne!(key(Some("en-US"), &[]), none);
+        assert_eq!(key(Some("en-US"), &[]), key(Some("fr"), &[]));
     }
 
     /// A `lang` inside a chapter changes how the chapter looks, and the chapter text is in the key of

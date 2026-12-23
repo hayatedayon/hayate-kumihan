@@ -42,6 +42,7 @@ fn order(db: &Database, han: HanForm, weight: u16, scripts: &[Script], word: &st
     let request = Request {
         family: Family::Name(db.family_name(&Family::Monospace)),
         monospace: true,
+        mincho: false,
         weight: Weight(weight),
         stretch: Stretch::Normal,
         style: Style::Normal,
@@ -184,6 +185,7 @@ fn the_flag_decides_the_path_and_is_part_of_the_cache_key() {
         let request = Request {
             family: Family::Name(MONO),
             monospace,
+            mincho: false,
             weight: Weight(400),
             stretch: Stretch::Normal,
             style: Style::Normal,
@@ -226,6 +228,7 @@ fn the_macos_table_takes_the_added_families_only_where_the_first_has_no_face() {
         let request = Request {
             family: Family::Serif,
             monospace: false,
+            mincho: false,
             weight: Weight(weight),
             stretch: Stretch::Normal,
             style: Style::Normal,

@@ -116,7 +116,8 @@ fn svg_text_uses_the_same_families_for_the_five_generics() {
     db.set_cursive_family(names[3]);
     db.set_fantasy_family(names[4]);
     let mut fs = crate::fonts::new_font_system("ja".to_string(), db);
-    let svg = super::svg::build_svg_font_db(&mut fs, &[], &Default::default(), false, false, None);
+    let svg =
+        super::svg::build_svg_font_db(&mut fs, &[], &Default::default(), false, false, None, None);
     for (generic, name) in [
         SvgFamily::Serif,
         SvgFamily::SansSerif,

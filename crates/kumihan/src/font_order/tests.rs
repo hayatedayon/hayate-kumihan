@@ -166,6 +166,7 @@ fn the_remembered_order_is_the_order_of_the_first_time() {
         let request = Request {
             family,
             monospace: family == Family::Monospace,
+            mincho: false,
             weight: Weight(400),
             stretch: Stretch::Normal,
             style: Style::Normal,
@@ -187,6 +188,7 @@ fn the_remembered_order_is_the_order_of_the_first_time() {
         let request = Request {
             family: Family::Serif,
             monospace: false,
+            mincho: false,
             weight: Weight(weight),
             stretch: Stretch::Normal,
             style: Style::Normal,
@@ -261,6 +263,7 @@ fn the_order_equals_the_recorded_order() {
                         let request = Request {
                             family,
                             monospace: family == Family::Monospace,
+                            mincho: false,
                             weight: Weight(weight),
                             stretch,
                             style,
@@ -326,6 +329,7 @@ fn the_orders_are_not_all_the_same() {
     let request = Request {
         family: Family::Name("Nosuch"),
         monospace: false,
+        mincho: false,
         weight: Weight(400),
         stretch: Stretch::Normal,
         style: Style::Normal,
@@ -362,6 +366,7 @@ fn a_book_face_is_never_a_fallback_but_can_be_named() {
         let other = Request {
             family: Family::Name("Nosuch"),
             monospace: false,
+            mincho: false,
             weight: Weight(400),
             stretch: Stretch::Normal,
             style: Style::Normal,
@@ -574,6 +579,7 @@ fn first_han_family(db: &Database, os: Os, han: HanForm) -> String {
     let request = Request {
         family: Family::Name("Nosuch"),
         monospace: false,
+        mincho: false,
         weight: Weight(400),
         stretch: Stretch::Normal,
         style: Style::Normal,
@@ -688,6 +694,7 @@ fn only_han_and_bopomofo_follow_the_han_form() {
     let request = Request {
         family: Family::Name("Nosuch"),
         monospace: false,
+        mincho: false,
         weight: Weight(400),
         stretch: Stretch::Normal,
         style: Style::Normal,
@@ -745,6 +752,7 @@ fn the_remembered_head_follows_the_han_form() {
     let request = Request {
         family: Family::Name("Nosuch"),
         monospace: false,
+        mincho: false,
         weight: Weight(400),
         stretch: Stretch::Normal,
         style: Style::Normal,
@@ -849,6 +857,7 @@ fn a_new_slot_of_a_remembered_set_does_not_clear_the_others() {
     let request = Request {
         family: Family::Name("Nosuch"),
         monospace: false,
+        mincho: false,
         weight: Weight(400),
         stretch: Stretch::Normal,
         style: Style::Normal,
@@ -1053,6 +1062,7 @@ fn scripts_after_the_marker_come_after_the_common_table() {
     let request = Request {
         family: Family::Name("Nosuch"),
         monospace: false,
+        mincho: false,
         weight: Weight(400),
         stretch: Stretch::Normal,
         style: Style::Normal,

@@ -7,12 +7,17 @@ use crate::book::*;
 
 /// Plain text of one chapter, for search and position anchoring.
 pub fn chapter_plain_text(chapter: &Chapter) -> String {
+    crate::book::guarded_default(|| plain_text_of_markup(&chapter.xhtml, &chapter.href))
+}
+
+/// `chapter_plain_text` と同じ読み。章の一部（頭の何バイトか）も読める。
+pub(crate) fn plain_text_of_markup(xhtml: &str, href: &str) -> String {
     crate::book::guarded_default(|| {
         #[cfg(test)]
         fault::check("content");
         parse_chapter_inner(
-            &chapter.xhtml,
-            &chapter.href,
+            xhtml,
+            href,
             ParseChapterOpts {
                 relations: None,
                 build_plain_text: true,

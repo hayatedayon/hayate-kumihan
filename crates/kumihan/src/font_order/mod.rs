@@ -115,6 +115,8 @@ pub(crate) struct Request<'a> {
     pub(crate) style: Style,
     /// 等幅の道を通る（`family` は、解いた総称の家族の名前）。
     pub(crate) monospace: bool,
+    /// 指定の家族のあと、文字種の表の前に、漢字・かな・ハングルを地域の明朝で引く。
+    pub(crate) mincho: bool,
 }
 
 /// 面の並べ替えの鍵。フィールドの並びが比べる順（派生の `Ord` が使う）。
@@ -506,6 +508,7 @@ struct LastRequest {
     stretch: Stretch,
     style: Style,
     monospace: bool,
+    mincho: bool,
 }
 
 enum OwnedFamily {
@@ -539,6 +542,7 @@ impl LastRequest {
             stretch: request.stretch,
             style: request.style,
             monospace: request.monospace,
+            mincho: request.mincho,
         }
     }
 
@@ -548,6 +552,7 @@ impl LastRequest {
             && self.stretch == request.stretch
             && self.style == request.style
             && self.monospace == request.monospace
+            && self.mincho == request.mincho
             && self.extra_forbidden.len() == extra_forbidden.len()
             && self
                 .extra_forbidden
@@ -574,8 +579,13 @@ fn request_key(out: &mut String, os: Os, extra_forbidden: &[&str], request: &Req
     }
     let _ = write!(
         out,
-        "\u{0}{:?}\u{0}{}\u{0}{:?}\u{0}{:?}\u{0}{}",
-        request.family, request.weight.0, request.stretch, request.style, request.monospace
+        "\u{0}{:?}\u{0}{}\u{0}{:?}\u{0}{:?}\u{0}{}\u{0}{}",
+        request.family,
+        request.weight.0,
+        request.stretch,
+        request.style,
+        request.monospace,
+        request.mincho
     );
 }
 
@@ -722,28 +732,6 @@ pub(crate) fn candidates_cached(
     // 表の後ろに置く。
     let mono_first = early.is_empty() && late.is_empty();
 
-    // 指定の家族（等幅の道では、解いた総称の家族）。太さちょうどの面か、同じ側の近い面。
-    let mut head_face = default.map(|key| key.id).or(*default_near);
-    if is_mono && head_face.is_none() {
-        // 総称の家族が入っていなければ、ほかの等幅の面の先頭を代わりにする。全角の約物を持つ欧文の語は、
-        // 家族があって太字が無いときも、表より先にほかの等幅の面の先頭を置く（欧文の字を等幅で出す）。
-        if default_other.is_none() && !mono_same.is_empty() {
-            head_face = Some(mono_same.remove(0));
-        } else if early.is_empty() && !late.is_empty() {
-            if !mono_same.is_empty() {
-                head_face = Some(mono_same.remove(0));
-            } else if !mono_other.is_empty() {
-                head_face = Some(mono_other.remove(0));
-            }
-        }
-    }
-    out.extend(head_face.map(|id| vec![id]));
-    if mono_first {
-        out.extend(mono_same.iter().map(|&id| vec![id]));
-        // 太字を求めて、どの等幅の家族にも太字が無ければ、表の太字より先に、細い等幅で出す。
-        out.extend(mono_other.iter().map(|&id| vec![id]));
-    }
-
     // 文字種ごとの表と、共通の表。段ごとに、求めた太さと同じ側の面を持つ家族を表の順にたどる。600 未満を
     // 求めたときに太字の面しか無い家族は、その段の最後に置く。
     // `AFTER_COMMON` より後ろの文字種は、共通の表の後ろで引く（それも 1 つの段）。後ろの文字種があるときは、
@@ -778,6 +766,54 @@ pub(crate) fn candidates_cached(
         out.append(&mut bold_only);
     };
     let mut deferred: Vec<Vec<ID>> = Vec::new();
+    // 指定の家族（等幅の道では、解いた総称の家族）。太さちょうどの面か、同じ側の近い面。
+    let mut head_face = default.map(|key| key.id).or(*default_near);
+    if is_mono && head_face.is_none() {
+        // 総称の家族が入っていなければ、ほかの等幅の面の先頭を代わりにする。全角の約物を持つ欧文の語は、
+        // 家族があって太字が無いときも、表より先にほかの等幅の面の先頭を置く（欧文の字を等幅で出す）。
+        if default_other.is_none() && !mono_same.is_empty() {
+            head_face = Some(mono_same.remove(0));
+        } else if early.is_empty() && !late.is_empty() {
+            if !mono_same.is_empty() {
+                head_face = Some(mono_same.remove(0));
+            } else if !mono_other.is_empty() {
+                head_face = Some(mono_other.remove(0));
+            }
+        }
+    }
+    out.extend(head_face.map(|id| vec![id]));
+    // 本文が明朝のときは、指定の家族に無い漢字・かな・ハングルを、表のゴシックより先に明朝で引く。
+    // 地域は表と同じで、かなは日本、ハングルは韓国、漢字と注音は `han`。全角の約物で後ろに足す表の分も
+    // ここに入れて、同じ語の漢字と約物の調子をそろえる（頭の家族に無い欧文の記号は、共通の表の家族
+    // より先に明朝の欧文になる。欧文の語でほかの等幅の面を表より先に置く等幅の道とは、順が逆）。
+    // ただし頭の面が無いときは、後ろの表の分の明朝を共通の表の後ろに置く。先に置くと、「abc。」の欧文だけが
+    // 明朝になり、「ABC」の欧文（共通の表の家族）と違う面になるため。
+    let mincho_of = |part: &[Script]| -> Vec<&'static str> {
+        if !request.mincho || is_mono {
+            return Vec::new();
+        }
+        part.iter()
+            .filter_map(|&script| match script {
+                Script::Han | Script::Bopomofo => Some(han),
+                Script::Hiragana | Script::Katakana => Some(HanForm::Ja),
+                Script::Hangul => Some(HanForm::Ko),
+                _ => None,
+            })
+            .flat_map(|region| mincho(os, region))
+            .collect()
+    };
+    let mut head_mincho = mincho_of(early);
+    let mut after_common_mincho = mincho_of(late);
+    if head_face.is_some() {
+        head_mincho.append(&mut after_common_mincho);
+    }
+    stage(&mut out, &mut deferred, &head_mincho);
+    if mono_first {
+        out.extend(mono_same.iter().map(|&id| vec![id]));
+        // 太字を求めて、どの等幅の家族にも太字が無ければ、表の太字より先に、細い等幅で出す。
+        out.extend(mono_other.iter().map(|&id| vec![id]));
+    }
+
     let early_families: Vec<&str> = early
         .iter()
         .flat_map(|&script| os.script(script, han).iter().copied())
@@ -799,6 +835,7 @@ pub(crate) fn candidates_cached(
         .filter(|family| !catch_all.contains(family))
         .collect();
     stage(&mut out, &mut deferred, &common);
+    stage(&mut out, &mut deferred, &after_common_mincho);
     stage(&mut out, &mut deferred, &late_families);
     stage(&mut out, &mut deferred, catch_all);
     if !mono_first {

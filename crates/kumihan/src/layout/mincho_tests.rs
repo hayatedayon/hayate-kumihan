@@ -34,7 +34,7 @@ pub(super) fn system(os: Os, locale: &str, without: &[&str], added: &[(&str, u16
 }
 
 /// 表の明朝を全部持つ一覧（合成の面の Yu Mincho・Hiragino Mincho ProN・Noto Serif CJK JP は外して足し直す）。
-fn all_mincho(os: Os, locale: &str) -> FontSystem {
+pub(super) fn all_mincho(os: Os, locale: &str) -> FontSystem {
     let names = [
         "Yu Mincho",
         "MS Mincho",
@@ -458,7 +458,7 @@ fn without_the_mincho_of_the_os_the_noto_mincho_of_the_region_is_used() {
 
 /// `name` の面を `db` に足す。中身はファイル `file` で、SVG の一覧に写った面はファイルの中の名前で見分ける。
 #[cfg(feature = "svg")]
-fn add_file(db: &mut Database, name: &str, file: &str) {
+pub(super) fn add_file(db: &mut Database, name: &str, file: &str) {
     let path = format!("{}/tests/fonts/{file}", env!("CARGO_MANIFEST_DIR"));
     let mut scratch = Database::new();
     scratch.load_font_data(std::fs::read(&path).expect("読める"));
@@ -536,11 +536,22 @@ fn svg_copies_the_one_mincho_of_the_body_on_every_os() {
                     .with_han(Some(han))
                     .with_body_family(setting);
                 let found = shaper.installed_mincho();
-                let preferred = shaper.body_mincho();
+                let preferred = shaper.body_mincho().map(|name| super::svg::SvgPreferred {
+                    name,
+                    covers_cjk: true,
+                });
                 let mut wanted: HashSet<String> =
                     super::svg_setting_families(setting, found).collect();
                 wanted.extend(written.iter().map(|name| name.to_string()));
-                let svg = super::svg::build_svg_font_db(fs, &[], &wanted, false, false, preferred);
+                let svg = super::svg::build_svg_font_db(
+                    fs,
+                    &[],
+                    &wanted,
+                    false,
+                    false,
+                    preferred,
+                    Some(han),
+                );
                 let mut copied: Vec<String> =
                     svg.faces().map(|face| face.families[0].0.clone()).collect();
                 copied.sort();
@@ -595,5 +606,70 @@ fn a_book_with_a_han_language_and_no_mincho_treats_serif_like_a_missing_family()
         book.metadata.language = Some("en".into());
         let found = faces(&mut fs, &book, &settings("serif"));
         assert_eq!(found[&'a'], "DejaVu Serif/400", "{os:?}");
+    }
+}
+
+/// 面が 2 つ以上写るとき、家族を書いていない字の行き先は本文の明朝。名前の大文字と小文字は問わない。
+#[cfg(feature = "svg")]
+#[test]
+fn svg_text_without_a_family_goes_to_the_mincho_among_the_copied_faces() {
+    use resvg::usvg::fontdb::Family as SvgFamily;
+    for preferred in ["HayateTestVariable", "hayatetestvariable"] {
+        let mut db = Database::new();
+        add_file(&mut db, "HayateTestSerif", "HayateTestSerif.ttf");
+        add_file(&mut db, "HayateTestVariable", "HayateTestVariable.ttf");
+        db.set_serif_family("Times New Roman");
+        let mut fs = crate::fonts::new_font_system("ja".to_string(), db);
+        let wanted = ["hayatetestserif".to_string()].into();
+        let svg = super::svg::build_svg_font_db(
+            &mut fs,
+            &[],
+            &wanted,
+            false,
+            false,
+            Some(super::svg::SvgPreferred {
+                name: preferred,
+                covers_cjk: true,
+            }),
+            None,
+        );
+        assert_eq!(svg.faces().count(), 2, "{preferred}");
+        assert_eq!(
+            svg.family_name(&SvgFamily::Serif),
+            "HayateTestVariable",
+            "{preferred}"
+        );
+    }
+}
+
+/// 本文が明朝でない設定の中国語・韓国語の本では、SVG の代わりの面が日本の面でなく、本の言語の面になる。
+#[cfg(feature = "svg")]
+#[test]
+fn svg_of_a_chinese_or_korean_book_falls_back_to_a_face_of_its_region() {
+    use resvg::usvg::fontdb::Family as SvgFamily;
+    for (han, family) in [
+        (HanForm::Sc, "Noto Serif CJK SC"),
+        (HanForm::Ko, "Noto Serif CJK KR"),
+        (HanForm::Tc, "Noto Sans CJK TC"),
+        // 表の名前と大文字・小文字が違う面も、同じ家族。
+        (HanForm::Sc, "NOTO SERIF CJK SC"),
+    ] {
+        let mut db = Database::new();
+        add_file(&mut db, "Noto Serif CJK JP", "HayateTestSerif.ttf");
+        add_file(&mut db, family, "HayateTestVariable.ttf");
+        db.set_serif_family("Times New Roman");
+        let mut fs = crate::fonts::new_font_system("ja".to_string(), db).with_os(Os::Unix);
+        let svg = super::svg::build_svg_font_db(
+            &mut fs,
+            &[],
+            &Default::default(),
+            false,
+            false,
+            None,
+            Some(han),
+        );
+        let copied: Vec<String> = svg.faces().map(|face| face.families[0].0.clone()).collect();
+        assert_eq!(copied, ["HayateTestVariable"], "{han:?}");
+        assert_eq!(svg.family_name(&SvgFamily::Serif), "HayateTestVariable");
     }
 }

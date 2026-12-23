@@ -300,6 +300,21 @@ pub(crate) const SUPPORTED_SWITCH_NS: &[&str] = &[
     EPUB_OPS_NS,
 ];
 
+/// 本文の始まり（`body` の開きタグ）の位置。コメント・CDATA・`script`・`style` の中の `<body` は数えない。
+/// 時間は長さに比例する。
+pub(crate) fn body_start(xhtml: &str) -> Option<usize> {
+    let mut lexer = Lexer::new(xhtml, COMMENTS);
+    while let Some(lexeme) = lexer.next_lexeme() {
+        let Some(tag) = lexer.body(&lexeme) else {
+            continue;
+        };
+        if !tag.starts_with('/') && local_name_slice(tag).eq_ignore_ascii_case("body") {
+            return Some(lexeme.start);
+        }
+    }
+    None
+}
+
 /// Byte index of the `>` ending the tag that starts at
 /// `tail[0] == '<'`, honouring quoted attribute values.
 pub(crate) fn tag_end(tail: &str) -> Option<usize> {

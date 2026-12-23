@@ -33,7 +33,7 @@ fn candidates(os: Os, generic: Family<'_>) -> &'static [&'static str] {
         (Os::Macos, Family::Monospace) => &["Menlo", "Monaco", "Courier New"],
         (Os::Macos, Family::Cursive) => &["Apple Chancery", "Comic Sans MS"],
         (Os::Macos, Family::Fantasy) => &["Papyrus", "Impact"],
-        (Os::Unix, Family::Serif) => &["DejaVu Serif", "Noto Serif", "Liberation Serif"],
+        (Os::Unix, Family::Serif) => &["Liberation Serif", "Noto Serif", "DejaVu Serif"],
         (Os::Unix, Family::SansSerif) => &["Open Sans", "Noto Sans", "DejaVu Sans"],
         (Os::Unix, Family::Monospace) => &["Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono"],
         _ => &[],
