@@ -2,7 +2,7 @@
 //!
 //! 本の入った場所を環境変数 `VERIFY_BOOKS` で渡す。本は読むだけで、公開しない。
 //! `VERIFY_MODE` が `h` または `v` のときは、書字方向を固定する。
-//! `VERIFY_FONT` を渡すと、本文の字体の家族名をその名前にする（既定は `Noto Serif CJK JP`。`serif` や、無い名前を渡して、代わりの字体の道を通す）。
+//! `VERIFY_FONT` を渡すと、本文の字体の家族名をその名前にする（既定はライブラリの既定の `serif`。`Noto Serif CJK JP` や、無い名前を渡して、ほかの道を通す）。
 //! `VERIFY_LAYOUT` が `flow`・`stacked` のときは章ごとのスクロール表示を、`fixed` のときは固定レイアウトの本を組む。
 //! 引数のどこかに `--font-names` を付けると、字体の番号の代わりに、字体の面が持つ実際の家族名・太さ・傾きを書く
 //! （字体を登録する順や入れ方が変わっても、絵が同じなら同じになる。内部の名前は書かない）。
@@ -102,9 +102,11 @@ pub(crate) fn base_settings(explicit_mode: Option<WritingMode>) -> LayoutSetting
     s.page_side = PageSide::Single;
     s.max_line_length = None;
     s.font_size = font_size;
-    // `VERIFY_FONT`: 本文の字体の家族名（字体の設定の違いで基準を取り分けるため。基準の既定は下の名前）。
-    s.font_family =
-        std::env::var("VERIFY_FONT").unwrap_or_else(|_| "Noto Serif CJK JP".to_string());
+    // `VERIFY_FONT`: 本文の字体の家族名（字体の設定の違いで基準を取り分けるため。指定が無ければ
+    // ライブラリの既定）。
+    if let Ok(family) = std::env::var("VERIFY_FONT") {
+        s.font_family = family;
+    }
     s.line_pitch = Some(pitch);
     s.ruby_scale = 0.5;
     s.ruby_visible = true;

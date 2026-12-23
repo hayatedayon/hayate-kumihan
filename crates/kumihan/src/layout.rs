@@ -776,13 +776,28 @@ fn setting_families(list: &str) -> impl Iterator<Item = SettingFamily<'_>> {
 
 /// 設定の `font_family` の名前と総称の語を、SVG の字体の一覧に写す家族として返す（小文字）。
 /// SVG の字は本文の家族に差し替えず、並びに書いた家族の面を写すだけ。
-fn svg_setting_families(list: &str) -> impl Iterator<Item = String> + '_ {
-    setting_families(list).map(|family| match family {
-        SettingFamily::Name(name) => name.to_ascii_lowercase(),
-        SettingFamily::Serif => "serif".to_string(),
-        SettingFamily::SansSerif => "sans-serif".to_string(),
-        SettingFamily::Monospace => "monospace".to_string(),
-        SettingFamily::CursiveOrFantasy => "cursive".to_string(),
+///
+/// Unix の `serif` は、総称の serif（DejaVu Serif）でなく、地域の明朝の表の家族にする。総称の serif を
+/// 写すと、家族を書いていない SVG の欧文がそちらに移る（日本語の本では Noto Serif CJK JP のままにしたい）。
+fn svg_setting_families(
+    list: &str,
+    os: crate::font_order::Os,
+    han: crate::font_order::HanForm,
+) -> impl Iterator<Item = String> + '_ {
+    setting_families(list).flat_map(move |family| {
+        let one = |name: &str| vec![name.to_ascii_lowercase()];
+        match family {
+            SettingFamily::Name(name) => one(name),
+            SettingFamily::Serif if os == crate::font_order::Os::Unix => {
+                crate::font_order::mincho(os, han)
+                    .map(|name| name.to_ascii_lowercase())
+                    .collect()
+            }
+            SettingFamily::Serif => one("serif"),
+            SettingFamily::SansSerif => one("sans-serif"),
+            SettingFamily::Monospace => one("monospace"),
+            SettingFamily::CursiveOrFantasy => one("cursive"),
+        }
     })
 }
 
@@ -4237,7 +4252,11 @@ fn chapter_segments(
                         let decoded = bytes.and_then(|b| {
                             if cfg!(feature = "svg") && svg_has_text(b) {
                                 let mut families = svg_font_families(b);
-                                families.extend(svg_setting_families(&settings.font_family));
+                                families.extend(svg_setting_families(
+                                    &settings.font_family,
+                                    shaper.fs.os(),
+                                    shaper.region(),
+                                ));
                                 let (bold, italic) = svg_font_emphasis(b);
                                 let known = svg_fonts
                                     .as_ref()
@@ -10961,7 +10980,7 @@ mod glyph_tests {
         assert_eq!(pick(&mut shaper, "monospace"), "monospace");
         // どれも無いときは、本文の家族。ここでは明朝も無いので、設定の名前のまま（あとは代わりの字体の
         // 探し方に任せる）。
-        assert_eq!(pick(&mut shaper, "A, B"), "name:Noto Serif CJK JP");
+        assert_eq!(pick(&mut shaper, "A, B"), "serif");
     }
     /// 章を読み、タグが `tag` の要素を、根の下に（同じ親の節の下に）順に覚えへ入れたときの節の番号。
     /// 同じ番号は、覚えが同じ要素とみなして節を共有したこと。

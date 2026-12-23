@@ -441,7 +441,7 @@ pub struct LayoutSettings {
     /// set text at 16 in the declared page. The default is 21.
     pub font_size: f32,
     /// The family of the body text: the text of a book that names no family or names `serif`. The
-    /// default is `Noto Serif CJK JP`.
+    /// default is `serif`, which is the Mincho family of the language of the book (see below).
     ///
     /// The value is read like the CSS `font-family` list, so it may name several families separated
     /// by commas, with or without quotes (`Yu Mincho, "Hiragino Mincho ProN", serif`). The first
@@ -512,11 +512,14 @@ pub struct LayoutSettings {
     pub non_linear: NonLinear,
     /// The language assumed for a book that does not state one.
     ///
-    /// It decides which font draws the Han characters that the font named by
-    /// `font_family` does not have: the Japanese, Korean, Simplified Chinese,
-    /// Traditional Chinese or Hong Kong form. A font that has every CJK glyph,
-    /// such as `Noto Serif CJK JP`, is used as it is, so the page may look the
-    /// same for any value. Kana and Hangul are not affected.
+    /// It decides which region's Mincho family the body text takes when
+    /// [`font_family`](LayoutSettings::font_family) is `serif` or names no
+    /// installed family, and which font draws the Han characters that the body
+    /// family does not have: the Japanese, Korean, Simplified Chinese,
+    /// Traditional Chinese or Hong Kong form. A font you name in `font_family`
+    /// that has every CJK glyph, such as `Noto Serif CJK JP`, is used as it is,
+    /// so the page may look the same for any value. Kana and Hangul are not
+    /// affected.
     ///
     /// The form is decided by the first of these that decides one: the
     /// language of the book, this field, the language of the operating system,
@@ -708,7 +711,7 @@ impl Default for LayoutSettings {
             page_side: PageSide::Single,
             max_line_length: None,
             font_size: 21.0,
-            font_family: "Noto Serif CJK JP".to_string(),
+            font_family: "serif".to_string(),
             line_pitch: None,
             ruby_scale: 0.5,
             ruby_visible: true,

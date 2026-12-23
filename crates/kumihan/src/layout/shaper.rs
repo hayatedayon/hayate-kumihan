@@ -202,9 +202,14 @@ impl<'a> Shaper<'a> {
             .unwrap_or_else(|| FamilyChoice::Name(first_name.unwrap_or_default().to_string()))
     }
 
+    /// 本の言語（なければ設定の既定の言語、OS の言語）の地域。明朝を選ぶ地域。
+    pub(super) fn region(&self) -> crate::font_order::HanForm {
+        self.han.unwrap_or_else(|| self.fs.han())
+    }
+
     /// OS と地域の明朝の表の、入っている最初の家族。
     fn mincho(&mut self) -> Option<FamilyChoice> {
-        let han = self.han.unwrap_or_else(|| self.fs.han());
+        let han = self.region();
         crate::font_order::mincho(self.fs.os(), han)
             .find(|name| self.is_installed(name))
             .map(|name| FamilyChoice::Name(name.to_string()))
@@ -369,7 +374,12 @@ impl Shaper<'_> {
             (Some(name), _) => Family::Name(name),
             (None, FamilyChoice::Serif) => Family::Serif,
             (None, FamilyChoice::SansSerif) => Family::SansSerif,
-            _ => Family::Monospace,
+            (None, FamilyChoice::Monospace) => Family::Monospace,
+            // 名前と本の字体には `family_name` があり、本文の家族は `usable_family` が解いている。
+            (None, FamilyChoice::Name(_) | FamilyChoice::Book { .. } | FamilyChoice::Body) => {
+                debug_assert!(false, "解いていない家族");
+                Family::Serif
+            }
         };
         let style_of = if style.italic {
             Style::Italic

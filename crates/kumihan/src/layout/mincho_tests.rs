@@ -3,7 +3,7 @@
 //! 合成の面はどれも同じ字体なので、どの家族が選ばれたかだけを見る。
 
 use super::element_language_tests::book_of;
-use crate::font_order::Os;
+use crate::font_order::{HanForm, Os};
 use crate::fonts::FontSystem;
 use crate::{Book, LayoutSettings, WritingMode};
 use fontdb::{Database, Language, Style, Weight};
@@ -366,10 +366,70 @@ fn the_body_family_setting_is_read_like_a_css_list() {
     );
     assert_eq!(read(""), []);
     assert_eq!(read(" , \"\" "), []);
+    let svg = |list: &'static str, os, han| {
+        super::svg_setting_families(list, os, han).collect::<Vec<_>>()
+    };
     assert_eq!(
-        super::svg_setting_families("Yu Mincho, serif").collect::<Vec<_>>(),
+        svg("Yu Mincho, serif", Os::Windows, HanForm::Ja),
         ["yu mincho", "serif"]
     );
+    assert_eq!(
+        svg("serif", Os::Unix, HanForm::Ja),
+        ["noto serif cjk jp", "noto serif jp"]
+    );
+    assert_eq!(
+        svg("serif", Os::Unix, HanForm::Ko),
+        ["noto serif cjk kr", "noto serif kr"]
+    );
+}
+
+/// 既定の設定は `serif` で、どの OS でも本の言語の明朝になる。Linux の日本語の本は Noto Serif CJK JP。
+#[test]
+fn the_default_settings_give_the_mincho_of_the_language_of_the_book() {
+    assert_eq!(LayoutSettings::default().font_family, "serif");
+    for (os, language, family) in TABLE {
+        let got = faces(
+            &mut all_mincho(os, "ja"),
+            &in_book(language),
+            &LayoutSettings::default(),
+        );
+        assert_eq!(got[&'本'], format!("{family}/400"), "{os:?} {language}");
+    }
+}
+
+/// 総称を書かずに、入っていない中国語の家族だけを名指しした本文も、既定の設定なら本の言語の明朝になる。
+/// アプリが家族の名前を指定したときは、その家族。
+#[test]
+fn a_chinese_book_naming_only_a_missing_family_gets_the_mincho_of_its_language_by_default() {
+    let mut fs = system(Os::Unix, "ja", &[], &[("Noto Serif CJK SC", 400)]);
+    let mut book = book_of("<html><body><p style='font-family: SimSun'>汉字</p></body></html>");
+    book.metadata.language = Some("zh-CN".into());
+    assert_eq!(
+        faces(&mut fs, &book, &LayoutSettings::default())[&'汉'],
+        "Noto Serif CJK SC/400"
+    );
+    assert_eq!(
+        faces(&mut fs, &book, &settings("Noto Serif CJK JP"))[&'汉'],
+        "Noto Serif CJK JP/400"
+    );
+}
+
+/// 本の CSS の家族名は、大文字と小文字が違うだけなら、入っている家族。
+#[test]
+fn family_names_in_a_style_sheet_ignore_letter_case() {
+    let mut fs = all_mincho(Os::Windows, "ja");
+    for style in [
+        "font-family: \"Yu Mincho\"",
+        "font-family: \"yu mincho\"",
+        "font-family: YU MINCHO, sans-serif",
+        "font-family: \"Nosuch\", yu MINCHO",
+    ] {
+        assert_eq!(
+            face_of(&mut fs, style, "DejaVu Serif"),
+            "Yu Mincho/400",
+            "{style}"
+        );
+    }
 }
 
 /// Windows と macOS は、OS の明朝が無いときだけ、地域の Noto の明朝を使う（OS の明朝があるときは上の
@@ -397,22 +457,4 @@ fn without_the_mincho_of_the_os_the_noto_mincho_of_the_region_is_used() {
         &[("Noto Serif JP", 400)],
     );
     assert_eq!(face_of(&mut fs, "", "serif"), "Noto Serif JP/400");
-}
-
-/// 本の CSS の家族名は、大文字と小文字が違うだけなら、入っている家族。
-#[test]
-fn family_names_in_a_style_sheet_ignore_letter_case() {
-    let mut fs = all_mincho(Os::Windows, "ja");
-    for style in [
-        "font-family: \"Yu Mincho\"",
-        "font-family: \"yu mincho\"",
-        "font-family: YU MINCHO, sans-serif",
-        "font-family: \"Nosuch\", yu MINCHO",
-    ] {
-        assert_eq!(
-            face_of(&mut fs, style, "DejaVu Serif"),
-            "Yu Mincho/400",
-            "{style}"
-        );
-    }
 }
