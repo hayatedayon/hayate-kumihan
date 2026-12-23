@@ -5113,6 +5113,19 @@ fn line_max_font(line: &Line) -> f32 {
         .fold(0.0, f32::max)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// `break-after: avoid` の先読みの仕事の回数。区間を 1 つ見るごとと、行に分けるごとに増える。
+    pub(crate) static AVOID_LOOKAHEAD_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `break-after: avoid` の先読みが区間から使う長さ。
+struct KeptMeasure {
+    first: f32,
+    head: f32,
+    full: f32,
+}
+
 /// Cross-axis advance for one column/row: the normal pitch, widened
 /// when the line carries larger type (headings) so its glyphs do not
 /// overlap the neighbouring body columns.
@@ -7929,6 +7942,8 @@ fn layout_chapters_inner(
     let mut counted_pages = 0usize;
     let mut finished_items = 0usize;
     let mut seg_idx = 0usize;
+    // `break-after: avoid` の先読みで測った区間。区間は改ページの間に変わらない。
+    let mut kept_measures: HashMap<usize, KeptMeasure> = HashMap::new();
     // 表示項目を手放した区間の数。`seg_idx` より前の区間は読み終えている。
     let mut released_segments = 0usize;
     while seg_idx < segments.len() && pages.len() < page_ceiling {
@@ -7940,6 +7955,7 @@ fn layout_chapters_inner(
             if let Segment::Text { items, .. } = &mut segments[released_segments] {
                 *items = Vec::new();
             }
+            kept_measures.remove(&released_segments);
             released_segments += 1;
         }
         while counted_pages < pages.len() {
@@ -8716,25 +8732,34 @@ fn layout_chapters_inner(
                 if *break_after_avoid && cursor > 0.0 && columns.is_none() {
                     let full_len = if vertical { text_h } else { text_w };
                     let cross_full = if vertical { text_w } else { text_h };
-                    let block_cross = |items: &[Item],
-                                       align: TextAlign,
-                                       bs: &BreakStyle,
-                                       heading: bool,
-                                       first: Option<usize>| {
+                    // 区間を行に分けて、先頭の 1 行・先頭の `orphans` 行・全部の長さを返す。
+                    let measure = |items: &[Item],
+                                   align: TextAlign,
+                                   bs: &BreakStyle,
+                                   heading: bool,
+                                   orphans: usize| {
+                        #[cfg(test)]
+                        AVOID_LOOKAHEAD_WORK.with(|w| w.set(w.get() + 1));
                         let lines = break_lines_styled(items, align, full_len, bs);
-                        let take = first.map_or(lines.len(), |n| n.min(lines.len()));
-                        lines
-                            .iter()
-                            .take(take)
-                            .map(|l| {
-                                let a = line_cross_advance(l, pitch);
-                                if heading {
-                                    (a / pitch).ceil() * pitch
-                                } else {
-                                    a
-                                }
-                            })
-                            .sum::<f32>()
+                        let cross = |take: usize| {
+                            lines
+                                .iter()
+                                .take(take)
+                                .map(|l| {
+                                    let a = line_cross_advance(l, pitch);
+                                    if heading {
+                                        (a / pitch).ceil() * pitch
+                                    } else {
+                                        a
+                                    }
+                                })
+                                .sum::<f32>()
+                        };
+                        KeptMeasure {
+                            first: cross(1),
+                            head: cross(orphans.max(1)),
+                            full: cross(lines.len()),
+                        }
                     };
                     // 先頭の行が入らないブロックは、これまでどおり行ごとの改ページに任せる
                     // （ここで送ると、ブロックの上の余白の扱いが変わる）。入るのに後ろが入らない
@@ -8742,54 +8767,58 @@ fn layout_chapters_inner(
                     let pad_first = box_style
                         .as_deref()
                         .map_or(0.0, |st| box_insets(st, vertical).2);
-                    let first_fits = block_cross(items, *align, break_style, *heading, Some(1))
-                        + pad_first
-                        + cursor
-                        <= cross_full + 0.5;
-                    let mut needed =
-                        block_cross(items, *align, break_style, *heading, None) + *block_after;
-                    let mut j = seg_idx;
-                    // 次が同じ指定の見出しなら、さらに次まで続けて見る。
-                    while let Some(Segment::Text {
-                        items: next_items,
-                        align: next_align,
-                        break_style: next_break,
-                        table_row: false,
-                        columns: None,
-                        text_float: None,
-                        heading: next_heading,
-                        block_before: next_before,
-                        block_after: next_after,
-                        break_after_avoid: next_avoid,
-                        orphans: next_orphans,
-                        ..
-                    }) = segments.get(j)
-                    {
-                        needed += *next_before;
-                        if *next_avoid {
-                            needed += block_cross(
-                                next_items,
-                                *next_align,
-                                next_break,
-                                *next_heading,
-                                None,
-                            ) + *next_after;
-                            j += 1;
-                            continue;
+                    let this = kept_measures
+                        .remove(&(seg_idx - 1))
+                        .unwrap_or_else(|| measure(items, *align, break_style, *heading, *orphans));
+                    let first_fits = this.first + pad_first + cursor <= cross_full + 0.5;
+                    if first_fits {
+                        let mut needed = this.full + *block_after;
+                        let mut j = seg_idx;
+                        // 次が同じ指定の見出しなら、さらに次まで続けて見る。足す量はどれも 0 以上
+                        // なので、1 ページを超えたら答えは変わらず、そこでやめる。
+                        while needed <= cross_full {
+                            let Some(Segment::Text {
+                                items: next_items,
+                                align: next_align,
+                                break_style: next_break,
+                                table_row: false,
+                                columns: None,
+                                text_float: None,
+                                heading: next_heading,
+                                block_before: next_before,
+                                block_after: next_after,
+                                break_after_avoid: next_avoid,
+                                orphans: next_orphans,
+                                ..
+                            }) = segments.get(j)
+                            else {
+                                break;
+                            };
+                            #[cfg(test)]
+                            AVOID_LOOKAHEAD_WORK.with(|w| w.set(w.get() + 1));
+                            let next = kept_measures.entry(j).or_insert_with(|| {
+                                measure(
+                                    next_items,
+                                    *next_align,
+                                    next_break,
+                                    *next_heading,
+                                    *next_orphans,
+                                )
+                            });
+                            needed += *next_before;
+                            if *next_avoid {
+                                needed += next.full + *next_after;
+                                j += 1;
+                                continue;
+                            }
+                            needed += next.head;
+                            break;
                         }
-                        needed += block_cross(
-                            next_items,
-                            *next_align,
-                            next_break,
-                            *next_heading,
-                            Some((*next_orphans).max(1)),
-                        );
-                        break;
-                    }
-                    if first_fits && needed <= cross_full && cursor + needed > cross_full + 0.5 {
-                        floats.clear();
-                        line_no = 0;
-                        new_page(&mut pages, &mut page, &mut cursor);
+                        if needed <= cross_full && cursor + needed > cross_full + 0.5 {
+                            floats.clear();
+                            line_no = 0;
+                            new_page(&mut pages, &mut page, &mut cursor);
+                        }
                     }
                 }
                 // orphans/widows: keep at least `orphans` lines
