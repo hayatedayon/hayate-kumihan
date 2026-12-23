@@ -1,0 +1,222 @@
+//! 章の要素の表と、根からの鎖。
+
+use super::*;
+
+/// 章の要素の表の行の番号。`Block` と `InlineContext` は、祖先の経路を写さずにこの番号を持つ。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct ElemId(u32);
+
+impl ElemId {
+    pub(crate) fn index(self) -> usize {
+        self.0 as usize
+    }
+
+    /// 行の番号から作る（テストが、表の全部の行を順に引く）。
+    #[cfg(test)]
+    pub(crate) fn from_index_for_test(i: usize) -> Self {
+        ElemId(i as u32)
+    }
+}
+
+/// 表の 1 行。`parent` は「この要素の前に経路にあったもの」（鎖の親）で、DOM の親とは限らない。
+#[derive(Debug, Clone)]
+struct Row {
+    elem: ElemRef,
+    /// 鎖の親の行の番号（根の行は `NO_NODE`）。
+    parent: u32,
+    /// 根からこの行までの鎖の長さ（この行を含む）。
+    len: u32,
+}
+
+impl Row {
+    fn parent(&self) -> Option<ElemId> {
+        (self.parent != NO_NODE).then_some(ElemId(self.parent))
+    }
+}
+
+/// 1 章の要素の表。木の要素の行のほかに、閉じタグや `q`・`video` の 2 度目の要素など、
+/// 経路にだけ現れる要素の行（合成の行）を持つ。行は作った順に並び、後から消えない。
+#[derive(Debug, Clone, Default)]
+pub struct ElemTable {
+    rows: Vec<Row>,
+    /// 行が持つ文字列と属性の入れ物の合計（バイト）。
+    heap: usize,
+}
+
+impl ElemTable {
+    /// 行の数の上限。タグ 1 つにつき行は高々 2 つ（本体と合成の行）なので、
+    /// 章の節の数の上限（`MAX_CHAPTER_NODES`）の 2 倍に、先頭の 2 行と置き換えの分を足した大きさ。
+    pub(crate) const MAX_ROWS: usize = 2 * MAX_CHAPTER_NODES + 1024;
+
+    /// 行の文字列と属性の入れ物の合計の上限（バイト）。ふつうの要素（class・`id`・`epub:type` を
+    /// 数個持つ）なら、行の数の上限（`MAX_ROWS`）のほうが先に当たる大きさ。超えたあとは、文字列が
+    /// `HEAVY_ELEMENT_HEAP_BYTES` を超える要素の行は、属性を落とし、class と `id` を短くして作る。
+    /// 行の数だけでは、属性の多い要素を並べた章で、行の大きさが入力の何倍にもなりうる。
+    pub(crate) const MAX_HEAP_BYTES: usize = 3 << 27;
+
+    pub(crate) fn push(&mut self, elem: ElemRef, parent: Option<ElemId>) -> ElemId {
+        self.push_within(elem, parent, Self::MAX_HEAP_BYTES)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_within_for_test(
+        &mut self,
+        elem: ElemRef,
+        parent: Option<ElemId>,
+        budget: usize,
+    ) -> ElemId {
+        self.push_within(elem, parent, budget)
+    }
+
+    /// `push`。文字列の合計の上限を引数で渡す（テストが小さい上限で確かめる）。
+    fn push_within(&mut self, mut elem: ElemRef, parent: Option<ElemId>, budget: usize) -> ElemId {
+        let mut heap = elem.heap_bytes();
+        if heap > HEAVY_ELEMENT_HEAP_BYTES && self.heap + heap > budget {
+            elem = elem.slimmed();
+            heap = elem.heap_bytes();
+        }
+        self.heap += heap;
+        let len = parent.map_or(1, |p| self.rows[p.index()].len + 1);
+        let id = ElemId(self.rows.len() as u32);
+        self.rows.push(Row {
+            elem,
+            parent: parent.map_or(NO_NODE, |p| p.0),
+            len,
+        });
+        id
+    }
+
+    /// 行の数の上限。テストは、小さい上限に替えて、上限に届いたあとの動きを小さい入力で確かめる。
+    pub(crate) fn max_rows() -> usize {
+        #[cfg(test)]
+        {
+            if let Some(n) = TEST_MAX_ROWS.with(|c| c.get()) {
+                return n;
+            }
+        }
+        Self::MAX_ROWS
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_max_rows_for_test<R>(n: usize, f: impl FnOnce() -> R) -> R {
+        TEST_MAX_ROWS.with(|c| c.set(Some(n)));
+        let out = f();
+        TEST_MAX_ROWS.with(|c| c.set(None));
+        out
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.rows.len() >= Self::max_rows()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// 表の 1 行と、木の 1 要素の大きさ（バイト）。型の大きさのテストが読む。
+    #[cfg(test)]
+    pub(crate) fn row_and_tree_node_sizes_for_test() -> (usize, usize) {
+        (std::mem::size_of::<Row>(), std::mem::size_of::<TreeNode>())
+    }
+
+    /// タグが `tag` の行の番号（作った順）。テストが、読んだ章の要素を取り出す。
+    #[cfg(test)]
+    pub(crate) fn ids_for_test(&self, tag: &str) -> Vec<ElemId> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.elem.tag == tag)
+            .map(|(i, _)| ElemId(i as u32))
+            .collect()
+    }
+
+    /// 最初に見つかる、タグが `tag` の要素（テストが、読んだ章の要素を取り出す）。
+    #[cfg(test)]
+    pub(crate) fn find_for_test(&self, tag: &str) -> Option<ElemRef> {
+        self.rows
+            .iter()
+            .map(|r| &r.elem)
+            .find(|e| e.tag == tag)
+            .cloned()
+    }
+
+    pub(crate) fn get(&self, id: ElemId) -> &ElemRef {
+        &self.rows[id.index()].elem
+    }
+
+    /// 行 `leaf` までの鎖。
+    pub(crate) fn chain(&self, leaf: ElemId) -> ElemChain<'_> {
+        ElemChain { table: self, leaf }
+    }
+
+    /// 表が確保する文字列と属性の入れ物のおよその大きさ（バイト）。
+    #[cfg(test)]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.heap
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MAX_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// 根から `leaf` までの要素の鎖（`leaf` を含む）。
+#[derive(Clone, Copy)]
+pub struct ElemChain<'a> {
+    table: &'a ElemTable,
+    leaf: ElemId,
+}
+
+impl<'a> ElemChain<'a> {
+    pub(crate) fn len(&self) -> usize {
+        self.table.rows[self.leaf.index()].len as usize
+    }
+
+    /// 根から末尾へ、行の番号を並べる。
+    pub(crate) fn ids(&self) -> Vec<ElemId> {
+        let mut out = vec![self.leaf; self.len()];
+        let mut id = self.leaf;
+        for slot in out.iter_mut().rev() {
+            *slot = id;
+            match self.table.rows[id.index()].parent() {
+                Some(p) => id = p,
+                None => break,
+            }
+        }
+        out
+    }
+
+    /// 根から末尾へ、要素を並べる。照合の関数が取る形。呼び出しごとに 1 度だけ広げる。
+    pub(crate) fn refs(&self) -> Vec<&'a ElemRef> {
+        self.ids()
+            .into_iter()
+            .map(|id| &self.table.rows[id.index()].elem)
+            .collect()
+    }
+
+    pub(crate) fn any(&self, mut f: impl FnMut(&ElemRef) -> bool) -> bool {
+        let mut id = Some(self.leaf);
+        while let Some(i) = id {
+            let row = &self.table.rows[i.index()];
+            if f(&row.elem) {
+                return true;
+            }
+            id = row.parent();
+        }
+        false
+    }
+
+    pub(crate) fn root(&self) -> &'a ElemRef {
+        let mut id = self.leaf;
+        while let Some(p) = self.table.rows[id.index()].parent() {
+            id = p;
+        }
+        &self.table.rows[id.index()].elem
+    }
+
+    #[cfg(test)]
+    pub(crate) fn to_vec(self) -> Vec<ElemRef> {
+        self.refs().into_iter().cloned().collect()
+    }
+}

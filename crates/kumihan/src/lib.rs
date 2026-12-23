@@ -7166,7 +7166,7 @@ mod coverage_tests {
     fn functions_that_read_a_book_start_inside_a_guard() {
         let sources: [(&str, &str); 21] = [
             ("book.rs", include_str!("book.rs")),
-            ("html.rs", include_str!("html.rs")),
+            ("html/read.rs", include_str!("html/read.rs")),
             ("search.rs", include_str!("search.rs")),
             ("notes.rs", include_str!("notes.rs")),
             ("contents.rs", include_str!("contents.rs")),
@@ -7191,9 +7191,9 @@ mod coverage_tests {
             ("session.rs", include_str!("session.rs")),
         ];
         let guarded: &[(&str, &str)] = &[
-            ("html.rs", "chapter_plain_text"),
-            ("html.rs", "parse_blocks"),
-            ("html.rs", "parse_chapter"),
+            ("html/read.rs", "chapter_plain_text"),
+            ("html/read.rs", "parse_blocks"),
+            ("html/read.rs", "parse_chapter"),
             ("book.rs", "image_info"),
             ("book.rs", "image_infos"),
             ("search.rs", "search_book"),
