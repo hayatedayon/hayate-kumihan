@@ -1503,41 +1503,41 @@ layout-all	blocks=1 hash=e3b22b524e7a76f9 anchors=[]
 
 ## attr-data-id
 plain	a\nb
-anchors	[("x", 0), ("y", 2)]
+anchors	[("real", 0)]
 semantics	[]
-B0 tag=p class=- len=3 hash=b53c1cc53fe79dc5 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:2000:de3295331d91cf3be | p@x#1:1/2:1/2:1x1:-:-:-:2:0:0:1:0:1:dce526a0724a6846f]
-  T@0 "a" link=- len=3 hash=b53c1cc53fe79dc5 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:2000:de3295331d91cf3be | p@x#1:1/2:1/2:1x1:-:-:-:2:0:0:1:0:1:dce526a0724a6846f]
-B1 tag=p class=- len=3 hash=1af0392ae425626b tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:2000:de3295331d91cf3be | p@y#1:2/2:2/2:1x1:-:-:-:1:0:1:0:0:0:d22e48050b3e0200c]
-  T@2 "b" link=- len=3 hash=1af0392ae425626b tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:2000:de3295331d91cf3be | p@y#1:2/2:2/2:1x1:-:-:-:1:0:1:0:0:0:d22e48050b3e0200c]
-layout-no-relations	blocks=2 hash=d516c6199c1ce71d anchors=[("x", 0), ("y", 2)]
-layout-all	blocks=2 hash=f453a266ae3870a1 anchors=[("x", 0), ("y", 2)]
+B0 tag=p class=- len=3 hash=8c222cf7be14d209 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:2000:de3295331d91cf3be | p@real#1:1/2:1/2:1x1:-:-:-:2:0:0:1:0:1:dce526a0724a6846f]
+  T@0 "a" link=- len=3 hash=8c222cf7be14d209 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:2000:de3295331d91cf3be | p@real#1:1/2:1/2:1x1:-:-:-:2:0:0:1:0:1:dce526a0724a6846f]
+B1 tag=p class=- len=3 hash=77cc249884569bc4 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:2000:de3295331d91cf3be | p#1:2/2:2/2:1x1:-:-:-:1:0:1:0:0:0:d22e48050b3e0200c]
+  T@2 "b" link=- len=3 hash=77cc249884569bc4 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:2000:de3295331d91cf3be | p#1:2/2:2/2:1x1:-:-:-:1:0:1:0:0:0:d22e48050b3e0200c]
+layout-no-relations	blocks=2 hash=39fd96e3dca60b81 anchors=[("real", 0)]
+layout-all	blocks=2 hash=8d6277d00ec57f6f anchors=[("real", 0)]
 
 ## attr-uppercase
 plain	a
-anchors	[]
+anchors	[("UP", 0)]
 semantics	[]
-B0 tag=p class=- len=3 hash=7bcfe1ee4aa4b370 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d2ff3f5290ba381e9 | p#1:1/1:1/1:1x1:-:-:-:2:0:0:0:0:0:d276980c7697599b2]
-  T@0 "a" link=- len=3 hash=7bcfe1ee4aa4b370 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d2ff3f5290ba381e9 | p#1:1/1:1/1:1x1:-:-:-:2:0:0:0:0:0:d276980c7697599b2]
-layout-no-relations	blocks=1 hash=67805a719ad2b6bb anchors=[]
-layout-all	blocks=1 hash=740f6f6a3770ce5d anchors=[]
+B0 tag=p class=K len=3 hash=b4caa2335b01bc9c tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d2ff3f5290ba381e9 | p.K@UP#1:1/1:1/1:1x1:-:-:-:2:0:0:0:0:0:d276980c7697599b2]
+  T@0 "a" link=- len=3 hash=b4caa2335b01bc9c tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d2ff3f5290ba381e9 | p.K@UP#1:1/1:1/1:1x1:-:-:-:2:0:0:0:0:0:d276980c7697599b2]
+layout-no-relations	blocks=1 hash=eece8d5158a1866f anchors=[("UP", 0)]
+layout-all	blocks=1 hash=e47cef19067f30e7 anchors=[("UP", 0)]
 
 ## attr-spaces-around-eq
 plain	a
-anchors	[]
+anchors	[("sp", 0)]
 semantics	[]
-B0 tag=p class=- len=3 hash=c4feb73724b8bb3e tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:dae895c9c09f7f1f4 | p#1:1/1:1/1:1x1:-:-:-:2:0:0:0:0:0:d6d23d8ce01011a88]
-  T@0 "a" link=- len=3 hash=c4feb73724b8bb3e tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:dae895c9c09f7f1f4 | p#1:1/1:1/1:1x1:-:-:-:2:0:0:0:0:0:d6d23d8ce01011a88]
-layout-no-relations	blocks=1 hash=dde28cb3ddd86e65 anchors=[]
-layout-all	blocks=1 hash=6ecc9ca797e0a871 anchors=[]
+B0 tag=p class=c len=3 hash=8e9784be9a1d3ccc tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:dae895c9c09f7f1f4 | p.c@sp#1:1/1:1/1:1x1:-:-:-:2:0:0:0:0:0:d6d23d8ce01011a88]
+  T@0 "a" link=- len=3 hash=8e9784be9a1d3ccc tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:dae895c9c09f7f1f4 | p.c@sp#1:1/1:1/1:1x1:-:-:-:2:0:0:0:0:0:d6d23d8ce01011a88]
+layout-no-relations	blocks=1 hash=3b0a6378b18b4c27 anchors=[("sp", 0)]
+layout-all	blocks=1 hash=11040f2d61bb3369 anchors=[("sp", 0)]
 
 ## attr-unquoted
 plain	a
-anchors	[]
+anchors	[("unq", 0)]
 semantics	[]
-B0 tag=p class=- len=3 hash=5bc3aaa265a64adc tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:dc93736ed2c48b4df | p#1:1/1:1/1:1x1:-:-:-:2:0:0:0:0:0:d7786d7d8e1da1122]
-  T@0 "a" link=- len=3 hash=5bc3aaa265a64adc tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:dc93736ed2c48b4df | p#1:1/1:1/1:1x1:-:-:-:2:0:0:0:0:0:d7786d7d8e1da1122]
-layout-no-relations	blocks=1 hash=9c9516119f3b7fa1 anchors=[]
-layout-all	blocks=1 hash=dfa09aafb240ced1 anchors=[]
+B0 tag=p class=k len=3 hash=c7dd7b6c50770779 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:dc93736ed2c48b4df | p.k@unq#1:1/1:1/1:1x1:-:-:-:2:0:0:0:0:0:d7786d7d8e1da1122]
+  T@0 "a" link=- len=3 hash=c7dd7b6c50770779 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:dc93736ed2c48b4df | p.k@unq#1:1/1:1/1:1x1:-:-:-:2:0:0:0:0:0:d7786d7d8e1da1122]
+layout-no-relations	blocks=1 hash=05e128793a7b7ec3 anchors=[("unq", 0)]
+layout-all	blocks=1 hash=dd7e5faf7cba32f7 anchors=[("unq", 0)]
 
 ## attr-single-quoted
 plain	a\nリンク
@@ -1546,9 +1546,9 @@ semantics	[]
 B0 tag=p class=- len=3 hash=7d7f63446525d95a tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:2000:d6a72e2a63e590a43 | p@single#1:1/2:1/1:1x1:-:-:-:1:0:0:1:0:1:d03da6e758289c58e]
   T@0 "a" link=- len=3 hash=7d7f63446525d95a tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:2000:d6a72e2a63e590a43 | p@single#1:1/2:1/1:1x1:-:-:-:1:0:0:1:0:1:d03da6e758289c58e]
 B1 tag=body class=- len=2 hash=377a137d0038a6ac tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:2000:d6a72e2a63e590a43]
-  T@2 "リンク" link=- len=3 hash=8e223221e09ac486 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:2000:d6a72e2a63e590a43 | a#1:2/2:1/1:1x1:-:-:-:1:0:1:0:0:0:d4d3808d9ea32c695]
-layout-no-relations	blocks=2 hash=33b8e3c36dcb99fb anchors=[("single", 0)]
-layout-all	blocks=2 hash=6bffc998b95c0ce8 anchors=[("single", 0)]
+  T@2 "リンク" link=OEBPS/x.xhtml#y len=3 hash=1c3215df3329c1fa tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:2000:d6a72e2a63e590a43 | a#1:2/2:1/1:1x1:-:x.xhtml#y:-:1:0:1:0:0:0:d4d3808d9ea32c695]
+layout-no-relations	blocks=2 hash=7f50d020f755355f anchors=[("single", 0)]
+layout-all	blocks=2 hash=c12687c541bc59da anchors=[("single", 0)]
 
 ## close-mismatch-div-p
 plain	a\nb

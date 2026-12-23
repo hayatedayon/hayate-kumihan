@@ -481,9 +481,9 @@ pub(crate) fn parse_nav_entries(region: &str) -> Vec<(String, String, usize, Opt
                     }
                 } else if let Some(href) = tag_attr(tag, "href") {
                     link = Some((
-                        decode_entities(&href),
+                        href.into_owned(),
                         String::new(),
-                        tag_attr(tag, "epub:type"),
+                        tag_attr(tag, "epub:type").map(|t| t.into_owned()),
                     ));
                 }
             }
@@ -595,7 +595,7 @@ pub(crate) fn parse_ncx(ncx: &str) -> Vec<(String, String, usize, Option<String>
             "content" if !closing => {
                 if let (Some(src), Some((_, _, href, _))) = (tag_attr(tag, "src"), stack.last_mut())
                 {
-                    *href = Some(decode_entities(&src));
+                    *href = Some(src.into_owned());
                 }
             }
             _ => {}

@@ -139,7 +139,7 @@ impl Interner {
         t
     }
 
-    pub(crate) fn opt(&mut self, s: Option<String>) -> Option<Tag> {
-        s.map(|s| self.tag(&s))
+    pub(crate) fn opt<S: AsRef<str>>(&mut self, s: Option<S>) -> Option<Tag> {
+        s.map(|s| self.tag(s.as_ref()))
     }
 }

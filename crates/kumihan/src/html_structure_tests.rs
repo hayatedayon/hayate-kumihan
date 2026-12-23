@@ -454,49 +454,54 @@ fn large_chapters() -> Vec<(&'static str, String)> {
     out
 }
 
+/// 章 1 つの読み（関係なし）の要約。ブロックの数・経路の長さの合計・本文とアンカーの hash・末尾の要素の hash。
+fn summary(html: &str) -> String {
+    let parsed = parse_chapter_without_relations(html, "OEBPS/c.xhtml");
+    let path_total: usize = parsed
+        .blocks
+        .iter()
+        .map(|b| parsed.elems.chain(b.elem).len())
+        .sum();
+    let tails: Vec<String> = parsed
+        .blocks
+        .iter()
+        .map(|b| {
+            let chain = parsed.elems.chain(b.elem);
+            let refs = chain.refs();
+            let tail: Vec<String> = refs.iter().rev().take(2).map(|e| describe(e)).collect();
+            format!("{}:{}", chain.len(), tail.join(","))
+        })
+        .collect();
+    // 行内の文脈の、末尾の要素。要素の記録の上限の境は、上限を超えた要素の欄に出る。
+    let inline_tails: Vec<String> = parsed
+        .blocks
+        .iter()
+        .flat_map(|b| b.inlines.iter())
+        .filter_map(|i| match i {
+            Inline::Text { ctx, .. } => Some(describe(parsed.elems.get(ctx.elem))),
+            _ => None,
+        })
+        .collect();
+    let mut anchors: Vec<_> = parsed.anchors.iter().collect();
+    anchors.sort();
+    format!(
+        "blocks={} path_total={path_total} plain={} anchors={} anchors_hash={:016x} tails_hash={:016x} inline_tails_hash={:016x}",
+        parsed.blocks.len(),
+        fnv(&parsed.plain_text),
+        parsed.anchors.len(),
+        anchors_hash(&anchors),
+        fnv(&tails.join("\n")),
+        fnv(&inline_tails.join("\n")),
+    )
+}
+
 fn large_dump() -> String {
     let mut out = String::from(
         "# 大きい章の読み（関係なし）。ブロックの数・経路の長さの合計・本文とアンカーの hash・末尾の要素の hash だけを置く。\n",
     );
     out.push_str("# `path-budget-exceeded` は、深い入れ子の下に段落を並べた章。祖先の経路は写さないので、どの段落も、根までの全部の祖先（`html`・`body`・100 個の `div`・段落）を持つ。\n");
     for (name, html) in large_chapters() {
-        let parsed = parse_chapter_without_relations(&html, "OEBPS/c.xhtml");
-        let path_total: usize = parsed
-            .blocks
-            .iter()
-            .map(|b| parsed.elems.chain(b.elem).len())
-            .sum();
-        let tails: Vec<String> = parsed
-            .blocks
-            .iter()
-            .map(|b| {
-                let chain = parsed.elems.chain(b.elem);
-                let refs = chain.refs();
-                let tail: Vec<String> = refs.iter().rev().take(2).map(|e| describe(e)).collect();
-                format!("{}:{}", chain.len(), tail.join(","))
-            })
-            .collect();
-        // 行内の文脈の、末尾の要素。要素の記録の上限の境は、上限を超えた要素の欄に出る。
-        let inline_tails: Vec<String> = parsed
-            .blocks
-            .iter()
-            .flat_map(|b| b.inlines.iter())
-            .filter_map(|i| match i {
-                Inline::Text { ctx, .. } => Some(describe(parsed.elems.get(ctx.elem))),
-                _ => None,
-            })
-            .collect();
-        let mut anchors: Vec<_> = parsed.anchors.iter().collect();
-        anchors.sort();
-        out.push_str(&format!(
-            "\n## {name}\nblocks={} path_total={path_total} plain={} anchors={} anchors_hash={:016x} tails_hash={:016x} inline_tails_hash={:016x}\n",
-            parsed.blocks.len(),
-            fnv(&parsed.plain_text),
-            parsed.anchors.len(),
-            anchors_hash(&anchors),
-            fnv(&tails.join("\n")),
-            fnv(&inline_tails.join("\n")),
-        ));
+        out.push_str(&format!("\n## {name}\n{}\n", summary(&html)));
     }
     out
 }
@@ -518,4 +523,121 @@ fn large_chapters_do_not_change() {
         actual, expected,
         "the large chapters differ from the baseline"
     );
+}
+
+/// 名前の合わないタグからの引き、入れ子の切れ目、深さの上限の境を突く章。
+fn edge_chapters() -> Vec<(String, String)> {
+    let mut list: Vec<String> = [
+        "<p>a<EPUB:SWITCH><epub:default>X</epub:default></EPUB:SWITCH>switch</p>",
+        "<p>a<x:template>X<template>Y</template>Z</x:template>w</p>",
+        "<x:template>a<template></template>b<x:template>c<template></x:template></template>d",
+        "<template><x:template></template>a<template>b</template>c",
+        "<template><template></template><x:template></template></x:template>a<template></template>b",
+        "<epub:switch><epub:case/><epub:case required-namespace=\"http://www.w3.org/2000/svg\">S\
+         </epub:case><epub:default>D</epub:default></epub:switch>",
+        "<epub:switch><epub:default>D<epub:switch><epub:default>E</epub:switch>F\
+         </epub:default></epub:switch>G",
+        "<epub:switch><epub:default>D<template>t</epub:default></epub:switch>G</template>H",
+        "<epub:switch><epub:default>D<epub:trigger>t</epub:default></epub:switch>G</epub:trigger>H",
+        "<epub:switch><epub:default>あ</epub:default a=\"</\"></epub:switch a=\"</\">い",
+        "<p>a<svg><math><svg></math></svg>b</svg>c</p>",
+        "<math><svg></math>x</svg>y<svg>z</svg>",
+        "<head><svg></head><p>a</p></svg>b<svg>c</svg>d",
+        "<script><svg></script><p>a</p></svg>b<svg>c</svg>d",
+        "<svg><!--</svg>-->a</svg>b",
+        "<a title=\"x><template>y</template>\">z</a>",
+        "<svg a='>'>x</svg>y",
+        "</svg><svg>a</svg>b</svg><svg>c",
+        "<template />a</template><template >b</template >c",
+        "<p>a<!--x-->b<!--y-->c</p><template>t</template>d<!--z-->",
+        "<<!---->br>x<temp<!---->late>y</template>z",
+        // 対応の無い閉じタグが続いた後ろ。
+        "a</template></template><x:template></template>b<template>c</template>d",
+        // 枝より前に開いた `template` が枝の中で閉じる形。閉じタグを表に残さない組の中から引く。
+        "<epub:switch><template><epub:default><x:template></template>a<template>b</template>c\
+         </epub:default></epub:switch>d",
+        "&am<!---->p;<epub:swi<!---->tch><epub:default>q</epub:default></epub:switch>",
+    ]
+    .map(String::from)
+    .to_vec();
+    // 深さの上限の前後。
+    for name in ["template", "epub:switch", "epub:trigger", "svg", "m:math"] {
+        for depth in [255usize, 256, 257, 258] {
+            let open = format!("<{name}>").repeat(depth);
+            let close = format!("</{name}>").repeat(depth);
+            let inner_open = format!("<{name}>").repeat(depth - 1);
+            let inner_close = format!("</{name}>").repeat(depth - 1);
+            list.push(format!(
+                "<{name}>{inner_open}x{inner_close}{inner_open}y{inner_close}</{name}>z"
+            ));
+            list.push(format!("<{name}><{name}>{open}b{close}c"));
+            list.push(format!("<{name}>{open}b{close}</{name}>c{close}"));
+            list.push(format!(
+                "</{name}>{open}b{close}</{name}></{name}><{name}>q</{name}>"
+            ));
+            list.push(format!(
+                "<x:template>{open}<x:template>{close}<x:template>b"
+            ));
+        }
+    }
+    let mut out: Vec<(String, String)> = list
+        .into_iter()
+        .enumerate()
+        .map(|(i, xhtml)| (format!("crafted {i}"), xhtml))
+        .collect();
+    // 深さの上限（256）の境で、対応する閉じタグを探す所。
+    for name in ["template", "epub:switch", "epub:trigger", "svg", "math"] {
+        for depth in [1, 2, 254, 255, 256, 257, 258] {
+            let open = format!("<{name}>").repeat(depth);
+            let close = format!("</{name}>").repeat(depth);
+            for closes in [depth, depth - 1, 1, 0] {
+                let close = &close[..closes * (name.len() + 3)];
+                out.push((
+                    format!("{name} {depth} {closes}"),
+                    format!("<body><p>a{open}b{close}c<i>d</i></p></body>"),
+                ));
+                // 閉じたあとに、同じ名前がもう 1 度開く形。
+                out.push((
+                    format!("{name} again {depth} {closes}"),
+                    format!("<body>{open}x{close}<{name}>y</{name}>z</body>"),
+                ));
+            }
+        }
+    }
+    // `epub:switch` の入れ子（枝の中の読み直しは 8 段まで）。
+    for depth in [1, 7, 8, 9, 10, 12] {
+        let open = "<epub:switch><epub:default>".repeat(depth);
+        let close = "</epub:default></epub:switch>".repeat(depth);
+        out.push((
+            format!("nested switch {depth}"),
+            format!("<body>{open}<template>t</template><p>a</p>{close}</body>"),
+        ));
+    }
+    out
+}
+
+/// 閉じタグの対応の切れ目を突く章の読みが、控え（`tests/html-structure/edges.txt`）と同じであること。
+/// 書き直しは `UPDATE_HTML_STRUCTURE=1` を付ける。
+#[test]
+fn edge_chapters_do_not_change() {
+    let mut actual = String::from(
+        "# 閉じタグの対応の切れ目を突く章の読み（関係なし）。欄は `large.txt` と同じで、1 章を 1 行に置く。\n",
+    );
+    for (name, html) in edge_chapters() {
+        actual.push_str(&format!("{name}\t{}\n", summary(&html)));
+    }
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/html-structure/edges.txt");
+    if std::env::var_os("UPDATE_HTML_STRUCTURE").is_some() {
+        std::fs::write(&path, &actual).unwrap();
+        return;
+    }
+    let expected = std::fs::read_to_string(&path).expect("the baseline file exists");
+    let differs: Vec<&str> = actual
+        .lines()
+        .zip(expected.lines())
+        .filter(|(a, e)| a != e)
+        .map(|(a, _)| a)
+        .collect();
+    assert!(differs.is_empty(), "these chapters differ: {differs:#?}");
+    assert_eq!(actual, expected, "the chapters differ from the baseline");
 }
