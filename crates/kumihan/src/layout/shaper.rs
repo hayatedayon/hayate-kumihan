@@ -2,8 +2,8 @@
 
 use super::native_shaper::RawGlyph;
 use super::{
-    resolve_font_alias_entry, resolve_transform, tighten_yakumono, FamilyChoice, Glyph, GlyphDeco,
-    Item, RunStyle,
+    resolve_font_alias_entry, resolve_transform, setting_families, tighten_yakumono, FamilyChoice,
+    Glyph, GlyphDeco, Item, RunStyle, SettingFamily,
 };
 use crate::display::DisplayEffects;
 use crate::fonts::FontSystem;
@@ -17,8 +17,12 @@ type BookWeight = (u16, Option<(u16, u16)>);
 
 pub(super) struct Shaper<'a> {
     pub(super) fs: &'a mut FontSystem,
-    /// 字体の名前（小文字）が、字体の一覧にあるか。
-    installed: HashMap<String, bool>,
+    /// 字体の名前（小文字）に当たる、字体の一覧の家族名。無ければ `None`。
+    installed: HashMap<String, Option<String>>,
+    /// 設定の `font_family`。
+    body_setting: String,
+    /// `body_setting` と地域から決めた本文の家族。最初に使うときに決める。
+    body: Option<FamilyChoice>,
     /// システムや利用者の字体の面があるか。無いと、代わりの字体を探しても何も見つからない（本の字体は
     /// その本が名指ししたときしか使わない）ので、字体を決められない字は `own` で組む。
     has_other_fonts: bool,
@@ -42,6 +46,8 @@ impl<'a> Shaper<'a> {
         Self {
             fs,
             installed: HashMap::new(),
+            body_setting: String::new(),
+            body: None,
             has_other_fonts,
             own: Vec::new(),
             book_weights: HashMap::new(),
@@ -105,6 +111,13 @@ impl<'a> Shaper<'a> {
         self
     }
 
+    /// 設定の `font_family` を渡す。
+    pub(super) fn with_body_family(mut self, setting: &str) -> Self {
+        self.body_setting = setting.to_string();
+        self.body = None;
+        self
+    }
+
     pub(super) fn with_own_fonts(mut self, aliases: &[FontAlias]) -> Self {
         self.own = aliases.to_vec();
         self
@@ -121,30 +134,86 @@ impl<'a> Shaper<'a> {
         })
     }
 
+    /// `name` に当たる、字体の一覧の家族名。CSS と同じく大文字と小文字は区別しないが、字体を引くときは
+    /// 一覧の綴りで引く。
+    fn installed_name(&mut self, name: &str) -> Option<&str> {
+        let key = name.to_ascii_lowercase();
+        if !self.installed.contains_key(&key) {
+            let mut found = None;
+            for (family, _) in self.fs.db().faces().flat_map(|face| &face.families) {
+                if family == name {
+                    found = Some(family.clone());
+                    break;
+                }
+                if found.is_none() && family.eq_ignore_ascii_case(name) {
+                    found = Some(family.clone());
+                }
+            }
+            self.installed.insert(key.clone(), found);
+        }
+        self.installed[&key].as_deref()
+    }
+
     /// 字体の名前の字体が、字体の一覧にあるか。
     fn is_installed(&mut self, name: &str) -> bool {
-        let key = name.to_ascii_lowercase();
-        if let Some(&known) = self.installed.get(&key) {
-            return known;
+        self.installed_name(name).is_some()
+    }
+
+    /// 本文の家族。設定の `font_family` の並びの、入っている最初の家族か総称。どれも無いときと、
+    /// `serif` に当たったときは、本の言語（なければ設定の既定の言語、OS の言語）の地域の明朝のうち
+    /// 入っている最初の家族。要素の言語では変えない。明朝も無ければ、並びの最初の名前のままにして、
+    /// 代わりの字体の探し方に任せる（`serif` に当たったときは、総称の serif）。
+    fn body_family(&mut self) -> FamilyChoice {
+        if let Some(body) = &self.body {
+            return body.clone();
         }
-        let found = self.fs.db().faces().any(|face| {
-            face.families
-                .iter()
-                .any(|(family, _)| family.eq_ignore_ascii_case(name))
-        });
-        self.installed.insert(key, found);
-        found
+        let setting = std::mem::take(&mut self.body_setting);
+        let body = self.resolve_body_family(&setting);
+        self.body_setting = setting;
+        self.body = Some(body.clone());
+        body
+    }
+
+    fn resolve_body_family(&mut self, setting: &str) -> FamilyChoice {
+        let mut first_name = None;
+        for family in setting_families(setting) {
+            match family {
+                SettingFamily::Name(name) => {
+                    if let Some(found) = self.installed_name(name) {
+                        return FamilyChoice::Name(found.to_string());
+                    }
+                    first_name.get_or_insert(name);
+                }
+                SettingFamily::Serif => return self.mincho().unwrap_or(FamilyChoice::Serif),
+                SettingFamily::SansSerif => return FamilyChoice::SansSerif,
+                SettingFamily::Monospace => return FamilyChoice::Monospace,
+                SettingFamily::CursiveOrFantasy => return FamilyChoice::Serif,
+            }
+        }
+        self.mincho()
+            .unwrap_or_else(|| FamilyChoice::Name(first_name.unwrap_or_default().to_string()))
+    }
+
+    /// OS と地域の明朝の表の、入っている最初の家族。
+    fn mincho(&mut self) -> Option<FamilyChoice> {
+        let han = self.han.unwrap_or_else(|| self.fs.han());
+        crate::font_order::mincho(self.fs.os(), han)
+            .find(|name| self.is_installed(name))
+            .map(|name| FamilyChoice::Name(name.to_string()))
     }
 
     /// `font-family` の先頭から見て、使える最初の字体か総称。先頭の字体が無いときは、
-    /// 後ろの字体のうち、ある字体か総称（`monospace` など）を使う。どれも無ければ先頭のまま
-    /// にして、あとは代わりの字体の探し方に任せる。
+    /// 後ろの字体のうち、ある字体か総称（`monospace` など）を使う。どれも無ければ本文の家族にする
+    /// （`body_family`）。
     ///
     /// システムや利用者の字体が 1 つも無いときは、代わりの字体が見つからないので、本の最初の字体に向ける
     /// （総称の `serif` などと、見つからない名前も）。総称の `monospace` を引く道は、データベースの
     /// 等幅の面を見るので、本の等幅の字体は選ばれうる（`monospaced` の面は印の家族名があっても入る）。
     pub(super) fn usable_family(&mut self, style: &RunStyle) -> FamilyChoice {
-        let chosen = self.usable_family_of(style).clone();
+        let chosen = match self.usable_family_of(style) {
+            FamilyChoice::Body => self.body_family(),
+            other => other.clone(),
+        };
         if self.has_other_fonts || self.own.is_empty() {
             return chosen;
         }
@@ -172,7 +241,7 @@ impl<'a> Shaper<'a> {
                 other => return other,
             }
         }
-        &style.family
+        &FamilyChoice::Body
     }
 }
 

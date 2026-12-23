@@ -1483,6 +1483,8 @@ mod tests {
     #[test]
     fn a_word_the_limit_rejects_is_shaped_by_the_next_face_as_if_the_face_were_not_there() {
         let (mut fs, bomb) = fonts_with_bomb();
+        // 入っていない家族が、本文の明朝でなく、表で組まれるようにする。
+        crate::test_faces::remove_mincho(fs.db_mut());
         let words = [
             "あっ",
             "あっー",

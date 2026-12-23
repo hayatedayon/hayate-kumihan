@@ -440,7 +440,34 @@ pub struct LayoutSettings {
     /// borders and images are not scaled. Fixed-layout pages ignore it and
     /// set text at 16 in the declared page. The default is 21.
     pub font_size: f32,
-    /// Font family name. The default is `Noto Serif CJK JP`; where no font of the name is installed, the engine falls back to another font, and the page breaks then differ from a machine that has it.
+    /// The family of the body text: the text of a book that names no family or names `serif`. The
+    /// default is `Noto Serif CJK JP`.
+    ///
+    /// The value is read like the CSS `font-family` list, so it may name several families separated
+    /// by commas, with or without quotes (`Yu Mincho, "Hiragino Mincho ProN", serif`). The first
+    /// installed name is used (system fonts and fonts loaded into the engine; letter case is
+    /// ignored). The words `serif`, `sans-serif`, `monospace`, `cursive` and `fantasy` without
+    /// quotes are the generic families of CSS: the list stops at them. `serif` means the Mincho
+    /// family described below, and the other four mean what they mean in a style sheet.
+    ///
+    /// When no name of the list is installed, the engine uses the first installed Mincho family of
+    /// its list for the operating system and for the region of the Han characters: the language of
+    /// the book, else [`default_language`](LayoutSettings::default_language), else the language of
+    /// the operating system, else Japanese. The `lang` of an element does not change the family.
+    /// On Windows and macOS the list ends with the Noto Serif families of that region, so they are
+    /// used only when the Mincho of the system is missing.
+    /// Text whose style sheet names only families that are not installed, and no generic family, is
+    /// drawn with the body family too. Where no family of that list is installed either, the text is
+    /// drawn with the fallback fonts. The page breaks then differ from a machine that has the named
+    /// family.
+    ///
+    /// Characters the body family does not have are drawn with the fallback fonts. So are the Han
+    /// characters after a family that comes first in the style sheet, is installed and has no Han
+    /// glyphs (`font-family: Georgia, serif`, or an embedded Latin font): they do not go to the
+    /// body family.
+    ///
+    /// The text of SVG images is not moved to the Mincho family: only the families the list names
+    /// are made available to it.
     ///
     /// Bold text (`font-weight` 600 and up) is drawn with a bold face; the engine never makes a face
     /// bolder by smearing or doubling it. When the family has a face at 600 or more, the nearest one is

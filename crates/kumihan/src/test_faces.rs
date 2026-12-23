@@ -161,6 +161,37 @@ pub(crate) fn install(db: &mut Database) -> Vec<ID> {
         .collect()
 }
 
+/// 本文の明朝の表にある家族の面を外す。入っていない指定の家族が、代わりの字体の表で組まれることを
+/// 確かめるテストで使う。
+pub(crate) fn remove_mincho(db: &mut Database) {
+    let names = [
+        "Yu Mincho",
+        "MS Mincho",
+        "Hiragino Mincho ProN",
+        "Noto Serif CJK JP",
+        "Noto Serif CJK SC",
+        "Noto Serif CJK TC",
+        "Noto Serif CJK HK",
+        "Noto Serif CJK KR",
+        "Noto Serif JP",
+        "Noto Serif SC",
+        "Noto Serif TC",
+        "Noto Serif KR",
+    ];
+    let ids: Vec<ID> = db
+        .faces()
+        .filter(|face| {
+            face.families
+                .iter()
+                .any(|(n, _)| names.contains(&n.as_str()))
+        })
+        .map(|face| face.id)
+        .collect();
+    for id in ids {
+        db.remove_face(id);
+    }
+}
+
 /// 合成の面だけを持つ字体の一覧と、その上の `FontSystem`（ロケールを渡す）。
 pub(crate) fn font_system(locale: &str) -> (crate::fonts::FontSystem, Vec<ID>) {
     let mut db = Database::new();

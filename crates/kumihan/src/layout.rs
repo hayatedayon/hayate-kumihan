@@ -45,6 +45,8 @@ mod han_punctuation_tests;
 mod han_weights_tests;
 mod image_decode;
 mod math;
+#[cfg(test)]
+mod mincho_tests;
 mod native_shaper;
 mod shaper;
 #[cfg(test)]
@@ -704,6 +706,9 @@ const MAX_FAMILY_CANDIDATES: usize = 8;
 #[derive(Clone)]
 enum FamilyChoice {
     Name(String),
+    /// 本文の家族。CSS の指定が無いときと `serif` のとき、指定の家族がどれも無いときに使う。どの家族に
+    /// なるかは、設定の `font_family` から `Shaper` が決める。
+    Body,
     /// 本の字体の面。`weights` は、その面を選んだ `@font-face` が示す太さの範囲。
     Book {
         name: String,
@@ -712,6 +717,73 @@ enum FamilyChoice {
     Serif,
     SansSerif,
     Monospace,
+}
+
+/// 設定の `font_family` に書いた並びの 1 つ。
+#[derive(Debug, PartialEq, Eq)]
+enum SettingFamily<'a> {
+    Name(&'a str),
+    Serif,
+    SansSerif,
+    Monospace,
+    /// `cursive` と `fantasy`。本の CSS と同じく、総称の serif の家族。
+    CursiveOrFantasy,
+}
+
+/// 設定の `font_family` を、CSS の `font-family` と同じ並びとして読む。コンマで分け、引用符で囲んだ
+/// ものは家族の名前、囲まない `serif` などの 5 つの語は総称。空の項目は飛ばす。
+fn setting_families(list: &str) -> impl Iterator<Item = SettingFamily<'_>> {
+    let mut quote = None;
+    let mut at_start = true;
+    list.split(move |c: char| {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            // 引用符が始まるのは、項目の先頭だけ（名前の中の `'` は文字）。
+            None if at_start && (c == '"' || c == '\'') => quote = Some(c),
+            None => {}
+        }
+        let comma = quote.is_none() && c == ',';
+        at_start = comma || (at_start && c.is_whitespace());
+        comma
+    })
+    .filter_map(|entry| {
+        let entry = entry.trim();
+        let quoted = ['"', '\'']
+            .into_iter()
+            .find_map(|q| entry.strip_prefix(q).and_then(|rest| rest.strip_suffix(q)));
+        if let Some(name) = quoted {
+            return (!name.is_empty()).then_some(SettingFamily::Name(name));
+        }
+        if entry.is_empty() {
+            return None;
+        }
+        let generics = [
+            ("serif", SettingFamily::Serif),
+            ("sans-serif", SettingFamily::SansSerif),
+            ("monospace", SettingFamily::Monospace),
+            ("cursive", SettingFamily::CursiveOrFantasy),
+            ("fantasy", SettingFamily::CursiveOrFantasy),
+        ];
+        Some(
+            generics
+                .into_iter()
+                .find(|(word, _)| entry.eq_ignore_ascii_case(word))
+                .map_or(SettingFamily::Name(entry), |(_, generic)| generic),
+        )
+    })
+}
+
+/// 設定の `font_family` の名前と総称の語を、SVG の字体の一覧に写す家族として返す（小文字）。
+/// SVG の字は本文の家族に差し替えず、並びに書いた家族の面を写すだけ。
+fn svg_setting_families(list: &str) -> impl Iterator<Item = String> + '_ {
+    setting_families(list).map(|family| match family {
+        SettingFamily::Name(name) => name.to_ascii_lowercase(),
+        SettingFamily::Serif => "serif".to_string(),
+        SettingFamily::SansSerif => "sans-serif".to_string(),
+        SettingFamily::Monospace => "monospace".to_string(),
+        SettingFamily::CursiveOrFantasy => "cursive".to_string(),
+    })
 }
 
 impl RunStyle {
@@ -732,9 +804,9 @@ impl RunStyle {
             .unwrap_or_default();
         let pick = |name: Option<&str>| -> (FamilyChoice, Vec<(u32, u32)>) {
             match name {
-                None => (FamilyChoice::Name(settings.font_family.clone()), Vec::new()),
+                None => (FamilyChoice::Body, Vec::new()),
                 Some(name) => match name.to_ascii_lowercase().as_str() {
-                    "serif" => (FamilyChoice::Name(settings.font_family.clone()), Vec::new()),
+                    "serif" => (FamilyChoice::Body, Vec::new()),
                     "sans-serif" | "sans" => (FamilyChoice::SansSerif, Vec::new()),
                     "monospace" | "mono" => (FamilyChoice::Monospace, Vec::new()),
                     "cursive" | "fantasy" => (FamilyChoice::Serif, Vec::new()),
@@ -4165,7 +4237,7 @@ fn chapter_segments(
                         let decoded = bytes.and_then(|b| {
                             if cfg!(feature = "svg") && svg_has_text(b) {
                                 let mut families = svg_font_families(b);
-                                families.insert(settings.font_family.to_ascii_lowercase());
+                                families.extend(svg_setting_families(&settings.font_family));
                                 let (bold, italic) = svg_font_emphasis(b);
                                 let known = svg_fonts
                                     .as_ref()
@@ -7704,6 +7776,7 @@ fn layout_chapters_inner(
     let mut shaper = Shaper::new(fs)
         .with_own_fonts(font_aliases)
         .with_han(han)
+        .with_body_family(&settings.font_family)
         .with_chapter_chars(chapter_chars);
     let mut image_cache: HashMap<String, Option<ImageHandle>> = HashMap::new();
     let mut bg_cache: HashMap<String, Option<ImageHandle>> = HashMap::new();
@@ -10845,7 +10918,8 @@ mod glyph_tests {
             .next()
             .and_then(|face| face.families.first().map(|(name, _)| name.clone()))
             .expect("試験用の字体が 1 つある");
-        let mut shaper = Shaper::new(&mut fs);
+        let mut shaper =
+            Shaper::new(&mut fs).with_body_family(&LayoutSettings::default().font_family);
         let pick = |shaper: &mut Shaper, list: &str| -> String {
             let style = ComputedStyle {
                 font_family: Some(list.to_string()),
@@ -10855,6 +10929,7 @@ mod glyph_tests {
             match &shaper.usable_family(&run) {
                 FamilyChoice::Name(name) => format!("name:{name}"),
                 FamilyChoice::Book { name, .. } => format!("name:{name}"),
+                FamilyChoice::Body => "body".to_string(),
                 FamilyChoice::Serif => "serif".to_string(),
                 FamilyChoice::SansSerif => "sans-serif".to_string(),
                 FamilyChoice::Monospace => "monospace".to_string(),
@@ -10884,8 +10959,9 @@ mod glyph_tests {
         );
         // 総称だけのときも、そのまま。
         assert_eq!(pick(&mut shaper, "monospace"), "monospace");
-        // どれも無いときは、先頭のまま（あとは代わりの字体の探し方に任せる）。
-        assert_eq!(pick(&mut shaper, "A, B"), "name:A");
+        // どれも無いときは、本文の家族。ここでは明朝も無いので、設定の名前のまま（あとは代わりの字体の
+        // 探し方に任せる）。
+        assert_eq!(pick(&mut shaper, "A, B"), "name:Noto Serif CJK JP");
     }
     /// 章を読み、タグが `tag` の要素を、根の下に（同じ親の節の下に）順に覚えへ入れたときの節の番号。
     /// 同じ番号は、覚えが同じ要素とみなして節を共有したこと。

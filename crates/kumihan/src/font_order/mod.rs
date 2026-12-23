@@ -39,6 +39,7 @@ mod language;
 mod tables;
 
 pub(crate) use language::HanForm;
+pub(crate) use tables::mincho;
 
 /// 代わりの字体の表を持つ OS。
 ///

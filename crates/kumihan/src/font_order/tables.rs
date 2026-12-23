@@ -274,3 +274,30 @@ pub(crate) mod macos {
         }
     }
 }
+
+/// 本文の家族が入っていないときに使う明朝の家族。前にあるものを先に使う。
+///
+/// Windows と macOS は、OS の明朝の後ろに、Unix と同じ Noto の明朝を置く（OS の明朝が無いときだけ使う）。
+pub(crate) fn mincho(os: super::Os, han: HanForm) -> impl Iterator<Item = &'static str> {
+    use super::Os;
+    let own: &[&str] = match (os, han) {
+        (Os::Windows, HanForm::Ja) => &["Yu Mincho", "MS Mincho"],
+        (Os::Windows, HanForm::Sc) => &["SimSun"],
+        (Os::Windows, HanForm::Tc) => &["PMingLiU"],
+        (Os::Windows, HanForm::Hk) => &["MingLiU_HKSCS", "PMingLiU"],
+        (Os::Windows, HanForm::Ko) => &["Batang"],
+        (Os::Macos, HanForm::Ja) => &["Hiragino Mincho ProN"],
+        (Os::Macos, HanForm::Sc) => &["Songti SC"],
+        (Os::Macos, HanForm::Tc | HanForm::Hk) => &["Songti TC"],
+        (Os::Macos, HanForm::Ko) => &["AppleMyungjo"],
+        (Os::Unix, _) => &[],
+    };
+    let noto: &[&str] = match han {
+        HanForm::Ja => &["Noto Serif CJK JP", "Noto Serif JP"],
+        HanForm::Sc => &["Noto Serif CJK SC", "Noto Serif SC"],
+        HanForm::Tc => &["Noto Serif CJK TC", "Noto Serif TC"],
+        HanForm::Hk => &["Noto Serif CJK HK", "Noto Serif CJK TC"],
+        HanForm::Ko => &["Noto Serif CJK KR", "Noto Serif KR"],
+    };
+    own.iter().chain(noto).copied()
+}
