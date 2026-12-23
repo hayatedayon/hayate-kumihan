@@ -8,52 +8,78 @@ use std::collections::VecDeque;
 
 use super::*;
 
-/// 名前ごとのタグの表。位置の順。
-pub(super) struct CloseTags {
-    /// (`<` の位置、対応する閉じタグの後ろの位置)。対応が無いことを表す項目は、後ろの位置が 0。
-    names: Vec<Vec<(u32, u32)>>,
+/// 名前が一致しないタグの位置からも引く表（下ごしらえ）。
+pub(super) struct NextTags {
+    names: Vec<NextName>,
 }
 
-/// 閉じていない開きタグ。
-struct Open {
-    /// 表の作り方が `Every` なら表の項目の番号、`Matched` なら `<` の位置。
-    at: u32,
-    /// 中の入れ子の深さ（自分を含む）。
-    height: usize,
-}
-
-/// 表を作る途中の、名前 1 つ分。
+/// [`NextTags`] の、名前 1 つ分。
 #[derive(Default)]
-struct Pending {
-    entries: Vec<(u32, u32)>,
-    /// 後ろから `MAX_ELEMENT_DEPTH` 個まで。あふれた開きタグは深さの上限を超えるので、対応が付かない。
-    open: VecDeque<Open>,
+struct NextName {
+    /// 開きタグの (`<` の位置、対応する閉じタグの後ろの位置)。対応が無ければ、後ろの位置は 0。位置の順。
+    opens: Vec<(u32, u32)>,
+    /// 開きタグの間（先頭の開きタグの前を含む）に閉じタグがあれば、その中で最後の `<` の位置。位置の順。
+    closes: Vec<u32>,
 }
 
-/// 表に何を残すか。
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Keep {
-    /// 名前が一致しないタグの位置からも引く（[`CloseTags::end_after`]）。開きタグを全部と、
-    /// 引いた答えを変える閉じタグを残す。
-    Every,
-    /// 開きタグの位置だけから引く（[`CloseTags::end_at`]）。対応の付いた組だけを残す。
-    Matched,
+/// 本文の `math`・`svg` の対応。開きタグの位置だけから引くので、対応の付いた組だけを持つ。
+pub(super) struct CloseTags {
+    /// (`<` の位置、対応する閉じタグの後ろの位置)。位置の順。
+    names: [Vec<(u32, u32)>; 2],
 }
 
-/// 対応の無い項目を足す。対応の無い項目が続くと、引いた答えはどれも「無し」なので、最後の 1 つだけを持つ。
-/// 呼ぶときに、表の最後の項目が閉じるのを待っていないこと。
-fn push_unmatched(entries: &mut Vec<(u32, u32)>, pos: u32) {
-    match entries.last_mut() {
-        Some(last) if last.1 == 0 => last.0 = pos,
-        _ => entries.push((pos, 0)),
+/// 閉じていない開きタグを、後ろから `MAX_ELEMENT_DEPTH` 個まで持つ。あふれた開きタグは深さの上限を
+/// 超えるので、対応が付かない。
+#[derive(Default)]
+struct OpenTags {
+    /// (呼ぶ側が開きタグを見分ける値、中の入れ子の深さ（自分を含む）)。
+    open: VecDeque<(u32, usize)>,
+}
+
+impl OpenTags {
+    fn push(&mut self, key: u32) {
+        self.open.push_back((key, 1));
+        if self.open.len() > MAX_ELEMENT_DEPTH {
+            self.open.pop_front();
+        }
+    }
+
+    /// 閉じタグ 1 つ。対応の付いた開きタグの `key`。対応する開きタグが無いか、入れ子が深さの上限を
+    /// 超えるときは `None`。
+    fn close(&mut self) -> Option<u32> {
+        let (key, height) = self.open.pop_back()?;
+        if let Some(parent) = self.open.back_mut() {
+            parent.1 = parent.1.max(height + 1);
+        }
+        (height <= MAX_ELEMENT_DEPTH).then_some(key)
     }
 }
 
-impl CloseTags {
-    /// [`foreign_close_tags`] の表の番号。
-    pub(super) const MATH: usize = 0;
-    pub(super) const SVG: usize = 1;
+/// 位置が `u32` に収まる長さなら `src`。収まらない章は読まず、表は空になる。
+fn indexable(src: &str, len: usize) -> &str {
+    if u32::try_from(len).is_ok() {
+        src
+    } else {
+        ""
+    }
+}
 
+/// `src` を `rules` で区切り、`classify` が値を返すタグごとに、その値とタグの位置を渡す。
+fn for_each_tag(
+    src: &str,
+    rules: LexRules,
+    classify: impl Fn(&str) -> Option<(usize, bool)>,
+    mut each: impl FnMut(usize, bool, u32, u32),
+) {
+    let mut lexer = Lexer::new(indexable(src, src.len()), rules);
+    while let Some(lexeme) = lexer.next_lexeme() {
+        if let Some((name, closing)) = lexer.body(&lexeme).and_then(&classify) {
+            each(name, closing, lexeme.start as u32, lexeme.end as u32);
+        }
+    }
+}
+
+impl NextTags {
     /// `src` を `rules` で区切り、`classify` が名前の番号（`count` 未満）を返すタグの対応を取る。
     /// `classify` は、番号と閉じタグかどうかを返す。自己終了の開きタグには `None` を返す。
     /// 深さが `MAX_ELEMENT_DEPTH` を超える入れ子を持つ開きタグは、対応なしにする。
@@ -63,95 +89,46 @@ impl CloseTags {
         count: usize,
         classify: impl Fn(&str) -> Option<(usize, bool)>,
     ) -> Self {
-        Self::build(src, rules, count, Keep::Every, classify)
-    }
-
-    fn build(
-        src: &str,
-        rules: LexRules,
-        count: usize,
-        keep: Keep,
-        classify: impl Fn(&str) -> Option<(usize, bool)>,
-    ) -> Self {
-        let mut names: Vec<Pending> = (0..count).map(|_| Pending::default()).collect();
-        // 位置が `u32` に収まらない章では、表を空のままにする。
-        let fits = u32::try_from(src.len()).is_ok();
-        let mut lexer = Lexer::new(if fits { src } else { "" }, rules);
-        while let Some(lexeme) = lexer.next_lexeme() {
-            let Some((name, closing)) = lexer.body(&lexeme).and_then(&classify) else {
-                continue;
-            };
-            let (start, end) = (lexeme.start as u32, lexeme.end as u32);
-            let pending = &mut names[name];
-            let entries = &mut pending.entries;
-            if !closing {
-                let at = match keep {
-                    Keep::Every => {
-                        entries.push((start, 0));
-                        (entries.len() - 1) as u32
-                    }
-                    Keep::Matched => start,
-                };
-                pending.open.push_back(Open { at, height: 1 });
-                if pending.open.len() > MAX_ELEMENT_DEPTH {
-                    pending.open.pop_front();
+        let mut names: Vec<NextName> = (0..count).map(|_| NextName::default()).collect();
+        let mut open: Vec<OpenTags> = (0..count).map(|_| OpenTags::default()).collect();
+        // 直前の開きタグより後ろで、最後の閉じタグ。
+        let mut close = vec![None; count];
+        for_each_tag(src, rules, classify, |name, closing, start, end| {
+            let tags = &mut names[name];
+            if closing {
+                close[name] = Some(start);
+                if let Some(at) = open[name].close() {
+                    tags.opens[at as usize].1 = end;
                 }
-                continue;
+            } else {
+                tags.closes.extend(close[name].take());
+                open[name].push(tags.opens.len() as u32);
+                tags.opens.push((start, 0));
             }
-            let Some(opened) = pending.open.pop_back() else {
-                if keep == Keep::Every {
-                    push_unmatched(entries, start);
-                }
-                continue;
-            };
-            let matched = opened.height <= MAX_ELEMENT_DEPTH;
-            if let Some(parent) = pending.open.back_mut() {
-                parent.height = parent.height.max(opened.height + 1);
-            }
-            match keep {
-                Keep::Every => {
-                    let at = opened.at as usize;
-                    if matched {
-                        entries[at].1 = end;
-                    }
-                    // 開きタグが表の最後の項目なら、中に表のタグが無い組で、閉じタグを残さなくても
-                    // 引いた答えは変わらない（`end_after`）。
-                    if at + 1 != entries.len() {
-                        push_unmatched(entries, start);
-                    }
-                }
-                Keep::Matched if matched => entries.push((opened.at, end)),
-                Keep::Matched => {}
-            }
-        }
-        let names = names
-            .into_iter()
-            .map(|p| {
-                let mut entries = p.entries;
-                if keep == Keep::Matched {
-                    entries.sort_unstable();
-                }
-                entries
-            })
-            .collect();
-        CloseTags { names }
+        });
+        NextTags { names }
     }
 
     /// `pos`（タグの `<`）以降で最初の名前 `name` のタグが開きタグなら、対応する閉じタグの後ろの位置。
-    /// [`CloseTags::scan`] で作った表だけで使う。
     pub(super) fn end_after(&self, name: usize, pos: usize) -> Option<usize> {
-        let entries = &self.names[name];
-        let at = entries.partition_point(|&(start, _)| (start as usize) < pos);
-        let &(start, end) = entries.get(at)?;
-        // `pos` が、中に表のタグが無い組の中にあるなら、次の `name` のタグは、省いた閉じタグ。
-        if at > 0 {
-            let before = entries[at - 1].1;
-            if before as usize > pos && start >= before {
-                return None;
-            }
+        let tags = &self.names[name];
+        let at = tags
+            .opens
+            .partition_point(|&(start, _)| (start as usize) < pos);
+        let &(start, end) = tags.opens.get(at)?;
+        // `pos` から次の開きタグまでに閉じタグがあれば、次の `name` のタグは閉じタグ。
+        let close = tags.closes.partition_point(|&close| (close as usize) < pos);
+        if tags.closes.get(close).is_some_and(|&close| close < start) {
+            return None;
         }
         (end > 0).then_some(end as usize)
     }
+}
+
+impl CloseTags {
+    /// [`foreign_close_tags`] の表の番号。
+    pub(super) const MATH: usize = 0;
+    pub(super) const SVG: usize = 1;
 
     /// `pos` が名前 `name` の開きタグの `<` で、対応があれば、閉じタグの後ろの位置。
     pub(super) fn end_at(&self, name: usize, pos: usize) -> Option<usize> {
@@ -159,15 +136,14 @@ impl CloseTags {
         let at = entries
             .binary_search_by_key(&pos, |&(start, _)| start as usize)
             .ok()?;
-        let end = entries[at].1;
-        (end > 0).then_some(end as usize)
+        Some(entries[at].1 as usize)
     }
 }
 
 /// 本文の `math`・`svg` の対応。接頭辞は見ない（`m:math` も `math`）。
-/// 引くのはこの 2 つの開きタグの位置だけ（[`CloseTags::end_at`]）。
+/// 深さが `MAX_ELEMENT_DEPTH` を超える入れ子を持つ開きタグは、対応なしにする。
 pub(super) fn foreign_close_tags(src: &str) -> CloseTags {
-    CloseTags::build(src, BODY, 2, Keep::Matched, |tag| {
+    let classify = |tag: &str| {
         let closing = tag.starts_with('/');
         if !closing && tag.ends_with('/') {
             return None;
@@ -177,7 +153,20 @@ pub(super) fn foreign_close_tags(src: &str) -> CloseTags {
             .into_iter()
             .find(|(name, _)| local.eq_ignore_ascii_case(name))
             .map(|(_, id)| (id, closing))
-    })
+    };
+    let mut names: [Vec<(u32, u32)>; 2] = Default::default();
+    let mut open: [OpenTags; 2] = Default::default();
+    for_each_tag(src, BODY, classify, |name, closing, start, end| {
+        if !closing {
+            open[name].push(start);
+        } else if let Some(start) = open[name].close() {
+            names[name].push((start, end));
+        }
+    });
+    for entries in &mut names {
+        entries.sort_unstable();
+    }
+    CloseTags { names }
 }
 
 #[cfg(test)]
@@ -185,8 +174,8 @@ mod tests {
     use super::*;
 
     /// 名前 `a`（番号 0）の表。`x:a` は表に載せず、引く位置にだけ使う。
-    fn every(src: &str) -> CloseTags {
-        CloseTags::scan(src, INERT, 1, |tag| {
+    fn every(src: &str) -> NextTags {
+        NextTags::scan(src, INERT, 1, |tag| {
             let closing = tag.starts_with('/');
             if !closing && tag.ends_with('/') {
                 return None;
@@ -196,7 +185,7 @@ mod tests {
     }
 
     /// `src` の中の `mark` の位置から引いた、閉じタグまでの文字。
-    fn from<'a>(src: &'a str, table: &CloseTags, mark: &str) -> Option<&'a str> {
+    fn from<'a>(src: &'a str, table: &NextTags, mark: &str) -> Option<&'a str> {
         let pos = src.find(mark).expect("the mark is in the source");
         table.end_after(0, pos).map(|end| &src[pos..end])
     }
@@ -209,14 +198,14 @@ mod tests {
         // 次の `a` のタグが閉じタグなら、対応は無い。
         assert_eq!(from(src, &table, "<x:a 2>"), None);
         assert_eq!(from(src, &table, "<x:a 3>"), Some("<x:a 3><a>q</a>"));
-        // 対応の無い閉じタグは最後の 1 つだけを持つ。その手前から引いても、対応は無い。
+        // 開きタグより前の閉じタグより手前から引いても、対応は無い。
         let src = "</a></a><x:a 1></a><a>q</a>";
         assert_eq!(from(src, &every(src), "<x:a 1>"), None);
     }
 
     #[test]
     fn a_tag_inside_an_element_stops_at_its_close_tag() {
-        // 中に `a` の無い組は、閉じタグを表に残さない。
+        // 中に `a` の無い組。
         let src = "<a><x:a 1></a><a>p</a>";
         let table = every(src);
         assert_eq!(from(src, &table, "<x:a 1>"), None);
@@ -281,17 +270,31 @@ mod tests {
         );
     }
 
-    /// 表の大きさ。閉じないタグや、対応の無いタグを並べても、項目は増えない。
+    /// 表の大きさ。`math`・`svg` の表は対応の付いた組だけを持つ。下ごしらえの表は開きタグを持ち、
+    /// 閉じタグは開きタグの前の 1 つだけを持つ。
     #[test]
-    fn the_table_does_not_grow_with_tags_that_cannot_match() {
-        let len = |table: &CloseTags, name: usize| table.names[name].len();
-        let open = foreign_close_tags(&"<svg>".repeat(10_000));
-        assert_eq!(len(&open, CloseTags::SVG), 0);
-        let close = foreign_close_tags(&"</svg>".repeat(10_000));
-        assert_eq!(len(&close, CloseTags::SVG), 0);
-        let pairs = foreign_close_tags(&"<svg></svg>".repeat(10_000));
-        assert_eq!(len(&pairs, CloseTags::SVG), 10_000);
-        assert_eq!(len(&every(&"</a>".repeat(10_000)), 0), 1);
-        assert_eq!(len(&every(&"<a></a>".repeat(10_000)), 0), 10_000);
+    fn the_tables_hold_only_what_they_are_asked_for() {
+        let len = |table: &CloseTags| table.names[CloseTags::SVG].len();
+        assert_eq!(len(&foreign_close_tags(&"<svg>".repeat(10_000))), 0);
+        assert_eq!(len(&foreign_close_tags(&"</svg>".repeat(10_000))), 0);
+        assert_eq!(
+            len(&foreign_close_tags(&"<svg></svg>".repeat(10_000))),
+            10_000
+        );
+        let sizes = |src: String| {
+            let table = every(&src);
+            (table.names[0].opens.len(), table.names[0].closes.len())
+        };
+        assert_eq!(sizes("</a>".repeat(10_000)), (0, 0));
+        assert_eq!(sizes("<a>".repeat(10_000)), (10_000, 0));
+        assert_eq!(sizes("<a></a>".repeat(10_000)), (10_000, 9_999));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_chapter_too_long_for_the_positions_is_not_read() {
+        let limit = u32::MAX as usize;
+        assert_eq!(indexable("<a></a>", limit), "<a></a>");
+        assert_eq!(indexable("<a></a>", limit + 1), "");
     }
 }

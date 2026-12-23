@@ -108,7 +108,7 @@ fn without_inert(xhtml: &str) -> Cow<'_, str> {
     if !may_hold_inert(xhtml) {
         return Cow::Borrowed(xhtml);
     }
-    let spans = CloseTags::scan(xhtml, INERT, NAMES.len(), |tag| {
+    let spans = NextTags::scan(xhtml, INERT, NAMES.len(), |tag| {
         let closing = tag.starts_with('/');
         if !closing && tag.trim_end().ends_with('/') {
             return None;
@@ -127,7 +127,7 @@ fn without_inert(xhtml: &str) -> Cow<'_, str> {
 
 struct Inert<'a> {
     src: &'a str,
-    spans: CloseTags,
+    spans: NextTags,
 }
 
 impl Inert<'_> {
@@ -300,5 +300,39 @@ mod tests {
                 "{xhtml:?}"
             );
         }
+    }
+
+    /// `epub:template` という要素は EPUB に無いので、ほかの接頭辞の付いた `template` と同じに扱い、
+    /// 中身を残す。
+    #[test]
+    fn epub_template_is_kept_like_any_prefixed_template() {
+        for xhtml in [
+            "<p><epub:template>abc</epub:template>z</p>",
+            "<p><epub:template>a<epub:default>X</epub:default></epub:template>z</p>",
+        ] {
+            assert_eq!(prepare(xhtml), xhtml);
+        }
+    }
+
+    /// 除く所の無い章は、下ごしらえで写しを作らない。
+    #[test]
+    fn chapters_with_nothing_to_remove_are_borrowed() {
+        for xhtml in [
+            "<html><body><p>本文</p></body></html>",
+            // 名前の文字はあるが、除く要素は無い。
+            "<p class=\"template switch trigger\">template</p></epub:switch>",
+            // `<!--` はあるが、コメントではない。
+            "<p title=\"<!--\">a</p><script>if (a<!--b) {}</script><![CDATA[<!-- c -->]]>",
+        ] {
+            match prepare(xhtml) {
+                std::borrow::Cow::Borrowed(s) => assert_eq!(s, xhtml),
+                std::borrow::Cow::Owned(s) => panic!("{xhtml:?} was copied into {s:?}"),
+            }
+        }
+        // 末尾だけを除くときも、先頭の部分を借りる。
+        assert!(matches!(
+            prepare("<p>a</p><!-- c -->"),
+            std::borrow::Cow::Borrowed("<p>a</p>")
+        ));
     }
 }

@@ -72,10 +72,12 @@ fn close_tag_tables_stay_small_for_crafted_chapters() {
         ("<svg>", 600_000, 0.1),
         ("</svg>", 500_000, 0.1),
         ("</template>", 270_000, 0.1),
-        // 下ごしらえの表は、開きタグごとに 8 バイト（伸ばすときの余りを含めて 2 倍まで）。
+        // 下ごしらえの表は、開きタグごとに 8 バイトと、開きタグの間の閉じタグごとに 4 バイト（順に
+        // 章の 1 文字あたり約 0.8、0.6、0.5 バイト）。上限は、`Vec` を伸ばすときの余りと本文の読みの分を
+        // 含めて測った値（順に 1.4、2.1、1.7 ぐらい）に余裕を足した値。数を変えると、余りの量も変わる。
         ("<template>", 300_000, 1.7),
-        ("<template></template>", 140_000, 2.0),
-        ("<template><template></template></template>", 70_000, 2.4),
+        ("<template></template>", 140_000, 2.4),
+        ("<template><template></template></template>", 70_000, 2.0),
     ] {
         let ratio = peak_per_input_byte(tags, count);
         println!("{tags} x {count}: {ratio:.2}");

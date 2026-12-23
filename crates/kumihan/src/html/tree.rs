@@ -69,17 +69,14 @@ const MAX_RELATED_PENDING: usize = 256;
 
 /// 章の 1 つ目の読みが作る、要素の木。文書順の要素と、親ごとの子の並びを持つ。
 /// 要素の行（`ElemRef`）は、この木の要素の番号を持ち、関係の一覧をここから引く。
-///
-/// 欄と `descendants_into`・`following_into` の `pub(super)` は、前の読みの写し（`frozen.rs`）と
-/// 差分テストのためで、それを消すときに外す。
 pub(crate) struct ElemTree {
-    pub(super) nodes: Vec<TreeNode>,
+    nodes: Vec<TreeNode>,
     /// 親ごとの子の並び（要素の番号）。ある要素の子は連続していて、根の並びは `roots`。
-    pub(super) kids: Vec<u32>,
-    pub(super) roots: (u32, u32),
-    pub(super) need_prev: bool,
-    pub(super) need_next: bool,
-    pub(super) has_tree: bool,
+    kids: Vec<u32>,
+    roots: (u32, u32),
+    need_prev: bool,
+    need_next: bool,
+    has_tree: bool,
 }
 
 impl std::fmt::Debug for ElemTree {
@@ -89,22 +86,22 @@ impl std::fmt::Debug for ElemTree {
 }
 
 pub(super) struct TreeNode {
-    pub(super) tag: Tag,
-    pub(super) attr_data: Option<Arc<AttrData>>,
+    tag: Tag,
+    attr_data: Option<Arc<AttrData>>,
     /// 親の番号。根の並びの要素は `NO_NODE`。
-    pub(super) parent: u32,
+    parent: u32,
     /// 兄弟の並びの中の位置（0 から）。
-    pub(super) pos: u32,
-    pub(super) kids_start: u32,
-    pub(super) kids_len: u32,
-    pub(super) sib_count: u32,
-    pub(super) type_index: u32,
-    pub(super) type_count: u32,
-    pub(super) depth: u32,
+    pos: u32,
+    kids_start: u32,
+    kids_len: u32,
+    sib_count: u32,
+    type_index: u32,
+    type_count: u32,
+    depth: u32,
     /// 子孫・後ろの兄弟の一覧の長さ（上限 128）。
-    pub(super) desc_len: u8,
-    pub(super) fol_len: u8,
-    pub(super) is_empty: bool,
+    desc_len: u8,
+    fol_len: u8,
+    is_empty: bool,
 }
 
 impl ElemTree {
@@ -205,7 +202,7 @@ impl ElemTree {
         out
     }
 
-    pub(super) fn descendants_into(&self, n: u32, out: &mut Vec<u32>) {
+    fn descendants_into(&self, n: u32, out: &mut Vec<u32>) {
         let node = &self.nodes[n as usize];
         self.walk((node.kids_start, node.kids_len), MAX_RELATED_LIST, out);
     }
@@ -218,7 +215,7 @@ impl ElemTree {
         out
     }
 
-    pub(super) fn following_into(&self, n: u32, out: &mut Vec<u32>) {
+    fn following_into(&self, n: u32, out: &mut Vec<u32>) {
         let pos = self.nodes[n as usize].pos as usize;
         let sib = self.siblings(n);
         for &s in &sib[pos + 1..] {
