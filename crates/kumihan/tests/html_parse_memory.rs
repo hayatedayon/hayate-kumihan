@@ -187,6 +187,17 @@ const CASES: &[Case] = &[
     ("unique-attrs-200000", || unique_attributes(200_000)),
     ("has-nth-last-50000", || has_and_nth_last(50_000)),
     // ふつうの長さの章（組む時間の比べに使う）。
+    // 閉じタグの対応の表が大きくなる章（本文の `svg` と、下ごしらえの `template`）。
+    ("svg-open-6000000", || "<svg>".repeat(6_000_000)),
+    ("svg-pairs-2700000", || "<svg></svg>".repeat(2_700_000)),
+    ("template-open-3000000", || "<template>".repeat(3_000_000)),
+    ("template-close-2700000", || "</template>".repeat(2_700_000)),
+    ("template-pairs-1400000", || {
+        "<template></template>".repeat(1_400_000)
+    }),
+    ("template-nested-700000", || {
+        "<template><template></template></template>".repeat(700_000)
+    }),
     ("p-2000", || paragraphs(2_000, "あいうえお、かきくけこ。")),
     ("nest-2000", || nested_lists(2_000)),
     ("nest-200000", || nested_lists(200_000)),

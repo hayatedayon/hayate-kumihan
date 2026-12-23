@@ -1,210 +1,304 @@
-//! コメントと、読まない所（`epub:switch` の使われない枝・`epub:trigger`・`<template>`）を取り除く。
+//! 本文を読む前の下ごしらえ。コメントを除き、`epub:switch` を選んだ枝に置き換え、
+//! `epub:trigger` と `<template>` を除く。残すのは元の章の範囲の並びで、除く所が無ければ章を借りる。
+
+use std::borrow::Cow;
 
 use super::*;
 
-/// Drop HTML comments so that a `>` inside one cannot end a
-/// "tag" early and leak the rest of the comment into the text.
-/// Text inside `script` / `style` and CDATA sections is left as
-/// it is, because `<!--` there is not a comment start for the
-/// scanners that skip them.
-pub(crate) fn strip_html_comments(xhtml: &str) -> std::borrow::Cow<'_, str> {
-    if !xhtml.contains("<!--") {
-        return std::borrow::Cow::Borrowed(xhtml);
-    }
-    let mut out = String::with_capacity(xhtml.len());
-    let mut rest = xhtml;
-    while let Some(lt) = rest.find('<') {
-        out.push_str(&rest[..lt]);
-        let tail = &rest[lt..];
-        if let Some(len) = html_comment_len(tail) {
-            rest = &tail[len..];
-            continue;
-        }
-        if tail.starts_with("<![CDATA[") {
-            let end = tail.find("]]>").map_or(tail.len(), |e| e + 3);
-            out.push_str(&tail[..end]);
-            rest = &tail[end..];
-            continue;
-        }
-        let starts_tag = tail[1..]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?'));
-        if !starts_tag {
-            out.push('<');
-            rest = &tail[1..];
-            continue;
-        }
-        let Some(gt) = tag_end(tail) else {
-            out.push_str(tail);
-            return std::borrow::Cow::Owned(out);
-        };
-        out.push_str(&tail[..=gt]);
-        rest = &tail[gt + 1..];
-        let tag = &tail[1..gt];
-        let raw = ["script", "style"].into_iter().find(|name| {
-            !tag.ends_with('/')
-                && tag.len() >= name.len()
-                && tag.as_bytes()[..name.len()].eq_ignore_ascii_case(name.as_bytes())
-                && tag[name.len()..]
-                    .chars()
-                    .next()
-                    .is_none_or(|c| c.is_ascii_whitespace())
-        });
-        if let Some(name) = raw {
-            let end = find_ascii_ci(rest, &format!("</{name}")).unwrap_or(rest.len());
-            out.push_str(&rest[..end]);
-            rest = &rest[end..];
-        }
-    }
-    out.push_str(rest);
-    std::borrow::Cow::Owned(out)
-}
-
-/// Span (start, end) of the element whose opening tag is at
-/// `tail[0]`, counting nested elements with the same qualified
-/// name. `None` when unbalanced or deeper than the cap.
-pub(crate) fn qname_element_span(tail: &str, qname: &str) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut pos = 0usize;
-    while let Some(lt) = tail[pos..].find('<') {
-        let lt = pos + lt;
-        let gt = lt + tag_end(&tail[lt..])?;
-        let tag = &tail[lt + 1..gt];
-        let closing = tag.starts_with('/');
-        let self_closing = tag.trim_end().ends_with('/');
-        let name: String = tag
-            .trim_start_matches('/')
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
-            .collect::<String>()
-            .to_ascii_lowercase();
-        if name == qname {
-            if closing {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(gt + 1);
-                }
-            } else if !self_closing {
-                depth += 1;
-                if depth > MAX_ELEMENT_DEPTH {
-                    return None;
-                }
+/// 要素の木と本文の読みが同じ木を見るように、どちらよりも先に通す。
+pub(super) fn prepare(xhtml: &str) -> Cow<'_, str> {
+    match without_comments(xhtml) {
+        Cow::Borrowed(s) => without_inert(s),
+        Cow::Owned(mut s) => match without_inert(&s) {
+            Cow::Borrowed(kept) => {
+                // 借りて返すのは、先頭から続く部分だけ（`Splice::finish`）。
+                debug_assert!(std::ptr::eq(kept.as_ptr(), s.as_ptr()));
+                let len = kept.len();
+                s.truncate(len);
+                Cow::Owned(s)
             }
+            Cow::Owned(out) => Cow::Owned(out),
+        },
+    }
+}
+
+/// 元の文字の範囲を、前から順に残していく。先頭から続く範囲だけのうちは、確保しない。
+struct Splice<'a> {
+    src: &'a str,
+    /// 先頭から切れ目なく残した長さ（`out` が無いうちだけ意味がある）。
+    prefix: usize,
+    out: Option<String>,
+}
+
+impl<'a> Splice<'a> {
+    fn new(src: &'a str) -> Self {
+        Splice {
+            src,
+            prefix: 0,
+            out: None,
         }
-        pos = gt + 1;
     }
-    None
+
+    fn keep(&mut self, from: usize, to: usize) {
+        if from == to {
+            return;
+        }
+        let src = self.src;
+        match &mut self.out {
+            None if from == self.prefix => self.prefix = to,
+            out => out
+                .get_or_insert_with(|| {
+                    let mut s = String::with_capacity(src.len());
+                    s.push_str(&src[..self.prefix]);
+                    s
+                })
+                .push_str(&src[from..to]),
+        }
+    }
+
+    fn finish(self) -> Cow<'a, str> {
+        match self.out {
+            Some(out) => Cow::Owned(out),
+            None => Cow::Borrowed(&self.src[..self.prefix]),
+        }
+    }
 }
 
-/// Inner content of the element spanning `markup` (opening tag
-/// through its matching close tag).
-pub(crate) fn element_inner(markup: &str) -> &str {
-    let Some(gt) = tag_end(markup) else {
-        return "";
-    };
-    let inner = &markup[gt + 1..];
-    match inner.rfind("</") {
-        Some(pos) => &inner[..pos],
-        None => inner,
+/// コメントを除く。タグの中と、CDATA・`script`・`style` の中身は残す。
+pub(crate) fn without_comments(xhtml: &str) -> Cow<'_, str> {
+    if !xhtml.contains("<!--") {
+        return Cow::Borrowed(xhtml);
     }
+    let mut out = Splice::new(xhtml);
+    let mut kept = 0;
+    let mut lexer = Lexer::new(xhtml, COMMENTS);
+    while let Some(lexeme) = lexer.next_lexeme() {
+        if lexeme.kind == LexemeKind::Comment {
+            out.keep(kept, lexeme.start);
+            kept = lexeme.end;
+        }
+    }
+    out.keep(kept, xhtml.len());
+    out.finish()
 }
 
-/// Choose the branch of an `epub:switch`: the first
-/// `epub:case` whose `required-namespace` this core supports,
-/// else the `epub:default` content, else nothing. Returns the
-/// chosen inner markup (the case/default wrapper is dropped).
-pub(crate) fn switch_branch(markup: &str) -> String {
-    let inner = element_inner(markup);
-    let mut default: Option<String> = None;
-    let mut rest = inner;
-    while let Some(lt) = rest.find('<') {
-        let tail = &rest[lt..];
-        let Some(gt) = tag_end(tail) else { break };
-        let tag = &tail[1..gt];
-        let (prefix, local) = tag_qname(tag);
-        let is_epub = prefix.as_deref() == Some("epub");
-        if is_epub && (local == "case" || local == "default") && !tag.starts_with('/') {
-            let qname = format!("epub:{local}");
-            let Some(span) = qname_element_span(tail, &qname) else {
+/// `epub:switch` の枝の中の読み直しは、この段数まで。
+const MAX_SWITCH_DEPTH: usize = 8;
+
+/// 下ごしらえが対応を取る名前。
+const NAMES: [&str; 5] = [
+    "template",
+    "epub:switch",
+    "epub:trigger",
+    "epub:case",
+    "epub:default",
+];
+const TEMPLATE: usize = 0;
+const SWITCH: usize = 1;
+const TRIGGER: usize = 2;
+const CASE: usize = 3;
+const DEFAULT: usize = 4;
+
+/// 除く所があるかもしれない文字か。大文字だけで書かれた名前は見ない。
+fn may_hold_inert(s: &str) -> bool {
+    s.contains("switch") || s.contains("template") || s.contains("trigger")
+}
+
+fn without_inert(xhtml: &str) -> Cow<'_, str> {
+    if !may_hold_inert(xhtml) {
+        return Cow::Borrowed(xhtml);
+    }
+    let spans = CloseTags::scan(xhtml, INERT, NAMES.len(), |tag| {
+        let closing = tag.starts_with('/');
+        if !closing && tag.trim_end().ends_with('/') {
+            return None;
+        }
+        let name = qname_slice(tag);
+        NAMES
+            .iter()
+            .position(|n| name.eq_ignore_ascii_case(n))
+            .map(|id| (id, closing))
+    });
+    let inert = Inert { src: xhtml, spans };
+    let mut out = Splice::new(xhtml);
+    inert.keep(0, xhtml.len(), 0, &mut out);
+    out.finish()
+}
+
+struct Inert<'a> {
+    src: &'a str,
+    spans: CloseTags,
+}
+
+impl Inert<'_> {
+    /// `pos` から始まる要素の終わり。`limit` を超える閉じタグは、無いものとする。
+    fn end(&self, name: usize, pos: usize, limit: usize) -> Option<usize> {
+        self.spans.end_after(name, pos).filter(|&end| end <= limit)
+    }
+
+    /// `from..to` のうち、読む所を `out` に残す。`depth` は枝の中の読み直しの段数。
+    fn keep(&self, from: usize, to: usize, depth: usize, out: &mut Splice<'_>) {
+        if depth > MAX_SWITCH_DEPTH || !may_hold_inert(&self.src[from..to]) {
+            out.keep(from, to);
+            return;
+        }
+        let mut kept = from;
+        let mut lexer = Lexer::new(&self.src[..to], INERT);
+        lexer.seek(from);
+        while let Some(lexeme) = lexer.next_lexeme() {
+            let Some(tag) = lexer.body(&lexeme) else {
                 break;
             };
-            let branch = &tail[..span];
-            if local == "default" {
-                if default.is_none() {
-                    default = Some(element_inner(branch).to_string());
+            let (prefix, local) = tag_qname(tag);
+            let opening = !tag.starts_with('/') && !tag.trim_end().ends_with('/');
+            let epub = prefix.as_deref() == Some("epub");
+            let end = if opening && epub && local == "switch" {
+                self.end(SWITCH, lexeme.start, to)
+            } else if opening && local == "template" {
+                self.end(TEMPLATE, lexeme.start, to)
+            } else if epub && local == "trigger" {
+                // 対応の無い `epub:trigger` と、自己終了・閉じタグは、タグだけを除く。
+                let span = opening
+                    .then(|| self.end(TRIGGER, lexeme.start, to))
+                    .flatten();
+                Some(span.unwrap_or(lexeme.end))
+            } else {
+                None
+            };
+            let Some(end) = end else {
+                continue;
+            };
+            out.keep(kept, lexeme.start);
+            if epub && local == "switch" {
+                if let Some((a, b)) = self.branch(lexeme.start, end) {
+                    self.keep(a, b, depth + 1, out);
                 }
+            }
+            lexer.seek(end);
+            kept = end;
+        }
+        out.keep(kept, to);
+    }
+
+    /// `from..to` の要素の中身の範囲。開きタグの後ろから、最後の `</` の前まで。
+    fn inner(&self, from: usize, to: usize) -> (usize, usize) {
+        let markup = &self.src[from..to];
+        let Some(gt) = tag_end(markup) else {
+            return (to, to);
+        };
+        let inner = &markup[gt + 1..];
+        let len = inner.rfind("</").unwrap_or(inner.len());
+        (from + gt + 1, from + gt + 1 + len)
+    }
+
+    /// `from..to` の `epub:switch` の、読む枝の中身。最初の、読める名前空間を求める `epub:case`。
+    /// 無ければ `epub:default`。
+    fn branch(&self, from: usize, to: usize) -> Option<(usize, usize)> {
+        let (from, to) = self.inner(from, to);
+        let mut default = None;
+        let mut lexer = Lexer::new(&self.src[..to], INERT);
+        lexer.seek(from);
+        while let Some(lexeme) = lexer.next_lexeme() {
+            let Some(tag) = lexer.body(&lexeme) else {
+                break;
+            };
+            let (prefix, local) = tag_qname(tag);
+            let name = match local.as_str() {
+                "case" => CASE,
+                "default" => DEFAULT,
+                _ => continue,
+            };
+            if prefix.as_deref() != Some("epub") || tag.starts_with('/') {
+                continue;
+            }
+            let Some(end) = self.end(name, lexeme.start, to) else {
+                break;
+            };
+            if name == DEFAULT {
+                default.get_or_insert_with(|| self.inner(lexeme.start, end));
             } else {
                 let required = tag_attr(tag, "required-namespace")
                     .unwrap_or_default()
                     .to_ascii_lowercase();
                 if SUPPORTED_SWITCH_NS.contains(&required.trim()) {
-                    return element_inner(branch).to_string();
+                    return Some(self.inner(lexeme.start, end));
                 }
             }
-            rest = &tail[span..];
-        } else {
-            rest = &tail[gt + 1..];
+            lexer.seek(end);
         }
+        default
     }
-    default.unwrap_or_default()
 }
 
-/// Remove inert / conditional markup before parsing, so the
-/// metadata pre-scan and the main parser see the same tree:
-/// `epub:switch` is replaced by its chosen branch,
-/// `epub:trigger` (deprecated media control; playback is out
-/// of scope) and `<template>` contents are dropped. Nested
-/// switches inside a chosen branch are resolved recursively.
-pub(crate) fn strip_inert_markup(xhtml: &str, depth: usize) -> String {
-    if depth > 8
-        || (!xhtml.contains("switch") && !xhtml.contains("template") && !xhtml.contains("trigger"))
-    {
-        return xhtml.to_string();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inert_parts_are_removed() {
+        for (xhtml, kept) in [
+            ("a<!--x-->b<template>c</template>d<epub:trigger/>e", "abde"),
+            // 抜いた前後はつながる。
+            ("<<!---->br>&am<!---->p;", "<br>&amp;"),
+            // 読める名前空間の `case`、無ければ `default`。
+            (
+                "<epub:switch><epub:case required-namespace=\"x:no\">A</epub:case>\
+                 <epub:default>B</epub:default></epub:switch>",
+                "B",
+            ),
+            (
+                "<epub:switch><epub:case required-namespace=\"http://www.w3.org/2000/svg\">A\
+                 </epub:case><epub:default>B</epub:default></epub:switch>",
+                "A",
+            ),
+            // 閉じていない要素は残し、`epub:trigger` はタグだけを除く。
+            ("<template>a<epub:trigger>b", "<template>ab"),
+            // 接頭辞の付いた `template` は、後ろの `<template>` の終わりまでを除く。
+            ("a<x:template>b<template>c</template>d", "ad"),
+            (
+                "a<x:template>b</x:template>c",
+                "a<x:template>b</x:template>c",
+            ),
+            // 枝の中で閉じていない `template` は、枝の外の閉じタグとは組まない。
+            (
+                "<epub:switch><epub:default>D<template>t</epub:default></epub:switch>G</template>H",
+                "D<template>tG</template>H",
+            ),
+        ] {
+            assert_eq!(prepare(xhtml), kept, "{xhtml:?}");
+        }
     }
-    let mut out = String::with_capacity(xhtml.len());
-    let mut rest = xhtml;
-    while let Some(lt) = rest.find('<') {
-        out.push_str(&rest[..lt]);
-        let tail = &rest[lt..];
-        let Some(gt) = tag_end(tail) else {
-            out.push_str(tail);
-            return out;
+
+    /// `epub:switch` の枝の中の読み直しは `MAX_SWITCH_DEPTH` 段まで。
+    #[test]
+    fn switches_nested_past_the_limit_are_left() {
+        let nested = |depth: usize| {
+            format!(
+                "{}<template>t</template>{}",
+                "<epub:switch><epub:default>".repeat(depth),
+                "</epub:default></epub:switch>".repeat(depth)
+            )
         };
-        let tag = &tail[1..gt];
-        let (prefix, local) = tag_qname(tag);
-        let closing = tag.starts_with('/');
-        let self_closing = tag.trim_end().ends_with('/');
-        let epub = prefix.as_deref() == Some("epub");
-        if !closing && !self_closing && ((epub && local == "switch") || local == "template") {
-            let qname = if epub {
-                format!("epub:{local}")
-            } else {
-                local.clone()
-            };
-            if let Some(span) = qname_element_span(tail, &qname) {
-                if epub {
-                    let branch = switch_branch(&tail[..span]);
-                    out.push_str(&strip_inert_markup(&branch, depth + 1));
-                }
-                // <template> content is inert: dropped whole.
-                rest = &tail[span..];
-                continue;
-            }
-        }
-        if epub && local == "trigger" {
-            if !closing && !self_closing {
-                if let Some(span) = qname_element_span(tail, "epub:trigger") {
-                    rest = &tail[span..];
-                    continue;
-                }
-            }
-            rest = &tail[gt + 1..];
-            continue;
-        }
-        out.push_str(&tail[..=gt]);
-        rest = &tail[gt + 1..];
+        assert_eq!(prepare(&nested(MAX_SWITCH_DEPTH)), "");
+        assert_eq!(
+            prepare(&nested(MAX_SWITCH_DEPTH + 1)),
+            "<template>t</template>"
+        );
     }
-    out.push_str(rest);
-    out
+
+    #[test]
+    fn the_kept_prefix_is_borrowed() {
+        for (xhtml, borrowed) in [
+            ("abc", true),
+            ("ab<template>c</template>", true),
+            ("<template>c</template>ab", false),
+            ("a<!--c-->b", false),
+        ] {
+            assert_eq!(
+                matches!(prepare(xhtml), Cow::Borrowed(_)),
+                borrowed,
+                "{xhtml:?}"
+            );
+        }
+    }
 }

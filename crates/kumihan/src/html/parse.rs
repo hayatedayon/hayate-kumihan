@@ -1,5 +1,6 @@
 //! 章の本文を、ブロックと行内へ読む。
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -41,9 +42,8 @@ pub(crate) fn parse_chapter_inner(
     // epub:switch branch selection, epub:trigger and
     // <template> removal happen before both passes so their
     // element sequences stay aligned.
-    let uncommented = strip_html_comments(xhtml);
-    let cleaned = strip_inert_markup(&uncommented, 0);
-    let xhtml = cleaned.as_str();
+    let cleaned = prepare(xhtml);
+    let xhtml: &str = &cleaned;
     let mut blocks: Vec<Block> = Vec::new();
     // <picture><source srcset> candidate for the next <img>.
     let mut picture_source: Option<String> = None;
@@ -143,10 +143,12 @@ pub(crate) fn parse_chapter_inner(
     };
 
     let mut interner = Interner::default();
+    // `math`・`svg` の閉じタグの対応。どちらかの開きタグがある章だけで作り、2 つの読みで共有する。
+    let foreign: OnceCell<CloseTags> = OnceCell::new();
     // 1 つ目の読みが作る木。要素の行は、この木の要素の番号を持ち、関係の一覧を木から引く。
     let tree: Option<Arc<ElemTree>> = opts
         .relations
-        .map(|rel| element_tree(xhtml, rel, &mut interner));
+        .map(|rel| element_tree(xhtml, rel, &mut interner, &foreign));
     let tree_elem = |seq: Option<usize>| -> ElemRef {
         match (&tree, seq) {
             (Some(t), Some(s)) => t.elem(s),
@@ -157,14 +159,14 @@ pub(crate) fn parse_chapter_inner(
     // The tag just read opens `pre` / `textarea` / `listing`: a browser
     // drops one newline that comes right after it.
     let mut after_pre_start = false;
-    let mut rest = xhtml;
+    let mut lexer = Lexer::new(xhtml, BODY);
     let mut node_count = 0usize;
-    while let Some(lt) = rest.find('<') {
+    while let Some(lexeme) = lexer.next_lexeme() {
         node_count += 1;
         if node_count > MAX_CHAPTER_NODES {
             break;
         }
-        let (text, tail) = rest.split_at(lt);
+        let text = lexeme.text;
         let after_pre = std::mem::take(&mut after_pre_start);
         if skip_depth == 0 && rp_depth == 0 {
             let mut text = decode_entities(text);
@@ -187,9 +189,9 @@ pub(crate) fn parse_chapter_inner(
                 }
             }
         }
-        let Some(gt) = tail.find('>') else { break };
-        let tag = &tail[1..gt];
-        rest = &tail[gt + 1..];
+        let Some(tag) = lexer.body(&lexeme) else {
+            break;
+        };
 
         let closing = tag.starts_with('/');
         let self_closing = tag.ends_with('/');
@@ -311,9 +313,10 @@ pub(crate) fn parse_chapter_inner(
         // flattened text approximation as the plain-text form.
         // Author-supplied alttext stays plain text.
         if name == "math" && !closing && !self_closing {
-            if let Some(end) = element_end(tail, "math") {
-                let markup = &tail[..end];
-                rest = &tail[end..];
+            let spans = foreign.get_or_init(|| foreign_close_tags(xhtml));
+            if let Some(end) = spans.end_at(CloseTags::MATH, lexeme.start) {
+                let markup = &xhtml[lexeme.start..end];
+                lexer.seek(end);
                 let text = mathml_to_text(markup);
                 if !text.is_empty() {
                     let ctx = context(&elems, &stack, chapter_href);
@@ -345,19 +348,19 @@ pub(crate) fn parse_chapter_inner(
         // Inline SVG: capture the raw markup as one inline and
         // skip its children (their text is SVG text, not body text).
         if name == "svg" && !closing && !self_closing {
-            if let Some(end) = element_end(tail, "svg") {
-                if end > 8 * 1024 * 1024 {
+            let spans = foreign.get_or_init(|| foreign_close_tags(xhtml));
+            if let Some(end) = spans.end_at(CloseTags::SVG, lexeme.start) {
+                lexer.seek(end);
+                if end - lexeme.start > 8 * 1024 * 1024 {
                     // Oversized inline SVG: skip it entirely
                     // (decode_svg enforces the same cap).
-                    rest = &tail[end..];
                     continue;
                 }
                 let markup = if opts.build_blocks {
-                    tail[..end].to_string()
+                    xhtml[lexeme.start..end].to_string()
                 } else {
                     String::new()
                 };
-                rest = &tail[end..];
                 let mut ctx = context(&elems, &stack, chapter_href);
                 if opts.build_blocks {
                     let mut svg = tree_elem(cur_seq);
@@ -878,10 +881,10 @@ pub(crate) fn parse_chapter_inner(
     }
 
     let semantics = if opts.build_semantics {
-        semantic_marks
-            .into_iter()
-            .map(|(types, tag, id, block_idx, inline_idx)| {
-                let char_offset = pos_at
+        let offsets: Vec<usize> = semantic_marks
+            .iter()
+            .map(|&(_, _, _, block_idx, inline_idx)| {
+                pos_at
                     .get(block_idx)
                     .and_then(|positions| {
                         positions
@@ -889,10 +892,16 @@ pub(crate) fn parse_chapter_inner(
                             .copied()
                             .or_else(|| positions.last().copied())
                     })
-                    .unwrap_or(pos);
-                // A mark on a container element can land on the
-                // block separator before its first content; step
-                // over it so the offset points at the content.
+                    .unwrap_or(pos)
+            })
+            .collect();
+        // A mark on a container element can land on the
+        // block separator before its first content; step
+        // over it so the offset points at the content.
+        semantic_marks
+            .into_iter()
+            .zip(offsets)
+            .map(|((types, tag, id, _, _), char_offset)| {
                 let char_offset = if plain_text.chars().nth(char_offset) == Some('\n') {
                     char_offset + 1
                 } else {

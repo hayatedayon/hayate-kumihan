@@ -44,40 +44,6 @@ pub(crate) fn srcset_pick(srcset: &str) -> Option<String> {
     best.map(|(_, url)| url)
 }
 
-/// Byte index just past the closing tag matching the element
-/// that starts at `tail[0]` (`<name ...>`), counting nested
-/// elements of the same name. Nested `<svg>` (a badge inside a
-/// figure) and `<math>` inside annotation-xml used to end the
-/// capture at the inner close tag, truncating the markup and
-/// leaking the remainder into the body text. Depth is capped;
-/// unbalanced markup returns None.
-pub(crate) fn element_end(tail: &str, name: &str) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut pos = 0usize;
-    while let Some(lt) = tail[pos..].find('<') {
-        let lt = pos + lt;
-        let gt = tail[lt..].find('>')? + lt;
-        let tag = &tail[lt + 1..gt];
-        let closing = tag.starts_with('/');
-        let self_closing = tag.ends_with('/');
-        if tag_local_name(tag) == name {
-            if closing {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(gt + 1);
-                }
-            } else if !self_closing {
-                depth += 1;
-                if depth > MAX_ELEMENT_DEPTH {
-                    return None;
-                }
-            }
-        }
-        pos = gt + 1;
-    }
-    None
-}
-
 /// Flatten MathML to a text approximation so formulae are not
 /// dropped: `alttext` wins when present; otherwise text nodes in
 /// document order with `/` for fractions, `^`/`_` for super/

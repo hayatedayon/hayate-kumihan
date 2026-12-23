@@ -1,23 +1,33 @@
 //! Chapter markup: XHTML into blocks and inlines.
 
+#[cfg(test)]
+mod diff_tests;
 mod elem;
+#[cfg(test)]
+mod frozen;
 mod inert;
+mod lex;
 mod media;
 mod model;
 mod parse;
 mod read;
 mod scan;
+mod spans;
 mod table;
 mod tag;
+#[cfg(test)]
+mod time_tests;
 mod tree;
 
 pub(crate) use elem::*;
 pub(crate) use inert::*;
+use lex::{LexRules, LexemeKind, Lexer, BODY, COMMENTS, INERT};
 pub(crate) use media::*;
 pub use model::*;
 pub(crate) use parse::*;
 pub use read::*;
 pub(crate) use scan::*;
+use spans::{foreign_close_tags, CloseTags};
 pub use table::*;
 pub use tag::*;
 pub(crate) use tree::*;

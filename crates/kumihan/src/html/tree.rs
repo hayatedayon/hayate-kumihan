@@ -1,5 +1,6 @@
 //! 章の要素の木と、そこから引く関係の一覧。
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -68,14 +69,17 @@ const MAX_RELATED_PENDING: usize = 256;
 
 /// 章の 1 つ目の読みが作る、要素の木。文書順の要素と、親ごとの子の並びを持つ。
 /// 要素の行（`ElemRef`）は、この木の要素の番号を持ち、関係の一覧をここから引く。
+///
+/// 欄と `descendants_into`・`following_into` の `pub(super)` は、前の読みの写し（`frozen.rs`）と
+/// 差分テストのためで、それを消すときに外す。
 pub(crate) struct ElemTree {
-    nodes: Vec<TreeNode>,
+    pub(super) nodes: Vec<TreeNode>,
     /// 親ごとの子の並び（要素の番号）。ある要素の子は連続していて、根の並びは `roots`。
-    kids: Vec<u32>,
-    roots: (u32, u32),
-    need_prev: bool,
-    need_next: bool,
-    has_tree: bool,
+    pub(super) kids: Vec<u32>,
+    pub(super) roots: (u32, u32),
+    pub(super) need_prev: bool,
+    pub(super) need_next: bool,
+    pub(super) has_tree: bool,
 }
 
 impl std::fmt::Debug for ElemTree {
@@ -85,22 +89,22 @@ impl std::fmt::Debug for ElemTree {
 }
 
 pub(super) struct TreeNode {
-    tag: Tag,
-    attr_data: Option<Arc<AttrData>>,
+    pub(super) tag: Tag,
+    pub(super) attr_data: Option<Arc<AttrData>>,
     /// 親の番号。根の並びの要素は `NO_NODE`。
-    parent: u32,
+    pub(super) parent: u32,
     /// 兄弟の並びの中の位置（0 から）。
-    pos: u32,
-    kids_start: u32,
-    kids_len: u32,
-    sib_count: u32,
-    type_index: u32,
-    type_count: u32,
-    depth: u32,
+    pub(super) pos: u32,
+    pub(super) kids_start: u32,
+    pub(super) kids_len: u32,
+    pub(super) sib_count: u32,
+    pub(super) type_index: u32,
+    pub(super) type_count: u32,
+    pub(super) depth: u32,
     /// 子孫・後ろの兄弟の一覧の長さ（上限 128）。
-    desc_len: u8,
-    fol_len: u8,
-    is_empty: bool,
+    pub(super) desc_len: u8,
+    pub(super) fol_len: u8,
+    pub(super) is_empty: bool,
 }
 
 impl ElemTree {
@@ -201,7 +205,7 @@ impl ElemTree {
         out
     }
 
-    fn descendants_into(&self, n: u32, out: &mut Vec<u32>) {
+    pub(super) fn descendants_into(&self, n: u32, out: &mut Vec<u32>) {
         let node = &self.nodes[n as usize];
         self.walk((node.kids_start, node.kids_len), MAX_RELATED_LIST, out);
     }
@@ -214,7 +218,7 @@ impl ElemTree {
         out
     }
 
-    fn following_into(&self, n: u32, out: &mut Vec<u32>) {
+    pub(super) fn following_into(&self, n: u32, out: &mut Vec<u32>) {
         let pos = self.nodes[n as usize].pos as usize;
         let sib = self.siblings(n);
         for &s in &sib[pos + 1..] {
@@ -546,10 +550,11 @@ impl ElemTree {
 /// they are looked up as ranges of the parent's child list, with the same caps as before
 /// (64 for previous / next siblings and children, 128 for descendants and following,
 /// 256 pending when walking descendants), so selector matching cannot turn quadratic.
-pub(crate) fn element_tree(
+pub(super) fn element_tree(
     xhtml: &str,
     rel: crate::css::SelectorRelations,
     interner: &mut Interner,
+    foreign: &OnceCell<CloseTags>,
 ) -> Arc<ElemTree> {
     const MAX_META_NODES: usize = 200_000;
     let mut nodes: Vec<TreeNode> = Vec::new();
@@ -560,17 +565,16 @@ pub(crate) fn element_tree(
     let mut ns_frames: Vec<Vec<(String, String)>> = Vec::new();
     let mut root_decls: Vec<(String, String)> = Vec::new();
     let mut skip_depth = 0usize;
-    let mut rest = xhtml;
-    while let Some(lt) = rest.find('<') {
-        let (text, tail) = rest.split_at(lt);
-        if skip_depth == 0 && !text.is_empty() {
+    let mut lexer = Lexer::new(xhtml, BODY);
+    while let Some(lexeme) = lexer.next_lexeme() {
+        if skip_depth == 0 && !lexeme.text.is_empty() {
             if let Some(&top) = stack.last() {
                 has_text[top] = true;
             }
         }
-        let Some(gt) = tail.find('>') else { break };
-        let tag = &tail[1..gt];
-        rest = &tail[gt + 1..];
+        let Some(tag) = lexer.body(&lexeme) else {
+            break;
+        };
         let closing = tag.starts_with('/');
         let self_closing = tag.ends_with('/');
         let (prefix, name) = tag_qname(tag);
@@ -665,10 +669,16 @@ pub(crate) fn element_tree(
         has_text.push(false);
         // Math/SVG interiors are consumed whole by the main parser.
         if (name == "math" || name == "svg") && !self_closing {
-            if let Some(end) = element_end(tail, &name) {
+            let kind = if name == "math" {
+                CloseTags::MATH
+            } else {
+                CloseTags::SVG
+            };
+            let spans = foreign.get_or_init(|| foreign_close_tags(xhtml));
+            if let Some(end) = spans.end_at(kind, lexeme.start) {
                 // Interior text counts as content for :empty.
-                has_text[idx] = end > gt + 2;
-                rest = &tail[end..];
+                has_text[idx] = end > lexeme.end + 1;
+                lexer.seek(end);
                 continue;
             }
         }

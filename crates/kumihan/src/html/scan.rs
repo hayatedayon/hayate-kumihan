@@ -76,6 +76,21 @@ pub(crate) fn tag_attr(tag: &str, name: &str) -> Option<String> {
     None
 }
 
+/// タグの中身の先頭の名前（接頭辞を含む。閉じタグの `/` は飛ばす）。大文字・小文字はそのまま。
+pub(super) fn qname_slice(tag: &str) -> &str {
+    let name = tag.trim_start_matches('/');
+    let end = name
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.')))
+        .unwrap_or(name.len());
+    &name[..end]
+}
+
+/// 名前の接頭辞（最初の `:` まで）を除いた部分。大文字・小文字はそのまま。
+pub(super) fn local_name_slice(tag: &str) -> &str {
+    let name = qname_slice(tag);
+    name.split_once(':').map_or(name, |(_, local)| local)
+}
+
 /// Split a raw tag body into (prefix, local name), lowercased.
 /// `epub:switch` -> (`Some("epub")`, `"switch"`); hyphenated
 /// custom-element names keep their hyphens.
