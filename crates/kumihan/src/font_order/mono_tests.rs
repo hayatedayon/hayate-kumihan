@@ -205,3 +205,46 @@ fn the_flag_decides_the_path_and_is_part_of_the_cache_key() {
     assert_ne!(named, mono);
     assert_eq!(first(false), named);
 }
+
+#[test]
+fn the_macos_table_takes_the_added_families_only_where_the_first_has_no_face() {
+    let mut db = Database::new();
+    test_faces::install(&mut db);
+    for (family, weight) in [
+        ("Ayuthaya", 400),
+        ("Thonburi", 400),
+        ("Thonburi", 700),
+        ("Telugu Sangam MN", 400),
+        ("Kohinoor Telugu", 400),
+        ("Kohinoor Telugu", 700),
+        ("Kefa III", 400),
+        ("Kefa", 400),
+    ] {
+        add(&mut db, family, weight, false);
+    }
+    let first = |db: &Database, script: Script, weight: u16| {
+        let request = Request {
+            family: Family::Serif,
+            monospace: false,
+            weight: Weight(weight),
+            stretch: Stretch::Normal,
+            style: Style::Normal,
+        };
+        // 指定の家族の面は除いて、文字種の表が選ぶ最初の面を見る。
+        let spec = db.family_name(&Family::Serif);
+        candidates(db, Os::Macos, &[], HanForm::Ja, &request, &[script], "x")
+            .into_iter()
+            .map(|id| db.face(id).expect("面がある"))
+            .find(|face| face.families.iter().all(|(name, _)| name != spec))
+            .map(|face| format!("{}/{}", face.families[0].0, face.weight.0))
+            .expect("候補がある")
+    };
+    db.set_serif_family("Nosuch");
+    assert_eq!(first(&db, Script::Thai, 400), "Ayuthaya/400");
+    assert_eq!(first(&db, Script::Thai, 700), "Thonburi/700");
+    assert_eq!(first(&db, Script::Telugu, 400), "Telugu Sangam MN/400");
+    assert_eq!(first(&db, Script::Telugu, 700), "Kohinoor Telugu/700");
+    assert_eq!(first(&db, Script::Ethiopic, 400), "Kefa/400");
+    remove(&mut db, "Kefa", None);
+    assert_eq!(first(&db, Script::Ethiopic, 400), "Kefa III/400");
+}

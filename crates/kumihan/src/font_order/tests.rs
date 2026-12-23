@@ -509,9 +509,9 @@ fn table_hash(os: Os) -> u64 {
 const GOLDEN_UNIX_TABLE: u64 = 0xe246_4196_d6eb_ff3b;
 /// Windows・macOS の表の控え。作りを替えたときの値は 0x0786_5714_cf24_6113 と 0xd2d7_4620_2c63_6d0d
 /// （前の作りの値は 0x1f0b_6e0b_2ad8_3d4e と 0x5673_780e_0bf3_4571）で、同じ確かめをした。並びの控えと
-/// 合わせて、表が変わると落ちる。
+/// 合わせて、表が変わると落ちる。macOS の値は、エチオピア文字・タイ文字・テルグ文字に家族を足して取り直した。
 const GOLDEN_WINDOWS_TABLE: u64 = 0xc57f_eb4b_1b24_8f69;
-const GOLDEN_MACOS_TABLE: u64 = 0x1047_a1d1_53cf_0bfe;
+const GOLDEN_MACOS_TABLE: u64 = 0xd46d_44aa_1227_5c3e;
 
 #[test]
 fn the_tables_are_the_recorded_tables() {
