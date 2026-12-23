@@ -134,11 +134,10 @@ fn inline_note(
     let mut found = None;
     elems.chain(ctx.elem).any(|elem| {
         found = elem
-            .epub_type
-            .as_deref()
+            .epub_type()
             .and_then(note_kind_of)
             .or_else(|| elem.attr("role").and_then(note_kind_of))
-            .map(|kind| (kind, elem.id.clone()));
+            .map(|kind| (kind, elem.id.as_ref().map(|id| id.as_str().to_string())));
         found.is_some()
     });
     found

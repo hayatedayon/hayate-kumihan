@@ -128,8 +128,8 @@ fn rows_over_the_heap_budget_drop_the_attributes_of_heavy_elements() {
     use crate::html::{ElemRef, ElemTable};
     let heavy = |tag: &str| {
         let mut e = ElemRef::new(tag);
-        e.class = Some("c".repeat(4000));
-        e.attrs.push(("a".to_string(), "v".repeat(4000)));
+        e.class = Some("c".repeat(4000).into());
+        e.set_attrs(vec![("a".to_string(), "v".repeat(4000))]);
         e
     };
     let mut table = ElemTable::default();
@@ -140,10 +140,10 @@ fn rows_over_the_heap_budget_drop_the_attributes_of_heavy_elements() {
         rows.push(table.push_within_for_test(heavy("div"), Some(root), budget));
     }
     // 先の数行は、そのまま入る。
-    assert_eq!(table.get(rows[0]).attrs.len(), 1);
+    assert_eq!(table.get(rows[0]).attrs().len(), 1);
     // 上限を超えたあとの行は、属性が落ち、class は 256 バイトに切られる。
     let last = table.get(*rows.last().unwrap());
-    assert!(last.attrs.is_empty());
+    assert!(last.attrs().is_empty());
     assert_eq!(last.class.as_deref().map(str::len), Some(256));
     assert_eq!(last.tag, "div");
     // 表の大きさは、上限のあとは行が 1 つ増えるごとに、小さい分だけ増える。
@@ -167,7 +167,13 @@ fn parse_with_html_tags(count: usize, open: &str, attrs: &str) -> ParsedChapter 
 
 fn last_root_class(parsed: &ParsedChapter) -> Option<String> {
     let block = parsed.blocks.last().expect("a block");
-    parsed.elems.chain(block.elem).root().class.clone()
+    parsed
+        .elems
+        .chain(block.elem)
+        .root()
+        .class
+        .as_ref()
+        .map(|c| c.as_str().to_string())
 }
 
 /// 開いている要素が `html` と `body` だけなら、1 回の作り直しは根の行を含めて 2 行。

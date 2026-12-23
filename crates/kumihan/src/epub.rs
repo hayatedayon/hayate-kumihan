@@ -2808,7 +2808,6 @@ line2</pre>
 mod legacy_tests {
     use super::*;
     use std::io::Write;
-    use std::sync::Arc;
 
     fn epub_with_files(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
         let mut buf = Vec::new();
@@ -3102,23 +3101,25 @@ mod legacy_tests {
             assert_eq!(hash_of(a), hash_of(b));
         }
 
-        // 別々に構築した同値の ElemRef も等価かつ同じハッシュになる。
-        let make_summary = || {
-            let mut s = ElemSummary::default();
-            s.tag = "h1".to_string();
-            Arc::new(s)
+        // 別々の章から読んだ、同じ形の要素も等価かつ同じハッシュになる（関係の一覧は、中身が
+        // 浅く等しい要素どうしなら等しい）。`:has()` を使わない関係だけを引く読みで比べる。
+        let rel = crate::css::SelectorRelations {
+            prev_siblings: true,
+            next_siblings: true,
+            has_tree: false,
         };
-        let mut manual_a = ElemRef::new("p");
-        manual_a.prev_siblings = Arc::from([make_summary()]);
-        let mut manual_b = ElemRef::new("p");
-        manual_b.prev_siblings = Arc::from([make_summary()]);
+        let read = |xhtml: &str| {
+            let (_, elems, _) = crate::html::parse_blocks_for_layout(xhtml, "c.xhtml", rel);
+            elems.find_for_test("p").expect("p")
+        };
+        let manual_a = read("<h1>t</h1><p>x</p>");
+        let manual_b = read("<h1>t</h1><p>x</p>");
         assert_eq!(manual_a, manual_b);
         assert_eq!(hash_of(&manual_a), hash_of(&manual_b));
 
-        // 兄弟の要約リストが異なる要素は非等価。
-        let mut diff = p1.elems.get(p1.blocks[1].elem).clone();
-        diff.prev_siblings = Arc::from([]);
-        assert_ne!(p1.elems.get(p1.blocks[1].elem), &diff);
+        // 兄弟の一覧が異なる要素は非等価。
+        let diff = read("<p>x</p>");
+        assert_ne!(manual_a, diff);
     }
 
     #[test]

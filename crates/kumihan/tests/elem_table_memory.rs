@@ -1,5 +1,6 @@
 //! 章の形ごとに、組んだときの確保の最大のバイト数が、測った値から決めた上限を超えないことを確かめる。
 //! 章が持つ要素は、タグ 1 つにつき表の行が高々 2 つ（本体と合成の行）で、ブロックと行内は祖先の経路を写さない。
+//! 兄弟・子・子孫の一覧は、要素ごとに確保せず、親の子の並びの範囲として引く。
 //! 入れ子を深くしたり、段落や行内の要素を増やしたりしても、確保の増えが要素の数に比例する範囲に収まる。
 //! 確保の最大値は割り当ての回数と大きさから数えるので、機械の速さによらず、毎回同じ値になる。
 //! 確保の数え方が他のテストに混ざらないよう、このファイルのテストは 1 つだけにする。
@@ -111,17 +112,37 @@ fn relation_heavy_stylesheet(n: usize) -> String {
     )
 }
 
+/// 1 つの親に子を `n` 個並べた章。兄弟の関係・`:has()`・`:nth-last-child` を使うスタイルシートつき。
+fn many_children(n: usize) -> String {
+    format!(
+        "<style>li:has(+ li.x) {{ color: red }} li ~ li.x {{ margin: 0 }} li:nth-last-child(2) {{ color: blue }}</style><ul>{}</ul>",
+        "<li>a</li><li class=\"x\">b</li>".repeat(n / 2)
+    )
+}
+
+/// 深さ 250 の `div` の下に、段落を `n` 個並べた章。前の兄弟と `:nth-last-child` を使うスタイルシートつき。
+fn deep_siblings(n: usize) -> String {
+    format!(
+        "<style>p + p {{ margin: 0 }} p:nth-last-child(3) {{ color: red }}</style>{}{}{}",
+        "<div>".repeat(250),
+        "<p>a</p>".repeat(n),
+        "</div>".repeat(250)
+    )
+}
+
 /// （形の名前、章の作り方、小さい方の大きさ、大きい方で増えてよい最大の KiB）。
 /// 大きい方は、小さい方の 2 倍。上限は、測った値の約 1.5 倍。
 type Shape = (&'static str, fn(usize) -> String, usize, usize);
 
 const SHAPES: &[Shape] = &[
-    ("attrs-heavy", attribute_heavy_ancestor, 1_200, 12000),
-    ("attrs-short-200", short_attribute_ancestors, 1_000, 11000),
-    ("nest", nested_lists, 2_000, 8000),
-    ("p", paragraphs, 5_000, 50000),
-    ("i", inline_elements, 5_000, 43000),
-    ("relations-all", relation_heavy_stylesheet, 2_500, 68000),
+    ("attrs-heavy", attribute_heavy_ancestor, 1_200, 10800),
+    ("attrs-short-200", short_attribute_ancestors, 1_000, 9300),
+    ("nest", nested_lists, 2_000, 7500),
+    ("p", paragraphs, 5_000, 43000),
+    ("i", inline_elements, 5_000, 37000),
+    ("relations-all", relation_heavy_stylesheet, 2_500, 39500),
+    ("many-children", many_children, 2_500, 24500),
+    ("deep-siblings", deep_siblings, 2_500, 23000),
 ];
 
 #[test]
