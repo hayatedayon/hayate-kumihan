@@ -6,7 +6,9 @@
 //!
 //! 1. 指定の家族（太さが同じ面、または太さの軸がその太さを含む可変の面。等幅は別の道）
 //! 2. 字の文字種ごとの表（OS と、漢字の字体の地域（`HanForm`）で決まる）
-//! 3. 共通の表（OS で決まる）
+//! 3. 共通の表（OS で決まる）。欧文の字を含む語の全角の約物のように、地域の表を共通の表の後ろで引く語
+//!    （`AFTER_COMMON`）では、共通の表のうち漢字まで持つ家族（macOS の `Arial Unicode MS`）を、地域の表の
+//!    後ろに回す
 //! 4. 残りの全部の面（禁じる家族を持つ面を除く）
 //!
 //! 太字（600 以上）を求めたときだけ、面の太さが 600 の線の同じ側か違う側かで扱いを分ける。600 未満を求めたときは、
@@ -63,6 +65,15 @@ impl Os {
             Os::Unix => tables::unix::common_fallback(),
             Os::Windows => tables::windows::common_fallback(),
             Os::Macos => tables::macos::common_fallback(),
+        }
+    }
+
+    /// 共通の表のうち、漢字や約物まで持ち、地域の字形を持たない家族。`AFTER_COMMON` の後ろに文字種が
+    /// ある語では、その文字種の表より後ろで引く。
+    fn catch_all(self) -> &'static [&'static str] {
+        match self {
+            Os::Macos => &["Arial Unicode MS"],
+            Os::Unix | Os::Windows => &[],
         }
     }
 
@@ -733,7 +744,9 @@ pub(crate) fn candidates_cached(
 
     // 文字種ごとの表と、共通の表。段ごとに、求めた太さと同じ側の面を持つ家族を表の順にたどる。600 未満を
     // 求めたときに太字の面しか無い家族は、その段の最後に置く。
-    // `AFTER_COMMON` より後ろの文字種は、共通の表の後ろで引く（それも 1 つの段）。
+    // `AFTER_COMMON` より後ろの文字種は、共通の表の後ろで引く（それも 1 つの段）。後ろの文字種があるときは、
+    // 共通の表のうち何でも持つ家族（`Os::catch_all`）を、さらにその段の後ろで引く（約物の字形を、本文と
+    // 太字で同じ地域の家族にそろえる）。
     let split = scripts
         .iter()
         .position(|&script| script == AFTER_COMMON)
@@ -774,12 +787,24 @@ pub(crate) fn candidates_cached(
         .flat_map(|&script| os.script(script, han).iter().copied())
         .collect();
     stage(&mut out, &mut deferred, &early_families);
-    stage(&mut out, &mut deferred, os.common());
     let late_families: Vec<&str> = late
         .iter()
         .flat_map(|&script| os.script(script, han).iter().copied())
         .collect();
+    let catch_all = if late_families.is_empty() {
+        &[]
+    } else {
+        os.catch_all()
+    };
+    let common: Vec<&str> = os
+        .common()
+        .iter()
+        .copied()
+        .filter(|family| !catch_all.contains(family))
+        .collect();
+    stage(&mut out, &mut deferred, &common);
     stage(&mut out, &mut deferred, &late_families);
+    stage(&mut out, &mut deferred, catch_all);
     // 指定の家族の違う側の面（あれば）を先に、そのあとに表の違う側の面。
     if !is_mono {
         out.extend(default_other.map(|id| vec![id]));

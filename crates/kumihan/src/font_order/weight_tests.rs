@@ -799,3 +799,45 @@ fn a_heavy_request_on_macos_stays_in_pingfang() {
         }
     }
 }
+
+#[test]
+fn punctuation_after_latin_letters_uses_the_region_family_before_the_catch_all_on_macos() {
+    // 欧文の字を含む語に付いた全角の約物（「Word、」）。地域の表は共通の表より後ろで引くが、何でも持つ
+    // `Arial Unicode MS` は、その地域の表よりも後ろ。
+    let db = macos_chinese_database(&[
+        ("Arial Unicode MS", &[400]),
+        ("Hiragino Sans GB", &[300, 600]),
+    ]);
+    for (han, family) in [
+        (HanForm::Ja, "Hiragino Sans/"),
+        (HanForm::Sc, "Hiragino Sans GB/"),
+    ] {
+        for weight in [400, 700] {
+            let o = order(
+                &db,
+                Os::Macos,
+                han,
+                "Nosuch",
+                weight,
+                &[AFTER_COMMON, Script::Han],
+                "Word、",
+            );
+            // 無い家族は `None` になり、`Option` の大小の比べを通ってしまうので、並びにあることを先に確かめる。
+            let position = |name: &str| {
+                let found = o.iter().position(|f| f.starts_with(name));
+                found.unwrap_or_else(|| panic!("{name} is missing: {han:?} {weight} {o:?}"))
+            };
+            // 欧文の共通の家族は、地域の表より先のまま（太字では、細い面しか無いので後ろへ回る）。
+            if weight == 400 {
+                assert!(
+                    position("Apple Color Emoji/") < position(family),
+                    "{han:?} {o:?}"
+                );
+            }
+            assert!(
+                position(family) < position("Arial Unicode MS/"),
+                "{han:?} {weight} {o:?}"
+            );
+        }
+    }
+}
