@@ -370,11 +370,17 @@ impl Shaper<'_> {
             }
             _ => None,
         };
+        // 等幅の道は、家族の名前でなく旗で決める。家族は、解いた総称の名前で渡す。
+        let monospace = matches!(chosen, FamilyChoice::Monospace);
+        let monospace_name =
+            monospace.then(|| self.fs.db().family_name(&Family::Monospace).to_string());
         let family = match (&family_name, &chosen) {
             (Some(name), _) => Family::Name(name),
             (None, FamilyChoice::Serif) => Family::Serif,
             (None, FamilyChoice::SansSerif) => Family::SansSerif,
-            (None, FamilyChoice::Monospace) => Family::Monospace,
+            (None, FamilyChoice::Monospace) => {
+                Family::Name(monospace_name.as_deref().unwrap_or_default())
+            }
             // 名前と本の字体には `family_name` があり、本文の家族は `usable_family` が解いている。
             (None, FamilyChoice::Name(_) | FamilyChoice::Book { .. } | FamilyChoice::Body) => {
                 debug_assert!(false, "解いていない家族");
@@ -416,6 +422,7 @@ impl Shaper<'_> {
         let spec = super::native_shaper::Spec {
             size,
             family,
+            monospace,
             weight: Weight(weight),
             stretch,
             style: style_of,

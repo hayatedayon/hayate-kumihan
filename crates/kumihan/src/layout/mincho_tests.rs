@@ -10,7 +10,7 @@ use fontdb::{Database, Language, Style, Weight};
 use std::collections::HashMap;
 
 /// 合成の面のうち `without` の家族を除き、`added`（家族と太さ）を足した一覧。
-fn system(os: Os, locale: &str, without: &[&str], added: &[(&str, u16)]) -> FontSystem {
+pub(super) fn system(os: Os, locale: &str, without: &[&str], added: &[(&str, u16)]) -> FontSystem {
     let mut db = Database::new();
     let ids = crate::test_faces::install(&mut db);
     let template = db.face(ids[0]).expect("面がある").clone();
@@ -60,7 +60,7 @@ fn all_mincho(os: Os, locale: &str) -> FontSystem {
     system(os, locale, &names, &added)
 }
 
-fn settings(family: &str) -> LayoutSettings {
+pub(super) fn settings(family: &str) -> LayoutSettings {
     LayoutSettings {
         font_family: family.to_string(),
         writing_mode: Some(WritingMode::Horizontal),
@@ -69,7 +69,11 @@ fn settings(family: &str) -> LayoutSettings {
 }
 
 /// 本文の字ごとの、最初の字形の面（`家族/太さ`）。
-fn faces(fs: &mut FontSystem, book: &Book, settings: &LayoutSettings) -> HashMap<char, String> {
+pub(super) fn faces(
+    fs: &mut FontSystem,
+    book: &Book,
+    settings: &LayoutSettings,
+) -> HashMap<char, String> {
     let plain: Vec<char> = crate::html::parse_chapter(&book.chapters[0].xhtml, "c.xhtml")
         .plain_text
         .chars()

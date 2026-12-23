@@ -47,6 +47,8 @@ mod image_decode;
 mod math;
 #[cfg(test)]
 mod mincho_tests;
+#[cfg(test)]
+mod monospace_tests;
 mod native_shaper;
 mod shaper;
 #[cfg(test)]

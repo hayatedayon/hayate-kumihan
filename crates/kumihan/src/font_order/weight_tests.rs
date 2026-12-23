@@ -33,6 +33,7 @@ fn order(
 ) -> Vec<String> {
     let request = Request {
         family: Family::Name(family),
+        monospace: false,
         weight: Weight(weight),
         stretch: Stretch::Normal,
         style: Style::Normal,
@@ -377,6 +378,7 @@ fn near_faces_are_ordered_by_stretch_then_style_then_weight() {
     add_face(&mut db, "Mixed", 900, Stretch::Normal, Style::Normal, false);
     let request = Request {
         family: Family::Name("Mixed"),
+        monospace: false,
         weight: Weight(500),
         stretch: Stretch::Normal,
         style: Style::Normal,
@@ -405,6 +407,7 @@ fn near_faces_are_ordered_by_stretch_then_style_then_weight() {
 fn monospace_order(db: &Database, weight: u16) -> Vec<String> {
     let request = Request {
         family: Family::Monospace,
+        monospace: true,
         weight: Weight(weight),
         stretch: Stretch::Normal,
         style: Style::Normal,
@@ -608,6 +611,7 @@ fn a_variable_face_counts_as_exact_inside_its_range_and_near_outside() {
     for weight in [100, 400, 700, 900, 50, 1000] {
         let request = Request {
             family: Family::Name("HayateTestVariable"),
+            monospace: false,
             weight: Weight(weight),
             stretch: Stretch::Normal,
             style: Style::Normal,
@@ -619,6 +623,7 @@ fn a_variable_face_counts_as_exact_inside_its_range_and_near_outside() {
     let mut axes = AxisCache::default();
     let request = Request {
         family: Family::Name("HayateTestVariable"),
+        monospace: false,
         weight: Weight(1000),
         stretch: Stretch::Normal,
         style: Style::Normal,
