@@ -5,7 +5,8 @@
 //! 残して比べている。控えは、全部の組み合わせ（OS 3 つ、ロケール 8 つ、家族・太さ・幅・傾き・文字種・語）で
 //! 面の並びを、面の番号の並びにして FNV-1a 64 に通した値。`ja`・`zh-TW`・`zh-HK`・`ko`・`zh-CN` の 15 行は
 //! cosmic-text が返した値で、`ja-JP`・`en-US`・空の 9 行は、言語の読みの結果が日本になるので `ja` の行と
-//! 同じ値にしてある（漢字の字体を言語の主な部分で選ぶようにした）。
+//! 同じ値にしてある（漢字の字体を言語の主な部分で選ぶようにした）。等幅の指定の並びを変えたので、値は
+//! そのあとに取り直している（等幅以外の指定の並びは変わっていない）。
 //!
 //! 面は `test_faces` の合成の一覧（太さ違い、傾き、幅、等幅、絵文字、OS 3 つの表に出る家族名）に、
 //! 本の字体の印を持つ面を 1 つ足したもの。
@@ -19,6 +20,7 @@ fn han_of(locale: &str) -> HanForm {
 use crate::fonts::BOOK_FAMILY_MARKER;
 use crate::test_faces;
 use fontdb::Language;
+use std::collections::BTreeSet;
 use unicode_script::UnicodeScript;
 
 const OSES: &[Os] = &[Os::Unix, Os::Windows, Os::Macos];
@@ -88,30 +90,30 @@ const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;
 /// OS とロケールごとの並びの控え（OS、ロケール、組み合わせの数、値）。上の説明のとおり、`ja`・`zh-TW`・
 /// `zh-HK`・`ko`・`zh-CN` の行は cosmic-text が返した値、`ja-JP`・`en-US`・空の行は `ja` の行と同じ値。
 const GOLDEN_ORDERS: &[(Os, &str, usize, u64)] = &[
-    (Os::Unix, "ja", 10296, 0x9d82296960afa429),
-    (Os::Unix, "ja-JP", 10296, 0x9d82296960afa429),
-    (Os::Unix, "en-US", 10296, 0x9d82296960afa429),
-    (Os::Unix, "zh-TW", 10296, 0x3e8efb4a7304b549),
-    (Os::Unix, "zh-HK", 10296, 0x3e8efb4a7304b549),
-    (Os::Unix, "ko", 10296, 0x3e8efb4a7304b549),
-    (Os::Unix, "zh-CN", 10296, 0x482bdcc9fdb880ed),
-    (Os::Unix, "", 10296, 0x9d82296960afa429),
-    (Os::Windows, "ja", 10296, 0xd33660110a226bbd),
-    (Os::Windows, "ja-JP", 10296, 0xd33660110a226bbd),
-    (Os::Windows, "en-US", 10296, 0xd33660110a226bbd),
-    (Os::Windows, "zh-TW", 10296, 0x71c86ac9186b4439),
-    (Os::Windows, "zh-HK", 10296, 0x71c86ac9186b4439),
-    (Os::Windows, "ko", 10296, 0x71c86ac9186b4439),
-    (Os::Windows, "zh-CN", 10296, 0x12eff818bc561405),
-    (Os::Windows, "", 10296, 0xd33660110a226bbd),
-    (Os::Macos, "ja", 10296, 0x5aff6656f5cd09c9),
-    (Os::Macos, "ja-JP", 10296, 0x5aff6656f5cd09c9),
-    (Os::Macos, "en-US", 10296, 0x5aff6656f5cd09c9),
-    (Os::Macos, "zh-TW", 10296, 0xf401ea0cc3db1351),
-    (Os::Macos, "zh-HK", 10296, 0xf401ea0cc3db1351),
-    (Os::Macos, "ko", 10296, 0xf401ea0cc3db1351),
-    (Os::Macos, "zh-CN", 10296, 0xf401ea0cc3db1351),
-    (Os::Macos, "", 10296, 0x5aff6656f5cd09c9),
+    (Os::Unix, "ja", 10296, 0x9d00f5f313cf4221),
+    (Os::Unix, "ja-JP", 10296, 0x9d00f5f313cf4221),
+    (Os::Unix, "en-US", 10296, 0x9d00f5f313cf4221),
+    (Os::Unix, "zh-TW", 10296, 0xf7e9a405c24d06e9),
+    (Os::Unix, "zh-HK", 10296, 0xf7e9a405c24d06e9),
+    (Os::Unix, "ko", 10296, 0xf7e9a405c24d06e9),
+    (Os::Unix, "zh-CN", 10296, 0x0afa98ad81691665),
+    (Os::Unix, "", 10296, 0x9d00f5f313cf4221),
+    (Os::Windows, "ja", 10296, 0x4d3b29fa1445834d),
+    (Os::Windows, "ja-JP", 10296, 0x4d3b29fa1445834d),
+    (Os::Windows, "en-US", 10296, 0x4d3b29fa1445834d),
+    (Os::Windows, "zh-TW", 10296, 0x9ddbc1c8c010e1f9),
+    (Os::Windows, "zh-HK", 10296, 0x9ddbc1c8c010e1f9),
+    (Os::Windows, "ko", 10296, 0x9ddbc1c8c010e1f9),
+    (Os::Windows, "zh-CN", 10296, 0x31320f671932bf55),
+    (Os::Windows, "", 10296, 0x4d3b29fa1445834d),
+    (Os::Macos, "ja", 10296, 0xb5f109eab70bb669),
+    (Os::Macos, "ja-JP", 10296, 0xb5f109eab70bb669),
+    (Os::Macos, "en-US", 10296, 0xb5f109eab70bb669),
+    (Os::Macos, "zh-TW", 10296, 0xc438c8ba6eeb2981),
+    (Os::Macos, "zh-HK", 10296, 0xc438c8ba6eeb2981),
+    (Os::Macos, "ko", 10296, 0xc438c8ba6eeb2981),
+    (Os::Macos, "zh-CN", 10296, 0xc438c8ba6eeb2981),
+    (Os::Macos, "", 10296, 0xb5f109eab70bb669),
 ];
 
 /// 覚えを通る道（同じ `MatchCache` を使い続ける）と、通らない道（毎回新しい `MatchCache`）は、
@@ -163,6 +165,7 @@ fn the_remembered_order_is_the_order_of_the_first_time() {
     for family in families() {
         let request = Request {
             family,
+            monospace: family == Family::Monospace,
             weight: Weight(400),
             stretch: Stretch::Normal,
             style: Style::Normal,
@@ -183,6 +186,7 @@ fn the_remembered_order_is_the_order_of_the_first_time() {
     for weight in 1..=300u16 {
         let request = Request {
             family: Family::Serif,
+            monospace: false,
             weight: Weight(weight),
             stretch: Stretch::Normal,
             style: Style::Normal,
@@ -194,6 +198,35 @@ fn the_remembered_order_is_the_order_of_the_first_time() {
     }
     assert!(calls > 3000, "{calls}");
 }
+
+/// `GOLDEN_ORDERS` から、等幅の指定を外した値。等幅の並びを変える前の作りで出した値なので、`GOLDEN_ORDERS` を
+/// 取り直しても、この値は変えない（ほかの指定の並びを意図して変えたときだけ取り直す）。
+const GOLDEN_ORDERS_WITHOUT_MONOSPACE: &[(Os, &str, u64)] = &[
+    (Os::Unix, "ja", 0xe057_3abc_3307_97d9),
+    (Os::Unix, "ja-JP", 0xe057_3abc_3307_97d9),
+    (Os::Unix, "en-US", 0xe057_3abc_3307_97d9),
+    (Os::Unix, "zh-TW", 0x502a_1ef0_5b39_53cd),
+    (Os::Unix, "zh-HK", 0x502a_1ef0_5b39_53cd),
+    (Os::Unix, "ko", 0x502a_1ef0_5b39_53cd),
+    (Os::Unix, "zh-CN", 0xc500_2bf7_6592_dba5),
+    (Os::Unix, "", 0xe057_3abc_3307_97d9),
+    (Os::Windows, "ja", 0x5e38_6b5e_bc38_b599),
+    (Os::Windows, "ja-JP", 0x5e38_6b5e_bc38_b599),
+    (Os::Windows, "en-US", 0x5e38_6b5e_bc38_b599),
+    (Os::Windows, "zh-TW", 0xd061_8157_d5e7_63d9),
+    (Os::Windows, "zh-HK", 0xd061_8157_d5e7_63d9),
+    (Os::Windows, "ko", 0xd061_8157_d5e7_63d9),
+    (Os::Windows, "zh-CN", 0xb092_7c56_cb29_02c5),
+    (Os::Windows, "", 0x5e38_6b5e_bc38_b599),
+    (Os::Macos, "ja", 0xe0dc_ddac_d7ac_74b1),
+    (Os::Macos, "ja-JP", 0xe0dc_ddac_d7ac_74b1),
+    (Os::Macos, "en-US", 0xe0dc_ddac_d7ac_74b1),
+    (Os::Macos, "zh-TW", 0x46ac_7925_65a7_1731),
+    (Os::Macos, "zh-HK", 0x46ac_7925_65a7_1731),
+    (Os::Macos, "ko", 0x46ac_7925_65a7_1731),
+    (Os::Macos, "zh-CN", 0x46ac_7925_65a7_1731),
+    (Os::Macos, "", 0xe0dc_ddac_d7ac_74b1),
+];
 
 #[test]
 fn the_order_equals_the_recorded_order() {
@@ -217,6 +250,9 @@ fn the_order_equals_the_recorded_order() {
     let mut total = 0usize;
     for &(os, locale, cases_expected, expected) in GOLDEN_ORDERS {
         let mut h = FNV_START;
+        // 等幅を外した値。等幅の並びを変えて `h` を取り直すときに、ほかの指定の並びが変わっていないことを
+        // 確かめる。
+        let mut others = FNV_START;
         let mut cases = 0usize;
         for family in families() {
             for weight in [300, 400, 700] {
@@ -224,6 +260,7 @@ fn the_order_equals_the_recorded_order() {
                     for style in [Style::Normal, Style::Italic] {
                         let request = Request {
                             family,
+                            monospace: family == Family::Monospace,
                             weight: Weight(weight),
                             stretch,
                             style,
@@ -243,6 +280,9 @@ fn the_order_equals_the_recorded_order() {
                                 .map(index)
                                 .collect();
                                 feed(&mut h, &format!("{order:?}"));
+                                if family != Family::Monospace {
+                                    feed(&mut others, &format!("{order:?}"));
+                                }
                                 cases += 1;
                             }
                         }
@@ -253,12 +293,22 @@ fn the_order_equals_the_recorded_order() {
         // 控えを意図して変えるとき（字体の一覧や表を変えたとき）は、`HAYATE_PRINT_GOLDEN=1` で新しい行を出す。
         if std::env::var_os("HAYATE_PRINT_GOLDEN").is_some() {
             println!("    ({os:?}, {locale:?}, {cases}, {h:#018x}),");
+            println!("    others ({os:?}, {locale:?}, {others:#018x}),");
             // 新しい行を全部出すため、比べずに次の行へ進む（出し終わってから、最後で落とす）。
             total += cases;
             continue;
         }
         assert_eq!(cases, cases_expected, "{os:?} locale={locale:?}");
         assert_eq!(h, expected, "{os:?} locale={locale:?} actual={h:#018x}");
+        let expected_others = GOLDEN_ORDERS_WITHOUT_MONOSPACE
+            .iter()
+            .find(|row| row.0 == os && row.1 == locale)
+            .map(|row| row.2);
+        assert_eq!(
+            Some(others),
+            expected_others,
+            "{os:?} locale={locale:?} actual={others:#018x}"
+        );
         total += cases;
     }
     assert!(total > 100_000, "{total}");
@@ -275,6 +325,7 @@ fn the_orders_are_not_all_the_same() {
     let db = database();
     let request = Request {
         family: Family::Name("Nosuch"),
+        monospace: false,
         weight: Weight(400),
         stretch: Stretch::Normal,
         style: Style::Normal,
@@ -310,6 +361,7 @@ fn a_book_face_is_never_a_fallback_but_can_be_named() {
     for &os in OSES {
         let other = Request {
             family: Family::Name("Nosuch"),
+            monospace: false,
             weight: Weight(400),
             stretch: Stretch::Normal,
             style: Style::Normal,
@@ -457,9 +509,9 @@ fn table_hash(os: Os) -> u64 {
 const GOLDEN_UNIX_TABLE: u64 = 0xe246_4196_d6eb_ff3b;
 /// Windows・macOS の表の控え。作りを替えたときの値は 0x0786_5714_cf24_6113 と 0xd2d7_4620_2c63_6d0d
 /// （前の作りの値は 0x1f0b_6e0b_2ad8_3d4e と 0x5673_780e_0bf3_4571）で、同じ確かめをした。並びの控えと
-/// 合わせて、表が変わると落ちる。
+/// 合わせて、表が変わると落ちる。macOS の値は、エチオピア文字・タイ文字・テルグ文字に家族を足して取り直した。
 const GOLDEN_WINDOWS_TABLE: u64 = 0xc57f_eb4b_1b24_8f69;
-const GOLDEN_MACOS_TABLE: u64 = 0x1047_a1d1_53cf_0bfe;
+const GOLDEN_MACOS_TABLE: u64 = 0xd46d_44aa_1227_5c3e;
 
 #[test]
 fn the_tables_are_the_recorded_tables() {
@@ -521,6 +573,7 @@ fn family_of(db: &Database, id: ID) -> String {
 fn first_han_family(db: &Database, os: Os, han: HanForm) -> String {
     let request = Request {
         family: Family::Name("Nosuch"),
+        monospace: false,
         weight: Weight(400),
         stretch: Stretch::Normal,
         style: Style::Normal,
@@ -634,6 +687,7 @@ fn only_han_and_bopomofo_follow_the_han_form() {
     let db = han_database();
     let request = Request {
         family: Family::Name("Nosuch"),
+        monospace: false,
         weight: Weight(400),
         stretch: Stretch::Normal,
         style: Style::Normal,
@@ -690,6 +744,7 @@ fn the_remembered_head_follows_the_han_form() {
     let mut cache = MatchCache::default();
     let request = Request {
         family: Family::Name("Nosuch"),
+        monospace: false,
         weight: Weight(400),
         stretch: Stretch::Normal,
         style: Style::Normal,
@@ -793,6 +848,7 @@ fn a_new_slot_of_a_remembered_set_does_not_clear_the_others() {
     let mut cache = MatchCache::default();
     let request = Request {
         family: Family::Name("Nosuch"),
+        monospace: false,
         weight: Weight(400),
         stretch: Stretch::Normal,
         style: Style::Normal,
@@ -996,6 +1052,7 @@ fn scripts_after_the_marker_come_after_the_common_table() {
     let db = han_database();
     let request = Request {
         family: Family::Name("Nosuch"),
+        monospace: false,
         weight: Weight(400),
         stretch: Stretch::Normal,
         style: Style::Normal,

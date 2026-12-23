@@ -16,8 +16,10 @@ use swash::zeno::{Command, Format, Transform, Vector};
 
 mod cblc;
 mod color_bitmap;
+mod generic;
 mod system;
 
+pub(crate) use generic::resolve_generic_families;
 pub(crate) use system::{system_locale_and_db, Face, Font, FontSystem};
 
 use crate::cache::KeyWriter;

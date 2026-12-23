@@ -26,10 +26,21 @@
 //! 面の並べ方（`MatchKey`）は、絵文字でない面、太さの差、幅の差、傾きの差、太さ、幅、番号の順。
 //! 結論は同じ順の `Vec<ID>` で、読み込めない面を飛ばすのは呼ぶ側に任せる。
 //!
-//! 等幅の総称（`monospace`）の道は、太さがちょうどの面が指定の家族にあれば、それを先頭に置き、残りの等幅の面を
-//! 太さの差の順に並べる。無ければ、等幅の面を `css_weight_rank` の順に並べ、同じ順位の中では指定の家族を先にする。
+//! 等幅の総称（`monospace`）の道は、家族の名前でなく `Request::monospace` の旗で決める。指定の家族（解いた
+//! 総称の家族）の太さちょうどの面か、同じ側の近い面を先頭に置くのは、ほかの指定と同じである。違うのは、
+//! 指定の家族でない等幅の面も候補にすることで、置く場所は語で分かれる。
+//!
+//! - 欧文の語（文字種の無い語）: 指定の家族 → ほかの等幅の面 → 表。
+//! - 文字種を持つ語（漢字・かな・ハングルなど）: 指定の家族 → 表 → ほかの等幅の面。地域の等幅の家族の表は
+//!   持たないので、漢字は、本の言語のゴシックになる。全角の約物を持つ欧文の語（`AFTER_COMMON` で地域の表を
+//!   引く語）も同じ順にして、約物を地域の字体にする。
+//!
+//! 指定の家族の面が 1 つも入っていない機械では、ほかの等幅の面の先頭を、指定の家族の代わりに置く。
+//!
+//! どの等幅の家族にも太字が無いときは、欧文の語は細い等幅になり、文字種を持つ語は表の家族の太字になる。
+//! 欧文の語では等幅の幅を保つことを、文字種を持つ語では強調を保つことを、先にする。
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use fontdb::{Database, FaceInfo, Family, Query, Stretch, Style, Weight, ID};
@@ -102,6 +113,8 @@ pub(crate) struct Request<'a> {
     pub(crate) weight: Weight,
     pub(crate) stretch: Stretch,
     pub(crate) style: Style,
+    /// 等幅の道を通る（`family` は、解いた総称の家族の名前）。
+    pub(crate) monospace: bool,
 }
 
 /// 面の並べ替えの鍵。フィールドの並びが比べる順（派生の `Ord` が使う）。
@@ -275,18 +288,6 @@ fn face_has_family(db: &Database, id: ID, family: &str) -> bool {
 fn is_monospace(db: &Database, id: ID) -> bool {
     db.face(id)
         .is_some_and(|face| face.monospaced && !face.post_script_name.contains("Emoji"))
-}
-
-/// 等幅の候補の並べ替えの鍵。小さい順に使う。指定の家族の太さちょうどの面は `score` が `None` で、
-/// 必ず先頭になる。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct MonoKey {
-    /// 指定の家族にちょうどの面があるときは太さの差、無いときは `css_weight_rank`。
-    score: Option<u32>,
-    /// 指定の家族でない面（`score` が同じなら指定の家族を先にする）。
-    other_family: bool,
-    weight: u16,
-    id: ID,
 }
 
 /// 指定ごとに覚えておく、面の並べ方と、家族ごとの最初の面と、総当たりの残り。
@@ -504,6 +505,7 @@ struct LastRequest {
     weight: Weight,
     stretch: Stretch,
     style: Style,
+    monospace: bool,
 }
 
 enum OwnedFamily {
@@ -536,6 +538,7 @@ impl LastRequest {
             weight: request.weight,
             stretch: request.stretch,
             style: request.style,
+            monospace: request.monospace,
         }
     }
 
@@ -544,6 +547,7 @@ impl LastRequest {
             && self.weight == request.weight
             && self.stretch == request.stretch
             && self.style == request.style
+            && self.monospace == request.monospace
             && self.extra_forbidden.len() == extra_forbidden.len()
             && self
                 .extra_forbidden
@@ -570,8 +574,8 @@ fn request_key(out: &mut String, os: Os, extra_forbidden: &[&str], request: &Req
     }
     let _ = write!(
         out,
-        "\u{0}{:?}\u{0}{}\u{0}{:?}\u{0}{:?}",
-        request.family, request.weight.0, request.stretch, request.style
+        "\u{0}{:?}\u{0}{}\u{0}{:?}\u{0}{:?}\u{0}{}",
+        request.family, request.weight.0, request.stretch, request.style, request.monospace
     );
 }
 
@@ -672,7 +676,7 @@ pub(crate) fn candidates_cached(
             tail: Arc::from(Vec::new()),
         };
     };
-    let is_mono = request.family == Family::Monospace;
+    let is_mono = request.monospace;
     let Matches {
         keys,
         first,
@@ -698,49 +702,46 @@ pub(crate) fn candidates_cached(
     let default = *default;
     let mut out: Vec<Vec<ID>> = Vec::new();
 
-    // 指定の家族。
-    if !is_mono {
-        out.extend(
-            default
-                .map(|key| key.id)
-                .or(*default_near)
-                .map(|id| vec![id]),
-        );
+    // `AFTER_COMMON` の前の文字種（語が持つ漢字・かななど）と、後ろの文字種（欧文の語の全角の約物で足す
+    // 地域の表）。
+    let split = scripts
+        .iter()
+        .position(|&script| script == AFTER_COMMON)
+        .unwrap_or(scripts.len());
+    let (early, late) = scripts.split_at(split);
+    let late = late.get(1..).unwrap_or(&[]);
+
+    // ほかの等幅の面。空の語は、指定の家族にちょうどの面があれば、足さない。
+    let (mut mono_same, mut mono_other) = if is_mono && !(word.is_empty() && default.is_some()) {
+        let chosen = default.map(|key| key.id).or(*default_near);
+        other_monospace_faces(db, keys, request, chosen)
     } else {
-        let mut buffer = BTreeSet::new();
-        let mut done = false;
-        if let Some(key) = default {
-            if word.is_empty() {
-                out.push(vec![key.id]);
-                done = true;
-            } else {
-                buffer.insert(MonoKey {
-                    score: None,
-                    other_family: false,
-                    weight: key.weight,
-                    id: key.id,
-                });
+        (Vec::new(), Vec::new())
+    };
+    // 欧文の語は、ほかの等幅の面を表の前に置く。文字種を持つ語と、全角の約物で地域の表を引く欧文の語は、
+    // 表の後ろに置く。
+    let mono_first = early.is_empty() && late.is_empty();
+
+    // 指定の家族（等幅の道では、解いた総称の家族）。太さちょうどの面か、同じ側の近い面。
+    let mut head_face = default.map(|key| key.id).or(*default_near);
+    if is_mono && head_face.is_none() {
+        // 総称の家族が入っていなければ、ほかの等幅の面の先頭を代わりにする。全角の約物を持つ欧文の語は、
+        // 家族があって太字が無いときも、表より先にほかの等幅の面の先頭を置く（欧文の字を等幅で出す）。
+        if default_other.is_none() && !mono_same.is_empty() {
+            head_face = Some(mono_same.remove(0));
+        } else if early.is_empty() && !late.is_empty() {
+            if !mono_same.is_empty() {
+                head_face = Some(mono_same.remove(0));
+            } else if !mono_other.is_empty() {
+                head_face = Some(mono_other.remove(0));
             }
         }
-        if !done {
-            let family_name = db.family_name(&request.family);
-            for key in keys.iter().filter(|key| key.matches_weight(true)) {
-                if Some(key.id) != default.map(|d| d.id) && is_monospace(db, key.id) {
-                    let score = match default {
-                        Some(_) => u32::from(key.weight_diff),
-                        None => css_weight_rank(request.weight.0, key.range.0, key.range.1),
-                    };
-                    buffer.insert(MonoKey {
-                        score: Some(score),
-                        other_family: default.is_none()
-                            && !face_has_family(db, key.id, family_name),
-                        weight: key.weight,
-                        id: key.id,
-                    });
-                }
-            }
-            out.extend(buffer.into_iter().map(|key| vec![key.id]));
-        }
+    }
+    out.extend(head_face.map(|id| vec![id]));
+    if mono_first {
+        out.extend(mono_same.iter().map(|&id| vec![id]));
+        // 太字を求めて、どの等幅の家族にも太字が無ければ、表の太字より先に、細い等幅で出す。
+        out.extend(mono_other.iter().map(|&id| vec![id]));
     }
 
     // 文字種ごとの表と、共通の表。段ごとに、求めた太さと同じ側の面を持つ家族を表の順にたどる。600 未満を
@@ -748,12 +749,6 @@ pub(crate) fn candidates_cached(
     // `AFTER_COMMON` より後ろの文字種は、共通の表の後ろで引く（それも 1 つの段）。後ろの文字種があるときは、
     // 共通の表のうち何でも持つ家族（`Os::catch_all`）を、さらにその段の後ろで引く（約物の字形を、本文と
     // 太字で同じ地域の家族にそろえる）。
-    let split = scripts
-        .iter()
-        .position(|&script| script == AFTER_COMMON)
-        .unwrap_or(scripts.len());
-    let (early, late) = scripts.split_at(split);
-    let late = late.get(1..).unwrap_or(&[]);
     // 家族ごとに、ちょうどの面があればそれを（同じ家族の別の太さは足さない）、無ければ同じ側の近い面を足す。
     // 違う側の面（太字を求めたときの細い面）は、全部の段のあと（総当たりの前）に回す。段の中に置くと、
     // 太字を求めたのに、その段の細い面があとの段の太字の面（括弧など、2 つの段が共に持つ字）より先に選ばれ、
@@ -806,11 +801,15 @@ pub(crate) fn candidates_cached(
     stage(&mut out, &mut deferred, &common);
     stage(&mut out, &mut deferred, &late_families);
     stage(&mut out, &mut deferred, catch_all);
-    // 指定の家族の違う側の面（あれば）を先に、そのあとに表の違う側の面。
-    if !is_mono {
-        out.extend(default_other.map(|id| vec![id]));
+    if !mono_first {
+        out.extend(mono_same.iter().map(|&id| vec![id]));
     }
+    // 指定の家族の違う側の面（あれば）を先に、そのあとに表の違う側の面。等幅の道でも同じにする。
+    out.extend(default_other.map(|id| vec![id]));
     out.extend(deferred);
+    if !mono_first {
+        out.extend(mono_other.iter().map(|&id| vec![id]));
+    }
     let head = Arc::new(out);
     if cacheable {
         // 上限で捨てるのは、新しい組を足すときだけ（覚えてある組に別の地域の枠を足すときは捨てない）。
@@ -859,6 +858,41 @@ fn near_faces(db: &Database, keys: &[MatchKey], request: &Request<'_>, family: &
     }
 }
 
+/// `chosen` を除く等幅の面を、求めた太さと同じ側（`MatchKey::same_side`）と違う側に分ける。どちらも
+/// `css_weight_rank` の順。同じ順位の中では指定の家族を先にし、違う側では、指定の家族の面を太さより
+/// 先に置く。
+fn other_monospace_faces(
+    db: &Database,
+    keys: &[MatchKey],
+    request: &Request<'_>,
+    chosen: Option<ID>,
+) -> (Vec<ID>, Vec<ID>) {
+    let desired = request.weight.0;
+    let family_name = db.family_name(&request.family);
+    let mut faces: Vec<(bool, bool, u32, bool, u16, ID)> = keys
+        .iter()
+        .filter(|key| Some(key.id) != chosen && is_monospace(db, key.id))
+        .map(|key| {
+            let thin = !key.same_side(desired);
+            let other_family = !face_has_family(db, key.id, family_name);
+            (
+                thin,
+                thin && other_family,
+                css_weight_rank(desired, key.range.0, key.range.1),
+                other_family,
+                key.weight,
+                key.id,
+            )
+        })
+        .collect();
+    faces.sort_unstable();
+    let (same, other): (Vec<_>, Vec<_>) = faces.into_iter().partition(|face| !face.0);
+    (
+        same.into_iter().map(|face| face.5).collect(),
+        other.into_iter().map(|face| face.5).collect(),
+    )
+}
+
 /// 家族の面のうち、条件（太さが同じか、可変の軸が含む）に合うもの全部（一覧の順）。
 fn faces_with_family(db: &Database, keys: &[MatchKey], family: &str) -> Vec<ID> {
     keys.iter()
@@ -868,6 +902,8 @@ fn faces_with_family(db: &Database, keys: &[MatchKey], family: &str) -> Vec<ID> 
         .collect()
 }
 
+#[cfg(test)]
+mod mono_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

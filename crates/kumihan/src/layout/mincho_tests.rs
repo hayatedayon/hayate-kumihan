@@ -10,7 +10,7 @@ use fontdb::{Database, Language, Style, Weight};
 use std::collections::HashMap;
 
 /// 合成の面のうち `without` の家族を除き、`added`（家族と太さ）を足した一覧。
-fn system(os: Os, locale: &str, without: &[&str], added: &[(&str, u16)]) -> FontSystem {
+pub(super) fn system(os: Os, locale: &str, without: &[&str], added: &[(&str, u16)]) -> FontSystem {
     let mut db = Database::new();
     let ids = crate::test_faces::install(&mut db);
     let template = db.face(ids[0]).expect("面がある").clone();
@@ -60,7 +60,7 @@ fn all_mincho(os: Os, locale: &str) -> FontSystem {
     system(os, locale, &names, &added)
 }
 
-fn settings(family: &str) -> LayoutSettings {
+pub(super) fn settings(family: &str) -> LayoutSettings {
     LayoutSettings {
         font_family: family.to_string(),
         writing_mode: Some(WritingMode::Horizontal),
@@ -69,7 +69,11 @@ fn settings(family: &str) -> LayoutSettings {
 }
 
 /// 本文の字ごとの、最初の字形の面（`家族/太さ`）。
-fn faces(fs: &mut FontSystem, book: &Book, settings: &LayoutSettings) -> HashMap<char, String> {
+pub(super) fn faces(
+    fs: &mut FontSystem,
+    book: &Book,
+    settings: &LayoutSettings,
+) -> HashMap<char, String> {
     let plain: Vec<char> = crate::html::parse_chapter(&book.chapters[0].xhtml, "c.xhtml")
         .plain_text
         .chars()
@@ -366,21 +370,14 @@ fn the_body_family_setting_is_read_like_a_css_list() {
     );
     assert_eq!(read(""), []);
     assert_eq!(read(" , \"\" "), []);
-    let svg = |list: &'static str, os, han| {
-        super::svg_setting_families(list, os, han).collect::<Vec<_>>()
+    let svg = |list: &'static str, mincho: Option<&'static str>| {
+        super::svg_setting_families(list, mincho).collect::<Vec<_>>()
     };
     assert_eq!(
-        svg("Yu Mincho, serif", Os::Windows, HanForm::Ja),
-        ["yu mincho", "serif"]
+        svg("Arial, serif", Some("Yu Mincho")),
+        ["arial", "yu mincho"]
     );
-    assert_eq!(
-        svg("serif", Os::Unix, HanForm::Ja),
-        ["noto serif cjk jp", "noto serif jp"]
-    );
-    assert_eq!(
-        svg("serif", Os::Unix, HanForm::Ko),
-        ["noto serif cjk kr", "noto serif kr"]
-    );
+    assert_eq!(svg("serif, sans-serif", None), ["sans-serif"]);
 }
 
 /// 既定の設定は `serif` で、どの OS でも本の言語の明朝になる。Linux の日本語の本は Noto Serif CJK JP。
@@ -457,4 +454,146 @@ fn without_the_mincho_of_the_os_the_noto_mincho_of_the_region_is_used() {
         &[("Noto Serif JP", 400)],
     );
     assert_eq!(face_of(&mut fs, "", "serif"), "Noto Serif JP/400");
+}
+
+/// `name` の面を `db` に足す。中身はファイル `file` で、SVG の一覧に写った面はファイルの中の名前で見分ける。
+#[cfg(feature = "svg")]
+fn add_file(db: &mut Database, name: &str, file: &str) {
+    let path = format!("{}/tests/fonts/{file}", env!("CARGO_MANIFEST_DIR"));
+    let mut scratch = Database::new();
+    scratch.load_font_data(std::fs::read(&path).expect("読める"));
+    let mut info = scratch.faces().next().expect("面がある").clone();
+    info.families = vec![(name.to_string(), Language::English_UnitedStates)];
+    info.post_script_name = name.to_string();
+    info.source = fontdb::Source::File(path.into());
+    db.push_face_info(info);
+}
+
+/// 設定の `serif` が SVG の一覧に写すのは、3 つの OS とも本文が選んだ明朝の 1 家族で、総称の serif の家族でも、
+/// 日本の代わりの面でもない。家族を書いていない字も、その家族に向く。SVG の中に `serif` と書いた字は、総称の
+/// 家族のまま。明朝が 1 つも無いときは、漢字を持つ代わりの面だけになる。
+#[cfg(feature = "svg")]
+#[test]
+fn svg_copies_the_one_mincho_of_the_body_on_every_os() {
+    use resvg::usvg::fontdb::Family as SvgFamily;
+    use std::collections::HashSet;
+    const CHOSEN: &str = "HayateTestVariable";
+    const LATIN: &str = "HayateTestHebrew";
+    const FALLBACK: &str = "HayateTestSerif";
+    // `later` は、表で後ろの明朝。一覧では先に入れる。
+    for (os, han, generic, later, mincho) in [
+        (
+            Os::Windows,
+            HanForm::Ja,
+            "Times New Roman",
+            Some("MS Mincho"),
+            "Yu Mincho",
+        ),
+        (Os::Windows, HanForm::Sc, "Times New Roman", None, "SimSun"),
+        (Os::Windows, HanForm::Ko, "Times New Roman", None, "Batang"),
+        (Os::Macos, HanForm::Sc, "Times", None, "Songti SC"),
+        (Os::Macos, HanForm::Ko, "Times", None, "AppleMyungjo"),
+        (
+            Os::Unix,
+            HanForm::Ja,
+            "DejaVu Serif",
+            Some("Noto Serif JP"),
+            "Noto Serif CJK JP",
+        ),
+        (
+            Os::Unix,
+            HanForm::Sc,
+            "DejaVu Serif",
+            None,
+            "Noto Serif CJK SC",
+        ),
+        (
+            Os::Unix,
+            HanForm::Ko,
+            "DejaVu Serif",
+            None,
+            "Noto Serif CJK KR",
+        ),
+    ] {
+        // 設定が `serif` のときと、入っていない名前や空で本文が明朝になるときは、同じ家族が写る。
+        for (has_mincho, setting) in [false, true]
+            .into_iter()
+            .flat_map(|has| ["serif", "Nosuch", ""].map(|setting| (has, setting)))
+        {
+            let mut db = Database::new();
+            add_file(&mut db, generic, "rtl/HayateTestHebrew.ttf");
+            if has_mincho {
+                if let Some(later) = later {
+                    add_file(&mut db, later, "HayateTestCff.otf");
+                }
+                add_file(&mut db, mincho, "HayateTestVariable.ttf");
+            }
+            add_file(&mut db, "MS Gothic", "HayateTestSerif.ttf");
+            db.set_serif_family(generic);
+            let mut fs = crate::fonts::new_font_system("ja".to_string(), db).with_os(os);
+            let build = |fs: &mut FontSystem, written: &[&str]| {
+                let mut shaper = super::shaper::Shaper::new(&mut *fs)
+                    .with_han(Some(han))
+                    .with_body_family(setting);
+                let found = shaper.installed_mincho();
+                let preferred = shaper.body_mincho();
+                let mut wanted: HashSet<String> =
+                    super::svg_setting_families(setting, found).collect();
+                wanted.extend(written.iter().map(|name| name.to_string()));
+                let svg = super::svg::build_svg_font_db(fs, &[], &wanted, false, false, preferred);
+                let mut copied: Vec<String> =
+                    svg.faces().map(|face| face.families[0].0.clone()).collect();
+                copied.sort();
+                let serif = svg.family_name(&SvgFamily::Serif).to_string();
+                // 家族を書いていない字が、描いた絵に出る。
+                let drawn = super::svg::decode_svg(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='60'>\
+                     <text x='5' y='45' font-size='40'>猫a</text></svg>"
+                        .as_bytes(),
+                    Some(&svg),
+                    None,
+                )
+                .expect("描ける");
+                assert!(
+                    !has_mincho || drawn.rgba.chunks(4).any(|pixel| pixel[3] != 0),
+                    "{os:?} {han:?} {setting:?}"
+                );
+                (copied, serif)
+            };
+            let (copied, serif) = build(&mut fs, &[]);
+            let expected = if has_mincho { CHOSEN } else { FALLBACK };
+            assert_eq!(
+                copied,
+                [expected],
+                "{os:?} {han:?} {has_mincho} {setting:?}"
+            );
+            assert_eq!(serif, expected, "{os:?} {han:?} {has_mincho} {setting:?}");
+            let (copied, serif) = build(&mut fs, &["serif"]);
+            assert!(copied.contains(&LATIN.to_string()), "{os:?} {han:?}");
+            assert_eq!(serif, LATIN, "{os:?} {han:?} {has_mincho} {setting:?}");
+        }
+    }
+}
+
+/// 日本語・中国語・韓国語の本で明朝が 1 つも無いときは、設定が `serif` でも、入っていない名前のときと同じく
+/// 代わりの字体の表で組み、欧文だけが総称の serif にならない。言語が漢字の地域を決めない本は、総称の serif。
+#[test]
+fn a_book_with_a_han_language_and_no_mincho_treats_serif_like_a_missing_family() {
+    let without = ["Noto Serif CJK JP", "Yu Mincho", "Hiragino Mincho ProN"];
+    for os in [Os::Unix, Os::Windows, Os::Macos] {
+        let mut fs = system(os, "ja", &without, &[]);
+        fs.db_mut().set_serif_family("DejaVu Serif");
+        for language in ["ja", "zh-CN", "zh-TW", "ko"] {
+            let mut book = book_of("<html><body><p>本a1</p></body></html>");
+            book.metadata.language = Some(language.into());
+            let serif = faces(&mut fs, &book, &settings("serif"));
+            let missing = faces(&mut fs, &book, &settings("Nosuch"));
+            assert_eq!(serif, missing, "{os:?} {language}");
+            assert_ne!(serif[&'a'], "DejaVu Serif/400", "{os:?} {language}");
+        }
+        let mut book = book_of("<html><body><p>a1</p></body></html>");
+        book.metadata.language = Some("en".into());
+        let found = faces(&mut fs, &book, &settings("serif"));
+        assert_eq!(found[&'a'], "DejaVu Serif/400", "{os:?}");
+    }
 }
