@@ -34,11 +34,83 @@ pub(crate) fn chapter(href: &str, xhtml: String, spine_index: usize) -> Chapter 
 }
 
 pub(crate) fn wrap_xhtml(title: &str, body: &str) -> String {
+    wrap_xhtml_with_language(title, body, "", "")
+}
+
+/// `wrap_xhtml` で、`<html>` と `<body>` に言語の属性（`language_attrs` が返す文字列）を付ける。
+pub(crate) fn wrap_xhtml_with_language(
+    title: &str,
+    body: &str,
+    html_language: &str,
+    body_language: &str,
+) -> String {
     format!(
-"<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>{}</title></head><body>{}</body></html>",
+"<html xmlns=\"http://www.w3.org/1999/xhtml\"{html_language}><head><title>{}</title></head><body{body_language}>{}</body></html>",
 escape_html(title),
 body
 )
+}
+
+/// 文書の中の最初の `<tag ...>`（`tag` は小文字）が持つ言語の属性（`xml:lang`・`lang`）を、
+/// 書き出す形（先頭に空白を置く）にして返す。無ければ空の文字列。`lower` は `html` を小文字にしたもの。
+/// コメントの中のタグは読まず、引用符の中の `>` でタグを閉じない。同じ名前の属性は最初の 1 つだけ
+/// を返す（読む側が使うのも最初の 1 つ）。`<script>`・`<style>`・`<title>` の中の文字として書かれた
+/// `<body ...>` は見分けず、タグとして読む。
+pub(crate) fn language_attrs(html: &str, lower: &str, tag: &str) -> String {
+    let open = format!("<{tag}");
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find('<') {
+        let at = from + rel;
+        if lower[at..].starts_with("<!--") {
+            match lower[at + 4..].find("-->") {
+                Some(end) => from = at + 4 + end + 3,
+                None => return String::new(),
+            }
+            continue;
+        }
+        from = at + 1;
+        if !lower[at..].starts_with(&open) {
+            continue;
+        }
+        let name_end = at + open.len();
+        // `<body>` と `<bodyx>` を取り違えない。
+        if !lower[name_end..].starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+        {
+            continue;
+        }
+        let mut quote = None;
+        let mut end = None;
+        // 引用符は、`=` の直後（空白は挟んでよい）だけで値の始まりになる。引用符で囲まない値の中の
+        // `'` は、ただの文字として読む。
+        let mut after_equals = false;
+        for (i, c) in lower[name_end..].char_indices() {
+            match (quote, c) {
+                (None, '"' | '\'') if after_equals => quote = Some(c),
+                (Some(q), c) if c == q => quote = None,
+                (None, '>') => {
+                    end = Some(name_end + i);
+                    break;
+                }
+                _ => {}
+            }
+            if quote.is_none() && !c.is_ascii_whitespace() {
+                after_equals = c == '=';
+            }
+        }
+        let Some(end) = end else {
+            return String::new();
+        };
+        let mut seen: Vec<String> = Vec::new();
+        let mut out = String::new();
+        for (name, value) in crate::html::parse_attrs(&html[at + 1..end]) {
+            if (name == "xml:lang" || name == "lang") && !seen.contains(&name) {
+                out.push_str(&format!(" {name}=\"{}\"", escape_html(&value)));
+                seen.push(name);
+            }
+        }
+        return out;
+    }
+    String::new()
 }
 
 /// The most bytes of chapter text that looking up heading offsets may read
@@ -261,4 +333,96 @@ pub(crate) fn base64_decode(text: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod language_attrs_tests {
+    use super::*;
+
+    fn attrs(html: &str, tag: &str) -> String {
+        language_attrs(html, &html.to_ascii_lowercase(), tag)
+    }
+
+    /// 出た文字列を属性として読み戻す。
+    fn read_back(out: &str) -> Vec<(String, String)> {
+        crate::html::parse_attrs(&format!("x{out}"))
+    }
+
+    /// 引用符・`<`・`&`・`'` を含む値は逃がして出し、読み戻すと属性は 1 つで、値は元のまま。
+    /// 別の属性（`style` など）や要素を差し込めない。
+    #[test]
+    fn values_are_escaped_and_cannot_add_attributes_or_elements() {
+        for value in [
+            "a\" style=\"color:red",
+            "a<script>x</script>",
+            "a&b",
+            "it's",
+            "a\"><img src=x>",
+            "&lt;&amp;&quot;",
+        ] {
+            let html = format!(
+                "<html lang=\"{}\"><body></body></html>",
+                value
+                    .replace('&', "&amp;")
+                    .replace('"', "&quot;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+            );
+            let out = attrs(&html, "html");
+            assert!(!out.contains("<script") && !out.contains("<img"), "{out}");
+            let back = read_back(&out);
+            assert_eq!(back, vec![("lang".to_string(), value.to_string())], "{out}");
+        }
+    }
+
+    #[test]
+    fn only_the_first_of_a_repeated_attribute_is_kept() {
+        let out = attrs(
+            "<body lang=\"ko\" lang=\"ja\" xml:lang=\"zh-TW\" xml:lang=\"en\">",
+            "body",
+        );
+        assert_eq!(
+            read_back(&out),
+            vec![
+                ("lang".to_string(), "ko".to_string()),
+                ("xml:lang".to_string(), "zh-TW".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_quoted_greater_than_does_not_end_the_tag() {
+        let out = attrs("<body data-x=\"a>b\" lang=\"ko\"><p>", "body");
+        assert_eq!(
+            read_back(&out),
+            vec![("lang".to_string(), "ko".to_string())]
+        );
+        // 閉じない引用符は、タグが終わらないので何も読まない。
+        assert_eq!(attrs("<body lang=\"ko>", "body"), "");
+    }
+
+    #[test]
+    fn a_tag_inside_a_comment_is_not_read() {
+        let out = attrs("<!-- <body lang=\"ja\"> --><body lang=\"ko\">", "body");
+        assert_eq!(
+            read_back(&out),
+            vec![("lang".to_string(), "ko".to_string())]
+        );
+        assert_eq!(attrs("<!-- <body lang=\"ja\">", "body"), "");
+        // 名前の違う要素は読まない。
+        assert_eq!(attrs("<bodyx lang=\"ja\">", "body"), "");
+    }
+
+    /// 引用符で囲まない値の中の `'` は引用の始まりではない。壊れた HTML でも、後ろの要素の `lang` を
+    /// `<body>` のものとして読まない。値の始まりの引用符（`=` と空白の後）は、中の `>` ごと読む。
+    #[test]
+    fn a_quote_inside_an_unquoted_value_does_not_start_a_quoted_value() {
+        let html = "<body class=it's><p lang=\"ko\">don't</p></body>";
+        assert_eq!(attrs(html, "body"), "");
+        let out = attrs("<body class = 'a>b' lang=\"ko\">", "body");
+        assert_eq!(
+            read_back(&out),
+            vec![("lang".to_string(), "ko".to_string())]
+        );
+    }
 }

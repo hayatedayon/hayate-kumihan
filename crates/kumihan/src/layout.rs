@@ -37,6 +37,8 @@ use std::sync::Arc;
 
 #[cfg(test)]
 pub(crate) mod book_language_tests;
+#[cfg(test)]
+mod element_language_tests;
 mod image_decode;
 mod math;
 mod native_shaper;
@@ -685,6 +687,8 @@ struct RunStyle {
     /// `text-orientation`。縦組みの本文で、ラテン文字・数字・和文をどの向きに置くか。
     /// 向きの決め方は `push_vertical_text` の 1 か所にまとめる。
     text_orientation: TextOrientation,
+    /// 要素の言語が決めた漢字の字形の地域。`None` なら本・設定・OS の順で決める。
+    han: Option<crate::font_order::HanForm>,
 }
 
 /// How many `font-family` entries after the first are kept to look for an
@@ -828,6 +832,7 @@ impl RunStyle {
             font_stretch,
             annotation: false,
             text_orientation: style.text_orientation.unwrap_or(TextOrientation::Mixed),
+            han: style.han,
         }
     }
 }
@@ -10083,6 +10088,7 @@ mod hyphen_tests {
             font_stretch: 100.0,
             annotation: false,
             text_orientation: TextOrientation::Mixed,
+            han: None,
         };
         let mut items = Vec::new();
         push_horizontal_text(

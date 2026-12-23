@@ -63,7 +63,7 @@ fn database() -> Database {
     db
 }
 
-fn font_system(os: Os, locale: &str) -> FontSystem {
+pub(crate) fn font_system(os: Os, locale: &str) -> FontSystem {
     crate::fonts::new_font_system(locale.to_string(), database()).with_os(os)
 }
 
@@ -334,12 +334,12 @@ mod tests {
     }
 
     /// 言語を持たない入口（HTML・Markdown）では、設定の既定の言語が使われる。持たなければ OS の言語。
-    /// 章の中の `lang`（`<html lang>` を含む）はまだ読まないので、本の言語にならない。要素の言語を読むように
-    /// なったら、この期待を替える。
+    /// 章の中の `lang`（`<html lang>` を含む）は本の言語（メタデータ）にならない。要素の言語は、章の
+    /// 中の字にだけ効く（`element_language_tests` で確かめる）。
     #[cfg(all(feature = "web", feature = "markup"))]
     #[test]
     fn html_and_markdown_use_the_default_language_then_the_system() {
-        let html = format!("<html lang=\"ko\"><body><p>{HAN_TEXT}</p></body></html>");
+        let html = format!("<html><body><p>{HAN_TEXT}</p></body></html>");
         let markdown = format!("{HAN_TEXT}\n");
         for book in [
             crate::open_bytes(html.as_bytes(), Format::Html).unwrap(),
@@ -370,10 +370,11 @@ mod tests {
     }
 
     /// 本の言語は、既定の言語にも OS の言語にも勝つ。`languages` は `language` が決めないときだけ見る。
-    #[cfg(feature = "aozora")]
     #[test]
     fn the_book_language_wins_and_languages_is_read_after_language() {
-        let mut book = crate::open_bytes(AOZORA.as_bytes(), Format::Aozora).unwrap();
+        // 章の中の `lang` を持たない本で確かめる（青空文庫の章は `<html lang="ja">` を持ち、
+        // 要素の言語が本の言語に勝つ）。
+        let mut book = plain_book(None, 1);
         book.metadata.language = Some("zh-TW".to_string());
         assert_reaches_layout(&book, HanForm::Tc);
         // 地域を決めない言語は飛ばし、次の言語を見る。

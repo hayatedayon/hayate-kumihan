@@ -793,7 +793,6 @@ impl ElemRef {
         self.attr_data_mut().attr_namespaces = v;
     }
 
-    #[cfg(test)]
     pub(crate) fn set_attrs(&mut self, v: Vec<(String, String)>) {
         self.attr_data_mut().attrs = v
             .into_iter()
@@ -2186,6 +2185,15 @@ pub fn parse_blocks(xhtml: &str, chapter_href: &str) -> Vec<Block> {
     crate::book::guarded_default(|| parse_chapter(xhtml, chapter_href).blocks)
 }
 
+/// 根の要素（`html`）の属性のうち、言語（`xml:lang`・`lang`）だけ。根の行はほかの属性を持たないので、
+/// 言語だけを足す。要素の言語が漢字の字形を選ぶ道（`ElemRef::attrs`）は、根の要素にも通る。
+fn root_language_attrs(tag: &str) -> Vec<(String, String)> {
+    parse_attrs(tag)
+        .into_iter()
+        .filter(|(name, _)| name == "lang" || name == "xml:lang")
+        .collect()
+}
+
 /// Parse all attributes out of a raw tag body (capped).
 pub(crate) fn parse_attrs(tag: &str) -> Vec<(String, String)> {
     let mut attrs = Vec::new();
@@ -2802,6 +2810,10 @@ pub(crate) fn parse_chapter_inner(
                     1,
                     1,
                 );
+                let language = root_language_attrs(tag);
+                if !language.is_empty() {
+                    root.set_attrs(language);
+                }
                 // 根の値が今の根と同じなら何もしない（同じ `<html>` を繰り返しても行は増えない）。
                 // 比べるのは `ElemRef` の `PartialEq` で、レイアウトが読む欄（関係の一覧を含む）の全部。
                 if elems.get(stack[0].id) != &root {

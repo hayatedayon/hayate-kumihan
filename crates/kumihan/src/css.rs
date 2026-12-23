@@ -1124,6 +1124,10 @@ fn east_asian_font_features(value: &str) -> Vec<(&'static str, u32)> {
 pub struct ComputedStyle {
     /// Absolute font size in px.
     pub font_size: f32,
+    /// 要素の言語（`xml:lang`・`lang`）が決めた漢字の字形の地域。CSS のプロパティではない。
+    /// 親から引き継ぎ、字形の地域を決めない言語（`en` など）や空の `lang` は外側の値のままにする。
+    /// `all` でも消えない。`None` は、本の言語・設定の既定・OS の順に決める。
+    pub(crate) han: Option<crate::font_order::HanForm>,
     /// First family from `font-family`, if set (generic names kept).
     pub font_family: Option<String>,
     pub font_weight: u16,
@@ -1416,6 +1420,7 @@ impl Default for ComputedStyle {
     fn default() -> Self {
         Self {
             font_size: 16.0,
+            han: None,
             font_family: None,
             font_weight: 400,
             italic: false,
@@ -2630,6 +2635,11 @@ impl StyleSheet {
         let ctx = &ctx_owned;
         let mut style = inherit_from_parent(parent);
         style.custom_properties = custom;
+        if pseudo.is_none() {
+            if let Some(han) = path.last().and_then(|e| element_han_form(e)) {
+                style.han = Some(han);
+            }
+        }
         let parent_font = if is_root {
             ctx.root_font_size
         } else {
@@ -2767,6 +2777,7 @@ fn apply_declaration(style: &mut ComputedStyle, prop: &str, v: &str, env: &DeclE
 fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
     ComputedStyle {
         font_size: parent.font_size,
+        han: parent.han,
         font_family: parent.font_family.clone(),
         font_weight: parent.font_weight,
         italic: parent.italic,
@@ -4690,8 +4701,10 @@ fn apply_all_declaration(
     // non-inherited paint/box properties.
     let keep_custom = style.custom_properties.clone();
     let keep_font = style.font_size;
+    let keep_han = style.han;
     *style = ComputedStyle {
         font_size: keep_font,
+        han: keep_han,
         custom_properties: keep_custom,
         ..ComputedStyle::default()
     };
@@ -5392,6 +5405,17 @@ fn parse_compound(s: &str) -> Option<Compound> {
         }
     }
     Some(compound)
+}
+
+/// 要素自身の `xml:lang`（なければ `lang`）の値。祖先は見ない。属性が無ければ `None`。
+/// 空の値は「言語を示さない」を表すので、空のまま返す。
+fn own_lang_attr(elem: &ElemRef) -> Option<&str> {
+    attr_value(elem, "xml:lang").or_else(|| attr_value(elem, "lang"))
+}
+
+/// 要素自身の言語が決める漢字の字形の地域。決めない言語や空の値は `None`（外側の要素のまま）。
+fn element_han_form(elem: &ElemRef) -> Option<crate::font_order::HanForm> {
+    crate::font_order::HanForm::of_language(own_lang_attr(elem)?)
 }
 
 fn attr_value<'a>(elem: &'a ElemRef, name: &str) -> Option<&'a str> {

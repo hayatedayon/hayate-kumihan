@@ -808,6 +808,34 @@ mod tests {
         }
     }
 
+    /// A `lang` inside a chapter changes how the chapter looks, and the chapter text is in the key of
+    /// the book, so the key changes with it (the version of the cache does not have to).
+    #[test]
+    fn a_language_inside_a_chapter_changes_the_key_of_the_book() {
+        let book = |xhtml: &str| {
+            let mut book = Book::default();
+            book.chapters.push(crate::book::Chapter {
+                href: "c.xhtml".into(),
+                xhtml: xhtml.into(),
+                ..Default::default()
+            });
+            book_cache_key(&book)
+        };
+        let plain = book("<html><body><p>字</p></body></html>");
+        for xhtml in [
+            "<html lang=\"ko\"><body><p>字</p></body></html>",
+            "<html><body lang=\"ko\"><p>字</p></body></html>",
+            "<html><body><p lang=\"ko\">字</p></body></html>",
+            "<html><body><p><span xml:lang=\"zh-TW\">字</span></p></body></html>",
+        ] {
+            assert_ne!(book(xhtml), plain, "{xhtml}");
+        }
+        assert_ne!(
+            book("<html><body><p lang=\"ko\">字</p></body></html>"),
+            book("<html><body><p lang=\"ja\">字</p></body></html>")
+        );
+    }
+
     /// The five forms of Han characters give five keys, all different from each other and from
     /// the key of a language that decides none, for the settings and for the book alike.
     #[test]

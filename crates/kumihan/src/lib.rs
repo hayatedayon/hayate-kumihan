@@ -499,8 +499,13 @@ pub struct LayoutSettings {
     /// turned off (`system_fonts(false)`), so set this field there to get
     /// anything but Japanese.
     ///
-    /// The `lang` attributes inside a chapter, `<html lang>` included, are not
-    /// read yet.
+    /// The `lang` and `xml:lang` attributes inside a chapter, `<html lang>`
+    /// included, decide the form for the text of that element and win over
+    /// all of the above; a value that decides no form, such as `en`, or an
+    /// empty one, leaves it to the enclosing element.
+    /// A language on an element inside `<ruby>` (`rb`, `rt`, or an element in
+    /// them) is not read: the ruby is laid out in the language of `<ruby>` and
+    /// of the elements outside it.
     ///
     /// The cache key holds the form this field decides, not the tag: `zh-CN`
     /// and `zh-Hans` share a key, and a value that decides no form is the same
