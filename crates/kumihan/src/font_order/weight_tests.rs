@@ -296,7 +296,7 @@ fn a_regular_request_uses_a_bold_only_family_of_the_table_before_later_stages_an
         "漢",
     );
     assert_eq!(o[0], "Noto Sans CJK KR/700", "{o:?}");
-    // 段の中では、ちょうどの面が近い面より先（香港の 2 段目が 400 を持てば、1 段目の太字より先）。
+    // 通常を求めたとき、太字の面しか無い家族は段の最後（香港の 2 段目が 400 を持てば、1 段目の太字より先）。
     let mut db = database();
     add_face(
         &mut db,
@@ -645,4 +645,71 @@ fn a_monospace_request_breaks_a_tie_in_favour_of_the_monospace_family() {
         db.push_face_info(info);
     }
     assert_eq!(monospace_order(&db, 500)[0], "Noto Sans Mono/400");
+}
+
+#[test]
+fn a_regular_request_also_keeps_the_family_of_the_table_before_an_exact_weight() {
+    // 漢字とかなが混ざる簡体字の語。先の家族（YaHei UI）が 290・400、後ろの家族（Yu Gothic）が 300・500
+    // を持っていても、300・500 は先の家族の近い太さになり、400 と同じ家族のままになる。
+    let mut db = database();
+    for (family, weight) in [
+        ("Microsoft YaHei UI", 290),
+        ("Yu Gothic", 300),
+        ("Yu Gothic", 500),
+    ] {
+        add_face(
+            &mut db,
+            family,
+            weight,
+            Stretch::Normal,
+            Style::Normal,
+            false,
+        );
+    }
+    for (weight, first) in [(300, 290), (500, 400)] {
+        let o = order(
+            &db,
+            Os::Windows,
+            HanForm::Sc,
+            "Nosuch",
+            weight,
+            &[Script::Han, Script::Hiragana],
+            "漢か",
+        );
+        assert_eq!(
+            o[0],
+            format!("Microsoft YaHei UI/{first}"),
+            "{weight} {o:?}"
+        );
+    }
+}
+
+#[test]
+fn the_first_family_of_the_table_wins_over_an_exact_weight_of_a_later_one() {
+    // 香港の 1 段目が 600 だけ、2 段目が 700 だけのとき、700 を求めても、先の家族の近い太さを使う。
+    let mut db = database();
+    for (family, weight) in [("MingLiU_HKSCS", 600), ("Microsoft JhengHei UI", 700)] {
+        add_face(
+            &mut db,
+            family,
+            weight,
+            Stretch::Normal,
+            Style::Normal,
+            false,
+        );
+    }
+    let o = order(
+        &db,
+        Os::Windows,
+        HanForm::Hk,
+        "Nosuch",
+        700,
+        &[Script::Han],
+        "漢",
+    );
+    assert_eq!(
+        o[..2],
+        ["MingLiU_HKSCS/600", "Microsoft JhengHei UI/700"],
+        "{o:?}"
+    );
 }

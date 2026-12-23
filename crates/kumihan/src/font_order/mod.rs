@@ -11,10 +11,13 @@
 //!
 //! 太字（600 以上）を求めたときだけ、面の太さが 600 の線の同じ側か違う側かで扱いを分ける。600 未満を求めたときは、
 //! どの太さの面も同じ側として扱い、太字の面しか持たない家族でも、その面を使う（消える強調が無いため）。
-//! 太さちょうどの面（可変の軸が含む面を含む）を、指定の家族・文字種の表・共通の表の順に、段ごとに全部の家族で
-//! 試してから、近い面（`css_weight_rank`。幅 → 斜体 → 太さの順）を足す。指定の家族の近い面は、同じ側のものだけを
-//! 先頭に置き、違う側（太字を求めて細い面しか無い）は、表の家族に任せる。表の近い面も同じ側を先に足し、違う側は、
-//! 全部の段のあと（総当たりの前。指定の家族の違う側の面が先）に回す。合成の太字は無い（合成があるのは斜体だけ）ので、太字がどこにも無い機械では細い面になる。
+//! 2 と 3 は、それぞれの段の中で、求めた太さと同じ側の面を持つ家族を表の順にたどり、600 未満を求めたときに
+//! 太字の面しか無い家族は、その段の最後に置く。家族ごとに足すのは、太さちょうどの面（可変の軸が含む面を含む）が
+//! あればそれ、無ければ同じ側の近い面（`css_weight_rank`。幅 → 斜体 → 太さの順）。先の家族の近い太さは、
+//! 後ろの家族のちょうどの太さより先になる（CSS と同じく、家族を先に決めて、その中で太さを選ぶ）。
+//! 指定の家族の近い面は、同じ側のものだけを先頭に置き、違う側（太字を求めて細い面しか無い）は、表の家族に任せる。
+//! 表の違う側の面は、全部の段のあと（総当たりの前。指定の家族の違う側の面が先）に回す。
+//! 合成の太字は無い（合成があるのは斜体だけ）ので、太字がどこにも無い機械では細い面になる。
 //! 4 の総当たりは、地域を見ずに太さの近い順に並べる。表の家族がどれも入っていない機械では、地域の違う漢字になる
 //! ことがあり、これは残る制限である。
 //!
@@ -302,6 +305,8 @@ struct Matches {
 struct Near {
     same: Vec<ID>,
     other: Vec<ID>,
+    /// 600 未満を求めたのに、`same` が太字の面だけ（軽い面を持たない家族）。
+    bold_only: bool,
 }
 
 /// 先頭の並びの覚え。漢字の字体の地域に依る組は地域ごとに 1 つ（`by_form`、添字は `HanForm::index`）、
@@ -726,7 +731,8 @@ pub(crate) fn candidates_cached(
         }
     }
 
-    // 文字種ごとの表と、共通の表。段ごとに、太さちょうどの面を全部の家族で足してから、近い面を足す。
+    // 文字種ごとの表と、共通の表。段ごとに、求めた太さと同じ側の面を持つ家族を表の順にたどる。600 未満を
+    // 求めたときに太字の面しか無い家族は、その段の最後に置く。
     // `AFTER_COMMON` より後ろの文字種は、共通の表の後ろで引く（それも 1 つの段）。
     let split = scripts
         .iter()
@@ -734,33 +740,33 @@ pub(crate) fn candidates_cached(
         .unwrap_or(scripts.len());
     let (early, late) = scripts.split_at(split);
     let late = late.get(1..).unwrap_or(&[]);
+    // 家族ごとに、ちょうどの面があればそれを（同じ家族の別の太さは足さない）、無ければ同じ側の近い面を足す。
+    // 違う側の面（太字を求めたときの細い面）は、全部の段のあと（総当たりの前）に回す。段の中に置くと、
+    // 太字を求めたのに、その段の細い面があとの段の太字の面（括弧など、2 つの段が共に持つ字）より先に選ばれ、
+    // 強調が消えるため。段に太字の面があっても落とさない（太字の家族が持たない字は、総当たりより先に、
+    // 表の家族の細い面で出す）。
     let mut stage = |out: &mut Vec<Vec<ID>>, deferred: &mut Vec<Vec<ID>>, families: &[&str]| {
+        let mut bold_only: Vec<Vec<ID>> = Vec::new();
         for family in families {
-            let found = first
+            let exact = first
                 .entry((*family).to_string())
                 .or_insert_with(|| faces_with_family(db, keys, family));
-            if !found.is_empty() {
-                out.push(found.clone());
-            }
-        }
-        // 近い面。同じ側の面をこの段に置き、違う側の面（太字を求めたときの細い面）は、全部の段のあと
-        // （総当たりの前）に回す。段の中に置くと、太字を求めたのに、その段の細い面があとの段の太字の面
-        // （括弧など、2 つの段が共に持つ字）より先に選ばれ、強調が消えるため。段に太字の面があっても
-        // 落とさない（太字の家族が持たない字は、総当たりより先に、表の家族の細い面で出す）。
-        // ちょうどの面がある家族は、その面だけを使う（同じ家族の別の太さを足さない）。
-        for family in families {
-            if first.get(*family).is_some_and(|exact| !exact.is_empty()) {
+            if !exact.is_empty() {
+                out.push(exact.clone());
                 continue;
             }
             let found = near
                 .entry((*family).to_string())
                 .or_insert_with(|| near_faces(db, keys, request, family));
-            if !found.same.is_empty() {
+            if found.bold_only {
+                bold_only.push(found.same.clone());
+            } else if !found.same.is_empty() {
                 out.push(found.same.clone());
             } else if !found.other.is_empty() {
                 deferred.push(found.other.clone());
             }
         }
+        out.append(&mut bold_only);
     };
     let mut deferred: Vec<Vec<ID>> = Vec::new();
     let early_families: Vec<&str> = early
@@ -818,7 +824,10 @@ fn near_faces(db: &Database, keys: &[MatchKey], request: &Request<'_>, family: &
     });
     let (same, other): (Vec<&MatchKey>, Vec<&MatchKey>) =
         near.into_iter().partition(|key| key.same_side(desired));
+    let bold_only =
+        desired < BOLD_LINE && !same.is_empty() && same.iter().all(|key| key.range.0 >= BOLD_LINE);
     Near {
+        bold_only,
         same: same.into_iter().map(|key| key.id).collect(),
         other: other.into_iter().map(|key| key.id).collect(),
     }
