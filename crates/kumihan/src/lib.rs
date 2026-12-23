@@ -142,6 +142,8 @@ macro_rules! cfg_xml {
 mod aozora;
 pub mod assist;
 #[cfg(test)]
+mod attribute_tests;
+#[cfg(test)]
 mod blank_line_tests;
 pub mod book;
 #[cfg(test)]

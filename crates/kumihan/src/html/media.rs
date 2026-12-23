@@ -50,9 +50,13 @@ pub(crate) fn srcset_pick(srcset: &str) -> Option<String> {
 /// subscripts and `√` for roots. This is deliberately not a
 /// math typesetter (see README).
 pub(crate) fn mathml_to_text(markup: &str) -> String {
-    if let Some(alt) = tag_attr(markup, "alttext") {
+    // `alttext` は `math` の開きタグのものだけを読む。引用符の中の `>` はタグの終わりにしない。
+    let root_end = tag_end(markup)
+        .or_else(|| markup.find('>'))
+        .unwrap_or(markup.len());
+    if let Some(alt) = tag_attr(&markup[..root_end], "alttext") {
         if !alt.trim().is_empty() {
-            return alt;
+            return alt.into_owned();
         }
     }
     let mut out = String::new();
@@ -135,12 +139,16 @@ pub(crate) fn mathml_to_text(markup: &str) -> String {
         match name.as_str() {
             "msqrt" | "mroot" => out.push_str("√("),
             "mfenced" => {
-                let open = tag_attr(tag, "open").unwrap_or_else(|| "(".to_string());
-                close_text = tag_attr(tag, "close").unwrap_or_else(|| match open.as_str() {
-                    "[" => "]".to_string(),
-                    "{" => "}".to_string(),
-                    _ => ")".to_string(),
-                });
+                let open =
+                    tag_attr(tag, "open").map_or_else(|| "(".to_string(), |v| v.into_owned());
+                close_text = tag_attr(tag, "close").map_or_else(
+                    || match open.as_str() {
+                        "[" => "]".to_string(),
+                        "{" => "}".to_string(),
+                        _ => ")".to_string(),
+                    },
+                    |v| v.into_owned(),
+                );
                 out.push_str(&open);
             }
             "mtable" => out.push('['),

@@ -19,10 +19,10 @@ crafted 16	blocks=1 path_total=2 plain=14695981039346656037 anchors=0 anchors_ha
 crafted 17	blocks=1 path_total=2 plain=12638190499090526629 anchors=0 anchors_hash=a8c7f832281a39c5 tails_hash=caff2cf539511392 inline_tails_hash=105ffc56b1534087
 crafted 18	blocks=1 path_total=2 plain=12638187200555641996 anchors=0 anchors_hash=a8c7f832281a39c5 tails_hash=caff2cf539511392 inline_tails_hash=105ffc56b1534087
 crafted 19	blocks=1 path_total=3 plain=16654208175385433931 anchors=0 anchors_hash=a8c7f832281a39c5 tails_hash=71884565b9ecee84 inline_tails_hash=df74c67321fa588d
-crafted 20	blocks=1 path_total=2 plain=11958062236918019274 anchors=0 anchors_hash=a8c7f832281a39c5 tails_hash=caff2cf539511392 inline_tails_hash=5026337c004d0187
+crafted 20	blocks=1 path_total=2 plain=11958062236918019274 anchors=0 anchors_hash=a8c7f832281a39c5 tails_hash=caff2cf539511392 inline_tails_hash=33ad7773b7350a4a
 crafted 21	blocks=1 path_total=2 plain=12638187200555641996 anchors=0 anchors_hash=a8c7f832281a39c5 tails_hash=caff2cf539511392 inline_tails_hash=105ffc56b1534087
 crafted 22	blocks=0 path_total=0 plain=14695981039346656037 anchors=0 anchors_hash=a8c7f832281a39c5 tails_hash=cbf29ce484222325 inline_tails_hash=cbf29ce484222325
-crafted 23	blocks=1 path_total=2 plain=11804447107002025237 anchors=0 anchors_hash=a8c7f832281a39c5 tails_hash=caff2cf539511392 inline_tails_hash=e797295220c4b7e0
+crafted 23	blocks=1 path_total=2 plain=11804447107002025237 anchors=0 anchors_hash=a8c7f832281a39c5 tails_hash=caff2cf539511392 inline_tails_hash=4849427319e56595
 crafted 24	blocks=0 path_total=0 plain=14695981039346656037 anchors=0 anchors_hash=a8c7f832281a39c5 tails_hash=cbf29ce484222325 inline_tails_hash=cbf29ce484222325
 crafted 25	blocks=0 path_total=0 plain=14695981039346656037 anchors=0 anchors_hash=a8c7f832281a39c5 tails_hash=cbf29ce484222325 inline_tails_hash=cbf29ce484222325
 crafted 26	blocks=1 path_total=2 plain=12638189399578898418 anchors=0 anchors_hash=a8c7f832281a39c5 tails_hash=caff2cf539511392 inline_tails_hash=105ffc56b1534087

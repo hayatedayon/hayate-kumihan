@@ -4,6 +4,8 @@ use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use std::borrow::Cow;
+
 use super::*;
 use crate::book::*;
 use crate::location::CharOffset;
@@ -222,17 +224,18 @@ pub(crate) fn parse_chapter_inner(
         if name.is_empty() {
             continue;
         }
+        let attrs = ElemAttrs::read(tag);
         if name == "html" {
             // The root element keeps its place at the bottom of the stack; only its attributes
             // (`class`, `id`, `style`) are read, for the rules that match it.
             if !closing && opts.build_blocks && html_rebuild_rows_left > 0 {
                 let mut root = ElemRef::new("html");
                 root.set_own(
-                    interner.opt(tag_attr(tag, "class")),
-                    tag_attr(tag, "id").map(Tag::from),
+                    interner.opt(attrs.class()),
+                    attrs.id().map(|v| Tag::from(v.as_ref())),
                     OwnData {
-                        style: tag_attr(tag, "style"),
-                        epub_type: tag_attr(tag, "epub:type"),
+                        style: attrs.style(),
+                        epub_type: attrs.epub_type().map(Cow::into_owned),
                         href: None,
                     },
                     1,
@@ -296,7 +299,7 @@ pub(crate) fn parse_chapter_inner(
             Some(s)
         };
         if opts.build_semantics && !closing && semantic_marks.len() < MAX_ANCHORS {
-            if let Some(epub_type) = tag_attr(tag, "epub:type") {
+            if let Some(epub_type) = attrs.epub_type() {
                 let types: Vec<String> = epub_type
                     .split_whitespace()
                     .take(16)
@@ -311,7 +314,7 @@ pub(crate) fn parse_chapter_inner(
                     semantic_marks.push((
                         types,
                         name.clone(),
-                        tag_attr(tag, "id"),
+                        attrs.id().map(Cow::into_owned),
                         block_idx,
                         inline_idx,
                     ));
@@ -319,7 +322,7 @@ pub(crate) fn parse_chapter_inner(
             }
         }
         if !closing && anchor_marks.len() < MAX_ANCHORS {
-            if let Some(id) = tag_attr(tag, "id") {
+            if let Some(id) = attrs.id().map(Cow::into_owned) {
                 if BLOCK_TAGS.contains(&name.as_str()) {
                     // The id is on the block being opened; the pending
                     // inlines still belong to the previous block, which
@@ -389,11 +392,11 @@ pub(crate) fn parse_chapter_inner(
                     let mut svg = tree_elem(cur_seq);
                     svg.tag = interner.tag("svg");
                     svg.set_own(
-                        interner.opt(tag_attr(tag, "class")),
-                        tag_attr(tag, "id").map(Tag::from),
+                        interner.opt(attrs.class()),
+                        attrs.id().map(|v| Tag::from(v.as_ref())),
                         OwnData {
-                            style: tag_attr(tag, "style"),
-                            epub_type: tag_attr(tag, "epub:type"),
+                            style: attrs.style(),
+                            epub_type: attrs.epub_type().map(Cow::into_owned),
                             href: None,
                         },
                         1,
@@ -414,19 +417,15 @@ pub(crate) fn parse_chapter_inner(
             let mut e = tree_elem(cur_seq);
             e.tag = interner.tag(&name);
             e.set_own(
-                interner.opt(tag_attr(tag, "class")),
-                tag_attr(tag, "id").map(Tag::from),
+                interner.opt(attrs.class()),
+                attrs.id().map(|v| Tag::from(v.as_ref())),
                 OwnData {
-                    style: tag_attr(tag, "style"),
-                    epub_type: tag_attr(tag, "epub:type"),
-                    href: if name == "a" {
-                        tag_attr(tag, "href").map(|h| decode_entities(&h))
-                    } else {
-                        None
-                    },
+                    style: attrs.style(),
+                    epub_type: attrs.epub_type().map(Cow::into_owned),
+                    href: if name == "a" { attrs.href() } else { None },
                 },
-                span_attr(tag, "colspan"),
-                span_attr(tag, "rowspan"),
+                attrs.colspan(),
+                attrs.rowspan(),
             );
             e
         } else {
@@ -572,7 +571,7 @@ pub(crate) fn parse_chapter_inner(
                     if media_ok && type_ok {
                         picture_source = tag_attr(tag, "srcset")
                             .and_then(|set| srcset_pick(&set))
-                            .or_else(|| tag_attr(tag, "src"));
+                            .or_else(|| tag_attr(tag, "src").map(Cow::into_owned));
                     }
                 }
             }
@@ -581,9 +580,11 @@ pub(crate) fn parse_chapter_inner(
                     if let Some(src) = picture_source
                         .take()
                         .or_else(|| tag_attr(tag, "srcset").and_then(|set| srcset_pick(&set)))
-                        .or_else(|| tag_attr(tag, "src"))
-                        .or_else(|| tag_attr(tag, "xlink:href"))
-                        .or_else(|| tag_attr(tag, "href"))
+                        .or_else(|| tag_attr(tag, "src").map(Cow::into_owned))
+                        .or_else(|| tag_attr(tag, "xlink:href").map(Cow::into_owned))
+                        .or_else(|| tag_attr(tag, "href").map(Cow::into_owned))
+                        // 読み込みを遅らせる書き方の画像。ほかの行き先が無いときだけ引く。
+                        .or_else(|| tag_attr(tag, "data-src").map(Cow::into_owned))
                     {
                         let mut ctx = context(&elems, &stack, chapter_href);
                         if opts.build_blocks {
@@ -596,7 +597,7 @@ pub(crate) fn parse_chapter_inner(
                                 String::new()
                             },
                             alt: if opts.build_blocks {
-                                tag_attr(tag, "alt").unwrap_or_default()
+                                tag_attr(tag, "alt").unwrap_or_default().into_owned()
                             } else {
                                 String::new()
                             },
@@ -639,7 +640,9 @@ pub(crate) fn parse_chapter_inner(
                 if alone {
                     // The element's own `id` points at its block, not at the
                     // blank text before it.
-                    if let (Some(id), Some(mark)) = (tag_attr(tag, "id"), anchor_marks.last_mut()) {
+                    if let (Some(id), Some(mark)) =
+                        (attrs.id().map(Cow::into_owned), anchor_marks.last_mut())
+                    {
                         if mark.0 == id {
                             *mark = (id, blocks.len(), 0);
                         }
@@ -648,7 +651,7 @@ pub(crate) fn parse_chapter_inner(
                     flush(
                         &mut blocks,
                         "hr",
-                        &tag_attr(tag, "class"),
+                        &attrs.class().map(Cow::into_owned),
                         rule_elem,
                         &mut current,
                     );
@@ -699,7 +702,7 @@ pub(crate) fn parse_chapter_inner(
                             String::new()
                         },
                         alt: if opts.build_blocks {
-                            tag_attr(tag, "aria-label").unwrap_or_default()
+                            tag_attr(tag, "aria-label").unwrap_or_default().into_owned()
                         } else {
                             String::new()
                         },
@@ -724,7 +727,7 @@ pub(crate) fn parse_chapter_inner(
                                 ctx.elem = add_row(&mut elems, elem.clone(), ctx.elem);
                             }
                             current.push(Inline::Text {
-                                text: value,
+                                text: value.into_owned(),
                                 ctx,
                                 char_offset: 0,
                             });
@@ -762,7 +765,7 @@ pub(crate) fn parse_chapter_inner(
                         cur_elem = stack.last().map_or(html_row, |o| o.id);
                     } else {
                         cur_tag = name.clone();
-                        cur_class = tag_attr(tag, "class");
+                        cur_class = attrs.class().map(Cow::into_owned);
                         cur_elem = stack.last().map_or(html_row, |o| o.id);
                     }
                 }

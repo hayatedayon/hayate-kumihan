@@ -1,7 +1,8 @@
 //! タグ・属性・コメント・実体参照を文字の並びから読む。
 
+use std::borrow::Cow;
+
 use super::*;
-use crate::book::truncate_to_char_boundary;
 
 pub(crate) fn decode_entities(s: &str) -> String {
     // Only the five predefined entities and numeric references
@@ -49,40 +50,217 @@ pub(crate) fn decode_entities(s: &str) -> String {
     out
 }
 
-/// Parse a `colspan`/`rowspan` attribute (1 when absent/invalid).
-pub(crate) fn span_attr(tag: &str, name: &str) -> usize {
-    tag_attr(tag, name)
-        .and_then(|v| v.trim().parse::<usize>().ok())
+/// タグの中身（`<` と `>` を除いた字。`<` が付いていてもよい）の属性を、前から順に読む。
+/// 名前と、引用符を除いた値を、実体参照を戻さずに借りて返す（[`Attr`]）。値の無い属性の値は空。
+///
+/// 区切りの規則: 名前の前後と `=` の前後の空白（改行・タブを含む）は読み飛ばし、値は `"` か `'` で
+/// 囲むか、引用符が無ければ次の空白までにする（HTML の決まり）。ただし、引用符の無い値がタグの
+/// 終わりまで続いて `/` で終わるときは、その `/` はタグを閉じる印で、値に入れない。閉じない引用符の値はタグの
+/// 終わりまでにする（本文の読みはタグを最初の `>` で切るので、値の中の `>` でこうなる）。
+pub(crate) struct Attrs<'a> {
+    tag: &'a str,
+    pos: usize,
+}
+
+/// 属性 1 つ。
+pub(crate) struct Attr<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) value: &'a str,
+    /// [`tag_attr`] などが読む値があるか。値の無い属性、`=` の後に何も無い属性、引用符が閉じて
+    /// いない属性では偽（要素の木の属性の並びには、これらも入る）。
+    pub(crate) usable: bool,
+}
+
+/// [`Attrs`] を作る。先頭の要素の名前は、属性として返さない。
+pub(crate) fn attributes(tag: &str) -> Attrs<'_> {
+    let name = tag.trim_start_matches(['<', '/']);
+    let end = name.find(|c| !is_name_char(c)).unwrap_or(name.len());
+    Attrs {
+        tag,
+        pos: tag.len() - name.len() + end,
+    }
+}
+
+impl<'a> Attrs<'a> {
+    fn skip_while(&mut self, f: impl Fn(u8) -> bool) {
+        let bytes = self.tag.as_bytes();
+        while self.pos < bytes.len() && f(bytes[self.pos]) {
+            self.pos += 1;
+        }
+    }
+}
+
+impl<'a> Iterator for Attrs<'a> {
+    type Item = Attr<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let tag = self.tag;
+        let bytes = tag.as_bytes();
+        loop {
+            self.skip_while(|b| b.is_ascii_whitespace() || b == b'/');
+            if self.pos >= bytes.len() {
+                return None;
+            }
+            let start = self.pos;
+            self.skip_while(|b| !b.is_ascii_whitespace() && b != b'=' && b != b'/');
+            if start == self.pos {
+                // 名前の無い `=` は読み飛ばす。
+                self.pos += 1;
+                continue;
+            }
+            let name = &tag[start..self.pos];
+            self.skip_while(|b| b.is_ascii_whitespace());
+            let attr = |value, usable| {
+                Some(Attr {
+                    name,
+                    value,
+                    usable,
+                })
+            };
+            if bytes.get(self.pos) != Some(&b'=') {
+                return attr("", false);
+            }
+            self.pos += 1;
+            self.skip_while(|b| b.is_ascii_whitespace());
+            return match bytes.get(self.pos) {
+                Some(&quote @ (b'"' | b'\'')) => {
+                    let from = self.pos + 1;
+                    let Some(len) = tag[from..].find(char::from(quote)) else {
+                        self.pos = bytes.len();
+                        return attr(&tag[from..], false);
+                    };
+                    self.pos = from + len + 1;
+                    attr(&tag[from..from + len], true)
+                }
+                _ => {
+                    let from = self.pos;
+                    self.skip_while(|b| !b.is_ascii_whitespace());
+                    let mut value = &tag[from..self.pos];
+                    if self.pos == bytes.len() {
+                        value = value.strip_suffix('/').unwrap_or(value);
+                    }
+                    attr(value, !value.is_empty())
+                }
+            };
+        }
+    }
+}
+
+/// [`Attrs`] が返した値を、上限の長さに切って、実体参照を 1 回だけ戻す。実体参照が無ければ借りる。
+pub(crate) fn attr_value(raw: &str) -> Cow<'_, str> {
+    let raw = &raw[..raw.floor_char_boundary(MAX_ATTR_VALUE_BYTES)];
+    if raw.contains('&') {
+        Cow::Owned(decode_entities(raw))
+    } else {
+        Cow::Borrowed(raw)
+    }
+}
+
+/// Read an attribute value out of a raw tag body like `img src="a.png"`.
+/// The name must match as a whole (ASCII case is ignored), and the first
+/// attribute of that name wins. An attribute with no value, or whose quote is
+/// not closed, is not read.
+pub(crate) fn tag_attr<'a>(tag: &'a str, name: &str) -> Option<Cow<'a, str>> {
+    attributes(tag)
+        .find(|a| a.usable && a.name.eq_ignore_ascii_case(name))
+        .map(|a| attr_value(a.value))
+}
+
+/// 本文の要素が読む属性を、タグを 1 回だけ読んで集めたもの。値は戻す前の字。
+#[derive(Default)]
+pub(super) struct ElemAttrs<'a> {
+    class: Option<&'a str>,
+    id: Option<&'a str>,
+    xml_id: Option<&'a str>,
+    style: Option<&'a str>,
+    epub_type: Option<&'a str>,
+    href: Option<&'a str>,
+    xlink_href: Option<&'a str>,
+    colspan: Option<&'a str>,
+    rowspan: Option<&'a str>,
+}
+
+impl<'a> ElemAttrs<'a> {
+    pub(super) fn read(tag: &'a str) -> Self {
+        let mut out = ElemAttrs::default();
+        for Attr { name, value, .. } in attributes(tag).filter(|a| a.usable) {
+            let slot = if name.eq_ignore_ascii_case("class") {
+                &mut out.class
+            } else if name.eq_ignore_ascii_case("id") {
+                &mut out.id
+            } else if name.eq_ignore_ascii_case("xml:id") {
+                &mut out.xml_id
+            } else if name.eq_ignore_ascii_case("style") {
+                &mut out.style
+            } else if name.eq_ignore_ascii_case("epub:type") {
+                &mut out.epub_type
+            } else if name.eq_ignore_ascii_case("href") {
+                &mut out.href
+            } else if name.eq_ignore_ascii_case("xlink:href") {
+                &mut out.xlink_href
+            } else if name.eq_ignore_ascii_case("colspan") {
+                &mut out.colspan
+            } else if name.eq_ignore_ascii_case("rowspan") {
+                &mut out.rowspan
+            } else {
+                continue;
+            };
+            slot.get_or_insert(value);
+        }
+        out
+    }
+
+    pub(super) fn class(&self) -> Option<Cow<'a, str>> {
+        self.class.map(attr_value)
+    }
+
+    /// `id`。無ければ `xml:id`。
+    pub(super) fn id(&self) -> Option<Cow<'a, str>> {
+        self.id.or(self.xml_id).map(attr_value)
+    }
+
+    pub(super) fn style(&self) -> Option<String> {
+        self.style.map(|v| attr_value(v).into_owned())
+    }
+
+    pub(super) fn epub_type(&self) -> Option<Cow<'a, str>> {
+        self.epub_type.map(attr_value)
+    }
+
+    /// リンクの行き先。`href`、無ければ SVG の `xlink:href`。
+    pub(super) fn href(&self) -> Option<String> {
+        self.href
+            .or(self.xlink_href)
+            .map(|v| attr_value(v).into_owned())
+    }
+
+    pub(super) fn colspan(&self) -> usize {
+        span_value(self.colspan)
+    }
+
+    pub(super) fn rowspan(&self) -> usize {
+        span_value(self.rowspan)
+    }
+}
+
+/// Parse a `colspan`/`rowspan` value (1 when absent/invalid).
+fn span_value(raw: Option<&str>) -> usize {
+    raw.and_then(|v| attr_value(v).trim().parse::<usize>().ok())
         .filter(|n| *n >= 1)
         .unwrap_or(1)
         .min(64)
 }
 
-/// Read an attribute value out of a raw tag body like `img src="a.png"`.
-pub(crate) fn tag_attr(tag: &str, name: &str) -> Option<String> {
-    for quote in ['"', '\''] {
-        let pat = format!("{name}={quote}");
-        if let Some(pos) = tag.find(&pat) {
-            let rest = &tag[pos + pat.len()..];
-            if let Some(end) = rest.find(quote) {
-                let mut value = &rest[..end];
-                if value.len() > MAX_ATTR_VALUE_BYTES {
-                    value = &value[..value.floor_char_boundary(MAX_ATTR_VALUE_BYTES)];
-                }
-                return Some(decode_entities(value));
-            }
-        }
-    }
-    None
-}
-
 /// タグの中身の先頭の名前（接頭辞を含む。閉じタグの `/` は飛ばす）。大文字・小文字はそのまま。
 pub(super) fn qname_slice(tag: &str) -> &str {
     let name = tag.trim_start_matches('/');
-    let end = name
-        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.')))
-        .unwrap_or(name.len());
+    let end = name.find(|c| !is_name_char(c)).unwrap_or(name.len());
     &name[..end]
+}
+
+/// 要素の名前に使う字。名前の終わりは、要素を見分ける所と属性を読む所で同じにする。
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.')
 }
 
 /// 名前の接頭辞（最初の `:` まで）を除いた部分。大文字・小文字はそのまま。
@@ -98,7 +276,7 @@ pub(crate) fn tag_qname(tag: &str) -> (Option<String>, String) {
     let qname: String = tag
         .trim_start_matches('/')
         .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+        .take_while(|&c| is_name_char(c))
         .collect::<String>()
         .to_ascii_lowercase();
     match qname.split_once(':') {
@@ -219,63 +397,15 @@ pub(super) fn root_language_attrs(tag: &str) -> Vec<(String, String)> {
 
 /// Parse all attributes out of a raw tag body (capped).
 pub(crate) fn parse_attrs(tag: &str) -> Vec<(String, String)> {
-    let mut attrs = Vec::new();
-    let bytes = tag.as_bytes();
-    let mut i = 0usize;
-    // Skip the tag name.
-    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
-        i += 1;
-    }
-    while i < bytes.len() && attrs.len() < 32 {
-        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let start = i;
-        while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'='
-            && bytes[i] != b'/'
-        {
-            i += 1;
-        }
-        if start == i {
-            i += 1;
-            continue;
-        }
-        let name = tag[start..i].to_ascii_lowercase();
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let mut value = String::new();
-        if i < bytes.len() && bytes[i] == b'=' {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                let quote = bytes[i];
-                i += 1;
-                let vstart = i;
-                while i < bytes.len() && bytes[i] != quote {
-                    i += 1;
-                }
-                value = tag[vstart..i.min(tag.len())].to_string();
-                i = (i + 1).min(bytes.len());
-            } else {
-                let vstart = i;
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
-                    i += 1;
-                }
-                value = tag[vstart..i].to_string();
-            }
-        }
-        truncate_to_char_boundary(&mut value, MAX_ATTR_VALUE_BYTES);
-        attrs.push((name, decode_entities(&value)));
-    }
-    attrs
+    attributes(tag)
+        .take(32)
+        .map(|a| {
+            (
+                a.name.to_ascii_lowercase(),
+                attr_value(a.value).into_owned(),
+            )
+        })
+        .collect()
 }
 
 /// `xmlns` / `xmlns:prefix` declarations in an attribute list
@@ -293,4 +423,49 @@ pub(crate) fn xmlns_decls(attrs: &[(String, String)]) -> Vec<(String, String)> {
         })
         .take(32)
         .collect()
+}
+
+#[cfg(test)]
+mod attribute_reader_tests {
+    use super::*;
+
+    fn read(tag: &str) -> Vec<(&str, &str, bool)> {
+        attributes(tag)
+            .map(|a| (a.name, a.value, a.usable))
+            .collect()
+    }
+
+    #[test]
+    fn attributes_are_read_in_order_with_their_values_borrowed() {
+        assert_eq!(
+            read("<p a=\"1\" b = '2'\n\tc=3 d e= /"),
+            [
+                ("a", "1", true),
+                ("b", "2", true),
+                ("c", "3", true),
+                ("d", "", false),
+                ("e", "", false),
+            ]
+        );
+        assert_eq!(read("p a="), [("a", "", false)]);
+        // 要素の名前は、`qname_slice` と同じ所で終わる。
+        for tag in ["p\u{3000}b=\"1\"", "<p\u{3000}b=\"1\""] {
+            assert_eq!(read(tag), [("\u{3000}b", "1", true)]);
+        }
+        assert_eq!(read("</p b=\"1\""), [("b", "1", true)]);
+        assert_eq!(read("<p\"b=1"), [("\"b", "1", true)]);
+        // タグの終わりまで続く引用符の無い値の、最後の `/` はタグを閉じる印。
+        assert_eq!(read("p a=x/"), [("a", "x", true)]);
+        assert_eq!(read("p a=/"), [("a", "", false)]);
+        assert_eq!(read("p a=x/ b=y//"), [("a", "x/", true), ("b", "y/", true)]);
+        assert_eq!(read("p a=\"x/\""), [("a", "x/", true)]);
+        assert_eq!(read("p a='x b=\"y\""), [("a", "x b=\"y\"", false)]);
+        assert!(matches!(
+            tag_attr("p a=\"x\"", "a"),
+            Some(Cow::Borrowed("x"))
+        ));
+        assert!(matches!(tag_attr("p a=\"&lt;\"", "a"), Some(Cow::Owned(v)) if v == "<"));
+        assert_eq!(tag_attr("p a='x", "a"), None);
+        assert_eq!(tag_attr("p a", "a"), None);
+    }
 }

@@ -931,8 +931,8 @@ fn chapter_style_refs(xhtml: &str) -> Vec<ChapterStyleRef> {
                     if let Some(href) = tag_attr(tag, "href") {
                         if refs.len() < 64 {
                             refs.push(ChapterStyleRef::Link {
-                                href: decode_entities(&href),
-                                media: tag_attr(tag, "media"),
+                                href: href.into_owned(),
+                                media: tag_attr(tag, "media").map(|m| m.into_owned()),
                             });
                         }
                     }
