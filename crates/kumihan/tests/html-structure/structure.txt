@@ -1718,10 +1718,10 @@ layout-all	blocks=2 hash=4556ad15528e2b42 anchors=[]
 plain	本文
 anchors	[("top", 0)]
 semantics	["[\"bodymatter\"]/body/Some(\"top\")/0"]
-B0 tag=p class=- len=3 hash=90a143f22176f60a tail=[body.b@top#0:1/1:1/1N:1x1:-:-:bodymatter:3:0:0:0:1:1000:dc33c2c1bae37fe74 | p#1:1/1:1/1N:1x1:-:-:-:0:0:0:0:0:0:d99331c2fa9e3675a]
-  T@0 "本文" link=- len=3 hash=90a143f22176f60a tail=[body.b@top#0:1/1:1/1N:1x1:-:-:bodymatter:3:0:0:0:1:1000:dc33c2c1bae37fe74 | p#1:1/1:1/1N:1x1:-:-:-:0:0:0:0:0:0:d99331c2fa9e3675a]
-layout-no-relations	blocks=1 hash=7b20d65b7fa65a19 anchors=[("top", 0)]
-layout-all	blocks=1 hash=d5c13fb668d71513 anchors=[("top", 0)]
+B0 tag=p class=- len=3 hash=5d98c3fa102dedc4 tail=[body.b@top#0:1/1:1/1N:1x1:-:-:bodymatter:3:0:0:0:1:1000:dc33c2c1bae37fe74 | p#1:1/1:1/1N:1x1:-:-:-:0:0:0:0:0:0:d99331c2fa9e3675a]
+  T@0 "本文" link=- len=3 hash=5d98c3fa102dedc4 tail=[body.b@top#0:1/1:1/1N:1x1:-:-:bodymatter:3:0:0:0:1:1000:dc33c2c1bae37fe74 | p#1:1/1:1/1N:1x1:-:-:-:0:0:0:0:0:0:d99331c2fa9e3675a]
+layout-no-relations	blocks=1 hash=48dd854601cb8221 anchors=[("top", 0)]
+layout-all	blocks=1 hash=a8fe82dcce8adacb anchors=[("top", 0)]
 
 ## raw-head-content
 plain	本文

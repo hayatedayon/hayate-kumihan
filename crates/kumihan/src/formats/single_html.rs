@@ -76,7 +76,17 @@ pub(crate) fn html_book(html: &str, title_hint: &str) -> Book {
     let vertical = lower.contains("vertical-rl") || lower.contains("vertical-lr");
     let mut book = Book {
         title: title.clone(),
-        chapters: vec![chapter("index.html", wrap_xhtml(&title, &body), 0)],
+        chapters: vec![chapter(
+            "index.html",
+            // 本文だけを取り出して包み直すので、`<html>`・`<body>` の言語は付け直す。
+            wrap_xhtml_with_language(
+                &title,
+                &body,
+                &language_attrs(html, &lower, "html"),
+                &language_attrs(html, &lower, "body"),
+            ),
+            0,
+        )],
         vertical,
         page_progression: if vertical {
             PageProgressionDirection::Rtl

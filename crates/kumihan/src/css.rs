@@ -1124,6 +1124,10 @@ fn east_asian_font_features(value: &str) -> Vec<(&'static str, u32)> {
 pub struct ComputedStyle {
     /// Absolute font size in px.
     pub font_size: f32,
+    /// 要素の言語（`xml:lang`・`lang`）が決めた漢字の字形の地域。CSS のプロパティではない。
+    /// 親から引き継ぎ、字形の地域を決めない言語（`en` など）や空の `lang` は外側の値のままにする。
+    /// `all` でも消えない。`None` は、本の言語・設定の既定・OS の順に決める。
+    pub(crate) han: Option<crate::font_order::HanForm>,
     /// First family from `font-family`, if set (generic names kept).
     pub font_family: Option<String>,
     pub font_weight: u16,
@@ -1416,6 +1420,7 @@ impl Default for ComputedStyle {
     fn default() -> Self {
         Self {
             font_size: 16.0,
+            han: None,
             font_family: None,
             font_weight: 400,
             italic: false,
@@ -2630,6 +2635,11 @@ impl StyleSheet {
         let ctx = &ctx_owned;
         let mut style = inherit_from_parent(parent);
         style.custom_properties = custom;
+        if pseudo.is_none() {
+            if let Some(han) = path.last().and_then(|e| element_han_form(e)) {
+                style.han = Some(han);
+            }
+        }
         let parent_font = if is_root {
             ctx.root_font_size
         } else {
@@ -2767,6 +2777,7 @@ fn apply_declaration(style: &mut ComputedStyle, prop: &str, v: &str, env: &DeclE
 fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
     ComputedStyle {
         font_size: parent.font_size,
+        han: parent.han,
         font_family: parent.font_family.clone(),
         font_weight: parent.font_weight,
         italic: parent.italic,
@@ -4690,8 +4701,10 @@ fn apply_all_declaration(
     // non-inherited paint/box properties.
     let keep_custom = style.custom_properties.clone();
     let keep_font = style.font_size;
+    let keep_han = style.han;
     *style = ComputedStyle {
         font_size: keep_font,
+        han: keep_han,
         custom_properties: keep_custom,
         ..ComputedStyle::default()
     };
@@ -5394,6 +5407,17 @@ fn parse_compound(s: &str) -> Option<Compound> {
     Some(compound)
 }
 
+/// 要素自身の `xml:lang`（なければ `lang`）の値。祖先は見ない。属性が無ければ `None`。
+/// 空の値は「言語を示さない」を表すので、空のまま返す。
+fn own_lang_attr(elem: &ElemRef) -> Option<&str> {
+    attr_value(elem, "xml:lang").or_else(|| attr_value(elem, "lang"))
+}
+
+/// 要素自身の言語が決める漢字の字形の地域。決めない言語や空の値は `None`（外側の要素のまま）。
+fn element_han_form(elem: &ElemRef) -> Option<crate::font_order::HanForm> {
+    crate::font_order::HanForm::of_language(own_lang_attr(elem)?)
+}
+
 fn attr_value<'a>(elem: &'a ElemRef, name: &str) -> Option<&'a str> {
     if let Some(v) = elem.attr(name) {
         return Some(v);
@@ -5504,15 +5528,16 @@ fn pseudo_matches(pseudo: &Pseudo, elem: &ElemRef, path: &[&ElemRef], mctx: Matc
         Pseudo::Has(rels) => rels
             .iter()
             .any(|(comb, sel)| has_matches(comb, sel, elem, path, mctx)),
-        Pseudo::Lang(lang) => path.iter().rev().any(|e| {
-            attr_value(e, "lang")
-                .or_else(|| attr_value(e, "xml:lang"))
-                .map(|v| {
-                    let v = v.to_ascii_lowercase();
-                    v == *lang || v.starts_with(&format!("{lang}-"))
-                })
-                .unwrap_or(false)
-        }),
+        // 要素の言語は、自分から根へ向かって最初に言語の属性を持つ要素のもの。その要素の言語が合わなければ、
+        // さらに外側の要素は見ない。空の値（`lang=""`）は言語が不明の印で、どの `:lang()` にも合わない。
+        Pseudo::Lang(lang) => path
+            .iter()
+            .rev()
+            .find_map(|e| own_lang_attr(e))
+            .is_some_and(|v| {
+                let v = v.to_ascii_lowercase();
+                v == *lang || v.starts_with(&format!("{lang}-"))
+            }),
         Pseudo::Dir(dir) => {
             let actual = path
                 .iter()
@@ -8470,6 +8495,86 @@ mod tests {
             root_line_height: 1.8,
             abs_scale: 1.0,
         }
+    }
+
+    fn with_lang(tag: &str, attrs: &[(&str, &str)]) -> ElemRef {
+        let mut e = elem(tag, None);
+        e.set_attrs(
+            attrs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        );
+        e
+    }
+
+    /// `p:lang(ja)` が、この経路の `p` に当てはまるか。
+    fn lang_matches(css_lang: &str, path: Vec<ElemRef>) -> bool {
+        let css = StyleSheet::parse(&format!("p:lang({css_lang}) {{ color: red; }}"));
+        css.resolve_path(&path, &ctx()).color == [255, 0, 0, 255]
+    }
+
+    #[test]
+    fn lang_pseudo_class_follows_the_nearest_language() {
+        let body = || with_lang("body", &[]);
+        // 自分の言語。部分一致でなく、`ja-JP` は `ja` に合い、`jab` は合わない。
+        assert!(lang_matches(
+            "ja",
+            vec![body(), with_lang("p", &[("lang", "ja")])]
+        ));
+        assert!(lang_matches(
+            "ja",
+            vec![body(), with_lang("p", &[("lang", "JA-jp")])]
+        ));
+        assert!(!lang_matches(
+            "ja",
+            vec![body(), with_lang("p", &[("lang", "jab")])]
+        ));
+        // 祖先の言語は引き継ぐ。
+        assert!(lang_matches(
+            "ko",
+            vec![with_lang("body", &[("lang", "ko")]), with_lang("p", &[])]
+        ));
+        // いちばん近い言語が決める。内側が合わなければ、外側が合っていても合わない。
+        assert!(!lang_matches(
+            "ja",
+            vec![
+                with_lang("body", &[("lang", "ja")]),
+                with_lang("p", &[("lang", "en")])
+            ]
+        ));
+        assert!(lang_matches(
+            "en",
+            vec![
+                with_lang("body", &[("lang", "ja")]),
+                with_lang("p", &[("lang", "en")])
+            ]
+        ));
+        // `xml:lang` を先に読む。
+        assert!(lang_matches(
+            "ja",
+            vec![
+                body(),
+                with_lang("p", &[("lang", "en"), ("xml:lang", "ja")])
+            ]
+        ));
+        assert!(!lang_matches(
+            "en",
+            vec![
+                body(),
+                with_lang("p", &[("lang", "en"), ("xml:lang", "ja")])
+            ]
+        ));
+        // 空の値は言語が不明の印で、外側の言語にも、どの言語にも合わない。
+        assert!(!lang_matches(
+            "ja",
+            vec![
+                with_lang("body", &[("lang", "ja")]),
+                with_lang("p", &[("lang", "")])
+            ]
+        ));
+        // 言語がどこにも無ければ合わない。
+        assert!(!lang_matches("ja", vec![body(), with_lang("p", &[])]));
     }
 
     #[test]

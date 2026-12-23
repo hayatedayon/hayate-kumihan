@@ -324,7 +324,7 @@ impl Shaper<'_> {
             style: style_of,
             features: &features,
             extra_forbidden: &[crate::fonts::BOOK_FAMILY_MARKER],
-            han: self.han.unwrap_or_else(|| self.fs.han()),
+            han: style.han.or(self.han).unwrap_or_else(|| self.fs.han()),
         };
         let raw: Vec<RawGlyph> = self.native.shape_line(self.fs, text, &spec);
         // Byte offset -> char index map, built once: counting
