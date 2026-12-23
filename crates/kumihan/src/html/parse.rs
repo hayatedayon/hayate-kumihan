@@ -1,6 +1,6 @@
 //! 章の本文を、ブロックと行内へ読む。
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -30,6 +30,25 @@ fn add_row(elems: &mut ElemTable, elem: ElemRef, parent: ElemId) -> ElemId {
     } else {
         elems.push(elem, Some(parent))
     }
+}
+
+/// `offsets`（字の位置）のそれぞれが改行かどうか。印ごとに本文を先頭から数え直さず、位置の順に 1 度だけなめる。
+fn line_breaks_at(text: &str, offsets: &[usize]) -> Vec<bool> {
+    let mut order: Vec<usize> = (0..offsets.len()).collect();
+    order.sort_unstable_by_key(|&i| offsets[i]);
+    let mut out = vec![false; offsets.len()];
+    let mut chars = text.chars();
+    let mut read = 0;
+    let mut last = None;
+    for i in order {
+        let offset = offsets[i];
+        if offset >= read {
+            last = chars.nth(offset - read);
+            read = offset + 1;
+        }
+        out[i] = last == Some('\n');
+    }
+    out
 }
 
 pub(crate) fn parse_chapter_inner(
@@ -94,12 +113,16 @@ pub(crate) fn parse_chapter_inner(
     // Blocks that hold only an `<hr>` mark, in order.
     let mut rule_blocks: Vec<usize> = Vec::new();
 
+    // `current` の先頭から続く、空白だけの字の行内の数。`<hr>` のたびに先頭から数え直さないために覚える。
+    let blank_prefix = Cell::new(0usize);
+
     let flush = |blocks: &mut Vec<Block>,
                  tag: &str,
                  class: &Option<String>,
                  elem: ElemId,
                  current: &mut Vec<Inline>| {
         if !current.is_empty() {
+            blank_prefix.set(0);
             blocks.push(Block {
                 tag: if opts.build_blocks {
                     tag.to_string()
@@ -592,7 +615,14 @@ pub(crate) fn parse_chapter_inner(
                 // it. Between blocks the mark gets a block of its own, so the
                 // rule takes the element's margins; inside running text it
                 // stays in the block, so the text around it is not split.
-                let alone = current.iter().all(is_blank_text);
+                let known = blank_prefix.get();
+                let blank = known
+                    + current[known..]
+                        .iter()
+                        .take_while(|i| is_blank_text(i))
+                        .count();
+                blank_prefix.set(blank);
+                let alone = blank == current.len();
                 if alone {
                     flush(&mut blocks, &cur_tag, &cur_class, cur_elem, &mut current);
                 }
@@ -898,22 +928,18 @@ pub(crate) fn parse_chapter_inner(
         // A mark on a container element can land on the
         // block separator before its first content; step
         // over it so the offset points at the content.
+        let on_break = line_breaks_at(&plain_text, &offsets);
         semantic_marks
             .into_iter()
-            .zip(offsets)
-            .map(|((types, tag, id, _, _), char_offset)| {
-                let char_offset = if plain_text.chars().nth(char_offset) == Some('\n') {
-                    char_offset + 1
-                } else {
-                    char_offset
-                };
-                SemanticEntry {
+            .zip(offsets.into_iter().zip(on_break))
+            .map(
+                |((types, tag, id, _, _), (offset, on_break))| SemanticEntry {
                     types,
                     tag,
                     id,
-                    char_offset: CharOffset::new(char_offset),
-                }
-            })
+                    char_offset: CharOffset::new(offset + usize::from(on_break)),
+                },
+            )
             .collect()
     } else {
         Vec::new()
@@ -934,5 +960,21 @@ pub(crate) fn parse_chapter_inner(
         plain_text,
         anchors,
         semantics,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_breaks_at_answers_in_the_order_asked() {
+        let text = "あ\nい\n";
+        assert_eq!(
+            line_breaks_at(text, &[3, 1, 1, 0, 4, 2, 99]),
+            [true, true, true, false, false, false, false]
+        );
+        assert!(line_breaks_at(text, &[]).is_empty());
+        assert_eq!(line_breaks_at("", &[0]), [false]);
     }
 }

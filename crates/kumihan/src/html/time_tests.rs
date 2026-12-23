@@ -82,3 +82,16 @@ fn deep_nesting_and_long_runs_are_read_in_linear_time() {
         body(&one.repeat(n))
     });
 }
+
+/// 印や `<hr>` ごとに、それまでの本文や行内を数え直さない。
+#[test]
+fn marks_and_rules_do_not_recount_what_came_before() {
+    grows_linearly("epub:type の印", 2_500, |n| {
+        body(&"<p epub:type=\"a\">あいうえおかきくけこさしすせそ</p>".repeat(n))
+    });
+    // 空白の行内は長くする。短いと、数え直しても時間の比に現れない。
+    let blank = format!("<b>{}</b>", " ".repeat(500));
+    grows_linearly("空白の行内の後ろの hr", 400, |n| {
+        body(&format!("<p>{}a{}</p>", blank.repeat(n), "<hr/>".repeat(n)))
+    });
+}
