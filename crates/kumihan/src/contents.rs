@@ -12,8 +12,32 @@ use crate::html::parse_chapter_without_relations;
 use crate::html::Inline;
 use crate::location::{BookPosition, CharOffset};
 use crate::reading::SpreadDirection;
+use std::collections::{BTreeMap, HashMap};
 
 const MAX_CATALOG_ITEMS: usize = 100_000;
+
+#[cfg(test)]
+thread_local! {
+    /// リンクと注の一覧を作る仕事の回数。表に入れた章、引いた回数、解析や写しの長さを足す。
+    pub(crate) static LINK_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`LINK_WORK`] に足す。
+#[cfg(test)]
+pub(crate) fn count_work(n: usize) {
+    LINK_WORK.with(|w| w.set(w.get() + n));
+}
+
+/// 章の path から番号を引く表。同じ path の章が複数あるときは、最初の章。
+pub(crate) fn chapter_indexes(book: &Book) -> HashMap<&str, usize> {
+    let mut indexes = HashMap::with_capacity(book.chapters.len());
+    for (index, chapter) in book.chapters.iter().enumerate() {
+        #[cfg(test)]
+        count_work(1);
+        indexes.entry(chapter.href.as_str()).or_insert(index);
+    }
+    indexes
+}
 
 // ---------------------------------------------------------------- progression
 
@@ -289,79 +313,101 @@ pub fn link_kind(href: &str) -> LinkKind {
 /// Every link in the book, in reading order, with consecutive
 /// inlines of one anchor merged into a single entry.
 pub fn book_links(book: &Book) -> Vec<BookLink> {
-    crate::book::guarded_default(|| {
-        let mut out: Vec<BookLink> = Vec::new();
-        for (chapter_index, chapter) in book.chapters.iter().enumerate() {
-            let parsed = parse_chapter_without_relations(&chapter.xhtml, &chapter.href);
-            for block in &parsed.blocks {
-                for inline in &block.inlines {
-                    let Some(href) = inline_link(inline) else {
-                        continue;
-                    };
-                    let offset = inline.char_offset();
-                    if let Some(last) = out.last_mut() {
-                        if last.chapter_index == chapter_index && last.href == href {
-                            // Same anchor continuing: extend its text.
-                            let text = inline_text(inline);
-                            if last.text.len() + text.len() <= 4096 {
-                                last.text.push_str(text);
-                            }
-                            continue;
-                        }
-                    }
-                    if out.len() >= MAX_CATALOG_ITEMS {
-                        return out;
-                    }
-                    let kind = link_kind(href);
-                    let (target_chapter, target_offset) = if kind == LinkKind::Internal {
-                        resolve_internal_target(book, href)
-                    } else {
-                        (None, None)
-                    };
-                    out.push(BookLink {
-                        chapter_index,
-                        char_offset: CharOffset::new(offset),
-                        text: inline_text(inline).chars().take(1024).collect(),
-                        href: href.to_string(),
-                        kind,
-                        target_chapter,
-                        target_offset,
-                    });
-                }
-            }
-        }
-        out
-    })
+    crate::book::guarded_default(|| collect_links(book, true))
 }
 
 /// Only the external links (for a "links in this book" list or
 /// a privacy check that the book points outside).
 pub fn external_links(book: &Book) -> Vec<BookLink> {
     crate::book::guarded_default(|| {
-        book_links(book)
+        collect_links(book, false)
             .into_iter()
             .filter(|l| l.kind == LinkKind::External)
             .collect()
     })
 }
 
-fn resolve_internal_target(book: &Book, href: &str) -> (Option<usize>, Option<CharOffset>) {
-    let (path, fragment) = match href.split_once('#') {
-        Some((p, f)) => (p, Some(f)),
-        None => (href, None),
-    };
-    let Some(chapter_index) = book.chapters.iter().position(|c| c.href == path) else {
-        return (None, None);
-    };
-    let offset = fragment.and_then(|frag| {
-        let chapter = &book.chapters[chapter_index];
-        parse_chapter_without_relations(&chapter.xhtml, &chapter.href)
-            .anchors
-            .get(frag)
-            .copied()
-            .map(CharOffset::new)
-    });
-    (Some(chapter_index), offset)
+/// 本のリンクを読む順に集める。`resolve` なら、本の中のリンクの行き先も埋める。
+fn collect_links(book: &Book, resolve: bool) -> Vec<BookLink> {
+    let chapters = chapter_indexes(book);
+    let mut out: Vec<BookLink> = Vec::new();
+    // ほかの章の断片を指す項目の番号を、行き先の章ごとに分ける。
+    let mut pending: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    'chapters: for (chapter_index, chapter) in book.chapters.iter().enumerate() {
+        #[cfg(test)]
+        count_work(chapter.xhtml.len());
+        let parsed = parse_chapter_without_relations(&chapter.xhtml, &chapter.href);
+        for block in &parsed.blocks {
+            for inline in &block.inlines {
+                let Some(href) = inline_link(inline) else {
+                    continue;
+                };
+                let offset = inline.char_offset();
+                if let Some(last) = out.last_mut() {
+                    if last.chapter_index == chapter_index && last.href == href {
+                        // Same anchor continuing: extend its text.
+                        let text = inline_text(inline);
+                        if last.text.len() + text.len() <= 4096 {
+                            last.text.push_str(text);
+                        }
+                        continue;
+                    }
+                }
+                if out.len() >= MAX_CATALOG_ITEMS {
+                    break 'chapters;
+                }
+                let kind = link_kind(href);
+                let mut target_chapter = None;
+                let mut target_offset = None;
+                if resolve && kind == LinkKind::Internal {
+                    let (path, fragment) = match href.split_once('#') {
+                        Some((p, f)) => (p, Some(f)),
+                        None => (href, None),
+                    };
+                    #[cfg(test)]
+                    count_work(1);
+                    target_chapter = chapters.get(path).copied();
+                    if let (Some(target), Some(fragment)) = (target_chapter, fragment) {
+                        if target == chapter_index {
+                            target_offset = anchor_offset(&parsed.anchors, fragment);
+                        } else {
+                            pending.entry(target).or_default().push(out.len());
+                        }
+                    }
+                }
+                out.push(BookLink {
+                    chapter_index,
+                    char_offset: CharOffset::new(offset),
+                    text: inline_text(inline).chars().take(1024).collect(),
+                    href: href.to_string(),
+                    kind,
+                    target_chapter,
+                    target_offset,
+                });
+            }
+        }
+    }
+    // 行き先の章は 1 つずつ解析し、要る位置を写したら手放す。
+    for (target, links) in pending {
+        let chapter = &book.chapters[target];
+        #[cfg(test)]
+        count_work(chapter.xhtml.len());
+        let anchors = parse_chapter_without_relations(&chapter.xhtml, &chapter.href).anchors;
+        for link in links {
+            let link = &mut out[link];
+            link.target_offset = link
+                .href
+                .split_once('#')
+                .and_then(|(_, fragment)| anchor_offset(&anchors, fragment));
+        }
+    }
+    out
+}
+
+fn anchor_offset(anchors: &HashMap<String, usize>, fragment: &str) -> Option<CharOffset> {
+    #[cfg(test)]
+    count_work(1);
+    anchors.get(fragment).copied().map(CharOffset::new)
 }
 
 // ---------------------------------------------------------------- images
