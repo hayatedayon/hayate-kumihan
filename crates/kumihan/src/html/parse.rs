@@ -1,0 +1,980 @@
+//! 章の本文を、ブロックと行内へ読む。
+
+use std::cell::{Cell, OnceCell};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use super::*;
+use crate::book::*;
+use crate::location::CharOffset;
+
+/// `<html>` を読み直すときの作り直しの予算。1 章の合計で、行の数（新しい根の行を含む）と、
+/// 写す行の文字列のバイト数。ふつうの章の `<html>` は 1 度か 2 度で、深さ 256 でも 16 回ほどの
+/// 作り直しが収まる大きさにしてある。小さい入力から大きな確保が起きないよう、章の節の数の上限や
+/// 表の文字列の上限（`ElemTable::MAX_HEAP_BYTES`）とは別に、小さく置く。
+pub(crate) const HTML_REBUILD_MAX_ROWS: usize = 4096;
+pub(crate) const HTML_REBUILD_MAX_HEAP_BYTES: usize = 4 << 20;
+
+/// 開いている要素。`id` は表の行（軽い読みでは使わない）、`tag` は閉じタグの突き合わせに使う。
+struct Open {
+    id: ElemId,
+    tag: String,
+}
+
+/// 表に行を足す。表が上限（`ElemTable::MAX_ROWS`）に届いていたら足さず、親の行をそのまま使う。
+/// そのあとの要素は、親の要素の行を持つ（親のスタイルで組まれる）。`<html>` の作り直しの予算が
+/// 小さいので、ふつうの章や、タグを並べただけの章（1 タグにつき行は高々 2 つ）では届かない。
+fn add_row(elems: &mut ElemTable, elem: ElemRef, parent: ElemId) -> ElemId {
+    if elems.is_full() {
+        parent
+    } else {
+        elems.push(elem, Some(parent))
+    }
+}
+
+/// `offsets`（字の位置）のそれぞれが改行かどうか。印ごとに本文を先頭から数え直さず、位置の順に 1 度だけなめる。
+fn line_breaks_at(text: &str, offsets: &[usize]) -> Vec<bool> {
+    let mut order: Vec<usize> = (0..offsets.len()).collect();
+    order.sort_unstable_by_key(|&i| offsets[i]);
+    let mut out = vec![false; offsets.len()];
+    let mut chars = text.chars();
+    let mut read = 0;
+    let mut last = None;
+    for i in order {
+        let offset = offsets[i];
+        if offset >= read {
+            last = chars.nth(offset - read);
+            read = offset + 1;
+        }
+        out[i] = last == Some('\n');
+    }
+    out
+}
+
+pub(crate) fn parse_chapter_inner(
+    xhtml: &str,
+    chapter_href: &str,
+    opts: ParseChapterOpts,
+) -> ParsedChapter {
+    #[cfg(test)]
+    fault::check("content");
+    // epub:switch branch selection, epub:trigger and
+    // <template> removal happen before both passes so their
+    // element sequences stay aligned.
+    let cleaned = prepare(xhtml);
+    let xhtml: &str = &cleaned;
+    let mut blocks: Vec<Block> = Vec::new();
+    // <picture><source srcset> candidate for the next <img>.
+    let mut picture_source: Option<String> = None;
+    let mut cur_tag = "body".to_string();
+    let mut cur_class: Option<String> = None;
+    // 経路の要素は章の表（`elems`）の行で持つ。`html` と `body` はいつも先頭の 2 行。
+    // 軽い読み（ブロックを作らない設定）は、行を作らず、開いている要素のタグだけを覚える。
+    let mut elems = ElemTable::default();
+    let (html_row, body_row) = if opts.build_blocks {
+        let html = elems.push(ElemRef::new("html"), None);
+        let body = elems.push(ElemRef::new("body"), Some(html));
+        (html, body)
+    } else {
+        (ElemId::default(), ElemId::default())
+    };
+    let mut cur_elem: ElemId = body_row;
+    let mut current: Vec<Inline> = Vec::new();
+    let mut skip_depth = 0usize;
+    // Open `<ruby>` elements, innermost last: (base, rt, in_rt, ctx at
+    // <ruby>). The converter for Aozora Bunko emits nested `<ruby>` when
+    // readings follow one another, so this is a stack.
+    let mut ruby: Vec<(String, String, bool, InlineContext)> = Vec::new();
+    let mut rp_depth = 0usize;
+    // Open elements, from the root element (`html`) down. `html` and `body` are always the first
+    // two: a document that does not write them gets plain ones, so a rule for the root element
+    // (`html`, `:root`) has an element to match and `rem` has a root to follow.
+    // 鎖の親は 1 つ下の要素の行で、ブロックと行内の文脈は、その時の末尾の行の番号だけを持つ（経路を写さない）。
+    let mut stack: Vec<Open> = vec![
+        Open {
+            id: html_row,
+            tag: "html".to_string(),
+        },
+        Open {
+            id: body_row,
+            tag: "body".to_string(),
+        },
+    ];
+    // `<html>` が今の根と違う値を持つたびに、開いている要素の行を作り直す。その作り直しの予算
+    // （行の数と、写す文字列のバイト数。根の行も数える）。使い切ったら、以後の `<html>` は無視する。
+    let mut html_rebuild_rows_left = HTML_REBUILD_MAX_ROWS;
+    let mut html_rebuild_heap_left = HTML_REBUILD_MAX_HEAP_BYTES;
+    // Anchors as (block index, inline index) at encounter time; resolved
+    // to char offsets after offsets are assigned.
+    let mut anchor_marks: Vec<(String, usize, usize)> = Vec::new();
+    // (types, tag, id, block index, inline index)
+    type SemanticMark = (Vec<String>, String, Option<String>, usize, usize);
+    let mut semantic_marks: Vec<SemanticMark> = Vec::new();
+    // Blocks that hold only an `<hr>` mark, in order.
+    let mut rule_blocks: Vec<usize> = Vec::new();
+
+    // `current` の先頭から続く、空白だけの字の行内の数。`<hr>` のたびに先頭から数え直さないために覚える。
+    let blank_prefix = Cell::new(0usize);
+
+    let flush = |blocks: &mut Vec<Block>,
+                 tag: &str,
+                 class: &Option<String>,
+                 elem: ElemId,
+                 current: &mut Vec<Inline>| {
+        if !current.is_empty() {
+            blank_prefix.set(0);
+            blocks.push(Block {
+                tag: if opts.build_blocks {
+                    tag.to_string()
+                } else {
+                    String::new()
+                },
+                class: if opts.build_blocks {
+                    class.clone()
+                } else {
+                    None
+                },
+                elem: if opts.build_blocks {
+                    elem
+                } else {
+                    ElemId::default()
+                },
+                inlines: std::mem::take(current),
+            });
+        }
+    };
+
+    let context = |elems: &ElemTable, stack: &[Open], chapter_href: &str| -> InlineContext {
+        if !opts.build_blocks {
+            return InlineContext::default();
+        }
+        let link = stack.iter().rev().find_map(|open| {
+            if open.tag == "a" {
+                elems
+                    .get(open.id)
+                    .href()
+                    .map(|href| resolve_link(chapter_href, href))
+                    .filter(|href| !href.is_empty())
+            } else {
+                None
+            }
+        });
+        InlineContext {
+            elem: stack.last().map_or(ElemId::default(), |o| o.id),
+            link,
+        }
+    };
+
+    let mut interner = Interner::default();
+    // `math`・`svg` の閉じタグの対応。どちらかの開きタグがある章だけで作り、2 つの読みで共有する。
+    let foreign: OnceCell<CloseTags> = OnceCell::new();
+    // 1 つ目の読みが作る木。要素の行は、この木の要素の番号を持ち、関係の一覧を木から引く。
+    let tree: Option<Arc<ElemTree>> = opts
+        .relations
+        .map(|rel| element_tree(xhtml, rel, &mut interner, &foreign));
+    let tree_elem = |seq: Option<usize>| -> ElemRef {
+        match (&tree, seq) {
+            (Some(t), Some(s)) => t.elem(s),
+            _ => ElemRef::default(),
+        }
+    };
+    let mut elem_seq = 0usize;
+    // The tag just read opens `pre` / `textarea` / `listing`: a browser
+    // drops one newline that comes right after it.
+    let mut after_pre_start = false;
+    let mut lexer = Lexer::new(xhtml, BODY);
+    let mut node_count = 0usize;
+    while let Some(lexeme) = lexer.next_lexeme() {
+        node_count += 1;
+        if node_count > MAX_CHAPTER_NODES {
+            break;
+        }
+        let text = lexeme.text;
+        let after_pre = std::mem::take(&mut after_pre_start);
+        if skip_depth == 0 && rp_depth == 0 {
+            let mut text = decode_entities(text);
+            if after_pre {
+                text = without_leading_newline(text);
+            }
+            if !text.is_empty() {
+                if let Some((base, rt, in_rt, _)) = ruby.last_mut() {
+                    if *in_rt {
+                        rt.push_str(&text);
+                    } else {
+                        base.push_str(&text);
+                    }
+                } else {
+                    current.push(Inline::Text {
+                        text,
+                        ctx: context(&elems, &stack, chapter_href),
+                        char_offset: 0,
+                    });
+                }
+            }
+        }
+        let Some(tag) = lexer.body(&lexeme) else {
+            break;
+        };
+
+        let closing = tag.starts_with('/');
+        let self_closing = tag.ends_with('/');
+        let name = tag_local_name(tag);
+        if name.is_empty() {
+            continue;
+        }
+        if name == "html" {
+            // The root element keeps its place at the bottom of the stack; only its attributes
+            // (`class`, `id`, `style`) are read, for the rules that match it.
+            if !closing && opts.build_blocks && html_rebuild_rows_left > 0 {
+                let mut root = ElemRef::new("html");
+                root.set_own(
+                    interner.opt(tag_attr(tag, "class")),
+                    tag_attr(tag, "id").map(Tag::from),
+                    OwnData {
+                        style: tag_attr(tag, "style"),
+                        epub_type: tag_attr(tag, "epub:type"),
+                        href: None,
+                    },
+                    1,
+                    1,
+                );
+                let language = root_language_attrs(tag);
+                if !language.is_empty() {
+                    root.set_attrs(language);
+                }
+                // 根の値が今の根と同じなら何もしない（同じ `<html>` を繰り返しても行は増えない）。
+                // 比べるのは `ElemRef` の `PartialEq` で、レイアウトが読む欄（関係の一覧を含む）の全部。
+                if elems.get(stack[0].id) != &root {
+                    // 新しい根の行を作り、開いている要素の行を新しい根の下に作り直す。作り直しは
+                    // 「全部写すか、何もしないか」のどちらか。始める前に、行（根の行を含む）と文字列の
+                    // 両方が予算と表の上限に収まるかを見る。収まらないとき、予算は使い切ったことにして、
+                    // 以後の `<html>` は無視する（根の行も足さない）。
+                    let rows = stack.len();
+                    let heap = root.heap_bytes()
+                        + stack
+                            .iter()
+                            .skip(1)
+                            .map(|o| elems.get(o.id).heap_bytes())
+                            .sum::<usize>();
+                    if rows <= html_rebuild_rows_left
+                        && heap <= html_rebuild_heap_left
+                        && elems.len() + rows <= ElemTable::max_rows()
+                    {
+                        html_rebuild_rows_left -= rows;
+                        html_rebuild_heap_left -= heap;
+                        let mut parent = elems.push(root, None);
+                        stack[0].id = parent;
+                        for open in stack.iter_mut().skip(1) {
+                            let copy = elems.get(open.id).clone();
+                            parent = add_row(&mut elems, copy, parent);
+                            open.id = parent;
+                        }
+                    } else {
+                        html_rebuild_rows_left = 0;
+                    }
+                }
+            }
+            continue;
+        }
+        if SKIP_TAGS.contains(&name.as_str()) {
+            if closing {
+                skip_depth = skip_depth.saturating_sub(1);
+            } else if !self_closing {
+                skip_depth += 1;
+            }
+            continue;
+        }
+        if skip_depth > 0 {
+            continue;
+        }
+        after_pre_start = !closing && !self_closing && starts_preformatted(name.as_str());
+        let cur_seq = if closing {
+            None
+        } else {
+            let s = elem_seq;
+            elem_seq += 1;
+            Some(s)
+        };
+        if opts.build_semantics && !closing && semantic_marks.len() < MAX_ANCHORS {
+            if let Some(epub_type) = tag_attr(tag, "epub:type") {
+                let types: Vec<String> = epub_type
+                    .split_whitespace()
+                    .take(16)
+                    .map(|t| t.to_string())
+                    .collect();
+                if !types.is_empty() {
+                    let (block_idx, inline_idx) = if BLOCK_TAGS.contains(&name.as_str()) {
+                        (blocks.len() + usize::from(!current.is_empty()), 0)
+                    } else {
+                        (blocks.len(), current.len())
+                    };
+                    semantic_marks.push((
+                        types,
+                        name.clone(),
+                        tag_attr(tag, "id"),
+                        block_idx,
+                        inline_idx,
+                    ));
+                }
+            }
+        }
+        if !closing && anchor_marks.len() < MAX_ANCHORS {
+            if let Some(id) = tag_attr(tag, "id") {
+                if BLOCK_TAGS.contains(&name.as_str()) {
+                    // The id is on the block being opened; the pending
+                    // inlines still belong to the previous block, which
+                    // flushes first when non-empty.
+                    let block_idx = blocks.len() + usize::from(!current.is_empty());
+                    anchor_marks.push((id, block_idx, 0));
+                } else {
+                    anchor_marks.push((id, blocks.len(), current.len()));
+                }
+            }
+        }
+
+        // MathML: keep the markup for typesetting, with the
+        // flattened text approximation as the plain-text form.
+        // Author-supplied alttext stays plain text.
+        if name == "math" && !closing && !self_closing {
+            let spans = foreign.get_or_init(|| foreign_close_tags(xhtml));
+            if let Some(end) = spans.end_at(CloseTags::MATH, lexeme.start) {
+                let markup = &xhtml[lexeme.start..end];
+                lexer.seek(end);
+                let text = mathml_to_text(markup);
+                if !text.is_empty() {
+                    let ctx = context(&elems, &stack, chapter_href);
+                    if tag_attr(tag, "alttext").is_some_and(|a| !a.trim().is_empty()) {
+                        current.push(Inline::Text {
+                            text,
+                            ctx,
+                            char_offset: 0,
+                        });
+                    } else if markup.len() <= 256 * 1024 {
+                        current.push(Inline::Math {
+                            markup: markup.to_string(),
+                            text,
+                            ctx,
+                            char_offset: 0,
+                        });
+                    } else {
+                        current.push(Inline::Text {
+                            text,
+                            ctx,
+                            char_offset: 0,
+                        });
+                    }
+                }
+                continue;
+            }
+        }
+
+        // Inline SVG: capture the raw markup as one inline and
+        // skip its children (their text is SVG text, not body text).
+        if name == "svg" && !closing && !self_closing {
+            let spans = foreign.get_or_init(|| foreign_close_tags(xhtml));
+            if let Some(end) = spans.end_at(CloseTags::SVG, lexeme.start) {
+                lexer.seek(end);
+                if end - lexeme.start > 8 * 1024 * 1024 {
+                    // Oversized inline SVG: skip it entirely
+                    // (decode_svg enforces the same cap).
+                    continue;
+                }
+                let markup = if opts.build_blocks {
+                    xhtml[lexeme.start..end].to_string()
+                } else {
+                    String::new()
+                };
+                let mut ctx = context(&elems, &stack, chapter_href);
+                if opts.build_blocks {
+                    let mut svg = tree_elem(cur_seq);
+                    svg.tag = interner.tag("svg");
+                    svg.set_own(
+                        interner.opt(tag_attr(tag, "class")),
+                        tag_attr(tag, "id").map(Tag::from),
+                        OwnData {
+                            style: tag_attr(tag, "style"),
+                            epub_type: tag_attr(tag, "epub:type"),
+                            href: None,
+                        },
+                        1,
+                        1,
+                    );
+                    ctx.elem = add_row(&mut elems, svg, ctx.elem);
+                }
+                current.push(Inline::Svg {
+                    markup,
+                    ctx,
+                    char_offset: 0,
+                });
+                continue;
+            }
+        }
+
+        let mut elem = if opts.build_blocks {
+            let mut e = tree_elem(cur_seq);
+            e.tag = interner.tag(&name);
+            e.set_own(
+                interner.opt(tag_attr(tag, "class")),
+                tag_attr(tag, "id").map(Tag::from),
+                OwnData {
+                    style: tag_attr(tag, "style"),
+                    epub_type: tag_attr(tag, "epub:type"),
+                    href: if name == "a" {
+                        tag_attr(tag, "href").map(|h| decode_entities(&h))
+                    } else {
+                        None
+                    },
+                },
+                span_attr(tag, "colspan"),
+                span_attr(tag, "rowspan"),
+            );
+            e
+        } else {
+            ElemRef {
+                tag: interner.tag(&name),
+                ..ElemRef::default()
+            }
+        };
+        const VOID_TAGS: &[&str] = &[
+            "br", "img", "image", "hr", "meta", "link", "input", "source", "col", "wbr", "track",
+            "area", "base",
+        ];
+        let is_void = VOID_TAGS.contains(&name.as_str()) || self_closing;
+
+        // 閉じタグが指す、開いていた要素の行（`td`・`th` の閉じタグだけが使う）。
+        let popped = if closing && opts.build_blocks {
+            stack.iter().rev().find(|o| o.tag == name).map(|o| o.id)
+        } else {
+            None
+        };
+        // 行内の文脈に、いまの鎖の末尾の次の要素として足す行（`q`・`video`・`img` など）が要るタグ。
+        // 開いた要素は、積む行のほかに、同じ中身のもう 1 行を鎖の末尾に足す。
+        let adds_row = matches!(
+            name.as_str(),
+            "img" | "image" | "hr" | "wbr" | "q" | "video" | "input"
+        ) || (closing && matches!(name.as_str(), "td" | "th"));
+        if closing {
+            // Pop up to and including the matching open element.
+            if let Some(pos) = stack.iter().rposition(|o| o.tag == name) {
+                // `html` and `body` stay: text after `</body>` still has a root and a body.
+                stack.truncate(pos.max(2));
+            }
+        } else if name == "body" && stack.len() >= 2 && stack[1].tag == "body" {
+            // `<body>` fills the place kept for it (it does not open a second one).
+            stack.truncate(2);
+            if opts.build_blocks {
+                let row = if adds_row {
+                    elem.clone()
+                } else {
+                    std::mem::take(&mut elem)
+                };
+                stack[1].id = add_row(&mut elems, row, stack[0].id);
+            }
+        } else if !is_void && stack.len() < MAX_ELEMENT_DEPTH {
+            let id = if opts.build_blocks {
+                let row = if adds_row {
+                    elem.clone()
+                } else {
+                    std::mem::take(&mut elem)
+                };
+                add_row(&mut elems, row, stack.last().map_or(html_row, |o| o.id))
+            } else {
+                ElemId::default()
+            };
+            stack.push(Open {
+                id,
+                tag: name.clone(),
+            });
+        }
+
+        match name.as_str() {
+            "ruby" => {
+                if closing {
+                    if let Some((base, rt, _, ctx)) = ruby.pop() {
+                        if rt.is_empty() {
+                            current.push(Inline::Text {
+                                text: base,
+                                ctx,
+                                char_offset: 0,
+                            });
+                        } else {
+                            current.push(Inline::Ruby {
+                                base,
+                                rt,
+                                ctx,
+                                char_offset: 0,
+                            });
+                        }
+                    }
+                } else if ruby.len() < MAX_ELEMENT_DEPTH {
+                    // A ruby opened inside another one: the text the outer
+                    // one collected so far stays in front of it, as plain
+                    // text, so the reading order is kept and the outer
+                    // reading only covers the text after the inner ruby.
+                    if let Some((base, _, false, ctx)) = ruby.last_mut() {
+                        if !base.is_empty() {
+                            current.push(Inline::Text {
+                                text: std::mem::take(base),
+                                ctx: ctx.clone(),
+                                char_offset: 0,
+                            });
+                        }
+                    }
+                    ruby.push((
+                        String::new(),
+                        String::new(),
+                        false,
+                        context(&elems, &stack, chapter_href),
+                    ));
+                }
+            }
+            "rt" => {
+                if let Some((_, _, in_rt, _)) = ruby.last_mut() {
+                    *in_rt = !closing;
+                }
+            }
+            "rp" | "rtc" => {
+                // rp: fallback parentheses. rtc: a second ruby
+                // annotation (e.g. romaji) — the core renders
+                // one reading, and the extra annotation must
+                // not pollute the base text / plain text.
+                if closing {
+                    rp_depth = rp_depth.saturating_sub(1);
+                } else {
+                    rp_depth += 1;
+                }
+            }
+            "picture" => {
+                if closing {
+                    picture_source = None;
+                }
+            }
+            "source" => {
+                // <picture><source srcset type>: pick the first
+                // source whose type this core can decode and
+                // which carries no media condition (the img
+                // fallback covers conditional sources).
+                if !closing && picture_source.is_none() && stack.iter().any(|o| o.tag == "picture")
+                {
+                    let media_ok = tag_attr(tag, "media").is_none();
+                    let type_ok = tag_attr(tag, "type").is_none_or(|t| {
+                        matches!(
+                            t.trim().to_ascii_lowercase().as_str(),
+                            "image/png"
+                                | "image/jpeg"
+                                | "image/gif"
+                                | "image/webp"
+                                | "image/svg+xml"
+                                | "image/avif"
+                                | "image/bmp"
+                        )
+                    });
+                    if media_ok && type_ok {
+                        picture_source = tag_attr(tag, "srcset")
+                            .and_then(|set| srcset_pick(&set))
+                            .or_else(|| tag_attr(tag, "src"));
+                    }
+                }
+            }
+            "img" | "image" => {
+                if !closing {
+                    if let Some(src) = picture_source
+                        .take()
+                        .or_else(|| tag_attr(tag, "srcset").and_then(|set| srcset_pick(&set)))
+                        .or_else(|| tag_attr(tag, "src"))
+                        .or_else(|| tag_attr(tag, "xlink:href"))
+                        .or_else(|| tag_attr(tag, "href"))
+                    {
+                        let mut ctx = context(&elems, &stack, chapter_href);
+                        if opts.build_blocks {
+                            ctx.elem = add_row(&mut elems, elem.clone(), ctx.elem);
+                        }
+                        current.push(Inline::Image {
+                            src: if opts.build_blocks {
+                                resolve(chapter_href, &src)
+                            } else {
+                                String::new()
+                            },
+                            alt: if opts.build_blocks {
+                                tag_attr(tag, "alt").unwrap_or_default()
+                            } else {
+                                String::new()
+                            },
+                            ctx,
+                            char_offset: 0,
+                        });
+                    }
+                }
+            }
+            "br" => current.push(Inline::Break { char_offset: 0 }),
+            "hr" => {
+                // Thematic break. The inline is an empty text that marks the
+                // place: the layout draws the rule from the element's style,
+                // and it adds no character (not even a block separator) to
+                // the chapter text, so offsets are the same with or without
+                // it. Between blocks the mark gets a block of its own, so the
+                // rule takes the element's margins; inside running text it
+                // stays in the block, so the text around it is not split.
+                let known = blank_prefix.get();
+                let blank = known
+                    + current[known..]
+                        .iter()
+                        .take_while(|i| is_blank_text(i))
+                        .count();
+                blank_prefix.set(blank);
+                let alone = blank == current.len();
+                if alone {
+                    flush(&mut blocks, &cur_tag, &cur_class, cur_elem, &mut current);
+                }
+                let mut ctx = context(&elems, &stack, chapter_href);
+                if opts.build_blocks {
+                    ctx.elem = add_row(&mut elems, elem.clone(), ctx.elem);
+                }
+                let rule_elem = ctx.elem;
+                current.push(Inline::Text {
+                    text: String::new(),
+                    ctx,
+                    char_offset: 0,
+                });
+                if alone {
+                    // The element's own `id` points at its block, not at the
+                    // blank text before it.
+                    if let (Some(id), Some(mark)) = (tag_attr(tag, "id"), anchor_marks.last_mut()) {
+                        if mark.0 == id {
+                            *mark = (id, blocks.len(), 0);
+                        }
+                    }
+                    rule_blocks.push(blocks.len());
+                    flush(
+                        &mut blocks,
+                        "hr",
+                        &tag_attr(tag, "class"),
+                        rule_elem,
+                        &mut current,
+                    );
+                }
+            }
+            "wbr" => {
+                // Break opportunity: zero-width space, which the
+                // line breaker may split at without painting.
+                let mut ctx = context(&elems, &stack, chapter_href);
+                if opts.build_blocks {
+                    ctx.elem = add_row(&mut elems, elem.clone(), ctx.elem);
+                }
+                current.push(Inline::Text {
+                    text: "\u{200b}".to_string(),
+                    ctx,
+                    char_offset: 0,
+                });
+            }
+            "q" => {
+                // Inline quotation: paint the quote marks the
+                // element implies (CSS `quotes` customisation is
+                // approximated with Japanese corner brackets in
+                // vertical text via vert glyphs, curly otherwise
+                // is not distinguished here).
+                let mut ctx = context(&elems, &stack, chapter_href);
+                if opts.build_blocks {
+                    ctx.elem = add_row(&mut elems, elem.clone(), ctx.elem);
+                }
+                current.push(Inline::Text {
+                    text: if closing { "」" } else { "「" }.to_string(),
+                    ctx,
+                    char_offset: 0,
+                });
+            }
+            "video" if !closing => {
+                // No playback in this core; the poster frame is
+                // the readable stand-in, fallback text follows
+                // as normal inlines.
+                if let Some(poster) = tag_attr(tag, "poster") {
+                    let mut ctx = context(&elems, &stack, chapter_href);
+                    if opts.build_blocks {
+                        ctx.elem = add_row(&mut elems, elem.clone(), ctx.elem);
+                    }
+                    current.push(Inline::Image {
+                        src: if opts.build_blocks {
+                            resolve(chapter_href, &poster)
+                        } else {
+                            String::new()
+                        },
+                        alt: if opts.build_blocks {
+                            tag_attr(tag, "aria-label").unwrap_or_default()
+                        } else {
+                            String::new()
+                        },
+                        ctx,
+                        char_offset: 0,
+                    });
+                }
+            }
+            "input" if !closing => {
+                // Form controls are not interactive here; show
+                // the value/placeholder so the text is not lost.
+                // Hidden inputs carry no reader-visible text.
+                let hidden =
+                    tag_attr(tag, "type").is_some_and(|t| t.eq_ignore_ascii_case("hidden"));
+                if !hidden {
+                    if let Some(value) =
+                        tag_attr(tag, "value").or_else(|| tag_attr(tag, "placeholder"))
+                    {
+                        if !value.is_empty() {
+                            let mut ctx = context(&elems, &stack, chapter_href);
+                            if opts.build_blocks {
+                                ctx.elem = add_row(&mut elems, elem.clone(), ctx.elem);
+                            }
+                            current.push(Inline::Text {
+                                text: value,
+                                ctx,
+                                char_offset: 0,
+                            });
+                        }
+                    }
+                }
+            }
+            // Table cells: separate with a full-width space so cell
+            // text does not run together (rows are blocks).
+            "td" | "th" if closing => {
+                // Cell context must include the cell element itself
+                // for its border/background; the stack has already
+                // popped it, so append it back.
+                let mut ctx = context(&elems, &stack, chapter_href);
+                if opts.build_blocks {
+                    // The closing tag carries no attributes; use the
+                    // opening element so colspan/rowspan survive. 開いていた行は、閉じたあとの
+                    // 鎖の末尾の子なので、そのまま鎖の末尾にできる。
+                    ctx.elem = match popped {
+                        Some(open) => open,
+                        None => add_row(&mut elems, elem.clone(), ctx.elem),
+                    };
+                }
+                current.push(Inline::CellEnd {
+                    ctx,
+                    char_offset: 0,
+                });
+            }
+            _ if BLOCK_TAGS.contains(&name.as_str()) => {
+                flush(&mut blocks, &cur_tag, &cur_class, cur_elem, &mut current);
+                if opts.build_blocks {
+                    if closing {
+                        cur_tag = "body".to_string();
+                        cur_class = None;
+                        cur_elem = stack.last().map_or(html_row, |o| o.id);
+                    } else {
+                        cur_tag = name.clone();
+                        cur_class = tag_attr(tag, "class");
+                        cur_elem = stack.last().map_or(html_row, |o| o.id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    flush(&mut blocks, &cur_tag, &cur_class, cur_elem, &mut current);
+
+    // Assign char offsets and build plain text. Blocks without
+    // countable content (whitespace-only) neither emit a separator nor
+    // advance the offset; they are dropped afterwards.
+    let has_content = |b: &Block| {
+        !is_blank_line_block(&b.inlines)
+            && b.inlines.iter().any(|i| match i {
+                Inline::Text { text, .. } => !is_collapsible_blank(text),
+                Inline::Ruby { .. }
+                | Inline::Break { .. }
+                | Inline::Image { .. }
+                | Inline::Math { .. }
+                | Inline::Svg { .. }
+                | Inline::CellEnd { .. } => true,
+            })
+    };
+    let mut plain_text = String::new();
+    let mut pos = 0usize;
+    let mut first = true;
+    // pos_at[block][inline] = char offset; extra slot for end-of-block.
+    let mut pos_at: Vec<Vec<usize>> = Vec::with_capacity(blocks.len());
+    for block in &mut blocks {
+        let mut positions = Vec::with_capacity(block.inlines.len() + 1);
+        if has_content(block) {
+            if !first {
+                if opts.build_plain_text {
+                    plain_text.push('\n');
+                }
+                pos += 1;
+            }
+            first = false;
+            for inline in &mut block.inlines {
+                positions.push(pos);
+                match inline {
+                    Inline::Text {
+                        text, char_offset, ..
+                    } => {
+                        *char_offset = pos;
+                        if opts.build_plain_text {
+                            plain_text.push_str(&plain_text_of(text));
+                        }
+                        pos += plain_char_count(text);
+                    }
+                    Inline::Ruby {
+                        base, char_offset, ..
+                    } => {
+                        *char_offset = pos;
+                        if opts.build_plain_text {
+                            plain_text.push_str(&plain_text_of(base));
+                        }
+                        pos += plain_char_count(base);
+                    }
+                    Inline::Math {
+                        text, char_offset, ..
+                    } => {
+                        *char_offset = pos;
+                        if opts.build_plain_text {
+                            plain_text.push_str(&plain_text_of(text));
+                        }
+                        pos += plain_char_count(text);
+                    }
+                    Inline::Image { char_offset, .. } | Inline::Svg { char_offset, .. } => {
+                        *char_offset = pos
+                    }
+                    Inline::Break { char_offset } => {
+                        *char_offset = pos;
+                        if opts.build_plain_text {
+                            plain_text.push('\n');
+                        }
+                        pos += 1;
+                    }
+                    Inline::CellEnd { char_offset, .. } => {
+                        *char_offset = pos;
+                        if opts.build_plain_text {
+                            plain_text.push('\u{3000}');
+                        }
+                        pos += 1;
+                    }
+                }
+            }
+        } else {
+            for inline in &mut block.inlines {
+                positions.push(pos);
+                match inline {
+                    Inline::Text { char_offset, .. }
+                    | Inline::Ruby { char_offset, .. }
+                    | Inline::Image { char_offset, .. }
+                    | Inline::Math { char_offset, .. }
+                    | Inline::Svg { char_offset, .. }
+                    | Inline::Break { char_offset }
+                    | Inline::CellEnd { char_offset, .. } => *char_offset = pos,
+                }
+            }
+        }
+        positions.push(pos);
+        pos_at.push(positions);
+    }
+
+    // A rule between blocks has no character of its own: a position on it
+    // is where the text after it starts, as for the rule's own place on the
+    // page. (With nothing after it, it stays at the end.)
+    {
+        let mut pending = rule_blocks.iter().rev().peekable();
+        let mut next_start: Option<usize> = None;
+        for idx in (0..blocks.len()).rev() {
+            if has_content(&blocks[idx]) {
+                next_start = pos_at[idx].first().copied();
+            } else if pending.peek().is_some_and(|&&b| b == idx)
+                || is_blank_line_block(&blocks[idx].inlines)
+            {
+                if pending.peek().is_some_and(|&&b| b == idx) {
+                    pending.next();
+                }
+                if let Some(start) = next_start {
+                    pos_at[idx].iter_mut().for_each(|p| *p = start);
+                    for inline in &mut blocks[idx].inlines {
+                        if let Inline::Text { char_offset, .. } = inline {
+                            *char_offset = start;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut anchors = HashMap::new();
+    for (id, block_idx, inline_idx) in anchor_marks {
+        let offset = pos_at
+            .get(block_idx)
+            .and_then(|positions| {
+                positions
+                    .get(inline_idx)
+                    .copied()
+                    .or_else(|| positions.last().copied())
+            })
+            .unwrap_or(pos);
+        anchors.entry(id).or_insert(offset);
+    }
+
+    let semantics = if opts.build_semantics {
+        let offsets: Vec<usize> = semantic_marks
+            .iter()
+            .map(|&(_, _, _, block_idx, inline_idx)| {
+                pos_at
+                    .get(block_idx)
+                    .and_then(|positions| {
+                        positions
+                            .get(inline_idx)
+                            .copied()
+                            .or_else(|| positions.last().copied())
+                    })
+                    .unwrap_or(pos)
+            })
+            .collect();
+        // A mark on a container element can land on the
+        // block separator before its first content; step
+        // over it so the offset points at the content.
+        let on_break = line_breaks_at(&plain_text, &offsets);
+        semantic_marks
+            .into_iter()
+            .zip(offsets.into_iter().zip(on_break))
+            .map(
+                |((types, tag, id, _, _), (offset, on_break))| SemanticEntry {
+                    types,
+                    tag,
+                    id,
+                    char_offset: CharOffset::new(offset + usize::from(on_break)),
+                },
+            )
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    if opts.build_blocks {
+        blocks.retain(|b| {
+            has_content(b)
+                || is_blank_line_block(&b.inlines)
+                || b.inlines.iter().any(|i| is_rule_mark(&elems, i))
+        });
+    } else {
+        blocks.clear();
+    }
+    ParsedChapter {
+        blocks,
+        elems,
+        plain_text,
+        anchors,
+        semantics,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_breaks_at_answers_in_the_order_asked() {
+        let text = "あ\nい\n";
+        assert_eq!(
+            line_breaks_at(text, &[3, 1, 1, 0, 4, 2, 99]),
+            [true, true, true, false, false, false, false]
+        );
+        assert!(line_breaks_at(text, &[]).is_empty());
+        assert_eq!(line_breaks_at("", &[0]), [false]);
+    }
+}

@@ -1,0 +1,160 @@
+//! 章を読む入口。
+
+use std::collections::HashMap;
+
+use super::*;
+use crate::book::*;
+
+/// Plain text of one chapter, for search and position anchoring.
+pub fn chapter_plain_text(chapter: &Chapter) -> String {
+    crate::book::guarded_default(|| {
+        #[cfg(test)]
+        fault::check("content");
+        parse_chapter_inner(
+            &chapter.xhtml,
+            &chapter.href,
+            ParseChapterOpts {
+                relations: None,
+                build_plain_text: true,
+                build_semantics: false,
+                build_blocks: false,
+            },
+        )
+        .plain_text
+    })
+}
+
+/// Extract blocks of inline content (text, ruby, images) from an XHTML
+/// document. `chapter_href` is the archive path of the document, used to
+/// resolve relative image sources. Deliberately minimal: no nested-block
+/// layout; block tags simply delimit blocks and carry tag/class for CSS.
+#[cfg(test)]
+pub fn parse_blocks(xhtml: &str, chapter_href: &str) -> Vec<Block> {
+    crate::book::guarded_default(|| parse_chapter(xhtml, chapter_href).blocks)
+}
+#[derive(Clone, Copy)]
+pub(crate) struct ParseChapterOpts {
+    pub(super) relations: Option<crate::css::SelectorRelations>,
+    pub(super) build_plain_text: bool,
+    pub(super) build_semantics: bool,
+    pub(super) build_blocks: bool,
+}
+
+/// 組版用にブロックと章内アンカーだけを抽出する。
+/// スタイルシートが要求する要素関係だけを構築し、本文文字列や意味情報の生成を省く。
+pub(crate) fn parse_blocks_for_layout(
+    xhtml: &str,
+    chapter_href: &str,
+    relations: crate::css::SelectorRelations,
+) -> (Vec<Block>, ElemTable, HashMap<String, usize>) {
+    let parsed = parse_chapter_inner(
+        xhtml,
+        chapter_href,
+        ParseChapterOpts {
+            relations: Some(relations),
+            build_plain_text: false,
+            build_semantics: false,
+            build_blocks: true,
+        },
+    );
+    (parsed.blocks, parsed.elems, parsed.anchors)
+}
+
+/// 章内の `id -> 文字位置` 対応だけを抽出する。
+/// 要素の親子・兄弟メタデータやインライン経路の複製を省き、リンク先の解決
+/// （組版の章内リンク、本を開くときの目次とメディアオーバーレイ）を高速化する。
+/// 返す文字位置は `parse_chapter` の `anchors` と同じ。
+pub(crate) fn parse_chapter_anchors(xhtml: &str, chapter_href: &str) -> HashMap<String, usize> {
+    parse_chapter_inner(
+        xhtml,
+        chapter_href,
+        ParseChapterOpts {
+            relations: None,
+            build_plain_text: false,
+            build_semantics: false,
+            build_blocks: false,
+        },
+    )
+    .anchors
+}
+
+/// Like [`parse_blocks`], plus plain text and `id` anchors.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "呼び手は関係なしの読みに替えた。全部の関係を作る読みはテストが使う"
+    )
+)]
+pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
+    crate::book::guarded(
+        || ParsedChapter {
+            blocks: Vec::new(),
+            elems: ElemTable::default(),
+            plain_text: String::new(),
+            anchors: HashMap::new(),
+            semantics: Vec::new(),
+        },
+        || {
+            parse_chapter_inner(
+                xhtml,
+                chapter_href,
+                ParseChapterOpts {
+                    relations: Some(crate::css::SelectorRelations::all()),
+                    build_plain_text: true,
+                    build_semantics: true,
+                    build_blocks: true,
+                },
+            )
+        },
+    )
+}
+
+/// 兄弟・子孫の一覧を作らない `parse_chapter`。
+/// 本文・ブロック・意味の印・アンカーは `parse_chapter` と同じで、要素の関係
+/// （前・次の兄弟、子、子孫、後ろの兄弟）だけが引けなくなる。CSS を照合しない呼び手が使う。
+pub(crate) fn parse_chapter_without_relations(xhtml: &str, chapter_href: &str) -> ParsedChapter {
+    crate::book::guarded(
+        || ParsedChapter {
+            blocks: Vec::new(),
+            elems: ElemTable::default(),
+            plain_text: String::new(),
+            anchors: HashMap::new(),
+            semantics: Vec::new(),
+        },
+        || {
+            parse_chapter_inner(
+                xhtml,
+                chapter_href,
+                ParseChapterOpts {
+                    relations: Some(crate::css::SelectorRelations::default()),
+                    build_plain_text: true,
+                    build_semantics: true,
+                    build_blocks: true,
+                },
+            )
+        },
+    )
+}
+
+/// Resolve an `<a href>` against the chapter: in-book targets become
+/// archive paths with the fragment kept; allowed external URLs
+/// (http/https/mailto/tel) stay raw. Dangerous schemes
+/// (`javascript:`, `data:`, `file:`, `vbscript:`, obfuscated
+/// variants included) resolve to an empty string, which callers
+/// treat as "no link".
+pub fn resolve_link(chapter_href: &str, href: &str) -> String {
+    let href = href.trim();
+    match url_scheme(href) {
+        Some(scheme) if scheme_allowed(&scheme) => return href.to_string(),
+        Some(_) => return String::new(),
+        None => {}
+    }
+    match href.split_once('#') {
+        Some((path, frag)) if !path.is_empty() => {
+            format!("{}#{}", resolve(chapter_href, path), percent_decode(frag))
+        }
+        Some((_, frag)) => format!("{}#{}", chapter_href, percent_decode(frag)),
+        None => resolve(chapter_href, href),
+    }
+}

@@ -1179,14 +1179,14 @@ mod tests {
     #[test]
     fn comment_start_inside_script_or_attribute_is_not_a_comment() {
         let xhtml = r#"<html><body><p title="<!--">あ</p><p>い</p></body></html>"#;
-        assert_eq!(strip_html_comments(xhtml), xhtml);
+        assert_eq!(without_comments(xhtml), xhtml);
         let parsed = parse_chapter(xhtml, "chap.xhtml");
         assert_eq!(parsed.plain_text, "あ\nい");
         // `script` and `style` text is raw: `<!--` there starts nothing.
         let raw =
             "<style>a<!--b</style><p>う</p><SCRIPT type=\"x\">if (a<!--b) {}</SCRIPT><p>え</p>";
-        assert_eq!(strip_html_comments(raw), raw);
-        assert_eq!(strip_html_comments("<p>お<!--x--></p>"), "<p>お</p>");
+        assert_eq!(without_comments(raw), raw);
+        assert_eq!(without_comments("<p>お<!--x--></p>"), "<p>お</p>");
     }
 
     #[test]
