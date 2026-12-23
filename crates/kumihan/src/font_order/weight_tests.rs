@@ -296,7 +296,7 @@ fn a_regular_request_uses_a_bold_only_family_of_the_table_before_later_stages_an
         "漢",
     );
     assert_eq!(o[0], "Noto Sans CJK KR/700", "{o:?}");
-    // 段の中では、ちょうどの面が近い面より先（香港の 2 段目が 400 を持てば、1 段目の太字より先）。
+    // 通常を求めたとき、太字の面しか無い家族は段の最後（香港の 2 段目が 400 を持てば、1 段目の太字より先）。
     let mut db = database();
     add_face(
         &mut db,
@@ -645,4 +645,199 @@ fn a_monospace_request_breaks_a_tie_in_favour_of_the_monospace_family() {
         db.push_face_info(info);
     }
     assert_eq!(monospace_order(&db, 500)[0], "Noto Sans Mono/400");
+}
+
+#[test]
+fn a_regular_request_also_keeps_the_family_of_the_table_before_an_exact_weight() {
+    // 漢字とかなが混ざる簡体字の語。先の家族（YaHei UI）が 290・400、後ろの家族（Yu Gothic）が 300・500
+    // を持っていても、300・500 は先の家族の近い太さになり、400 と同じ家族のままになる。
+    let mut db = database();
+    for (family, weight) in [
+        ("Microsoft YaHei UI", 290),
+        ("Yu Gothic", 300),
+        ("Yu Gothic", 500),
+    ] {
+        add_face(
+            &mut db,
+            family,
+            weight,
+            Stretch::Normal,
+            Style::Normal,
+            false,
+        );
+    }
+    for (weight, first) in [(300, 290), (500, 400)] {
+        let o = order(
+            &db,
+            Os::Windows,
+            HanForm::Sc,
+            "Nosuch",
+            weight,
+            &[Script::Han, Script::Hiragana],
+            "漢か",
+        );
+        assert_eq!(
+            o[0],
+            format!("Microsoft YaHei UI/{first}"),
+            "{weight} {o:?}"
+        );
+    }
+}
+
+#[test]
+fn the_first_family_of_the_table_wins_over_an_exact_weight_of_a_later_one() {
+    // 香港の 1 段目が 600 だけ、2 段目が 700 だけのとき、700 を求めても、先の家族の近い太さを使う。
+    let mut db = database();
+    for (family, weight) in [("MingLiU_HKSCS", 600), ("Microsoft JhengHei UI", 700)] {
+        add_face(
+            &mut db,
+            family,
+            weight,
+            Stretch::Normal,
+            Style::Normal,
+            false,
+        );
+    }
+    let o = order(
+        &db,
+        Os::Windows,
+        HanForm::Hk,
+        "Nosuch",
+        700,
+        &[Script::Han],
+        "漢",
+    );
+    assert_eq!(
+        o[..2],
+        ["MingLiU_HKSCS/600", "Microsoft JhengHei UI/700"],
+        "{o:?}"
+    );
+}
+
+/// PingFang が一覧に無い macOS の中国語の家族（太さは、実機の一覧のとおり）。
+const MACOS_CHINESE_WITHOUT_PINGFANG: &[(&str, &[u16])] = &[
+    ("Arial Unicode MS", &[400]),
+    ("Hiragino Sans GB", &[300, 600]),
+    ("Heiti SC", &[300, 400]),
+    ("Heiti TC", &[300, 400]),
+    ("Songti SC", &[300, 400, 700, 900]),
+    ("Songti TC", &[300, 400, 700]),
+];
+
+fn macos_chinese_database(families: &[(&str, &[u16])]) -> Database {
+    let mut db = database();
+    for &(family, weights) in families {
+        for &weight in weights {
+            add_face(
+                &mut db,
+                family,
+                weight,
+                Stretch::Normal,
+                Style::Normal,
+                false,
+            );
+        }
+    }
+    db
+}
+
+/// 無い家族を指定した本で、漢字に最初に使う面。
+fn first_chinese(db: &Database, han: HanForm, weight: u16) -> String {
+    order(db, Os::Macos, han, "無い家族", weight, &[Script::Han], "漢")[0].clone()
+}
+
+#[test]
+fn chinese_on_macos_without_pingfang() {
+    let db = macos_chinese_database(MACOS_CHINESE_WITHOUT_PINGFANG);
+    // 簡体字は、細いほうも太いほうも Hiragino Sans GB（400 の面は無いので 300）。
+    assert_eq!(first_chinese(&db, HanForm::Sc, 400), "Hiragino Sans GB/300");
+    assert_eq!(first_chinese(&db, HanForm::Sc, 700), "Hiragino Sans GB/600");
+    // 繁体字と香港は、本文が Heiti TC、太字は（Heiti TC に無いので）Songti TC。
+    for han in [HanForm::Tc, HanForm::Hk] {
+        assert_eq!(first_chinese(&db, han, 400), "Heiti TC/400", "{han:?}");
+        assert_eq!(first_chinese(&db, han, 700), "Songti TC/700", "{han:?}");
+    }
+}
+
+#[test]
+fn chinese_on_macos_prefers_pingfang() {
+    let mut families = MACOS_CHINESE_WITHOUT_PINGFANG.to_vec();
+    families.extend_from_slice(&[
+        ("PingFang SC", &[400, 600]),
+        ("PingFang TC", &[400, 600]),
+        ("PingFang HK", &[400, 600]),
+    ]);
+    let db = macos_chinese_database(&families);
+    for (han, family) in [
+        (HanForm::Sc, "PingFang SC"),
+        (HanForm::Tc, "PingFang TC"),
+        (HanForm::Hk, "PingFang HK"),
+    ] {
+        assert_eq!(first_chinese(&db, han, 400), format!("{family}/400"));
+        assert_eq!(first_chinese(&db, han, 700), format!("{family}/600"));
+    }
+}
+
+#[test]
+fn a_heavy_request_on_macos_stays_in_pingfang() {
+    // PingFang の太さは 100〜600。800・900 を求めても、後ろの Songti の 700・900 に替えない。
+    const PINGFANG: &[u16] = &[100, 200, 300, 400, 500, 600];
+    let mut families = MACOS_CHINESE_WITHOUT_PINGFANG.to_vec();
+    families.extend_from_slice(&[
+        ("PingFang SC", PINGFANG),
+        ("PingFang TC", PINGFANG),
+        ("PingFang HK", PINGFANG),
+    ]);
+    let db = macos_chinese_database(&families);
+    for (han, family) in [
+        (HanForm::Sc, "PingFang SC"),
+        (HanForm::Tc, "PingFang TC"),
+        (HanForm::Hk, "PingFang HK"),
+    ] {
+        for weight in [800, 900] {
+            assert_eq!(first_chinese(&db, han, weight), format!("{family}/600"));
+        }
+    }
+}
+
+#[test]
+fn punctuation_after_latin_letters_uses_the_region_family_before_the_catch_all_on_macos() {
+    // 欧文の字を含む語に付いた全角の約物（「Word、」）。地域の表は共通の表より後ろで引くが、何でも持つ
+    // `Arial Unicode MS` は、その地域の表よりも後ろ。
+    let db = macos_chinese_database(&[
+        ("Arial Unicode MS", &[400]),
+        ("Hiragino Sans GB", &[300, 600]),
+    ]);
+    for (han, family) in [
+        (HanForm::Ja, "Hiragino Sans/"),
+        (HanForm::Sc, "Hiragino Sans GB/"),
+    ] {
+        for weight in [400, 700] {
+            let o = order(
+                &db,
+                Os::Macos,
+                han,
+                "Nosuch",
+                weight,
+                &[AFTER_COMMON, Script::Han],
+                "Word、",
+            );
+            // 無い家族は `None` になり、`Option` の大小の比べを通ってしまうので、並びにあることを先に確かめる。
+            let position = |name: &str| {
+                let found = o.iter().position(|f| f.starts_with(name));
+                found.unwrap_or_else(|| panic!("{name} is missing: {han:?} {weight} {o:?}"))
+            };
+            // 欧文の共通の家族は、地域の表より先のまま（太字では、細い面しか無いので後ろへ回る）。
+            if weight == 400 {
+                assert!(
+                    position("Apple Color Emoji/") < position(family),
+                    "{han:?} {o:?}"
+                );
+            }
+            assert!(
+                position(family) < position("Arial Unicode MS/"),
+                "{han:?} {weight} {o:?}"
+            );
+        }
+    }
 }
