@@ -448,7 +448,9 @@ pub struct LayoutSettings {
     /// installed name is used (system fonts and fonts loaded into the engine; letter case is
     /// ignored). The words `serif`, `sans-serif`, `monospace`, `cursive` and `fantasy` without
     /// quotes are the generic families of CSS: the list stops at them. `serif` means the Mincho
-    /// family described below, and the other four mean what they mean in a style sheet.
+    /// family described below, and the other four mean what they mean in a style sheet. Which
+    /// installed family a generic family stands for is chosen by the engine for each operating
+    /// system, and chosen again when a font is loaded into the engine.
     ///
     /// When no name of the list is installed, the engine uses the first installed Mincho family of
     /// its list for the operating system and for the region of the Han characters: the language of
@@ -459,7 +461,9 @@ pub struct LayoutSettings {
     /// Text whose style sheet names only families that are not installed, and no generic family, is
     /// drawn with the body family too. Where no family of that list is installed either, the text is
     /// drawn with the fallback fonts. The page breaks then differ from a machine that has the named
-    /// family.
+    /// family. `serif` does the same when no Mincho family is installed and the language of the book
+    /// (or `default_language`) is Japanese, Chinese or Korean, so that the Latin letters do not take
+    /// another style than the Han characters; for other books it is then the generic serif family.
     ///
     /// Characters the body family does not have are drawn with the fallback fonts. So are the Han
     /// characters after a family that comes first in the style sheet, is installed and has no Han
@@ -467,7 +471,9 @@ pub struct LayoutSettings {
     /// body family.
     ///
     /// The text of SVG images is not moved to the Mincho family: only the families the list names
-    /// are made available to it.
+    /// are made available to it, and `serif` in the list makes the Mincho family of the body
+    /// available, not the generic serif family. When the body is drawn with a Mincho family, SVG
+    /// text that names no family is drawn with that family too.
     ///
     /// Bold text (`font-weight` 600 and up) is drawn with a bold face; the engine never makes a face
     /// bolder by smearing or doubling it. When the family has a face at 600 or more, the nearest one is
@@ -1119,6 +1125,9 @@ impl Engine {
             // 面を足したときだけ、作業者の写しを古くする。
             if !ids.is_empty() {
                 state.generation += 1;
+                // 足した字体が、総称の行き先の候補になることがある。
+                let os = state.system.os();
+                fonts::resolve_generic_families(state.system.db_mut(), os);
             }
             let mut families: Vec<String> = Vec::new();
             for id in &ids {

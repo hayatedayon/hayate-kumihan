@@ -293,10 +293,11 @@ pub(crate) fn system_locale_and_db() -> (String, Database) {
     let locale = choose_locale(&locales);
     let mut db = Database::new();
     db.load_system_fonts();
-    // 総称の家族が指す字体の名前。
+    // 総称の家族が指す字体の名前。OS の候補がどれも入っていないときは、この名前のままになる。
     db.set_monospace_family("Noto Sans Mono");
     db.set_sans_serif_family("Open Sans");
     db.set_serif_family("DejaVu Serif");
+    super::resolve_generic_families(&mut db, crate::font_order::Os::HOST);
     (locale, db)
 }
 

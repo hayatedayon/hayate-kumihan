@@ -88,3 +88,45 @@ fn changing_where_monospace_points_changes_the_faces_on_the_same_system() {
     let second = faces(&mut fs, &book, &settings(""));
     assert_eq!(second[&'a'], "Other Mono/400");
 }
+
+#[cfg(feature = "svg")]
+#[test]
+fn svg_text_uses_the_same_families_for_the_five_generics() {
+    use resvg::usvg::fontdb::Family as SvgFamily;
+    let mut db = Database::new();
+    for bytes in [
+        &include_bytes!("../../tests/fonts/HayateTestSerif.ttf")[..],
+        include_bytes!("../../tests/fonts/HayateTestVariable.ttf"),
+        include_bytes!("../../tests/fonts/HayateTestCff.otf"),
+        include_bytes!("../../tests/fonts/HayateTestColor.ttf"),
+        include_bytes!("../../tests/fonts/rtl/HayateTestHebrew.ttf"),
+    ] {
+        db.load_font_data(bytes.to_vec());
+    }
+    let names = [
+        "HayateTestVariable",
+        "HayateTestCff",
+        "HayateTestHebrew",
+        "HayateTestColor",
+        "HayateTestSerif",
+    ];
+    db.set_serif_family(names[0]);
+    db.set_sans_serif_family(names[1]);
+    db.set_monospace_family(names[2]);
+    db.set_cursive_family(names[3]);
+    db.set_fantasy_family(names[4]);
+    let mut fs = crate::fonts::new_font_system("ja".to_string(), db);
+    let svg = super::svg::build_svg_font_db(&mut fs, &[], &Default::default(), false, false, None);
+    for (generic, name) in [
+        SvgFamily::Serif,
+        SvgFamily::SansSerif,
+        SvgFamily::Monospace,
+        SvgFamily::Cursive,
+        SvgFamily::Fantasy,
+    ]
+    .iter()
+    .zip(names)
+    {
+        assert_eq!(svg.family_name(generic), name);
+    }
+}

@@ -779,27 +779,23 @@ fn setting_families(list: &str) -> impl Iterator<Item = SettingFamily<'_>> {
 /// 設定の `font_family` の名前と総称の語を、SVG の字体の一覧に写す家族として返す（小文字）。
 /// SVG の字は本文の家族に差し替えず、並びに書いた家族の面を写すだけ。
 ///
-/// Unix の `serif` は、総称の serif（DejaVu Serif）でなく、地域の明朝の表の家族にする。総称の serif を
-/// 写すと、家族を書いていない SVG の欧文がそちらに移る（日本語の本では Noto Serif CJK JP のままにしたい）。
-fn svg_setting_families(
-    list: &str,
-    os: crate::font_order::Os,
-    han: crate::font_order::HanForm,
-) -> impl Iterator<Item = String> + '_ {
-    setting_families(list).flat_map(move |family| {
-        let one = |name: &str| vec![name.to_ascii_lowercase()];
-        match family {
-            SettingFamily::Name(name) => one(name),
-            SettingFamily::Serif if os == crate::font_order::Os::Unix => {
-                crate::font_order::mincho(os, han)
-                    .map(|name| name.to_ascii_lowercase())
-                    .collect()
-            }
-            SettingFamily::Serif => one("serif"),
-            SettingFamily::SansSerif => one("sans-serif"),
-            SettingFamily::Monospace => one("monospace"),
-            SettingFamily::CursiveOrFantasy => one("cursive"),
-        }
+/// 設定の `serif` は、どの OS でも、総称の serif の家族でなく、本文が選ぶ明朝（`mincho`。無ければ何も
+/// 足さない）にする。総称の serif を
+/// 写すと、家族を書いていない SVG の欧文がそちら（欧文だけの家族）に移る。SVG の中に `serif` と書いた字は、
+/// 総称の serif の家族のままになる。
+fn svg_setting_families<'a>(
+    list: &'a str,
+    mincho: Option<&'a str>,
+) -> impl Iterator<Item = String> + 'a {
+    setting_families(list).filter_map(move |family| {
+        let name = match family {
+            SettingFamily::Name(name) => name,
+            SettingFamily::Serif => mincho?,
+            SettingFamily::SansSerif => "sans-serif",
+            SettingFamily::Monospace => "monospace",
+            SettingFamily::CursiveOrFantasy => "cursive",
+        };
+        Some(name.to_ascii_lowercase())
     })
 }
 
@@ -4256,8 +4252,7 @@ fn chapter_segments(
                                 let mut families = svg_font_families(b);
                                 families.extend(svg_setting_families(
                                     &settings.font_family,
-                                    shaper.fs.os(),
-                                    shaper.region(),
+                                    shaper.installed_mincho(),
                                 ));
                                 let (bold, italic) = svg_font_emphasis(b);
                                 let known = svg_fonts
@@ -4275,12 +4270,14 @@ fn chapter_segments(
                                         .unwrap_or_default();
                                     all.extend(families);
                                     let (bold, italic) = (bold || kb, italic || ki);
+                                    let preferred = shaper.body_mincho();
                                     let db = build_svg_font_db(
                                         &mut *shaper.fs,
                                         font_aliases,
                                         &all,
                                         bold,
                                         italic,
+                                        preferred,
                                     );
                                     *svg_fonts = Some((db, all, bold, italic));
                                 }

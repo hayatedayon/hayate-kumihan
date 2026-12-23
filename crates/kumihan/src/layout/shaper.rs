@@ -170,7 +170,9 @@ impl<'a> Shaper<'a> {
     /// 本文の家族。設定の `font_family` の並びの、入っている最初の家族か総称。どれも無いときと、
     /// `serif` に当たったときは、本の言語（なければ設定の既定の言語、OS の言語）の地域の明朝のうち
     /// 入っている最初の家族。要素の言語では変えない。明朝も無ければ、並びの最初の名前のままにして、
-    /// 代わりの字体の探し方に任せる（`serif` に当たったときは、総称の serif）。
+    /// 代わりの字体の探し方に任せる。`serif` に当たって明朝が無いときも、本の言語が漢字の地域を決めるなら
+    /// 同じにする（欧文だけが総称の serif になって、漢字と違う調子にならないようにする）。決めないなら、
+    /// 総称の serif にする。
     fn body_family(&mut self) -> FamilyChoice {
         if let Some(body) = &self.body {
             return body.clone();
@@ -192,7 +194,15 @@ impl<'a> Shaper<'a> {
                     }
                     first_name.get_or_insert(name);
                 }
-                SettingFamily::Serif => return self.mincho().unwrap_or(FamilyChoice::Serif),
+                SettingFamily::Serif => {
+                    return match self.mincho() {
+                        Some(mincho) => mincho,
+                        None if self.han.is_some() => {
+                            FamilyChoice::Name(first_name.unwrap_or_default().to_string())
+                        }
+                        None => FamilyChoice::Serif,
+                    };
+                }
                 SettingFamily::SansSerif => return FamilyChoice::SansSerif,
                 SettingFamily::Monospace => return FamilyChoice::Monospace,
                 SettingFamily::CursiveOrFantasy => return FamilyChoice::Serif,
@@ -209,10 +219,20 @@ impl<'a> Shaper<'a> {
 
     /// OS と地域の明朝の表の、入っている最初の家族。
     fn mincho(&mut self) -> Option<FamilyChoice> {
-        let han = self.region();
-        crate::font_order::mincho(self.fs.os(), han)
-            .find(|name| self.is_installed(name))
+        self.installed_mincho()
             .map(|name| FamilyChoice::Name(name.to_string()))
+    }
+
+    /// `mincho` の家族の名前。
+    pub(super) fn installed_mincho(&mut self) -> Option<&'static str> {
+        let han = self.region();
+        crate::font_order::mincho(self.fs.os(), han).find(|name| self.is_installed(name))
+    }
+
+    /// 本文の家族が明朝のときの、その家族の名前。SVG の中の、家族を書いていない字も、この家族にする。
+    pub(super) fn body_mincho(&mut self) -> Option<&'static str> {
+        let mincho = self.installed_mincho()?;
+        matches!(self.body_family(), FamilyChoice::Name(name) if name == mincho).then_some(mincho)
     }
 
     /// `font-family` の先頭から見て、使える最初の字体か総称。先頭の字体が無いときは、
