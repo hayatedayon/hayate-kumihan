@@ -5528,15 +5528,16 @@ fn pseudo_matches(pseudo: &Pseudo, elem: &ElemRef, path: &[&ElemRef], mctx: Matc
         Pseudo::Has(rels) => rels
             .iter()
             .any(|(comb, sel)| has_matches(comb, sel, elem, path, mctx)),
-        Pseudo::Lang(lang) => path.iter().rev().any(|e| {
-            attr_value(e, "lang")
-                .or_else(|| attr_value(e, "xml:lang"))
-                .map(|v| {
-                    let v = v.to_ascii_lowercase();
-                    v == *lang || v.starts_with(&format!("{lang}-"))
-                })
-                .unwrap_or(false)
-        }),
+        // 要素の言語は、自分から根へ向かって最初に言語の属性を持つ要素のもの。その要素の言語が合わなければ、
+        // さらに外側の要素は見ない。空の値（`lang=""`）は言語が不明の印で、どの `:lang()` にも合わない。
+        Pseudo::Lang(lang) => path
+            .iter()
+            .rev()
+            .find_map(|e| own_lang_attr(e))
+            .is_some_and(|v| {
+                let v = v.to_ascii_lowercase();
+                v == *lang || v.starts_with(&format!("{lang}-"))
+            }),
         Pseudo::Dir(dir) => {
             let actual = path
                 .iter()
@@ -8494,6 +8495,86 @@ mod tests {
             root_line_height: 1.8,
             abs_scale: 1.0,
         }
+    }
+
+    fn with_lang(tag: &str, attrs: &[(&str, &str)]) -> ElemRef {
+        let mut e = elem(tag, None);
+        e.set_attrs(
+            attrs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        );
+        e
+    }
+
+    /// `p:lang(ja)` が、この経路の `p` に当てはまるか。
+    fn lang_matches(css_lang: &str, path: Vec<ElemRef>) -> bool {
+        let css = StyleSheet::parse(&format!("p:lang({css_lang}) {{ color: red; }}"));
+        css.resolve_path(&path, &ctx()).color == [255, 0, 0, 255]
+    }
+
+    #[test]
+    fn lang_pseudo_class_follows_the_nearest_language() {
+        let body = || with_lang("body", &[]);
+        // 自分の言語。部分一致でなく、`ja-JP` は `ja` に合い、`jab` は合わない。
+        assert!(lang_matches(
+            "ja",
+            vec![body(), with_lang("p", &[("lang", "ja")])]
+        ));
+        assert!(lang_matches(
+            "ja",
+            vec![body(), with_lang("p", &[("lang", "JA-jp")])]
+        ));
+        assert!(!lang_matches(
+            "ja",
+            vec![body(), with_lang("p", &[("lang", "jab")])]
+        ));
+        // 祖先の言語は引き継ぐ。
+        assert!(lang_matches(
+            "ko",
+            vec![with_lang("body", &[("lang", "ko")]), with_lang("p", &[])]
+        ));
+        // いちばん近い言語が決める。内側が合わなければ、外側が合っていても合わない。
+        assert!(!lang_matches(
+            "ja",
+            vec![
+                with_lang("body", &[("lang", "ja")]),
+                with_lang("p", &[("lang", "en")])
+            ]
+        ));
+        assert!(lang_matches(
+            "en",
+            vec![
+                with_lang("body", &[("lang", "ja")]),
+                with_lang("p", &[("lang", "en")])
+            ]
+        ));
+        // `xml:lang` を先に読む。
+        assert!(lang_matches(
+            "ja",
+            vec![
+                body(),
+                with_lang("p", &[("lang", "en"), ("xml:lang", "ja")])
+            ]
+        ));
+        assert!(!lang_matches(
+            "en",
+            vec![
+                body(),
+                with_lang("p", &[("lang", "en"), ("xml:lang", "ja")])
+            ]
+        ));
+        // 空の値は言語が不明の印で、外側の言語にも、どの言語にも合わない。
+        assert!(!lang_matches(
+            "ja",
+            vec![
+                with_lang("body", &[("lang", "ja")]),
+                with_lang("p", &[("lang", "")])
+            ]
+        ));
+        // 言語がどこにも無ければ合わない。
+        assert!(!lang_matches("ja", vec![body(), with_lang("p", &[])]));
     }
 
     #[test]
