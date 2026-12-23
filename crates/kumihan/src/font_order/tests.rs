@@ -459,7 +459,7 @@ const GOLDEN_UNIX_TABLE: u64 = 0xe246_4196_d6eb_ff3b;
 /// （前の作りの値は 0x1f0b_6e0b_2ad8_3d4e と 0x5673_780e_0bf3_4571）で、同じ確かめをした。並びの控えと
 /// 合わせて、表が変わると落ちる。
 const GOLDEN_WINDOWS_TABLE: u64 = 0xc57f_eb4b_1b24_8f69;
-const GOLDEN_MACOS_TABLE: u64 = 0xb7b4_e0dc_5f90_b012;
+const GOLDEN_MACOS_TABLE: u64 = 0x1047_a1d1_53cf_0bfe;
 
 #[test]
 fn the_tables_are_the_recorded_tables() {

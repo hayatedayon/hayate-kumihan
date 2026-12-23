@@ -214,11 +214,11 @@ pub(crate) mod macos {
             // Korea
             HanForm::Ko => &["Apple SD Gothic Neo"],
             // Hong Kong（その家族が入っていない機械では、近い繁体字の台湾の家族に落とす）
-            HanForm::Hk => &["PingFang HK", "PingFang TC"],
-            // Taiwan
-            HanForm::Tc => &["PingFang TC"],
-            // Simplified Chinese (mainland China)
-            HanForm::Sc => &["PingFang SC"],
+            HanForm::Hk => &["PingFang HK", "PingFang TC", "Heiti TC", "Songti TC"],
+            // Taiwan（PingFang が一覧に出ない機械がある。Heiti TC には太字が無いので、太字は Songti TC）
+            HanForm::Tc => &["PingFang TC", "Heiti TC", "Songti TC"],
+            // Simplified Chinese (mainland China)（PingFang が一覧に出ない機械は Hiragino Sans GB から）
+            HanForm::Sc => &["PingFang SC", "Hiragino Sans GB", "Heiti SC", "Songti SC"],
         }
     }
 

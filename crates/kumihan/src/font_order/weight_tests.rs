@@ -713,3 +713,89 @@ fn the_first_family_of_the_table_wins_over_an_exact_weight_of_a_later_one() {
         "{o:?}"
     );
 }
+
+/// PingFang が一覧に無い macOS の中国語の家族（太さは、実機の一覧のとおり）。
+const MACOS_CHINESE_WITHOUT_PINGFANG: &[(&str, &[u16])] = &[
+    ("Arial Unicode MS", &[400]),
+    ("Hiragino Sans GB", &[300, 600]),
+    ("Heiti SC", &[300, 400]),
+    ("Heiti TC", &[300, 400]),
+    ("Songti SC", &[300, 400, 700, 900]),
+    ("Songti TC", &[300, 400, 700]),
+];
+
+fn macos_chinese_database(families: &[(&str, &[u16])]) -> Database {
+    let mut db = database();
+    for &(family, weights) in families {
+        for &weight in weights {
+            add_face(
+                &mut db,
+                family,
+                weight,
+                Stretch::Normal,
+                Style::Normal,
+                false,
+            );
+        }
+    }
+    db
+}
+
+/// 無い家族を指定した本で、漢字に最初に使う面。
+fn first_chinese(db: &Database, han: HanForm, weight: u16) -> String {
+    order(db, Os::Macos, han, "無い家族", weight, &[Script::Han], "漢")[0].clone()
+}
+
+#[test]
+fn chinese_on_macos_without_pingfang() {
+    let db = macos_chinese_database(MACOS_CHINESE_WITHOUT_PINGFANG);
+    // 簡体字は、細いほうも太いほうも Hiragino Sans GB（400 の面は無いので 300）。
+    assert_eq!(first_chinese(&db, HanForm::Sc, 400), "Hiragino Sans GB/300");
+    assert_eq!(first_chinese(&db, HanForm::Sc, 700), "Hiragino Sans GB/600");
+    // 繁体字と香港は、本文が Heiti TC、太字は（Heiti TC に無いので）Songti TC。
+    for han in [HanForm::Tc, HanForm::Hk] {
+        assert_eq!(first_chinese(&db, han, 400), "Heiti TC/400", "{han:?}");
+        assert_eq!(first_chinese(&db, han, 700), "Songti TC/700", "{han:?}");
+    }
+}
+
+#[test]
+fn chinese_on_macos_prefers_pingfang() {
+    let mut families = MACOS_CHINESE_WITHOUT_PINGFANG.to_vec();
+    families.extend_from_slice(&[
+        ("PingFang SC", &[400, 600]),
+        ("PingFang TC", &[400, 600]),
+        ("PingFang HK", &[400, 600]),
+    ]);
+    let db = macos_chinese_database(&families);
+    for (han, family) in [
+        (HanForm::Sc, "PingFang SC"),
+        (HanForm::Tc, "PingFang TC"),
+        (HanForm::Hk, "PingFang HK"),
+    ] {
+        assert_eq!(first_chinese(&db, han, 400), format!("{family}/400"));
+        assert_eq!(first_chinese(&db, han, 700), format!("{family}/600"));
+    }
+}
+
+#[test]
+fn a_heavy_request_on_macos_stays_in_pingfang() {
+    // PingFang の太さは 100〜600。800・900 を求めても、後ろの Songti の 700・900 に替えない。
+    const PINGFANG: &[u16] = &[100, 200, 300, 400, 500, 600];
+    let mut families = MACOS_CHINESE_WITHOUT_PINGFANG.to_vec();
+    families.extend_from_slice(&[
+        ("PingFang SC", PINGFANG),
+        ("PingFang TC", PINGFANG),
+        ("PingFang HK", PINGFANG),
+    ]);
+    let db = macos_chinese_database(&families);
+    for (han, family) in [
+        (HanForm::Sc, "PingFang SC"),
+        (HanForm::Tc, "PingFang TC"),
+        (HanForm::Hk, "PingFang HK"),
+    ] {
+        for weight in [800, 900] {
+            assert_eq!(first_chinese(&db, han, weight), format!("{family}/600"));
+        }
+    }
+}
