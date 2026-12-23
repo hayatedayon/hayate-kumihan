@@ -54,6 +54,11 @@ impl ElemTable {
     /// 行の数だけでは、属性の多い要素を並べた章で、行の大きさが入力の何倍にもなりうる。
     pub(crate) const MAX_HEAP_BYTES: usize = 3 << 27;
 
+    /// 鎖の親の行。根の行には無い。
+    pub(crate) fn parent(&self, id: ElemId) -> Option<ElemId> {
+        self.rows[id.index()].parent()
+    }
+
     pub(crate) fn push(&mut self, elem: ElemRef, parent: Option<ElemId>) -> ElemId {
         self.push_within(elem, parent, Self::MAX_HEAP_BYTES)
     }
