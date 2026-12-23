@@ -207,6 +207,7 @@ fn bold_face_of(fs: &mut crate::fonts::FontSystem, lang: &str, text: &str, targe
 #[test]
 fn a_thin_face_of_the_region_is_used_when_the_bold_family_lacks_the_character() {
     let mut fs = font_system(Os::Windows, "ja");
+    crate::test_faces::remove_mincho(fs.db_mut());
     add_face(&mut fs, "MingLiU_HKSCS", 400);
     add_face(&mut fs, "Microsoft JhengHei UI", 700);
     without_han(&mut fs, |f| {
@@ -225,6 +226,7 @@ fn a_thin_face_of_the_region_is_used_when_the_bold_family_lacks_the_character() 
 #[test]
 fn a_thin_face_of_a_later_script_is_used_when_the_bold_family_lacks_the_character() {
     let mut fs = font_system(Os::Unix, "ja");
+    crate::test_faces::remove_mincho(fs.db_mut());
     add_face(&mut fs, "Noto Sans CJK KR", 400);
     without_han(&mut fs, |f| {
         f.families.iter().any(|(n, _)| {

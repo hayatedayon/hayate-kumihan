@@ -2226,6 +2226,57 @@ mod tests {
         assert!(faces[faces.len() - 1].0, "{faces:?}");
     }
 
+    /// 本の字体の内部の家族名は、大文字にしても CSS や設定から名指しできない（名指しできると、ほかに
+    /// 開いている本の字体で組まれる）。全本共通の印と、本ごとの名前の 2 通り。
+    #[test]
+    fn an_internal_name_of_a_book_font_in_capitals_does_not_reach_another_book() {
+        let mut engine = engine_without_fonts();
+        engine
+            .load_user_font_bytes(&static_font("HayateUserFont_", 400))
+            .unwrap();
+        let other = book_with_faces(
+            vec![("r.ttf", "400", static_font("HayateSwapFont_", 400))],
+            "<p class=\"e\">abc</p>",
+        );
+        let mut other = engine.session(other).unwrap();
+        let laid = other.layout(&settings()).unwrap();
+        assert!(glyph_faces(engine.fonts(), &laid.pages)[0].0);
+        let internal = engine
+            .fonts()
+            .lock()
+            .system
+            .db()
+            .faces()
+            .map(|face| face.families[0].0.clone())
+            .find(|name| name.starts_with(crate::fonts::BOOK_FAMILY_PREFIX))
+            .expect("本の面がある");
+        for name in [crate::fonts::BOOK_FAMILY_MARKER, &internal] {
+            let name = name.to_ascii_uppercase();
+            let list = format!("\"{name}\", HayateUserFont_");
+            // CSS ファイル、style 属性、設定の font_family の 3 通り。
+            let mut in_file = book_with_faces(Vec::new(), "<p class=\"e\">abc</p>");
+            in_file.css_files[0].1 = format!("p.e {{ font-family: {list}; }}");
+            in_file.css = in_file.css_files[0].1.clone();
+            let attribute = format!("<p style='font-family: {list}'>abc</p>");
+            let in_attribute = book_with_faces(Vec::new(), &attribute);
+            let plain = book_with_faces(Vec::new(), "<p>abc</p>");
+            let by_setting = LayoutSettings {
+                font_family: list.clone(),
+                ..settings()
+            };
+            for (from, book, settings) in [
+                ("css file", in_file, settings()),
+                ("attribute", in_attribute, settings()),
+                ("setting", plain, by_setting),
+            ] {
+                let laid = engine.session(book).unwrap().layout(&settings).unwrap();
+                let faces = glyph_faces(engine.fonts(), &laid.pages);
+                assert!(!faces.is_empty(), "{name:?} {from}");
+                assert!(faces.iter().all(|f| !f.0), "{name:?} {from}: {faces:?}");
+            }
+        }
+    }
+
     /// 家族 `Emb` の `@font-face` を面ごとに持つ本。`faces` は (字体のファイル, `font-weight` の宣言, 字体)。
     fn book_with_faces(faces: Vec<(&str, &str, Vec<u8>)>, body: &str) -> Book {
         let mut book = book_with_font("Emb", Vec::new(), "x");

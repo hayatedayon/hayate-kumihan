@@ -541,6 +541,10 @@ fn latin_with_punctuation(
         format!("<html><body><p lang=\"{lang}\">本{words}語</p></body></html><style>{css}</style>");
     let book = book_of(&xhtml);
     let mut fs = font_system(os, "en-US");
+    // 「指定の家族が無い」場合は、本文の明朝にも当たらない一覧で、表の並びを見る。
+    if family == "Nosuch" {
+        crate::test_faces::remove_mincho(fs.db_mut());
+    }
     latin_only_common_faces(&mut fs, os);
     if book_font {
         install_book_face(&mut fs);

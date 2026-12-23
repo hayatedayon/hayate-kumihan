@@ -2446,4 +2446,21 @@ mod tests {
         // The second face is wider and flatter.
         assert!(b.0 > a.0 && b.1 < a.1, "{:?} {:?}", (a.0, a.1), (b.0, b.1));
     }
+
+    /// 本文の明朝は字体の一覧にあるかで決まるので、明朝を後から入れた機械では字体の環境の鍵が変わり、
+    /// 前に保存したページ割りは使われない。
+    #[test]
+    fn installing_a_mincho_changes_the_font_environment_key() {
+        let (mut system, _) = crate::test_faces::font_system("ja");
+        crate::test_faces::remove_mincho(system.db_mut());
+        let before = environment_key_of(&system, &HashMap::new());
+        let mut info = system.db().faces().next().expect("面がある").clone();
+        info.families = vec![(
+            "Yu Mincho".to_string(),
+            fontdb::Language::English_UnitedStates,
+        )];
+        info.post_script_name = "YuMincho-Regular".to_string();
+        system.db_mut().push_face_info(info);
+        assert_ne!(environment_key_of(&system, &HashMap::new()), before);
+    }
 }

@@ -569,13 +569,15 @@ mod tests {
     }
 
     /// The settings that were the default when the fixed keys below were taken
-    /// (a page of 1200 x 1600, a font size of 42 and a margin of 90).
+    /// (a page of 1200 x 1600, a font size of 42, a margin of 90 and the
+    /// family `Noto Serif CJK JP`).
     fn earlier_default_settings() -> LayoutSettings {
         LayoutSettings {
             page_width: 1200.0,
             page_height: 1600.0,
             margin: 90.0,
             font_size: 42.0,
+            font_family: "Noto Serif CJK JP".to_string(),
             ..LayoutSettings::default()
         }
     }
@@ -874,7 +876,7 @@ mod tests {
     /// in a separate script, not by this code.
     const BOOK_KEY_OF_AN_EMPTY_BOOK: u64 = 13_055_558_309_906_261_613;
     const SETTINGS_KEY_OF_THE_EARLIER_DEFAULTS: u64 = 5_818_190_870_254_421_025;
-    const SETTINGS_KEY_OF_THE_DEFAULTS: u64 = 2_371_675_553_544_355_402;
+    const SETTINGS_KEY_OF_THE_DEFAULTS: u64 = 3_244_908_336_850_298_562;
 
     #[test]
     fn cache_round_trip_and_match() {

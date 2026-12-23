@@ -188,6 +188,11 @@ impl FontSystem {
         )
     }
 
+    /// 代わりの字体と明朝の表を引く OS。
+    pub(crate) fn os(&self) -> crate::font_order::Os {
+        self.os
+    }
+
     /// 漢字の代わりの字体を選ぶ地域。
     pub(crate) fn han(&self) -> crate::font_order::HanForm {
         self.han
