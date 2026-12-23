@@ -9,8 +9,12 @@
 //! text, like everywhere else in this crate.
 
 use crate::book::Book;
+use crate::contents::chapter_indexes;
+#[cfg(test)]
+use crate::contents::count_work;
 use crate::html::{parse_chapter_without_relations, Inline, ParsedChapter};
 use crate::location::CharOffset;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// What kind of note a body is, from its `epub:type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,17 +147,20 @@ fn inline_note(
     found
 }
 
+/// `plain` is the part of the chapter plain text that starts at char
+/// `base`; `char_start` (>= `base`) and `char_end` are offsets in the chapter.
 fn make_footnote(
     kind: NoteKind,
     id: Option<String>,
     chapter_index: usize,
     plain: &[char],
+    base: usize,
     char_start: usize,
     char_end: usize,
 ) -> Footnote {
     // Trim surrounding whitespace (including block separators).
-    let mut start = char_start.min(plain.len());
-    let mut end = char_end.min(plain.len()).max(start);
+    let mut start = (char_start - base).min(plain.len());
+    let mut end = char_end.saturating_sub(base).min(plain.len()).max(start);
     while start < end && plain[start].is_whitespace() {
         start += 1;
     }
@@ -170,8 +177,8 @@ fn make_footnote(
         kind,
         id,
         chapter_index,
-        char_start: CharOffset::new(start),
-        char_end: CharOffset::new(end),
+        char_start: CharOffset::new(base + start),
+        char_end: CharOffset::new(base + end),
         text: plain[start..text_end].iter().collect(),
         truncated,
     }
@@ -189,7 +196,15 @@ fn typed_notes(chapter_index: usize, parsed: &ParsedChapter) -> Vec<Footnote> {
                  notes: &mut Vec<Footnote>| {
         if let Some((kind, id, start, end)) = open.take() {
             if notes.len() < MAX_NOTES {
-                notes.push(make_footnote(kind, id, chapter_index, &plain, start, end));
+                notes.push(make_footnote(
+                    kind,
+                    id,
+                    chapter_index,
+                    &plain,
+                    0,
+                    start,
+                    end,
+                ));
             }
         }
     };
@@ -221,6 +236,159 @@ fn typed_notes(chapter_index: usize, parsed: &ParsedChapter) -> Vec<Footnote> {
     notes
 }
 
+/// 章の中の位置。(章の番号, 文字の位置)。
+type Spot = (usize, usize);
+
+/// 両端を含む範囲の並びから、位置を含む最初のものを引く。
+struct Ranges<K> {
+    ranges: Vec<(K, K)>,
+    /// 先頭からその番号までの、終わりの最大。
+    reach: Vec<K>,
+    /// 始まりが減らない順に並んでいるか。
+    sorted: bool,
+}
+
+impl<K: Copy + Ord + Default> Ranges<K> {
+    fn new(ranges: impl Iterator<Item = (K, K)>) -> Self {
+        let ranges: Vec<(K, K)> = ranges.collect();
+        let mut furthest = K::default();
+        let reach = ranges
+            .iter()
+            .map(|&(_, end)| {
+                furthest = furthest.max(end);
+                furthest
+            })
+            .collect();
+        let sorted = ranges.windows(2).all(|w| w[0].0 <= w[1].0);
+        Ranges {
+            ranges,
+            reach,
+            sorted,
+        }
+    }
+
+    fn first_containing(&self, at: K) -> Option<usize> {
+        let holds = |&(start, end): &(K, K)| start <= at && at <= end;
+        if !self.sorted {
+            return self.ranges.iter().position(|range| {
+                #[cfg(test)]
+                count_work(1);
+                holds(range)
+            });
+        }
+        #[cfg(test)]
+        count_work(1);
+        // 終わりが位置に届く最初の範囲。これより後ろは始まりがこれ以上なので、
+        // これが含まなければ、含むものは無い。
+        let index = self.reach.partition_point(|&end| end < at);
+        self.ranges
+            .get(index)
+            .filter(|range| holds(range))
+            .map(|_| index)
+    }
+}
+
+/// どれかの注が覆っている位置。重なる範囲はまとめて持つ。
+#[derive(Default)]
+struct Covered(BTreeMap<Spot, Spot>);
+
+impl Covered {
+    fn add(&mut self, note: &Footnote) {
+        let mut start = (note.chapter_index, note.char_start.get());
+        let mut end = (note.chapter_index, note.char_end.get());
+        if let Some((&before, &before_end)) = self.0.range(..=start).next_back() {
+            if before_end >= start {
+                start = before;
+                end = end.max(before_end);
+            }
+        }
+        while let Some((&next, &next_end)) = self.0.range(start..).next() {
+            if next > end {
+                break;
+            }
+            end = end.max(next_end);
+            self.0.remove(&next);
+        }
+        self.0.insert(start, end);
+    }
+
+    fn contains(&self, at: Spot) -> bool {
+        #[cfg(test)]
+        count_work(1);
+        self.0
+            .range(..=at)
+            .next_back()
+            .is_some_and(|(_, &end)| at <= end)
+    }
+}
+
+/// [`ChapterBlocks::marks`] に 1 つ覚える間隔（字の数）。
+const MARK_EVERY: usize = 256;
+
+/// 章の中の位置と番号を 32 ビットにする。章の大きさの上限の中なら変わらない。
+fn narrow(value: usize) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+/// 型の無い行き先を注にするときに使う、章ごとの表。本文の写しは持たない。
+struct ChapterBlocks {
+    /// `plain_text` の `MARK_EVERY` 字ごとのバイトの位置。
+    marks: Vec<usize>,
+    /// `plain_text` の字の数。
+    len: usize,
+    /// 中身のあるブロックの、本文の中の範囲。全部の行き先の章の分を持つので、位置は
+    /// `u32` に詰める。
+    ranges: Ranges<u32>,
+    /// `ranges` の番号から `ParsedChapter::blocks` の番号。
+    blocks: Vec<u32>,
+}
+
+impl ChapterBlocks {
+    fn new(parsed: &ParsedChapter) -> Self {
+        let mut marks = Vec::new();
+        let mut len = 0;
+        for (byte, _) in parsed.plain_text.char_indices() {
+            if len % MARK_EVERY == 0 {
+                marks.push(byte);
+            }
+            len += 1;
+        }
+        #[cfg(test)]
+        count_work(len + parsed.blocks.len());
+        let mut blocks = Vec::new();
+        let ranges = Ranges::new(parsed.blocks.iter().enumerate().filter_map(|(i, block)| {
+            let start = block.inlines.first()?.char_offset();
+            let end = block
+                .inlines
+                .iter()
+                .map(|inline| inline.char_offset() + inline.char_len())
+                .max()
+                .unwrap_or(start);
+            blocks.push(narrow(i));
+            Some((narrow(start), narrow(end)))
+        }));
+        ChapterBlocks {
+            marks,
+            len,
+            ranges,
+            blocks,
+        }
+    }
+
+    /// `plain` の `start` 字目から `end` 字目の手前まで。本文の外は含めない。
+    fn chars(&self, plain: &str, start: usize, end: usize) -> Vec<char> {
+        if start >= self.len {
+            return Vec::new();
+        }
+        let from = self.marks[start / MARK_EVERY];
+        plain[from..]
+            .chars()
+            .skip(start % MARK_EVERY)
+            .take(end.saturating_sub(start))
+            .collect()
+    }
+}
+
 /// All note bodies in the book, in document order. Includes
 /// notes in non-linear chapters (the usual home of endnotes)
 /// and `noteref` targets that carry no note `epub:type`.
@@ -245,6 +413,11 @@ fn collect_footnotes(book: &Book, parsed: &[ParsedChapter]) -> Vec<Footnote> {
     }
     // noteref targets without a note epub:type: the block holding
     // the anchor is the note body.
+    let mut covered = Covered::default();
+    for note in &notes {
+        covered.add(note);
+    }
+    let mut tables: HashMap<usize, ChapterBlocks> = HashMap::new();
     for reference in raw_references(book, parsed) {
         if notes.len() >= MAX_NOTES {
             break;
@@ -254,18 +427,23 @@ fn collect_footnotes(book: &Book, parsed: &[ParsedChapter]) -> Vec<Footnote> {
         else {
             continue;
         };
-        let already = notes.iter().any(|n| {
-            n.chapter_index == target_chapter
-                && target_offset >= n.char_start
-                && target_offset <= n.char_end
-        });
-        if already {
+        if covered.contains((target_chapter, target_offset.get())) {
             continue;
         }
         let Some(chapter) = parsed.get(target_chapter) else {
             continue;
         };
-        if let Some(note) = block_note(target_chapter, chapter, target_offset.get(), &reference) {
+        let table = tables
+            .entry(target_chapter)
+            .or_insert_with(|| ChapterBlocks::new(chapter));
+        if let Some(note) = block_note(
+            target_chapter,
+            chapter,
+            table,
+            target_offset.get(),
+            &reference,
+        ) {
+            covered.add(&note);
             notes.push(note);
         }
     }
@@ -278,41 +456,40 @@ fn collect_footnotes(book: &Book, parsed: &[ParsedChapter]) -> Vec<Footnote> {
 fn block_note(
     chapter_index: usize,
     parsed: &ParsedChapter,
+    table: &ChapterBlocks,
     offset: usize,
     reference: &NoteReference,
 ) -> Option<Footnote> {
-    let plain: Vec<char> = parsed.plain_text.chars().collect();
-    for block in &parsed.blocks {
-        let Some(first) = block.inlines.first() else {
-            continue;
-        };
-        let start = first.char_offset();
-        let end = block
-            .inlines
-            .iter()
-            .map(|i| i.char_offset() + i.char_len())
-            .max()
-            .unwrap_or(start);
-        if offset >= start && offset <= end {
-            let id = reference
-                .href
-                .split_once('#')
-                .map(|(_, frag)| frag.to_string());
-            // An <aside> ancestor names the kind; anything else is
-            // still a note body by virtue of being referenced.
-            let kind = if parsed.elems.chain(block.elem).any(|e| e.tag == "aside") {
-                NoteKind::Aside
-            } else {
-                NoteKind::Footnote
-            };
-            return Some(make_footnote(kind, id, chapter_index, &plain, start, end));
-        }
-    }
-    None
+    let index = table.ranges.first_containing(narrow(offset))?;
+    let (start, end) = table.ranges.ranges[index];
+    let (start, end) = (start as usize, end as usize);
+    let block = &parsed.blocks[table.blocks[index] as usize];
+    let id = reference
+        .href
+        .split_once('#')
+        .map(|(_, frag)| frag.to_string());
+    // An <aside> ancestor names the kind; anything else is
+    // still a note body by virtue of being referenced.
+    let kind = if parsed.elems.chain(block.elem).any(|e| e.tag == "aside") {
+        NoteKind::Aside
+    } else {
+        NoteKind::Footnote
+    };
+    let base = start.min(table.len);
+    Some(make_footnote(
+        kind,
+        id,
+        chapter_index,
+        &table.chars(&parsed.plain_text, base, end),
+        base,
+        base,
+        end,
+    ))
 }
 
 /// References before note bodies are attached.
 fn raw_references(book: &Book, parsed: &[ParsedChapter]) -> Vec<NoteReference> {
+    let chapters = chapter_indexes(book);
     let mut refs: Vec<NoteReference> = Vec::new();
     for (ci, chapter) in parsed.iter().enumerate() {
         for block in &chapter.blocks {
@@ -350,7 +527,7 @@ fn raw_references(book: &Book, parsed: &[ParsedChapter]) -> Vec<NoteReference> {
                 if refs.len() >= MAX_NOTES {
                     return refs;
                 }
-                let (target_chapter, target_offset) = resolve_target(book, parsed, href);
+                let (target_chapter, target_offset) = resolve_target(&chapters, parsed, href);
                 refs.push(NoteReference {
                     chapter_index: ci,
                     char_start: CharOffset::new(start),
@@ -368,7 +545,7 @@ fn raw_references(book: &Book, parsed: &[ParsedChapter]) -> Vec<NoteReference> {
 }
 
 fn resolve_target(
-    book: &Book,
+    chapters: &HashMap<&str, usize>,
     parsed: &[ParsedChapter],
     href: &str,
 ) -> (Option<usize>, Option<CharOffset>) {
@@ -376,7 +553,9 @@ fn resolve_target(
         Some((p, f)) => (p, Some(f)),
         None => (href, None),
     };
-    let Some(ci) = book.chapters.iter().position(|c| c.href == path) else {
+    #[cfg(test)]
+    count_work(1);
+    let Some(&ci) = chapters.get(path) else {
         return (None, None);
     };
     let offset = match fragment {
@@ -399,6 +578,18 @@ pub fn note_references(book: &Book) -> Vec<NoteReference> {
             .collect();
         let notes = collect_footnotes(book, &parsed);
         let mut refs = raw_references(book, &parsed);
+        let chapters = chapter_indexes(book);
+        let note_ranges = Ranges::new(notes.iter().map(|n| {
+            (
+                (n.chapter_index, n.char_start.get()),
+                (n.chapter_index, n.char_end.get()),
+            )
+        }));
+        // 参照を置いた場所。
+        let mut placed: HashSet<Spot> = refs
+            .iter()
+            .map(|r| (r.chapter_index, r.char_start.get()))
+            .collect();
         // Plain links whose target is a note body.
         for (ci, chapter) in parsed.iter().enumerate() {
             for block in &chapter.blocks {
@@ -413,22 +604,20 @@ pub fn note_references(book: &Book) -> Vec<NoteReference> {
                         continue;
                     }
                     let start = inline.char_offset();
-                    if refs
-                        .iter()
-                        .any(|r| r.chapter_index == ci && r.char_start == CharOffset::new(start))
-                    {
+                    #[cfg(test)]
+                    count_work(1);
+                    if placed.contains(&(ci, start)) {
                         continue;
                     }
-                    let (target_chapter, target_offset) = resolve_target(book, &parsed, href);
+                    let (target_chapter, target_offset) = resolve_target(&chapters, &parsed, href);
                     let (Some(tc), Some(to)) = (target_chapter, target_offset) else {
                         continue;
                     };
-                    let hits_note = notes
-                        .iter()
-                        .any(|n| n.chapter_index == tc && to >= n.char_start && to <= n.char_end);
+                    let hits_note = note_ranges.first_containing((tc, to.get())).is_some();
                     if !hits_note || refs.len() >= MAX_NOTES {
                         continue;
                     }
+                    placed.insert((ci, start));
                     refs.push(NoteReference {
                         chapter_index: ci,
                         char_start: CharOffset::new(start),
@@ -445,10 +634,9 @@ pub fn note_references(book: &Book) -> Vec<NoteReference> {
         refs.sort_by_key(|r| (r.chapter_index, r.char_start));
         for reference in &mut refs {
             if let (Some(tc), Some(to)) = (reference.target_chapter, reference.target_offset) {
-                reference.note = notes
-                    .iter()
-                    .find(|n| n.chapter_index == tc && to >= n.char_start && to <= n.char_end)
-                    .cloned();
+                reference.note = note_ranges
+                    .first_containing((tc, to.get()))
+                    .map(|i| notes[i].clone());
             }
         }
         refs
@@ -465,7 +653,8 @@ pub fn footnote_for_href(book: &Book, href: &str) -> Option<Footnote> {
             .iter()
             .map(|c| parse_chapter_without_relations(&c.xhtml, &c.href))
             .collect();
-        let (target_chapter, target_offset) = resolve_target(book, &parsed, href);
+        let chapters = chapter_indexes(book);
+        let (target_chapter, target_offset) = resolve_target(&chapters, &parsed, href);
         let (tc, to) = (target_chapter?, target_offset?);
         collect_footnotes(book, &parsed)
             .into_iter()
@@ -477,6 +666,52 @@ pub fn footnote_for_href(book: &Book, href: &str) -> Option<Footnote> {
 mod tests {
     use super::*;
     use crate::book::Chapter;
+
+    /// 並びを順に見たときと同じ番号を返す。重なり、順の乱れ、章の境目も含める。
+    #[test]
+    fn ranges_find_the_same_first_entry_as_a_scan() {
+        let mut seed = 1u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % n
+        };
+        for round in 0..2000 {
+            let mut ranges: Vec<(Spot, Spot)> = (0..next(12))
+                .map(|_| {
+                    let (chapter, start) = (next(3) as usize, next(20) as usize);
+                    ((chapter, start), (chapter, start + next(8) as usize))
+                })
+                .collect();
+            if round % 4 != 0 {
+                ranges.sort_by_key(|r| r.0);
+            }
+            let index = Ranges::new(ranges.iter().copied());
+            let mut covered = Covered::default();
+            for &(start, end) in &ranges {
+                covered.add(&make_footnote(
+                    NoteKind::Footnote,
+                    None,
+                    start.0,
+                    &['a'; 40],
+                    0,
+                    start.1,
+                    end.1,
+                ));
+            }
+            for chapter in 0..3 {
+                for at in 0..30 {
+                    let spot = (chapter, at);
+                    let scan = ranges.iter().position(|r| r.0 <= spot && spot <= r.1);
+                    assert_eq!(index.first_containing(spot), scan, "{ranges:?} {spot:?}");
+                    assert_eq!(
+                        covered.contains(spot),
+                        scan.is_some(),
+                        "{ranges:?} {spot:?}"
+                    );
+                }
+            }
+        }
+    }
 
     fn book(chapters: Vec<&str>) -> Book {
         Book {

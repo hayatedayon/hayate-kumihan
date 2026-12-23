@@ -182,6 +182,8 @@ mod kfx;
 mod kinsoku_table_tests;
 mod layout;
 pub mod lazy;
+#[cfg(test)]
+mod link_list_tests;
 mod location;
 pub mod media_overlay;
 #[cfg(feature = "mobi")]

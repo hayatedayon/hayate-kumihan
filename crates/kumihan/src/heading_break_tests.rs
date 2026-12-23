@@ -112,3 +112,25 @@ fn a_heading_stays_with_the_first_lines_of_a_block_longer_than_a_page() {
         assert_eq!(page_of(&pages, '見'), page_of(&pages, '本'), "n={n}");
     }
 }
+
+/// `unit` を `n` 個並べた本を組むときの、先読みの仕事の回数。
+fn lookahead_work(unit: &str, n: usize) -> usize {
+    crate::layout::AVOID_LOOKAHEAD_WORK.with(|w| w.set(0));
+    lay(&unit.repeat(n), "", false);
+    crate::layout::AVOID_LOOKAHEAD_WORK.with(|w| w.get())
+}
+
+#[test]
+fn a_long_run_of_blocks_kept_with_the_next_is_not_rescanned_for_every_block() {
+    for unit in [
+        "<h2>あ</h2>",
+        "<p style=\"break-after:avoid\">あ</p>",
+        "<p style=\"break-after:avoid;margin:0\">あ</p>",
+    ] {
+        let small = lookahead_work(unit, 500);
+        let large = lookahead_work(unit, 2000);
+        // 4 倍の数なら、仕事も 4 倍ほど。並びの終わりまで毎回見ると 16 倍になる。
+        assert!(small > 0, "{unit}");
+        assert!(large < small * 6, "{unit}: {small} -> {large}");
+    }
+}
