@@ -492,6 +492,7 @@ impl Shaper<'_> {
                     if g.glyph_id == 0 && !g.ch.is_whitespace() {
                         g.font_id = replacement.font_id;
                         g.glyph_id = replacement.glyph_id;
+                        g.flags = replacement.flags;
                         if g.advance <= 0.0 {
                             g.advance = replacement.advance;
                         }
