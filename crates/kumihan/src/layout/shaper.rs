@@ -135,12 +135,20 @@ impl<'a> Shaper<'a> {
     }
 
     /// `name` に当たる、字体の一覧の家族名。CSS と同じく大文字と小文字は区別しないが、字体を引くときは
-    /// 一覧の綴りで引く。
+    /// 一覧の綴りで引く。本の字体の面と内部の名前は数えない（大文字にした内部の名前で、ほかに開いている
+    /// 本の字体を指せないように。本の字体は別名で引く）。
     fn installed_name(&mut self, name: &str) -> Option<&str> {
         let key = name.to_ascii_lowercase();
         if !self.installed.contains_key(&key) {
             let mut found = None;
-            for (family, _) in self.fs.db().faces().flat_map(|face| &face.families) {
+            let families = self
+                .fs
+                .db()
+                .faces()
+                .filter(|face| !crate::fonts::is_book_face(face))
+                .flat_map(|face| &face.families)
+                .filter(|(family, _)| !family.starts_with(crate::fonts::BOOK_FAMILY_PREFIX));
+            for (family, _) in families {
                 if family == name {
                     found = Some(family.clone());
                     break;
@@ -213,6 +221,14 @@ impl<'a> Shaper<'a> {
         let chosen = match self.usable_family_of(style) {
             FamilyChoice::Body => self.body_family(),
             other => other.clone(),
+        };
+        // CSS の家族名は大文字と小文字を区別しないが、字体を引くときは一覧の綴りで引く。
+        let chosen = match chosen {
+            FamilyChoice::Name(name) => match self.installed_name(&name) {
+                Some(found) => FamilyChoice::Name(found.to_string()),
+                None => FamilyChoice::Name(name),
+            },
+            other => other,
         };
         if self.has_other_fonts || self.own.is_empty() {
             return chosen;

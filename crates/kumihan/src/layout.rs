@@ -10950,7 +10950,7 @@ mod glyph_tests {
                 &mut shaper,
                 &format!("A, {}, monospace", installed.to_ascii_uppercase())
             ),
-            format!("name:{}", installed.to_ascii_uppercase())
+            format!("name:{installed}")
         );
         // 先頭の字体があれば、後ろは見ない。
         assert_eq!(

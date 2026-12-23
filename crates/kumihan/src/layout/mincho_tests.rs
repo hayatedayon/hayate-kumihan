@@ -398,3 +398,21 @@ fn without_the_mincho_of_the_os_the_noto_mincho_of_the_region_is_used() {
     );
     assert_eq!(face_of(&mut fs, "", "serif"), "Noto Serif JP/400");
 }
+
+/// 本の CSS の家族名は、大文字と小文字が違うだけなら、入っている家族。
+#[test]
+fn family_names_in_a_style_sheet_ignore_letter_case() {
+    let mut fs = all_mincho(Os::Windows, "ja");
+    for style in [
+        "font-family: \"Yu Mincho\"",
+        "font-family: \"yu mincho\"",
+        "font-family: YU MINCHO, sans-serif",
+        "font-family: \"Nosuch\", yu MINCHO",
+    ] {
+        assert_eq!(
+            face_of(&mut fs, style, "DejaVu Serif"),
+            "Yu Mincho/400",
+            "{style}"
+        );
+    }
+}
