@@ -1150,13 +1150,6 @@ impl Fonts {
         if !device_size.is_finite() || device_size > MAX_GLYPH_DEVICE_SIZE {
             return None;
         }
-        let key = GlyphKey {
-            font_id: glyph.font_id.0,
-            glyph_id: glyph.glyph_id,
-            size_bits: device_size.to_bits(),
-            weight: glyph.weight.0,
-            flags: glyph.flags,
-        };
         let mut state = self.lock();
         let FontState {
             system,
@@ -1165,6 +1158,29 @@ impl Fonts {
             glyphs,
             ..
         } = &mut *state;
+        // 太さは、面が実際に使う値にそろえる。太さの軸の無い面は、求めた太さによらず同じ絵なので 0、
+        // 軸のある面は、軸の範囲に収めた値。別の太さを求めた同じ絵を、太さの数だけ覚えない。
+        let weight = match system
+            .get_font(glyph.font_id.0)
+            .and_then(|font| font.weight_axis())
+        {
+            None => 0,
+            Some((low, high)) => {
+                let (low, high) = (low.ceil() as u16, high.floor() as u16);
+                if low <= high {
+                    glyph.weight.0.clamp(low, high)
+                } else {
+                    glyph.weight.0
+                }
+            }
+        };
+        let key = GlyphKey {
+            font_id: glyph.font_id.0,
+            glyph_id: glyph.glyph_id,
+            size_bits: device_size.to_bits(),
+            weight,
+            flags: glyph.flags,
+        };
         if let Some(image) = glyphs.images.get(&key) {
             return image.clone().map(|image| GlyphImage {
                 scale_bits: scale.to_bits(),
@@ -1815,6 +1831,39 @@ mod tests {
             })
             .expect("a glyph");
         (engine, glyph)
+    }
+
+    /// A glyph image is remembered by the weight the face really uses: a face without a weight axis
+    /// draws the same image at any weight (one entry), a face with an axis draws one image for each
+    /// weight inside the axis range (a weight past the range is the end of the range).
+    #[test]
+    fn a_glyph_image_is_remembered_by_the_weight_the_face_uses() {
+        const VARIABLE_FONT: &[u8] = include_bytes!("../tests/fonts/HayateTestVariable.ttf");
+        let weights = |font: &[u8], family: &str, tried: &[u16]| {
+            let (engine, glyph) = test_font_glyph(font, family, 'A');
+            let fonts = engine.fonts();
+            let before = engine.stats().glyph_cache_images;
+            for &weight in tried {
+                let mut g = glyph.clone();
+                g.weight = FontWeight(weight);
+                fonts.glyph_image(&g, 1.0).expect("an image");
+            }
+            engine.stats().glyph_cache_images - before
+        };
+        let tried = [600, 700, 800, 900, 900, 1000, 2000];
+        // 軸の無い面: 求めた太さによらず 1 つ。
+        assert_eq!(weights(SERIF_FONT, "HayateTestSerif", &tried), 1);
+        // 100〜900 の軸のある面: 600・700・800・900 の 4 つ（900 を超える太さは 900）。
+        assert_eq!(weights(VARIABLE_FONT, "HayateTestVariable", &tried), 4);
+        // 軸の範囲の内では、太さごとに違う絵になる。
+        let (engine, glyph) = test_font_glyph(VARIABLE_FONT, "HayateTestVariable", 'A');
+        let draw = |weight: u16| {
+            let mut g = glyph.clone();
+            g.weight = FontWeight(weight);
+            engine.fonts().glyph_image(&g, 1.0).expect("an image")
+        };
+        assert_ne!(draw(100).data, draw(900).data);
+        assert_eq!(draw(900).data, draw(2000).data);
     }
 
     /// The two kinds of colour bitmap font: `sbix` and CBLC/CBDT.

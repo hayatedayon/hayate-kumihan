@@ -41,6 +41,8 @@ pub(crate) mod book_language_tests;
 mod element_language_tests;
 #[cfg(test)]
 mod han_punctuation_tests;
+#[cfg(test)]
+mod han_weights_tests;
 mod image_decode;
 mod math;
 mod native_shaper;
@@ -858,40 +860,8 @@ fn resolve_font_alias_entry<'a>(
         .filter(|a| a.family == family)
         .min_by_key(|a| {
             let slant_penalty = u32::from(a.italic != italic) * 1_000_000;
-            slant_penalty + css_weight_rank(weight, a.weight, a.weight_max)
+            slant_penalty + crate::font_order::css_weight_rank(weight, a.weight, a.weight_max)
         })
-}
-
-/// CSS の font-weight の照合で、面（太さの範囲が `lo..=hi`）が要求の太さ `desired` にどれだけ遠いか。
-/// 小さいほど先に選ばれる。要求が範囲に入る面がいちばん近く、そのあとは、要求が 400 未満なら軽い方（近い順）→
-/// 重い方、500 より大きければ重い方→軽い方、400〜500 なら 500 までの重い方→軽い方→500 より重い方の順。
-fn css_weight_rank(desired: u16, lo: u16, hi: u16) -> u32 {
-    let (lo, hi) = (lo.min(hi), lo.max(hi));
-    if (lo..=hi).contains(&desired) {
-        return 0;
-    }
-    let below = hi < desired;
-    let distance = u32::from(if below { desired - hi } else { lo - desired });
-    let tier: u32 = if desired < 400 {
-        if below {
-            1
-        } else {
-            2
-        }
-    } else if desired > 500 {
-        if below {
-            2
-        } else {
-            1
-        }
-    } else if !below && lo <= 500 {
-        1
-    } else if below {
-        2
-    } else {
-        3
-    };
-    tier * 100_000 + distance
 }
 
 /// Resolve a CSS transform list into an affine matrix about the

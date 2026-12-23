@@ -441,6 +441,18 @@ pub struct LayoutSettings {
     /// set text at 16 in the declared page. The default is 21.
     pub font_size: f32,
     /// Font family name. The default is `Noto Serif CJK JP`; where no font of the name is installed, the engine falls back to another font, and the page breaks then differ from a machine that has it.
+    ///
+    /// Bold text (`font-weight` 600 and up) is drawn with a bold face; the engine never makes a face
+    /// bolder by smearing or doubling it. When the family has a face at 600 or more, the nearest one is
+    /// used. When it has none, a bold face of another family is used (a serif book's bold may then be a
+    /// sans-serif face), so that the emphasis shows. The other families come from the engine's list of
+    /// fallback families for the script and the operating system. When that list has no bold face
+    /// either, the text stays in a thin face of the family (or of the list). The same holds for a
+    /// monospaced family named here that has no bold face: its bold text may be drawn with a family
+    /// that is not monospaced. Text lighter than 600 keeps to the nearest face of the family, even when
+    /// the family has only bold faces. A character that no family of the list has is looked up in
+    /// every other installed face, and that last search does not look at the language: a Han character
+    /// may then be drawn in the form of another region.
     pub font_family: String,
     /// Column pitch (vertical) / line height (horizontal).
     /// `None` derives it from CSS `line-height` or a default ratio.
