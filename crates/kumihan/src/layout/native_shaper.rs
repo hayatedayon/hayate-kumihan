@@ -76,6 +76,9 @@ pub(super) struct Spec<'a> {
     pub(super) extra_forbidden: &'a [&'a str],
     /// 漢字の代わりの字体を選ぶ地域。
     pub(super) han: crate::font_order::HanForm,
+    /// `han` を、本・要素・設定の言語が決めたか（OS の言語や既定の日本で決まったのではないか）。
+    /// 決まっているときだけ、欧文と共用の約物（“ ” … — など）だけの語も漢字の表で引く。
+    pub(super) han_decided: bool,
 }
 
 /// 1 つの語が作ってよい字形の数（語の字数に比例する上限）。字体が 1 字に何百もの字形を作らせても
@@ -507,6 +510,34 @@ impl NativeShaper {
                         scripts.push(script);
                     }
                 }
+            }
+        }
+        if scripts.is_empty() {
+            // 約物や全角の記号だけの語は、文字種が空になる。漢字と同じ表で引く。欧文の字を含む語
+            // （「Apple。」）は、欧文が共通の表の家族のままになるよう、地域の表を共通の表の後ろに足す。
+            let word = &line[range.clone()];
+            if let Some(script) = crate::font_order::punctuation_script(word, spec.han_decided) {
+                if crate::font_order::has_latin_letters(word) {
+                    scripts.push(crate::font_order::AFTER_COMMON);
+                }
+                scripts.push(script);
+            }
+        } else if !scripts.iter().any(|script| {
+            matches!(
+                script,
+                Script::Han | Script::Hiragana | Script::Katakana | Script::Bopomofo
+            )
+        }) {
+            // 欧文以外の文字種（キリル・ギリシャ・ハングル・アラビアなど）の語に付いた全角の約物
+            // （「Москва。」）も、元の字の表のあと、共通の表の後ろで、地域の表から引く。元の字の家族は
+            // 変えない。漢字・かな・注音を含む語は、もとから地域の表で引くので変えない。
+            let word = &line[range.clone()];
+            if let Some(script) = crate::font_order::may_have_punctuation(word)
+                .then(|| crate::font_order::punctuation_script(word, spec.han_decided))
+                .flatten()
+            {
+                scripts.push(crate::font_order::AFTER_COMMON);
+                scripts.push(script);
             }
         }
         let candidates = self.candidates(fs, spec, &scripts, &line[range.clone()]);
@@ -1599,6 +1630,7 @@ mod tests {
             features: &[],
             extra_forbidden: &[],
             han: crate::font_order::HanForm::DEFAULT,
+            han_decided: false,
         };
         let word = "\u{64b}\u{ad}\u{301}";
         let (glyphs, missing) = super::shape_with_face(&face, word, 0, word.len(), true, &spec);
@@ -1644,6 +1676,50 @@ mod tests {
             features: &[],
             extra_forbidden: &[],
             han: crate::font_order::HanForm::DEFAULT,
+            han_decided: false,
+        }
+    }
+
+    /// 欧文と共用の約物だけの語（`…`）を引く表は、`han_decided` で変わる。同じ字体の一覧・同じ整形の状態で、
+    /// 旗の立つ区間と立たない区間を続けて整形しても、それぞれの結果は、新しい状態で整形したものと同じ
+    /// （並びの覚えの鍵は文字種の並びで、旗ごとに別の並びになる）。どちらの順でも確かめる。
+    #[test]
+    fn the_decided_flag_gives_the_same_result_in_either_order() {
+        use crate::font_order::{HanForm, Os};
+        let shape = |fs: &mut FontSystem, shaper: &mut super::NativeShaper, decided: bool| {
+            let spec = super::Spec {
+                han: HanForm::Ko,
+                han_decided: decided,
+                ..spec_for("Noto Sans Arabic")
+            };
+            let ids: Vec<fontdb::ID> = shaper
+                .shape_line(fs, "…", &spec)
+                .iter()
+                .map(|g| g.font_id)
+                .collect();
+            ids.iter()
+                .map(|id| fs.db().face(*id).expect("面がある").families[0].0.clone())
+                .collect::<Vec<String>>()
+        };
+        let fresh = |decided: bool| {
+            let mut fs = crate::layout::book_language_tests::font_system(Os::Unix, "en-US");
+            shape(&mut fs, &mut super::NativeShaper::new(usize::MAX), decided)
+        };
+        let (want_decided, want_undecided) = (fresh(true), fresh(false));
+        assert_eq!(want_decided, vec!["Noto Sans CJK KR".to_string()]);
+        assert_ne!(want_decided, want_undecided);
+        for order in [[true, false, true, false], [false, true, false, true]] {
+            let mut fs = crate::layout::book_language_tests::font_system(Os::Unix, "en-US");
+            let mut shaper = super::NativeShaper::new(usize::MAX);
+            for decided in order {
+                let got = shape(&mut fs, &mut shaper, decided);
+                let want = if decided {
+                    &want_decided
+                } else {
+                    &want_undecided
+                };
+                assert_eq!(&got, want, "{order:?} {decided}");
+            }
         }
     }
 

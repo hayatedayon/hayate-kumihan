@@ -228,6 +228,97 @@ impl HeadSlots {
     }
 }
 
+/// 文字種の並び（`candidates_cached` の `scripts`）の中で、これより後ろの文字種を、共通の表の
+/// **後ろ**で引く印。欧文の字を含む語（「Apple。」）に足した約物の文字種に使う。欧文は共通の表の
+/// 家族のまま、約物だけが地域の家族になる。欧文以外の文字種（キリル・ギリシャ・アラビアなど。漢字・かな・注音を
+/// 含まない語）に付いた全角の約物にも使う。文字種としては現れない `Unknown` を使う。
+pub(crate) const AFTER_COMMON: Script = Script::Unknown;
+
+/// 文字種が空の語（約物・全角の記号だけの語、欧文の字に約物が付いた語など。呼ぶ側が Common・
+/// Inherited・Latin・Unknown を捨てた後で空だったもの）を、どの文字種の表で引くか。
+///
+/// - 字の Script_Extensions が Han を含み、Latin を含まない字（、。「」・〜 など）か、全角の記号・数字・
+///   英字・小さい形の約物・CJK の単位の記号の範囲の字（！？（）：など。拡張が Common だけで、拡張では
+///   拾えない）があれば `Han`。
+/// - そうでなく、拡張がかなだけの字（ー゛゜）があれば `Katakana`。
+/// - 欧文と共用の字（“ ” ‘ ’ … ‥ — ―）は、`han_decided`（本・要素・設定の言語が漢字の地域を決めている）
+///   ときだけ `Han`。決まっていないとき（言語が無い、`en` など、OS の言語だけ）は対象にしない。
+/// - ほかの欧文と共用の字（· ※ など）と ASCII は対象外で、`None`（今まで通り、共通の表と総当たり）。
+///
+/// 足す文字種は 1 つだけで、並びの覚え（`heads`）の鍵の文字種は、今ある `[Han]`・`[Katakana]` と同じ。
+pub(crate) fn punctuation_script(word: &str, han_decided: bool) -> Option<Script> {
+    use unicode_script::UnicodeScript as _;
+    let mut kana = false;
+    for c in word.chars() {
+        if c.is_ascii() {
+            continue;
+        }
+        if is_fullwidth_symbol(c) || (han_decided && is_shared_punctuation(c)) {
+            return Some(Script::Han);
+        }
+        let ext = c.script_extension();
+        if ext.contains_script(Script::Latin) {
+            continue;
+        }
+        if ext.contains_script(Script::Han) {
+            return Some(Script::Han);
+        }
+        if ext.contains_script(Script::Katakana) {
+            kana = true;
+        }
+    }
+    kana.then_some(Script::Katakana)
+}
+
+/// 語に、`punctuation_script` が拾いうる字（欧文と共用の約物の範囲、CJK の記号・全角の範囲）が 1 字でもあるか。
+/// 欧文以外の文字種の長い本で、語ごとに文字種の拡張を引かないための、安い前置きの検査（範囲の外の字だけの語は、
+/// `punctuation_script` が必ず `None`）。
+pub(crate) fn may_have_punctuation(word: &str) -> bool {
+    word.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x2010..=0x2027 | 0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFE10..=0xFFEE | 0x10000..
+        )
+    })
+}
+
+/// 語が欧文の字（Latin の文字種の字か、ASCII の英数字）を含むか。
+pub(crate) fn has_latin_letters(word: &str) -> bool {
+    use unicode_script::UnicodeScript as _;
+    word.chars()
+        .any(|c| c.is_ascii_alphanumeric() || (!c.is_ascii() && c.script() == Script::Latin))
+}
+
+/// 欧文と共用の約物（Script_Extensions が Common だけ）のうち、日本語・中国語・韓国語の本では
+/// 全角の字形で使う字。
+fn is_shared_punctuation(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x2014 | 0x2015 | 0x2018 | 0x2019 | 0x201C | 0x201D | 0x2025 | 0x2026
+    )
+}
+
+/// 全角の記号・数字・英字、小さい形の約物（割り当てのある字）、CJK の互換の単位の記号の範囲
+/// （Script_Extensions が Common だけの字があるので、拡張では拾えない）。
+fn is_fullwidth_symbol(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3000..=0x303F
+            // 丸数字の続き（㉑〜、㊱〜㊿）と、囲み字の記号。拡張が Han のほかに Latin も含むので、拡張では拾えない。
+            | 0x3248..=0x325F
+            | 0x327F
+            | 0x32B1..=0x32BF
+            | 0x32CC..=0x32CF
+            | 0x3300..=0x33FF
+            | 0xFE10..=0xFE1F
+            | 0xFE30..=0xFE52
+            | 0xFE54..=0xFE66
+            | 0xFE68..=0xFE6B
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+    )
+}
+
 /// 先頭の並びが、漢字の字体の地域に依る文字種か（表が地域で変わるのは、漢字と注音だけ）。
 fn depends_on_han(scripts: &[Script]) -> bool {
     scripts
@@ -521,19 +612,27 @@ pub(crate) fn candidates_cached(
         first.insert(family.to_string(), found.clone());
         found
     };
-    for &script in scripts {
-        for family in os.script(script, han) {
+    // `AFTER_COMMON` より後ろの文字種は、共通の表の後ろで引く。
+    let split = scripts
+        .iter()
+        .position(|&script| script == AFTER_COMMON)
+        .unwrap_or(scripts.len());
+    let (early, late) = scripts.split_at(split);
+    let late = late.get(1..).unwrap_or(&[]);
+    let mut add = |out: &mut Vec<Vec<ID>>, families: &[&str]| {
+        for family in families {
             let faces = faces_of(family);
             if !faces.is_empty() {
                 out.push(faces);
             }
         }
+    };
+    for &script in early {
+        add(&mut out, os.script(script, han));
     }
-    for family in os.common() {
-        let faces = faces_of(family);
-        if !faces.is_empty() {
-            out.push(faces);
-        }
+    add(&mut out, os.common());
+    for &script in late {
+        add(&mut out, os.script(script, han));
     }
     let head = Arc::new(out);
     if cacheable {

@@ -1128,6 +1128,10 @@ pub struct ComputedStyle {
     /// 親から引き継ぎ、字形の地域を決めない言語（`en` など）や空の `lang` は外側の値のままにする。
     /// `all` でも消えない。`None` は、本の言語・設定の既定・OS の順に決める。
     pub(crate) han: Option<crate::font_order::HanForm>,
+    /// 要素の言語が、漢字の字形の地域を決めない言語（`en` など）だと分かったか。立つと、欧文と共用の約物
+    /// （“ ” … — など）だけの語を、地域の家族で引かない。漢字の地域（`han`）は外側のままで、内側の
+    /// `lang` が地域を決める言語（`ja` など）なら下りる。空の値や読めない値では変えない。`all` でも消えない。
+    pub(crate) han_off: bool,
     /// First family from `font-family`, if set (generic names kept).
     pub font_family: Option<String>,
     pub font_weight: u16,
@@ -1421,6 +1425,7 @@ impl Default for ComputedStyle {
         Self {
             font_size: 16.0,
             han: None,
+            han_off: false,
             font_family: None,
             font_weight: 400,
             italic: false,
@@ -2636,8 +2641,15 @@ impl StyleSheet {
         let mut style = inherit_from_parent(parent);
         style.custom_properties = custom;
         if pseudo.is_none() {
-            if let Some(han) = path.last().and_then(|e| element_han_form(e)) {
-                style.han = Some(han);
+            if let Some(elem) = path.last() {
+                if let Some(han) = element_han_form(elem) {
+                    style.han = Some(han);
+                    style.han_off = false;
+                } else if own_lang_attr(elem)
+                    .is_some_and(crate::font_order::HanForm::names_other_language)
+                {
+                    style.han_off = true;
+                }
             }
         }
         let parent_font = if is_root {
@@ -2778,6 +2790,7 @@ fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
     ComputedStyle {
         font_size: parent.font_size,
         han: parent.han,
+        han_off: parent.han_off,
         font_family: parent.font_family.clone(),
         font_weight: parent.font_weight,
         italic: parent.italic,
@@ -4702,9 +4715,11 @@ fn apply_all_declaration(
     let keep_custom = style.custom_properties.clone();
     let keep_font = style.font_size;
     let keep_han = style.han;
+    let keep_han_off = style.han_off;
     *style = ComputedStyle {
         font_size: keep_font,
         han: keep_han,
+        han_off: keep_han_off,
         custom_properties: keep_custom,
         ..ComputedStyle::default()
     };

@@ -50,6 +50,32 @@ impl HanForm {
         }
     }
 
+    /// 札が、漢字の字体の地域を決めない、ほかの言語（`en`・`fr` など）を指していると分かるか。
+    /// 主な言語が 2〜3 字の英字で、日本語・韓国語・中国語の系統でないものだけを指す。空の値、読めない値
+    /// （壊れた部分、数字など）、言語が決まらない値（`und`・`mul`・`mis`・`zxx`）は、何も分からないので偽。
+    pub(crate) fn names_other_language(tag: &str) -> bool {
+        if HanForm::of_language(tag).is_some() {
+            return false;
+        }
+        let bytes = tag.as_bytes();
+        let bytes = bytes.get(..64).unwrap_or(bytes).trim_ascii();
+        let end = bytes
+            .iter()
+            .position(|&b| b == b'.' || b == b'@')
+            .unwrap_or(bytes.len());
+        let mut parts = Parts {
+            rest: Some(&bytes[..end]),
+        };
+        let Some(Some(primary)) = parts.next() else {
+            return false;
+        };
+        (2..=3).contains(&primary.len())
+            && primary.iter().all(u8::is_ascii_alphabetic)
+            && ![&b"und"[..], b"mul", b"mis", b"zxx"]
+                .iter()
+                .any(|name| eq(primary, name))
+    }
+
     /// 言語の札から、漢字の字体の地域。決められなければ `None`。
     pub(crate) fn of_language(tag: &str) -> Option<HanForm> {
         // 先頭から 64 バイトまでを読めば足りる（長い私用の部分で、言語が消えない）。
@@ -229,6 +255,54 @@ mod tests {
 
     fn form(tag: &str) -> Option<HanForm> {
         HanForm::of_language(tag)
+    }
+
+    #[test]
+    fn another_language_is_told_from_an_unreadable_value() {
+        for tag in [
+            "en",
+            "en-US",
+            "EN",
+            "fr",
+            "de_DE",
+            "pt-BR",
+            "eng",
+            "ru",
+            "en-!!x",
+            " en ",
+            "en_US.UTF-8",
+            "en@euro",
+        ] {
+            assert!(HanForm::names_other_language(tag), "{tag:?}");
+        }
+        for tag in [
+            "",
+            " ",
+            "!!",
+            "123",
+            "e",
+            "x-private",
+            "und",
+            "mul",
+            "mis",
+            "zxx",
+            "en!!x",
+            "-en",
+            "ja",
+            "ko",
+            "zh",
+            "zh-TW",
+            "yue",
+            "lzh",
+            "jpn",
+        ] {
+            assert!(!HanForm::names_other_language(tag), "{tag:?}");
+        }
+        // 長すぎる主な部分、環境変数の飾りだけの値、非 ASCII。
+        for tag in ["english", "あ", ".UTF-8", "@euro", "ENGLISH-us"] {
+            assert!(!HanForm::names_other_language(tag), "{tag:?}");
+        }
+        assert!(!HanForm::names_other_language(&"e".repeat(100_000)));
     }
 
     #[test]
