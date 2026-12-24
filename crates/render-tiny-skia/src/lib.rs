@@ -8,7 +8,7 @@
 
 mod report;
 
-pub use report::{ImageFailure, PixelRect, RenderOptions, RenderReport, Rendered};
+pub use report::{ImageFailure, PixelRect, RenderOptions, RenderReport, Rendered, RendererOptions};
 
 use hayate_kumihan::{
     DisplayItem, Error, ErrorKind, Fonts, GlyphImage, GlyphImageKind, GlyphPlacement,
@@ -30,14 +30,6 @@ const MAX_LAYER_PIXELS: u64 = 16 * 1024 * 1024;
 /// Most shadows drawn for one item: `box-shadow`s and `drop-shadow()`
 /// filters together, in the order they are listed. The rest are not drawn.
 const MAX_SHADOWS_PER_ITEM: usize = 8;
-/// Most effect work on one page, in layer pixels: each item with effects
-/// adds `layer width x layer height x (1 + shadows + blur filters)`, and
-/// each `backdrop-filter` adds its region's pixels x its filters. An item
-/// that would go past this is drawn without its effects.
-const MAX_PAGE_EFFECT_PIXELS: u64 = 64 * 1024 * 1024;
-/// The largest sheet for windows that a renderer keeps for the next drawing,
-/// in pixels (64 MiB RGBA).
-const MAX_KEPT_SHEET_PIXELS: u64 = 16 * 1024 * 1024;
 
 /// The scale must be a number a glyph can be drawn at (see `MIN_SCALE`).
 fn check_scale(scale: f32) -> Result<()> {
@@ -144,6 +136,15 @@ impl Area {
         }
     }
 
+    fn grown(&self, x: i64, y: i64) -> Area {
+        Area {
+            x0: self.x0.saturating_sub(x),
+            y0: self.y0.saturating_sub(y),
+            x1: self.x1.saturating_add(x),
+            y1: self.y1.saturating_add(y),
+        }
+    }
+
     fn union(&self, other: Area) -> Area {
         Area {
             x0: self.x0.min(other.x0),
@@ -210,7 +211,8 @@ fn catch_render<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
 ///   filters together, in the order they are listed); the rest are not drawn.
 /// - One effect layer is at most 16 Mpx (the item's box plus the margin that
 ///   its shadows and blurs need, up to 512 px on each side).
-/// - The effects on one page together are at most 64 Mpx of layer pixels. Each
+/// - The effects on one page together are at most 64 Mpx of layer pixels, or
+///   the smaller [effect budget](RenderOptions::with_effect_budget). Each
 ///   item with effects adds its layer's width x height x (1 + the number of
 ///   shadows + the number of `blur()` filters), and each `backdrop-filter`
 ///   adds its region's pixels x its number of filters. An item that would go
@@ -218,14 +220,21 @@ fn catch_render<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
 ///   zero for every drawing, and a window counts the whole page, so a window
 ///   drops the same effects as the whole page does.
 ///
+/// A page drawn in tiles therefore costs up to the number of tiles times the
+/// budget: a window works out only what it shows and what that reads, but an
+/// effect whose reach covers its whole layer (a very large blur) is worked
+/// out in full for each window.
+///
 /// A page of ordinary text, pictures and a few shadows never reaches these
 /// bounds.
 #[derive(Debug)]
 pub struct Renderer {
-    /// Effect work spent on the page being drawn (see `MAX_PAGE_EFFECT_PIXELS`).
+    /// Effect work spent on the page being drawn (see `RenderOptions::with_effect_budget`).
     effect_pixels: u64,
-    /// The most `effect_pixels` may reach: `MAX_PAGE_EFFECT_PIXELS`, lower in tests.
+    /// The most `effect_pixels` may reach: the drawing's effect budget.
     effect_limit: u64,
+    /// The largest `sheet` that is kept, in bytes.
+    max_kept_bytes: u64,
     /// What the drawing in progress has left out.
     report: RenderReport,
     /// The sheet the last window was drawn on. Its pixels are stale: a
@@ -289,18 +298,32 @@ impl Renderer {
     /// A renderer. Make one and reuse it: to draw the windows of a page it
     /// keeps a buffer as large as the whole page (at most 64 MiB), so that
     /// the next window does not allocate it again. Dropping the renderer
-    /// frees it.
+    /// frees it, and so does [`release_buffer`](Renderer::release_buffer).
     ///
-    /// A page of more than 16 Mpx that one pixmap can still hold (64 Mpx)
-    /// is not kept: each window of it allocates a buffer of the size of the
+    /// By default, a page of more than 16 Mpx that one pixmap can still hold
+    /// (64 Mpx) is not kept: each window of it allocates a buffer of the size of the
     /// page, 64 to 256 MiB, and frees it when the window is drawn.
+    ///
+    /// [`Renderer::with_options`] changes what is kept.
     pub fn new() -> Self {
+        Self::with_options(RendererOptions::new())
+    }
+
+    /// A renderer that keeps what `options` say.
+    pub fn with_options(options: RendererOptions) -> Self {
         Self {
             effect_pixels: 0,
-            effect_limit: MAX_PAGE_EFFECT_PIXELS,
+            effect_limit: RenderOptions::MAX_EFFECT_BUDGET,
+            max_kept_bytes: options.kept_buffer(),
             report: RenderReport::default(),
             sheet: None,
         }
+    }
+
+    /// Free the buffer kept from the last drawing, if any. The next window
+    /// allocates it again.
+    pub fn release_buffer(&mut self) {
+        self.sheet = None;
     }
 
     /// Render one page onto its background colour (white when unset).
@@ -346,7 +369,7 @@ impl Renderer {
         }
         let mut pixmap =
             tiny_skia::Pixmap::new(width, height).ok_or_else(|| too_large(width, height))?;
-        catch_render(|| self.draw(page, options.scale(), &placing, &mut pixmap.as_mut()))?;
+        catch_render(|| self.draw(page, options, &placing, &mut pixmap.as_mut()))?;
         Ok(Rendered::new(pixmap, std::mem::take(&mut self.report)))
     }
 
@@ -382,19 +405,32 @@ impl Renderer {
                 ),
             ));
         }
-        catch_render(|| self.draw(page, options.scale(), &placing, target))?;
+        catch_render(|| self.draw(page, options, &placing, target))?;
         Ok(std::mem::take(&mut self.report))
     }
 
     fn draw(
         &mut self,
         page: &Page,
-        scale: f32,
+        options: &RenderOptions,
         placing: &Placing,
         target: &mut tiny_skia::PixmapMut<'_>,
     ) -> Result<()> {
         self.effect_pixels = 0;
+        self.effect_limit = options.effect_budget();
         self.report = RenderReport::default();
+        let drawn = self.draw_page(page, options.scale(), placing, target);
+        self.report.effect_budget_used = self.effect_pixels;
+        drawn
+    }
+
+    fn draw_page(
+        &mut self,
+        page: &Page,
+        scale: f32,
+        placing: &Placing,
+        target: &mut tiny_skia::PixmapMut<'_>,
+    ) -> Result<()> {
         let background = match page.background() {
             Some(c) => tiny_skia::Color::from_rgba8(c.r, c.g, c.b, c.a),
             None => tiny_skia::Color::WHITE,
@@ -471,7 +507,7 @@ impl Renderer {
             let to = (y - top) as usize * out_stride + (shown.x0 - left) as usize;
             target.pixels_mut()[to..to + row].copy_from_slice(&sheet.pixels()[from..from + row]);
         }
-        if u64::from(sheet_width) * u64::from(sheet_height) <= MAX_KEPT_SHEET_PIXELS {
+        if u64::from(sheet_width) * u64::from(sheet_height) * 4 <= self.max_kept_bytes {
             self.sheet = Some(sheet);
         }
         Ok(())
@@ -502,13 +538,10 @@ impl Renderer {
             if !region.meets(needed) {
                 continue;
             }
-            // `box_blur` makes two passes each way.
             let reach: i64 = filters
                 .iter()
                 .filter_map(|filter| match filter {
-                    FilterFn::Blur(radius) => {
-                        Some(2 * ((radius * scale / 2.0).round().max(1.0) as i64).min(1 << 24))
-                    }
+                    FilterFn::Blur(radius) => Some(blur_reach(filter_blur_radius(radius * scale))),
                     _ => None,
                 })
                 .fold(0i64, i64::saturating_add);
@@ -936,11 +969,14 @@ fn move_item(item: &DisplayItem, dx: f32, dy: f32, scale: f32) -> DisplayItem {
     moved
 }
 
-fn layer_pixels(pixmap: &tiny_skia::Pixmap) -> Vec<[u8; 4]> {
-    pixmap
-        .pixels()
-        .iter()
-        .map(|p| {
+/// The pixels of `area` of a layer (which holds it), in straight RGBA.
+fn layer_pixels(pixmap: &tiny_skia::Pixmap, area: Area) -> Vec<[u8; 4]> {
+    let stride = pixmap.width() as usize;
+    let (x0, x1) = (area.x0 as usize, area.x1 as usize);
+    let mut pixels = Vec::with_capacity((x1 - x0) * (area.y1 - area.y0) as usize);
+    for y in area.y0 as usize..area.y1 as usize {
+        let row = &pixmap.pixels()[y * stride + x0..y * stride + x1];
+        pixels.extend(row.iter().map(|p| {
             let a = p.alpha();
             if a == 0 {
                 [0, 0, 0, 0]
@@ -949,8 +985,70 @@ fn layer_pixels(pixmap: &tiny_skia::Pixmap) -> Vec<[u8; 4]> {
                 let f = |c: u8| ((u32::from(c) * 255) / u32::from(a)).min(255) as u8;
                 [f(p.red()), f(p.green()), f(p.blue()), a]
             }
+        }));
+    }
+    pixels
+}
+
+/// The box radius that spreads a shadow, or 0.
+fn spread_radius(shadow: &Shadow) -> usize {
+    if shadow.spread > 0.5 {
+        shadow.spread.round() as usize
+    } else {
+        0
+    }
+}
+
+/// The box radius that blurs a shadow, or 0.
+fn shadow_blur_radius(shadow: &Shadow) -> usize {
+    if shadow.blur > 0.5 {
+        (shadow.blur / 2.0).round().max(1.0) as usize
+    } else {
+        0
+    }
+}
+
+/// The box radius of `filter: blur()`.
+fn filter_blur_radius(blur: f32) -> usize {
+    (blur / 2.0).round().max(1.0) as usize
+}
+
+/// No layer is longer than this, so no reach past it says anything more.
+const MAX_REACH: i64 = 8192;
+
+/// How far to each side [`box_blur`] reads: it makes two passes each way.
+fn blur_reach(radius: usize) -> i64 {
+    2 * i64::try_from(radius).unwrap_or(MAX_REACH).min(MAX_REACH)
+}
+
+/// How far, across and down, a pixel of the finished layer reads from the
+/// pixels of the item: the shifts and blurs of the shadows, then the blurs
+/// of the item. An inset shadow changes the item that the shadows after it
+/// read, so those add up. The item's blur comes after the shadows and reads
+/// only the item, so adding it too asks for more than is read, never less.
+fn effect_reach(shadows: &[Shadow], filters: &[FilterFn]) -> (i64, i64) {
+    let item: i64 = filters
+        .iter()
+        .filter_map(|filter| match filter {
+            FilterFn::Blur(radius) => Some(blur_reach(filter_blur_radius(*radius))),
+            _ => None,
         })
-        .collect()
+        .sum();
+    let (mut inset, mut outset) = ((0, 0), (0, 0));
+    for shadow in shadows {
+        let blurs = blur_reach(spread_radius(shadow)) + blur_reach(shadow_blur_radius(shadow));
+        let shift = |d: f32| i64::from((d.round() as i32).unsigned_abs()).min(MAX_REACH);
+        let (x, y) = (shift(shadow.dx) + blurs, shift(shadow.dy) + blurs);
+        if shadow.inset {
+            inset = (inset.0 + x, inset.1 + y);
+        } else {
+            outset = (x.max(outset.0), y.max(outset.1));
+        }
+    }
+    (
+        (item + inset.0 + outset.0).min(MAX_REACH),
+        (item + inset.1 + outset.1).min(MAX_REACH),
+    )
 }
 
 /// Blur `pixels` (straight RGBA, `w` × `h`) with two box passes in each
@@ -1239,6 +1337,7 @@ impl Renderer {
                     pixmap,
                     r,
                     backdrop,
+                    drawn,
                     &mut self.effect_pixels,
                     self.effect_limit,
                 );
@@ -1288,7 +1387,7 @@ impl Renderer {
         let lh = ((bh + margin * 2.0).ceil() as u32).clamp(1, 8192);
         // Effect layers (shadow, filter, blend) are capped at 16 Mpx;
         // an item that needs more is drawn without the effect.
-        // The page as a whole is capped too: see `MAX_PAGE_EFFECT_PIXELS`.
+        // The page as a whole is capped too: see the effect budget.
         let blur_filters = filters
             .iter()
             .filter(|f| matches!(f, FilterFn::Blur(_)))
@@ -1350,41 +1449,110 @@ impl Renderer {
         if dropped || shadows_cut {
             self.report.effects_dropped += 1;
         }
-        let (lw_us, lh_us) = (lw as usize, lh as usize);
-        let mut pixels = layer_pixels(&layer);
+        // Transform: sample the inverse per destination pixel.
+        let inverse = page_matrix.and_then(|m| {
+            let [a, b, c, d, e, f] = m.0;
+            let det = a * d - b * c;
+            if det.abs() < 1e-9 {
+                None
+            } else {
+                Some(Transform([
+                    d / det,
+                    -b / det,
+                    -c / det,
+                    a / det,
+                    (c * f - d * e) / det,
+                    (b * e - a * f) / det,
+                ]))
+            }
+        });
+        // The pixel of the layer that a pixel of the pixmap shows.
+        let source = |px: i32, py: i32| {
+            let (sx, sy) = match inverse {
+                Some(inv) => inv.apply(px as f32 + 0.5, py as f32 + 0.5),
+                None => (px as f32 + 0.5, py as f32 + 0.5),
+            };
+            ((sx - ox).floor() as i32, (sy - oy).floor() as i32)
+        };
+        // The pixels that are written: where the layer lands, on the pixmap
+        // and in what is drawn.
+        let pw = pixmap.width() as i32;
+        let ph = pixmap.height() as i32;
+        let mut written = Area {
+            x0: i64::from((dx0.floor() as i32).max(0)),
+            y0: i64::from((dy0.floor() as i32).max(0)),
+            x1: i64::from((dx1.ceil() as i32).min(pw)),
+            y1: i64::from((dy1.ceil() as i32).min(ph)),
+        };
+        if let Some(drawn) = drawn {
+            written = written.intersection(drawn);
+        }
+        if written.is_empty() {
+            return;
+        }
+        // The effects are worked out only on the part of the layer that those
+        // pixels show, and as far around it as the shadows and blurs read.
+        // Along one axis of the pixmap the source moves one way only, so the
+        // four corners bound it.
+        let (left, top) = (written.x0 as i32, written.y0 as i32);
+        let (right, bottom) = (written.x1 as i32 - 1, written.y1 as i32 - 1);
+        let corners = [
+            source(left, top),
+            source(right, top),
+            source(left, bottom),
+            source(right, bottom),
+        ];
+        let whole_layer = Area::sized(0, 0, lw, lh);
+        let shown = Area {
+            x0: i64::from(corners.iter().fold(i32::MAX, |v, c| v.min(c.0))),
+            y0: i64::from(corners.iter().fold(i32::MAX, |v, c| v.min(c.1))),
+            x1: i64::from(corners.iter().fold(i32::MIN, |v, c| v.max(c.0))) + 1,
+            y1: i64::from(corners.iter().fold(i32::MIN, |v, c| v.max(c.1))) + 1,
+        }
+        .intersection(whole_layer);
+        if shown.is_empty() {
+            return;
+        }
+        let (reach_x, reach_y) = effect_reach(&all_shadows, &filters);
+        let part = shown.grown(reach_x, reach_y).intersection(whole_layer);
+        // The part in the layer: `cx`, `cy` is its corner.
+        let (cx, cy) = (part.x0 as usize, part.y0 as usize);
+        let (cw, ch) = ((part.x1 - part.x0) as usize, (part.y1 - part.y0) as usize);
+        let mut pixels = layer_pixels(&layer, part);
         // Image border-radius clip.
         if let DisplayItem::Image(img) = item {
             if img.corner_radius() > 0.5 {
                 let r = img.corner_radius().min(bw / 2.0).min(bh / 2.0);
-                for y in 0..lh_us {
-                    for x in 0..lw_us {
-                        let px = x as f32 + ox;
-                        let py = y as f32 + oy;
-                        let cx = px.clamp(bx + r, (bx + bw - r).max(bx + r));
-                        let cy = py.clamp(by + r, (by + bh - r).max(by + r));
-                        if (px - cx).powi(2) + (py - cy).powi(2) > r * r
+                for y in 0..ch {
+                    for x in 0..cw {
+                        let px = (cx + x) as f32 + ox;
+                        let py = (cy + y) as f32 + oy;
+                        // The nearest centre of a corner.
+                        let nx = px.clamp(bx + r, (bx + bw - r).max(bx + r));
+                        let ny = py.clamp(by + r, (by + bh - r).max(by + r));
+                        if (px - nx).powi(2) + (py - ny).powi(2) > r * r
                             || px < bx
                             || px > bx + bw
                             || py < by
                             || py > by + bh
                         {
-                            pixels[y * lw_us + x][3] = 0;
+                            pixels[y * cw + x][3] = 0;
                         }
                     }
                 }
             }
         }
-        let mut shadow_layer = vec![[0u8; 4]; lw_us * lh_us];
+        let mut shadow_layer = vec![[0u8; 4]; cw * ch];
         for shadow in all_shadows.iter().rev() {
-            let mut silhouette = vec![[0u8; 4]; lw_us * lh_us];
-            for y in 0..lh_us {
-                for x in 0..lw_us {
-                    let sx = x as i32 - shadow.dx.round() as i32;
-                    let sy = y as i32 - shadow.dy.round() as i32;
-                    if sx >= 0 && sy >= 0 && (sx as usize) < lw_us && (sy as usize) < lh_us {
-                        let a = pixels[sy as usize * lw_us + sx as usize][3];
+            let mut silhouette = vec![[0u8; 4]; cw * ch];
+            for y in 0..ch {
+                for x in 0..cw {
+                    let sx = (x as i32).saturating_sub(shadow.dx.round() as i32);
+                    let sy = (y as i32).saturating_sub(shadow.dy.round() as i32);
+                    if sx >= 0 && sy >= 0 && (sx as usize) < cw && (sy as usize) < ch {
+                        let a = pixels[sy as usize * cw + sx as usize][3];
                         if a > 0 {
-                            silhouette[y * lw_us + x] = [
+                            silhouette[y * cw + x] = [
                                 shadow.color.r,
                                 shadow.color.g,
                                 shadow.color.b,
@@ -1394,42 +1562,32 @@ impl Renderer {
                     }
                 }
             }
-            if shadow.spread > 0.5 {
+            if spread_radius(shadow) > 0 {
                 // Spread dilates the silhouette (box blur of the
                 // alpha, thresholded back up).
                 let mut spread_layer = silhouette.clone();
-                box_blur(
-                    &mut spread_layer,
-                    lw_us,
-                    lh_us,
-                    shadow.spread.round() as usize,
-                );
+                box_blur(&mut spread_layer, cw, ch, spread_radius(shadow));
                 for (dst, src) in silhouette.iter_mut().zip(spread_layer.iter()) {
                     if src[3] > dst[3] {
                         *dst = *src;
                     }
                 }
             }
-            if shadow.blur > 0.5 {
-                box_blur(
-                    &mut silhouette,
-                    lw_us,
-                    lh_us,
-                    (shadow.blur / 2.0).round().max(1.0) as usize,
-                );
+            if shadow_blur_radius(shadow) > 0 {
+                box_blur(&mut silhouette, cw, ch, shadow_blur_radius(shadow));
             }
             if shadow.inset {
                 // Inset: shadow falls inside the box, strongest
                 // at the edges: alpha is the inverse of the
                 // (offset, blurred) silhouette inside the box.
-                for y in 0..lh_us {
-                    for x in 0..lw_us {
-                        let px = x as f32 + ox;
-                        let py = y as f32 + oy;
+                for y in 0..ch {
+                    for x in 0..cw {
+                        let px = (cx + x) as f32 + ox;
+                        let py = (cy + y) as f32 + oy;
                         if px < bx || px > bx + bw || py < by || py > by + bh {
                             continue;
                         }
-                        let idx = y * lw_us + x;
+                        let idx = y * cw + x;
                         let a = ((255 - u32::from(silhouette[idx][3])) * u32::from(shadow.color.a)
                             / 255) as u8;
                         if a > 0 {
@@ -1461,12 +1619,7 @@ impl Renderer {
         for filter in &filters {
             match filter {
                 FilterFn::Blur(r) => {
-                    box_blur(
-                        &mut pixels,
-                        lw_us,
-                        lh_us,
-                        (r / 2.0).round().max(1.0) as usize,
-                    );
+                    box_blur(&mut pixels, cw, ch, filter_blur_radius(*r));
                 }
                 FilterFn::DropShadow(_) => {}
                 other => {
@@ -1480,26 +1633,26 @@ impl Renderer {
         }
         // Clip-path.
         if let Some(clip) = &clip {
-            for y in 0..lh_us {
-                for x in 0..lw_us {
-                    if !clip.contains(bx, by, bw, bh, x as f32 + ox, y as f32 + oy) {
-                        pixels[y * lw_us + x][3] = 0;
-                        shadow_layer[y * lw_us + x][3] = 0;
+            for y in 0..ch {
+                for x in 0..cw {
+                    if !clip.contains(bx, by, bw, bh, (cx + x) as f32 + ox, (cy + y) as f32 + oy) {
+                        pixels[y * cw + x][3] = 0;
+                        shadow_layer[y * cw + x][3] = 0;
                     }
                 }
             }
         }
         // Mask gradient: alpha scaled by mask luminance/alpha.
         if let Some(mask) = &mask_gradient {
-            for y in 0..lh_us {
-                for x in 0..lw_us {
-                    let fx = (x as f32 + ox - bx) / bw.max(1.0);
-                    let fy = (y as f32 + oy - by) / bh.max(1.0);
+            for y in 0..ch {
+                for x in 0..cw {
+                    let fx = ((cx + x) as f32 + ox - bx) / bw.max(1.0);
+                    let fy = ((cy + y) as f32 + oy - by) / bh.max(1.0);
                     let m = mask.sample(fx, fy);
                     let lum =
                         (u32::from(m.r) * 299 + u32::from(m.g) * 587 + u32::from(m.b) * 114) / 1000;
                     let factor = lum * u32::from(m.a) / 255;
-                    let idx = y * lw_us + x;
+                    let idx = y * cw + x;
                     pixels[idx][3] = (u32::from(pixels[idx][3]) * factor / 255) as u8;
                     shadow_layer[idx][3] = (u32::from(shadow_layer[idx][3]) * factor / 255) as u8;
                 }
@@ -1510,10 +1663,10 @@ impl Renderer {
         // approximated as luminance for raster images).
         if let Some(mask) = &mask_image {
             if mask.width() > 0 && mask.height() > 0 {
-                for y in 0..lh_us {
-                    for x in 0..lw_us {
-                        let fx = ((x as f32 + ox - bx) / bw.max(1.0)).clamp(0.0, 0.999);
-                        let fy = ((y as f32 + oy - by) / bh.max(1.0)).clamp(0.0, 0.999);
+                for y in 0..ch {
+                    for x in 0..cw {
+                        let fx = (((cx + x) as f32 + ox - bx) / bw.max(1.0)).clamp(0.0, 0.999);
+                        let fy = (((cy + y) as f32 + oy - by) / bh.max(1.0)).clamp(0.0, 0.999);
                         let mx = (fx * mask.width() as f32) as usize;
                         let my = (fy * mask.height() as f32) as usize;
                         let i = (my * mask.width() as usize + mx) * 4;
@@ -1523,7 +1676,7 @@ impl Renderer {
                                 + u32::from(mask.rgba()[i + 2]) * 114)
                                 / 1000;
                             let factor = lum * u32::from(mask.rgba()[i + 3]) / 255;
-                            let idx = y * lw_us + x;
+                            let idx = y * cw + x;
                             pixels[idx][3] = (u32::from(pixels[idx][3]) * factor / 255) as u8;
                             shadow_layer[idx][3] =
                                 (u32::from(shadow_layer[idx][3]) * factor / 255) as u8;
@@ -1544,42 +1697,17 @@ impl Renderer {
             }
         }
         let composed = shadow_layer;
-        // Transform: sample the inverse per destination pixel.
-        let inverse = page_matrix.and_then(|m| {
-            let [a, b, c, d, e, f] = m.0;
-            let det = a * d - b * c;
-            if det.abs() < 1e-9 {
-                None
-            } else {
-                Some(Transform([
-                    d / det,
-                    -b / det,
-                    -c / det,
-                    a / det,
-                    (c * f - d * e) / det,
-                    (b * e - a * f) / det,
-                ]))
-            }
-        });
-        let pw = pixmap.width() as i32;
-        let ph = pixmap.height() as i32;
-        let x_start = (dx0.floor() as i32).max(0);
-        let y_start = (dy0.floor() as i32).max(0);
-        let x_end = (dx1.ceil() as i32).min(pw);
-        let y_end = (dy1.ceil() as i32).min(ph);
         let dest = pixmap.pixels_mut();
-        for py in y_start..y_end {
-            for px in x_start..x_end {
-                let (sx, sy) = match inverse {
-                    Some(inv) => inv.apply(px as f32 + 0.5, py as f32 + 0.5),
-                    None => (px as f32 + 0.5, py as f32 + 0.5),
-                };
-                let lx = (sx - ox).floor() as i32;
-                let ly = (sy - oy).floor() as i32;
-                if lx < 0 || ly < 0 || lx as usize >= lw_us || ly as usize >= lh_us {
+        // Ranges without their end: an inclusive one is checked on every step.
+        for py in top..bottom + 1 {
+            for px in left..right + 1 {
+                let (lx, ly) = source(px, py);
+                // Outside the layer: outside the part that was worked out.
+                let (x, y) = (i64::from(lx) - part.x0, i64::from(ly) - part.y0);
+                if x < 0 || y < 0 || x as usize >= cw || y as usize >= ch {
                     continue;
                 }
-                let src = composed[ly as usize * lw_us + lx as usize];
+                let src = composed[y as usize * cw + x as usize];
                 let a = u32::from(src[3]);
                 if a == 0 {
                     continue;
@@ -1747,6 +1875,7 @@ fn apply_backdrop_filter(
     pixmap: &mut tiny_skia::PixmapMut<'_>,
     r: &hayate_kumihan::RectPlacement,
     wanted: bool,
+    drawn: Option<Area>,
     effect_pixels: &mut u64,
     effect_limit: u64,
 ) -> bool {
@@ -1769,6 +1898,25 @@ fn apply_backdrop_filter(
     if !wanted {
         return true;
     }
+    // Only the part of the region that is drawn is worked out. What is drawn
+    // already reaches as far past what is shown as the blurs read (see
+    // `Renderer::backdrop_reach`).
+    let (x0, y0, w, h) = match drawn {
+        None => (x0, y0, w, h),
+        Some(drawn) => {
+            let part = Area::sized(x0 as i64, y0 as i64, w as u32, h as u32).intersection(drawn);
+            if part.is_empty() {
+                return true;
+            }
+            (
+                part.x0 as usize,
+                part.y0 as usize,
+                (part.x1 - part.x0) as usize,
+                (part.y1 - part.y0) as usize,
+            )
+        }
+    };
+    let (x1, y1) = (x0 + w, y0 + h);
     let mut region: Vec<[u8; 4]> = Vec::with_capacity(w * h);
     {
         let pixels = pixmap.as_ref().pixels();
@@ -1782,7 +1930,7 @@ fn apply_backdrop_filter(
     for filter in &r.effects().backdrop_filter {
         match filter {
             FilterFn::Blur(radius) => {
-                box_blur(&mut region, w, h, (radius / 2.0).round().max(1.0) as usize);
+                box_blur(&mut region, w, h, filter_blur_radius(*radius));
             }
             FilterFn::DropShadow(_) => {}
             other => {
@@ -2035,10 +2183,10 @@ mod tests {
             .into_pixmap();
         let once = renderer.effect_pixels;
         assert!(once > 0, "an item with a shadow spends nothing");
-        assert!(once * 100 < MAX_PAGE_EFFECT_PIXELS, "{once}");
+        assert!(once * 100 < RenderOptions::MAX_EFFECT_BUDGET, "{once}");
         // a budget of 5 items, and 20 items to draw
+        let options = RenderOptions::new(1.0).with_effect_budget(once * 5 + once / 2);
         let mut renderer = Renderer::new();
-        renderer.effect_limit = once * 5 + once / 2;
         page.retain_items(|_| false);
         let DisplayItem::Rect(shadowed) = item else {
             unreachable!("effect_rect returns a rectangle");
@@ -2046,19 +2194,46 @@ mod tests {
         for _ in 0..20 {
             page.push_rect(shadowed.clone());
         }
-        renderer
-            .render(&page, &RenderOptions::new(1.0))
-            .unwrap()
-            .into_pixmap();
-        assert_eq!(renderer.effect_pixels, once * 5);
+        let drawn = renderer.render(&page, &options).unwrap();
+        assert_eq!(drawn.report().effect_budget_used(), once * 5);
+        assert_eq!(drawn.report().effects_dropped(), 15);
         // the budget is the page's: the next page starts again from zero
-        renderer
+        let drawn = renderer.render(&page, &options).unwrap();
+        assert_eq!(drawn.report().effect_budget_used(), once * 5);
+        // no budget drops every effect
+        let none = RenderOptions::new(1.0).with_effect_budget(0);
+        let drawn = renderer.render(&page, &none).unwrap();
+        assert_eq!(drawn.report().effect_budget_used(), 0);
+        assert_eq!(drawn.report().effects_dropped(), 20);
+        // a budget past the largest is the largest, which is the default
+        let large = RenderOptions::new(1.0).with_effect_budget(u64::MAX);
+        assert_eq!(large.effect_budget(), 64 * 1024 * 1024);
+        assert_eq!(large, RenderOptions::new(1.0));
+    }
+
+    #[test]
+    fn the_buffer_is_kept_only_within_its_bytes() {
+        let (_engine, page) = vertical_page("あ");
+        let window = RenderOptions::new(1.0).with_window(PixelRect::new(0, 0, 8, 8));
+        let whole = Renderer::new()
             .render(&page, &RenderOptions::new(1.0))
             .unwrap()
             .into_pixmap();
-        assert_eq!(renderer.effect_pixels, once * 5);
-        // the limit itself is 64 Mpx
-        assert_eq!(Renderer::new().effect_limit, 64 * 1024 * 1024);
+        let bytes = whole.data().len() as u64;
+        let kept = |max: u64| {
+            let mut renderer = Renderer::with_options(RendererOptions::new().with_kept_buffer(max));
+            renderer.render(&page, &window).unwrap();
+            let kept = renderer.sheet.is_some();
+            renderer.release_buffer();
+            assert!(renderer.sheet.is_none());
+            kept
+        };
+        assert!(kept(bytes));
+        assert!(!kept(bytes - 1));
+        assert!(!kept(0));
+        let large = RendererOptions::new().with_kept_buffer(u64::MAX);
+        assert_eq!(large.kept_buffer(), 256 * 1024 * 1024);
+        assert_eq!(RendererOptions::default().kept_buffer(), 64 * 1024 * 1024);
     }
 
     #[test]
@@ -2081,9 +2256,8 @@ mod tests {
             renderer.effect_pixels
         );
         let mut renderer = Renderer::new();
-        renderer.effect_limit = 1000;
         renderer
-            .render(&page, &RenderOptions::new(1.0))
+            .render(&page, &RenderOptions::new(1.0).with_effect_budget(1000))
             .unwrap()
             .into_pixmap();
         assert_eq!(renderer.effect_pixels, 0);

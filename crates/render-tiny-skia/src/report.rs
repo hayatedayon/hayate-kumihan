@@ -56,9 +56,14 @@ impl PixelRect {
 pub struct RenderOptions {
     scale: f32,
     window: Option<PixelRect>,
+    effect_budget: u64,
 }
 
 impl RenderOptions {
+    /// The largest [effect budget](RenderOptions::with_effect_budget), and
+    /// the one [`RenderOptions::new`] gives: 64 Mpx.
+    pub const MAX_EFFECT_BUDGET: u64 = 64 * 1024 * 1024;
+
     /// The whole page at `scale` device pixels for one page unit (one CSS
     /// pixel): `1.0` makes a pixmap as many pixels wide as the page is wide,
     /// `2.0` one twice as wide, and a screen with a device pixel ratio of 1.5
@@ -68,7 +73,31 @@ impl RenderOptions {
         Self {
             scale,
             window: None,
+            effect_budget: Self::MAX_EFFECT_BUDGET,
         }
+    }
+
+    /// Spend at most this much on the effects of one drawing, to bound the
+    /// work a crafted book can ask for. A value above
+    /// [`MAX_EFFECT_BUDGET`](Self::MAX_EFFECT_BUDGET) is taken as that, and
+    /// `0` drops every effect.
+    ///
+    /// The unit is layer pixels times passes, as
+    /// [the renderer counts them](crate::Renderer#limits-on-effects). An item
+    /// that would go past the budget is drawn without its effects and counted
+    /// in [`RenderReport::effects_dropped`].
+    ///
+    /// Effects are not only shadows, filters and blurs: clipping, transforms,
+    /// masks, blending and the rounded corners of an image are dropped with
+    /// them. With a small budget, text that a clip should cut off shows
+    /// outside it.
+    ///
+    /// How effects are counted can change between versions. In one version,
+    /// a window and the whole page drawn with the same options drop the same
+    /// effects.
+    pub fn with_effect_budget(mut self, pixels: u64) -> Self {
+        self.effect_budget = pixels.min(Self::MAX_EFFECT_BUDGET);
+        self
     }
 
     /// Draw only this part of the page, into a pixmap of its size. Where the
@@ -86,6 +115,66 @@ impl RenderOptions {
     /// The part of the page to draw, or `None` for the whole page.
     pub fn window(&self) -> Option<PixelRect> {
         self.window
+    }
+
+    /// The most the effects of one drawing may cost (see
+    /// [`with_effect_budget`](Self::with_effect_budget)).
+    pub fn effect_budget(&self) -> u64 {
+        self.effect_budget
+    }
+}
+
+/// What a [`Renderer`](crate::Renderer) keeps between drawings, for
+/// [`Renderer::with_options`](crate::Renderer::with_options). No value here
+/// changes a pixel or a report.
+///
+/// ```
+/// use hayate_kumihan_render_tiny_skia::{Renderer, RendererOptions};
+///
+/// // Keep nothing between drawings.
+/// let options = RendererOptions::new().with_kept_buffer(0);
+/// let renderer = Renderer::with_options(options);
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RendererOptions {
+    kept_buffer: u64,
+}
+
+impl Default for RendererOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RendererOptions {
+    /// The largest [buffer to keep](RendererOptions::with_kept_buffer):
+    /// 256 MiB, the size of the largest pixmap of a page.
+    pub const MAX_KEPT_BUFFER: u64 = 256 * 1024 * 1024;
+
+    /// What [`Renderer::new`](crate::Renderer::new) uses: a buffer of at most
+    /// 64 MiB (16 Mpx) is kept.
+    pub fn new() -> Self {
+        Self {
+            kept_buffer: 64 * 1024 * 1024,
+        }
+    }
+
+    /// Keep the buffer that windows are drawn on for the next drawing only
+    /// when it is at most this many bytes (4 per pixel). `0` keeps none. A
+    /// value above [`MAX_KEPT_BUFFER`](Self::MAX_KEPT_BUFFER) is taken as
+    /// that.
+    ///
+    /// The buffer is as large as the whole page at the drawing's scale, so
+    /// a large screen needs more than the default to draw window after window
+    /// without allocating; a program with little memory can lower it.
+    pub fn with_kept_buffer(mut self, max_bytes: u64) -> Self {
+        self.kept_buffer = max_bytes.min(Self::MAX_KEPT_BUFFER);
+        self
+    }
+
+    /// The largest buffer kept, in bytes.
+    pub fn kept_buffer(&self) -> u64 {
+        self.kept_buffer
     }
 }
 
@@ -162,9 +251,18 @@ pub struct RenderReport {
     pub(crate) image_failures: Vec<ImageFailure>,
     pub(crate) glyphs_not_drawn: usize,
     pub(crate) effects_dropped: usize,
+    pub(crate) effect_budget_used: u64,
 }
 
 impl RenderReport {
+    /// What the effects of the drawing cost, in the unit of
+    /// [`RenderOptions::with_effect_budget`]. The effects of items outside a
+    /// window are counted too (a window that lies wholly off the page counts
+    /// nothing). Drawing a page in tiles costs up to this much for each tile.
+    pub fn effect_budget_used(&self) -> u64 {
+        self.effect_budget_used
+    }
+
     /// The items drawn.
     pub fn items_drawn(&self) -> usize {
         self.items_drawn

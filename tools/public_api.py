@@ -134,6 +134,8 @@ def impls(ids,path):
                 m=idx[str(mi)]
                 if m['visibility']=='public' and 'function' in m['inner']:
                     ms.append(m['name']+':'+sig(m['inner']['function']))
+                elif m['visibility']=='public' and 'assoc_const' in m['inner']:
+                    ms.append(m['name']+': const '+ty(m['inner']['assoc_const']['type']))
         else:
             if not im['is_synthetic'] and not im.get('blanket_impl'):
                 tr.append(im['trait']['path'].split('::')[-1])
