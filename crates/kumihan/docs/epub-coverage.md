@@ -138,7 +138,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | 見開き/1ページ、中央余白 | spread_layout | 対応済み |
 | 目次の現在章印 | toc_entry_at | 対応済み |
 | 位置スライダー・残りページ・% | reading_progress＋組版キャッシュ | 対応済み |
-| 本文検索 | 正規化・正規表現含む | 対応済み。章範囲・件数上限・ストリーミング（`search_each`、途中停止可） |
+| 本文検索 | 正規化・正規表現・ルビの読み含む | 対応済み。章範囲・件数上限・ストリーミング（`search_each`、途中停止可）。`readings` でルビの読みでも探し、当たりの範囲は親の字の全体になる。`fold_kana` はひらがなとカタカナを同じに見る指定で、本文と読みの両方に効く。点だけの読み、`rtc` の第 2 の読み、片方の親の字と別の読みをまたぐ語は探せない。 |
 | 遅延オープン | 対応済み | `open_book_info`（EPUBはcontainer/OPF/navのみ、CBZは目録＋ComicInfoのみ）＋上限付き個別取得 `load_book_resource` |
 | 著者役割・表示 | 対応済み | opf:role／refining meta（refines優先・最後優先・不正値は役割除去）、shared-format規則で正規化 |
 | 表示設定（辺別余白・gutter・最大行長） | 対応済み | `margin_top`等、`gutter`＋`page_side`、`max_line_length`（超過分は両側余白へ） |

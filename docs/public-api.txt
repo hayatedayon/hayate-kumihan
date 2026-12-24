@@ -270,9 +270,9 @@ RectPlacement | struct | {  ..private }
 Result | type_alias | = std::result::Result<T, E>
 ScrollMode | enum [non_exhaustive] | { Flow, Stacked }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
-SearchHit | struct [non_exhaustive] | { position: BookPosition, char_len: usize, snippet: String }
+SearchHit | struct [non_exhaustive] | { position: BookPosition, char_len: usize, snippet: String, in_reading: bool }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
-SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normalize_width: bool, regex: bool, chapter_start: usize, chapter_end: Option<usize>, max_hits: usize, non_linear: NonLinear }
+SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normalize_width: bool, regex: bool, chapter_start: usize, chapter_end: Option<usize>, max_hits: usize, non_linear: NonLinear, readings: bool, fold_kana: bool }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
 TextRange | struct | { start: CharOffset, end: CharOffset }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
@@ -692,9 +692,9 @@ reading::spread_layout | function | fn(page_count: usize, options: &SpreadOption
 search | mod | 
 search::SearchError | enum [non_exhaustive] | { InvalidRegex(String), QueryTooLong }
     traits: Clone, Debug, Display, Eq, Error, PartialEq, StructuralPartialEq
-search::SearchHit | struct [non_exhaustive] | { position: BookPosition, char_len: usize, snippet: String }
+search::SearchHit | struct [non_exhaustive] | { position: BookPosition, char_len: usize, snippet: String, in_reading: bool }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
-search::SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normalize_width: bool, regex: bool, chapter_start: usize, chapter_end: Option<usize>, max_hits: usize, non_linear: NonLinear }
+search::SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normalize_width: bool, regex: bool, chapter_start: usize, chapter_end: Option<usize>, max_hits: usize, non_linear: NonLinear, readings: bool, fold_kana: bool }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
 search::search_book | function | fn(book: &Book, query: &str, options: &SearchOptions) -> Result<Vec<SearchHit>, SearchError>
 search::search_book_each | function | fn(book: &Book, query: &str, options: &SearchOptions, on_hit: &mut dyn FnMut) -> Result<usize, SearchError>
