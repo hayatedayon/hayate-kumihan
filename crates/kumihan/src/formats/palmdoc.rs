@@ -16,7 +16,7 @@ pub(crate) fn open_pdb_unguarded(path: &Path) -> Result<Book> {
     if meta.len() > MAX_PDB_FILE_BYTES {
         return Err(Error::limit_exceeded("pdb file size"));
     }
-    let bytes = std::fs::read(path)?;
+    let bytes = crate::cancel::read_file(path)?;
     if bytes.len() as u64 > MAX_PDB_FILE_BYTES {
         return Err(Error::limit_exceeded("pdb file size"));
     }
@@ -112,6 +112,7 @@ pub(crate) fn parse_pdb_book_unguarded(bytes: &[u8], title_hint: &str) -> Result
     }
     let mut raw = Vec::with_capacity(text_len);
     for i in 1..=text_records {
+        crate::cancel::check()?;
         let data = record(i).ok_or(Error::missing("palmdoc text record"))?;
         let remaining = MAX_PDB_TEXT_BYTES - raw.len();
         let chunk = match compression {
@@ -155,6 +156,7 @@ pub(crate) fn parse_pdb_book_unguarded(bytes: &[u8], title_hint: &str) -> Result
     let mut body = String::new();
     for para in text.split("\r\n") {
         for para in para.split('\n') {
+            crate::cancel::check()?;
             let para = para.trim_end_matches('\r');
             if para.trim().is_empty() {
                 continue;

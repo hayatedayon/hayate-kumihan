@@ -12,7 +12,7 @@ pub(crate) fn read_archive_capped(path: &Path) -> Result<Vec<u8>> {
     if metadata.len() > MAX_ARCHIVE_FILE_BYTES {
         return Err(Error::limit_exceeded("file size"));
     }
-    let bytes = std::fs::read(path)?;
+    let bytes = crate::cancel::read_file(path)?;
     if bytes.len() as u64 > MAX_ARCHIVE_FILE_BYTES {
         return Err(Error::limit_exceeded("file size"));
     }
@@ -206,6 +206,7 @@ pub(crate) fn book_from_web_parts(parts: Vec<WebPart>, title_hint: &str) -> Resu
     let mut chapters: Vec<Chapter> = Vec::new();
     let mut title: Option<String> = None;
     for part in &parts {
+        crate::cancel::check()?;
         if part.content_type != "text/html" && part.content_type != "application/xhtml+xml" {
             continue;
         }
@@ -280,6 +281,9 @@ pub(crate) fn mhtml_from_bytes(bytes: &[u8], path: &Path) -> Result<Book> {
     let mut total = 0usize;
     let mut pos = 0usize;
     while pos < body.len() && parts.len() < MAX_ARCHIVE_PARTS {
+        if crate::cancel::is_cancelled() {
+            break;
+        }
         let Some(rel) = find_subslice(&body[pos..], &delimiter) else {
             break;
         };
@@ -381,7 +385,7 @@ pub(crate) fn decode_chunked(bytes: &[u8]) -> Vec<u8> {
 
 pub(crate) fn gunzip_capped(bytes: &[u8]) -> Option<Vec<u8>> {
     use std::io::Read as _;
-    let mut decoder = flate2::read::GzDecoder::new(bytes);
+    let mut decoder = crate::cancel::Stoppable(flate2::read::GzDecoder::new(bytes));
     let mut out = Vec::new();
     decoder
         .by_ref()
@@ -417,6 +421,9 @@ pub(crate) fn warc_from_bytes(raw: Vec<u8>, path: &Path) -> Result<Book> {
     let mut total = 0usize;
     let mut pos = 0usize;
     while pos < bytes.len() && parts.len() < MAX_ARCHIVE_PARTS {
+        if crate::cancel::is_cancelled() {
+            break;
+        }
         // Skip blank lines between records.
         while pos < bytes.len() && matches!(bytes[pos], b'\r' | b'\n') {
             pos += 1;

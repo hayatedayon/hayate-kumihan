@@ -153,6 +153,7 @@ pub mod book;
 #[cfg(test)]
 mod break_style_tests;
 pub mod cache;
+mod cancel;
 pub mod cfi;
 mod color;
 #[cfg(feature = "comic")]
@@ -203,6 +204,8 @@ pub mod media_overlay;
 #[cfg(feature = "mobi")]
 mod mobi;
 pub mod notes;
+#[cfg(test)]
+mod open_cancel_tests;
 #[cfg(test)]
 mod orientation_tests;
 #[cfg(feature = "epub")]

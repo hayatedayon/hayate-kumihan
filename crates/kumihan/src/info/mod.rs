@@ -292,15 +292,19 @@ pub fn open_info_reader<R: Read + Seek>(reader: R, format: Format) -> Result<Boo
 
 #[allow(unused_variables)] // どの feature も無効だと、ファイルを開く枝が無い
 pub(crate) fn info_of_path(path: &Path, options: &OpenOptions) -> Result<BookInfo> {
-    within_limits(read_path(path, options)?, options)
+    crate::cancel::scope(options.cancel_token.as_ref(), || {
+        within_limits(read_path(path, options)?, options)
+    })
 }
 
 #[allow(unused_variables)]
 fn read_path(path: &Path, options: &OpenOptions) -> Result<BookInfo> {
     let limits = Limits::of(options);
     let format = Format::from_path(path)?;
-    let file = || -> Result<std::io::BufReader<std::fs::File>> {
-        Ok(std::io::BufReader::new(std::fs::File::open(path)?))
+    let file = || -> Result<crate::cancel::Stoppable<std::io::BufReader<std::fs::File>>> {
+        Ok(crate::cancel::Stoppable(std::io::BufReader::new(
+            std::fs::File::open(path)?,
+        )))
     };
     match format {
         #[cfg(feature = "epub")]
@@ -328,7 +332,10 @@ pub(crate) fn info_of_reader<R: Read + Seek>(
     format: Format,
     options: &OpenOptions,
 ) -> Result<BookInfo> {
-    within_limits(read_from(reader, format, options)?, options)
+    crate::cancel::scope(options.cancel_token.as_ref(), || {
+        let reader = crate::cancel::Stoppable(reader);
+        within_limits(read_from(reader, format, options)?, options)
+    })
 }
 
 fn read_from<R: Read + Seek>(

@@ -41,7 +41,7 @@ pub enum ErrorKind {
     /// or a chapter index that is not a chapter of the book.
     InvalidInput,
     /// The call was stopped by its [`CancelToken`](crate::CancelToken). No
-    /// pages were returned, and the session can be used again.
+    /// book, facts or pages were returned, and a session can be used again.
     Cancelled,
 }
 
@@ -115,6 +115,13 @@ impl Error {
     cfg_xml! {
         pub(crate) fn xml(error: quick_xml::Error) -> Self {
             Self::new(ErrorKind::Corrupt, format!("xml: {error}"))
+        }
+    }
+
+    pub(crate) fn open_cancelled() -> Self {
+        Self {
+            kind: ErrorKind::Cancelled,
+            detail: Detail::Static("the opening was cancelled"),
         }
     }
 

@@ -47,6 +47,9 @@ fn markup_book(text: &str, title_hint: &str, kind: MarkupKind) -> Book {
     };
     let mut i = 0usize;
     while i < lines.len() {
+        if crate::cancel::is_cancelled() {
+            break;
+        }
         let raw = lines[i];
         let line = raw.trim_end();
         let trimmed = line.trim();

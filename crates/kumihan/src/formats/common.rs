@@ -114,6 +114,9 @@ pub(crate) fn heading_toc(book: &Book, href: &str) -> Vec<TocEntry> {
         // 文書の終わりでも閉じる。
         let mut own_close = false;
         for node in nodes.by_ref() {
+            if crate::cancel::is_cancelled() {
+                break;
+            }
             match &node {
                 Node::Close(name) if heading_level(local_of(name)).is_some() => {
                     own_close = local_of(name) == open.local();

@@ -104,7 +104,7 @@ impl<R: Read + Seek> ZipImages<R> {
         // 宣言を信じず、読む量で止める
         let mut bytes = head[..head_len].to_vec();
         let remaining = MAX_IMAGE_BYTES - head_len as u64;
-        (&mut entry)
+        crate::cancel::Stoppable(&mut entry)
             .take(remaining + 1)
             .read_to_end(&mut bytes)
             .ok()?;

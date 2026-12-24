@@ -113,7 +113,7 @@ fn open_aozora_unguarded(path: &Path) -> Result<Book> {
     if metadata.len() > MAX_TEXT_BYTES {
         return Err(Error::limit_exceeded("text file size"));
     }
-    let bytes = std::fs::read(path)?;
+    let bytes = crate::cancel::read_file(path)?;
     if bytes.len() as u64 > MAX_TEXT_BYTES {
         return Err(Error::limit_exceeded("text file size"));
     }
@@ -271,6 +271,9 @@ fn split(pieces: Vec<Piece>) -> Vec<Section> {
     let mut headings = 0;
 
     for piece in pieces {
+        if crate::cancel::is_cancelled() {
+            break;
+        }
         match piece {
             Piece::PageBreak => {
                 current.extend_lines(edge_images.drain(..));

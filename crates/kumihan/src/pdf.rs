@@ -67,7 +67,7 @@ fn open_pdf_unguarded(path: &Path) -> Result<Book> {
     if meta.len() > MAX_PDF_BYTES {
         return Err(Error::limit_exceeded("pdf file bytes"));
     }
-    let bytes = std::fs::read(path)?;
+    let bytes = crate::cancel::read_file(path)?;
     parse_pdf_book(&bytes, path)
 }
 
@@ -2169,7 +2169,15 @@ impl<'a> PageInterpreter<'a> {
         let mut operands: Vec<Operand> = Vec::new();
         let mut i = 0usize;
         let bytes = content;
+        // Look at the token once for every 64 KiB of the content.
+        let mut next_look = 0usize;
         while i < bytes.len() {
+            if i >= next_look {
+                if crate::cancel::is_cancelled() {
+                    return;
+                }
+                next_look = i + 64 * 1024;
+            }
             let b = bytes[i];
             match b {
                 b'%' => {
@@ -3081,6 +3089,7 @@ fn parse_pdf_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
     let mut image_only_pages = 0usize;
 
     for (index, page_id) in page_ids.iter().enumerate() {
+        crate::cancel::check()?;
         let resources = page_resources(&doc, *page_id);
         let content = doc
             .get_page_content_with_limit(*page_id, MAX_CONTENT_BYTES)
@@ -3857,5 +3866,15 @@ mod tests {
             Err(e) if e.to_string() == "unsupported: encrypted pdf" => {}
             other => panic!("expected encrypted-pdf error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_pdf_is_stopped() {
+        let bytes = sample_pdf();
+        crate::open_cancel_tests::looks("Pdf", |options| {
+            options
+                .open_bytes(&bytes, crate::formats::Format::Pdf)
+                .map(|_| ())
+        });
     }
 }

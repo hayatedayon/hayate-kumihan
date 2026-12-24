@@ -29,7 +29,10 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(source: R, path: &Path
             return None;
         }
         let mut buf = Vec::new();
-        entry.take(cap + 1).read_to_end(&mut buf).ok()?;
+        crate::cancel::Stoppable(entry)
+            .take(cap + 1)
+            .read_to_end(&mut buf)
+            .ok()?;
         (buf.len() as u64 <= cap).then_some(buf)
     };
     let manifest_bytes = read_named(&mut zip, "manifest.json", MAX_FILE_BYTES)
@@ -82,6 +85,7 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(source: R, path: &Path
         .map(|v| v.as_arr())
         .unwrap_or(&[])
     {
+        crate::cancel::check()?;
         if chapters.len() >= MAX_CHAPTERS {
             return Err(Error::limit_exceeded("webpub chapter count"));
         }

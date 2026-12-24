@@ -74,7 +74,9 @@ pub(crate) fn read_zip_text<R: Read + std::io::Seek>(
     let limit = MAX_FILE_BYTES.min(*budget);
     let cap = entry.size().min(limit).min(4 * 1024 * 1024) as usize;
     let mut bytes = Vec::with_capacity(cap);
-    entry.take(limit + 1).read_to_end(&mut bytes)?;
+    crate::cancel::Stoppable(entry)
+        .take(limit + 1)
+        .read_to_end(&mut bytes)?;
     let read = bytes.len() as u64;
     if read > MAX_FILE_BYTES || read > *budget {
         return Err(Error::limit_exceeded("zip text entry size"));
@@ -92,6 +94,7 @@ pub(crate) fn classify_zip<R: Read + std::io::Seek>(
     let mut texts: Vec<usize> = Vec::new();
     let mut pictures = 0usize;
     for index in 0..zip.len() {
+        crate::cancel::check()?;
         // 名前が UTF-8 でも CP437 でも読めない項目は、名前で見分けられないので数えない
         let Some(Ok(name)) = zip.name_for_index(index) else {
             continue;
@@ -108,6 +111,7 @@ pub(crate) fn classify_zip<R: Read + std::io::Seek>(
     let mut budget = MAX_ZIP_TOTAL_TEXT_BYTES;
     let mut single_text = None;
     for &index in &texts {
+        crate::cancel::check()?;
         let bytes = read_zip_text(zip, index, &mut budget)?;
         let name = zip
             .name_for_index(index)

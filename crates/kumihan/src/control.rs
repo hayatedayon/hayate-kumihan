@@ -5,16 +5,20 @@ use std::sync::Arc;
 
 use crate::{Error, Result};
 
-/// A flag that stops layout calls, set from any thread.
+/// A flag that stops layout calls and the opening of a book, set from any thread.
 ///
-/// Make one, keep a clone, and give it to a layout call with
+/// The same token may be given to an opening, with
+/// [`OpenOptions::with_cancel_token`](crate::OpenOptions::with_cancel_token),
+/// and to layout calls, so that giving up on a book is said once.
+///
+/// For a layout call, make one, keep a clone, and give it to the call with
 /// [`LayoutControl::cancel_token`]. [`CancelToken::cancel`] makes the call return
 /// [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled) instead of pages; the
 /// session can lay out again right away.
 ///
 /// A token cannot be reset. A call given a token that is already cancelled
 /// returns `Cancelled` without laying out anything, so make a new token for the
-/// next layout.
+/// next layout or opening.
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken {
     cancelled: Arc<AtomicBool>,
