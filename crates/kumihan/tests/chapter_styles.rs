@@ -4,8 +4,12 @@
 mod common;
 
 use common::*;
-use hayate_kumihan::DisplayItem;
+use hayate_kumihan::{DisplayItem, Engine};
 
+const FONT: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fonts/HayateTestSerif.ttf"
+);
 const HIDE: &str = "p { display: none }";
 const BODY: &str = "<p>本文の字です</p>";
 
@@ -26,9 +30,22 @@ fn glyphs(tag: &str, head: &str, body: &str) -> usize {
             ("hide.css", HIDE.as_bytes().to_vec()),
         ],
     );
-    let (book, pages, errors, _) = open_and_layout(tag, "epub", &epub, &small_settings());
-    assert!(book.is_ok(), "{:?}", book.err());
-    assert!(errors.is_empty(), "{errors:?}");
+    let file = TempBook::new(tag, "epub", &epub);
+    let book = hayate_kumihan::open(&file.0).unwrap();
+    // 組む機械の字体に頼らないように、テスト用の字体だけで組む。
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let font = engine.load_user_font_file(FONT).unwrap();
+    let mut settings = small_settings();
+    settings.font_family = font.families[0].clone();
+    let pages = engine
+        .session(book)
+        .unwrap()
+        .layout(&settings)
+        .unwrap()
+        .pages;
     pages
         .iter()
         .flat_map(|p| p.items())
