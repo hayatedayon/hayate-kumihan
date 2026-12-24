@@ -23,7 +23,8 @@
 use crate::font_order::Request;
 use crate::fonts::{Face, FontSystem, GlyphFlags};
 use fontdb::{Family, Stretch, Style, Weight, ID};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use unicode_script::{Script, UnicodeScript};
 
 /// 探りの整形をした回数（テストで、探りの道を通ったことを確かめる）。
@@ -111,6 +112,101 @@ pub(super) struct NativeShaper {
     limit_hit: bool,
     /// 字体（面の ID。太さは数えない）ごとの、字形が多すぎた整形の回数。
     blowups: HashMap<ID, u8>,
+    /// 整形して、全部の字が無いと確かめた組（`Blank`）。多くて `BLANK_LIMIT` 個。
+    blanks: HashSet<Blank>,
+    /// `blanks` に出てくる機能の並びと、その番号。多くて `BLANK_LIMIT` 個。
+    feature_lists: HashMap<Vec<([u8; 4], u32)>, usize>,
+    /// 飛ばすかを調べた手数（テスト用）。
+    #[cfg(test)]
+    work: BlankWork,
+    /// 語の整形で使い回す入れ物（中身は語ごとに作り直す）。
+    scripts: Vec<Script>,
+    tried: Vec<ID>,
+    features: Vec<harfrust::Feature>,
+}
+
+/// 面を整形して、字が無い字形（番号 0）が字ごとに 1 つだけ出たときの条件。
+///
+/// 面がどの字も持たないときの整形は、番号 0 の字形の並びを入力にするので、面・太さ・文字種・字数・
+/// 機能が同じなら結果の形も同じになる。同じ条件の次の語は、整形せずに次の面へ回せる。
+#[derive(PartialEq, Eq, Hash)]
+struct Blank {
+    id: ID,
+    weight: u16,
+    script: Script,
+    chars: usize,
+    /// 機能の並びの番号（`NativeShaper::feature_lists`）。
+    features: usize,
+}
+
+/// 整形を飛ばせるかを調べる語の字数の上限。
+const BLANK_MAX_CHARS: usize = 4;
+/// 覚える組の数の上限。超えたら覚えず、覚えていない組の語は整形する。要素ごとに機能や太さが違う本でも、
+/// 語ごとに調べる組の数が本の大きさに比例して増えないようにする。
+const BLANK_LIMIT: usize = 32;
+/// 整形を飛ばせるかを調べる語の、機能の指定の数の上限。指定の並びを引く手数が長くならないようにする。
+const BLANK_MAX_FEATURES: usize = 16;
+
+/// 整形を飛ばすかを調べた手数。
+#[cfg(test)]
+#[derive(Default)]
+struct BlankWork {
+    /// 面の cmap を引いた回数（`lacks_all` を呼んだ回数）。
+    cmap: std::cell::Cell<usize>,
+}
+
+/// 合成・結合・代わりの字形が起きない字だけの短い語なら、整形が決める文字種と字数を返す。
+///
+/// かな・漢字・ハングルの音節・全角の形と、和文の句読点と括弧に限る。結合文字、異体字セレクタ、
+/// ゼロ幅の字、空白、ハングルの字母は、cmap に無くても字形が出ることがあるので含めない。
+///
+/// 範囲の中の未割り当ての符号位置（文字種が Unknown）も含めない。整形器は Common・Inherited・Unknown を
+/// 飛ばして最初の字の文字種を選ぶので、ここで返す文字種は整形器の決め方と同じでなければならない。
+/// 違うと、別の文字種の整形で確かめた組を使ってしまう。
+fn plain_run(run: &str) -> Option<(Script, usize)> {
+    let mut script = Script::Common;
+    let mut chars = 0;
+    for c in run.chars() {
+        let plain = matches!(
+            c,
+            '\u{3001}'..='\u{3002}'
+                | '\u{3005}'..='\u{3011}'
+                | '\u{3041}'..='\u{3096}'
+                | '\u{30a1}'..='\u{30fa}'
+                | '\u{30fc}'
+                | '\u{3400}'..='\u{4dbf}'
+                | '\u{4e00}'..='\u{9fff}'
+                | '\u{ac00}'..='\u{d7a3}'
+                | '\u{f900}'..='\u{faff}'
+                | '\u{ff01}'..='\u{ff60}'
+                | '\u{20000}'..='\u{3ffff}'
+        );
+        chars += 1;
+        let own = c.script();
+        if !plain || chars > BLANK_MAX_CHARS || own == Script::Unknown {
+            return None;
+        }
+        if script == Script::Common {
+            script = own;
+        }
+    }
+    (chars > 0).then_some((script, chars))
+}
+
+/// 面の cmap に、`run` の字も、その正準分解の字も 1 つも無いか。整形は、字が無いときに分解した字で
+/// 組むことがあるので、分解した先も見る。
+fn lacks_all(face: &Face, run: &str) -> bool {
+    let shaper = harfrust::ShaperFont::new(&face.font);
+    let has = |c: char| {
+        shaper
+            .nominal_glyph(c as u32)
+            .is_some_and(|glyph| glyph.to_u32() != 0)
+    };
+    run.chars().all(|c| {
+        let mut found = has(c);
+        unicode_normalization::char::decompose_canonical(c, |part| found |= has(part));
+        !found
+    })
 }
 
 impl NativeShaper {
@@ -120,6 +216,13 @@ impl NativeShaper {
             allowance: limit,
             limit_hit: false,
             blowups: HashMap::new(),
+            blanks: HashSet::new(),
+            feature_lists: HashMap::new(),
+            #[cfg(test)]
+            work: BlankWork::default(),
+            scripts: Vec::new(),
+            tried: Vec::new(),
+            features: Vec::new(),
         }
     }
 
@@ -154,6 +257,65 @@ impl NativeShaper {
     /// この字体を、この章ではもう使わないか。
     fn is_stopped(&self, id: ID) -> bool {
         self.blowups.get(&id).is_some_and(|&n| n >= BLOWUP_LIMIT)
+    }
+
+    /// `run` を `face` で整形しなくても、字が無いと分かるか。
+    fn is_blank(&self, face: &Face, run: &str, plain: (Script, usize), spec: &Spec<'_>) -> bool {
+        let (script, chars) = plain;
+        !self.is_stopped(face.id)
+            && self
+                .feature_lists
+                .get(spec.features)
+                .is_some_and(|&features| {
+                    self.blanks.contains(&Blank {
+                        id: face.id,
+                        weight: spec.weight.0,
+                        script,
+                        chars,
+                        features,
+                    })
+                })
+            && self.lacks(face, run)
+    }
+
+    fn lacks(&self, face: &Face, run: &str) -> bool {
+        #[cfg(test)]
+        self.work.cmap.set(self.work.cmap.get() + 1);
+        lacks_all(face, run)
+    }
+
+    /// 整形の結果が「字ごとに無い字形が 1 つ」だったら、次から飛ばせるように覚える。
+    fn remember_blank(
+        &mut self,
+        face: &Face,
+        run: &str,
+        plain: (Script, usize),
+        spec: &Spec<'_>,
+        (glyphs, missing): (usize, usize),
+    ) {
+        let (script, chars) = plain;
+        // 字のある面では、番号 0 でない字形が出るので、cmap は引かない。
+        if self.blanks.len() < BLANK_LIMIT
+            && glyphs == chars
+            && missing == chars
+            && self.lacks(face, run)
+        {
+            let features = match self.feature_lists.get(spec.features) {
+                Some(&number) => number,
+                None => {
+                    let number = self.feature_lists.len();
+                    self.feature_lists.insert(spec.features.to_vec(), number);
+                    number
+                }
+            };
+            self.blanks.insert(Blank {
+                id: face.id,
+                weight: spec.weight.0,
+                script,
+                chars,
+                features,
+            });
+        }
     }
 
     /// 字形が多すぎて捨てた整形を数える。
@@ -394,14 +556,19 @@ impl NativeShaper {
         let chars = probe.chars().count();
         let allowed = word_glyph_limit(chars).min(chars.saturating_add(self.remaining));
         let by_budget = allowed < word_glyph_limit(chars);
+        let part = Run {
+            line: &probe,
+            start: 0,
+            end: probe.len(),
+            rtl: false,
+            context: None,
+        };
         let (glyphs, _, outcome) = shape_face(
             &face,
-            &probe,
-            0,
-            probe.len(),
-            false,
+            part,
             spec,
-            (self.is_stopped(id), allowed, None),
+            &features_of(spec),
+            (self.is_stopped(id), allowed),
         );
         self.note_blowup(id, outcome == Outcome::TooMany, by_budget);
         if outcome != Outcome::Shaped {
@@ -490,7 +657,6 @@ impl NativeShaper {
         rtl: bool,
         spec: &Spec<'_>,
     ) -> Vec<Sg> {
-        let mut out: Vec<Sg> = Vec::new();
         let word_chars = line[range.clone()].chars().count();
         // 語の一部を整形するときは、語の中の前後の字を文脈として渡す。
         let context = (range != *whole).then(|| {
@@ -507,7 +673,8 @@ impl NativeShaper {
                 .map_or(after.len(), |(i, _)| i);
             (&before[pre_from..], &after[..post_to])
         });
-        let mut scripts: Vec<Script> = Vec::new();
+        let mut scripts = std::mem::take(&mut self.scripts);
+        scripts.clear();
         for c in line[range.clone()].chars() {
             match c.script() {
                 Script::Common | Script::Inherited | Script::Latin | Script::Unknown => (),
@@ -549,7 +716,12 @@ impl NativeShaper {
         let candidates = self.candidates(fs, spec, &scripts, &line[range.clone()]);
         // 組（同じ家族の面）ごとに、読み込める最初の面を使う。候補には同じ面が何度か出るので、
         // 1 度整形した面は飛ばす（同じ面で整形し直しても、結果は同じ）。
-        let mut tried: Vec<ID> = Vec::new();
+        self.scripts = scripts;
+        let mut tried = std::mem::take(&mut self.tried);
+        tried.clear();
+        let mut features = std::mem::take(&mut self.features);
+        features.clear();
+        features.extend(spec.features.iter().map(feature));
         let mut faces = candidates.groups().filter_map(|group| {
             let id = *group
                 .iter()
@@ -562,48 +734,72 @@ impl NativeShaper {
         });
         let allowed = word_glyph_limit(word_chars).min(word_chars.saturating_add(self.remaining));
         let by_budget = allowed < word_glyph_limit(word_chars);
+        let run = &line[range.clone()];
+        let part = Run {
+            line,
+            start: range.start,
+            end: range.end,
+            rtl,
+            context,
+        };
+        // 面がどの字も持たないと分かる語は、整形を飛ばす。前後の文脈を渡す語と右から左の語は飛ばさない。
+        let plain = (!rtl && context.is_none())
+            .then(|| plain_run(run))
+            .flatten()
+            .filter(|&(_, chars)| chars <= allowed && spec.features.len() <= BLANK_MAX_FEATURES);
         // 使えない面（字形が多すぎる面）は、その面が無かったものとして飛ばし、使える最初の面で組む。
         // どの面も使えないときだけ、使えなかった最初の面の「字が無い」結果を返す。
         let mut unusable: Option<(Vec<Sg>, Vec<usize>)> = None;
         let mut first: Option<(Vec<Sg>, Vec<usize>)> = None;
+        // 整形を飛ばした最初の面。その字形が結果に残るときだけ、あとで整形する。
+        let mut skipped: Option<Arc<Face>> = None;
         for (id, face) in faces.by_ref() {
-            let (glyphs, missing, outcome) = shape_face(
-                &face,
-                line,
-                range.start,
-                range.end,
-                rtl,
-                spec,
-                (self.is_stopped(id), allowed, context),
-            );
+            if plain.is_some_and(|plain| self.is_blank(&face, run, plain, spec)) {
+                first = Some(all_missing(&face, run, range.start, rtl, spec));
+                skipped = Some(face);
+                break;
+            }
+            let (glyphs, missing, outcome) =
+                shape_face(&face, part, spec, &features, (self.is_stopped(id), allowed));
             self.note_blowup(id, outcome == Outcome::TooMany, by_budget);
             if outcome == Outcome::Shaped {
+                if let Some(plain) = plain {
+                    self.remember_blank(&face, run, plain, spec, (glyphs.len(), missing.len()));
+                }
                 first = Some((glyphs, missing));
                 break;
             }
             unusable.get_or_insert((glyphs, missing));
         }
-        let Some((glyphs, missing)) = first.or(unusable) else {
-            return out;
-        };
-        out.extend(glyphs);
+        // 最初の面の字形の並びは、そのまま結果にする。
+        let (mut out, missing) = first.or(unusable).unwrap_or_default();
         let mut missing: std::collections::BTreeSet<usize> = missing.into_iter().collect();
         while !missing.is_empty() {
             let Some((id, face)) = faces.next() else {
                 break;
             };
-            let (mut fallback, fb_missing, outcome) = shape_face(
-                &face,
-                line,
-                range.start,
-                range.end,
-                rtl,
-                spec,
-                (self.is_stopped(id), allowed, context),
-            );
+            if plain.is_some_and(|plain| self.is_blank(&face, run, plain, spec)) {
+                continue;
+            }
+            let (mut fallback, fb_missing, outcome) =
+                shape_face(&face, part, spec, &features, (self.is_stopped(id), allowed));
             self.note_blowup(id, outcome == Outcome::TooMany, by_budget);
             if outcome != Outcome::Shaped {
                 continue;
+            }
+            if let Some(plain) = plain {
+                self.remember_blank(&face, run, plain, spec, (fallback.len(), fb_missing.len()));
+            }
+            // かな・漢字などの短い語で、全部の字が無く、この面に全部あるときは、字形の並びがそのまま
+            // 結果になる（下の差し替えと同じ）。
+            if plain.is_some_and(|(_, chars)| {
+                !fallback.is_empty()
+                    && fb_missing.is_empty()
+                    && missing.len() == chars
+                    && out.len() == chars
+            }) {
+                out = fallback;
+                break;
             }
             let fb_missing: std::collections::HashSet<usize> = fb_missing.into_iter().collect();
             // 無かった cluster を、この面の字形に差し替える。差し替える cluster（始まり、終わり、字形）を
@@ -661,6 +857,22 @@ impl NativeShaper {
             }
             out = next_out;
         }
+        // 飛ばした面の「字が無い」字形が残るときは、その面で整形した字形（送り幅を持つ）に差し替える。
+        if let Some(face) = skipped {
+            let left = |sg: &Sg| sg.glyph.font_id == face.id && sg.glyph.glyph_id == 0;
+            if out.iter().any(left) {
+                let (real, _, _) = shape_face(&face, part, spec, &features, (false, allowed));
+                for sg in out.iter_mut().filter(|sg| left(sg)) {
+                    if let Some(found) = real.iter().find(|r| r.glyph.start == sg.glyph.start) {
+                        sg.glyph = found.glyph.clone();
+                        sg.x_advance = found.x_advance;
+                    }
+                }
+            }
+        }
+        drop(faces);
+        self.tried = tried;
+        self.features = features;
         self.remaining = self
             .remaining
             .saturating_sub(out.len().saturating_sub(word_chars));
@@ -896,20 +1108,35 @@ fn shape_with_face(
     rtl: bool,
     spec: &Spec<'_>,
 ) -> (Vec<Sg>, Vec<usize>) {
+    let part = Run {
+        line,
+        start: start_run,
+        end: end_run,
+        rtl,
+        context: None,
+    };
     let (glyphs, missing, _) = shape_face(
         face,
-        line,
-        start_run,
-        end_run,
-        rtl,
+        part,
         spec,
+        &features_of(spec),
         (
             false,
             word_glyph_limit(line[start_run..end_run].chars().count()),
-            None,
         ),
     );
     (glyphs, missing)
+}
+
+/// 面に整形させる、行の中の範囲。
+#[derive(Clone, Copy)]
+struct Run<'a> {
+    line: &'a str,
+    start: usize,
+    end: usize,
+    rtl: bool,
+    /// 長い語を分けたときの、前後の文脈。
+    context: Option<(&'a str, &'a str)>,
 }
 
 /// 面の整形の結果の種類。
@@ -923,17 +1150,22 @@ enum Outcome {
     TooMany,
 }
 
-/// `shape_with_face` に、この字体をもう使わないか（`stopped`）と、字形の数の上限（`allowed`）と、語を
-/// 分けたときの前後の文脈（`context`）を渡し、結果の種類（3 つ目）も返す。使えなかった面（`Stopped`・`TooMany`）の字は、無いものとして返す。
+/// `shape_with_face` に、この字体をもう使わないか（`stopped`）と、字形の数の上限（`allowed`）を渡し、
+/// 結果の種類（3 つ目）も返す。使えなかった面（`Stopped`・`TooMany`）の字は、無いものとして返す。
 fn shape_face(
     face: &Face,
-    line: &str,
-    start_run: usize,
-    end_run: usize,
-    rtl: bool,
+    part: Run<'_>,
     spec: &Spec<'_>,
-    (stopped, allowed, context): (bool, usize, Option<(&str, &str)>),
+    features: &[harfrust::Feature],
+    (stopped, allowed): (bool, usize),
 ) -> (Vec<Sg>, Vec<usize>, Outcome) {
+    let Run {
+        line,
+        start: start_run,
+        end: end_run,
+        rtl,
+        context,
+    } = part;
     let run = &line[start_run..end_run];
     if stopped {
         let (glyphs, missing) = all_missing(face, run, start_run, rtl, spec);
@@ -955,23 +1187,18 @@ fn shape_face(
         buffer.set_post_context(post);
     }
     buffer.guess_segment_properties();
-    let features: Vec<harfrust::Feature> = spec
-        .features
-        .iter()
-        .map(|(tag, value)| harfrust::Feature::new(harfrust::Tag::new(tag), *value, 0..usize::MAX))
-        .collect();
     let plan = face.plan(
         buffer.direction(),
         buffer.script(),
         buffer.language(),
-        &features,
+        features,
     );
     let shaper = harfrust::ShaperFont::new(&face.font);
     if harfrust::shape(
         &shaper,
         &mut buffer,
         harfrust::ShapeOptions::new()
-            .features(&features)
+            .features(features)
             .plan(Some(&plan)),
     )
     .is_err()
@@ -1050,6 +1277,15 @@ fn shape_face(
         BUFFER.with(|b| b.set(Some(buffer)));
     }
     (glyphs, missing, Outcome::Shaped)
+}
+
+/// 指定の機能を、語の全体に掛ける形にする。
+fn feature(&(tag, value): &([u8; 4], u32)) -> harfrust::Feature {
+    harfrust::Feature::new(harfrust::Tag::new(&tag), value, 0..usize::MAX)
+}
+
+fn features_of(spec: &Spec<'_>) -> Vec<harfrust::Feature> {
+    spec.features.iter().map(feature).collect()
 }
 
 /// 面がこの語を整形できないときの結果: 字ごとに字形 0（無い字形）を 1 つ。次の面で整形し直される。
@@ -1690,6 +1926,155 @@ mod tests {
             han: crate::font_order::HanForm::DEFAULT,
             han_decided: false,
         }
+    }
+
+    /// 指定の面がどの字も持たない語は、2 回目から整形を飛ばす。飛ばしても、結果は毎回整形した場合と同じ。
+    /// どの面にも無い字の「無い字形」は、飛ばした面の送り幅を持つ。
+    #[test]
+    fn skipping_a_face_without_the_characters_changes_nothing() {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(include_bytes!("../../tests/fonts/HayateTestSerif.ttf").to_vec());
+        db.set_serif_family("HayateTestSerif");
+        db.load_font_data(include_bytes!("../../tests/fonts/rtl/HayateTestArabic.ttf").to_vec());
+        let family = db
+            .faces()
+            .last()
+            .map(|face| face.families[0].0.clone())
+            .expect("a face");
+        let mut fs = crate::fonts::new_font_system("ja".to_string(), db);
+        let spec = spec_for(&family);
+        let mut warm = super::NativeShaper::new(usize::MAX);
+        // 2 つ目は、どの面にも無い漢字。3 つ目は、分解した形の字があるので飛ばさない語。
+        for text in ["あいう", "\u{3400}", "か\u{3099}", "あ\u{3400}"] {
+            let shape = |shaper: &mut super::NativeShaper, fs: &mut FontSystem| {
+                format!("{:?}", shaper.shape_line(fs, text, &spec))
+            };
+            let first = shape(&mut super::NativeShaper::new(usize::MAX), &mut fs);
+            shape(&mut warm, &mut fs);
+            assert_eq!(shape(&mut warm, &mut fs), first, "{text:?}");
+        }
+        assert!(!warm.blanks.is_empty());
+    }
+
+    /// 字を持たない面に「無い字形」の決まり（合字）があっても、飛ばした結果は毎回整形した結果と同じ。
+    /// 整形の文字種が違う語（未割り当ての符号位置と漢字の繰り返し記号など）の覚えを取り違えない。
+    #[test]
+    fn skipping_a_face_with_rules_for_the_missing_glyph_changes_nothing() {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(include_bytes!("../../tests/fonts/HayateTestSerif.ttf").to_vec());
+        db.set_serif_family("HayateTestSerif");
+        db.load_font_data(include_bytes!("../../tests/fonts/HayateTestNotdef.ttf").to_vec());
+        let mut fs = crate::fonts::new_font_system("ja".to_string(), db);
+        let spec = spec_for("HayateTestNotdef");
+        // U+FA6E は未割り当て、U+3400 はどちらの面にも無い漢字。
+        let texts = [
+            "\u{fa6e}。",
+            "\u{fa6e}々",
+            "々",
+            "。",
+            "\u{3400}",
+            "\u{3400}。",
+            "\u{3400}々",
+        ];
+        let mut warm = super::NativeShaper::new(usize::MAX);
+        for text in texts.iter().chain(&texts) {
+            let fresh = super::NativeShaper::new(usize::MAX).shape_line(&mut fs, text, &spec);
+            let kept = warm.shape_line(&mut fs, text, &spec);
+            assert_eq!(format!("{kept:?}"), format!("{fresh:?}"), "{text:?}");
+        }
+        assert!(!warm.blanks.is_empty());
+    }
+
+    /// 可変フォントの太さが違う指定を交互に組んでも、覚えた組は太さごとに分かれ、結果は毎回整形した
+    /// 場合と同じ。
+    #[test]
+    fn a_remembered_face_is_kept_apart_by_weight() {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(include_bytes!("../../tests/fonts/HayateTestSerif.ttf").to_vec());
+        db.set_serif_family("HayateTestSerif");
+        db.load_font_data(include_bytes!("../../tests/fonts/HayateTestVariable.ttf").to_vec());
+        let mut fs = crate::fonts::new_font_system("ja".to_string(), db);
+        let mut warm = super::NativeShaper::new(usize::MAX);
+        for weight in [400, 900, 400, 900] {
+            let spec = super::Spec {
+                weight: fontdb::Weight(weight),
+                ..spec_for("HayateTestVariable")
+            };
+            // U+3400 はどちらの面にも無く、「え」は後ろの面にある。
+            for text in ["\u{3400}", "え"] {
+                let fresh = super::NativeShaper::new(usize::MAX).shape_line(&mut fs, text, &spec);
+                let kept = warm.shape_line(&mut fs, text, &spec);
+                assert_eq!(
+                    format!("{kept:?}"),
+                    format!("{fresh:?}"),
+                    "{weight} {text:?}"
+                );
+            }
+        }
+        // 太さ 2 つそれぞれに、U+3400 は 2 面、「え」は前の面の組。
+        assert_eq!(warm.blanks.len(), 6);
+    }
+
+    /// 欧文の家族が先頭の、和文を組む字体の一覧と、その家族名。
+    fn fonts_with_a_face_without_japanese() -> (FontSystem, String) {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(include_bytes!("../../tests/fonts/HayateTestSerif.ttf").to_vec());
+        db.set_serif_family("HayateTestSerif");
+        db.load_font_data(include_bytes!("../../tests/fonts/rtl/HayateTestArabic.ttf").to_vec());
+        let family = db
+            .faces()
+            .last()
+            .map(|face| face.families[0].0.clone())
+            .expect("a face");
+        (crate::fonts::new_font_system("ja".to_string(), db), family)
+    }
+
+    /// 指定の面に字が無い和文では、覚えた組は 1 つで、cmap を引くのは語ごとに 1 回まで。字のある面の
+    /// ために cmap を引くことはない。
+    #[test]
+    fn a_face_with_the_characters_is_never_checked_against_its_cmap() {
+        let (mut fs, family) = fonts_with_a_face_without_japanese();
+        let text = "あいうえお".repeat(40);
+        let mut shaper = super::NativeShaper::new(usize::MAX);
+        shaper.shape_line(&mut fs, &text, &spec_for("HayateTestSerif"));
+        assert!(shaper.blanks.is_empty());
+        assert_eq!(shaper.work.cmap.get(), 0);
+        shaper.shape_line(&mut fs, &text, &spec_for(&family));
+        assert_eq!(shaper.blanks.len(), 1);
+        assert_eq!(shaper.work.cmap.get(), text.chars().count());
+    }
+
+    /// 要素ごとに機能の指定が違う本でも、覚える組と機能の並びは上限までで、本の大きさで増えない。
+    #[test]
+    fn many_different_feature_lists_do_not_make_each_word_slower() {
+        let (mut fs, family) = fonts_with_a_face_without_japanese();
+        let mut shaper = super::NativeShaper::new(usize::MAX);
+        let words = 600;
+        for i in 0..words {
+            // 4 文字の名前を語ごとに変えた指定。
+            let name = [b'z', b'a' + (i % 26) as u8, b'a' + (i / 26) as u8, b'a'];
+            let features = [(name, 1)];
+            let spec = super::Spec {
+                features: &features,
+                ..spec_for(&family)
+            };
+            shaper.shape_line(&mut fs, "あ", &spec);
+        }
+        assert_eq!(shaper.blanks.len(), super::BLANK_LIMIT);
+        assert!(shaper.feature_lists.len() <= super::BLANK_LIMIT);
+        // 1 語で cmap を引く面は 2 つまで。
+        assert!(shaper.work.cmap.get() <= words * 2);
+
+        // 指定の数が多い語は、覚えることも比べることもしない。
+        let features = [(*b"zzzz", 1); super::BLANK_MAX_FEATURES + 1];
+        let spec = super::Spec {
+            features: &features,
+            ..spec_for(&family)
+        };
+        let mut shaper = super::NativeShaper::new(usize::MAX);
+        shaper.shape_line(&mut fs, "ああああ", &spec);
+        assert!(shaper.blanks.is_empty());
+        assert_eq!(shaper.work.cmap.get(), 0);
     }
 
     /// 欧文と共用の約物だけの語（`…`）を引く表は、`han_decided` で変わる。同じ字体の一覧・同じ整形の状態で、
