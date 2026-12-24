@@ -175,13 +175,7 @@ fn build(
     images: &mut dyn FnMut(&str) -> Option<String>,
 ) -> Book {
     let mut sections = split(markup::convert_with_images(&document.lines, images));
-    while sections.len() > MAX_CHAPTERS {
-        let Some(last) = sections.pop() else { break };
-        if let Some(previous) = sections.last_mut() {
-            previous.html.push_str(&last.html);
-            previous.headings.extend(last.headings);
-        }
-    }
+    limit_chapters(&mut sections);
     let title = if document.title.trim().is_empty() {
         title_hint.unwrap_or("無題").to_string()
     } else {
@@ -231,6 +225,23 @@ fn build(
         },
         spine_cfi_step: 6,
         ..Default::default()
+    }
+}
+
+/// [`MAX_CHAPTERS`] を超えた章を、最後の章につなげる。
+fn limit_chapters(sections: &mut Vec<Section>) {
+    if sections.len() <= MAX_CHAPTERS {
+        return;
+    }
+    // 後ろの章から順につなげると、つなげた章を何度も写すので、前から順につなげる。
+    let rest = sections.split_off(MAX_CHAPTERS);
+    if let Some(last) = sections.last_mut() {
+        last.html
+            .reserve(rest.iter().map(|section| section.html.len()).sum());
+        for section in rest {
+            last.html.push_str(&section.html);
+            last.headings.extend(section.headings);
+        }
     }
 }
 
@@ -474,6 +485,29 @@ fn document(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chapters_over_the_limit_are_joined_in_linear_time() {
+        crate::test_scaling::assert_not_quadratic(
+            "上限を超えた章をつなげる",
+            2_000,
+            |excess| {
+                crate::test_scaling::repeat_timed(8, || {
+                    let mut sections: Vec<Section> = (0..MAX_CHAPTERS + excess)
+                        .map(|_| Section {
+                            html: "<p class=\"line\">あ</p>\n".repeat(4),
+                            ..Default::default()
+                        })
+                        .collect();
+                    let start = crate::test_scaling::Stopwatch::start();
+                    limit_chapters(&mut sections);
+                    let took = start.elapsed();
+                    assert_eq!(sections.len(), MAX_CHAPTERS);
+                    took
+                })
+            },
+        );
+    }
 
     #[test]
     fn images_and_labels_preserve_chapter_boundaries_and_every_text_node() {

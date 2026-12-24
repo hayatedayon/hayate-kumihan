@@ -22,6 +22,9 @@
 
 use std::borrow::Cow;
 
+mod spans;
+use spans::{Builder, OpenRanges, Substrings};
+
 /// これを超えると、字下げはレイアウトではなく穴になる。
 const MAX_INDENT: usize = 20;
 
@@ -35,6 +38,10 @@ const MAX_WARICHU_LINE: usize = 60;
 /// 送り仮名の注記の長さの上限。漢文の 1 字に付く送り仮名は数字。かなだけの長い注記は、
 /// ほかの何かの括弧書き。
 const MAX_OKURIGANA: usize = 8;
+
+/// 前の行を見出しにする指示が効く、前の行の本文の上限 (UTF-8 のバイト数)。指示は行の全体を見出しにするので、
+/// これより長い見出しは無いとみなす。上限が無いと、長い行を指す指示が多い本で、指示ごとの探しが行の長さに比例して延びる。
+const MAX_RETITLED_LINE: usize = 64 * 1024;
 
 type ImageSource<'a> = dyn FnMut(&str) -> Option<String> + 'a;
 
@@ -151,7 +158,7 @@ impl Paragraph {
 }
 
 /// ほかと区別して組む文字の連なり。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Style {
     /// 傍点: the dots Japanese sets beside emphasised text
     Dots {
@@ -176,9 +183,14 @@ enum Style {
 
 impl Style {
     fn closes(self, opened: Self) -> bool {
-        match (self, opened) {
-            (Self::Size(a), Self::Size(b)) => a.signum() == b.signum(),
-            _ => self == opened,
+        self.kind() == opened.kind()
+    }
+
+    /// [`closes`](Self::closes) が同じになるもの同士で等しい値。
+    fn kind(self) -> Self {
+        match self {
+            Self::Size(steps) => Self::Size(steps.signum()),
+            other => other,
         }
     }
 
@@ -250,7 +262,7 @@ struct Blocks {
     wrap_indent: Option<usize>,
     heading: Option<u8>,
     align_end: Option<usize>,
-    styles: Vec<Style>,
+    styles: Carried,
     /// `［＃ここから罫囲み］` の中。次の行が囲みの最初
     frame: bool,
     frame_first: bool,
@@ -260,17 +272,94 @@ struct Blocks {
     measure: usize,
 }
 
-/// 囲みの最後の行 (いまある行のうち、最後のもの) に印を付ける。
-fn mark_frame_last(pieces: &mut [Piece]) {
-    for piece in pieces.iter_mut().rev() {
-        if let Piece::Paragraph(paragraph) = piece {
-            if paragraph.keep_newline_only {
-                continue;
-            }
+/// 次の行へ引き継ぐ、開いたままの装飾の数の上限。引き継いだ装飾は行ごとに開き直すので、
+/// 上限がないと、開くだけの行が並ぶ細工した本で出力が行の数の 2 乗になる。
+const MAX_CARRIED_STYLES: usize = 32;
+
+/// 上限を超えて引き継がなかった装飾の、種類ごとの数。閉じる指示との対応を保つために数える。
+/// 装飾の種類は数十しかないので、表にせず並べて持つ (行ごとに作るので、作る手間も要らないようにする)。
+type Dropped = Vec<(Style, usize)>;
+
+/// 引き継がなかった、`style` と同じ種類の装飾があれば、1 つ閉じたことにする。
+fn close_dropped(dropped: &mut Dropped, style: Style) -> bool {
+    let Some(at) = dropped.iter().position(|&(kind, _)| kind == style.kind()) else {
+        return false;
+    };
+    dropped[at].1 -= 1;
+    if dropped[at].1 == 0 {
+        dropped.swap_remove(at);
+    }
+    true
+}
+
+/// 次の行へ引き継ぐ装飾。開いた順に並ぶ。
+#[derive(Default)]
+struct Carried {
+    styles: Vec<Style>,
+    /// 同じ種類の中では、`styles` にあるものより後に開いたもの。
+    dropped: Dropped,
+}
+
+impl Carried {
+    fn push(&mut self, style: Style) {
+        // 同じ種類を引き継がなかったあとは、空きができても数えるだけにする。閉じる指示は
+        // 後に開いたものから当てるので、順番が入れ替わらないようにする。
+        let dropped = self
+            .dropped
+            .iter_mut()
+            .find(|(kind, _)| *kind == style.kind());
+        match dropped {
+            Some((_, count)) => *count += 1,
+            None if self.styles.len() < MAX_CARRIED_STYLES => self.styles.push(style),
+            None => self.dropped.push((style.kind(), 1)),
+        }
+    }
+
+    fn contains(&self, style: Style) -> bool {
+        self.dropped.iter().any(|&(kind, _)| kind == style.kind())
+            || self.styles.iter().any(|&s| style.closes(s))
+    }
+
+    /// `style` と同じ種類のうち、最後に開いたものを閉じる。
+    fn close(&mut self, style: Style) {
+        if close_dropped(&mut self.dropped, style) {
+            return;
+        }
+        if let Some(at) = self.styles.iter().rposition(|&s| style.closes(s)) {
+            self.styles.remove(at);
+        }
+    }
+}
+
+/// ここまでの部品のうち、あとの行の指示が指すもの。指示のたびに部品をさかのぼらないように覚える。
+#[derive(Default)]
+struct Previous {
+    /// 空でない最後の行。
+    filled: Option<usize>,
+    /// 改行だけを残す行ではない、最後の行。
+    visible: Option<usize>,
+    /// `filled` の行の字の中を、何度も探すための索引。
+    text: Substrings,
+}
+
+impl Previous {
+    fn push(&mut self, pieces: &mut Vec<Piece>, paragraph: Paragraph) {
+        if !paragraph.is_blank() {
+            self.filled = Some(pieces.len());
+            self.text = Substrings::default();
+        }
+        if !paragraph.keep_newline_only {
+            self.visible = Some(pieces.len());
+        }
+        pieces.push(Piece::Paragraph(paragraph));
+    }
+
+    /// 囲みの最後の行 (いまある行のうち、最後のもの) に印を付ける。
+    fn mark_frame_last(&self, pieces: &mut [Piece]) {
+        if let Some(Piece::Paragraph(paragraph)) = self.visible.map(|at| &mut pieces[at]) {
             if paragraph.frame {
                 paragraph.frame_last = true;
             }
-            return;
         }
     }
 }
@@ -326,6 +415,7 @@ fn convert_inner(
         ..Default::default()
     };
     let mut pieces: Vec<Piece> = Vec::new();
+    let mut previous = Previous::default();
 
     for (source_line, line) in lines.iter().enumerate() {
         // 行に 1 つだけある指示は、その周りの行についてのもの
@@ -341,23 +431,26 @@ fn convert_inner(
                     // 囲みを閉じる指示は、その前の行が囲みの最後
                     if blocks.frame_closed {
                         blocks.frame_closed = false;
-                        mark_frame_last(&mut pieces);
+                        previous.mark_frame_last(&mut pieces);
                     }
                     continue;
                 }
                 Command::FormerBlank => {
                     if images.is_some() {
-                        pieces.push(Piece::Paragraph(Paragraph {
-                            source_line,
-                            blank: true,
-                            keep_newline_only: true,
-                            ..Default::default()
-                        }));
+                        previous.push(
+                            &mut pieces,
+                            Paragraph {
+                                source_line,
+                                blank: true,
+                                keep_newline_only: true,
+                                ..Default::default()
+                            },
+                        );
                     }
                     continue;
                 }
                 Command::Text => {
-                    if retitle_previous(&mut pieces, &note, legacy) {
+                    if retitle_previous(&mut pieces, &mut previous, &note, legacy) {
                         continue;
                     }
                 }
@@ -375,7 +468,7 @@ fn convert_inner(
             paragraph.frame_first = std::mem::take(&mut blocks.frame_first);
         }
         paragraph.measure = blocks.measure;
-        pieces.push(Piece::Paragraph(paragraph));
+        previous.push(&mut pieces, paragraph);
     }
 
     pieces
@@ -383,11 +476,13 @@ fn convert_inner(
 
 /// `［＃「一」は中見出し］` on a line of its own names the line before it.
 /// Returns whether the instruction was used up.
-fn retitle_previous(pieces: &mut [Piece], note: &str, legacy: bool) -> bool {
-    let Some(rest) = note.strip_prefix('「') else {
-        return false;
-    };
-    let Some((target, tail)) = rest.split_once('」') else {
+fn retitle_previous(
+    pieces: &mut [Piece],
+    previous: &mut Previous,
+    note: &str,
+    legacy: bool,
+) -> bool {
+    let Some((target, tail)) = named_target(note) else {
         return false;
     };
     if !legacy && explicit_ruby(tail.trim_start_matches(['は', 'に', 'の']), false).is_some() {
@@ -400,20 +495,16 @@ fn retitle_previous(pieces: &mut [Piece], note: &str, legacy: bool) -> bool {
     if heading_form(tail) != HeadingForm::Block {
         return false;
     }
-    for piece in pieces.iter_mut().rev() {
-        let Piece::Paragraph(paragraph) = piece else {
-            continue;
-        };
-        if paragraph.is_blank() {
-            continue;
-        }
-        if paragraph.text.contains(target) {
-            paragraph.heading = Some(level);
-            return true;
-        }
+    let Some(Piece::Paragraph(paragraph)) = previous.filled.map(|at| &mut pieces[at]) else {
+        return false;
+    };
+    // 長すぎる行は、探さず (索引も作らず) に、字が見つからなかったときと同じにする
+    if paragraph.text.len() > MAX_RETITLED_LINE || !previous.text.contains(&paragraph.text, target)
+    {
         return false;
     }
-    false
+    paragraph.heading = Some(level);
+    true
 }
 
 // --------------------------------------------------
@@ -474,9 +565,9 @@ fn block_command(note: &str, blocks: &mut Blocks) -> Command {
             blocks.indent = 0;
             blocks.wrap_indent = None;
         } else if rest.starts_with("罫囲み") {
-            let inline = blocks.styles.iter().rposition(|&s| s == Style::InlineFrame);
-            if let Some(at) = inline.filter(|_| !note.starts_with("ここで") || !blocks.frame) {
-                blocks.styles.remove(at);
+            let inline = blocks.styles.contains(Style::InlineFrame);
+            if inline && (!note.starts_with("ここで") || !blocks.frame) {
+                blocks.styles.close(Style::InlineFrame);
             } else if blocks.frame {
                 blocks.frame = false;
                 blocks.frame_closed = true;
@@ -488,9 +579,7 @@ fn block_command(note: &str, blocks: &mut Blocks) -> Command {
         } else if rest.contains("字上げ") || rest.contains("地付き") {
             blocks.align_end = None;
         } else if let Some(style) = closing_style(rest, blocks.legacy) {
-            if let Some(at) = blocks.styles.iter().rposition(|&s| style.closes(s)) {
-                blocks.styles.remove(at);
-            }
+            blocks.styles.close(style);
         }
         return Command::Handled;
     }
@@ -730,105 +819,6 @@ fn number(note: &str) -> usize {
 // 1 行
 // --------------------------------------------------
 
-/// ここまでに書いた文字。マークアップとただの文字を足並みをそろえて持ち、
-/// 書き終えた範囲をまだ包めるようにする。
-#[derive(Default)]
-struct Builder {
-    html: String,
-    plain: Vec<char>,
-    /// 文字 i で開く要素を置く、`html` の中のバイトの位置。その文字がすでに
-    /// 持つマークアップの前に置くので、あとから包んだ 2 つ目の要素は 1 つ目の外になる。
-    starts: Vec<usize>,
-    /// 文字 i で閉じる要素を置く、`html` の中のバイトの位置。同じ理由で、その文字がすでに
-    /// 持つマークアップの後ろ。
-    ends: Vec<usize>,
-    /// 見えるものを何か書いたか
-    filled: bool,
-}
-
-impl Builder {
-    /// 作品の文字を 1 つ足す。
-    fn text(&mut self, ch: char) {
-        self.filled = self.filled || !(ch.is_whitespace() || ch == '\u{3000}');
-        self.starts.push(self.html.len());
-        self.plain.push(ch);
-        match ch {
-            '&' => self.html.push_str("&amp;"),
-            '<' => self.html.push_str("&lt;"),
-            '>' => self.html.push_str("&gt;"),
-            _ => self.html.push(ch),
-        }
-        self.ends.push(self.html.len());
-    }
-
-    /// 文字ではないマークアップを足す。
-    fn raw(&mut self, html: &str) {
-        self.html.push_str(html);
-    }
-
-    /// 文字の代わりになるマークアップを足す。符号化の外の文字か改行。ただの文字には入らない
-    /// (注記の対象にはできない) が、これがあれば行は空ではない。
-    fn content(&mut self, html: &str) {
-        self.filled = true;
-        self.html.push_str(html);
-    }
-
-    /// 文字 `from..to` を要素で包む。
-    ///
-    /// それらの文字がすでに持つマークアップは、その内側に残る。同じ範囲のルビと傍点は、
-    /// 片方の中にもう片方が入った 1 組にしなければならない。交差した 2 組は、
-    /// ブラウザがどちらの指示も求めていない形に直してしまう。
-    fn wrap(&mut self, from: usize, to: usize, open: &str, close: &str) {
-        if from >= to || to > self.plain.len() {
-            return;
-        }
-        let (opened, closed) = (open.len(), close.len());
-        let start = self.starts[from];
-        let end = self.ends[to - 1];
-        self.html.insert_str(end, close);
-        self.html.insert_str(start, open);
-        for position in &mut self.starts[from + 1..to] {
-            *position += opened;
-        }
-        for index in to..self.plain.len() {
-            self.starts[index] += opened + closed;
-        }
-        for position in &mut self.ends[from..to - 1] {
-            *position += opened;
-        }
-        for index in to - 1..self.plain.len() {
-            self.ends[index] += opened + closed;
-        }
-    }
-
-    /// 書いたものの中の、`target` の最後の出現の範囲。
-    fn find_last(&self, target: &str) -> Option<(usize, usize)> {
-        let needle: Vec<char> = target.chars().collect();
-        if needle.is_empty() || needle.len() > self.plain.len() {
-            return None;
-        }
-        (0..=self.plain.len() - needle.len())
-            .rev()
-            .find(|&from| self.plain[from..from + needle.len()] == needle[..])
-            .map(|from| (from, from + needle.len()))
-    }
-
-    /// 書いたものの中の、`target` の最後の出現を包む。
-    fn wrap_last(&mut self, target: &str, open: &str, close: &str) {
-        if let Some((from, to)) = self.find_last(target) {
-            self.wrap(from, to, open, close);
-        }
-    }
-
-    /// 文字 `from..to` が、すでにルビの親文字に含まれる (範囲がルビを含む・ルビの中にある) か。
-    fn is_in_ruby(&self, from: usize, to: usize) -> bool {
-        let before = &self.html[..self.starts[from]];
-        let inside = &self.html[self.starts[from]..self.ends[to - 1]];
-        inside.contains("<ruby")
-            || before.matches("<ruby").count() > before.matches("</ruby>").count()
-    }
-}
-
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -900,7 +890,9 @@ struct Flags {
     align_end: Option<usize>,
     /// Emphasis opened part-way through this line by `［＃ここから…］`,
     /// with the character it started at
-    opened: Vec<(Style, usize)>,
+    opened: OpenRanges,
+    /// 前の行までに開いて、引き継がなかった装飾
+    dropped: Dropped,
     /// `［＃割り注］` を開いて、まだ閉じていないもの
     warichu: Option<Warichu>,
 }
@@ -929,8 +921,8 @@ impl Warichu {
 }
 
 /// 割り注を閉じる。中の文字が無ければ、何も包まない。
-fn close_warichu(builder: &mut Builder, warichu: Warichu) {
-    let to = builder.plain.len();
+fn close_warichu(builder: &mut Builder<'_>, warichu: Warichu) {
+    let to = builder.len();
     if warichu.from >= to {
         return;
     }
@@ -945,21 +937,122 @@ fn close_warichu(builder: &mut Builder, warichu: Warichu) {
     );
 }
 
+/// 行を左から読んだ 1 かたまり。
+enum Token {
+    /// ルビの親文字の始まり (`｜`)
+    Bar,
+    /// `《…》` の読み
+    Ruby(String),
+    /// ただの文字
+    Char(char),
+    /// `※［＃…］` の中
+    Gaiji(String),
+    /// `［＃…］` の中
+    Note(String),
+}
+
+struct Tokens<'a> {
+    chars: &'a [char],
+    index: usize,
+    // 閉じる記号（`》`・`］`）が見つからなかった位置。これ以降から探しても見つからないので、
+    // 閉じない記号が並ぶ行でも、記号ごとに行の終わりまで走査し直さない。
+    no_ruby_close: Missing,
+    no_note_close: Missing,
+}
+
+impl<'a> Tokens<'a> {
+    fn new(chars: &'a [char]) -> Self {
+        Tokens {
+            chars,
+            index: 0,
+            no_ruby_close: Missing::default(),
+            no_note_close: Missing::default(),
+        }
+    }
+}
+
+impl<'a> Tokens<'a> {
+    /// 次の記号の手前まで進めて、そこまでのただの字を返す。ほとんどの字はここで読めるので、
+    /// 1 字ずつ [`Token`] にする手間が無い。
+    #[inline]
+    fn plain_run(&mut self) -> &'a [char] {
+        let rest = &self.chars[self.index..];
+        let length = rest
+            .iter()
+            .position(|&ch| matches!(ch, '｜' | '|' | '《' | '※' | '［'))
+            .unwrap_or(rest.len());
+        self.index += length;
+        &rest[..length]
+    }
+}
+
+impl Iterator for Tokens<'_> {
+    type Item = Token;
+
+    #[inline]
+    fn next(&mut self) -> Option<Token> {
+        let chars = self.chars;
+        let index = self.index;
+        let ch = *chars.get(index)?;
+        let (token, next) = match ch {
+            '｜' | '|' => (Token::Bar, index + 1),
+            '《' => match self.no_ruby_close.find(chars, index + 1, '》') {
+                Some(end) => (Token::Ruby(chars[index + 1..end].iter().collect()), end + 1),
+                None => (Token::Char(ch), index + 1),
+            },
+            // ※ は符号化で表せない文字の印で、記法が自分の記号をそのまま書くのにも使う。
+            '※' => {
+                if let Some((note, next)) = note_at(chars, index + 1, &mut self.no_note_close) {
+                    (Token::Gaiji(note), next)
+                } else {
+                    match chars.get(index + 1) {
+                        Some(&mark @ ('《' | '》' | '［' | '］' | '｜')) => {
+                            (Token::Char(mark), index + 2)
+                        }
+                        _ => (Token::Char(ch), index + 1),
+                    }
+                }
+            }
+            '［' => match note_at(chars, index, &mut self.no_note_close) {
+                Some((note, next)) => (Token::Note(note), next),
+                None => (Token::Char(ch), index + 1),
+            },
+            _ => (Token::Char(ch), index + 1),
+        };
+        self.index = next;
+        Some(token)
+    }
+}
+
+/// 字を名指しする指示 (`「…」は…`) を、名指しする字と残りに分ける。
+fn named_target(note: &str) -> Option<(&str, &str)> {
+    note.strip_prefix('「')?.split_once('」')
+}
+
+/// 行の指示が名指しする字のすべて。
+fn named_targets(chars: &[char]) -> impl Iterator<Item = String> + '_ {
+    Tokens::new(chars).filter_map(|token| match token {
+        Token::Note(note) => named_target(&note).map(|(target, _)| target.to_string()),
+        _ => None,
+    })
+}
+
 /// Convert one line. `blocks` is taken by value and given back because a
 /// `［＃ここから傍点］` written in the middle of a line, rather than on a
 /// line of its own, goes on applying to the lines that follow it.
 fn inline(line: &str, blocks: &mut Blocks, images: &mut Option<&mut ImageSource<'_>>) -> Paragraph {
     let chars: Vec<char> = line.chars().collect();
-    let mut builder = Builder::default();
+    let mut builder = Builder::new(&chars);
     let mut flags = Flags {
         legacy: blocks.legacy,
         ..Default::default()
     };
+    flags.dropped = std::mem::take(&mut blocks.styles.dropped);
     // ブロックの傍点は行ごとに開き直す。マークアップは、行に与える要素の内側に
     // 入れ子にしなければならないため。
-    blocks.styles.retain(|&style| {
+    blocks.styles.styles.retain(|&style| {
         if style.paired() {
-            flags.opened.push((style, 0));
+            flags.opened.push(style, 0);
             false
         } else {
             builder.raw(&style.tags().0);
@@ -967,106 +1060,85 @@ fn inline(line: &str, blocks: &mut Blocks, images: &mut Option<&mut ImageSource<
         }
     });
 
+    flags.opened.end_carried();
+
     let mut ruby_base: Option<usize> = None;
-    // 閉じる記号（`》`・`］`）が見つからなかった位置。これ以降から探しても見つからないので、
-    // 閉じない記号が並ぶ行でも、記号ごとに行の終わりまで走査し直さない。
-    let mut no_ruby_close = Missing::default();
-    let mut no_note_close = Missing::default();
-    let mut index = 0;
-    while index < chars.len() {
-        let ch = chars[index];
-        if ch == '｜' || ch == '|' {
-            ruby_base = Some(builder.plain.len());
-            index += 1;
-        } else if ch == '《' {
-            match no_ruby_close.find(&chars, index + 1, '》') {
-                Some(end) => {
-                    let reading: String = chars[index + 1..end].iter().collect();
-                    let from = ruby_base
-                        .take()
-                        .unwrap_or_else(|| ruby_base_start(&builder.plain));
-                    builder.wrap(
-                        from,
-                        builder.plain.len(),
-                        "<ruby>",
-                        &format!("<rt>{}</rt></ruby>", escape(&reading)),
-                    );
-                    index = end + 1;
-                }
-                None => {
-                    builder.text(ch);
-                    index += 1;
-                }
-            }
-        } else if ch == '※' {
-            // ※ は符号化で表せない文字の印で、記法が自分の記号をそのまま書くのにも使う。
-            if let Some((note, next)) = note_at(&chars, index + 1, &mut no_note_close) {
-                match gaiji(&note) {
-                    Gaiji::Text(text) => text.chars().for_each(|ch| builder.text(ch)),
-                    Gaiji::Described(html) => builder.content(&html),
-                }
-                index = next;
-            } else if matches!(chars.get(index + 1), Some('《' | '》' | '［' | '］' | '｜')) {
-                builder.text(chars[index + 1]);
-                index += 2;
-            } else {
-                builder.text(ch);
-                index += 1;
-            }
-        } else if ch == '［' {
-            match note_at(&chars, index, &mut no_note_close) {
-                Some((note, next)) => {
-                    if let Some(html) = images
-                        .as_mut()
-                        .and_then(|images| image_markup(&note, *images))
-                    {
-                        builder.content(&html);
-                    } else {
-                        apply_note(&mut builder, &note, &mut flags);
-                    }
-                    index = next;
-                }
-                None => {
-                    builder.text(ch);
-                    index += 1;
-                }
-            }
-        } else {
+    let mut tokens = Tokens::new(&chars);
+    loop {
+        for &ch in tokens.plain_run() {
             builder.text(ch);
-            index += 1;
+        }
+        let Some(token) = tokens.next() else { break };
+        match token {
+            Token::Bar => ruby_base = Some(builder.len()),
+            Token::Ruby(reading) => {
+                let from = ruby_base
+                    .take()
+                    .unwrap_or_else(|| builder.ruby_base_start());
+                builder.wrap_ruby(
+                    from,
+                    builder.len(),
+                    "<ruby>",
+                    &format!("<rt>{}</rt></ruby>", escape(&reading)),
+                );
+            }
+            Token::Char(ch) => builder.text(ch),
+            Token::Gaiji(note) => match gaiji(&note) {
+                Gaiji::Text(text) => text.chars().for_each(|ch| builder.text(ch)),
+                Gaiji::Described(html) => builder.content(&html),
+            },
+            Token::Note(note) => {
+                if let Some(html) = images
+                    .as_mut()
+                    .and_then(|images| image_markup(&note, *images))
+                {
+                    builder.content(&html);
+                } else {
+                    apply_note(&mut builder, &note, &mut flags);
+                }
+            }
         }
     }
 
     // この行で開いて閉じていない傍点は、行の終わりで閉じ、次の行で開き直す。自分の
     // 行にあるブロックの指示なら、そうしたはずのこと。
-    for &(style, from) in flags.opened.iter().rev() {
+    let (still_open, carried) = flags.opened.into_vec();
+    for &(style, from) in still_open.iter().rev() {
         let (open, close) = style.tags();
-        builder.wrap(from, builder.plain.len(), &open, close);
+        builder.wrap(from, builder.len(), &open, close);
     }
 
     if let Some(warichu) = flags.warichu.take() {
         close_warichu(&mut builder, warichu);
     }
 
-    for style in blocks.styles.iter().rev() {
+    for style in blocks.styles.styles.iter().rev() {
         builder.raw(style.tags().1);
     }
+    // 前の行から引き継いだものはそのまま残し、この行で開いたものは上限まで足す。
+    blocks.styles.dropped = flags.dropped;
+    let (kept, opened) = still_open.split_at(carried);
     blocks
         .styles
-        .extend(flags.opened.into_iter().map(|(style, _)| style));
+        .styles
+        .extend(kept.iter().map(|&(style, _)| style));
+    for &(style, _) in opened {
+        blocks.styles.push(style);
+    }
 
-    let text: String = builder.plain.iter().collect();
+    let text = builder.plain_text();
     let block_indent = blocks.wrap_indent.unwrap_or(blocks.indent);
     // 余白ですべての行を下げ、最初の行だけ text-indent で指定の位置に戻す。
     let indent = flags.indent as isize + blocks.indent as isize - block_indent as isize;
+    let filled = builder.filled();
     Paragraph {
         source_line: 0,
         omitted: false,
         keep_newline_only: false,
         horizontal: blocks.horizontal,
         original: None,
-        inner: if builder.filled {
-            builder.html
+        inner: if filled {
+            builder.into_html()
         } else {
             String::new()
         },
@@ -1075,7 +1147,7 @@ fn inline(line: &str, blocks: &mut Blocks, images: &mut Option<&mut ImageSource<
         indent,
         block_indent,
         align_end: flags.align_end.or(blocks.align_end),
-        blank: !builder.filled,
+        blank: !filled,
         inline_heading: flags.inline_heading,
         heading_label: flags.heading_label,
         frame: false,
@@ -1167,11 +1239,11 @@ fn explicit_ruby(tail: &str, legacy: bool) -> Option<(&'static str, &str)> {
     (!reading.is_empty() && !reading.contains('」')).then_some((open, reading))
 }
 
-fn wrap_explicit_ruby(builder: &mut Builder, target: &str, open: &str, reading: &str) {
+fn wrap_explicit_ruby(builder: &mut Builder<'_>, target: &str, open: &str, reading: &str) {
     if let Some((from, to)) = builder.find_last(target) {
         // WebKit はルビを入れ子にすると片側しか描かない。すでにある読みを保つ。
         if !builder.is_in_ruby(from, to) {
-            builder.wrap(
+            builder.wrap_ruby(
                 from,
                 to,
                 open,
@@ -1181,11 +1253,11 @@ fn wrap_explicit_ruby(builder: &mut Builder, target: &str, open: &str, reading: 
     }
 }
 
-fn apply_note(builder: &mut Builder, note: &str, flags: &mut Flags) {
+fn apply_note(builder: &mut Builder<'_>, note: &str, flags: &mut Flags) {
     // 割り注。2 行に分けた小さな字を行の中に入れる。閉じ忘れは行の終わりで閉じる
     if note == "割り注" {
         flags.warichu.get_or_insert(Warichu {
-            from: builder.plain.len(),
+            from: builder.len(),
             breaks: Vec::new(),
         });
         return;
@@ -1211,81 +1283,81 @@ fn apply_note(builder: &mut Builder, note: &str, flags: &mut Flags) {
     }
     if !flags.legacy {
         if let Some(style) = paired_style(note) {
-            flags.opened.push((style, builder.plain.len()));
+            flags.opened.push(style, builder.len());
             return;
         }
     }
     // 自分の行にあればブロックを開いて閉じる指示を、行の途中に書いたもの
     if let Some(rest) = note.strip_prefix("ここから") {
         if let Some(style) = style_of(rest, flags.legacy) {
-            flags.opened.push((style, builder.plain.len()));
+            flags.opened.push(style, builder.len());
         }
         return;
     }
     if note.ends_with("終わり") || note.ends_with("終り") {
         if let Some(style) = closing_style(note, flags.legacy) {
-            if let Some(at) = flags
-                .opened
-                .iter()
-                .rposition(|(open, _)| style.closes(*open))
-            {
-                let (_, from) = flags.opened.remove(at);
-                let (open, close) = style.tags();
-                builder.wrap(from, builder.plain.len(), &open, close);
+            // この行で開いたもの、引き継がなかったもの、引き継いだものの順に閉じる。
+            // 行の中で閉じられるのは、対で書く指示だけが引き継ぎの分まで。
+            let dropped = !flags.opened.opened_in_line(style)
+                && style.paired()
+                && close_dropped(&mut flags.dropped, style);
+            if !dropped {
+                if let Some(from) = flags.opened.close(style) {
+                    let (open, close) = style.tags();
+                    builder.wrap(from, builder.len(), &open, close);
+                }
             }
         }
         return;
     }
 
     // ［＃「…」は…］ and ［＃「…」に…］ name text already written
-    if let Some(rest) = note.strip_prefix('「') {
-        if let Some((target, tail)) = rest.split_once('」') {
-            let tail = tail.trim_start_matches(['は', 'に', 'の']);
-            // 名指しの読みの中に「見出し」などが書かれていても、読みとして扱う。
-            if !flags.legacy {
-                if let Some((open, reading)) = explicit_ruby(tail, false) {
-                    wrap_explicit_ruby(builder, target, open, reading);
-                    return;
-                }
+    if let Some((target, tail)) = named_target(note) {
+        let tail = tail.trim_start_matches(['は', 'に', 'の']);
+        // 名指しの読みの中に「見出し」などが書かれていても、読みとして扱う。
+        if !flags.legacy {
+            if let Some((open, reading)) = explicit_ruby(tail, false) {
+                wrap_explicit_ruby(builder, target, open, reading);
+                return;
             }
-            // 大・中・小の無い `窓見出し`・`同行見出し` は中見出しとして扱う
-            let level = heading_level(tail).or_else(|| {
-                (heading_form(tail) != HeadingForm::Block
-                    && tail.contains("見出し")
-                    && !tail.contains("終わり"))
-                .then_some(2)
-            });
-            if let Some(level) = level {
-                match heading_form(tail) {
-                    HeadingForm::Block => flags.heading = Some(level),
-                    form => {
-                        // 見出しの字だけを包む。行は本文のまま、目次には見出しの字を出す
-                        if let Some((from, to)) = builder.find_last(target) {
-                            let class = if form == HeadingForm::Window {
-                                "aozora-window-heading"
-                            } else {
-                                "aozora-inline-heading"
-                            };
-                            builder.wrap(
-                                from,
-                                to,
-                                &format!("<span class=\"{class}\" data-level=\"{level}\">"),
-                                "</span>",
-                            );
-                            flags.heading = Some(level);
-                            flags.inline_heading = true;
-                            flags.heading_label = Some(target.to_string());
-                        }
+        }
+        // 大・中・小の無い `窓見出し`・`同行見出し` は中見出しとして扱う
+        let level = heading_level(tail).or_else(|| {
+            (heading_form(tail) != HeadingForm::Block
+                && tail.contains("見出し")
+                && !tail.contains("終わり"))
+            .then_some(2)
+        });
+        if let Some(level) = level {
+            match heading_form(tail) {
+                HeadingForm::Block => flags.heading = Some(level),
+                form => {
+                    // 見出しの字だけを包む。行は本文のまま、目次には見出しの字を出す
+                    if let Some((from, to)) = builder.find_last(target) {
+                        let class = if form == HeadingForm::Window {
+                            "aozora-window-heading"
+                        } else {
+                            "aozora-inline-heading"
+                        };
+                        builder.wrap(
+                            from,
+                            to,
+                            &format!("<span class=\"{class}\" data-level=\"{level}\">"),
+                            "</span>",
+                        );
+                        flags.heading = Some(level);
+                        flags.inline_heading = true;
+                        flags.heading_label = Some(target.to_string());
                     }
                 }
-            } else if let Some((open, reading)) = explicit_ruby(tail, flags.legacy) {
-                wrap_explicit_ruby(builder, target, open, reading);
-            } else if let Some(style) = style_of(tail, flags.legacy) {
-                let (open, close) = style.tags();
-                builder.wrap_last(target, &open, close);
             }
-            return;
+        } else if let Some((open, reading)) = explicit_ruby(tail, flags.legacy) {
+            wrap_explicit_ruby(builder, target, open, reading);
+        } else if let Some(style) = style_of(tail, flags.legacy) {
+            let (open, close) = style.tags();
+            builder.wrap_last(target, &open, close);
         }
+        return;
     }
     if let Some(level) = heading_level(note) {
         flags.heading = Some(level);
@@ -1301,29 +1373,11 @@ fn apply_note(builder: &mut Builder, note: &str, flags: &mut Flags) {
     }
     if note == "改行" {
         if let Some(warichu) = flags.warichu.as_mut() {
-            warichu.breaks.push(builder.plain.len());
+            warichu.breaks.push(builder.len());
         }
         builder.content("<br />");
     }
     // ほかはすべて印刷したページについてのもので、見せるものは無い。
-}
-
-/// Where the base of a ruby annotation starts when the text did not say.
-/// It is the run of characters of the same kind at the end of the line:
-/// `その日本語《にほんご》` annotates `日本語`, not `その日本語`.
-fn ruby_base_start(plain: &[char]) -> usize {
-    let Some(&last) = plain.last() else {
-        return 0;
-    };
-    let kind = kind_of(last);
-    if kind == Kind::Other {
-        return plain.len() - 1;
-    }
-    let mut from = plain.len();
-    while from > 0 && kind_of(plain[from - 1]) == kind {
-        from -= 1;
-    }
-    from
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -1551,7 +1605,8 @@ mod tests {
         // 記号ごとに、小さい方の測定（`times` 回の変換の合計）が手元のデバッグビルドで 100 ミリ秒ほどになる回数にする。
         for (mark, count, times) in [
             ("※［＃", 50_000, 10),
-            ("［＃", 60_000, 10),
+            // 大きいと、大きい方の確保だけが毎回新しいページになり、最適化したビルドでは比が 8 に近づく。
+            ("［＃", 15_000, 40),
             ("《", 200_000, 6),
             ("｜漢《かん》", 40_000, 3),
         ] {
@@ -1570,6 +1625,249 @@ mod tests {
                 },
             );
         }
+    }
+
+    #[test]
+    fn notes_and_ruby_reach_text_far_back_in_a_long_line() {
+        let gap = "あ".repeat(300);
+        let bouten = |text: &str| format!("<em class=\"sesame\">{text}</em>");
+        // 遠くの字を包み、その内側と外側をさらに包む。
+        assert_eq!(
+            one(&format!(
+                "前の言葉{gap}［＃「言葉」に傍点］［＃「の言葉」に傍点］［＃「前」に傍点］"
+            )),
+            one("前の言葉［＃「言葉」に傍点］［＃「の言葉」に傍点］［＃「前」に傍点］")
+                .replace("</p>", &format!("{gap}</p>"))
+        );
+        // 最後の出現を包む。
+        assert!(one(&format!("甲乙{gap}甲乙{gap}［＃「甲乙」に傍点］"))
+            .contains(&format!("甲乙{gap}{}{gap}", bouten("甲乙"))));
+        // 長い親文字の列のルビ。
+        let base = "漢".repeat(300);
+        assert!(one(&format!("あ{base}《かん》"))
+            .contains(&format!("あ<ruby>{base}<rt>かん</rt></ruby>")));
+    }
+
+    fn lines_of(lines: &[&str]) -> Vec<String> {
+        let lines: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+        convert(&lines)
+            .into_iter()
+            .filter_map(|piece| match piece {
+                Piece::Paragraph(paragraph) => Some(paragraph.html(None)),
+                Piece::PageBreak => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_a_limited_number_of_open_styles_carry_to_the_next_line() {
+        let bold = |count: usize, text: &str| {
+            format!(
+                "<p class=\"line\">{}{text}{}</p>",
+                "<strong>".repeat(count),
+                "</strong>".repeat(count)
+            )
+        };
+        let open = "［＃ここから太字］";
+        let close = "［＃ここで太字終わり］";
+        for (opened, carried) in [(32, 32), (33, 32)] {
+            let mut lines = vec![open; opened];
+            lines.push("甲");
+            assert_eq!(lines_of(&lines), [bold(carried, "甲")]);
+            // 閉じる指示は、引き継がなかったものから当てる。
+            lines.extend(std::iter::repeat_n(close, opened - 1));
+            lines.push("乙");
+            lines.push(close);
+            lines.push("丙");
+            assert_eq!(
+                lines_of(&lines),
+                [bold(carried, "甲"), bold(1, "乙"), bold(0, "丙")]
+            );
+        }
+
+        // 別の種類を閉じて空きができても、超えた種類の順は入れ替わらない。
+        let mut lines = vec!["［＃ここから斜体］"];
+        lines.extend([open; 32]);
+        lines.extend(["［＃ここで斜体終わり］", open, close, close, "甲"]);
+        assert_eq!(lines_of(&lines), [bold(31, "甲")]);
+    }
+
+    #[test]
+    fn a_style_that_is_not_carried_still_pairs_with_its_closing_note() {
+        // 行の中で開いた 33 個目は、その行では出して、次の行へは引き継がない。
+        let mut lines = vec!["［＃縦中横］"; 32];
+        lines.push("甲［＃縦中横］乙");
+        lines.push("丙［＃縦中横終わり］丁");
+        let out = lines_of(&lines);
+        let count = |line: &str| line.matches("<span class=\"aozora-tcy\">").count();
+        let [.., opening, closing] = &out[..] else {
+            panic!("{out:?}");
+        };
+        assert_eq!(count(opening), 33, "{opening}");
+        // 閉じる指示は引き継がなかったものに当たり、引き継いだ 32 個は行の終わりまで続く。
+        assert_eq!(count(closing), 32, "{closing}");
+        assert!(closing.contains("丙丁</span>"), "{closing}");
+    }
+
+    #[test]
+    fn lines_that_only_open_styles_are_converted_in_linear_time() {
+        for (label, line) in [
+            ("行だけの傍点", "［＃ここから傍点］"),
+            ("行の途中の傍点", "あ［＃ここから傍点］"),
+            ("対で書く指示", "あ［＃縦中横］"),
+        ] {
+            let lines = |n: usize| {
+                let mut lines = vec![line.to_string(); n];
+                lines.extend(vec!["あ".to_string(); n]);
+                lines
+            };
+            let size = |n: usize| {
+                convert(&lines(n))
+                    .iter()
+                    .map(|piece| match piece {
+                        Piece::Paragraph(paragraph) => paragraph.html(None).len(),
+                        Piece::PageBreak => 0,
+                    })
+                    .sum::<usize>()
+            };
+            assert!(size(40_000) < 5 * size(10_000), "{label}");
+            assert_converts_without_squaring(label, 10_000, lines);
+        }
+    }
+
+    /// `lines` を変換する時間が、大きさ `n` を 4 倍にしても 2 乗に近い増え方をしないことを確かめる。
+    fn assert_converts_without_squaring(
+        label: &str,
+        count: usize,
+        lines: impl Fn(usize) -> Vec<String>,
+    ) {
+        crate::test_scaling::assert_not_quadratic(label, count, |n| {
+            let lines = lines(n);
+            let start = crate::test_scaling::Stopwatch::start();
+            let pieces = convert(&lines);
+            let took = start.elapsed();
+            assert!(!pieces.is_empty());
+            took
+        });
+    }
+
+    /// 指す字を持つ注記が 1 行に多くても、注記ごとに行の全体を探したり、後ろの位置をずらしたりしない。
+    #[test]
+    fn notes_that_name_text_are_applied_in_linear_time() {
+        for (label, head, unit) in [
+            ("指す字が行にない傍点", "", "あ［＃「い」に傍点］"),
+            ("指す字が行の頭にある傍点", "い", "あ［＃「い」に傍点］"),
+            (
+                "指す字が直前にある名指しのルビ",
+                "",
+                "あ［＃「あ」に「ア」のルビ］",
+            ),
+            (
+                "指す字が行にない同行見出し",
+                "",
+                "あ［＃「い」は同行中見出し］",
+            ),
+        ] {
+            assert_converts_without_squaring(label, 2_000, |n| {
+                vec![format!("{head}{}", unit.repeat(n))]
+            });
+        }
+    }
+
+    /// 指す字が 1 つずつ違っても、同じ。
+    #[test]
+    fn notes_that_name_different_missing_text_are_applied_in_linear_time() {
+        assert_converts_without_squaring("指す字がすべて違う傍点", 2_000, |n| {
+            vec![(0..n)
+                .map(|i| {
+                    let target = char::from_u32(0x4e00 + (i % 20_000) as u32).unwrap();
+                    format!("あ［＃「{target}」に傍点］")
+                })
+                .collect()]
+        });
+    }
+
+    #[test]
+    fn ruby_after_a_long_run_and_open_ranges_are_read_in_linear_time() {
+        assert_converts_without_squaring("長い漢字の並びの後のルビ", 2_000, |n| {
+            vec![format!("{}{}", "漢".repeat(n), "《か》".repeat(n))]
+        });
+        assert_converts_without_squaring("閉じない範囲の注記", 2_000, |n| {
+            vec!["あ［＃縦中横］".repeat(n)]
+        });
+        assert_converts_without_squaring(
+            "開いていない範囲を閉じる注記",
+            2_000,
+            |n| {
+                vec![format!(
+                    "{}{}",
+                    "［＃縦中横］".repeat(n),
+                    "［＃太字終わり］".repeat(n)
+                )]
+            },
+        );
+    }
+
+    /// 1 行に 1 つだけの注記が何行も続いても、前の行を注記ごとに読み直さない。
+    #[test]
+    fn whole_line_notes_after_a_long_line_are_applied_in_linear_time() {
+        assert_converts_without_squaring(
+            "空行の後の、合わない見出しの注記",
+            4_000,
+            |n| {
+                let mut lines = vec![String::new(); n];
+                lines.extend(std::iter::repeat_n("［＃「い」は中見出し］".to_string(), n));
+                lines
+            },
+        );
+    }
+
+    #[test]
+    fn a_line_longer_than_the_limit_is_not_made_a_heading() {
+        // 「あ」は 3 バイトなので、残りを 1 バイトの字で合わせる。
+        let at_limit = format!("{}a", "あ".repeat(MAX_RETITLED_LINE / 3));
+        assert_eq!(at_limit.len(), MAX_RETITLED_LINE);
+        let over = format!("{at_limit}a");
+        for (line, heading) in [(at_limit, true), (over, false)] {
+            let pieces = convert(&[line.clone(), "［＃「あ」は中見出し］".to_string()]);
+            let paragraphs: Vec<_> = pieces
+                .iter()
+                .filter_map(|piece| match piece {
+                    Piece::Paragraph(paragraph) => Some(paragraph),
+                    Piece::PageBreak => None,
+                })
+                .collect();
+            // 指示の行は、効いても効かなくても部品を残さない。
+            assert_eq!(paragraphs.len(), 1);
+            assert_eq!(paragraphs[0].heading.is_some(), heading);
+            assert_eq!(paragraphs[0].text, line);
+        }
+    }
+
+    /// 長い行を指す注記が少しだけのとき、索引を作る手間をかけない。
+    #[test]
+    fn a_few_notes_after_a_long_line_cost_little_more_than_reading_it() {
+        let time = |notes: usize| {
+            let mut lines = vec!["あ".repeat(21_000)];
+            lines.extend(std::iter::repeat_n(
+                "［＃「い」は中見出し］".to_string(),
+                notes,
+            ));
+            // 最適化したビルドでは 1 回が 1 ミリ秒を切ることがあるので、重ねて測る。
+            crate::test_scaling::repeat_timed(8, || {
+                let start = crate::test_scaling::Stopwatch::start();
+                let pieces = convert(&lines);
+                let took = start.elapsed();
+                assert!(!pieces.is_empty());
+                took
+            })
+        };
+        crate::test_scaling::assert_within_factor(
+            "長い行の後の、少しの注記",
+            3.0,
+            || time(16),
+            || time(1),
+        );
     }
 
     #[test]
