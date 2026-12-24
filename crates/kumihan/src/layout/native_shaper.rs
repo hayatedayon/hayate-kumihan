@@ -168,6 +168,8 @@ pub(super) struct Spec<'a> {
     /// `han` を、本・要素・設定の言語が決めたか（OS の言語や既定の日本で決まったのではないか）。
     /// 決まっているときだけ、欧文と共用の約物（“ ” … — など）だけの語も漢字の表で引く。
     pub(super) han_decided: bool,
+    /// 呼び出しの止める印。立ったら、残りの語は整形しない（途中の結果は呼んだ側が捨てる）。
+    pub(super) stop: Option<&'a super::RunShared>,
 }
 
 /// 1 つの語が作ってよい字形の数（語の字数に比例する上限）。字体が 1 字に何百もの字形を作らせても
@@ -612,6 +614,9 @@ impl NativeShaper {
         let mut words: Vec<Word> = Vec::new();
         let mut start_word = 0;
         for (end_lb, _) in unicode_linebreak::linebreaks(span) {
+            if spec.stop.is_some_and(super::RunShared::cancelled) {
+                break;
+            }
             if end_lb > 0
                 && end_lb < span.len()
                 && self.probe_keeps_together(fs, span, end_lb, spec)
@@ -1956,6 +1961,7 @@ mod tests {
             extra_forbidden: &[],
             han: crate::font_order::HanForm::DEFAULT,
             han_decided: false,
+            stop: None,
         };
         let word = "\u{64b}\u{ad}\u{301}";
         let (glyphs, missing) = super::shape_with_face(&face, word, 0, word.len(), true, &spec);
@@ -2004,6 +2010,7 @@ mod tests {
             extra_forbidden: &[],
             han: crate::font_order::HanForm::DEFAULT,
             han_decided: false,
+            stop: None,
         }
     }
 
@@ -2184,6 +2191,7 @@ mod tests {
             let spec = super::Spec {
                 han: HanForm::Ko,
                 han_decided: decided,
+                stop: None,
                 ..spec_for("Noto Sans Arabic")
             };
             let ids: Vec<fontdb::ID> = shaper

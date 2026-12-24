@@ -40,6 +40,9 @@ pub enum ErrorKind {
     /// out (see [`LayoutSettings::validate`](crate::LayoutSettings::validate)),
     /// or a chapter index that is not a chapter of the book.
     InvalidInput,
+    /// The call was stopped by its [`CancelToken`](crate::CancelToken). No
+    /// pages were returned, and the session can be used again.
+    Cancelled,
 }
 
 /// The error of every fallible public function that opens, lays out
@@ -110,6 +113,13 @@ impl Error {
     cfg_xml! {
         pub(crate) fn xml(error: quick_xml::Error) -> Self {
             Self::new(ErrorKind::Corrupt, format!("xml: {error}"))
+        }
+    }
+
+    pub(crate) fn cancelled() -> Self {
+        Self {
+            kind: ErrorKind::Cancelled,
+            detail: Detail::Static("the layout was cancelled"),
         }
     }
 

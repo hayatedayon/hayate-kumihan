@@ -2752,6 +2752,7 @@ fn lay_out_of_flow(
     place: &PageBox,
     book: &Book,
     bg_cache: &mut ImageCache,
+    shared: &RunShared,
 ) -> Option<usize> {
     let vertical = place.vertical;
     let st = &*oof.style;
@@ -2832,6 +2833,7 @@ fn lay_out_of_flow(
                 pending_after = *block_after;
                 used += before + inner_cs + inner_ce;
                 let mut breaker = LineBreaker::with_style(items, *align, break_style);
+                breaker.shared = Some(shared);
                 let mut lines = Vec::new();
                 while let Some(line) = breaker.next_line(len) {
                     #[cfg(test)]
@@ -2844,7 +2846,7 @@ fn lay_out_of_flow(
                 }
                 // `text-wrap: balance` などは、行の数がページに収まる長さのときだけ組み直す。
                 if break_style.wrap != TextWrap::Wrap {
-                    lines = break_lines_styled(items, *align, len, break_style);
+                    lines = break_lines_styled(items, *align, len, break_style, Some(shared));
                 }
                 for line in &lines {
                     wrapped |= !line.ends_paragraph;
@@ -3645,6 +3647,8 @@ pub(crate) struct RunLimits {
     text_float_off: bool,
     #[cfg(test)]
     chapter_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    #[cfg(test)]
+    cancel_trip: Option<Arc<CancelTrip>>,
 }
 
 impl Default for RunLimits {
@@ -3657,6 +3661,8 @@ impl Default for RunLimits {
             text_float_off: false,
             #[cfg(test)]
             chapter_counter: None,
+            #[cfg(test)]
+            cancel_trip: None,
         }
     }
 }
@@ -3673,6 +3679,7 @@ impl RunLimits {
             match_work: TEST_MATCH_WORK.get().unwrap_or(default.match_work),
             text_float_off: TEST_TEXT_FLOAT_OFF.get(),
             chapter_counter: TEST_CHAPTER_COUNTER.with(|c| c.borrow().clone()),
+            cancel_trip: TEST_CANCEL_TRIP.with(|c| c.borrow().clone()),
         }
     }
 }
@@ -3686,21 +3693,48 @@ thread_local! {
 
 /// 組版の呼び出し 1 回に 1 つ作り、全部の章と、並列に組む全部のスレッドで同じものを参照する。
 /// 章ごとに変わる値は、ここでなく [`RunState`] に置く。
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct RunShared {
     limits: RunLimits,
+    /// 呼び出しの取り消しの印。立ったら、途中で抜ける。途中の結果は呼んだ側が捨てる。
+    cancel: Option<crate::CancelToken>,
+    /// この呼び出しの中だけの止める印。呼び出し全体の失敗が決まった後に、ほかのスレッドを止める。
+    /// 利用者の印は立てない（同じ印を渡したほかの呼び出しまで止まるため）。
+    stopped: std::sync::atomic::AtomicBool,
 }
 
 impl RunShared {
     /// 呼び出しを受けたスレッドで 1 回だけ作り、参照で渡す。テストの差し替えはスレッドごとの値なので、
     /// 組むスレッドで作ると効かない。
-    pub(crate) fn for_call() -> Self {
+    pub(crate) fn for_call(cancel: Option<&crate::CancelToken>) -> Self {
         Self {
+            cancel: cancel.cloned(),
+            stopped: std::sync::atomic::AtomicBool::new(false),
             #[cfg(not(test))]
             limits: RunLimits::default(),
             #[cfg(test)]
             limits: RunLimits::from_test_overrides(),
         }
+    }
+
+    /// この呼び出しの組版を止める。
+    pub(crate) fn stop(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 途中で抜けるか（取り消されたか、呼び出しを止めたか）。組版の長い繰り返しの中で、
+    /// 項目・行・表の行を 1 つ進めるごとと、時間のかかる段の前後で見る。
+    pub(crate) fn cancelled(&self) -> bool {
+        #[cfg(test)]
+        if let Some(trip) = &self.limits.cancel_trip {
+            trip.check(self.cancel.as_ref());
+        }
+        self.stopped.load(std::sync::atomic::Ordering::Relaxed)
+            || self
+                .cancel
+                .as_ref()
+                .is_some_and(crate::CancelToken::is_cancelled)
     }
 }
 
@@ -3708,18 +3742,24 @@ impl RunShared {
 struct ImageCache<'a> {
     found: HashMap<String, Option<ImageHandle>>,
     reads: &'a std::cell::RefCell<ReadNotes>,
+    shared: &'a RunShared,
 }
 
 impl<'a> ImageCache<'a> {
-    fn new(reads: &'a std::cell::RefCell<ReadNotes>) -> Self {
+    fn new(reads: &'a std::cell::RefCell<ReadNotes>, shared: &'a RunShared) -> Self {
         Self {
             found: HashMap::new(),
             reads,
+            shared,
         }
     }
 
     /// 画像の中身。`None` は、無いか読めなかったこと。
     fn bytes(&self, book: &Book, href: &str) -> Option<Arc<[u8]>> {
+        // 復号は 1 枚ごとに時間がかかるので、読む前に確かめる。
+        if self.shared.cancelled() {
+            return None;
+        }
         self.reads.borrow_mut().take(book.image_bytes(href))
     }
 }
@@ -3775,6 +3815,38 @@ struct LayoutRun<'a> {
 thread_local! {
     static TEST_CHAPTER_COUNTER: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicUsize>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// テストで、止める印を `at` 回目に確かめたときに取り消す。`checks` は確かめた回数。
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct CancelTrip {
+    pub(crate) at: usize,
+    pub(crate) checks: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl CancelTrip {
+    fn check(&self, token: Option<&crate::CancelToken>) {
+        let n = self
+            .checks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        if let Some(token) = token.filter(|_| n == self.at) {
+            token.cancel();
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CANCEL_TRIP: std::cell::RefCell<Option<Arc<CancelTrip>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_cancel_trip(trip: Option<Arc<CancelTrip>>) {
+    TEST_CANCEL_TRIP.with(|c| *c.borrow_mut() = trip);
 }
 
 #[cfg(test)]
@@ -4447,6 +4519,8 @@ fn chapter_segments(
     line: LineExtent,
 ) -> Vec<Segment> {
     let settings = run.settings;
+    // 中で `run` は行内の組み方の名前に使うので、止める印は別の名前で持つ。
+    let run_shared = run.shared;
     let mut segments = Vec::new();
     // `rem` は根の要素（`html`）の字の大きさ。章ごとに根の要素の属性が違うので、章の最初の経路から決める。
     let rooted_ctx = blocks
@@ -4488,6 +4562,9 @@ fn chapter_segments(
     // Caption deferred for `caption-side: bottom`.
     let mut deferred_caption: Vec<Segment> = Vec::new();
     for block in blocks {
+        if run.shared.cancelled() {
+            break;
+        }
         // 祖先から要素までの各深さのスタイル（1 回の走査で全部の深さを取る）。
         let block_chain = elems.chain(block.elem);
         let block_len = block_chain.len();
@@ -4984,6 +5061,9 @@ fn chapter_segments(
             if content_replacement.is_some() {
                 break;
             }
+            if run.shared.cancelled() {
+                break;
+            }
             if items.len() >= block_item_limit {
                 run.state
                     .note_cut(LayoutCeiling::BlockItems(block_item_limit));
@@ -5191,6 +5271,9 @@ fn chapter_segments(
                     };
                     let inline_from = items.len();
                     for ws_run in ws_runs {
+                        if run_shared.cancelled() {
+                            break;
+                        }
                         if keeps_newlines && ws_run.text == "\n" {
                             items.push(Item::Break);
                             continue;
@@ -5932,6 +6015,8 @@ struct LineBreaker<'a> {
     inter_character: bool,
     /// 今の行の長さ（`finish` が、行の端のルビを直したあとの長さを確かめるのに使う）。
     max_len: f32,
+    /// 呼び出しを止める印。立ったら行を作らない。組版の呼び出しの外で測るときは `None`。
+    shared: Option<&'a RunShared>,
 }
 
 /// Split a word after the last glyph that fits in `room`, keeping at least one
@@ -5987,6 +6072,7 @@ impl<'a> LineBreaker<'a> {
             break_long_words: false,
             inter_character: false,
             max_len: f32::INFINITY,
+            shared: None,
         }
     }
 
@@ -6089,6 +6175,10 @@ impl<'a> LineBreaker<'a> {
     }
 
     fn next_line(&mut self, max_len: f32) -> Option<Line> {
+        // 取り消されたら行を作らない。途中の結果は呼んだ側が捨てる。
+        if self.shared.is_some_and(RunShared::cancelled) {
+            return None;
+        }
         self.max_len = max_len;
         let mut line: Vec<Item> = std::mem::take(&mut self.carry);
         let mut used: f32 = line.iter().map(|i| i.advance()).sum();
@@ -7856,6 +7946,7 @@ fn emit_table(
     text_h: f32,
     vertical: bool,
     table_style: Option<&ComputedStyle>,
+    shared: &RunShared,
 ) {
     let (placed, cols) = place_cells(rows);
     let collapse = table_style.is_some_and(|st| st.border_collapse);
@@ -7881,6 +7972,7 @@ fn emit_table(
     // Wrap a cell's items at `len` (flow-direction length).
     let wrap = |cell: &TableCell, len: f32| -> Vec<Line> {
         let mut breaker = LineBreaker::new(&cell.items);
+        breaker.shared = Some(shared);
         let mut lines = Vec::new();
         while let Some(line) = breaker.next_line(len.max(10.0)) {
             lines.push(line);
@@ -7923,10 +8015,14 @@ fn emit_table(
             |pc: &PlacedCell| -> f32 { widths[pc.col..pc.col + pc.cell.colspan].iter().sum() };
         // Wrap every cell once; row heights from single-rowspan
         // cells, then grow the last spanned row for rowspan cells.
-        let wrapped: Vec<Vec<Line>> = placed
-            .iter()
-            .map(|pc| wrap(pc.cell, span_w(pc) - pad_of(pc.cell) * 2.0))
-            .collect();
+        let mut wrapped: Vec<Vec<Line>> = Vec::with_capacity(placed.len());
+        for pc in &placed {
+            // 取り消されたら、表は置かない。
+            if shared.cancelled() {
+                return;
+            }
+            wrapped.push(wrap(pc.cell, span_w(pc) - pad_of(pc.cell) * 2.0));
+        }
         let mut row_h = vec![pitch; rows.len()];
         for (pc, lines) in placed.iter().zip(&wrapped) {
             if pc.cell.rowspan == 1 {
@@ -7956,6 +8052,9 @@ fn emit_table(
         *cursor += spacing.1;
         let row_index = index_rows(&placed, rows.len());
         for r in 0..rows.len() {
+            if shared.cancelled() {
+                break;
+            }
             // Page break before this row unless a span started on
             // an earlier row covers it (never split a span), or a
             // span starting here needs the whole span to fit.
@@ -8033,10 +8132,14 @@ fn emit_table(
             ys
         };
         // Wrap every cell; row-column width from sub-column count.
-        let wrapped: Vec<Vec<Line>> = placed
-            .iter()
-            .map(|pc| wrap(pc.cell, span_h(pc) - pad_of(pc.cell) * 2.0))
-            .collect();
+        let mut wrapped: Vec<Vec<Line>> = Vec::with_capacity(placed.len());
+        for pc in &placed {
+            // 取り消されたら、表は置かない。
+            if shared.cancelled() {
+                return;
+            }
+            wrapped.push(wrap(pc.cell, span_h(pc) - pad_of(pc.cell) * 2.0));
+        }
         let mut row_w = vec![pitch; rows.len()];
         for (pc, lines) in placed.iter().zip(&wrapped) {
             if pc.cell.rowspan == 1 {
@@ -8045,6 +8148,9 @@ fn emit_table(
         }
         let row_index = index_rows(&placed, rows.len());
         for r in 0..rows.len() {
+            if shared.cancelled() {
+                break;
+            }
             let covered = row_index.covered[r];
             let starting_span_w = row_index.cells[r]
                 .iter()
@@ -8219,12 +8325,19 @@ struct Placement {
 }
 
 fn break_lines(items: &[Item], align: TextAlign, len: f32) -> Vec<Line> {
-    break_lines_styled(items, align, len, &BreakStyle::default())
+    break_lines_styled(items, align, len, &BreakStyle::default(), None)
 }
 
-fn break_lines_styled(items: &[Item], align: TextAlign, len: f32, style: &BreakStyle) -> Vec<Line> {
+fn break_lines_styled(
+    items: &[Item],
+    align: TextAlign,
+    len: f32,
+    style: &BreakStyle,
+    shared: Option<&RunShared>,
+) -> Vec<Line> {
     let break_at = |width: f32| -> Vec<Line> {
         let mut breaker = LineBreaker::with_style(items, align, style);
+        breaker.shared = shared;
         let mut lines = Vec::new();
         while let Some(line) = breaker.next_line(width.max(10.0)) {
             lines.push(line);
@@ -8291,6 +8404,7 @@ fn item_cross_size_v(
     inline_size: f32,
     pitch: f32,
     vertical: bool,
+    shared: &RunShared,
 ) -> (f32, Vec<Line>) {
     let (is, ie, cs, ce) = box_insets(&content.style, vertical);
     let content_inline = (inline_size - is - ie).max(10.0);
@@ -8316,6 +8430,7 @@ fn item_cross_size_v(
         content.align,
         content_inline,
         &BreakStyle::of(&content.style),
+        Some(shared),
     );
     let mut cross = lines
         .iter()
@@ -8375,6 +8490,7 @@ fn layout_container(
     cross_avail: f32,
     pitch: f32,
     vertical: bool,
+    shared: &RunShared,
 ) -> (Vec<Placement>, f32) {
     // Absolutely positioned items leave the flow.
     if contents
@@ -8410,8 +8526,15 @@ fn layout_container(
             .filter(|(_, c)| !matches!(c.style.position, Position::Absolute | Position::Fixed))
             .map(|(i, _)| i)
             .collect();
-        let (mut placements, total) =
-            layout_container(&flow, container, inline_avail, cross_avail, pitch, vertical);
+        let (mut placements, total) = layout_container(
+            &flow,
+            container,
+            inline_avail,
+            cross_avail,
+            pitch,
+            vertical,
+            shared,
+        );
         for placement in &mut placements {
             placement.idx = flow_idx[placement.idx];
         }
@@ -8422,7 +8545,8 @@ fn layout_container(
                     .width
                     .unwrap_or_else(|| content_inline_size(content))
                     .clamp(10.0, inline_avail.max(10.0));
-                let (cross_size, lines) = item_cross_size_v(content, inline_size, pitch, vertical);
+                let (cross_size, lines) =
+                    item_cross_size_v(content, inline_size, pitch, vertical, shared);
                 let inline_pos = match (style.inset[3], style.inset[1]) {
                     (Some(left), _) => left,
                     (None, Some(right)) => (inline_avail - right - inline_size).max(0.0),
@@ -8451,7 +8575,15 @@ fn layout_container(
     order.sort_by_key(|&i| contents[i].style.order);
     let is_grid = matches!(container.display, Display::Grid | Display::InlineGrid);
     if is_grid {
-        return layout_grid(contents, &order, container, inline_avail, pitch, vertical);
+        return layout_grid(
+            contents,
+            &order,
+            container,
+            inline_avail,
+            pitch,
+            vertical,
+            shared,
+        );
     }
     let row = matches!(
         container.flex_direction,
@@ -8494,7 +8626,7 @@ fn layout_container(
                 // Column flex: main size is the item's height,
                 // measured at its cross (inline) size.
                 let inline = specified_cross(contents, i, inline_avail, container, vertical);
-                item_cross_size_v(&contents[i], inline, pitch, vertical).0
+                item_cross_size_v(&contents[i], inline, pitch, vertical, shared).0
             };
             let base = match specified {
                 Some(size) if style.box_sizing != BoxSizing::BorderBox => {
@@ -8583,7 +8715,7 @@ fn layout_container(
             let i = order[p];
             if row {
                 let (cross, lines) =
-                    item_cross_size_v(&contents[i], main_sizes[p], pitch, vertical);
+                    item_cross_size_v(&contents[i], main_sizes[p], pitch, vertical, shared);
                 // Explicit cross size (height in horizontal,
                 // width in vertical) wins.
                 let specified = if vertical {
@@ -8595,7 +8727,7 @@ fn layout_container(
                 item_lines.push(lines);
             } else {
                 let inline = specified_cross(contents, i, inline_avail, container, vertical);
-                let (_, lines) = item_cross_size_v(&contents[i], inline, pitch, vertical);
+                let (_, lines) = item_cross_size_v(&contents[i], inline, pitch, vertical, shared);
                 cross_sizes.push(inline);
                 item_lines.push(lines);
             }
@@ -8719,6 +8851,7 @@ fn layout_grid(
     inline_avail: f32,
     pitch: f32,
     vertical: bool,
+    shared: &RunShared,
 ) -> (Vec<Placement>, f32) {
     let (row_gap, col_gap) = container.gap;
     let mut tracks = container.grid_template_columns.clone();
@@ -8908,7 +9041,7 @@ fn layout_grid(
     for &(i, _, col, span) in &cells {
         let inline_size: f32 =
             sizes[col..col + span].iter().sum::<f32>() + col_gap * (span - 1) as f32;
-        let (cross, lines) = item_cross_size_v(&contents[i], inline_size, pitch, vertical);
+        let (cross, lines) = item_cross_size_v(&contents[i], inline_size, pitch, vertical, shared);
         item_data.push((inline_size, cross, lines));
     }
     let mut row_h = vec![0.0f32; rows];
@@ -8998,6 +9131,7 @@ fn layout_grid(
                     contents[i].align,
                     (inline_size - is - ie).max(10.0),
                     &BreakStyle::of(&contents[i].style),
+                    Some(shared),
                 )
             },
         });
@@ -9023,7 +9157,7 @@ pub(crate) fn layout_chapter(
     font_aliases: &[FontAlias],
 ) -> LayoutOutcome {
     let latin = crate::latin_book::is_latin(book, settings);
-    let shared = RunShared::for_call();
+    let shared = RunShared::for_call(None);
     layout_chapter_of(
         fs,
         book,
@@ -9409,14 +9543,15 @@ fn layout_chapters_inner(
         .or_else(|| settings.default_han());
     let mut shaper = Shaper::new(fs)
         .with_item_limit(run.shared.limits.items)
+        .with_run_shared(run.shared)
         .with_own_fonts(font_aliases)
         .with_han(han)
         .with_generic_families(&settings.generic_families)
         .with_body_family(&settings.font_family)
         .with_latin(latin)
         .with_chapter_chars(chapter_chars);
-    let mut image_cache = ImageCache::new(&run.state.reads);
-    let mut bg_cache = ImageCache::new(&run.state.reads);
+    let mut image_cache = ImageCache::new(&run.state.reads, run.shared);
+    let mut bg_cache = ImageCache::new(&run.state.reads, run.shared);
     let mut svg_fonts: SvgFontCache = None;
     let mut segments: Vec<Segment> = Vec::new();
     // Chapter-declared stylesheets (link/style/@import) replace
@@ -9426,6 +9561,9 @@ fn layout_chapters_inner(
     // 組版する章のアンカーはブロック解析と同時に得ておき、章内リンクの解決で再利用する。
     let mut anchors_cache: HashMap<usize, HashMap<String, usize>> = HashMap::new();
     for (n, chapter) in range.iter().enumerate() {
+        if run.shared.cancelled() {
+            break;
+        }
         let i = chapter.index;
         if n > 0 {
             segments.push(Segment::PageBreak(None));
@@ -9437,6 +9575,9 @@ fn layout_chapters_inner(
                 .clone()
         });
         let active_sheet = chapter_sheet.as_deref().unwrap_or(&css);
+        if run.shared.cancelled() {
+            break;
+        }
         debug_rss("before parse_blocks");
         let (blocks, elems, chapter_anchors) = crate::html::parse_blocks_for_layout(
             chapter.xhtml,
@@ -9445,6 +9586,9 @@ fn layout_chapters_inner(
         );
         anchors_cache.insert(i, chapter_anchors);
         debug_rss("blocks parsed");
+        if run.shared.cancelled() {
+            break;
+        }
         segments.extend(chapter_segments(
             &mut shaper,
             i,
@@ -9465,6 +9609,10 @@ fn layout_chapters_inner(
         ));
     }
 
+    // 取り消されたら、後始末をせずに返す（途中の結果は呼んだ側が捨てる）。
+    if run.shared.cancelled() {
+        return Vec::new();
+    }
     debug_rss("segments built");
     // 段組みの区間が 1 つも無ければ、まとめ直さない（区間の列をもう 1 つ作らない）。
     let mut segments = if segments.iter().any(|segment| {
@@ -9550,6 +9698,9 @@ fn layout_chapters_inner(
     // この添字より前の区間は、位置指定があっても流れの中に置く。
     let mut flowing_until = 0usize;
     while seg_idx < segments.len() && pages.len() < page_ceiling {
+        if run.shared.cancelled() {
+            break;
+        }
         // 改ページは `seg_idx` より前の区間を読み返さない（先読みもすべて
         // `seg_idx` を進めて消費する）。読み終えた区間の表示項目はここで
         // 手放し、章全体の中間データが組み終わるまで残らないようにする。
@@ -9588,7 +9739,17 @@ fn layout_chapters_inner(
                 let group = &segments[seg_idx - 1..end];
                 let first_on_page = page.items.is_empty();
                 let placed = movable
-                    .then(|| lay_out_of_flow(&mut page, group, oof, &place, book, &mut bg_cache))
+                    .then(|| {
+                        lay_out_of_flow(
+                            &mut page,
+                            group,
+                            oof,
+                            &place,
+                            book,
+                            &mut bg_cache,
+                            run.shared,
+                        )
+                    })
                     .flatten();
                 if let Some(chapter) = placed {
                     if first_on_page {
@@ -9732,6 +9893,7 @@ fn layout_chapters_inner(
                     cross_full,
                     pitch,
                     vertical,
+                    run.shared,
                 );
                 // Paginate by cross bands: whole box to the next
                 // page when it fits there, otherwise split at
@@ -9961,8 +10123,13 @@ fn layout_chapters_inner(
                 let (is, ie, cs, ce) = style
                     .map(|st| box_insets(st, true))
                     .unwrap_or((0.0, 0.0, 0.0, 0.0));
-                let lines =
-                    break_lines_styled(items, *align, (col_len - is - ie).max(10.0), break_style);
+                let lines = break_lines_styled(
+                    items,
+                    *align,
+                    (col_len - is - ie).max(10.0),
+                    break_style,
+                    Some(run.shared),
+                );
                 let box_w = (lines.len() as f32 * pitch + cs + ce).min(text_w);
                 let box_h = (lines
                     .iter()
@@ -10027,6 +10194,7 @@ fn layout_chapters_inner(
                     *align,
                     (text_w * 0.85 - is - ie).max(10.0),
                     break_style,
+                    Some(run.shared),
                 );
                 let box_w = (lines
                     .iter()
@@ -10181,6 +10349,7 @@ fn layout_chapters_inner(
                 text_h,
                 vertical,
                 table_style.as_deref(),
+                run.shared,
             );
             continue;
         }
@@ -10234,7 +10403,13 @@ fn layout_chapters_inner(
                                 .cloned()
                                 .collect();
                             let mut lines = Vec::new();
-                            for line in break_lines_styled(&items, *align, width, part_break) {
+                            for line in break_lines_styled(
+                                &items,
+                                *align,
+                                width,
+                                part_break,
+                                Some(run.shared),
+                            ) {
                                 let mut advance = line_cross_advance(&line, pitch);
                                 if *heading {
                                     advance = (advance / pitch).ceil() * pitch;
@@ -10364,7 +10539,8 @@ fn layout_chapters_inner(
                 if *break_inside_avoid && cursor > 0.0 && columns.is_none() {
                     let full_len = if vertical { text_h } else { text_w };
                     let cross_full = if vertical { text_w } else { text_h };
-                    let lines = break_lines_styled(items, *align, full_len, break_style);
+                    let lines =
+                        break_lines_styled(items, *align, full_len, break_style, Some(run.shared));
                     let needed: f32 = lines.iter().map(|l| line_cross_advance(l, pitch)).sum();
                     if needed <= cross_full && cursor + needed > cross_full + 0.5 {
                         floats.clear();
@@ -10386,7 +10562,8 @@ fn layout_chapters_inner(
                                    orphans: usize| {
                         #[cfg(test)]
                         AVOID_LOOKAHEAD_WORK.with(|w| w.set(w.get() + 1));
-                        let lines = break_lines_styled(items, align, full_len, bs);
+                        let lines =
+                            break_lines_styled(items, align, full_len, bs, Some(run.shared));
                         let cross = |take: usize| {
                             lines
                                 .iter()
@@ -10484,7 +10661,9 @@ fn layout_chapters_inner(
                 if cursor > 0.0 && columns.is_none() && (*orphans > 1 || *widows > 1) {
                     let full_len = if vertical { text_h } else { text_w };
                     let cross_full = if vertical { text_w } else { text_h };
-                    let total = break_lines_styled(items, *align, full_len, break_style).len();
+                    let total =
+                        break_lines_styled(items, *align, full_len, break_style, Some(run.shared))
+                            .len();
                     let fitting = ((cross_full - cursor) / pitch).floor() as usize;
                     let orphan_violation = total > fitting && fitting < *orphans;
                     let widow_violation =
@@ -10566,6 +10745,7 @@ fn layout_chapters_inner(
                         None => None,
                     };
                     let mut breaker = LineBreaker::with_style(items, *align, break_style);
+                    breaker.shared = Some(run.shared);
                     let mut lines: Vec<Line> = Vec::new();
                     loop {
                         let max_len = match intrusion {
@@ -10784,6 +10964,7 @@ fn layout_chapters_inner(
                     let mut frag: Option<Frag> = None;
                     let full_len = (if vertical { text_h } else { text_w }) - pad_is - pad_ie;
                     let mut breaker = LineBreaker::with_style(items, *align, break_style);
+                    breaker.shared = Some(run.shared);
                     let mut first_line_pending = first_line.is_some();
                     // float の箱を置く。後ろの箱の 1 行目と同じページに置くので、入らなければ、
                     // 両方を次のページの頭へ送る。
@@ -10801,6 +10982,7 @@ fn layout_chapters_inner(
                         let probe_len = (full_len - *hanging - inset_start - inset_end).max(10.0);
                         let first_advance = {
                             let mut probe = LineBreaker::with_style(items, *align, break_style);
+                            probe.shared = Some(run.shared);
                             probe.next_line(probe_len).map_or(0.0, |l| {
                                 let a = line_cross_advance(&l, pitch);
                                 if *heading {
@@ -11363,6 +11545,9 @@ fn layout_chapters_inner(
         }
     }
 
+    if run.shared.cancelled() {
+        return Vec::new();
+    }
     // 字体が字数より増やす字形の余地を使い切ったら、章に 1 回だけ知らせる（本文は切らない）。
     if shaper.take_glyph_limit_hit() {
         run.state
@@ -11408,6 +11593,10 @@ fn layout_chapters_inner(
                     Some((p, f)) => (p, Some(f)),
                     None => (href, None),
                 };
+                // 錨を解くと相手の章を読むので、リンクごとに確かめる。
+                if run.shared.cancelled() {
+                    return Vec::new();
+                }
                 if let Some(&ci) = href_to_chapter.get(path) {
                     let char_offset = match fragment {
                         Some(frag) => anchors_cache
@@ -12147,7 +12336,9 @@ mod security_tests {
                 .insert(format!("dir{width}/mark.png"), png.into());
         }
         let reads = std::cell::RefCell::default();
-        let found = resolve_image_url("mark.png", &book, &mut ImageCache::new(&reads)).unwrap();
+        let shared = RunShared::for_call(None);
+        let mut images = ImageCache::new(&reads, &shared);
+        let found = resolve_image_url("mark.png", &book, &mut images).unwrap();
         assert_eq!(found.decode().unwrap().width, 1);
     }
 
