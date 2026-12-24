@@ -131,9 +131,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "page {} chapter={} chars={}..{}",
             first_index + i,
-            p.chapter_index,
-            p.char_start,
-            p.char_end
+            p.range().chapter_index(),
+            p.range().range().start,
+            p.range().range().end
         );
     }
     if let Some(pos) = args.iter().position(|a| a == "--search") {
@@ -161,9 +161,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let page_data = pages
         .get(page - first_index)
         .ok_or_else(|| format!("page {page} out of range ({} pages)", pages.len()))?;
-    println!("page {} items={}", page, page_data.items.len());
-    for link in &page_data.links {
-        let (chapter, offset) = match &link.target {
+    println!("page {} items={}", page, page_data.items().len());
+    for link in page_data.links() {
+        let rect = link.rect();
+        let (chapter, offset) = match link.target() {
             hayate_kumihan::display::LinkTarget::Internal {
                 chapter_index,
                 char_offset,
@@ -173,11 +174,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         println!(
             "link ({:.0},{:.0} {:.0}x{:.0}) -> {} chapter={:?} offset={:?}",
-            link.rect.x,
-            link.rect.y,
-            link.rect.width,
-            link.rect.height,
-            link.target.href(),
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+            link.target().href(),
             chapter,
             offset
         );

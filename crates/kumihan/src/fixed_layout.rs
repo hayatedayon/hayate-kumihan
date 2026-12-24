@@ -426,10 +426,10 @@ pub fn fixed_page_at_scroll_offset(
 /// fails. Fixed-layout text is not typeset here — hosts that
 /// need it route such pages elsewhere.
 ///
-/// `Page::chapter_index` is the first placed page's chapter
-/// (0 when no placed page is a chapter, e.g. CBZ); a spread
+/// The chapter of the page's [`range`](Page::range) is the first placed
+/// page's chapter (0 when no placed page is a chapter, e.g. CBZ); a spread
 /// may span two chapters, unlike reflowable pages.
-/// `char_start` / `char_end` are 0 and there are no links.
+/// The range holds no text (0 to 0) and there are no links.
 /// Decoding happens on every call, so hosts should cache the
 /// returned page rather than rebuilding it per frame.
 pub fn fixed_layout_spread_page(

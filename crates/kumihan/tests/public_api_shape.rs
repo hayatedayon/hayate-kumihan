@@ -7,7 +7,7 @@
 
 use hayate_kumihan::fixed_layout::FixedSpreadOptions;
 use hayate_kumihan::{
-    Book, BookPosition, BookSession, Chapter, CharOffset, Color, DisplayItem, Engine,
+    Book, BookPosition, BookSession, Chapter, ChapterRange, CharOffset, Color, DisplayItem, Engine,
     EngineBuilder, EngineStats, Error, ErrorKind, FontData, Fonts, Format, Highlight, ImageHandle,
     Layout, LayoutSettings, LayoutWarning, OpenOptions, Page, PageLayout, SearchOptions, TextRange,
     Utf16Offset,
@@ -38,9 +38,12 @@ fn input_types_are_built_from_default_and_assignment() {
 
 #[test]
 fn output_types_a_test_needs_to_build_have_a_way() {
-    let mut page = Page::new(600.0, 800.0);
-    page.chapter_index = 2;
-    assert!(page.items.is_empty());
+    let page = Page::new(600.0, 800.0).with_range(ChapterRange::new(
+        2,
+        TextRange::new(CharOffset::new(0), CharOffset::new(3)),
+    ));
+    assert_eq!(page.range().chapter_index(), 2);
+    assert!(page.items().is_empty());
 
     let mut book = Book::default();
     book.title = "t".to_string();
@@ -72,7 +75,7 @@ fn an_enum_match_needs_a_wildcard_arm() {
     assert_eq!(describe_kind(error.kind()), "io");
     assert_eq!(describe_kind(ErrorKind::NoFonts), "something else");
     let page = Page::new(1.0, 1.0);
-    assert!(page.items.iter().map(describe_item).next().is_none());
+    assert!(page.items().iter().map(describe_item).next().is_none());
 }
 
 #[test]
@@ -197,7 +200,7 @@ fn a_session_takes_a_book_or_a_shared_book_and_returns_warnings_next_to_the_page
     assert!(missing.is_none());
     // The fonts of the session draw its pages.
     let glyph = chapter.pages[0]
-        .items
+        .items()
         .iter()
         .find_map(|item| match item {
             DisplayItem::Glyph(g) => Some(g),

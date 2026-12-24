@@ -256,12 +256,12 @@ fn every_sample_can_be_typeset_vertically_and_horizontally() {
                 !pages.is_empty() && pages.len() <= MAX_PAGES,
                 "{name}: {mode:?}"
             );
-            let items: usize = pages.iter().map(|page| page.items.len()).sum();
+            let items: usize = pages.iter().map(|page| page.items().len()).sum();
             // 注記が指した画像は、本の中の画像として見つかり、組まれる
             if book.image_hrefs().next().is_some() {
                 let images = pages
                     .iter()
-                    .flat_map(|page| &page.items)
+                    .flat_map(|page| page.items())
                     .filter(|item| matches!(item, DisplayItem::Image(_)))
                     .count();
                 assert!(images > 0, "{name}: {mode:?}: no illustration was placed");

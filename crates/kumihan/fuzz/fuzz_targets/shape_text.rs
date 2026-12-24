@@ -60,7 +60,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let fonts = session.fonts();
-    for item in &page.items {
+    for item in page.items() {
         if let DisplayItem::Glyph(glyph) = item {
             let _ = fonts.glyph_image(glyph, scale);
         }

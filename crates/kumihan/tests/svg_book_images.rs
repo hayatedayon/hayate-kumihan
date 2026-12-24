@@ -30,12 +30,17 @@ fn drawn_centres(tag: &str, bytes: &[u8]) -> Vec<[u8; 4]> {
     assert!(errors.is_empty(), "{errors:?}");
     pages
         .iter()
-        .flat_map(|p| &p.items)
+        .flat_map(|p| p.items())
         .filter_map(|i| match i {
             DisplayItem::Image(img) => {
-                let d = img.image.decode().unwrap();
-                let at = (((d.height / 2) * d.width + d.width / 2) * 4) as usize;
-                Some([d.rgba[at], d.rgba[at + 1], d.rgba[at + 2], d.rgba[at + 3]])
+                let d = img.image().decode().unwrap();
+                let at = (((d.height() / 2) * d.width() + d.width() / 2) * 4) as usize;
+                Some([
+                    d.rgba()[at],
+                    d.rgba()[at + 1],
+                    d.rgba()[at + 2],
+                    d.rgba()[at + 3],
+                ])
             }
             _ => None,
         })
@@ -191,7 +196,7 @@ fn laid_out(tag: &str, svg_inner: &str) -> (usize, std::time::Duration) {
     assert!(errors.is_empty(), "{tag}: {errors:?}");
     let drawn = pages
         .iter()
-        .flat_map(|p| &p.items)
+        .flat_map(|p| p.items())
         .filter(|i| matches!(i, DisplayItem::Image(_)))
         .count();
     (drawn, elapsed)

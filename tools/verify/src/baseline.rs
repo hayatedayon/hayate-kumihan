@@ -37,17 +37,17 @@ fn short_hash(bytes: &[u8]) -> String {
 /// 1 ページの要約。先頭は `P` の行（ページの範囲・項目数・全体の hash）、続いて `I` の行（項目ごと）。
 /// 数は 2 桁までを読める形で書き、末尾の hash が正確さを持つ。
 pub(crate) fn describe_page(index: usize, page: &Page) -> Vec<String> {
-    let mut lines = Vec::with_capacity(page.items.len() + 1);
+    let mut lines = Vec::with_capacity(page.items().len() + 1);
     lines.push(format!(
         "P\t{index}\tch{}\t{}..{}\titems={}\tlinks={}\t{:016x}",
-        page.chapter_index,
-        page.char_start,
-        page.char_end,
-        page.items.len(),
-        page.links.len(),
+        page.range().chapter_index(),
+        page.range().range().start,
+        page.range().range().end,
+        page.items().len(),
+        page.links().len(),
         fnv1a_64(&encode_page(page)),
     ));
-    for (k, item) in page.items.iter().enumerate() {
+    for (k, item) in page.items().iter().enumerate() {
         let hash = short_hash(&encode_item(item));
         let line = match item {
             DisplayItem::Glyph(g) => {
@@ -79,18 +79,18 @@ pub(crate) fn describe_page(index: usize, page: &Page) -> Vec<String> {
             DisplayItem::Rect(r) => {
                 format!(
                 "I\t{index}.{k}\tR\t{:.2} {:.2} {:.2} {:.2}\t#{:02x}{:02x}{:02x}{:02x}\t#{hash}",
-                r.rect.x, r.rect.y, r.rect.width, r.rect.height, r.color.r, r.color.g, r.color.b,
-                r.color.a,
+                r.rect().x, r.rect().y, r.rect().width, r.rect().height, r.color().r, r.color().g, r.color().b,
+                r.color().a,
             )
             }
             DisplayItem::Image(img) => format!(
                 "I\t{index}.{k}\tM\t{:.2} {:.2} {:.2} {:.2}\t{}x{}\t#{hash}",
-                img.rect.x,
-                img.rect.y,
-                img.rect.width,
-                img.rect.height,
-                img.intrinsic_width,
-                img.intrinsic_height,
+                img.rect().x,
+                img.rect().y,
+                img.rect().width,
+                img.rect().height,
+                img.image().width(),
+                img.image().height(),
             ),
             _ => format!("I\t{index}.{k}\t?\t#{hash}"),
         };

@@ -85,7 +85,7 @@ fn a_font_that_makes_65536_glyphs_of_one_character_stays_within_the_bounds() {
         let laid = session.layout(&settings).unwrap();
         laid.pages
             .iter()
-            .flat_map(|page| &page.items)
+            .flat_map(|page| page.items())
             .filter(|item| matches!(item, DisplayItem::Glyph(_)))
             .count()
     });
