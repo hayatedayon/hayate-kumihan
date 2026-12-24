@@ -1561,7 +1561,7 @@ mod tests {
                 |n| {
                     let line = mark.repeat(n);
                     crate::test_scaling::repeat_timed(times, || {
-                        let start = std::time::Instant::now();
+                        let start = crate::test_scaling::Stopwatch::start();
                         let html = one(&line);
                         let took = start.elapsed();
                         assert!(!html.is_empty());

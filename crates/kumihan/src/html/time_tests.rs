@@ -1,13 +1,13 @@
 //! 細工した章の読みの時間が、章の長さに比例すること。測り方は `test_scaling.rs`。
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::*;
 use crate::test_scaling as scaling;
 
 /// 本文だけの読みと、CSS を照合しない呼び手の読み（意味の印も作る）と、組版用の読みの時間。
 fn read_time(xhtml: &str) -> Duration {
-    let started = Instant::now();
+    let started = scaling::Stopwatch::start();
     let plain = parse_chapter_inner(
         xhtml,
         "c.xhtml",

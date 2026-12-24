@@ -10429,7 +10429,7 @@ mod hyphen_tests {
                 let word = "hyphenation".repeat(repeats);
                 // 小さい方の測定が手元のデバッグビルドで 100 ミリ秒ほどになる回数。
                 crate::test_scaling::repeat_timed(7, || {
-                    let started = std::time::Instant::now();
+                    let started = crate::test_scaling::Stopwatch::start();
                     let found = points(&word);
                     let took = started.elapsed();
                     assert!(!found.is_empty());

@@ -176,7 +176,7 @@ fn tex_commands_use_the_matching_brace() {
 fn nested_tex_commands_stay_linear() {
     crate::test_scaling::assert_not_quadratic("入れ子の TeX の命令", 10_000, |depth| {
         let text = format!("{}x{}", "\\textbf{".repeat(depth), "}".repeat(depth));
-        let start = std::time::Instant::now();
+        let start = crate::test_scaling::Stopwatch::start();
         let out = markup_inline(&text, MarkupKind::Tex);
         let took = start.elapsed();
         assert!(out.len() < text.len() * 8, "{} バイト", out.len());
@@ -569,7 +569,7 @@ fn many_headings_that_are_not_in_the_text_do_not_make_the_toc_quadratic() {
             html.push_str(&format!("<h1><ruby>a<rt>zz</rt></ruby>q{i}</h1>"));
         }
         html.push_str(&format!("<p>{}</p></body></html>", "a".repeat(200_000)));
-        let start = std::time::Instant::now();
+        let start = crate::test_scaling::Stopwatch::start();
         let book = parse_html_book(&html, "hint").unwrap();
         let took = start.elapsed();
         assert_eq!(book.toc.len(), headings);

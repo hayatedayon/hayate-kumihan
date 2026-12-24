@@ -5,7 +5,7 @@
 mod common;
 
 use common::*;
-use hayate_kumihan::{LayoutSettings, WritingMode};
+use hayate_kumihan::{Engine, LayoutSettings, LayoutWarningKind, WritingMode};
 
 /// 文字の途中（バイト列の上限をまたぐ位置）で上限に当たる、多バイト文字だけの文字列。
 fn multibyte(unit: &str, bytes: usize) -> String {
@@ -122,7 +122,7 @@ fn chapter_full_of_unclosed_style_tags_opens_in_linear_time() {
         let file = TempBook::new("style-open", "epub", &epub);
         // 開く処理だけを測る。小さい方の測定が手元のデバッグビルドで 100 ミリ秒ほどになる回数だけ開く。
         scaling::repeat_timed(3, || {
-            let started = std::time::Instant::now();
+            let started = scaling::Stopwatch::start();
             let book = hayate_kumihan::open(&file.0);
             let took = started.elapsed();
             assert!(book.is_ok(), "{:?}", book.err());
@@ -422,7 +422,9 @@ fn paragraph_separators_in_plain_text_formats_do_not_stop_the_layout() {
     }
 }
 
-/// 本を開いて組み、組めたことを確かめて、かかった時間を返す。
+/// 本を開いて 1 つの章を組み、組めたことを確かめて、かかった時間を返す。
+/// CPU 時間はこのスレッドの分しか数えない（`test_scaling.rs`）。`layout` は章が 2 つ以上でスレッドの数が 2 以上のとき
+/// 別のスレッドで組むので、時間を測るテストは呼び出し元で組む `layout_chapter` を使う。
 fn timed_layout(
     tag: &str,
     body: &str,
@@ -430,10 +432,24 @@ fn timed_layout(
     settings: &LayoutSettings,
 ) -> std::time::Duration {
     let epub = single_chapter_epub("t", head, body);
-    let (book, pages, errors, took) = open_and_layout(tag, "epub", &epub, settings);
-    assert!(book.is_ok(), "{tag}: {:?}", book.err());
-    assert!(errors.is_empty(), "{tag}: {errors:?}");
-    assert!(!pages.is_empty(), "{tag}: 0 ページ");
+    let file = TempBook::new(tag, "epub", &epub);
+    let engine = Engine::new();
+    let started = scaling::Stopwatch::start();
+    let book = hayate_kumihan::open(&file.0).unwrap_or_else(|e| panic!("{tag}: {e}"));
+    let chapters = book.chapters.len();
+    let layout = engine
+        .session(book)
+        .and_then(|mut session| session.layout_chapter(0, settings))
+        .unwrap_or_else(|e| panic!("{tag}: {e}"));
+    let took = started.elapsed();
+    assert_eq!(chapters, 1, "{tag}: 章が 1 つでない");
+    let failed: Vec<_> = layout
+        .warnings
+        .iter()
+        .filter(|w| w.kind == LayoutWarningKind::ChapterFailed)
+        .collect();
+    assert!(failed.is_empty(), "{tag}: {failed:?}");
+    assert!(!layout.pages.is_empty(), "{tag}: 0 ページ");
     took
 }
 
