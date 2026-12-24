@@ -45,7 +45,7 @@ EPUB などの中の AVIF の画像は、大きさだけを読み、描きませ
 
 ```rust
 use hayate_kumihan::{Engine, LayoutSettings};
-use hayate_kumihan_render_tiny_skia::Renderer;
+use hayate_kumihan_render_tiny_skia::{RenderOptions, Renderer};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let book = hayate_kumihan::open("book.epub")?;
@@ -55,13 +55,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut session = engine.session(book)?;
     let pages = session.layout(&LayoutSettings::default())?.pages;
     let mut renderer = Renderer::new();
-    let pixmap = renderer.render(&pages[0], session.fonts(), 1.0)?;
-    pixmap.save_png("page.png")?;
+    let drawn = renderer.render(&pages[0], &RenderOptions::new(1.0))?;
+    drawn.pixmap().save_png("page.png")?;
     Ok(())
 }
 ```
 
-`render` の第 3 引数は倍率で、ページの 1 CSS px を何画素で描くかを表します。
+例の `RenderOptions::new(1.0)` の `1.0` は倍率で、CSS の 1 px を画像の何画素にするかを指定します。
 `LayoutSettings` の長さはどの画面でも CSS の px のままで、画素の多い画面では、この倍率だけを上げて、設定の長さには掛けません。
 既定の設定は、ページが 600×800、字の大きさが 21、余白が 45 です。
 字の大きさは CSS の `medium` にあたり、本が `px` や `pt` で書いた字の大きさ・行送り・字下げ・字間には、この値を 16 で割った倍率が掛かります。

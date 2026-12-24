@@ -45,7 +45,7 @@ This example opens a book, typesets it into pages, and draws one page to a PNG.
 
 ```rust
 use hayate_kumihan::{Engine, LayoutSettings};
-use hayate_kumihan_render_tiny_skia::Renderer;
+use hayate_kumihan_render_tiny_skia::{RenderOptions, Renderer};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let book = hayate_kumihan::open("book.epub")?;
@@ -55,13 +55,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut session = engine.session(book)?;
     let pages = session.layout(&LayoutSettings::default())?.pages;
     let mut renderer = Renderer::new();
-    let pixmap = renderer.render(&pages[0], session.fonts(), 1.0)?;
-    pixmap.save_png("page.png")?;
+    let drawn = renderer.render(&pages[0], &RenderOptions::new(1.0))?;
+    drawn.pixmap().save_png("page.png")?;
     Ok(())
 }
 ```
 
-The third argument of `render` is the scale, the number of pixels in which one CSS px of the page is drawn.
+The argument of `RenderOptions::new` is the scale, the number of pixels in which one CSS px of the page is drawn.
 The lengths of `LayoutSettings` stay in CSS px on every screen, and on a screen with more pixels you raise only this scale and do not multiply the lengths of the settings by it.
 The default settings are a page of 600×800, a font size of 21 and a margin of 45.
 The font size corresponds to the CSS `medium`, and the font size, line pitch, indent and letter spacing that a book writes in `px` or `pt` are multiplied by this value divided by 16.

@@ -571,7 +571,7 @@ fn a_glyph_drawn_in_a_cluster_and_alone_shares_its_image() {
     let drawn = glyphs(&pages);
     assert_eq!(drawn.len(), 3, "{drawn:?}");
     for glyph in &drawn {
-        assert!(fonts.glyph_image(glyph, 1.0).is_some());
+        assert!(fonts.glyph_image(glyph, 1.0).ok().flatten().is_some());
     }
     assert_eq!(engine.stats().glyph_cache_images, 2);
 }

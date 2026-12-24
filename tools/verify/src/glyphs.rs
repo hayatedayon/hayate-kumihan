@@ -139,8 +139,8 @@ pub(crate) fn render_glyph_images() -> Result<String, String> {
                         continue;
                     }
                     let value = match session.fonts().glyph_image(g, scale) {
-                        None => "none".to_string(),
-                        Some(image) => format!(
+                        Ok(None) | Err(_) => "none".to_string(),
+                        Ok(Some(image)) => format!(
                             "{} {} {} {}x{} {:016x}",
                             match image.kind {
                                 GlyphImageKind::Mask => "mask",
@@ -164,8 +164,12 @@ pub(crate) fn render_glyph_images() -> Result<String, String> {
         for (i, page) in laid.pages.iter().enumerate() {
             for scale in [1.0f32, 2.0] {
                 let pixmap = renderer
-                    .render(page, session.fonts(), scale)
-                    .map_err(|e| format!("{e:?}"))?;
+                    .render(
+                        page,
+                        &hayate_kumihan_render_tiny_skia::RenderOptions::new(scale),
+                    )
+                    .map_err(|e| format!("{e:?}"))?
+                    .into_pixmap();
                 let _ = writeln!(
                     out,
                     "S\t{n}.{i}\t@{scale}\t{:016x}",

@@ -193,6 +193,44 @@ pub(crate) fn is_valid_scale(scale: f32) -> bool {
     (MIN_SCALE..=MAX_SCALE).contains(&scale)
 }
 
+/// Why [`Fonts::glyph_image`] could not draw a glyph. A glyph with nothing to
+/// draw (a space) is not an error: that is `Ok(None)`.
+///
+/// New reasons may be added in a minor release, so a `match` needs a
+/// wildcard arm.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub enum GlyphError {
+    /// The scale is not a number from [`MIN_SCALE`] to [`MAX_SCALE`].
+    InvalidScale,
+    /// The font of the glyph is not in these `Fonts`: the glyph belongs to
+    /// another engine, or to a book font that has been released.
+    UnknownFont,
+    /// The glyph is larger than is drawn: the size on the device is over
+    /// 16,384 px, or the image would have more than 16 Mpx.
+    TooLarge,
+    /// The font could not draw the glyph: its data cannot be read, or the
+    /// font code failed on it.
+    Failed,
+}
+
+impl fmt::Display for GlyphError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidScale => "the drawing scale is out of range",
+            Self::UnknownFont => "the font of the glyph is not loaded",
+            Self::TooLarge => "the glyph is too large to draw",
+            Self::Failed => "the font could not draw the glyph",
+        })
+    }
+}
+
+impl std::error::Error for GlyphError {}
+
+/// What is remembered about one glyph: its image, nothing to draw, or why it
+/// cannot be drawn.
+type Drawing = std::result::Result<Option<GlyphImage>, GlyphError>;
+
 /// The image of a glyph, from [`Fonts::glyph_image`].
 ///
 /// The pixels are in device pixels: the image was drawn at the scale that was
@@ -403,8 +441,14 @@ impl FontLease {
         self.keys.push(key);
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.keys.is_empty()
+    /// この本が自分の字体を借りているか。
+    pub(crate) fn has_book_fonts(&self) -> bool {
+        !self.keys.is_empty()
+    }
+
+    /// 借りている字体を置く場所。
+    pub(crate) fn fonts(&self) -> &Fonts {
+        &self.fonts
     }
 
     /// 借りている字体。
@@ -559,9 +603,10 @@ pub(crate) fn cmap_glyph_of(system: &mut FontSystem, id: fontdb::ID, ch: char) -
 /// What [`Fonts`] remembers of drawn glyphs, with a ceiling.
 ///
 /// The oldest image goes first. A glyph that was drawn and came out empty
-/// (a space) or unusable is remembered as `None`, so it is not drawn again.
+/// (a space) or unusable is remembered as `Ok(None)` or `Err`, so it is not
+/// drawn again.
 struct GlyphCache {
-    images: HashMap<GlyphKey, Option<GlyphImage>>,
+    images: HashMap<GlyphKey, Drawing>,
     /// The keys in the order they were added; every key of `images` is here once.
     order: VecDeque<GlyphKey>,
     bytes: usize,
@@ -596,11 +641,16 @@ impl GlyphCache {
         }
     }
 
-    fn cost(image: &Option<GlyphImage>) -> usize {
-        GLYPH_ENTRY_BYTES + image.as_ref().map_or(0, |i| i.data.len())
+    fn cost(image: &Drawing) -> usize {
+        GLYPH_ENTRY_BYTES
+            + image
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .map_or(0, |i| i.data.len())
     }
 
-    fn insert(&mut self, key: GlyphKey, image: Option<GlyphImage>) {
+    fn insert(&mut self, key: GlyphKey, image: Drawing) {
         let cost = Self::cost(&image);
         // One image larger than the whole budget is drawn but not kept.
         if cost > self.max_bytes {
@@ -742,6 +792,144 @@ fn fake_italic() -> Transform {
     }
 }
 
+/// Draw the glyph of `key`: its image, `Ok(None)` when it has nothing to
+/// draw, or why it cannot be drawn.
+fn draw_glyph(
+    context: &mut ScaleContext,
+    png_cache: &mut color_bitmap::PngCache,
+    font: &RenderFont,
+    key: &GlyphKey,
+    scale: f32,
+) -> Drawing {
+    // Size the glyph before drawing it: the image is allocated whole, and an allocation
+    // that fails ends the process, which no guard can stop. An outline is sized from its
+    // points; a colour bitmap sizes itself before it is decoded.
+    let commands = outline_commands(context, font, key);
+    if commands
+        .as_deref()
+        .and_then(outline_pixels)
+        .is_some_and(|pixels| pixels > MAX_GLYPH_PIXELS)
+    {
+        return Err(GlyphError::TooLarge);
+    }
+    let image = match render_image(context, png_cache, font, key) {
+        Rendering::Image(image) => image,
+        Rendering::Refused => return Err(GlyphError::TooLarge),
+        Rendering::Nothing => {
+            return if has_nothing_to_draw(font, key) {
+                Ok(None)
+            } else {
+                Err(GlyphError::Failed)
+            };
+        }
+    };
+    // An image with no pixels is an empty glyph, however it came about
+    // (a size so large that the rasteriser's box collapses to nothing).
+    let pixels = u64::from(image.placement.width) * u64::from(image.placement.height);
+    if pixels == 0 {
+        return if has_colors(font, key) {
+            Err(GlyphError::Failed)
+        } else {
+            Ok(None)
+        };
+    }
+    if pixels > MAX_GLYPH_PIXELS {
+        return Err(GlyphError::TooLarge);
+    }
+    let kind = match image.content {
+        SwashContent::Mask => GlyphImageKind::Mask,
+        SwashContent::Color => GlyphImageKind::Color,
+        SwashContent::SubpixelMask => return Err(GlyphError::Failed),
+    };
+    Ok(Some(GlyphImage {
+        kind,
+        left: image.placement.left,
+        top: image.placement.top,
+        width: image.placement.width,
+        height: image.placement.height,
+        data: image.data.into(),
+        scale_bits: scale.to_bits(),
+    }))
+}
+
+/// Whether the face draws the glyph with colour layers or an SVG document.
+/// Such a glyph often has no outline of its own, so an empty result does not
+/// mean that it is blank.
+fn has_colors(font: &RenderFont, key: &GlyphKey) -> bool {
+    use skrifa::raw::TableProvider as _;
+    use skrifa::{FontRef, GlyphId, MetadataProvider as _};
+
+    let Ok(face) = FontRef::from_index(font.font.data(), font.index) else {
+        return false;
+    };
+    let glyph = GlyphId::new(u32::from(key.glyph_id));
+    face.color_glyphs().get(glyph).is_some()
+        || face
+            .svg()
+            .is_ok_and(|svg| matches!(svg.glyph_data(glyph), Ok(Some(_))))
+}
+
+/// Whether a glyph that nothing could draw has nothing to draw: the face has
+/// no outline and no colour bitmap for it (a space of a font of bitmaps), or
+/// its outline is empty. A glyph number past the end of the face, a glyph of
+/// colours, or an outline that cannot be read, is a failure.
+fn has_nothing_to_draw(font: &RenderFont, key: &GlyphKey) -> bool {
+    use skrifa::outline::{DrawSettings, OutlinePen};
+    use skrifa::{FontRef, GlyphId, MetadataProvider as _};
+
+    #[derive(Default)]
+    struct Drawn(bool);
+    impl OutlinePen for Drawn {
+        fn move_to(&mut self, _: f32, _: f32) {}
+        fn line_to(&mut self, _: f32, _: f32) {
+            self.0 = true;
+        }
+        fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {
+            self.0 = true;
+        }
+        fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {
+            self.0 = true;
+        }
+        fn close(&mut self) {}
+    }
+
+    let Ok(face) = FontRef::from_index(font.font.data(), font.index) else {
+        return false;
+    };
+    let glyph = GlyphId::new(u32::from(key.glyph_id));
+    let count = face.glyph_metrics(
+        skrifa::instance::Size::unscaled(),
+        skrifa::instance::LocationRef::default(),
+    );
+    if u32::from(key.glyph_id) >= count.glyph_count() {
+        return false;
+    }
+    if color_bitmap::has_bitmap(font.font.data(), font.index, key.glyph_id) || has_colors(font, key)
+    {
+        return false;
+    }
+    match face.outline_glyphs().get(glyph) {
+        None => face.outline_glyphs().format().is_none(),
+        Some(outline) => {
+            let mut drawn = Drawn::default();
+            let settings = DrawSettings::unhinted(
+                skrifa::instance::Size::unscaled(),
+                skrifa::instance::LocationRef::default(),
+            );
+            outline.draw(settings, &mut drawn).is_ok() && !drawn.0
+        }
+    }
+}
+
+/// What [`render_image`] made of a glyph.
+enum Rendering {
+    Image(swash::scale::image::Image),
+    /// A colour bitmap that is too large to draw.
+    Refused,
+    /// Nothing drew it.
+    Nothing,
+}
+
 /// 字形を描く。最初のパレットの色の輪郭、最も合う大きさの色のビットマップ、輪郭の順に試す。
 ///
 /// 色のビットマップは swash に描かせず、[`color_bitmap`] で読み、大きさを決め、確保する前に断る
@@ -752,7 +940,7 @@ fn render_image(
     png_cache: &mut color_bitmap::PngCache,
     font: &RenderFont,
     key: &GlyphKey,
-) -> Option<swash::scale::image::Image> {
+) -> Rendering {
     let first = {
         let mut scaler = scaler(context, font.font_ref(), key);
         Render::new(&[Source::ColorOutline(0)])
@@ -765,8 +953,8 @@ fn render_image(
             )
             .render(&mut scaler, key.glyph_id)
     };
-    if first.is_some() {
-        return first;
+    if let Some(image) = first {
+        return Rendering::Image(image);
     }
     match color_bitmap::render(
         key.font_id,
@@ -776,7 +964,7 @@ fn render_image(
         f32::from_bits(key.size_bits),
         png_cache,
     ) {
-        color_bitmap::Drawn::Refused => return None,
+        color_bitmap::Drawn::Refused => return Rendering::Refused,
         color_bitmap::Drawn::Unusable => {}
         color_bitmap::Drawn::Image(bitmap) => {
             let mut image = swash::scale::image::Image::new();
@@ -789,7 +977,7 @@ fn render_image(
             image.content = SwashContent::Color;
             image.source = Source::ColorBitmap(StrikeWith::BestFit);
             image.data = bitmap.rgba;
-            return Some(image);
+            return Rendering::Image(image);
         }
     }
     let mut scaler = scaler(context, font.font_ref(), key);
@@ -802,6 +990,7 @@ fn render_image(
                 .then(fake_italic),
         )
         .render(&mut scaler, key.glyph_id)
+        .map_or(Rendering::Nothing, Rendering::Image)
 }
 
 /// The commands of the outline of a glyph (used to size it before it is drawn).
@@ -1134,12 +1323,12 @@ impl Fonts {
     /// [`GlyphPlacement::image_position`](crate::GlyphPlacement::image_position),
     /// which uses the scale kept in the image.
     ///
-    /// Returns `None` when `scale` is not a number from [`MIN_SCALE`] to
-    /// [`MAX_SCALE`], when the font is not in these `Fonts`, when the glyph
-    /// is empty (a space), for sub-pixel images, which Hayate Kumihan does
-    /// not use, and when the image would have more than 16 Mpx (a glyph as
-    /// large as that is not worth drawing, and its bitmap alone would take
-    /// 16 MB to 64 MB), or when the size on the device is over 16,384 px. A renderer skips a glyph that has no image.
+    /// Returns `Ok(None)` when there is nothing to draw (a space), and a
+    /// [`GlyphError`] when the glyph should be drawn and cannot be: `scale`
+    /// is not a number from [`MIN_SCALE`] to [`MAX_SCALE`], the font is not
+    /// in these `Fonts`, the image would have more than 16 Mpx or the size on
+    /// the device is over 16,384 px, or the font could not draw it. A
+    /// renderer skips a glyph that has no image.
     ///
     /// A glyph that a colour bitmap font (`sbix`, or `CBLC` and `CBDT`) holds as a PNG is drawn from that
     /// PNG. It gets no image, and its outline is not drawn in its place, when the PNG says it is more
@@ -1149,19 +1338,26 @@ impl Fonts {
     /// bitmap that is not a PNG (raw BGRA, a black and white mask), a `CBLC` strike that does not
     /// say its bit depth is 32, and a PNG that does not decode are not used as bitmaps: a glyph
     /// that has an outline is drawn from the outline then.
-    pub fn glyph_image(&self, glyph: &GlyphPlacement, scale: f32) -> Option<GlyphImage> {
+    pub fn glyph_image(
+        &self,
+        glyph: &GlyphPlacement,
+        scale: f32,
+    ) -> std::result::Result<Option<GlyphImage>, GlyphError> {
         if !is_valid_scale(scale) {
-            return None;
+            return Err(GlyphError::InvalidScale);
         }
         // The font code is given sizes and glyph numbers that a book chose; a
-        // panic in it is an empty glyph, not a crashed renderer.
-        crate::book::guarded_default(|| self.glyph_image_unguarded(glyph, scale))
+        // panic in it is a failed glyph, not a crashed renderer.
+        crate::book::guarded(
+            || Err(GlyphError::Failed),
+            || self.glyph_image_unguarded(glyph, scale),
+        )
     }
 
-    fn glyph_image_unguarded(&self, glyph: &GlyphPlacement, scale: f32) -> Option<GlyphImage> {
+    fn glyph_image_unguarded(&self, glyph: &GlyphPlacement, scale: f32) -> Drawing {
         let device_size = glyph.font_size * scale;
         if !device_size.is_finite() || device_size > MAX_GLYPH_DEVICE_SIZE {
-            return None;
+            return Err(GlyphError::TooLarge);
         }
         let mut state = self.lock();
         let FontState {
@@ -1194,10 +1390,12 @@ impl Fonts {
             weight,
             flags: glyph.flags(),
         };
-        if let Some(image) = glyphs.images.get(&key) {
-            return image.clone().map(|image| GlyphImage {
-                scale_bits: scale.to_bits(),
-                ..image
+        if let Some(drawing) = glyphs.images.get(&key) {
+            return drawing.clone().map(|image| {
+                image.map(|image| GlyphImage {
+                    scale_bits: scale.to_bits(),
+                    ..image
+                })
             });
         }
         #[cfg(test)]
@@ -1209,7 +1407,7 @@ impl Fonts {
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let font = RenderFont::new(system, key.font_id);
                 if font.is_none() && system.db().face(key.font_id).is_none() {
-                    return None;
+                    return Err(GlyphError::UnknownFont);
                 }
                 entry.insert(font).as_ref()
             }
@@ -1217,40 +1415,12 @@ impl Fonts {
         // Size the glyph before drawing it: the image is allocated whole, and an allocation
         // that fails ends the process, which no guard can stop. An outline is sized from its
         // points; a colour bitmap sizes itself before it is decoded.
-        let commands = font.and_then(|font| outline_commands(scale_context, font, &key));
-        if commands
-            .as_deref()
-            .and_then(outline_pixels)
-            .is_some_and(|pixels| pixels > MAX_GLYPH_PIXELS)
-        {
-            return None;
-        }
-        let image = font
-            .and_then(|font| render_image(scale_context, &mut glyphs.png, font, &key))
-            .and_then(|image| {
-                // An image with no pixels is an empty glyph, however it came about
-                // (a size so large that the rasteriser's box collapses to nothing).
-                let pixels = u64::from(image.placement.width) * u64::from(image.placement.height);
-                if pixels == 0 || pixels > MAX_GLYPH_PIXELS {
-                    return None;
-                }
-                let kind = match image.content {
-                    SwashContent::Mask => GlyphImageKind::Mask,
-                    SwashContent::Color => GlyphImageKind::Color,
-                    SwashContent::SubpixelMask => return None,
-                };
-                Some(GlyphImage {
-                    kind,
-                    left: image.placement.left,
-                    top: image.placement.top,
-                    width: image.placement.width,
-                    height: image.placement.height,
-                    data: image.data.into(),
-                    scale_bits: scale.to_bits(),
-                })
-            });
-        glyphs.insert(key, image.clone());
-        image
+        let drawing = match font {
+            None => Err(GlyphError::Failed),
+            Some(font) => draw_glyph(scale_context, &mut glyphs.png, font, &key, scale),
+        };
+        glyphs.insert(key, drawing.clone());
+        drawing
     }
 
     /// Forget every glyph image that is remembered, to give the memory back.
@@ -1405,7 +1575,7 @@ mod tests {
         let mut masks = 0;
         for item in pages.iter().flat_map(|page| &page.items) {
             if let DisplayItem::Glyph(g) = item {
-                if let Some(image) = fonts.glyph_image(g, 1.0) {
+                if let Some(image) = fonts.glyph_image(g, 1.0).ok().flatten() {
                     let pixel = if image.kind == GlyphImageKind::Color {
                         4
                     } else {
@@ -1446,7 +1616,7 @@ mod tests {
         let sized = |size: f32| {
             let mut g = glyph.clone();
             g.font_size = size;
-            fonts.glyph_image(&g, 1.0)
+            fonts.glyph_image(&g, 1.0).ok().flatten()
         };
         let image = sized(200.0).expect("a glyph of 200 px is drawn");
         assert!(u64::from(image.width) * u64::from(image.height) < MAX_GLYPH_PIXELS);
@@ -1504,8 +1674,8 @@ mod tests {
         }
     }
 
-    fn image(bytes: usize) -> Option<GlyphImage> {
-        Some(GlyphImage {
+    fn image(bytes: usize) -> Drawing {
+        Ok(Some(GlyphImage {
             kind: GlyphImageKind::Mask,
             left: 0,
             top: 0,
@@ -1513,7 +1683,7 @@ mod tests {
             height: 1,
             data: vec![1; bytes].into(),
             scale_bits: 1.0f32.to_bits(),
-        })
+        }))
     }
 
     #[test]
@@ -1532,7 +1702,7 @@ mod tests {
         assert!(cache.images.contains_key(&key(4)));
         // by count, too, and an empty glyph (a space) is remembered as `None`
         let mut cache = GlyphCache::with_ceiling(usize::MAX, 2);
-        cache.insert(key(0), None);
+        cache.insert(key(0), Ok(None));
         cache.insert(key(1), image(10));
         cache.insert(key(2), image(10));
         assert_eq!(cache.order.len(), 2);
@@ -1549,6 +1719,126 @@ mod tests {
             (cache.order.len(), cache.images.len(), cache.bytes),
             (0, 0, 0)
         );
+    }
+
+    #[test]
+    fn a_glyph_that_cannot_be_drawn_says_why() {
+        use crate::display::DisplayItem;
+        use crate::{Book, Engine, LayoutSettings};
+        // A family that no other test face has, so that the text is drawn with it.
+        const HINTED: &[u8] = include_bytes!("../tests/fonts/HayateTestHinted.ttf");
+        let first_glyph = |font: &[u8]| {
+            let mut engine = Engine::builder().system_fonts(false).build();
+            engine.load_user_font_bytes(font).unwrap();
+            let book = Book::from_html("<p>a b</p>", "t").unwrap();
+            let settings = LayoutSettings {
+                font_family: "HayateTestHinted".to_string(),
+                ..Default::default()
+            };
+            let pages = engine
+                .session(book)
+                .unwrap()
+                .layout(&settings)
+                .unwrap()
+                .pages;
+            let glyphs: Vec<_> = pages[0]
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    DisplayItem::Glyph(g) => Some(g.clone()),
+                    _ => None,
+                })
+                .collect();
+            (engine, glyphs)
+        };
+        let (engine, glyphs) = first_glyph(HINTED);
+        let fonts = engine.fonts();
+        let a = glyphs.iter().find(|g| g.ch == 'a').expect("the letter");
+        assert!(fonts.glyph_image(a, 1.0).expect("drawn").is_some());
+        for space in glyphs.iter().filter(|g| g.ch == ' ') {
+            assert_eq!(fonts.glyph_image(space, 1.0), Ok(None));
+        }
+        for scale in [f32::NAN, 0.0, 65.0] {
+            assert_eq!(
+                fonts.glyph_image(a, scale),
+                Err(GlyphError::InvalidScale),
+                "{scale}"
+            );
+        }
+        let mut huge = a.clone();
+        huge.font_size = 1.0e6;
+        assert_eq!(fonts.glyph_image(&huge, 1.0), Err(GlyphError::TooLarge));
+        let mut unknown = a.clone();
+        unknown.font_id = FontId(fontdb::ID::dummy());
+        assert_eq!(
+            fonts.glyph_image(&unknown, 1.0),
+            Err(GlyphError::UnknownFont)
+        );
+        let mut past = a.clone();
+        past.glyph_id = u16::MAX;
+        assert_eq!(fonts.glyph_image(&past, 1.0), Err(GlyphError::Failed));
+
+        // A font whose outlines cannot be read: the letters are there, and
+        // their data is not.
+        let (broken, glyphs) = first_glyph(&with_broken_outlines(HINTED));
+        let a = glyphs.iter().find(|g| g.ch == 'a').expect("the letter");
+        assert_eq!(broken.fonts().glyph_image(a, 1.0), Err(GlyphError::Failed));
+    }
+
+    #[test]
+    fn a_colour_glyph_whose_layers_draw_nothing_is_not_blank() {
+        use crate::display::DisplayItem;
+        use crate::{Book, Engine, LayoutSettings};
+        const COLOR: &[u8] = include_bytes!("../tests/fonts/HayateTestColor.ttf");
+        // Every outline is empty, the layers of the colour glyph among them.
+        let mut engine = Engine::builder().system_fonts(false).build();
+        engine
+            .load_user_font_bytes(&with_table_filled(COLOR, b"loca", 0))
+            .unwrap();
+        let book = Book::from_html("<p>a\u{1F600}</p>", "t").unwrap();
+        let settings = LayoutSettings {
+            font_family: "HayateTestColor".to_string(),
+            ..Default::default()
+        };
+        let pages = engine
+            .session(book)
+            .unwrap()
+            .layout(&settings)
+            .unwrap()
+            .pages;
+        let image = |ch: char| {
+            let glyph = pages[0]
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    DisplayItem::Glyph(g) if g.ch == ch => Some(g),
+                    _ => None,
+                })
+                .expect("the glyph");
+            engine.fonts().glyph_image(glyph, 1.0)
+        };
+        assert_eq!(image('a'), Ok(None));
+        assert_eq!(image('\u{1F600}'), Err(GlyphError::Failed));
+    }
+
+    /// The font with every byte of its `glyf` table set to 0xff.
+    fn with_broken_outlines(font: &[u8]) -> Vec<u8> {
+        with_table_filled(font, b"glyf", 0xff)
+    }
+
+    /// The font with every byte of one of its tables set to `byte`.
+    fn with_table_filled(font: &[u8], tag: &[u8; 4], byte: u8) -> Vec<u8> {
+        let mut font = font.to_vec();
+        let be32 = |b: &[u8]| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
+        let tables = usize::from(u16::from_be_bytes([font[4], font[5]]));
+        for i in 0..tables {
+            let record = 12 + i * 16;
+            if &font[record..record + 4] == tag {
+                let (offset, length) = (be32(&font[record + 8..]), be32(&font[record + 12..]));
+                font[offset..offset + length].fill(byte);
+            }
+        }
+        font
     }
 
     #[test]
@@ -1609,12 +1899,15 @@ mod tests {
             MAX_SCALE * 1.01,
             MIN_SCALE * 0.99,
         ] {
-            assert!(fonts.glyph_image(&glyph, scale).is_none(), "{scale}");
+            assert!(
+                fonts.glyph_image(&glyph, scale).ok().flatten().is_none(),
+                "{scale}"
+            );
         }
         // Nothing was remembered for them.
         assert_eq!(engine.stats().glyph_cache_images, 0);
         for scale in [MIN_SCALE, 0.5, 1.0, 1.25, 1.5, 2.0, 3.0, MAX_SCALE] {
-            if let Some(image) = fonts.glyph_image(&glyph, scale) {
+            if let Some(image) = fonts.glyph_image(&glyph, scale).ok().flatten() {
                 assert_eq!(image.scale(), scale);
             }
         }
@@ -1646,15 +1939,39 @@ mod tests {
         let fonts = engine.fonts();
         let mut small = glyph.clone();
         small.font_size = glyph.font_size / 2.0;
-        let twice = fonts.glyph_image(&small, 2.0).expect("an image");
+        let twice = fonts
+            .glyph_image(&small, 2.0)
+            .ok()
+            .flatten()
+            .expect("an image");
         let after_one = engine.stats().glyph_cache_images;
-        let once = fonts.glyph_image(&glyph, 1.0).expect("an image");
+        let once = fonts
+            .glyph_image(&glyph, 1.0)
+            .ok()
+            .flatten()
+            .expect("an image");
         assert_eq!(engine.stats().glyph_cache_images, after_one, "one entry");
         assert_eq!((twice.scale(), once.scale()), (2.0, 1.0));
         assert_eq!(twice.data(), once.data());
         // and again, from the cache, the scale is the one asked for
-        assert_eq!(fonts.glyph_image(&small, 2.0).unwrap().scale(), 2.0);
-        assert_eq!(fonts.glyph_image(&glyph, 1.0).unwrap().scale(), 1.0);
+        assert_eq!(
+            fonts
+                .glyph_image(&small, 2.0)
+                .ok()
+                .flatten()
+                .unwrap()
+                .scale(),
+            2.0
+        );
+        assert_eq!(
+            fonts
+                .glyph_image(&glyph, 1.0)
+                .ok()
+                .flatten()
+                .unwrap()
+                .scale(),
+            1.0
+        );
     }
 
     /// Drawing the same page at two scales over and over keeps the images of
@@ -1729,12 +2046,12 @@ mod tests {
             .expect("a glyph");
         let fonts = engine.fonts();
         book::fault::arm("glyph");
-        let failed = fonts.glyph_image(&glyph, 1.0);
+        let failed = fonts.glyph_image(&glyph, 1.0).ok().flatten();
         book::fault::disarm();
         assert!(failed.is_none());
         // the failure was not remembered, and the lock still works
         assert_eq!(engine.stats().glyph_cache_images, 0);
-        assert!(fonts.glyph_image(&glyph, 1.0).is_some());
+        assert!(fonts.glyph_image(&glyph, 1.0).ok().flatten().is_some());
     }
 
     #[test]
@@ -1763,7 +2080,7 @@ mod tests {
             .iter()
             .flat_map(|page| &page.items)
             .filter_map(|item| match item {
-                DisplayItem::Glyph(g) => engine.fonts().glyph_image(g, 1.0),
+                DisplayItem::Glyph(g) => engine.fonts().glyph_image(g, 1.0).ok().flatten(),
                 _ => None,
             })
             .count();
@@ -1798,7 +2115,7 @@ mod tests {
         let drawn = std::thread::spawn(move || {
             glyphs
                 .iter()
-                .filter(|g| early.glyph_image(g, 1.0).is_some())
+                .filter(|g| early.glyph_image(g, 1.0).ok().flatten().is_some())
                 .count()
         })
         .join()
@@ -1859,7 +2176,7 @@ mod tests {
             for &weight in tried {
                 let mut g = glyph.clone();
                 g.weight = FontWeight(weight);
-                fonts.glyph_image(&g, 1.0).expect("an image");
+                fonts.glyph_image(&g, 1.0).ok().flatten().expect("an image");
             }
             engine.stats().glyph_cache_images - before
         };
@@ -1873,7 +2190,12 @@ mod tests {
         let draw = |weight: u16| {
             let mut g = glyph.clone();
             g.weight = FontWeight(weight);
-            engine.fonts().glyph_image(&g, 1.0).expect("an image")
+            engine
+                .fonts()
+                .glyph_image(&g, 1.0)
+                .ok()
+                .flatten()
+                .expect("an image")
         };
         assert_ne!(draw(100).data, draw(900).data);
         assert_eq!(draw(900).data, draw(2000).data);
@@ -1895,7 +2217,7 @@ mod tests {
             let at = |size: f32, scale: f32| {
                 let mut g = big.clone();
                 g.font_size = size;
-                fonts.glyph_image(&g, scale)
+                fonts.glyph_image(&g, scale).ok().flatten()
             };
             assert!(at(18.0, 1.0).is_none(), "{family}");
             assert!(at(18.0, 2.0).is_none(), "{family}");
@@ -1964,7 +2286,12 @@ mod tests {
         for (size, scale) in [(18.0, 2.0), (72.0, 2.0)] {
             let mut g = glyph.clone();
             g.font_size = size;
-            assert!(engine.fonts().glyph_image(&g, scale).is_none());
+            assert!(engine
+                .fonts()
+                .glyph_image(&g, scale)
+                .ok()
+                .flatten()
+                .is_none());
         }
         assert_eq!(decoded(), before, "nothing was decoded");
         let mut g = glyph.clone();
@@ -1972,6 +2299,8 @@ mod tests {
         let image = engine
             .fonts()
             .glyph_image(&g, 1.0)
+            .ok()
+            .flatten()
             .expect("at its own size");
         assert_eq!((image.width, image.height), (255, 255));
         assert_eq!(decoded(), before + 1);
@@ -1997,7 +2326,12 @@ mod tests {
         for (size, scale) in [(1.0, 1.0), (1.0, 2.0), (18.0, 2.0)] {
             let mut g = glyph.clone();
             g.font_size = size;
-            assert!(engine.fonts().glyph_image(&g, scale).is_none());
+            assert!(engine
+                .fonts()
+                .glyph_image(&g, scale)
+                .ok()
+                .flatten()
+                .is_none());
         }
         assert_eq!(decoded(), before, "nothing was decoded");
         // The other glyph of the font is an honest one.
@@ -2020,7 +2354,12 @@ mod tests {
             for (size, scale) in [(1.0, 1.0), (18.0, 2.0), (72.0, 2.0)] {
                 let mut g = glyph.clone();
                 g.font_size = size;
-                assert!(engine.fonts().glyph_image(&g, scale).is_none());
+                assert!(engine
+                    .fonts()
+                    .glyph_image(&g, scale)
+                    .ok()
+                    .flatten()
+                    .is_none());
             }
         }
         assert_eq!(decoded(), before, "nothing was decoded");
@@ -2093,7 +2432,12 @@ mod tests {
             let (engine, small) = test_font_glyph(font, family, '\u{1F601}');
             let mut g = small.clone();
             g.font_size = 18.0;
-            let image = engine.fonts().glyph_image(&g, 1.0).expect("drawn");
+            let image = engine
+                .fonts()
+                .glyph_image(&g, 1.0)
+                .ok()
+                .flatten()
+                .expect("drawn");
             assert_eq!(image.kind, GlyphImageKind::Color, "{family}");
             assert_eq!((image.width, image.height), (36, 36), "{family}");
             assert_eq!(image.data().len(), 36 * 36 * 4, "{family}");
@@ -2101,7 +2445,12 @@ mod tests {
         let (engine, exact) = test_font_glyph(BITMAP_FONT, "HayateTestBitmap", '\u{1F602}');
         let mut g = exact.clone();
         g.font_size = 8.0;
-        let image = engine.fonts().glyph_image(&g, 1.0).expect("drawn");
+        let image = engine
+            .fonts()
+            .glyph_image(&g, 1.0)
+            .ok()
+            .flatten()
+            .expect("drawn");
         assert_eq!((image.width, image.height), (8, 8));
     }
 
@@ -2115,7 +2464,12 @@ mod tests {
             let mut g = glyph.clone();
             g.font_size = size;
             g.flags = flags;
-            let image = engine.fonts().glyph_image(&g, 1.0).expect("drawn");
+            let image = engine
+                .fonts()
+                .glyph_image(&g, 1.0)
+                .ok()
+                .flatten()
+                .expect("drawn");
             (
                 image.left,
                 image.top,
@@ -2181,10 +2535,10 @@ mod tests {
         let fonts = engine.fonts();
         let mut g = glyph.clone();
         g.font_id = FontId(fontdb::ID::dummy());
-        assert!(fonts.glyph_image(&g, 1.0).is_none());
+        assert!(fonts.glyph_image(&g, 1.0).ok().flatten().is_none());
         assert!(fonts.lock().render_fonts.is_empty());
         // A face that is there is remembered.
-        assert!(fonts.glyph_image(&glyph, 1.0).is_some());
+        assert!(fonts.glyph_image(&glyph, 1.0).ok().flatten().is_some());
         assert_eq!(fonts.lock().render_fonts.len(), 1);
     }
 
@@ -2201,7 +2555,7 @@ mod tests {
     ) -> Option<(GlyphImage, Vec<[u8; 4]>)> {
         let mut g = glyph.clone();
         g.font_size = size;
-        let image = engine.fonts().glyph_image(&g, 1.0)?;
+        let image = engine.fonts().glyph_image(&g, 1.0).ok().flatten()?;
         let pixels = image.data().as_chunks::<4>().0.to_vec();
         Some((image, pixels))
     }
@@ -2299,6 +2653,8 @@ mod tests {
         let image = engine
             .fonts()
             .glyph_image(&glyph, 1.0)
+            .ok()
+            .flatten()
             .expect("the outline is drawn");
         assert!(image.width > 0 && image.height > 0);
     }
@@ -2405,7 +2761,12 @@ mod tests {
             let mut g = glyph.clone();
             g.font_size = 17.0;
             g.flags = flags;
-            let image = engine.fonts().glyph_image(&g, 1.0).expect("drawn");
+            let image = engine
+                .fonts()
+                .glyph_image(&g, 1.0)
+                .ok()
+                .flatten()
+                .expect("drawn");
             assert_eq!(image.kind, GlyphImageKind::Mask);
             assert!(image.data().iter().any(|&p| p > 0));
             image.data().to_vec()
@@ -2452,7 +2813,12 @@ mod tests {
                     _ => None,
                 })
                 .expect("a glyph");
-            let image = engine.fonts().glyph_image(&glyph, 2.0).expect("drawn");
+            let image = engine
+                .fonts()
+                .glyph_image(&glyph, 2.0)
+                .ok()
+                .flatten()
+                .expect("drawn");
             (image.width, image.height, image.data().to_vec())
         };
         let (a, b) = (image_of("HayateTestCollA"), image_of("HayateTestCollB"));

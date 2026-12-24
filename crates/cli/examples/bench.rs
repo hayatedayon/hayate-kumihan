@@ -3,7 +3,7 @@
 //! Run: cargo run --release --example bench -- sample.epub
 
 use hayate_kumihan::{BookSession, Engine, LayoutSettings};
-use hayate_kumihan_render_tiny_skia::Renderer;
+use hayate_kumihan_render_tiny_skia::{RenderOptions, Renderer};
 use std::time::Instant;
 
 fn rss_mib() -> f64 {
@@ -55,7 +55,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if i == 0 {
             let mut renderer = Renderer::new();
             let t = Instant::now();
-            let pixmap = renderer.render(&pages[0], engine.fonts(), 1.0).unwrap();
+            let pixmap = renderer
+                .render(&pages[0], &RenderOptions::new(1.0))
+                .unwrap()
+                .into_pixmap();
             println!(
                 "render_page0={:.3}s {}x{} rss={:.1}MiB",
                 t.elapsed().as_secs_f64(),

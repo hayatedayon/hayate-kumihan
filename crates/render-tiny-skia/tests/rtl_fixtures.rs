@@ -7,7 +7,7 @@
 mod rtl_books;
 
 use hayate_kumihan::{formats::Format, Engine, LayoutSettings, WritingMode};
-use hayate_kumihan_render_tiny_skia::Renderer;
+use hayate_kumihan_render_tiny_skia::{RenderOptions, Renderer};
 
 #[test]
 fn every_rtl_book_renders_a_page_with_ink() {
@@ -42,8 +42,9 @@ fn every_rtl_book_renders_a_page_with_ink() {
             .first()
             .unwrap_or_else(|| panic!("{}: no page", rtl.name));
         let pixmap = Renderer::new()
-            .render(page, engine.fonts(), 1.0)
-            .unwrap_or_else(|e| panic!("{}: render: {e}", rtl.name));
+            .render(page, &RenderOptions::new(1.0))
+            .unwrap_or_else(|e| panic!("{}: render: {e}", rtl.name))
+            .into_pixmap();
         assert!(pixmap.width() > 0 && pixmap.height() > 0, "{}", rtl.name);
         // 白い紙に、字の分だけ白でない画素がある。
         let inked = pixmap

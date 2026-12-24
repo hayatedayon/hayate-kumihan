@@ -2,8 +2,8 @@
 //!
 //! Coordinates are in page space, origin at the top-left, unit is the
 //! same abstract pixel used by [`crate::LayoutSettings`]. A renderer
-//! (tiny-skia, Slint, wgpu, ...) consumes a [`Page`] plus the
-//! fonts ([`crate::Fonts`]) owned by [`crate::Engine`] and rasterises glyphs.
+//! (tiny-skia, Slint, wgpu, ...) consumes a [`Page`] and rasterises its
+//! glyphs with the page's fonts ([`Page::fonts`]).
 //!
 //! The unit is the CSS pixel, and a page is not tied to a screen's density:
 //! a renderer draws it at a scale (device pixels per page unit) of its own,
@@ -105,6 +105,18 @@ impl Rect {
             width,
             height,
         }
+    }
+
+    // 面積のある重なりがあるか。
+    fn intersects(&self, other: Rect) -> bool {
+        self.width > 0.0
+            && self.height > 0.0
+            && other.width > 0.0
+            && other.height > 0.0
+            && self.x < other.x + other.width
+            && other.x < self.x + self.width
+            && self.y < other.y + other.height
+            && other.y < self.y + self.height
     }
 
     // 左と上の辺は含み、右と下の辺は含まない。
@@ -228,6 +240,23 @@ impl Page {
     /// unspecified: it need not be document order.
     pub fn links(&self) -> &[LinkArea] {
         &self.links
+    }
+
+    /// The fonts the glyphs of this page are looked up in, or `None` for a
+    /// page that was not laid out by a [`BookSession`](crate::BookSession)
+    /// (one made with [`Page::new`]). A renderer passes the glyphs to
+    /// [`Fonts::glyph_image`](crate::Fonts::glyph_image) of these.
+    pub fn fonts(&self) -> Option<&crate::Fonts> {
+        self.lease.as_deref().map(crate::fonts::FontLease::fonts)
+    }
+
+    /// The items whose [`paint_bounds`](DisplayItem::paint_bounds) meet
+    /// `rect`, in painting order. `rect` is in page units; one with no area
+    /// meets nothing.
+    pub fn items_in(&self, rect: Rect) -> impl Iterator<Item = &DisplayItem> {
+        self.items
+            .iter()
+            .filter(move |item| item.paint_bounds().intersects(rect))
     }
 
     /// Page background colour from the theme or CSS, when set. Renderers fill
@@ -2146,6 +2175,60 @@ impl DisplayItem {
             DisplayItem::Rect(r) => r.rect,
             DisplayItem::Image(img) => img.rect,
         }
+    }
+
+    /// The rectangle, in page units, that drawing the item can change: its
+    /// box, what a shadow or a blur spreads past it, and where a `transform`
+    /// takes it. It is wider than what is drawn, never narrower, with one
+    /// exception: for a glyph it takes the cell and one em on each side,
+    /// without reading the font, and a font can hold a glyph that reaches
+    /// farther. A few units are added for the rounding to device pixels at a
+    /// drawing scale of 1 or more.
+    pub fn paint_bounds(&self) -> Rect {
+        // 装置の画素への丸めと、輪郭のぼかし。
+        const ROUNDING: f32 = 4.0;
+        let base = self.bounds();
+        let mut ink = base;
+        if let DisplayItem::Glyph(g) = self {
+            let em = g.font_size;
+            ink = Rect::new(
+                base.x - em,
+                base.y - em,
+                base.width.max(em) + em * 2.0,
+                base.height.max(em) + em * 2.0,
+            );
+        }
+        let effects = self.effects();
+        let dropped = effects.filter.iter().filter_map(|filter| match filter {
+            FilterFn::DropShadow(shadow) => Some(shadow),
+            _ => None,
+        });
+        let mut reach = 0.0f32;
+        for shadow in effects.shadow.iter().chain(dropped) {
+            let offset = shadow.dx.abs().max(shadow.dy.abs());
+            reach = reach.max(offset + 2.0 * (shadow.blur.abs() + shadow.spread.abs()));
+        }
+        for filter in &effects.filter {
+            if let FilterFn::Blur(radius) = filter {
+                reach = reach.max(2.0 * radius.abs());
+            }
+        }
+        let reach = reach + ROUNDING;
+        let (left, top) = (ink.x - reach, ink.y - reach);
+        let (right, bottom) = (ink.x + ink.width + reach, ink.y + ink.height + reach);
+        let (mut x0, mut y0, mut x1, mut y1) = (left, top, right, bottom);
+        if let Some(matrix) = effects.transform {
+            // 変形は、要素の箱の左上を原点にした行列。
+            let matrix = Transform::translate(base.x, base.y)
+                .then(matrix)
+                .then(Transform::translate(-base.x, -base.y));
+            for (x, y) in [(left, top), (right, top), (left, bottom), (right, bottom)] {
+                let (x, y) = matrix.apply(x, y);
+                (x0, y0) = (x0.min(x - ROUNDING), y0.min(y - ROUNDING));
+                (x1, y1) = (x1.max(x + ROUNDING), y1.max(y + ROUNDING));
+            }
+        }
+        Rect::new(x0, y0, x1 - x0, y1 - y0)
     }
 
     /// The decorations of the item (an empty set when it has none).

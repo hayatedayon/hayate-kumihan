@@ -22,10 +22,10 @@
 //!    `hayate-kumihan-render-tiny-skia` crate is a reference renderer. A
 //!    renderer of your own turns each glyph into an image with
 //!    [`Fonts::glyph_image`] (or reads the font file with
-//!    [`Fonts::font_data`]) using the [`Fonts`] of [`BookSession::fonts`] (or [`Engine::fonts`]).
+//!    [`Fonts::font_data`]) using the [`Fonts`] of the page ([`Page::fonts`]).
 //!    The lengths of a page are CSS pixels, whatever the screen is: a screen
 //!    with more pixels draws the same page at a **scale**
-//!    (`Renderer::render(page, fonts, scale)`, [`Fonts::glyph_image`]). The
+//!    (`RenderOptions::new(scale)`, [`Fonts::glyph_image`]). The
 //!    scale is applied when the page is drawn and nowhere else: do not
 //!    multiply the lengths of [`LayoutSettings`] by it, and divide a point of
 //!    the screen by it before you ask the page what is there.
@@ -443,7 +443,7 @@ pub use display::{
 };
 pub use error::{Error, ErrorKind, Result};
 pub use fonts::{
-    FontData, FontEnvironmentKey, FontId, FontWeight, Fonts, GlyphFlags, GlyphImage,
+    FontData, FontEnvironmentKey, FontId, FontWeight, Fonts, GlyphError, GlyphFlags, GlyphImage,
     GlyphImageKind, MAX_SCALE, MIN_SCALE,
 };
 pub use formats::Format;
@@ -1595,9 +1595,9 @@ impl Engine {
         }
     }
 
-    /// The engine's fonts, to hand to a renderer
-    /// (`Renderer::render(page, engine.fonts(), 1.0)`). Clone the result
-    /// to give it to another thread.
+    /// The engine's fonts. A renderer can also take the fonts from the page
+    /// it draws ([`Page::fonts`]). Clone the result to give it to another
+    /// thread.
     pub fn fonts(&self) -> &Fonts {
         &self.fonts
     }

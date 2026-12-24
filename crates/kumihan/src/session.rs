@@ -123,7 +123,7 @@ pub struct BookSession {
     font_aliases: Vec<FontAlias>,
     /// The fonts this book borrows from the engine, given to every page laid
     /// out. `None` for a book that brings no font.
-    lease: Option<Arc<FontLease>>,
+    lease: Arc<FontLease>,
     /// Upper bound on layout worker threads; `0` is automatic.
     max_layout_threads: usize,
     /// 本の字体に、中身が原因で読めない物があった。結果のたびに知らせる。
@@ -208,7 +208,7 @@ impl Engine {
                 book.clone(),
                 self.fonts.clone(),
                 aliases,
-                (!lease.is_empty()).then(|| Arc::new(lease)),
+                Arc::new(lease),
                 self.max_layout_threads,
                 broken_font,
             ))
@@ -221,7 +221,7 @@ impl BookSession {
         book: Arc<Book>,
         fonts: Fonts,
         font_aliases: Vec<FontAlias>,
-        lease: Option<Arc<FontLease>>,
+        lease: Arc<FontLease>,
         max_layout_threads: usize,
         broken_font: bool,
     ) -> Self {
@@ -258,13 +258,13 @@ impl BookSession {
     /// the fonts this book embeds. Opening or closing other books does not change
     /// it. See [`FontEnvironmentKey`].
     pub fn font_environment_key(&self) -> FontEnvironmentKey {
-        let books = self.lease.as_ref().map_or(&[][..], |lease| lease.keys());
+        let books = self.lease.keys();
         self.fonts.environment_key_with(books)
     }
 
-    /// The fonts the pages of this session refer to, to hand to a renderer
-    /// (`Renderer::render(page, session.fonts(), 1.0)`). Clone the result to
-    /// give it to another thread.
+    /// The fonts the pages of this session refer to. A renderer can also take
+    /// them from the page it draws ([`Page::fonts`](crate::Page::fonts)).
+    /// Clone the result to give it to another thread.
     pub fn fonts(&self) -> &Fonts {
         &self.fonts
     }
@@ -273,7 +273,7 @@ impl BookSession {
     fn lent(&self, laid_out: Laid, key: FontEnvironmentKey) -> Layout {
         let mut pages = laid_out.pages;
         for page in &mut pages {
-            page.lease = self.lease.clone();
+            page.lease = Some(Arc::clone(&self.lease));
         }
         let mut warnings = laid_out.warnings;
         warnings.extend(self.font_warning());
@@ -286,7 +286,7 @@ impl BookSession {
 
     fn lent_page(&self, laid_out: LaidPage, key: FontEnvironmentKey) -> PageLayout {
         let mut page = laid_out.page;
-        page.lease = self.lease.clone();
+        page.lease = Some(Arc::clone(&self.lease));
         let mut warnings = laid_out.warnings;
         warnings.extend(self.font_warning());
         PageLayout {
@@ -395,7 +395,7 @@ impl BookSession {
                 "the book has no chapters to lay out",
             ));
         }
-        if !self.fonts.has_fonts(self.lease.is_some()) {
+        if !self.fonts.has_fonts(self.lease.has_book_fonts()) {
             return Err(Error::no_fonts());
         }
         control.check()?;
@@ -741,7 +741,7 @@ impl BookSession {
         settings: &LayoutSettings,
         shared: &layout::RunShared,
     ) -> Result<Laid> {
-        if !self.fonts.has_fonts(self.lease.is_some()) {
+        if !self.fonts.has_fonts(self.lease.has_book_fonts()) {
             return Err(Error::no_fonts());
         }
         if chapter_index >= self.book.chapter_len() {
@@ -1818,7 +1818,7 @@ mod tests {
                 DisplayItem::Glyph(glyph) => Some(glyph),
                 _ => None,
             })
-            .filter(|glyph| fonts.glyph_image(glyph, 1.0).is_some())
+            .filter(|glyph| fonts.glyph_image(glyph, 1.0).ok().flatten().is_some())
             .count()
     }
 
@@ -2205,7 +2205,9 @@ mod tests {
                 .iter()
                 .flat_map(|page| &page.items)
                 .filter_map(|item| match item {
-                    DisplayItem::Glyph(glyph) => Some(fonts.glyph_image(glyph, 1.0).is_some()),
+                    DisplayItem::Glyph(glyph) => {
+                        Some(fonts.glyph_image(glyph, 1.0).ok().flatten().is_some())
+                    }
                     _ => None,
                 })
                 .collect::<Vec<_>>()
@@ -3061,7 +3063,12 @@ mod tests {
                 _ => None,
             })
             .expect("a glyph");
-        assert!(session.fonts().glyph_image(glyph, 1.0).is_some());
+        assert!(session
+            .fonts()
+            .glyph_image(glyph, 1.0)
+            .ok()
+            .flatten()
+            .is_some());
     }
 
     /// `Arc<Book>` を渡すと、同じ本を共有する。
