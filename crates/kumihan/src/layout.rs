@@ -46,6 +46,14 @@ mod generic_families_tests;
 mod han_punctuation_tests;
 #[cfg(test)]
 mod han_weights_tests;
+// 組版（`push_word`）にはまだつないでいないので、テストと fuzz のほかでは呼ぶ所が無い。つないだら
+// この指定は満たされなくなり、警告で知らせる。
+#[cfg_attr(
+    not(any(test, fuzzing)),
+    expect(dead_code, reason = "not wired into the layout yet")
+)]
+#[cfg_attr(fuzzing, allow(dead_code))]
+pub(crate) mod hyphenate;
 mod image_decode;
 #[cfg(test)]
 mod latin_body_tests;
