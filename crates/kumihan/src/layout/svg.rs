@@ -5,7 +5,6 @@ use crate::display::DecodedImage;
 use crate::fonts::FontSystem;
 use crate::FontAlias;
 use fontdb::Family;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 /// The font database SVG `<text>` resolves its fonts from. Without the `svg`
@@ -64,9 +63,9 @@ const MAX_SVG_ENCODED_BYTES: usize = 64 * 1024 * 1024;
 
 /// 章の本文に書かれた `<svg>` の `<image>` が引く、本の中の画像。
 pub(crate) struct SvgBookImages<'a> {
-    /// 本の中の画像（アーカイブの中の名前から、符号化されたままの中身）。引くのはこの表だけで、
+    /// 本の中の画像を、アーカイブの中の名前から引く（符号化されたままの中身）。引くのは本の中だけで、
     /// ファイルのパスとしては開かない。
-    pub(crate) images: &'a HashMap<String, Arc<[u8]>>,
+    pub(crate) images: &'a (dyn Fn(&str) -> Option<Arc<[u8]>> + Send + Sync),
     /// `<svg>` を含む章の、アーカイブの中の名前（相対の参照の基準）。
     pub(crate) chapter_href: &'a str,
 }
@@ -182,7 +181,7 @@ fn parse_svg(
             }
             let source = book_images?;
             let name = crate::book::resolve_inside_book(source.chapter_href, href)?;
-            used.accept(source.images.get(&name)?)
+            used.accept(&(source.images)(&name)?)
         }),
     };
     let empty_db = Arc::new(resvg::usvg::fontdb::Database::new());

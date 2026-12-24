@@ -130,8 +130,8 @@ pub struct BookSession {
 impl std::fmt::Debug for BookSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BookSession")
-            .field("title", &self.book.title)
-            .field("chapters", &self.book.chapters.len())
+            .field("title", &self.book.title())
+            .field("chapters", &self.book.chapter_len())
             .field("max_layout_threads", &self.max_layout_threads)
             .finish_non_exhaustive()
     }
@@ -141,8 +141,8 @@ impl std::fmt::Debug for BookSession {
 /// 言語を持たないと、設定の既定の言語や OS の言語（韓国語の OS なら韓国語の字体）で組まれる。
 fn unavailable_notice(book: &Book) -> Book {
     let mut notice = Book {
-        vertical: book.vertical,
-        page_progression: book.page_progression,
+        vertical: book.is_vertical(),
+        page_progression: book.page_progression(),
         chapters: vec![Chapter {
             href: "unavailable.xhtml".to_string(),
             xhtml: "<html><body><p>この章は表示できません。</p></body></html>".to_string(),
@@ -353,7 +353,7 @@ impl BookSession {
     fn layout_unguarded(&mut self, settings: &LayoutSettings) -> Result<Laid> {
         #[cfg(test)]
         crate::book::fault::check("session_layout");
-        if self.book.chapters.is_empty() {
+        if self.book.chapter_len() == 0 {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
                 "the book has no chapters to lay out",
@@ -364,17 +364,19 @@ impl BookSession {
         }
         let book = Arc::clone(&self.book);
         let linear: Vec<usize> = book
-            .chapters
-            .iter()
-            .enumerate()
-            .filter(|(_, chapter)| settings.non_linear.includes(chapter))
-            .map(|(i, _)| i)
+            .chapter_refs()
+            .filter(|chapter| settings.non_linear.includes_linear(chapter.linear()))
+            .map(|chapter| chapter.index())
             .collect();
         // 本全体で、復号する画像の合計に上限を置く（並列に組む各スレッドも同じ残りを使う）。
         let shared_budget = layout::new_shared_decode_budget();
         let _shared = layout::SharedDecodeGuard::install(shared_budget.clone());
         let threads = layout_thread_count(self.max_layout_threads, linear.len());
-        let work_bytes: usize = linear.iter().map(|&i| book.chapters[i].xhtml.len()).sum();
+        let work_bytes: usize = linear
+            .iter()
+            .filter_map(|&i| book.chapter_ref(i))
+            .map(|chapter| chapter.size_hint())
+            .sum();
         // Automatic mode is conservative: a cold worker pool
         // costs ~0.25s per worker in first-shaping font
         // matching (measured), which only pays off on large
@@ -391,7 +393,7 @@ impl BookSession {
         // 並列に組んだ結果は、そのまま章の順に使う。組み直すのは、worker で落ちた章だけ。
         let mut laid_out =
             if threads > 1 && linear.len() > 1 && work_bytes >= 16 * 1024 && worth_parallel {
-                self.layout_chapters_parallel(&book, settings, &linear, threads, &shared_budget)
+                self.layout_chapters_parallel(&book, settings, &linear, threads, &shared_budget)?
             } else {
                 Vec::new()
             };
@@ -401,7 +403,7 @@ impl BookSession {
             warnings: Vec::new(),
         };
         for (slot, &chapter_index) in linear.iter().enumerate() {
-            let chapter = self.chapter_pages(chapter_index, settings, laid_out[slot].take());
+            let chapter = self.chapter_pages(chapter_index, settings, laid_out[slot].take())?;
             result.pages.extend(chapter.pages);
             result.warnings.extend(chapter.warnings);
         }
@@ -412,12 +414,20 @@ impl BookSession {
     /// slot per requested chapter; `None` means that chapter
     /// failed on a worker and the caller should redo it
     /// serially.
-    /// 欧文の本か（`latin_book`）。
-    fn is_latin(&self, settings: &LayoutSettings) -> bool {
-        crate::latin_book::names_latin(&self.book, settings)
-            && !*self
-                .mostly_cjk
-                .get_or_init(|| crate::latin_book::mostly_cjk(&self.book))
+    /// 欧文の本か（`latin_book`）。本の見本の答えは 1 度だけ求めて覚える。見本を読めなかったときは
+    /// 覚えず、次の呼び出しで読み直す。
+    fn is_latin(&self, settings: &LayoutSettings) -> Result<bool> {
+        if !crate::latin_book::names_latin(&self.book, settings) {
+            return Ok(false);
+        }
+        let mostly_cjk = match self.mostly_cjk.get() {
+            Some(&known) => known,
+            None => {
+                let read = crate::latin_book::mostly_cjk(&self.book)?;
+                *self.mostly_cjk.get_or_init(|| read)
+            }
+        };
+        Ok(!mostly_cjk)
     }
 
     fn layout_chapters_parallel(
@@ -427,9 +437,9 @@ impl BookSession {
         chapters: &[usize],
         threads: usize,
         shared_budget: &Arc<std::sync::atomic::AtomicUsize>,
-    ) -> Vec<Option<layout::LayoutOutcome>> {
+    ) -> Result<Vec<Option<layout::LayoutOutcome>>> {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let latin = self.is_latin(settings);
+        let latin = self.is_latin(settings)?;
         // One lock takes what the pool holds, the generation of the database
         // it was made from, and one copy of the database to build more
         // workers from, so that the workers made here and their generation
@@ -570,10 +580,10 @@ impl BookSession {
             }
         }
         drop(spare);
-        results
+        Ok(results
             .into_iter()
             .map(|cell| cell.into_inner().unwrap_or(None))
-            .collect()
+            .collect())
     }
 
     /// Lay out one chapter only, for lazy display of large
@@ -608,70 +618,92 @@ impl BookSession {
         if !self.fonts.has_fonts(self.lease.is_some()) {
             return Err(Error::no_fonts());
         }
-        if chapter_index >= self.book.chapters.len() {
-            return Err(chapter_out_of_range(
-                chapter_index,
-                self.book.chapters.len(),
-            ));
+        if chapter_index >= self.book.chapter_len() {
+            return Err(chapter_out_of_range(chapter_index, self.book.chapter_len()));
         }
-        Ok(self.chapter_pages(chapter_index, settings, None))
+        self.chapter_pages(chapter_index, settings, None)
     }
 
     /// 1 章のページを返す。`ready` は worker が先に組んだ結果で、あればそのまま使う。
-    /// 無ければここで組む。章の組版が落ちても、その章を代わりの表示にして返す。
+    /// 無ければここで組む。章の組版が落ちても、その章を代わりの表示にして返す。読み直せば読めるかも
+    /// しれない読み取りの失敗は `Err` で返す。
     fn chapter_pages(
         &mut self,
         chapter_index: usize,
         settings: &LayoutSettings,
         ready: Option<layout::LayoutOutcome>,
-    ) -> Laid {
+    ) -> Result<Laid> {
         if let Some(outcome) = ready {
-            return self.finish_chapter(chapter_index, outcome);
+            return self.finish_chapter(chapter_index, settings, outcome);
         }
         // 1 つの章の組版が落ちても、本全体を 0 ページにしない。落ちた章は
         // 「表示できません」の代わりの表示にして、残りの章は組む。
         let book = Arc::clone(&self.book);
-        let laid_out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let latin = self.is_latin(settings);
+        let laid_out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
+            let latin = self.is_latin(settings)?;
             let mut state = self.fonts.lock();
             let state = &mut *state;
-            layout::layout_chapter_of(
+            Ok(layout::layout_chapter_of(
                 &mut state.system,
                 &book,
                 chapter_index,
                 settings,
                 &self.font_aliases,
                 latin,
-            )
+            ))
         }));
         match laid_out {
-            Ok(outcome) => self.finish_chapter(chapter_index, outcome),
+            Ok(outcome) => self.finish_chapter(chapter_index, settings, outcome?),
             Err(payload) => {
                 let message = format!(
                     "layout_chapter {chapter_index}: {}",
                     book::panic_message(payload.as_ref())
                 );
-                let warning = LayoutWarning {
-                    kind: LayoutWarningKind::ChapterFailed,
-                    chapter_index: Some(chapter_index),
-                    message,
-                };
-                Laid {
-                    pages: self.unavailable_chapter_pages(&book, chapter_index, settings),
-                    warnings: vec![warning],
-                }
+                Ok(self.failed_chapter(&book, chapter_index, settings, message))
             }
         }
     }
 
-    /// 組んだ章の結果を `Layout` にする。上限で切れていれば知らせを付ける。
-    fn finish_chapter(&self, chapter_index: usize, outcome: layout::LayoutOutcome) -> Laid {
+    fn failed_chapter(
+        &mut self,
+        book: &Book,
+        chapter_index: usize,
+        settings: &LayoutSettings,
+        message: String,
+    ) -> Laid {
+        let warning = LayoutWarning {
+            kind: LayoutWarningKind::ChapterFailed,
+            chapter_index: Some(chapter_index),
+            message,
+        };
         Laid {
+            pages: self.unavailable_chapter_pages(book, chapter_index, settings),
+            warnings: vec![warning],
+        }
+    }
+
+    /// 組んだ章の結果を `Layout` にする。上限で切れていれば知らせを付ける。章の中身が壊れていて
+    /// 読めなかったときは、組版が落ちた章と同じく代わりの表示にする。ほかの読み取りの失敗は `Err` にする。
+    fn finish_chapter(
+        &mut self,
+        chapter_index: usize,
+        settings: &LayoutSettings,
+        outcome: layout::LayoutOutcome,
+    ) -> Result<Laid> {
+        if let Some(error) = outcome.unreadable {
+            if book::is_retryable_read(&error) {
+                return Err(error);
+            }
+            let message = format!("layout_chapter {chapter_index}: {error}");
+            let book = Arc::clone(&self.book);
+            return Ok(self.failed_chapter(&book, chapter_index, settings, message));
+        }
+        Ok(Laid {
             pages: outcome.pages,
             warnings: cut_warning(chapter_index, outcome.cut)
                 .into_iter()
                 .collect(),
-        }
+        })
     }
 
     /// 組版が落ちた章の代わりに出す、「この章は表示できません」の 1 ページ。
@@ -746,7 +778,7 @@ impl BookSession {
         let mut page = fixed_layout_spread_page(&book, spread, viewport_width, viewport_height);
         let mut warnings = Vec::new();
         for placement in &spread.placements {
-            let Some(fixed) = book.fixed_layout_pages.get(placement.page_index) else {
+            let Some(fixed) = book.fixed_pages().get(placement.page_index) else {
                 continue;
             };
             if fixed.image.is_some() {
@@ -831,7 +863,7 @@ impl BookSession {
         settings: &LayoutSettings,
     ) -> Result<Option<LaidPage>> {
         let book = Arc::clone(&self.book);
-        let Some(fixed) = book.fixed_layout_pages.get(page_index) else {
+        let Some(fixed) = book.fixed_pages().get(page_index) else {
             return Ok(None);
         };
         if !(viewport_width.is_finite() && viewport_width > 0.0)
@@ -895,7 +927,7 @@ impl BookSession {
         let vertical = match settings.writing_mode {
             Some(WritingMode::Vertical) => true,
             Some(WritingMode::Horizontal) => false,
-            None => self.book.vertical,
+            None => self.book.is_vertical(),
         };
         if mode == ScrollMode::Stacked {
             let chapter = self.layout_chapter_unguarded(chapter_index, settings)?;
@@ -987,28 +1019,29 @@ pub(crate) fn register_book_fonts(
     lease: &mut FontLease,
 ) -> Vec<FontAlias> {
     let mut aliases: Vec<FontAlias> = Vec::new();
-    if book.fonts.is_empty() {
+    if book.font_hrefs().next().is_none() {
         return aliases;
     }
     // Fonts that could not be read: tried once for this book.
     let mut unreadable = std::collections::HashSet::new();
     // The key reads every byte of a font, so it is made once per font file of the book.
     let mut keys: std::collections::HashMap<String, FontKey> = std::collections::HashMap::new();
-    for (css_href, css_text) in &book.css_files {
+    for (css_href, css_text) in book.css_files() {
         let sheet = StyleSheet::parse(css_text);
         for face in &sheet.font_faces {
             if face.src.starts_with("data:") || face.src.contains("://") {
                 continue;
             }
             let path = book::resolve_href(css_href, &face.src);
-            let Some(bytes) = book.fonts.get(&path) else {
+            // 読めない字体は、無い字体と同じ扱いにする。
+            let Ok(Some(bytes)) = book.font_bytes(&path) else {
                 continue;
             };
-            let key = *keys.entry(path).or_insert_with_key(|_| font_key(bytes));
+            let key = *keys.entry(path).or_insert_with_key(|_| font_key(&bytes));
             if unreadable.contains(&key) {
                 continue;
             }
-            let Some(font) = register_book_font(fonts, key, bytes, lease) else {
+            let Some(font) = register_book_font(fonts, key, &bytes, lease) else {
                 unreadable.insert(key);
                 continue;
             };
@@ -3332,5 +3365,145 @@ mod tests {
             PaginationCache::from_text(&joined.to_text()).unwrap(),
             joined
         );
+    }
+
+    /// `fault-{name}` で始まる `href` を持つ、12 章の本。`name` はテストごとに違う名前にする。
+    fn faulty_chapters(name: &str) -> Book {
+        let mut book = many_chapters(12);
+        for (i, chapter) in book.chapters.iter_mut().enumerate() {
+            chapter.href = format!("fault-{name}-{i}.xhtml");
+        }
+        book
+    }
+
+    /// 1 章ずつ組む Engine と、並列に組む Engine。
+    fn serial_and_parallel() -> [Engine; 2] {
+        [1, 3].map(|threads| Engine::builder().max_layout_threads(threads).build())
+    }
+
+    fn chapter_texts(layout: &Layout, chapter_index: usize) -> Vec<String> {
+        layout
+            .pages
+            .iter()
+            .filter(|page| page.chapter_index == chapter_index)
+            .map(|page| format!("{page:?}"))
+            .collect()
+    }
+
+    #[test]
+    fn a_broken_chapter_becomes_one_notice_page_and_leaves_the_others() {
+        use crate::book::read_fault::{arm, Part};
+        for (n, engine) in serial_and_parallel().into_iter().enumerate() {
+            for (part, part_name) in [(Part::Xhtml, "xhtml"), (Part::Css, "css")] {
+                let name = format!("broken-{part_name}-{n}");
+                let book = faulty_chapters(&name);
+                let mut session = engine.session(book).unwrap();
+                let clean = session.layout(&settings()).unwrap();
+                // 読み直せる種類でない失敗は、どれも章だけの失敗にする。
+                let kind = if part == Part::Css {
+                    ErrorKind::Unsupported
+                } else {
+                    ErrorKind::Corrupt
+                };
+                let armed = arm(&format!("fault-{name}-1.xhtml"), part, kind);
+                let whole = session.layout(&settings()).unwrap();
+                let one = session.layout_chapter(1, &settings()).unwrap();
+                drop(armed);
+                for layout in [&whole, &one] {
+                    assert_eq!(layout.warnings.len(), 1);
+                    let warning = &layout.warnings[0];
+                    assert_eq!(warning.kind, LayoutWarningKind::ChapterFailed);
+                    assert_eq!(warning.chapter_index, Some(1));
+                    assert!(warning.message.starts_with("layout_chapter 1: "));
+                    assert_eq!(chapter_texts(layout, 1).len(), 1);
+                }
+                assert_eq!(chapter_texts(&whole, 1), chapter_texts(&one, 1));
+                for chapter in (0..12).filter(|&c| c != 1) {
+                    assert_eq!(
+                        chapter_texts(&whole, chapter),
+                        chapter_texts(&clean, chapter)
+                    );
+                }
+                let order: Vec<_> = whole.pages.iter().map(|p| p.chapter_index).collect();
+                assert!(order.windows(2).all(|w| w[0] <= w[1]));
+            }
+        }
+    }
+
+    #[test]
+    fn a_read_that_may_succeed_later_fails_the_whole_call() {
+        use crate::book::read_fault::{arm, Part};
+        for (n, engine) in serial_and_parallel().into_iter().enumerate() {
+            let name = format!("unread-{n}");
+            let mut session = engine.session(faulty_chapters(&name)).unwrap();
+            let clean = format!("{:?}", session.layout(&settings()).unwrap().pages);
+            let armed = arm(&format!("fault-{name}-5.xhtml"), Part::Xhtml, ErrorKind::Io);
+            let whole = session.layout(&settings()).map(drop);
+            let one = session.layout_chapter(5, &settings()).map(drop);
+            let scroll = session
+                .layout_chapter_scroll(5, &settings(), ScrollMode::Flow)
+                .map(drop);
+            drop(armed);
+            for result in [whole, one, scroll] {
+                assert_eq!(result.unwrap_err().kind(), ErrorKind::Io);
+            }
+            let again = session.layout(&settings()).unwrap();
+            assert!(again.warnings.is_empty());
+            assert_eq!(format!("{:?}", again.pages), clean);
+        }
+    }
+
+    /// 章の本文と CSS は 1 度しか読まないので、2 度目の読み取りが失敗する本でも、中身の欠けた章にならない。
+    #[test]
+    fn a_chapter_is_read_once_in_a_layout() {
+        use crate::book::read_fault::{arm_after, Part};
+        for (part, part_name) in [(Part::Xhtml, "xhtml"), (Part::Css, "css")] {
+            let name = format!("once-{part_name}");
+            let engine = Engine::new();
+            let mut session = engine.session(faulty_chapters(&name)).unwrap();
+            let clean = format!(
+                "{:?}",
+                session.layout_chapter(2, &settings()).unwrap().pages
+            );
+            let armed = arm_after(&format!("fault-{name}-2.xhtml"), part, ErrorKind::Io, 1);
+            let layout = session.layout_chapter(2, &settings()).unwrap();
+            let next = session.layout_chapter(2, &settings()).map(drop);
+            drop(armed);
+            assert_eq!(format!("{:?}", layout.pages), clean);
+            assert_eq!(next.unwrap_err().kind(), ErrorKind::Io);
+        }
+    }
+
+    /// 欧文の本かの見本を読めなかったときは、答えを覚えない。組む章が読めても、本文の字体が
+    /// 決まらないので、その呼び出しは失敗にする。
+    #[test]
+    fn a_failed_sample_of_the_book_is_not_remembered() {
+        use crate::book::read_fault::{arm, Part};
+        let mut book = faulty_chapters("sample");
+        book.metadata.language = Some("en".to_string());
+        let engine = Engine::new();
+        let mut session = engine.session(book).unwrap();
+        let armed = arm("fault-sample-0.xhtml", Part::Xhtml, ErrorKind::Io);
+        let error = session.layout_chapter(3, &settings()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Io);
+        assert_eq!(session.mostly_cjk.get(), None);
+        drop(armed);
+        session.layout_chapter(3, &settings()).unwrap();
+        assert_eq!(session.mostly_cjk.get(), Some(&true));
+    }
+
+    #[test]
+    fn an_unreadable_chapter_does_not_share_the_key_of_an_empty_one() {
+        use crate::book::read_fault::{arm, Part};
+        let book = faulty_chapters("keyed");
+        let mut emptied = book.clone();
+        emptied.chapters[2].xhtml = String::new();
+        let readable = crate::cache::book_cache_key(&book);
+        let armed = arm("fault-keyed-2.xhtml", Part::Xhtml, ErrorKind::Io);
+        let unreadable = crate::cache::book_cache_key(&book);
+        drop(armed);
+        assert_ne!(unreadable, readable);
+        assert_ne!(unreadable, crate::cache::book_cache_key(&emptied));
+        assert_eq!(crate::cache::book_cache_key(&book), readable);
     }
 }

@@ -59,10 +59,10 @@ pub fn page_thumbnail_png(
     max_height: u32,
 ) -> Option<Vec<u8>> {
     crate::book::guarded_default(|| {
-        let page = book.fixed_layout_pages.get(page_index)?;
+        let page = book.fixed_pages().get(page_index)?;
         let image = page.image.as_ref()?;
-        let bytes = book.images.get(&image.href)?;
-        image_thumbnail_png(bytes, max_width, max_height)
+        let bytes = book.image_bytes(&image.href).ok()??;
+        image_thumbnail_png(&bytes, max_width, max_height)
     })
 }
 

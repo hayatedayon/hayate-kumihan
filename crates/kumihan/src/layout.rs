@@ -3420,14 +3420,16 @@ fn resolve_image_url(
     } else {
         // Match by full path or basename (CSS url() is relative
         // to the stylesheet; the archive map keys vary).
-        let bytes = book.images.get(url).or_else(|| {
+        let bytes = book.image_bytes(url).ok().flatten().or_else(|| {
             let base = url.rsplit('/').next().unwrap_or(url);
-            book.images
-                .iter()
-                .find(|(k, _)| k.rsplit('/').next() == Some(base))
-                .map(|(_, v)| v)
+            // 同じ末尾の画像が複数あれば、名前の順で最初のもの。
+            let name = book
+                .image_names()
+                .filter(|k| k.rsplit('/').next() == Some(base))
+                .min()?;
+            book.image_bytes(name).ok().flatten()
         });
-        bytes.and_then(|b| decode_image(b, None))
+        bytes.and_then(|b| decode_image(&b, None))
     };
     cache.insert(url.clone(), decoded.clone());
     decoded
@@ -3551,6 +3553,8 @@ pub(crate) enum LayoutCeiling {
 pub(crate) struct LayoutOutcome {
     pub(crate) pages: Vec<Page>,
     pub(crate) cut: Option<LayoutCeiling>,
+    /// 章が読めなかったときの誤り。このときページは無い。
+    pub(crate) unreadable: Option<crate::Error>,
 }
 
 thread_local! {
@@ -5262,9 +5266,8 @@ fn chapter_segments(
                     };
                     let is_svg_markup = matches!(inline, Inline::Svg { .. });
                     let chapter_href = book
-                        .chapters
-                        .get(chapter)
-                        .map(|c| c.href.as_str())
+                        .chapter_ref(chapter)
+                        .map(|c| c.href())
                         .unwrap_or_default();
                     let cache_key = if is_svg_markup {
                         use std::hash::{Hash, Hasher};
@@ -5277,10 +5280,15 @@ fn chapter_segments(
                         src.clone()
                     };
                     if !image_cache.contains_key(&cache_key) {
+                        let stored = if is_svg_markup {
+                            None
+                        } else {
+                            book.image_bytes(src).ok().flatten()
+                        };
                         let bytes: Option<&[u8]> = if is_svg_markup {
                             Some(src.as_bytes())
                         } else {
-                            book.images.get(src).map(|b| &b[..])
+                            stored.as_deref()
                         };
                         let decoded = bytes.and_then(|b| {
                             if cfg!(feature = "svg") && svg_has_text(b) {
@@ -5331,7 +5339,7 @@ fn chapter_segments(
                                     b,
                                     fonts,
                                     &SvgBookImages {
-                                        images: &book.images,
+                                        images: &|name| book.image_bytes(name).ok().flatten(),
                                         chapter_href,
                                     },
                                 )
@@ -8679,16 +8687,33 @@ pub(crate) fn layout_chapter_of(
     font_aliases: &[FontAlias],
     latin: bool,
 ) -> LayoutOutcome {
-    if chapter_index >= book.chapters.len() {
+    let Some(chapter) = book.chapter_ref(chapter_index) else {
         return LayoutOutcome::default();
-    }
+    };
+    // 章の本文と CSS はここで 1 度だけ読み、内側には読めた値を渡す。読めない章は組まずに、誤りを返す。
+    let text = match chapter.xhtml().and_then(|xhtml| {
+        Ok(ChapterText {
+            index: chapter_index,
+            href: chapter.href(),
+            xhtml,
+            css: chapter.css()?,
+        })
+    }) {
+        Ok(text) => text,
+        Err(error) => {
+            return LayoutOutcome {
+                unreadable: Some(error),
+                ..LayoutOutcome::default()
+            }
+        }
+    };
     #[cfg(test)]
     TEST_CHAPTER_COUNTER.with(|c| {
         if let Some(counter) = c.borrow().as_ref() {
             counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     });
-    layout_chapters(fs, book, settings, font_aliases, &[chapter_index], latin)
+    layout_chapters(fs, book, settings, font_aliases, &[text], latin)
 }
 
 /// Adjusted settings for asymmetric margins, or `None` when
@@ -8824,12 +8849,21 @@ fn block_box_items(
     rects
 }
 
+/// 読み終えた 1 章の本文と CSS。
+struct ChapterText<'a> {
+    index: usize,
+    href: &'a str,
+    xhtml: &'a str,
+    /// 章が自分で読むシート。`None` は本全体の CSS で組む。
+    css: Option<std::borrow::Cow<'a, str>>,
+}
+
 fn layout_chapters(
     fs: &mut FontSystem,
     book: &Book,
     settings: &LayoutSettings,
     font_aliases: &[FontAlias],
-    range: &[usize],
+    range: &[ChapterText],
     latin: bool,
 ) -> LayoutOutcome {
     let _budget = DecodeBudgetGuard::per_chapter();
@@ -8843,7 +8877,11 @@ fn layout_chapters(
         page.sort_by_paint_order();
     }
     let cut = CUT.with(|c| c.take());
-    LayoutOutcome { pages, cut }
+    LayoutOutcome {
+        pages,
+        cut,
+        unreadable: None,
+    }
 }
 
 /// 章の本文の字数のおおよそ。`<` から `>` までの印を数えない。字形を増やす余地を決めるだけに使うので、
@@ -8868,7 +8906,7 @@ fn layout_chapters_inner(
     book: &Book,
     settings: &LayoutSettings,
     font_aliases: &[FontAlias],
-    range: &[usize],
+    range: &[ChapterText],
     apply_page_margins: bool,
     parsed_css: Option<StyleSheet>,
     latin: bool,
@@ -8876,7 +8914,7 @@ fn layout_chapters_inner(
     let vertical = match settings.writing_mode {
         Some(WritingMode::Vertical) => true,
         Some(WritingMode::Horizontal) => false,
-        None => book.vertical,
+        None => book.is_vertical(),
     };
     let mut parsed_css = parsed_css;
     // Per-side margins / gutter / max line length: typeset in
@@ -8892,7 +8930,7 @@ fn layout_chapters_inner(
         && settings.margin_bottom.is_none()
         && settings.margin_left.is_none()
     {
-        let sheet = parsed_css.get_or_insert_with(|| StyleSheet::parse(&book.css));
+        let sheet = parsed_css.get_or_insert_with(|| StyleSheet::parse(book.book_css()));
         let ctx = ResolveContext {
             root_font_size: settings.font_size,
             rem_font_size: settings.font_size,
@@ -8949,7 +8987,7 @@ fn layout_chapters_inner(
     #[cfg(test)]
     crate::book::fault::check("layout");
     debug_rss("layout start");
-    let css = parsed_css.unwrap_or_else(|| StyleSheet::parse(&book.css));
+    let css = parsed_css.unwrap_or_else(|| StyleSheet::parse(book.book_css()));
     debug_rss("css parsed");
     let resolve_ctx = ResolveContext {
         root_font_size: settings.font_size,
@@ -8986,11 +9024,13 @@ fn layout_chapters_inner(
     // 字形を増やす余地は、組む章の大きさに比例させる。章の結果は、章の中身と設定と字体だけで決まる。
     let chapter_chars: usize = range
         .iter()
-        .filter_map(|&i| book.chapters.get(i))
-        .map(|c| text_chars(&c.xhtml))
+        .map(|c| text_chars(c.xhtml))
         .fold(0, usize::saturating_add);
     // 漢字の代わりの字体は、本の言語、設定の既定の言語、OS の言語の順で決める。
-    let han = book.metadata.han_form().or_else(|| settings.default_han());
+    let han = book
+        .metadata()
+        .han_form()
+        .or_else(|| settings.default_han());
     let mut shaper = Shaper::new(fs)
         .with_own_fonts(font_aliases)
         .with_han(han)
@@ -9008,26 +9048,22 @@ fn layout_chapters_inner(
     let mut chapter_sheets: HashMap<usize, std::sync::Arc<StyleSheet>> = HashMap::new();
     // 組版する章のアンカーはブロック解析と同時に得ておき、章内リンクの解決で再利用する。
     let mut anchors_cache: HashMap<usize, HashMap<String, usize>> = HashMap::new();
-    for (n, &i) in range.iter().enumerate() {
-        let chapter = &book.chapters[i];
+    for (n, chapter) in range.iter().enumerate() {
+        let i = chapter.index;
         if n > 0 {
             segments.push(Segment::PageBreak(None));
         }
-        let chapter_sheet = book
-            .chapter_css
-            .get(i)
-            .and_then(|o| o.as_ref())
-            .map(|text| {
-                chapter_sheets
-                    .entry(i)
-                    .or_insert_with(|| std::sync::Arc::new(StyleSheet::parse(text)))
-                    .clone()
-            });
+        let chapter_sheet = chapter.css.as_deref().map(|text| {
+            chapter_sheets
+                .entry(i)
+                .or_insert_with(|| std::sync::Arc::new(StyleSheet::parse(text)))
+                .clone()
+        });
         let active_sheet = chapter_sheet.as_deref().unwrap_or(&css);
         debug_rss("before parse_blocks");
         let (blocks, elems, chapter_anchors) = crate::html::parse_blocks_for_layout(
-            &chapter.xhtml,
-            &chapter.href,
+            chapter.xhtml,
+            chapter.href,
             active_sheet.selector_relations(),
         );
         anchors_cache.insert(i, chapter_anchors);
@@ -9078,7 +9114,7 @@ fn layout_chapters_inner(
         height: settings.page_height,
         items: Vec::new(),
         links: Vec::new(),
-        chapter_index: range.first().copied().unwrap_or(0),
+        chapter_index: range.first().map_or(0, |chapter| chapter.index),
         char_start: CharOffset::new(0),
         char_end: CharOffset::new(0),
         vertical,
@@ -10981,9 +11017,9 @@ fn layout_chapters_inner(
 
     // Resolve in-book link targets to chapter + char offset.
     if pages.iter().any(|p| !p.links.is_empty()) {
-        let mut href_to_chapter: HashMap<&str, usize> = HashMap::with_capacity(book.chapters.len());
-        for (ci, c) in book.chapters.iter().enumerate() {
-            href_to_chapter.entry(c.href.as_str()).or_insert(ci);
+        let mut href_to_chapter: HashMap<&str, usize> = HashMap::with_capacity(book.chapter_len());
+        for c in book.chapter_refs() {
+            href_to_chapter.entry(c.href()).or_insert(c.index());
         }
         for page in &mut pages {
             for link in &mut page.links {
@@ -10997,10 +11033,13 @@ fn layout_chapters_inner(
                         Some(frag) => anchors_cache
                             .entry(ci)
                             .or_insert_with(|| {
-                                crate::html::parse_chapter_anchors(
-                                    &book.chapters[ci].xhtml,
-                                    &book.chapters[ci].href,
-                                )
+                                let chapter = book.chapter_ref(ci);
+                                chapter
+                                    .and_then(|c| Some((c.xhtml().ok()?, c.href())))
+                                    .map(|(xhtml, href)| {
+                                        crate::html::parse_chapter_anchors(xhtml, href)
+                                    })
+                                    .unwrap_or_default()
                             })
                             .get(frag)
                             .copied()
@@ -11371,8 +11410,9 @@ mod security_tests {
         markup: &str,
         images: &HashMap<String, Arc<[u8]>>,
     ) -> Option<Arc<DecodedImage>> {
+        let lookup = |name: &str| images.get(name).cloned();
         let source = SvgBookImages {
-            images,
+            images: &lookup,
             chapter_href: "OEBPS/text/c.xhtml",
         };
         decode_inline_svg(markup.as_bytes(), None, &source).map(|h| h.decode().unwrap())
@@ -11707,6 +11747,22 @@ mod security_tests {
         svg.push_str(&"<rect width=\"1\" height=\"1\"/>".repeat(MAX_SVG_ELEMENTS + 1));
         svg.push_str("</svg>");
         assert!(decode_image(svg.as_bytes(), None).is_none());
+    }
+
+    /// 末尾の名前が同じ画像が複数あっても、実行ごとに違う画像にならない。
+    #[test]
+    fn an_image_found_by_its_last_name_is_the_first_one_by_name() {
+        let mut book = Book::default();
+        for width in 1..=8u32 {
+            let img = image::RgbaImage::from_pixel(width, 1, image::Rgba([0, 0, 0, 255]));
+            let mut png = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            book.images
+                .insert(format!("dir{width}/mark.png"), png.into());
+        }
+        let found = resolve_image_url("mark.png", &book, &mut HashMap::new()).unwrap();
+        assert_eq!(found.decode().unwrap().width, 1);
     }
 
     #[test]

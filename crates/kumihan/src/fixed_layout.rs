@@ -79,9 +79,9 @@ impl Default for FixedSpreadOptions {
 /// (the book's own pairing wins then) and at least one pair
 /// exists to re-pair.
 pub fn can_shift_fixed_spread(book: &Book) -> bool {
-    book.fixed_layout_pages.len() >= 2
+    book.fixed_pages().len() >= 2
         && book
-            .fixed_layout_pages
+            .fixed_pages()
             .iter()
             .all(|page| page.page_spread.is_none())
 }
@@ -91,13 +91,13 @@ pub fn can_shift_fixed_spread(book: &Book) -> bool {
 /// chapter is a fixed-layout page, so the display does not
 /// change shape mid-book. Comics (no text chapters) qualify.
 pub fn can_choose_fixed_view(book: &Book) -> bool {
-    if book.fixed_layout_pages.is_empty() {
+    if book.fixed_pages().is_empty() {
         return false;
     }
-    book.chapters.iter().enumerate().all(|(index, _)| {
-        book.fixed_layout_pages
+    book.chapter_refs().all(|chapter| {
+        book.fixed_pages()
             .iter()
-            .any(|page| page.chapter_index == Some(index))
+            .any(|page| page.chapter_index == Some(chapter.index()))
     })
 }
 
@@ -150,7 +150,7 @@ pub fn should_show_spread(
     if !user_spread {
         return false;
     }
-    match book.rendition.spread.as_deref() {
+    match book.rendition().spread.as_deref() {
         Some("none") => false,
         Some("both") => container_width > thresholds.both,
         Some("landscape") => landscape && container_width > thresholds.landscape,
@@ -199,7 +199,7 @@ pub fn fixed_layout_spreads_with_options(
     options: &FixedSpreadOptions,
 ) -> Vec<FixedSpread> {
     use crate::book::PageSpreadSide;
-    let pages = &book.fixed_layout_pages;
+    let pages = book.fixed_pages();
     if pages.is_empty()
         || !viewport_width.is_finite()
         || !viewport_height.is_finite()
@@ -334,7 +334,7 @@ pub fn fixed_layout_width_placement(
     viewport_width: f32,
     zoom: f32,
 ) -> Option<FixedPagePlacement> {
-    let page = book.fixed_layout_pages.get(page_index)?;
+    let page = book.fixed_pages().get(page_index)?;
     if !viewport_width.is_finite() || viewport_width <= 0.0 {
         return None;
     }
@@ -367,7 +367,7 @@ pub fn fixed_layout_scroll_placements(
     zoom: f32,
 ) -> Vec<FixedPagePlacement> {
     let mut y = 0.0f32;
-    (0..book.fixed_layout_pages.len())
+    (0..book.fixed_pages().len())
         .filter_map(|index| {
             let mut placement = fixed_layout_width_placement(book, index, viewport_width, zoom)?;
             placement.y = y;
@@ -455,7 +455,7 @@ pub fn fixed_layout_spread_page(
                 {
                     continue;
                 }
-                let Some(page) = book.fixed_layout_pages.get(placement.page_index) else {
+                let Some(page) = book.fixed_pages().get(placement.page_index) else {
                     continue;
                 };
                 let Some(image) = &page.image else {
@@ -495,7 +495,7 @@ pub fn fixed_layout_spread_page(
             let chapter_index = spread
                 .placements
                 .iter()
-                .filter_map(|p| book.fixed_layout_pages.get(p.page_index))
+                .filter_map(|p| book.fixed_pages().get(p.page_index))
                 .find_map(|page| page.chapter_index)
                 .unwrap_or(0);
             Page {
@@ -506,7 +506,7 @@ pub fn fixed_layout_spread_page(
                 chapter_index,
                 char_start: CharOffset::new(0),
                 char_end: CharOffset::new(0),
-                vertical: book.vertical,
+                vertical: book.is_vertical(),
                 background: None,
                 lease: None,
             }
@@ -573,7 +573,7 @@ pub fn fixed_layout_single_page(
     viewport_height: f32,
 ) -> Option<Page> {
     crate::book::guarded_default(|| {
-        let page = book.fixed_layout_pages.get(page_index)?;
+        let page = book.fixed_pages().get(page_index)?;
         if sane_viewport(viewport_width) <= 0.0 || sane_viewport(viewport_height) <= 0.0 {
             return None;
         }
@@ -613,13 +613,14 @@ fn sane_viewport(value: f32) -> f32 {
 /// chapter carrying it as an `<img>`; empty otherwise (image
 /// spine items, CBZ/PDF/KFX pages have no alt source).
 fn fixed_page_image_alt(book: &Book, page: &FixedLayoutPage, href: &str) -> String {
-    let Some(chapter) = page
-        .chapter_index
-        .and_then(|index| book.chapters.get(index))
-    else {
+    let Some(chapter) = page.chapter_index.and_then(|index| book.chapter_ref(index)) else {
         return String::new();
     };
-    let parsed = parse_chapter_without_relations(&chapter.xhtml, &chapter.href);
+    // 読めない章は、代わりの文を持たない。
+    let Ok(xhtml) = chapter.xhtml() else {
+        return String::new();
+    };
+    let parsed = parse_chapter_without_relations(xhtml, chapter.href());
     for block in &parsed.blocks {
         for inline in &block.inlines {
             if let Inline::Image { src, alt, .. } = inline {
