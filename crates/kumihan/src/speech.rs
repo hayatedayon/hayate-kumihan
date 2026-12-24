@@ -24,7 +24,7 @@ use std::ops::Range;
 
 use crate::assist::ruby_reading_of;
 use crate::book::{Book, NonLinear};
-use crate::html::parse_chapter_without_relations;
+use crate::html::{parse_chapter_without_relations, Block};
 use crate::{BookPosition, ChapterRange, CharOffset, TextRange};
 
 /// How the readings of ruby are used.
@@ -460,8 +460,8 @@ fn read_chapter(
         parsed
             .blocks
             .iter()
-            .flat_map(|block| &block.inlines)
-            .filter_map(ruby_reading_of)
+            .flat_map(Block::inline_ranges)
+            .filter_map(|(inline, range)| ruby_reading_of(inline, range))
             // 傍点の記号だけの読み（「・」「﹅」「ヽ」など）は読み上げられないので、基底の字を読む。
             .filter(|ruby| {
                 ruby.reading

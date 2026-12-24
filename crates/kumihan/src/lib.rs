@@ -145,6 +145,8 @@ pub mod assist;
 mod attribute_tests;
 #[cfg(test)]
 mod blank_line_tests;
+#[cfg(test)]
+mod blank_range_tests;
 pub mod book;
 #[cfg(test)]
 mod break_style_tests;
@@ -172,6 +174,8 @@ mod font_order;
 mod font_size_tests;
 pub mod fonts;
 pub mod formats;
+#[cfg(test)]
+mod glyph_position_tests;
 #[cfg(test)]
 mod heading_break_tests;
 mod html;

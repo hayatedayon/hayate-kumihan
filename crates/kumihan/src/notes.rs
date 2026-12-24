@@ -245,8 +245,8 @@ fn typed_notes(chapter_index: usize, parsed: &ParsedChapter) -> TypedNotes {
         }
     };
     for block in &parsed.blocks {
-        let mark = is_mark_block(&parsed.elems, block);
-        for inline in &block.inlines {
+        // 空白だけの段落は範囲が空で、罫は字を持たないので、どちらも長さ 0 の印になる。
+        for (inline, range) in block.inline_ranges() {
             let ctx = match inline {
                 Inline::Text { ctx, .. }
                 | Inline::Ruby { ctx, .. }
@@ -257,8 +257,7 @@ fn typed_notes(chapter_index: usize, parsed: &ParsedChapter) -> TypedNotes {
                 // 改行は要素を持たないので、注の区切りにしない。
                 Inline::Break { .. } => continue,
             };
-            let start = inline.char_offset();
-            let end = start + if mark { 0 } else { inline.char_len() };
+            let (start, end) = (range.start.get(), range.end.get());
             match (inline_note(&parsed.elems, ctx), &mut open) {
                 (Some(key), Some((open_key, _, open_end, picture))) if key == *open_key => {
                     *open_end = (*open_end).max(end);
@@ -594,9 +593,8 @@ impl ChapterBlocks {
             }
             let start = block.inlines.first()?.char_offset();
             let end = block
-                .inlines
-                .iter()
-                .map(|inline| inline.char_offset() + inline.char_len())
+                .inline_ranges()
+                .map(|(_, range)| range.end.get())
                 .max()
                 .unwrap_or(start);
             blocks.push(narrow(i));
@@ -844,7 +842,8 @@ fn raw_references(book: &Book, parsed: &[ParsedChapter]) -> Vec<NoteReference> {
     let mut refs: Vec<NoteReference> = Vec::new();
     for (ci, chapter) in parsed.iter().enumerate() {
         for block in &chapter.blocks {
-            for inline in &block.inlines {
+            let before_block = refs.len();
+            for (inline, range) in block.inline_ranges() {
                 let (label, ctx) = match inline {
                     Inline::Text { text, ctx, .. } => (text.clone(), ctx),
                     Inline::Ruby { base, ctx, .. } => (base.clone(), ctx),
@@ -862,15 +861,16 @@ fn raw_references(book: &Book, parsed: &[ParsedChapter]) -> Vec<NoteReference> {
                 if !typed && !heuristic {
                     continue;
                 }
-                let start = inline.char_offset();
-                let end = start + inline.char_len();
                 // Merge a label split across inlines of one link.
+                let in_block = refs.len() > before_block;
                 if let Some(last) = refs.last_mut() {
+                    // 前の段落の空の範囲は、同じ位置から始まる次の参照とまとめない。
                     if last.chapter_index == ci
                         && last.href == *href
-                        && last.char_end == CharOffset::new(start)
+                        && last.char_end == range.start
+                        && (in_block || last.char_start < last.char_end)
                     {
-                        last.char_end = CharOffset::new(end);
+                        last.char_end = range.end;
                         last.label.push_str(&label);
                         continue;
                     }
@@ -881,8 +881,8 @@ fn raw_references(book: &Book, parsed: &[ParsedChapter]) -> Vec<NoteReference> {
                 let (target_chapter, target_offset) = resolve_target(&chapters, parsed, href);
                 refs.push(NoteReference {
                     chapter_index: ci,
-                    char_start: CharOffset::new(start),
-                    char_end: CharOffset::new(end),
+                    char_start: range.start,
+                    char_end: range.end,
                     label,
                     href: href.clone(),
                     target_chapter,
@@ -936,7 +936,7 @@ pub fn note_references(book: &Book) -> Vec<NoteReference> {
         // Plain links whose target is a note body.
         for (ci, chapter) in parsed.iter().enumerate() {
             for block in &chapter.blocks {
-                for inline in &block.inlines {
+                for (inline, range) in block.inline_ranges() {
                     let (label, ctx) = match inline {
                         Inline::Text { text, ctx, .. } => (text.clone(), ctx),
                         Inline::Ruby { base, ctx, .. } => (base.clone(), ctx),
@@ -946,7 +946,7 @@ pub fn note_references(book: &Book) -> Vec<NoteReference> {
                     if ctx.has_epub_type(&chapter.elems, "noteref") {
                         continue;
                     }
-                    let start = inline.char_offset();
+                    let start = range.start.get();
                     #[cfg(test)]
                     count_work(1);
                     if placed.contains(&(ci, start)) {
@@ -964,7 +964,7 @@ pub fn note_references(book: &Book) -> Vec<NoteReference> {
                     refs.push(NoteReference {
                         chapter_index: ci,
                         char_start: CharOffset::new(start),
-                        char_end: CharOffset::new(start + inline.char_len()),
+                        char_end: range.end,
                         label,
                         href: href.clone(),
                         target_chapter,

@@ -729,3 +729,22 @@ fn a_note_of_only_a_picture_answers_a_target_in_a_block_with_no_text_once() {
         assert_one_note(&target, "");
     }
 }
+
+#[test]
+fn a_link_in_a_paragraph_of_only_blanks_covers_no_chars() {
+    let typed = "<p><a epub:type=\"noteref\" href=\"c0.xhtml#n\">&#x3000;</a></p>";
+    let plain = "<p><a href=\"c0.xhtml#n\">&#x3000;</a></p>";
+    let note = "<aside epub:type=\"footnote\" id=\"n\"><p>注</p></aside>";
+    for link in [typed, plain] {
+        let refs = note_references(&book(vec![format!("<p>あ</p>{link}<p>い</p>{note}")]));
+        let ranges: Vec<_> = refs
+            .iter()
+            .map(|r| (r.char_start.get(), r.char_end.get()))
+            .collect();
+        assert_eq!(ranges, [(2, 2)], "{link}");
+    }
+    // 空白だけの段落の参照は、次の段落の同じ行き先の参照とまとめない。
+    let refs = note_references(&book(vec![format!("{typed}<p>{NOTEREF}</p>{note}")]));
+    let labels: Vec<_> = refs.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(labels, ["\u{3000}", "1"]);
+}

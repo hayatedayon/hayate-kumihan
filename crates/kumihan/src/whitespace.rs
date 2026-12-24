@@ -5,19 +5,41 @@
 //! CSS Text 3 の決まり（4.1.1 の空白の処理、4.1.2 の segment break の変換）どおりに、
 //! 改行を空白に直すか、取り除くかを決める。
 //!
-//! 文字位置の数え方は変えない。呼び手（`layout.rs`）が字形に付ける `char_offset` は、
-//! 以前と同じく、改行と、通常の組みでのタブを数えない位置である。
-//! そのため、ここで足す空白は位置を持たない字（`synth_tail`）として返し、
+//! [`Run::offset`] は、本文（`plain_text`）の字の位置と同じ数え方で、改行・CR・タブを数えない。
+//! 改行やタブから足した空白は本文の字を持たないので、[`Run::no_pos`] に並べて返し、
 //! 取り除いた字の分は次の [`Run`] の `offset` の隙間として残す。
 
 /// 呼び手が 1 度に組む、位置の続く文字列。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Run {
     pub text: String,
-    /// 本文の先頭からの位置（呼び手の `char_offset` に足す）。
+    /// この本文の先頭から数えた、`text` の 1 字目の位置（呼び手の `char_offset` に足す）。
     pub offset: usize,
-    /// `text` の最後の字が、改行やタブから足した空白で、位置を持たない（字形の `char_len` を 0 にする）。
-    pub synth_tail: bool,
+    /// `text` の字のうち、改行やタブから足した空白の番号（字の順、小さい方から）。
+    /// 本文の字を持たないので、字形の長さを 0 にする。
+    pub no_pos: NoPos,
+}
+
+/// [`Run::no_pos`] の並び。多くの `Run` は空で、`pre` の長い段落は行の数だけ `Run` を作るので、
+/// 空のときに場所を取らない形（`Vec` は 24 バイト、これは 8 バイト）にする。
+#[derive(Debug, Default, PartialEq, Eq)]
+#[expect(clippy::box_collection, reason = "空のときの大きさを小さくするため")]
+pub(crate) struct NoPos(Option<Box<Vec<usize>>>);
+
+impl NoPos {
+    pub fn push(&mut self, index: usize) {
+        self.0.get_or_insert_default().push(index);
+    }
+
+    pub fn as_slice(&self) -> &[usize] {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+}
+
+impl From<Vec<usize>> for NoPos {
+    fn from(indices: Vec<usize>) -> NoPos {
+        NoPos((!indices.is_empty()).then(|| Box::new(indices)))
+    }
 }
 
 /// 続く本文に引き継ぐ状態。
@@ -64,7 +86,7 @@ enum Unit {
 
 /// 続いた空白と改行を、CSS Text 3 の決まりで処理する。
 ///
-/// `tab_width` は `pre-line` のタブが位置の数え方で占める字数（以前の数え方のまま）。
+/// `tab_width` は `pre-line` のタブが [`Run`] の区切り方で占める字数（本文の位置には数えない）。
 pub(crate) fn process(
     text: &str,
     mode: Mode,
@@ -83,11 +105,20 @@ pub(crate) fn process(
         }
     };
 
+    // 本文の位置として数える字（改行・CR・タブは数えない）。
+    let counts = |u: &Unit| {
+        !matches!(
+            u,
+            Unit::Space { tab: true } | Unit::Break | Unit::Char('\r')
+        )
+    };
+
     let mut runs: Vec<Run> = Vec::new();
-    let mut cur: Option<Run> = None;
+    let mut cur: Option<Open> = None;
     // 実際の字を続けて載せられる位置（現在の `cur` の次の字の位置）。
     let mut expected = 0usize;
     let mut off = 0usize;
+    let mut plain = 0usize;
     let mut at_space = carry.at_space;
     let mut prev = carry.prev;
 
@@ -95,8 +126,9 @@ pub(crate) fn process(
     while i < units.len() {
         match units[i] {
             Unit::Char(c) => {
-                push_real(&mut runs, &mut cur, &mut expected, off, c);
+                push_real(&mut runs, &mut cur, &mut expected, (off, plain), c);
                 off += 1;
+                plain += usize::from(counts(&units[i]));
                 at_space = false;
                 prev = Some(c);
                 i += 1;
@@ -121,9 +153,10 @@ pub(crate) fn process(
                     // 改行は残し、周りの空白は消す。
                     for u in group {
                         if matches!(u, Unit::Break) {
-                            push_real(&mut runs, &mut cur, &mut expected, off, '\n');
+                            push_real(&mut runs, &mut cur, &mut expected, (off, plain), '\n');
                         }
                         off += width(u);
+                        plain += usize::from(counts(u));
                     }
                     at_space = true;
                     prev = Some('\n');
@@ -134,9 +167,10 @@ pub(crate) fn process(
                         && !at_space;
                     for u in group {
                         off += width(u);
+                        plain += usize::from(counts(u));
                     }
                     if keep {
-                        push_synth(&mut runs, &mut cur, off);
+                        push_synth(&mut runs, &mut cur, plain);
                         at_space = true;
                         prev = Some(' ');
                     }
@@ -148,25 +182,43 @@ pub(crate) fn process(
                         .or(Some(0));
                     for (k, u) in group.iter().enumerate() {
                         if Some(k) == survivor && !at_space {
-                            if matches!(u, Unit::Space { tab: false })
-                                || (matches!(u, Unit::Space { tab: true }) && mode == Mode::PreLine)
-                            {
-                                push_real(&mut runs, &mut cur, &mut expected, off, ' ');
-                            } else {
-                                // 通常の組みのタブは位置を持たない。
-                                push_synth(&mut runs, &mut cur, off);
+                            match u {
+                                Unit::Space { tab: false } => {
+                                    push_real(
+                                        &mut runs,
+                                        &mut cur,
+                                        &mut expected,
+                                        (off, plain),
+                                        ' ',
+                                    );
+                                }
+                                // タブは本文の字ではないので、位置を持たない。
+                                _ if mode == Mode::PreLine => {
+                                    push_real(
+                                        &mut runs,
+                                        &mut cur,
+                                        &mut expected,
+                                        (off, plain),
+                                        ' ',
+                                    );
+                                    if let Some(open) = cur.as_mut() {
+                                        open.run.no_pos.push(open.chars - 1);
+                                    }
+                                }
+                                _ => push_synth(&mut runs, &mut cur, plain),
                             }
                             at_space = true;
                             prev = Some(' ');
                         }
                         off += width(u);
+                        plain += usize::from(counts(u));
                     }
                 }
             }
         }
     }
-    if let Some(run) = cur.take() {
-        runs.push(run);
+    if let Some(open) = cur.take() {
+        runs.push(open.run);
     }
     *carry = Carry { at_space, prev };
     runs
@@ -193,37 +245,51 @@ fn tokenize(text: &str, mode: Mode) -> Vec<Unit> {
     units
 }
 
+/// 組み立てている途中の [`Run`] と、その `text` の字数（字を足すたびに数え直さないため）。
+struct Open {
+    run: Run,
+    chars: usize,
+}
+
+impl Open {
+    fn new(offset: usize) -> Open {
+        Open {
+            run: Run {
+                text: String::new(),
+                offset,
+                no_pos: NoPos::default(),
+            },
+            chars: 0,
+        }
+    }
+
+    fn push(&mut self, c: char) {
+        self.run.text.push(c);
+        self.chars += 1;
+    }
+}
+
 /// 本文の字を `cur` の続きに足す。位置が続かないときは、新しい [`Run`] を始める。
 fn push_real(
     runs: &mut Vec<Run>,
-    cur: &mut Option<Run>,
+    cur: &mut Option<Open>,
     expected: &mut usize,
-    off: usize,
+    (off, plain): (usize, usize),
     c: char,
 ) {
     if cur.is_some() && *expected != off {
-        runs.extend(cur.take());
+        runs.extend(cur.take().map(|open| open.run));
     }
-    cur.get_or_insert_with(|| Run {
-        text: String::new(),
-        offset: off,
-        synth_tail: false,
-    })
-    .text
-    .push(c);
+    cur.get_or_insert_with(|| Open::new(plain)).push(c);
     *expected = off + 1;
 }
 
 /// 位置を持たない空白を足し、そこで `Run` を閉じる（この後の字は位置が 1 つ前の字とつながらない）。
-fn push_synth(runs: &mut Vec<Run>, cur: &mut Option<Run>, off: usize) {
-    let mut run = cur.take().unwrap_or(Run {
-        text: String::new(),
-        offset: off,
-        synth_tail: false,
-    });
-    run.text.push(' ');
-    run.synth_tail = true;
-    runs.push(run);
+fn push_synth(runs: &mut Vec<Run>, cur: &mut Option<Open>, plain: usize) {
+    let mut open = cur.take().unwrap_or_else(|| Open::new(plain));
+    open.run.no_pos.push(open.chars);
+    open.push(' ');
+    runs.push(open.run);
 }
 
 /// CSS Text 3 の segment break の変換。前後がどちらも幅の広い字（ハングルを除く）か、
@@ -276,7 +342,11 @@ mod tests {
         let runs = process(text, mode, 4, &mut carry, next);
         (
             runs.into_iter()
-                .map(|r| (r.text, r.offset, r.synth_tail))
+                .map(|r| {
+                    let synth_tail =
+                        r.no_pos.as_slice().last() == Some(&(r.text.chars().count() - 1));
+                    (r.text, r.offset, synth_tail)
+                })
                 .collect(),
             carry,
         )
@@ -356,6 +426,21 @@ mod tests {
     }
 
     #[test]
+    fn many_tabs_in_one_run_take_linear_time() {
+        // タブが 1 字の幅なら、タブで区切った字はすべて 1 つの `Run` に続く。
+        crate::test_scaling::assert_not_quadratic("pre-line のタブ", 20_000, |n| {
+            let text = "a\t".repeat(n);
+            let start = std::time::Instant::now();
+            let mut carry = Carry::LINE_START;
+            let runs = process(&text, Mode::PreLine, 1, &mut carry, Next::Other);
+            let spent = start.elapsed();
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].no_pos.as_slice().len(), n);
+            spent
+        });
+    }
+
+    #[test]
     fn positions_skip_only_what_was_removed() {
         // a(0) 空白(1) 空白(2) b(3): 2 つ目の空白を取り除くので b は 3 のまま。
         let (runs, _) = run("a  b", Mode::Collapse, Next::Other);
@@ -371,7 +456,8 @@ mod tests {
         let text: String = runs.iter().map(|r| r.0.as_str()).collect();
         assert_eq!(text, "a b\nc");
         assert!(runs.iter().all(|r| !r.2));
-        assert_eq!(runs.last().map(|r| r.1), Some(9));
+        // c の位置は、改行を数えない本文の位置。
+        assert_eq!(runs.last().map(|r| r.1), Some(8));
         assert!(!carry.at_space);
     }
 }

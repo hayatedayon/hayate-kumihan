@@ -70,7 +70,11 @@ fn families_with(
             let crate::display::DisplayItem::Glyph(glyph) = item else {
                 continue;
             };
-            if let Some(c) = plain.get(glyph.char_offset as usize) {
+            // まとまりの 2 つ目より後の字形は長さ 0 で次の字の位置にあるので、除く。
+            let own = plain
+                .get(glyph.char_offset as usize)
+                .filter(|_| glyph.char_len > 0);
+            if let Some(c) = own {
                 let face = fs.db().face(glyph.font_id.0).expect("面がある");
                 out.entry(*c).or_insert_with(|| face.families[0].0.clone());
             }
@@ -566,7 +570,11 @@ fn latin_with_punctuation(
             let crate::display::DisplayItem::Glyph(glyph) = item else {
                 continue;
             };
-            if let Some(c) = plain.get(glyph.char_offset as usize) {
+            // まとまりの 2 つ目より後の字形は長さ 0 で次の字の位置にあるので、除く。
+            let own = plain
+                .get(glyph.char_offset as usize)
+                .filter(|_| glyph.char_len > 0);
+            if let Some(c) = own {
                 let face = fs.db().face(glyph.font_id.0).expect("面がある");
                 out.entry(*c).or_insert_with(|| face.families[0].0.clone());
             }

@@ -135,13 +135,13 @@ fn trailing_newline_adds_no_line() {
     }
 }
 
-/// 改行は今までどおり位置を 1 字進める（ここで数え方を変えない）。
+/// 改行は本文の字に数えないので、位置を進めない。
 #[test]
-fn newline_keeps_counting_one_position() {
+fn newline_takes_no_position() {
     let gs = doc("pre", "ab\ncd", false);
     assert_eq!(glyph(&gs, 'b').char_offset, 1);
-    assert_eq!(glyph(&gs, 'c').char_offset, 3);
-    assert_eq!(glyph(&gs, 'd').char_offset, 4);
+    assert_eq!(glyph(&gs, 'c').char_offset, 2);
+    assert_eq!(glyph(&gs, 'd').char_offset, 3);
 }
 
 /// 本文の既定の 1 字下げは、整形済みの `pre` の最初の行に掛からない。
