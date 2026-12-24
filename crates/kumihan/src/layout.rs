@@ -40,6 +40,8 @@ pub(crate) mod book_language_tests;
 #[cfg(test)]
 mod element_language_tests;
 #[cfg(test)]
+mod generic_families_tests;
+#[cfg(test)]
 mod han_punctuation_tests;
 #[cfg(test)]
 mod han_weights_tests;
@@ -726,6 +728,9 @@ enum FamilyChoice {
     Serif,
     SansSerif,
     Monospace,
+    /// `cursive` と `fantasy`。アプリが家族を選んでいなければ、総称の serif の家族。
+    Cursive,
+    Fantasy,
 }
 
 /// 設定の `font_family` に書いた並びの 1 つ。
@@ -735,8 +740,9 @@ enum SettingFamily<'a> {
     Serif,
     SansSerif,
     Monospace,
-    /// `cursive` と `fantasy`。本の CSS と同じく、総称の serif の家族。
-    CursiveOrFantasy,
+    /// `cursive` と `fantasy`。本の CSS と同じく、アプリが家族を選んでいなければ総称の serif の家族。
+    Cursive,
+    Fantasy,
 }
 
 /// 設定の `font_family` を、CSS の `font-family` と同じ並びとして読む。コンマで分け、引用符で囲んだ
@@ -771,8 +777,8 @@ fn setting_families(list: &str) -> impl Iterator<Item = SettingFamily<'_>> {
             ("serif", SettingFamily::Serif),
             ("sans-serif", SettingFamily::SansSerif),
             ("monospace", SettingFamily::Monospace),
-            ("cursive", SettingFamily::CursiveOrFantasy),
-            ("fantasy", SettingFamily::CursiveOrFantasy),
+            ("cursive", SettingFamily::Cursive),
+            ("fantasy", SettingFamily::Fantasy),
         ];
         Some(
             generics
@@ -793,6 +799,7 @@ fn setting_families(list: &str) -> impl Iterator<Item = SettingFamily<'_>> {
 fn svg_setting_families<'a>(
     list: &'a str,
     serif: Option<&'a str>,
+    fantasy_chosen: bool,
 ) -> impl Iterator<Item = String> + 'a {
     setting_families(list).filter_map(move |family| {
         let name = match family {
@@ -800,7 +807,10 @@ fn svg_setting_families<'a>(
             SettingFamily::Serif => serif?,
             SettingFamily::SansSerif => "sans-serif",
             SettingFamily::Monospace => "monospace",
-            SettingFamily::CursiveOrFantasy => "cursive",
+            SettingFamily::Cursive => "cursive",
+            // アプリが `fantasy` の家族を選んでいなければ、前と同じく `cursive` の家族を写す。
+            SettingFamily::Fantasy if fantasy_chosen => "fantasy",
+            SettingFamily::Fantasy => "cursive",
         };
         Some(name.to_ascii_lowercase())
     })
@@ -829,7 +839,8 @@ impl RunStyle {
                     "serif" => (FamilyChoice::Body, Vec::new()),
                     "sans-serif" | "sans" => (FamilyChoice::SansSerif, Vec::new()),
                     "monospace" | "mono" => (FamilyChoice::Monospace, Vec::new()),
-                    "cursive" | "fantasy" => (FamilyChoice::Serif, Vec::new()),
+                    "cursive" => (FamilyChoice::Cursive, Vec::new()),
+                    "fantasy" => (FamilyChoice::Fantasy, Vec::new()),
                     _ => match resolve_font_alias_entry(
                         font_aliases,
                         name,
@@ -4268,6 +4279,7 @@ fn chapter_segments(
                                 families.extend(svg_setting_families(
                                     &settings.font_family,
                                     shaper.svg_serif(),
+                                    shaper.chose_generic(crate::GenericFamily::Fantasy),
                                 ));
                                 let (bold, italic) = svg_font_emphasis(b);
                                 let known = svg_fonts
@@ -4287,6 +4299,7 @@ fn chapter_segments(
                                     let (bold, italic) = (bold || kb, italic || ki);
                                     let body = shaper.svg_body();
                                     let han = shaper.book_han();
+                                    let generics = shaper.chosen_generics().clone();
                                     let db = build_svg_font_db(
                                         &mut *shaper.fs,
                                         font_aliases,
@@ -4298,6 +4311,7 @@ fn chapter_segments(
                                             covers_cjk: *covers_cjk,
                                         }),
                                         han,
+                                        &generics,
                                     );
                                     *svg_fonts = Some((db, all, bold, italic));
                                 }
@@ -7854,6 +7868,7 @@ fn layout_chapters_inner(
     let mut shaper = Shaper::new(fs)
         .with_own_fonts(font_aliases)
         .with_han(han)
+        .with_generic_families(&settings.generic_families)
         .with_body_family(&settings.font_family)
         .with_latin(latin)
         .with_chapter_chars(chapter_chars);
@@ -11029,6 +11044,8 @@ mod glyph_tests {
                 FamilyChoice::Serif => "serif".to_string(),
                 FamilyChoice::SansSerif => "sans-serif".to_string(),
                 FamilyChoice::Monospace => "monospace".to_string(),
+                FamilyChoice::Cursive => "cursive".to_string(),
+                FamilyChoice::Fantasy => "fantasy".to_string(),
             }
         };
         // 先頭が無く、2 番目も無いときは、3 番目の総称を使う。

@@ -27,6 +27,7 @@ pub(super) fn decode_svg(
 }
 
 #[cfg(not(feature = "svg"))]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_svg_font_db(
     _fs: &mut FontSystem,
     _own: &[FontAlias],
@@ -35,6 +36,7 @@ pub(super) fn build_svg_font_db(
     _italic: bool,
     _preferred: Option<SvgPreferred<'_>>,
     _han: Option<crate::font_order::HanForm>,
+    _chosen: &super::shaper::ChosenGenerics,
 ) -> Arc<SvgFontDb> {
     Arc::new(SvgFontDb)
 }
@@ -547,6 +549,7 @@ pub(super) struct SvgPreferred<'a> {
 /// document asks for them. Built once per layout and cached by
 /// the caller; the family set accumulates across documents.
 #[cfg(feature = "svg")]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_svg_font_db(
     fs: &mut FontSystem,
     own: &[FontAlias],
@@ -555,6 +558,7 @@ pub(super) fn build_svg_font_db(
     italic: bool,
     preferred: Option<SvgPreferred<'_>>,
     han: Option<crate::font_order::HanForm>,
+    chosen: &super::shaper::ChosenGenerics,
 ) -> Arc<SvgFontDb> {
     use fontdb::Source as Src;
     use resvg::usvg::fontdb::Source as Dst;
@@ -570,11 +574,17 @@ pub(super) fn build_svg_font_db(
     ];
     let mut targets: std::collections::HashSet<String> = Default::default();
     let mut wants_generic_or_none = wanted.is_empty();
+    // 総称の行き先は、アプリが選んだ家族があればそれ、無ければ字体の一覧の総称の名前。
+    let generic_names: [String; 5] = std::array::from_fn(|i| {
+        chosen[i]
+            .clone()
+            .unwrap_or_else(|| fs.db().family_name(&generics[i].1).to_string())
+    });
     for name in wanted {
-        match generics.iter().find(|(kw, _)| kw == name) {
-            Some((_, family)) => {
+        match generics.iter().position(|(kw, _)| kw == name) {
+            Some(i) => {
                 wants_generic_or_none = true;
-                targets.insert(fs.db().family_name(family).to_ascii_lowercase());
+                targets.insert(generic_names[i].to_ascii_lowercase());
             }
             None => {
                 targets.insert(name.clone());
@@ -710,29 +720,14 @@ pub(super) fn build_svg_font_db(
         db.load_font_source(source);
     }
     type Setter = fn(&mut resvg::usvg::fontdb::Database, String);
-    for (family, set) in [
-        (
-            Family::Serif,
-            resvg::usvg::fontdb::Database::set_serif_family::<String> as Setter,
-        ),
-        (
-            Family::SansSerif,
-            resvg::usvg::fontdb::Database::set_sans_serif_family::<String>,
-        ),
-        (
-            Family::Monospace,
-            resvg::usvg::fontdb::Database::set_monospace_family::<String>,
-        ),
-        (
-            Family::Cursive,
-            resvg::usvg::fontdb::Database::set_cursive_family::<String>,
-        ),
-        (
-            Family::Fantasy,
-            resvg::usvg::fontdb::Database::set_fantasy_family::<String>,
-        ),
-    ] {
-        let name = fs.db().family_name(&family).to_string();
+    let setters: [Setter; 5] = [
+        resvg::usvg::fontdb::Database::set_serif_family::<String>,
+        resvg::usvg::fontdb::Database::set_sans_serif_family::<String>,
+        resvg::usvg::fontdb::Database::set_monospace_family::<String>,
+        resvg::usvg::fontdb::Database::set_cursive_family::<String>,
+        resvg::usvg::fontdb::Database::set_fantasy_family::<String>,
+    ];
+    for (name, set) in generic_names.into_iter().zip(setters) {
         let present = db
             .faces()
             .any(|face| face.families.iter().any(|(n, _)| *n == name));

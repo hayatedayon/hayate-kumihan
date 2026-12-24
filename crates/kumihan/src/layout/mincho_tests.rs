@@ -346,7 +346,7 @@ fn bold_left_to_the_system_by_a_book_font_is_drawn_by_the_table() {
 
 #[test]
 fn the_body_family_setting_is_read_like_a_css_list() {
-    use super::SettingFamily::{CursiveOrFantasy, Monospace, Name, SansSerif, Serif};
+    use super::SettingFamily::{Cursive, Fantasy, Monospace, Name, SansSerif, Serif};
     let read = |list: &'static str| super::setting_families(list).collect::<Vec<_>>();
     assert_eq!(read("Noto Serif CJK JP"), [Name("Noto Serif CJK JP")]);
     assert_eq!(
@@ -358,8 +358,8 @@ fn the_body_family_setting_is_read_like_a_css_list() {
             Serif,
             SansSerif,
             Monospace,
-            CursiveOrFantasy,
-            CursiveOrFantasy,
+            Cursive,
+            Fantasy,
         ]
     );
     // CSS の総称の名前でない `sans`・`mono` と、引用符で囲んだ語は、家族の名前。閉じない引用符は、
@@ -371,7 +371,7 @@ fn the_body_family_setting_is_read_like_a_css_list() {
     assert_eq!(read(""), []);
     assert_eq!(read(" , \"\" "), []);
     let svg = |list: &'static str, mincho: Option<&'static str>| {
-        super::svg_setting_families(list, mincho).collect::<Vec<_>>()
+        super::svg_setting_families(list, mincho, false).collect::<Vec<_>>()
     };
     assert_eq!(
         svg("Arial, serif", Some("Yu Mincho")),
@@ -541,7 +541,7 @@ fn svg_copies_the_one_mincho_of_the_body_on_every_os() {
                     covers_cjk: true,
                 });
                 let mut wanted: HashSet<String> =
-                    super::svg_setting_families(setting, found).collect();
+                    super::svg_setting_families(setting, found, false).collect();
                 wanted.extend(written.iter().map(|name| name.to_string()));
                 let svg = super::svg::build_svg_font_db(
                     fs,
@@ -551,6 +551,7 @@ fn svg_copies_the_one_mincho_of_the_body_on_every_os() {
                     false,
                     preferred,
                     Some(han),
+                    &Default::default(),
                 );
                 let mut copied: Vec<String> =
                     svg.faces().map(|face| face.families[0].0.clone()).collect();
@@ -632,6 +633,7 @@ fn svg_text_without_a_family_goes_to_the_mincho_among_the_copied_faces() {
                 covers_cjk: true,
             }),
             None,
+            &Default::default(),
         );
         assert_eq!(svg.faces().count(), 2, "{preferred}");
         assert_eq!(
@@ -667,6 +669,7 @@ fn svg_of_a_chinese_or_korean_book_falls_back_to_a_face_of_its_region() {
             false,
             None,
             Some(han),
+            &Default::default(),
         );
         let copied: Vec<String> = svg.faces().map(|face| face.families[0].0.clone()).collect();
         assert_eq!(copied, ["HayateTestVariable"], "{han:?}");
