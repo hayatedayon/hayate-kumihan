@@ -11,8 +11,8 @@ pub fn chapter_plain_text(chapter: &Chapter) -> String {
 }
 
 /// `chapter_plain_text` と同じ読み。章の一部（頭の何バイトか）も読める。
-/// 本文の字数と、字の出どころ。本文の読みと同じ読み方で、同じ字を数える。
-pub(crate) fn trace_origins(xhtml: &str, chapter_href: &str) -> (usize, Vec<OriginRun>) {
+/// 本文と、字の出どころ。本文の読みと同じ読み方で、同じ字を数える。
+pub(crate) fn trace_origins(xhtml: &str, chapter_href: &str) -> (String, Vec<OriginRun>) {
     crate::book::guarded_default(|| {
         let mut runs = Vec::new();
         let parsed = parse_chapter_traced(
@@ -28,7 +28,7 @@ pub(crate) fn trace_origins(xhtml: &str, chapter_href: &str) -> (usize, Vec<Orig
             },
             Some(&mut runs),
         );
-        (parsed.plain_text.chars().count(), runs)
+        (parsed.plain_text, runs)
     })
 }
 

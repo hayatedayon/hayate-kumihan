@@ -43,6 +43,9 @@ pub enum ErrorKind {
     /// The call was stopped by its [`CancelToken`](crate::CancelToken). No
     /// book, facts or pages were returned, and a session can be used again.
     Cancelled,
+    /// What was asked for is not in the book, such as the chapter or the
+    /// place an EPUB CFI names.
+    NotFound,
 }
 
 /// The error of every fallible public function that opens, lays out
@@ -129,6 +132,20 @@ impl Error {
         Self {
             kind: ErrorKind::Cancelled,
             detail: Detail::Static("the layout was cancelled"),
+        }
+    }
+
+    pub(crate) fn invalid_input(message: &'static str) -> Self {
+        Self {
+            kind: ErrorKind::InvalidInput,
+            detail: Detail::Static(message),
+        }
+    }
+
+    pub(crate) fn not_found(message: &'static str) -> Self {
+        Self {
+            kind: ErrorKind::NotFound,
+            detail: Detail::Static(message),
         }
     }
 

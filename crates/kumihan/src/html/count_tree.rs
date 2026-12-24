@@ -2,6 +2,8 @@
 //! `id`、要素の間の字の区画だけを持つ。本文にする字は決めない。
 
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use super::*;
 
@@ -64,6 +66,10 @@ pub(crate) struct CountElement {
     pub(crate) open: usize,
     /// 閉じタグの `<` の位置。閉じタグが無ければ `None`。
     pub(crate) close: Option<usize>,
+    /// 文書の順の番号と、この要素の中の物の次の番号。
+    order: usize,
+    end_order: usize,
+    depth: usize,
     children: Vec<Child>,
 }
 
@@ -81,6 +87,56 @@ pub(crate) struct Chunk {
     marks: Vec<(usize, usize, bool)>,
     /// `text` の本文で数える字の数。
     pub(crate) count: usize,
+    /// 文書の順の番号。
+    order: usize,
+}
+
+/// 段の列が指す物。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CountNode {
+    Element(usize),
+    Chunk(usize),
+    /// 字の無い区画。隣の要素か親の頭にあるものとして指せる。
+    Gap,
+    /// 木に無い。
+    Missing,
+}
+
+/// 段の列をたどった結果。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Walked {
+    pub(crate) node: CountNode,
+    /// 文書の順の位置。[`CountTree::element_order`] などと比べる。
+    pub(crate) order: CountOrder,
+    /// 段の `id` が番号の指す要素と違い、その `id` の要素へ移ってたどった。
+    pub(crate) moved_by_id: bool,
+    /// 段の `id` が番号の指す要素と違い、その `id` の要素からも続けられなかった。
+    pub(crate) id_failed: bool,
+    /// 段の `id` が合っている要素のうち、いちばん深いもの。
+    pub(crate) id_element: Option<usize>,
+}
+
+/// 文書の順の位置。番号と、同じ番号の中の順。
+pub(crate) type CountOrder = (usize, usize);
+
+/// 番号 `rank` の物そのものの位置。
+fn at_node(rank: usize) -> CountOrder {
+    (rank, usize::MAX)
+}
+
+/// 番号 `rank` の物のすぐ手前の、深さ `depth` の要素の中の字の無い所の位置。深い要素の末尾は、
+/// 浅い要素の末尾より前にある。
+fn before_node(rank: usize, depth: usize) -> CountOrder {
+    (rank, usize::MAX - 1 - depth)
+}
+
+/// 根の子の段を、文書の順に並べる値。根より前の物は大きい段を持つ。
+fn step_key(step: usize) -> (u8, usize) {
+    if (BEFORE_ROOT_FLOOR..=BEFORE_ROOT_FLOOR * 2).contains(&step) {
+        (0, step)
+    } else {
+        (1, step)
+    }
 }
 
 #[derive(Debug)]
@@ -92,6 +148,8 @@ pub(crate) struct CountTree {
     pub(crate) root: usize,
     /// 深さの上限を超えて、平らに並べた要素がある。
     pub(crate) flattened: bool,
+    /// `id` ごとの要素。2 つ以上ある `id` は `None`。食い違う段をたどるときに 1 度だけ作る。
+    ids: OnceLock<HashMap<String, Option<usize>>>,
 }
 
 /// XML の読み手と同じく、書かれた `\r\n` と単独の `\r` を `\n` 1 つにする（XML 1.0 の 2.11）。
@@ -132,6 +190,7 @@ impl Builder {
             text: text.to_string(),
             marks: vec![(start, 0, literal)],
             count: plain_char_count(text),
+            order: 0,
         });
         self.elements[parent].children.push(Child::Chunk(chunk));
     }
@@ -255,11 +314,13 @@ impl CountTree {
         } = tree;
         let root = choose_root(&elements);
         number(&mut elements, &mut chunks, root);
+        order(&mut elements, &mut chunks, root);
         CountTree {
             elements,
             chunks,
             root,
             flattened,
+            ids: OnceLock::new(),
         }
     }
 
@@ -315,6 +376,147 @@ impl CountTree {
         Some(index + 1)
     }
 
+    /// 根からの段の列をたどる。`steps` は段の値と、段に書かれた `id`。
+    ///
+    /// 偶数の段は子の要素、奇数の段は最後にだけ置ける字の区画。番号の指す要素の `id` が書かれた
+    /// `id` と違うか、要素が無いときは、章の中にその `id` の要素がちょうど 1 つあれば、そこから続ける。
+    pub(crate) fn walk(&self, steps: &[(usize, Option<&str>)]) -> Walked {
+        let mut at = self.root;
+        let mut moved_by_id = false;
+        let mut id_failed = false;
+        let mut id_element = None;
+        for (i, &(step, id)) in steps.iter().enumerate() {
+            let children = &self.elements[at].children;
+            let element = |wanted: usize| {
+                children.iter().find_map(|child| match *child {
+                    Child::Element(e) if self.elements[e].step == wanted => Some(e),
+                    _ => None,
+                })
+            };
+            let last = i + 1 == steps.len();
+            if step % 2 == 0 {
+                let mut next = element(step);
+                if let Some(id) = id {
+                    if next.is_none_or(|e| self.elements[e].id.as_deref() != Some(id)) {
+                        if let Some(&Some(found)) = self.ids().get(id) {
+                            next = Some(found);
+                            moved_by_id = true;
+                        } else {
+                            id_failed = true;
+                        }
+                    }
+                }
+                if let Some(next) = next {
+                    if id.is_some() && self.elements[next].id.as_deref() == id {
+                        id_element = Some(next);
+                    }
+                    at = next;
+                    continue;
+                }
+            } else if last {
+                let chunk = children.iter().find_map(|child| match *child {
+                    Child::Chunk(c) if self.chunks[c].step == step => Some(c),
+                    _ => None,
+                });
+                if let Some(chunk) = chunk {
+                    return Walked {
+                        node: CountNode::Chunk(chunk),
+                        order: self.chunk_order(chunk),
+                        moved_by_id,
+                        id_failed,
+                        id_element,
+                    };
+                }
+                if step == 1 || element(step - 1).is_some() || element(step + 1).is_some() {
+                    return Walked {
+                        node: CountNode::Gap,
+                        order: self.gap_order(at, step),
+                        moved_by_id,
+                        id_failed,
+                        id_element,
+                    };
+                }
+            }
+            return Walked {
+                node: CountNode::Missing,
+                order: self.gap_order(at, step),
+                moved_by_id,
+                id_failed,
+                id_element,
+            };
+        }
+        Walked {
+            node: CountNode::Element(at),
+            order: self.element_order(at),
+            moved_by_id,
+            id_failed,
+            id_element,
+        }
+    }
+
+    fn ids(&self) -> &HashMap<String, Option<usize>> {
+        self.ids.get_or_init(|| {
+            let mut ids = HashMap::new();
+            for (element, e) in self.elements.iter().enumerate() {
+                if let Some(id) = &e.id {
+                    ids.entry(id.clone())
+                        .and_modify(|found| *found = None)
+                        .or_insert(Some(element));
+                }
+            }
+            ids
+        })
+    }
+
+    /// 要素の子のうち、最後の要素の段の値。要素の子が無ければ 0。
+    pub(crate) fn last_element_step(&self, element: usize) -> usize {
+        self.elements[element]
+            .children
+            .iter()
+            .rev()
+            .find_map(|child| match *child {
+                Child::Element(e) => Some(self.elements[e].step),
+                Child::Chunk(_) => None,
+            })
+            .unwrap_or(0)
+    }
+
+    /// 要素の文書の順の位置。
+    pub(crate) fn element_order(&self, element: usize) -> CountOrder {
+        at_node(self.elements[element].order)
+    }
+
+    /// 要素の中の物の位置は、すべてこの値より小さいか等しい。
+    pub(crate) fn element_end_order(&self, element: usize) -> CountOrder {
+        before_node(
+            self.elements[element].end_order,
+            self.elements[element].depth,
+        )
+    }
+
+    pub(crate) fn chunk_order(&self, chunk: usize) -> CountOrder {
+        at_node(self.chunks[chunk].order)
+    }
+
+    /// `parent` の子の段 `step` に当たる、字の無い所の位置。
+    pub(crate) fn gap_order(&self, parent: usize, step: usize) -> CountOrder {
+        let wanted = step_key(step);
+        let next = self.elements[parent]
+            .children
+            .iter()
+            .map(|child| match *child {
+                Child::Element(e) => (step_key(self.elements[e].step), self.elements[e].order),
+                Child::Chunk(c) => (step_key(self.chunks[c].step), self.chunks[c].order),
+            })
+            .filter(|&(key, _)| key >= wanted)
+            .min();
+        match next {
+            Some((key, order)) if key == wanted => at_node(order),
+            Some((_, order)) => before_node(order, self.elements[parent].depth),
+            None => self.element_end_order(parent),
+        }
+    }
+
     /// 根からの道。段の値と `id`。根そのものは空。
     pub(crate) fn path(&self, element: usize) -> Vec<(usize, Option<&str>)> {
         let mut path = Vec::new();
@@ -346,6 +548,40 @@ fn choose_root(elements: &[CountElement]) -> usize {
         .unwrap_or(0)
 }
 
+/// 根の下の要素と区画に、文書の順の番号を振る。
+fn order(elements: &mut [CountElement], chunks: &mut [Chunk], root: usize) {
+    let sorted = |elements: &[CountElement], chunks: &[Chunk], parent: usize| {
+        let mut children = elements[parent].children.clone();
+        children.sort_by_key(|child| match *child {
+            Child::Element(e) => step_key(elements[e].step),
+            Child::Chunk(c) => step_key(chunks[c].step),
+        });
+        children
+    };
+    let mut rank = 1;
+    let mut open = vec![(root, sorted(elements, chunks, root).into_iter())];
+    elements[root].order = 0;
+    while let Some((parent, children)) = open.last_mut() {
+        let parent = *parent;
+        match children.next() {
+            Some(Child::Element(e)) => {
+                elements[e].order = rank;
+                elements[e].depth = elements[parent].depth + 1;
+                rank += 1;
+                open.push((e, sorted(elements, chunks, e).into_iter()));
+            }
+            Some(Child::Chunk(c)) => {
+                chunks[c].order = rank;
+                rank += 1;
+            }
+            None => {
+                elements[parent].end_order = rank;
+                open.pop();
+            }
+        }
+    }
+}
+
 /// 親と段の値を振る。根の外にある要素と区画は、根の子として指せるようにする。
 /// 根の中の段は、外に何があっても変わらない。
 fn number(elements: &mut [CountElement], chunks: &mut [Chunk], root: usize) {
@@ -375,6 +611,8 @@ fn number(elements: &mut [CountElement], chunks: &mut [Chunk], root: usize) {
         return;
     };
     let is_element = |c: &&Child| matches!(c, Child::Element(_));
+    // 根より後ろの要素の段は、根の中の要素の数の次から数える。
+    let inner = elements[root].children.iter().filter(is_element).count();
     // 根より前の物。根に近いほど大きい段にする。
     let mut back = 0;
     for &child in outer[..at].iter().rev() {
@@ -389,9 +627,11 @@ fn number(elements: &mut [CountElement], chunks: &mut [Chunk], root: usize) {
                 chunks[c].step = BEFORE_ROOT_ELEMENT.saturating_sub(back * 2 + 1);
             }
         }
+        // 道の有無は根の子から調べるので、根の外の物も子に入れる。
+        elements[root].children.push(child);
     }
     // 根より後ろの物。根の末尾の区画の段を空けて、その後ろに続ける。
-    let mut seen = elements[root].children.iter().filter(is_element).count() + 1;
+    let mut seen = inner + 1;
     for &child in &outer[at + 1..] {
         match child {
             Child::Element(e) => {
@@ -404,6 +644,7 @@ fn number(elements: &mut [CountElement], chunks: &mut [Chunk], root: usize) {
                 chunks[c].step = seen * 2 + 1;
             }
         }
+        elements[root].children.push(child);
     }
 }
 

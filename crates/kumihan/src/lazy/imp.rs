@@ -253,7 +253,7 @@ fn epub_info<R: Read + std::io::Seek>(
         &manifest,
         spine
             .iter()
-            .map(|(idref, linear, _properties)| (idref.as_str(), *linear)),
+            .map(|(idref, linear, _properties, id)| (idref.as_str(), *linear, id.as_deref())),
     ) {
         if zip.by_name(&entry.href).is_err() {
             continue;

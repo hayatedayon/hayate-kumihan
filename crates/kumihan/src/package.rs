@@ -286,6 +286,8 @@ pub(crate) struct SpineChapterEntry {
     /// Archive path of the chapter document.
     pub(crate) href: String,
     pub(crate) idref: String,
+    /// `id` of the `itemref` itself.
+    pub(crate) itemref_id: Option<String>,
     pub(crate) linear: bool,
     /// Position in the spine without the `itemref`s that name no manifest
     /// item (see [`Chapter::spine_index`]).
@@ -316,16 +318,17 @@ pub(crate) fn is_chapter_media(media: &str) -> bool {
 pub(crate) fn spine_chapter_entries<'a>(
     opf_path: &str,
     manifest: &Manifest,
-    spine: impl Iterator<Item = (&'a str, bool)>,
+    spine: impl Iterator<Item = (&'a str, bool, Option<&'a str>)>,
 ) -> Vec<SpineChapterEntry> {
     let mut out = Vec::new();
-    let known = spine.filter(|(idref, _)| manifest.contains_key(idref));
-    for (spine_index, (idref, linear)) in known.enumerate() {
+    let known = spine.filter(|(idref, _, _)| manifest.contains_key(idref));
+    for (spine_index, (idref, linear, itemref_id)) in known.enumerate() {
         let item = effective_item(manifest, &manifest[idref]);
         if is_chapter_media(&item.media) {
             out.push(SpineChapterEntry {
                 href: resolve(opf_path, &item.href),
                 idref: idref.to_string(),
+                itemref_id: itemref_id.map(str::to_string),
                 linear,
                 spine_index,
             });
@@ -614,9 +617,9 @@ pub(crate) struct Package {
     pub(crate) title: String,
     pub(crate) metadata: Metadata,
     pub(crate) manifest: Manifest,
-    /// (idref, linear, itemref properties), only the itemrefs that name a
-    /// manifest item.
-    pub(crate) spine: Vec<(String, bool, String)>,
+    /// (idref, linear, itemref properties, itemref id), only the itemrefs
+    /// that name a manifest item.
+    pub(crate) spine: Vec<(String, bool, String, Option<String>)>,
     /// The idrefs of the itemrefs that name no manifest item.
     pub(crate) spine_unknown: Vec<String>,
     /// `toc` attribute of the spine: the id of the NCX item.
@@ -649,7 +652,7 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
     let mut reader = quick_xml::Reader::from_str(opf);
     let mut manifest = Manifest::default();
     // (idref, linear, itemref properties)
-    let mut spine: Vec<(String, bool, String)> = Vec::new();
+    let mut spine: Vec<(String, bool, String, Option<String>)> = Vec::new();
     let mut spine_toc: Option<String> = None;
     // CFI step of the spine element among package children.
     let mut spine_cfi_step = 6usize;
@@ -767,7 +770,7 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                         }
                         if let Some(idref) = attr(&e, "idref") {
                             let linear = attr(&e, "linear").as_deref() != Some("no");
-                            spine.push((idref, linear, itemref_properties));
+                            spine.push((idref, linear, itemref_properties, attr(&e, "id")));
                         }
                     }
                     "spine" => {
@@ -1008,10 +1011,10 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
     // must count the same items.
     let spine_unknown: Vec<String> = spine
         .iter()
-        .filter(|(idref, _, _)| !manifest.contains_key(idref))
-        .map(|(idref, _, _)| idref.clone())
+        .filter(|(idref, ..)| !manifest.contains_key(idref))
+        .map(|(idref, ..)| idref.clone())
         .collect();
-    spine.retain(|(idref, _, _)| manifest.contains_key(idref));
+    spine.retain(|(idref, ..)| manifest.contains_key(idref));
 
     for (target, prop, value) in refinements {
         for creator in metadata

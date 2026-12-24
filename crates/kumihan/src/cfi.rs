@@ -7,7 +7,7 @@
 //! understand.
 //!
 //! Generated CFIs address the spine item
-//! (`/6/4[idref]!...`, with the spine step taken from the actual
+//! (`/6/4[itemref id]!...`, with the spine step taken from the actual
 //! package document), then walk the content document DOM: even
 //! steps for element children, odd steps for text chunks, ID
 //! assertions where elements carry `id`, and a terminating
@@ -15,132 +15,640 @@
 //! specification requires. Range CFIs
 //! (`epubcfi(parent,start,end)`) are supported for markers.
 //!
-//! Resolution is forgiving in the ways the specification intends:
-//! ID assertions are used to relocate a step when the numeric
-//! path no longer matches, text assertions and side-bias
-//! parameters are accepted and ignored, and positions inside
-//! excluded text (ruby readings, head matter) resolve to the
-//! nearest plain-text position. Malformed or oversized CFIs
-//! return `None`; CFIs are untrusted input like the book itself.
+//! [`Book::cfi_for_position`] and [`Book::resolve_cfi`] read the chapter
+//! on every call. To convert many positions of one chapter, make one
+//! [`ChapterCfi`] with [`Book::chapter_cfi`] and reuse it.
+//!
+//! CFIs are untrusted input like the book itself. Resolving one fails
+//! with [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) when
+//! it is malformed or oversized, and with
+//! [`ErrorKind::NotFound`](crate::ErrorKind::NotFound) when it names a
+//! chapter or a place the book does not have.
+//!
+//! When the numeric path has drifted, a step with an `id` assertion is
+//! taken from the element with that `id`, and a text assertion moves the
+//! position to the matching text nearest to where the path leads. Text is
+//! compared without white space, and a short assertion moves a position
+//! only when it matches in one place. [`CfiMatch`] tells whether any of
+//! this happened. Positions inside excluded text (ruby readings, head
+//! matter) resolve to the nearest plain-text position.
 
 use std::collections::HashMap;
 
-use crate::book::{Book, Chapter};
-use crate::html::{trace_origins, CharCursor, CountTree, OriginKind, BEFORE_ROOT_FLOOR};
-use crate::location::{BookPosition, BookRange, CharOffset};
+use crate::book::Book;
+use crate::error::{Error, Result};
+use crate::html::{trace_origins, CharCursor, CountNode, CountOrder, CountTree, OriginKind};
+use crate::location::{BookPosition, BookRange, ChapterRange, CharOffset, TextRange};
 
 const MAX_CFI_BYTES: usize = 8192;
 const MAX_CFI_STEPS: usize = 512;
 const MAX_CFI_OFFSET: usize = 10_000_000;
+/// The characters on each side of a position that the CFIs made by [`Book`]'s methods assert.
+const STORED_CONTEXT_CHARS: usize = 16;
 
-/// Generate the CFI for a position.
-/// Offsets past the chapter end clamp to the end.
-pub fn cfi_for_position(book: &Book, position: BookPosition) -> Option<String> {
-    crate::book::guarded_default(|| {
-        let point = point_for_position(book, position.chapter_index, position.char_offset.get())?;
-        Some(format!("epubcfi({})", format_components(&point)))
-    })
+/// How closely a CFI names the place it was resolved to, from the closest to
+/// the loosest. A caller that stores positions can keep a new CFI in place of
+/// one that did not resolve [`Exact`](Self::Exact)ly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum CfiMatch {
+    /// The path, and the text assertion if there is one, name the place as
+    /// they are written.
+    Exact,
+    /// The path leads to the place only roughly: it points into text that the
+    /// plain text leaves out, or past the end of a run of text, or the text
+    /// assertion does not hold there, or an `id` it asserts does not hold and
+    /// the place could not be found by it.
+    Snapped,
+    /// The numeric path has drifted, and the place was found by an `id` or by
+    /// the text assertion.
+    Relocated,
 }
 
-/// Generate the CFI for a position with a text assertion:
-/// up to `context_chars` plain-text characters on each side
-/// of the point, so other reading systems can relocate it
-/// even when the numeric path has drifted. The assertion
-/// text comes from the chapter plain text (ruby readings
-/// excluded, matching this core's position model).
-pub fn cfi_for_position_with_text_assertion(
-    book: &Book,
-    position: BookPosition,
-    context_chars: usize,
-) -> Option<String> {
-    crate::book::guarded_default(|| {
-        let (chapter_index, char_offset) = (position.chapter_index, position.char_offset);
-        let mut point = point_for_position(book, chapter_index, char_offset.get())?;
-        let chapter = book.chapters.get(chapter_index)?;
-        let plain = crate::book::chapter_plain_text(chapter);
-        let chars: Vec<char> = plain.chars().collect();
-        let offset = char_offset.get().min(chars.len());
-        let context = context_chars.min(64);
-        let before: String = chars[offset.saturating_sub(context)..offset]
-            .iter()
-            .collect();
-        let after: String = chars[offset..(offset + context).min(chars.len())]
-            .iter()
-            .collect();
-        if let Some(Component::Offset(n)) = point.last() {
-            let n = *n;
-            let last = point.len() - 1;
-            point[last] = Component::TextOffset {
-                offset: n,
-                before,
-                after,
+/// Where a CFI led, and how.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct CfiResolution<T> {
+    /// The range the CFI names. A point CFI gives an empty range.
+    pub range: T,
+    /// The looser of the two ends' [`CfiMatch`].
+    pub how: CfiMatch,
+}
+
+/// The CFIs of one chapter.
+///
+/// Holds where every character of the chapter plain text sits in the
+/// chapter's element tree, so that any number of positions can be converted
+/// after reading the chapter once. Make one with [`Book::chapter_cfi`]. It
+/// does not borrow the book, and does not follow later changes to it.
+pub struct ChapterCfi {
+    chapter_index: usize,
+    spine: Spine,
+    /// The two steps that name this chapter, in front of the `!`.
+    head: [Component; 2],
+    map: ChapterMap,
+}
+
+impl std::fmt::Debug for ChapterCfi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChapterCfi")
+            .field("chapter_index", &self.chapter_index)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ChapterCfi {
+    /// The chapter these CFIs are about.
+    pub fn chapter_index(&self) -> usize {
+        self.chapter_index
+    }
+
+    /// The CFI of a position in this chapter. Offsets past the chapter end
+    /// clamp to the end. `None` if no CFI leads back to the position, which
+    /// can happen only in markup nested too deeply.
+    ///
+    /// The CFI is the numeric path alone. For a position that is stored, use
+    /// [`cfi_with_text`](Self::cfi_with_text).
+    pub fn cfi_for(&self, offset: CharOffset) -> Option<String> {
+        crate::book::guarded_default(|| {
+            let point = self.point(offset.get())?;
+            Some(format!("epubcfi({})", format_components(&point)))
+        })
+    }
+
+    /// Like [`cfi_for`](Self::cfi_for), with a text assertion: up to
+    /// `context_chars` characters (64 at most) on each side of the position,
+    /// so that the position can be found again when the numeric path has
+    /// drifted. A position that is not inside a run of text gets no assertion.
+    ///
+    /// The characters are those of the chapter plain text, so the assertion
+    /// helps when the CFI is read back by this library. Another reading system
+    /// may not find them in its document and should then ignore it.
+    pub fn cfi_with_text(&self, offset: CharOffset, context_chars: usize) -> Option<String> {
+        crate::book::guarded_default(|| {
+            let mut point = self.point(offset.get())?;
+            self.assert_text(&mut point, offset.get(), context_chars);
+            Some(format!("epubcfi({})", format_components(&point)))
+        })
+    }
+
+    /// The range CFI of a range in this chapter. A range that starts inside a
+    /// formula starts at the formula. For a range that is stored, use
+    /// [`cfi_for_range_with_text`](Self::cfi_for_range_with_text).
+    pub fn cfi_for_range(&self, range: TextRange) -> Option<String> {
+        crate::book::guarded_default(|| {
+            let (start, end) = self.ends(range.start().get(), range.end().get())?;
+            Some(format_range(&start, &end))
+        })
+    }
+
+    /// Like [`cfi_for_range`](Self::cfi_for_range), with a text assertion at
+    /// both ends as [`cfi_with_text`](Self::cfi_with_text) writes it.
+    pub fn cfi_for_range_with_text(
+        &self,
+        range: TextRange,
+        context_chars: usize,
+    ) -> Option<String> {
+        crate::book::guarded_default(|| {
+            let (mut start, mut end) = self.ends(range.start().get(), range.end().get())?;
+            self.assert_text(&mut start, range.start().get(), context_chars);
+            self.assert_text(&mut end, range.end().get(), context_chars);
+            Some(format_range(&start, &end))
+        })
+    }
+
+    /// The position a CFI names in this chapter. A range CFI gives its start.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) if the CFI
+    /// is malformed or oversized;
+    /// [`ErrorKind::NotFound`](crate::ErrorKind::NotFound) if it names another
+    /// chapter, or a place this chapter does not have.
+    pub fn resolve(&self, cfi: &str) -> Result<CharOffset> {
+        crate::book::guard(|| {
+            let (start, _) = parse(cfi)?;
+            Ok(self.end(&start)?.0)
+        })
+    }
+
+    /// The range a range CFI names in this chapter. A point CFI gives an
+    /// empty range at that point. Fails as [`resolve`](Self::resolve) does,
+    /// for either end.
+    pub fn resolve_range(&self, cfi: &str) -> Result<TextRange> {
+        crate::book::guard(|| Ok(self.resolve_detailed(cfi)?.range))
+    }
+
+    /// Like [`resolve_range`](Self::resolve_range), and also tells how closely
+    /// the CFI named the range.
+    pub fn resolve_detailed(&self, cfi: &str) -> Result<CfiResolution<TextRange>> {
+        crate::book::guard(|| {
+            let (start, end) = parse(cfi)?;
+            let (start, mut how) = self.end(&start)?;
+            let end = match &end {
+                Some(end) => {
+                    let (end, end_how) = self.end(end)?;
+                    how = how.max(end_how);
+                    end
+                }
+                None => start,
             };
-        }
-        Some(format!("epubcfi({})", format_components(&point)))
-    })
-}
+            Ok(CfiResolution {
+                range: TextRange::new(start, end),
+                how,
+            })
+        })
+    }
 
-/// Generate a range CFI between two positions. Endpoints are
-/// ordered automatically when given backwards.
-pub fn cfi_for_range(book: &Book, start: BookPosition, end: BookPosition) -> Option<String> {
-    crate::book::guarded_default(|| {
-        let (start, end) = if end < start {
-            (end, start)
+    fn build(book: &Book, chapter_index: usize, spine: Spine) -> Result<Self> {
+        #[cfg(test)]
+        crate::location::count_chapter_read();
+        let chapter = book
+            .chapter_ref(chapter_index)
+            .ok_or_else(|| Error::invalid_input("the book has no such chapter"))?;
+        let spine_index = if spine.is_unnumbered() {
+            chapter_index
         } else {
-            (start, end)
+            chapter.spine_index()
         };
-        let a = if start < end {
-            range_start_point(book, start.chapter_index, start.char_offset.get())?
-        } else {
-            point_for_position(book, start.chapter_index, start.char_offset.get())?
-        };
-        let b = point_for_position(book, end.chapter_index, end.char_offset.get())?;
-        // Longest common prefix, but never absorb a terminating
-        // offset into the parent: offsets stay in the local paths.
-        let mut common = 0usize;
-        while common < a.len()
-            && common < b.len()
-            && a[common] == b[common]
-            && !matches!(
-                a[common],
-                Component::Offset(_) | Component::TextOffset { .. }
-            )
+        let head = [
+            Component::Step {
+                index: spine.step,
+                assertion: None,
+            },
+            Component::Step {
+                index: (spine_index + 1) * 2,
+                assertion: chapter.itemref_id().map(str::to_string),
+            },
+        ];
+        Ok(Self {
+            chapter_index,
+            spine,
+            head,
+            map: ChapterMap::build(chapter.xhtml()?, chapter.href()),
+        })
+    }
+
+    /// The components of a position.
+    fn point(&self, offset: usize) -> Option<Vec<Component>> {
+        self.point_at(offset, false)
+    }
+
+    /// The components of the two ends of a range.
+    fn ends(&self, start: usize, end: usize) -> Option<(Vec<Component>, Vec<Component>)> {
+        Some((self.point_at(start, start < end)?, self.point(end)?))
+    }
+
+    fn point_at(&self, offset: usize, starts_range: bool) -> Option<Vec<Component>> {
+        let formula = starts_range
+            .then(|| self.map.formula_around(offset))
+            .flatten();
+        let inside_formula = formula.is_some();
+        let content = formula.unwrap_or_else(|| self.map.components_for_offset(offset));
+        // In a chapter nested beyond the depth cap, the tree is flattened and a path can
+        // lead back to another position. Such a position gets no CFI.
+        if self.map.flattened()
+            && !inside_formula
+            && self.map.follow(&content).offset != offset.min(self.map.plain.len)
         {
-            common += 1;
+            return None;
         }
-        // The parent must at least address the spine element so the
-        // local paths stay unambiguous across chapters.
-        let common = common.max(1).min(a.len()).min(b.len());
-        Some(format!(
-            "epubcfi({},{},{})",
-            format_components(&a[..common]),
-            format_components(&a[common..]),
-            format_components(&b[common..])
+        let mut components = self.head.to_vec();
+        components.push(Component::Indirection);
+        components.extend(content);
+        Some(components)
+    }
+
+    /// Put a text assertion on a point that ends in a character offset.
+    fn assert_text(&self, point: &mut [Component], offset: usize, context_chars: usize) {
+        let plain = &self.map.plain;
+        let mut offset = offset.min(plain.len);
+        // Where the path cannot name the position (inside a formula, say), assert the text
+        // at the place it does name, so that the CFI resolves there.
+        if let Some(at) = point.iter().position(|c| *c == Component::Indirection) {
+            let followed = self.map.follow(&point[at + 1..]);
+            if followed.found {
+                offset = followed.offset;
+            }
+        }
+        let context = context_chars.min(64);
+        if let Some(last) = point.last_mut() {
+            if let Component::Offset(n) = *last {
+                *last = Component::TextOffset {
+                    offset: n,
+                    before: plain
+                        .slice(offset.saturating_sub(context), offset)
+                        .to_string(),
+                    after: plain
+                        .slice(offset, (offset + context).min(plain.len))
+                        .to_string(),
+                };
+            }
+        }
+    }
+
+    /// Where one end of a CFI leads.
+    fn end(&self, target: &Target) -> Result<(CharOffset, CfiMatch)> {
+        let (chapter_index, chapter_how) = self.spine.chapter_of(target)?;
+        if chapter_index != self.chapter_index {
+            return Err(Error::not_found("the CFI names another chapter"));
+        }
+        let located = self.map.locate(&target.content)?;
+        Ok((
+            CharOffset::new(located.offset),
+            located.how.max(chapter_how),
         ))
-    })
+    }
 }
 
-/// Resolve a point CFI to a chapter + char offset position.
-/// Range CFIs resolve to their start point.
-pub fn resolve_cfi(book: &Book, cfi: &str) -> Option<BookPosition> {
-    crate::book::guarded_default(|| {
-        let (start, _) = parse_cfi(cfi)?;
-        resolve_point(book, &start)
-    })
+/// What tells the chapters of a book apart in a CFI.
+#[derive(Clone)]
+struct Spine {
+    /// The step of the `spine` element in the package document.
+    step: usize,
+    /// `(itemref id, idref, spine_index)` of every chapter.
+    chapters: Vec<(Option<String>, Option<String>, usize)>,
 }
 
-/// Resolve a range CFI. A point CFI resolves to an empty range
-/// at that point.
-pub fn resolve_cfi_range(book: &Book, cfi: &str) -> Option<BookRange> {
-    crate::book::guarded_default(|| {
-        let (start, end) = parse_cfi(cfi)?;
-        let start = resolve_point(book, &start)?;
-        let end = match &end {
-            Some(end) => resolve_point(book, end)?,
-            None => start,
+impl Spine {
+    fn of(book: &Book) -> Self {
+        Self {
+            // A book made by hand has no package document; `spine` is its third child then.
+            step: if book.spine_cfi_step == 0 {
+                6
+            } else {
+                book.spine_cfi_step
+            },
+            chapters: book
+                .chapter_refs()
+                .map(|c| {
+                    (
+                        c.itemref_id().map(str::to_string),
+                        c.idref().map(str::to_string),
+                        c.spine_index(),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// A book made by hand may leave every `spine_index` at 0; the chapter
+    /// index stands in for it then.
+    fn is_unnumbered(&self) -> bool {
+        self.chapters.iter().all(|c| c.2 == 0)
+    }
+
+    /// The chapter a CFI names, and how closely its two spine steps named it.
+    fn chapter_of(&self, target: &Target) -> Result<(usize, CfiMatch)> {
+        if target.spine_step != self.step {
+            return Err(Error::invalid_input("the CFI does not start at the spine"));
+        }
+        let unnumbered = self.is_unnumbered();
+        // The assertion is the `id` of the spine `itemref`. CFIs that write
+        // the manifest id it refers to are read too.
+        let by_id = target.id.as_deref().and_then(|id| {
+            self.chapters
+                .iter()
+                .position(|c| c.0.as_deref() == Some(id))
+                .or_else(|| {
+                    self.chapters
+                        .iter()
+                        .position(|c| c.1.as_deref() == Some(id))
+                })
+        });
+        if let Some(index) = by_id {
+            let number = if unnumbered {
+                index
+            } else {
+                self.chapters[index].2
+            };
+            let how = if number == target.spine_index {
+                CfiMatch::Exact
+            } else {
+                CfiMatch::Relocated
+            };
+            return Ok((index, how));
+        }
+        let by_number = if unnumbered {
+            (target.spine_index < self.chapters.len()).then_some(target.spine_index)
+        } else {
+            self.chapters.iter().position(|c| c.2 == target.spine_index)
         };
-        Some(BookRange::new(start, end))
-    })
+        // An `id` that no chapter has says the book is not the one the CFI was made from.
+        let how = if target.id.is_some() {
+            CfiMatch::Snapped
+        } else {
+            CfiMatch::Exact
+        };
+        by_number
+            .map(|index| (index, how))
+            .ok_or_else(|| Error::not_found("the CFI names a chapter the book does not have"))
+    }
+}
+
+/// One end of a parsed CFI.
+struct Target {
+    spine_step: usize,
+    spine_index: usize,
+    id: Option<String>,
+    /// The components inside the chapter.
+    content: Vec<Component>,
+}
+
+impl Target {
+    fn new(components: Vec<Component>) -> Option<Self> {
+        // Expect: /spineStep /itemStep [! content...]. The
+        // indirection is required by the spec but some generators
+        // omit it; accept both.
+        let mut steps = components.into_iter();
+        let spine_step = match steps.next()? {
+            Component::Step { index, .. } if index % 2 == 0 => index,
+            _ => return None,
+        };
+        let (item, id) = match steps.next()? {
+            Component::Step { index, assertion } if index % 2 == 0 => (index, assertion),
+            _ => return None,
+        };
+        let mut content: Vec<Component> = steps.collect();
+        if content.first() == Some(&Component::Indirection) {
+            content.remove(0);
+        }
+        Some(Self {
+            spine_step,
+            spine_index: item / 2 - 1,
+            id,
+            content,
+        })
+    }
+}
+
+fn parse(cfi: &str) -> Result<(Target, Option<Target>)> {
+    let invalid = || Error::invalid_input("not an EPUB CFI, or too long a one");
+    let (start, end) = parse_cfi(cfi).ok_or_else(invalid)?;
+    let start = Target::new(start).ok_or_else(invalid)?;
+    let end = match end {
+        Some(end) => Some(Target::new(end).ok_or_else(invalid)?),
+        None => None,
+    };
+    Ok((start, end))
+}
+
+/// `epubcfi(parent,start,end)` of two points.
+fn format_range(start: &[Component], end: &[Component]) -> String {
+    // Longest common prefix, but never absorb a terminating
+    // offset into the parent: offsets stay in the local paths.
+    let common = start
+        .iter()
+        .zip(end)
+        .take_while(|(a, b)| {
+            a == b && !matches!(a, Component::Offset(_) | Component::TextOffset { .. })
+        })
+        .count();
+    // The parent must at least address the spine element so the
+    // local paths stay unambiguous across chapters.
+    let common = common.max(1).min(start.len()).min(end.len());
+    format!(
+        "epubcfi({},{},{})",
+        format_components(&start[..common]),
+        format_components(&start[common..]),
+        format_components(&end[common..])
+    )
+}
+
+/// The chapters read while resolving CFIs, the last used first. Two are kept,
+/// for ranges that cross from one chapter into the next.
+struct Chapters<'a> {
+    book: &'a Book,
+    spine: Spine,
+    read: Vec<ChapterCfi>,
+}
+
+impl<'a> Chapters<'a> {
+    fn new(book: &'a Book) -> Self {
+        Self {
+            book,
+            spine: Spine::of(book),
+            read: Vec::new(),
+        }
+    }
+
+    fn end(&mut self, target: &Target) -> Result<(BookPosition, CfiMatch)> {
+        let (chapter_index, _) = self.spine.chapter_of(target)?;
+        match self
+            .read
+            .iter()
+            .position(|c| c.chapter_index == chapter_index)
+        {
+            Some(at) => {
+                let chapter = self.read.remove(at);
+                self.read.insert(0, chapter);
+            }
+            None => {
+                self.read.truncate(1);
+                let chapter = ChapterCfi::build(self.book, chapter_index, self.spine.clone())?;
+                self.read.insert(0, chapter);
+            }
+        }
+        let (offset, how) = self.read[0].end(target)?;
+        Ok((BookPosition::new(chapter_index, offset), how))
+    }
+
+    fn range(&mut self, cfi: &str) -> Result<CfiResolution<BookRange>> {
+        let (start, end) = parse(cfi)?;
+        let (a, mut how) = self.end(&start)?;
+        let b = match &end {
+            Some(end) => {
+                let (b, end_how) = self.end(end)?;
+                how = how.max(end_how);
+                b
+            }
+            None => a,
+        };
+        Ok(CfiResolution {
+            range: BookRange::new(a, b),
+            how,
+        })
+    }
+}
+
+impl Book {
+    /// The EPUB CFI of a position. Offsets past the chapter end clamp to the
+    /// end. `None` if the book has no such chapter, or if no CFI leads back to
+    /// the position (which can happen only in markup nested too deeply).
+    ///
+    /// The CFI asserts the text around the position, as
+    /// [`ChapterCfi::cfi_with_text`] does with 16 characters on each side, so
+    /// that a stored one can still be resolved after the book changes.
+    ///
+    /// Each call reads the chapter. For many positions of one chapter, use
+    /// [`chapter_cfi`](Self::chapter_cfi).
+    ///
+    /// The string holds up to 16 characters of the book's text on each side
+    /// of the position. Where the book's text must not leave the app (a log,
+    /// a server), use [`ChapterCfi::cfi_for`], which writes the numeric path
+    /// alone.
+    ///
+    /// ```
+    /// use hayate_kumihan::{Book, BookPosition, Chapter, CharOffset};
+    ///
+    /// let mut chapter = Chapter::default();
+    /// chapter.xhtml = "<html><head></head><body><p>本文です。</p></body></html>".to_string();
+    /// let mut book = Book::default();
+    /// book.chapters.push(chapter);
+    ///
+    /// let position = BookPosition::new(0, CharOffset::new(2));
+    /// let cfi = book.cfi_for_position(position).unwrap();
+    /// assert_eq!(cfi, "epubcfi(/6/2!/4/2/1:2[本文,です。])");
+    /// assert_eq!(book.resolve_cfi(&cfi).unwrap(), position);
+    /// ```
+    pub fn cfi_for_position(&self, position: BookPosition) -> Option<String> {
+        crate::book::guarded_default(|| {
+            self.chapter_cfi(position.chapter_index)
+                .ok()?
+                .cfi_with_text(position.char_offset, STORED_CONTEXT_CHARS)
+        })
+    }
+
+    /// The range CFI of a range, which may cross chapters. Other reading
+    /// systems often cannot use a range that does; to store a highlight, split
+    /// it with [`BookRange::chapter_ranges`]. Both ends assert the text around
+    /// them, as [`cfi_for_position`](Self::cfi_for_position) does, so the
+    /// string holds text of the book; [`ChapterCfi::cfi_for_range`] writes a
+    /// range in one chapter without it.
+    pub fn cfi_for_range(&self, range: BookRange) -> Option<String> {
+        crate::book::guarded_default(|| {
+            let (start, end) = (range.start(), range.end());
+            let first = self.chapter_cfi(start.chapter_index).ok()?;
+            if end.chapter_index == start.chapter_index {
+                let range = TextRange::new(start.char_offset, end.char_offset);
+                return first.cfi_for_range_with_text(range, STORED_CONTEXT_CHARS);
+            }
+            let last = self.chapter_cfi(end.chapter_index).ok()?;
+            let mut a = first.point_at(start.char_offset.get(), true)?;
+            first.assert_text(&mut a, start.char_offset.get(), STORED_CONTEXT_CHARS);
+            let mut b = last.point(end.char_offset.get())?;
+            last.assert_text(&mut b, end.char_offset.get(), STORED_CONTEXT_CHARS);
+            Some(format_range(&a, &b))
+        })
+    }
+
+    /// The range CFI of a range within one chapter, with text assertions as
+    /// [`cfi_for_position`](Self::cfi_for_position) writes them, so the string
+    /// holds text of the book; [`ChapterCfi::cfi_for_range`] writes the range
+    /// without it.
+    pub fn cfi_for_chapter_range(&self, range: ChapterRange) -> Option<String> {
+        crate::book::guarded_default(|| {
+            self.chapter_cfi(range.chapter_index())
+                .ok()?
+                .cfi_for_range_with_text(range.range(), STORED_CONTEXT_CHARS)
+        })
+    }
+
+    /// The position an EPUB CFI names. A range CFI gives its start.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) if the CFI
+    /// is malformed or oversized;
+    /// [`ErrorKind::NotFound`](crate::ErrorKind::NotFound) if the book has no
+    /// such chapter or place.
+    pub fn resolve_cfi(&self, cfi: &str) -> Result<BookPosition> {
+        crate::book::guard(|| {
+            let (start, _) = parse(cfi)?;
+            Ok(Chapters::new(self).end(&start)?.0)
+        })
+    }
+
+    /// The range an EPUB range CFI names. A point CFI gives an empty range at
+    /// that point. Fails as [`resolve_cfi`](Self::resolve_cfi) does, for
+    /// either end.
+    pub fn resolve_cfi_range(&self, cfi: &str) -> Result<BookRange> {
+        crate::book::guard(|| Ok(Chapters::new(self).range(cfi)?.range))
+    }
+
+    /// Resolve many CFIs, reading each chapter they name once. The answers are
+    /// in the order of `cfis`, each as
+    /// [`resolve_cfi_range`](Self::resolve_cfi_range) would give it, together
+    /// with how closely the CFI named the range.
+    pub fn resolve_cfis<S: AsRef<str>>(&self, cfis: &[S]) -> Vec<Result<CfiResolution<BookRange>>> {
+        crate::book::guarded(
+            || {
+                cfis.iter()
+                    .map(|_| Err(Error::panicked("the CFIs could not be resolved")))
+                    .collect()
+            },
+            || {
+                let mut chapters = Chapters::new(self);
+                // Take the CFIs chapter by chapter, so that a chapter is read once.
+                let mut order: Vec<(Option<usize>, usize)> = cfis
+                    .iter()
+                    .enumerate()
+                    .map(|(i, cfi)| {
+                        let chapter = parse(cfi.as_ref())
+                            .and_then(|(start, _)| chapters.spine.chapter_of(&start));
+                        (chapter.ok().map(|(index, _)| index), i)
+                    })
+                    .collect();
+                order.sort_unstable();
+                let mut out: Vec<(usize, Result<CfiResolution<BookRange>>)> = order
+                    .into_iter()
+                    .map(|(_, i)| (i, crate::book::guard(|| chapters.range(cfis[i].as_ref()))))
+                    .collect();
+                out.sort_unstable_by_key(|&(i, _)| i);
+                out.into_iter().map(|(_, answer)| answer).collect()
+            },
+        )
+    }
+
+    /// Read one chapter for converting many of its positions and CFIs.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) if
+    /// `chapter_index` is not a chapter of the book.
+    pub fn chapter_cfi(&self, chapter_index: usize) -> Result<ChapterCfi> {
+        crate::book::guard(|| ChapterCfi::build(self, chapter_index, Spine::of(self)))
+    }
 }
 
 // ----------------------------------------------------------------
@@ -322,17 +830,24 @@ fn parse_components(s: &str) -> Option<Vec<Component>> {
                     },
                     None => Component::Offset(offset),
                 });
-                // Temporal (~) / spatial (@) offsets may follow;
-                // they do not change the text position.
-                while i < bytes.len() && matches!(bytes[i], b'~' | b'@') {
+            }
+            // Temporal (`~`) and spatial (`@x:y`) offsets, after a step or a character
+            // offset. They name a time or a point of an image, not a place in the text.
+            marker @ (b'~' | b'@') if !components.is_empty() => {
+                i += 1;
+                let number = |i: &mut usize| {
+                    while *i < bytes.len() && (bytes[*i].is_ascii_digit() || bytes[*i] == b'.') {
+                        *i += 1;
+                    }
+                };
+                number(&mut i);
+                if marker == b'@' && bytes.get(i) == Some(&b':') {
                     i += 1;
-                    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
-                        i += 1;
-                    }
-                    if i < bytes.len() && bytes[i] == b'[' {
-                        let (_, next) = parse_assertion(s, i)?;
-                        i = next;
-                    }
+                    number(&mut i);
+                }
+                if bytes.get(i) == Some(&b'[') {
+                    let (_, next) = parse_assertion(s, i)?;
+                    i = next;
                 }
             }
             _ => return None,
@@ -417,157 +932,6 @@ fn parse_cfi(cfi: &str) -> Option<(Vec<Component>, Option<Vec<Component>>)> {
 }
 
 // ----------------------------------------------------------------
-// Generation: position -> components
-// ----------------------------------------------------------------
-
-fn point_for_position(
-    book: &Book,
-    chapter_index: usize,
-    char_offset: usize,
-) -> Option<Vec<Component>> {
-    point_at(book, chapter_index, char_offset, false)
-}
-
-/// The point a non-empty range starts at.
-fn range_start_point(
-    book: &Book,
-    chapter_index: usize,
-    char_offset: usize,
-) -> Option<Vec<Component>> {
-    point_at(book, chapter_index, char_offset, true)
-}
-
-fn point_at(
-    book: &Book,
-    chapter_index: usize,
-    char_offset: usize,
-    starts_range: bool,
-) -> Option<Vec<Component>> {
-    let chapter = book.chapters.get(chapter_index)?;
-    let spine_step = if book.spine_cfi_step == 0 {
-        6
-    } else {
-        book.spine_cfi_step
-    };
-    // Hand-built books may leave every spine_index at 0; fall
-    // back to the chapter index in that case.
-    let spine_index = if chapter.spine_index == 0
-        && chapter_index != 0
-        && book.chapters.iter().all(|c| c.spine_index == 0)
-    {
-        chapter_index
-    } else {
-        chapter.spine_index
-    };
-    let mut components = vec![
-        Component::Step {
-            index: spine_step,
-            assertion: None,
-        },
-        Component::Step {
-            index: (spine_index + 1) * 2,
-            assertion: chapter.idref.clone(),
-        },
-        Component::Indirection,
-    ];
-    let mapped = ChapterMap::build(chapter);
-    let formula = starts_range
-        .then(|| mapped.formula_around(char_offset))
-        .flatten();
-    let inside_formula = formula.is_some();
-    let content = formula.unwrap_or_else(|| mapped.components_for_offset(char_offset));
-    // In a chapter nested beyond the depth cap, the tree is flattened and a path can
-    // lead back to another position. Such a position gets no CFI.
-    if mapped.flattened()
-        && !inside_formula
-        && mapped.offset_for_components(&content) != char_offset.min(mapped.plain_len)
-    {
-        return None;
-    }
-    components.extend(content);
-    Some(components)
-}
-
-// ----------------------------------------------------------------
-// Resolution: components -> position
-// ----------------------------------------------------------------
-
-fn resolve_point(book: &Book, components: &[Component]) -> Option<BookPosition> {
-    // Expect: /spineStep /itemStep [! content...]. The
-    // indirection is required by the spec but some generators
-    // omit it; accept both.
-    let mut steps = components.iter();
-    let _spine_step = match steps.next()? {
-        Component::Step { index, .. } if index % 2 == 0 => *index,
-        _ => return None,
-    };
-    let (item_index, assertion) = match steps.next()? {
-        Component::Step { index, assertion } if index % 2 == 0 => (*index, assertion.clone()),
-        _ => return None,
-    };
-    let spine_index = item_index / 2 - 1;
-    let chapter_index = assertion
-        .as_deref()
-        .and_then(|id| {
-            book.chapters
-                .iter()
-                .position(|c| c.idref.as_deref() == Some(id))
-        })
-        .or_else(|| {
-            book.chapters
-                .iter()
-                .position(|c| c.spine_index == spine_index)
-        })
-        .or_else(|| {
-            // Hand-built books without spine information.
-            (spine_index < book.chapters.len()).then_some(spine_index)
-        })?;
-    let rest: Vec<Component> = steps.cloned().collect();
-    let content: &[Component] = match rest.first() {
-        Some(Component::Indirection) => &rest[1..],
-        _ => &rest[..],
-    };
-    let chapter = &book.chapters[chapter_index];
-    let mapped = ChapterMap::build(chapter);
-    let mut char_offset = mapped.offset_for_components(content);
-    // Text assertion relocation: when the assertion text does
-    // not surround the resolved point (the book changed since
-    // the CFI was minted), search the chapter plain text for
-    // the asserted context and move to the nearest match.
-    if let Some(Component::TextOffset { before, after, .. }) = content.last() {
-        if !(before.is_empty() && after.is_empty()) {
-            let plain = crate::book::chapter_plain_text(chapter);
-            let chars: Vec<char> = plain.chars().collect();
-            let before_chars: Vec<char> = before.chars().collect();
-            let after_chars: Vec<char> = after.chars().collect();
-            let matches_at = |pos: usize| -> bool {
-                pos >= before_chars.len()
-                    && chars[pos - before_chars.len()..pos] == before_chars[..]
-                    && pos + after_chars.len() <= chars.len()
-                    && chars[pos..pos + after_chars.len()] == after_chars[..]
-            };
-            if !matches_at(char_offset.min(chars.len())) {
-                let mut best: Option<usize> = None;
-                for pos in 0..=chars.len() {
-                    if matches_at(pos)
-                        && best.is_none_or(|b| pos.abs_diff(char_offset) < b.abs_diff(char_offset))
-                    {
-                        best = Some(pos);
-                    }
-                }
-                if let Some(pos) = best {
-                    char_offset = pos;
-                }
-            }
-        }
-    }
-    Some(BookPosition {
-        chapter_index,
-        char_offset: CharOffset::new(char_offset),
-    })
-}
-
-// ----------------------------------------------------------------
 // Chapter tree + plain-text mapping
 // ----------------------------------------------------------------
 
@@ -588,15 +952,75 @@ enum SegmentKind {
     Zero,
 }
 
-#[derive(Debug, Clone)]
+/// What a segment's CFI path leads to.
+#[derive(Debug, Clone, Copy)]
+enum SegmentNode {
+    /// The text chunk of a [`SegmentKind::Text`] segment.
+    Text,
+    Element(usize),
+    /// The text behind an element (the closing quote of `q`).
+    After(usize),
+}
+
+#[derive(Debug, Clone, Copy)]
 struct Segment {
     kind: SegmentKind,
-    /// Path of the text chunk (Text) or element (others).
-    path: Vec<Component>,
+    node: SegmentNode,
+    /// Where `node` stands in document order, as [`CountTree::walk`] gives it.
+    order: CountOrder,
     plain_start: usize,
     plain_len: usize,
     /// Whether the segment's block survived plain-text filtering.
     counted: bool,
+}
+
+impl Segment {
+    fn plain_end(&self) -> usize {
+        self.plain_start + self.plain_len
+    }
+
+    fn is_text(&self) -> bool {
+        matches!(self.kind, SegmentKind::Text { .. })
+    }
+}
+
+/// The chapter plain text, with a table to find a character without counting from the start.
+struct Plain {
+    text: String,
+    /// The byte offset of every [`Plain::STRIDE`]th character.
+    marks: Vec<usize>,
+    len: usize,
+}
+
+impl Plain {
+    const STRIDE: usize = 512;
+
+    fn new(text: String) -> Self {
+        let mut marks = Vec::new();
+        let mut len = 0;
+        for (byte, _) in text.char_indices() {
+            if len % Self::STRIDE == 0 {
+                marks.push(byte);
+            }
+            len += 1;
+        }
+        Self { text, marks, len }
+    }
+
+    fn byte_of(&self, index: usize) -> usize {
+        if index >= self.len {
+            return self.text.len();
+        }
+        let from = self.marks[index / Self::STRIDE];
+        self.text[from..]
+            .char_indices()
+            .nth(index % Self::STRIDE)
+            .map_or(self.text.len(), |(byte, _)| from + byte)
+    }
+
+    fn slice(&self, from: usize, to: usize) -> &str {
+        &self.text[self.byte_of(from)..self.byte_of(to)]
+    }
 }
 
 /// Where every part of the chapter plain text sits in the element tree that CFI steps count.
@@ -604,14 +1028,26 @@ struct Segment {
 /// which child each element and text chunk is.
 struct ChapterMap {
     tree: CountTree,
+    /// In the order of the plain text.
     segments: Vec<Segment>,
-    plain_len: usize,
+    /// The segments that count, as indices into `segments`.
+    counted: Vec<usize>,
+    /// `(chunk, index into segments)` of the text segments, sorted.
+    by_chunk: Vec<(usize, usize)>,
+    /// Indices into `segments` in document order, which the plain text does not always follow.
+    by_order: Vec<usize>,
+    plain: Plain,
+}
+
+/// Where a CFI leads in a chapter.
+struct Located {
+    offset: usize,
+    how: CfiMatch,
 }
 
 impl ChapterMap {
-    fn build(chapter: &Chapter) -> Self {
-        let xhtml = chapter.xhtml.as_str();
-        let (plain_len, runs) = trace_origins(xhtml, &chapter.href);
+    fn build(xhtml: &str, href: &str) -> Self {
+        let (plain, runs) = trace_origins(xhtml, href);
         let tree = CountTree::build(xhtml);
         let closed: HashMap<usize, usize> = tree
             .elements
@@ -622,7 +1058,7 @@ impl ChapterMap {
         let mut segments: Vec<Segment> = Vec::with_capacity(runs.len());
         let mut cursor = CharCursor::default();
         for run in runs {
-            let (kind, path) = match run.kind {
+            let (kind, node, order) = match run.kind {
                 OriginKind::Text => {
                     let Some(chunk) = tree.chunk_at(run.src) else {
                         continue;
@@ -638,35 +1074,33 @@ impl ChapterMap {
                             if previous == chunk
                                 && last.counted == run.counted
                                 && from + last.plain_len == base
-                                && last.plain_start + last.plain_len == run.plain_start
+                                && last.plain_end() == run.plain_start
                             {
                                 last.plain_len += run.plain_len;
                                 continue;
                             }
                         }
                     }
-                    let parent = &tree.chunks[chunk];
-                    let mut path = element_components(&tree, parent.parent);
-                    path.push(Component::Step {
-                        index: parent.step,
-                        assertion: None,
-                    });
-                    (SegmentKind::Text { chunk, base }, path)
+                    (
+                        SegmentKind::Text { chunk, base },
+                        SegmentNode::Text,
+                        tree.chunk_order(chunk),
+                    )
                 }
                 OriginKind::Added | OriginKind::Anchor => {
-                    let path = if let Some(element) = tree.opened_at(run.src) {
-                        element_components(&tree, element)
+                    let (node, order) = if let Some(element) = tree.opened_at(run.src) {
+                        (SegmentNode::Element(element), tree.element_order(element))
                     } else if let Some(&element) = closed.get(&run.src) {
-                        let mut path = element_components(&tree, element);
                         // The closing quote of `q` stands behind the element, at the start of
                         // the text that follows. A cell end belongs to the cell.
-                        if tree.elements[element].name == "q" {
-                            if let Some(Component::Step { index, assertion }) = path.last_mut() {
-                                *index += 1;
-                                *assertion = None;
-                            }
+                        let e = &tree.elements[element];
+                        match e.parent {
+                            Some(parent) if e.name == "q" => (
+                                SegmentNode::After(element),
+                                tree.gap_order(parent, e.step + 1),
+                            ),
+                            _ => (SegmentNode::Element(element), tree.element_order(element)),
                         }
-                        path
                     } else {
                         continue;
                     };
@@ -681,21 +1115,42 @@ impl ChapterMap {
                         OriginKind::Added => SegmentKind::Synthetic,
                         _ => SegmentKind::Zero,
                     };
-                    (kind, path)
+                    (kind, node, order)
                 }
             };
             segments.push(Segment {
                 kind,
-                path,
+                node,
+                order,
                 plain_start: run.plain_start,
                 plain_len: run.plain_len,
                 counted: run.counted,
             });
         }
+        debug_assert!(segments
+            .windows(2)
+            .all(|w| w[0].plain_start <= w[1].plain_start));
+        let counted = (0..segments.len())
+            .filter(|&i| segments[i].counted)
+            .collect();
+        let mut by_chunk: Vec<(usize, usize)> = segments
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| match s.kind {
+                SegmentKind::Text { chunk, .. } => Some((chunk, i)),
+                _ => None,
+            })
+            .collect();
+        by_chunk.sort_unstable();
+        let mut by_order: Vec<usize> = (0..segments.len()).collect();
+        by_order.sort_by_key(|&i| segments[i].order);
         Self {
             tree,
             segments,
-            plain_len,
+            counted,
+            by_chunk,
+            by_order,
+            plain: Plain::new(plain),
         }
     }
 
@@ -705,124 +1160,318 @@ impl ChapterMap {
         self.tree.flattened
     }
 
+    /// The counted segments that start at or in front of `offset`, the nearest first, as far
+    /// back as one that could hold `offset` or end at it.
+    fn around(&self, offset: usize) -> impl Iterator<Item = &Segment> {
+        let after = self
+            .counted
+            .partition_point(|&i| self.segments[i].plain_start <= offset);
+        self.counted[..after]
+            .iter()
+            .rev()
+            .map(|&i| &self.segments[i])
+            .take_while(move |s| s.plain_end() >= offset)
+    }
+
     /// The formula that `char_offset` is inside of. A point inside one moves on to what
     /// follows it, which would leave the formula out of a range that starts there.
     fn formula_around(&self, char_offset: usize) -> Option<Vec<Component>> {
         // Only a formula adds several characters that the file does not hold.
-        self.segments
-            .iter()
+        self.around(char_offset)
             .find(|s| {
-                s.counted
-                    && s.kind == SegmentKind::Synthetic
+                s.kind == SegmentKind::Synthetic
                     && s.plain_start < char_offset
-                    && char_offset < s.plain_start + s.plain_len
+                    && char_offset < s.plain_end()
             })
-            .map(|s| s.path.clone())
+            .map(|s| self.path_of(s))
+    }
+
+    /// The components of a segment's chunk or element.
+    fn path_of(&self, segment: &Segment) -> Vec<Component> {
+        match (segment.node, segment.kind) {
+            (SegmentNode::Element(element), _) => element_components(&self.tree, element),
+            (SegmentNode::After(element), _) => {
+                let mut path = element_components(&self.tree, element);
+                if let Some(Component::Step { index, assertion }) = path.last_mut() {
+                    *index += 1;
+                    *assertion = None;
+                }
+                path
+            }
+            (SegmentNode::Text, SegmentKind::Text { chunk, .. }) => {
+                let chunk = &self.tree.chunks[chunk];
+                let mut path = element_components(&self.tree, chunk.parent);
+                path.push(Component::Step {
+                    index: chunk.step,
+                    assertion: None,
+                });
+                path
+            }
+            (SegmentNode::Text, _) => Vec::new(),
+        }
     }
 
     /// DOM components for a plain-text offset.
     fn components_for_offset(&self, char_offset: usize) -> Vec<Component> {
-        let offset = char_offset.min(self.plain_len);
-        let counted: Vec<&Segment> = self.segments.iter().filter(|s| s.counted).collect();
-        // Prefer a text segment containing the offset.
-        for segment in &counted {
-            if matches!(segment.kind, SegmentKind::Text { .. })
-                && offset >= segment.plain_start
-                && offset < segment.plain_start + segment.plain_len
-            {
-                return self.text_components(segment, offset - segment.plain_start);
+        let path = self.path_for_offset(char_offset);
+        // A chapter may end in characters that no path names (a line break, the end of a
+        // table cell): the end of the body stands for the end of the chapter then.
+        if char_offset >= self.plain.len && self.follow(&path).offset != self.plain.len {
+            if let Some(end) = self.end_of_body() {
+                if self.follow(&end).offset == self.plain.len {
+                    return end;
+                }
             }
+        }
+        path
+    }
+
+    /// The odd step behind the last element child of the body (of the root, where the
+    /// chapter's text is not in a child of it).
+    fn end_of_body(&self) -> Option<Vec<Component>> {
+        let last = self.counted.last().map(|&i| &self.segments[i])?;
+        let mut path = self.path_of(last);
+        path.truncate(1);
+        let (body, mut components) = match path.first() {
+            Some(Component::Step { index, assertion }) => {
+                match self.tree.walk(&[(*index, assertion.as_deref())]).node {
+                    CountNode::Element(element) => (element, path.clone()),
+                    _ => (self.tree.root, Vec::new()),
+                }
+            }
+            _ => (self.tree.root, Vec::new()),
+        };
+        components.push(Component::Step {
+            index: self.tree.last_element_step(body) + 1,
+            assertion: None,
+        });
+        Some(components)
+    }
+
+    fn path_for_offset(&self, char_offset: usize) -> Vec<Component> {
+        let offset = char_offset.min(self.plain.len);
+        // Prefer a text segment containing the offset.
+        if let Some(segment) = self
+            .around(offset)
+            .find(|s| s.is_text() && offset < s.plain_end() && offset >= s.plain_start)
+        {
+            return self.text_components(segment, offset - segment.plain_start);
         }
         // Offset at a segment end (including block separators and
         // synthetic characters): end of the preceding text.
-        for segment in counted.iter().rev() {
-            if matches!(segment.kind, SegmentKind::Text { .. })
-                && segment.plain_start + segment.plain_len == offset
-            {
-                return self.text_components(segment, segment.plain_len);
-            }
+        if let Some(segment) = self
+            .around(offset)
+            .find(|s| s.is_text() && s.plain_end() == offset)
+        {
+            return self.text_components(segment, segment.plain_len);
         }
         // Inside the value a form control shows: the control itself. (A position inside a
         // formula moves on to what follows it.)
-        for segment in &counted {
-            if segment.kind == SegmentKind::Value
-                && offset > segment.plain_start
-                && offset < segment.plain_start + segment.plain_len
-            {
-                return segment.path.clone();
-            }
+        if let Some(segment) = self.around(offset).find(|s| {
+            s.kind == SegmentKind::Value && offset > s.plain_start && offset < s.plain_end()
+        }) {
+            return self.path_of(segment);
         }
         // Zero-width / synthetic anchor exactly here, else the
         // next segment's start, else the last segment.
-        for segment in &counted {
-            if segment.plain_start >= offset {
-                return match segment.kind {
-                    SegmentKind::Text { .. } => self.text_components(segment, 0),
-                    _ => segment.path.clone(),
-                };
-            }
+        let next = self
+            .counted
+            .partition_point(|&i| self.segments[i].plain_start < offset);
+        if let Some(&i) = self.counted.get(next) {
+            let segment = &self.segments[i];
+            return if segment.is_text() {
+                self.text_components(segment, 0)
+            } else {
+                self.path_of(segment)
+            };
         }
-        match counted.last() {
-            Some(segment) => match segment.kind {
-                SegmentKind::Text { .. } => self.text_components(segment, segment.plain_len),
-                _ => segment.path.clone(),
-            },
+        match self.counted.last().map(|&i| &self.segments[i]) {
+            Some(segment) if segment.is_text() => self.text_components(segment, segment.plain_len),
+            Some(segment) => self.path_of(segment),
             None => Vec::new(),
         }
     }
 
-    /// Plain-text offset for DOM components inside the chapter.
-    fn offset_for_components(&self, components: &[Component]) -> usize {
-        let (steps, offset) = match components.last() {
-            Some(Component::Offset(offset)) => (&components[..components.len() - 1], Some(*offset)),
+    /// Follow the steps of `content`, and give the offset they lead to.
+    fn follow(&self, content: &[Component]) -> Followed {
+        let (steps, utf16) = match content.last() {
+            Some(Component::Offset(offset)) => (&content[..content.len() - 1], Some(*offset)),
             Some(Component::TextOffset { offset, .. }) => {
-                (&components[..components.len() - 1], Some(*offset))
+                (&content[..content.len() - 1], Some(*offset))
             }
-            _ => (components, None),
+            _ => (content, None),
         };
-        if steps.is_empty() {
-            return 0;
-        }
-        // Exact text-chunk match. A chunk can be read as several segments; take the one that
-        // holds the offset, or the last one that starts in front of it.
-        let mut found: Option<(&Segment, usize)> = None;
-        for segment in &self.segments {
-            let SegmentKind::Text { chunk, base } = segment.kind else {
-                continue;
+        let written: Option<Vec<(usize, Option<&str>)>> = steps
+            .iter()
+            .map(|component| match component {
+                Component::Step { index, assertion } => Some((*index, assertion.as_deref())),
+                _ => None,
+            })
+            .collect();
+        let Some(written) = written else {
+            return Followed {
+                offset: self.plain.len,
+                found: false,
+                exact: false,
+                moved_by_id: false,
+                id_failed: false,
+                id_element: None,
             };
-            if !paths_equal(&segment.path, steps) {
-                continue;
-            }
-            let within = offset.map_or(0, |utf16| {
-                plain_within_text(&self.tree.chunks[chunk].text, utf16)
-            });
-            if found.is_none() || base <= within {
-                let inside = within.saturating_sub(base).min(segment.plain_len);
-                found = Some((segment, inside));
-                if within <= base + segment.plain_len {
-                    break;
+        };
+        if written.is_empty() {
+            return Followed {
+                offset: 0,
+                found: true,
+                exact: true,
+                moved_by_id: false,
+                id_failed: false,
+                id_element: None,
+            };
+        }
+        let walked = self.tree.walk(&written);
+        let id_element = walked.id_element;
+        let found = walked.node != CountNode::Missing;
+        // A chunk can be read as several segments; take the one that holds the offset, or the
+        // last one that starts in front of it.
+        if let CountNode::Chunk(chunk) = walked.node {
+            let from = self.by_chunk.partition_point(|&(c, _)| c < chunk);
+            let text = &self.tree.chunks[chunk].text;
+            let within = utf16.map_or(0, |utf16| plain_within_text(text, utf16));
+            let mut picked: Option<(&Segment, usize)> = None;
+            let mut inside_text = false;
+            for &(_, i) in self.by_chunk[from..]
+                .iter()
+                .take_while(|&&(c, _)| c == chunk)
+            {
+                let segment = &self.segments[i];
+                let SegmentKind::Text { base, .. } = segment.kind else {
+                    continue;
+                };
+                if picked.is_none() || base <= within {
+                    let inside = within.saturating_sub(base).min(segment.plain_len);
+                    picked = Some((segment, inside));
+                    inside_text = base <= within && within <= base + segment.plain_len;
+                    if within <= base + segment.plain_len {
+                        break;
+                    }
                 }
             }
-        }
-        if let Some((segment, inside)) = found {
-            return (segment.plain_start + inside).min(self.plain_len);
+            if let Some((segment, inside)) = picked {
+                // An offset past the text, or between the two halves of a surrogate
+                // pair, is not a place of the text.
+                let written_length = utf16.is_none_or(|u| is_boundary(text, u));
+                return Followed {
+                    offset: (segment.plain_start + inside).min(self.plain.len),
+                    found,
+                    exact: segment.counted && inside_text && written_length,
+                    moved_by_id: walked.moved_by_id,
+                    id_failed: walked.id_failed,
+                    id_element,
+                };
+            }
         }
         // Element (or excluded text) target: first counted
         // segment at or after the target in document order wins;
         // a target inside an element resolves to its first text.
-        for segment in self.segments.iter().filter(|s| s.counted) {
-            if path_order(&segment.path, steps) != std::cmp::Ordering::Less {
-                // A synthetic/zero segment that *is* the target
-                // (image, br, math) anchors at its own position.
-                return segment.plain_start.min(self.plain_len);
+        let segment = self
+            .counted
+            .iter()
+            .map(|&i| &self.segments[i])
+            .find(|s| s.order >= walked.order);
+        let exact = match (walked.node, segment) {
+            (CountNode::Element(element), Some(segment)) => {
+                segment.order <= self.tree.element_end_order(element)
+            }
+            _ => false,
+        };
+        Followed {
+            offset: segment.map_or(self.plain.len, |s| s.plain_start.min(self.plain.len)),
+            found,
+            exact,
+            moved_by_id: walked.moved_by_id,
+            id_failed: walked.id_failed,
+            id_element,
+        }
+    }
+
+    /// The plain-text offset the components inside the chapter lead to, or an
+    /// error if the chapter has no such place.
+    fn locate(&self, content: &[Component]) -> Result<Located> {
+        // A further `!` leads into another document, which is not part of the chapter.
+        if content.contains(&Component::Indirection) {
+            return Err(Error::not_found("the CFI leads out of the chapter"));
+        }
+        let followed = self.follow(content);
+        let mut offset = followed.offset;
+        let mut found = followed.found;
+        let mut relocated = followed.moved_by_id;
+        let mut as_written = true;
+        if let Some(Component::TextOffset { before, after, .. }) = content.last() {
+            let assertion = Assertion::new(before, after);
+            if !assertion.is_empty() && !(found && assertion.matches_at(&self.plain, offset)) {
+                as_written = false;
+                // Text assertion relocation: the text around the point is not what the CFI
+                // says (the book changed since the CFI was minted), so look for that text.
+                // A short one that occurs more than once says too little to move by.
+                // Where the path's last asserted `id` holds, the book has that element:
+                // text is looked for inside it only, so that a repeated phrase elsewhere
+                // does not take a position out of it.
+                let within = followed.id_element.map(|e| self.plain_range(e));
+                let search = assertion.search(&self.plain, offset, within);
+                match (search.nearest, search.within) {
+                    // The path is the one written for that place (a position inside a
+                    // formula, say): the assertion only says which of its places.
+                    (Some(pos), _)
+                        if found && same_place(&self.components_for_offset(pos), content) =>
+                    {
+                        offset = pos;
+                        as_written = true;
+                    }
+                    (_, Some(pos)) if assertion.len() >= LONG_ASSERTION || search.matches == 1 => {
+                        offset = pos;
+                        found = true;
+                        relocated = true;
+                    }
+                    _ => {}
+                }
             }
         }
-        self.plain_len
+        if !found {
+            return Err(Error::not_found("the chapter has no such place"));
+        }
+        let how = if relocated {
+            CfiMatch::Relocated
+        } else if as_written
+            && !followed.id_failed
+            && (followed.exact || same_place(&self.components_for_offset(offset), content))
+        {
+            CfiMatch::Exact
+        } else {
+            CfiMatch::Snapped
+        };
+        Ok(Located { offset, how })
+    }
+
+    /// The stretch of the plain text that an element's segments cover.
+    fn plain_range(&self, element: usize) -> (usize, usize) {
+        let first = self.tree.element_order(element);
+        let last = self.tree.element_end_order(element);
+        let from = self
+            .by_order
+            .partition_point(|&i| self.segments[i].order < first);
+        let inside = self.by_order[from..]
+            .iter()
+            .map(|&i| &self.segments[i])
+            .take_while(|s| s.order <= last);
+        inside
+            .map(|s| (s.plain_start, s.plain_end()))
+            .reduce(|(start, end), (a, b)| (start.min(a), end.max(b)))
+            .unwrap_or((0, 0))
     }
 
     /// Components addressing `plain_within` chars into a text segment.
     fn text_components(&self, segment: &Segment, plain_within: usize) -> Vec<Component> {
-        let mut components = segment.path.clone();
+        let mut components = self.path_of(segment);
         if let SegmentKind::Text { chunk, base } = segment.kind {
             components.push(Component::Offset(utf16_offset_for_plain(
                 &self.tree.chunks[chunk].text,
@@ -831,6 +1480,184 @@ impl ChapterMap {
         }
         components
     }
+}
+
+/// What [`ChapterMap::follow`] found.
+struct Followed {
+    offset: usize,
+    /// The chapter has the place the steps name.
+    found: bool,
+    /// The steps and the offset name a place of the plain text as they are.
+    exact: bool,
+    moved_by_id: bool,
+    /// A step's `id` matched nothing, so the place was found by the numbers.
+    id_failed: bool,
+    /// The deepest element of the path whose `id` is the one the step asserts.
+    id_element: Option<usize>,
+}
+
+/// Whether two component paths name the same steps and offset.
+fn same_place(a: &[Component], b: &[Component]) -> bool {
+    let key = |c: &Component| match c {
+        Component::Step { index, .. } => (0, *index),
+        Component::Indirection => (1, 0),
+        Component::Offset(offset) | Component::TextOffset { offset, .. } => (2, *offset),
+    };
+    a.iter().map(key).eq(b.iter().map(key))
+}
+
+/// An assertion this long (in characters, without white space) may move a position even when
+/// it occurs more than once.
+const LONG_ASSERTION: usize = 8;
+
+/// The white space of XML, which assertions are compared without: the specification
+/// collapses it, and the plain text drops line ends and adds its own between blocks.
+fn is_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
+}
+
+/// A text assertion, ready to be compared with plain text.
+struct Assertion {
+    /// The text in front and behind, without white space.
+    needle: Vec<char>,
+    /// How many characters of `needle` stand in front of the point.
+    split: usize,
+    before_ends_with_space: bool,
+    after_starts_with_space: bool,
+}
+
+impl Assertion {
+    fn new(before: &str, after: &str) -> Self {
+        let mut needle: Vec<char> = before.chars().filter(|&c| !is_space(c)).collect();
+        let split = needle.len();
+        needle.extend(after.chars().filter(|&c| !is_space(c)));
+        Self {
+            needle,
+            split,
+            before_ends_with_space: before.ends_with(is_space),
+            after_starts_with_space: after.starts_with(is_space),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.needle.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.needle.len()
+    }
+
+    /// Whether the text around `offset` is the asserted one. Reads only that far.
+    fn matches_at(&self, plain: &Plain, offset: usize) -> bool {
+        let byte = plain.byte_of(offset);
+        let (before, after) = plain.text.split_at(byte);
+        let solid = |c: &char| !is_space(*c);
+        let (front, back) = self.needle.split_at(self.split);
+        let mut behind = before.chars().rev().filter(solid);
+        let mut ahead = after.chars().filter(solid);
+        front.iter().rev().all(|&c| behind.next() == Some(c))
+            && back.iter().all(|&c| ahead.next() == Some(c))
+    }
+
+    /// Every place of the asserted text, read once from the start: how many there are, the
+    /// one nearest to `near`, and the nearest one inside `within`. Takes time linear in the
+    /// chapter and in the assertion.
+    fn search(&self, plain: &Plain, near: usize, within: Option<(usize, usize)>) -> Search {
+        let needle = &self.needle;
+        // Knuth-Morris-Pratt: the longest proper border of every prefix of the needle.
+        let mut border = vec![0usize; needle.len()];
+        let mut k = 0;
+        for i in 1..needle.len() {
+            while k > 0 && needle[i] != needle[k] {
+                k = border[k - 1];
+            }
+            if needle[i] == needle[k] {
+                k += 1;
+            }
+            border[i] = k;
+        }
+        // The places of the last characters that are not white space, to turn a match back
+        // into plain-text offsets.
+        let mut recent = vec![0usize; needle.len() + 1];
+        let mut solid = 0usize;
+        let mut matched = 0usize;
+        let mut count = 0usize;
+        let mut nearest: Option<usize> = None;
+        let mut nearest_within: Option<usize> = None;
+        let chars = plain.text.chars().enumerate();
+        // A match that ends in front of the point waits for the next character to know how
+        // far the point may go.
+        let mut open: Option<usize> = None;
+        let mut take = |lo: usize, hi: usize| {
+            let pos = if self.before_ends_with_space {
+                hi
+            } else if self.after_starts_with_space {
+                lo
+            } else {
+                near.clamp(lo, hi)
+            };
+            count += 1;
+            let closer = |best: Option<usize>| {
+                best.is_none_or(|best| pos.abs_diff(near) < best.abs_diff(near))
+            };
+            if closer(nearest) {
+                nearest = Some(pos);
+            }
+            if within.is_none_or(|(from, to)| from <= pos && pos <= to) && closer(nearest_within) {
+                nearest_within = Some(pos);
+            }
+        };
+        for (at, c) in chars {
+            if is_space(c) {
+                continue;
+            }
+            if let Some(lo) = open.take() {
+                take(lo, at);
+            }
+            let ring = recent.len();
+            recent[solid % ring] = at;
+            solid += 1;
+            while matched > 0 && (matched == needle.len() || needle[matched] != c) {
+                matched = border[matched - 1];
+            }
+            if needle[matched] == c {
+                matched += 1;
+            }
+            if matched != needle.len() {
+                continue;
+            }
+            // The place of the `n`th character of this match.
+            let place = |n: usize| recent[(solid - needle.len() + n) % recent.len()];
+            if self.split == needle.len() {
+                open = Some(at + 1);
+            } else {
+                let lo = if self.split > 0 {
+                    place(self.split - 1) + 1
+                } else if solid > needle.len() {
+                    recent[(solid - needle.len() - 1) % recent.len()] + 1
+                } else {
+                    0
+                };
+                take(lo, place(self.split));
+            }
+        }
+        if let Some(lo) = open {
+            take(lo, plain.len);
+        }
+        Search {
+            matches: count,
+            nearest,
+            within: nearest_within,
+        }
+    }
+}
+
+/// What [`Assertion::search`] found.
+#[derive(Debug, PartialEq)]
+struct Search {
+    matches: usize,
+    nearest: Option<usize>,
+    within: Option<usize>,
 }
 
 /// Steps from the root element down to `element`.
@@ -842,38 +1669,6 @@ fn element_components(tree: &CountTree, element: usize) -> Vec<Component> {
             assertion: id.map(str::to_string),
         })
         .collect()
-}
-
-fn paths_equal(a: &[Component], b: &[Component]) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b.iter()).all(|(x, y)| match (x, y) {
-            (Component::Step { index: i, .. }, Component::Step { index: j, .. }) => i == j,
-            _ => x == y,
-        })
-}
-
-/// Document-order comparison of two DOM paths. An ancestor path
-/// sorts before its descendants.
-fn path_order(a: &[Component], b: &[Component]) -> std::cmp::Ordering {
-    // Steps given to what stands in front of the root element sort before the root's own.
-    let key = |index: usize| {
-        if (BEFORE_ROOT_FLOOR..=BEFORE_ROOT_FLOOR * 2).contains(&index) {
-            (0, index)
-        } else {
-            (1, index)
-        }
-    };
-    for (x, y) in a.iter().zip(b.iter()) {
-        let (xi, yi) = match (x, y) {
-            (Component::Step { index: i, .. }, Component::Step { index: j, .. }) => (*i, *j),
-            _ => continue,
-        };
-        match key(xi).cmp(&key(yi)) {
-            std::cmp::Ordering::Equal => {}
-            other => return other,
-        }
-    }
-    a.len().cmp(&b.len())
 }
 
 /// UTF-16 code-unit offset of the position after `plain_within`
@@ -891,6 +1686,18 @@ fn utf16_offset_for_plain(text: &str, plain_within: usize) -> usize {
         }
     }
     utf16
+}
+
+/// Whether `utf16_offset` falls between two characters of `text`, or at either end.
+fn is_boundary(text: &str, utf16_offset: usize) -> bool {
+    let mut utf16 = 0usize;
+    for c in text.chars() {
+        if utf16 >= utf16_offset {
+            break;
+        }
+        utf16 += c.len_utf16();
+    }
+    utf16 == utf16_offset
 }
 
 /// Counted plain chars before a UTF-16 code-unit offset.
@@ -912,10 +1719,160 @@ fn plain_within_text(text: &str, utf16_offset: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::book::chapter_plain_text;
-    use crate::book::{BookParts, ChapterPart};
+    use crate::book::{chapter_plain_text, BookParts, ChapterPart};
+    use crate::error::ErrorKind;
     use crate::html::MAX_COUNT_DEPTH;
-    use crate::location::{ChapterRange, TextRange};
+
+    /// The path of a CFI, without the text assertions the book's methods add.
+    fn path_only(cfi: String) -> String {
+        let mut out = String::new();
+        let mut chars = cfi.chars().peekable();
+        let mut after_offset = false;
+        while let Some(c) = chars.next() {
+            if c == '[' && after_offset {
+                while let Some(c) = chars.next() {
+                    match c {
+                        '^' => drop(chars.next()),
+                        ']' => break,
+                        _ => {}
+                    }
+                }
+                after_offset = false;
+                continue;
+            }
+            after_offset = c == ':' || (after_offset && c.is_ascii_digit());
+            out.push(c);
+        }
+        out
+    }
+
+    fn cfi_for_position(book: &Book, position: BookPosition) -> Option<String> {
+        book.cfi_for_position(position).map(path_only)
+    }
+
+    fn resolve_cfi(book: &Book, cfi: &str) -> Option<BookPosition> {
+        book.resolve_cfi(cfi).ok()
+    }
+
+    fn cfi_for_range(book: &Book, start: BookPosition, end: BookPosition) -> Option<String> {
+        book.cfi_for_range(BookRange::new(start, end))
+            .map(path_only)
+    }
+
+    fn resolve_cfi_range(book: &Book, cfi: &str) -> Option<BookRange> {
+        book.resolve_cfi_range(cfi).ok()
+    }
+
+    fn cfi_for_position_with_text_assertion(
+        book: &Book,
+        position: BookPosition,
+        context_chars: usize,
+    ) -> Option<String> {
+        book.chapter_cfi(position.chapter_index)
+            .ok()?
+            .cfi_with_text(position.char_offset, context_chars)
+    }
+
+    fn kind_of(book: &Book, cfi: &str) -> ErrorKind {
+        book.resolve_cfi(cfi).expect_err(cfi).kind()
+    }
+
+    #[test]
+    fn a_cfi_that_cannot_be_read_and_a_place_the_book_lacks_are_told_apart() {
+        let book = book();
+        for bad in ["", "abc", "epubcfi(", "epubcfi(/6)", "epubcfi(/7/2!/4)"] {
+            assert_eq!(kind_of(&book, bad), ErrorKind::InvalidInput, "{bad}");
+        }
+        let long = format!("epubcfi(/6/4!{})", "/4".repeat(MAX_CFI_BYTES));
+        assert_eq!(kind_of(&book, &long), ErrorKind::InvalidInput);
+        for missing in [
+            // 本に無い章。
+            "epubcfi(/6/100!/4/2/1:0)",
+            "epubcfi(/6/2!/4/2/1:0)",
+            // 無い要素、要素の無い所の下、字の区画の下、途中の奇数の段。
+            "epubcfi(/6/4[chap01ref]!/4/100/1:0)",
+            "epubcfi(/6/4[chap01ref]!/4/2/2/1:0)",
+            "epubcfi(/6/4[chap01ref]!/4/3/2:0)",
+            "epubcfi(/6/4[chap01ref]!/4/2/9:0)",
+        ] {
+            assert_eq!(kind_of(&book, missing), ErrorKind::NotFound, "{missing}");
+        }
+        // 字の無い区画は、隣の要素があれば指せる。
+        for there in [
+            "epubcfi(/6/4[chap01ref]!/4/1:0)",
+            "epubcfi(/6/4[chap01ref]!/4/7:0)",
+            "epubcfi(/6/4[chap01ref]!/4)",
+            "epubcfi(/6/4[chap01ref])",
+        ] {
+            assert!(book.resolve_cfi(there).is_ok(), "{there}");
+        }
+        // 道が無くなっていても、前後の字があれば見つかる。
+        let at = BookPosition::new(0, CharOffset::new(5));
+        let cfi = cfi_for_position_with_text_assertion(&book, at, 4).unwrap();
+        let drifted = cfi.replace("/4[para05]/", "/40/");
+        assert_ne!(cfi, drifted);
+        assert_eq!(book.resolve_cfi(&drifted).unwrap(), at);
+    }
+
+    /// `html` の無い章では、最初の要素の外にある物を、その要素の子として続きの段で指す。
+    /// 前にある物の数は、後ろの物の段を変えない。
+    #[test]
+    fn steps_behind_the_first_element_do_not_count_what_stands_in_front() {
+        let mut book = book();
+        book.chapters[0].xhtml = "<meta/><link/><div>あ</div><p>い</p>".to_string();
+        let at = BookPosition::new(0, CharOffset::new(2));
+        let cfi = book.cfi_for_position(at).unwrap();
+        assert_eq!(cfi, "epubcfi(/6/4[chap01ref]!/4/1:0[あ\n,い])");
+        assert_eq!(book.resolve_cfi(&cfi).unwrap(), at);
+    }
+
+    #[test]
+    fn a_chapter_cfi_answers_like_the_one_call_entries() {
+        fn send_and_sync<T: Send + Sync>() {}
+        send_and_sync::<ChapterCfi>();
+
+        for book in [book(), book_with_rules()] {
+            for (index, chapter) in book.chapters.iter().enumerate() {
+                let cfis = book.chapter_cfi(index).unwrap();
+                assert_eq!(cfis.chapter_index(), index);
+                let len = chapter_plain_text(chapter).chars().count();
+                for offset in (0..=len + 1).map(CharOffset::new) {
+                    let at = BookPosition::new(index, offset);
+                    let cfi = book.cfi_for_position(at);
+                    assert_eq!(cfis.cfi_with_text(offset, STORED_CONTEXT_CHARS), cfi);
+                    let cfi = cfi.unwrap();
+                    assert_eq!(
+                        cfis.resolve(&cfi).unwrap(),
+                        book.resolve_cfi(&cfi).unwrap().char_offset
+                    );
+                    let range = TextRange::new(offset, CharOffset::new(len));
+                    let ranged = book.cfi_for_chapter_range(ChapterRange::new(index, range));
+                    assert_eq!(
+                        cfis.cfi_for_range_with_text(range, STORED_CONTEXT_CHARS),
+                        ranged
+                    );
+                    let ranged = ranged.unwrap();
+                    let back = cfis.resolve_range(&ranged).unwrap();
+                    let whole = book.resolve_cfi_range(&ranged).unwrap();
+                    assert_eq!(whole.start(), BookPosition::new(index, back.start()));
+                    assert_eq!(whole.end(), BookPosition::new(index, back.end()));
+                }
+            }
+        }
+        let book = book();
+        let first = book.chapter_cfi(0).unwrap();
+        let other = book
+            .cfi_for_position(BookPosition::new(1, CharOffset::new(1)))
+            .unwrap();
+        assert_eq!(
+            first.resolve(&other).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            book.chapter_cfi(2).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
 
     fn book() -> Book {
         let chapter = |href: &str, xhtml: &str, spine_index: usize, idref: &str| ChapterPart {
@@ -923,7 +1880,7 @@ mod tests {
             xhtml: xhtml.to_string(),
             linear: true,
             spine_index,
-            idref: Some(idref.to_string()),
+            itemref_id: Some(idref.to_string()),
             ..Default::default()
         };
         BookParts {
@@ -956,7 +1913,7 @@ mod tests {
             xhtml: xhtml.to_string(),
             linear: true,
             spine_index,
-            idref: Some(idref.to_string()),
+            itemref_id: Some(idref.to_string()),
             ..Default::default()
         };
         let head = "<head><title>x</title></head>";
@@ -1200,6 +2157,42 @@ mod tests {
         );
     }
 
+    /// 隠す指定があっても、CFI の段は元の XHTML の木で数える。
+    #[test]
+    fn hidden_elements_are_counted_as_steps() {
+        let head =
+            "<head><style>.gone { display: none } .unseen { visibility: hidden }</style></head>";
+        for hidden in [
+            "<p class=\"gone\">隠</p>",
+            "<p class=\"unseen\">隠</p>",
+            "<p style=\"display: none\">隠</p>",
+            "<p hidden=\"hidden\">隠</p>",
+        ] {
+            let xhtml = format!("<html>{head}<body>{hidden}<p>後ろ</p></body></html>");
+            let book = BookParts {
+                chapters: vec![ChapterPart {
+                    href: "a.xhtml".to_string(),
+                    xhtml,
+                    linear: true,
+                    ..Default::default()
+                }],
+                spine_cfi_step: 6,
+                ..Default::default()
+            }
+            .into_book();
+            let plain = chapter_plain_text(&book.chapters[0]);
+            let offset = plain.chars().position(|c| c == 'ろ').unwrap();
+            let position = at(0, offset);
+            let cfi = book
+                .chapter_cfi(0)
+                .unwrap()
+                .cfi_for(position.char_offset)
+                .unwrap();
+            assert_eq!(cfi, "epubcfi(/6/2!/4/4/1:1)", "{hidden}");
+            assert_eq!(book.resolve_cfi(&cfi).unwrap(), position, "{hidden}");
+        }
+    }
+
     /// 5 字の章を 3 つ並べた本（各章の本文は `<p>` 1 つ）。
     fn three_chapter_book() -> Book {
         let chapter = |href: &str, text: &str, spine_index: usize| ChapterPart {
@@ -1418,5 +2411,355 @@ mod tests {
             let cfi = cfi_for_range(&book, at(start), at(5)).unwrap();
             assert_eq!(resolve_cfi(&book, &cfi), Some(at(1)), "{cfi}");
         }
+    }
+
+    fn resolved(book: &Book, cfi: &str) -> (usize, CfiMatch) {
+        let answer = book.chapter_cfi(0).unwrap().resolve_detailed(cfi).unwrap();
+        (answer.range.start().get(), answer.how)
+    }
+
+    /// 番号の指す要素の `id` が主張と違うときは、その `id` の要素が 1 つなら、そこから続ける。
+    #[test]
+    fn a_step_whose_id_moved_is_followed_by_the_id() {
+        let book = one_chapter(
+            "<html><head></head><body><p>まえ</p><p id=\"a\">あいう</p><p id=\"d\">か</p>\
+             <p id=\"d\">き</p></body></html>"
+                .to_string(),
+        );
+        let prefix = "epubcfi(/6/4[chap01ref]!/4";
+        let exact = format!("{prefix}/4[a]/1:1)");
+        assert_eq!(resolved(&book, &exact), (4, CfiMatch::Exact));
+        for moved in ["/2[a]/1:1", "/40[a]/1:1", "/8[a]/1:1"] {
+            let cfi = format!("{prefix}{moved})");
+            assert_eq!(resolved(&book, &cfi), (4, CfiMatch::Relocated), "{cfi}");
+        }
+        // 章に 2 つある `id` と、無い `id` は使わない。番号のまま引くが、書かれたとおりではない。
+        let twice = format!("{prefix}/2[d]/1:1)");
+        assert_eq!(resolved(&book, &twice), (1, CfiMatch::Snapped));
+        let none = format!("{prefix}/40[z]/1:0)");
+        assert_eq!(kind_of(&book, &none), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_text_assertion_is_compared_without_white_space_and_moves_only_when_it_says_enough() {
+        let book = one_chapter(
+            "<html><head></head><body><p>one two\nthree four</p><p>two</p></body></html>"
+                .to_string(),
+        );
+        let plain = chapter_plain_text(&book.chapters[0]);
+        assert_eq!(plain, "one twothree four\ntwo");
+        let prefix = "epubcfi(/6/4[chap01ref]!/4/2/1";
+        // 文書の改行は、ほかの読み手の主張では空白 1 つになる。本文では落ちているが、合う。
+        assert_eq!(
+            resolved(&book, &format!("{prefix}:8[one two ,three])")),
+            (7, CfiMatch::Exact)
+        );
+        // 合わない主張で、本に無い字を言うものは、道の指す所のまま。
+        assert_eq!(
+            resolved(&book, &format!("{prefix}:3[zzz])")),
+            (3, CfiMatch::Snapped)
+        );
+        // 短く、2 か所に合う主張では移らない。1 か所なら移る。
+        assert_eq!(
+            resolved(&book, &format!("{prefix}:1[two])")),
+            (1, CfiMatch::Snapped)
+        );
+        assert_eq!(
+            resolved(&book, &format!("{prefix}:1[four])")),
+            (17, CfiMatch::Relocated)
+        );
+        // 長い主張は、2 か所に合っても、近い方へ移る。
+        let long = one_chapter(
+            "<html><head></head><body><p>abcdefghij.abcdefghij.</p></body></html>".to_string(),
+        );
+        assert_eq!(
+            resolved(&long, &format!("{prefix}:20[abcdefgh])")),
+            (19, CfiMatch::Relocated)
+        );
+    }
+
+    /// 主張の探し方（1 度読むだけ）が、全部の位置を 1 つずつ比べる素朴な探し方と同じ答えを返す。
+    #[test]
+    fn the_search_agrees_with_comparing_at_every_place() {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        const CHARS: &[char] = &['a', 'a', 'a', 'b', 'あ', ' ', '\n'];
+        let word = |next: &mut dyn FnMut(usize) -> usize, most: usize| -> String {
+            (0..next(most + 1))
+                .map(|_| CHARS[next(CHARS.len())])
+                .collect()
+        };
+        let mut matched = 0;
+        for _ in 0..20_000 {
+            let text = word(&mut next, 40);
+            let (before, after) = (word(&mut next, 4), word(&mut next, 4));
+            let assertion = Assertion::new(&before, &after);
+            if assertion.is_empty() {
+                continue;
+            }
+            let plain = Plain::new(text.clone());
+            let chars: Vec<char> = text.chars().collect();
+            let near = next(chars.len() + 1);
+            let solid = |from: &[char]| -> Vec<char> {
+                from.iter().copied().filter(|&c| !is_space(c)).collect()
+            };
+            // 合う位置は、間の空白を挟んで何通りも書ける。空白でない字の境目ごとに 1 つ数える。
+            let mut places: Vec<(usize, Vec<usize>)> = Vec::new();
+            for pos in 0..=chars.len() {
+                let (front, back) = (solid(&chars[..pos]), solid(&chars[pos..]));
+                let ok = front.ends_with(&assertion.needle[..assertion.split])
+                    && back.starts_with(&assertion.needle[assertion.split..]);
+                assert_eq!(assertion.matches_at(&plain, pos), ok, "{text:?} {pos}");
+                if ok {
+                    match places.last_mut() {
+                        Some((boundary, at)) if *boundary == front.len() => at.push(pos),
+                        _ => places.push((front.len(), vec![pos])),
+                    }
+                }
+            }
+            let expected = places
+                .iter()
+                .map(|(_, at)| {
+                    let (low, high) = (at[0], at[at.len() - 1]);
+                    if assertion.before_ends_with_space {
+                        high
+                    } else if assertion.after_starts_with_space {
+                        low
+                    } else {
+                        near.clamp(low, high)
+                    }
+                })
+                .min_by_key(|pos| pos.abs_diff(near));
+            let Search {
+                matches: count,
+                nearest: found,
+                ..
+            } = assertion.search(&plain, near, None);
+            assert_eq!(count, places.len(), "{text:?} {before:?} {after:?}");
+            assert_eq!(
+                found.map(|p| p.abs_diff(near)),
+                expected.map(|p| p.abs_diff(near)),
+                "{text:?} {before:?} {after:?} {near}"
+            );
+            matched += usize::from(count > 1);
+        }
+        assert!(matched > 500, "{matched}");
+    }
+
+    /// 同じ字の続く長い章で、長い主張が合わなくても、時間は章の長さに比例する。
+    #[test]
+    fn a_long_assertion_against_one_repeated_letter_takes_linear_time() {
+        let time = |letters: usize| {
+            let plain = Plain::new("a".repeat(letters));
+            let assertion = Assertion::new(&"a".repeat(1000), "b");
+            let start = std::time::Instant::now();
+            for _ in 0..3 {
+                assert_eq!(assertion.search(&plain, 0, None).matches, 0);
+            }
+            start.elapsed()
+        };
+        // 1 度読むだけなら、長さ 4 倍で時間もおよそ 4 倍。位置ごとに比べると、主張の長さ（1000）も掛かる。
+        let (small, large) = (time(50_000), time(200_000));
+        assert!(
+            large < small * 16 + std::time::Duration::from_millis(200),
+            "{small:?} {large:?}"
+        );
+    }
+
+    #[test]
+    fn many_cfis_resolve_like_one_at_a_time() {
+        let book = book();
+        let mut cfis: Vec<String> = Vec::new();
+        for offset in [0, 3, 7] {
+            for chapter in [1, 0] {
+                let at = BookPosition::new(chapter, CharOffset::new(offset));
+                cfis.push(book.cfi_for_position(at).unwrap());
+            }
+        }
+        let across = BookRange::new(at(0, 2), BookPosition::new(1, CharOffset::new(3)));
+        cfis.push(book.cfi_for_range(across).unwrap());
+        cfis.push("epubcfi(/6/100!/4/2/1:0)".to_string());
+        cfis.push("nonsense".to_string());
+        let answers = book.resolve_cfis(&cfis);
+        assert_eq!(answers.len(), cfis.len());
+        for (cfi, answer) in cfis.iter().zip(&answers) {
+            match (answer, book.resolve_cfi_range(cfi)) {
+                (Ok(answer), Ok(range)) => {
+                    assert_eq!(answer.range, range, "{cfi}");
+                    assert_eq!(answer.how, CfiMatch::Exact, "{cfi}");
+                }
+                (Err(a), Err(b)) => assert_eq!(a.kind(), b.kind(), "{cfi}"),
+                other => panic!("{cfi}: {other:?}"),
+            }
+        }
+        // 番号がずれても `id` で見つかる章は、そう知らせる。
+        let renumbered = cfis[1].replacen("/6/4[", "/6/8[", 1);
+        assert_eq!(resolved(&book, &renumbered), (0, CfiMatch::Relocated));
+        let with_text = book
+            .chapter_cfi(0)
+            .unwrap()
+            .cfi_for_range_with_text(TextRange::new(CharOffset::new(2), CharOffset::new(6)), 4)
+            .unwrap();
+        // 両端に、章の字の主張が付く。
+        assert!(
+            with_text.contains("第一") && with_text.contains("漢字"),
+            "{with_text}"
+        );
+        assert_eq!(
+            book.resolve_cfi_range(&with_text).unwrap().start(),
+            at(0, 2)
+        );
+    }
+
+    /// 自分で出した CFI は、どの位置でも書いたとおりに解ける。
+    #[test]
+    fn a_cfi_this_library_writes_resolves_exactly() {
+        let chapters = [
+            "<p>彼は<ruby>漢字<rt>かんじ</rt></ruby>を<q>引く</q>。</p><table><tr><td>甲</td>\
+             <td/></tr></table><p><math><mi>x</mi></math><br/><input value=\"v\"/>\
+             <img src=\"a.png\"/></p><hr/><pre>一\n二</pre>",
+            "<q>a</q><p/><div><q/></div>",
+        ];
+        for body in chapters {
+            let book = one_chapter(format!("<html><head></head><body>{body}</body></html>"));
+            let chapter = book.chapter_cfi(0).unwrap();
+            for offset in 0..=chapter_plain_text(&book.chapters[0]).chars().count() {
+                for cfi in [
+                    chapter.cfi_for(CharOffset::new(offset)).unwrap(),
+                    chapter.cfi_with_text(CharOffset::new(offset), 6).unwrap(),
+                ] {
+                    let answer = chapter.resolve_detailed(&cfi).unwrap();
+                    assert_eq!(answer.how, CfiMatch::Exact, "{body} {offset} {cfi}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn highlights_split_by_chapter_read_each_chapter_once() {
+        let mut book = book();
+        let chapters = book.chapters.len();
+        assert!(chapters >= 2);
+        let cfis: Vec<String> = (0..1000)
+            .map(|i| {
+                let range = TextRange::new(CharOffset::new(i % 3), CharOffset::new(i % 3 + 2));
+                book.cfi_for_chapter_range(ChapterRange::new(i % chapters, range))
+                    .unwrap()
+            })
+            .collect();
+        crate::location::CHAPTER_READS.with(|reads| reads.set(0));
+        let ranges: Vec<ChapterRange> = book
+            .resolve_cfis(&cfis)
+            .into_iter()
+            .flat_map(|answer| answer.unwrap().range.chapter_ranges(&book))
+            .collect();
+        assert_eq!(ranges.len(), 1000);
+        assert_eq!(
+            crate::location::CHAPTER_READS.with(std::cell::Cell::get),
+            chapters
+        );
+        book.chapters.clear();
+    }
+
+    #[test]
+    fn a_chapter_that_ends_in_added_characters_ends_where_it_is_said_to() {
+        for body in [
+            "<p>ab</p><br/>",
+            "<p>ab<br/></p>",
+            "ab<br/>",
+            "<p>ab<br/></p>\n",
+            "<table><tr><td>ab</td></tr></table>",
+            "<table><tr><td>ab</td><td/></tr></table>\n",
+            "<div><p>ab</p><p><br/><br/></p></div>",
+            "<p>ab<math><mi>x</mi><mi>y</mi></math></p>",
+            "<p>ab<input value=\"cd\"/></p>",
+        ] {
+            let book = one_chapter(format!("<html><head></head><body>{body}</body></html>"));
+            let len = chapter_plain_text(&book.chapters[0]).chars().count();
+            let cfi = cfi_for_position(&book, at(0, len)).unwrap();
+            assert_eq!(resolve_cfi(&book, &cfi), Some(at(0, len)), "{body}: {cfi}");
+            assert_eq!(
+                resolved(&book, &cfi),
+                (len, CfiMatch::Exact),
+                "{body}: {cfi}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_position_inside_a_long_formula_is_written_where_its_path_leads() {
+        let book = one_chapter(
+            "<html><head></head><body><p>これは式の前の文です<math><mi>abcdefgh</mi></math>\
+             そして式の後の文が続きます</p></body></html>"
+                .to_string(),
+        );
+        let chapter = book.chapter_cfi(0).unwrap();
+        let len = chapter_plain_text(&book.chapters[0]).chars().count();
+        for offset in 0..=len {
+            let cfi = chapter.cfi_with_text(CharOffset::new(offset), 16).unwrap();
+            let (_, how) = resolved(&book, &cfi);
+            assert_eq!(how, CfiMatch::Exact, "{offset}: {cfi}");
+        }
+    }
+
+    #[test]
+    fn an_assertion_does_not_take_a_position_out_of_the_element_its_id_names() {
+        let book = one_chapter(
+            "<html><head></head><body><p id=\"a\">ここは書き換えた段落の本文です</p>\
+             <p id=\"b\">同じ言い回しが何度も出てくる</p></body></html>"
+                .to_string(),
+        );
+        // The path holds; the text it asserts now stands in the other paragraph only.
+        let cfi = "epubcfi(/6/4!/4/2[a]/1:3[同じ言い回しが何,度も出てくる])";
+        assert_eq!(resolved(&book, cfi), (3, CfiMatch::Snapped));
+        // Without the `id`, the assertion moves the position there.
+        let cfi = "epubcfi(/6/4!/4/2/1:3[同じ言い回しが何,度も出てくる])";
+        assert_eq!(resolved(&book, cfi).1, CfiMatch::Relocated);
+    }
+
+    #[test]
+    fn what_the_book_does_not_have_is_not_an_exact_match() {
+        let book = one_chapter(
+            "<html><head></head><body><p id=\"a\">本文😀です</p></body></html>".to_string(),
+        );
+        assert_eq!(
+            resolved(&book, "epubcfi(/6/4!/4/2[a]/1:2)"),
+            (2, CfiMatch::Exact)
+        );
+        assert_eq!(
+            resolved(&book, "epubcfi(/6/4!/4/2[z]/1:2)"),
+            (2, CfiMatch::Snapped)
+        );
+        assert_eq!(
+            resolved(&book, "epubcfi(/6/4[z]!/4/2/1:2)"),
+            (2, CfiMatch::Snapped)
+        );
+        // Between the two halves of a surrogate pair.
+        assert_eq!(
+            resolved(&book, "epubcfi(/6/4!/4/2/1:3)").1,
+            CfiMatch::Snapped
+        );
+        assert_eq!(
+            resolved(&book, "epubcfi(/6/4!/4/2/1:4)"),
+            (3, CfiMatch::Exact)
+        );
+        // A time or a point of an image is read past.
+        for tail in ["~23.5", "@50:50", "~3@1.5:2", "@50:50[;s=a]"] {
+            let cfi = format!("epubcfi(/6/4!/4/2{tail})");
+            assert_eq!(resolved(&book, &cfi).0, 0, "{cfi}");
+        }
+        assert_eq!(
+            kind_of(&book, "epubcfi(/4/4!/4/2/1:0)"),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            kind_of(&book, "epubcfi(/6/4!/4/2!/4/2:0)"),
+            ErrorKind::NotFound
+        );
     }
 }

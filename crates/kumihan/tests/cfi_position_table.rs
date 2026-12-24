@@ -11,8 +11,7 @@
 use std::path::PathBuf;
 
 use hayate_kumihan::book::chapter_plain_text;
-use hayate_kumihan::cfi::{cfi_for_position, resolve_cfi};
-use hayate_kumihan::{Book, BookPosition, CharOffset};
+use hayate_kumihan::{Book, CharOffset};
 
 include!("html-cases/cases.rs");
 
@@ -31,12 +30,14 @@ struct Row {
 }
 
 fn rows_for(book: &Book, len: usize) -> Vec<Row> {
+    let chapter = book.chapter_cfi(0).expect("the chapter is there");
     (0..=len)
         .map(|position| {
-            let cfi = cfi_for_position(book, BookPosition::new(0, CharOffset::new(position)));
+            // The numeric path alone, which is what the table holds to.
+            let cfi = chapter.cfi_for(CharOffset::new(position));
             let resolved = cfi
                 .as_deref()
-                .and_then(|c| resolve_cfi(book, c))
+                .and_then(|c| book.resolve_cfi(c).ok())
                 .map(|p| p.char_offset.get());
             Row {
                 position,
@@ -146,7 +147,7 @@ fn table_text(items: &[Item]) -> String {
                 "/4/2/2/2/1:0",
             ] {
                 let cfi = format!("epubcfi({prefix}!{path})");
-                let resolved = resolve_cfi(book, &cfi).map(|p| p.char_offset.get());
+                let resolved = book.resolve_cfi(&cfi).ok().map(|p| p.char_offset.get());
                 writeln!(
                     out,
                     "resolve\t{cfi}\t{}",

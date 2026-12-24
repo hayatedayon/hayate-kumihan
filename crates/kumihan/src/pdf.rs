@@ -3276,6 +3276,7 @@ fn parse_pdf_book_unguarded(bytes: &[u8], path: &Path) -> Result<BookParts> {
             idref: None,
             semantic_types: Vec::new(),
             continued: false,
+            itemref_id: None,
         });
     }
 

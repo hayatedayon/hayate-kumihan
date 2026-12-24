@@ -51,7 +51,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | landmarks | 対応済み | |
 | page-list | 対応済み | 印刷ページ番号表示含む |
 | 現在位置の目次特定 | 対応済み | `toc_entry_at` / `toc_path_at` |
-| EPUB CFI | 対応済み | 生成・解決・範囲、往復テスト済み。text assertion生成（`cfi_for_position_with_text_assertion`）と、数値経路がずれた場合の主張文脈への再配置にも対応 |
+| EPUB CFI | 対応済み | 生成・解決・範囲、往復テスト済み。text assertion生成（`ChapterCfi::cfi_with_text`）と、数値経路がずれた場合の主張文脈への再配置にも対応 |
 
 ## コンテンツドキュメント（XHTML）
 

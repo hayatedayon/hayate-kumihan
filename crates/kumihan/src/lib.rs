@@ -453,6 +453,7 @@ mod word_join_tests;
 pub use book::{
     Book, BookWarning, BookWarningKind, Chapter, Metadata, NonLinear, OpenOptions, TocEntry,
 };
+pub use cfi::{CfiMatch, CfiResolution, ChapterCfi};
 pub use color::Color;
 pub use display::{
     DisplayItem, GlyphPlacement, ImageHandle, ImagePlacement, LinkArea, Page, Rect, RectPlacement,
@@ -4581,7 +4582,6 @@ mod layout_tests {
     /// 見出しの目次の位置は、本文・組版・検索・CFI と同じ数え方で、飛んだページに見出しの字がある。
     #[test]
     fn a_heading_toc_offset_is_counted_like_the_page() {
-        use crate::cfi::{cfi_for_position, resolve_cfi};
         // 同じ字を本文の前の方に置き、コメントと `template` を挟んで、下ごしらえ後の位置も確かめる。
         let filler = "<p>終章の前の本文。</p>".repeat(80);
         let html = format!(
@@ -4598,8 +4598,8 @@ mod layout_tests {
             .collect();
         assert_eq!(String::from_iter(&plain[offset..offset + 2]), "終章");
         let at = BookPosition::new(0, CharOffset::new(offset));
-        let cfi = cfi_for_position(&book, at).unwrap();
-        assert_eq!(resolve_cfi(&book, &cfi), Some(at));
+        let cfi = book.cfi_for_position(at).unwrap();
+        assert_eq!(book.resolve_cfi(&cfi).unwrap(), at);
         let hits = crate::search::search_book(&book, "終章", &Default::default()).unwrap();
         assert_eq!(hits.last().unwrap().position, at);
         let pages = Engine::new()
@@ -8055,7 +8055,6 @@ mod coverage_tests {
     #[test]
     fn public_functions_that_read_a_book_return_instead_of_panicking() {
         use crate::assist::{accessibility_tree, dictionary_lookup, ruby_readings};
-        use crate::cfi::{cfi_for_position, cfi_for_position_with_text_assertion};
         use crate::contents::{
             book_images, book_links, book_stats, external_links, image_only_chapters,
             is_image_only_chapter,
@@ -8090,12 +8089,8 @@ mod coverage_tests {
         let _ = is_image_only_chapter(&book, 0);
         let _ = image_only_chapters(&book);
         {
-            let _ = cfi_for_position(&book, BookPosition::new(0, CharOffset::new(1)));
-            let _ = cfi_for_position_with_text_assertion(
-                &book,
-                BookPosition::new(0, CharOffset::new(1)),
-                3,
-            );
+            let _ = book.cfi_for_position(BookPosition::new(0, CharOffset::new(1)));
+            let _ = book.chapter_cfi(0);
             let _ = BookRange::new(
                 BookPosition {
                     chapter_index: 0,
@@ -8183,11 +8178,19 @@ mod coverage_tests {
             ("fixed_layout.rs", "fixed_layout_spread_page"),
             ("fixed_layout.rs", "fixed_layout_spread_pages"),
             ("fixed_layout.rs", "fixed_layout_single_page"),
-            ("cfi.rs", "cfi_for_position"),
-            ("cfi.rs", "cfi_for_position_with_text_assertion"),
+            ("cfi.rs", "cfi_for"),
+            ("cfi.rs", "cfi_with_text"),
             ("cfi.rs", "cfi_for_range"),
+            ("cfi.rs", "resolve"),
+            ("cfi.rs", "resolve_range"),
+            ("cfi.rs", "resolve_detailed"),
+            ("cfi.rs", "cfi_for_range_with_text"),
+            ("cfi.rs", "resolve_cfis"),
+            ("cfi.rs", "cfi_for_position"),
+            ("cfi.rs", "cfi_for_chapter_range"),
             ("cfi.rs", "resolve_cfi"),
             ("cfi.rs", "resolve_cfi_range"),
+            ("cfi.rs", "chapter_cfi"),
             ("location.rs", "chapter_ranges"),
             ("assist.rs", "accessibility_tree"),
             ("assist.rs", "ruby_readings"),
@@ -8218,9 +8221,9 @@ mod coverage_tests {
         ];
         for (file, name) in guarded {
             let source = sources.iter().find(|(f, _)| f == file).expect(file).1;
-            let head = format!("fn {name}(");
             let at = source
-                .find(&head)
+                .find(&format!("fn {name}("))
+                .or_else(|| source.find(&format!("fn {name}<")))
                 .unwrap_or_else(|| panic!("{file}: {name} がない"));
             // 引数の並びが終わって本体の `{` が来るまでを飛ばし、本体の最初の行を見る。
             let body = &source[at..];
