@@ -39,6 +39,16 @@ pyftsubset HayateTestSerif.ttf --unicodes=U+300C,U+3042 --name-IDs=0,13,14 --no-
 python3 -I build_offsets.py sub.ttf HayateTestOffsets.ttf
 ```
 
+## Decomposed-letter test fonts
+
+`HayateTestDecomposed.ttf` ("e" and U+0301, no U+00E9, no mark anchor) and `HayateTestPrecomposed.ttf` (U+00E9) are cut from `HayateTestSerif.ttf`, same license. A test uses them to check that a letter the shaper has to split takes a font that has it whole. `build_decomposed.py` documents them.
+
+```sh
+pyftsubset HayateTestSerif.ttf --unicodes=U+0065 --name-IDs=0,13,14 --no-hinting \
+    --layout-features= --output-file=sub.ttf
+python3 -I build_decomposed.py sub.ttf .
+```
+
 ## Glyph-image test fonts
 
 `HayateTestColor.ttf`, `HayateTestVariable.ttf`, `HayateTestBitmap.ttf`, `HayateTestCbdt.ttf`, `HayateTestHinted.ttf`, the three fonts of the kinds of index and PNG that a colour bitmap font holds, `HayateTestCbdtWide.ttf`, `HayateTestCff.otf`, `HayateTestCollection.ttc`, `HayateTestBomb.ttf`, `HayateTestBombVar.ttf`, `HayateTestBombSmall.ttf`, `HayateTestBang.ttf`, `HayateTestIvs.ttf`, `HayateTestIndic.ttf`, `HayateTestNotdef.ttf` and the three fonts built to be refused (below) are small fonts for the tests and the baseline of glyph images (`tools/verify`, `glyph-images.tsv`). All are cut from `HayateTestSerif.ttf`, so they carry the same license (`OFL.txt`).

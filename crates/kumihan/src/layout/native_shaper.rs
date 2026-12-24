@@ -328,6 +328,47 @@ fn lacks_all(face: &Face, run: &str) -> bool {
     })
 }
 
+/// 面の cmap に `c` の字があるか。
+fn has_char(font: &harfrust::ShaperFont<'_, '_>, c: char) -> bool {
+    font.nominal_glyph(c as u32)
+        .is_some_and(|glyph| glyph.to_u32() != 0)
+}
+
+/// 整形が 1 字を分解して組み、記号を置けなかったまとまりの始まり（バイト位置）と、その字。次の 3 つが
+/// そろうもの: 1 字が、字と前進幅 0 の字形に分かれた。面の cmap に、その字が無い。本の文が分解した形
+/// （`α` と U+0301）で書いてあるときは、正準合成した字で見る。記号のずれが 0（面が記号の位置を
+/// 持っていない）。こういうまとまりは、合成済みの字を持つ後ろの面があれば、そちらで組む。
+fn decomposed_clusters(face: &Face, line: &str, glyphs: &[Sg]) -> Vec<(usize, char)> {
+    let unplaced = |sg: &Sg| {
+        sg.x_advance == 0.0
+            && sg.glyph.glyph_id != 0
+            && sg.glyph.x_offset == 0.0
+            && sg.glyph.y_offset == 0.0
+    };
+    // ふつうの本は、ここで終わる。
+    if !glyphs.iter().any(unplaced) {
+        return Vec::new();
+    }
+    let font = harfrust::ShaperFont::new(&face.font);
+    glyphs
+        .chunk_by(|a, b| a.glyph.start == b.glyph.start)
+        .filter(|cluster| {
+            cluster.len() > 1
+                && cluster.iter().any(unplaced)
+                && cluster.iter().all(|sg| sg.glyph.glyph_id != 0)
+        })
+        .filter_map(|cluster| {
+            let glyph = &cluster[0].glyph;
+            let mut chars = line.get(glyph.start..glyph.end)?.chars();
+            let first = chars.next()?;
+            let c = chars.try_fold(first, unicode_normalization::char::compose)?;
+            let mut parts = 0;
+            unicode_normalization::char::decompose_canonical(c, |_| parts += 1);
+            (parts > 1 && !has_char(&font, c)).then_some((glyph.start, c))
+        })
+        .collect()
+}
+
 impl NativeShaper {
     pub(super) fn new(limit: usize) -> Self {
         Self {
@@ -922,6 +963,8 @@ impl NativeShaper {
         let mut first: Option<(Vec<Sg>, Vec<usize>)> = None;
         // 整形を飛ばした最初の面。その字形が結果に残るときだけ、あとで整形する。
         let mut skipped: Option<Arc<Face>> = None;
+        // `first` を整形した面。
+        let mut first_face: Option<Arc<Face>> = None;
         for (id, face) in faces.by_ref() {
             if plain.is_some_and(|plain| self.is_blank(&face, run, plain, spec)) {
                 first = Some(all_missing(&face, run, range.start, rtl, spec));
@@ -936,6 +979,7 @@ impl NativeShaper {
                     self.remember_blank(&face, run, plain, spec, (glyphs.len(), missing.len()));
                 }
                 first = Some((glyphs, missing));
+                first_face = Some(face);
                 break;
             }
             unusable.get_or_insert((glyphs, missing));
@@ -943,11 +987,28 @@ impl NativeShaper {
         // 最初の面の字形の並びは、そのまま結果にする。
         let (mut out, missing) = first.or(unusable).unwrap_or_default();
         let mut missing: std::collections::BTreeSet<usize> = missing.into_iter().collect();
-        while !missing.is_empty() {
+        // 分解して組み、記号を置けなかったまとまり。合成済みの字を持つ後ろの面があれば差し替え、
+        // どの面にも無ければ、分解した結果のまま残す。
+        let mut split: std::collections::BTreeMap<usize, char> = first_face
+            .as_deref()
+            .map(|face| decomposed_clusters(face, line, &out))
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        // 分けて組んだまとまりの字の種類。面ごとの cmap の引き直しを、字の種類の数で済ませる。
+        let mut wanted: std::collections::BTreeSet<char> = split.values().copied().collect();
+        while !missing.is_empty() || !split.is_empty() {
             let Some((id, face)) = faces.next() else {
                 break;
             };
             if plain.is_some_and(|plain| self.is_blank(&face, run, plain, spec)) {
+                continue;
+            }
+            // 分解したまとまりだけが残るときは、どれかの字を持つ面だけを整形する。
+            if missing.is_empty() && {
+                let font = harfrust::ShaperFont::new(&face.font);
+                !wanted.iter().any(|&c| has_char(&font, c))
+            } {
                 continue;
             }
             let (mut fallback, fb_missing, outcome) =
@@ -971,6 +1032,10 @@ impl NativeShaper {
                 break;
             }
             let fb_missing: std::collections::HashSet<usize> = fb_missing.into_iter().collect();
+            let fb_split: std::collections::BTreeMap<usize, char> =
+                decomposed_clusters(&face, line, &fallback)
+                    .into_iter()
+                    .collect();
             // 無かった cluster を、この面の字形に差し替える。差し替える cluster（始まり、終わり、字形）を
             // 集め、`out` を前から 1 回だけ走査して差し替える（長さに比例する手数で終わる）。
             let mut groups: Vec<(usize, usize, Vec<Sg>)> = Vec::new();
@@ -978,12 +1043,22 @@ impl NativeShaper {
             while let Some(first_glyph) = taken.next() {
                 let start = first_glyph.glyph.start;
                 let end = first_glyph.glyph.end;
-                if !missing.contains(&start) || fb_missing.contains(&start) {
+                let fills = missing.contains(&start) && !fb_missing.contains(&start);
+                let composes = split.contains_key(&start)
+                    && !fb_missing.contains(&start)
+                    && !fb_split.contains_key(&start);
+                if !fills && !composes {
                     continue;
                 }
                 let gone: Vec<usize> = missing.range(start..end).copied().collect();
                 for m in gone {
                     missing.remove(&m);
+                }
+                if let Some(&c) = fb_split.get(&start).filter(|_| fills) {
+                    split.insert(start, c);
+                    wanted.insert(c);
+                } else {
+                    split.remove(&start);
                 }
                 let mut group = vec![first_glyph];
                 while let Some(next) = taken.peek() {

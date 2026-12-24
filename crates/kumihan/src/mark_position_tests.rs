@@ -6,6 +6,8 @@ use crate::{Engine, LayoutSettings, WritingMode};
 
 const SERIF: &[u8] = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
 const OFFSETS: &[u8] = include_bytes!("../tests/fonts/HayateTestOffsets.ttf");
+const DECOMPOSING: &[u8] = include_bytes!("../tests/fonts/HayateTestDecomposed.ttf");
+const PRECOMPOSED: &[u8] = include_bytes!("../tests/fonts/HayateTestPrecomposed.ttf");
 const HEBREW: &[u8] = include_bytes!("../tests/fonts/rtl/HayateTestHebrew.ttf");
 const ARABIC: &[u8] = include_bytes!("../tests/fonts/rtl/HayateTestArabic.ttf");
 
@@ -389,6 +391,48 @@ fn tightening_punctuation_keeps_marks_on_their_bases() {
     assert_eq!(alone.1, paired.1);
 }
 
+/// 合成済みの字が無い面は、字と記号に分けて組む。記号の位置を持たない面なら、合成済みの字を持つ後ろの
+/// 面で組み、どの面にも無ければ分けたまま組む。
+#[test]
+fn a_decomposed_letter_takes_a_face_that_has_it_precomposed() {
+    let glyphs = |fonts: &[&[u8]]| {
+        let mut engine = Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .build();
+        let family = engine
+            .load_user_font_bytes(fonts[0])
+            .unwrap()
+            .families
+            .remove(0);
+        for font in &fonts[1..] {
+            engine.load_user_font_bytes(font).unwrap();
+        }
+        let book = Book {
+            chapters: vec![Chapter {
+                href: "OEBPS/c.xhtml".to_string(),
+                xhtml: "<html><body><p>\u{e9}</p></body></html>".to_string(),
+                linear: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let settings = LayoutSettings {
+            font_family: family,
+            ..LayoutSettings::default()
+        };
+        let mut session = engine.session(book).unwrap();
+        let pages = session.layout(&settings).unwrap().pages;
+        pages[0]
+            .items
+            .iter()
+            .filter(|item| matches!(item, DisplayItem::Glyph(_)))
+            .count()
+    };
+    assert_eq!(glyphs(&[DECOMPOSING]), 2);
+    assert_eq!(glyphs(&[DECOMPOSING, PRECOMPOSED]), 1);
+}
+
 /// 本の字体に太字が無く、字も無いときに字を 1 つずつ引き直しても、字間は 1 度だけ足す。
 #[test]
 fn letter_spacing_is_added_once_when_bold_letters_are_shaped_again() {
@@ -494,6 +538,54 @@ fn a_right_to_left_glyph_is_drawn_with_its_kerning_offset() {
     assert!(
         ((kerned.0 - plain.0) - (kerned.1 - plain.1)).abs() < 0.05,
         "{kerned:?} {plain:?}"
+    );
+}
+
+/// 本の文が分解した形で書いてあっても、合成済みの字を持つ後ろの面で組む。
+#[test]
+fn a_letter_written_decomposed_takes_the_face_that_has_it_precomposed() {
+    let widths = |text: &str| -> Vec<(char, crate::FontId, u16)> {
+        let mut engine = Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .build();
+        let family = engine
+            .load_user_font_bytes(DECOMPOSING)
+            .unwrap()
+            .families
+            .remove(0);
+        engine.load_user_font_bytes(PRECOMPOSED).unwrap();
+        let book = Book {
+            chapters: vec![Chapter {
+                href: "OEBPS/c.xhtml".to_string(),
+                xhtml: format!("<html><body><p>{text}</p></body></html>"),
+                linear: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let settings = LayoutSettings {
+            font_family: family,
+            ..LayoutSettings::default()
+        };
+        let mut session = engine.session(book).unwrap();
+        let pages = session.layout(&settings).unwrap().pages;
+        pages[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Glyph(g) => Some((g.ch, g.font_id, g.glyph_id)),
+                _ => None,
+            })
+            .collect()
+    };
+    let composed = widths("\u{e9}");
+    let decomposed = widths("e\u{301}");
+    assert_eq!(composed.len(), 1);
+    assert_eq!(decomposed.len(), 1, "{decomposed:?}");
+    assert_eq!(
+        (composed[0].1, composed[0].2),
+        (decomposed[0].1, decomposed[0].2)
     );
 }
 
