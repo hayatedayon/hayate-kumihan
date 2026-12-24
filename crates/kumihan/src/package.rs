@@ -627,8 +627,9 @@ pub(crate) struct Package {
     /// `<meta name="cover" content="id">`.
     pub(crate) cover_id: Option<String>,
     pub(crate) fixed_layout: bool,
-    /// Right-to-left spine (the stylesheets may add vertical writing).
-    pub(crate) vertical: bool,
+    /// Whether a spine declares right-to-left page progression. Whether
+    /// the book is vertical is decided by [`crate::direction::is_vertical`].
+    pub(crate) rtl_spine: bool,
     pub(crate) page_progression: PageProgressionDirection,
     pub(crate) rendition: Rendition,
     /// EPUB 2 `<reference>` elements: (type, title, href). Only the full
@@ -656,7 +657,7 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
     let mut metadata = Metadata::default();
     let mut cover_id: Option<String> = None;
     let mut fixed_layout = false;
-    let mut vertical = false;
+    let mut rtl_spine = false;
     let mut page_progression = PageProgressionDirection::Ltr;
     let mut rendition = Rendition::default();
     let mut guide_raw: Vec<(String, String, String)> = Vec::new();
@@ -769,7 +770,7 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                     "spine" => {
                         match attr(&e, "page-progression-direction").as_deref() {
                             Some("rtl") => {
-                                vertical = true;
+                                rtl_spine = true;
                                 page_progression = PageProgressionDirection::Rtl;
                             }
                             Some("ltr") => {
@@ -1040,7 +1041,7 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
         spine_cfi_step,
         cover_id,
         fixed_layout,
-        vertical,
+        rtl_spine,
         page_progression,
         rendition,
         guide_raw,
@@ -1123,10 +1124,7 @@ pub(crate) fn read_manifest_css<R: Read + Seek>(
             if found.all.len() + css.len() > MAX_TOTAL_CSS_BYTES {
                 return Err(Error::limit_exceeded("total CSS size"));
             }
-            let squashed: String = css.chars().filter(|c| !c.is_whitespace()).collect();
-            if squashed.contains("writing-mode:vertical")
-                || squashed.contains("-epub-writing-mode:vertical")
-            {
+            if crate::direction::declares_vertical(&css) {
                 found.vertical = true;
             }
             found.all.push_str(&css);

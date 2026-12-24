@@ -804,7 +804,7 @@ fn shown_keeps_characters_apart() {
 fn right_to_left_progression_keeps_arabic_books_horizontal() {
     // （本, 正しい値, 今の値。直ったら `None` にする）
     let cases: &[(&str, bool, Option<bool>)] = &[
-        ("rtl-progression-ar", false, Some(true)),
+        ("rtl-progression-ar", false, None),
         ("rtl-progression-ja", true, None),
         ("rtl-progression-no-language", true, None),
     ];

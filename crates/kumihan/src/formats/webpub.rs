@@ -207,15 +207,22 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(source: R, path: &Path
             }
         }
     }
-    let vertical = metadata_json
+    let rtl = metadata_json
         .get("readingProgression")
         .and_then(|v| v.as_str())
         == Some("rtl");
+    // CSS の縦書きは、右から左に進む本だけで見る（ほかの本は、今までどおり横書き）。
+    let vertical = rtl
+        && crate::direction::is_vertical(
+            crate::direction::declares_vertical(&css),
+            rtl,
+            metadata.language.as_deref(),
+        );
     Ok(Book {
         title,
         chapters,
         vertical,
-        page_progression: if vertical {
+        page_progression: if rtl {
             PageProgressionDirection::Rtl
         } else {
             PageProgressionDirection::Ltr

@@ -221,7 +221,10 @@ pub struct Book {
     pub title: String,
     /// The chapters in reading order.
     pub chapters: Vec<Chapter>,
-    /// True when CSS or OPF declares vertical writing / rtl progression.
+    /// True when the book is set vertically: CSS declares a vertical
+    /// `writing-mode`, or the OPF (or WebPub manifest) declares
+    /// right-to-left progression and the book's language is not one written
+    /// right to left.
     pub vertical: bool,
     /// Declared page progression (`page-progression-direction`,
     /// ComicInfo `Manga=RightToLeft`, or Rtl for Aozora text).
