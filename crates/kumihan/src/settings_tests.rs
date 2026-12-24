@@ -23,7 +23,7 @@ fn in_range_cases() -> Vec<LayoutSettings> {
     let s = LayoutSettings {
         page_width: 64.0,
         page_height: 16384.0,
-        margin: 0.0,
+        margin: Some(0.0),
         font_size: 4.0,
         ruby_scale: 0.2,
         letter_spacing: -2.0,
@@ -33,7 +33,7 @@ fn in_range_cases() -> Vec<LayoutSettings> {
     let s = LayoutSettings {
         page_width: 400.0,
         page_height: 400.0,
-        margin: 40.0,
+        margin: Some(40.0),
         font_size: 320.0,
         line_pitch: Some(3200.0),
         ruby_scale: 1.0,
@@ -62,8 +62,12 @@ fn values_outside_their_ranges_become_the_nearest_value_of_the_range() {
     };
     assert_eq!(rounded(&|s| s.page_width = 10.0).page_width, 64.0);
     assert_eq!(rounded(&|s| s.page_height = 1e9).page_height, 16384.0);
-    // 余白は短い辺（600）の 1/3 までで、辺ごとの余白はその辺の向き（高さ 800）の 1/3 まで。
-    assert_eq!(rounded(&|s| s.margin = 500.0).margin, 200.0);
+    // 全辺の余白は長い辺（800）の 1/3 までで（辺ごとの 1/3 は組むときに掛ける）、辺ごとの余白は
+    // その辺の向き（高さ 800）の 1/3 まで。
+    assert_eq!(
+        rounded(&|s| s.margin = Some(500.0)).margin,
+        Some(800.0 / 3.0)
+    );
     assert_eq!(
         rounded(&|s| s.margin_top = Some(500.0)).margin_top,
         Some(800.0 / 3.0)
@@ -73,8 +77,17 @@ fn values_outside_their_ranges_become_the_nearest_value_of_the_range() {
         Some(200.0)
     );
     assert_eq!(rounded(&|s| s.font_size = 1.0).font_size, 4.0);
-    // 字の大きさの上限は、余白を引いた版面（510 x 710）の短い辺。
+    // 字の大きさの上限は、余白を引いた版面（510 x 710）の短い辺。指定の無い辺は 45 とみなすので、
+    // `margin` が `None` でも 45 でも同じ。
     assert_eq!(rounded(&|s| s.font_size = 5000.0).font_size, 510.0);
+    assert_eq!(
+        rounded(&|s| {
+            s.margin = Some(45.0);
+            s.font_size = 5000.0;
+        })
+        .font_size,
+        510.0
+    );
     // 行送りと字間は、丸めた後の字の大きさ（21）の倍数。
     assert_eq!(
         rounded(&|s| s.line_pitch = Some(1.0)).line_pitch,
@@ -101,7 +114,7 @@ fn values_outside_their_ranges_become_the_nearest_value_of_the_range() {
 fn rounding_twice_changes_nothing_and_the_key_follows_the_rounded_values() {
     let wild = LayoutSettings {
         page_width: 3.0,
-        margin: 900.0,
+        margin: Some(900.0),
         font_size: 9999.0,
         line_pitch: Some(0.01),
         ruby_scale: 9.0,

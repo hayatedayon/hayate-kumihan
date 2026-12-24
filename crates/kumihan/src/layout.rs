@@ -32,7 +32,7 @@ use crate::fonts::{FontId, FontSystem, FontWeight, GlyphFlags};
 use crate::html::{Block, ElemId, ElemRef, ElemTable, Inline};
 use crate::location::CharOffset;
 use crate::whitespace;
-use crate::{FontAlias, Hyphenation, LayoutSettings, PageSide, WritingMode};
+use crate::{FontAlias, Hyphenation, LayoutSettings, WritingMode};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -64,6 +64,8 @@ mod mincho_tests;
 #[cfg(test)]
 mod monospace_tests;
 mod native_shaper;
+#[cfg(test)]
+mod page_geometry_tests;
 #[cfg(test)]
 mod run_state_tests;
 mod shaper;
@@ -2746,9 +2748,7 @@ fn apply_first_line(items: &mut [DisplayItem], style: &ComputedStyle) {
 
 /// 流れから外した箱を置くときに使う、ページと本文の寸法。
 struct PageBox {
-    width: f32,
-    height: f32,
-    margin: f32,
+    geo: PageGeometry,
     text_w: f32,
     text_h: f32,
     /// 流れの次の行を置く所（行の積む向きの、本文の頭からの量）。
@@ -2812,10 +2812,10 @@ fn lay_out_of_flow(
     // 行に沿う向きの大きさ。指定が無ければ、本文の長さから位置の指定を引いた残り。
     let (inline_css, inline_room, inline_page) = if vertical {
         let used = top.unwrap_or(0.0) + bottom.unwrap_or(0.0) + margin_top + margin_bottom;
-        (st.height, place.text_h - used, place.height)
+        (st.height, place.text_h - used, place.geo.height)
     } else {
         let used = left.unwrap_or(0.0) + right.unwrap_or(0.0) + margin_left + margin_right;
-        (st.width, place.text_w - used, place.width)
+        (st.width, place.text_w - used, place.geo.width)
     };
     let images_only = group.iter().all(|s| matches!(s, Segment::Image { .. }));
     let inline = explicit(inline_css, is + ie)
@@ -2829,7 +2829,11 @@ fn lay_out_of_flow(
     let mut pending_after = 0.0f32;
     let mut chapter_index = None;
     // 積む向きにページより長くなったら、ページには置けないので、残りの行は作らない。
-    let limit = if vertical { place.width } else { place.height };
+    let limit = if vertical {
+        place.geo.width
+    } else {
+        place.geo.height
+    };
     // 折り返した行が無ければ、箱は最も長い行に縮められる。
     let mut wrapped = false;
     let mut natural = 0.0f32;
@@ -2954,16 +2958,18 @@ fn lay_out_of_flow(
         (inline, cross)
     };
     let x0 = match (left, right) {
-        (Some(left), _) => place.margin + left + margin_left,
-        (None, Some(right)) => place.width - place.margin - right - margin_right - box_w,
-        _ if vertical => place.width - place.margin - place.cursor - margin_right - box_w,
-        _ => place.margin + margin_left,
+        (Some(left), _) => place.geo.left + left + margin_left,
+        (None, Some(right)) => place.geo.width - place.geo.right - right - margin_right - box_w,
+        _ if vertical => place.geo.width - place.geo.right - place.cursor - margin_right - box_w,
+        _ => place.geo.left + margin_left,
     };
     let y0 = match (top, bottom) {
-        (Some(top), _) => place.margin + top + margin_top,
-        (None, Some(bottom)) => place.height - place.margin - bottom - margin_bottom - box_h,
-        _ if vertical => place.margin + margin_top,
-        _ => place.margin + place.cursor + margin_top,
+        (Some(top), _) => place.geo.top + top + margin_top,
+        (None, Some(bottom)) => {
+            place.geo.height - place.geo.bottom - bottom - margin_bottom - box_h
+        }
+        _ if vertical => place.geo.top + margin_top,
+        _ => place.geo.top + place.cursor + margin_top,
     };
     // 中身がページの外に出る箱は、字を失わないように流れに任せる。
     let content_cross = used + cs + ce;
@@ -2974,7 +2980,7 @@ fn lay_out_of_flow(
     };
     let outside = |lo: f32, len: f32, page: f32| lo < -0.5 || lo + len > page + 0.5;
     let x_lo = if vertical { x0 + box_w - over_w } else { x0 };
-    if outside(x_lo, over_w, place.width) || outside(y0, over_h, place.height) {
+    if outside(x_lo, over_w, place.geo.width) || outside(y0, over_h, place.geo.height) {
         return None;
     }
 
@@ -3729,6 +3735,15 @@ pub(crate) struct RunShared {
     limits: RunLimits,
     /// 呼び出しの取り消しの印。立ったら、途中で抜ける。途中の結果は呼んだ側が捨てる。
     cancel: Option<crate::CancelToken>,
+    /// 字の大きさの上限。`None` はページの長いほうの辺。長い帯に組むスクロールの組版だけが決める。
+    font_size_cap: Option<f32>,
+    /// 設定にも本の `@page` にも余白が無い辺の余白。`None` は [`DEFAULT_MARGIN`](crate::DEFAULT_MARGIN)。
+    /// 宣言の大きさに組んでから縮める固定レイアウトの文字のページだけが決める。
+    default_margin: Option<f32>,
+    /// 組むページで合成する代わりに使う余白。長い帯に組むスクロールの組版だけが決める。
+    geometry: Option<PageGeometry>,
+    /// 本全体の CSS を読み済みの表。余白を先に合成した呼び出しが、章の組版に渡す。
+    stylesheet: Option<Arc<StyleSheet>>,
     /// この呼び出しの中だけの止める印。呼び出し全体の失敗が決まった後に、ほかのスレッドを止める。
     /// 利用者の印は立てない（同じ印を渡したほかの呼び出しまで止まるため）。
     stopped: std::sync::atomic::AtomicBool,
@@ -3740,12 +3755,59 @@ impl RunShared {
     pub(crate) fn for_call(cancel: Option<&crate::CancelToken>) -> Self {
         Self {
             cancel: cancel.cloned(),
+            font_size_cap: None,
+            default_margin: None,
+            geometry: None,
+            stylesheet: None,
             stopped: std::sync::atomic::AtomicBool::new(false),
             #[cfg(not(test))]
             limits: RunLimits::default(),
             #[cfg(test)]
             limits: RunLimits::from_test_overrides(),
         }
+    }
+
+    /// 字の大きさの上限を、組むページでなく `cap` にする。
+    pub(crate) fn with_font_size_cap(mut self, cap: f32) -> Self {
+        self.font_size_cap = Some(cap);
+        self
+    }
+
+    /// 余白の指定が無い辺の余白を `margin` にする。
+    pub(crate) fn with_default_margin(mut self, margin: f32) -> Self {
+        self.default_margin = Some(margin);
+        self
+    }
+
+    /// 余白を、組むページで合成せずに `screen` のものにする。
+    pub(crate) fn with_geometry(mut self, screen: PageGeometry) -> Self {
+        self.geometry = Some(screen);
+        self
+    }
+
+    /// 章の本文を、読み済みの本全体の CSS で組む。
+    pub(crate) fn with_stylesheet(mut self, sheet: Arc<StyleSheet>) -> Self {
+        self.stylesheet = Some(sheet);
+        self
+    }
+
+    /// 組版できなかった章の知らせを組むための値。取り消しの印と上限は同じで、余白は `screen` にする。
+    /// 知らせは別の本なので、読み済みの CSS は渡さない。
+    pub(crate) fn for_notice(&self, screen: PageGeometry) -> Self {
+        let mut notice = Self::for_call(self.cancel.as_ref()).with_geometry(screen);
+        notice.font_size_cap = self.font_size_cap;
+        notice.default_margin = self.default_margin;
+        notice
+    }
+
+    fn default_margin(&self) -> f32 {
+        self.default_margin.unwrap_or(crate::DEFAULT_MARGIN)
+    }
+
+    fn font_size_cap(&self, settings: &LayoutSettings) -> f32 {
+        self.font_size_cap
+            .unwrap_or_else(|| settings.page_width.max(settings.page_height))
+            .max(1.0)
     }
 
     /// この呼び出しの組版を止める。
@@ -3839,6 +3901,183 @@ struct LayoutRun<'a> {
     settings: &'a LayoutSettings,
     shared: &'a RunShared,
     state: &'a RunState,
+    geometry: PageGeometry,
+    /// 本の CSS が指定できる字の大きさと行送りの上限。
+    font_size_cap: f32,
+}
+
+/// 余白のうち、設定から決まる部分。`@page` の規則は `apply` で当てる。
+///
+/// 余白の合成はここだけで行う。辺ごとに、`margin_<辺>`、`margin`、本の `@page` のその辺
+/// （0 でないとき）、`default_margin` の順で最初にあるものを使い、1 辺をその向きのページの
+/// 1/3 に丸める。その後で `max_line_length` を超える分を行の両端に足す（足した後は丸めない）。
+#[derive(Clone, Copy, Debug)]
+struct MarginBase {
+    width: f32,
+    height: f32,
+    vertical: bool,
+    /// 設定が決めた辺（上・右・下・左）。
+    sides: [Option<f32>; 4],
+    default_margin: f32,
+    max_line_length: Option<f32>,
+    font_size: f32,
+}
+
+impl MarginBase {
+    fn new(settings: &LayoutSettings, vertical: bool, default_margin: f32) -> Self {
+        let sides = [
+            settings.margin_top,
+            settings.margin_right,
+            settings.margin_bottom,
+            settings.margin_left,
+        ];
+        Self {
+            width: settings.page_width,
+            height: settings.page_height,
+            vertical,
+            sides: sides.map(|side| side.or(settings.margin)),
+            default_margin,
+            font_size: settings.font_size,
+            max_line_length: settings
+                .max_line_length
+                .filter(|v| v.is_finite() && *v > 0.0),
+        }
+    }
+
+    fn apply(&self, page_rule: [Option<f32>; 4]) -> PageGeometry {
+        let sane = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+        let (width, height) = (self.width, self.height);
+        let (cap_w, cap_h) = ((width / 3.0).max(0.0), (height / 3.0).max(0.0));
+        let [mut top, mut right, mut bottom, mut left] = std::array::from_fn(|i| {
+            let rule = page_rule[i].map(sane).filter(|v| *v > 0.0);
+            let side = sane(self.sides[i].or(rule).unwrap_or(self.default_margin));
+            side.min(if i % 2 == 0 { cap_h } else { cap_w })
+        });
+        // 本の `@page` の余白は、本文が字の大きさ以上残るように縮める。設定の余白と既定の余白は、
+        // 字の大きさの上限（`LayoutSettings::rounded`）が先に合わせている。
+        let from_rule: [bool; 4] = std::array::from_fn(|i| {
+            self.sides[i].is_none() && page_rule[i].map(sane).is_some_and(|v| v > 0.0)
+        });
+        let font_size = sane(self.font_size);
+        for (length, start, end, i, j) in [
+            (width, &mut left, &mut right, 3, 1),
+            (height, &mut top, &mut bottom, 0, 2),
+        ] {
+            let rule_sum =
+                if from_rule[i] { *start } else { 0.0 } + if from_rule[j] { *end } else { 0.0 };
+            let excess = *start + *end + font_size - length;
+            if excess > 0.0 && rule_sum > 0.0 {
+                let keep = ((rule_sum - excess) / rule_sum).max(0.0);
+                if from_rule[i] {
+                    *start *= keep;
+                }
+                if from_rule[j] {
+                    *end *= keep;
+                }
+            }
+        }
+        if let Some(max_len) = self.max_line_length {
+            let (length, start, end) = if self.vertical {
+                (height, &mut top, &mut bottom)
+            } else {
+                (width, &mut left, &mut right)
+            };
+            let excess = length - *start - *end - max_len;
+            if excess > 0.0 {
+                *start += excess / 2.0;
+                *end += excess / 2.0;
+            }
+        }
+        PageGeometry {
+            width,
+            height,
+            top,
+            right,
+            bottom,
+            left,
+        }
+    }
+}
+
+/// ページの箱と、その 4 辺の余白。本文はページから余白を引いた区画に組む。
+/// ページの箱は `vh`・`vw`・ページいっぱいの背景の基準で、余白の設定では変わらない。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PageGeometry {
+    width: f32,
+    height: f32,
+    top: f32,
+    pub(crate) right: f32,
+    pub(crate) bottom: f32,
+    pub(crate) left: f32,
+}
+
+impl PageGeometry {
+    /// 設定の部分（`MarginBase`）に、本の `@page` の余白（上・右・下・左）を当てる。
+    fn compose(
+        settings: &LayoutSettings,
+        vertical: bool,
+        page_rule: [Option<f32>; 4],
+        default_margin: f32,
+    ) -> Self {
+        MarginBase::new(settings, vertical, default_margin).apply(page_rule)
+    }
+
+    /// 本の `@page` を読んで、`settings` のページの余白を合成する。`%` と 1/3 の上限の基準も
+    /// このページである。
+    fn of_page(
+        css: &StyleSheet,
+        settings: &LayoutSettings,
+        vertical: bool,
+        shared: &RunShared,
+        match_work: &std::cell::Cell<u64>,
+    ) -> Self {
+        let ctx = ResolveContext {
+            root_font_size: settings.font_size,
+            rem_font_size: settings.font_size,
+            page_width: settings.page_width,
+            page_height: settings.page_height,
+            font_size_cap: shared.font_size_cap(settings),
+            line_height: 1.8,
+            root_line_height: 1.8,
+            abs_scale: settings.font_size / 16.0,
+            match_work: Some(match_work),
+        };
+        Self::compose(
+            settings,
+            vertical,
+            css.page_margins(&ctx),
+            shared.default_margin(),
+        )
+    }
+
+    fn content_width(&self) -> f32 {
+        // 左右が同じ余白なら、`width - margin * 2.0` と同じ値になる順で引く。
+        (self.width - (self.left + self.right)).max(10.0)
+    }
+
+    fn content_height(&self) -> f32 {
+        (self.height - (self.top + self.bottom)).max(10.0)
+    }
+
+    /// `width`×`height` のページから、この余白を引いた区画。
+    pub(crate) fn content_rect_in(&self, width: f32, height: f32) -> crate::Rect {
+        Self {
+            width,
+            height,
+            ..*self
+        }
+        .content_rect()
+    }
+
+    /// 本文を組む区画（ページの座標）。
+    fn content_rect(&self) -> crate::Rect {
+        crate::Rect::new(
+            self.left,
+            self.top,
+            self.content_width(),
+            self.content_height(),
+        )
+    }
 }
 
 // テストで、`layout_chapter` を呼んだ回数を数える（呼び出しの数え方は、テストのときだけ入る）。
@@ -4552,6 +4791,7 @@ fn chapter_segments(
     let settings = run.settings;
     // 中で `run` は行内の組み方の名前に使うので、止める印は別の名前で持つ。
     let run_shared = run.shared;
+    let geometry = run.geometry;
     let mut segments = Vec::new();
     // `rem` は根の要素（`html`）の字の大きさ。章ごとに根の要素の属性が違うので、章の最初の経路から決める。
     let rooted_ctx = blocks
@@ -5577,8 +5817,7 @@ fn chapter_segments(
                     );
                     let mut run = RunStyle::from_computed(&style, settings, font_aliases);
                     run.link = ctx.link.as_deref().map(Arc::from);
-                    let max_width =
-                        (settings.page_width - settings.margin * 2.0).max(style.font_size);
+                    let max_width = geometry.content_width().max(style.font_size);
                     let from = items.len();
                     match math_item(
                         markup,
@@ -7069,10 +7308,10 @@ fn decoration_gap(font_size: f32) -> f32 {
 }
 
 /// Emit one vertical column into the page at column centre `x_center`.
-fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len: f32) {
+fn emit_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: f32) {
     let (offset, gaps, space_gap) = align_offsets(line, max_len, line.align);
     let mut links = LinkTracker::new(true);
-    let mut y = margin + offset;
+    let mut y = top + offset;
     for (idx, item) in line.items.iter().enumerate() {
         y += gaps.get(idx).copied().unwrap_or(0.0);
         match item {
@@ -7375,7 +7614,7 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
                 page.items.push(DisplayItem::Rect(RectPlacement::new(
                     Rect::new(
                         x_center - thickness / 2.0,
-                        margin + (max_len - len) / 2.0,
+                        top + (max_len - len) / 2.0,
                         *thickness,
                         len,
                     ),
@@ -7391,10 +7630,10 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
 }
 
 /// Emit one horizontal row into the page with row-box top `y_top`.
-fn emit_row(page: &mut Page, line: &Line, y_top: f32, margin: f32, pitch: f32, max_len: f32) {
+fn emit_row(page: &mut Page, line: &Line, y_top: f32, left: f32, pitch: f32, max_len: f32) {
     let (offset, gaps, space_gap) = align_offsets(line, max_len, line.align);
     let mut links = LinkTracker::new(false);
-    let mut x = margin + offset;
+    let mut x = left + offset;
     for (idx, item) in line.items.iter().enumerate() {
         x += gaps.get(idx).copied().unwrap_or(0.0);
         match item {
@@ -7601,7 +7840,7 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, margin: f32, pitch: f32, m
                 let len = length.map_or(max_len, |l| l.min(max_len));
                 page.items.push(DisplayItem::Rect(RectPlacement::new(
                     Rect::new(
-                        margin + (max_len - len) / 2.0,
+                        left + (max_len - len) / 2.0,
                         y_top + (pitch - thickness) / 2.0,
                         len,
                         *thickness,
@@ -7623,6 +7862,7 @@ fn push_page(pages: &mut Vec<Page>, page: &mut Page, cursor: &mut f32, settings:
             Page {
                 width: settings.page_width,
                 height: settings.page_height,
+                content: page.content,
                 items: Vec::new(),
                 links: Vec::new(),
                 chapter_index: page.chapter_index,
@@ -8013,7 +8253,7 @@ fn emit_table(
     cursor: &mut f32,
     rows: &[TableRow],
     settings: &LayoutSettings,
-    margin: f32,
+    geo: &PageGeometry,
     pitch: f32,
     text_w: f32,
     text_h: f32,
@@ -8115,7 +8355,7 @@ fn emit_table(
         }
         let col_x: Vec<f32> = {
             let mut xs = Vec::with_capacity(cols);
-            let mut x = margin + spacing.0;
+            let mut x = geo.left + spacing.0;
             for w in &widths {
                 xs.push(x);
                 x += w + spacing.0;
@@ -8144,7 +8384,7 @@ fn emit_table(
             if *cursor > 0.0 && !covered && *cursor + starting_span_h > text_h + 0.5 {
                 push_page(pages, page, cursor, settings);
             }
-            let y0 = margin + *cursor;
+            let y0 = geo.top + *cursor;
             for &i in &row_index.cells[r] {
                 let (pc, lines) = (&placed[i], &wrapped[i]);
                 let pad = pad_of(pc.cell);
@@ -8197,7 +8437,7 @@ fn emit_table(
             |pc: &PlacedCell| -> f32 { heights[pc.col..pc.col + pc.cell.colspan].iter().sum() };
         let col_y: Vec<f32> = {
             let mut ys = Vec::with_capacity(cols);
-            let mut y = margin;
+            let mut y = geo.top;
             for h in &heights {
                 ys.push(y);
                 y += h;
@@ -8237,7 +8477,7 @@ fn emit_table(
             if *cursor > 0.0 && !covered && *cursor + starting_span_w > text_w + 0.5 {
                 push_page(pages, page, cursor, settings);
             }
-            let x_right = settings.page_width - margin - *cursor;
+            let x_right = geo.width - geo.right - *cursor;
             for &i in &row_index.cells[r] {
                 let (pc, lines) = (&placed[i], &wrapped[i]);
                 let pad = pad_of(pc.cell);
@@ -9242,6 +9482,30 @@ pub(crate) fn layout_chapter(
     )
 }
 
+/// 本の `@page` を読まずに、設定と既定の余白だけで作る本文の区画。
+pub(crate) fn content_rect_of_settings(settings: &LayoutSettings, vertical: bool) -> crate::Rect {
+    let vertical = match settings.writing_mode {
+        Some(WritingMode::Vertical) => true,
+        Some(WritingMode::Horizontal) => false,
+        None => vertical,
+    };
+    PageGeometry::compose(settings, vertical, [None; 4], crate::DEFAULT_MARGIN).content_rect()
+}
+
+/// 画面のページの余白と、そのために読んだ本全体の CSS。スクロールが、帯の本文と末尾の切り詰めに
+/// 同じ余白を使い、CSS は章の組版に渡して読み直さない。
+pub(crate) fn screen_geometry(
+    book: &Book,
+    settings: &LayoutSettings,
+    vertical: bool,
+    shared: &RunShared,
+) -> (PageGeometry, Arc<StyleSheet>) {
+    let css = Arc::new(StyleSheet::parse(book.book_css()));
+    let state = RunState::new(&shared.limits);
+    let geometry = PageGeometry::of_page(&css, settings, vertical, shared, &state.match_work_left);
+    (geometry, css)
+}
+
 /// `layout_chapter` と同じ。欧文の本かは、本ごとに 1 度決めたもの（`latin_book`）を受け取る。
 pub(crate) fn layout_chapter_of(
     fs: &mut FontSystem,
@@ -9277,67 +9541,6 @@ pub(crate) fn layout_chapter_of(
         counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     layout_chapters(fs, book, settings, font_aliases, &[text], latin, shared)
-}
-
-/// Adjusted settings for asymmetric margins, or `None` when
-/// the plain uniform margin already describes the request.
-/// Returns the settings to typeset with and the y shift to
-/// apply to the resulting pages.
-fn adjusted_page_box(settings: &LayoutSettings, vertical: bool) -> Option<(LayoutSettings, f32)> {
-    let sane = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
-    let base = sane(settings.margin);
-    let mut top = settings.margin_top.map(sane).unwrap_or(base);
-    let mut right = settings.margin_right.map(sane).unwrap_or(base);
-    let mut bottom = settings.margin_bottom.map(sane).unwrap_or(base);
-    let mut left = settings.margin_left.map(sane).unwrap_or(base);
-    let gutter = sane(settings.gutter);
-    match settings.page_side {
-        PageSide::Single => {
-            left += gutter / 4.0;
-            right += gutter / 4.0;
-        }
-        PageSide::Left => right += gutter / 2.0,
-        PageSide::Right => left += gutter / 2.0,
-    }
-    if let Some(max_len) = settings
-        .max_line_length
-        .filter(|v| v.is_finite() && *v > 0.0)
-    {
-        if vertical {
-            let excess = settings.page_height - top - bottom - max_len;
-            if excess > 0.0 {
-                top += excess / 2.0;
-                bottom += excess / 2.0;
-            }
-        } else {
-            let excess = settings.page_width - left - right - max_len;
-            if excess > 0.0 {
-                left += excess / 2.0;
-                right += excess / 2.0;
-            }
-        }
-    }
-    if top == base && right == base && bottom == base && left == base {
-        return None;
-    }
-    // Keep a usable text area even for extreme margins.
-    let cap_w = (settings.page_width / 3.0).max(0.0);
-    let cap_h = (settings.page_height / 3.0).max(0.0);
-    let left = left.min(cap_w);
-    let right = right.min(cap_w);
-    let top = top.min(cap_h);
-    let bottom = bottom.min(cap_h);
-    let mut adjusted = settings.clone();
-    adjusted.margin = left;
-    adjusted.margin_top = None;
-    adjusted.margin_right = None;
-    adjusted.margin_bottom = None;
-    adjusted.margin_left = None;
-    adjusted.gutter = 0.0;
-    adjusted.max_line_length = None;
-    adjusted.page_width = settings.page_width + left - right;
-    adjusted.page_height = settings.page_height - top - bottom + 2.0 * left;
-    Some((adjusted, top - left))
 }
 
 /// 文字のブロックの float の箱の、区間ごとの行（行の送り付き）と背景。
@@ -9432,12 +9635,38 @@ fn layout_chapters(
 ) -> LayoutOutcome {
     let _budget = DecodeBudgetGuard::per_chapter();
     let state = RunState::new(&shared.limits);
+    let vertical = match settings.writing_mode {
+        Some(WritingMode::Vertical) => true,
+        Some(WritingMode::Horizontal) => false,
+        None => book.is_vertical(),
+    };
+    #[cfg(test)]
+    crate::book::fault::check("layout");
+    debug_rss("layout start");
+    let css = shared
+        .stylesheet
+        .clone()
+        .unwrap_or_else(|| Arc::new(StyleSheet::parse(book.book_css())));
+    debug_rss("css parsed");
+    let font_size_cap = shared.font_size_cap(settings);
+    // 長い帯に組むスクロールは、画面のページで合成した余白を渡してくる（帯を基準にしない）。
+    let geometry = match shared.geometry {
+        Some(screen) => PageGeometry {
+            width: settings.page_width,
+            height: settings.page_height,
+            ..screen
+        },
+        None => PageGeometry::of_page(&css, settings, vertical, shared, &state.match_work_left),
+    };
     let run = LayoutRun {
         settings,
         shared,
         state: &state,
+        geometry,
+        font_size_cap,
     };
-    let mut pages = layout_chapters_inner(fs, book, run, font_aliases, range, true, None, latin);
+    let mut pages =
+        layout_chapters_inner(fs, book, run, font_aliases, range, &css, vertical, latin);
     // The pages are composed now: put each page's items in painting order.
     for page in &mut pages {
         page.sort_by_paint_order();
@@ -9481,102 +9710,18 @@ fn layout_chapters_inner(
     run: LayoutRun,
     font_aliases: &[FontAlias],
     range: &[ChapterText],
-    apply_page_margins: bool,
-    parsed_css: Option<StyleSheet>,
+    css: &StyleSheet,
+    vertical: bool,
     latin: bool,
 ) -> Vec<Page> {
     let settings = run.settings;
-    let vertical = match settings.writing_mode {
-        Some(WritingMode::Vertical) => true,
-        Some(WritingMode::Horizontal) => false,
-        None => book.is_vertical(),
-    };
-    let mut parsed_css = parsed_css;
-    // Per-side margins / gutter / max line length: typeset in
-    // an adjusted page box with a uniform margin, then shift
-    // the display list into place. The text area is exact;
-    // CSS viewport units see the adjusted box (documented).
-    // `@page { margin: t r b l }` per-side margins route
-    // through the adjusted page box (exact text area), unless
-    // the reader settings already specify per-side margins.
-    if apply_page_margins
-        && settings.margin_top.is_none()
-        && settings.margin_right.is_none()
-        && settings.margin_bottom.is_none()
-        && settings.margin_left.is_none()
-    {
-        let sheet = parsed_css.get_or_insert_with(|| StyleSheet::parse(book.book_css()));
-        let ctx = ResolveContext {
-            root_font_size: settings.font_size,
-            rem_font_size: settings.font_size,
-            page_width: settings.page_width,
-            page_height: settings.page_height,
-            font_size_cap: settings.font_size_cap(),
-            line_height: 1.8,
-            root_line_height: 1.8,
-            abs_scale: settings.font_size / 16.0,
-            match_work: Some(&run.state.match_work_left),
-        };
-        if let Some(m) = sheet
-            .page_margins(&ctx)
-            .filter(|m| m.iter().any(|v| *v > 0.0))
-        {
-            if m.iter().any(|v| (*v - m[0]).abs() > 0.5) {
-                let mut sided = settings.clone();
-                sided.margin_top = Some(m[0]);
-                sided.margin_right = Some(m[1]);
-                sided.margin_bottom = Some(m[2]);
-                sided.margin_left = Some(m[3]);
-                return layout_chapters_inner(
-                    fs,
-                    book,
-                    LayoutRun {
-                        settings: &sided,
-                        ..run
-                    },
-                    font_aliases,
-                    range,
-                    false,
-                    parsed_css,
-                    latin,
-                );
-            }
-        }
-    }
-    if let Some((adjusted, dy)) = adjusted_page_box(settings, vertical) {
-        let mut pages = layout_chapters_inner(
-            fs,
-            book,
-            LayoutRun {
-                settings: &adjusted,
-                ..run
-            },
-            font_aliases,
-            range,
-            false,
-            parsed_css,
-            latin,
-        );
-        for page in &mut pages {
-            page.width = settings.page_width;
-            page.height = settings.page_height;
-            if dy != 0.0 {
-                page.translate(0.0, dy);
-            }
-        }
-        return pages;
-    }
-    #[cfg(test)]
-    crate::book::fault::check("layout");
-    debug_rss("layout start");
-    let css = parsed_css.unwrap_or_else(|| StyleSheet::parse(book.book_css()));
-    debug_rss("css parsed");
+    let geo = run.geometry;
     let resolve_ctx = ResolveContext {
         root_font_size: settings.font_size,
         rem_font_size: settings.font_size,
-        page_width: settings.page_width,
-        page_height: settings.page_height,
-        font_size_cap: settings.font_size_cap(),
+        page_width: geo.width,
+        page_height: geo.height,
+        font_size_cap: run.font_size_cap,
         line_height: if vertical { 1.9 } else { 1.8 },
         root_line_height: if vertical { 1.9 } else { 1.8 },
         abs_scale: settings.font_size / 16.0,
@@ -9592,17 +9737,9 @@ fn layout_chapters_inner(
                     .line_height
                     .unwrap_or(if vertical { 1.9 } else { 1.8 })
         })
-        .clamp(1.0, settings.font_size_cap().max(1.0));
-    // `@page { margin: ... }` overrides the reader margin.
-    // Asymmetric margins were routed through the adjusted
-    // page box above; here the uniform case remains.
-    let margin = css
-        .page_margins(&resolve_ctx)
-        .map(|m| m.iter().copied().fold(0.0, f32::max))
-        .filter(|m| *m > 0.0)
-        .unwrap_or_else(|| settings.margin.max(0.0));
-    let text_w = (settings.page_width - margin * 2.0).max(10.0);
-    let text_h = (settings.page_height - margin * 2.0).max(10.0);
+        .clamp(1.0, run.font_size_cap);
+    let text_w = geo.content_width();
+    let text_h = geo.content_height();
 
     // 字形を増やす余地は、組む章の大きさに比例させる。章の結果は、章の中身と設定と字体だけで決まる。
     let chapter_chars: usize = range
@@ -9647,7 +9784,7 @@ fn layout_chapters_inner(
                 .or_insert_with(|| std::sync::Arc::new(StyleSheet::parse(text)))
                 .clone()
         });
-        let active_sheet = chapter_sheet.as_deref().unwrap_or(&css);
+        let active_sheet = chapter_sheet.as_deref().unwrap_or(css);
         if run.shared.cancelled() {
             break;
         }
@@ -9710,6 +9847,7 @@ fn layout_chapters_inner(
     let mut page = Page {
         width: settings.page_width,
         height: settings.page_height,
+        content: geo.content_rect(),
         items: Vec::new(),
         links: Vec::new(),
         chapter_index: range.first().map_or(0, |chapter| chapter.index),
@@ -9800,9 +9938,7 @@ fn layout_chapters_inner(
             if let Some(oof) = out_of_flow_of(segment) {
                 let (end, movable) = out_of_flow_run(&segments, seg_idx - 1, oof.elem);
                 let place = PageBox {
-                    width: settings.page_width,
-                    height: settings.page_height,
-                    margin,
+                    geo,
                     text_w,
                     text_h,
                     cursor,
@@ -10009,19 +10145,15 @@ fn layout_chapters_inner(
                         let (is, ie, cs, ce) = box_insets(&content.style, vertical);
                         let (bx, by, bw, bh) = if vertical {
                             (
-                                settings.page_width
-                                    - margin
-                                    - cursor
-                                    - cross_rel
-                                    - placement.cross_size,
-                                margin + placement.inline_pos,
+                                geo.width - geo.right - cursor - cross_rel - placement.cross_size,
+                                geo.top + placement.inline_pos,
                                 placement.cross_size,
                                 placement.inline_size,
                             )
                         } else {
                             (
-                                margin + placement.inline_pos,
-                                margin + cursor + cross_rel,
+                                geo.left + placement.inline_pos,
+                                geo.top + cursor + cross_rel,
                                 placement.inline_size,
                                 placement.cross_size,
                             )
@@ -10048,19 +10180,19 @@ fn layout_chapters_inner(
                         if let Some((img, href, alt, link)) = &content.image {
                             let (ix, iy, iw2, ih2) = if vertical {
                                 (
-                                    settings.page_width
-                                        - margin
+                                    geo.width
+                                        - geo.right
                                         - cursor
                                         - cross_rel
                                         - placement.cross_size,
-                                    margin + placement.inline_pos,
+                                    geo.top + placement.inline_pos,
                                     placement.cross_size,
                                     placement.inline_size,
                                 )
                             } else {
                                 (
-                                    margin + placement.inline_pos,
-                                    margin + cursor + cross_rel,
+                                    geo.left + placement.inline_pos,
+                                    geo.top + cursor + cross_rel,
                                     placement.inline_size,
                                     placement.cross_size,
                                 )
@@ -10104,8 +10236,8 @@ fn layout_chapters_inner(
                         }
                         for (li, line) in placement.lines.iter().enumerate() {
                             if vertical {
-                                let x_center = settings.page_width
-                                    - margin
+                                let x_center = geo.width
+                                    - geo.right
                                     - cursor
                                     - cross_rel
                                     - cs
@@ -10115,15 +10247,15 @@ fn layout_chapters_inner(
                                     &mut page,
                                     line,
                                     x_center,
-                                    margin + placement.inline_pos + is,
+                                    geo.top + placement.inline_pos + is,
                                     (placement.inline_size - is - ie).max(10.0),
                                 );
                             } else {
                                 emit_row(
                                     &mut page,
                                     line,
-                                    margin + cursor + cross_rel + cs + li as f32 * pitch,
-                                    margin + placement.inline_pos + is,
+                                    geo.top + cursor + cross_rel + cs + li as f32 * pitch,
+                                    geo.left + placement.inline_pos + is,
                                     pitch,
                                     (placement.inline_size - is - ie).max(10.0),
                                 );
@@ -10217,8 +10349,8 @@ fn layout_chapters_inner(
                     let (bg, border_img, mask_img) = box_images(st, book, &mut bg_cache);
                     page.items.extend(paint_box(
                         st,
-                        margin,
-                        margin + cursor,
+                        geo.left,
+                        geo.top + cursor,
                         box_w,
                         box_h,
                         bg.as_ref(),
@@ -10227,12 +10359,12 @@ fn layout_chapters_inner(
                     ));
                 }
                 for (li, line) in lines.iter().enumerate() {
-                    let x_center = margin + box_w - cs - li as f32 * pitch - pitch / 2.0;
+                    let x_center = geo.left + box_w - cs - li as f32 * pitch - pitch / 2.0;
                     emit_column(
                         &mut page,
                         line,
                         x_center,
-                        margin + cursor + is,
+                        geo.top + cursor + is,
                         (col_len - is - ie).max(10.0),
                     );
                 }
@@ -10240,8 +10372,8 @@ fn layout_chapters_inner(
                     apply_block_paint(
                         &mut page.items[item_start..],
                         st,
-                        margin,
-                        margin + cursor,
+                        geo.left,
+                        geo.top + cursor,
                         box_w,
                         box_h,
                     );
@@ -10281,7 +10413,7 @@ fn layout_chapters_inner(
                     line_no = 0;
                     new_page(&mut pages, &mut page, &mut cursor);
                 }
-                let x0 = settings.page_width - margin - cursor - box_w;
+                let x0 = geo.width - geo.right - cursor - box_w;
                 let placed_from = PlacedFrom::now(&page);
                 let item_start = placed_from.items;
                 if let Some(st) = style {
@@ -10289,7 +10421,7 @@ fn layout_chapters_inner(
                     page.items.extend(paint_box(
                         st,
                         x0,
-                        margin,
+                        geo.top,
                         box_w,
                         box_h,
                         bg.as_ref(),
@@ -10301,14 +10433,14 @@ fn layout_chapters_inner(
                     emit_row(
                         &mut page,
                         line,
-                        margin + cs + li as f32 * pitch,
+                        geo.top + cs + li as f32 * pitch,
                         x0 + is,
                         pitch,
                         (box_w - is - ie).max(10.0),
                     );
                 }
                 if let Some(st) = style {
-                    apply_block_paint(&mut page.items[item_start..], st, x0, margin, box_w, box_h);
+                    apply_block_paint(&mut page.items[item_start..], st, x0, geo.top, box_w, box_h);
                     stack_links(&mut page.links[placed_from.links..], st.z_index);
                     if matches!(st.position, Position::Relative) {
                         let dx = st.inset[3].unwrap_or_else(|| -st.inset[1].unwrap_or(0.0));
@@ -10416,7 +10548,7 @@ fn layout_chapters_inner(
                 &mut cursor,
                 &rows,
                 settings,
-                margin,
+                &geo,
                 pitch,
                 text_w,
                 text_h,
@@ -10872,9 +11004,8 @@ fn layout_chapters_inner(
                                 if vertical {
                                     // Tier `col` from the top; columns
                                     // inside it run right to left.
-                                    let x_center =
-                                        settings.page_width - margin - cross - advance / 2.0;
-                                    let tier_top = margin
+                                    let x_center = geo.width - geo.right - cross - advance / 2.0;
+                                    let tier_top = geo.top
                                         + hanging
                                         + float_off
                                         + col as f32 * (col_len + gap + hanging);
@@ -10889,8 +11020,8 @@ fn layout_chapters_inner(
                                     emit_row(
                                         &mut page,
                                         line,
-                                        margin + cross,
-                                        margin
+                                        geo.top + cross,
+                                        geo.left
                                             + hanging
                                             + float_off
                                             + col as f32 * (col_len + gap + hanging),
@@ -10911,8 +11042,8 @@ fn layout_chapters_inner(
                             for col in 1..n {
                                 let (x, y, w, h) = if vertical {
                                     (
-                                        settings.page_width - margin - cursor - col_height,
-                                        margin + col as f32 * (col_len + gap)
+                                        geo.width - geo.right - cursor - col_height,
+                                        geo.top + col as f32 * (col_len + gap)
                                             - gap / 2.0
                                             - rule_w / 2.0,
                                         col_height,
@@ -10920,10 +11051,10 @@ fn layout_chapters_inner(
                                     )
                                 } else {
                                     (
-                                        margin + col as f32 * (col_len + gap + hanging)
+                                        geo.left + col as f32 * (col_len + gap + hanging)
                                             - gap / 2.0
                                             - rule_w / 2.0,
-                                        margin + start_cursor,
+                                        geo.top + start_cursor,
                                         rule_w,
                                         col_height,
                                     )
@@ -10948,17 +11079,17 @@ fn layout_chapters_inner(
                         {
                             let (x0, y0, x1, y1) = if vertical {
                                 (
-                                    settings.page_width - margin - cursor,
-                                    margin,
-                                    settings.page_width - margin - start_cursor,
-                                    margin + text_h,
+                                    geo.width - geo.right - cursor,
+                                    geo.top,
+                                    geo.width - geo.right - start_cursor,
+                                    geo.top + text_h,
                                 )
                             } else {
                                 (
-                                    margin,
-                                    margin + start_cursor,
-                                    margin + text_w,
-                                    margin + cursor,
+                                    geo.left,
+                                    geo.top + start_cursor,
+                                    geo.left + text_w,
+                                    geo.top + cursor,
                                 )
                             };
                             let mut rects: Vec<DisplayItem> = Vec::new();
@@ -11074,9 +11205,9 @@ fn layout_chapters_inner(
                         }
                         let fcur = cursor + fpad;
                         let x = if !vertical && active.side == Float::Right {
-                            settings.page_width - margin - active.width
+                            geo.width - geo.right - active.width
                         } else {
-                            margin
+                            geo.left
                         };
                         let mut acc = 0.0f32;
                         for part in &parts {
@@ -11085,13 +11216,13 @@ fn layout_chapters_inner(
                             for (line, advance) in &part.lines {
                                 if vertical {
                                     let x_center =
-                                        settings.page_width - margin - fcur - acc - advance / 2.0;
-                                    emit_column(&mut page, line, x_center, margin, active.width);
+                                        geo.width - geo.right - fcur - acc - advance / 2.0;
+                                    emit_column(&mut page, line, x_center, geo.top, active.width);
                                 } else {
                                     emit_row(
                                         &mut page,
                                         line,
-                                        margin + fcur + acc,
+                                        geo.top + fcur + acc,
                                         x,
                                         *advance,
                                         active.width,
@@ -11107,17 +11238,17 @@ fn layout_chapters_inner(
                             {
                                 let (x0, y0, x1, y1) = if vertical {
                                     (
-                                        settings.page_width - margin - fcur - acc,
-                                        margin,
-                                        settings.page_width - margin - fcur - part_start,
-                                        margin + active.width,
+                                        geo.width - geo.right - fcur - acc,
+                                        geo.top,
+                                        geo.width - geo.right - fcur - part_start,
+                                        geo.top + active.width,
                                     )
                                 } else {
                                     (
                                         x,
-                                        margin + fcur + part_start,
+                                        geo.top + fcur + part_start,
                                         x + active.width,
-                                        margin + fcur + acc,
+                                        geo.top + fcur + acc,
                                     )
                                 };
                                 let rects = block_box_items(
@@ -11249,11 +11380,11 @@ fn layout_chapters_inner(
                         };
                         let emit_start = page.items.len();
                         if vertical {
-                            let x_center = settings.page_width - margin - cursor - advance / 2.0;
-                            emit_column(&mut page, &line, x_center, margin + offset, max_len);
+                            let x_center = geo.width - geo.right - cursor - advance / 2.0;
+                            emit_column(&mut page, &line, x_center, geo.top + offset, max_len);
                         } else {
-                            let y_top = margin + cursor;
-                            emit_row(&mut page, &line, y_top, margin + offset, advance, max_len);
+                            let y_top = geo.top + cursor;
+                            emit_row(&mut page, &line, y_top, geo.left + offset, advance, max_len);
                         }
                         if first_line_pending {
                             first_line_pending = false;
@@ -11279,17 +11410,17 @@ fn layout_chapters_inner(
                         let _ = f.max_len;
                         let (x0, y0, x1, y1) = if vertical {
                             (
-                                settings.page_width - margin - f.end_cursor,
-                                margin + inset_start,
-                                settings.page_width - margin - f.start_cursor,
-                                margin + text_h - inset_end,
+                                geo.width - geo.right - f.end_cursor,
+                                geo.top + inset_start,
+                                geo.width - geo.right - f.start_cursor,
+                                geo.top + text_h - inset_end,
                             )
                         } else {
                             (
-                                margin + inset_start,
-                                margin + f.start_cursor,
-                                margin + text_w - inset_end,
-                                margin + f.end_cursor,
+                                geo.left + inset_start,
+                                geo.top + f.start_cursor,
+                                geo.left + text_w - inset_end,
+                                geo.top + f.end_cursor,
                             )
                         };
                         let mut rects: Vec<DisplayItem> = Vec::new();
@@ -11435,13 +11566,13 @@ fn layout_chapters_inner(
                         start_line = 0;
                         new_page(&mut pages, &mut page, &mut cursor);
                     }
-                    let x_right = settings.page_width - margin - cursor - pitch * queued as f32;
+                    let x_right = geo.width - geo.right - cursor - pitch * queued as f32;
                     image_marks.push((pages.len(), *char_offset));
                     page.items.push(image_item(
                         img,
                         Rect {
                             x: x_right - w + fit_dx,
-                            y: margin + fit_dy,
+                            y: geo.top + fit_dy,
                             width: w,
                             height: h,
                         },
@@ -11485,16 +11616,16 @@ fn layout_chapters_inner(
                         new_page(&mut pages, &mut page, &mut cursor);
                     }
                     let x = if *float == Float::Right {
-                        settings.page_width - margin - w
+                        geo.width - geo.right - w
                     } else {
-                        margin
+                        geo.left
                     };
                     image_marks.push((pages.len(), *char_offset));
                     page.items.push(image_item(
                         img,
                         Rect {
                             x: x + fit_dx,
-                            y: margin + cursor + pitch * queued as f32 + fit_dy,
+                            y: geo.top + cursor + pitch * queued as f32 + fit_dy,
                             width: w,
                             height: h,
                         },
@@ -11581,7 +11712,7 @@ fn layout_chapters_inner(
                     let mut counters: HashMap<String, Vec<i64>> = HashMap::new();
                     counters.insert("page".to_string(), vec![page_no as i64 + 1]);
                     counters.insert("pages".to_string(), vec![pages_len_hint]);
-                    let text = generated_content(content, None, &counters, &css, &body_style, 0);
+                    let text = generated_content(content, None, &counters, css, &body_style, 0);
                     if text.trim().is_empty() {
                         continue;
                     }
@@ -11589,16 +11720,16 @@ fn layout_chapters_inner(
                     let glyphs = shaper.shape(&text, size, false, &body_run, 0);
                     let width: f32 = glyphs.iter().map(|g| g.advance).sum();
                     let x = if name.contains("left") {
-                        margin
+                        geo.left
                     } else if name.contains("right") {
-                        settings.page_width - margin - width
+                        geo.width - geo.right - width
                     } else {
-                        (settings.page_width - width) / 2.0
+                        (geo.width + (geo.left - geo.right) - width) / 2.0
                     };
                     let y = if name.starts_with("bottom") {
-                        settings.page_height - margin * 0.7
+                        geo.height - geo.bottom * 0.7
                     } else {
-                        margin * 0.3
+                        geo.top * 0.3
                     };
                     let mut gx = x;
                     for g in &glyphs {

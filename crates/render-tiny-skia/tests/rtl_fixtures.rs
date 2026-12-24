@@ -26,7 +26,7 @@ fn every_rtl_book_renders_a_page_with_ink() {
         let mut settings = LayoutSettings::default();
         settings.page_width = 360.0;
         settings.page_height = 480.0;
-        settings.margin = 24.0;
+        settings.margin = Some(24.0);
         settings.font_size = 20.0;
         settings.writing_mode = Some(if rtl.name.contains("vertical") {
             WritingMode::Vertical

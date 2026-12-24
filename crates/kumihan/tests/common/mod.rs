@@ -140,7 +140,7 @@ pub fn small_settings() -> LayoutSettings {
     let mut settings = LayoutSettings::default();
     settings.page_width = 400.0;
     settings.page_height = 600.0;
-    settings.margin = 40.0;
+    settings.margin = Some(40.0);
     settings.font_size = 28.0;
     settings
 }

@@ -5,7 +5,9 @@ mod common;
 
 use common::{epub_bytes, png_gray1, xhtml, EpubItem};
 use hayate_kumihan::{
-    display::ClipPath, formats::Format, Engine, LayoutSettings, OpenOptions, Page,
+    display::{ClipPath, Transform},
+    formats::Format,
+    Engine, LayoutSettings, OpenOptions, Page,
 };
 
 const FONT: &str = concat!(
@@ -42,7 +44,7 @@ fn lay(body: &str, vertical: bool, margin_top: Option<f32>) -> Vec<Page> {
     settings.font_family = font.families[0].clone();
     settings.page_width = 400.0;
     settings.page_height = 600.0;
-    settings.margin = 30.0;
+    settings.margin = Some(30.0);
     // 本文の高さは変えずに、上の余白だけを変える。
     settings.margin_top = margin_top;
     settings.margin_bottom = margin_top.map(|top| 80.0 - top);
@@ -76,11 +78,14 @@ fn assert_moved(base: &[Page], moved: &[Page], dx: f32, dy: f32, label: &str) {
                 (ra.x + dx - rb.x).abs() < 0.01 && (ra.y + dy - rb.y).abs() < 0.01,
                 "{label}: {ra:?} {rb:?}"
             );
-            assert_eq!(
-                a.effects().transform,
-                b.effects().transform,
-                "{label}: transforms are about the item itself"
-            );
+            // 行列の移動の量は、項目の位置から求めるので、置く所で丸めの末尾が変わる。
+            match (a.effects().transform, b.effects().transform) {
+                (Some(Transform(t)), Some(Transform(u))) => assert!(
+                    t.iter().zip(u).all(|(t, u)| (t - u).abs() < 0.001),
+                    "{label}: transforms are about the item itself: {t:?} {u:?}"
+                ),
+                (a, b) => assert_eq!(a, b, "{label}"),
+            }
             match (&a.effects().clip, &b.effects().clip) {
                 (
                     Some(ClipPath::PageRect { x, y, w, h }),
@@ -91,8 +96,11 @@ fn assert_moved(base: &[Page], moved: &[Page], dx: f32, dy: f32, label: &str) {
                         h: h2,
                     }),
                 ) => assert!(
-                    (x + dx - x2).abs() < 0.01 && (y + dy - y2).abs() < 0.01 && w == w2 && h == h2,
-                    "{label}: clip ({x}, {y}) is not moved with the box: ({x2}, {y2})"
+                    (x + dx - x2).abs() < 0.01
+                        && (y + dy - y2).abs() < 0.01
+                        && (w - w2).abs() < 0.01
+                        && (h - h2).abs() < 0.01,
+                    "{label}: clip ({x}, {y}, {w}, {h}) is not moved with the box: ({x2}, {y2}, {w2}, {h2})"
                 ),
                 (a, b) => assert_eq!(a, b, "{label}"),
             }

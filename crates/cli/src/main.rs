@@ -203,12 +203,12 @@ const THEMES: [(&str, [u8; 3], [u8; 3]); 4] = [
 
 /// Size sets for `--preset`: name, font size in CSS pixels, line pitch as a
 /// multiple of the font size, and margin in CSS pixels. `standard` is the
-/// library's default.
-const TYPOGRAPHY: [(&str, f32, f32, f32); 4] = [
-    ("small", 17.0, 1.8, 36.0),
-    ("standard", 21.0, 1.9, 45.0),
-    ("large", 26.0, 1.9, 48.0),
-    ("extra-large", 32.0, 2.0, 54.0),
+/// library's default, which leaves the margin to the book's `@page`.
+const TYPOGRAPHY: [(&str, f32, f32, Option<f32>); 4] = [
+    ("small", 17.0, 1.8, Some(36.0)),
+    ("standard", 21.0, 1.9, None),
+    ("large", 26.0, 1.9, Some(48.0)),
+    ("extra-large", 32.0, 2.0, Some(54.0)),
 ];
 
 /// Apply the theme called `name` (case-insensitive), overriding the book's own
@@ -269,16 +269,16 @@ mod tests {
         assert!(apply_typography("Extra-Large", &mut settings));
         assert_eq!(settings.font_size, 32.0);
         assert_eq!(settings.line_pitch, Some(64.0));
-        assert_eq!(settings.margin, 54.0);
+        assert_eq!(settings.margin, Some(54.0));
         assert!(apply_typography("small", &mut settings));
         assert_eq!(settings.font_size, 17.0);
         assert_eq!(settings.line_pitch, Some(17.0 * 1.8));
-        assert_eq!(settings.margin, 36.0);
+        assert_eq!(settings.margin, Some(36.0));
         // The page width does not change them.
         settings.page_width = 100.0;
         assert!(apply_typography("large", &mut settings));
         assert_eq!(settings.font_size, 26.0);
-        assert_eq!(settings.margin, 48.0);
+        assert_eq!(settings.margin, Some(48.0));
         // `standard` is the library's default.
         let mut standard = LayoutSettings::default();
         assert!(apply_typography("standard", &mut standard));

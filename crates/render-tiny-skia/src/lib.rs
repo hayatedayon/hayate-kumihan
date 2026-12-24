@@ -2119,7 +2119,7 @@ mod tests {
         let mut settings = LayoutSettings::default();
         settings.page_width = 400.0;
         settings.page_height = 600.0;
-        settings.margin = 40.0;
+        settings.margin = Some(40.0);
         settings.font_size = 40.0;
         settings.font_family = family;
         let page = engine
@@ -2491,7 +2491,7 @@ mod tests {
         let mut settings = LayoutSettings::default();
         settings.page_width = 400.0 * factor;
         settings.page_height = 600.0 * factor;
-        settings.margin = 40.0 * factor;
+        settings.margin = Some(40.0 * factor);
         settings.font_size = 40.0 * factor;
         settings.font_family = family;
         let page = engine

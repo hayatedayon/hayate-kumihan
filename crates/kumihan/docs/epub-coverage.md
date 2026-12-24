@@ -141,7 +141,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | 本文検索 | 正規化・正規表現・ルビの読み含む | 対応済み。章範囲・件数上限・ストリーミング（`search_each`、途中停止可）。`readings` でルビの読みでも探し、当たりの範囲は親の字の全体になる。`fold_kana` はひらがなとカタカナを同じに見る指定で、本文と読みの両方に効く。点だけの読み、`rtc` の第 2 の読み、片方の親の字と別の読みをまたぐ語は探せない。 |
 | 遅延オープン | 対応済み | `open_book_info`（EPUBはcontainer/OPF/navのみ、CBZは目録＋ComicInfoのみ）＋上限付き個別取得 `load_book_resource` |
 | 著者役割・表示 | 対応済み | opf:role／refining meta（refines優先・最後優先・不正値は役割除去）、shared-format規則で正規化 |
-| 表示設定（辺別余白・gutter・最大行長） | 対応済み | `margin_top`等、`gutter`＋`page_side`、`max_line_length`（超過分は両側余白へ） |
+| 表示設定（辺別余白・最大行長） | 対応済み | `margin_top`等、`max_line_length`（超過分は両側余白へ）。綴じ側の余白は辺別余白とページの平行移動で広げる |
 | 注ポップアップ | footnotes API | 対応済み |
 | リンク・注のキー選択 | LinkArea＋リンク一覧 | 対応済み |
 | 画像拡大 | image_at_point＋原寸情報 | 対応済み |
@@ -183,7 +183,7 @@ EPUB CSSプロファイルと電子書籍で使われるCSSを棚卸しし、
 | ボックス（box-sizing、overflow切り抜き、aspect-ratio、padding各辺） | 対応済み | flex/grid・方向切替・通常ブロックすべて内側余白を適用 |
 | flex/grid細部（align-content、place-items、grid-area、grid-template-areas、auto-flow dense/column、明示配置） | 対応済み | |
 | 表（table-layout、border-collapse/spacing、caption-side、empty-cells） | 対応済み | |
-| @page（margin・マージンボックス）、@namespace、@property、@layer、@container、@scope | 対応済み | @page四辺marginを辺別に適用（名前付き@page・:first/:left/:rightと`page:`指定は未適用）。@layerは宣言順・無名層・入れ子・!important反転まで、@scopeはルート/リミット/近接度まで、CSSネスト（&・暗黙子孫・入れ子at規則）に対応。@containerサイズはページ箱で評価（要素箱ではない）、style()クエリは継承カスタムプロパティで評価 |
+| @page（margin・マージンボックス）、@namespace、@property、@layer、@container、@scope | 対応済み | @page四辺marginを辺別に適用し、設定の余白があればそちらを使う（名前付き@page・:first/:left/:rightと`page:`指定は未適用）。@layerは宣言順・無名層・入れ子・!important反転まで、@scopeはルート/リミット/近接度まで、CSSネスト（&・暗黙子孫・入れ子at規則）に対応。@containerサイズはページ箱で評価（要素箱ではない）、style()クエリは継承カスタムプロパティで評価 |
 | list-style（position・image）、ruby-align、accent/caret-color、text-underline-offset | 対応済み | list-style-imageはインライン画像マーカー（読めなければ記号）。文字列マーカー・symbols()にも対応 |
 | EPUB CSSプロファイル別名・論理プロパティ | 対応済み | `-epub-`等の接頭辞を正規化（-epub-text-orientation等）。inline-size/block-size・border-inline/block・float/clear: inline-start/endを書き方向で解決。text-emphasis詳細（記号・色・位置）・full-width変換・column-span/rule・hyphenate-character/limit-chars・break recto/verso（白ページ挿入）に対応。break: columnの段内適用は未対応 |
 | @keyframes / アニメーション | 対象外 | 対応しない方針。静止状態で表示 |

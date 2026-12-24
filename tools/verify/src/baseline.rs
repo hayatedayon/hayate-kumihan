@@ -115,7 +115,7 @@ pub(crate) fn render_case(case: &Case) -> Result<String, String> {
     if let Some(page) = case.page {
         settings.page_width = page.width;
         settings.page_height = page.height;
-        settings.margin = page.margin;
+        settings.margin = Some(page.margin);
     }
     settings.font_family = font.families[0].clone();
     let pages = layout_pages(&mut session, &settings, case.kind)?;

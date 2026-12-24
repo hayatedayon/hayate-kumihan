@@ -62,7 +62,7 @@ fn engine(width: f32, height: f32) -> (Engine, LayoutSettings) {
     settings.font_family = font.families[0].clone();
     settings.page_width = width;
     settings.page_height = height;
-    settings.margin = 30.0;
+    settings.margin = Some(30.0);
     (engine, settings)
 }
 

@@ -862,6 +862,14 @@ impl BookSession {
     ) -> Vec<Page> {
         let notice = unavailable_notice(book);
         let laid_out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // 知らせのページも、組めた章と同じ余白にする。
+            let vertical = match settings.writing_mode {
+                Some(WritingMode::Vertical) => true,
+                Some(WritingMode::Horizontal) => false,
+                None => book.is_vertical(),
+            };
+            let (screen, _) = layout::screen_geometry(book, settings, vertical, shared);
+            let notice_shared = shared.for_notice(screen);
             let mut state = self.fonts.lock();
             let state = &mut *state;
             // 知らせは日本語の文なので、欧文の本にしない。
@@ -872,12 +880,15 @@ impl BookSession {
                 settings,
                 &self.font_aliases,
                 false,
-                shared,
+                &notice_shared,
             )
         }));
         let mut pages = laid_out.map(|outcome| outcome.pages).unwrap_or_default();
         if pages.is_empty() {
-            pages.push(Page::new(settings.page_width, settings.page_height));
+            // 本の CSS を読み直さない（組版が落ちた原因かもしれない）ので、設定の余白だけにする。
+            let mut blank = Page::new(settings.page_width, settings.page_height);
+            blank.content = layout::content_rect_of_settings(settings, book.is_vertical());
+            pages.push(blank);
         }
         for page in &mut pages {
             page.chapter_index = chapter_index;
@@ -954,7 +965,6 @@ impl BookSession {
         if reads.broken {
             warnings.push(resource_warning(page.chapter_index));
         }
-        let shared = &layout::RunShared::for_call(control.token());
         let texts: Vec<_> = spread
             .placements
             .iter()
@@ -983,18 +993,20 @@ impl BookSession {
             } else {
                 1.0
             };
-            page_settings.margin *= margin_scale;
+            page_settings.margin = page_settings.margin.map(|v| v * margin_scale);
             page_settings.margin_top = page_settings.margin_top.map(|v| v * margin_scale);
             page_settings.margin_right = page_settings.margin_right.map(|v| v * margin_scale);
             page_settings.margin_bottom = page_settings.margin_bottom.map(|v| v * margin_scale);
             page_settings.margin_left = page_settings.margin_left.map(|v| v * margin_scale);
-            page_settings.gutter = 0.0;
             page_settings.max_line_length = None;
             // 固定レイアウトの字は、宣言の大きさの中で CSS の `medium`（16px）を基準に組む。
             // 設定の字の大きさと行送りは、ページを縮めて置く前の宣言の大きさとは別の物差しなので使わない。
             page_settings.font_size = 16.0;
             page_settings.line_pitch = None;
             // 公開の `layout_chapter` を呼ぶと、本の字体の知らせがページごとに重なる。
+            // 余白の指定が無い辺の余白も、指定のある辺と同じ割合で広げる。
+            let shared = &layout::RunShared::for_call(control.token())
+                .with_default_margin(crate::DEFAULT_MARGIN * margin_scale);
             let chapter =
                 self.layout_chapter_unguarded(chapter_index, &page_settings.checked()?, shared)?;
             warnings.extend(chapter.warnings);
@@ -1157,15 +1169,23 @@ impl BookSession {
             Some(WritingMode::Horizontal) => false,
             None => self.book.is_vertical(),
         };
+        let (screen, sheet) = layout::screen_geometry(&self.book, settings, vertical, shared);
         if mode == ScrollMode::Stacked {
+            let shared = &layout::RunShared::for_call(cancel).with_stylesheet(sheet);
             let chapter = self.layout_chapter_unguarded(chapter_index, settings, shared)?;
             return Ok(LaidPage {
-                page: merge_scroll_pages(chapter.pages, chapter_index, settings, vertical, true),
+                page: merge_scroll_pages(
+                    chapter.pages,
+                    chapter_index,
+                    settings,
+                    screen,
+                    vertical,
+                    true,
+                ),
                 warnings: chapter.warnings,
             });
         }
         let mut strip = settings.clone();
-        strip.font_size_cap = Some(settings.font_size_cap());
         // One very long strip along the flow axis. 2M px keeps
         // f32 coordinate precision sub-pixel while covering
         // chapters far beyond typical size.
@@ -1174,9 +1194,21 @@ impl BookSession {
         } else {
             strip.page_height = 2_000_000.0;
         }
+        // 本の CSS が指定できる字の大きさは、帯でなく元のページで決める。
+        let shared = &layout::RunShared::for_call(cancel)
+            .with_font_size_cap(settings.page_width.max(settings.page_height))
+            .with_geometry(screen)
+            .with_stylesheet(sheet);
         let chapter = self.layout_chapter_unguarded(chapter_index, &strip, shared)?;
         Ok(LaidPage {
-            page: merge_scroll_pages(chapter.pages, chapter_index, settings, vertical, false),
+            page: merge_scroll_pages(
+                chapter.pages,
+                chapter_index,
+                settings,
+                screen,
+                vertical,
+                false,
+            ),
             warnings: chapter.warnings,
         })
     }
@@ -1462,7 +1494,7 @@ mod tests {
         LayoutSettings {
             page_width: 600.0,
             page_height: 800.0,
-            margin: 50.0,
+            margin: Some(50.0),
             font_size: 40.0,
             ..LayoutSettings::default()
         }
@@ -3653,6 +3685,31 @@ mod tests {
             .filter(|page| page.chapter_index == chapter_index)
             .map(|page| format!("{page:?}"))
             .collect()
+    }
+
+    /// 読めない章の知らせのページは、ほかの章と同じ本の余白で組む。
+    #[test]
+    fn the_notice_page_has_the_margins_of_the_other_pages() {
+        use crate::book::read_fault::{arm, Part};
+        let engine = serial_and_parallel().into_iter().next().unwrap();
+        let mut book = faulty_chapters("notice-margins");
+        book.css.push_str("@page { margin: 10px 20px 30px 40px }");
+        let mut session = engine.session(book).unwrap();
+        let armed = arm(
+            "fault-notice-margins-1.xhtml",
+            Part::Xhtml,
+            ErrorKind::Corrupt,
+        );
+        let mut settings = settings();
+        settings.margin = None;
+        let normal = session.layout_chapter(0, &settings).unwrap();
+        let broken = session.layout_chapter(1, &settings).unwrap();
+        drop(armed);
+        assert_eq!(broken.warnings.len(), 1);
+        assert_eq!(
+            broken.pages[0].content_rect(),
+            normal.pages[0].content_rect()
+        );
     }
 
     #[test]

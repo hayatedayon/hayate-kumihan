@@ -21,7 +21,7 @@ fn lay(body: &str, vertical: bool, font_size: f32) -> Page {
     let settings = LayoutSettings {
         page_width: 600.0,
         page_height: 800.0,
-        margin: 50.0,
+        margin: Some(50.0),
         font_size,
         ..LayoutSettings::default()
     };

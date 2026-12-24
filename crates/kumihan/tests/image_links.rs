@@ -58,7 +58,7 @@ fn engine() -> (Engine, LayoutSettings) {
     let font = engine.load_user_font_file(FONT).unwrap();
     let mut settings = LayoutSettings::default();
     settings.font_family = font.families[0].clone();
-    settings.margin = 30.0;
+    settings.margin = Some(30.0);
     (engine, settings)
 }
 

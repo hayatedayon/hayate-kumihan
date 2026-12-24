@@ -21,7 +21,7 @@ fn glyphs_in(html_tag: &str, css: &str, body: &str) -> Vec<GlyphPlacement> {
     let settings = LayoutSettings {
         page_width: 600.0,
         page_height: 800.0,
-        margin: 40.0,
+        margin: Some(40.0),
         font_size: F,
         ..LayoutSettings::default()
     };
@@ -132,7 +132,7 @@ fn a_fragment_without_html_or_body_still_has_a_root() {
     let settings = LayoutSettings {
         page_width: 600.0,
         page_height: 800.0,
-        margin: 40.0,
+        margin: Some(40.0),
         font_size: F,
         ..LayoutSettings::default()
     };

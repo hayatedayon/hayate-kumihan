@@ -23,7 +23,7 @@ fn layout(body: &str, css: &str) -> Vec<Page> {
     let settings = LayoutSettings {
         page_width: 800.0,
         page_height: 800.0,
-        margin: 40.0,
+        margin: Some(40.0),
         font_size: 20.0,
         ..LayoutSettings::default()
     };

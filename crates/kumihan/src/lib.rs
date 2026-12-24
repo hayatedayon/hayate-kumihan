@@ -533,24 +533,6 @@ pub enum WritingMode {
     Horizontal,
 }
 
-/// Which side of a spread a page sits on, for gutter
-/// (binding-side) margin placement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[allow(
-    clippy::exhaustive_enums,
-    reason = "a page is on the left, the right or alone"
-)]
-pub enum PageSide {
-    /// Single-page display: the gutter is split evenly
-    /// between the left and right margins.
-    #[default]
-    Single,
-    /// Left page of a spread: gutter half goes on the right.
-    Left,
-    /// Right page of a spread: gutter half goes on the left.
-    Right,
-}
-
 /// Where the engine may hyphenate a word, set in
 /// [`LayoutSettings::hyphenation`].
 ///
@@ -640,10 +622,11 @@ impl GenericFamily {
 /// well; the page would be laid out for a larger screen and then drawn larger
 /// again, and the page breaks would change with the screen.
 ///
-/// The default is a page of 600 x 800 with a font size of 21 and a margin of
-/// 45: half of each length of the earlier default (1200 x 1600, 42 and 90), so
-/// the proportions of the page and the number of characters in a line stay the
-/// same.
+/// The default is a page of 600 x 800 with a font size of 21 and no margin of
+/// its own: a side takes the margin the book's `@page` gives it, and 45 where
+/// the book gives none. 600 x 800, 21 and 45 are half of each length of the
+/// earlier default (1200 x 1600, 42 and 90), so the proportions of the page and
+/// the number of characters in a line stay the same.
 ///
 /// The numbers must be laid out as they are or be brought into a range: a
 /// number that is not a number, or a size that is not above zero, is an
@@ -651,6 +634,58 @@ impl GenericFamily {
 /// [`BookSession`], and a number outside its range is laid out as the nearest
 /// value of the range. [`LayoutSettings::validate`] checks the settings
 /// without laying anything out, and lists the ranges.
+///
+/// # Margins and the page box
+///
+/// The margin of each side is the first of these that is set:
+///
+/// 1. its own field, such as [`margin_left`](LayoutSettings::margin_left);
+/// 2. [`margin`](LayoutSettings::margin);
+/// 3. the margin of that side in the book's `@page` rule, when it is above 0;
+/// 4. 45.
+///
+/// A margin from the settings or `@page` is at most a third of the page in
+/// its direction. What
+/// [`max_line_length`](LayoutSettings::max_line_length) adds comes on top of
+/// that, so the line is never longer than it.
+///
+/// So an application that wants its own margins everywhere sets `margin`, and
+/// one that follows the book leaves it `None`. In `@page`, a percentage is of
+/// the page width on the left and right and of the page height on the top and
+/// bottom, whatever the writing mode, and `em` is the font size. A scroll
+/// ([`BookSession::layout_chapter_scroll`]) reads them against the settings'
+/// page, not against the long strip it sets the text on, and leaves the same
+/// margins at its ends.
+///
+/// The margins only shrink the area the text is set in. The page box stays
+/// `page_width` x `page_height`: a book's `vh` and `vw` and backgrounds that
+/// cover the page refer to it, whatever the margins are.
+///
+/// There is no separate setting for the binding margin of a spread. To leave
+/// more room between the two pages, pass a larger
+/// [`SpreadOptions::gutter`](reading::SpreadOptions). To widen only the inner
+/// margin of each page, lay out with both side margins widened by half of the
+/// extra width, then move the text of each page towards the outer edge with
+/// [`Page::translate`](display::Page::translate), which moves the items
+/// (page number boxes included), the links and the content rectangle but not
+/// the page's background. A side field replaces the book's `@page` margin of
+/// that side, and the `:left` and `:right` page rules are not read. To know
+/// the margins a page was set with, read
+/// [`Page::content_rect`](display::Page::content_rect):
+///
+/// ```
+/// use hayate_kumihan::LayoutSettings;
+///
+/// let gutter = 24.0;
+/// let mut settings = LayoutSettings::default();
+/// let outer = settings.margin.unwrap_or(45.0);
+/// settings.margin_left = Some(outer + gutter / 2.0);
+/// settings.margin_right = Some(outer + gutter / 2.0);
+/// // The text is now centred with `gutter / 2` more room on both sides.
+/// // On a left page call `page.translate(-gutter / 2.0, 0.0)`, and on a
+/// // right page `page.translate(gutter / 2.0, 0.0)`.
+/// # let _ = settings;
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct LayoutSettings {
@@ -659,8 +694,10 @@ pub struct LayoutSettings {
     /// Page height in page units (CSS pixels). The default is 800.
     pub page_height: f32,
     /// Margin on every side in page units, unless a per-side override is set.
-    /// The default is 45.
-    pub margin: f32,
+    /// `Some` also beats the margins of the book's `@page`. With `None`, the
+    /// default, a side takes the margin of the book's `@page`, and 45 where
+    /// the book gives none or 0.
+    pub margin: Option<f32>,
     /// Per-side margin overrides; `None` uses `margin`.
     pub margin_top: Option<f32>,
     /// Right margin override.
@@ -669,12 +706,6 @@ pub struct LayoutSettings {
     pub margin_bottom: Option<f32>,
     /// Left margin override.
     pub margin_left: Option<f32>,
-    /// Central (binding) margin of a spread, in px. Half of it
-    /// is added to the inner margin selected by `page_side`
-    /// (split evenly for single-page display).
-    pub gutter: f32,
-    /// Which side of a spread the page is on.
-    pub page_side: PageSide,
     /// Cap on line length (inline axis) in px. When the text
     /// area is longer, the excess is added evenly to both
     /// inline-axis margins, centring the text block.
@@ -688,6 +719,11 @@ pub struct LayoutSettings {
     /// book that asks for `16px` gets exactly this size. Margins, widths,
     /// borders and images are not scaled. Fixed-layout pages ignore it and
     /// set text at 16 in the declared page. The default is 21.
+    ///
+    /// It is at most the shorter side of the area left by the margins of the
+    /// settings, taking 45 for a side they leave open. Where the book's
+    /// `@page` asks for a wider margin than that leaves room for, the margin
+    /// taken from the book is narrowed, not the font size.
     pub font_size: f32,
     /// The family of the body text: the text of a book that names no family or names `serif`. The
     /// default is `serif`, which is the Mincho family of the language of the book (see below).
@@ -888,10 +924,6 @@ pub struct LayoutSettings {
     /// Where long words may be hyphenated. The default is
     /// [`Hyphenation::Auto`].
     pub hyphenation: Hyphenation,
-    /// The page size a font size is capped by, when it is not the page itself.
-    /// A scroll lays out on a strip 2M px long on one axis; without this, the
-    /// cap would be 2M px and a single glyph could ask for gigabytes.
-    font_size_cap: Option<f32>,
 }
 
 /// A safety limit on the size of a laid-out chapter.
@@ -1047,13 +1079,11 @@ impl Default for LayoutSettings {
         Self {
             page_width: 600.0,
             page_height: 800.0,
-            margin: 45.0,
+            margin: None,
             margin_top: None,
             margin_right: None,
             margin_bottom: None,
             margin_left: None,
-            gutter: 0.0,
-            page_side: PageSide::Single,
             max_line_length: None,
             font_size: 21.0,
             font_family: "serif".to_string(),
@@ -1069,10 +1099,12 @@ impl Default for LayoutSettings {
             non_linear: NonLinear::OutOfFlow,
             default_language: None,
             hyphenation: Hyphenation::Auto,
-            font_size_cap: None,
         }
     }
 }
+
+/// 設定にも本の `@page` にも余白が無い辺の余白。
+pub(crate) const DEFAULT_MARGIN: f32 = 45.0;
 
 /// 設定の欄の範囲（`LayoutSettings::validate` の doc の表と同じ）。
 const MIN_PAGE_SIDE: f32 = 64.0;
@@ -1141,8 +1173,6 @@ impl LayoutSettings {
             margin_right,
             margin_bottom,
             margin_left,
-            gutter,
-            page_side: _,
             max_line_length,
             font_size,
             font_family,
@@ -1158,7 +1188,6 @@ impl LayoutSettings {
             non_linear: _,
             default_language,
             hyphenation: _,
-            font_size_cap: _,
         } = self;
         let positive = |name: &'static str, v: f32| -> Result<()> {
             if v.is_finite() && v > 0.0 {
@@ -1179,7 +1208,9 @@ impl LayoutSettings {
         };
         positive("page_width", *page_width)?;
         positive("page_height", *page_height)?;
-        not_negative("margin", *margin)?;
+        if let Some(margin) = *margin {
+            not_negative("margin", margin)?;
+        }
         for (name, side) in [
             ("margin_top", margin_top),
             ("margin_right", margin_right),
@@ -1189,9 +1220,6 @@ impl LayoutSettings {
             if let Some(v) = side {
                 not_negative(name, *v)?;
             }
-        }
-        if !gutter.is_finite() {
-            return Err(invalid_setting("gutter", "must be a finite number"));
         }
         if let Some(v) = max_line_length {
             positive("max_line_length", *v)?;
@@ -1251,16 +1279,19 @@ impl LayoutSettings {
         out.page_width = self.page_width.clamp(MIN_PAGE_SIDE, MAX_PAGE_SIDE);
         out.page_height = self.page_height.clamp(MIN_PAGE_SIDE, MAX_PAGE_SIDE);
         let (cap_w, cap_h) = (out.page_width / 3.0, out.page_height / 3.0);
-        out.margin = self.margin.clamp(0.0, cap_w.min(cap_h));
-        // 辺ごとの余白は、`margin` と同じく、その辺の向きの 1/3 まで。
+        // 全辺の `margin` は広いほうの向きの 1/3 まで。辺ごとの 1/3 は、組むときに掛ける。
+        out.margin = self.margin.map(|v| v.clamp(0.0, cap_w.max(cap_h)));
+        // 辺ごとの余白は、その辺の向きの 1/3 まで。
         let side = |v: Option<f32>, cap: f32| v.map(|v| v.clamp(0.0, cap));
         out.margin_top = side(self.margin_top, cap_h);
         out.margin_right = side(self.margin_right, cap_w);
         out.margin_bottom = side(self.margin_bottom, cap_h);
         out.margin_left = side(self.margin_left, cap_w);
-        let edge = |v: Option<f32>| v.unwrap_or(out.margin);
-        let area_w = out.page_width - edge(out.margin_left) - edge(out.margin_right);
-        let area_h = out.page_height - edge(out.margin_top) - edge(out.margin_bottom);
+        // 字の大きさは、設定の余白を引いた区画まで。指定の無い辺は既定の 45 とみなす。本の `@page` が
+        // もっと広い余白を言う辺は、組むときに余白の側を縮める。
+        let edge = |v: Option<f32>, cap: f32| v.or(out.margin).unwrap_or(DEFAULT_MARGIN).min(cap);
+        let area_w = out.page_width - edge(out.margin_left, cap_w) - edge(out.margin_right, cap_w);
+        let area_h = out.page_height - edge(out.margin_top, cap_h) - edge(out.margin_bottom, cap_h);
         out.font_size = self
             .font_size
             .clamp(MIN_FONT_SIZE, area_w.min(area_h).max(MIN_FONT_SIZE));
@@ -1279,6 +1310,13 @@ impl LayoutSettings {
         Ok(self.rounded())
     }
 
+    /// `margin`, or the margin used when neither the settings nor the book's
+    /// `@page` give one. For the expected positions of the tests.
+    #[cfg(test)]
+    pub(crate) fn uniform_margin(&self) -> f32 {
+        self.margin.unwrap_or(DEFAULT_MARGIN)
+    }
+
     /// The form of Han characters `default_language` decides, if it does.
     pub(crate) fn default_han(&self) -> Option<crate::font_order::HanForm> {
         self.default_language
@@ -1291,14 +1329,6 @@ impl LayoutSettings {
         self.default_language
             .as_deref()
             .is_some_and(crate::font_order::HanForm::names_other_language)
-    }
-
-    /// The largest font size and line pitch a style may ask for: the larger
-    /// side of the page, or of the page a scroll's strip stands for.
-    pub(crate) fn font_size_cap(&self) -> f32 {
-        self.font_size_cap
-            .unwrap_or_else(|| self.page_width.max(self.page_height))
-            .max(1.0)
     }
 }
 
@@ -1812,12 +1842,14 @@ fn merge_scroll_pages(
     pages: Vec<Page>,
     chapter_index: usize,
     settings: &LayoutSettings,
+    screen: layout::PageGeometry,
     vertical: bool,
     stacked: bool,
 ) -> Page {
     let mut merged = Page {
         width: settings.page_width,
         height: settings.page_height,
+        content: Rect::new(0.0, 0.0, 0.0, 0.0),
         items: Vec::new(),
         links: Vec::new(),
         chapter_index,
@@ -1828,6 +1860,7 @@ fn merge_scroll_pages(
         lease: None,
     };
     if pages.is_empty() {
+        merged.content = screen.content_rect_in(merged.width, merged.height);
         return merged;
     }
     merged.background = pages[0].background.or(settings.background_color);
@@ -1855,20 +1888,8 @@ fn merge_scroll_pages(
             (0.0, i as f32 * band)
         };
         for mut item in page.items {
-            match &mut item {
-                DisplayItem::Glyph(g) => {
-                    g.x += dx;
-                    g.y += dy;
-                }
-                DisplayItem::Rect(r) => {
-                    r.rect.x += dx;
-                    r.rect.y += dy;
-                }
-                DisplayItem::Image(img) => {
-                    img.rect.x += dx;
-                    img.rect.y += dy;
-                }
-            }
+            // `translate` は、ページの座標で持つ切り抜きも一緒に動かす。
+            item.translate(dx, dy);
             merged.items.push(item);
         }
         for mut link in page.links {
@@ -1905,28 +1926,25 @@ fn merge_scroll_pages(
     if bounds.0.is_finite() {
         if stacked {
             merged.width = settings.page_width;
-            merged.height = bounds.3 + settings.margin;
+            merged.height = bounds.3 + screen.bottom;
         } else if vertical {
-            let shift = settings.margin - bounds.0;
+            let shift = screen.left - bounds.0;
             for item in &mut merged.items {
-                match item {
-                    DisplayItem::Glyph(g) => g.x += shift,
-                    DisplayItem::Rect(r) => r.rect.x += shift,
-                    DisplayItem::Image(img) => img.rect.x += shift,
-                }
+                item.translate(shift, 0.0);
             }
             for link in &mut merged.links {
                 link.rect.x += shift;
             }
-            merged.width = (bounds.2 - bounds.0) + settings.margin * 2.0;
+            merged.width = (bounds.2 - bounds.0) + (screen.left + screen.right);
             merged.height = settings.page_height;
         } else {
             merged.width = settings.page_width;
-            merged.height = bounds.3 + settings.margin;
+            merged.height = bounds.3 + screen.bottom;
         }
     }
     // The bands are composed: order the whole page, not each band.
     merged.sort_by_paint_order();
+    merged.content = screen.content_rect_in(merged.width, merged.height);
     merged
 }
 
@@ -1938,7 +1956,7 @@ fn earlier_default_settings() -> LayoutSettings {
     LayoutSettings {
         page_width: 1200.0,
         page_height: 1600.0,
-        margin: 90.0,
+        margin: Some(90.0),
         font_size: 42.0,
         ..LayoutSettings::default()
     }
@@ -2108,6 +2126,54 @@ mod tests {
         }
     }
 
+    /// 宣言の大きさに組む固定レイアウトの文字のページでは、設定の余白も既定の 45 も拡大率を掛け、
+    /// 本の `@page` の余白は宣言の大きさのまま読む。設定の余白は `@page` より優先する。
+    #[test]
+    fn a_fixed_layout_text_page_scales_the_default_margin_and_not_the_page_rule() {
+        let engine = Engine::new();
+        let first_x = |css: &str, margin: Option<f32>| {
+            let mut book = book_with("<html><body><p>あいうえお</p></body></html>");
+            book.css = format!("p {{ text-indent: 0 }} {css}");
+            book.fixed_layout = true;
+            book.fixed_layout_pages = vec![crate::book::FixedLayoutPage {
+                spine_index: 0,
+                chapter_index: Some(0),
+                href: "OEBPS/chap1.xhtml".to_string(),
+                idref: None,
+                linear: true,
+                width: Some(600),
+                height: Some(800),
+                image: None,
+                page_spread: None,
+            }];
+            let settings = LayoutSettings {
+                page_width: 300.0,
+                page_height: 400.0,
+                margin,
+                writing_mode: Some(WritingMode::Horizontal),
+                ..LayoutSettings::default()
+            };
+            let page = engine
+                .session(book)
+                .unwrap()
+                .fixed_layout_single_page_typeset(0, 600.0, 800.0, &settings)
+                .unwrap()
+                .unwrap()
+                .page;
+            page.items
+                .iter()
+                .find_map(|item| match item {
+                    DisplayItem::Glyph(g) => Some(g.x),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(first_x("", None), 90.0);
+        assert_eq!(first_x("", Some(45.0)), 90.0);
+        assert_eq!(first_x("@page { margin: 10px }", None), 10.0);
+        assert_eq!(first_x("@page { margin: 10px }", Some(45.0)), 90.0);
+    }
+
     #[test]
     fn fixed_layout_text_page_is_typeset() {
         let engine = Engine::new();
@@ -2149,7 +2215,7 @@ mod tests {
     }
 
     #[test]
-    fn per_side_margins_gutter_and_max_line_length() {
+    fn per_side_margins_and_max_line_length() {
         let engine = Engine::new();
         let book = book_with("<html><body><p>海が見えた。山も見えた。</p></body></html>");
         let glyph_bounds = |pages: &[Page]| {
@@ -2169,7 +2235,7 @@ mod tests {
         // Horizontal, wide left margin: text starts further right.
         let settings = LayoutSettings {
             writing_mode: Some(WritingMode::Horizontal),
-            margin: 50.0,
+            margin: Some(50.0),
             margin_left: Some(300.0),
             ..earlier_default_settings()
         };
@@ -2188,7 +2254,7 @@ mod tests {
         // Max line length centres the text block.
         let settings = LayoutSettings {
             writing_mode: Some(WritingMode::Horizontal),
-            margin: 50.0,
+            margin: Some(50.0),
             max_line_length: Some(400.0),
             ..earlier_default_settings()
         };
@@ -2201,25 +2267,6 @@ mod tests {
         let bounds = glyph_bounds(&pages);
         assert!(bounds.0 >= 399.0, "{bounds:?}");
         assert!(bounds.2 <= 801.0, "{bounds:?}");
-        // Gutter on the right page adds to the left margin.
-        let settings = LayoutSettings {
-            writing_mode: Some(WritingMode::Horizontal),
-            margin: 50.0,
-            gutter: 200.0,
-            page_side: PageSide::Right,
-            ..earlier_default_settings()
-        };
-        let pages = engine
-            .session(book.clone())
-            .unwrap()
-            .layout(&settings)
-            .unwrap()
-            .pages;
-        assert!(
-            glyph_bounds(&pages).0 >= 149.0,
-            "{:?}",
-            glyph_bounds(&pages)
-        );
     }
 
     #[test]
@@ -2371,6 +2418,7 @@ mod tests {
         let mk = |chapter_index, char_start, char_end| Page {
             width: 0.0,
             height: 0.0,
+            content: crate::Rect::new(0.0, 0.0, 0.0, 0.0),
             items: Vec::new(),
             links: Vec::new(),
             chapter_index,
@@ -2449,7 +2497,7 @@ mod layout_tests {
         LayoutSettings {
             page_width: 600.0,
             page_height: 800.0,
-            margin: 50.0,
+            margin: Some(50.0),
             font_size: 40.0,
             ..LayoutSettings::default()
         }
@@ -2721,8 +2769,11 @@ mod layout_tests {
         assert_eq!(rules.len(), 1, "{rules:?}");
         let rule = &rules[0];
         assert_eq!(rule.rect.height, 1.0);
-        assert_eq!(rule.rect.x, settings.margin);
-        assert_eq!(rule.rect.width, settings.page_width - 2.0 * settings.margin);
+        assert_eq!(rule.rect.x, settings.uniform_margin());
+        assert_eq!(
+            rule.rect.width,
+            settings.page_width - 2.0 * settings.uniform_margin()
+        );
         let before = glyphs(&pages[0])
             .into_iter()
             .find(|g| g.ch == '前')
@@ -2752,10 +2803,10 @@ mod layout_tests {
         assert_eq!(rules.len(), 1, "{rules:?}");
         let rule = &rules[0];
         assert_eq!(rule.rect.width, 1.0);
-        assert_eq!(rule.rect.y, settings.margin);
+        assert_eq!(rule.rect.y, settings.uniform_margin());
         assert_eq!(
             rule.rect.height,
-            settings.page_height - 2.0 * settings.margin
+            settings.page_height - 2.0 * settings.uniform_margin()
         );
         let before = glyphs(&pages[0])
             .into_iter()
@@ -2926,7 +2977,8 @@ mod layout_tests {
         assert_eq!(narrow[0].rect.width, 100.0);
         assert_eq!(
             narrow[0].rect.x,
-            settings.margin + (settings.page_width - 2.0 * settings.margin - 100.0) / 2.0
+            settings.uniform_margin()
+                + (settings.page_width - 2.0 * settings.uniform_margin() - 100.0) / 2.0
         );
         // 描かないもの。
         for (css, hr) in [
@@ -3218,7 +3270,7 @@ mod layout_tests {
         );
         let im = images(&alone[0]);
         assert_eq!(im.len(), 1);
-        assert_eq!(im[0].rect.x, small_settings().margin);
+        assert_eq!(im[0].rect.x, small_settings().uniform_margin());
         // 回り込む画像は、文字があっても別のまま。
         let floated = laid_out_with_image(
             "<p>前<img class=\"i\" src=\"img/a.png\"/>後</p>",
@@ -3229,7 +3281,7 @@ mod layout_tests {
         assert_eq!(im.len(), 1);
         assert!(
             im[0].rect.x + im[0].rect.width
-                > small_settings().page_width - small_settings().margin - 1.0
+                > small_settings().page_width - small_settings().uniform_margin() - 1.0
         );
     }
 
@@ -3296,7 +3348,7 @@ mod layout_tests {
         let settings = LayoutSettings {
             page_width: 800.0,
             page_height: 600.0,
-            margin: 20.0,
+            margin: Some(20.0),
             font_size: 24.0,
             ..LayoutSettings::default()
         };
@@ -3377,7 +3429,7 @@ mod layout_tests {
             LayoutSettings {
                 page_width: 6000.0,
                 page_height: line_len + margin * 2.0,
-                margin,
+                margin: Some(margin),
                 font_size: 24.0,
                 ..LayoutSettings::default()
             }
@@ -3385,7 +3437,7 @@ mod layout_tests {
             LayoutSettings {
                 page_width: line_len + margin * 2.0,
                 page_height: 6000.0,
-                margin,
+                margin: Some(margin),
                 font_size: 24.0,
                 ..LayoutSettings::default()
             }
@@ -3515,7 +3567,7 @@ mod layout_tests {
                 let settings = LayoutSettings {
                     page_width: len as f32 + 40.0,
                     page_height: 6000.0,
-                    margin: 20.0,
+                    margin: Some(20.0),
                     font_size: 24.0,
                     ..LayoutSettings::default()
                 };
@@ -3550,7 +3602,7 @@ mod layout_tests {
             let settings = LayoutSettings {
                 page_width: len as f32 + 40.0,
                 page_height: 6000.0,
-                margin: 20.0,
+                margin: Some(20.0),
                 font_size: 24.0,
                 hyphenation,
                 ..LayoutSettings::default()
@@ -3677,7 +3729,7 @@ mod layout_tests {
             let settings = LayoutSettings {
                 page_width: len as f32 + 40.0,
                 page_height: 6000.0,
-                margin: 20.0,
+                margin: Some(20.0),
                 font_size: 24.0,
                 ..LayoutSettings::default()
             };
@@ -3875,7 +3927,7 @@ mod layout_tests {
             let settings = LayoutSettings {
                 page_width: 720.0,
                 page_height: 960.0,
-                margin: 60.0,
+                margin: Some(60.0),
                 font_size: 32.0,
                 ..LayoutSettings::default()
             };
@@ -5239,7 +5291,7 @@ mod layout_tests {
         // Body column centre sits on the pitch grid measured
         // from the right margin.
         let body_center = body.x + body.cell_w / 2.0;
-        let grid0 = settings.page_width - settings.margin - pitch / 2.0;
+        let grid0 = settings.page_width - settings.uniform_margin() - pitch / 2.0;
         let columns = (grid0 - body_center) / pitch;
         assert!(
             (columns - columns.round()).abs() < 0.05 && columns >= 1.0,
@@ -5372,7 +5424,7 @@ mod layout_tests {
             .filter(|g| (g.y - first_y).abs() < 1.0)
             .map(|g| g.x + g.cell_w)
             .fold(0.0, f32::max);
-        let text_right = settings.page_width - settings.margin;
+        let text_right = settings.page_width - settings.uniform_margin();
         assert!(
             right > text_right - settings.font_size,
             "justified row right edge {right}, text right {text_right}"
@@ -6251,7 +6303,7 @@ mod fuzz_tests {
         let settings = LayoutSettings {
             page_width: 400.0,
             page_height: 600.0,
-            margin: 40.0,
+            margin: Some(40.0),
             font_size: 28.0,
             ..LayoutSettings::default()
         };
@@ -6543,7 +6595,7 @@ mod linear_tests {
         LayoutSettings {
             page_width: 400.0,
             page_height: 400.0,
-            margin: 40.0,
+            margin: Some(40.0),
             font_size: 40.0,
             ..LayoutSettings::default()
         }
