@@ -531,24 +531,6 @@ pub enum WritingMode {
     Horizontal,
 }
 
-/// Which side of a spread a page sits on, for gutter
-/// (binding-side) margin placement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[allow(
-    clippy::exhaustive_enums,
-    reason = "a page is on the left, the right or alone"
-)]
-pub enum PageSide {
-    /// Single-page display: the gutter is split evenly
-    /// between the left and right margins.
-    #[default]
-    Single,
-    /// Left page of a spread: gutter half goes on the right.
-    Left,
-    /// Right page of a spread: gutter half goes on the left.
-    Right,
-}
-
 /// Where the engine may hyphenate a word, set in
 /// [`LayoutSettings::hyphenation`].
 ///
@@ -649,6 +631,34 @@ impl GenericFamily {
 /// [`BookSession`], and a number outside its range is laid out as the nearest
 /// value of the range. [`LayoutSettings::validate`] checks the settings
 /// without laying anything out, and lists the ranges.
+///
+/// # Margins and the page box
+///
+/// The margins only shrink the area the text is set in. The page box stays
+/// `page_width` x `page_height`: a book's `vh` and `vw` and backgrounds that
+/// cover the page refer to it, whatever the margins are.
+///
+/// There is no separate setting for the binding margin of a spread. To leave
+/// more room between the two pages, pass a larger
+/// [`SpreadOptions::gutter`](reading::SpreadOptions). To widen only the inner
+/// margin of each page, lay out with both side margins widened by half of the
+/// extra width, then move the text of each page towards the outer edge with
+/// [`Page::translate`](display::Page::translate), which moves the items and
+/// links but not the page's background:
+///
+/// ```
+/// use hayate_kumihan::LayoutSettings;
+///
+/// let gutter = 24.0;
+/// let mut settings = LayoutSettings::default();
+/// let outer = settings.margin;
+/// settings.margin_left = Some(outer + gutter / 2.0);
+/// settings.margin_right = Some(outer + gutter / 2.0);
+/// // The text is now centred with `gutter / 2` more room on both sides.
+/// // On a left page call `page.translate(-gutter / 2.0, 0.0)`, and on a
+/// // right page `page.translate(gutter / 2.0, 0.0)`.
+/// # let _ = settings;
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct LayoutSettings {
@@ -667,12 +677,6 @@ pub struct LayoutSettings {
     pub margin_bottom: Option<f32>,
     /// Left margin override.
     pub margin_left: Option<f32>,
-    /// Central (binding) margin of a spread, in px. Half of it
-    /// is added to the inner margin selected by `page_side`
-    /// (split evenly for single-page display).
-    pub gutter: f32,
-    /// Which side of a spread the page is on.
-    pub page_side: PageSide,
     /// Cap on line length (inline axis) in px. When the text
     /// area is longer, the excess is added evenly to both
     /// inline-axis margins, centring the text block.
@@ -886,10 +890,6 @@ pub struct LayoutSettings {
     /// Where long words may be hyphenated. The default is
     /// [`Hyphenation::Auto`].
     pub hyphenation: Hyphenation,
-    /// The page size a font size is capped by, when it is not the page itself.
-    /// A scroll lays out on a strip 2M px long on one axis; without this, the
-    /// cap would be 2M px and a single glyph could ask for gigabytes.
-    font_size_cap: Option<f32>,
 }
 
 /// A safety limit on the size of a laid-out chapter.
@@ -1050,8 +1050,6 @@ impl Default for LayoutSettings {
             margin_right: None,
             margin_bottom: None,
             margin_left: None,
-            gutter: 0.0,
-            page_side: PageSide::Single,
             max_line_length: None,
             font_size: 21.0,
             font_family: "serif".to_string(),
@@ -1067,7 +1065,6 @@ impl Default for LayoutSettings {
             non_linear: NonLinear::OutOfFlow,
             default_language: None,
             hyphenation: Hyphenation::Auto,
-            font_size_cap: None,
         }
     }
 }
@@ -1139,8 +1136,6 @@ impl LayoutSettings {
             margin_right,
             margin_bottom,
             margin_left,
-            gutter,
-            page_side: _,
             max_line_length,
             font_size,
             font_family,
@@ -1156,7 +1151,6 @@ impl LayoutSettings {
             non_linear: _,
             default_language,
             hyphenation: _,
-            font_size_cap: _,
         } = self;
         let positive = |name: &'static str, v: f32| -> Result<()> {
             if v.is_finite() && v > 0.0 {
@@ -1187,9 +1181,6 @@ impl LayoutSettings {
             if let Some(v) = side {
                 not_negative(name, *v)?;
             }
-        }
-        if !gutter.is_finite() {
-            return Err(invalid_setting("gutter", "must be a finite number"));
         }
         if let Some(v) = max_line_length {
             positive("max_line_length", *v)?;
@@ -1289,14 +1280,6 @@ impl LayoutSettings {
         self.default_language
             .as_deref()
             .is_some_and(crate::font_order::HanForm::names_other_language)
-    }
-
-    /// The largest font size and line pitch a style may ask for: the larger
-    /// side of the page, or of the page a scroll's strip stands for.
-    pub(crate) fn font_size_cap(&self) -> f32 {
-        self.font_size_cap
-            .unwrap_or_else(|| self.page_width.max(self.page_height))
-            .max(1.0)
     }
 }
 
@@ -2147,7 +2130,7 @@ mod tests {
     }
 
     #[test]
-    fn per_side_margins_gutter_and_max_line_length() {
+    fn per_side_margins_and_max_line_length() {
         let engine = Engine::new();
         let book = book_with("<html><body><p>海が見えた。山も見えた。</p></body></html>");
         let glyph_bounds = |pages: &[Page]| {
@@ -2199,25 +2182,6 @@ mod tests {
         let bounds = glyph_bounds(&pages);
         assert!(bounds.0 >= 399.0, "{bounds:?}");
         assert!(bounds.2 <= 801.0, "{bounds:?}");
-        // Gutter on the right page adds to the left margin.
-        let settings = LayoutSettings {
-            writing_mode: Some(WritingMode::Horizontal),
-            margin: 50.0,
-            gutter: 200.0,
-            page_side: PageSide::Right,
-            ..earlier_default_settings()
-        };
-        let pages = engine
-            .session(book.clone())
-            .unwrap()
-            .layout(&settings)
-            .unwrap()
-            .pages;
-        assert!(
-            glyph_bounds(&pages).0 >= 149.0,
-            "{:?}",
-            glyph_bounds(&pages)
-        );
     }
 
     #[test]

@@ -988,7 +988,6 @@ impl BookSession {
             page_settings.margin_right = page_settings.margin_right.map(|v| v * margin_scale);
             page_settings.margin_bottom = page_settings.margin_bottom.map(|v| v * margin_scale);
             page_settings.margin_left = page_settings.margin_left.map(|v| v * margin_scale);
-            page_settings.gutter = 0.0;
             page_settings.max_line_length = None;
             // 固定レイアウトの字は、宣言の大きさの中で CSS の `medium`（16px）を基準に組む。
             // 設定の字の大きさと行送りは、ページを縮めて置く前の宣言の大きさとは別の物差しなので使わない。
@@ -1165,7 +1164,6 @@ impl BookSession {
             });
         }
         let mut strip = settings.clone();
-        strip.font_size_cap = Some(settings.font_size_cap());
         // One very long strip along the flow axis. 2M px keeps
         // f32 coordinate precision sub-pixel while covering
         // chapters far beyond typical size.
@@ -1174,6 +1172,9 @@ impl BookSession {
         } else {
             strip.page_height = 2_000_000.0;
         }
+        // 本の CSS が指定できる字の大きさは、帯でなく元のページで決める。
+        let shared = &layout::RunShared::for_call(cancel)
+            .with_font_size_cap(settings.page_width.max(settings.page_height));
         let chapter = self.layout_chapter_unguarded(chapter_index, &strip, shared)?;
         Ok(LaidPage {
             page: merge_scroll_pages(chapter.pages, chapter_index, settings, vertical, false),

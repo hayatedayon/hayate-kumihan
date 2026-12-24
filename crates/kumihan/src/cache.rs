@@ -24,7 +24,7 @@ use crate::book::Book;
 use crate::display::Page;
 use crate::fonts::FontEnvironmentKey;
 use crate::location::{BookPosition, CharOffset, PageBounds};
-use crate::{Color, GenericFamily, Hyphenation, LayoutSettings, NonLinear, PageSide, WritingMode};
+use crate::{Color, GenericFamily, Hyphenation, LayoutSettings, NonLinear, WritingMode};
 
 /// Version of the serialised form, of the keys it holds and of the pages
 /// a layout produces.
@@ -269,8 +269,6 @@ pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
         margin_right,
         margin_bottom,
         margin_left,
-        gutter,
-        page_side,
         max_line_length,
         font_size,
         font_family,
@@ -286,7 +284,6 @@ pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
         non_linear,
         default_language: _,
         hyphenation,
-        font_size_cap,
     } = &rounded;
     let mut h = KeyWriter::new();
     for v in [
@@ -342,12 +339,6 @@ pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
     ] {
         h.option(*v, KeyWriter::f32);
     }
-    h.f32(*gutter);
-    h.u8(match page_side {
-        PageSide::Single => 0,
-        PageSide::Left => 1,
-        PageSide::Right => 2,
-    });
     h.bool(*ruby_visible);
     h.option(*text_color, KeyWriter::color);
     h.option(*background_color, KeyWriter::color);
@@ -356,12 +347,6 @@ pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
     // stays valid and the two values never share one.
     if *non_linear == NonLinear::InFlow {
         h.str("non-linear-in-flow");
-    }
-    // Written only when the cap is not the page's own, which only a scroll's
-    // strip does, so a cache made without it stays valid.
-    if let Some(cap) = font_size_cap {
-        h.str("font-size-cap");
-        h.f32(*cap);
     }
     // Written only when the language decides a form of Han characters, so a cache made
     // without it stays valid and two tags of one form share a key.
@@ -665,119 +650,103 @@ mod tests {
         add(
             "page_width",
             &|s| s.page_width = 1000.0,
-            7_046_303_301_111_960_085,
+            3_410_085_021_947_864_637,
         );
         add(
             "page_height",
             &|s| s.page_height = 1500.0,
-            17_789_904_806_611_625_316,
+            9_748_601_837_878_479_158,
         );
-        add("margin", &|s| s.margin = 80.0, 15_775_273_978_740_624_125);
+        add("margin", &|s| s.margin = 80.0, 13_157_840_670_957_169_205);
         add(
             "margin_top",
             &|s| s.margin_top = Some(11.0),
-            9_269_046_522_084_454_561,
+            17_660_425_654_674_615_617,
         );
         add(
             "margin_right",
             &|s| s.margin_right = Some(12.0),
-            557_919_194_999_582_161,
+            13_286_331_245_990_406_737,
         );
         add(
             "margin_bottom",
             &|s| s.margin_bottom = Some(13.0),
-            11_479_843_179_032_220_673,
+            6_519_602_366_910_786_145,
         );
         add(
             "margin_left",
             &|s| s.margin_left = Some(14.0),
-            13_264_841_217_242_388_529,
-        );
-        add("gutter", &|s| s.gutter = 15.0, 2_084_627_665_368_740_008);
-        add(
-            "page_side_left",
-            &|s| s.page_side = PageSide::Left,
-            2_123_421_793_968_682_338,
-        );
-        add(
-            "page_side_right",
-            &|s| s.page_side = PageSide::Right,
-            7_646_025_962_320_976_103,
+            6_109_674_364_935_451_761,
         );
         add(
             "max_line_length",
             &|s| s.max_line_length = Some(700.0),
-            8_818_386_048_840_370_345,
+            6_911_351_888_819_761_049,
         );
         add(
             "font_size",
             &|s| s.font_size = 40.0,
-            1_415_926_466_853_216_857,
+            13_330_891_722_439_853_609,
         );
         add(
             "font_family",
             &|s| s.font_family = "Other Serif".to_string(),
-            215_002_684_829_506_625,
+            5_325_102_397_250_409_761,
         );
         add(
             "line_pitch",
             &|s| s.line_pitch = Some(60.0),
-            2_845_614_535_421_693_954,
+            13_683_386_630_923_409_280,
         );
         add(
             "ruby_scale",
             &|s| s.ruby_scale = 0.4,
-            7_171_466_041_074_996_855,
+            4_979_304_788_574_821_619,
         );
         add(
             "ruby_visible",
             &|s| s.ruby_visible = false,
-            12_737_219_595_949_688_720,
+            5_972_228_724_787_537_712,
         );
         add(
             "letter_spacing",
             &|s| s.letter_spacing = 2.0,
-            17_655_839_612_612_466_785,
+            4_440_489_819_684_278_913,
         );
         add(
             "writing_mode_vertical",
             &|s| s.writing_mode = Some(WritingMode::Vertical),
-            14_218_424_452_391_990_624,
+            13_728_667_692_572_597_258,
         );
         add(
             "writing_mode_horizontal",
             &|s| s.writing_mode = Some(WritingMode::Horizontal),
-            16_384_688_736_044_216_903,
+            16_561_492_387_852_399_331,
         );
         add(
             "text_color",
             &|s| s.text_color = Some(Color::rgb(1, 2, 3)),
-            9_104_962_947_367_618_799,
+            102_281_705_966_165_327,
         );
         add(
             "background_color",
             &|s| s.background_color = Some(Color::rgba(4, 5, 6, 7)),
-            17_767_210_585_863_063_432,
+            5_711_440_635_557_277_992,
         );
         add(
             "override_css_color",
             &|s| s.override_css_color = true,
-            5_818_189_770_742_792_814,
+            17_499_942_973_290_193_422,
         );
         add(
             "non_linear_in_flow",
             &|s| s.non_linear = NonLinear::InFlow,
-            9_723_275_622_535_001_543,
-        );
-        add(
-            "font_size_cap",
-            &|s| s.font_size_cap = Some(900.0),
-            14_557_509_925_811_883_733,
+            5_024_877_751_883_156_071,
         );
         add(
             "default_language",
             &|s| s.default_language = Some("ko-KR".to_string()),
-            16_522_413_501_449_942_553,
+            12_893_411_639_686_857_465,
         );
         add(
             "every_field",
@@ -789,8 +758,6 @@ mod tests {
                 s.margin_right = Some(12.0);
                 s.margin_bottom = Some(13.0);
                 s.margin_left = Some(14.0);
-                s.gutter = 15.0;
-                s.page_side = PageSide::Right;
                 s.max_line_length = Some(700.0);
                 s.font_size = 40.0;
                 s.font_family = "Other Serif".to_string();
@@ -803,10 +770,9 @@ mod tests {
                 s.background_color = Some(Color::rgba(4, 5, 6, 7));
                 s.override_css_color = true;
                 s.non_linear = NonLinear::InFlow;
-                s.font_size_cap = Some(900.0);
                 s.default_language = Some("ko".to_string());
             },
-            15_537_413_735_821_662_712,
+            14_895_800_176_684_438_145,
         );
         cases
     }
@@ -982,8 +948,8 @@ mod tests {
     /// FNV-1a over the bytes described on [`KeyWriter`], worked out by hand
     /// in a separate script, not by this code.
     const BOOK_KEY_OF_AN_EMPTY_BOOK: u64 = 13_055_558_309_906_261_613;
-    const SETTINGS_KEY_OF_THE_EARLIER_DEFAULTS: u64 = 5_818_190_870_254_421_025;
-    const SETTINGS_KEY_OF_THE_DEFAULTS: u64 = 3_244_908_336_850_298_562;
+    const SETTINGS_KEY_OF_THE_EARLIER_DEFAULTS: u64 = 17_499_944_072_801_821_633;
+    const SETTINGS_KEY_OF_THE_DEFAULTS: u64 = 4_071_491_200_869_794_240;
 
     #[test]
     fn cache_round_trip_and_match() {

@@ -45,8 +45,7 @@ use hayate_kumihan::display::{
 };
 use hayate_kumihan::fixed_layout::fixed_layout_spreads;
 use hayate_kumihan::{
-    BookSession, Engine, FontId, Fonts, LayoutSettings, NonLinear, PageSide, ScrollMode,
-    WritingMode,
+    BookSession, Engine, FontId, Fonts, LayoutSettings, NonLinear, ScrollMode, WritingMode,
 };
 
 /// 本の入った場所。環境変数で必ず渡す（道具の中に既定の場所は持たない）。
@@ -98,8 +97,6 @@ pub(crate) fn base_settings(explicit_mode: Option<WritingMode>) -> LayoutSetting
     s.margin_right = None;
     s.margin_bottom = None;
     s.margin_left = None;
-    s.gutter = 0.0;
-    s.page_side = PageSide::Single;
     s.max_line_length = None;
     s.font_size = font_size;
     // `VERIFY_FONT`: 本文の字体の家族名（字体の設定の違いで基準を取り分けるため。指定が無ければ

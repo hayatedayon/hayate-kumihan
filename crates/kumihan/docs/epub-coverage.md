@@ -141,7 +141,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | 本文検索 | 正規化・正規表現含む | 対応済み。章範囲・件数上限・ストリーミング（`search_each`、途中停止可） |
 | 遅延オープン | 対応済み | `open_book_info`（EPUBはcontainer/OPF/navのみ、CBZは目録＋ComicInfoのみ）＋上限付き個別取得 `load_book_resource` |
 | 著者役割・表示 | 対応済み | opf:role／refining meta（refines優先・最後優先・不正値は役割除去）、shared-format規則で正規化 |
-| 表示設定（辺別余白・gutter・最大行長） | 対応済み | `margin_top`等、`gutter`＋`page_side`、`max_line_length`（超過分は両側余白へ） |
+| 表示設定（辺別余白・最大行長） | 対応済み | `margin_top`等、`max_line_length`（超過分は両側余白へ）。綴じ側の余白は辺別余白とページの平行移動で広げる |
 | 注ポップアップ | footnotes API | 対応済み |
 | リンク・注のキー選択 | LinkArea＋リンク一覧 | 対応済み |
 | 画像拡大 | image_at_point＋原寸情報 | 対応済み |

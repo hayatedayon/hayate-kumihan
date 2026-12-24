@@ -128,7 +128,6 @@ fn each_field_that_cannot_be_laid_out_is_named_in_the_error() {
             Box::new(|s| s.margin_bottom = Some(f32::INFINITY)),
         ),
         ("margin_left", Box::new(|s| s.margin_left = Some(-3.0))),
-        ("gutter", Box::new(|s| s.gutter = f32::NAN)),
         (
             "max_line_length",
             Box::new(|s| s.max_line_length = Some(0.0)),
