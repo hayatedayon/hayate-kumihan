@@ -111,6 +111,8 @@ feature を足していない形式を開こうとすると、feature の名前�
 
 MIT ライセンスです。条文は [LICENSE](LICENSE) にあります。
 
+`hayate-kumihan` はアメリカ英語のハイフネーションのパターンを同梱しており、著作権表示と利用条件は [THIRD-PARTY-NOTICES.md](crates/kumihan/THIRD-PARTY-NOTICES.md) にあります。
+
 Hayate Kumihan の名称・クレートの名前・ロゴは、MIT ライセンスの対象外です。
 改変したものを配布するときは、名称・クレートの名前・ロゴを変えてください。
 このライブラリを依存として使うだけなら、変える必要はありません。

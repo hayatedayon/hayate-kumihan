@@ -463,6 +463,12 @@ pub use location::{BookPosition, ChapterRange, CharOffset, TextRange, Utf16Offse
 pub use search::{SearchHit, SearchOptions};
 pub use session::{BookSession, Layout, PageLayout};
 pub use stats::EngineStats;
+/// fuzz の的の入口。fuzz のビルドのほかには無い。
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub fn fuzz_hyphenation(data: &[u8]) {
+    layout::hyphenate::fuzz(data);
+}
 
 // Names the crate's own modules reach as `crate::Name`.
 #[allow(unused_imports)]
