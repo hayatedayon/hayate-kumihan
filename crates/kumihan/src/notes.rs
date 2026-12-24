@@ -928,10 +928,17 @@ pub fn note_references(book: &Book) -> Vec<NoteReference> {
         let mut refs = raw_references(book, &parsed);
         let chapters = chapter_indexes(book);
         let mut lookup = NoteLookup::new(&parsed, &notes, &textless);
-        // 参照を置いた場所。
-        let mut placed: HashSet<Spot> = refs
+        // 参照を置いた場所（章、始まり、範囲が空か）。数える字の無い参照（空白だけの段落、字の無い
+        // ルビ）は、後ろの参照と始まりが同じになるので、空の範囲を分けて覚える。
+        let mut placed: HashSet<(usize, usize, bool)> = refs
             .iter()
-            .map(|r| (r.chapter_index, r.char_start.get()))
+            .map(|r| {
+                (
+                    r.chapter_index,
+                    r.char_start.get(),
+                    r.char_start == r.char_end,
+                )
+            })
             .collect();
         // Plain links whose target is a note body.
         for (ci, chapter) in parsed.iter().enumerate() {
@@ -947,9 +954,10 @@ pub fn note_references(book: &Book) -> Vec<NoteReference> {
                         continue;
                     }
                     let start = range.start.get();
+                    let empty = range.start == range.end;
                     #[cfg(test)]
                     count_work(1);
-                    if placed.contains(&(ci, start)) {
+                    if placed.contains(&(ci, start, empty)) {
                         continue;
                     }
                     let (target_chapter, target_offset) = resolve_target(&chapters, &parsed, href);
@@ -960,7 +968,7 @@ pub fn note_references(book: &Book) -> Vec<NoteReference> {
                     if !hits_note || refs.len() >= MAX_NOTES {
                         continue;
                     }
-                    placed.insert((ci, start));
+                    placed.insert((ci, start, empty));
                     refs.push(NoteReference {
                         chapter_index: ci,
                         char_start: CharOffset::new(start),
@@ -1155,5 +1163,22 @@ mod tests {
         assert!(footnotes(&book).is_empty());
         assert!(note_references(&book).is_empty());
         assert!(footnote_for_href(&book, "OEBPS/chap1.xhtml#x").is_none());
+    }
+    /// 空白だけの段落のリンクは、次の段落の頭の注の参照と始まりが同じでも残る。
+    #[test]
+    fn a_blank_link_before_a_note_reference_is_kept() {
+        let book = book(vec![
+            r##"<html xmlns:epub="http://www.idpf.org/2007/ops"><body>
+<p>本文</p><p><a href="#n1">&#160;</a></p><p><a epub:type="noteref" href="#n1">2</a>の段落。</p>
+<aside epub:type="footnote" id="n1"><p>注の本文。</p></aside>
+</body></html>"##,
+        ]);
+        let refs = note_references(&book);
+        let ranges: Vec<_> = refs
+            .iter()
+            .map(|r| (r.char_start.get(), r.char_end.get()))
+            .collect();
+        assert_eq!(ranges.len(), 2, "{refs:?}");
+        assert_eq!(ranges[0].0, ranges[1].0, "{ranges:?}");
     }
 }

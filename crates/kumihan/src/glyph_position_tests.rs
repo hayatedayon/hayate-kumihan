@@ -556,3 +556,134 @@ fn annotations_change_no_range_of_the_page_or_of_a_selection() {
         }
     }
 }
+
+/// まとまりの 2 つ目かどうかの印は、字形の画像を分けない。
+#[test]
+fn a_glyph_drawn_in_a_cluster_and_alone_shares_its_image() {
+    let engine = Engine::new();
+    let pages = engine
+        .session(book("<p>ｶﾞ</p><p>ﾞ</p>", false, ""))
+        .unwrap()
+        .layout(&LayoutSettings::default())
+        .unwrap()
+        .pages;
+    let fonts = engine.fonts().clone();
+    let drawn = glyphs(&pages);
+    assert_eq!(drawn.len(), 3, "{drawn:?}");
+    for glyph in &drawn {
+        assert!(fonts.glyph_image(glyph, 1.0).is_some());
+    }
+    assert_eq!(engine.stats().glyph_cache_images, 2);
+}
+
+/// 大文字にして 2 字になる字（ß は SS）は、選ぶと 2 字とも塗られる。
+#[test]
+fn a_char_that_grows_into_two_glyphs_is_selected_whole() {
+    let css = "p { text-transform: uppercase; }";
+    for vertical in [false, true] {
+        let (pages, _) = laid_out("<p>aßb</p>", vertical, css);
+        let area = |rects: Vec<crate::display::Rect>| -> f32 {
+            rects.iter().map(|r| r.width * r.height).sum()
+        };
+        let drawn = glyphs(&pages);
+        for (start, chars) in [(0, &drawn[0..1]), (1, &drawn[1..3]), (2, &drawn[3..4])] {
+            let range = TextRange::new(CharOffset::new(start), CharOffset::new(start + 1));
+            let got = area(pages[0].rects_for_range(range));
+            let want = area(chars.iter().map(|g| g.cell()).collect());
+            assert!(
+                (got - want).abs() < 1.0,
+                "vertical={vertical} {start}: {got} != {want}"
+            );
+        }
+        check("<p>aßb</p><p>CD</p>", vertical, css, visible);
+    }
+}
+
+/// 本文の `at` の字だけを選ぶと、`glyphs` の字形の枠がちょうど塗られる（1 ページ目）。
+fn selects(page: &Page, at: usize, glyphs: &[GlyphPlacement], what: &str) {
+    let area = |rects: Vec<crate::display::Rect>| -> f32 {
+        rects.iter().map(|r| r.width * r.height).sum()
+    };
+    let range = TextRange::new(CharOffset::new(at), CharOffset::new(at + 1));
+    let got = area(page.rects_for_range(range));
+    let want = area(glyphs.iter().map(|g| g.cell()).collect());
+    assert!((got - want).abs() < 1.0, "{what} {at}: {got} != {want}");
+}
+
+fn chars(glyphs: &[GlyphPlacement]) -> String {
+    glyphs.iter().map(|g| g.ch).collect()
+}
+
+#[test]
+fn a_char_that_grows_in_a_ruby_base_is_selected_whole() {
+    let body = "<p>a<ruby>aßb<rt>よみ</rt></ruby>c</p><p>CD</p>";
+    let css = "p { text-transform: uppercase; }";
+    for vertical in [false, true] {
+        let (pages, _) = laid_out(body, vertical, css);
+        let drawn = glyphs(&pages);
+        assert_eq!(chars(&drawn[..6]), "AASSBC", "vertical={vertical}");
+        selects(&pages[0], 2, &drawn[2..4], "ruby base");
+        selects(&pages[0], 3, &drawn[4..5], "ruby base");
+        check(body, vertical, css, visible);
+    }
+}
+
+#[test]
+fn a_char_that_grows_is_selected_whole_across_a_line_break() {
+    // 両端そろえが字の間を広げないよう、左にそろえる。
+    let css = "p { text-transform: uppercase; word-break: break-all; text-align: left; }";
+    for vertical in [false, true] {
+        // 頭の字の有無で、行末に来るのが 2 字形の前か後ろかが変わる。
+        let mut split = 0;
+        for head in ["", "a"] {
+            let body = format!("<p>{head}{}</p>", "ß".repeat(150));
+            let (pages, _) = laid_out(&body, vertical, css);
+            let drawn = glyphs(&pages);
+            let what = format!("head={head:?} vertical={vertical}");
+            for (i, pair) in drawn[head.len()..].chunks(2).enumerate() {
+                if !pages[0]
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, DisplayItem::Glyph(g) if g.cell() == pair[1].cell()))
+                {
+                    break;
+                }
+                let (a, b) = (pair[0].cell(), pair[1].cell());
+                let next_line = if vertical {
+                    (a.x - b.x).abs() > 1.0
+                } else {
+                    (a.y - b.y).abs() > 1.0
+                };
+                split += usize::from(next_line);
+                selects(&pages[0], head.len() + i, pair, &what);
+            }
+            check(&body, vertical, css, visible);
+        }
+        assert!(
+            split > 0,
+            "vertical={vertical}: no line breaks inside a pair"
+        );
+    }
+}
+
+#[test]
+fn a_first_letter_that_grows_is_selected_whole() {
+    for css in [
+        "p { text-transform: uppercase; } p::first-letter { font-size: 3em; }",
+        "p { text-transform: capitalize; } p::first-letter { font-size: 3em; }",
+    ] {
+        for vertical in [false, true] {
+            let body = "<p>ßab</p><p>CD</p>";
+            let (pages, _) = laid_out(body, vertical, css);
+            let drawn = glyphs(&pages);
+            let what = format!("{css} vertical={vertical}");
+            assert!(
+                chars(&drawn[..2]).eq_ignore_ascii_case("ss"),
+                "{what}: {drawn:?}"
+            );
+            selects(&pages[0], 0, &drawn[0..2], &what);
+            selects(&pages[0], 1, &drawn[2..3], &what);
+            check(body, vertical, css, visible);
+        }
+    }
+}

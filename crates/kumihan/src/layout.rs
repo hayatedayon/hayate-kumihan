@@ -1498,20 +1498,40 @@ fn is_dropped_from_plain(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\t')
 }
 
-/// 組む文字列の字が、本文の字を持つか（持つものが `true`）。`no_pos` は足した空白の番号（小さい方から）。
-fn plain_flags(text: &str, no_pos: &[usize]) -> Vec<bool> {
+/// 組む文字列の 1 字が、本文の何から来たか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CharSource {
+    /// 本文の 1 字を持つ。
+    Plain,
+    /// 本文の 1 字が 2 字以上に増えた（ß は SS）ときの、2 つ目より後。
+    Grown,
+    /// 本文の字を持たない（足した空白、平文に数えない改行とタブ）。
+    Added,
+}
+
+/// 組む文字列の字の出どころ。`no_pos` は足した空白の番号（小さい方から）。
+fn plain_flags(text: &str, no_pos: &[usize]) -> Vec<CharSource> {
     let mut no_pos = no_pos.iter().copied().peekable();
     text.chars()
         .enumerate()
-        .map(|(i, c)| no_pos.next_if_eq(&i).is_none() && !is_dropped_from_plain(c))
+        .map(|(i, c)| {
+            if no_pos.next_if_eq(&i).is_none() && !is_dropped_from_plain(c) {
+                CharSource::Plain
+            } else {
+                CharSource::Added
+            }
+        })
         .collect()
 }
 
-/// 1 字が `count` 字に増える変換の後の `flags`。本文の字は、増えた字のうち最初の 1 字が持つ。
-fn expand_flags(flags: &[bool], counts: impl Iterator<Item = usize>) -> Vec<bool> {
+/// 1 字が `count` 字に増える変換の後の出どころ。本文の字は、増えた字のうち最初の 1 字が持つ。
+fn expand_flags(flags: &[CharSource], counts: impl Iterator<Item = usize>) -> Vec<CharSource> {
     let mut out = Vec::with_capacity(flags.len());
     for (&flag, count) in flags.iter().zip(counts) {
-        out.extend((0..count).map(|k| flag && k == 0));
+        out.extend((0..count).map(|k| match flag {
+            CharSource::Plain if k > 0 => CharSource::Grown,
+            other => other,
+        }));
     }
     out
 }
@@ -1541,9 +1561,9 @@ fn transformed_char_counts<'a>(
 }
 
 /// `items` の本文の字の位置を、組んだ文字列の番号（`base` からの数え）から、本文の位置へ直す。
-/// `flags` は組んだ文字列の各字が本文の字を持つか。
-fn to_plain_positions(items: &mut [Item], base: usize, flags: &[bool]) {
-    if flags.iter().all(|&f| f) {
+/// `flags` は組んだ文字列の各字の出どころ。増えた字だけを描く字形は、まとまりの 2 つ目と同じく扱う。
+fn to_plain_positions(items: &mut [Item], base: usize, flags: &[CharSource]) {
+    if flags.iter().all(|&f| f == CharSource::Plain) {
         return;
     }
     // `before[i]` は、`i` 字目より前にある本文の字の数。
@@ -1551,7 +1571,7 @@ fn to_plain_positions(items: &mut [Item], base: usize, flags: &[bool]) {
     let mut count = 0u32;
     before.push(count);
     for &flag in flags {
-        count += u32::from(flag);
+        count += u32::from(flag == CharSource::Plain);
         before.push(count);
     }
     let base = u32::try_from(base).unwrap_or(u32::MAX);
@@ -1561,6 +1581,9 @@ fn to_plain_positions(items: &mut [Item], base: usize, flags: &[bool]) {
             let end = (start + usize::from(g.char_len)).min(flags.len());
             g.char_offset = base.saturating_add(before[start]);
             g.char_len = u16::try_from(before[end] - before[start]).unwrap_or(u16::MAX);
+            if g.char_len == 0 && flags.get(start) == Some(&CharSource::Grown) {
+                g.flags.set_continues_cluster();
+            }
         });
     }
 }
@@ -1583,25 +1606,33 @@ fn keep_within(items: &mut [Item], start: usize, end: usize) {
 ///
 /// まとまり（`ｶﾞ` や `İ` のように、同じ位置から始まる字形の並び）は、最初の字形が範囲を持ち、
 /// 後の字形はまとまりの終わりの位置で長さ 0 にする（間で行やページが分かれても、範囲が前後しない）。
-/// 圏点は、付いている字の範囲を持つ。
+/// 圏点は、付いている字の範囲を置くときに受け取る。まとまりの後の字形だけは、字形が範囲を持たない
+/// ので、ここで圏点に書いておく（装飾は区間で分け合っているので、ほかの字では書き換えない）。
 fn settle_ranges(items: &mut [Item]) {
-    let mut cluster = None;
+    let mut cluster: Option<(u32, u16)> = None;
     for item in items {
         item.for_each_glyph_mut(|g| {
             let (start, len) = (g.char_offset, g.char_len);
-            if let Some(mark) = g.emphasis_mut() {
-                mark.char_offset = start;
-                mark.char_len = len;
-            }
-            if g.annotation || len == 0 {
+            if g.annotation {
                 return;
             }
-            if cluster == Some(start) {
+            // 位置を直すときに印を付けた字形（増えた字）は、直前のまとまりの続き。
+            let grown = len == 0 && g.flags.continues_cluster();
+            let same_start = len > 0 && cluster.is_some_and(|(at, _)| at == start);
+            if !grown && !same_start {
+                if len > 0 {
+                    cluster = Some((start, len));
+                }
+                return;
+            }
+            if same_start {
                 g.char_offset = start.saturating_add(u32::from(len));
                 g.char_len = 0;
                 g.flags.set_continues_cluster();
-            } else {
-                cluster = Some(start);
+            }
+            if let (Some((at, len)), Some(mark)) = (cluster, g.emphasis_mut()) {
+                mark.char_offset = at;
+                mark.char_len = len;
             }
         });
     }
@@ -5507,15 +5538,26 @@ fn chapter_segments(
                         g.char_len = base_len;
                     }
                     let from = items.len();
+                    let drawn_base = apply_text_transform(base, &style);
                     items.push(Item::Ruby {
-                        base: shaper.shape(base, style.font_size, vertical, &run, *char_offset),
+                        base: shaper.shape(
+                            &drawn_base,
+                            style.font_size,
+                            vertical,
+                            &run,
+                            *char_offset,
+                        ),
                         rt: rt_glyphs,
                         left: style.ruby_under,
                         overhang: style.ruby_overhang != RubyOverhang::None,
                         hang: [0.0; 2],
                     });
-                    if base.contains(is_dropped_from_plain) {
-                        let flags = plain_flags(base, &[]);
+                    let changes_length = style.text_transform != crate::css::TextTransform::None;
+                    if changes_length || base.contains(is_dropped_from_plain) {
+                        let mut flags = plain_flags(base, &[]);
+                        if changes_length {
+                            flags = expand_flags(&flags, transformed_char_counts(base, &style));
+                        }
                         to_plain_positions(&mut items[from..], *char_offset, &flags);
                     }
                 }
@@ -6470,6 +6512,25 @@ impl<'a> LineBreaker<'a> {
     }
 }
 
+/// 圏点の字形の表示項目。範囲は付いている字 `base` のもの。
+fn mark_placement(
+    base: &Glyph,
+    mark: &Glyph,
+    x: f32,
+    y: f32,
+    cell_w: f32,
+    cell_h: f32,
+) -> DisplayItem {
+    let mut item = placement(mark, x, y, cell_w, cell_h, false);
+    if let DisplayItem::Glyph(placed) = &mut item {
+        if !base.flags.continues_cluster() {
+            placed.char_offset = base.char_offset;
+            placed.char_len = base.char_len;
+        }
+    }
+    item
+}
+
 fn placement(g: &Glyph, x: f32, y: f32, cell_w: f32, cell_h: f32, rotate: bool) -> DisplayItem {
     DisplayItem::Glyph(GlyphPlacement {
         font_id: FontId(g.font_id),
@@ -6705,8 +6766,14 @@ fn emit_emphasis_vertical(page: &mut Page, g: &Glyph, x_center: f32, y: f32) {
             x_center + g.font_size / 2.0 + 2.0
         };
         let my = y + (g.advance - mark.advance) / 2.0;
-        page.items
-            .push(placement(mark, mx, my, mark.font_size, mark.advance, false));
+        page.items.push(mark_placement(
+            g,
+            mark,
+            mx,
+            my,
+            mark.font_size,
+            mark.advance,
+        ));
     }
 }
 
@@ -6719,8 +6786,14 @@ fn emit_emphasis_horizontal(page: &mut Page, g: &Glyph, x: f32, gy: f32) {
         } else {
             gy - mark.font_size - 1.0
         };
-        page.items
-            .push(placement(mark, mx, my, mark.advance, mark.font_size, false));
+        page.items.push(mark_placement(
+            g,
+            mark,
+            mx,
+            my,
+            mark.advance,
+            mark.font_size,
+        ));
     }
 }
 
@@ -12523,6 +12596,29 @@ mod glyph_tests {
             assert!(!g.emphasis_under());
             assert!(g.link().is_none() && !g.underline() && g.background().is_none());
         }
+    }
+
+    /// 圏点の付いた字も、区間の装飾を分け合ったままにする。
+    #[test]
+    fn marked_glyphs_keep_sharing_their_decoration() {
+        let mut fs = fonts();
+        let mut shaper = Shaper::new(&mut fs);
+        let mut style = plain_style();
+        style.emphasis = true;
+        let mut items: Vec<Item> = shaper
+            .shape("abc", 20.0, false, &style, 0)
+            .into_iter()
+            .map(Item::Glyph)
+            .collect();
+        settle_ranges(&mut items);
+        let decos: Vec<_> = items
+            .iter()
+            .map(|item| match item {
+                Item::Glyph(g) => g.deco.clone().unwrap(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert!(decos.windows(2).all(|w| Arc::ptr_eq(&w[0], &w[1])));
     }
 
     /// 字形の位置を `u32`・`u16` で持つが、表示項目に出る値は以前と同じく
