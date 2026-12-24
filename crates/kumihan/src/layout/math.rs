@@ -108,15 +108,20 @@ fn parse_math_elems(markup: &str) -> Option<MathElem> {
         text: String::new(),
         attrs: Vec::new(),
     }];
-    let mut rest = markup;
-    while let Some(lt) = rest.find('<') {
-        let (text, tail) = rest.split_at(lt);
+    // 本文と同じ区切り方で読む。
+    let mut lexer = crate::html::Lexer::new(markup);
+    while let Some(lexeme) = lexer.next_lexeme() {
         if let Some(top) = stack.last_mut() {
-            top.text.push_str(&crate::html::decode_entities(text));
+            top.text
+                .push_str(&crate::html::decode_entities(lexeme.text));
+            if let Some(literal) = lexer.literal(&lexeme) {
+                top.text.push_str(literal);
+                continue;
+            }
         }
-        let Some(gt) = tail.find('>') else { break };
-        let tag = &tail[1..gt];
-        rest = &tail[gt + 1..];
+        let Some(tag) = lexer.body(&lexeme) else {
+            break;
+        };
         let closing = tag.starts_with('/');
         let self_closing = tag.ends_with('/');
         let name = crate::html::tag_local_name(tag);
@@ -800,4 +805,20 @@ pub(super) fn math_item(
         sideways,
         color: style.color,
     })
+}
+
+#[cfg(test)]
+mod reading_tests {
+    use super::*;
+
+    /// 式の組版の読みも、本文と同じ区切り方で読む。
+    #[test]
+    fn attribute_values_cdata_and_a_lone_less_than_are_read_as_in_the_body() {
+        let root = parse_math_elems(
+            "<math><mi title=\"a>b\">x</mi><mo><![CDATA[<]]></mo><mn>1<2</mn></math>",
+        )
+        .expect("a math tree");
+        let texts: Vec<&str> = root.children.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["x", "<", "1<2"]);
+    }
 }

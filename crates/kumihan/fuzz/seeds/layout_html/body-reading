@@ -1,0 +1,3 @@
+0<html><head><style>p::after{content:"<p>"}</style><script><![CDATA[a</script>]]></script></head><body><p title="a>b" alt='<x>'>a<br></br>b<br> </br><ruby>漢<rt>か<br/>ん</rt></ruby></p>
+<p><![CDATA[a<b]]>1 < 2<math><mi title=">"><![CDATA[x<y]]></mi></math></p><script>if (a < b) {}</script>
+<p title="c>d</p><p class=" e"><![CDATA[f</p><p>g <h

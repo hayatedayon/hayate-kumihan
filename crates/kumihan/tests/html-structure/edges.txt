@@ -14,7 +14,7 @@ crafted 11	blocks=1 path_total=2 plain=644383116220033818 anchors=0 anchors_hash
 crafted 12	blocks=2 path_total=5 plain=16554864001261364848 anchors=0 anchors_hash=a8c7f832281a39c5 tails_hash=d8b5d64ac4552694 inline_tails_hash=6902d1c45e2ba74c
 crafted 13	blocks=2 path_total=5 plain=16554864001261364848 anchors=0 anchors_hash=a8c7f832281a39c5 tails_hash=d8b5d64ac4552694 inline_tails_hash=6902d1c45e2ba74c
 crafted 14	blocks=1 path_total=2 plain=14695981039346656037 anchors=0 anchors_hash=a8c7f832281a39c5 tails_hash=caff2cf539511392 inline_tails_hash=cbf29ce484222325
-crafted 15	blocks=1 path_total=2 plain=15224269327974806474 anchors=0 anchors_hash=a8c7f832281a39c5 tails_hash=caff2cf539511392 inline_tails_hash=9010ec75e9ec1da2
+crafted 15	blocks=1 path_total=2 plain=12638216887369603693 anchors=0 anchors_hash=a8c7f832281a39c5 tails_hash=caff2cf539511392 inline_tails_hash=49871762f4423481
 crafted 16	blocks=1 path_total=2 plain=14695981039346656037 anchors=0 anchors_hash=a8c7f832281a39c5 tails_hash=caff2cf539511392 inline_tails_hash=cbf29ce484222325
 crafted 17	blocks=1 path_total=2 plain=12638190499090526629 anchors=0 anchors_hash=a8c7f832281a39c5 tails_hash=caff2cf539511392 inline_tails_hash=105ffc56b1534087
 crafted 18	blocks=1 path_total=2 plain=12638187200555641996 anchors=0 anchors_hash=a8c7f832281a39c5 tails_hash=caff2cf539511392 inline_tails_hash=105ffc56b1534087

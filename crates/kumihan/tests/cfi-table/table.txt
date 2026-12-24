@@ -1174,14 +1174,12 @@ resolve	epubcfi(/6/2!/2)	0
 resolve	epubcfi(/6/2!/4/2/2/2/1:0)	0
 
 ## br-close-tag
-note	今の値: 位置を CFI にして戻すと、本文の位置から外れる
 html	<html><head><title>t</title></head><body><p>一<br></br>二</p></body></html>
-plain	4	一\n\n二
+plain	3	一\n二
 0	epubcfi(/6/2!/4/2/1:0)	0
 1	epubcfi(/6/2!/4/2/1:1)	1
 2	epubcfi(/6/2!/4/2/3:0)	2
 3	epubcfi(/6/2!/4/2/3:1)	3
-4	epubcfi(/6/2!/4/2/3:1)	3
 resolve	epubcfi(/6/2!/4)	0
 resolve	epubcfi(/6/2!/4/2)	0
 resolve	epubcfi(/6/2!/4/4)	3
@@ -1199,13 +1197,11 @@ resolve	epubcfi(/6/2!/2)	0
 resolve	epubcfi(/6/2!/4/2/2/2/1:0)	2
 
 ## br-in-rt
-note	今の値: 位置を CFI にして戻すと、本文の位置から外れる
 html	<html><head><title>t</title></head><body><p><ruby>漢<rt>か<br/>ん</rt></ruby>字</p></body></html>
-plain	3	\n漢字
+plain	2	漢字
 0	epubcfi(/6/2!/4/2/2/1:0)	0
 1	epubcfi(/6/2!/4/2/3:0)	1
 2	epubcfi(/6/2!/4/2/3:1)	2
-3	epubcfi(/6/2!/4/2/3:1)	2
 resolve	epubcfi(/6/2!/4)	0
 resolve	epubcfi(/6/2!/4/2)	0
 resolve	epubcfi(/6/2!/4/4)	2
@@ -1223,14 +1219,16 @@ resolve	epubcfi(/6/2!/2)	0
 resolve	epubcfi(/6/2!/4/2/2/2/1:0)	1
 
 ## cdata
-note	今の値: 位置を CFI にして戻すと、本文の位置から外れる
 html	<html><head><title>t</title></head><body><p>前<![CDATA[a<b]]>後</p><p>次</p></body></html>
-plain	4	前後\n次
+plain	7	前a<b後\n次
 0	epubcfi(/6/2!/4/2/1:0)	0
 1	epubcfi(/6/2!/4/2/1:1)	1
 2	epubcfi(/6/2!/4/2/1:2)	2
 3	epubcfi(/6/2!/4/2/1:3)	3
 4	epubcfi(/6/2!/4/2/1:4)	4
+5	epubcfi(/6/2!/4/2/1:5)	5
+6	epubcfi(/6/2!/4/4/1:0)	6
+7	epubcfi(/6/2!/4/4/1:1)	7
 resolve	epubcfi(/6/2!/4)	0
 resolve	epubcfi(/6/2!/4/2)	0
 resolve	epubcfi(/6/2!/4/4)	6
@@ -1248,20 +1246,13 @@ resolve	epubcfi(/6/2!/2)	0
 resolve	epubcfi(/6/2!/4/2/2/2/1:0)	6
 
 ## attr-gt
-note	今の値: 位置を CFI にして戻すと、本文の位置から外れる
 html	<html><head><title>t</title></head><body><p title=\"a>b\">本文<span title=\"c>d\">続</span>後</p></body></html>
-plain	10	b\">本文d\">続後
+plain	4	本文続後
 0	epubcfi(/6/2!/4/2/1:0)	0
 1	epubcfi(/6/2!/4/2/1:1)	1
 2	epubcfi(/6/2!/4/2/2/1:0)	2
 3	epubcfi(/6/2!/4/2/3:0)	3
 4	epubcfi(/6/2!/4/2/3:1)	4
-5	epubcfi(/6/2!/4/2/3:1)	4
-6	epubcfi(/6/2!/4/2/3:1)	4
-7	epubcfi(/6/2!/4/2/3:1)	4
-8	epubcfi(/6/2!/4/2/3:1)	4
-9	epubcfi(/6/2!/4/2/3:1)	4
-10	epubcfi(/6/2!/4/2/3:1)	4
 resolve	epubcfi(/6/2!/4)	0
 resolve	epubcfi(/6/2!/4/2)	0
 resolve	epubcfi(/6/2!/4/4)	4
@@ -2788,14 +2779,10 @@ resolve	epubcfi(/6/2!/2)	0
 resolve	epubcfi(/6/2!/4/2/2/2/1:0)	2
 
 ## attr-gt-and-comment
-note	今の値: 位置を CFI にして戻すと、本文の位置から外れる（属性値の `>` の後のコメント）
 html	<html><head><title>t</title></head><body><p title=\"a>b\"><!-- c -->x</p></body></html>
-plain	4	b\">x
+plain	1	x
 0	epubcfi(/6/2!/4/2/1:0)	0
 1	epubcfi(/6/2!/4/2/1:1)	1
-2	epubcfi(/6/2!/4/2/1:1)	1
-3	epubcfi(/6/2!/4/2/1:1)	1
-4	epubcfi(/6/2!/4/2/1:1)	1
 resolve	epubcfi(/6/2!/4)	0
 resolve	epubcfi(/6/2!/4/2)	0
 resolve	epubcfi(/6/2!/4/4)	1
@@ -2864,55 +2851,81 @@ resolve	epubcfi(/6/2!/4/2/2/2/1:0)	0
 ## unclosed-quote
 html	<html><head><title>t</title></head><body><p title=\"a>b</p><p>次</p></body></html>
 plain	3	b\n次
-0	epubcfi(/6/2!/4/1:0)	0
-1	epubcfi(/6/2!/4/1:1)	1
-2	epubcfi(/6/2!/4/1:2)	2
-3	epubcfi(/6/2!/4/1:3)	3
+0	epubcfi(/6/2!/4/2/1:0)	0
+1	epubcfi(/6/2!/4/2/1:1)	1
+2	epubcfi(/6/2!/4/4/1:0)	2
+3	epubcfi(/6/2!/4/4/1:1)	3
 resolve	epubcfi(/6/2!/4)	0
-resolve	epubcfi(/6/2!/4/2)	39
-resolve	epubcfi(/6/2!/4/4)	39
-resolve	epubcfi(/6/2!/4/2/1:0)	39
-resolve	epubcfi(/6/2!/4/2/1:1)	39
-resolve	epubcfi(/6/2!/4/2/2)	39
-resolve	epubcfi(/6/2!/4/2/2/1:0)	39
-resolve	epubcfi(/6/2!/4/2/3:0)	39
-resolve	epubcfi(/6/2!/4/2/4/1:0)	39
-resolve	epubcfi(/6/2!/4/4/2)	39
-resolve	epubcfi(/6/2!/4/6/1:0)	39
-resolve	epubcfi(/6/2!/4/8)	39
-resolve	epubcfi(/6/2!/4/100)	39
+resolve	epubcfi(/6/2!/4/2)	0
+resolve	epubcfi(/6/2!/4/4)	2
+resolve	epubcfi(/6/2!/4/2/1:0)	0
+resolve	epubcfi(/6/2!/4/2/1:1)	1
+resolve	epubcfi(/6/2!/4/2/2)	2
+resolve	epubcfi(/6/2!/4/2/2/1:0)	2
+resolve	epubcfi(/6/2!/4/2/3:0)	2
+resolve	epubcfi(/6/2!/4/2/4/1:0)	2
+resolve	epubcfi(/6/2!/4/4/2)	3
+resolve	epubcfi(/6/2!/4/6/1:0)	3
+resolve	epubcfi(/6/2!/4/8)	3
+resolve	epubcfi(/6/2!/4/100)	3
 resolve	epubcfi(/6/2!/2)	0
-resolve	epubcfi(/6/2!/4/2/2/2/1:0)	39
+resolve	epubcfi(/6/2!/4/2/2/2/1:0)	2
 
 ## unclosed-single-quote
 html	<html><head><title>t</title></head><body><p title=\'x>y</p>z<p>次</p></body></html>
 plain	5	y\nz\n次
-0	epubcfi(/6/2!/4/1:0)	0
-1	epubcfi(/6/2!/4/1:1)	1
-2	epubcfi(/6/2!/4/1:2)	2
-3	epubcfi(/6/2!/4/1:3)	3
-4	epubcfi(/6/2!/4/1:4)	4
-5	epubcfi(/6/2!/4/1:5)	5
+0	epubcfi(/6/2!/4/2/1:0)	0
+1	epubcfi(/6/2!/4/2/1:1)	1
+2	epubcfi(/6/2!/4/3:0)	2
+3	epubcfi(/6/2!/4/3:1)	3
+4	epubcfi(/6/2!/4/4/1:0)	4
+5	epubcfi(/6/2!/4/4/1:1)	5
 resolve	epubcfi(/6/2!/4)	0
-resolve	epubcfi(/6/2!/4/2)	40
-resolve	epubcfi(/6/2!/4/4)	40
-resolve	epubcfi(/6/2!/4/2/1:0)	40
-resolve	epubcfi(/6/2!/4/2/1:1)	40
-resolve	epubcfi(/6/2!/4/2/2)	40
-resolve	epubcfi(/6/2!/4/2/2/1:0)	40
-resolve	epubcfi(/6/2!/4/2/3:0)	40
-resolve	epubcfi(/6/2!/4/2/4/1:0)	40
-resolve	epubcfi(/6/2!/4/4/2)	40
-resolve	epubcfi(/6/2!/4/6/1:0)	40
-resolve	epubcfi(/6/2!/4/8)	40
-resolve	epubcfi(/6/2!/4/100)	40
+resolve	epubcfi(/6/2!/4/2)	0
+resolve	epubcfi(/6/2!/4/4)	4
+resolve	epubcfi(/6/2!/4/2/1:0)	0
+resolve	epubcfi(/6/2!/4/2/1:1)	1
+resolve	epubcfi(/6/2!/4/2/2)	2
+resolve	epubcfi(/6/2!/4/2/2/1:0)	2
+resolve	epubcfi(/6/2!/4/2/3:0)	2
+resolve	epubcfi(/6/2!/4/2/4/1:0)	2
+resolve	epubcfi(/6/2!/4/4/2)	5
+resolve	epubcfi(/6/2!/4/6/1:0)	5
+resolve	epubcfi(/6/2!/4/8)	5
+resolve	epubcfi(/6/2!/4/100)	5
 resolve	epubcfi(/6/2!/2)	0
-resolve	epubcfi(/6/2!/4/2/2/2/1:0)	40
+resolve	epubcfi(/6/2!/4/2/2/2/1:0)	2
 
-## script-comment-start
-html	<html><head><title>t</title></head><body><script>var a = \"<!--\";</script><p>x</p></body></html>
-plain	0	
+## unclosed-quote-comment
+note	今の値: 位置を CFI にして戻すと、本文の位置から外れる（閉じない引用符の中のコメント）
+html	<html><head><title>t</title></head><body><p t=\"x>本文<!-- c -->続き\"です>後</p><p>次</p></body></html>
+plain	3	後\n次
+0	epubcfi(/6/2!/4/2/1:0)	0
+1	epubcfi(/6/2!/4/2/1:1)	1
+2	epubcfi(/6/2!/4/2/1:2)	2
+3	epubcfi(/6/2!/4/2/1:3)	3
+resolve	epubcfi(/6/2!/4)	0
+resolve	epubcfi(/6/2!/4/2)	0
+resolve	epubcfi(/6/2!/4/4)	10
+resolve	epubcfi(/6/2!/4/2/1:0)	0
+resolve	epubcfi(/6/2!/4/2/1:1)	1
+resolve	epubcfi(/6/2!/4/2/2)	10
+resolve	epubcfi(/6/2!/4/2/2/1:0)	10
+resolve	epubcfi(/6/2!/4/2/3:0)	10
+resolve	epubcfi(/6/2!/4/2/4/1:0)	10
+resolve	epubcfi(/6/2!/4/4/2)	11
+resolve	epubcfi(/6/2!/4/6/1:0)	11
+resolve	epubcfi(/6/2!/4/8)	11
+resolve	epubcfi(/6/2!/4/100)	11
+resolve	epubcfi(/6/2!/2)	0
+resolve	epubcfi(/6/2!/4/2/2/2/1:0)	10
+
+## unclosed-quote-at-end
+note	今の値: 閉じない引用符が `</body>` を飲み、どの位置の CFI も章の根になる
+html	<html><head><title>t</title></head><body><p>前</p><p class=\"</body></html>
+plain	1	前
 0	epubcfi(/6/2!)	0
+1	epubcfi(/6/2!)	0
 resolve	epubcfi(/6/2!/4)	0
 resolve	epubcfi(/6/2!/4/2)	0
 resolve	epubcfi(/6/2!/4/4)	0
@@ -2926,14 +2939,120 @@ resolve	epubcfi(/6/2!/4/4/2)	0
 resolve	epubcfi(/6/2!/4/6/1:0)	0
 resolve	epubcfi(/6/2!/4/8)	0
 resolve	epubcfi(/6/2!/4/100)	0
+resolve	epubcfi(/6/2!/2)	0
+resolve	epubcfi(/6/2!/4/2/2/2/1:0)	0
+
+## script-comment-start
+html	<html><head><title>t</title></head><body><script>var a = \"<!--\";</script><p>x</p></body></html>
+plain	1	x
+0	epubcfi(/6/2!/4/4/1:0)	0
+1	epubcfi(/6/2!/4/4/1:1)	1
+resolve	epubcfi(/6/2!/4)	0
+resolve	epubcfi(/6/2!/4/2)	0
+resolve	epubcfi(/6/2!/4/4)	0
+resolve	epubcfi(/6/2!/4/2/1:0)	0
+resolve	epubcfi(/6/2!/4/2/1:1)	0
+resolve	epubcfi(/6/2!/4/2/2)	0
+resolve	epubcfi(/6/2!/4/2/2/1:0)	0
+resolve	epubcfi(/6/2!/4/2/3:0)	0
+resolve	epubcfi(/6/2!/4/2/4/1:0)	0
+resolve	epubcfi(/6/2!/4/4/2)	1
+resolve	epubcfi(/6/2!/4/6/1:0)	1
+resolve	epubcfi(/6/2!/4/8)	1
+resolve	epubcfi(/6/2!/4/100)	1
 resolve	epubcfi(/6/2!/2)	0
 resolve	epubcfi(/6/2!/4/2/2/2/1:0)	0
 
 ## script-with-lt
-note	今の値: `script` の中の `<` から後ろが、本文にも CFI にも入らない
 html	<html><head><title>t</title></head><body><script>if (a < b) {}</script><p>後</p><p>末</p></body></html>
-plain	0	
-0	epubcfi(/6/2!/8/2/1:0)	0
+plain	3	後\n末
+0	epubcfi(/6/2!/4/4/1:0)	0
+1	epubcfi(/6/2!/4/4/1:1)	1
+2	epubcfi(/6/2!/4/6/1:0)	2
+3	epubcfi(/6/2!/4/6/1:1)	3
+resolve	epubcfi(/6/2!/4)	0
+resolve	epubcfi(/6/2!/4/2)	0
+resolve	epubcfi(/6/2!/4/4)	0
+resolve	epubcfi(/6/2!/4/2/1:0)	0
+resolve	epubcfi(/6/2!/4/2/1:1)	0
+resolve	epubcfi(/6/2!/4/2/2)	0
+resolve	epubcfi(/6/2!/4/2/2/1:0)	0
+resolve	epubcfi(/6/2!/4/2/3:0)	0
+resolve	epubcfi(/6/2!/4/2/4/1:0)	0
+resolve	epubcfi(/6/2!/4/4/2)	2
+resolve	epubcfi(/6/2!/4/6/1:0)	2
+resolve	epubcfi(/6/2!/4/8)	3
+resolve	epubcfi(/6/2!/4/100)	3
+resolve	epubcfi(/6/2!/2)	0
+resolve	epubcfi(/6/2!/4/2/2/2/1:0)	0
+
+## lone-lt
+html	<html><head><title>t</title></head><body><p>a < b</p><p>1<2 <漢></p></body></html>
+plain	13	a < b\n1<2 <漢>
+0	epubcfi(/6/2!/4/2/1:0)	0
+1	epubcfi(/6/2!/4/2/1:1)	1
+2	epubcfi(/6/2!/4/2/1:2)	2
+3	epubcfi(/6/2!/4/2/1:3)	3
+4	epubcfi(/6/2!/4/2/1:4)	4
+5	epubcfi(/6/2!/4/2/1:5)	5
+6	epubcfi(/6/2!/4/4/1:0)	6
+7	epubcfi(/6/2!/4/4/1:1)	7
+8	epubcfi(/6/2!/4/4/1:2)	8
+9	epubcfi(/6/2!/4/4/1:3)	9
+10	epubcfi(/6/2!/4/4/1:4)	10
+11	epubcfi(/6/2!/4/4/1:5)	11
+12	epubcfi(/6/2!/4/4/1:6)	12
+13	epubcfi(/6/2!/4/4/1:7)	13
+resolve	epubcfi(/6/2!/4)	0
+resolve	epubcfi(/6/2!/4/2)	0
+resolve	epubcfi(/6/2!/4/4)	6
+resolve	epubcfi(/6/2!/4/2/1:0)	0
+resolve	epubcfi(/6/2!/4/2/1:1)	1
+resolve	epubcfi(/6/2!/4/2/2)	6
+resolve	epubcfi(/6/2!/4/2/2/1:0)	6
+resolve	epubcfi(/6/2!/4/2/3:0)	6
+resolve	epubcfi(/6/2!/4/2/4/1:0)	6
+resolve	epubcfi(/6/2!/4/4/2)	13
+resolve	epubcfi(/6/2!/4/6/1:0)	13
+resolve	epubcfi(/6/2!/4/8)	13
+resolve	epubcfi(/6/2!/4/100)	13
+resolve	epubcfi(/6/2!/2)	0
+resolve	epubcfi(/6/2!/4/2/2/2/1:0)	6
+
+## lone-lt-tail
+note	今の値: 閉じない要素が親の兄弟になる。数えるための木を作り直すと変わる
+html	<html><head><title>t</title></head><body><p>前</p><p>a < b</body></html>
+plain	7	前\na < b
+0	epubcfi(/6/2!/4/2/1:0)	0
+1	epubcfi(/6/2!/4/2/1:1)	1
+2	epubcfi(/6/2!/6/1:0)	2
+3	epubcfi(/6/2!/6/1:1)	3
+4	epubcfi(/6/2!/6/1:2)	4
+5	epubcfi(/6/2!/6/1:3)	5
+6	epubcfi(/6/2!/6/1:4)	6
+7	epubcfi(/6/2!/6/1:5)	7
+resolve	epubcfi(/6/2!/4)	0
+resolve	epubcfi(/6/2!/4/2)	0
+resolve	epubcfi(/6/2!/4/4)	2
+resolve	epubcfi(/6/2!/4/2/1:0)	0
+resolve	epubcfi(/6/2!/4/2/1:1)	1
+resolve	epubcfi(/6/2!/4/2/2)	2
+resolve	epubcfi(/6/2!/4/2/2/1:0)	2
+resolve	epubcfi(/6/2!/4/2/3:0)	2
+resolve	epubcfi(/6/2!/4/2/4/1:0)	2
+resolve	epubcfi(/6/2!/4/4/2)	2
+resolve	epubcfi(/6/2!/4/6/1:0)	2
+resolve	epubcfi(/6/2!/4/8)	2
+resolve	epubcfi(/6/2!/4/100)	2
+resolve	epubcfi(/6/2!/2)	0
+resolve	epubcfi(/6/2!/4/2/2/2/1:0)	2
+
+## unclosed-cdata
+note	今の値: 閉じない要素が親の兄弟になる。数えるための木を作り直すと変わる
+html	<html><head><title>t</title></head><body><p><![CDATA[abc</p><p>次</p></body></html>
+plain	1	次
+0	epubcfi(/6/2!/6/2/1:0)	0
+1	epubcfi(/6/2!/6/2/1:1)	1
 resolve	epubcfi(/6/2!/4)	0
 resolve	epubcfi(/6/2!/4/2)	0
 resolve	epubcfi(/6/2!/4/4)	0
@@ -2949,6 +3068,55 @@ resolve	epubcfi(/6/2!/4/8)	0
 resolve	epubcfi(/6/2!/4/100)	0
 resolve	epubcfi(/6/2!/2)	0
 resolve	epubcfi(/6/2!/4/2/2/2/1:0)	0
+
+## attr-lt-gt
+html	<html><head><title>t</title></head><body><p title=\"a<b>c\">本文</p></body></html>
+plain	2	本文
+0	epubcfi(/6/2!/4/2/1:0)	0
+1	epubcfi(/6/2!/4/2/1:1)	1
+2	epubcfi(/6/2!/4/2/1:2)	2
+resolve	epubcfi(/6/2!/4)	0
+resolve	epubcfi(/6/2!/4/2)	0
+resolve	epubcfi(/6/2!/4/4)	2
+resolve	epubcfi(/6/2!/4/2/1:0)	0
+resolve	epubcfi(/6/2!/4/2/1:1)	1
+resolve	epubcfi(/6/2!/4/2/2)	2
+resolve	epubcfi(/6/2!/4/2/2/1:0)	2
+resolve	epubcfi(/6/2!/4/2/3:0)	2
+resolve	epubcfi(/6/2!/4/2/4/1:0)	2
+resolve	epubcfi(/6/2!/4/4/2)	2
+resolve	epubcfi(/6/2!/4/6/1:0)	2
+resolve	epubcfi(/6/2!/4/8)	2
+resolve	epubcfi(/6/2!/4/100)	2
+resolve	epubcfi(/6/2!/2)	0
+resolve	epubcfi(/6/2!/4/2/2/2/1:0)	2
+
+## br-blank-close-tag
+note	今の値: `</br>` の改行が CFI の木に無く、後ろの字が 1 字ずれる
+html	<html><head><title>t</title></head><body><p>一<br>\n </br>二</br>三</p></body></html>
+plain	6	一\n 二\n三
+0	epubcfi(/6/2!/4/2/1:0)	0
+1	epubcfi(/6/2!/4/2/1:1)	1
+2	epubcfi(/6/2!/4/2/3:0)	2
+3	epubcfi(/6/2!/4/2/3:2)	3
+4	epubcfi(/6/2!/4/2/3:3)	4
+5	epubcfi(/6/2!/4/2/3:4)	5
+6	epubcfi(/6/2!/4/2/3:4)	5
+resolve	epubcfi(/6/2!/4)	0
+resolve	epubcfi(/6/2!/4/2)	0
+resolve	epubcfi(/6/2!/4/4)	5
+resolve	epubcfi(/6/2!/4/2/1:0)	0
+resolve	epubcfi(/6/2!/4/2/1:1)	1
+resolve	epubcfi(/6/2!/4/2/2)	1
+resolve	epubcfi(/6/2!/4/2/2/1:0)	2
+resolve	epubcfi(/6/2!/4/2/3:0)	2
+resolve	epubcfi(/6/2!/4/2/4/1:0)	5
+resolve	epubcfi(/6/2!/4/4/2)	5
+resolve	epubcfi(/6/2!/4/6/1:0)	5
+resolve	epubcfi(/6/2!/4/8)	5
+resolve	epubcfi(/6/2!/4/100)	5
+resolve	epubcfi(/6/2!/2)	0
+resolve	epubcfi(/6/2!/4/2/2/2/1:0)	2
 
 ## style-block
 html	<html><head><title>t</title></head><body><style>p { color: red }</style><p>本文</p></body></html>

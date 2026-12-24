@@ -5994,6 +5994,12 @@ mod fuzz_tests {
                 b"<html><head><title>t</title><style>p{color:red}</style></head><body><h1>x</h1><p>body</p></body></html>".to_vec(),
             ),
             (
+                // 本文の区切り方の境目（`</br>`、読みの中の改行、CDATA、引用符の中の `>`・`<`、
+                // `script` の中の `<`、字の `<`、閉じない引用符と CDATA）。
+                "html",
+                include_bytes!("../fuzz/seeds/layout_html/body-reading")[1..].to_vec(),
+            ),
+            (
                 // 入れ子の深さが上限（16 段）を超える `:not(`・`:has(`。
                 "html",
                 format!(

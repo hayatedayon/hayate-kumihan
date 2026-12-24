@@ -24,7 +24,7 @@
 //! return `None`; CFIs are untrusted input like the book itself.
 
 use crate::book::{Book, Chapter};
-use crate::html::{decode_entities, BLOCK_TAGS};
+use crate::html::{decode_entities, Lexer, BLOCK_TAGS};
 use crate::location::{BookPosition, CharOffset, TextRange};
 
 /// A range between two positions (marker / selection span).
@@ -663,26 +663,6 @@ fn parse_attrs(tag: &str) -> Vec<(String, String)> {
     attrs
 }
 
-fn find_tag_end(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut quote: Option<u8> = None;
-    for (i, &b) in bytes.iter().enumerate() {
-        match quote {
-            Some(q) => {
-                if b == q {
-                    quote = None;
-                }
-            }
-            None => match b {
-                b'"' | b'\'' => quote = Some(b),
-                b'>' => return Some(i),
-                _ => {}
-            },
-        }
-    }
-    None
-}
-
 fn push_text(parent: &mut Node, text: String) {
     if text.is_empty() {
         return;
@@ -704,44 +684,29 @@ fn parse_dom(xhtml: &str) -> (Node, bool) {
         alttext: None,
         children: Vec::new(),
     }];
-    let mut rest = xhtml;
+    // 本文と同じ区切り方で読む。
+    let mut lexer = Lexer::new(xhtml);
+    // 読み切らずに止めたときに、字として足す残り。
+    let mut unread = None;
     let mut node_count = 0usize;
     let mut flattened = false;
-    while let Some(lt) = rest.find('<') {
+    while let Some(lexeme) = lexer.next_lexeme() {
         node_count += 1;
         if node_count > MAX_DOM_NODES {
+            unread = Some(&xhtml[lexeme.start - lexeme.text.len()..]);
             break;
         }
-        let (text, tail) = rest.split_at(lt);
-        if !text.is_empty() {
-            if let Some(parent) = stack.last_mut() {
-                push_text(parent, decode_entities(text));
+        if let Some(parent) = stack.last_mut() {
+            push_text(parent, decode_entities(lexeme.text));
+            if let Some(literal) = lexer.literal(&lexeme) {
+                push_text(parent, literal.to_string());
+                continue;
             }
         }
-        if let Some(stripped) = tail.strip_prefix("<!--") {
-            match stripped.find("-->") {
-                Some(end) => {
-                    rest = &stripped[end + 3..];
-                    continue;
-                }
-                None => break,
-            }
-        }
-        if let Some(stripped) = tail.strip_prefix("<![CDATA[") {
-            match stripped.find("]]>") {
-                Some(end) => {
-                    if let Some(parent) = stack.last_mut() {
-                        push_text(parent, stripped[..end].to_string());
-                    }
-                    rest = &stripped[end + 3..];
-                    continue;
-                }
-                None => break,
-            }
-        }
-        let Some(gt) = find_tag_end(tail) else { break };
-        let tag = &tail[1..gt];
-        rest = &tail[gt + 1..];
+        let Some(tag) = lexer.body(&lexeme) else {
+            unread = Some(&xhtml[lexeme.start..]);
+            break;
+        };
         let trimmed = tag.trim();
         if trimmed.starts_with('!') || trimmed.starts_with('?') {
             continue; // doctype / processing instruction
@@ -791,6 +756,7 @@ fn parse_dom(xhtml: &str) -> (Node, bool) {
             parent.children.push(Child::Element(node));
         }
     }
+    let rest = unread.unwrap_or_else(|| lexer.rest());
     if !rest.is_empty() {
         if let Some(parent) = stack.last_mut() {
             push_text(parent, decode_entities(rest));
