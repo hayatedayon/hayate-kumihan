@@ -13,7 +13,7 @@ use std::collections::HashSet;
 
 use super::*;
 
-const CDATA_OPEN: &str = "<![CDATA[";
+pub(super) const CDATA_OPEN: &str = "<![CDATA[";
 const CDATA_CLOSE: &str = "]]>";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

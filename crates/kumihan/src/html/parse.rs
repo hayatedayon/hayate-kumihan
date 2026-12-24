@@ -157,6 +157,39 @@ fn closes_outer_element<'a>(name: &str, outer: impl Iterator<Item = &'a str> + C
         }
 }
 
+/// 下ごしらえした字の `from..to`（戻した字は `text`）の出どころ。除いた所をまたぐ字は、元の章で
+/// 続く範囲ごとに分ける。
+fn text_parts(
+    source_map: &SourceMap,
+    cleaned: &str,
+    from: usize,
+    to: usize,
+    text: &str,
+) -> Vec<Part> {
+    if from == to {
+        return Vec::new();
+    }
+    let mut left = plain_char_count(text);
+    let mut pieces = source_map.pieces(from, to).peekable();
+    let mut parts = Vec::new();
+    while let Some((a, b)) = pieces.next() {
+        let len = if pieces.peek().is_none() {
+            left
+        } else {
+            cleaned
+                .get(a..b)
+                .map_or(0, |s| plain_char_count(&decode_entities(s)).min(left))
+        };
+        left -= len;
+        parts.push(Part {
+            src: a,
+            len,
+            kind: OriginKind::Text,
+        });
+    }
+    parts
+}
+
 /// 開いている `ruby` 1 つ。
 struct OpenRuby {
     base: String,
@@ -168,11 +201,27 @@ struct OpenRuby {
     depth: usize,
     /// `<ruby>` の `<` の位置。
     start: usize,
+    /// まだ行内になっていない字と要素の出どころ。出どころを控える読みだけが使う。
+    sources: Vec<Part>,
 }
 
 /// 開いたままの `ruby` のうち `from` 番目から内側を、外側から順に本文へ出す。
-fn close_ruby(ruby: &mut Vec<OpenRuby>, from: usize, current: &mut Vec<Inline>) {
-    for OpenRuby { base, rt, ctx, .. } in ruby.drain(from..) {
+fn close_ruby(
+    ruby: &mut Vec<OpenRuby>,
+    from: usize,
+    current: &mut Vec<Inline>,
+    block: usize,
+    origins: &mut Origins,
+) {
+    for OpenRuby {
+        base,
+        rt,
+        ctx,
+        mut sources,
+        ..
+    } in ruby.drain(from..)
+    {
+        origins.append(block, current.len(), &mut sources);
         if !rt.is_empty() {
             current.push(Inline::Ruby {
                 base,
@@ -195,13 +244,27 @@ pub(crate) fn parse_chapter_inner(
     chapter_href: &str,
     opts: ParseChapterOpts,
 ) -> ParsedChapter {
+    parse_chapter_traced(xhtml, chapter_href, opts, None)
+}
+
+/// [`parse_chapter_inner`] と同じ読み。`trace` があれば、本文の字の出どころを本文の順に入れる。
+pub(crate) fn parse_chapter_traced(
+    xhtml: &str,
+    chapter_href: &str,
+    opts: ParseChapterOpts,
+    trace: Option<&mut Vec<OriginRun>>,
+) -> ParsedChapter {
     #[cfg(test)]
     fault::check("content");
     // epub:switch branch selection, epub:trigger and
     // <template> removal happen before both passes so their
     // element sequences stay aligned.
-    let cleaned = prepare(xhtml);
+    let (cleaned, source_map) = match trace {
+        Some(_) => prepare_mapped(xhtml),
+        None => (prepare(xhtml), SourceMap::default()),
+    };
     let xhtml: &str = &cleaned;
+    let mut origins = Origins::new(trace.is_some());
     let mut blocks: Vec<Block> = Vec::new();
     // <picture><source srcset> candidate for the next <img>.
     let mut picture_source: Option<String> = None;
@@ -349,6 +412,19 @@ pub(crate) fn parse_chapter_inner(
                     text = without_leading_newline(text);
                 }
                 after_pre_start &= text.is_empty() && literal.is_empty();
+                if origins.is_on() {
+                    let from = lexeme.start - lexeme.text.len();
+                    for part in text_parts(&source_map, xhtml, from, lexeme.start, &text) {
+                        origins.wait(part);
+                    }
+                    if !literal.is_empty() {
+                        origins.wait(Part {
+                            src: lexeme.start + super::lex::CDATA_OPEN.len(),
+                            len: plain_char_count(literal),
+                            kind: OriginKind::Text,
+                        });
+                    }
+                }
                 pending.push_str(&text);
                 pending.push_str(literal);
             }
@@ -363,6 +439,12 @@ pub(crate) fn parse_chapter_inner(
             if after_pre {
                 text = without_leading_newline(text);
             }
+            let mut sources = if origins.is_on() {
+                let from = lexeme.start - lexeme.text.len();
+                origins.take_waiting(text_parts(&source_map, xhtml, from, lexeme.start, &text))
+            } else {
+                Vec::new()
+            };
             if !pending.is_empty() {
                 pending.push_str(&text);
                 text = std::mem::take(&mut pending);
@@ -373,8 +455,10 @@ pub(crate) fn parse_chapter_inner(
                         open.rt.push_str(&text);
                     } else {
                         open.base.push_str(&text);
+                        open.sources.append(&mut sources);
                     }
                 } else {
+                    origins.append(blocks.len(), current.len(), &mut sources);
                     current.push(Inline::Text {
                         text,
                         ctx: context(&elems, &stack, chapter_href),
@@ -478,7 +562,7 @@ pub(crate) fn parse_chapter_inner(
                         ruby_ends.has_end(outermost.start)
                     })
                 {
-                    close_ruby(&mut ruby, 0, &mut current);
+                    close_ruby(&mut ruby, 0, &mut current, blocks.len(), &mut origins);
                     parts = RubyParts::default();
                 }
             } else {
@@ -544,6 +628,15 @@ pub(crate) fn parse_chapter_inner(
                 let markup = &xhtml[lexeme.start..end];
                 lexer.seek(end);
                 let text = mathml_to_text(markup);
+                origins.push(
+                    blocks.len(),
+                    current.len(),
+                    Part {
+                        src: lexeme.start,
+                        len: plain_char_count(&text),
+                        kind: OriginKind::Added,
+                    },
+                );
                 if !text.is_empty() {
                     let ctx = context(&elems, &stack, chapter_href);
                     if tag_attr(tag, "alttext").is_some_and(|a| !a.trim().is_empty()) {
@@ -577,6 +670,7 @@ pub(crate) fn parse_chapter_inner(
             let spans = foreign.get_or_init(|| foreign_close_tags(xhtml));
             if let Some(end) = spans.end_at(CloseTags::SVG, lexeme.start) {
                 lexer.seek(end);
+                origins.push(blocks.len(), current.len(), Part::anchor(lexeme.start));
                 if end - lexeme.start > 8 * 1024 * 1024 {
                     // Oversized inline SVG: skip it entirely
                     // (decode_svg enforces the same cap).
@@ -656,7 +750,7 @@ pub(crate) fn parse_chapter_inner(
                     for _ in from..ruby.len() {
                         parts.see("ruby", true, false);
                     }
-                    close_ruby(&mut ruby, from, &mut current);
+                    close_ruby(&mut ruby, from, &mut current, blocks.len(), &mut origins);
                 }
                 // `html` and `body` stay: text after `</body>` still has a root and a body.
                 stack.truncate(pos.max(2));
@@ -698,7 +792,15 @@ pub(crate) fn parse_chapter_inner(
             "ruby" => {
                 parts.see(&name, closing, self_closing);
                 if closing {
-                    if let Some(OpenRuby { base, rt, ctx, .. }) = ruby.pop() {
+                    if let Some(OpenRuby {
+                        base,
+                        rt,
+                        ctx,
+                        mut sources,
+                        ..
+                    }) = ruby.pop()
+                    {
+                        origins.append(blocks.len(), current.len(), &mut sources);
                         if rt.is_empty() {
                             current.push(Inline::Text {
                                 text: base,
@@ -715,6 +817,10 @@ pub(crate) fn parse_chapter_inner(
                         }
                     }
                 } else if !self_closing && ruby.len() < MAX_ELEMENT_DEPTH {
+                    // 外側の親の字を先に行内にするときは、その出どころも先に移す。
+                    if let Some(outer) = ruby.last_mut().filter(|r| !r.in_rt) {
+                        origins.append(blocks.len(), current.len(), &mut outer.sources);
+                    }
                     // A ruby opened inside another one: the text the outer
                     // one collected so far stays in front of it, as plain
                     // text, so the reading order is kept and the outer
@@ -738,7 +844,14 @@ pub(crate) fn parse_chapter_inner(
                         ctx: context(&elems, &stack, chapter_href),
                         depth,
                         start: lexeme.start,
+                        sources: if origins.is_on() {
+                            vec![Part::anchor(lexeme.start)]
+                        } else {
+                            Vec::new()
+                        },
                     });
+                } else {
+                    origins.push(blocks.len(), current.len(), Part::anchor(lexeme.start));
                 }
             }
             "rt" | "rp" | "rtc" | "rb" => {
@@ -785,6 +898,7 @@ pub(crate) fn parse_chapter_inner(
             }
             "img" | "image" => {
                 if !closing {
+                    origins.push(blocks.len(), current.len(), Part::anchor(lexeme.start));
                     if let Some(src) = picture_source
                         .take()
                         .or_else(|| tag_attr(tag, "srcset").and_then(|set| srcset_pick(&set)))
@@ -841,6 +955,7 @@ pub(crate) fn parse_chapter_inner(
                                 }
                             };
                         }
+                        origins.push(blocks.len(), current.len(), Part::added(lexeme.start, 1));
                         current.push(Inline::Break {
                             elem: elem_row,
                             char_offset: 0,
@@ -905,6 +1020,7 @@ pub(crate) fn parse_chapter_inner(
                 if opts.build_blocks {
                     ctx.elem = add_row(&mut elems, elem.clone(), ctx.elem);
                 }
+                origins.push(blocks.len(), current.len(), Part::added(lexeme.start, 1));
                 current.push(Inline::Text {
                     text: "\u{200b}".to_string(),
                     ctx,
@@ -921,6 +1037,7 @@ pub(crate) fn parse_chapter_inner(
                 if opts.build_blocks {
                     ctx.elem = add_row(&mut elems, elem.clone(), ctx.elem);
                 }
+                origins.push(blocks.len(), current.len(), Part::added(lexeme.start, 1));
                 current.push(Inline::Text {
                     text: if closing { "」" } else { "「" }.to_string(),
                     ctx,
@@ -967,6 +1084,11 @@ pub(crate) fn parse_chapter_inner(
                             if opts.build_blocks {
                                 ctx.elem = add_row(&mut elems, elem.clone(), ctx.elem);
                             }
+                            origins.push(
+                                blocks.len(),
+                                current.len(),
+                                Part::added(lexeme.start, plain_char_count(&value)),
+                            );
                             current.push(Inline::Text {
                                 text: value.into_owned(),
                                 ctx,
@@ -992,6 +1114,7 @@ pub(crate) fn parse_chapter_inner(
                         None => add_row(&mut elems, elem.clone(), ctx.elem),
                     };
                 }
+                origins.push(blocks.len(), current.len(), Part::added(lexeme.start, 1));
                 current.push(Inline::CellEnd {
                     ctx,
                     char_offset: 0,
@@ -1026,14 +1149,23 @@ pub(crate) fn parse_chapter_inner(
         if after_pre_start && pending.is_empty() {
             rest = Cow::Owned(without_leading_newline(rest.into_owned()));
         }
-        pending.push_str(&decode_entities(&rest));
+        let rest = decode_entities(&rest);
+        let mut sources = if origins.is_on() {
+            let from = xhtml.len() - lexer.rest().len();
+            origins.take_waiting(text_parts(&source_map, xhtml, from, xhtml.len(), &rest))
+        } else {
+            Vec::new()
+        };
+        pending.push_str(&rest);
         if let Some(open) = ruby.last_mut() {
             if open.in_rt {
                 open.rt.push_str(&pending);
             } else {
                 open.base.push_str(&pending);
+                open.sources.append(&mut sources);
             }
         } else {
+            origins.append(blocks.len(), current.len(), &mut sources);
             current.push(Inline::Text {
                 text: pending,
                 ctx: context(&elems, &stack, chapter_href),
@@ -1041,7 +1173,7 @@ pub(crate) fn parse_chapter_inner(
             });
         }
     }
-    close_ruby(&mut ruby, 0, &mut current);
+    close_ruby(&mut ruby, 0, &mut current, blocks.len(), &mut origins);
     flush(&mut blocks, &cur_tag, &cur_class, cur_elem, &mut current);
 
     // Assign char offsets and build plain text. Blocks without
@@ -1216,6 +1348,14 @@ pub(crate) fn parse_chapter_inner(
     } else {
         Vec::new()
     };
+
+    if let Some(trace) = trace {
+        let counted: Vec<bool> = blocks.iter().map(has_content).collect();
+        *trace = origins.finish(&pos_at, &counted, pos);
+        for run in trace.iter_mut() {
+            run.src = source_map.source(run.src);
+        }
+    }
 
     let headings = heading_offsets(&heading_marks, &blocks, pos);
 

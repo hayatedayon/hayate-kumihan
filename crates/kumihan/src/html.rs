@@ -1,11 +1,19 @@
 //! Chapter markup: XHTML into blocks and inlines.
 
 mod elem;
+// `cfi` が使うまで、テストだけが読む。
+#[allow(dead_code, unused_imports)]
+mod count_tree;
 mod inert;
 mod lex;
 mod media;
 mod model;
 mod nodes;
+// `cfi` が使うまで、テストだけが読む。
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
+mod origins;
+#[cfg(test)]
+mod origins_tests;
 mod parse;
 mod read;
 mod scan;
@@ -17,6 +25,8 @@ mod tag;
 mod time_tests;
 mod tree;
 
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use count_tree::*;
 pub(crate) use elem::*;
 pub(crate) use inert::*;
 #[cfg(test)]
@@ -25,6 +35,7 @@ pub(crate) use lex::{LexemeKind, Lexer, TagEnds};
 pub(crate) use media::*;
 pub use model::*;
 pub(crate) use nodes::*;
+pub(crate) use origins::*;
 pub(crate) use parse::*;
 pub use read::*;
 pub(crate) use scan::*;
