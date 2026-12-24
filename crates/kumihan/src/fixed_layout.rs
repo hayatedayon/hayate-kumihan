@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 
+use crate::book::ReadNotes;
 use crate::book::{Book, FixedLayoutPage};
 use crate::contents::spread_direction_for_book;
 use crate::display::{DisplayItem, ImageHandle, ImageMeta, ImagePlacement, Page, Rect};
@@ -440,7 +441,26 @@ pub fn fixed_layout_spread_page(
 ) -> Page {
     crate::book::guarded(
         || Page::new(viewport_width, viewport_height),
+        || spread_page(book, spread, viewport_width, viewport_height).0,
+    )
+}
+
+/// [`fixed_layout_spread_page`] と、そのとき読めなかった物の控え。
+pub(crate) fn spread_page(
+    book: &Book,
+    spread: &FixedSpread,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> (Page, ReadNotes) {
+    crate::book::guarded(
         || {
+            (
+                Page::new(viewport_width, viewport_height),
+                ReadNotes::default(),
+            )
+        },
+        || {
+            let mut reads = ReadNotes::default();
             let mut items = Vec::with_capacity(spread.placements.len());
             // The same image can back both sides of a spread (or be
             // repeated by a hand-built placement list); decode once.
@@ -464,7 +484,8 @@ pub fn fixed_layout_spread_page(
                 let decoded_image = decoded
                     .entry(image.href.as_str())
                     .or_insert_with(|| {
-                        book.image(&image.href)
+                        reads
+                            .take(book.image_bytes(&image.href))
                             .and_then(|bytes| decode_image(&bytes, None))
                     })
                     .clone();
@@ -483,7 +504,7 @@ pub fn fixed_layout_spread_page(
                     image: decoded_image,
                     meta: Some(Box::new(ImageMeta {
                         href: Some(image.href.clone()),
-                        alt: fixed_page_image_alt(book, page, &image.href),
+                        alt: fixed_page_image_alt(book, page, &image.href, &mut reads),
                         crop: None,
                         link: None,
                     })),
@@ -498,7 +519,7 @@ pub fn fixed_layout_spread_page(
                 .filter_map(|p| book.fixed_pages().get(p.page_index))
                 .find_map(|page| page.chapter_index)
                 .unwrap_or(0);
-            Page {
+            let page = Page {
                 width: sane_viewport(viewport_width),
                 height: sane_viewport(viewport_height),
                 items,
@@ -509,7 +530,8 @@ pub fn fixed_layout_spread_page(
                 vertical: book.is_vertical(),
                 background: None,
                 lease: None,
-            }
+            };
+            (page, reads)
         },
     )
 }
@@ -612,12 +634,17 @@ fn sane_viewport(value: f32) -> f32 {
 /// `alt` text of the page image when the page is also a
 /// chapter carrying it as an `<img>`; empty otherwise (image
 /// spine items, CBZ/PDF/KFX pages have no alt source).
-fn fixed_page_image_alt(book: &Book, page: &FixedLayoutPage, href: &str) -> String {
+fn fixed_page_image_alt(
+    book: &Book,
+    page: &FixedLayoutPage,
+    href: &str,
+    reads: &mut ReadNotes,
+) -> String {
     let Some(chapter) = page.chapter_index.and_then(|index| book.chapter_ref(index)) else {
         return String::new();
     };
     // 読めない章は、代わりの文を持たない。
-    let Ok(xhtml) = chapter.xhtml() else {
+    let Some(xhtml) = reads.take(chapter.xhtml().map(Some)) else {
         return String::new();
     };
     let parsed = parse_chapter_without_relations(xhtml, chapter.href());

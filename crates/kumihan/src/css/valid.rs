@@ -652,7 +652,7 @@ fn line_shorthand_ok(value: &str, em: f32, ctx: &ResolveContext) -> bool {
 mod tests {
     use super::*;
 
-    fn ctx() -> ResolveContext {
+    fn ctx() -> ResolveContext<'static> {
         ResolveContext {
             root_font_size: 16.0,
             rem_font_size: 16.0,
@@ -662,6 +662,7 @@ mod tests {
             line_height: 1.8,
             root_line_height: 1.8,
             abs_scale: 1.0,
+            match_work: None,
         }
     }
 

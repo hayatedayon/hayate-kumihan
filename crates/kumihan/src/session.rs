@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::cache::KeyWriter;
 use crate::css::StyleSheet;
 use crate::display::Page;
-use crate::fixed_layout::{fixed_layout_spread_page, FixedPagePlacement, FixedSpread};
+use crate::fixed_layout::{spread_page, FixedPagePlacement, FixedSpread};
 use crate::fonts::{font_key, BookFont, FontEnvironmentKey, FontKey, FontLease, WorkerPool};
 use crate::{
     book, decode_woff, decode_woff2, layout, merge_scroll_pages, Book, Chapter, Engine, Error,
@@ -125,6 +125,8 @@ pub struct BookSession {
     lease: Option<Arc<FontLease>>,
     /// Upper bound on layout worker threads; `0` is automatic.
     max_layout_threads: usize,
+    /// 本の字体に、中身が原因で読めない物があった。結果のたびに知らせる。
+    broken_font: bool,
 }
 
 impl std::fmt::Debug for BookSession {
@@ -182,11 +184,15 @@ impl Engine {
     /// any font is an [`ErrorKind::NoFonts`] error.
     ///
     /// The session and the pages it returns borrow these fonts, and they stay
-    /// registered until the last of them is dropped. A font that cannot be
-    /// read, a WOFF that fails to unpack, and the `@font-face` rules past 128
-    /// are skipped without a notice. The book's fonts are used for the text that
-    /// names them; a glyph they lack is taken from the system and user fonts,
-    /// not from the fonts of another open book.
+    /// registered until the last of them is dropped. When a font cannot be taken
+    /// out of the book because of an I/O failure, this call fails with
+    /// [`ErrorKind::Io`]. A font that cannot be taken out because it is damaged
+    /// or not supported is skipped, and layouts tell it with
+    /// [`LayoutWarningKind::ResourceFailed`]. A file that cannot be used as a
+    /// font, such as a WOFF that fails to unpack, and the `@font-face` rules
+    /// past 128 are skipped without a notice. The book's fonts are used for the
+    /// text that names them; a glyph they lack is taken from the system and user
+    /// fonts, not from the fonts of another open book.
     ///
     /// `book` is a [`Book`] or an `Arc<Book>`: give an `Arc` to share one book
     /// between sessions.
@@ -196,13 +202,14 @@ impl Engine {
             // The lease is made first, so a failure in the middle of the
             // registration gives back what was registered so far.
             let mut lease = FontLease::new(&self.fonts);
-            let aliases = register_book_fonts(&self.fonts, &book, &mut lease);
+            let (aliases, broken_font) = register_book_fonts(&self.fonts, &book, &mut lease)?;
             Ok(BookSession::new(
                 book.clone(),
                 self.fonts.clone(),
                 aliases,
                 (!lease.is_empty()).then(|| Arc::new(lease)),
                 self.max_layout_threads,
+                broken_font,
             ))
         })
     }
@@ -215,8 +222,10 @@ impl BookSession {
         font_aliases: Vec<FontAlias>,
         lease: Option<Arc<FontLease>>,
         max_layout_threads: usize,
+        broken_font: bool,
     ) -> Self {
         Self {
+            broken_font,
             book,
             fonts,
             font_aliases,
@@ -265,9 +274,11 @@ impl BookSession {
         for page in &mut pages {
             page.lease = self.lease.clone();
         }
+        let mut warnings = laid_out.warnings;
+        warnings.extend(self.font_warning());
         Layout {
             pages,
-            warnings: laid_out.warnings,
+            warnings,
             font_environment_key: key,
         }
     }
@@ -275,11 +286,21 @@ impl BookSession {
     fn lent_page(&self, laid_out: LaidPage, key: FontEnvironmentKey) -> PageLayout {
         let mut page = laid_out.page;
         page.lease = self.lease.clone();
+        let mut warnings = laid_out.warnings;
+        warnings.extend(self.font_warning());
         PageLayout {
             page,
-            warnings: laid_out.warnings,
+            warnings,
             font_environment_key: key,
         }
+    }
+
+    fn font_warning(&self) -> Option<LayoutWarning> {
+        self.broken_font.then(|| LayoutWarning {
+            kind: LayoutWarningKind::ResourceFailed,
+            chapter_index: None,
+            message: "a font of the book could not be read".to_string(),
+        })
     }
 
     /// Run a layout entry point and turn a panic inside it into
@@ -368,6 +389,7 @@ impl BookSession {
             .filter(|chapter| settings.non_linear.includes_linear(chapter.linear()))
             .map(|chapter| chapter.index())
             .collect();
+        let shared = &layout::RunShared::for_call();
         // 本全体で、復号する画像の合計に上限を置く（並列に組む各スレッドも同じ残りを使う）。
         let shared_budget = layout::new_shared_decode_budget();
         let _shared = layout::SharedDecodeGuard::install(shared_budget.clone());
@@ -393,7 +415,14 @@ impl BookSession {
         // 並列に組んだ結果は、そのまま章の順に使う。組み直すのは、worker で落ちた章だけ。
         let mut laid_out =
             if threads > 1 && linear.len() > 1 && work_bytes >= 16 * 1024 && worth_parallel {
-                self.layout_chapters_parallel(&book, settings, &linear, threads, &shared_budget)?
+                self.layout_chapters_parallel(
+                    &book,
+                    settings,
+                    shared,
+                    &linear,
+                    threads,
+                    &shared_budget,
+                )?
             } else {
                 Vec::new()
             };
@@ -403,7 +432,8 @@ impl BookSession {
             warnings: Vec::new(),
         };
         for (slot, &chapter_index) in linear.iter().enumerate() {
-            let chapter = self.chapter_pages(chapter_index, settings, laid_out[slot].take())?;
+            let ready = laid_out[slot].take();
+            let chapter = self.chapter_pages(chapter_index, settings, shared, ready)?;
             result.pages.extend(chapter.pages);
             result.warnings.extend(chapter.warnings);
         }
@@ -434,6 +464,7 @@ impl BookSession {
         &mut self,
         book: &Book,
         settings: &LayoutSettings,
+        shared: &layout::RunShared,
         chapters: &[usize],
         threads: usize,
         shared_budget: &Arc<std::sync::atomic::AtomicUsize>,
@@ -487,10 +518,6 @@ impl BookSession {
             workers.push(crate::fonts::new_font_system_with_han(han, db.clone()));
         }
         let font_aliases = &font_aliases;
-        #[cfg(test)]
-        let test_ceilings = layout::test_ceilings();
-        #[cfg(test)]
-        let test_counter = layout::test_chapter_counter();
         let next = AtomicUsize::new(0);
         let results: Vec<std::sync::Mutex<Option<layout::LayoutOutcome>>> = chapters
             .iter()
@@ -502,14 +529,8 @@ impl BookSession {
                 .map(|mut fs| {
                     let next = &next;
                     let results = &results;
-                    #[cfg(test)]
-                    let test_counter = test_counter.clone();
                     scope.spawn(move || {
                         let _shared = layout::SharedDecodeGuard::install(shared_budget.clone());
-                        #[cfg(test)]
-                        layout::set_test_ceilings(test_ceilings);
-                        #[cfg(test)]
-                        layout::set_test_chapter_counter(test_counter.clone());
                         // A font system that was inside a chapter that panicked
                         // is not put back: it may hold half-built state.
                         let mut panicked = false;
@@ -531,6 +552,7 @@ impl BookSession {
                                         settings,
                                         font_aliases,
                                         latin,
+                                        shared,
                                     )
                                 }));
                             match outcome {
@@ -605,7 +627,8 @@ impl BookSession {
     ) -> Result<Layout> {
         self.catch_panic(stringify!(layout_chapter), |session| {
             let settings = settings.checked()?;
-            session.layout_chapter_unguarded(chapter_index, &settings)
+            let shared = &layout::RunShared::for_call();
+            session.layout_chapter_unguarded(chapter_index, &settings, shared)
         })
         .map(|(key, laid_out)| self.lent(laid_out, key))
     }
@@ -614,6 +637,7 @@ impl BookSession {
         &mut self,
         chapter_index: usize,
         settings: &LayoutSettings,
+        shared: &layout::RunShared,
     ) -> Result<Laid> {
         if !self.fonts.has_fonts(self.lease.is_some()) {
             return Err(Error::no_fonts());
@@ -621,7 +645,7 @@ impl BookSession {
         if chapter_index >= self.book.chapter_len() {
             return Err(chapter_out_of_range(chapter_index, self.book.chapter_len()));
         }
-        self.chapter_pages(chapter_index, settings, None)
+        self.chapter_pages(chapter_index, settings, shared, None)
     }
 
     /// 1 章のページを返す。`ready` は worker が先に組んだ結果で、あればそのまま使う。
@@ -631,10 +655,11 @@ impl BookSession {
         &mut self,
         chapter_index: usize,
         settings: &LayoutSettings,
+        shared: &layout::RunShared,
         ready: Option<layout::LayoutOutcome>,
     ) -> Result<Laid> {
         if let Some(outcome) = ready {
-            return self.finish_chapter(chapter_index, settings, outcome);
+            return self.finish_chapter(chapter_index, settings, shared, outcome);
         }
         // 1 つの章の組版が落ちても、本全体を 0 ページにしない。落ちた章は
         // 「表示できません」の代わりの表示にして、残りの章は組む。
@@ -650,16 +675,17 @@ impl BookSession {
                 settings,
                 &self.font_aliases,
                 latin,
+                shared,
             ))
         }));
         match laid_out {
-            Ok(outcome) => self.finish_chapter(chapter_index, settings, outcome?),
+            Ok(outcome) => self.finish_chapter(chapter_index, settings, shared, outcome?),
             Err(payload) => {
                 let message = format!(
                     "layout_chapter {chapter_index}: {}",
                     book::panic_message(payload.as_ref())
                 );
-                Ok(self.failed_chapter(&book, chapter_index, settings, message))
+                Ok(self.failed_chapter(&book, chapter_index, settings, shared, message))
             }
         }
     }
@@ -669,6 +695,7 @@ impl BookSession {
         book: &Book,
         chapter_index: usize,
         settings: &LayoutSettings,
+        shared: &layout::RunShared,
         message: String,
     ) -> Laid {
         let warning = LayoutWarning {
@@ -677,7 +704,7 @@ impl BookSession {
             message,
         };
         Laid {
-            pages: self.unavailable_chapter_pages(book, chapter_index, settings),
+            pages: self.unavailable_chapter_pages(book, chapter_index, settings, shared),
             warnings: vec![warning],
         }
     }
@@ -688,6 +715,7 @@ impl BookSession {
         &mut self,
         chapter_index: usize,
         settings: &LayoutSettings,
+        shared: &layout::RunShared,
         outcome: layout::LayoutOutcome,
     ) -> Result<Laid> {
         if let Some(error) = outcome.unreadable {
@@ -696,12 +724,16 @@ impl BookSession {
             }
             let message = format!("layout_chapter {chapter_index}: {error}");
             let book = Arc::clone(&self.book);
-            return Ok(self.failed_chapter(&book, chapter_index, settings, message));
+            return Ok(self.failed_chapter(&book, chapter_index, settings, shared, message));
         }
+        let resource = outcome
+            .broken_resource
+            .then(|| resource_warning(chapter_index));
         Ok(Laid {
             pages: outcome.pages,
             warnings: cut_warning(chapter_index, outcome.cut)
                 .into_iter()
+                .chain(resource)
                 .collect(),
         })
     }
@@ -713,6 +745,7 @@ impl BookSession {
         book: &Book,
         chapter_index: usize,
         settings: &LayoutSettings,
+        shared: &layout::RunShared,
     ) -> Vec<Page> {
         let notice = unavailable_notice(book);
         let laid_out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -726,6 +759,7 @@ impl BookSession {
                 settings,
                 &self.font_aliases,
                 false,
+                shared,
             )
         }));
         let mut pages = laid_out.map(|outcome| outcome.pages).unwrap_or_default();
@@ -775,8 +809,15 @@ impl BookSession {
         settings: &LayoutSettings,
     ) -> Result<LaidPage> {
         let book = Arc::clone(&self.book);
-        let mut page = fixed_layout_spread_page(&book, spread, viewport_width, viewport_height);
+        let (mut page, reads) = spread_page(&book, spread, viewport_width, viewport_height);
+        if let Some(error) = reads.retry {
+            return Err(error);
+        }
         let mut warnings = Vec::new();
+        if reads.broken {
+            warnings.push(resource_warning(page.chapter_index));
+        }
+        let shared = &layout::RunShared::for_call();
         for placement in &spread.placements {
             let Some(fixed) = book.fixed_pages().get(placement.page_index) else {
                 continue;
@@ -815,7 +856,9 @@ impl BookSession {
             // 設定の字の大きさと行送りは、ページを縮めて置く前の宣言の大きさとは別の物差しなので使わない。
             page_settings.font_size = 16.0;
             page_settings.line_pitch = None;
-            let chapter = self.layout_chapter(chapter_index, &page_settings)?;
+            // 公開の `layout_chapter` を呼ぶと、本の字体の知らせがページごとに重なる。
+            let chapter =
+                self.layout_chapter_unguarded(chapter_index, &page_settings.checked()?, shared)?;
             warnings.extend(chapter.warnings);
             let Some(mut first) = chapter.pages.into_iter().next() else {
                 continue;
@@ -924,13 +967,14 @@ impl BookSession {
         settings: &LayoutSettings,
         mode: ScrollMode,
     ) -> Result<LaidPage> {
+        let shared = &layout::RunShared::for_call();
         let vertical = match settings.writing_mode {
             Some(WritingMode::Vertical) => true,
             Some(WritingMode::Horizontal) => false,
             None => self.book.is_vertical(),
         };
         if mode == ScrollMode::Stacked {
-            let chapter = self.layout_chapter_unguarded(chapter_index, settings)?;
+            let chapter = self.layout_chapter_unguarded(chapter_index, settings, shared)?;
             return Ok(LaidPage {
                 page: merge_scroll_pages(chapter.pages, chapter_index, settings, vertical, true),
                 warnings: chapter.warnings,
@@ -946,7 +990,7 @@ impl BookSession {
         } else {
             strip.page_height = 2_000_000.0;
         }
-        let chapter = self.layout_chapter_unguarded(chapter_index, &strip)?;
+        let chapter = self.layout_chapter_unguarded(chapter_index, &strip, shared)?;
         Ok(LaidPage {
             page: merge_scroll_pages(chapter.pages, chapter_index, settings, vertical, false),
             warnings: chapter.warnings,
@@ -963,6 +1007,14 @@ fn chapter_out_of_range(chapter_index: usize, chapters: usize) -> Error {
 }
 
 /// 章が上限で途中までになったときの知らせ。
+fn resource_warning(chapter_index: usize) -> LayoutWarning {
+    LayoutWarning {
+        kind: LayoutWarningKind::ResourceFailed,
+        chapter_index: Some(chapter_index),
+        message: format!("chapter {chapter_index}: a part of the book it uses could not be read"),
+    }
+}
+
 fn cut_warning(chapter_index: usize, cut: Option<layout::LayoutCeiling>) -> Option<LayoutWarning> {
     let cut = cut?;
     let (limit, message) = match cut {
@@ -1017,10 +1069,11 @@ pub(crate) fn register_book_fonts(
     fonts: &Fonts,
     book: &Book,
     lease: &mut FontLease,
-) -> Vec<FontAlias> {
+) -> Result<(Vec<FontAlias>, bool)> {
     let mut aliases: Vec<FontAlias> = Vec::new();
+    let mut reads = book::ReadNotes::default();
     if book.font_hrefs().next().is_none() {
-        return aliases;
+        return Ok((aliases, false));
     }
     // Fonts that could not be read: tried once for this book.
     let mut unreadable = std::collections::HashSet::new();
@@ -1033,8 +1086,10 @@ pub(crate) fn register_book_fonts(
                 continue;
             }
             let path = book::resolve_href(css_href, &face.src);
-            // 読めない字体は、無い字体と同じ扱いにする。
-            let Ok(Some(bytes)) = book.font_bytes(&path) else {
+            let Some(bytes) = reads.take(book.font_bytes(&path)) else {
+                if let Some(error) = reads.retry.take() {
+                    return Err(error);
+                }
                 continue;
             };
             let key = *keys.entry(path).or_insert_with_key(|_| font_key(&bytes));
@@ -1071,7 +1126,7 @@ pub(crate) fn register_book_fonts(
             }
         }
     }
-    aliases
+    Ok((aliases, reads.broken))
 }
 
 /// One font of a book in the database: the registration that exists, or a new
@@ -1206,6 +1261,17 @@ mod tests {
         };
         book.fonts.insert("f.ttf".to_string(), Arc::new(font));
         book
+    }
+
+    /// [`book_with_font`] の字体の名前を `name` にする。読み取りの失敗は名前で仕込むので、仕込む
+    /// テストは、ほかのテストの本と違う名前を使う。
+    fn rename_book_font(book: &mut Book, name: &str) -> String {
+        let font = book.fonts.remove("f.ttf").unwrap();
+        book.fonts.insert(name.to_string(), font);
+        for (_, css) in &mut book.css_files {
+            *css = css.replace("url(f.ttf)", &format!("url({name})"));
+        }
+        name.to_string()
     }
 
     fn settings() -> LayoutSettings {
@@ -3298,7 +3364,8 @@ mod tests {
         // 章ごとの入口は `session_layout` の引っかけを通らないので、守りの入口に直接つなぐ。
         let result = session.catch_panic("probe", |session| {
             crate::book::fault::check("session_layout");
-            session.layout_chapter_unguarded(0, &settings())
+            let shared = &layout::RunShared::for_call();
+            session.layout_chapter_unguarded(0, &settings(), shared)
         });
         let (key, _) = result.unwrap();
         assert_mixed_key(key, before, session.font_environment_key());
@@ -3505,5 +3572,129 @@ mod tests {
         assert_ne!(unreadable, readable);
         assert_ne!(unreadable, crate::cache::book_cache_key(&emptied));
         assert_eq!(crate::cache::book_cache_key(&book), readable);
+    }
+
+    /// `fault-{name}` を名前に入れた画像・字体・リンク先を使う本。章 0 が章 1 へリンクし、章 0 に `body` を置く。
+    fn book_with_resources(name: &str, body: &str, css: &str) -> Book {
+        let mut book = faulty_chapters(name);
+        let file = format!("fault-{name}");
+        book.chapters[0].xhtml = format!(
+            "<html><body><p><a href=\"{file}-1.xhtml#to\">次へ</a></p>{body}</body></html>"
+        );
+        book.chapters[1].xhtml = "<html><body><p id=\"to\">先の章</p></body></html>".to_string();
+        book.css = css.to_string();
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 0, 255]));
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        book.images.insert(format!("{file}.png"), png.into());
+        book
+    }
+
+    #[test]
+    fn an_image_or_a_link_target_that_cannot_be_read_is_told_or_fails_the_call() {
+        use crate::book::read_fault::{arm, Part};
+        let cases = [
+            ("img", "<p><img src=\"{}.png\" alt=\"図\"/></p>", ""),
+            ("background", "<p class=\"b\">背景</p>", ".b { background-image: url({}.png) }"),
+            (
+                "svg",
+                "<svg width=\"40\" height=\"40\"><image href=\"{}.png\" width=\"40\" height=\"40\"/></svg>",
+                "",
+            ),
+            ("anchor", "", ""),
+        ];
+        for (kind, body, css) in cases {
+            let name = format!("resource-{kind}");
+            let file = format!("fault-{name}");
+            let book =
+                book_with_resources(&name, &body.replace("{}", &file), &css.replace("{}", &file));
+            let engine = Engine::new();
+            let mut session = engine.session(book).unwrap();
+            let clean = session.layout_chapter(0, &settings()).unwrap();
+            assert!(clean.warnings.is_empty(), "{kind}: {:?}", clean.warnings);
+            let (href, part) = match kind {
+                "anchor" => (format!("{file}-1.xhtml"), Part::Xhtml),
+                _ => (format!("{file}.png"), Part::Image),
+            };
+
+            let armed = arm(&href, part, ErrorKind::Io);
+            let error = session.layout_chapter(0, &settings()).map(drop);
+            drop(armed);
+            assert_eq!(error.unwrap_err().kind(), ErrorKind::Io, "{kind}");
+
+            let armed = arm(&href, part, ErrorKind::Corrupt);
+            let broken = session.layout_chapter(0, &settings()).unwrap();
+            drop(armed);
+            let kinds: Vec<_> = broken.warnings.iter().map(|w| w.kind).collect();
+            assert_eq!(kinds, [LayoutWarningKind::ResourceFailed], "{kind}");
+            assert_eq!(broken.warnings[0].chapter_index, Some(0));
+        }
+    }
+
+    /// 本文のページを 2 枚組む固定レイアウトでも、本の字体の知らせは 1 つ。
+    #[test]
+    fn a_typeset_spread_tells_a_broken_book_font_once() {
+        use crate::book::read_fault::{arm, Part};
+        let mut book = book_with_font("Emb", font_with_widths("HayateSpreadBad", 100), "abc");
+        book.fixed_layout_pages = (0..2)
+            .map(|spine_index| crate::book::FixedLayoutPage {
+                spine_index,
+                chapter_index: Some(0),
+                href: "c.xhtml".to_string(),
+                idref: None,
+                linear: true,
+                width: Some(600),
+                height: Some(800),
+                image: None,
+                page_spread: None,
+            })
+            .collect();
+        let path = rename_book_font(&mut book, "fault-spread.ttf");
+        let spread = crate::fixed_layout::FixedSpread {
+            placements: (0..2)
+                .map(|page_index| crate::fixed_layout::FixedPagePlacement {
+                    page_index,
+                    x: 600.0 * page_index as f32,
+                    y: 0.0,
+                    width: 600.0,
+                    height: 800.0,
+                    scale: 1.0,
+                })
+                .collect(),
+        };
+        let armed = arm(&path, Part::Font, ErrorKind::Corrupt);
+        let mut session = Engine::new().session(book).unwrap();
+        drop(armed);
+        let layout = session
+            .fixed_layout_spread_page_typeset(&spread, 1200.0, 800.0, &settings())
+            .unwrap();
+        let fonts = layout
+            .warnings
+            .iter()
+            .filter(|w| w.chapter_index.is_none())
+            .count();
+        assert_eq!(fonts, 1, "{:?}", layout.warnings);
+    }
+
+    #[test]
+    fn a_book_font_that_cannot_be_read_is_told_or_fails_the_session() {
+        use crate::book::read_fault::{arm, Part};
+        let mut book = book_with_font("Emb", font_with_widths("HayateFaultFont", 100), "abc");
+        let path = rename_book_font(&mut book, "fault-font.ttf");
+        let book = Arc::new(book);
+        let engine = Engine::new();
+        let armed = arm(&path, Part::Font, ErrorKind::Io);
+        let error = engine.session(Arc::clone(&book)).map(drop);
+        drop(armed);
+        assert_eq!(error.unwrap_err().kind(), ErrorKind::Io);
+
+        let armed = arm(&path, Part::Font, ErrorKind::Corrupt);
+        let mut session = engine.session(Arc::clone(&book)).unwrap();
+        drop(armed);
+        let layout = session.layout(&settings()).unwrap();
+        assert_eq!(layout.warnings.len(), 1);
+        assert_eq!(layout.warnings[0].kind, LayoutWarningKind::ResourceFailed);
+        assert_eq!(layout.warnings[0].chapter_index, None);
     }
 }

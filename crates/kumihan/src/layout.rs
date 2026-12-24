@@ -13,7 +13,7 @@
 //! - Each chapter starts on a new page; headings get no first-line indent.
 //! - `text-align` start/end/center/justify applies per block.
 
-use crate::book::Book;
+use crate::book::{Book, ReadNotes};
 use crate::color::Color;
 use crate::css::{
     AlignItems, BackgroundRepeat, BackgroundSize, BlendKeyword, BorderImageRepeat, BoxSizing,
@@ -64,6 +64,8 @@ mod mincho_tests;
 #[cfg(test)]
 mod monospace_tests;
 mod native_shaper;
+#[cfg(test)]
+mod run_state_tests;
 mod shaper;
 #[cfg(test)]
 mod shaper_golden;
@@ -2089,7 +2091,7 @@ fn style_has_box(style: &ComputedStyle) -> bool {
 fn box_images(
     style: &ComputedStyle,
     book: &Book,
-    cache: &mut HashMap<String, Option<ImageHandle>>,
+    cache: &mut ImageCache,
 ) -> (
     Option<ImageHandle>,
     Option<ImageHandle>,
@@ -2596,7 +2598,7 @@ fn lay_out_of_flow(
     oof: &OutOfFlow,
     place: &PageBox,
     book: &Book,
-    bg_cache: &mut HashMap<String, Option<ImageHandle>>,
+    bg_cache: &mut ImageCache,
 ) -> Option<usize> {
     let vertical = place.vertical;
     let st = &*oof.style;
@@ -3390,7 +3392,7 @@ fn apply_counters(style: &ComputedStyle, counters: &mut HashMap<String, Vec<i64>
 fn resolve_bg_image(
     style: &ComputedStyle,
     book: &Book,
-    cache: &mut HashMap<String, Option<ImageHandle>>,
+    cache: &mut ImageCache,
 ) -> Option<ImageHandle> {
     resolve_image_url(style.background_image.as_deref()?, book, cache)
 }
@@ -3398,13 +3400,9 @@ fn resolve_bg_image(
 /// Resolve an internal image reference (background / border /
 /// mask / list-style) to a decoded image. External URLs are
 /// never fetched.
-fn resolve_image_url(
-    url: &str,
-    book: &Book,
-    cache: &mut HashMap<String, Option<ImageHandle>>,
-) -> Option<ImageHandle> {
+fn resolve_image_url(url: &str, book: &Book, cache: &mut ImageCache) -> Option<ImageHandle> {
     let url = &url.to_string();
-    if let Some(cached) = cache.get(url) {
+    if let Some(cached) = cache.found.get(url) {
         return cached.clone();
     }
     let decoded = if let Some(data) = url.strip_prefix("data:") {
@@ -3420,18 +3418,18 @@ fn resolve_image_url(
     } else {
         // Match by full path or basename (CSS url() is relative
         // to the stylesheet; the archive map keys vary).
-        let bytes = book.image_bytes(url).ok().flatten().or_else(|| {
+        let bytes = cache.bytes(book, url).or_else(|| {
             let base = url.rsplit('/').next().unwrap_or(url);
             // 同じ末尾の画像が複数あれば、名前の順で最初のもの。
             let name = book
                 .image_names()
                 .filter(|k| k.rsplit('/').next() == Some(base))
                 .min()?;
-            book.image_bytes(name).ok().flatten()
+            cache.bytes(book, name)
         });
         bytes.and_then(|b| decode_image(&b, None))
     };
-    cache.insert(url.clone(), decoded.clone());
+    cache.found.insert(url.clone(), decoded.clone());
     decoded
 }
 
@@ -3470,14 +3468,6 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-fn max_display_items() -> usize {
-    #[cfg(test)]
-    if let Some(n) = TEST_ITEM_CEILING.with(|c| c.get()) {
-        return n;
-    }
-    MAX_DISPLAY_ITEMS
-}
-
 /// 1 回の組版で作るページ数の上限。細工された本（終わらない改ページや画像）が
 /// ページを際限なく作らないようにする。実在の本よりずっと大きい。
 const MAX_PAGES: usize = 100_000;
@@ -3489,41 +3479,149 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-fn max_pages() -> usize {
+/// 組版の上限。製品は [`Default`] の値で組み、テストは小さい値に差し替える。
+#[derive(Debug, Clone)]
+pub(crate) struct RunLimits {
+    /// 表示項目の数（[`MAX_DISPLAY_ITEMS`]）。
+    items: usize,
+    /// ページ数（[`MAX_PAGES`]）。
+    pages: usize,
+    /// 1 章のセレクタの照合に使える仕事量（[`crate::css::MAX_MATCH_WORK_PER_CHAPTER`]）。
+    match_work: u64,
     #[cfg(test)]
-    if let Some(n) = TEST_PAGE_CEILING.with(|c| c.get()) {
-        return n;
+    text_float_off: bool,
+    #[cfg(test)]
+    chapter_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+impl Default for RunLimits {
+    fn default() -> Self {
+        Self {
+            items: MAX_DISPLAY_ITEMS,
+            pages: MAX_PAGES,
+            match_work: crate::css::MAX_MATCH_WORK_PER_CHAPTER,
+            #[cfg(test)]
+            text_float_off: false,
+            #[cfg(test)]
+            chapter_counter: None,
+        }
     }
-    MAX_PAGES
-}
-
-/// テストで小さくした上限（表示項目、ページ数）を、並列に組む別のスレッドへ渡すための
-/// 取り出しと設定。上限はスレッドごとの値なので、渡さないと worker には効かない。
-#[cfg(test)]
-pub(crate) fn test_ceilings() -> (Option<usize>, Option<usize>) {
-    (
-        TEST_ITEM_CEILING.with(|c| c.get()),
-        TEST_PAGE_CEILING.with(|c| c.get()),
-    )
 }
 
 #[cfg(test)]
-pub(crate) fn set_test_ceilings((items, pages): (Option<usize>, Option<usize>)) {
-    TEST_ITEM_CEILING.with(|c| c.set(items));
-    TEST_PAGE_CEILING.with(|c| c.set(pages));
+impl RunLimits {
+    /// テストがスレッドごとに入れた値で差し替えた上限。値は呼んだスレッドのものを読むので、
+    /// 組むスレッドでは呼ばない。
+    fn from_test_overrides() -> Self {
+        let default = Self::default();
+        Self {
+            items: TEST_ITEM_CEILING.get().unwrap_or(default.items),
+            pages: TEST_PAGE_CEILING.get().unwrap_or(default.pages),
+            match_work: TEST_MATCH_WORK.get().unwrap_or(default.match_work),
+            text_float_off: TEST_TEXT_FLOAT_OFF.get(),
+            chapter_counter: TEST_CHAPTER_COUNTER.with(|c| c.borrow().clone()),
+        }
+    }
+}
+
+// テストで、照合の仕事量の上限を小さくする。
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_MATCH_WORK: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// 組版の呼び出し 1 回に 1 つ作り、全部の章と、並列に組む全部のスレッドで同じものを参照する。
+/// 章ごとに変わる値は、ここでなく [`RunState`] に置く。
+#[derive(Debug, Clone)]
+pub(crate) struct RunShared {
+    limits: RunLimits,
+}
+
+impl RunShared {
+    /// 呼び出しを受けたスレッドで 1 回だけ作り、参照で渡す。テストの差し替えはスレッドごとの値なので、
+    /// 組むスレッドで作ると効かない。
+    pub(crate) fn for_call() -> Self {
+        Self {
+            #[cfg(not(test))]
+            limits: RunLimits::default(),
+            #[cfg(test)]
+            limits: RunLimits::from_test_overrides(),
+        }
+    }
+}
+
+/// 名前で引いた画像の覚え。読めなかったことは `reads` に控える。
+struct ImageCache<'a> {
+    found: HashMap<String, Option<ImageHandle>>,
+    reads: &'a std::cell::RefCell<ReadNotes>,
+}
+
+impl<'a> ImageCache<'a> {
+    fn new(reads: &'a std::cell::RefCell<ReadNotes>) -> Self {
+        Self {
+            found: HashMap::new(),
+            reads,
+        }
+    }
+
+    /// 画像の中身。`None` は、無いか読めなかったこと。
+    fn bytes(&self, book: &Book, href: &str) -> Option<Arc<[u8]>> {
+        self.reads.borrow_mut().take(book.image_bytes(href))
+    }
+}
+
+/// 組版 1 回の途中で変わる値。組版ごとに新しく作るので、ほかの本や章の組版と混ざらない。
+struct RunState {
+    /// 上限で止まったことの控え。組版の途中の深い所（1 つの段落の中）でも止まるので、
+    /// 関数の戻り値でなくここに控え、組み終わりに取り出す。
+    cut: std::cell::Cell<Option<LayoutCeiling>>,
+    /// セレクタの照合に使える残りの仕事量。
+    match_work_left: std::cell::Cell<u64>,
+    /// 画像・リンク先の読み取りの失敗。
+    reads: std::cell::RefCell<ReadNotes>,
+}
+
+impl RunState {
+    fn new(limits: &RunLimits) -> Self {
+        Self {
+            cut: std::cell::Cell::new(None),
+            match_work_left: std::cell::Cell::new(limits.match_work),
+            reads: std::cell::RefCell::default(),
+        }
+    }
+
+    /// 上限で止まったことを控える（最初の 1 件だけを残す）。ただし、重い控えが軽い控えに
+    /// 置き換わることはなく、軽いほうから `GlyphAllowance`（本文は切らない）、`BlockItems`
+    /// （1 つのブロックの本文を切る）、`DisplayItems`・`Pages`（章の残りを組まない）の順に重い。
+    fn note_cut(&self, ceiling: LayoutCeiling) {
+        fn weight(c: LayoutCeiling) -> u8 {
+            match c {
+                LayoutCeiling::GlyphAllowance(_) => 0,
+                LayoutCeiling::BlockItems(_) => 1,
+                LayoutCeiling::DisplayItems(_) | LayoutCeiling::Pages(_) => 2,
+            }
+        }
+        match self.cut.get() {
+            Some(old) if weight(old) >= weight(ceiling) => {}
+            _ => self.cut.set(Some(ceiling)),
+        }
+    }
+}
+
+/// 組版 1 回に渡すもの。
+#[derive(Clone, Copy)]
+struct LayoutRun<'a> {
+    settings: &'a LayoutSettings,
+    shared: &'a RunShared,
+    state: &'a RunState,
 }
 
 // テストで、`layout_chapter` を呼んだ回数を数える（呼び出しの数え方は、テストのときだけ入る）。
-// 並列に組む別のスレッドへは、`test_chapter_counter` で取り出して `set_test_chapter_counter` で渡す。
 #[cfg(test)]
 thread_local! {
     static TEST_CHAPTER_COUNTER: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicUsize>>> =
         const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-pub(crate) fn test_chapter_counter() -> Option<Arc<std::sync::atomic::AtomicUsize>> {
-    TEST_CHAPTER_COUNTER.with(|c| c.borrow().clone())
 }
 
 #[cfg(test)]
@@ -3555,29 +3653,8 @@ pub(crate) struct LayoutOutcome {
     pub(crate) cut: Option<LayoutCeiling>,
     /// 章が読めなかったときの誤り。このときページは無い。
     pub(crate) unreadable: Option<crate::Error>,
-}
-
-thread_local! {
-    /// いま組んでいる章が上限で止まったことの控え。組版の途中の深い所（1 つの段落の中）でも
-    /// 止まるので、関数の戻り値でなく、組み始めに空にして組み終わりに取り出す。
-    static CUT: std::cell::Cell<Option<LayoutCeiling>> = const { std::cell::Cell::new(None) };
-}
-
-/// 上限で止まったことを控える（最初の 1 件だけを残す）。ただし、重い控えが軽い控えに置き換わる
-/// ことはなく、軽いほうから `GlyphAllowance`（本文は切らない）、`BlockItems`（1 つのブロックの本文を
-/// 切る）、`DisplayItems`・`Pages`（章の残りを組まない）の順に重い。
-fn note_cut(ceiling: LayoutCeiling) {
-    fn weight(c: LayoutCeiling) -> u8 {
-        match c {
-            LayoutCeiling::GlyphAllowance(_) => 0,
-            LayoutCeiling::BlockItems(_) => 1,
-            LayoutCeiling::DisplayItems(_) | LayoutCeiling::Pages(_) => 2,
-        }
-    }
-    CUT.with(|c| match c.get() {
-        Some(old) if weight(old) >= weight(ceiling) => {}
-        _ => c.set(Some(ceiling)),
-    });
+    /// 画像かリンク先に、中身が原因で読めない物があった。
+    pub(crate) broken_resource: bool,
 }
 
 /// Identity key of a flex/grid container: the chapter plus the
@@ -3860,6 +3937,9 @@ const MAX_TEXT_FLOAT_ITEMS: usize = 4096;
 /// `chapter_segments` が `TextFloatPlanner` に渡す、章の組み方の値。
 #[derive(Clone, Copy)]
 struct TextFloatCx {
+    /// テストで、float の並べ方を切る。
+    #[cfg(test)]
+    off: bool,
     vertical: bool,
     /// 行の長さ（横組みはページの本文の幅、縦組みは高さ）。
     line_len: f32,
@@ -4092,7 +4172,7 @@ impl TextFloatPlanner {
             return;
         };
         #[cfg(test)]
-        if TEST_TEXT_FLOAT_OFF.with(|c| c.get()) {
+        if cx.off {
             return;
         }
         let Some(beside) = open.beside else {
@@ -4204,15 +4284,16 @@ fn chapter_segments(
     blocks: Vec<Block>,
     elems: &ElemTable,
     book: &Book,
-    settings: &LayoutSettings,
+    run: LayoutRun,
     css: &StyleSheet,
     resolve_ctx: &ResolveContext,
     font_aliases: &[FontAlias],
     vertical: bool,
-    image_cache: &mut HashMap<String, Option<ImageHandle>>,
+    image_cache: &mut ImageCache,
     svg_fonts: &mut SvgFontCache,
     line: LineExtent,
 ) -> Vec<Segment> {
+    let settings = run.settings;
     let mut segments = Vec::new();
     // `rem` は根の要素（`html`）の字の大きさ。章ごとに根の要素の属性が違うので、章の最初の経路から決める。
     let rooted_ctx = blocks
@@ -4238,6 +4319,8 @@ fn chapter_segments(
     let mut first_letter_cache: HashMap<u32, Option<std::rc::Rc<ComputedStyle>>> = HashMap::new();
 
     let float_cx = TextFloatCx {
+        #[cfg(test)]
+        off: run.shared.limits.text_float_off,
         vertical,
         line_len: line.length,
         font_size: settings.font_size,
@@ -4736,7 +4819,7 @@ fn chapter_segments(
         let mut ws_carry = whitespace::Carry::LINE_START;
         // 1 つのブロックが作る項目の数にも、表示項目の上限と同じ値を置く（組版の呼び出し全体の
         // 上限は、ブロックの間でしか調べないので、1 つの段落の中では効かない）。
-        let block_item_limit = max_display_items();
+        let block_item_limit = run.shared.limits.items;
         // 文字のある段落の中の小さい画像は、行の中に置く。
         let block_has_text = block.inlines.iter().any(|i| match i {
             Inline::Text { text, .. } => !text.trim().is_empty(),
@@ -4749,7 +4832,8 @@ fn chapter_segments(
                 break;
             }
             if items.len() >= block_item_limit {
-                note_cut(LayoutCeiling::BlockItems(block_item_limit));
+                run.state
+                    .note_cut(LayoutCeiling::BlockItems(block_item_limit));
                 break;
             }
             // `<hr>`: 前までの本文を 1 つの区間にして、罫線だけの区間を足す。
@@ -4783,7 +4867,8 @@ fn chapter_segments(
                     // その長さ（バイト）で切る。
                     let keep = text.floor_char_boundary(block_item_limit - items.len());
                     if keep < text.len() {
-                        note_cut(LayoutCeiling::BlockItems(block_item_limit));
+                        run.state
+                            .note_cut(LayoutCeiling::BlockItems(block_item_limit));
                     }
                     let text = &text[..keep];
                     let style = resolve_cached(
@@ -5279,11 +5364,11 @@ fn chapter_segments(
                     } else {
                         src.clone()
                     };
-                    if !image_cache.contains_key(&cache_key) {
+                    if !image_cache.found.contains_key(&cache_key) {
                         let stored = if is_svg_markup {
                             None
                         } else {
-                            book.image_bytes(src).ok().flatten()
+                            image_cache.bytes(book, src)
                         };
                         let bytes: Option<&[u8]> = if is_svg_markup {
                             Some(src.as_bytes())
@@ -5335,21 +5420,33 @@ fn chapter_segments(
                             }
                             let fonts = svg_fonts.as_ref().map(|(db, ..)| db);
                             if is_svg_markup {
-                                decode_inline_svg(
+                                // SVG の中の画像を引く関数は `Send` と `Sync` が要るので、控えは Mutex に取る。
+                                let reads = std::sync::Mutex::new(ReadNotes::default());
+                                let handle = decode_inline_svg(
                                     b,
                                     fonts,
                                     &SvgBookImages {
-                                        images: &|name| book.image_bytes(name).ok().flatten(),
+                                        images: &|name| {
+                                            let mut reads = reads
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            reads.take(book.image_bytes(name))
+                                        },
                                         chapter_href,
                                     },
-                                )
+                                );
+                                let reads = reads
+                                    .into_inner()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                run.state.reads.borrow_mut().merge(reads);
+                                handle
                             } else {
                                 decode_image(b, fonts)
                             }
                         });
-                        image_cache.insert(cache_key.clone(), decoded);
+                        image_cache.found.insert(cache_key.clone(), decoded);
                     }
-                    let decoded = image_cache.get(&cache_key).cloned().flatten();
+                    let decoded = image_cache.found.get(&cache_key).cloned().flatten();
                     if let Some(img) = decoded {
                         let img_style = resolve_cached(
                             &mut style_cache,
@@ -8675,7 +8772,16 @@ pub(crate) fn layout_chapter(
     font_aliases: &[FontAlias],
 ) -> LayoutOutcome {
     let latin = crate::latin_book::is_latin(book, settings);
-    layout_chapter_of(fs, book, chapter_index, settings, font_aliases, latin)
+    let shared = RunShared::for_call();
+    layout_chapter_of(
+        fs,
+        book,
+        chapter_index,
+        settings,
+        font_aliases,
+        latin,
+        &shared,
+    )
 }
 
 /// `layout_chapter` と同じ。欧文の本かは、本ごとに 1 度決めたもの（`latin_book`）を受け取る。
@@ -8686,6 +8792,7 @@ pub(crate) fn layout_chapter_of(
     settings: &LayoutSettings,
     font_aliases: &[FontAlias],
     latin: bool,
+    shared: &RunShared,
 ) -> LayoutOutcome {
     let Some(chapter) = book.chapter_ref(chapter_index) else {
         return LayoutOutcome::default();
@@ -8708,12 +8815,10 @@ pub(crate) fn layout_chapter_of(
         }
     };
     #[cfg(test)]
-    TEST_CHAPTER_COUNTER.with(|c| {
-        if let Some(counter) = c.borrow().as_ref() {
-            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-    });
-    layout_chapters(fs, book, settings, font_aliases, &[text], latin)
+    if let Some(counter) = &shared.limits.chapter_counter {
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    layout_chapters(fs, book, settings, font_aliases, &[text], latin, shared)
 }
 
 /// Adjusted settings for asymmetric margins, or `None` when
@@ -8810,7 +8915,7 @@ fn block_box_items(
     border: Option<(f32, [u8; 4])>,
     rect: (f32, f32, f32, f32),
     book: &Book,
-    bg_cache: &mut HashMap<String, Option<ImageHandle>>,
+    bg_cache: &mut ImageCache,
 ) -> Vec<DisplayItem> {
     let (x0, y0, x1, y1) = rect;
     if let Some(st) = style {
@@ -8865,22 +8970,33 @@ fn layout_chapters(
     font_aliases: &[FontAlias],
     range: &[ChapterText],
     latin: bool,
+    shared: &RunShared,
 ) -> LayoutOutcome {
     let _budget = DecodeBudgetGuard::per_chapter();
-    let _match_work =
-        crate::css::MatchWorkGuard::per_chapter(crate::css::MAX_MATCH_WORK_PER_CHAPTER);
-    CUT.with(|c| c.set(None));
-    let mut pages =
-        layout_chapters_inner(fs, book, settings, font_aliases, range, true, None, latin);
+    let state = RunState::new(&shared.limits);
+    let run = LayoutRun {
+        settings,
+        shared,
+        state: &state,
+    };
+    let mut pages = layout_chapters_inner(fs, book, run, font_aliases, range, true, None, latin);
     // The pages are composed now: put each page's items in painting order.
     for page in &mut pages {
         page.sort_by_paint_order();
     }
-    let cut = CUT.with(|c| c.take());
+    let cut = state.cut.take();
+    let reads = state.reads.take();
+    if let Some(error) = reads.retry {
+        return LayoutOutcome {
+            unreadable: Some(error),
+            ..LayoutOutcome::default()
+        };
+    }
     LayoutOutcome {
         pages,
         cut,
         unreadable: None,
+        broken_resource: reads.broken,
     }
 }
 
@@ -8904,13 +9020,14 @@ fn text_chars(xhtml: &str) -> usize {
 fn layout_chapters_inner(
     fs: &mut FontSystem,
     book: &Book,
-    settings: &LayoutSettings,
+    run: LayoutRun,
     font_aliases: &[FontAlias],
     range: &[ChapterText],
     apply_page_margins: bool,
     parsed_css: Option<StyleSheet>,
     latin: bool,
 ) -> Vec<Page> {
+    let settings = run.settings;
     let vertical = match settings.writing_mode {
         Some(WritingMode::Vertical) => true,
         Some(WritingMode::Horizontal) => false,
@@ -8940,6 +9057,7 @@ fn layout_chapters_inner(
             line_height: 1.8,
             root_line_height: 1.8,
             abs_scale: settings.font_size / 16.0,
+            match_work: Some(&run.state.match_work_left),
         };
         if let Some(m) = sheet
             .page_margins(&ctx)
@@ -8954,7 +9072,10 @@ fn layout_chapters_inner(
                 return layout_chapters_inner(
                     fs,
                     book,
-                    &sided,
+                    LayoutRun {
+                        settings: &sided,
+                        ..run
+                    },
                     font_aliases,
                     range,
                     false,
@@ -8968,7 +9089,10 @@ fn layout_chapters_inner(
         let mut pages = layout_chapters_inner(
             fs,
             book,
-            &adjusted,
+            LayoutRun {
+                settings: &adjusted,
+                ..run
+            },
             font_aliases,
             range,
             false,
@@ -8998,6 +9122,7 @@ fn layout_chapters_inner(
         line_height: if vertical { 1.9 } else { 1.8 },
         root_line_height: if vertical { 1.9 } else { 1.8 },
         abs_scale: settings.font_size / 16.0,
+        match_work: Some(&run.state.match_work_left),
     };
     let body_path = [ElemRef::new("html"), ElemRef::bare("body")];
     let body_style = css.resolve_path_refs(&[&body_path[0], &body_path[1]], &resolve_ctx);
@@ -9032,14 +9157,15 @@ fn layout_chapters_inner(
         .han_form()
         .or_else(|| settings.default_han());
     let mut shaper = Shaper::new(fs)
+        .with_item_limit(run.shared.limits.items)
         .with_own_fonts(font_aliases)
         .with_han(han)
         .with_generic_families(&settings.generic_families)
         .with_body_family(&settings.font_family)
         .with_latin(latin)
         .with_chapter_chars(chapter_chars);
-    let mut image_cache: HashMap<String, Option<ImageHandle>> = HashMap::new();
-    let mut bg_cache: HashMap<String, Option<ImageHandle>> = HashMap::new();
+    let mut image_cache = ImageCache::new(&run.state.reads);
+    let mut bg_cache = ImageCache::new(&run.state.reads);
     let mut svg_fonts: SvgFontCache = None;
     let mut segments: Vec<Segment> = Vec::new();
     // Chapter-declared stylesheets (link/style/@import) replace
@@ -9074,7 +9200,7 @@ fn layout_chapters_inner(
             blocks,
             &elems,
             book,
-            settings,
+            run,
             active_sheet,
             &resolve_ctx,
             font_aliases,
@@ -9161,8 +9287,8 @@ fn layout_chapters_inner(
     // （1 ページに多くの項目が入る）ので、出力が増え続ける本はここで打ち切る。
     // 残りは捨て、ここまでに組めたページを返す。
     // どちらで止まったかは `note_cut` で控え、呼び出し元が知らせにする。
-    let page_ceiling = max_pages();
-    let item_ceiling = max_display_items();
+    let page_ceiling = run.shared.limits.pages;
+    let item_ceiling = run.shared.limits.items;
     let mut counted_pages = 0usize;
     let mut finished_items = 0usize;
     let mut seg_idx = 0usize;
@@ -9189,7 +9315,8 @@ fn layout_chapters_inner(
             counted_pages += 1;
         }
         if finished_items + page.items.len() >= item_ceiling {
-            note_cut(LayoutCeiling::DisplayItems(item_ceiling));
+            run.state
+                .note_cut(LayoutCeiling::DisplayItems(item_ceiling));
             break;
         }
         let segment = &segments[seg_idx];
@@ -10889,7 +11016,7 @@ fn layout_chapters_inner(
     // 項目の上限で止まったときは上で控えてある。ここで残りの区間が余っているのは、
     // ページ数の上限でループを抜けたとき。
     if seg_idx < segments.len() {
-        note_cut(LayoutCeiling::Pages(page_ceiling));
+        run.state.note_cut(LayoutCeiling::Pages(page_ceiling));
     }
     if !page.items.is_empty() || pages.is_empty() {
         pages.push(page);
@@ -10986,7 +11113,8 @@ fn layout_chapters_inner(
 
     // 字体が字数より増やす字形の余地を使い切ったら、章に 1 回だけ知らせる（本文は切らない）。
     if shaper.take_glyph_limit_hit() {
-        note_cut(LayoutCeiling::GlyphAllowance(shaper.glyph_allowance()));
+        run.state
+            .note_cut(LayoutCeiling::GlyphAllowance(shaper.glyph_allowance()));
     }
 
     // 位置の調整がすべて済んでから、`transform` のある字と画像のリンクの矩形を、
@@ -11035,7 +11163,10 @@ fn layout_chapters_inner(
                             .or_insert_with(|| {
                                 let chapter = book.chapter_ref(ci);
                                 chapter
-                                    .and_then(|c| Some((c.xhtml().ok()?, c.href())))
+                                    .and_then(|c| {
+                                        let xhtml = c.xhtml().map(Some);
+                                        Some((run.state.reads.borrow_mut().take(xhtml)?, c.href()))
+                                    })
                                     .map(|(xhtml, href)| {
                                         crate::html::parse_chapter_anchors(xhtml, href)
                                     })
@@ -11761,7 +11892,8 @@ mod security_tests {
             book.images
                 .insert(format!("dir{width}/mark.png"), png.into());
         }
-        let found = resolve_image_url("mark.png", &book, &mut HashMap::new()).unwrap();
+        let reads = std::cell::RefCell::default();
+        let found = resolve_image_url("mark.png", &book, &mut ImageCache::new(&reads)).unwrap();
         assert_eq!(found.decode().unwrap().width, 1);
     }
 

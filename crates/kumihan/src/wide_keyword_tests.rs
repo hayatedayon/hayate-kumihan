@@ -12,7 +12,7 @@ fn elem(tag: &str, class: Option<&str>) -> ElemRef {
     e
 }
 
-fn ctx() -> ResolveContext {
+fn ctx() -> ResolveContext<'static> {
     ResolveContext {
         root_font_size: F,
         rem_font_size: F,
@@ -22,6 +22,7 @@ fn ctx() -> ResolveContext {
         line_height: 1.8,
         root_line_height: 1.8,
         abs_scale: F / 16.0,
+        match_work: None,
     }
 }
 
