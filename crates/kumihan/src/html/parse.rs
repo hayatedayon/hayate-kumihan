@@ -316,6 +316,10 @@ pub(crate) fn parse_chapter_traced(
     let mut semantic_marks: Vec<SemanticMark> = Vec::new();
     // Blocks that hold only an `<hr>` mark, in order.
     let mut rule_blocks: Vec<usize> = Vec::new();
+    // `<hr>` が分けただけで、次の塊と同じ字の続きにある塊。出どころを控える読みだけが使う。
+    let mut split_by_rule: Vec<usize> = Vec::new();
+    // 塊の要素の開きと閉じで字の続きが切れた所（その後ろで最初に作る塊の番号）。
+    let mut block_edges: Vec<usize> = Vec::new();
 
     // `current` の先頭から続く、空白だけの字の行内の数。`<hr>` のたびに先頭から数え直さないために覚える。
     let blank_prefix = Cell::new(0usize);
@@ -844,12 +848,10 @@ pub(crate) fn parse_chapter_traced(
                         ctx: context(&elems, &stack, chapter_href),
                         depth,
                         start: lexeme.start,
-                        sources: if origins.is_on() {
-                            vec![Part::anchor(lexeme.start)]
-                        } else {
-                            Vec::new()
-                        },
+                        sources: Vec::new(),
                     });
+                    // ルビの印は、中の画像や改行より前に置く。親の字は、後で `ruby` の行内に付く。
+                    origins.push(blocks.len(), current.len(), Part::anchor(lexeme.start));
                 } else {
                     origins.push(blocks.len(), current.len(), Part::anchor(lexeme.start));
                 }
@@ -981,7 +983,11 @@ pub(crate) fn parse_chapter_traced(
                 blank_prefix.set(blank);
                 let alone = blank == current.len();
                 if alone {
+                    let before = blocks.len();
                     flush(&mut blocks, &cur_tag, &cur_class, cur_elem, &mut current);
+                    if origins.is_on() && blocks.len() > before {
+                        split_by_rule.push(before);
+                    }
                 }
                 let mut ctx = context(&elems, &stack, chapter_href);
                 if opts.build_blocks {
@@ -1004,6 +1010,9 @@ pub(crate) fn parse_chapter_traced(
                         }
                     }
                     rule_blocks.push(blocks.len());
+                    if origins.is_on() {
+                        split_by_rule.push(blocks.len());
+                    }
                     flush(
                         &mut blocks,
                         "hr",
@@ -1122,6 +1131,9 @@ pub(crate) fn parse_chapter_traced(
             }
             _ if BLOCK_TAGS.contains(&name.as_str()) => {
                 flush(&mut blocks, &cur_tag, &cur_class, cur_elem, &mut current);
+                if origins.is_on() {
+                    block_edges.push(blocks.len());
+                }
                 if opts.build_blocks {
                     if closing {
                         cur_tag = "body".to_string();
@@ -1350,8 +1362,23 @@ pub(crate) fn parse_chapter_traced(
     };
 
     if let Some(trace) = trace {
-        let counted: Vec<bool> = blocks.iter().map(has_content).collect();
-        *trace = origins.finish(&pos_at, &counted, pos);
+        let content: Vec<bool> = blocks.iter().map(has_content).collect();
+        // `<hr>` で分かれただけの塊は、続きの塊が数えられるなら、同じ続きとして位置の手がかりに使う。
+        // 位置は続きの塊の始まり。
+        let mut near_content = content.clone();
+        let mut near_positions = pos_at.clone();
+        for &block in split_by_rule.iter().rev() {
+            let next = block + 1;
+            if near_content.get(next) == Some(&true)
+                && !content[block]
+                && block_edges.binary_search(&next).is_err()
+            {
+                near_content[block] = true;
+                let start = near_positions[next].first().copied().unwrap_or(pos);
+                near_positions[block].iter_mut().for_each(|p| *p = start);
+            }
+        }
+        *trace = origins.finish(&near_positions, &content, &near_content, pos);
         for run in trace.iter_mut() {
             run.src = source_map.source(run.src);
         }

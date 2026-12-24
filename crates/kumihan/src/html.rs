@@ -1,16 +1,12 @@
 //! Chapter markup: XHTML into blocks and inlines.
 
-mod elem;
-// `cfi` が使うまで、テストだけが読む。
-#[allow(dead_code, unused_imports)]
 mod count_tree;
+mod elem;
 mod inert;
 mod lex;
 mod media;
 mod model;
 mod nodes;
-// `cfi` が使うまで、テストだけが読む。
-#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 mod origins;
 #[cfg(test)]
 mod origins_tests;
@@ -25,7 +21,6 @@ mod tag;
 mod time_tests;
 mod tree;
 
-#[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use count_tree::*;
 pub(crate) use elem::*;
 pub(crate) use inert::*;

@@ -45,7 +45,7 @@ pub(crate) struct OriginRun {
     /// 章の文字列（下ごしらえの前）の中のバイト位置。
     pub(crate) src: usize,
     pub(crate) kind: OriginKind,
-    /// 字の塊が本文に数えられるか。数えない塊の字は、長さ 0。
+    /// この位置を CFI にするときの手がかりに使えるか。本文に数えない塊の字は、長さ 0。
     pub(crate) counted: bool,
 }
 
@@ -108,10 +108,12 @@ impl Origins {
     }
 
     /// 文字位置が決まった後で、出どころを本文の順の並びにする。`positions[塊][行内]` はその行内の
-    /// 文字位置（末尾の 1 つは塊の終わり）、`counted[塊]` はその塊を本文に数えるか、`end` は章の字数。
+    /// 文字位置（末尾の 1 つは塊の終わり）、`content[塊]` はその塊の字を本文に数えるか、`counted[塊]`
+    /// は位置の手がかりに使えるか、`end` は章の字数。
     pub(crate) fn finish(
         mut self,
         positions: &[Vec<usize>],
+        content: &[bool],
         counted: &[bool],
         end: usize,
     ) -> Vec<OriginRun> {
@@ -134,7 +136,11 @@ impl Origins {
                     .copied()
                     .unwrap_or(end),
             };
-            let len = if counted { part.len } else { 0 };
+            let len = if content.get(block).copied().unwrap_or(true) {
+                part.len
+            } else {
+                0
+            };
             previous = Some((block, inline, start + len));
             runs.push(OriginRun {
                 plain_start: start,

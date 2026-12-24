@@ -1,12 +1,16 @@
 //! CFI の段を数えるための木。下ごしらえの前の章を本文と同じ字句の読み方で 1 度読み、要素の親と順、
 //! `id`、要素の間の字の区画だけを持つ。本文にする字は決めない。
 
+use std::borrow::Cow;
+
 use super::*;
 
 /// 木にする深さの上限。超えた分は、親の子として平らに並べる。
-const MAX_DEPTH: usize = 256;
+pub(crate) const MAX_COUNT_DEPTH: usize = 256;
 /// 読む塊の数の上限。超えた残りは、1 つの字として扱う。
 const MAX_NODES: usize = 1_000_000;
+/// `id` を探す属性の数の上限。
+const MAX_ID_SEARCH: usize = 128;
 /// `id` の長さの上限（バイト）。
 const MAX_ID_BYTES: usize = 8192;
 
@@ -17,6 +21,30 @@ pub(crate) const BEFORE_ROOT_FLOOR: usize = 900_000;
 
 /// 根に選ばない要素。`html` の無い章で、本文より前に書かれる物。
 const NOT_ROOT: &[&str] = &["head", "meta", "link", "style", "title", "script"];
+
+/// [`CountTree::chars_before`] が数え終えた所。
+#[derive(Debug, Default)]
+pub(crate) struct CharCursor {
+    mark: usize,
+    src: usize,
+    chars: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_read(bytes: usize) {
+    READ.with(|r| r.set(r.get() + bytes));
+}
+
+/// 字の位置を数えるために読み直したバイト数を返して、0 に戻す。
+#[cfg(test)]
+pub(crate) fn take_read() -> usize {
+    READ.with(|r| r.replace(0))
+}
 
 #[derive(Debug, Clone, Copy)]
 enum Child {
@@ -64,6 +92,16 @@ pub(crate) struct CountTree {
     pub(crate) root: usize,
     /// 深さの上限を超えて、平らに並べた要素がある。
     pub(crate) flattened: bool,
+}
+
+/// XML の読み手と同じく、書かれた `\r\n` と単独の `\r` を `\n` 1 つにする（XML 1.0 の 2.11）。
+/// 文字参照の `&#13;` は戻す前なので残る。
+fn line_ends(written: &str) -> Cow<'_, str> {
+    if written.contains('\r') {
+        Cow::Owned(written.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(written)
+    }
 }
 
 struct Builder {
@@ -126,11 +164,11 @@ impl CountTree {
                 top,
                 lexeme.start - lexeme.text.len(),
                 lexeme.start,
-                &decode_entities(lexeme.text),
+                &decode_entities(&line_ends(lexeme.text)),
                 false,
             );
             if let Some(literal) = lexer.literal(&lexeme) {
-                tree.add_text(top, lexeme.start, lexeme.end, literal, true);
+                tree.add_text(top, lexeme.start, lexeme.end, &line_ends(literal), true);
                 continue;
             }
             let Some(tag) = lexer.body(&lexeme) else {
@@ -143,13 +181,13 @@ impl CountTree {
             }
             let closing = trimmed.starts_with('/');
             let self_closing = trimmed.ends_with('/');
-            let name: String = trimmed
+            let written: String = trimmed
                 .trim_start_matches('/')
                 .chars()
                 .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
                 .collect::<String>()
                 .to_ascii_lowercase();
-            let name = name.rsplit(':').next().unwrap_or("").to_string();
+            let name = written.rsplit(':').next().unwrap_or("").to_string();
             if name.is_empty() {
                 continue;
             }
@@ -167,13 +205,24 @@ impl CountTree {
                 }
                 continue;
             }
-            let id = tag_attr(tag, "id").map(|v| {
-                let mut id = v.into_owned();
+            // `id` を探すのは、先頭の属性だけ。
+            let id_attribute = attributes(tag)
+                .take(MAX_ID_SEARCH)
+                .find(|a| a.name.eq_ignore_ascii_case("id"));
+            let id = id_attribute.map(|a| {
+                let mut id = attr_value(a.value).into_owned();
                 crate::book::truncate_to_char_boundary(&mut id, MAX_ID_BYTES);
                 id
             });
             let element = tree.elements.len();
-            let void = self_closing || VOID_ELEMENTS.contains(&name.as_str());
+            // 名前だけで空要素とみなすのは HTML の要素だけ。接頭辞つきの名前と、`svg`・`math` の中の
+            // 同じ名前（SVG の `image` は子を持てる）は、書かれた開きと閉じのとおりに数える。
+            let void = self_closing
+                || (VOID_ELEMENTS.contains(&name.as_str())
+                    && written == name
+                    && !stack
+                        .iter()
+                        .any(|&e| matches!(tree.elements[e].name.as_str(), "svg" | "math")));
             tree.elements.push(CountElement {
                 name,
                 id,
@@ -183,7 +232,7 @@ impl CountTree {
             let top = stack[stack.len() - 1];
             if void {
                 tree.attach(top, element);
-            } else if stack.len() <= MAX_DEPTH {
+            } else if stack.len() <= MAX_COUNT_DEPTH {
                 stack.push(element);
             } else {
                 flattened = true;
@@ -192,8 +241,8 @@ impl CountTree {
         }
         let rest_from = unread.unwrap_or(xhtml.len() - lexer.rest().len());
         if let Some(&top) = stack.last() {
-            let rest = decode_entities(&xhtml[rest_from..]);
-            tree.add_text(top, rest_from, xhtml.len(), &rest, false);
+            let rest = line_ends(&xhtml[rest_from..]);
+            tree.add_text(top, rest_from, xhtml.len(), &decode_entities(&rest), false);
         }
         while stack.len() > 1 {
             if let Some(element) = stack.pop() {
@@ -222,7 +271,15 @@ impl CountTree {
     }
 
     /// 区画 `chunk` の字のうち、章の位置 `src` より前にある、本文で数える字の数。`xhtml` は木を作った章。
-    pub(crate) fn chars_before(&self, chunk: usize, src: usize, xhtml: &str) -> usize {
+    ///
+    /// 同じ塊の中を続けて尋ねるときは、`cursor` の位置から先だけを数える。
+    pub(crate) fn chars_before(
+        &self,
+        chunk: usize,
+        src: usize,
+        xhtml: &str,
+        cursor: &mut CharCursor,
+    ) -> usize {
         let marks = &self.chunks[chunk].marks;
         let after = marks.partition_point(|m| m.0 <= src);
         let Some(&(start, before, literal)) = after.checked_sub(1).and_then(|i| marks.get(i))
@@ -233,10 +290,21 @@ impl CountTree {
             return before;
         }
         // 除いた所をまたいで分けた出どころは、塊の途中を指す。
-        let inside = xhtml
-            .get(start..src)
-            .map_or(0, |s| plain_char_count(&decode_entities(s)));
-        before + inside
+        if cursor.mark != start || cursor.src > src || cursor.src < start {
+            *cursor = CharCursor {
+                mark: start,
+                src: start,
+                chars: before,
+            };
+        }
+        let added = xhtml.get(cursor.src..src).map_or(0, |s| {
+            #[cfg(test)]
+            count_read(s.len());
+            plain_char_count(&decode_entities(s))
+        });
+        cursor.src = src;
+        cursor.chars += added;
+        cursor.chars
     }
 
     /// 開きタグが `src` から始まる要素。要素の番号は、開きタグの順。
@@ -336,5 +404,40 @@ fn number(elements: &mut [CountElement], chunks: &mut [Chunk], root: usize) {
                 chunks[c].step = seen * 2 + 1;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn steps_to(xhtml: &str, name: &str) -> Vec<usize> {
+        let tree = CountTree::build(xhtml);
+        let element = tree
+            .elements
+            .iter()
+            .position(|e| e.name == name)
+            .expect(name);
+        tree.path(element)
+            .into_iter()
+            .map(|(step, _)| step)
+            .collect()
+    }
+
+    /// 子を持てる要素は、HTML の空要素と同じ名前でも、書かれたとおりに段を数える。
+    #[test]
+    fn elements_that_only_share_a_name_with_a_void_one_keep_their_children() {
+        let page = |body: &str| format!("<html><head></head><body>{body}<p>後</p></body></html>");
+        let svg = page("<svg><image href=\"a.png\"><title>t</title></image><g/></svg>");
+        assert_eq!(steps_to(&svg, "g"), [4, 2, 4]);
+        assert_eq!(steps_to(&svg, "p"), [4, 4]);
+        for first in [
+            "<m:source><m:part>t</m:part></m:source>",
+            "<x:col><x:part>t</x:part></x:col>",
+        ] {
+            assert_eq!(steps_to(&page(first), "p"), [4, 4], "{first}");
+        }
+        // HTML の空要素は、閉じが無くても子を持たない。
+        assert_eq!(steps_to(&page("<div><br><b>x</b></div>"), "b"), [4, 2, 4]);
     }
 }

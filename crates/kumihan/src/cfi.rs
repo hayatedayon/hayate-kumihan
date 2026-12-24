@@ -23,8 +23,10 @@
 //! nearest plain-text position. Malformed or oversized CFIs
 //! return `None`; CFIs are untrusted input like the book itself.
 
+use std::collections::HashMap;
+
 use crate::book::{Book, Chapter};
-use crate::html::{decode_entities, Lexer, BLOCK_TAGS};
+use crate::html::{trace_origins, CharCursor, CountTree, OriginKind, BEFORE_ROOT_FLOOR};
 use crate::location::{BookPosition, CharOffset, TextRange};
 
 /// A range between two positions (marker / selection span).
@@ -83,8 +85,6 @@ impl CfiRange {
 const MAX_CFI_BYTES: usize = 8192;
 const MAX_CFI_STEPS: usize = 512;
 const MAX_CFI_OFFSET: usize = 10_000_000;
-const MAX_DOM_DEPTH: usize = 256;
-const MAX_DOM_NODES: usize = 1_000_000;
 
 /// Generate the CFI for a position.
 /// Offsets past the chapter end clamp to the end.
@@ -142,7 +142,11 @@ pub fn cfi_for_range(book: &Book, start: BookPosition, end: BookPosition) -> Opt
         } else {
             (start, end)
         };
-        let a = point_for_position(book, start.chapter_index, start.char_offset.get())?;
+        let a = if start < end {
+            range_start_point(book, start.chapter_index, start.char_offset.get())?
+        } else {
+            point_for_position(book, start.chapter_index, start.char_offset.get())?
+        };
         let b = point_for_position(book, end.chapter_index, end.char_offset.get())?;
         // Longest common prefix, but never absorb a terminating
         // offset into the parent: offsets stay in the local paths.
@@ -324,11 +328,10 @@ fn parse_components(s: &str) -> Option<Vec<Component>> {
                     return None;
                 }
                 let assertion = if i < bytes.len() && bytes[i] == b'[' {
-                    let (value, next) = parse_assertion(s, i)?;
+                    // Parameters (side bias etc.) are not part of the ID.
+                    let (fields, next) = parse_assertion(s, i)?;
                     i = next;
-                    // An assertion may carry parameters after ';'
-                    // (side bias etc.); the ID is the first field.
-                    let id = value.split(';').next().unwrap_or("").trim().to_string();
+                    let id = fields.join(",").trim().to_string();
                     if id.is_empty() {
                         None
                     } else {
@@ -360,14 +363,13 @@ fn parse_components(s: &str) -> Option<Vec<Component>> {
                 // `[before]` plus `;` parameters (side bias).
                 let mut text_assertion: Option<(String, String)> = None;
                 if i < bytes.len() && bytes[i] == b'[' {
-                    let (value, next) = parse_assertion(s, i)?;
+                    let (fields, next) = parse_assertion(s, i)?;
                     i = next;
-                    let value = value.split(';').next().unwrap_or("");
-                    if !value.is_empty() {
-                        text_assertion = Some(match value.split_once(',') {
-                            Some((before, after)) => (before.to_string(), after.to_string()),
-                            None => (value.to_string(), String::new()),
-                        });
+                    let mut fields = fields.into_iter();
+                    let before = fields.next().unwrap_or_default();
+                    let after = fields.collect::<Vec<_>>().join(",");
+                    if !(before.is_empty() && after.is_empty()) {
+                        text_assertion = Some((before, after));
                     }
                 }
                 components.push(match text_assertion {
@@ -400,23 +402,39 @@ fn parse_components(s: &str) -> Option<Vec<Component>> {
     Some(components)
 }
 
-/// Parse `[...]` at `start`, returning the unescaped content and
-/// the index just past the closing bracket.
-fn parse_assertion(s: &str, start: usize) -> Option<(String, usize)> {
-    let mut out = String::new();
+/// Parse `[...]` at `start`: the comma-separated values in front of the
+/// parameters, unescaped, and the index just past the closing bracket. Only a
+/// `,` or `;` written without `^` separates.
+fn parse_assertion(s: &str, start: usize) -> Option<(Vec<String>, usize)> {
+    let mut fields = vec![String::new()];
+    let mut in_parameters = false;
+    let mut length = 0usize;
     let mut chars = s[start + 1..].char_indices();
     while let Some((rel, c)) = chars.next() {
-        match c {
-            '^' => {
-                if let Some((_, next)) = chars.next() {
-                    out.push(next);
-                }
+        let c = match c {
+            '^' => match chars.next() {
+                Some((_, escaped)) => escaped,
+                None => break,
+            },
+            ']' => return Some((fields, start + 1 + rel + 1)),
+            ';' => {
+                in_parameters = true;
+                continue;
             }
-            ']' => return Some((out, start + 1 + rel + 1)),
-            _ => out.push(c),
-        }
-        if out.len() > 1024 {
+            ',' if !in_parameters => {
+                fields.push(String::new());
+                continue;
+            }
+            c => c,
+        };
+        length += c.len_utf8();
+        if length > 1024 {
             return None;
+        }
+        if !in_parameters {
+            if let Some(field) = fields.last_mut() {
+                field.push(c);
+            }
         }
     }
     None
@@ -465,6 +483,24 @@ fn point_for_position(
     chapter_index: usize,
     char_offset: usize,
 ) -> Option<Vec<Component>> {
+    point_at(book, chapter_index, char_offset, false)
+}
+
+/// The point a non-empty range starts at.
+fn range_start_point(
+    book: &Book,
+    chapter_index: usize,
+    char_offset: usize,
+) -> Option<Vec<Component>> {
+    point_at(book, chapter_index, char_offset, true)
+}
+
+fn point_at(
+    book: &Book,
+    chapter_index: usize,
+    char_offset: usize,
+    starts_range: bool,
+) -> Option<Vec<Component>> {
     let chapter = book.chapters.get(chapter_index)?;
     let spine_step = if book.spine_cfi_step == 0 {
         6
@@ -493,10 +529,15 @@ fn point_for_position(
         Component::Indirection,
     ];
     let mapped = ChapterMap::build(chapter);
-    let content = mapped.components_for_offset(char_offset);
+    let formula = starts_range
+        .then(|| mapped.formula_around(char_offset))
+        .flatten();
+    let inside_formula = formula.is_some();
+    let content = formula.unwrap_or_else(|| mapped.components_for_offset(char_offset));
     // In a chapter nested beyond the depth cap, the tree is flattened and a path can
     // lead back to another position. Such a position gets no CFI.
-    if mapped.flattened
+    if mapped.flattened()
+        && !inside_formula
         && mapped.offset_for_components(&content) != char_offset.min(mapped.plain_len)
     {
         return None;
@@ -585,451 +626,156 @@ fn resolve_point(book: &Book, components: &[Component]) -> Option<BookPosition> 
 }
 
 // ----------------------------------------------------------------
-// Chapter DOM + plain-text mapping
+// Chapter tree + plain-text mapping
 // ----------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-struct Node {
-    tag: String,
-    id: Option<String>,
-    alttext: Option<String>,
-    children: Vec<Child>,
-}
-
-#[derive(Debug, Clone)]
-enum Child {
-    Element(Node),
-    Text(String),
-}
-
-const VOID_TAGS: &[&str] = &["br", "img", "image", "hr", "meta", "link", "input", "wbr"];
-const SKIP_TAGS: &[&str] = &["head", "style", "script", "title"];
-
-fn parse_attrs(tag: &str) -> Vec<(String, String)> {
-    let mut attrs = Vec::new();
-    let bytes = tag.as_bytes();
-    let mut i = 0usize;
-    // Skip the tag name.
-    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
-        i += 1;
-    }
-    while i < bytes.len() && attrs.len() < 128 {
-        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let name_start = i;
-        while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'='
-            && bytes[i] != b'/'
-        {
-            i += 1;
-        }
-        let name = tag[name_start..i].to_ascii_lowercase();
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let mut value = String::new();
-        if i < bytes.len() && bytes[i] == b'=' {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
-                let quote = bytes[i];
-                i += 1;
-                let value_start = i;
-                while i < bytes.len() && bytes[i] != quote {
-                    i += 1;
-                }
-                value = tag[value_start..i].to_string();
-                i = (i + 1).min(bytes.len());
-            } else {
-                let value_start = i;
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                value = tag[value_start..i].to_string();
-            }
-        }
-        crate::book::truncate_to_char_boundary(&mut value, 8192);
-        if !name.is_empty() {
-            attrs.push((name, decode_entities(&value)));
-        }
-    }
-    attrs
-}
-
-fn push_text(parent: &mut Node, text: String) {
-    if text.is_empty() {
-        return;
-    }
-    if let Some(Child::Text(last)) = parent.children.last_mut() {
-        last.push_str(&text);
-    } else {
-        parent.children.push(Child::Text(text));
-    }
-}
-
-/// Tolerant XHTML -> DOM tree. The root is a synthetic
-/// `#document` node; malformed markup degrades to a flattened
-/// tree instead of failing, mirroring `parse_chapter`.
-fn parse_dom(xhtml: &str) -> (Node, bool) {
-    let mut stack: Vec<Node> = vec![Node {
-        tag: "#document".to_string(),
-        id: None,
-        alttext: None,
-        children: Vec::new(),
-    }];
-    // 本文と同じ区切り方で読む。
-    let mut lexer = Lexer::new(xhtml);
-    // 読み切らずに止めたときに、字として足す残り。
-    let mut unread = None;
-    let mut node_count = 0usize;
-    let mut flattened = false;
-    while let Some(lexeme) = lexer.next_lexeme() {
-        node_count += 1;
-        if node_count > MAX_DOM_NODES {
-            unread = Some(&xhtml[lexeme.start - lexeme.text.len()..]);
-            break;
-        }
-        if let Some(parent) = stack.last_mut() {
-            push_text(parent, decode_entities(lexeme.text));
-            if let Some(literal) = lexer.literal(&lexeme) {
-                push_text(parent, literal.to_string());
-                continue;
-            }
-        }
-        let Some(tag) = lexer.body(&lexeme) else {
-            unread = Some(&xhtml[lexeme.start..]);
-            break;
-        };
-        let trimmed = tag.trim();
-        if trimmed.starts_with('!') || trimmed.starts_with('?') {
-            continue; // doctype / processing instruction
-        }
-        let closing = trimmed.starts_with('/');
-        let self_closing = trimmed.ends_with('/');
-        let name: String = trimmed
-            .trim_start_matches('/')
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
-            .collect::<String>()
-            .to_ascii_lowercase();
-        let name = name.rsplit(':').next().unwrap_or("").to_string();
-        if name.is_empty() {
-            continue;
-        }
-        if closing {
-            if let Some(pos) = stack.iter().rposition(|n| n.tag == name) {
-                if pos > 0 {
-                    let finished: Vec<Node> = stack.drain(pos..).collect();
-                    if let Some(parent) = stack.last_mut() {
-                        for node in finished {
-                            parent.children.push(Child::Element(node));
-                        }
-                    }
-                }
-            }
-            continue;
-        }
-        let attrs = parse_attrs(trimmed);
-        let attr = |key: &str| attrs.iter().find(|(n, _)| n == key).map(|(_, v)| v.clone());
-        let node = Node {
-            tag: name.clone(),
-            id: attr("id"),
-            alttext: attr("alttext"),
-            children: Vec::new(),
-        };
-        if self_closing || VOID_TAGS.contains(&name.as_str()) {
-            if let Some(parent) = stack.last_mut() {
-                parent.children.push(Child::Element(node));
-            }
-        } else if stack.len() <= MAX_DOM_DEPTH {
-            stack.push(node);
-        } else if let Some(parent) = stack.last_mut() {
-            // Flatten beyond the depth cap, like parse_chapter.
-            flattened = true;
-            parent.children.push(Child::Element(node));
-        }
-    }
-    let rest = unread.unwrap_or_else(|| lexer.rest());
-    if !rest.is_empty() {
-        if let Some(parent) = stack.last_mut() {
-            push_text(parent, decode_entities(rest));
-        }
-    }
-    while stack.len() > 1 {
-        let node = stack.pop().expect("stack above root");
-        if let Some(parent) = stack.last_mut() {
-            parent.children.push(Child::Element(node));
-        }
-    }
-    (stack.pop().expect("document root"), flattened)
-}
-
-/// The content-document root element: `<html>` when present,
-/// otherwise the first element (often `<body>`), otherwise the
-/// synthetic document node.
-fn content_root(document: &Node) -> &Node {
-    let elements: Vec<&Node> = document
-        .children
-        .iter()
-        .filter_map(|c| match c {
-            Child::Element(n) => Some(n),
-            Child::Text(_) => None,
-        })
-        .collect();
-    if let Some(html) = elements.iter().find(|n| n.tag == "html") {
-        return html;
-    }
-    elements.first().copied().unwrap_or(document)
-}
-
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SegmentKind {
-    /// Real text node; `text` is its decoded content.
-    Text,
-    /// Synthetic plain-text characters (block separator handled
-    /// separately; `<br>`, table cell end, flattened MathML).
+    /// Characters written in a text chunk of the chapter.
+    Text {
+        chunk: usize,
+        /// Counted chars of the chunk in front of this segment.
+        base: usize,
+    },
+    /// Characters the text reading adds for an element (`<br>`, table cell end, quotes,
+    /// form values, MathML).
     Synthetic,
-    /// Zero-width anchor (image, inline SVG, empty ruby).
+    /// The value or placeholder a form control shows.
+    Value,
+    /// Zero-width anchor (image, inline SVG, ruby).
     Zero,
 }
 
 #[derive(Debug, Clone)]
 struct Segment {
     kind: SegmentKind,
-    /// DOM path of the text node (Text) or element (others).
+    /// Path of the text chunk (Text) or element (others).
     path: Vec<Component>,
-    text: String,
     plain_start: usize,
     plain_len: usize,
     /// Whether the segment's block survived plain-text filtering.
     counted: bool,
 }
 
+/// Where every part of the chapter plain text sits in the element tree that CFI steps count.
+/// The characters come from the text reading itself ([`trace_origins`]); the tree only says
+/// which child each element and text chunk is.
 struct ChapterMap {
+    tree: CountTree,
     segments: Vec<Segment>,
     plain_len: usize,
-    /// Some elements were nested beyond [`MAX_DOM_DEPTH`] and flattened, so the tree
-    /// does not follow the markup there.
-    flattened: bool,
-}
-
-struct RawSegment {
-    kind: SegmentKind,
-    path: Vec<Component>,
-    text: String,
-    plain_len: usize,
-    content: bool,
-}
-
-fn plain_count(s: &str) -> usize {
-    s.chars()
-        .filter(|c| !matches!(c, '\n' | '\r' | '\t'))
-        .count()
-}
-
-fn math_text(node: &Node) -> String {
-    if let Some(alt) = &node.alttext {
-        if !alt.trim().is_empty() {
-            return alt.clone();
-        }
-    }
-    fn walk(node: &Node, out: &mut String) {
-        let mut element_children = 0usize;
-        for child in &node.children {
-            match child {
-                Child::Text(text) => {
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        out.push_str(trimmed);
-                    }
-                }
-                Child::Element(child_node) => {
-                    if element_children >= 1 {
-                        match node.tag.as_str() {
-                            "mfrac" if element_children == 1 => out.push('/'),
-                            "msup" if element_children == 1 => out.push('^'),
-                            "msub" if element_children == 1 => out.push('_'),
-                            _ => {}
-                        }
-                    }
-                    element_children += 1;
-                    match child_node.tag.as_str() {
-                        "msqrt" | "mroot" => {
-                            out.push_str("√(");
-                            walk(child_node, out);
-                            out.push(')');
-                        }
-                        "mspace" => out.push(' '),
-                        _ => walk(child_node, out),
-                    }
-                }
-            }
-            if out.len() > 64 * 1024 {
-                return;
-            }
-        }
-    }
-    let mut out = String::new();
-    walk(node, &mut out);
-    out
 }
 
 impl ChapterMap {
     fn build(chapter: &Chapter) -> Self {
-        let (document, flattened) = parse_dom(&chapter.xhtml);
-        let root = content_root(&document).clone();
-        let mut groups: Vec<Vec<RawSegment>> = Vec::new();
-        let mut current: Vec<RawSegment> = Vec::new();
-        Self::walk(&root, &[], false, &mut groups, &mut current);
-        if !current.is_empty() {
-            groups.push(current);
-        }
-        // Assign plain-text offsets exactly like parse_chapter:
-        // content blocks separated by one '\n', whitespace-only
-        // blocks dropped.
-        let mut segments = Vec::new();
-        let mut pos = 0usize;
-        let mut first = true;
-        for group in groups {
-            let counted = group.iter().any(|s| s.content);
-            if counted {
-                if !first {
-                    pos += 1; // block separator
+        let xhtml = chapter.xhtml.as_str();
+        let (plain_len, runs) = trace_origins(xhtml, &chapter.href);
+        let tree = CountTree::build(xhtml);
+        let closed: HashMap<usize, usize> = tree
+            .elements
+            .iter()
+            .enumerate()
+            .filter_map(|(element, e)| Some((e.close?, element)))
+            .collect();
+        let mut segments: Vec<Segment> = Vec::with_capacity(runs.len());
+        let mut cursor = CharCursor::default();
+        for run in runs {
+            let (kind, path) = match run.kind {
+                OriginKind::Text => {
+                    let Some(chunk) = tree.chunk_at(run.src) else {
+                        continue;
+                    };
+                    let base = tree.chars_before(chunk, run.src, xhtml, &mut cursor);
+                    // One chunk read in several pieces (split by a comment, say) is one segment.
+                    if let Some(last) = segments.last_mut() {
+                        if let SegmentKind::Text {
+                            chunk: previous,
+                            base: from,
+                        } = last.kind
+                        {
+                            if previous == chunk
+                                && last.counted == run.counted
+                                && from + last.plain_len == base
+                                && last.plain_start + last.plain_len == run.plain_start
+                            {
+                                last.plain_len += run.plain_len;
+                                continue;
+                            }
+                        }
+                    }
+                    let parent = &tree.chunks[chunk];
+                    let mut path = element_components(&tree, parent.parent);
+                    path.push(Component::Step {
+                        index: parent.step,
+                        assertion: None,
+                    });
+                    (SegmentKind::Text { chunk, base }, path)
                 }
-                first = false;
-            }
-            for raw in group {
-                segments.push(Segment {
-                    kind: raw.kind,
-                    path: raw.path,
-                    text: raw.text,
-                    plain_start: pos,
-                    plain_len: raw.plain_len,
-                    counted,
-                });
-                if counted {
-                    pos += raw.plain_len;
+                OriginKind::Added | OriginKind::Anchor => {
+                    let path = if let Some(element) = tree.opened_at(run.src) {
+                        element_components(&tree, element)
+                    } else if let Some(&element) = closed.get(&run.src) {
+                        let mut path = element_components(&tree, element);
+                        // The closing quote of `q` stands behind the element, at the start of
+                        // the text that follows. A cell end belongs to the cell.
+                        if tree.elements[element].name == "q" {
+                            if let Some(Component::Step { index, assertion }) = path.last_mut() {
+                                *index += 1;
+                                *assertion = None;
+                            }
+                        }
+                        path
+                    } else {
+                        continue;
+                    };
+                    let kind = match run.kind {
+                        OriginKind::Added
+                            if tree
+                                .opened_at(run.src)
+                                .is_some_and(|e| tree.elements[e].name == "input") =>
+                        {
+                            SegmentKind::Value
+                        }
+                        OriginKind::Added => SegmentKind::Synthetic,
+                        _ => SegmentKind::Zero,
+                    };
+                    (kind, path)
                 }
-            }
+            };
+            segments.push(Segment {
+                kind,
+                path,
+                plain_start: run.plain_start,
+                plain_len: run.plain_len,
+                counted: run.counted,
+            });
         }
         Self {
+            tree,
             segments,
-            plain_len: pos,
-            flattened,
+            plain_len,
         }
     }
 
-    fn flush(groups: &mut Vec<Vec<RawSegment>>, current: &mut Vec<RawSegment>) {
-        if !current.is_empty() {
-            groups.push(std::mem::take(current));
-        }
+    /// Some elements were nested too deeply and flattened, so the tree does not follow the
+    /// markup there.
+    fn flattened(&self) -> bool {
+        self.tree.flattened
     }
 
-    fn walk(
-        node: &Node,
-        path: &[Component],
-        excluded: bool,
-        groups: &mut Vec<Vec<RawSegment>>,
-        current: &mut Vec<RawSegment>,
-    ) {
-        let is_block = BLOCK_TAGS.contains(&node.tag.as_str());
-        if is_block && !excluded {
-            Self::flush(groups, current);
-        }
-        let node_excluded = excluded
-            || SKIP_TAGS.contains(&node.tag.as_str())
-            || matches!(node.tag.as_str(), "rt" | "rp");
-        if !node_excluded {
-            match node.tag.as_str() {
-                "br" => current.push(RawSegment {
-                    kind: SegmentKind::Synthetic,
-                    path: path.to_vec(),
-                    text: String::new(),
-                    plain_len: 1,
-                    content: true,
-                }),
-                "img" | "image" | "svg" => current.push(RawSegment {
-                    kind: SegmentKind::Zero,
-                    path: path.to_vec(),
-                    text: String::new(),
-                    plain_len: 0,
-                    content: true,
-                }),
-                "ruby" => current.push(RawSegment {
-                    kind: SegmentKind::Zero,
-                    path: path.to_vec(),
-                    text: String::new(),
-                    plain_len: 0,
-                    content: true,
-                }),
-                "math" => {
-                    let text = math_text(node);
-                    current.push(RawSegment {
-                        kind: SegmentKind::Synthetic,
-                        path: path.to_vec(),
-                        plain_len: plain_count(&text),
-                        text,
-                        content: true,
-                    });
-                }
-                _ => {}
-            }
-        }
-        if node.tag == "svg" || node.tag == "math" {
-            if is_block && !excluded {
-                Self::flush(groups, current);
-            }
-            return;
-        }
-        let mut element_pos = 0usize;
-        for child in &node.children {
-            match child {
-                Child::Element(child_node) => {
-                    let mut child_path = path.to_vec();
-                    child_path.push(Component::Step {
-                        index: (element_pos + 1) * 2,
-                        assertion: child_node.id.clone(),
-                    });
-                    element_pos += 1;
-                    Self::walk(child_node, &child_path, node_excluded, groups, current);
-                    if !node_excluded && matches!(child_node.tag.as_str(), "td" | "th") {
-                        current.push(RawSegment {
-                            kind: SegmentKind::Synthetic,
-                            path: child_path,
-                            text: String::new(),
-                            plain_len: 1,
-                            content: true,
-                        });
-                    }
-                }
-                Child::Text(text) => {
-                    if !node_excluded {
-                        let mut text_path = path.to_vec();
-                        text_path.push(Component::Step {
-                            index: element_pos * 2 + 1,
-                            assertion: None,
-                        });
-                        current.push(RawSegment {
-                            kind: SegmentKind::Text,
-                            path: text_path,
-                            plain_len: plain_count(text),
-                            content: !text.trim().is_empty(),
-                            text: text.clone(),
-                        });
-                    }
-                }
-            }
-        }
-        if is_block && !excluded {
-            Self::flush(groups, current);
-        }
+    /// The formula that `char_offset` is inside of. A point inside one moves on to what
+    /// follows it, which would leave the formula out of a range that starts there.
+    fn formula_around(&self, char_offset: usize) -> Option<Vec<Component>> {
+        // Only a formula adds several characters that the file does not hold.
+        self.segments
+            .iter()
+            .find(|s| {
+                s.counted
+                    && s.kind == SegmentKind::Synthetic
+                    && s.plain_start < char_offset
+                    && char_offset < s.plain_start + s.plain_len
+            })
+            .map(|s| s.path.clone())
     }
 
     /// DOM components for a plain-text offset.
@@ -1038,20 +784,30 @@ impl ChapterMap {
         let counted: Vec<&Segment> = self.segments.iter().filter(|s| s.counted).collect();
         // Prefer a text segment containing the offset.
         for segment in &counted {
-            if segment.kind == SegmentKind::Text
+            if matches!(segment.kind, SegmentKind::Text { .. })
                 && offset >= segment.plain_start
                 && offset < segment.plain_start + segment.plain_len
             {
-                return text_components(segment, offset - segment.plain_start);
+                return self.text_components(segment, offset - segment.plain_start);
             }
         }
         // Offset at a segment end (including block separators and
         // synthetic characters): end of the preceding text.
         for segment in counted.iter().rev() {
-            if segment.kind == SegmentKind::Text
+            if matches!(segment.kind, SegmentKind::Text { .. })
                 && segment.plain_start + segment.plain_len == offset
             {
-                return text_components(segment, segment.plain_len);
+                return self.text_components(segment, segment.plain_len);
+            }
+        }
+        // Inside the value a form control shows: the control itself. (A position inside a
+        // formula moves on to what follows it.)
+        for segment in &counted {
+            if segment.kind == SegmentKind::Value
+                && offset > segment.plain_start
+                && offset < segment.plain_start + segment.plain_len
+            {
+                return segment.path.clone();
             }
         }
         // Zero-width / synthetic anchor exactly here, else the
@@ -1059,14 +815,14 @@ impl ChapterMap {
         for segment in &counted {
             if segment.plain_start >= offset {
                 return match segment.kind {
-                    SegmentKind::Text => text_components(segment, 0),
+                    SegmentKind::Text { .. } => self.text_components(segment, 0),
                     _ => segment.path.clone(),
                 };
             }
         }
         match counted.last() {
             Some(segment) => match segment.kind {
-                SegmentKind::Text => text_components(segment, segment.plain_len),
+                SegmentKind::Text { .. } => self.text_components(segment, segment.plain_len),
                 _ => segment.path.clone(),
             },
             None => Vec::new(),
@@ -1085,16 +841,29 @@ impl ChapterMap {
         if steps.is_empty() {
             return 0;
         }
-        // Exact text-node match.
-        if let Some(segment) = self
-            .segments
-            .iter()
-            .find(|s| s.kind == SegmentKind::Text && paths_equal(&s.path, steps))
-        {
-            let within = offset
-                .map(|utf16| plain_within_text(&segment.text, utf16))
-                .unwrap_or(0);
-            return (segment.plain_start + within.min(segment.plain_len)).min(self.plain_len);
+        // Exact text-chunk match. A chunk can be read as several segments; take the one that
+        // holds the offset, or the last one that starts in front of it.
+        let mut found: Option<(&Segment, usize)> = None;
+        for segment in &self.segments {
+            let SegmentKind::Text { chunk, base } = segment.kind else {
+                continue;
+            };
+            if !paths_equal(&segment.path, steps) {
+                continue;
+            }
+            let within = offset.map_or(0, |utf16| {
+                plain_within_text(&self.tree.chunks[chunk].text, utf16)
+            });
+            if found.is_none() || base <= within {
+                let inside = within.saturating_sub(base).min(segment.plain_len);
+                found = Some((segment, inside));
+                if within <= base + segment.plain_len {
+                    break;
+                }
+            }
+        }
+        if let Some((segment, inside)) = found {
+            return (segment.plain_start + inside).min(self.plain_len);
         }
         // Element (or excluded text) target: first counted
         // segment at or after the target in document order wins;
@@ -1108,6 +877,29 @@ impl ChapterMap {
         }
         self.plain_len
     }
+
+    /// Components addressing `plain_within` chars into a text segment.
+    fn text_components(&self, segment: &Segment, plain_within: usize) -> Vec<Component> {
+        let mut components = segment.path.clone();
+        if let SegmentKind::Text { chunk, base } = segment.kind {
+            components.push(Component::Offset(utf16_offset_for_plain(
+                &self.tree.chunks[chunk].text,
+                base + plain_within,
+            )));
+        }
+        components
+    }
+}
+
+/// Steps from the root element down to `element`.
+fn element_components(tree: &CountTree, element: usize) -> Vec<Component> {
+    tree.path(element)
+        .into_iter()
+        .map(|(index, id)| Component::Step {
+            index,
+            assertion: id.map(str::to_string),
+        })
+        .collect()
 }
 
 fn paths_equal(a: &[Component], b: &[Component]) -> bool {
@@ -1121,27 +913,25 @@ fn paths_equal(a: &[Component], b: &[Component]) -> bool {
 /// Document-order comparison of two DOM paths. An ancestor path
 /// sorts before its descendants.
 fn path_order(a: &[Component], b: &[Component]) -> std::cmp::Ordering {
+    // Steps given to what stands in front of the root element sort before the root's own.
+    let key = |index: usize| {
+        if (BEFORE_ROOT_FLOOR..=BEFORE_ROOT_FLOOR * 2).contains(&index) {
+            (0, index)
+        } else {
+            (1, index)
+        }
+    };
     for (x, y) in a.iter().zip(b.iter()) {
         let (xi, yi) = match (x, y) {
             (Component::Step { index: i, .. }, Component::Step { index: j, .. }) => (*i, *j),
             _ => continue,
         };
-        match xi.cmp(&yi) {
+        match key(xi).cmp(&key(yi)) {
             std::cmp::Ordering::Equal => {}
             other => return other,
         }
     }
     a.len().cmp(&b.len())
-}
-
-/// Components addressing `plain_within` chars into a text segment.
-fn text_components(segment: &Segment, plain_within: usize) -> Vec<Component> {
-    let mut components = segment.path.clone();
-    components.push(Component::Offset(utf16_offset_for_plain(
-        &segment.text,
-        plain_within,
-    )));
-    components
 }
 
 /// UTF-16 code-unit offset of the position after `plain_within`
@@ -1182,6 +972,7 @@ mod tests {
     use super::*;
     use crate::book::chapter_plain_text;
     use crate::book::{BookParts, ChapterPart};
+    use crate::html::MAX_COUNT_DEPTH;
 
     fn book() -> Book {
         let chapter = |href: &str, xhtml: &str, spine_index: usize, idref: &str| ChapterPart {
@@ -1593,7 +1384,7 @@ mod tests {
     /// 戻らない位置では CFI を作らない（別の位置へ戻る CFI を渡さない）。
     #[test]
     fn a_cfi_in_a_chapter_nested_beyond_the_cap_returns_to_its_position_or_is_not_made() {
-        let depth = MAX_DOM_DEPTH + 44;
+        let depth = MAX_COUNT_DEPTH + 44;
         let book = nested_empty_tables(depth);
         let total = chapter_plain_text(&book.chapters[0]).chars().count();
         let mut made = 0;
@@ -1620,5 +1411,71 @@ mod tests {
             refused > 0,
             "the chapter has positions that cannot round-trip"
         );
+    }
+
+    fn one_chapter(xhtml: String) -> Book {
+        let mut book = book();
+        book.chapters[0].xhtml = xhtml;
+        book
+    }
+
+    fn all_cfis(book: &Book) -> Vec<Option<String>> {
+        let len = chapter_plain_text(&book.chapters[0]).chars().count();
+        (0..=len)
+            .map(|offset| cfi_for_position(book, BookPosition::new(0, CharOffset::new(offset))))
+            .collect()
+    }
+
+    /// XML は読むときに `\r\n` と単独の `\r` を `\n` 1 つにする（XML 1.0 の 2.11）ので、行末の書き方が
+    /// 違うだけの章には同じ CFI を出す。
+    #[test]
+    fn line_ends_are_counted_as_xml_reads_them() {
+        let lf = "<html><head></head><body><p>一行目\n二行目\n\n三行目</p><pre>四\n五</pre>\
+                  <p><![CDATA[六\n七]]>八</p></body></html>";
+        let expected = all_cfis(&one_chapter(lf.to_string()));
+        assert!(expected
+            .iter()
+            .flatten()
+            .any(|cfi| cfi.ends_with("/4/2/1:5)")));
+        for end in ["\r\n", "\r"] {
+            let book = one_chapter(lf.replace('\n', end));
+            assert_eq!(all_cfis(&book), expected, "{end:?}");
+        }
+    }
+
+    /// 文字の主張の中の `;`・`,` などは、`^` を付けて書いた字で、区切りではない。
+    #[test]
+    fn a_text_assertion_keeps_the_characters_that_are_written_with_a_circumflex() {
+        let book = one_chapter(
+            "<html><head></head><body><p>abc; def, [x] (y) ^ z=w; end, abc; d</p></body></html>"
+                .to_string(),
+        );
+        let len = chapter_plain_text(&book.chapters[0]).chars().count();
+        for offset in 0..=len {
+            let at = BookPosition::new(0, CharOffset::new(offset));
+            let cfi = cfi_for_position_with_text_assertion(&book, at, 8).unwrap();
+            assert_eq!(resolve_cfi(&book, &cfi), Some(at), "{cfi}");
+            // 道の数を崩しても、主張の字で同じ位置へ戻る。
+            let drifted = cfi.replace("/4/2/1:", "/4/2/9:");
+            assert_ne!(drifted, cfi);
+            assert_eq!(resolve_cfi(&book, &drifted), Some(at), "{drifted}");
+        }
+    }
+
+    /// 数式の中から始まる範囲は数式の頭から始める。点は数式の後ろへ寄るが、範囲の始まりを後ろへ
+    /// 寄せると数式が範囲から落ちる。
+    #[test]
+    fn a_range_that_starts_inside_a_formula_keeps_the_formula() {
+        let book = one_chapter(
+            "<html><head></head><body><p>前<math><mi>a</mi><mi>b</mi><mi>c</mi></math>後</p>\
+             </body></html>"
+                .to_string(),
+        );
+        assert_eq!(chapter_plain_text(&book.chapters[0]), "前abc後");
+        let at = |offset| BookPosition::new(0, CharOffset::new(offset));
+        for start in [2, 3] {
+            let cfi = cfi_for_range(&book, at(start), at(5)).unwrap();
+            assert_eq!(resolve_cfi(&book, &cfi), Some(at(1)), "{cfi}");
+        }
     }
 }

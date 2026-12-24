@@ -157,7 +157,8 @@ fn text_runs_hold_the_characters_of_their_chunk() {
                     let chunk = tree.chunk_at(run.src);
                     let chunk = chunk.unwrap_or_else(|| panic!("{xhtml:?} {run:?}"));
                     let text: Vec<char> = plain_text_of(&tree.chunks[chunk].text).chars().collect();
-                    let before = tree.chars_before(chunk, run.src, &xhtml);
+                    let before =
+                        tree.chars_before(chunk, run.src, &xhtml, &mut CharCursor::default());
                     // 区画の中の位置から取り出した字が、本文の同じ所の字と同じ。
                     assert_eq!(
                         text.get(before..before + run.plain_len),
@@ -248,4 +249,48 @@ fn elements_outside_the_root_have_their_own_steps() {
     let tree = CountTree::build("<meta/>x<html><body/></html>");
     assert_eq!(tree.elements[tree.root].name, "html");
     assert!(tree.path(1)[0].0 >= BEFORE_ROOT_FLOOR);
+}
+
+/// 細工した章でも、字句を読む量と、字の位置を数えるために読み直す量は、章の長さに比例する。
+#[test]
+fn crafted_chapters_are_read_an_amount_that_grows_with_their_length() {
+    type Make = fn(usize) -> String;
+    let chapters: [(&str, Make); 8] = [
+        ("deep", |n| "<div>字".repeat(n)),
+        ("unclosed", |n| "<span>字<p>".repeat(n)),
+        ("long attribute", |n| {
+            format!("<p title=\"{}\">字</p>", "a".repeat(n * 8))
+        }),
+        ("comments", |n| "字<!-- c -->".repeat(n)),
+        ("cdata", |n| "<![CDATA[x]]>&amp;".repeat(n)),
+        ("comments in a quote", |n| {
+            format!("<p t=\"x>{}\">y</p>", "a<!---->".repeat(n))
+        }),
+        ("switches", |n| {
+            "字<<epub:switch><epub:default>d</epub:default></epub:switch>".repeat(n)
+        }),
+        ("stray closes", |n| "字</p></span>".repeat(n)),
+    ];
+    for (name, make) in chapters {
+        let read = |n: usize| {
+            let xhtml = format!("<html><body>{}</body></html>", make(n));
+            take_scanned();
+            take_read();
+            let (_, runs) = traced(&xhtml);
+            let tree = CountTree::build(&xhtml);
+            let mut cursor = CharCursor::default();
+            for run in runs.iter().filter(|r| r.kind == OriginKind::Text) {
+                if let Some(chunk) = tree.chunk_at(run.src) {
+                    tree.chars_before(chunk, run.src, &xhtml, &mut cursor);
+                }
+            }
+            (take_scanned() + take_read(), xhtml.len())
+        };
+        let (small, small_len) = read(2_000);
+        let (large, large_len) = read(8_000);
+        assert!(
+            large * small_len <= (small + small_len) * large_len * 3 / 2,
+            "{name}: {small} for {small_len}, {large} for {large_len}"
+        );
+    }
 }
