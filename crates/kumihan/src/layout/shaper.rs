@@ -929,7 +929,7 @@ impl Shaper<'_> {
 /// ままでは、字形の寸法も位置も意味を持たなくなるので、通常の数のときだけ組み直す。
 fn tcy_fitted_size(size: f32, total: f32) -> Option<f32> {
     // 非数との比べは偽になるので、`total` が非数でも組み直さない。
-    let fitted = (total > size).then(|| size * size / total)?;
+    let fitted = (total > size).then_some(size * size / total)?;
     fitted.is_normal().then_some(fitted)
 }
 
