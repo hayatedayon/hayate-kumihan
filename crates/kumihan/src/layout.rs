@@ -35,6 +35,7 @@ use crate::{FontAlias, LayoutSettings, PageSide, WritingMode};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+mod bidi;
 #[cfg(test)]
 pub(crate) mod book_language_tests;
 #[cfg(test)]

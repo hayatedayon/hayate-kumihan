@@ -15,11 +15,17 @@
 //! 3. 字形の前進幅は `x_advance / units_per_em` に字の大きさを掛けた値。面が斜体でなく指定が
 //!    斜体なら `FAKE_ITALIC` を足す。字形の終わりは、次の字形の始まり。
 //!
+//! 呼ぶ側が段を渡す道（`ShapeLevels`）もある。このときは 0 で段を決めず、渡された段が同じ続きを
+//! 区間にする。順を `Logical` にすると、画面の順ではなく論理順で返す: 字形のまとまり（同じ字の範囲を持つ
+//! 字形）の順は字の位置の増える順で、まとまりの中の字形の順は整形が返した順のまま（行を割った後に、
+//! 呼ぶ側が `bidi::reorder_line` で並べ直す）。
+//!
 //! 字形の番号が 16 ビットに収まらない字体（壊れた字体）の字形は、無いものとして扱い、次の候補で組む。
 //! 整形の結果は、cosmic-text で整形していたときの結果と同じ（`shaper_golden` の控えと突き合わせる）。
 //! 右から左の整形のうち、harfrust 0.5.2（cosmic-text が使っていた版）と 0.16.2 とで出力が違う
 //! 場合（同じ cluster の字形の順と、対の字間調整が付く字形）は、HarfBuzz の今の出力と同じ 0.16.2 に従う。
 
+use super::bidi::{may_reorder, reorder_line, reset_trailing};
 use crate::font_order::Request;
 use crate::fonts::{Face, FontSystem, GlyphFlags};
 use fontdb::{Family, Stretch, Style, Weight, ID};
@@ -43,6 +49,53 @@ pub(super) struct RawGlyph {
     pub(super) font_size: f32,
     /// 字形の前進幅（画素）。`x_advance / units_per_em` に字の大きさを掛けた値。
     pub(super) w: f32,
+    /// この字形を整形した区間の段。
+    pub(super) span_level: SpanLevel,
+}
+
+/// 整形した区間の段（UAX #9 の embedding level）。行を割る前の値で、L1 を掛けていないので、行の並べ直しには
+/// 使えない（`reorder_line` に渡せない型にしてある）。並べ直しは、行ごとの `BlockLevels::line_levels` を字形の
+/// `start` で引いた段で行う。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct SpanLevel(unicode_bidi::Level);
+
+impl SpanLevel {
+    /// 右から左の区間の字形か（当たり判定の前と後ろを決めるのに使う）。
+    #[cfg_attr(not(test), expect(dead_code, reason = "行を割った後の並べ直しで使う"))]
+    pub(super) fn is_rtl(self) -> bool {
+        self.0.is_rtl()
+    }
+}
+
+/// `shape_line` が返す字形の順。段を渡すときに選ぶ。
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "行を割った後の並べ直しで使う"))]
+pub(super) enum ShapeOrder {
+    /// 段を渡さないときと同じ順（行ごとに並べ直す。右から左の行は、左右が鏡に映った順になる）。
+    /// `base` は段落の段。段を渡さない道と一緒に無くなる。
+    LegacyVisual { base: unicode_bidi::Level },
+    /// 論理順。字形のまとまり（同じ字の範囲を持つ字形）の順が、字の位置の増える順。まとまりの中の
+    /// 字形の順は、整形が返した順（見た目の左から右）のまま。右から左の区間では記号が親の字より先に並び、
+    /// 記号のずれはその順でのペンの位置から測ってあるので、並べ直す側もまとまりの中は逆にしない。
+    /// タブは区切りまで伸ばさず、空白の幅で返す（伸ばす量は見た目の位置で決まるので、並べ直した側が
+    /// 伸ばす）。
+    Logical,
+}
+
+/// 文字列の段を誰が決めるか。
+pub(super) enum ShapeLevels<'a> {
+    /// 整形器が行ごとに決め、画面の左から右の順に並べる。
+    Detect,
+    /// 呼ぶ側が、右から左の字も向きの制御も無いと確かめてある。段は全部 0 で、字は調べ直さない。
+    #[cfg_attr(not(test), expect(dead_code, reason = "行を割った後の並べ直しで使う"))]
+    Ltr,
+    /// 呼ぶ側が決めた段。
+    #[cfg_attr(not(test), expect(dead_code, reason = "行を割った後の並べ直しで使う"))]
+    Given {
+        /// `shape_line` に渡す文字列のバイトごとの段。行の終わりの空白を戻す（L1）かは、呼ぶ側が決める。
+        levels: &'a [unicode_bidi::Level],
+        order: ShapeOrder,
+    },
 }
 
 /// 整形した字形と、em に対する前進幅（タブの前進幅を伸ばすために覚える）。
@@ -61,6 +114,37 @@ struct Word {
 struct Span {
     level: unicode_bidi::Level,
     words: Vec<Word>,
+}
+
+impl Span {
+    /// 段を渡さないときの順にする下ごしらえ。行が右から左なら語の中の字形を逆にし、行と向きが違う
+    /// 区間は語の並びを逆にする。
+    fn mirror_for_line(&mut self, line_rtl: bool) {
+        if line_rtl {
+            for word in &mut self.words {
+                word.glyphs.reverse();
+            }
+        }
+        if line_rtl != self.level.is_rtl() {
+            self.words.reverse();
+        }
+    }
+}
+
+/// 語の字形を、まとまりの順が字の位置の増える順になるように足す。
+fn push_logical(glyphs: &[Sg], rtl: bool, size: f32, out: &mut Vec<RawGlyph>) {
+    let mut push = |sg: &Sg| {
+        let mut glyph = sg.glyph.clone();
+        glyph.w = size.mul_add(sg.x_advance, 0.0);
+        out.push(glyph);
+    };
+    if rtl {
+        for cluster in glyphs.chunk_by(|a, b| a.glyph.start == b.glyph.start).rev() {
+            cluster.iter().for_each(&mut push);
+        }
+    } else {
+        glyphs.iter().for_each(push);
+    }
 }
 
 /// 整形の指定。
@@ -340,13 +424,19 @@ impl NativeShaper {
 
 impl NativeShaper {
     /// 文字列を整形する。`\r`・`\n` で行に分け、字形の位置は文字列の中のバイトで返す。
-    /// 字形は、行ごとに、画面の左から右の順に並べる。
+    ///
+    /// `direction` が `Detect` なら、行ごとに段を決め、画面の左から右の順に並べる。`Given` なら、渡された
+    /// 段で区間を分けて区間の向きを整形器に渡し（記号の鏡映しは整形器がする）、`order` の順で返す。
     pub(super) fn shape_line(
         &mut self,
         fs: &mut FontSystem,
         text: &str,
         spec: &Spec<'_>,
+        direction: &ShapeLevels<'_>,
     ) -> Vec<RawGlyph> {
+        if let ShapeLevels::Given { levels, .. } = direction {
+            debug_assert_eq!(levels.len(), text.len(), "段はバイトごと");
+        }
         let mut out = Vec::new();
         let mut start = 0;
         while start <= text.len() {
@@ -365,7 +455,15 @@ impl NativeShaper {
             };
             let line = &text[start..end];
             let before = out.len();
-            self.shape_one_line(fs, line, spec, &mut out);
+            let part = match *direction {
+                ShapeLevels::Detect => ShapeLevels::Detect,
+                ShapeLevels::Ltr => ShapeLevels::Ltr,
+                ShapeLevels::Given { levels, order } => ShapeLevels::Given {
+                    levels: &levels[start..end],
+                    order,
+                },
+            };
+            self.shape_one_line(fs, line, spec, &part, &mut out);
             for glyph in &mut out[before..] {
                 glyph.start += start;
                 glyph.end += start;
@@ -378,27 +476,53 @@ impl NativeShaper {
         out
     }
 
-    /// 1 行（改行を含まない）を整形して、画面の左から右の順に `out` へ足す。
+    /// 1 行（改行を含まない）を整形して、`shape_line` の順で `out` へ足す。`direction` の `levels` は、
+    /// この行のもの。
     fn shape_one_line(
         &mut self,
         fs: &mut FontSystem,
         line: &str,
         spec: &Spec<'_>,
+        direction: &ShapeLevels<'_>,
         out: &mut Vec<RawGlyph>,
     ) {
         let mut spans: Vec<Span> = Vec::new();
         let mut rtl = false;
-        if !line.is_empty() && line.chars().all(is_left_to_right_only) {
+        let logical = matches!(
+            direction,
+            ShapeLevels::Ltr
+                | ShapeLevels::Given {
+                    order: ShapeOrder::Logical,
+                    ..
+                }
+        );
+        let ltr = unicode_bidi::Level::ltr();
+        if let ShapeLevels::Given { levels, order } = *direction {
+            if let ShapeOrder::LegacyVisual { base } = order {
+                rtl = base.is_rtl();
+            }
+            let mut start = 0;
+            for (i, c) in line.char_indices() {
+                let end = i + c.len_utf8();
+                if end == line.len() || levels[end] != levels[start] {
+                    spans.push(self.shape_span(fs, line, start..end, levels[start], spec));
+                    start = end;
+                }
+            }
+            if !logical {
+                for span in &mut spans {
+                    span.mirror_for_line(rtl);
+                }
+            }
+        } else if matches!(direction, ShapeLevels::Ltr) {
+            debug_assert!(!line.chars().any(may_reorder), "Ltr に右から左の字がある");
+            if !line.is_empty() {
+                spans.push(self.shape_span(fs, line, 0..line.len(), ltr, spec));
+            }
+        } else if !line.is_empty() && line.chars().all(is_left_to_right_only) {
             // 右から左の字も、向きの制御も無い行は、段落の向きも文字ごとの水準も全部左から右で、
             // 1 つの区間になる（向きの規則を引かない）。
-            spans.push(self.shape_span(
-                fs,
-                line,
-                0..line.len(),
-                false,
-                unicode_bidi::Level::ltr(),
-                spec,
-            ));
+            spans.push(self.shape_span(fs, line, 0..line.len(), unicode_bidi::Level::ltr(), spec));
         } else {
             let bidi = unicode_bidi::BidiInfo::new(line, None);
             rtl = bidi.paragraphs.first().is_some_and(|p| p.level.is_rtl());
@@ -415,41 +539,52 @@ impl NativeShaper {
                     .skip(start + 1)
                 {
                     if new_level != run_level {
-                        spans.push(self.shape_span(fs, line, start..i, line_rtl, run_level, spec));
+                        let mut span = self.shape_span(fs, line, start..i, run_level, spec);
+                        span.mirror_for_line(line_rtl);
+                        spans.push(span);
                         start = i;
                         run_level = new_level;
                     }
                 }
-                spans.push(self.shape_span(
-                    fs,
-                    line,
-                    start..line_range.end,
-                    line_rtl,
-                    run_level,
-                    spec,
-                ));
+                let mut span = self.shape_span(fs, line, start..line_range.end, run_level, spec);
+                span.mirror_for_line(line_rtl);
+                spans.push(span);
             }
         }
-        // タブは空白として整形してあるので、前進幅は空白と同じ。区切りまで伸ばす。
+        // タブは空白として整形してあるので、前進幅は空白と同じ。区切りまで伸ばす。段を渡した論理順では
+        // 見た目の位置が決まらないので、伸ばさない（全部左から右の `Ltr` は、論理順が見た目の順）。
+        let stretch_tabs = !logical || matches!(direction, ShapeLevels::Ltr);
         let mut x = 0.0f32;
-        for span in &mut spans {
-            for word in &mut span.words {
-                for sg in &mut word.glyphs {
-                    if line.get(sg.glyph.start..sg.glyph.end) == Some("\t") {
-                        let tab_x_advance = f32::from(TAB_WIDTH) * sg.x_advance;
-                        let tab_stop = ((x / tab_x_advance).floor() + 1.0) * tab_x_advance;
-                        sg.x_advance = tab_stop - x;
+        if stretch_tabs {
+            for span in &mut spans {
+                for word in &mut span.words {
+                    for sg in &mut word.glyphs {
+                        if line.get(sg.glyph.start..sg.glyph.end) == Some("\t") {
+                            let tab_x_advance = f32::from(TAB_WIDTH) * sg.x_advance;
+                            let tab_stop = ((x / tab_x_advance).floor() + 1.0) * tab_x_advance;
+                            sg.x_advance = tab_stop - x;
+                        }
+                        x += sg.x_advance;
                     }
-                    x += sg.x_advance;
                 }
             }
+        }
+        if logical {
+            // 区間と語は文字列の順にある。右から左の語の字形は後ろの字から並ぶので、まとまりの順だけを
+            // 逆にする。
+            for span in &spans {
+                for word in &span.words {
+                    push_logical(&word.glyphs, span.level.is_rtl(), spec.size, out);
+                }
+            }
+            return;
         }
         // 区間（空でないもの）を L2 の規則で並べ替え、行が右から左なら逆の順に出す。
         let ranges: Vec<usize> = (0..spans.len())
             .filter(|&i| !spans[i].words.is_empty())
             .collect();
         let levels: Vec<unicode_bidi::Level> = ranges.iter().map(|&i| spans[i].level).collect();
-        let mut order = reorder(&levels);
+        let mut order = reorder_line(&levels);
         if rtl {
             order.reverse();
         }
@@ -470,7 +605,6 @@ impl NativeShaper {
         fs: &mut FontSystem,
         line: &str,
         span_range: std::ops::Range<usize>,
-        line_rtl: bool,
         level: unicode_bidi::Level,
         spec: &Spec<'_>,
     ) -> Span {
@@ -514,14 +648,10 @@ impl NativeShaper {
             }
             start_word = end_lb;
         }
-        // 行が右から左なら、語の中の字形を逆にする。行と向きが違う区間は、語の並びを逆にする。
-        if line_rtl {
-            for word in &mut words {
-                word.glyphs.reverse();
+        for word in &mut words {
+            for sg in &mut word.glyphs {
+                sg.glyph.span_level = SpanLevel(level);
             }
-        }
-        if line_rtl != level.is_rtl() {
-            words.reverse();
         }
         Span { level, words }
     }
@@ -1006,96 +1136,21 @@ const TAB_WIDTH: u16 = 8;
 /// 向きの規則（UAX #9）で、右から左にも、向きの制御にも、段落の区切りにも当たらない文字か。
 /// 行がこの文字だけなら、段落の向きも文字ごとの水準も、全部左から右になる。
 fn is_left_to_right_only(c: char) -> bool {
-    use unicode_bidi::BidiClass::{BN, CS, EN, ES, ET, L, NSM, ON, S, WS};
-    matches!(
-        unicode_bidi::bidi_class(c),
-        L | EN | ES | ET | CS | NSM | BN | WS | ON | S
-    )
+    // 改行のほかの段落の区切りは、`BidiInfo` が段落に分けるので、速い道へ入れない。
+    !may_reorder(c) && !matches!(c, '\u{1c}'..='\u{1e}' | '\u{85}' | '\u{2029}')
 }
 
 /// 文字ごとの水準のうち、行の終わりの空白などを段落の水準に戻す（UAX #9 の L1）。
 /// 行末の空白などを段落の水準に戻す（段落の区切りの表明は置かない）。
 fn adjust_levels(para: &unicode_bidi::Paragraph<'_, '_>) -> Vec<unicode_bidi::Level> {
-    use unicode_bidi::BidiClass::{B, BN, FSI, LRE, LRI, LRO, PDF, PDI, RLE, RLI, RLO, S, WS};
-    let text = para.info.text;
     let mut levels = para.info.levels.clone();
-    let line_classes = &para.info.original_classes[..];
-    let line_levels = &mut levels[..];
-    let mut reset_from: Option<usize> = Some(0);
-    let mut reset_to: Option<usize> = None;
-    for (i, c) in text.char_indices() {
-        match line_classes[i] {
-            RLE | LRE | RLO | LRO | PDF | BN => {}
-            B | S => {
-                reset_to = Some(i + c.len_utf8());
-                if reset_from.is_none() {
-                    reset_from = Some(i);
-                }
-            }
-            WS | FSI | LRI | RLI | PDI => {
-                if reset_from.is_none() {
-                    reset_from = Some(i);
-                }
-            }
-            _ => {
-                reset_from = None;
-            }
-        }
-        if let (Some(from), Some(to)) = (reset_from, reset_to) {
-            for level in &mut line_levels[from..to] {
-                *level = para.para.level;
-            }
-            reset_from = None;
-            reset_to = None;
-        }
-    }
-    if let Some(from) = reset_from {
-        for level in &mut line_levels[from..] {
-            *level = para.para.level;
-        }
-    }
+    reset_trailing(
+        para.info.text,
+        |i, _| para.info.original_classes[i],
+        para.para.level,
+        &mut levels,
+    );
     levels
-}
-
-/// 区間の水準から、画面の左から右の並びになる区間の番号の順を返す（UAX #9 の L2）。
-/// 水準の列の並べ替え。
-fn reorder(line: &[unicode_bidi::Level]) -> Vec<usize> {
-    let count = line.len();
-    if count == 0 {
-        return Vec::new();
-    }
-    let mut elements: Vec<usize> = (0..count).collect();
-    let mut min_level = line[0];
-    let mut max_level = line[0];
-    for &level in &line[1..] {
-        min_level = min_level.min(level);
-        max_level = max_level.max(level);
-    }
-    let Ok(min_level) = min_level.new_lowest_ge_rtl() else {
-        return elements;
-    };
-    while max_level >= min_level {
-        let mut seq_start = 0;
-        while seq_start < count {
-            if line[elements[seq_start]] < max_level {
-                seq_start += 1;
-                continue;
-            }
-            let mut seq_end = seq_start + 1;
-            while seq_end < count {
-                if line[elements[seq_end]] < max_level {
-                    break;
-                }
-                seq_end += 1;
-            }
-            elements[seq_start..seq_end].reverse();
-            seq_start = seq_end;
-        }
-        if max_level.lower(1).is_err() {
-            break;
-        }
-    }
-    elements
 }
 
 /// `line[start_run..end_run]` を `face` で整形する。字形番号 0 の字の位置（行の中のバイト）も返す。
@@ -1240,6 +1295,7 @@ fn shape_face(
                 cache_key_flags: flags,
                 font_size: spec.size,
                 w: 0.0,
+                span_level: SpanLevel(unicode_bidi::Level::ltr()),
             },
             x_advance: position.x_advance as f32 / face.units_per_em,
         });
@@ -1312,6 +1368,7 @@ fn all_missing(
                 cache_key_flags: GlyphFlags::empty(),
                 font_size: spec.size,
                 w: 0.0,
+                span_level: SpanLevel(unicode_bidi::Level::ltr()),
             },
             x_advance: 0.0,
         });
@@ -1334,6 +1391,7 @@ thread_local! {
 mod tests {
     use super::super::shaper::Shaper;
     use super::super::{FamilyChoice, RunStyle};
+    use super::ShapeLevels;
     use crate::fonts::FontSystem;
 
     const BROKEN: &[u8] = include_bytes!("../../tests/regress/glyph-id-over-u16.ttf");
@@ -1405,6 +1463,27 @@ mod tests {
     /// 並べ替え・SARA AM の分解・結合子音・脚の字が起きる短い語の、字形の番号と cluster（字の位置と
     /// 字数）。値は、cosmic-text で整形していた前の実装の出力（字の位置と前進幅も
     /// 同じだった）と同じで、見本の字体は `HayateTestIndic.ttf`。
+    /// 速い道に入れる字は、全部の符号位置で、左から右の段落でも向きが変わらない種類の字と同じ。
+    #[test]
+    fn the_fast_path_takes_the_characters_of_the_left_to_right_classes() {
+        use unicode_bidi::BidiClass::{BN, CS, EN, ES, ET, L, NSM, ON, S, WS};
+        // `\r`・`\n` は、速い道を見る前に行に分ける。
+        for c in (0..=u32::from(char::MAX))
+            .filter_map(char::from_u32)
+            .filter(|c| !matches!(c, '\r' | '\n'))
+        {
+            assert_eq!(
+                super::is_left_to_right_only(c),
+                matches!(
+                    unicode_bidi::bidi_class(c),
+                    L | EN | ES | ET | CS | NSM | BN | WS | ON | S
+                ),
+                "U+{:04X}",
+                u32::from(c)
+            );
+        }
+    }
+
     #[test]
     fn the_scripts_that_reorder_decompose_or_join_shape_as_they_did_before() {
         let (mut fs, family) = fonts_with_indic();
@@ -1588,7 +1667,7 @@ mod tests {
         assert!(!kept(), "a big run drops the buffer");
         // 長い語は分けて渡すので、入れ物は大きくならず、残る。
         let mut shaper = super::NativeShaper::new(usize::MAX);
-        shaper.shape_line(&mut fs, &big, &spec);
+        shaper.shape_line(&mut fs, &big, &spec, &ShapeLevels::Detect);
         assert!(kept(), "the parts of a long word are small");
     }
 
@@ -1701,7 +1780,7 @@ mod tests {
         ] {
             let text = "ab!".repeat(n / 3 + 1)[..n].to_string();
             let mut shaper = super::NativeShaper::new(usize::MAX);
-            let glyphs = shaper.shape_line(&mut fs, &text, &spec);
+            let glyphs = shaper.shape_line(&mut fs, &text, &spec, &ShapeLevels::Detect);
             let starts: Vec<usize> = glyphs.iter().map(|g| g.start).collect();
             assert_eq!(starts, (0..n).collect::<Vec<_>>(), "{n} chars");
         }
@@ -1710,7 +1789,7 @@ mod tests {
             let text = "\u{627}\u{628}\u{62c}".repeat(n / 3 + 1);
             let text: String = text.chars().take(n).collect();
             let mut shaper = super::NativeShaper::new(usize::MAX);
-            let glyphs = shaper.shape_line(&mut fs, &text, &spec);
+            let glyphs = shaper.shape_line(&mut fs, &text, &spec, &ShapeLevels::Detect);
             let mut covered: Vec<usize> = glyphs.iter().map(|g| g.start).collect();
             covered.sort_unstable();
             covered.dedup();
@@ -1947,7 +2026,10 @@ mod tests {
         // 2 つ目は、どの面にも無い漢字。3 つ目は、分解した形の字があるので飛ばさない語。
         for text in ["あいう", "\u{3400}", "か\u{3099}", "あ\u{3400}"] {
             let shape = |shaper: &mut super::NativeShaper, fs: &mut FontSystem| {
-                format!("{:?}", shaper.shape_line(fs, text, &spec))
+                format!(
+                    "{:?}",
+                    shaper.shape_line(fs, text, &spec, &ShapeLevels::Detect)
+                )
             };
             let first = shape(&mut super::NativeShaper::new(usize::MAX), &mut fs);
             shape(&mut warm, &mut fs);
@@ -1978,8 +2060,13 @@ mod tests {
         ];
         let mut warm = super::NativeShaper::new(usize::MAX);
         for text in texts.iter().chain(&texts) {
-            let fresh = super::NativeShaper::new(usize::MAX).shape_line(&mut fs, text, &spec);
-            let kept = warm.shape_line(&mut fs, text, &spec);
+            let fresh = super::NativeShaper::new(usize::MAX).shape_line(
+                &mut fs,
+                text,
+                &spec,
+                &ShapeLevels::Detect,
+            );
+            let kept = warm.shape_line(&mut fs, text, &spec, &ShapeLevels::Detect);
             assert_eq!(format!("{kept:?}"), format!("{fresh:?}"), "{text:?}");
         }
         assert!(!warm.blanks.is_empty());
@@ -2002,8 +2089,13 @@ mod tests {
             };
             // U+3400 はどちらの面にも無く、「え」は後ろの面にある。
             for text in ["\u{3400}", "え"] {
-                let fresh = super::NativeShaper::new(usize::MAX).shape_line(&mut fs, text, &spec);
-                let kept = warm.shape_line(&mut fs, text, &spec);
+                let fresh = super::NativeShaper::new(usize::MAX).shape_line(
+                    &mut fs,
+                    text,
+                    &spec,
+                    &ShapeLevels::Detect,
+                );
+                let kept = warm.shape_line(&mut fs, text, &spec, &ShapeLevels::Detect);
                 assert_eq!(
                     format!("{kept:?}"),
                     format!("{fresh:?}"),
@@ -2036,10 +2128,15 @@ mod tests {
         let (mut fs, family) = fonts_with_a_face_without_japanese();
         let text = "あいうえお".repeat(40);
         let mut shaper = super::NativeShaper::new(usize::MAX);
-        shaper.shape_line(&mut fs, &text, &spec_for("HayateTestSerif"));
+        shaper.shape_line(
+            &mut fs,
+            &text,
+            &spec_for("HayateTestSerif"),
+            &ShapeLevels::Detect,
+        );
         assert!(shaper.blanks.is_empty());
         assert_eq!(shaper.work.cmap.get(), 0);
-        shaper.shape_line(&mut fs, &text, &spec_for(&family));
+        shaper.shape_line(&mut fs, &text, &spec_for(&family), &ShapeLevels::Detect);
         assert_eq!(shaper.blanks.len(), 1);
         assert_eq!(shaper.work.cmap.get(), text.chars().count());
     }
@@ -2058,7 +2155,7 @@ mod tests {
                 features: &features,
                 ..spec_for(&family)
             };
-            shaper.shape_line(&mut fs, "あ", &spec);
+            shaper.shape_line(&mut fs, "あ", &spec, &ShapeLevels::Detect);
         }
         assert_eq!(shaper.blanks.len(), super::BLANK_LIMIT);
         assert!(shaper.feature_lists.len() <= super::BLANK_LIMIT);
@@ -2072,7 +2169,7 @@ mod tests {
             ..spec_for(&family)
         };
         let mut shaper = super::NativeShaper::new(usize::MAX);
-        shaper.shape_line(&mut fs, "ああああ", &spec);
+        shaper.shape_line(&mut fs, "ああああ", &spec, &ShapeLevels::Detect);
         assert!(shaper.blanks.is_empty());
         assert_eq!(shaper.work.cmap.get(), 0);
     }
@@ -2090,7 +2187,7 @@ mod tests {
                 ..spec_for("Noto Sans Arabic")
             };
             let ids: Vec<fontdb::ID> = shaper
-                .shape_line(fs, "…", &spec)
+                .shape_line(fs, "…", &spec, &ShapeLevels::Detect)
                 .iter()
                 .map(|g| g.font_id)
                 .collect();
@@ -2131,6 +2228,7 @@ mod tests {
             &mut fs,
             &text,
             &spec_for("DejaVu Sans"),
+            &ShapeLevels::Detect,
         );
         let elapsed = started.elapsed();
         assert!(glyphs.len() >= 40_000, "{}", glyphs.len());
@@ -2201,16 +2299,31 @@ mod tests {
         // アラビア文字の面は 1 字に 2 字形を作る（字数より増える）。
         let arabic = "\u{628}".repeat(10);
         let mut shaper = super::NativeShaper::new(0);
-        let glyphs = shaper.shape_line(&mut fs, "ab cd ef", &spec_for("DejaVu Sans"));
+        let glyphs = shaper.shape_line(
+            &mut fs,
+            "ab cd ef",
+            &spec_for("DejaVu Sans"),
+            &ShapeLevels::Detect,
+        );
         assert_eq!(glyphs.len(), 8);
         assert!(!shaper.take_limit_hit());
-        let glyphs = shaper.shape_line(&mut fs, &arabic, &spec_for("DejaVu Sans"));
+        let glyphs = shaper.shape_line(
+            &mut fs,
+            &arabic,
+            &spec_for("DejaVu Sans"),
+            &ShapeLevels::Detect,
+        );
         assert!(glyphs.iter().all(|g| g.glyph_id == 0), "字形は増やせない");
         assert!(shaper.take_limit_hit());
         assert!(!shaper.take_limit_hit());
         // 予算が足りれば、そのまま組み、予算を使った分だけ減る。
         let mut shaper = super::NativeShaper::new(1000);
-        let glyphs = shaper.shape_line(&mut fs, &arabic, &spec_for("DejaVu Sans"));
+        let glyphs = shaper.shape_line(
+            &mut fs,
+            &arabic,
+            &spec_for("DejaVu Sans"),
+            &ShapeLevels::Detect,
+        );
         assert!(glyphs.len() > arabic.chars().count());
         assert!(glyphs.iter().all(|g| g.glyph_id != 0));
         assert!(!shaper.take_limit_hit());
@@ -2255,12 +2368,12 @@ mod tests {
         assert!(base != 0 && pair != 0);
         let spec = spec_for("HayateTestIvs");
         let mut shaper = super::NativeShaper::new(usize::MAX);
-        let plain = shaper.shape_line(&mut fs, "\u{543e}", &spec);
+        let plain = shaper.shape_line(&mut fs, "\u{543e}", &spec, &ShapeLevels::Detect);
         assert_eq!(
             plain.iter().map(|g| g.glyph_id).collect::<Vec<_>>(),
             vec![base]
         );
-        let varied = shaper.shape_line(&mut fs, "\u{543e}\u{e0100}", &spec);
+        let varied = shaper.shape_line(&mut fs, "\u{543e}\u{e0100}", &spec, &ShapeLevels::Detect);
         let ids: Vec<u16> = varied.iter().map(|g| g.glyph_id).collect();
         assert_eq!(ids, vec![pair], "{ids:?}");
         // 異体字セレクタは、基底の字と同じ cluster にまとまり、字形の位置は 2 文字分を覆う。
@@ -2370,7 +2483,7 @@ mod tests {
             .map(|g| (g.glyph.glyph_id, g.glyph.start))
             .collect();
         let mut shaper = super::NativeShaper::new(usize::MAX);
-        let parts = shaper.shape_line(&mut fs, &text, &spec);
+        let parts = shaper.shape_line(&mut fs, &text, &spec, &ShapeLevels::Detect);
         let mut split: Vec<(u16, usize)> = parts.iter().map(|g| (g.glyph_id, g.start)).collect();
         // 分けた結果は、行の並び（左から右）で返るので、整形の並び（右から左）に直す。
         split.reverse();
