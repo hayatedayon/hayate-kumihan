@@ -1,0 +1,102 @@
+## nav nested
+  0 "一章" "a.xhtml"
+  1 "節" "a.xhtml#s"
+  0 "二章" "b.xhtml"
+## nav typed
+  0 "一章" "a.xhtml"
+ landmarks
+  0 "本文" "a.xhtml" type="bodymatter"
+ page-list
+  0 "1" "a.xhtml#p1"
+## nav untyped-nav
+  0 "一章" "a.xhtml"
+## nav no-nav
+  0 "一章" "a.xhtml"
+## nav no-list
+  0 "一章" "a.xhtml"
+## nav comment-item
+  0 "一章" "a.xhtml"
+## nav comment-close-nav
+  0 "一章" "a.xhtml"
+## nav comment-nav-before
+  0 "一章" "a.xhtml"
+## nav attr-gt
+  0 "一章" "a.xhtml"
+## nav attr-gt-nav
+  0 "一章" "a.xhtml"
+## nav ruby
+  0 "漢字の章" "a.xhtml"
+## nav image-only
+  0 "扉" "a.xhtml"
+## nav image-and-text
+  0 "第一章" "a.xhtml"
+## nav br
+  0 "第一章 始まり" "a.xhtml"
+## nav spaces
+  0 "第一章 始まり" "a.xhtml"
+## nav entities
+  0 "A & B 一" "a.xhtml?x=1&y=2"
+## nav cdata
+  0 "前<中>後" "a.xhtml"
+## nav script-in-link
+  0 "一章" "a.xhtml"
+## nav template
+  0 "一章" "a.xhtml"
+## nav uppercase
+  0 "一章" "a.xhtml"
+## nav close-with-space
+  0 "一章" "a.xhtml"
+## nav unclosed-a
+  0 "一章" "a.xhtml"
+  0 "二章" "b.xhtml"
+## nav self-closing-a
+  0 "二章" "b.xhtml"
+## nav a-without-href
+  1 "節" "a.xhtml"
+## nav empty-label
+## nav unclosed-nav
+  0 "一章" "a.xhtml"
+## nav after-toc
+  0 "一章" "a.xhtml"
+## nav lone-lt
+  0 "a < b の章" "a.xhtml"
+## nav unclosed-quote
+  0 "二章" "b.xhtml"
+## nav prefixed
+  0 "漢字 の章扉" "a.xhtml"
+## nav alt-entities
+  0 "a &amp; &lt;b" "a.xhtml"
+## nav unclosed-a-before-list
+  0 "一" "1"
+  1 "二" "2"
+## ncx nested
+  0 "一章" "a.html"
+  1 "節" "a.html#s"
+  0 "二章" "b.html"
+## ncx comment
+  0 "一章" "a.html"
+## ncx comment-in-text
+  0 "一章" "a.html"
+## ncx cdata
+  0 "A & B <1>" "a.html"
+## ncx attr-gt
+  0 "一章" "a.html"
+## ncx entities
+  0 "A & B 一" "a.html?x=1&y=2"
+## ncx tags-in-text
+  0 "第一章" "a.html"
+## ncx no-content
+  1 "節" "a.html"
+## ncx no-text
+## ncx self-closing
+  0 "一章" "a.html"
+## ncx unclosed-point
+  0 "一章" "a.html"
+  1 "二章" "b.html"
+## ncx uppercase
+  0 "一章" "a.html"
+## ncx bad-characters
+  0 "a < b &nope; & c" "a.html"
+## ncx prefixed
+  0 "一章" "a.html"
+  1 "節" "a.html#s"

@@ -5,10 +5,12 @@ mod inert;
 mod lex;
 mod media;
 mod model;
+mod nodes;
 mod parse;
 mod read;
 mod scan;
 mod spans;
+mod styles;
 mod table;
 mod tag;
 #[cfg(test)]
@@ -17,13 +19,17 @@ mod tree;
 
 pub(crate) use elem::*;
 pub(crate) use inert::*;
+#[cfg(test)]
+pub(crate) use lex::take_scanned;
 pub(crate) use lex::{LexemeKind, Lexer, TagEnds};
 pub(crate) use media::*;
 pub use model::*;
+pub(crate) use nodes::*;
 pub(crate) use parse::*;
 pub use read::*;
 pub(crate) use scan::*;
 use spans::{foreign_close_tags, CloseTags, NextTags};
+pub(crate) use styles::*;
 pub use table::*;
 pub use tag::*;
 pub(crate) use tree::*;

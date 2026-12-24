@@ -552,13 +552,12 @@ fn heading_toc_keeps_its_offsets() {
         .iter()
         .map(|e| (e.label.as_str(), e.level, e.char_offset.map(|o| o.get())))
         .collect();
-    // 「節ふ」は本文に無い（ルビの読みは本文に入らない）ので位置が無く、
-    // 位置が無い見出しは、次の見出しを探す出発点を動かさない。
+    // ルビの読みは本文に入らないので、ラベルにも入れず、親の字で位置を探す。
     assert_eq!(
         got,
         vec![
             ("第一章", 0, Some(0)),
-            ("節ふ", 1, None),
+            ("節", 1, Some(9)),
             ("さいご", 1, Some(16)),
             ("第一章", 2, Some(25)),
         ]
@@ -596,7 +595,8 @@ fn many_headings_that_are_not_in_the_text_do_not_make_the_toc_quadratic() {
     crate::test_scaling::assert_not_quadratic("本文に無い見出しの数", 500, |headings| {
         let mut html = String::from("<html><body>");
         for i in 0..headings {
-            html.push_str(&format!("<h1><ruby>a<rt>zz</rt></ruby>q{i}</h1>"));
+            // 本文は `q` 要素にかぎ括弧を足すので、続けた字は本文に無い。
+            html.push_str(&format!("<h1>q<q></q>{i}</h1>"));
         }
         html.push_str(&format!("<p>{}</p></body></html>", "a".repeat(200_000)));
         let start = crate::test_scaling::Stopwatch::start();
@@ -1434,4 +1434,250 @@ fn every_entry_returns_an_error_for_a_broken_book() {
         crate::open("book-without-an-extension").unwrap_err().kind(),
         ErrorKind::Unsupported
     );
+}
+
+/// 単体 HTML の題・CSS・本文・言語は、本文と同じ区切り方で取り出す。
+#[test]
+fn a_single_html_file_is_split_like_its_text() {
+    let book = |html: &str| parse_html_book(html, "hint").unwrap();
+    for (html, title) in [
+        ("<!-- <title>旧</title> --><title>題</title>", "題"),
+        (
+            "<head><script>'<title>x</title>'</script><title>題</title></head>",
+            "題",
+        ),
+        ("<titles>x</titles><title>題</title>", "題"),
+        ("<title data-x=\"a>b\">題</title>", "題"),
+        ("<title>\n 長い\n 題 </title >", "長い 題"),
+        ("<title>a &lt;b<![CDATA[<c>]]></title>", "a <b<c>"),
+        ("<svg><title>図</title></svg><title>題</title>", "題"),
+        ("<svg><title>図</title></svg>", "hint"),
+        ("<template><title>雛形</title></template>", "hint"),
+        ("<title>閉じない", "hint"),
+    ] {
+        assert_eq!(book(html).title, title, "{html}");
+    }
+    for (html, css) in [
+        ("<style>a{}</style><p/><STYLE>b{}</STYLE >", "a{}\nb{}\n"),
+        ("<!-- <style>a{}</style> --><style>b{}</style>", "b{}\n"),
+        ("<script>\"<style>a{}</style>\"</script>", ""),
+        ("<template><style>a{}</style></template>", ""),
+        (
+            "<style media=\"print\">a{}</style>",
+            "@media print {\na{}\n}\n",
+        ),
+        ("<style type=\"text/x-other\">a{}</style>", ""),
+        ("<style><![CDATA[a{}]]></style>", "a{}\n"),
+    ] {
+        assert_eq!(book(html).css, css, "{html}");
+    }
+    let many = "<style>a{}</style>".repeat(100);
+    assert_eq!(book(&many).css.len(), 4 * 100);
+    for (html, text) in [
+        (
+            "<head><!-- <body>x --></head><body><p>本文</p></body>",
+            "本文",
+        ),
+        ("<body title=\"a>b\"><p>本文</p></body>", "本文"),
+        ("<body><script>'</body>'</script><p>本文</p></body>", "本文"),
+        ("<body><p>a</p><!-- </body> --><p>b</p></body>", "a\nb"),
+    ] {
+        let book = book(html);
+        assert_eq!(
+            crate::book::chapter_plain_text(&book.chapters[0]),
+            text,
+            "{html}"
+        );
+    }
+    let xhtml =
+        &book("<script>'<body lang=\"xx\">'</script><body lang=\"ko\">x</body>").chapters[0].xhtml;
+    assert!(xhtml.contains("<body lang=\"ko\">"), "{xhtml}");
+}
+
+/// 単体 HTML を開いて読む量は、壊れた形を並べても長さに比例する。時間は測らない。
+#[test]
+fn a_single_html_file_of_broken_tags_is_read_in_proportion_to_its_length() {
+    for piece in [
+        "<title>",
+        "<svg><title></svg>",
+        "<body>",
+        "<style></p>",
+        "<style media=x>",
+        "<a t=\">",
+        "<!--",
+        "<![CDATA[",
+        "<script><body></script>",
+        "<template><body>",
+        "<h1>",
+        "<h1>a</h2>",
+        "<h1/>",
+        "<h1><img alt=\"a\">",
+        "<h1><math>",
+        "<h1 t=\">",
+    ] {
+        let html = piece.repeat(2_000);
+        crate::html::take_scanned();
+        parse_html_book(&html, "hint").unwrap();
+        let work = crate::html::take_scanned();
+        eprintln!("{piece}: {}", work as f64 / html.len() as f64);
+        assert!(work <= MAX_READS * html.len(), "{piece}: {work}");
+    }
+}
+
+/// 読む量の上限（長さの何倍か）。開く間に文書を何回かなぞるので、その回数を含む。
+const MAX_READS: usize = 30;
+
+/// 見出しの目次は、本文と同じ区切り方で読み、本文と同じ字で位置を探す。
+#[test]
+fn headings_are_read_like_the_text() {
+    for (body, expected) in [
+        ("<h1>一章</h1>", vec![(0, "一章", Some(0))]),
+        ("<p>a</p><H2 >節</H2 >", vec![(1, "節", Some(2))]),
+        (
+            "<!-- <h1>旧</h1> --><h1>一章</h1>",
+            vec![(0, "一章", Some(0))],
+        ),
+        (
+            "<template><h1>雛形</h1></template><h1>一章</h1>",
+            vec![(0, "一章", Some(0))],
+        ),
+        (
+            "<script>'<h1>x</h1>'</script><h3>項</h3>",
+            vec![(2, "項", Some(0))],
+        ),
+        ("<h1 title=\"a>b\">一章</h1>", vec![(0, "一章", Some(0))]),
+        (
+            "<h1><ruby>漢<rp>(</rp><rt>かん</rt></ruby>字</h1>",
+            vec![(0, "漢字", Some(0))],
+        ),
+        (
+            "<h1>第一章<br/>始まり</h1>",
+            vec![(0, "第一章 始まり", Some(0))],
+        ),
+        (
+            "<h1>第一章<br></br>始まり</h1>",
+            vec![(0, "第一章 始まり", Some(0))],
+        ),
+        (
+            "<h1>第一章\n始まり</h1>",
+            vec![(0, "第一章 始まり", Some(0))],
+        ),
+        ("<h1><![CDATA[a<b]]></h1>", vec![(0, "a<b", Some(0))]),
+        (
+            "<h1><img src=\"t.png\" alt=\"扉\"/></h1><p>扉</p>",
+            vec![(0, "扉", None)],
+        ),
+        ("<h1/><p>a</p><h1>一章</h1>", vec![(0, "一章", Some(2))]),
+        (
+            "<h1>第一章<div> </div><div>はじめに</div></h1>",
+            vec![(0, "第一章 はじめに", Some(0))],
+        ),
+        (
+            "<h1><svg><title>図</title></svg>章</h1>",
+            vec![(0, "図章", Some(0))],
+        ),
+        (
+            "<h1>式<math><mi>x</mi><mo>&lt;</mo></math></h1>",
+            vec![(0, "式x<", Some(0))],
+        ),
+        (
+            "<h1><ruby>字<rtc><rt>a</rt>b</rtc></ruby>の章</h1>",
+            vec![(0, "字の章", Some(0))],
+        ),
+        ("<h1>一<br><i></i></br>二</h1>", vec![(0, "一 二", Some(0))]),
+        ("<h1>題<p>本文</p><p>続き</p>", vec![(0, "題", Some(0))]),
+        ("<h1><p>題</p><p>本文</p>", vec![(0, "題", Some(0))]),
+        (
+            "<h1>一<br><div>二</div></h1>",
+            vec![(0, "一 二", Some(0))],
+        ),
+        (
+            "<p>a</p><h1>一<div><br></div>二</h1>",
+            vec![(0, "一 二", Some(2))],
+        ),
+        (
+            "<h1>式<math><semantics><mi>x</mi><annotation-xml><math><ci>x</ci></math>後</annotation-xml></semantics></math></h1>",
+            vec![(0, "式x", Some(0))],
+        ),
+        ("<h10>x</h10><h4>y</h4><head1>z</head1>", vec![]),
+        (
+            "<h1>閉じない<h2>節</h2>",
+            vec![(0, "閉じない", Some(0)), (1, "節", Some(5))],
+        ),
+        (
+            "<h2>一<h2>二</h2>",
+            vec![(1, "一", Some(0)), (1, "二", Some(2))],
+        ),
+        ("<h1>一</h2><p>x</p>", vec![(0, "一", Some(0))]),
+        ("<h1>一<h4>y</h4>", vec![(0, "一", Some(0))]),
+        ("<h3>終わりまで", vec![(2, "終わりまで", Some(0))]),
+    ] {
+        let book = parse_html_book(&format!("<html><body>{body}</body></html>"), "hint").unwrap();
+        let toc: Vec<_> = book
+            .toc
+            .iter()
+            .map(|e| (e.level, e.label.as_str(), e.char_offset.map(|o| o.get())))
+            .collect();
+        assert_eq!(toc, expected, "{body}");
+    }
+}
+
+/// 閉じない見出しが集める字は、決まった数で切る。
+#[test]
+fn an_unclosed_heading_is_cut() {
+    let html = format!("<html><body><h1>{}</body></html>", "あ".repeat(5_000));
+    let book = parse_html_book(&html, "hint").unwrap();
+    assert_eq!(book.toc.len(), 1);
+    assert_eq!(book.toc[0].label.chars().count(), 1_000);
+    assert_eq!(book.toc[0].char_offset.map(|o| o.get()), Some(0));
+}
+
+/// 読まない所（`template`）の中の `body` は本文にせず、閉じタグを省いた `body` は終わりまで読む。
+#[test]
+fn the_body_of_a_single_html_file_is_found_in_what_is_read() {
+    for (html, text, lang) in [
+        (
+            "<html><template><body lang=\"en\">雛形</body></template><body>本文</body></html>",
+            "本文",
+            false,
+        ),
+        (
+            "<html><head><title>t</title></head><body lang=\"ja\"><p>本文</p>",
+            "本文",
+            true,
+        ),
+        (
+            "<html><head><title>t</title></head><body><p>本文</p></html>",
+            "本文",
+            false,
+        ),
+    ] {
+        let book = parse_html_book(html, "hint").unwrap();
+        assert_eq!(
+            crate::book::chapter_plain_text(&book.chapters[0]),
+            text,
+            "{html}"
+        );
+        assert_eq!(book.chapters[0].xhtml.contains("lang="), lang, "{html}");
+    }
+}
+
+/// 閉じタグを省いた `body` は、script やコメントの中の `</body>` の字で切らない。
+/// 閉じた `template` は、閉じない `template` があっても読まない。
+#[test]
+fn a_body_end_tag_in_a_script_or_comment_does_not_cut_the_body() {
+    for (html, text) in [
+        (
+            "<html><body><p>前</p><script>var s=\"</body>\";</script><p>後</p></html>",
+            "前\n後",
+        ),
+        ("<html><body><p>前</p><!-- </body> --><p>後</p>", "前\n後"),
+        (
+            "<html><head><template><body></template></head><body>本文<template>閉じない</body></html>",
+            "本文閉じない",
+        ),
+    ] {
+        let book = parse_html_book(html, "hint").unwrap();
+        assert_eq!(crate::book::chapter_plain_text(&book.chapters[0]), text, "{html}");
+    }
 }
