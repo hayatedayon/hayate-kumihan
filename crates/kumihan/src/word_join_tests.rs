@@ -4,6 +4,20 @@ use crate::book::{Book, Chapter};
 use crate::display::{DisplayItem, GlyphPlacement, Page};
 use crate::{Engine, LayoutSettings};
 
+/// システムの字体を読まないエンジン。機械が変わっても字の幅が同じになるように、テスト用の字体
+/// だけを使う（和文と欧文は `build` が登録する。ハングルを持つ字体は無く、代わりの字の幅で組む）。
+fn engine() -> Engine {
+    let mut engine = Engine::builder().system_fonts(false).build();
+    for font in [
+        include_bytes!("../tests/fonts/rtl/HayateTestHebrew.ttf").as_slice(),
+        include_bytes!("../tests/fonts/rtl/HayateTestArabic.ttf").as_slice(),
+        include_bytes!("../tests/fonts/HayateTestIndic.ttf").as_slice(),
+    ] {
+        engine.load_user_font_bytes(font).unwrap();
+    }
+    engine
+}
+
 /// 字 21 px、行の長さ `width` px で組んだ、全部のページ。
 fn pages(body: &str, css: &str, vertical: bool, width: f32) -> Vec<Page> {
     let book = Book {
@@ -24,7 +38,7 @@ fn pages(body: &str, css: &str, vertical: bool, width: f32) -> Vec<Page> {
         font_size: 21.0,
         ..LayoutSettings::default()
     };
-    Engine::new()
+    engine()
         .session(book)
         .unwrap()
         .layout(&settings)
@@ -314,7 +328,7 @@ fn keep_all_covers_ruby_and_combined_digits() {
     let body = "<p>東京<ruby>都内<rt>とない</rt></ruby>で2024年の春。大阪府内で2025年の秋。京都府内で2026年の夏。</p>";
     for vertical in [false, true] {
         // どの並びも行に収まる幅。
-        for width in (270..420).step_by(10) {
+        for width in 270..420 {
             for line in lines(body, css, vertical, width as f32) {
                 let first = line.iter().min_by_key(|g| g.char_offset).unwrap();
                 assert!(
@@ -373,5 +387,45 @@ fn manual_hyphens_add_no_guessed_break_to_an_anywhere_word() {
         assert_whole(text, &words, css, false, width);
         let lines = lines(&format!("<p>{text}</p>"), css, false, width);
         assert!(lines.iter().flatten().all(|g| g.ch != '-'), "{width}");
+    }
+}
+
+/// keep-all の並びが表の列の中にあるときは、和欧間の空きも含めた幅の列にする。
+#[test]
+fn a_table_column_holds_a_keep_all_run_with_its_automatic_spaces() {
+    let body = "<table><tr><td>2024年で2025年</td><td>春夏秋冬春夏秋冬春夏秋冬春夏秋冬春夏秋冬春夏秋冬</td></tr></table>";
+    let css = "td { word-break: keep-all; padding: 0 } td + td { word-break: normal }";
+    // 並びと、隣の列の 1 字が入る幅から。
+    for width in 250..420 {
+        let rows = lines(body, css, false, width as f32);
+        let first: Vec<&GlyphPlacement> = rows
+            .iter()
+            .flatten()
+            .filter(|g| g.char_offset < 11)
+            .collect();
+        assert!(
+            first.iter().all(|g| (g.y - first[0].y).abs() < 1.0),
+            "{width}"
+        );
+    }
+}
+
+/// 空きが大量に続く段落でも、空きの次の項目を調べる数は、空きの数に比例する。
+#[test]
+fn many_spaces_do_not_take_quadratic_lookahead() {
+    use crate::layout::SPACE_LOOKAHEAD_WORK;
+    let run = "\u{3000}".repeat(500);
+    for (text, runs) in [
+        (format!("あ{run}い{run}う"), 2),
+        // 行末に置けない括弧は次の行へ送るので、同じ並びをもう一度調べる。
+        (format!("ああああああああ（{run}い（{run}う"), 2),
+    ] {
+        for width in (60..260).step_by(7) {
+            SPACE_LOOKAHEAD_WORK.with(|c| c.set(0));
+            let laid = pages(&format!("<p>{text}</p>"), "", true, width as f32);
+            assert!(!laid.is_empty());
+            let work = SPACE_LOOKAHEAD_WORK.with(std::cell::Cell::get);
+            assert!(work > 0 && work <= 2 * 500 * runs, "{width}: {work}");
+        }
     }
 }

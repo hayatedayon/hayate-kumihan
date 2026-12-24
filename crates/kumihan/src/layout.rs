@@ -5371,8 +5371,22 @@ impl<'a> LineBreaker<'a> {
                 }
             }
             if !self.nowrap && used + adv > max_len && !line.is_empty() {
+                // あふれたのが空き（和欧間の空きなど）なら、切れるかどうかは、その次の項目で決まる。
+                // 空きが長く続いても調べる数は増えない。次の行は頭の空きを読み飛ばすので、
+                // 同じ並びを先まで調べるのは 2 回まで。
+                let next = match item {
+                    Item::Space(_) => self.items[self.pos..]
+                        .iter()
+                        .inspect(|_| {
+                            #[cfg(test)]
+                            SPACE_LOOKAHEAD_WORK.with(|c| c.set(c.get() + 1));
+                        })
+                        .find(|i| !matches!(i, Item::Space(_)))
+                        .unwrap_or(item),
+                    _ => item,
+                };
                 let mut carry = Vec::new();
-                if keep_joined(&mut line, &mut carry, item) {
+                if keep_joined(&mut line, &mut carry, next) {
                     self.carry = carry;
                     trim_trailing_spaces(&mut line);
                     return Some(self.finish(line, false));
@@ -5510,7 +5524,7 @@ impl<'a> LineBreaker<'a> {
                     }
                     moved.reverse();
                     if !moved.is_empty() {
-                        keep_joined(&mut line, &mut moved, item);
+                        keep_joined(&mut line, &mut moved, next);
                     }
                     self.carry = moved;
                     trim_trailing_spaces(&mut line);
@@ -5530,7 +5544,7 @@ impl<'a> LineBreaker<'a> {
                 }
                 moved.reverse();
                 if !moved.is_empty() {
-                    keep_joined(&mut line, &mut moved, item);
+                    keep_joined(&mut line, &mut moved, next);
                 }
                 self.carry = moved;
                 if matches!(item, Item::Space(_)) {
@@ -5682,6 +5696,8 @@ fn line_max_font(line: &Line) -> f32 {
 
 #[cfg(test)]
 thread_local! {
+    /// 行があふれた所の空きから、空きでない項目を先へ調べた項目の数。
+    pub(crate) static SPACE_LOOKAHEAD_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// `break-after: avoid` の先読みの仕事の回数。区間を 1 つ見るごとと、行に分けるごとに増える。
     pub(crate) static AVOID_LOOKAHEAD_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -6701,7 +6717,12 @@ fn cell_min_content_len(cell: &TableCell) -> f32 {
     let mut best = 0.0f32;
     let mut run = 0.0f32;
     let mut count = 0usize;
+    // 直前の字の項目との間の空き。つながる並びの中なら、並びの幅に含める。
+    let mut space = 0.0f32;
     for item in &cell.items {
+        if let Item::Space(width) = item {
+            space += width;
+        }
         if matches!(item, Item::Indent(_) | Item::Space(_) | Item::Break) {
             continue;
         }
@@ -6711,8 +6732,9 @@ fn cell_min_content_len(cell: &TableCell) -> f32 {
             (run, count) = (0.0, 0);
             continue;
         }
+        let gap = std::mem::take(&mut space);
         if item.joined() && count < MAX_JOINED {
-            run += item.advance();
+            run += gap + item.advance();
             count += 1;
         } else {
             run = item.advance();
