@@ -1,6 +1,6 @@
 //! 文字列を整形して、字形（`Glyph`）の列にする `Shaper`。
 
-use super::native_shaper::RawGlyph;
+use super::native_shaper::{RawGlyph, ShapeLevels};
 use super::{
     resolve_font_alias_entry, resolve_transform, setting_families, tighten_yakumono, FamilyChoice,
     Glyph, GlyphDeco, Item, RunStyle, SettingFamily,
@@ -627,7 +627,9 @@ impl Shaper<'_> {
             han: decided_han.unwrap_or_else(|| self.fs.han()),
             han_decided: decided_han.is_some() && !style.han_off,
         };
-        let raw: Vec<RawGlyph> = self.native.shape_line(self.fs, text, &spec);
+        let raw: Vec<RawGlyph> = self
+            .native
+            .shape_line(self.fs, text, &spec, &ShapeLevels::Detect);
         // Byte offset -> char index map, built once: counting
         // chars per glyph made shaping quadratic in run length.
         // ASCII のみの区間はバイト位置と文字位置が一致するため表を作らない。
