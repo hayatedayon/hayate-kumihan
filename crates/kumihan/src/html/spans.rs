@@ -3,7 +3,11 @@
 //!
 //! 表は章の長さに比例して大きくなるので、位置を `u32` で持ち、閉じるのを待つ開きタグは名前ごとに
 //! `MAX_ELEMENT_DEPTH` 個までしか覚えない。
+//!
+//! `ruby` の対応（[`RubyEnds`]）は別で、要るときだけ作り、位置を `usize` で持って、待つ開きに上限を置かない
+//! （大きさは章の長さに比例する）。
 
+use std::cell::OnceCell;
 use std::collections::VecDeque;
 
 use super::*;
@@ -168,8 +172,130 @@ pub(super) fn foreign_close_tags(src: &str) -> CloseTags {
 }
 
 #[cfg(test)]
+thread_local! {
+    static RUBY_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// この呼び出しまでに `ruby` の対応を調べた回数を返して、0 に戻す（テストだけ）。
+#[cfg(test)]
+pub(crate) fn take_ruby_scans() -> usize {
+    RUBY_SCANS.with(|c| c.replace(0))
+}
+
+/// 対応する `</ruby>` のある `ruby` の開きタグ。閉じ忘れを見分けるのは、開いた `ruby` の中で塊が
+/// 始まったときだけなので、要るときに 1 度だけ章をなめる。本文の読みが読まない所（`math`・`svg`・
+/// 読まない要素の中、節の上限より後ろ）の `ruby` は数えない。
+pub(crate) struct RubyEnds<'a> {
+    src: &'a str,
+    /// 対応のある開きタグの `<` の位置。位置の順。
+    opens: OnceCell<Vec<usize>>,
+}
+
+impl<'a> RubyEnds<'a> {
+    pub(crate) fn new(src: &'a str) -> Self {
+        RubyEnds {
+            src,
+            opens: OnceCell::new(),
+        }
+    }
+
+    /// `pos`（`ruby` の開きタグの `<`）に対応する閉じタグがあるか。
+    pub(crate) fn has_end(&self, pos: usize) -> bool {
+        self.opens().binary_search(&pos).is_ok()
+    }
+
+    fn opens(&self) -> &[usize] {
+        self.opens.get_or_init(|| {
+            #[cfg(test)]
+            RUBY_SCANS.with(|c| c.set(c.get() + 1));
+            let mut open = Vec::new();
+            let mut matched = Vec::new();
+            let foreign: OnceCell<CloseTags> = OnceCell::new();
+            let mut skip_depth = 0usize;
+            let mut lexer = Lexer::new(self.src);
+            let mut nodes = 0;
+            while let Some(lexeme) = lexer.next_lexeme() {
+                nodes += 1;
+                if nodes > MAX_CHAPTER_NODES {
+                    break;
+                }
+                let Some(tag) = lexer.body(&lexeme) else {
+                    continue;
+                };
+                let closing = tag.starts_with('/');
+                let self_closing = tag.ends_with('/');
+                let name = tag_local_name(tag);
+                if SKIP_TAGS.contains(&name.as_str()) {
+                    if closing {
+                        skip_depth = skip_depth.saturating_sub(1);
+                    } else if !self_closing {
+                        skip_depth += 1;
+                    }
+                } else if skip_depth > 0 {
+                } else if name == "ruby" {
+                    if closing {
+                        matched.extend(open.pop());
+                    } else if !self_closing {
+                        open.push(lexeme.start);
+                    }
+                } else if !closing && !self_closing && (name == "math" || name == "svg") {
+                    let id = if name == "math" {
+                        CloseTags::MATH
+                    } else {
+                        CloseTags::SVG
+                    };
+                    let tables = foreign.get_or_init(|| foreign_close_tags(self.src));
+                    if let Some(end) = tables.end_at(id, lexeme.start) {
+                        lexer.seek(end);
+                    }
+                }
+            }
+            matched.sort_unstable();
+            matched
+        })
+    }
+
+    /// 章をなめたか。
+    #[cfg(test)]
+    pub(crate) fn scanned(&self) -> bool {
+        self.opens.get().is_some()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ruby_ends_pair_from_the_inside() {
+        let src = "<ruby>a<ruby>b</ruby><ruby/><p></p>";
+        let ends = RubyEnds::new(src);
+        assert!(!ends.scanned());
+        assert!(!ends.has_end(0));
+        assert!(ends.has_end(src.find("<ruby>b").expect("inner")));
+        assert!(!ends.has_end(src.find("<ruby/>").expect("self closing")));
+    }
+
+    /// 本文の読みが読まない所の閉じタグは、対応に数えない。
+    #[test]
+    fn ruby_ends_skip_what_the_text_reading_skips() {
+        for inside in [
+            "<svg></ruby></svg>",
+            "<math></ruby></math>",
+            "<head></ruby></head>",
+        ] {
+            let src = format!("<ruby>漢{inside}<p></p>");
+            assert!(!RubyEnds::new(&src).has_end(0), "{inside}");
+        }
+        assert!(RubyEnds::new("<ruby>漢<svg/></ruby>").has_end(0));
+    }
+
+    /// 開きと閉じが何万並んでも、表は対応の数だけで、1 度のなめで作る。
+    #[test]
+    fn ruby_ends_hold_one_entry_for_each_pair() {
+        let src = "<ruby>".repeat(20_000) + &"</ruby>".repeat(10_000);
+        assert_eq!(RubyEnds::new(&src).opens().len(), 10_000);
+    }
 
     /// 名前 `a`（番号 0）の表。`x:a` は表に載せず、引く位置にだけ使う。
     fn every(src: &str) -> NextTags {

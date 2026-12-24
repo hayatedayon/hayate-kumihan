@@ -28,6 +28,9 @@ pub(crate) use nodes::*;
 pub(crate) use parse::*;
 pub use read::*;
 pub(crate) use scan::*;
+#[cfg(test)]
+pub(crate) use spans::take_ruby_scans;
+pub(crate) use spans::RubyEnds;
 use spans::{foreign_close_tags, CloseTags, NextTags};
 pub(crate) use styles::*;
 pub use table::*;
@@ -108,6 +111,12 @@ pub(crate) const MAX_ATTR_VALUE_BYTES: usize = 8192;
 /// selector matching), and the open-element stack grows with the depth, so
 /// unbounded depth is a CPU amplifier proportional to depth × blocks.
 pub(crate) const MAX_ELEMENT_DEPTH: usize = 256;
+
+/// 中身を持たない要素。要素のスタックに積まない。
+pub(crate) const VOID_ELEMENTS: &[&str] = &[
+    "br", "img", "image", "hr", "meta", "link", "input", "source", "col", "wbr", "track", "area",
+    "base",
+];
 /// 上限を超えたあとの表の行で、文字列がこのバイト数を超える要素は、属性を落として作る。
 pub(crate) const HEAVY_ELEMENT_HEAP_BYTES: usize = 1024;
 /// Blocks + inlines per chapter. A chapter of nothing but

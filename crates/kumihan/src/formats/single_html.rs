@@ -4,7 +4,7 @@ use super::common::*;
 use super::*;
 use crate::html::{
     local_of, prepare, style_refs_prepared, tag_local_name, tag_qname, Gathered, Lexer, Node,
-    Nodes, StyleRef,
+    Nodes, RubyEnds, StyleRef,
 };
 
 /// Open a single HTML/XHTML file. `<style>` content becomes the
@@ -59,11 +59,12 @@ fn document_title(cleaned: &str) -> Option<String> {
         }
     }
     let mut title = Gathered::default();
+    let ends = RubyEnds::new(nodes.source());
     for node in nodes {
         if matches!(&node, Node::Close(name) if name == "title") {
             return Some(title.label());
         }
-        title.feed(&node);
+        title.feed(&node, &ends);
     }
     None
 }
