@@ -2,6 +2,7 @@
 
 use super::common::*;
 use super::*;
+use crate::book::BookParts;
 
 /// Parse a DRM-free eReader book (`PNRdPPrs`): PalmDOC- or
 /// zlib-compressed PML text records, PNG image records and a
@@ -13,7 +14,7 @@ pub(crate) fn parse_ereader_book(
     bytes: &[u8],
     offsets: &[usize],
     title_hint: &str,
-) -> Result<Book> {
+) -> Result<BookParts> {
     const MAX_TEXT_BYTES: usize = 64 * 1024 * 1024;
     let record = |index: usize| -> Option<&[u8]> {
         let start = *offsets.get(index)?;
@@ -233,7 +234,7 @@ pub(crate) fn parse_ereader_book(
         .keys()
         .find(|name| name.eq_ignore_ascii_case("cover.png"))
         .map(|name| crate::book::Cover::new(name.clone(), "image/png"));
-    let mut book = Book {
+    let mut book = BookParts {
         title,
         chapters,
         images: crate::book::shared_images(images),
@@ -241,7 +242,7 @@ pub(crate) fn parse_ereader_book(
         metadata,
         cover,
         warnings: warnings.0,
-        ..Book::default()
+        ..BookParts::default()
     };
     crate::html::warn_pictures_not_in_book(&mut book);
     Ok(book)

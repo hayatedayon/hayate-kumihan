@@ -1,8 +1,9 @@
 use super::is_latin;
+use crate::book::{BookParts, ChapterPart};
 use crate::{Book, Chapter, LayoutSettings};
 
 fn chapter(body: &str, linear: bool) -> Chapter {
-    Chapter {
+    ChapterPart {
         href: "c.xhtml".into(),
         xhtml: format!("<html><body>{body}</body></html>"),
         linear,
@@ -14,13 +15,13 @@ fn chapter(body: &str, linear: bool) -> Chapter {
 }
 
 fn book(language: Option<&str>, languages: &[&str], chapters: Vec<Chapter>) -> Book {
-    let mut book = Book {
+    let mut book = BookParts {
         chapters,
-        ..Book::default()
+        ..BookParts::default()
     };
     book.metadata.language = language.map(str::to_string);
     book.metadata.languages = languages.iter().map(|s| (*s).to_string()).collect();
-    book
+    book.into_book()
 }
 
 fn english(body: &str) -> Book {

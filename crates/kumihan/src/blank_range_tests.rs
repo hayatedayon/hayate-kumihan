@@ -1,14 +1,15 @@
 //! 本文に字を出さない段落（空きを作る空白だけの段落と、罫）の字が、本文の範囲にはみ出さないこと。
 
 use crate::assist::accessibility_tree;
-use crate::book::{chapter_plain_text, Book, Chapter};
+use crate::book::{chapter_plain_text, Book};
+use crate::book::{BookParts, ChapterPart};
 use crate::display::{DisplayItem, GlyphPlacement, Page};
 use crate::location::{CharOffset, TextRange};
 use crate::{Engine, LayoutSettings};
 
 fn book(body: &str, vertical: bool, css: &str) -> Book {
-    Book {
-        chapters: vec![Chapter {
+    BookParts {
+        chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
             xhtml: format!("<html><body>{body}</body></html>"),
             linear: true,
@@ -18,6 +19,7 @@ fn book(body: &str, vertical: bool, css: &str) -> Book {
         css: css.to_string(),
         ..Default::default()
     }
+    .into_book()
 }
 
 fn pages(body: &str, vertical: bool, css: &str) -> Vec<Page> {

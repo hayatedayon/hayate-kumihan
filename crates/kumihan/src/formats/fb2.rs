@@ -2,13 +2,14 @@
 
 use super::common::*;
 use super::*;
+use crate::book::BookParts;
 
 /// Open a FictionBook 2 (`.fb2`) file.
-pub(crate) fn open_fb2(path: &Path) -> Result<Book> {
+pub(crate) fn open_fb2(path: &Path) -> Result<BookParts> {
     crate::book::guard(|| open_fb2_unguarded(path))
 }
 
-pub(crate) fn open_fb2_unguarded(path: &Path) -> Result<Book> {
+pub(crate) fn open_fb2_unguarded(path: &Path) -> Result<BookParts> {
     let bytes = read_capped(path)?;
     parse_fb2_book(&fb2_text(&bytes), &title_hint(path))
 }
@@ -29,11 +30,11 @@ pub(crate) fn fb2_text(bytes: &[u8]) -> String {
 /// FictionBook 2 subset: title-info metadata, body sections as
 /// chapters, paragraphs/subtitles/empty lines, emphasis/strong/
 /// links, inline images and the coverpage binary.
-pub(crate) fn parse_fb2_book(xml: &str, title_hint: &str) -> Result<Book> {
+pub(crate) fn parse_fb2_book(xml: &str, title_hint: &str) -> Result<BookParts> {
     crate::book::guard(|| Ok(fb2_book(xml, title_hint)))
 }
 
-fn fb2_book(xml: &str, title_hint: &str) -> Book {
+fn fb2_book(xml: &str, title_hint: &str) -> BookParts {
     let mut warnings = Warnings::default();
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_str(xml);
@@ -297,7 +298,7 @@ fn fb2_book(xml: &str, title_hint: &str) -> Book {
     if capped.get() {
         warnings.push(BookWarningKind::LimitReached(crate::Limit::Chapters), None);
     }
-    let mut book = Book {
+    let mut book = BookParts {
         warnings: warnings.0,
         title: title.clone(),
         chapters,
@@ -310,7 +311,7 @@ fn fb2_book(xml: &str, title_hint: &str) -> Book {
             language,
             ..Metadata::default()
         },
-        ..Book::default()
+        ..BookParts::default()
     };
     crate::html::warn_pictures_not_in_book(&mut book);
     book
@@ -318,17 +319,20 @@ fn fb2_book(xml: &str, title_hint: &str) -> Book {
 
 /// Open an `.fbz`: a zip holding one FictionBook (`.fb2`)
 /// document, the packaging Calibre and FBReader produce.
-pub(crate) fn open_fbz(path: &Path) -> Result<Book> {
+pub(crate) fn open_fbz(path: &Path) -> Result<BookParts> {
     crate::book::guard(|| open_fbz_unguarded(path))
 }
 
-pub(crate) fn open_fbz_unguarded(path: &Path) -> Result<Book> {
+pub(crate) fn open_fbz_unguarded(path: &Path) -> Result<BookParts> {
     open_fbz_reader(std::fs::File::open(path)?, path)
 }
 
 /// [`open_fbz`] for any archive that can be read and sought. `path` only
 /// names the book when the document has no title.
-pub(crate) fn open_fbz_reader<R: Read + std::io::Seek>(source: R, path: &Path) -> Result<Book> {
+pub(crate) fn open_fbz_reader<R: Read + std::io::Seek>(
+    source: R,
+    path: &Path,
+) -> Result<BookParts> {
     let mut zip = zip::ZipArchive::new(source).map_err(Error::zip)?;
     if zip.len() > MAX_ZIP_ENTRIES {
         return Err(Error::limit_exceeded("zip entry count"));

@@ -567,9 +567,10 @@ pub fn image_only_chapters(book: &Book) -> Vec<usize> {
 mod tests {
     use super::*;
     use crate::book::Chapter;
+    use crate::book::{BookParts, ChapterPart};
 
     fn chapter(href: &str, body: &str) -> Chapter {
-        Chapter {
+        ChapterPart {
             href: href.to_string(),
             xhtml: format!("<html><body>{body}</body></html>"),
             linear: true,
@@ -581,7 +582,7 @@ mod tests {
     }
 
     fn sample_book() -> Book {
-        Book {
+        BookParts {
             title: "t".to_string(),
             chapters: vec![
                 chapter(
@@ -607,8 +608,8 @@ mod tests {
                     ..Default::default()
                 },
             ],
-            ..Book::default()
-        }
+            ..BookParts::default()
+        }.into_book()
     }
 
     #[test]

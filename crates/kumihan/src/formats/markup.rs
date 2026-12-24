@@ -2,30 +2,35 @@
 
 use super::common::*;
 use super::*;
+use crate::book::BookParts;
 
 /// Open a file of the given markup dialect as a book.
-pub(crate) fn open_markup(path: &Path, kind: MarkupKind) -> Result<Book> {
+pub(crate) fn open_markup(path: &Path, kind: MarkupKind) -> Result<BookParts> {
     crate::book::guard(|| open_markup_unguarded(path, kind))
 }
 
-pub(crate) fn open_markup_unguarded(path: &Path, kind: MarkupKind) -> Result<Book> {
+pub(crate) fn open_markup_unguarded(path: &Path, kind: MarkupKind) -> Result<BookParts> {
     let bytes = read_capped(path)?;
     markup_from_bytes(&bytes, path, kind)
 }
 
 /// The book of markup text held in memory. `path` only names the book when
 /// the text has no title.
-pub(crate) fn markup_from_bytes(bytes: &[u8], path: &Path, kind: MarkupKind) -> Result<Book> {
+pub(crate) fn markup_from_bytes(bytes: &[u8], path: &Path, kind: MarkupKind) -> Result<BookParts> {
     let text = decode_text_bytes(bytes);
     parse_markup_book(&text, &title_hint(path), kind)
 }
 
 /// Convert markup text of the given dialect into a [`Book`]. `title_hint` names the book when the text has none.
-pub(crate) fn parse_markup_book(text: &str, title_hint: &str, kind: MarkupKind) -> Result<Book> {
+pub(crate) fn parse_markup_book(
+    text: &str,
+    title_hint: &str,
+    kind: MarkupKind,
+) -> Result<BookParts> {
     crate::book::guard(|| Ok(markup_book(text, title_hint, kind)))
 }
 
-fn markup_book(text: &str, title_hint: &str, kind: MarkupKind) -> Book {
+fn markup_book(text: &str, title_hint: &str, kind: MarkupKind) -> BookParts {
     let lines: Vec<&str> = text.lines().collect();
     let mut title = title_hint.to_string();
     let mut creators: Vec<String> = Vec::new();
@@ -213,7 +218,7 @@ fn markup_book(text: &str, title_hint: &str, kind: MarkupKind) -> Book {
     if body.is_empty() {
         body.push_str("<p></p>");
     }
-    let mut book = Book {
+    let mut book = BookParts {
         title: title.clone(),
         chapters: vec![chapter("index.html", wrap_xhtml(&title, &body), 0)],
         metadata: Metadata {
@@ -221,9 +226,9 @@ fn markup_book(text: &str, title_hint: &str, kind: MarkupKind) -> Book {
             creators,
             ..Metadata::default()
         },
-        ..Book::default()
+        ..BookParts::default()
     };
-    book.toc = heading_toc(&book, "index.html");
+    book.toc = heading_toc(&book.chapters, "index.html");
     crate::html::warn_pictures_not_in_book(&mut book);
     book
 }

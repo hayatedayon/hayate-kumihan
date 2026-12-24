@@ -1,12 +1,12 @@
 //! 圏点（傍点）の付く字のテスト。横倒しの字（欧文の語・数字）にも付き、約物（句読点・かっこ）には付かない。
 
-use crate::book::{Book, Chapter};
+use crate::book::{BookParts, ChapterPart};
 use crate::display::{DisplayItem, Page};
 use crate::{Engine, LayoutSettings};
 
 fn lay(body: &str, vertical: bool) -> Page {
-    let book = Book {
-        chapters: vec![Chapter {
+    let book = BookParts {
+        chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
             xhtml: format!("<html><body>{body}</body></html>"),
             linear: true,
@@ -14,7 +14,8 @@ fn lay(body: &str, vertical: bool) -> Page {
         }],
         vertical,
         ..Default::default()
-    };
+    }
+    .into_book();
     let settings = LayoutSettings {
         page_width: 600.0,
         page_height: 800.0,

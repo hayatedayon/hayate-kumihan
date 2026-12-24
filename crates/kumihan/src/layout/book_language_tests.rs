@@ -5,6 +5,7 @@
 //! 選ばれることを確かめる。
 
 use crate::book::Book;
+use crate::book::{BookParts, ChapterPart};
 use crate::font_order::{HanForm, Os};
 use crate::fonts::FontSystem;
 use crate::{LayoutSettings, WritingMode};
@@ -129,9 +130,9 @@ pub(crate) fn assert_reaches_layout(book: &Book, want: HanForm) {
 /// 本が名指しする字体や書き方で組みが変わりうるので、同じメタデータを持つ素朴な本で確かめる。
 pub(crate) fn assert_metadata_reaches_layout(opened: &Book, want: HanForm) {
     assert_eq!(opened.metadata.han_form(), Some(want));
-    let mut plain = Book {
+    let mut plain = BookParts {
         title: "題".into(),
-        chapters: vec![crate::book::Chapter {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
             xhtml: "<html><body><p>漢字の本文です。</p></body></html>".into(),
             linear: true,
@@ -140,9 +141,10 @@ pub(crate) fn assert_metadata_reaches_layout(opened: &Book, want: HanForm) {
             semantic_types: Vec::new(),
             continued: false,
         }],
-        ..Book::default()
+        ..BookParts::default()
     };
     plain.metadata = opened.metadata.clone();
+    let plain = plain.into_book();
     assert_reaches_layout(&plain, want);
 }
 
@@ -167,10 +169,10 @@ pub(crate) fn engine_with_table_fonts() -> crate::Engine {
 /// 素朴な本（漢字だけの章を持つ。かなは表のほかの行を通るので、地域で家族が変わる漢字だけにする）。
 #[cfg(test)]
 pub(crate) fn plain_book(language: Option<&str>, chapters: usize) -> Book {
-    let mut book = Book {
+    let mut book = BookParts {
         title: "題".into(),
         chapters: (0..chapters)
-            .map(|spine_index| crate::book::Chapter {
+            .map(|spine_index| ChapterPart {
                 href: format!("c{spine_index}.xhtml"),
                 // 並行の組版になる大きさ（章の合計が 16 KiB 以上）にする。
                 xhtml: format!(
@@ -184,10 +186,10 @@ pub(crate) fn plain_book(language: Option<&str>, chapters: usize) -> Book {
                 continued: false,
             })
             .collect(),
-        ..Book::default()
+        ..BookParts::default()
     };
     book.metadata.language = language.map(str::to_string);
-    book
+    book.into_book()
 }
 
 #[cfg(test)]

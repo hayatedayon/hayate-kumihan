@@ -595,17 +595,17 @@ impl PaginationCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::book::Chapter;
+    use crate::book::{BookParts, ChapterPart};
 
     fn book_with_images(count: usize) -> Book {
-        let mut book = Book {
+        let mut book = BookParts {
             title: "t".into(),
-            ..Book::default()
+            ..BookParts::default()
         };
         for i in 0..count {
             book.insert_image(format!("images/{i:02}.png"), vec![i as u8; i + 1]);
         }
-        book
+        book.into_book()
     }
 
     #[test]
@@ -616,13 +616,14 @@ mod tests {
         for _ in 0..20 {
             assert_eq!(book_cache_key(&book_with_images(16)), first);
         }
-        let mut reversed = Book {
+        let mut reversed = BookParts {
             title: "t".into(),
-            ..Book::default()
+            ..BookParts::default()
         };
         for i in (0..16).rev() {
             reversed.insert_image(format!("images/{i:02}.png"), vec![i as u8; i + 1]);
         }
+        let reversed = reversed.into_book();
         assert_eq!(book_cache_key(&reversed), first);
         assert_ne!(book_cache_key(&book_with_images(15)), first);
     }
@@ -646,7 +647,10 @@ mod tests {
         // The keys are saved to disk, so these values must not change with
         // the Rust version or the platform. Change them only together with
         // `PAGINATION_CACHE_VERSION`.
-        assert_eq!(book_cache_key(&Book::default()), BOOK_KEY_OF_AN_EMPTY_BOOK);
+        assert_eq!(
+            book_cache_key(&BookParts::default().into_book()),
+            BOOK_KEY_OF_AN_EMPTY_BOOK
+        );
         assert_eq!(
             settings_cache_key(&earlier_default_settings()),
             SETTINGS_KEY_OF_THE_EARLIER_DEFAULTS
@@ -835,9 +839,10 @@ mod tests {
     #[test]
     fn the_language_of_the_book_is_in_the_key_as_the_form_it_decides() {
         let key = |language: Option<&str>, languages: &[&str]| {
-            let mut book = Book::default();
+            let mut book = BookParts::default();
             book.metadata.language = language.map(str::to_string);
             book.metadata.languages = languages.iter().map(|s| (*s).to_string()).collect();
+            let book = book.into_book();
             book_cache_key(&book)
         };
         let none = key(None, &[]);
@@ -866,12 +871,13 @@ mod tests {
     #[test]
     fn a_language_inside_a_chapter_changes_the_key_of_the_book() {
         let book = |xhtml: &str| {
-            let mut book = Book::default();
-            book.chapters.push(crate::book::Chapter {
+            let mut book = BookParts::default();
+            book.chapters.push(ChapterPart {
                 href: "c.xhtml".into(),
                 xhtml: xhtml.into(),
                 ..Default::default()
             });
+            let book = book.into_book();
             book_cache_key(&book)
         };
         let plain = book("<html><body><p>字</p></body></html>");
@@ -950,8 +956,9 @@ mod tests {
             settings_cache_key(&s)
         };
         let book_key = |tag: Option<&str>| {
-            let mut book = Book::default();
+            let mut book = BookParts::default();
             book.metadata.language = tag.map(str::to_string);
+            let book = book.into_book();
             book_cache_key(&book)
         };
         for key in [&settings_key as &dyn Fn(Option<&str>) -> u64, &book_key] {
@@ -981,9 +988,9 @@ mod tests {
 
     #[test]
     fn cache_round_trip_and_match() {
-        let book = Book {
+        let book = BookParts {
             title: "t".into(),
-            chapters: vec![Chapter {
+            chapters: vec![ChapterPart {
                 href: "c.xhtml".into(),
                 xhtml: "<html><body><p>本文</p></body></html>".into(),
                 linear: true,
@@ -992,8 +999,9 @@ mod tests {
                 semantic_types: Vec::new(),
                 continued: false,
             }],
-            ..Book::default()
-        };
+            ..BookParts::default()
+        }
+        .into_book();
         let settings = LayoutSettings::default();
         let pages = vec![Page {
             width: 1200.0,

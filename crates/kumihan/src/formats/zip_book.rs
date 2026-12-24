@@ -167,11 +167,11 @@ pub(crate) fn classify_archive<R: Read + std::io::Seek>(
 /// single Aozora text (with its illustrations) wins over
 /// images, many images make a comic, and an ambiguous archive
 /// is an error rather than a guess.
-pub(crate) fn open_zip_book(path: &Path) -> Result<Book> {
+pub(crate) fn open_zip_book(path: &Path) -> Result<BookParts> {
     crate::book::guard(|| open_zip_book_unguarded(path))
 }
 
-pub(crate) fn open_zip_book_unguarded(path: &Path) -> Result<Book> {
+pub(crate) fn open_zip_book_unguarded(path: &Path) -> Result<BookParts> {
     crate::cancel::watched(std::fs::File::open(path)?, |file| {
         let mut zip = zip::ZipArchive::new(file).map_err(Error::zip)?;
         let kind = classify_zip(&mut zip)?;
@@ -187,7 +187,7 @@ pub(crate) fn open_zip_book_unguarded(path: &Path) -> Result<Book> {
 /// Open a `.zip` held in memory, telling an EPUB from the plain-ZIP kinds the
 /// same way as a file ([`classify_archive`]).
 #[cfg_attr(not(feature = "epub"), allow(unused_variables))]
-pub(crate) fn open_zip_bytes(bytes: &[u8], options: &crate::OpenOptions) -> Result<Book> {
+pub(crate) fn open_zip_bytes(bytes: &[u8], options: &crate::OpenOptions) -> Result<BookParts> {
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(Error::zip)?;
     let no_title = Path::new(super::NO_TITLE);
     match classify_archive(&mut zip)? {
@@ -218,7 +218,7 @@ pub(crate) fn open_zip_kind<R: Read + std::io::Seek>(
     zip: zip::ZipArchive<R>,
     kind: ZipKind,
     max_image_bytes: usize,
-) -> Result<Book> {
+) -> Result<BookParts> {
     match kind {
         ZipKind::Aozora(name, bytes) | ZipKind::Text(name, bytes) => {
             Ok(crate::aozora::open_zip_text(path, &bytes, &name, zip))

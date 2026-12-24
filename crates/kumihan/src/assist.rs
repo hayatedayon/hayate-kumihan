@@ -486,12 +486,12 @@ pub fn hit_context(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::book::Chapter;
+    use crate::book::{BookParts, ChapterPart};
 
     fn book(xhtml: &str) -> Book {
-        Book {
+        BookParts {
             title: "作例".to_string(),
-            chapters: vec![Chapter {
+            chapters: vec![ChapterPart {
                 href: "c.xhtml".to_string(),
                 xhtml: xhtml.to_string(),
                 linear: true,
@@ -500,8 +500,9 @@ mod tests {
                 semantic_types: Vec::new(),
                 continued: false,
             }],
-            ..Book::default()
+            ..BookParts::default()
         }
+        .into_book()
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Helpers the format readers share: titles, XHTML wrapping, headings, entities.
 
 use super::*;
+use crate::book::ChapterPart;
 use crate::html::{
     attr_value, attributes, heading_positions, local_of, prepare, Gathered, Node, Nodes, RubyEnds,
 };
@@ -26,7 +27,7 @@ pub(crate) fn escape_html(s: &str) -> String {
 }
 
 pub(crate) fn chapter(href: &str, xhtml: String, spine_index: usize) -> Chapter {
-    Chapter {
+    ChapterPart {
         href: href.to_string(),
         xhtml,
         linear: true,
@@ -83,9 +84,9 @@ pub(crate) fn language_attrs(html: &str, tag: &str) -> String {
 
 /// TOC from h1-h3 headings in one chapter. The offset of each heading is the
 /// one the text reading marks at its start tag.
-pub(crate) fn heading_toc(book: &Book, href: &str) -> Vec<TocEntry> {
+pub(crate) fn heading_toc(chapters: &[Chapter], href: &str) -> Vec<TocEntry> {
     let mut toc = Vec::new();
-    let Some(chapter) = book.chapters.first() else {
+    let Some(chapter) = chapters.first() else {
         return toc;
     };
     // 本文の読みが控えた位置。開きタグのバイト位置で突き合わせる（順番では突き合わせない。

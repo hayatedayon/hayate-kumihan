@@ -1,12 +1,12 @@
 //! 空行（字の無い行）が 1 行分の高さを持つことのテスト。
 
-use crate::book::{Book, Chapter};
+use crate::book::{BookParts, ChapterPart};
 use crate::display::{DisplayItem, GlyphPlacement};
 use crate::{Engine, LayoutSettings};
 
 fn glyphs_in(body: &str, vertical: bool) -> Vec<GlyphPlacement> {
-    let book = Book {
-        chapters: vec![Chapter {
+    let book = BookParts {
+        chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
             xhtml: format!("<html><body>{body}</body></html>"),
             linear: true,
@@ -15,7 +15,8 @@ fn glyphs_in(body: &str, vertical: bool) -> Vec<GlyphPlacement> {
         vertical,
         css: "p { text-indent: 0; margin: 0 }".to_string(),
         ..Default::default()
-    };
+    }
+    .into_book();
     let settings = LayoutSettings {
         page_width: 400.0,
         page_height: 400.0,

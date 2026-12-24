@@ -2,16 +2,17 @@
 
 use super::common::*;
 use super::*;
+use crate::book::BookParts;
 
 /// Open a PalmDOC PDB (`TEXtREAd`). A PDB carrying MOBI
 /// (`BOOKMOBI`) is handed to the MOBI reader; DRM-free eReader
 /// (`PNRdPPrs`) is read as PML; other Palm database types are
 /// reported unsupported rather than guessed at.
-pub(crate) fn open_pdb(path: &Path) -> Result<Book> {
+pub(crate) fn open_pdb(path: &Path) -> Result<BookParts> {
     crate::book::guard(|| open_pdb_unguarded(path))
 }
 
-pub(crate) fn open_pdb_unguarded(path: &Path) -> Result<Book> {
+pub(crate) fn open_pdb_unguarded(path: &Path) -> Result<BookParts> {
     let meta = std::fs::metadata(path)?;
     if meta.len() > MAX_PDB_FILE_BYTES {
         return Err(Error::limit_exceeded("pdb file size"));
@@ -24,11 +25,11 @@ pub(crate) fn open_pdb_unguarded(path: &Path) -> Result<Book> {
 }
 
 /// Convert a PalmDOC (PDB) file held in memory into a [`Book`]. `title_hint` names the book when the file has none.
-pub(crate) fn parse_pdb_book(bytes: &[u8], title_hint: &str) -> Result<Book> {
+pub(crate) fn parse_pdb_book(bytes: &[u8], title_hint: &str) -> Result<BookParts> {
     crate::book::guard(|| parse_pdb_book_unguarded(bytes, title_hint))
 }
 
-pub(crate) fn parse_pdb_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
+pub(crate) fn parse_pdb_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<BookParts> {
     const MAX_PDB_TEXT_BYTES: usize = 64 * 1024 * 1024;
     const MAX_PDB_RECORDS: usize = 100_000;
     if bytes.len() < 78 {
@@ -170,13 +171,13 @@ pub(crate) fn parse_pdb_book_unguarded(bytes: &[u8], title_hint: &str) -> Result
     if body.is_empty() {
         return Err(Error::missing("palmdoc text"));
     }
-    Ok(Book {
+    Ok(BookParts {
         title: title.clone(),
         chapters: vec![chapter("index.html", wrap_xhtml(&title, &body), 0)],
         metadata: Metadata {
             titles: vec![title],
             ..Metadata::default()
         },
-        ..Book::default()
+        ..BookParts::default()
     })
 }

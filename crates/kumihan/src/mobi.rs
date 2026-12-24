@@ -14,9 +14,9 @@
 //! decryption is attempted.
 
 use crate::book::Warnings;
+use crate::book::{BookParts, ChapterPart};
 use crate::book::{
-    Book, BookWarningKind, Chapter, Cover, Error, Metadata, PageProgressionDirection, Result,
-    TocEntry,
+    BookWarningKind, Chapter, Cover, Error, Metadata, PageProgressionDirection, Result, TocEntry,
 };
 use crate::formats::escape_html;
 use crate::location::CharOffset;
@@ -1131,7 +1131,7 @@ fn wrap_chapter(title: &str, body_html: &str) -> String {
 }
 
 fn make_chapter(index: usize, xhtml: String) -> Chapter {
-    Chapter {
+    ChapterPart {
         href: format!("chapter{index}.xhtml"),
         xhtml,
         linear: true,
@@ -1454,11 +1454,11 @@ pub(crate) fn read_bibliography<R: Read + Seek>(
 }
 
 /// Open a MOBI/AZW3 file by path.
-pub(crate) fn open_mobi(path: &Path) -> Result<Book> {
+pub(crate) fn open_mobi(path: &Path) -> Result<BookParts> {
     crate::book::guard(|| open_mobi_unguarded(path))
 }
 
-fn open_mobi_unguarded(path: &Path) -> Result<Book> {
+fn open_mobi_unguarded(path: &Path) -> Result<BookParts> {
     let metadata = std::fs::metadata(path)?;
     if metadata.len() > MAX_FILE_BYTES {
         return Err(Error::limit_exceeded("mobi file size"));
@@ -1473,11 +1473,11 @@ fn open_mobi_unguarded(path: &Path) -> Result<Book> {
 
 /// Parse MOBI/AZW3 bytes into a [`Book`]. DRM-encrypted
 /// books return [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported).
-pub(crate) fn parse_mobi_book(bytes: &[u8], title_hint: &str) -> Result<Book> {
+pub(crate) fn parse_mobi_book(bytes: &[u8], title_hint: &str) -> Result<BookParts> {
     crate::book::guard(|| parse_mobi_book_unguarded(bytes, title_hint))
 }
 
-fn parse_mobi_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
+fn parse_mobi_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<BookParts> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(Error::limit_exceeded("mobi file size"));
     }
@@ -1513,7 +1513,7 @@ fn parse_mobi_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
     let mut warnings = Warnings::default();
     let (images, fonts, images_by_index) = collect_resources(&db, facts.first_image, &mut warnings);
     let flow = section_text(&db, base, &header)?;
-    let mut book = Book {
+    let mut book = BookParts {
         title: facts.title.clone(),
         metadata: facts.metadata.clone(),
         images: crate::book::shared_images(images),
@@ -1557,7 +1557,7 @@ fn build_mobi6(
     header: &Header,
     flow: &[u8],
     images_by_index: &[Option<String>],
-    book: &mut Book,
+    book: &mut BookParts,
 ) -> Result<()> {
     let html = decode_text(flow, header.encoding);
     // Split chapters at <mbp:pagebreak> markers, remembering
@@ -1616,7 +1616,7 @@ fn build_kf8(
     header: &Header,
     flow: &[u8],
     images_by_index: &[Option<String>],
-    book: &mut Book,
+    book: &mut BookParts,
 ) -> Result<()> {
     // FDST splits the flow into HTML (flow 0) and CSS flows.
     let mut html_end = flow.len();
@@ -1835,7 +1835,8 @@ mod tests {
     fn mobi6_fixture_opens() {
         // Self-generated fixture (tools/make_sample_mobi.py).
         let book = parse_mobi_book(include_bytes!("../tests/fixtures/sample.mobi"), "x")
-            .expect("mobi6 opens");
+            .expect("mobi6 opens")
+            .into_book();
         assert_eq!(book.title, "サンプル物語");
         assert_eq!(book.metadata.creators, ["はな"]);
         assert_eq!(book.chapters.len(), 2);

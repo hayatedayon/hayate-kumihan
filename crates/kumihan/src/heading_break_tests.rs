@@ -1,12 +1,12 @@
 //! 見出しを次のブロックと同じページに置く（`break-after: avoid`）ことのテスト。
 
-use crate::book::{Book, Chapter};
+use crate::book::{BookParts, ChapterPart};
 use crate::display::{DisplayItem, Page};
 use crate::{Engine, LayoutSettings};
 
 fn lay(body: &str, css: &str, vertical: bool) -> Vec<Page> {
-    let book = Book {
-        chapters: vec![Chapter {
+    let book = BookParts {
+        chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
             xhtml: format!("<html><body>{body}</body></html>"),
             linear: true,
@@ -15,7 +15,8 @@ fn lay(body: &str, css: &str, vertical: bool) -> Vec<Page> {
         vertical,
         css: css.to_string(),
         ..Default::default()
-    };
+    }
+    .into_book();
     let settings = LayoutSettings {
         page_width: 400.0,
         page_height: 400.0,

@@ -2,6 +2,7 @@
 
 use super::common::*;
 use super::*;
+use crate::book::BookParts;
 use crate::html::{
     local_of, prepare, style_refs_prepared, tag_local_name, tag_qname, Gathered, Lexer, Node,
     Nodes, RubyEnds, StyleRef,
@@ -11,12 +12,12 @@ use crate::html::{
 /// book stylesheet; scripts are never run (the layout parser
 /// drops script bodies, as with EPUB).
 #[cfg(feature = "web")]
-pub(crate) fn open_html(path: &Path) -> Result<Book> {
+pub(crate) fn open_html(path: &Path) -> Result<BookParts> {
     crate::book::guard(|| open_html_unguarded(path))
 }
 
 #[cfg(feature = "web")]
-pub(crate) fn open_html_unguarded(path: &Path) -> Result<Book> {
+pub(crate) fn open_html_unguarded(path: &Path) -> Result<BookParts> {
     let bytes = read_capped(path)?;
     // Honour a declared <meta charset> / http-equiv charset in
     // the first bytes; otherwise fall back to byte detection.
@@ -39,7 +40,7 @@ pub(crate) fn open_html_unguarded(path: &Path) -> Result<Book> {
 }
 
 /// Convert one HTML document into a [`Book`]. `title_hint` names the book when the document has no title of its own.
-pub(crate) fn parse_html_book(html: &str, title_hint: &str) -> Result<Book> {
+pub(crate) fn parse_html_book(html: &str, title_hint: &str) -> Result<BookParts> {
     crate::book::guard(|| Ok(html_book(html, title_hint)))
 }
 
@@ -147,7 +148,7 @@ fn unclosed_templates(html: &str) -> Vec<usize> {
 }
 
 /// The book [`Book::from_html`] returns, before the guard.
-pub(crate) fn html_book(html: &str, title_hint: &str) -> Book {
+pub(crate) fn html_book(html: &str, title_hint: &str) -> BookParts {
     let lower = html.to_ascii_lowercase();
     // 題・CSS・言語は、本文の読みと同じ下ごしらえを通した同じ字から読む。
     let cleaned = prepare(html);
@@ -175,7 +176,7 @@ pub(crate) fn html_book(html: &str, title_hint: &str) -> Book {
     }
     let body = body_inner(html).unwrap_or(html).to_string();
     let vertical = lower.contains("vertical-rl") || lower.contains("vertical-lr");
-    let mut book = Book {
+    let mut book = BookParts {
         title: title.clone(),
         chapters: vec![chapter(
             "index.html",
@@ -199,9 +200,9 @@ pub(crate) fn html_book(html: &str, title_hint: &str) -> Book {
             titles: vec![title],
             ..Metadata::default()
         },
-        ..Book::default()
+        ..BookParts::default()
     };
-    book.toc = heading_toc(&book, "index.html");
+    book.toc = heading_toc(&book.chapters, "index.html");
     crate::html::warn_pictures_not_in_book(&mut book);
     book
 }

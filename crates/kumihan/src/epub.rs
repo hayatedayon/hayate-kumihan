@@ -4,6 +4,7 @@
 //! plus the book's CSS text and image resources. CSS interpretation
 //! lives in [`crate::css`]; this module only extracts raw material.
 
+use crate::book::{BookParts, ChapterPart};
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::path::Path;
@@ -150,13 +151,13 @@ fn first_page_image_href(xhtml: &str, page_href: &str) -> Option<String> {
 }
 
 /// Open the EPUB file at `path`.
-pub(crate) fn open_epub_path(path: &Path, options: &OpenOptions) -> Result<Book> {
+pub(crate) fn open_epub_path(path: &Path, options: &OpenOptions) -> Result<BookParts> {
     let file = std::fs::File::open(path)?;
     crate::cancel::watched(file, |file| open_epub_archive(file, options))
 }
 
 /// Open an EPUB held in memory, with the same checks as a file.
-pub(crate) fn open_epub_bytes(bytes: &[u8], options: &OpenOptions) -> Result<Book> {
+pub(crate) fn open_epub_bytes(bytes: &[u8], options: &OpenOptions) -> Result<BookParts> {
     crate::book::guard(|| open_epub_archive(std::io::Cursor::new(bytes), options))
 }
 
@@ -194,7 +195,10 @@ pub(crate) mod tests_expanded {
 }
 
 /// The EPUB reader proper: the same for a file and for bytes in memory.
-pub(crate) fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result<Book> {
+pub(crate) fn open_epub_archive<R: Read + Seek>(
+    source: R,
+    options: &OpenOptions,
+) -> Result<BookParts> {
     let mut zip = zip::ZipArchive::new(source).map_err(Error::zip)?;
     if zip.len() > MAX_ZIP_ENTRIES {
         return Err(Error::limit_exceeded("zip entry count"));
@@ -370,7 +374,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions
                 return Err(Error::limit_exceeded("total chapter size"));
             }
             let semantic_types = scan_epub_types(&xhtml);
-            chapters.push(Chapter {
+            chapters.push(ChapterPart {
                 href: entry.href,
                 xhtml,
                 semantic_types,
@@ -678,7 +682,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions
     content_features.dedup();
     let vertical =
         crate::direction::is_vertical(css_vertical, rtl_spine, metadata.language.as_deref());
-    Ok(Book {
+    Ok(BookParts {
         title,
         chapters,
         vertical,

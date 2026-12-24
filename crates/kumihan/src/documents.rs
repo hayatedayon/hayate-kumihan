@@ -10,8 +10,8 @@
 //! in this MIT core.
 
 use crate::book::{
-    Book, BookWarningKind, Chapter, Error, Metadata, PageProgressionDirection, Result, TocEntry,
-    Warnings,
+    BookParts, BookWarningKind, Chapter, ChapterPart, Error, Metadata, PageProgressionDirection,
+    Result, TocEntry, Warnings,
 };
 use crate::formats::{decode_entities, escape_html};
 use crate::Limit;
@@ -35,7 +35,7 @@ fn title_hint(path: &Path) -> String {
 }
 
 fn chapter(href: &str, title: &str, body: &str, spine_index: usize) -> Chapter {
-    Chapter {
+    ChapterPart {
         href: href.to_string(),
         xhtml: format!(
             "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>{}</title></head><body>{}</body></html>",
@@ -57,8 +57,8 @@ fn finish_book(
     images: HashMap<String, Vec<u8>>,
     toc: Vec<TocEntry>,
     warnings: Warnings,
-) -> Book {
-    let mut book = Book {
+) -> BookParts {
+    let mut book = BookParts {
         title: title.clone(),
         chapters,
         vertical: false,
@@ -71,7 +71,7 @@ fn finish_book(
             ..Metadata::default()
         },
         warnings: warnings.0,
-        ..Book::default()
+        ..BookParts::default()
     };
     crate::html::warn_pictures_not_in_book(&mut book);
     book
@@ -189,22 +189,22 @@ fn collect_images(
 // ---------- DOCX ----------
 
 /// Open a Word (`.docx`) file as a book.
-pub(crate) fn open_docx(path: &Path) -> Result<Book> {
+pub(crate) fn open_docx(path: &Path) -> Result<BookParts> {
     crate::book::guard(|| open_docx_unguarded(path))
 }
 
-fn open_docx_unguarded(path: &Path) -> Result<Book> {
+fn open_docx_unguarded(path: &Path) -> Result<BookParts> {
     docx_book(read_zip(path)?, path)
 }
 
 /// The book of a `.docx` held in memory.
-pub(crate) fn docx_from_bytes(bytes: &[u8], path: &Path) -> Result<Book> {
+pub(crate) fn docx_from_bytes(bytes: &[u8], path: &Path) -> Result<BookParts> {
     docx_book(read_zip_reader(std::io::Cursor::new(bytes))?, path)
 }
 
 /// The book of a `.docx` whose entries are already read. `path` only names
 /// the book when the document has no title.
-pub(crate) fn docx_book(files: HashMap<String, Vec<u8>>, path: &Path) -> Result<Book> {
+pub(crate) fn docx_book(files: HashMap<String, Vec<u8>>, path: &Path) -> Result<BookParts> {
     let document = xml_text(&files, "word/document.xml").ok_or(Error::missing("document.xml"))?;
     // Relationship id -> target (images, hyperlinks). External
     // targets are kept as link hrefs only, never fetched.
@@ -418,22 +418,22 @@ fn docx_body(xml: &str, rels: &HashMap<String, String>) -> String {
 // ---------- ODT ----------
 
 /// Open an OpenDocument text (`.odt`) file as a book.
-pub(crate) fn open_odt(path: &Path) -> Result<Book> {
+pub(crate) fn open_odt(path: &Path) -> Result<BookParts> {
     crate::book::guard(|| open_odt_unguarded(path))
 }
 
-fn open_odt_unguarded(path: &Path) -> Result<Book> {
+fn open_odt_unguarded(path: &Path) -> Result<BookParts> {
     odt_book(read_zip(path)?, path)
 }
 
 /// The book of a `.odt` held in memory.
-pub(crate) fn odt_from_bytes(bytes: &[u8], path: &Path) -> Result<Book> {
+pub(crate) fn odt_from_bytes(bytes: &[u8], path: &Path) -> Result<BookParts> {
     odt_book(read_zip_reader(std::io::Cursor::new(bytes))?, path)
 }
 
 /// The book of a `.odt` whose entries are already read. `path` only names
 /// the book when the document has no title.
-pub(crate) fn odt_book(files: HashMap<String, Vec<u8>>, path: &Path) -> Result<Book> {
+pub(crate) fn odt_book(files: HashMap<String, Vec<u8>>, path: &Path) -> Result<BookParts> {
     let content = xml_text(&files, "content.xml").ok_or(Error::missing("content.xml"))?;
     let (mut title, mut creators) = (title_hint(path), Vec::new());
     if let Some(meta) = xml_text(&files, "meta.xml") {
@@ -598,22 +598,22 @@ fn odt_body(xml: &str) -> String {
 // ---------- XPS / OXPS ----------
 
 /// Open an XPS (`.xps`, `.oxps`) file as a book.
-pub(crate) fn open_xps(path: &Path) -> Result<Book> {
+pub(crate) fn open_xps(path: &Path) -> Result<BookParts> {
     crate::book::guard(|| open_xps_unguarded(path))
 }
 
-fn open_xps_unguarded(path: &Path) -> Result<Book> {
+fn open_xps_unguarded(path: &Path) -> Result<BookParts> {
     xps_book(read_zip(path)?, path)
 }
 
 /// The book of a `.xps` held in memory.
-pub(crate) fn xps_from_bytes(bytes: &[u8], path: &Path) -> Result<Book> {
+pub(crate) fn xps_from_bytes(bytes: &[u8], path: &Path) -> Result<BookParts> {
     xps_book(read_zip_reader(std::io::Cursor::new(bytes))?, path)
 }
 
 /// The book of a `.xps` whose entries are already read. `path` only names
 /// the book when the document has no title.
-pub(crate) fn xps_book(files: HashMap<String, Vec<u8>>, path: &Path) -> Result<Book> {
+pub(crate) fn xps_book(files: HashMap<String, Vec<u8>>, path: &Path) -> Result<BookParts> {
     // FixedDocumentSequence -> FixedDocument -> FixedPage, in
     // declared order; fall back to sorted FixedPage parts.
     let mut page_names: Vec<String> = Vec::new();
@@ -1152,11 +1152,11 @@ fn xps_page_body(xml: &str) -> (String, Option<Vec<u8>>) {
 // ---------- RTF ----------
 
 /// Open an RTF (`.rtf`) file as a book.
-pub(crate) fn open_rtf(path: &Path) -> Result<Book> {
+pub(crate) fn open_rtf(path: &Path) -> Result<BookParts> {
     crate::book::guard(|| open_rtf_unguarded(path))
 }
 
-fn open_rtf_unguarded(path: &Path) -> Result<Book> {
+fn open_rtf_unguarded(path: &Path) -> Result<BookParts> {
     let metadata = std::fs::metadata(path)?;
     if metadata.len() > MAX_FILE_BYTES {
         return Err(Error::limit_exceeded("file size"));
@@ -1166,7 +1166,7 @@ fn open_rtf_unguarded(path: &Path) -> Result<Book> {
 
 /// The book of an RTF document held in memory. `path` only names the book
 /// when the document has no title.
-pub(crate) fn rtf_book(bytes: &[u8], path: &Path) -> Result<Book> {
+pub(crate) fn rtf_book(bytes: &[u8], path: &Path) -> Result<BookParts> {
     let mut warnings = Warnings::default();
     let (title, creators, body, images) = parse_rtf(bytes, &title_hint(path), &mut warnings);
     let chapters = vec![chapter("document.xhtml", &title, &body, 0)];
@@ -1774,9 +1774,9 @@ fn push_run(
 }
 
 /// TOC from h1-h3 headings in the first chapter.
-fn heading_toc(book: &Book) -> Vec<TocEntry> {
+fn heading_toc(book: &BookParts) -> Vec<TocEntry> {
     let href = book.chapters.first().map_or("", |c| c.href.as_str());
-    crate::formats::heading_toc(book, href)
+    crate::formats::heading_toc(&book.chapters, href)
 }
 
 // ---------- EMF/WMF metafiles to SVG ----------

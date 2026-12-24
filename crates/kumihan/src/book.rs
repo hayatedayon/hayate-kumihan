@@ -287,6 +287,120 @@ pub struct Book {
     pub(crate) protection: crate::info::Protection,
 }
 
+/// 形式ごとの読み手とクレートの中のテストが作る、本の材料。欄は [`Book`] と同じで、
+/// [`BookParts::into_book`] が移すだけで検査はしない（読み手が上限を守る）。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct BookParts {
+    pub(crate) warnings: Vec<BookWarning>,
+    pub(crate) title: String,
+    pub(crate) chapters: Vec<Chapter>,
+    pub(crate) vertical: bool,
+    pub(crate) page_progression: PageProgressionDirection,
+    pub(crate) css: String,
+    pub(crate) css_files: Vec<(String, String)>,
+    pub(crate) chapter_css: Vec<Option<String>>,
+    pub(crate) fonts: HashMap<String, Arc<Vec<u8>>>,
+    pub(crate) images: HashMap<String, Arc<[u8]>>,
+    pub(crate) toc: Vec<TocEntry>,
+    pub(crate) metadata: Metadata,
+    pub(crate) cover: Option<Cover>,
+    pub(crate) fixed_layout: bool,
+    pub(crate) landmarks: Vec<TocEntry>,
+    pub(crate) page_list: Vec<TocEntry>,
+    pub(crate) guide: Vec<GuideEntry>,
+    pub(crate) rendition: Rendition,
+    pub(crate) media_overlays: Vec<MediaOverlay>,
+    pub(crate) spine_cfi_step: usize,
+    pub(crate) fixed_layout_pages: Vec<FixedLayoutPage>,
+    pub(crate) renditions: Vec<PublicationRendition>,
+    pub(crate) selected_rendition: usize,
+    pub(crate) unknown_annotations: Vec<String>,
+    pub(crate) content_features: Vec<String>,
+    pub(crate) format: Option<crate::formats::Format>,
+    pub(crate) protection: crate::info::Protection,
+}
+
+impl BookParts {
+    /// [`Book::warn`] の、材料の側。
+    #[allow(dead_code)] // 形式の feature がどれも無いと、呼ぶ所が無い
+    pub(crate) fn warn(&mut self, kind: BookWarningKind, href: Option<&str>) {
+        let mut warnings = Warnings(std::mem::take(&mut self.warnings));
+        warnings.push(kind, href);
+        self.warnings = warnings.0;
+    }
+
+    /// [`Book::insert_image`] の、材料の側。
+    #[cfg(any(test, feature = "kfx"))]
+    pub(crate) fn insert_image(&mut self, href: impl Into<String>, bytes: impl Into<Arc<[u8]>>) {
+        self.images.insert(href.into(), bytes.into());
+    }
+
+    /// 全部を読み済みの本にする。
+    pub(crate) fn into_book(self) -> Book {
+        let Self {
+            warnings,
+            title,
+            chapters,
+            vertical,
+            page_progression,
+            css,
+            css_files,
+            chapter_css,
+            fonts,
+            images,
+            toc,
+            metadata,
+            cover,
+            fixed_layout,
+            landmarks,
+            page_list,
+            guide,
+            rendition,
+            media_overlays,
+            spine_cfi_step,
+            fixed_layout_pages,
+            renditions,
+            selected_rendition,
+            unknown_annotations,
+            content_features,
+            format,
+            protection,
+        } = self;
+        Book {
+            warnings,
+            title,
+            chapters,
+            vertical,
+            page_progression,
+            css,
+            css_files,
+            chapter_css,
+            fonts,
+            images,
+            toc,
+            metadata,
+            cover,
+            fixed_layout,
+            landmarks,
+            page_list,
+            guide,
+            rendition,
+            media_overlays,
+            spine_cfi_step,
+            fixed_layout_pages,
+            renditions,
+            selected_rendition,
+            unknown_annotations,
+            content_features,
+            format,
+            protection,
+        }
+    }
+}
+
+/// [`BookParts`] に入れる章。
+pub(crate) type ChapterPart = Chapter;
+
 /// Which side of a spread a fixed-layout page belongs on
 /// (`page-spread-left/right/center`, with or without the
 /// `rendition:` prefix).
@@ -879,11 +993,7 @@ impl Book {
     /// never run. A panic while building is an
     /// [`ErrorKind::Panicked`](crate::ErrorKind::Panicked) error.
     pub fn from_html(html: &str, title_hint: &str) -> Result<Book> {
-        crate::book::guard(|| {
-            let mut book = crate::formats::html_book(html, title_hint);
-            book.format = Some(crate::formats::Format::Html);
-            Ok(book)
-        })
+        crate::book::guard(|| Ok(crate::formats::html_into_book(html, title_hint)))
     }
 
     /// What making the book left out or could not read, in the order it was

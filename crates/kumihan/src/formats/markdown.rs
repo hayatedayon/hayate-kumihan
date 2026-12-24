@@ -2,13 +2,14 @@
 
 use super::common::*;
 use super::*;
+use crate::book::BookParts;
 
 /// Open a Markdown file as a book.
-pub(crate) fn open_markdown(path: &Path) -> Result<Book> {
+pub(crate) fn open_markdown(path: &Path) -> Result<BookParts> {
     crate::book::guard(|| open_markdown_unguarded(path))
 }
 
-pub(crate) fn open_markdown_unguarded(path: &Path) -> Result<Book> {
+pub(crate) fn open_markdown_unguarded(path: &Path) -> Result<BookParts> {
     let text = decode_text_bytes(&read_capped(path)?);
     parse_markdown_book(&text, &title_hint(path))
 }
@@ -16,11 +17,11 @@ pub(crate) fn open_markdown_unguarded(path: &Path) -> Result<Book> {
 /// Markdown subset: front matter (title/author), ATX headings,
 /// paragraphs, lists, blockquotes, fenced code, tables, hr, and
 /// inline emphasis/code/links/images. Raw HTML lines pass through.
-pub(crate) fn parse_markdown_book(markdown: &str, title_hint: &str) -> Result<Book> {
+pub(crate) fn parse_markdown_book(markdown: &str, title_hint: &str) -> Result<BookParts> {
     crate::book::guard(|| Ok(markdown_book(markdown, title_hint)))
 }
 
-fn markdown_book(markdown: &str, title_hint: &str) -> Book {
+fn markdown_book(markdown: &str, title_hint: &str) -> BookParts {
     let mut title: Option<String> = None;
     let mut author: Option<String> = None;
     let mut lines: Vec<&str> = markdown.lines().collect();
@@ -159,7 +160,7 @@ fn markdown_book(markdown: &str, title_hint: &str) -> Book {
     }
     flush(&mut body, &mut paragraph);
     let title = title.unwrap_or_else(|| title_hint.to_string());
-    let mut book = Book {
+    let mut book = BookParts {
         title: title.clone(),
         chapters: vec![chapter("index.md", wrap_xhtml(&title, &body), 0)],
         metadata: Metadata {
@@ -167,9 +168,9 @@ fn markdown_book(markdown: &str, title_hint: &str) -> Book {
             creators: author.into_iter().collect(),
             ..Metadata::default()
         },
-        ..Book::default()
+        ..BookParts::default()
     };
-    book.toc = heading_toc(&book, "index.md");
+    book.toc = heading_toc(&book.chapters, "index.md");
     crate::html::warn_pictures_not_in_book(&mut book);
     book
 }

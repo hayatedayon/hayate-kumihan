@@ -4,7 +4,8 @@
 //! 家族を調べるので、本文の字は互いに違う字にする。
 
 use super::book_language_tests::{expected_family, font_system};
-use crate::book::{Book, Chapter};
+use crate::book::Book;
+use crate::book::{BookParts, ChapterPart};
 use crate::font_order::{HanForm, Os};
 use crate::{LayoutSettings, WritingMode};
 use std::collections::HashMap;
@@ -22,10 +23,10 @@ pub(super) fn book_of(xhtml: &str) -> Book {
         rest = &after[end + "</style>".len()..];
     }
     body.push_str(rest);
-    Book {
+    BookParts {
         title: "題".into(),
         css,
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "c.xhtml".into(),
             xhtml: body,
             linear: true,
@@ -34,8 +35,9 @@ pub(super) fn book_of(xhtml: &str) -> Book {
             semantic_types: Vec::new(),
             continued: false,
         }],
-        ..Book::default()
+        ..BookParts::default()
     }
+    .into_book()
 }
 
 /// 字（本文の字）ごとの、最初の字形の家族。
