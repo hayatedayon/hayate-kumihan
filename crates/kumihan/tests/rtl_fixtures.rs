@@ -1,7 +1,6 @@
 //! 右から左の合成の本（`rtl_books/`）が、開けて、組めて、落ちないこと。
 //!
-//! 並びの正しさは確かめない。今は右から左の段落が行ごとに鏡に映して描かれる不具合があり、
-//! 直す回で、この本を使って並びの期待を足す。
+//! 行ごとの並びは `rtl_order.rs` が確かめる。
 #![cfg(feature = "epub")]
 
 mod rtl_books;
@@ -25,7 +24,7 @@ fn settings(width: f32, vertical: bool) -> LayoutSettings {
 #[test]
 fn every_rtl_book_opens_and_lays_out_without_panicking() {
     let books = rtl_books::books();
-    assert_eq!(books.len(), 8);
+    assert_eq!(books.len(), 22);
     for rtl in &books {
         let vertical = rtl.name.contains("vertical");
         // 広い幅と狭い幅の両方で組む（長い段落が複数の行に分かれる）。

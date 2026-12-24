@@ -9,3 +9,6 @@
 # 全体を文字列で比べる。Windows の CI が改行を CRLF にして取り出すと全体の比べが落ちるので、LF のままにする。
 /crates/kumihan/tests/cfi-table/*.txt text eol=lf
 /crates/kumihan/tests/html-structure/*.txt text eol=lf
+
+# 右から左の組版の控えは、全体を文字列で比べる。
+/crates/kumihan/tests/rtl_frozen.txt text eol=lf
