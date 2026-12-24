@@ -608,6 +608,38 @@ pub(crate) fn is_retryable_read(error: &Error) -> bool {
     matches!(error.kind(), ErrorKind::Io)
 }
 
+/// 章の本文のほかの読み取り（画像・字体・リンク先）で起きた失敗の控え。組版は途中で返れないので
+/// ここに控え、組み終わりに呼んだ側が見る。
+#[derive(Debug, Default)]
+pub(crate) struct ReadNotes {
+    /// 読み直せば読めるかもしれない失敗の最初の 1 件。あれば呼び出し全体を失敗にする。
+    pub(crate) retry: Option<Error>,
+    /// 中身が原因で読めない物があった。無い物として組み、知らせる。
+    pub(crate) broken: bool,
+}
+
+impl ReadNotes {
+    /// 読めた値を返す。読めなければ控えて、無いときの値（`T::default`）を返す。
+    pub(crate) fn take<T: Default>(&mut self, read: Result<T>) -> T {
+        read.unwrap_or_else(|error| {
+            if !is_retryable_read(&error) {
+                self.broken = true;
+            } else if self.retry.is_none() {
+                self.retry = Some(error);
+            }
+            T::default()
+        })
+    }
+
+    /// 別の控えを合わせる。
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.broken |= other.broken;
+        if self.retry.is_none() {
+            self.retry = other.retry;
+        }
+    }
+}
+
 /// テストで、章の読み取りに失敗させる口。並列に組むスレッドからも見えるように、章の `href` で
 /// 全体に 1 つの表を引く。並んで走るほかのテストの本を読めなくしないように、仕込めるのはファイル名が
 /// `fault-` で始まる `href` だけで、テストごとに違う名前にする。ふつうの見本の本には `fault-` を使わない。
@@ -620,6 +652,8 @@ pub(crate) mod read_fault {
     pub(crate) enum Part {
         Xhtml,
         Css,
+        Image,
+        Font,
     }
 
     /// (`href`, 読む物, 失敗の種類, 失敗する前に成功させる回数)。
@@ -696,6 +730,8 @@ impl Book {
     /// `Ok(None)` は、その名前の字体が無いこと。画像（`Arc<[u8]>`）と型が違うのは、字体のデータベースが
     /// この `Arc<Vec<u8>>` を写さずに共有するため。
     pub(crate) fn font_bytes(&self, href: &str) -> Result<Option<Arc<Vec<u8>>>> {
+        #[cfg(test)]
+        read_fault::check(href, read_fault::Part::Font)?;
         Ok(self.fonts.get(href).cloned())
     }
 
@@ -706,6 +742,8 @@ impl Book {
 
     /// `Ok(None)` は画像が無いこと、`Err` は読めなかったこと。
     pub(crate) fn image_bytes(&self, href: &str) -> Result<Option<Arc<[u8]>>> {
+        #[cfg(test)]
+        read_fault::check(href, read_fault::Part::Image)?;
         Ok(self.image(href))
     }
 

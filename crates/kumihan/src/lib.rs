@@ -944,6 +944,14 @@ pub enum LayoutWarningKind {
     /// can hold a piece of the book's content, so do not show it to the user
     /// or send it anywhere as it is.
     ChapterFailed,
+    /// An image, a font or the target of a link could not be taken out of the
+    /// book because it is damaged or not supported. The rest was laid out
+    /// without it. An image or a font that is taken out of the book but cannot
+    /// be decoded is left out without this notice.
+    ///
+    /// [`LayoutWarning::chapter_index`] is `None` for a font, which belongs to
+    /// the whole book.
+    ResourceFailed,
 }
 
 /// A notice about a layout result that was returned but is not
@@ -952,8 +960,10 @@ pub enum LayoutWarningKind {
 ///
 /// # An empty list does not mean nothing was left out
 ///
-/// Only the limits of [`Limit`] and a chapter that could not be typeset
-/// ([`LayoutWarningKind::ChapterFailed`]) are reported. These limits are not reported:
+/// Only the limits of [`Limit`], a chapter that could not be typeset
+/// ([`LayoutWarningKind::ChapterFailed`]) and a part of the book that could not
+/// be read ([`LayoutWarningKind::ResourceFailed`]) are reported. These limits
+/// are not reported:
 ///
 /// - Decoded images: 512 MiB for one chapter and 1 GiB for one book.
 /// - The matching work of the CSS selectors: 50 million steps for one
@@ -5895,7 +5905,7 @@ mod fuzz_tests {
         // 先に字体を登録しておいた `Engine` と、同じページ列になる。
         let registered = engine_without_fonts();
         let mut lease = fonts::FontLease::new(&registered.fonts);
-        session::register_book_fonts(&registered.fonts, &book, &mut lease);
+        session::register_book_fonts(&registered.fonts, &book, &mut lease).unwrap();
         let pages = registered
             .session(book.clone())
             .unwrap()
@@ -5964,6 +5974,7 @@ mod fuzz_tests {
                 line_height: 1.8,
                 root_line_height: 1.8,
                 abs_scale: 1.0,
+                match_work: None,
             };
             for block in &parsed.blocks {
                 let _ = sheet.resolve_path_refs(&parsed.elems.chain(block.elem).refs(), &ctx);

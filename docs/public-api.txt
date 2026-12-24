@@ -165,7 +165,7 @@ LayoutSettings | struct [non_exhaustive] | { page_width: f32, page_height: f32, 
     .validate:fn(self: &Self) -> Result<()>
 LayoutWarning | struct [non_exhaustive] | { kind: LayoutWarningKind, chapter_index: Option<usize>, message: String }
     traits: Clone, Debug, Display, Eq, PartialEq, StructuralPartialEq
-LayoutWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterFailed }
+LayoutWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterFailed, ResourceFailed }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 Limit | enum [non_exhaustive] | { DisplayItems, Pages, BlockItems, GlyphAllowance }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq

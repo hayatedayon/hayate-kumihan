@@ -63,9 +63,15 @@ impl<'a> Shaper<'a> {
             has_other_fonts,
             own: Vec::new(),
             book_weights: HashMap::new(),
-            native: super::native_shaper::NativeShaper::new(super::max_display_items()),
+            native: super::native_shaper::NativeShaper::new(super::MAX_DISPLAY_ITEMS),
             han: None,
         }
+    }
+
+    /// 字形を広げる側も、組版の表示項目の上限で止まるようにする。
+    pub(super) fn with_item_limit(mut self, limit: usize) -> Self {
+        self.native = super::native_shaper::NativeShaper::new(limit);
+        self
     }
 
     /// 本の字体の面を引く太さ。名指しの面は、要求の太さが面の太さと同じか、可変の字体の軸の

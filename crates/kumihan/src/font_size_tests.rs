@@ -17,7 +17,7 @@ fn elem(tag: &str, class: Option<&str>, attrs: &[(&str, &str)]) -> ElemRef {
 }
 
 /// 設定の字の大きさが `f` のとき（倍率は `f / 16`）の文脈。
-fn ctx(f: f32) -> ResolveContext {
+fn ctx(f: f32) -> ResolveContext<'static> {
     ResolveContext {
         root_font_size: f,
         rem_font_size: f,
@@ -27,6 +27,7 @@ fn ctx(f: f32) -> ResolveContext {
         line_height: 1.8,
         root_line_height: 1.8,
         abs_scale: f / 16.0,
+        match_work: None,
     }
 }
 

@@ -18,6 +18,7 @@ use crate::color::Color;
 use crate::display::{ClipCoord, ClipPath, FilterFn, Gradient, GradientKind, Shadow};
 use crate::html::ElemRef;
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashMap;
 
 mod valid;
@@ -262,6 +263,8 @@ enum NsSel {
 struct MatchCtx<'a> {
     namespaces: &'a [(String, String)],
     scope_index: Option<usize>,
+    /// [`ResolveContext::match_work`]。
+    work: Option<&'a Cell<u64>>,
 }
 
 impl MatchCtx<'_> {
@@ -1627,7 +1630,7 @@ impl Default for ComputedStyle {
 /// Context for resolving relative lengths.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
-pub struct ResolveContext {
+pub struct ResolveContext<'w> {
     /// Settings base font size: the CSS `medium`, and what the root element's `em` and `%` follow.
     pub root_font_size: f32,
     /// What `rem` is: the font size of the root element (`html`), which is the settings font size
@@ -1649,6 +1652,9 @@ pub struct ResolveContext {
     /// 字に付く絶対の長さ（`font-size`・`line-height`・`text-indent`・`letter-spacing`・
     /// `word-spacing` の px・pt など）に掛ける倍率。設定の字の大きさ（CSS の `medium`）を 16 で割った値。
     pub abs_scale: f32,
+    /// セレクタの照合に使える残りの仕事量（[`MAX_MATCH_WORK_PER_CHAPTER`]）。組版の 1 回ごとに
+    /// 持つ。`None` は上限なし。
+    pub match_work: Option<&'w Cell<u64>>,
 }
 
 const UA_CSS: &str = "
@@ -2278,7 +2284,11 @@ impl StyleSheet {
     /// `root` が根の要素（`html`）のとき、その字の大きさを `rem` にした文脈を返す。
     /// 根の要素の `font-size` は、設定の字の大きさ（`medium`）を親の大きさとして解く。
     /// `rem` で書いた根の `font-size` は、初めの値（設定の字の大きさ）に対して解く。
-    pub(crate) fn with_root_rem(&self, root: &ElemRef, ctx: &ResolveContext) -> ResolveContext {
+    pub(crate) fn with_root_rem<'w>(
+        &self,
+        root: &ElemRef,
+        ctx: &ResolveContext<'w>,
+    ) -> ResolveContext<'w> {
         let mut ctx = *ctx;
         ctx.rem_font_size = ctx.root_font_size;
         if root.tag == "html" {
@@ -2323,7 +2333,8 @@ impl StyleSheet {
                         path,
                         MatchCtx {
                             namespaces: &self.namespaces,
-                            scope_index: self.scope_root_index(rule, path),
+                            scope_index: self.scope_root_index(rule, path, ctx),
+                            work: ctx.match_work,
                         },
                     )
             })
@@ -2381,7 +2392,8 @@ impl StyleSheet {
                         path,
                         MatchCtx {
                             namespaces: &self.namespaces,
-                            scope_index: self.scope_root_index(rule, path),
+                            scope_index: self.scope_root_index(rule, path, ctx),
+                            work: ctx.match_work,
                         },
                     )
             })
@@ -2419,11 +2431,17 @@ impl StyleSheet {
     /// rule, or `None` when the rule is unscoped or the target
     /// is outside the scope (no root ancestor, or a scope-limit
     /// element in between). The innermost matching root wins.
-    fn scope_root_index(&self, rule: &Rule, path: &[&ElemRef]) -> Option<usize> {
+    fn scope_root_index(
+        &self,
+        rule: &Rule,
+        path: &[&ElemRef],
+        ctx: &ResolveContext,
+    ) -> Option<usize> {
         let scope = rule.scope.as_ref()?;
         let mctx = MatchCtx {
             namespaces: &self.namespaces,
             scope_index: None,
+            work: ctx.match_work,
         };
         let root_index = (0..path.len()).rev().find(|&i| {
             scope
@@ -2525,7 +2543,7 @@ impl StyleSheet {
                 continue;
             }
             let scope_index = if rule.scope.is_some() {
-                match self.scope_root_index(rule, path) {
+                match self.scope_root_index(rule, path, ctx) {
                     Some(index) => Some(index),
                     None => continue,
                 }
@@ -2535,6 +2553,7 @@ impl StyleSheet {
             let mctx = MatchCtx {
                 namespaces: &self.namespaces,
                 scope_index,
+                work: ctx.match_work,
             };
             let spec = rule
                 .selectors
@@ -2772,7 +2791,7 @@ struct DeclEnv<'a> {
     em: f32,
     /// `font-size` の `em`・`%` を解く基準（根の要素なら根の字の大きさ、そうでなければ親の字の大きさ）。
     parent_font: f32,
-    ctx: &'a ResolveContext,
+    ctx: &'a ResolveContext<'a>,
     parent: &'a ComputedStyle,
     /// `@font-feature-values` を引くための、いま解いているスタイルシート。
     sheet: &'a StyleSheet,
@@ -5762,52 +5781,23 @@ fn attr_selector_value<'a>(
     }
 }
 
-thread_local! {
-    /// 1 章の組版でセレクタの照合に使える残りの仕事量（複合セレクタを 1 つ試すごとに 1 減る）。
-    /// `None` は上限なし。
-    static MATCH_WORK_LEFT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-}
-
 /// 1 章の組版でセレクタの照合に使える仕事量の上限。規則の数 × 要素の数 × 兄弟の数で
 /// 増える入力（`of S` 付きの `:nth-child` など）が、組版を止めないようにする。
 /// 使い切ったあとの照合は「当てはまらない」になり、章は残りの規則なしで組まれる。
 pub(crate) const MAX_MATCH_WORK_PER_CHAPTER: u64 = 50_000_000;
 
-/// 照合の仕事量の上限を、組版 1 章の間だけ有効にする。入れ子で使うと、内側は外側のものを使う。
-pub(crate) struct MatchWorkGuard(bool);
-
-impl MatchWorkGuard {
-    pub(crate) fn per_chapter(limit: u64) -> Self {
-        let installed = MATCH_WORK_LEFT.with(|w| {
-            if w.get().is_none() {
-                w.set(Some(limit));
-                true
-            } else {
-                false
-            }
-        });
-        MatchWorkGuard(installed)
-    }
-}
-
-impl Drop for MatchWorkGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            MATCH_WORK_LEFT.with(|w| w.set(None));
-        }
-    }
-}
-
 /// 照合 1 回ぶんの仕事を数える。上限を使い切っていたら `false`。
-fn charge_match_work() -> bool {
-    MATCH_WORK_LEFT.with(|w| match w.get() {
-        None => true,
-        Some(0) => false,
-        Some(left) => {
-            w.set(Some(left - 1));
+fn charge_match_work(work: Option<&Cell<u64>>) -> bool {
+    let Some(work) = work else {
+        return true;
+    };
+    match work.get() {
+        0 => false,
+        left => {
+            work.set(left - 1);
             true
         }
-    })
+    }
 }
 
 fn compound_matches(
@@ -5816,7 +5806,7 @@ fn compound_matches(
     path: &[&ElemRef],
     mctx: MatchCtx,
 ) -> bool {
-    if !charge_match_work() {
+    if !charge_match_work(mctx.work) {
         return false;
     }
     // Namespace constraint on the type/universal selector.
@@ -6820,6 +6810,7 @@ pub(crate) fn eval_media_query(query: &str, width: f32, height: f32) -> bool {
             line_height: 1.8,
             root_line_height: 1.8,
             abs_scale: 1.0,
+            match_work: None,
         },
     )
 }
@@ -8516,7 +8507,7 @@ mod tests {
         e
     }
 
-    fn ctx() -> ResolveContext {
+    fn ctx() -> ResolveContext<'static> {
         ResolveContext {
             root_font_size: 40.0,
             rem_font_size: 40.0,
@@ -8526,6 +8517,7 @@ mod tests {
             line_height: 1.8,
             root_line_height: 1.8,
             abs_scale: 1.0,
+            match_work: None,
         }
     }
 
@@ -8643,15 +8635,22 @@ mod tests {
         // 上限なしでは当てはまる。
         assert_eq!(css.resolve_path(&path, &ctx()).color, [255, 0, 0, 255]);
         // 上限を使い切ったあとは、規則が当てはまらない（組版は残りの規則なしで進む）。
-        {
-            let _guard = MatchWorkGuard::per_chapter(0);
-            assert_ne!(css.resolve_path(&path, &ctx()).color, [255, 0, 0, 255]);
-        }
-        // 十分な上限があれば当てはまる。ガードを外すと上限は消える。
-        {
-            let _guard = MatchWorkGuard::per_chapter(1_000);
-            assert_eq!(css.resolve_path(&path, &ctx()).color, [255, 0, 0, 255]);
-        }
+        let none = Cell::new(0);
+        let with_none = ResolveContext {
+            match_work: Some(&none),
+            ..ctx()
+        };
+        assert_ne!(css.resolve_path(&path, &with_none).color, [255, 0, 0, 255]);
+        // 十分な上限があれば当てはまる。上限はその組版の中だけのもの。
+        let enough = Cell::new(1_000);
+        let with_enough = ResolveContext {
+            match_work: Some(&enough),
+            ..ctx()
+        };
+        assert_eq!(
+            css.resolve_path(&path, &with_enough).color,
+            [255, 0, 0, 255]
+        );
         assert_eq!(css.resolve_path(&path, &ctx()).color, [255, 0, 0, 255]);
     }
 
@@ -8720,16 +8719,20 @@ mod tests {
             crate::html::parse_chapter(&format!("<html><body>{body}</body></html>"), "c.xhtml");
         assert_eq!(parsed.blocks.len(), siblings);
         const LIMIT: u64 = u64::MAX / 2;
-        let _guard = MatchWorkGuard::per_chapter(LIMIT);
+        let left = Cell::new(LIMIT);
+        let ctx = ResolveContext {
+            match_work: Some(&left),
+            ..ctx()
+        };
         let blocks = if last_only {
             &parsed.blocks[siblings - 1..]
         } else {
             &parsed.blocks[..]
         };
         for block in blocks {
-            css.resolve_path_refs(&parsed.elems.chain(block.elem).refs(), &ctx());
+            css.resolve_path_refs(&parsed.elems.chain(block.elem).refs(), &ctx);
         }
-        LIMIT - MATCH_WORK_LEFT.with(|w| w.get()).expect("上限を入れてある")
+        LIMIT - left.get()
     }
 
     #[test]
@@ -9376,7 +9379,7 @@ mod security_tests {
         e
     }
 
-    fn ctx() -> ResolveContext {
+    fn ctx() -> ResolveContext<'static> {
         ResolveContext {
             root_font_size: 40.0,
             rem_font_size: 40.0,
@@ -9386,6 +9389,7 @@ mod security_tests {
             line_height: 1.8,
             root_line_height: 1.8,
             abs_scale: 1.0,
+            match_work: None,
         }
     }
 
