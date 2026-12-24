@@ -211,6 +211,6 @@ fn the_sample_is_spread_over_the_book() {
 #[test]
 fn the_sample_reads_a_limited_number_of_chapters() {
     let empty = (0..20_000).map(|_| chapter("<img/>", true)).collect();
-    let read = super::sample(&book(Some("en"), &[], empty));
+    let read = super::sample(&book(Some("en"), &[], empty)).unwrap();
     assert_eq!((read.chapters, read.letters), (super::MAX_CHAPTERS, 0));
 }

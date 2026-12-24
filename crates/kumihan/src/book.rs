@@ -5,6 +5,7 @@
 //! the book was opened from.
 #![cfg_attr(not(feature = "epub"), allow(dead_code))]
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::path::Path;
@@ -14,6 +15,7 @@ pub(crate) use crate::error::{Error, Result};
 pub use crate::html::{chapter_plain_text, SemanticEntry};
 use crate::image::{guess_image_media_type, image_dimensions, svg_dimensions};
 use crate::location::{CharOffset, TextRange};
+use crate::ErrorKind;
 
 /// Image bytes of a loader, in the shape [`Book`] keeps them.
 pub(crate) fn shared_images(images: HashMap<String, Vec<u8>>) -> HashMap<String, Arc<[u8]>> {
@@ -97,7 +99,12 @@ impl NonLinear {
     /// True when `chapter` belongs to the reading flow under
     /// this setting.
     pub fn includes(self, chapter: &Chapter) -> bool {
-        chapter.linear || self == NonLinear::InFlow
+        self.includes_linear(chapter.linear)
+    }
+
+    /// [`NonLinear::includes`] と同じ。章の `linear` の値で聞く。
+    pub(crate) fn includes_linear(self, linear: bool) -> bool {
+        linear || self == NonLinear::InFlow
     }
 }
 
@@ -592,6 +599,202 @@ impl Book {
     /// For building a `Book` by hand.
     pub fn insert_image(&mut self, href: impl Into<String>, bytes: impl Into<Arc<[u8]>>) {
         self.images.insert(href.into(), bytes.into());
+    }
+}
+
+/// 読み直せば読めるかもしれない失敗か。この種類だけを名前で並べ、呼び出し全体の失敗にして、結果にも
+/// キャッシュにも残さない。ほかの失敗は中身が原因で読み直しても同じなので、読めた分で組んで知らせる。
+pub(crate) fn is_retryable_read(error: &Error) -> bool {
+    matches!(error.kind(), ErrorKind::Io)
+}
+
+/// テストで、章の読み取りに失敗させる口。並列に組むスレッドからも見えるように、章の `href` で
+/// 全体に 1 つの表を引く。並んで走るほかのテストの本を読めなくしないように、仕込めるのはファイル名が
+/// `fault-` で始まる `href` だけで、テストごとに違う名前にする。ふつうの見本の本には `fault-` を使わない。
+#[cfg(test)]
+pub(crate) mod read_fault {
+    use super::ErrorKind;
+    use std::sync::{Mutex, PoisonError};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Part {
+        Xhtml,
+        Css,
+    }
+
+    /// (`href`, 読む物, 失敗の種類, 失敗する前に成功させる回数)。
+    static FAULTS: Mutex<Vec<(String, Part, ErrorKind, usize)>> = Mutex::new(Vec::new());
+
+    /// 手放すまで、`href` の章の読み取りを失敗させる。
+    pub(crate) struct Armed(String);
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            let mut faults = FAULTS.lock().unwrap_or_else(PoisonError::into_inner);
+            faults.retain(|(href, ..)| *href != self.0);
+        }
+    }
+
+    pub(crate) fn arm(href: &str, part: Part, kind: ErrorKind) -> Armed {
+        arm_after(href, part, kind, 0)
+    }
+
+    /// [`arm`] と同じ。ただし、初めの `successes` 回は読める。
+    pub(crate) fn arm_after(href: &str, part: Part, kind: ErrorKind, successes: usize) -> Armed {
+        assert!(
+            href.rsplit('/')
+                .next()
+                .unwrap_or(href)
+                .starts_with("fault-"),
+            "失敗を仕込む href のファイル名は fault- で始める: {href}"
+        );
+        let mut faults = FAULTS.lock().unwrap_or_else(PoisonError::into_inner);
+        faults.push((href.to_string(), part, kind, successes));
+        Armed(href.to_string())
+    }
+
+    pub(super) fn check(href: &str, part: Part) -> crate::Result<()> {
+        let mut faults = FAULTS.lock().unwrap_or_else(PoisonError::into_inner);
+        match faults.iter_mut().find(|(h, p, ..)| h == href && *p == part) {
+            Some((.., successes)) if *successes > 0 => {
+                *successes -= 1;
+                Ok(())
+            }
+            Some(&mut (_, _, kind, _)) => Err(crate::Error::new(kind, "injected read failure")),
+            None => Ok(()),
+        }
+    }
+}
+
+/// 本の読み取り口。組版・描画の準備・鍵の計算は、本の欄でなくここを通して読む。
+/// 本を遅れて読むようになっても、読む側を直さなくて済むようにする。
+///
+/// `Err` は、読めなかったことを表す。中身に原因があるもの（`ErrorKind::Corrupt` など）は毎回同じに返し、
+/// 読み直せば読めるかもしれないもの（`Io`）と分ける。今は全部読んでから開くので `Err` は返さない。
+impl Book {
+    pub(crate) fn chapter_len(&self) -> usize {
+        self.chapters.len()
+    }
+
+    pub(crate) fn chapter_ref(&self, index: usize) -> Option<ChapterRef<'_>> {
+        (index < self.chapters.len()).then_some(ChapterRef { book: self, index })
+    }
+
+    pub(crate) fn chapter_refs(&self) -> impl ExactSizeIterator<Item = ChapterRef<'_>> {
+        (0..self.chapters.len()).map(|index| ChapterRef { book: self, index })
+    }
+
+    /// 本全体の CSS。
+    pub(crate) fn book_css(&self) -> &str {
+        &self.css
+    }
+
+    pub(crate) fn css_files(&self) -> &[(String, String)] {
+        &self.css_files
+    }
+
+    /// `Ok(None)` は、その名前の字体が無いこと。画像（`Arc<[u8]>`）と型が違うのは、字体のデータベースが
+    /// この `Arc<Vec<u8>>` を写さずに共有するため。
+    pub(crate) fn font_bytes(&self, href: &str) -> Result<Option<Arc<Vec<u8>>>> {
+        Ok(self.fonts.get(href).cloned())
+    }
+
+    /// 字体の名前。順は決まっていない。
+    pub(crate) fn font_hrefs(&self) -> impl Iterator<Item = &str> {
+        self.fonts.keys().map(String::as_str)
+    }
+
+    /// `Ok(None)` は画像が無いこと、`Err` は読めなかったこと。
+    pub(crate) fn image_bytes(&self, href: &str) -> Result<Option<Arc<[u8]>>> {
+        Ok(self.image(href))
+    }
+
+    /// 画像の名前。順は決まっていない（並べた名前は公開の [`Book::image_hrefs`]）。
+    pub(crate) fn image_names(&self) -> impl Iterator<Item = &str> {
+        self.images.keys().map(String::as_str)
+    }
+
+    pub(crate) fn is_vertical(&self) -> bool {
+        self.vertical
+    }
+
+    pub(crate) fn fixed_pages(&self) -> &[FixedLayoutPage] {
+        &self.fixed_layout_pages
+    }
+
+    pub(crate) fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub(crate) fn metadata(&self) -> &Metadata {
+        &self.metadata
+    }
+
+    pub(crate) fn page_progression(&self) -> PageProgressionDirection {
+        self.page_progression
+    }
+
+    pub(crate) fn rendition(&self) -> &Rendition {
+        &self.rendition
+    }
+}
+
+/// 本の中の 1 章の読み取り口。
+#[derive(Clone, Copy)]
+pub(crate) struct ChapterRef<'a> {
+    book: &'a Book,
+    index: usize,
+}
+
+impl<'a> ChapterRef<'a> {
+    fn chapter(self) -> &'a Chapter {
+        // `ChapterRef` は本にある番号からだけ作る。
+        &self.book.chapters[self.index]
+    }
+
+    pub(crate) fn index(self) -> usize {
+        self.index
+    }
+
+    pub(crate) fn href(self) -> &'a str {
+        &self.chapter().href
+    }
+
+    pub(crate) fn linear(self) -> bool {
+        self.chapter().linear
+    }
+
+    #[allow(dead_code, reason = "CFI を作る側が使う口")]
+    pub(crate) fn spine_index(self) -> usize {
+        self.chapter().spine_index
+    }
+
+    #[allow(dead_code, reason = "CFI を作る側が使う口")]
+    pub(crate) fn idref(self) -> Option<&'a str> {
+        self.chapter().idref.as_deref()
+    }
+
+    /// 本文の大きさ（バイト）の見当。本文を読まずに得るので、仕事の割り振りにだけ使う。
+    pub(crate) fn size_hint(self) -> usize {
+        self.chapter().xhtml.len()
+    }
+
+    pub(crate) fn xhtml(self) -> Result<&'a str> {
+        #[cfg(test)]
+        read_fault::check(self.href(), read_fault::Part::Xhtml)?;
+        Ok(&self.chapter().xhtml)
+    }
+
+    /// 章が自分で読むシートをつないだもの。`None` は本全体の CSS で組む。
+    pub(crate) fn css(self) -> Result<Option<Cow<'a, str>>> {
+        #[cfg(test)]
+        read_fault::check(self.href(), read_fault::Part::Css)?;
+        Ok(self
+            .book
+            .chapter_css
+            .get(self.index)
+            .and_then(Option::as_deref)
+            .map(Cow::Borrowed))
     }
 }
 
@@ -1106,4 +1309,70 @@ pub(crate) fn resolve_entries(
             .get(frag)
             .copied()
     })
+}
+
+#[cfg(test)]
+mod read_seam_tests {
+    /// 章と資源をここ以外の置き方にできるように、組版の芯は本の欄をじかに読まない。
+    ///
+    /// 欄を非公開にするまでの仮の守りで、下の 7 ファイルで `book.欄` と書いた読み方だけを見つける。
+    /// ほかの名前の受け手（`b.chapters` など）と、ほかのファイルは見ない。
+    #[test]
+    fn core_files_read_the_book_only_through_the_read_methods() {
+        const FIELDS: [&str; 12] = [
+            "chapters",
+            "css",
+            "images",
+            "fonts",
+            "chapter_css",
+            "css_files",
+            "vertical",
+            "fixed_layout_pages",
+            "title",
+            "metadata",
+            "page_progression",
+            "rendition",
+        ];
+        let files = [
+            ("layout.rs", include_str!("layout.rs")),
+            ("layout/svg.rs", include_str!("layout/svg.rs")),
+            ("session.rs", include_str!("session.rs")),
+            ("fixed_layout.rs", include_str!("fixed_layout.rs")),
+            ("cover.rs", include_str!("cover.rs")),
+            ("cache.rs", include_str!("cache.rs")),
+            ("latin_book.rs", include_str!("latin_book.rs")),
+        ];
+        let mut found = Vec::new();
+        for (name, text) in files {
+            // テストの欄の読み書きは見ない。
+            let end = text
+                .match_indices("#[cfg(test)]\nmod ")
+                .find(|&(at, _)| {
+                    text[at..]
+                        .lines()
+                        .nth(1)
+                        .is_some_and(|line| line.ends_with('{'))
+                })
+                .map_or(text.len(), |(at, _)| at);
+            // 行をまたぐ `book\n    .chapters` も見つかるように、コメントと空白を除いて詰める。
+            let code: String = text[..end]
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                .replace("\n.", ".");
+            for (at, matched) in code.match_indices("book.") {
+                let rest = &code[at + matched.len()..];
+                let word: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if FIELDS.contains(&word.as_str()) && !rest[word.len()..].starts_with('(') {
+                    found.push(format!("{name}: book.{word}"));
+                }
+            }
+        }
+        assert!(found.is_empty(), "本の欄をじかに読んでいる: {found:#?}");
+    }
 }

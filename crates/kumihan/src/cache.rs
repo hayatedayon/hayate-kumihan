@@ -209,28 +209,33 @@ pub fn book_cache_key(book: &Book) -> u64 {
     #[cfg(test)]
     FINGERPRINT_CALLS.with(|c| c.set(c.get() + 1));
     let mut h = KeyWriter::new();
-    h.str(&book.title);
-    h.option(book.metadata.identifier.as_deref(), KeyWriter::str);
-    h.usize(book.chapters.len());
-    for chapter in &book.chapters {
-        h.str(&chapter.href);
+    h.str(book.title());
+    h.option(book.metadata().identifier.as_deref(), KeyWriter::str);
+    h.usize(book.chapter_len());
+    for chapter in book.chapter_refs() {
+        h.str(chapter.href());
         // Hash the content itself, not just its length: two
         // different books (or editions) with equal-length
         // chapters must not share cached pages.
-        h.str(&chapter.xhtml);
-        h.bool(chapter.linear);
+        match chapter.xhtml() {
+            Ok(xhtml) => h.str(xhtml),
+            // 読めない章は、本文の長さとしてありえない値だけを書く。空の章とも、読めた回とも、
+            // 同じ鍵にしない。
+            Err(_) => h.usize(usize::MAX),
+        }
+        h.bool(chapter.linear());
     }
-    h.str(&book.css);
-    h.bool(book.vertical);
+    h.str(book.book_css());
+    h.bool(book.is_vertical());
     // 本の言語が決める漢字の字体の地域。言語の札そのものでなく決めた地域を書くので、同じ地域に
     // なる札どうしは鍵が同じになる。決められない本（言語なしを含む）は何も書かず、前の鍵のまま。
-    if let Some(han) = book.metadata.han_form() {
+    if let Some(han) = book.metadata().han_form() {
         h.str("han-form");
         h.u8(han.code());
     }
     // 欧文の本は本文の家族が変わる。本の言語がそう言うときだけ書く。本文の見本は章の中身で決まり、
     // 章は上で書いている。
-    if book.metadata.latin_by_language() == Some(true) {
+    if book.metadata().latin_by_language() == Some(true) {
         h.str("latin-book");
     }
     // Walk the images by href: a `HashMap` has no stable order.
