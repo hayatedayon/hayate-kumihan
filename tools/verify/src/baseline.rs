@@ -112,6 +112,11 @@ pub(crate) fn render_case(case: &Case) -> Result<String, String> {
         .session(book)
         .map_err(|e| format!("本を開けない: {e:?}"))?;
     let mut settings = base_settings(case.mode);
+    if let Some(page) = case.page {
+        settings.page_width = page.width;
+        settings.page_height = page.height;
+        settings.margin = page.margin;
+    }
     settings.font_family = font.families[0].clone();
     let pages = layout_pages(&mut session, &settings, case.kind)?;
     FORCE_FONT_NAMES.with(|f| f.set(true));
@@ -130,8 +135,42 @@ pub(crate) fn render_case(case: &Case) -> Result<String, String> {
 /// 字形の画像と絵の基準のファイル名（拡張子を除く）。
 const GLYPH_IMAGES: &str = "glyph-images";
 
-fn case_path(name: &str) -> PathBuf {
-    baseline_dir().join(format!("{name}.tsv"))
+/// 基準のファイルの場所（`baseline/` から見た相対の道）。組の本は組の名前のフォルダに置く。
+fn case_file(set: &str, name: &str) -> String {
+    if set.is_empty() {
+        format!("{name}.tsv")
+    } else {
+        format!("{set}/{name}.tsv")
+    }
+}
+
+fn case_path(set: &str, name: &str) -> PathBuf {
+    baseline_dir().join(case_file(set, name))
+}
+
+/// 基準のフォルダにある `.tsv`（組のフォルダの中も。`baseline/` から見た相対の道）。
+fn baseline_files() -> Vec<String> {
+    let mut files = Vec::new();
+    let Ok(entries) = fs::read_dir(baseline_dir()) else {
+        return files;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.path().is_dir() {
+            if let Ok(inner) = fs::read_dir(entry.path()) {
+                for f in inner.flatten() {
+                    let f = f.file_name().to_string_lossy().into_owned();
+                    if f.ends_with(".tsv") {
+                        files.push(format!("{name}/{f}"));
+                    }
+                }
+            }
+        } else if name.ends_with(".tsv") {
+            files.push(name);
+        }
+    }
+    files.sort();
+    files
 }
 
 /// 行末の `\r` を落とす（Windows で改行が変わって取り出されても同じに読む）。
@@ -146,7 +185,8 @@ pub(crate) fn update() -> Result<(), String> {
     let mut names = Vec::new();
     for case in cases() {
         let text = render_case(&case).map_err(|e| format!("{}: {e}", case.name))?;
-        let path = case_path(case.name);
+        let path = case_path(case.set, &case.name);
+        fs::create_dir_all(path.parent().expect("親がある")).map_err(|e| e.to_string())?;
         let old = fs::read_to_string(&path).ok().map(|t| normalize(&t));
         if old.as_deref() != Some(text.as_str()) {
             fs::write(&path, &text).map_err(|e| e.to_string())?;
@@ -154,11 +194,11 @@ pub(crate) fn update() -> Result<(), String> {
         } else {
             println!("同じ {}", case.name);
         }
-        names.push(format!("{}.tsv", case.name));
+        names.push(case_file(case.set, &case.name));
     }
     // 字形の画像と絵の基準（本ではないので、別に書く）。
     let text = crate::glyphs::render_glyph_images().map_err(|e| format!("{GLYPH_IMAGES}: {e}"))?;
-    let path = case_path(GLYPH_IMAGES);
+    let path = case_path("", GLYPH_IMAGES);
     let old = fs::read_to_string(&path).ok().map(|t| normalize(&t));
     if old.as_deref() != Some(text.as_str()) {
         fs::write(&path, &text).map_err(|e| e.to_string())?;
@@ -168,10 +208,9 @@ pub(crate) fn update() -> Result<(), String> {
     }
     names.push(format!("{GLYPH_IMAGES}.tsv"));
     // 今は使わない本の基準を除く（自分で作った拡張子 .tsv のものだけ）。
-    for entry in fs::read_dir(&dir).map_err(|e| e.to_string())?.flatten() {
-        let file = entry.file_name().to_string_lossy().into_owned();
-        if file.ends_with(".tsv") && !names.contains(&file) {
-            fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
+    for file in baseline_files() {
+        if !names.contains(&file) {
+            fs::remove_file(dir.join(&file)).map_err(|e| e.to_string())?;
             println!("削除 {file}（合成の本の一覧に無い）");
         }
     }
@@ -183,7 +222,7 @@ pub(crate) fn check() -> Result<(), String> {
     let mut report = String::new();
     let mut expected_files = Vec::new();
     for case in cases() {
-        expected_files.push(format!("{}.tsv", case.name));
+        expected_files.push(case_file(case.set, &case.name));
         let got = match render_case(&case) {
             Ok(t) => t,
             Err(e) => {
@@ -191,7 +230,7 @@ pub(crate) fn check() -> Result<(), String> {
                 continue;
             }
         };
-        let path = case_path(case.name);
+        let path = case_path(case.set, &case.name);
         let Ok(want) = fs::read_to_string(&path) else {
             let _ = writeln!(
                 report,
@@ -201,7 +240,7 @@ pub(crate) fn check() -> Result<(), String> {
             );
             continue;
         };
-        if let Some(diff) = diff_text(case.name, &normalize(&want), &got) {
+        if let Some(diff) = diff_text(&case.name, &normalize(&want), &got) {
             report.push_str(&diff);
         }
     }
@@ -210,7 +249,7 @@ pub(crate) fn check() -> Result<(), String> {
         Err(e) => {
             let _ = writeln!(report, "ERR  {GLYPH_IMAGES}: {e}");
         }
-        Ok(got) => match fs::read_to_string(case_path(GLYPH_IMAGES)) {
+        Ok(got) => match fs::read_to_string(case_path("", GLYPH_IMAGES)) {
             Err(_) => {
                 let _ = writeln!(report, "NEW  {GLYPH_IMAGES}: 基準のファイルが無い");
             }
@@ -238,12 +277,9 @@ pub(crate) fn check() -> Result<(), String> {
             }
         },
     }
-    if let Ok(entries) = fs::read_dir(baseline_dir()) {
-        for entry in entries.flatten() {
-            let file = entry.file_name().to_string_lossy().into_owned();
-            if file.ends_with(".tsv") && !expected_files.contains(&file) {
-                let _ = writeln!(report, "OLD  {file}: 合成の本の一覧に無い基準のファイル");
-            }
+    for file in baseline_files() {
+        if !expected_files.contains(&file) {
+            let _ = writeln!(report, "OLD  {file}: 合成の本の一覧に無い基準のファイル");
         }
     }
     if report.is_empty() {
@@ -406,7 +442,7 @@ mod tests {
     #[test]
     fn the_baseline_has_a_file_for_each_synthetic_book() {
         for case in cases() {
-            assert!(case_path(case.name).is_file(), "{}", case.name);
+            assert!(case_path(case.set, &case.name).is_file(), "{}", case.name);
         }
     }
 }
