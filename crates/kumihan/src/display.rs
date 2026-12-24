@@ -538,7 +538,11 @@ impl Page {
     pub fn caret_offset_at_point(&self, x: f32, y: f32) -> Option<CharOffset> {
         // 同じ距離なら、上に描いた字を選ぶ。
         let mut best: Option<(&GlyphPlacement, f32, i32)> = None;
-        for g in self.base_glyphs() {
+        // Marks have an empty cell; their base glyph carries the same chars.
+        for g in self
+            .base_glyphs()
+            .filter(|g| g.cell_w > 0.0 && g.cell_h > 0.0)
+        {
             let drawn = transformed_bounds(g.cell(), g.effects().transform);
             let dx = (drawn.x - x).max(x - (drawn.x + drawn.width)).max(0.0);
             let dy = (drawn.y - y).max(y - (drawn.y + drawn.height)).max(0.0);
@@ -801,7 +805,7 @@ pub(crate) fn restack(z_index: i32, box_z: i32) -> i32 {
 /// 字が `start..end` の範囲にあるか。クラスタの 2 つ目からの字は、そこで終わる字と一緒に扱う。
 fn in_range(g: &GlyphPlacement, start: CharOffset, end: CharOffset) -> bool {
     let at = g.char_offset as usize;
-    if g.flags.continues_cluster() {
+    if g.continues_cluster() {
         at > start.get() && at <= end.get()
     } else {
         at + g.char_len as usize > start.get() && at < end.get()
@@ -989,8 +993,14 @@ pub struct GlyphPlacement {
     pub(crate) color: Color,
     /// Source character, kept for debugging / text extraction.
     pub(crate) ch: char,
-    /// Flags that change how the glyph is drawn.
-    pub(crate) flags: GlyphFlags,
+    /// The [`GlyphFlags`] bits and, above them, the crate's own marks: a later
+    /// glyph of a cluster, and a glyph mask rotated 90 degrees clockwise
+    /// inside its cell.
+    pub(crate) draw: u8,
+    /// Where the image is drawn relative to the cell, in 1/64 of a page unit,
+    /// right and down. The cell does not move: it is the box of hit-testing
+    /// and selection.
+    pub(crate) offset: [i16; 2],
     /// Index of the glyph in its font.
     pub(crate) glyph_id: u16,
     /// The weight to draw with.
@@ -998,11 +1008,16 @@ pub struct GlyphPlacement {
     /// Chars covered by this glyph (ligatures cover several),
     /// saturating at `u16::MAX`.
     pub(crate) char_len: u16,
-    /// Whether the glyph mask is rotated 90 degrees clockwise inside its cell.
-    pub(crate) rotate_cw: bool,
     /// Annotation glyph (ruby reading, emphasis mark, list marker).
     pub(crate) annotation: bool,
 }
+
+/// Bits of [`GlyphPlacement::draw`] above the [`GlyphFlags`] bits.
+const SIDEWAYS: u8 = 0x80;
+/// [`GlyphFlags`] の中だけの印のうち、まとまりの続きの位。
+const CONTINUES_CLUSTER: u8 = 0x40;
+// 公開の印は、中だけの 2 位の下に収める。
+const _: () = assert!(GlyphFlags::from_bits_truncate(u32::MAX).bits() < CONTINUES_CLUSTER as u32);
 
 /// Baseline of an upright glyph, as a fraction of the font size below the
 /// top of its cell (the ascent ratio of the fonts we target).
@@ -1034,7 +1049,19 @@ impl GlyphPlacement {
     /// off, and so on).
     pub fn flags(&self) -> GlyphFlags {
         // 中だけで使う印は渡さない（字形の画像の鍵にも入らないように）。
-        GlyphFlags::from_bits_truncate(self.flags.bits())
+        GlyphFlags::from_bits_truncate(u32::from(self.draw))
+    }
+
+    pub(crate) fn draw_bits(flags: GlyphFlags, sideways: bool) -> u8 {
+        flags.bits() as u8 | if sideways { SIDEWAYS } else { 0 }
+    }
+
+    pub(crate) fn rotate_cw(&self) -> bool {
+        self.draw & SIDEWAYS != 0
+    }
+
+    pub(crate) const fn continues_cluster(&self) -> bool {
+        self.draw & CONTINUES_CLUSTER != 0
     }
 
     /// Text color, RGBA 0..=255 per channel.
@@ -1056,7 +1083,7 @@ impl GlyphPlacement {
 
     /// How the glyph sits in its cell.
     pub fn orientation(&self) -> GlyphOrientation {
-        if self.rotate_cw {
+        if self.rotate_cw() {
             GlyphOrientation::Sideways
         } else {
             GlyphOrientation::Upright
@@ -1120,17 +1147,26 @@ impl GlyphPlacement {
         let (x, y) = (self.x * scale, self.y * scale);
         let (cell_w, cell_h) = (self.cell_w * scale, self.cell_h * scale);
         let font_size = self.font_size * scale;
-        if self.rotate_cw {
+        let [right, down] = self.offset.map(|units| f32::from(units) / 64.0 * scale);
+        if self.rotate_cw() {
             let baseline_x = x + (cell_w + font_size) / 2.0 - font_size * BASELINE_RATIO;
+            // A glyph without an advance (a mark) keeps its own side bearing:
+            // there is no cell height to centre it in.
+            let along = if self.cell_h == 0.0 {
+                image.left as f32
+            } else {
+                (cell_h - image.width as f32) / 2.0
+            };
+            // The offset turns with the glyph.
             Point {
-                x: baseline_x + image.top as f32 - image.height as f32,
-                y: y + (cell_h - image.width as f32) / 2.0,
+                x: baseline_x + image.top as f32 - image.height as f32 - down,
+                y: y + along + right,
             }
         } else {
             let baseline = y + font_size * BASELINE_RATIO;
             Point {
-                x: x + image.left as f32,
-                y: baseline - image.top as f32,
+                x: x + image.left as f32 + right,
+                y: baseline - image.top as f32 + down,
             }
         }
     }

@@ -1,7 +1,7 @@
 //! 整形の控えとの突き合わせ（テスト専用）。
 //!
 //! 整形の結果を、字形ごとの欄（字体の面、字形の番号、前進幅のビット、文字と、その位置と長さ、縦組みで
-//! 回すか、旗）にして、全部の入力の分を FNV-1a 64 に通した値を、`tests/golden/shaping-corpus.tsv` の
+//! 回すか、旗、描く位置のずれ）にして、全部の入力の分を FNV-1a 64 に通した値を、`tests/golden/shaping-corpus.tsv` の
 //! 控えと比べる。FNV に通すのは、欄ごとに決めたバイト（`GlyphRecord::feed`）で、`Debug` の文字列ではない
 //! （`char` などの `Debug` の書き方は Rust の版で変わるので、文字列から作った値は版で変わる）。控えは、cosmic-text で整形していたときの結果で、cosmic-text を外す前に書いた
 //! （テスト用の字体の一覧で、文字の種類の見本を、太さ・傾き・幅・縦横・機能の組み合わせで回した全部）。
@@ -24,6 +24,8 @@ pub(super) struct GlyphRecord {
     pub(super) ch: char,
     /// 縦組みの `“”` を 90 度回して描くか。
     pub(super) turned: bool,
+    /// 描く位置のずれ（1/64 画素、右と下が正）。
+    pub(super) offset: [i16; 2],
 }
 
 impl GlyphRecord {
@@ -44,6 +46,9 @@ impl GlyphRecord {
         put(&self.weight.to_le_bytes());
         put(&u32::from(self.ch).to_le_bytes());
         put(&[u8::from(self.turned)]);
+        for axis in self.offset {
+            put(&axis.to_le_bytes());
+        }
     }
 }
 
@@ -78,6 +83,7 @@ pub(super) fn records(fs: &FontSystem, glyphs: &[Glyph]) -> Vec<GlyphRecord> {
             weight: g.weight.0,
             ch: g.ch,
             turned: g.turned,
+            offset: g.offset,
         })
         .collect()
 }
@@ -295,7 +301,8 @@ mod tests {
     const GOLDEN: &str = include_str!("../../tests/golden/shaping-corpus.tsv");
 
     /// 全部の入力（右から左・改行・タブ・区切り・前進幅 0・縦組み・機能・幅・可変の太さ・傾きを含む）の
-    /// 整形が、cosmic-text で整形していたときの控えと、字形ごとの欄まで同じ。
+    /// 整形が、控えと字形ごとの欄まで同じ。控えは cosmic-text で整形していたときに取り、そのあとに変えた
+    /// 規則（前進幅の無い字形は送らない、まとまりの中は親の字を先にする）の分は書き直してある。
     #[test]
     fn the_shaping_equals_the_recorded_shaping_of_cosmic_text() {
         let inputs = corpus();
@@ -495,6 +502,7 @@ mod tests {
             joined: false,
             before_soft_hyphen: false,
             wrap: crate::layout::word_joins::WordWrap::Normal,
+            offset: [0, 0],
             effects: None,
             z_index: 0,
         };

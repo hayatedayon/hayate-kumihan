@@ -939,10 +939,20 @@ impl Shaper<'_> {
         let deco: Option<Arc<GlyphDeco>> = (!deco.is_default()).then(|| Arc::new(deco));
         // Snap to character boundaries so a range from the shaper can never split a character.
         let mut glyphs = Vec::with_capacity(if is_ascii { text.len() } else { char_map.len() });
-        for g in &raw {
+        // いまのまとまり（同じ位置から始まる字形）が、字体の前進幅 0 をそのまま使うか。
+        let mut cluster = (usize::MAX, false);
+        for (i, g) in raw.iter().enumerate() {
+            if cluster.0 != g.start {
+                cluster = (g.start, keeps_zero_advance(text, &raw[i..]));
+            }
             let start = text.floor_char_boundary(g.start.min(text.len()));
             let end = text.ceil_char_boundary(g.end.min(text.len())).max(start);
             let ch = text[start..end].chars().next().unwrap_or('\u{fffd}');
+            // 前進幅が無い字形は、記号と書式の字と見えない字でなければ字の大きさを空ける。前進幅の表が
+            // 壊れた字体や空白の幅が 0 の字体で、字が 1 か所に重ならないようにする。字が無い字形も空ける。
+            // 見えない字（Default_Ignorable_Code_Point）でも、字体の字形に前進幅があれば、その幅を使う。
+            let keeps = g.w > 0.0
+                || (g.glyph_id != 0 && (cluster.1 || crate::speech::is_default_ignorable(ch)));
             glyphs.push(Glyph {
                 char_offset: u32::try_from(base_offset + char_at(start)).unwrap_or(u32::MAX),
                 char_len: u16::try_from((char_at(end) - char_at(start)).max(1)).unwrap_or(u16::MAX),
@@ -951,7 +961,14 @@ impl Shaper<'_> {
                 font_size: g.font_size,
                 weight: g.font_weight,
                 flags: g.cache_key_flags,
-                advance: if g.w > 0.0 { g.w } else { size },
+                advance: if keeps { g.w } else { size },
+                // ずれは記号だけに使う。前進幅のある字形のずれ（`palt` などの位置調整）は使わない。
+                // 字の大きさを空けた字形は、記号としてのずれを使わず、空けた場所に置く。
+                offset: if g.w > 0.0 || !keeps {
+                    [0, 0]
+                } else {
+                    offset_units(g.x_offset, -g.y_offset)
+                },
                 color: style.color,
                 deco: deco.clone(),
                 ch,
@@ -1021,6 +1038,7 @@ impl Shaper<'_> {
                                 g.flags = found.flags;
                                 g.weight = found.weight;
                                 g.advance = found.advance;
+                                g.offset = found.offset;
                             }
                         }
                     }
@@ -1074,9 +1092,21 @@ impl Shaper<'_> {
             tighten_yakumono(&mut glyphs);
         }
         if style.letter_spacing != 0.0 {
+            // 記号は前進幅を持たないので広げない。まとまりの中で直前の前進幅のある字形に付くので、
+            // その字形に足した分だけ戻して重ねる。
+            let mut added = (u32::MAX, 0.0);
             for g in &mut glyphs {
-                g.advance = (g.advance + style.letter_spacing).max(1.0);
+                if g.advance > 0.0 {
+                    let spaced = (g.advance + style.letter_spacing).max(1.0);
+                    added = (g.char_offset, spaced - g.advance);
+                    g.advance = spaced;
+                } else if added.0 == g.char_offset {
+                    g.offset[0] = g.offset[0].saturating_sub(offset_units(added.1, 0.0)[0]);
+                }
             }
+        }
+        if vertical {
+            overlay_upright_marks(&mut glyphs);
         }
         if style.word_spacing != 0.0 {
             for g in &mut glyphs {
@@ -1111,7 +1141,8 @@ impl Shaper<'_> {
                     ..deco.as_deref().cloned().unwrap_or_default()
                 });
                 for g in &mut glyphs {
-                    if !g.ch.is_whitespace() && !is_yakumono(g.ch) {
+                    // 記号（前進幅の無い字形）には圏点を付けない。
+                    if !g.ch.is_whitespace() && !is_yakumono(g.ch) && g.advance > 0.0 {
                         g.deco = Some(with_mark.clone());
                     }
                 }
@@ -1228,6 +1259,103 @@ pub(super) fn is_yakumono(c: char) -> bool {
             // 分離禁止の字（ダッシュ・リーダー）
             | '—' | '―' | '…' | '‥'
     )
+}
+
+/// `rest` の先頭のまとまりが、前進幅 0 の字形を 0 のまま置くか。まとまりに前進幅のある字形がある
+/// （記号は親の字に重ねる）か、最初の字が結合文字（NSM）か書式の字（BN）。
+fn keeps_zero_advance(text: &str, rest: &[RawGlyph]) -> bool {
+    let Some(start) = rest.first().map(|g| g.start) else {
+        return false;
+    };
+    rest.iter()
+        .take_while(|g| g.start == start)
+        .any(|g| g.w > 0.0)
+        || text
+            .get(start..)
+            .and_then(|tail| tail.chars().next())
+            .is_some_and(|c| {
+                matches!(
+                    unicode_bidi::bidi_class(c),
+                    unicode_bidi::BidiClass::NSM | unicode_bidi::BidiClass::BN
+                )
+            })
+}
+
+/// 画素のずれを、`Glyph::offset` の 1/64 画素にする。範囲（±511 画素ほど）の外は端に丸める。
+fn offset_units(x: f32, y: f32) -> [i16; 2] {
+    // `as` は範囲の外を端の値にする。
+    [(x * 64.0).round() as i16, (y * 64.0).round() as i16]
+}
+
+/// 縦組みで立てる字の記号は、親の字の下でなく親の字の上に重ねる。整形は横に並べた位置からのずれを返すので、
+/// 直前の前進幅のある字形の分だけ上へ戻し、右へ送る。横倒しの字は、描くときに回すのでそのまま。
+fn overlay_upright_marks(glyphs: &mut [Glyph]) {
+    let mut base = (u32::MAX, 0.0);
+    for g in glyphs {
+        if g.advance > 0.0 {
+            base = (g.char_offset, g.advance);
+        } else if base.0 == g.char_offset && !g.rotated_in_vertical() {
+            let [right, up] = offset_units(base.1, -base.1);
+            g.offset = [
+                g.offset[0].saturating_add(right),
+                g.offset[1].saturating_add(up),
+            ];
+        }
+    }
+}
+
+#[cfg(test)]
+mod upright_mark_tests {
+    use super::{overlay_upright_marks, Glyph};
+
+    fn glyph(ch: char, char_offset: u32, advance: f32) -> Glyph {
+        Glyph {
+            font_id: fontdb::ID::dummy(),
+            glyph_id: 1,
+            font_size: 20.0,
+            weight: fontdb::Weight(400),
+            flags: crate::fonts::GlyphFlags::empty(),
+            advance,
+            color: [0, 0, 0, 255],
+            deco: None,
+            char_offset,
+            char_len: 1,
+            ch,
+            annotation: false,
+            turned: false,
+            joined: false,
+            before_soft_hyphen: false,
+            wrap: crate::layout::word_joins::WordWrap::Normal,
+            offset: [-64, 0],
+            effects: None,
+            z_index: 0,
+        }
+    }
+
+    /// 縦組みで立てる字の記号は、親の字の前進幅の分だけ上と右へ移す。横倒しの字と、別の字の
+    /// 前進幅の無い字形はそのまま。
+    #[test]
+    fn a_mark_of_an_upright_glyph_moves_back_over_its_base() {
+        let mut glyphs = [
+            glyph('あ', 0, 20.0),
+            glyph('あ', 0, 0.0),
+            glyph('a', 1, 10.0),
+            glyph('a', 1, 0.0),
+            glyph('\u{200d}', 2, 0.0),
+        ];
+        overlay_upright_marks(&mut glyphs);
+        let offsets = glyphs.map(|g| g.offset);
+        assert_eq!(
+            offsets,
+            [
+                [-64, 0],
+                [-64 + 20 * 64, -20 * 64],
+                [-64, 0],
+                [-64, 0],
+                [-64, 0]
+            ]
+        );
+    }
 }
 
 #[cfg(test)]

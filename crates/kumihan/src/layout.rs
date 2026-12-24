@@ -183,6 +183,9 @@ struct Glyph {
     /// `word-break: break-all` と `overflow-wrap`。`break-word` と `anywhere` の字の語は、行より長い
     /// ときだけ字の間で分ける。`anywhere` は、表の列の最小の幅も字の単位で数える。
     wrap: WordWrap,
+    /// 描く位置のずれ（1/64 画素）。右と下が正。字の枠（当たり判定と選択の矩形）は動かさない。
+    /// ±511 画素ほどを超えるずれは端で止まる（字の大きさが 500 画素を超える本でだけ起きる）。
+    offset: [i16; 2],
     /// Shared decorations for the whole shaped run (shadow /
     /// transform / clip / filter / mask); `None` when plain, so
     /// cloning a glyph for line breaking stays cheap.
@@ -191,6 +194,21 @@ struct Glyph {
 }
 
 impl Glyph {
+    /// 前の字から離さない字形か。前進幅が無く、前の字形と同じまとまりの記号か見えない字のものは、
+    /// 行の分け目や両端揃えで離さない。まとまりの続きの字形は、行を分ける前に範囲が終わりの位置へ移るので、印でも見る。
+    fn attaches_to(&self, previous: &Glyph) -> bool {
+        self.advance == 0.0
+            && (self.flags.continues_cluster()
+                || self.char_offset == previous.char_offset
+                || (self.is_unseen() && !previous.ch.is_whitespace()))
+    }
+
+    /// 場所を取らない見えない字（方向の制御など）か。親の字と同じ行に置き、禁則の表では
+    /// 飛ばして前後の字を見る。
+    fn is_unseen(&self) -> bool {
+        self.advance == 0.0 && crate::speech::is_default_ignorable(self.ch)
+    }
+
     /// 縦組みで字を 90 度回して描くか。
     fn rotated_in_vertical(&self) -> bool {
         self.turned || rotate_in_vertical(self.ch)
@@ -462,17 +480,47 @@ impl Item {
             _ => None,
         }
     }
+    /// 字の項目が、前の項目の末尾の字（語や縦中横、ルビの親文字の最後）に重ねる記号か、前の字から
+    /// 離さない見えない字か（`Glyph::attaches_to`）。
+    fn attaches_to(&self, previous: &Item) -> bool {
+        let Item::Glyph(g) = self else {
+            return false;
+        };
+        previous
+            .last_glyph()
+            .is_some_and(|last| g.attaches_to(last))
+    }
+
+    /// 場所を取らない見えない字だけの項目か。隣の字を調べる所では飛ばす。
+    fn is_unseen(&self) -> bool {
+        matches!(self, Item::Glyph(g) if g.is_unseen())
+    }
+
     /// 行頭禁則の表で調べる、項目の先頭の字。語（`Sideways`）の両端の引用符や空白は、語の字に
     /// 付いているので調べない（ドイツ語の `„Hallo“` は、閉じに `“` を使う）。表が働くのは、
     /// 和文の字の間の、1 字だけの引用符である。
     fn kinsoku_head_char(&self) -> Option<char> {
-        self.first_char()
+        self.first_visible_char()
             .filter(|&c| !(matches!(self, Item::Sideways(_)) && is_word_joiner(c)))
     }
     /// 行末禁則の表で調べる、項目の末尾の字（`kinsoku_head_char` と同じ扱い）。
     fn kinsoku_tail_char(&self) -> Option<char> {
-        self.last_char()
+        self.last_visible_char()
             .filter(|&c| !(matches!(self, Item::Sideways(_)) && is_word_joiner(c)))
+    }
+    /// `first_char` と同じで、語の頭の見えない字は飛ばす。
+    fn first_visible_char(&self) -> Option<char> {
+        match self {
+            Item::Sideways(glyphs) => glyphs.iter().find(|g| !g.is_unseen()).map(|g| g.ch),
+            _ => self.first_char(),
+        }
+    }
+    /// `last_char` と同じで、語の末尾の見えない字は飛ばす。
+    fn last_visible_char(&self) -> Option<char> {
+        match self {
+            Item::Sideways(glyphs) => glyphs.iter().rev().find(|g| !g.is_unseen()).map(|g| g.ch),
+            _ => self.last_char(),
+        }
     }
     fn last_char(&self) -> Option<char> {
         match self {
@@ -486,6 +534,15 @@ impl Item {
             _ => None,
         }
     }
+}
+
+/// 並びの末尾の字を、行末禁則の表で調べるために返す。見えない字の項目は飛ばす。
+fn tail_char(items: &[Item]) -> Option<char> {
+    items
+        .iter()
+        .rev()
+        .find(|item| !item.is_unseen())
+        .and_then(Item::kinsoku_tail_char)
 }
 
 /// A block's membership in a flex/grid container: the
@@ -1322,14 +1379,23 @@ fn tighten_yakumono(glyphs: &mut [Glyph]) {
             '（' | '〔' | '［' | '｛' | '〈' | '《' | '「' | '『' | '【'
         )
     }
-    for i in 0..glyphs.len().saturating_sub(1) {
-        let (a, b) = (glyphs[i].ch, glyphs[i + 1].ch);
+    // 重ねる記号と見えない字（前進幅の無い字形）は、組の相手に数えない。
+    let mut i = 0;
+    while let Some(j) = (i + 1..glyphs.len()).find(|&j| glyphs[j].advance > 0.0) {
+        let (a, b) = (glyphs[i].ch, glyphs[j].ch);
         if (closing(a) && (closing(b) || opening(b))) || (opening(a) && opening(b)) {
             let half = glyphs[i].font_size * 0.5;
-            if glyphs[i].advance > half {
+            let taken = glyphs[i].advance - half;
+            if taken > 0.0 {
                 glyphs[i].advance = half;
+                // 記号のずれは親の字の後ろから測るので、詰めた分を戻す。
+                let back = (taken * 64.0).round() as i16;
+                for mark in &mut glyphs[i + 1..j] {
+                    mark.offset[0] = mark.offset[0].saturating_add(back);
+                }
             }
         }
+        i = j;
     }
 }
 
@@ -1351,18 +1417,18 @@ fn cjk_latin_boundary(a: char, b: char) -> bool {
 /// sideways digit runs in vertical text stay tight against
 /// the surrounding kanji （第12章）.
 fn push_spaced(items: &mut Vec<Item>, item: Item, size: f32, vertical: bool, autospace: bool) {
-    let prev = items
-        .iter()
-        .rev()
-        .find(|i| !matches!(i, Item::Indent(_) | Item::Space(_) | Item::Hyphen { .. }));
+    let prev = items.iter().rev().find(|i| {
+        !matches!(i, Item::Indent(_) | Item::Space(_) | Item::Hyphen { .. }) && !i.is_unseen()
+    });
     let spaced = autospace
-        && match (prev, item.first_char()) {
+        && !item.is_unseen()
+        && match (prev, item.first_visible_char()) {
             (Some(prev), Some(next)) => {
                 !matches!(prev, Item::Tcy { .. })
                     && !(vertical
                         && matches!(&item, Item::Sideways(g) if g.first().is_some_and(|g| g.ch.is_ascii_digit())))
                     && prev
-                        .last_char()
+                        .last_visible_char()
                         .is_some_and(|a| cjk_latin_boundary(a, next))
             }
             _ => false,
@@ -1815,7 +1881,8 @@ fn push_horizontal_text(
             } else if is_word_letter(g.ch) {
                 has_letter = true;
                 word.push(g);
-            } else if is_word_joiner(g.ch) {
+            } else if is_word_joiner(g.ch) || (g.is_unseen() && g.ch != '\u{200b}') {
+                // 見えない字は語を分けない（U+200B は折り返せる所なので、分ける）。
                 word.push(g);
             } else {
                 flush_word(shaper, &mut word, &mut has_letter, size, style, items);
@@ -1896,9 +1963,10 @@ fn keep_joined(line: &mut Vec<Item>, carry: &mut Vec<Item>, next: &Item, max_len
         };
         let space = matches!(&line[k], Item::Glyph(g) if g.ch == ' ');
         if !joined
+            && !line[k].attaches_to(&line[k - 1])
             && !space
             && !head_char.is_some_and(head_prohibited)
-            && !line[k - 1].kinsoku_tail_char().is_some_and(end_prohibited)
+            && !tail_char(&line[..k]).is_some_and(end_prohibited)
             && hyphen_fits(&line[k - 1], widths[k - 1], max_len)
         {
             split = Some(k);
@@ -6811,7 +6879,8 @@ fn split_word(glyphs: &[Glyph], room: f32) -> (Vec<Glyph>, Vec<Glyph>) {
     let mut used = 0.0;
     let mut fit = 0;
     for g in glyphs {
-        if fit > 0 && used + g.advance > room {
+        // 前進幅の無い字形の前では分けない。
+        if fit > 0 && g.advance > 0.0 && used + g.advance > room {
             break;
         }
         used += g.advance;
@@ -6825,6 +6894,17 @@ fn wraps_long_word(glyphs: &[Glyph]) -> bool {
     glyphs
         .first()
         .is_some_and(|g| matches!(g.wrap, WordWrap::BreakWord | WordWrap::Anywhere))
+}
+
+/// 行の終わりの項目を、記号なら親の字ごと `moved` へ移す（`moved` は後ろの項目が先）。
+fn pop_cluster(line: &mut Vec<Item>, moved: &mut Vec<Item>) {
+    while let Some(item) = line.pop() {
+        let attached = line.last().is_some_and(|last| item.attaches_to(last));
+        moved.push(item);
+        if !attached {
+            break;
+        }
+    }
 }
 
 /// Drop trailing space items from a finished line (they would
@@ -7167,6 +7247,12 @@ impl<'a> LineBreaker<'a> {
                 }
                 _ => item,
             };
+            // 記号は親の字と同じ行に置く。
+            if line.last().is_some_and(|last| item.attaches_to(last)) {
+                line.push(item.clone());
+                self.pos += 1;
+                continue;
+            }
             let adv = item.advance();
             if !self.nowrap && adv > max_len {
                 if let Item::Sideways(glyphs) = item {
@@ -7224,17 +7310,25 @@ impl<'a> LineBreaker<'a> {
                             fit += 1;
                         }
                         if fit >= 1 && fit < base.len() {
-                            let rt_fit = (rt.len() * fit + base.len() / 2) / base.len();
+                            // 読みは前進幅のある字形で数え、記号は親の字と同じ側に残す。
+                            let count = ruby_count(rt);
+                            let rt_fit = (count * fit + base.len() / 2) / base.len();
+                            let cut = rt
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, g)| g.advance > 0.0)
+                                .nth(rt_fit)
+                                .map_or(rt.len(), |(i, _)| i);
                             let head = Item::Ruby {
                                 base: base[..fit].to_vec(),
-                                rt: rt[..rt_fit.min(rt.len())].to_vec(),
+                                rt: rt[..cut].to_vec(),
                                 left: *left,
                                 overhang: *overhang,
                                 hang: [hang[0], 0.0],
                             };
                             let tail = Item::Ruby {
                                 base: base[fit..].to_vec(),
-                                rt: rt[rt_fit.min(rt.len())..].to_vec(),
+                                rt: rt[cut..].to_vec(),
                                 left: *left,
                                 overhang: *overhang,
                                 hang: [0.0, hang[1]],
@@ -7258,10 +7352,13 @@ impl<'a> LineBreaker<'a> {
                     // modes keep it off the next line head.
                     let overflow = used + adv - max_len;
                     // 分ける位置の印は数えない。印だけを送っても、句読点の前に字は移らない。
-                    let meaningful = line
-                        .iter()
-                        .filter(|i| {
-                            !matches!(i, Item::Indent(_) | Item::Space(_) | Item::Hyphen { .. })
+                    // 親の字から離さない記号と見えない字は、親の字と合わせて 1 つに数える。
+                    let meaningful = (0..line.len())
+                        .filter(|&i| {
+                            !matches!(
+                                line[i],
+                                Item::Indent(_) | Item::Space(_) | Item::Hyphen { .. }
+                            ) && !(i > 0 && line[i].attaches_to(&line[i - 1]))
                         })
                         .count();
                     let hang = head_char.map(hanging_punctuation).unwrap_or(false)
@@ -7275,10 +7372,13 @@ impl<'a> LineBreaker<'a> {
                         line.push(item.clone());
                         self.pos += 1;
                         while self.pos < self.items.len()
-                            && self.items[self.pos]
+                            && (self.items[self.pos]
                                 .kinsoku_head_char()
                                 .map(prohibited)
                                 .unwrap_or(false)
+                                || line
+                                    .last()
+                                    .is_some_and(|last| self.items[self.pos].attaches_to(last)))
                         {
                             line.push(self.items[self.pos].clone());
                             self.pos += 1;
@@ -7299,19 +7399,14 @@ impl<'a> LineBreaker<'a> {
                                 continue;
                             }
                             Some(_) => {
-                                moved.push(line.pop().unwrap());
+                                pop_cluster(&mut line, &mut moved);
                                 letters += 1;
                             }
                             None => break,
                         }
                         // Stop once the line no longer ends with
                         // an end-prohibited character.
-                        if !line
-                            .last()
-                            .and_then(|i| i.kinsoku_tail_char())
-                            .map(end_prohibited)
-                            .unwrap_or(false)
-                        {
+                        if !tail_char(&line).is_some_and(end_prohibited) {
                             break;
                         }
                     }
@@ -7326,14 +7421,8 @@ impl<'a> LineBreaker<'a> {
                 // 行末禁則: opening brackets must not end the
                 // line; carry the trailing run over.
                 let mut moved: Vec<Item> = Vec::new();
-                while line.len() - moved.len() > 1
-                    && line
-                        .last()
-                        .and_then(|i| i.kinsoku_tail_char())
-                        .map(end_prohibited)
-                        .unwrap_or(false)
-                {
-                    moved.push(line.pop().unwrap());
+                while line.len() - moved.len() > 1 && tail_char(&line).is_some_and(end_prohibited) {
+                    pop_cluster(&mut line, &mut moved);
                 }
                 moved.reverse();
                 if !moved.is_empty() {
@@ -7391,11 +7480,11 @@ fn placement(g: &Glyph, x: f32, y: f32, cell_w: f32, cell_h: f32, rotate: bool) 
         z_index: g.z_index,
         color: g.color.into(),
         ch: g.ch,
-        flags: g.flags,
         glyph_id: g.glyph_id,
         weight: FontWeight(g.weight.0),
         char_len: g.char_len,
-        rotate_cw: rotate,
+        draw: GlyphPlacement::draw_bits(g.flags, rotate),
+        offset: g.offset,
         annotation: g.annotation,
     })
 }
@@ -7444,23 +7533,26 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Vec<f32>,
                 let mut gaps = vec![0.0; line.items.len()];
                 let mut allowed: Vec<usize> = Vec::new();
                 for i in 1..line.items.len() {
-                    let prev_open = line.items[i - 1]
-                        .kinsoku_tail_char()
-                        .map(end_prohibited)
-                        .unwrap_or(false);
+                    let prev_open = tail_char(&line.items[..i]).is_some_and(end_prohibited);
                     let this_head = line.items[i]
                         .kinsoku_head_char()
                         .map(head_prohibited)
                         .unwrap_or(false);
+                    // 行の頭の見えない字の後ろは、行の頭と同じで空けない。
                     let indent = matches!(line.items[i], Item::Indent(_))
-                        || matches!(line.items[i - 1], Item::Indent(_));
+                        || line.items[..i]
+                            .iter()
+                            .rev()
+                            .find(|item| !item.is_unseen())
+                            .is_none_or(|item| matches!(item, Item::Indent(_)));
                     // 分ける位置の印と行末のハイフンは、前の字に付ける。印の後ろの語の続きにも
                     // 空けない（印で区切れるので、そこの字には `joined` が付いていない）。
                     let hyphen = matches!(line.items[i], Item::Hyphen { .. })
                         || (!line.inter_character && continues_hyphenated_word(&line.items, i));
                     let joined = line.items[i].joined()
                         && (!line.inter_character || splits_spaced_script(line, i));
-                    if !prev_open && !this_head && !indent && !joined && !hyphen {
+                    let mark = line.items[i].attaches_to(&line.items[i - 1]);
+                    if !prev_open && !this_head && !indent && !joined && !hyphen && !mark {
                         allowed.push(i);
                     }
                 }
@@ -7494,8 +7586,11 @@ fn continues_hyphenated_word(items: &[Item], i: usize) -> bool {
 
 /// 項目 `i` の直前の空きが、分かち書きする文字の字の隣になるか。
 fn splits_spaced_script(line: &Line, i: usize) -> bool {
-    line.items[i - 1]
-        .last_glyph()
+    line.items[..i]
+        .iter()
+        .rev()
+        .find(|item| !item.is_unseen())
+        .and_then(Item::last_glyph)
         .into_iter()
         .chain(line.items[i].first_glyph())
         .any(|g| word_joins::in_spaced_script(g.ch))
@@ -7569,6 +7664,28 @@ fn ruby_step(span: f32, rt_total: f32, count: usize) -> f32 {
     }
 }
 
+/// ルビの読みの、場所を取る字形（前進幅のある字形）の数。記号は親の字に重ねるので数えない。
+fn ruby_count(rt: &[Glyph]) -> usize {
+    rt.iter().filter(|g| g.advance > 0.0).count()
+}
+
+/// 読みの字形ごとの、行の方向の位置。前進幅のある字形は `start` から `step` ごとの場所の中央に置き、
+/// 記号は直前の親の字の後ろ（ずれを測った位置）に置く。
+fn ruby_positions<'a>(rt: &'a [Glyph], start: f32, step: f32) -> impl Iterator<Item = f32> + 'a {
+    let mut slot = start;
+    let mut after = start;
+    rt.iter().map(move |g| {
+        if g.advance > 0.0 {
+            let at = slot + (step - g.advance) / 2.0;
+            slot += step;
+            after = at + g.advance;
+            at
+        } else {
+            after
+        }
+    })
+}
+
 /// Space added before and after a ruby base whose reading is longer
 /// than the base. The excess splits evenly on both sides; the part of
 /// each half that fits in `hang` (the neighbouring kana or
@@ -7616,8 +7733,8 @@ fn settle_ruby_hang(items: &mut [Item]) {
             _ => 0.0,
         };
         let hang = [
-            room(i.checked_sub(1).and_then(|j| items.get(j))),
-            room(items.get(i + 1)),
+            room(items[..i].iter().rev().find(|item| !item.is_unseen())),
+            room(items[i + 1..].iter().find(|item| !item.is_unseen())),
         ];
         if let Item::Ruby { hang: slot, .. } = &mut items[i] {
             *slot = hang;
@@ -8005,17 +8122,16 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: f
                     ));
                     by += g.advance;
                 }
-                let n = rt.len().max(1) as f32;
-                let step = ruby_step(span, rt_total, rt.len());
-                let start_y = y + (span - step * n) / 2.0;
+                let count = ruby_count(rt);
+                let step = ruby_step(span, rt_total, count);
+                let start_y = y + (span - step * count.max(1) as f32) / 2.0;
                 let rt_size = rt.first().map(|g| g.font_size).unwrap_or(0.0);
                 let rt_x = if *left {
                     x_center - base_size / 2.0 - decoration_gap(base_size) - rt_size
                 } else {
                     x_center + base_size / 2.0 + decoration_gap(base_size)
                 };
-                for (i, g) in rt.iter().enumerate() {
-                    let gy = start_y + step * i as f32 + (step - g.advance) / 2.0;
+                for (g, gy) in rt.iter().zip(ruby_positions(rt, start_y, step)) {
                     page.items.push(placement(
                         g,
                         rt_x,
@@ -8302,19 +8418,17 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, left: f32, pitch: f32, max
                     bx += g.advance;
                 }
                 let rt_size = rt.first().map(|g| g.font_size).unwrap_or(0.0);
-                let n = rt.len().max(1) as f32;
-                let step = ruby_step(span, rt_total, rt.len());
-                let mut rx = x + (span - step * n) / 2.0;
+                let count = ruby_count(rt);
+                let step = ruby_step(span, rt_total, count);
+                let start_x = x + (span - step * count.max(1) as f32) / 2.0;
                 let ry = if *left {
                     gy + base_size + decoration_gap(base_size)
                 } else {
                     gy - rt_size - decoration_gap(base_size)
                 };
-                for g in rt {
-                    let gx = rx + (step - g.advance) / 2.0;
+                for (g, gx) in rt.iter().zip(ruby_positions(rt, start_x, step)) {
                     page.items
                         .push(placement(g, gx, ry, g.advance, g.font_size, false));
-                    rx += step;
                 }
                 x += span + pad_after;
             }
@@ -13435,6 +13549,7 @@ mod glyph_tests {
             joined,
             before_soft_hyphen: false,
             wrap: WordWrap::Normal,
+            offset: [0, 0],
             effects: None,
             z_index: 0,
         };
@@ -13474,6 +13589,7 @@ mod glyph_tests {
             joined,
             before_soft_hyphen: false,
             wrap: WordWrap::Normal,
+            offset: [0, 0],
             effects: None,
             z_index: 0,
         }

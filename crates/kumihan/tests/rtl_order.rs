@@ -282,7 +282,7 @@ fn ruby_readings_follow_their_base_words() {
 }
 
 /// 本文の順が行の順にならない本と幅と、その行の数。`br` などの強制の改行と行ごとの並べ直しが直ったら消す。
-const KNOWN_LOGICAL: &[(&str, f32, usize)] = &[("rtl-nested", 180.0, 1), ("rtl-breaks", 180.0, 2)];
+const KNOWN_LOGICAL: &[(&str, f32, usize)] = &[("rtl-breaks", 180.0, 2)];
 
 /// 行の字は、上の行から順に読むと本文の順になる。
 #[test]
@@ -496,20 +496,20 @@ fn expected_orders_follow_the_paragraph_directions() {
 
 /// 折り返した行の並びが今は違う本と幅と、その行の数。行ごとの並べ直しが直ったら消す。
 const KNOWN_REORDER: &[(&str, f32, usize)] = &[
-    ("rtl-arabic", 360.0, 17),
-    ("rtl-arabic", 180.0, 38),
-    ("rtl-hebrew", 360.0, 9),
-    ("rtl-hebrew", 180.0, 18),
-    ("rtl-mixed", 360.0, 8),
-    ("rtl-mixed", 180.0, 18),
-    ("rtl-numbers-latin", 360.0, 9),
-    ("rtl-numbers-latin", 180.0, 16),
-    ("rtl-brackets", 360.0, 7),
-    ("rtl-brackets", 180.0, 16),
-    ("rtl-wrap", 360.0, 89),
-    ("rtl-wrap", 180.0, 226),
+    ("rtl-arabic", 360.0, 11),
+    ("rtl-arabic", 180.0, 23),
+    ("rtl-hebrew", 360.0, 8),
+    ("rtl-hebrew", 180.0, 16),
+    ("rtl-mixed", 360.0, 6),
+    ("rtl-mixed", 180.0, 14),
+    ("rtl-numbers-latin", 360.0, 8),
+    ("rtl-numbers-latin", 180.0, 15),
+    ("rtl-brackets", 360.0, 6),
+    ("rtl-brackets", 180.0, 15),
+    ("rtl-wrap", 360.0, 72),
+    ("rtl-wrap", 180.0, 179),
     ("rtl-marks", 360.0, 2),
-    ("rtl-marks", 180.0, 4),
+    ("rtl-marks", 180.0, 2),
     ("rtl-hyphenated", 360.0, 1),
     ("rtl-hyphenated", 180.0, 3),
     ("rtl-latin-dir", 360.0, 1),
@@ -518,8 +518,8 @@ const KNOWN_REORDER: &[(&str, f32, usize)] = &[
     ("rtl-no-dir", 180.0, 2),
     ("rtl-align", 360.0, 15),
     ("rtl-align", 180.0, 38),
-    ("rtl-nested", 360.0, 8),
-    ("rtl-nested", 180.0, 16),
+    ("rtl-nested", 360.0, 7),
+    ("rtl-nested", 180.0, 15),
     ("rtl-nested-wrap", 360.0, 5),
     ("rtl-nested-wrap", 180.0, 5),
     ("rtl-breaks", 360.0, 10),
@@ -563,12 +563,7 @@ fn wrapped_lines_are_reordered_line_by_line() {
 }
 
 /// 語の途中で折り返す本と幅と、その行の数。どれも、切れ目の無い並びが行より長く、字の境で切った行。
-const KNOWN_SPLIT_WORDS: &[(&str, f32, usize)] = &[
-    ("rtl-arabic", 180.0, 1),
-    ("rtl-hebrew", 180.0, 1),
-    ("rtl-brackets", 180.0, 1),
-    ("rtl-marks", 180.0, 1),
-];
+const KNOWN_SPLIT_WORDS: &[(&str, f32, usize)] = &[("rtl-brackets", 180.0, 1)];
 
 /// 右から左の字の語は、切れ目（空白かハイフンの後）でだけ折り返す。
 #[test]
@@ -602,24 +597,10 @@ fn right_to_left_words_wrap_only_between_words() {
     assert_eq!(found, KNOWN_SPLIT_WORDS);
 }
 
-/// 記号の字形に送りがある本と、その字形の数。記号の送りを無くす対応が入ったら消す。
-const KNOWN_MARK_ADVANCE: &[(&str, usize)] = &[
-    ("rtl-arabic", 83),
-    ("rtl-hebrew", 10),
-    ("rtl-mixed", 23),
-    ("rtl-numbers-latin", 7),
-    ("rtl-brackets", 6),
-    ("rtl-nested", 1),
-    ("rtl-wrap", 248),
-    ("rtl-in-vertical-japanese", 1),
-    ("rtl-marks", 11),
-    ("rtl-progression-ar", 2),
-];
-
 /// 記号（母音記号、2 つの字形で描く字の 2 つ目）は送りを持たない。
 #[test]
 fn marks_take_no_advance() {
-    let mut found = Vec::new();
+    let mut found: Vec<(&str, usize)> = Vec::new();
     for book in books() {
         let laid = lay(book.name, WIDE, mode(book.name));
         let spaced = laid
@@ -645,7 +626,7 @@ fn marks_take_no_advance() {
             found.push((book.name, spaced));
         }
     }
-    assert_eq!(found, KNOWN_MARK_ADVANCE);
+    assert_eq!(found, []);
 }
 
 /// 本文の `at` 番目の字を描く字形の番号。

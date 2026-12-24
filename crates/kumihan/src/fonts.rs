@@ -100,7 +100,7 @@ impl fmt::Debug for FontId {
 /// `bits()` can be stored and compared (`FAKE_ITALIC` is 1,
 /// `DISABLE_HINTING` is 2, `PIXEL_FONT` is 4).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct GlyphFlags(u32);
+pub struct GlyphFlags(u8);
 
 impl GlyphFlags {
     /// When the font has no italic, slant the glyph by 14 degrees.
@@ -111,7 +111,8 @@ impl GlyphFlags {
     pub const PIXEL_FONT: Self = Self(4);
     /// まとまりの 2 つ目より後の字形（位置はまとまりの終わりで、長さ 0）。クレートの中だけで使い、
     /// `GlyphPlacement::flags` は落とす。表示項目の大きさを変えないために、ここに置く。
-    const CONTINUES_CLUSTER: Self = Self(1 << 31);
+    /// 印は 1 バイトに収める（`Glyph` と `GlyphPlacement` の大きさに効く）。
+    const CONTINUES_CLUSTER: Self = Self(1 << 6);
 
     pub(crate) fn set_continues_cluster(&mut self) {
         self.0 |= Self::CONTINUES_CLUSTER.0;
@@ -128,12 +129,12 @@ impl GlyphFlags {
 
     /// The flags as an integer.
     pub const fn bits(self) -> u32 {
-        self.0
+        self.0 as u32
     }
 
     /// From an integer. Bits of unknown flags are dropped.
     pub const fn from_bits_truncate(bits: u32) -> Self {
-        Self(bits & 7)
+        Self((bits & 7) as u8)
     }
 
     /// Whether every flag of `other` is set.
@@ -2470,7 +2471,7 @@ mod tests {
             let (engine, glyph) = test_font_glyph(font, family, 'A');
             let mut g = glyph.clone();
             g.font_size = size;
-            g.flags = flags;
+            g.draw = crate::GlyphPlacement::draw_bits(flags, g.rotate_cw());
             let image = engine
                 .fonts()
                 .glyph_image(&g, 1.0)
@@ -2767,7 +2768,7 @@ mod tests {
             let (engine, glyph) = test_font_glyph(CFF_FONT, "HayateTestCff", 'A');
             let mut g = glyph.clone();
             g.font_size = 17.0;
-            g.flags = flags;
+            g.draw = crate::GlyphPlacement::draw_bits(flags, g.rotate_cw());
             let image = engine
                 .fonts()
                 .glyph_image(&g, 1.0)
