@@ -224,17 +224,19 @@ fn epub_info<R: Read + std::io::Seek>(
         spine_toc,
         cover_id,
         fixed_layout,
-        vertical,
+        rtl_spine,
         page_progression,
         ..
     } = parse_package(&opf)?;
     let css = read_manifest_css(zip, &opf_path, &manifest)?;
+    let vertical =
+        crate::direction::is_vertical(css.vertical, rtl_spine, metadata.language.as_deref());
     let mut info = BookInfo {
         title,
         metadata,
         fixed_layout,
         rtl: page_progression == PageProgressionDirection::Rtl,
-        vertical: vertical || css.vertical,
+        vertical,
         entry_count,
         ..Default::default()
     };
@@ -802,6 +804,96 @@ mod tests {
     /// A `.zip` is classified once, for both openings. A `.zip` that holds an
     /// EPUB is an EPUB; a `.zip` of Aozora text is neither an EPUB nor a comic,
     /// so the lazy opening refuses it instead of listing it as comic pages.
+    /// A right-to-left spine without vertical CSS makes a book horizontal
+    /// only when its language is written right to left.
+    #[test]
+    fn a_right_to_left_spine_is_vertical_unless_the_language_is_right_to_left() {
+        for (i, (language, css, vertical)) in [
+            (Some("ar"), "", false),
+            (Some("he-IL"), "", false),
+            (Some("ar-Latn"), "", true),
+            (Some("ja"), "", true),
+            (None, "", true),
+            (Some("ar"), "body { writing-mode: vertical-rl; }", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let language = language
+                .map(|tag| format!("<dc:language>{tag}</dc:language>"))
+                .unwrap_or_default();
+            let opf = opf_with(
+                "3.0",
+                &format!("<dc:title>向き</dc:title>{language}"),
+                r#"<item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>
+<item id="css" href="style.css" media-type="text/css"/>"#,
+                r#"<spine page-progression-direction="rtl"><itemref idref="a"/></spine>"#,
+            );
+            let path = package_book(&format!("direction-{i}.epub"), &opf, &[("style.css", css)]);
+            let book = crate::open(&path).unwrap();
+            let info = open_book_info(&path).unwrap();
+            assert_eq!(book.vertical, vertical, "{i}");
+            assert_eq!(info.vertical, vertical, "{i}");
+            assert!(info.rtl, "{i}");
+            assert!(book.page_progression.is_rtl(), "{i}");
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// A horizontal book that turns its pages from right to left opens its
+    /// spreads from the right, and its pages still follow the text.
+    #[test]
+    fn a_horizontal_right_to_left_book_is_spread_from_the_right() {
+        use crate::reading::{spread_layout, SpreadDirection, SpreadOptions};
+
+        let opf = opf_with(
+            "3.0",
+            "<dc:title>向き</dc:title><dc:language>ar</dc:language>",
+            r#"<item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>"#,
+            r#"<spine page-progression-direction="rtl"><itemref idref="a"/></spine>"#,
+        );
+        let path = package_book("direction-spread.epub", &opf, &[]);
+        let mut book = crate::open(&path).unwrap();
+        let _ = std::fs::remove_file(path);
+        book.chapters[0].xhtml = format!(
+            "<html><body>{}</body></html>",
+            "<p>مرحبا بالعالم العربي الجميل</p>".repeat(200)
+        );
+        assert!(!book.vertical);
+        assert_eq!(
+            crate::contents::spread_direction_for_book(&book),
+            SpreadDirection::RightToLeft
+        );
+        assert!(crate::contents::effective_page_progression(&book).is_rtl());
+        let direction = crate::contents::spread_direction_for_book(&book);
+        let pages = crate::Engine::new()
+            .session(book)
+            .unwrap()
+            .layout(&crate::LayoutSettings::default())
+            .unwrap()
+            .pages;
+        assert!(pages.len() >= 3, "{}", pages.len());
+        assert!(pages
+            .windows(2)
+            .all(|w| w[0].range().range().end <= w[1].range().range().start));
+        let spreads = spread_layout(
+            pages.len(),
+            &SpreadOptions {
+                direction,
+                ..SpreadOptions::default()
+            },
+        );
+        // 表紙は右に 1 ページ、次の見開きは右が先で左が後。
+        assert_eq!(
+            (spreads[0].right_page, spreads[0].left_page),
+            (Some(0), None)
+        );
+        assert_eq!(
+            (spreads[1].right_page, spreads[1].left_page),
+            (Some(1), Some(2))
+        );
+    }
+
     #[cfg(all(feature = "aozora", feature = "comic"))]
     #[test]
     fn a_zip_is_classified_the_same_way_for_both_openings() {

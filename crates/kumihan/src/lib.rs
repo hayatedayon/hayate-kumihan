@@ -160,6 +160,9 @@ pub mod cover;
 mod css;
 #[cfg(test)]
 mod decoration_gap_tests;
+// 使う形式の feature を外すと、呼ぶ所が無くなる。
+#[cfg_attr(not(all(feature = "epub", feature = "web")), allow(dead_code))]
+mod direction;
 pub mod display;
 #[cfg(feature = "documents")]
 mod documents;

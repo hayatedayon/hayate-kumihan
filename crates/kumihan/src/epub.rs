@@ -183,7 +183,7 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
         spine_cfi_step,
         cover_id,
         fixed_layout,
-        mut vertical,
+        rtl_spine,
         page_progression,
         rendition,
         guide_raw,
@@ -199,9 +199,8 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
     let ManifestCss {
         all: css_all,
         files: mut css_files,
-        vertical: css_vertical,
+        vertical: mut css_vertical,
     } = read_manifest_css(&mut zip, &opf_path, &manifest)?;
-    vertical |= css_vertical;
 
     // Collect font resources.
     let mut fonts: HashMap<String, Arc<Vec<u8>>> = HashMap::new();
@@ -318,9 +317,7 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
             };
             let cache_key = (scope, refs);
             if let Some(known) = joined_cache.get(&cache_key) {
-                if known.vertical {
-                    vertical = true;
-                }
+                css_vertical |= known.vertical;
                 match known.source {
                     Some(source)
                         if chapter_css_bytes.saturating_add(known.len)
@@ -384,14 +381,9 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
                     break;
                 }
             }
-            let squashed: String = joined.chars().filter(|c| !c.is_whitespace()).collect();
-            let squashed_vertical = squashed.contains("writing-mode:vertical")
-                || squashed.contains("-epub-writing-mode:vertical");
-            if squashed_vertical {
-                vertical = true;
-            }
+            let vertical_here = crate::direction::declares_vertical(&joined);
+            css_vertical |= vertical_here;
             let len = joined.len();
-            let vertical_here = squashed_vertical;
             // 章ごとの写しは章の数だけ持つので、合計が上限を超える章は持たない。
             if chapter_css_bytes.saturating_add(len) > MAX_TOTAL_CHAPTER_CSS_BYTES {
                 chapter_css.push(None);
@@ -541,6 +533,8 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
         .collect();
     content_features.sort();
     content_features.dedup();
+    let vertical =
+        crate::direction::is_vertical(css_vertical, rtl_spine, metadata.language.as_deref());
     Ok(Book {
         title,
         chapters,

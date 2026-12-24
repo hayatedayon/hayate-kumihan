@@ -64,8 +64,9 @@ pub struct BookInfo {
     pub fixed_layout: bool,
     /// Right-to-left page progression declared in the spine.
     pub rtl: bool,
-    /// Whether the book is set vertically: a right-to-left spine, or a
-    /// stylesheet in the manifest with a vertical `writing-mode`. A
+    /// Whether the book is set vertically: a right-to-left spine in a book
+    /// whose language is not written right to left, or a stylesheet in the
+    /// manifest with a vertical `writing-mode`. A
     /// stylesheet that only a chapter links to is not looked at without
     /// opening the chapter.
     pub vertical: bool,

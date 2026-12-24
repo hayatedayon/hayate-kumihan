@@ -383,6 +383,36 @@ fn webpub_book() {
     assert!(book.cover.is_some());
 }
 
+#[cfg(feature = "web")]
+#[test]
+fn a_right_to_left_webpub_follows_the_direction_rule() {
+    let dir = TestDir::new("webpub-direction");
+    for (i, (language, css, vertical)) in [
+        ("ar", "", false),
+        ("ja", "", true),
+        ("ar", "body { writing-mode: vertical-rl; }", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let webpub = dir.join(format!("{i}.webpub"));
+        let manifest = format!(
+            r#"{{"metadata":{{"title":"x","language":"{language}","readingProgression":"rtl"}},"readingOrder":[{{"href":"c1.xhtml","type":"application/xhtml+xml"}}],"resources":[{{"href":"a.css","type":"text/css"}}]}}"#
+        );
+        write_zip(
+            &webpub,
+            &[
+                ("manifest.json", manifest.as_bytes()),
+                ("c1.xhtml", b"<html><body><p>a</p></body></html>"),
+                ("a.css", css.as_bytes()),
+            ],
+        );
+        let book = open_webpub(&webpub).unwrap();
+        assert_eq!(book.vertical, vertical, "{i}");
+        assert!(book.page_progression.is_rtl(), "{i}");
+    }
+}
+
 #[cfg(feature = "markup")]
 #[test]
 fn lightweight_markup_books() {

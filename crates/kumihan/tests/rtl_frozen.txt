@@ -690,11 +690,12 @@ page vertical=false 75dfc4f67f69d0de
 ϙζϝ βτοζδ ψϙ.
 ϛνζξ
 == rtl-progression-ar 360
-page vertical=true 2733ea8f446fdeca
-њснзжзжљщжљњ
+page vertical=false e3ed6ffd5c837bb9
+њснзж зжљщжљњ
 == rtl-progression-ar 180
-page vertical=true 8ac2d7118dd7ca2e
-њснзжзжљщжљњ
+page vertical=false 4b75a3df1eceef1c
+њснзж зжљ
+щжљњ
 == rtl-progression-ja 360
 page vertical=true d4b1434887d0537f
 右から左にめくる日本語の本。
