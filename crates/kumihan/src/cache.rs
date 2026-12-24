@@ -24,7 +24,7 @@ use crate::book::Book;
 use crate::display::Page;
 use crate::fonts::FontEnvironmentKey;
 use crate::location::{BookPosition, CharOffset, PageBounds};
-use crate::{Color, LayoutSettings, NonLinear, PageSide, WritingMode};
+use crate::{Color, GenericFamily, LayoutSettings, NonLinear, PageSide, WritingMode};
 
 /// Version of the serialised form, of the keys it holds and of the pages
 /// a layout produces.
@@ -269,6 +269,7 @@ pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
         max_line_length,
         font_size,
         font_family,
+        generic_families,
         line_pitch,
         ruby_scale,
         ruby_visible,
@@ -293,6 +294,31 @@ pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
         h.f32(*v);
     }
     h.str(font_family);
+    // 名前のある並びがあるときだけ書き、前の設定の鍵は変えない。引くときと同じく前後の空白は除き、
+    // 空の名前は数えない。大文字・小文字は綴りのまま書く（綴りがちょうど同じ家族を先に引くため）。
+    for (generic, names) in generic_families {
+        let names: Vec<&str> = names
+            .iter()
+            .map(|name| name.trim())
+            .filter(|name| !name.is_empty())
+            .collect();
+        if names.is_empty() {
+            continue;
+        }
+        h.str("generic-family");
+        // 列挙の番号は保存されるので、ここで固定する。
+        h.u8(match generic {
+            GenericFamily::Serif => 0,
+            GenericFamily::SansSerif => 1,
+            GenericFamily::Monospace => 2,
+            GenericFamily::Cursive => 3,
+            GenericFamily::Fantasy => 4,
+        });
+        h.u64(names.len() as u64);
+        for name in names {
+            h.str(name);
+        }
+    }
     h.option(*line_pitch, KeyWriter::f32);
     // 列挙の番号は保存されるので、並び順に頼らず、ここで固定する。
     h.option(*writing_mode, |h, mode| {
@@ -852,6 +878,42 @@ mod tests {
             book("<html><body><p lang=\"ko\">字</p></body></html>"),
             book("<html><body><p lang=\"ja\">字</p></body></html>")
         );
+    }
+
+    /// Names of the generic families are in the key as they are looked up (surrounding blanks
+    /// removed, letter case kept); empty lists and blank names are not in it.
+    #[test]
+    fn the_generic_families_are_in_the_key_when_they_have_a_name() {
+        use crate::GenericFamily::{Monospace, Serif};
+        let key = |families: &[(crate::GenericFamily, &[&str])]| {
+            settings_cache_key(&LayoutSettings {
+                generic_families: families
+                    .iter()
+                    .map(|(generic, names)| {
+                        (*generic, names.iter().map(|n| n.to_string()).collect())
+                    })
+                    .collect(),
+                ..LayoutSettings::default()
+            })
+        };
+        let none = settings_cache_key(&LayoutSettings::default());
+        assert_eq!(key(&[(Serif, &[])]), none);
+        assert_eq!(key(&[(Serif, &["", "  "])]), none);
+        assert_eq!(key(&[(Serif, &[" A "])]), key(&[(Serif, &["A"])]));
+        assert_ne!(key(&[(Serif, &["A"])]), key(&[(Serif, &["a"])]));
+        let mut seen = vec![none];
+        for families in [
+            &[(Serif, &["A"][..])][..],
+            &[(Serif, &["B"])],
+            &[(Serif, &["A", "B"])],
+            &[(Serif, &["B", "A"])],
+            &[(Monospace, &["A"])],
+            &[(Serif, &["A"]), (Monospace, &["B"])],
+        ] {
+            let k = key(families);
+            assert!(!seen.contains(&k), "{families:?} shares a key");
+            seen.push(k);
+        }
     }
 
     /// The five forms of Han characters give five keys, all different from each other and from

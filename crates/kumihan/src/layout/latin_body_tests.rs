@@ -43,7 +43,7 @@ fn ja_mincho(os: Os) -> &'static str {
 }
 
 /// `family` の面の中身を、`A B C a b c 0-3` と少しの漢字・かなだけの字体にする。
-fn latin_only(fs: &mut FontSystem, families: &[&str]) {
+pub(super) fn latin_only(fs: &mut FontSystem, families: &[&str]) {
     let latin: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync> =
         std::sync::Arc::new(include_bytes!("../../tests/fonts/HayateTestHinted.ttf").to_vec());
     let ids: Vec<fontdb::ID> = fs
@@ -67,7 +67,7 @@ fn latin_only(fs: &mut FontSystem, families: &[&str]) {
 }
 
 /// 3 つの OS の総称の serif と明朝を持つ一覧。本文の頭になる欧文の面（総称の serif など）は欧文だけ。
-fn latin_system(os: Os, serif: &str) -> FontSystem {
+pub(super) fn latin_system(os: Os, serif: &str) -> FontSystem {
     let mut added: Vec<(&str, u16)> = vec![(serif, 400)];
     if os == Os::Windows {
         added.push(("MingLiU_HKSCS", 400));
@@ -78,7 +78,7 @@ fn latin_system(os: Os, serif: &str) -> FontSystem {
     fs
 }
 
-fn in_language(language: &str, body: &str) -> Book {
+pub(super) fn in_language(language: &str, body: &str) -> Book {
     let mut book = book_of(&format!("<html><body>{body}</body></html>"));
     book.metadata.language = Some(language.into());
     book
@@ -439,7 +439,14 @@ fn svg_of_a_latin_book_copies_the_generic_serif() {
     const LATIN: &str = "HayateTestHebrew";
     const FALLBACK: &str = "HayateTestSerif";
     for (os, serif) in OSES {
-        for setting in ["serif", "Nosuch", ""] {
+        for setting in [
+            "serif",
+            "Nosuch",
+            "",
+            "cursive",
+            "fantasy",
+            "Nosuch, cursive",
+        ] {
             let mut db = fontdb::Database::new();
             add_file(&mut db, serif, "rtl/HayateTestHebrew.ttf");
             add_file(&mut db, "MS Gothic", "HayateTestSerif.ttf");
@@ -451,7 +458,7 @@ fn svg_of_a_latin_book_copies_the_generic_serif() {
             let body = shaper.svg_body();
             assert_eq!(body, Some((serif.to_string(), false)), "{os:?} {setting:?}");
             let wanted: std::collections::HashSet<String> =
-                super::svg_setting_families(setting, shaper.svg_serif()).collect();
+                super::svg_setting_families(setting, shaper.svg_serif(), false).collect();
             let svg = super::svg::build_svg_font_db(
                 shaper.fs,
                 &[],
@@ -464,6 +471,7 @@ fn svg_of_a_latin_book_copies_the_generic_serif() {
                         covers_cjk: *covers_cjk,
                     }),
                 None,
+                &Default::default(),
             );
             let mut copied: Vec<String> =
                 svg.faces().map(|face| face.families[0].0.clone()).collect();

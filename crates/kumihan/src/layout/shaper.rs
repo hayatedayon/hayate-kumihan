@@ -7,10 +7,13 @@ use super::{
 };
 use crate::display::DisplayEffects;
 use crate::fonts::FontSystem;
-use crate::FontAlias;
+use crate::{FontAlias, GenericFamily};
 use fontdb::{Family, Stretch, Style, Weight};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+
+/// アプリが選んで入っていた総称の家族の名前（`GenericFamily` の順）。選んでいなければ `None`。
+pub(super) type ChosenGenerics = [Option<String>; GenericFamily::ALL.len()];
 
 /// 字体が持つ太さと、可変の字体の `wght` 軸の範囲。
 type BookWeight = (u16, Option<(u16, u16)>);
@@ -21,6 +24,8 @@ pub(super) struct Shaper<'a> {
     installed: HashMap<String, Option<String>>,
     /// 設定の `font_family`。
     body_setting: String,
+    /// アプリが選んだ総称の家族（`GenericFamily` の順）。入っている名前だけを持つ。
+    generics: ChosenGenerics,
     /// `body_setting` と地域から決めた本文の家族。最初に使うときに決める。
     body: Option<FamilyChoice>,
     /// 欧文の本か（`latin_book`）。
@@ -51,6 +56,7 @@ impl<'a> Shaper<'a> {
             fs,
             installed: HashMap::new(),
             body_setting: String::new(),
+            generics: ChosenGenerics::default(),
             body: None,
             latin: false,
             setting_mincho: None,
@@ -123,6 +129,61 @@ impl<'a> Shaper<'a> {
         self.body = None;
         self.setting_mincho = None;
         self
+    }
+
+    /// 設定の `generic_families` を渡す。総称ごとに、並びの入っている最初の家族にする。
+    pub(super) fn with_generic_families(
+        mut self,
+        chosen: &BTreeMap<GenericFamily, Vec<String>>,
+    ) -> Self {
+        for (slot, generic) in GenericFamily::ALL.into_iter().enumerate() {
+            let found = chosen
+                .get(&generic)
+                .into_iter()
+                .flatten()
+                .map(|name| name.trim())
+                .filter(|name| !name.is_empty())
+                .find_map(|name| self.installed_name(name).map(str::to_string));
+            self.generics[slot] = found;
+        }
+        self.body = None;
+        self.setting_mincho = None;
+        self
+    }
+
+    /// アプリが `generic` の家族を選び、それが入っているか。
+    pub(super) fn chose_generic(&self, generic: GenericFamily) -> bool {
+        self.generics[generic as usize].is_some()
+    }
+
+    pub(super) fn chosen_generics(&self) -> &ChosenGenerics {
+        &self.generics
+    }
+
+    /// 総称の行き先の家族の名前。アプリが選んだものか、無ければ字体の一覧の総称の名前。
+    fn generic_name(&self, generic: GenericFamily, default: Family<'_>) -> String {
+        match &self.generics[generic as usize] {
+            Some(name) => name.clone(),
+            None => self.fs.db().family_name(&default).to_string(),
+        }
+    }
+
+    /// 総称の家族を、アプリが選んだ名前にする。選んでいない `cursive` と `fantasy` は総称の serif。
+    fn generic_choice(&self, chosen: FamilyChoice) -> FamilyChoice {
+        let (generic, default) = match chosen {
+            FamilyChoice::Serif => (GenericFamily::Serif, FamilyChoice::Serif),
+            FamilyChoice::SansSerif => (GenericFamily::SansSerif, FamilyChoice::SansSerif),
+            FamilyChoice::Cursive => (GenericFamily::Cursive, FamilyChoice::Serif),
+            FamilyChoice::Fantasy => (GenericFamily::Fantasy, FamilyChoice::Serif),
+            other => return other,
+        };
+        match &self.generics[generic as usize] {
+            Some(name) => FamilyChoice::Name(name.clone()),
+            None if matches!(generic, GenericFamily::Cursive | GenericFamily::Fantasy) => {
+                self.generic_choice(FamilyChoice::Serif)
+            }
+            None => default,
+        }
     }
 
     /// 欧文の本かを渡す。
@@ -209,7 +270,8 @@ impl<'a> Shaper<'a> {
                 SettingFamily::Serif => break,
                 SettingFamily::SansSerif => return FamilyChoice::SansSerif,
                 SettingFamily::Monospace => return FamilyChoice::Monospace,
-                SettingFamily::CursiveOrFantasy => return FamilyChoice::Serif,
+                SettingFamily::Cursive => return FamilyChoice::Cursive,
+                SettingFamily::Fantasy => return FamilyChoice::Fantasy,
             }
         }
         if self.latin && self.installed_generic_serif().is_some() {
@@ -221,7 +283,7 @@ impl<'a> Shaper<'a> {
 
     /// 総称の serif の家族の名前。その家族が入っていなければ `None`。
     pub(super) fn installed_generic_serif(&mut self) -> Option<String> {
-        let name = self.fs.db().family_name(&Family::Serif).to_string();
+        let name = self.generic_name(GenericFamily::Serif, Family::Serif);
         self.is_installed(&name).then_some(name)
     }
 
@@ -246,7 +308,8 @@ impl<'a> Shaper<'a> {
             SettingFamily::Serif => Some(true),
             SettingFamily::SansSerif
             | SettingFamily::Monospace
-            | SettingFamily::CursiveOrFantasy => Some(false),
+            | SettingFamily::Cursive
+            | SettingFamily::Fantasy => Some(false),
         });
         if let Some(wants) = generic {
             return wants;
@@ -313,10 +376,22 @@ impl<'a> Shaper<'a> {
         if let Some(mincho) = self.body_mincho() {
             return Some((mincho.to_string(), true));
         }
-        if !self.latin || !matches!(self.body_family(), FamilyChoice::Serif) {
+        if !self.latin {
             return None;
         }
-        self.installed_generic_serif().map(|name| (name, false))
+        let body = self.body_family();
+        if !matches!(
+            body,
+            FamilyChoice::Serif | FamilyChoice::Cursive | FamilyChoice::Fantasy
+        ) {
+            return None;
+        }
+        // `cursive` と `fantasy` の本文は、アプリが選んだ家族、選んでいなければ総称の serif。
+        match self.generic_choice(body) {
+            FamilyChoice::Serif => self.installed_generic_serif().map(|name| (name, false)),
+            FamilyChoice::Name(name) => Some((name, false)),
+            _ => None,
+        }
     }
 
     /// `font-family` の先頭から見て、使える最初の字体か総称。先頭の字体が無いときは、
@@ -337,7 +412,7 @@ impl<'a> Shaper<'a> {
                 Some(found) => FamilyChoice::Name(found.to_string()),
                 None => FamilyChoice::Name(name),
             },
-            other => other,
+            other => self.generic_choice(other),
         };
         if self.has_other_fonts || self.own.is_empty() {
             return chosen;
@@ -479,7 +554,7 @@ impl Shaper<'_> {
         // 等幅の道は、家族の名前でなく旗で決める。家族は、解いた総称の名前で渡す。
         let monospace = matches!(chosen, FamilyChoice::Monospace);
         let monospace_name =
-            monospace.then(|| self.fs.db().family_name(&Family::Monospace).to_string());
+            monospace.then(|| self.generic_name(GenericFamily::Monospace, Family::Monospace));
         let family = match (&family_name, &chosen) {
             (Some(name), _) => Family::Name(name),
             (None, FamilyChoice::Serif) => Family::Serif,
@@ -488,7 +563,14 @@ impl Shaper<'_> {
                 Family::Name(monospace_name.as_deref().unwrap_or_default())
             }
             // 名前と本の字体には `family_name` があり、本文の家族は `usable_family` が解いている。
-            (None, FamilyChoice::Name(_) | FamilyChoice::Book { .. } | FamilyChoice::Body) => {
+            (
+                None,
+                FamilyChoice::Name(_)
+                | FamilyChoice::Book { .. }
+                | FamilyChoice::Body
+                | FamilyChoice::Cursive
+                | FamilyChoice::Fantasy,
+            ) => {
                 debug_assert!(false, "解いていない家族");
                 Family::Serif
             }

@@ -334,6 +334,7 @@ use {
     text_decode::decode_text_bytes,
 };
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Writing direction. `None` in [`LayoutSettings`] follows the book.
@@ -381,6 +382,45 @@ pub enum ScrollMode {
     /// even vertical writing scrolls vertically. Each band is
     /// one normal page; the seam between bands is a page break.
     Stacked,
+}
+
+/// The generic families of CSS whose fonts
+/// [`LayoutSettings::generic_families`] chooses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum GenericFamily {
+    /// `serif`. It is the generic serif family, which is not the Mincho of the
+    /// body text of Japanese, Chinese and Korean books (see
+    /// [`LayoutSettings::generic_families`]).
+    Serif,
+    /// `sans-serif`.
+    SansSerif,
+    /// `monospace`.
+    Monospace,
+    /// `cursive`.
+    Cursive,
+    /// `fantasy`.
+    Fantasy,
+}
+
+// `generics[generic as usize]` は `ALL` の並びが列挙の並びと同じことに頼る。
+const _: () = {
+    let mut i = 0;
+    while i < GenericFamily::ALL.len() {
+        assert!(GenericFamily::ALL[i] as usize == i);
+        i += 1;
+    }
+};
+
+impl GenericFamily {
+    /// All of them, in the order of the variants.
+    pub(crate) const ALL: [GenericFamily; 5] = [
+        GenericFamily::Serif,
+        GenericFamily::SansSerif,
+        GenericFamily::Monospace,
+        GenericFamily::Cursive,
+        GenericFamily::Fantasy,
+    ];
 }
 
 /// Layout parameters.
@@ -457,6 +497,7 @@ pub struct LayoutSettings {
     /// what they mean in a style sheet. Which
     /// installed family a generic family stands for is chosen by the engine for each operating
     /// system, and chosen again when a font is loaded into the engine.
+    /// [`generic_families`](LayoutSettings::generic_families) lets the application choose it.
     ///
     /// When no name of the list is installed, the engine uses the first installed Mincho family of
     /// its list for the operating system and for the region of the Han characters: the language of
@@ -514,6 +555,56 @@ pub struct LayoutSettings {
     /// every other installed face, and that last search does not look at the language: a Han character
     /// may then be drawn in the form of another region.
     pub font_family: String,
+    /// Fonts for the generic families of CSS, chosen by the application.
+    ///
+    /// For each generic family, the first name of its list that is installed
+    /// (system fonts and fonts loaded into the engine; letter case is ignored;
+    /// fonts embedded in a book do not count) is used. A generic family that is
+    /// not in the map, an empty list, and a list with no installed name stay as
+    /// without this setting: `serif`, `sans-serif` and `monospace` are the
+    /// default of the operating system, `cursive` and `fantasy` in the text of
+    /// a book are the generic serif family, and in SVG images the default of
+    /// the operating system. A name that is not installed is not an error, so
+    /// one list can name the fonts of several operating systems.
+    ///
+    /// Each entry is one family name, not a CSS list: `"Meiryo"`, not
+    /// `"'Yu Gothic', Meiryo"`. Blanks around a name are ignored, and a blank
+    /// name is skipped. A name with a comma, or wrapped in quotes, is an error
+    /// of [`validate`](LayoutSettings::validate).
+    ///
+    /// The setting belongs to one layout: sessions of one [`Engine`] can use
+    /// different values at the same time. Characters the chosen family does not
+    /// have are drawn with the fallback fonts, as for any family.
+    ///
+    /// **`serif` here is not the body font of Japanese, Chinese and Korean
+    /// books.** Those are drawn with the Mincho family that
+    /// [`font_family`](LayoutSettings::font_family) describes, and
+    /// [`GenericFamily::Serif`] does not change it; name a Mincho family in
+    /// `font_family` for that. [`GenericFamily::SansSerif`] and
+    /// [`GenericFamily::Monospace`] apply to books of every language.
+    /// [`GenericFamily::Serif`] is used where the generic serif family
+    /// itself is used:
+    ///
+    /// - the body text of a Latin book (see `font_family`) with `font_family`
+    ///   `serif` (the default), and `serif` in the style sheet of such a book;
+    /// - `cursive` and `fantasy` in the text of a book, unless their own
+    ///   family is chosen;
+    /// - `serif` written in an SVG image, and, in a Latin book whose body is the
+    ///   generic serif family, SVG text that names no family.
+    ///
+    /// A list may hold up to 32 names, each of at most 1,024 bytes. The map is
+    /// part of the cache key when it has a name in it
+    /// ([`cache::settings_cache_key`]).
+    ///
+    /// ```
+    /// use hayate_kumihan::{GenericFamily, LayoutSettings};
+    /// let mut settings = LayoutSettings::default();
+    /// settings.generic_families.insert(
+    ///     GenericFamily::Monospace,
+    ///     vec!["BIZ UDGothic".into(), "Consolas".into()],
+    /// );
+    /// ```
+    pub generic_families: BTreeMap<GenericFamily, Vec<String>>,
     /// Column pitch (vertical) / line height (horizontal).
     /// `None` derives it from CSS `line-height` or a default ratio.
     pub line_pitch: Option<f32>,
@@ -749,6 +840,7 @@ impl Default for LayoutSettings {
             max_line_length: None,
             font_size: 21.0,
             font_family: "serif".to_string(),
+            generic_families: BTreeMap::new(),
             line_pitch: None,
             ruby_scale: 0.5,
             ruby_visible: true,
@@ -770,6 +862,9 @@ const MAX_PAGE_SIDE: f32 = 16384.0;
 const MIN_FONT_SIZE: f32 = 4.0;
 const MAX_FONT_FAMILY_BYTES: usize = 1024;
 const MAX_LANGUAGE_BYTES: usize = 1024;
+/// 総称ごとの名前の数の上限（複数の OS の字体を 1 つの並びに書ける数）と、名前の長さの上限。
+const MAX_GENERIC_NAMES: usize = 32;
+const MAX_GENERIC_NAME_BYTES: usize = 1024;
 
 fn invalid_setting(field: &'static str, rule: &'static str) -> Error {
     Error::new(ErrorKind::InvalidInput, format!("{field} {rule}"))
@@ -785,8 +880,10 @@ impl LayoutSettings {
     /// A value that is not a number (NaN) or is infinite is an
     /// [`ErrorKind::InvalidInput`] error, as is a size that is zero or
     /// negative (`page_width`, `page_height`, `font_size`, `ruby_scale`,
-    /// `line_pitch`, `max_line_length`), a negative margin, and a
-    /// `font_family` or `default_language` longer than 1,024 bytes.
+    /// `line_pitch`, `max_line_length`), a negative margin, a
+    /// `font_family` or `default_language` longer than 1,024 bytes, and a list
+    /// in `generic_families` with more than 32 names, a name longer than 1,024
+    /// bytes, a name with a comma, or a name wrapped in quotes.
     ///
     /// # Ranges
     ///
@@ -831,6 +928,7 @@ impl LayoutSettings {
             max_line_length,
             font_size,
             font_family,
+            generic_families,
             line_pitch,
             ruby_scale,
             ruby_visible: _,
@@ -884,6 +982,27 @@ impl LayoutSettings {
             return Err(invalid_setting(
                 "font_family",
                 "must be at most 1,024 bytes long",
+            ));
+        }
+        if generic_families.values().any(|names| {
+            names.len() > MAX_GENERIC_NAMES
+                || names.iter().any(|name| name.len() > MAX_GENERIC_NAME_BYTES)
+        }) {
+            return Err(invalid_setting(
+                "generic_families",
+                "must have at most 32 names of at most 1,024 bytes each for a generic family",
+            ));
+        }
+        if generic_families.values().flatten().any(|name| {
+            let name = name.trim();
+            name.contains(',')
+                || ['"', '\'']
+                    .iter()
+                    .any(|&q| name.len() > 1 && name.starts_with(q) && name.ends_with(q))
+        }) {
+            return Err(invalid_setting(
+                "generic_families",
+                "takes one family name per entry, without commas or surrounding quotes",
             ));
         }
         if default_language
