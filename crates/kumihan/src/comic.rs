@@ -278,8 +278,8 @@ pub(crate) fn comic_entry_wanted(name: &str) -> bool {
 /// pre-paginated EPUB. The same entry/size caps as EPUB apply.
 /// `ComicInfo.xml`, when present, supplies title and reading
 /// direction; the first page is the cover.
-pub(crate) fn open_cbz(path: &Path) -> Result<Book> {
-    open_cbz_reader(std::fs::File::open(path)?, path)
+pub(crate) fn open_cbz(path: &Path, max_image_bytes: usize) -> Result<Book> {
+    open_cbz_reader(std::fs::File::open(path)?, path, max_image_bytes)
 }
 
 /// [`open_cbz`] for any archive that can be read and sought. `path` only
@@ -287,6 +287,7 @@ pub(crate) fn open_cbz(path: &Path) -> Result<Book> {
 pub(crate) fn open_cbz_reader<R: std::io::Read + std::io::Seek>(
     source: R,
     path: &Path,
+    max_image_bytes: usize,
 ) -> Result<Book> {
     let mut zip = zip::ZipArchive::new(source).map_err(Error::zip)?;
     if zip.len() > MAX_ZIP_ENTRIES {
@@ -314,7 +315,7 @@ pub(crate) fn open_cbz_reader<R: std::io::Read + std::io::Seek>(
             if entry.size() <= MAX_RESOURCE_BYTES {
                 declared_total = declared_total.saturating_add(entry.size());
             }
-            if declared_total > MAX_TOTAL_IMAGE_BYTES as u64 {
+            if declared_total > max_image_bytes as u64 {
                 return Err(Error::limit_exceeded("total image bytes"));
             }
             names.push(name);
@@ -327,7 +328,7 @@ pub(crate) fn open_cbz_reader<R: std::io::Read + std::io::Seek>(
     for name in names {
         if let Some(bytes) = read_resource(&mut zip, &name) {
             total = total.saturating_add(bytes.len());
-            if total > MAX_TOTAL_IMAGE_BYTES {
+            if total > max_image_bytes {
                 return Err(Error::limit_exceeded("total image bytes"));
             }
             entries.push((name, bytes));

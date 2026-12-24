@@ -365,7 +365,8 @@ pub struct PublicationRendition {
     pub selected: bool,
 }
 
-/// Options for opening a book, mainly rendition selection.
+/// Options for opening a book and for reading its facts: which rendition to
+/// open, limits on what a book may hold and how large a cover to read.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct OpenOptions {
@@ -396,9 +397,157 @@ pub struct OpenOptions {
     /// fixed limit. It does not apply to the other formats, which have limits
     /// of their own.
     pub max_text_bytes: Option<u64>,
+    /// The largest number of bytes the images of a book may hold in all. A book
+    /// with more is refused with
+    /// [`LimitExceeded`](crate::ErrorKind::LimitExceeded).
+    ///
+    /// Like the other limits below, `None` (the default) keeps the fixed limit
+    /// of the format, and a value can lower it but never raise it.
+    pub max_total_image_bytes: Option<u64>,
+    /// The largest number of chapters, or of pages of a comic.
+    pub max_chapters: Option<usize>,
+    /// The largest number of bytes the chapter documents may hold in all.
+    pub max_total_chapter_bytes: Option<u64>,
+    /// The largest number of bytes the fonts embedded in a book may hold in all.
+    pub max_total_font_bytes: Option<u64>,
+    /// The largest cover image [`open_info`](OpenOptions::open_info) reads, at
+    /// most 16 MiB, which is what `None` (the default) keeps. A larger cover is
+    /// still named in the facts, with its media type but without its bytes and
+    /// size, and 0 reads the bytes of no cover.
+    pub max_cover_bytes: Option<u64>,
+}
+
+/// The limit a caller asked for, when it is lower than the fixed one.
+fn lowered(asked: Option<u64>, fixed: usize) -> usize {
+    asked.map_or(fixed, |asked| {
+        usize::try_from(asked).map_or(fixed, |asked| asked.min(fixed))
+    })
 }
 
 impl OpenOptions {
+    /// Set [`rendition_index`](OpenOptions::rendition_index).
+    #[must_use]
+    pub fn with_rendition_index(mut self, index: Option<usize>) -> Self {
+        self.rendition_index = index;
+        self
+    }
+
+    /// Set [`prefer_layout`](OpenOptions::prefer_layout).
+    #[must_use]
+    pub fn with_prefer_layout(mut self, layout: Option<String>) -> Self {
+        self.prefer_layout = layout;
+        self
+    }
+
+    /// Set [`prefer_language`](OpenOptions::prefer_language).
+    #[must_use]
+    pub fn with_prefer_language(mut self, language: Option<String>) -> Self {
+        self.prefer_language = language;
+        self
+    }
+
+    /// Set [`prefer_access_mode`](OpenOptions::prefer_access_mode).
+    #[must_use]
+    pub fn with_prefer_access_mode(mut self, mode: Option<String>) -> Self {
+        self.prefer_access_mode = mode;
+        self
+    }
+
+    /// Set [`viewport`](OpenOptions::viewport).
+    #[must_use]
+    pub fn with_viewport(mut self, viewport: Option<(f32, f32)>) -> Self {
+        self.viewport = viewport;
+        self
+    }
+
+    /// Set [`max_text_bytes`](OpenOptions::max_text_bytes).
+    #[must_use]
+    pub fn with_max_text_bytes(mut self, bytes: Option<u64>) -> Self {
+        self.max_text_bytes = bytes;
+        self
+    }
+
+    /// Set [`max_total_image_bytes`](OpenOptions::max_total_image_bytes).
+    #[must_use]
+    pub fn with_max_total_image_bytes(mut self, bytes: Option<u64>) -> Self {
+        self.max_total_image_bytes = bytes;
+        self
+    }
+
+    /// Set [`max_chapters`](OpenOptions::max_chapters).
+    #[must_use]
+    pub fn with_max_chapters(mut self, chapters: Option<usize>) -> Self {
+        self.max_chapters = chapters;
+        self
+    }
+
+    /// Set [`max_total_chapter_bytes`](OpenOptions::max_total_chapter_bytes).
+    #[must_use]
+    pub fn with_max_total_chapter_bytes(mut self, bytes: Option<u64>) -> Self {
+        self.max_total_chapter_bytes = bytes;
+        self
+    }
+
+    /// Set [`max_total_font_bytes`](OpenOptions::max_total_font_bytes).
+    #[must_use]
+    pub fn with_max_total_font_bytes(mut self, bytes: Option<u64>) -> Self {
+        self.max_total_font_bytes = bytes;
+        self
+    }
+
+    /// Set [`max_cover_bytes`](OpenOptions::max_cover_bytes).
+    #[must_use]
+    pub fn with_max_cover_bytes(mut self, bytes: Option<u64>) -> Self {
+        self.max_cover_bytes = bytes;
+        self
+    }
+
+    pub(crate) fn chapter_limit(&self) -> usize {
+        self.max_chapters
+            .map_or(MAX_CHAPTERS, |asked| asked.min(MAX_CHAPTERS))
+    }
+
+    pub(crate) fn chapter_byte_limit(&self) -> usize {
+        lowered(self.max_total_chapter_bytes, MAX_TOTAL_CHAPTER_BYTES)
+    }
+
+    pub(crate) fn font_byte_limit(&self) -> usize {
+        lowered(self.max_total_font_bytes, MAX_TOTAL_FONT_BYTES)
+    }
+
+    pub(crate) fn image_byte_limit(&self) -> usize {
+        lowered(self.max_total_image_bytes, MAX_TOTAL_IMAGE_BYTES)
+    }
+
+    /// [`open_info`](crate::open_info) with these options: the facts of the
+    /// book at `path`, read without opening it where the format allows.
+    ///
+    /// The options choose the rendition of an EPUB that has several, and set
+    /// [`max_cover_bytes`](OpenOptions::max_cover_bytes) and
+    /// [`max_chapters`](OpenOptions::max_chapters). The limits on what a book
+    /// holds apply to the formats that are opened in full to read their facts.
+    /// The number of chapters of a MOBI, AZW3 or KFX book is not known without
+    /// reading the book, so their facts are returned without checking
+    /// `max_chapters`.
+    ///
+    /// EPUB, comic zip, MOBI, AZW3 and most KFX books are read without opening
+    /// them; the other formats, text files, PDF and documents among them, are
+    /// opened in full. To list many books, read the facts first with
+    /// `with_max_cover_bytes(Some(0))`, and read a cover when it is shown.
+    pub fn open_info(&self, path: impl AsRef<Path>) -> Result<crate::BookInfo> {
+        crate::book::guard(|| crate::info::info_of_path(path.as_ref(), self))
+    }
+
+    /// [`open_info`](OpenOptions::open_info) for a book that can be read and
+    /// sought, of the given format.
+    pub fn open_info_reader<R: std::io::Read + std::io::Seek>(
+        &self,
+        reader: R,
+        format: crate::formats::Format,
+    ) -> Result<crate::BookInfo> {
+        crate::book::guard(|| crate::info::info_of_reader(reader, format, self))
+    }
+
     /// Open a book from a file. The format is chosen by the extension of
     /// `path` ([`Format::from_path`](crate::formats::Format::from_path)); an
     /// extension that is not known is an [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported) error.

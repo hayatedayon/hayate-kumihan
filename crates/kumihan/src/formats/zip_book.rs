@@ -171,7 +171,12 @@ pub(crate) fn open_zip_book_unguarded(path: &Path) -> Result<Book> {
     let file = std::io::BufReader::new(std::fs::File::open(path)?);
     let mut zip = zip::ZipArchive::new(file).map_err(Error::zip)?;
     let kind = classify_zip(&mut zip)?;
-    open_zip_kind(path, zip, kind)
+    open_zip_kind(
+        path,
+        zip,
+        kind,
+        crate::OpenOptions::default().image_byte_limit(),
+    )
 }
 
 /// Open a `.zip` held in memory, telling an EPUB from the plain-ZIP kinds the
@@ -189,9 +194,11 @@ pub(crate) fn open_zip_bytes(bytes: &[u8], options: &crate::OpenOptions) -> Resu
             Ok(crate::aozora::open_zip_text(no_title, &text, &name, zip))
         }
         #[cfg(feature = "comic")]
-        ArchiveKind::Zip(ZipKind::Comic) => {
-            crate::comic::open_cbz_reader(std::io::Cursor::new(bytes), no_title)
-        }
+        ArchiveKind::Zip(ZipKind::Comic) => crate::comic::open_cbz_reader(
+            std::io::Cursor::new(bytes),
+            no_title,
+            options.image_byte_limit(),
+        ),
         #[cfg(not(feature = "comic"))]
         ArchiveKind::Zip(ZipKind::Comic) => Err(super::stub::disabled!("comic")),
         ArchiveKind::Zip(ZipKind::ManyTexts) => Err(Error::missing("a single text in the zip")),
@@ -200,17 +207,19 @@ pub(crate) fn open_zip_bytes(bytes: &[u8], options: &crate::OpenOptions) -> Resu
 }
 
 /// Open a plain `.zip` whose kind is already known.
+#[cfg_attr(not(feature = "comic"), allow(unused_variables))] // 画像の上限は漫画の zip だけ
 pub(crate) fn open_zip_kind(
     path: &Path,
     zip: zip::ZipArchive<std::io::BufReader<std::fs::File>>,
     kind: ZipKind,
+    max_image_bytes: usize,
 ) -> Result<Book> {
     match kind {
         ZipKind::Aozora(name, bytes) | ZipKind::Text(name, bytes) => {
             Ok(crate::aozora::open_zip_text(path, &bytes, &name, zip))
         }
         #[cfg(feature = "comic")]
-        ZipKind::Comic => crate::comic::open_cbz(path),
+        ZipKind::Comic => crate::comic::open_cbz(path, max_image_bytes),
         #[cfg(not(feature = "comic"))]
         ZipKind::Comic => Err(super::stub::disabled!("comic")),
         ZipKind::ManyTexts => Err(Error::missing("a single text in the zip")),
