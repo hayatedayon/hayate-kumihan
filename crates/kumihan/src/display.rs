@@ -50,6 +50,8 @@ use crate::WritingMode;
 pub struct Page {
     pub(crate) width: f32,
     pub(crate) height: f32,
+    // 本文を組む区画。`Debug` には出さない。
+    pub(crate) content: Rect,
     // 描く順（後ろが上）。
     pub(crate) items: Vec<DisplayItem>,
     pub(crate) links: Vec<LinkArea>,
@@ -185,6 +187,7 @@ impl Page {
         Self {
             width,
             height,
+            content: Rect::new(0.0, 0.0, width, height),
             items: Vec::new(),
             links: Vec::new(),
             chapter_index: 0,
@@ -204,6 +207,22 @@ impl Page {
     /// Height of the page in page units.
     pub fn height(&self) -> f32 {
         self.height
+    }
+
+    /// The rectangle the text of the page is set in: the page less its
+    /// margins, in page coordinates, as
+    /// [`LayoutSettings::margin`](crate::LayoutSettings::margin), the book's
+    /// `@page` rule and
+    /// [`max_line_length`](crate::LayoutSettings::max_line_length) decided
+    /// them. [`translate`](Page::translate) moves it with the page.
+    ///
+    /// The whole page is returned for a page with no margins of its own: one
+    /// made with [`Page::new`] and a fixed-layout spread. On a scroll page it
+    /// is the long page less the margins of the settings' page; in a stacked
+    /// scroll the margins between one band and the next are inside the
+    /// rectangle.
+    pub fn content_rect(&self) -> Rect {
+        self.content
     }
 
     /// What to draw, in painting order: draw them from first to last, so the
@@ -382,8 +401,12 @@ impl Page {
         self.items.retain(keep);
     }
 
-    /// Move every item and link rectangle by (`dx`, `dy`).
+    /// Move every item, link rectangle and the
+    /// [content rectangle](Page::content_rect) by (`dx`, `dy`). The page
+    /// number boxes a page draws move with the rest.
     pub fn translate(&mut self, dx: f32, dy: f32) {
+        self.content.x += dx;
+        self.content.y += dy;
         for item in &mut self.items {
             item.translate(dx, dy);
         }
@@ -449,6 +472,12 @@ impl Page {
                 }
             }
         }
+        self.content = Rect::new(
+            self.content.x * scale + dx,
+            self.content.y * scale + dy,
+            self.content.width * scale,
+            self.content.height * scale,
+        );
         for link in &mut self.links {
             link.rect.x = link.rect.x * scale + dx;
             link.rect.y = link.rect.y * scale + dy;

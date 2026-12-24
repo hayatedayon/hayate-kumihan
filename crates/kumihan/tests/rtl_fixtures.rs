@@ -11,7 +11,7 @@ fn settings(width: f32, vertical: bool) -> LayoutSettings {
     let mut s = LayoutSettings::default();
     s.page_width = width;
     s.page_height = 480.0;
-    s.margin = 24.0;
+    s.margin = Some(24.0);
     s.font_size = 20.0;
     s.writing_mode = Some(if vertical {
         WritingMode::Vertical

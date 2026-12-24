@@ -34,7 +34,7 @@ fn pages(body: &str, css: &str, vertical: bool, width: f32) -> Vec<Page> {
     let settings = LayoutSettings {
         page_width: if vertical { 400.0 } else { width + 80.0 },
         page_height: if vertical { width + 80.0 } else { 400.0 },
-        margin: 40.0,
+        margin: Some(40.0),
         font_size: 21.0,
         ..LayoutSettings::default()
     };

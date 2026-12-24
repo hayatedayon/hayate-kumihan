@@ -440,7 +440,7 @@ fn a_soft_hyphen_mark_sits_between_the_chars_around_it() {
             .flat_map(|page_width| {
                 let settings = LayoutSettings {
                     page_width,
-                    margin: 10.0,
+                    margin: Some(10.0),
                     ..LayoutSettings::default()
                 };
                 let narrow = Engine::new()

@@ -519,9 +519,14 @@ pub(crate) fn spread_page(
                 .filter_map(|p| book.fixed_pages().get(p.page_index))
                 .find_map(|page| page.chapter_index)
                 .unwrap_or(0);
+            let (width, height) = (
+                sane_viewport(viewport_width),
+                sane_viewport(viewport_height),
+            );
             let page = Page {
-                width: sane_viewport(viewport_width),
-                height: sane_viewport(viewport_height),
+                width,
+                height,
+                content: crate::Rect::new(0.0, 0.0, width, height),
                 items,
                 links: Vec::new(),
                 chapter_index,

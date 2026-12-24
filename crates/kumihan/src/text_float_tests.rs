@@ -27,7 +27,7 @@ fn settings() -> LayoutSettings {
     LayoutSettings {
         page_width: 600.0,
         page_height: 800.0,
-        margin: 50.0,
+        margin: Some(50.0),
         font_size: 40.0,
         ..LayoutSettings::default()
     }

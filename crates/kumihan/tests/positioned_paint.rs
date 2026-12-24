@@ -44,7 +44,7 @@ fn lay(body: &str, vertical: bool, margin_top: Option<f32>) -> Vec<Page> {
     settings.font_family = font.families[0].clone();
     settings.page_width = 400.0;
     settings.page_height = 600.0;
-    settings.margin = 30.0;
+    settings.margin = Some(30.0);
     // 本文の高さは変えずに、上の余白だけを変える。
     settings.margin_top = margin_top;
     settings.margin_bottom = margin_top.map(|top| 80.0 - top);

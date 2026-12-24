@@ -43,7 +43,7 @@ fn lay(body: &str, vertical: bool) -> Page {
     settings.font_family = font.families[0].clone();
     settings.page_width = 400.0;
     settings.page_height = 600.0;
-    settings.margin = 30.0;
+    settings.margin = Some(30.0);
     let book = OpenOptions::default()
         .open_bytes(&bytes, Format::Epub)
         .unwrap();

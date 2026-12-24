@@ -46,7 +46,7 @@ fn lay(body: &str, vertical: bool) -> Vec<Page> {
     settings.font_family = font.families[0].clone();
     settings.page_width = PAGE_W;
     settings.page_height = PAGE_H;
-    settings.margin = MARGIN;
+    settings.margin = Some(MARGIN);
     let book = OpenOptions::default()
         .open_bytes(&bytes, Format::Epub)
         .unwrap();

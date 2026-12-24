@@ -19,7 +19,7 @@ fn glyphs_in(body: &str, vertical: bool) -> Vec<GlyphPlacement> {
     let settings = LayoutSettings {
         page_width: 400.0,
         page_height: 400.0,
-        margin: 40.0,
+        margin: Some(40.0),
         font_size: 20.0,
         ..LayoutSettings::default()
     };

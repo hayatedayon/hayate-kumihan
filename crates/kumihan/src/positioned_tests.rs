@@ -21,7 +21,7 @@ fn lines_broken_for_a_box(paragraphs: usize, vertical: bool) -> usize {
     let settings = LayoutSettings {
         page_width: 400.0,
         page_height: 400.0,
-        margin: 40.0,
+        margin: Some(40.0),
         font_size: 20.0,
         ..LayoutSettings::default()
     };
@@ -77,7 +77,7 @@ fn a_heading_stays_with_the_block_after_an_absolute_box() {
         let settings = LayoutSettings {
             page_width: 400.0,
             page_height: 400.0,
-            margin: 40.0,
+            margin: Some(40.0),
             font_size: 20.0,
             ..LayoutSettings::default()
         };

@@ -183,7 +183,7 @@ EPUB CSSプロファイルと電子書籍で使われるCSSを棚卸しし、
 | ボックス（box-sizing、overflow切り抜き、aspect-ratio、padding各辺） | 対応済み | flex/grid・方向切替・通常ブロックすべて内側余白を適用 |
 | flex/grid細部（align-content、place-items、grid-area、grid-template-areas、auto-flow dense/column、明示配置） | 対応済み | |
 | 表（table-layout、border-collapse/spacing、caption-side、empty-cells） | 対応済み | |
-| @page（margin・マージンボックス）、@namespace、@property、@layer、@container、@scope | 対応済み | @page四辺marginを辺別に適用（名前付き@page・:first/:left/:rightと`page:`指定は未適用）。@layerは宣言順・無名層・入れ子・!important反転まで、@scopeはルート/リミット/近接度まで、CSSネスト（&・暗黙子孫・入れ子at規則）に対応。@containerサイズはページ箱で評価（要素箱ではない）、style()クエリは継承カスタムプロパティで評価 |
+| @page（margin・マージンボックス）、@namespace、@property、@layer、@container、@scope | 対応済み | @page四辺marginを辺別に適用し、設定の余白があればそちらを使う（名前付き@page・:first/:left/:rightと`page:`指定は未適用）。@layerは宣言順・無名層・入れ子・!important反転まで、@scopeはルート/リミット/近接度まで、CSSネスト（&・暗黙子孫・入れ子at規則）に対応。@containerサイズはページ箱で評価（要素箱ではない）、style()クエリは継承カスタムプロパティで評価 |
 | list-style（position・image）、ruby-align、accent/caret-color、text-underline-offset | 対応済み | list-style-imageはインライン画像マーカー（読めなければ記号）。文字列マーカー・symbols()にも対応 |
 | EPUB CSSプロファイル別名・論理プロパティ | 対応済み | `-epub-`等の接頭辞を正規化（-epub-text-orientation等）。inline-size/block-size・border-inline/block・float/clear: inline-start/endを書き方向で解決。text-emphasis詳細（記号・色・位置）・full-width変換・column-span/rule・hyphenate-character/limit-chars・break recto/verso（白ページ挿入）に対応。break: columnの段内適用は未対応 |
 | @keyframes / アニメーション | 対象外 | 対応しない方針。静止状態で表示 |

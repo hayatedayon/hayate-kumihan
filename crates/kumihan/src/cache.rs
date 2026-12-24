@@ -286,14 +286,11 @@ pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
         hyphenation,
     } = &rounded;
     let mut h = KeyWriter::new();
-    for v in [
-        page_width,
-        page_height,
-        margin,
-        font_size,
-        ruby_scale,
-        letter_spacing,
-    ] {
+    for v in [page_width, page_height] {
+        h.f32(*v);
+    }
+    h.option(*margin, KeyWriter::f32);
+    for v in [font_size, ruby_scale, letter_spacing] {
         h.f32(*v);
     }
     h.str(font_family);
@@ -610,7 +607,7 @@ mod tests {
         LayoutSettings {
             page_width: 1200.0,
             page_height: 1600.0,
-            margin: 90.0,
+            margin: Some(90.0),
             font_size: 42.0,
             font_family: "Noto Serif CJK JP".to_string(),
             ..LayoutSettings::default()
@@ -650,110 +647,114 @@ mod tests {
         add(
             "page_width",
             &|s| s.page_width = 1000.0,
-            3_410_085_021_947_864_637,
+            16_783_356_896_818_368_148,
         );
         add(
             "page_height",
             &|s| s.page_height = 1500.0,
-            9_748_601_837_878_479_158,
+            7_752_816_545_019_060_217,
         );
-        add("margin", &|s| s.margin = 80.0, 13_157_840_670_957_169_205);
+        add(
+            "margin",
+            &|s| s.margin = Some(80.0),
+            16_229_896_512_171_988_332,
+        );
         add(
             "margin_top",
             &|s| s.margin_top = Some(11.0),
-            17_660_425_654_674_615_617,
+            9_502_816_402_729_431_568,
         );
         add(
             "margin_right",
             &|s| s.margin_right = Some(12.0),
-            13_286_331_245_990_406_737,
+            4_465_377_723_912_258_944,
         );
         add(
             "margin_bottom",
             &|s| s.margin_bottom = Some(13.0),
-            6_519_602_366_910_786_145,
+            7_709_688_047_953_808_848,
         );
         add(
             "margin_left",
             &|s| s.margin_left = Some(14.0),
-            6_109_674_364_935_451_761,
+            1_773_620_991_005_013_216,
         );
         add(
             "max_line_length",
             &|s| s.max_line_length = Some(700.0),
-            6_911_351_888_819_761_049,
+            3_800_734_702_860_690_628,
         );
         add(
             "font_size",
             &|s| s.font_size = 40.0,
-            13_330_891_722_439_853_609,
+            12_051_352_726_590_197_432,
         );
         add(
             "font_family",
             &|s| s.font_family = "Other Serif".to_string(),
-            5_325_102_397_250_409_761,
+            1_119_737_900_608_834_400,
         );
         add(
             "line_pitch",
             &|s| s.line_pitch = Some(60.0),
-            13_683_386_630_923_409_280,
+            7_651_942_324_463_852_433,
         );
         add(
             "ruby_scale",
             &|s| s.ruby_scale = 0.4,
-            4_979_304_788_574_821_619,
+            2_442_257_866_124_928_142,
         );
         add(
             "ruby_visible",
             &|s| s.ruby_visible = false,
-            5_972_228_724_787_537_712,
+            7_980_175_097_220_624_273,
         );
         add(
             "letter_spacing",
             &|s| s.letter_spacing = 2.0,
-            4_440_489_819_684_278_913,
+            13_424_252_253_619_810_240,
         );
         add(
             "writing_mode_vertical",
             &|s| s.writing_mode = Some(WritingMode::Vertical),
-            13_728_667_692_572_597_258,
+            16_084_169_645_789_187_561,
         );
         add(
             "writing_mode_horizontal",
             &|s| s.writing_mode = Some(WritingMode::Horizontal),
-            16_561_492_387_852_399_331,
+            13_251_344_950_509_385_488,
         );
         add(
             "text_color",
             &|s| s.text_color = Some(Color::rgb(1, 2, 3)),
-            102_281_705_966_165_327,
+            5_491_022_866_465_475_014,
         );
         add(
             "background_color",
             &|s| s.background_color = Some(Color::rgba(4, 5, 6, 7)),
-            5_711_440_635_557_277_992,
+            15_317_891_107_411_936_621,
         );
         add(
             "override_css_color",
             &|s| s.override_css_color = true,
-            17_499_942_973_290_193_422,
+            14_899_204_922_427_520_179,
         );
         add(
             "non_linear_in_flow",
             &|s| s.non_linear = NonLinear::InFlow,
-            5_024_877_751_883_156_071,
+            13_099_188_306_902_777_398,
         );
         add(
             "default_language",
             &|s| s.default_language = Some("ko-KR".to_string()),
-            12_893_411_639_686_857_465,
+            2_931_457_425_311_056_246,
         );
         add(
             "every_field",
             &|s| {
                 s.page_width = 1000.0;
                 s.page_height = 1500.0;
-                s.margin = 80.0;
+                s.margin = Some(80.0);
                 s.margin_top = Some(11.0);
                 s.margin_right = Some(12.0);
                 s.margin_bottom = Some(13.0);
@@ -772,7 +773,7 @@ mod tests {
                 s.non_linear = NonLinear::InFlow;
                 s.default_language = Some("ko".to_string());
             },
-            14_895_800_176_684_438_145,
+            16_330_160_978_076_832_774,
         );
         cases
     }
@@ -948,8 +949,8 @@ mod tests {
     /// FNV-1a over the bytes described on [`KeyWriter`], worked out by hand
     /// in a separate script, not by this code.
     const BOOK_KEY_OF_AN_EMPTY_BOOK: u64 = 13_055_558_309_906_261_613;
-    const SETTINGS_KEY_OF_THE_EARLIER_DEFAULTS: u64 = 17_499_944_072_801_821_633;
-    const SETTINGS_KEY_OF_THE_DEFAULTS: u64 = 4_071_491_200_869_794_240;
+    const SETTINGS_KEY_OF_THE_EARLIER_DEFAULTS: u64 = 14_899_203_822_915_891_968;
+    const SETTINGS_KEY_OF_THE_DEFAULTS: u64 = 5_503_184_503_834_792_668;
 
     #[test]
     fn cache_round_trip_and_match() {
@@ -969,6 +970,7 @@ mod tests {
         let pages = vec![Page {
             width: 1200.0,
             height: 1600.0,
+            content: crate::Rect::new(0.0, 0.0, 1200.0, 1600.0),
             items: Vec::new(),
             links: Vec::new(),
             chapter_index: 0,

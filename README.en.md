@@ -63,7 +63,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The third argument of `render` is the scale, the number of pixels in which one CSS px of the page is drawn.
 The lengths of `LayoutSettings` stay in CSS px on every screen, and on a screen with more pixels you raise only this scale and do not multiply the lengths of the settings by it.
-The default settings are a page of 600×800, a font size of 21 and a margin of 45.
+The default settings are a page of 600×800, a font size of 21 and no margin of its own: a side takes the margin of the book's `@page`, or 45 where the book gives none. A margin set with `LayoutSettings::margin` or a per-side field beats `@page`. To widen only the binding margin of a spread, widen both side margins and move each page outwards with `Page::translate`.
 The font size corresponds to the CSS `medium`, and the font size, line pitch, indent and letter spacing that a book writes in `px` or `pt` are multiplied by this value divided by 16.
 Lengths written in `em`, `rem` or `%`, and the lengths of margins, widths, borders and images, are not multiplied by this scale.
 The crates are not published on crates.io yet, so `cargo add` cannot install them.

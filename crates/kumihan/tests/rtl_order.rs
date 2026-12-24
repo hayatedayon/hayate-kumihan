@@ -64,7 +64,7 @@ fn lay(name: &str, width: f32, writing_mode: Option<WritingMode>) -> Laid {
     let mut settings = LayoutSettings::default();
     settings.page_width = width;
     settings.page_height = 4000.0;
-    settings.margin = 24.0;
+    settings.margin = Some(24.0);
     settings.font_size = 20.0;
     settings.writing_mode = writing_mode;
     let engine = Engine::builder()

@@ -92,7 +92,7 @@ pub(crate) fn base_settings(explicit_mode: Option<WritingMode>) -> LayoutSetting
     let mut s = LayoutSettings::default();
     s.page_width = page_width;
     s.page_height = page_height;
-    s.margin = margin;
+    s.margin = Some(margin);
     s.margin_top = None;
     s.margin_right = None;
     s.margin_bottom = None;

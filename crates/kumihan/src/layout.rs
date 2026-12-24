@@ -3737,6 +3737,13 @@ pub(crate) struct RunShared {
     cancel: Option<crate::CancelToken>,
     /// 字の大きさの上限。`None` はページの長いほうの辺。長い帯に組むスクロールの組版だけが決める。
     font_size_cap: Option<f32>,
+    /// 設定にも本の `@page` にも余白が無い辺の余白。`None` は [`DEFAULT_MARGIN`](crate::DEFAULT_MARGIN)。
+    /// 宣言の大きさに組んでから縮める固定レイアウトの文字のページだけが決める。
+    default_margin: Option<f32>,
+    /// 組むページで合成する代わりに使う余白。長い帯に組むスクロールの組版だけが決める。
+    geometry: Option<PageGeometry>,
+    /// 本全体の CSS を読み済みの表。余白を先に合成した呼び出しが、章の組版に渡す。
+    stylesheet: Option<Arc<StyleSheet>>,
     /// この呼び出しの中だけの止める印。呼び出し全体の失敗が決まった後に、ほかのスレッドを止める。
     /// 利用者の印は立てない（同じ印を渡したほかの呼び出しまで止まるため）。
     stopped: std::sync::atomic::AtomicBool,
@@ -3749,6 +3756,9 @@ impl RunShared {
         Self {
             cancel: cancel.cloned(),
             font_size_cap: None,
+            default_margin: None,
+            geometry: None,
+            stylesheet: None,
             stopped: std::sync::atomic::AtomicBool::new(false),
             #[cfg(not(test))]
             limits: RunLimits::default(),
@@ -3761,6 +3771,37 @@ impl RunShared {
     pub(crate) fn with_font_size_cap(mut self, cap: f32) -> Self {
         self.font_size_cap = Some(cap);
         self
+    }
+
+    /// 余白の指定が無い辺の余白を `margin` にする。
+    pub(crate) fn with_default_margin(mut self, margin: f32) -> Self {
+        self.default_margin = Some(margin);
+        self
+    }
+
+    /// 余白を、組むページで合成せずに `screen` のものにする。
+    pub(crate) fn with_geometry(mut self, screen: PageGeometry) -> Self {
+        self.geometry = Some(screen);
+        self
+    }
+
+    /// 章の本文を、読み済みの本全体の CSS で組む。
+    pub(crate) fn with_stylesheet(mut self, sheet: Arc<StyleSheet>) -> Self {
+        self.stylesheet = Some(sheet);
+        self
+    }
+
+    /// 組版できなかった章の知らせを組むための値。取り消しの印と上限は同じで、余白は `screen` にする。
+    /// 知らせは別の本なので、読み済みの CSS は渡さない。
+    pub(crate) fn for_notice(&self, screen: PageGeometry) -> Self {
+        let mut notice = Self::for_call(self.cancel.as_ref()).with_geometry(screen);
+        notice.font_size_cap = self.font_size_cap;
+        notice.default_margin = self.default_margin;
+        notice
+    }
+
+    fn default_margin(&self) -> f32 {
+        self.default_margin.unwrap_or(crate::DEFAULT_MARGIN)
     }
 
     fn font_size_cap(&self, settings: &LayoutSettings) -> f32 {
@@ -3865,44 +3906,78 @@ struct LayoutRun<'a> {
     font_size_cap: f32,
 }
 
-/// ページの箱と、その 4 辺の余白。本文はページから余白を引いた区画に組む。
-/// ページの箱は `vh`・`vw`・ページいっぱいの背景の基準で、余白の設定では変わらない。
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct PageGeometry {
+/// 余白のうち、設定から決まる部分。`@page` の規則は `apply` で当てる。
+///
+/// 余白の合成はここだけで行う。辺ごとに、`margin_<辺>`、`margin`、本の `@page` のその辺
+/// （0 でないとき）、`default_margin` の順で最初にあるものを使い、1 辺をその向きのページの
+/// 1/3 に丸める。その後で `max_line_length` を超える分を行の両端に足す（足した後は丸めない）。
+#[derive(Clone, Copy, Debug)]
+struct MarginBase {
     width: f32,
     height: f32,
-    top: f32,
-    right: f32,
-    bottom: f32,
-    left: f32,
+    vertical: bool,
+    /// 設定が決めた辺（上・右・下・左）。
+    sides: [Option<f32>; 4],
+    default_margin: f32,
+    max_line_length: Option<f32>,
+    font_size: f32,
 }
 
-impl PageGeometry {
-    /// 余白の合成はここだけで行う。`page_rule` は本の `@page` の余白（上・右・下・左）。
-    ///
-    /// 辺ごとの欄が 1 つでもあれば、欄と `margin` を使う。無ければ `@page`（どれかの辺が 0 でないとき）、
-    /// それも無ければ `margin`。その後で `max_line_length` を超える分を両側に足し、
-    /// 1 辺をページの 1/3 に丸める。
-    fn compose(settings: &LayoutSettings, vertical: bool, page_rule: Option<[f32; 4]>) -> Self {
-        let sane = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
-        let (width, height) = (settings.page_width, settings.page_height);
+impl MarginBase {
+    fn new(settings: &LayoutSettings, vertical: bool, default_margin: f32) -> Self {
         let sides = [
             settings.margin_top,
             settings.margin_right,
             settings.margin_bottom,
             settings.margin_left,
         ];
-        let [mut top, mut right, mut bottom, mut left] = match page_rule {
-            Some(rule) if sides.iter().all(Option::is_none) && rule.iter().any(|v| *v > 0.0) => {
-                rule.map(sane)
+        Self {
+            width: settings.page_width,
+            height: settings.page_height,
+            vertical,
+            sides: sides.map(|side| side.or(settings.margin)),
+            default_margin,
+            font_size: settings.font_size,
+            max_line_length: settings
+                .max_line_length
+                .filter(|v| v.is_finite() && *v > 0.0),
+        }
+    }
+
+    fn apply(&self, page_rule: [Option<f32>; 4]) -> PageGeometry {
+        let sane = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+        let (width, height) = (self.width, self.height);
+        let (cap_w, cap_h) = ((width / 3.0).max(0.0), (height / 3.0).max(0.0));
+        let [mut top, mut right, mut bottom, mut left] = std::array::from_fn(|i| {
+            let rule = page_rule[i].map(sane).filter(|v| *v > 0.0);
+            let side = sane(self.sides[i].or(rule).unwrap_or(self.default_margin));
+            side.min(if i % 2 == 0 { cap_h } else { cap_w })
+        });
+        // 本の `@page` の余白は、本文が字の大きさ以上残るように縮める。設定の余白と既定の余白は、
+        // 字の大きさの上限（`LayoutSettings::rounded`）が先に合わせている。
+        let from_rule: [bool; 4] = std::array::from_fn(|i| {
+            self.sides[i].is_none() && page_rule[i].map(sane).is_some_and(|v| v > 0.0)
+        });
+        let font_size = sane(self.font_size);
+        for (length, start, end, i, j) in [
+            (width, &mut left, &mut right, 3, 1),
+            (height, &mut top, &mut bottom, 0, 2),
+        ] {
+            let rule_sum =
+                if from_rule[i] { *start } else { 0.0 } + if from_rule[j] { *end } else { 0.0 };
+            let excess = *start + *end + font_size - length;
+            if excess > 0.0 && rule_sum > 0.0 {
+                let keep = ((rule_sum - excess) / rule_sum).max(0.0);
+                if from_rule[i] {
+                    *start *= keep;
+                }
+                if from_rule[j] {
+                    *end *= keep;
+                }
             }
-            _ => sides.map(|side| sane(side.unwrap_or(settings.margin))),
-        };
-        if let Some(max_len) = settings
-            .max_line_length
-            .filter(|v| v.is_finite() && *v > 0.0)
-        {
-            let (length, start, end) = if vertical {
+        }
+        if let Some(max_len) = self.max_line_length {
+            let (length, start, end) = if self.vertical {
                 (height, &mut top, &mut bottom)
             } else {
                 (width, &mut left, &mut right)
@@ -3913,15 +3988,66 @@ impl PageGeometry {
                 *end += excess / 2.0;
             }
         }
-        let (cap_w, cap_h) = ((width / 3.0).max(0.0), (height / 3.0).max(0.0));
-        Self {
+        PageGeometry {
             width,
             height,
-            top: top.min(cap_h),
-            right: right.min(cap_w),
-            bottom: bottom.min(cap_h),
-            left: left.min(cap_w),
+            top,
+            right,
+            bottom,
+            left,
         }
+    }
+}
+
+/// ページの箱と、その 4 辺の余白。本文はページから余白を引いた区画に組む。
+/// ページの箱は `vh`・`vw`・ページいっぱいの背景の基準で、余白の設定では変わらない。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PageGeometry {
+    width: f32,
+    height: f32,
+    top: f32,
+    pub(crate) right: f32,
+    pub(crate) bottom: f32,
+    pub(crate) left: f32,
+}
+
+impl PageGeometry {
+    /// 設定の部分（`MarginBase`）に、本の `@page` の余白（上・右・下・左）を当てる。
+    fn compose(
+        settings: &LayoutSettings,
+        vertical: bool,
+        page_rule: [Option<f32>; 4],
+        default_margin: f32,
+    ) -> Self {
+        MarginBase::new(settings, vertical, default_margin).apply(page_rule)
+    }
+
+    /// 本の `@page` を読んで、`settings` のページの余白を合成する。`%` と 1/3 の上限の基準も
+    /// このページである。
+    fn of_page(
+        css: &StyleSheet,
+        settings: &LayoutSettings,
+        vertical: bool,
+        shared: &RunShared,
+        match_work: &std::cell::Cell<u64>,
+    ) -> Self {
+        let ctx = ResolveContext {
+            root_font_size: settings.font_size,
+            rem_font_size: settings.font_size,
+            page_width: settings.page_width,
+            page_height: settings.page_height,
+            font_size_cap: shared.font_size_cap(settings),
+            line_height: 1.8,
+            root_line_height: 1.8,
+            abs_scale: settings.font_size / 16.0,
+            match_work: Some(match_work),
+        };
+        Self::compose(
+            settings,
+            vertical,
+            css.page_margins(&ctx),
+            shared.default_margin(),
+        )
     }
 
     fn content_width(&self) -> f32 {
@@ -3931,6 +4057,26 @@ impl PageGeometry {
 
     fn content_height(&self) -> f32 {
         (self.height - (self.top + self.bottom)).max(10.0)
+    }
+
+    /// `width`×`height` のページから、この余白を引いた区画。
+    pub(crate) fn content_rect_in(&self, width: f32, height: f32) -> crate::Rect {
+        Self {
+            width,
+            height,
+            ..*self
+        }
+        .content_rect()
+    }
+
+    /// 本文を組む区画（ページの座標）。
+    fn content_rect(&self) -> crate::Rect {
+        crate::Rect::new(
+            self.left,
+            self.top,
+            self.content_width(),
+            self.content_height(),
+        )
     }
 }
 
@@ -7716,6 +7862,7 @@ fn push_page(pages: &mut Vec<Page>, page: &mut Page, cursor: &mut f32, settings:
             Page {
                 width: settings.page_width,
                 height: settings.page_height,
+                content: page.content,
                 items: Vec::new(),
                 links: Vec::new(),
                 chapter_index: page.chapter_index,
@@ -9335,6 +9482,30 @@ pub(crate) fn layout_chapter(
     )
 }
 
+/// 本の `@page` を読まずに、設定と既定の余白だけで作る本文の区画。
+pub(crate) fn content_rect_of_settings(settings: &LayoutSettings, vertical: bool) -> crate::Rect {
+    let vertical = match settings.writing_mode {
+        Some(WritingMode::Vertical) => true,
+        Some(WritingMode::Horizontal) => false,
+        None => vertical,
+    };
+    PageGeometry::compose(settings, vertical, [None; 4], crate::DEFAULT_MARGIN).content_rect()
+}
+
+/// 画面のページの余白と、そのために読んだ本全体の CSS。スクロールが、帯の本文と末尾の切り詰めに
+/// 同じ余白を使い、CSS は章の組版に渡して読み直さない。
+pub(crate) fn screen_geometry(
+    book: &Book,
+    settings: &LayoutSettings,
+    vertical: bool,
+    shared: &RunShared,
+) -> (PageGeometry, Arc<StyleSheet>) {
+    let css = Arc::new(StyleSheet::parse(book.book_css()));
+    let state = RunState::new(&shared.limits);
+    let geometry = PageGeometry::of_page(&css, settings, vertical, shared, &state.match_work_left);
+    (geometry, css)
+}
+
 /// `layout_chapter` と同じ。欧文の本かは、本ごとに 1 度決めたもの（`latin_book`）を受け取る。
 pub(crate) fn layout_chapter_of(
     fs: &mut FontSystem,
@@ -9472,21 +9643,21 @@ fn layout_chapters(
     #[cfg(test)]
     crate::book::fault::check("layout");
     debug_rss("layout start");
-    let css = StyleSheet::parse(book.book_css());
+    let css = shared
+        .stylesheet
+        .clone()
+        .unwrap_or_else(|| Arc::new(StyleSheet::parse(book.book_css())));
     debug_rss("css parsed");
     let font_size_cap = shared.font_size_cap(settings);
-    let ctx = ResolveContext {
-        root_font_size: settings.font_size,
-        rem_font_size: settings.font_size,
-        page_width: settings.page_width,
-        page_height: settings.page_height,
-        font_size_cap,
-        line_height: 1.8,
-        root_line_height: 1.8,
-        abs_scale: settings.font_size / 16.0,
-        match_work: Some(&state.match_work_left),
+    // 長い帯に組むスクロールは、画面のページで合成した余白を渡してくる（帯を基準にしない）。
+    let geometry = match shared.geometry {
+        Some(screen) => PageGeometry {
+            width: settings.page_width,
+            height: settings.page_height,
+            ..screen
+        },
+        None => PageGeometry::of_page(&css, settings, vertical, shared, &state.match_work_left),
     };
-    let geometry = PageGeometry::compose(settings, vertical, css.page_margins(&ctx));
     let run = LayoutRun {
         settings,
         shared,
@@ -9494,7 +9665,8 @@ fn layout_chapters(
         geometry,
         font_size_cap,
     };
-    let mut pages = layout_chapters_inner(fs, book, run, font_aliases, range, css, vertical, latin);
+    let mut pages =
+        layout_chapters_inner(fs, book, run, font_aliases, range, &css, vertical, latin);
     // The pages are composed now: put each page's items in painting order.
     for page in &mut pages {
         page.sort_by_paint_order();
@@ -9538,7 +9710,7 @@ fn layout_chapters_inner(
     run: LayoutRun,
     font_aliases: &[FontAlias],
     range: &[ChapterText],
-    css: StyleSheet,
+    css: &StyleSheet,
     vertical: bool,
     latin: bool,
 ) -> Vec<Page> {
@@ -9612,7 +9784,7 @@ fn layout_chapters_inner(
                 .or_insert_with(|| std::sync::Arc::new(StyleSheet::parse(text)))
                 .clone()
         });
-        let active_sheet = chapter_sheet.as_deref().unwrap_or(&css);
+        let active_sheet = chapter_sheet.as_deref().unwrap_or(css);
         if run.shared.cancelled() {
             break;
         }
@@ -9675,6 +9847,7 @@ fn layout_chapters_inner(
     let mut page = Page {
         width: settings.page_width,
         height: settings.page_height,
+        content: geo.content_rect(),
         items: Vec::new(),
         links: Vec::new(),
         chapter_index: range.first().map_or(0, |chapter| chapter.index),
@@ -11539,7 +11712,7 @@ fn layout_chapters_inner(
                     let mut counters: HashMap<String, Vec<i64>> = HashMap::new();
                     counters.insert("page".to_string(), vec![page_no as i64 + 1]);
                     counters.insert("pages".to_string(), vec![pages_len_hint]);
-                    let text = generated_content(content, None, &counters, &css, &body_style, 0);
+                    let text = generated_content(content, None, &counters, css, &body_style, 0);
                     if text.trim().is_empty() {
                         continue;
                     }

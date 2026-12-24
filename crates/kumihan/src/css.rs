@@ -2411,20 +2411,27 @@ impl StyleSheet {
     }
 
     /// `@page` margins (top, right, bottom, left) in px from
-    /// the plain `@page` rule, when declared.
-    pub fn page_margins(&self, ctx: &ResolveContext) -> Option<[f32; 4]> {
-        let rule = self.page_rules.iter().find(|r| r.selector.is_none())?;
-        let mut out = [0.0f32; 4];
-        let mut any = false;
+    /// the plain `@page` rule, when declared. A percentage is of
+    /// the page's width on the left and right and of its height
+    /// on the top and bottom, whatever the writing mode.
+    pub fn page_margins(&self, ctx: &ResolveContext) -> [Option<f32>; 4] {
+        let mut out = [None; 4];
+        let Some(rule) = self.page_rules.iter().find(|r| r.selector.is_none()) else {
+            return out;
+        };
         for (i, value) in rule.margin.iter().enumerate() {
             if let Some(v) = value {
-                if let Some(px) = parse_length(v, ctx.root_font_size, ctx) {
-                    out[i] = px.max(0.0);
-                    any = true;
+                let pct_base = if i % 2 == 0 {
+                    ctx.page_height
+                } else {
+                    ctx.page_width
+                };
+                if let Some(px) = parse_length_pct(v, ctx.root_font_size, ctx, pct_base) {
+                    out[i] = Some(px.max(0.0));
                 }
             }
         }
-        any.then_some(out)
+        out
     }
 
     /// Index into `path` of the `@scope` root element for a

@@ -120,7 +120,7 @@ fn each_field_that_cannot_be_laid_out_is_named_in_the_error() {
     let cases: Vec<(&str, Change)> = vec![
         ("page_width", Box::new(|s| s.page_width = f32::NAN)),
         ("page_height", Box::new(|s| s.page_height = -1.0)),
-        ("margin", Box::new(|s| s.margin = -1.0)),
+        ("margin", Box::new(|s| s.margin = Some(-1.0))),
         ("margin_top", Box::new(|s| s.margin_top = Some(f32::NAN))),
         ("margin_right", Box::new(|s| s.margin_right = Some(-0.5))),
         (
