@@ -1192,7 +1192,7 @@ impl Fonts {
             glyph_id: glyph.glyph_id,
             size_bits: device_size.to_bits(),
             weight,
-            flags: glyph.flags,
+            flags: glyph.flags(),
         };
         if let Some(image) = glyphs.images.get(&key) {
             return image.clone().map(|image| GlyphImage {

@@ -84,3 +84,30 @@ fn pre_still_wraps_at_spaces() {
         assert!(first.ch == 'w' || first.ch == ' ', "{}", first.ch);
     }
 }
+
+/// 行内と改行とタブが大量に並ぶ段落でも、時間が行内の数に比例すること。
+#[test]
+fn a_long_pre_wrap_paragraph_of_inlines_is_laid_out_in_linear_time() {
+    crate::test_scaling::assert_not_quadratic("pre-wrap", 2_000, |n| {
+        let body = format!(
+            "<p style=\"white-space: pre-wrap\">{}</p>",
+            "<b>x\t</b>y\n".repeat(n)
+        );
+        let book = Book {
+            chapters: vec![Chapter {
+                href: "OEBPS/c.xhtml".to_string(),
+                xhtml: format!("<html><body>{body}</body></html>"),
+                linear: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let start = crate::test_scaling::Stopwatch::start();
+        Engine::new()
+            .session(book)
+            .unwrap()
+            .layout(&LayoutSettings::default())
+            .unwrap();
+        start.elapsed()
+    });
+}

@@ -259,17 +259,35 @@ fn every_untyped_note_of_a_long_chapter_is_the_slice_of_its_plain_text() {
     }
 }
 
+/// `#n` を指す `links` だけの段落と、その注を持つ本の参照のラベル。
+fn labels_of(links: &str) -> Vec<String> {
+    let book = book(vec![format!(
+        "<p>{links}</p><aside epub:type=\"footnote\" id=\"n\">注</aside>"
+    )]);
+    note_references(&book)
+        .into_iter()
+        .map(|r| r.label)
+        .collect()
+}
+
+// 字の無いルビは、次の行内と同じ場所になる。
+const NO_CHARS: &str = "<a href=\"c0.xhtml#n\"><ruby><rt>a</rt></ruby></a>";
+
 #[test]
 fn a_second_linked_inline_at_the_same_place_is_not_a_second_reference() {
-    // 字の無いルビは、次の行内と同じ場所になる。
-    let book = book(vec![
-        "<p><a href=\"c0.xhtml#n\"><ruby><rt>a</rt></ruby></a><a href=\"c0.xhtml#n\">次の字</a></p>\
-         <aside epub:type=\"footnote\" id=\"n\">注</aside>"
-            .to_string(),
-    ]);
-    let refs = note_references(&book);
-    assert_eq!(refs.len(), 1, "{refs:?}");
-    assert_eq!(refs[0].label, "");
+    assert_eq!(labels_of(&format!("{NO_CHARS}{NO_CHARS}次の字")), [""]);
+}
+
+#[test]
+fn a_link_without_chars_does_not_hide_the_link_after_it() {
+    let links = format!("{NO_CHARS}<a href=\"c0.xhtml#n\">次の字</a>");
+    assert_eq!(labels_of(&links), ["", "次の字"]);
+}
+
+#[test]
+fn a_typed_reference_without_chars_in_a_paragraph_with_text_is_listed_once() {
+    let typed = "<a role=\"doc-noteref\" href=\"c0.xhtml#n\"><ruby><rt>a</rt></ruby></a>";
+    assert_eq!(labels_of(&format!("本文{typed}の続き")), [""]);
 }
 
 const NOTEREF: &str = "<a epub:type=\"noteref\" href=\"c0.xhtml#n\">1</a>";
