@@ -105,10 +105,22 @@ fn require_measurable(label: &str, time: Duration) {
 const LONG_ENOUGH: Duration = Duration::from_secs(10);
 
 /// 比が上限を超えたとき、最低でもこの回数は測り直す（1 回ごとに、比べる 2 つを両方とも測り足す）。
-const MIN_ROUNDS: usize = 3;
+/// 混んだマシンでは、CPU 時間でも同じ仕事が 3 倍近くに延びる回があり、延びは数秒続くことがある。
+const MIN_ROUNDS: usize = 10;
 
-/// 測り直しに使う時間の目安（経った時間）。短い測定は何度でも測り直せるので、これを使い切るまで続ける。
-const BUDGET: Duration = Duration::from_secs(15);
+/// 測り直しに使う量の目安（測った時間の合計）。短い測定は何度でも測り直せるので、これを使い切るまで続ける。
+/// 経った時間で決めないのは、混んだマシンほど 1 回が長く経ち、測り直したいときに測り直せなくなるため。
+const BUDGET: Duration = Duration::from_secs(20);
+
+/// これだけ経ったら、回数が足りなくても測り直しをやめる。測った時間が進まないほど混んだときのための打ち切り。
+const GIVE_UP: Duration = Duration::from_secs(180);
+
+/// 比がこれ以上のときは、上限未満でも [`CLOSE_ROUNDS`] 回は測ってから通す。
+/// 1 回の比は 2 倍を超えてぶれるので、小さい方がたまたま遅い回は、2 乗の処理の比も上限を下回る。
+const CLOSE_RATIO: f64 = 5.5;
+
+/// [`CLOSE_RATIO`] 以上の比を通すまでに測る回数。
+const CLOSE_ROUNDS: usize = 3;
 
 /// 測り直す回数の上限。
 const MAX_ROUNDS: usize = 30;
@@ -116,9 +128,18 @@ const MAX_ROUNDS: usize = 30;
 /// 物差しを続けて測る回数の上限。
 const MAX_REPEATS: u32 = 64;
 
-/// 測り直しを続けるか。
-fn keep_measuring(round: usize, spent: Duration, longest: Duration) -> bool {
-    round < MAX_ROUNDS && longest < LONG_ENOUGH && (round < MIN_ROUNDS || spent < BUDGET)
+/// 測り直しを続けるか。`measured` は測った時間の合計、`elapsed` は測り始めてから経った時間、
+/// `longest` は大きい方の最小の時間。
+pub fn keep_measuring(
+    round: usize,
+    measured: Duration,
+    elapsed: Duration,
+    longest: Duration,
+) -> bool {
+    round < MAX_ROUNDS
+        && longest < LONG_ENOUGH
+        && elapsed < GIVE_UP
+        && (round < MIN_ROUNDS || measured < BUDGET)
 }
 
 /// 1 回が短すぎると、タイマーや割り込みのぶれが比に大きく出る。
@@ -134,7 +155,8 @@ pub fn repeat_timed(times: usize, mut once: impl FnMut() -> Duration) -> Duratio
 /// 小さい方（`n`）を [`SIZE_FACTOR`] 回続けて測った平均と、大きい方（`SIZE_FACTOR * n`）の 1 回を測る。
 /// 線形なら、2 つの測定は同じ長さになり、ほかの処理の邪魔を同じだけ受ける。
 /// これを繰り返して、それまでのいちばん短い時間どうしの比を取り、
-/// [`MAX_RATIO`] 未満になればそこで終える。超えたままなら、測り直しの上限（回数と時間の目安）まで測り足し、それでも超えていれば落とす。
+/// [`MAX_RATIO`] 未満になればそこで終える（[`CLOSE_RATIO`] 以上なら、[`CLOSE_ROUNDS`] 回測ってから）。
+/// 超えたままなら、[`keep_measuring`] が止めるまで測り足し、それでも超えていれば落とす。
 /// ほかの処理に邪魔されると時間は延びるだけなので、最小値が真の時間にいちばん近い。
 /// 2 乗の処理なら、測り直しても比は下がらず、毎回 16 倍に近づく。
 ///
@@ -146,13 +168,16 @@ pub fn assert_not_quadratic(label: &str, n: usize, mut run: impl FnMut(usize) ->
     let mut small = Duration::MAX;
     let mut large = Duration::MAX;
     let started = Instant::now();
+    let mut measured = Duration::ZERO;
     let mut round = 0;
     loop {
         let a: Duration = (0..SIZE_FACTOR).map(|_| run(n)).sum();
         let b = run(SIZE_FACTOR * n);
+        measured += a + b;
         (small, large, round) = (small.min(a / SIZE_FACTOR as u32), large.min(b), round + 1);
         let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-9);
-        if ratio < MAX_RATIO {
+        let again = keep_measuring(round, measured, started.elapsed(), large);
+        if ratio < MAX_RATIO && (ratio < CLOSE_RATIO || round >= CLOSE_ROUNDS || !again) {
             require_measurable(label, large);
             eprintln!(
                 "{label}: n={n} {small:?}, n={} {large:?}, 比 {ratio:.2}（{round} 回目）",
@@ -160,7 +185,7 @@ pub fn assert_not_quadratic(label: &str, n: usize, mut run: impl FnMut(usize) ->
             );
             return;
         }
-        if !keep_measuring(round, started.elapsed(), large) {
+        if !again {
             panic!(
                 "{label}: n={n} が {small:?}、n={} が {large:?} で、比 {ratio:.2} になった（{round} 回測った）。\
                  大きさを {SIZE_FACTOR} 倍にすると時間が {MAX_RATIO} 倍以上になり、2 乗に近い増え方をしている",
@@ -187,6 +212,7 @@ pub fn assert_within_factor(
     let mut slow = Duration::MAX;
     let mut base = Duration::MAX;
     let started = Instant::now();
+    let mut measured = Duration::ZERO;
     let mut round = 0;
     loop {
         let a = target();
@@ -195,6 +221,7 @@ pub fn assert_within_factor(
             total += baseline();
             repeats += 1;
         }
+        measured += a + total;
         (slow, base, round) = (slow.min(a), base.min(total / repeats), round + 1);
         let ratio = slow.as_secs_f64() / base.as_secs_f64().max(1e-9);
         if ratio < max_factor {
@@ -202,7 +229,7 @@ pub fn assert_within_factor(
             eprintln!("{label}: {slow:?} と {base:?}, 比 {ratio:.1}（{round} 回目）");
             return;
         }
-        if !keep_measuring(round, started.elapsed(), slow) {
+        if !keep_measuring(round, measured, started.elapsed(), slow) {
             panic!(
                 "{label}: {slow:?} と {base:?} で、比 {ratio:.1} になった（{round} 回測った）。平らな入力の {max_factor} 倍以上かかっている"
             );

@@ -247,6 +247,35 @@ mod test_scaling_check {
         crate::test_scaling::assert_not_quadratic("線形の処理", 20_000, linear);
     }
 
+    /// 1 回目の小さい方だけが邪魔されると、2 乗の処理の比が上限を下回る。それだけでは通さない。
+    #[test]
+    #[should_panic(expected = "2 乗に近い増え方をしている")]
+    fn a_quadratic_function_fails_even_if_the_first_small_runs_were_slowed() {
+        let mut calls = 0;
+        crate::test_scaling::assert_not_quadratic("初めだけ遅い 2 乗の処理", 600, |n| {
+            calls += 1;
+            // 初めの回の小さい方は、大きい方より前に呼ばれる。
+            if calls <= crate::test_scaling::SIZE_FACTOR {
+                quadratic(n) * 5 / 2
+            } else {
+                quadratic(n)
+            }
+        });
+    }
+
+    /// 混んだマシンで 1 回が長く経っても、決めた回数は測り直す。
+    #[test]
+    fn measuring_again_is_not_cut_short_by_the_elapsed_time() {
+        use crate::test_scaling::keep_measuring;
+        let secs = Duration::from_secs;
+        assert!(keep_measuring(3, secs(5), secs(60), secs(1)));
+        assert!(keep_measuring(9, secs(30), secs(120), secs(1)));
+        assert!(!keep_measuring(10, secs(30), secs(120), secs(1)));
+        assert!(keep_measuring(10, secs(5), secs(120), secs(1)));
+        assert!(!keep_measuring(3, secs(5), secs(180), secs(1)));
+        assert!(!keep_measuring(1, secs(12), secs(12), secs(10)));
+    }
+
     /// ほかの処理で混んだマシンの模型。50 ミリ秒ごとの初めの 10 ミリ秒だけ CPU を 1 つ使え、
     /// 残りの 40 ミリ秒は 4 分の 1 の速さでしか進まない。`work` だけの CPU 時間がかかる処理の、経った時間を返す。
     /// 時計は測った分だけ進むので、実際の時間には頼らない。
