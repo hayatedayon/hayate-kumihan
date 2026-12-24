@@ -489,58 +489,6 @@ fn open_bytes_reads_each_format_from_memory() {
 }
 use std::io::Write;
 
-// ---- heading_toc: 探し方を線形にする前の実装と、同じ目次になること ----
-
-/// 線形の探し方にする前の、1 文字ずつずらして比べる実装。
-fn heading_offsets_reference(plain: &str, labels: &[String]) -> Vec<Option<usize>> {
-    let plain: Vec<char> = plain.chars().collect();
-    let mut search_from = 0usize;
-    let mut out = Vec::new();
-    for label in labels {
-        let label_chars: Vec<char> = label.chars().collect();
-        let offset = if label_chars.len() > plain.len() {
-            None
-        } else {
-            (search_from..=plain.len() - label_chars.len())
-                .find(|&i| plain[i..i + label_chars.len()] == label_chars[..])
-        };
-        if let Some(offset) = offset {
-            search_from = offset + label_chars.len();
-        }
-        out.push(offset);
-    }
-    out
-}
-
-#[test]
-fn heading_finder_agrees_with_the_one_character_at_a_time_search() {
-    // 小さな文字の集合から、くり返しと重なりの多い本文と見出しを作る。
-    let alphabet = ['a', 'b', 'あ', '漢', 'é', '\u{1F600}'];
-    let mut seed = 0x2545_F491_4F6C_DD1Du64;
-    let mut next = move |n: usize| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        (seed % n as u64) as usize
-    };
-    for _ in 0..400 {
-        let plain: String = (0..next(60))
-            .map(|_| alphabet[next(alphabet.len())])
-            .collect();
-        let labels: Vec<String> = (0..next(8))
-            .map(|_| {
-                (0..1 + next(5))
-                    .map(|_| alphabet[next(alphabet.len())])
-                    .collect()
-            })
-            .collect();
-        let expected = heading_offsets_reference(&plain, &labels);
-        let mut finder = HeadingFinder::new(&plain);
-        let got: Vec<Option<usize>> = labels.iter().map(|l| finder.find(l)).collect();
-        assert_eq!(got, expected, "plain={plain:?} labels={labels:?}");
-    }
-}
-
 #[test]
 fn heading_toc_keeps_its_offsets() {
     let html =
@@ -552,7 +500,7 @@ fn heading_toc_keeps_its_offsets() {
         .iter()
         .map(|e| (e.label.as_str(), e.level, e.char_offset.map(|o| o.get())))
         .collect();
-    // ルビの読みは本文に入らないので、ラベルにも入れず、親の字で位置を探す。
+    // ルビの読みは項目名にも本文にも入らない。
     assert_eq!(
         got,
         vec![
@@ -562,50 +510,6 @@ fn heading_toc_keeps_its_offsets() {
             ("第一章", 2, Some(25)),
         ]
     );
-    // 1 文字ずつ探していた実装と同じ位置になる。
-    let plain = crate::book::chapter_plain_text(&book.chapters[0]);
-    let labels: Vec<String> = book.toc.iter().map(|e| e.label.clone()).collect();
-    let expected = heading_offsets_reference(&plain, &labels);
-    let actual: Vec<Option<usize>> = book
-        .toc
-        .iter()
-        .map(|e| e.char_offset.map(|o| o.get()))
-        .collect();
-    assert_eq!(actual, expected);
-}
-
-#[test]
-fn heading_finder_stops_reading_when_its_budget_is_used_up() {
-    let plain = "a".repeat(1000) + "bc";
-    // 1 つ目は見つからず、残り全部の 1002 バイトを読む。
-    let mut finder = HeadingFinder::with_budget(&plain, 1500);
-    assert_eq!(finder.find("zz"), None);
-    // 2 つ目は見つかるが、読む量がもう足りないので探さない。
-    assert_eq!(finder.find("bc"), None);
-    // 予算が足りていれば見つかる。
-    let mut finder = HeadingFinder::with_budget(&plain, 5000);
-    assert_eq!(finder.find("zz"), None);
-    assert_eq!(finder.find("bc"), Some(1000));
-}
-
-/// 見出しの数が多く、どれも本文に見つからない入力でも、探す量に上限があるので、時間が 2 乗で増えない。
-/// 本文の長さは同じまま見出しの数を 4 倍にしたときの時間の比で確かめる（決まった秒数は CI の遅さで落ちる）。
-#[test]
-fn many_headings_that_are_not_in_the_text_do_not_make_the_toc_quadratic() {
-    crate::test_scaling::assert_not_quadratic("本文に無い見出しの数", 500, |headings| {
-        let mut html = String::from("<html><body>");
-        for i in 0..headings {
-            // 本文は `q` 要素にかぎ括弧を足すので、続けた字は本文に無い。
-            html.push_str(&format!("<h1>q<q></q>{i}</h1>"));
-        }
-        html.push_str(&format!("<p>{}</p></body></html>", "a".repeat(200_000)));
-        let start = crate::test_scaling::Stopwatch::start();
-        let book = parse_html_book(&html, "hint").unwrap();
-        let took = start.elapsed();
-        assert_eq!(book.toc.len(), headings);
-        assert!(book.toc.iter().all(|e| e.char_offset.is_none()));
-        took
-    });
 }
 
 #[test]
@@ -1565,7 +1469,7 @@ fn headings_are_read_like_the_text() {
         ("<h1><![CDATA[a<b]]></h1>", vec![(0, "a<b", Some(0))]),
         (
             "<h1><img src=\"t.png\" alt=\"扉\"/></h1><p>扉</p>",
-            vec![(0, "扉", None)],
+            vec![(0, "扉", Some(0))],
         ),
         ("<h1/><p>a</p><h1>一章</h1>", vec![(0, "一章", Some(2))]),
         (

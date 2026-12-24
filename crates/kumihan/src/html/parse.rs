@@ -135,6 +135,8 @@ pub(crate) fn parse_chapter_inner(
     // Anchors as (block index, inline index) at encounter time; resolved
     // to char offsets after offsets are assigned.
     let mut anchor_marks: Vec<(String, usize, usize)> = Vec::new();
+    // 見出しの (開きタグのバイト位置, 塊の番号)。開きタグから塊が始まる。
+    let mut heading_marks: Vec<(usize, usize)> = Vec::new();
     // (types, tag, id, block index, inline index)
     type SemanticMark = (Vec<String>, String, Option<String>, usize, usize);
     let mut semantic_marks: Vec<SemanticMark> = Vec::new();
@@ -373,6 +375,17 @@ pub(crate) fn parse_chapter_inner(
                     ));
                 }
             }
+        }
+        if opts.mark_headings
+            && !closing
+            && !self_closing
+            && matches!(name.as_str(), "h1" | "h2" | "h3")
+            && heading_marks.len() < MAX_ANCHORS
+        {
+            heading_marks.push((
+                lexeme.start,
+                blocks.len() + usize::from(!current.is_empty()),
+            ));
         }
         if !closing && anchor_marks.len() < MAX_ANCHORS {
             if let Some(id) = attrs.id().map(Cow::into_owned) {
@@ -1038,6 +1051,8 @@ pub(crate) fn parse_chapter_inner(
         Vec::new()
     };
 
+    let headings = heading_offsets(&heading_marks, &blocks, pos);
+
     if opts.build_blocks {
         blocks.retain(|b| {
             has_content(b)
@@ -1053,6 +1068,48 @@ pub(crate) fn parse_chapter_inner(
         plain_text,
         anchors,
         semantics,
+        headings,
+    }
+}
+
+/// 見出しの印を、そこから後ろの最初の見える字の文字位置にする。見える字が無ければ章の終わり。
+///
+/// 後ろの印から順に、次の印の塊の手前までを読むので、時間は塊と印の数に比例する。
+fn heading_offsets(marks: &[(usize, usize)], blocks: &[Block], end: usize) -> Vec<(usize, usize)> {
+    let mut offsets = vec![(0, end); marks.len()];
+    let mut next = (blocks.len(), end);
+    for (index, &(tag, block)) in marks.iter().enumerate().rev() {
+        let until = next.0.min(blocks.len());
+        let found = blocks
+            .get(block..until)
+            .into_iter()
+            .flatten()
+            .flat_map(|b| &b.inlines)
+            .find_map(first_visible);
+        let offset = found.unwrap_or(next.1);
+        offsets[index] = (tag, offset);
+        next = (block, offset);
+    }
+    offsets
+}
+
+/// 行内の最初の見える字の文字位置。画像と式は、その位置。
+fn first_visible(inline: &Inline) -> Option<usize> {
+    let after_blank = |text: &str, offset: usize| {
+        let rest = text.trim_start();
+        (!rest.is_empty()).then(|| offset + plain_char_count(&text[..text.len() - rest.len()]))
+    };
+    match inline {
+        Inline::Text {
+            text, char_offset, ..
+        } => after_blank(text, *char_offset),
+        Inline::Ruby {
+            base, char_offset, ..
+        } => after_blank(base, *char_offset),
+        Inline::Image { char_offset, .. }
+        | Inline::Math { char_offset, .. }
+        | Inline::Svg { char_offset, .. } => Some(*char_offset),
+        Inline::Break { .. } | Inline::CellEnd { .. } => None,
     }
 }
 

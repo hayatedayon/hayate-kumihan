@@ -23,6 +23,7 @@ pub(crate) fn plain_text_of_markup(xhtml: &str, href: &str) -> String {
                 build_plain_text: true,
                 build_semantics: false,
                 build_blocks: false,
+                mark_headings: false,
             },
         )
         .plain_text
@@ -43,6 +44,27 @@ pub(crate) struct ParseChapterOpts {
     pub(super) build_plain_text: bool,
     pub(super) build_semantics: bool,
     pub(super) build_blocks: bool,
+    /// 見出し（`h1`〜`h3`）の位置を控える。見出しから目次を作る読みだけが使う。
+    pub(super) mark_headings: bool,
+}
+
+/// 見出し（`h1`〜`h3`）の開きタグごとの、下ごしらえした字の中のバイト位置と、その見出しの
+/// 最初の見える字の文字位置。バイト位置の順に並ぶ。
+pub(crate) fn heading_positions(xhtml: &str, chapter_href: &str) -> Vec<(usize, usize)> {
+    crate::book::guarded_default(|| {
+        parse_chapter_inner(
+            xhtml,
+            chapter_href,
+            ParseChapterOpts {
+                relations: None,
+                build_plain_text: false,
+                build_semantics: false,
+                build_blocks: false,
+                mark_headings: true,
+            },
+        )
+        .headings
+    })
 }
 
 /// 組版用にブロックと章内アンカーだけを抽出する。
@@ -60,6 +82,7 @@ pub(crate) fn parse_blocks_for_layout(
             build_plain_text: false,
             build_semantics: false,
             build_blocks: true,
+            mark_headings: false,
         },
     );
     (parsed.blocks, parsed.elems, parsed.anchors)
@@ -78,6 +101,7 @@ pub(crate) fn parse_chapter_anchors(xhtml: &str, chapter_href: &str) -> HashMap<
             build_plain_text: false,
             build_semantics: false,
             build_blocks: false,
+            mark_headings: false,
         },
     )
     .anchors
@@ -99,6 +123,7 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
             plain_text: String::new(),
             anchors: HashMap::new(),
             semantics: Vec::new(),
+            headings: Vec::new(),
         },
         || {
             parse_chapter_inner(
@@ -109,6 +134,7 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
                     build_plain_text: true,
                     build_semantics: true,
                     build_blocks: true,
+                    mark_headings: false,
                 },
             )
         },
@@ -126,6 +152,7 @@ pub(crate) fn parse_chapter_without_relations(xhtml: &str, chapter_href: &str) -
             plain_text: String::new(),
             anchors: HashMap::new(),
             semantics: Vec::new(),
+            headings: Vec::new(),
         },
         || {
             parse_chapter_inner(
@@ -136,6 +163,7 @@ pub(crate) fn parse_chapter_without_relations(xhtml: &str, chapter_href: &str) -
                     build_plain_text: true,
                     build_semantics: true,
                     build_blocks: true,
+                    mark_headings: false,
                 },
             )
         },

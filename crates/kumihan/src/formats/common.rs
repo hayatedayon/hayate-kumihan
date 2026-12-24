@@ -1,7 +1,9 @@
 //! Helpers the format readers share: titles, XHTML wrapping, headings, entities.
 
 use super::*;
-use crate::html::{attr_value, attributes, local_of, prepare, Gathered, Node, Nodes};
+use crate::html::{
+    attr_value, attributes, heading_positions, local_of, prepare, Gathered, Node, Nodes,
+};
 
 pub(crate) fn title_hint(path: &Path) -> String {
     path.file_stem()
@@ -78,76 +80,16 @@ pub(crate) fn language_attrs(html: &str, tag: &str) -> String {
     out
 }
 
-/// The most bytes of chapter text that looking up heading offsets may read
-/// over a whole chapter. Looking up one heading reads up to its text, or all
-/// the rest of the chapter when the text is not there (a heading with ruby
-/// reads differently from the plain text), so many headings that are not found
-/// add up to the headings × the chapter. After this many bytes, headings that
-/// come later get no offset (256 MiB: a book of 100,000 characters with 1,000 such
-/// headings reads 100 MB of it).
-pub(crate) const MAX_HEADING_SCAN_BYTES: usize = 1 << 28;
-
-/// Finds the headings of one chapter in its plain text, one after the other:
-/// each heading is searched for from the end of the one found before.
-pub(crate) struct HeadingFinder<'a> {
-    plain: &'a str,
-    /// Where the next search starts, in bytes and in characters.
-    from_byte: usize,
-    from_char: usize,
-    /// What may still be read.
-    budget: usize,
-}
-
-impl<'a> HeadingFinder<'a> {
-    pub(crate) fn new(plain: &'a str) -> Self {
-        Self::with_budget(plain, MAX_HEADING_SCAN_BYTES)
-    }
-
-    pub(crate) fn with_budget(plain: &'a str, budget: usize) -> Self {
-        Self {
-            plain,
-            from_byte: 0,
-            from_char: 0,
-            budget,
-        }
-    }
-
-    /// The character offset of the first `label` at or after the end of the
-    /// previous one found, or `None`. A heading that is not found does not move
-    /// the start.
-    pub(crate) fn find(&mut self, label: &str) -> Option<usize> {
-        let rest = &self.plain[self.from_byte..];
-        // Read no more than what is left of the budget.
-        let mut window = rest.len().min(self.budget);
-        while !rest.is_char_boundary(window) {
-            window -= 1;
-        }
-        let hit = rest[..window].find(label);
-        // `find` has read the text up to the match, or all of the window.
-        let read = hit.map_or(window, |at| at + label.len());
-        self.budget -= read.min(self.budget);
-        if hit.is_none() && window < rest.len() {
-            // The budget ran out before the end: nothing is searched any more.
-            self.budget = 0;
-        }
-        let at = hit?;
-        // Both sides are UTF-8, so a match always starts on a character boundary.
-        let offset = self.from_char + rest[..at].chars().count();
-        self.from_byte += at + label.len();
-        self.from_char = offset + label.chars().count();
-        Some(offset)
-    }
-}
-
-/// TOC from h1-h3 headings in one chapter, offsets resolved
-/// sequentially against the chapter plain text.
+/// TOC from h1-h3 headings in one chapter. The offset of each heading is the
+/// one the text reading marks at its start tag.
 pub(crate) fn heading_toc(book: &Book, href: &str) -> Vec<TocEntry> {
     let mut toc = Vec::new();
     let Some(chapter) = book.chapters.first() else {
         return toc;
     };
-    let plain = crate::book::chapter_plain_text(chapter);
-    let mut finder = HeadingFinder::new(&plain);
+    // 本文の読みが控えた位置。開きタグのバイト位置で突き合わせる（順番では突き合わせない。
+    // 本文の読みが飛ばす所の見出しには控えが無い）。
+    let positions = heading_positions(&chapter.xhtml, &chapter.href);
     // 本文と同じ下ごしらえと区切り方で読む。
     let cleaned = prepare(&chapter.xhtml);
     let mut nodes = Nodes::new(&cleaned);
@@ -192,10 +134,10 @@ pub(crate) fn heading_toc(book: &Book, href: &str) -> Vec<TocEntry> {
             continue;
         }
         truncate_chars(&mut label, MAX_HEADING_CHARS);
-        // 画像だけの見出しは、本文に探す字が無い。
-        let mut key = heading.search_key().to_string();
-        truncate_chars(&mut key, MAX_HEADING_CHARS);
-        let offset = (!key.is_empty()).then(|| finder.find(&key)).flatten();
+        let offset = positions
+            .binary_search_by_key(&open.start, |&(tag, _)| tag)
+            .ok()
+            .map(|at| positions[at].1);
         toc.push(TocEntry {
             label,
             href: href.to_string(),
