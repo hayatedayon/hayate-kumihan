@@ -562,12 +562,21 @@ pub(super) fn element_tree(
     let mut ns_frames: Vec<Vec<(String, String)>> = Vec::new();
     let mut root_decls: Vec<(String, String)> = Vec::new();
     let mut skip_depth = 0usize;
-    let mut lexer = Lexer::new(xhtml, BODY);
+    let mut lexer = Lexer::new(xhtml);
     while let Some(lexeme) = lexer.next_lexeme() {
         if skip_depth == 0 && !lexeme.text.is_empty() {
             if let Some(&top) = stack.last() {
                 has_text[top] = true;
             }
+        }
+        if let Some(literal) = lexer.literal(&lexeme) {
+            // CDATA の区画の字も、`:empty` の中身に数える。
+            if skip_depth == 0 && !literal.is_empty() {
+                if let Some(&top) = stack.last() {
+                    has_text[top] = true;
+                }
+            }
+            continue;
         }
         let Some(tag) = lexer.body(&lexeme) else {
             break;

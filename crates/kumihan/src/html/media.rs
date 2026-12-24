@@ -50,10 +50,10 @@ pub(crate) fn srcset_pick(srcset: &str) -> Option<String> {
 /// subscripts and `√` for roots. This is deliberately not a
 /// math typesetter (see README).
 pub(crate) fn mathml_to_text(markup: &str) -> String {
-    // `alttext` は `math` の開きタグのものだけを読む。引用符の中の `>` はタグの終わりにしない。
-    let root_end = tag_end(markup)
-        .or_else(|| markup.find('>'))
-        .unwrap_or(markup.len());
+    // `alttext` は `math` の開きタグのものだけを読む。
+    let root_end = TagEnds::default()
+        .end(markup, 0)
+        .map_or(markup.len(), |end| end - 1);
     if let Some(alt) = tag_attr(&markup[..root_end], "alttext") {
         if !alt.trim().is_empty() {
             return alt.into_owned();
@@ -67,18 +67,24 @@ pub(crate) fn mathml_to_text(markup: &str) -> String {
     // duplicate the presentation), so it must not enter the
     // plain text either.
     let mut hidden_depth = 0usize;
-    let mut rest = markup;
-    while let Some(lt) = rest.find('<') {
-        let (text, tail) = rest.split_at(lt);
+    // CDATA の区画で区切れた字。
+    let mut pending = String::new();
+    let mut lexer = Lexer::new(markup);
+    while let Some(lexeme) = lexer.next_lexeme() {
         if hidden_depth == 0 {
-            let text = decode_entities(text);
-            if !text.trim().is_empty() {
-                out.push_str(text.trim());
-            }
+            pending.push_str(&decode_entities(lexeme.text));
         }
-        let Some(gt) = tail.find('>') else { break };
-        let tag = &tail[1..gt];
-        rest = &tail[gt + 1..];
+        if let Some(literal) = lexer.literal(&lexeme) {
+            if hidden_depth == 0 {
+                pending.push_str(literal);
+            }
+            continue;
+        }
+        out.push_str(pending.trim());
+        pending.clear();
+        let Some(tag) = lexer.body(&lexeme) else {
+            break;
+        };
         let closing = tag.starts_with('/');
         let self_closing = tag.ends_with('/');
         let name = tag_local_name(tag);

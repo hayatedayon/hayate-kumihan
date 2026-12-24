@@ -303,7 +303,7 @@ pub(crate) const SUPPORTED_SWITCH_NS: &[&str] = &[
 /// 本文の始まり（`body` の開きタグ）の位置。コメント・CDATA・`script`・`style` の中の `<body` は数えない。
 /// 時間は長さに比例する。
 pub(crate) fn body_start(xhtml: &str) -> Option<usize> {
-    let mut lexer = Lexer::new(xhtml, COMMENTS);
+    let mut lexer = Lexer::new(xhtml);
     while let Some(lexeme) = lexer.next_lexeme() {
         let Some(tag) = lexer.body(&lexeme) else {
             continue;

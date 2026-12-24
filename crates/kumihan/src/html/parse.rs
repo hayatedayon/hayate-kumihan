@@ -184,19 +184,44 @@ pub(crate) fn parse_chapter_inner(
     // The tag just read opens `pre` / `textarea` / `listing`: a browser
     // drops one newline that comes right after it.
     let mut after_pre_start = false;
-    let mut lexer = Lexer::new(xhtml, BODY);
+    // CDATA の区画で区切れた字。次のタグの前の字とつないで、1 つの字の並びにする。
+    let mut pending = String::new();
+    // 直前のタグが `<br>`。すぐ後ろの `</br>` は、同じ 1 つの改行。
+    let mut after_br = false;
+    let mut lexer = Lexer::new(xhtml);
     let mut node_count = 0usize;
+    let mut truncated = false;
     while let Some(lexeme) = lexer.next_lexeme() {
         node_count += 1;
         if node_count > MAX_CHAPTER_NODES {
+            truncated = true;
             break;
         }
         let text = lexeme.text;
+        if let Some(literal) = lexer.literal(&lexeme) {
+            if skip_depth == 0 && rp_depth == 0 {
+                let mut text = decode_entities(text);
+                if after_pre_start {
+                    text = without_leading_newline(text);
+                }
+                after_pre_start &= text.is_empty() && literal.is_empty();
+                pending.push_str(&text);
+                pending.push_str(literal);
+            }
+            continue;
+        }
         let after_pre = std::mem::take(&mut after_pre_start);
+        let closes_br = std::mem::take(&mut after_br)
+            && pending.is_empty()
+            && text.bytes().all(|b| b.is_ascii_whitespace());
         if skip_depth == 0 && rp_depth == 0 {
             let mut text = decode_entities(text);
             if after_pre {
                 text = without_leading_newline(text);
+            }
+            if !pending.is_empty() {
+                pending.push_str(&text);
+                text = std::mem::take(&mut pending);
             }
             if !text.is_empty() {
                 if let Some((base, rt, in_rt, _)) = ruby.last_mut() {
@@ -607,7 +632,17 @@ pub(crate) fn parse_chapter_inner(
                     }
                 }
             }
-            "br" => current.push(Inline::Break { char_offset: 0 }),
+            "br" => {
+                if !(closing && closes_br) {
+                    // ルビの読みの中の改行は、読みの字にして、本文の字に数えない。
+                    if let Some((_, rt, true, _)) = ruby.last_mut() {
+                        rt.push('\n');
+                    } else {
+                        current.push(Inline::Break { char_offset: 0 });
+                    }
+                }
+                after_br = !closing && !self_closing;
+            }
             "hr" => {
                 // Thematic break. The inline is an empty text that marks the
                 // place: the layout draws the rule from the element's style,
@@ -771,6 +806,25 @@ pub(crate) fn parse_chapter_inner(
                 }
             }
             _ => {}
+        }
+    }
+    // 最後のタグの後ろの字は、`<` を含むときと、前に CDATA の区画の字があるときだけ本文にする。
+    let rest = lexer.rest();
+    if !truncated && skip_depth == 0 && rp_depth == 0 && (!pending.is_empty() || rest.contains('<'))
+    {
+        pending.push_str(&decode_entities(rest));
+        if let Some((base, rt, in_rt, _)) = ruby.last_mut() {
+            if *in_rt {
+                rt.push_str(&pending);
+            } else {
+                base.push_str(&pending);
+            }
+        } else {
+            current.push(Inline::Text {
+                text: pending,
+                ctx: context(&elems, &stack, chapter_href),
+                char_offset: 0,
+            });
         }
     }
     flush(&mut blocks, &cur_tag, &cur_class, cur_elem, &mut current);

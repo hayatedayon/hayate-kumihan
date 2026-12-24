@@ -64,14 +64,13 @@ fn indexable(src: &str, len: usize) -> &str {
     }
 }
 
-/// `src` を `rules` で区切り、`classify` が値を返すタグごとに、その値とタグの位置を渡す。
+/// `src` を区切り、`classify` が値を返すタグごとに、その値とタグの位置を渡す。
 fn for_each_tag(
     src: &str,
-    rules: LexRules,
     classify: impl Fn(&str) -> Option<(usize, bool)>,
     mut each: impl FnMut(usize, bool, u32, u32),
 ) {
-    let mut lexer = Lexer::new(indexable(src, src.len()), rules);
+    let mut lexer = Lexer::new(indexable(src, src.len()));
     while let Some(lexeme) = lexer.next_lexeme() {
         if let Some((name, closing)) = lexer.body(&lexeme).and_then(&classify) {
             each(name, closing, lexeme.start as u32, lexeme.end as u32);
@@ -80,12 +79,11 @@ fn for_each_tag(
 }
 
 impl NextTags {
-    /// `src` を `rules` で区切り、`classify` が名前の番号（`count` 未満）を返すタグの対応を取る。
+    /// `src` を区切り、`classify` が名前の番号（`count` 未満）を返すタグの対応を取る。
     /// `classify` は、番号と閉じタグかどうかを返す。自己終了の開きタグには `None` を返す。
     /// 深さが `MAX_ELEMENT_DEPTH` を超える入れ子を持つ開きタグは、対応なしにする。
     pub(super) fn scan(
         src: &str,
-        rules: LexRules,
         count: usize,
         classify: impl Fn(&str) -> Option<(usize, bool)>,
     ) -> Self {
@@ -93,7 +91,7 @@ impl NextTags {
         let mut open: Vec<OpenTags> = (0..count).map(|_| OpenTags::default()).collect();
         // 直前の開きタグより後ろで、最後の閉じタグ。
         let mut close = vec![None; count];
-        for_each_tag(src, rules, classify, |name, closing, start, end| {
+        for_each_tag(src, classify, |name, closing, start, end| {
             let tags = &mut names[name];
             if closing {
                 close[name] = Some(start);
@@ -156,7 +154,7 @@ pub(super) fn foreign_close_tags(src: &str) -> CloseTags {
     };
     let mut names: [Vec<(u32, u32)>; 2] = Default::default();
     let mut open: [OpenTags; 2] = Default::default();
-    for_each_tag(src, BODY, classify, |name, closing, start, end| {
+    for_each_tag(src, classify, |name, closing, start, end| {
         if !closing {
             open[name].push(start);
         } else if let Some(start) = open[name].close() {
@@ -175,7 +173,7 @@ mod tests {
 
     /// 名前 `a`（番号 0）の表。`x:a` は表に載せず、引く位置にだけ使う。
     fn every(src: &str) -> NextTags {
-        NextTags::scan(src, INERT, 1, |tag| {
+        NextTags::scan(src, 1, |tag| {
             let closing = tag.starts_with('/');
             if !closing && tag.ends_with('/') {
                 return None;

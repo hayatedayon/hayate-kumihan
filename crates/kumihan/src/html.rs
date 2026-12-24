@@ -17,7 +17,7 @@ mod tree;
 
 pub(crate) use elem::*;
 pub(crate) use inert::*;
-use lex::{LexRules, LexemeKind, Lexer, BODY, COMMENTS, INERT};
+pub(crate) use lex::{LexemeKind, Lexer, TagEnds};
 pub(crate) use media::*;
 pub use model::*;
 pub(crate) use parse::*;

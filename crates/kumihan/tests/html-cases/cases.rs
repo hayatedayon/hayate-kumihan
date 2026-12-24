@@ -33,7 +33,7 @@ fn known(name: &'static str, note: &'static str, body: &str) -> Case {
     }
 }
 
-/// 本文と CFI が同じ位置を指すが、今の読みが不具合だと分かっている入力。表にだけ今の値の注記を残す。
+/// 往復の検査は通るが、今の値を変える予定がある入力。表に今の値の説明を残す。
 fn noted(name: &'static str, note: &'static str, body: &str) -> Case {
     Case {
         note,
@@ -137,6 +137,9 @@ fn many_attrs(n: usize) -> String {
     s
 }
 
+const UNCLOSED_SIBLING: &str =
+    "今の値: 閉じない要素が親の兄弟になる。数えるための木を作り直すと変わる";
+
 pub fn cases() -> Vec<Case> {
     vec![
         case("plain", "<h1>第一章</h1><p>彼は書いた。</p><p>海が見えた。</p>"),
@@ -192,10 +195,10 @@ pub fn cases() -> Vec<Case> {
         drift("pre-crlf", "<pre>一\r\n二\r\n三</pre><p>後</p>"),
         drift("crlf-text", "<p>一行目\r\n二行目\r\n三行目</p><p>後</p>"),
         drift("td-self-closing", "<table><tr><td>甲</td><td/><td>丙</td></tr></table><p>後</p>"),
-        drift("br-close-tag", "<p>一<br></br>二</p>"),
-        drift("br-in-rt", "<p><ruby>漢<rt>か<br/>ん</rt></ruby>字</p>"),
-        drift("cdata", "<p>前<![CDATA[a<b]]>後</p><p>次</p>"),
-        drift("attr-gt", r#"<p title="a>b">本文<span title="c>d">続</span>後</p>"#),
+        case("br-close-tag", "<p>一<br></br>二</p>"),
+        case("br-in-rt", "<p><ruby>漢<rt>か<br/>ん</rt></ruby>字</p>"),
+        case("cdata", "<p>前<![CDATA[a<b]]>後</p><p>次</p>"),
+        case("attr-gt", r#"<p title="a>b">本文<span title="c>d">続</span>後</p>"#),
         drift("template", "<p>前<template><p>隠れた段落</p><span>字</span></template>後</p><p>次</p>"),
         drift(
             "epub-switch",
@@ -230,13 +233,25 @@ y</pre><p>彼は<ruby>漢字<rt>かんじ</rt></ruby>後<template><p>隠</p></te
         case("body-with-attrs-inside", r#"<body class="x"><p>a</p></body><p>b</p>"#),
         case("html-inside-body", r#"<html class="inner"><p>a</p></html><p>b</p>"#),
         // 字句の癖: 属性値の `>`、コメント、閉じない引用符、`script`。
-        known("attr-gt-and-comment", "今の値: 位置を CFI にして戻すと、本文の位置から外れる（属性値の `>` の後のコメント）", r#"<p title="a>b"><!-- c -->x</p>"#),
+        case("attr-gt-and-comment", r#"<p title="a>b"><!-- c -->x</p>"#),
         case("comment-start-in-attr", r#"<p title="<!--">x</p>-->y"#),
         case("template-attr-gt", r#"<template><p title="a>b"></template>x<p>y</p>"#),
         case("unclosed-quote", r#"<p title="a>b</p><p>次</p>"#),
         case("unclosed-single-quote", "<p title='x>y</p>z<p>次</p>"),
+        known("unclosed-quote-comment", "今の値: 位置を CFI にして戻すと、本文の位置から外れる（閉じない引用符の中のコメント）", r#"<p t="x>本文<!-- c -->続き"です>後</p><p>次</p>"#),
+        noted("unclosed-quote-at-end", "今の値: 閉じない引用符が `</body>` を飲み、どの位置の CFI も章の根になる", r#"<p>前</p><p class=""#),
         case("script-comment-start", "<script>var a = \"<!--\";</script><p>x</p>"),
-        noted("script-with-lt", "今の値: `script` の中の `<` から後ろが、本文にも CFI にも入らない", "<script>if (a < b) {}</script><p>後</p><p>末</p>"),
+        case("script-with-lt", "<script>if (a < b) {}</script><p>後</p><p>末</p>"),
+        // 章の字が消えないこと: 字の `<`、閉じない CDATA、引用符の中の `<`。
+        case("lone-lt", "<p>a < b</p><p>1<2 <漢></p>"),
+        noted("lone-lt-tail", UNCLOSED_SIBLING, "<p>前</p><p>a < b"),
+        noted(
+            "unclosed-cdata",
+            UNCLOSED_SIBLING,
+            "<p><![CDATA[abc</p><p>次</p>",
+        ),
+        case("attr-lt-gt", r#"<p title="a<b>c">本文</p>"#),
+        noted("br-blank-close-tag", "今の値: `</br>` の改行が CFI の木に無く、後ろの字が 1 字ずれる", "<p>一<br>\n </br>二</br>三</p>"),
         case("style-block", "<style>p { color: red }</style><p>本文</p>"),
         // `tag_attr` の癖。
         case("attr-data-id", r#"<p data-id="x" id="real">a</p><p data-id="y">b</p>"#),
@@ -315,11 +330,8 @@ pub fn raw_cases() -> Vec<RawCase> {
             "<p>a</p>tail",
         ),
         raw("raw-no-shell-paragraphs", "<p>a</p><p>b</p>"),
-        raw_noted(
-            "raw-script-lt",
-            "今の値: `script` の中の `<` から後ろが、本文にも CFI にも入らない",
-            "<html><body><script>if (a < b) {}</script><p>後</p></body></html>",
-        ),
+        raw("raw-script-lt", "<html><body><script>if (a < b) {}</script><p>後</p></body></html>"),
+        raw("raw-script-cdata", "<html><body><script><![CDATA[a</script>]]></script><p>後</p></body></html>"),
         raw("raw-cdata", "<html><body><p>前<![CDATA[a<b]]>後</p></body></html>"),
         raw("raw-comment-in-head", "<html><head><!-- c --><title>t</title></head><body><p>a</p></body></html>"),
         raw("raw-epub-namespace", "<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\"><body><section epub:type=\"chapter\" id=\"c1\"><p>本文</p></section></body></html>"),

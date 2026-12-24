@@ -71,7 +71,7 @@ pub(crate) fn without_comments(xhtml: &str) -> Cow<'_, str> {
     }
     let mut out = Splice::new(xhtml);
     let mut kept = 0;
-    let mut lexer = Lexer::new(xhtml, COMMENTS);
+    let mut lexer = Lexer::new(xhtml);
     while let Some(lexeme) = lexer.next_lexeme() {
         if lexeme.kind == LexemeKind::Comment {
             out.keep(kept, lexeme.start);
@@ -108,7 +108,7 @@ fn without_inert(xhtml: &str) -> Cow<'_, str> {
     if !may_hold_inert(xhtml) {
         return Cow::Borrowed(xhtml);
     }
-    let spans = NextTags::scan(xhtml, INERT, NAMES.len(), |tag| {
+    let spans = NextTags::scan(xhtml, NAMES.len(), |tag| {
         let closing = tag.starts_with('/');
         if !closing && tag.trim_end().ends_with('/') {
             return None;
@@ -143,11 +143,11 @@ impl Inert<'_> {
             return;
         }
         let mut kept = from;
-        let mut lexer = Lexer::new(&self.src[..to], INERT);
+        let mut lexer = Lexer::new(&self.src[..to]);
         lexer.seek(from);
         while let Some(lexeme) = lexer.next_lexeme() {
             let Some(tag) = lexer.body(&lexeme) else {
-                break;
+                continue;
             };
             let (prefix, local) = tag_qname(tag);
             let opening = !tag.starts_with('/') && !tag.trim_end().ends_with('/');
@@ -183,12 +183,12 @@ impl Inert<'_> {
     /// `from..to` の要素の中身の範囲。開きタグの後ろから、最後の `</` の前まで。
     fn inner(&self, from: usize, to: usize) -> (usize, usize) {
         let markup = &self.src[from..to];
-        let Some(gt) = tag_end(markup) else {
+        let Some(end) = TagEnds::default().end(markup, 0) else {
             return (to, to);
         };
-        let inner = &markup[gt + 1..];
+        let inner = &markup[end..];
         let len = inner.rfind("</").unwrap_or(inner.len());
-        (from + gt + 1, from + gt + 1 + len)
+        (from + end, from + end + len)
     }
 
     /// `from..to` の `epub:switch` の、読む枝の中身。最初の、読める名前空間を求める `epub:case`。
@@ -196,11 +196,11 @@ impl Inert<'_> {
     fn branch(&self, from: usize, to: usize) -> Option<(usize, usize)> {
         let (from, to) = self.inner(from, to);
         let mut default = None;
-        let mut lexer = Lexer::new(&self.src[..to], INERT);
+        let mut lexer = Lexer::new(&self.src[..to]);
         lexer.seek(from);
         while let Some(lexeme) = lexer.next_lexeme() {
             let Some(tag) = lexer.body(&lexeme) else {
-                break;
+                continue;
             };
             let (prefix, local) = tag_qname(tag);
             let name = match local.as_str() {
