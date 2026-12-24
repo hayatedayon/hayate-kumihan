@@ -551,7 +551,12 @@ mod tests {
         for book in super::rtl_books::books() {
             let book = crate::open_bytes(&book.epub, crate::formats::Format::Epub).expect("open");
             for chapter in &book.chapters {
-                for line in crate::book::chapter_plain_text(chapter).split(['\r', '\n']) {
+                // `same_glyphs` は段落の区切りを含まない 1 行を受ける。区切りは UAX #9 の B の字
+                // （改行のほか U+2029 など）。
+                let text = crate::book::chapter_plain_text(chapter);
+                for line in
+                    text.split(|c| unicode_bidi::bidi_class(c) == unicode_bidi::BidiClass::B)
+                {
                     same_glyphs(&mut fs, line);
                     lines += usize::from(!line.is_empty());
                 }
