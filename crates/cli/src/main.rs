@@ -53,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         book.metadata.creators,
         book.metadata.language,
         book.metadata.publisher,
-        book.cover.as_ref().map(|c| c.href.as_str()),
+        book.cover.as_ref().map(|c| c.href()),
         book.cover_bytes().map(|b| b.len()).unwrap_or(0)
     );
     for entry in &book.toc {

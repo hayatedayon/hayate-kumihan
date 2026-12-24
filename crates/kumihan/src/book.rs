@@ -277,6 +277,10 @@ pub struct Book {
     /// scripts or fetches remote resources, and scripted
     /// chapters still typeset their static text.
     pub content_features: Vec<String>,
+    /// The format the book was opened as; `None` for a book built by hand.
+    pub(crate) format: Option<crate::formats::Format>,
+    /// What keeps parts of the book from being read.
+    pub(crate) protection: crate::info::Protection,
 }
 
 /// Which side of a spread a fixed-layout page belongs on
@@ -518,7 +522,18 @@ impl Book {
     /// never run. A panic while building is an
     /// [`ErrorKind::Panicked`](crate::ErrorKind::Panicked) error.
     pub fn from_html(html: &str, title_hint: &str) -> Result<Book> {
-        crate::book::guard(|| Ok(crate::formats::html_book(html, title_hint)))
+        crate::book::guard(|| {
+            let mut book = crate::formats::html_book(html, title_hint);
+            book.format = Some(crate::formats::Format::Html);
+            Ok(book)
+        })
+    }
+
+    /// The bibliographic facts of the book, the same [`BookInfo`](crate::BookInfo)
+    /// that [`open_info`](crate::open_info) gets without opening it. It is made from
+    /// the book's fields as they are now. The cover carries the image bytes.
+    pub fn info(&self) -> crate::info::BookInfo {
+        crate::info::BookInfo::of_book(self)
     }
 
     /// Plain text of a char range in one chapter, for copying a
@@ -988,13 +1003,62 @@ pub struct AccessibilityMetadata {
 }
 
 /// A declared cover image.
+///
+/// [`Book::cover`](crate::Book::cover) names the image; [`BookInfo::cover`](crate::BookInfo::cover)
+/// also carries its bytes and size, so that a shelf of books can be drawn
+/// without opening them.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Cover {
+    pub(crate) href: String,
+    pub(crate) media_type: String,
+    pub(crate) width: Option<u32>,
+    pub(crate) height: Option<u32>,
+    pub(crate) bytes: Option<Arc<[u8]>>,
+    /// The image is encrypted, so its bytes are no picture.
+    pub(crate) encrypted: bool,
+}
+
+impl Cover {
+    /// A cover that names an image of a book, for building a [`Book`] by hand
+    /// (see [`Book::insert_image`]). It carries no bytes and no size.
+    pub fn new(href: impl Into<String>, media_type: impl Into<String>) -> Self {
+        Self {
+            href: href.into(),
+            media_type: media_type.into(),
+            width: None,
+            height: None,
+            bytes: None,
+            encrypted: false,
+        }
+    }
+
     /// Archive path of the image, the key for [`Book::image`].
-    pub href: String,
+    pub fn href(&self) -> &str {
+        &self.href
+    }
+
     /// Media type of the image.
-    pub media_type: String,
+    pub fn media_type(&self) -> &str {
+        &self.media_type
+    }
+
+    /// Width of the image in its own pixels, when the bytes were read and say it.
+    pub fn width(&self) -> Option<u32> {
+        self.width
+    }
+
+    /// Height of the image in its own pixels, when the bytes were read and say it.
+    pub fn height(&self) -> Option<u32> {
+        self.height
+    }
+
+    /// The encoded image, when it was read: present on the cover of a
+    /// [`BookInfo`](crate::BookInfo) for an image within the cover limit
+    /// (16 MiB) that is not encrypted. Cloning is cheap.
+    pub fn bytes(&self) -> Option<&Arc<[u8]>> {
+        self.bytes.as_ref()
+    }
 }
 
 /// One table-of-contents entry, in document order.

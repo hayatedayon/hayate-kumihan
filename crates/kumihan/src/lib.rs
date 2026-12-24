@@ -186,6 +186,7 @@ mod glyph_position_tests;
 mod heading_break_tests;
 mod html;
 mod image;
+mod info;
 #[cfg(test)]
 mod justify_default_tests;
 #[cfg(feature = "kfx")]
@@ -447,6 +448,7 @@ pub use fonts::{
     GlyphImageKind, MAX_SCALE, MIN_SCALE,
 };
 pub use formats::Format;
+pub use info::{open_info, open_info_reader, BookInfo, Protection};
 
 /// Open a book from a file. The format is chosen by the extension of `path`
 /// ([`Format::from_path`]); an extension that is not known is an

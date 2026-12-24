@@ -85,58 +85,62 @@ pub(crate) fn enrich_renditions<R: Read + Seek>(
         let Ok(opf) = read_entry(zip, &rendition.package_href) else {
             continue;
         };
-        let mut reader = quick_xml::Reader::from_str(&opf);
-        let mut capture: Option<String> = None;
-        loop {
-            match reader.read_event() {
-                Ok(quick_xml::events::Event::Start(e)) => {
-                    let name = e.name();
-                    match name.as_ref() {
-                        "dc:title" | "dc:language" => {
-                            capture = Some(name.as_ref().to_string());
-                        }
-                        "meta" => {
-                            if let Some(prop) = attr(&e, "property") {
-                                if matches!(prop.as_str(), "rendition:layout" | "schema:accessMode")
-                                {
-                                    capture = Some(prop);
-                                }
-                            }
-                        }
-                        // Metadata is over; stop scanning.
-                        "manifest" | "spine" => break,
-                        _ => {}
+        enrich_rendition(rendition, &opf);
+    }
+}
+
+/// [`enrich_renditions`] for one package document that has been read.
+fn enrich_rendition(rendition: &mut PublicationRendition, opf: &str) {
+    let mut reader = quick_xml::Reader::from_str(opf);
+    let mut capture: Option<String> = None;
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Start(e)) => {
+                let name = e.name();
+                match name.as_ref() {
+                    "dc:title" | "dc:language" => {
+                        capture = Some(name.as_ref().to_string());
                     }
-                }
-                Ok(quick_xml::events::Event::Text(t)) => {
-                    if let Some(name) = &capture {
-                        let value = decode_entities(&t).trim().to_string();
-                        if !value.is_empty() && value.len() <= MAX_METADATA_VALUE_BYTES {
-                            match name.as_str() {
-                                "dc:title" => {
-                                    rendition.title.get_or_insert(value);
-                                }
-                                "dc:language" => {
-                                    rendition.language.get_or_insert(value);
-                                }
-                                "rendition:layout" => {
-                                    rendition.layout.get_or_insert(value);
-                                }
-                                "schema:accessMode"
-                                    if rendition.access_modes.len() < 32
-                                        && !rendition.access_modes.contains(&value) =>
-                                {
-                                    rendition.access_modes.push(value);
-                                }
-                                _ => {}
+                    "meta" => {
+                        if let Some(prop) = attr(&e, "property") {
+                            if matches!(prop.as_str(), "rendition:layout" | "schema:accessMode") {
+                                capture = Some(prop);
                             }
                         }
                     }
+                    // Metadata is over; stop scanning.
+                    "manifest" | "spine" => break,
+                    _ => {}
                 }
-                Ok(quick_xml::events::Event::End(_)) => capture = None,
-                Ok(quick_xml::events::Event::Eof) | Err(_) => break,
-                _ => {}
             }
+            Ok(quick_xml::events::Event::Text(t)) => {
+                if let Some(name) = &capture {
+                    let value = decode_entities(&t).trim().to_string();
+                    if !value.is_empty() && value.len() <= MAX_METADATA_VALUE_BYTES {
+                        match name.as_str() {
+                            "dc:title" => {
+                                rendition.title.get_or_insert(value);
+                            }
+                            "dc:language" => {
+                                rendition.language.get_or_insert(value);
+                            }
+                            "rendition:layout" => {
+                                rendition.layout.get_or_insert(value);
+                            }
+                            "schema:accessMode"
+                                if rendition.access_modes.len() < 32
+                                    && !rendition.access_modes.contains(&value) =>
+                            {
+                                rendition.access_modes.push(value);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ok(quick_xml::events::Event::End(_)) => capture = None,
+            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            _ => {}
         }
     }
 }
@@ -618,6 +622,9 @@ pub(crate) struct Package {
     /// the book is vertical is decided by [`crate::direction::is_vertical`].
     pub(crate) rtl_spine: bool,
     pub(crate) page_progression: PageProgressionDirection,
+    /// Whether a spine gives the page progression; `page_progression` is left
+    /// to right when none does.
+    pub(crate) progression_declared: bool,
     pub(crate) rendition: Rendition,
     /// EPUB 2 `<reference>` elements: (type, title, href). Only the full
     /// opening reads the guide.
@@ -646,6 +653,7 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
     let mut fixed_layout = false;
     let mut rtl_spine = false;
     let mut page_progression = PageProgressionDirection::Ltr;
+    let mut progression_declared = false;
     let mut rendition = Rendition::default();
     let mut guide_raw: Vec<(String, String, String)> = Vec::new();
     let mut unique_identifier_id: Option<String> = None;
@@ -759,9 +767,11 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
                             Some("rtl") => {
                                 rtl_spine = true;
                                 page_progression = PageProgressionDirection::Rtl;
+                                progression_declared = true;
                             }
                             Some("ltr") => {
                                 page_progression = PageProgressionDirection::Ltr;
+                                progression_declared = true;
                             }
                             _ => {}
                         }
@@ -1030,6 +1040,7 @@ pub(crate) fn parse_package(opf: &str) -> Result<Package> {
         fixed_layout,
         rtl_spine,
         page_progression,
+        progression_declared,
         rendition,
         guide_raw,
         unique_id,
@@ -1060,11 +1071,25 @@ pub(crate) fn locate_package<R: Read + Seek>(
     if renditions.is_empty() {
         return Err(Error::missing("rootfile"));
     }
-    enrich_renditions(zip, &mut renditions);
+    // A book with one rendition, the usual one, has its package read once.
+    let only = match renditions.as_mut_slice() {
+        [rendition] => {
+            let opf = read_entry(zip, &rendition.package_href)?;
+            enrich_rendition(rendition, &opf);
+            Some(opf)
+        }
+        _ => {
+            enrich_renditions(zip, &mut renditions);
+            None
+        }
+    };
     let selected = select_rendition(&renditions, options)?;
     renditions[selected].selected = true;
     let opf_path = renditions[selected].package_href.clone();
-    let opf = read_entry(zip, &opf_path)?;
+    let opf = match only {
+        Some(opf) => opf,
+        None => read_entry(zip, &opf_path)?,
+    };
     Ok(LocatedPackage {
         renditions,
         selected,

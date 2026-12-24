@@ -52,28 +52,33 @@ pub(crate) fn is_cbz_image(name: &str) -> bool {
     .any(|ext| lower.ends_with(ext))
 }
 
-/// Assemble a comic book (CBZ/CB7) from image entries and an
-/// optional ComicInfo.xml text. Entries are sorted in natural
-/// filename order; the first page is the cover.
-pub(crate) fn comic_book(
-    path: &Path,
-    media_type: &str,
-    mut entries: Vec<(String, Vec<u8>)>,
-    comic_info: Option<String>,
-) -> Result<Book> {
-    entries.retain(|(name, _)| is_cbz_image(name));
-    if entries.is_empty() {
-        return Err(Error::missing("comic pages"));
-    }
-    if entries.len() > MAX_SPINE_ITEMS {
-        return Err(Error::limit_exceeded("comic page count"));
-    }
-    entries.sort_by(|a, b| {
-        natural_key(&a.0)
-            .cmp(&natural_key(&b.0))
-            .then(a.0.cmp(&b.0))
-    });
+/// The order of comic pages: natural filename order.
+pub(crate) fn page_order(a: &str, b: &str) -> std::cmp::Ordering {
+    natural_key(a).cmp(&natural_key(b)).then(a.cmp(b))
+}
 
+/// The one rendition of a comic.
+pub(crate) fn comic_rendition(media_type: &str) -> PublicationRendition {
+    PublicationRendition {
+        index: 0,
+        media_type: media_type.to_string(),
+        layout: Some("pre-paginated".to_string()),
+        selected: true,
+        ..PublicationRendition::default()
+    }
+}
+
+/// The bibliographic facts of a comic.
+pub(crate) struct ComicFacts {
+    pub(crate) title: String,
+    /// Comics open right-to-left unless `ComicInfo.xml` says otherwise.
+    pub(crate) vertical: bool,
+    pub(crate) metadata: Metadata,
+}
+
+/// The facts of a comic, from its `ComicInfo.xml` when it has one. `path`
+/// names the book when that gives no title.
+pub(crate) fn comic_facts(path: &Path, comic_info: Option<&str>) -> ComicFacts {
     let mut title = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -83,7 +88,7 @@ pub(crate) fn comic_book(
     let mut vertical = true;
     let mut metadata = Metadata::default();
     if let Some(info) = comic_info {
-        let mut reader = quick_xml::Reader::from_str(&info);
+        let mut reader = quick_xml::Reader::from_str(info);
         let mut capture: Option<String> = None;
         let mut series = String::new();
         let mut number = String::new();
@@ -162,6 +167,37 @@ pub(crate) fn comic_book(
         }
     }
 
+    ComicFacts {
+        title,
+        vertical,
+        metadata,
+    }
+}
+
+/// Assemble a comic book (CBZ/CB7) from image entries and an
+/// optional ComicInfo.xml text. Entries are sorted in natural
+/// filename order; the first page is the cover.
+pub(crate) fn comic_book(
+    path: &Path,
+    media_type: &str,
+    mut entries: Vec<(String, Vec<u8>)>,
+    comic_info: Option<String>,
+) -> Result<Book> {
+    entries.retain(|(name, _)| is_cbz_image(name));
+    if entries.is_empty() {
+        return Err(Error::missing("comic pages"));
+    }
+    if entries.len() > MAX_SPINE_ITEMS {
+        return Err(Error::limit_exceeded("comic page count"));
+    }
+    entries.sort_by(|a, b| page_order(&a.0, &b.0));
+
+    let ComicFacts {
+        title,
+        vertical,
+        metadata,
+    } = comic_facts(path, comic_info.as_deref());
+
     let mut images: HashMap<String, Vec<u8>> = HashMap::new();
     let mut total_image_bytes = 0usize;
     let mut pages: Vec<FixedLayoutPage> = Vec::new();
@@ -200,10 +236,9 @@ pub(crate) fn comic_book(
         return Err(Error::missing("comic pages"));
     }
     let cover = pages.first().and_then(|page| {
-        page.image.as_ref().map(|image| Cover {
-            href: image.href.clone(),
-            media_type: image.media_type.clone(),
-        })
+        page.image
+            .as_ref()
+            .map(|image| Cover::new(image.href.clone(), image.media_type.clone()))
     });
     Ok(Book {
         title,
@@ -223,13 +258,12 @@ pub(crate) fn comic_book(
         },
         fixed_layout_pages: pages,
         metadata,
-        renditions: vec![PublicationRendition {
-            index: 0,
-            media_type: media_type.to_string(),
-            layout: Some("pre-paginated".to_string()),
-            selected: true,
-            ..PublicationRendition::default()
-        }],
+        format: Some(match media_type {
+            "application/x-cbz" => crate::formats::Format::Cbz,
+            "application/x-cb7" => crate::formats::Format::Cb7,
+            _ => crate::formats::Format::Cbt,
+        }),
+        renditions: vec![comic_rendition(media_type)],
         ..Book::default()
     })
 }

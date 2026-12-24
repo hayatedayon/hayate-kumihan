@@ -1,0 +1,475 @@
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+
+use super::*;
+use crate::{open_bytes, ErrorKind};
+
+/// `open_info` says what opening the book says. The one difference is a writing
+/// direction that `open_info` leaves unknown.
+fn assert_same_facts(fast: &BookInfo, opened: &BookInfo, what: &str) {
+    let mut fast = fast.clone();
+    // What the fast reading does not know is left out; what it says must agree.
+    if fast.writing_mode.is_none() {
+        fast.writing_mode = opened.writing_mode;
+    }
+    if fast.page_progression.is_none() {
+        fast.page_progression = opened.page_progression;
+    }
+    assert_eq!(&fast, opened, "{what}");
+}
+
+pub(crate) fn assert_info_matches(path: &Path, format: Format, bytes: &[u8]) {
+    let name = path.display().to_string();
+    let book = crate::formats::open_path(path, format, &Default::default()).unwrap();
+    assert_same_facts(&open_info(path).unwrap(), &book.info(), &name);
+    let book = open_bytes(bytes, format).unwrap();
+    let info = open_info_reader(Cursor::new(bytes), format).unwrap();
+    assert_same_facts(&info, &book.info(), &name);
+}
+
+#[test]
+fn the_facts_do_not_depend_on_layout_sessions_or_fonts() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/info");
+    let mut seen = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.ends_with("tests.rs") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).unwrap();
+        for line in source
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+        {
+            for word in [
+                "layout::",
+                "session::",
+                "fonts::",
+                "BookSession",
+                "Engine",
+                "use crate::{",
+            ] {
+                assert!(!line.contains(word), "{}: {line}", path.display());
+            }
+        }
+        seen += 1;
+    }
+    assert!(seen >= 3);
+}
+
+#[cfg(all(feature = "epub", feature = "comic"))]
+mod zips {
+    use super::*;
+
+    const CONTAINER: &str = r#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#;
+
+    fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, bytes) in entries {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        bytes.extend(width.to_be_bytes());
+        bytes.extend(height.to_be_bytes());
+        bytes.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        bytes
+    }
+
+    fn opf(spine_attributes: &str) -> String {
+        format!(
+            r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:title>棚の本</dc:title><dc:creator>著者</dc:creator><dc:language>ja</dc:language>
+</metadata>
+<manifest>
+<item id="cov" href="cover.png" media-type="image/png" properties="cover-image"/>
+<item id="css" href="style.css" media-type="text/css"/>
+<item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>
+<item id="c2" href="c2.xhtml" media-type="application/xhtml+xml"/>
+<item id="gone" href="gone.xhtml" media-type="application/xhtml+xml"/>
+</manifest>
+<spine{spine_attributes}><itemref idref="c1"/><itemref idref="gone"/><itemref idref="c2"/></spine>
+</package>"#
+        )
+    }
+
+    /// An EPUB with a 3 by 4 cover, vertical by its stylesheet, plus `extra`.
+    fn epub(spine_attributes: &str, extra: &[(&str, &[u8])]) -> Vec<u8> {
+        let opf = opf(spine_attributes);
+        let cover = png(3, 4);
+        let page = "<html><body><p>本文</p></body></html>".as_bytes();
+        let mut entries: Vec<(&str, &[u8])> = vec![
+            ("META-INF/container.xml", CONTAINER.as_bytes()),
+            ("OEBPS/content.opf", opf.as_bytes()),
+            ("OEBPS/cover.png", &cover),
+            ("OEBPS/style.css", b"html { writing-mode: vertical-rl; }"),
+            ("OEBPS/c1.xhtml", page),
+            ("OEBPS/c2.xhtml", page),
+        ];
+        entries.extend_from_slice(extra);
+        zip_bytes(&entries)
+    }
+
+    fn info_of(bytes: &[u8], format: Format) -> BookInfo {
+        open_info_reader(Cursor::new(bytes), format).unwrap()
+    }
+
+    #[test]
+    fn an_epub_is_read_without_its_stylesheets_and_chapters() {
+        let bytes = epub("", &[]);
+        let info = info_of(&bytes, Format::Epub);
+        assert_eq!(info.title(), "棚の本");
+        assert_eq!(info.metadata().creators, ["著者"]);
+        assert_eq!(info.chapter_count(), Some(2));
+        assert_eq!(info.writing_mode(), None);
+        // The spine gives no direction.
+        assert_eq!(info.page_progression(), None);
+        assert_eq!(info.protection(), Protection::Unprotected);
+        let cover = info.cover().unwrap();
+        assert_eq!(cover.href(), "OEBPS/cover.png");
+        assert_eq!((cover.width(), cover.height()), (Some(3), Some(4)));
+        assert_eq!(cover.bytes().unwrap().as_ref(), png(3, 4));
+        let book = open_bytes(&bytes, Format::Epub).unwrap();
+        assert_eq!(book.info().writing_mode(), Some(WritingMode::Vertical));
+        assert_same_facts(&info, &book.info(), "epub");
+        // The same book named `.zip` is read the same way.
+        assert_eq!(info_of(&bytes, Format::Zip), info);
+    }
+
+    #[test]
+    fn a_right_to_left_spine_says_the_writing_mode() {
+        let bytes = epub(r#" page-progression-direction="rtl""#, &[]);
+        let info = info_of(&bytes, Format::Epub);
+        assert_eq!(info.writing_mode(), Some(WritingMode::Vertical));
+        assert_eq!(info.page_progression(), Some(PageProgressionDirection::Rtl));
+        assert_same_facts(
+            &info,
+            &open_bytes(&bytes, Format::Epub).unwrap().info(),
+            "rtl",
+        );
+    }
+
+    #[test]
+    fn a_right_to_left_book_of_a_language_written_across_is_left_unknown() {
+        let opf = opf(r#" page-progression-direction="rtl""#).replace(">ja<", ">ar<");
+        let bytes = epub("", &[]);
+        let mut zip = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        let mut entries = Vec::new();
+        for index in 0..zip.len() {
+            let mut entry = zip.by_index(index).unwrap();
+            let name = entry.name().unwrap().into_owned();
+            let mut content = Vec::new();
+            entry.read_to_end(&mut content).unwrap();
+            if name == "OEBPS/content.opf" {
+                content = opf.clone().into_bytes();
+            }
+            entries.push((name, content));
+        }
+        let entries: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(name, content)| (name.as_str(), content.as_slice()))
+            .collect();
+        let info = info_of(&zip_bytes(&entries), Format::Epub);
+        assert_eq!(info.writing_mode(), None);
+        assert_eq!(info.page_progression(), Some(PageProgressionDirection::Rtl));
+    }
+
+    /// The `.zip` name leads to the same answer for a locked comic or EPUB.
+    #[cfg(feature = "aozora")]
+    #[test]
+    fn a_locked_zip_says_so_under_the_zip_name() {
+        let page = png(5, 7);
+        let comic = lock(
+            zip_bytes(&[("p1.png", &page), ("p2.png", &page)]),
+            &["p1.png"],
+        );
+        let info = info_of(&comic, Format::Zip);
+        assert_eq!(info.protection(), Protection::PasswordRequired);
+        assert_eq!(info.chapter_count(), None);
+        let dir = std::env::temp_dir().join(format!("kumihan-locked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("locked.zip");
+        std::fs::write(&path, &comic).unwrap();
+        let from_path = open_info(&path);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(
+            from_path.unwrap().protection(),
+            Protection::PasswordRequired
+        );
+    }
+
+    /// The direction of a comic whose `ComicInfo.xml` is locked is unknown.
+    #[test]
+    fn a_locked_comic_info_leaves_the_direction_unknown() {
+        let page = png(5, 7);
+        let comic = zip_bytes(&[
+            ("p1.png", &page),
+            (
+                "ComicInfo.xml",
+                b"<ComicInfo><Manga>YesAndRightToLeft</Manga></ComicInfo>",
+            ),
+        ]);
+        let info = info_of(&lock(comic, &["ComicInfo.xml"]), Format::Cbz);
+        assert_eq!(info.protection(), Protection::PasswordRequired);
+        assert_eq!(info.writing_mode(), None);
+        assert_eq!(info.page_progression(), None);
+    }
+
+    #[test]
+    fn an_identifier_of_metadata_xml_is_read() {
+        let bytes = epub(
+            "",
+            &[(
+                "META-INF/metadata.xml",
+                b"<metadata><identifier>urn:x:1</identifier></metadata>",
+            )],
+        );
+        let info = info_of(&bytes, Format::Epub);
+        assert_eq!(info.metadata().identifier.as_deref(), Some("urn:x:1"));
+        assert_same_facts(
+            &info,
+            &open_bytes(&bytes, Format::Epub).unwrap().info(),
+            "identifier",
+        );
+    }
+
+    fn encryption(uri: &str, algorithm: &str) -> String {
+        format!(
+            r#"<?xml version="1.0"?>
+<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container" xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+<enc:EncryptedData><enc:EncryptionMethod Algorithm="{algorithm}"/>
+<enc:CipherData><enc:CipherReference URI="{uri}"/></enc:CipherData></enc:EncryptedData>
+</encryption>"#
+        )
+    }
+
+    #[test]
+    fn encrypted_chapters_are_drm_and_obfuscated_fonts_are_not() {
+        for (uri, algorithm, expected) in [
+            (
+                "OEBPS/c1.xhtml",
+                "http://www.w3.org/2001/04/xmlenc#aes128-cbc",
+                Protection::Drm,
+            ),
+            (
+                "OEBPS/font.otf",
+                "http://www.idpf.org/2008/embedding",
+                Protection::Unprotected,
+            ),
+        ] {
+            let xml = encryption(uri, algorithm);
+            let bytes = epub("", &[("META-INF/encryption.xml", xml.as_bytes())]);
+            let info = info_of(&bytes, Format::Epub);
+            assert_eq!(info.protection(), expected, "{uri}");
+            let opened = open_bytes(&bytes, Format::Epub).unwrap().info();
+            assert_eq!(opened.protection(), expected, "{uri}");
+        }
+    }
+
+    /// The zip with its entries of these names marked as encrypted.
+    fn lock(mut zip: Vec<u8>, names: &[&str]) -> Vec<u8> {
+        // (signature, offset of the flags, offset of the name length, of the name)
+        for (signature, flags, length, name) in
+            [(b"PK\x03\x04", 6, 26, 30), (b"PK\x01\x02", 8, 28, 46)]
+        {
+            for at in 0..zip.len().saturating_sub(name) {
+                if &zip[at..at + 4] != signature {
+                    continue;
+                }
+                let size = u16::from_le_bytes([zip[at + length], zip[at + length + 1]]);
+                let entry = &zip[at + name..at + name + usize::from(size)];
+                if names.iter().any(|name| name.as_bytes() == entry) {
+                    zip[at + flags] |= 1;
+                }
+            }
+        }
+        zip
+    }
+
+    #[test]
+    fn a_comic_locked_with_a_password_says_so() {
+        let page = png(5, 7);
+        let comic = zip_bytes(&[("p1.png", &page), ("p2.png", &page)]);
+        let locked = lock(comic.clone(), &["p1.png", "p2.png"]);
+        let info = info_of(&locked, Format::Cbz);
+        assert_eq!(info.protection(), Protection::PasswordRequired);
+        assert_eq!(info.chapter_count(), None);
+        assert_eq!(info.cover(), None);
+        assert!(open_bytes(&locked, Format::Cbz).is_err());
+        // One encrypted page is enough for opening to fail.
+        let partly = lock(comic, &["p1.png"]);
+        let info = info_of(&partly, Format::Cbz);
+        assert_eq!(info.protection(), Protection::PasswordRequired);
+        assert!(open_bytes(&partly, Format::Cbz).is_err());
+    }
+
+    #[test]
+    fn an_encrypted_cover_is_named_but_not_given() {
+        let xml = encryption(
+            "OEBPS/cover.png",
+            "http://www.w3.org/2001/04/xmlenc#aes128-cbc",
+        );
+        let bytes = epub("", &[("META-INF/encryption.xml", xml.as_bytes())]);
+        let book = open_bytes(&bytes, Format::Epub).unwrap();
+        for info in [info_of(&bytes, Format::Epub), book.info()] {
+            let cover = info.cover().unwrap();
+            assert_eq!(cover.href(), "OEBPS/cover.png");
+            assert_eq!(cover.bytes(), None);
+            assert_eq!(cover.width(), None);
+        }
+    }
+
+    #[test]
+    fn a_cover_over_the_limit_is_named_but_not_read() {
+        let bytes = epub("", &[]);
+        let size = png(3, 4).len() as u64;
+        for (limit, read) in [(0, false), (size - 1, false), (size, true)] {
+            let limits = Limits {
+                max_cover_bytes: limit,
+            };
+            let info = info_of_reader(Cursor::new(&bytes), Format::Epub, limits).unwrap();
+            let cover = info.cover().unwrap();
+            assert_eq!(cover.href(), "OEBPS/cover.png");
+            assert_eq!(cover.bytes().is_some(), read, "{limit}");
+            assert_eq!(cover.width().is_some(), read, "{limit}");
+            let book = open_bytes(&bytes, Format::Epub).unwrap();
+            assert_eq!(BookInfo::of_book_with(&book, limits).cover(), Some(cover));
+        }
+    }
+
+    #[test]
+    fn a_comic_gives_the_facts_of_the_opened_comic() {
+        let comic_info = "<ComicInfo><Series>連作</Series><Number>3</Number><Writer>甲, 乙</Writer><Manga>No</Manga><Genre>SF</Genre></ComicInfo>";
+        let first = png(5, 7);
+        let bytes = zip_bytes(&[
+            ("p10.png", &png(1, 1)),
+            ("ComicInfo.xml", comic_info.as_bytes()),
+            ("p2.png", &first),
+            (".hidden.png", b"x"),
+        ]);
+        let info = info_of(&bytes, Format::Cbz);
+        assert_eq!(info.title(), "連作 3");
+        assert_eq!(info.chapter_count(), Some(2));
+        assert_eq!(info.writing_mode(), Some(WritingMode::Horizontal));
+        assert_eq!(info.cover().unwrap().href(), "p2.png");
+        assert_eq!(info.cover().unwrap().width(), Some(5));
+        assert_eq!(info, open_bytes(&bytes, Format::Cbz).unwrap().info());
+        assert_eq!(info, info_of(&bytes, Format::Zip));
+    }
+
+    #[test]
+    fn broken_books_are_errors() {
+        for (bytes, format) in [
+            (b"not a zip".to_vec(), Format::Epub),
+            (b"not a zip".to_vec(), Format::Cbz),
+            (zip_bytes(&[("a.txt", b"x")]), Format::Epub),
+            (zip_bytes(&[("a.txt", b"x")]), Format::Cbz),
+        ] {
+            let error = open_info_reader(Cursor::new(&bytes), format).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Corrupt, "{format:?}");
+        }
+    }
+
+    /// Counts the bytes read from a book.
+    struct Counting<'a> {
+        inner: Cursor<&'a [u8]>,
+        read: &'a mut u64,
+    }
+
+    impl Read for Counting<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            *self.read += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl Seek for Counting<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    /// Chapters and pages that are large are not read.
+    #[test]
+    fn only_the_entries_that_hold_the_facts_are_read() {
+        // Stored, so that an entry that is read counts in full.
+        let big = vec![b'a'; 200_000];
+        let stored = |entries: &[(&str, &[u8])]| {
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (name, bytes) in entries {
+                zip.start_file(*name, options).unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        };
+        let opf = opf("");
+        let cover = png(3, 4);
+        let epub = stored(&[
+            ("META-INF/container.xml", CONTAINER.as_bytes()),
+            ("OEBPS/content.opf", opf.as_bytes()),
+            ("OEBPS/cover.png", &cover),
+            ("OEBPS/style.css", &big),
+            ("OEBPS/c1.xhtml", &big),
+            ("OEBPS/c2.xhtml", &big),
+        ]);
+        let comic = stored(&[("p1.png", &cover), ("p2.png", &big), ("p3.png", &big)]);
+        for (bytes, format) in [(epub, Format::Epub), (comic, Format::Cbz)] {
+            let mut read = 0;
+            let counting = Counting {
+                inner: Cursor::new(&bytes),
+                read: &mut read,
+            };
+            open_info_reader(counting, format).unwrap();
+            assert!(read < 20_000, "{format:?}: {read} of {}", bytes.len());
+        }
+    }
+}
+
+/// A reader takes a book opened in full up to the limit its format's own
+/// reader has: one byte more must be refused by the format.
+#[test]
+fn the_reader_limit_is_not_below_the_format_limit() {
+    let formats = [
+        Format::Aozora,
+        Format::Pdb,
+        #[cfg(feature = "markup")]
+        Format::Markdown,
+        #[cfg(feature = "web")]
+        Format::Html,
+        #[cfg(feature = "web")]
+        Format::Mhtml,
+        #[cfg(feature = "documents")]
+        Format::Docx,
+        #[cfg(feature = "mobi")]
+        Format::Mobi,
+        #[cfg(feature = "kfx")]
+        Format::Kfx,
+        #[cfg(feature = "pdf")]
+        Format::Pdf,
+        #[cfg(feature = "comic")]
+        Format::Cbt,
+    ];
+    for format in formats {
+        if !is_built(format) {
+            continue;
+        }
+        // Zeroed and never written, so no memory is used.
+        let bytes = vec![0; reader_cap(format) as usize + 1];
+        let error = open_bytes(&bytes, format).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::LimitExceeded, "{format:?}");
+    }
+}

@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_RECORDS: usize = 100_000;
 const MAX_TEXT_BYTES: usize = 256 * 1024 * 1024;
 const MAX_CHAPTERS: usize = 5_000;
@@ -1221,7 +1221,10 @@ fn parse_mobi_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
     let db = PalmDb::parse(bytes)?;
     let header0 = Header::parse(db.record(0).ok_or(Error::missing("mobi record 0"))?)?;
     if header0.encryption != 0 {
-        return Err(Error::unsupported("DRM付きMOBI/AZW3"));
+        return Err(Error::protected(
+            crate::info::Protection::Drm,
+            "DRM付きMOBI/AZW3",
+        ));
     }
     // Dual MOBI6+KF8: EXTH 121 in record 0 points at the KF8
     // section header record; its index fields are relative to
@@ -1245,7 +1248,10 @@ fn parse_mobi_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
         Some(b) => {
             let kf8 = Header::parse(db.record(b).ok_or(Error::missing("KF8 header record"))?)?;
             if kf8.encryption != 0 {
-                return Err(Error::unsupported("DRM付きMOBI/AZW3"));
+                return Err(Error::protected(
+                    crate::info::Protection::Drm,
+                    "DRM付きMOBI/AZW3",
+                ));
             }
             (b, kf8, Some(header0))
         }
@@ -1283,10 +1289,7 @@ fn parse_mobi_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
     {
         if let Some(Some(href)) = images_by_index.get(offset as usize) {
             let ext = href.rsplit('.').next().unwrap_or("jpg");
-            book.cover = Some(Cover {
-                href: href.clone(),
-                media_type: format!("image/{ext}"),
-            });
+            book.cover = Some(Cover::new(href.clone(), format!("image/{ext}")));
         }
     }
     let fixed = header
@@ -1860,6 +1863,8 @@ mod tests {
             parse_mobi_book(&bytes, "x"),
             Err(e) if e.kind() == crate::ErrorKind::Unsupported
         ));
+        let info = crate::open_info_reader(std::io::Cursor::new(&bytes), crate::Format::Mobi);
+        assert_eq!(info.unwrap().protection(), crate::Protection::Drm);
         assert!(parse_mobi_book(b"not a mobi file at all", "x").is_err());
         assert!(parse_mobi_book(&[], "x").is_err());
         // Truncations must error, not panic.
