@@ -3605,6 +3605,10 @@ mod tests {
             ("anchor", "", ""),
         ];
         for (kind, body, css) in cases {
+            // SVG を描かない構成では、SVG の中の画像も読まない。
+            if kind == "svg" && !cfg!(feature = "svg") {
+                continue;
+            }
             let name = format!("resource-{kind}");
             let file = format!("fault-{name}");
             let book =
