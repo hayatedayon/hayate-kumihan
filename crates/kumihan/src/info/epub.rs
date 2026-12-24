@@ -1,0 +1,105 @@
+//! The facts of an EPUB from its central directory, `container.xml`, the
+//! package document and the cover, through the readers the full opening uses.
+
+use std::io::{Read, Seek};
+
+use super::{attach, read_cover, BookInfo, Limits};
+use crate::book::{Cover, OpenOptions, Result};
+use crate::book::{Error, MAX_CHAPTERS, MAX_ZIP_ENTRIES};
+use crate::epub::{encrypted_paths, fill_identifier, protection_of};
+use crate::formats::Format;
+use crate::package::{
+    cover_effective_item, effective_item, locate_package, parse_package, spine_chapter_entries,
+    LocatedPackage, Package,
+};
+use crate::Protection;
+use crate::WritingMode;
+
+pub(super) fn read<R: Read + Seek>(source: R, limits: Limits) -> Result<BookInfo> {
+    let mut zip = zip::ZipArchive::new(source).map_err(Error::zip)?;
+    if zip.len() > MAX_ZIP_ENTRIES {
+        return Err(Error::limit_exceeded("zip entry count"));
+    }
+    let LocatedPackage {
+        renditions,
+        opf_path,
+        opf,
+        ..
+    } = locate_package(&mut zip, &OpenOptions::default())?;
+    let Package {
+        title,
+        mut metadata,
+        manifest,
+        spine,
+        cover_id,
+        fixed_layout,
+        rtl_spine,
+        page_progression,
+        progression_declared,
+        ..
+    } = parse_package(&opf)?;
+    fill_identifier(&mut zip, &mut metadata);
+    // The stylesheets are not read, so only what the package alone settles is said.
+    let vertical = crate::direction::is_vertical(false, rtl_spine, metadata.language.as_deref());
+
+    // The chapters the full opening would list: those whose document is in the
+    // archive, which the central directory says without reading them.
+    let mut chapters = spine_chapter_entries(
+        &opf_path,
+        &manifest,
+        spine
+            .iter()
+            .map(|(idref, linear, _properties)| (idref.as_str(), *linear)),
+    );
+    chapters.retain(|entry| zip.index_for_name(&entry.href).is_some());
+    if chapters.len() > MAX_CHAPTERS {
+        return Err(Error::limit_exceeded("chapter count"));
+    }
+    let encrypted = crate::book::read_entry(&mut zip, "META-INF/encryption.xml")
+        .map(|xml| encrypted_paths(&xml, &opf_path))
+        .unwrap_or_default();
+    let protection = protection_of(
+        &encrypted,
+        &opf_path,
+        &manifest,
+        spine.iter().map(|(idref, _, _)| idref.as_str()),
+        fixed_layout,
+    );
+
+    // The same choice of cover as the full opening, which holds the image only
+    // when the manifest lists it as one.
+    let cover = manifest.cover_item(cover_id.as_deref()).map(|item| {
+        let item = cover_effective_item(&manifest, item);
+        let mut cover = Cover::new(
+            crate::book::resolve_href(&opf_path, &item.href),
+            item.media.clone(),
+        );
+        let is_image = manifest
+            .values()
+            .map(|other| effective_item(&manifest, other))
+            .filter(|other| other.media.starts_with("image/"))
+            .any(|other| crate::book::resolve_href(&opf_path, &other.href) == cover.href);
+        cover.encrypted = encrypted.contains(&cover.href);
+        if is_image && !cover.encrypted {
+            if let Some(bytes) = read_cover(&mut zip, &cover.href, limits) {
+                attach(&mut cover, bytes);
+            }
+        }
+        cover
+    });
+
+    Ok(BookInfo {
+        format: Some(Format::Epub),
+        title,
+        metadata,
+        cover,
+        // The package says vertical; the stylesheets, which may say so too,
+        // are not read, so anything else is unknown.
+        writing_mode: vertical.then_some(WritingMode::Vertical),
+        page_progression: progression_declared.then_some(page_progression),
+        fixed_layout: Some(fixed_layout),
+        chapter_count: (protection == Protection::Unprotected).then_some(chapters.len()),
+        protection,
+        renditions,
+    })
+}

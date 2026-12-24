@@ -266,10 +266,9 @@ fn fb2_book(xml: &str, title_hint: &str) -> Book {
         title
     };
     let cover = cover_id.as_ref().and_then(|id| {
-        binaries.get(id).map(|_| crate::book::Cover {
-            href: id.clone(),
-            media_type: "image/jpeg".to_string(),
-        })
+        binaries
+            .get(id)
+            .map(|_| crate::book::Cover::new(id.clone(), "image/jpeg"))
     });
     Book {
         title: title.clone(),

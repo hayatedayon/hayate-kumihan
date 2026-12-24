@@ -30,7 +30,10 @@ pub(crate) fn parse_ereader_book(
     let h_u16 = |at: usize| -> usize { u16::from_be_bytes([header[at], header[at + 1]]) as usize };
     let compression = h_u16(0);
     if compression == 260 || compression == 272 {
-        return Err(Error::unsupported("ereader drm"));
+        return Err(Error::protected(
+            crate::info::Protection::Drm,
+            "ereader drm",
+        ));
     }
     if !matches!(compression, 1 | 2 | 10) {
         return Err(Error::unsupported("ereader compression"));
@@ -221,10 +224,7 @@ pub(crate) fn parse_ereader_book(
     let cover = images
         .keys()
         .find(|name| name.eq_ignore_ascii_case("cover.png"))
-        .map(|name| crate::book::Cover {
-            href: name.clone(),
-            media_type: "image/png".to_string(),
-        });
+        .map(|name| crate::book::Cover::new(name.clone(), "image/png"));
     Ok(Book {
         title,
         chapters,

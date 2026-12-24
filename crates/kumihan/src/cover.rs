@@ -149,10 +149,7 @@ mod tests {
             ..Book::default()
         };
         book.insert_image("cover.png".to_string(), red_png());
-        book.cover = Some(Cover {
-            href: "cover.png".to_string(),
-            media_type: "image/png".to_string(),
-        });
+        book.cover = Some(Cover::new("cover.png", "image/png"));
         book
     }
 

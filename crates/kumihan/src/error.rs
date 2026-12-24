@@ -65,6 +65,8 @@ enum Detail {
     Prefixed(&'static str, &'static str),
     Owned(String),
     Io(std::io::Error),
+    /// An `Unsupported` failure because the book is protected.
+    Protected(crate::info::Protection, &'static str),
 }
 
 /// `Result` with [`Error`] as the default error type.
@@ -148,6 +150,23 @@ impl Error {
         }
     }
 
+    /// A book whose content is protected: `Unsupported` for a full opening, and
+    /// a mark on the bibliographic facts ([`Error::protection`]).
+    pub(crate) fn protected(protection: crate::info::Protection, what: &'static str) -> Self {
+        Self {
+            kind: ErrorKind::Unsupported,
+            detail: Detail::Protected(protection, what),
+        }
+    }
+
+    /// What protects the book, when that is why it could not be opened.
+    pub(crate) fn protection(&self) -> Option<crate::info::Protection> {
+        match &self.detail {
+            Detail::Protected(protection, _) => Some(*protection),
+            _ => None,
+        }
+    }
+
     pub(crate) fn no_fonts() -> Self {
         Self {
             kind: ErrorKind::NoFonts,
@@ -172,6 +191,7 @@ impl fmt::Display for Error {
             Detail::Prefixed(prefix, what) => write!(f, "{prefix}: {what}"),
             Detail::Owned(text) => f.write_str(text),
             Detail::Io(error) => write!(f, "io: {error}"),
+            Detail::Protected(_, what) => write!(f, "unsupported: {what}"),
         }
     }
 }

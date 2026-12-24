@@ -140,14 +140,8 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(source: R, path: &Path
                     return Err(Error::limit_exceeded("total image bytes"));
                 }
                 if rels.iter().any(|r| r == "cover") && cover.is_none() {
-                    cover = Some(crate::book::Cover {
-                        href: href.clone(),
-                        media_type: if media.is_empty() {
-                            "image/png".to_string()
-                        } else {
-                            media.to_string()
-                        },
-                    });
+                    let media_type = if media.is_empty() { "image/png" } else { media };
+                    cover = Some(crate::book::Cover::new(href.clone(), media_type));
                 }
                 images.insert(href, bytes);
             }

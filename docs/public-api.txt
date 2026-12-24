@@ -2,6 +2,7 @@
 Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, vertical: bool, page_progression: PageProgressionDirection, toc: Vec<TocEntry>, metadata: Metadata, cover: Option<Cover>, fixed_layout: bool, landmarks: Vec<TocEntry>, page_list: Vec<TocEntry>, guide: Vec<GuideEntry>, rendition: Rendition, media_overlays: Vec<MediaOverlay>, spine_cfi_step: usize, fixed_layout_pages: Vec<FixedLayoutPage>, renditions: Vec<PublicationRendition>, selected_rendition: usize, unknown_annotations: Vec<String>, content_features: Vec<String> ..private }
     traits: Clone, Debug, Default
     .from_html:fn(html: &str, title_hint: &str) -> Result<Book>
+    .info:fn(self: &Self) -> BookInfo
     .text_range:fn(self: &Self, chapter_index: usize, range: TextRange) -> String
     .image_info:fn(self: &Self, href: &str) -> Option<ImageInfo>
     .image_infos:fn(self: &Self) -> Vec<ImageInfo>
@@ -9,6 +10,18 @@ Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, vertic
     .image:fn(self: &Self, href: &str) -> Option<Arc<[u8]>>
     .image_hrefs:fn(self: &Self) -> impl Iterator
     .insert_image:fn<impl Into<String>, impl Into<Arc<[u8]>>>(self: &mut Self, href: impl Into, bytes: impl Into)
+BookInfo | struct [non_exhaustive] | {  ..private }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+    .format:fn(self: &Self) -> Option<Format>
+    .title:fn(self: &Self) -> &str
+    .metadata:fn(self: &Self) -> &Metadata
+    .cover:fn(self: &Self) -> Option<&Cover>
+    .writing_mode:fn(self: &Self) -> Option<WritingMode>
+    .page_progression:fn(self: &Self) -> Option<PageProgressionDirection>
+    .fixed_layout:fn(self: &Self) -> Option<bool>
+    .chapter_count:fn(self: &Self) -> Option<usize>
+    .protection:fn(self: &Self) -> Protection
+    .renditions:fn(self: &Self) -> &[PublicationRendition]
 BookPosition | struct [non_exhaustive] | { chapter_index: usize, char_offset: CharOffset }
     traits: Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, StructuralPartialEq
     .new:fn(chapter_index: usize, char_offset: CharOffset) -> Self
@@ -248,6 +261,8 @@ PageSide | enum | { Single, Left, Right }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
 Progress | struct [non_exhaustive] | { done: usize, total: usize, chapter_index: usize }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+Protection | enum [non_exhaustive] | { Unprotected, Drm, PasswordRequired }
+    traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
 Rect | struct | { x: f32, y: f32, width: f32, height: f32 }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
     .new:fn(x: f32, y: f32, width: f32, height: f32) -> Self
@@ -305,6 +320,7 @@ book::AccessibilityMetadata | struct [non_exhaustive] | { access_modes: Vec<Stri
 book::Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, vertical: bool, page_progression: PageProgressionDirection, toc: Vec<TocEntry>, metadata: Metadata, cover: Option<Cover>, fixed_layout: bool, landmarks: Vec<TocEntry>, page_list: Vec<TocEntry>, guide: Vec<GuideEntry>, rendition: Rendition, media_overlays: Vec<MediaOverlay>, spine_cfi_step: usize, fixed_layout_pages: Vec<FixedLayoutPage>, renditions: Vec<PublicationRendition>, selected_rendition: usize, unknown_annotations: Vec<String>, content_features: Vec<String> ..private }
     traits: Clone, Debug, Default
     .from_html:fn(html: &str, title_hint: &str) -> Result<Book>
+    .info:fn(self: &Self) -> BookInfo
     .text_range:fn(self: &Self, chapter_index: usize, range: TextRange) -> String
     .image_info:fn(self: &Self, href: &str) -> Option<ImageInfo>
     .image_infos:fn(self: &Self) -> Vec<ImageInfo>
@@ -314,8 +330,14 @@ book::Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, 
     .insert_image:fn<impl Into<String>, impl Into<Arc<[u8]>>>(self: &mut Self, href: impl Into, bytes: impl Into)
 book::Chapter | struct [non_exhaustive] | { href: String, xhtml: String, linear: bool, spine_index: usize, idref: Option<String>, semantic_types: Vec<String> }
     traits: Clone, Debug, Default
-book::Cover | struct [non_exhaustive] | { href: String, media_type: String }
+book::Cover | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    .new:fn<impl Into<String>, impl Into<String>>(href: impl Into, media_type: impl Into) -> Self
+    .href:fn(self: &Self) -> &str
+    .media_type:fn(self: &Self) -> &str
+    .width:fn(self: &Self) -> Option<u32>
+    .height:fn(self: &Self) -> Option<u32>
+    .bytes:fn(self: &Self) -> Option<&Arc<[u8]>>
 book::Creator | struct [non_exhaustive] | { name: String, role: Option<String>, file_as: Option<String>, id: Option<String> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
 book::FixedLayoutImage | struct [non_exhaustive] | { href: String, media_type: String, width: Option<u32>, height: Option<u32> }
@@ -656,6 +678,8 @@ notes::footnotes | function | fn(book: &Book) -> Vec<Footnote>
 notes::note_references | function | fn(book: &Book) -> Vec<NoteReference>
 open | function | fn<impl AsRef<Path>>(path: impl AsRef) -> Result<Book>
 open_bytes | function | fn(bytes: &[u8], format: Format) -> Result<Book>
+open_info | function | fn<impl AsRef<Path>>(path: impl AsRef) -> Result<BookInfo>
+open_info_reader | function | fn<R>(reader: R, format: Format) -> Result<BookInfo>
 reading | mod | 
 reading::DictionaryContext | struct [non_exhaustive] | { chapter_index: usize, selection_start: CharOffset, selection_end: CharOffset, selected: String, before: String, after: String, context: String, context_start: CharOffset, context_end: CharOffset }
     traits: Clone, Debug, PartialEq, StructuralPartialEq

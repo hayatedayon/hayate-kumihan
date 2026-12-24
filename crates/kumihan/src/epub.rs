@@ -12,6 +12,7 @@ use std::sync::Arc;
 use crate::book::*;
 use crate::html::*;
 use crate::image::image_dimensions;
+use crate::info::Protection;
 use crate::location::CharOffset;
 use crate::package::*;
 
@@ -185,13 +186,20 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
         fixed_layout,
         rtl_spine,
         page_progression,
+        progression_declared: _,
         rendition,
         guide_raw,
         unique_id,
         overlay_durations,
     } = parse_package(&opf)?;
-    let obfuscated = read_entry(&mut zip, "META-INF/encryption.xml")
-        .map(|xml| parse_encryption(&xml, &opf_path))
+    let encryption = read_entry(&mut zip, "META-INF/encryption.xml").ok();
+    let encrypted = encryption
+        .as_deref()
+        .map(|xml| encrypted_paths(xml, &opf_path))
+        .unwrap_or_default();
+    let obfuscated = encryption
+        .as_deref()
+        .map(|xml| parse_encryption(xml, &opf_path))
         .unwrap_or_default();
 
     // Collect CSS text; scan it for writing-mode. manifest に書かれた順に
@@ -414,10 +422,9 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
 
     let cover = manifest.cover_item(cover_id.as_deref()).map(|item| {
         let item = cover_effective_item(&manifest, item);
-        Cover {
-            href: resolve(&opf_path, &item.href),
-            media_type: item.media.clone(),
-        }
+        let mut cover = Cover::new(resolve(&opf_path, &item.href), item.media.clone());
+        cover.encrypted = encrypted.contains(&cover.href);
+        cover
     });
 
     let (toc, landmarks, page_list) = load_toc(
@@ -504,30 +511,14 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
         Vec::new()
     };
 
-    // Publication identifier from META-INF/metadata.xml fills
-    // in when the package document declares none.
-    if metadata.identifier.is_none() {
-        if let Ok(xml) = read_entry(&mut zip, "META-INF/metadata.xml") {
-            let mut reader = quick_xml::Reader::from_str(&xml);
-            let mut in_identifier = false;
-            loop {
-                match reader.read_event() {
-                    Ok(quick_xml::events::Event::Start(e)) => {
-                        in_identifier = e.name().as_ref().ends_with("identifier");
-                    }
-                    Ok(quick_xml::events::Event::Text(t)) if in_identifier => {
-                        let value = decode_entities(&t).trim().to_string();
-                        if !value.is_empty() && value.len() <= MAX_METADATA_VALUE_BYTES {
-                            metadata.identifier = Some(value);
-                            break;
-                        }
-                    }
-                    Ok(quick_xml::events::Event::Eof) | Err(_) => break,
-                    _ => {}
-                }
-            }
-        }
-    }
+    fill_identifier(&mut zip, &mut metadata);
+    let protection = protection_of(
+        &encrypted,
+        &opf_path,
+        &manifest,
+        spine.iter().map(|(idref, _, _)| idref.as_str()),
+        fixed_layout,
+    );
 
     let mut content_features: Vec<String> = manifest
         .values()
@@ -562,7 +553,103 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
         selected_rendition,
         unknown_annotations: Vec::new(),
         content_features,
+        format: Some(crate::formats::Format::Epub),
+        protection,
     })
+}
+
+/// The publication identifier of `META-INF/metadata.xml`, for a package
+/// document that declares none.
+pub(crate) fn fill_identifier<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    metadata: &mut Metadata,
+) {
+    if metadata.identifier.is_some() {
+        return;
+    }
+    let Ok(xml) = read_entry(zip, "META-INF/metadata.xml") else {
+        return;
+    };
+    let mut reader = quick_xml::Reader::from_str(&xml);
+    let mut in_identifier = false;
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Start(e)) => {
+                in_identifier = e.name().as_ref().ends_with("identifier");
+            }
+            Ok(quick_xml::events::Event::Text(t)) if in_identifier => {
+                let value = decode_entities(&t).trim().to_string();
+                if !value.is_empty() && value.len() <= MAX_METADATA_VALUE_BYTES {
+                    metadata.identifier = Some(value);
+                    return;
+                }
+            }
+            Ok(quick_xml::events::Event::Eof) | Err(_) => return,
+            _ => {}
+        }
+    }
+}
+
+/// `Drm` when a document of the spine is among the `encrypted` paths, or, in a
+/// fixed-layout book, whose pages are pictures, an image of the manifest is.
+pub(crate) fn protection_of<'a>(
+    encrypted: &std::collections::HashSet<String>,
+    opf_path: &str,
+    manifest: &Manifest,
+    spine: impl Iterator<Item = &'a str>,
+    fixed_layout: bool,
+) -> Protection {
+    if encrypted.is_empty() {
+        return Protection::Unprotected;
+    }
+    let is_encrypted = |item: &ManifestItem| encrypted.contains(&resolve(opf_path, &item.href));
+    let mut pages = spine
+        .filter_map(|idref| manifest.get(idref))
+        .map(|item| effective_item(manifest, item));
+    let pictures = || {
+        manifest
+            .values()
+            .map(|item| effective_item(manifest, item))
+            .any(|item| item.media.starts_with("image/") && is_encrypted(item))
+    };
+    if pages.any(is_encrypted) || (fixed_layout && pictures()) {
+        Protection::Drm
+    } else {
+        Protection::Unprotected
+    }
+}
+
+/// The archive paths that `encryption.xml` encrypts with an algorithm that is
+/// not font obfuscation.
+pub(crate) fn encrypted_paths(xml: &str, opf_path: &str) -> std::collections::HashSet<String> {
+    let obfuscated = parse_encryption(xml, opf_path);
+    let mut paths = std::collections::HashSet::new();
+    let mut reader = quick_xml::Reader::from_str(xml);
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e)) => {
+                if e.name().as_ref().rsplit(':').next() == Some("CipherReference") {
+                    if let Some(uri) = attr(&e, "URI") {
+                        let uri = decode_entities(&uri);
+                        for path in [
+                            resolve(opf_path, &uri),
+                            normalize_str(&percent_decode(&uri)),
+                        ] {
+                            if !obfuscated.contains_key(&path) {
+                                paths.insert(path);
+                            }
+                        }
+                    }
+                }
+                if paths.len() > MAX_MANIFEST_ITEMS {
+                    break;
+                }
+            }
+            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    paths
 }
 
 /// SHA-1 (FIPS 180-1), implemented locally to avoid a new

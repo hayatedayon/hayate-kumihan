@@ -1026,6 +1026,7 @@ fn every_format_opens_from_bytes_the_way_it_opens_from_a_path() {
             !from_bytes.chapters.is_empty() || !from_bytes.fixed_layout_pages.is_empty(),
             "{name}"
         );
+        crate::info::tests::assert_info_matches(&path, format, &bytes);
         // Bytes carry no file name, so a title that came from the name differs.
         if !from_path.title.is_empty() && from_path.title != "a" && from_path.title != "b" {
             assert_eq!(from_bytes.title, from_path.title, "{name}");

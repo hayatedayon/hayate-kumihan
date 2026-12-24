@@ -51,7 +51,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read as _, Seek as _};
 use std::path::Path;
 
-const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_ENTITIES: usize = 100_000;
 /// ファイルから開くとき、生のメディアの封筒を読むために先に読む大きさ。
 const ENVELOPE_PEEK: usize = 4096;
@@ -591,7 +591,10 @@ fn parse_container(source: &dyn Source) -> Result<Container<'_>> {
     let info = parse_ion(&source.read(info_offset, info_offset + info_length)?)?;
     let info_int = |id: u64| info.field(id).and_then(Ion::as_int).unwrap_or(0);
     if info_int(F_BC_DRM_SCHEME) != 0 {
-        return Err(Error::unsupported("DRM-protected KFX"));
+        return Err(Error::protected(
+            crate::info::Protection::Drm,
+            "DRM-protected KFX",
+        ));
     }
     if info_int(F_BC_COMPR_TYPE) != 0 {
         return Err(Error::unsupported("compressed KFX container"));
@@ -709,7 +712,10 @@ fn parse_container(source: &dyn Source) -> Result<Container<'_>> {
                 .unwrap_or(0)
                 != 0
             {
-                return Err(Error::unsupported("DRM-protected KFX"));
+                return Err(Error::protected(
+                    crate::info::Protection::Drm,
+                    "DRM-protected KFX",
+                ));
             }
             if flags
                 .field(F_BC_COMPR_TYPE)
@@ -1290,7 +1296,10 @@ fn check_drm_markers(source: &dyn Source) -> Result<()> {
     if head.windows(13).any(|w| w == b"ProtectedData")
         || head.windows(11).any(|w| w == b"drm-voucher")
     {
-        return Err(Error::unsupported("DRM-protected KFX"));
+        return Err(Error::protected(
+            crate::info::Protection::Drm,
+            "DRM-protected KFX",
+        ));
     }
     Ok(())
 }
@@ -1315,7 +1324,10 @@ fn extract_kfx_zip(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
         let mut entry = zip.by_index(i).map_err(Error::zip)?;
         let name = entry.name().map_err(Error::zip)?.to_ascii_lowercase();
         if name.contains("drm-voucher") || name.ends_with(".voucher") {
-            return Err(Error::unsupported("DRM-protected KFX"));
+            return Err(Error::protected(
+                crate::info::Protection::Drm,
+                "DRM-protected KFX",
+            ));
         }
         if entry.size() > MAX_FILE_BYTES {
             return Err(Error::limit_exceeded("kfx-zip entry size"));
@@ -1335,7 +1347,10 @@ fn extract_kfx_zip(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
         if data.windows(13).any(|w| w == b"ProtectedData")
             || data.windows(11).any(|w| w == b"drm-voucher")
         {
-            return Err(Error::unsupported("DRM-protected KFX"));
+            return Err(Error::protected(
+                crate::info::Protection::Drm,
+                "DRM-protected KFX",
+            ));
         }
         if data.starts_with(b"CONT") {
             containers.push(data);
@@ -1881,10 +1896,7 @@ fn build_book(
                 .find_map(|name| resource_paths.get(name))
         });
     if let Some(path) = cover_path {
-        book.cover = Some(Cover {
-            href: path.clone(),
-            media_type: image_media_type(path).to_string(),
-        });
+        book.cover = Some(Cover::new(path.clone(), image_media_type(path)));
     }
     if book.chapters.is_empty() {
         return Err(Error::missing("kfx storyline content"));
@@ -3372,6 +3384,8 @@ mod tests {
             open_file("drm.kfx", &fixture(true)),
             Err(e) if e.kind() == crate::ErrorKind::Unsupported
         ));
+        let info = crate::open_info_reader(std::io::Cursor::new(fixture(true)), crate::Format::Kfx);
+        assert_eq!(info.unwrap().protection(), crate::Protection::Drm);
         let whole = image_fixture();
         for cut in [10, 17, 100, whole.len() - 3] {
             assert_eq!(

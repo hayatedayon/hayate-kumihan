@@ -53,12 +53,12 @@ use std::path::Path;
 #[cfg(test)]
 use crate::open_bytes;
 
-const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// The title of a book held in memory that has none of its own.
 pub(crate) const NO_TITLE: &str = "無題";
 /// 大きさの上限は、PDB をパスで開くときもメモリの bytes で開くときも同じにする。
 #[cfg_attr(not(feature = "full"), allow(dead_code, unused_imports))]
-const MAX_PDB_FILE_BYTES: u64 = 128 * 1024 * 1024;
+pub(crate) const MAX_PDB_FILE_BYTES: u64 = 128 * 1024 * 1024;
 #[cfg_attr(not(feature = "full"), allow(dead_code, unused_imports))]
 const MAX_ZIP_ENTRIES: usize = 10_000;
 pub(crate) const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
@@ -275,6 +275,18 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
 /// an EPUB renamed `.zip` still opens as an EPUB.
 #[allow(unused_variables)] // どの feature も無効だと、どの枝も引数を使わない
 pub(crate) fn open_path(path: &Path, format: Format, options: &OpenOptions) -> Result<Book> {
+    open_path_as(path, format, options).map(|book| with_format(book, format))
+}
+
+/// `book` with `format`, unless its reader has already said what it was (a
+/// `.zip` that holds an EPUB or a comic).
+fn with_format(mut book: Book, format: Format) -> Book {
+    book.format.get_or_insert(format);
+    book
+}
+
+#[allow(unused_variables)] // どの feature も無効だと、どの枝も引数を使わない
+fn open_path_as(path: &Path, format: Format, options: &OpenOptions) -> Result<Book> {
     match format {
         #[cfg(feature = "epub")]
         Format::Epub => crate::epub::open_epub_path(path, options),
@@ -376,6 +388,11 @@ pub(crate) fn open_path(path: &Path, format: Format, options: &OpenOptions) -> R
 /// This does not catch a panic; the public entry points do.
 #[allow(unused_variables)] // どの feature も無効だと、どの枝も引数を使わない
 pub(crate) fn open_bytes_with(bytes: &[u8], format: Format, options: &OpenOptions) -> Result<Book> {
+    open_bytes_as(bytes, format, options).map(|book| with_format(book, format))
+}
+
+#[allow(unused_variables)] // どの feature も無効だと、どの枝も引数を使わない
+fn open_bytes_as(bytes: &[u8], format: Format, options: &OpenOptions) -> Result<Book> {
     let max_text_bytes = text_limit(options);
     let text_limit = |bytes: &[u8]| {
         if bytes.len() as u64 > max_text_bytes {
@@ -533,7 +550,7 @@ mod stub;
 #[cfg(test)]
 mod tests;
 #[cfg(feature = "web")]
-mod web_archive;
+pub(crate) mod web_archive;
 #[cfg(feature = "web")]
 mod webpub;
 #[cfg(feature = "aozora")]

@@ -3037,7 +3037,7 @@ fn parse_pdf_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
     let doc = Document::load_mem_with_options(bytes, lopdf::LoadOptions::with_password(""))
         .map_err(|_| {
             if bytes.windows(8).any(|w| w == b"/Encrypt") {
-                Error::unsupported("encrypted pdf")
+                Error::protected(crate::info::Protection::PasswordRequired, "encrypted pdf")
             } else {
                 Error::unsupported("unreadable pdf")
             }
@@ -3236,10 +3236,9 @@ fn parse_pdf_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
     let toc = outline_toc(&doc, &page_index);
     let fixed_layout = image_only_pages == page_ids.len() && !fixed_pages.is_empty();
     let cover = fixed_pages.first().and_then(|page| {
-        page.image.as_ref().map(|image| Cover {
-            href: image.href.clone(),
-            media_type: image.media_type.clone(),
-        })
+        page.image
+            .as_ref()
+            .map(|image| Cover::new(image.href.clone(), image.media_type.clone()))
     });
     Ok(Book {
         title,
@@ -3850,6 +3849,10 @@ mod tests {
             String::from_utf8(book.image("images/page0001-vector.svg").unwrap().to_vec()).unwrap();
         assert!(svg.contains("fill=\"#ff0000\""), "{svg}");
         // A real user password is never tried or bypassed.
+        let locked = std::io::Cursor::new(encrypted_pdf(b"secret"));
+        let info = crate::open_info_reader(locked, crate::Format::Pdf).unwrap();
+        assert_eq!(info.protection(), crate::Protection::PasswordRequired);
+        assert_eq!(info.chapter_count(), None);
         match parse_pdf_book(&encrypted_pdf(b"secret"), Path::new("enc.pdf")) {
             Err(e) if e.to_string() == "unsupported: encrypted pdf" => {}
             other => panic!("expected encrypted-pdf error, got {other:?}"),
