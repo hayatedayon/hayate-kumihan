@@ -332,8 +332,8 @@ impl Page {
     /// This page as holding `range` of the book's text.
     pub fn with_range(mut self, range: ChapterRange) -> Self {
         self.chapter_index = range.chapter_index();
-        self.char_start = range.range().start;
-        self.char_end = range.range().end;
+        self.char_start = range.range().start();
+        self.char_end = range.range().end();
         self
     }
 
@@ -592,7 +592,7 @@ impl Page {
     /// selection and marker/highlight backgrounds. Ranges are clamped to the
     /// page; an empty or off-page range yields no rectangles.
     pub fn rects_for_range(&self, range: TextRange) -> Vec<Rect> {
-        let (start, end) = (range.start, range.end);
+        let (start, end) = (range.start(), range.end());
         if range.is_empty() {
             return Vec::new();
         }
@@ -694,8 +694,8 @@ impl Page {
                     let DisplayItem::Glyph(glyph) = item else {
                         continue;
                     };
-                    let wanted =
-                        wanted.is_none_or(|r| !glyph.annotation && in_range(glyph, r.start, r.end));
+                    let wanted = wanted
+                        .is_none_or(|r| !glyph.annotation && in_range(glyph, r.start(), r.end()));
                     let layer = paint_layer(glyph.z_index);
                     if wanted && covers(glyph) && found.is_none_or(|(_, l)| layer > l) {
                         found = Some((index, layer));

@@ -33,7 +33,7 @@ fn input_types_are_built_from_default_and_assignment() {
         TextRange::new(CharOffset::new(2), CharOffset::new(3)),
         Color::rgba(255, 235, 120, 255),
     );
-    assert_eq!(highlight.range.end, CharOffset::new(3));
+    assert_eq!(highlight.range.end(), CharOffset::new(3));
 }
 
 #[test]

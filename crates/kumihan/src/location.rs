@@ -1,5 +1,6 @@
 //! Where something is in a book: the types for positions and offsets.
 
+use crate::book::Book;
 use crate::display::Page;
 use std::fmt;
 use std::ops::{Add, AddAssign};
@@ -92,53 +93,75 @@ macro_rules! offset_type {
 offset_type!(CharOffset);
 offset_type!(Utf16Offset);
 
-/// A range of characters in the plain text of one chapter: `start` is the
-/// first character and `end` is the offset after the last one, so the range
-/// holds `end - start` characters.
+/// A range of characters in the plain text of one chapter: [`start`](Self::start)
+/// is the first character and [`end`](Self::end) is the offset after the last
+/// one, so the range holds `end - start` characters.
 ///
-/// Whoever builds a range keeps `start <= end`; every range this crate
-/// returns does. A range with `start == end` is empty.
+/// `start` is never after `end`: [`TextRange::new`] puts the two offsets in
+/// order, so a selection dragged backwards can be passed as it is. A range with
+/// `start == end` is empty.
 ///
 /// ```
 /// use hayate_kumihan::{CharOffset, TextRange};
 ///
-/// let range = TextRange::new(CharOffset::new(3), CharOffset::new(5));
+/// let range = TextRange::new(CharOffset::new(5), CharOffset::new(3));
+/// assert_eq!(range.start(), CharOffset::new(3));
 /// assert_eq!(range.len(), 2);
 /// assert!(range.contains(CharOffset::new(4)));
 /// assert!(!range.contains(CharOffset::new(5)));
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-#[allow(
-    clippy::exhaustive_structs,
-    reason = "a range is always a start and an end, and both are public on purpose"
-)]
 pub struct TextRange {
-    /// Offset of the first character.
-    pub start: CharOffset,
-    /// Offset after the last character.
-    pub end: CharOffset,
+    start: CharOffset,
+    end: CharOffset,
 }
 
 impl TextRange {
-    /// The range from `start` up to, and not including, `end`.
-    pub const fn new(start: CharOffset, end: CharOffset) -> Self {
-        Self { start, end }
+    /// The characters between `a` and `b`, given in either order.
+    pub const fn new(a: CharOffset, b: CharOffset) -> Self {
+        if a.0 <= b.0 {
+            Self { start: a, end: b }
+        } else {
+            Self { start: b, end: a }
+        }
     }
 
-    /// The number of characters in the range (0 when `end` is not after
-    /// `start`).
+    /// The empty range at `at`.
+    pub const fn empty_at(at: CharOffset) -> Self {
+        Self { start: at, end: at }
+    }
+
+    /// Offset of the first character.
+    pub const fn start(&self) -> CharOffset {
+        self.start
+    }
+
+    /// Offset after the last character.
+    pub const fn end(&self) -> CharOffset {
+        self.end
+    }
+
+    /// The number of characters in the range.
     pub const fn len(&self) -> usize {
-        self.end.0.saturating_sub(self.start.0)
+        self.end.0 - self.start.0
     }
 
     /// Whether the range holds no characters.
     pub const fn is_empty(&self) -> bool {
-        self.end.0 <= self.start.0
+        self.end.0 == self.start.0
     }
 
     /// Whether the character at `offset` is inside the range.
     pub const fn contains(&self, offset: CharOffset) -> bool {
         self.start.0 <= offset.0 && offset.0 < self.end.0
+    }
+
+    /// Whether the two ranges share a character.
+    pub const fn intersects(&self, other: TextRange) -> bool {
+        !self.is_empty()
+            && !other.is_empty()
+            && self.start.0 < other.end.0
+            && other.start.0 < self.end.0
     }
 }
 
@@ -166,9 +189,7 @@ pub struct ChapterRange {
 }
 
 impl ChapterRange {
-    /// The characters `range` of chapter `chapter_index`. Like
-    /// [`TextRange::new`] it takes a `range` whose end is before its start
-    /// as it is: the range then holds no characters.
+    /// The characters `range` of chapter `chapter_index`.
     pub const fn new(chapter_index: usize, range: TextRange) -> Self {
         Self {
             chapter_index,
@@ -220,11 +241,125 @@ impl ChapterRange {
 
     /// Whether the two ranges are in the same chapter and share a character.
     pub fn intersects(&self, other: ChapterRange) -> bool {
-        self.chapter_index == other.chapter_index
-            && !self.is_empty()
-            && !other.is_empty()
-            && self.range.start.0 < other.range.end.0
-            && other.range.start.0 < self.range.end.0
+        self.chapter_index == other.chapter_index && self.range.intersects(other.range)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CHAPTER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count a reading of a chapter, for tests that hold the number of them down.
+#[cfg(test)]
+pub(crate) fn count_chapter_read() {
+    CHAPTER_READS.with(|reads| reads.set(reads.get() + 1));
+}
+
+/// A stretch of a book from one position to another, which may run over
+/// several chapters: a selection or a marker.
+///
+/// [`start`](Self::start) is never after [`end`](Self::end):
+/// [`BookRange::new`] puts the two positions in order. The end is the position
+/// after the last character.
+///
+/// ```
+/// use hayate_kumihan::{BookPosition, BookRange, CharOffset};
+///
+/// let at = |chapter, offset| BookPosition::new(chapter, CharOffset::new(offset));
+/// let range = BookRange::new(at(2, 1), at(0, 4));
+/// assert_eq!((range.start(), range.end()), (at(0, 4), at(2, 1)));
+/// assert!(!range.is_empty());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BookRange {
+    start: BookPosition,
+    end: BookPosition,
+}
+
+impl BookRange {
+    /// The stretch between `a` and `b`, given in either order.
+    pub fn new(a: BookPosition, b: BookPosition) -> Self {
+        Self {
+            start: a.min(b),
+            end: a.max(b),
+        }
+    }
+
+    /// The position of the first character.
+    pub const fn start(&self) -> BookPosition {
+        self.start
+    }
+
+    /// The position after the last character.
+    pub const fn end(&self) -> BookPosition {
+        self.end
+    }
+
+    /// Whether the two ends are the same position.
+    pub fn is_empty(&self) -> bool {
+        self.start == self.end
+    }
+
+    /// The part of the range inside each chapter, in chapter order.
+    ///
+    /// The first chapter runs from the start offset to its end, a chapter in
+    /// the middle is whole, and the last chapter runs up to the end offset. A
+    /// chapter missing from `book` is skipped, and so is a chapter where the
+    /// range holds no characters.
+    ///
+    /// A range inside one chapter is given back as it is, without reading the
+    /// chapter. A range that crosses chapters reads every chapter but the
+    /// last to learn its length; a start past the end of its chapter stops at
+    /// that end, while the last end offset is kept as written.
+    pub fn chapter_ranges(&self, book: &Book) -> Vec<ChapterRange> {
+        crate::book::guarded_default(|| {
+            let (start, end) = (self.start, self.end);
+            let last = end.chapter_index.min(book.chapters.len().saturating_sub(1));
+            let mut out = Vec::new();
+            for chapter_index in start.chapter_index..=last {
+                let Some(chapter) = book.chapters.get(chapter_index) else {
+                    continue;
+                };
+                let from = if chapter_index == start.chapter_index {
+                    start.char_offset
+                } else {
+                    CharOffset::new(0)
+                };
+                let (from, to) = if chapter_index == end.chapter_index {
+                    (from, end.char_offset)
+                } else {
+                    #[cfg(test)]
+                    count_chapter_read();
+                    let length =
+                        CharOffset::new(crate::book::chapter_plain_text(chapter).chars().count());
+                    (from.min(length), length)
+                };
+                if from < to {
+                    out.push(ChapterRange::new(chapter_index, TextRange::new(from, to)));
+                }
+            }
+            out
+        })
+    }
+}
+
+impl From<BookPosition> for BookRange {
+    /// The empty range at `position`.
+    fn from(position: BookPosition) -> Self {
+        Self {
+            start: position,
+            end: position,
+        }
+    }
+}
+
+impl From<ChapterRange> for BookRange {
+    fn from(range: ChapterRange) -> Self {
+        Self {
+            start: range.start(),
+            end: range.end(),
+        }
     }
 }
 
@@ -430,10 +565,28 @@ mod tests {
         let empty = TextRange::new(CharOffset::new(4), CharOffset::new(4));
         assert!(empty.is_empty());
         assert!(!empty.contains(CharOffset::new(4)));
-        let backwards = TextRange::new(CharOffset::new(5), CharOffset::new(3));
-        assert_eq!(backwards.len(), 0);
-        assert!(backwards.is_empty());
+        assert_eq!(empty, TextRange::empty_at(CharOffset::new(4)));
         assert_eq!(TextRange::default().len(), 0);
+    }
+
+    #[test]
+    fn a_range_is_the_same_whichever_end_is_given_first() {
+        let offsets = [0, 1, 2, 7, usize::MAX];
+        for a in offsets {
+            for b in offsets {
+                let (a, b) = (CharOffset::new(a), CharOffset::new(b));
+                let range = TextRange::new(a, b);
+                assert_eq!(range, TextRange::new(b, a));
+                assert!(range.start() <= range.end());
+                assert_eq!(range.len(), range.end().distance(range.start()));
+                for chapter in [0, 1] {
+                    let (p, q) = (BookPosition::new(chapter, a), BookPosition::new(1, b));
+                    let range = BookRange::new(p, q);
+                    assert_eq!(range, BookRange::new(q, p));
+                    assert!(range.start() <= range.end());
+                }
+            }
+        }
     }
 
     #[test]

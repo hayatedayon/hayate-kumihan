@@ -41,8 +41,8 @@ pub(crate) fn describe_page(index: usize, page: &Page) -> Vec<String> {
     lines.push(format!(
         "P\t{index}\tch{}\t{}..{}\titems={}\tlinks={}\t{:016x}",
         page.range().chapter_index(),
-        page.range().range().start,
-        page.range().range().end,
+        page.range().range().start(),
+        page.range().range().end(),
         page.items().len(),
         page.links().len(),
         fnv1a_64(&encode_page(page)),
@@ -62,7 +62,7 @@ pub(crate) fn describe_page(index: usize, page: &Page) -> Vec<String> {
                 format!(
                     "I\t{index}.{k}\tG\t{:?}\t@{}\t{:.2} {:.2} {:.2} {:.2}\tfs{:.2}\tw{}{}\t#{hash}",
                     g.source_char(),
-                    g.text_range().start,
+                    g.text_range().start(),
                     cell.x,
                     cell.y,
                     cell.width,

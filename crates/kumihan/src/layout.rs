@@ -6550,7 +6550,7 @@ fn chapter_segments(
                             to_plain_positions(&mut items[items_before..], *char_offset, &flags);
                         }
                     }
-                    keep_within(&mut items[inline_from..], *char_offset, range.end.get());
+                    keep_within(&mut items[inline_from..], *char_offset, range.end().get());
                 }
                 Inline::Ruby {
                     base,
@@ -6677,7 +6677,7 @@ fn chapter_segments(
                         }
                     }
                     // 数式の組みは、本文の形（`(a)/(b)` など）と字の数が違うことがある。
-                    keep_within(&mut items[from..], *char_offset, range.end.get());
+                    keep_within(&mut items[from..], *char_offset, range.end().get());
                 }
                 Inline::Image { .. } | Inline::Svg { .. } => {
                     let (src, alt, ctx) = match inline {
@@ -6963,7 +6963,7 @@ fn chapter_segments(
                                 );
                             }
                             // 段落の終わりにあって字を持たない。
-                            let end = block.inline_ranges().map(|(_, r)| r.end.get()).max();
+                            let end = block.inline_ranges().map(|(_, r)| r.end().get()).max();
                             place_without_chars(&mut items[from..], end.unwrap_or(0));
                         }
                     }

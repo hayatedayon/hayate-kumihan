@@ -257,7 +257,7 @@ fn typed_notes(chapter_index: usize, parsed: &ParsedChapter) -> TypedNotes {
                 // 改行は要素を持たないので、注の区切りにしない。
                 Inline::Break { .. } => continue,
             };
-            let (start, end) = (range.start.get(), range.end.get());
+            let (start, end) = (range.start().get(), range.end().get());
             match (inline_note(&parsed.elems, ctx), &mut open) {
                 (Some(key), Some((open_key, _, open_end, picture))) if key == *open_key => {
                     *open_end = (*open_end).max(end);
@@ -594,7 +594,7 @@ impl ChapterBlocks {
             let start = block.inlines.first()?.char_offset();
             let end = block
                 .inline_ranges()
-                .map(|(_, range)| range.end.get())
+                .map(|(_, range)| range.end().get())
                 .max()
                 .unwrap_or(start);
             blocks.push(narrow(i));
@@ -867,10 +867,10 @@ fn raw_references(book: &Book, parsed: &[ParsedChapter]) -> Vec<NoteReference> {
                     // 前の段落の空の範囲は、同じ位置から始まる次の参照とまとめない。
                     if last.chapter_index == ci
                         && last.href == *href
-                        && last.char_end == range.start
+                        && last.char_end == range.start()
                         && (in_block || last.char_start < last.char_end)
                     {
-                        last.char_end = range.end;
+                        last.char_end = range.end();
                         last.label.push_str(&label);
                         continue;
                     }
@@ -881,8 +881,8 @@ fn raw_references(book: &Book, parsed: &[ParsedChapter]) -> Vec<NoteReference> {
                 let (target_chapter, target_offset) = resolve_target(&chapters, parsed, href);
                 refs.push(NoteReference {
                     chapter_index: ci,
-                    char_start: range.start,
-                    char_end: range.end,
+                    char_start: range.start(),
+                    char_end: range.end(),
                     label,
                     href: href.clone(),
                     target_chapter,
@@ -953,8 +953,8 @@ pub fn note_references(book: &Book) -> Vec<NoteReference> {
                     if ctx.has_epub_type(&chapter.elems, "noteref") {
                         continue;
                     }
-                    let start = range.start.get();
-                    let empty = range.start == range.end;
+                    let start = range.start().get();
+                    let empty = range.is_empty();
                     #[cfg(test)]
                     count_work(1);
                     if placed.contains(&(ci, start, empty)) {
@@ -972,7 +972,7 @@ pub fn note_references(book: &Book) -> Vec<NoteReference> {
                     refs.push(NoteReference {
                         chapter_index: ci,
                         char_start: CharOffset::new(start),
-                        char_end: range.end,
+                        char_end: range.end(),
                         label,
                         href: href.clone(),
                         target_chapter,

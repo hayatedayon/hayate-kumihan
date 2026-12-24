@@ -476,7 +476,7 @@ fn read_chapter(
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ");
-                (ruby.range.start.get(), ruby.range.end.get(), reading)
+                (ruby.range.start().get(), ruby.range.end().get(), reading)
             })
             .collect()
     } else {
@@ -937,7 +937,7 @@ mod tests {
             &SpeechOptions::default(),
         );
         // Offsets map back to the plain text.
-        assert_eq!(segments[1].range.range().start, CharOffset::new(6));
+        assert_eq!(segments[1].range.range().start(), CharOffset::new(6));
         assert_eq!(segments[1].range.chapter_index(), 0);
         for segment in &segments {
             assert_eq!(segment.range.len(), segment.text.chars().count());
@@ -1119,7 +1119,7 @@ mod tests {
             );
         }
         assert!(ssml.text[ssml.marks[1].ssml_bytes.clone()].contains("<sub alias=\"に\">二</sub>"));
-        assert_eq!(ssml.marks[2].range.range().start, CharOffset::new(7));
+        assert_eq!(ssml.marks[2].range.range().start(), CharOffset::new(7));
         // The marks are the same sentences as the segments.
         let segments: Vec<_> = (0..2)
             .flat_map(|i| speech_segments(&book, i, &SpeechOptions::default()))
@@ -1778,7 +1778,7 @@ mod tests {
         let options = SpeechOptions::default();
         let first = speech_segments(&book, 0, &options);
         assert_eq!(first.len(), n);
-        let end = first[n - 1].range.range().end;
+        let end = first[n - 1].range.range().end();
         // The last sentence's end, as a start, gives the sentences left.
         let next = SpeechOptions {
             from: Some(BookPosition::new(0, end)),
@@ -1786,8 +1786,8 @@ mod tests {
         };
         let rest = speech_segments(&book, 0, &next);
         assert_eq!(rest.len(), 5);
-        assert_eq!(rest[0].range.range().start, end);
-        assert_eq!(rest[4].range.range().end, CharOffset::new(2 * (n + 5)));
+        assert_eq!(rest[0].range.range().start(), end);
+        assert_eq!(rest[4].range.range().end(), CharOffset::new(2 * (n + 5)));
 
         // The SSML says that it stopped, and goes on the same way.
         let ssml = chapter_ssml(&book, 0, &SsmlOptions::default());
@@ -1796,7 +1796,7 @@ mod tests {
         assert_well_formed(&ssml.text);
         let more = SsmlOptions {
             speech: SpeechOptions {
-                from: Some(BookPosition::new(0, ssml.marks[n - 1].range.range().end)),
+                from: Some(BookPosition::new(0, ssml.marks[n - 1].range.range().end())),
                 ..SpeechOptions::default()
             },
             ..SsmlOptions::default()
@@ -1840,7 +1840,7 @@ mod tests {
         // Reading on from the last sentence's end gives the last chapter.
         let more = SsmlOptions {
             speech: SpeechOptions {
-                from: Some(BookPosition::new(last.chapter_index(), last.range().end)),
+                from: Some(BookPosition::new(last.chapter_index(), last.range().end())),
                 ..SpeechOptions::default()
             },
             ..SsmlOptions::default()
@@ -1905,7 +1905,9 @@ mod tests {
         assert!(segments.len() >= 5, "{:?}", texts(&segments));
         for segment in &segments {
             let range = segment.range.range();
-            let from_text: String = chars[range.start.get()..range.end.get()].iter().collect();
+            let from_text: String = chars[range.start().get()..range.end().get()]
+                .iter()
+                .collect();
             assert_eq!(from_text, segment.text);
             assert_eq!(segment.range.len(), segment.text.chars().count());
             assert_eq!(segment.text, segment.text.trim());

@@ -609,7 +609,8 @@ fn marks_take_no_advance() {
             .filter(|g| {
                 let c = g.source_char();
                 let range = g.text_range();
-                rtl_lines::is_mark(c) || (range.start == range.end && rtl_lines::is_rtl_letter(c))
+                rtl_lines::is_mark(c)
+                    || (range.start() == range.end() && rtl_lines::is_rtl_letter(c))
             })
             .filter(|g| {
                 // 横倒しの区間では、行の進む向きの大きさは高さ。
@@ -632,7 +633,7 @@ fn marks_take_no_advance() {
 /// 本文の `at` 番目の字を描く字形の番号。
 fn glyph_id_at(laid: &Laid, at: usize) -> u16 {
     laid.glyphs()
-        .find(|g| g.text_range().start.get() == at)
+        .find(|g| g.text_range().start().get() == at)
         .unwrap_or_else(|| panic!("no glyph at {at}"))
         .glyph_id()
 }
@@ -801,8 +802,8 @@ fn digest(page: &Page, detail: &mut String) -> u64 {
                 put(&[
                     1,
                     i64::from(g.glyph_id()),
-                    range.start.get() as i64,
-                    range.end.get() as i64,
+                    range.start().get() as i64,
+                    range.end().get() as i64,
                     tenth(cell.x),
                     tenth(cell.y),
                     tenth(cell.width),

@@ -183,7 +183,7 @@ pub fn lines(page: &Page, chars: &[char]) -> Vec<Line> {
 
 fn unit(g: &GlyphPlacement, chars: &[char]) -> Option<Unit> {
     let r = g.text_range();
-    let (start, end) = (r.start.get(), r.end.get());
+    let (start, end) = (r.start().get(), r.end().get());
     let (range, text) = if end > start {
         (
             Some((start, end)),

@@ -631,13 +631,13 @@ fn write_glyph<W: Write>(bw: &mut BinWriter<W>, g: &GlyphPlacement) {
     bw.f32(cell.width);
     bw.f32(cell.height);
     bw.f32(g.font_size());
-    bw.u32(range.start.get() as u32);
+    bw.u32(range.start().get() as u32);
     bw.rgba(g.color());
     bw.u32(g.source_char() as u32);
     bw.u32(g.flags().bits());
     bw.u16(g.glyph_id());
     bw.u16(g.weight().0);
-    bw.u16((range.end.get() - range.start.get()) as u16);
+    bw.u16((range.end().get() - range.start().get()) as u16);
     bw.bool(g.orientation() == GlyphOrientation::Sideways);
     bw.bool(g.role() == GlyphRole::Annotation);
 }
@@ -721,8 +721,8 @@ pub(crate) fn encode_page(page: &Page) -> Vec<u8> {
     bw.f32(page.height());
     let range = page.range();
     bw.u64(range.chapter_index() as u64);
-    bw.u64(range.range().start.get() as u64);
-    bw.u64(range.range().end.get() as u64);
+    bw.u64(range.range().start().get() as u64);
+    bw.u64(range.range().end().get() as u64);
     bw.bool(page.writing_mode() == WritingMode::Vertical);
     match page.background() {
         None => bw.u8(0),
@@ -854,8 +854,8 @@ fn compare_all(base_dir: &Path) -> bool {
                     exp_buf.len(),
                     got_buf.len(),
                     page.items().len(),
-                    page.range().range().start,
-                    page.range().range().end
+                    page.range().range().start(),
+                    page.range().range().end()
                 );
                 if let Some(pos) = exp_buf.iter().zip(&got_buf).position(|(a, b)| a != b) {
                     println!(
@@ -911,8 +911,8 @@ fn pagesum(out: &Path) {
                 name,
                 i,
                 p.range().chapter_index(),
-                p.range().range().start,
-                p.range().range().end,
+                p.range().range().start(),
+                p.range().range().end(),
                 p.items().len(),
                 h,
                 glyphs,
@@ -936,15 +936,15 @@ fn pagedetail(book_name: &str, keys: &str, out: &Path) {
         .collect();
     let mut w = BufWriter::new(File::create(out).expect("書き出し先を作る"));
     for p in &pages {
-        if !want.contains(&(p.range().chapter_index(), p.range().range().start.get())) {
+        if !want.contains(&(p.range().chapter_index(), p.range().range().start().get())) {
             continue;
         }
         writeln!(
             w,
             "PAGE {}:{} end={} items={}",
             p.range().chapter_index(),
-            p.range().range().start,
-            p.range().range().end,
+            p.range().range().start(),
+            p.range().range().end(),
             p.items().len()
         )
         .unwrap();
@@ -954,7 +954,7 @@ fn pagedetail(book_name: &str, keys: &str, out: &Path) {
                     w,
                     "G {:?} off={} x={:.2} y={:.2} cw={:.2} ch={:.2} fs={:.2} rot={} ann={}",
                     g.source_char(),
-                    g.text_range().start.get(),
+                    g.text_range().start().get(),
                     g.cell().x,
                     g.cell().y,
                     g.cell().width,

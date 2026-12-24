@@ -96,7 +96,7 @@ pub struct RubyReading {
 /// assert_eq!(readings.len(), 1);
 /// assert_eq!(readings[0].base, "気");
 /// assert_eq!(readings[0].reading, "マジ");
-/// assert_eq!((readings[0].range.start.get(), readings[0].range.end.get()), (1, 2));
+/// assert_eq!((readings[0].range.start().get(), readings[0].range.end().get()), (1, 2));
 /// ```
 pub fn ruby_readings(book: &Book, chapter_index: usize) -> Vec<RubyReading> {
     crate::book::guarded_default(|| {
@@ -154,7 +154,7 @@ pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Vec<A11yNode> {
                     } => {
                         text.push_str(t);
                         char_start.get_or_insert(*char_offset);
-                        char_end = char_end.max(range.end.get());
+                        char_end = char_end.max(range.end().get());
                     }
                     Inline::Ruby {
                         base, char_offset, ..
@@ -164,7 +164,7 @@ pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Vec<A11yNode> {
                             text.push_str(&format!("（{}）", ruby.reading));
                         }
                         char_start.get_or_insert(*char_offset);
-                        char_end = char_end.max(range.end.get());
+                        char_end = char_end.max(range.end().get());
                     }
                     Inline::Image { alt, .. } => {
                         images.push((alt.clone(), char_start.unwrap_or(char_end)));
@@ -555,7 +555,7 @@ mod tests {
         for ruby in &readings {
             let found: String = plain
                 .chars()
-                .skip(ruby.range.start.get())
+                .skip(ruby.range.start().get())
                 .take(ruby.range.len())
                 .collect();
             assert_eq!(found, ruby.base, "the range holds the base text");
@@ -573,7 +573,7 @@ mod tests {
         assert_eq!(readings[2].base, "海");
         assert!(readings
             .windows(2)
-            .all(|w| w[0].range.end <= w[1].range.start));
+            .all(|w| w[0].range.end() <= w[1].range.start()));
     }
 
     #[test]

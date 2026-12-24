@@ -192,7 +192,7 @@ fn a_caret_is_found_where_the_character_is_drawn() {
                 let hayate_kumihan::DisplayItem::Glyph(g) = item else {
                     continue;
                 };
-                if g.text_range().start.get() > 2 {
+                if g.text_range().start().get() > 2 {
                     continue;
                 }
                 let m = g.effects().transform.unwrap();
@@ -208,7 +208,7 @@ fn a_caret_is_found_where_the_character_is_drawn() {
                     let got = page.caret_offset_at_point(cell.x + x, cell.y + y).unwrap();
                     assert_eq!(
                         got.get(),
-                        g.text_range().start.get() + after,
+                        g.text_range().start().get() + after,
                         "{transform} vertical={vertical} {}",
                         g.source_char()
                     );

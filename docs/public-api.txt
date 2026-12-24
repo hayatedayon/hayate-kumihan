@@ -25,10 +25,17 @@ BookInfo | struct [non_exhaustive] | {  ..private }
     .renditions:fn(self: &Self) -> &[PublicationRendition]
     .warnings:fn(self: &Self) -> &[BookWarning]
 BookPosition | struct [non_exhaustive] | { chapter_index: usize, char_offset: CharOffset }
-    traits: Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, StructuralPartialEq
+    traits: Clone, Copy, Debug, Eq, From, Hash, Ord, PartialEq, PartialOrd, StructuralPartialEq
     .new:fn(chapter_index: usize, char_offset: CharOffset) -> Self
     .at_page:fn(pages: &[Page], page_index: usize) -> Option<Self>
     .page_in:fn(self: &Self, pages: &[Page]) -> Option<usize>
+BookRange | struct | {  ..private }
+    traits: Clone, Copy, Debug, Eq, From, Hash, PartialEq, StructuralPartialEq
+    .new:fn(a: BookPosition, b: BookPosition) -> Self
+    .start:fn(self: &Self) -> BookPosition
+    .end:fn(self: &Self) -> BookPosition
+    .is_empty:fn(self: &Self) -> bool
+    .chapter_ranges:fn(self: &Self, book: &Book) -> Vec<ChapterRange>
 BookSession | struct | {  ..private }
     traits: Debug
     .book:fn(self: &Self) -> &Arc<Book>
@@ -56,7 +63,7 @@ CancelToken | struct | {  ..private }
 Chapter | struct [non_exhaustive] | { href: String, xhtml: String, linear: bool, spine_index: usize, idref: Option<String>, semantic_types: Vec<String> ..private }
     traits: Clone, Debug, Default
 ChapterRange | struct | {  ..private }
-    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+    traits: Clone, Copy, Debug, Eq, From, Hash, PartialEq, StructuralPartialEq
     .new:fn(chapter_index: usize, range: TextRange) -> Self
     .chapter_index:fn(self: &Self) -> usize
     .range:fn(self: &Self) -> TextRange
@@ -316,12 +323,16 @@ SearchHit | struct [non_exhaustive] | { position: BookPosition, char_len: usize,
     traits: Clone, Debug, PartialEq, StructuralPartialEq
 SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normalize_width: bool, regex: bool, chapter_start: usize, chapter_end: Option<usize>, max_hits: usize, non_linear: NonLinear, readings: bool, fold_kana: bool, fold_diacritics: bool, whole_words: bool }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
-TextRange | struct | { start: CharOffset, end: CharOffset }
+TextRange | struct | {  ..private }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
-    .new:fn(start: CharOffset, end: CharOffset) -> Self
+    .new:fn(a: CharOffset, b: CharOffset) -> Self
+    .empty_at:fn(at: CharOffset) -> Self
+    .start:fn(self: &Self) -> CharOffset
+    .end:fn(self: &Self) -> CharOffset
     .len:fn(self: &Self) -> usize
     .is_empty:fn(self: &Self) -> bool
     .contains:fn(self: &Self, offset: CharOffset) -> bool
+    .intersects:fn(self: &Self, other: TextRange) -> bool
 TocEntry | struct [non_exhaustive] | { label: String, href: String, fragment: Option<String>, level: usize, chapter_index: Option<usize>, char_offset: Option<CharOffset>, epub_type: Option<String> }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
 Utf16Offset | struct | (_)
@@ -443,14 +454,11 @@ cache::PaginationCache | struct [non_exhaustive] | { version: u32, book_cache_ke
 cache::book_cache_key | function | fn(book: &Book) -> u64
 cache::settings_cache_key | function | fn(settings: &LayoutSettings) -> u64
 cfi | mod | 
-cfi::CfiRange | struct [non_exhaustive] | { start: BookPosition, end: BookPosition }
-    traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
-    .chapter_ranges:fn(self: &Self, book: &Book) -> Vec<(usize, TextRange)>
 cfi::cfi_for_position | function | fn(book: &Book, position: BookPosition) -> Option<String>
 cfi::cfi_for_position_with_text_assertion | function | fn(book: &Book, position: BookPosition, context_chars: usize) -> Option<String>
 cfi::cfi_for_range | function | fn(book: &Book, start: BookPosition, end: BookPosition) -> Option<String>
 cfi::resolve_cfi | function | fn(book: &Book, cfi: &str) -> Option<BookPosition>
-cfi::resolve_cfi_range | function | fn(book: &Book, cfi: &str) -> Option<CfiRange>
+cfi::resolve_cfi_range | function | fn(book: &Book, cfi: &str) -> Option<BookRange>
 contents | mod | 
 contents::BookLink | struct [non_exhaustive] | { chapter_index: usize, char_offset: CharOffset, text: String, href: String, kind: LinkKind, target_chapter: Option<usize>, target_offset: Option<CharOffset> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq

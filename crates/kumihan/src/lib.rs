@@ -497,7 +497,7 @@ pub fn open_reader<R: std::io::Read + std::io::Seek + Send + 'static>(
     OpenOptions::default().open_reader(reader, format)
 }
 pub use control::{CancelToken, LayoutControl, Progress};
-pub use location::{BookPosition, ChapterRange, CharOffset, TextRange, Utf16Offset};
+pub use location::{BookPosition, BookRange, ChapterRange, CharOffset, TextRange, Utf16Offset};
 pub use search::{SearchHit, SearchOptions};
 pub use session::{BookSession, Layout, PageLayout};
 pub use stats::EngineStats;
@@ -4658,11 +4658,11 @@ mod layout_tests {
             );
             let range = segment.range.range();
             // The page's own characters at those offsets are the sentence's.
-            let drawn: String = (range.start.get()..range.end.get())
+            let drawn: String = (range.start().get()..range.end().get())
                 .map(|offset| page_of.get(&offset).map_or('\u{0}', |&(_, ch)| ch))
                 .collect();
             assert_eq!(drawn, segment.text, "{segment:?}");
-            let on: std::collections::BTreeSet<usize> = (range.start.get()..range.end.get())
+            let on: std::collections::BTreeSet<usize> = (range.start().get()..range.end().get())
                 .map(|offset| page_of[&offset].0)
                 .collect();
             crossing += usize::from(on.len() > 1);
@@ -4681,9 +4681,9 @@ mod layout_tests {
         // The base characters inside a ruby and the head of the second
         // paragraph are where the page counts them.
         let ruby = &segments[0];
-        assert_eq!(page_of[&(ruby.range.range().start.get() + 1)].1, '漢');
+        assert_eq!(page_of[&(ruby.range.range().start().get() + 1)].1, '漢');
         let last = segments.last().unwrap();
-        assert_eq!(page_of[&last.range.range().start.get()].1, 'き');
+        assert_eq!(page_of[&last.range.range().start().get()].1, 'き');
         let ssml = chapter_ssml(&book, 0, &SsmlOptions::default());
         assert!(ssml.text.contains("<sub alias=\"かんじ\">漢字</sub>"));
         assert_eq!(ssml.marks.len(), segments.len());
@@ -8055,11 +8055,12 @@ mod coverage_tests {
     #[test]
     fn public_functions_that_read_a_book_return_instead_of_panicking() {
         use crate::assist::{accessibility_tree, dictionary_lookup, ruby_readings};
-        use crate::cfi::{cfi_for_position, cfi_for_position_with_text_assertion, CfiRange};
+        use crate::cfi::{cfi_for_position, cfi_for_position_with_text_assertion};
         use crate::contents::{
             book_images, book_links, book_stats, external_links, image_only_chapters,
             is_image_only_chapter,
         };
+        use crate::location::BookRange;
         use crate::notes::{footnote_for_href, footnotes, note_references};
         use crate::reading::{bookmark_heading, dictionary_context, page_excerpt, page_labels};
         use crate::speech::{book_ssml, chapter_ssml, speech_segments, SpeechOptions, SsmlOptions};
@@ -8095,16 +8096,16 @@ mod coverage_tests {
                 BookPosition::new(0, CharOffset::new(1)),
                 3,
             );
-            let _ = CfiRange {
-                start: BookPosition {
+            let _ = BookRange::new(
+                BookPosition {
                     chapter_index: 0,
                     char_offset: CharOffset::new(0),
                 },
-                end: BookPosition {
+                BookPosition {
                     chapter_index: 0,
                     char_offset: CharOffset::new(2),
                 },
-            }
+            )
             .chapter_ranges(&book);
         }
         let _ = accessibility_tree(&book, 0);
@@ -8136,7 +8137,7 @@ mod coverage_tests {
     /// 公開関数を足したら、ここに加えて同じ入口を通す。
     #[test]
     fn functions_that_read_a_book_start_inside_a_guard() {
-        let sources: [(&str, &str); 21] = [
+        let sources: [(&str, &str); 22] = [
             ("book.rs", include_str!("book.rs")),
             ("html/read.rs", include_str!("html/read.rs")),
             ("search.rs", include_str!("search.rs")),
@@ -8160,6 +8161,7 @@ mod coverage_tests {
             ("text_decode.rs", include_str!("text_decode.rs")),
             ("lazy.rs", include_str!("lazy.rs")),
             ("speech.rs", include_str!("speech.rs")),
+            ("location.rs", include_str!("location.rs")),
             ("session.rs", include_str!("session.rs")),
         ];
         let guarded: &[(&str, &str)] = &[
@@ -8186,7 +8188,7 @@ mod coverage_tests {
             ("cfi.rs", "cfi_for_range"),
             ("cfi.rs", "resolve_cfi"),
             ("cfi.rs", "resolve_cfi_range"),
-            ("cfi.rs", "chapter_ranges"),
+            ("location.rs", "chapter_ranges"),
             ("assist.rs", "accessibility_tree"),
             ("assist.rs", "ruby_readings"),
             ("assist.rs", "dictionary_lookup"),

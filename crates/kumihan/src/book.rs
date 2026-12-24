@@ -1019,7 +1019,7 @@ impl Book {
     /// Out-of-range ends are clamped, and the ends may be given in either
     /// order. An unknown chapter gives an empty string.
     pub fn text_range(&self, chapter_index: usize, range: TextRange) -> String {
-        let (start, end) = (range.start, range.end);
+        let (start, end) = (range.start(), range.end());
         let Some(chapter) = self.chapters.get(chapter_index) else {
             return String::new();
         };

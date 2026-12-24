@@ -875,7 +875,7 @@ mod tests {
         assert!(pages.len() >= 3, "{}", pages.len());
         assert!(pages
             .windows(2)
-            .all(|w| w[0].range().range().end <= w[1].range().range().start));
+            .all(|w| w[0].range().range().end() <= w[1].range().range().start()));
         let spreads = spread_layout(
             pages.len(),
             &SpreadOptions {
