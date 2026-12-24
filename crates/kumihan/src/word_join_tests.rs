@@ -1,0 +1,431 @@
+//! 分かち書きする文字の語と、`word-break: keep-all` の字の並びが、行の途中で切れないことのテスト。
+
+use crate::book::{Book, Chapter};
+use crate::display::{DisplayItem, GlyphPlacement, Page};
+use crate::{Engine, LayoutSettings};
+
+/// システムの字体を読まないエンジン。機械が変わっても字の幅が同じになるように、テスト用の字体
+/// だけを使う（和文と欧文は `build` が登録する。ハングルを持つ字体は無く、代わりの字の幅で組む）。
+fn engine() -> Engine {
+    let mut engine = Engine::builder().system_fonts(false).build();
+    for font in [
+        include_bytes!("../tests/fonts/rtl/HayateTestHebrew.ttf").as_slice(),
+        include_bytes!("../tests/fonts/rtl/HayateTestArabic.ttf").as_slice(),
+        include_bytes!("../tests/fonts/HayateTestIndic.ttf").as_slice(),
+    ] {
+        engine.load_user_font_bytes(font).unwrap();
+    }
+    engine
+}
+
+/// 字 21 px、行の長さ `width` px で組んだ、全部のページ。
+fn pages(body: &str, css: &str, vertical: bool, width: f32) -> Vec<Page> {
+    let book = Book {
+        chapters: vec![Chapter {
+            href: "OEBPS/c.xhtml".to_string(),
+            xhtml: format!("<html><body>{body}</body></html>"),
+            linear: true,
+            ..Default::default()
+        }],
+        vertical,
+        css: format!("p {{ text-indent: 0; margin: 0 }} {css}"),
+        ..Default::default()
+    };
+    let settings = LayoutSettings {
+        page_width: if vertical { 400.0 } else { width + 80.0 },
+        page_height: if vertical { width + 80.0 } else { 400.0 },
+        margin: 40.0,
+        font_size: 21.0,
+        ..LayoutSettings::default()
+    };
+    engine()
+        .session(book)
+        .unwrap()
+        .layout(&settings)
+        .unwrap()
+        .pages
+}
+
+/// 行ごとの字形（行の積む向きの位置が同じもの）。
+fn lines(body: &str, css: &str, vertical: bool, width: f32) -> Vec<Vec<GlyphPlacement>> {
+    let mut out = Vec::new();
+    for page in pages(body, css, vertical, width) {
+        let mut rows: std::collections::BTreeMap<i64, Vec<GlyphPlacement>> = Default::default();
+        for item in &page.items {
+            if let DisplayItem::Glyph(g) = item {
+                let at = if vertical {
+                    -(g.x + g.cell_w / 2.0)
+                } else {
+                    g.y
+                };
+                rows.entry(at.round() as i64).or_default().push(g.clone());
+            }
+        }
+        out.extend(rows.into_values());
+    }
+    out
+}
+
+/// `text` を組んだとき、`words` の語がどれも 1 つの行にあること。行は 2 つ以上になること。
+fn assert_whole(text: &str, words: &[&str], css: &str, vertical: bool, width: f32) {
+    let lines = lines(&format!("<p>{text}</p>"), css, vertical, width);
+    assert!(lines.len() > 1, "{text}: 折り返していない");
+    let mut from = 0;
+    for word in words {
+        let at = from + text[from..].find(word).expect("語がある");
+        from = at + word.len();
+        let start = text[..at].chars().count();
+        let end = start + word.chars().count();
+        let on: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                line.iter()
+                    .any(|g| (start..end).contains(&(g.char_offset as usize)))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(on.len(), 1, "{word} が {on:?} 行目に分かれた（{vertical}）");
+    }
+}
+
+#[test]
+fn hebrew_and_arabic_words_are_not_split() {
+    let text = "שלום עולם ראשון שלום עולם אחרון";
+    let words: Vec<&str> = text.split(' ').collect();
+    for vertical in [false, true] {
+        for width in [100.0, 130.0, 170.0] {
+            assert_whole(text, &words, "", vertical, width);
+        }
+    }
+    let text = "مرحبا بالعالم العربي الجميل مرحبا بالعالم";
+    let words: Vec<&str> = text.split(' ').collect();
+    for width in [120.0, 160.0] {
+        assert_whole(text, &words, "p { text-align: justify }", false, width);
+    }
+}
+
+#[test]
+fn a_hebrew_prefix_keeps_its_hyphenated_number_and_latin_word() {
+    for word in ["ב-2024", "ה-GPS"] {
+        let text = format!("שלום עולם {word} שלום עולם {word}");
+        for width in (90..220).step_by(10) {
+            assert_whole(&text, &[word], "", false, width as f32);
+        }
+    }
+}
+
+#[test]
+fn indic_words_are_not_split() {
+    let text = "नमस्ते क्षत्रिय विद्यालय नमस्ते क्षत्रिय विद्यालय";
+    let words: Vec<&str> = text.split(' ').collect();
+    for width in [200.0, 240.0, 280.0] {
+        assert_whole(text, &words, "", false, width);
+    }
+}
+
+#[test]
+fn justification_does_not_open_gaps_inside_a_word() {
+    let body = "<p>שלום עולם ראשון שלום עולם ראשון שלום</p>";
+    let natural = lines(body, "p { text-align: left }", false, 190.0);
+    let justified = lines(body, "p { text-align: justify }", false, 190.0);
+    let inner = |lines: &[Vec<GlyphPlacement>]| -> Vec<f32> {
+        lines[0]
+            .windows(2)
+            .filter(|w| w[0].ch != ' ' && w[1].ch != ' ')
+            .map(|w| ((w[1].x - w[0].x).abs() * 8.0).round() / 8.0)
+            .collect()
+    };
+    assert_eq!(inner(&natural), inner(&justified));
+}
+
+/// 行より長い語と keep-all の並びは、行の中で切る（はみ出さない）。字は失われない。
+#[test]
+fn a_run_longer_than_a_line_is_cut_and_stays_inside() {
+    let cases = [
+        ("ש".repeat(60), ""),
+        ("가".repeat(60), "p { word-break: keep-all }"),
+        ("漢".repeat(60), "p { word-break: keep-all }"),
+    ];
+    for (text, css) in cases {
+        for vertical in [false, true] {
+            let lines = lines(&format!("<p>{text}</p>"), css, vertical, 150.0);
+            assert_eq!(lines.iter().map(Vec::len).sum::<usize>(), 60, "{text}");
+            for g in lines.iter().flatten() {
+                let end = if vertical {
+                    g.y + g.cell_h
+                } else {
+                    g.x + g.cell_w
+                };
+                assert!(end <= 40.0 + 150.0 + 0.5, "{css} {vertical}: {end}");
+            }
+        }
+    }
+}
+
+#[test]
+fn keep_all_breaks_only_after_spaces_and_punctuation() {
+    let css = "p { word-break: keep-all }";
+    for (text, words) in [
+        (
+            "우리는 학교에서 친구들과 공부를 합니다 우리는 학교에서",
+            "우리는 학교에서 친구들과 공부를 합니다 우리는 학교에서",
+        ),
+        (
+            "東京都内の、大阪府内の、京都府内の、福岡県内の",
+            "東京都内の 大阪府内の 京都府内の 福岡県内の",
+        ),
+        (
+            "第2章の説明 第3章の説明 第4章の説明",
+            "第2章の説明 第3章の説明 第4章の説明",
+        ),
+    ] {
+        let words: Vec<&str> = words.split(' ').collect();
+        for vertical in [false, true] {
+            for width in [150.0, 170.0, 200.0] {
+                assert_whole(text, &words, css, vertical, width);
+            }
+        }
+    }
+}
+
+#[test]
+fn keep_all_keeps_punctuation_off_the_line_head() {
+    let text = "東京都内の。大阪府内の。京都府内の。";
+    for width in (110..260).step_by(5) {
+        for line in lines(
+            &format!("<p>{text}</p>"),
+            "p { word-break: keep-all }",
+            false,
+            width as f32,
+        ) {
+            assert_ne!(line[0].ch, '。', "{width}");
+        }
+    }
+}
+
+#[test]
+fn keep_all_is_inherited_and_reset() {
+    let body = "<div style=\"word-break: keep-all\"><p style=\"word-break: normal\">가나다라마바사아자차카타파하</p></div>";
+    assert!(lines(body, "", false, 150.0)[0].len() >= 6);
+}
+
+/// 切れ目の無い長い字の列でも、時間が 2 乗に増えない。
+#[test]
+fn long_unbroken_runs_do_not_take_quadratic_time() {
+    for (unit, css) in [
+        ("ש", ""),
+        ("가", "p { word-break: keep-all }"),
+        ("(가", "p { word-break: keep-all }"),
+    ] {
+        crate::test_scaling::assert_not_quadratic(unit, 4_000, |n| {
+            let body = format!("<p>{}</p>", unit.repeat(n));
+            let stopwatch = crate::test_scaling::Stopwatch::start();
+            let laid = pages(&body, css, false, 300.0);
+            assert!(!laid.is_empty());
+            stopwatch.elapsed()
+        });
+    }
+}
+
+#[test]
+fn overflow_wrap_keeps_words_that_fit_on_a_line() {
+    let latin = "alpha bravo charlie delta echo foxtrot golf hotel";
+    let hebrew = "שלום עולם ראשון שלום עולם אחרון";
+    for value in ["break-word", "anywhere"] {
+        let css = format!("p {{ overflow-wrap: {value}; hyphens: none }}");
+        for text in [latin, hebrew] {
+            let words: Vec<&str> = text.split(' ').collect();
+            for width in [120.0, 150.0, 200.0] {
+                assert_whole(text, &words, &css, false, width);
+            }
+        }
+    }
+}
+
+/// 行より長い語は、ブロックに指定しても行内の要素に指定しても、行の中で切る。
+#[test]
+fn overflow_wrap_cuts_only_a_word_longer_than_a_line() {
+    let word = "abcdefghij".repeat(5);
+    for value in ["break-word", "anywhere"] {
+        for body in [
+            format!("<p style=\"overflow-wrap: {value}\">{word}</p>"),
+            format!("<p><span style=\"overflow-wrap: {value}\">{word}</span></p>"),
+        ] {
+            for vertical in [false, true] {
+                let lines = lines(&body, "", vertical, 150.0);
+                assert!(lines.len() > 1, "{body} {vertical}");
+                assert_eq!(lines.iter().map(Vec::len).sum::<usize>(), 50, "{body}");
+                for g in lines.iter().flatten() {
+                    let end = if vertical {
+                        g.y + g.cell_h
+                    } else {
+                        g.x + g.cell_w
+                    };
+                    assert!(end <= 40.0 + 150.0 + 0.5, "{body} {vertical}: {end}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn break_all_still_splits_words_that_fit() {
+    let css = "p { word-break: break-all }";
+    let lines = lines("<p>abcdefgh ijklmnop</p>", css, false, 150.0);
+    assert!(lines[0].iter().any(|g| g.ch == 'i'), "1 行目が空きを残した");
+}
+
+/// `anywhere` は表の列の最小の幅を字の単位にする。`break-word` は語の単位のまま。
+#[test]
+fn only_anywhere_narrows_a_table_column_below_its_longest_word() {
+    let word = "abcdefghijklmnopqr";
+    let filler = "漢字".repeat(20);
+    let word_lines = |value: &str| {
+        let body = format!(
+            "<table><tr><td style=\"overflow-wrap: {value}\">{word}</td><td>{filler}</td></tr></table>"
+        );
+        let mut rows = std::collections::BTreeSet::new();
+        for page in pages(&body, "", false, 300.0) {
+            for item in &page.items {
+                if let DisplayItem::Glyph(g) = item {
+                    if g.ch.is_ascii() {
+                        rows.insert(g.y.round() as i64);
+                    }
+                }
+            }
+        }
+        rows.len()
+    };
+    assert_eq!(word_lines("break-word"), 1);
+    assert!(word_lines("anywhere") > 1);
+}
+
+#[test]
+fn inter_character_justification_opens_keep_all_runs_but_not_spaced_scripts() {
+    // 1 行目の字の間（空白をまたがない）の送り。
+    let inner = |text: &str, css: &str| -> Vec<f32> {
+        lines(&format!("<p>{text}</p>"), css, false, 190.0)[0]
+            .windows(2)
+            .filter(|w| w[0].ch != ' ' && w[1].ch != ' ')
+            .map(|w| ((w[1].x - w[0].x).abs() * 8.0).round() / 8.0)
+            .collect()
+    };
+    let left = "p { text-align: left; word-break: keep-all }";
+    let auto = "p { text-align: justify; word-break: keep-all }";
+    let inter = "p { text-align: justify; word-break: keep-all; text-justify: inter-character }";
+    let korean = "우리는 학교에서 친구들과 공부를 합니다 우리는";
+    assert_eq!(inner(korean, left), inner(korean, auto));
+    assert_ne!(inner(korean, left), inner(korean, inter));
+    let hebrew = "שלום עולם ראשון שלום עולם ראשון שלום";
+    assert_eq!(inner(hebrew, left), inner(hebrew, inter));
+}
+
+/// ルビと縦中横を含む keep-all の並びと、約物の前の並びも、行の途中で切れない。
+#[test]
+fn keep_all_covers_ruby_and_combined_digits() {
+    let css = "p { word-break: keep-all }";
+    let body = "<p>東京<ruby>都内<rt>とない</rt></ruby>で2024年の春。大阪府内で2025年の秋。京都府内で2026年の夏。</p>";
+    for vertical in [false, true] {
+        // どの並びも行に収まる幅。
+        for width in 270..420 {
+            for line in lines(body, css, vertical, width as f32) {
+                let first = line.iter().min_by_key(|g| g.char_offset).unwrap();
+                assert!(
+                    "東大京".contains(first.ch) || "とない".contains(first.ch),
+                    "{width} {vertical}: {}",
+                    first.ch
+                );
+            }
+        }
+    }
+}
+
+/// `anywhere` の語が段落の途中から始まるときは、まず次の行へ送り、行より長い分だけを切る。
+#[test]
+fn a_long_anywhere_word_moves_to_the_next_line_before_it_is_cut() {
+    let word = "abcdefghij".repeat(5);
+    let body = format!("<p style=\"overflow-wrap: anywhere\">xy {word}</p>");
+    let lines = lines(&body, "p { hyphens: none }", false, 150.0);
+    let text = |line: &[GlyphPlacement]| line.iter().map(|g| g.ch).collect::<String>();
+    assert_eq!(text(&lines[0]).trim_end(), "xy");
+    assert!(lines[1].len() > 1 && text(&lines[1]).starts_with("abc"));
+    assert_eq!(lines[1..].iter().map(Vec::len).sum::<usize>(), 50);
+}
+
+/// 語の途中の行内要素から `anywhere` になるときは、指定のある側だけを切る。
+#[test]
+fn overflow_wrap_that_changes_inside_a_word_cuts_the_marked_part() {
+    let tail = "abcdefghij".repeat(5);
+    let body = format!("<p>xyz<span style=\"overflow-wrap: anywhere\">{tail}</span></p>");
+    for vertical in [false, true] {
+        let lines = lines(&body, "p { hyphens: none }", vertical, 150.0);
+        assert!(lines.len() > 2, "{vertical}");
+        assert_eq!(
+            lines[0].iter().take(3).map(|g| g.ch).collect::<String>(),
+            "xyz"
+        );
+        assert_eq!(lines.iter().map(Vec::len).sum::<usize>(), 53, "{vertical}");
+        for g in lines.iter().flatten() {
+            let end = if vertical {
+                g.y + g.cell_h
+            } else {
+                g.x + g.cell_w
+            };
+            assert!(end <= 40.0 + 150.0 + 0.5, "{vertical}: {end}");
+        }
+    }
+}
+
+/// `hyphens: manual` の `anywhere` の語は、ハイフンの位置を推測せず、行に入る語を丸ごと次の行へ送る。
+#[test]
+fn manual_hyphens_add_no_guessed_break_to_an_anywhere_word() {
+    let text = "letter letter letter letter letter";
+    let css = "p { overflow-wrap: anywhere; hyphens: manual }";
+    let words: Vec<&str> = text.split(' ').collect();
+    for width in [100.0, 130.0, 160.0] {
+        assert_whole(text, &words, css, false, width);
+        let lines = lines(&format!("<p>{text}</p>"), css, false, width);
+        assert!(lines.iter().flatten().all(|g| g.ch != '-'), "{width}");
+    }
+}
+
+/// keep-all の並びが表の列の中にあるときは、和欧間の空きも含めた幅の列にする。
+#[test]
+fn a_table_column_holds_a_keep_all_run_with_its_automatic_spaces() {
+    let body = "<table><tr><td>2024年で2025年</td><td>春夏秋冬春夏秋冬春夏秋冬春夏秋冬春夏秋冬春夏秋冬</td></tr></table>";
+    let css = "td { word-break: keep-all; padding: 0 } td + td { word-break: normal }";
+    // 並びと、隣の列の 1 字が入る幅から。
+    for width in 250..420 {
+        let rows = lines(body, css, false, width as f32);
+        let first: Vec<&GlyphPlacement> = rows
+            .iter()
+            .flatten()
+            .filter(|g| g.char_offset < 11)
+            .collect();
+        assert!(
+            first.iter().all(|g| (g.y - first[0].y).abs() < 1.0),
+            "{width}"
+        );
+    }
+}
+
+/// 空きが大量に続く段落でも、空きの次の項目を調べる数は、空きの数に比例する。
+#[test]
+fn many_spaces_do_not_take_quadratic_lookahead() {
+    use crate::layout::SPACE_LOOKAHEAD_WORK;
+    let run = "\u{3000}".repeat(500);
+    for (text, runs) in [
+        (format!("あ{run}い{run}う"), 2),
+        // 行末に置けない括弧は次の行へ送るので、同じ並びをもう一度調べる。
+        (format!("ああああああああ（{run}い（{run}う"), 2),
+    ] {
+        for width in (60..260).step_by(7) {
+            SPACE_LOOKAHEAD_WORK.with(|c| c.set(0));
+            let laid = pages(&format!("<p>{text}</p>"), "", true, width as f32);
+            assert!(!laid.is_empty());
+            let work = SPACE_LOOKAHEAD_WORK.with(std::cell::Cell::get);
+            assert!(work > 0 && work <= 2 * 500 * runs, "{width}: {work}");
+        }
+    }
+}

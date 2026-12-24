@@ -492,6 +492,8 @@ mod tests {
             ch: '“',
             annotation: false,
             turned: true,
+            joined: false,
+            overflow_wrap: crate::css::OverflowWrap::Normal,
             effects: None,
             z_index: 0,
         };

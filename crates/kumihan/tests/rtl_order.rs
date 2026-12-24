@@ -282,12 +282,7 @@ fn ruby_readings_follow_their_base_words() {
 }
 
 /// 本文の順が行の順にならない本と幅と、その行の数。`br` などの強制の改行と行ごとの並べ直しが直ったら消す。
-const KNOWN_LOGICAL: &[(&str, f32, usize)] = &[
-    ("rtl-arabic", 180.0, 1),
-    ("rtl-nested", 180.0, 1),
-    ("rtl-breaks", 180.0, 3),
-    ("rtl-nested-wrap", 180.0, 1),
-];
+const KNOWN_LOGICAL: &[(&str, f32, usize)] = &[("rtl-nested", 180.0, 1), ("rtl-breaks", 180.0, 2)];
 
 /// 行の字は、上の行から順に読むと本文の順になる。
 #[test]
@@ -501,18 +496,18 @@ fn expected_orders_follow_the_paragraph_directions() {
 
 /// 折り返した行の並びが今は違う本と幅と、その行の数。行ごとの並べ直しが直ったら消す。
 const KNOWN_REORDER: &[(&str, f32, usize)] = &[
-    ("rtl-arabic", 360.0, 16),
-    ("rtl-arabic", 180.0, 34),
+    ("rtl-arabic", 360.0, 17),
+    ("rtl-arabic", 180.0, 38),
     ("rtl-hebrew", 360.0, 9),
-    ("rtl-hebrew", 180.0, 16),
+    ("rtl-hebrew", 180.0, 18),
     ("rtl-mixed", 360.0, 8),
-    ("rtl-mixed", 180.0, 17),
+    ("rtl-mixed", 180.0, 18),
     ("rtl-numbers-latin", 360.0, 9),
     ("rtl-numbers-latin", 180.0, 16),
     ("rtl-brackets", 360.0, 7),
-    ("rtl-brackets", 180.0, 14),
-    ("rtl-wrap", 360.0, 85),
-    ("rtl-wrap", 180.0, 202),
+    ("rtl-brackets", 180.0, 16),
+    ("rtl-wrap", 360.0, 89),
+    ("rtl-wrap", 180.0, 226),
     ("rtl-marks", 360.0, 2),
     ("rtl-marks", 180.0, 4),
     ("rtl-hyphenated", 360.0, 1),
@@ -522,11 +517,11 @@ const KNOWN_REORDER: &[(&str, f32, usize)] = &[
     ("rtl-no-dir", 360.0, 1),
     ("rtl-no-dir", 180.0, 2),
     ("rtl-align", 360.0, 15),
-    ("rtl-align", 180.0, 32),
+    ("rtl-align", 180.0, 38),
     ("rtl-nested", 360.0, 8),
     ("rtl-nested", 180.0, 16),
     ("rtl-nested-wrap", 360.0, 5),
-    ("rtl-nested-wrap", 180.0, 7),
+    ("rtl-nested-wrap", 180.0, 5),
     ("rtl-breaks", 360.0, 10),
     ("rtl-breaks", 180.0, 12),
 ];
@@ -567,27 +562,12 @@ fn wrapped_lines_are_reordered_line_by_line() {
     assert_eq!(found, KNOWN_REORDER);
 }
 
-/// 語の途中で折り返す本と幅と、その行の数。右から左の語を 1 つのまとまりにする対応が入ったら消す。
+/// 語の途中で折り返す本と幅と、その行の数。どれも、切れ目の無い並びが行より長く、字の境で切った行。
 const KNOWN_SPLIT_WORDS: &[(&str, f32, usize)] = &[
-    ("rtl-arabic", 360.0, 7),
-    ("rtl-arabic", 180.0, 16),
-    ("rtl-hebrew", 360.0, 3),
-    ("rtl-hebrew", 180.0, 7),
-    ("rtl-mixed", 360.0, 3),
-    ("rtl-mixed", 180.0, 8),
-    ("rtl-numbers-latin", 360.0, 2),
-    ("rtl-numbers-latin", 180.0, 6),
-    ("rtl-brackets", 360.0, 2),
-    ("rtl-brackets", 180.0, 5),
-    ("rtl-wrap", 360.0, 49),
-    ("rtl-wrap", 180.0, 141),
+    ("rtl-arabic", 180.0, 1),
+    ("rtl-hebrew", 180.0, 1),
+    ("rtl-brackets", 180.0, 1),
     ("rtl-marks", 180.0, 1),
-    ("rtl-align", 360.0, 8),
-    ("rtl-align", 180.0, 15),
-    ("rtl-nested", 180.0, 2),
-    ("rtl-nested-wrap", 360.0, 1),
-    ("rtl-nested-wrap", 180.0, 4),
-    ("rtl-breaks", 180.0, 1),
 ];
 
 /// 右から左の字の語は、切れ目（空白かハイフンの後）でだけ折り返す。
