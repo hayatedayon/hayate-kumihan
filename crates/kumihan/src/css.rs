@@ -1118,6 +1118,17 @@ fn east_asian_font_features(value: &str) -> Vec<(&'static str, u32)> {
     out
 }
 
+/// `hyphens` の値。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hyphens {
+    /// どこでも切らない（soft hyphen も使わない）。
+    None,
+    /// 本の soft hyphen の所だけで切る。
+    Manual,
+    /// 自動でも切る。
+    Auto,
+}
+
 /// Fully resolved style for one element in context.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -1204,10 +1215,9 @@ pub struct ComputedStyle {
     pub column_width: Option<f32>,
     /// `column-gap` in px.
     pub column_gap: Option<f32>,
-    /// `hyphens: none` disables hyphenation of long Latin
-    /// words and soft-hyphen (U+00AD) break points. Default
-    /// (auto/manual) allows both.
-    pub hyphens: bool,
+    /// `hyphens`（継ぐ）。`None` は CSS が何も言っていないことで、切るかはアプリの設定
+    /// （`LayoutSettings::hyphenation`）が決める。
+    pub hyphens: Option<Hyphens>,
     /// `letter-spacing` in px (inherited).
     pub letter_spacing: f32,
     /// `display: none`: element and descendants are not laid out.
@@ -1461,7 +1471,7 @@ impl Default for ComputedStyle {
             column_count: None,
             column_width: None,
             column_gap: None,
-            hyphens: true,
+            hyphens: None,
             letter_spacing: 0.0,
             display_none: false,
             visibility_hidden: false,
@@ -3103,7 +3113,12 @@ fn apply_text_layout_declaration(
             }
         }
         "hyphens" | "-epub-hyphens" | "-webkit-hyphens" => {
-            style.hyphens = !v.eq_ignore_ascii_case("none");
+            style.hyphens = match v.to_ascii_lowercase().as_str() {
+                "none" => Some(Hyphens::None),
+                "manual" => Some(Hyphens::Manual),
+                "auto" => Some(Hyphens::Auto),
+                _ => style.hyphens,
+            };
         }
         "white-space" => {
             style.white_space = match v.to_ascii_lowercase().as_str() {
@@ -9185,7 +9200,7 @@ mod tests {
         assert_eq!(style.text_transform, TextTransform::Uppercase);
         assert!(style.direction_rtl);
         assert!(style.break_all);
-        assert!(!style.hyphens);
+        assert_eq!(style.hyphens, Some(Hyphens::None));
         assert!(style.hanging_punctuation);
         assert_eq!(style.text_align_last, Some(TextAlign::Center));
         assert_eq!(style.text_wrap, TextWrap::Nowrap);

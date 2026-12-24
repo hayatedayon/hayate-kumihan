@@ -18,7 +18,7 @@ use crate::color::Color;
 use crate::css::{
     AlignItems, BackgroundRepeat, BackgroundSize, BlendKeyword, BorderImageRepeat, BoxSizing,
     CaptionSide, Clear, ComputedStyle, DecorationStyle, Display, ElementWritingMode, EmptyCells,
-    FlexDirection, Float, FontKerning, FontVariantPosition, ItemAlignment, JustifyContent,
+    FlexDirection, Float, FontKerning, FontVariantPosition, Hyphens, ItemAlignment, JustifyContent,
     LineBreak, LineStyle, ObjectFit, Overflow, PageParity, Position, ResolveContext, RubyOverhang,
     StyleSheet, TableLayout, TextAlign, TextAutospace, TextOrientation, TextOverflow,
     TextSpacingTrim, TextWrap, TrackSize, TransformFn,
@@ -31,7 +31,7 @@ use crate::fonts::{FontId, FontSystem, FontWeight, GlyphFlags};
 use crate::html::{Block, ElemId, ElemRef, ElemTable, Inline};
 use crate::location::CharOffset;
 use crate::whitespace;
-use crate::{FontAlias, LayoutSettings, PageSide, WritingMode};
+use crate::{FontAlias, Hyphenation, LayoutSettings, PageSide, WritingMode};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -717,7 +717,8 @@ struct RunStyle {
     overline: bool,
     line_through: bool,
     background: Option<[u8; 4]>,
-    hyphens: bool,
+    /// CSS とアプリの設定を合わせた、この並びで実際に使う値。
+    hyphens: Hyphens,
     letter_spacing: f32,
     decoration_style: Option<DecorationStyle>,
     decoration_color: Option<[u8; 4]>,
@@ -852,6 +853,18 @@ fn svg_setting_families<'a>(
     })
 }
 
+/// CSS の `hyphens`（`None` は指定なし）とアプリの設定から、実際に使う値を決める。
+fn effective_hyphens(css: Option<Hyphens>, setting: Hyphenation) -> Hyphens {
+    match (css, setting) {
+        (Some(Hyphens::None), _) => Hyphens::None,
+        (Some(Hyphens::Manual), _) | (Some(Hyphens::Auto) | None, Hyphenation::Off) => {
+            Hyphens::Manual
+        }
+        (Some(Hyphens::Auto), _) | (None, Hyphenation::Auto) => Hyphens::Auto,
+        (None, Hyphenation::FollowCss) => Hyphens::Manual,
+    }
+}
+
 impl RunStyle {
     fn from_computed(
         style: &ComputedStyle,
@@ -966,7 +979,7 @@ impl RunStyle {
                 c[3] = (f32::from(c[3]) * style.opacity.clamp(0.0, 1.0)) as u8;
                 c
             }),
-            hyphens: style.hyphens,
+            hyphens: effective_hyphens(style.hyphens, settings.hyphenation),
             letter_spacing: style.letter_spacing + settings.letter_spacing,
             decoration_style: style.decoration_style,
             decoration_color: style.decoration_color,
@@ -1536,11 +1549,11 @@ fn push_horizontal_text(
     // Soft hyphens (U+00AD) are author-supplied break points:
     // shape each side separately and join with a hyphen marker
     // that only draws when the line actually breaks there.
-    // `hyphens: none` suppresses even these.
+    // `hyphens: none` suppresses even these; `manual` uses only these.
     let mut offset = base_offset;
     let mut first = true;
     for part in text.split('\u{00ad}') {
-        if !first && style.hyphens {
+        if !first && style.hyphens != Hyphens::None {
             if let Some(mut hyphen) = shaper.shape("-", size, false, style, 0).into_iter().next() {
                 hyphen.annotation = true;
                 hyphen.char_len = 0;
@@ -1661,7 +1674,7 @@ fn push_word(
         .count();
     let core = &chars[lead..chars.len() - trail];
     let (limit_word, limit_before, limit_after) = style.hyphenate_limit_chars;
-    let points = if style.hyphens && core.len() >= limit_word {
+    let points = if style.hyphens == Hyphens::Auto && core.len() >= limit_word {
         hyphen_points(core)
             .into_iter()
             .filter(|&pt| pt >= limit_before && core.len() - pt >= limit_after)
@@ -10447,7 +10460,7 @@ mod hyphen_tests {
             overline: false,
             line_through: false,
             background: None,
-            hyphens: true,
+            hyphens: Hyphens::Auto,
             letter_spacing: 0.0,
             decoration_style: None,
             decoration_color: None,
@@ -10491,7 +10504,7 @@ mod hyphen_tests {
         assert_eq!(chars, "hyphenation");
         // hyphens: none suppresses the break point entirely.
         let mut style = style.clone();
-        style.hyphens = false;
+        style.hyphens = Hyphens::None;
         let mut items = Vec::new();
         push_horizontal_text(
             &mut shaper,

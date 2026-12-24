@@ -13,6 +13,13 @@
 //! width-normalized: write it against normalized text (e.g.
 //! halfwidth `ABC` matches fullwidth `ＡＢＣ` when
 //! `normalize_width` is on).
+//!
+//! Soft hyphens (U+00AD), which only mark where a word may be
+//! broken, are ignored in the text and in a plain query, so
+//! `regularly` finds `regu\u{ad}larly`. A hit that spans one
+//! includes it in its range. A regular expression is matched against
+//! the text without them, so a soft hyphen written in the pattern
+//! never matches.
 
 use crate::book::{Book, NonLinear};
 use crate::html;
@@ -153,7 +160,9 @@ fn normalize_width_char(c: char) -> char {
 
 /// Normalize a char stream, keeping a map from each output char
 /// to its original char index. Whitespace runs collapse to one
-/// space (leading runs dropped), matching plain search.
+/// space (leading runs dropped), matching plain search. Soft
+/// hyphens (U+00AD) are dropped; a hit that spans one covers it,
+/// because the map keeps the original indices.
 fn normalize_stream(
     input: &[(char, usize)],
     options: &SearchOptions,
@@ -162,6 +171,9 @@ fn normalize_stream(
     let mut out: Vec<char> = Vec::new();
     let mut map: Vec<usize> = Vec::new();
     for &(c, orig) in input {
+        if c == '\u{00ad}' {
+            continue;
+        }
         // Dakuten composition for halfwidth kana: ｶ + ﾞ -> ガ.
         if options.normalize_width && (c == 'ﾞ' || c == 'ﾟ') {
             if let Some(last) = out.last_mut() {

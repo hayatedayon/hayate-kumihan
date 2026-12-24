@@ -24,7 +24,7 @@ use crate::book::Book;
 use crate::display::Page;
 use crate::fonts::FontEnvironmentKey;
 use crate::location::{BookPosition, CharOffset, PageBounds};
-use crate::{Color, GenericFamily, LayoutSettings, NonLinear, PageSide, WritingMode};
+use crate::{Color, GenericFamily, Hyphenation, LayoutSettings, NonLinear, PageSide, WritingMode};
 
 /// Version of the serialised form, of the keys it holds and of the pages
 /// a layout produces.
@@ -280,6 +280,7 @@ pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
         override_css_color,
         non_linear,
         default_language: _,
+        hyphenation,
         font_size_cap,
     } = &rounded;
     let mut h = KeyWriter::new();
@@ -366,6 +367,15 @@ pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
     // 言語を書いていない本を欧文の本にする既定の言語。言語の名前は書かない（`en` と `fr` は同じ組み）。
     if rounded.default_latin() {
         h.str("default-latin");
+    }
+    // 既定の値では書かず、前の設定の鍵を変えない。列挙の番号は保存されるので固定する。
+    if *hyphenation != Hyphenation::Auto {
+        h.str("hyphenation");
+        h.u8(match hyphenation {
+            Hyphenation::Auto => 0,
+            Hyphenation::FollowCss => 1,
+            Hyphenation::Off => 2,
+        });
     }
     h.finish()
 }
@@ -878,6 +888,20 @@ mod tests {
             book("<html><body><p lang=\"ko\">字</p></body></html>"),
             book("<html><body><p lang=\"ja\">字</p></body></html>")
         );
+    }
+
+    #[test]
+    fn hyphenation_is_in_the_key_when_it_is_not_the_default() {
+        let key = |hyphenation| {
+            settings_cache_key(&LayoutSettings {
+                hyphenation,
+                ..LayoutSettings::default()
+            })
+        };
+        assert_eq!(key(Hyphenation::Auto), SETTINGS_KEY_OF_THE_DEFAULTS);
+        assert_ne!(key(Hyphenation::FollowCss), SETTINGS_KEY_OF_THE_DEFAULTS);
+        assert_ne!(key(Hyphenation::Off), SETTINGS_KEY_OF_THE_DEFAULTS);
+        assert_ne!(key(Hyphenation::FollowCss), key(Hyphenation::Off));
     }
 
     /// Names of the generic families are in the key as they are looked up (surrounding blanks

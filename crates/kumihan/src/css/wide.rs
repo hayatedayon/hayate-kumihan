@@ -11,7 +11,7 @@
 
 #![allow(clippy::clone_on_copy)]
 
-use super::ComputedStyle;
+use super::{ComputedStyle, Hyphens};
 
 /// `inherit` などの、全部のプロパティに書けるキーワード。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,6 +277,11 @@ pub(super) fn apply(
         Wide::Unset | Wide::Revert => inherited,
     };
     copy(style, if from_parent { parent } else { initial });
+    // `hyphens` の欄の初期の状態は「CSS が何も言っていない」で、CSS の初期値の `manual` ではない。
+    // `initial` と書いた本は `manual` と言っている。
+    if kw == Wide::Initial && matches!(prop, "hyphens" | "-epub-hyphens" | "-webkit-hyphens") {
+        style.hyphens = Some(Hyphens::Manual);
+    }
     true
 }
 
