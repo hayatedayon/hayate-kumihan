@@ -269,6 +269,7 @@ pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
         margin_right,
         margin_bottom,
         margin_left,
+        first_page_side,
         max_line_length,
         font_size,
         font_family,
@@ -320,6 +321,14 @@ pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
         }
     }
     h.option(*line_pitch, KeyWriter::f32);
+    // 指定が無いときは書かず、前の設定の鍵を変えない。
+    if let Some(side) = first_page_side {
+        h.str("first-page-side");
+        h.u8(match side {
+            crate::PageSide::Left => 0,
+            crate::PageSide::Right => 1,
+        });
+    }
     // 列挙の番号は保存されるので、並び順に頼らず、ここで固定する。
     h.option(*writing_mode, |h, mode| {
         h.u8(match mode {
@@ -963,6 +972,7 @@ mod tests {
                 spine_index: 0,
                 idref: None,
                 semantic_types: Vec::new(),
+                continued: false,
             }],
             ..Book::default()
         };

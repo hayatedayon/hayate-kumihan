@@ -330,7 +330,10 @@ pub(crate) fn pml_to_chapters(
                 epub_type: None,
             });
         }
-        chapters.push(chapter(&href, wrap_xhtml(title, &body), index));
+        let mut part = chapter(&href, wrap_xhtml(title, &body), index);
+        // 1 つの文書を見出しで分けている。
+        part.continued = index > 0;
+        chapters.push(part);
     }
     (chapters, toc)
 }

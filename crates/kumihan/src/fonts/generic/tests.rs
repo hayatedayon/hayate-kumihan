@@ -195,6 +195,7 @@ fn worker_threads_use_the_family_resolved_after_a_font_was_loaded() {
             spine_index: index,
             idref: None,
             semantic_types: Vec::new(),
+            continued: false,
         })
         .collect();
     let mut engine = crate::Engine::builder()

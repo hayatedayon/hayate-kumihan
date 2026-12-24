@@ -1864,6 +1864,7 @@ fn build_book(
             spine_index: chapter_index,
             idref: None,
             semantic_types: Vec::new(),
+            continued: false,
         });
     }
     // The cover: the resource the metadata names. Without one,

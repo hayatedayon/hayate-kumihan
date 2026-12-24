@@ -275,6 +275,7 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
                 linear: entry.linear,
                 spine_index: entry.spine_index,
                 idref: Some(entry.idref),
+                continued: false,
             });
         }
     }

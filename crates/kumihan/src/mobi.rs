@@ -1063,6 +1063,7 @@ fn make_chapter(index: usize, xhtml: String) -> Chapter {
         spine_index: index,
         idref: None,
         semantic_types: Vec::new(),
+        continued: false,
     }
 }
 
@@ -1364,8 +1365,10 @@ fn build_mobi6(
         }
         let rewritten = rewrite_refs(part, images_by_index, &chapter_for_offset, &no_fragment);
         let index = book.chapters.len();
-        book.chapters
-            .push(make_chapter(index, wrap_chapter(&book.title, &rewritten)));
+        let mut chapter = make_chapter(index, wrap_chapter(&book.title, &rewritten));
+        // 1 つの HTML を改ページの印で分けている。
+        chapter.continued = index > 0;
+        book.chapters.push(chapter);
     }
     if let Some(ncx) = header.ncx_index {
         book.toc = ncx_toc(db, base + ncx, &book.chapters, &chapter_for_offset);

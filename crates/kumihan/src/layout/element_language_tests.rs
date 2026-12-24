@@ -32,6 +32,7 @@ pub(super) fn book_of(xhtml: &str) -> Book {
             spine_index: 0,
             idref: None,
             semantic_types: Vec::new(),
+            continued: false,
         }],
         ..Book::default()
     }

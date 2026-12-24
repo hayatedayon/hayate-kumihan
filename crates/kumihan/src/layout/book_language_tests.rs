@@ -138,6 +138,7 @@ pub(crate) fn assert_metadata_reaches_layout(opened: &Book, want: HanForm) {
             spine_index: 0,
             idref: None,
             semantic_types: Vec::new(),
+            continued: false,
         }],
         ..Book::default()
     };
@@ -180,6 +181,7 @@ pub(crate) fn plain_book(language: Option<&str>, chapters: usize) -> Book {
                 spine_index,
                 idref: None,
                 semantic_types: Vec::new(),
+                continued: false,
             })
             .collect(),
         ..Book::default()
