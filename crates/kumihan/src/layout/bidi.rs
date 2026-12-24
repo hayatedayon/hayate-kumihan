@@ -371,6 +371,7 @@ mod tests {
             han: crate::font_order::HanForm::DEFAULT,
             han_decided: false,
             stop: None,
+            top_to_bottom: false,
         }
     }
 

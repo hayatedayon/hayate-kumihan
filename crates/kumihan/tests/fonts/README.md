@@ -29,6 +29,16 @@ pyftsubset HayateTestSerif.ttf --text='「」あ' --name-IDs=0,13,14 --no-hintin
 python3 -I build_quotes.py sub.ttf .
 ```
 
+## Glyph-offset test font
+
+`HayateTestOffsets.ttf` (U+300C, U+3042 and U+3099, cut from `HayateTestSerif.ttf`, same license) has a `halt` adjustment on U+300C and a mark anchor for U+3099 on the same glyph, so a test can tell that a mark moves with its base. A `vhal` adjustment on U+3042 lets a test check the vertical-only features. `build_offsets.py` documents it.
+
+```sh
+pyftsubset HayateTestSerif.ttf --unicodes=U+300C,U+3042 --name-IDs=0,13,14 --no-hinting \
+    --layout-features= --output-file=sub.ttf
+python3 -I build_offsets.py sub.ttf HayateTestOffsets.ttf
+```
+
 ## Glyph-image test fonts
 
 `HayateTestColor.ttf`, `HayateTestVariable.ttf`, `HayateTestBitmap.ttf`, `HayateTestCbdt.ttf`, `HayateTestHinted.ttf`, the three fonts of the kinds of index and PNG that a colour bitmap font holds, `HayateTestCbdtWide.ttf`, `HayateTestCff.otf`, `HayateTestCollection.ttc`, `HayateTestBomb.ttf`, `HayateTestBombVar.ttf`, `HayateTestBombSmall.ttf`, `HayateTestBang.ttf`, `HayateTestIvs.ttf`, `HayateTestIndic.ttf`, `HayateTestNotdef.ttf` and the three fonts built to be refused (below) are small fonts for the tests and the baseline of glyph images (`tools/verify`, `glyph-images.tsv`). All are cut from `HayateTestSerif.ttf`, so they carry the same license (`OFL.txt`).

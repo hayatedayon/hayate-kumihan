@@ -2,9 +2,10 @@
 
 use crate::book::{Book, Chapter};
 use crate::display::{DisplayItem, GlyphPlacement};
-use crate::{Engine, LayoutSettings};
+use crate::{Engine, LayoutSettings, WritingMode};
 
 const SERIF: &[u8] = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
+const OFFSETS: &[u8] = include_bytes!("../tests/fonts/HayateTestOffsets.ttf");
 const HEBREW: &[u8] = include_bytes!("../tests/fonts/rtl/HayateTestHebrew.ttf");
 const ARABIC: &[u8] = include_bytes!("../tests/fonts/rtl/HayateTestArabic.ttf");
 
@@ -15,6 +16,29 @@ fn placed(body: &str, width: f32) -> Vec<(GlyphPlacement, f32, f32)> {
 
 /// `placed` を、欧文の字体を `serif` にして組む。
 fn placed_with(serif: &[u8], body: &str, width: f32) -> Vec<(GlyphPlacement, f32, f32)> {
+    placed_in(serif, body, width, None)
+}
+
+/// `placed_with` を、本全体の書字方向を `writing_mode` にして組む。
+fn placed_in(
+    serif: &[u8],
+    body: &str,
+    width: f32,
+    writing_mode: Option<WritingMode>,
+) -> Vec<(GlyphPlacement, f32, f32)> {
+    drawn(serif, body, width, writing_mode)
+        .into_iter()
+        .map(|(g, image)| (g, image[0], image[2]))
+        .collect()
+}
+
+/// `placed_in` と同じく組み、字と、その字形の画像を置く位置の左端と上端と幅を返す。
+fn drawn(
+    serif: &[u8],
+    body: &str,
+    width: f32,
+    writing_mode: Option<WritingMode>,
+) -> Vec<(GlyphPlacement, [f32; 3])> {
     let mut engine = Engine::builder()
         .system_fonts(false)
         .max_layout_threads(1)
@@ -41,6 +65,7 @@ fn placed_with(serif: &[u8], body: &str, width: f32) -> Vec<(GlyphPlacement, f32
         margin: Some(20.0),
         font_size: 40.0,
         font_family: family,
+        writing_mode,
         ..LayoutSettings::default()
     };
     let mut session = engine.session(book).unwrap();
@@ -51,8 +76,8 @@ fn placed_with(serif: &[u8], body: &str, width: f32) -> Vec<(GlyphPlacement, f32
         .filter_map(|item| match item {
             DisplayItem::Glyph(g) => {
                 let image = session.fonts().glyph_image(g, 1.0).ok().flatten()?;
-                let left = g.image_position(&image).x;
-                Some((g.clone(), left, image.width as f32))
+                let at = g.image_position(&image);
+                Some((g.clone(), [at.x, at.y, image.width as f32]))
             }
             _ => None,
         })
@@ -327,4 +352,189 @@ fn a_zero_width_space_takes_no_room_and_allows_a_break() {
     assert_eq!(row('a'), row('d'));
     assert_eq!(row('e'), row('h'));
     assert!(row('d') < row('e'));
+}
+
+/// 字体が字形をずらす機能（`halt`）を指定すると、親の字の画像は枠の中でずれ、重ねた記号も一緒にずれる。
+/// 立てて組む縦組みの字には、横の行のずれを使わない。
+#[test]
+fn a_mark_moves_with_the_offset_of_its_base_letter() {
+    for (mode, shift) in [("horizontal-tb", -20.0), ("vertical-rl", 0.0)] {
+        // 画像の位置を、親の字の枠から測る。
+        let lefts = |features: &str| {
+            let body = format!(
+                "<p style=\"writing-mode: {mode}; font-feature-settings: {features}\">\u{300c}\u{3099}</p>"
+            );
+            let glyphs = placed_with(OFFSETS, &body, 600.0);
+            assert_eq!(glyphs.len(), 2, "{mode}");
+            let cell = glyphs[0].0.cell();
+            (glyphs[0].1 - cell.x, glyphs[1].1 - cell.x)
+        };
+        let (plain, halved) = (lefts("normal"), lefts("'halt'"));
+        assert_eq!(halved.0 - plain.0, shift, "{mode}: 親の字");
+        assert_eq!(halved.1 - plain.1, shift, "{mode}: 記号");
+    }
+}
+
+/// 約物の詰めは、重ねた記号を組の相手に数えず、詰めた親の字の記号は元の位置のまま重なる。
+#[test]
+fn tightening_punctuation_keeps_marks_on_their_bases() {
+    let relative = |text: &str| {
+        let glyphs = placed_with(OFFSETS, &format!("<p>{text}</p>"), 600.0);
+        let cell = glyphs[0].0.cell();
+        (cell.width, glyphs[1].1 - glyphs[0].1)
+    };
+    let alone = relative("\u{300c}\u{3099}\u{3042}");
+    let paired = relative("\u{300c}\u{3099}\u{300c}");
+    assert_eq!((alone.0, paired.0), (40.0, 20.0));
+    assert_eq!(alone.1, paired.1);
+}
+
+/// 本の字体に太字が無く、字も無いときに字を 1 つずつ引き直しても、字間は 1 度だけ足す。
+#[test]
+fn letter_spacing_is_added_once_when_bold_letters_are_shaped_again() {
+    let advances = |weight: &str| -> Vec<f32> {
+        let mut engine = Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .build();
+        let family = engine
+            .load_user_font_bytes(SERIF)
+            .unwrap()
+            .families
+            .remove(0);
+        // 本の字体はヘブライ文字の字体で、太字を持たない。
+        let css = "@font-face { font-family: emb; src: url(f.ttf) } p { font-family: emb }";
+        let book = Book {
+            chapters: vec![Chapter {
+                href: "OEBPS/c.xhtml".to_string(),
+                xhtml: format!(
+                    "<html><body><p style=\"font-weight: {weight}; letter-spacing: 10px\">abc\u{e01}</p></body></html>"
+                ),
+                linear: true,
+                ..Default::default()
+            }],
+            css: css.to_string(),
+            css_files: vec![("OEBPS/c.css".to_string(), css.to_string())],
+            fonts: [(
+                "OEBPS/f.ttf".to_string(),
+                std::sync::Arc::new(HEBREW.to_vec()),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let settings = LayoutSettings {
+            page_width: 600.0,
+            page_height: 400.0,
+            margin: Some(20.0),
+            font_size: 40.0,
+            font_family: family,
+            ..LayoutSettings::default()
+        };
+        let mut session = engine.session(book).unwrap();
+        let pages = session.layout(&settings).unwrap().pages;
+        pages[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Glyph(g) => Some(g.cell().width),
+                _ => None,
+            })
+            .collect()
+    };
+    // どの字体にも無いタイ文字があると、区間をまとめて本の字体で組み直せず、字を 1 つずつ引き直す。
+    let regular = advances("400");
+    assert_eq!(regular.len(), 4);
+    assert_eq!(advances("700"), regular);
+}
+
+/// 字体の機能で全角より狭くなった約物は、重ねて詰めない。指定した機能を字体が持たず、全角のままなら、
+/// ここで詰める。
+#[test]
+fn punctuation_narrowed_by_the_font_is_not_narrowed_again_in_a_layout() {
+    let widths = |features: &str| -> Vec<f32> {
+        let body = format!("<p style=\"font-feature-settings: {features}\">\u{300c}\u{300c}</p>");
+        placed(&body, 600.0)
+            .iter()
+            .map(|(g, _, _)| g.cell().width)
+            .collect()
+    };
+    // 試験の明朝は `halt` を持ち、`palt` を持たない。
+    assert_eq!(widths("'halt'"), vec![20.0, 20.0]);
+    assert_eq!(widths("'palt'"), vec![20.0, 40.0]);
+}
+
+/// 縦中横は横に組むので、字体が字形をずらす量がそのまま効く。
+#[test]
+fn combined_text_uses_the_offset_of_the_font() {
+    let left = |features: &str| {
+        let body = format!(
+            "<p style=\"font-feature-settings: {features}\">\
+             <span style=\"text-combine-upright: all\">\u{300c}</span></p>"
+        );
+        let glyphs = placed_in(OFFSETS, &body, 600.0, Some(WritingMode::Vertical));
+        glyphs[0].1 - glyphs[0].0.cell().x
+    };
+    // 字形を左へ 20 ずらす（枠は狭めた送りの幅で、行の中央に置く）。
+    assert_eq!(left("'halt'") - left("normal"), -20.0);
+}
+
+/// 右から左の字形の詰め（`kern`）は、詰める量を、後ろに並ぶ字形の送りと位置のずれで返す。
+#[test]
+fn a_right_to_left_glyph_is_drawn_with_its_kerning_offset() {
+    let dalet = |features: &str| -> (f32, f32) {
+        let body = format!("<p style=\"font-feature-settings: {features}\">אבגדה</p>");
+        let glyphs = placed(&body, 600.0);
+        let (g, left, _) = glyphs.iter().find(|g| g.0.ch == 'ד').expect("ד");
+        (left - g.cell().x, g.cell().width)
+    };
+    let (kerned, plain) = (dalet("normal"), dalet("'kern' 0"));
+    assert!(kerned.1 < plain.1, "{kerned:?} {plain:?}");
+    // 画像の位置は 1/64 画素に丸まる。
+    assert!(
+        ((kerned.0 - plain.0) - (kerned.1 - plain.1)).abs() < 0.05,
+        "{kerned:?} {plain:?}"
+    );
+}
+
+/// 縦の機能（`vhal`）は、縦組みの立てる字の送りと上下の位置を変え、重ねた記号は親の字と一緒に動く。
+#[test]
+fn vertical_features_move_upright_glyphs_and_their_marks() {
+    let glyphs = |features: &str, mode: WritingMode| {
+        let body = format!("<p style=\"font-feature-settings: {features}\">\u{3042}\u{3099}</p>");
+        let glyphs = drawn(OFFSETS, &body, 600.0, Some(mode));
+        assert_eq!(glyphs.len(), 2, "{features}");
+        let cell = glyphs[0].0.cell();
+        let at = |i: usize| (glyphs[i].1[0] - cell.x, glyphs[i].1[1] - cell.y);
+        ((cell.width, cell.height), at(0), at(1))
+    };
+    let vertical = WritingMode::Vertical;
+    let (plain, halved) = (glyphs("normal", vertical), glyphs("'vhal'", vertical));
+    assert_eq!(halved.0, (plain.0 .0, plain.0 .1 / 2.0), "送りは半分");
+    assert_eq!(
+        halved.1,
+        (plain.1 .0, plain.1 .1 - 20.0),
+        "親の字は半角上へ"
+    );
+    assert_eq!(
+        halved.2,
+        (plain.2 .0, plain.2 .1 - 20.0),
+        "記号も同じだけ上へ"
+    );
+    // 横組みには掛けない。
+    let horizontal = WritingMode::Horizontal;
+    assert_eq!(glyphs("'vhal'", horizontal), glyphs("normal", horizontal));
+}
+
+/// 横の送りを詰める機能は、縦の区間の縦の送りを変えない。
+#[test]
+fn horizontal_features_do_not_narrow_upright_glyphs() {
+    let heights = |features: &str| -> Vec<f32> {
+        let body = format!("<p style=\"font-feature-settings: {features}\">\u{300c}\u{3042}</p>");
+        drawn(SERIF, &body, 600.0, Some(WritingMode::Vertical))
+            .iter()
+            .map(|(g, _)| g.cell().height)
+            .collect()
+    };
+    assert_eq!(heights("'halt'"), heights("normal"));
 }

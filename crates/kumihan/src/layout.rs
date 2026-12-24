@@ -1350,7 +1350,10 @@ fn effective_font_features(style: &ComputedStyle) -> Vec<(String, u32)> {
 /// blank on one side. When two punctuation/bracket glyphs are
 /// adjacent, the first one's advance halves so the pair does
 /// not leave a full blank cell between the ink.
-fn tighten_yakumono(glyphs: &mut [Glyph]) {
+/// `by_font` は、本が字体の詰めの機能（`palt`・`halt`・`chws`・`pwid`）を指定したことを表す。指定があって
+/// 組の片方がもう全角より狭い所は、字体が詰めたとみて、重ねて詰めない。字体がその機能を持たなければ
+/// 全角のままなので、ここで詰める。
+fn tighten_yakumono(glyphs: &mut [Glyph], by_font: bool) {
     fn closing(c: char) -> bool {
         matches!(
             c,
@@ -1384,9 +1387,10 @@ fn tighten_yakumono(glyphs: &mut [Glyph]) {
     while let Some(j) = (i + 1..glyphs.len()).find(|&j| glyphs[j].advance > 0.0) {
         let (a, b) = (glyphs[i].ch, glyphs[j].ch);
         if (closing(a) && (closing(b) || opening(b))) || (opening(a) && opening(b)) {
+            let narrowed = |g: &Glyph| g.advance < g.font_size * 0.99;
             let half = glyphs[i].font_size * 0.5;
             let taken = glyphs[i].advance - half;
-            if taken > 0.0 {
+            if taken > 0.0 && !(by_font && (narrowed(&glyphs[i]) || narrowed(&glyphs[j]))) {
                 glyphs[i].advance = half;
                 // 記号のずれは親の字の後ろから測るので、詰めた分を戻す。
                 let back = (taken * 64.0).round() as i16;

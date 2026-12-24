@@ -201,6 +201,8 @@ pub(super) struct Spec<'a> {
     pub(super) han_decided: bool,
     /// 呼び出しの止める印。立ったら、残りの語は整形しない（途中の結果は呼んだ側が捨てる）。
     pub(super) stop: Option<&'a super::RunShared>,
+    /// 上から下へ整形し、前進幅を縦の送りにする。字体の縦の機能の値を読むためだけに使う。
+    pub(super) top_to_bottom: bool,
 }
 
 /// 1 つの語が作ってよい字形の数（語の字数に比例する上限）。字体が 1 字に何百もの字形を作らせても
@@ -1264,7 +1266,9 @@ fn shape_face(
         return (glyphs, missing, Outcome::Stopped);
     }
     let mut buffer = BUFFER.with(|b| b.take()).unwrap_or_default();
-    buffer.set_direction(if rtl {
+    buffer.set_direction(if spec.top_to_bottom {
+        harfrust::Direction::TopToBottom
+    } else if rtl {
         harfrust::Direction::RightToLeft
     } else {
         harfrust::Direction::LeftToRight
@@ -1336,11 +1340,15 @@ fn shape_face(
                 y_offset: spec.size * position.y_offset as f32 / face.units_per_em,
                 span_level: SpanLevel(unicode_bidi::Level::ltr()),
             },
-            x_advance: position.x_advance as f32 / face.units_per_em,
+            x_advance: if spec.top_to_bottom {
+                -position.y_advance as f32 / face.units_per_em
+            } else {
+                position.x_advance as f32 / face.units_per_em
+            },
         });
     }
     // 字形の終わりは、次の字形の始まり（右から左では、前の字形の始まり）。
-    if rtl {
+    if rtl && !spec.top_to_bottom {
         for i in 1..glyphs.len() {
             let next_start = glyphs[i - 1].glyph.start;
             let next_end = glyphs[i - 1].glyph.end;
@@ -1998,6 +2006,7 @@ mod tests {
             han: crate::font_order::HanForm::DEFAULT,
             han_decided: false,
             stop: None,
+            top_to_bottom: false,
         };
         let word = "\u{64b}\u{ad}\u{301}";
         let (glyphs, missing) = super::shape_with_face(&face, word, 0, word.len(), true, &spec);
@@ -2047,6 +2056,7 @@ mod tests {
             han: crate::font_order::HanForm::DEFAULT,
             han_decided: false,
             stop: None,
+            top_to_bottom: false,
         }
     }
 
