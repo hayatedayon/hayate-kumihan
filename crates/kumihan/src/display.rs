@@ -113,6 +113,58 @@ impl Rect {
     }
 }
 
+/// `m` の逆の行列。平面をつぶす行列には無い。
+fn inverse(Transform([a, b, c, d, e, f]): Transform) -> Option<Transform> {
+    let det = a * d - b * c;
+    if det.abs() < 1e-6 {
+        return None;
+    }
+    let (a2, b2, c2, d2) = (d / det, -b / det, -c / det, a / det);
+    Some(Transform([
+        a2,
+        b2,
+        c2,
+        d2,
+        -(a2 * e + c2 * f),
+        -(b2 * e + d2 * f),
+    ]))
+}
+
+/// `rect` を `transform`（`rect` の左上を原点とする行列）で変形した 4 隅を囲む矩形。
+pub(crate) fn transformed_bounds(rect: Rect, transform: Option<Transform>) -> Rect {
+    let Some(m) = transform else {
+        return rect;
+    };
+    let corners = [
+        m.apply(0.0, 0.0),
+        m.apply(rect.width, 0.0),
+        m.apply(0.0, rect.height),
+        m.apply(rect.width, rect.height),
+    ];
+    let x0 = corners.iter().map(|c| c.0).fold(f32::MAX, f32::min);
+    let y0 = corners.iter().map(|c| c.1).fold(f32::MAX, f32::min);
+    let x1 = corners.iter().map(|c| c.0).fold(f32::MIN, f32::max);
+    let y1 = corners.iter().map(|c| c.1).fold(f32::MIN, f32::max);
+    Rect {
+        x: rect.x + x0,
+        y: rect.y + y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    }
+}
+
+/// `a` と `b` の両方を囲む矩形。
+pub(crate) fn union_rect(a: Rect, b: Rect) -> Rect {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    Rect {
+        x,
+        y,
+        width: (a.x + a.width).max(b.x + b.width) - x,
+        height: (a.y + a.height).max(b.y + b.height) - y,
+    }
+}
+
 /// A point in page coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[allow(clippy::exhaustive_structs, reason = "a point is always x and y")]
@@ -157,8 +209,10 @@ impl Page {
     /// What to draw, in painting order: draw them from first to last, so the
     /// last item is on top. Hit testing ([`Page::image_at_point`]) goes the
     /// other way and finds the topmost item first. The order already
-    /// includes the `z-index` of the book's styles, so there is nothing for
-    /// a renderer to sort.
+    /// includes the `z-index` of the book's styles, and draws the boxes that
+    /// are out of the flow or moved by their insets after the rest, so there
+    /// is nothing for a renderer to sort. It is not the reading order: to read
+    /// the glyphs, order them by [`GlyphPlacement::text_range`].
     pub fn items(&self) -> &[DisplayItem] {
         &self.items
     }
@@ -340,13 +394,20 @@ impl Page {
     }
 
     /// Uniformly scale every item and link rectangle about the
-    /// origin, then translate by (`dx`, `dy`). Glyph font sizes
-    /// and shadow offsets scale too; `transform` effects are
-    /// about each item's centre and need no change.
+    /// origin, then translate by (`dx`, `dy`). Glyph font sizes,
+    /// shadow offsets and the moves of `transform` effects scale
+    /// too.
     pub(crate) fn scale_translate(&mut self, scale: f32, dx: f32, dy: f32) {
-        fn scale_effects(effects: &mut Option<Arc<DisplayEffects>>, scale: f32) {
+        fn scale_effects(effects: &mut Option<Arc<DisplayEffects>>, scale: f32, dx: f32, dy: f32) {
+            move_page_clip(effects, scale, dx, dy);
             if let Some(effects) = effects {
                 let effects = Arc::make_mut(effects);
+                // A transform is about the item's own corner, so only its
+                // move is a length of the page.
+                if let Some(Transform([.., e, f])) = &mut effects.transform {
+                    *e *= scale;
+                    *f *= scale;
+                }
                 for shadow in &mut effects.shadow {
                     shadow.dx *= scale;
                     shadow.dy *= scale;
@@ -363,7 +424,7 @@ impl Page {
                     g.cell_w *= scale;
                     g.cell_h *= scale;
                     g.font_size *= scale;
-                    scale_effects(&mut g.effects, scale);
+                    scale_effects(&mut g.effects, scale, dx, dy);
                 }
                 DisplayItem::Rect(r) => {
                     r.rect.x = r.rect.x * scale + dx;
@@ -373,7 +434,10 @@ impl Page {
                     for radius in &mut r.corner_radii {
                         *radius *= scale;
                     }
-                    scale_effects(&mut r.effects, scale);
+                    scale_effects(&mut r.effects, scale, dx, dy);
+                    if let Some(anchor) = &mut r.glyph_anchor {
+                        anchor.iter_mut().for_each(|v| *v *= scale);
+                    }
                 }
                 DisplayItem::Image(img) => {
                     img.rect.x = img.rect.x * scale + dx;
@@ -381,7 +445,7 @@ impl Page {
                     img.rect.width *= scale;
                     img.rect.height *= scale;
                     img.corner_radius *= scale;
-                    scale_effects(&mut img.effects, scale);
+                    scale_effects(&mut img.effects, scale, dx, dy);
                 }
             }
         }
@@ -414,16 +478,39 @@ impl Page {
     /// along the flow axis the point is in. `None` on pages with no
     /// base text.
     pub fn caret_offset_at_point(&self, x: f32, y: f32) -> Option<CharOffset> {
-        let mut best: Option<(&GlyphPlacement, f32)> = None;
+        // 同じ距離なら、上に描いた字を選ぶ。
+        let mut best: Option<(&GlyphPlacement, f32, i32)> = None;
         for g in self.base_glyphs() {
-            let dx = (g.x - x).max(x - (g.x + g.cell_w)).max(0.0);
-            let dy = (g.y - y).max(y - (g.y + g.cell_h)).max(0.0);
+            let drawn = transformed_bounds(g.cell(), g.effects().transform);
+            let dx = (drawn.x - x).max(x - (drawn.x + drawn.width)).max(0.0);
+            let dy = (drawn.y - y).max(y - (drawn.y + drawn.height)).max(0.0);
             let dist = dx * dx + dy * dy;
-            if best.is_none_or(|(_, d)| dist < d) {
-                best = Some((g, dist));
+            let layer = paint_layer(g.z_index);
+            // 重なる箱どうしでは、後に組んだ字が上になる。
+            let above = |k: i32| layer > k || (layer == k && layer % 2 != 0 && dist == 0.0);
+            if best.is_none_or(|(_, d, k)| dist < d || (dist == d && above(k))) {
+                best = Some((g, dist, layer));
             }
         }
-        let (g, _) = best?;
+        let (g, ..) = best?;
+        // Which half of the cell: undo the glyph's transform and look at the
+        // point in the cell as it was laid out.
+        let (x, y) = match g.effects().transform {
+            None => (x, y),
+            Some(m) => match inverse(m) {
+                Some(back) => {
+                    let (lx, ly) = back.apply(x - g.x, y - g.y);
+                    (g.x + lx, g.y + ly)
+                }
+                None => {
+                    let drawn = transformed_bounds(g.cell(), Some(m));
+                    (
+                        x - (drawn.x + drawn.width / 2.0) + (g.x + g.cell_w / 2.0),
+                        y - (drawn.y + drawn.height / 2.0) + (g.y + g.cell_h / 2.0),
+                    )
+                }
+            },
+        };
         let after = if self.vertical {
             y > g.y + g.cell_h / 2.0
         } else {
@@ -437,8 +524,10 @@ impl Page {
     }
 
     /// Rectangles covering the chars of `range` on this
-    /// page, merged per column/row segment. Used for selection and
-    /// marker/highlight backgrounds. Ranges are clamped to the
+    /// page, merged per column/row segment. A character drawn with a
+    /// `transform` is covered where it is drawn: a segment holding one is the
+    /// rectangle around the transformed cells, as for a [`LinkArea`]. Used for
+    /// selection and marker/highlight backgrounds. Ranges are clamped to the
     /// page; an empty or off-page range yields no rectangles.
     pub fn rects_for_range(&self, range: TextRange) -> Vec<Rect> {
         let (start, end) = (range.start, range.end);
@@ -446,16 +535,10 @@ impl Page {
             return Vec::new();
         }
         let mut rects: Vec<Rect> = Vec::new();
+        // 区間ごとの、描く所を囲む矩形と、`transform` のある字があるか。
+        let mut drawn: Vec<(Rect, bool)> = Vec::new();
         for g in self.base_glyphs() {
-            let at = g.char_offset as usize;
-            // A later glyph of a cluster goes with the chars that end where it
-            // sits, so that a range holding the cluster covers all of it.
-            let outside = if g.flags.continues_cluster() {
-                at <= start.get() || at > end.get()
-            } else {
-                at + g.char_len as usize <= start.get() || at >= end.get()
-            };
-            if outside {
+            if !in_range(g, start, end) {
                 continue;
             }
             let r = g.cell();
@@ -486,6 +569,17 @@ impl Page {
             if !merged {
                 rects.push(r);
             }
+            let transform = g.effects().transform;
+            let mine = transformed_bounds(r, transform);
+            match drawn.get_mut(rects.len() - 1) {
+                Some(d) => *d = (union_rect(d.0, mine), d.1 || transform.is_some()),
+                None => drawn.push((mine, transform.is_some())),
+            }
+        }
+        for (rect, (around, transformed)) in rects.iter_mut().zip(drawn) {
+            if transformed {
+                *rect = around;
+            }
         }
         rects
     }
@@ -500,34 +594,67 @@ impl Page {
             .collect()
     }
 
-    /// Insert rectangles behind the text of this page. Each rectangle goes
-    /// just before the first glyph it covers (a glyph whose cell centre lies
-    /// inside it), so it paints over the backgrounds laid out before that
-    /// glyph and under the glyph. A rectangle that covers no glyph goes
-    /// before the first glyph of the page, or at the end of the items when
-    /// the page has no glyph. Rectangles that end up in front of the same
-    /// glyph keep the order they were given in. The page's own items keep
-    /// their order, so inserting nothing leaves `items` unchanged.
+    /// Insert rectangles behind the text of this page. A rectangle covers the
+    /// glyphs whose cell centre, as drawn, lies inside it. It goes just before
+    /// the first of those in the topmost layer (a larger `z-index`, or a box
+    /// out of the flow or moved by its insets), so it paints over the
+    /// backgrounds drawn before that glyph and under the glyph. A rectangle
+    /// that covers no glyph goes before the first glyph of the page, or at the
+    /// end of the items when the page has no glyph. Rectangles that end up in
+    /// front of the same glyph keep the order they were given in. The page's
+    /// own items keep their order, so inserting nothing leaves `items`
+    /// unchanged.
     pub fn insert_behind_text(&mut self, rects: Vec<RectPlacement>) {
-        for rect in rects {
+        self.insert_behind_glyphs(rects, None);
+    }
+
+    /// [`Page::insert_behind_text`]。`range` があれば、その範囲の字を覆う所を先に探す。
+    fn insert_behind_glyphs(&mut self, rects: Vec<RectPlacement>, range: Option<TextRange>) {
+        // どの字も同じ層にあるページ（ほとんどのページ）は、最初の覆う字が答え。
+        let flat = self
+            .items
+            .iter()
+            .all(|item| paint_layer(item.z_index()) == 0);
+        for mut rect in rects {
             let area = rect.rect;
             let covers = |glyph: &GlyphPlacement| {
-                let cell = glyph.cell();
+                let cell = transformed_bounds(glyph.cell(), glyph.effects().transform);
                 let (cx, cy) = (cell.x + cell.width / 2.0, cell.y + cell.height / 2.0);
                 cx >= area.x
                     && cx <= area.x + area.width
                     && cy >= area.y
                     && cy <= area.y + area.height
             };
-            let glyph_at = |covering: bool| {
-                self.items.iter().position(|item| match item {
-                    DisplayItem::Glyph(glyph) => !covering || covers(glyph),
-                    _ => false,
-                })
+            // 覆う字のうち、上に描くものの中で最初の字。
+            let covering = |wanted: Option<TextRange>| {
+                let mut found: Option<(usize, i32)> = None;
+                for (index, item) in self.items.iter().enumerate() {
+                    let DisplayItem::Glyph(glyph) = item else {
+                        continue;
+                    };
+                    let wanted =
+                        wanted.is_none_or(|r| !glyph.annotation && in_range(glyph, r.start, r.end));
+                    let layer = paint_layer(glyph.z_index);
+                    if wanted && covers(glyph) && found.is_none_or(|(_, l)| layer > l) {
+                        found = Some((index, layer));
+                    }
+                    if flat && found.is_some() {
+                        break;
+                    }
+                }
+                found.map(|(index, _)| index)
             };
-            let index = glyph_at(true)
-                .or_else(|| glyph_at(false))
+            let index = covering(range)
+                .or_else(|| range.and_then(|_| covering(None)))
+                .or_else(|| {
+                    self.items
+                        .iter()
+                        .position(|item| matches!(item, DisplayItem::Glyph(_)))
+                })
                 .unwrap_or(self.items.len());
+            if let Some(DisplayItem::Glyph(glyph)) = self.items.get(index) {
+                rect.z_index = glyph.z_index;
+            }
             self.items.insert(index, DisplayItem::Rect(rect));
         }
     }
@@ -538,26 +665,29 @@ impl Page {
     /// chapter are used. Call it on a page you got from the engine; the
     /// page boundaries do not change.
     pub fn apply_highlights(&mut self, highlights: &[crate::Highlight]) {
-        let mut rects: Vec<RectPlacement> = Vec::new();
         for highlight in highlights {
             if highlight.chapter_index == self.chapter_index {
-                rects.extend(self.highlight_rects(highlight.range, highlight.color));
+                let rects = self.highlight_rects(highlight.range, highlight.color);
+                self.insert_behind_glyphs(rects, Some(highlight.range));
             }
         }
-        self.insert_behind_text(rects);
     }
 
-    /// Put the items in painting order: a stable sort by `z-index`, so items
-    /// with the same value keep the order they were laid out in. The engine
+    /// Put the items in painting order: a stable sort by `z-index`, and within
+    /// one value the boxes that are out of the flow or moved by their insets
+    /// after the rest, so that the others keep the order they were laid out in.
+    /// The links are ordered the same way, the topmost last. The engine
     /// calls this once on every page it hands out, after the page is composed.
     pub(crate) fn sort_by_paint_order(&mut self) {
         if !self
             .items
             .windows(2)
-            .all(|w| w[0].z_index() <= w[1].z_index())
+            .all(|w| paint_layer(w[0].z_index()) <= paint_layer(w[1].z_index()))
         {
-            self.items.sort_by_key(DisplayItem::z_index);
+            self.items.sort_by_key(|item| paint_layer(item.z_index()));
         }
+        // 押した所のリンクは後ろから探すので、リンクも描く順に並べる。
+        self.links.sort_by_key(|link| paint_layer(link.z_index));
     }
 
     /// Images placed on this page, in drawing order.
@@ -568,13 +698,55 @@ impl Page {
         })
     }
 
-    /// Topmost image whose rectangle contains the point, for
+    /// Topmost image drawn at the point (see [`ImagePlacement::contains`]), for
     /// tap-to-zoom. `None` when the point is not on an image.
     pub fn image_at_point(&self, x: f32, y: f32) -> Option<&ImagePlacement> {
         self.items.iter().rev().find_map(|item| match item {
             DisplayItem::Image(img) if img.contains(x, y) => Some(img),
             _ => None,
         })
+    }
+}
+
+/// 組んでいる間の `z_index` は、位置指定の箱の項目に、この値を足して印を付ける。CSS の
+/// `z-index` は 10 万で切るので、印の無い値とは重ならない。
+const POSITIONED: i32 = 1 << 30;
+
+/// 描く順の鍵。小さいほど先に描く。同じ `z-index` では、位置指定の箱が後で、鍵は奇数になる。
+pub(crate) fn paint_layer(z_index: i32) -> i32 {
+    if z_index > POSITIONED / 2 {
+        (z_index - POSITIONED) * 2 + 1
+    } else {
+        z_index * 2
+    }
+}
+
+/// `z_index` に、位置指定の箱の印を付ける。自分の `z-index` が無ければ、箱の `box_z` を持つ。
+pub(crate) fn mark_positioned(z_index: i32, box_z: i32) -> i32 {
+    let own = if z_index > POSITIONED / 2 {
+        z_index - POSITIONED
+    } else {
+        z_index
+    };
+    POSITIONED + if own != 0 { own } else { box_z }
+}
+
+/// `z_index` の値を `box_z` に置き換える。位置指定の箱の印は残す。
+pub(crate) fn restack(z_index: i32, box_z: i32) -> i32 {
+    if z_index > POSITIONED / 2 {
+        POSITIONED + box_z
+    } else {
+        box_z
+    }
+}
+
+/// 字が `start..end` の範囲にあるか。クラスタの 2 つ目からの字は、そこで終わる字と一緒に扱う。
+fn in_range(g: &GlyphPlacement, start: CharOffset, end: CharOffset) -> bool {
+    let at = g.char_offset as usize;
+    if g.flags.continues_cluster() {
+        at > start.get() && at <= end.get()
+    } else {
+        at + g.char_len as usize > start.get() && at < end.get()
     }
 }
 
@@ -586,6 +758,8 @@ pub struct LinkArea {
     /// この矩形の字が入る表示項目の範囲。組む間だけ使い、描く順に並べた後は意味を持たない。
     /// 画像のリンクは空。
     pub(crate) glyphs: std::ops::Range<u32>,
+    /// 項目の `z_index` と同じ形の、描く順の鍵。
+    pub(crate) z_index: i32,
 }
 
 impl LinkArea {
@@ -1092,6 +1266,10 @@ pub struct RectPlacement {
     /// `z-index` stacking order, used only while a page is composed: the
     /// items of a finished page are already in painting order.
     pub(crate) z_index: i32,
+    /// For a rectangle drawn with characters (underline, side line, background): the
+    /// offset of the character's cell from the rectangle and its font size, used while a
+    /// page is composed so that the block's `transform` reaches it as it does the character.
+    pub(crate) glyph_anchor: Option<[f32; 3]>,
 }
 
 impl RectPlacement {
@@ -1154,6 +1332,7 @@ impl RectPlacement {
             corner_radii: [0.0; 4],
             effects: None,
             z_index: 0,
+            glyph_anchor: None,
         }
     }
 
@@ -1296,9 +1475,11 @@ impl ImagePlacement {
         )
     }
 
-    /// True when the point is inside the placed rectangle.
+    /// True when the point is inside the placed rectangle, or, for an image
+    /// drawn with a `transform`, inside the rectangle around its transformed
+    /// corners, as for a [`LinkArea`].
     pub fn contains(&self, x: f32, y: f32) -> bool {
-        self.rect.contains(x, y)
+        transformed_bounds(self.rect, self.effects().transform).contains(x, y)
     }
 
     /// Width / height of the intrinsic image.
@@ -1680,6 +1861,25 @@ impl ClipCoord {
     }
 }
 
+/// Scale (about the origin) and then move the page-space clip rectangle of
+/// `effects`, if it has one. The other clip shapes are laid over the item box.
+fn move_page_clip(effects: &mut Option<Arc<DisplayEffects>>, scale: f32, dx: f32, dy: f32) {
+    if !matches!(
+        effects.as_deref().and_then(|e| e.clip.as_ref()),
+        Some(ClipPath::PageRect { .. })
+    ) {
+        return;
+    }
+    if let Some(Some(ClipPath::PageRect { x, y, w, h })) =
+        effects.as_mut().map(|e| &mut Arc::make_mut(e).clip)
+    {
+        *x = *x * scale + dx;
+        *y = *y * scale + dy;
+        *w *= scale;
+        *h *= scale;
+    }
+}
+
 /// `clip-path` basic shapes, resolved against the element box.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -1898,6 +2098,13 @@ impl DisplayItem {
     /// Move the item by (`dx`, `dy`) page units. [`Page::translate`] moves
     /// every item of a page, and its links, at once.
     pub fn translate(&mut self, dx: f32, dy: f32) {
+        let effects = match self {
+            DisplayItem::Glyph(g) => &mut g.effects,
+            DisplayItem::Rect(r) => &mut r.effects,
+            DisplayItem::Image(img) => &mut img.effects,
+        };
+        // A page-space clip rectangle belongs to the item and moves with it.
+        move_page_clip(effects, 1.0, dx, dy);
         match self {
             DisplayItem::Glyph(g) => {
                 g.x += dx;
@@ -1911,6 +2118,14 @@ impl DisplayItem {
                 img.rect.x += dx;
                 img.rect.y += dy;
             }
+        }
+    }
+
+    pub(crate) fn z_index_mut(&mut self) -> &mut i32 {
+        match self {
+            DisplayItem::Glyph(g) => &mut g.z_index,
+            DisplayItem::Rect(r) => &mut r.z_index,
+            DisplayItem::Image(img) => &mut img.z_index,
         }
     }
 
@@ -1981,6 +2196,7 @@ mod tests {
     fn link(x: f32, y: f32, href: &str) -> LinkArea {
         LinkArea {
             glyphs: 0..0,
+            z_index: 0,
             rect: Rect {
                 x,
                 y,
@@ -1991,6 +2207,23 @@ mod tests {
                 href: href.to_string(),
             },
         }
+    }
+
+    /// 画像の `transform` の移動の長さも、ページの倍率で大きくなる。形は変わらない。
+    #[test]
+    fn scaling_a_page_scales_the_move_of_an_image_transform() {
+        let mut placed = image(10.0, 20.0, 0, 1);
+        placed.effects = Some(Arc::new(DisplayEffects {
+            transform: Some(Transform([0.0, 1.0, -1.0, 0.0, 30.0, -4.0])),
+            ..Default::default()
+        }));
+        let mut page = Page::new(100.0, 100.0);
+        page.items = vec![DisplayItem::Image(placed)];
+        page.scale_translate(2.0, 5.0, 7.0);
+        assert_eq!(
+            page.items[0].effects().transform,
+            Some(Transform([0.0, 1.0, -1.0, 0.0, 60.0, -8.0]))
+        );
     }
 
     /// その場の書き換えでは、項目の数と順、リンク、本文の範囲が変わらない。

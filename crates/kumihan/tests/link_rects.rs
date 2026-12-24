@@ -114,7 +114,7 @@ fn drawn(g: &GlyphPlacement) -> Rect {
 
 /// リンクの字の字形が `glyphs` 個あり、どれもリンクの矩形の中にあって、
 /// どの矩形も中の字形の外接矩形と同じであること。食い違いを返す。
-fn check(pages: &[Page], glyphs: Option<usize>) -> Vec<String> {
+fn check(pages: &[Page], glyphs: usize) -> Vec<String> {
     let mut wrong = Vec::new();
     let mut found = 0;
     for (number, page) in pages.iter().enumerate() {
@@ -156,17 +156,17 @@ fn check(pages: &[Page], glyphs: Option<usize>) -> Vec<String> {
             }
         }
     }
-    if glyphs.map_or(found == 0, |glyphs| found != glyphs) {
-        wrong.push(format!("{found} linked glyphs, not {glyphs:?}"));
+    if found != glyphs {
+        wrong.push(format!("{found} linked glyphs, not {glyphs}"));
     }
     wrong
 }
 
-/// （名前, 本文, リンクの字形の数。数を決めないものは `None`）
-fn cases() -> Vec<(&'static str, String, Option<usize>)> {
+/// （名前, 本文, リンクの字形の数）
+fn cases() -> Vec<(&'static str, String, usize)> {
     let case = |name, body: String| {
         let glyphs = body.matches(L).count() * 3;
-        (name, body, Some(glyphs))
+        (name, body, glyphs)
     };
     let flex = |style: &str| {
         format!("<div style=\"display:flex\"><div style=\"{style}\"><p>{L}</p></div><div>あ</div></div>")
@@ -244,10 +244,9 @@ fn cases() -> Vec<(&'static str, String, Option<usize>)> {
             "relative block beside a float",
             format!("<div style=\"float:left;width:4em\"><p>あ</p></div><p style=\"position:relative;top:30px\">{L}</p>"),
         ),
-        (
+        case(
             "absolute",
             format!("<div style=\"position:absolute;top:100px;left:60px\"><p>{L}</p></div><p>あ</p>"),
-            None,
         ),
         case(
             "align and sub",
@@ -278,7 +277,7 @@ fn link_areas_follow_a_moved_block_onto_every_page() {
         let pages = lay(&body, vertical, 240.0, 240.0);
         assert!(pages.len() > 2);
         assert_eq!(
-            check(&pages, Some(90)),
+            check(&pages, 90),
             Vec::<String>::new(),
             "vertical={vertical}"
         );
@@ -293,7 +292,7 @@ fn only_the_links_of_the_moved_block_move() {
             "<p>{L}</p><div style=\"position:relative;top:25px;left:25px\"><p>{L}</p></div><p>{L}</p>"
         );
         assert_eq!(
-            check(&lay(&body, vertical, 400.0, 600.0), Some(9)),
+            check(&lay(&body, vertical, 400.0, 600.0), 9),
             Vec::<String>::new(),
             "vertical={vertical}"
         );

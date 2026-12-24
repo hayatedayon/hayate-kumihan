@@ -203,6 +203,8 @@ mod package;
 #[cfg(feature = "pdf")]
 mod pdf;
 #[cfg(test)]
+mod positioned_tests;
+#[cfg(test)]
 mod pre_newline_tests;
 #[cfg(test)]
 mod pre_wrap_tests;
@@ -1985,6 +1987,63 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    /// 固定レイアウトのページを拡大すると、`transform` の移動の長さも一緒に大きくなる。
+    #[test]
+    fn a_scaled_fixed_layout_page_scales_transform_moves() {
+        let engine = Engine::new();
+        let mut book = book_with(
+            "<html><body><p style=\"transform:translate(100px,40px)\">\
+             <u>固定</u></p></body></html>",
+        );
+        book.fixed_layout = true;
+        book.fixed_layout_pages = vec![crate::book::FixedLayoutPage {
+            spine_index: 0,
+            chapter_index: Some(0),
+            href: "OEBPS/chap1.xhtml".to_string(),
+            idref: None,
+            linear: true,
+            width: Some(600),
+            height: Some(800),
+            image: None,
+            page_spread: None,
+        }];
+        let lay = |scale: f32| {
+            engine
+                .session(book.clone())
+                .unwrap()
+                .fixed_layout_single_page_typeset(
+                    0,
+                    600.0 * scale,
+                    800.0 * scale,
+                    &LayoutSettings::default(),
+                )
+                .unwrap()
+                .unwrap()
+                .page
+        };
+        // 項目の左上が描かれる所。
+        let drawn = |page: &Page| -> Vec<(f32, f32)> {
+            page.items
+                .iter()
+                .map(|item| {
+                    let r = item.bounds();
+                    let m = item.effects().transform.unwrap_or(Transform::identity());
+                    let (x, y) = m.apply(0.0, 0.0);
+                    (r.x + x, r.y + y)
+                })
+                .collect()
+        };
+        let (one, two) = (drawn(&lay(1.0)), drawn(&lay(2.0)));
+        assert!(one.len() > 2);
+        assert_eq!(one.len(), two.len());
+        for (a, b) in one.iter().zip(&two) {
+            assert!(
+                (a.0 * 2.0 - b.0).abs() < 0.05 && (a.1 * 2.0 - b.1).abs() < 0.05,
+                "{a:?} scaled twice is {b:?}"
+            );
+        }
     }
 
     #[test]
