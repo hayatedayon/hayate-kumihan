@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use crate::cache::KeyWriter;
+use crate::control::{CancelToken, LayoutControl};
 use crate::css::StyleSheet;
 use crate::display::Page;
 use crate::fixed_layout::{spread_page, FixedPagePlacement, FixedSpread};
@@ -364,14 +365,28 @@ impl BookSession {
     /// `settings` outside their range are laid out as the nearest value in the
     /// range; the pages carry the size they were laid out with.
     pub fn layout(&mut self, settings: &LayoutSettings) -> Result<Layout> {
+        self.layout_with(settings, LayoutControl::new())
+    }
+
+    /// [`BookSession::layout`] that can be cancelled and reports progress; see
+    /// [`LayoutControl`]. Progress counts the chapters this call lays out.
+    pub fn layout_with(
+        &mut self,
+        settings: &LayoutSettings,
+        mut control: LayoutControl<'_>,
+    ) -> Result<Layout> {
         self.catch_panic(stringify!(layout), |session| {
             let settings = settings.checked()?;
-            session.layout_unguarded(&settings)
+            session.layout_unguarded(&settings, &mut control)
         })
         .map(|(key, laid_out)| self.lent(laid_out, key))
     }
 
-    fn layout_unguarded(&mut self, settings: &LayoutSettings) -> Result<Laid> {
+    fn layout_unguarded(
+        &mut self,
+        settings: &LayoutSettings,
+        control: &mut LayoutControl<'_>,
+    ) -> Result<Laid> {
         #[cfg(test)]
         crate::book::fault::check("session_layout");
         if self.book.chapter_len() == 0 {
@@ -383,16 +398,16 @@ impl BookSession {
         if !self.fonts.has_fonts(self.lease.is_some()) {
             return Err(Error::no_fonts());
         }
+        control.check()?;
         let book = Arc::clone(&self.book);
         let linear: Vec<usize> = book
             .chapter_refs()
             .filter(|chapter| settings.non_linear.includes_linear(chapter.linear()))
             .map(|chapter| chapter.index())
             .collect();
-        let shared = &layout::RunShared::for_call();
+        let shared = &layout::RunShared::for_call(control.token());
         // 本全体で、復号する画像の合計に上限を置く（並列に組む各スレッドも同じ残りを使う）。
         let shared_budget = layout::new_shared_decode_budget();
-        let _shared = layout::SharedDecodeGuard::install(shared_budget.clone());
         let threads = layout_thread_count(self.max_layout_threads, linear.len());
         let work_bytes: usize = linear
             .iter()
@@ -413,8 +428,10 @@ impl BookSession {
         };
         let worth_parallel = self.max_layout_threads > 1 || pool_warm || work_bytes >= 1024 * 1024;
         // 並列に組んだ結果は、そのまま章の順に使う。組み直すのは、worker で落ちた章だけ。
+        let mut done = 0usize;
         let mut laid_out =
             if threads > 1 && linear.len() > 1 && work_bytes >= 16 * 1024 && worth_parallel {
+                let total = linear.len();
                 self.layout_chapters_parallel(
                     &book,
                     settings,
@@ -422,10 +439,15 @@ impl BookSession {
                     &linear,
                     threads,
                     &shared_budget,
+                    |chapter_index| {
+                        done += 1;
+                        control.report(done, total, chapter_index);
+                    },
                 )?
             } else {
                 Vec::new()
             };
+        control.check()?;
         laid_out.resize_with(linear.len(), || None);
         let mut result = Laid {
             pages: Vec::new(),
@@ -433,10 +455,24 @@ impl BookSession {
         };
         for (slot, &chapter_index) in linear.iter().enumerate() {
             let ready = laid_out[slot].take();
-            let chapter = self.chapter_pages(chapter_index, settings, shared, ready)?;
+            // 組んだスレッドで済んだ章は、そのときに知らせている。
+            let reported = ready.is_some();
+            let chapter = {
+                // 進み具合を受け取る関数がほかの本を組んでも残りを分け合わないように、
+                // 章を組む間だけ結ぶ。
+                let _shared = layout::SharedDecodeGuard::install(shared_budget.clone());
+                self.chapter_pages(chapter_index, settings, shared, ready)?
+            };
+            control.check()?;
             result.pages.extend(chapter.pages);
             result.warnings.extend(chapter.warnings);
+            if !reported {
+                done += 1;
+                control.report(done, linear.len(), chapter_index);
+            }
         }
+        // 最後の章を知らせたときに取り消されても、ページは返さない。
+        control.check()?;
         Ok(result)
     }
 
@@ -460,6 +496,7 @@ impl BookSession {
         Ok(!mostly_cjk)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn layout_chapters_parallel(
         &mut self,
         book: &Book,
@@ -468,9 +505,15 @@ impl BookSession {
         chapters: &[usize],
         threads: usize,
         shared_budget: &Arc<std::sync::atomic::AtomicUsize>,
+        // 組み終えた章の番号を、呼んだスレッドで受け取る。
+        mut finished: impl FnMut(usize),
     ) -> Result<Vec<Option<layout::LayoutOutcome>>> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let latin = self.is_latin(settings)?;
+        // ここからの用意は時間がかかる。取り消されていれば始めない（呼んだ側が確かめて返す）。
+        if shared.cancelled() {
+            return Ok(Vec::new());
+        }
         // One lock takes what the pool holds, the generation of the database
         // it was made from, and one copy of the database to build more
         // workers from, so that the workers made here and their generation
@@ -508,7 +551,7 @@ impl BookSession {
         drop(stale);
         #[cfg(test)]
         crate::book::fault::check("session_workers");
-        while workers.len() < threads {
+        while workers.len() < threads && !shared.cancelled() {
             // Clone the database per worker: slotmap keys
             // (font IDs) survive the clone, embedded font
             // payloads are Arc-shared, and system faces are
@@ -518,23 +561,28 @@ impl BookSession {
             workers.push(crate::fonts::new_font_system_with_han(han, db.clone()));
         }
         let font_aliases = &font_aliases;
+        let (send, receive) = std::sync::mpsc::channel::<usize>();
         let next = AtomicUsize::new(0);
         let results: Vec<std::sync::Mutex<Option<layout::LayoutOutcome>>> = chapters
             .iter()
             .map(|_| std::sync::Mutex::new(None))
             .collect();
-        let returned: Vec<(crate::fonts::FontSystem, bool)> = std::thread::scope(|scope| {
+        let (returned, panicked) = std::thread::scope(|scope| {
             let handles: Vec<_> = workers
                 .into_iter()
                 .map(|mut fs| {
                     let next = &next;
                     let results = &results;
+                    let send = send.clone();
                     scope.spawn(move || {
                         let _shared = layout::SharedDecodeGuard::install(shared_budget.clone());
                         // A font system that was inside a chapter that panicked
                         // is not put back: it may hold half-built state.
                         let mut panicked = false;
                         loop {
+                            if shared.cancelled() {
+                                break;
+                            }
                             let slot = next.fetch_add(1, Ordering::Relaxed);
                             let Some(&chapter_index) = chapters.get(slot) else {
                                 break;
@@ -557,8 +605,20 @@ impl BookSession {
                                 }));
                             match outcome {
                                 Ok(outcome) => {
+                                    // 読み直せる読み取りの失敗は、呼び出し全体の失敗になるので、
+                                    // ほかのスレッドも止める。途中で抜けた章は組み終えた章に数えない。
+                                    if outcome
+                                        .unreadable
+                                        .as_ref()
+                                        .is_some_and(book::is_retryable_read)
+                                    {
+                                        shared.stop();
+                                    }
                                     if let Ok(mut cell) = results[slot].lock() {
                                         *cell = Some(outcome);
+                                        if !shared.cancelled() {
+                                            let _ = send.send(chapter_index);
+                                        }
                                     }
                                 }
                                 Err(_) => panicked = true,
@@ -568,10 +628,24 @@ impl BookSession {
                     })
                 })
                 .collect();
-            handles
+            // 全部の送り手が終わると、受け取りが終わる。
+            drop(send);
+            let mut panicked = None;
+            for chapter_index in receive {
+                if panicked.is_some() {
+                    continue;
+                }
+                let call = std::panic::AssertUnwindSafe(|| finished(chapter_index));
+                if let Err(payload) = std::panic::catch_unwind(call) {
+                    shared.stop();
+                    panicked = Some(payload);
+                }
+            }
+            let returned: Vec<(crate::fonts::FontSystem, bool)> = handles
                 .into_iter()
                 .filter_map(|handle| handle.join().ok())
-                .collect()
+                .collect();
+            (returned, panicked)
         });
         // Put the workers back, only if the database is still the one they
         // were cloned from. When another layout put its own back meanwhile,
@@ -602,10 +676,24 @@ impl BookSession {
             }
         }
         drop(spare);
-        Ok(results
+        // 字体の用意を戻してから、受け取る関数の panic を伝える。
+        if let Some(payload) = panicked {
+            std::panic::resume_unwind(payload);
+        }
+        let mut outcomes: Vec<Option<layout::LayoutOutcome>> = results
             .into_iter()
             .map(|cell| cell.into_inner().unwrap_or(None))
-            .collect())
+            .collect();
+        // 呼び出しを止めたときは、ほかの章は途中で抜けているので、1 つも返さない。
+        let failed = outcomes.iter_mut().flatten().find_map(|outcome| {
+            outcome
+                .unreadable
+                .take_if(|error| book::is_retryable_read(error))
+        });
+        match failed {
+            Some(error) => Err(error),
+            None => Ok(outcomes),
+        }
     }
 
     /// Lay out one chapter only, for lazy display of large
@@ -625,10 +713,24 @@ impl BookSession {
         chapter_index: usize,
         settings: &LayoutSettings,
     ) -> Result<Layout> {
+        self.layout_chapter_with(chapter_index, settings, LayoutControl::new())
+    }
+
+    /// [`BookSession::layout_chapter`] that can be cancelled and reports
+    /// progress; see [`LayoutControl`]. The chapter is the only one reported.
+    pub fn layout_chapter_with(
+        &mut self,
+        chapter_index: usize,
+        settings: &LayoutSettings,
+        mut control: LayoutControl<'_>,
+    ) -> Result<Layout> {
         self.catch_panic(stringify!(layout_chapter), |session| {
             let settings = settings.checked()?;
-            let shared = &layout::RunShared::for_call();
-            session.layout_chapter_unguarded(chapter_index, &settings, shared)
+            let shared = &layout::RunShared::for_call(control.token());
+            let laid_out = session.layout_chapter_unguarded(chapter_index, &settings, shared)?;
+            control.report(1, 1, chapter_index);
+            control.check()?;
+            Ok(laid_out)
         })
         .map(|(key, laid_out)| self.lent(laid_out, key))
     }
@@ -645,7 +747,18 @@ impl BookSession {
         if chapter_index >= self.book.chapter_len() {
             return Err(chapter_out_of_range(chapter_index, self.book.chapter_len()));
         }
-        self.chapter_pages(chapter_index, settings, shared, None)
+        let cancelled = || {
+            if shared.cancelled() {
+                Err(Error::cancelled())
+            } else {
+                Ok(())
+            }
+        };
+        cancelled()?;
+        let laid_out = self.chapter_pages(chapter_index, settings, shared, None)?;
+        // 取り消された組版は途中で抜けているので、ページは返さない。
+        cancelled()?;
+        Ok(laid_out)
     }
 
     /// 1 章のページを返す。`ready` は worker が先に組んだ結果で、あればそのまま使う。
@@ -789,6 +902,27 @@ impl BookSession {
         viewport_height: f32,
         settings: &LayoutSettings,
     ) -> Result<PageLayout> {
+        self.fixed_layout_spread_page_typeset_with(
+            spread,
+            viewport_width,
+            viewport_height,
+            settings,
+            LayoutControl::new(),
+        )
+    }
+
+    /// [`BookSession::fixed_layout_spread_page_typeset`] that can be cancelled
+    /// and reports progress; see [`LayoutControl`]. Progress counts the text
+    /// pages of the spread that are typeset, so it is not called for a spread of
+    /// images only.
+    pub fn fixed_layout_spread_page_typeset_with(
+        &mut self,
+        spread: &FixedSpread,
+        viewport_width: f32,
+        viewport_height: f32,
+        settings: &LayoutSettings,
+        mut control: LayoutControl<'_>,
+    ) -> Result<PageLayout> {
         self.catch_panic(stringify!(fixed_layout_spread_page_typeset), |session| {
             let settings = settings.checked()?;
             session.fixed_layout_spread_page_typeset_unguarded(
@@ -796,6 +930,7 @@ impl BookSession {
                 viewport_width,
                 viewport_height,
                 &settings,
+                &mut control,
             )
         })
         .map(|(key, laid_out)| self.lent_page(laid_out, key))
@@ -807,7 +942,9 @@ impl BookSession {
         viewport_width: f32,
         viewport_height: f32,
         settings: &LayoutSettings,
+        control: &mut LayoutControl<'_>,
     ) -> Result<LaidPage> {
+        control.check()?;
         let book = Arc::clone(&self.book);
         let (mut page, reads) = spread_page(&book, spread, viewport_width, viewport_height);
         if let Some(error) = reads.retry {
@@ -817,24 +954,25 @@ impl BookSession {
         if reads.broken {
             warnings.push(resource_warning(page.chapter_index));
         }
-        let shared = &layout::RunShared::for_call();
-        for placement in &spread.placements {
-            let Some(fixed) = book.fixed_pages().get(placement.page_index) else {
-                continue;
-            };
-            if fixed.image.is_some() {
-                continue;
-            }
-            let Some(chapter_index) = fixed.chapter_index else {
-                continue;
-            };
-            if !placement.width.is_finite()
-                || !placement.height.is_finite()
-                || placement.width <= 0.0
-                || placement.height <= 0.0
-            {
-                continue;
-            }
+        let shared = &layout::RunShared::for_call(control.token());
+        let texts: Vec<_> = spread
+            .placements
+            .iter()
+            .filter_map(|placement| {
+                let fixed = book.fixed_pages().get(placement.page_index)?;
+                if fixed.image.is_some() {
+                    return None;
+                }
+                let chapter_index = fixed.chapter_index?;
+                let visible = placement.width.is_finite()
+                    && placement.height.is_finite()
+                    && placement.width > 0.0
+                    && placement.height > 0.0;
+                visible.then_some((placement, fixed, chapter_index))
+            })
+            .collect();
+        let total = texts.len();
+        for (done, (placement, fixed, chapter_index)) in texts.into_iter().enumerate() {
             let declared_w = fixed.width.filter(|&w| w > 0).unwrap_or(1000) as f32;
             let declared_h = fixed.height.filter(|&h| h > 0).unwrap_or(1400) as f32;
             let mut page_settings = settings.clone();
@@ -860,6 +998,7 @@ impl BookSession {
             let chapter =
                 self.layout_chapter_unguarded(chapter_index, &page_settings.checked()?, shared)?;
             warnings.extend(chapter.warnings);
+            control.report(done + 1, total, chapter_index);
             let Some(mut first) = chapter.pages.into_iter().next() else {
                 continue;
             };
@@ -871,6 +1010,7 @@ impl BookSession {
                 page.background = first.background;
             }
         }
+        control.check()?;
         // The images and the typeset pages are composed: order them as one.
         page.sort_by_paint_order();
         Ok(LaidPage { page, warnings })
@@ -886,6 +1026,25 @@ impl BookSession {
         viewport_height: f32,
         settings: &LayoutSettings,
     ) -> Result<Option<PageLayout>> {
+        self.fixed_layout_single_page_typeset_with(
+            page_index,
+            viewport_width,
+            viewport_height,
+            settings,
+            LayoutControl::new(),
+        )
+    }
+
+    /// [`BookSession::fixed_layout_single_page_typeset`] that can be cancelled
+    /// and reports progress; see [`LayoutControl`].
+    pub fn fixed_layout_single_page_typeset_with(
+        &mut self,
+        page_index: usize,
+        viewport_width: f32,
+        viewport_height: f32,
+        settings: &LayoutSettings,
+        mut control: LayoutControl<'_>,
+    ) -> Result<Option<PageLayout>> {
         self.catch_panic(stringify!(fixed_layout_single_page_typeset), |session| {
             let settings = settings.checked()?;
             session.fixed_layout_single_page_typeset_unguarded(
@@ -893,6 +1052,7 @@ impl BookSession {
                 viewport_width,
                 viewport_height,
                 &settings,
+                &mut control,
             )
         })
         .map(|(key, laid_out)| laid_out.map(|laid_out| self.lent_page(laid_out, key)))
@@ -904,7 +1064,9 @@ impl BookSession {
         viewport_width: f32,
         viewport_height: f32,
         settings: &LayoutSettings,
+        control: &mut LayoutControl<'_>,
     ) -> Result<Option<LaidPage>> {
+        control.check()?;
         let book = Arc::clone(&self.book);
         let Some(fixed) = book.fixed_pages().get(page_index) else {
             return Ok(None);
@@ -933,6 +1095,7 @@ impl BookSession {
             viewport_width,
             viewport_height,
             settings,
+            control,
         )
         .map(Some)
     }
@@ -954,9 +1117,29 @@ impl BookSession {
         settings: &LayoutSettings,
         mode: ScrollMode,
     ) -> Result<PageLayout> {
+        self.layout_chapter_scroll_with(chapter_index, settings, mode, LayoutControl::new())
+    }
+
+    /// [`BookSession::layout_chapter_scroll`] that can be cancelled and reports
+    /// progress; see [`LayoutControl`]. The chapter is the only one reported.
+    pub fn layout_chapter_scroll_with(
+        &mut self,
+        chapter_index: usize,
+        settings: &LayoutSettings,
+        mode: ScrollMode,
+        mut control: LayoutControl<'_>,
+    ) -> Result<PageLayout> {
         self.catch_panic(stringify!(layout_chapter_scroll), |session| {
             let settings = settings.checked()?;
-            session.layout_chapter_scroll_unguarded(chapter_index, &settings, mode)
+            let laid_out = session.layout_chapter_scroll_unguarded(
+                chapter_index,
+                &settings,
+                mode,
+                control.token(),
+            )?;
+            control.report(1, 1, chapter_index);
+            control.check()?;
+            Ok(laid_out)
         })
         .map(|(key, laid_out)| self.lent_page(laid_out, key))
     }
@@ -966,8 +1149,9 @@ impl BookSession {
         chapter_index: usize,
         settings: &LayoutSettings,
         mode: ScrollMode,
+        cancel: Option<&CancelToken>,
     ) -> Result<LaidPage> {
-        let shared = &layout::RunShared::for_call();
+        let shared = &layout::RunShared::for_call(cancel);
         let vertical = match settings.writing_mode {
             Some(WritingMode::Vertical) => true,
             Some(WritingMode::Horizontal) => false,
@@ -2911,11 +3095,21 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::NoFonts);
     }
 
-    /// 組む 5 つの入口は、守りの入口（`catch_panic`）から始まる。
+    /// 組む 5 つの入口は、守りの入口（`catch_panic`）から始まる。`_with` の無い入口は、
+    /// `_with` の付く入口へそのまま渡す。
     #[test]
     fn the_layout_entry_points_start_inside_the_panic_guard() {
         let source = include_str!("session.rs");
         let production = &source[..source.find("#[cfg(test)]\nmod tests").unwrap()];
+        let first_line = |name: &str| {
+            let head = format!("pub fn {name}(");
+            let at = production
+                .find(&head)
+                .unwrap_or_else(|| panic!("{name} がない"));
+            let body = &production[at..];
+            let open = body.find(" {\n").expect(name);
+            body[open..].lines().nth(1).unwrap_or("").trim_start()
+        };
         for name in [
             "layout",
             "layout_chapter",
@@ -2923,18 +3117,15 @@ mod tests {
             "fixed_layout_spread_page_typeset",
             "fixed_layout_single_page_typeset",
         ] {
-            let head = format!("pub fn {name}(");
-            let at = production
-                .find(&head)
-                .unwrap_or_else(|| panic!("{name} がない"));
-            let body = &production[at..];
-            let open = body.find(" {\n").expect(name);
-            let first = body[open..].lines().nth(1).unwrap_or("");
+            let plain = first_line(name);
             assert!(
-                first
-                    .trim_start()
-                    .starts_with(&format!("self.catch_panic(stringify!({name})")),
-                "{name} の本体が守りの入口から始まっていない: {first:?}"
+                plain.starts_with(&format!("self.{name}_with(")),
+                "{name} が {name}_with を呼んでいない: {plain:?}"
+            );
+            let guarded = first_line(&format!("{name}_with"));
+            assert!(
+                guarded.starts_with(&format!("self.catch_panic(stringify!({name})")),
+                "{name}_with の本体が守りの入口から始まっていない: {guarded:?}"
             );
         }
     }
@@ -3364,7 +3555,7 @@ mod tests {
         // 章ごとの入口は `session_layout` の引っかけを通らないので、守りの入口に直接つなぐ。
         let result = session.catch_panic("probe", |session| {
             crate::book::fault::check("session_layout");
-            let shared = &layout::RunShared::for_call();
+            let shared = &layout::RunShared::for_call(None);
             session.layout_chapter_unguarded(0, &settings(), shared)
         });
         let (key, _) = result.unwrap();
@@ -3696,5 +3887,276 @@ mod tests {
         assert_eq!(layout.warnings.len(), 1);
         assert_eq!(layout.warnings[0].kind, LayoutWarningKind::ResourceFailed);
         assert_eq!(layout.warnings[0].chapter_index, None);
+    }
+
+    /// 並列に組む本と、1 章ずつ組む本の Engine。
+    fn engines() -> [Engine; 2] {
+        [1, 3].map(|threads| Engine::builder().max_layout_threads(threads).build())
+    }
+
+    fn pages_text(layout: &Layout) -> String {
+        format!("{:?}", layout.pages)
+    }
+
+    fn fresh_pages(book: &Book) -> String {
+        let engine = Engine::builder().max_layout_threads(3).build();
+        let mut session = engine.session(book.clone()).unwrap();
+        pages_text(&session.layout(&settings()).unwrap())
+    }
+
+    #[test]
+    fn a_cancelled_token_stops_every_entry_point_and_the_session_stays_usable() {
+        let book = many_chapters(4);
+        let want = fresh_pages(&book);
+        let engine = Engine::new();
+        let mut session = engine.session(book).unwrap();
+        let token = CancelToken::new();
+        token.cancel();
+        let control = || LayoutControl::new().cancel_token(&token);
+        let spread = FixedSpread {
+            placements: Vec::new(),
+        };
+        let kinds = [
+            session.layout_with(&settings(), control()).map(drop),
+            session
+                .layout_chapter_with(0, &settings(), control())
+                .map(drop),
+            session
+                .layout_chapter_scroll_with(0, &settings(), ScrollMode::Flow, control())
+                .map(drop),
+            session
+                .layout_chapter_scroll_with(0, &settings(), ScrollMode::Stacked, control())
+                .map(drop),
+            session
+                .fixed_layout_spread_page_typeset_with(
+                    &spread,
+                    600.0,
+                    800.0,
+                    &settings(),
+                    control(),
+                )
+                .map(drop),
+            session
+                .fixed_layout_single_page_typeset_with(0, 600.0, 800.0, &settings(), control())
+                .map(drop),
+        ];
+        for result in kinds {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::Cancelled);
+        }
+        assert_eq!(pages_text(&session.layout(&settings()).unwrap()), want);
+    }
+
+    #[test]
+    fn progress_counts_the_chapters_one_at_a_time() {
+        let book = many_chapters(12);
+        for engine in engines() {
+            let mut session = engine.session(book.clone()).unwrap();
+            let mut seen = Vec::new();
+            let caller = std::thread::current().id();
+            let control = LayoutControl::new().on_progress(|p| {
+                assert_eq!(std::thread::current().id(), caller);
+                assert_eq!(p.total, 12);
+                seen.push((p.done, p.chapter_index));
+            });
+            session.layout_with(&settings(), control).unwrap();
+            let done: Vec<_> = seen.iter().map(|&(done, _)| done).collect();
+            assert_eq!(done, (1..=12).collect::<Vec<_>>());
+            let mut chapters: Vec<_> = seen.iter().map(|&(_, chapter)| chapter).collect();
+            chapters.sort_unstable();
+            assert_eq!(chapters, (0..12).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn cancelling_between_chapters_returns_no_pages_and_leaves_nothing_behind() {
+        let book = many_chapters(12);
+        let want = fresh_pages(&book);
+        for engine in engines() {
+            let mut session = engine.session(book.clone()).unwrap();
+            let token = CancelToken::new();
+            let mut calls = 0;
+            let control = LayoutControl::new().cancel_token(&token).on_progress(|_| {
+                calls += 1;
+                token.cancel();
+            });
+            let error = session.layout_with(&settings(), control).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Cancelled);
+            assert_eq!(calls, 1, "取り消した後は知らせない");
+            assert_eq!(pages_text(&session.layout(&settings()).unwrap()), want);
+        }
+    }
+
+    #[test]
+    fn cancelling_at_the_last_chapter_returns_no_pages() {
+        let engine = Engine::new();
+        let mut session = engine.session(many_chapters(1)).unwrap();
+        let token = CancelToken::new();
+        let control = LayoutControl::new()
+            .cancel_token(&token)
+            .on_progress(|_| token.cancel());
+        let error = session
+            .layout_chapter_with(0, &settings(), control)
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Cancelled);
+    }
+
+    #[test]
+    fn a_panic_in_the_progress_function_leaves_the_session_usable() {
+        let book = many_chapters(12);
+        let want = fresh_pages(&book);
+        for engine in engines() {
+            let mut session = engine.session(book.clone()).unwrap();
+            let control = LayoutControl::new().on_progress(|_| panic!("the reporter failed"));
+            let error = session.layout_with(&settings(), control).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Panicked);
+            assert!(error.to_string().contains("the reporter failed"));
+            assert_eq!(pages_text(&session.layout(&settings()).unwrap()), want);
+        }
+    }
+
+    /// 長い 1 章の中でも、取り消しの後はページを作り足さずに抜ける。
+    #[test]
+    fn a_cancelled_layout_leaves_a_long_chapter_at_once() {
+        let mut book = many_chapters(1);
+        book.chapters[0].xhtml = format!(
+            "<html><body>{}</body></html>",
+            "<p>章を順に組む。</p>".repeat(200)
+        );
+        let engine = Engine::new();
+        let session = engine.session(book).unwrap();
+        let token = CancelToken::new();
+        token.cancel();
+        let shared = layout::RunShared::for_call(Some(&token));
+        let mut state = session.fonts.lock();
+        let outcome = layout::layout_chapter_of(
+            &mut state.system,
+            &session.book,
+            0,
+            &settings(),
+            &session.font_aliases,
+            false,
+            &shared,
+        );
+        assert!(outcome.pages.iter().all(|page| page.items.is_empty()));
+    }
+
+    fn png(width: u32, height: u32) -> std::sync::Arc<[u8]> {
+        let img = image::RgbaImage::from_pixel(width, height, image::Rgba([0, 0, 0, 255]));
+        let mut bytes = Vec::new();
+        img.write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        bytes.into()
+    }
+
+    /// 1 章が長い段落 1 つ、大きい表、画像の多い章、ほかの章へのリンクの多い目次。
+    fn books_that_take_long_in_one_place() -> Vec<(&'static str, Book)> {
+        let page = |body: String| format!("<html><body>{body}</body></html>");
+        let one = |body: String| {
+            let mut book = many_chapters(1);
+            book.chapters[0].xhtml = page(body);
+            book
+        };
+        let paragraph = one(format!("<p>{}</p>", "章を順に組む。".repeat(500)));
+        let table = one(format!(
+            "<table>{}</table>",
+            "<tr><td>甲の欄</td><td>乙の欄</td><td>丙の欄</td></tr>".repeat(80)
+        ));
+        let mut images = one("<p>前</p><p><img src=\"big.png\"/></p><p>後</p>".repeat(15));
+        images.images.insert("big.png".into(), png(1200, 1600));
+        let mut contents = many_chapters(12);
+        contents.chapters[0].xhtml = page(
+            (1..12)
+                .map(|i| format!("<p><a href=\"c{i}.xhtml#top\">{i} 章</a></p>").repeat(4))
+                .collect(),
+        );
+        vec![
+            ("paragraph", paragraph),
+            ("table", table),
+            ("images", images),
+            ("contents", contents),
+        ]
+    }
+
+    /// どの確かめで取り消しに気づいても、ページは返らず、その後の確かめは入力の大きさに
+    /// よらない数で抜け、次の組版は取り消さないときと同じになる。
+    #[test]
+    fn cancelling_at_any_check_leaves_soon_and_keeps_nothing() {
+        for (name, book) in books_that_take_long_in_one_place() {
+            let want = fresh_pages(&book);
+            for engine in engines() {
+                let mut session = engine.session(book.clone()).unwrap();
+                let mut run = |at: usize| {
+                    let trip = std::sync::Arc::new(layout::CancelTrip {
+                        at,
+                        checks: Default::default(),
+                    });
+                    layout::set_test_cancel_trip(Some(trip.clone()));
+                    let token = CancelToken::new();
+                    let control = LayoutControl::new().cancel_token(&token);
+                    let result = session.layout_with(&settings(), control);
+                    layout::set_test_cancel_trip(None);
+                    (
+                        result,
+                        trip.checks.load(std::sync::atomic::Ordering::Relaxed),
+                    )
+                };
+                let (result, all) = run(usize::MAX);
+                assert_eq!(pages_text(&result.unwrap()), want, "{name}");
+                let points = (0..=8).map(|k| (all * k / 8).max(1)).chain([2, 3]);
+                let mut tripped = 0;
+                for at in points {
+                    let (result, checks) = run(at);
+                    // 並列に組むと確かめの回数が少し変わり、`at` に届かないことがある。
+                    if checks < at {
+                        continue;
+                    }
+                    tripped += 1;
+                    let error = result.expect_err(name);
+                    assert_eq!(error.kind(), ErrorKind::Cancelled, "{name} {at}/{all}");
+                    assert!(
+                        checks - at <= 64,
+                        "{name}: {} checks after the trip at {at}/{all}",
+                        checks - at
+                    );
+                }
+                assert!(
+                    tripped >= 8,
+                    "{name}: only {tripped} points of {all} checks"
+                );
+                assert_eq!(
+                    pages_text(&session.layout(&settings()).unwrap()),
+                    want,
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    /// 1 章の読み直せる読み取りの失敗は呼び出し全体の失敗になり、途中で抜けた章は残らない。
+    #[test]
+    fn a_retryable_failure_stops_the_other_threads_and_returns_no_pages() {
+        let mut book = many_chapters(12);
+        for (i, chapter) in book.chapters.iter_mut().enumerate() {
+            chapter.href = format!("fault-stop{i}.xhtml");
+        }
+        let want = fresh_pages(&book);
+        for engine in engines() {
+            let mut session = engine.session(book.clone()).unwrap();
+            let fault = book::read_fault::arm(
+                "fault-stop5.xhtml",
+                book::read_fault::Part::Xhtml,
+                ErrorKind::Io,
+            );
+            let token = CancelToken::new();
+            let control = LayoutControl::new().cancel_token(&token);
+            let error = session.layout_with(&settings(), control).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Io);
+            assert!(!token.is_cancelled());
+            drop(fault);
+            assert_eq!(pages_text(&session.layout(&settings()).unwrap()), want);
+        }
     }
 }

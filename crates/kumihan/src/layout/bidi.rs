@@ -370,6 +370,7 @@ mod tests {
             extra_forbidden: &[],
             han: crate::font_order::HanForm::DEFAULT,
             han_decided: false,
+            stop: None,
         }
     }
 

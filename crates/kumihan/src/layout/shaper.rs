@@ -44,6 +44,8 @@ pub(super) struct Shaper<'a> {
     native: super::native_shaper::NativeShaper,
     /// 本か設定が決めた、漢字の代わりの字体を選ぶ地域。`None` なら、OS の言語の地域を使う。
     han: Option<crate::font_order::HanForm>,
+    /// 組版の呼び出しの止める印。長い本文の整形は、語の切れ目ごとに確かめて抜ける。
+    shared: Option<&'a super::RunShared>,
 }
 
 impl<'a> Shaper<'a> {
@@ -65,7 +67,13 @@ impl<'a> Shaper<'a> {
             book_weights: HashMap::new(),
             native: super::native_shaper::NativeShaper::new(super::MAX_DISPLAY_ITEMS),
             han: None,
+            shared: None,
         }
+    }
+
+    pub(super) fn with_run_shared(mut self, shared: &'a super::RunShared) -> Self {
+        self.shared = Some(shared);
+        self
     }
 
     /// 字形を広げる側も、組版の表示項目の上限で止まるようにする。
@@ -632,10 +640,15 @@ impl Shaper<'_> {
             extra_forbidden: &[crate::fonts::BOOK_FAMILY_MARKER],
             han: decided_han.unwrap_or_else(|| self.fs.han()),
             han_decided: decided_han.is_some() && !style.han_off,
+            stop: self.shared,
         };
         let raw: Vec<RawGlyph> = self
             .native
             .shape_line(self.fs, text, &spec, &ShapeLevels::Detect);
+        // 整形は途中の語で抜けることがある。途中までの字形は、本文と突き合わせずに捨てる。
+        if self.shared.is_some_and(super::RunShared::cancelled) {
+            return Vec::new();
+        }
         // Byte offset -> char index map, built once: counting
         // chars per glyph made shaping quadratic in run length.
         // ASCII のみの区間はバイト位置と文字位置が一致するため表を作らない。

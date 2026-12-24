@@ -86,8 +86,10 @@
 //!
 //! # Threads
 //!
-//! Everything public is `Send + Sync`. [`BookSession`] lays out with `&mut self`,
-//! so one thread uses it at a time; [`Fonts`] is a shared handle (clone it),
+//! Everything public is `Send + Sync`, except [`LayoutControl`]: its progress
+//! function is called on the thread that called the layout method and need not
+//! be `Send`. [`BookSession`] lays out with `&mut self`, so one thread uses it at
+//! a time; [`Fonts`] is a shared handle (clone it),
 //! so a renderer can draw pages on another thread. The fonts are behind one
 //! lock, and a chapter that is laid out on the thread that called holds it for
 //! the whole chapter: a glyph is not drawn while another thread lays out such a
@@ -156,6 +158,7 @@ mod color;
 #[cfg(feature = "comic")]
 mod comic;
 pub mod contents;
+mod control;
 pub mod cover;
 mod css;
 #[cfg(test)]
@@ -459,6 +462,7 @@ pub fn open(path: impl AsRef<Path>) -> Result<Book> {
 pub fn open_bytes(bytes: &[u8], format: Format) -> Result<Book> {
     OpenOptions::default().open_bytes(bytes, format)
 }
+pub use control::{CancelToken, LayoutControl, Progress};
 pub use location::{BookPosition, ChapterRange, CharOffset, TextRange, Utf16Offset};
 pub use search::{SearchHit, SearchOptions};
 pub use session::{BookSession, Layout, PageLayout};

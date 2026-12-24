@@ -104,6 +104,8 @@ fn the_main_types_are_send_and_sync() {
     assert::<TextRange>();
     assert::<hayate_kumihan::GlyphImage>();
     assert::<hayate_kumihan::cache::PaginationCache>();
+    assert::<hayate_kumihan::CancelToken>();
+    assert::<hayate_kumihan::Progress>();
 }
 
 #[test]

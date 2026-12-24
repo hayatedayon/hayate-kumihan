@@ -9,7 +9,7 @@ use crate::{Color, DisplayItem, Engine, LayoutSettings, Page};
 
 /// 上限を `items` にして 1 章目を組む。`None` なら本来の上限。
 fn lay(fs: &mut FontSystem, book: &Book, items: Option<usize>) -> LayoutOutcome {
-    let mut shared = RunShared::for_call();
+    let mut shared = RunShared::for_call(None);
     if let Some(items) = items {
         shared.limits.items = items;
     }
@@ -63,7 +63,7 @@ fn cut_marks_do_not_leak_between_threads() {
 fn a_cut_is_kept_when_the_page_box_is_adjusted_and_laid_out_again() {
     let mut fs = font_system(Os::Unix, "ja");
     let book = plain_book(None, 1);
-    let mut shared = RunShared::for_call();
+    let mut shared = RunShared::for_call(None);
     shared.limits.items = 10;
     let settings = LayoutSettings {
         margin_top: Some(80.0),
@@ -119,7 +119,7 @@ fn glyphs_and_red(pages: &[Page]) -> (usize, usize) {
 /// 1 章目を、照合の仕事量を `work` にして組んだ字の数。
 fn counts_with(work: Option<u64>) -> (usize, usize) {
     let mut fs = font_system(Os::Unix, "ja");
-    let mut shared = RunShared::for_call();
+    let mut shared = RunShared::for_call(None);
     if let Some(work) = work {
         shared.limits.match_work = work;
     }
