@@ -55,6 +55,9 @@ CharOffset | struct | (_)
     .distance:fn(self: Self, earlier: Self) -> usize
 Color | struct | { r: u8, g: u8, b: u8, a: u8 }
     traits: Clone, Copy, Debug, Default, Eq, From, Hash, PartialEq, StructuralPartialEq
+    .BLACK: const Color
+    .WHITE: const Color
+    .TRANSPARENT: const Color
     .rgba:fn(r: u8, g: u8, b: u8, a: u8) -> Self
     .rgb:fn(r: u8, g: u8, b: u8) -> Self
     .to_array:fn(self: Self) -> [u8; 4]
@@ -114,6 +117,9 @@ GlyphError | enum [non_exhaustive] | { InvalidScale, UnknownFont, TooLarge, Fail
     traits: Clone, Copy, Debug, Display, Eq, Error, PartialEq, StructuralPartialEq
 GlyphFlags | struct | (_)
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
+    .FAKE_ITALIC: const Self
+    .DISABLE_HINTING: const Self
+    .PIXEL_FONT: const Self
     .empty:fn() -> Self
     .bits:fn(self: Self) -> u32
     .from_bits_truncate:fn(bits: u32) -> Self
@@ -600,6 +606,9 @@ fonts::GlyphError | enum [non_exhaustive] | { InvalidScale, UnknownFont, TooLarg
     traits: Clone, Copy, Debug, Display, Eq, Error, PartialEq, StructuralPartialEq
 fonts::GlyphFlags | struct | (_)
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
+    .FAKE_ITALIC: const Self
+    .DISABLE_HINTING: const Self
+    .PIXEL_FONT: const Self
     .empty:fn() -> Self
     .bits:fn(self: Self) -> u32
     .from_bits_truncate:fn(bits: u32) -> Self
@@ -714,12 +723,16 @@ PixelRect | struct | { x: u32, y: u32, width: u32, height: u32 }
     .new:fn(x: u32, y: u32, width: u32, height: u32) -> Self
 RenderOptions | struct | {  ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    .MAX_EFFECT_BUDGET: const u64
     .new:fn(scale: f32) -> Self
+    .with_effect_budget:fn(self: Self, pixels: u64) -> Self
     .with_window:fn(self: Self, window: PixelRect) -> Self
     .scale:fn(self: &Self) -> f32
     .window:fn(self: &Self) -> Option<PixelRect>
+    .effect_budget:fn(self: &Self) -> u64
 RenderReport | struct | {  ..private }
     traits: Clone, Debug, Default
+    .effect_budget_used:fn(self: &Self) -> u64
     .items_drawn:fn(self: &Self) -> usize
     .items_skipped:fn(self: &Self) -> usize
     .images_not_drawn:fn(self: &Self) -> usize
@@ -736,6 +749,14 @@ Rendered | struct | {  ..private }
 Renderer | struct | {  ..private }
     traits: Debug, Default
     .new:fn() -> Self
+    .with_options:fn(options: RendererOptions) -> Self
+    .release_buffer:fn(self: &mut Self)
     .render:fn(self: &mut Self, page: &Page, options: &RenderOptions) -> Result<Rendered>
     .render_into:fn(self: &mut Self, page: &Page, target: &mut PixmapMut<'_>, options: &RenderOptions) -> Result<RenderReport>
+RendererOptions | struct | {  ..private }
+    traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
+    .MAX_KEPT_BUFFER: const u64
+    .new:fn() -> Self
+    .with_kept_buffer:fn(self: Self, max_bytes: u64) -> Self
+    .kept_buffer:fn(self: &Self) -> u64
 tiny_skia | extern-reexport | tiny_skia

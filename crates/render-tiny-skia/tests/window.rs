@@ -338,6 +338,68 @@ fn a_window_of_a_decorated_page_is_that_part_of_the_page() {
     assert!(skipped > books * 10, "only {skipped} items skipped");
 }
 
+/// Effects that read far from the pixel they make, seen through windows
+/// much smaller than their reach.
+#[test]
+fn a_small_window_of_far_reaching_effects_is_that_part_of_the_page() {
+    let boxes: String = [
+        "box-shadow:0 0 60px #000",
+        "box-shadow:inset 30px 10px 20px 4px #06c,5px 5px 10px #000,inset -8px -8px 12px red",
+        "box-shadow:0 0 0 25px #333",
+        "box-shadow:90px -40px 6px #070",
+        "filter:blur(40px)",
+        "filter:drop-shadow(20px 30px 15px #000) blur(7px)",
+        "transform:rotate(30deg);box-shadow:25px 15px 18px #000",
+        "transform:scale(0.4) rotate(-70deg);filter:blur(9px)",
+        "margin-top:-30px;backdrop-filter:blur(30px)",
+        "text-shadow:40px 20px 16px red",
+    ]
+    .iter()
+    .map(|css| {
+        format!(
+            "<div style=\"margin:40px 60px;padding:8px;background:rgba(200,120,40,0.7);{css}\">\
+             <p style=\"margin:0\">縦組の本。Agy</p></div>"
+        )
+    })
+    .collect();
+    let mut chapter = Chapter::default();
+    chapter.href = "chap1.xhtml".to_string();
+    chapter.xhtml = format!("<html><body>{boxes}</body></html>");
+    chapter.linear = true;
+    let mut book = Book::default();
+    book.chapters = vec![chapter];
+    let (engine, mut settings) = engine_and_settings();
+    settings.page_width = 360.0;
+    settings.page_height = 520.0;
+    let pages = engine
+        .session(book)
+        .unwrap()
+        .layout(&settings)
+        .unwrap()
+        .pages;
+    let mut renderer = Renderer::new();
+    let mut compared = 0;
+    for (n, page) in pages.iter().take(2).enumerate() {
+        for scale in [1.0, 1.7] {
+            let whole = renderer.render(page, &RenderOptions::new(scale)).unwrap();
+            let (width, height) = (whole.pixmap().width(), whole.pixmap().height());
+            let mut windows = tiles(width, height, if cfg!(debug_assertions) { 3 } else { 9 });
+            let mut random = Random(n as u64 + 7);
+            for _ in 0..if cfg!(debug_assertions) { 4 } else { 60 } {
+                windows.push(PixelRect::new(
+                    random.below(u64::from(width)) as u32,
+                    random.below(u64::from(height)) as u32,
+                    1 + random.below(24) as u32,
+                    1 + random.below(24) as u32,
+                ));
+            }
+            let name = format!("page {n}");
+            compared += compare(&mut renderer, page, scale, &windows, &whole, &name);
+        }
+    }
+    assert!(compared > 20, "only {compared} windows compared");
+}
+
 /// A page longer than a pixmap can be is drawn a window at a time. Its
 /// windows are close to those of the same content on a page that fits.
 #[test]
@@ -604,6 +666,168 @@ fn paint_bounds_is_not_narrower_than_what_is_drawn() {
         }
     }
     assert!(checked > BOOKS.min(12) as usize * 30, "only {checked}");
+}
+
+/// One chapter of horizontal text on a narrow page, laid out as pages or,
+/// with `flow`, as one long page.
+fn boxes_page(body: &str, flow: bool) -> Page {
+    let mut chapter = Chapter::default();
+    chapter.href = "chap1.xhtml".to_string();
+    chapter.linear = true;
+    chapter.xhtml = format!("<html><body>{body}</body></html>");
+    let mut book = Book::default();
+    book.chapters = vec![chapter];
+    let (engine, mut settings) = engine_and_settings();
+    settings.page_width = 300.0;
+    settings.page_height = 600.0;
+    settings.writing_mode = Some(hayate_kumihan::WritingMode::Horizontal);
+    let mut session = engine.session(book).unwrap();
+    if flow {
+        session
+            .layout_chapter_scroll(0, &settings, hayate_kumihan::ScrollMode::Flow)
+            .unwrap()
+            .page
+    } else {
+        session.layout(&settings).unwrap().pages.remove(0)
+    }
+}
+
+fn styled_boxes(styles: &[&str]) -> String {
+    styles
+        .iter()
+        .map(|css| {
+            format!(
+                "<div style=\"margin:20px 40px;padding:8px;background:rgba(200,120,40,0.7);{css}\">\
+                 <p style=\"margin:0\">本の字の行。Agy</p></div>"
+            )
+        })
+        .collect()
+}
+
+fn lines_of_text(lines: usize) -> String {
+    "<p>本の字の行。</p>".repeat(lines)
+}
+
+/// How many lines make a page about `height` long, given the height of one
+/// with that many lines.
+fn lines_for(height: f32, of: impl Fn(usize) -> f32) -> usize {
+    (height / ((of(200) - of(100)) / 100.0)) as usize
+}
+
+/// Small windows of `page`, each compared with the whole.
+fn small_windows_agree(page: &Page, name: &str, rows: std::ops::Range<u32>) {
+    let mut renderer = Renderer::new();
+    let whole = renderer.render(page, &RenderOptions::new(1.0)).unwrap();
+    assert!(whole.report().is_clean(), "{name}: {:?}", whole.report());
+    let width = whole.pixmap().width();
+    let mut random = Random(11);
+    let windows: Vec<PixelRect> = (0..if cfg!(debug_assertions) { 12 } else { 80 })
+        .map(|_| {
+            PixelRect::new(
+                random.below(u64::from(width)) as u32,
+                rows.start + random.below(u64::from(rows.end - rows.start)) as u32,
+                1 + random.below(40) as u32,
+                1 + random.below(40) as u32,
+            )
+        })
+        .collect();
+    let compared = compare(&mut renderer, page, 1.0, &windows, &whole, name);
+    assert_eq!(compared, windows.len(), "{name}");
+}
+
+/// A transform with a clip or a mask and no shadow or blur: a window reads
+/// exactly the pixels its own pixels show.
+#[test]
+fn a_window_of_transformed_and_clipped_boxes_is_that_part_of_the_page() {
+    let body = styled_boxes(&[
+        "transform:rotate(20deg);clip-path:circle(45%)",
+        "transform:scale(1.3) rotate(-8deg);mask:linear-gradient(90deg,#000,transparent)",
+        "transform:rotate(-35deg)",
+        "transform:translate(20.5px,3.3px);clip-path:inset(5px)",
+    ]);
+    let page = boxes_page(&body, false);
+    small_windows_agree(&page, "transforms", 0..300);
+}
+
+#[test]
+fn a_window_of_two_overlapping_backdrop_filters_is_that_part_of_the_page() {
+    let body = format!(
+        "<p style=\"font-size:40px\">下の大きな字の行。</p>{}",
+        styled_boxes(&[
+            "margin-top:-70px;background:rgba(255,255,255,0.3);backdrop-filter:blur(20px)",
+            "margin-top:-50px;background:rgba(255,255,255,0.3);backdrop-filter:blur(16px)",
+        ])
+    );
+    let page = boxes_page(&body, false);
+    small_windows_agree(&page, "backdrops", 0..180);
+}
+
+/// A layer is at most 8192 pixels long: a box longer than that has its
+/// shadow cut there, the same in a window as in the whole page.
+#[test]
+fn a_window_of_a_box_longer_than_its_layer_is_that_part_of_the_page() {
+    let boxed = |lines: usize| {
+        boxes_page(
+            &format!(
+                "<div style=\"margin:20px 40px;background:#ccc;box-shadow:20px 30px 40px #000\">\
+                 {}</div>",
+                lines_of_text(lines)
+            ),
+            true,
+        )
+    };
+    let page = boxed(lines_for(9000.0, |n| boxed(n).height()));
+    let height = page.height();
+    assert!(height > 8500.0 && height < 16384.0, "{height}");
+    small_windows_agree(&page, "top", 0..80);
+    small_windows_agree(&page, "the end of the layer", 8100..8300);
+    let bottom = height as u32;
+    small_windows_agree(&page, "bottom", bottom - 80..bottom);
+}
+
+/// A page too long for one pixmap has no whole drawing to compare with, and
+/// its windows are drawn on a sheet that starts near them: two windows that
+/// overlap have the same pixels there.
+#[test]
+fn overlapping_windows_of_a_page_longer_than_a_pixmap_agree() {
+    let boxes = styled_boxes(&[
+        "box-shadow:0 0 40px #000",
+        "filter:blur(12px)",
+        "margin-top:-30px;backdrop-filter:blur(20px)",
+        "transform:rotate(15deg);box-shadow:25px 15px 18px #000",
+    ]);
+    let after = |lines: usize| {
+        let body = format!("{}{boxes}{}", lines_of_text(lines), lines_of_text(10));
+        boxes_page(&body, true)
+    };
+    let lines = lines_for(16500.0, |n| after(n).height());
+    let page = after(lines);
+    // Where the boxes start: under the lines before them.
+    let top = (lines as f32 * (after(200).height() - after(100).height()) / 100.0) as u32;
+    assert!(page.height() > 16384.0, "{}", page.height());
+    let mut renderer = Renderer::new();
+    let mut draw = |window: PixelRect| {
+        let drawn = renderer
+            .render(&page, &RenderOptions::new(1.0).with_window(window))
+            .unwrap();
+        assert!(drawn.report().is_clean(), "{:?}", drawn.report());
+        drawn.into_pixmap()
+    };
+    let first = PixelRect::new(0, top, 300, 160);
+    let a = draw(first);
+    for (dx, dy) in [(0, 40), (37, 90), (150, 130)] {
+        let second = PixelRect::new(dx, first.y + dy, 300 - dx, 200);
+        let b = draw(second);
+        for y in 0..first.height - dy {
+            for x in 0..second.width {
+                assert_eq!(
+                    a.pixel(x + dx, y + dy),
+                    b.pixel(x, y),
+                    "{second:?} at ({x}, {y})"
+                );
+            }
+        }
+    }
 }
 
 /// What cannot be drawn is counted, and the drawing is still `Ok`.
