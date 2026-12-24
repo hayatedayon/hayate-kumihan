@@ -2,7 +2,7 @@
 
 use super::PageGeometry;
 use crate::book::{Book, Chapter};
-use crate::display::{DisplayItem, Page, Rect};
+use crate::display::{ClipPath, DisplayItem, Page, Rect};
 use crate::{Engine, LayoutSettings, ScrollMode, WritingMode};
 
 fn page(width: f32, height: f32, margin: f32) -> LayoutSettings {
@@ -325,4 +325,34 @@ fn a_scroll_ends_with_the_margins_of_its_text() {
         );
         assert_eq!(cells[0].1, top, "{setting:?}");
     }
+}
+
+/// 縦の流しスクロールで本文を左へ寄せるとき、`overflow: hidden` の切り抜きも一緒に動く。
+#[test]
+fn a_vertical_scroll_moves_the_clip_with_its_text() {
+    let (mut book, engine, mut settings) = book_and_engine("div { overflow: hidden }");
+    book.chapters[0].xhtml = "<html><body><div><p>あいうえお</p></div></body></html>".into();
+    settings.writing_mode = Some(WritingMode::Vertical);
+    let page = engine
+        .session(book)
+        .unwrap()
+        .layout_chapter_scroll(0, &settings, ScrollMode::Flow)
+        .unwrap()
+        .page;
+    let mut clipped = 0;
+    for item in &page.items {
+        let DisplayItem::Glyph(glyph) = item else {
+            continue;
+        };
+        let Some(ClipPath::PageRect { x, y, w, h }) = glyph.effects().clip else {
+            continue;
+        };
+        clipped += 1;
+        let (cx, cy) = (glyph.x + glyph.cell_w / 2.0, glyph.y + glyph.cell_h / 2.0);
+        assert!(
+            cx > x && cx < x + w && cy > y && cy < y + h,
+            "{cx} {cy} {x} {y} {w} {h}"
+        );
+    }
+    assert_eq!(clipped, 5);
 }

@@ -1886,20 +1886,8 @@ fn merge_scroll_pages(
             (0.0, i as f32 * band)
         };
         for mut item in page.items {
-            match &mut item {
-                DisplayItem::Glyph(g) => {
-                    g.x += dx;
-                    g.y += dy;
-                }
-                DisplayItem::Rect(r) => {
-                    r.rect.x += dx;
-                    r.rect.y += dy;
-                }
-                DisplayItem::Image(img) => {
-                    img.rect.x += dx;
-                    img.rect.y += dy;
-                }
-            }
+            // `translate` は、ページの座標で持つ切り抜きも一緒に動かす。
+            item.translate(dx, dy);
             merged.items.push(item);
         }
         for mut link in page.links {
@@ -1940,11 +1928,7 @@ fn merge_scroll_pages(
         } else if vertical {
             let shift = screen.left - bounds.0;
             for item in &mut merged.items {
-                match item {
-                    DisplayItem::Glyph(g) => g.x += shift,
-                    DisplayItem::Rect(r) => r.rect.x += shift,
-                    DisplayItem::Image(img) => img.rect.x += shift,
-                }
+                item.translate(shift, 0.0);
             }
             for link in &mut merged.links {
                 link.rect.x += shift;
