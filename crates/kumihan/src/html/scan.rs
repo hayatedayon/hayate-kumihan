@@ -51,6 +51,53 @@ pub(crate) fn decode_entities(s: &str) -> String {
     out
 }
 
+/// `ruby` の中の、読み（`rt`）と本文にしない注記（`rp`・`rtc`）の今の状態。
+///
+/// HTML では `rt`・`rp`・`rb`・`rtc` の閉じタグを省けるので、次の開きタグと `ruby` の終わりで閉じる。
+/// `</ruby>` の無いルビは、塊の境でも閉じる（[`closes_ruby_at_block`]）。
+#[derive(Default, Clone)]
+pub(crate) struct RubyParts {
+    pub(crate) rt: bool,
+    rp: bool,
+    rtc: bool,
+    /// 外側の `ruby` の状態 (`rt`, `rp`, `rtc`)。内側の `ruby` を閉じると戻す。
+    outer: Vec<(bool, bool, bool)>,
+}
+
+impl RubyParts {
+    /// `name` は小文字の局所名。`rt`・`rp`・`rb`・`rtc`・`ruby` のほかは何もしない。
+    pub(crate) fn see(&mut self, name: &str, closing: bool, self_closing: bool) {
+        if self_closing {
+            return;
+        }
+        // 外側の `rp`・`rtc` の中にある `ruby` は、全部が隠れたまま。
+        let inherited = self.outer.last().is_some_and(|&(_, rp, rtc)| rp || rtc);
+        match (name, closing) {
+            ("rt", false) => (self.rt, self.rp) = (true, false),
+            ("rt", true) => self.rt = false,
+            ("rp", false) => (self.rt, self.rp) = (false, true),
+            ("rp", true) => self.rp = false,
+            ("rtc", false) => (self.rt, self.rp, self.rtc) = (false, false, true),
+            ("rtc", true) | ("rb", false) => {
+                (self.rt, self.rp, self.rtc) = (false, false, inherited);
+            }
+            ("ruby", false) if self.outer.len() < MAX_ELEMENT_DEPTH => {
+                self.outer.push((self.rt, self.rp, self.rtc));
+                (self.rt, self.rp, self.rtc) = (false, false, self.hidden());
+            }
+            ("ruby", true) => {
+                (self.rt, self.rp, self.rtc) = self.outer.pop().unwrap_or_default();
+            }
+            _ => {}
+        }
+    }
+
+    /// 本文にも読みにも入れない所か。
+    pub(crate) fn hidden(&self) -> bool {
+        self.rp || self.rtc
+    }
+}
+
 /// タグの中身（`<` と `>` を除いた字。`<` が付いていてもよい）の属性を、前から順に読む。
 /// 名前と、引用符を除いた値を、実体参照を戻さずに借りて返す（[`Attr`]）。値の無い属性の値は空。
 ///

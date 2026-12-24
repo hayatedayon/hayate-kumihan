@@ -40,6 +40,7 @@ pub(crate) enum Node<'a> {
 /// 文書を前から読む。コメント・`<!…>`・`<?…>` と、`script`・`style` の中身は出さない。
 /// 閉じないタグがあれば、そこで終わる。
 pub(crate) struct Nodes<'a> {
+    src: &'a str,
     lexer: Lexer<'a>,
     /// 字の後ろに続けて出す節。
     queued: Option<Node<'a>>,
@@ -51,11 +52,17 @@ pub(crate) struct Nodes<'a> {
 impl<'a> Nodes<'a> {
     pub(crate) fn new(src: &'a str) -> Self {
         Nodes {
+            src,
             lexer: Lexer::new(src),
             queued: None,
             raw: false,
             done: false,
         }
+    }
+
+    /// 読んでいる文書。
+    pub(crate) fn source(&self) -> &'a str {
+        self.src
     }
 
     /// 次の塊の前の字と、塊が表す節。
@@ -139,9 +146,11 @@ impl<'a> Iterator for Nodes<'a> {
 #[derive(Default)]
 pub(crate) struct Gathered {
     label: String,
-    reading: bool,
-    /// 開いている `rp`・`rtc` の数。中は読みで、本文の読みと同じく字にしない。
-    extra: usize,
+    ruby: RubyParts,
+    /// 項目の中で開いている要素の名前。
+    open: Vec<String>,
+    /// 一番外側の `ruby` の、`open` での位置と開きタグの位置。
+    ruby_at: Option<(usize, usize)>,
     /// 読んでいる途中の `math` の、組み直した中身と字の並びと入れ子の深さ。
     math: Option<(String, String, usize)>,
     /// 字を集めた後の最初のブロックの境の、`label` の長さ。
@@ -149,16 +158,32 @@ pub(crate) struct Gathered {
 }
 
 impl Gathered {
-    pub(crate) fn feed(&mut self, node: &Node<'_>) {
+    /// `ends` は、`node` を読んだ文書のもの。
+    pub(crate) fn feed(&mut self, node: &Node<'_>, ends: &RubyEnds<'_>) {
         if self.math.is_some() {
             self.feed_math(node);
             return;
         }
         match node {
+            Node::Open(open) if !open.self_closing => self.open_element(open.local(), open.start),
+            Node::Close(name) => {
+                // 開いた `ruby` の無い所の塊の閉じは、本文の読みと同じく、孤立した `rp`・`rtc` を終える。
+                let outside = self.ruby_at.is_none();
+                self.close_element(local_of(name));
+                if outside && is_ruby_boundary(local_of(name)) {
+                    self.ruby = RubyParts::default();
+                }
+            }
+            _ => {}
+        }
+        if let Node::Open(open) = node {
+            self.end_ruby_at_block(open.local(), ends);
+        }
+        match node {
             Node::Open(open) => match open.local() {
-                "rt" => self.reading = !open.self_closing,
-                "rp" | "rtc" if !open.self_closing => self.extra += 1,
-                "rb" => self.reading = false,
+                name @ ("rt" | "rp" | "rtc" | "rb" | "ruby") => {
+                    self.ruby.see(name, false, open.self_closing);
+                }
                 "math" if !open.self_closing && !self.skipping() => {
                     self.math = Some((format!("<{}>", open.tag), String::new(), 1));
                 }
@@ -173,13 +198,7 @@ impl Gathered {
             },
             Node::Close(name) => match local_of(name) {
                 "br" if !self.skipping() => self.label.push(' '),
-                "rt" => self.reading = false,
-                "rp" | "rtc" => self.extra = self.extra.saturating_sub(1),
-                // HTML は `rt`・`rp` の閉じタグを省けるので、`ruby` の閉じでも読みを終える。
-                "ruby" => {
-                    self.reading = false;
-                    self.extra = 0;
-                }
+                name @ ("rt" | "rp" | "rtc" | "ruby") => self.ruby.see(name, true, false),
                 name if BLOCK_TAGS.contains(&name) => self.block_break(),
                 _ => {}
             },
@@ -191,8 +210,48 @@ impl Gathered {
         }
     }
 
+    /// 塊の開きで、本文の読みと同じ条件でルビを終える。
+    fn end_ruby_at_block(&mut self, name: &str, ends: &RubyEnds<'_>) {
+        if !is_ruby_boundary(name) {
+            return;
+        }
+        let closes = self.ruby_at.is_none_or(|(at, start)| {
+            closes_ruby_at_block(name, self.open[..at].iter().map(String::as_str), || {
+                ends.has_end(start)
+            })
+        });
+        if closes {
+            self.ruby = RubyParts::default();
+            self.ruby_at = None;
+        }
+    }
+
+    fn open_element(&mut self, name: &str, start: usize) {
+        if VOID_ELEMENTS.contains(&name) || self.open.len() >= MAX_ELEMENT_DEPTH {
+            return;
+        }
+        if name == "ruby" && self.ruby_at.is_none() {
+            self.ruby_at = Some((self.open.len(), start));
+        }
+        self.open.push(name.to_string());
+    }
+
+    /// `ruby` より外側の要素を閉じると、本文と同じく読みも終わる。
+    fn close_element(&mut self, name: &str) {
+        let Some(at) = self.open.iter().rposition(|open| open == name) else {
+            return;
+        };
+        self.open.truncate(at);
+        if let Some((ruby, _)) = self.ruby_at.filter(|&(ruby, _)| at <= ruby) {
+            if at < ruby {
+                self.ruby = RubyParts::default();
+            }
+            self.ruby_at = None;
+        }
+    }
+
     fn skipping(&self) -> bool {
-        self.reading || self.extra > 0
+        self.ruby.rt || self.ruby.hidden()
     }
 
     /// 最初のブロックの境より後ろの字を捨てる。
@@ -204,6 +263,10 @@ impl Gathered {
     }
 
     fn block_break(&mut self) {
+        // 読みの中の塊は、本文にも区切りが無い。
+        if self.skipping() {
+            return;
+        }
         if self.first_block.is_none() && !self.label.trim().is_empty() {
             self.first_block = Some(self.label.len());
         }

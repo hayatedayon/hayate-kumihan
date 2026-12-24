@@ -475,6 +475,7 @@ fn list_entries(nodes: &mut Nodes<'_>, in_nav: bool) -> TocEntries {
     let mut list_depth = 0usize;
     // (href, 題, epub:type, `a` を開いた所の並びの深さ)
     let mut link: Option<(String, Gathered, Option<String>, usize)> = None;
+    let ends = RubyEnds::new(nodes.source());
     // 開いている項目を、題と行き先があれば載せる。
     let push = |entries: &mut TocEntries,
                 link: &mut Option<(String, Gathered, Option<String>, usize)>| {
@@ -516,7 +517,7 @@ fn list_entries(nodes: &mut Nodes<'_>, in_nav: bool) -> TocEntries {
             }
             _ => {
                 if let Some((_, label, _, _)) = &mut link {
-                    label.feed(&node);
+                    label.feed(&node, &ends);
                 }
             }
         }

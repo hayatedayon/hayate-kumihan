@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::html::{
-    attr_value, attributes, heading_positions, local_of, prepare, Gathered, Node, Nodes,
+    attr_value, attributes, heading_positions, local_of, prepare, Gathered, Node, Nodes, RubyEnds,
 };
 
 pub(crate) fn title_hint(path: &Path) -> String {
@@ -93,6 +93,7 @@ pub(crate) fn heading_toc(book: &Book, href: &str) -> Vec<TocEntry> {
     // 本文と同じ下ごしらえと区切り方で読む。
     let cleaned = prepare(&chapter.xhtml);
     let mut nodes = Nodes::new(&cleaned);
+    let ends = RubyEnds::new(&cleaned);
     // 前の見出しを閉じた開きタグ。次の見出しとして読み直す。
     let mut next = None;
     while toc.len() < 10_000 {
@@ -122,7 +123,7 @@ pub(crate) fn heading_toc(book: &Book, href: &str) -> Vec<TocEntry> {
                     next = Some(node);
                     break;
                 }
-                _ => heading.feed(&node),
+                _ => heading.feed(&node, &ends),
             }
         }
         // 自分の閉じタグで閉じない見出しは、後ろの本文を取り込まないように、最初のブロックまで。
