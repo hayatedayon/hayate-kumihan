@@ -91,7 +91,7 @@ table! {
     ["word-spacing"] true => |d, s| { cp!(d, s; word_spacing); }
     ["hyphens", "-epub-hyphens", "-webkit-hyphens"] true => |d, s| { cp!(d, s; hyphens); }
     ["white-space"] true => |d, s| { cp!(d, s; white_space); }
-    ["word-break"] true => |d, s| { cp!(d, s; break_all); }
+    ["word-break"] true => |d, s| { cp!(d, s; break_all, keep_all); }
     ["overflow-wrap", "word-wrap"] true => |d, s| { cp!(d, s; overflow_wrap); }
     ["line-break"] true => |d, s| { cp!(d, s; line_break); }
     ["text-justify"] true => |d, s| { cp!(d, s; text_justify); }

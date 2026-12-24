@@ -60,6 +60,7 @@ mod shaper;
 mod shaper_golden;
 mod svg;
 mod vertical_orientation;
+mod word_joins;
 #[cfg(test)]
 use crate::display::DecodedImage;
 use image_decode::charge_decoded_bytes;
@@ -150,6 +151,11 @@ struct Glyph {
     annotation: bool,
     /// 縦組みの `“”` で、字体が縦用の字形も `〝〟` の縦用の字形も持たないので、字を 90 度回して描く。
     turned: bool,
+    /// 直前の字形との間で行を折り返さない（`word_joins`）。
+    joined: bool,
+    /// `overflow-wrap`。`break-word` と `anywhere` の字の語は、行より長いときだけ字の間で分ける。
+    /// `anywhere` は、表の列の最小の幅も字の単位で数える。
+    overflow_wrap: crate::css::OverflowWrap,
     /// Shared decorations for the whole shaped run (shadow /
     /// transform / clip / filter / mask); `None` when plain, so
     /// cloning a glyph for line breaking stays cheap.
@@ -340,6 +346,42 @@ impl Item {
                 f(glyph);
             }
         });
+    }
+
+    /// 項目の先頭の字形（字形を持つ項目だけ）。
+    fn first_glyph(&self) -> Option<&Glyph> {
+        match self {
+            Item::Glyph(g) => Some(g),
+            Item::Ruby { base, .. } => base.first(),
+            Item::Tcy { glyphs, .. } | Item::Sideways(glyphs) | Item::VerticalRun(glyphs) => {
+                glyphs.first()
+            }
+            _ => None,
+        }
+    }
+    fn first_glyph_mut(&mut self) -> Option<&mut Glyph> {
+        match self {
+            Item::Glyph(g) => Some(g),
+            Item::Ruby { base, .. } => base.first_mut(),
+            Item::Tcy { glyphs, .. } | Item::Sideways(glyphs) | Item::VerticalRun(glyphs) => {
+                glyphs.first_mut()
+            }
+            _ => None,
+        }
+    }
+    fn last_glyph(&self) -> Option<&Glyph> {
+        match self {
+            Item::Glyph(g) => Some(g),
+            Item::Ruby { base, .. } => base.last(),
+            Item::Tcy { glyphs, .. } | Item::Sideways(glyphs) | Item::VerticalRun(glyphs) => {
+                glyphs.last()
+            }
+            _ => None,
+        }
+    }
+    /// 直前の項目との間で行を折り返さないか（`word_joins`）。
+    fn joined(&self) -> bool {
+        self.first_glyph().is_some_and(|g| g.joined)
     }
 
     fn advance(&self) -> f32 {
@@ -728,6 +770,8 @@ struct RunStyle {
     decoration_thickness: Option<f32>,
     baseline_shift: f32,
     break_all: bool,
+    keep_all: bool,
+    overflow_wrap: crate::css::OverflowWrap,
     text_shadow: Vec<Shadow>,
     transform_fns: Vec<TransformFn>,
     transform_origin: (f32, f32, f32, f32),
@@ -989,6 +1033,8 @@ impl RunStyle {
             decoration_thickness: style.decoration_thickness,
             baseline_shift: style.baseline_shift,
             break_all: style.break_all,
+            keep_all: style.keep_all,
+            overflow_wrap: style.overflow_wrap,
             text_shadow: style.text_shadow.clone(),
             transform_fns: style.transform.clone(),
             transform_origin: style.transform_origin,
@@ -1316,19 +1362,28 @@ fn push_vertical_text(
     base_offset: usize,
     items: &mut Vec<Item>,
 ) {
+    let from = items.len();
     match style.text_orientation {
         TextOrientation::Sideways => {
-            for g in shaper.shape(text, size, false, style, base_offset) {
+            let mut glyphs = shaper.shape(text, size, false, style, base_offset);
+            word_joins::mark_spaced_words(&mut glyphs, text, base_offset);
+            for g in glyphs {
                 match g.ch {
                     ' ' => items.push(Item::Space(size * 0.3)),
                     '\u{3000}' => items.push(Item::Space(size)),
                     _ => items.push(Item::Sideways(vec![g])),
                 }
             }
+            if style.keep_all {
+                join_letter_units(items, from);
+            }
             return;
         }
         TextOrientation::Upright => {
             push_upright_text(shaper, text, size, style, base_offset, items);
+            if style.keep_all {
+                join_letter_units(items, from);
+            }
             return;
         }
         TextOrientation::Mixed | TextOrientation::Other => {}
@@ -1340,7 +1395,9 @@ fn push_vertical_text(
     let flush =
         |shaper: &mut Shaper, run: &mut String, run_offset: usize, items: &mut Vec<Item>| {
             if !run.is_empty() {
-                for g in shaper.shape(run, size, true, style, run_offset) {
+                let mut glyphs = shaper.shape(run, size, true, style, run_offset);
+                word_joins::mark_spaced_words(&mut glyphs, run, run_offset);
+                for g in glyphs {
                     match g.ch {
                         // Keep blanks as space: ASCII space is narrow,
                         // full-width space is one cell.
@@ -1388,6 +1445,9 @@ fn push_vertical_text(
         }
     }
     flush(shaper, &mut run, run_offset, items);
+    if style.keep_all {
+        join_letter_units(items, from);
+    }
 }
 
 /// 本文以外のインラインの後に引き継ぐ、空白の処理の状態。
@@ -1614,6 +1674,7 @@ fn push_horizontal_text(
     // shape each side separately and join with a hyphen marker
     // that only draws when the line actually breaks there.
     // `hyphens: none` suppresses even these; `manual` uses only these.
+    let from = items.len();
     let mut offset = base_offset;
     let mut first = true;
     for part in text.split('\u{00ad}') {
@@ -1629,7 +1690,10 @@ fn push_horizontal_text(
             }
         }
         first = false;
-        let glyphs = shaper.shape(part, size, false, style, offset);
+        let mut glyphs = shaper.shape(part, size, false, style, offset);
+        if !style.break_all {
+            word_joins::mark_spaced_words(&mut glyphs, part, offset);
+        }
         offset += part.chars().count() + 1; // +1 for the soft hyphen
         let mut word: Vec<Glyph> = Vec::new();
         // 語に字が 1 つでもあるか。引用符や空白だけの並びは語にせず、1 字ずつの項目にして禁則の表で扱う。
@@ -1649,6 +1713,95 @@ fn push_horizontal_text(
         }
         flush_word(shaper, &mut word, &mut has_letter, size, style, items);
     }
+    if style.keep_all {
+        join_letter_units(items, from);
+    }
+}
+
+/// `word-break: keep-all`: `from` から後ろの項目で、本文で続いている 2 つの字（字と数字）の間に、
+/// 折り返さない印を付ける。空白と約物の後では折り返せる。
+fn join_letter_units(items: &mut [Item], from: usize) {
+    // 直前の字の項目の、末尾の字と、その字の範囲の終わり。
+    let end_of = |g: &Glyph| (g.ch, g.char_offset.saturating_add(u32::from(g.char_len)));
+    let mut previous = items[..from]
+        .iter()
+        .rev()
+        .find(|i| !matches!(i, Item::Indent(_) | Item::Space(_)))
+        .and_then(Item::last_glyph)
+        .map(end_of);
+    for item in &mut items[from..] {
+        match item {
+            Item::Indent(_) | Item::Space(_) => continue,
+            // ハイフンで分ける所は、折り返せる。
+            Item::Hyphen { .. } => {
+                previous = None;
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(g) = item.first_glyph_mut() {
+            if previous.is_some_and(|(ch, end)| {
+                end == g.char_offset
+                    && word_joins::is_letter_unit(ch)
+                    && word_joins::is_letter_unit(g.ch)
+            }) {
+                g.joined = true;
+            }
+        }
+        previous = item.last_glyph().map(end_of);
+    }
+}
+
+/// 行の末尾と `carry`（空なら `next`）の頭の間が切れないときは、切ってよい所まで行の末尾を `carry` へ
+/// 送る。行に切ってよい所が無い（並びが行より長い）ときは、字の範囲の境まで送る。
+/// 送ったら真。
+fn keep_joined(line: &mut Vec<Item>, carry: &mut Vec<Item>, next: &Item) -> bool {
+    let head = carry.first().unwrap_or(next);
+    if !head.joined() {
+        return false;
+    }
+    let blank = |i: &Item| matches!(i, Item::Indent(_) | Item::Space(_));
+    let Some(first) = line.iter().position(|i| !blank(i)) else {
+        return false;
+    };
+    let offset = head.first_glyph().map(|g| g.char_offset);
+    let mut split = None;
+    let mut head_char = head.kinsoku_head_char();
+    for k in (first + 1..line.len()).rev() {
+        // 切る所より後ろの、最初の字の項目が、直前と切れないか。
+        let joined = match &line[k] {
+            Item::Indent(_) | Item::Space(_) => continue,
+            Item::Hyphen { .. } => false,
+            item => {
+                head_char = item.kinsoku_head_char();
+                item.joined()
+            }
+        };
+        let space = matches!(&line[k], Item::Glyph(g) if g.ch == ' ');
+        if !joined
+            && !space
+            && !head_char.is_some_and(head_prohibited)
+            && !line[k - 1].kinsoku_tail_char().is_some_and(end_prohibited)
+        {
+            split = Some(k);
+            break;
+        }
+    }
+    let split = split.or_else(|| {
+        let same = line[first + 1..]
+            .iter()
+            .rev()
+            .take_while(|i| i.first_glyph().map(|g| g.char_offset) == offset)
+            .count();
+        (same > 0 && line.len() - same > first).then(|| line.len() - same)
+    });
+    let Some(split) = split else {
+        return false;
+    };
+    let mut moved = line.split_off(split);
+    moved.append(carry);
+    *carry = moved;
+    true
 }
 
 /// 語の途中で改行しない字か。ASCII の記号と数字（今までどおり）、ラテン・ギリシャ・キリルの字、
@@ -4885,6 +5038,8 @@ struct Line {
     /// True for the last line of a block (justify does not stretch it).
     ends_paragraph: bool,
     align: TextAlign,
+    /// `text-justify: inter-character`: 両端揃えで、keep-all の語の中も空ける。
+    inter_character: bool,
 }
 
 /// 行分けに効く指定。箱の飾りの有無によらず、どの段落にも渡す（飾りの箱を作らずに済ませる小さな値）。
@@ -4902,6 +5057,8 @@ struct BreakStyle {
     break_long_words: bool,
     /// `text-wrap`。
     wrap: TextWrap,
+    /// `text-justify: inter-character`。
+    inter_character: bool,
 }
 
 impl Default for BreakStyle {
@@ -4913,6 +5070,7 @@ impl Default for BreakStyle {
             nowrap: false,
             break_long_words: false,
             wrap: TextWrap::Wrap,
+            inter_character: false,
         }
     }
 }
@@ -4932,6 +5090,7 @@ impl BreakStyle {
                     OverflowWrap::BreakWord | OverflowWrap::Anywhere
                 ),
             wrap: style.text_wrap,
+            inter_character: style.text_justify == crate::css::TextJustify::InterCharacter,
         }
     }
 }
@@ -4955,6 +5114,8 @@ struct LineBreaker<'a> {
     /// `white-space: pre-wrap`: a word wider than a whole line is
     /// split between its glyphs instead of running past the line end.
     break_long_words: bool,
+    /// `text-justify: inter-character`。
+    inter_character: bool,
     /// 今の行の長さ（`finish` が、行の端のルビを直したあとの長さを確かめるのに使う）。
     max_len: f32,
 }
@@ -4972,6 +5133,13 @@ fn split_word(glyphs: &[Glyph], room: f32) -> (Vec<Glyph>, Vec<Glyph>) {
         fit += 1;
     }
     (glyphs[..fit].to_vec(), glyphs[fit..].to_vec())
+}
+
+/// `overflow-wrap: break-word` / `anywhere` の字の語か（行内の要素に指定したときも効く）。
+fn wraps_long_word(glyphs: &[Glyph]) -> bool {
+    glyphs
+        .first()
+        .is_some_and(|g| g.overflow_wrap != crate::css::OverflowWrap::Normal)
 }
 
 /// Drop trailing space items from a finished line (they would
@@ -5003,6 +5171,7 @@ impl<'a> LineBreaker<'a> {
             align_last: None,
             nowrap: false,
             break_long_words: false,
+            inter_character: false,
             max_len: f32::INFINITY,
         }
     }
@@ -5014,6 +5183,7 @@ impl<'a> LineBreaker<'a> {
         breaker.align_last = style.align_last;
         breaker.nowrap = style.nowrap;
         breaker.break_long_words = style.break_long_words;
+        breaker.inter_character = style.inter_character;
         breaker
     }
 
@@ -5096,6 +5266,7 @@ impl<'a> LineBreaker<'a> {
             items,
             ends_paragraph,
             align,
+            inter_character: self.inter_character,
         };
         if let Some(next) = self.pending_align.take() {
             self.align = next;
@@ -5107,12 +5278,14 @@ impl<'a> LineBreaker<'a> {
         self.max_len = max_len;
         let mut line: Vec<Item> = std::mem::take(&mut self.carry);
         let mut used: f32 = line.iter().map(|i| i.advance()).sum();
-        if self.break_long_words && !self.nowrap && used > max_len {
+        if !self.nowrap && used > max_len {
             // The rest of a word split on the previous line is still wider than a line.
             if let [Item::Sideways(glyphs)] = line.as_slice() {
-                let (head, tail) = split_word(glyphs, max_len);
-                self.carry = vec![Item::Sideways(tail)];
-                return Some(self.finish(vec![Item::Sideways(head)], false));
+                if self.break_long_words || wraps_long_word(glyphs) {
+                    let (head, tail) = split_word(glyphs, max_len);
+                    self.carry = vec![Item::Sideways(tail)];
+                    return Some(self.finish(vec![Item::Sideways(head)], false));
+                }
             }
         }
         while self.pos < self.items.len() {
@@ -5182,11 +5355,12 @@ impl<'a> LineBreaker<'a> {
                 _ => item,
             };
             let adv = item.advance();
-            if self.break_long_words && !self.nowrap && adv > max_len {
+            if !self.nowrap && adv > max_len {
                 if let Item::Sideways(glyphs) = item {
-                    if line
-                        .iter()
-                        .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)))
+                    if (self.break_long_words || wraps_long_word(glyphs))
+                        && line
+                            .iter()
+                            .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)))
                     {
                         let (head, tail) = split_word(glyphs, max_len - used);
                         line.push(Item::Sideways(head));
@@ -5197,6 +5371,12 @@ impl<'a> LineBreaker<'a> {
                 }
             }
             if !self.nowrap && used + adv > max_len && !line.is_empty() {
+                let mut carry = Vec::new();
+                if keep_joined(&mut line, &mut carry, item) {
+                    self.carry = carry;
+                    trim_trailing_spaces(&mut line);
+                    return Some(self.finish(line, false));
+                }
                 // Hyphenation: the current item is the next chunk
                 // of a long word already partly on this line. Break
                 // at the last hyphen point that fits when the line
@@ -5329,6 +5509,9 @@ impl<'a> LineBreaker<'a> {
                         }
                     }
                     moved.reverse();
+                    if !moved.is_empty() {
+                        keep_joined(&mut line, &mut moved, item);
+                    }
                     self.carry = moved;
                     trim_trailing_spaces(&mut line);
                     return Some(self.finish(line, false));
@@ -5346,6 +5529,9 @@ impl<'a> LineBreaker<'a> {
                     moved.push(line.pop().unwrap());
                 }
                 moved.reverse();
+                if !moved.is_empty() {
+                    keep_joined(&mut line, &mut moved, item);
+                }
                 self.carry = moved;
                 if matches!(item, Item::Space(_)) {
                     self.pos += 1;
@@ -5442,7 +5628,9 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Vec<f32>,
                         .unwrap_or(false);
                     let indent = matches!(line.items[i], Item::Indent(_))
                         || matches!(line.items[i - 1], Item::Indent(_));
-                    if !prev_open && !this_head && !indent {
+                    let joined = line.items[i].joined()
+                        && (!line.inter_character || splits_spaced_script(line, i));
+                    if !prev_open && !this_head && !indent && !joined {
                         allowed.push(i);
                     }
                 }
@@ -5456,6 +5644,15 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Vec<f32>,
             }
         }
     }
+}
+
+/// 項目 `i` の直前の空きが、分かち書きする文字の字の隣になるか。
+fn splits_spaced_script(line: &Line, i: usize) -> bool {
+    line.items[i - 1]
+        .last_glyph()
+        .into_iter()
+        .chain(line.items[i].first_glyph())
+        .any(|g| word_joins::in_spaced_script(g.ch))
 }
 
 /// Largest base font size in a line (ruby readings and emphasis
@@ -6499,11 +6696,43 @@ fn cell_content_len(cell: &TableCell) -> f32 {
 /// (one glyph, one sideways word, one ruby base). Below this a
 /// column would clip content instead of wrapping it.
 fn cell_min_content_len(cell: &TableCell) -> f32 {
-    cell.items
-        .iter()
-        .filter(|i| !matches!(i, Item::Indent(_) | Item::Space(_) | Item::Break))
-        .map(|i| i.advance())
-        .fold(0.0, f32::max)
+    // 折り返さない印でつながる項目は、合わせて 1 つ。長い並びは途中で切れるので、数える字は限る。
+    const MAX_JOINED: usize = 1024;
+    let mut best = 0.0f32;
+    let mut run = 0.0f32;
+    let mut count = 0usize;
+    for item in &cell.items {
+        if matches!(item, Item::Indent(_) | Item::Space(_) | Item::Break) {
+            continue;
+        }
+        // `anywhere` の字は、どこでも折り返せるものとして最小の幅を数える。
+        if let Some(width) = anywhere_width(item) {
+            best = best.max(width);
+            (run, count) = (0.0, 0);
+            continue;
+        }
+        if item.joined() && count < MAX_JOINED {
+            run += item.advance();
+            count += 1;
+        } else {
+            run = item.advance();
+            count = 1;
+        }
+        best = best.max(run);
+    }
+    best
+}
+
+/// `overflow-wrap: anywhere` の本文の項目なら、その中の一番広い字の送り。
+fn anywhere_width(item: &Item) -> Option<f32> {
+    let anywhere = |g: &Glyph| g.overflow_wrap == crate::css::OverflowWrap::Anywhere;
+    match item {
+        Item::Glyph(g) if anywhere(g) => Some(g.advance),
+        Item::Sideways(glyphs) if glyphs.first().is_some_and(anywhere) => {
+            Some(glyphs.iter().map(|g| g.advance).fold(0.0, f32::max))
+        }
+        _ => None,
+    }
 }
 
 /// Column sizing inputs for [`allocate_columns`].
@@ -9794,6 +10023,7 @@ fn layout_chapters_inner(
                                 items: trimmed,
                                 ends_paragraph: line.ends_paragraph,
                                 align: line.align,
+                                inter_character: line.inter_character,
                             }
                         } else {
                             line
@@ -10595,6 +10825,8 @@ mod hyphen_tests {
             decoration_thickness: None,
             baseline_shift: 0.0,
             break_all: false,
+            keep_all: false,
+            overflow_wrap: crate::css::OverflowWrap::Normal,
             text_shadow: Vec::new(),
             transform_fns: Vec::new(),
             transform_origin: (0.5, 0.5, 0.0, 0.0),

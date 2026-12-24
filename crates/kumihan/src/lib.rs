@@ -391,6 +391,8 @@ mod text_float_tests;
 mod whitespace;
 #[cfg(test)]
 mod wide_keyword_tests;
+#[cfg(test)]
+mod word_join_tests;
 
 // The names a program needs first. Everything else is reached through its
 // module (`hayate_kumihan::reading::spread_layout`, `display::Gradient`, ...).

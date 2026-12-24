@@ -1231,6 +1231,8 @@ pub struct ComputedStyle {
     pub white_space: WhiteSpace,
     /// `word-break: break-all` / `overflow-wrap: anywhere`.
     pub break_all: bool,
+    /// `word-break: keep-all`。
+    pub keep_all: bool,
     /// `vertical-align: super/sub` as a baseline shift ratio
     /// of the font size (positive raises, horizontal writing).
     pub baseline_shift: f32,
@@ -1479,6 +1481,7 @@ impl Default for ComputedStyle {
             text_transform: TextTransform::None,
             white_space: WhiteSpace::Normal,
             break_all: false,
+            keep_all: false,
             baseline_shift: 0.0,
             list_style_type: None,
             page_break_before: false,
@@ -2834,6 +2837,7 @@ fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
         text_transform: parent.text_transform,
         white_space: parent.white_space,
         break_all: parent.break_all,
+        keep_all: parent.keep_all,
         list_style_type: parent.list_style_type.clone(),
         direction_rtl: parent.direction_rtl,
         small_caps: parent.small_caps,
@@ -3131,12 +3135,10 @@ fn apply_text_layout_declaration(
         }
         "word-break" => {
             style.break_all = v.eq_ignore_ascii_case("break-all");
+            style.keep_all = v.eq_ignore_ascii_case("keep-all");
         }
         "overflow-wrap" | "word-wrap" => {
             style.overflow_wrap = OverflowWrap::parse(&v.to_ascii_lowercase());
-            if v.eq_ignore_ascii_case("anywhere") {
-                style.break_all = true;
-            }
         }
         "vertical-align" => {
             style.baseline_shift = match v.to_ascii_lowercase().as_str() {

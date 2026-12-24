@@ -696,6 +696,8 @@ impl Shaper<'_> {
                 ch,
                 annotation: style.annotation,
                 turned: false,
+                joined: false,
+                overflow_wrap: style.overflow_wrap,
                 effects: effects.clone(),
                 z_index: style.z_index,
             });
