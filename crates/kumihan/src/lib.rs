@@ -242,6 +242,131 @@ mod test_scaling_check {
     fn a_linear_function_passes() {
         crate::test_scaling::assert_not_quadratic("線形の処理", 20_000, linear);
     }
+
+    /// ほかの処理で混んだマシンの模型。50 ミリ秒ごとの初めの 10 ミリ秒だけ CPU を 1 つ使え、
+    /// 残りの 40 ミリ秒は 4 分の 1 の速さでしか進まない。`work` だけの CPU 時間がかかる処理の、経った時間を返す。
+    /// 時計は測った分だけ進むので、実際の時間には頼らない。
+    fn busy_machine() -> impl FnMut(Duration) -> Duration {
+        const PERIOD: u64 = 50_000;
+        const QUIET: u64 = 10_000;
+        const SHARE: u64 = 4;
+        // 単位はマイクロ秒。
+        let mut clock = 0u64;
+        move |work: Duration| {
+            let start = clock;
+            let mut left = work.as_micros() as u64;
+            while left > 0 {
+                let phase = clock % PERIOD;
+                let (end, slow) = if phase < QUIET {
+                    (QUIET, 1)
+                } else {
+                    (PERIOD, SHARE)
+                };
+                let done = left.min((end - phase) / slow);
+                if done == 0 {
+                    clock += end - phase;
+                    continue;
+                }
+                left -= done;
+                clock += done * slow;
+            }
+            Duration::from_micros(clock - start)
+        }
+    }
+
+    /// Linux と Android の時計は CPU 時間なので、止まっていた時間を数えない。CPU 時間を記録しないカーネルでは確かめない。
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn the_stopwatch_does_not_count_waiting() {
+        let recorded = std::fs::read_to_string("/proc/thread-self/schedstat")
+            .is_ok_and(|stat| !stat.starts_with("0 "));
+        if !recorded {
+            eprintln!("このカーネルは CPU 時間を記録しないので、確かめない");
+            return;
+        }
+        let stopwatch = crate::test_scaling::Stopwatch::start();
+        std::thread::sleep(Duration::from_millis(200));
+        let took = stopwatch.elapsed();
+        assert!(took < Duration::from_millis(100), "{took:?}");
+    }
+
+    /// CPU を使っていた時間は数える。混んでいると CPU 時間は短くなるので、下限は小さく取る。
+    #[test]
+    fn the_stopwatch_counts_the_time_spent_computing() {
+        let wall = std::time::Instant::now();
+        let stopwatch = crate::test_scaling::Stopwatch::start();
+        while wall.elapsed() < Duration::from_millis(50) {
+            std::hint::spin_loop();
+        }
+        let took = stopwatch.elapsed();
+        assert!(took >= Duration::from_millis(1), "{took:?}");
+        // カーネルが値を進める間隔の分だけ、経った時間より長く見えることがある。
+        assert!(
+            took <= wall.elapsed() + Duration::from_millis(10),
+            "{took:?}"
+        );
+    }
+
+    #[test]
+    fn a_clock_that_does_not_advance_is_replaced_by_the_elapsed_time() {
+        use crate::test_scaling::measured;
+        let at = Duration::from_secs(1);
+        let ms = Duration::from_millis;
+        assert_eq!(measured(Some((at, at)), ms(5)), ms(5));
+        assert_eq!(measured(Some((at, at + ms(2))), ms(5)), ms(2));
+        assert_eq!(measured(None, ms(5)), ms(5));
+    }
+
+    #[test]
+    #[should_panic(expected = "測定が短すぎて確かめられない")]
+    fn a_measurement_too_short_to_compare_fails() {
+        crate::test_scaling::assert_not_quadratic("0 秒の処理", 600, |_| Duration::ZERO);
+    }
+
+    #[test]
+    #[should_panic(expected = "測定が短すぎて確かめられない")]
+    fn a_target_too_short_to_compare_fails() {
+        crate::test_scaling::assert_within_factor(
+            "0 秒の処理と物差し",
+            8.0,
+            || Duration::ZERO,
+            || Duration::ZERO,
+        );
+    }
+
+    /// 短い測定だけが空いた時間に収まるマシンでも、線形の処理は通る。
+    #[test]
+    fn a_linear_function_passes_on_a_busy_machine() {
+        let mut machine = busy_machine();
+        crate::test_scaling::assert_not_quadratic(
+            "混んだマシンの線形の処理",
+            20_000,
+            |n| machine(linear(n)),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "2 乗に近い増え方をしている")]
+    fn a_quadratic_function_fails_on_a_busy_machine() {
+        let mut machine = busy_machine();
+        crate::test_scaling::assert_not_quadratic(
+            "混んだマシンの 2 乗の処理",
+            4_000,
+            |n| machine(quadratic(n)),
+        );
+    }
+
+    /// 物差しが短くても、比べる処理と同じ長さにわたって測るので、混み方の違いが比に出ない。
+    #[test]
+    fn a_short_baseline_is_measured_as_long_as_the_target() {
+        let machine = std::cell::RefCell::new(busy_machine());
+        crate::test_scaling::assert_within_factor(
+            "混んだマシンの、8 倍の仕事",
+            10.0,
+            || machine.borrow_mut()(Duration::from_millis(64)),
+            || machine.borrow_mut()(Duration::from_millis(8)),
+        );
+    }
 }
 #[cfg(test)]
 mod html_light_tests;

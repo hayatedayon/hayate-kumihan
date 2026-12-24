@@ -1458,7 +1458,7 @@ mod tests {
         let blur = |radius: usize| {
             let mut image = vec![[0u8, 0, 0, 255]; w * h];
             image[w * h / 2] = [255, 255, 255, 255];
-            let start = std::time::Instant::now();
+            let start = crate::test_scaling::Stopwatch::start();
             box_blur(&mut image, w, h, radius);
             let took = start.elapsed();
             // the picture is opaque, and stays so

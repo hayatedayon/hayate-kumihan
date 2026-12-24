@@ -8642,7 +8642,7 @@ mod tests {
     fn many_empty_at_rules_are_skipped_in_linear_time() {
         crate::test_scaling::assert_not_quadratic("空の at 規則の数", 125_000, |n| {
             let css = format!("{}p {{ color: red; }}", "@a{}".repeat(n));
-            let start = std::time::Instant::now();
+            let start = crate::test_scaling::Stopwatch::start();
             let sheet = StyleSheet::parse(&css);
             let took = start.elapsed();
             let path = vec![elem("body", None), elem("p", None)];

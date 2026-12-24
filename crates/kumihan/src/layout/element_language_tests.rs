@@ -484,7 +484,7 @@ mod single_html {
 }
 
 /// 言語を何度も切り替える章と、長い・壊れた `lang` の章は、言語を持たない同じ形の章と同じ程度の時間で組める。
-/// 時間は機械で揺れるので、上限は大きく取る（言語ごとの作業が字数以上に増えると破れる）。
+/// 言語を持たない章を物差しにして比べる（言語ごとの作業が字数以上に増えると破れる。測り方は `test_scaling.rs`）。
 #[test]
 fn many_language_switches_and_odd_values_stay_cheap() {
     let langs: Vec<String> = (0..300)
@@ -514,15 +514,17 @@ fn many_language_switches_and_odd_values_stay_cheap() {
         s
     };
     let time = |xhtml: &str| {
-        let started = std::time::Instant::now();
+        let started = crate::test_scaling::Stopwatch::start();
         let got = families(xhtml, Os::Unix, "en-US", None);
-        (started.elapsed(), got)
+        let took = started.elapsed();
+        assert!(!got.is_empty());
+        took
     };
-    let (plain, _) = time(&build("data-x"));
-    let (with_lang, got) = time(&build("lang"));
-    assert!(!got.is_empty());
-    assert!(
-        with_lang < plain * 5 + std::time::Duration::from_secs(2),
-        "{with_lang:?} vs {plain:?}"
+    let (plain, with_lang) = (build("data-x"), build("lang"));
+    crate::test_scaling::assert_within_factor(
+        "言語を持つ章と、持たない章",
+        5.0,
+        || time(&with_lang),
+        || time(&plain),
     );
 }
