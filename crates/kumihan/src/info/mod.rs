@@ -2,7 +2,9 @@
 //! metadata, the cover and the like, for a list of many books.
 //!
 //! EPUB and comic zips are read from their central directory and the few
-//! entries that hold those facts. Every other format is opened in full.
+//! entries that hold those facts, MOBI and AZW3 from their header records and
+//! cover, KFX from the index of its container, its metadata and cover. Every
+//! other format is opened in full.
 //!
 //! This module reads books; it must not depend on how they are laid out
 //! (`layout`, `session` and `fonts`). A test checks that.
@@ -11,6 +13,10 @@
 mod comic;
 #[cfg(feature = "epub")]
 mod epub;
+#[cfg(feature = "kfx")]
+mod kfx;
+#[cfg(feature = "mobi")]
+mod mobi;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -87,7 +93,8 @@ impl BookInfo {
     /// [`Book::info`] always knows it. [`open_info`] does not read the
     /// stylesheets of an EPUB, so it says `Some(Vertical)` when the package
     /// document says so and `None` otherwise, never `Some(Horizontal)`: open
-    /// the book to know. A `Some` is what opening the book would say.
+    /// the book to know. A `Some` is what opening the book would say. Of a
+    /// MOBI or AZW3 book it says `None`.
     pub fn writing_mode(&self) -> Option<WritingMode> {
         self.writing_mode
     }
@@ -99,8 +106,8 @@ impl BookInfo {
     ///
     /// [`Book::info`] always knows it. [`open_info`] says `None` where what it
     /// reads does not give the direction: an EPUB whose package document has no
-    /// `page-progression-direction`, and a protected book whose direction cannot
-    /// be read. A `Some` is what
+    /// `page-progression-direction`, a MOBI or AZW3 book whose header has none,
+    /// and a protected book whose direction cannot be read. A `Some` is what
     /// opening the book would say.
     pub fn page_progression(&self) -> Option<PageProgressionDirection> {
         self.page_progression
@@ -117,7 +124,8 @@ impl BookInfo {
 
     /// The number of chapters of the book: the documents of the reading order
     /// of an EPUB, which in a fixed-layout one are its pages, and the pages of
-    /// a comic. `None` for a protected book.
+    /// a comic. `None` for a protected book, and from [`open_info`] for a
+    /// MOBI, AZW3 or KFX book that is read in part.
     pub fn chapter_count(&self) -> Option<usize> {
         self.chapter_count
     }
@@ -235,17 +243,20 @@ fn read_cover<R: Read + Seek>(
 }
 
 /// The bibliographic facts of the book at `path`, without opening it where the
-/// format allows: an EPUB or a comic zip is read in part, every other format is
-/// opened in full. The format is chosen as by [`crate::open`].
+/// format allows: an EPUB, a comic zip, a MOBI or AZW3 file and a KFX file are
+/// read in part, every other format is opened in full, as is a KFX book whose
+/// facts cannot be found from its index (a KFX zip among them). The format is
+/// chosen as by [`crate::open`].
 ///
-/// Only EPUB and comic zips are read in part. The facts of any other format
-/// cost what opening the book costs.
+/// The facts of a format that is opened in full cost what opening the book
+/// costs.
 ///
 /// A protected book is not an error: [`BookInfo::protection`] says so. An
 /// EPUB whose encrypted content is only pictures of a book that is not fixed
 /// layout is not seen to be protected: that would take reading the chapters. A broken
 /// book, an unknown format and a format whose feature is off are the errors
-/// that [`crate::open`] would give.
+/// that [`crate::open`] would give. A book read in part can give facts although
+/// text that was not read is broken and [`crate::open`] fails.
 pub fn open_info(path: impl AsRef<Path>) -> Result<BookInfo> {
     let path = path.as_ref();
     crate::book::guard(|| info_of_path(path, Limits::default()))
@@ -269,6 +280,13 @@ fn info_of_path(path: &Path, limits: Limits) -> Result<BookInfo> {
         Format::Epub => epub::read(file()?, limits),
         #[cfg(feature = "comic")]
         Format::Cbz => comic::read(file()?, path, limits),
+        #[cfg(feature = "mobi")]
+        Format::Mobi => mobi::read(file()?, path, limits),
+        #[cfg(feature = "kfx")]
+        Format::Kfx => match kfx::read(file()?, path, limits)? {
+            Some(info) => Ok(info),
+            None => full(crate::open(path), format, path, limits),
+        },
         #[cfg(feature = "aozora")]
         Format::Zip => match zip_fast(&mut file()?, path, limits)? {
             Some(info) => Ok(info),
@@ -289,7 +307,15 @@ fn info_of_reader<R: Read + Seek>(
         Format::Epub => epub::read(reader, limits),
         #[cfg(feature = "comic")]
         Format::Cbz => comic::read(reader, no_title, limits),
+        #[cfg(feature = "mobi")]
+        Format::Mobi => mobi::read(reader, no_title, limits),
         _ => {
+            #[cfg(feature = "kfx")]
+            if format == Format::Kfx {
+                if let Some(info) = kfx::read(&mut reader, no_title, limits)? {
+                    return Ok(info);
+                }
+            }
             #[cfg(feature = "aozora")]
             if format == Format::Zip {
                 if let Some(info) = zip_fast(&mut reader, no_title, limits)? {

@@ -4,9 +4,10 @@ use std::path::Path;
 use super::*;
 use crate::{open_bytes, ErrorKind};
 
-/// `open_info` says what opening the book says. The one difference is a writing
-/// direction that `open_info` leaves unknown.
-fn assert_same_facts(fast: &BookInfo, opened: &BookInfo, what: &str) {
+/// `open_info` says what opening the book says. The differences are a writing
+/// direction that `open_info` leaves unknown, and the chapters of a MOBI or KFX
+/// book, which only the conversion counts.
+pub(crate) fn assert_same_facts(fast: &BookInfo, opened: &BookInfo, what: &str) {
     let mut fast = fast.clone();
     // What the fast reading does not know is left out; what it says must agree.
     if fast.writing_mode.is_none() {
@@ -14,6 +15,9 @@ fn assert_same_facts(fast: &BookInfo, opened: &BookInfo, what: &str) {
     }
     if fast.page_progression.is_none() {
         fast.page_progression = opened.page_progression;
+    }
+    if matches!(fast.format, Some(Format::Mobi | Format::Kfx)) && fast.chapter_count.is_none() {
+        fast.chapter_count = opened.chapter_count;
     }
     assert_eq!(&fast, opened, "{what}");
 }
@@ -55,6 +59,143 @@ fn the_facts_do_not_depend_on_layout_sessions_or_fonts() {
         seen += 1;
     }
     assert!(seen >= 3);
+}
+
+/// A book of `len` bytes that begins with `head` and is zero after it, which
+/// counts the bytes that are read.
+pub(crate) struct Counting<'a> {
+    head: &'a [u8],
+    len: u64,
+    at: u64,
+    read: &'a mut u64,
+}
+
+impl<'a> Counting<'a> {
+    pub(crate) fn new(head: &'a [u8], len: u64, read: &'a mut u64) -> Self {
+        Self {
+            head,
+            len,
+            at: 0,
+            read,
+        }
+    }
+}
+
+impl Read for Counting<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = (buf.len() as u64).min(self.len.saturating_sub(self.at)) as usize;
+        for (i, out) in buf[..n].iter_mut().enumerate() {
+            let at = self.at as usize + i;
+            *out = self.head.get(at).copied().unwrap_or(0);
+        }
+        self.at += n as u64;
+        *self.read += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for Counting<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let at = match pos {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(n) => self.len.checked_add_signed(n),
+            SeekFrom::Current(n) => self.at.checked_add_signed(n),
+        };
+        self.at = at.ok_or(std::io::ErrorKind::InvalidInput)?;
+        Ok(self.at)
+    }
+}
+
+#[cfg(feature = "mobi")]
+mod mobi {
+    use super::*;
+
+    const SAMPLES: [(&str, &[u8]); 5] = [
+        (
+            "sample.mobi",
+            include_bytes!("../../tests/fixtures/sample.mobi"),
+        ),
+        (
+            "sample.azw3",
+            include_bytes!("../../tests/fixtures/sample.azw3"),
+        ),
+        (
+            "sample-dual.azw3",
+            include_bytes!("../../tests/fixtures/sample-dual.azw3"),
+        ),
+        (
+            "sample-huff.mobi",
+            include_bytes!("../../tests/fixtures/sample-huff.mobi"),
+        ),
+        (
+            "sample-huff-kf8.azw3",
+            include_bytes!("../../tests/fixtures/sample-huff-kf8.azw3"),
+        ),
+    ];
+
+    #[test]
+    fn a_mobi_book_gives_the_facts_of_the_opened_book() {
+        for (name, bytes) in SAMPLES {
+            let info = open_info_reader(Cursor::new(bytes), Format::Mobi).unwrap();
+            let opened = open_bytes(bytes, Format::Mobi).unwrap().info();
+            assert_same_facts(&info, &opened, name);
+            assert_eq!(info.chapter_count(), None, "{name}");
+        }
+    }
+
+    /// The size of a book on disk does not decide how much is read.
+    #[test]
+    fn a_large_mobi_is_not_read_whole() {
+        for (name, bytes) in SAMPLES {
+            let len = 287 * 1024 * 1024;
+            let mut read = 0;
+            let info =
+                open_info_reader(Counting::new(bytes, len, &mut read), Format::Mobi).unwrap();
+            assert!(!info.title().is_empty(), "{name}");
+            // This one's header gives no direction.
+            if name == "sample.mobi" {
+                assert_eq!(info.page_progression(), None, "{name}");
+            }
+            assert!(read < bytes.len() as u64, "{name}: {read}");
+        }
+    }
+
+    #[test]
+    fn an_encrypted_mobi_still_names_itself() {
+        let (_, clear) = SAMPLES[0];
+        let mut bytes = clear.to_vec();
+        let record0 = u32::from_be_bytes(bytes[78..82].try_into().unwrap()) as usize;
+        bytes[record0 + 12..record0 + 14].copy_from_slice(&2u16.to_be_bytes());
+        let info = open_info_reader(Cursor::new(&bytes), Format::Mobi).unwrap();
+        let opened = open_bytes(clear, Format::Mobi).unwrap().info();
+        assert_eq!(info.protection(), Protection::Drm);
+        assert_eq!(info.title(), opened.title());
+        assert_eq!(info.metadata(), opened.metadata());
+        assert_eq!(info.cover(), opened.cover());
+        assert_eq!(info.chapter_count(), None);
+        assert!(open_bytes(&bytes, Format::Mobi).is_err());
+    }
+
+    #[test]
+    fn broken_mobi_headers_are_errors() {
+        let (_, bytes) = SAMPLES[0];
+        // Cut in the header, the record table and the records.
+        for cut in [0, 10, 77, 80, 200] {
+            let cut = &bytes[..cut.min(bytes.len())];
+            assert!(open_info_reader(Cursor::new(cut), Format::Mobi).is_err());
+        }
+        // A record offset past the end of the file.
+        let mut wild = bytes.to_vec();
+        wild[78 + 8..78 + 12].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(open_info_reader(Cursor::new(&wild), Format::Mobi).is_err());
+        // Every header byte of record 0 changed, one at a time: no panic.
+        let record0 = u32::from_be_bytes(bytes[78..82].try_into().unwrap()) as usize;
+        for at in record0..(record0 + 600).min(bytes.len()) {
+            let mut changed = bytes.to_vec();
+            changed[at] ^= 0xFF;
+            let _ = open_info_reader(Cursor::new(&changed), Format::Mobi);
+        }
+    }
 }
 
 #[cfg(all(feature = "epub", feature = "comic"))]
@@ -381,26 +522,6 @@ mod zips {
         }
     }
 
-    /// Counts the bytes read from a book.
-    struct Counting<'a> {
-        inner: Cursor<&'a [u8]>,
-        read: &'a mut u64,
-    }
-
-    impl Read for Counting<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            let n = self.inner.read(buf)?;
-            *self.read += n as u64;
-            Ok(n)
-        }
-    }
-
-    impl Seek for Counting<'_> {
-        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-            self.inner.seek(pos)
-        }
-    }
-
     /// Chapters and pages that are large are not read.
     #[test]
     fn only_the_entries_that_hold_the_facts_are_read() {
@@ -429,10 +550,7 @@ mod zips {
         let comic = stored(&[("p1.png", &cover), ("p2.png", &big), ("p3.png", &big)]);
         for (bytes, format) in [(epub, Format::Epub), (comic, Format::Cbz)] {
             let mut read = 0;
-            let counting = Counting {
-                inner: Cursor::new(&bytes),
-                read: &mut read,
-            };
+            let counting = Counting::new(&bytes, bytes.len() as u64, &mut read);
             open_info_reader(counting, format).unwrap();
             assert!(read < 20_000, "{format:?}: {read} of {}", bytes.len());
         }
