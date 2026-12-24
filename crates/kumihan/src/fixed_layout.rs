@@ -678,6 +678,7 @@ mod tests {
             spine_index: 0,
             idref: None,
             semantic_types: Vec::new(),
+            continued: false,
         }
     }
 

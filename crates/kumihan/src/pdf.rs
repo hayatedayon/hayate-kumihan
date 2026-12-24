@@ -3230,6 +3230,7 @@ fn parse_pdf_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
             spine_index: index,
             idref: None,
             semantic_types: Vec::new(),
+            continued: false,
         });
     }
 

@@ -192,6 +192,7 @@ fn build(
             linear: true,
             spine_index: index,
             idref: Some(format!("aozora-{index}")),
+            continued: index > 0,
             ..Default::default()
         })
         .collect();

@@ -9,6 +9,7 @@ fn chapter(body: &str, linear: bool) -> Chapter {
         spine_index: 0,
         idref: None,
         semantic_types: Default::default(),
+        continued: false,
     }
 }
 

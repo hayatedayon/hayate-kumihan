@@ -71,11 +71,14 @@ fn fb2_book(xml: &str, title_hint: &str) -> Book {
         } else {
             format!("<h2>{}</h2>", escape_html(sec_title.trim()))
         };
-        chapters.push(chapter(
+        let mut part = chapter(
             &format!("section{index}.xhtml"),
             wrap_xhtml(sec_title.trim(), &format!("{heading}{html}")),
             index,
-        ));
+        );
+        // 1 つの文書を節で分けている。
+        part.continued = index > 0;
+        chapters.push(part);
         if !sec_title.trim().is_empty() {
             toc.push(TocEntry {
                 label: sec_title.trim().to_string(),

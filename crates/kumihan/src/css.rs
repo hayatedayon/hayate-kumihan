@@ -17,6 +17,7 @@
 use crate::color::Color;
 use crate::display::{ClipCoord, ClipPath, FilterFn, Gradient, GradientKind, Shadow};
 use crate::html::ElemRef;
+use crate::PageSide;
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -966,10 +967,14 @@ impl GridAutoFlow {
 /// `break-before`・`break-after` が求める、次のページの左右。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageParity {
-    /// 右ページ（奇数ページ）。
+    /// 表のページ（左から右へ進む本では右、右から左へ進む本では左）。
     Recto,
-    /// 左ページ（偶数ページ）。
+    /// 裏のページ。
     Verso,
+    /// 左のページ。
+    Left,
+    /// 右のページ。
+    Right,
 }
 
 /// `mix-blend-mode`・`background-blend-mode` の値（`normal` は持たず、`None` にする）。
@@ -2410,17 +2415,31 @@ impl StyleSheet {
         Some(probe)
     }
 
-    /// `@page` margins (top, right, bottom, left) in px from
-    /// the plain `@page` rule, when declared. A percentage is of
-    /// the page's width on the left and right and of its height
-    /// on the top and bottom, whatever the writing mode.
+    /// 無名の `@page` の余白（上・右・下・左）。書いていない辺は `None`。
     pub fn page_margins(&self, ctx: &ResolveContext) -> [Option<f32>; 4] {
+        self.page_margins_for(ctx, &PageContext::default())
+    }
+
+    /// 1 ページに当たる `@page` の規則を重ねた余白（上・右・下・左）。
+    ///
+    /// 詳しさの順は `名前:擬似` > `名前` > `:first` > `:left`・`:right` > 無名で、同じ詳しさなら
+    /// 後の規則が勝つ。解けない値は、その辺を書かなかったものとして扱う。
+    pub(crate) fn page_margins_for(
+        &self,
+        ctx: &ResolveContext,
+        page: &PageContext<'_>,
+    ) -> [Option<f32>; 4] {
+        let mut matched: Vec<((u8, u8, u8), &PageRule)> = self
+            .page_rules
+            .iter()
+            .filter_map(|rule| Some((page_specificity(rule.selector.as_deref(), page)?, rule)))
+            .collect();
+        // 安定な並べ替えなので、同じ詳しさの規則は書いた順のまま残る。
+        matched.sort_by_key(|(specificity, _)| *specificity);
         let mut out = [None; 4];
-        let Some(rule) = self.page_rules.iter().find(|r| r.selector.is_none()) else {
-            return out;
-        };
-        for (i, value) in rule.margin.iter().enumerate() {
-            if let Some(v) = value {
+        for (_, rule) in matched {
+            for (i, value) in rule.margin.iter().enumerate() {
+                let Some(v) = value else { continue };
                 let pct_base = if i % 2 == 0 {
                     ctx.page_height
                 } else {
@@ -3956,11 +3975,7 @@ fn apply_positioning_declaration(
                 v.as_str(),
                 "always" | "page" | "left" | "right" | "recto" | "verso"
             );
-            style.break_before_parity = match v.as_str() {
-                "left" | "verso" => Some(PageParity::Verso),
-                "right" | "recto" => Some(PageParity::Recto),
-                _ => None,
-            };
+            style.break_before_parity = page_parity(&v);
             style.break_before_column = v == "column";
         }
         "page-break-after" | "break-after" => {
@@ -3969,11 +3984,7 @@ fn apply_positioning_declaration(
                 v.as_str(),
                 "always" | "page" | "left" | "right" | "recto" | "verso"
             );
-            style.break_after_parity = match v.as_str() {
-                "left" | "verso" => Some(PageParity::Verso),
-                "right" | "recto" => Some(PageParity::Recto),
-                _ => None,
-            };
+            style.break_after_parity = page_parity(&v);
             style.break_after_column = v == "column";
             style.break_after_avoid = matches!(v.as_str(), "avoid" | "avoid-page");
         }
@@ -7517,6 +7528,66 @@ fn parse_counter_style(body: &str) -> CounterStyle {
     style
 }
 
+/// `@page` の規則を選ぶための、1 ページの性質。
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PageContext<'a> {
+    /// 使うページの名前（`page` プロパティの値）。
+    pub name: Option<&'a str>,
+    /// 文書の 1 ページ目。
+    pub first: bool,
+    /// ページの左右。分からなければ `None`（`:left`・`:right` はどれも当たらない）。
+    pub side: Option<PageSide>,
+}
+
+/// `break-before`・`break-after` の値が求めるページ。
+fn page_parity(v: &str) -> Option<PageParity> {
+    match v {
+        "left" => Some(PageParity::Left),
+        "right" => Some(PageParity::Right),
+        "recto" => Some(PageParity::Recto),
+        "verso" => Some(PageParity::Verso),
+        _ => None,
+    }
+}
+
+/// `selector`（`,` で区切った並び）のうち `page` に当たるものの、いちばん高い詳しさ。
+/// どれも当たらなければ `None`。知らない擬似クラスを含む並びは、CSS と同じに全体を捨てる。
+fn page_specificity(selector: Option<&str>, page: &PageContext<'_>) -> Option<(u8, u8, u8)> {
+    let Some(list) = selector else {
+        return Some((0, 0, 0));
+    };
+    let mut best = None;
+    for part in list.split(',') {
+        let mut pieces = part.trim().split(':');
+        let name = pieces.next().unwrap_or("");
+        if name.contains(char::is_whitespace) {
+            return None;
+        }
+        let mut matches = name.is_empty() || page.name == Some(name);
+        let mut specificity = (u8::from(!name.is_empty()), 0u8, 0u8);
+        for pseudo in pieces {
+            let (hit, first_like) = match pseudo.to_ascii_lowercase().as_str() {
+                "first" => (page.first, true),
+                // 空きページは区間の規則のままにするので、当たらない。
+                "blank" => (false, true),
+                "left" => (page.side == Some(PageSide::Left), false),
+                "right" => (page.side == Some(PageSide::Right), false),
+                _ => return None,
+            };
+            matches &= hit;
+            if first_like {
+                specificity.1 = specificity.1.saturating_add(1);
+            } else {
+                specificity.2 = specificity.2.saturating_add(1);
+            }
+        }
+        if matches {
+            best = best.max(Some(specificity));
+        }
+    }
+    best
+}
+
 fn parse_page_rule(selector: Option<String>, body: &str) -> PageRule {
     let mut rule = PageRule {
         selector,
@@ -9365,7 +9436,7 @@ mod tests {
     fn break_before_asks_for_a_page_side() {
         assert_eq!(
             style_with("break-before: left;").break_before_parity,
-            Some(PageParity::Verso)
+            Some(PageParity::Left)
         );
         assert_eq!(
             style_with("page-break-after: recto;").break_after_parity,

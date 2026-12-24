@@ -142,6 +142,8 @@ pub struct Chapter {
     /// (deduplicated, document order): `chapter`, `footnote`,
     /// `cover`, `toc`, ... Empty when none are declared.
     pub semantic_types: Vec<String>,
+    /// このライブラリが 1 つの文書を複数の章に分けたときの、2 つ目より後の章。
+    pub(crate) continued: bool,
 }
 
 /// Spine `page-progression-direction`: which way pages turn.
@@ -811,6 +813,11 @@ impl<'a> ChapterRef<'a> {
 
     pub(crate) fn href(self) -> &'a str {
         &self.chapter().href
+    }
+
+    /// 章が文書の初めから始まるか。
+    pub(crate) fn starts_document(self) -> bool {
+        !self.chapter().continued
     }
 
     pub(crate) fn linear(self) -> bool {

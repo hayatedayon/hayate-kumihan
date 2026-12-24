@@ -1171,7 +1171,9 @@ impl BookSession {
         };
         let (screen, sheet) = layout::screen_geometry(&self.book, settings, vertical, shared);
         if mode == ScrollMode::Stacked {
-            let shared = &layout::RunShared::for_call(cancel).with_stylesheet(sheet);
+            let shared = &layout::RunShared::for_call(cancel)
+                .with_stylesheet(sheet)
+                .continuous();
             let chapter = self.layout_chapter_unguarded(chapter_index, settings, shared)?;
             return Ok(LaidPage {
                 page: merge_scroll_pages(

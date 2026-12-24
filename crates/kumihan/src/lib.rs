@@ -609,6 +609,17 @@ impl GenericFamily {
     ];
 }
 
+/// The side of a page in a two-page view
+/// ([`LayoutSettings::first_page_side`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PageSide {
+    /// The left page.
+    Left,
+    /// The right page.
+    Right,
+}
+
 /// Layout parameters.
 ///
 /// A length is in page units, and one page unit is one CSS pixel: a font size
@@ -657,6 +668,31 @@ impl GenericFamily {
 /// page, not against the long strip it sets the text on, and leaves the same
 /// margins at its ends.
 ///
+/// # Named pages and page pseudo-classes
+///
+/// The `page` property names the pages of a box. Where the name changes, a new
+/// page starts, and `@page name` gives its margins. The name is not read inside
+/// a table, a multi-column, flex or grid box, a float or a positioned box.
+///
+/// `@page :first` is the first page of a chapter document; a chapter that is a
+/// later part of a document this library split into several has no first page.
+/// `:left` and `:right` are read only with
+/// [`first_page_side`](LayoutSettings::first_page_side), and `:blank` is not
+/// read. Rules that match the same page combine side by side, the more
+/// specific one winning: `name:first`, `name`, `:first`, `:left` and `:right`,
+/// then `@page`.
+///
+/// A line keeps one length through the pages of one name, so that a paragraph
+/// can continue onto the next page. With
+/// [`first_page_side`](LayoutSettings::first_page_side), that length fits the
+/// narrower of the left and the right page. A multi-column, flex or grid box
+/// that goes on over pages of different heights (widths, in vertical writing)
+/// is divided by the smallest of them. A `:first`, `:left` or `:right` rule sets
+/// the margins across the lines as written; along the lines it only moves where
+/// they start, and never so far that the margin at their end becomes smaller
+/// than both the rule and the pages of the same name ask for. A scroll and the
+/// text pages of a fixed layout read only the plain `@page`.
+///
 /// The margins only shrink the area the text is set in. The page box stays
 /// `page_width` x `page_height`: a book's `vh` and `vw` and backgrounds that
 /// cover the page refer to it, whatever the margins are.
@@ -669,8 +705,8 @@ impl GenericFamily {
 /// [`Page::translate`](display::Page::translate), which moves the items
 /// (page number boxes included), the links and the content rectangle but not
 /// the page's background. A side field replaces the book's `@page` margin of
-/// that side, and the `:left` and `:right` page rules are not read. To know
-/// the margins a page was set with, read
+/// that side on every page, including what the book's `:left` and `:right`
+/// rules give it. To know the margins a page was set with, read
 /// [`Page::content_rect`](display::Page::content_rect):
 ///
 /// ```
@@ -706,6 +742,18 @@ pub struct LayoutSettings {
     pub margin_bottom: Option<f32>,
     /// Left margin override.
     pub margin_left: Option<f32>,
+    /// The side of the first page of every chapter, for an application that
+    /// shows two pages side by side. With `None`, the default, the `:left` and
+    /// `:right` page rules of the book are not read. With `Some`, the pages of
+    /// a chapter alternate from that side, `:left` and `:right` apply, and
+    /// `break-before` and `break-after` with `left`, `right`, `recto` or
+    /// `verso` leave a blank page where the next page is on the other side.
+    ///
+    /// Layout does not know the pages of the earlier chapters, so it takes
+    /// every chapter to start on this side; a chapter whose first block asks for
+    /// the other side begins with a blank page. A scroll and the text pages of a
+    /// fixed layout ignore this field and add no blank pages.
+    pub first_page_side: Option<PageSide>,
     /// Cap on line length (inline axis) in px. When the text
     /// area is longer, the excess is added evenly to both
     /// inline-axis margins, centring the text block.
@@ -1084,6 +1132,7 @@ impl Default for LayoutSettings {
             margin_right: None,
             margin_bottom: None,
             margin_left: None,
+            first_page_side: None,
             max_line_length: None,
             font_size: 21.0,
             font_family: "serif".to_string(),
@@ -1173,6 +1222,7 @@ impl LayoutSettings {
             margin_right,
             margin_bottom,
             margin_left,
+            first_page_side: _,
             max_line_length,
             font_size,
             font_family,
