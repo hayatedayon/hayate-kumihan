@@ -116,8 +116,28 @@ fn a_less_than_that_starts_no_tag_is_text() {
         ("<p>前</p><p>a < b", "前\na < b"),
         ("<p>a<", "a<"),
         ("<p>a < b <c", "a < b "),
-        // `<` を含まなければ、最後のタグの後ろの字は本文にしない。
-        ("<p>abc", ""),
+    ] {
+        let book = Book::from_html("<p>x</p>", "c.xhtml").unwrap();
+        let mut chapter = book.chapters[0].clone();
+        chapter.xhtml = xhtml.into();
+        assert_eq!(chapter_plain_text(&chapter), expected, "{xhtml:?}");
+    }
+}
+
+#[test]
+fn text_after_the_last_tag_is_read_while_the_root_is_open() {
+    for (xhtml, expected) in [
+        ("hello", "hello"),
+        ("<p>abc", "abc"),
+        ("hello <b>w</b> tail", "hello w tail"),
+        ("<div><div>a</div>tail", "a\ntail"),
+        ("<html><body><p>a</p>後", "a\n後"),
+        ("<html><body><pre>\nabc", "abc"),
+        // `html` が閉じた後ろの字と、空白だけの後ろは、本文にしない。
+        ("<html><body><p>x</p></body></html>junk", "x"),
+        ("<p>x</p>junk", "x\njunk"),
+        ("<br/>junk", "\njunk"),
+        ("<html><body><p>a</p>\n  ", "a"),
     ] {
         let book = Book::from_html("<p>x</p>", "c.xhtml").unwrap();
         let mut chapter = book.chapters[0].clone();

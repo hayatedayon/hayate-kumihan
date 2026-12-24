@@ -74,7 +74,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | epub:type意味情報 | 対応済み | 章・要素・目次に保持 |
 | epub:switch / epub:case / epub:default | 対応済み | 対応名前空間（XHTML/SVG/MathML/EPUB ops）の最初のcase、無ければdefaultを選択 |
 | epub:trigger、template | 対応済み | 対話・スクリプト前提のため内容を表示しない（本文の流れを汚さない） |
-| 章ごとのCSS（link/style） | 対応済み | 章宣言のシートを文書順に適用。内部`@import`を展開（循環・深さ・容量上限付き、外部URLは取得しない）。行ピッチ等の本全体設定は本全体CSS基準 |
+| 章ごとのCSS（link/style） | 対応済み | 章宣言のシートを文書順に適用。`media`を評価し、`type`がCSSでない指定は読まない。コメント、`template`、選ばれない`epub:switch`の枝の中の指定と、`<?xml-stylesheet?>`の処理命令も読まない。内部`@import`を展開（循環・深さ・容量上限付き、外部URLは取得しない）。行ピッチ等の本全体設定は本全体CSS基準 |
 | DAISY DTBook / OEB | 対応済み | level/sidebar/note等 |
 
 ## CSS
