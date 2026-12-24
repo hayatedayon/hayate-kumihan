@@ -321,7 +321,10 @@ mod zips {
         for (what, options) in [chapters.clone(), image_bytes] {
             over(options.open_bytes(&comic, Format::Cbz), what);
         }
-        over(chapter_bytes.1.open_bytes(html, Format::Html), "html");
+        // HTML needs its feature; an EPUB, above, holds this limit without it.
+        if cfg!(feature = "web") {
+            over(chapter_bytes.1.open_bytes(html, Format::Html), "html");
+        }
         over(
             chapters
                 .1
