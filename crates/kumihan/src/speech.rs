@@ -1298,38 +1298,51 @@ mod tests {
         }
     }
 
-    /// Runs `work` and fails when it takes far longer than a linear pass
-    /// would. The sizes of the callers are chosen so that a pass that is
-    /// quadratic in them takes tens of seconds even in a release build,
-    /// while a linear one takes well under a second in a debug build; the
-    /// bound is loose so that a slow machine does not trip it.
-    fn in_linear_time<T>(work: impl FnOnce() -> T) -> T {
-        let begin = std::time::Instant::now();
-        let out = work();
-        assert!(
-            begin.elapsed() < std::time::Duration::from_secs(5),
-            "took {:?}",
-            begin.elapsed()
-        );
-        out
+    /// Fails when the time of `work` grows like the square of the size of
+    /// its input. `input` builds an input of the given size, which `work`
+    /// reads; `largest` is the size of the larger of the two inputs timed,
+    /// and each timing runs `work` `times` times so that it is long enough
+    /// to compare.
+    fn in_linear_time<I>(
+        label: &str,
+        largest: usize,
+        times: usize,
+        input: impl Fn(usize) -> I,
+        mut work: impl FnMut(&I, usize),
+    ) {
+        use crate::test_scaling::{assert_not_quadratic, repeat_timed, Stopwatch, SIZE_FACTOR};
+        assert_not_quadratic(label, largest / SIZE_FACTOR, |n| {
+            let input = input(n);
+            repeat_timed(times, || {
+                let begin = Stopwatch::start();
+                work(&input, n);
+                begin.elapsed()
+            })
+        });
     }
 
     #[test]
     fn a_long_run_of_closing_brackets_is_split_in_linear_time() {
-        let n = 200_000;
-        for text in [
-            "」".repeat(n),
-            format!("あ。{}", "」".repeat(n)),
-            format!("「「は。{}い", "』".repeat(n)),
-            format!("{}い。{}う。", "「".repeat(n), "」".repeat(n)),
-            format!("{}い。", "（".repeat(n)),
-            format!("{}\n{}", "「は。".repeat(n / 3), "」".repeat(n)),
-        ] {
-            let chars: Vec<char> = text.chars().collect();
-            let spans = in_linear_time(|| spans_of(&chars, 120));
-            for &(a, b) in &spans {
-                assert!(a < b && b <= chars.len());
-            }
+        let shapes: [fn(usize) -> String; 6] = [
+            |n| "」".repeat(n),
+            |n| format!("あ。{}", "」".repeat(n)),
+            |n| format!("「「は。{}い", "』".repeat(n)),
+            |n| format!("{}い。{}う。", "「".repeat(n), "」".repeat(n)),
+            |n| format!("{}い。", "（".repeat(n)),
+            |n| format!("{}\n{}", "「は。".repeat(n / 3), "」".repeat(n)),
+        ];
+        for (at, shape) in shapes.into_iter().enumerate() {
+            in_linear_time(
+                &format!("closing brackets {at}"),
+                200_000,
+                8,
+                |n| shape(n).chars().collect::<Vec<char>>(),
+                |chars, _| {
+                    for (a, b) in spans_of(chars, 120) {
+                        assert!(a < b && b <= chars.len());
+                    }
+                },
+            );
         }
         // 17 levels deep and more still close at the outermost bracket.
         let deep = format!("{}はい。{}と言う。", "「".repeat(40), "」".repeat(40));
@@ -1348,36 +1361,53 @@ mod tests {
         // mark used to be looked for again from the end of the last
         // sentence.
         // The first is the shape that took the longest: half a million blanks
-        // and half a million paragraphs of a mark (a quadratic pass over
-        // them takes several times the bound even in a release build).
-        let n = 500_000;
-        let spaces = "　".repeat(n);
-        let big = format!("あ。{spaces}{}", "\n＊".repeat(n));
-        let n = 100_000;
-        let spaces = "　".repeat(n);
-        for text in [
-            big,
-            format!("あ。{spaces}{}", "\n＊\n".repeat(n / 2)),
-            format!("あ。{spaces}{}", "＊\n".repeat(n)),
-            format!("{spaces}{}", "＊　".repeat(n)),
-            format!("あ。{}", "＊".repeat(n)),
-        ] {
-            let chars: Vec<char> = text.chars().collect();
-            let spans = in_linear_time(|| spans_of(&chars, 120));
-            assert!(!spans.is_empty());
-            for &(a, b) in &spans {
-                assert!(a < b && b <= chars.len());
-            }
+        // and half a million paragraphs of a mark.
+        type Shape = (usize, fn(usize, String) -> String);
+        let shapes: [Shape; 5] = [
+            (500_000, |n, spaces| {
+                format!("あ。{spaces}{}", "\n＊".repeat(n))
+            }),
+            (100_000, |n, spaces| {
+                format!("あ。{spaces}{}", "\n＊\n".repeat(n / 2))
+            }),
+            (100_000, |n, spaces| {
+                format!("あ。{spaces}{}", "＊\n".repeat(n))
+            }),
+            (100_000, |n, spaces| format!("{spaces}{}", "＊　".repeat(n))),
+            (100_000, |n, _| format!("あ。{}", "＊".repeat(n))),
+        ];
+        for (at, (largest, shape)) in shapes.into_iter().enumerate() {
+            in_linear_time(
+                &format!("marks after blanks {at}"),
+                largest,
+                4,
+                |n| shape(n, "　".repeat(n)).chars().collect::<Vec<char>>(),
+                |chars, _| {
+                    let spans = spans_of(chars, 120);
+                    assert!(!spans.is_empty());
+                    for &(a, b) in &spans {
+                        assert!(a < b && b <= chars.len());
+                    }
+                },
+            );
         }
         // The same shape through the public function, with `<br/>`.
-        let html = format!(
-            "<p>あ。{}{}</p>",
-            "&#160;".repeat(10_000),
-            "<br/>＊".repeat(10_000)
+        in_linear_time(
+            "marks on lines of their own",
+            10_000,
+            4,
+            |n| {
+                book_of(&format!(
+                    "<p>あ。{}{}</p>",
+                    "&#160;".repeat(n),
+                    "<br/>＊".repeat(n)
+                ))
+            },
+            |book, n| {
+                let segments = speech_segments(book, 0, &SpeechOptions::default());
+                assert_eq!(segments.len(), n + 1);
+            },
         );
-        let book = book_of(&html);
-        let segments = in_linear_time(|| speech_segments(&book, 0, &SpeechOptions::default()));
-        assert_eq!(segments.len(), 10_001);
     }
 
     #[test]
@@ -1385,35 +1415,55 @@ mod tests {
         // The step from the parsed text to the sentences, with the readings
         // handed in, so that the time of parsing the HTML is not in the bound
         // and a search for readings that starts over for each sentence is.
-        let n = 200_000;
-        let chars: Vec<char> = "漢字。".repeat(n).chars().collect();
-        let readings: Vec<(usize, usize, String)> = (0..n)
-            .map(|i| (i * 3, i * 3 + 2, "かんじ".to_string()))
-            .collect();
-        let (sentences, truncated) = in_linear_time(|| spoken_in(&chars, readings, None, n));
-        assert!(!truncated);
-        assert_eq!(sentences.len(), n);
-        assert!(sentences.iter().all(|s| s == "かんじ。"));
+        let input = |n: usize| {
+            let chars: Vec<char> = "漢字。".repeat(n).chars().collect();
+            let readings: Vec<(usize, usize, String)> = (0..n)
+                .map(|i| (i * 3, i * 3 + 2, "かんじ".to_string()))
+                .collect();
+            (chars, readings)
+        };
+        in_linear_time("readings", 200_000, 1, input, |(chars, readings), n| {
+            let (sentences, truncated) = spoken_in(chars, readings.clone(), None, n);
+            assert!(!truncated);
+            assert_eq!(sentences.len(), n);
+            assert!(sentences.iter().all(|s| s == "かんじ。"));
+        });
         // Reading only from the middle of the chapter finds the readings there.
-        let readings: Vec<(usize, usize, String)> = (0..n)
-            .map(|i| (i * 3, i * 3 + 2, "かんじ".to_string()))
-            .collect();
-        let from = Some(3 * (n - 5));
-        let (tail, _) = in_linear_time(|| spoken_in(&chars, readings, from, n));
-        assert_eq!(tail.len(), 5);
-        assert!(tail.iter().all(|s| s == "かんじ。"));
+        in_linear_time(
+            "readings from the end",
+            200_000,
+            1,
+            input,
+            |(chars, readings), n| {
+                let from = Some(3 * (n - 5));
+                let (tail, _) = spoken_in(chars, readings.clone(), from, n);
+                assert_eq!(tail.len(), 5);
+                assert!(tail.iter().all(|s| s == "かんじ。"));
+            },
+        );
     }
 
     #[test]
     fn speech_segments_reads_many_sentences_with_ruby() {
         // Through the public function, which also parses the HTML; the
         // growth of the work itself is in the test above.
-        let n = 10_000;
-        let html = format!("<p>{}</p>", "<ruby>漢<rt>かん</rt></ruby>字。".repeat(n));
-        let book = book_of(&html);
-        let segments = in_linear_time(|| speech_segments(&book, 0, &SpeechOptions::default()));
-        assert_eq!(segments.len(), n);
-        assert!(segments.iter().all(|s| s.spoken == "かん字。"));
+        in_linear_time(
+            "sentences with ruby",
+            // 小さいと、大きさによらない手間の割合が大きく、線形でも比が 4 に届かない。
+            40_000,
+            1,
+            |n| {
+                book_of(&format!(
+                    "<p>{}</p>",
+                    "<ruby>漢<rt>かん</rt></ruby>字。".repeat(n)
+                ))
+            },
+            |book, n| {
+                let segments = speech_segments(book, 0, &SpeechOptions::default());
+                assert_eq!(segments.len(), n);
+                assert!(segments.iter().all(|s| s.spoken == "かん字。"));
+            },
+        );
         let ssml = chapter_ssml(
             &book_of(&format!(
                 "<p>{}</p>",

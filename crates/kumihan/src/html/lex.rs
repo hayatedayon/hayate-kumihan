@@ -49,6 +49,12 @@ fn scanned(_bytes: usize) {
     SCANNED.with(|c| c.set(c.get() + _bytes));
 }
 
+/// この呼び出しまでに読んだ量を返して、0 に戻す（テストだけ）。
+#[cfg(test)]
+pub(crate) fn take_scanned() -> usize {
+    SCANNED.with(|c| c.replace(0))
+}
+
 /// 要素のタグの終わりの探し方。
 ///
 /// 属性の `=` の後の引用符の中の `>` は、タグの終わりにしない。引用符の中に `<` があるときは、

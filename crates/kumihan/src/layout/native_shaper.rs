@@ -2222,22 +2222,21 @@ mod tests {
     #[test]
     fn a_long_word_that_falls_to_the_next_face_is_shaped_in_time_for_its_length() {
         let (mut fs, _) = crate::test_faces::font_system("ja");
-        let text = "\u{628}".repeat(40_000);
-        let started = std::time::Instant::now();
-        let glyphs = super::NativeShaper::new(usize::MAX).shape_line(
-            &mut fs,
-            &text,
-            &spec_for("DejaVu Sans"),
-            &ShapeLevels::Detect,
-        );
-        let elapsed = started.elapsed();
-        assert!(glyphs.len() >= 40_000, "{}", glyphs.len());
-        // 字形はアラビア文字の面から出る（指定の面には無い）。
-        assert!(glyphs.iter().all(|g| g.glyph_id != 0));
-        assert!(
-            elapsed < std::time::Duration::from_secs(10),
-            "{elapsed:?} for 40,000 characters"
-        );
+        crate::test_scaling::assert_not_quadratic("次の面で組む長い語", 5_000, |n| {
+            let text = "\u{628}".repeat(n);
+            let started = crate::test_scaling::Stopwatch::start();
+            let glyphs = super::NativeShaper::new(usize::MAX).shape_line(
+                &mut fs,
+                &text,
+                &spec_for("DejaVu Sans"),
+                &ShapeLevels::Detect,
+            );
+            let took = started.elapsed();
+            assert!(glyphs.len() >= n, "{}", glyphs.len());
+            // 字形はアラビア文字の面から出る（指定の面には無い）。
+            assert!(glyphs.iter().all(|g| g.glyph_id != 0));
+            took
+        });
     }
 
     /// 約物 2 つの間の切れ目を調べる整形も、字形が多すぎる面は「合字にならない」ものとして切り、章の

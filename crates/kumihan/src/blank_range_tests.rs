@@ -318,34 +318,38 @@ fn blank_paragraphs_and_rules_leave_every_text_range_as_it_is_without_them() {
     }
 }
 
-/// 空白だけの行内が大量に並ぶ段落でも、時間が行内の数に比例すること。
-fn assert_linear_in_blank_inlines(label: &str, n: usize, work: impl Fn(Book)) {
-    crate::test_scaling::assert_not_quadratic(label, n, |n| {
-        let inlines = "<a href=\"#t\">\u{3000}</a><b>\u{3000}</b>".repeat(n / 2);
-        let book = book(&format!("<p>{inlines}</p><p>x</p>"), false, "");
-        let start = std::time::Instant::now();
-        work(book);
-        start.elapsed()
-    });
+/// 空白だけの行内が大量に並ぶ段落でも、段落の種類を行内ごとに決め直さないこと。
+/// 決め直すと行内の数の 2 乗になる。時間でなく、判定に渡した行内の数で確かめる。
+fn assert_blank_check_is_not_repeated(label: &str, work: impl Fn(Book)) {
+    const N: usize = 2_000;
+    let inlines = "<a href=\"#t\">\u{3000}</a><b>\u{3000}</b>".repeat(N / 2);
+    let book = book(&format!("<p>{inlines}</p><p>x</p>"), false, "");
+    crate::html::BLANK_CHECKED.with(|c| c.set(0));
+    work(book);
+    let checked = crate::html::BLANK_CHECKED.with(std::cell::Cell::get);
+    assert!(
+        (N..=N * 20).contains(&checked),
+        "{label}: {checked} for {N} inlines"
+    );
 }
 
 #[test]
-fn a_long_blank_paragraph_is_read_for_accessibility_in_linear_time() {
-    assert_linear_in_blank_inlines("accessibility_tree", 4_000, |book| {
+fn a_long_blank_paragraph_is_checked_once_for_accessibility() {
+    assert_blank_check_is_not_repeated("accessibility_tree", |book| {
         accessibility_tree(&book, 0);
     });
 }
 
 #[test]
-fn a_long_blank_paragraph_is_listed_and_laid_out_in_linear_time() {
-    assert_linear_in_blank_inlines("book_links", 8_000, |book| {
+fn a_long_blank_paragraph_is_checked_a_few_times_when_listed_and_laid_out() {
+    assert_blank_check_is_not_repeated("book_links", |book| {
         crate::contents::book_links(&book);
     });
-    assert_linear_in_blank_inlines("layout", 2_000, |book| {
+    assert_blank_check_is_not_repeated("layout", |book| {
         Engine::new()
             .session(book)
             .unwrap()
-            .layout(&LayoutSettings::default())
+            .layout_chapter(0, &LayoutSettings::default())
             .unwrap();
     });
 }
