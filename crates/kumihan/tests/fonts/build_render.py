@@ -60,14 +60,18 @@
                           the reader has to look at 40 x 2000 elements to know it. Made to test that the number
                           of elements seen for one glyph is bounded; no book needs it.
 
+  HayateTestNotdef.ttf    U+0041 alone, and a `liga` rule of the script `hani` that turns two missing
+                          glyphs into the glyph of "A". Made to test that leaving out the shaping of
+                          a font without the characters of a word does not change what is drawn.
+
 All are cut from HayateTestSerif.ttf, so they carry the same license (OFL.txt); only
 the family name, the glyph set and the tables below differ.
 
 The fonts are written to a temporary folder first and moved to the output folder at the end.
 A font that is already in the output folder is never overwritten: the script stops before it
 builds anything. Name the fonts to build (color, variable, bitmap, cbdt, hinted, bitmap-dupe,
-cbdt-ihdr, cbdt-depth, cbdt-index, bitmap-png, bitmap-big, cbdt-wide, cff, collection, bomb, bomb-variable, bomb-small, bang, ivs, indic) to
-build only those; without names it builds all twenty.
+cbdt-ihdr, cbdt-depth, cbdt-index, bitmap-png, bitmap-big, cbdt-wide, cff, collection, bomb, bomb-variable, bomb-small, bang, ivs, indic, notdef)
+to build only those; without names it builds all twenty-one.
 
 fontTools 4.61.1 built the fonts in the repository (a rebuild does not give the same bytes:
 fontTools writes the time into `head`; the tests compare pixels, not bytes).
@@ -75,7 +79,7 @@ fontTools writes the time into `head`; the tests compare pixels, not bytes).
 Usage (needs fontTools):
   python3 -I build_render.py HayateTestSerif.ttf OUTDIR [color] [variable] [bitmap] [cbdt] [hinted]
                           [bitmap-dupe] [cbdt-ihdr] [cbdt-depth] [cbdt-index] [bitmap-png]
-                          [bitmap-big] [cbdt-wide] [cff] [collection] [bomb] [bomb-variable] [bomb-small] [bang] [ivs] [indic]
+                          [bitmap-big] [cbdt-wide] [cff] [collection] [bomb] [bomb-variable] [bomb-small] [bang] [ivs] [indic] [notdef]
 """
 import copy
 import os
@@ -117,6 +121,7 @@ NAMES = {
     "bang": "HayateTestBang.ttf",
     "ivs": "HayateTestIvs.ttf",
     "indic": "HayateTestIndic.ttf",
+    "notdef": "HayateTestNotdef.ttf",
 }
 wanted = sys.argv[3:] or list(NAMES)
 for name in wanted:
@@ -706,6 +711,24 @@ def bang():
     font.save(os.path.join(outdir, "HayateTestBang.ttf"))
 
 
+def notdef_rules():
+    """U+0041 alone, and a `liga` rule of the script `hani` that turns two missing glyphs (`.notdef`)
+    into the glyph of "A".
+
+    Every other character is missing from this font, and how such a run is shaped depends on the script
+    the shaper picks for it. Made to test that leaving out the shaping of a font without the
+    characters of a word does not change what is drawn."""
+    from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
+
+    font = cut("A")
+    glyph = font.getBestCmap()[0x41]
+    fea = "languagesystem DFLT dflt;\nlanguagesystem latn dflt;\nlanguagesystem hani dflt;\n"
+    fea += "feature liga {\n script hani;\n sub .notdef .notdef by %s;\n} liga;\n" % glyph
+    addOpenTypeFeaturesFromString(font, fea)
+    rename(font, "HayateTestNotdef")
+    font.save(os.path.join(outdir, "HayateTestNotdef.ttf"))
+
+
 def bomb_variable():
     """The same font as `bomb`, with a `wght` axis (100 to 900) and no variation data. A request for
     a different weight makes a different face of the same font, so a test can check that what is
@@ -822,6 +845,7 @@ BUILDERS = {
     "bang": bang,
     "ivs": ivs,
     "indic": indic,
+    "notdef": notdef_rules,
 }
 try:
     for name in wanted:
