@@ -200,6 +200,19 @@ impl<'a> ElemChain<'a> {
             .collect()
     }
 
+    /// 末尾から根へ向かって、`f` が真になる最初の要素の行の番号。
+    pub(crate) fn nearest(&self, mut f: impl FnMut(&ElemRef) -> bool) -> Option<ElemId> {
+        let mut id = Some(self.leaf);
+        while let Some(i) = id {
+            let row = &self.table.rows[i.index()];
+            if f(&row.elem) {
+                return Some(i);
+            }
+            id = row.parent();
+        }
+        None
+    }
+
     pub(crate) fn any(&self, mut f: impl FnMut(&ElemRef) -> bool) -> bool {
         let mut id = Some(self.leaf);
         while let Some(i) = id {

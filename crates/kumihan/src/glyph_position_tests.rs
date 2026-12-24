@@ -1,0 +1,558 @@
+//! 組んだ字の位置と字数が、本文（`chapter_plain_text`）の位置と字数であること。
+
+use std::collections::HashMap;
+
+use crate::book::{chapter_plain_text, Book, Chapter};
+use crate::display::{DisplayItem, GlyphPlacement, Page};
+use crate::location::{CharOffset, TextRange};
+use crate::{Engine, LayoutSettings};
+
+fn book(body: &str, vertical: bool, css: &str) -> Book {
+    Book {
+        chapters: vec![Chapter {
+            href: "OEBPS/c.xhtml".to_string(),
+            xhtml: format!("<html><body>{body}</body></html>"),
+            linear: true,
+            ..Default::default()
+        }],
+        vertical,
+        css: css.to_string(),
+        ..Default::default()
+    }
+}
+
+/// ページと、その章の本文の字。
+fn laid_out(body: &str, vertical: bool, css: &str) -> (Vec<Page>, Vec<char>) {
+    let book = book(body, vertical, css);
+    let plain = chapter_plain_text(&book.chapters[0]).chars().collect();
+    let pages = Engine::new()
+        .session(book)
+        .unwrap()
+        .layout(&LayoutSettings::default())
+        .unwrap()
+        .pages;
+    (pages, plain)
+}
+
+fn glyphs(pages: &[Page]) -> Vec<GlyphPlacement> {
+    pages
+        .iter()
+        .flat_map(|p| &p.items)
+        .filter_map(|i| match i {
+            DisplayItem::Glyph(g) if !g.annotation => Some(g.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 字の形を変える指定（大文字と小文字、全角）を戻して比べる。
+fn same_char(drawn: char, source: char) -> bool {
+    let space = |c: char| matches!(c, ' ' | '\u{a0}' | '\u{3000}');
+    let narrow = |c: char| match c {
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+        c => c,
+    };
+    let drawn = narrow(drawn);
+    drawn == source
+        || (space(drawn) && space(source))
+        || source.to_uppercase().any(|c| c == drawn)
+        || source.to_lowercase().any(|c| c == drawn)
+}
+
+/// 本文の字を持つ字形は、その位置の本文の字で、重ならず、`drawn` の字はすべて 1 度ずつ現れる。
+fn check(body: &str, vertical: bool, css: &str, drawn: impl Fn(char) -> bool) {
+    let (pages, plain) = laid_out(body, vertical, css);
+    let what = format!("{body:?} {css} vertical={vertical}");
+    let mut end = 0;
+    for page in &pages {
+        assert!(
+            end <= page.char_start.get() && page.char_start <= page.char_end,
+            "{what}: a page starts at {} after one ending at {end}",
+            page.char_start.get()
+        );
+        end = page.char_end.get();
+    }
+    // 注記（ルビの読み、圏点、生成した字、印、行末のハイフン）も本文の中の範囲を持つ。
+    for item in pages.iter().flat_map(|p| &p.items) {
+        if let DisplayItem::Glyph(g) = item {
+            let range = g.text_range();
+            assert!(
+                range.end.get() <= plain.len(),
+                "{what}: {:?} (annotation: {}) has {range:?} past the text",
+                g.ch,
+                g.annotation
+            );
+        }
+    }
+    let mut seen: HashMap<usize, char> = HashMap::new();
+    for g in glyphs(&pages) {
+        let start = g.char_offset as usize;
+        assert!(
+            start + usize::from(g.char_len) <= plain.len(),
+            "{what}: {:?} at {start} is past the text",
+            g.ch
+        );
+        if g.char_len > 0 {
+            assert!(
+                same_char(g.ch, plain[start]),
+                "{what}: {:?} at {start}, the text has {:?}",
+                g.ch,
+                plain[start]
+            );
+        }
+        for at in start..start + usize::from(g.char_len) {
+            if let Some(other) = seen.insert(at, g.ch) {
+                panic!("{what}: {other:?} and {:?} both cover {at}", g.ch);
+            }
+        }
+    }
+    for (at, &c) in plain.iter().enumerate() {
+        if drawn(c) {
+            assert!(seen.contains_key(&at), "{what}: {c:?} at {at} is not drawn");
+        }
+    }
+}
+
+/// 本文の字のうち、紙面に必ず出るもの（空白と、行末でだけ出る soft hyphen のほか）。
+fn visible(c: char) -> bool {
+    !c.is_whitespace() && c != '\u{ad}'
+}
+
+fn both(body: &str, css: &str) {
+    for vertical in [false, true] {
+        check(body, vertical, css, visible);
+    }
+}
+
+#[test]
+fn newlines_and_tabs_of_preformatted_text_take_no_position() {
+    for white_space in ["pre", "pre-wrap", "pre-line"] {
+        let css = format!("p {{ white-space: {white_space}; }}");
+        both("<p>\ta\nb\t\tc\r\nd\n\n</p><p>CD</p>", &css);
+    }
+    let (pages, plain) = laid_out("<pre>\ta\nb\n\n</pre><p>CD</p>", false, "");
+    assert_eq!(plain.iter().collect::<String>(), "ab\nCD");
+    let got: Vec<_> = glyphs(&pages)
+        .iter()
+        .map(|g| (g.ch, g.char_offset, g.char_len))
+        .filter(|g| g.0 != ' ')
+        .collect();
+    assert_eq!(got, [('a', 0, 1), ('b', 1, 1), ('C', 3, 1), ('D', 4, 1)]);
+    // タブを広げた空白は、次の字の位置にあって、字を持たない。
+    assert!(glyphs(&pages)
+        .iter()
+        .filter(|g| g.ch == ' ')
+        .all(|g| (g.char_offset, g.char_len) == (0, 0)));
+    assert_eq!(pages.last().unwrap().char_end.get(), 5);
+    // 後ろの段落の範囲の矩形は、その段落の字の分だけ。
+    let range = TextRange::new(CharOffset::new(3), CharOffset::new(5));
+    let area = |rects: Vec<crate::display::Rect>| -> f32 {
+        rects.iter().map(|r| r.width * r.height).sum()
+    };
+    let cells = glyphs(&pages)
+        .iter()
+        .filter(|g| "CD".contains(g.ch))
+        .map(|g| g.cell())
+        .collect();
+    assert!((area(pages[0].rects_for_range(range)) - area(cells)).abs() < 1.0);
+}
+
+#[test]
+fn a_newline_in_a_ruby_base_takes_no_position() {
+    both(
+        "<p><ruby>本\n気\t度<rt>ほんきど</rt></ruby>だ</p><p>CD</p>",
+        "",
+    );
+}
+
+#[test]
+fn generated_and_replaced_text_takes_no_chars() {
+    for css in [
+        "p span::before { content: 'xy'; }",
+        "p span::after { content: 'xy'; }",
+        "p::before { content: 'xy'; }",
+        "p::after { content: 'xy'; }",
+        "li::before { content: 'xy'; }",
+    ] {
+        both(
+            "<p>ab<span>cd</span>ef</p><p><span>gh</span></p><ul><li>ij</li></ul>",
+            css,
+        );
+    }
+    for vertical in [false, true] {
+        let css = ".r { content: 'xyz'; }";
+        check("<p>AB</p><p class=r>cd</p><p>EF</p>", vertical, css, |c| {
+            "ABEF".contains(c)
+        });
+    }
+}
+
+#[test]
+fn a_case_change_that_adds_chars_keeps_the_positions_of_the_text() {
+    for css in [
+        "p { text-transform: uppercase; }",
+        "p { text-transform: lowercase; }",
+        "p { text-transform: capitalize; }",
+        "p { text-transform: full-width; }",
+        "p { font-variant: small-caps; }",
+        "p { font-variant-caps: all-small-caps; }",
+        "p::first-letter { font-size: 2em; }",
+        "p { text-transform: uppercase; } p::first-letter { font-size: 2em; }",
+    ] {
+        both("<p>ßaß İst ﬁn “quoted” straße ǅ</p><p>CD</p>", css);
+        both("<p>ß first</p><p>İ second</p>", css);
+    }
+}
+
+#[test]
+fn a_formula_and_a_replaced_quotation_mark_stay_in_their_own_range() {
+    for (body, css) in [
+        (
+            "<p>a<math><mfrac><mn>12</mn><mi>x</mi></mfrac></math>b</p><p>CD</p>",
+            "",
+        ),
+        (
+            "<p>a<math>\n <msqrt>\n <mi>x</mi>\n </msqrt>\n </math>b</p><p>CD</p>",
+            "",
+        ),
+        ("<p>a<q>in</q>b</p><p>CD</p>", "q { quotes: '<<' '>>'; }"),
+    ] {
+        for vertical in [false, true] {
+            let (pages, plain) = laid_out(body, vertical, css);
+            let mut covered = vec![false; plain.len()];
+            for g in glyphs(&pages) {
+                let start = g.char_offset as usize;
+                let end = start + usize::from(g.char_len);
+                assert!(end <= covered.len(), "{body}: {:?} is past the text", g.ch);
+                for (at, seen) in covered.iter_mut().enumerate().take(end).skip(start) {
+                    assert!(!*seen, "{body}: two glyphs cover {at}: {:?}", g.ch);
+                    *seen = true;
+                }
+            }
+            for (at, &c) in plain.iter().enumerate() {
+                if "abCD".contains(c) {
+                    assert!(covered[at], "{body}: {c:?} at {at}");
+                }
+            }
+        }
+    }
+}
+
+/// 同じ種から同じ列を作る乱数。
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+
+    fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+        from[self.below(from.len())]
+    }
+}
+
+fn random_text(rng: &mut Rng) -> String {
+    const PIECES: [&str; 25] = [
+        "a",
+        "b",
+        "word",
+        "Extraordinarily",
+        "ß",
+        "İ",
+        "本",
+        "語",
+        "。",
+        "、",
+        "1",
+        "23",
+        "“",
+        "(",
+        " ",
+        "  ",
+        "\n",
+        "\t",
+        "&#13;",
+        "\u{3000}",
+        "&#xa0;",
+        "\u{ad}",
+        "ｶﾞ",
+        "e\u{301}",
+        "regular&#xad;ly",
+    ];
+    (0..1 + rng.below(12)).map(|_| rng.pick(&PIECES)).collect()
+}
+
+fn random_inline(rng: &mut Rng) -> String {
+    match rng.below(11) {
+        0 => format!(
+            "<ruby>{}<rt>よみ</rt></ruby>",
+            rng.pick(&["本気", "本\n気", "\t字"])
+        ),
+        1 => format!("<span class=warichu>{}</span>", random_text(rng)),
+        2 => format!("<span class=tcy>{}</span>", rng.pick(&["12", "ab", "!?"])),
+        3 => format!("<span class=h>{}</span>", random_text(rng)),
+        4 => format!("<span class=g>{}</span>", random_text(rng)),
+        5 => format!("<span class=t>{}</span>", random_text(rng)),
+        6 => "<br/>".to_string(),
+        7 => format!("<span class=e>{}</span>", random_text(rng)),
+        8 => format!("<span class=a>{}</span>", random_text(rng)),
+        _ => random_text(rng),
+    }
+}
+
+fn random_block(rng: &mut Rng) -> String {
+    let body: String = (0..1 + rng.below(5)).map(|_| random_inline(rng)).collect();
+    let class = rng.pick(&["", "n", "w", "l", "p", "q", "u", "s", "f"]);
+    match rng.below(6) {
+        0 => format!("<pre>{body}</pre>"),
+        1 => format!("<ul><li class=\"{class}\">{body}</li></ul>"),
+        2 => format!("<table><tr><td class=\"{class}\">{body}</td><td>{body}</td></tr></table>"),
+        _ => format!("<p class=\"{class}\">{body}</p>"),
+    }
+}
+
+#[test]
+fn glyph_positions_match_the_text_in_random_chapters() {
+    let css = ".n { white-space: nowrap; } .w { white-space: pre-wrap; } \
+               .l { white-space: pre-line; } .p { white-space: pre; } \
+               .q { text-transform: uppercase; } .u { text-transform: capitalize; } \
+               .s { font-variant: small-caps; } .f::first-letter { font-size: 2em; } \
+               .tcy { text-combine-upright: all; } .h { writing-mode: horizontal-tb; } \
+               .g::before { content: 'xy'; } .t { text-transform: lowercase; tab-size: 3; } \
+               .e { text-emphasis: filled sesame; } p.a::before { content: 'z'; } \
+               .n::after { content: 'w'; }";
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    for _ in 0..600 {
+        let body: String = (0..1 + rng.below(4))
+            .map(|_| random_block(&mut rng))
+            .collect();
+        check(&body, rng.below(2) == 0, css, visible);
+    }
+}
+
+/// 整形済みの本文の中と、その後ろの段落で、検索の当たりの矩形・指した位置・選んだ文・
+/// ページの抜き書きが、紙面の字と合う。
+#[test]
+fn hits_points_selections_and_excerpts_agree_with_the_page_after_preformatted_text() {
+    let lines: String = (0..40).map(|i| format!("\tline{i}\t\tq{i}x\n\n")).collect();
+    let body = format!("<pre>{lines}\tneedle\n</pre><p>あとの needle です。</p>");
+    for vertical in [false, true] {
+        let book = book(&body, vertical, "");
+        let (pages, plain) = laid_out(&body, vertical, "");
+        assert!(pages.len() > 1, "the text should not fit on one page");
+        for page in &pages {
+            let first = page
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    DisplayItem::Glyph(g) if !g.annotation && g.char_len > 0 => Some(g),
+                    _ => None,
+                })
+                .unwrap();
+            let start = page.char_start;
+            let excerpt =
+                crate::reading::page_excerpt(&book, crate::location::BookPosition::new(0, start));
+            assert!(excerpt.starts_with(first.ch), "{excerpt:?} {:?}", first.ch);
+        }
+        let needle: Vec<char> = "needle".chars().collect();
+        let hits: Vec<usize> = plain
+            .windows(needle.len())
+            .enumerate()
+            .filter_map(|(at, w)| (w == needle).then_some(at))
+            .collect();
+        assert_eq!(hits.len(), 2);
+        for at in hits {
+            let range = TextRange::new(CharOffset::new(at), CharOffset::new(at + needle.len()));
+            assert_eq!(book.text_range(0, range), "needle");
+            let page = pages
+                .iter()
+                .find(|p| p.char_start.get() <= at && at < p.char_end.get())
+                .unwrap();
+            let rects = page.rects_for_range(range);
+            let inside = |g: &GlyphPlacement| {
+                let cell = g.cell();
+                let (x, y) = (cell.x + cell.width / 2.0, cell.y + cell.height / 2.0);
+                rects
+                    .iter()
+                    .any(|r| x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height)
+            };
+            let covered: String = glyphs(std::slice::from_ref(page))
+                .iter()
+                .filter(|g| inside(g))
+                .map(|g| g.ch)
+                .collect();
+            assert_eq!(covered, "needle", "vertical={vertical}");
+            for g in glyphs(std::slice::from_ref(page))
+                .iter()
+                .filter(|g| g.char_len > 0)
+            {
+                let cell = g.cell();
+                let (x, y) = if vertical {
+                    (cell.x + cell.width / 2.0, cell.y + cell.height / 4.0)
+                } else {
+                    (cell.x + cell.width / 4.0, cell.y + cell.height / 2.0)
+                };
+                let start = g.char_offset as usize;
+                assert_eq!(
+                    page.caret_offset_at_point(x, y),
+                    Some(CharOffset::new(start))
+                );
+                let range = TextRange::new(CharOffset::new(start), CharOffset::new(start + 1));
+                assert_eq!(book.text_range(0, range), g.ch.to_string());
+            }
+        }
+    }
+}
+
+/// ページの全部の字形を、(字, 位置, 字数) で。`annotation` で注記か本文の字かを選ぶ。
+fn ranges(pages: &[Page], annotation: bool) -> Vec<(char, usize, usize)> {
+    pages
+        .iter()
+        .flat_map(|p| &p.items)
+        .filter_map(|i| match i {
+            DisplayItem::Glyph(g) if g.annotation == annotation => {
+                Some((g.ch, g.char_offset as usize, usize::from(g.char_len)))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_soft_hyphen_mark_sits_between_the_chars_around_it() {
+    // 辞書が分けない綴りにして、行末の印を soft hyphen のものだけにする。
+    let body = "<p>\t\tqqqq\u{ad}qqqq\t\nzzzz\u{ad}zzzz</p>";
+    for white_space in ["pre-wrap", "pre-line", "normal"] {
+        let css = format!("p {{ white-space: {white_space}; }}");
+        let (pages, plain) = laid_out(body, false, &css);
+        let soft: Vec<usize> = plain
+            .iter()
+            .enumerate()
+            .filter_map(|(at, &c)| (c == '\u{ad}').then_some(at))
+            .collect();
+        // 幅の狭い版面で、soft hyphen のところで行を分ける。印は次の字の位置にある。
+        // 分かれる幅は字体の字の幅で変わるので、幅を変えて組む。
+        let marks: Vec<_> = [80.0, 100.0, 120.0, 140.0]
+            .into_iter()
+            .flat_map(|page_width| {
+                let settings = LayoutSettings {
+                    page_width,
+                    margin: 10.0,
+                    ..LayoutSettings::default()
+                };
+                let narrow = Engine::new()
+                    .session(book(body, false, &css))
+                    .unwrap()
+                    .layout(&settings)
+                    .unwrap()
+                    .pages;
+                ranges(&narrow, true)
+            })
+            .collect();
+        assert!(!marks.is_empty(), "{white_space}: no hyphen was drawn");
+        for (ch, at, len) in marks {
+            assert!(
+                ch == '-' && soft.contains(&(at - 1)) && len == 0,
+                "{ch:?} {at} {len}"
+            );
+        }
+        assert!(ranges(&pages, true)
+            .iter()
+            .all(|m| soft.contains(&(m.1 - 1))));
+    }
+}
+
+#[test]
+fn readings_and_marks_cover_their_base_and_generated_text_covers_nothing() {
+    for vertical in [false, true] {
+        let (pages, plain) = laid_out(
+            "<p>あ<ruby>本気<rt>ほんきのきもち</rt></ruby><em>だよ</em></p><p class=b>CD</p>\
+             <ul><li>ef</li></ul>",
+            vertical,
+            "em { text-emphasis: filled sesame; } .b::before { content: 'x'; } \
+             .b::after { content: 'y'; }",
+        );
+        assert_eq!(plain.iter().collect::<String>(), "あ本気だよ\nCD\nef");
+        let marks = ranges(&pages, true);
+        let of = |ch: char| {
+            marks
+                .iter()
+                .filter(|m| m.0 == ch)
+                .map(|m| (m.1, m.2))
+                .collect::<Vec<_>>()
+        };
+        // ルビの読みは親文字の範囲。
+        assert!("ほんきのきもち"
+            .chars()
+            .all(|c| of(c).iter().all(|&r| r == (1, 2))));
+        // 圏点は付いている字。
+        assert_eq!(of('﹅'), [(3, 1), (4, 1)], "{marks:?}");
+        // 前の生成は段落の最初の字、後ろの生成は段落の終わり。
+        assert_eq!(of('x'), [(6, 0)]);
+        assert_eq!(of('y'), [(8, 0)]);
+        // 箇条書きの印は項目の最初の字。
+        assert_eq!(of('・'), [(9, 0)], "{marks:?}");
+    }
+}
+
+#[test]
+fn a_cluster_drawn_with_two_glyphs_covers_its_chars_once() {
+    for vertical in [false, true] {
+        for body in ["<p>aｶﾞb</p><p>CD</p>", "<p>aİb</p><p>CD</p>"] {
+            check(body, vertical, "p { text-transform: lowercase; }", visible);
+        }
+        // 2 つ目の字形の前でページが切れても、範囲が前後しない。
+        let body = format!("<p>{}</p>", "ｶﾞ".repeat(400));
+        check(&body, vertical, "", visible);
+        // まとまりを選ぶと、その字形がすべて塗られ、隣の字を選んでも塗られない。
+        let (pages, _) = laid_out("<p>aｶﾞb</p>", vertical, "");
+        let area = |rects: Vec<crate::display::Rect>| -> f32 {
+            rects.iter().map(|r| r.width * r.height).sum()
+        };
+        let cells = |chars: &[char]| {
+            let cells = glyphs(&pages)
+                .iter()
+                .filter(|g| chars.contains(&g.ch))
+                .map(|g| g.cell())
+                .collect();
+            area(cells)
+        };
+        let parts: [(usize, usize, &[char]); 3] =
+            [(0, 1, &['a']), (1, 3, &['ｶ', '\u{ff9e}']), (3, 4, &['b'])];
+        for (start, end, chars) in parts {
+            let range = TextRange::new(CharOffset::new(start), CharOffset::new(end));
+            let got = area(pages[0].rects_for_range(range));
+            assert!(
+                (got - cells(chars)).abs() < 1.0,
+                "vertical={vertical} {chars:?}: {got} != {}",
+                cells(chars)
+            );
+        }
+    }
+}
+
+#[test]
+fn annotations_change_no_range_of_the_page_or_of_a_selection() {
+    let marked = "<p><ruby>本<rt>ほん</rt></ruby>を<em>読む</em></p><ul><li>次</li></ul>";
+    let plain_body = "<p>本を読む</p><ul><li>次</li></ul>";
+    let css = "em { text-emphasis: filled sesame; } p::before { content: 'x'; }";
+    for vertical in [false, true] {
+        let (pages, plain) = laid_out(marked, vertical, css);
+        let (bare, _) = laid_out(plain_body, vertical, "li { list-style-type: none; }");
+        for (page, other) in pages.iter().zip(&bare) {
+            assert_eq!(page.char_start, other.char_start);
+            assert_eq!(page.char_end, other.char_end);
+            for start in 0..plain.len() {
+                let range = TextRange::new(CharOffset::new(start), CharOffset::new(start + 1));
+                // 注記の字形は、選んだ範囲の矩形に数えない。
+                assert_eq!(
+                    page.rects_for_range(range).len(),
+                    other.rects_for_range(range).len()
+                );
+            }
+        }
+    }
+}

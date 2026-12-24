@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use super::*;
-use crate::location::CharOffset;
+use crate::location::{CharOffset, TextRange};
 
 /// Style/link context of an inline: the ancestor chain from `body`
 /// down to the inline element itself, plus the enclosing link target.
@@ -102,8 +102,9 @@ impl Inline {
         }
     }
 
-    /// Number of plain-text characters this inline contributes.
-    pub fn char_len(&self) -> usize {
+    /// この行内の文字列の、本文の数え方での字数。章の中の範囲は、空白だけの段落の例外が
+    /// あるので、[`Block::inline_ranges`] で作る。
+    pub(crate) fn char_len(&self) -> usize {
         match self {
             Inline::Text { text, .. } | Inline::Math { text, .. } => plain_char_count(text),
             Inline::Ruby { base, .. } => plain_char_count(base),
@@ -175,6 +176,18 @@ impl Block {
     /// `epub:type` declared on the block element itself.
     pub(crate) fn epub_type<'a>(&self, table: &'a ElemTable) -> Option<&'a str> {
         table.get(self.elem).epub_type()
+    }
+
+    /// このブロックの行内と、本文（`plain_text`）の中の範囲。空きを作る空白だけの段落は本文に
+    /// 字を出さないので、どの行内も次の字の位置の空の範囲になる。
+    pub fn inline_ranges(&self) -> impl Iterator<Item = (&Inline, TextRange)> {
+        // 段落の種類は行内を全部見て決めるので、1 回だけ決める。
+        let blank = is_blank_line_block(&self.inlines);
+        self.inlines.iter().map(move |inline| {
+            let start = CharOffset::new(inline.char_offset());
+            let len = if blank { 0 } else { inline.char_len() };
+            (inline, TextRange::new(start, start + len))
+        })
     }
 
     pub fn is_heading(&self) -> bool {

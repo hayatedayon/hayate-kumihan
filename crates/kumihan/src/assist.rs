@@ -3,7 +3,7 @@
 //! planning.
 
 use crate::book::Book;
-use crate::html::{parse_chapter_without_relations, Inline};
+use crate::html::{parse_chapter_without_relations, Block, Inline};
 use crate::location::{BookPosition, CharOffset, TextRange};
 use crate::search::SearchHit;
 
@@ -107,8 +107,8 @@ pub fn ruby_readings(book: &Book, chapter_index: usize) -> Vec<RubyReading> {
         parsed
             .blocks
             .iter()
-            .flat_map(|block| &block.inlines)
-            .filter_map(ruby_reading_of)
+            .flat_map(Block::inline_ranges)
+            .filter_map(|(inline, range)| ruby_reading_of(inline, range))
             .collect()
     })
 }
@@ -116,16 +116,15 @@ pub fn ruby_readings(book: &Book, chapter_index: usize) -> Vec<RubyReading> {
 /// The reading an inline carries, when it is a ruby with a reading. Both
 /// [`ruby_readings`] and [`accessibility_tree`] take readings from here, so
 /// they cannot disagree.
-pub(crate) fn ruby_reading_of(inline: &Inline) -> Option<RubyReading> {
+pub(crate) fn ruby_reading_of(inline: &Inline, range: TextRange) -> Option<RubyReading> {
     let Inline::Ruby { base, rt, .. } = inline else {
         return None;
     };
     if rt.is_empty() {
         return None;
     }
-    let start = CharOffset::new(inline.char_offset());
     Some(RubyReading {
-        range: TextRange::new(start, start + inline.char_len()),
+        range,
         base: base.clone(),
         reading: rt.clone(),
     })
@@ -146,7 +145,7 @@ pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Vec<A11yNode> {
             let mut char_start: Option<usize> = None;
             let mut char_end = 0usize;
             let mut images: Vec<(String, usize)> = Vec::new();
-            for inline in &block.inlines {
+            for (inline, range) in block.inline_ranges() {
                 match inline {
                     Inline::Text {
                         text: t,
@@ -155,17 +154,17 @@ pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Vec<A11yNode> {
                     } => {
                         text.push_str(t);
                         char_start.get_or_insert(*char_offset);
-                        char_end = char_end.max(char_offset + t.chars().count());
+                        char_end = char_end.max(range.end.get());
                     }
                     Inline::Ruby {
                         base, char_offset, ..
                     } => {
                         text.push_str(base);
-                        if let Some(ruby) = ruby_reading_of(inline) {
+                        if let Some(ruby) = ruby_reading_of(inline, range) {
                             text.push_str(&format!("（{}）", ruby.reading));
                         }
                         char_start.get_or_insert(*char_offset);
-                        char_end = char_end.max(char_offset + base.chars().count());
+                        char_end = char_end.max(range.end.get());
                     }
                     Inline::Image { alt, .. } => {
                         images.push((alt.clone(), char_start.unwrap_or(char_end)));

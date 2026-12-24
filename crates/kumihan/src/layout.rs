@@ -167,6 +167,11 @@ impl Glyph {
     fn emphasis(&self) -> Option<&Glyph> {
         self.deco.as_deref().and_then(|d| d.emphasis.as_deref())
     }
+    fn emphasis_mut(&mut self) -> Option<&mut Glyph> {
+        // 同じ装飾を分け合う字があるので、圏点を持つ字だけ自分の分にしてから書き換える。
+        self.emphasis()?;
+        Arc::make_mut(self.deco.as_mut()?).emphasis.as_deref_mut()
+    }
     fn emphasis_under(&self) -> bool {
         self.deco.as_deref().is_some_and(|d| d.emphasis_under)
     }
@@ -305,6 +310,37 @@ enum Item {
 }
 
 impl Item {
+    /// この項目が持つ字形を、ルビの読みも含めてすべて渡す。
+    fn for_each_glyph_mut(&mut self, mut f: impl FnMut(&mut Glyph)) {
+        match self {
+            Item::Glyph(glyph) | Item::Hyphen { glyph, .. } => f(glyph),
+            Item::Ruby { base, rt, .. } => base.iter_mut().chain(rt).for_each(f),
+            Item::Tcy { glyphs, .. } | Item::Sideways(glyphs) | Item::VerticalRun(glyphs) => {
+                glyphs.iter_mut().for_each(f)
+            }
+            Item::Warichu { rows, .. } => rows.iter_mut().flatten().for_each(f),
+            Item::Math { glyphs, .. } => glyphs.iter_mut().for_each(|(glyph, ..)| f(glyph)),
+            Item::Indent(_)
+            | Item::Space(_)
+            | Item::Break
+            | Item::CellEnd { .. }
+            | Item::AlignChange(_)
+            | Item::Rule { .. }
+            | Item::InlineImage { .. } => {}
+        }
+    }
+
+    /// 本文の位置を直す字形を渡す。注記のうち、行末のハイフンと数式の組みの部品は、組んだ文字列の
+    /// 番号で位置が付くので含める。ほかの注記の位置は、置くときに決める。
+    fn for_each_positioned_glyph_mut(&mut self, mut f: impl FnMut(&mut Glyph)) {
+        let all = matches!(self, Item::Hyphen { .. } | Item::Math { .. });
+        self.for_each_glyph_mut(|glyph| {
+            if all || !glyph.annotation {
+                f(glyph);
+            }
+        });
+    }
+
     fn advance(&self) -> f32 {
         match self {
             Item::Glyph(g) => g.advance,
@@ -1315,13 +1351,134 @@ fn next_text_char(rest: &[Inline]) -> whitespace::Next {
     whitespace::Next::LineEnd
 }
 
-/// 横書きの本文を項目に分ける。ASCII・ラテン・ギリシャ・キリルの字の並び（`is_word_letter`）と、
-/// その字に隣り合う欧文の引用符・改行できない空白（`is_word_joiner`）は、切れない 1 つの語の項目にまとめ、
-/// 行は空白のところで切れて、語の途中（`Mä|dchen`・`прив|ет`・`don|’t`）では切れない。
-/// 整形は先に run 全体で行い、カーニングと合字を保つ。語にまとめるのは、そのあとの字の種類による。
+/// 本文（`plain_text`）に数えない字（改行・CR・タブ）。
+fn is_dropped_from_plain(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\t')
+}
+
+/// 組む文字列の字が、本文の字を持つか（持つものが `true`）。`no_pos` は足した空白の番号（小さい方から）。
+fn plain_flags(text: &str, no_pos: &[usize]) -> Vec<bool> {
+    let mut no_pos = no_pos.iter().copied().peekable();
+    text.chars()
+        .enumerate()
+        .map(|(i, c)| no_pos.next_if_eq(&i).is_none() && !is_dropped_from_plain(c))
+        .collect()
+}
+
+/// 1 字が `count` 字に増える変換の後の `flags`。本文の字は、増えた字のうち最初の 1 字が持つ。
+fn expand_flags(flags: &[bool], counts: impl Iterator<Item = usize>) -> Vec<bool> {
+    let mut out = Vec::with_capacity(flags.len());
+    for (&flag, count) in flags.iter().zip(counts) {
+        out.extend((0..count).map(|k| flag && k == 0));
+    }
+    out
+}
+
+/// `text-transform` で、`text` の各字が何字になるか。[`apply_text_transform`] と同じ決め方。
+fn transformed_char_counts<'a>(
+    text: &'a str,
+    style: &ComputedStyle,
+) -> impl Iterator<Item = usize> + 'a {
+    use crate::css::TextTransform;
+    let transform = if style.small_caps {
+        TextTransform::None
+    } else {
+        style.text_transform
+    };
+    let mut word_start = true;
+    text.chars().map(move |c| {
+        let starts_word = word_start && c.is_alphanumeric();
+        word_start = !c.is_alphanumeric();
+        match transform {
+            TextTransform::Uppercase => c.to_uppercase().count(),
+            TextTransform::Lowercase => c.to_lowercase().count(),
+            TextTransform::Capitalize if starts_word => c.to_uppercase().count(),
+            _ => 1,
+        }
+    })
+}
+
+/// `items` の本文の字の位置を、組んだ文字列の番号（`base` からの数え）から、本文の位置へ直す。
+/// `flags` は組んだ文字列の各字が本文の字を持つか。
+fn to_plain_positions(items: &mut [Item], base: usize, flags: &[bool]) {
+    if flags.iter().all(|&f| f) {
+        return;
+    }
+    // `before[i]` は、`i` 字目より前にある本文の字の数。
+    let mut before = Vec::with_capacity(flags.len() + 1);
+    let mut count = 0u32;
+    before.push(count);
+    for &flag in flags {
+        count += u32::from(flag);
+        before.push(count);
+    }
+    let base = u32::try_from(base).unwrap_or(u32::MAX);
+    for item in items {
+        item.for_each_positioned_glyph_mut(|g| {
+            let start = (g.char_offset.saturating_sub(base) as usize).min(flags.len());
+            let end = (start + usize::from(g.char_len)).min(flags.len());
+            g.char_offset = base.saturating_add(before[start]);
+            g.char_len = u16::try_from(before[end] - before[start]).unwrap_or(u16::MAX);
+        });
+    }
+}
+
+/// `items` の本文の字を、`start..end` の範囲に収める。組む文字列が元の本文より長いとき
+/// （数式の組み、引用符の差し替え）に、後ろの本文の位置にはみ出さないようにする。
+fn keep_within(items: &mut [Item], start: usize, end: usize) {
+    let start = u32::try_from(start).unwrap_or(u32::MAX);
+    let end = u32::try_from(end).unwrap_or(u32::MAX);
+    for item in items {
+        item.for_each_positioned_glyph_mut(|g| {
+            g.char_offset = g.char_offset.clamp(start, end);
+            let room = end - g.char_offset;
+            g.char_len = g.char_len.min(u16::try_from(room).unwrap_or(u16::MAX));
+        });
+    }
+}
+
+/// ルビの読みと圏点の範囲、2 つ以上の字形で描くまとまりの範囲を決める。位置を直し終えた後に呼ぶ。
+///
+/// まとまり（`ｶﾞ` や `İ` のように、同じ位置から始まる字形の並び）は、最初の字形が範囲を持ち、
+/// 後の字形はまとまりの終わりの位置で長さ 0 にする（間で行やページが分かれても、範囲が前後しない）。
+/// 圏点は、付いている字の範囲を持つ。
+fn settle_ranges(items: &mut [Item]) {
+    let mut cluster = None;
+    for item in items {
+        item.for_each_glyph_mut(|g| {
+            let (start, len) = (g.char_offset, g.char_len);
+            if let Some(mark) = g.emphasis_mut() {
+                mark.char_offset = start;
+                mark.char_len = len;
+            }
+            if g.annotation || len == 0 {
+                return;
+            }
+            if cluster == Some(start) {
+                g.char_offset = start.saturating_add(u32::from(len));
+                g.char_len = 0;
+                g.flags.set_continues_cluster();
+            } else {
+                cluster = Some(start);
+            }
+        });
+    }
+}
+
+/// 本文の字を持たない字（生成した字など）を、位置 `at`・長さ 0 にする。
+fn place_without_chars(items: &mut [Item], at: usize) {
+    let at = u32::try_from(at).unwrap_or(u32::MAX);
+    for item in items {
+        item.for_each_glyph_mut(&mut |g: &mut Glyph| {
+            g.char_offset = at;
+            g.char_len = 0;
+        });
+    }
+}
+
 /// 空白の処理の結果を改行で分け、改行だけの [`whitespace::Run`] に直す（`pre` 系の `white-space` 用）。
 ///
-/// 改行は位置を 1 字進める（今までの数え方のまま）ので、後ろの断片の `offset` はそれを含む。
+/// 改行は本文の字に数えないので、後ろの断片の `offset` は改行の分を進めない。
 fn split_runs_at_newlines(runs: Vec<whitespace::Run>) -> Vec<whitespace::Run> {
     let mut out = Vec::with_capacity(runs.len());
     for run in runs {
@@ -1331,28 +1488,43 @@ fn split_runs_at_newlines(runs: Vec<whitespace::Run>) -> Vec<whitespace::Run> {
         }
         let total = run.text.split('\n').count();
         let mut offset = run.offset;
+        // `text` の字の番号と、まだ振り分けていない `no_pos`。
+        let mut index = 0;
+        let mut no_pos = run.no_pos.as_slice().iter().copied().peekable();
         for (i, piece) in run.text.split('\n').enumerate() {
             if !piece.is_empty() {
+                let chars = piece.chars().count();
+                let mut own = Vec::new();
+                while let Some(n) = no_pos.next_if(|&n| n < index + chars) {
+                    own.push(n - index);
+                }
+                let plain =
+                    piece.chars().filter(|&c| !is_dropped_from_plain(c)).count() - own.len();
                 out.push(whitespace::Run {
                     text: piece.to_string(),
                     offset,
-                    synth_tail: run.synth_tail && i + 1 == total,
+                    no_pos: own.into(),
                 });
-                offset += piece.chars().count();
+                offset += plain;
+                index += chars;
             }
             if i + 1 < total {
                 out.push(whitespace::Run {
                     text: "\n".to_string(),
                     offset,
-                    synth_tail: false,
+                    no_pos: whitespace::NoPos::default(),
                 });
-                offset += 1;
+                index += 1;
             }
         }
     }
     out
 }
 
+/// 横書きの本文を項目に分ける。ASCII・ラテン・ギリシャ・キリルの字の並び（`is_word_letter`）と、
+/// その字に隣り合う欧文の引用符・改行できない空白（`is_word_joiner`）は、切れない 1 つの語の項目にまとめ、
+/// 行は空白のところで切れて、語の途中（`Mä|dchen`・`прив|ет`・`don|’t`）では切れない。
+/// 整形は先に run 全体で行い、カーニングと合字を保つ。語にまとめるのは、そのあとの字の種類による。
 fn push_horizontal_text(
     shaper: &mut Shaper,
     text: &str,
@@ -3602,9 +3774,24 @@ fn chapter_segments(
                 Inline::Break { .. } => true,
                 _ => false,
             });
-        // その空白は字を数えない（位置は次の字に寄せてあるので、字形も長さを持たない）。
-        let positionless_blank = crate::html::is_blank_line_block(&block.inlines);
+        // その空白は本文に字を出さないので、字形はどれも次の字の位置に置き、長さを持たせない。
+        // 組版は字の数だけ位置を進めるので、ここでそろえないと次の段落の字の位置に重なる。
+        let blank_at = crate::html::is_blank_line_block(&block.inlines)
+            .then(|| block.inlines.first().map(Inline::char_offset))
+            .flatten()
+            .map(|at| u32::try_from(at).unwrap_or(u32::MAX));
         let mut flush_text = |segments: &mut Vec<Segment>, items: &mut Vec<Item>| {
+            if let Some(at) = blank_at {
+                for item in items.iter_mut() {
+                    item.for_each_glyph_mut(|glyph| {
+                        if !glyph.annotation {
+                            glyph.char_offset = at;
+                            glyph.char_len = 0;
+                        }
+                    });
+                }
+            }
+            settle_ranges(items);
             settle_ruby_hang(items);
             // Indent/margin alone (e.g. before a floated image)
             // must not consume a column.
@@ -3750,14 +3937,20 @@ fn chapter_segments(
         let mut first_letter_done = false;
         let mut inline_before_seen: std::collections::HashSet<u32> =
             std::collections::HashSet::new();
+        // ここまでの字形は段落の印と前の生成した字で、段落の最初の字の位置にあって字を持たない。
+        let block_start = block.inlines.first().map_or(0, Inline::char_offset);
+        place_without_chars(&mut items, block_start);
         if let Some(text) = &content_replacement {
             if !text.is_empty() {
                 let run = RunStyle::from_computed(&block_style, settings, font_aliases);
+                let from = items.len();
                 if vertical {
                     push_vertical_text(shaper, text, block_style.font_size, &run, 0, &mut items);
                 } else {
                     push_horizontal_text(shaper, text, block_style.font_size, &run, 0, &mut items);
                 }
+                // 置き換えた内容は本文の字ではない。位置は段落の最初の字。
+                place_without_chars(&mut items[from..], block_start);
             }
         }
         // 空白の処理を、同じブロックの前の本文から引き継ぐ（行の初めは空白を消す）。
@@ -3771,7 +3964,7 @@ fn chapter_segments(
             Inline::Ruby { .. } | Inline::Math { .. } => true,
             _ => false,
         });
-        for (inline_index, inline) in block.inlines.iter().enumerate() {
+        for (inline_index, (inline, range)) in block.inline_ranges().enumerate() {
             ws_carry_update(&mut ws_carry, inline);
             if content_replacement.is_some() {
                 break;
@@ -3872,6 +4065,7 @@ fn chapter_segments(
                                             settings,
                                             font_aliases,
                                         );
+                                        let from = items.len();
                                         if vertical {
                                             push_vertical_text(
                                                 shaper,
@@ -3891,6 +4085,7 @@ fn chapter_segments(
                                                 &mut items,
                                             );
                                         }
+                                        place_without_chars(&mut items[from..], *char_offset);
                                     }
                                 }
                             }
@@ -3932,9 +4127,22 @@ fn chapter_segments(
                     let tab_width = (style.tab_size.round() as usize).clamp(1, 32);
                     let next_hint = next_text_char(&block.inlines[inline_index + 1..]);
                     // 改行・タブ・続いた空白は CSS Text 3 の決まりで処理する。
-                    // 文字位置の数え方は変えず、取り除いた字の分は位置の隙間にする。
+                    // 字の位置は本文の数え方に合わせ、取り除いた字の分は位置の隙間にする。
                     let ws_runs: Vec<whitespace::Run> = if pre {
-                        let raw = text.replace('\t', &" ".repeat(tab_width));
+                        let mut raw = String::with_capacity(text.len());
+                        // タブを広げた空白は、本文の字を持たない。
+                        let mut no_pos = Vec::new();
+                        let mut len = 0;
+                        for c in text.chars() {
+                            if c == '\t' {
+                                no_pos.extend(len..len + tab_width);
+                                raw.extend(std::iter::repeat_n(' ', tab_width));
+                                len += tab_width;
+                            } else {
+                                raw.push(c);
+                                len += 1;
+                            }
+                        }
                         ws_carry = whitespace::Carry {
                             at_space: false,
                             prev: raw.chars().last(),
@@ -3942,7 +4150,7 @@ fn chapter_segments(
                         vec![whitespace::Run {
                             text: raw,
                             offset: 0,
-                            synth_tail: false,
+                            no_pos: no_pos.into(),
                         }]
                     } else {
                         let mode = if style.white_space == crate::css::WhiteSpace::PreLine {
@@ -3952,7 +4160,7 @@ fn chapter_segments(
                         };
                         whitespace::process(text, mode, tab_width, &mut ws_carry, next_hint)
                     };
-                    // `pre` 系では本文の改行を行の区切りにする。字の位置の番号は、改行を 1 字と数える今のままにする。
+                    // `pre` 系では本文の改行を行の区切りにする。改行は本文の字に数えない。
                     let keeps_newlines = matches!(
                         style.white_space,
                         crate::css::WhiteSpace::Pre
@@ -3964,6 +4172,7 @@ fn chapter_segments(
                     } else {
                         ws_runs
                     };
+                    let inline_from = items.len();
                     for ws_run in ws_runs {
                         if keeps_newlines && ws_run.text == "\n" {
                             items.push(Item::Break);
@@ -3977,6 +4186,8 @@ fn chapter_segments(
                         let char_offset = &(*char_offset + ws_run.offset);
                         let items_before = items.len();
                         let t = apply_text_transform(&raw, &style);
+                        // 小型大文字を大文字で組んだか（割注などの先に決まる組み方は、そのまま組む）。
+                        let mut upper_cased = false;
                         #[allow(clippy::unnecessary_unwrap)]
                         if !first_letter_done
                             && first_letter_style.is_some()
@@ -4068,6 +4279,7 @@ fn chapter_segments(
                                 )));
                             }
                         } else if style.small_caps {
+                            upper_cased = true;
                             // Small capitals: originally-lowercase
                             // letters become capitals at 80% size
                             // (all-small-caps also shrinks capitals).
@@ -4107,7 +4319,8 @@ fn chapter_segments(
                                     run_text.push(c);
                                 } else {
                                     if let Some(prev) = run_small {
-                                        let len = run_text.chars().count();
+                                        // 大文字にすると字が増えることがある（ß は SS）。
+                                        let len = run_text.to_uppercase().chars().count();
                                         flush(shaper, &mut run_text, prev, offset, &mut items);
                                         offset += len;
                                     }
@@ -4137,22 +4350,27 @@ fn chapter_segments(
                                 &mut items,
                             );
                         }
-                        if positionless_blank {
-                            for item in &mut items[items_before..] {
-                                if let Item::Glyph(g) = item {
-                                    g.char_len = 0;
-                                }
+                        // 組んだ文字列の番号で付いた位置を、本文の位置へ直す。
+                        let changes_length = style.small_caps
+                            || style.text_transform != crate::css::TextTransform::None;
+                        if changes_length
+                            || !ws_run.no_pos.as_slice().is_empty()
+                            || raw.contains(is_dropped_from_plain)
+                        {
+                            let mut flags = plain_flags(&raw, ws_run.no_pos.as_slice());
+                            if changes_length {
+                                flags = expand_flags(&flags, transformed_char_counts(&raw, &style));
                             }
-                        }
-                        if ws_run.synth_tail && !vertical {
-                            // 改行やタブから足した空白は、本文の位置を持たない。
-                            if let Some(Item::Glyph(g)) = items[items_before..].last_mut() {
-                                if g.ch == ' ' || g.ch == '\u{00a0}' {
-                                    g.char_len = 0;
-                                }
+                            if upper_cased {
+                                flags = expand_flags(
+                                    &flags,
+                                    t.chars().map(|c| c.to_uppercase().count()),
+                                );
                             }
+                            to_plain_positions(&mut items[items_before..], *char_offset, &flags);
                         }
                     }
+                    keep_within(&mut items[inline_from..], *char_offset, range.end.get());
                 }
                 Inline::Ruby {
                     base,
@@ -4181,9 +4399,14 @@ fn chapter_segments(
                     } else {
                         Vec::new()
                     };
+                    // 読みは、親文字の範囲を持つ。
+                    let base_len = u16::try_from(range.len()).unwrap_or(u16::MAX);
                     for g in &mut rt_glyphs {
                         g.annotation = true;
+                        g.char_offset = u32::try_from(*char_offset).unwrap_or(u32::MAX);
+                        g.char_len = base_len;
                     }
+                    let from = items.len();
                     items.push(Item::Ruby {
                         base: shaper.shape(base, style.font_size, vertical, &run, *char_offset),
                         rt: rt_glyphs,
@@ -4191,6 +4414,10 @@ fn chapter_segments(
                         overhang: style.ruby_overhang != RubyOverhang::None,
                         hang: [0.0; 2],
                     });
+                    if base.contains(is_dropped_from_plain) {
+                        let flags = plain_flags(base, &[]);
+                        to_plain_positions(&mut items[from..], *char_offset, &flags);
+                    }
                 }
                 Inline::Math {
                     markup,
@@ -4210,6 +4437,7 @@ fn chapter_segments(
                     run.link = ctx.link.as_deref().map(Arc::from);
                     let max_width =
                         (settings.page_width - settings.margin * 2.0).max(style.font_size);
+                    let from = items.len();
                     match math_item(
                         markup,
                         style.font_size,
@@ -4242,8 +4470,14 @@ fn chapter_segments(
                                     &mut items,
                                 );
                             }
+                            if text.contains(is_dropped_from_plain) {
+                                let flags = plain_flags(text, &[]);
+                                to_plain_positions(&mut items[from..], *char_offset, &flags);
+                            }
                         }
                     }
+                    // 数式の組みは、本文の形（`(a)/(b)` など）と字の数が違うことがある。
+                    keep_within(&mut items[from..], *char_offset, range.end.get());
                 }
                 Inline::Image { .. } | Inline::Svg { .. } => {
                     let (src, alt, ctx) = match inline {
@@ -4439,6 +4673,7 @@ fn chapter_segments(
                         if !text.is_empty() {
                             let mut run = RunStyle::from_computed(&after, settings, font_aliases);
                             run.annotation = true;
+                            let from = items.len();
                             if vertical {
                                 push_vertical_text(
                                     shaper,
@@ -4458,6 +4693,9 @@ fn chapter_segments(
                                     &mut items,
                                 );
                             }
+                            // 段落の終わりにあって字を持たない。
+                            let end = block.inline_ranges().map(|(_, r)| r.end.get()).max();
+                            place_without_chars(&mut items[from..], end.unwrap_or(0));
                         }
                     }
                 }
@@ -9946,6 +10184,10 @@ fn layout_chapters_inner(
                         let mut item = placement(g, gx, y, g.advance, size, false);
                         if let DisplayItem::Glyph(gp) = &mut item {
                             gp.annotation = true;
+                            // ページの欄外の字は、ページの本文の初めにあって字を持たない。
+                            gp.char_offset =
+                                u32::try_from(page.char_start.get()).unwrap_or(u32::MAX);
+                            gp.char_len = 0;
                         }
                         page.items.push(item);
                         gx += g.advance;

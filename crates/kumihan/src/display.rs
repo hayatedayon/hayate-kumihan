@@ -263,9 +263,15 @@ impl Page {
         }
         let mut rects: Vec<Rect> = Vec::new();
         for g in self.base_glyphs() {
-            if g.char_offset as usize + g.char_len as usize <= start.get()
-                || g.char_offset as usize >= end.get()
-            {
+            let at = g.char_offset as usize;
+            // A later glyph of a cluster goes with the chars that end where it
+            // sits, so that a range holding the cluster covers all of it.
+            let outside = if g.flags.continues_cluster() {
+                at <= start.get() || at > end.get()
+            } else {
+                at + g.char_len as usize <= start.get() || at >= end.get()
+            };
+            if outside {
                 continue;
             }
             let r = g.cell();
@@ -508,8 +514,7 @@ pub struct GlyphPlacement {
     pub(crate) cell_h: f32,
     /// Font size in page units.
     pub(crate) font_size: f32,
-    /// Char offset in the chapter plain text; ruby readings and
-    /// emphasis marks carry their base character's offset.
+    /// Char offset in the chapter plain text (see [`Self::text_range`]).
     /// Chapters are capped far below `u32::MAX` chars.
     pub(crate) char_offset: u32,
     /// `z-index` stacking order, used only while a page is composed: the
@@ -563,7 +568,8 @@ impl GlyphPlacement {
     /// Flags that change how the glyph is drawn (synthetic italic, hinting
     /// off, and so on).
     pub fn flags(&self) -> GlyphFlags {
-        self.flags
+        // 中だけで使う印は渡さない（字形の画像の鍵にも入らないように）。
+        GlyphFlags::from_bits_truncate(self.flags.bits())
     }
 
     /// Text color, RGBA 0..=255 per channel.
@@ -602,8 +608,16 @@ impl GlyphPlacement {
     }
 
     /// The chars of the chapter's plain text the glyph covers (a ligature
-    /// covers several). Ruby readings and emphasis marks carry the range of
-    /// their base character.
+    /// covers several). A glyph that stands for no char of the text (a space
+    /// widened from a tab, generated content) has an empty range where it sits.
+    /// Where a cluster is drawn with more than one glyph (`ｶﾞ`), the first
+    /// covers it and the others have an empty range at its end.
+    ///
+    /// Annotations lie in the text too: a ruby reading carries the range of its
+    /// base, an emphasis mark that of its character, a list marker and `::before`
+    /// content an empty range at the first char of the block, `::after` content
+    /// one at its end, and the text of a page margin box one at the start of
+    /// the page.
     pub fn text_range(&self) -> crate::TextRange {
         let start = self.char_offset as usize;
         crate::TextRange::new(

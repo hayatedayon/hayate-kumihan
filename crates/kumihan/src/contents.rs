@@ -9,7 +9,7 @@
 
 use crate::book::{Book, PageProgressionDirection, TocEntry};
 use crate::html::parse_chapter_without_relations;
-use crate::html::Inline;
+use crate::html::{is_blank_line_block, ElemId, ElemTable, Inline};
 use crate::location::{BookPosition, CharOffset};
 use crate::reading::SpreadDirection;
 use std::collections::{BTreeMap, HashMap};
@@ -240,6 +240,29 @@ pub fn estimated_reading_minutes(chars: usize, chars_per_minute: f32) -> f32 {
     chars as f32 / speed
 }
 
+/// 一覧の項目の、いちばん後の行内。
+#[derive(Clone, Copy)]
+struct LinkEnd {
+    index: usize,
+    /// その行内の後ろの、本文の位置。
+    end: usize,
+    /// その行内を包む `<a>`。
+    element: Option<ElemId>,
+}
+
+fn link_element(elems: &ElemTable, inline: &Inline) -> Option<ElemId> {
+    let elem = match inline {
+        Inline::Text { ctx, .. }
+        | Inline::Ruby { ctx, .. }
+        | Inline::Image { ctx, .. }
+        | Inline::Math { ctx, .. }
+        | Inline::Svg { ctx, .. }
+        | Inline::CellEnd { ctx, .. } => ctx.elem,
+        Inline::Break { .. } => return None,
+    };
+    elems.chain(elem).nearest(|e| e.tag == "a")
+}
+
 fn inline_link(inline: &Inline) -> Option<&str> {
     match inline {
         Inline::Text { ctx, .. }
@@ -333,25 +356,54 @@ fn collect_links(book: &Book, resolve: bool) -> Vec<BookLink> {
     let mut out: Vec<BookLink> = Vec::new();
     // ほかの章の断片を指す項目の番号を、行き先の章ごとに分ける。
     let mut pending: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    // 次のリンクをつなげるかを決める、直前の項目。字のある段落のものと、空白だけの段落のもの。
+    let mut last_text: Option<LinkEnd> = None;
+    let mut last_blank: Option<LinkEnd> = None;
     'chapters: for (chapter_index, chapter) in book.chapters.iter().enumerate() {
         #[cfg(test)]
         count_work(chapter.xhtml.len());
         let parsed = parse_chapter_without_relations(&chapter.xhtml, &chapter.href);
         for block in &parsed.blocks {
-            for inline in &block.inlines {
+            // 空白だけの段落は本文に字を出さず、位置は次の字を指す。そのリンクは一覧に残すが、
+            // 字のあるリンクとはつなげない（つなげると、位置と字がずれる）。
+            let blank = is_blank_line_block(&block.inlines);
+            for (inline, range) in block.inline_ranges() {
                 let Some(href) = inline_link(inline) else {
                     continue;
                 };
                 let offset = inline.char_offset();
-                if let Some(last) = out.last_mut() {
-                    if last.chapter_index == chapter_index && last.href == href {
-                        // Same anchor continuing: extend its text.
-                        let text = inline_text(inline);
-                        if last.text.len() + text.len() <= 4096 {
-                            last.text.push_str(text);
-                        }
-                        continue;
+                let element = link_element(&parsed.elems, inline);
+                let end = range.end.get();
+                let previous = if blank {
+                    // 間に字のある項目が無いときだけ。
+                    last_blank.filter(|p| p.index + 1 == out.len())
+                } else {
+                    last_text
+                };
+                // 本文の位置が続いているか、同じ `<a>` の中のときだけつなげる。
+                let joined = previous.filter(|p| {
+                    let last = &out[p.index];
+                    last.chapter_index == chapter_index
+                        && last.href == href
+                        && (p.end == offset || (element.is_some() && p.element == element))
+                });
+                if let Some(previous) = joined {
+                    let text = inline_text(inline);
+                    let last = &mut out[previous.index];
+                    if last.text.len() + text.len() <= 4096 {
+                        last.text.push_str(text);
                     }
+                    let now = Some(LinkEnd {
+                        end,
+                        element,
+                        ..previous
+                    });
+                    if blank {
+                        last_blank = now;
+                    } else {
+                        last_text = now;
+                    }
+                    continue;
                 }
                 if out.len() >= MAX_CATALOG_ITEMS {
                     break 'chapters;
@@ -384,6 +436,16 @@ fn collect_links(book: &Book, resolve: bool) -> Vec<BookLink> {
                     target_chapter,
                     target_offset,
                 });
+                let now = Some(LinkEnd {
+                    index: out.len() - 1,
+                    end,
+                    element,
+                });
+                if blank {
+                    last_blank = now;
+                } else {
+                    last_text = now;
+                }
             }
         }
     }

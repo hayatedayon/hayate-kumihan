@@ -102,6 +102,17 @@ impl GlyphFlags {
     pub const DISABLE_HINTING: Self = Self(2);
     /// Draw as a bitmap font.
     pub const PIXEL_FONT: Self = Self(4);
+    /// まとまりの 2 つ目より後の字形（位置はまとまりの終わりで、長さ 0）。クレートの中だけで使い、
+    /// `GlyphPlacement::flags` は落とす。表示項目の大きさを変えないために、ここに置く。
+    const CONTINUES_CLUSTER: Self = Self(1 << 31);
+
+    pub(crate) fn set_continues_cluster(&mut self) {
+        self.0 |= Self::CONTINUES_CLUSTER.0;
+    }
+
+    pub(crate) const fn continues_cluster(self) -> bool {
+        self.contains(Self::CONTINUES_CLUSTER)
+    }
 
     /// No flag set.
     pub const fn empty() -> Self {
