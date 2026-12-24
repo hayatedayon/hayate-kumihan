@@ -164,7 +164,14 @@ impl Page {
     }
 
     /// Link hit rectangles on this page (one per line segment of a link; a
-    /// link wrapping across columns or rows yields several).
+    /// link wrapping across columns or rows yields several, and each linked
+    /// image has its own). For a glyph or image with a `transform`, the
+    /// rectangle encloses its transformed corners. Parts hidden by
+    /// `clip-path` or a mask are still inside the rectangle.
+    ///
+    /// Where rectangles overlap, the later one wins (see
+    /// [`Page::link_at_point`]). The order of the rectangles is otherwise
+    /// unspecified: it need not be document order.
     pub fn links(&self) -> &[LinkArea] {
         &self.links
     }
@@ -210,7 +217,7 @@ impl Page {
     }
 
     /// The link whose rectangle contains the point; when rectangles overlap,
-    /// the one added to the page last (the later one in the document).
+    /// the later one in [`Page::links`].
     /// A rectangle contains its left and top edges but not its right and
     /// bottom ones, as [`ImagePlacement::contains`] does.
     pub fn link_at_point(&self, x: f32, y: f32) -> Option<&LinkArea> {
@@ -576,6 +583,9 @@ impl Page {
 pub struct LinkArea {
     pub(crate) rect: Rect,
     pub(crate) target: LinkTarget,
+    /// この矩形の字が入る表示項目の範囲。組む間だけ使い、描く順に並べた後は意味を持たない。
+    /// 画像のリンクは空。
+    pub(crate) glyphs: std::ops::Range<u32>,
 }
 
 impl LinkArea {
@@ -1200,6 +1210,8 @@ pub(crate) struct ImageMeta {
     pub(crate) alt: String,
     // 切り抜く範囲（元の画素）。`None` は全体。
     pub(crate) crop: Option<Rect>,
+    // 画像を囲むリンクの行き先。組版の最後に、この画像の `LinkArea` を作る。
+    pub(crate) link: Option<Arc<str>>,
 }
 
 impl ImagePlacement {
@@ -1968,6 +1980,7 @@ mod tests {
 
     fn link(x: f32, y: f32, href: &str) -> LinkArea {
         LinkArea {
+            glyphs: 0..0,
             rect: Rect {
                 x,
                 y,

@@ -485,6 +485,7 @@ pub fn fixed_layout_spread_page(
                         href: Some(image.href.clone()),
                         alt: fixed_page_image_alt(book, page, &image.href),
                         crop: None,
+                        link: None,
                     })),
                     corner_radius: 0.0,
                     effects: None,

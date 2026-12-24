@@ -511,6 +511,8 @@ enum Segment {
         /// Archive path of the source image; `None` for inline SVG.
         href: Option<String>,
         alt: String,
+        /// Target of the link around the image, if any.
+        link: Option<Arc<str>>,
         object_fit: Option<ObjectFit>,
         object_position: (f32, f32),
         container: Option<Box<ContainerTag>>,
@@ -1023,6 +1025,67 @@ fn resolve_font_alias_entry<'a>(
             let slant_penalty = u32::from(a.italic != italic) * 1_000_000;
             slant_penalty + crate::font_order::css_weight_rank(weight, a.weight, a.weight_max)
         })
+}
+
+/// `rect` を `transform`（`rect` の左上を原点とする行列）で変形した 4 隅を囲む矩形。
+fn transformed_bounds(rect: Rect, transform: Option<Transform>) -> Rect {
+    let Some(m) = transform else {
+        return rect;
+    };
+    let corners = [
+        m.apply(0.0, 0.0),
+        m.apply(rect.width, 0.0),
+        m.apply(0.0, rect.height),
+        m.apply(rect.width, rect.height),
+    ];
+    let x0 = corners.iter().map(|c| c.0).fold(f32::MAX, f32::min);
+    let y0 = corners.iter().map(|c| c.1).fold(f32::MAX, f32::min);
+    let x1 = corners.iter().map(|c| c.0).fold(f32::MIN, f32::max);
+    let y1 = corners.iter().map(|c| c.1).fold(f32::MIN, f32::max);
+    Rect {
+        x: rect.x + x0,
+        y: rect.y + y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    }
+}
+
+/// 文字のリンクの矩形は字を置いたときの欄から作るので、中に `transform` のある字が
+/// あるリンクは、変形した欄を囲む矩形に作り直す。
+fn cover_transformed_glyphs(page: &mut Page) {
+    let Page { items, links, .. } = page;
+    for link in links {
+        let range = link.glyphs.start as usize..link.glyphs.end as usize;
+        let glyphs = items.get(range).unwrap_or_default().iter();
+        let glyphs = glyphs.filter_map(|item| match item {
+            DisplayItem::Glyph(g) if !g.annotation => Some(g),
+            _ => None,
+        });
+        if !glyphs.clone().any(|g| g.effects().transform.is_some()) {
+            continue;
+        }
+        let drawn = glyphs.map(|g| transformed_bounds(g.cell(), g.effects().transform));
+        if let Some(rect) = drawn.reduce(union_rect) {
+            link.rect = rect;
+        }
+    }
+}
+
+/// 2 つの矩形を囲む矩形。
+fn union_rect(a: Rect, b: Rect) -> Rect {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    Rect {
+        x,
+        y,
+        width: (a.x + a.width).max(b.x + b.width) - x,
+        height: (a.y + a.height).max(b.y + b.height) - y,
+    }
+}
+
+/// 表示項目の番号を `LinkArea` に持たせる形にする。項目は組版ごとの上限が 200 万で、収まる。
+fn item_number(index: usize) -> u32 {
+    u32::try_from(index).unwrap_or(u32::MAX)
 }
 
 /// Resolve a CSS transform list into an affine matrix about the
@@ -2296,6 +2359,7 @@ fn paint_box(
                             href: None,
                             alt: String::new(),
                             crop: Some(crop),
+                            link: None,
                         })),
                         intrinsic_width: img.width(),
                         intrinsic_height: img.height(),
@@ -2428,23 +2492,42 @@ fn paint_box(
     items
 }
 
-/// Shift display items (relative positioning / sticky).
-fn shift_items(items: &mut [DisplayItem], dx: f32, dy: f32) {
-    for item in items {
-        match item {
-            DisplayItem::Glyph(g) => {
-                g.x += dx;
-                g.y += dy;
-            }
-            DisplayItem::Rect(r) => {
-                r.rect.x += dx;
-                r.rect.y += dy;
-            }
-            DisplayItem::Image(img) => {
-                img.rect.x += dx;
-                img.rect.y += dy;
-            }
+/// ページに置いた物のうち、ある時点より後に置いた分の始まり。
+#[derive(Clone, Copy)]
+struct PlacedFrom {
+    items: usize,
+    links: usize,
+}
+
+impl PlacedFrom {
+    fn now(page: &Page) -> Self {
+        Self {
+            items: page.items.len(),
+            links: page.links.len(),
         }
+    }
+}
+
+/// `from` より後に置いた表示項目とリンクの矩形を、まとめてずらす（`position: relative` と
+/// `sticky`）。字を描く所と、それを押せる所が離れないように、片方だけはずらさない。
+fn shift_placed(page: &mut Page, from: PlacedFrom, dx: f32, dy: f32) {
+    for item in &mut page.items[from.items..] {
+        item.translate(dx, dy);
+    }
+    for link in &mut page.links[from.links..] {
+        link.rect.x += dx;
+        link.rect.y += dy;
+    }
+}
+
+/// `from` より後に置いた物の後ろに `rects`（背景と枠）を敷く。後の項目がずれる分、
+/// その字を指すリンクの範囲もずらす。
+fn insert_behind(page: &mut Page, from: PlacedFrom, rects: Vec<DisplayItem>) {
+    let added = item_number(rects.len());
+    page.items.splice(from.items..from.items, rects);
+    for link in &mut page.links[from.links..] {
+        link.glyphs.start += added;
+        link.glyphs.end += added;
     }
 }
 
@@ -4610,6 +4693,7 @@ fn chapter_segments(
                                     href: Some(src.clone()),
                                     alt,
                                     crop: None,
+                                    link: ctx.link.as_deref().map(Arc::from),
                                 })),
                             });
                             continue;
@@ -4628,6 +4712,7 @@ fn chapter_segments(
                                 Some(src.clone())
                             },
                             alt,
+                            link: ctx.link.as_deref().map(Arc::from),
                             object_fit: img_style.object_fit,
                             object_position: img_style.object_position,
                             container: container_tag.clone(),
@@ -5527,6 +5612,8 @@ struct LinkRun {
     y1: f32,
     /// The largest font size in the run; the underline's gap follows it.
     font_size: f32,
+    /// このリンクの字が入る項目の始まり。
+    first_item: usize,
 }
 
 struct LinkTracker {
@@ -5565,6 +5652,7 @@ impl LinkTracker {
                     x1: x + w,
                     y1: y + h,
                     font_size: g.font_size,
+                    first_item: page.items.len(),
                 });
             }
         }
@@ -5579,10 +5667,13 @@ impl LinkTracker {
             x1,
             y1,
             font_size,
+            first_item,
         }) = self.current.take()
         else {
             return;
         };
+        // この矩形の字は、ここまでに続けて置かれている。
+        let glyphs = item_number(first_item)..item_number(page.items.len());
         // Underline: right side of the column (vertical) / below the
         // baseline (horizontal).
         let underline = if self.vertical {
@@ -5614,6 +5705,7 @@ impl LinkTracker {
         };
         page.items.push(DisplayItem::Rect(underline));
         page.links.push(LinkArea {
+            glyphs,
             rect: Rect {
                 x: x0,
                 y: y0,
@@ -6950,10 +7042,13 @@ fn merge_multicol_segments(segments: Vec<Segment>) -> Vec<Segment> {
 // naturally: a flex row runs top-to-bottom, grid columns are
 // vertical tracks.
 
+/// flex・grid の項目の画像と、その場所・`alt`・囲むリンクの行き先。
+type BoxImage = (ImageHandle, Option<String>, String, Option<Arc<str>>);
+
 struct BoxContent {
     items: Vec<Item>,
     align: TextAlign,
-    image: Option<(ImageHandle, Option<String>, String)>,
+    image: Option<BoxImage>,
     style: ComputedStyle,
     background: Option<[u8; 4]>,
     border: Option<(f32, [u8; 4])>,
@@ -7032,7 +7127,7 @@ fn break_lines_styled(items: &[Item], align: TextAlign, len: f32, style: &BreakS
 
 fn content_inline_size(content: &BoxContent) -> f32 {
     let (is, ie, _, _) = box_insets(&content.style, false);
-    if let Some((img, _, _)) = &content.image {
+    if let Some((img, ..)) = &content.image {
         return img.width() as f32 + is + ie;
     }
     // Longest unbreakable run is the min-content; total advance
@@ -7056,7 +7151,7 @@ fn item_cross_size_v(
 ) -> (f32, Vec<Line>) {
     let (is, ie, cs, ce) = box_insets(&content.style, vertical);
     let content_inline = (inline_size - is - ie).max(10.0);
-    if let Some((img, _, _)) = &content.image {
+    if let Some((img, ..)) = &content.image {
         let h = if img.width() > 0 {
             img.height() as f32 * content_inline / img.width() as f32
         } else {
@@ -8357,6 +8452,7 @@ fn layout_chapters_inner(
                         chapter: ch,
                         href,
                         alt,
+                        link,
                         container: Some(tag),
                         ..
                     } => {
@@ -8365,7 +8461,7 @@ fn layout_chapters_inner(
                         contents.push(BoxContent {
                             items: Vec::new(),
                             align: TextAlign::Start,
-                            image: Some((image.clone(), href.clone(), alt.clone())),
+                            image: Some((image.clone(), href.clone(), alt.clone(), link.clone())),
                             style: tag.item.clone(),
                             background: None,
                             border: None,
@@ -8458,7 +8554,8 @@ fn layout_chapters_inner(
                                 placement.cross_size,
                             )
                         };
-                        let item_start = page.items.len();
+                        let placed_from = PlacedFrom::now(&page);
+                        let item_start = placed_from.items;
                         if style_has_box(&content.style)
                             || content.background.is_some()
                             || content.border.is_some()
@@ -8476,7 +8573,7 @@ fn layout_chapters_inner(
                                 mask_img.as_ref(),
                             ));
                         }
-                        if let Some((img, href, alt)) = &content.image {
+                        if let Some((img, href, alt, link)) = &content.image {
                             let (ix, iy, iw2, ih2) = if vertical {
                                 (
                                     settings.page_width
@@ -8510,6 +8607,7 @@ fn layout_chapters_inner(
                                     href: href.clone(),
                                     alt: alt.clone(),
                                     crop: None,
+                                    link: link.clone(),
                                 })),
                                 intrinsic_width: img.width(),
                                 intrinsic_height: img.height(),
@@ -8577,7 +8675,7 @@ fn layout_chapters_inner(
                                 .unwrap_or_else(|| -content.style.inset[1].unwrap_or(0.0));
                             let dy = content.style.inset[0]
                                 .unwrap_or_else(|| -content.style.inset[2].unwrap_or(0.0));
-                            shift_items(&mut page.items[item_start..], dx, dy);
+                            shift_placed(&mut page, placed_from, dx, dy);
                         }
                     }
                     cursor += here_end - cross_shift;
@@ -8635,7 +8733,8 @@ fn layout_chapters_inner(
                     + is
                     + ie)
                     .min(col_len);
-                let item_start = page.items.len();
+                let placed_from = PlacedFrom::now(&page);
+                let item_start = placed_from.items;
                 if let Some(st) = style {
                     let (bg, border_img, mask_img) = box_images(st, book, &mut bg_cache);
                     page.items.extend(paint_box(
@@ -8671,7 +8770,7 @@ fn layout_chapters_inner(
                     if matches!(st.position, Position::Relative) {
                         let dx = st.inset[3].unwrap_or_else(|| -st.inset[1].unwrap_or(0.0));
                         let dy = st.inset[0].unwrap_or_else(|| -st.inset[2].unwrap_or(0.0));
-                        shift_items(&mut page.items[item_start..], dx, dy);
+                        shift_placed(&mut page, placed_from, dx, dy);
                     }
                 }
                 cursor += box_h + pitch * 0.5;
@@ -8703,7 +8802,8 @@ fn layout_chapters_inner(
                     new_page(&mut pages, &mut page, &mut cursor);
                 }
                 let x0 = settings.page_width - margin - cursor - box_w;
-                let item_start = page.items.len();
+                let placed_from = PlacedFrom::now(&page);
+                let item_start = placed_from.items;
                 if let Some(st) = style {
                     let (bg, border_img, mask_img) = box_images(st, book, &mut bg_cache);
                     page.items.extend(paint_box(
@@ -8732,7 +8832,7 @@ fn layout_chapters_inner(
                     if matches!(st.position, Position::Relative) {
                         let dx = st.inset[3].unwrap_or_else(|| -st.inset[1].unwrap_or(0.0));
                         let dy = st.inset[0].unwrap_or_else(|| -st.inset[2].unwrap_or(0.0));
-                        shift_items(&mut page.items[item_start..], dx, dy);
+                        shift_placed(&mut page, placed_from, dx, dy);
                     }
                 }
                 cursor += box_w + pitch * 0.5;
@@ -9313,7 +9413,7 @@ fn layout_chapters_inner(
                         }
                         let chunk = (lines.len() - idx).min(rows_cap * n);
                         let per_col = chunk.div_ceil(n).min(rows_cap).max(1);
-                        let insert_at = page.items.len();
+                        let placed_from = PlacedFrom::now(&page);
                         let start_cursor = cursor;
                         let mut col_height = 0.0f32;
                         for col in 0..n {
@@ -9463,9 +9563,7 @@ fn layout_chapters_inner(
                                     }
                                 }
                             }
-                            let tail = page.items.split_off(insert_at);
-                            page.items.extend(rects);
-                            page.items.extend(tail);
+                            insert_behind(&mut page, placed_from, rects);
                         }
                         if idx < lines.len() {
                             line_no = 0;
@@ -9481,7 +9579,8 @@ fn layout_chapters_inner(
                     struct Frag {
                         /// Index into `pages`; None = the current page.
                         page_idx: Option<usize>,
-                        insert_at: usize,
+                        /// その断片の行を置き始めた所。背景と枠は表示項目のここへ差し込む。
+                        placed_from: PlacedFrom,
                         start_cursor: f32,
                         end_cursor: f32,
                         max_len: f32,
@@ -9534,7 +9633,7 @@ fn layout_chapters_inner(
                         };
                         let mut acc = 0.0f32;
                         for part in &parts {
-                            let at = page.items.len();
+                            let placed_from = PlacedFrom::now(&page);
                             let part_start = acc;
                             for (line, advance) in &part.lines {
                                 if vertical {
@@ -9583,12 +9682,10 @@ fn layout_chapters_inner(
                                     &mut bg_cache,
                                 );
                                 let count = rects.len();
-                                let tail = page.items.split_off(at);
-                                page.items.extend(rects);
-                                page.items.extend(tail);
+                                insert_behind(&mut page, placed_from, rects);
                                 if let Some(st) = style {
                                     apply_block_paint(
-                                        &mut page.items[at + count..],
+                                        &mut page.items[placed_from.items + count..],
                                         st,
                                         x0,
                                         y0,
@@ -9660,7 +9757,7 @@ fn layout_chapters_inner(
                         if boxed && frag.is_none() {
                             frag = Some(Frag {
                                 page_idx: None,
-                                insert_at: page.items.len(),
+                                placed_from: PlacedFrom::now(&page),
                                 start_cursor: if frags.is_empty() {
                                     frag_start_cursor
                                 } else {
@@ -9799,11 +9896,13 @@ fn layout_chapters_inner(
                             Some(p) => p,
                             None => &mut page,
                         };
-                        let at = f.insert_at.min(target.items.len());
-                        let tail = target.items.split_off(at);
+                        let from = PlacedFrom {
+                            items: f.placed_from.items.min(target.items.len()),
+                            links: f.placed_from.links.min(target.links.len()),
+                        };
+                        let at = from.items;
                         let rect_count = rects.len();
-                        target.items.extend(rects);
-                        target.items.extend(tail);
+                        insert_behind(target, from, rects);
                         if let Some(st) = style_ref {
                             apply_block_paint(
                                 &mut target.items[at + rect_count..],
@@ -9816,7 +9915,7 @@ fn layout_chapters_inner(
                             if matches!(st.position, Position::Relative) {
                                 let dx = st.inset[3].unwrap_or_else(|| -st.inset[1].unwrap_or(0.0));
                                 let dy = st.inset[0].unwrap_or_else(|| -st.inset[2].unwrap_or(0.0));
-                                shift_items(&mut target.items[at..], dx, dy);
+                                shift_placed(target, from, dx, dy);
                             }
                         }
                     }
@@ -9850,6 +9949,7 @@ fn layout_chapters_inner(
                 height,
                 href,
                 alt,
+                link,
                 object_fit,
                 object_position,
                 style: img_style,
@@ -9965,6 +10065,7 @@ fn layout_chapters_inner(
                             href: href.clone(),
                             alt: alt.clone(),
                             crop,
+                            link: link.clone(),
                         })),
                         intrinsic_width: img.width(),
                         intrinsic_height: img.height(),
@@ -10045,6 +10146,7 @@ fn layout_chapters_inner(
                             href: href.clone(),
                             alt: alt.clone(),
                             crop,
+                            link: link.clone(),
                         })),
                         intrinsic_width: img.width(),
                         intrinsic_height: img.height(),
@@ -10191,6 +10293,31 @@ fn layout_chapters_inner(
     // 字体が字数より増やす字形の余地を使い切ったら、章に 1 回だけ知らせる（本文は切らない）。
     if shaper.take_glyph_limit_hit() {
         note_cut(LayoutCeiling::GlyphAllowance(shaper.glyph_allowance()));
+    }
+
+    // 位置の調整がすべて済んでから、`transform` のある字と画像のリンクの矩形を、
+    // 変形した 4 隅を囲む矩形にする。
+    for page in &mut pages {
+        cover_transformed_glyphs(page);
+        // リンクの中の画像には、描く矩形の `LinkArea` を作る。文字のリンクより後に
+        // 足して、重なる所は画像のリンクを先に当てる。
+        for item in &page.items {
+            let DisplayItem::Image(image) = item else {
+                continue;
+            };
+            let Some(href) = image.meta.as_ref().and_then(|m| m.link.as_ref()) else {
+                continue;
+            };
+            if image.rect.width > 0.0 && image.rect.height > 0.0 {
+                page.links.push(LinkArea {
+                    glyphs: 0..0,
+                    rect: transformed_bounds(image.rect, item.effects().transform),
+                    target: LinkTarget::External {
+                        href: href.to_string(),
+                    },
+                });
+            }
+        }
     }
 
     // Resolve in-book link targets to chapter + char offset.
