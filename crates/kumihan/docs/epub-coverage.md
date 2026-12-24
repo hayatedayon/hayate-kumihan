@@ -93,7 +93,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | float/clear、段組み | 対応済み | 縦横両方、段内float。文字のブロックのfloatは、すぐ後ろの兄弟のブロックが `overflow` を `visible` 以外にしているときだけ横に並べる（番号のラベルと本文の形）。範囲外は、後ろが `overflow: visible` の段落の回り込み、右と左のfloatの組み合わせ、floatの中のfloat、`shape-outside`、行内のfloat、段組み・表・flex・grid の中のfloat（いずれもfloatを使わず縦に積む普通のブロックと同じに組む） |
 | display:none、visibility、opacity | 対応済み | visibility:hiddenは空間を保持、collapseは詰める |
 | text-transform、small-caps | 対応済み | 小文字を縮小した大文字で組む（all-small-caps含む） |
-| white-space、word-break、hyphens | 対応済み | ハイフネーションは辞書なし保守規則＋ソフトハイフン。`pre` は改行で行を分け、1 行より長い語を字の間で折り返し、最初の行に本文の字下げを掛けず、`break-spaces` は `pre-wrap` と同じに読む |
+| white-space、word-break、hyphens | 対応済み | `hyphens: none` の本は語を分けず、`manual` の本はソフトハイフンの位置だけで分ける。`auto` の本は、設定 `LayoutSettings::hyphenation` が `Off` でなければ、綴りから推測した位置でも分ける。指定の無い本は、この設定が `Auto`（既定）のときだけ、綴りから推測した位置でも分ける。`pre` は改行で行を分け、1 行より長い語を字の間で折り返し、最初の行に本文の字下げを掛けず、`break-spaces` は `pre-wrap` と同じに読む |
 | vertical-align（super/sub） | 対応済み | sup/subのUA既定含む |
 | list-style-type | 対応済み | 十進・英字・ローマ・漢数字・かな等 |
 | page-break / break-before/after/inside | 対応済み | inside avoidは可能な範囲 |

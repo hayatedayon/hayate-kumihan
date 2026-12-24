@@ -497,6 +497,27 @@ pub enum PageSide {
     Right,
 }
 
+/// Where the engine may hyphenate a word, set in
+/// [`LayoutSettings::hyphenation`].
+///
+/// The CSS `hyphens` property of the book applies under every value: `none`
+/// never hyphenates, not even at a soft hyphen (U+00AD), and `manual` hyphenates
+/// only at the soft hyphens of the book.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Hyphenation {
+    /// Follows the CSS of the book, and hyphenates automatically where the CSS
+    /// says nothing.
+    #[default]
+    Auto,
+    /// Follows the CSS of the book, and does not hyphenate automatically where
+    /// the CSS says nothing (the initial value of CSS is `manual`).
+    FollowCss,
+    /// Never hyphenates automatically, not even where the CSS says `auto`. Soft
+    /// hyphens in the book still apply.
+    Off,
+}
+
 /// How [`BookSession::layout_chapter_scroll`] arranges a
 /// chapter for scrolling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -810,6 +831,9 @@ pub struct LayoutSettings {
     /// `zh-Hans` share a key, so do `en` and `fr`, and text that is not a tag,
     /// `und` or `zxx` is the same as `None`.
     pub default_language: Option<String>,
+    /// Where long words may be hyphenated. The default is
+    /// [`Hyphenation::Auto`].
+    pub hyphenation: Hyphenation,
     /// The page size a font size is capped by, when it is not the page itself.
     /// A scroll lays out on a strip 2M px long on one axis; without this, the
     /// cap would be 2M px and a single glyph could ask for gigabytes.
@@ -980,6 +1004,7 @@ impl Default for LayoutSettings {
             override_css_color: false,
             non_linear: NonLinear::OutOfFlow,
             default_language: None,
+            hyphenation: Hyphenation::Auto,
             font_size_cap: None,
         }
     }
@@ -1068,6 +1093,7 @@ impl LayoutSettings {
             override_css_color: _,
             non_linear: _,
             default_language,
+            hyphenation: _,
             font_size_cap: _,
         } = self;
         let positive = |name: &'static str, v: f32| -> Result<()> {
@@ -2096,6 +2122,43 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(search_book(&book, "海", &opts).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn search_skips_soft_hyphens_and_the_hit_covers_them() {
+        let book = book_with("<html><body><p>a regu\u{ad}lar\u{ad}ly set page</p></body></html>");
+        let hits = search_book(&book, "regularly", &SearchOptions::default()).unwrap();
+        assert_eq!(hits.len(), 1);
+        // 2 から始まり、間の soft hyphen 2 つを含んで 11 字。
+        assert_eq!(hits[0].position.char_offset.get(), 2);
+        assert_eq!(hits[0].char_len, 11);
+        // 語の端の soft hyphen は範囲に入れない。
+        let hits = search_book(&book, "regu", &SearchOptions::default()).unwrap();
+        assert_eq!(
+            (hits[0].position.char_offset.get(), hits[0].char_len),
+            (2, 4)
+        );
+        // 写した文に soft hyphen が入っていても当たる。soft hyphen だけでは何も当たらない。
+        let hits = search_book(&book, "regu\u{ad}larly", &SearchOptions::default()).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(search_book(&book, "\u{ad}", &SearchOptions::default())
+            .unwrap()
+            .is_empty());
+        let regex = SearchOptions {
+            regex: true,
+            ..Default::default()
+        };
+        #[cfg(feature = "regex")]
+        {
+            let hits = search_book(&book, "reg\\w+y", &regex).unwrap();
+            assert_eq!((hits.len(), hits[0].char_len), (1, 11));
+            // 式に書いた soft hyphen は、除いた後の本文には当たらない。
+            assert!(search_book(&book, "regu\u{ad}lar", &regex)
+                .unwrap()
+                .is_empty());
+        }
+        #[cfg(not(feature = "regex"))]
+        let _ = regex;
     }
 
     #[test]
@@ -3353,6 +3416,68 @@ mod layout_tests {
             hyphenated("so the \u{201c}internationalization\u{201d} of everything went on");
         assert!(plain > 0, "the plain word must hyphenate ({plain})");
         assert!(quoted > 0, "the quoted word must hyphenate ({quoted})");
+    }
+
+    /// 幅を変えながら組み、行末に足したハイフンの数を数える。
+    fn added_hyphens(css: &str, text: &str, hyphenation: Hyphenation) -> usize {
+        let html = format!(
+            r#"<html><body><p style="text-indent: 0; text-align: left; {css}">{text}</p></body></html>"#
+        );
+        let book = book(vec![html.as_str()], false);
+        let mut count = 0;
+        for len in (100..=300).step_by(4) {
+            let settings = LayoutSettings {
+                page_width: len as f32 + 40.0,
+                page_height: 6000.0,
+                margin: 20.0,
+                font_size: 24.0,
+                hyphenation,
+                ..LayoutSettings::default()
+            };
+            let pages = Engine::new()
+                .session(book.clone())
+                .unwrap()
+                .layout(&settings)
+                .unwrap()
+                .pages;
+            count += glyphs(&pages[0])
+                .iter()
+                .filter(|g| g.annotation && g.ch == '-')
+                .count();
+        }
+        count
+    }
+
+    #[test]
+    fn hyphens_and_the_setting_decide_where_a_word_is_split() {
+        use Hyphenation::{Auto, FollowCss, Off};
+        let word = "so the internationalization of everything went on";
+        // 1 語の中の soft hyphen だけで切れる形（長さは自動の切れ目と重ならなくてよい）。
+        let soft = "so the interna\u{ad}tionaliza\u{ad}tion of everything went on";
+        // 指定なし: 既定は自動、FollowCss と Off は切らない。
+        assert!(added_hyphens("", word, Auto) > 0);
+        assert_eq!(added_hyphens("", word, FollowCss), 0);
+        assert_eq!(added_hyphens("", word, Off), 0);
+        // manual と initial は自動で切らないが、soft hyphen は効く。
+        for css in [
+            "hyphens: manual",
+            "hyphens: initial",
+            "-epub-hyphens: manual",
+            "-moz-hyphens: manual",
+        ] {
+            assert_eq!(added_hyphens(css, word, Auto), 0, "{css}");
+            assert!(added_hyphens(css, soft, Auto) > 0, "{css}");
+        }
+        // auto は FollowCss でも切る。Off は自動を止めて soft hyphen は残す。
+        assert!(added_hyphens("hyphens: auto", word, FollowCss) > 0);
+        assert_eq!(added_hyphens("hyphens: auto", word, Off), 0);
+        assert!(added_hyphens("hyphens: auto", soft, Off) > 0);
+        assert!(added_hyphens("", soft, FollowCss) > 0);
+        // unset は継ぐので指定なしのまま（既定では自動）。
+        assert!(added_hyphens("hyphens: unset", word, Auto) > 0);
+        // none は soft hyphen も使わない。
+        assert_eq!(added_hyphens("hyphens: none", word, Auto), 0);
+        assert_eq!(added_hyphens("hyphens: none", soft, Auto), 0);
     }
 
     /// 行（縦書きは列）の先頭の字と末尾の字（空白を除く）を、行の長さごとに集めて調べる。

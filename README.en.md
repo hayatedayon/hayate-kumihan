@@ -20,6 +20,7 @@ The public API will change until 0.2.0 is released.
 
 - It typesets vertical and horizontal text, line-breaking rules (kinsoku), ruby, tate-chu-yoko, emphasis dots, multiple columns, tables, flex and grid, MathML and SVG.
 - It typesets English words inside vertical text sideways (yokodaoshi).
+- Long words in Latin script are split at line ends according to the book's CSS `hyphens`, and the `hyphenation` field of `LayoutSettings` chooses what happens to books that do not set it.
 - It provides the features a reading app relies on, such as full-text search, spread and progress calculations, and the ability to express a position with an EPUB CFI.
 - `linear="no"` chapters (such as notes) are left out of the book's flow and of search by default. Pass `NonLinear::InFlow` in the `non_linear` field of `LayoutSettings` and `SearchOptions` to put every chapter in the flow, in spine order, and in search.
 - It also ships a reference renderer that draws display lists (tiny-skia) and a CLI for checking.

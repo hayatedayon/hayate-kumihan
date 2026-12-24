@@ -131,6 +131,8 @@ GlyphPlacement | struct | {  ..private }
 Highlight | struct [non_exhaustive] | { chapter_index: usize, range: TextRange, color: Color }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
     .new:fn(chapter_index: usize, range: TextRange, color: Color) -> Self
+Hyphenation | enum [non_exhaustive] | { Auto, FollowCss, Off }
+    traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
 ImageHandle | struct | {  ..private }
     traits: Clone, Debug
     .width:fn(self: &Self) -> u32
@@ -158,7 +160,7 @@ ImagePlacement | struct | {  ..private }
 Layout | struct [non_exhaustive] | { pages: Vec<Page>, warnings: Vec<LayoutWarning> ..private }
     traits: Clone, Debug
     .font_environment_key:fn(self: &Self) -> FontEnvironmentKey
-LayoutSettings | struct [non_exhaustive] | { page_width: f32, page_height: f32, margin: f32, margin_top: Option<f32>, margin_right: Option<f32>, margin_bottom: Option<f32>, margin_left: Option<f32>, gutter: f32, page_side: PageSide, max_line_length: Option<f32>, font_size: f32, font_family: String, generic_families: BTreeMap<GenericFamily, Vec<String>>, line_pitch: Option<f32>, ruby_scale: f32, ruby_visible: bool, letter_spacing: f32, writing_mode: Option<WritingMode>, text_color: Option<Color>, background_color: Option<Color>, override_css_color: bool, non_linear: NonLinear, default_language: Option<String> ..private }
+LayoutSettings | struct [non_exhaustive] | { page_width: f32, page_height: f32, margin: f32, margin_top: Option<f32>, margin_right: Option<f32>, margin_bottom: Option<f32>, margin_left: Option<f32>, gutter: f32, page_side: PageSide, max_line_length: Option<f32>, font_size: f32, font_family: String, generic_families: BTreeMap<GenericFamily, Vec<String>>, line_pitch: Option<f32>, ruby_scale: f32, ruby_visible: bool, letter_spacing: f32, writing_mode: Option<WritingMode>, text_color: Option<Color>, background_color: Option<Color>, override_css_color: bool, non_linear: NonLinear, default_language: Option<String>, hyphenation: Hyphenation ..private }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     .validate:fn(self: &Self) -> Result<()>
 LayoutWarning | struct [non_exhaustive] | { kind: LayoutWarningKind, chapter_index: Option<usize>, message: String }
