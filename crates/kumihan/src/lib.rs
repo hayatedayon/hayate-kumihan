@@ -407,6 +407,8 @@ mod test_scaling_check {
     }
 }
 #[cfg(test)]
+mod heading_table_tests;
+#[cfg(test)]
 mod html_light_tests;
 #[cfg(test)]
 mod html_relations_tests;
@@ -4217,6 +4219,45 @@ mod layout_tests {
             book.text_range(9, TextRange::new(CharOffset::new(0), CharOffset::new(3))),
             ""
         );
+    }
+
+    /// 見出しの目次の位置は、本文・組版・検索・CFI と同じ数え方で、飛んだページに見出しの字がある。
+    #[test]
+    fn a_heading_toc_offset_is_counted_like_the_page() {
+        use crate::cfi::{cfi_for_position, resolve_cfi};
+        // 同じ字を本文の前の方に置き、コメントと `template` を挟んで、下ごしらえ後の位置も確かめる。
+        let filler = "<p>終章の前の本文。</p>".repeat(80);
+        let html = format!(
+            "<html><body><!-- <h1>旧</h1> --><p>終章を読む。</p>{filler}<template><h1>雛形</h1></template>\
+             <h1><ruby>終<rt>しゅう</rt></ruby>章</h1><p>本文。</p></body></html>"
+        );
+        let book = crate::formats::parse_html_book(&html, "hint").unwrap();
+        let entry = &book.toc[0];
+        let offset = entry.char_offset.unwrap().get();
+        let plain: Vec<char> = crate::book::chapter_plain_text(&book.chapters[0])
+            .chars()
+            .collect();
+        assert_eq!(String::from_iter(&plain[offset..offset + 2]), "終章");
+        let at = BookPosition::new(0, CharOffset::new(offset));
+        let cfi = cfi_for_position(&book, at).unwrap();
+        assert_eq!(resolve_cfi(&book, &cfi), Some(at));
+        let hits = crate::search::search_book(&book, "終章", &Default::default()).unwrap();
+        assert_eq!(hits.last().unwrap().position, at);
+        let pages = Engine::new()
+            .session(book.clone())
+            .unwrap()
+            .layout(&small_settings())
+            .unwrap()
+            .pages;
+        let page = pages
+            .iter()
+            .position(|page| {
+                glyphs(page)
+                    .iter()
+                    .any(|g| !g.annotation && g.char_offset as usize == offset && g.ch == '終')
+            })
+            .expect("the heading is on a page");
+        assert!(page > 0, "the heading is not on the first page");
     }
 
     #[test]

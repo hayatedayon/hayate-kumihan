@@ -219,6 +219,8 @@ pub struct ParsedChapter {
         )
     )]
     pub semantics: Vec<SemanticEntry>,
+    /// 見出しの開きタグのバイト位置と、最初の見える字の文字位置（求めた読みだけ）。
+    pub(crate) headings: Vec<(usize, usize)>,
 }
 
 /// One `epub:type`-annotated element in a chapter.
