@@ -264,7 +264,6 @@ pub(super) fn drawn_size(
 }
 
 /// 面がその字形の色のビットマップを（大きさによらず）持つか。断るかどうかは見ない。
-#[cfg(test)]
 pub(super) fn has_bitmap(data: &[u8], index: u32, glyph: u16) -> bool {
     let Ok(face) = FontRef::from_index(data, index) else {
         return false;

@@ -13,7 +13,7 @@
 use hayate_kumihan::fixed_layout::{fixed_layout_spread_page, fixed_layout_spreads};
 use hayate_kumihan::search::{search_book, search_highlights};
 use hayate_kumihan::{Color, Engine, Highlight, LayoutSettings, SearchOptions, WritingMode};
-use hayate_kumihan_render_tiny_skia::Renderer;
+use hayate_kumihan_render_tiny_skia::{RenderOptions, Renderer};
 use std::path::PathBuf;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -185,7 +185,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut renderer = Renderer::new();
-    let pixmap = renderer.render(page_data, engine.fonts(), scale)?;
+    let pixmap = renderer
+        .render(page_data, &RenderOptions::new(scale))?
+        .into_pixmap();
     pixmap.save_png(&out_path)?;
     println!("wrote {}", out_path.display());
     Ok(())

@@ -78,7 +78,7 @@ impl Canvas {
                     }
                 }
                 DisplayItem::Glyph(glyph) => {
-                    let Some(bitmap) = fonts.glyph_image(glyph, 1.0) else {
+                    let Ok(Some(bitmap)) = fonts.glyph_image(glyph, 1.0) else {
                         continue;
                     };
                     let at = glyph.image_position(&bitmap);

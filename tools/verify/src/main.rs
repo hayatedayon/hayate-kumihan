@@ -969,12 +969,16 @@ fn pixsum(out: &Path) {
     let mut w = BufWriter::new(File::create(out).expect("表を作る"));
     for path in list_books() {
         let name = file_name(&path);
-        let (engine, pages) = layout_book(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let (_engine, pages) = layout_book(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
         let mut renderer = hayate_kumihan_render_tiny_skia::Renderer::new();
         for (i, p) in pages.iter().enumerate() {
             let pm = renderer
-                .render(p, engine.fonts(), verify_scale())
-                .expect("描く");
+                .render(
+                    p,
+                    &hayate_kumihan_render_tiny_skia::RenderOptions::new(verify_scale()),
+                )
+                .expect("描く")
+                .into_pixmap();
             let rotated = p
                 .items()
                 .iter()

@@ -62,6 +62,7 @@ DisplayItem | enum [non_exhaustive] | { Glyph(GlyphPlacement), Rect(RectPlacemen
     traits: Clone, Debug
     .translate:fn(self: &mut Self, dx: f32, dy: f32)
     .bounds:fn(self: &Self) -> Rect
+    .paint_bounds:fn(self: &Self) -> Rect
     .effects:fn(self: &Self) -> &DisplayEffects
 Engine | struct | {  ..private }
     traits: Debug, Default
@@ -100,7 +101,7 @@ FontWeight | struct | (pub u16)
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 Fonts | struct | {  ..private }
     traits: Clone, Debug
-    .glyph_image:fn(self: &Self, glyph: &GlyphPlacement, scale: f32) -> Option<GlyphImage>
+    .glyph_image:fn(self: &Self, glyph: &GlyphPlacement, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
     .clear_glyph_cache:fn(self: &Self)
     .font_data:fn(self: &Self, id: FontId) -> Option<FontData>
 Format | enum [non_exhaustive] | { Epub, Aozora, Html, Markdown, Fb2, Mobi, Kfx, Pdb, Pdf, Cbz, Cb7, Cbt, Mhtml, Warc, Webpub, Fbz, Rst, Org, AsciiDoc, Tex, Rtf, Docx, Odt, Xps, Zip }
@@ -109,6 +110,8 @@ Format | enum [non_exhaustive] | { Epub, Aozora, Html, Markdown, Fb2, Mobi, Kfx,
     .from_extension:fn(extension: &str) -> Result<Format>
 GenericFamily | enum [non_exhaustive] | { Serif, SansSerif, Monospace, Cursive, Fantasy }
     traits: Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, StructuralPartialEq
+GlyphError | enum [non_exhaustive] | { InvalidScale, UnknownFont, TooLarge, Failed }
+    traits: Clone, Copy, Debug, Display, Eq, Error, PartialEq, StructuralPartialEq
 GlyphFlags | struct | (_)
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     .empty:fn() -> Self
@@ -208,6 +211,8 @@ Page | struct | {  ..private }
     .height:fn(self: &Self) -> f32
     .items:fn(self: &Self) -> &[DisplayItem]
     .links:fn(self: &Self) -> &[LinkArea]
+    .fonts:fn(self: &Self) -> Option<&Fonts>
+    .items_in:fn(self: &Self, rect: Rect) -> impl Iterator
     .background:fn(self: &Self) -> Option<Color>
     .range:fn(self: &Self) -> ChapterRange
     .position:fn(self: &Self) -> BookPosition
@@ -425,6 +430,7 @@ display::DisplayItem | enum [non_exhaustive] | { Glyph(GlyphPlacement), Rect(Rec
     traits: Clone, Debug
     .translate:fn(self: &mut Self, dx: f32, dy: f32)
     .bounds:fn(self: &Self) -> Rect
+    .paint_bounds:fn(self: &Self) -> Rect
     .effects:fn(self: &Self) -> &DisplayEffects
 display::FilterFn | enum [non_exhaustive] | { Blur(f32), Brightness(f32), Contrast(f32), Grayscale(f32), Sepia(f32), Saturate(f32), HueRotate(f32), Invert(f32), Opacity(f32), DropShadow(Shadow) }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
@@ -501,6 +507,8 @@ display::Page | struct | {  ..private }
     .height:fn(self: &Self) -> f32
     .items:fn(self: &Self) -> &[DisplayItem]
     .links:fn(self: &Self) -> &[LinkArea]
+    .fonts:fn(self: &Self) -> Option<&Fonts>
+    .items_in:fn(self: &Self, rect: Rect) -> impl Iterator
     .background:fn(self: &Self) -> Option<Color>
     .range:fn(self: &Self) -> ChapterRange
     .position:fn(self: &Self) -> BookPosition
@@ -585,9 +593,11 @@ fonts::FontWeight | struct | (pub u16)
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 fonts::Fonts | struct | {  ..private }
     traits: Clone, Debug
-    .glyph_image:fn(self: &Self, glyph: &GlyphPlacement, scale: f32) -> Option<GlyphImage>
+    .glyph_image:fn(self: &Self, glyph: &GlyphPlacement, scale: f32) -> std::result::Result<Option<GlyphImage>, GlyphError>
     .clear_glyph_cache:fn(self: &Self)
     .font_data:fn(self: &Self, id: FontId) -> Option<FontData>
+fonts::GlyphError | enum [non_exhaustive] | { InvalidScale, UnknownFont, TooLarge, Failed }
+    traits: Clone, Copy, Debug, Display, Eq, Error, PartialEq, StructuralPartialEq
 fonts::GlyphFlags | struct | (_)
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     .empty:fn() -> Self
@@ -694,9 +704,38 @@ speech::book_ssml | function | fn(book: &Book, options: &SsmlOptions) -> Ssml
 speech::chapter_ssml | function | fn(book: &Book, chapter_index: usize, options: &SsmlOptions) -> Ssml
 speech::speech_segments | function | fn(book: &Book, chapter_index: usize, options: &SpeechOptions) -> Vec<SpeechSegment>
 # hayate-kumihan-render-tiny-skia
+ImageFailure | struct | {  ..private }
+    traits: Clone, Debug
+    .id:fn(self: &Self) -> ImageId
+    .href:fn(self: &Self) -> Option<&str>
+    .kind:fn(self: &Self) -> ErrorKind
+PixelRect | struct | { x: u32, y: u32, width: u32, height: u32 }
+    traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    .new:fn(x: u32, y: u32, width: u32, height: u32) -> Self
+RenderOptions | struct | {  ..private }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+    .new:fn(scale: f32) -> Self
+    .with_window:fn(self: Self, window: PixelRect) -> Self
+    .scale:fn(self: &Self) -> f32
+    .window:fn(self: &Self) -> Option<PixelRect>
+RenderReport | struct | {  ..private }
+    traits: Clone, Debug, Default
+    .items_drawn:fn(self: &Self) -> usize
+    .items_skipped:fn(self: &Self) -> usize
+    .images_not_drawn:fn(self: &Self) -> usize
+    .image_failures:fn(self: &Self) -> &[ImageFailure]
+    .glyphs_not_drawn:fn(self: &Self) -> usize
+    .effects_dropped:fn(self: &Self) -> usize
+    .is_clean:fn(self: &Self) -> bool
+Rendered | struct | {  ..private }
+    traits: Debug
+    .pixmap:fn(self: &Self) -> &Pixmap
+    .report:fn(self: &Self) -> &RenderReport
+    .into_pixmap:fn(self: Self) -> Pixmap
+    .into_parts:fn(self: Self) -> (Pixmap, RenderReport)
 Renderer | struct | {  ..private }
     traits: Debug, Default
     .new:fn() -> Self
-    .render:fn(self: &mut Self, page: &Page, fonts: &Fonts, scale: f32) -> Result<Pixmap>
-    .render_into:fn(self: &mut Self, page: &Page, fonts: &Fonts, target: &mut PixmapMut<'_>, scale: f32) -> Result<()>
+    .render:fn(self: &mut Self, page: &Page, options: &RenderOptions) -> Result<Rendered>
+    .render_into:fn(self: &mut Self, page: &Page, target: &mut PixmapMut<'_>, options: &RenderOptions) -> Result<RenderReport>
 tiny_skia | extern-reexport | tiny_skia

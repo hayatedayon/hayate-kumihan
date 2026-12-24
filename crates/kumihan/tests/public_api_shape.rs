@@ -209,5 +209,10 @@ fn a_session_takes_a_book_or_a_shared_book_and_returns_warnings_next_to_the_page
             _ => None,
         })
         .expect("a glyph");
-    assert!(session.fonts().glyph_image(glyph, 1.0).is_some());
+    assert!(session
+        .fonts()
+        .glyph_image(glyph, 1.0)
+        .ok()
+        .flatten()
+        .is_some());
 }
