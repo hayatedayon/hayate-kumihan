@@ -1196,7 +1196,7 @@ pub(crate) fn parse_chapter_inner(
                 || is_blank_line_block(&b.inlines)
                 || b.inlines.iter().any(|i| is_rule_mark(&elems, i))
         });
-    } else {
+    } else if !opts.keep_blocks {
         blocks.clear();
     }
     ParsedChapter {

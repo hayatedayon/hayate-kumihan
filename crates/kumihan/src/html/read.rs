@@ -24,10 +24,28 @@ pub(crate) fn plain_text_of_markup(xhtml: &str, href: &str) -> String {
                 build_semantics: false,
                 build_blocks: false,
                 mark_headings: false,
+                keep_blocks: false,
             },
         )
         .plain_text
     })
+}
+
+/// `chapter_plain_text` の本文と、その字の位置が指す行内の並び。要素の表と意味の情報は作らない。
+pub(crate) fn plain_text_and_blocks(xhtml: &str, href: &str) -> (String, Vec<Block>) {
+    let parsed = parse_chapter_inner(
+        xhtml,
+        href,
+        ParseChapterOpts {
+            relations: None,
+            build_plain_text: true,
+            build_semantics: false,
+            build_blocks: false,
+            mark_headings: false,
+            keep_blocks: true,
+        },
+    );
+    (parsed.plain_text, parsed.blocks)
 }
 
 /// Extract blocks of inline content (text, ruby, images) from an XHTML
@@ -46,6 +64,8 @@ pub(crate) struct ParseChapterOpts {
     pub(super) build_blocks: bool,
     /// 見出し（`h1`〜`h3`）の位置を控える。見出しから目次を作る読みだけが使う。
     pub(super) mark_headings: bool,
+    /// `build_blocks` が false でも、行内の並びを持つ塊を返す（要素の表と文脈は作らない）。
+    pub(super) keep_blocks: bool,
 }
 
 /// 見出し（`h1`〜`h3`）の開きタグごとの、下ごしらえした字の中のバイト位置と、その見出しの
@@ -61,6 +81,7 @@ pub(crate) fn heading_positions(xhtml: &str, chapter_href: &str) -> Vec<(usize, 
                 build_semantics: false,
                 build_blocks: false,
                 mark_headings: true,
+                keep_blocks: false,
             },
         )
         .headings
@@ -83,6 +104,7 @@ pub(crate) fn parse_blocks_for_layout(
             build_semantics: false,
             build_blocks: true,
             mark_headings: false,
+            keep_blocks: false,
         },
     );
     (parsed.blocks, parsed.elems, parsed.anchors)
@@ -102,6 +124,7 @@ pub(crate) fn parse_chapter_anchors(xhtml: &str, chapter_href: &str) -> HashMap<
             build_semantics: false,
             build_blocks: false,
             mark_headings: false,
+            keep_blocks: false,
         },
     )
     .anchors
@@ -135,6 +158,7 @@ pub fn parse_chapter(xhtml: &str, chapter_href: &str) -> ParsedChapter {
                     build_semantics: true,
                     build_blocks: true,
                     mark_headings: false,
+                    keep_blocks: false,
                 },
             )
         },
@@ -164,6 +188,7 @@ pub(crate) fn parse_chapter_without_relations(xhtml: &str, chapter_href: &str) -
                     build_semantics: true,
                     build_blocks: true,
                     mark_headings: false,
+                    keep_blocks: false,
                 },
             )
         },
