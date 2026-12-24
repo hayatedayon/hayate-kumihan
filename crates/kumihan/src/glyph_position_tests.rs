@@ -633,9 +633,10 @@ fn a_char_that_grows_is_selected_whole_across_a_line_break() {
     // 両端そろえが字の間を広げないよう、左にそろえる。
     let css = "p { text-transform: uppercase; word-break: break-all; text-align: left; }";
     for vertical in [false, true] {
-        // 頭の字の有無で、行末に来るのが 2 字形の前か後ろかが変わる。
+        // 頭に同じ幅の S を 1 つ足すと、1 行目の終わりに来るのが 2 字形の前か後ろかが必ず入れ替わる。
+        // 違う字を足すと、字体の幅しだいで、どちらも行の切れ目が 2 字形の間に来ないことがある。
         let mut split = 0;
-        for head in ["", "a"] {
+        for head in ["", "s"] {
             let body = format!("<p>{head}{}</p>", "ß".repeat(150));
             let (pages, _) = laid_out(&body, vertical, css);
             let drawn = glyphs(&pages);
