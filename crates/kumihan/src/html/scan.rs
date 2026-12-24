@@ -36,6 +36,7 @@ pub(crate) fn decode_entities(s: &str) -> String {
             _ => {
                 let code = entity
                     .strip_prefix("#x")
+                    .or_else(|| entity.strip_prefix("#X"))
                     .and_then(|h| u32::from_str_radix(h, 16).ok())
                     .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()));
                 match code.and_then(char::from_u32) {

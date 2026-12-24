@@ -306,7 +306,7 @@ fn closes_raw_text(tail: &[u8], name: &str) -> bool {
 }
 
 /// `tag` が、中身を字のまま持つ要素（`script`・`style`）の開きタグなら、その名前。
-fn raw_text_element(tag: &str) -> Option<&'static str> {
+pub(super) fn raw_text_element(tag: &str) -> Option<&'static str> {
     ["script", "style"].into_iter().find(|name| {
         !tag.ends_with('/')
             && tag.len() >= name.len()

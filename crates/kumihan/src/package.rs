@@ -434,177 +434,163 @@ pub(crate) fn parse_viewport(value: &str) -> Option<(u32, u32)> {
     Some((width?, height?))
 }
 
+type TocEntries = Vec<(String, String, usize, Option<String>)>;
+
 /// Parse an EPUB 3 nav document: the `epub:type="toc"` nav (or the
-/// first nav), nested `ol`/`li`/`a`. Returns (label, href, level).
-pub(crate) fn parse_nav(xhtml: &str) -> Vec<(String, String, usize, Option<String>)> {
-    // Pick the toc nav region when several navs exist.
-    let region = nav_region(xhtml).unwrap_or(xhtml);
-    parse_nav_entries(region)
-}
-
-pub(crate) fn parse_nav_entries(region: &str) -> Vec<(String, String, usize, Option<String>)> {
-    let mut entries = Vec::new();
-    let mut ol_depth = 0usize;
-    let mut link: Option<(String, String, Option<String>)> = None; // (href, label, epub:type)
-    let mut rest = region;
-    while let Some(lt) = rest.find('<') {
-        let (text, tail) = rest.split_at(lt);
-        if let Some((_, label, _)) = &mut link {
-            label.push_str(&decode_entities(text));
-        }
-        let Some(gt) = tail.find('>') else { break };
-        let tag = &tail[1..gt];
-        rest = &tail[gt + 1..];
-        let closing = tag.starts_with('/');
-        let name: String = tag
-            .trim_start_matches('/')
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric())
-            .collect::<String>()
-            .to_ascii_lowercase();
-        match name.as_str() {
-            "ol" | "ul" => {
-                if closing {
-                    ol_depth = ol_depth.saturating_sub(1);
-                } else if !tag.ends_with('/') {
-                    ol_depth += 1;
-                }
-            }
-            "a" => {
-                if closing {
-                    if let Some((href, label, epub_type)) = link.take() {
-                        let label = collapse_ws(&label);
-                        if !href.is_empty() && !label.is_empty() && entries.len() < MAX_TOC_ENTRIES
-                        {
-                            entries.push((label, href, ol_depth.saturating_sub(1), epub_type));
-                        }
-                    }
-                } else if let Some(href) = tag_attr(tag, "href") {
-                    link = Some((
-                        href.into_owned(),
-                        String::new(),
-                        tag_attr(tag, "epub:type").map(|t| t.into_owned()),
-                    ));
-                }
-            }
-            _ => {}
-        }
-    }
-    entries
-}
-
-/// Slice out the `<nav epub:type="toc">...</nav>` region if present.
-pub(crate) fn nav_region(xhtml: &str) -> Option<&str> {
-    nav_region_typed(xhtml, "toc").or_else(|| {
-        // Fall back to the first nav of any type.
-        let start = xhtml.find("<nav")?;
-        let end = xhtml[start..]
-            .find("</nav>")
-            .map(|e| start + e + "</nav>".len())
-            .unwrap_or(xhtml.len());
-        Some(&xhtml[start..end])
-    })
-}
-
-/// Slice out the nav region whose `epub:type` contains `kind`
-/// (`toc`, `landmarks`, `page-list`).
-pub(crate) fn nav_region_typed<'a>(xhtml: &'a str, kind: &str) -> Option<&'a str> {
-    let mut search_from = 0;
-    while let Some(pos) = xhtml[search_from..].find("<nav") {
-        let start = search_from + pos;
-        let Some(gt) = xhtml[start..].find('>') else {
-            break;
-        };
-        let open_tag = &xhtml[start..start + gt];
-        let end = xhtml[start..]
-            .find("</nav>")
-            .map(|e| start + e + "</nav>".len())
-            .unwrap_or(xhtml.len());
-        if tag_attr(open_tag, "epub:type")
-            .map(|t| t.split_whitespace().any(|x| x == kind))
-            .unwrap_or(false)
-        {
-            return Some(&xhtml[start..end]);
-        }
-        search_from = end;
-    }
-    None
+/// first nav, or the whole document), nested `ol`/`li`/`a`.
+/// Returns (label, href, level, epub:type).
+pub(crate) fn parse_nav(xhtml: &str) -> TocEntries {
+    // 本文と同じ下ごしらえと区切り方で読む。
+    let cleaned = prepare(xhtml);
+    nav_entries_of(&cleaned, |tag| has_epub_type(tag, "toc"))
+        .or_else(|| nav_entries_of(&cleaned, |_| true))
+        .unwrap_or_else(|| list_entries(&mut Nodes::new(&cleaned), false))
 }
 
 /// Parse a typed nav (`landmarks` / `page-list`); empty when the
 /// nav document has no such section.
-pub(crate) fn parse_nav_typed(
-    xhtml: &str,
-    kind: &str,
-) -> Vec<(String, String, usize, Option<String>)> {
-    match nav_region_typed(xhtml, kind) {
-        Some(region) => parse_nav_entries(region),
-        None => Vec::new(),
+pub(crate) fn parse_nav_typed(xhtml: &str, kind: &str) -> TocEntries {
+    nav_entries_of(&prepare(xhtml), |tag| has_epub_type(tag, kind)).unwrap_or_default()
+}
+
+fn has_epub_type(tag: &str, kind: &str) -> bool {
+    tag_attr(tag, "epub:type").is_some_and(|t| t.split_whitespace().any(|x| x == kind))
+}
+
+/// `wanted` に合う最初の `nav` の中の項目。合う `nav` が無ければ `None`。
+fn nav_entries_of(xhtml: &str, wanted: impl Fn(&str) -> bool) -> Option<TocEntries> {
+    let mut nodes = Nodes::new(xhtml);
+    loop {
+        if let Node::Open(open) = nodes.next()? {
+            if open.local() == "nav" && !open.self_closing && wanted(open.tag) {
+                return Some(list_entries(&mut nodes, true));
+            }
+        }
     }
 }
 
+/// 並びの中のリンクを項目にする。`in_nav` なら、最初の `</nav>` で終える。
+fn list_entries(nodes: &mut Nodes<'_>, in_nav: bool) -> TocEntries {
+    let mut entries = Vec::new();
+    let mut list_depth = 0usize;
+    // (href, 題, epub:type, `a` を開いた所の並びの深さ)
+    let mut link: Option<(String, Gathered, Option<String>, usize)> = None;
+    // 開いている項目を、題と行き先があれば載せる。
+    let push = |entries: &mut TocEntries,
+                link: &mut Option<(String, Gathered, Option<String>, usize)>| {
+        let Some((href, label, epub_type, depth)) = link.take() else {
+            return;
+        };
+        let label = label.label();
+        if !href.is_empty() && !label.is_empty() && entries.len() < MAX_TOC_ENTRIES {
+            entries.push((label, href, depth.saturating_sub(1), epub_type));
+        }
+    };
+    for node in nodes {
+        match &node {
+            Node::Close(name) if in_nav && local_of(name) == "nav" => break,
+            Node::Open(open) if matches!(open.local(), "ol" | "ul") => {
+                if !open.self_closing {
+                    list_depth += 1;
+                }
+            }
+            Node::Close(name) if matches!(local_of(name), "ol" | "ul") => {
+                push(&mut entries, &mut link);
+                list_depth = list_depth.saturating_sub(1);
+            }
+            Node::Close(name) if matches!(local_of(name), "li" | "a") => {
+                push(&mut entries, &mut link);
+            }
+            // 自己閉じの `a` は本文の中の位置の印で、項目を閉じない。
+            Node::Open(open) if open.local() == "a" && !open.self_closing => {
+                push(&mut entries, &mut link);
+                if let Some(href) = tag_attr(open.tag, "href") {
+                    let epub_type = tag_attr(open.tag, "epub:type").map(|t| t.into_owned());
+                    link = Some((
+                        href.into_owned(),
+                        Gathered::default(),
+                        epub_type,
+                        list_depth,
+                    ));
+                }
+            }
+            _ => {
+                if let Some((_, label, _, _)) = &mut link {
+                    label.feed(&node);
+                }
+            }
+        }
+    }
+    push(&mut entries, &mut link);
+    entries
+}
+
 /// Parse an EPUB 2 NCX: nested `navPoint` under `navMap`.
-pub(crate) fn parse_ncx(ncx: &str) -> Vec<(String, String, usize, Option<String>)> {
+pub(crate) fn parse_ncx(ncx: &str) -> TocEntries {
     // Stack of open navPoints: (open sequence, label, href, level).
     // Entries close child-first, so sort by open sequence at the end
     // to restore document order.
-    let mut stack: Vec<(usize, Option<String>, Option<String>, usize)> = Vec::new();
+    let mut stack: Vec<(usize, String, Option<String>, usize)> = Vec::new();
     let mut done: Vec<(usize, String, String, usize)> = Vec::new();
     let mut seq = 0usize;
     let mut in_text = false;
-    let mut rest = ncx;
-    while let Some(lt) = rest.find('<') {
-        let (text, tail) = rest.split_at(lt);
-        if in_text {
-            if let Some((_, label, _, _)) = stack.last_mut() {
-                let decoded = decode_entities(text);
-                match label {
-                    Some(l) => l.push_str(&decoded),
-                    None => *label = Some(decoded),
+    // XML としての誤りがあっても読めるように、本文と同じ字句解析で区切る。
+    for node in Nodes::new(ncx) {
+        match node {
+            Node::Text(text) => {
+                if let Some((_, label, _, _)) = stack.last_mut().filter(|_| in_text) {
+                    label.push_str(&text);
                 }
             }
-        }
-        let Some(gt) = tail.find('>') else { break };
-        let tag = &tail[1..gt];
-        rest = &tail[gt + 1..];
-        let closing = tag.starts_with('/');
-        let name: String = tag
-            .trim_start_matches('/')
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric())
-            .collect::<String>()
-            .to_ascii_lowercase();
-        match name.as_str() {
-            "navpoint" => {
-                if closing {
-                    if let Some((seq, label, href, level)) = stack.pop() {
-                        if let (Some(label), Some(href)) = (label, href) {
-                            let label = collapse_ws(&label);
-                            if !label.is_empty() && !href.is_empty() {
-                                done.push((seq, label, href, level));
-                            }
-                        }
-                    }
-                } else if !tag.ends_with('/') && stack.len() < MAX_ELEMENT_DEPTH {
+            Node::Open(open) => match open.local() {
+                "navpoint" if !open.self_closing && stack.len() < MAX_ELEMENT_DEPTH => {
                     let level = stack.len();
-                    stack.push((seq, None, None, level));
+                    stack.push((seq, String::new(), None, level));
                     seq += 1;
                 }
-            }
-            "text" => in_text = !closing,
-            "content" if !closing => {
-                if let (Some(src), Some((_, _, href, _))) = (tag_attr(tag, "src"), stack.last_mut())
-                {
-                    *href = Some(src.into_owned());
+                "text" => in_text = !open.self_closing,
+                "content" => {
+                    if let (Some(src), Some((_, _, href, _))) =
+                        (tag_attr(open.tag, "src"), stack.last_mut())
+                    {
+                        *href = Some(src.into_owned());
+                    }
                 }
-            }
-            _ => {}
+                _ => {}
+            },
+            Node::Close(name) => match local_of(&name) {
+                "navpoint" => {
+                    if let Some(point) = stack.pop() {
+                        finish_point(point, &mut done);
+                    }
+                }
+                "text" => in_text = false,
+                _ => {}
+            },
         }
+    }
+    // 途中で切れた NCX でも、開いたままの項目を載せる。
+    while let Some(point) = stack.pop() {
+        finish_point(point, &mut done);
     }
     done.sort_by_key(|(seq, _, _, _)| *seq);
     done.into_iter()
         .map(|(_, label, href, level)| (label, href, level, None))
         .collect()
+}
+
+/// 読み終えた `navPoint` を、題と行き先があれば載せる。
+fn finish_point(
+    (seq, label, href, level): (usize, String, Option<String>, usize),
+    done: &mut Vec<(usize, String, String, usize)>,
+) {
+    let Some(href) = href else {
+        return;
+    };
+    let label = collapse_ws(&label);
+    if !label.is_empty() && !href.is_empty() {
+        done.push((seq, label, href, level));
+    }
 }
 
 pub(crate) fn collapse_ws(s: &str) -> String {

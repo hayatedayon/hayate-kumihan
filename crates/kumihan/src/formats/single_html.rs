@@ -2,6 +2,10 @@
 
 use super::common::*;
 use super::*;
+use crate::html::{
+    local_of, prepare, style_refs_prepared, tag_local_name, tag_qname, Gathered, Lexer, Node,
+    Nodes, StyleRef,
+};
 
 /// Open a single HTML/XHTML file. `<style>` content becomes the
 /// book stylesheet; scripts are never run (the layout parser
@@ -39,40 +43,136 @@ pub(crate) fn parse_html_book(html: &str, title_hint: &str) -> Result<Book> {
     crate::book::guard(|| Ok(html_book(html, title_hint)))
 }
 
+/// `<style>` の中身として本に持つ CSS の量の上限。
+const MAX_HTML_CSS_BYTES: usize = 16 * 1024 * 1024;
+
+/// 最初の `title` 要素の字。`svg` の中の `title` は図形の説明なので数えない。
+fn document_title(cleaned: &str) -> Option<String> {
+    let mut nodes = Nodes::new(cleaned);
+    let mut svg = 0usize;
+    loop {
+        match nodes.next()? {
+            Node::Open(open) if open.local() == "svg" && !open.self_closing => svg += 1,
+            Node::Close(name) if local_of(&name) == "svg" => svg = svg.saturating_sub(1),
+            Node::Open(open) if open.name == "title" && !open.self_closing && svg == 0 => break,
+            _ => {}
+        }
+    }
+    let mut title = Gathered::default();
+    for node in nodes {
+        if matches!(&node, Node::Close(name) if name == "title") {
+            return Some(title.label());
+        }
+        title.feed(&node);
+    }
+    None
+}
+
+/// `body` の開きタグの後ろから、最初の `body` の閉じタグの前まで。閉じタグを省いた文書は終わり
+/// （`</html>` があればその前）まで。開きタグが無ければ `None`。
+///
+/// 本文は元の字から切り出す（CFI は章の要素を数えるので、下ごしらえで要素を除くと位置が動く）。
+/// 閉じた `template` の中のタグは数えない。閉じない `template` は、下ごしらえと同じく除かない。
+fn body_inner(html: &str) -> Option<&str> {
+    let unclosed = unclosed_templates(html);
+    let mut lexer = Lexer::new(html);
+    let mut templates = 0usize;
+    let mut start = None;
+    // 閉じない引用符などがタグの中に飲んだ `</body` と、`</html>` の位置。
+    let mut swallowed = None;
+    let mut root_end = None;
+    while let Some(lexeme) = lexer.next_lexeme() {
+        let Some(tag) = lexer.body(&lexeme) else {
+            continue;
+        };
+        let closing = tag.starts_with('/');
+        if is_template(tag) {
+            if closing {
+                templates = templates.saturating_sub(1);
+            } else if unclosed.binary_search(&lexeme.start).is_err()
+                && !tag.trim_end().ends_with('/')
+            {
+                templates += 1;
+            }
+        }
+        if templates > 0 {
+            continue;
+        }
+        let name = tag_local_name(tag);
+        match start {
+            None if name == "body" && !closing => start = Some(lexeme.end),
+            Some(start) if name == "body" && closing => return Some(&html[start..lexeme.start]),
+            Some(_) => {
+                if name == "html" && closing {
+                    root_end.get_or_insert(lexeme.start);
+                }
+                if swallowed.is_none() {
+                    swallowed = html.as_bytes()[lexeme.start..lexeme.end]
+                        .windows(6)
+                        .position(|w| w.eq_ignore_ascii_case(b"</body"))
+                        .map(|at| lexeme.start + at);
+                }
+            }
+            None => {}
+        }
+    }
+    Some(&html[start?..swallowed.or(root_end).unwrap_or(html.len())])
+}
+
+/// 下ごしらえが除く `template` の開きタグか。
+fn is_template(tag: &str) -> bool {
+    let (prefix, local) = tag_qname(tag);
+    prefix.is_none() && local == "template"
+}
+
+/// 閉じタグの無い `template` の開きタグの位置（前から順）。
+fn unclosed_templates(html: &str) -> Vec<usize> {
+    let mut open = Vec::new();
+    let mut lexer = Lexer::new(html);
+    while let Some(lexeme) = lexer.next_lexeme() {
+        let Some(tag) = lexer.body(&lexeme) else {
+            continue;
+        };
+        if !is_template(tag) {
+            continue;
+        }
+        if tag.starts_with('/') {
+            open.pop();
+        } else if !tag.trim_end().ends_with('/') {
+            open.push(lexeme.start);
+        }
+    }
+    open
+}
+
 /// The book [`Book::from_html`] returns, before the guard.
 pub(crate) fn html_book(html: &str, title_hint: &str) -> Book {
     let lower = html.to_ascii_lowercase();
-    let extract = |tag: &str| -> Option<String> {
-        let open = format!("<{tag}");
-        let at = lower.find(&open)?;
-        let start = at + lower[at..].find('>')? + 1;
-        let end = lower[start..].find(&format!("</{tag}>"))? + start;
-        Some(html[start..end].to_string())
-    };
-    let title = extract("title")
-        .map(|t| strip_tags(&t).trim().to_string())
+    // 題・CSS・言語は、本文の読みと同じ下ごしらえを通した同じ字から読む。
+    let cleaned = prepare(html);
+    let title = document_title(&cleaned)
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| title_hint.to_string());
     let mut css = String::new();
-    let mut rest = lower.as_str();
-    let mut base = 0usize;
-    while let Some(rel) = rest.find("<style") {
-        let at = base + rel;
-        let Some(tag_end) = lower[at..].find('>') else {
-            break;
+    for style in style_refs_prepared(&cleaned, usize::MAX) {
+        // 指す先のファイルは読まないので、`<style>` の中身だけを使う。
+        let StyleRef::Inline { css: sheet, media } = style else {
+            continue;
         };
-        let start = at + tag_end + 1;
-        let Some(end) = lower[start..].find("</style>") else {
+        if css.len() >= MAX_HTML_CSS_BYTES {
             break;
-        };
-        if css.len() < 16 * 1024 * 1024 {
-            css.push_str(&html[start..start + end]);
-            css.push('\n');
         }
-        base = start + end + 8;
-        rest = &lower[base..];
+        match media.as_deref().map(str::trim) {
+            Some(media) if !media.is_empty() => {
+                css.push_str(&format!("@media {media} {{\n{sheet}\n}}\n"));
+            }
+            _ => {
+                css.push_str(&sheet);
+                css.push('\n');
+            }
+        }
     }
-    let body = extract("body").unwrap_or_else(|| html.to_string());
+    let body = body_inner(html).unwrap_or(html).to_string();
     let vertical = lower.contains("vertical-rl") || lower.contains("vertical-lr");
     let mut book = Book {
         title: title.clone(),
@@ -82,8 +182,8 @@ pub(crate) fn html_book(html: &str, title_hint: &str) -> Book {
             wrap_xhtml_with_language(
                 &title,
                 &body,
-                &language_attrs(html, &lower, "html"),
-                &language_attrs(html, &lower, "body"),
+                &language_attrs(&cleaned, "html"),
+                &language_attrs(&cleaned, "body"),
             ),
             0,
         )],

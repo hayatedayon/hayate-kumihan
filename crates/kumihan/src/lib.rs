@@ -422,6 +422,8 @@ mod test_vectors;
 mod text_decode;
 #[cfg(test)]
 mod text_float_tests;
+#[cfg(all(test, feature = "epub"))]
+mod toc_table_tests;
 mod whitespace;
 #[cfg(test)]
 mod wide_keyword_tests;

@@ -1,6 +1,7 @@
 //! Helpers the format readers share: titles, XHTML wrapping, headings, entities.
 
 use super::*;
+use crate::html::{attr_value, attributes, local_of, prepare, Gathered, Node, Nodes};
 
 pub(crate) fn title_hint(path: &Path) -> String {
     path.file_stem()
@@ -52,65 +53,29 @@ body
 }
 
 /// 文書の中の最初の `<tag ...>`（`tag` は小文字）が持つ言語の属性（`xml:lang`・`lang`）を、
-/// 書き出す形（先頭に空白を置く）にして返す。無ければ空の文字列。`lower` は `html` を小文字にしたもの。
-/// コメントの中のタグは読まず、引用符の中の `>` でタグを閉じない。同じ名前の属性は最初の 1 つだけ
-/// を返す（読む側が使うのも最初の 1 つ）。`<script>`・`<style>`・`<title>` の中の文字として書かれた
-/// `<body ...>` は見分けず、タグとして読む。
-pub(crate) fn language_attrs(html: &str, lower: &str, tag: &str) -> String {
-    let open = format!("<{tag}");
-    let mut from = 0;
-    while let Some(rel) = lower[from..].find('<') {
-        let at = from + rel;
-        if lower[at..].starts_with("<!--") {
-            match lower[at + 4..].find("-->") {
-                Some(end) => from = at + 4 + end + 3,
-                None => return String::new(),
-            }
+/// 書き出す形（先頭に空白を置く）にして返す。無ければ空の文字列。タグは本文の読みと同じ字句解析で
+/// 区切るので、コメント・CDATA・`script`・`style` の中のタグは読まない。同じ名前の属性は最初の 1 つ
+/// だけを返す（読む側が使うのも最初の 1 つ）。
+pub(crate) fn language_attrs(html: &str, tag: &str) -> String {
+    let found = Nodes::new(html).find_map(|node| match node {
+        Node::Open(open) if open.name == tag => Some(open.tag),
+        _ => None,
+    });
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = String::new();
+    for attr in found.into_iter().flat_map(attributes) {
+        // 引用符が閉じていない値は読まない。
+        if !attr.usable && !attr.value.is_empty() {
             continue;
         }
-        from = at + 1;
-        if !lower[at..].starts_with(&open) {
-            continue;
+        let name = attr.name.to_ascii_lowercase();
+        if (name == "xml:lang" || name == "lang") && !seen.contains(&name) {
+            let value = attr_value(attr.value);
+            out.push_str(&format!(" {name}=\"{}\"", escape_html(&value)));
+            seen.push(name);
         }
-        let name_end = at + open.len();
-        // `<body>` と `<bodyx>` を取り違えない。
-        if !lower[name_end..].starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
-        {
-            continue;
-        }
-        let mut quote = None;
-        let mut end = None;
-        // 引用符は、`=` の直後（空白は挟んでよい）だけで値の始まりになる。引用符で囲まない値の中の
-        // `'` は、ただの文字として読む。
-        let mut after_equals = false;
-        for (i, c) in lower[name_end..].char_indices() {
-            match (quote, c) {
-                (None, '"' | '\'') if after_equals => quote = Some(c),
-                (Some(q), c) if c == q => quote = None,
-                (None, '>') => {
-                    end = Some(name_end + i);
-                    break;
-                }
-                _ => {}
-            }
-            if quote.is_none() && !c.is_ascii_whitespace() {
-                after_equals = c == '=';
-            }
-        }
-        let Some(end) = end else {
-            return String::new();
-        };
-        let mut seen: Vec<String> = Vec::new();
-        let mut out = String::new();
-        for (name, value) in crate::html::parse_attrs(&html[at + 1..end]) {
-            if (name == "xml:lang" || name == "lang") && !seen.contains(&name) {
-                out.push_str(&format!(" {name}=\"{}\"", escape_html(&value)));
-                seen.push(name);
-            }
-        }
-        return out;
     }
-    String::new()
+    out
 }
 
 /// The most bytes of chapter text that looking up heading offsets may read
@@ -183,44 +148,87 @@ pub(crate) fn heading_toc(book: &Book, href: &str) -> Vec<TocEntry> {
     };
     let plain = crate::book::chapter_plain_text(chapter);
     let mut finder = HeadingFinder::new(&plain);
-    let lower = chapter.xhtml.to_ascii_lowercase();
-    let mut pos = 0usize;
-    while pos < lower.len() && toc.len() < 10_000 {
-        let Some(rel) = lower[pos..].find("<h") else {
+    // 本文と同じ下ごしらえと区切り方で読む。
+    let cleaned = prepare(&chapter.xhtml);
+    let mut nodes = Nodes::new(&cleaned);
+    // 前の見出しを閉じた開きタグ。次の見出しとして読み直す。
+    let mut next = None;
+    while toc.len() < 10_000 {
+        let Some(node) = next.take().or_else(|| nodes.next()) else {
             break;
         };
-        let at = pos + rel;
-        let level = lower[at + 2..].chars().next().and_then(|c| c.to_digit(10));
-        let Some(level) = level.filter(|l| (1..=3).contains(l)) else {
-            pos = at + 2;
+        let Node::Open(open) = node else {
             continue;
         };
-        let Some(tag_end) = chapter.xhtml[at..].find('>') else {
-            break;
+        let Some(level) = heading_level(open.local()).filter(|level| *level < 3) else {
+            continue;
         };
-        let inner_start = at + tag_end + 1;
-        let close = format!("</h{level}>");
-        let Some(close_at) = lower[inner_start..].find(&close) else {
-            break;
-        };
-        let inner = &chapter.xhtml[inner_start..inner_start + close_at];
-        let label = strip_tags(inner).trim().to_string();
-        pos = inner_start + close_at + close.len();
+        if open.self_closing {
+            continue;
+        }
+        let mut heading = Gathered::default();
+        // HTML では、見出しはどの見出しの閉じタグでも閉じ、次の見出しの開きタグでも閉じる。
+        // 文書の終わりでも閉じる。
+        let mut own_close = false;
+        for node in nodes.by_ref() {
+            match &node {
+                Node::Close(name) if heading_level(local_of(name)).is_some() => {
+                    own_close = local_of(name) == open.local();
+                    break;
+                }
+                Node::Open(open) if heading_level(open.local()).is_some() => {
+                    next = Some(node);
+                    break;
+                }
+                _ => heading.feed(&node),
+            }
+        }
+        // 自分の閉じタグで閉じない見出しは、後ろの本文を取り込まないように、最初のブロックまで。
+        if !own_close {
+            heading.cut_at_first_block();
+        }
+        let mut label = heading.label();
         if label.is_empty() {
             continue;
         }
-        let offset = finder.find(&label);
+        truncate_chars(&mut label, MAX_HEADING_CHARS);
+        // 画像だけの見出しは、本文に探す字が無い。
+        let mut key = heading.search_key().to_string();
+        truncate_chars(&mut key, MAX_HEADING_CHARS);
+        let offset = (!key.is_empty()).then(|| finder.find(&key)).flatten();
         toc.push(TocEntry {
             label,
             href: href.to_string(),
             fragment: None,
-            level: (level - 1) as usize,
+            level,
             chapter_index: Some(0),
             char_offset: offset.map(CharOffset::new),
             epub_type: None,
         });
     }
     toc
+}
+
+/// 見出し 1 つに集める字数の上限。閉じない見出しは、後ろの本文を字にするので、ここで切る。
+const MAX_HEADING_CHARS: usize = 1_000;
+
+/// `h1`〜`h6` の段（0 から）。
+fn heading_level(name: &str) -> Option<usize> {
+    match name {
+        "h1" => Some(0),
+        "h2" => Some(1),
+        "h3" => Some(2),
+        "h4" => Some(3),
+        "h5" => Some(4),
+        "h6" => Some(5),
+        _ => None,
+    }
+}
+
+fn truncate_chars(text: &mut String, max: usize) {
+    if let Some((end, _)) = text.char_indices().nth(max) {
+        text.truncate(end);
+    }
 }
 
 pub(crate) fn strip_tags(html: &str) -> String {
@@ -340,7 +348,7 @@ mod language_attrs_tests {
     use super::*;
 
     fn attrs(html: &str, tag: &str) -> String {
-        language_attrs(html, &html.to_ascii_lowercase(), tag)
+        language_attrs(html, tag)
     }
 
     /// 出た文字列を属性として読み戻す。
