@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use super::lex::take_scanned;
 use super::*;
 use crate::test_scaling as scaling;
 
@@ -52,11 +53,24 @@ fn unclosed_elements_do_not_rescan_the_rest_of_the_chapter() {
     }
 }
 
+/// 閉じない引用符が並んでも、区切りで読む量は章の長さに比例する。時間でなく読んだ量で確かめるので、
+/// 混んだマシンでも結果は変わらない。
 #[test]
-fn unclosed_quotes_and_comment_starts_are_read_in_linear_time() {
-    grows_linearly("閉じない引用符", 3_000, |n| {
-        body(&"<p title=\"a>x</p>".repeat(n))
-    });
+fn unclosed_quotes_are_read_without_rescanning() {
+    let xhtml = body(&"<p title=\"a>x</p>".repeat(3_000));
+    take_scanned();
+    read_time(&xhtml);
+    let work = take_scanned();
+    // 引用符を読みに行ったこと（数えが働いていること）と、読み直していないこと。
+    assert!(
+        work >= xhtml.len() && work <= 24 * xhtml.len(),
+        "{work} for {} bytes",
+        xhtml.len()
+    );
+}
+
+#[test]
+fn comment_starts_are_read_in_linear_time() {
     grows_linearly("コメントの始まりの繰り返し", 20_000, |n| {
         body(&"<p>a<!--".repeat(n))
     });

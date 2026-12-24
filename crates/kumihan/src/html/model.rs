@@ -131,6 +131,8 @@ pub(super) fn is_collapsible_blank(text: &str) -> bool {
 /// 区切りの 1 字も足さない（`hr` の印と同じ。位置は次の字に寄せる）ので、保存した位置が動かない。
 /// `<br/>` を含む段落は、今までどおり字として数える。
 pub(crate) fn is_blank_line_block(inlines: &[Inline]) -> bool {
+    #[cfg(test)]
+    BLANK_CHECKED.with(|c| c.set(c.get() + inlines.len()));
     inlines
         .iter()
         .any(|i| matches!(i, Inline::Text { text, .. } if !is_collapsible_blank(text)))
@@ -138,6 +140,12 @@ pub(crate) fn is_blank_line_block(inlines: &[Inline]) -> bool {
             matches!(i, Inline::Text { text, .. }
                 if text.chars().all(|c| c.is_ascii_whitespace() || matches!(c, '\u{a0}' | '\u{3000}')))
         })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`is_blank_line_block`] に渡された行内の数の合計（テストだけ）。
+    pub(crate) static BLANK_CHECKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) fn is_blank_text(inline: &Inline) -> bool {

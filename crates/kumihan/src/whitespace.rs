@@ -430,7 +430,7 @@ mod tests {
         // タブが 1 字の幅なら、タブで区切った字はすべて 1 つの `Run` に続く。
         crate::test_scaling::assert_not_quadratic("pre-line のタブ", 20_000, |n| {
             let text = "a\t".repeat(n);
-            let start = std::time::Instant::now();
+            let start = crate::test_scaling::Stopwatch::start();
             let mut carry = Carry::LINE_START;
             let runs = process(&text, Mode::PreLine, 1, &mut carry, Next::Other);
             let spent = start.elapsed();
