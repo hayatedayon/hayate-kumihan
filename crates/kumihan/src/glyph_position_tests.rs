@@ -434,18 +434,24 @@ fn a_soft_hyphen_mark_sits_between_the_chars_around_it() {
             .filter_map(|(at, &c)| (c == '\u{ad}').then_some(at))
             .collect();
         // 幅の狭い版面で、soft hyphen のところで行を分ける。印は次の字の位置にある。
-        let settings = LayoutSettings {
-            page_width: 140.0,
-            margin: 10.0,
-            ..LayoutSettings::default()
-        };
-        let narrow = Engine::new()
-            .session(book(body, false, &css))
-            .unwrap()
-            .layout(&settings)
-            .unwrap()
-            .pages;
-        let marks = ranges(&narrow, true);
+        // 分かれる幅は字体の字の幅で変わるので、幅を変えて組む。
+        let marks: Vec<_> = [80.0, 100.0, 120.0, 140.0]
+            .into_iter()
+            .flat_map(|page_width| {
+                let settings = LayoutSettings {
+                    page_width,
+                    margin: 10.0,
+                    ..LayoutSettings::default()
+                };
+                let narrow = Engine::new()
+                    .session(book(body, false, &css))
+                    .unwrap()
+                    .layout(&settings)
+                    .unwrap()
+                    .pages;
+                ranges(&narrow, true)
+            })
+            .collect();
         assert!(!marks.is_empty(), "{white_space}: no hyphen was drawn");
         for (ch, at, len) in marks {
             assert!(
