@@ -99,8 +99,13 @@ fn linux_keeps_the_families_it_already_used_and_leaves_cursive_and_fantasy() {
     ];
     assert_eq!(
         chosen(Os::Unix, &all),
-        ["DejaVu Serif", "Open Sans", "Noto Sans Mono", "-", "-"]
+        ["Liberation Serif", "Open Sans", "Noto Sans Mono", "-", "-"]
     );
+    assert_eq!(
+        chosen(Os::Unix, &["DejaVu Serif", "Noto Serif"])[0],
+        "Noto Serif"
+    );
+    assert_eq!(chosen(Os::Unix, &["DejaVu Serif"])[0], "DejaVu Serif");
     assert_eq!(
         chosen(Os::Unix, &["Noto Serif", "Noto Sans", "DejaVu Sans Mono"]),
         ["Noto Serif", "Noto Sans", "DejaVu Sans Mono", "-", "-"]
@@ -167,6 +172,7 @@ fn a_cursive_candidate_whose_face_has_weight_zero_is_still_chosen() {
     let request = Request {
         family: Family::Cursive,
         monospace: false,
+        mincho: false,
         weight: fontdb::Weight(400),
         stretch: fontdb::Stretch::Normal,
         style: fontdb::Style::Normal,

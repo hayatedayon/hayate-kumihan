@@ -33,7 +33,8 @@ pub(super) fn build_svg_font_db(
     _wanted: &std::collections::HashSet<String>,
     _bold: bool,
     _italic: bool,
-    _preferred: Option<&str>,
+    _preferred: Option<SvgPreferred<'_>>,
+    _han: Option<crate::font_order::HanForm>,
 ) -> Arc<SvgFontDb> {
     Arc::new(SvgFontDb)
 }
@@ -520,6 +521,15 @@ pub(super) fn svg_font_emphasis(bytes: &[u8]) -> (bool, bool) {
     (bold, italic)
 }
 
+/// 本文の家族のうち、SVG の字体の一覧へ必ず写して、家族を書いていない字も向けるもの。
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "svg"), allow(dead_code))]
+pub(super) struct SvgPreferred<'a> {
+    pub(super) name: &'a str,
+    /// 漢字を持つ家族か（持つなら、漢字の代わりの面を別に足さない）。
+    pub(super) covers_cjk: bool,
+}
+
 /// Copy only the faces SVG `<text>` can actually select into a
 /// usvg fontdb. RSS matters here: every system collection copied
 /// in (Noto CJK TTCs are 18-27 MiB each) gets parsed face by
@@ -529,8 +539,10 @@ pub(super) fn svg_font_emphasis(bytes: &[u8]) -> (bool, bool) {
 /// only for families the document (or the book settings) names,
 /// generic keywords resolved to their single target family, and
 /// at most one CJK fallback file when nothing named covers
-/// Japanese. `preferred` (the Mincho family of the body) is always copied,
-/// stands in for that fallback file and takes the text that names no family.
+/// Japanese. `preferred` (the family of the body: a Mincho family, or the generic
+/// serif of a Latin book) is always copied
+/// and takes the text that names no family. A Mincho family also stands in for
+/// that fallback file.
 /// Bold/italic collections load only when the
 /// document asks for them. Built once per layout and cached by
 /// the caller; the family set accumulates across documents.
@@ -541,7 +553,8 @@ pub(super) fn build_svg_font_db(
     wanted: &std::collections::HashSet<String>,
     bold: bool,
     italic: bool,
-    preferred: Option<&str>,
+    preferred: Option<SvgPreferred<'_>>,
+    han: Option<crate::font_order::HanForm>,
 ) -> Arc<SvgFontDb> {
     use fontdb::Source as Src;
     use resvg::usvg::fontdb::Source as Dst;
@@ -568,8 +581,8 @@ pub(super) fn build_svg_font_db(
             }
         }
     }
-    // 本文の明朝を代わりにするときは、設定や文書がその名前を書いていなくても写す。
-    targets.extend(preferred.map(str::to_ascii_lowercase));
+    // 本文の家族は、設定や文書がその名前を書いていなくても写す。
+    targets.extend(preferred.map(|body| body.name.to_ascii_lowercase()));
     let face_key = |face: &fontdb::FaceInfo| match &face.source {
         Src::File(path) | Src::SharedFile(path, _) => format!("file:{}", path.display()),
         Src::Binary(arc) => format!("bin:{:p}", Arc::as_ptr(arc)),
@@ -585,13 +598,40 @@ pub(super) fn build_svg_font_db(
     });
     // Windows と macOS の明朝の表の名前は、下の名前の見分けに当たらないものがある。本文の明朝を写すなら、
     // それを代わりにして、日本語の面を別に足さず、家族を書いていない字もそれに向ける。
-    let preferred_covers = preferred.is_some_and(|preferred| {
-        fs.db().faces().any(|face| {
-            face.weight.0 < 600
-                && face.style == fontdb::Style::Normal
-                && face.families.iter().any(|(name, _)| name == preferred)
-        })
-    });
+    // 中国語・韓国語の本の代わりの面は、日本の面でなく、その地域の明朝、無ければ表の漢字の家族にする。
+    let regional = han
+        .filter(|&han| han != crate::font_order::HanForm::Ja)
+        .and_then(|han| {
+            let os = fs.os();
+            crate::font_order::mincho(os, han)
+                .chain(os.script(unicode_script::Script::Han, han).iter().copied())
+                .find_map(|family| {
+                    fs.db()
+                        .faces()
+                        .find(|face| {
+                            face.weight.0 <= 500
+                                && face.style == fontdb::Style::Normal
+                                && face
+                                    .families
+                                    .iter()
+                                    .any(|(name, _)| name.eq_ignore_ascii_case(family))
+                        })
+                        .map(|face| (family, face_key(face)))
+                })
+        });
+    // 欧文の本の総称の serif は漢字を持たないので、代わりにしない。
+    let preferred_covers = preferred
+        .filter(|body| body.covers_cjk)
+        .is_some_and(|body| {
+            fs.db().faces().any(|face| {
+                face.weight.0 < 600
+                    && face.style == fontdb::Style::Normal
+                    && face
+                        .families
+                        .iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case(body.name))
+            })
+        });
     let fallback_key = if !preferred_covers && (wants_generic_or_none || !named_covers_cjk) {
         let mut candidates: Vec<_> = fs
             .db()
@@ -614,7 +654,10 @@ pub(super) fn build_svg_font_db(
             });
             !serif
         });
-        candidates.first().map(|face| face_key(face))
+        regional
+            .as_ref()
+            .map(|(_, key)| key.clone())
+            .or_else(|| candidates.first().map(|face| face_key(face)))
     } else {
         None
     };
@@ -706,7 +749,14 @@ pub(super) fn build_svg_font_db(
                 .collect::<Vec<_>>();
             let pick = present
                 .iter()
-                .find(|n| preferred == Some(n.as_str()))
+                .find(|n| preferred.is_some_and(|body| body.name.eq_ignore_ascii_case(n)))
+                .or_else(|| {
+                    present.iter().find(|n| {
+                        regional
+                            .as_ref()
+                            .is_some_and(|(family, _)| n.eq_ignore_ascii_case(family))
+                    })
+                })
                 .or_else(|| {
                     present
                         .iter()

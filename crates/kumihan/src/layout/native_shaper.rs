@@ -69,6 +69,8 @@ pub(super) struct Spec<'a> {
     pub(super) family: Family<'a>,
     /// 等幅の道を通る。
     pub(super) monospace: bool,
+    /// 漢字・かな・ハングルを、表の前に明朝で引く。
+    pub(super) mincho: bool,
     pub(super) weight: Weight,
     pub(super) stretch: Stretch,
     pub(super) style: Style,
@@ -438,6 +440,7 @@ impl NativeShaper {
                 stretch: spec.stretch,
                 style: spec.style,
                 monospace: spec.monospace,
+                mincho: spec.mincho,
             },
             scripts,
             word,
@@ -1630,6 +1633,7 @@ mod tests {
             size: 18.0,
             family: fontdb::Family::Name("Noto Sans Arabic"),
             monospace: false,
+            mincho: false,
             weight: fontdb::Weight(400),
             stretch: fontdb::Stretch::Normal,
             style: fontdb::Style::Normal,
@@ -1677,6 +1681,7 @@ mod tests {
             size: 18.0,
             family: fontdb::Family::Name(family),
             monospace: false,
+            mincho: false,
             weight: fontdb::Weight(400),
             stretch: fontdb::Stretch::Normal,
             style: fontdb::Style::Normal,

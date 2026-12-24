@@ -23,6 +23,10 @@ pub(super) struct Shaper<'a> {
     body_setting: String,
     /// `body_setting` と地域から決めた本文の家族。最初に使うときに決める。
     body: Option<FamilyChoice>,
+    /// 欧文の本か（`latin_book`）。
+    latin: bool,
+    /// 総称を書いていない字で、明朝の段を使うか（`setting_wants_mincho`）。最初に使うときに決める。
+    setting_mincho: Option<bool>,
     /// システムや利用者の字体の面があるか。無いと、代わりの字体を探しても何も見つからない（本の字体は
     /// その本が名指ししたときしか使わない）ので、字体を決められない字は `own` で組む。
     has_other_fonts: bool,
@@ -48,6 +52,8 @@ impl<'a> Shaper<'a> {
             installed: HashMap::new(),
             body_setting: String::new(),
             body: None,
+            latin: false,
+            setting_mincho: None,
             has_other_fonts,
             own: Vec::new(),
             book_weights: HashMap::new(),
@@ -115,6 +121,13 @@ impl<'a> Shaper<'a> {
     pub(super) fn with_body_family(mut self, setting: &str) -> Self {
         self.body_setting = setting.to_string();
         self.body = None;
+        self.setting_mincho = None;
+        self
+    }
+
+    /// 欧文の本かを渡す。
+    pub(super) fn with_latin(mut self, latin: bool) -> Self {
+        self.latin = latin;
         self
     }
 
@@ -170,9 +183,8 @@ impl<'a> Shaper<'a> {
     /// 本文の家族。設定の `font_family` の並びの、入っている最初の家族か総称。どれも無いときと、
     /// `serif` に当たったときは、本の言語（なければ設定の既定の言語、OS の言語）の地域の明朝のうち
     /// 入っている最初の家族。要素の言語では変えない。明朝も無ければ、並びの最初の名前のままにして、
-    /// 代わりの字体の探し方に任せる。`serif` に当たって明朝が無いときも、本の言語が漢字の地域を決めるなら
-    /// 同じにする（欧文だけが総称の serif になって、漢字と違う調子にならないようにする）。決めないなら、
-    /// 総称の serif にする。
+    /// 代わりの字体の探し方に任せる（欧文だけが総称の serif になって、漢字と違う調子にならないように
+    /// する）。欧文の本は、明朝より先に総称の serif にする（入っていなければ明朝）。
     fn body_family(&mut self) -> FamilyChoice {
         if let Some(body) = &self.body {
             return body.clone();
@@ -194,22 +206,73 @@ impl<'a> Shaper<'a> {
                     }
                     first_name.get_or_insert(name);
                 }
-                SettingFamily::Serif => {
-                    return match self.mincho() {
-                        Some(mincho) => mincho,
-                        None if self.han.is_some() => {
-                            FamilyChoice::Name(first_name.unwrap_or_default().to_string())
-                        }
-                        None => FamilyChoice::Serif,
-                    };
-                }
+                SettingFamily::Serif => break,
                 SettingFamily::SansSerif => return FamilyChoice::SansSerif,
                 SettingFamily::Monospace => return FamilyChoice::Monospace,
                 SettingFamily::CursiveOrFantasy => return FamilyChoice::Serif,
             }
         }
+        if self.latin && self.installed_generic_serif().is_some() {
+            return FamilyChoice::Serif;
+        }
         self.mincho()
             .unwrap_or_else(|| FamilyChoice::Name(first_name.unwrap_or_default().to_string()))
+    }
+
+    /// 総称の serif の家族の名前。その家族が入っていなければ `None`。
+    pub(super) fn installed_generic_serif(&mut self) -> Option<String> {
+        let name = self.fs.db().family_name(&Family::Serif).to_string();
+        self.is_installed(&name).then_some(name)
+    }
+
+    /// CSS の並びに総称が無い字で、漢字・かな・ハングルを明朝の段で引くか。設定の並びの最初の総称が
+    /// `serif` なら引き、ほかの総称なら引かない。総称が無い設定は、本文の名前が明朝の表の家族のときと、
+    /// 名前が 1 つも入っていないときに引く。
+    fn setting_wants_mincho(&mut self) -> bool {
+        if let Some(wants) = self.setting_mincho {
+            return wants;
+        }
+        let setting = std::mem::take(&mut self.body_setting);
+        let wants = self.resolve_setting_mincho(&setting);
+        self.body_setting = setting;
+        self.setting_mincho = Some(wants);
+        wants
+    }
+
+    fn resolve_setting_mincho(&mut self, setting: &str) -> bool {
+        use crate::font_order::HanForm;
+        let generic = setting_families(setting).find_map(|family| match family {
+            SettingFamily::Name(_) => None,
+            SettingFamily::Serif => Some(true),
+            SettingFamily::SansSerif
+            | SettingFamily::Monospace
+            | SettingFamily::CursiveOrFantasy => Some(false),
+        });
+        if let Some(wants) = generic {
+            return wants;
+        }
+        let installed = setting_families(setting).find_map(|family| match family {
+            SettingFamily::Name(name) => self.installed_name(name).map(str::to_string),
+            _ => None,
+        });
+        let Some(installed) = installed else {
+            return true;
+        };
+        let os = self.fs.os();
+        [
+            HanForm::Ja,
+            HanForm::Ko,
+            HanForm::Sc,
+            HanForm::Tc,
+            HanForm::Hk,
+        ]
+        .into_iter()
+        .any(|han| crate::font_order::mincho(os, han).any(|name| name == installed))
+    }
+
+    /// 本の言語（なければ設定の既定の言語）が決めた地域。OS の言語は見ない。
+    pub(super) fn book_han(&self) -> Option<crate::font_order::HanForm> {
+        self.han
     }
 
     /// 本の言語（なければ設定の既定の言語、OS の言語）の地域。明朝を選ぶ地域。
@@ -233,6 +296,27 @@ impl<'a> Shaper<'a> {
     pub(super) fn body_mincho(&mut self) -> Option<&'static str> {
         let mincho = self.installed_mincho()?;
         matches!(self.body_family(), FamilyChoice::Name(name) if name == mincho).then_some(mincho)
+    }
+
+    /// SVG の字体の一覧で、設定の `serif` が写す家族。本文の明朝で、欧文の本は総称の serif の語
+    /// （総称の serif が入っていないときは明朝）。
+    pub(super) fn svg_serif(&mut self) -> Option<&'static str> {
+        if self.latin && self.installed_generic_serif().is_some() {
+            return Some("serif");
+        }
+        self.installed_mincho()
+    }
+
+    /// SVG の字体の一覧へ必ず写す本文の家族の名前と、それが漢字を持つ明朝か。本文が欧文の本の総称の
+    /// serif ならその家族、明朝ならその明朝。
+    pub(super) fn svg_body(&mut self) -> Option<(String, bool)> {
+        if let Some(mincho) = self.body_mincho() {
+            return Some((mincho.to_string(), true));
+        }
+        if !self.latin || !matches!(self.body_family(), FamilyChoice::Serif) {
+            return None;
+        }
+        self.installed_generic_serif().map(|name| (name, false))
     }
 
     /// `font-family` の先頭から見て、使える最初の字体か総称。先頭の字体が無いときは、
@@ -363,6 +447,8 @@ impl Shaper<'_> {
         } else {
             text
         };
+        // 頭の家族が本文の家族になるか（CSS の `serif` と、名指しがどれも無いときなど）。
+        let from_body = matches!(self.usable_family_of(style), FamilyChoice::Body);
         // 本の字体の面を引く太さと、システムや利用者の字体に任せる場合。
         let chosen = self.usable_family(style);
         let mut weight = style.weight;
@@ -439,10 +525,18 @@ impl Shaper<'_> {
             Stretch::Normal
         };
         let decided_han = style.han.or(self.han);
+        // 明朝の段を使うかは、頭の家族を出した側で決める。本の CSS の家族や字体なら CSS の並びの
+        // 最初の総称、本文の家族なら設定（本文の設定がゴシックの本で、欧文と漢字の調子を割らないように）。
+        let mincho = !monospace
+            && match style.mincho {
+                Some(mincho) if !from_body => mincho,
+                _ => self.setting_wants_mincho(),
+            };
         let spec = super::native_shaper::Spec {
             size,
             family,
             monospace,
+            mincho,
             weight: Weight(weight),
             stretch,
             style: style_of,

@@ -716,6 +716,22 @@ impl Metadata {
             .chain(self.languages.iter().take(MAX_LANGUAGES_READ))
             .find_map(|tag| crate::font_order::HanForm::of_language(tag))
     }
+
+    /// What the book's language says about whether the book is a Latin book
+    /// (a language other than Japanese, Korean and Chinese): `Some(false)` when it
+    /// decides a form of Han characters,
+    /// `Some(true)` when it names another language, `None` when it says nothing.
+    /// Reads the same tags as [`Metadata::han_form`].
+    pub(crate) fn latin_by_language(&self) -> Option<bool> {
+        if self.han_form().is_some() {
+            return Some(false);
+        }
+        self.language
+            .iter()
+            .chain(self.languages.iter().take(MAX_LANGUAGES_READ))
+            .any(|tag| crate::font_order::HanForm::names_other_language(tag))
+            .then_some(true)
+    }
 }
 
 /// One `dc:creator` / `dc:contributor` entry with its role.

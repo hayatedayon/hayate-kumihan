@@ -113,6 +113,8 @@ struct LaidPage {
 /// later (of another book, or in another session of the same engine) starts
 /// warm.
 pub struct BookSession {
+    /// 本文の見本に漢字・かな・ハングルが多いか。本は変わらないので、1 度だけ調べる。
+    mostly_cjk: std::sync::OnceLock<bool>,
     book: Arc<Book>,
     fonts: Fonts,
     /// The book's CSS family names, and the names its fonts have in the
@@ -220,6 +222,7 @@ impl BookSession {
             font_aliases,
             lease,
             max_layout_threads,
+            mostly_cjk: std::sync::OnceLock::new(),
         }
     }
 
@@ -409,6 +412,14 @@ impl BookSession {
     /// slot per requested chapter; `None` means that chapter
     /// failed on a worker and the caller should redo it
     /// serially.
+    /// 欧文の本か（`latin_book`）。
+    fn is_latin(&self, settings: &LayoutSettings) -> bool {
+        crate::latin_book::names_latin(&self.book, settings)
+            && !*self
+                .mostly_cjk
+                .get_or_init(|| crate::latin_book::mostly_cjk(&self.book))
+    }
+
     fn layout_chapters_parallel(
         &mut self,
         book: &Book,
@@ -418,6 +429,7 @@ impl BookSession {
         shared_budget: &Arc<std::sync::atomic::AtomicUsize>,
     ) -> Vec<Option<layout::LayoutOutcome>> {
         use std::sync::atomic::{AtomicUsize, Ordering};
+        let latin = self.is_latin(settings);
         // One lock takes what the pool holds, the generation of the database
         // it was made from, and one copy of the database to build more
         // workers from, so that the workers made here and their generation
@@ -502,12 +514,13 @@ impl BookSession {
                             // serially.
                             let outcome =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    layout::layout_chapter(
+                                    layout::layout_chapter_of(
                                         &mut fs,
                                         book,
                                         chapter_index,
                                         settings,
                                         font_aliases,
+                                        latin,
                                     )
                                 }));
                             match outcome {
@@ -619,14 +632,16 @@ impl BookSession {
         // 「表示できません」の代わりの表示にして、残りの章は組む。
         let book = Arc::clone(&self.book);
         let laid_out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let latin = self.is_latin(settings);
             let mut state = self.fonts.lock();
             let state = &mut *state;
-            layout::layout_chapter(
+            layout::layout_chapter_of(
                 &mut state.system,
                 &book,
                 chapter_index,
                 settings,
                 &self.font_aliases,
+                latin,
             )
         }));
         match laid_out {
@@ -671,7 +686,15 @@ impl BookSession {
         let laid_out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut state = self.fonts.lock();
             let state = &mut *state;
-            layout::layout_chapter(&mut state.system, &notice, 0, settings, &self.font_aliases)
+            // 知らせは日本語の文なので、欧文の本にしない。
+            layout::layout_chapter_of(
+                &mut state.system,
+                &notice,
+                0,
+                settings,
+                &self.font_aliases,
+                false,
+            )
         }));
         let mut pages = laid_out.map(|outcome| outcome.pages).unwrap_or_default();
         if pages.is_empty() {

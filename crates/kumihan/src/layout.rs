@@ -44,6 +44,8 @@ mod han_punctuation_tests;
 #[cfg(test)]
 mod han_weights_tests;
 mod image_decode;
+#[cfg(test)]
+mod latin_body_tests;
 mod math;
 #[cfg(test)]
 mod mincho_tests;
@@ -71,7 +73,7 @@ use math::math_item;
 use shaper::Shaper;
 use svg::{
     build_svg_font_db, svg_font_emphasis, svg_font_families, svg_has_text, SvgBookImages,
-    SvgFontCache,
+    SvgFontCache, SvgPreferred,
 };
 #[cfg(test)]
 use svg::{MAX_SVG_BOOK_IMAGES, MAX_SVG_ELEMENTS};
@@ -644,6 +646,11 @@ fn rotate_in_vertical(c: char) -> bool {
 #[derive(Clone)]
 struct RunStyle {
     family: FamilyChoice,
+    /// What the first generic family of the CSS list says about the Mincho stage:
+    /// `serif` asks for it, any other generic declines it. `None` when the list has
+    /// no generic family. It applies when the head of the run is a family or font of
+    /// the style sheet; a run whose head is the body family follows the body setting.
+    mincho: Option<bool>,
     /// `unicode-range` of the primary face; text outside it
     /// shapes with `fallback_family` (next font-family list
     /// entry, or the reader font).
@@ -779,18 +786,18 @@ fn setting_families(list: &str) -> impl Iterator<Item = SettingFamily<'_>> {
 /// 設定の `font_family` の名前と総称の語を、SVG の字体の一覧に写す家族として返す（小文字）。
 /// SVG の字は本文の家族に差し替えず、並びに書いた家族の面を写すだけ。
 ///
-/// 設定の `serif` は、どの OS でも、総称の serif の家族でなく、本文が選ぶ明朝（`mincho`。無ければ何も
-/// 足さない）にする。総称の serif を
-/// 写すと、家族を書いていない SVG の欧文がそちら（欧文だけの家族）に移る。SVG の中に `serif` と書いた字は、
-/// 総称の serif の家族のままになる。
+/// 設定の `serif` は、どの OS でも `serif` に渡した家族にする。欧文でない本では本文が選ぶ明朝（無ければ
+/// 何も足さない）で、総称の serif を写すと、家族を書いていない SVG の欧文がそちら（欧文だけの家族）に
+/// 移る。欧文の本では総称の serif の語（`Shaper::svg_serif`）。SVG の中に `serif` と書いた字は、どの本でも
+/// 総称の serif の家族になる。
 fn svg_setting_families<'a>(
     list: &'a str,
-    mincho: Option<&'a str>,
+    serif: Option<&'a str>,
 ) -> impl Iterator<Item = String> + 'a {
     setting_families(list).filter_map(move |family| {
         let name = match family {
             SettingFamily::Name(name) => name,
-            SettingFamily::Serif => mincho?,
+            SettingFamily::Serif => serif?,
             SettingFamily::SansSerif => "sans-serif",
             SettingFamily::Monospace => "monospace",
             SettingFamily::CursiveOrFantasy => "cursive",
@@ -846,6 +853,13 @@ impl RunStyle {
                 },
             }
         };
+        let mincho = families
+            .iter()
+            .find_map(|name| match name.to_ascii_lowercase().as_str() {
+                "serif" => Some(true),
+                "sans-serif" | "sans" | "monospace" | "mono" | "cursive" | "fantasy" => Some(false),
+                _ => None,
+            });
         let (family, unicode_ranges) = pick(families.first().copied());
         let (fallback_family, _) = pick(families.get(1).copied());
         let family_rest: Vec<FamilyChoice> = families
@@ -879,6 +893,7 @@ impl RunStyle {
         }
         Self {
             family,
+            mincho,
             unicode_ranges,
             fallback_family,
             family_rest,
@@ -4252,7 +4267,7 @@ fn chapter_segments(
                                 let mut families = svg_font_families(b);
                                 families.extend(svg_setting_families(
                                     &settings.font_family,
-                                    shaper.installed_mincho(),
+                                    shaper.svg_serif(),
                                 ));
                                 let (bold, italic) = svg_font_emphasis(b);
                                 let known = svg_fonts
@@ -4270,14 +4285,19 @@ fn chapter_segments(
                                         .unwrap_or_default();
                                     all.extend(families);
                                     let (bold, italic) = (bold || kb, italic || ki);
-                                    let preferred = shaper.body_mincho();
+                                    let body = shaper.svg_body();
+                                    let han = shaper.book_han();
                                     let db = build_svg_font_db(
                                         &mut *shaper.fs,
                                         font_aliases,
                                         &all,
                                         bold,
                                         italic,
-                                        preferred,
+                                        body.as_ref().map(|(name, covers_cjk)| SvgPreferred {
+                                            name,
+                                            covers_cjk: *covers_cjk,
+                                        }),
+                                        han,
                                     );
                                     *svg_fonts = Some((db, all, bold, italic));
                                 }
@@ -7492,12 +7512,26 @@ fn layout_grid(
 /// callers can cache per chapter and lay out lazily (first display
 /// of a large book does not shape every chapter). Link targets
 /// still resolve against the whole book.
+#[cfg(test)]
 pub(crate) fn layout_chapter(
     fs: &mut FontSystem,
     book: &Book,
     chapter_index: usize,
     settings: &LayoutSettings,
     font_aliases: &[FontAlias],
+) -> LayoutOutcome {
+    let latin = crate::latin_book::is_latin(book, settings);
+    layout_chapter_of(fs, book, chapter_index, settings, font_aliases, latin)
+}
+
+/// `layout_chapter` と同じ。欧文の本かは、本ごとに 1 度決めたもの（`latin_book`）を受け取る。
+pub(crate) fn layout_chapter_of(
+    fs: &mut FontSystem,
+    book: &Book,
+    chapter_index: usize,
+    settings: &LayoutSettings,
+    font_aliases: &[FontAlias],
+    latin: bool,
 ) -> LayoutOutcome {
     if chapter_index >= book.chapters.len() {
         return LayoutOutcome::default();
@@ -7508,7 +7542,7 @@ pub(crate) fn layout_chapter(
             counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     });
-    layout_chapters(fs, book, settings, font_aliases, &[chapter_index])
+    layout_chapters(fs, book, settings, font_aliases, &[chapter_index], latin)
 }
 
 /// Adjusted settings for asymmetric margins, or `None` when
@@ -7656,12 +7690,14 @@ fn layout_chapters(
     settings: &LayoutSettings,
     font_aliases: &[FontAlias],
     range: &[usize],
+    latin: bool,
 ) -> LayoutOutcome {
     let _budget = DecodeBudgetGuard::per_chapter();
     let _match_work =
         crate::css::MatchWorkGuard::per_chapter(crate::css::MAX_MATCH_WORK_PER_CHAPTER);
     CUT.with(|c| c.set(None));
-    let mut pages = layout_chapters_inner(fs, book, settings, font_aliases, range, true, None);
+    let mut pages =
+        layout_chapters_inner(fs, book, settings, font_aliases, range, true, None, latin);
     // The pages are composed now: put each page's items in painting order.
     for page in &mut pages {
         page.sort_by_paint_order();
@@ -7686,6 +7722,7 @@ fn text_chars(xhtml: &str) -> usize {
     n
 }
 
+#[allow(clippy::too_many_arguments)]
 fn layout_chapters_inner(
     fs: &mut FontSystem,
     book: &Book,
@@ -7694,6 +7731,7 @@ fn layout_chapters_inner(
     range: &[usize],
     apply_page_margins: bool,
     parsed_css: Option<StyleSheet>,
+    latin: bool,
 ) -> Vec<Page> {
     let vertical = match settings.writing_mode {
         Some(WritingMode::Vertical) => true,
@@ -7743,13 +7781,22 @@ fn layout_chapters_inner(
                     range,
                     false,
                     parsed_css,
+                    latin,
                 );
             }
         }
     }
     if let Some((adjusted, dy)) = adjusted_page_box(settings, vertical) {
-        let mut pages =
-            layout_chapters_inner(fs, book, &adjusted, font_aliases, range, false, parsed_css);
+        let mut pages = layout_chapters_inner(
+            fs,
+            book,
+            &adjusted,
+            font_aliases,
+            range,
+            false,
+            parsed_css,
+            latin,
+        );
         for page in &mut pages {
             page.width = settings.page_width;
             page.height = settings.page_height;
@@ -7808,6 +7855,7 @@ fn layout_chapters_inner(
         .with_own_fonts(font_aliases)
         .with_han(han)
         .with_body_family(&settings.font_family)
+        .with_latin(latin)
         .with_chapter_chars(chapter_chars);
     let mut image_cache: HashMap<String, Option<ImageHandle>> = HashMap::new();
     let mut bg_cache: HashMap<String, Option<ImageHandle>> = HashMap::new();
@@ -10144,6 +10192,7 @@ mod hyphen_tests {
             .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
         let mut shaper = Shaper::new(&mut fs);
         let style = RunStyle {
+            mincho: None,
             family: FamilyChoice::Serif,
             unicode_ranges: Vec::new(),
             fallback_family: FamilyChoice::Serif,
@@ -11006,9 +11055,9 @@ mod glyph_tests {
         );
         // 総称だけのときも、そのまま。
         assert_eq!(pick(&mut shaper, "monospace"), "monospace");
-        // どれも無いときは、本文の家族。ここでは明朝も無いので、設定の名前のまま（あとは代わりの字体の
-        // 探し方に任せる）。
-        assert_eq!(pick(&mut shaper, "A, B"), "serif");
+        // どれも無いときは、本文の家族。ここでは明朝も無いので、本文の設定（`serif`）に名前が無い空の
+        // 名前のまま（あとは代わりの字体の探し方に任せる）。
+        assert_eq!(pick(&mut shaper, "A, B"), "name:");
     }
     /// 章を読み、タグが `tag` の要素を、根の下に（同じ親の節の下に）順に覚えへ入れたときの節の番号。
     /// 同じ番号は、覚えが同じ要素とみなして節を共有したこと。

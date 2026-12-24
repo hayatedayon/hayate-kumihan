@@ -223,6 +223,7 @@ mod tests {
                 let request = crate::font_order::Request {
                     family: fontdb::Family::Name("Nosuch"),
                     monospace: false,
+                    mincho: false,
                     weight: Weight(400),
                     stretch: fontdb::Stretch::Normal,
                     style: fontdb::Style::Normal,
