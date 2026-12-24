@@ -18,52 +18,46 @@ use std::sync::Arc;
 
 use crate::color::Color;
 use crate::fonts::{FontId, FontWeight, GlyphFlags};
-use crate::location::{CharOffset, TextRange};
+use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
+use crate::WritingMode;
 
 /// One laid-out page.
+///
+/// Read it with the methods: [`items`](Page::items) is what to draw,
+/// [`links`](Page::links) where the links are, [`range`](Page::range) which
+/// part of the book's text it holds.
+///
+/// ```
+/// use hayate_kumihan::{Color, Page, Rect, RectPlacement};
+///
+/// let mut page = Page::new(600.0, 800.0).with_background(Some(Color::rgb(250, 248, 240)));
+/// page.push_rect(RectPlacement::new(Rect::new(0.0, 0.0, 600.0, 4.0), Color::rgb(0, 0, 0)));
+/// assert_eq!(page.items().len(), 1);
+/// assert_eq!((page.width(), page.height()), (600.0, 800.0));
+/// ```
+///
+/// The fields are private:
+///
+/// ```compile_fail
+/// let mut page = hayate_kumihan::Page::new(600.0, 800.0);
+/// page.width = 300.0;
+/// ```
 ///
 /// A page keeps the fonts of its book alive: they stay in the engine's
 /// [`Fonts`](crate::Fonts) until the session and every page laid out by it
 /// (and every clone of such a page) are dropped.
 #[derive(Clone)]
-#[non_exhaustive]
 pub struct Page {
-    /// Width of the page in page units.
-    pub width: f32,
-    /// Height of the page in page units.
-    pub height: f32,
-    /// What to draw, in painting order: draw them from first to last, so the
-    /// last item is on top. Hit testing ([`Page::image_at_point`]) goes the
-    /// other way and finds the topmost item first. The order already
-    /// includes the `z-index` of the book's styles, so there is nothing for
-    /// a renderer to sort.
-    pub items: Vec<DisplayItem>,
-    /// Link hit rectangles on this page (one per line segment of a
-    /// link; a link wrapping across columns/rows yields several).
-    pub links: Vec<LinkArea>,
-    /// Chapter this page belongs to (chapters start on a new page,
-    /// so a page never spans two chapters).
-    pub chapter_index: usize,
-    /// Char offset range [start, end) of this page's text inside the
-    /// chapter plain text.
-    ///
-    /// A page that holds no text still has a range, and it is empty
-    /// (`char_start == char_end`): a page of images only sits at the place of
-    /// its first image in the text, and a page of nothing else (a rule, a
-    /// blank page) sits where the previous page of the chapter ended, or at 0
-    /// when it is the chapter's first page. So the ranges of a chapter's pages
-    /// never go backwards. Whether the page holds text is not told by the
-    /// range being empty; ask [`Page::has_text`]. A fixed-layout page has no
-    /// place in the text, and its range is 0 to 0.
-    pub char_start: CharOffset,
-    /// End of the range (exclusive); see `char_start`.
-    pub char_end: CharOffset,
-    /// True for vertical writing (columns right to left), false for
-    /// horizontal rows. Selection/hit-testing needs the flow axis.
-    pub vertical: bool,
-    /// Page background colour from the theme or CSS, when set.
-    /// Renderers fill with this instead of white.
-    pub background: Option<Color>,
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+    // 描く順（後ろが上）。
+    pub(crate) items: Vec<DisplayItem>,
+    pub(crate) links: Vec<LinkArea>,
+    pub(crate) chapter_index: usize,
+    pub(crate) char_start: CharOffset,
+    pub(crate) char_end: CharOffset,
+    pub(crate) vertical: bool,
+    pub(crate) background: Option<Color>,
     /// The fonts of the book this page was laid out from, kept while the page
     /// lives. Not part of what a page says: it is left out of `Debug`.
     pub(crate) lease: Option<Arc<crate::fonts::FontLease>>,
@@ -102,6 +96,23 @@ pub struct Rect {
     pub height: f32,
 }
 
+impl Rect {
+    /// The rectangle with its top-left corner at (`x`, `y`) and the given size.
+    pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    // 左と上の辺は含み、右と下の辺は含まない。
+    fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+    }
+}
+
 /// A point in page coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[allow(clippy::exhaustive_structs, reason = "a point is always x and y")]
@@ -113,9 +124,11 @@ pub struct Point {
 }
 
 impl Page {
-    /// An empty horizontal page of the given size, with no items,
-    /// no links and no background colour. Fill it in by assigning
-    /// the public fields.
+    /// An empty horizontal page of the given size, with no items, no links
+    /// and no background colour, whose text range is 0 to 0 in chapter 0.
+    /// Add to it with [`push_rect`](Page::push_rect) and
+    /// [`push_image`](Page::push_image), and set the rest with the `with_*`
+    /// methods.
     pub fn new(width: f32, height: f32) -> Self {
         Self {
             width,
@@ -131,23 +144,187 @@ impl Page {
         }
     }
 
+    /// Width of the page in page units.
+    pub fn width(&self) -> f32 {
+        self.width
+    }
+
+    /// Height of the page in page units.
+    pub fn height(&self) -> f32 {
+        self.height
+    }
+
+    /// What to draw, in painting order: draw them from first to last, so the
+    /// last item is on top. Hit testing ([`Page::image_at_point`]) goes the
+    /// other way and finds the topmost item first. The order already
+    /// includes the `z-index` of the book's styles, so there is nothing for
+    /// a renderer to sort.
+    pub fn items(&self) -> &[DisplayItem] {
+        &self.items
+    }
+
+    /// Link hit rectangles on this page (one per line segment of a link; a
+    /// link wrapping across columns or rows yields several).
+    pub fn links(&self) -> &[LinkArea] {
+        &self.links
+    }
+
+    /// Page background colour from the theme or CSS, when set. Renderers fill
+    /// with this instead of white.
+    pub fn background(&self) -> Option<Color> {
+        self.background
+    }
+
+    /// The chapter this page belongs to and the chars of its text, counted in
+    /// the chapter's plain text (chapters start on a new page, so a page never
+    /// spans two chapters).
+    ///
+    /// A page that holds no text still has a range, and it is empty: a page of
+    /// images only sits at the place of its first image in the text, and a
+    /// page of nothing else (a rule, a blank page) sits where the previous
+    /// page of the chapter ended, or at 0 when it is the chapter's first page.
+    /// So the ranges of a chapter's pages never go backwards. Whether the page
+    /// holds text is not told by the range being empty; ask
+    /// [`Page::has_text`]. A fixed-layout page has no place in the text, and
+    /// its range is 0 to 0.
+    pub fn range(&self) -> ChapterRange {
+        ChapterRange::new(
+            self.chapter_index,
+            TextRange::new(self.char_start, self.char_end),
+        )
+    }
+
+    /// Where the page starts in the book: the start of [`Page::range`].
+    pub fn position(&self) -> BookPosition {
+        self.range().start()
+    }
+
+    /// Which way the lines of the page run. Selection and hit testing follow
+    /// this direction.
+    pub fn writing_mode(&self) -> WritingMode {
+        if self.vertical {
+            WritingMode::Vertical
+        } else {
+            WritingMode::Horizontal
+        }
+    }
+
+    /// The link whose rectangle contains the point; when rectangles overlap,
+    /// the one added to the page last (the later one in the document).
+    /// A rectangle contains its left and top edges but not its right and
+    /// bottom ones, as [`ImagePlacement::contains`] does.
+    pub fn link_at_point(&self, x: f32, y: f32) -> Option<&LinkArea> {
+        self.links
+            .iter()
+            .rev()
+            .find(|link| link.rect.contains(x, y))
+    }
+
+    /// This page as holding `range` of the book's text.
+    pub fn with_range(mut self, range: ChapterRange) -> Self {
+        self.chapter_index = range.chapter_index();
+        self.char_start = range.range().start;
+        self.char_end = range.range().end;
+        self
+    }
+
+    /// This page with its lines running as `mode` says.
+    pub fn with_writing_mode(mut self, mode: WritingMode) -> Self {
+        self.vertical = mode == WritingMode::Vertical;
+        self
+    }
+
+    /// This page with the given background colour (`None` for the renderer's
+    /// default, white).
+    pub fn with_background(mut self, color: Option<Color>) -> Self {
+        self.background = color;
+        self
+    }
+
+    /// Add a rectangle on top of everything already on the page. To put one
+    /// under the text, use [`Page::insert_behind_text`].
+    pub fn push_rect(&mut self, rect: RectPlacement) {
+        self.items.push(DisplayItem::Rect(rect));
+    }
+
+    /// Add an image on top of everything already on the page.
+    pub fn push_image(&mut self, image: ImagePlacement) {
+        self.items.push(DisplayItem::Image(image));
+    }
+
+    /// Change the background colour in place; see [`Page::with_background`].
+    pub fn set_background(&mut self, color: Option<Color>) {
+        self.background = color;
+    }
+
+    /// Hand every item to `change`, in painting order, to restyle or move it
+    /// where it is: a rectangle and an image can be changed as a whole, a
+    /// glyph only in its decorations. The number and the order of the items,
+    /// the links and the text range stay as they are.
+    ///
+    /// ```
+    /// use hayate_kumihan::display::ItemMut;
+    /// use hayate_kumihan::{Color, Page, Rect, RectPlacement};
+    ///
+    /// let mut page = Page::new(600.0, 800.0);
+    /// page.push_rect(RectPlacement::new(Rect::new(0.0, 0.0, 10.0, 10.0), Color::rgb(0, 0, 0)));
+    /// page.for_each_item_mut(|item| {
+    ///     if let ItemMut::Rect(rect) = item {
+    ///         *rect = rect.clone().with_color(Color::rgb(255, 0, 0));
+    ///         rect.effects_mut().shadow.clear();
+    ///     }
+    /// });
+    /// ```
+    ///
+    /// A glyph belongs to the fonts of the page it was laid out on, so it
+    /// cannot be replaced, or swapped for a glyph of another page:
+    ///
+    /// ```compile_fail,E0594
+    /// use hayate_kumihan::display::ItemMut;
+    /// use hayate_kumihan::{GlyphPlacement, Page};
+    ///
+    /// fn replace(page: &mut Page, other: &GlyphPlacement) {
+    ///     page.for_each_item_mut(|item| {
+    ///         if let ItemMut::Glyph(mut glyph) = item {
+    ///             *glyph = other.clone();
+    ///         }
+    ///     });
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail,E0596
+    /// use hayate_kumihan::display::ItemMut;
+    /// use hayate_kumihan::{GlyphPlacement, Page};
+    ///
+    /// fn swap(page: &mut Page, other: &mut GlyphPlacement) {
+    ///     page.for_each_item_mut(|item| {
+    ///         if let ItemMut::Glyph(mut glyph) = item {
+    ///             std::mem::swap(&mut *glyph, other);
+    ///         }
+    ///     });
+    /// }
+    /// ```
+    pub fn for_each_item_mut(&mut self, mut change: impl FnMut(ItemMut<'_>)) {
+        for item in &mut self.items {
+            change(match item {
+                DisplayItem::Glyph(glyph) => ItemMut::Glyph(GlyphMut { glyph }),
+                DisplayItem::Rect(rect) => ItemMut::Rect(rect),
+                DisplayItem::Image(image) => ItemMut::Image(image),
+            });
+        }
+    }
+
+    /// Keep only the items for which `keep` returns true, in their order:
+    /// for example to leave out ruby, or the backgrounds of the book's styles.
+    /// Links and the text range stay as they are.
+    pub fn retain_items(&mut self, keep: impl FnMut(&DisplayItem) -> bool) {
+        self.items.retain(keep);
+    }
+
     /// Move every item and link rectangle by (`dx`, `dy`).
     pub fn translate(&mut self, dx: f32, dy: f32) {
         for item in &mut self.items {
-            match item {
-                DisplayItem::Glyph(g) => {
-                    g.x += dx;
-                    g.y += dy;
-                }
-                DisplayItem::Rect(r) => {
-                    r.rect.x += dx;
-                    r.rect.y += dy;
-                }
-                DisplayItem::Image(img) => {
-                    img.rect.x += dx;
-                    img.rect.y += dy;
-                }
-            }
+            item.translate(dx, dy);
         }
         for link in &mut self.links {
             link.rect.x += dx;
@@ -312,7 +489,7 @@ impl Page {
     pub fn highlight_rects(&self, range: TextRange, color: Color) -> Vec<RectPlacement> {
         self.rects_for_range(range)
             .into_iter()
-            .map(|r| RectPlacement::new(r.x, r.y, r.width, r.height, color))
+            .map(|r| RectPlacement::new(r, color))
             .collect()
     }
 
@@ -396,12 +573,21 @@ impl Page {
 
 /// A tappable/clickable link area in page coordinates.
 #[derive(Debug, Clone)]
-#[non_exhaustive]
 pub struct LinkArea {
+    pub(crate) rect: Rect,
+    pub(crate) target: LinkTarget,
+}
+
+impl LinkArea {
     /// The area on the page.
-    pub rect: Rect,
+    pub fn rect(&self) -> Rect {
+        self.rect
+    }
+
     /// Where the link leads.
-    pub target: LinkTarget,
+    pub fn target(&self) -> &LinkTarget {
+        &self.target
+    }
 }
 
 /// Where a [`LinkArea`] leads.
@@ -457,6 +643,43 @@ pub enum DisplayItem {
     Rect(RectPlacement),
     /// A raster image.
     Image(ImagePlacement),
+}
+
+/// An item of a page that can be changed where it is; see
+/// [`Page::for_each_item_mut`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ItemMut<'a> {
+    /// A glyph, of which only the decorations can be changed.
+    Glyph(GlyphMut<'a>),
+    /// A filled rectangle.
+    Rect(&'a mut RectPlacement),
+    /// A raster image.
+    Image(&'a mut ImagePlacement),
+}
+
+/// A glyph on a page: read it as a [`GlyphPlacement`], and change its
+/// decorations with [`GlyphMut::effects_mut`].
+#[derive(Debug)]
+pub struct GlyphMut<'a> {
+    // `DerefMut` は作らない。字形はそのページの字体の貸し出しに結び付いているので、
+    // 中身を入れ替えられてはいけない。
+    glyph: &'a mut GlyphPlacement,
+}
+
+impl std::ops::Deref for GlyphMut<'_> {
+    type Target = GlyphPlacement;
+
+    fn deref(&self) -> &GlyphPlacement {
+        self.glyph
+    }
+}
+
+impl GlyphMut<'_> {
+    /// Mutable decorations, allocating (or unsharing) on first use.
+    pub fn effects_mut(&mut self) -> &mut DisplayEffects {
+        self.glyph.effects_mut()
+    }
 }
 
 /// How a glyph sits in its cell.
@@ -675,8 +898,8 @@ impl GlyphPlacement {
         self.effects.as_deref().unwrap_or(&NO_EFFECTS)
     }
 
-    /// Mutable decorations, allocating (or unsharing) on first
-    /// use. Hosts use this to add e.g. a transform after layout.
+    /// Mutable decorations, allocating (or unsharing) on first use. The
+    /// glyphs of a page are changed through [`Page::for_each_item_mut`].
     pub fn effects_mut(&mut self) -> &mut DisplayEffects {
         Arc::make_mut(
             self.effects
@@ -839,33 +1062,73 @@ impl DisplayEffects {
 }
 
 /// A filled rectangle: a background, a border, a rule or a table cell.
+///
+/// ```
+/// use hayate_kumihan::{Color, Rect, RectPlacement};
+///
+/// let area = Rect::new(10.0, 20.0, 100.0, 24.0);
+/// let marker = RectPlacement::new(area, Color::rgb(255, 230, 0)).rounded(4.0);
+/// assert_eq!(marker.rect().width, 100.0);
+/// assert_eq!(marker.corner_radii(), [4.0; 4]);
+/// ```
 #[derive(Debug, Clone)]
-#[non_exhaustive]
 pub struct RectPlacement {
-    /// The rectangle on the page.
-    pub rect: Rect,
-    /// RGBA, 0..=255 per channel.
-    pub color: Color,
-    /// Radius of each corner in page units (`border-radius`), in the order
-    /// top-left, top-right, bottom-right, bottom-left; all 0 for a square
-    /// rectangle. Renderers that ignore it still draw a correct box.
-    pub corner_radii: [f32; 4],
-    /// Shared decorations (gradient/shadow/transform/clip/
-    /// filter/blend/mask/backdrop); `None` for a plain box.
-    pub effects: Option<Arc<DisplayEffects>>,
+    pub(crate) rect: Rect,
+    pub(crate) color: Color,
+    // 左上・右上・右下・左下の順。
+    pub(crate) corner_radii: [f32; 4],
+    // 飾りの無い四角は `None`。
+    pub(crate) effects: Option<Arc<DisplayEffects>>,
     /// `z-index` stacking order, used only while a page is composed: the
     /// items of a finished page are already in painting order.
     pub(crate) z_index: i32,
 }
 
 impl RectPlacement {
+    /// The rectangle on the page.
+    pub fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    /// The fill color, RGBA 0..=255 per channel.
+    pub fn color(&self) -> Color {
+        self.color
+    }
+
+    /// Radius of each corner in page units (`border-radius`), in the order
+    /// top-left, top-right, bottom-right, bottom-left; all 0 for a square
+    /// rectangle. Renderers that ignore it still draw a correct box.
+    pub fn corner_radii(&self) -> [f32; 4] {
+        self.corner_radii
+    }
+
+    /// This rectangle at another place or size on the page.
+    pub fn with_rect(mut self, rect: Rect) -> Self {
+        self.rect = rect;
+        self
+    }
+
+    /// This rectangle filled with another color.
+    pub fn with_color(mut self, color: Color) -> Self {
+        self.color = color;
+        self
+    }
+
+    /// This rectangle with each corner rounded by its own radius, in the order
+    /// of [`RectPlacement::corner_radii`] (negative values count as 0).
+    pub fn with_corner_radii(mut self, radii: [f32; 4]) -> Self {
+        self.corner_radii = radii.map(|radius| radius.max(0.0));
+        self
+    }
+
     /// The decorations of the rectangle (an empty set when it has none).
     pub fn effects(&self) -> &DisplayEffects {
         self.effects.as_deref().unwrap_or(&NO_EFFECTS)
     }
 
-    /// Mutable decorations, allocating (or unsharing) on first
-    /// use. Hosts use this to add e.g. a transform after layout.
+    /// Mutable decorations, allocating (or unsharing) on first use: for
+    /// adding e.g. a transform, to a placement of your own or to one on a page
+    /// (through [`Page::for_each_item_mut`]).
     pub fn effects_mut(&mut self) -> &mut DisplayEffects {
         Arc::make_mut(
             self.effects
@@ -874,14 +1137,9 @@ impl RectPlacement {
     }
 
     /// A square, flat-coloured rectangle with no decorations.
-    pub fn new(x: f32, y: f32, width: f32, height: f32, color: Color) -> Self {
+    pub fn new(rect: Rect, color: Color) -> Self {
         Self {
-            rect: Rect {
-                x,
-                y,
-                width,
-                height,
-            },
+            rect,
             color,
             corner_radii: [0.0; 4],
             effects: None,
@@ -896,50 +1154,109 @@ impl RectPlacement {
     }
 }
 
-/// A decoded raster image placed on the page (scaled to the size of `rect`).
+/// A decoded raster image placed on the page, scaled to the size of its
+/// [rectangle](ImagePlacement::rect).
+///
+/// ```
+/// use hayate_kumihan::{ImagePlacement, Page, Rect};
+///
+/// // Show the first image of `from` again, half as large, at the top left of `to`.
+/// fn thumbnail(from: &Page, to: &mut Page) {
+///     if let Some(image) = from.images().next() {
+///         let rect = image.rect();
+///         let half = Rect {
+///             x: 0.0,
+///             y: 0.0,
+///             width: rect.width / 2.0,
+///             height: rect.height / 2.0,
+///         };
+///         to.push_image(image.clone().with_rect(half));
+///     }
+/// }
+/// ```
 #[derive(Debug, Clone)]
-#[non_exhaustive]
 pub struct ImagePlacement {
-    /// The rectangle the image is scaled to.
-    pub rect: Rect,
-    /// The decoded pixels, shared with every other placement of the same image.
-    pub image: ImageHandle,
-    /// Source reference / alt text / crop, boxed so the common
-    /// display-item vector stays small; see [`ImagePlacement::href`].
-    pub meta: Option<Box<ImageMeta>>,
-    /// Intrinsic pixel size of the source image (for SVG, the
-    /// rasterised size, capped at 1600px on the long side).
-    pub intrinsic_width: u32,
-    /// Intrinsic pixel height; see `intrinsic_width`.
-    pub intrinsic_height: u32,
-    /// `border-radius` in page units for the placed image.
-    pub corner_radius: f32,
-    /// Shared decorations (shadow/transform/clip/filter/blend/
-    /// mask/backdrop); `None` for a plain image.
-    pub effects: Option<Arc<DisplayEffects>>,
+    pub(crate) rect: Rect,
+    pub(crate) image: ImageHandle,
+    // 表示項目の列を小さく保つために、参照先・代替の文・切り抜きは箱に入れる。
+    pub(crate) meta: Option<Box<ImageMeta>>,
+    // `image` の画素の大きさと同じ値。
+    pub(crate) intrinsic_width: u32,
+    pub(crate) intrinsic_height: u32,
+    pub(crate) corner_radius: f32,
+    // 飾りの無い画像は `None`。
+    pub(crate) effects: Option<Arc<DisplayEffects>>,
     /// `z-index` stacking order, used only while a page is composed: the
     /// items of a finished page are already in painting order.
     pub(crate) z_index: i32,
 }
 
-/// Boxed per-image metadata (see [`ImagePlacement::meta`]).
+/// 画像 1 枚ごとの、描く位置の外の情報。
 #[derive(Debug, Clone, Default)]
-#[non_exhaustive]
-pub struct ImageMeta {
-    /// Archive path of the source image (`Book::images` key), for
-    /// zoom display from the original bytes. `None` for inline
-    /// SVG markup, which has no archive entry.
-    pub href: Option<String>,
-    /// `alt` text as written (empty when absent).
-    pub alt: String,
-    /// Source crop rectangle in intrinsic pixels
-    /// (`object-fit: cover` / `none` with `object-position`).
-    /// `None` draws the whole image into the placement's rectangle.
-    pub crop: Option<Rect>,
+pub(crate) struct ImageMeta {
+    // 本の中の画像の場所（`Book::images` の鍵）。行内の SVG は持たない。
+    pub(crate) href: Option<String>,
+    // `alt` の文。無ければ空。
+    pub(crate) alt: String,
+    // 切り抜く範囲（元の画素）。`None` は全体。
+    pub(crate) crop: Option<Rect>,
 }
 
 impl ImagePlacement {
-    /// Archive path of the source image, when it has one.
+    /// The whole of `image`, scaled to `rect`, with square corners and no
+    /// decorations, `href` or `alt` text.
+    pub fn new(rect: Rect, image: ImageHandle) -> Self {
+        Self {
+            rect,
+            intrinsic_width: image.width(),
+            intrinsic_height: image.height(),
+            image,
+            meta: None,
+            corner_radius: 0.0,
+            effects: None,
+            z_index: 0,
+        }
+    }
+
+    /// The rectangle on the page the image is scaled to.
+    pub fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    /// The image, shared with every other placement of it. Its
+    /// [`width`](ImageHandle::width) and [`height`](ImageHandle::height) are
+    /// the intrinsic size of the image in pixels.
+    pub fn image(&self) -> &ImageHandle {
+        &self.image
+    }
+
+    /// `border-radius` of the placed image in page units; 0 for square corners.
+    pub fn corner_radius(&self) -> f32 {
+        self.corner_radius
+    }
+
+    /// This image at another place or size on the page.
+    pub fn with_rect(mut self, rect: Rect) -> Self {
+        self.rect = rect;
+        self
+    }
+
+    /// This image with corners rounded by `radius` page units (negative values count as 0).
+    pub fn with_corner_radius(mut self, radius: f32) -> Self {
+        self.corner_radius = radius.max(0.0);
+        self
+    }
+
+    /// Whether the placement has a source reference, `alt` text or a crop
+    /// recorded, even an empty one. For this repository's layout checks.
+    #[doc(hidden)]
+    pub fn has_meta(&self) -> bool {
+        self.meta.is_some()
+    }
+
+    /// Archive path of the source image (`Book::images` key), for showing the
+    /// original bytes when zooming. `None` for inline SVG markup, which has no
+    /// archive entry.
     pub fn href(&self) -> Option<&str> {
         self.meta.as_deref().and_then(|m| m.href.as_deref())
     }
@@ -947,7 +1264,9 @@ impl ImagePlacement {
     pub fn alt(&self) -> &str {
         self.meta.as_deref().map_or("", |m| &m.alt)
     }
-    /// Source crop rectangle in intrinsic pixels, when cropped.
+    /// Source crop rectangle in intrinsic pixels (`object-fit: cover` / `none`
+    /// with `object-position`); `None` draws the whole image into
+    /// [`ImagePlacement::rect`].
     pub fn crop(&self) -> Option<Rect> {
         self.meta.as_deref().and_then(|m| m.crop)
     }
@@ -955,7 +1274,9 @@ impl ImagePlacement {
     pub fn effects(&self) -> &DisplayEffects {
         self.effects.as_deref().unwrap_or(&NO_EFFECTS)
     }
-    /// Mutable decorations, allocating (or unsharing) on first use.
+    /// Mutable decorations, allocating (or unsharing) on first use: for
+    /// adding e.g. a transform, to a placement of your own or to one on a page
+    /// (through [`Page::for_each_item_mut`]).
     pub fn effects_mut(&mut self) -> &mut DisplayEffects {
         Arc::make_mut(
             self.effects
@@ -965,8 +1286,7 @@ impl ImagePlacement {
 
     /// True when the point is inside the placed rectangle.
     pub fn contains(&self, x: f32, y: f32) -> bool {
-        let r = self.rect;
-        x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
+        self.rect.contains(x, y)
     }
 
     /// Width / height of the intrinsic image.
@@ -1011,29 +1331,63 @@ impl ImagePlacement {
 /// **premultiplied** alpha (each colour channel is already multiplied by
 /// alpha, the form tiny-skia and most GPU pipelines blend with).
 #[derive(Debug)]
-#[non_exhaustive]
 pub struct DecodedImage {
-    /// Width in pixels.
-    pub width: u32,
-    /// Height in pixels.
-    pub height: u32,
-    /// Row-major RGBA8, `width * height * 4` bytes, premultiplied.
-    pub rgba: Vec<u8>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Vec<u8>,
 }
 
 impl DecodedImage {
-    /// Pixels from a premultiplied RGBA8 buffer of `width * height * 4`
-    /// bytes. A buffer of another length is truncated or padded with zeros.
-    pub fn new(width: u32, height: u32, mut rgba: Vec<u8>) -> Self {
+    /// Pixels from a premultiplied RGBA8 buffer. The buffer is kept as it is,
+    /// without a copy.
+    ///
+    /// Fails with [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput)
+    /// when the buffer is not `width * height * 4` bytes long, which includes a
+    /// size too large to count.
+    ///
+    /// ```
+    /// use hayate_kumihan::display::DecodedImage;
+    /// use hayate_kumihan::ErrorKind;
+    ///
+    /// let image = DecodedImage::new(2, 1, vec![0; 8])?;
+    /// assert_eq!((image.width(), image.height(), image.rgba().len()), (2, 1, 8));
+    /// let short = DecodedImage::new(2, 1, vec![0; 4]).unwrap_err();
+    /// assert_eq!(short.kind(), ErrorKind::InvalidInput);
+    /// # Ok::<(), hayate_kumihan::Error>(())
+    /// ```
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> crate::Result<Self> {
         let len = (width as usize)
-            .saturating_mul(height as usize)
-            .saturating_mul(4);
-        rgba.resize(len, 0);
-        Self {
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4));
+        if len != Some(rgba.len()) {
+            return Err(crate::Error::new(
+                crate::ErrorKind::InvalidInput,
+                format!(
+                    "{width}x{height} pixels of RGBA do not fit {} bytes",
+                    rgba.len()
+                ),
+            ));
+        }
+        Ok(Self {
             width,
             height,
             rgba,
-        }
+        })
+    }
+
+    /// Width in pixels.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Height in pixels.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Row-major RGBA8, `width * height * 4` bytes, premultiplied.
+    pub fn rgba(&self) -> &[u8] {
+        &self.rgba
     }
 }
 
@@ -1529,6 +1883,25 @@ impl FilterFn {
 }
 
 impl DisplayItem {
+    /// Move the item by (`dx`, `dy`) page units. [`Page::translate`] moves
+    /// every item of a page, and its links, at once.
+    pub fn translate(&mut self, dx: f32, dy: f32) {
+        match self {
+            DisplayItem::Glyph(g) => {
+                g.x += dx;
+                g.y += dy;
+            }
+            DisplayItem::Rect(r) => {
+                r.rect.x += dx;
+                r.rect.y += dy;
+            }
+            DisplayItem::Image(img) => {
+                img.rect.x += dx;
+                img.rect.y += dy;
+            }
+        }
+    }
+
     /// `z-index` stacking order of the item, used while a page is composed.
     pub(crate) fn z_index(&self) -> i32 {
         match self {
@@ -1574,7 +1947,7 @@ mod tests {
     }
 
     fn image(x: f32, y: f32, z_index: i32, tag: u8) -> ImagePlacement {
-        let pixels = Arc::new(DecodedImage::new(1, 1, vec![tag; 4]));
+        let pixels = Arc::new(DecodedImage::new(1, 1, vec![tag; 4]).expect("1x1"));
         let handle = ImageHandle::from_decoded(ImageId::of_bytes(&[tag]), pixels);
         ImagePlacement {
             rect: Rect {
@@ -1591,6 +1964,76 @@ mod tests {
             effects: None,
             z_index,
         }
+    }
+
+    fn link(x: f32, y: f32, href: &str) -> LinkArea {
+        LinkArea {
+            rect: Rect {
+                x,
+                y,
+                width: 20.0,
+                height: 20.0,
+            },
+            target: LinkTarget::External {
+                href: href.to_string(),
+            },
+        }
+    }
+
+    /// その場の書き換えでは、項目の数と順、リンク、本文の範囲が変わらない。
+    #[test]
+    fn changing_items_in_place_keeps_their_number_and_order() {
+        let mut page = Page::new(100.0, 100.0);
+        page.items = vec![
+            DisplayItem::Image(image(0.0, 0.0, 0, 1)),
+            DisplayItem::Rect(RectPlacement::new(
+                Rect::new(1.0, 2.0, 3.0, 4.0),
+                Color::rgb(0, 0, 0),
+            )),
+        ];
+        page.links = vec![link(0.0, 0.0, "a")];
+        page.for_each_item_mut(|item| match item {
+            ItemMut::Rect(rect) => *rect = rect.clone().with_color(Color::rgb(9, 8, 7)),
+            ItemMut::Image(image) => *image = image.clone().with_corner_radius(5.0),
+            ItemMut::Glyph(_) => unreachable!("the page has no glyph"),
+        });
+        page.set_background(Some(Color::rgb(1, 2, 3)));
+        let DisplayItem::Image(first) = &page.items[0] else {
+            panic!("the image moved");
+        };
+        let DisplayItem::Rect(second) = &page.items[1] else {
+            panic!("the rectangle moved");
+        };
+        assert_eq!(first.corner_radius(), 5.0);
+        assert_eq!(second.color(), Color::rgb(9, 8, 7));
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.links.len(), 1);
+        assert_eq!(page.background(), Some(Color::rgb(1, 2, 3)));
+    }
+
+    /// 画素の数とバッファの長さが合わなければ作らない。掛け算があふれる大きさも同じ。
+    #[test]
+    fn decoded_images_need_a_buffer_of_the_right_length() {
+        for (width, height, len) in [(2, 2, 15), (2, 2, 17), (u32::MAX, u32::MAX, 0)] {
+            let error = DecodedImage::new(width, height, vec![0; len]).unwrap_err();
+            assert_eq!(error.kind(), crate::ErrorKind::InvalidInput);
+        }
+        assert!(DecodedImage::new(0, 0, Vec::new()).is_ok());
+    }
+
+    /// リンクの矩形の中だけに当たり、重なる所は後に足したものに当たる。
+    #[test]
+    fn a_point_on_overlapping_links_hits_the_later_one() {
+        let mut page = Page::new(100.0, 100.0);
+        page.links = vec![link(0.0, 0.0, "a"), link(10.0, 10.0, "b")];
+        let href = |x, y| page.link_at_point(x, y).map(|l| l.target.href());
+        assert_eq!(href(0.0, 0.0), Some("a"));
+        assert_eq!(href(15.0, 15.0), Some("b"));
+        assert_eq!(href(29.9, 29.9), Some("b"));
+        // 右と下の辺は含まない。
+        assert_eq!(href(30.0, 15.0), None);
+        assert_eq!(href(15.0, 30.0), None);
+        assert_eq!(href(50.0, 50.0), None);
     }
 
     /// 重なる画像では、`items` の後ろ（上に描かれるもの）に当たる。

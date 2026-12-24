@@ -145,11 +145,7 @@ pub(super) fn decode_svg(
         resvg::tiny_skia::Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
-    Some(Arc::new(DecodedImage {
-        width: w,
-        height: h,
-        rgba: pixmap.take(),
-    }))
+    DecodedImage::new(w, h, pixmap.take()).ok().map(Arc::new)
 }
 
 /// SVG を usvg の木にする。2 つ目の値は、`<image>` が引いて受け取れた画像の数。

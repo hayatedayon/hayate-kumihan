@@ -204,7 +204,7 @@ fn decoded_images_in_one_chapter_are_capped_in_total() {
     assert!(errors.is_empty(), "{errors:?}");
     let drawn = pages
         .iter()
-        .flat_map(|p| &p.items)
+        .flat_map(|p| p.items())
         .filter(|i| matches!(i, hayate_kumihan::DisplayItem::Image(_)))
         .count();
     assert!(
@@ -243,7 +243,7 @@ fn ordinary_images_are_all_drawn() {
     assert!(book.is_ok());
     let drawn = pages
         .iter()
-        .flat_map(|p| &p.items)
+        .flat_map(|p| p.items())
         .filter(|i| matches!(i, hayate_kumihan::DisplayItem::Image(_)))
         .count();
     assert_eq!(drawn, 12);
@@ -279,7 +279,7 @@ fn drawn_svgs(tag: &str, svg: &str) -> (usize, std::time::Duration) {
     assert!(errors.is_empty(), "{tag}: {errors:?}");
     let drawn = pages
         .iter()
-        .flat_map(|p| &p.items)
+        .flat_map(|p| p.items())
         .filter(|i| matches!(i, hayate_kumihan::DisplayItem::Image(_)))
         .count();
     (drawn, elapsed)

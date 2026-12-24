@@ -137,7 +137,7 @@ pub struct CachedPage {
     /// Offset of the first character on the page.
     pub char_start: CharOffset,
     /// Offset after the last character on the page. A page with no text has
-    /// an empty range; see [`Page::char_start`].
+    /// an empty range; see [`Page::range`].
     pub char_end: CharOffset,
     /// Whether the page draws text (see [`Page::has_text`]). The range does
     /// not tell: a page of images has an empty range too.

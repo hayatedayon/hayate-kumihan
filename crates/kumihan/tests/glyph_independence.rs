@@ -40,7 +40,7 @@ fn engine(threads: usize) -> (Engine, LayoutSettings) {
 fn items_of(layout: &hayate_kumihan::Layout) -> String {
     let mut out = String::new();
     for page in &layout.pages {
-        for item in &page.items {
+        for item in page.items() {
             if let DisplayItem::Glyph(g) = item {
                 out.push_str(&format!(
                     "{} {:?} {} {:?} {:?}\n",

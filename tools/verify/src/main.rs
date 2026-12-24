@@ -40,8 +40,8 @@ use std::path::{Path, PathBuf};
 
 use hayate_kumihan::display::{
     BlendMode, ClipCoord, ClipPath, DecodedImage, DisplayEffects, DisplayItem, FilterFn,
-    GlyphOrientation, GlyphPlacement, GlyphRole, Gradient, GradientKind, ImageMeta, ImagePlacement,
-    LinkArea, LinkTarget, Page, RectPlacement, Shadow, Transform,
+    GlyphOrientation, GlyphPlacement, GlyphRole, Gradient, GradientKind, ImagePlacement, LinkArea,
+    LinkTarget, Page, RectPlacement, Shadow, Transform,
 };
 use hayate_kumihan::fixed_layout::fixed_layout_spreads;
 use hayate_kumihan::{
@@ -538,10 +538,10 @@ fn write_gradient<W: Write>(bw: &mut BinWriter<W>, g: &Gradient) {
 }
 
 fn write_decoded_image<W: Write>(bw: &mut BinWriter<W>, img: &DecodedImage) {
-    bw.u32(img.width);
-    bw.u32(img.height);
-    bw.u64(img.rgba.len() as u64);
-    bw.u64(fnv1a_64(&img.rgba));
+    bw.u32(img.width());
+    bw.u32(img.height());
+    bw.u64(img.rgba().len() as u64);
+    bw.u64(fnv1a_64(img.rgba()));
 }
 
 fn effects_are_empty(e: &DisplayEffects) -> bool {
@@ -638,26 +638,27 @@ fn write_glyph<W: Write>(bw: &mut BinWriter<W>, g: &GlyphPlacement) {
 }
 
 fn write_rect<W: Write>(bw: &mut BinWriter<W>, r: &RectPlacement) {
-    bw.f32(r.rect.x);
-    bw.f32(r.rect.y);
-    bw.f32(r.rect.width);
-    bw.f32(r.rect.height);
-    bw.rgba(r.color);
-    for &rad in &r.corner_radii {
+    let rect = r.rect();
+    bw.f32(rect.x);
+    bw.f32(rect.y);
+    bw.f32(rect.width);
+    bw.f32(rect.height);
+    bw.rgba(r.color());
+    for &rad in &r.corner_radii() {
         bw.f32(rad);
     }
     write_effects(bw, r.effects());
 }
 
-fn write_image_meta<W: Write>(bw: &mut BinWriter<W>, m: Option<&ImageMeta>) {
-    let Some(m) = m else {
+fn write_image_meta<W: Write>(bw: &mut BinWriter<W>, img: &ImagePlacement) {
+    if !img.has_meta() {
         bw.u8(0);
         return;
-    };
+    }
     bw.u8(1);
-    bw.opt_str(m.href.as_deref());
-    bw.str(&m.alt);
-    match m.crop {
+    bw.opt_str(img.href());
+    bw.str(img.alt());
+    match img.crop() {
         None => bw.u8(0),
         Some(c) => {
             bw.u8(1);
@@ -670,24 +671,26 @@ fn write_image_meta<W: Write>(bw: &mut BinWriter<W>, m: Option<&ImageMeta>) {
 }
 
 fn write_image<W: Write>(bw: &mut BinWriter<W>, img: &ImagePlacement) {
-    bw.f32(img.rect.x);
-    bw.f32(img.rect.y);
-    bw.f32(img.rect.width);
-    bw.f32(img.rect.height);
-    write_decoded_image(bw, &img.image.decode().expect("decode"));
-    write_image_meta(bw, img.meta.as_deref());
-    bw.u32(img.intrinsic_width);
-    bw.u32(img.intrinsic_height);
-    bw.f32(img.corner_radius);
+    let rect = img.rect();
+    bw.f32(rect.x);
+    bw.f32(rect.y);
+    bw.f32(rect.width);
+    bw.f32(rect.height);
+    write_decoded_image(bw, &img.image().decode().expect("decode"));
+    write_image_meta(bw, img);
+    bw.u32(img.image().width());
+    bw.u32(img.image().height());
+    bw.f32(img.corner_radius());
     write_effects(bw, img.effects());
 }
 
 fn write_link<W: Write>(bw: &mut BinWriter<W>, l: &LinkArea) {
-    bw.f32(l.rect.x);
-    bw.f32(l.rect.y);
-    bw.f32(l.rect.width);
-    bw.f32(l.rect.height);
-    match &l.target {
+    let rect = l.rect();
+    bw.f32(rect.x);
+    bw.f32(rect.y);
+    bw.f32(rect.width);
+    bw.f32(rect.height);
+    match l.target() {
         LinkTarget::Internal {
             href,
             chapter_index,
@@ -707,27 +710,28 @@ fn write_link<W: Write>(bw: &mut BinWriter<W>, l: &LinkArea) {
 }
 
 pub(crate) fn encode_page(page: &Page) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(page.items.len() * 64 + 64);
+    let mut buf = Vec::with_capacity(page.items().len() * 64 + 64);
     let mut bw = BinWriter { w: &mut buf };
-    bw.f32(page.width);
-    bw.f32(page.height);
-    bw.u64(page.chapter_index as u64);
-    bw.u64(page.char_start.get() as u64);
-    bw.u64(page.char_end.get() as u64);
-    bw.bool(page.vertical);
-    match page.background {
+    bw.f32(page.width());
+    bw.f32(page.height());
+    let range = page.range();
+    bw.u64(range.chapter_index() as u64);
+    bw.u64(range.range().start.get() as u64);
+    bw.u64(range.range().end.get() as u64);
+    bw.bool(page.writing_mode() == WritingMode::Vertical);
+    match page.background() {
         None => bw.u8(0),
         Some(bg) => {
             bw.u8(1);
             bw.rgba(bg);
         }
     }
-    bw.u64(page.links.len() as u64);
-    for l in &page.links {
+    bw.u64(page.links().len() as u64);
+    for l in page.links() {
         write_link(&mut bw, l);
     }
-    bw.u64(page.items.len() as u64);
-    for item in &page.items {
+    bw.u64(page.items().len() as u64);
+    for item in page.items() {
         write_item(&mut bw, item);
     }
     buf
@@ -787,8 +791,8 @@ fn snapshot_all(out_dir: &Path) {
         let name = file_name(path);
         let (_engine, pages) = layout_book(path).unwrap_or_else(|e| panic!("{name}: {e}"));
         write_book_snapshot(&out_dir.join(format!("{name}.snap")), &pages);
-        let total_items: usize = pages.iter().map(|p| p.items.len()).sum();
-        let total_links: usize = pages.iter().map(|p| p.links.len()).sum();
+        let total_items: usize = pages.iter().map(|p| p.items().len()).sum();
+        let total_links: usize = pages.iter().map(|p| p.links().len()).sum();
         let mut all_hash: u64 = 0xcbf29ce484222325;
         for p in &pages {
             all_hash ^= fnv1a_64(&encode_page(p));
@@ -841,12 +845,12 @@ fn compare_all(base_dir: &Path) -> bool {
             if exp_buf != got_buf {
                 println!(
                     "DIFF {name} page {pi} (chapter {}): bytes differ (expected_len={}, got_len={}, items={}, char={}..{})",
-                    page.chapter_index,
+                    page.range().chapter_index(),
                     exp_buf.len(),
                     got_buf.len(),
-                    page.items.len(),
-                    page.char_start,
-                    page.char_end
+                    page.items().len(),
+                    page.range().range().start,
+                    page.range().range().end
                 );
                 if let Some(pos) = exp_buf.iter().zip(&got_buf).position(|(a, b)| a != b) {
                     println!(
@@ -860,7 +864,7 @@ fn compare_all(base_dir: &Path) -> bool {
             }
         }
         total_pages += pages.len();
-        let items: usize = pages.iter().map(|p| p.items.len()).sum();
+        let items: usize = pages.iter().map(|p| p.items().len()).sum();
         total_items += items;
         if !book_diff {
             println!(
@@ -888,7 +892,7 @@ fn pagesum(out: &Path) {
         for (i, p) in pages.iter().enumerate() {
             let h = fnv1a_64(&encode_page(p));
             let (mut glyphs, mut rotated) = (0usize, 0usize);
-            for it in &p.items {
+            for it in p.items() {
                 if let DisplayItem::Glyph(g) = it {
                     glyphs += 1;
                     if g.orientation() == GlyphOrientation::Sideways {
@@ -901,10 +905,10 @@ fn pagesum(out: &Path) {
                 "{}\t{}\t{}\t{}\t{}\t{}\t{:016x}\t{}\t{}",
                 name,
                 i,
-                p.chapter_index,
-                p.char_start,
-                p.char_end,
-                p.items.len(),
+                p.range().chapter_index(),
+                p.range().range().start,
+                p.range().range().end,
+                p.items().len(),
                 h,
                 glyphs,
                 rotated
@@ -927,19 +931,19 @@ fn pagedetail(book_name: &str, keys: &str, out: &Path) {
         .collect();
     let mut w = BufWriter::new(File::create(out).expect("書き出し先を作る"));
     for p in &pages {
-        if !want.contains(&(p.chapter_index, p.char_start.get())) {
+        if !want.contains(&(p.range().chapter_index(), p.range().range().start.get())) {
             continue;
         }
         writeln!(
             w,
             "PAGE {}:{} end={} items={}",
-            p.chapter_index,
-            p.char_start,
-            p.char_end,
-            p.items.len()
+            p.range().chapter_index(),
+            p.range().range().start,
+            p.range().range().end,
+            p.items().len()
         )
         .unwrap();
-        for it in &p.items {
+        for it in p.items() {
             if let DisplayItem::Glyph(g) = it {
                 writeln!(
                     w,
@@ -972,7 +976,7 @@ fn pixsum(out: &Path) {
                 .render(p, engine.fonts(), verify_scale())
                 .expect("描く");
             let rotated = p
-                .items
+                .items()
                 .iter()
                 .filter(|it| matches!(it, DisplayItem::Glyph(g) if g.orientation() == GlyphOrientation::Sideways))
                 .count();
@@ -1321,9 +1325,9 @@ mod tests {
             .page;
         // 文書の中では、うしろ（-1）・前（3）・間（1）・手前（2）の順に書いてある。
         let position = |rgb: [u8; 3]| {
-            page.items
+            page.items()
                 .iter()
-                .position(|item| matches!(item, DisplayItem::Rect(r) if [r.color.r, r.color.g, r.color.b] == rgb))
+                .position(|item| matches!(item, DisplayItem::Rect(r) if [r.color().r, r.color().g, r.color().b] == rgb))
                 .expect("箱がある")
         };
         let (back, between, front, top) = (

@@ -88,3 +88,8 @@ sevenz-rust2 = { version = "0.27", default-features = false, optional = true }
 serde_json = "1"
 # テストが、どの feature でも ZIP の本を作れるように。
 zip.workspace = true
+
+# 表示リストの読み口の使い方。EPUB を開くので、その feature が要る。
+[[example]]
+name = "page_api"
+required-features = ["epub"]

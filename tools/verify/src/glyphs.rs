@@ -122,7 +122,7 @@ pub(crate) fn render_glyph_images() -> Result<String, String> {
         FONT_NAMES.with(|f| *f.borrow_mut() = Some((session.fonts().clone(), HashMap::new())));
         let mut seen: BTreeMap<String, String> = BTreeMap::new();
         for page in &laid.pages {
-            for item in &page.items {
+            for item in page.items() {
                 let DisplayItem::Glyph(g) = item else {
                     continue;
                 };

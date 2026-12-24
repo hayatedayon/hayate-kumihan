@@ -10,7 +10,9 @@ use hayate_kumihan::{
     DisplayItem, Error, ErrorKind, Fonts, GlyphImageKind, GlyphPlacement, Page, Result,
 };
 
-use hayate_kumihan::display::{BlendMode, ClipCoord, DisplayEffects, GlyphOrientation, Shadow};
+use hayate_kumihan::display::{
+    BlendMode, ClipCoord, DisplayEffects, GlyphOrientation, Rect, Shadow,
+};
 
 /// The `tiny-skia` this renderer draws with, re-exported so callers use the
 /// same version for the [`Pixmap`](tiny_skia::Pixmap) that `render` returns.
@@ -172,8 +174,8 @@ impl Renderer {
         page: &Page,
         scale: f32,
     ) -> Result<tiny_skia::Pixmap> {
-        let w = device_length(page.width, scale);
-        let h = device_length(page.height, scale);
+        let w = device_length(page.width(), scale);
+        let h = device_length(page.height(), scale);
         // A page can be at most 64 Mpx (256 MiB of RGBA). Larger pages
         // and failed allocations are errors, not a placeholder image.
         let too_big = u64::from(w) * u64::from(h) > MAX_PAGE_PIXELS;
@@ -200,13 +202,13 @@ impl Renderer {
         page: &Page,
         scale: f32,
     ) {
-        pixmap.fill(match page.background {
+        pixmap.fill(match page.background() {
             Some(c) => tiny_skia::Color::from_rgba8(c.r, c.g, c.b, c.a),
             None => tiny_skia::Color::WHITE,
         });
         self.effect_pixels = 0;
-        // `page.items` is already in painting order.
-        for item in &page.items {
+        // `page.items()` is already in painting order.
+        for item in page.items() {
             self.draw_item(fonts, pixmap, item, scale);
         }
     }
@@ -331,19 +333,19 @@ fn blit_mask(
 }
 
 fn draw_image(pixmap: &mut tiny_skia::PixmapMut<'_>, img: &hayate_kumihan::ImagePlacement) {
-    let Ok(src) = img.image.decode() else {
+    let Ok(src) = img.image().decode() else {
         return;
     };
     // object-fit crop: draw only the crop rectangle of the
     // source, scaled to the placement box.
     let (cx, cy, cw, ch) = match img.crop() {
         Some(c) => (c.x, c.y, c.width, c.height),
-        None => (0.0, 0.0, src.width as f32, src.height as f32),
+        None => (0.0, 0.0, src.width() as f32, src.height() as f32),
     };
     if cw <= 0.0 || ch <= 0.0 {
         return;
     }
-    let Some(src_pixmap) = tiny_skia::PixmapRef::from_bytes(&src.rgba, src.width, src.height)
+    let Some(src_pixmap) = tiny_skia::PixmapRef::from_bytes(src.rgba(), src.width(), src.height())
     else {
         return;
     };
@@ -352,10 +354,10 @@ fn draw_image(pixmap: &mut tiny_skia::PixmapMut<'_>, img: &hayate_kumihan::Image
     // otherwise both be half transparent along the shared edge, and the
     // background would show through as a line. A box thinner than a pixel
     // keeps one pixel.
-    let left = img.rect.x.round();
-    let top = img.rect.y.round();
-    let right = (img.rect.x + img.rect.width).round().max(left + 1.0);
-    let bottom = (img.rect.y + img.rect.height).round().max(top + 1.0);
+    let left = img.rect().x.round();
+    let top = img.rect().y.round();
+    let right = (img.rect().x + img.rect().width).round().max(left + 1.0);
+    let bottom = (img.rect().y + img.rect().height).round().max(top + 1.0);
     let (width, height) = (right - left, bottom - top);
     let scale_x = width / cw;
     let scale_y = height / ch;
@@ -540,41 +542,46 @@ fn scale_effects(effects: &DisplayEffects, scale: f32) -> DisplayEffects {
 /// `Fonts::glyph_image(glyph, scale)` and `GlyphPlacement::image_position`,
 /// which apply the scale themselves. Only its effects are multiplied.
 fn scaled_item(item: &DisplayItem, scale: f32) -> DisplayItem {
-    let mut item = item.clone();
-    match &mut item {
+    let scaled_rect = |r: Rect| Rect {
+        x: r.x * scale,
+        y: r.y * scale,
+        width: r.width * scale,
+        height: r.height * scale,
+    };
+    match item {
         DisplayItem::Glyph(g) => {
+            let mut g = g.clone();
             if !g.effects().is_empty() {
                 let effects = scale_effects(g.effects(), scale);
                 *g.effects_mut() = effects;
             }
+            DisplayItem::Glyph(g)
         }
         DisplayItem::Rect(r) => {
-            r.rect.x *= scale;
-            r.rect.y *= scale;
-            r.rect.width *= scale;
-            r.rect.height *= scale;
-            for radius in &mut r.corner_radii {
-                *radius *= scale;
-            }
+            let radii = r.corner_radii().map(|radius| radius * scale);
+            let mut r = r
+                .clone()
+                .with_rect(scaled_rect(r.rect()))
+                .with_corner_radii(radii);
             if !r.effects().is_empty() {
                 let effects = scale_effects(r.effects(), scale);
                 *r.effects_mut() = effects;
             }
+            DisplayItem::Rect(r)
         }
         DisplayItem::Image(img) => {
-            img.rect.x *= scale;
-            img.rect.y *= scale;
-            img.rect.width *= scale;
-            img.rect.height *= scale;
-            img.corner_radius *= scale;
+            let mut img = img
+                .clone()
+                .with_rect(scaled_rect(img.rect()))
+                .with_corner_radius(img.corner_radius() * scale);
             if !img.effects().is_empty() {
                 let effects = scale_effects(img.effects(), scale);
                 *img.effects_mut() = effects;
             }
+            DisplayItem::Image(img)
         }
-        _ => {}
+        other => other.clone(),
     }
-    item
 }
 
 type ItemEffects = (
@@ -612,10 +619,9 @@ fn shift_item(item: &DisplayItem, dx: f32, dy: f32, scale: f32) -> DisplayItem {
         DisplayItem::Glyph(_) => (dx / scale, dy / scale),
         _ => (dx, dy),
     };
-    let mut page = Page::new(0.0, 0.0);
-    page.items.push(item.clone());
-    page.translate(dx, dy);
-    page.items.pop().unwrap_or_else(|| item.clone())
+    let mut item = item.clone();
+    item.translate(dx, dy);
+    item
 }
 
 fn layer_pixels(pixmap: &tiny_skia::Pixmap) -> Vec<[u8; 4]> {
@@ -786,7 +792,7 @@ impl Renderer {
             || blend.is_some()
             || mask_gradient.is_some()
             || mask_image.is_some()
-            || matches!(item, DisplayItem::Image(img) if img.corner_radius > 0.5);
+            || matches!(item, DisplayItem::Image(img) if img.corner_radius() > 0.5);
         if let DisplayItem::Rect(r) = item {
             if !r.effects().backdrop_filter.is_empty() {
                 apply_backdrop_filter(pixmap, r, &mut self.effect_pixels, self.effect_limit);
@@ -850,8 +856,8 @@ impl Renderer {
         let mut pixels = layer_pixels(&layer);
         // Image border-radius clip.
         if let DisplayItem::Image(img) = item {
-            if img.corner_radius > 0.5 {
-                let r = img.corner_radius.min(bw / 2.0).min(bh / 2.0);
+            if img.corner_radius() > 0.5 {
+                let r = img.corner_radius().min(bw / 2.0).min(bh / 2.0);
                 for y in 0..lh_us {
                     for x in 0..lw_us {
                         let px = x as f32 + ox;
@@ -1005,20 +1011,20 @@ impl Renderer {
         // scaled by luminance x alpha (mask-mode: match-source
         // approximated as luminance for raster images).
         if let Some(mask) = &mask_image {
-            if mask.width > 0 && mask.height > 0 {
+            if mask.width() > 0 && mask.height() > 0 {
                 for y in 0..lh_us {
                     for x in 0..lw_us {
                         let fx = ((x as f32 + ox - bx) / bw.max(1.0)).clamp(0.0, 0.999);
                         let fy = ((y as f32 + oy - by) / bh.max(1.0)).clamp(0.0, 0.999);
-                        let mx = (fx * mask.width as f32) as usize;
-                        let my = (fy * mask.height as f32) as usize;
-                        let i = (my * mask.width as usize + mx) * 4;
-                        if i + 3 < mask.rgba.len() {
-                            let lum = (u32::from(mask.rgba[i]) * 299
-                                + u32::from(mask.rgba[i + 1]) * 587
-                                + u32::from(mask.rgba[i + 2]) * 114)
+                        let mx = (fx * mask.width() as f32) as usize;
+                        let my = (fy * mask.height() as f32) as usize;
+                        let i = (my * mask.width() as usize + mx) * 4;
+                        if i + 3 < mask.rgba().len() {
+                            let lum = (u32::from(mask.rgba()[i]) * 299
+                                + u32::from(mask.rgba()[i + 1]) * 587
+                                + u32::from(mask.rgba()[i + 2]) * 114)
                                 / 1000;
-                            let factor = lum * u32::from(mask.rgba[i + 3]) / 255;
+                            let factor = lum * u32::from(mask.rgba()[i + 3]) / 255;
                             let idx = y * lw_us + x;
                             pixels[idx][3] = (u32::from(pixels[idx][3]) * factor / 255) as u8;
                             shadow_layer[idx][3] =
@@ -1141,37 +1147,37 @@ impl Renderer {
 }
 
 fn draw_rect(pixmap: &mut tiny_skia::PixmapMut<'_>, r: &hayate_kumihan::RectPlacement) {
-    if r.rect.width <= 0.0 || r.rect.height <= 0.0 {
+    if r.rect().width <= 0.0 || r.rect().height <= 0.0 {
         return;
     }
     if let Some(gradient) = r.effects().gradient.as_ref() {
         // Per-pixel gradient sampling (boxes are page-bounded).
         let pw = pixmap.width() as i32;
         let ph = pixmap.height() as i32;
-        let radii = r.corner_radii;
+        let radii = r.corner_radii();
         let pixels = pixmap.pixels_mut();
-        let x0 = r.rect.x.floor() as i32;
-        let y0 = r.rect.y.floor() as i32;
-        let x1 = (r.rect.x + r.rect.width).ceil() as i32;
-        let y1 = (r.rect.y + r.rect.height).ceil() as i32;
+        let x0 = r.rect().x.floor() as i32;
+        let y0 = r.rect().y.floor() as i32;
+        let x1 = (r.rect().x + r.rect().width).ceil() as i32;
+        let y1 = (r.rect().y + r.rect().height).ceil() as i32;
         for py in y0..y1 {
             for px in x0..x1 {
                 if px < 0 || py < 0 || px >= pw || py >= ph {
                     continue;
                 }
                 if !inside_rounded(
-                    r.rect.x,
-                    r.rect.y,
-                    r.rect.width,
-                    r.rect.height,
+                    r.rect().x,
+                    r.rect().y,
+                    r.rect().width,
+                    r.rect().height,
                     radii,
                     px as f32 + 0.5,
                     py as f32 + 0.5,
                 ) {
                     continue;
                 }
-                let fx = (px as f32 + 0.5 - r.rect.x) / r.rect.width;
-                let fy = (py as f32 + 0.5 - r.rect.y) / r.rect.height;
+                let fx = (px as f32 + 0.5 - r.rect().x) / r.rect().width;
+                let fy = (py as f32 + 0.5 - r.rect().y) / r.rect().height;
                 let color = gradient.sample(fx, fy);
                 let a = u32::from(color.a);
                 if a == 0 {
@@ -1194,11 +1200,17 @@ fn draw_rect(pixmap: &mut tiny_skia::PixmapMut<'_>, r: &hayate_kumihan::RectPlac
         return;
     }
     let mut paint = tiny_skia::Paint::default();
-    paint.set_color_rgba8(r.color.r, r.color.g, r.color.b, r.color.a);
+    paint.set_color_rgba8(r.color().r, r.color().g, r.color().b, r.color().a);
     paint.anti_alias = true;
-    let radii = r.corner_radii;
+    let radii = r.corner_radii();
     if radii.iter().any(|rad| *rad > 0.5) {
-        let path = rounded_rect_path(r.rect.x, r.rect.y, r.rect.width, r.rect.height, radii);
+        let path = rounded_rect_path(
+            r.rect().x,
+            r.rect().y,
+            r.rect().width,
+            r.rect().height,
+            radii,
+        );
         if let Some(path) = path {
             pixmap.fill_path(
                 &path,
@@ -1209,7 +1221,7 @@ fn draw_rect(pixmap: &mut tiny_skia::PixmapMut<'_>, r: &hayate_kumihan::RectPlac
             );
         }
     } else if let Some(rect) =
-        tiny_skia::Rect::from_xywh(r.rect.x, r.rect.y, r.rect.width, r.rect.height)
+        tiny_skia::Rect::from_xywh(r.rect().x, r.rect().y, r.rect().width, r.rect().height)
     {
         pixmap.fill_rect(rect, &paint, tiny_skia::Transform::identity(), None);
     }
@@ -1279,10 +1291,10 @@ fn apply_backdrop_filter(
 ) {
     let pw = pixmap.width() as usize;
     let ph = pixmap.height() as usize;
-    let x0 = (r.rect.x.floor() as i32).max(0) as usize;
-    let y0 = (r.rect.y.floor() as i32).max(0) as usize;
-    let x1 = ((r.rect.x + r.rect.width).ceil() as i32).clamp(0, pw as i32) as usize;
-    let y1 = ((r.rect.y + r.rect.height).ceil() as i32).clamp(0, ph as i32) as usize;
+    let x0 = (r.rect().x.floor() as i32).max(0) as usize;
+    let y0 = (r.rect().y.floor() as i32).max(0) as usize;
+    let x1 = ((r.rect().x + r.rect().width).ceil() as i32).clamp(0, pw as i32) as usize;
+    let y1 = ((r.rect().y + r.rect().height).ceil() as i32).clamp(0, ph as i32) as usize;
     if x1 <= x0 || y1 <= y0 {
         return;
     }
@@ -1515,7 +1527,7 @@ mod tests {
     }
 
     fn effect_rect(page: &Page) -> DisplayItem {
-        page.items
+        page.items()
             .iter()
             .find(|i| matches!(i, DisplayItem::Rect(r) if !r.effects().shadow.is_empty()))
             .expect("a rectangle with a shadow")
@@ -1556,7 +1568,13 @@ mod tests {
         // a budget of 5 items, and 20 items to draw
         let mut renderer = Renderer::new();
         renderer.effect_limit = once * 5 + once / 2;
-        page.items = vec![item; 20];
+        page.retain_items(|_| false);
+        let DisplayItem::Rect(shadowed) = item else {
+            unreachable!("effect_rect returns a rectangle");
+        };
+        for _ in 0..20 {
+            page.push_rect(shadowed.clone());
+        }
         renderer.render(&page, engine.fonts(), 1.0).unwrap();
         assert_eq!(renderer.effect_pixels, once * 5);
         // the budget is the page's: the next page starts again from zero
@@ -1572,7 +1590,7 @@ mod tests {
             "あ</p><div style=\"width:240px;height:240px;background:rgba(255,255,255,0.5);backdrop-filter:blur(8px)\">い</div><p>う",
         );
         assert!(page
-            .items
+            .items()
             .iter()
             .any(|i| matches!(i, DisplayItem::Rect(r) if !r.effects().backdrop_filter.is_empty())));
         let mut renderer = Renderer::new();
@@ -1595,7 +1613,11 @@ mod tests {
         item: &DisplayItem,
     ) -> Option<(u32, u32)> {
         let mut alone = page.clone();
-        alone.items = vec![item.clone()];
+        // 同じ字だけを残す。
+        alone.retain_items(|other| {
+            matches!((other, item), (DisplayItem::Glyph(a), DisplayItem::Glyph(b))
+                if a.cell() == b.cell() && a.glyph_id() == b.glyph_id())
+        });
         let pixmap = Renderer::new()
             .render(&alone, engine.fonts(), 1.0)
             .expect("render");
@@ -1611,11 +1633,63 @@ mod tests {
         range
     }
 
+    /// その場で足した飾りと、替えた色・位置が、描いた画素に出る。項目の数と順は変わらない。
+    #[test]
+    fn items_changed_in_place_are_drawn_as_changed() {
+        use hayate_kumihan::display::ItemMut;
+        use hayate_kumihan::{Color, RectPlacement};
+
+        let (mut engine, mut page) = vertical_page("一");
+        page.push_rect(RectPlacement::new(
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            Color::rgb(0, 0, 0),
+        ));
+        let glyph_of = |page: &Page| {
+            page.items()
+                .iter()
+                .find(|item| matches!(item, DisplayItem::Glyph(_)))
+                .expect("a glyph")
+                .clone()
+        };
+        let kinds = |page: &Page| -> Vec<std::mem::Discriminant<DisplayItem>> {
+            page.items().iter().map(std::mem::discriminant).collect()
+        };
+        let before_kinds = kinds(&page);
+        let (before_left, _) =
+            ink_columns(&mut engine, &page, &glyph_of(&page)).expect("ink before");
+
+        page.for_each_item_mut(|item| match item {
+            ItemMut::Glyph(mut glyph) => {
+                glyph.effects_mut().transform = Some(Transform::translate(-40.0, 0.0));
+            }
+            ItemMut::Rect(rect) => {
+                *rect = rect
+                    .clone()
+                    .with_rect(Rect::new(20.0, 30.0, 10.0, 10.0))
+                    .with_color(Color::rgb(255, 0, 0));
+            }
+            _ => {}
+        });
+
+        assert_eq!(kinds(&page), before_kinds);
+        let (after_left, _) = ink_columns(&mut engine, &page, &glyph_of(&page)).expect("ink after");
+        assert_eq!(before_left - after_left, 40, "the glyph did not move");
+        let pixmap = Renderer::new()
+            .render(&page, engine.fonts(), 1.0)
+            .expect("render");
+        let at = |x, y| {
+            let pixel = pixmap.pixel(x, y).expect("inside the page");
+            (pixel.red(), pixel.green(), pixel.blue())
+        };
+        assert_eq!(at(25, 35), (255, 0, 0));
+        assert_eq!(at(5, 5), (255, 255, 255));
+    }
+
     #[test]
     fn sideways_latin_letters_share_one_baseline() {
         let (mut engine, page) = vertical_page("Hayate Kumihan");
         let glyphs: Vec<&GlyphPlacement> = page
-            .items
+            .items()
             .iter()
             .filter_map(|i| match i {
                 DisplayItem::Glyph(g) if g.orientation() == GlyphOrientation::Sideways => Some(g),
@@ -1753,8 +1827,7 @@ mod tests {
 
     /// 四角と影・角の丸み・ぼかしだけのページ（字は除く）。
     fn boxes_only(page: &mut Page) {
-        page.items
-            .retain(|item| matches!(item, DisplayItem::Rect(_) | DisplayItem::Image(_)));
+        page.retain_items(|item| matches!(item, DisplayItem::Rect(_) | DisplayItem::Image(_)));
     }
 
     #[test]
@@ -1871,7 +1944,7 @@ mod tests {
             boxes_only(&mut large);
             assert!(
                 small
-                    .items
+                    .items()
                     .iter()
                     .any(|i| matches!(i, DisplayItem::Rect(r) if !r.effects().shadow.is_empty())),
                 "no rectangle with a shadow"
@@ -1920,7 +1993,7 @@ mod tests {
         boxes_only(&mut small);
         boxes_only(&mut large);
         let has = |page: &Page, f: &dyn Fn(&DisplayEffects) -> bool| {
-            page.items.iter().any(|i| f(i.effects()))
+            page.items().iter().any(|i| f(i.effects()))
         };
         assert!(has(&small, &|e| !e.filter.is_empty()), "no blur filter");
         assert!(has(&small, &|e| e.transform.is_some()), "no transform");
@@ -1938,7 +2011,7 @@ mod tests {
     }
 
     fn first_glyph_of(page: &Page) -> hayate_kumihan::GlyphPlacement {
-        page.items
+        page.items()
             .iter()
             .find_map(|i| match i {
                 DisplayItem::Glyph(g) if g.role() == hayate_kumihan::display::GlyphRole::Base => {
@@ -1956,7 +2029,7 @@ mod tests {
         let (engine20, page20) = page_scaled_by("<p>あHい</p>", 0.5);
         let (engine40, page40) = page_scaled_by("<p>あHい</p>", 1.0);
         let glyphs = |page: &Page| -> Vec<hayate_kumihan::GlyphPlacement> {
-            page.items
+            page.items()
                 .iter()
                 .filter_map(|i| match i {
                     DisplayItem::Glyph(g) => Some(g.clone()),
@@ -2003,7 +2076,7 @@ mod tests {
         let (engine, page) = page_scaled_by("<p>あHい</p><p>Hello</p>", 1.0);
         let fonts = engine.fonts();
         let mut checked = 0;
-        for item in &page.items {
+        for item in page.items() {
             let DisplayItem::Glyph(g) = item else {
                 continue;
             };
@@ -2055,7 +2128,7 @@ mod tests {
         let fonts = engine.fonts();
         for scale in [1.25f32, 1.5, 2.0] {
             let mut checked = 0;
-            for item in &page.items {
+            for item in page.items() {
                 let DisplayItem::Glyph(g) = item else {
                     continue;
                 };
@@ -2147,7 +2220,7 @@ mod tests {
             .expect("layout")
             .pages
             .remove(0);
-        page.items
+        page.items()
             .iter()
             .find_map(|item| match item {
                 DisplayItem::Image(img) => Some(img.clone()),
@@ -2164,12 +2237,12 @@ mod tests {
         let mut page = Page::new(width, height);
         let seam = width / 2.0;
         for (x, w) in [(0.0, seam), (seam, width - seam)] {
-            let mut img = proto.clone();
-            img.rect.x = x;
-            img.rect.y = 0.0;
-            img.rect.width = w;
-            img.rect.height = height;
-            page.items.push(DisplayItem::Image(img));
+            page.push_image(proto.clone().with_rect(hayate_kumihan::Rect {
+                x,
+                y: 0.0,
+                width: w,
+                height,
+            }));
         }
         let fonts = hayate_kumihan::Engine::new().fonts().clone();
         let pixmap = Renderer::new().render(&page, &fonts, scale).unwrap();

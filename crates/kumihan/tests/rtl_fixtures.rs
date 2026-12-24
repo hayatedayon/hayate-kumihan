@@ -52,7 +52,7 @@ fn every_rtl_book_opens_and_lays_out_without_panicking() {
             let glyphs = laid
                 .pages
                 .iter()
-                .flat_map(|page| &page.items)
+                .flat_map(|page| page.items())
                 .filter(|item| matches!(item, DisplayItem::Glyph(_)))
                 .count();
             assert!(glyphs > 0, "{}: no text was placed", rtl.name);

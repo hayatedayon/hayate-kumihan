@@ -94,7 +94,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         println!(
             "items={} glyph_placement_bytes={} display_item_bytes={}",
-            pages.iter().map(|p| p.items.len()).sum::<usize>(),
+            pages.iter().map(|p| p.items().len()).sum::<usize>(),
             std::mem::size_of::<hayate_kumihan::GlyphPlacement>(),
             std::mem::size_of::<hayate_kumihan::DisplayItem>()
         );

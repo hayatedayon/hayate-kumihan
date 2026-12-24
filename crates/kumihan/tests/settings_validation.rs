@@ -181,7 +181,7 @@ fn a_value_outside_its_range_is_laid_out_as_the_nearest_value_of_the_range() {
     let layout = session.layout(&s).unwrap();
     assert!(!layout.pages.is_empty());
     for page in &layout.pages {
-        assert_eq!((page.width, page.height), (64.0, 16384.0));
+        assert_eq!((page.width(), page.height()), (64.0, 16384.0));
     }
 }
 

@@ -2406,7 +2406,7 @@ fn paint_box(
             (x - off - ow, y - off, ow, h + off * 2.0),
             (x + w + off, y - off, ow, h + off * 2.0),
         ] {
-            let mut rect = RectPlacement::new(rx, ry, rw, rh, color.into());
+            let mut rect = RectPlacement::new(Rect::new(rx, ry, rw, rh), color.into());
             rect.effects_mut().transform = segment_transform(rx, ry);
             items.push(DisplayItem::Rect(rect));
         }
@@ -5621,10 +5621,7 @@ impl LinkTracker {
 fn decorate(page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32, vertical: bool) {
     if let Some(color) = g.background() {
         page.items.push(DisplayItem::Rect(RectPlacement::new(
-            x,
-            y,
-            w,
-            h,
+            Rect::new(x, y, w, h),
             color.into(),
         )));
     }
@@ -5640,9 +5637,9 @@ fn decorate(page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32, vertical
         let (flow_len, flow_start) = if vertical { (h, y) } else { (w, x) };
         let push = |page: &mut Page, flow: f32, len: f32, cross_off: f32, thick: f32| {
             let rect = if vertical {
-                RectPlacement::new(x + cross_off, flow, thick, len, color.into())
+                RectPlacement::new(Rect::new(x + cross_off, flow, thick, len), color.into())
             } else {
-                RectPlacement::new(flow, y + cross_off, len, thick, color.into())
+                RectPlacement::new(Rect::new(flow, y + cross_off, len, thick), color.into())
             };
             page.items.push(DisplayItem::Rect(rect));
         };
@@ -6022,10 +6019,12 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, margin: f32, max_len
             } => {
                 let len = length.map_or(max_len, |l| l.min(max_len));
                 page.items.push(DisplayItem::Rect(RectPlacement::new(
-                    x_center - thickness / 2.0,
-                    margin + (max_len - len) / 2.0,
-                    *thickness,
-                    len,
+                    Rect::new(
+                        x_center - thickness / 2.0,
+                        margin + (max_len - len) / 2.0,
+                        *thickness,
+                        len,
+                    ),
                     (*color).into(),
                 )));
             }
@@ -6246,10 +6245,12 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, margin: f32, pitch: f32, m
             } => {
                 let len = length.map_or(max_len, |l| l.min(max_len));
                 page.items.push(DisplayItem::Rect(RectPlacement::new(
-                    margin + (max_len - len) / 2.0,
-                    y_top + (pitch - thickness) / 2.0,
-                    len,
-                    *thickness,
+                    Rect::new(
+                        margin + (max_len - len) / 2.0,
+                        y_top + (pitch - thickness) / 2.0,
+                        len,
+                        *thickness,
+                    ),
                     (*color).into(),
                 )));
             }
@@ -6597,10 +6598,7 @@ fn border_rects(page: &mut Page, x: f32, y: f32, w: f32, h: f32, border: (f32, [
         (x + w - bw, y, bw, h),
     ] {
         page.items.push(DisplayItem::Rect(RectPlacement::new(
-            x,
-            y,
-            w,
-            h,
+            Rect::new(x, y, w, h),
             color.into(),
         )));
     }
@@ -7910,10 +7908,7 @@ fn block_box_items(
     let mut rects = Vec::new();
     if let Some(color) = background {
         rects.push(DisplayItem::Rect(RectPlacement::new(
-            x0,
-            y0,
-            x1 - x0,
-            y1 - y0,
+            Rect::new(x0, y0, x1 - x0, y1 - y0),
             color.into(),
         )));
     }
@@ -7925,10 +7920,7 @@ fn block_box_items(
             (x1 - bw, y0, bw, y1 - y0),
         ] {
             rects.push(DisplayItem::Rect(RectPlacement::new(
-                x,
-                y,
-                w,
-                h,
+                Rect::new(x, y, w, h),
                 color.into(),
             )));
         }
@@ -9394,10 +9386,7 @@ fn layout_chapters_inner(
                                     )
                                 };
                                 page.items.push(DisplayItem::Rect(RectPlacement::new(
-                                    x,
-                                    y,
-                                    w,
-                                    h,
+                                    Rect::new(x, y, w, h),
                                     color.into(),
                                 )));
                             }
@@ -9442,10 +9431,7 @@ fn layout_chapters_inner(
                             } else {
                                 if let Some(color) = *background {
                                     rects.push(DisplayItem::Rect(RectPlacement::new(
-                                        x0,
-                                        y0,
-                                        x1 - x0,
-                                        y1 - y0,
+                                        Rect::new(x0, y0, x1 - x0, y1 - y0),
                                         color.into(),
                                     )));
                                 }
@@ -9457,10 +9443,7 @@ fn layout_chapters_inner(
                                         (x1 - bw, y0, bw, y1 - y0),
                                     ] {
                                         rects.push(DisplayItem::Rect(RectPlacement::new(
-                                            x,
-                                            y,
-                                            w,
-                                            h,
+                                            Rect::new(x, y, w, h),
                                             color.into(),
                                         )));
                                     }
@@ -9780,10 +9763,7 @@ fn layout_chapters_inner(
                         } else {
                             if let Some(color) = *background {
                                 rects.push(DisplayItem::Rect(RectPlacement::new(
-                                    x0,
-                                    y0,
-                                    x1 - x0,
-                                    y1 - y0,
+                                    Rect::new(x0, y0, x1 - x0, y1 - y0),
                                     color.into(),
                                 )));
                             }
@@ -9795,10 +9775,7 @@ fn layout_chapters_inner(
                                     (x1 - bw, y0, bw, y1 - y0),
                                 ] {
                                     rects.push(DisplayItem::Rect(RectPlacement::new(
-                                        x,
-                                        y,
-                                        w,
-                                        h,
+                                        Rect::new(x, y, w, h),
                                         color.into(),
                                     )));
                                 }

@@ -129,7 +129,7 @@ fn measure_book(font: &[u8], book: Book) -> Measured {
     let glyphs = laid
         .pages
         .iter()
-        .flat_map(|page| &page.items)
+        .flat_map(|page| page.items())
         .filter(|item| matches!(item, DisplayItem::Glyph(_)))
         .count();
     let limit_reached = laid.warnings.iter().any(|w| {

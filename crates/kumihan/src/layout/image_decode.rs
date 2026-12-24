@@ -229,11 +229,8 @@ fn decode_image_unmetered(
     reader.limits(limits);
     let img = reader.decode().ok()?.into_rgba8();
     let (width, height) = img.dimensions();
-    Some(Arc::new(DecodedImage {
-        width,
-        height,
-        rgba: premultiply(img.into_raw()),
-    }))
+    let image = DecodedImage::new(width, height, premultiply(img.into_raw()));
+    image.ok().map(Arc::new)
 }
 
 /// Decodes a PNG that a font carries (a colour bitmap glyph) to straight (not premultiplied)
