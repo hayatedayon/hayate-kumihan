@@ -17,12 +17,31 @@ pub(crate) const TEST_FONT: &[u8] =
 /// 基準の 1 つの組。
 pub(crate) struct Case {
     /// 基準のファイル名の元になる名前。
-    pub name: &'static str,
+    pub name: String,
+    /// 見本の組。空なら最初からある本（`baseline/` の直下）、そうでなければ `baseline/<組>/`。
+    pub set: &'static str,
+    /// この本だけ、ページを小さくする。`None` なら基準の大きさ。
+    pub page: Option<PageSize>,
     pub epub: Vec<u8>,
     pub kind: LayoutKind,
     /// 書字方向。`None` なら本の CSS に任せる。
     pub mode: Option<WritingMode>,
 }
+
+/// 小さいページの大きさ。箱の組の本は短い文で何度もページが変わるように、小さく組む。
+#[derive(Clone, Copy)]
+pub(crate) struct PageSize {
+    pub width: f32,
+    pub height: f32,
+    pub margin: f32,
+}
+
+/// 箱の組の本を組むページの大きさ。
+pub(crate) const BOX_PAGE: PageSize = PageSize {
+    width: 260.0,
+    height: 300.0,
+    margin: 16.0,
+};
 
 /// 章の本文に使う文字（XHTML に書いた全部）。字体に足りない字を探すために使う。
 pub(crate) struct Book {
@@ -306,17 +325,298 @@ pub(crate) fn scroll_book(paragraphs: usize) -> Book {
     )
 }
 
+// ---- 箱の組の本 ----
+//
+// 箱（背景・枠・余白・幅・改ページ・段組み・表・float・flex・grid・位置指定・書字方向の切り替え）の
+// 組み方を見る本。組めていない形も、今の出力のまま基準にする。組み方を変える変更は、動かす本の基準を
+// 取り直す。小さいページで組むので、本文は短い。
+
+/// 箱の組の本。`body` の中身と CSS から 1 章の本を作る。
+fn boxed(css: &str, body: &str) -> Book {
+    epub("箱", css, &[body.to_string()], &[], false)
+}
+
+fn boxed_with_images(css: &str, body: &str) -> Book {
+    let extra = [
+        ("img/a.png", png(24, 32, [200, 120, 80, 255])),
+        ("img/b.png", png(32, 24, [60, 120, 200, 255])),
+    ];
+    epub("箱", css, &[body.to_string()], &extra, false)
+}
+
+/// 余白・枠・背景を持つ `div` の入れ子と、引用の中のリスト。祖先の箱の描き方と重ね順を見る。
+fn nested_boxes() -> Book {
+    boxed(
+        "p{margin:0}.a{padding:6px;border:2px solid #369;background:#eef}.b{padding:4px;border:1px solid #933;background:#fee}blockquote{margin:0 0 0 1em;border:1px solid #999}",
+        "<div class=\"a\"><p>外の段一。</p><div class=\"b\"><p>中の二。</p><div class=\"b\"><p>内の三。</p></div></div><p>外の四。</p></div><blockquote><ul><li>一つ目</li><li>二つ目</li></ul></blockquote>",
+    )
+}
+
+/// 余白・幅・`max-width`・`overflow`・`transform`・`position: relative` を持つラッパー。箱の性質を
+/// 葉でなくラッパーに効かせる直しを見る。狭い箱に長い欧文の語も置く。
+fn wrapper_boxes() -> Book {
+    boxed(
+        "p{margin:0}.m{margin:12px 20px;width:8em;background:#eef}.x{max-width:6em;overflow:hidden;border:1px solid #333}.t{transform:translate(12px,4px);background:#fee}.r{position:relative;left:10px;top:6px}",
+        "<div class=\"m\"><p>横を定めた箱の中の文。</p></div><div class=\"x\"><p>internationalization の語。</p></div><div class=\"t\"><p>ずらした箱。</p></div><div class=\"r\"><p>ずらした箱。</p></div>",
+    )
+}
+
+/// ラッパーの `break-inside`・`break-before`・`break-after` と、図とキャプション。改ページの指定を
+/// 箱の単位で効かせる直しを見る。
+fn wrapper_breaks() -> Book {
+    boxed_with_images(
+        "p{margin:0}.k{break-inside:avoid;border:1px solid #333}.b{break-before:page}.a{break-after:page}figure{margin:0}",
+        "<p>吾輩は猫である。名前はまだ知らぬ。窓から海と船が見える。</p><div class=\"k\"><p>一つの箱の一。一つの箱の二。一つの箱の三。</p></div><section class=\"a\"><figure><img src=\"img/b.png\" alt=\"図\"/><figcaption>図の説明</figcaption></figure></section><div class=\"b\"><p>次の頁から始まる箱。</p></div>",
+    )
+}
+
+/// 入れ子の `ul`（3 段）・`blockquote`・`dd`。行の向きの字下げと、入れ子の余白の積み方を見る。
+fn nested_lists() -> Book {
+    boxed(
+        "p{margin:0}blockquote{margin-left:40px}",
+        "<ul><li>一段目<ul><li>二段目<ul><li>三段目の長い項目の文。</li></ul></li></ul></li></ul><dl><dt>用語</dt><dd>用語の説明の文。</dd></dl><blockquote><p>引用の一。</p><blockquote><p>引用の二。</p></blockquote></blockquote>",
+    )
+}
+
+/// `html` と `body` の余白・幅・背景。今は効かない指定を凍結する。
+fn body_box() -> Book {
+    boxed(
+        "html{margin:10px;background:#eef}body{margin:20px;padding:10px;width:10em;background:#fee}p{margin:0}",
+        "<p>本文の一段落目。</p><p>本文の二段落目。</p>",
+    )
+}
+
+/// 空の `div`（改ページ・高さ・枠線）と、字の無い段落と連続する改行。空の箱の扱いを見る。
+fn empty_boxes() -> Book {
+    boxed(
+        "p{margin:0}.p{break-before:page}.h{height:40px}.b{border-top:2px solid #333}",
+        "<p>前の文。</p><div class=\"h\"></div><div class=\"b\"></div><p><br/></p><p>&#160;</p><p>　</p><br/><br/><p>後の文。</p><div class=\"p\"></div><p>次の頁の文。</p>",
+    )
+}
+
+/// `display: inline` の祖先の中の段。祖先をブロックにしない組み方を見る。
+fn inline_wrapper() -> Book {
+    boxed(
+        "p{margin:0}.i{display:inline;border:1px solid #333;background:#eef}",
+        "<span class=\"i\">前の字<div>中の段。</div>後の字</span><p>次の段落。</p><div class=\"i\"><p>段落の一。</p><p>段落の二。</p></div>",
+    )
+}
+
+/// 画像の float（左右）と `clear`、段組みの先頭の float。回り込みの道を見る。
+fn image_float() -> Book {
+    boxed_with_images(
+        "p{margin:0}.l{float:left;width:48px}.r{float:right;width:48px}.c{clear:both}.m{column-count:2;column-gap:12px}",
+        "<p><img class=\"l\" src=\"img/a.png\" alt=\"左\"/>左の図の横を歩む本文の長い文。吾輩は猫である。名前はまだ知らぬ。</p><p><img class=\"r\" src=\"img/b.png\" alt=\"右\"/>右の図の横を歩む本文。</p><p class=\"c\">回り込みを閉じた段落。</p><div class=\"m\"><p><img class=\"l\" src=\"img/a.png\" alt=\"左\"/>段の中の回り込みの文。</p><p>段の続きの文。</p></div>",
+    )
+}
+
+/// 文字のブロックの float（ラベルと本文）と、大きな `::first-letter`。行内の小さい float の形を見る。
+fn text_float() -> Book {
+    boxed(
+        "p{margin:0}.l{float:left;width:4em;background:#eef;border:1px solid #333}.d::first-letter{float:left;font-size:2.5em}",
+        "<div class=\"l\"><p>見出し箱</p></div><p>箱の横を歩む本文の長い文。窓から海と船が見える。</p><p class=\"d\">吾輩は猫である。名前はまだ知らぬ。新しい本を開いた。</p>",
+    )
+}
+
+/// 段組み（2〜3 段）、`column-span: all`、段の中の見出し。
+fn columns_box() -> Book {
+    boxed(
+        "p{margin:0}.m{column-count:2;column-gap:12px;column-rule:1px solid #999}.n{column-count:3;column-gap:8px}h2{column-span:all;margin:4px 0}h3{margin:0}",
+        "<div class=\"m\"><h2>通しの見出し</h2><h3>段の見出し</h3><p>段組みの本文。吾輩は猫である。名前はまだ知らぬ。窓から海が見える。</p></div><div class=\"n\"><p>三段の本文。新しい本を開いて、ゆっくり読んだ。</p></div>",
+    )
+}
+
+/// 隣り合う 2 つの段組みと、字下げの違う段落を持つ段組み。今のまとめ方を見る。
+fn adjacent_columns() -> Book {
+    boxed(
+        "p{margin:0}.m{column-count:2;column-gap:12px}.i{text-indent:2em}",
+        "<div class=\"m\"><p>一つ目の段組みの本文の文。</p></div><div class=\"m\"><p class=\"i\">二つ目の段組みの字下げした文。</p><p>字下げしない文。</p></div>",
+    )
+}
+
+/// `colspan`・`rowspan`・`caption`・枠の併合・ページをまたぐ表と、ラッパーの中の表。
+fn table_box() -> Book {
+    boxed(
+        "p{margin:0}table{border-collapse:collapse}td,th{border:1px solid #333;padding:2px}.w{padding:4px;background:#eef}",
+        "<div class=\"w\"><table><caption>表の題</caption><tr><th>甲</th><th colspan=\"2\">乙丙</th></tr><tr><td rowspan=\"2\">縦</td><td>一</td><td>二</td></tr><tr><td>三</td><td>四</td></tr><tr><td>天</td><td>地</td><td>人</td></tr><tr><td>甲</td><td>乙</td><td>丙</td></tr><tr><td>一</td><td>二</td><td>三</td></tr><tr><td>右</td><td>左</td><td>中</td></tr><tr><td>上</td><td>下</td><td>左</td></tr></table></div>",
+    )
+}
+
+/// 隣り合う 2 つの表（2 列と 4 列）と、セルの中の段落とリスト。
+fn adjacent_tables() -> Book {
+    boxed(
+        "p{margin:0}table{border-collapse:collapse}td{border:1px solid #333;padding:2px}",
+        "<table><tr><td>一</td><td>二</td></tr></table><table><tr><td>三</td><td>四</td><td>五</td><td>六</td></tr></table><table><tr><td><p>段落の一</p><p>段落の二</p></td><td><ul><li>項目一</li><li>項目二</li></ul></td></tr></table>",
+    )
+}
+
+/// 段落を持つリストの項目と、緩いリスト。
+fn loose_list() -> Book {
+    boxed(
+        "",
+        "<ul><li><p>項目の一段落。</p><p>項目の二段落。</p></li><li><p>次の項目。</p></li></ul><ol><li>一号の項</li><li><p>二号の項</p></li></ol>",
+    )
+}
+
+/// flex（行・列・折り返し）と grid（`fr`・`span`・領域）、ページいっぱいの扉の中央寄せ。
+fn flex_grid() -> Book {
+    boxed(
+        "p{margin:0}.f{display:flex;gap:6px;border:1px solid #333}.c{display:flex;flex-direction:column}.w{display:flex;flex-wrap:wrap}.w>div{width:6em;background:#eef}.g{display:grid;grid-template-columns:1fr 2fr;gap:4px}.s{grid-column:span 2;background:#fee}.a{display:grid;grid-template-areas:\"h h\" \"m s\";grid-template-columns:1fr 1fr}.t{display:flex;align-items:center;justify-content:center;height:100%}",
+        "<div class=\"f\"><div>左の箱</div><div>右の箱</div></div><div class=\"c\"><div>上の箱</div><div>下の箱</div></div><div class=\"w\"><div>折一</div><div>折二</div><div>折三</div></div><div class=\"g\"><div>一</div><div>二</div><div class=\"s\">二列</div></div><div class=\"a\"><div style=\"grid-area:h\">上</div><div style=\"grid-area:m\">中</div><div style=\"grid-area:s\">横</div></div><div class=\"t\"><p>中の題</p></div>",
+    )
+}
+
+/// `orphans`・`widows`・見出しの直後の改ページ・`recto`・`verso`。
+fn page_breaks() -> Book {
+    boxed(
+        "p{margin:0;orphans:3;widows:3}h3{margin:0;break-after:avoid}.r{break-before:recto}.v{break-before:verso}",
+        "<p>吾輩は猫である。名前はまだ知らぬ。窓から海と船が見える朝であった。新しい本を開いて、ゆっくり読んだ。横に長い路を、一人で歩いて行く。</p><h3>見出しの行</h3><p>見出しの後の段落。吾輩は猫である。名前はまだ知らぬ。</p><p class=\"r\">右の頁から始まる段落。</p><p class=\"v\">左の頁から始まる段落。</p>",
+    )
+}
+
+/// `position: absolute`・`fixed`・`relative`・`sticky` と `z-index`。
+fn positioned_box() -> Book {
+    boxed(
+        "p{margin:0}.a{position:absolute;left:100px;top:20px;width:6em;background:#eef}.f{position:fixed;right:10px;bottom:10px;background:#fee}.r{position:relative;left:12px;top:4px;z-index:2;background:#efe}.s{position:sticky;top:0;background:#ffe}.n{z-index:-1;position:relative;background:#ddd}",
+        "<p class=\"a\">固定の箱一。</p><p>本文の一行目の文。本文の続き。</p><p class=\"r\">ずらした箱の文。</p><p class=\"n\">後ろの箱の文。</p><p class=\"s\">下の箱。</p><p class=\"f\">固定の箱二。</p><p>本文の終わりの段落。</p>",
+    )
+}
+
+/// 要素の `writing-mode`（章の向きと違う箱）。
+fn writing_mode_box() -> Book {
+    boxed(
+        "p{margin:0}.v{writing-mode:vertical-rl;height:6em;border:1px solid #333}.h{writing-mode:horizontal-tb;width:8em;border:1px solid #933}",
+        "<p>章の向きの本文の文。</p><div class=\"v\"><p>縦の箱の中の文。</p></div><div class=\"h\"><p>横の箱の中の文。</p></div><p>後の段落。</p>",
+    )
+}
+
+/// ルビの `rb`・`rt` と中の `span` の `lang`。
+fn ruby_lang() -> Book {
+    boxed(
+        "p{margin:0}",
+        "<p><ruby><rb>漢字</rb><rt>かんじ</rt></ruby>と<ruby><rb><span xml:lang=\"zh\">中立</span></rb><rt><span xml:lang=\"ja\">ちゅうりつ</span></rt></ruby>の列。<ruby xml:lang=\"en\">word<rt>語</rt></ruby>の例。</p>",
+    )
+}
+
+/// ルビつきの字が行の頭に来る段落と、`break-inside: avoid`・`orphans`・`widows` の行数の先読み。
+fn ruby_head() -> Book {
+    boxed(
+        "p{margin:0}.k{break-inside:avoid;orphans:3;widows:3}",
+        "<p>吾輩は猫である。名前はまだ<ruby>知<rt>し</rt></ruby>らぬ。窓から海と船が見える朝であった。</p><p class=\"k\">新しい本を開いて、ゆっくり<ruby>読<rt>よ</rt></ruby>んだ。<ruby>横<rt>よこ</rt></ruby>に長い路を、一人で歩いて行く。吾輩は猫である。<ruby>名前<rt>なまえ</rt></ruby>はまだ知らぬ。</p>",
+    )
+}
+
+/// 字の長いセルを持つ表。禁則に当たる所での折り返しを見る。
+fn table_wrap() -> Book {
+    boxed(
+        "table{border-collapse:collapse}td{border:1px solid #333;padding:2px}",
+        "<table><tr><td>吾輩は猫である。名前はまだ知らぬ。「いろは」、にほへと。</td><td>短い</td></tr><tr><td>internationalization</td><td>（ちりぬる）『を』わか！？</td></tr></table>",
+    )
+}
+
+/// `display: contents` の箱。
+fn contents_box() -> Book {
+    boxed(
+        "p{margin:0}.c{display:contents;border:1px solid #333;background:#eef;margin:10px}",
+        "<div class=\"c\"><p>中の段落の一。</p><p>中の段落の二。</p></div><div>前の字<span class=\"c\">中の字</span>後の字</div>",
+    )
+}
+
+/// セルの縦の寄せ（`middle`・`bottom`）と、行をまたぐセル。
+fn cell_valign() -> Book {
+    boxed(
+        "table{border-collapse:collapse}td{border:1px solid #333;padding:2px}.m{vertical-align:middle}.b{vertical-align:bottom}",
+        "<table><tr><td rowspan=\"3\" class=\"m\">中寄せ</td><td>一行目</td><td rowspan=\"3\" class=\"b\">下寄せ</td></tr><tr><td>二行目</td></tr><tr><td>三行目の長い文の列。</td></tr></table>",
+    )
+}
+
+/// 高さの決まった `overflow: auto`・`scroll`・`hidden` の箱。はみ出る字の扱いを見る。
+fn overflow_box() -> Book {
+    boxed(
+        "p{margin:0}.a,.s,.h{height:40px;border:1px solid #333}.a{overflow:auto}.s{overflow:scroll}.h{overflow:hidden}",
+        "<div class=\"a\"><p>自ら巻く箱の長い本文。吾輩は猫である。名前はまだ知らぬ。</p></div><div class=\"s\"><p>巻く箱の長い本文。窓から海と船が見える。</p></div><div class=\"h\"><p>隠す箱の長い本文。新しい本を開いた。</p></div><p>箱の後の文。</p>",
+    )
+}
+
+/// `display: inline-block` の箱（幅・余白・枠）。
+fn inline_block() -> Book {
+    boxed(
+        "p{margin:0}.i{display:inline-block;width:5em;padding:4px;border:1px solid #333;background:#eef}",
+        "<p>前の文<span class=\"i\">囲みの字</span>後の文。<span class=\"i\">一</span><span class=\"i\">二つ目の長い囲みの字</span></p>",
+    )
+}
+
+/// 段の中の `break-before: column`。
+fn column_break() -> Book {
+    boxed(
+        "p{margin:0}.m{column-count:2;column-gap:12px}.c{break-before:column}",
+        "<div class=\"m\"><p>左の段の文。</p><p class=\"c\">次の段の文。</p><p>続きの文。</p></div><p>段の後の文。</p>",
+    )
+}
+
+/// 背景の画像の重ねと、繰り返し・位置の指定。
+fn background_layers() -> Book {
+    boxed_with_images(
+        "p{margin:0}.a{background:url(img/a.png) no-repeat left top,url(img/b.png) repeat-x left bottom,#eef;padding:12px;height:90px}.b{background-image:url(img/b.png);background-size:cover;height:40px}",
+        "<div class=\"a\"><p>重ねた背景の箱。</p></div><div class=\"b\"><p>背景の大きい箱。</p></div>",
+    )
+}
+
+/// `border-style` の 4 種（`solid`・`dashed`・`dotted`・`double`）と太い枠・角丸。
+fn border_styles() -> Book {
+    boxed(
+        "div{margin:4px 0;padding:2px}.a{border:3px solid #333}.b{border:3px dashed #933}.c{border:3px dotted #393}.d{border:5px double #339}.e{border-style:solid dashed dotted double;border-width:4px;border-radius:8px}",
+        "<div class=\"a\">線の箱</div><div class=\"b\">長い線の箱</div><div class=\"c\">点線の箱</div><div class=\"d\">二重線の箱</div><div class=\"e\">四辺の別の箱</div>",
+    )
+}
+
+/// 箱の組の本の一覧。
+fn box_books() -> Vec<(&'static str, Book)> {
+    vec![
+        ("nested-1", nested_boxes()),
+        ("nested-2", wrapper_boxes()),
+        ("nested-3", wrapper_breaks()),
+        ("nested-4", nested_lists()),
+        ("body-1", body_box()),
+        ("empty-1", empty_boxes()),
+        ("inline-wrap-1", inline_wrapper()),
+        ("float-1", image_float()),
+        ("float-2", text_float()),
+        ("multicol-1", columns_box()),
+        ("multicol-2", adjacent_columns()),
+        ("table-1", table_box()),
+        ("table-2", adjacent_tables()),
+        ("list-1", loose_list()),
+        ("flex-grid-1", flex_grid()),
+        ("break-1", page_breaks()),
+        ("abs-1", positioned_box()),
+        ("wm-1", writing_mode_box()),
+        ("ruby-lang-1", ruby_lang()),
+        ("ruby-head-1", ruby_head()),
+        ("table-wrap-1", table_wrap()),
+        ("contents-1", contents_box()),
+        ("cell-valign-1", cell_valign()),
+        ("overflow-1", overflow_box()),
+        ("inline-block-1", inline_block()),
+        ("column-break-1", column_break()),
+        ("background-layers-1", background_layers()),
+        ("border-style-1", border_styles()),
+    ]
+}
+
 /// 基準に使う本の一覧（名前順ではなく、足した順）。
 pub(crate) fn cases() -> Vec<Case> {
-    let case = |name, book: Book, kind, mode| Case {
-        name,
+    let case = |name: &str, book: Book, kind, mode| Case {
+        name: name.into(),
+        set: "",
+        page: None,
         epub: book.epub,
         kind,
         mode,
     };
     let v = Some(WritingMode::Vertical);
     let h = Some(WritingMode::Horizontal);
-    vec![
+    let mut list = vec![
         case("v-ruby-emphasis", ruby_emphasis(), LayoutKind::Pages, v),
         case("v-kinsoku-tcy", kinsoku_tcy(), LayoutKind::Pages, v),
         case("h-table-float", table_float(), LayoutKind::Pages, h),
@@ -327,24 +627,43 @@ pub(crate) fn cases() -> Vec<Case> {
         case("h-monospace", monospace_mix(), LayoutKind::Pages, h),
         case("v-monospace", monospace_mix(), LayoutKind::Pages, v),
         Case {
-            name: "fixed-layout",
+            set: "",
+            page: None,
+            name: "fixed-layout".into(),
             epub: synthetic_fixed_epub(),
             kind: LayoutKind::Fixed,
             mode: h,
         },
         Case {
-            name: "scroll-flow",
+            set: "",
+            page: None,
+            name: "scroll-flow".into(),
             epub: scroll_book(5).epub,
             kind: LayoutKind::Flow,
             mode: h,
         },
         Case {
-            name: "scroll-stacked",
+            set: "",
+            page: None,
+            name: "scroll-stacked".into(),
             epub: scroll_book(5).epub,
             kind: LayoutKind::Stacked,
             mode: v,
         },
-    ]
+    ];
+    for (name, book) in box_books() {
+        for (prefix, mode) in [("h", h), ("v", v)] {
+            list.push(Case {
+                name: format!("{prefix}-{name}"),
+                set: "boxes",
+                page: Some(BOX_PAGE),
+                epub: book.epub.clone(),
+                kind: LayoutKind::Pages,
+                mode,
+            });
+        }
+    }
+    list
 }
 
 /// 合成の本が使う字（本文・CSS・固定レイアウトの本の文）。
@@ -364,6 +683,9 @@ pub(crate) fn used_chars() -> std::collections::BTreeSet<char> {
         set.extend(book.text.chars());
     }
     set.extend(scroll_book(5).text.chars());
+    for (_, book) in box_books() {
+        set.extend(book.text.chars());
+    }
     // 固定レイアウトの本は、文字のファイルだけを読む（画像は読まない）。
     for (name, data) in synthetic_fixed_files() {
         if !name.ends_with(".png") {
