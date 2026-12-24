@@ -307,6 +307,9 @@ pub fn raw_cases() -> Vec<RawCase> {
             ),
         ),
         raw("raw-no-head", "<html><body><p>本文</p></body></html>"),
+        // 根の要素が閉じないまま章が終わる形。最後のタグの後ろの字も本文にする。
+        raw("raw-cut-off", "<html><head><title>t</title></head><body><p>a</p>後"),
+        raw("raw-cut-off-fragment", "<p>abc"),
         raw_noted(
             "raw-after-body",
             "今の値: `</body>` の後ろの要素と文字も、本文に入る",
@@ -319,17 +322,17 @@ pub fn raw_cases() -> Vec<RawCase> {
         ),
         raw("raw-second-body", "<html><body><p>a</p></body><body><p>b</p></body></html>"),
         raw("raw-uppercase", "<HTML><BODY><P>a</P></BODY></HTML>"),
-        raw_noted(
-            "raw-no-shell-text",
-            "今の値: `html` と `body` のない文字だけの章は、本文が空になる",
-            "abc",
-        ),
+        raw("raw-no-shell-text", "abc"),
         raw_noted(
             "raw-no-shell-tail",
-            "今の値: `html` と `body` のない章で、最後のタグより後ろの文字が捨てられる",
+            "今の値: `html` の無い章では、最初の要素の外の字を CFI で指せない",
             "<p>a</p>tail",
         ),
-        raw("raw-no-shell-paragraphs", "<p>a</p><p>b</p>"),
+        raw_noted(
+            "raw-no-shell-paragraphs",
+            "今の値: `html` の無い章では、最初の要素の外の字を CFI で指せない",
+            "<p>a</p><p>b</p>",
+        ),
         raw("raw-script-lt", "<html><body><script>if (a < b) {}</script><p>後</p></body></html>"),
         raw("raw-script-cdata", "<html><body><script><![CDATA[a</script>]]></script><p>後</p></body></html>"),
         raw("raw-cdata", "<html><body><p>前<![CDATA[a<b]]>後</p></body></html>"),

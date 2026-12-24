@@ -315,27 +315,6 @@ pub(crate) fn body_start(xhtml: &str) -> Option<usize> {
     None
 }
 
-/// Byte index of the `>` ending the tag that starts at
-/// `tail[0] == '<'`, honouring quoted attribute values.
-pub(crate) fn tag_end(tail: &str) -> Option<usize> {
-    let mut quote: Option<char> = None;
-    for (i, c) in tail.char_indices() {
-        match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
-                }
-            }
-            None => match c {
-                '"' | '\'' => quote = Some(c),
-                '>' => return Some(i),
-                _ => {}
-            },
-        }
-    }
-    None
-}
-
 /// Elements whose start tag is followed by a newline that the HTML
 /// parser drops (HTML Standard, "tree construction": `pre`,
 /// `listing` and `textarea`).
@@ -388,17 +367,6 @@ pub(crate) fn html_comment_len(tail: &str) -> Option<usize> {
         }
     }
     Some(tail.len())
-}
-
-/// Byte index of the first `needle` in `haystack`, ignoring ASCII
-/// case. `needle` must be lowercase ASCII.
-pub(crate) fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() || h.len() < n.len() {
-        return None;
-    }
-    (0..=h.len() - n.len()).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
 }
 
 /// 根の要素（`html`）の属性のうち、言語（`xml:lang`・`lang`）だけ。根の行はほかの属性を持たないので、

@@ -53,6 +53,32 @@ fn line_breaks_at(text: &str, offsets: &[usize]) -> Vec<bool> {
     out
 }
 
+/// 根の要素（`html`）が閉じたかを数える。`html` の無い章は、閉じていないものとする。
+#[derive(Default)]
+struct RootElement {
+    seen: bool,
+    /// まだ閉じていない `html` の数。
+    open: usize,
+}
+
+impl RootElement {
+    fn see(&mut self, name: &str, closing: bool, self_closing: bool) {
+        if name != "html" {
+            return;
+        }
+        if closing {
+            self.open = self.open.saturating_sub(1);
+        } else {
+            self.seen = true;
+            self.open += usize::from(!self_closing);
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        !self.seen || self.open > 0
+    }
+}
+
 pub(crate) fn parse_chapter_inner(
     xhtml: &str,
     chapter_href: &str,
@@ -188,6 +214,7 @@ pub(crate) fn parse_chapter_inner(
     let mut pending = String::new();
     // 直前のタグが `<br>`。すぐ後ろの `</br>` は、同じ 1 つの改行。
     let mut after_br = false;
+    let mut root = RootElement::default();
     let mut lexer = Lexer::new(xhtml);
     let mut node_count = 0usize;
     let mut truncated = false;
@@ -249,6 +276,7 @@ pub(crate) fn parse_chapter_inner(
         if name.is_empty() {
             continue;
         }
+        root.see(&name, closing, self_closing);
         let attrs = ElemAttrs::read(tag);
         if name == "html" {
             // The root element keeps its place at the bottom of the stack; only its attributes
@@ -808,11 +836,19 @@ pub(crate) fn parse_chapter_inner(
             _ => {}
         }
     }
-    // 最後のタグの後ろの字は、`<` を含むときと、前に CDATA の区画の字があるときだけ本文にする。
-    let rest = lexer.rest();
-    if !truncated && skip_depth == 0 && rp_depth == 0 && (!pending.is_empty() || rest.contains('<'))
+    // 最後のタグの後ろの字は、根の要素がまだ閉じていないとき（章が途中で終わっている）は本文にする。
+    // 根が閉じた後ろの字と、空白だけの字は、`<` を含むか、前に CDATA の区画の字があるときだけ。
+    let mut rest = Cow::Borrowed(lexer.rest());
+    let cut_off = root.is_open() && !rest.bytes().all(|b| b.is_ascii_whitespace());
+    if !truncated
+        && skip_depth == 0
+        && rp_depth == 0
+        && (cut_off || !pending.is_empty() || rest.contains('<'))
     {
-        pending.push_str(&decode_entities(rest));
+        if after_pre_start && pending.is_empty() {
+            rest = Cow::Owned(without_leading_newline(rest.into_owned()));
+        }
+        pending.push_str(&decode_entities(&rest));
         if let Some((base, rt, in_rt, _)) = ruby.last_mut() {
             if *in_rt {
                 rt.push_str(&pending);

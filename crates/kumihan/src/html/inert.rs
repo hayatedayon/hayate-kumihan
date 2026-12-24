@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use super::*;
 
 /// 要素の木と本文の読みが同じ木を見るように、どちらよりも先に通す。
-pub(super) fn prepare(xhtml: &str) -> Cow<'_, str> {
+pub(crate) fn prepare(xhtml: &str) -> Cow<'_, str> {
     match without_comments(xhtml) {
         Cow::Borrowed(s) => without_inert(s),
         Cow::Owned(mut s) => match without_inert(&s) {

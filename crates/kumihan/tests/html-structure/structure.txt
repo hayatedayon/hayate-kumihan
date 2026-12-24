@@ -1817,6 +1817,26 @@ B0 tag=p class=- len=3 hash=874ec13c55f21a0e tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:
 layout-no-relations	blocks=1 hash=62174710badd3ca3 anchors=[]
 layout-all	blocks=1 hash=e3b22b524e7a76f9 anchors=[]
 
+## raw-cut-off
+plain	a\n後
+anchors	[]
+semantics	[]
+B0 tag=p class=- len=3 hash=874ec13c55f21a0e tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d5154899f60317a0b | p#1:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
+  T@0 "a" link=- len=3 hash=874ec13c55f21a0e tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d5154899f60317a0b | p#1:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
+B1 tag=body class=- len=2 hash=00bcab798e74b9ff tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d5154899f60317a0b]
+  T@2 "後" link=- len=2 hash=00bcab798e74b9ff tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d5154899f60317a0b]
+layout-no-relations	blocks=2 hash=60402304723307a6 anchors=[]
+layout-all	blocks=2 hash=b9fd50b68c2dc0f6 anchors=[]
+
+## raw-cut-off-fragment
+plain	abc
+anchors	[]
+semantics	[]
+B0 tag=p class=- len=3 hash=c5f9871ecc6c02d3 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | p#0:1/1:1/1E:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
+  T@0 "abc" link=- len=3 hash=c5f9871ecc6c02d3 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | p#0:1/1:1/1E:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
+layout-no-relations	blocks=1 hash=5e8271545bd2e71c anchors=[]
+layout-all	blocks=1 hash=5e8271545bd2e71c anchors=[]
+
 ## raw-after-body
 note	今の値: `</body>` の後ろの要素と文字も、本文に入る
 plain	a\n後ろ\ntail
@@ -1864,24 +1884,28 @@ layout-no-relations	blocks=1 hash=6df9d684b5f20135 anchors=[]
 layout-all	blocks=1 hash=d311c23cb5381b01 anchors=[]
 
 ## raw-no-shell-text
-note	今の値: `html` と `body` のない文字だけの章は、本文が空になる
-plain	
+plain	abc
 anchors	[]
 semantics	[]
-layout-no-relations	blocks=0 hash=cbf29ce484222325 anchors=[]
-layout-all	blocks=0 hash=cbf29ce484222325 anchors=[]
+B0 tag=body class=- len=2 hash=41ba2f2bb4cac29c tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
+  T@0 "abc" link=- len=2 hash=41ba2f2bb4cac29c tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
+layout-no-relations	blocks=1 hash=a0a72024b47e3ef0 anchors=[]
+layout-all	blocks=1 hash=a0a72024b47e3ef0 anchors=[]
 
 ## raw-no-shell-tail
-note	今の値: `html` と `body` のない章で、最後のタグより後ろの文字が捨てられる
-plain	a
+note	今の値: `html` の無い章では、最初の要素の外の字を CFI で指せない
+plain	a\ntail
 anchors	[]
 semantics	[]
 B0 tag=p class=- len=3 hash=5da42ba911547ffe tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | p#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
   T@0 "a" link=- len=3 hash=5da42ba911547ffe tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | p#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
-layout-no-relations	blocks=1 hash=3571f70ed07b12e7 anchors=[]
-layout-all	blocks=1 hash=3571f70ed07b12e7 anchors=[]
+B1 tag=body class=- len=2 hash=41ba2f2bb4cac29c tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
+  T@2 "tail" link=- len=2 hash=41ba2f2bb4cac29c tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
+layout-no-relations	blocks=2 hash=5a85103247161ef3 anchors=[]
+layout-all	blocks=2 hash=5a85103247161ef3 anchors=[]
 
 ## raw-no-shell-paragraphs
+note	今の値: `html` の無い章では、最初の要素の外の字を CFI で指せない
 plain	a\nb
 anchors	[]
 semantics	[]

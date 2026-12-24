@@ -308,7 +308,10 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
             }
             // 相対の指し先は章のあるフォルダから解く。`<style>` の中の `@import` は、
             // 読み込みの循環を見分けるために章のファイル名そのものも使う。
-            let scope = if refs.iter().any(|r| matches!(r, ChapterStyleRef::Inline(_))) {
+            let scope = if refs
+                .iter()
+                .any(|r| matches!(r, ChapterStyleRef::Inline { .. }))
+            {
                 Some(chapter.href.clone())
             } else {
                 chapter
@@ -338,7 +341,9 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
             let mut joined = String::new();
             for style_ref in refs {
                 let (css_text, base_href, media) = match style_ref {
-                    ChapterStyleRef::Inline(css) => (css.clone(), chapter.href.clone(), None),
+                    ChapterStyleRef::Inline { css, media } => {
+                        (css.clone(), chapter.href.clone(), media.clone())
+                    }
                     ChapterStyleRef::Link { href, media } => {
                         if href.contains("://") {
                             continue;
@@ -892,7 +897,7 @@ fn load_media_overlays<R: Read + Seek>(
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum ChapterStyleRef {
     Link { href: String, media: Option<String> },
-    Inline(String),
+    Inline { css: String, media: Option<String> },
 }
 
 /// 章の参照の並びをつないだ結果のうち、同じ並びの章が使い回す分。
@@ -907,60 +912,84 @@ struct JoinedChapterCss {
 
 /// Stylesheets a chapter declares for itself: `<link
 /// rel="stylesheet">` (alternate sheets are not applied) and
-/// `<style>` elements, in document order.
+/// `<style>` elements, in document order. A `type` other than CSS
+/// is skipped, and so is anything in a part that the text reader
+/// drops (comments, `template`, unchosen `epub:switch` branches).
 fn chapter_style_refs(xhtml: &str) -> Vec<ChapterStyleRef> {
     let mut refs = Vec::new();
-    let mut rest = xhtml;
-    while let Some(lt) = rest.find('<') {
-        let tail = &rest[lt..];
-        let Some(gt) = tag_end(tail) else { break };
-        let tag = &tail[1..gt];
-        let name = tag_local_name(tag);
-        let closing = tag.starts_with('/');
-        rest = &tail[gt + 1..];
-        if closing {
-            continue;
-        }
-        match name.as_str() {
-            "link" => {
-                let rel = tag_attr(tag, "rel")
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                let rels: Vec<&str> = rel.split_whitespace().collect();
-                if rels.contains(&"stylesheet") && !rels.contains(&"alternate") {
-                    if let Some(href) = tag_attr(tag, "href") {
-                        if refs.len() < 64 {
-                            refs.push(ChapterStyleRef::Link {
-                                href: href.into_owned(),
-                                media: tag_attr(tag, "media").map(|m| m.into_owned()),
-                            });
-                        }
-                    }
-                }
+    // 本文を読むのと同じ下ごしらえをして、同じ区切り方で読む。
+    let cleaned = prepare(xhtml);
+    let mut lexer = Lexer::new(&cleaned);
+    // 読んでいる途中の `<style>` の、中身と `media`。
+    let mut style: Option<(String, Option<String>)> = None;
+    while let Some(lexeme) = lexer.next_lexeme() {
+        let tag = lexer.body(&lexeme);
+        if let Some((mut css, media)) = style.take() {
+            css.push_str(lexeme.text);
+            // 接頭辞の付いた `style`（`svg:style`）の中身は字のままにならず、CDATA の区画が塊になる。
+            if lexeme.kind == LexemeKind::CdataSection {
+                css.push_str(lexer.literal(&lexeme).unwrap_or_default());
+                style = Some((css, media));
+                continue;
             }
-            "style" => {
-                // 閉じるタグが無ければ、残りはすべて CSS の本文で、後ろにタグは無い。
-                // 以前は `rest` を進めずに次の `<style` を探したので、閉じない `<style` の
-                // 繰り返しで探す量が二次になった。
-                let Some(end) = find_ascii_ci(rest, "</style") else {
-                    break;
-                };
-                let mut css = rest[..end].trim().to_string();
+            if tag.is_some_and(|tag| tag.starts_with('/') && tag_local_name(tag) == "style") {
+                let mut css = css.trim();
                 if let Some(inner) = css
                     .strip_prefix("<![CDATA[")
                     .and_then(|c| c.strip_suffix("]]>"))
                 {
-                    css = inner.to_string();
+                    css = inner;
                 }
                 if refs.len() < 64 && css.len() <= MAX_ENTRY_BYTES as usize {
-                    refs.push(ChapterStyleRef::Inline(css));
+                    refs.push(ChapterStyleRef::Inline {
+                        css: css.to_string(),
+                        media,
+                    });
                 }
-                rest = &rest[end..];
+                continue;
             }
-            _ => {}
+            // 閉じタグでない塊が来た `style` は使わず、その塊はふつうに読む。
+        }
+        let Some(tag) = tag else { continue };
+        if tag.starts_with('/') {
+            continue;
+        }
+        let name = tag_local_name(tag);
+        if !(name == "link" || name == "style") || !is_css_type(tag) {
+            continue;
+        }
+        let media = tag_attr(tag, "media").map(|m| m.into_owned());
+        if name == "style" {
+            // 中身は、開きタグの後ろから閉じタグまで。閉じるタグが無ければ使わない。
+            if !tag.ends_with('/') {
+                style = Some((String::new(), media));
+            }
+            continue;
+        }
+        let rel = tag_attr(tag, "rel")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let rels: Vec<&str> = rel.split_whitespace().collect();
+        if rels.contains(&"stylesheet") && !rels.contains(&"alternate") {
+            if let Some(href) = tag_attr(tag, "href") {
+                if refs.len() < 64 {
+                    refs.push(ChapterStyleRef::Link {
+                        href: href.into_owned(),
+                        media,
+                    });
+                }
+            }
         }
     }
     refs
+}
+
+/// `link`・`style` の `type` が CSS を指すか。指定が無いか空なら CSS。
+fn is_css_type(tag: &str) -> bool {
+    tag_attr(tag, "type").is_none_or(|t| {
+        let essence = t.split(';').next().unwrap_or_default().trim();
+        essence.is_empty() || essence.eq_ignore_ascii_case("text/css")
+    })
 }
 
 /// Expand internal `@import` statements in a stylesheet.
@@ -1052,24 +1081,6 @@ fn extract_css_url(statement: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn find_ascii_ci_matches_the_lowercased_search() {
-        for hay in [
-            "x</STYLE>y",
-            "あ</Style",
-            "</style",
-            "a",
-            "",
-            "<//style</sTyle",
-        ] {
-            assert_eq!(
-                super::find_ascii_ci(hay, "</style"),
-                hay.to_ascii_lowercase().find("</style"),
-                "{hay}"
-            );
-        }
-    }
-
     #[test]
     fn truncate_to_char_boundary_never_splits_a_char() {
         for max in 0..12 {
