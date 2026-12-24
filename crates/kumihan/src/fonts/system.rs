@@ -288,7 +288,20 @@ impl FontSystem {
 ///
 /// ロケールは、機械が返す並びを先頭から見て、漢字の字体を決められる最初のもの。どれも決められなければ
 /// 最初のもの（無ければ `en-US`）。表示が英語で 2 番目が日本語の機械でも、日本語になる。
+#[cfg(not(test))]
 pub(crate) fn system_locale_and_db() -> (String, Database) {
+    scan_system_locale_and_db()
+}
+
+/// テストでは、システムの字体の一覧を一度だけ作り、写しを返す。`Engine::new()` を何度も呼ぶテストが、
+/// そのたびに字体のファイルを読み直さないようにする。テストの間に、機械の字体は変わらない。
+#[cfg(test)]
+pub(crate) fn system_locale_and_db() -> (String, Database) {
+    static SCANNED: std::sync::OnceLock<(String, Database)> = std::sync::OnceLock::new();
+    SCANNED.get_or_init(scan_system_locale_and_db).clone()
+}
+
+fn scan_system_locale_and_db() -> (String, Database) {
     let locales: Vec<String> = sys_locale::get_locales().collect();
     let locale = choose_locale(&locales);
     let mut db = Database::new();

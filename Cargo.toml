@@ -43,6 +43,17 @@ unicode-bidi = { version = "0.3.18", default-features = false, features = ["hard
 tiny-skia = "0.12"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 
+# テストと手元のビルド（`test` は `dev` を継ぐ）。デバッグ情報は、バックトレースの行番号だけにする。
+# ビルドが軽くなり、target/ が小さくなる。
+[profile.dev]
+debug = "line-tables-only"
+
+# 依存だけを最適化する。字体の読み・整形・描画・圧縮の依存は、最適化しないとテストの実行時間が長い。
+# 依存は一度作れば使い回せるので、自分のクレートを直したあとのビルドは重くならない。
+# あふれの検査と `debug_assertions` は、`dev` のまま有効。
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.release]
 opt-level = 3
 strip = true

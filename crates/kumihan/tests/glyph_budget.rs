@@ -159,9 +159,9 @@ fn measure_book(font: &[u8], book: Book) -> Measured {
 
 #[test]
 fn the_glyphs_of_a_whole_chapter_and_the_rejected_words_of_a_font_are_bounded() {
-    // 1. ルビ（親字と読みの 2 語）が 10 万個。1 語は上限（40 字形）の内なので、どの語も受け入れられるが、
-    //    章の合計は字数より増やせる字形の数（200 万）で止まる。止める前は、10 万個で 6 GB を超えた。
-    let ruby = "<ruby>あ<rt>あ</rt></ruby>".repeat(100_000);
+    // 1. ルビ（親字と読みの 2 語）が 4 万個。1 語は上限（40 字形）の内なので、どの語も受け入れられるが、
+    //    章の合計は字数より増やせる字形の数で止まる。止める前は、10 万個で 6 GB を超えた。
+    let ruby = "<ruby>あ<rt>あ</rt></ruby>".repeat(40_000);
     let m = measure(SMALL, &format!("<p>{ruby}</p>"), false);
     eprintln!(
         "ruby: {} glyph items, {} MiB, limit {}",
@@ -171,13 +171,13 @@ fn the_glyphs_of_a_whole_chapter_and_the_rejected_words_of_a_font_are_bounded() 
     );
     assert!(m.limit_reached, "the cut is reported");
     assert!(
-        m.growth < (2usize << 30),
+        m.growth < (800usize << 20),
         "ruby grew by {} MiB",
         m.growth >> 20
     );
 
     // 2. 縦中横の中の字形も、章の合計に数える。
-    let tcy = "<span style=\"text-combine-upright:all\">あ</span>い".repeat(100_000);
+    let tcy = "<span style=\"text-combine-upright:all\">あ</span>い".repeat(40_000);
     let m = measure(SMALL, &format!("<p>{tcy}</p>"), true);
     eprintln!(
         "tcy: {} glyph items, {} MiB, limit {}",
@@ -187,7 +187,7 @@ fn the_glyphs_of_a_whole_chapter_and_the_rejected_words_of_a_font_are_bounded() 
     );
     assert!(m.limit_reached, "the cut is reported");
     assert!(
-        m.growth < (2usize << 30),
+        m.growth < (800usize << 20),
         "tcy grew by {} MiB",
         m.growth >> 20
     );
@@ -210,11 +210,11 @@ fn the_glyphs_of_a_whole_chapter_and_the_rejected_words_of_a_font_are_bounded() 
     );
     assert!(many.glyphs >= 2_000, "every character has a glyph");
 
-    // 4. 切れ目の無い長い語（30 万字）。harfrust は 1 回の整形で字数 × 512 字形ぶんの入れ物まで広げる
+    // 4. 切れ目の無い長い語（10 万字）。harfrust は 1 回の整形で字数 × 512 字形ぶんの入れ物まで広げる
     //    ので、整形に渡す前に分けないと、`!` を 256 字形にする字体 1 つで、確保が数 GB になる。
     //    分けて渡すので、入れ物は 1 回あたり 1,024 字（または 2,048 字）ぶんまでで、確保の増えは
     //    字数に比例した数十 MiB に収まる。字の並びは、1 語になるもの 4 通りで確かめる。
-    let long = 300_000;
+    let long = 100_000;
     let cases: [(&str, String, bool); 4] = [
         ("bangs", "!".repeat(long), false),
         ("bangs with spaces", "! ".repeat(long / 2), false),
@@ -230,15 +230,15 @@ fn the_glyphs_of_a_whole_chapter_and_the_rejected_words_of_a_font_are_bounded() 
         eprintln!("{name}: {} glyph items, {} MiB", m.glyphs, m.growth >> 20);
         assert!(m.glyphs >= long / 2, "{name}: {} glyph items", m.glyphs);
         assert!(
-            m.growth < (200usize << 20),
+            m.growth < (70usize << 20),
             "{name} grew by {} MiB",
             m.growth >> 20
         );
     }
 
     // 5. 章の数を増やしても、字形を増やす余地は章の字数に比例するので、本全体の字形も字数に比例する。
-    //    ルビ 15,000 個の章を 20 並べた本の、字形の項目の数と確保の増えを確かめる。
-    let ruby = "<ruby>あ<rt>あ</rt></ruby>".repeat(15_000);
+    //    ルビ 6,000 個の章を 20 並べた本の、字形の項目の数と確保の増えを確かめる。
+    let ruby = "<ruby>あ<rt>あ</rt></ruby>".repeat(6_000);
     let m = measure_book(SMALL, book_of_chapters(&format!("<p>{ruby}</p>"), 20));
     eprintln!(
         "20 chapters: {} glyph items, {} MiB, limit {}",
@@ -248,20 +248,20 @@ fn the_glyphs_of_a_whole_chapter_and_the_rejected_words_of_a_font_are_bounded() 
     );
     assert!(m.limit_reached, "the cut is reported");
     assert!(
-        m.glyphs < 5_000_000,
+        m.glyphs < 2_500_000,
         "{} glyph items for the whole book",
         m.glyphs
     );
     assert!(
-        m.growth < (600usize << 20),
+        m.growth < (320usize << 20),
         "20 chapters grew by {} MiB",
         m.growth >> 20
     );
 
     // 6. 章の余地を使い切ったあとは、字形を増やす字体の語は次の字体に回るだけで、本文は切られず、字形の数は
-    //    字数より増えない。`あ` が 10 万字（章の本文の字数が 10 万字）なら、余地は 3 × 10 万 + 65,536 なので、
+    //    字数より増えない。`あ` が 4 万字（章の本文の字数が 4 万字）なら、余地は 3 × 4 万 + 65,536 なので、
     //    字形の項目は、字数 + 余地を超えない。知らせは、字形の余地に当たったという 1 種類だけが出る。
-    let chars = 100_000;
+    let chars = 40_000;
     let text = "あ".repeat(chars);
     let m = measure(SMALL, &format!("<p>{text}</p>"), false);
     eprintln!(
