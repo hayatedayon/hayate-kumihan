@@ -38,6 +38,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "open_info"
+path = "fuzz_targets/open_info.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "hyphenation"
 path = "fuzz_targets/hyphenation.rs"
 test = false

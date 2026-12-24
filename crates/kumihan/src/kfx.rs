@@ -48,7 +48,7 @@ use crate::location::CharOffset;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::io::{Read as _, Seek as _};
+use std::io::{Read, Seek};
 use std::path::Path;
 
 pub(crate) const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
@@ -511,12 +511,12 @@ impl Source for MemSource<'_> {
     }
 }
 
-struct FileSource {
-    file: RefCell<std::fs::File>,
+struct FileSource<R> {
+    file: RefCell<R>,
     len: usize,
 }
 
-impl Source for FileSource {
+impl<R: Read + Seek> Source for FileSource<R> {
     fn len(&self) -> usize {
         self.len
     }
@@ -567,9 +567,24 @@ struct Container<'a> {
     shared_max: u64,
 }
 
-/// Parse a CONT container into entities plus the document
-/// symbol names (local symbol ID -> name).
-fn parse_container(source: &dyn Source) -> Result<Container<'_>> {
+/// The head of a CONT container: the document symbol names and where each
+/// entity is. No entity is read.
+struct ContainerIndex {
+    symbols: HashMap<u64, String>,
+    shared_max: u64,
+    /// (entity ID, type, start, end) in index order.
+    rows: Vec<(u64, u64, usize, usize)>,
+    /// The container declares that it is encrypted.
+    drm: bool,
+}
+
+fn drm_protected() -> Error {
+    Error::protected(crate::info::Protection::Drm, "DRM-protected KFX")
+}
+
+/// Read a [`ContainerIndex`]. An encrypted container is an error unless
+/// `keep_drm`, which the reading of bibliographic facts asks for.
+fn parse_index(source: &dyn Source, keep_drm: bool) -> Result<ContainerIndex> {
     let total = source.len();
     if total < 18 {
         return Err(Error::missing("KFX CONT container"));
@@ -590,11 +605,9 @@ fn parse_container(source: &dyn Source) -> Result<Container<'_>> {
     }
     let info = parse_ion(&source.read(info_offset, info_offset + info_length)?)?;
     let info_int = |id: u64| info.field(id).and_then(Ion::as_int).unwrap_or(0);
-    if info_int(F_BC_DRM_SCHEME) != 0 {
-        return Err(Error::protected(
-            crate::info::Protection::Drm,
-            "DRM-protected KFX",
-        ));
+    let drm = info_int(F_BC_DRM_SCHEME) != 0;
+    if drm && !keep_drm {
+        return Err(drm_protected());
     }
     if info_int(F_BC_COMPR_TYPE) != 0 {
         return Err(Error::unsupported("compressed KFX container"));
@@ -679,64 +692,99 @@ fn parse_container(source: &dyn Source) -> Result<Container<'_>> {
             .filter(|sum| *sum <= total)
             .ok_or(Error::limit_exceeded("kfx entity size"))?;
     }
-    let mut entities = Vec::with_capacity(count);
+    Ok(ContainerIndex {
+        symbols,
+        shared_max,
+        rows,
+        drm,
+    })
+}
+
+/// The `ENTY` envelope at the head of an entity.
+struct Envelope<'s> {
+    /// The bytes read so far, from the start of the entity.
+    raw: Cow<'s, [u8]>,
+    /// The length of the envelope: the payload starts here.
+    header: usize,
+    drm: bool,
+    compressed: bool,
+}
+
+/// Read the envelope of the entity at `[start, end)`, reading `peek` bytes of
+/// it first (all of it when `peek` is `usize::MAX`).
+fn read_envelope(
+    source: &dyn Source,
+    start: usize,
+    end: usize,
+    peek: usize,
+) -> Result<Envelope<'_>> {
+    let length = end - start;
+    let mut raw = source.read(start, end.min(start.saturating_add(peek)))?;
+    // ENTY envelope: magic, version u16, header length u32,
+    // then an Ion struct {compression, drm} before payload.
+    if length < 10 || &raw[0..4] != b"ENTY" {
+        return Err(Error::missing("kfx ENTY envelope"));
+    }
+    let header = u32::from_le_bytes(raw[6..10].try_into().unwrap_or([0; 4])) as usize;
+    if header < 10 || header > length {
+        return Err(Error::missing("kfx ENTY header range"));
+    }
+    // 頭が先読みより長いときだけ読み直す。行の長さの合計が上の検査でコンテナの大きさに
+    // 収まっているので、読み直しの量も合わせて、ファイル 1 つ分までに収まる。
+    if header > raw.len() {
+        raw = source.read(start, start + header)?;
+    }
+    let (mut drm, mut compressed) = (false, false);
+    if let Ok(flags) = parse_ion(&raw[10..header]) {
+        let set = |id: u64| flags.field(id).and_then(Ion::as_int).unwrap_or(0) != 0;
+        drm = set(F_BC_DRM_SCHEME);
+        compressed = set(F_BC_COMPR_TYPE);
+    }
+    Ok(Envelope {
+        raw,
+        header,
+        drm,
+        compressed,
+    })
+}
+
+/// Parse a CONT container into entities plus the document
+/// symbol names (local symbol ID -> name).
+fn parse_container(source: &dyn Source) -> Result<Container<'_>> {
+    let ContainerIndex {
+        symbols,
+        shared_max,
+        rows,
+        ..
+    } = parse_index(source, false)?;
+    let mut entities = Vec::with_capacity(rows.len());
     for (id, typ, start, end) in rows {
-        let length = end - start;
         // 生のメディア（画像）は、ファイルから開くときは先頭の封筒だけを読み、中身は範囲で覚える。
         let lazy = source.lazy_media() && typ == T_BC_RAW_MEDIA;
-        let mut read_end = if lazy {
-            end.min(start + ENVELOPE_PEEK)
-        } else {
-            end
-        };
-        let mut raw = source.read(start, read_end)?;
-        // ENTY envelope: magic, version u16, header length u32,
-        // then an Ion struct {compression, drm} before payload.
-        if length < 10 || &raw[0..4] != b"ENTY" {
-            return Err(Error::missing("kfx ENTY envelope"));
+        let peek = if lazy { ENVELOPE_PEEK } else { usize::MAX };
+        let Envelope {
+            raw,
+            header,
+            drm,
+            compressed,
+        } = read_envelope(source, start, end, peek)?;
+        if drm {
+            return Err(drm_protected());
         }
-        let enty_header = u32::from_le_bytes(raw[6..10].try_into().unwrap_or([0; 4])) as usize;
-        if enty_header < 10 || enty_header > length {
-            return Err(Error::missing("kfx ENTY header range"));
-        }
-        // 頭が先読みより長いときだけ読み直す。行の長さの合計が上の検査でコンテナの大きさに
-        // 収まっているので、読み直しの量も合わせて、ファイル 1 つ分までに収まる。
-        if enty_header > raw.len() {
-            read_end = start + enty_header;
-            raw = source.read(start, read_end)?;
-        }
-        if let Ok(flags) = parse_ion(&raw[10..enty_header]) {
-            if flags
-                .field(F_BC_DRM_SCHEME)
-                .and_then(Ion::as_int)
-                .unwrap_or(0)
-                != 0
-            {
-                return Err(Error::protected(
-                    crate::info::Protection::Drm,
-                    "DRM-protected KFX",
-                ));
-            }
-            if flags
-                .field(F_BC_COMPR_TYPE)
-                .and_then(Ion::as_int)
-                .unwrap_or(0)
-                != 0
-            {
-                return Err(Error::unsupported("compressed KFX entity"));
-            }
+        if compressed {
+            return Err(Error::unsupported("compressed KFX entity"));
         }
         let data = if lazy {
             Payload::Range {
-                start: start + enty_header,
+                start: start + header,
                 end,
             }
         } else {
             // 借りた列はそのまま切り出し、読んだ列は頭を詰めて持つ（写しを増やさない）。
             Payload::Bytes(match raw {
-                Cow::Borrowed(bytes) => Cow::Borrowed(&bytes[enty_header..]),
+                Cow::Borrowed(bytes) => Cow::Borrowed(&bytes[header..]),
                 Cow::Owned(mut bytes) => {
-                    bytes.drain(..enty_header);
+                    bytes.drain(..header);
                     Cow::Owned(bytes)
                 }
             })
@@ -1448,13 +1496,432 @@ fn plain_name(name: &str) -> bool {
     !name.contains('/') && plain_path(name)
 }
 
+/// What the book metadata entities say.
+#[derive(Default)]
+struct KfxFacts {
+    title: String,
+    metadata: Metadata,
+    /// The name (a symbol's text) of the cover image's resource.
+    cover_name: Option<String>,
+    fixed_layout: bool,
+    /// Set when the metadata says the book is laid out in spreads.
+    double_page_spread: bool,
+}
+
+impl KfxFacts {
+    fn take_metadata(&mut self, value: &Ion) {
+        let Some(categories) = value.field(F_CATEGORISED_METADATA).and_then(Ion::as_list) else {
+            return;
+        };
+        for category in categories {
+            let Some(entries) = category.field(F_METADATA).and_then(Ion::as_list) else {
+                continue;
+            };
+            for entry in entries {
+                let (Some(key), Some(val)) = (
+                    entry.field(F_KEY).and_then(Ion::as_str),
+                    entry.field(F_VALUE),
+                ) else {
+                    continue;
+                };
+                let is_set = || {
+                    val.as_bool().unwrap_or(false)
+                        || val.as_int().is_some_and(|n| n != 0)
+                        || val
+                            .as_str()
+                            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                };
+                if (key.contains("yj_fixed_layout")
+                    || key.contains("yj_pdf_support")
+                    || key.contains("yj_textbook"))
+                    && is_set()
+                {
+                    self.fixed_layout = true;
+                }
+                if key.contains("yj_double_page_spread") && is_set() {
+                    self.double_page_spread = true;
+                }
+                let Some(text) = val.as_str() else { continue };
+                let metadata = &mut self.metadata;
+                match key {
+                    "title" => {
+                        self.title = text.to_string();
+                        metadata.titles.push(text.to_string());
+                    }
+                    "author" => metadata.creators.push(text.to_string()),
+                    "language" => {
+                        metadata.language = Some(text.to_string());
+                        metadata.languages.push(text.to_string());
+                    }
+                    "cover_image" => self.cover_name = Some(text.to_string()),
+                    "issue_date" => {
+                        if metadata.date.is_none() {
+                            metadata.date = Some(text.to_string());
+                        }
+                    }
+                    "publisher" => metadata.publisher = Some(text.to_string()),
+                    "description" => metadata.description = Some(text.to_string()),
+                    "ASIN" | "content_id" => {
+                        if metadata.identifier.is_none() {
+                            metadata.identifier = Some(text.to_string());
+                        }
+                        metadata.identifiers.push(text.to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// What the document data says: (pages turn right to left, vertical writing).
+fn document_direction(value: &Ion) -> (bool, bool) {
+    (
+        value.field(F_DIRECTION).and_then(Ion::as_symbol) == Some(SYM_PAGE_RTL),
+        value
+            .field(F_WRITING_MODE)
+            .and_then(Ion::as_symbol)
+            .is_some_and(|mode| mode != SYM_HORIZONTAL_TB),
+    )
+}
+
+/// An external resource: its name, location and MIME type.
+fn external_resource(value: &Ion) -> Option<(u64, Option<String>, Option<String>)> {
+    let name = value.field(F_RESOURCE_NAME).and_then(Ion::as_symbol)?;
+    let text = |id: u64| value.field(id).and_then(Ion::as_str).map(str::to_string);
+    Some((name, text(F_LOCATION), text(F_MIME)))
+}
+
+/// The symbol ID of each name; the lowest when a name has several.
+fn symbol_ids(symbols: &HashMap<u64, String>) -> HashMap<&str, u64> {
+    let mut ids: HashMap<&str, u64> = HashMap::new();
+    for (id, name) in symbols {
+        ids.entry(name.as_str())
+            .and_modify(|current| *current = (*current).min(*id))
+            .or_insert(*id);
+    }
+    ids
+}
+
+/// The file extension of an image of `mime`, or else of these first bytes.
+fn image_extension(mime: Option<&str>, payload: &[u8]) -> &'static str {
+    match mime {
+        Some("image/png") => "png",
+        Some("image/jpeg" | "image/jpg") => "jpg",
+        Some("image/gif") => "gif",
+        Some("image/webp") => "webp",
+        _ => sniffed_image_extension(payload),
+    }
+}
+
+/// The one rendition of a fixed-layout KFX book.
+fn fixed_rendition() -> PublicationRendition {
+    PublicationRendition {
+        index: 0,
+        media_type: "application/vnd.amazon.ebook".to_string(),
+        layout: Some("pre-paginated".to_string()),
+        selected: true,
+        ..PublicationRendition::default()
+    }
+}
+
+/// The largest entity the bibliographic reading takes; a book with a larger one
+/// is opened in full.
+const MAX_BIBLIOGRAPHY_ENTITY_BYTES: usize = 1024 * 1024;
+
+/// What [`read_bibliography`] reads of a KFX book.
+pub(crate) struct KfxBibliography {
+    pub(crate) title: String,
+    pub(crate) metadata: Metadata,
+    /// Path and media type of the cover, and its bytes when within the limit.
+    pub(crate) cover: Option<(String, &'static str, Option<Vec<u8>>)>,
+    /// `None` when the document data could not be read.
+    pub(crate) vertical: Option<bool>,
+    pub(crate) page_progression: Option<PageProgressionDirection>,
+    pub(crate) rendition: Option<PublicationRendition>,
+    pub(crate) drm: bool,
+}
+
+/// Read the facts of a KFX book from the head of a CONT container: its index,
+/// the metadata, the document data, the resource list and the cover. The text
+/// is not read.
+///
+/// `None` means that these cannot say what opening the book would say, and the
+/// book is to be opened in full: a KFX-ZIP, a book without storylines (a Print
+/// Replica), a book whose cover only the chapters show.
+///
+/// Of an encrypted book the entities that are not encrypted are read; nothing is
+/// decrypted.
+pub(crate) fn read_bibliography<R: Read + Seek>(
+    reader: R,
+    max_cover_bytes: u64,
+) -> Result<Option<KfxBibliography>> {
+    match read_head(reader, max_cover_bytes) {
+        // A book these parts cannot be read from is the full opening's to judge:
+        // it says what is wrong, or that the book is protected.
+        Err(error) if error.kind() != crate::ErrorKind::Io => Ok(None),
+        found => found,
+    }
+}
+
+fn read_head<R: Read + Seek>(
+    mut reader: R,
+    max_cover_bytes: u64,
+) -> Result<Option<KfxBibliography>> {
+    let len = reader.seek(std::io::SeekFrom::End(0))?;
+    if len > MAX_FILE_BYTES {
+        return Err(Error::limit_exceeded("kfx file size"));
+    }
+    let source = FileSource {
+        file: RefCell::new(reader),
+        len: len as usize,
+    };
+    if source.len < 4 || source.read(0, 4)?.as_ref() != b"CONT" {
+        return Ok(None);
+    }
+    let mut drm = match check_drm_markers(&source) {
+        Ok(()) => false,
+        Err(error) if error.protection().is_some() => true,
+        Err(error) => return Err(error),
+    };
+    let index = parse_index(&source, true)?;
+    drm |= index.drm;
+
+    // The envelope of the first entity of each type says whether that type is
+    // encrypted or compressed.
+    let mut seen: HashSet<u64> = HashSet::new();
+    for &(_, typ, start, end) in &index.rows {
+        if seen.insert(typ) {
+            let envelope = read_envelope(&source, start, end, 64)?;
+            drm |= envelope.drm;
+            if envelope.compressed && !drm {
+                return Ok(None);
+            }
+        }
+    }
+    if !drm && !(seen.contains(&T_SECTION) && seen.contains(&T_STORYLINE)) {
+        return Ok(None);
+    }
+
+    // The entities of one type, parsed; `None` if one is too large to take.
+    let values = |wanted: u64, drm: &mut bool| -> Result<Option<Vec<Ion>>> {
+        let mut values = Vec::new();
+        let mut total = 0usize;
+        for &(_, typ, start, end) in &index.rows {
+            if typ != wanted {
+                continue;
+            }
+            total = total.saturating_add(end - start);
+            if end - start > MAX_BIBLIOGRAPHY_ENTITY_BYTES
+                || total > 16 * MAX_BIBLIOGRAPHY_ENTITY_BYTES
+            {
+                return Ok(None);
+            }
+            let envelope = read_envelope(&source, start, end, usize::MAX)?;
+            *drm |= envelope.drm;
+            if envelope.drm || envelope.compressed {
+                continue;
+            }
+            if let Ok(value) = parse_ion(&envelope.raw[envelope.header..]) {
+                values.push(value);
+            }
+        }
+        Ok(Some(values))
+    };
+
+    let mut facts = KfxFacts::default();
+    let Some(entries) = values(T_BOOK_METADATA, &mut drm)? else {
+        return Ok(None);
+    };
+    for value in &entries {
+        facts.take_metadata(value);
+    }
+    let has_resources = index.rows.iter().any(|row| row.1 == T_EXTERNAL_RESOURCE);
+    // Without a named cover the full opening takes an image the chapters show,
+    // so nothing more is read.
+    if !drm && has_resources && facts.cover_name.is_none() {
+        return Ok(None);
+    }
+    let Some(document) = values(T_DOCUMENT_DATA, &mut drm)? else {
+        return Ok(None);
+    };
+    let (mut rtl, mut vertical) = (false, false);
+    for value in &document {
+        let direction = document_direction(value);
+        rtl |= direction.0;
+        vertical |= direction.1;
+    }
+
+    // The full opening also takes the mark of fixed layout from entities of
+    // other types, and from a PDF among the resources.
+    if !drm && !facts.fixed_layout {
+        let mut total = 0usize;
+        for &(_, typ, start, end) in &index.rows {
+            if TYPES_WITHOUT_LAYOUT_MARK.contains(&typ) {
+                continue;
+            }
+            total = total.saturating_add(end - start);
+            if end - start > MAX_BIBLIOGRAPHY_ENTITY_BYTES
+                || total > 16 * MAX_BIBLIOGRAPHY_ENTITY_BYTES
+            {
+                return Ok(None);
+            }
+            let envelope = read_envelope(&source, start, end, usize::MAX)?;
+            if envelope.drm || envelope.compressed {
+                return Ok(None);
+            }
+            if let Ok(value) = parse_ion(&envelope.raw[envelope.header..]) {
+                facts.fixed_layout |= marks_fixed_layout(&value);
+            }
+        }
+    }
+
+    let mut cover = None;
+    if has_resources {
+        let Some(resources) = values(T_EXTERNAL_RESOURCE, &mut drm)? else {
+            return Ok(None);
+        };
+        if !drm && !facts.fixed_layout {
+            facts.fixed_layout = holds_pdf(&source, &index, &resources)?;
+        }
+        match bibliography_cover(&source, &index, &facts, &resources, max_cover_bytes)? {
+            Some(found) => cover = Some(found),
+            // The full opening would take an image the chapters show.
+            None if !drm => return Ok(None),
+            None => {}
+        }
+    }
+    Ok(Some(KfxBibliography {
+        title: facts.title,
+        metadata: facts.metadata,
+        cover,
+        vertical: (!drm || !document.is_empty()).then_some(vertical),
+        page_progression: (!drm || !document.is_empty()).then_some(if rtl || vertical {
+            PageProgressionDirection::Rtl
+        } else {
+            PageProgressionDirection::Ltr
+        }),
+        rendition: facts.fixed_layout.then(fixed_rendition),
+        drm,
+    }))
+}
+
+/// The entity types whose content does not mark the book fixed layout: those
+/// [`build_book`] reads for something else.
+const TYPES_WITHOUT_LAYOUT_MARK: [u64; 13] = [
+    T_BC_RAW_MEDIA,
+    T_BOOK_METADATA,
+    T_METADATA,
+    T_DOCUMENT_DATA,
+    T_BOOK_NAVIGATION,
+    T_NAV_CONTAINER,
+    T_SECTION,
+    T_STORYLINE,
+    T_CONTENT,
+    T_RUBY_READINGS,
+    T_STYLE,
+    T_ANCHOR,
+    T_EXTERNAL_RESOURCE,
+];
+
+/// Whether an entity of another type says the book is fixed layout.
+fn marks_fixed_layout(value: &Ion) -> bool {
+    ion_contains_string(value, "yj_fixed_layout", 0)
+        || ion_contains_string(value, "yj_pdf_support", 0)
+}
+
+/// Whether a resource is a PDF, which makes the full opening call the book
+/// fixed layout. Only the first bytes of each resource are read.
+fn holds_pdf(source: &dyn Source, index: &ContainerIndex, resources: &[Ion]) -> Result<bool> {
+    let ids = symbol_ids(&index.symbols);
+    let media: HashMap<u64, (usize, usize)> = index
+        .rows
+        .iter()
+        .filter(|row| row.1 == T_BC_RAW_MEDIA)
+        .map(|&(id, _, start, end)| (id, (start, end)))
+        .collect();
+    let named: HashMap<u64, (Option<String>, Option<String>)> = resources
+        .iter()
+        .filter_map(external_resource)
+        .map(|(name, location, mime)| (name, (location, mime)))
+        .collect();
+    for (location, mime) in named.values() {
+        let Some(&(start, end)) = location
+            .as_deref()
+            .and_then(|location| ids.get(location))
+            .and_then(|id| media.get(id))
+        else {
+            continue;
+        };
+        if mime.as_deref() == Some("application/pdf") {
+            return Ok(true);
+        }
+        let at = start + read_envelope(source, start, end, 64)?.header;
+        if source.read(at, end.min(at + 5))?.starts_with(b"%PDF-") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The cover the metadata names, when it can be found.
+#[allow(clippy::type_complexity)]
+fn bibliography_cover(
+    source: &dyn Source,
+    index: &ContainerIndex,
+    facts: &KfxFacts,
+    resources: &[Ion],
+    max_cover_bytes: u64,
+) -> Result<Option<(String, &'static str, Option<Vec<u8>>)>> {
+    let ids = symbol_ids(&index.symbols);
+    let Some(&name) = facts.cover_name.as_deref().and_then(|name| ids.get(name)) else {
+        return Ok(None);
+    };
+    let Some((_, Some(location), mime)) = resources
+        .iter()
+        .rev()
+        .filter_map(external_resource)
+        .find(|resource| resource.0 == name)
+    else {
+        return Ok(None);
+    };
+    let Some(&media_id) = ids.get(location.as_str()) else {
+        return Ok(None);
+    };
+    let Some(&(_, _, start, end)) = index
+        .rows
+        .iter()
+        .rfind(|row| row.0 == media_id && row.1 == T_BC_RAW_MEDIA)
+    else {
+        return Ok(None);
+    };
+    let envelope = read_envelope(source, start, end, 64)?;
+    let at = start + envelope.header;
+    let size = end - at;
+    if envelope.drm || envelope.compressed || size > MAX_IMAGE_BYTES {
+        return Ok(None);
+    }
+    let head = source.read(at, end.min(at + 16))?;
+    if head.starts_with(b"%PDF-") || mime.as_deref() == Some("application/pdf") {
+        return Ok(None);
+    }
+    let path = image_path(&location, name, image_extension(mime.as_deref(), &head));
+    let bytes = if max_cover_bytes > 0 && size as u64 <= max_cover_bytes {
+        Some(source.read(at, end)?.into_owned())
+    } else {
+        None
+    };
+    let media_type = image_media_type(&path);
+    Ok(Some((path, media_type, bytes)))
+}
+
 fn build_book(
     source: &dyn Source,
     entities: &[Entity<'_>],
     symbols: &HashMap<u64, String>,
 ) -> Result<Book> {
     let mut book = Book::default();
-    let mut metadata = Metadata::default();
+    let mut facts = KfxFacts::default();
 
     // Content entities: name symbol -> text strings.
     let mut contents: HashMap<u64, Vec<String>> = HashMap::new();
@@ -1476,11 +1943,6 @@ fn build_book(
     let mut navigation: Option<Ion> = None;
     let mut nav_containers: HashMap<u64, Ion> = HashMap::new();
     let mut total_text = 0usize;
-    let mut fixed_layout = false;
-    // Set when the metadata says the book is laid out in spreads.
-    let mut double_page_spread = false;
-    // The name (a symbol's text) of the cover image's resource.
-    let mut cover_name: Option<String> = None;
 
     for entity in entities {
         if entity.typ == T_BC_RAW_MEDIA {
@@ -1494,69 +1956,7 @@ fn build_book(
             continue;
         };
         match entity.typ {
-            T_BOOK_METADATA => {
-                if let Some(categories) = value.field(F_CATEGORISED_METADATA).and_then(Ion::as_list)
-                {
-                    for category in categories {
-                        let Some(entries) = category.field(F_METADATA).and_then(Ion::as_list)
-                        else {
-                            continue;
-                        };
-                        for entry in entries {
-                            let (Some(key), Some(val)) = (
-                                entry.field(F_KEY).and_then(Ion::as_str),
-                                entry.field(F_VALUE),
-                            ) else {
-                                continue;
-                            };
-                            let is_set = || {
-                                val.as_bool().unwrap_or(false)
-                                    || val.as_int().is_some_and(|n| n != 0)
-                                    || val
-                                        .as_str()
-                                        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                            };
-                            if (key.contains("yj_fixed_layout")
-                                || key.contains("yj_pdf_support")
-                                || key.contains("yj_textbook"))
-                                && is_set()
-                            {
-                                fixed_layout = true;
-                            }
-                            if key.contains("yj_double_page_spread") && is_set() {
-                                double_page_spread = true;
-                            }
-                            let Some(text) = val.as_str() else { continue };
-                            match key {
-                                "title" => {
-                                    book.title = text.to_string();
-                                    metadata.titles.push(text.to_string());
-                                }
-                                "author" => metadata.creators.push(text.to_string()),
-                                "language" => {
-                                    metadata.language = Some(text.to_string());
-                                    metadata.languages.push(text.to_string());
-                                }
-                                "cover_image" => cover_name = Some(text.to_string()),
-                                "issue_date" => {
-                                    if metadata.date.is_none() {
-                                        metadata.date = Some(text.to_string());
-                                    }
-                                }
-                                "publisher" => metadata.publisher = Some(text.to_string()),
-                                "description" => metadata.description = Some(text.to_string()),
-                                "ASIN" | "content_id" => {
-                                    if metadata.identifier.is_none() {
-                                        metadata.identifier = Some(text.to_string());
-                                    }
-                                    metadata.identifiers.push(text.to_string());
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
+            T_BOOK_METADATA => facts.take_metadata(&value),
             T_METADATA | T_DOCUMENT_DATA => {
                 if let Some(orders) = value.field(F_READING_ORDERS).and_then(Ion::as_list) {
                     for order in orders {
@@ -1569,15 +1969,11 @@ fn build_book(
                     }
                 }
                 if entity.typ == T_DOCUMENT_DATA {
-                    if value.field(F_DIRECTION).and_then(Ion::as_symbol) == Some(SYM_PAGE_RTL) {
+                    let (rtl, vertical) = document_direction(&value);
+                    if rtl || vertical {
                         book.page_progression = PageProgressionDirection::Rtl;
                     }
-                    if let Some(mode) = value.field(F_WRITING_MODE).and_then(Ion::as_symbol) {
-                        if mode != SYM_HORIZONTAL_TB {
-                            book.vertical = true;
-                            book.page_progression = PageProgressionDirection::Rtl;
-                        }
-                    }
+                    book.vertical |= vertical;
                 }
             }
             T_BOOK_NAVIGATION => navigation = Some(value),
@@ -1679,23 +2075,13 @@ fn build_book(
                 }
             }
             T_EXTERNAL_RESOURCE => {
-                if let Some(name) = value.field(F_RESOURCE_NAME).and_then(Ion::as_symbol) {
-                    let location = value
-                        .field(F_LOCATION)
-                        .and_then(Ion::as_str)
-                        .map(str::to_string);
-                    let mime = value
-                        .field(F_MIME)
-                        .and_then(Ion::as_str)
-                        .map(str::to_string);
+                if let Some((name, location, mime)) = external_resource(&value) {
                     resources.insert(name, (location, mime));
                 }
             }
             _ => {
-                if ion_contains_string(&value, "yj_fixed_layout", 0)
-                    || ion_contains_string(&value, "yj_pdf_support", 0)
-                {
-                    fixed_layout = true;
+                if marks_fixed_layout(&value) {
+                    facts.fixed_layout = true;
                 }
             }
         }
@@ -1709,13 +2095,15 @@ fn build_book(
     // nothing makes their orders agree. `symbols` is already
     // the unified table when fragments were merged, and the
     // entity IDs were remapped with it.
-    let mut symbol_ids: HashMap<&str, u64> = HashMap::new();
-    for (id, name) in symbols {
-        symbol_ids
-            .entry(name.as_str())
-            .and_modify(|current| *current = (*current).min(*id))
-            .or_insert(*id);
-    }
+    let KfxFacts {
+        title,
+        metadata: mut found_metadata,
+        cover_name,
+        mut fixed_layout,
+        double_page_spread,
+    } = facts;
+    book.title = title;
+    let symbol_ids = symbol_ids(symbols);
     let mut resource_paths: HashMap<u64, String> = HashMap::new();
     // 使う PDF の候補（いちばん長いもの）。読むのは、使うと決まってから 1 回だけ。
     let mut pdf_candidate: Option<&Payload<'_>> = None;
@@ -1753,13 +2141,7 @@ fn build_book(
         }
         // 画像は、ここで 1 枚ずつ読み、本に写したら手放す。
         let payload = media_bytes(source, media)?;
-        let ext = match mime.as_deref() {
-            Some("image/png") => "png",
-            Some("image/jpeg" | "image/jpg") => "jpg",
-            Some("image/gif") => "gif",
-            Some("image/webp") => "webp",
-            _ => sniffed_image_extension(&payload),
-        };
+        let ext = image_extension(mime.as_deref(), &payload);
         let path = image_path(location, *name, ext);
         book.insert_image(path.clone(), &payload[..]);
         resource_paths.insert(*name, path);
@@ -1772,12 +2154,12 @@ fn build_book(
             let mut pdf_book = print_replica_pdf(&pdf)?;
             if !book.title.is_empty() {
                 pdf_book.title = book.title.clone();
-                metadata.titles = vec![book.title.clone()];
+                found_metadata.titles = vec![book.title.clone()];
             }
-            if !metadata.creators.is_empty() {
-                pdf_book.metadata.creators = metadata.creators.clone();
+            if !found_metadata.creators.is_empty() {
+                pdf_book.metadata.creators = found_metadata.creators.clone();
             }
-            pdf_book.metadata.titles = metadata.titles.clone();
+            pdf_book.metadata.titles = found_metadata.titles.clone();
             pdf_book.fixed_layout = true;
             return Ok(pdf_book);
         }
@@ -1939,13 +2321,7 @@ fn build_book(
             spread: Some("auto".to_string()),
             ..Rendition::default()
         };
-        book.renditions = vec![PublicationRendition {
-            index: 0,
-            media_type: "application/vnd.amazon.ebook".to_string(),
-            layout: Some("pre-paginated".to_string()),
-            selected: true,
-            ..PublicationRendition::default()
-        }];
+        book.renditions = vec![fixed_rendition()];
         // Page images in reading order become fixed-layout
         // pages; text chapters stay for search/read-aloud.
         let mut pages = Vec::new();
@@ -1983,7 +2359,7 @@ fn build_book(
         }
         book.fixed_layout_pages = pages;
     }
-    book.metadata = metadata;
+    book.metadata = found_metadata;
     if book.title.is_empty() {
         book.title = "KFX".to_string();
     }
@@ -2778,6 +3154,26 @@ impl ChapterRender<'_> {
 mod tests {
     use super::*;
 
+    /// The parser under test, for every book these tests make: what
+    /// `open_info` says of it is also what opening it says.
+    fn parse_kfx_book(bytes: &[u8]) -> Result<Book> {
+        let opened = super::parse_kfx_book(bytes);
+        let info = crate::open_info_reader(std::io::Cursor::new(bytes), crate::Format::Kfx);
+        match &opened {
+            Ok(_) => {
+                let book = crate::open_bytes(bytes, crate::Format::Kfx).unwrap();
+                let info =
+                    info.unwrap_or_else(|e| panic!("{e:?} {:?}", &bytes[..40.min(bytes.len())]));
+                crate::info::tests::assert_same_facts(&info, &book.info(), "kfx");
+            }
+            Err(error) if error.protection().is_some() => {
+                assert_eq!(info.unwrap().protection(), error.protection().unwrap());
+            }
+            Err(_) => {}
+        }
+        opened
+    }
+
     // Minimal Ion writer for fixtures (self-generated).
     fn var_uint(mut value: u64) -> Vec<u8> {
         let mut groups = vec![(value & 0x7f) as u8];
@@ -2928,8 +3324,12 @@ mod tests {
     }
 
     fn fixture(drm: bool) -> Vec<u8> {
+        fixture_with(drm, Vec::new())
+    }
+
+    fn fixture_with(drm: bool, extra: Vec<(u64, u64, Vec<u8>)>) -> Vec<u8> {
         // Local symbols from 852: c0, story_c0, content_1, s1.
-        let entities = vec![
+        let mut entities = vec![
             entity(
                 348,
                 T_BOOK_METADATA,
@@ -3121,6 +3521,7 @@ mod tests {
                 ]),
             ),
         ];
+        entities.extend(extra);
         container(&["c0", "story_c0", "content_1", "s1"], entities, drm)
     }
 
@@ -4008,6 +4409,61 @@ mod tests {
         book.image(href).and_then(|bytes| image_dimensions(&bytes))
     }
 
+    /// The mark of fixed layout in an entity of another type is found too.
+    #[test]
+    fn a_fixed_layout_mark_outside_the_metadata_is_not_missed() {
+        let feature = entity(585, 585, ion_struct(&[(F_KEY, ion_str("yj_fixed_layout"))]));
+        let bytes = fixture_with(false, vec![feature]);
+        assert!(parse_kfx_book(&bytes).unwrap().fixed_layout);
+        let info =
+            crate::open_info_reader(std::io::Cursor::new(&bytes), crate::Format::Kfx).unwrap();
+        assert_eq!(info.chapter_count(), None, "read in part");
+        assert_eq!(info.fixed_layout(), Some(true));
+    }
+
+    /// A resource that is a PDF makes the book fixed layout, also in part.
+    #[test]
+    fn a_pdf_among_the_resources_is_fixed_layout() {
+        let bytes = fixture_with(
+            false,
+            vec![
+                // The media is found by the symbol its location names.
+                resource_entity(860, "content_1", "application/pdf"),
+                raw_entity(854, b"%PDF-1.4"),
+            ],
+        );
+        assert!(parse_kfx_book(&bytes).unwrap().fixed_layout);
+        let info =
+            crate::open_info_reader(std::io::Cursor::new(&bytes), crate::Format::Kfx).unwrap();
+        assert_eq!(info.fixed_layout(), Some(true));
+    }
+
+    #[test]
+    fn a_large_kfx_is_not_read_whole() {
+        // The text and the pictures of the book are not read: the file may be
+        // far larger than what is taken from it.
+        let bytes = cover_fixture(Some("img_b"));
+        let mut read = 0;
+        let counting = crate::info::tests::Counting::new(&bytes, 287 * 1024 * 1024, &mut read);
+        let info = crate::open_info_reader(counting, crate::Format::Kfx).unwrap();
+        assert_eq!(info.chapter_count(), None, "read in full");
+        assert!(info.cover().unwrap().bytes().is_some());
+        // The head that is searched for DRM markers is 64 KiB.
+        assert!(read < 64 * 1024 + 2 * bytes.len() as u64, "{read}");
+    }
+
+    #[test]
+    fn an_encrypted_kfx_still_names_itself() {
+        let info = crate::open_info_reader(std::io::Cursor::new(fixture(true)), crate::Format::Kfx)
+            .unwrap();
+        assert_eq!(info.protection(), crate::Protection::Drm);
+        assert_eq!(info.title(), "確認本");
+        assert_eq!(info.metadata().creators, ["著者"]);
+        assert_eq!(info.chapter_count(), None);
+        // What marks fixed layout may be among the encrypted parts.
+        assert_eq!(info.fixed_layout(), None);
+    }
+
     #[test]
     fn images_pair_by_location_symbol_not_by_position() {
         let book = parse_kfx_book(&image_fixture()).unwrap();
@@ -4580,6 +5036,10 @@ mod tests {
     /// The image book with `cover` as the metadata's cover
     /// image name, if given.
     fn cover_book(cover: Option<&str>) -> Book {
+        parse_kfx_book(&cover_fixture(cover)).unwrap()
+    }
+
+    fn cover_fixture(cover: Option<&str>) -> Vec<u8> {
         let mut entities = image_book_entities();
         if let Some(cover) = cover {
             entities.push(entity(
@@ -4605,7 +5065,7 @@ mod tests {
             raw_entity(859, &png_bytes(3, 4)),
             raw_entity(858, &png_bytes(1, 2)),
         ]);
-        let data = container(
+        container(
             &[
                 "c0",
                 "story_c0",
@@ -4619,8 +5079,7 @@ mod tests {
             ],
             entities,
             false,
-        );
-        parse_kfx_book(&data).unwrap()
+        )
     }
 
     #[test]

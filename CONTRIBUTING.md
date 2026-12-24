@@ -135,7 +135,7 @@ harfrust を上げるときは、字形の記録と字体の並びの記録の 2
 
 ### fuzz
 
-`crates/kumihan/fuzz/` に cargo-fuzz の的が 4 つ（`open_bytes`、`layout_html`、`shape_text`、`hyphenation`）あり、CI では動かしません。
+`crates/kumihan/fuzz/` に cargo-fuzz の的が 5 つ（`open_bytes`、`open_info`、`layout_html`、`shape_text`、`hyphenation`）あり、CI では動かしません。
 手元では nightly の Rust と cargo-fuzz を入れ、`crates/kumihan` で、見つけた入力の置き場を先に渡して `cargo +nightly fuzz run open_bytes fuzz/corpus/open_bytes -- -max_total_time=600 -timeout=60` のように動かします。
 `shape_text` には、追跡している種の置き場を後ろに足し、`cargo +nightly fuzz run shape_text fuzz/corpus/shape_text fuzz/seeds/shape_text -- -max_total_time=1200 -timeout=60` と 20 分ほど回します。
 種の置き場だけを渡すと、見つけた入力がそこに書かれて、git が追跡している種が汚れるので、置き場は 2 つ渡します。
@@ -143,7 +143,7 @@ harfrust を上げるときは、字形の記録と字体の並びの記録の 2
 この種の先頭の 1 バイトは最下位ビットで横書きか縦書きかを選ぶためのもので、章の HTML は 2 バイト目から書きます。
 落ちた入力は `crates/kumihan/fuzz/artifacts/` に残るので、自分で作った入力だけで小さなテストか種にしてから、原因を直します。
 
-`crates/kumihan/fuzz/` holds four cargo-fuzz targets (`open_bytes`, `layout_html`, `shape_text` and `hyphenation`); CI does not run them. Locally, install nightly Rust and cargo-fuzz and run them in `crates/kumihan`, giving the folder for the inputs you find first: `cargo +nightly fuzz run open_bytes fuzz/corpus/open_bytes -- -max_total_time=600 -timeout=60`. For `shape_text`, add the folder of tracked seeds after it and run it for about 20 minutes: `cargo +nightly fuzz run shape_text fuzz/corpus/shape_text fuzz/seeds/shape_text -- -max_total_time=1200 -timeout=60`. If you give only the seeds folder, the inputs you find are written there and the tracked seeds are dirtied, so give two folders. `layout_html` can be run the same way with its folder of tracked seeds added: `cargo +nightly fuzz run layout_html fuzz/corpus/layout_html fuzz/seeds/layout_html -- -max_total_time=600 -timeout=60`. The first byte of these seeds chooses horizontal or vertical writing by its lowest bit, and the chapter HTML starts at the second byte. An input that crashes a target is kept in `crates/kumihan/fuzz/artifacts/`; turn it into a small test or a seed, using only inputs you made yourself, then fix the bug.
+`crates/kumihan/fuzz/` holds five cargo-fuzz targets (`open_bytes`, `open_info`, `layout_html`, `shape_text` and `hyphenation`); CI does not run them. Locally, install nightly Rust and cargo-fuzz and run them in `crates/kumihan`, giving the folder for the inputs you find first: `cargo +nightly fuzz run open_bytes fuzz/corpus/open_bytes -- -max_total_time=600 -timeout=60`. For `shape_text`, add the folder of tracked seeds after it and run it for about 20 minutes: `cargo +nightly fuzz run shape_text fuzz/corpus/shape_text fuzz/seeds/shape_text -- -max_total_time=1200 -timeout=60`. If you give only the seeds folder, the inputs you find are written there and the tracked seeds are dirtied, so give two folders. `layout_html` can be run the same way with its folder of tracked seeds added: `cargo +nightly fuzz run layout_html fuzz/corpus/layout_html fuzz/seeds/layout_html -- -max_total_time=600 -timeout=60`. The first byte of these seeds chooses horizontal or vertical writing by its lowest bit, and the chapter HTML starts at the second byte. An input that crashes a target is kept in `crates/kumihan/fuzz/artifacts/`; turn it into a small test or a seed, using only inputs you made yourself, then fix the bug.
 
 ## 構成 / Layout
 

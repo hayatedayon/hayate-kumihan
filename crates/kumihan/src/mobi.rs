@@ -19,6 +19,7 @@ use crate::book::{
 use crate::formats::escape_html;
 use crate::location::CharOffset;
 use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -41,6 +42,38 @@ fn be_u32(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?))
 }
 
+/// The number of records the PalmDB header at the start of `head` declares.
+fn record_count(head: &[u8]) -> Result<usize> {
+    if head.len() < 78 || &head[60..68] != b"BOOKMOBI" {
+        return Err(Error::missing("BOOKMOBI PalmDB header"));
+    }
+    let count = be_u16(head, 76).unwrap_or(0) as usize;
+    if count == 0 || count > MAX_RECORDS {
+        return Err(Error::limit_exceeded("mobi record count"));
+    }
+    Ok(count)
+}
+
+/// The byte range of each record of a record table (8 bytes a record) in a
+/// file of `len` bytes.
+fn record_ranges(table: &[u8], len: usize) -> Result<Vec<(usize, usize)>> {
+    let offsets: Vec<usize> = table
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|row| be_u32(row, 0).unwrap_or(0) as usize)
+        .collect();
+    let mut records = Vec::with_capacity(offsets.len());
+    for (i, &start) in offsets.iter().enumerate() {
+        let end = offsets.get(i + 1).copied().unwrap_or(len);
+        if start > len || end < start || end > len {
+            return Err(Error::missing("mobi record range"));
+        }
+        records.push((start, end));
+    }
+    Ok(records)
+}
+
 /// PalmDB record table: record byte ranges in file order.
 struct PalmDb<'a> {
     bytes: &'a [u8],
@@ -49,31 +82,12 @@ struct PalmDb<'a> {
 
 impl<'a> PalmDb<'a> {
     fn parse(bytes: &'a [u8]) -> Result<Self> {
-        if bytes.len() < 78 || &bytes[60..68] != b"BOOKMOBI" {
-            return Err(Error::missing("BOOKMOBI PalmDB header"));
-        }
-        let count = be_u16(bytes, 76).unwrap_or(0) as usize;
-        if count == 0 || count > MAX_RECORDS {
-            return Err(Error::limit_exceeded("mobi record count"));
-        }
-        let table_end = 78usize
-            .checked_add(count * 8)
-            .ok_or(Error::limit_exceeded("mobi record table"))?;
+        let count = record_count(bytes)?;
+        let table_end = 78 + count * 8;
         if table_end > bytes.len() {
             return Err(Error::missing("mobi record table"));
         }
-        let mut offsets = Vec::with_capacity(count);
-        for i in 0..count {
-            offsets.push(be_u32(bytes, 78 + i * 8).unwrap_or(0) as usize);
-        }
-        let mut records = Vec::with_capacity(count);
-        for (i, &start) in offsets.iter().enumerate() {
-            let end = offsets.get(i + 1).copied().unwrap_or(bytes.len());
-            if start > bytes.len() || end < start || end > bytes.len() {
-                return Err(Error::missing("mobi record range"));
-            }
-            records.push((start, end));
-        }
+        let records = record_ranges(&bytes[78..table_end], bytes.len())?;
         Ok(Self { bytes, records })
     }
 
@@ -830,6 +844,54 @@ type ResourceMaps = (
     Vec<Option<String>>,
 );
 
+/// What the walk over the resource records finds in one of them.
+enum Resource {
+    Image(&'static str),
+    Font,
+    /// A record that ends a run of resources.
+    Structure,
+    Other,
+}
+
+/// Which record ends the run of resources: they follow one another, with a few
+/// other records among them.
+#[derive(Default)]
+struct ResourceRun {
+    found: bool,
+    misses: usize,
+}
+
+impl ResourceRun {
+    /// Whether the walk goes on after a record that is `resource`.
+    fn next(&mut self, resource: &Resource) -> bool {
+        match resource {
+            Resource::Image(_) | Resource::Font => {
+                self.found = true;
+                self.misses = 0;
+                true
+            }
+            // Structural records end the resource run
+            // (a dual file's second section must not be
+            // scanned for more resources).
+            Resource::Structure if self.found => false,
+            Resource::Structure | Resource::Other => {
+                self.misses += 1;
+                !(self.misses >= 8 && self.found) && self.misses < 64
+            }
+        }
+    }
+}
+
+/// What a record that is not a resource is, from its first bytes.
+fn other_record(head: &[u8]) -> Resource {
+    match head.get(..4) {
+        Some(b"INDX" | b"FLIS" | b"FCIS" | b"FDST" | b"BOUN" | b"HUFF" | b"CDIC") => {
+            Resource::Structure
+        }
+        _ => Resource::Other,
+    }
+}
+
 fn collect_resources(db: &PalmDb, first_image: Option<usize>) -> ResourceMaps {
     let mut images = HashMap::new();
     let mut fonts = HashMap::new();
@@ -839,7 +901,7 @@ fn collect_resources(db: &PalmDb, first_image: Option<usize>) -> ResourceMaps {
     };
     let mut total_images = 0usize;
     let mut total_fonts = 0usize;
-    let mut misses = 0usize;
+    let mut run = ResourceRun::default();
     let mut index = 0usize;
     while start + index < db.records.len() && index < 100_000 {
         let record = db.record(start + index).unwrap_or(&[]);
@@ -849,16 +911,16 @@ fn collect_resources(db: &PalmDb, first_image: Option<usize>) -> ResourceMaps {
         } else {
             None
         };
-        if let Some(ext) = image {
+        let resource = if let Some(ext) = image {
             total_images += record.len();
             if total_images > MAX_TOTAL_IMAGE_BYTES {
                 break;
             }
             // recindex / kindle:embed indices are 1-based.
-            let href = format!("images/img{:05}.{ext}", index + 1);
+            let href = resource_image_href(index, ext);
             images.insert(href.clone(), record.to_vec());
             by_index.push(Some(href));
-            misses = 0;
+            Resource::Image(ext)
         } else if let Some(font) = font {
             total_fonts += font.len();
             if total_fonts > MAX_TOTAL_FONT_BYTES {
@@ -867,31 +929,22 @@ fn collect_resources(db: &PalmDb, first_image: Option<usize>) -> ResourceMaps {
             let href = format!("fonts/font{:05}.{}", index + 1, font_ext(&font));
             fonts.insert(href.clone(), Arc::new(font));
             by_index.push(Some(href));
-            misses = 0;
+            Resource::Font
         } else {
-            // Structural records end the resource run
-            // (a dual file's second section must not be
-            // scanned for more resources).
-            if !(images.is_empty() && fonts.is_empty())
-                && matches!(
-                    record.get(..4),
-                    Some(b"INDX" | b"FLIS" | b"FCIS" | b"FDST" | b"BOUN" | b"HUFF" | b"CDIC")
-                )
-            {
-                break;
-            }
             by_index.push(None);
-            misses += 1;
-            if misses >= 8 && !(images.is_empty() && fonts.is_empty()) {
-                break;
-            }
-            if misses >= 64 {
-                break;
-            }
+            other_record(record)
+        };
+        if !run.next(&resource) {
+            break;
         }
         index += 1;
     }
     (images, fonts, by_index)
+}
+
+/// The path an image is stored under: the record `index` after the first image.
+fn resource_image_href(index: usize, ext: &str) -> String {
+    format!("images/img{:05}.{ext}", index + 1)
 }
 
 fn base32_value(s: &str) -> Option<usize> {
@@ -1190,6 +1243,193 @@ fn metadata_from(header: &Header, fallback: Option<&Header>) -> Metadata {
     }
 }
 
+/// The record of the KF8 header of a dual MOBI6+KF8 file: EXTH 121 in record 0
+/// points at it. KF8-only files have the KF8 header at record 0, and some of
+/// them carry an EXTH 121 too, naming a record that is not a KF8 header (an
+/// image, for example). So 121 counts only when the record before it is the
+/// BOUNDARY marker and the record itself holds a MOBI header (at byte 16).
+/// `head` gives the first 20 bytes of a record.
+fn kf8_boundary(
+    header0: &Header,
+    records: usize,
+    mut head: impl FnMut(usize) -> Result<Vec<u8>>,
+) -> Result<Option<usize>> {
+    let Some(at) = header0
+        .exth_u32(121)
+        .map(|v| v as usize)
+        .filter(|&b| b > 0 && b < records)
+    else {
+        return Ok(None);
+    };
+    let is_boundary =
+        head(at - 1)?.starts_with(b"BOUNDARY") && head(at)?.get(16..20) == Some(b"MOBI".as_slice());
+    Ok(is_boundary.then_some(at))
+}
+
+/// What the headers say about a book: `header` is the one that describes the
+/// text, `fallback` the first one of a dual file.
+struct Facts {
+    title: String,
+    metadata: Metadata,
+    /// The cover, as a record number counted from the first image.
+    cover_offset: Option<usize>,
+    first_image: Option<usize>,
+    fixed_layout: bool,
+    /// The declared page progression (`rtl`).
+    progression: Option<String>,
+}
+
+impl Facts {
+    fn of(header: &Header, fallback: Option<&Header>, title_hint: &str) -> Self {
+        let named = |h: &Header| {
+            let name = h.full_name.trim();
+            (!name.is_empty()).then(|| name.to_string())
+        };
+        let text = |kind: u32| {
+            header
+                .exth_text(kind)
+                .or_else(|| fallback.and_then(|f| f.exth_text(kind)))
+        };
+        Self {
+            title: named(header)
+                .or_else(|| fallback.and_then(named))
+                .unwrap_or_else(|| title_hint.to_string()),
+            metadata: metadata_from(header, fallback),
+            // Cover: EXTH 201 is a 0-based offset from first_image.
+            cover_offset: header
+                .exth_u32(201)
+                .or_else(|| fallback.and_then(|f| f.exth_u32(201)))
+                .map(|offset| offset as usize),
+            first_image: fallback.and_then(|f| f.first_image).or(header.first_image),
+            fixed_layout: text(122).is_some_and(|v| v.eq_ignore_ascii_case("true")),
+            progression: text(527),
+        }
+    }
+
+    fn page_progression(&self) -> PageProgressionDirection {
+        if self.progression.as_deref() == Some("rtl") {
+            PageProgressionDirection::Rtl
+        } else {
+            PageProgressionDirection::Ltr
+        }
+    }
+}
+
+/// The largest header record the bibliographic reading takes: 256 EXTH values
+/// of 64 KiB.
+const MAX_HEADER_RECORD_BYTES: usize = 16 * 1024 * 1024;
+
+/// What [`read_bibliography`] reads of a MOBI book.
+pub(crate) struct MobiBibliography {
+    pub(crate) title: String,
+    pub(crate) metadata: Metadata,
+    /// Path and media type of the cover, and its bytes when within the limit.
+    pub(crate) cover: Option<(String, String, Option<Vec<u8>>)>,
+    /// `None` when the header gives none: the stylesheets then decide.
+    pub(crate) page_progression: Option<PageProgressionDirection>,
+    pub(crate) fixed_layout: bool,
+    /// The text is encrypted. Headers and images are not.
+    pub(crate) drm: bool,
+}
+
+/// Read the facts of a MOBI/AZW3 book from the PalmDB header, the record table,
+/// the header records and the cover, without reading the text. A cover larger
+/// than `max_cover_bytes` is named but not read.
+pub(crate) fn read_bibliography<R: Read + Seek>(
+    mut source: R,
+    title_hint: &str,
+    max_cover_bytes: u64,
+) -> Result<MobiBibliography> {
+    let len = source.seek(SeekFrom::End(0))?;
+    if len > MAX_FILE_BYTES {
+        return Err(Error::limit_exceeded("mobi file size"));
+    }
+    let len = len as usize;
+    let mut read = |start: usize, n: usize| -> Result<Vec<u8>> {
+        source.seek(SeekFrom::Start(start as u64))?;
+        let mut bytes = vec![0; n];
+        source.read_exact(&mut bytes)?;
+        Ok(bytes)
+    };
+    let head = read(0, len.min(78))?;
+    let count = record_count(&head)?;
+    if 78 + count * 8 > len {
+        return Err(Error::missing("mobi record table"));
+    }
+    let records = record_ranges(&read(78, count * 8)?, len)?;
+    let mut record = |index: usize, at_most: usize| -> Result<Vec<u8>> {
+        let &(start, end) = records.get(index).ok_or(Error::missing("mobi record"))?;
+        read(start, (end - start).min(at_most))
+    };
+    let header_record = |index: usize, record: &mut dyn FnMut(usize, usize) -> Result<Vec<u8>>| {
+        let &(start, end) = records.get(index).ok_or(Error::missing("mobi record"))?;
+        if end - start > MAX_HEADER_RECORD_BYTES {
+            return Err(Error::limit_exceeded("mobi header record"));
+        }
+        Header::parse(&record(index, end - start)?)
+    };
+    let header0 = header_record(0, &mut record)?;
+    let boundary = kf8_boundary(&header0, records.len(), |i| record(i, 20))?;
+    let (header, fallback) = match boundary {
+        Some(b) => (header_record(b, &mut record)?, Some(header0)),
+        None => (header0, None),
+    };
+    let drm = header.encryption != 0 || fallback.as_ref().is_some_and(|f| f.encryption != 0);
+    let facts = Facts::of(&header, fallback.as_ref(), title_hint);
+    let page_progression = facts
+        .progression
+        .is_some()
+        .then(|| facts.page_progression());
+
+    // Walk the resource records up to the cover's, reading their first bytes.
+    let mut cover = None;
+    if let (Some(offset), Some(first)) = (facts.cover_offset, facts.first_image) {
+        let mut run = ResourceRun::default();
+        let mut total = 0usize;
+        for index in 0..=offset.min(99_999) {
+            let Some(&(start, end)) = records.get(first.saturating_add(index)) else {
+                break;
+            };
+            let size = end - start;
+            let head = record(first + index, 16)?;
+            let resource = match sniff_image_ext(&head).filter(|_| size <= MAX_IMAGE_BYTES) {
+                Some(ext) => Resource::Image(ext),
+                None if head.starts_with(b"FONT") => Resource::Font,
+                None => other_record(&head),
+            };
+            if let Resource::Image(ext) = resource {
+                total = total.saturating_add(size);
+                if total > MAX_TOTAL_IMAGE_BYTES {
+                    break;
+                }
+                if index == offset {
+                    let bytes = if max_cover_bytes > 0 && size as u64 <= max_cover_bytes {
+                        Some(record(first + index, size)?)
+                    } else {
+                        None
+                    };
+                    cover = Some((
+                        resource_image_href(index, ext),
+                        format!("image/{ext}"),
+                        bytes,
+                    ));
+                }
+            }
+            if !run.next(&resource) {
+                break;
+            }
+        }
+    }
+    Ok(MobiBibliography {
+        title: facts.title,
+        metadata: facts.metadata,
+        cover,
+        page_progression,
+        fixed_layout: facts.fixed_layout,
+        drm,
+    })
+}
+
 /// Open a MOBI/AZW3 file by path.
 pub(crate) fn open_mobi(path: &Path) -> Result<Book> {
     crate::book::guard(|| open_mobi_unguarded(path))
@@ -1226,24 +1466,12 @@ fn parse_mobi_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
             "DRM付きMOBI/AZW3",
         ));
     }
-    // Dual MOBI6+KF8: EXTH 121 in record 0 points at the KF8
-    // section header record; its index fields are relative to
-    // that record, while image resources live in the MOBI6
-    // section. KF8-only files have the KF8 header at record 0,
-    // and some of them carry an EXTH 121 too, naming a record that
-    // is not a KF8 header (an image, for example). So 121 counts
-    // only when the record before it is the BOUNDARY marker and
-    // the record itself holds a MOBI header (at byte 16).
-    let boundary = header0
-        .exth_u32(121)
-        .map(|v| v as usize)
-        .filter(|&b| b > 0 && b < db.records.len())
-        .filter(|&b| {
-            db.record(b - 1).is_some_and(|r| r.starts_with(b"BOUNDARY"))
-                && db
-                    .record(b)
-                    .is_some_and(|r| r.get(16..20) == Some(b"MOBI".as_slice()))
-        });
+    // Dual MOBI6+KF8 (see `kf8_boundary`): its index fields are relative to the
+    // KF8 section header record, while image resources live in the MOBI6 section.
+    let boundary = kf8_boundary(&header0, db.records.len(), |i| {
+        let record = db.record(i).unwrap_or(&[]);
+        Ok(record[..record.len().min(20)].to_vec())
+    })?;
     let (base, header, fallback) = match boundary {
         Some(b) => {
             let kf8 = Header::parse(db.record(b).ok_or(Error::missing("KF8 header record"))?)?;
@@ -1258,50 +1486,24 @@ fn parse_mobi_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
         None => (0, header0, None),
     };
     let is_kf8 = header.version >= 8 || header.skeleton_index.is_some();
-    let title = if !header.full_name.trim().is_empty() {
-        header.full_name.trim().to_string()
-    } else if let Some(f) = &fallback {
-        if f.full_name.trim().is_empty() {
-            title_hint.to_string()
-        } else {
-            f.full_name.trim().to_string()
-        }
-    } else {
-        title_hint.to_string()
-    };
-    let first_image = fallback
-        .as_ref()
-        .and_then(|f| f.first_image)
-        .or(header.first_image);
-    let (images, fonts, images_by_index) = collect_resources(&db, first_image);
+    let facts = Facts::of(&header, fallback.as_ref(), title_hint);
+    let (images, fonts, images_by_index) = collect_resources(&db, facts.first_image);
     let flow = section_text(&db, base, &header)?;
     let mut book = Book {
-        title: title.clone(),
-        metadata: metadata_from(&header, fallback.as_ref()),
+        title: facts.title.clone(),
+        metadata: facts.metadata.clone(),
         images: crate::book::shared_images(images),
         fonts,
+        page_progression: facts.page_progression(),
+        fixed_layout: facts.fixed_layout,
         ..Default::default()
     };
-    // Cover: EXTH 201 is a 0-based offset from first_image.
-    if let Some(offset) = header
-        .exth_u32(201)
-        .or_else(|| fallback.as_ref().and_then(|f| f.exth_u32(201)))
+    if let Some(Some(href)) = facts
+        .cover_offset
+        .and_then(|offset| images_by_index.get(offset))
     {
-        if let Some(Some(href)) = images_by_index.get(offset as usize) {
-            let ext = href.rsplit('.').next().unwrap_or("jpg");
-            book.cover = Some(Cover::new(href.clone(), format!("image/{ext}")));
-        }
-    }
-    let fixed = header
-        .exth_text(122)
-        .or_else(|| fallback.as_ref().and_then(|f| f.exth_text(122)))
-        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    book.fixed_layout = fixed;
-    let ppd = header
-        .exth_text(527)
-        .or_else(|| fallback.as_ref().and_then(|f| f.exth_text(527)));
-    if ppd.as_deref() == Some("rtl") {
-        book.page_progression = PageProgressionDirection::Rtl;
+        let ext = href.rsplit('.').next().unwrap_or("jpg");
+        book.cover = Some(Cover::new(href.clone(), format!("image/{ext}")));
     }
 
     if is_kf8 {
@@ -1316,7 +1518,7 @@ fn parse_mobi_book_unguarded(bytes: &[u8], title_hint: &str) -> Result<Book> {
         || book.css.to_ascii_lowercase().contains("vertical-lr")
     {
         book.vertical = true;
-        if ppd.is_none() {
+        if facts.progression.is_none() {
             book.page_progression = PageProgressionDirection::Rtl;
         }
     }
