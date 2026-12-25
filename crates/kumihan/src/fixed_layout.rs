@@ -10,6 +10,8 @@ use std::collections::HashMap;
 use crate::book::ReadNotes;
 use crate::book::{Book, FixedLayoutPage};
 use crate::contents::spread_direction_for_book;
+#[cfg(feature = "epub")]
+use crate::css::{ComputedStyle, ObjectFit, ResolveContext, StyleSheet};
 use crate::display::{DisplayItem, ImageHandle, ImageMeta, ImagePlacement, Page, Rect};
 use crate::error::Result;
 use crate::html::{parse_chapter_without_relations, Inline};
@@ -507,13 +509,21 @@ pub(crate) fn spread_page(
                 let Some(decoded_image) = decoded_image else {
                     continue;
                 };
+                let whole = Rect {
+                    x: placement.x,
+                    y: placement.y,
+                    width: placement.width,
+                    height: placement.height,
+                };
+                let rect = contain(whole, decoded_image.width(), decoded_image.height());
+                // 本が `preserveAspectRatio="none"` で引き伸ばすと決めているページは、そのまま。
+                let rect = if rect != whole && stretches_image(book, page) {
+                    whole
+                } else {
+                    rect
+                };
                 items.push(DisplayItem::Image(ImagePlacement {
-                    rect: Rect {
-                        x: placement.x,
-                        y: placement.y,
-                        width: placement.width,
-                        height: placement.height,
-                    },
+                    rect,
                     intrinsic_width: decoded_image.width(),
                     intrinsic_height: decoded_image.height(),
                     image: decoded_image,
@@ -562,6 +572,99 @@ pub(crate) fn spread_page(
             (page, reads)
         },
     )
+}
+
+/// 画像の縦横比を保って `whole` に収め、中央に置く（CSS の `contain` と SVG の `meet`）。
+/// 比が同じ（差が半画素以内の）ときは `whole` のまま返す。
+fn contain(whole: Rect, width: u32, height: u32) -> Rect {
+    if width == 0 || height == 0 {
+        return whole;
+    }
+    let scale = (whole.width / width as f32).min(whole.height / height as f32);
+    let (w, h) = (width as f32 * scale, height as f32 * scale);
+    if (whole.width - w).abs() <= 0.5 && (whole.height - h).abs() <= 0.5 {
+        return whole;
+    }
+    Rect {
+        x: whole.x + (whole.width - w) / 2.0,
+        y: whole.y + (whole.height - h) / 2.0,
+        width: w,
+        height: h,
+    }
+}
+
+/// ページの文書が、画像を縦横比を保たずに引き伸ばすと決めているか。SVG の画像は、その `svg` か
+/// `image` の `preserveAspectRatio="none"`、`img` は、幅と高さの両方の指定（属性か CSS）があって
+/// `object-fit` が `fill` のとき（CSS の初期値）。比が違うページだけで呼ぶので、ふつうの漫画は
+/// 文書もシートも解かない。
+#[cfg(feature = "epub")]
+fn stretches_image(book: &Book, page: &FixedLayoutPage) -> bool {
+    let Some(chapter) = page.chapter_index.and_then(|i| book.chapter_ref(i)) else {
+        return false;
+    };
+    let Ok(xhtml) = chapter.xhtml() else {
+        return false;
+    };
+    match crate::epub::page_image_element(xhtml) {
+        None => false,
+        Some(crate::epub::PageImageElement::Svg { stretched }) => stretched,
+        Some(crate::epub::PageImageElement::Img { width, height }) => {
+            let css = chapter.css().ok().flatten();
+            let css: Option<&str> = css.map(|css| -> &str { css });
+            let sheet = StyleSheet::parse(css.unwrap_or(book.book_css()));
+            let style = image_style(&sheet, xhtml, chapter.href(), page);
+            let width = width || style.as_ref().is_some_and(|s| s.width.is_some());
+            let height = height || style.as_ref().is_some_and(|s| s.height.is_some());
+            let fill = style
+                .and_then(|s| s.object_fit)
+                .is_none_or(|fit| fit == ObjectFit::Fill);
+            width && height && fill
+        }
+    }
+}
+
+#[cfg(not(feature = "epub"))]
+fn stretches_image(_: &Book, _: &FixedLayoutPage) -> bool {
+    false
+}
+
+/// 文書の最初の `img` に当たるスタイル。
+#[cfg(feature = "epub")]
+fn image_style(
+    sheet: &StyleSheet,
+    xhtml: &str,
+    href: &str,
+    page: &FixedLayoutPage,
+) -> Option<ComputedStyle> {
+    let (blocks, elems, _) =
+        crate::html::parse_blocks_for_screen(xhtml, href, sheet.selector_relations(), None, false);
+    let ctx = blocks.iter().flat_map(|b| &b.inlines).find_map(|inline| {
+        if let Inline::Image { ctx, .. } = inline {
+            Some(ctx)
+        } else {
+            None
+        }
+    })?;
+    let page_width = page.width.filter(|&w| w > 0).unwrap_or(1000) as f32;
+    let page_height = page.height.filter(|&h| h > 0).unwrap_or(1400) as f32;
+    let resolve = ResolveContext {
+        root_font_size: 16.0,
+        rem_font_size: 16.0,
+        page_width,
+        page_height,
+        font_size_cap: 1000.0,
+        line_height: 1.2,
+        root_line_height: 1.2,
+        abs_scale: 1.0,
+        match_work: None,
+        color_scheme: crate::ColorScheme::Light,
+        media_answers: None,
+        forced_vertical: None,
+        setting_vertical: None,
+        unmarked_vertical: false,
+        turned: false,
+    };
+    Some(sheet.resolve_path_refs(&elems.chain(ctx.elem).refs(), &resolve))
 }
 
 /// Every fixed-layout spread of the book as a display-list

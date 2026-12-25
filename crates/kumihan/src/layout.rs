@@ -141,6 +141,8 @@ use svg::{
     build_svg_font_db, svg_font_emphasis, svg_font_families, svg_has_text, SvgBookImages,
     SvgFontCache, SvgPreferred,
 };
+#[cfg(feature = "svg")]
+use svg::{svg_pictures, SvgPicture};
 pub(crate) use svg::{Refused, SvgImage};
 #[cfg(test)]
 use svg::{MAX_SVG_BOOK_IMAGES, MAX_SVG_ELEMENTS};
@@ -4358,6 +4360,58 @@ const NORMAL_LINE_HEIGHT: f32 = 1.2;
 /// 紙の版面で、行の積む向きの長さの代わりにする値。改ページが起きない長さにする。
 const PAPER_FLOW: f32 = 1_000_000.0;
 
+/// SVG を描いた絵 1 枚を、中の画像の並びに替える。元の解像度で復号し、本の中の名前を残す。
+/// 切り抜いた絵と、復号できない画像のある SVG は、絵 1 枚のままにする。
+#[cfg(feature = "svg")]
+fn open_svg_pictures(pages: &mut [Page], opened: &[(crate::ImageId, Vec<SvgPicture>)]) {
+    let mut decoded: HashMap<*const Vec<u8>, Option<ImageHandle>> = HashMap::new();
+    for page in pages.iter_mut().filter(|_| !opened.is_empty()) {
+        let items = std::mem::take(&mut page.items);
+        for item in items {
+            let DisplayItem::Image(placed) = &item else {
+                page.items.push(item);
+                continue;
+            };
+            let pictures = opened
+                .iter()
+                .find(|(id, _)| *id == placed.image.id())
+                .filter(|_| placed.meta.as_ref().is_none_or(|m| m.crop.is_none()));
+            let parts: Option<Vec<DisplayItem>> = pictures.and_then(|(_, pictures)| {
+                pictures
+                    .iter()
+                    .map(|picture| {
+                        let image = decoded
+                            .entry(Arc::as_ptr(&picture.bytes))
+                            .or_insert_with(|| {
+                                let bytes = Arc::from(picture.bytes.as_slice());
+                                image_handle(bytes, picture.href.as_deref(), true, None).ok()
+                            })
+                            .clone()?;
+                        let mut part = placed.clone();
+                        let [x, y, w, h] = picture.frac;
+                        part.rect = Rect::new(
+                            placed.rect.x + x * placed.rect.width,
+                            placed.rect.y + y * placed.rect.height,
+                            w * placed.rect.width,
+                            h * placed.rect.height,
+                        );
+                        part.intrinsic_width = image.width();
+                        part.intrinsic_height = image.height();
+                        part.image = image;
+                        let meta = part.meta.get_or_insert_with(Default::default);
+                        meta.href.clone_from(&picture.href);
+                        Some(DisplayItem::Image(part))
+                    })
+                    .collect()
+            });
+            match parts {
+                Some(parts) => page.items.extend(parts),
+                None => page.items.push(item),
+            }
+        }
+    }
+}
+
 /// 流れから外した箱を置くときに使う、ページと本文の寸法。
 struct PageBox {
     geo: PageGeometry,
@@ -6068,6 +6122,9 @@ impl RunShared {
 /// 名前で引いた画像の覚え。読めなかったことは `reads` に控える。
 struct ImageCache<'a> {
     found: HashMap<String, Option<ImageHandle>>,
+    /// 紙の版面で、画像を置くだけの SVG。組んだ後に、絵 1 枚を元の画像の並びに替える。
+    #[cfg(feature = "svg")]
+    opened: Vec<(crate::ImageId, Vec<SvgPicture>)>,
     reads: &'a std::cell::RefCell<ReadNotes>,
     shared: &'a RunShared,
 }
@@ -6076,6 +6133,8 @@ impl<'a> ImageCache<'a> {
     fn new(reads: &'a std::cell::RefCell<ReadNotes>, shared: &'a RunShared) -> Self {
         Self {
             found: HashMap::new(),
+            #[cfg(feature = "svg")]
+            opened: Vec::new(),
             reads,
             shared,
         }
@@ -9543,6 +9602,31 @@ fn chapter_segments(
                             }
                             other => other.and_then(std::result::Result::ok),
                         };
+                        #[cfg(feature = "svg")]
+                        if run.shared.paper && is_svg_markup {
+                            if let Some(handle) = &decoded {
+                                let reads = std::sync::Mutex::new(ReadNotes::default());
+                                let pictures = svg_pictures(
+                                    src.as_bytes(),
+                                    &SvgBookImages {
+                                        images: &|name| {
+                                            reads
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                                .take(book.image_bytes(name))
+                                        },
+                                        chapter_href,
+                                    },
+                                );
+                                let reads = reads
+                                    .into_inner()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                run.state.reads.borrow_mut().merge(reads);
+                                if let Some(pictures) = pictures {
+                                    image_cache.opened.push((handle.id(), pictures));
+                                }
+                            }
+                        }
                         image_cache.found.insert(cache_key.clone(), decoded);
                     }
                     let decoded = image_cache.found.get(&cache_key).cloned().flatten();
@@ -18415,6 +18499,8 @@ fn layout_chapters_inner(
         page.lines.shrink_to_fit();
     }
     pages.shrink_to_fit();
+    #[cfg(feature = "svg")]
+    open_svg_pictures(&mut pages, &image_cache.opened);
     pages
 }
 

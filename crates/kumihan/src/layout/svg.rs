@@ -626,6 +626,129 @@ impl Turned {
     }
 }
 
+/// SVG の中の画像 1 つ。`frac` は SVG の大きさに対する位置と大きさ（x・y・幅・高さ）。
+#[cfg(feature = "svg")]
+pub(super) struct SvgPicture {
+    pub(super) frac: [f32; 4],
+    /// 本の中の画像の名前。`data:` の画像は `None`。
+    pub(super) href: Option<String>,
+    /// 符号化されたままの中身。
+    pub(super) bytes: Arc<Vec<u8>>,
+}
+
+/// 画像を置くだけの SVG なら、画像ごとの位置と中身。図形・字・`clip-path`・マスク・フィルタ・
+/// 透明度・回転やゆがみがあれば `None`（絵 1 枚に描く）。
+#[cfg(feature = "svg")]
+pub(super) fn svg_pictures(
+    bytes: &[u8],
+    book_images: &SvgBookImages<'_>,
+) -> Option<Vec<SvgPicture>> {
+    fn walk(
+        group: &resvg::usvg::Group,
+        depth: usize,
+        out: &mut Vec<(resvg::usvg::Transform, resvg::usvg::Size, Arc<Vec<u8>>)>,
+    ) -> Option<()> {
+        use resvg::usvg::{BlendMode, ImageKind, Node};
+        let plain = group.clip_path().is_none()
+            && group.mask().is_none()
+            && group.filters().is_empty()
+            && group.opacity().get() == 1.0
+            && group.blend_mode() == BlendMode::Normal;
+        if !plain || depth > 64 {
+            return None;
+        }
+        for child in group.children() {
+            match child {
+                Node::Group(inner) => walk(inner, depth + 1, out)?,
+                Node::Image(image) => {
+                    let (ImageKind::JPEG(data)
+                    | ImageKind::PNG(data)
+                    | ImageKind::GIF(data)
+                    | ImageKind::WEBP(data)) = image.kind()
+                    else {
+                        return None;
+                    };
+                    let t = image.abs_transform();
+                    if !image.is_visible()
+                        || t.kx != 0.0
+                        || t.ky != 0.0
+                        || t.sx <= 0.0
+                        || t.sy <= 0.0
+                    {
+                        return None;
+                    }
+                    out.push((t, image.size(), Arc::clone(data)));
+                }
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+
+    if bytes.len() > MAX_SVG_BYTES || svg_has_text(bytes) {
+        return None;
+    }
+    // 引いた画像の名前と中身を控え、木の中の画像を中身で照らして名前を付ける。
+    let taken = std::sync::Mutex::new(Vec::<(String, Arc<[u8]>)>::new());
+    let take = |name: &str| {
+        let bytes = (book_images.images)(name)?;
+        let mut taken = taken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SVG を開く本体と同じく、同じ名前は 1 度、16 個まで控える。
+        if taken.len() < MAX_SVG_BOOK_IMAGES && !taken.iter().any(|(n, _)| n == name) {
+            taken.push((name.to_string(), Arc::clone(&bytes)));
+        }
+        Some(bytes)
+    };
+    let recording = SvgBookImages {
+        images: &take,
+        chapter_href: book_images.chapter_href,
+    };
+    let turned = Turned::new(Vec::new(), true);
+    let document = super::svg_expand::read(bytes).ok()?;
+    let (tree, ..) = parse_svg(&document, None, Some(&recording), true, &turned)?;
+    let mut found = Vec::new();
+    walk(tree.root(), 0, &mut found)?;
+    let taken = taken
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let turned = turned.into_list();
+    // 向きを直した画像を照らす指紋は、控えの 1 つにつき 1 度だけ求める。
+    let ids: Vec<ImageId> = if turned.is_empty() {
+        Vec::new()
+    } else {
+        taken.iter().map(|(_, b)| ImageId::of_bytes(b)).collect()
+    };
+    let canvas = tree.size();
+    let pictures: Vec<SvgPicture> = found
+        .into_iter()
+        .map(|(t, size, data)| {
+            // 向きを直した画像は PNG になっているので、元の中身の指紋で照らす。
+            let original = turned
+                .iter()
+                .find(|(_, png)| Arc::ptr_eq(png, &data))
+                .map(|(id, _)| *id);
+            let href = match original {
+                Some(id) => ids.iter().position(|&of| of == id).map(|i| &taken[i]),
+                None => taken.iter().find(|(_, bytes)| bytes[..] == data[..]),
+            }
+            .map(|(name, _)| name.clone());
+            SvgPicture {
+                frac: [
+                    t.tx / canvas.width(),
+                    t.ty / canvas.height(),
+                    t.sx * size.width() / canvas.width(),
+                    t.sy * size.height() / canvas.height(),
+                ],
+                href,
+                bytes: data,
+            }
+        })
+        .collect();
+    (!pictures.is_empty()).then_some(pictures)
+}
+
 /// SVG を usvg の木にする。2 つ目の値は、`<image>` が引いて受け取れた画像の数、3 つ目は、
 /// 引けたのに形式かヘッダーが理由で受け取らなかった画像があるか、4 つ目は、受け取らなかった
 /// 画像のうち名前で指されたもの。

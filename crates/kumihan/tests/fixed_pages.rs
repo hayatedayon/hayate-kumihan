@@ -405,6 +405,35 @@ fn lines_without_a_line_height_are_not_spread_out() {
     assert!((step - 48.0).abs() < 0.1, "{step}");
 }
 
+/// 画像を並べるだけの SVG は、絵 1 枚に描かずに、元の画像をそれぞれの位置に置く。
+#[test]
+fn an_svg_of_images_keeps_the_original_images() {
+    let body = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 800 1200" width="800" height="1200"><image width="800" height="600" xlink:href="q.png"/><g transform="translate(0,600)"><image width="800" height="600" xlink:href="q.png"/></g></svg>"#;
+    let layout = typeset("<style>body{margin:0}</style>", body);
+    let placed: Vec<_> = layout
+        .page
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::Image(i) => Some((i.rect(), i.href(), i.image().width())),
+            _ => None,
+        })
+        .collect();
+    let half = |y| Rect {
+        x: 0.0,
+        y,
+        width: 800.0,
+        height: 600.0,
+    };
+    assert_eq!(
+        placed,
+        [
+            (half(0.0), Some("q.png"), 800),
+            (half(600.0), Some("q.png"), 800)
+        ]
+    );
+}
+
 /// 紙を超えた流れは作らないので、大量の画像の後ろに flex や段組があっても終わる。
 #[test]
 fn flow_past_the_paper_is_not_built() {
@@ -556,6 +585,59 @@ fn a_typeset_page_does_not_change_how_the_chapter_flows() {
             .collect::<Vec<_>>()
     };
     assert_eq!(flow(true), flow(false));
+}
+
+/// 画像の縦横比がページと違うときは、比を保って中央に置く。比が同じ画像は紙いっぱいのまま。
+#[test]
+fn an_image_only_page_keeps_the_aspect_ratio_of_the_image() {
+    let svg = |attr: &str, href: &str| {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 800 1200" {attr}><image width="800" height="1200" {attr} xlink:href="{href}"/></svg>"#
+        )
+    };
+    let centered = Rect {
+        x: 0.0,
+        y: 300.0,
+        width: PAGE_W,
+        height: 600.0,
+    };
+    for (name, body, expected) in [
+        ("same ratio", r#"<img src="p.png"/>"#.to_string(), WHOLE),
+        ("img", r#"<img src="q.png"/>"#.to_string(), centered),
+        (
+            "one side",
+            r#"<img src="q.png" style="width:100%"/>"#.to_string(),
+            centered,
+        ),
+        (
+            "both sides",
+            r#"<img src="q.png" style="width:100%;height:100%"/>"#.to_string(),
+            WHOLE,
+        ),
+        (
+            "both attributes",
+            r#"<img src="q.png" width="800" height="1200"/>"#.to_string(),
+            WHOLE,
+        ),
+        (
+            "contain",
+            r#"<img src="q.png" style="width:100%;height:100%;object-fit:contain"/>"#.to_string(),
+            centered,
+        ),
+        (
+            "none elsewhere",
+            format!(r#"<!-- preserveAspectRatio="none" -->{}"#, svg("", "q.png")),
+            centered,
+        ),
+        ("svg", svg("", "q.png"), centered),
+        (
+            "svg none",
+            svg(r#"preserveAspectRatio="none""#, "q.png"),
+            WHOLE,
+        ),
+    ] {
+        assert_eq!(images(&typeset("", &body)), [expected], "{name}");
+    }
 }
 
 /// `body` の余白を書かない本は、ブラウザーの既定（`body` は 8px、`p` は上下 1em）で置く。

@@ -141,6 +141,56 @@ fn local_image_reference(e: &quick_xml::events::BytesStart<'_>) -> Option<String
     local.then_some(reference)
 }
 
+/// ページの最初の画像の要素と、大きさの決め方。
+pub(crate) enum PageImageElement {
+    /// SVG の `image`。`stretched` は、その `svg` か `image` が `preserveAspectRatio="none"`。
+    Svg { stretched: bool },
+    /// `img`。`width`・`height` は属性があるか。
+    Img { width: bool, height: bool },
+}
+
+/// 最初の `img` か SVG の `image`。
+pub(crate) fn page_image_element(xhtml: &str) -> Option<PageImageElement> {
+    use quick_xml::events::Event;
+
+    let none = |e: &quick_xml::events::BytesStart<'_>| {
+        attr(e, "preserveAspectRatio").is_some_and(|v| v.trim() == "none")
+    };
+    let mut reader = quick_xml::Reader::from_str(xhtml);
+    reader.config_mut().check_end_names = false;
+    // 開いている `svg` が引き伸ばすか。
+    let mut stretched: Vec<bool> = Vec::new();
+    loop {
+        let (e, empty) = match reader.read_event() {
+            Ok(Event::Start(e)) => (e, false),
+            Ok(Event::Empty(e)) => (e, true),
+            Ok(Event::End(e)) => {
+                if e.name().as_ref() == "svg" {
+                    stretched.pop();
+                }
+                continue;
+            }
+            Ok(Event::Eof) | Err(_) => return None,
+            _ => continue,
+        };
+        if local_image_reference(&e).is_some() {
+            return Some(if e.name().as_ref() == "img" {
+                PageImageElement::Img {
+                    width: attr(&e, "width").is_some(),
+                    height: attr(&e, "height").is_some(),
+                }
+            } else {
+                PageImageElement::Svg {
+                    stretched: none(&e) || stretched.last() == Some(&true),
+                }
+            });
+        }
+        if e.name().as_ref() == "svg" && !empty {
+            stretched.push(none(&e));
+        }
+    }
+}
+
 /// First image reference (`<img src>` / SVG `<image href>`) in a
 /// page document, resolved against the page href. External and
 /// data: references are skipped.
