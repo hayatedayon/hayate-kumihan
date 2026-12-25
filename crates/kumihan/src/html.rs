@@ -129,7 +129,7 @@ pub(crate) const MAX_ANCHORS: usize = 10_000;
 /// under the name the chapter uses. A picture named by a URL is left where it
 /// is and is not warned about.
 #[allow(dead_code)] // 形式の feature がどれも無いと、呼ぶ所が無い
-pub(crate) fn warn_pictures_not_in_book(book: &mut crate::book::Book) {
+pub(crate) fn warn_pictures_not_in_book(book: &mut crate::book::BookParts) {
     use crate::BookWarningKind::ResourceMissing;
     let mut warnings = crate::book::Warnings(std::mem::take(&mut book.warnings));
     for chapter in &book.chapters {

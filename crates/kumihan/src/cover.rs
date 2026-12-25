@@ -125,7 +125,8 @@ pub fn image_thumbnail_png(bytes: &[u8], max_width: u32, max_height: u32) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::book::{Chapter, Cover, FixedLayoutImage, FixedLayoutPage, Metadata};
+    use crate::book::{BookParts, ChapterPart};
+    use crate::book::{Cover, FixedLayoutImage, FixedLayoutPage, Metadata};
 
     /// 2x2 red PNG generated in-test.
     fn red_png() -> Vec<u8> {
@@ -137,20 +138,20 @@ mod tests {
     }
 
     fn book_with_cover() -> Book {
-        let mut book = Book {
+        let mut book = BookParts {
             title: "自前の本".to_string(),
             metadata: Metadata::default(),
-            chapters: vec![Chapter {
+            chapters: vec![ChapterPart {
                 href: "c1.xhtml".to_string(),
                 xhtml: "<html><body><p>朝が来た。</p></body></html>".to_string(),
                 linear: true,
-                ..Chapter::default()
+                ..ChapterPart::default()
             }],
-            ..Book::default()
+            ..BookParts::default()
         };
         book.insert_image("cover.png".to_string(), red_png());
         book.cover = Some(Cover::new("cover.png", "image/png"));
-        book
+        book.into_book()
     }
 
     #[test]
@@ -163,14 +164,14 @@ mod tests {
         assert_eq!(cover.height, Some(2));
         let thumb = cover_thumbnail_png(&book, 1, 1).unwrap();
         assert!(thumb.starts_with(b"\x89PNG"));
-        let without = Book::default();
+        let without = BookParts::default().into_book();
         assert!(cover_image(&without).is_none());
         assert!(cover_thumbnail_png(&without, 1, 1).is_none());
     }
 
     #[test]
     fn a_fixed_layout_page_has_a_thumbnail() {
-        let mut comic_book = Book {
+        let mut comic_book = BookParts {
             title: "漫画".to_string(),
             fixed_layout: true,
             fixed_layout_pages: vec![FixedLayoutPage {
@@ -189,9 +190,10 @@ mod tests {
                 }),
                 page_spread: None,
             }],
-            ..Book::default()
+            ..BookParts::default()
         };
         comic_book.insert_image("p1.png".to_string(), red_png());
+        let comic_book = comic_book.into_book();
         let page_thumb = page_thumbnail_png(&comic_book, 0, 1, 1).unwrap();
         assert!(page_thumb.starts_with(b"\x89PNG"));
         assert!(page_thumbnail_png(&comic_book, 1, 1, 1).is_none());

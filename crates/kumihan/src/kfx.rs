@@ -38,8 +38,9 @@
 //! symbols from different fragments are never conflated.
 
 use crate::book::Warnings;
+use crate::book::{BookParts, ChapterPart};
 use crate::book::{
-    Book, BookWarningKind, Chapter, Cover, Error, FixedLayoutImage, FixedLayoutPage, Metadata,
+    BookWarningKind, Chapter, Cover, Error, FixedLayoutImage, FixedLayoutPage, Metadata,
     PageProgressionDirection, PageSpreadSide, PublicationRendition, Rendition, Result, TocEntry,
     MAX_TOC_ENTRIES,
 };
@@ -1264,11 +1265,11 @@ fn length_em(value: &Ion) -> Option<f64> {
 }
 
 /// Open a KFX file from disk.
-pub(crate) fn open_kfx(path: &Path) -> Result<Book> {
+pub(crate) fn open_kfx(path: &Path) -> Result<BookParts> {
     crate::book::guard(|| open_kfx_unguarded(path))
 }
 
-fn open_kfx_unguarded(path: &Path) -> Result<Book> {
+fn open_kfx_unguarded(path: &Path) -> Result<BookParts> {
     let mut file = std::fs::File::open(path)?;
     // 長さは、開いたファイルから取る（開く前に取ると、差し替えられたファイルの長さになりうる）。
     let file_len = file.metadata()?.len();
@@ -1296,23 +1297,23 @@ fn open_kfx_unguarded(path: &Path) -> Result<Book> {
 
 /// Print Replica に埋め込まれた PDF を、PDF の読み手で本にする。読み手が無い構成（feature `pdf` が無効）では `Unsupported` で断る。
 #[cfg(feature = "pdf")]
-fn print_replica_pdf(pdf: &[u8]) -> Result<Book> {
+fn print_replica_pdf(pdf: &[u8]) -> Result<BookParts> {
     crate::formats::parse_pdf_book(pdf, Path::new("print-replica.pdf"))
 }
 
 #[cfg(not(feature = "pdf"))]
-fn print_replica_pdf(_pdf: &[u8]) -> Result<Book> {
+fn print_replica_pdf(_pdf: &[u8]) -> Result<BookParts> {
     Err(Error::unsupported("pdf (feature `pdf` is disabled)"))
 }
 
 /// Parse DRM-free KFX bytes (a CONT container, or a
 /// KFX-ZIP wrapping one or more CONT fragments) into a
 /// [`Book`].
-pub(crate) fn parse_kfx_book(bytes: &[u8]) -> Result<Book> {
+pub(crate) fn parse_kfx_book(bytes: &[u8]) -> Result<BookParts> {
     crate::book::guard(|| parse_kfx_book_unguarded(bytes))
 }
 
-fn parse_kfx_book_unguarded(bytes: &[u8]) -> Result<Book> {
+fn parse_kfx_book_unguarded(bytes: &[u8]) -> Result<BookParts> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(Error::limit_exceeded("kfx file size"));
     }
@@ -1336,7 +1337,7 @@ fn parse_kfx_book_unguarded(bytes: &[u8]) -> Result<Book> {
 }
 
 /// CONT の本を読む。ファイルでもメモリでも、ここから先は同じ。
-fn parse_kfx_source(source: &dyn Source) -> Result<Book> {
+fn parse_kfx_source(source: &dyn Source) -> Result<BookParts> {
     if source.len() as u64 > MAX_FILE_BYTES {
         return Err(Error::limit_exceeded("kfx file size"));
     }
@@ -1927,8 +1928,8 @@ fn build_book(
     source: &dyn Source,
     entities: &[Entity<'_>],
     symbols: &HashMap<u64, String>,
-) -> Result<Book> {
-    let mut book = Book::default();
+) -> Result<BookParts> {
+    let mut book = BookParts::default();
     let mut facts = KfxFacts::default();
 
     // Content entities: name symbol -> text strings.
@@ -2273,7 +2274,7 @@ fn build_book(
         }
         total_text = render.text_bytes;
         shown_images.extend(render.images.into_iter().map(|key| (chapter_index, key)));
-        book.chapters.push(Chapter {
+        book.chapters.push(ChapterPart {
             href: format!("{KFX_DIR}/{file}"),
             xhtml: format!(
                 "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>{}</title></head><body>{body}</body></html>",
@@ -3180,11 +3181,13 @@ impl ChapterRender<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::book::Book;
+    use crate::book::{BookParts, ChapterPart};
 
     /// The parser under test, for every book these tests make: what
     /// `open_info` says of it is also what opening it says.
     fn parse_kfx_book(bytes: &[u8]) -> Result<Book> {
-        let opened = super::parse_kfx_book(bytes);
+        let opened = super::parse_kfx_book(bytes).map(crate::book::BookParts::into_book);
         let info = crate::open_info_reader(std::io::Cursor::new(bytes), crate::Format::Kfx);
         match &opened {
             Ok(_) => {
@@ -3699,9 +3702,9 @@ mod tests {
         assert!(!book.css.contains("Georgia") && !book.css.contains(".kfx-s857"));
 
         // EPUB の CSS で同じに書いた本。
-        let epub_like = Book {
+        let epub_like = BookParts {
             title: "t".to_string(),
-            chapters: vec![Chapter {
+            chapters: vec![ChapterPart {
                 href: "c.xhtml".to_string(),
                 xhtml: "<html><body><p class=\"k\">XQZW</p>\
                         <p>plain <span class=\"m\">mm</span> plain</p>\
@@ -3712,7 +3715,8 @@ mod tests {
             }],
             css: ".k{font-family:monospace;font-size:0.8em}.m{font-family:monospace}".to_string(),
             ..Default::default()
-        };
+        }
+        .into_book();
 
         let glyphs = |book: Book| {
             let mut engine = Engine::builder()
@@ -3787,7 +3791,7 @@ mod tests {
         let open_file = |name: &str, bytes: &[u8]| {
             let path = dir.0.join(name);
             std::fs::write(&path, bytes).unwrap();
-            open_kfx(&path)
+            open_kfx(&path).map(crate::book::BookParts::into_book)
         };
         for (name, bytes) in [
             ("text.kfx", fixture(false)),
@@ -3867,7 +3871,9 @@ mod tests {
         let dir = TempDir::new("kumihan-kfx-overlap");
         let path = dir.0.join("overlap.kfx");
         std::fs::write(&path, &bytes).unwrap();
-        assert!(refused(open_kfx(&path)));
+        assert!(refused(
+            open_kfx(&path).map(crate::book::BookParts::into_book)
+        ));
         // 重ならない本は、これまでどおり開く。
         assert!(parse_kfx_book(&fixture(false)).is_ok());
     }
@@ -5983,7 +5989,7 @@ mod tests {
         let dir = TempDir::new("kumihan-kfx-pdf");
         let path = dir.0.join("replica.kfx");
         std::fs::write(&path, &bytes).unwrap();
-        let from_file = open_kfx(&path).unwrap();
+        let from_file = open_kfx(&path).unwrap().into_book();
         for book in [&from_bytes, &from_file] {
             assert!(book.fixed_layout);
             assert_eq!(book.title, "複製本");

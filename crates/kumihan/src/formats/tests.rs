@@ -452,6 +452,7 @@ fn lightweight_markup_books() {
 }
 
 use super::*;
+use crate::book::{BookParts, ChapterPart};
 
 #[test]
 fn open_bytes_reads_each_format_from_memory() {
@@ -574,8 +575,9 @@ fn rules_and_text(book: &Book) -> (usize, String) {
 #[test]
 fn markdown_thematic_breaks_are_rules_that_add_no_characters() {
     for rule in ["---", "***", "___"] {
-        let book =
-            parse_markdown_book(&format!("前の段落\n\n{rule}\n\n後の段落\n"), "hint").unwrap();
+        let book = parse_markdown_book(&format!("前の段落\n\n{rule}\n\n後の段落\n"), "hint")
+            .unwrap()
+            .into_book();
         let xhtml = &book.chapters[0].xhtml;
         assert!(xhtml.contains("<hr/>"), "{rule}: {xhtml}");
         assert_eq!(
@@ -593,15 +595,16 @@ fn pml_rule_commands_are_rules_that_add_no_characters() {
     for command in ["\\p", "\\w=\"50%\""] {
         let html = pml_body_html(&format!("前の段落\n\n{command}\n後の段落\n"));
         assert!(html.contains("<hr/>"), "{command}: {html}");
-        let book = Book {
-            chapters: vec![Chapter {
+        let book = BookParts {
+            chapters: vec![ChapterPart {
                 href: "c.xhtml".to_string(),
                 xhtml: format!("<html><body>{html}</body></html>"),
                 linear: true,
                 ..Default::default()
             }],
             ..Default::default()
-        };
+        }
+        .into_book();
         assert_eq!(
             crate::book::chapter_plain_text(&book.chapters[0]),
             "前の段落\n後の段落",
@@ -1280,7 +1283,7 @@ fn open_bytes_builds_the_same_book_as_the_parsers() {
         let by_bytes = crate::open_bytes(text.as_bytes(), Format::Aozora).unwrap();
         same(
             &by_bytes,
-            &parse_aozora_text(&text, None).unwrap(),
+            &parse_aozora_text(&text, None).unwrap().into_book(),
             "aozora",
         );
     }
@@ -1290,7 +1293,7 @@ fn open_bytes_builds_the_same_book_as_the_parsers() {
         let by_bytes = crate::open_bytes(text.as_bytes(), Format::Html).unwrap();
         same(
             &by_bytes,
-            &parse_html_book(&text, NO_TITLE).unwrap(),
+            &parse_html_book(&text, NO_TITLE).unwrap().into_book(),
             "html",
         );
     }
@@ -1300,13 +1303,15 @@ fn open_bytes_builds_the_same_book_as_the_parsers() {
         let by_bytes = crate::open_bytes(text.as_bytes(), Format::Markdown).unwrap();
         same(
             &by_bytes,
-            &parse_markdown_book(&text, NO_TITLE).unwrap(),
+            &parse_markdown_book(&text, NO_TITLE).unwrap().into_book(),
             "markdown",
         );
         let by_bytes = crate::open_bytes(text.as_bytes(), Format::Rst).unwrap();
         same(
             &by_bytes,
-            &parse_markup_book(&text, NO_TITLE, MarkupKind::RestructuredText).unwrap(),
+            &parse_markup_book(&text, NO_TITLE, MarkupKind::RestructuredText)
+                .unwrap()
+                .into_book(),
             "rst",
         );
     }
@@ -1314,13 +1319,21 @@ fn open_bytes_builds_the_same_book_as_the_parsers() {
     {
         let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><FictionBook xmlns=\"http://www.gribuser.ru/xml/fictionbook/2.0\"><description><title-info><book-title>題</book-title></title-info></description><body><section><p>本文です。</p></section></body></FictionBook>";
         let by_bytes = crate::open_bytes(xml.as_bytes(), Format::Fb2).unwrap();
-        same(&by_bytes, &parse_fb2_book(xml, NO_TITLE).unwrap(), "fb2");
+        same(
+            &by_bytes,
+            &parse_fb2_book(xml, NO_TITLE).unwrap().into_book(),
+            "fb2",
+        );
     }
     #[cfg(feature = "mobi")]
     {
         let mobi = include_bytes!("../../tests/fixtures/sample.mobi");
         let by_bytes = crate::open_bytes(mobi, Format::Mobi).unwrap();
-        same(&by_bytes, &parse_mobi_book(mobi, NO_TITLE).unwrap(), "mobi");
+        same(
+            &by_bytes,
+            &parse_mobi_book(mobi, NO_TITLE).unwrap().into_book(),
+            "mobi",
+        );
     }
 }
 

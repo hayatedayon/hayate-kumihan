@@ -22,6 +22,7 @@
 //! empty-password (permissions-only) encryption opens, and a
 //! PDF that needs a real password is rejected. No DRM removal.
 
+use crate::book::{BookParts, ChapterPart};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -29,7 +30,7 @@ use lopdf::{Dictionary, Document, Object, ObjectId};
 
 use crate::book::Warnings;
 use crate::book::{
-    Book, BookWarningKind, Chapter, Cover, Error, FixedLayoutImage, FixedLayoutPage, Metadata,
+    BookWarningKind, Cover, Error, FixedLayoutImage, FixedLayoutPage, Metadata,
     PublicationRendition, Rendition, Result, TocEntry,
 };
 use crate::location::CharOffset;
@@ -59,11 +60,11 @@ const MAX_PATTERN_INVOCATIONS: usize = 256;
 const MAX_COORDINATE: f64 = 1_000_000.0;
 
 /// Open a PDF file as a book.
-pub(crate) fn open_pdf(path: &Path) -> Result<Book> {
+pub(crate) fn open_pdf(path: &Path) -> Result<BookParts> {
     crate::book::guard(|| open_pdf_unguarded(path))
 }
 
-fn open_pdf_unguarded(path: &Path) -> Result<Book> {
+fn open_pdf_unguarded(path: &Path) -> Result<BookParts> {
     let meta = std::fs::metadata(path)?;
     if meta.len() > MAX_PDF_BYTES {
         return Err(Error::limit_exceeded("pdf file bytes"));
@@ -3050,11 +3051,11 @@ fn outline_toc(doc: &Document, page_index: &HashMap<ObjectId, usize>) -> Vec<Toc
 }
 
 /// Convert a PDF held in memory into a [`Book`]. `path` names the file for error messages and the title.
-pub(crate) fn parse_pdf_book(bytes: &[u8], path: &Path) -> Result<Book> {
+pub(crate) fn parse_pdf_book(bytes: &[u8], path: &Path) -> Result<BookParts> {
     crate::book::guard(|| parse_pdf_book_unguarded(bytes, path))
 }
 
-fn parse_pdf_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
+fn parse_pdf_book_unguarded(bytes: &[u8], path: &Path) -> Result<BookParts> {
     if !bytes.starts_with(b"%PDF-") {
         return Err(Error::unsupported("not a pdf"));
     }
@@ -3267,7 +3268,7 @@ fn parse_pdf_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
             index + 1,
             body
         );
-        chapters.push(Chapter {
+        chapters.push(ChapterPart {
             href: format!("page{:04}.xhtml", index + 1),
             xhtml,
             linear: true,
@@ -3285,7 +3286,7 @@ fn parse_pdf_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
             .as_ref()
             .map(|image| Cover::new(image.href.clone(), image.media_type.clone()))
     });
-    Ok(Book {
+    Ok(BookParts {
         warnings: warnings.0,
         title,
         chapters,
@@ -3311,7 +3312,7 @@ fn parse_pdf_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
             selected: true,
             ..PublicationRendition::default()
         }],
-        ..Book::default()
+        ..BookParts::default()
     })
 }
 
@@ -3503,7 +3504,9 @@ mod tests {
             image("/Width 100000 /Height 100000"),
         ];
         let bytes = assemble(&objects, "/Root 1 0 R");
-        let book = parse_pdf_book(&bytes, Path::new("a.pdf")).unwrap();
+        let book = parse_pdf_book(&bytes, Path::new("a.pdf"))
+            .unwrap()
+            .into_book();
         let told: Vec<_> = book
             .warnings()
             .iter()
@@ -3549,7 +3552,9 @@ mod tests {
 
     #[test]
     fn pdf_vector_paths_become_page_svg() {
-        let book = parse_pdf_book(&vector_pdf(), Path::new("v.pdf")).unwrap();
+        let book = parse_pdf_book(&vector_pdf(), Path::new("v.pdf"))
+            .unwrap()
+            .into_book();
         assert!(book.chapters[0].xhtml.contains("Vector Page"));
         assert!(book.chapters[0]
             .xhtml
@@ -3930,7 +3935,9 @@ mod tests {
                 .collect::<String>(),
             "d41d8cd98f00b204e9800998ecf8427e"
         );
-        let book = parse_pdf_book(&encrypted_pdf(b""), Path::new("enc.pdf")).unwrap();
+        let book = parse_pdf_book(&encrypted_pdf(b""), Path::new("enc.pdf"))
+            .unwrap()
+            .into_book();
         assert_eq!(book.title, "Empty Password PDF");
         assert!(book.chapters[0].xhtml.contains("Encrypted Hello"));
         // Vector drawing survives decryption too.

@@ -848,9 +848,10 @@ fn push_escaped(out: &mut String, chars: impl Iterator<Item = char>) {
 mod tests {
     use super::*;
     use crate::book::Chapter;
+    use crate::book::{BookParts, ChapterPart};
 
     fn chapter(href: &str, xhtml: &str, linear: bool) -> Chapter {
-        Chapter {
+        ChapterPart {
             href: href.to_string(),
             xhtml: xhtml.to_string(),
             linear,
@@ -859,10 +860,11 @@ mod tests {
     }
 
     fn book_of(xhtml: &str) -> Book {
-        Book {
+        BookParts {
             chapters: vec![chapter("OEBPS/chap1.xhtml", xhtml, true)],
             ..Default::default()
         }
+        .into_book()
     }
 
     fn texts(segments: &[SpeechSegment]) -> Vec<&str> {
@@ -1815,18 +1817,22 @@ mod tests {
     fn a_book_gives_at_most_the_limit_over_its_chapters_and_stops_at_the_first_cut() {
         let n = MAX_SENTENCES_PER_CHAPTER;
         let chapters = MAX_SENTENCES_PER_BOOK / n;
-        let mut book = Book::default();
+        let mut book = BookParts::default();
         for i in 0..chapters {
             book.chapters
                 .push(chapter(&format!("c{i}.xhtml"), &many_sentences(n), true));
         }
         let options = SsmlOptions::default();
+        let mut longer = book.clone();
+        let book = book.into_book();
         let whole = book_ssml(&book, &options);
         assert_eq!(whole.marks.len(), MAX_SENTENCES_PER_BOOK);
         assert!(!whole.truncated);
         // One more chapter with a sentence is past the limit.
-        book.chapters
+        longer
+            .chapters
             .push(chapter("last.xhtml", "<p>あ。い。</p>", true));
+        let book = longer.into_book();
         let cut = book_ssml(&book, &options);
         assert_eq!(cut.marks.len(), MAX_SENTENCES_PER_BOOK);
         assert!(cut.truncated);

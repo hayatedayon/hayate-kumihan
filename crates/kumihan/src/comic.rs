@@ -1,6 +1,7 @@
 //! Comic archives: CBZ (zip), CB7 (7z) and CBT (tar) into a [`Book`] of
 //! fixed-layout image pages.
 
+use crate::book::BookParts;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
@@ -193,7 +194,7 @@ pub(crate) fn comic_book(
     mut entries: Vec<(String, Vec<u8>)>,
     comic_info: Option<String>,
     warnings: Warnings,
-) -> Result<Book> {
+) -> Result<BookParts> {
     entries.retain(|(name, _)| is_cbz_image(name));
     if entries.is_empty() {
         return Err(Error::missing("comic pages"));
@@ -251,7 +252,7 @@ pub(crate) fn comic_book(
             .as_ref()
             .map(|image| Cover::new(image.href.clone(), image.media_type.clone()))
     });
-    Ok(Book {
+    Ok(BookParts {
         title,
         vertical,
         page_progression: if vertical {
@@ -276,7 +277,7 @@ pub(crate) fn comic_book(
         }),
         renditions: vec![comic_rendition(media_type)],
         warnings: warnings.0,
-        ..Book::default()
+        ..BookParts::default()
     })
 }
 
@@ -290,7 +291,7 @@ pub(crate) fn comic_entry_wanted(name: &str) -> bool {
 /// pre-paginated EPUB. The same entry/size caps as EPUB apply.
 /// `ComicInfo.xml`, when present, supplies title and reading
 /// direction; the first page is the cover.
-pub(crate) fn open_cbz(path: &Path, max_image_bytes: usize) -> Result<Book> {
+pub(crate) fn open_cbz(path: &Path, max_image_bytes: usize) -> Result<BookParts> {
     crate::cancel::watched(std::fs::File::open(path)?, |file| {
         open_cbz_reader(file, path, max_image_bytes)
     })
@@ -302,7 +303,7 @@ pub(crate) fn open_cbz_reader<R: std::io::Read + std::io::Seek>(
     source: R,
     path: &Path,
     max_image_bytes: usize,
-) -> Result<Book> {
+) -> Result<BookParts> {
     let mut zip = zip::ZipArchive::new(source).map_err(Error::zip)?;
     if zip.len() > MAX_ZIP_ENTRIES {
         return Err(Error::limit_exceeded("zip entry count"));
@@ -370,7 +371,7 @@ pub(crate) fn open_cbz_reader<R: std::io::Read + std::io::Seek>(
 /// as CBZ. Declared entry sizes are not trusted: each entry is
 /// read through a bounded reader and the running total is
 /// capped. Encrypted archives error out (no password support).
-pub(crate) fn open_cb7(path: &Path) -> Result<Book> {
+pub(crate) fn open_cb7(path: &Path) -> Result<BookParts> {
     #[cfg(feature = "cb7")]
     {
         crate::cancel::watched(std::fs::File::open(path)?, |file| {
@@ -389,7 +390,7 @@ pub(crate) fn open_cb7(path: &Path) -> Result<Book> {
 pub(crate) fn open_cb7_reader<R: std::io::Read + std::io::Seek>(
     _source: R,
     _path: &Path,
-) -> Result<Book> {
+) -> Result<BookParts> {
     Err(Error::unsupported("cb7 (feature `cb7` is disabled)"))
 }
 
@@ -397,7 +398,7 @@ pub(crate) fn open_cb7_reader<R: std::io::Read + std::io::Seek>(
 pub(crate) fn open_cb7_reader<R: std::io::Read + std::io::Seek>(
     source: R,
     path: &Path,
-) -> Result<Book> {
+) -> Result<BookParts> {
     use std::io::Read as _;
     // 辞書（LZMA2）・モデル（PPMd）の確保量を、ヘッダーが申告した値のまま
     // 受けると 4 GiB ほどを確保しようとする。上限を渡して、確保の前に断る。
@@ -484,11 +485,11 @@ pub(crate) fn open_cb7_reader<R: std::io::Read + std::io::Seek>(
 /// checksums are verified and every size is capped before use.
 pub(crate) const MAX_CBT_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 
-pub(crate) fn open_cbt(path: &Path) -> Result<Book> {
+pub(crate) fn open_cbt(path: &Path) -> Result<BookParts> {
     crate::book::guard(|| open_cbt_unguarded(path))
 }
 
-pub(crate) fn open_cbt_unguarded(path: &Path) -> Result<Book> {
+pub(crate) fn open_cbt_unguarded(path: &Path) -> Result<BookParts> {
     let meta = std::fs::metadata(path)?;
     if meta.len() > MAX_CBT_FILE_BYTES {
         return Err(Error::limit_exceeded("cbt file size"));
@@ -501,11 +502,11 @@ pub(crate) fn open_cbt_unguarded(path: &Path) -> Result<Book> {
 }
 
 /// Convert a tar archive of images (`.cbt`) held in memory into a [`Book`]. `path` names the file for error messages and the title.
-pub(crate) fn parse_cbt_book(bytes: &[u8], path: &Path) -> Result<Book> {
+pub(crate) fn parse_cbt_book(bytes: &[u8], path: &Path) -> Result<BookParts> {
     crate::book::guard(|| parse_cbt_book_unguarded(bytes, path))
 }
 
-pub(crate) fn parse_cbt_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book> {
+pub(crate) fn parse_cbt_book_unguarded(bytes: &[u8], path: &Path) -> Result<BookParts> {
     const MAX_TAR_BYTES: usize = 1024 * 1024 * 1024;
     let owned;
     let data: &[u8] = if bytes.starts_with(&[0x1f, 0x8b]) {

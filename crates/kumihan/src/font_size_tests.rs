@@ -1,5 +1,6 @@
 //! 設定の字の大きさ（CSS の `medium`）に、本が絶対の長さで書いた字の大きさが比例することのテスト。
 
+use crate::book::{BookParts, ChapterPart};
 use crate::css::{ComputedStyle, ResolveContext, StyleSheet};
 use crate::html::ElemRef;
 
@@ -245,13 +246,13 @@ fn smaller_and_larger_follow_the_parent() {
 /// 固定レイアウトの文字のページは、設定の字の大きさにかかわらず、宣言の大きさの中の 16px を基準に組む。
 #[test]
 fn fixed_layout_text_is_typeset_at_medium_of_the_declared_page() {
-    use crate::book::{Book, Chapter, FixedLayoutPage};
+    use crate::book::FixedLayoutPage;
     use crate::display::DisplayItem;
     use crate::{Engine, LayoutSettings};
     let cell = |f: f32| {
-        let book = Book {
+        let book = BookParts {
             fixed_layout: true,
-            chapters: vec![Chapter {
+            chapters: vec![ChapterPart {
                 href: "OEBPS/c.xhtml".to_string(),
                 xhtml: "<html><body><p>固定の本文です。</p></body></html>".to_string(),
                 linear: true,
@@ -269,7 +270,8 @@ fn fixed_layout_text_is_typeset_at_medium_of_the_declared_page() {
                 page_spread: None,
             }],
             ..Default::default()
-        };
+        }
+        .into_book();
         let settings = LayoutSettings {
             font_size: f,
             ..LayoutSettings::default()

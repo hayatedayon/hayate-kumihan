@@ -1,14 +1,14 @@
 //! 箱の飾りの無い段落にも、行分けの指定（`line-break`・`hanging-punctuation`・`text-align-last`・
 //! `white-space: nowrap`・`text-wrap`・`overflow-wrap`）が効くことのテスト。
 
-use crate::book::{Book, Chapter};
+use crate::book::{BookParts, ChapterPart};
 use crate::display::{DisplayItem, GlyphPlacement};
 use crate::{Engine, LayoutSettings};
 
 /// 字 21 px、本文の幅 320 px で、`あ` は 1 行に 15 字入る。
 fn glyphs(body: &str, css: &str, vertical: bool) -> Vec<GlyphPlacement> {
-    let book = Book {
-        chapters: vec![Chapter {
+    let book = BookParts {
+        chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
             xhtml: format!("<html><body>{body}</body></html>"),
             linear: true,
@@ -17,7 +17,8 @@ fn glyphs(body: &str, css: &str, vertical: bool) -> Vec<GlyphPlacement> {
         vertical,
         css: format!("p {{ text-indent: 0; margin: 0 }} {css}"),
         ..Default::default()
-    };
+    }
+    .into_book();
     let settings = LayoutSettings {
         page_width: 400.0,
         page_height: 400.0,

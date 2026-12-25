@@ -1,15 +1,15 @@
 //! 根の要素（`html`）に書いた規則が効き、`rem` が根の要素の字の大きさになることのテスト。
 
-use crate::book::{Book, Chapter};
+use crate::book::{BookParts, ChapterPart};
 use crate::display::{DisplayItem, GlyphPlacement};
 use crate::{Engine, LayoutSettings};
 
 const F: f32 = 20.0;
 
 fn glyphs_in(html_tag: &str, css: &str, body: &str) -> Vec<GlyphPlacement> {
-    let book = Book {
+    let book = BookParts {
         vertical: false,
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
             xhtml: format!("<html{html_tag}><body>{body}</body></html>"),
             linear: true,
@@ -17,7 +17,8 @@ fn glyphs_in(html_tag: &str, css: &str, body: &str) -> Vec<GlyphPlacement> {
         }],
         css: css.to_string(),
         ..Default::default()
-    };
+    }
+    .into_book();
     let settings = LayoutSettings {
         page_width: 600.0,
         page_height: 800.0,
@@ -119,8 +120,8 @@ fn html_style_attribute_applies() {
 #[test]
 fn a_fragment_without_html_or_body_still_has_a_root() {
     // `html`・`body` を書かない断片でも、`html` の規則と `rem` が効く。
-    let book = Book {
-        chapters: vec![Chapter {
+    let book = BookParts {
+        chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
             xhtml: "<p>ab</p>".to_string(),
             linear: true,
@@ -128,7 +129,8 @@ fn a_fragment_without_html_or_body_still_has_a_root() {
         }],
         css: "html { font-size: 24px } p { font-size: 1rem }".to_string(),
         ..Default::default()
-    };
+    }
+    .into_book();
     let settings = LayoutSettings {
         page_width: 600.0,
         page_height: 800.0,
@@ -170,8 +172,8 @@ fn percent_on_html_and_rem_in_a_book_compose() {
 
 #[test]
 fn text_directly_in_body_takes_the_rules_for_body() {
-    let book = Book {
-        chapters: vec![Chapter {
+    let book = crate::book::BookParts {
+        chapters: vec![crate::book::Chapter {
             href: "c.xhtml".to_string(),
             xhtml: "<html><head></head><body class=\"red\">ab<p>cd</p></body></html>".to_string(),
             linear: true,
@@ -179,7 +181,8 @@ fn text_directly_in_body_takes_the_rules_for_body() {
         }],
         css: ".red { color: #f00 }".to_string(),
         ..Default::default()
-    };
+    }
+    .into_book();
     let pages = Engine::new()
         .session(book)
         .unwrap()

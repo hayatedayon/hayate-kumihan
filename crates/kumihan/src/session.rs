@@ -5,6 +5,7 @@
 //! returns its warnings next to its result, so nothing is kept between calls
 //! for the caller to take later.
 
+use crate::book::{BookParts, ChapterPart};
 use std::sync::Arc;
 
 use crate::cache::KeyWriter;
@@ -14,9 +15,9 @@ use crate::display::Page;
 use crate::fixed_layout::{spread_page, FixedPagePlacement, FixedSpread};
 use crate::fonts::{font_key, BookFont, FontKey, FontLease, LayoutEnvironmentKey, WorkerPool};
 use crate::{
-    book, decode_woff, decode_woff2, layout, merge_scroll_pages, Book, Chapter, Engine, Error,
-    ErrorKind, FontAlias, Fonts, LayoutSettings, LayoutWarning, LayoutWarningKind, Limit, Result,
-    ScrollMode, WritingMode,
+    book, decode_woff, decode_woff2, layout, merge_scroll_pages, Book, Engine, Error, ErrorKind,
+    FontAlias, Fonts, LayoutSettings, LayoutWarning, LayoutWarningKind, Limit, Result, ScrollMode,
+    WritingMode,
 };
 
 /// The pages of a whole book or of one chapter, with the warnings of the call
@@ -145,19 +146,19 @@ impl std::fmt::Debug for BookSession {
 /// 「この章は表示できません」を載せた、1 章だけの本。文が日本語なので、言語は日本語にする。
 /// 言語を持たないと、設定の既定の言語や OS の言語（韓国語の OS なら韓国語の字体）で組まれる。
 fn unavailable_notice(book: &Book) -> Book {
-    let mut notice = Book {
+    let mut notice = BookParts {
         vertical: book.is_vertical(),
         page_progression: book.page_progression(),
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "unavailable.xhtml".to_string(),
             xhtml: "<html><body><p>この章は表示できません。</p></body></html>".to_string(),
             linear: true,
             ..Default::default()
         }],
-        ..Book::default()
+        ..BookParts::default()
     };
     notice.metadata.language = Some("ja".to_string());
-    notice
+    notice.into_book()
 }
 
 /// Worker count for whole-book layout: automatic mode caps
@@ -1424,12 +1425,13 @@ fn register_book_font(
 
 #[cfg(test)]
 mod tests {
+    use crate::book::{BookParts, ChapterPart};
     /// 表示できない章の知らせは、日本語の文なので、設定の既定の言語や OS の言語に関わらず日本語の字体で組む。
     #[test]
     fn the_unavailable_notice_is_laid_out_in_japanese() {
         use crate::font_order::{HanForm, Os};
         use crate::layout::book_language_tests::{expected_family, first_han_family};
-        let notice = unavailable_notice(&Book::default());
+        let notice = unavailable_notice(&BookParts::default().into_book());
         for os in [Os::Unix, Os::Windows, Os::Macos] {
             for (locale, default) in [
                 ("ko", Some("ko")),
@@ -1500,9 +1502,9 @@ mod tests {
 
     /// 本に字体を埋め込む。CSS の家族名は `css_family`。
     fn book_with_font(css_family: &str, font: Vec<u8>, text: &str) -> Book {
-        let mut book = Book {
+        let mut book = BookParts {
             title: "t".to_string(),
-            chapters: vec![Chapter {
+            chapters: vec![ChapterPart {
                 href: "c.xhtml".to_string(),
                 xhtml: format!("<html><body><p class=\"e\">{text}</p></body></html>"),
                 linear: true,
@@ -1519,7 +1521,7 @@ mod tests {
             ..Default::default()
         };
         book.fonts.insert("f.ttf".to_string(), Arc::new(font));
-        book
+        book.into_book()
     }
 
     /// [`book_with_font`] の字体の名前を `name` にする。読み取りの失敗は名前で仕込むので、仕込む
@@ -1544,9 +1546,9 @@ mod tests {
     }
 
     fn many_chapters(count: usize) -> Book {
-        let mut book = Book::default();
+        let mut book = BookParts::default();
         for i in 0..count {
-            book.chapters.push(Chapter {
+            book.chapters.push(ChapterPart {
                 href: format!("c{i}.xhtml"),
                 xhtml: format!(
                     "<html><body><p>{i} 番目の章の本文です。{}</p></body></html>",
@@ -1556,7 +1558,7 @@ mod tests {
                 ..Default::default()
             });
         }
-        book
+        book.into_book()
     }
 
     /// 本の字体は複製しても共有され、字体のデータベースもそのバイト列を共有する（コピーしない）。
@@ -1760,7 +1762,7 @@ mod tests {
     fn many_chapters_with_font(count: usize, family: &str, font: Vec<u8>) -> Book {
         let mut book = book_with_font(family, font, "x");
         book.chapters = (0..count)
-            .map(|i| Chapter {
+            .map(|i| ChapterPart {
                 href: format!("c{i}.xhtml"),
                 xhtml: format!(
                     "<html><body><p class=\"e\">chapter {i} {}</p></body></html>",
@@ -3388,7 +3390,7 @@ mod tests {
     #[test]
     fn the_key_of_a_session_adds_the_fonts_of_its_own_book() {
         let engine = Engine::builder().system_fonts(false).build();
-        let plain = engine.session(Book::default()).unwrap();
+        let plain = engine.session(BookParts::default().into_book()).unwrap();
         assert_eq!(
             plain.layout_environment_key(),
             engine.layout_environment_key()

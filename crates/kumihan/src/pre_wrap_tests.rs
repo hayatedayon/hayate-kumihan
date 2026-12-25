@@ -1,6 +1,6 @@
 //! `pre` の長い行が、箱の端で切れずに折り返されることのテスト。
 
-use crate::book::{Book, Chapter};
+use crate::book::{BookParts, ChapterPart};
 use crate::display::{DisplayItem, GlyphPlacement};
 use crate::{Engine, LayoutSettings};
 
@@ -9,9 +9,9 @@ fn glyphs(body: &str, css: &str) -> Vec<GlyphPlacement> {
 }
 
 fn glyphs_in(body: &str, css: &str, vertical: bool) -> Vec<GlyphPlacement> {
-    let book = Book {
+    let book = BookParts {
         vertical,
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
             xhtml: format!("<html><body>{body}</body></html>"),
             linear: true,
@@ -19,7 +19,8 @@ fn glyphs_in(body: &str, css: &str, vertical: bool) -> Vec<GlyphPlacement> {
         }],
         css: css.to_string(),
         ..Default::default()
-    };
+    }
+    .into_book();
     let settings = LayoutSettings {
         page_width: 400.0,
         page_height: 600.0,
@@ -93,15 +94,16 @@ fn a_long_pre_wrap_paragraph_of_inlines_is_laid_out_in_linear_time() {
             "<p style=\"white-space: pre-wrap\">{}</p>",
             "<b>x\t</b>y\n".repeat(n)
         );
-        let book = Book {
-            chapters: vec![Chapter {
+        let book = BookParts {
+            chapters: vec![ChapterPart {
                 href: "OEBPS/c.xhtml".to_string(),
                 xhtml: format!("<html><body>{body}</body></html>"),
                 linear: true,
                 ..Default::default()
             }],
             ..Default::default()
-        };
+        }
+        .into_book();
         let start = crate::test_scaling::Stopwatch::start();
         Engine::new()
             .session(book)

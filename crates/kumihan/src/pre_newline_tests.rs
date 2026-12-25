@@ -1,13 +1,13 @@
 //! `pre` 系の `white-space` で、本文の改行が行の区切りになることのテスト。
 
-use crate::book::{Book, Chapter};
+use crate::book::{BookParts, ChapterPart};
 use crate::display::{DisplayItem, GlyphPlacement};
 use crate::{Engine, LayoutSettings};
 
 fn glyphs_in(body: &str, css: &str, vertical: bool) -> Vec<GlyphPlacement> {
-    let book = Book {
+    let book = BookParts {
         vertical,
-        chapters: vec![Chapter {
+        chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
             xhtml: format!("<html><body>{body}</body></html>"),
             linear: true,
@@ -15,7 +15,8 @@ fn glyphs_in(body: &str, css: &str, vertical: bool) -> Vec<GlyphPlacement> {
         }],
         css: css.to_string(),
         ..Default::default()
-    };
+    }
+    .into_book();
     let settings = LayoutSettings {
         page_width: 400.0,
         page_height: 600.0,

@@ -4,23 +4,27 @@ use super::common::*;
 use super::*;
 #[cfg(feature = "web")]
 use crate::book::unread_kind;
+use crate::book::BookParts;
 
 /// Open a `.webpub` package: a zip with a Readium Web
 /// Publication Manifest (`manifest.json`) whose `readingOrder`
 /// resources are XHTML/HTML chapters inside the same zip.
 /// External (http/https) resources are never fetched; a package
 /// whose reading order is entirely external is an error.
-pub(crate) fn open_webpub(path: &Path) -> Result<Book> {
+pub(crate) fn open_webpub(path: &Path) -> Result<BookParts> {
     crate::book::guard(|| open_webpub_unguarded(path))
 }
 
-pub(crate) fn open_webpub_unguarded(path: &Path) -> Result<Book> {
+pub(crate) fn open_webpub_unguarded(path: &Path) -> Result<BookParts> {
     open_webpub_reader(std::fs::File::open(path)?, path)
 }
 
 /// [`open_webpub`] for any archive that can be read and sought. `path` only
 /// names the book when the manifest has no title.
-pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(source: R, path: &Path) -> Result<Book> {
+pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(
+    source: R,
+    path: &Path,
+) -> Result<BookParts> {
     let mut zip = zip::ZipArchive::new(source).map_err(Error::zip)?;
     if zip.len() > MAX_ZIP_ENTRIES {
         return Err(Error::limit_exceeded("zip entry count"));
@@ -241,7 +245,7 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(source: R, path: &Path
             rtl,
             metadata.language.as_deref(),
         );
-    Ok(Book {
+    Ok(BookParts {
         warnings: warnings.0,
         title,
         chapters,
@@ -256,6 +260,6 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(source: R, path: &Path
         toc,
         metadata,
         cover,
-        ..Book::default()
+        ..BookParts::default()
     })
 }

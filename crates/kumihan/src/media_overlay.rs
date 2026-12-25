@@ -109,10 +109,11 @@ pub fn overlay_total_duration_ms(book: &Book) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::book::{BookParts, ChapterPart};
     use crate::book::{Chapter, MediaOverlay, OverlayClip, TocEntry};
 
     fn chapter(href: &str, body: &str) -> Chapter {
-        Chapter {
+        ChapterPart {
             href: href.to_string(),
             xhtml: format!("<html><body>{body}</body></html>"),
             linear: true,
@@ -124,7 +125,7 @@ mod tests {
     }
 
     fn sample_book() -> Book {
-        let mut book = Book {
+        let mut book = BookParts {
             title: "t".to_string(),
             chapters: vec![
                 chapter(
@@ -150,7 +151,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
-            ..Book::default()
+            ..BookParts::default()
         };
         book.media_overlays.push(MediaOverlay {
             chapter_index: Some(0),
@@ -173,7 +174,7 @@ mod tests {
                 },
             ],
         });
-        book
+        book.into_book()
     }
 
     #[test]

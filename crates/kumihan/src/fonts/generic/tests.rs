@@ -1,4 +1,5 @@
 use super::*;
+use crate::book::{BookParts, ChapterPart};
 
 /// `os` で、入っている家族が `installed` のときの、5 つの総称の行き先（候補が無ければ `-`）。
 fn chosen(os: Os, installed: &[&str]) -> [&'static str; 5] {
@@ -185,10 +186,10 @@ fn a_cursive_candidate_whose_face_has_weight_zero_is_still_chosen() {
 #[test]
 fn worker_threads_use_the_family_resolved_after_a_font_was_loaded() {
     use crate::display::DisplayItem;
-    let mut book = crate::Book::default();
+    let mut book = BookParts::default();
     let code = "<p><code>abc def</code></p>".repeat(80);
     book.chapters = (0..12)
-        .map(|index| crate::book::Chapter {
+        .map(|index| ChapterPart {
             href: format!("c{index}.xhtml"),
             xhtml: format!("<html><body>{code}</body></html>"),
             linear: true,
@@ -198,6 +199,7 @@ fn worker_threads_use_the_family_resolved_after_a_font_was_loaded() {
             continued: false,
         })
         .collect();
+    let book = book.into_book();
     let mut engine = crate::Engine::builder()
         .system_fonts(false)
         .max_layout_threads(3)

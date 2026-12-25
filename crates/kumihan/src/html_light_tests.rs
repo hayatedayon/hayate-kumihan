@@ -2,7 +2,7 @@
 //! 意味の印・ブロックの文字を返すことを、断片をつないだ入力で確かめる。
 //! 入力の作り方は `html_test_inputs.rs` にある（決まった種の乱数なので、毎回同じ入力になる）。
 
-use crate::book::Chapter;
+use crate::book::ChapterPart;
 use crate::html::{
     chapter_plain_text, parse_chapter, parse_chapter_anchors, parse_chapter_without_relations,
     Inline, ParsedChapter,
@@ -69,7 +69,7 @@ fn light_and_relation_free_reads_match_the_full_parse_on_random_fragments() {
     let mut rng = Xorshift(0x9E37_79B9_7F4A_7C15);
     for case in 0..4000 {
         let xhtml = input(&mut rng);
-        let chapter = Chapter {
+        let chapter = ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
             xhtml: xhtml.clone(),
             ..Default::default()

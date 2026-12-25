@@ -2,7 +2,8 @@
 //!
 //! 画面は 600×800、余白 50、字の大きさ 40 で、行の送りは 72、行の長さは 500（縦組みは 700）。
 
-use crate::book::{Book, Chapter};
+use crate::book::Book;
+use crate::book::{BookParts, ChapterPart};
 use crate::display::{DisplayItem, GlyphPlacement, Page};
 use crate::layout::TEST_TEXT_FLOAT_OFF;
 use crate::location::{CharOffset, TextRange};
@@ -10,8 +11,8 @@ use crate::search::{search_book, SearchOptions};
 use crate::{Engine, LayoutSettings};
 
 fn book(body: &str, css: &str, vertical: bool) -> Book {
-    Book {
-        chapters: vec![Chapter {
+    BookParts {
+        chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
             xhtml: format!("<html><body>{body}</body></html>"),
             linear: true,
@@ -21,6 +22,7 @@ fn book(body: &str, css: &str, vertical: bool) -> Book {
         css: css.to_string(),
         ..Default::default()
     }
+    .into_book()
 }
 
 fn settings() -> LayoutSettings {

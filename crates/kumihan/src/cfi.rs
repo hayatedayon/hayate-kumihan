@@ -1181,9 +1181,10 @@ fn plain_within_text(text: &str, utf16_offset: usize) -> usize {
 mod tests {
     use super::*;
     use crate::book::chapter_plain_text;
+    use crate::book::{BookParts, ChapterPart};
 
     fn book() -> Book {
-        let chapter = |href: &str, xhtml: &str, spine_index: usize, idref: &str| Chapter {
+        let chapter = |href: &str, xhtml: &str, spine_index: usize, idref: &str| ChapterPart {
             href: href.to_string(),
             xhtml: xhtml.to_string(),
             linear: true,
@@ -1191,7 +1192,7 @@ mod tests {
             idref: Some(idref.to_string()),
             ..Default::default()
         };
-        Book {
+        BookParts {
             title: "CFIの本".to_string(),
             chapters: vec![
                 chapter(
@@ -1209,14 +1210,14 @@ mod tests {
             ],
             spine_cfi_step: 6,
             ..Default::default()
-        }
+        }.into_book()
     }
 
     /// 罫線（`<hr>`）のまわりの本。期待する CFI は、EPUB CFI の決まりどおりに XHTML の木から
     /// 手で数えた値（`body` は `html` の 2 番目の要素なので `/4`、要素の子は偶数、文字の節は
     /// `/1`・`/3`…）。位置の数え方（core の文字数）から作った値ではない。
     fn book_with_rules() -> Book {
-        let chapter = |xhtml: &str, spine_index: usize, idref: &str| Chapter {
+        let chapter = |xhtml: &str, spine_index: usize, idref: &str| ChapterPart {
             href: format!("OEBPS/{idref}.xhtml"),
             xhtml: xhtml.to_string(),
             linear: true,
@@ -1225,7 +1226,7 @@ mod tests {
             ..Default::default()
         };
         let head = "<head><title>x</title></head>";
-        Book {
+        BookParts {
             chapters: vec![
                 chapter(
                     &format!("<html>{head}<body><p>あいう</p><hr/><p>えおか</p></body></html>"),
@@ -1251,6 +1252,7 @@ mod tests {
             spine_cfi_step: 6,
             ..Default::default()
         }
+        .into_book()
     }
 
     #[test]
@@ -1466,14 +1468,14 @@ mod tests {
 
     /// 5 字の章を 3 つ並べた本（各章の本文は `<p>` 1 つ）。
     fn three_chapter_book() -> Book {
-        let chapter = |href: &str, text: &str, spine_index: usize| Chapter {
+        let chapter = |href: &str, text: &str, spine_index: usize| ChapterPart {
             href: href.to_string(),
             xhtml: format!("<html><body><p>{text}</p></body></html>"),
             linear: true,
             spine_index,
             ..Default::default()
         };
-        Book {
+        BookParts {
             chapters: vec![
                 chapter("OEBPS/chap1.xhtml", "あいうえお", 0),
                 chapter("OEBPS/chap2.xhtml", "かきくけこ", 1),
@@ -1481,6 +1483,7 @@ mod tests {
             ],
             ..Default::default()
         }
+        .into_book()
     }
 
     fn at(chapter_index: usize, char_offset: usize) -> BookPosition {
@@ -1571,8 +1574,8 @@ mod tests {
         xhtml.push_str(&"<table><tr><td>".repeat(depth));
         xhtml.push_str(&"</td></tr></table>".repeat(depth));
         xhtml.push_str("<p>い</p></body></html>");
-        Book {
-            chapters: vec![Chapter {
+        BookParts {
+            chapters: vec![ChapterPart {
                 href: "OEBPS/deep.xhtml".to_string(),
                 xhtml,
                 linear: true,
@@ -1583,6 +1586,7 @@ mod tests {
             spine_cfi_step: 6,
             ..Default::default()
         }
+        .into_book()
     }
 
     /// 深さの上限を超えた章では、CFI を作れる位置は、読み戻すと同じ位置へ戻り、

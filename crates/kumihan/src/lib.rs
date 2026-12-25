@@ -2246,11 +2246,12 @@ fn earlier_default_settings() -> LayoutSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::book::{BookParts, ChapterPart};
 
     fn book_with(xhtml: &str) -> Book {
-        Book {
+        BookParts {
             title: String::new(),
-            chapters: vec![Chapter {
+            chapters: vec![ChapterPart {
                 href: "OEBPS/chap1.xhtml".to_string(),
                 xhtml: xhtml.to_string(),
                 linear: true,
@@ -2267,6 +2268,7 @@ mod tests {
             fixed_layout: false,
             ..Default::default()
         }
+        .into_book()
     }
 
     #[test]
@@ -2736,14 +2738,15 @@ mod tests {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+    use crate::book::{BookParts, ChapterPart};
 
     fn book(chapters: Vec<&str>, vertical: bool) -> Book {
-        Book {
+        BookParts {
             title: String::new(),
             chapters: chapters
                 .into_iter()
                 .enumerate()
-                .map(|(i, xhtml)| Chapter {
+                .map(|(i, xhtml)| ChapterPart {
                     href: format!("OEBPS/chap{}.xhtml", i + 1),
                     xhtml: xhtml.to_string(),
                     linear: true,
@@ -2762,6 +2765,7 @@ mod layout_tests {
             fixed_layout: false,
             ..Default::default()
         }
+        .into_book()
     }
 
     fn glyphs(page: &Page) -> Vec<&GlyphPlacement> {
@@ -4584,7 +4588,9 @@ mod layout_tests {
             "<html><body><!-- <h1>旧</h1> --><p>終章を読む。</p>{filler}<template><h1>雛形</h1></template>\
              <h1><ruby>終<rt>しゅう</rt></ruby>章</h1><p>本文。</p></body></html>"
         );
-        let book = crate::formats::parse_html_book(&html, "hint").unwrap();
+        let book = crate::formats::parse_html_book(&html, "hint")
+            .unwrap()
+            .into_book();
         let entry = &book.toc[0];
         let offset = entry.char_offset.unwrap().get();
         let plain: Vec<char> = crate::book::chapter_plain_text(&book.chapters[0])
@@ -5798,17 +5804,18 @@ mod layout_tests {
     #[test]
     fn scroll_layout_is_one_continuous_page() {
         let text = "海が見えた。船はゆっくりと岸を離れ、波の音が近づいてくる。".repeat(30);
-        let book = Book {
+        let book = BookParts {
             title: "作例".to_string(),
             vertical: true,
-            chapters: vec![Chapter {
+            chapters: vec![ChapterPart {
                 href: "chap.xhtml".to_string(),
                 xhtml: format!("<html><body><p>{text}</p></body></html>"),
                 linear: true,
                 ..Default::default()
             }],
             ..Default::default()
-        };
+        }
+        .into_book();
         let engine = Engine::new();
         let settings = LayoutSettings::default();
         let paged = engine
@@ -6091,6 +6098,7 @@ mod layout_tests {
 #[cfg(test)]
 mod fuzz_tests {
     use super::*;
+    use crate::book::{BookParts, ChapterPart};
 
     /// Deterministic xorshift64* so failures reproduce.
     struct Rng(u64);
@@ -6181,9 +6189,9 @@ mod fuzz_tests {
             "/tests/fonts/HayateTestSerif.ttf"
         ))
         .unwrap();
-        let mut book = Book {
+        let mut book = BookParts {
             title: "f".to_string(),
-            chapters: vec![Chapter {
+            chapters: vec![ChapterPart {
                 href: "c.xhtml".to_string(),
                 xhtml: "<html><body><p class=\"e\">あい</p></body></html>".to_string(),
                 linear: true,
@@ -6203,6 +6211,7 @@ mod fuzz_tests {
         // saw it through `open`.
         let engine = Engine::new();
         assert!(engine.fonts.lock().book_fonts.is_empty());
+        let book = book.into_book();
         let mut session = engine.session(book.clone()).unwrap();
         session.layout(&LayoutSettings::default()).unwrap();
         assert_eq!(engine.fonts.lock().book_fonts.len(), 1);
@@ -6239,9 +6248,9 @@ mod fuzz_tests {
             "/tests/fonts/HayateTestSerif.ttf"
         ))
         .unwrap();
-        let mut book = Book {
+        let mut book = BookParts {
             title: "f".to_string(),
-            chapters: vec![Chapter {
+            chapters: vec![ChapterPart {
                 href: "c.xhtml".to_string(),
                 xhtml: "<html><body><p class=\"e\">あいうえお</p></body></html>".to_string(),
                 linear: true,
@@ -6256,7 +6265,7 @@ mod fuzz_tests {
         };
         book.fonts
             .insert("f.ttf".to_string(), std::sync::Arc::new(font));
-        book
+        book.into_book()
     }
 
     #[test]
@@ -6366,9 +6375,9 @@ mod fuzz_tests {
             }
 
             // Layout the mutated pair: must terminate without panic.
-            let book = Book {
+            let book = BookParts {
                 title: String::new(),
-                chapters: vec![Chapter {
+                chapters: vec![ChapterPart {
                     href: "OEBPS/chap1.xhtml".to_string(),
                     xhtml,
                     linear: true,
@@ -6384,7 +6393,8 @@ mod fuzz_tests {
                 cover: None,
                 fixed_layout: false,
                 ..Default::default()
-            };
+            }
+            .into_book();
             let pages = engine
                 .session(book.clone())
                 .unwrap()
@@ -6648,6 +6658,7 @@ mod fuzz_tests {
 #[cfg(test)]
 mod security_tests {
     use super::*;
+    use crate::book::{BookParts, ChapterPart};
 
     #[test]
     fn woff_expansion_bomb_is_rejected_from_directory() {
@@ -6769,9 +6780,9 @@ mod security_tests {
 
     #[test]
     fn search_hits_are_capped() {
-        let book = Book {
+        let book = BookParts {
             title: String::new(),
-            chapters: vec![Chapter {
+            chapters: vec![ChapterPart {
                 href: "chap.xhtml".to_string(),
                 xhtml: format!("<html><body><p>{}</p></body></html>", "あ".repeat(50_000)),
                 linear: true,
@@ -6787,7 +6798,8 @@ mod security_tests {
             cover: None,
             fixed_layout: false,
             ..Default::default()
-        };
+        }
+        .into_book();
         assert_eq!(
             search_book(&book, "あ", &SearchOptions::default())
                 .unwrap_or_default()
@@ -6800,23 +6812,25 @@ mod security_tests {
 #[cfg(test)]
 mod linear_tests {
     use super::*;
+    use crate::book::{BookParts, ChapterPart};
 
     #[test]
     fn non_linear_chapters_are_out_of_flow_but_reachable() {
-        let chapter = |href: &str, text: &str, linear: bool| Chapter {
+        let chapter = |href: &str, text: &str, linear: bool| ChapterPart {
             href: href.to_string(),
             xhtml: format!("<html><body><p>{text}</p></body></html>"),
             linear,
             ..Default::default()
         };
-        let book = Book {
+        let book = BookParts {
             chapters: vec![
                 chapter("c1.xhtml", "本文です", true),
                 chapter("notes.xhtml", "注釈です", false),
                 chapter("c2.xhtml", "続きです", true),
             ],
             ..Default::default()
-        };
+        }
+        .into_book();
         let engine = Engine::new();
         let settings = LayoutSettings::default();
         let pages = engine
@@ -6850,7 +6864,7 @@ mod linear_tests {
     }
 
     fn chapter(href: &str, text: &str, linear: bool) -> Chapter {
-        Chapter {
+        ChapterPart {
             href: href.to_string(),
             xhtml: format!("<html><body><p>{text}</p></body></html>"),
             linear,
@@ -6862,7 +6876,7 @@ mod linear_tests {
     /// for several pages at `small()`.
     fn flow_book() -> Book {
         let body = |c: &str| c.repeat(60);
-        Book {
+        BookParts {
             chapters: vec![
                 chapter("c1.xhtml", &body("本文です。"), true),
                 chapter("notes.xhtml", &body("注釈です。"), false),
@@ -6871,6 +6885,7 @@ mod linear_tests {
             ],
             ..Default::default()
         }
+        .into_book()
     }
 
     fn small() -> LayoutSettings {
@@ -7131,10 +7146,11 @@ mod linear_tests {
 #[cfg(test)]
 mod coverage_tests {
     use super::*;
+    use crate::book::{BookParts, ChapterPart};
 
     fn book_with(body: &str, css: &str) -> Book {
-        Book {
-            chapters: vec![Chapter {
+        BookParts {
+            chapters: vec![ChapterPart {
                 href: "c.xhtml".to_string(),
                 xhtml: format!("<html><body>{body}</body></html>"),
                 linear: true,
@@ -7142,8 +7158,9 @@ mod coverage_tests {
             }],
             css: css.to_string(),
             css_files: vec![("s.css".to_string(), css.to_string())],
-            ..Book::default()
+            ..BookParts::default()
         }
+        .into_book()
     }
 
     fn page_text(pages: &[Page]) -> String {
@@ -7598,9 +7615,9 @@ mod coverage_tests {
                 }
             })
             .collect();
-        let mut book = Book::default();
+        let mut book = BookParts::default();
         for (i, xhtml) in chapters.into_iter().enumerate() {
-            book.chapters.push(Chapter {
+            book.chapters.push(ChapterPart {
                 href: format!("c{i}.xhtml"),
                 xhtml,
                 linear: true,
@@ -7609,6 +7626,7 @@ mod coverage_tests {
         }
         layout::TEST_ITEM_CEILING.with(|c| c.set(Some(3000)));
         let engine = Engine::builder().max_layout_threads(3).build();
+        let book = book.into_book();
         let mut session = engine.session(book.clone()).unwrap();
         let laid = session.layout(&LayoutSettings::default()).unwrap();
         layout::TEST_ITEM_CEILING.with(|c| c.set(None));
@@ -7690,16 +7708,16 @@ mod coverage_tests {
     fn decoded_images_are_capped_across_chapters() {
         // 画素にすると 4,000,000 バイト
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000"><rect width="9" height="9"/></svg>"#;
-        let mut book = Book {
+        let mut book = BookParts {
             vertical: false,
-            ..Book::default()
+            ..BookParts::default()
         };
         for c in 0..6 {
             let imgs: String = (0..2)
                 .map(|i| format!("<p><img src=\"i{c}_{i}.svg\" alt=\"図\"/></p>"))
                 .collect();
             let filler = "本文です。".repeat(800);
-            book.chapters.push(Chapter {
+            book.chapters.push(ChapterPart {
                 href: format!("c{c}.xhtml"),
                 xhtml: format!("<html><body>{imgs}<p>{filler}</p></body></html>"),
                 linear: true,
@@ -7717,6 +7735,7 @@ mod coverage_tests {
                 .filter(|i| matches!(i, DisplayItem::Image(_)))
                 .count()
         };
+        let book = book.into_book();
         for threads in [1usize, 4] {
             // 章ごとは 100 MB、1 回の組版は 20 MB（4 MB の画像 5 枚）まで。
             layout::TEST_DECODE_LIMITS.with(|c| c.set(Some((100_000_000, 20_000_000))));
@@ -7747,9 +7766,9 @@ mod coverage_tests {
 
     /// 章が多い合成の本。`image` が真なら、各章に 1 枚ずつ、別の名前の画像を置く。
     fn many_chapters(count: usize, image: Option<&[u8]>) -> Book {
-        let mut book = Book {
+        let mut book = BookParts {
             vertical: false,
-            ..Book::default()
+            ..BookParts::default()
         };
         for c in 0..count {
             let figure = if image.is_some() {
@@ -7757,7 +7776,7 @@ mod coverage_tests {
             } else {
                 String::new()
             };
-            book.chapters.push(Chapter {
+            book.chapters.push(ChapterPart {
                 href: format!("c{c}.xhtml"),
                 xhtml: format!(
                     "<html><body>{figure}<p>{c} 番目の章の本文です。{}</p></body></html>",
@@ -7770,7 +7789,7 @@ mod coverage_tests {
                 book.images.insert(format!("i{c}.png"), png.to_vec().into());
             }
         }
-        book
+        book.into_book()
     }
 
     /// 本全体の組版は、1 つの章を 1 回だけ組む（並列に組んだ結果をそのまま使い、
@@ -7990,7 +8009,7 @@ mod coverage_tests {
     fn a_chapter_that_cannot_be_laid_out_is_replaced_and_the_rest_is_kept() {
         let mut book = book_with("<p>最初の章です。</p>", "");
         for text in ["二つ目の章です。", "三つ目の章です。"] {
-            book.chapters.push(Chapter {
+            book.chapters.push(ChapterPart {
                 href: format!("{text}.xhtml"),
                 xhtml: format!("<html><body><p>{text}</p></body></html>"),
                 linear: true,
@@ -8218,7 +8237,7 @@ mod coverage_tests {
     fn whole_book_layout_does_not_hash_the_book() {
         let mut book = book_with("<p>最初の章です。</p>", "");
         for i in 0..60 {
-            book.chapters.push(Chapter {
+            book.chapters.push(ChapterPart {
                 href: format!("c{i}.xhtml"),
                 xhtml: format!("<html><body><p>{i} 番目の章です。</p></body></html>"),
                 linear: true,
@@ -8464,18 +8483,20 @@ mod coverage_tests {
 #[cfg(test)]
 mod segment_break_tests {
     use super::*;
+    use crate::book::{BookParts, ChapterPart};
 
     /// 字形を `文字@位置+字数` の並びにする（注釈の字は除く）。
     fn glyphs(body: &str, vertical: bool) -> Vec<(char, usize, usize)> {
-        let book = Book {
-            chapters: vec![Chapter {
+        let book = BookParts {
+            chapters: vec![ChapterPart {
                 href: "c.xhtml".to_string(),
                 xhtml: format!("<html><body>{body}</body></html>"),
                 linear: true,
                 ..Default::default()
             }],
-            ..Book::default()
-        };
+            ..BookParts::default()
+        }
+        .into_book();
         let settings = LayoutSettings {
             writing_mode: Some(if vertical {
                 WritingMode::Vertical

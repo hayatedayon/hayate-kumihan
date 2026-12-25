@@ -27,10 +27,11 @@ mod jisx0213;
 mod markup;
 mod text;
 
+use crate::book::BookParts;
 use std::io::{Read, Seek};
 use std::path::Path;
 
-use crate::book::{Book, Chapter as BookChapter, Creator, Error, Metadata, Result};
+use crate::book::{Chapter as BookChapter, Creator, Error, Metadata, Result};
 use markup::Piece;
 pub(crate) use text::{looks_like_aozora, MAX_TEXT_BYTES};
 
@@ -104,11 +105,11 @@ struct Heading {
 }
 
 /// Open an Aozora-format text file as a book.
-pub(crate) fn open_aozora(path: &Path) -> Result<Book> {
+pub(crate) fn open_aozora(path: &Path) -> Result<BookParts> {
     crate::book::guard(|| open_aozora_unguarded(path))
 }
 
-fn open_aozora_unguarded(path: &Path) -> Result<Book> {
+fn open_aozora_unguarded(path: &Path) -> Result<BookParts> {
     let metadata = std::fs::metadata(path)?;
     if metadata.len() > MAX_TEXT_BYTES {
         return Err(Error::limit_exceeded("text file size"));
@@ -127,7 +128,7 @@ fn open_aozora_unguarded(path: &Path) -> Result<Book> {
 
 /// Parse Aozora-format text into a book. `title_hint` (usually
 /// the file name) is used when the text carries no header.
-pub(crate) fn parse_aozora_text(text: &str, title_hint: Option<&str>) -> Result<Book> {
+pub(crate) fn parse_aozora_text(text: &str, title_hint: Option<&str>) -> Result<BookParts> {
     crate::book::guard(|| {
         // テキストだけでは挿絵を持てないので、注記が指す挿絵は本に無い。
         let mut missing = crate::book::Warnings::default();
@@ -150,7 +151,7 @@ pub(crate) fn open_zip_text<R: Read + Seek>(
     bytes: &[u8],
     text_name: &str,
     archive: zip::ZipArchive<R>,
-) -> Book {
+) -> BookParts {
     let hint = zip_path.file_stem().map(|stem| stem.to_string_lossy());
     let mut zip_images = images::ZipImages::new(archive, text_name);
     let mut book = build(
@@ -187,7 +188,7 @@ fn build(
     document: text::Document,
     title_hint: Option<&str>,
     images: &mut dyn FnMut(&str) -> Option<String>,
-) -> Book {
+) -> BookParts {
     let (pieces, ignored) = markup::convert_reporting(&document.lines, images);
     let mut sections = split(pieces);
     limit_chapters(&mut sections);
@@ -218,7 +219,7 @@ fn build(
         warnings.push(crate::BookWarningKind::AnnotationIgnored, Some(note));
     }
 
-    Book {
+    BookParts {
         warnings: warnings.0,
         title,
         chapters,
@@ -510,6 +511,7 @@ fn document(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::book::Book;
 
     #[test]
     fn chapters_over_the_limit_are_joined_in_linear_time() {
@@ -669,7 +671,7 @@ mod tests {
     }
 
     fn open_text(text: &str) -> Book {
-        parse_aozora_text(text, Some("sample")).unwrap()
+        parse_aozora_text(text, Some("sample")).unwrap().into_book()
     }
 
     /// 章の本文。周りの文書 (スタイル) は含まない

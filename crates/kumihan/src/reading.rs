@@ -559,16 +559,17 @@ pub fn joins_spread(mode: WritingMode, gutter: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::book::{Chapter, TocEntry};
+    use crate::book::TocEntry;
+    use crate::book::{BookParts, ChapterPart};
     use crate::BookPosition;
 
     fn book_with_chapters(texts: &[&str]) -> Book {
-        Book {
+        BookParts {
             title: "作例".to_string(),
             chapters: texts
                 .iter()
                 .enumerate()
-                .map(|(i, text)| Chapter {
+                .map(|(i, text)| ChapterPart {
                     href: format!("chap{i}.xhtml"),
                     xhtml: format!("<html><body><p>{text}</p></body></html>"),
                     linear: true,
@@ -578,6 +579,7 @@ mod tests {
                 .collect(),
             ..Default::default()
         }
+        .into_book()
     }
 
     fn page(chapter_index: usize, char_start: usize, char_end: usize) -> Page {

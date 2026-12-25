@@ -1016,7 +1016,7 @@ pub fn footnote_for_href(book: &Book, href: &str) -> Option<Footnote> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::book::Chapter;
+    use crate::book::{BookParts, ChapterPart};
 
     /// 並びを順に見たときと同じ番号を返す。重なり、順の乱れ、章の境目も含める。
     #[test]
@@ -1065,11 +1065,11 @@ mod tests {
     }
 
     fn book(chapters: Vec<&str>) -> Book {
-        Book {
+        BookParts {
             chapters: chapters
                 .into_iter()
                 .enumerate()
-                .map(|(i, xhtml)| Chapter {
+                .map(|(i, xhtml)| ChapterPart {
                     href: format!("OEBPS/chap{}.xhtml", i + 1),
                     xhtml: xhtml.to_string(),
                     linear: true,
@@ -1079,6 +1079,7 @@ mod tests {
                 .collect(),
             ..Default::default()
         }
+        .into_book()
     }
 
     #[test]

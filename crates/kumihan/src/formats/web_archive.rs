@@ -2,6 +2,7 @@
 
 use super::common::*;
 use super::*;
+use crate::book::BookParts;
 
 pub(crate) const MAX_ARCHIVE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) const MAX_ARCHIVE_PARTS: usize = 10_000;
@@ -163,7 +164,7 @@ pub(crate) struct WebPart {
 /// stylesheet, and references (Content-Location URLs and `cid:`)
 /// are rewritten to stored names. External references are left
 /// as-is and never fetched.
-pub(crate) fn book_from_web_parts(parts: Vec<WebPart>, title_hint: &str) -> Result<Book> {
+pub(crate) fn book_from_web_parts(parts: Vec<WebPart>, title_hint: &str) -> Result<BookParts> {
     let mut images: HashMap<String, Vec<u8>> = HashMap::new();
     let mut css = String::new();
     let mut rewrites: Vec<(String, String)> = Vec::new();
@@ -251,7 +252,7 @@ pub(crate) fn book_from_web_parts(parts: Vec<WebPart>, title_hint: &str) -> Resu
         return Err(Error::missing("html part"));
     }
     let title = title.unwrap_or_else(|| title_hint.to_string());
-    let mut book = Book {
+    let mut book = BookParts {
         warnings: warnings.0,
         title: title.clone(),
         chapters,
@@ -261,25 +262,25 @@ pub(crate) fn book_from_web_parts(parts: Vec<WebPart>, title_hint: &str) -> Resu
             titles: vec![title],
             ..Metadata::default()
         },
-        ..Book::default()
+        ..BookParts::default()
     };
-    book.toc = heading_toc(&book, "page1.html");
+    book.toc = heading_toc(&book.chapters, "page1.html");
     crate::html::warn_pictures_not_in_book(&mut book);
     Ok(book)
 }
 
 /// Open an MHTML web archive (`.mhtml`/`.mht`): MIME
 /// multipart/related with HTML, image and CSS parts.
-pub(crate) fn open_mhtml(path: &Path) -> Result<Book> {
+pub(crate) fn open_mhtml(path: &Path) -> Result<BookParts> {
     crate::book::guard(|| open_mhtml_unguarded(path))
 }
 
-pub(crate) fn open_mhtml_unguarded(path: &Path) -> Result<Book> {
+pub(crate) fn open_mhtml_unguarded(path: &Path) -> Result<BookParts> {
     mhtml_from_bytes(&read_archive_capped(path)?, path)
 }
 
 /// The book of an MHTML archive held in memory. `path` only names the book.
-pub(crate) fn mhtml_from_bytes(bytes: &[u8], path: &Path) -> Result<Book> {
+pub(crate) fn mhtml_from_bytes(bytes: &[u8], path: &Path) -> Result<BookParts> {
     let (headers, body_start) = parse_headers(bytes);
     let content_type = header_value(&headers, "content-type")
         .unwrap_or("")
@@ -423,17 +424,17 @@ pub(crate) fn gunzip_capped(bytes: &[u8]) -> Option<Vec<u8>> {
 /// Open a WARC web archive (`.warc`, optionally gzip-compressed
 /// as `.warc.gz`): response/resource records carrying HTTP
 /// responses become chapters and images. Nothing is fetched.
-pub(crate) fn open_warc(path: &Path) -> Result<Book> {
+pub(crate) fn open_warc(path: &Path) -> Result<BookParts> {
     crate::book::guard(|| open_warc_unguarded(path))
 }
 
-pub(crate) fn open_warc_unguarded(path: &Path) -> Result<Book> {
+pub(crate) fn open_warc_unguarded(path: &Path) -> Result<BookParts> {
     warc_from_bytes(read_archive_capped(path)?, path)
 }
 
 /// The book of a WARC archive (plain or gzipped) held in memory. `path` only
 /// names the book.
-pub(crate) fn warc_from_bytes(raw: Vec<u8>, path: &Path) -> Result<Book> {
+pub(crate) fn warc_from_bytes(raw: Vec<u8>, path: &Path) -> Result<BookParts> {
     let bytes = if raw.starts_with(&[0x1f, 0x8b]) {
         gunzip_capped(&raw).ok_or(Error::limit_exceeded("warc gzip size"))?
     } else {

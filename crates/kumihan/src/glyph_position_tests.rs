@@ -1,15 +1,16 @@
 //! 組んだ字の位置と字数が、本文（`chapter_plain_text`）の位置と字数であること。
 
+use crate::book::{BookParts, ChapterPart};
 use std::collections::HashMap;
 
-use crate::book::{chapter_plain_text, Book, Chapter};
+use crate::book::{chapter_plain_text, Book};
 use crate::display::{DisplayItem, GlyphPlacement, Page};
 use crate::location::{CharOffset, TextRange};
 use crate::{Engine, LayoutSettings};
 
 fn book(body: &str, vertical: bool, css: &str) -> Book {
-    Book {
-        chapters: vec![Chapter {
+    BookParts {
+        chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
             xhtml: format!("<html><body>{body}</body></html>"),
             linear: true,
@@ -19,6 +20,7 @@ fn book(body: &str, vertical: bool, css: &str) -> Book {
         css: css.to_string(),
         ..Default::default()
     }
+    .into_book()
 }
 
 /// ページと、その章の本文の字。

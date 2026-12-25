@@ -18,8 +18,8 @@ pub(crate) use crate::aozora::open_aozora;
 #[cfg(feature = "aozora")]
 pub(crate) use crate::aozora::parse_aozora_text;
 use crate::book::{
-    Book, BookWarningKind, Chapter, Error, Metadata, OpenOptions, PageProgressionDirection, Result,
-    TocEntry, Warnings,
+    Book, BookParts, BookWarningKind, Chapter, Error, Metadata, OpenOptions,
+    PageProgressionDirection, Result, TocEntry, Warnings,
 };
 #[cfg(feature = "comic")]
 pub(crate) use crate::comic::open_cbt;
@@ -277,8 +277,8 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
 #[allow(unused_variables)] // どの feature も無効だと、どの枝も引数を使わない
 pub(crate) fn open_path(path: &Path, format: Format, options: &OpenOptions) -> Result<Book> {
     crate::cancel::scope(options.cancel_token.as_ref(), || {
-        let book = open_path_as(path, format, options)?;
-        within_limits(with_format(book, format), options)
+        let parts = open_path_as(path, format, options)?;
+        within_limits(with_format(parts, format).into_book(), options)
     })
 }
 
@@ -341,15 +341,20 @@ fn drop_fonts_past_limit(book: &mut Book, options: &OpenOptions) {
     book.warnings = warnings.0;
 }
 
+/// `html` as a book, for [`Book::from_html`].
+pub(crate) fn html_into_book(html: &str, title_hint: &str) -> Book {
+    with_format(html_book(html, title_hint), Format::Html).into_book()
+}
+
 /// `book` with `format`, unless its reader has already said what it was (a
 /// `.zip` that holds an EPUB or a comic).
-fn with_format(mut book: Book, format: Format) -> Book {
+fn with_format(mut book: BookParts, format: Format) -> BookParts {
     book.format.get_or_insert(format);
     book
 }
 
 #[allow(unused_variables)] // どの feature も無効だと、どの枝も引数を使わない
-fn open_path_as(path: &Path, format: Format, options: &OpenOptions) -> Result<Book> {
+fn open_path_as(path: &Path, format: Format, options: &OpenOptions) -> Result<BookParts> {
     match format {
         #[cfg(feature = "epub")]
         Format::Epub => crate::epub::open_epub_path(path, options),
@@ -453,8 +458,8 @@ fn open_path_as(path: &Path, format: Format, options: &OpenOptions) -> Result<Bo
 #[allow(unused_variables)] // どの feature も無効だと、どの枝も引数を使わない
 pub(crate) fn open_bytes_with(bytes: &[u8], format: Format, options: &OpenOptions) -> Result<Book> {
     crate::cancel::scope(options.cancel_token.as_ref(), || {
-        let book = open_bytes_as(bytes, format, options)?;
-        within_limits(with_format(book, format), options)
+        let parts = open_bytes_as(bytes, format, options)?;
+        within_limits(with_format(parts, format).into_book(), options)
     })
 }
 
@@ -501,12 +506,12 @@ pub(crate) fn open_reader_with<R: Read + Seek + Send + 'static>(
                 open_bytes_as(&bytes, format, options)?
             }
         };
-        within_limits(with_format(book, format), options)
+        within_limits(with_format(book, format).into_book(), options)
     })
 }
 
 #[allow(unused_variables)] // どの feature も無効だと、どの枝も引数を使わない
-fn open_bytes_as(bytes: &[u8], format: Format, options: &OpenOptions) -> Result<Book> {
+fn open_bytes_as(bytes: &[u8], format: Format, options: &OpenOptions) -> Result<BookParts> {
     let max_text_bytes = text_limit(options);
     let text_limit = |bytes: &[u8]| {
         if bytes.len() as u64 > max_text_bytes {

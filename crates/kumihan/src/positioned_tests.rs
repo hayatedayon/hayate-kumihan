@@ -1,12 +1,12 @@
 //! 流れから外して置く箱の、組む量の確かめ。
 
-use crate::book::{Book, Chapter};
+use crate::book::{BookParts, ChapterPart};
 use crate::{Engine, LayoutSettings};
 
 /// 章を丸ごと包む絶対位置の箱で、箱として置こうとして行に分ける数。
 fn lines_broken_for_a_box(paragraphs: usize, vertical: bool) -> usize {
-    let book = Book {
-        chapters: vec![Chapter {
+    let book = BookParts {
+        chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
             xhtml: format!(
                 "<html><body><div style=\"position:absolute;top:0;left:0\">{}</div></body></html>",
@@ -17,7 +17,8 @@ fn lines_broken_for_a_box(paragraphs: usize, vertical: bool) -> usize {
         }],
         vertical,
         ..Default::default()
-    };
+    }
+    .into_book();
     let settings = LayoutSettings {
         page_width: 400.0,
         page_height: 400.0,
@@ -61,8 +62,8 @@ fn a_heading_stays_with_the_block_after_an_absolute_box() {
         })
     };
     for n in 1..=40 {
-        let book = Book {
-            chapters: vec![Chapter {
+        let book = BookParts {
+            chapters: vec![ChapterPart {
                 href: "OEBPS/c.xhtml".to_string(),
                 xhtml: format!(
                     "<html><body>{}<p style=\"break-after:avoid\">見出し</p>\
@@ -73,7 +74,7 @@ fn a_heading_stays_with_the_block_after_an_absolute_box() {
                 ..Default::default()
             }],
             ..Default::default()
-        };
+        }.into_book();
         let settings = LayoutSettings {
             page_width: 400.0,
             page_height: 400.0,

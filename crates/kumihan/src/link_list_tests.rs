@@ -1,17 +1,18 @@
 //! リンクと注の一覧の、仕事の量と結果のテスト。
 
-use crate::book::{Book, Chapter};
+use crate::book::Book;
+use crate::book::{BookParts, ChapterPart};
 use crate::contents::{book_links, external_links, LINK_WORK};
 use crate::location::CharOffset;
 use crate::notes::{footnote_for_href, footnotes, note_references};
 
 /// 章の本文の並びから本を作る。章の href は `c0.xhtml` から順。
 fn book(bodies: Vec<String>) -> Book {
-    Book {
+    BookParts {
         chapters: bodies
             .into_iter()
             .enumerate()
-            .map(|(i, body)| Chapter {
+            .map(|(i, body)| ChapterPart {
                 href: format!("c{i}.xhtml"),
                 xhtml: format!(
                     "<html xmlns:epub=\"http://www.idpf.org/2007/ops\"><body>{body}</body></html>"
@@ -23,6 +24,7 @@ fn book(bodies: Vec<String>) -> Book {
             .collect(),
         ..Default::default()
     }
+    .into_book()
 }
 
 /// `run` の仕事の回数。

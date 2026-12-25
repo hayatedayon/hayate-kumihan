@@ -1,14 +1,14 @@
 //! ルビ・下線・上線と親文字の間が、親文字の大きさに比例することのテスト。
 
-use crate::book::{Book, Chapter};
+use crate::book::{BookParts, ChapterPart};
 use crate::display::{DisplayItem, GlyphPlacement, Page, RectPlacement};
 use crate::{Engine, LayoutSettings};
 
 const CSS: &str = ".u{text-decoration:underline} .o{text-decoration:overline}";
 
 fn lay(body: &str, vertical: bool, font_size: f32) -> Page {
-    let book = Book {
-        chapters: vec![Chapter {
+    let book = BookParts {
+        chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
             xhtml: format!("<html><body>{body}</body></html>"),
             linear: true,
@@ -17,7 +17,8 @@ fn lay(body: &str, vertical: bool, font_size: f32) -> Page {
         vertical,
         css: CSS.to_string(),
         ..Default::default()
-    };
+    }
+    .into_book();
     let settings = LayoutSettings {
         page_width: 600.0,
         page_height: 800.0,

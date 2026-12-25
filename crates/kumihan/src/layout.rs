@@ -13398,6 +13398,7 @@ mod hyphen_tests {
 #[cfg(test)]
 mod security_tests {
     use super::*;
+    use crate::book::BookParts;
 
     fn is_blank(img: &ImageHandle) -> bool {
         img.decode().unwrap().rgba.chunks(4).all(|px| px[3] == 0)
@@ -13803,7 +13804,7 @@ mod security_tests {
     /// 末尾の名前が同じ画像が複数あっても、実行ごとに違う画像にならない。
     #[test]
     fn an_image_found_by_its_last_name_is_the_first_one_by_name() {
-        let mut book = Book::default();
+        let mut book = BookParts::default();
         for width in 1..=8u32 {
             let img = image::RgbaImage::from_pixel(width, 1, image::Rgba([0, 0, 0, 255]));
             let mut png = Vec::new();
@@ -13815,6 +13816,7 @@ mod security_tests {
         let reads = std::cell::RefCell::default();
         let shared = RunShared::for_call(None);
         let mut images = ImageCache::new(&reads, &shared);
+        let book = book.into_book();
         let found = resolve_image_url("mark.png", true, &book, &mut images).unwrap();
         assert_eq!(found.decode().unwrap().width, 1);
     }

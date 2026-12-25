@@ -671,10 +671,11 @@ fn fixed_page_image_alt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::book::{BookParts, ChapterPart};
     use crate::book::{Chapter, FixedLayoutImage, PageProgressionDirection, PageSpreadSide};
 
     fn chapter(href: &str, body: &str) -> Chapter {
-        Chapter {
+        ChapterPart {
             href: href.to_string(),
             xhtml: format!("<html><body>{body}</body></html>"),
             linear: true,
@@ -686,11 +687,12 @@ mod tests {
     }
 
     fn reflow_book() -> Book {
-        Book {
+        BookParts {
             title: "t".to_string(),
             chapters: vec![chapter("c1.xhtml", "<p>本文</p>")],
-            ..Book::default()
+            ..BookParts::default()
         }
+        .into_book()
     }
 
     fn png_bytes(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
@@ -732,7 +734,7 @@ mod tests {
     /// and a text-only page with no image. All artwork is
     /// generated here; nothing third-party is bundled.
     fn fixed_book() -> Book {
-        let mut book = Book {
+        let mut book = BookParts {
             title: "固定".to_string(),
             chapters: vec![chapter(
                 "p0.xhtml",
@@ -746,7 +748,7 @@ mod tests {
                 fixed_page(1, None, Some(("img/p1.svg", 100, 140))),
                 fixed_page(2, None, None),
             ],
-            ..Book::default()
+            ..BookParts::default()
         };
         book.insert_image(
             "img/p0.png".to_string(),
@@ -757,7 +759,7 @@ mod tests {
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="140"><rect width="100" height="140" fill="blue"/></svg>"#
                 .to_vec(),
         );
-        book
+        book.into_book()
     }
 
     #[test]

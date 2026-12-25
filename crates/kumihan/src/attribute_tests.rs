@@ -1,7 +1,7 @@
 //! タグの属性を、名前の全体で、XML の書き方（`=` の前後の空白など）のとおりに読むことのテスト。
 //! 本文の組み・リンク・章内の行き先・注・目次に出る形で確かめる。
 
-use crate::book::{Book, Chapter};
+use crate::book::{BookParts, ChapterPart};
 use crate::display::{DisplayItem, LinkTarget, Page};
 use crate::{Engine, LayoutSettings};
 
@@ -10,8 +10,8 @@ fn chapter(body: &str) -> String {
 }
 
 fn layout(body: &str, css: &str) -> Vec<Page> {
-    let book = Book {
-        chapters: vec![Chapter {
+    let book = BookParts {
+        chapters: vec![ChapterPart {
             href: "OEBPS/c.xhtml".to_string(),
             xhtml: chapter(body),
             linear: true,
@@ -19,7 +19,8 @@ fn layout(body: &str, css: &str) -> Vec<Page> {
         }],
         css: format!("p {{ text-indent: 0; margin: 0 }} {css}"),
         ..Default::default()
-    };
+    }
+    .into_book();
     let settings = LayoutSettings {
         page_width: 800.0,
         page_height: 800.0,
@@ -48,7 +49,7 @@ fn text(body: &str, css: &str) -> String {
 }
 
 fn plain(body: &str) -> String {
-    crate::book::chapter_plain_text(&Chapter {
+    crate::book::chapter_plain_text(&ChapterPart {
         href: "OEBPS/c.xhtml".to_string(),
         xhtml: chapter(body),
         linear: true,
@@ -203,15 +204,16 @@ fn a_link_of_an_svg_style_is_still_a_link() {
 #[test]
 fn a_prefixed_name_is_another_attribute() {
     let footnotes = |body: &str| {
-        let book = Book {
-            chapters: vec![Chapter {
+        let book = BookParts {
+            chapters: vec![ChapterPart {
                 href: "OEBPS/c.xhtml".to_string(),
                 xhtml: chapter(body),
                 linear: true,
                 ..Default::default()
             }],
             ..Default::default()
-        };
+        }
+        .into_book();
         crate::notes::footnotes(&book).len()
     };
     assert_eq!(
