@@ -984,6 +984,29 @@ fn a_one_image_page_is_stretched_by_the_css_of_the_reading_colors() {
     }
 }
 
+#[test]
+fn a_display_formula_wider_than_the_sheet_is_shrunk_onto_it() {
+    let formula = format!(
+        r#"<math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><mn>{}</mn></math>"#,
+        "2".repeat(100)
+    );
+    let layout = typeset("", &format!("<p>あ</p>{formula}<p>い</p>"));
+    let cells: Vec<Rect> = layout
+        .page
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::Glyph(g) if g.source_char() == '2' => Some(g.cell()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cells.len(), 100);
+    assert!(cells
+        .iter()
+        .all(|c| c.x >= 0.0 && c.x + c.width <= PAGE_W + 0.5 && (c.y - cells[0].y).abs() < 0.5));
+    assert!(glyph(&layout, 'い').y > cells[0].y);
+}
+
 /// 紙の版面は改ページしないので、紙より長い本文と float があっても、紙の分だけを組んで終わる。
 #[test]
 fn a_long_text_beside_a_float_ends_on_one_sheet() {

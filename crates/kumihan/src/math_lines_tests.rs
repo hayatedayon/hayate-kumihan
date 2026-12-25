@@ -1672,3 +1672,66 @@ fn line_break_hints_add_and_demote_candidates() {
     let bad = rows(&as_published(&narrow(&mathml(&inner, false))));
     assert!(bad[0].ends_with('+'), "{bad:?}");
 }
+
+#[test]
+fn a_display_formula_is_broken_into_lines_on_a_fixed_sheet() {
+    let terms = formula("1+1;1+1").replace("<math ", "<math display=\"block\" ");
+    let book = crate::book::BookParts {
+        chapters: vec![crate::book::ChapterPart {
+            href: "OEBPS/c.xhtml".to_string(),
+            xhtml: format!("<html><body>{}{terms}</body></html>", "<p>a</p>".repeat(2)),
+            linear: true,
+            ..Default::default()
+        }],
+        fixed_layout: true,
+        fixed_layout_pages: vec![crate::book::FixedLayoutPage {
+            spine_index: 0,
+            chapter_index: Some(0),
+            href: "OEBPS/c.xhtml".to_string(),
+            idref: None,
+            linear: true,
+            width: Some(600),
+            height: Some(400),
+            image: None,
+            page_spread: None,
+            text_map: None,
+            has_more_than_image: false,
+            reflowable: false,
+            stretched: Default::default(),
+        }],
+        ..Default::default()
+    };
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let family = engine
+        .load_user_font_bytes(SERIF)
+        .unwrap()
+        .families
+        .remove(0);
+    let settings = LayoutSettings {
+        font_family: family,
+        ..Default::default()
+    };
+    FORCE_BREAKS.with(|f| f.set(true));
+    let laid = engine
+        .session(book.into_book())
+        .unwrap()
+        .fixed_layout_single_page_typeset(0, 600.0, 400.0, &settings)
+        .unwrap()
+        .expect("page 0");
+    FORCE_BREAKS.with(|f| f.set(false));
+    let ones: Vec<(f32, f32)> = glyphs(std::slice::from_ref(&laid.page))
+        .iter()
+        .filter(|g| g.source_char() == '1')
+        .map(|g| (g.cell().x, g.cell().y))
+        .collect();
+    // 紙の版面は 1 枚なので、行に分けた式は全部同じ紙に積む。
+    assert_eq!(ones.len(), 4);
+    assert!(
+        ones.iter().all(|&(x, _)| (0.0..600.0).contains(&x)),
+        "{ones:?}"
+    );
+    assert!(ones[3].1 > ones[0].1, "{ones:?}");
+}

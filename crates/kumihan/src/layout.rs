@@ -4621,7 +4621,13 @@ fn lay_out_of_flow(
     };
     let shrink = inline_css.is_none() && (images_only || (!both && !wrapped));
     let (inline, content) = if shrink {
-        let inline = (natural + is + ie).min(inline);
+        // 紙のページでは、折り返せない行の箱は CSS のとおり行の長さになる。残りの幅に
+        // 合わせて縮めると、右端から置いて translate で戻す箱が紙の外に残る。
+        let inline = if shared.paper {
+            natural + is + ie
+        } else {
+            (natural + is + ie).min(inline)
+        };
         (inline, (inline - is - ie).max(0.0))
     } else {
         (inline, content)

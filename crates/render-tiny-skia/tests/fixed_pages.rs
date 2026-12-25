@@ -148,3 +148,15 @@ fn a_book_made_large_and_scaled_down_keeps_what_is_on_the_paper() {
     );
     assert!(!columns[901..].contains(&true), "drawn outside the paper");
 }
+
+#[test]
+fn a_box_past_the_edge_is_as_wide_as_its_line_that_cannot_break() {
+    let columns = inked_columns(
+        r#"<div style="position:absolute;left:100%;top:300px;font-size:100px;white-space:nowrap;transform:translateX(-50%)">口口口口</div>"#,
+    );
+    assert!(
+        columns[720..790].contains(&true),
+        "the box is not moved back by half of its line"
+    );
+    assert!(!columns[901..].contains(&true), "drawn outside the paper");
+}
