@@ -4584,7 +4584,7 @@ mod hidden_text_tests {
             .iter()
             .map(|hit| {
                 let hidden = hit.visibility == HitVisibility::Hidden;
-                (hit.position.char_offset.get(), hidden)
+                (hit.position().char_offset.get(), hidden)
             })
             .collect()
     }

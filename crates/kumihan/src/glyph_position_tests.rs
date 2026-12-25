@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use crate::book::{chapter_plain_text, Book};
 use crate::display::{DisplayItem, GlyphPlacement, Page};
-use crate::location::{CharOffset, TextRange};
+use crate::location::{ChapterRange, CharOffset, TextRange};
 use crate::{Engine, LayoutSettings};
 
 fn book(body: &str, vertical: bool, css: &str) -> Book {
@@ -368,7 +368,7 @@ fn hits_points_selections_and_excerpts_agree_with_the_page_after_preformatted_te
         assert_eq!(hits.len(), 2);
         for at in hits {
             let range = TextRange::new(CharOffset::new(at), CharOffset::new(at + needle.len()));
-            assert_eq!(book.text_range(0, range), "needle");
+            assert_eq!(book.text_in(ChapterRange::new(0, range)), "needle");
             let page = pages
                 .iter()
                 .find(|p| p.char_start.get() <= at && at < p.char_end.get())
@@ -403,7 +403,7 @@ fn hits_points_selections_and_excerpts_agree_with_the_page_after_preformatted_te
                     Some(CharOffset::new(start))
                 );
                 let range = TextRange::new(CharOffset::new(start), CharOffset::new(start + 1));
-                assert_eq!(book.text_range(0, range), g.ch.to_string());
+                assert_eq!(book.text_in(ChapterRange::new(0, range)), g.ch.to_string());
             }
         }
     }

@@ -1436,22 +1436,16 @@ pub struct LoadedFont {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Highlight {
-    /// Chapter of the range.
-    pub chapter_index: usize,
-    /// The highlighted characters of that chapter.
-    pub range: TextRange,
+    /// The highlighted characters.
+    pub range: ChapterRange,
     /// RGBA; alpha below 255 blends over the page background.
     pub color: Color,
 }
 
 impl Highlight {
-    /// A highlight over `range` of one chapter, drawn in `color` (RGBA).
-    pub fn new(chapter_index: usize, range: TextRange, color: Color) -> Self {
-        Self {
-            chapter_index,
-            range,
-            color,
-        }
+    /// A highlight over `range`, drawn in `color` (RGBA).
+    pub fn new(range: ChapterRange, color: Color) -> Self {
+        Self { range, color }
     }
 }
 
@@ -2767,7 +2761,7 @@ mod tests {
         );
         let hits = search_book(&book, "漢字", &SearchOptions::default()).unwrap_or_default();
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].position.char_offset, CharOffset::new(2));
+        assert_eq!(hits[0].position().char_offset, CharOffset::new(2));
         // Query whitespace matches a whitespace run in the text.
         assert_eq!(
             search_book(&book, "行 へ", &SearchOptions::default())
@@ -2988,7 +2982,7 @@ mod tests {
         let book = book_with("<html><body><p>海と海と海。</p></body></html>");
         let mut seen = Vec::new();
         let delivered = search_book_each(&book, "海", &SearchOptions::default(), &mut |hit| {
-            seen.push(hit.position.char_offset);
+            seen.push(hit.position().char_offset);
             seen.len() < 2
         })
         .unwrap();
@@ -3012,12 +3006,12 @@ mod tests {
         let hits = search_book(&book, "regularly", &SearchOptions::default()).unwrap();
         assert_eq!(hits.len(), 1);
         // 2 から始まり、間の soft hyphen 2 つを含んで 11 字。
-        assert_eq!(hits[0].position.char_offset.get(), 2);
-        assert_eq!(hits[0].char_len, 11);
+        assert_eq!(hits[0].position().char_offset.get(), 2);
+        assert_eq!(hits[0].range.len(), 11);
         // 語の端の soft hyphen は範囲に入れない。
         let hits = search_book(&book, "regu", &SearchOptions::default()).unwrap();
         assert_eq!(
-            (hits[0].position.char_offset.get(), hits[0].char_len),
+            (hits[0].position().char_offset.get(), hits[0].range.len()),
             (2, 4)
         );
         // 写した文に soft hyphen が入っていても当たる。soft hyphen だけでは何も当たらない。
@@ -3033,7 +3027,7 @@ mod tests {
         #[cfg(feature = "regex")]
         {
             let hits = search_book(&book, "reg\\w+y", &regex).unwrap();
-            assert_eq!((hits.len(), hits[0].char_len), (1, 11));
+            assert_eq!((hits.len(), hits[0].range.len()), (1, 11));
             // 式に書いた soft hyphen は、除いた後の本文には当たらない。
             assert!(search_book(&book, "regu\u{ad}lar", &regex)
                 .unwrap()
@@ -3084,8 +3078,8 @@ mod tests {
         };
         let hits = search_book(&book, "abc", &opts).unwrap();
         assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].position.char_offset, CharOffset::new(0));
-        assert_eq!(hits[0].char_len, 3);
+        assert_eq!(hits[0].position().char_offset, CharOffset::new(0));
+        assert_eq!(hits[0].range.len(), 3);
     }
 
     #[cfg(feature = "regex")]
@@ -3101,7 +3095,7 @@ mod tests {
         };
         let hits = search_book(&book, "第[0-9]+章", &opts).unwrap();
         assert_eq!(hits.len(), 2);
-        assert_eq!(hits[1].char_len, 4);
+        assert_eq!(hits[1].range.len(), 4);
         // Invalid regex is an error, not a panic or empty result.
         assert!(matches!(
             search_book(&book, "(", &opts),
@@ -3558,9 +3552,9 @@ mod layout_tests {
             assert_eq!(after.char_offset, 5, "vertical={vertical}");
             let hits = search_book(&book, "後の", &SearchOptions::default()).unwrap();
             assert_eq!(hits.len(), 1);
-            assert_eq!(hits[0].position.char_offset, CharOffset::new(5));
+            assert_eq!(hits[0].position().char_offset, CharOffset::new(5));
             assert_eq!(
-                hits[0].position.page_in(&pages),
+                hits[0].position().page_in(&pages),
                 Some(0),
                 "vertical={vertical}"
             );
@@ -4996,15 +4990,24 @@ mod layout_tests {
             0
         );
         assert_eq!(
-            book.text_range(0, TextRange::new(CharOffset::new(1), CharOffset::new(4))),
+            book.text_in(ChapterRange::new(
+                0,
+                TextRange::new(CharOffset::new(1), CharOffset::new(4))
+            )),
             "いうえ"
         );
         assert_eq!(
-            book.text_range(0, TextRange::new(CharOffset::new(4), CharOffset::new(1))),
+            book.text_in(ChapterRange::new(
+                0,
+                TextRange::new(CharOffset::new(4), CharOffset::new(1))
+            )),
             "いうえ"
         );
         assert_eq!(
-            book.text_range(9, TextRange::new(CharOffset::new(0), CharOffset::new(3))),
+            book.text_in(ChapterRange::new(
+                9,
+                TextRange::new(CharOffset::new(0), CharOffset::new(3))
+            )),
             ""
         );
     }
@@ -5031,7 +5034,7 @@ mod layout_tests {
         let cfi = book.cfi_for_position(at).unwrap();
         assert_eq!(book.resolve_cfi(&cfi).unwrap(), at);
         let hits = crate::search::search_book(&book, "終章", &Default::default()).unwrap();
-        assert_eq!(hits.last().unwrap().position, at);
+        assert_eq!(hits.last().unwrap().position(), at);
         let pages = Engine::new()
             .session(book.clone())
             .unwrap()
@@ -5082,7 +5085,7 @@ mod layout_tests {
         let mut crossing = 0;
         for segment in &segments {
             assert_eq!(
-                book.text_range(0, segment.range.range()),
+                book.text_in(ChapterRange::new(0, segment.range.range())),
                 segment.text,
                 "{segment:?}"
             );
@@ -5132,8 +5135,13 @@ mod layout_tests {
             .iter()
             .map(|h| {
                 Highlight::new(
-                    h.position.chapter_index,
-                    TextRange::new(h.position.char_offset, h.position.char_offset + h.char_len),
+                    ChapterRange::new(
+                        h.position().chapter_index,
+                        TextRange::new(
+                            h.position().char_offset,
+                            h.position().char_offset + h.range.len(),
+                        ),
+                    ),
                     Color::rgba(255, 235, 120, 255),
                 )
             })
@@ -5153,12 +5161,12 @@ mod layout_tests {
             let at = pages[0]
                 .items
                 .iter()
-                .position(|i| matches!(i, DisplayItem::Glyph(g) if g.char_offset as usize == hit.position.char_offset.get()))
+                .position(|i| matches!(i, DisplayItem::Glyph(g) if g.char_offset as usize == hit.position().char_offset.get()))
                 .unwrap();
             assert!(
                 matches!(&pages[0].items[at - 1], DisplayItem::Rect(r) if r.color == Color::rgba(255, 235, 120, 255)),
                 "ハイライトの矩形は {} 文字目の字の直前",
-                hit.position.char_offset
+                hit.position().char_offset
             );
         }
         let rects = pages[0]
@@ -5203,13 +5211,17 @@ mod layout_tests {
         let second = plain.chars().position(|c| c == '本').unwrap();
         page.apply_highlights(&[
             Highlight::new(
-                0,
-                TextRange::new(CharOffset::new(first), CharOffset::new(first + 2)),
+                ChapterRange::new(
+                    0,
+                    TextRange::new(CharOffset::new(first), CharOffset::new(first + 2)),
+                ),
                 yellow,
             ),
             Highlight::new(
-                0,
-                TextRange::new(CharOffset::new(second), CharOffset::new(second + 2)),
+                ChapterRange::new(
+                    0,
+                    TextRange::new(CharOffset::new(second), CharOffset::new(second + 2)),
+                ),
                 yellow,
             ),
         ]);
@@ -5259,8 +5271,7 @@ mod layout_tests {
         page.apply_highlights(&[]);
         // 別の章のハイライトも使わない。
         page.apply_highlights(&[Highlight::new(
-            3,
-            TextRange::new(CharOffset::new(0), CharOffset::new(2)),
+            ChapterRange::new(3, TextRange::new(CharOffset::new(0), CharOffset::new(2))),
             Color::rgba(1, 2, 3, 255),
         )]);
         page.insert_behind_text(Vec::new());
@@ -5406,7 +5417,10 @@ mod layout_tests {
             }
             // Plain-text offsets unchanged by the cell separator.
             assert_eq!(
-                book.text_range(0, TextRange::new(CharOffset::new(0), CharOffset::new(3))),
+                book.text_in(ChapterRange::new(
+                    0,
+                    TextRange::new(CharOffset::new(0), CharOffset::new(3))
+                )),
                 "時刻\u{3000}"
             );
         }
@@ -7496,10 +7510,10 @@ mod linear_tests {
             .is_empty());
         let hits = search_book(&book, "注釈", &in_flow).unwrap();
         assert_eq!(hits.len(), 60);
-        assert!(hits.iter().all(|h| h.position.chapter_index == 1));
+        assert!(hits.iter().all(|h| h.position().chapter_index == 1));
         // Hits come in spine order across the whole book.
         let all = search_book(&book, "です", &in_flow).unwrap();
-        let chapters: Vec<usize> = all.iter().map(|h| h.position.chapter_index).collect();
+        let chapters: Vec<usize> = all.iter().map(|h| h.position().chapter_index).collect();
         assert!(chapters.windows(2).all(|w| w[0] <= w[1]));
         assert_eq!(all.len(), 240);
         assert_eq!(
@@ -8488,8 +8502,7 @@ mod coverage_tests {
         let _ = bookmark_heading(&book, BookPosition::new(0, CharOffset::new(0)));
         let _ = dictionary_context(
             &book,
-            0,
-            TextRange::new(CharOffset::new(0), CharOffset::new(2)),
+            ChapterRange::new(0, TextRange::new(CharOffset::new(0), CharOffset::new(2))),
             3,
         );
         let _ = dictionary_lookup(&book, BookPosition::new(0, CharOffset::new(0)), 3);

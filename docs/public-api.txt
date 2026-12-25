@@ -4,7 +4,7 @@ Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, vertic
     .from_html:fn(html: &str, title_hint: &str) -> Result<Book>
     .warnings:fn(self: &Self) -> &[BookWarning]
     .info:fn(self: &Self) -> BookInfo
-    .text_range:fn(self: &Self, chapter_index: usize, range: TextRange) -> String
+    .text_in:fn<impl Into<BookRange>>(self: &Self, range: impl Into) -> String
     .image_info:fn(self: &Self, href: &str) -> Option<ImageInfo>
     .image_infos:fn(self: &Self) -> Vec<ImageInfo>
     .cover_bytes:fn(self: &Self) -> Option<Arc<[u8]>>
@@ -202,9 +202,9 @@ GlyphPlacement | struct | {  ..private }
     .image_position:fn(self: &Self, image: &GlyphImage) -> Point
     .effects:fn(self: &Self) -> &DisplayEffects
     .effects_mut:fn(self: &mut Self) -> &mut DisplayEffects
-Highlight | struct [non_exhaustive] | { chapter_index: usize, range: TextRange, color: Color }
+Highlight | struct [non_exhaustive] | { range: ChapterRange, color: Color }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
-    .new:fn(chapter_index: usize, range: TextRange, color: Color) -> Self
+    .new:fn(range: ChapterRange, color: Color) -> Self
 HitVisibility | enum [non_exhaustive] | { NotChecked, Visible, Hidden }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
 Hyphenation | enum [non_exhaustive] | { Auto, FollowCss, Off }
@@ -384,8 +384,9 @@ RectPlacement | struct | {  ..private }
 Result | type_alias | = std::result::Result<T, E>
 ScrollMode | enum [non_exhaustive] | { Flow, Stacked }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
-SearchHit | struct [non_exhaustive] | { position: BookPosition, char_len: usize, snippet: String, in_reading: bool, visibility: HitVisibility }
+SearchHit | struct [non_exhaustive] | { range: ChapterRange, snippet: String, in_reading: bool, visibility: HitVisibility }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    .position:fn(self: &Self) -> BookPosition
 SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normalize_width: bool, regex: bool, chapter_start: usize, chapter_end: Option<usize>, max_hits: usize, non_linear: NonLinear, readings: bool, fold_kana: bool, fold_diacritics: bool, whole_words: bool, skip_hidden: bool }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
 TextRange | struct | {  ..private }
@@ -410,13 +411,13 @@ VALUE_FORMAT | constant | u32
 WritingMode | enum | { Vertical, Horizontal }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
 assist | mod | 
-assist::A11yNode | struct [non_exhaustive] | { role: A11yRole, level: usize, text: String, chapter_index: usize, char_start: CharOffset, char_end: CharOffset, epub_types: Vec<String> }
+assist::A11yNode | struct [non_exhaustive] | { role: A11yRole, level: usize, text: String, range: ChapterRange, epub_types: Vec<String> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
 assist::A11yRole | enum [non_exhaustive] | { Heading, Paragraph, ListItem, BlockQuote, TableCell, TableHeader, Figure, Image, Caption, Note, Separator }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
-assist::DictionaryLookup | struct [non_exhaustive] | { chapter_index: usize, char_start: CharOffset, char_end: CharOffset, word: String, lemma_candidates: Vec<String>, before: String, after: String }
+assist::DictionaryLookup | struct [non_exhaustive] | { range: ChapterRange, word: String, lemma_candidates: Vec<String>, before: String, after: String }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
-assist::RubyReading | struct [non_exhaustive] | { range: TextRange, base: String, reading: String }
+assist::RubyReading | struct [non_exhaustive] | { range: ChapterRange, base: String, reading: String }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
 assist::accessibility_tree | function | fn(book: &Book, chapter_index: usize) -> Vec<A11yNode>
 assist::dictionary_lookup | function | fn(book: &Book, position: BookPosition, context_chars: usize) -> Option<DictionaryLookup>
@@ -430,7 +431,7 @@ book::Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, 
     .from_html:fn(html: &str, title_hint: &str) -> Result<Book>
     .warnings:fn(self: &Self) -> &[BookWarning]
     .info:fn(self: &Self) -> BookInfo
-    .text_range:fn(self: &Self, chapter_index: usize, range: TextRange) -> String
+    .text_in:fn<impl Into<BookRange>>(self: &Self, range: impl Into) -> String
     .image_info:fn(self: &Self, href: &str) -> Option<ImageInfo>
     .image_infos:fn(self: &Self) -> Vec<ImageInfo>
     .cover_bytes:fn(self: &Self) -> Option<Arc<[u8]>>
@@ -543,11 +544,11 @@ cfi::ChapterCfi | struct | {  ..private }
     .resolve_range:fn(self: &Self, cfi: &str) -> Result<TextRange>
     .resolve_detailed:fn(self: &Self, cfi: &str) -> Result<CfiResolution<TextRange>>
 contents | mod | 
-contents::BookLink | struct [non_exhaustive] | { chapter_index: usize, char_offset: CharOffset, text: String, href: String, kind: LinkKind, target_chapter: Option<usize>, target_offset: Option<CharOffset> }
+contents::BookLink | struct [non_exhaustive] | { at: BookPosition, target: Option<BookPosition>, text: String, href: String, kind: LinkKind }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
 contents::BookStats | struct [non_exhaustive] | { chapters: Vec<ChapterStats>, total_chars: usize, total_chars_all: usize, total_images: usize, total_links: usize, toc_entries: usize, estimated_minutes: f32 }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
-contents::ChapterImage | struct [non_exhaustive] | { chapter_index: usize, char_offset: CharOffset, href: String, alt: String, inline_svg: bool }
+contents::ChapterImage | struct [non_exhaustive] | { at: BookPosition, href: String, alt: String, inline_svg: bool }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
 contents::ChapterStats | struct [non_exhaustive] | { chapter_index: usize, href: String, linear: bool, chars: usize, images: usize, links: usize }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
@@ -815,18 +816,18 @@ lazy::ChapterInfo | struct [non_exhaustive] | { href: String, linear: bool, spin
 lazy::load_book_resource | function | fn(path: &Path, href: &str) -> Result<Vec<u8>>
 lazy::open_book_info | function | fn(path: &Path) -> Result<BookInfo>
 media_overlay | mod | 
-media_overlay::OverlayPosition | struct [non_exhaustive] | { chapter_index: usize, clip_index: usize, char_offset: Option<CharOffset>, audio_href: String, clip_elapsed_ms: u64 }
+media_overlay::OverlayPosition | struct [non_exhaustive] | { position: BookPosition, anchored: bool, clip_index: usize, audio_href: String, clip_elapsed_ms: u64 }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
 media_overlay::overlay_position_at | function | fn(book: &Book, chapter_index: usize, time_ms: u64) -> Option<OverlayPosition>
 media_overlay::overlay_time_for_offset | function | fn(book: &Book, position: BookPosition) -> Option<u64>
 media_overlay::overlay_total_duration_ms | function | fn(book: &Book) -> u64
 notes | mod | 
-notes::Footnote | struct [non_exhaustive] | { kind: NoteKind, id: Option<String>, chapter_index: usize, char_start: CharOffset, char_end: CharOffset, text: String, truncated: bool }
+notes::Footnote | struct [non_exhaustive] | { kind: NoteKind, id: Option<String>, range: ChapterRange, text: String, truncated: bool }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
 notes::MAX_NOTE_TEXT_CHARS | constant | usize
 notes::NoteKind | enum [non_exhaustive] | { Footnote, Endnote, Rearnote, Aside }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
-notes::NoteReference | struct [non_exhaustive] | { chapter_index: usize, char_start: CharOffset, char_end: CharOffset, label: String, href: String, target_chapter: Option<usize>, target_offset: Option<CharOffset>, note: Option<Footnote> }
+notes::NoteReference | struct [non_exhaustive] | { range: ChapterRange, target: Option<BookPosition>, label: String, href: String, note: Option<Footnote> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
 notes::footnote_for_href | function | fn(book: &Book, href: &str) -> Option<Footnote>
 notes::footnotes | function | fn(book: &Book) -> Vec<Footnote>
@@ -837,7 +838,7 @@ open_info | function | fn<impl AsRef<Path>>(path: impl AsRef) -> Result<BookInfo
 open_info_reader | function | fn<R>(reader: R, format: Format) -> Result<BookInfo>
 open_reader | function | fn<R>(reader: R, format: Format) -> Result<Book>
 reading | mod | 
-reading::DictionaryContext | struct [non_exhaustive] | { chapter_index: usize, selection_start: CharOffset, selection_end: CharOffset, selected: String, before: String, after: String, context: String, context_start: CharOffset, context_end: CharOffset }
+reading::DictionaryContext | struct [non_exhaustive] | { selection: ChapterRange, context: TextRange, context_text: String, selected: String, before: String, after: String }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
 reading::PageLabel | struct [non_exhaustive] | { page_index: usize, label: String, print_label: Option<String>, source: PageLabelSource }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
@@ -855,7 +856,7 @@ reading::SpreadOptions | struct [non_exhaustive] | { page_width: f32, page_heigh
 reading::SpreadPlacement | struct [non_exhaustive] | { page_index: usize, left: bool, x: f32, y: f32, w: f32, h: f32 }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
 reading::bookmark_heading | function | fn(book: &Book, position: BookPosition) -> Option<String>
-reading::dictionary_context | function | fn(book: &Book, chapter_index: usize, range: TextRange, context_chars: usize) -> Option<DictionaryContext>
+reading::dictionary_context | function | fn(book: &Book, selection: ChapterRange, context_chars: usize) -> Option<DictionaryContext>
 reading::joins_spread | function | fn(mode: WritingMode, gutter: f32) -> bool
 reading::page_excerpt | function | fn(book: &Book, position: BookPosition) -> String
 reading::page_labels | function | fn(book: &Book, pages: &[Page]) -> Vec<PageLabel>
@@ -869,8 +870,9 @@ search::HitVisibility | enum [non_exhaustive] | { NotChecked, Visible, Hidden }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
 search::SearchError | enum [non_exhaustive] | { InvalidRegex(String), QueryTooLong, InvalidInput(String) }
     traits: Clone, Debug, Display, Eq, Error, From, PartialEq, StructuralPartialEq
-search::SearchHit | struct [non_exhaustive] | { position: BookPosition, char_len: usize, snippet: String, in_reading: bool, visibility: HitVisibility }
+search::SearchHit | struct [non_exhaustive] | { range: ChapterRange, snippet: String, in_reading: bool, visibility: HitVisibility }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
+    .position:fn(self: &Self) -> BookPosition
 search::SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normalize_width: bool, regex: bool, chapter_start: usize, chapter_end: Option<usize>, max_hits: usize, non_linear: NonLinear, readings: bool, fold_kana: bool, fold_diacritics: bool, whole_words: bool, skip_hidden: bool }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
 search::search_book | function | fn(book: &Book, query: &str, options: &SearchOptions) -> Result<Vec<SearchHit>, SearchError>

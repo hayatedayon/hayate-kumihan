@@ -14,7 +14,7 @@ use std::sync::Arc;
 pub(crate) use crate::error::{Error, Result};
 pub use crate::html::{chapter_plain_text, SemanticEntry};
 use crate::image::{guess_image_media_type, image_dimensions, svg_dimensions};
-use crate::location::{CharOffset, TextRange};
+use crate::location::{BookRange, CharOffset};
 use crate::ErrorKind;
 
 /// Image bytes of a loader, in the shape [`Book`] keeps them.
@@ -1077,21 +1077,24 @@ impl Book {
         crate::info::BookInfo::of_book(self)
     }
 
-    /// Plain text of a char range in one chapter, for copying a
-    /// selection made with [`Page::caret_offset_at_point`](crate::Page::caret_offset_at_point).
-    /// Out-of-range ends are clamped, and the ends may be given in either
-    /// order. An unknown chapter gives an empty string.
-    pub fn text_range(&self, chapter_index: usize, range: TextRange) -> String {
-        let (start, end) = (range.start(), range.end());
-        let Some(chapter) = self.chapters.get(chapter_index) else {
-            return String::new();
-        };
-        let plain: Vec<char> = chapter_plain_text(chapter).chars().collect();
-        let (lo, hi) = (
-            start.min(end).get().min(plain.len()),
-            start.max(end).get().min(plain.len()),
-        );
-        plain[lo..hi].iter().collect()
+    /// Plain text of a range, for copying a selection made with
+    /// [`Page::caret_offset_at_point`](crate::Page::caret_offset_at_point).
+    /// It takes a [`ChapterRange`](crate::ChapterRange) or a [`BookRange`]; the text of the
+    /// chapters of a range that crosses them is joined with nothing in
+    /// between. Ends past the end of a chapter are clamped, and chapters the
+    /// book does not have give no text.
+    pub fn text_in(&self, range: impl Into<BookRange>) -> String {
+        let mut text = String::new();
+        for part in range.into().chapter_ranges(self) {
+            let chapter = &self.chapters[part.chapter_index()];
+            text.extend(
+                chapter_plain_text(chapter)
+                    .chars()
+                    .skip(part.range().start().get())
+                    .take(part.len()),
+            );
+        }
+        text
     }
 
     /// Facts about one source image, for zoom display from the

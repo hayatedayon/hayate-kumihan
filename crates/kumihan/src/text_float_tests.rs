@@ -538,14 +538,14 @@ fn search_hits_and_selection_rectangles_land_on_the_right_glyphs() {
     // 本文の中の検索。
     let hits = search_book(&b, "ほまれ", &SearchOptions::default()).unwrap();
     assert_eq!(hits.len(), 1);
-    let hit = hits[0].position.char_offset.get() as u32;
+    let hit = hits[0].position().char_offset.get() as u32;
     let g = glyph_at(&pages, hit);
     assert_eq!(g.ch, 'ほ');
     assert_eq!(glyph_at(&pages, hit + 1).ch, 'ま');
     // ラベルの中の検索。
     let hits = search_book(&b, "三", &SearchOptions::default()).unwrap();
     assert_eq!(
-        glyph_at(&pages, hits[0].position.char_offset.get() as u32).ch,
+        glyph_at(&pages, hits[0].position().char_offset.get() as u32).ch,
         '三'
     );
     // ラベルから本文へ選ぶと、矩形が字の上にある。

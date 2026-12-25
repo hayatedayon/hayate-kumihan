@@ -10,12 +10,16 @@ use crate::location::{BookPosition, CharOffset};
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct OverlayPosition {
-    /// Chapter of the active clip.
-    pub chapter_index: usize,
+    /// Where the clip's text starts. When [`OverlayPosition::anchored`] is
+    /// false, it is only the start of the chapter.
+    pub position: BookPosition,
+    /// Whether the text of the clip was found. It is false for a clip whose
+    /// fragment the chapter does not have. A host that turns pages along with
+    /// the audio should then stay on the page it is on, not go to
+    /// [`OverlayPosition::position`].
+    pub anchored: bool,
     /// Index of the active clip inside its overlay.
     pub clip_index: usize,
-    /// Char offset of the active clip's text anchor.
-    pub char_offset: Option<CharOffset>,
     /// Archive path of the audio resource.
     pub audio_href: String,
     /// Milliseconds into the active clip.
@@ -59,9 +63,12 @@ pub fn overlay_position_at(
     }
     let clip = &overlay.clips[chosen];
     Some(OverlayPosition {
-        chapter_index,
+        position: BookPosition::new(
+            chapter_index,
+            clip.char_offset.unwrap_or(CharOffset::new(0)),
+        ),
+        anchored: clip.char_offset.is_some(),
         clip_index: chosen,
-        char_offset: clip.char_offset,
         audio_href: clip.audio_href.clone(),
         clip_elapsed_ms: time_ms.saturating_sub(clip.clip_begin_ms),
     })
@@ -191,5 +198,28 @@ mod tests {
         );
         assert_eq!(overlay_total_duration_ms(&book), 10_000);
         assert!(overlay_position_at(&book, 1, 0).is_none());
+    }
+
+    #[test]
+    fn a_clip_without_a_place_in_the_text_says_so() {
+        let mut book = sample_book();
+        let clip = |begin, char_offset| OverlayClip {
+            fragment: None,
+            char_offset,
+            audio_href: "a.mp3".into(),
+            clip_begin_ms: begin,
+            clip_end_ms: None,
+        };
+        book.media_overlays = vec![MediaOverlay {
+            chapter_index: Some(1),
+            smil_href: "c2.smil".into(),
+            duration_ms: None,
+            clips: vec![clip(0, Some(CharOffset::new(0))), clip(1000, None)],
+        }];
+        let found = overlay_position_at(&book, 1, 0).unwrap();
+        assert!(found.anchored);
+        let lost = overlay_position_at(&book, 1, 1000).unwrap();
+        assert!(!lost.anchored);
+        assert_eq!(lost.position, BookPosition::new(1, CharOffset::new(0)));
     }
 }

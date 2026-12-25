@@ -4,7 +4,7 @@
 
 use crate::book::Book;
 use crate::html::{parse_chapter_without_relations, Block, Inline};
-use crate::location::{BookPosition, CharOffset, TextRange};
+use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
 use crate::search::SearchHit;
 
 // ---------- accessibility tree ----------
@@ -48,12 +48,8 @@ pub struct A11yNode {
     /// Spoken text: ruby readings follow their base in
     /// parentheses, images speak their alt text.
     pub text: String,
-    /// Chapter of the block.
-    pub chapter_index: usize,
-    /// Offset of the first character of the block.
-    pub char_start: CharOffset,
-    /// Offset after the last character of the block.
-    pub char_end: CharOffset,
+    /// The characters, in the chapter's plain text.
+    pub range: ChapterRange,
     /// `epub:type` values on the block, when declared.
     pub epub_types: Vec<String>,
 }
@@ -67,8 +63,8 @@ pub struct A11yNode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RubyReading {
-    /// Where the base text is, counted in the chapter's plain text.
-    pub range: TextRange,
+    /// The characters of the base text, in the chapter's plain text.
+    pub range: ChapterRange,
     /// The text the reading sits over (the characters in `range`).
     pub base: String,
     /// The reading itself, as written in the `rt` element.
@@ -96,7 +92,8 @@ pub struct RubyReading {
 /// assert_eq!(readings.len(), 1);
 /// assert_eq!(readings[0].base, "気");
 /// assert_eq!(readings[0].reading, "マジ");
-/// assert_eq!((readings[0].range.start().get(), readings[0].range.end().get()), (1, 2));
+/// let range = readings[0].range.range();
+/// assert_eq!((range.start().get(), range.end().get()), (1, 2));
 /// ```
 pub fn ruby_readings(book: &Book, chapter_index: usize) -> Vec<RubyReading> {
     crate::book::guarded_default(|| {
@@ -108,7 +105,7 @@ pub fn ruby_readings(book: &Book, chapter_index: usize) -> Vec<RubyReading> {
             .blocks
             .iter()
             .flat_map(Block::inline_ranges)
-            .filter_map(|(inline, range)| ruby_reading_of(inline, range))
+            .filter_map(|(inline, range)| ruby_reading_of(inline, chapter_index, range))
             .collect()
     })
 }
@@ -116,7 +113,11 @@ pub fn ruby_readings(book: &Book, chapter_index: usize) -> Vec<RubyReading> {
 /// The reading an inline carries, when it is a ruby with a reading. Both
 /// [`ruby_readings`] and [`accessibility_tree`] take readings from here, so
 /// they cannot disagree.
-pub(crate) fn ruby_reading_of(inline: &Inline, range: TextRange) -> Option<RubyReading> {
+pub(crate) fn ruby_reading_of(
+    inline: &Inline,
+    chapter_index: usize,
+    range: TextRange,
+) -> Option<RubyReading> {
     let Inline::Ruby { base, rt, .. } = inline else {
         return None;
     };
@@ -124,7 +125,7 @@ pub(crate) fn ruby_reading_of(inline: &Inline, range: TextRange) -> Option<RubyR
         return None;
     }
     Some(RubyReading {
-        range,
+        range: ChapterRange::new(chapter_index, range),
         base: base.clone(),
         reading: rt.clone(),
     })
@@ -160,7 +161,7 @@ pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Vec<A11yNode> {
                         base, char_offset, ..
                     } => {
                         text.push_str(base);
-                        if let Some(ruby) = ruby_reading_of(inline, range) {
+                        if let Some(ruby) = ruby_reading_of(inline, chapter_index, range) {
                             text.push_str(&format!("（{}）", ruby.reading));
                         }
                         char_start.get_or_insert(*char_offset);
@@ -206,9 +207,13 @@ pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Vec<A11yNode> {
                     role,
                     level,
                     text: trimmed,
-                    chapter_index,
-                    char_start: CharOffset::new(char_start.unwrap_or(0)),
-                    char_end: CharOffset::new(char_end),
+                    range: ChapterRange::new(
+                        chapter_index,
+                        TextRange::new(
+                            CharOffset::new(char_start.unwrap_or(0)),
+                            CharOffset::new(char_end),
+                        ),
+                    ),
                     epub_types: epub_types.clone(),
                 });
             }
@@ -221,9 +226,10 @@ pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Vec<A11yNode> {
                     } else {
                         alt
                     },
-                    chapter_index,
-                    char_start: CharOffset::new(at),
-                    char_end: CharOffset::new(at),
+                    range: ChapterRange::new(
+                        chapter_index,
+                        TextRange::empty_at(CharOffset::new(at)),
+                    ),
                     epub_types: epub_types.clone(),
                 });
             }
@@ -238,12 +244,8 @@ pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Vec<A11yNode> {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct DictionaryLookup {
-    /// Chapter of the word.
-    pub chapter_index: usize,
-    /// Offset of the first character of the word.
-    pub char_start: CharOffset,
-    /// Offset after the last character of the word.
-    pub char_end: CharOffset,
+    /// The characters, in the chapter's plain text.
+    pub range: ChapterRange,
     /// The word at the caret, expanded to script boundaries.
     pub word: String,
     /// Lemma candidates, most likely first (the word itself is
@@ -360,9 +362,10 @@ pub fn dictionary_lookup(
             .iter()
             .collect();
         Some(DictionaryLookup {
-            chapter_index,
-            char_start: CharOffset::new(start),
-            char_end: CharOffset::new(end),
+            range: ChapterRange::new(
+                chapter_index,
+                TextRange::new(CharOffset::new(start), CharOffset::new(end)),
+            ),
             lemma_candidates: lemma_candidates(&word),
             word,
             before,
@@ -464,15 +467,10 @@ pub fn hit_context(
     context_chars: usize,
 ) -> Option<(String, String, String)> {
     crate::book::guarded_default(|| {
-        let chapter = book.chapters.get(hit.position.chapter_index)?;
+        let chapter = book.chapters.get(hit.range.chapter_index())?;
         let plain: Vec<char> = crate::book::chapter_plain_text(chapter).chars().collect();
-        let start = hit.position.char_offset.get().min(plain.len());
-        let end = hit
-            .position
-            .char_offset
-            .get()
-            .saturating_add(hit.char_len)
-            .min(plain.len());
+        let start = hit.range.range().start().get().min(plain.len());
+        let end = hit.range.range().end().get().min(plain.len());
         let after_end = end.saturating_add(context_chars).min(plain.len());
         let before: String = plain[start.saturating_sub(context_chars)..start]
             .iter()
@@ -538,10 +536,10 @@ mod tests {
         // 罫線は字を持たない。位置は、その後ろの本文が始まる所にある。
         assert_eq!(nodes[1].text, "");
         assert_eq!(
-            (nodes[1].char_start, nodes[1].char_end),
+            (nodes[1].range.range().start(), nodes[1].range.range().end()),
             (CharOffset::new(2), CharOffset::new(2))
         );
-        assert_eq!(nodes[2].char_start, CharOffset::new(2));
+        assert_eq!(nodes[2].range.range().start(), CharOffset::new(2));
     }
 
     #[test]
@@ -556,19 +554,19 @@ mod tests {
         for ruby in &readings {
             let found: String = plain
                 .chars()
-                .skip(ruby.range.start().get())
+                .skip(ruby.range.range().start().get())
                 .take(ruby.range.len())
                 .collect();
             assert_eq!(found, ruby.base, "the range holds the base text");
         }
         assert_eq!(readings[0].reading, "かんじ");
         assert_eq!(
-            readings[0].range,
+            readings[0].range.range(),
             TextRange::new(CharOffset::new(3), CharOffset::new(5))
         );
         assert_eq!(readings[1].reading, "マジ");
         assert_eq!(
-            readings[1].range,
+            readings[1].range.range(),
             TextRange::new(CharOffset::new(6), CharOffset::new(8))
         );
         assert_eq!(readings[2].base, "海");
@@ -614,8 +612,13 @@ mod tests {
     fn hit_context_survives_offsets_and_lengths_at_the_limits() {
         let book = book("<html><body><p>あいうえお</p></body></html>");
         let hit = |offset: usize, len: usize| SearchHit {
-            position: BookPosition::new(0, CharOffset::new(offset)),
-            char_len: len,
+            range: ChapterRange::new(
+                0,
+                TextRange::new(
+                    CharOffset::new(offset),
+                    CharOffset::new(offset.saturating_add(len)),
+                ),
+            ),
             snippet: String::new(),
             in_reading: false,
             visibility: crate::HitVisibility::NotChecked,
