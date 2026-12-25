@@ -113,6 +113,8 @@ Color | struct | { r: u8, g: u8, b: u8, a: u8 }
     .rgba:fn(r: u8, g: u8, b: u8, a: u8) -> Self
     .rgb:fn(r: u8, g: u8, b: u8) -> Self
     .to_array:fn(self: Self) -> [u8; 4]
+ColorScheme | enum [non_exhaustive] | { Light, Dark }
+    traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
 DisplayItem | enum [non_exhaustive] | { Glyph(GlyphPlacement), Rect(RectPlacement), Image(ImagePlacement) }
     traits: Clone, Debug
     .translate:fn(self: &mut Self, dx: f32, dy: f32)
@@ -250,7 +252,7 @@ LayoutControl | struct | {  ..private }
     .on_progress:fn<impl FnMut(Progress) + 'a>(self: Self, report: impl FnMut+?) -> Self
 LayoutEnvironmentKey | struct | (_)
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
-LayoutSettings | struct [non_exhaustive] | { page_width: f32, page_height: f32, margin: Option<f32>, margin_top: Option<f32>, margin_right: Option<f32>, margin_bottom: Option<f32>, margin_left: Option<f32>, first_page_side: Option<PageSide>, max_line_length: Option<f32>, font_size: f32, font_family: String, override_css_font_family: bool, latin_font_family: Option<String>, generic_families: BTreeMap<GenericFamily, Vec<String>>, line_pitch: Option<f32>, ruby_scale: f32, ruby_visible: bool, letter_spacing: f32, writing_mode: Option<WritingMode>, text_color: Option<Color>, background_color: Option<Color>, override_css_color: bool, non_linear: NonLinear, user_css: Option<Arc<str>>, default_language: Option<String>, hyphenation: Hyphenation }
+LayoutSettings | struct [non_exhaustive] | { page_width: f32, page_height: f32, margin: Option<f32>, margin_top: Option<f32>, margin_right: Option<f32>, margin_bottom: Option<f32>, margin_left: Option<f32>, first_page_side: Option<PageSide>, max_line_length: Option<f32>, font_size: f32, font_family: String, override_css_font_family: bool, latin_font_family: Option<String>, generic_families: BTreeMap<GenericFamily, Vec<String>>, line_pitch: Option<f32>, ruby_scale: f32, ruby_visible: bool, letter_spacing: f32, writing_mode: Option<WritingMode>, text_color: Option<Color>, background_color: Option<Color>, color_scheme: ColorScheme, override_css_color: bool, non_linear: NonLinear, user_css: Option<Arc<str>>, default_language: Option<String>, hyphenation: Hyphenation }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     .with_user_css:fn<impl Into<std::sync::Arc<str>>>(self: Self, css: impl Into) -> Self
     .validate:fn(self: &Self) -> Result<()>

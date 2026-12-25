@@ -285,6 +285,7 @@ pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
         background_color,
         override_css_color,
         non_linear,
+        color_scheme,
         user_css,
         default_language: _,
         hyphenation,
@@ -367,6 +368,11 @@ pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
     h.option(*text_color, KeyWriter::color);
     h.option(*background_color, KeyWriter::color);
     h.bool(*override_css_color);
+    // 既定の明るい配色は書かず、前の設定の鍵を変えない。
+    match color_scheme {
+        crate::ColorScheme::Light => {}
+        crate::ColorScheme::Dark => h.str("color-scheme-dark"),
+    }
     // Written only for `InFlow`, so a cache made under the default
     // stays valid and the two values never share one.
     if *non_linear == NonLinear::InFlow {
@@ -769,6 +775,11 @@ mod tests {
             "override_css_color",
             &|s| s.override_css_color = true,
             14_899_204_922_427_520_179,
+        );
+        add(
+            "color_scheme_dark",
+            &|s| s.color_scheme = crate::ColorScheme::Dark,
+            10_297_533_624_127_056_559,
         );
         add(
             "non_linear_in_flow",

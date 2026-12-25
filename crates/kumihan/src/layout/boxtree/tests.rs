@@ -22,6 +22,7 @@ fn build(css_text: &str, body: &str) -> Parsed {
         root_line_height: 1.8,
         abs_scale: 1.0,
         match_work: None,
+        color_scheme: crate::ColorScheme::Light,
     };
     let mut cache = StyleCache::new();
     let tree = build_box_tree(&mut cache, &blocks, &elems, &sheet, &ctx);

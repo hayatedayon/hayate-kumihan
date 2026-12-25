@@ -146,8 +146,8 @@ pub struct BookSession {
     hidden_key: Option<HiddenKey>,
 }
 
-/// 隠れた字の範囲を左右する設定の値（ページの幅と高さと字の大きさ、利用者の CSS）。
-type HiddenKey = ([u32; 3], Option<String>);
+/// 隠れた字の範囲を左右する設定の値（ページの幅と高さと字の大きさ、配色、利用者の CSS）。
+type HiddenKey = ([u32; 3], crate::ColorScheme, Option<String>);
 
 impl std::fmt::Debug for BookSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -533,14 +533,19 @@ impl BookSession {
             settings.page_height.to_bits(),
             settings.font_size.to_bits(),
         ];
-        let same = self.hidden_key.as_ref().is_some_and(|(kept, user_css)| {
-            *kept == size && user_css.as_deref() == settings.user_css.as_deref()
-        });
+        let same = self
+            .hidden_key
+            .as_ref()
+            .is_some_and(|(kept, scheme, user_css)| {
+                *kept == size
+                    && *scheme == settings.color_scheme
+                    && user_css.as_deref() == settings.user_css.as_deref()
+            });
         if !same {
             self.hidden.clear();
             self.hidden_sheet = None;
             let user_css = settings.user_css.as_deref().map(str::to_string);
-            self.hidden_key = Some((size, user_css));
+            self.hidden_key = Some((size, settings.color_scheme, user_css));
         }
         let ceilings = self.ceilings;
         let book = &self.book;
@@ -4926,6 +4931,21 @@ mod hidden_text_tests {
             ..narrow.clone()
         };
         assert!(found(&mut session, &user, "犬", &options)[0].1);
+    }
+
+    #[test]
+    fn the_hidden_ranges_follow_the_colour_scheme() {
+        let style = "@media (prefers-color-scheme: dark) { .light { display: none } }";
+        let mut session = session(style, "<p class=\"light\">猫</p><p>犬</p>");
+        let options = SearchOptions::default();
+        let light = LayoutSettings::default();
+        let dark = LayoutSettings {
+            color_scheme: crate::ColorScheme::Dark,
+            ..LayoutSettings::default()
+        };
+        assert_eq!(found(&mut session, &light, "猫", &options), [(0, false)]);
+        assert_eq!(found(&mut session, &dark, "猫", &options), [(0, true)]);
+        assert_eq!(found(&mut session, &light, "猫", &options), [(0, false)]);
     }
 
     #[test]

@@ -1719,6 +1719,8 @@ pub struct ResolveContext<'w> {
     /// 字に付く絶対の長さ（`font-size`・`line-height`・`text-indent`・`letter-spacing`・
     /// `word-spacing` の px・pt など）に掛ける倍率。設定の字の大きさ（CSS の `medium`）を 16 で割った値。
     pub abs_scale: f32,
+    /// `prefers-color-scheme` の答え。
+    pub color_scheme: crate::ColorScheme,
     /// セレクタの照合に使える残りの仕事量（[`MAX_MATCH_WORK_PER_CHAPTER`]）。組版の 1 回ごとに
     /// 持つ。`None` は上限なし。
     pub match_work: Option<&'w Cell<u64>>,
@@ -7185,7 +7187,7 @@ fn parse_tracks(v: &str, em: f32, ctx: &ResolveContext) -> Vec<TrackSize> {
 /// (min-/max-), orientation, aspect-ratio (min-/max-),
 /// resolution-ish features are treated as matching only when
 /// they ask for a screen-like density, `prefers-color-scheme`
-/// (light), `hover`/`pointer` (none/coarse: touch reader),
+/// (the context's scheme; light here), `hover`/`pointer` (none/coarse: touch reader),
 /// `update` (fast). Unknown features make that query false,
 /// per spec.
 pub(crate) fn eval_media_query(query: &str, width: f32, height: f32) -> bool {
@@ -7200,6 +7202,7 @@ pub(crate) fn eval_media_query(query: &str, width: f32, height: f32) -> bool {
             line_height: 1.8,
             root_line_height: 1.8,
             abs_scale: 1.0,
+            color_scheme: crate::ColorScheme::Light,
             match_work: None,
         },
     )
@@ -7320,10 +7323,12 @@ fn eval_media_feature(feature: &str, ctx: &ResolveContext) -> bool {
                 _ => (actual - target).abs() < 0.01,
             }
         }
-        // A paged reader on a screen: light scheme by default,
-        // no hover, coarse pointer, fast update, no reduced
+        // A paged reader on a screen: no hover, coarse pointer, fast update, no reduced
         // motion preference declared.
-        "prefers-color-scheme" => value == Some("light"),
+        "prefers-color-scheme" => match ctx.color_scheme {
+            crate::ColorScheme::Light => value == Some("light"),
+            crate::ColorScheme::Dark => value == Some("dark"),
+        },
         // Static reader environment: no scripting, paged
         // overflow, standalone display, sRGB output.
         "scripting" => value == Some("none"),
@@ -8995,6 +9000,7 @@ mod tests {
             line_height: 1.8,
             root_line_height: 1.8,
             abs_scale: 1.0,
+            color_scheme: crate::ColorScheme::Light,
             match_work: None,
         }
     }
@@ -10095,6 +10101,7 @@ mod security_tests {
             line_height: 1.8,
             root_line_height: 1.8,
             abs_scale: 1.0,
+            color_scheme: crate::ColorScheme::Light,
             match_work: None,
         }
     }
