@@ -115,8 +115,20 @@ jobs:
       - name: cargo check
         run: cargo check --workspace --all-targets --locked
 
+      # 「書き方を変えても結果が同じはず」の検査（tools/verify）が落ちたときは、小さくした例を
+      # 成果物に残す。この検査が動くのはこのジョブだけ。
       - name: Tests
+        env:
+          VERIFY_INVARIANT_OUT: ${{ runner.temp }}/kumihan-invariant
         run: cargo test --workspace --locked
+
+      - name: Keep the examples of a failed invariance check
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kumihan-invariant
+          path: ${{ runner.temp }}/kumihan-invariant
+          if-no-files-found: ignore
 
   # feature の組ごとのテスト。ワークスペースのテストは、PNG を出す道具が `full` を有効にするので、
   # 既定の feature・何も有効にしない場合・全部を有効にする場合は、ライブラリを `-p` で別に動かす。

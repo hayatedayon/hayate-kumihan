@@ -1,5 +1,7 @@
 //! 決まった種の乱数で、断片をつないだ HTML の入力を作る。新旧の読みや、軽い読みと全部の読みを
-//! 比べるテストが、同じ入力の作り方を使えるようにする。乱数は xorshift なので、毎回同じ入力になる。
+//! 比べるテストが、同じ入力の作り方を使えるようにする。乱数は `test_chapters::Rng` なので、毎回同じ入力になる。
+
+use crate::test_chapters::Rng;
 
 /// 入力をつなぐ断片。タグの開き・閉じ・壊れた形・コメント・CDATA・実体参照などを含む。
 pub(crate) const FRAGMENTS: &[&str] = &[
@@ -157,22 +159,7 @@ pub(crate) const FRAGMENTS: &[&str] = &[
     "<!",
 ];
 
-pub(crate) struct Xorshift(pub(crate) u64);
-
-impl Xorshift {
-    pub(crate) fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    pub(crate) fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
-    }
-}
-
-pub(crate) fn input(rng: &mut Xorshift) -> String {
+pub(crate) fn input(rng: &mut Rng) -> String {
     let count = 1 + rng.below(14);
     let body: String = (0..count)
         .map(|_| FRAGMENTS[rng.below(FRAGMENTS.len())])
