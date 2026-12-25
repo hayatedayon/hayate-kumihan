@@ -1127,7 +1127,21 @@ pub struct LayoutSettings {
     /// Against the book's CSS: `Some` overrides the background the book gives the page. The backgrounds of its boxes stay.
     pub background_color: Option<Color>,
     /// The answer to the `prefers-color-scheme` media feature, in the style
-    /// sheets of the book and in [`user_css`](LayoutSettings::user_css). With
+    /// sheets of the book, in [`user_css`](LayoutSettings::user_css) and in the
+    /// `media` attribute of the `source` elements of a `picture`. Only layout
+    /// evaluates that attribute: [`book_images`](crate::contents::book_images), search and speech text pass
+    /// over a `source` that has one.
+    ///
+    /// It also is the side that the CSS function `light-dark()` takes. CSS
+    /// takes the light side where no `color-scheme` is given; this follows the
+    /// reader instead. A `color-scheme` of `light` or `dark` on an element
+    /// inside the `html` element fixes the side for that element and its
+    /// content. The app paints the paper, so the `color-scheme` of the `html`
+    /// element and `<meta name="color-scheme">` are not read, and the document
+    /// as a whole always follows this setting. No `color-scheme` changes the
+    /// answer of the media feature.
+    ///
+    /// With
     /// [`ColorScheme::Dark`], a book that has colours of its own for a dark
     /// screen is drawn with them. It does not change a book that has none:
     /// set [`text_color`](LayoutSettings::text_color) and
@@ -1138,9 +1152,8 @@ pub struct LayoutSettings {
     ///
     /// With [`ColorScheme::Dark`] the colours a book does not set stay as they
     /// are, so a book that only lightens its text keeps a white page until
-    /// `background_color` is given. It does not choose the `source` of a
-    /// `picture` that has a `media` attribute, nor the rendition of a book that
-    /// has several. The default is [`ColorScheme::Light`].
+    /// `background_color` is given. It does not choose the rendition of a book
+    /// that has several. The default is [`ColorScheme::Light`].
     ///
     /// Against the book's CSS: answers the `prefers-color-scheme` media queries that the book writes.
     pub color_scheme: ColorScheme,

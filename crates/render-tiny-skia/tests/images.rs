@@ -1029,3 +1029,37 @@ fn preload_does_not_make_an_svg_of_which_nothing_is_shown() {
         0
     );
 }
+
+#[test]
+fn preload_makes_the_image_a_picture_with_media_shows() {
+    let mut book = Book::default();
+    book.insert_image("OEBPS/light.png", noise_png(1));
+    // 暗い画面の絵は壊しておく。先読みが読もうとすれば、知らせに名前が出る。
+    book.insert_image("OEBPS/dark.png", cut_png(2));
+    let mut chapter = Chapter::default();
+    chapter.href = "OEBPS/chap1.xhtml".to_string();
+    chapter.xhtml = "<html><body><picture>\
+        <source srcset=\"dark.png\" media=\"(prefers-color-scheme: dark)\"/>\
+        <img src=\"light.png\" alt=\"\"/></picture></body></html>"
+        .to_string();
+    chapter.linear = true;
+    book.chapters = vec![chapter];
+    for (scheme, failed) in [
+        (hayate_kumihan::ColorScheme::Light, None),
+        (hayate_kumihan::ColorScheme::Dark, Some("OEBPS/dark.png")),
+    ] {
+        let mut settings = LayoutSettings::default();
+        settings.color_scheme = scheme;
+        let layout = Engine::new()
+            .session(book.clone())
+            .unwrap()
+            .layout(&settings)
+            .unwrap();
+        assert_eq!(layout.pages.iter().map(images_of).sum::<usize>(), 1);
+        let report = Renderer::new()
+            .preload(&layout.pages[0], &RenderOptions::new(1.0))
+            .unwrap();
+        let name = report.image_failures().first().and_then(|f| f.href());
+        assert_eq!(name, failed, "{scheme:?}");
+    }
+}

@@ -2995,6 +2995,33 @@ mod legacy_tests {
 </container>"#;
 
     #[test]
+    fn a_linked_sheet_keeps_its_media_attribute() {
+        let opf = r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>T</dc:title></metadata>
+<manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest>
+<spine><itemref idref="c"/></spine>
+</package>"#;
+        let chapter = r#"<html><head><link rel="stylesheet" href="d.css" media="(prefers-color-scheme: dark)"/></head><body><p>x</p></body></html>"#;
+        let path = epub_with_files(
+            "linked-media.epub",
+            &[
+                ("META-INF/container.xml", CONTAINER),
+                ("content.opf", opf),
+                ("c.xhtml", chapter),
+                ("d.css", "p { color: blue }"),
+            ],
+        );
+        let book = crate::open(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        let css = book.chapter_css[0].as_deref().unwrap();
+        assert!(
+            css.starts_with("@media (prefers-color-scheme: dark) {"),
+            "{css}"
+        );
+    }
+
+    #[test]
     fn svg_document_in_the_spine_is_a_chapter() {
         // Hayate Reader counts an SVG spine item as a chapter; so does the
         // chapter number built from `spine_index`.

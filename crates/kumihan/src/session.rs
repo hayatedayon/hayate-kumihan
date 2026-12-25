@@ -5435,6 +5435,41 @@ mod hidden_text_tests {
     }
 
     #[test]
+    fn light_dark_does_not_reach_visibility_through_a_variable() {
+        // `light-dark()` は色の関数なので、色を書けない性質では宣言ごと捨てる。
+        let style = ".d { color-scheme: dark } \
+            p { --v: light-dark(visible, hidden); visibility: var(--v) }";
+        let mut session = session(style, "<p class=\"d\">猫</p><p>犬</p>");
+        let options = SearchOptions::default();
+        for color_scheme in [crate::ColorScheme::Light, crate::ColorScheme::Dark] {
+            let settings = LayoutSettings {
+                color_scheme,
+                ..LayoutSettings::default()
+            };
+            assert_eq!(found(&mut session, &settings, "猫", &options), [(0, false)]);
+            assert_eq!(found(&mut session, &settings, "犬", &options), [(2, false)]);
+        }
+    }
+
+    #[test]
+    fn a_picture_with_media_does_not_move_the_positions_of_the_text() {
+        let body = "<p><picture><source srcset=\"b.svg\" media=\"(min-width: 1px)\"/>\
+            <img alt=\"\"/></picture></p><p class=\"h\">猫</p><p>犬</p>";
+        let mut session = session(".h { display: none }", body);
+        let settings = LayoutSettings::default();
+        let text = crate::html::chapter_plain_text(&session.book().chapters[0]);
+        let dog = text.chars().position(|c| c == '犬').unwrap();
+        let pages = session.layout(&settings).unwrap().pages;
+        assert_eq!(laid(&pages), std::collections::BTreeSet::from([dog]));
+        let options = SearchOptions::default();
+        assert_eq!(found(&mut session, &settings, "猫", &options), [(0, true)]);
+        assert_eq!(
+            found(&mut session, &settings, "犬", &options),
+            [(dog, false)]
+        );
+    }
+
+    #[test]
     fn a_chapter_that_cannot_hide_text_has_no_hidden_ranges() {
         let shared = layout::RunShared::for_call(None);
         let settings = LayoutSettings::default();

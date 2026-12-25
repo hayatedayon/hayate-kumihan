@@ -1327,7 +1327,7 @@ impl RunStyle {
             annotation: false,
             text_orientation: style.text_orientation.unwrap_or(TextOrientation::Mixed),
             han: style.han,
-            han_off: style.han_off,
+            han_off: style.flags.han_off(),
         }
     }
 }
@@ -12139,8 +12139,17 @@ pub(crate) fn hidden_ranges_of(
     if !css_may_hide && !markup_may_hide(xhtml) {
         return Vec::new();
     }
-    let (blocks, elems, _) =
-        crate::html::parse_blocks_for_layout(xhtml, chapter.href(), css.selector_relations());
+    // `picture` の選びは組版と同じ画面でする。
+    let (blocks, elems, _) = crate::html::parse_blocks_for_screen(
+        xhtml,
+        chapter.href(),
+        css.selector_relations(),
+        Some(crate::html::MediaTarget {
+            width: settings.page_width,
+            height: settings.page_height,
+            color_scheme: settings.color_scheme,
+        }),
+    );
     if !css_may_hide && !elems.may_hide() {
         return Vec::new();
     }
@@ -12151,7 +12160,7 @@ pub(crate) fn hidden_ranges_of(
         None => book.is_vertical(),
     };
     let line_height = if vertical { 1.9 } else { 1.8 };
-    // 表示の有無を左右するのは、ページの大きさと配色（`@media`）、指定の重なりだけ。
+    // 表示の有無を左右するのは、ページの大きさと配色（`@media` と `color-scheme`）、指定の重なりだけ。
     let resolve_ctx = ResolveContext {
         root_font_size: settings.font_size,
         rem_font_size: settings.font_size,
@@ -12469,10 +12478,15 @@ fn layout_chapters_inner(
             break;
         }
         debug_rss("before parse_blocks");
-        let (blocks, elems, chapter_anchors) = crate::html::parse_blocks_for_layout(
+        let (blocks, elems, chapter_anchors) = crate::html::parse_blocks_for_screen(
             chapter.xhtml,
             chapter.href,
             active_sheet.selector_relations(),
+            Some(crate::html::MediaTarget {
+                width: resolve_ctx.page_width,
+                height: resolve_ctx.page_height,
+                color_scheme: resolve_ctx.color_scheme,
+            }),
         );
         anchors_cache.insert(i, chapter_anchors);
         debug_rss("blocks parsed");

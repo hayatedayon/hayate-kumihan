@@ -541,6 +541,10 @@ pub enum ImageSource {
 }
 
 /// Every image in reading order, with alt text.
+///
+/// The `media` attribute of a `source` in a `picture` is not evaluated here, so
+/// a source that has one is not listed. The images a page shows are in the
+/// items of its [`Page`](crate::Page).
 pub fn book_images(book: &Book) -> Vec<ChapterImage> {
     crate::book::guarded_default(|| {
         let mut out = Vec::new();
