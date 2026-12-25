@@ -1792,7 +1792,9 @@ impl ImagePlacement {
     }
     /// Source crop rectangle in intrinsic pixels (`object-fit: cover` / `none`
     /// with `object-position`); `None` draws the whole image into
-    /// [`ImagePlacement::rect`].
+    /// [`ImagePlacement::rect`]. When the pixels you decoded have another size
+    /// than the image (an SVG can come back smaller), scale the rectangle by
+    /// their width and height over the image's.
     pub fn crop(&self) -> Option<Rect> {
         self.meta.as_deref().and_then(|m| m.crop)
     }
@@ -2166,8 +2168,11 @@ impl ImageHandle {
     /// The pixels of a [scalable](ImageHandle::is_scalable) image drawn at
     /// `width` by `height`. The result can have another size, to be stretched
     /// to the one asked for: smaller when that size is over the limits on an
-    /// image or on the work of drawing it, and the image's own size when the
-    /// ratio asked for is over them. Read the size of the result. For other
+    /// image or on the work of drawing it, and drawn from the image's own size
+    /// when the ratio asked for is over them. To save work alone it is not made
+    /// smaller than a sixteenth of the pixels of the image's own size (and a
+    /// size asked for below that is not made smaller at all). Read the size of
+    /// the result. For other
     /// images the size is ignored: the result is that of
     /// [`decode`](ImageHandle::decode). A width or height of 0 is an error.
     ///
@@ -2207,7 +2212,10 @@ impl ImageHandle {
         }
     }
 
-    /// The pixels, at the size of the image.
+    /// The pixels, at the size of the image. An SVG that costs much to draw
+    /// comes back smaller, to be stretched to that size: read the size of the
+    /// result. To save work alone it keeps at least a sixteenth of the pixels
+    /// (a quarter of each side).
     ///
     /// An image of a book is decoded (an SVG is drawn) on every call and the
     /// result is not kept here: keep it yourself if you draw it more than once,

@@ -414,7 +414,9 @@ impl Renderer {
                 }
                 match self.images.get(image, size) {
                     Ok(pixels) => {
-                        if size.is_some_and(|(w, h)| pixels.width() < w || pixels.height() < h) {
+                        // マスクは大きさを頼まないので、画像の大きさと比べる。
+                        let (w, h) = size.unwrap_or((image.width(), image.height()));
+                        if pixels.width() < w || pixels.height() < h {
                             self.images.shrunk += 1;
                         }
                     }
@@ -1893,7 +1895,12 @@ impl Renderer {
         // scaled by luminance x alpha (mask-mode: match-source
         // approximated as luminance for raster images).
         let mask_image = mask_image.and_then(|mask| match self.images.get(&mask, None) {
-            Ok(pixels) => Some(pixels),
+            Ok(pixels) => {
+                if pixels.width() < mask.width() || pixels.height() < mask.height() {
+                    self.images.shrunk += 1;
+                }
+                Some(pixels)
+            }
             Err(kind) => {
                 self.report.image_failed(mask.id(), mask.href(), kind);
                 None
