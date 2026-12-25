@@ -818,6 +818,12 @@ fn hanging_punctuation(c: char) -> bool {
     matches!(c, '、' | '。' | '，' | '．' | ',' | '.')
 }
 
+/// 追い出しで行の終わりから戻る数の下限。短い行では、行の半分を超えて戻ってよい。
+const PUSH_OUT_MIN_REACH: usize = 8;
+
+/// ぶら下げる字の後ろに続く、行頭に置けない字の並びを調べる数。
+const HANGING_RUN_LOOKAHEAD: usize = 16;
+
 /// Characters that must not end a column/row （行末禁則）:
 /// opening brackets and currency prefixes.
 fn end_prohibited(c: char) -> bool {
@@ -1573,6 +1579,7 @@ fn push_vertical_text(
                     _ => items.push(Item::Sideways(vec![g])),
                 }
             }
+            join_em_dash_pairs(items, from);
             if style.keep_all {
                 join_letter_units(items, from);
             }
@@ -1580,6 +1587,7 @@ fn push_vertical_text(
         }
         TextOrientation::Upright => {
             push_upright_text(shaper, text, size, style, base_offset, items);
+            join_em_dash_pairs(items, from);
             if style.keep_all {
                 join_letter_units(items, from);
             }
@@ -1644,6 +1652,7 @@ fn push_vertical_text(
         }
     }
     flush(shaper, &mut run, run_offset, items);
+    join_em_dash_pairs(items, from);
     if style.keep_all {
         join_letter_units(items, from);
     }
@@ -1951,9 +1960,28 @@ fn push_horizontal_text(
         }
         flush_word(shaper, &mut word, &mut has_letter, size, style, items);
     }
+    join_em_dash_pairs(items, from);
     if style.keep_all {
         join_letter_units(items, from);
     }
+}
+
+/// 2 つ続く `—`（U+2014）は分離禁止（JLREQ）。間で折り返さず、両端揃えでも空けない。`――` などは
+/// 行頭禁則で同じ扱いになる。U+2014 は行頭禁則にしない（`well—known` の折り返しを変えない）。
+fn join_em_dash_pairs(items: &mut [Item], from: usize) {
+    for i in from.max(1)..items.len() {
+        if is_em_dash_pair(&items[i - 1], &items[i]) {
+            if let Some(g) = items[i].first_glyph_mut() {
+                g.joined = true;
+            }
+        }
+    }
+}
+
+fn is_em_dash_pair(first: &Item, second: &Item) -> bool {
+    let em_dash = '\u{2014}';
+    first.last_glyph().is_some_and(|g| g.ch == em_dash)
+        && second.first_glyph().is_some_and(|g| g.ch == em_dash)
 }
 
 /// `word-break: keep-all`: `from` から後ろの項目で、本文で続いている 2 つの字（字と数字）の間に、
@@ -2064,6 +2092,29 @@ fn hyphen_fits(last: &Item, before: f32, max_len: f32) -> bool {
         Item::Hyphen { glyph, .. } => before + glyph.advance <= max_len,
         _ => true,
     }
+}
+
+/// 追い出しで行を切る所。後ろから見て、次の行の頭になる字が行頭に置け（`prohibited` でなく）、
+/// 行の末尾になる字が行末に置ける、最初の所。行の最初の字より前では切らない。親の字に重ねる
+/// 記号や分ける位置の印の前でも切らない。
+fn push_out_point(line: &[Item], prohibited: fn(char) -> bool) -> Option<usize> {
+    let blank = |i: &Item| matches!(i, Item::Indent(_) | Item::Space(_));
+    let first = line.iter().position(|i| !blank(i))?;
+    // 戻るのは行の半分まで。禁則の字が長く続くときに、行が極端に短くならないように。
+    let reach = (line.len() / 2).max(PUSH_OUT_MIN_REACH);
+    let from = (first + 1).max(line.len().saturating_sub(reach));
+    (from..line.len()).rev().find(|&k| {
+        !blank(&line[k])
+            && !matches!(line[k], Item::Hyphen { .. })
+            && !line[k].attaches_to(&line[k - 1])
+            && !line[k].kinsoku_head_char().is_some_and(prohibited)
+            && !line[first..k]
+                .iter()
+                .rev()
+                .find(|i| !blank(i) && !i.is_unseen())
+                .and_then(Item::kinsoku_tail_char)
+                .is_some_and(end_prohibited)
+    })
 }
 
 /// 語の途中で改行しない字か。ASCII の記号と数字（今までどおり）、ラテン・ギリシャ・キリルの字、
@@ -7758,17 +7809,32 @@ impl<'a> LineBreaker<'a> {
                             ) && !(i > 0 && line[i].attaches_to(&line[i - 1]))
                         })
                         .count();
-                    let hang = head_char.map(hanging_punctuation).unwrap_or(false)
-                        || self.hanging
-                        || overflow <= adv * 0.5
-                        || meaningful <= 1;
+                    // 行の外へ出すのは、1 字か、句読点だけの並びにする。後ろに閉じ括弧などの
+                    // 行頭に置けない字が続くときは、前の字ごと次の行へ送る。調べる数を限るのは、
+                    // 長い並びを行のたびに読み直さないためで、超える並びは今までどおりに扱う。
+                    // 親の字に重ねる記号と見えない字は、読み飛ばして次の字を見る。
+                    let followed = self.items[self.pos..]
+                        .windows(2)
+                        .take(HANGING_RUN_LOOKAHEAD)
+                        .map(|pair| (&pair[0], &pair[1]))
+                        .filter(|(previous, i)| !i.is_unseen() && !i.attaches_to(previous))
+                        .map(|(_, i)| i)
+                        .map_while(|i| i.kinsoku_head_char().filter(|&c| prohibited(c)))
+                        .any(|c| !hanging_punctuation(c));
+                    let hang = meaningful <= 1
+                        || (!followed
+                            && (head_char.map(hanging_punctuation).unwrap_or(false)
+                                || self.hanging
+                                || overflow <= adv * 0.5));
                     if hang {
                         // ぶら下げ / 追い込み: keep this item and
                         // any following head-prohibited run on
                         // this line, past the edge if needed.
                         line.push(item.clone());
                         self.pos += 1;
-                        while self.pos < self.items.len()
+                        // 行の外へ出す字の数は、先読みと同じ上限まで。
+                        let limit = self.pos + HANGING_RUN_LOOKAHEAD;
+                        while self.pos < self.items.len().min(limit)
                             && (self.items[self.pos]
                                 .kinsoku_head_char()
                                 .map(prohibited)
@@ -7782,57 +7848,12 @@ impl<'a> LineBreaker<'a> {
                         }
                         return Some(self.finish(line, false));
                     }
-                    // 追い出し: move the last meaningful item to
-                    // the next line so the prohibited character
-                    // does not head it, without overflowing.
-                    let mut moved: Vec<Item> = Vec::new();
-                    let mut letters = 0;
-                    while meaningful - letters > 1 {
-                        match line.last() {
-                            Some(Item::Indent(_) | Item::Space(_)) => break,
-                            // 印は、前の字と一緒に送る。
-                            Some(Item::Hyphen { .. }) => {
-                                moved.push(line.pop().unwrap());
-                                continue;
-                            }
-                            Some(_) => {
-                                pop_cluster(&mut line, &mut moved);
-                                letters += 1;
-                            }
-                            None => break,
-                        }
-                        // Stop once the line no longer ends with
-                        // an end-prohibited character.
-                        if !tail_char(&line).is_some_and(end_prohibited) {
-                            break;
-                        }
-                    }
-                    // 送り出した先頭が行頭禁則の字（`！」` の `！` など）なら、もう少し前まで送る。
-                    // 禁則の字が長く続いて切れる所が無ければ、送りすぎずに元のままにする。
-                    let heads_badly = |moved: &[Item]| {
-                        moved
-                            .last()
-                            .and_then(Item::kinsoku_head_char)
-                            .is_some_and(prohibited)
-                    };
-                    let settled = moved.len();
-                    for _ in 0..8 {
-                        if !heads_badly(&moved) || meaningful - letters <= 1 {
-                            break;
-                        }
-                        match line.last() {
-                            Some(Item::Indent(_) | Item::Space(_)) | None => break,
-                            Some(Item::Hyphen { .. }) => moved.push(line.pop().unwrap()),
-                            Some(_) => {
-                                pop_cluster(&mut line, &mut moved);
-                                letters += 1;
-                            }
-                        }
-                    }
-                    if heads_badly(&moved) || tail_char(&line).is_some_and(end_prohibited) {
-                        line.extend(moved.split_off(settled).into_iter().rev());
-                    }
-                    moved.reverse();
+                    // 追い出し: 次の行の頭に置ける字までを、次の行へ送る。行の頭まで
+                    // 戻っても置ける所が無ければ、禁則を諦めてこの字の前で切る
+                    // （行の外へ伸ばし続けない）。
+                    let mut moved: Vec<Item> = push_out_point(&line, prohibited)
+                        .map(|split| line.split_off(split))
+                        .unwrap_or_default();
                     if !moved.is_empty() {
                         keep_joined(&mut line, &mut moved, next, max_len);
                     }
@@ -7972,7 +7993,9 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Vec<f32>,
                     let hyphen = matches!(line.items[i], Item::Hyphen { .. })
                         || (!line.inter_character && continues_hyphenated_word(&line.items, i));
                     let joined = line.items[i].joined()
-                        && (!line.inter_character || splits_spaced_script(line, i));
+                        && (!line.inter_character
+                            || splits_spaced_script(line, i)
+                            || is_em_dash_pair(&line.items[i - 1], &line.items[i]));
                     let mark = line.items[i].attaches_to(&line.items[i - 1]);
                     if !prev_open && !this_head && !indent && !joined && !hyphen && !mark {
                         allowed.push(i);
@@ -14716,6 +14739,78 @@ mod glyph_tests {
         let serif = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
         let got = vertical_items(serif, "HayateTestSerif", "\u{2026}", TextOrientation::Mixed);
         assert!(matches!(got.as_slice(), [Item::Glyph(g)] if !g.rotated_in_vertical()),);
+    }
+
+    /// `text` を全角 `cells` 字分の行に分けた、行ごとの字。横組みと縦組みで同じ結果であることも見る。
+    /// 2 つ続く `—` は間で折り返さない。1 つの `—` の前は折り返せる。
+    #[test]
+    fn a_pair_of_em_dashes_is_not_broken() {
+        assert_eq!(
+            lines_of("あい\u{2014}\u{2014}う", 3),
+            ["あい", "\u{2014}\u{2014}う"]
+        );
+        assert_eq!(lines_of("あい\u{2014}う", 2), ["あい", "\u{2014}う"]);
+    }
+
+    /// 追い出しで戻る数には上限がある。禁則の字が長く続いても、行は極端に短くならない。
+    #[test]
+    fn push_out_does_not_empty_a_long_line() {
+        let text = format!("あいうえ{}", "」".repeat(30));
+        let lines = lines_of(&text, 20);
+        assert!(lines[0].chars().count() >= 18, "{lines:?}");
+    }
+
+    fn lines_of(text: &str, cells: usize) -> Vec<String> {
+        let serif = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
+        let mut fs =
+            FontSystem::new_with_locale_and_db("en-US".to_string(), fontdb::Database::new());
+        fs.db_mut().load_font_data(serif.to_vec());
+        let mut shaper = Shaper::new(&mut fs);
+        let computed = ComputedStyle {
+            font_family: Some("HayateTestSerif".to_string()),
+            ..ComputedStyle::default()
+        };
+        let style = RunStyle::from_computed(&computed, &LayoutSettings::default(), &[]);
+        let mut both = [false, true].map(|vertical| {
+            let mut items = Vec::new();
+            let push = if vertical {
+                push_vertical_text
+            } else {
+                push_horizontal_text
+            };
+            push(&mut shaper, text, 40.0, &style, 0, &mut items);
+            break_lines(&items, TextAlign::Start, 40.0 * cells as f32 + 0.5)
+                .iter()
+                .map(|line| {
+                    line.items
+                        .iter()
+                        .filter_map(|i| i.first_glyph().map(|g| g.ch))
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(both[0], both[1], "{text}");
+        std::mem::take(&mut both[0])
+    }
+
+    /// 追い出しは、次の行の頭に置ける字まで戻る。「、」の後に行頭に置けない字が続くときに、
+    /// 「、」だけを次の行へ送らない。
+    #[test]
+    fn push_out_never_leaves_a_prohibited_character_at_a_line_head() {
+        assert_eq!(lines_of("あいや、……と", 4), ["あい", "や、……", "と"]);
+        assert_eq!(lines_of("あいう、」え", 3), ["あい", "う、」", "え"]);
+        assert_eq!(lines_of("あいや！？」う", 4), ["あい", "や！？」", "う"]);
+        assert_eq!(lines_of("あい「う…", 4), ["あい", "「う…"]);
+        // 後ろに何も続かない句読点は、今までどおりぶら下げる。
+        assert_eq!(lines_of("あいう。え", 3), ["あいう。", "え"]);
+    }
+
+    /// 行頭に置けない字の並びが行より長いときは、行の外へ伸ばし続けずに切る。
+    #[test]
+    fn a_prohibited_run_longer_than_the_line_is_broken() {
+        let lines = lines_of("あい、」」う", 2);
+        assert_eq!(lines.concat(), "あい、」」う");
+        assert!(lines.iter().all(|l| l.chars().count() <= 3), "{lines:?}");
     }
 
     /// `‘’` は縦用の字形が無いので、字体に関わらず回す。
