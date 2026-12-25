@@ -11,3 +11,6 @@
 # テストが全体を文字列で比べる控え（`crates/kumihan/tests/` の下の `.txt`）は、LF のままにする。
 # Windows の CI が改行を CRLF にして取り出すと、全体の比べが落ちるため。
 /crates/kumihan/tests/**/*.txt text eol=lf
+
+# 書き出しの形の見本は、今の書き出しと 1 バイトずつ比べるので、LF のままにする。
+/crates/kumihan/tests/serde-golden/** text eol=lf

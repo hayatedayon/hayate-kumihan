@@ -232,10 +232,10 @@ jobs:
         with:
           shared-key: feature-builds
 
-      # 13 個の feature を 1 つずつ。
+      # 14 個の feature を 1 つずつ。
       - name: Each feature builds alone
         run: |
-          for feature in epub comic cb7 aozora pdf mobi kfx fb2 documents web markup svg regex; do
+          for feature in epub comic cb7 aozora pdf mobi kfx fb2 documents web markup svg regex serde; do
             echo "::group::feature $feature"
             cargo check -p hayate-kumihan --no-default-features --features "$feature" --locked
             echo "::endgroup::"

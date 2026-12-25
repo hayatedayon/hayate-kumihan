@@ -22,11 +22,13 @@ use std::ops::{Add, AddAssign};
 /// assert_eq!(usize::from(offset), 10);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CharOffset(usize);
 
 /// An offset counted in UTF-16 code units, as Hayate Reader counts the text
 /// of a chapter. See [`CharOffset`] for the unit this crate uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Utf16Offset(usize);
 
 macro_rules! offset_type {
@@ -363,6 +365,40 @@ impl From<ChapterRange> for BookRange {
     }
 }
 
+/// The version of the shape of the values that carry no number of their own,
+/// when they are written with the `serde` feature: [`BookPosition`],
+/// [`CharOffset`], [`Utf16Offset`], [`Color`](crate::Color) and
+/// [`Rect`](crate::display::Rect), and the enums of the settings written on
+/// their own ([`WritingMode`](crate::WritingMode),
+/// [`PageSide`](crate::PageSide), [`NonLinear`](crate::NonLinear),
+/// [`Hyphenation`](crate::Hyphenation),
+/// [`GenericFamily`](crate::GenericFamily) and
+/// [`ColorScheme`](crate::ColorScheme)). It is raised when one of those shapes
+/// changes. The shapes may change between versions of the library, and what an
+/// older version saved can still be read by a newer one: where a value cannot
+/// be read as it is, the version that changes the shape also gives a way to
+/// convert it. Settings as a whole have their own number,
+/// [`LayoutSettings::FORMAT`](crate::LayoutSettings::FORMAT).
+///
+/// These values are small and often many, so an application that saves them by
+/// themselves keeps this number next to them, and checks it when it reads them
+/// back:
+///
+/// ```
+/// use hayate_kumihan::{BookPosition, CharOffset, VALUE_FORMAT};
+///
+/// let position = BookPosition::new(3, CharOffset::new(123));
+/// # #[cfg(feature = "serde")] {
+/// let saved = serde_json::json!({ "format": VALUE_FORMAT, "position": position });
+///
+/// assert_eq!(saved["format"], VALUE_FORMAT);
+/// let read: BookPosition = serde_json::from_value(saved["position"].clone()).unwrap();
+/// assert_eq!(read, position);
+/// # }
+/// # let _ = (position, VALUE_FORMAT);
+/// ```
+pub const VALUE_FORMAT: u32 = 1;
+
 /// A position in a book: a chapter and a character offset in that
 /// chapter's plain text.
 ///
@@ -375,6 +411,16 @@ impl From<ChapterRange> for BookRange {
 /// Positions are ordered by chapter first and by offset second, which is
 /// reading order.
 ///
+/// # Saving positions
+///
+/// With the `serde` feature a position is written as
+/// `{"chapter":3,"offset":123}`, and [`VALUE_FORMAT`](crate::VALUE_FORMAT)
+/// tells the version of that shape. The offset counts characters of the text as
+/// this library reads it, so the same number may point at another character
+/// after the way of reading a book changes. For a bookmark or a note that is
+/// kept for a long time, save an EPUB CFI
+/// ([`Book::cfi_for_position`](crate::Book::cfi_for_position)) instead.
+///
 /// # How positions are written in this crate
 ///
 /// - A range inside one chapter is a [`TextRange`] (`range`), together with
@@ -386,11 +432,14 @@ impl From<ChapterRange> for BookRange {
 /// - The `u32` and `u16` fields of a glyph are sizes, kept small on purpose,
 ///   and are the only exception.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct BookPosition {
     /// Index of the chapter in the book.
+    #[cfg_attr(feature = "serde", serde(rename = "chapter"))]
     pub chapter_index: usize,
     /// Character offset in the chapter's plain text.
+    #[cfg_attr(feature = "serde", serde(rename = "offset"))]
     pub char_offset: CharOffset,
 }
 

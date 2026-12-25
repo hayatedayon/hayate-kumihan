@@ -19,6 +19,7 @@ The places that an app's saved reading positions and the like point to are deter
 The records that Hayate Reader saved were built by putting Reader's `TextPositionMap` on top of this way of counting character positions.
 The way chapters and pages are counted under `NonLinear::InFlow` (the progress that Hayate Reader saves counts `linear="no"` chapters too) is also one of the calculations that determine what saved records point to.
 When you change one, increment Y, prepare a way to migrate the records saved by the previous version, and add a pair of a saved record and the same record after migration as a sample of the migration.
+Do not rewrite the samples of the written shape (`crates/kumihan/tests/serde-golden/<version>/`) of a released version; when the shape changes, add a folder for the new version.
 Describe how to migrate in the release notes and the documentation.
 The Aozora Bunko conversion must stay byte for byte the same as the frozen sample (`tests/aozora-reader/reader-output.json`).
 The promise about CFIs covers only EPUB and Aozora Bunko.

@@ -80,6 +80,11 @@ pub(crate) mod fault;
 /// [`crate::reading::reading_progress_with`] (progress), and must
 /// be the same in all three for a book to be counted one way.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "kebab-case")
+)]
 #[allow(
     clippy::exhaustive_enums,
     reason = "a chapter is either in the reading flow or out of it"

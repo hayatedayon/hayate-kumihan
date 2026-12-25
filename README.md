@@ -88,6 +88,9 @@ SVG は大きさごとに画素を覚えるので、指でつまんで拡大す�
 形式ごとに Cargo の feature があり、既定で有効なのは、EPUB の `epub`、青空文庫のテキストと `.zip` の見分けの `aozora`、コミックの CBZ と CBT の `comic`、SVG の `svg`、検索の正規表現の `regex` です。
 MOBI の `mobi`・KFX の `kfx`・FB2 の `fb2`・PDF の `pdf`・CB7 の `cb7`・DOCX などの `documents`・HTML のファイルなどの `web`・Markdown などの `markup` は、`Cargo.toml` の `features` に足すと開けるようになり、`full` を足すと全部の形式を開けます。
 feature を足していない形式を開こうとすると、feature の名前が入った、対応していない形式のエラー（`ErrorKind::Unsupported`）になります。
+組版の設定や本の中の位置は、`serde` の feature を有効にすると、JSON などで保存して読み込めます。
+保存する形はライブラリの版が上がると変わる場合がありますが、前の版で保存した内容は引き続き読み込めます。
+ライブラリが本の中の文字を数える方法が変わると、位置の番号が指す場所はずれることがあるので、長く残すしおりには `Book::cfi_for_position` で作る EPUB CFI が向いています。
 `cfi`・`notes`・`media_overlay` は `epub` を有効にしなくても使えるので、`aozora` だけを有効にしたビルドでも EPUB CFI があります。
 `lazy` は `epub` を有効にしたときだけ動き、無効なときの関数は `Unsupported` を返します。
 確認用の CLI は、`cargo run -p hayate-kumihan-cli -- book.epub page.png` で動かせます。

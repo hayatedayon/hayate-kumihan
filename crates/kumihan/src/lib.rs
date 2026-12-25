@@ -257,6 +257,8 @@ mod session;
 mod settings_tests;
 pub mod speech;
 mod stats;
+#[cfg(feature = "serde")]
+mod stored;
 #[cfg(test)]
 mod test_faces;
 #[cfg(test)]
@@ -518,7 +520,9 @@ pub fn open_reader<R: std::io::Read + std::io::Seek + Send + 'static>(
     OpenOptions::default().open_reader(reader, format)
 }
 pub use control::{CancelToken, LayoutControl, Progress};
-pub use location::{BookPosition, BookRange, ChapterRange, CharOffset, TextRange, Utf16Offset};
+pub use location::{
+    BookPosition, BookRange, ChapterRange, CharOffset, TextRange, Utf16Offset, VALUE_FORMAT,
+};
 pub use search::{HitVisibility, SearchHit, SearchOptions};
 pub use session::{BookSession, Layout, PageLayout};
 pub use stats::EngineStats;
@@ -567,6 +571,11 @@ use std::path::Path;
 
 /// Writing direction. `None` in [`LayoutSettings`] follows the book.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "kebab-case")
+)]
 #[allow(
     clippy::exhaustive_enums,
     reason = "there are only two writing directions"
@@ -585,6 +594,11 @@ pub enum WritingMode {
 /// never hyphenates, not even at a soft hyphen (U+00AD), and `manual` hyphenates
 /// only at the soft hyphens of the book.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "kebab-case")
+)]
 #[non_exhaustive]
 pub enum Hyphenation {
     /// Follows the CSS of the book, and hyphenates automatically where the CSS
@@ -618,6 +632,11 @@ pub enum ScrollMode {
 /// The generic families of CSS whose fonts
 /// [`LayoutSettings::generic_families`] chooses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "kebab-case")
+)]
 #[non_exhaustive]
 pub enum GenericFamily {
     /// `serif`. It is the generic serif family, which is not the Mincho of the
@@ -658,6 +677,11 @@ impl GenericFamily {
 /// [`LayoutSettings::user_css`] is used, set in
 /// [`LayoutSettings::color_scheme`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "kebab-case")
+)]
 #[non_exhaustive]
 pub enum ColorScheme {
     /// The colours a book gives for a light screen.
@@ -670,6 +694,11 @@ pub enum ColorScheme {
 /// The side of a page in a two-page view
 /// ([`LayoutSettings::first_page_side`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "kebab-case")
+)]
 #[non_exhaustive]
 pub enum PageSide {
     /// The left page.
@@ -787,6 +816,27 @@ pub enum PageSide {
 /// To set an optional field back to `None`, assign to the field.
 /// A [`line_pitch`](LayoutSettings::line_pitch) wins over the `line-height` of
 /// [`user_css`](LayoutSettings::user_css).
+///
+/// # Saving settings
+///
+/// With the `serde` feature settings can be written and read back, in a format
+/// that keeps the names of the fields, such as JSON. What is written holds a
+/// `format` number, the version of its shape, which this version writes as
+/// [`LayoutSettings::FORMAT`]. The number is raised by every change of the
+/// shape, a new field included, and settings saved with an older number can be
+/// read by a newer version. Settings with no `format` number, or with a number
+/// this version does not know, are an error. Under the same number, a field
+/// left out takes its default value and a field this version does not have is
+/// ignored. An application that cannot read saved settings can go back to the
+/// default settings, or ask for the program that wrote them to be updated.
+/// A number that is not finite cannot be written as JSON, so check the
+/// settings with [`validate`](LayoutSettings::validate) before saving them.
+///
+/// Reading checks only the shape: values out of range are dealt with when the
+/// settings are used, as for settings made in code (see
+/// [`validate`](LayoutSettings::validate) and
+/// [`normalized`](LayoutSettings::normalized)). The display list of a page is
+/// not part of this: its items are not saved.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct LayoutSettings {
@@ -1458,6 +1508,12 @@ fn invalid_setting(field: &'static str, rule: &'static str) -> Error {
 }
 
 impl LayoutSettings {
+    /// The version of the shape in which settings are written with the
+    /// `serde` feature, held in their `format` number. An application that
+    /// keeps it next to saved settings can tell, before reading, settings
+    /// written by a newer version of the library.
+    pub const FORMAT: u32 = 1;
+
     /// These settings with `css` as the reader's style sheet
     /// ([`LayoutSettings::user_css`]).
     #[must_use]
