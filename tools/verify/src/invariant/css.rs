@@ -277,16 +277,6 @@ fn a_logical_side_and_the_physical_side_lay_out_alike() {
         },
         Known {
             transform: "css-logical",
-            books: &[
-                "v-padding-block-start",
-                "v-padding-block",
-                "v-padding-inline-end",
-            ],
-            matches: moved_items,
-            reason: "縦書きでも、padding の論理の辺が横書きの辺に当たる",
-        },
-        Known {
-            transform: "css-logical",
             books: &["r-margin-inline-start", "r-padding-inline-start"],
             matches: moved_items,
             reason: "右から左でも、行の頭の側を左から読む",
@@ -311,7 +301,10 @@ fn random_case(rng: &mut chapters::Rng, vertical: bool) -> (String, String) {
         &[
             ("margin-right", "margin-block-start"),
             ("margin-left", "margin-block-end"),
+            ("padding-right", "padding-block-start"),
+            ("padding-left", "padding-block-end"),
             ("padding-top", "padding-inline-start"),
+            ("padding-bottom", "padding-inline-end"),
             ("border-right", "border-block-start"),
             ("border-left", "border-block-end"),
             ("border-top", "border-inline-start"),

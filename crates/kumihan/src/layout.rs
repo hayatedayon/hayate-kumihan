@@ -12875,9 +12875,9 @@ fn layout_chapters_inner(
         media_answers: Some(&run.state.media_answers),
         forced_vertical: (vertical != book.is_vertical()).then_some(vertical),
         setting_vertical: settings.writing_mode.map(|_| vertical),
-        unmarked_vertical: vertical != book.is_vertical()
-            && book.is_vertical()
-            && !crate::direction::declares_vertical(book.book_css()),
+        unmarked_vertical: book.is_vertical()
+            && (vertical == book.is_vertical()
+                || !crate::direction::declares_vertical(book.book_css())),
         turned: false,
     };
     let body_path = [ElemRef::new("html"), ElemRef::bare("body")];

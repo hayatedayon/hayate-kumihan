@@ -31,10 +31,10 @@ pub(crate) fn is_rtl_language(tag: &str) -> bool {
     }
 }
 
-/// スタイルシートが縦書きの `writing-mode` を書いているか（`-epub-` 付きも含む）。
+/// スタイルシートが縦に流す `writing-mode`（`vertical-*`・`sideways-*`。`-epub-` 付きも含む）を書いているか。
 pub(crate) fn declares_vertical(css: &str) -> bool {
     let squashed: String = css.chars().filter(|c| !c.is_whitespace()).collect();
-    squashed.contains("writing-mode:vertical")
+    squashed.contains("writing-mode:vertical") || squashed.contains("writing-mode:sideways-")
 }
 
 /// 本を縦書きにするか。CSS が縦書きを言えば縦書き。CSS が言わず、ページが右から左に進むだけの本は、
@@ -126,6 +126,8 @@ mod tests {
     fn a_vertical_writing_mode_is_found_with_spaces_and_the_prefix() {
         assert!(declares_vertical("html { writing-mode : vertical-rl }"));
         assert!(declares_vertical("body{-epub-writing-mode:\n vertical-lr}"));
+        assert!(declares_vertical("html{writing-mode:sideways-rl}"));
+        assert!(declares_vertical("html{writing-mode:sideways-lr}"));
         assert!(!declares_vertical("body{writing-mode:horizontal-tb}"));
     }
 }

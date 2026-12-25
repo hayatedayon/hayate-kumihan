@@ -1936,8 +1936,9 @@ pub struct ResolveContext<'w> {
     /// 設定が指定した向き（縦書きなら `true`）。本の向きと同じでも入る。`Some` の間は、利用者の
     /// `writing-mode` を読まない。
     pub(crate) setting_vertical: Option<bool>,
-    /// 上書きして組むとき、根も要素も向きを書いていない指定を、縦書きとして読むか。本が縦書きなのを
-    /// CSS の字面でなく本の情報（ページの進む向きなど）で決めたときだけ `true`。
+    /// 根も要素も向きを書いていない指定を、縦書きとして読むか。本の向きで組むときは本の向き。
+    /// 上書きして組むときは、本が縦書きなのを CSS の字面でなく本の情報（ページの進む向きなど）で
+    /// 決めたときだけ `true`。
     pub(crate) unmarked_vertical: bool,
     /// 回す要素の長さを解いている。`page_width` と `page_height` は入れ替えてある。
     pub(crate) turned: bool,
@@ -3545,6 +3546,26 @@ impl StyleSheet {
             );
             declaration_ctx.turned = true;
         }
+        // 論理の指定を読む向き。上書きしないときは組版が流す向き（`vertical-lr` も右から積んで組む）。
+        // 論理の指定が無い要素では調べない。
+        let flow = turn.map(|t| t.from).or_else(|| {
+            matched
+                .iter()
+                .any(|d| {
+                    let name = d.5.as_ref();
+                    name.contains("block")
+                        || name.contains("inline")
+                        || name.starts_with("inset-")
+                        || name.starts_with("border-start-")
+                        || name.starts_with("border-end-")
+                })
+                .then(|| {
+                    let (writing_mode, rtl) = rotate::declared(&matched, parent);
+                    let vertical =
+                        writing_mode.map_or(ctx.unmarked_vertical, ElementWritingMode::is_vertical);
+                    rotate::Flow::laid(vertical, rtl)
+                })
+        });
         let env = DeclEnv {
             em,
             parent_font,
@@ -3552,12 +3573,12 @@ impl StyleSheet {
             parent,
             parent_lh,
             sheet: self,
-            flow: turn.map(|t| t.from),
+            flow,
         };
         // 利用者の指定は画面の辺と寸法を指すので、組む向きで解き、本の指定と一緒には回さない。
         let screen_env = DeclEnv {
             ctx,
-            flow: turn.map(|t| t.to),
+            flow: turn.map(|t| t.to).or(flow),
             ..env
         };
         let initial = ComputedStyle {
@@ -3572,10 +3593,18 @@ impl StyleSheet {
         for (tier, _, _, _, _, declared, value) in matched.iter().flat_map(|d| {
             let value = d.6.trim();
             let user = matches!(d.0, tier::USER | tier::USER_IMPORTANT);
-            match turn {
-                Some(t) => rotate::physical(d.5.as_ref(), value, if user { t.to } else { t.from }),
+            match flow {
+                Some(flow) => {
+                    let flow = if user {
+                        turn.map_or(flow, |t| t.to)
+                    } else {
+                        flow
+                    };
+                    rotate::physical(d.5.as_ref(), value, flow)
+                }
                 None => [
                     Some((Cow::Borrowed(d.5.as_ref()), Cow::Borrowed(value))),
+                    None,
                     None,
                 ],
             }
@@ -3695,19 +3724,18 @@ fn turn_author_styles(
     keep_size: bool,
 ) {
     // `padding` の短い指定は左の辺を行の字下げにも使うので、回った先の左の辺にそろえる。
-    // `padding-inline` は、組む向きの行の始まりの辺を字下げにする。
     let named = |name: &str| matched.iter().any(|d| d.5 == name);
-    let (all, inline) = (named("padding"), named("padding-inline"));
-    if all && style.inline_start_indent == style.padding_sides[3] {
+    let all = named("padding");
+    if all
+        && !named("padding-inline")
+        && !named("padding-inline-start")
+        && style.inline_start_indent == style.padding_sides[3]
+    {
         style.inline_start_indent = 0.0;
     }
     rotate::rotate(style, t.from, t.to, keep_size);
     if all {
         style.inline_start_indent = style.inline_start_indent.max(style.padding_sides[3]);
-    }
-    if inline {
-        let start = style.padding_sides[t.to.sides()[3]];
-        style.inline_start_indent = style.inline_start_indent.max(start);
     }
 }
 
@@ -3819,10 +3847,9 @@ type MatchedDecl<'a> = (
 );
 
 impl DeclEnv<'_> {
-    /// 論理の寸法と辺を読む向き。
-    fn is_vertical(&self, style: &ComputedStyle) -> bool {
-        self.flow
-            .map_or_else(|| is_vertical_mode(style.writing_mode), |f| f.vertical)
+    /// 論理の寸法と辺を読む向きが縦か。
+    fn is_vertical(&self) -> bool {
+        self.flow.is_some_and(|f| f.vertical)
     }
 }
 
@@ -3839,7 +3866,7 @@ struct DeclEnv<'a> {
     parent_lh: f32,
     /// `@font-feature-values` を引くための、いま解いているスタイルシート。
     sheet: &'a StyleSheet,
-    /// 設定が向きを上書きしたときの、この要素のもともとの向き。論理の指定が引く。
+    /// この要素の論理の指定を読む向き。論理の指定も向きの上書きも無ければ `None`。
     flow: Option<rotate::Flow>,
 }
 
@@ -4900,21 +4927,6 @@ fn apply_box_model_declaration(
                 style.margin_right = px;
             }
         }
-        // Block-direction logical margins: set both
-        // physical candidates; layout reads the pair for
-        // the writing mode.
-        "margin-block-start" => {
-            if let Some(px) = parse_length(v, em, ctx) {
-                style.margin_top = px;
-                style.margin_right = px;
-            }
-        }
-        "margin-block-end" => {
-            if let Some(px) = parse_length(v, em, ctx) {
-                style.margin_bottom = px;
-                style.margin_left = px;
-            }
-        }
         "margin-inline-start" | "padding-inline-start" => {
             if let Some(px) = parse_length(v, em, ctx) {
                 style.inline_start_indent = px.max(0.0);
@@ -4935,7 +4947,7 @@ fn apply_box_model_declaration(
         // Logical sizes map through the element's
         // writing mode (vertical: inline = height).
         "inline-size" => {
-            if env.is_vertical(style) {
+            if env.is_vertical() {
                 style.height = parse_box_length(v, em, ctx, ctx.page_height);
                 style.height_is_percent = v.contains('%');
             } else {
@@ -4944,7 +4956,7 @@ fn apply_box_model_declaration(
             }
         }
         "block-size" => {
-            if env.is_vertical(style) {
+            if env.is_vertical() {
                 style.width = parse_box_length(v, em, ctx, ctx.page_width);
                 style.width_is_percent = v.contains('%');
             } else {
@@ -4953,28 +4965,28 @@ fn apply_box_model_declaration(
             }
         }
         "min-inline-size" => {
-            if env.is_vertical(style) {
+            if env.is_vertical() {
                 style.min_height = parse_box_length(v, em, ctx, ctx.page_height);
             } else {
                 style.min_width = parse_box_length(v, em, ctx, ctx.page_width);
             }
         }
         "max-inline-size" => {
-            if env.is_vertical(style) {
+            if env.is_vertical() {
                 style.max_height = parse_box_length(v, em, ctx, ctx.page_height);
             } else {
                 style.max_width = parse_box_length(v, em, ctx, ctx.page_width);
             }
         }
         "min-block-size" => {
-            if env.is_vertical(style) {
+            if env.is_vertical() {
                 style.min_width = parse_box_length(v, em, ctx, ctx.page_width);
             } else {
                 style.min_height = parse_box_length(v, em, ctx, ctx.page_height);
             }
         }
         "max-block-size" => {
-            if env.is_vertical(style) {
+            if env.is_vertical() {
                 style.max_width = parse_box_length(v, em, ctx, ctx.page_width);
             } else {
                 style.max_height = parse_box_length(v, em, ctx, ctx.page_height);
@@ -5019,55 +5031,6 @@ fn apply_box_model_declaration(
         "padding-left" => {
             if let Some(px) = parse_length(v, em, ctx) {
                 style.padding_sides[3] = px.max(0.0);
-            }
-        }
-        "padding-block" => {
-            let vals: Vec<f32> = split_value_tokens(v)
-                .iter()
-                .filter_map(|t| parse_length(t, em, ctx))
-                .collect();
-            if let Some(&first) = vals.first() {
-                style.padding_sides[0] = first.max(0.0);
-                style.padding_sides[2] = vals.get(1).copied().unwrap_or(first).max(0.0);
-            }
-        }
-        "padding-inline" => {
-            let vals: Vec<f32> = split_value_tokens(v)
-                .iter()
-                .filter_map(|t| parse_length(t, em, ctx))
-                .collect();
-            if let Some(&first) = vals.first() {
-                style.padding_sides[3] = first.max(0.0);
-                style.padding_sides[1] = vals.get(1).copied().unwrap_or(first).max(0.0);
-                style.inline_start_indent = style.padding_sides[3];
-            }
-        }
-        "padding-block-start" => {
-            if let Some(px) = parse_length(v, em, ctx) {
-                style.padding_sides[0] = px.max(0.0);
-            }
-        }
-        "padding-block-end" => {
-            if let Some(px) = parse_length(v, em, ctx) {
-                style.padding_sides[2] = px.max(0.0);
-            }
-        }
-        "padding-inline-end" => {
-            if let Some(px) = parse_length(v, em, ctx) {
-                style.padding_sides[1] = px.max(0.0);
-            }
-        }
-        "margin-block" => {
-            let vals: Vec<f32> = split_value_tokens(v)
-                .iter()
-                .filter_map(|t| parse_length(t, em, ctx))
-                .collect();
-            if let Some(&first) = vals.first() {
-                style.margin_top = first;
-                style.margin_right = first;
-                let second = vals.get(1).copied().unwrap_or(first);
-                style.margin_bottom = second;
-                style.margin_left = second;
             }
         }
         "margin-inline" => {
@@ -5322,10 +5285,6 @@ fn apply_positioning_declaration(
                 _ => style.inset,
             };
         }
-        "inset-block-start" => style.inset[0] = parse_box_length(v, em, ctx, ctx.page_height),
-        "inset-block-end" => style.inset[2] = parse_box_length(v, em, ctx, ctx.page_height),
-        "inset-inline-start" => style.inset[3] = parse_box_length(v, em, ctx, ctx.page_width),
-        "inset-inline-end" => style.inset[1] = parse_box_length(v, em, ctx, ctx.page_width),
         "z-index" => {
             style.z_index = if v.eq_ignore_ascii_case("auto") {
                 0
@@ -5439,7 +5398,7 @@ fn logical_sides(prop: &str, style: &ComputedStyle, env: &DeclEnv<'_>) -> Cow<'s
             _ => vec![block_end],
         });
     }
-    let vertical = env.is_vertical(style);
+    let vertical = is_vertical_mode(style.writing_mode);
     let rtl = style.direction_rtl;
     Cow::Borrowed(match (prop, vertical, rtl) {
         ("border-inline", false, false) => &[3, 1],
@@ -9047,6 +9006,8 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "caret-color",
     "font",
     "all",
+    "inset-block",
+    "inset-inline",
     "inset-block-start",
     "inset-block-end",
     "inset-inline-start",
@@ -9342,29 +9303,16 @@ fn note_margin_spec(style: &mut ComputedStyle, prop: &str, v: &str, em: f32, ctx
                 _ => {}
             }
         }
-        "margin-top" | "margin-right" | "margin-bottom" | "margin-left" | "margin-block-start"
-        | "margin-block-end"
+        "margin-top" | "margin-right" | "margin-bottom" | "margin-left"
             if parse_length(v, em, ctx).is_some() =>
         {
-            let sides: &[usize] = match prop {
-                "margin-top" => &[0],
-                "margin-right" => &[1],
-                "margin-bottom" => &[2],
-                "margin-left" => &[3],
-                "margin-block-start" => &[0, 1],
-                _ => &[2, 3],
+            let side = match prop {
+                "margin-top" => 0,
+                "margin-right" => 1,
+                "margin-bottom" => 2,
+                _ => 3,
             };
-            put(sides, v);
-        }
-        "margin-block" => {
-            let tokens: Vec<String> = split_value_tokens(v)
-                .into_iter()
-                .filter(|t| parse_length(t, em, ctx).is_some())
-                .collect();
-            if let Some(first) = tokens.first() {
-                put(&[0, 1], first);
-                put(&[2, 3], tokens.get(1).unwrap_or(first));
-            }
+            put(&[side], v);
         }
         _ => {}
     }

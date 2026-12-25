@@ -48,7 +48,7 @@ impl Flow {
     }
 
     /// 組版が実際に流す向き。縦は右から左へ行を積み、行は上から始まる。
-    fn laid(vertical: bool, rtl: bool) -> Self {
+    pub fn laid(vertical: bool, rtl: bool) -> Self {
         Self {
             vertical,
             lr: false,
@@ -71,6 +71,36 @@ impl Flow {
     }
 }
 
+/// 要素の指定した `writing-mode`（最後の読める指定、無ければ継いだ指定）と、右から左か。
+/// 利用者のスタイルシートの指定は本の書かれ方を表さないので、本の段の指定だけを読む。
+/// CSS 全体の値は、`initial` が横書き（左から右）、`inherit`・`unset` が親の値。`revert` は飛ばす。
+pub(super) fn declared(
+    matched: &[MatchedDecl<'_>],
+    parent: &ComputedStyle,
+) -> (Option<ElementWritingMode>, bool) {
+    let last = |names: &[&str]| {
+        matched
+            .iter()
+            .rev()
+            .filter(|d| (super::tier::BOOK..=super::tier::INLINE_IMPORTANT).contains(&d.0))
+            .filter(|d| names.contains(&d.5.as_ref()))
+            .map(|d| d.6.trim())
+            .find(|v| !matches!(super::wide::parse(v), Some(super::wide::Wide::Revert)))
+            .map(|v| (super::wide::parse(v), v.to_ascii_lowercase()))
+    };
+    let writing_mode = match last(&["writing-mode", "-epub-writing-mode"]) {
+        Some((None, v)) => Some(ElementWritingMode::parse(&v)),
+        Some((Some(super::wide::Wide::Initial), _)) => Some(ElementWritingMode::HorizontalTb),
+        _ => parent.writing_mode,
+    };
+    let rtl = match last(&["direction"]) {
+        Some((None, v)) => v == "rtl",
+        Some((Some(super::wide::Wide::Initial), _)) => false,
+        _ => parent.direction_rtl,
+    };
+    (writing_mode, rtl)
+}
+
 /// 組む向きに読み替える要素 1 つ分の状態。
 #[derive(Clone, Copy)]
 pub(super) struct Turn {
@@ -89,20 +119,7 @@ impl Turn {
         unmarked_vertical: bool,
         target_vertical: bool,
     ) -> Self {
-        let last = |names: &[&str]| {
-            matched
-                .iter()
-                .rev()
-                .filter(|d| (super::tier::BOOK..=super::tier::INLINE_IMPORTANT).contains(&d.0))
-                .filter(|d| names.contains(&d.5.as_ref()))
-                .map(|d| d.6.trim())
-                .find(|v| super::wide::parse(v).is_none())
-                .map(str::to_ascii_lowercase)
-        };
-        let writing_mode = last(&["writing-mode", "-epub-writing-mode"])
-            .map(|v| ElementWritingMode::parse(&v))
-            .or(parent.writing_mode);
-        let rtl = last(&["direction"]).map_or(parent.direction_rtl, |v| v == "rtl");
+        let (writing_mode, rtl) = declared(matched, parent);
         Self {
             from: Flow::of(writing_mode, rtl, unmarked_vertical),
             to: Flow::laid(target_vertical, rtl),
@@ -141,35 +158,105 @@ pub(super) fn physical<'a>(
     prop: &'a str,
     value: &'a str,
     flow: Flow,
-) -> [Option<(Cow<'a, str>, Cow<'a, str>)>; 2] {
+) -> [Option<(Cow<'a, str>, Cow<'a, str>)>; 3] {
     let [block_start, inline_end, block_end, inline_start] = flow.sides().map(|i| NAMES[i]);
-    let one = |name: String| [Some((Cow::Owned(name), Cow::Borrowed(value))), None];
+    let one = |name: String| [Some((Cow::Owned(name), Cow::Borrowed(value))), None, None];
     let two = |family: &str, start: &str, end: &str| {
         let mut tokens = split_value_tokens(value).into_iter();
         let Some(first) = tokens.next() else {
-            return [None, None];
+            return [None, None, None];
         };
         let second = tokens.next().unwrap_or_else(|| first.clone());
         let name = |side: &str| Cow::Owned(format!("{family}{side}"));
         [
             Some((name(start), Cow::Owned(first))),
             Some((name(end), Cow::Owned(second))),
+            None,
         ]
+    };
+    // `padding-inline`・`margin-inline` の始まりは、辺の指定に加えて行の字下げにもする。字下げは
+    // `*-inline-start` の指定が持つので、後から書いた指定が勝つ。
+    let indented = |decls: [Option<(Cow<'a, str>, Cow<'a, str>)>; 3], name: &'static str| {
+        let [start, end, _] = decls;
+        let indent = start
+            .as_ref()
+            .map(|(_, v)| (Cow::Borrowed(name), v.clone()));
+        [start, end, indent]
     };
     match prop {
         "margin-block-start" => one(format!("margin-{block_start}")),
         "margin-block-end" => one(format!("margin-{block_end}")),
         "margin-block" => two("margin-", block_start, block_end),
+        "margin-inline-end" => one(format!("margin-{inline_end}")),
+        "margin-inline" => indented(
+            two("margin-", inline_start, inline_end),
+            "margin-inline-start",
+        ),
         "padding-block-start" => one(format!("padding-{block_start}")),
         "padding-block-end" => one(format!("padding-{block_end}")),
         "padding-block" => two("padding-", block_start, block_end),
-        "padding-inline" => two("padding-", inline_start, inline_end),
+        "padding-inline" => indented(
+            two("padding-", inline_start, inline_end),
+            "padding-inline-start",
+        ),
         "padding-inline-end" => one(format!("padding-{inline_end}")),
         "inset-block-start" => one(block_start.to_string()),
         "inset-block-end" => one(block_end.to_string()),
         "inset-inline-start" => one(inline_start.to_string()),
         "inset-inline-end" => one(inline_end.to_string()),
-        _ => [Some((Cow::Borrowed(prop), Cow::Borrowed(value))), None],
+        "inset-block" => two("", block_start, block_end),
+        "inset-inline" => two("", inline_start, inline_end),
+        _ => {
+            // 辺の線の指定（`border-block-start-width` など）と角（`border-start-end-radius`）。
+            let side = |name: &str| match name {
+                "block-start" => Some(block_start),
+                "block-end" => Some(block_end),
+                "inline-start" => Some(inline_start),
+                "inline-end" => Some(inline_end),
+                _ => None,
+            };
+            if let Some(rest) = prop.strip_prefix("border-") {
+                if let Some((name, part)) = rest.rsplit_once('-') {
+                    if matches!(part, "width" | "color" | "style") {
+                        if let Some(side) = side(name) {
+                            return one(format!("border-{side}-{part}"));
+                        }
+                        let pair = match name {
+                            "block" => Some((block_start, block_end)),
+                            "inline" => Some((inline_start, inline_end)),
+                            _ => None,
+                        };
+                        if let Some((start, end)) = pair {
+                            let [a, b, _] = two("border-", start, end);
+                            let with = |d: Option<(Cow<'a, str>, Cow<'a, str>)>| {
+                                d.map(|(n, v)| (Cow::Owned(format!("{n}-{part}")), v))
+                            };
+                            return [with(a), with(b), None];
+                        }
+                    }
+                }
+                let corner = match rest {
+                    "start-start-radius" => Some((block_start, inline_start)),
+                    "start-end-radius" => Some((block_start, inline_end)),
+                    "end-start-radius" => Some((block_end, inline_start)),
+                    "end-end-radius" => Some((block_end, inline_end)),
+                    _ => None,
+                };
+                if let Some((a, b)) = corner {
+                    let (vertical, horizontal) = if matches!(a, "top" | "bottom") {
+                        (a, b)
+                    } else {
+                        (b, a)
+                    };
+                    return one(format!("border-{vertical}-{horizontal}-radius"));
+                }
+            }
+            [
+                Some((Cow::Borrowed(prop), Cow::Borrowed(value))),
+                None,
+                None,
+            ]
+        }
     }
 }
 

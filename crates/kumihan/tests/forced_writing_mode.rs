@@ -125,12 +125,17 @@ fn logical_properties_follow_the_laid_direction() {
         .k{inline-size:240px;block-size:80px;border:1px solid blue}";
     let vertical = format!("{VERTICAL_ROOT}{logical}");
     assert_eq!(one(&vertical, HORIZONTAL), one(logical, None));
-    // 横書きの本を縦にすると、積む向きの指定は左右の辺になる。
+    // 本の向きで組む縦書きの本も、積む向きの指定は左右の辺になる。
+    // 横書きの本を縦にしたときも同じ。
     let physical = ".q{padding-right:12px;padding-left:4px;padding-inline-start:40px;\
         border-right:2px solid blue;border-top:4px solid red}\
         .k{width:80px;height:240px;border:1px solid blue}";
     assert_eq!(
         one(logical, VERTICAL),
+        one(&format!("{VERTICAL_ROOT}{physical}"), None)
+    );
+    assert_eq!(
+        one(&vertical, None),
         one(&format!("{VERTICAL_ROOT}{physical}"), None)
     );
 }
@@ -470,4 +475,95 @@ fn a_display_formula_turns_with_its_lines() {
             "{from:?}"
         );
     }
+}
+
+/// 論理の指定の余白・線・位置は、本の向きで組むときも、要素の向きの辺に入る。
+#[test]
+fn a_vertical_book_reads_logical_properties_in_its_own_direction() {
+    for (logical, physical) in [
+        (
+            ".q{margin-block:30px 6px;margin-block-end:9px}",
+            ".q{margin-right:30px;margin-left:9px}",
+        ),
+        (
+            ".q{padding-inline:40px 8px}",
+            ".q{padding-top:40px;padding-bottom:8px;padding-inline-start:40px}",
+        ),
+        (
+            ".q{position:relative;inset-block-start:5px;inset-inline-start:7px}",
+            ".q{position:relative;right:5px;top:7px}",
+        ),
+        (
+            ".s{writing-mode:horizontal-tb}.q{border-block-start:3px solid red}",
+            ".s{writing-mode:horizontal-tb}.q{border-right:3px solid red}",
+        ),
+    ] {
+        let of = |css: &str| one(&format!("{VERTICAL_ROOT}{css}"), None);
+        assert_eq!(of(logical), of(physical), "{logical}");
+    }
+}
+
+/// 指定の無い縦書きの本で、論理の指定 `logical` が物理の指定 `physical` と同じになる。
+fn assert_logical(logical: &str, physical: &str) {
+    assert_eq!(
+        one(&format!("{VERTICAL_ROOT}{logical}"), None),
+        one(&format!("{VERTICAL_ROOT}{physical}"), None),
+        "{logical}"
+    );
+}
+
+#[test]
+fn logical_line_longhands_corners_and_margins_name_physical_sides() {
+    let cases = [
+        (
+            ".q{border:1px solid blue;border-block-start-width:5px;border-block-start-color:red}",
+            ".q{border:1px solid blue;border-right-width:5px;border-right-color:red}",
+        ),
+        (
+            ".q{border:1px solid blue;border-inline-width:5px;border-inline-style:dashed}",
+            ".q{border:1px solid blue;border-top-width:5px;border-bottom-width:5px;\
+             border-top-style:dashed;border-bottom-style:dashed}",
+        ),
+        (
+            ".q{background-color:red;border-start-start-radius:9px;border-end-end-radius:5px}",
+            ".q{background-color:red;border-top-right-radius:9px;border-bottom-left-radius:5px}",
+        ),
+        (
+            ".q{border:1px solid red;margin-inline-end:80px}",
+            ".q{border:1px solid red;margin-bottom:80px}",
+        ),
+        (
+            ".q{border:1px solid red;margin-inline:2em 80px}",
+            ".q{border:1px solid red;margin-inline-start:2em;margin-top:2em;margin-bottom:80px}",
+        ),
+    ];
+    for (n, (logical, physical)) in cases.into_iter().enumerate() {
+        assert_logical(logical, physical);
+        // 線と角は、指定が効いていない組みどうしを比べていないことを確かめる。行の向きの余白は、
+        // 物理の指定も組みに出ないことがある。
+        if n < 3 {
+            let base = physical.split(';').next().unwrap();
+            assert_ne!(
+                one(&format!("{VERTICAL_ROOT}{physical}"), None),
+                one(&format!("{VERTICAL_ROOT}{base}}}"), None),
+                "{physical}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_initial_writing_mode_reads_logical_sides_as_horizontal() {
+    assert_logical(
+        ".q{writing-mode:initial;border:1px solid red;margin-block-end:80px}",
+        ".q{writing-mode:initial;border:1px solid red;margin-bottom:80px}",
+    );
+}
+
+#[test]
+fn a_later_padding_inline_replaces_the_indent() {
+    assert_logical(
+        ".q{padding-inline-start:3em}.q{padding-inline:0}",
+        ".q{padding-inline:0}",
+    );
 }
