@@ -2,8 +2,9 @@
 
 use super::native_shaper::{RawGlyph, ShapeLevels};
 use super::{
-    east_asian_width, resolve_font_alias_entry, resolve_transform, setting_families,
-    tighten_yakumono, FamilyChoice, Glyph, GlyphDeco, Item, RunStyle, SettingFamily,
+    east_asian_width, resolve_font_alias_entry, resolve_transform, rotate_in_vertical,
+    setting_families, tighten_yakumono, FamilyChoice, Glyph, GlyphDeco, Item, RunStyle,
+    SettingFamily,
 };
 use crate::display::DisplayEffects;
 use crate::fonts::FontSystem;
@@ -21,6 +22,10 @@ type BookWeight = (u16, Option<(u16, u16)>);
 
 pub(super) struct Shaper<'a> {
     pub(super) fs: &'a mut FontSystem,
+    /// 字の引き直しで、区間の中の 1 まとまりを整形している間は真。
+    nested: bool,
+    /// 引き直しの中の整形が取った、立てる字の差。外側の区間が引き直した字形に移して使う。
+    nested_shifts: HashMap<(u32, fontdb::ID, u16), UprightDelta>,
     /// 字体の名前（小文字）に当たる、字体の一覧の家族名。無ければ `None`。
     installed: HashMap<String, Option<String>>,
     /// 設定の `font_family`。
@@ -65,6 +70,8 @@ impl<'a> Shaper<'a> {
             .any(|face| !crate::fonts::is_book_face(face));
         Self {
             fs,
+            nested: false,
+            nested_shifts: HashMap::new(),
             installed: HashMap::new(),
             body_setting: String::new(),
             generics: ChosenGenerics::default(),
@@ -840,8 +847,17 @@ impl Shaper<'_> {
         if vertical {
             features.push((*b"vert", 1));
         }
+        // 縦の区間でも、全部の字が横倒しなら、横の詰めの機能は横向きの送りに効くので残す。
+        let turned_run = vertical
+            && text
+                .chars()
+                .all(|c| rotate_in_vertical(c) || matches!(c, ' ' | '\u{a0}' | '\u{ad}'));
         for (tag, value) in &style.font_features {
-            if tag.len() == 4 {
+            // 向きで掛ける機能を選ぶ。整形は横向きなので、縦の機能（上下のずれと縦の送り）はここでは掛けず、
+            // 縦の区間の立てる字に後で差を足す。横の送りを詰める機能は、縦の区間の縦の送りにしない。
+            let skipped = VERTICAL_FEATURES.contains(&tag.as_str())
+                || (vertical && !turned_run && HORIZONTAL_FEATURES.contains(&tag.as_str()));
+            if tag.len() == 4 && !skipped {
                 let mut bytes = [0u8; 4];
                 bytes.copy_from_slice(tag.as_bytes());
                 features.push((bytes, u32::from(*value != 0)));
@@ -883,6 +899,7 @@ impl Shaper<'_> {
             han: decided_han.unwrap_or_else(|| self.fs.han()),
             han_decided: decided_han.is_some() && !style.han_off,
             stop: self.shared,
+            top_to_bottom: false,
         };
         let raw: Vec<RawGlyph> = self
             .native
@@ -891,6 +908,20 @@ impl Shaper<'_> {
         if self.shared.is_some_and(super::RunShared::cancelled) {
             return Vec::new();
         }
+        // 本が指定した縦の機能の分。
+        let upright_features: Vec<([u8; 4], u32)> = style
+            .font_features
+            .iter()
+            .filter(|(tag, value)| *value != 0 && VERTICAL_FEATURES.contains(&tag.as_str()))
+            .filter_map(|(tag, _)| Some((tag.as_bytes().try_into().ok()?, 1)))
+            .collect();
+        let deltas = if vertical && !upright_features.is_empty() {
+            self.upright_deltas(text, &spec, &upright_features, &raw)
+        } else {
+            Vec::new()
+        };
+        // 立てる字の差。字の位置と字形で引くので、後で別の字体に引き直した字形には当たらない。
+        let mut shifts: HashMap<(u32, fontdb::ID, u16), UprightDelta> = HashMap::new();
         // Byte offset -> char index map, built once: counting
         // chars per glyph made shaping quadratic in run length.
         // ASCII のみの区間はバイト位置と文字位置が一致するため表を作らない。
@@ -953,7 +984,7 @@ impl Shaper<'_> {
             // 見えない字（Default_Ignorable_Code_Point）でも、字体の字形に前進幅があれば、その幅を使う。
             let keeps = g.w > 0.0
                 || (g.glyph_id != 0 && (cluster.1 || crate::speech::is_default_ignorable(ch)));
-            glyphs.push(Glyph {
+            let mut glyph = Glyph {
                 char_offset: u32::try_from(base_offset + char_at(start)).unwrap_or(u32::MAX),
                 char_len: u16::try_from((char_at(end) - char_at(start)).max(1)).unwrap_or(u16::MAX),
                 font_id: g.font_id,
@@ -962,12 +993,11 @@ impl Shaper<'_> {
                 weight: g.font_weight,
                 flags: g.cache_key_flags,
                 advance: if keeps { g.w } else { size },
-                // ずれは記号だけに使う。前進幅のある字形のずれ（`palt` などの位置調整）は使わない。
-                // 字の大きさを空けた字形は、記号としてのずれを使わず、空けた場所に置く。
-                offset: if g.w > 0.0 || !keeps {
-                    [0, 0]
-                } else {
+                // 字の大きさを空けた字形は、整形のずれを使わず、空けた場所に置く。
+                offset: if keeps {
                     offset_units(g.x_offset, -g.y_offset)
+                } else {
+                    [0, 0]
                 },
                 color: style.color,
                 deco: deco.clone(),
@@ -979,7 +1009,19 @@ impl Shaper<'_> {
                 wrap: crate::layout::word_joins::WordWrap::of(style.break_all, style.overflow_wrap),
                 effects: effects.clone(),
                 z_index: style.z_index,
-            });
+            };
+            if let Some(delta) = deltas.get(i).copied().flatten() {
+                // 差を足すと送りが 0 以下になる字（送りを丸ごと引く字体）は、前の字に付く記号と同じに
+                // 扱われてしまうので、差ごと捨てる。
+                let emptied = glyph.advance > 0.0 && glyph.advance + delta.advance <= 0.0;
+                if keeps && !emptied && !glyph.rotated_in_vertical() {
+                    if glyph.advance > 0.0 {
+                        glyph.advance += delta.advance;
+                    }
+                    shifts.insert((glyph.char_offset, glyph.font_id, glyph.glyph_id), delta);
+                }
+            }
+            glyphs.push(glyph);
         }
         // 太字をシステムや利用者の字体に任せたとき、任せた先に太字が無い（選ばれた面の太さが 600 未満）か、
         // その字体に無い字は、本の字体にあればその字で組む（本の字体は、代わりの字体の探し方からは
@@ -992,6 +1034,9 @@ impl Shaper<'_> {
             // 一続きの組み直しは、圏点も付けるので、`emphasis` は元のまま。字ごとの引き直しは字だけ。
             let mut again_style = book_style.clone();
             book_style.emphasis = false;
+            // 字間と単語の間隔は、区間の終わりに 1 度だけ足す。
+            book_style.letter_spacing = 0.0;
+            book_style.word_spacing = 0.0;
             let mut thin_faces: HashMap<fontdb::ID, bool> = HashMap::new();
             let mut is_thin = |this: &mut Self, g: &Glyph| -> bool {
                 if g.ch.is_whitespace() || g.glyph_id == 0 {
@@ -1029,7 +1074,12 @@ impl Shaper<'_> {
                     let len = glyphs[i..j].iter().map(|g| g.char_len).max().unwrap_or(1);
                     let first = (offset as usize).saturating_sub(base_offset);
                     let cluster: String = text.chars().skip(first).take(len as usize).collect();
+                    // 正立の字のずれの向きは、外側の区間でまとめて直す。
+                    let nested = std::mem::replace(&mut self.nested, true);
+                    self.nested_shifts.clear();
                     let found = self.shape(&cluster, size, vertical, &book_style, 0);
+                    self.nested = nested;
+                    let found_shifts = std::mem::take(&mut self.nested_shifts);
                     if found.len() == j - i {
                         for (g, found) in glyphs[i..j].iter_mut().zip(&found) {
                             if found.glyph_id != 0 {
@@ -1039,6 +1089,10 @@ impl Shaper<'_> {
                                 g.weight = found.weight;
                                 g.advance = found.advance;
                                 g.offset = found.offset;
+                                let key = (found.char_offset, found.font_id, found.glyph_id);
+                                if let Some(delta) = found_shifts.get(&key) {
+                                    shifts.insert((g.char_offset, g.font_id, g.glyph_id), *delta);
+                                }
                             }
                         }
                     }
@@ -1089,7 +1143,17 @@ impl Shaper<'_> {
         // runs, ruby) they must not occupy a cell or draw.
         glyphs.retain(|g| g.ch != '\u{00ad}');
         if style.spacing_trim {
-            tighten_yakumono(&mut glyphs);
+            // 字体の機能がもう詰めた約物には、重ねて詰めない。
+            let narrowing: &[&str] = if vertical {
+                &["vpal", "vhal", "vchw"]
+            } else {
+                &HORIZONTAL_FEATURES
+            };
+            let by_font = style
+                .font_features
+                .iter()
+                .any(|(tag, value)| *value != 0 && narrowing.contains(&tag.as_str()));
+            tighten_yakumono(&mut glyphs, by_font);
         }
         if style.letter_spacing != 0.0 {
             // 記号は前進幅を持たないので広げない。まとまりの中で直前の前進幅のある字形に付くので、
@@ -1105,8 +1169,9 @@ impl Shaper<'_> {
                 }
             }
         }
-        if vertical {
-            overlay_upright_marks(&mut glyphs);
+        if vertical && !self.nested {
+            stand_upright_offsets(&mut glyphs);
+            shift_upright(&mut glyphs, &shifts);
         }
         if style.word_spacing != 0.0 {
             for g in &mut glyphs {
@@ -1148,10 +1213,72 @@ impl Shaper<'_> {
                 }
             }
         }
+        if self.nested {
+            self.nested_shifts = shifts;
+        }
         glyphs
     }
 
     /// 字体が `ch` に当てる字形の番号（`vert` などの置き換えより前の、文字表の字形）。
+    /// 縦の機能が `raw` の字形ごとに変える送りとずれ。本文を上から下へ、機能を掛けたときと掛けない
+    /// ときの 2 度整形した差。字形の並びが `raw` と合わないまとまり（`vert` を持たない字体など）は `None`。
+    fn upright_deltas(
+        &mut self,
+        text: &str,
+        spec: &super::native_shaper::Spec<'_>,
+        upright: &[([u8; 4], u32)],
+        raw: &[RawGlyph],
+    ) -> Vec<Option<UprightDelta>> {
+        let remaining = self.native.remaining();
+        let with: Vec<([u8; 4], u32)> = spec.features.iter().chain(upright).copied().collect();
+        let [with, without] = [with.as_slice(), spec.features].map(|features| {
+            let spec = super::native_shaper::Spec {
+                family: spec.family,
+                features,
+                top_to_bottom: true,
+                ..*spec
+            };
+            self.native
+                .shape_line(self.fs, text, &spec, &ShapeLevels::Detect)
+        });
+        // 2 度の整形の分は、章の余地から引かない。
+        self.native.restore_remaining(remaining);
+        let by_start = |glyphs: &[RawGlyph]| {
+            let mut map: HashMap<usize, Vec<usize>> = HashMap::new();
+            for (i, g) in glyphs.iter().enumerate() {
+                map.entry(g.start).or_default().push(i);
+            }
+            map
+        };
+        let (main_at, with_at, without_at) = (by_start(raw), by_start(&with), by_start(&without));
+        let mut out = vec![None; raw.len()];
+        for (start, main) in &main_at {
+            let (Some(on), Some(off)) = (with_at.get(start), without_at.get(start)) else {
+                continue;
+            };
+            let same = |other: &[RawGlyph], at: &[usize]| {
+                at.len() == main.len()
+                    && main.iter().zip(at).all(|(&m, &o)| {
+                        raw[m].glyph_id == other[o].glyph_id && raw[m].font_id == other[o].font_id
+                    })
+            };
+            if !same(&with, on) || !same(&without, off) {
+                continue;
+            }
+            for (&m, (&a, &b)) in main.iter().zip(on.iter().zip(off)) {
+                let delta = UprightDelta {
+                    advance: with[a].w - without[b].w,
+                    x: with[a].x_offset - without[b].x_offset,
+                    y: with[a].y_offset - without[b].y_offset,
+                };
+                if delta.advance != 0.0 || delta.x != 0.0 || delta.y != 0.0 {
+                    out[m] = Some(delta);
+                }
+            }
+        }
+        out
+    }
+
     fn cmap_glyph(&mut self, font_id: fontdb::ID, ch: char) -> Option<u16> {
         crate::fonts::cmap_glyph_of(self.fs, font_id, ch)
     }
@@ -1281,24 +1408,71 @@ fn keeps_zero_advance(text: &str, rest: &[RawGlyph]) -> bool {
             })
 }
 
+/// 横の送りを詰める機能。縦の区間には掛けない。
+const HORIZONTAL_FEATURES: [&str; 4] = ["palt", "halt", "chws", "pwid"];
+
+/// 縦の送りと上下のずれを変える機能。横向きの整形には掛けない。
+const VERTICAL_FEATURES: [&str; 4] = ["vpal", "vhal", "vkrn", "vchw"];
+
+/// 縦の機能が、立てる字 1 つに足す差（画素、y は上が正）。
+#[derive(Clone, Copy)]
+struct UprightDelta {
+    advance: f32,
+    x: f32,
+    y: f32,
+}
+
+/// 立てる字の差を画面の位置に足す。記号は親の字と同じだけ動かす。`stand_upright_offsets` は記号を
+/// 親の字の縦の送りの分だけ右へ移すが、親の字の幅は縦の送りの差では変わらないので、その分は戻す。
+fn shift_upright(glyphs: &mut [Glyph], shifts: &HashMap<(u32, fontdb::ID, u16), UprightDelta>) {
+    if shifts.is_empty() {
+        return;
+    }
+    // 直前の親の字のまとまりと、その字の差。
+    let mut base: (u32, Option<UprightDelta>) = (u32::MAX, None);
+    for g in glyphs {
+        if g.rotated_in_vertical() {
+            continue;
+        }
+        let (right, up) = if g.advance > 0.0 {
+            let delta = shifts.get(&(g.char_offset, g.font_id, g.glyph_id)).copied();
+            base = (g.char_offset, delta);
+            delta.map_or((0.0, 0.0), |d| (d.x, d.y))
+        } else if base.0 == g.char_offset {
+            base.1.map_or((0.0, 0.0), |d| (d.x - d.advance, d.y))
+        } else {
+            (0.0, 0.0)
+        };
+        let [x, y] = offset_units(right, -up);
+        g.offset = [g.offset[0].saturating_add(x), g.offset[1].saturating_add(y)];
+    }
+}
+
 /// 画素のずれを、`Glyph::offset` の 1/64 画素にする。範囲（±511 画素ほど）の外は端に丸める。
 fn offset_units(x: f32, y: f32) -> [i16; 2] {
     // `as` は範囲の外を端の値にする。
     [(x * 64.0).round() as i16, (y * 64.0).round() as i16]
 }
 
-/// 縦組みで立てる字の記号は、親の字の下でなく親の字の上に重ねる。整形は横に並べた位置からのずれを返すので、
-/// 直前の前進幅のある字形の分だけ上へ戻し、右へ送る。横倒しの字は、描くときに回すのでそのまま。
-fn overlay_upright_marks(glyphs: &mut [Glyph]) {
-    let mut base = (u32::MAX, 0.0);
+/// 縦組みで立てる字のずれを、画面の向きに直す。整形は横に並べた行として返すので、立てる字のずれ
+/// （`palt` などが横の送りと組で返す分）は縦の字には使わない。記号は親の字の下でなく親の字の上に重ねる
+/// ので、親の字の後ろから測ったずれを、親の字の前進幅の分だけ上と右へ移す。親の字のずれは使わないので、
+/// その分は記号からも引く。横倒しの字は、描くときに回すのでそのまま。
+fn stand_upright_offsets(glyphs: &mut [Glyph]) {
+    // 直前の親の字のまとまり、前進幅、整形が返したずれ。
+    let mut base = (u32::MAX, 0.0, [0, 0]);
     for g in glyphs {
         if g.advance > 0.0 {
-            base = (g.char_offset, g.advance);
+            base = (g.char_offset, g.advance, g.offset);
+            if !g.rotated_in_vertical() {
+                g.offset = [0, 0];
+            }
         } else if base.0 == g.char_offset && !g.rotated_in_vertical() {
             let [right, up] = offset_units(base.1, -base.1);
+            let [x, y] = base.2;
             g.offset = [
-                g.offset[0].saturating_add(right),
-                g.offset[1].saturating_add(up),
+                g.offset[0].saturating_sub(x).saturating_add(right),
+                g.offset[1].saturating_sub(y).saturating_add(up),
             ];
         }
     }
@@ -1306,7 +1480,7 @@ fn overlay_upright_marks(glyphs: &mut [Glyph]) {
 
 #[cfg(test)]
 mod upright_mark_tests {
-    use super::{overlay_upright_marks, Glyph};
+    use super::{stand_upright_offsets, Glyph};
 
     fn glyph(ch: char, char_offset: u32, advance: f32) -> Glyph {
         Glyph {
@@ -1332,8 +1506,8 @@ mod upright_mark_tests {
         }
     }
 
-    /// 縦組みで立てる字の記号は、親の字の前進幅の分だけ上と右へ移す。横倒しの字と、別の字の
-    /// 前進幅の無い字形はそのまま。
+    /// 縦組みで立てる字はずれを使わず、記号は親の字の前進幅の分だけ上と右へ移して親の字のずれを引く。
+    /// 横倒しの字と、別の字の前進幅の無い字形はそのまま。
     #[test]
     fn a_mark_of_an_upright_glyph_moves_back_over_its_base() {
         let mut glyphs = [
@@ -1343,18 +1517,31 @@ mod upright_mark_tests {
             glyph('a', 1, 0.0),
             glyph('\u{200d}', 2, 0.0),
         ];
-        overlay_upright_marks(&mut glyphs);
+        glyphs[1].offset = [-64 * 3, 32];
+        stand_upright_offsets(&mut glyphs);
         let offsets = glyphs.map(|g| g.offset);
         assert_eq!(
             offsets,
             [
-                [-64, 0],
-                [-64 + 20 * 64, -20 * 64],
+                [0, 0],
+                [-64 * 2 + 20 * 64, 32 - 20 * 64],
                 [-64, 0],
                 [-64, 0],
                 [-64, 0]
             ]
         );
+    }
+
+    /// 字体の詰めの機能で組の片方がもう狭い所は、重ねて詰めない。
+    #[test]
+    fn punctuation_that_the_font_already_narrowed_is_not_narrowed_again() {
+        let advances = |by_font| {
+            let mut glyphs = [glyph('」', 0, 20.0), glyph('「', 1, 10.0)];
+            crate::layout::tighten_yakumono(&mut glyphs, by_font);
+            glyphs.map(|g| g.advance)
+        };
+        assert_eq!(advances(false), [10.0, 10.0]);
+        assert_eq!(advances(true), [20.0, 10.0]);
     }
 }
 
