@@ -247,6 +247,7 @@ mod tests {
             fixed_layout_pages: vec![FixedLayoutPage {
                 has_more_than_image: false,
                 reflowable: false,
+                stretched: Default::default(),
                 spine_index: 0,
                 chapter_index: None,
                 href: "p1.png".to_string(),

@@ -2405,6 +2405,7 @@ fn build_book(
             pages.push(FixedLayoutPage {
                 has_more_than_image: false,
                 reflowable: false,
+                stretched: Default::default(),
                 spine_index: pages.len(),
                 chapter_index: Some(*chapter_index),
                 href: href.clone(),

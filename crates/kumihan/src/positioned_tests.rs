@@ -218,6 +218,7 @@ fn the_first_page_of_a_reflowable_item_is_all_that_is_broken() {
                 text_map: None,
                 has_more_than_image: false,
                 reflowable: true,
+                stretched: Default::default(),
             }],
             ..Default::default()
         }

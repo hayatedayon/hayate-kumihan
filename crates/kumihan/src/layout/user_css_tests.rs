@@ -138,6 +138,7 @@ fn a_scroll_reads_the_user_sheet_and_a_fixed_layout_text_page_does_not() {
         image: None,
         has_more_than_image: false,
         reflowable: false,
+        stretched: Default::default(),
         page_spread: None,
         text_map: None,
     }];

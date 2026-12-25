@@ -3106,6 +3106,7 @@ fn parse_pdf_book_unguarded(
             fixed_pages.push(FixedLayoutPage {
                 has_more_than_image: false,
                 reflowable: false,
+                stretched: Default::default(),
                 spine_index: index,
                 chapter_index: Some(index),
                 href: href.clone(),
@@ -3146,6 +3147,7 @@ fn parse_pdf_book_unguarded(
                 fixed_pages.push(FixedLayoutPage {
                     has_more_than_image: false,
                     reflowable: false,
+                    stretched: Default::default(),
                     spine_index: index,
                     chapter_index: Some(index),
                     href: href.clone(),

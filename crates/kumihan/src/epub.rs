@@ -674,6 +674,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
                 Some(FixedLayoutPage {
                     has_more_than_image,
                     reflowable,
+                    stretched: Default::default(),
                     spine_index,
                     chapter_index,
                     href,

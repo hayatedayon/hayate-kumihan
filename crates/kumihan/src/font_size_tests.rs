@@ -274,6 +274,7 @@ fn fixed_layout_text_is_typeset_at_medium_of_the_declared_page() {
             fixed_layout_pages: vec![FixedLayoutPage {
                 has_more_than_image: false,
                 reflowable: false,
+                stretched: Default::default(),
                 spine_index: 0,
                 chapter_index: Some(0),
                 href: "OEBPS/c.xhtml".to_string(),

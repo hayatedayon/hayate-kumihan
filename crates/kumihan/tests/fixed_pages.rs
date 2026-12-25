@@ -953,6 +953,37 @@ fn a_position_on_a_text_page_goes_round_trip() {
     assert_eq!(spread.range(), whole(1));
 }
 
+/// 画像 1 枚のページの引き伸ばしは、読む配色で本の CSS を解いて決める。配色を替えても前の答えを
+/// 使わない。
+#[test]
+fn a_one_image_page_is_stretched_by_the_css_of_the_reading_colors() {
+    let head = "<style>@media (prefers-color-scheme: dark){img{width:100%;height:100%}}</style>";
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let font = engine.load_user_font_file(FONT).unwrap();
+    let book = OpenOptions::default()
+        .open_bytes(&book(head, r#"<img src="q.png"/>"#), Format::Epub)
+        .unwrap();
+    let mut session = engine.session(book).unwrap();
+    let mut settings = LayoutSettings::default();
+    settings.font_family = font.families[0].clone();
+    let contained = Rect::new(0.0, 300.0, PAGE_W, 600.0);
+    for (scheme, want) in [
+        (ColorScheme::Light, contained),
+        (ColorScheme::Dark, WHOLE),
+        (ColorScheme::Light, contained),
+    ] {
+        settings.color_scheme = scheme;
+        let layout = session
+            .fixed_layout_single_page_typeset(0, PAGE_W, PAGE_H, &settings)
+            .unwrap()
+            .expect("page 0");
+        assert_eq!(images(&layout), [want], "{scheme:?}");
+    }
+}
+
 /// 紙の版面は改ページしないので、紙より長い本文と float があっても、紙の分だけを組んで終わる。
 #[test]
 fn a_long_text_beside_a_float_ends_on_one_sheet() {

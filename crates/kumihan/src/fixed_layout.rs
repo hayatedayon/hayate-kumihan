@@ -452,7 +452,10 @@ pub fn fixed_layout_spread_page(
 ) -> Page {
     crate::book::guarded(
         || Page::new(viewport_width, viewport_height),
-        || spread_page(book, spread, viewport_width, viewport_height, false).0,
+        || {
+            let scheme = crate::ColorScheme::Light;
+            spread_page(book, spread, viewport_width, viewport_height, false, scheme).0
+        },
     )
 }
 
@@ -463,6 +466,7 @@ pub(crate) fn spread_page(
     viewport_width: f32,
     viewport_height: f32,
     typeset_text: bool,
+    scheme: crate::ColorScheme,
 ) -> (Page, ReadNotes) {
     crate::book::guarded(
         || {
@@ -517,7 +521,10 @@ pub(crate) fn spread_page(
                 };
                 let rect = contain(whole, decoded_image.width(), decoded_image.height());
                 // 本が `preserveAspectRatio="none"` で引き伸ばすと決めているページは、そのまま。
-                let rect = if rect != whole && stretches_image(book, page) {
+                let rect = if rect != whole
+                    && *page.stretched.0[scheme as usize]
+                        .get_or_init(|| stretches_image(book, page, scheme))
+                {
                     whole
                 } else {
                     rect
@@ -598,7 +605,9 @@ fn contain(whole: Rect, width: u32, height: u32) -> Rect {
 /// `object-fit` が `fill` のとき（CSS の初期値）。比が違うページだけで呼ぶので、ふつうの漫画は
 /// 文書もシートも解かない。
 #[cfg(feature = "epub")]
-fn stretches_image(book: &Book, page: &FixedLayoutPage) -> bool {
+fn stretches_image(book: &Book, page: &FixedLayoutPage, scheme: crate::ColorScheme) -> bool {
+    #[cfg(test)]
+    STRETCH_CHECKS.with(|n| n.set(n.get() + 1));
     let Some(chapter) = page.chapter_index.and_then(|i| book.chapter_ref(i)) else {
         return false;
     };
@@ -612,7 +621,7 @@ fn stretches_image(book: &Book, page: &FixedLayoutPage) -> bool {
             let css = chapter.css().ok().flatten();
             let css: Option<&str> = css.map(|css| -> &str { css });
             let sheet = StyleSheet::parse(css.unwrap_or(book.book_css()));
-            let style = image_style(&sheet, xhtml, chapter.href(), page);
+            let style = image_style(&sheet, xhtml, chapter.href(), page, scheme);
             let width = width || style.as_ref().is_some_and(|s| s.width.is_some());
             let height = height || style.as_ref().is_some_and(|s| s.height.is_some());
             let fill = style
@@ -624,7 +633,7 @@ fn stretches_image(book: &Book, page: &FixedLayoutPage) -> bool {
 }
 
 #[cfg(not(feature = "epub"))]
-fn stretches_image(_: &Book, _: &FixedLayoutPage) -> bool {
+fn stretches_image(_: &Book, _: &FixedLayoutPage, _: crate::ColorScheme) -> bool {
     false
 }
 
@@ -635,9 +644,22 @@ fn image_style(
     xhtml: &str,
     href: &str,
     page: &FixedLayoutPage,
+    scheme: crate::ColorScheme,
 ) -> Option<ComputedStyle> {
-    let (blocks, elems, _) =
-        crate::html::parse_blocks_for_screen(xhtml, href, sheet.selector_relations(), None, false);
+    let page_width = page.width.filter(|&w| w > 0).unwrap_or(1000) as f32;
+    let page_height = page.height.filter(|&h| h > 0).unwrap_or(1400) as f32;
+    let media = crate::html::MediaTarget {
+        width: page_width,
+        height: page_height,
+        color_scheme: scheme,
+    };
+    let (blocks, elems, _) = crate::html::parse_blocks_for_screen(
+        xhtml,
+        href,
+        sheet.selector_relations(),
+        Some(media),
+        false,
+    );
     let ctx = blocks.iter().flat_map(|b| &b.inlines).find_map(|inline| {
         if let Inline::Image { ctx, .. } = inline {
             Some(ctx)
@@ -645,8 +667,7 @@ fn image_style(
             None
         }
     })?;
-    let page_width = page.width.filter(|&w| w > 0).unwrap_or(1000) as f32;
-    let page_height = page.height.filter(|&h| h > 0).unwrap_or(1400) as f32;
+    let match_work = std::cell::Cell::new(crate::css::MAX_MATCH_WORK_PER_CHAPTER);
     let resolve = ResolveContext {
         root_font_size: 16.0,
         rem_font_size: 16.0,
@@ -656,8 +677,8 @@ fn image_style(
         line_height: 1.2,
         root_line_height: 1.2,
         abs_scale: 1.0,
-        match_work: None,
-        color_scheme: crate::ColorScheme::Light,
+        match_work: Some(&match_work),
+        color_scheme: scheme,
         media_answers: None,
         forced_vertical: None,
         setting_vertical: None,
@@ -797,6 +818,11 @@ fn fixed_page_image_alt(
 }
 
 #[cfg(test)]
+thread_local! {
+    static STRETCH_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::book::{BookParts, ChapterPart};
@@ -843,6 +869,7 @@ mod tests {
         FixedLayoutPage {
             has_more_than_image: false,
             reflowable: false,
+            stretched: Default::default(),
             spine_index,
             chapter_index,
             href: format!("p{spine_index}.xhtml"),
@@ -981,6 +1008,28 @@ mod tests {
         assert!(empty.items.is_empty());
         assert!(fixed_layout_single_page(&book, 3, 800.0, 600.0).is_none());
         assert!(fixed_layout_single_page(&book, 0, f32::NAN, 600.0).is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "epub")]
+    fn a_page_is_checked_for_stretching_only_once() {
+        let mut book = BookParts {
+            title: "固定".to_string(),
+            chapters: vec![chapter("p0.xhtml", "<p><img src=\"p.png\"/></p>")],
+            fixed_layout: true,
+            fixed_layout_pages: vec![fixed_page(0, Some(0), Some(("p.png", 100, 100)))],
+            ..BookParts::default()
+        }
+        .into_book();
+        book.images.insert(
+            "p.png".to_string(),
+            png_bytes(100, 100, [0, 0, 0, 255]).into(),
+        );
+        STRETCH_CHECKS.with(|n| n.set(0));
+        for _ in 0..3 {
+            fixed_layout_single_page(&book, 0, 800.0, 600.0).unwrap();
+        }
+        assert_eq!(STRETCH_CHECKS.with(std::cell::Cell::get), 1);
     }
 
     #[test]

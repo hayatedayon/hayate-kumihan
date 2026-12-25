@@ -1815,7 +1815,14 @@ impl BookSession {
     ) -> Result<LaidPage> {
         control.check()?;
         let book = self.book.clone();
-        let (mut page, reads) = spread_page(&book, spread, viewport_width, viewport_height, true);
+        let (mut page, reads) = spread_page(
+            &book,
+            spread,
+            viewport_width,
+            viewport_height,
+            true,
+            settings.color_scheme,
+        );
         if let Some(error) = reads.retry {
             return Err(error);
         }
@@ -5790,6 +5797,7 @@ mod tests {
             .map(|spine_index| crate::book::FixedLayoutPage {
                 has_more_than_image: false,
                 reflowable: false,
+                stretched: Default::default(),
                 spine_index,
                 chapter_index: Some(0),
                 href: "c.xhtml".to_string(),

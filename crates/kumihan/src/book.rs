@@ -538,6 +538,18 @@ pub struct FixedLayoutPage {
     pub(crate) has_more_than_image: bool,
     /// 混在の本で、流し込みと指定した項目。紙の版面に組まない。
     pub(crate) reflowable: bool,
+    /// 画像を紙いっぱいに引き伸ばす本かどうか。初めて要るときに調べる。
+    pub(crate) stretched: Memo,
+}
+
+/// 読む配色ごとに 1 度だけ調べた答え。ページの中身ではないので、比べるときは数えない。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Memo(pub(crate) [std::sync::OnceLock<bool>; 2]);
+
+impl PartialEq for Memo {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl FixedLayoutPage {

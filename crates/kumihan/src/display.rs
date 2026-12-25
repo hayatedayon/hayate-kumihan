@@ -5015,6 +5015,7 @@ mod tests {
                 text_map: None,
                 has_more_than_image: false,
                 reflowable: false,
+                stretched: Default::default(),
             });
         }
         let spread = crate::fixed_layout::FixedSpread {

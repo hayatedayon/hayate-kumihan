@@ -230,6 +230,7 @@ pub(crate) fn comic_book(
         pages.push(FixedLayoutPage {
             has_more_than_image: false,
             reflowable: false,
+            stretched: Default::default(),
             spine_index: index,
             chapter_index: None,
             href: name.clone(),
