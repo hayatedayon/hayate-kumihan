@@ -1041,12 +1041,25 @@ pub enum LayoutWarningKind {
     ChapterFailed,
     /// An image, a font or the target of a link could not be taken out of the
     /// book because it is damaged or not supported. The rest was laid out
-    /// without it. An image or a font that is taken out of the book but cannot
-    /// be decoded is left out without this notice.
+    /// without it. A font that is taken out of the book but cannot be decoded
+    /// is left out without this notice; for an image there is
+    /// [`LayoutWarningKind::ImageUnreadable`].
     ///
     /// [`LayoutWarning::chapter_index`] is `None` for a font, which belongs to
     /// the whole book.
     ResourceFailed,
+    /// An image of the book was taken out but cannot be used: its format is not
+    /// decoded, its header is damaged, or it is over a size limit (a side of
+    /// 8192 pixels, 128 MiB of pixels in the form of the file). The chapter
+    /// was laid out without it.
+    /// [`LayoutWarning::message`] names the image; at most 16 are reported for
+    /// one chapter.
+    ///
+    /// A raster image whose header is sound is not decoded until it is drawn,
+    /// so damage further on is found by the renderer, not here. A layout
+    /// restored from a [`PaginationCache`](crate::cache::PaginationCache) holds
+    /// no warnings: they come when a chapter is typeset again.
+    ImageUnreadable,
 }
 
 /// A notice about a layout result that was returned but is not
@@ -1060,7 +1073,9 @@ pub enum LayoutWarningKind {
 /// be read ([`LayoutWarningKind::ResourceFailed`]) are reported. These limits
 /// are not reported:
 ///
-/// - Decoded images: 512 MiB for one chapter and 1 GiB for one book.
+/// - SVG images, which are made into pixels while laying out: 512 MiB of
+///   pixels for one chapter and 1 GiB for one book. Raster images are decoded
+///   when they are drawn, by the renderer and within its own budget.
 /// - The matching work of the CSS selectors: 50 million steps for one
 ///   chapter.
 /// - One style sheet: it is cut at 4 MiB. Selectors nest to 16 levels and
@@ -4976,7 +4991,8 @@ mod layout_tests {
             .unwrap();
         assert!(!laid.pages.is_empty());
         assert_eq!(laid.pages.iter().flat_map(|p| p.images()).count(), 0);
-        assert!(laid.warnings.is_empty());
+        let kinds: Vec<_> = laid.warnings.iter().map(|w| w.kind).collect();
+        assert_eq!(kinds, [LayoutWarningKind::ImageUnreadable]);
     }
 
     #[test]
@@ -7454,18 +7470,20 @@ mod coverage_tests {
         out
     }
 
-    /// 復号した画像の合計は、章ごとだけでなく、本 1 冊を 1 回組む間（並列に組むときも）
-    /// 上限を超えない。
+    /// 組むときに画素にする画像（SVG）の合計は、章ごとだけでなく、本 1 冊を 1 回組む間
+    /// （並列に組むときも）上限を超えない。
+    #[cfg(feature = "svg")]
     #[test]
     fn decoded_images_are_capped_across_chapters() {
-        let png = tiny_png(1000, 1000); // 復号後は 4,000,000 バイト
+        // 画素にすると 4,000,000 バイト
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000"><rect width="9" height="9"/></svg>"#;
         let mut book = Book {
             vertical: false,
             ..Book::default()
         };
         for c in 0..6 {
             let imgs: String = (0..2)
-                .map(|i| format!("<p><img src=\"i{c}_{i}.png\" alt=\"図\"/></p>"))
+                .map(|i| format!("<p><img src=\"i{c}_{i}.svg\" alt=\"図\"/></p>"))
                 .collect();
             let filler = "本文です。".repeat(800);
             book.chapters.push(Chapter {
@@ -7476,7 +7494,7 @@ mod coverage_tests {
             });
             for i in 0..2 {
                 book.images
-                    .insert(format!("i{c}_{i}.png"), png.clone().into());
+                    .insert(format!("i{c}_{i}.svg"), svg.to_vec().into());
             }
         }
         let drawn = |pages: &[Page]| {

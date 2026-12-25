@@ -170,9 +170,9 @@ fn cbz_declaring_more_than_the_total_image_limit_is_refused_before_reading() {
 }
 
 #[test]
-fn decoded_images_in_one_chapter_are_capped_in_total() {
+fn large_raster_images_are_laid_out_without_their_pixels() {
     // 8000×4000 の 1 ビット PNG は、ファイルが小さいのに、復号すると 128 MB になる。
-    // 1 枚ごとの上限（128 MiB）には収まるので、20 枚並べると合計は 2.5 GB を超える。
+    // 組むときはヘッダーだけを読むので、20 枚（合計 2.5 GB）を並べても全部が置かれる。
     let png = png_gray1(8000, 4000);
     let count = 20;
     let names: Vec<String> = (0..count).map(|i| format!("i{i}.png")).collect();
@@ -207,10 +207,7 @@ fn decoded_images_in_one_chapter_are_capped_in_total() {
         .flat_map(|p| p.items())
         .filter(|i| matches!(i, hayate_kumihan::DisplayItem::Image(_)))
         .count();
-    assert!(
-        (1..count).contains(&drawn),
-        "合計の上限で一部だけが描かれるはず: {drawn} / {count}"
-    );
+    assert_eq!(drawn, count);
 }
 
 #[test]

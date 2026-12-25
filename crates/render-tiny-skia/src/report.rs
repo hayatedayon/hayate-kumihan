@@ -3,7 +3,7 @@
 //! The fields are private, so that a field can be added without breaking the
 //! code that uses them.
 
-use hayate_kumihan::display::{ImageId, ImagePlacement};
+use hayate_kumihan::display::ImageId;
 use hayate_kumihan::ErrorKind;
 
 /// The most image failures a report lists.
@@ -138,6 +138,8 @@ impl RenderOptions {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RendererOptions {
     kept_buffer: u64,
+    image_cache: u64,
+    decode_budget: u64,
 }
 
 impl Default for RendererOptions {
@@ -152,11 +154,54 @@ impl RendererOptions {
     pub const MAX_KEPT_BUFFER: u64 = 256 * 1024 * 1024;
 
     /// What [`Renderer::new`](crate::Renderer::new) uses: a buffer of at most
-    /// 64 MiB (16 Mpx) is kept.
+    /// 64 MiB (16 Mpx) is kept, [images](RendererOptions::with_image_cache) up
+    /// to 128 MiB of pixels, and one drawing [decodes](RendererOptions::with_decode_budget)
+    /// at most 512 MiB.
     pub fn new() -> Self {
         Self {
             kept_buffer: 64 * 1024 * 1024,
+            image_cache: 128 * 1024 * 1024,
+            decode_budget: 512 * 1024 * 1024,
         }
+    }
+
+    /// Keep the pixels of the images that were drawn, up to this many bytes
+    /// (4 per pixel of the image), and drop the ones drawn longest ago first.
+    /// An image larger than this is held, one at a time, until a drawing does
+    /// not use it; with `0` that is every image. A value large enough for the
+    /// images of the page being read and of the one
+    /// [preloaded](crate::Renderer::preload) keeps the first from being
+    /// dropped for the second.
+    pub fn with_image_cache(mut self, max_bytes: u64) -> Self {
+        self.image_cache = max_bytes;
+        self
+    }
+
+    /// The pixels of images kept, in bytes.
+    pub fn image_cache(&self) -> u64 {
+        self.image_cache
+    }
+
+    /// Decode at most this many bytes of pixels (4 per pixel of the image) in
+    /// one [`render`](crate::Renderer::render) or
+    /// [`preload`](crate::Renderer::preload). Images that are already kept cost
+    /// nothing. An image past the budget is left out and counted in
+    /// [`RenderReport::images_not_drawn`], with
+    /// [`ErrorKind::LimitExceeded`](hayate_kumihan::ErrorKind::LimitExceeded).
+    ///
+    /// An image that cannot be decoded takes nothing from this budget, so that
+    /// damaged images do not push out sound ones. It takes from a second
+    /// allowance of the same size; once an image does not fit in what is left
+    /// of that, it is left out without being tried. A large value takes away
+    /// the bound on the time and memory of one drawing.
+    pub fn with_decode_budget(mut self, max_bytes: u64) -> Self {
+        self.decode_budget = max_bytes;
+        self
+    }
+
+    /// The bytes of pixels one drawing may decode.
+    pub fn decode_budget(&self) -> u64 {
+        self.decode_budget
     }
 
     /// Keep the buffer that windows are drawn on for the next drawing only
@@ -303,12 +348,12 @@ impl RenderReport {
         self.images_not_drawn == 0 && self.glyphs_not_drawn == 0 && self.effects_dropped == 0
     }
 
-    pub(crate) fn image_failed(&mut self, image: &ImagePlacement, kind: ErrorKind) {
+    pub(crate) fn image_failed(&mut self, id: ImageId, href: Option<&str>, kind: ErrorKind) {
         self.images_not_drawn += 1;
         if self.image_failures.len() < MAX_IMAGE_FAILURES {
             self.image_failures.push(ImageFailure {
-                id: image.image().id(),
-                href: image.href().map(str::to_string),
+                id,
+                href: href.map(str::to_string),
                 kind,
             });
         }

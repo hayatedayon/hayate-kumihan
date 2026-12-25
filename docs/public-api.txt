@@ -167,9 +167,14 @@ Hyphenation | enum [non_exhaustive] | { Auto, FollowCss, Off }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
 ImageHandle | struct | {  ..private }
     traits: Clone, Debug
+    .from_encoded:fn<impl Into<Arc<[u8]>>>(bytes: impl Into) -> Result<Self>
+    .from_decoded:fn(image: DecodedImage) -> Self
     .width:fn(self: &Self) -> u32
     .height:fn(self: &Self) -> u32
     .id:fn(self: &Self) -> ImageId
+    .href:fn(self: &Self) -> Option<&str>
+    .same_image:fn(self: &Self, other: &ImageHandle) -> bool
+    .holds_pixels:fn(self: &Self) -> bool
     .decode:fn(self: &Self) -> Result<Arc<DecodedImage>>
 ImagePlacement | struct | {  ..private }
     traits: Clone, Debug
@@ -202,7 +207,7 @@ LayoutSettings | struct [non_exhaustive] | { page_width: f32, page_height: f32, 
     .validate:fn(self: &Self) -> Result<()>
 LayoutWarning | struct [non_exhaustive] | { kind: LayoutWarningKind, chapter_index: Option<usize>, message: String }
     traits: Clone, Debug, Display, Eq, PartialEq, StructuralPartialEq
-LayoutWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterFailed, ResourceFailed }
+LayoutWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterFailed, ResourceFailed, ImageUnreadable }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 Limit | enum [non_exhaustive] | { DisplayItems, Pages, BlockItems, GlyphAllowance }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
@@ -522,9 +527,14 @@ display::GradientKind | enum [non_exhaustive] | { Linear{angle_deg: f32}, Radial
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
 display::ImageHandle | struct | {  ..private }
     traits: Clone, Debug
+    .from_encoded:fn<impl Into<Arc<[u8]>>>(bytes: impl Into) -> Result<Self>
+    .from_decoded:fn(image: DecodedImage) -> Self
     .width:fn(self: &Self) -> u32
     .height:fn(self: &Self) -> u32
     .id:fn(self: &Self) -> ImageId
+    .href:fn(self: &Self) -> Option<&str>
+    .same_image:fn(self: &Self, other: &ImageHandle) -> bool
+    .holds_pixels:fn(self: &Self) -> bool
     .decode:fn(self: &Self) -> Result<Arc<DecodedImage>>
 display::ImageId | struct | (_)
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
@@ -804,6 +814,8 @@ Renderer | struct | {  ..private }
     traits: Debug, Default
     .new:fn() -> Self
     .with_options:fn(options: RendererOptions) -> Self
+    .preload:fn(self: &mut Self, page: &Page) -> RenderReport
+    .clear_image_cache:fn(self: &mut Self)
     .release_buffer:fn(self: &mut Self)
     .render:fn(self: &mut Self, page: &Page, options: &RenderOptions) -> Result<Rendered>
     .render_into:fn(self: &mut Self, page: &Page, target: &mut PixmapMut<'_>, options: &RenderOptions) -> Result<RenderReport>
@@ -811,6 +823,10 @@ RendererOptions | struct | {  ..private }
     traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
     .MAX_KEPT_BUFFER: const u64
     .new:fn() -> Self
+    .with_image_cache:fn(self: Self, max_bytes: u64) -> Self
+    .image_cache:fn(self: &Self) -> u64
+    .with_decode_budget:fn(self: Self, max_bytes: u64) -> Self
+    .decode_budget:fn(self: &Self) -> u64
     .with_kept_buffer:fn(self: Self, max_bytes: u64) -> Self
     .kept_buffer:fn(self: &Self) -> u64
 tiny_skia | extern-reexport | tiny_skia
