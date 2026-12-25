@@ -3591,6 +3591,96 @@ fn page_ground(
         .map(Color::from)
 }
 
+/// 紙の版面の `html` と `body` の様式。どちらにも `transform` が無ければ `None`。
+fn sheet_roots(
+    blocks: &[Block],
+    elems: &ElemTable,
+    css: &StyleSheet,
+    ctx: &ResolveContext,
+) -> Option<(ComputedStyle, ComputedStyle)> {
+    let chain: Vec<&ElemRef> = blocks
+        .first()
+        .map(|block| block.elem)
+        .or_else(|| elems.last_with_tag("body"))
+        .map(|elem| elems.chain(elem).refs())
+        .unwrap_or_default();
+    let (bare_html, bare_body) = (ElemRef::new("html"), ElemRef::bare("body"));
+    let html = chain.first().copied().unwrap_or(&bare_html);
+    let body = chain
+        .get(1)
+        .copied()
+        .filter(|e| e.tag == "body")
+        .unwrap_or(&bare_body);
+    let roots = (
+        css.resolve_path_refs(&[html], ctx),
+        css.resolve_path_refs(&[html, body], ctx),
+    );
+    (!roots.0.transform.is_empty() || !roots.1.transform.is_empty()).then_some(roots)
+}
+
+/// 紙の全体に `html` と `body` の `transform` を当てる。`html` の箱は紙、`body` の箱は余白の内側で、
+/// 高さの指定が無ければ中身の下端まで。子の `transform` の外から、`body`、`html` の順に重ねる。
+fn transform_sheet(
+    pages: &mut [Page],
+    settings: &LayoutSettings,
+    (html, body): &(ComputedStyle, ComputedStyle),
+) {
+    let (width, height) = (settings.page_width, settings.page_height);
+    for page in pages {
+        let bottom = page
+            .items
+            .iter()
+            .map(|item| {
+                let bounds = item.bounds();
+                bounds.y + bounds.height
+            })
+            .fold(body.margin_top, f32::max);
+        let padding = body.padding_sides;
+        let body_rect = (
+            body.margin_left,
+            body.margin_top,
+            body.width
+                .map_or(width - body.margin_left - body.margin_right, |w| {
+                    w + padding[1] + padding[3]
+                }),
+            body.height
+                .map_or(bottom - body.margin_top, |h| h + padding[0] + padding[2]),
+        );
+        let matrix = match (
+            box_matrix(html, (0.0, 0.0, width, height)),
+            box_matrix(body, body_rect),
+        ) {
+            (Some(outer), Some(inner)) => outer.then(inner),
+            (Some(matrix), None) | (None, Some(matrix)) => matrix,
+            (None, None) => continue,
+        };
+        for item in &mut page.items {
+            // 描く側は項目の行列を、その項目の左上（字は字の欄の左上）を原点にして使う。
+            let origin = match item {
+                DisplayItem::Glyph(g) => (g.x, g.y),
+                _ => {
+                    let bounds = item.bounds();
+                    (bounds.x, bounds.y)
+                }
+            };
+            let local = rebase(matrix, (0.0, 0.0), origin);
+            let composed = item
+                .effects()
+                .transform
+                .map_or(local, |inner| local.then(inner));
+            match item {
+                DisplayItem::Glyph(g) => g.effects_mut().transform = Some(composed),
+                DisplayItem::Image(i) => i.effects_mut().transform = Some(composed),
+                DisplayItem::Rect(r) => r.effects_mut().transform = Some(composed),
+            }
+        }
+        for link in &mut page.links {
+            let local = rebase(matrix, (0.0, 0.0), (link.rect.x, link.rect.y));
+            link.rect = transformed_bounds(link.rect, Some(local));
+        }
+    }
+}
+
 /// 表の枠の線（幅、色、種類）。四辺をまとめて 1 つの線で引くので、種類は線のある最初の辺のもの。
 type LineBorder = (f32, [u8; 4], LineStyle);
 
@@ -7718,7 +7808,7 @@ fn chapter_segments(
         // 根から末尾への行の番号と要素の参照を、ブロックごとに 1 度だけ広げる。
         let block_rows = block_chain.ids();
         let block_refs: Vec<&ElemRef> = block_rows.iter().map(|&id| elems.get(id)).collect();
-        let chain = resolve_chain(
+        let mut chain = resolve_chain(
             &mut style_cache,
             elems,
             css,
@@ -7727,6 +7817,15 @@ fn chapter_segments(
             &block_rows,
             &block_refs,
         );
+        // 紙の版面の `html` と `body` の `transform` は、組み終えた紙の全体に当てる
+        // （[`transform_sheet`]）。ここで箱や字に持たせると 2 度当たる。
+        if run.shared.paper {
+            for ((_, st), elem) in chain.iter_mut().zip(&block_refs).take(2) {
+                if matches!(&*elem.tag, "html" | "body") && !st.transform.is_empty() {
+                    std::rc::Rc::make_mut(st).transform.clear();
+                }
+            }
+        }
         // 一覧の項目の番号。隠れた項目も、位置を数えるためにここで見る。
         let item_numbers = if block_refs.iter().any(|e| e.tag == "li") {
             let styles: Vec<&ComputedStyle> = chain.iter().map(|(_, st)| &**st).collect();
@@ -15936,6 +16035,7 @@ fn layout_chapters_inner(
     // 組版する章のアンカーはブロック解析と同時に得ておき、章内リンクの解決で再利用する。
     let mut anchors_cache: HashMap<usize, HashMap<String, usize>> = HashMap::new();
     // 章ごとのページの地の色。
+    let mut roots = None;
     let mut grounds: HashMap<usize, Option<Color>> = HashMap::new();
     for (n, chapter) in range.iter().enumerate() {
         if run.shared.cancelled() {
@@ -16000,6 +16100,9 @@ fn layout_chapters_inner(
             break;
         }
         grounds.insert(i, page_ground(&blocks, &elems, active_sheet, &resolve_ctx));
+        if run.shared.paper {
+            roots = sheet_roots(&blocks, &elems, active_sheet, &resolve_ctx);
+        }
         segments.extend(chapter_segments(
             &mut shaper,
             i,
@@ -18644,6 +18747,9 @@ fn layout_chapters_inner(
     #[cfg(feature = "svg")]
     open_svg_pictures(&mut pages, &image_cache.opened);
     settle_centers(&mut pages);
+    if let Some(roots) = &roots {
+        transform_sheet(&mut pages, settings, roots);
+    }
     pages
 }
 

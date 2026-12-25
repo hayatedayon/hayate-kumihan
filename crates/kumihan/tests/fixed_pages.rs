@@ -1141,6 +1141,53 @@ fn object_positions_read_lengths() {
     assert_eq!(placed("30px 0"), 30.0);
 }
 
+#[test]
+fn a_transform_on_the_body_or_the_root_scales_the_whole_sheet() {
+    let corner = |layout: &PageLayout, c: char| -> (f32, f32) {
+        layout
+            .page
+            .items()
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Glyph(g) if g.source_char() == c => {
+                    let cell = g.cell();
+                    let at = g.effects().transform.map_or((0.0, 0.0), |m| {
+                        let p = m.apply((0.0, 0.0));
+                        (p.x, p.y)
+                    });
+                    Some((cell.x + at.0, cell.y + at.1))
+                }
+                _ => None,
+            })
+            .expect("the glyph")
+    };
+    let body =
+        r#"<div style="position:absolute;left:200px;top:400px">口</div><p style="margin:0">字</p>"#;
+    let plain = typeset("", body);
+    for selector in ["body", "html"] {
+        let head =
+            format!("<style>{selector}{{transform:scale(0.5);transform-origin:0 0}}</style>");
+        let scaled = typeset(&head, body);
+        for c in ['口', '字'] {
+            let (before, after) = (corner(&plain, c), corner(&scaled, c));
+            // `body` の原点は余白の内側の角。
+            let origin = if selector == "body" { 8.0 } else { 0.0 };
+            let expected = |v: f32| origin + (v - origin) * 0.5;
+            assert!(
+                (after.0 - expected(before.0)).abs() < 0.5
+                    && (after.1 - expected(before.1)).abs() < 0.5,
+                "{selector} {c}: {before:?} {after:?}"
+            );
+        }
+    }
+    // 子の `transform` は `body` の内側で当たる。
+    let moved = typeset(
+        "<style>body{margin:0;transform:scale(0.5);transform-origin:0 0}</style>",
+        r#"<div style="position:absolute;left:0;top:0;transform:translate(100px,0)">口</div>"#,
+    );
+    assert!((corner(&moved, '口').0 - 50.0).abs() < 0.5);
+}
+
 /// 紙の版面は改ページしないので、紙より長い本文と float があっても、紙の分だけを組んで終わる。
 #[test]
 fn a_long_text_beside_a_float_ends_on_one_sheet() {
