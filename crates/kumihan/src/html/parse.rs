@@ -659,25 +659,52 @@ pub(crate) fn parse_chapter_traced(
                         kind: OriginKind::Added,
                     },
                 );
-                if !text.is_empty() {
+                // 字の無い式でも、`mphantom` と `mspace` は場所を空ける。
+                // 接頭辞の付いた名前（`<m:mphantom`）も数える。
+                let has = |name: &str| {
+                    markup
+                        .match_indices(name)
+                        .any(|(at, _)| matches!(markup.as_bytes()[..at].last(), Some(b'<' | b':')))
+                };
+                if !text.is_empty() || has("mphantom") || has("mspace") {
                     let ctx = context(&elems, &stack, chapter_href);
-                    if tag_attr(tag, "alttext").is_some_and(|a| !a.trim().is_empty()) {
+                    // `alttext` のある式と大きすぎる式は、組まずに中の字を置く。独立した行の式は、
+                    // 行の置き方を組む式とそろえるため、式の項目にする。
+                    let replaced = tag_attr(tag, "alttext").is_some_and(|a| !a.trim().is_empty())
+                        || markup.len() > 256 * 1024;
+                    if replaced && tag_attr(tag, "display").is_none_or(|v| v != "block") {
                         current.push(Inline::Text {
-                            text,
-                            ctx,
-                            char_offset: 0,
-                        });
-                    } else if markup.len() <= 256 * 1024 {
-                        current.push(Inline::Math {
-                            markup: markup.to_string(),
                             text,
                             ctx,
                             char_offset: 0,
                         });
                     } else {
-                        current.push(Inline::Text {
+                        let elem = opts.build_blocks.then(|| {
+                            let mut math = tree_elem(cur_seq);
+                            math.tag = interner.tag("math");
+                            math.set_own(
+                                interner.opt(attrs.class()),
+                                attrs.id().map(|v| Tag::from(v.as_ref())),
+                                OwnData {
+                                    style: attrs.style(),
+                                    epub_type: attrs.epub_type().map(Cow::into_owned),
+                                    href: None,
+                                },
+                                1,
+                                1,
+                            );
+                            add_row(&mut elems, math, ctx.elem)
+                        });
+                        let markup = if replaced {
+                            REPLACED_BLOCK_MATH
+                        } else {
+                            markup
+                        };
+                        current.push(Inline::Math {
+                            markup: markup.to_string(),
                             text,
                             ctx,
+                            elem,
                             char_offset: 0,
                         });
                     }

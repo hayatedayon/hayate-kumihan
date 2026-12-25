@@ -140,6 +140,21 @@ pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Vec<A11yNode> {
             return Vec::new();
         };
         let parsed = parse_chapter_without_relations(&chapter.xhtml, &chapter.href);
+        // `display: none` などで見えない式は、読み上げない。式の無い章では調べない。
+        let has_math = parsed
+            .blocks
+            .iter()
+            .any(|b| b.inlines.iter().any(|i| matches!(i, Inline::Math { .. })));
+        let hidden = if has_math {
+            crate::layout::hidden_ranges_of(
+                book,
+                chapter_index,
+                &crate::LayoutSettings::default(),
+                &crate::layout::RunShared::for_call(None),
+            )
+        } else {
+            Vec::new()
+        };
         let mut nodes = Vec::new();
         for block in &parsed.blocks {
             let mut text = String::new();
@@ -164,6 +179,20 @@ pub fn accessibility_tree(book: &Book, chapter_index: usize) -> Vec<A11yNode> {
                         if let Some(ruby) = ruby_reading_of(inline, chapter_index, range) {
                             text.push_str(&format!("（{}）", ruby.reading));
                         }
+                        char_start.get_or_insert(*char_offset);
+                        char_end = char_end.max(range.end().get());
+                    }
+                    Inline::Math {
+                        text: t,
+                        char_offset,
+                        ..
+                    } => {
+                        // 隠れた範囲は、前から順に重ならずに並ぶ。
+                        let at = hidden.partition_point(|h| h.end() < range.end());
+                        if hidden.get(at).is_some_and(|h| h.start() <= range.start()) {
+                            continue;
+                        }
+                        text.push_str(t);
                         char_start.get_or_insert(*char_offset);
                         char_end = char_end.max(range.end().get());
                     }

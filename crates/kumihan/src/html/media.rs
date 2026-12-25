@@ -44,11 +44,28 @@ pub(crate) fn srcset_pick(srcset: &str) -> Option<String> {
     best.map(|(_, url)| url)
 }
 
+/// `display="block"` の式で、組まずに本文の字で置くもの（`alttext` のある式と大きすぎる式）の、
+/// 本文に残す印。行の置き方と `math` 要素の指定は、組む式と同じに扱う。
+/// `markup` を読む所を足すときは、この印を先に見る。
+pub(crate) const REPLACED_BLOCK_MATH: &str = "<math display=\"block\"/>";
+
+/// 組まずに本文の字で置く式か。
+pub(crate) fn is_replaced_math(markup: &str) -> bool {
+    markup == REPLACED_BLOCK_MATH
+}
+
 /// Flatten MathML to a text approximation so formulae are not
 /// dropped: `alttext` wins when present; otherwise text nodes in
 /// document order with `/` for fractions, `^`/`_` for super/
 /// subscripts and `√` for roots. This is deliberately not a
 /// math typesetter (see README).
+pub(crate) fn math_is_block(markup: &str) -> bool {
+    let end = TagEnds::default()
+        .end(markup, 0)
+        .map_or(markup.len(), |end| end - 1);
+    tag_attr(&markup[..end], "display").is_some_and(|v| v == "block")
+}
+
 pub(crate) fn mathml_to_text(markup: &str) -> String {
     // `alttext` は `math` の開きタグのものだけを読む。
     let root_end = TagEnds::default()

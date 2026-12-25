@@ -607,6 +607,7 @@ fn box_books() -> Vec<(&'static str, Book)> {
         ("column-break-1", column_break()),
         ("background-layers-1", background_layers()),
         ("border-style-1", border_styles()),
+        ("math-1", math_box()),
     ]
 }
 
@@ -708,4 +709,28 @@ pub(crate) fn write_all(dir: &std::path::Path) {
     for case in cases() {
         std::fs::write(dir.join(format!("{}.epub", case.name)), case.epub).expect("本を書く");
     }
+}
+
+/// 数式: 行内、独立した行、番号の付いた式、表の欄の式、行に入らず本文の字で置く式。
+fn math_box() -> Book {
+    let math = |attrs: &str, inner: &str| {
+        format!("<math xmlns=\"http://www.w3.org/1998/Math/MathML\"{attrs}>{inner}</math>")
+    };
+    let sum = "<mi>y</mi><mo>=</mo><mfrac><mn>1</mn><mn>2</mn></mfrac><mo>+</mo>\
+               <msqrt><mi>x</mi></msqrt>";
+    let numbered = "<mtable><mtr><mtd><mi>a</mi><mo>=</mo><mn>1</mn></mtd>\
+                    <mtd><mtext>(1)</mtext></mtd></mtr></mtable>";
+    let long = "<mn>1</mn><mo>+</mo>".repeat(120);
+    boxed(
+        "p{margin:0}table{border-collapse:collapse}td{border:1px solid #333;padding:2px}",
+        &format!(
+            "<p>本文の中の式{}は行の中に置く。</p><p>前の文。{}後の文。</p>{}\
+             <table><tr><td>{}</td><td>表の文章が続く。</td></tr></table><p>長い式{}の後。</p>",
+            math("", sum),
+            math(" display=\"block\"", sum),
+            math(" display=\"block\"", numbered),
+            math("", sum),
+            math("", &long),
+        ),
+    )
 }

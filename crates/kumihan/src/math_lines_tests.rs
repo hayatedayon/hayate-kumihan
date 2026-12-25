@@ -1,0 +1,931 @@
+//! 式を行に分ける所と、独立した行の式のテスト。分ける候補は試験の印で作る。
+
+use crate::book::{Book, Chapter};
+use crate::display::{DisplayItem, GlyphPlacement, Page};
+use crate::layout::{FORCE_BREAKS, WHOLE_PAGE};
+use crate::{Engine, LayoutSettings, WritingMode};
+
+const SERIF: &[u8] = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
+
+/// `body` だけの章を 1 つ持つ本。
+fn book(body: &str) -> Book {
+    // 章の中の `<style>` は読まないので、本の CSS に移す。
+    let (css, body) = match body
+        .strip_prefix("<style>")
+        .and_then(|s| s.split_once("</style>"))
+    {
+        Some((css, body)) => (css.to_string(), body),
+        None => (String::new(), body),
+    };
+    Book {
+        css,
+        chapters: vec![Chapter {
+            href: "OEBPS/c.xhtml".to_string(),
+            xhtml: format!("<html><body>{body}</body></html>"),
+            linear: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+/// 幅 600px（余白 30px、行の長さ 540px）のページに組む。`split` は分ける候補を作る。
+fn lay(body: &str, split: bool, mode: Option<WritingMode>) -> Vec<Page> {
+    lay_book(book(body), split, mode)
+}
+
+fn lay_book(book: Book, split: bool, mode: Option<WritingMode>) -> Vec<Page> {
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let family = engine
+        .load_user_font_bytes(SERIF)
+        .unwrap()
+        .families
+        .remove(0);
+    let settings = LayoutSettings {
+        font_family: family,
+        page_width: 600.0,
+        page_height: 600.0,
+        margin: Some(30.0),
+        writing_mode: mode,
+        ..Default::default()
+    };
+    FORCE_BREAKS.with(|f| f.set(split));
+    let pages = engine
+        .session(book)
+        .unwrap()
+        .layout(&settings)
+        .unwrap()
+        .pages;
+    FORCE_BREAKS.with(|f| f.set(false));
+    pages
+}
+
+fn glyphs(pages: &[Page]) -> Vec<&GlyphPlacement> {
+    pages
+        .iter()
+        .flat_map(|p| p.items())
+        .filter_map(|i| match i {
+            DisplayItem::Glyph(g) => Some(g),
+            _ => None,
+        })
+        .collect()
+}
+
+fn math(inner: &str) -> String {
+    format!("<math xmlns=\"http://www.w3.org/1998/Math/MathML\">{inner}</math>")
+}
+
+/// `a` + 演算子の並びを式にする。数字は 1 字ずつ。
+fn formula(source: &str) -> String {
+    math(
+        &source
+            .chars()
+            .map(|c| {
+                if c.is_ascii_digit() {
+                    format!("<mn>{c}</mn>")
+                } else {
+                    format!("<mo>{c}</mo>")
+                }
+            })
+            .collect::<String>(),
+    )
+}
+
+/// 横組みの行ごとの字の並び。
+fn rows(pages: &[Page]) -> Vec<String> {
+    let mut rows: Vec<(f32, String)> = Vec::new();
+    for g in glyphs(pages) {
+        // 同じ行の字は、大きさが違っても高さの範囲の中ほどが近い。
+        let cell = g.cell();
+        let middle = cell.y + cell.height / 2.0;
+        match rows.iter_mut().find(|(at, _)| (at - middle).abs() < 10.0) {
+            Some((_, row)) => row.push(g.source_char()),
+            None => rows.push((middle, g.source_char().to_string())),
+        }
+    }
+    rows.into_iter().map(|(_, row)| row).collect()
+}
+
+/// 1 行に約 13 字の式が入る段落。
+fn narrow(inner: &str) -> String {
+    format!("<p style=\"padding-left:340px\">{inner}</p>")
+}
+
+#[test]
+fn a_formula_is_split_after_a_relation_before_a_binary_operator() {
+    let pages = lay(&narrow(&formula("1+2+3=4+5+6+7+8")), true, None);
+    assert_eq!(rows(&pages)[0], "1+2+3=");
+}
+
+#[test]
+fn a_formula_is_split_at_the_last_binary_operator_that_fits() {
+    let pages = lay(&narrow(&formula("1+2+3+4+5+6+7+8+9")), true, None);
+    let rows = rows(&pages);
+    assert!(rows.len() >= 2, "{rows:?}");
+    assert!(rows[0].ends_with('+'), "{rows:?}");
+    assert_eq!(rows.concat(), "1+2+3+4+5+6+7+8+9");
+}
+
+#[test]
+fn a_forced_break_splits_a_formula_that_fits() {
+    let pages = lay(&format!("<p>{}</p>", formula("1;2")), true, None);
+    assert_eq!(rows(&pages), ["1;", "2"]);
+}
+
+#[test]
+fn a_formula_fills_the_rest_of_a_line_before_the_next() {
+    let body = narrow(&format!("前の文{}", formula("1+2+3+4+5+6+7+8+9")));
+    let rows = rows(&lay(&body, true, None));
+    assert!(rows[0].starts_with("前の文1+"), "{rows:?}");
+}
+
+/// 割っても、字と本文の位置は変わらない。位置の矩形は字を覆う。
+#[test]
+fn splitting_keeps_positions_and_rectangles() {
+    let body = narrow(&format!("前{}後", formula("1+2+3+4+5=6+7+8+9")));
+    let (whole, split) = (lay(&body, false, None), lay(&body, true, None));
+    let text = |pages: &[Page]| -> Vec<(char, usize, usize)> {
+        glyphs(pages)
+            .iter()
+            .map(|g| {
+                let r = g.text_range();
+                (g.source_char(), r.start().get(), r.end().get())
+            })
+            .collect()
+    };
+    assert_eq!(text(&split), text(&whole));
+    let formula_rows = |pages: &[Page]| {
+        rows(pages)
+            .iter()
+            .filter(|row| row.contains(['+', '=']))
+            .count()
+    };
+    assert_eq!((formula_rows(&whole), formula_rows(&split)), (1, 2));
+    // 式の本文の形の全体を選ぶと、どの行の字も矩形の中にある。
+    let range = crate::TextRange::new(
+        glyphs(&split)[1].text_range().start(),
+        glyphs(&split)[glyphs(&split).len() - 2].text_range().end(),
+    );
+    let rects = split[0].rects_for_range(crate::ChapterRange::new(
+        split[0].range().chapter_index(),
+        range,
+    ));
+    for g in &glyphs(&split)[1..glyphs(&split).len() - 1] {
+        let c = g.cell();
+        let (x, y) = (c.x + c.width / 2.0, c.y + c.height / 2.0);
+        assert!(
+            rects
+                .iter()
+                .any(|r| x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height),
+            "{c:?} {rects:?}"
+        );
+    }
+}
+
+/// 同じ行のベースラインは、どの区切りでも行の中の同じ所にある。
+#[test]
+fn pieces_keep_the_baseline_of_the_formula() {
+    for mode in [None, Some(WritingMode::Vertical)] {
+        let body = format!(
+            "<p style=\"padding-top:340px\">{}</p>",
+            math(&format!(
+                "<mfrac><mn>1</mn><mn>2</mn></mfrac>{}",
+                "<mo>+</mo><mn>3</mn>".repeat(30)
+            ))
+        );
+        let body = if mode.is_none() {
+            body.replace("padding-top", "padding-left")
+        } else {
+            body
+        };
+        let pages = lay(&body, true, mode);
+        // 分数の外の字。大きさが同じ字は、行の中の同じ位置に並ぶ。
+        let plus: Vec<(f32, f32)> = glyphs(&pages)
+            .iter()
+            .filter(|g| g.source_char() == '+')
+            .map(|g| (g.cell().x, g.cell().y))
+            .collect();
+        let mut lines: Vec<f32> = plus
+            .iter()
+            .map(|&(x, y)| if mode.is_some() { x } else { y })
+            .collect();
+        lines.sort_by(f32::total_cmp);
+        lines.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+        assert!(lines.len() > 1, "{mode:?} {lines:?}");
+        // 行の間隔はどこも同じ。
+        let steps: Vec<f32> = lines.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(
+            steps.iter().all(|s| (s - steps[0]).abs() < 0.5),
+            "{mode:?} {lines:?}"
+        );
+    }
+}
+
+#[test]
+fn a_formula_that_can_only_split_past_the_line_shrinks_that_piece() {
+    let body = narrow(&formula("111111111111111111111111+2"));
+    let pages = lay(&body, true, None);
+    for g in glyphs(&pages) {
+        assert!(g.cell().x + g.cell().width <= 570.5, "{:?}", g.cell());
+    }
+    assert_eq!(rows(&pages).len(), 2);
+}
+
+#[test]
+fn a_formula_whose_longest_piece_cannot_shrink_enough_is_set_as_text() {
+    let body = format!(
+        "<p style=\"padding-left:480px\">{}</p>",
+        formula(&format!("{}+2", "1".repeat(40)))
+    );
+    let pages = lay(&body, true, None);
+    for g in glyphs(&pages) {
+        assert!(g.font_size() > 12.0, "{}", g.font_size());
+    }
+}
+
+/// 欄の最小の幅は、割れる所の間のいちばん長い幅。
+#[test]
+fn a_table_column_can_be_as_narrow_as_the_longest_piece() {
+    let body = format!(
+        "<table><tr><td>{}</td><td>{}</td></tr></table>",
+        formula("1+".repeat(30).trim_end_matches('+')),
+        "あ".repeat(60),
+    );
+    let width = |split| {
+        let pages = lay(&body, split, None);
+        glyphs(&pages)
+            .iter()
+            .find(|g| g.source_char() == 'あ')
+            .expect("the second column")
+            .cell()
+            .x
+    };
+    assert!(
+        width(true) <= width(false),
+        "{} {}",
+        width(true),
+        width(false)
+    );
+}
+
+/// `display="block"` の式は、段落の途中でも独立した行の中央に置く。
+#[test]
+fn a_display_formula_is_on_its_own_centred_line() {
+    let block = formula("1+2").replace("<math ", "<math display=\"block\" ");
+    for (body, expected) in [
+        (format!("<p>前{block}後</p>"), vec!["前", "1+2", "後"]),
+        (format!("<p>{block}後</p>"), vec!["1+2", "後"]),
+        (format!("<p>前{block}</p>"), vec!["前", "1+2"]),
+        (
+            format!("<p style=\"text-indent:2em\">{block}後</p>"),
+            vec!["1+2", "後"],
+        ),
+    ] {
+        let pages = lay(&body, false, None);
+        assert_eq!(rows(&pages), expected, "{body}");
+        let formula: Vec<_> = glyphs(&pages)
+            .iter()
+            .filter(|g| matches!(g.source_char(), '1' | '+' | '2'))
+            .map(|g| g.cell())
+            .collect();
+        let middle = (formula[0].x + formula[2].x + formula[2].width) / 2.0;
+        assert!((middle - 300.0).abs() < 1.0, "{body} {middle}");
+        // 後ろの行は字下げせず、行の頭から。
+        for g in glyphs(&pages).iter().filter(|g| g.source_char() == '後') {
+            assert!((g.cell().x - 30.0).abs() < 0.5, "{body} {:?}", g.cell());
+        }
+    }
+}
+
+#[test]
+fn a_display_formula_in_a_vertical_book_is_centred_in_its_column() {
+    let block = formula("1+2").replace("<math ", "<math display=\"block\" ");
+    let pages = lay(
+        &format!("<p>前{block}後</p>"),
+        false,
+        Some(WritingMode::Vertical),
+    );
+    let all = glyphs(&pages);
+    let at = |c: char| all.iter().find(|g| g.source_char() == c).unwrap().cell();
+    assert!(at('1').x < at('前').x && at('後').x < at('1').x);
+    let (top, bottom) = (at('1').y, at('2').y + at('2').height);
+    assert!(((top + bottom) / 2.0 - 300.0).abs() < 1.0, "{top} {bottom}");
+}
+
+/// `math` 要素に効く CSS の大きさと色が式に届き、`math` も兄弟の 1 つに数える。
+#[test]
+fn css_on_the_math_element_reaches_the_formula() {
+    let body = format!(
+        "<style>math{{font-size:200%;color:#f00}} p span:nth-child(2){{color:#00f}}</style>\
+         <p>{}<span>後</span></p>",
+        formula("1")
+    );
+    let pages = lay(&body, false, None);
+    let all = glyphs(&pages);
+    let one = all.iter().find(|g| g.source_char() == '1').unwrap();
+    let after = all.iter().find(|g| g.source_char() == '後').unwrap();
+    assert!(
+        (one.font_size() - 2.0 * after.font_size()).abs() < 0.5,
+        "{} {} {:?}",
+        one.font_size(),
+        after.font_size(),
+        one.color()
+    );
+    assert_eq!(one.color().r, 255);
+    assert_eq!(after.color().b, 255);
+}
+
+/// 行の全長に入る式は、行の残りに入らなくても分けずに次の行へ送る。
+#[test]
+fn a_formula_no_longer_than_the_line_is_not_split() {
+    let body = narrow(&format!("前の文前の文{}", formula("1+2+3=4")));
+    let rows = rows(&lay(&body, true, None));
+    assert_eq!(rows, ["前の文前の文", "1+2+3=4"]);
+}
+
+/// 分ける候補が無いときは、行より長い式は縮め、ほかの式は丸ごと置く。
+#[test]
+fn formulas_without_break_candidates_are_laid_out_as_before() {
+    let body = narrow(&format!(
+        "前の文前の文{}後の文{}。{}",
+        formula("1+2=3"),
+        formula("1+2+3+4+5+6+7+8+9"),
+        formula("4;5")
+    ));
+    let rows = rows(&lay(&body, false, None));
+    assert_eq!(
+        rows,
+        ["前の文前の文", "1+2=3後の文", "1+2+3+4+5+6+7+8+9。", "4;5"]
+    );
+}
+
+/// 独立した行の式は `text-align-last` によらず中央。前の行は `text-align-last` に従う。
+#[test]
+fn a_display_formula_is_centred_whatever_text_align_last_says() {
+    let body = format!(
+        "<p style=\"text-align:justify;text-align-last:right\">前の文{}後の文</p>",
+        display("1+2")
+    );
+    let pages = lay(&body, false, None);
+    let all = glyphs(&pages);
+    let at = |c: char| all.iter().find(|g| g.source_char() == c).unwrap().cell();
+    let (start, end) = (at('1').x, at('2').x + at('2').width);
+    assert!(((start + end) / 2.0 - 300.0).abs() < 1.0, "{start} {end}");
+    assert!((at('文').x + at('文').width - 570.0).abs() < 1.0);
+}
+
+/// 段落の中身が式だけなら、字下げを掛けず、空の行も作らない。
+#[test]
+fn a_formula_only_paragraph_drops_the_indent() {
+    for body in [
+        format!(
+            "<p style=\"text-indent:2em\">{}</p><p>次</p>",
+            display("1+2")
+        ),
+        format!(
+            "<p style=\"text-indent:2em\"> {} </p><p>次</p>",
+            display("1+2")
+        ),
+    ] {
+        let pages = lay(&body, false, None);
+        let all = glyphs(&pages);
+        let at = |c: char| all.iter().find(|g| g.source_char() == c).unwrap().cell();
+        let (start, end) = (at('1').x, at('2').x + at('2').width);
+        assert!(((start + end) / 2.0 - 300.0).abs() < 1.0, "{start} {end}");
+        assert!(at('1').y - 30.0 < at('1').height, "{:?}", at('1'));
+        assert!(at('次').y - at('1').y < 3.0 * at('1').height);
+    }
+}
+
+/// `math` の指定で読むのは、大きさ・色・字体・表示するかどうかだけ。`display: block` は属性と同じ。
+#[test]
+fn css_on_the_math_element_is_limited() {
+    let laid = |css: &str| {
+        lay(
+            &format!("<style>math{{{css}}}</style><p>前{}後</p>", formula("1+2")),
+            false,
+            None,
+        )
+    };
+    let shapes = |pages: &[Page]| {
+        pages
+            .iter()
+            .flat_map(|p| p.items())
+            .filter(|i| matches!(i, DisplayItem::Rect(_)))
+            .count()
+    };
+    assert_eq!(rows(&laid("display:none")), ["前後"]);
+    let hidden = laid("visibility:hidden");
+    assert!(glyphs(&hidden)
+        .iter()
+        .filter(|g| "1+2".contains(g.source_char()))
+        .all(|g| g.color().a == 0));
+    // `visibility: collapse` は、表の行と列のほかは `hidden` と同じで、場所は残る。
+    let collapsed = laid("visibility:collapse");
+    assert_eq!(glyphs(&collapsed).len(), glyphs(&hidden).len());
+    assert_eq!(glyphs(&collapsed)[4].cell(), glyphs(&hidden)[4].cell());
+    for block in ["block", "block math", "math block"] {
+        assert_eq!(
+            rows(&laid(&format!("display:{block}"))),
+            ["前", "1+2", "後"],
+            "{block}"
+        );
+    }
+    for inline in ["inline math", "math inline", "math"] {
+        assert_eq!(rows(&laid(&format!("display:{inline}"))), ["前1+2後"]);
+    }
+    let boxed = laid("border:2px solid; background:#f00; margin:3em; padding:2em");
+    assert_eq!(rows(&boxed), ["前1+2後"]);
+    assert_eq!(shapes(&boxed), 0);
+    assert_eq!(glyphs(&boxed)[1].cell(), glyphs(&laid(""))[1].cell());
+}
+
+/// 表のセル、回り込みの横、リンクの中、折り返さない段落でも、独立した行になる。
+#[test]
+fn a_display_formula_is_on_its_own_line_inside_other_boxes() {
+    let inner = format!("前{}後", display("1+2"));
+    for body in [
+        format!("<table><tr><td>{inner}</td></tr></table>"),
+        format!("<p><a href=\"#x\">{inner}</a></p>"),
+        format!("<p style=\"white-space:nowrap\">{inner}</p>"),
+        format!("<div style=\"float:right;width:100px\">浮</div><p>{inner}</p>"),
+    ] {
+        let rows = rows(&lay(&body, false, None));
+        let at = rows.iter().position(|row| row == "1+2");
+        assert!(at.is_some(), "{body}: {rows:?}");
+    }
+}
+
+/// 独立した行の式の直後の読点は、次の行の頭に置く。式の行は変わらない。
+#[test]
+fn punctuation_after_a_display_formula_starts_the_next_line() {
+    let body = format!("<p>前{}、後</p>", display("1+2"));
+    assert_eq!(rows(&lay(&body, false, None)), ["前", "1+2", "、後"]);
+}
+
+/// ページを分けない式は、続きの行まで同じページに置く。
+#[test]
+fn a_formula_that_must_stay_on_one_page_is_moved_as_a_whole() {
+    let pages_of = |pages: &[Page]| -> Vec<usize> {
+        pages
+            .iter()
+            .map(|p| {
+                p.items()
+                    .iter()
+                    .filter(|i| matches!(i, DisplayItem::Glyph(g) if g.source_char() == '+'))
+                    .count()
+            })
+            .collect()
+    };
+    let spacer = (1..40)
+        .map(|n| {
+            format!(
+                "{}{}",
+                "<p style=\"margin:0\">文</p>".repeat(n),
+                narrow(&formula("1+2+3+4+5+6+7+8+9+1+2+3+4+5+6+7+8+9"))
+            )
+        })
+        .find(|body| {
+            pages_of(&lay(body, true, None))
+                .iter()
+                .filter(|&&n| n > 0)
+                .count()
+                == 2
+        });
+    let body = spacer.expect("印を立てなければ 2 ページにまたがる本文");
+    WHOLE_PAGE.with(|f| f.set(true));
+    let kept = pages_of(&lay(&body, true, None));
+    WHOLE_PAGE.with(|f| f.set(false));
+    assert_eq!(kept.iter().filter(|&&n| n > 0).count(), 1, "{kept:?}");
+}
+
+/// 表の列の最小の幅は、式を下限まで縮めた幅。長い式の列が、隣の字の列をつぶさない。
+#[test]
+fn a_long_formula_does_not_squeeze_the_next_table_column() {
+    let body = format!(
+        "<table><tr><td>{}</td><td>列の文字</td></tr></table>",
+        formula(&"1+".repeat(40))
+    );
+    let pages = lay(&body, false, None);
+    let all = glyphs(&pages);
+    let at = |c: char| all.iter().find(|g| g.source_char() == c).unwrap().cell();
+    assert_eq!(at('列').y, at('の').y, "{:?}", rows(&pages));
+}
+
+/// `mphantom` と `mspace` だけの式も、場所を空ける。
+#[test]
+fn a_formula_without_glyphs_keeps_its_space() {
+    let x = |inner: &str| {
+        let pages = lay(&format!("<p>前{inner}後</p>"), false, None);
+        glyphs(&pages)[1].cell().x
+    };
+    let plain = x("");
+    assert!(x(&math("<mphantom><mn>123</mn></mphantom>")) > plain + 20.0);
+    assert!(x(&math("<mspace width=\"3em\"/>")) > plain + 40.0);
+}
+
+/// 字下げが行の長さと同じでも、式の前に字下げだけの行は作らない。
+#[test]
+fn a_formula_after_an_indent_as_wide_as_the_line_makes_no_empty_line() {
+    let at = |style: &str| {
+        let pages = lay(
+            &format!("<p style=\"{style}\">{}</p>", formula("1+2")),
+            false,
+            None,
+        );
+        glyphs(&pages)[0].cell().y
+    };
+    assert_eq!(at("text-indent:540px"), at("text-indent:0"));
+}
+
+/// 置き換えの字は、行に入る語なら語の途中で分けない（`overflow-wrap: anywhere` と同じ）。
+#[test]
+fn text_in_place_of_a_formula_is_not_broken_in_a_word_that_fits() {
+    let body = narrow(&format!("前の文{}", formula(&"1+".repeat(40))));
+    let rows = rows(&lay(&body, false, None));
+    assert_eq!(rows[0], "前の文", "{rows:?}");
+}
+
+/// `display="block"` の式。
+fn display(source: &str) -> String {
+    formula(source).replacen("<math ", "<math display=\"block\" ", 1)
+}
+
+/// 割った式の字をまたぐ検索の当たりと読み上げの文は、割らないときと同じ範囲で、矩形は両方の行に出る。
+#[test]
+fn search_hits_and_speech_reach_both_lines_of_a_split_formula() {
+    let body = narrow(&format!("前{}後。", formula("1+2+3+4+5=6+7+8+9")));
+    let hits = crate::search::search_book(&book(&body), "5=6", &Default::default()).unwrap();
+    assert_eq!(hits.len(), 1);
+    let range = crate::search::search_highlights(&hits, crate::Color::rgb(0, 0, 0))[0].range;
+    let pages = lay(&body, true, None);
+    let rects = pages[0].rects_for_range(range);
+    let all = glyphs(&pages);
+    for c in ['5', '=', '6'] {
+        let cell = all.iter().find(|g| g.source_char() == c).unwrap().cell();
+        let (x, y) = (cell.x + cell.width / 2.0, cell.y + cell.height / 2.0);
+        assert!(
+            rects
+                .iter()
+                .any(|r| x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height),
+            "{c}: {cell:?} {rects:?}"
+        );
+    }
+    assert!(rects.len() >= 2, "{rects:?}");
+    let spoken = crate::speech::speech_segments(&book(&body), 0, &Default::default());
+    assert_eq!(spoken.len(), 1);
+    let covered = pages[0].rects_for_range(spoken[0].range);
+    for g in &all {
+        let c = g.cell();
+        let (x, y) = (c.x + c.width / 2.0, c.y + c.height / 2.0);
+        assert!(covered
+            .iter()
+            .any(|r| x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height));
+    }
+}
+
+/// 式の数や、式の中の候補の数を増やしても、時間は大きさに比例する。ページを分けない式も同じ。
+#[test]
+fn splitting_takes_time_in_proportion_to_the_formulas() {
+    let run = |body: String, whole: bool| {
+        WHOLE_PAGE.with(|f| f.set(whole));
+        let start = std::time::Instant::now();
+        lay(&body, true, None);
+        let taken = start.elapsed();
+        WHOLE_PAGE.with(|f| f.set(false));
+        taken
+    };
+    let narrowest = |inner: &str| format!("<p style=\"padding-left:500px\">{inner}</p>");
+    crate::test_scaling::assert_not_quadratic("割る式の数", 500, |n| {
+        run(narrowest(&formula(&"1+".repeat(20)).repeat(n)), false)
+    });
+    crate::test_scaling::assert_not_quadratic("ページを分けない式の数", 250, |n| {
+        run(narrowest(&formula(&"1+".repeat(30)).repeat(n)), true)
+    });
+    crate::test_scaling::assert_not_quadratic("1 段落の短い式の数", 2_500, |n| {
+        run(format!("<p>{}</p>", formula("1+2").repeat(n)), false)
+    });
+}
+
+/// 候補の多い式と、均して折る見出しの式も、組み終わる。
+#[test]
+fn many_candidates_and_balanced_lines_are_laid_out() {
+    let long = math(&"<mn>1</mn><mo>+</mo>".repeat(999));
+    let pages = lay(&format!("<p>{long}</p>"), true, None);
+    assert_eq!(glyphs(&pages).len(), 1998);
+    let title = |style: &str| {
+        let inner = formula(&"1+".repeat(20)).repeat(3);
+        lay(&format!("<h1 style=\"{style}\">{inner}</h1>"), true, None)
+    };
+    let balanced = title("text-wrap:balance");
+    assert_eq!(glyphs(&balanced).len(), glyphs(&title("")).len());
+    assert!(rows(&balanced).len() >= 2);
+    for g in glyphs(&balanced) {
+        let cell = g.cell();
+        assert!(cell.x >= 29.5 && cell.x + cell.width <= 570.5, "{cell:?}");
+    }
+}
+
+/// 割った式の最後の区切りの後ろの句読点は、行の頭に置かない。空の行も作らない。
+#[test]
+fn punctuation_after_the_last_piece_of_a_split_formula_is_not_left_at_a_line_head() {
+    for terms in 2..30 {
+        let source = format!("{}1", "1+".repeat(terms));
+        let body = narrow(&format!("{}。後", formula(&source)));
+        let lines = rows(&lay(&body, true, None));
+        assert!(
+            lines.iter().all(|l| !l.is_empty() && !l.starts_with('。')),
+            "{terms}: {lines:?}"
+        );
+        assert_eq!(lines.concat(), format!("{source}。後"), "{terms}");
+    }
+}
+
+/// 両端揃えの段落でも、式は同じ所で割れ、行からはみ出さない。
+#[test]
+fn a_split_formula_in_a_justified_paragraph_stays_in_the_line() {
+    let inner = format!("前の文の字{}後の文", formula(&"1+".repeat(20)));
+    let justified = lay(
+        &format!("<p style=\"padding-left:340px;text-align:justify\">{inner}</p>"),
+        true,
+        None,
+    );
+    assert_eq!(rows(&justified), rows(&lay(&narrow(&inner), true, None)));
+    for g in glyphs(&justified) {
+        let cell = g.cell();
+        assert!(cell.x + cell.width <= 570.5, "{cell:?}");
+    }
+}
+
+/// 白い PNG。
+fn png(width: u32, height: u32) -> Vec<u8> {
+    use std::io::Write;
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut crc = flate2::Crc::new();
+        crc.update(kind);
+        crc.update(data);
+        out.extend_from_slice(&crc.sum().to_be_bytes());
+    }
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[1, 0, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    let row = vec![0u8; 1 + (width as usize).div_ceil(8)];
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    for _ in 0..height {
+        enc.write_all(&row).unwrap();
+    }
+    chunk(&mut out, b"IDAT", &enc.finish().unwrap());
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+/// 幅 400px の画像を左に浮かせた段落。
+fn beside_image(inner: &str) -> Vec<Page> {
+    let mut book = book(&format!(
+        "<p><img src=\"p.png\" style=\"float:left;width:400px;height:60px\"/>{inner}</p>"
+    ));
+    book.images
+        .insert("OEBPS/p.png".to_string(), png(400, 60).into());
+    lay_book(book, true, None)
+}
+
+/// 回り込みの横に入らず、回り込みの下の行には丸ごと入る式は、割らずに下へ送る。
+/// 行より長い式は、横の行から割る。
+#[test]
+fn a_formula_that_fits_below_a_float_is_not_split_beside_it() {
+    let source = "1+2+3+4+5+6+7+8+9+1+2";
+    let pages = beside_image(&formula(source));
+    assert_eq!(rows(&pages), [source]);
+    assert!(
+        glyphs(&pages)[0].cell().y >= 90.0,
+        "{:?}",
+        glyphs(&pages)[0]
+    );
+    let long = format!("{}1", "1+".repeat(100));
+    let pages = beside_image(&formula(&long));
+    let first = glyphs(&pages)[0].cell();
+    assert!(first.x >= 430.0 && first.y < 90.0, "{first:?}");
+    assert_eq!(rows(&pages).concat(), long);
+}
+
+/// 箇条書きの行頭の印だけが前にある独立した行の式は、印と同じ行に置く。
+#[test]
+fn a_display_formula_at_the_head_of_a_list_item_stays_beside_the_marker() {
+    let body = format!("<ul><li>{}後</li></ul>", display("1+2"));
+    let lines = rows(&lay(&body, false, None));
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].ends_with("1+2") && lines[0].len() > 3, "{lines:?}");
+    assert_eq!(lines[1], "後");
+}
+
+/// 行の半分より手前でしか分けられない関係の記号より、後ろの演算子で分ける。
+#[test]
+fn a_break_early_in_the_line_gives_way_to_a_later_one() {
+    let lines = rows(&lay(
+        &narrow(&formula("1=2+3+4+5+6+7+8+9+1+2+3+4")),
+        true,
+        None,
+    ));
+    assert!(lines[0].ends_with('+'), "{lines:?}");
+}
+
+/// 接頭辞の付いた名前の `mphantom` も、場所を空ける。
+#[test]
+fn a_prefixed_formula_without_glyphs_keeps_its_space() {
+    let body = "<p>前<m:math xmlns:m=\"http://www.w3.org/1998/Math/MathML\">\
+                <m:mphantom><m:mn>123</m:mn></m:mphantom></m:math>後</p>";
+    let pages = lay(body, false, None);
+    let all = glyphs(&pages);
+    assert_eq!(all.len(), 2);
+    assert!(all[1].cell().x - all[0].cell().x > all[0].cell().width * 2.0);
+}
+
+/// 回り込みの下へ送った式の上の空いた行は、段落の 1 行目に数えない。字下げと `::first-line` は
+/// 式の行に掛かる。
+#[test]
+fn skipping_below_a_float_keeps_the_first_line_for_the_formula() {
+    let mut book = book(&format!(
+        "<style>p {{ text-indent: 2em }} p::first-line {{ color: #ff0000 }}</style>\
+         <p><img src=\"p.png\" style=\"float:left;width:400px;height:60px\"/>{}</p>",
+        formula("1+2+3+4+5+6+7+8+9+1+2")
+    ));
+    book.images
+        .insert("OEBPS/p.png".to_string(), png(400, 60).into());
+    let pages = lay_book(book, true, None);
+    let first = glyphs(&pages)[0];
+    assert_eq!((first.color.r, first.color.g), (255, 0), "{first:?}");
+    assert!(first.cell().x >= 55.0, "{first:?}");
+    assert!(first.cell().y >= 90.0, "{first:?}");
+}
+
+/// 1 つ目の字の高さ。
+fn height_of(pages: &[Page], c: char) -> f32 {
+    glyphs(pages)
+        .iter()
+        .find(|g| g.source_char() == c)
+        .unwrap()
+        .cell()
+        .height
+}
+
+/// 本文に入る表では、列をまたぐセルの式も縮めない。
+#[test]
+fn a_formula_spanning_columns_keeps_its_size_when_the_table_fits() {
+    let long = "1+".repeat(12);
+    let small = lay(&format!("<p>{}</p>", formula("1+2")), false, None);
+    let alone = lay(&format!("<p>{}</p>", formula(&long)), false, None);
+    let table = lay(
+        &format!(
+            "<table><tr><td>あ</td><td>い</td></tr><tr><td colspan=\"2\">{}</td></tr></table>",
+            formula(&long)
+        ),
+        false,
+        None,
+    );
+    // 単独で行に入る式なので、表の中でも同じ大きさの式として、1 行に同じ並びで置く。字で置き換えた
+    // 行は、演算子の前後の空きが違う。
+    assert_eq!(height_of(&alone, '1'), height_of(&small, '1'));
+    let spread = |pages: &[Page]| {
+        let cells: Vec<_> = glyphs(pages)
+            .iter()
+            .filter(|g| matches!(g.source_char(), '1' | '+'))
+            .map(|g| g.cell())
+            .collect();
+        let (first, last) = (cells[0], cells[cells.len() - 1]);
+        (first.height, last.x - first.x, last.y - first.y)
+    };
+    let (a, t) = (spread(&alone), spread(&table));
+    assert!(
+        a.0 == t.0 && (a.1 - t.1).abs() < 0.1 && (a.2 - t.2).abs() < 0.1,
+        "{a:?} {t:?}"
+    );
+}
+
+/// 行頭の印の無い箇条書きでは、独立した行の式を中央に置く。
+#[test]
+fn a_display_formula_in_a_list_without_markers_is_centred() {
+    let body = format!(
+        "<ul style=\"list-style: none\"><li>{}</li></ul>",
+        display("1+2")
+    );
+    let pages = lay(&body, false, None);
+    assert!(
+        glyphs(&pages)[0].cell().x > 200.0,
+        "{:?}",
+        glyphs(&pages)[0]
+    );
+}
+
+/// `alttext` の式と大きすぎる式も、`display="block"` なら行を改めて中央に置く。
+#[test]
+fn replaced_display_formulas_are_on_their_own_centred_line() {
+    let alt = |attrs: &str| format!("<math {attrs} alttext=\"x plus&#10;y\"><mi>x</mi></math>");
+    let big = format!(
+        "<math display=\"block\"><mn>7</mn><annotation>{}</annotation></math>",
+        "z".repeat(257 * 1024)
+    );
+    for (inner, expected) in [(alt("display=\"block\""), "x plus y"), (big, "7")] {
+        let pages = lay(&format!("<p>前{inner}後</p>"), false, None);
+        let lines = rows(&pages);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[1], expected, "{lines:?}");
+        let x = glyphs(&pages)[1].cell().x;
+        assert!(x > 200.0, "{x}");
+    }
+    let pages = lay(&format!("<p>前{}後</p>", alt("")), false, None);
+    assert_eq!(rows(&pages), ["前x plus y後"]);
+}
+
+/// 字で置く独立した行の式にも、`math` 要素の `display: none` が効く。行内の `alttext` の改行は、
+/// 本文の空白として置く。
+#[test]
+fn replaced_formulas_follow_display_none_and_collapse_line_breaks() {
+    let alt = "<math display=\"block\" style=\"display: none\" alttext=\"xy\"><mi>x</mi></math>";
+    let pages = lay(&format!("<p>前{alt}後</p>"), false, None);
+    assert_eq!(rows(&pages), ["前後"]);
+    let inline = "<p>前<math alttext=\"x&#10;y\"><mi>x</mi></math>後</p>";
+    assert_eq!(rows(&lay(inline, false, None)), ["前x y後"]);
+}
+
+/// 独立した行の式を `noteref` の字にしたリンクも、注の参照に数える。
+#[test]
+fn a_replaced_formula_can_label_a_note_reference() {
+    let body = "<p>本文<a epub:type=\"noteref\" href=\"#n\">\
+                <math display=\"block\" alttext=\"*\"><mo>*</mo></math></a></p>\
+                <aside epub:type=\"footnote\" id=\"n\"><p>注の中身</p></aside>";
+    let references = crate::notes::note_references(&book(body));
+    assert_eq!(references.len(), 1, "{references:?}");
+    assert_eq!(references[0].label, "*");
+}
+
+/// 読み上げの木にも式の字を出し、節の範囲に含める。`display: none` の式は出さない。
+#[test]
+fn a_formula_is_spoken_in_the_language_of_its_element() {
+    let body = "<p>式。</p><p><math xml:lang=\"en\"><mi>x</mi></math></p>";
+    let spoken = crate::speech::speech_segments(&book(body), 0, &Default::default());
+    let languages: Vec<_> = spoken.iter().map(|s| s.language.as_deref()).collect();
+    assert_eq!(languages.last(), Some(&Some("en")), "{spoken:?}");
+    assert_ne!(languages[0], Some("en"));
+}
+
+#[test]
+fn the_accessibility_tree_reads_formulas() {
+    let alt = |attrs: &str| format!("<math {attrs} alttext=\"甲\"><mi>x</mi></math>");
+    let block = "display=\"block\"";
+    let body = format!(
+        "<p>{}</p><p>{}後</p><p>前{}</p><p>前{}後</p><p>{}</p><p>{}</p>\
+         <p>前<math style=\"display: none\"><mi>z</mi></math>後</p>",
+        math("<mi>a</mi>"),
+        math("<mi>b</mi>"),
+        math("<mi>c</mi>"),
+        alt(""),
+        alt(block),
+        alt(&format!("{block} style=\"display: none\"")),
+    );
+    let nodes = crate::assist::accessibility_tree(&book(&body), 0);
+    let texts: Vec<&str> = nodes.iter().map(|n| n.text.as_str()).collect();
+    assert_eq!(texts, ["a", "b後", "前c", "前甲後", "甲", "前後"]);
+    for node in &nodes[..5] {
+        let length = node.range.range().len();
+        assert_eq!(length, node.text.chars().count(), "{node:?}");
+    }
+}
+
+/// 組む式を `noteref` の字にしたリンクも、注の参照に数える。
+#[test]
+fn a_typeset_formula_can_label_a_note_reference() {
+    let body = format!(
+        "<p>本文<a epub:type=\"noteref\" href=\"#n\">{}</a></p>\
+         <aside epub:type=\"footnote\" id=\"n\"><p>注の中身</p></aside>",
+        math("<mn>1</mn>")
+    );
+    let references = crate::notes::note_references(&book(&body));
+    assert_eq!(references.len(), 1, "{references:?}");
+    assert_eq!(references[0].label, "1");
+}
+
+/// 字で置く独立した行の式の直後の空白は、次の行の頭に見えない。
+#[test]
+fn a_space_after_a_replaced_display_formula_does_not_indent_the_next_line() {
+    let x = |space: &str| {
+        let body =
+            format!("<p>前<math display=\"block\" alttext=\"甲\"><mi>x</mi></math>{space}後</p>");
+        let pages = lay(&body, false, None);
+        glyphs(&pages)
+            .iter()
+            .find(|g| g.source_char() == '後')
+            .unwrap()
+            .cell()
+            .x
+    };
+    assert_eq!(x(" "), x(""));
+}

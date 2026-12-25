@@ -509,6 +509,8 @@ const BLEND_MODES: &[&str] = &[
 
 const DISPLAY: &[&str] = &[
     "none",
+    // MathML Core の `math`・`block math`・`inline math`。
+    "math",
     "contents",
     "block",
     "inline",

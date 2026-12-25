@@ -4990,7 +4990,7 @@ mod hidden_text_tests {
         const CSS: &str = ".n { display: none } .v { visibility: hidden } \
             .s { visibility: visible } .k { display: contents } .r { content: \"代\" } \
             .e { content: \"\" } @media (min-width: 500px) { .w { display: none } }";
-        const INLINE: [&str; 11] = [
+        const INLINE: [&str; 18] = [
             "<span>{}</span>",
             "<span class=\"n\">{}</span>",
             "<span class=\"v\">{}<span class=\"s\">見</span></span>",
@@ -5002,6 +5002,13 @@ mod hidden_text_tests {
             "<ruby class=\"n\">{}<rt>よみ</rt></ruby>",
             "<span style=\"display: none\">{}</span><br/>",
             "<span class=\"u\">{}</span><rp>（</rp>",
+            "<math><mi>{}</mi></math>",
+            "<math class=\"n\"><mi>{}</mi></math>",
+            "<math class=\"v\"><mi>{}</mi></math>",
+            "<math display=\"block\" style=\"display: none\"><mi>{}</mi></math>",
+            "<math class=\"v\" alttext=\"{}\"><mi>x</mi></math>",
+            "<math display=\"block\" class=\"n\" alttext=\"{}\"><mi>x</mi></math>",
+            "<math class=\"n\" alttext=\"{}\"><mi>x</mi></math>",
         ];
         const BLOCK: [&str; 8] = [
             "<p>{}</p>",

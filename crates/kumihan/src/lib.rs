@@ -224,6 +224,8 @@ mod link_list_tests;
 mod location;
 #[cfg(test)]
 mod mark_position_tests;
+#[cfg(test)]
+mod math_lines_tests;
 pub mod media_overlay;
 #[cfg(feature = "mobi")]
 mod mobi;

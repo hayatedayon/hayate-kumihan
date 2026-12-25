@@ -243,6 +243,7 @@ fn inline_line(elems: &ElemTable, inline: &Inline) -> String {
             markup,
             text,
             ctx,
+            elem: _,
             char_offset,
         } => format!(
             "M@{char_offset} {} {} {}",
