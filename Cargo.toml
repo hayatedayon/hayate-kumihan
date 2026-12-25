@@ -11,6 +11,9 @@ repository = "https://github.com/hayatedayon/hayate-kumihan"
 rust-version = "1.96"
 
 [workspace.dependencies]
+# ワークスペースのクレートどうし。版を上げるときは、ここと `[workspace.package]` の `version` を直す。
+hayate-kumihan = { path = "crates/kumihan", version = "0.1.0", default-features = false }
+hayate-kumihan-render-tiny-skia = { path = "crates/render-tiny-skia", version = "0.1.0" }
 zip = { version = "9", default-features = false, features = ["deflate", "deflate64"] }
 quick-xml = "0.42"
 # 字体の一覧（面の名前・太さ・傾き・幅と、システムの字体の探し方）。整形と描画に渡す字体の中身は、

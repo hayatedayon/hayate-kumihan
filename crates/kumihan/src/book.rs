@@ -669,7 +669,7 @@ pub struct OpenOptions {
     pub viewport: Option<(f32, f32)>,
     /// The largest book written as a single text file (Aozora Bunko text,
     /// HTML, Markdown, FB2 and the lightweight markups) to open, in bytes.
-    /// A larger book is refused with [`ErrorKind::LimitExceeded`](crate::ErrorKind::LimitExceeded), before it is
+    /// A larger book is refused with [`ErrorKind::LimitExceeded`], before it is
     /// read when it is opened by path.
     ///
     /// `None` (the default) keeps the fixed limit of 32 MiB. A value can lower
@@ -700,7 +700,7 @@ pub struct OpenOptions {
     /// size, and 0 reads the bytes of no cover.
     pub max_cover_bytes: Option<u64>,
     /// Stops the opening when it is cancelled from another thread: the call
-    /// then returns [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled)
+    /// then returns [`ErrorKind::Cancelled`]
     /// instead of a book or its facts.
     ///
     /// The token is looked at as the book is read: at least once for every
@@ -910,7 +910,7 @@ impl OpenOptions {
 
     /// Open a book from a file. The format is chosen by the extension of
     /// `path` ([`Format::from_path`](crate::formats::Format::from_path)); an
-    /// extension that is not known is an [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported) error.
+    /// extension that is not known is an [`ErrorKind::Unsupported`] error.
     /// A zip is told apart by what it holds, so an EPUB renamed `.zip` still
     /// opens as an EPUB.
     ///
@@ -946,7 +946,7 @@ impl OpenOptions {
     /// size limit of its format, and 1 GiB where it has none. For now the book
     /// does not keep the reader: it has been read and dropped when this
     /// returns. A read or a seek of the reader that fails makes the opening
-    /// fail with [`ErrorKind::Io`](crate::ErrorKind::Io), rather than give a
+    /// fail with [`ErrorKind::Io`], rather than give a
     /// book with parts left out.
     pub fn open_reader<R: std::io::Read + std::io::Seek + Send + 'static>(
         &self,
@@ -1049,7 +1049,7 @@ impl Book {
     /// `<title>` names the book; `title_hint` names it when the document has
     /// none. `<style>` content becomes the book stylesheet, and scripts are
     /// never run. A panic while building is an
-    /// [`ErrorKind::Panicked`](crate::ErrorKind::Panicked) error.
+    /// [`ErrorKind::Panicked`] error.
     pub fn from_html(html: &str, title_hint: &str) -> Result<Book> {
         crate::book::guard(|| Ok(crate::formats::html_into_book(html, title_hint)))
     }
