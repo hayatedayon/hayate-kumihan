@@ -234,3 +234,24 @@ fn a_book_sheet_that_uses_up_the_matching_work_warns_once() {
         )]
     );
 }
+
+#[test]
+fn line_pitch_wins_over_the_line_height_of_the_reader_sheet() {
+    let (book, engine, settings) = book_and_engine("<p>あ<br/>い</p>", "");
+    let mut session = engine.session(book).unwrap();
+    let mut first = |settings: &LayoutSettings| {
+        let page = session.layout_chapter(0, settings).unwrap().pages.remove(0);
+        glyphs(&page)
+    };
+    let sheet = "body, p { line-height: 5 !important }";
+    let pitch = LayoutSettings {
+        line_pitch: Some(60.0),
+        ..settings.clone()
+    };
+    assert_eq!(first(&pitch), first(&pitch.clone().with_user_css(sheet)));
+    // シートそのものは効いている（欄が無ければ組みが変わる）。
+    assert_ne!(
+        first(&settings),
+        first(&settings.clone().with_user_css(sheet))
+    );
+}

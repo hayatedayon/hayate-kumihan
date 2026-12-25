@@ -771,34 +771,55 @@ pub enum PageSide {
 /// use hayate_kumihan::LayoutSettings;
 ///
 /// let gutter = 24.0;
-/// let mut settings = LayoutSettings::default();
+/// let settings = LayoutSettings::default();
 /// let outer = settings.margin.unwrap_or(45.0);
-/// settings.margin_left = Some(outer + gutter / 2.0);
-/// settings.margin_right = Some(outer + gutter / 2.0);
+/// let settings = settings
+///     .with_margin_left(outer + gutter / 2.0)
+///     .with_margin_right(outer + gutter / 2.0);
 /// // The text is now centred with `gutter / 2` more room on both sides.
 /// // On a left page call `page.translate(-gutter / 2.0, 0.0)`, and on a
 /// // right page `page.translate(gutter / 2.0, 0.0)`.
 /// # let _ = settings;
 /// ```
+///
+/// Every field has a `with_` method that sets it and returns the settings, and
+/// [`normalized`](LayoutSettings::normalized) gives the values a layout uses.
+/// To set an optional field back to `None`, assign to the field.
+/// A [`line_pitch`](LayoutSettings::line_pitch) wins over the `line-height` of
+/// [`user_css`](LayoutSettings::user_css).
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct LayoutSettings {
     /// Page width in page units (CSS pixels). The default is 600.
+    ///
+    /// Against the book's CSS: a base of measurement; the `@page` size of the book is not read.
     pub page_width: f32,
     /// Page height in page units (CSS pixels). The default is 800.
+    ///
+    /// Against the book's CSS: a base of measurement, as [`page_width`](LayoutSettings::page_width).
     pub page_height: f32,
     /// Margin on every side in page units, unless a per-side override is set.
     /// `Some` also beats the margins of the book's `@page`. With `None`, the
     /// default, a side takes the margin of the book's `@page`, and 45 where
     /// the book gives none or 0.
+    ///
+    /// Against the book's CSS: `Some` overrides the book, `None` follows it.
     pub margin: Option<f32>,
     /// Per-side margin overrides; `None` uses `margin`.
+    ///
+    /// Against the book's CSS: `Some` overrides the book, `None` follows [`margin`](LayoutSettings::margin).
     pub margin_top: Option<f32>,
     /// Right margin override.
+    ///
+    /// Against the book's CSS: as [`margin_top`](LayoutSettings::margin_top).
     pub margin_right: Option<f32>,
     /// Bottom margin override.
+    ///
+    /// Against the book's CSS: as [`margin_top`](LayoutSettings::margin_top).
     pub margin_bottom: Option<f32>,
     /// Left margin override.
+    ///
+    /// Against the book's CSS: as [`margin_top`](LayoutSettings::margin_top).
     pub margin_left: Option<f32>,
     /// The side of the first page of every chapter, for an application that
     /// shows two pages side by side. With `None`, the default, the `:left` and
@@ -811,10 +832,14 @@ pub struct LayoutSettings {
     /// every chapter to start on this side; a chapter whose first block asks for
     /// the other side begins with a blank page. A scroll and the text pages of a
     /// fixed layout ignore this field and add no blank pages.
+    ///
+    /// Against the book's CSS: with `Some`, the `:left` and `:right` page rules of the book apply.
     pub first_page_side: Option<PageSide>,
     /// Cap on line length (inline axis) in px. When the text
     /// area is longer, the excess is added evenly to both
     /// inline-axis margins, centring the text block.
+    ///
+    /// Against the book's CSS: `Some` caps the lines whatever the book says.
     pub max_line_length: Option<f32>,
     /// Base font size in page units. It is the CSS `medium`: `em` and `%`
     /// resolve against it, the keywords `xx-small` to `xxx-large` are
@@ -830,6 +855,8 @@ pub struct LayoutSettings {
     /// settings, taking 45 for a side they leave open. Where the book's
     /// `@page` asks for a wider margin than that leaves room for, the margin
     /// taken from the book is narrowed, not the font size.
+    ///
+    /// Against the book's CSS: a base of measurement, against which the sizes of the book are read.
     pub font_size: f32,
     /// The family of the body text: the text of a book that names no family or names `serif`. The
     /// default is `serif`, which is the Mincho family of the language of the book (see below).
@@ -904,6 +931,8 @@ pub struct LayoutSettings {
     /// A name that is not installed is skipped without a warning. To tell your
     /// user, look the name up in [`Engine::available_font_families`] before
     /// laying out; names are matched without regard to ASCII case.
+    ///
+    /// Against the book's CSS: gives the default; a family the book names wins, unless [`override_css_font_family`](LayoutSettings::override_css_font_family) is set.
     pub font_family: String,
     /// Typeset the text in [`font_family`](LayoutSettings::font_family) instead of
     /// the families the book's `font-family` names.
@@ -921,6 +950,8 @@ pub struct LayoutSettings {
     /// them; name one on `code` or `pre` itself to change theirs.
     ///
     /// Default: `false`.
+    ///
+    /// Against the book's CSS: `true` overrides the families of the book.
     pub override_css_font_family: bool,
     /// The font for Latin, Greek and Cyrillic letters and for ASCII digits and
     /// symbols, where [`font_family`](LayoutSettings::font_family) is in use: text
@@ -948,6 +979,8 @@ pub struct LayoutSettings {
     ///
     ///
     /// Default: `None`.
+    ///
+    /// Against the book's CSS: as [`font_family`](LayoutSettings::font_family).
     pub latin_font_family: Option<String>,
     /// Fonts for the generic families of CSS, chosen by the application.
     ///
@@ -998,24 +1031,40 @@ pub struct LayoutSettings {
     ///     vec!["BIZ UDGothic".into(), "Consolas".into()],
     /// );
     /// ```
+    ///
+    /// Against the book's CSS: decides where a generic family that the book writes leads.
     pub generic_families: BTreeMap<GenericFamily, Vec<String>>,
     /// Column pitch (vertical) / line height (horizontal).
     /// `None` derives it from CSS `line-height` or a default ratio.
+    ///
+    /// Against the book's CSS: `Some` overrides the `line-height` of the book, `None` follows it.
     pub line_pitch: Option<f32>,
     /// Ruby font size as a fraction of the base size.
+    ///
+    /// Against the book's CSS: always overrides; the `font-size` the book gives ruby readings is not read.
     pub ruby_scale: f32,
     /// Show ruby readings. False hides them (base text only),
     /// for readers who do not want furigana.
+    ///
+    /// Against the book's CSS: `false` hides the readings the book has.
     pub ruby_visible: bool,
     /// Extra letter spacing in px, added to the book's CSS
     /// `letter-spacing`. Zero keeps the book's spacing.
+    ///
+    /// Against the book's CSS: adds to the `letter-spacing` of the book.
     pub letter_spacing: f32,
     /// Writing direction. `None` follows the book.
+    ///
+    /// Against the book's CSS: `Some` overrides the direction of the book, `None` follows it.
     pub writing_mode: Option<WritingMode>,
     /// Theme text colour (RGBA). `None` keeps the book's CSS.
+    ///
+    /// Against the book's CSS: gives the default, or overrides when [`override_css_color`](LayoutSettings::override_css_color) is set. Only the colour of text changes: the backgrounds of the boxes of the book stay.
     pub text_color: Option<Color>,
     /// Theme page background colour (RGBA), carried on each
     /// [`Page`] for the renderer. `None` keeps CSS/white.
+    ///
+    /// Against the book's CSS: `Some` overrides the background the book gives the page. The backgrounds of its boxes stay.
     pub background_color: Option<Color>,
     /// The answer to the `prefers-color-scheme` media feature, in the style
     /// sheets of the book and in [`user_css`](LayoutSettings::user_css). With
@@ -1032,10 +1081,14 @@ pub struct LayoutSettings {
     /// `background_color` is given. It does not choose the `source` of a
     /// `picture` that has a `media` attribute, nor the rendition of a book that
     /// has several. The default is [`ColorScheme::Light`].
+    ///
+    /// Against the book's CSS: answers the `prefers-color-scheme` media queries that the book writes.
     pub color_scheme: ColorScheme,
     /// When true, `text_color` overrides every CSS `color`
     /// (including link colour). When false, it only replaces the
     /// default colour where the book sets none.
+    ///
+    /// Against the book's CSS: `true` makes [`text_color`](LayoutSettings::text_color) override the book.
     pub override_css_color: bool,
     /// Whether chapters with spine `linear="no"` are laid out by
     /// [`BookSession::layout`]. The default, [`NonLinear::OutOfFlow`],
@@ -1043,6 +1096,8 @@ pub struct LayoutSettings {
     /// chapter in spine order, like Hayate Reader. It is part of
     /// the cache key, so changing it never reuses pages laid out
     /// under the other value.
+    ///
+    /// Against the book's CSS: decides how the `linear="no"` declaration of the book is used.
     pub non_linear: NonLinear,
     /// A style sheet of the reader of the book, as CSS, in the user origin of
     /// the cascade: a declaration without `!important` applies only where the book
@@ -1077,6 +1132,8 @@ pub struct LayoutSettings {
     /// );
     /// # assert!(settings.validate().is_ok());
     /// ```
+    ///
+    /// Against the book's CSS: a normal declaration loses to the book's, and an `!important` one wins.
     pub user_css: Option<std::sync::Arc<str>>,
     /// The language assumed for a book that does not state one.
     ///
@@ -1124,9 +1181,13 @@ pub struct LayoutSettings {
     /// The cache key holds what this field decides, not the tag: `zh-CN` and
     /// `zh-Hans` share a key, so do `en` and `fr`, and text that is not a tag,
     /// `und` or `zxx` is the same as `None`.
+    ///
+    /// Against the book's CSS: the `lang` and `xml:lang` attributes of a chapter win over it.
     pub default_language: Option<String>,
     /// Where long words may be hyphenated. The default is
     /// [`Hyphenation::Auto`].
+    ///
+    /// Against the book's CSS: `none` and `manual` of the book win; `Auto` and `FollowCss` give the default for a book that says nothing, and `Off` overrides `auto`.
     pub hyphenation: Hyphenation,
 }
 
@@ -1405,6 +1466,212 @@ impl LayoutSettings {
         self
     }
 
+    /// These settings with [`page_width`](LayoutSettings::page_width) set.
+    #[must_use]
+    pub fn with_page_width(mut self, value: f32) -> Self {
+        self.page_width = value;
+        self
+    }
+
+    /// These settings with [`page_height`](LayoutSettings::page_height) set.
+    #[must_use]
+    pub fn with_page_height(mut self, value: f32) -> Self {
+        self.page_height = value;
+        self
+    }
+
+    /// These settings with [`margin`](LayoutSettings::margin) set.
+    #[must_use]
+    pub fn with_margin(mut self, value: f32) -> Self {
+        self.margin = Some(value);
+        self
+    }
+
+    /// These settings with [`margin_top`](LayoutSettings::margin_top) set.
+    #[must_use]
+    pub fn with_margin_top(mut self, value: f32) -> Self {
+        self.margin_top = Some(value);
+        self
+    }
+
+    /// These settings with [`margin_right`](LayoutSettings::margin_right) set.
+    #[must_use]
+    pub fn with_margin_right(mut self, value: f32) -> Self {
+        self.margin_right = Some(value);
+        self
+    }
+
+    /// These settings with [`margin_bottom`](LayoutSettings::margin_bottom) set.
+    #[must_use]
+    pub fn with_margin_bottom(mut self, value: f32) -> Self {
+        self.margin_bottom = Some(value);
+        self
+    }
+
+    /// These settings with [`margin_left`](LayoutSettings::margin_left) set.
+    #[must_use]
+    pub fn with_margin_left(mut self, value: f32) -> Self {
+        self.margin_left = Some(value);
+        self
+    }
+
+    /// These settings with all four side margins set, in the order of CSS.
+    #[must_use]
+    pub fn with_margins(mut self, top: f32, right: f32, bottom: f32, left: f32) -> Self {
+        self.margin_top = Some(top);
+        self.margin_right = Some(right);
+        self.margin_bottom = Some(bottom);
+        self.margin_left = Some(left);
+        self
+    }
+
+    /// These settings with [`first_page_side`](LayoutSettings::first_page_side) set.
+    #[must_use]
+    pub fn with_first_page_side(mut self, value: PageSide) -> Self {
+        self.first_page_side = Some(value);
+        self
+    }
+
+    /// These settings with [`max_line_length`](LayoutSettings::max_line_length) set.
+    #[must_use]
+    pub fn with_max_line_length(mut self, value: f32) -> Self {
+        self.max_line_length = Some(value);
+        self
+    }
+
+    /// These settings with [`font_size`](LayoutSettings::font_size) set.
+    #[must_use]
+    pub fn with_font_size(mut self, value: f32) -> Self {
+        self.font_size = value;
+        self
+    }
+
+    /// These settings with [`font_family`](LayoutSettings::font_family) set.
+    #[must_use]
+    pub fn with_font_family(mut self, value: impl Into<String>) -> Self {
+        self.font_family = value.into();
+        self
+    }
+
+    /// These settings with [`override_css_font_family`](LayoutSettings::override_css_font_family) set.
+    #[must_use]
+    pub fn with_override_css_font_family(mut self, value: bool) -> Self {
+        self.override_css_font_family = value;
+        self
+    }
+
+    /// These settings with [`latin_font_family`](LayoutSettings::latin_font_family) set.
+    #[must_use]
+    pub fn with_latin_font_family(mut self, value: impl Into<String>) -> Self {
+        self.latin_font_family = Some(value.into());
+        self
+    }
+
+    /// These settings with [`generic_families`](LayoutSettings::generic_families) set.
+    #[must_use]
+    pub fn with_generic_families(mut self, value: BTreeMap<GenericFamily, Vec<String>>) -> Self {
+        self.generic_families = value;
+        self
+    }
+
+    /// These settings with the fonts of one generic family set in
+    /// [`generic_families`](LayoutSettings::generic_families), keeping those of
+    /// the other families.
+    #[must_use]
+    pub fn with_generic_family(
+        mut self,
+        family: GenericFamily,
+        names: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.generic_families
+            .insert(family, names.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// These settings with [`line_pitch`](LayoutSettings::line_pitch) set.
+    #[must_use]
+    pub fn with_line_pitch(mut self, value: f32) -> Self {
+        self.line_pitch = Some(value);
+        self
+    }
+
+    /// These settings with [`ruby_scale`](LayoutSettings::ruby_scale) set.
+    #[must_use]
+    pub fn with_ruby_scale(mut self, value: f32) -> Self {
+        self.ruby_scale = value;
+        self
+    }
+
+    /// These settings with [`ruby_visible`](LayoutSettings::ruby_visible) set.
+    #[must_use]
+    pub fn with_ruby_visible(mut self, value: bool) -> Self {
+        self.ruby_visible = value;
+        self
+    }
+
+    /// These settings with [`letter_spacing`](LayoutSettings::letter_spacing) set.
+    #[must_use]
+    pub fn with_letter_spacing(mut self, value: f32) -> Self {
+        self.letter_spacing = value;
+        self
+    }
+
+    /// These settings with [`writing_mode`](LayoutSettings::writing_mode) set.
+    #[must_use]
+    pub fn with_writing_mode(mut self, value: WritingMode) -> Self {
+        self.writing_mode = Some(value);
+        self
+    }
+
+    /// These settings with [`text_color`](LayoutSettings::text_color) set.
+    #[must_use]
+    pub fn with_text_color(mut self, value: Color) -> Self {
+        self.text_color = Some(value);
+        self
+    }
+
+    /// These settings with [`background_color`](LayoutSettings::background_color) set.
+    #[must_use]
+    pub fn with_background_color(mut self, value: Color) -> Self {
+        self.background_color = Some(value);
+        self
+    }
+
+    /// These settings with [`override_css_color`](LayoutSettings::override_css_color) set.
+    #[must_use]
+    pub fn with_override_css_color(mut self, value: bool) -> Self {
+        self.override_css_color = value;
+        self
+    }
+
+    /// These settings with [`non_linear`](LayoutSettings::non_linear) set.
+    #[must_use]
+    pub fn with_non_linear(mut self, value: NonLinear) -> Self {
+        self.non_linear = value;
+        self
+    }
+
+    /// These settings with [`color_scheme`](LayoutSettings::color_scheme) set.
+    #[must_use]
+    pub fn with_color_scheme(mut self, value: ColorScheme) -> Self {
+        self.color_scheme = value;
+        self
+    }
+
+    /// These settings with [`default_language`](LayoutSettings::default_language) set.
+    #[must_use]
+    pub fn with_default_language(mut self, value: impl Into<String>) -> Self {
+        self.default_language = Some(value.into());
+        self
+    }
+
+    /// These settings with [`hyphenation`](LayoutSettings::hyphenation) set.
+    #[must_use]
+    pub fn with_hyphenation(mut self, value: Hyphenation) -> Self {
+        self.hyphenation = value;
+        self
+    }
+
     /// Checks that every number in the settings can be laid out.
     ///
     /// Every method of [`BookSession`] that takes settings calls this first and
@@ -1576,10 +1843,48 @@ impl LayoutSettings {
         Ok(())
     }
 
-    /// The settings with every value inside its range (see
-    /// [`LayoutSettings::validate`]). Values that are not numbers are left as
-    /// they are, so call this on settings that passed `validate`.
-    pub(crate) fn rounded(&self) -> LayoutSettings {
+    /// The numbers a layout actually uses: these settings with every number
+    /// inside its range (the table of [`validate`](LayoutSettings::validate)).
+    /// An application can show them in its settings screen. Values inside their
+    /// range are returned unchanged. The ranges of some fields depend on others
+    /// (a margin on the page size, the font size on the area left by the
+    /// margins), so they cannot be read from the table alone.
+    ///
+    /// Numbers that are not finite are left as they are: check the settings with
+    /// [`validate`](LayoutSettings::validate) first.
+    #[must_use]
+    pub fn normalized(&self) -> LayoutSettings {
+        // 欄を足すとコンパイルエラーになるように、`..` を付けずにすべての欄を取り出す。
+        // 数の欄を足したら、下で範囲に入れる。
+        let LayoutSettings {
+            page_width: _,
+            page_height: _,
+            margin: _,
+            margin_top: _,
+            margin_right: _,
+            margin_bottom: _,
+            margin_left: _,
+            first_page_side: _,
+            max_line_length: _,
+            font_size: _,
+            font_family: _,
+            override_css_font_family: _,
+            latin_font_family: _,
+            generic_families: _,
+            line_pitch: _,
+            ruby_scale: _,
+            ruby_visible: _,
+            letter_spacing: _,
+            writing_mode: _,
+            text_color: _,
+            background_color: _,
+            override_css_color: _,
+            color_scheme: _,
+            non_linear: _,
+            user_css: _,
+            default_language: _,
+            hyphenation: _,
+        } = self;
         let mut out = self.clone();
         out.page_width = self.page_width.clamp(MIN_PAGE_SIDE, MAX_PAGE_SIDE);
         out.page_height = self.page_height.clamp(MIN_PAGE_SIDE, MAX_PAGE_SIDE);
@@ -1612,7 +1917,7 @@ impl LayoutSettings {
     /// the settings a layout entry point lays out with.
     pub(crate) fn checked(&self) -> Result<LayoutSettings> {
         self.validate()?;
-        Ok(self.rounded())
+        Ok(self.normalized())
     }
 
     /// `margin`, or the margin used when neither the settings nor the book's

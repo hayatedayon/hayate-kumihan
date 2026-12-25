@@ -66,6 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 例の `RenderOptions::new(1.0)` の `1.0` は倍率で、CSS の 1 px を画像の何画素にするかを指定します。
 `LayoutSettings` の長さはどの画面でも CSS の px のままで、画素の多い画面では、この倍率だけを上げて、設定の長さには掛けません。
 既定の設定は、ページが 600×800、字の大きさが 21、余白の指定はありません。指定が無い辺は本の `@page` の余白で組み、本にも無ければ 45 にします。`LayoutSettings::margin` や辺ごとの欄で指定した余白は、`@page` より優先します。`page` プロパティと名前付きの `@page`、`:first` で指定した余白にも対応します。`:left` と `:right` は、`LayoutSettings::first_page_side` で章の 1 ページ目の側を指定したときに効きます。見開きの綴じ側だけを広げるときは、左右の余白を広げて組み、`Page::translate` で外側へ寄せます。
+`LayoutSettings` は欄への代入のほか `with_*` の関数をつないで組み立てられ、範囲の外の値が実際にいくつで使われるかは `normalized` で分かります。
 段落の間を広げる、背景を消すといった読み手の好みは、利用者のスタイルシートとして `LayoutSettings::user_css` に CSS で指定できます。`!important` を付けない宣言は本の CSS が指定していない所にだけ効くので、本の指定より優先したい宣言には付けてください。このシートの `@import`・`@font-face`・`@page`、`page` プロパティ、`url()` を含む宣言は読まず、256 KiB を超えるシートは `validate` がエラーにします。
 `LayoutSettings::color_scheme` を `ColorScheme::Dark` にすると、本やスタイルシートが `@media (prefers-color-scheme: dark)` に用意した暗い配色で組みます。dark の指定が無い本を暗くするには、`background_color` と、`override_css_color` を `true` にした `text_color` で色を指定してください（指定した色は本の色より優先します）。
 `LayoutSettings::latin_font_family` に字体の名前を指定すると、本が字体を書いていないか `serif` を指定した所で、欧文の字と数字をその字体で組めます。`override_css_font_family` を `true` にすると本の字体指定の代わりに設定の字体で組めますが、利用者のスタイルシートの字体指定と等幅の指定は残り、本に埋め込んだ字体は設定の字体に無い字にだけ使います。

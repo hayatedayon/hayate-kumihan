@@ -140,12 +140,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let mut engine = Engine::builder().system_fonts(false).build();
     let font = engine.load_user_font_file(&font_path)?;
-    let mut settings = LayoutSettings::default();
-    settings.font_family = font
-        .families
-        .first()
-        .ok_or("the font names no family")?
-        .clone();
+    let family = font.families.first().ok_or("the font names no family")?;
+    let settings = LayoutSettings::default().with_font_family(family.clone());
     let mut session = engine.session(hayate_kumihan::open(&book_path)?)?;
     let layout = session.layout(&settings)?;
     let mut page = layout.pages.first().ok_or("the book has no pages")?.clone();
