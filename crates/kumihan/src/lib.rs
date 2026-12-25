@@ -547,7 +547,7 @@ use {
     },
     display::{
         ClipCoord, ClipPath, DecodedImage, DisplayEffects, FilterFn, Gradient, GradientKind,
-        ImageId, ImageMeta, Shadow, Transform,
+        ImageId, ImageMeta, LeftOutImage, Shadow, Transform,
     },
     fixed_layout::{
         fixed_layout_single_page, fixed_layout_spread_page, fixed_layout_spread_pages,
@@ -1104,8 +1104,9 @@ pub struct LayoutSettings {
 /// A safety limit on the size of a laid-out chapter.
 ///
 /// Reaching one is reported as [`LayoutWarningKind::LimitReached`]. Most of
-/// them cut the chapter (or a block) short; [`Limit::GlyphAllowance`] and
-/// [`Limit::SelectorMatching`] do not leave any text out. Other limits are not reported; see [`LayoutWarning`]
+/// them cut the chapter (or a block) short; [`Limit::GlyphAllowance`],
+/// [`Limit::SelectorMatching`], [`Limit::Svg`] and [`Limit::SvgText`] do not
+/// leave any of the chapter's text out. Other limits are not reported; see [`LayoutWarning`]
 /// for the list.
 ///
 /// New limits may be added in a minor release, so a `match` needs a
@@ -1145,6 +1146,16 @@ pub enum Limit {
     /// is missing; no text is left out. The warning is given once for a
     /// chapter, beside any other limit the chapter reached.
     SelectorMatching,
+    /// The limits on one SVG: its size, the elements it makes once its
+    /// references (`<use>`, `marker`, `pattern` and the like) are followed,
+    /// the depth of references, and the amount of filter work and dashed
+    /// lines. An SVG over a limit is not drawn. The chapter is laid out in
+    /// full.
+    Svg,
+    /// The cap on the characters of the text of one SVG: 20,000, counting what
+    /// references repeat. The SVG is drawn without its text, and the chapter
+    /// is laid out in full.
+    SvgText,
     /// The cap on the bytes of the style sheets of the chapters. A chapter
     /// past it is typeset with the style sheets of the book alone. This limit
     /// and the ones below are reported in a [`BookWarning`], by the making of
@@ -1211,8 +1222,15 @@ pub enum LayoutWarningKind {
     /// decoded, its header is damaged, or it is over a size limit (a side of
     /// 8192 pixels, 128 MiB of pixels in the form of the file). The chapter
     /// was laid out without it.
-    /// [`LayoutWarning::message`] names the image; at most 16 are reported for
-    /// one chapter.
+    ///
+    /// Also an SVG that refers to an image which will not be drawn: one that
+    /// the book does not hold, one outside the book, one refused for the
+    /// reasons above or by the limits on the images of an SVG, or any file
+    /// named by an SVG that is a file of its own. The rest of the SVG is drawn.
+    ///
+    /// [`LayoutWarning::message`] names the image. For images inside an SVG it
+    /// names the SVG and those of them that are named by a path or a URL; at
+    /// most 16 are reported for one chapter.
     ///
     /// A raster image whose header is sound is not decoded until it is drawn,
     /// so damage further on is found by the renderer, not here. A layout
@@ -1232,14 +1250,14 @@ pub enum LayoutWarningKind {
 /// be read ([`LayoutWarningKind::ResourceFailed`]) are reported. These limits
 /// are not reported:
 ///
-/// - SVG images, which are made into pixels while laying out: 512 MiB of
-///   pixels for one chapter and 1 GiB for one book. Raster images are decoded
-///   when they are drawn, by the renderer and within its own budget.
+/// - What images cost to draw. They are made into pixels when they are drawn,
+///   by the renderer and within its own budget.
 /// - One style sheet: it is cut at 4 MiB. Selectors nest to 16 levels and
 ///   elements to 256 levels.
-/// - SVG: the size of an image, the number of elements, the depth of
-///   references, the amount of filter work, the length of text, and the number
-///   of images in a book each have a limit.
+/// - A single dashed line of an SVG with more than a million dashes. (Other
+///   limits on an SVG are reported as [`Limit::Svg`] and [`Limit::SvgText`], and
+///   an image inside an SVG that is left out as
+///   [`LayoutWarningKind::ImageUnreadable`].)
 /// - When a book is opened: the style sheets of a book (16 MiB in all and
 ///   64 MiB for one chapter), the number of chapters (5,000) and the length of
 ///   the table of contents (10,000 entries) are cut before the book is
@@ -7762,97 +7780,6 @@ mod coverage_tests {
         }
     }
 
-    /// 1 つの 1 ビット PNG（全面が黒）。ファイルは小さいが、復号すると 4 バイト/画素になる。
-    fn tiny_png(width: u32, height: u32) -> Vec<u8> {
-        use std::io::Write;
-        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-            out.extend_from_slice(kind);
-            out.extend_from_slice(data);
-            let mut crc = flate2::Crc::new();
-            crc.update(kind);
-            crc.update(data);
-            out.extend_from_slice(&crc.sum().to_be_bytes());
-        }
-        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut ihdr = Vec::new();
-        ihdr.extend_from_slice(&width.to_be_bytes());
-        ihdr.extend_from_slice(&height.to_be_bytes());
-        ihdr.extend_from_slice(&[1, 0, 0, 0, 0]);
-        chunk(&mut out, b"IHDR", &ihdr);
-        let row = vec![0u8; 1 + (width as usize).div_ceil(8)];
-        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-        for _ in 0..height {
-            enc.write_all(&row).unwrap();
-        }
-        chunk(&mut out, b"IDAT", &enc.finish().unwrap());
-        chunk(&mut out, b"IEND", &[]);
-        out
-    }
-
-    /// 組むときに画素にする画像（SVG）の合計は、章ごとだけでなく、本 1 冊を 1 回組む間
-    /// （並列に組むときも）上限を超えない。
-    #[cfg(feature = "svg")]
-    #[test]
-    fn decoded_images_are_capped_across_chapters() {
-        // 画素にすると 4,000,000 バイト
-        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000"><rect width="9" height="9"/></svg>"#;
-        let mut book = BookParts {
-            vertical: false,
-            ..BookParts::default()
-        };
-        for c in 0..6 {
-            let imgs: String = (0..2)
-                .map(|i| format!("<p><img src=\"i{c}_{i}.svg\" alt=\"図\"/></p>"))
-                .collect();
-            let filler = "本文です。".repeat(800);
-            book.chapters.push(ChapterPart {
-                href: format!("c{c}.xhtml"),
-                xhtml: format!("<html><body>{imgs}<p>{filler}</p></body></html>"),
-                linear: true,
-                ..Default::default()
-            });
-            for i in 0..2 {
-                book.images
-                    .insert(format!("i{c}_{i}.svg"), svg.to_vec().into());
-            }
-        }
-        let drawn = |pages: &[Page]| {
-            pages
-                .iter()
-                .flat_map(|p| &p.items)
-                .filter(|i| matches!(i, DisplayItem::Image(_)))
-                .count()
-        };
-        let book = book.into_book();
-        for threads in [1usize, 4] {
-            // 章ごとは 100 MB、1 回の組版は 20 MB（4 MB の画像 5 枚）まで。
-            layout::TEST_DECODE_LIMITS.with(|c| c.set(Some((100_000_000, 20_000_000))));
-            let engine = Engine::builder().max_layout_threads(threads).build();
-            let pages = engine
-                .session(book.clone())
-                .unwrap()
-                .layout(&LayoutSettings::default())
-                .unwrap()
-                .pages;
-            layout::TEST_DECODE_LIMITS.with(|c| c.set(None));
-            assert_eq!(
-                drawn(&pages),
-                5,
-                "threads={threads}: 12 枚のうち、合計の上限の内側の 5 枚だけが描かれる"
-            );
-        }
-        // 上限が普通なら、12 枚とも描かれる。
-        let engine = Engine::new();
-        let pages = engine
-            .session(book.clone())
-            .unwrap()
-            .layout(&LayoutSettings::default())
-            .unwrap()
-            .pages;
-        assert_eq!(drawn(&pages), 12);
-    }
-
     /// 章が多い合成の本。`image` が真なら、各章に 1 枚ずつ、別の名前の画像を置く。
     fn many_chapters(count: usize, image: Option<&[u8]>) -> Book {
         let mut book = BookParts {
@@ -7964,37 +7891,6 @@ mod coverage_tests {
         let order: Vec<usize> = parallel.iter().map(|p| p.chapter_index).collect();
         assert!(order.windows(2).all(|w| w[0] <= w[1]), "章の順が崩れた");
         assert_eq!(format!("{serial:?}"), format!("{parallel:?}"));
-    }
-
-    /// 復号した画像の予算を、ちょうど 1 回の組版の分にしても、章が 129 で並列（3）でも
-    /// 直列（1）でも、画像は全部（129 枚）描かれる。並列に組んだ後で組み直して、
-    /// 予算を 2 回使うことは無い。
-    #[test]
-    fn the_image_budget_is_spent_once_for_a_book_with_many_chapters() {
-        let png = tiny_png(8, 8); // 復号後は 256 バイト
-        let chapters = 129;
-        let book = many_chapters(chapters, Some(&png));
-        let drawn = |pages: &[Page]| {
-            pages
-                .iter()
-                .flat_map(|p| &p.items)
-                .filter(|i| matches!(i, DisplayItem::Image(_)))
-                .count()
-        };
-        for threads in [3usize, 1] {
-            layout::TEST_DECODE_LIMITS.with(|c| c.set(Some((100_000_000, chapters * 8 * 8 * 4))));
-            let engine = Engine::builder()
-                .system_fonts(false)
-                .max_layout_threads(threads)
-                .build();
-            let mut session = engine.session(book.clone()).unwrap();
-            let pages = session.layout(&LayoutSettings::default()).unwrap().pages;
-            layout::TEST_DECODE_LIMITS.with(|c| c.set(None));
-            assert_eq!(drawn(&pages), chapters, "threads={threads}");
-            if threads > 1 {
-                assert!(session.has_workers(), "並列の道を通っていない");
-            }
-        }
     }
 
     /// The four ways to open a book (`open`, `open_bytes`, `OpenOptions::open`,

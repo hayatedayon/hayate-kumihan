@@ -335,7 +335,8 @@ impl Renderer {
     /// cache](RendererOptions::with_image_cache) before it is drawn, for
     /// example while the reader is still on the page before it. Of the report,
     /// only the images that cannot be decoded are filled in. An image larger
-    /// than the whole cache is left for the drawing.
+    /// than the whole cache is left for the drawing, and so is an SVG, whose
+    /// size is known only there.
     pub fn preload(&mut self, page: &Page) -> RenderReport {
         let mut report = RenderReport::default();
         self.images.begin();
@@ -347,10 +348,14 @@ impl Renderer {
             let mask = item.effects().mask_image.as_ref();
             let mask = mask.map(|mask| (mask, mask.href()));
             for (image, href) in placed.into_iter().chain(mask) {
-                if image.holds_pixels() || self.images.too_large_to_keep(image) {
+                // SVG は描く大きさが分かるまで絵にしない。
+                if image.holds_pixels()
+                    || image.is_scalable()
+                    || self.images.too_large_to_keep(image)
+                {
                     continue;
                 }
-                if let Err(kind) = self.images.get(image) {
+                if let Err(kind) = self.images.get(image, None) {
                     report.image_failed(image.id(), href, kind);
                 }
             }
@@ -469,6 +474,11 @@ impl Renderer {
         let drawn = self.draw_page(page, options.scale(), placing, target);
         self.images.end();
         self.report.effect_budget_used = self.effect_pixels;
+        self.report.images_shrunk += self.images.shrunk;
+        for (id, href) in std::mem::take(&mut self.images.left_out) {
+            self.report
+                .image_failed(id, href.as_deref(), ErrorKind::Corrupt);
+        }
         drawn
     }
 
@@ -711,20 +721,16 @@ fn draw_image(
     img: &ImagePlacement,
     images: &mut ImageCache,
 ) -> std::result::Result<(), ErrorKind> {
-    let src = images.get(img.image())?;
     // object-fit crop: draw only the crop rectangle of the
     // source, scaled to the placement box.
+    let (iw, ih) = (img.image().width() as f32, img.image().height() as f32);
     let (cx, cy, cw, ch) = match img.crop() {
         Some(c) => (c.x, c.y, c.width, c.height),
-        None => (0.0, 0.0, src.width() as f32, src.height() as f32),
+        None => (0.0, 0.0, iw, ih),
     };
     if cw <= 0.0 || ch <= 0.0 {
         return Ok(());
     }
-    let Some(src_pixmap) = tiny_skia::PixmapRef::from_bytes(src.rgba(), src.width(), src.height())
-    else {
-        return Err(ErrorKind::InvalidInput);
-    };
     // Round the four edges to whole device pixels first. Two images that meet at
     // a fractional position (a spread cut in the middle of a pixel) would
     // otherwise both be half transparent along the shared edge, and the
@@ -735,6 +741,27 @@ fn draw_image(
     let right = (img.rect().x + img.rect().width).round().max(left + 1.0);
     let bottom = (img.rect().y + img.rect().height).round().max(top + 1.0);
     let (width, height) = (right - left, bottom - top);
+    // An SVG is drawn at the size at which it shows: the whole picture at
+    // the scale of the box over the crop.
+    let size = img.image().is_scalable().then(|| {
+        let whole = |shown: f32, all: f32, cut: f32| (shown * all / cut).round().max(1.0) as u32;
+        // 置く位置の端数で大きさが変わらないように、丸める前の箱から決める。
+        (
+            whole(img.rect().width, iw, cw),
+            whole(img.rect().height, ih, ch),
+        )
+    });
+    let src = images.get(img.image(), size)?;
+    if size.is_some_and(|(w, h)| src.width() < w || src.height() < h) {
+        images.shrunk += 1;
+    }
+    let Some(src_pixmap) = tiny_skia::PixmapRef::from_bytes(src.rgba(), src.width(), src.height())
+    else {
+        return Err(ErrorKind::InvalidInput);
+    };
+    // The crop is in pixels of the image at its own size.
+    let (fx, fy) = (src.width() as f32 / iw, src.height() as f32 / ih);
+    let (cx, cy, cw, ch) = (cx * fx, cy * fy, cw * fx, ch * fy);
     let scale_x = width / cw;
     let scale_y = height / ch;
     let transform = tiny_skia::Transform::from_scale(scale_x, scale_y)
@@ -1790,7 +1817,7 @@ impl Renderer {
         // Mask image: stretched over the item box, alpha
         // scaled by luminance x alpha (mask-mode: match-source
         // approximated as luminance for raster images).
-        let mask_image = mask_image.and_then(|mask| match self.images.get(&mask) {
+        let mask_image = mask_image.and_then(|mask| match self.images.get(&mask, None) {
             Ok(pixels) => Some(pixels),
             Err(kind) => {
                 self.report.image_failed(mask.id(), mask.href(), kind);

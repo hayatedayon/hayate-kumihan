@@ -36,10 +36,69 @@ pub(crate) fn guess_image_media_type(href: &str, bytes: &[u8]) -> String {
         "image/gif".to_string()
     } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         "image/webp".to_string()
-    } else if String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]).contains("<svg") {
+    } else if root_is_svg(bytes)
+        || String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]).contains("<svg")
+    {
         "image/svg+xml".to_string()
     } else {
         "application/octet-stream".to_string()
+    }
+}
+
+/// XML の最初の要素が `svg`（接頭辞つきも）か。宣言・処理命令・注釈・DOCTYPE は、
+/// どれだけ長くても飛ばす。手間は入力の長さに比例する。
+pub(crate) fn root_is_svg(bytes: &[u8]) -> bool {
+    let mut rest = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    loop {
+        rest = rest.trim_ascii_start();
+        let skipped = if rest.starts_with(b"<?") {
+            after(rest, b"?>")
+        } else if rest.starts_with(b"<!--") {
+            after(&rest[4..], b"-->")
+        } else if rest.starts_with(b"<!") {
+            after_declaration(&rest[2..])
+        } else {
+            break;
+        };
+        match skipped {
+            Some(next) => rest = next,
+            None => return false,
+        }
+    }
+    let Some(tag) = rest.strip_prefix(b"<") else {
+        return false;
+    };
+    let name = tag
+        .split(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+        .next()
+        .unwrap_or_default();
+    name.rsplit(|&b| b == b':').next() == Some(b"svg")
+}
+
+/// `end` の後ろ。
+fn after<'a>(text: &'a [u8], end: &[u8]) -> Option<&'a [u8]> {
+    let at = text.windows(end.len()).position(|window| window == end)?;
+    Some(&text[at + end.len()..])
+}
+
+/// DOCTYPE の後ろ。内部サブセットの `>` と、引用符や注釈の中の字は終わりにしない。
+fn after_declaration(mut rest: &[u8]) -> Option<&[u8]> {
+    let mut depth = 0u32;
+    loop {
+        match *rest.first()? {
+            quote @ (b'"' | b'\'') => rest = after(&rest[1..], &[quote])?,
+            b'<' if rest.starts_with(b"<!--") => rest = after(&rest[4..], b"-->")?,
+            b'<' if rest.starts_with(b"<?") => rest = after(&rest[2..], b"?>")?,
+            byte => {
+                rest = &rest[1..];
+                match byte {
+                    b'[' => depth = depth.saturating_add(1),
+                    b']' => depth = depth.saturating_sub(1),
+                    b'>' if depth == 0 => return Some(rest),
+                    _ => {}
+                }
+            }
+        }
     }
 }
 
@@ -190,4 +249,28 @@ fn stored_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::root_is_svg;
+
+    #[test]
+    fn the_root_element_is_found_after_a_long_prolog() {
+        let long = format!(
+            "\u{feff}<?xml version='1.0'?><!--{}--><!DOCTYPE svg [<!ENTITY a \">]\"><!-- ] > -->]>\n<svg:svg/>",
+            "x".repeat(4096)
+        );
+        assert!(root_is_svg(long.as_bytes()));
+        assert!(root_is_svg(b"<svg>"));
+        for other in [
+            "<html><svg/></html>",
+            "<!--<svg>",
+            "<!DOCTYPE svg [",
+            "svg",
+            "<svgz>",
+        ] {
+            assert!(!root_is_svg(other.as_bytes()), "{other}");
+        }
+    }
 }

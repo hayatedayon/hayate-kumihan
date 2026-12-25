@@ -166,7 +166,8 @@ impl RendererOptions {
     }
 
     /// Keep the pixels of the images that were drawn, up to this many bytes
-    /// (4 per pixel of the image), and drop the ones drawn longest ago first.
+    /// (4 per pixel), and drop the ones drawn longest ago first. An SVG is kept
+    /// once for each size it was drawn at.
     /// An image larger than this is held, one at a time, until a drawing does
     /// not use it; with `0` that is every image. A value large enough for the
     /// images of the page being read and of the one
@@ -182,11 +183,15 @@ impl RendererOptions {
         self.image_cache
     }
 
-    /// Decode at most this many bytes of pixels (4 per pixel of the image) in
+    /// Decode at most this many bytes of pixels (4 per pixel of the image, or
+    /// of the size at which an SVG is drawn) in
     /// one [`render`](crate::Renderer::render) or
-    /// [`preload`](crate::Renderer::preload). Images that are already kept cost
-    /// nothing. An image past the budget is left out and counted in
-    /// [`RenderReport::images_not_drawn`], with
+    /// [`preload`](crate::Renderer::preload). An SVG takes its
+    /// [`decode_cost`](hayate_kumihan::display::ImageHandle::decode_cost).
+    /// Images that are already kept cost nothing. An image that takes more than
+    /// the whole budget is made when it is the first of a drawing. Any other
+    /// image past the budget is left out, is made by a later drawing, and is
+    /// counted in [`RenderReport::images_not_drawn`], with
     /// [`ErrorKind::LimitExceeded`](hayate_kumihan::ErrorKind::LimitExceeded).
     ///
     /// An image that cannot be decoded takes nothing from this budget, so that
@@ -296,6 +301,7 @@ pub struct RenderReport {
     pub(crate) image_failures: Vec<ImageFailure>,
     pub(crate) glyphs_not_drawn: usize,
     pub(crate) effects_dropped: usize,
+    pub(crate) images_shrunk: usize,
     pub(crate) effect_budget_used: u64,
 }
 
@@ -319,7 +325,10 @@ impl RenderReport {
         self.items_skipped
     }
 
-    /// The images that could not be drawn.
+    /// The images that could not be drawn. An image inside an SVG that cannot
+    /// be decoded counts once for a drawing, while the rest of the SVG is
+    /// drawn; it is listed with the [`ImageId`] of its own bytes and the path
+    /// of the SVG.
     pub fn images_not_drawn(&self) -> usize {
         self.images_not_drawn
     }
@@ -342,10 +351,19 @@ impl RenderReport {
         self.effects_dropped
     }
 
-    /// Whether nothing was left out: no image, glyph or effect. Items outside
-    /// the window do not count.
+    /// How many times an SVG was drawn smaller than shown and stretched,
+    /// because of the limits on an image or on the work of drawing it.
+    pub fn images_shrunk(&self) -> usize {
+        self.images_shrunk
+    }
+
+    /// Whether nothing was left out or made smaller: no image, glyph or
+    /// effect. Items outside the window do not count.
     pub fn is_clean(&self) -> bool {
-        self.images_not_drawn == 0 && self.glyphs_not_drawn == 0 && self.effects_dropped == 0
+        self.images_not_drawn == 0
+            && self.glyphs_not_drawn == 0
+            && self.effects_dropped == 0
+            && self.images_shrunk == 0
     }
 
     pub(crate) fn image_failed(&mut self, id: ImageId, href: Option<&str>, kind: ErrorKind) {

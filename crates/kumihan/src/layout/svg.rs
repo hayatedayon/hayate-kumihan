@@ -1,7 +1,7 @@
 //! SVG の復号（resvg）と、SVG 用の字体の表、SVG に対する上限の検査。
 
-use super::{charge_decoded_bytes, MAX_IMAGE_ALLOC, MAX_IMAGE_DIMENSION};
-use crate::display::DecodedImage;
+use super::{MAX_IMAGE_ALLOC, MAX_IMAGE_DIMENSION};
+use crate::display::{DecodedImage, ImageId, LeftOutImage};
 use crate::fonts::FontSystem;
 use crate::FontAlias;
 use fontdb::Family;
@@ -10,19 +10,75 @@ use std::sync::Arc;
 /// The font database SVG `<text>` resolves its fonts from. Without the `svg`
 /// feature no SVG is drawn, so this is an empty type that is never built.
 #[cfg(feature = "svg")]
-pub(crate) type SvgFontDb = resvg::usvg::fontdb::Database;
+pub(crate) struct SvgFontDb {
+    db: Arc<resvg::usvg::fontdb::Database>,
+    /// 表の中の字体と総称の割り当てを見分ける値。表を作るときに 1 回だけ計算する。
+    print: u64,
+}
+
+#[cfg(feature = "svg")]
+impl std::ops::Deref for SvgFontDb {
+    type Target = resvg::usvg::fontdb::Database;
+
+    fn deref(&self) -> &Self::Target {
+        &self.db
+    }
+}
 #[cfg(not(feature = "svg"))]
 pub(crate) struct SvgFontDb;
 
 /// Without the `svg` feature an SVG is not an image: the caller drops it, as it drops
 /// any image it cannot decode.
 #[cfg(not(feature = "svg"))]
-pub(super) fn decode_svg(
-    _bytes: &[u8],
+pub(crate) struct SvgImage(std::convert::Infallible);
+
+#[cfg(not(feature = "svg"))]
+impl SvgImage {
+    pub(crate) fn raster_size(&self) -> (u32, u32) {
+        match self.0 {}
+    }
+
+    pub(crate) fn copied_bytes(&self) -> usize {
+        match self.0 {}
+    }
+
+    pub(crate) fn decode_cost(&self, _width: u32, _height: u32) -> u64 {
+        match self.0 {}
+    }
+
+    pub(crate) fn key(&self) -> u64 {
+        match self.0 {}
+    }
+
+    pub(crate) fn refused_image(&self) -> bool {
+        match self.0 {}
+    }
+
+    pub(crate) fn text_left_out(&self) -> bool {
+        match self.0 {}
+    }
+
+    pub(crate) fn refused_names(&self) -> &[String] {
+        match self.0 {}
+    }
+
+    pub(crate) fn same_picture(&self, _other: &SvgImage) -> bool {
+        match self.0 {}
+    }
+
+    pub(crate) fn render(&self, _size: Option<(u32, u32)>) -> Option<Arc<DecodedImage>> {
+        match self.0 {}
+    }
+}
+
+#[cfg(not(feature = "svg"))]
+pub(super) fn open_svg(
+    _bytes: &Arc<[u8]>,
+    _copied: usize,
     _svg_fonts: Option<&Arc<SvgFontDb>>,
     _book_images: Option<&SvgBookImages<'_>>,
-) -> Option<Arc<DecodedImage>> {
-    None
+) -> Result<SvgImage, Refused> {
+    Err(Refused::Unreadable)
 }
 
 #[cfg(not(feature = "svg"))]
@@ -40,6 +96,15 @@ pub(super) fn build_svg_font_db(
     Arc::new(SvgFontDb)
 }
 
+/// SVG を画像にできない理由。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
+    /// SVG でないか、読めない。
+    Unreadable,
+    /// 上限を超える。
+    OverLimit,
+}
+
 /// SVG documents above this size, or with more elements than
 /// this, are not rendered (parser CPU/memory guard).
 const MAX_SVG_BYTES: usize = 8 * 1024 * 1024;
@@ -52,8 +117,34 @@ const MAX_SVG_REFERENCE_DEPTH: usize = 8;
 /// `feMorphology` が半径、そのほかは 1。ぼかしや影のような普通のフィルターは
 /// 全面（1600×1600）でも、項目 1 つで 4×10⁶ ほど。上限は、最適化したビルドで 1 秒ほどかかる費用。
 const MAX_SVG_FILTER_COST: f64 = 4.0e8;
-/// 要素の外に書かれた文字（`<text>` の中身）の、空白を除いた字数の上限。
+/// 参照を辿った後の要素の数の上限。解析の前に数える。
+#[cfg(feature = "svg")]
+const MAX_SVG_EXPANDED_ELEMENTS: u64 = 4 * MAX_SVG_ELEMENTS as u64;
+/// 参照を辿った後の、属性の値と字の中身のバイト数の上限。
+#[cfg(feature = "svg")]
+const MAX_SVG_EXPANDED_BYTES: u64 = 4 * MAX_SVG_BYTES as u64;
+/// `<text>` の中の、空白を除いた字数（参照で繰り返す分を含む）の上限。超える SVG は字を描かない。
 const MAX_SVG_TEXT_CHARS: usize = 20_000;
+/// パターンの升 1 枚の画素の上限。resvg は、絵の大きさで切らずに升を作る。
+const MAX_SVG_PATTERN_PIXELS: f64 = (MAX_IMAGE_ALLOC / 4) as f64;
+/// 図形を塗る画素（図形ごとの外接矩形の面積の合計）の上限。これを超える大きさでは小さく描く。
+const MAX_SVG_PAINT_PIXELS: f64 = 2.0e9;
+/// 描く費用の見積もりの下限（バイト）。小さい絵を数えきれないほど描かせない。
+const MIN_SVG_COST: u64 = 64 * 1024;
+/// 描く費用の見積もりに足す、木の節・字・破線の刻み 1 つずつの重み（バイト）。既定の予算は
+/// 最適化したビルドで 1 秒ほどの仕事にあたり、解析と描画にかかる時間に合わせて決めた。
+const SVG_NODE_COST: u64 = 2 * 1024;
+const SVG_CHAR_COST: u64 = 12 * 1024;
+const SVG_DASH_COST: u64 = 16;
+/// 破線の刻みの合計の上限。面積が小さくても、刻みの数だけ仕事がある。
+const MAX_SVG_DASHES: u64 = 50_000_000;
+/// 1 枚の SVG の、描く大きさによらない重み（[`SvgFilterCost::work`]）の上限。描画器の 1 回の
+/// 復号の予算の既定と同じ 512 MiB。最初の 1 枚は予算を超えていても描くので、ここで揃える。
+const MAX_SVG_WORK: u64 = 4 * MAX_IMAGE_ALLOC;
+/// tiny-skia が 1 本の線で作る刻みの上限。超える線は描かれない。
+const MAX_PATH_DASHES: u64 = 1_000_000;
+/// 知らせに名前を載せる、描けなかった中の画像の数。
+const MAX_REFUSED_NAMES: usize = 4;
 
 /// 1 つの `<svg>` が引けるラスタ画像（`<image>`）の数の上限。超えた分は描かず、
 /// 文書の順で先頭の分だけを描く。
@@ -79,75 +170,436 @@ pub(super) type SvgFontCache = Option<(
     bool,
 )>;
 
-/// Rasterise an SVG image with resvg (tiny-skia based). Returns
-/// None for non-SVG input. Rendered at intrinsic size, capped at
-/// 1600px on the long side; pixmap data is premultiplied RGBA.
-/// `<text>` elements resolve fonts from `svg_fonts` (the engine's
-/// font database, system + embedded faces) when provided.
+/// 検査を通った SVG。持つのは中身と、描くのに要る本の画像と字体だけで、画素は
+/// [`SvgImage::render`] が描くたびに作る。
 #[cfg(feature = "svg")]
-pub(super) fn decode_svg(
-    bytes: &[u8],
+pub(crate) struct SvgImage {
+    /// 字が多すぎて、字を描かないか。
+    text_left_out: bool,
+    /// SVG の中身（SVGZ は展開したもの）。
+    data: Arc<[u8]>,
+    /// `data` が本の持つ中身でなく写しのときの、その長さ。
+    copied: usize,
+    /// 描いた絵を見分ける値。
+    key: u64,
+    /// 中のラスタ画像を展開する画素のバイト数。
+    raster_bytes: u64,
+    /// 元の単位の大きさで描くときの、図形を塗る画素とフィルターの費用。
+    paint_area: f64,
+    filter_area: f64,
+    chapter_href: String,
+    /// 組むときに引けた本の画像（アーカイブの中の名前と中身）。
+    book_images: Vec<(String, Arc<[u8]>)>,
+    /// `<text>` があるときの字体の表。
+    fonts: Option<Arc<SvgFontDb>>,
+    /// 中のラスタ画像を描くか（描く費用が上限を超える SVG は図形だけを描く）。
+    draw_images: bool,
+    /// 木の大きさ（SVG の単位）。
+    size: (f32, f32),
+    /// `<image>` のうち、組むときに描けないと分かるものがある。
+    refused_image: bool,
+    /// そのうち名前で指されたもの。
+    refused_names: Vec<String>,
+    /// 向けて PNG にした中の画像（元の中身の指紋と PNG）。解析のたびに作り直さない。
+    turned: Vec<(ImageId, Arc<Vec<u8>>)>,
+    /// 木の節と字と破線の刻みの重み（描く大きさによらない）。
+    work: u64,
+    /// 中の画像のうち、本体が壊れていて描けないもの。最初に描くときに調べる。
+    broken: std::sync::OnceLock<Vec<LeftOutImage>>,
+}
+
+#[cfg(feature = "svg")]
+fn refused(error: super::svg_expand::CountError) -> Refused {
+    match error {
+        super::svg_expand::CountError::Unreadable => Refused::Unreadable,
+        super::svg_expand::CountError::TooComplex => Refused::OverLimit,
+    }
+}
+
+/// Opens an SVG: parses it once, with every check that does not depend on the size it is
+/// drawn at, and returns what drawing it needs. An error for non-SVG input and for an SVG
+/// past a limit. `<text>` elements resolve fonts from `svg_fonts` (the engine's font database,
+/// system + embedded faces) when provided.
+#[cfg(feature = "svg")]
+pub(super) fn open_svg(
+    bytes: &Arc<[u8]>,
+    // `bytes` が本の持つ中身でなく写しのときの、その長さ。
+    copied: usize,
     svg_fonts: Option<&Arc<SvgFontDb>>,
     book_images: Option<&SvgBookImages<'_>>,
-) -> Option<Arc<DecodedImage>> {
+) -> Result<SvgImage, Refused> {
     // SVGZ is gzip-compressed SVG; expand bounded, then treat
     // as SVG. The cap is on the expanded size, so a zip bomb
     // cannot grow past the plain-SVG limit.
     if bytes.starts_with(&[0x1f, 0x8b]) {
         use std::io::Read;
         let mut expanded = Vec::new();
-        flate2::read::GzDecoder::new(bytes)
+        flate2::read::GzDecoder::new(&bytes[..])
             .take(MAX_SVG_BYTES as u64 + 1)
             .read_to_end(&mut expanded)
-            .ok()?;
+            .map_err(|_| Refused::Unreadable)?;
         if expanded.len() > MAX_SVG_BYTES {
-            return None;
+            return Err(Refused::OverLimit);
         }
-        return decode_svg(&expanded, svg_fonts, book_images);
+        let length = expanded.len();
+        return open_svg(&expanded.into(), length, svg_fonts, book_images);
     }
-    if bytes.len() > MAX_SVG_BYTES {
-        return None;
+    // XML の最初の要素が `svg` のものだけを SVG にする（中に `<svg` の字があるだけの
+    // ラスタ画像などは、上限より先に外す）。
+    if !crate::image::root_is_svg(bytes) {
+        return Err(Refused::Unreadable);
     }
-    let head = &bytes[..bytes.len().min(1024)];
-    let head = String::from_utf8_lossy(head);
-    if !head.contains("<svg") {
-        return None;
+    if bytes.len() > MAX_SVG_BYTES
+        || bytes.iter().filter(|&&b| b == b'<').count() > MAX_SVG_ELEMENTS
+    {
+        return Err(Refused::OverLimit);
     }
-    if bytes.iter().filter(|&&b| b == b'<').count() > MAX_SVG_ELEMENTS {
-        return None;
+    // `<use>` などの参照は、解析の中で指す先を写して要素を増やす。解析は途中で止められないので、
+    // 前に数える。
+    stop_if_cancelled()?;
+    let document = super::svg_expand::read(bytes).map_err(refused)?;
+    stop_if_cancelled()?;
+    let expanded = super::svg_expand::count(&document).map_err(refused)?;
+    if expanded.elements > MAX_SVG_EXPANDED_ELEMENTS || expanded.bytes > MAX_SVG_EXPANDED_BYTES {
+        return Err(Refused::OverLimit);
     }
-    if svg_text_chars(bytes) > MAX_SVG_TEXT_CHARS {
-        return None;
-    }
+    // 字が多すぎれば、字体を渡さずに解析する（usvg は字を図形にせず、ほかは描く）。
+    let text_left_out = expanded.chars > MAX_SVG_TEXT_CHARS as u64;
+    let fonts = svg_fonts.filter(|_| !text_left_out && svg_has_text(bytes));
+    // 引けた本の画像は、描くときのために控える。
+    let taken = std::sync::Mutex::new(Vec::<(String, Arc<[u8]>)>::new());
+    let take = |name: &str| {
+        let bytes = (book_images?.images)(name)?;
+        let mut taken = taken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if taken.len() < MAX_SVG_BOOK_IMAGES && !taken.iter().any(|(n, _)| n == name) {
+            taken.push((name.to_string(), Arc::clone(&bytes)));
+        }
+        Some(bytes)
+    };
+    let recording = book_images.map(|source| SvgBookImages {
+        images: &take,
+        chapter_href: source.chapter_href,
+    });
     // ラスタ画像を引く解析を先に試す。引いた画像の復号の費用（下の `svg_raster_bytes`）が
-    // 上限を超えるとき、または残りに収まらないときは、画像を引かずに解析し直す
-    // （SVG の図形は描くが、ラスタ画像は描かない）。
-    let (mut tree, resolved) = parse_svg(bytes, svg_fonts, book_images, true)?;
-    if resolved > 0 {
-        let fits = svg_raster_bytes(&tree)
-            .filter(|&bytes| bytes <= MAX_IMAGE_ALLOC)
-            .is_some_and(|bytes| charge_decoded_bytes(bytes as usize));
-        if !fits {
-            tree = parse_svg(bytes, svg_fonts, book_images, false)?.0;
-        }
+    // 上限を超えるときは、画像を引かずに解析し直す（SVG の図形は描くが、ラスタ画像は描かない）。
+    stop_if_cancelled()?;
+    let turned = Turned::new(Vec::new(), true);
+    let (mut tree, resolved, refused_image, refused_names) =
+        parse_svg(&document, fonts, recording.as_ref(), true, &turned)
+            .ok_or(Refused::Unreadable)?;
+    let draw_images =
+        resolved == 0 || svg_raster_bytes(&tree).is_some_and(|bytes| bytes <= MAX_IMAGE_ALLOC);
+    // 画像を引かない解析では、引けた画像もすべて描かない。
+    let refused_image = refused_image || !draw_images;
+    if !draw_images {
+        tree = parse_svg(&document, fonts, None, false, &turned)
+            .ok_or(Refused::Unreadable)?
+            .0;
     }
-    let size = tree.size();
-    let scale = (1600.0 / size.width().max(size.height())).min(1.0);
-    if !svg_render_cost_within_limits(&tree, scale) {
-        return None;
-    }
-    let w = (size.width() * scale).ceil().max(1.0) as u32;
-    let h = (size.height() * scale).ceil().max(1.0) as u32;
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h)?;
-    resvg::render(
-        &tree,
-        resvg::tiny_skia::Transform::from_scale(scale, scale),
-        &mut pixmap.as_mut(),
-    );
-    DecodedImage::new(w, h, pixmap.take()).ok().map(Arc::new)
+    stop_if_cancelled()?;
+    let size = (tree.size().width(), tree.size().height());
+    let scale = intrinsic_scale(size);
+    let cost = svg_render_cost(&tree, scale).ok_or(Refused::OverLimit)?;
+    let squared = f64::from(scale).powi(2);
+    let (paint_area, filter_area) = (cost.paint / squared, cost.filter / squared);
+    let work = cost.work();
+    let raster_bytes = if draw_images {
+        svg_raster_bytes(&tree).unwrap_or(MAX_IMAGE_ALLOC)
+    } else {
+        0
+    };
+    drop(tree);
+    let chapter_href = book_images.map_or("", |source| source.chapter_href);
+    let book_images = if draw_images {
+        std::mem::take(
+            &mut *taken
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    } else {
+        Vec::new()
+    };
+    let turned = if draw_images {
+        turned.into_list()
+    } else {
+        Vec::new()
+    };
+    // 向けた PNG は本の中身でない写し。
+    let copied = turned
+        .iter()
+        .fold(copied, |sum, (_, png)| sum.saturating_add(png.len()));
+    let data = Arc::clone(bytes);
+    let fonts = fonts.cloned();
+    let key = picture_key(&data, &book_images, draw_images, fonts.as_deref());
+    Ok(SvgImage {
+        text_left_out,
+        data,
+        copied,
+        key,
+        raster_bytes,
+        paint_area,
+        filter_area,
+        chapter_href: chapter_href.to_string(),
+        book_images,
+        fonts,
+        draw_images,
+        size,
+        refused_image,
+        refused_names,
+        turned,
+        work,
+        broken: std::sync::OnceLock::new(),
+    })
 }
 
-/// SVG を usvg の木にする。2 つ目の値は、`<image>` が引いて受け取れた画像の数。
+/// 取り消されていれば、続きをしない。組版は結果ごと捨てるので、返す理由は使われない。
+#[cfg(feature = "svg")]
+fn stop_if_cancelled() -> Result<(), Refused> {
+    if crate::cancel::is_cancelled() {
+        Err(Refused::OverLimit)
+    } else {
+        Ok(())
+    }
+}
+
+/// 元の大きさ（長い辺が 1600 px まで）にするときの倍率。
+#[cfg(feature = "svg")]
+fn intrinsic_scale(size: (f32, f32)) -> f32 {
+    (1600.0 / size.0.max(size.1)).min(1.0)
+}
+
+#[cfg(feature = "svg")]
+impl SvgImage {
+    /// 同じ絵になるか。指紋（[`SvgImage::key`]）が重なっても、違う絵は違うと分かる。
+    pub(crate) fn same_picture(&self, other: &SvgImage) -> bool {
+        let same_bytes = |a: &Arc<[u8]>, b: &Arc<[u8]>| Arc::ptr_eq(a, b) || a == b;
+        same_bytes(&self.data, &other.data)
+            && self.chapter_href == other.chapter_href
+            && self.draw_images == other.draw_images
+            && self.book_images.len() == other.book_images.len()
+            && self
+                .book_images
+                .iter()
+                .zip(&other.book_images)
+                .all(|((a, x), (b, y))| a == b && same_bytes(x, y))
+            && self.fonts.as_ref().map(|f| f.print) == other.fonts.as_ref().map(|f| f.print)
+    }
+
+    /// 引いた画像に描けないものがあるか（残りは描く）。
+    pub(crate) fn refused_image(&self) -> bool {
+        self.refused_image
+    }
+
+    /// 字が多すぎて、字を描かないか。
+    pub(crate) fn text_left_out(&self) -> bool {
+        self.text_left_out
+    }
+
+    /// 描けないと分かった中の画像のうち、名前で指されたもの（先頭の数件）。
+    pub(crate) fn refused_names(&self) -> &[String] {
+        &self.refused_names
+    }
+
+    /// 元の大きさの画素の幅と高さ。
+    pub(crate) fn raster_size(&self) -> (u32, u32) {
+        let scale = intrinsic_scale(self.size);
+        (
+            (self.size.0 * scale).ceil().max(1.0) as u32,
+            (self.size.1 * scale).ceil().max(1.0) as u32,
+        )
+    }
+
+    /// 描いた絵を見分ける値。中身が同じでも、引く画像や字体が違えば別の値になる。
+    pub(crate) fn key(&self) -> u64 {
+        self.key
+    }
+
+    /// 本の持つ中身でなく、写しを持っているバイト数。
+    pub(crate) fn copied_bytes(&self) -> usize {
+        self.copied
+    }
+
+    /// `width`×`height` に描く仕事の見積もり（バイト）。出来上がりの画素、中の画像の展開、
+    /// 中身の解析、図形を塗る画素、フィルターを足す。
+    pub(crate) fn decode_cost(&self, width: u32, height: u32) -> u64 {
+        let pixels = u64::from(width).saturating_mul(u64::from(height));
+        let out = pixels.saturating_mul(4).min(MAX_IMAGE_ALLOC);
+        let by =
+            f64::from(width) / f64::from(self.size.0) * f64::from(height) / f64::from(self.size.1);
+        let paint = (self.paint_area * by).min(MAX_SVG_PAINT_PIXELS) / 4.0;
+        let filter = (self.filter_area * by).min(MAX_SVG_FILTER_COST);
+        out.saturating_add(self.raster_bytes)
+            .saturating_add((self.data.len() as u64).saturating_mul(16))
+            .saturating_add((paint + filter) as u64)
+            .saturating_add(self.work)
+            .max(MIN_SVG_COST)
+    }
+
+    /// 画素にする。`size` が `None` なら元の大きさ。指定の大きさが画素やフィルターの費用の
+    /// 上限を超えるときは、上限に収まる大きさまで小さくする（呼んだ側が引き伸ばす）。
+    pub(crate) fn render(&self, size: Option<(u32, u32)>) -> Option<Arc<DecodedImage>> {
+        let lookup = |name: &str| {
+            self.book_images
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, bytes)| Arc::clone(bytes))
+        };
+        let book_images = SvgBookImages {
+            images: &lookup,
+            chapter_href: &self.chapter_href,
+        };
+        let turned = Turned::new(self.turned.clone(), false);
+        let document = super::svg_expand::read(&self.data).ok()?;
+        let (tree, ..) = parse_svg(
+            &document,
+            self.fonts.as_ref(),
+            Some(&book_images),
+            self.draw_images,
+            &turned,
+        )?;
+        let intrinsic = self.raster_size();
+        let (mut width, mut height) = size.unwrap_or(intrinsic);
+        let scales = |width: u32, height: u32| {
+            if (width, height) == intrinsic {
+                let scale = intrinsic_scale(self.size);
+                (scale, scale)
+            } else {
+                (width as f32 / self.size.0, height as f32 / self.size.1)
+            }
+        };
+        if (width, height) != intrinsic {
+            let side = f64::from(MAX_IMAGE_DIMENSION);
+            let pixels = f64::from(width.max(1)) * f64::from(height.max(1));
+            let mut shrink = 1.0f64
+                .min(side / f64::from(width.max(1)))
+                .min(side / f64::from(height.max(1)))
+                .min((MAX_IMAGE_ALLOC as f64 / 4.0 / pixels).sqrt());
+            let shrunk = |length: u32, by: f64| (f64::from(length) * by).floor().max(1.0) as u32;
+            loop {
+                let (sx, sy) = scales(shrunk(width, shrink), shrunk(height, shrink));
+                if shrunk(width, shrink) <= intrinsic.0
+                    || svg_render_cost_within_limits(&tree, (sx * sy).sqrt())
+                {
+                    break;
+                }
+                shrink *= 0.8;
+            }
+            (width, height) = (shrunk(width, shrink), shrunk(height, shrink));
+        }
+        let (mut sx, mut sy) = scales(width, height);
+        if !svg_render_cost_within_limits(&tree, (sx * sy).sqrt()) {
+            // 縦横の比を大きく変える大きさで上限を超えるときは、元の大きさで描く。
+            (width, height) = intrinsic;
+            (sx, sy) = scales(width, height);
+            if !svg_render_cost_within_limits(&tree, (sx * sy).sqrt()) {
+                return None;
+            }
+        }
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)?;
+        resvg::render(
+            &tree,
+            resvg::tiny_skia::Transform::from_scale(sx, sy),
+            &mut pixmap.as_mut(),
+        );
+        let mut pixels = DecodedImage::new(width, height, pixmap.take()).ok()?;
+        // resvg は復号できない画像を黙って飛ばすので、こちらで確かめて控える。
+        pixels.left_out = self
+            .broken
+            .get_or_init(|| {
+                broken_images(&tree)
+                    .into_iter()
+                    .map(|id| self.left_out_image(id))
+                    .collect()
+            })
+            .clone();
+        Some(Arc::new(pixels))
+    }
+
+    /// 木の中の画像の指紋から、知らせに使う元の中身の指紋と本の中の名前を引く。
+    fn left_out_image(&self, drawn: ImageId) -> LeftOutImage {
+        let id = self
+            .turned
+            .iter()
+            .find(|(_, png)| ImageId::of_bytes(png) == drawn)
+            .map_or(drawn, |(original, _)| *original);
+        let href = self
+            .book_images
+            .iter()
+            .find(|(_, bytes)| ImageId::of_bytes(bytes) == id)
+            .map(|(name, _)| name.clone());
+        LeftOutImage { id, href }
+    }
+}
+
+#[cfg(feature = "svg")]
+fn picture_key(
+    data: &[u8],
+    book_images: &[(String, Arc<[u8]>)],
+    draw_images: bool,
+    fonts: Option<&SvgFontDb>,
+) -> u64 {
+    let mut key = Vec::new();
+    key.extend_from_slice(&ImageId::of_bytes(data).get().to_le_bytes());
+    for (name, bytes) in book_images {
+        key.extend_from_slice(name.as_bytes());
+        key.extend_from_slice(&ImageId::of_bytes(bytes).get().to_le_bytes());
+    }
+    key.push(u8::from(draw_images));
+    if let Some(fonts) = fonts {
+        key.extend_from_slice(&fonts.print.to_le_bytes());
+    }
+    ImageId::of_bytes(&key).get()
+}
+
+/// 向けて PNG にした画像の控え。`make` は、控えに無い画像を向けるか（組むときだけ）。
+#[cfg(feature = "svg")]
+struct Turned {
+    list: std::sync::Mutex<Vec<(ImageId, Arc<Vec<u8>>)>>,
+    make: bool,
+}
+
+#[cfg(feature = "svg")]
+impl Turned {
+    fn new(list: Vec<(ImageId, Arc<Vec<u8>>)>, make: bool) -> Self {
+        Self {
+            list: std::sync::Mutex::new(list),
+            make,
+        }
+    }
+
+    /// `bytes` を向けた PNG。向きが無ければ `None`。
+    fn png(&self, bytes: &[u8]) -> Option<Arc<Vec<u8>>> {
+        let mut list = self
+            .list
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if list.is_empty() && !self.make {
+            return None;
+        }
+        let id = ImageId::of_bytes(bytes);
+        if let Some((_, png)) = list.iter().find(|(seen, _)| *seen == id) {
+            return Some(Arc::clone(png));
+        }
+        if !self.make {
+            return None;
+        }
+        let png = Arc::new(turned_png(bytes)?);
+        list.push((id, Arc::clone(&png)));
+        Some(png)
+    }
+
+    fn into_list(self) -> Vec<(ImageId, Arc<Vec<u8>>)> {
+        self.list
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// SVG を usvg の木にする。2 つ目の値は、`<image>` が引いて受け取れた画像の数、3 つ目は、
+/// 引けたのに形式かヘッダーが理由で受け取らなかった画像があるか、4 つ目は、受け取らなかった
+/// 画像のうち名前で指されたもの。
 ///
 /// SECURITY: usvg's default image-href resolver treats hrefs as
 /// local file paths and reads them from disk, so a crafted EPUB
@@ -162,30 +614,47 @@ pub(super) fn decode_svg(
 /// never executed/rendered by usvg in the first place.
 #[cfg(feature = "svg")]
 fn parse_svg(
-    bytes: &[u8],
+    document: &resvg::usvg::roxmltree::Document<'_>,
     svg_fonts: Option<&Arc<SvgFontDb>>,
     book_images: Option<&SvgBookImages<'_>>,
     raster: bool,
-) -> Option<(resvg::usvg::Tree, usize)> {
+    turned: &Turned,
+) -> Option<(resvg::usvg::Tree, usize, bool, Vec<String>)> {
     let used = SvgRasterUse::default();
     let image_href = resvg::usvg::ImageHrefResolver {
         resolve_data: Box::new(|_mime, data, _, _| {
-            if !raster || data.len() > MAX_SVG_BYTES {
+            if !raster {
                 return None;
             }
-            used.accept(&data)
+            if data.len() > MAX_SVG_BYTES {
+                used.refuse();
+                return None;
+            }
+            used.accept(&data, turned)
         }),
         resolve_string: Box::new(|href, _, _| {
             if !raster {
                 return None;
             }
-            let source = book_images?;
-            let name = crate::book::resolve_inside_book(source.chapter_href, href)?;
-            used.accept(&(source.images)(&name)?)
+            // 本の外を指すもの、本に無いもの、単独の SVG ファイルから指すものは引かない。
+            let found = book_images.and_then(|source| {
+                let name = crate::book::resolve_inside_book(source.chapter_href, href)?;
+                (source.images)(&name)
+            });
+            let Some(found) = found else {
+                used.refuse();
+                used.name(href);
+                return None;
+            };
+            let kind = used.accept(&found, turned);
+            if kind.is_none() {
+                used.name(href);
+            }
+            kind
         }),
     };
     let empty_db = Arc::new(resvg::usvg::fontdb::Database::new());
-    let db = svg_fonts.cloned().unwrap_or(empty_db);
+    let db = svg_fonts.map_or(empty_db, |fonts| Arc::clone(&fonts.db));
     let font_resolver = resvg::usvg::FontdbResolver::new(move || db);
     let resolvers = resvg::usvg::Resolvers {
         image_href,
@@ -195,8 +664,40 @@ fn parse_svg(
         max_depth: 256,
         ..Default::default()
     };
-    let tree = resvg::usvg::Tree::from_data(bytes, &options, &resolvers).ok()?;
-    Some((tree, used.resolved()))
+    let tree = resvg::usvg::Tree::from_xmltree(document, &options, &resolvers).ok()?;
+    let refused = used.refused.load(std::sync::atomic::Ordering::Relaxed);
+    drop(resolvers);
+    drop(options);
+    let resolved = used.resolved();
+    let names = used
+        .names
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Some((tree, resolved, refused, names))
+}
+
+/// ラスタ画像（JPEG・PNG・GIF・WebP）で、ヘッダーの縦横が上限の内側なら、その形式。
+#[cfg(feature = "svg")]
+fn usable_raster(bytes: &[u8]) -> Option<image::ImageFormat> {
+    let format = image::guess_format(bytes).ok()?;
+    if !matches!(
+        format,
+        image::ImageFormat::Jpeg
+            | image::ImageFormat::Png
+            | image::ImageFormat::Gif
+            | image::ImageFormat::WebP
+    ) {
+        return None;
+    }
+    let (w, h) = image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
+        .into_dimensions()
+        .ok()?;
+    let fits = w != 0
+        && h != 0
+        && w <= MAX_IMAGE_DIMENSION
+        && h <= MAX_IMAGE_DIMENSION
+        && u64::from(w) * u64::from(h) * 4 <= MAX_IMAGE_ALLOC;
+    fits.then_some(format)
 }
 
 /// 1 つの SVG が引いたラスタ画像の数と、写した符号化済みのバイト数。
@@ -205,10 +706,32 @@ fn parse_svg(
 struct SvgRasterUse {
     count: std::sync::atomic::AtomicUsize,
     encoded: std::sync::atomic::AtomicUsize,
+    refused: std::sync::atomic::AtomicBool,
+    names: std::sync::Mutex<Vec<String>>,
 }
 
 #[cfg(feature = "svg")]
 impl SvgRasterUse {
+    fn refuse(&self) {
+        self.refused
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 受け取らなかった画像の名前を控える。長い名前は先頭だけ。
+    fn name(&self, href: &str) {
+        if href.starts_with("data:") {
+            return;
+        }
+        let name: String = href.chars().take(200).collect();
+        let mut names = self
+            .names
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if names.len() < MAX_REFUSED_NAMES && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+
     fn resolved(&self) -> usize {
         self.count
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -219,40 +742,25 @@ impl SvgRasterUse {
     /// usvg に渡す形にする。形式は先頭のバイトで決め（SVG・不明な形式は受けない）、
     /// 縦横はヘッダだけから読むので、画素は作らない。数と写すバイト数にも上限を置く。
     /// 描く費用は、木にした後に `svg_raster_bytes` で数える。
-    fn accept(&self, bytes: &[u8]) -> Option<resvg::usvg::ImageKind> {
+    fn accept(&self, bytes: &[u8], turned: &Turned) -> Option<resvg::usvg::ImageKind> {
         use std::sync::atomic::Ordering::Relaxed;
-        let format = image::guess_format(bytes).ok()?;
-        if !matches!(
-            format,
-            image::ImageFormat::Jpeg
-                | image::ImageFormat::Png
-                | image::ImageFormat::Gif
-                | image::ImageFormat::WebP
-        ) {
+        let Some(format) = usable_raster(bytes) else {
+            self.refuse();
             return None;
-        }
-        let (w, h) = image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
-            .into_dimensions()
-            .ok()?;
-        if w == 0
-            || h == 0
-            || w > MAX_IMAGE_DIMENSION
-            || h > MAX_IMAGE_DIMENSION
-            || u64::from(w) * u64::from(h) * 4 > MAX_IMAGE_ALLOC
-        {
-            return None;
-        }
+        };
         // 数える（同じ画像の繰り返しも 1 つずつ）。超えた分は引かず、先頭の分だけが描かれる。
         if self.count.fetch_add(1, Relaxed) >= MAX_SVG_BOOK_IMAGES {
+            self.refuse();
             return None;
         }
         // usvg は所有する `Vec` を持つので写す。写す量の合計にも上限を置く。
         if self.encoded.fetch_add(bytes.len(), Relaxed) + bytes.len() > MAX_SVG_ENCODED_BYTES {
+            self.refuse();
             return None;
         }
         // usvg は写真の向きの情報を読まないので、向きのあるものは向けた PNG にして渡す。
-        if let Some(turned) = turned_png(bytes) {
-            return Some(resvg::usvg::ImageKind::PNG(Arc::new(turned)));
+        if let Some(png) = turned.png(bytes) {
+            return Some(resvg::usvg::ImageKind::PNG(png));
         }
         let data = Arc::new(bytes.to_vec());
         Some(match format {
@@ -293,10 +801,27 @@ fn svg_raster_bytes(tree: &resvg::usvg::Tree) -> Option<u64> {
 struct SvgRasterWalk {
     bytes: u64,
     visits: usize,
+    /// たどった、見えるラスタ画像（同じ中身は 1 つ）。
+    images: Vec<(ImageId, resvg::usvg::ImageKind)>,
 }
 
 #[cfg(feature = "svg")]
 impl SvgRasterWalk {
+    fn keep(&mut self, kind: &resvg::usvg::ImageKind) {
+        use resvg::usvg::ImageKind;
+        let (ImageKind::JPEG(data)
+        | ImageKind::PNG(data)
+        | ImageKind::GIF(data)
+        | ImageKind::WEBP(data)) = kind
+        else {
+            return;
+        };
+        let id = ImageId::of_bytes(data);
+        if !self.images.iter().any(|(seen, _)| *seen == id) {
+            self.images.push((id, kind.clone()));
+        }
+    }
+
     fn group(&mut self, group: &resvg::usvg::Group, depth: usize) -> Option<()> {
         use resvg::usvg::filtra_types::Primitive;
         self.visits += 1;
@@ -321,6 +846,9 @@ impl SvgRasterWalk {
                 resvg::usvg::Node::Group(g) => self.group(g, depth + 1)?,
                 resvg::usvg::Node::Image(image) => {
                     if !matches!(image.kind(), resvg::usvg::ImageKind::SVG(_)) {
+                        if image.is_visible() {
+                            self.keep(image.kind());
+                        }
                         let size = image.size();
                         self.bytes += (f64::from(size.width()) * f64::from(size.height()) * 4.0)
                             .min(u64::MAX as f64 / 2.0)
@@ -347,47 +875,74 @@ impl SvgRasterWalk {
     }
 }
 
-/// タグの外にある、空白を除いた文字のバイト数（CDATA の中身も数える）。
-fn svg_text_chars(bytes: &[u8]) -> usize {
-    let mut count = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            if bytes[i..].starts_with(b"<![CDATA[") {
-                i += 9;
-                let end = find_subslice(&bytes[i..], b"]]>").map_or(bytes.len(), |p| i + p);
-                count += bytes[i..end]
-                    .iter()
-                    .filter(|b| !b.is_ascii_whitespace())
-                    .count();
-                i = (end + 3).min(bytes.len());
-            } else if bytes[i..].starts_with(b"<!--") {
-                i += 4;
-                i = find_subslice(&bytes[i..], b"-->").map_or(bytes.len(), |p| i + p + 3);
-            } else {
-                i = bytes[i..]
-                    .iter()
-                    .position(|&b| b == b'>')
-                    .map_or(bytes.len(), |p| i + p + 1);
+/// 木の中のラスタ画像のうち、復号できないもの。PNG は resvg と同じ復号器で確かめる。
+#[cfg(feature = "svg")]
+fn broken_images(tree: &resvg::usvg::Tree) -> Vec<ImageId> {
+    use resvg::usvg::ImageKind;
+    let mut walk = SvgRasterWalk::default();
+    // 上限を超えた木は、画像を引かずに組んでいる。
+    let _ = walk.group(tree.root(), 0);
+    walk.images
+        .into_iter()
+        .filter(|(_, kind)| match kind {
+            ImageKind::PNG(data) => resvg::tiny_skia::Pixmap::decode_png(data).is_err(),
+            ImageKind::JPEG(data) | ImageKind::GIF(data) | ImageKind::WEBP(data) => {
+                super::decode_raster(data, image::metadata::Orientation::NoTransforms).is_err()
             }
-        } else {
-            if !bytes[i].is_ascii_whitespace() {
-                count += 1;
-            }
-            i += 1;
-        }
-    }
-    count
+            ImageKind::SVG(_) => false,
+        })
+        .map(|(id, _)| id)
+        .collect()
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+/// 破線の線が作る刻みの数の見積もり。長さは制御点を結んだ長さ。
+#[cfg(feature = "svg")]
+fn path_dashes(path: &resvg::usvg::Path) -> u64 {
+    use resvg::usvg::tiny_skia_path::{PathSegment, Point};
+    let Some(array) = path.stroke().and_then(|stroke| stroke.dasharray()) else {
+        return 0;
+    };
+    let period: f64 = array.iter().map(|&v| f64::from(v)).sum();
+    if period <= 0.0 {
+        return 0;
+    }
+    let distance = |a: Point, b: Point| f64::from(a.x - b.x).hypot(f64::from(a.y - b.y));
+    let (mut start, mut at, mut length) = (Point::zero(), Point::zero(), 0.0);
+    for segment in path.data().segments() {
+        match segment {
+            PathSegment::MoveTo(p) => (start, at) = (p, p),
+            PathSegment::LineTo(p) => {
+                length += distance(at, p);
+                at = p;
+            }
+            PathSegment::QuadTo(a, p) => {
+                length += distance(at, a) + distance(a, p);
+                at = p;
+            }
+            PathSegment::CubicTo(a, b, p) => {
+                length += distance(at, a) + distance(a, b) + distance(b, p);
+                at = p;
+            }
+            PathSegment::Close => {
+                length += distance(at, start);
+                at = start;
+            }
+        }
+    }
+    let dashes = length * (array.len() / 2) as f64 / period;
+    (dashes as u64).min(MAX_PATH_DASHES)
 }
 
 /// `usvg` が木にした SVG を描く費用が上限の内側かを、描く前に見積もる。
 /// 参照の鎖（`clip-path`・`mask`）の深さと、フィルターの費用の合計を調べる。
 #[cfg(feature = "svg")]
 fn svg_render_cost_within_limits(tree: &resvg::usvg::Tree, scale: f32) -> bool {
+    svg_render_cost(tree, scale).is_some()
+}
+
+/// `scale` 倍で描くときの費用。上限を超えるときは `None`。
+#[cfg(feature = "svg")]
+fn svg_render_cost(tree: &resvg::usvg::Tree, scale: f32) -> Option<SvgFilterCost> {
     // 鎖の深さは、繰り返しで数える（木を再帰でたどる前に、深い鎖を断つ）。
     for clip in tree.clip_paths() {
         let mut depth = 1usize;
@@ -395,7 +950,7 @@ fn svg_render_cost_within_limits(tree: &resvg::usvg::Tree, scale: f32) -> bool {
         while let Some(c) = next {
             depth += 1;
             if depth > MAX_SVG_REFERENCE_DEPTH {
-                return false;
+                return None;
             }
             next = c.clip_path();
         }
@@ -406,26 +961,61 @@ fn svg_render_cost_within_limits(tree: &resvg::usvg::Tree, scale: f32) -> bool {
         while let Some(m) = next {
             depth += 1;
             if depth > MAX_SVG_REFERENCE_DEPTH {
-                return false;
+                return None;
             }
             next = m.mask();
         }
     }
     let mut cost = SvgFilterCost {
         scale2: f64::from(scale).powi(2),
-        cost: 0.0,
+        filter: 0.0,
+        paint: 0.0,
+        canvas: (tree.size().width(), tree.size().height()),
         visits: 0,
+        nodes: 0,
+        chars: 0,
+        dashes: 0,
     };
-    svg_filter_cost(tree.root(), &mut cost, 0) && cost.cost <= MAX_SVG_FILTER_COST
+    let within = svg_filter_cost(tree.root(), &mut cost, 0)
+        && cost.filter <= MAX_SVG_FILTER_COST
+        && cost.paint <= MAX_SVG_PAINT_PIXELS
+        && cost.dashes <= MAX_SVG_DASHES
+        && cost.work() <= MAX_SVG_WORK;
+    within.then_some(cost)
 }
 
 #[cfg(feature = "svg")]
 struct SvgFilterCost {
     scale2: f64,
-    cost: f64,
+    filter: f64,
+    /// 図形と重ね合わせの層を塗る画素の合計。
+    paint: f64,
+    canvas: (f32, f32),
     /// たどったグループの数。`clip-path`・`mask` の先は、参照のたびにたどるので、
     /// 枝分かれの多い入れ子で数が増えすぎないよう、上限を置く。
     visits: usize,
+    /// たどった節、字、破線の刻みの数（参照のたびに数える）。
+    nodes: u64,
+    chars: u64,
+    dashes: u64,
+}
+
+#[cfg(feature = "svg")]
+impl SvgFilterCost {
+    /// 描く大きさによらない仕事の重み。
+    fn work(&self) -> u64 {
+        self.nodes
+            .saturating_mul(SVG_NODE_COST)
+            .saturating_add(self.chars.saturating_mul(SVG_CHAR_COST))
+            .saturating_add(self.dashes.saturating_mul(SVG_DASH_COST))
+    }
+
+    /// 絵の中に入る分の面積を足す。
+    fn paint_over(&mut self, rect: resvg::usvg::Rect) {
+        let width = rect.right().min(self.canvas.0) - rect.left().max(0.0);
+        let height = rect.bottom().min(self.canvas.1) - rect.top().max(0.0);
+        self.paint += f64::from(width.max(0.0)) * f64::from(height.max(0.0)) * self.scale2;
+    }
 }
 
 #[cfg(feature = "svg")]
@@ -448,16 +1038,82 @@ fn svg_filter_cost(group: &resvg::usvg::Group, acc: &mut SvgFilterCost, depth: u
                 _ => 1.0,
             })
             .sum();
-        acc.cost += area.min(1.0e8) * weight;
-        if acc.cost > MAX_SVG_FILTER_COST {
+        acc.filter += area.min(1.0e8) * weight;
+        if acc.filter > MAX_SVG_FILTER_COST {
             return false;
         }
     }
     for child in group.children() {
-        if let resvg::usvg::Node::Group(g) = child {
-            if !svg_filter_cost(g, acc, depth + 1) {
-                return false;
+        use resvg::usvg::Node;
+        acc.nodes += 1;
+        match child {
+            Node::Group(g) => {
+                if g.should_isolate() {
+                    if let Some(layer) = g.abs_layer_bounding_box() {
+                        acc.paint_over(layer.to_rect());
+                    }
+                }
+                if !svg_filter_cost(g, acc, depth + 1) {
+                    return false;
+                }
             }
+            Node::Path(path) => {
+                acc.dashes = acc.dashes.saturating_add(path_dashes(path));
+                if acc.dashes > MAX_SVG_DASHES {
+                    return false;
+                }
+                if let Some(rect) = path.abs_stroke_bounding_box() {
+                    acc.paint_over(rect);
+                }
+                for paint in [
+                    path.fill().map(|f| f.paint()),
+                    path.stroke().map(|s| s.paint()),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if !pattern_cost(paint, path.abs_transform(), acc, depth) {
+                        return false;
+                    }
+                }
+            }
+            _ => {
+                if let Node::Text(text) = child {
+                    // resvg は字を図形にして描くので、字の塗りのパターンも升を作る。
+                    let mut groups = vec![text.flattened()];
+                    while let Some(group) = groups.pop() {
+                        for child in group.children() {
+                            match child {
+                                Node::Group(g) => groups.push(g),
+                                Node::Path(path) => {
+                                    for paint in [
+                                        path.fill().map(|f| f.paint()),
+                                        path.stroke().map(|s| s.paint()),
+                                    ]
+                                    .into_iter()
+                                    .flatten()
+                                    {
+                                        if !pattern_cost(paint, text.abs_transform(), acc, depth) {
+                                            return false;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    for chunk in text.chunks() {
+                        acc.chars +=
+                            chunk.text().chars().filter(|c| !c.is_whitespace()).count() as u64;
+                    }
+                }
+                if let Some(rect) = child.abs_bounding_box() {
+                    acc.paint_over(rect);
+                }
+            }
+        }
+        if acc.paint > MAX_SVG_PAINT_PIXELS {
+            return false;
         }
     }
     if let Some(clip) = group.clip_path() {
@@ -471,6 +1127,43 @@ fn svg_filter_cost(group: &resvg::usvg::Group, acc: &mut SvgFilterCost, depth: u
         }
     }
     true
+}
+
+/// `paint` がパターンなら、升の画素と中身の費用を足す。`at` は塗る図形の変換。
+#[cfg(feature = "svg")]
+fn pattern_cost(
+    paint: &resvg::usvg::Paint,
+    at: resvg::usvg::Transform,
+    acc: &mut SvgFilterCost,
+    depth: usize,
+) -> bool {
+    let resvg::usvg::Paint::Pattern(pattern) = paint else {
+        return true;
+    };
+    // 升の大きさは、resvg と同じく、図形とパターンの変換を合わせた倍率で決める。
+    let at = at.pre_concat(pattern.transform());
+    let across = f64::from(at.sx).hypot(f64::from(at.kx));
+    let down = f64::from(at.ky).hypot(f64::from(at.sy));
+    let scale = acc.scale2.sqrt();
+    let rect = pattern.rect();
+    let width = (f64::from(rect.width()) * across * scale).round().max(1.0);
+    let height = (f64::from(rect.height()) * down * scale).round().max(1.0);
+    // 数でない大きさも断る。
+    let cell = width * height;
+    if cell.is_nan() || cell > MAX_SVG_PATTERN_PIXELS {
+        return false;
+    }
+    acc.paint += width * height;
+    if acc.paint > MAX_SVG_PAINT_PIXELS {
+        return false;
+    }
+    // 升の中は、升の大きさまで塗る。
+    let (canvas, scale2) = (acc.canvas, acc.scale2);
+    acc.canvas = (rect.width(), rect.height());
+    acc.scale2 = width / f64::from(rect.width()) * (height / f64::from(rect.height()));
+    let within = svg_filter_cost(pattern.root(), acc, depth + 1);
+    (acc.canvas, acc.scale2) = (canvas, scale2);
+    within
 }
 
 /// True when the bytes look like an SVG containing `<text>`, so
@@ -776,5 +1469,42 @@ pub(super) fn build_svg_font_db(
             }
         }
     }
-    Arc::new(db)
+    let print = font_print(&db);
+    Arc::new(SvgFontDb {
+        db: Arc::new(db),
+        print,
+    })
+}
+
+/// 字体の表を見分ける値。名前が同じでも中身の違う字体（本ごとの部分の字体）は別の値にする。
+#[cfg(feature = "svg")]
+fn font_print(db: &resvg::usvg::fontdb::Database) -> u64 {
+    use resvg::usvg::fontdb::{Family, Source};
+    let mut key = Vec::new();
+    for face in db.faces() {
+        key.extend_from_slice(face.post_script_name.as_bytes());
+        key.extend_from_slice(&face.index.to_le_bytes());
+        match &face.source {
+            Source::Binary(data) => key.extend_from_slice(
+                &ImageId::of_bytes(data.as_ref().as_ref())
+                    .get()
+                    .to_le_bytes(),
+            ),
+            Source::File(path) | Source::SharedFile(path, _) => {
+                key.extend_from_slice(path.as_os_str().as_encoded_bytes());
+            }
+        }
+        key.push(0);
+    }
+    for generic in [
+        Family::Serif,
+        Family::SansSerif,
+        Family::Monospace,
+        Family::Cursive,
+        Family::Fantasy,
+    ] {
+        key.extend_from_slice(db.family_name(&generic).as_bytes());
+        key.push(0);
+    }
+    ImageId::of_bytes(&key).get()
 }

@@ -18,6 +18,7 @@ hayate-kumihan = { workspace = true }
 tiny-skia.workspace = true
 
 [dev-dependencies]
+# tests/images.rs draws SVG images.
 # tests/rtl_fixtures.rs opens the EPUBs that `kumihan/tests/rtl_books` builds (a ZIP, embedded fonts).
 hayate-kumihan = { workspace = true, features = ["epub", "svg"] }
 zip.workspace = true

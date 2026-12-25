@@ -1662,6 +1662,18 @@ pub struct DecodedImage {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) rgba: Vec<u8>,
+    pub(crate) left_out: Vec<LeftOutImage>,
+}
+
+/// An image inside an SVG that could not be decoded, so the pixels of the SVG
+/// lack it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LeftOutImage {
+    /// The [`ImageId`] of the bytes of the image.
+    pub id: ImageId,
+    /// The name of the image in the book; `None` for a `data:` image.
+    pub href: Option<String>,
 }
 
 impl DecodedImage {
@@ -1699,7 +1711,14 @@ impl DecodedImage {
             width,
             height,
             rgba,
+            left_out: Vec::new(),
         })
+    }
+
+    /// The images inside an SVG that could not be decoded, so these pixels
+    /// lack them, each once. Empty for every other image.
+    pub fn images_left_out(&self) -> &[LeftOutImage] {
+        &self.left_out
     }
 
     /// Width in pixels.
@@ -1760,6 +1779,9 @@ struct ImageSource {
     /// 本の中の画像の名前。
     href: Option<Arc<str>>,
     data: ImageData,
+    /// 本の中身でなく、この画像のために作った写しのバイト数（`data:` の URL を展開したもの）。
+    /// SVG が中に持つ写しは数えに含まない。
+    copied: usize,
 }
 
 /// 画素の持ち方。
@@ -1769,6 +1791,8 @@ enum ImageData {
     Encoded(Arc<[u8]>, image::metadata::Orientation),
     /// 作り終えた画素。
     Decoded(Arc<DecodedImage>),
+    /// 検査を通った SVG と、その絵を見分ける値。画素は描くたびに作る。
+    Svg(Box<crate::layout::SvgImage>, ImageId),
 }
 
 impl ImageHandle {
@@ -1824,8 +1848,25 @@ impl ImageHandle {
                 height,
                 href: href.map(Arc::from),
                 data: ImageData::Encoded(bytes, orientation),
+                copied: 0,
             }),
         })
+    }
+
+    /// A handle for an SVG that passed the checks.
+    pub(crate) fn svg(id: ImageId, svg: crate::layout::SvgImage, href: Option<&str>) -> Self {
+        let (width, height) = svg.raster_size();
+        let picture = ImageId(svg.key());
+        Self {
+            inner: Arc::new(ImageSource {
+                id,
+                width,
+                height,
+                href: href.map(Arc::from),
+                data: ImageData::Svg(Box::new(svg), picture),
+                copied: 0,
+            }),
+        }
     }
 
     /// A handle for an image whose pixels are already made.
@@ -1837,12 +1878,40 @@ impl ImageHandle {
                 height: pixels.height,
                 href: href.map(Arc::from),
                 data: ImageData::Decoded(pixels),
+                copied: 0,
             }),
         }
     }
 
-    /// Width of the decoded image in pixels (an SVG is rasterised at its
-    /// intrinsic size, capped at 1600 px on the long side).
+    /// Whether this is an SVG that refers to an image which cannot be drawn.
+    pub(crate) fn lacks_an_image(&self) -> bool {
+        matches!(&self.inner.data, ImageData::Svg(svg, _) if svg.refused_image())
+    }
+
+    /// 字が多すぎて、字を描かない SVG か。
+    pub(crate) fn text_left_out(&self) -> bool {
+        matches!(&self.inner.data, ImageData::Svg(svg, _) if svg.text_left_out())
+    }
+
+    /// 中の画像のうち、描けないと分かり名前で指されたもの。
+    pub(crate) fn refused_names(&self) -> &[String] {
+        match &self.inner.data {
+            ImageData::Svg(svg, _) => svg.refused_names(),
+            _ => &[],
+        }
+    }
+
+    /// 中身の `length` バイトが、本の中身でなく作った写しであることを控える。
+    /// 作ったばかりの handle に呼ぶ。
+    pub(crate) fn mark_copy(mut self, length: usize) -> Self {
+        if let Some(source) = Arc::get_mut(&mut self.inner) {
+            source.copied = length;
+        }
+        self
+    }
+
+    /// Width of the image in pixels (for an SVG, its intrinsic size, capped at
+    /// 1600 px on the long side).
     pub fn width(&self) -> u32 {
         self.inner.width
     }
@@ -1877,6 +1946,7 @@ impl ImageHandle {
             (ImageData::Decoded(a), ImageData::Decoded(b)) => {
                 Arc::ptr_eq(a, b) || (a.width, a.height) == (b.width, b.height) && a.rgba == b.rgba
             }
+            (ImageData::Svg(a, _), ImageData::Svg(b, _)) => a.same_picture(b),
             _ => false,
         }
     }
@@ -1888,11 +1958,75 @@ impl ImageHandle {
         matches!(self.inner.data, ImageData::Decoded(_))
     }
 
+    /// Whether [`decode_at`](ImageHandle::decode_at) draws the image at the size
+    /// asked for (an SVG).
+    pub fn is_scalable(&self) -> bool {
+        matches!(self.inner.data, ImageData::Svg(..))
+    }
+
+    /// The key of a cache of pixels. It is [`id`](ImageHandle::id) except for
+    /// an SVG, whose picture also depends on the images of the book it draws
+    /// and the fonts of its text; an SVG also differs by the size it is drawn
+    /// at, so put that in the key too, and check [`same_image`](ImageHandle::same_image)
+    /// when a key is found. [`id`](ImageHandle::id) is what names the file of
+    /// the book, in a report of an image that could not be drawn.
+    pub fn cache_key(&self) -> ImageId {
+        match &self.inner.data {
+            ImageData::Svg(_, picture) => *picture,
+            _ => self.inner.id,
+        }
+    }
+
+    /// The pixels of a [scalable](ImageHandle::is_scalable) image drawn at
+    /// `width` by `height`. The result can have another size, to be stretched
+    /// to the one asked for: smaller when that size is over the limits on an
+    /// image or on the work of drawing it, and the image's own size when the
+    /// ratio asked for is over them. Read the size of the result. For other
+    /// images the size is ignored: the result is that of
+    /// [`decode`](ImageHandle::decode). A width or height of 0 is an error.
+    ///
+    /// # Errors
+    ///
+    /// As [`decode`](ImageHandle::decode).
+    pub fn decode_at(&self, width: u32, height: u32) -> crate::Result<Arc<DecodedImage>> {
+        self.pixels(Some((width, height)))
+    }
+
+    /// An estimate of the work of [`decode_at`](ImageHandle::decode_at), to
+    /// compare with a budget for one drawing. It is counted in bytes, but it is
+    /// not the memory that is allocated. For
+    /// [`decode`](ImageHandle::decode), ask with
+    /// [`width`](ImageHandle::width) and [`height`](ImageHandle::height).
+    ///
+    /// 0 for an image that [holds its pixels](ImageHandle::holds_pixels). For
+    /// another image that is not [scalable](ImageHandle::is_scalable) it is the
+    /// bytes of its pixels and the size is ignored. For an SVG it adds up the
+    /// pixels of the result, the images it decodes, its parsing, its shapes,
+    /// text and dashed lines and the area its shapes and filters paint.
+    pub fn decode_cost(&self, width: u32, height: u32) -> u64 {
+        match &self.inner.data {
+            ImageData::Svg(svg, _) => svg.decode_cost(width, height),
+            ImageData::Decoded(_) => 0,
+            ImageData::Encoded(..) => {
+                u64::from(self.inner.width) * u64::from(self.inner.height) * 4
+            }
+        }
+    }
+
+    /// The bytes this handle keeps that are not those of a file of the book.
+    pub(crate) fn copied_bytes(&self) -> usize {
+        let inside = match &self.inner.data {
+            ImageData::Svg(svg, _) => svg.copied_bytes(),
+            _ => 0,
+        };
+        self.inner.copied.saturating_add(inside)
+    }
+
     /// The pixels, at the size of the image.
     ///
-    /// A raster image of a book is decoded on every call and the result is not
-    /// kept here: keep it yourself if you draw it more than once, as the
-    /// renderer does. For the other images, cloning the result is cheap.
+    /// An image of a book is decoded (an SVG is drawn) on every call and the
+    /// result is not kept here: keep it yourself if you draw it more than once,
+    /// as the renderer does.
     ///
     /// # Errors
     ///
@@ -1903,17 +2037,23 @@ impl ImageHandle {
     /// damaged), and [`ErrorKind::Panicked`](crate::ErrorKind::Panicked) when
     /// the decoder panicked.
     pub fn decode(&self) -> crate::Result<Arc<DecodedImage>> {
+        self.pixels(None)
+    }
+
+    fn pixels(&self, size: Option<(u32, u32)>) -> crate::Result<Arc<DecodedImage>> {
+        // A decoder that panics on odd input does not take the caller with it.
+        let caught = |make: &dyn Fn() -> crate::Result<Arc<DecodedImage>>| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| {
+                Err(crate::Error::new(
+                    crate::ErrorKind::Panicked,
+                    "the image decoder panicked",
+                ))
+            })
+        };
         match &self.inner.data {
             ImageData::Decoded(pixels) => Ok(Arc::clone(pixels)),
             ImageData::Encoded(bytes, orientation) => {
-                let pixels =
-                    std::panic::catch_unwind(|| crate::layout::decode_raster(bytes, *orientation))
-                        .unwrap_or_else(|_| {
-                            Err(crate::Error::new(
-                                crate::ErrorKind::Panicked,
-                                "the image decoder panicked",
-                            ))
-                        })?;
+                let pixels = caught(&|| crate::layout::decode_raster(bytes, *orientation))?;
                 // The page was laid out with the size in the header.
                 if (pixels.width, pixels.height) != (self.inner.width, self.inner.height) {
                     return Err(crate::Error::new(
@@ -1923,6 +2063,11 @@ impl ImageHandle {
                 }
                 Ok(pixels)
             }
+            ImageData::Svg(svg, _) => caught(&|| {
+                svg.render(size).ok_or_else(|| {
+                    crate::Error::new(crate::ErrorKind::Corrupt, "the SVG cannot be drawn")
+                })
+            }),
         }
     }
 }

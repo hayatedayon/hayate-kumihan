@@ -557,13 +557,18 @@ fn svg_copies_the_one_mincho_of_the_body_on_every_os() {
                 copied.sort();
                 let serif = svg.family_name(&SvgFamily::Serif).to_string();
                 // 家族を書いていない字が、描いた絵に出る。
-                let drawn = super::svg::decode_svg(
-                    "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='60'>\
+                let drawn = super::svg::open_svg(
+                    &std::sync::Arc::from(
+                        "<svg xmlns='http://www.w3.org/2000/svg' width='80' height='60'>\
                      <text x='5' y='45' font-size='40'>猫a</text></svg>"
-                        .as_bytes(),
+                            .as_bytes(),
+                    ),
+                    0,
                     Some(&svg),
                     None,
                 )
+                .ok()
+                .and_then(|svg| svg.render(None))
                 .expect("描ける");
                 assert!(
                     !has_mincho || drawn.rgba.chunks(4).any(|pixel| pixel[3] != 0),
