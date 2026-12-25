@@ -925,6 +925,40 @@ pub struct LayoutSettings {
     /// the cache key, so changing it never reuses pages laid out
     /// under the other value.
     pub non_linear: NonLinear,
+    /// A style sheet of the reader of the book, as CSS, in the user origin of
+    /// the cascade: a declaration without `!important` applies only where the book
+    /// says nothing about the same property, and an `!important` one beats the
+    /// book, its inline styles included. An empty string is the same as `None`.
+    /// Lengths in px are scaled with the font size, as in the book's CSS.
+    ///
+    /// Only style rules and the at-rules around them (`@media`, `@supports`,
+    /// `@layer`, `@scope`, `@container`) are read. `@import`, `@font-face`,
+    /// `@page`, the `page` property and declarations with `url()` (a
+    /// `background` shorthand with an image included) are ignored: load fonts with
+    /// [`Engine::load_user_font_bytes`], and set the page with the fields of
+    /// these settings. A `font-family` may name a family that the book's
+    /// `@font-face` defines. It is not applied to the pages of a fixed layout.
+    /// At most 256 KiB; [`LayoutSettings::validate`] refuses a longer one. Its
+    /// selectors are matched out of the same allowance as the book's, and using it
+    /// up is reported as [`Limit::SelectorMatching`].
+    ///
+    /// The sheet can hide the whole book, with `display: none` for example.
+    ///
+    /// ```
+    /// use hayate_kumihan::LayoutSettings;
+    ///
+    /// let settings = LayoutSettings::default().with_user_css(
+    ///     // Space between paragraphs, without the first-line indent.
+    ///     "p { margin-block: 0.5em !important; text-indent: 0 !important }
+    ///      /* A dark page: drop the backgrounds of the book's boxes. */
+    ///      * { background-color: transparent !important }
+    ///      /* Lines that are not justified, and the colour of links. */
+    ///      p { text-align: start !important }
+    ///      a { color: #8ab4f8 !important }",
+    /// );
+    /// # assert!(settings.validate().is_ok());
+    /// ```
+    pub user_css: Option<std::sync::Arc<str>>,
     /// The language assumed for a book that does not state one.
     ///
     /// A language other than Japanese, Korean and Chinese, such as `en`, makes such a book a Latin
@@ -980,8 +1014,8 @@ pub struct LayoutSettings {
 /// A safety limit on the size of a laid-out chapter.
 ///
 /// Reaching one is reported as [`LayoutWarningKind::LimitReached`]. Most of
-/// them cut the chapter (or a block) short; [`Limit::GlyphAllowance`] does not
-/// leave any text out. Other limits are not reported; see [`LayoutWarning`]
+/// them cut the chapter (or a block) short; [`Limit::GlyphAllowance`] and
+/// [`Limit::SelectorMatching`] do not leave any text out. Other limits are not reported; see [`LayoutWarning`]
 /// for the list.
 ///
 /// New limits may be added in a minor release, so a `match` needs a
@@ -1014,6 +1048,13 @@ pub enum Limit {
     /// only when nothing heavier was left out ([`Limit::DisplayItems`],
     /// [`Limit::Pages`], [`Limit::BlockItems`] come first).
     GlyphAllowance,
+    /// The work allowed for matching CSS selectors in one chapter: 50 million
+    /// steps, counted over the sheets of the book and
+    /// [`LayoutSettings::user_css`] together. Once it is used up, the
+    /// selectors not matched yet count as not matching, so part of the styling
+    /// is missing; no text is left out. The warning is given once for a
+    /// chapter, beside any other limit the chapter reached.
+    SelectorMatching,
 }
 
 /// What a [`LayoutWarning`] is about.
@@ -1024,8 +1065,9 @@ pub enum Limit {
 #[non_exhaustive]
 pub enum LayoutWarningKind {
     /// Part of a chapter was left out at a safety limit, or (for
-    /// [`Limit::GlyphAllowance`]) a font was set aside for some words and no
-    /// text was left out. The [`Limit`] says which one;
+    /// [`Limit::GlyphAllowance`]) a font was set aside for some words, or (for
+    /// [`Limit::SelectorMatching`]) some style rules were not applied, with no
+    /// text left out. The [`Limit`] says which one;
     /// [`LayoutWarning::message`] gives the chapter and the value of the
     /// limit.
     LimitReached(Limit),
@@ -1076,8 +1118,6 @@ pub enum LayoutWarningKind {
 /// - SVG images, which are made into pixels while laying out: 512 MiB of
 ///   pixels for one chapter and 1 GiB for one book. Raster images are decoded
 ///   when they are drawn, by the renderer and within its own budget.
-/// - The matching work of the CSS selectors: 50 million steps for one
-///   chapter.
 /// - One style sheet: it is cut at 4 MiB. Selectors nest to 16 levels and
 ///   elements to 256 levels.
 /// - SVG: the size of an image, the number of elements, the depth of
@@ -1164,6 +1204,7 @@ impl Default for LayoutSettings {
             background_color: None,
             override_css_color: false,
             non_linear: NonLinear::OutOfFlow,
+            user_css: None,
             default_language: None,
             hyphenation: Hyphenation::Auto,
         }
@@ -1179,6 +1220,7 @@ const MAX_PAGE_SIDE: f32 = 16384.0;
 const MIN_FONT_SIZE: f32 = 4.0;
 const MAX_FONT_FAMILY_BYTES: usize = 1024;
 const MAX_LANGUAGE_BYTES: usize = 1024;
+const MAX_USER_CSS_BYTES: usize = 256 * 1024;
 /// 総称ごとの名前の数の上限（複数の OS の字体を 1 つの並びに書ける数）と、名前の長さの上限。
 const MAX_GENERIC_NAMES: usize = 32;
 const MAX_GENERIC_NAME_BYTES: usize = 1024;
@@ -1188,6 +1230,14 @@ fn invalid_setting(field: &'static str, rule: &'static str) -> Error {
 }
 
 impl LayoutSettings {
+    /// These settings with `css` as the reader's style sheet
+    /// ([`LayoutSettings::user_css`]).
+    #[must_use]
+    pub fn with_user_css(mut self, css: impl Into<std::sync::Arc<str>>) -> Self {
+        self.user_css = Some(css.into());
+        self
+    }
+
     /// Checks that every number in the settings can be laid out.
     ///
     /// Every method of [`BookSession`] that takes settings calls this first and
@@ -1198,7 +1248,8 @@ impl LayoutSettings {
     /// [`ErrorKind::InvalidInput`] error, as is a size that is zero or
     /// negative (`page_width`, `page_height`, `font_size`, `ruby_scale`,
     /// `line_pitch`, `max_line_length`), a negative margin, a
-    /// `font_family` or `default_language` longer than 1,024 bytes, and a list
+    /// `font_family` or `default_language` longer than 1,024 bytes, a `user_css`
+    /// longer than 256 KiB, and a list
     /// in `generic_families` with more than 32 names, a name longer than 1,024
     /// bytes, a name with a comma, or a name wrapped in quotes.
     ///
@@ -1254,6 +1305,7 @@ impl LayoutSettings {
             background_color: _,
             override_css_color: _,
             non_linear: _,
+            user_css,
             default_language,
             hyphenation: _,
         } = self;
@@ -1328,6 +1380,12 @@ impl LayoutSettings {
                 "default_language",
                 "must be at most 1,024 bytes long",
             ));
+        }
+        if user_css
+            .as_ref()
+            .is_some_and(|css| css.len() > MAX_USER_CSS_BYTES)
+        {
+            return Err(invalid_setting("user_css", "must be at most 256 KiB long"));
         }
         if let Some(v) = line_pitch {
             positive("line_pitch", *v)?;

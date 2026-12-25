@@ -202,14 +202,15 @@ LayoutControl | struct | {  ..private }
     .new:fn() -> Self
     .cancel_token:fn(self: Self, token: &CancelToken) -> Self
     .on_progress:fn<impl FnMut(Progress) + 'a>(self: Self, report: impl FnMut+?) -> Self
-LayoutSettings | struct [non_exhaustive] | { page_width: f32, page_height: f32, margin: Option<f32>, margin_top: Option<f32>, margin_right: Option<f32>, margin_bottom: Option<f32>, margin_left: Option<f32>, first_page_side: Option<PageSide>, max_line_length: Option<f32>, font_size: f32, font_family: String, generic_families: BTreeMap<GenericFamily, Vec<String>>, line_pitch: Option<f32>, ruby_scale: f32, ruby_visible: bool, letter_spacing: f32, writing_mode: Option<WritingMode>, text_color: Option<Color>, background_color: Option<Color>, override_css_color: bool, non_linear: NonLinear, default_language: Option<String>, hyphenation: Hyphenation }
+LayoutSettings | struct [non_exhaustive] | { page_width: f32, page_height: f32, margin: Option<f32>, margin_top: Option<f32>, margin_right: Option<f32>, margin_bottom: Option<f32>, margin_left: Option<f32>, first_page_side: Option<PageSide>, max_line_length: Option<f32>, font_size: f32, font_family: String, generic_families: BTreeMap<GenericFamily, Vec<String>>, line_pitch: Option<f32>, ruby_scale: f32, ruby_visible: bool, letter_spacing: f32, writing_mode: Option<WritingMode>, text_color: Option<Color>, background_color: Option<Color>, override_css_color: bool, non_linear: NonLinear, user_css: Option<Arc<str>>, default_language: Option<String>, hyphenation: Hyphenation }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
+    .with_user_css:fn<impl Into<std::sync::Arc<str>>>(self: Self, css: impl Into) -> Self
     .validate:fn(self: &Self) -> Result<()>
 LayoutWarning | struct [non_exhaustive] | { kind: LayoutWarningKind, chapter_index: Option<usize>, message: String }
     traits: Clone, Debug, Display, Eq, PartialEq, StructuralPartialEq
 LayoutWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterFailed, ResourceFailed, ImageUnreadable }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
-Limit | enum [non_exhaustive] | { DisplayItems, Pages, BlockItems, GlyphAllowance }
+Limit | enum [non_exhaustive] | { DisplayItems, Pages, BlockItems, GlyphAllowance, SelectorMatching }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 LinkArea | struct | {  ..private }
     traits: Clone, Debug
