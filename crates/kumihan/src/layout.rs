@@ -2887,6 +2887,10 @@ fn paint_box(
                     };
                     (rect, Some(clip))
                 }
+                round_border::Piece::Clipped((rx, ry, rw, rh), points) => {
+                    let rect = Rect::new(rx, ry, rw, rh);
+                    (rect, Some(clip_within(rect, &points)))
+                }
             };
             let (rx, ry) = (x + rect.x, y + rect.y);
             items.push(DisplayItem::Rect(RectPlacement {
@@ -2938,6 +2942,10 @@ fn paint_box(
                     };
                     (rect, Some(clip))
                 }
+                round_border::Piece::Clipped((rx, ry, rw, rh), points) => {
+                    let rect = Rect::new(rx, ry, rw, rh);
+                    (rect, Some(clip_within(rect, &points)))
+                }
             };
             let (rx, ry) = (ox + rect.x, oy + rect.y);
             let mut item =
@@ -2964,15 +2972,27 @@ fn polygon_clip(points: &[(f32, f32)]) -> Option<(Rect, ClipPath)> {
     if !(w > 0.0 && h > 0.0) {
         return None;
     }
+    let rect = Rect::new(x0, y0, w, h);
+    Some((rect, clip_within(rect, points)))
+}
+
+/// `rect` を多角形で切り抜く形。点は `rect` の外にあってよい。
+fn clip_within(rect: Rect, points: &[(f32, f32)]) -> ClipPath {
     let share = |v: f32, len: f32| ClipCoord {
         value: v / len * 100.0,
         percent: true,
     };
-    let corners = points
-        .iter()
-        .map(|&(x, y)| (share(x - x0, w), share(y - y0, h)))
-        .collect();
-    Some((Rect::new(x0, y0, w, h), ClipPath::Polygon(corners)))
+    ClipPath::Polygon(
+        points
+            .iter()
+            .map(|&(x, y)| {
+                (
+                    share(x - rect.x, rect.width),
+                    share(y - rect.y, rect.height),
+                )
+            })
+            .collect(),
+    )
 }
 
 /// 1 本の直線を、線の種類に合わせた片にする。`horizontal` は線の伸びる向き。`colors` は線の
@@ -8397,6 +8417,12 @@ fn push_decorations(page: &mut Page, g: &Glyph, x: f32, y: f32, w: f32, h: f32, 
                 } else {
                     t * 1.5
                 };
+                // 1 字の幅が区切りに足りないと、隣の字とつながって実線になる。
+                let dash = if dash > flow_len - 1.0 {
+                    (flow_len * 2.0 / 3.0).max(1.0)
+                } else {
+                    dash
+                };
                 let mut flow = flow_start;
                 while flow < flow_start + flow_len {
                     let len = dash.min(flow_start + flow_len - flow);
@@ -9417,36 +9443,62 @@ fn border_items(
     h: f32,
     (bw, color, style): LineBorder,
 ) -> impl Iterator<Item = DisplayItem> {
-    // 点線は両端が点で終わるので、角の点は隣り合う 2 辺の両方に出る。1 つにする。
-    let mut dots: std::collections::HashSet<(i32, i32)> = Default::default();
-    // 辺の番号は上・右・下・左の順。
-    [
-        (0, (x, y, w, bw)),
-        (2, (x, y + h - bw, w, bw)),
-        (3, (x, y, bw, h)),
-        (1, (x + w - bw, y, bw, h)),
-    ]
-    .into_iter()
-    .flat_map(move |(side, rect)| {
-        line_parts(
-            rect,
-            side % 2 == 0,
-            bw,
-            style,
-            round_border::shades(style, side, color),
-            side == 1 || side == 2,
-        )
-    })
-    .filter(move |(piece, _)| {
-        style != LineStyle::Dotted
-            || match *piece {
-                round_border::Piece::Rect((x, y, ..)) | round_border::Piece::Dot((x, y, _)) => {
-                    dots.insert(((x * 2.0).round() as i32, (y * 2.0).round() as i32))
-                }
-                round_border::Piece::Polygon(_) => true,
-            }
-    })
-    .filter_map(line_item)
+    // 二重線は、外と内の 2 本の輪にする。
+    let rings = if style == LineStyle::Double && bw >= 3.0 {
+        let line = (bw / 3.0).max(1.0);
+        [
+            Some((0.0, line, LineStyle::Solid)),
+            Some((bw - line, line, LineStyle::Solid)),
+        ]
+    } else {
+        [Some((0.0, bw, style)), None]
+    };
+    rings
+        .into_iter()
+        .flatten()
+        .flat_map(move |(inset, bw, style)| {
+            let (x, y) = (x + inset, y + inset);
+            let (w, h) = (w - inset * 2.0, h - inset * 2.0);
+            // 角の四角は上と下の辺が持つ。点線は両端が点で終わるので、左右の辺も端まで引き、
+            // 同じ位置の角の点を 1 つにする。
+            let dotted = style == LineStyle::Dotted;
+            let (top, tall) = if dotted {
+                (y, h)
+            } else {
+                (y + bw, h - bw * 2.0)
+            };
+            let mut dots: std::collections::HashSet<(i32, i32)> = Default::default();
+            // 辺の番号は上・右・下・左の順。
+            [
+                (0, (x, y, w, bw)),
+                (2, (x, y + h - bw, w, bw)),
+                (3, (x, top, bw, tall)),
+                (1, (x + w - bw, top, bw, tall)),
+            ]
+            .into_iter()
+            .filter(|(_, rect)| rect.2 > 0.0 && rect.3 > 0.0)
+            .flat_map(move |(side, rect)| {
+                line_parts(
+                    rect,
+                    side % 2 == 0,
+                    bw,
+                    style,
+                    round_border::shades(style, side, color),
+                    side == 1 || side == 2,
+                )
+            })
+            .filter(move |(piece, _)| {
+                !dotted
+                    || match *piece {
+                        round_border::Piece::Rect((x, y, ..))
+                        | round_border::Piece::Dot((x, y, _)) => {
+                            dots.insert(((x * 2.0).round() as i32, (y * 2.0).round() as i32))
+                        }
+                        _ => true,
+                    }
+            })
+            .filter_map(line_item)
+        })
 }
 
 /// [`line_parts`] の四角と点の項目。
@@ -9456,7 +9508,7 @@ fn line_item((piece, color): (round_border::Piece, [u8; 4])) -> Option<DisplayIt
             RectPlacement::new(Rect::new(x, y, w, h), color.into())
         }
         round_border::Piece::Dot((x, y, size)) => dot_rect(x, y, size, color),
-        round_border::Piece::Polygon(_) => return None,
+        round_border::Piece::Polygon(_) | round_border::Piece::Clipped(..) => return None,
     };
     Some(DisplayItem::Rect(item))
 }
