@@ -39,6 +39,10 @@ use std::sync::Arc;
 mod bidi;
 #[cfg(test)]
 pub(crate) mod book_language_tests;
+// 組版はまだ箱の木を読まないので、テストのほかでは呼ぶ所が無い。つないだらこの指定は満たされなく
+// なり、警告で知らせる。
+#[cfg_attr(not(test), expect(dead_code, reason = "not wired into the layout yet"))]
+mod boxtree;
 #[cfg(test)]
 mod element_language_tests;
 #[cfg(test)]
