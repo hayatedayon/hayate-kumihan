@@ -20,12 +20,17 @@ pub(super) type ChosenGenerics = [Option<String>; GenericFamily::ALL.len()];
 /// 字体が持つ太さと、可変の字体の `wght` 軸の範囲。
 type BookWeight = (u16, Option<(u16, u16)>);
 
+/// 1 章の数式が、斜めの線と円に使う点の数の上限。
+pub(super) const MAX_CHAPTER_DOTS: usize = 200_000;
+
 pub(super) struct Shaper<'a> {
     pub(super) fs: &'a mut FontSystem,
     /// 字の引き直しで、区間の中の 1 まとまりを整形している間は真。
     nested: bool,
     /// 引き直しの中の整形が取った、立てる字の差。外側の区間が引き直した字形に移して使う。
     nested_shifts: HashMap<(u32, fontdb::ID, u16), UprightDelta>,
+    /// この章の数式が、斜めの線と円にまだ使える点の数。
+    pub(super) math_dots: usize,
     /// 字体の名前（小文字）に当たる、字体の一覧の家族名。無ければ `None`。
     installed: HashMap<String, Option<String>>,
     /// 設定の `font_family`。
@@ -138,6 +143,7 @@ impl<'a> Shaper<'a> {
             fs,
             nested: false,
             nested_shifts: HashMap::new(),
+            math_dots: MAX_CHAPTER_DOTS,
             installed: HashMap::new(),
             body_setting: String::new(),
             generics: ChosenGenerics::default(),
@@ -1644,6 +1650,15 @@ mod upright_mark_tests {
         };
         assert_eq!(advances(false), [10.0, 10.0]);
         assert_eq!(advances(true), [20.0, 10.0]);
+    }
+
+    /// 式を縮めるときは、描く位置のずれも同じ倍率にする。
+    #[test]
+    fn scaling_a_glyph_scales_its_offset() {
+        let mut g = glyph('a', 0, 10.0);
+        g.offset = [-64, 32];
+        g.scale(0.5);
+        assert_eq!((g.font_size, g.advance, g.offset), (10.0, 5.0, [-32, 16]));
     }
 }
 
