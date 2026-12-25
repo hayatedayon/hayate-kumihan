@@ -100,8 +100,7 @@ fn read_zip_reader<R: Read + std::io::Seek>(source: R) -> Result<HashMap<String,
             continue;
         }
         let mut bytes = Vec::new();
-        entry
-            .by_ref()
+        crate::cancel::Stoppable(entry.by_ref())
             .take((MAX_ENTRY_BYTES + 1) as u64)
             .read_to_end(&mut bytes)?;
         if bytes.len() > MAX_ENTRY_BYTES {
@@ -248,6 +247,9 @@ fn docx_body(xml: &str, rels: &HashMap<String, String>) -> String {
     let mut link_href: Option<String> = None;
     let mut table_depth = 0usize;
     loop {
+        if crate::cancel::is_cancelled() {
+            break;
+        }
         match reader.read_event() {
             Ok(quick_xml::events::Event::Start(e)) => match local_name(e.name().as_ref()) {
                 "p" => {
@@ -451,6 +453,9 @@ fn odt_body(xml: &str) -> String {
     let mut stack: Vec<String> = Vec::new();
     let mut in_body = false;
     loop {
+        if crate::cancel::is_cancelled() {
+            break;
+        }
         match reader.read_event() {
             Ok(quick_xml::events::Event::Start(e)) => {
                 let name = local_name(e.name().as_ref()).to_string();
@@ -629,6 +634,9 @@ pub(crate) fn xps_book(files: HashMap<String, Vec<u8>>, path: &Path) -> Result<B
     let mut chapters = Vec::new();
     let mut images = collect_images(&files, "Documents/");
     for (i, name) in page_names.iter().enumerate() {
+        if crate::cancel::is_cancelled() {
+            break;
+        }
         let Some(xml) = xml_text(&files, name) else {
             continue;
         };
@@ -1114,7 +1122,7 @@ fn open_rtf_unguarded(path: &Path) -> Result<Book> {
     if metadata.len() > MAX_FILE_BYTES {
         return Err(Error::limit_exceeded("file size"));
     }
-    rtf_book(&std::fs::read(path)?, path)
+    rtf_book(&crate::cancel::read_file(path)?, path)
 }
 
 /// The book of an RTF document held in memory. `path` only names the book
@@ -1271,7 +1279,11 @@ fn parse_rtf(
         }
         body.push_str("</table>");
     }
+    let mut pace = crate::cancel::Pace::default();
     while i < chars.len() {
+        if pace.stop(i) {
+            break;
+        }
         let c = chars[i];
         match c {
             '{' => {

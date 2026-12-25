@@ -267,6 +267,7 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
             .iter()
             .map(|(idref, linear, _properties)| (idref.as_str(), *linear)),
     ) {
+        crate::cancel::check()?;
         if chapters.len() >= options.chapter_limit() {
             return Err(Error::limit_exceeded("chapter count"));
         }
@@ -309,6 +310,7 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
         let mut joined_cache: HashMap<(Option<String>, Vec<StyleRef>), JoinedChapterCss> =
             HashMap::new();
         for (chapter_index, chapter) in chapters.iter().enumerate() {
+            crate::cancel::check()?;
             let refs = style_refs(&chapter.xhtml, MAX_CHAPTER_STYLE_REFS);
             if refs.is_empty() || chapter_css_bytes >= MAX_TOTAL_CHAPTER_CSS_BYTES {
                 chapter_css.push(None);

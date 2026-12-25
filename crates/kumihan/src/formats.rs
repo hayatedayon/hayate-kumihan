@@ -98,7 +98,7 @@ fn read_capped(path: &Path) -> Result<Vec<u8>> {
     if metadata.len() > MAX_FILE_BYTES {
         return Err(Error::limit_exceeded("file size"));
     }
-    let bytes = std::fs::read(path)?;
+    let bytes = crate::cancel::read_file(path)?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(Error::limit_exceeded("file size"));
     }
@@ -275,8 +275,10 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
 /// an EPUB renamed `.zip` still opens as an EPUB.
 #[allow(unused_variables)] // どの feature も無効だと、どの枝も引数を使わない
 pub(crate) fn open_path(path: &Path, format: Format, options: &OpenOptions) -> Result<Book> {
-    let book = open_path_as(path, format, options)?;
-    within_limits(with_format(book, format), options)
+    crate::cancel::scope(options.cancel_token.as_ref(), || {
+        let book = open_path_as(path, format, options)?;
+        within_limits(with_format(book, format), options)
+    })
 }
 
 /// `book`, when it is within the limits `options` ask for. The readers hold the
@@ -428,8 +430,10 @@ fn open_path_as(path: &Path, format: Format, options: &OpenOptions) -> Result<Bo
 /// This does not catch a panic; the public entry points do.
 #[allow(unused_variables)] // どの feature も無効だと、どの枝も引数を使わない
 pub(crate) fn open_bytes_with(bytes: &[u8], format: Format, options: &OpenOptions) -> Result<Book> {
-    let book = open_bytes_as(bytes, format, options)?;
-    within_limits(with_format(book, format), options)
+    crate::cancel::scope(options.cancel_token.as_ref(), || {
+        let book = open_bytes_as(bytes, format, options)?;
+        within_limits(with_format(book, format), options)
+    })
 }
 
 #[allow(unused_variables)] // どの feature も無効だと、どの枝も引数を使わない

@@ -61,7 +61,7 @@ pub(crate) fn parse_ereader_book(
             2 => crate::mobi::palmdoc_decompress(data, cap),
             _ => {
                 let mut out = Vec::new();
-                flate2::read::ZlibDecoder::new(data)
+                crate::cancel::Stoppable(flate2::read::ZlibDecoder::new(data))
                     .take(cap as u64 + 1)
                     .read_to_end(&mut out)
                     .map_err(|_| Error::unsupported("ereader zlib record"))?;
@@ -257,7 +257,11 @@ pub(crate) fn pml_to_chapters(
     let mut sections: Vec<(usize, String, String)> = vec![(0, String::new(), String::new())];
     let chars: Vec<char> = pml.chars().collect();
     let mut i = 0usize;
+    let mut pace = crate::cancel::Pace::default();
     while i < chars.len() {
+        if pace.stop(i) {
+            break;
+        }
         if chars[i] == '\\' && i + 1 < chars.len() && (chars[i + 1] == 'x' || chars[i + 1] == 'X') {
             let mut j = i + 2;
             let mut level = 0usize;
@@ -301,6 +305,9 @@ pub(crate) fn pml_to_chapters(
     let mut chapters = Vec::new();
     let mut toc = Vec::new();
     for (index, (level, label, body_pml)) in sections.iter().enumerate() {
+        if crate::cancel::is_cancelled() {
+            break;
+        }
         let mut body = String::new();
         if !label.trim().is_empty() {
             body.push_str(&format!("<h1>{}</h1>", escape_html(label.trim())));
@@ -344,7 +351,11 @@ pub(crate) fn pml_plain(pml: &str) -> String {
     let chars: Vec<char> = pml.chars().collect();
     let mut i = 0usize;
     let mut invisible = false;
+    let mut pace = crate::cancel::Pace::default();
     while i < chars.len() {
+        if pace.stop(i) {
+            break;
+        }
         if chars[i] == '\\' && i + 1 < chars.len() {
             if chars[i + 1] == 'v' {
                 invisible = !invisible;
@@ -444,7 +455,11 @@ pub(crate) fn pml_body_html(pml: &str) -> String {
         }
     };
     let mut i = 0usize;
+    let mut pace = crate::cancel::Pace::default();
     while i < chars.len() {
+        if pace.stop(i) {
+            break;
+        }
         let c = chars[i];
         if c == '\\' && i + 1 < chars.len() {
             let tag = chars[i + 1];

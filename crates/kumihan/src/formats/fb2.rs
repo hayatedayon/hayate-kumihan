@@ -95,6 +95,9 @@ fn fb2_book(xml: &str, title_hint: &str) -> Book {
     };
 
     loop {
+        if crate::cancel::is_cancelled() {
+            break;
+        }
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 let name = e.name().as_ref().to_string();
@@ -321,7 +324,9 @@ pub(crate) fn open_fbz_reader<R: Read + std::io::Seek>(source: R, path: &Path) -
         return Err(Error::limit_exceeded("fb2 document size"));
     }
     let mut buf = Vec::new();
-    entry.take(MAX_FILE_BYTES + 1).read_to_end(&mut buf)?;
+    crate::cancel::Stoppable(entry)
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut buf)?;
     if buf.len() as u64 > MAX_FILE_BYTES {
         return Err(Error::limit_exceeded("fb2 document size"));
     }

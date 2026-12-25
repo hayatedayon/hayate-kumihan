@@ -49,6 +49,9 @@ fn markdown_book(markdown: &str, title_hint: &str) -> Book {
         }
     };
     while i < lines.len() {
+        if crate::cancel::is_cancelled() {
+            break;
+        }
         let line = lines[i];
         let trimmed = line.trim();
         if let Some(fence) = trimmed.strip_prefix("```") {

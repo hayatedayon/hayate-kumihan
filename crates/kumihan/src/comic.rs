@@ -372,7 +372,8 @@ pub(crate) fn open_cb7_reader<R: std::io::Read + std::io::Seek>(
     // 辞書（LZMA2）・モデル（PPMd）の確保量を、ヘッダーが申告した値のまま
     // 受けると 4 GiB ほどを確保しようとする。上限を渡して、確保の前に断る。
     let mut reader = sevenz_rust2::ArchiveReader::new_with_memory_limit(
-        source,
+        // 項目の一覧を読む所と、読まずに飛ばす項目の展開も止められるように。
+        crate::cancel::Stoppable(source),
         sevenz_rust2::Password::empty(),
         MAX_CB7_DECODER_MEMORY_KIB,
     )
@@ -386,6 +387,9 @@ pub(crate) fn open_cb7_reader<R: std::io::Read + std::io::Seek>(
     let mut count = 0usize;
     let mut failure: Option<Error> = None;
     let result = reader.for_each_entries(|entry, data| {
+        if crate::cancel::is_cancelled() {
+            return Ok(false);
+        }
         count += 1;
         if count > MAX_ZIP_ENTRIES {
             failure = Some(Error::limit_exceeded("cb7 entry count"));
@@ -411,7 +415,8 @@ pub(crate) fn open_cb7_reader<R: std::io::Read + std::io::Seek>(
             MAX_TOTAL_IMAGE_BYTES.saturating_sub(total)
         };
         let mut bytes = Vec::new();
-        std::io::Read::take(&mut *data, cap as u64 + 1).read_to_end(&mut bytes)?;
+        std::io::Read::take(crate::cancel::Stoppable(&mut *data), cap as u64 + 1)
+            .read_to_end(&mut bytes)?;
         if bytes.len() > cap {
             failure = Some(Error::limit_exceeded("cb7 entry bytes"));
             return Ok(false);
@@ -454,7 +459,7 @@ pub(crate) fn open_cbt_unguarded(path: &Path) -> Result<Book> {
     if meta.len() > MAX_CBT_FILE_BYTES {
         return Err(Error::limit_exceeded("cbt file size"));
     }
-    let bytes = std::fs::read(path)?;
+    let bytes = crate::cancel::read_file(path)?;
     if bytes.len() as u64 > MAX_CBT_FILE_BYTES {
         return Err(Error::limit_exceeded("cbt file size"));
     }
@@ -471,7 +476,7 @@ pub(crate) fn parse_cbt_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book
     let owned;
     let data: &[u8] = if bytes.starts_with(&[0x1f, 0x8b]) {
         let mut expanded = Vec::new();
-        flate2::read::GzDecoder::new(bytes)
+        crate::cancel::Stoppable(flate2::read::GzDecoder::new(bytes))
             .take(MAX_TAR_BYTES as u64 + 1)
             .read_to_end(&mut expanded)
             .map_err(|_| Error::unsupported("cbt gzip stream"))?;
@@ -490,6 +495,7 @@ pub(crate) fn parse_cbt_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book
     let mut long_name: Option<String> = None;
     let mut pos = 0usize;
     while pos + 512 <= data.len() {
+        crate::cancel::check()?;
         let header = &data[pos..pos + 512];
         if header.iter().all(|b| *b == 0) {
             break;

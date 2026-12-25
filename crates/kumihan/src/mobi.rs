@@ -551,6 +551,7 @@ fn section_text(db: &PalmDb, base: usize, header: &Header) -> Result<Vec<u8>> {
     // 確保は本文の長さまでにして、FDST が大きい値を言っても、先に大きく確保しない。
     let mut out: Vec<u8> = Vec::with_capacity(header.text_length.min(MAX_TEXT_BYTES));
     for i in 1..=header.record_count {
+        crate::cancel::check()?;
         let raw = db
             .record(base + i)
             .ok_or(Error::missing("mobi text record"))?;
@@ -665,6 +666,7 @@ fn parse_indx(db: &PalmDb, primary: usize) -> Result<(Vec<IndxEntry>, Vec<Vec<u8
     }
     let mut entries = Vec::with_capacity(total_entries.min(MAX_INDX_ENTRIES));
     for r in 0..data_records {
+        crate::cancel::check()?;
         let record = db
             .record(primary + 1 + r)
             .ok_or(Error::missing("INDX data record"))?;
@@ -798,7 +800,7 @@ fn decode_font_record(record: &[u8]) -> Option<Vec<u8>> {
     let font = if flags & 0x1 != 0 {
         use std::io::Read;
         let mut out = Vec::with_capacity(decoded_size.min(MAX_FONT_BYTES));
-        flate2::read::ZlibDecoder::new(&data[..])
+        crate::cancel::Stoppable(flate2::read::ZlibDecoder::new(&data[..]))
             .take((MAX_FONT_BYTES + 1) as u64)
             .read_to_end(&mut out)
             .ok()?;
@@ -1441,7 +1443,7 @@ fn open_mobi_unguarded(path: &Path) -> Result<Book> {
     if metadata.len() > MAX_FILE_BYTES {
         return Err(Error::limit_exceeded("mobi file size"));
     }
-    let bytes = std::fs::read(path)?;
+    let bytes = crate::cancel::read_file(path)?;
     let hint = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -1563,6 +1565,7 @@ fn build_mobi6(
     };
     let no_fragment = |_: usize| -> Option<usize> { None };
     for (i, &start) in starts.iter().enumerate() {
+        crate::cancel::check()?;
         let end = starts.get(i + 1).copied().unwrap_or(html.len());
         let part = &html[start..end];
         if part.trim().is_empty() && starts.len() > 1 {
@@ -1671,6 +1674,7 @@ fn build_kf8(
         skeleton_starts.push(0);
     } else {
         for (skel_index, entry) in skeletons.iter().enumerate().take(MAX_CHAPTERS) {
+            crate::cancel::check()?;
             let geom = entry.tag(6).unwrap_or(&[]);
             let start = geom.first().copied().unwrap_or(0) as usize;
             let length = geom.get(1).copied().unwrap_or(0) as usize;

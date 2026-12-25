@@ -417,6 +417,19 @@ pub struct OpenOptions {
     /// still named in the facts, with its media type but without its bytes and
     /// size, and 0 reads the bytes of no cover.
     pub max_cover_bytes: Option<u64>,
+    /// Stops the opening when it is cancelled from another thread: the call
+    /// then returns [`ErrorKind::Cancelled`](crate::ErrorKind::Cancelled)
+    /// instead of a book or its facts.
+    ///
+    /// The token is looked at as the book is read: at least once for every
+    /// 64 KiB read of a file or of an archive entry, and between the records,
+    /// entries, chapters and pages that the format is made of, and between the
+    /// lines of a text. Some steps are not stopped part way, so a cancellation
+    /// takes effect after them: the reading of the object structure of a PDF,
+    /// and a single pass over one document, such as the decoding of its
+    /// characters or the cleaning of the HTML of a file or of a page of a web
+    /// archive. The size limit of each format bounds how long these take.
+    pub cancel_token: Option<crate::CancelToken>,
 }
 
 /// The limit a caller asked for, when it is lower than the fixed one.
@@ -501,6 +514,13 @@ impl OpenOptions {
     #[must_use]
     pub fn with_max_cover_bytes(mut self, bytes: Option<u64>) -> Self {
         self.max_cover_bytes = bytes;
+        self
+    }
+
+    /// Set [`cancel_token`](OpenOptions::cancel_token).
+    #[must_use]
+    pub fn with_cancel_token(mut self, token: Option<crate::CancelToken>) -> Self {
+        self.cancel_token = token;
         self
     }
 
@@ -1277,7 +1297,9 @@ pub(crate) fn read_entry<R: Read + Seek>(
         return Err(Error::limit_exceeded("entry size"));
     }
     let mut buf = String::new();
-    file.take(MAX_ENTRY_BYTES + 1).read_to_string(&mut buf)?;
+    crate::cancel::Stoppable(file)
+        .take(MAX_ENTRY_BYTES + 1)
+        .read_to_string(&mut buf)?;
     if buf.len() as u64 > MAX_ENTRY_BYTES {
         return Err(Error::limit_exceeded("entry size"));
     }
@@ -1295,7 +1317,8 @@ pub(crate) fn read_resource<R: Read + Seek>(
         return None;
     }
     let mut buf = Vec::new();
-    file.take(MAX_RESOURCE_BYTES + 1)
+    crate::cancel::Stoppable(file)
+        .take(MAX_RESOURCE_BYTES + 1)
         .read_to_end(&mut buf)
         .ok()?;
     if buf.len() as u64 > MAX_RESOURCE_BYTES {

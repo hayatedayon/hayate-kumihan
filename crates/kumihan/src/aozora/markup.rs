@@ -418,6 +418,9 @@ fn convert_inner(
     let mut previous = Previous::default();
 
     for (source_line, line) in lines.iter().enumerate() {
+        if crate::cancel::is_cancelled() {
+            break;
+        }
         // 行に 1 つだけある指示は、その周りの行についてのもの
         if let Some(note) =
             whole_line_note(line).filter(|note| images.is_none() || illustration(note).is_none())

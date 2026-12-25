@@ -219,7 +219,7 @@ Metadata | struct [non_exhaustive] | { creators: Vec<String>, creator_details: V
 NonLinear | enum | { OutOfFlow, InFlow }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     .includes:fn(self: Self, chapter: &Chapter) -> bool
-OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<(f32, f32)>, max_text_bytes: Option<u64>, max_total_image_bytes: Option<u64>, max_chapters: Option<usize>, max_total_chapter_bytes: Option<u64>, max_total_font_bytes: Option<u64>, max_cover_bytes: Option<u64> }
+OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<(f32, f32)>, max_text_bytes: Option<u64>, max_total_image_bytes: Option<u64>, max_chapters: Option<usize>, max_total_chapter_bytes: Option<u64>, max_total_font_bytes: Option<u64>, max_cover_bytes: Option<u64>, cancel_token: Option<CancelToken> }
     traits: Clone, Debug, Default
     .with_rendition_index:fn(self: Self, index: Option<usize>) -> Self
     .with_prefer_layout:fn(self: Self, layout: Option<String>) -> Self
@@ -232,6 +232,7 @@ OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer
     .with_max_total_chapter_bytes:fn(self: Self, bytes: Option<u64>) -> Self
     .with_max_total_font_bytes:fn(self: Self, bytes: Option<u64>) -> Self
     .with_max_cover_bytes:fn(self: Self, bytes: Option<u64>) -> Self
+    .with_cancel_token:fn(self: Self, token: Option<CancelToken>) -> Self
     .open_info:fn<impl AsRef<Path>>(self: &Self, path: impl AsRef) -> Result<BookInfo>
     .open_info_reader:fn<R>(self: &Self, reader: R, format: Format) -> Result<BookInfo>
     .open:fn<impl AsRef<Path>>(self: &Self, path: impl AsRef) -> Result<Book>
@@ -369,7 +370,7 @@ book::Metadata | struct [non_exhaustive] | { creators: Vec<String>, creator_deta
 book::NonLinear | enum | { OutOfFlow, InFlow }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     .includes:fn(self: Self, chapter: &Chapter) -> bool
-book::OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<(f32, f32)>, max_text_bytes: Option<u64>, max_total_image_bytes: Option<u64>, max_chapters: Option<usize>, max_total_chapter_bytes: Option<u64>, max_total_font_bytes: Option<u64>, max_cover_bytes: Option<u64> }
+book::OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<(f32, f32)>, max_text_bytes: Option<u64>, max_total_image_bytes: Option<u64>, max_chapters: Option<usize>, max_total_chapter_bytes: Option<u64>, max_total_font_bytes: Option<u64>, max_cover_bytes: Option<u64>, cancel_token: Option<CancelToken> }
     traits: Clone, Debug, Default
     .with_rendition_index:fn(self: Self, index: Option<usize>) -> Self
     .with_prefer_layout:fn(self: Self, layout: Option<String>) -> Self
@@ -382,6 +383,7 @@ book::OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, 
     .with_max_total_chapter_bytes:fn(self: Self, bytes: Option<u64>) -> Self
     .with_max_total_font_bytes:fn(self: Self, bytes: Option<u64>) -> Self
     .with_max_cover_bytes:fn(self: Self, bytes: Option<u64>) -> Self
+    .with_cancel_token:fn(self: Self, token: Option<CancelToken>) -> Self
     .open_info:fn<impl AsRef<Path>>(self: &Self, path: impl AsRef) -> Result<BookInfo>
     .open_info_reader:fn<R>(self: &Self, reader: R, format: Format) -> Result<BookInfo>
     .open:fn<impl AsRef<Path>>(self: &Self, path: impl AsRef) -> Result<Book>

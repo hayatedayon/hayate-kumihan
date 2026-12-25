@@ -521,6 +521,7 @@ impl<R: Read + Seek> Source for FileSource<R> {
         self.len
     }
     fn read(&self, start: usize, end: usize) -> Result<Cow<'_, [u8]>> {
+        crate::cancel::check()?;
         if start > end || end > self.len {
             return Err(Error::missing("kfx byte range"));
         }
@@ -759,6 +760,7 @@ fn parse_container(source: &dyn Source) -> Result<Container<'_>> {
     } = parse_index(source, false)?;
     let mut entities = Vec::with_capacity(rows.len());
     for (id, typ, start, end) in rows {
+        crate::cancel::check()?;
         // 生のメディア（画像）は、ファイルから開くときは先頭の封筒だけを読み、中身は範囲で覚える。
         let lazy = source.lazy_media() && typ == T_BC_RAW_MEDIA;
         let peek = if lazy { ENVELOPE_PEEK } else { usize::MAX };
@@ -1126,6 +1128,7 @@ fn merge_containers(
             assigned: &mut assigned,
         };
         for entity in container.entities {
+            crate::cancel::check()?;
             // Raw media is recognised by the shared type ID;
             // a local ID that merely equals it numerically
             // (declared shared table ending below it) is a
@@ -1274,7 +1277,7 @@ fn open_kfx_unguarded(path: &Path) -> Result<Book> {
         file.seek(std::io::SeekFrom::Start(0))?;
         let mut bytes = Vec::with_capacity(file_len as usize);
         // 読んでいる最中に伸びるファイルでも、上限を超えて読まない。
-        file.by_ref()
+        crate::cancel::Stoppable(file.by_ref())
             .take(MAX_FILE_BYTES + 1)
             .read_to_end(&mut bytes)?;
         return parse_kfx_book(&bytes);
@@ -1381,8 +1384,7 @@ fn extract_kfx_zip(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
             return Err(Error::limit_exceeded("kfx-zip entry size"));
         }
         let mut data = Vec::new();
-        entry
-            .by_ref()
+        crate::cancel::Stoppable(entry.by_ref())
             .take(MAX_FILE_BYTES + 1)
             .read_to_end(&mut data)?;
         if data.len() as u64 > MAX_FILE_BYTES {
@@ -2226,6 +2228,7 @@ fn build_book(
     // reading order, for the fixed-layout pages.
     let mut shown_images: Vec<(usize, String)> = Vec::new();
     for (chapter_index, (storyline, file)) in plan.iter().enumerate() {
+        crate::cancel::check()?;
         let mut body = String::new();
         let mut render = ChapterRender {
             contents: &contents,
@@ -5946,5 +5949,15 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_kfx_book_is_stopped() {
+        let bytes = fixture(false);
+        crate::open_cancel_tests::looks("Kfx", |options| {
+            options
+                .open_bytes(&bytes, crate::formats::Format::Kfx)
+                .map(|_| ())
+        });
     }
 }
