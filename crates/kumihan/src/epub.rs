@@ -227,7 +227,7 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
             }
             if let Some(mut buf) = read_resource(&mut zip, &full) {
                 total_font_bytes += buf.len();
-                if total_font_bytes > MAX_TOTAL_FONT_BYTES {
+                if total_font_bytes > options.font_byte_limit() {
                     return Err(Error::limit_exceeded("total font size"));
                 }
                 if let (Some(algo), Some(uid)) = (obfuscated.get(&full), unique_id.as_deref()) {
@@ -250,7 +250,7 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
             }
             if let Some(buf) = read_resource(&mut zip, &full) {
                 total_image_bytes += buf.len();
-                if total_image_bytes > MAX_TOTAL_IMAGE_BYTES {
+                if total_image_bytes > options.image_byte_limit() {
                     return Err(Error::limit_exceeded("total image size"));
                 }
                 images.insert(full, buf);
@@ -267,12 +267,12 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
             .iter()
             .map(|(idref, linear, _properties)| (idref.as_str(), *linear)),
     ) {
-        if chapters.len() >= MAX_CHAPTERS {
+        if chapters.len() >= options.chapter_limit() {
             return Err(Error::limit_exceeded("chapter count"));
         }
         if let Ok(xhtml) = read_entry(&mut zip, &entry.href) {
             total_chapter_bytes += xhtml.len();
-            if total_chapter_bytes > MAX_TOTAL_CHAPTER_BYTES {
+            if total_chapter_bytes > options.chapter_byte_limit() {
                 return Err(Error::limit_exceeded("total chapter size"));
             }
             let semantic_types = scan_epub_types(&xhtml);

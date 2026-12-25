@@ -201,6 +201,7 @@ mod mobi {
 #[cfg(all(feature = "epub", feature = "comic"))]
 mod zips {
     use super::*;
+    use crate::OpenOptions;
 
     const CONTAINER: &str = r#"<?xml version="1.0"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
@@ -246,7 +247,11 @@ mod zips {
 
     /// An EPUB with a 3 by 4 cover, vertical by its stylesheet, plus `extra`.
     fn epub(spine_attributes: &str, extra: &[(&str, &[u8])]) -> Vec<u8> {
-        let opf = opf(spine_attributes);
+        epub_with(&opf(spine_attributes), extra)
+    }
+
+    /// [`epub`] with the given package document.
+    fn epub_with(opf: &str, extra: &[(&str, &[u8])]) -> Vec<u8> {
         let cover = png(3, 4);
         let page = "<html><body><p>本文</p></body></html>".as_bytes();
         let mut entries: Vec<(&str, &[u8])> = vec![
@@ -259,6 +264,89 @@ mod zips {
         ];
         entries.extend_from_slice(extra);
         zip_bytes(&entries)
+    }
+
+    fn over<T: std::fmt::Debug>(result: crate::book::Result<T>, what: &str) {
+        assert_eq!(
+            result.expect_err(what).kind(),
+            ErrorKind::LimitExceeded,
+            "{what}"
+        );
+    }
+
+    /// The options that ask for at most `limit` of one thing a book holds.
+    fn limited(limit: u64) -> [(&'static str, OpenOptions); 4] {
+        let options = OpenOptions::default;
+        [
+            (
+                "chapters",
+                options().with_max_chapters(Some(limit as usize)),
+            ),
+            (
+                "chapter bytes",
+                options().with_max_total_chapter_bytes(Some(limit)),
+            ),
+            (
+                "image bytes",
+                options().with_max_total_image_bytes(Some(limit)),
+            ),
+            (
+                "font bytes",
+                options().with_max_total_font_bytes(Some(limit)),
+            ),
+        ]
+    }
+
+    #[test]
+    fn each_limit_refuses_an_epub_over_it() {
+        let opf = opf("").replace(
+            "</manifest>",
+            r#"<item id="f" href="f.ttf" media-type="font/ttf"/></manifest>"#,
+        );
+        let bytes = epub_with(&opf, &[("OEBPS/f.ttf", &[0u8; 100])]);
+        for (what, options) in limited(1) {
+            over(options.open_bytes(&bytes, Format::Epub), what);
+        }
+        for (what, options) in limited(u64::MAX) {
+            let book = options.open_bytes(&bytes, Format::Epub).expect(what);
+            assert_eq!(book.chapters.len(), 2, "{what}");
+        }
+    }
+
+    #[test]
+    fn limits_refuse_the_other_formats_too() {
+        let comic = zip_bytes(&[("1.png", &png(1, 1)), ("2.png", &png(1, 1))]);
+        let html = "<html><body><h1>一</h1><p>本文</p></body></html>".as_bytes();
+        let [chapters, chapter_bytes, image_bytes, _] = limited(1);
+        for (what, options) in [chapters.clone(), image_bytes] {
+            over(options.open_bytes(&comic, Format::Cbz), what);
+        }
+        // HTML needs its feature; an EPUB, above, holds this limit without it.
+        if cfg!(feature = "web") {
+            over(chapter_bytes.1.open_bytes(html, Format::Html), "html");
+        }
+        over(
+            chapters
+                .1
+                .open_info_reader(Cursor::new(&comic), Format::Cbz),
+            "comic facts",
+        );
+        let two = OpenOptions::default().with_max_chapters(Some(2));
+        assert!(two.open_bytes(&comic, Format::Cbz).is_ok());
+    }
+
+    #[test]
+    fn the_options_reach_the_facts_read_without_opening() {
+        let bytes = epub("", &[]);
+        let one = OpenOptions::default().with_max_chapters(Some(1));
+        over(
+            one.open_info_reader(Cursor::new(&bytes), Format::Epub),
+            "chapter count",
+        );
+        let second = OpenOptions::default().with_rendition_index(Some(1));
+        assert!(second
+            .open_info_reader(Cursor::new(&bytes), Format::Epub)
+            .is_err());
     }
 
     fn info_of(bytes: &[u8], format: Format) -> BookInfo {
@@ -476,16 +564,19 @@ mod zips {
         let bytes = epub("", &[]);
         let size = png(3, 4).len() as u64;
         for (limit, read) in [(0, false), (size - 1, false), (size, true)] {
-            let limits = Limits {
-                max_cover_bytes: limit,
-            };
-            let info = info_of_reader(Cursor::new(&bytes), Format::Epub, limits).unwrap();
+            let options = OpenOptions::default().with_max_cover_bytes(Some(limit));
+            let info = options
+                .open_info_reader(Cursor::new(&bytes), Format::Epub)
+                .unwrap();
             let cover = info.cover().unwrap();
             assert_eq!(cover.href(), "OEBPS/cover.png");
             assert_eq!(cover.bytes().is_some(), read, "{limit}");
             assert_eq!(cover.width().is_some(), read, "{limit}");
             let book = open_bytes(&bytes, Format::Epub).unwrap();
-            assert_eq!(BookInfo::of_book_with(&book, limits).cover(), Some(cover));
+            assert_eq!(
+                BookInfo::of_book_with(&book, Limits::of(&options)).cover(),
+                Some(cover)
+            );
         }
     }
 

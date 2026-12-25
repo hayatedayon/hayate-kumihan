@@ -275,7 +275,45 @@ fn open_with_options_unguarded(path: &Path, options: &OpenOptions) -> Result<Boo
 /// an EPUB renamed `.zip` still opens as an EPUB.
 #[allow(unused_variables)] // どの feature も無効だと、どの枝も引数を使わない
 pub(crate) fn open_path(path: &Path, format: Format, options: &OpenOptions) -> Result<Book> {
-    open_path_as(path, format, options).map(|book| with_format(book, format))
+    let book = open_path_as(path, format, options)?;
+    within_limits(with_format(book, format), options)
+}
+
+/// `book`, when it is within the limits `options` ask for. The readers hold the
+/// fixed limits, and some stop early at the asked ones; this holds every format
+/// to what was asked.
+fn within_limits(book: Book, options: &OpenOptions) -> Result<Book> {
+    let comic = matches!(book.format, Some(Format::Cbz | Format::Cb7 | Format::Cbt));
+    let chapters = if comic {
+        book.fixed_layout_pages.len()
+    } else {
+        book.chapters.len()
+    };
+    if options.max_chapters.is_some_and(|max| chapters > max) {
+        return Err(Error::limit_exceeded("chapter count"));
+    }
+    let over = |max: Option<u64>, lens: &mut dyn Iterator<Item = usize>| {
+        max.is_some_and(|max| lens.map(|len| len as u64).sum::<u64>() > max)
+    };
+    if over(
+        options.max_total_chapter_bytes,
+        &mut book.chapters.iter().map(|chapter| chapter.xhtml.len()),
+    ) {
+        return Err(Error::limit_exceeded("total chapter size"));
+    }
+    if over(
+        options.max_total_image_bytes,
+        &mut book.images.values().map(|bytes| bytes.len()),
+    ) {
+        return Err(Error::limit_exceeded("total image size"));
+    }
+    if over(
+        options.max_total_font_bytes,
+        &mut book.fonts.values().map(|bytes| bytes.len()),
+    ) {
+        return Err(Error::limit_exceeded("total font size"));
+    }
+    Ok(book)
 }
 
 /// `book` with `format`, unless its reader has already said what it was (a
@@ -303,7 +341,9 @@ fn open_path_as(path: &Path, format: Format, options: &OpenOptions) -> Result<Bo
                 ArchiveKind::Epub => crate::epub::open_epub_path(path, options),
                 #[cfg(not(feature = "epub"))]
                 ArchiveKind::Epub => Err(stub::disabled!("epub")),
-                ArchiveKind::Zip(kind) => open_zip_kind(path, zip, kind),
+                ArchiveKind::Zip(kind) => {
+                    open_zip_kind(path, zip, kind, options.image_byte_limit())
+                }
             }
         }
         #[cfg(feature = "aozora")]
@@ -341,7 +381,7 @@ fn open_path_as(path: &Path, format: Format, options: &OpenOptions) -> Result<Bo
         #[cfg(not(feature = "pdf"))]
         Format::Pdf => Err(stub::disabled!("pdf")),
         #[cfg(feature = "comic")]
-        Format::Cbz => crate::comic::open_cbz(path),
+        Format::Cbz => crate::comic::open_cbz(path, options.image_byte_limit()),
         #[cfg(feature = "comic")]
         Format::Cb7 => crate::comic::open_cb7(path),
         #[cfg(feature = "comic")]
@@ -388,7 +428,8 @@ fn open_path_as(path: &Path, format: Format, options: &OpenOptions) -> Result<Bo
 /// This does not catch a panic; the public entry points do.
 #[allow(unused_variables)] // どの feature も無効だと、どの枝も引数を使わない
 pub(crate) fn open_bytes_with(bytes: &[u8], format: Format, options: &OpenOptions) -> Result<Book> {
-    open_bytes_as(bytes, format, options).map(|book| with_format(book, format))
+    let book = open_bytes_as(bytes, format, options)?;
+    within_limits(with_format(book, format), options)
 }
 
 #[allow(unused_variables)] // どの feature も無効だと、どの枝も引数を使わない
@@ -464,7 +505,11 @@ fn open_bytes_as(bytes: &[u8], format: Format, options: &OpenOptions) -> Result<
         #[cfg(not(feature = "pdf"))]
         Format::Pdf => Err(stub::disabled!("pdf")),
         #[cfg(feature = "comic")]
-        Format::Cbz => crate::comic::open_cbz_reader(std::io::Cursor::new(bytes), no_title),
+        Format::Cbz => crate::comic::open_cbz_reader(
+            std::io::Cursor::new(bytes),
+            no_title,
+            options.image_byte_limit(),
+        ),
         #[cfg(feature = "comic")]
         Format::Cb7 => crate::comic::open_cb7_reader(std::io::Cursor::new(bytes), no_title),
         #[cfg(feature = "comic")]

@@ -15,7 +15,11 @@ use crate::package::{
 use crate::Protection;
 use crate::WritingMode;
 
-pub(super) fn read<R: Read + Seek>(source: R, limits: Limits) -> Result<BookInfo> {
+pub(super) fn read<R: Read + Seek>(
+    source: R,
+    limits: Limits,
+    options: &OpenOptions,
+) -> Result<BookInfo> {
     let mut zip = zip::ZipArchive::new(source).map_err(Error::zip)?;
     if zip.len() > MAX_ZIP_ENTRIES {
         return Err(Error::limit_exceeded("zip entry count"));
@@ -25,7 +29,7 @@ pub(super) fn read<R: Read + Seek>(source: R, limits: Limits) -> Result<BookInfo
         opf_path,
         opf,
         ..
-    } = locate_package(&mut zip, &OpenOptions::default())?;
+    } = locate_package(&mut zip, options)?;
     let Package {
         title,
         mut metadata,

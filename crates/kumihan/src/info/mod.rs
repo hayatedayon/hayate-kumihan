@@ -25,7 +25,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::book::{Book, Cover, Metadata, PageProgressionDirection, PublicationRendition};
-use crate::book::{Error, Result};
+use crate::book::{Error, OpenOptions, Result};
 use crate::formats::{Format, NO_TITLE};
 use crate::image::{image_dimensions, svg_dimensions};
 use crate::WritingMode;
@@ -205,6 +205,28 @@ struct Limits {
     max_cover_bytes: u64,
 }
 
+impl Limits {
+    fn of(options: &OpenOptions) -> Self {
+        let fixed = Self::default().max_cover_bytes;
+        Self {
+            max_cover_bytes: options.max_cover_bytes.map_or(fixed, |max| max.min(fixed)),
+        }
+    }
+}
+
+/// The facts, when the book they describe is within the limits that can be told
+/// from them.
+fn within_limits(info: BookInfo, options: &OpenOptions) -> Result<BookInfo> {
+    let over = info
+        .chapter_count
+        .zip(options.max_chapters)
+        .is_some_and(|(count, max)| count > max);
+    if over {
+        return Err(Error::limit_exceeded("chapter count"));
+    }
+    Ok(info)
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Self {
@@ -258,26 +280,31 @@ fn read_cover<R: Read + Seek>(
 /// that [`crate::open`] would give. A book read in part can give facts although
 /// text that was not read is broken and [`crate::open`] fails.
 pub fn open_info(path: impl AsRef<Path>) -> Result<BookInfo> {
-    let path = path.as_ref();
-    crate::book::guard(|| info_of_path(path, Limits::default()))
+    OpenOptions::default().open_info(path)
 }
 
 /// [`open_info`] for a book that can be read and sought, of the given format.
 /// The book is read from its beginning, wherever the reader is. The title of a
 /// book that has none is that of [`crate::open_bytes`].
 pub fn open_info_reader<R: Read + Seek>(reader: R, format: Format) -> Result<BookInfo> {
-    crate::book::guard(|| info_of_reader(reader, format, Limits::default()))
+    OpenOptions::default().open_info_reader(reader, format)
 }
 
 #[allow(unused_variables)] // どの feature も無効だと、ファイルを開く枝が無い
-fn info_of_path(path: &Path, limits: Limits) -> Result<BookInfo> {
+pub(crate) fn info_of_path(path: &Path, options: &OpenOptions) -> Result<BookInfo> {
+    within_limits(read_path(path, options)?, options)
+}
+
+#[allow(unused_variables)]
+fn read_path(path: &Path, options: &OpenOptions) -> Result<BookInfo> {
+    let limits = Limits::of(options);
     let format = Format::from_path(path)?;
     let file = || -> Result<std::io::BufReader<std::fs::File>> {
         Ok(std::io::BufReader::new(std::fs::File::open(path)?))
     };
     match format {
         #[cfg(feature = "epub")]
-        Format::Epub => epub::read(file()?, limits),
+        Format::Epub => epub::read(file()?, limits, options),
         #[cfg(feature = "comic")]
         Format::Cbz => comic::read(file()?, path, limits),
         #[cfg(feature = "mobi")]
@@ -285,26 +312,35 @@ fn info_of_path(path: &Path, limits: Limits) -> Result<BookInfo> {
         #[cfg(feature = "kfx")]
         Format::Kfx => match kfx::read(file()?, path, limits)? {
             Some(info) => Ok(info),
-            None => full(crate::open(path), format, path, limits),
+            None => full(options.open(path), format, path, limits),
         },
         #[cfg(feature = "aozora")]
-        Format::Zip => match zip_fast(&mut file()?, path, limits)? {
+        Format::Zip => match zip_fast(&mut file()?, path, options)? {
             Some(info) => Ok(info),
-            None => full(crate::open(path), format, path, limits),
+            None => full(options.open(path), format, path, limits),
         },
-        _ => full(crate::open(path), format, path, limits),
+        _ => full(options.open(path), format, path, limits),
     }
 }
 
-fn info_of_reader<R: Read + Seek>(
+pub(crate) fn info_of_reader<R: Read + Seek>(
+    reader: R,
+    format: Format,
+    options: &OpenOptions,
+) -> Result<BookInfo> {
+    within_limits(read_from(reader, format, options)?, options)
+}
+
+fn read_from<R: Read + Seek>(
     mut reader: R,
     format: Format,
-    limits: Limits,
+    options: &OpenOptions,
 ) -> Result<BookInfo> {
+    let limits = Limits::of(options);
     let no_title = Path::new(NO_TITLE);
     match format {
         #[cfg(feature = "epub")]
-        Format::Epub => epub::read(reader, limits),
+        Format::Epub => epub::read(reader, limits, options),
         #[cfg(feature = "comic")]
         Format::Cbz => comic::read(reader, no_title, limits),
         #[cfg(feature = "mobi")]
@@ -318,13 +354,13 @@ fn info_of_reader<R: Read + Seek>(
             }
             #[cfg(feature = "aozora")]
             if format == Format::Zip {
-                if let Some(info) = zip_fast(&mut reader, no_title, limits)? {
+                if let Some(info) = zip_fast(&mut reader, no_title, options)? {
                     return Ok(info);
                 }
             }
             // A format that is not built is refused before anything is read.
             if !is_built(format) {
-                return full(crate::open_bytes(&[], format), format, no_title, limits);
+                return full(options.open_bytes(&[], format), format, no_title, limits);
             }
             let cap = reader_cap(format);
             reader.seek(SeekFrom::Start(0))?;
@@ -333,7 +369,7 @@ fn info_of_reader<R: Read + Seek>(
             if bytes.len() as u64 > cap {
                 return Err(Error::limit_exceeded("file size"));
             }
-            full(crate::open_bytes(&bytes, format), format, no_title, limits)
+            full(options.open_bytes(&bytes, format), format, no_title, limits)
         }
     }
 }
@@ -344,9 +380,10 @@ fn info_of_reader<R: Read + Seek>(
 fn zip_fast<R: Read + Seek>(
     reader: &mut R,
     path: &Path,
-    limits: Limits,
+    options: &OpenOptions,
 ) -> Result<Option<BookInfo>> {
     use crate::formats::{classify_archive, ArchiveKind, ZipKind};
+    let limits = Limits::of(options);
     let _ = (path, limits);
     let Ok(mut zip) = zip::ZipArchive::new(&mut *reader) else {
         return Ok(None);
@@ -356,7 +393,7 @@ fn zip_fast<R: Read + Seek>(
     reader.seek(SeekFrom::Start(0))?;
     Ok(match kind {
         #[cfg(feature = "epub")]
-        ArchiveKind::Epub => Some(epub::read(reader, limits)?),
+        ArchiveKind::Epub => Some(epub::read(reader, limits, options)?),
         #[cfg(feature = "comic")]
         ArchiveKind::Zip(ZipKind::Comic) => Some(comic::read(reader, path, limits)?),
         _ => None,
