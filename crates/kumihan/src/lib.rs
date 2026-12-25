@@ -184,6 +184,7 @@ pub mod contents;
 mod control;
 pub mod cover;
 mod css;
+mod data_url;
 #[cfg(test)]
 mod decoration_gap_tests;
 // 使う形式の feature を外すと、呼ぶ所が無くなる。

@@ -978,9 +978,15 @@ pub(crate) fn parse_chapter_traced(
                         } else {
                             (String::new(), false)
                         };
+                        let deferred = (outside && is_data_url(&src))
+                            .then(|| attr("data-src"))
+                            .flatten()
+                            .filter(|value| !is_outside_url(value))
+                            .map(|value| resolve(chapter_href, &value).into_boxed_str());
                         current.push(Inline::Image {
                             src,
                             outside,
+                            deferred,
                             alt: if opts.build_blocks {
                                 tag_attr(tag, "alt").unwrap_or_default().into_owned()
                             } else {
@@ -1131,6 +1137,7 @@ pub(crate) fn parse_chapter_traced(
                     current.push(Inline::Image {
                         src,
                         outside,
+                        deferred: None,
                         alt: if opts.build_blocks {
                             tag_attr(tag, "aria-label").unwrap_or_default().into_owned()
                         } else {

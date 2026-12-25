@@ -21,6 +21,7 @@ use crate::PageSide;
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 mod valid;
 mod wide;
@@ -100,6 +101,8 @@ pub struct StyleSheet {
     /// (`@layer a, b;` / `@layer a {}`), for layer ordering.
     layer_order: Vec<String>,
     anon_layer_count: usize,
+    /// 規則の値で名前に置き換えた `data:` の URL。
+    pub(crate) data_urls: HashMap<String, Arc<str>>,
     /// 利用者のスタイルシート。本の CSS と別に 1 回だけ解析し、照合で両方を引く。
     user: Option<std::sync::Arc<StyleSheet>>,
 }
@@ -2009,6 +2012,11 @@ impl StyleSheet {
         }
         let mut decls = parse_decls(decls_text);
         decls.truncate(MAX_DECLS_PER_RULE);
+        for (_, value, _) in &mut decls {
+            if let Some(short) = name_data_urls(value, &mut self.data_urls) {
+                *value = short;
+            }
+        }
         if origin == Origin::User {
             decls.retain(|(_, value, _)| !value.to_ascii_lowercase().contains("url("));
         }
@@ -5396,16 +5404,76 @@ fn parse_unicode_ranges(v: &str) -> Vec<(u32, u32)> {
     out
 }
 
+/// `url(` の後ろを読む。返すのは、中の URL と、閉じる `)` の次の位置。引用符の中の `)` は
+/// URL の一部（`%` で書いた SVG の `data:` に現れる）。
+fn url_token(rest: &str) -> Option<(&str, usize)> {
+    let start = rest.len() - rest.trim_start().len();
+    let quote = rest[start..].chars().next();
+    if let Some(quote @ ('"' | '\'')) = quote {
+        let body = start + 1;
+        let mut escaped = false;
+        let end = body
+            + rest[body..].find(|c| {
+                let found = c == quote && !escaped;
+                escaped = c == '\\' && !escaped;
+                found
+            })?;
+        let close = end + 1 + rest[end + 1..].find(')')?;
+        return Some((&rest[body..end], close + 1));
+    }
+    let end = rest.find(')')?;
+    Some((rest[..end].trim().trim_matches(['"', '\'']), end + 1))
+}
+
 fn extract_url(v: &str) -> Option<String> {
     let start = v.find("url(")? + 4;
-    let rest = &v[start..];
-    let end = rest.find(')')?;
-    let url = rest[..end].trim().trim_matches(['"', '\'']);
+    let (url, _) = url_token(&v[start..])?;
     if url.is_empty() {
         None
     } else {
         Some(url.to_string())
     }
+}
+
+/// 値の中の `url(data:…)` を短い名前に置き換える。宣言の値は当たる要素ごとに写すので、
+/// 長いままにしない。置き換えた URL は `found` に控える。`data:` が無ければ `None`。
+fn name_data_urls(value: &str, found: &mut HashMap<String, Arc<str>>) -> Option<String> {
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut at = 0;
+    while let Some(hit) = value[at..].find("url(") {
+        let start = at + hit + 4;
+        let Some((url, len)) = url_token(&value[start..]) else {
+            break;
+        };
+        at = start + len;
+        if !crate::book::is_data_url(url) || crate::data_url::is_name(url) {
+            continue;
+        }
+        // 引用符の中の `\"` などは、書いた字に戻す。
+        let url: Cow<str> = if url.contains('\\') {
+            let mut chars = url.chars();
+            let mut plain = String::with_capacity(url.len());
+            while let Some(c) = chars.next() {
+                let c = if c == '\\' { chars.next() } else { Some(c) };
+                plain.extend(c.filter(|&c| c != '\n'));
+            }
+            Cow::Owned(plain)
+        } else {
+            Cow::Borrowed(url)
+        };
+        let name = crate::data_url::name_of(&url);
+        out.push_str(&value[copied..start]);
+        out.push_str(&name);
+        out.push(')');
+        copied = at;
+        found.entry(name).or_insert_with(|| Arc::from(&*url));
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&value[copied..]);
+    Some(out)
 }
 
 fn first_family(v: &str) -> Option<String> {
