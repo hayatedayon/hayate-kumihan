@@ -77,6 +77,7 @@ for feature in epub comic cb7 aozora pdf mobi kfx fb2 documents web markup svg r
   cargo +1.96 check -p hayate-kumihan --no-default-features --features "$feature" --locked
 done
 tools/public-api.sh --check
+RUSTDOCFLAGS="-D warnings" cargo +stable doc --workspace --no-deps --all-features --locked
 cargo deny check
 ```
 
@@ -179,7 +180,7 @@ Every pull request, every push to `main` and a weekly scheduled run execute thes
 
 | ジョブ / Job | 内容 / What it does |
 | --- | --- |
-| **Lint** | rustfmt と `clippy -D warnings` を stable で実行 / rustfmt and `clippy -D warnings` on stable |
+| **Lint** | rustfmt、`clippy -D warnings`、rustdoc の警告の検査、クレートの LICENSE の写しの比較を stable で実行 / rustfmt, `clippy -D warnings`, a check for rustdoc warnings and a comparison of each crate's LICENSE copy, on stable |
 | **Test (Rust 1.96)** | 最低の Rust の版（1.96）で、`cargo check` とワークスペースのテストを実行 / `cargo check` and the workspace tests on the minimum Rust version (1.96) |
 | **Test features** | 最低の Rust の版（1.96）で、ライブラリのテストを、既定・全部・何も有効にしない feature の組ごとに別のジョブで実行 / the library's tests on the minimum Rust version (1.96), one job for each of the default features, every feature and no feature |
 | **Test (windows-latest・macos-latest)** | 既定の feature のライブラリのテストと、`kfx` の feature の KFX のテストと、合成の本を基準と比べる検査を、Windows と macOS で動かします。 / the library tests with the default features, the KFX tests with the `kfx` feature, and the comparison of the synthetic books with the baseline, on Windows and macOS |

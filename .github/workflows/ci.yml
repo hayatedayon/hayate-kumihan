@@ -61,6 +61,16 @@ jobs:
       - name: clippy with every feature
         run: cargo clippy -p hayate-kumihan --all-features --all-targets --locked -- -D warnings
 
+      # 公開する文書（docs.rs は全部の feature で作る）の、切れたリンクなどの警告を落とす。
+      - name: rustdoc with every feature
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --all-features --locked
+
+      # 各クレートは LICENSE の写しを `.crate` に入れる。
+      - name: License files of the crates
+        run: for d in crates/*/; do cmp LICENSE "${d}LICENSE"; done
+
       # fuzz の的はワークスペースの外にあり、自分の `Cargo.lock` を持つ。本体の依存が変わったあとに
       # 作り直し忘れると、手元で fuzz を作ったときに lock が書き換わるので、ここで気づく。
       - name: Lock file of the fuzz targets

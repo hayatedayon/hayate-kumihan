@@ -29,6 +29,7 @@ cargo +1.96 check --workspace --locked --all-targets
 cargo +1.96 test --workspace --locked
 cargo +stable clippy --workspace --all-targets --locked -- -D warnings
 cargo +stable fmt --check
+RUSTDOCFLAGS="-D warnings" cargo +stable doc --workspace --no-deps --all-features --locked
 cargo deny check
 ```
 

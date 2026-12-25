@@ -1095,7 +1095,7 @@ impl BookSession {
     /// Fixed-layout spread as a display list, typesetting
     /// text-only pages (no page image) instead of leaving
     /// them empty. Image pages behave exactly like
-    /// [`fixed_layout_spread_page`]; a text page is typeset
+    /// [`fixed_layout_spread_page`](crate::fixed_layout::fixed_layout_spread_page); a text page is typeset
     /// at its declared page size with `settings` (margin
     /// scaled to that size) and the resulting first page is
     /// scaled into its placement, links included. Content

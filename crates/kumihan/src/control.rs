@@ -66,7 +66,10 @@ pub struct Progress {
 ///
 /// # fn main() -> hayate_kumihan::Result<()> {
 /// let mut engine = Engine::new();
-/// # engine.load_user_font_bytes(include_bytes!("../tests/fonts/HayateTestSerif.ttf"))?;
+/// # // テスト用の字体は公開するクレートに入らないので、無い所では組まずに終える。
+/// # let font = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fonts/HayateTestSerif.ttf");
+/// # let Ok(font) = std::fs::read(font) else { return Ok(()) };
+/// # engine.load_user_font_bytes(&font)?;
 /// let book = hayate_kumihan::Book::from_html("<p>text</p>", "title")?;
 /// let mut session = engine.session(book)?;
 /// let token = CancelToken::new();

@@ -5,14 +5,21 @@ edition.workspace = true
 rust-version.workspace = true
 description = "tiny-skia renderer for hayate-kumihan display lists"
 license.workspace = true
+repository.workspace = true
+homepage = "https://hayatedayon.github.io/hayate-kumihan/"
+readme = "../../README.md"
+keywords = ["japanese", "typesetting", "tiny-skia", "renderer", "ebook"]
+categories = ["rendering", "graphics"]
+# `.crate` に入れるのはビルドに要る物と利用条件の文だけ。テストの字体と見本は入れない。
+include = ["/src/**", "/LICENSE"]
 
 [dependencies]
-hayate-kumihan = { path = "../kumihan", version = "0.1.0", default-features = false }
+hayate-kumihan = { workspace = true }
 tiny-skia.workspace = true
 
 [dev-dependencies]
 # tests/rtl_fixtures.rs opens the EPUBs that `kumihan/tests/rtl_books` builds (a ZIP, embedded fonts).
-hayate-kumihan = { path = "../kumihan", version = "0.1.0", default-features = false, features = ["epub", "svg"] }
+hayate-kumihan = { workspace = true, features = ["epub", "svg"] }
 zip.workspace = true
 
 # `wasm32-unknown-unknown` で実際に組んで描く確かめ（tools/wasm-smoke.mjs が読み込む）。

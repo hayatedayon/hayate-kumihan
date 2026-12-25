@@ -12,7 +12,7 @@ WebView は使わず、ネットワークにも出ません。
 
 公開 API は、0.2.0 を公開するまで変わります。
 
-**日本語** | [English](README.en.md)
+**日本語** | [English](https://github.com/hayatedayon/hayate-kumihan/blob/main/README.en.md)
 
 [特徴](#特徴) · [開ける形式](#開ける形式) · [使い方](#使い方) · [紹介ページ](https://hayatedayon.github.io/hayate-kumihan/) · [開発](#開発)
 
@@ -118,27 +118,27 @@ C や Swift などの呼び出し口は、0.2.0 にはありません。
 公開の入口では panic を受け止めて `ErrorKind::Panicked` のエラーにし、呼び出し側へ unwind させません。
 アプリを `panic = "abort"` でビルドすると、panic を受け止められないので、公開の入口で panic が起きたときに、プロセスがそのまま終わります。
 ネットワークには出ず、SVG などから本の外のファイルを読むこともなく、スクリプトも実行しません。
-脅威と対策の一覧は [crates/kumihan/docs/security.md](crates/kumihan/docs/security.md) に、EPUB の対応範囲の一覧は [crates/kumihan/docs/epub-coverage.md](crates/kumihan/docs/epub-coverage.md) にあります。
+脅威と対策の一覧は [crates/kumihan/docs/security.md](https://github.com/hayatedayon/hayate-kumihan/blob/main/crates/kumihan/docs/security.md) に、EPUB の対応範囲の一覧は [crates/kumihan/docs/epub-coverage.md](https://github.com/hayatedayon/hayate-kumihan/blob/main/crates/kumihan/docs/epub-coverage.md) にあります。
 
 ## 開発
 
-ソースからのビルド、チェックのコマンド、クレートの構成、CI のジョブ、紹介ページ（`site/`）の作り方は [CONTRIBUTING.md](CONTRIBUTING.md) にまとめています。
-エージェント向けの規則は [AGENTS.md](AGENTS.md) に、リリースとコミットの手順は [リリースの手順](docs/RELEASING.md) にあります。
+ソースからのビルド、チェックのコマンド、クレートの構成、CI のジョブ、紹介ページ（`site/`）の作り方は [CONTRIBUTING.md](https://github.com/hayatedayon/hayate-kumihan/blob/main/CONTRIBUTING.md) にまとめています。
+エージェント向けの規則は [AGENTS.md](https://github.com/hayatedayon/hayate-kumihan/blob/main/AGENTS.md) に、リリースとコミットの手順は [リリースの手順](https://github.com/hayatedayon/hayate-kumihan/blob/main/docs/RELEASING.md) にあります。
 
 ## コントリビューション
 
 不具合の報告や機能の要望は、[Issues](https://github.com/hayatedayon/hayate-kumihan/issues/new) からお寄せください。
 組版が崩れる本の情報も歓迎します。
 コード変更のプルリクエストは、コラボレーターからのみ受け付けています。
-詳しくは [CONTRIBUTING.md](CONTRIBUTING.md) をご覧ください。
+詳しくは [CONTRIBUTING.md](https://github.com/hayatedayon/hayate-kumihan/blob/main/CONTRIBUTING.md) をご覧ください。
 
 ## ライセンス
 
-MIT ライセンスです。条文は [LICENSE](LICENSE) にあります。
+MIT ライセンスです。条文は [LICENSE](https://github.com/hayatedayon/hayate-kumihan/blob/main/LICENSE) にあります。
 
-`hayate-kumihan` はアメリカ英語のハイフネーションのパターンを同梱しており、著作権表示と利用条件は [THIRD-PARTY-NOTICES.md](crates/kumihan/THIRD-PARTY-NOTICES.md) にあります。
+`hayate-kumihan` はアメリカ英語のハイフネーションのパターンを同梱しており、著作権表示と利用条件は [THIRD-PARTY-NOTICES.md](https://github.com/hayatedayon/hayate-kumihan/blob/main/crates/kumihan/THIRD-PARTY-NOTICES.md) にあります。
 
 Hayate Kumihan の名称・クレートの名前・ロゴは、MIT ライセンスの対象外です。
 改変したものを配布するときは、名称・クレートの名前・ロゴを変えてください。
 このライブラリを依存として使うだけなら、変える必要はありません。
-詳しい条件は [TRADEMARKS.md](TRADEMARKS.md) にあります。
+詳しい条件は [TRADEMARKS.md](https://github.com/hayatedayon/hayate-kumihan/blob/main/TRADEMARKS.md) にあります。

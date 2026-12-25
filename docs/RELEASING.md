@@ -51,7 +51,7 @@ crates.io への公開は、公開すると決めたときに、この文書へ�
 
 ### 3. 版を上げる
 
-`Cargo.toml` の `[workspace.package]` の `version` を直し、`cargo check --workspace` で `Cargo.lock` にある 3 つのクレートの版をそろえて、`chore(release): バージョンを X.Y.Z に上げる` としてコミットします。
+`Cargo.toml` の `[workspace.package]` の `version` と、`[workspace.dependencies]` でワークスペースのクレートを指す `version` を直し、`cargo check --workspace` で `Cargo.lock` にある 3 つのクレートの版をそろえて、`chore(release): バージョンを X.Y.Z に上げる` としてコミットします。
 
 ### 4. PR を開く
 

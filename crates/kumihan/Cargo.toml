@@ -5,6 +5,17 @@ edition.workspace = true
 rust-version.workspace = true
 description = "Japanese typesetting library for e-books and documents: vertical and horizontal layout, ruby, and display-list output for any renderer"
 license.workspace = true
+repository.workspace = true
+homepage = "https://hayatedayon.github.io/hayate-kumihan/"
+readme = "../../README.md"
+keywords = ["japanese", "typesetting", "epub", "ebook", "vertical-text"]
+categories = ["text-processing", "rendering", "internationalization"]
+# `.crate` に入れるのはビルドに要る物と利用条件の文だけ。テストの字体と見本は入れない。
+include = ["/src/**", "/data/**", "/docs/**", "/examples/**", "/LICENSE", "/THIRD-PARTY-NOTICES.md"]
+
+# docs.rs の説明は、全部の feature を有効にして作る。
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 # 開ける形式と機能を、feature で選ぶ。名前が形式なら、その形式の解析器がビルドに入る。
@@ -24,7 +35,7 @@ comic = ["dep:zip", "dep:quick-xml"]
 # CB7。`comic` も有効になる。
 cb7 = ["comic", "dep:sevenz-rust2"]
 # 青空文庫と普通のテキスト、`.zip` の種類の見分け。
-aozora = ["dep:zip", "dep:quick-xml"]
+aozora = ["dep:zip", "dep:quick-xml", "dep:percent-encoding"]
 pdf = ["dep:lopdf"]
 # MOBI・AZW・AZW3・PRC と、Palm の PDB。
 mobi = []
@@ -67,7 +78,7 @@ wuff = { version = "0.2", default-features = false, features = ["brotli"] }
 encoding_rs = "0.8"
 # Aozora notes name their illustrations by archive entry; the chapter
 # HTML carries the percent-encoded name (MIT or Apache-2.0).
-percent-encoding = "2.3"
+percent-encoding = { version = "2.3", optional = true }
 regex = { version = "1", default-features = false, features = ["std", "unicode"], optional = true }
 # Already pulled in by fontdb (memmap-fonts); direct use shares
 # system font files with the SVG fontdb instead of copying them.

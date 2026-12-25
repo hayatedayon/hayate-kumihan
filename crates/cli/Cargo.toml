@@ -5,11 +5,18 @@ edition.workspace = true
 rust-version.workspace = true
 description = "PNG-output CLI for checking hayate-kumihan layout (not part of the library)"
 license.workspace = true
+repository.workspace = true
+homepage = "https://hayatedayon.github.io/hayate-kumihan/"
+readme = "../../README.md"
+keywords = ["japanese", "typesetting", "epub", "cli"]
+categories = ["command-line-utilities", "rendering"]
+# `.crate` に入れるのはビルドに要る物と利用条件の文だけ。テストの字体と見本は入れない。
+include = ["/src/**", "/examples/**", "/LICENSE"]
 
 [[bin]]
 name = "hayate-kumihan-cli"
 path = "src/main.rs"
 
 [dependencies]
-hayate-kumihan = { path = "../kumihan", version = "0.1.0", features = ["full"] }
-hayate-kumihan-render-tiny-skia = { path = "../render-tiny-skia", version = "0.1.0" }
+hayate-kumihan = { workspace = true, default-features = true, features = ["full"] }
+hayate-kumihan-render-tiny-skia = { workspace = true }
