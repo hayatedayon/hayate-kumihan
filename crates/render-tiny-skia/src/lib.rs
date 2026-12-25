@@ -887,7 +887,7 @@ fn scale_effects(effects: &DisplayEffects, scale: f32) -> DisplayEffects {
                     scale_clip_coord(coord, scale);
                 }
             }
-            ClipPath::Polygon(points) => {
+            ClipPath::Polygon(points) | ClipPath::EvenOddPolygon(points) => {
                 for (x, y) in points {
                     scale_clip_coord(x, scale);
                     scale_clip_coord(y, scale);
@@ -959,6 +959,47 @@ fn scaled_item(item: &DisplayItem, scale: f32) -> DisplayItem {
         }
         other => other.clone(),
     }
+}
+
+/// 点がすべて箱に対する割合の多角形の切り抜きか。
+fn has_share_polygon(clip: &Option<ClipPath>) -> bool {
+    matches!(
+        clip,
+        Some(ClipPath::Polygon(points) | ClipPath::EvenOddPolygon(points))
+            if points.iter().all(|(x, y)| x.percent && y.percent)
+    )
+}
+
+/// 多角形の中を塗った、`(cw, ch)` の大きさの覆い。左上は紙面の `origin`。`box` は多角形の
+/// 割合の点が指す箱（x、y、幅、高さ）。点が足りないか、覆いを作れなければ `None`。
+fn polygon_coverage(
+    points: &[(ClipCoord, ClipCoord)],
+    rule: tiny_skia::FillRule,
+    (bx, by, bw, bh): (f32, f32, f32, f32),
+    origin: (f32, f32),
+    (cw, ch): (usize, usize),
+) -> Option<tiny_skia::Mask> {
+    if points.len() < 3 {
+        return None;
+    }
+    let mut path = tiny_skia::PathBuilder::new();
+    for (i, (a, b)) in points.iter().enumerate() {
+        let (x, y) = (bx + a.resolve(bw) - origin.0, by + b.resolve(bh) - origin.1);
+        if i == 0 {
+            path.move_to(x, y);
+        } else {
+            path.line_to(x, y);
+        }
+    }
+    path.close();
+    let mut mask = tiny_skia::Mask::new(u32::try_from(cw).ok()?, u32::try_from(ch).ok()?)?;
+    mask.fill_path(
+        &path.finish()?,
+        rule,
+        true,
+        tiny_skia::Transform::identity(),
+    );
+    Some(mask)
 }
 
 type ItemEffects = (
@@ -1037,6 +1078,21 @@ fn layer_pixels(pixmap: &tiny_skia::Pixmap, area: Area) -> Vec<[u8; 4]> {
         }));
     }
     pixels
+}
+
+/// Put `src` over `dst`, both in straight RGBA. The colour is weighted by what
+/// each of them covers, so a half transparent `src` over nothing keeps its colour.
+fn over_straight(dst: &mut [u8; 4], src: [u8; 4]) {
+    let a = u32::from(src[3]);
+    if a == 0 {
+        return;
+    }
+    let under = u32::from(dst[3]) * (255 - a);
+    let out = a * 255 + under;
+    for c in 0..3 {
+        dst[c] = ((u32::from(src[c]) * a * 255 + u32::from(dst[c]) * under) / out) as u8;
+    }
+    dst[3] = (out / 255) as u8;
 }
 
 /// The box radius that spreads a shadow, or 0.
@@ -1483,6 +1539,12 @@ impl Renderer {
             None
         };
         let Some(mut layer) = layer else {
+            // 割合の点の多角形で切り抜く四角（角の丸い枠の角など）は、切り抜けないなら描かない。
+            // 外の四角で塗ると、角に線の色の四角が出る。
+            if matches!(item, DisplayItem::Rect(_)) && has_share_polygon(&item.effects().clip) {
+                self.report.items_skipped += 1;
+                return;
+            }
             let plain = Plain::new(fonts, item, scale);
             if meets(plain.area) || backdrop || (visible && !fits) {
                 let outcome = plain.draw(pixmap, item, &mut self.images);
@@ -1657,15 +1719,7 @@ impl Renderer {
                 }
             } else {
                 for (dst, src) in shadow_layer.iter_mut().zip(silhouette.iter()) {
-                    let a = u32::from(src[3]);
-                    if a > 0 {
-                        let inv = 255 - a;
-                        for c in 0..3 {
-                            dst[c] =
-                                ((u32::from(dst[c]) * inv + u32::from(src[c]) * a) / 255) as u8;
-                        }
-                        dst[3] = (u32::from(dst[3]) + a * (255 - u32::from(dst[3])) / 255) as u8;
-                    }
+                    over_straight(dst, *src);
                 }
             }
         }
@@ -1687,7 +1741,28 @@ impl Renderer {
         }
         // Clip-path.
         if let Some(clip) = &clip {
-            for y in 0..ch {
+            // 多角形は縁をぼかす（画素の内か外かだけだと、弧がぎざぎざになる）。
+            let coverage = match clip {
+                ClipPath::Polygon(points) | ClipPath::EvenOddPolygon(points) => polygon_coverage(
+                    points,
+                    match clip {
+                        ClipPath::EvenOddPolygon(_) => tiny_skia::FillRule::EvenOdd,
+                        _ => tiny_skia::FillRule::Winding,
+                    },
+                    (bx, by, bw, bh),
+                    (cx as f32 + ox, cy as f32 + oy),
+                    (cw, ch),
+                ),
+                _ => None,
+            };
+            if let Some(mask) = &coverage {
+                for (i, &share) in mask.data().iter().enumerate() {
+                    let part = |a: u8| (u32::from(a) * u32::from(share) / 255) as u8;
+                    pixels[i][3] = part(pixels[i][3]);
+                    shadow_layer[i][3] = part(shadow_layer[i][3]);
+                }
+            }
+            for y in 0..if coverage.is_some() { 0 } else { ch } {
                 for x in 0..cw {
                     if !clip.contains(bx, by, bw, bh, (cx + x) as f32 + ox, (cy + y) as f32 + oy) {
                         pixels[y * cw + x][3] = 0;
@@ -1748,14 +1823,7 @@ impl Renderer {
         }
         // Composite shadow under item.
         for (dst, src) in shadow_layer.iter_mut().zip(pixels.iter()) {
-            let a = u32::from(src[3]);
-            if a > 0 {
-                let inv = 255 - a;
-                for c in 0..3 {
-                    dst[c] = ((u32::from(dst[c]) * inv + u32::from(src[c]) * a) / 255) as u8;
-                }
-                dst[3] = (u32::from(dst[3]) + a * (255 - u32::from(dst[3])) / 255) as u8;
-            }
+            over_straight(dst, *src);
         }
         let composed = shadow_layer;
         let dest = pixmap.pixels_mut();
@@ -1919,15 +1987,40 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, radii: [f32; 4]) -> Option<
     let max_r = (w / 2.0).min(h / 2.0);
     let [tl, tr, br, bl] = radii.map(|r| r.clamp(0.0, max_r));
     let mut pb = tiny_skia::PathBuilder::new();
+    // 四分円を 3 次ベジェで近似する (2 次では角が円より外へ膨らみ、枠の弧とそろわない)。
+    // `K` は端点から制御点までの長さと半径の比。
+    const K: f32 = 0.552_284_8;
     pb.move_to(x + tl, y);
     pb.line_to(x + w - tr, y);
-    pb.quad_to(x + w, y, x + w, y + tr);
-    pb.line_to(x + w, y + h - br);
-    pb.quad_to(x + w, y + h, x + w - br, y + h);
-    pb.line_to(x + bl, y + h);
-    pb.quad_to(x, y + h, x, y + h - bl);
+    let (right, bottom) = (x + w, y + h);
+    pb.cubic_to(
+        right - tr + tr * K,
+        y,
+        right,
+        y + tr - tr * K,
+        right,
+        y + tr,
+    );
+    pb.line_to(right, bottom - br);
+    pb.cubic_to(
+        right,
+        bottom - br + br * K,
+        right - br + br * K,
+        bottom,
+        right - br,
+        bottom,
+    );
+    pb.line_to(x + bl, bottom);
+    pb.cubic_to(
+        x + bl - bl * K,
+        bottom,
+        x,
+        bottom - bl + bl * K,
+        x,
+        bottom - bl,
+    );
     pb.line_to(x, y + tl);
-    pb.quad_to(x, y, x + tl, y);
+    pb.cubic_to(x, y + tl - tl * K, x + tl - tl * K, y, x + tl, y);
     pb.close();
     pb.finish()
 }
@@ -3073,6 +3166,51 @@ mod tests {
                 0,
                 "width {width} at {scale}"
             );
+        }
+    }
+    /// 切り抜きや影のある層に描いても、半透明の色は変わらない。
+    #[test]
+    fn a_translucent_colour_keeps_its_colour_in_a_clipped_layer() {
+        use hayate_kumihan::display::ClipCoord;
+        use hayate_kumihan::{Color, RectPlacement};
+
+        let (_, mut page) = vertical_page("一");
+        let red = Color::rgba(200, 0, 0, 128);
+        page.push_rect(RectPlacement::new(Rect::new(0.0, 0.0, 10.0, 10.0), red));
+        page.push_rect(RectPlacement::new(Rect::new(20.0, 0.0, 10.0, 10.0), red));
+        let share = |value| ClipCoord {
+            value,
+            percent: true,
+        };
+        let mut at_rect = 0;
+        page.for_each_item_mut(|item| {
+            if let hayate_kumihan::display::ItemMut::Rect(rect) = item {
+                if at_rect == 1 {
+                    rect.effects_mut().clip = Some(ClipPath::Polygon(vec![
+                        (share(0.0), share(0.0)),
+                        (share(100.0), share(0.0)),
+                        (share(100.0), share(100.0)),
+                        (share(0.0), share(100.0)),
+                    ]));
+                }
+                at_rect += 1;
+            }
+        });
+        let pixmap = Renderer::new()
+            .render(&page, &RenderOptions::new(1.0))
+            .expect("render")
+            .into_pixmap();
+        let at = |x, y| {
+            let pixel = pixmap.pixel(x, y).expect("inside the page");
+            (pixel.red(), pixel.green(), pixel.blue())
+        };
+        let (plain, clipped) = (at(5, 5), at(25, 5));
+        for (a, b) in [
+            (plain.0, clipped.0),
+            (plain.1, clipped.1),
+            (plain.2, clipped.2),
+        ] {
+            assert!(a.abs_diff(b) <= 1, "{plain:?} {clipped:?}");
         }
     }
 }

@@ -179,7 +179,7 @@ fn indent_and_spacing_follow_the_letter_size() {
 #[test]
 fn lengths_that_are_not_attached_to_letters_do_not_scale() {
     let style = body_p(
-        "p { margin-left: 10px; padding-top: 5px; width: 100px; border-width: medium }",
+        "p { margin-left: 10px; padding-top: 5px; width: 100px; border-style: solid; border-width: medium }",
         21.0,
     );
     assert!(close(style.margin_left, 10.0));

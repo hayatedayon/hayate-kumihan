@@ -318,7 +318,7 @@ layout-all	blocks=2 hash=d57d5a4a422456fc anchors=[]
 plain	前置き\n段落\n後ろ書き行内
 anchors	[]
 semantics	[]
-B0 tag=body class=- len=2 hash=41ba2f2bb4cac29c tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
+B0 tag=body class=- len=2 hash=a57bf067da43bb86 tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:2000:d7ee81c50e085a9d6]
   T@0 "前置き" link=- len=2 hash=a57bf067da43bb86 tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:2000:d7ee81c50e085a9d6]
 B1 tag=p class=- len=3 hash=e7e2fcd5d7ad5f9f tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:2000:d7ee81c50e085a9d6 | p#1:1/2:1/1:1x1:-:-:-:0:0:0:1:0:1:de08f2faba7a74c88]
   T@4 "段落" link=- len=3 hash=e7e2fcd5d7ad5f9f tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:2000:d7ee81c50e085a9d6 | p#1:1/2:1/1:1x1:-:-:-:0:0:0:1:0:1:de08f2faba7a74c88]
@@ -326,7 +326,7 @@ B2 tag=body class=- len=2 hash=a57bf067da43bb86 tail=[html#0:1/1:1/1:1x1:-:-:-:0
   T@7 "後ろ書き" link=- len=2 hash=a57bf067da43bb86 tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:2000:d7ee81c50e085a9d6]
   T@11 "行内" link=- len=3 hash=c62bdd1558d44a47 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:2000:d7ee81c50e085a9d6 | span#1:2/2:1/1:1x1:-:-:-:0:0:1:0:0:0:d496dd62a0ea7bfc7]
 layout-no-relations	blocks=3 hash=6b5b86ad2fd1ccf5 anchors=[]
-layout-all	blocks=3 hash=83d4d696cfd18699 anchors=[]
+layout-all	blocks=3 hash=265bdeff7124a104 anchors=[]
 
 ## deep-40
 plain	層0\n層3\n層6\n層9\n層12\n層15\n層18\n層21\n層24\n層27\n層30\n層33\n層36\n層39底
@@ -367,7 +367,7 @@ layout-all	blocks=14 hash=44d88c38894a8e5c anchors=[]
 plain	層0層2層4層6層8層10層12層14層16層18層20層22層24層26層28層30層32層34層36層38底
 anchors	[]
 semantics	[]
-B0 tag=body class=- len=2 hash=41ba2f2bb4cac29c tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
+B0 tag=body class=- len=2 hash=8c5cb6b85014de41 tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:40000:d2998a6007742684a]
   T@0 "層0" link=- len=3 hash=a6b3429c08974b01 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:40000:d2998a6007742684a | span#1:1/1:1/1:1x1:-:-:-:0:0:0:0:1:39000:d988142d17398dd39]
   T@2 "層2" link=- len=5 hash=4b64fa7adb3724cd tail=[span#2:1/1:1/1:1x1:-:-:-:0:0:0:0:1:38000:daeb4f23f3736d7fd | span#3:1/1:1/1:1x1:-:-:-:0:0:0:0:1:37000:db5a0b658eb262a7e]
   T@4 "層4" link=- len=7 hash=9a507b8887c73256 tail=[span#4:1/1:1/1:1x1:-:-:-:0:0:0:0:1:36000:d7da337dad5d4010c | span#5:1/1:1/1:1x1:-:-:-:0:0:0:0:1:35000:d0b5d5793ddf29ffd]
@@ -390,7 +390,7 @@ B0 tag=body class=- len=2 hash=41ba2f2bb4cac29c tail=[html#0:1/1:1/1:1x1:-:-:-:0
   T@52 "層38" link=- len=41 hash=11b2a2461287413d tail=[span#38:1/1:1/1:1x1:-:-:-:0:0:0:0:1:2000:d9249fa0ad6a374d3 | span#39:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:df28751acdbe1704f]
   T@55 "底" link=- len=42 hash=3bcb26338caf9df1 tail=[span#39:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:df28751acdbe1704f | span#40:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
 layout-no-relations	blocks=1 hash=6088926aba341a42 anchors=[]
-layout-all	blocks=1 hash=ac5d9901a8553aed anchors=[]
+layout-all	blocks=1 hash=23f1dc84dfb42ce4 anchors=[]
 
 ## deep-300
 plain	層0\n層50\n層100\n層150\n層200\n層250\n底
@@ -1290,7 +1290,7 @@ note	今の値: 位置を CFI にして戻すと、本文の位置から外れ�
 plain	「\n引用の段落\n」\n後
 anchors	[]
 semantics	[]
-B0 tag=body class=- len=2 hash=41ba2f2bb4cac29c tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
+B0 tag=body class=- len=2 hash=dd5a453521a16d36 tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:3000:dec0f52411f66d464]
   T@0 "「" link=- len=4 hash=f7d74affb05dd150 tail=[q#1:1/2:1/1:1x1:-:-:-:0:0:0:1:1:1001:d7878c87d306deab3 | q#1:1/2:1/1:1x1:-:-:-:0:0:0:1:1:1001:d7878c87d306deab3]
 B1 tag=p class=- len=4 hash=007eb792d3157131 tail=[q#1:1/2:1/1:1x1:-:-:-:0:0:0:1:1:1001:d7878c87d306deab3 | p#2:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
   T@2 "引用の段落" link=- len=4 hash=007eb792d3157131 tail=[q#1:1/2:1/1:1x1:-:-:-:0:0:0:1:1:1001:d7878c87d306deab3 | p#2:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
@@ -1299,7 +1299,7 @@ B2 tag=body class=- len=3 hash=83806970f9f41499 tail=[body#0:1/1:1/1:1x1:-:-:-:0
 B3 tag=p class=- len=3 hash=c42600c6c948e966 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:3000:dec0f52411f66d464 | p#1:2/2:1/1:1x1:-:-:-:0:0:1:0:0:0:d4a903a74c1651e71]
   T@10 "後" link=- len=3 hash=c42600c6c948e966 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:2:3000:dec0f52411f66d464 | p#1:2/2:1/1:1x1:-:-:-:0:0:1:0:0:0:d4a903a74c1651e71]
 layout-no-relations	blocks=4 hash=5327f205e23932e1 anchors=[]
-layout-all	blocks=4 hash=2f8de09b27263310 anchors=[]
+layout-all	blocks=4 hash=d1185ccb1319c41c anchors=[]
 
 ## video-with-fallback
 plain	前代替後
@@ -1382,15 +1382,15 @@ note	今の値: 位置を CFI にして戻すと、本文の位置から外れ�
 plain	前中\na\n後
 anchors	[]
 semantics	[]
-B0 tag=body class=- len=2 hash=41ba2f2bb4cac29c tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
+B0 tag=body class=- len=2 hash=2f1ec85189721fa6 tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#1:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d5df662911bb6479e]
   T@0 "前" link=- len=2 hash=fdda99ad00ea8ed3 tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:2000:d9c6562763b787afd]
   T@1 "中" link=- len=2 hash=2f1ec85189721fa6 tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#1:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d5df662911bb6479e]
 B1 tag=p class=- len=3 hash=c2a6b1a1cffc6c6e tail=[body#1:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d5df662911bb6479e | p#2:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
   T@3 "a" link=- len=3 hash=c2a6b1a1cffc6c6e tail=[body#1:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d5df662911bb6479e | p#2:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
 B2 tag=body class=- len=2 hash=2f1ec85189721fa6 tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#1:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d5df662911bb6479e]
   T@5 "後" link=- len=2 hash=2f1ec85189721fa6 tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#1:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d5df662911bb6479e]
-layout-no-relations	blocks=3 hash=d67961e5f03cc845 anchors=[]
-layout-all	blocks=3 hash=92a002018e0b76bc anchors=[]
+layout-no-relations	blocks=3 hash=f348c9bc4680c9e4 anchors=[]
+layout-all	blocks=3 hash=a335e27207d6a478 anchors=[]
 
 ## body-with-attrs-inside
 plain	a\nb
@@ -1438,12 +1438,12 @@ layout-all	blocks=2 hash=75dc35a6c0a82289 anchors=[]
 plain	x\ny
 anchors	[]
 semantics	[]
-B0 tag=body class=- len=2 hash=41ba2f2bb4cac29c tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
+B0 tag=body class=- len=2 hash=00bcab798e74b9ff tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d5154899f60317a0b]
   T@0 "x" link=- len=2 hash=00bcab798e74b9ff tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d5154899f60317a0b]
 B1 tag=p class=- len=3 hash=874ec13c55f21a0e tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d5154899f60317a0b | p#1:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
   T@2 "y" link=- len=3 hash=874ec13c55f21a0e tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d5154899f60317a0b | p#1:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
 layout-no-relations	blocks=2 hash=a2d432cfe1f371ab anchors=[]
-layout-all	blocks=2 hash=b28152ed10d52dec anchors=[]
+layout-all	blocks=2 hash=3556dae0d199f4c9 anchors=[]
 
 ## unclosed-quote
 plain	b\n次
@@ -1641,12 +1641,12 @@ layout-all	blocks=2 hash=cee4ed2a0e262c4f anchors=[]
 plain	xyz
 anchors	[]
 semantics	[]
-B0 tag=body class=- len=2 hash=41ba2f2bb4cac29c tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
+B0 tag=body class=- len=2 hash=2ed49172469c255e tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:2000:d0061cb5dbb250674]
   T@0 "x" link=- len=4 hash=c5924329b23a2637 tail=[b#1:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:de0f530c757e969ad | i#2:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
   T@1 "y" link=- len=2 hash=2ed49172469c255e tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:2000:d0061cb5dbb250674]
   T@2 "z" link=- len=2 hash=2ed49172469c255e tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:2000:d0061cb5dbb250674]
 layout-no-relations	blocks=1 hash=c318104fe5eaba4c anchors=[]
-layout-all	blocks=1 hash=378f5b08d12c9abe anchors=[]
+layout-all	blocks=1 hash=9f481381b3feb1a0 anchors=[]
 
 ## implied-p
 plain	a\nb\nc
@@ -1688,12 +1688,12 @@ layout-all	blocks=1 hash=a17d0855e7e5ba5a anchors=[]
 plain	a\nb
 anchors	[]
 semantics	[]
-B0 tag=body class=- len=2 hash=41ba2f2bb4cac29c tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
+B0 tag=body class=- len=2 hash=5e33934ba8b85d74 tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d5249c53b86ea12aa]
   T@0 "a" link=- len=3 hash=c98b8c0d01f49d59 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d5249c53b86ea12aa | span#1:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
 B1 tag=body class=- len=3 hash=c98b8c0d01f49d59 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d5249c53b86ea12aa | span#1:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
   T@2 "b" link=- len=3 hash=c98b8c0d01f49d59 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d5249c53b86ea12aa | span#1:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
 layout-no-relations	blocks=2 hash=bce18a04fa2842fb anchors=[]
-layout-all	blocks=2 hash=29ba4776686ba1d2 anchors=[]
+layout-all	blocks=2 hash=75498bbce1090f7a anchors=[]
 
 ## ruby-rtc
 plain	漢x後
@@ -1783,12 +1783,12 @@ note	今の値: DOCTYPE の内部サブセットの終わり ` ]>` が本文に�
 plain	 ]>\n本文
 anchors	[]
 semantics	[]
-B0 tag=body class=- len=2 hash=41ba2f2bb4cac29c tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
+B0 tag=body class=- len=2 hash=00bcab798e74b9ff tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d5154899f60317a0b]
   T@0 " ]>" link=- len=2 hash=41ba2f2bb4cac29c tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
 B1 tag=p class=- len=3 hash=874ec13c55f21a0e tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d5154899f60317a0b | p#1:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
   T@4 "本文" link=- len=3 hash=874ec13c55f21a0e tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:1:1000:d5154899f60317a0b | p#1:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
 layout-no-relations	blocks=2 hash=b804eabe592930cc anchors=[]
-layout-all	blocks=2 hash=4556ad15528e2b42 anchors=[]
+layout-all	blocks=2 hash=273350cbe262602b anchors=[]
 
 ## raw-html-body-attrs
 plain	本文
@@ -1856,12 +1856,12 @@ note	今の値: `<body>` の前の要素も、本文に入る
 plain	前\na
 anchors	[]
 semantics	[]
-B0 tag=body class=- len=2 hash=41ba2f2bb4cac29c tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
+B0 tag=body class=- len=2 hash=4dfaef30892e3793 tail=[html#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | body#0:2/2:1/1:1x1:-:-:-:0:0:1:0:1:1000:d2068b663538016db]
   T@0 "前" link=- len=3 hash=ecab00446e471a85 tail=[body#0:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763 | span#0:1/2:1/1:1x1:-:-:-:0:0:0:1:0:2:d9adfb19aaefc3fc1]
 B1 tag=p class=- len=3 hash=dacd49e68c4d5b42 tail=[body#0:2/2:1/1:1x1:-:-:-:0:0:1:0:1:1000:d2068b663538016db | p#1:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
   T@2 "a" link=- len=3 hash=dacd49e68c4d5b42 tail=[body#0:2/2:1/1:1x1:-:-:-:0:0:1:0:1:1000:d2068b663538016db | p#1:1/1:1/1:1x1:-:-:-:0:0:0:0:0:0:deafe06f561d94763]
-layout-no-relations	blocks=2 hash=e525a44614fe82c0 anchors=[]
-layout-all	blocks=2 hash=62e5de65338aa90c anchors=[]
+layout-no-relations	blocks=2 hash=5cd823c5b6664afe anchors=[]
+layout-all	blocks=2 hash=861a2bbd90d4171f anchors=[]
 
 ## raw-second-body
 plain	a\nb

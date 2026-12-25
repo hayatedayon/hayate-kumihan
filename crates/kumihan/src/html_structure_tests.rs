@@ -258,7 +258,7 @@ fn inline_line(elems: &ElemTable, inline: &Inline) -> String {
             fnv(markup),
             ctx_summary(elems, ctx)
         ),
-        Inline::Break { char_offset } => format!("BR@{char_offset}"),
+        Inline::Break { char_offset, .. } => format!("BR@{char_offset}"),
         Inline::CellEnd { ctx, char_offset } => {
             format!("CE@{char_offset} {}", ctx_summary(elems, ctx))
         }
