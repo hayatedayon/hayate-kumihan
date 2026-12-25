@@ -429,3 +429,213 @@ fn many_spaces_do_not_take_quadratic_lookahead() {
         }
     }
 }
+
+/// 行内要素が語の途中で始まっても終わっても、そこでは折り返さない。
+#[test]
+fn inline_elements_do_not_open_a_break_inside_a_word() {
+    for (body, words) in [
+        (
+            "con<em>cern</em>ed con<a href=\"#x\">cern</a>ed con<span>cern</span>ed",
+            "concerned concerned concerned",
+        ),
+        (
+            "“<em>again</em>,” “<em>again</em>,” “<em>again</em>,”",
+            "“again,” “again,” “again,”",
+        ),
+        (
+            "note<a href=\"#n\">1</a> note<a href=\"#n\">2</a> note<a href=\"#n\">3</a>",
+            "note1 note2 note3",
+        ),
+        (
+            "של<em>ום</em> של<em>ום</em> של<em>ום</em> של<em>ום</em>",
+            "שלום שלום שלום שלום",
+        ),
+    ] {
+        let words: Vec<&str> = words.split(' ').collect();
+        // どの語も行に収まる幅。
+        for width in (130..230).step_by(10) {
+            let lines = lines(
+                &format!("<p>{body}</p>"),
+                "p { hyphens: none }",
+                false,
+                width as f32,
+            );
+            let chars: Vec<char> = words.join(" ").chars().collect();
+            for pair in lines.windows(2) {
+                let end = pair[0].iter().map(|g| g.char_offset).max().unwrap() as usize;
+                let next = pair[1].iter().map(|g| g.char_offset).min().unwrap() as usize;
+                assert!(
+                    chars[end..next].contains(&' ') || chars[next - 1] == ' ',
+                    "{body} {width}: {end} {next}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn soft_hyphens_break_only_when_hyphens_allow_them() {
+    let body = "<p>aaaa abcdef\u{ad}ghijkl aaaa abcdef\u{ad}ghijkl</p>";
+    let split = |css: &str| {
+        (150..220).step_by(5).any(|width| {
+            lines(body, css, false, width as f32)
+                .iter()
+                .any(|line| line.first().is_some_and(|g| g.ch == 'g'))
+        })
+    };
+    assert!(split("p { hyphens: manual }"));
+    assert!(!split("p { hyphens: none }"));
+}
+
+#[test]
+fn break_all_and_japanese_still_break_at_element_boundaries() {
+    let break_all = lines(
+        "<p>abcd<em>efgh</em>ijkl</p>",
+        "p { word-break: break-all }",
+        false,
+        100.0,
+    );
+    assert!(break_all.len() > 1);
+    let japanese =
+        |body: &str| -> Vec<usize> { lines(body, "", false, 150.0).iter().map(Vec::len).collect() };
+    assert_eq!(
+        japanese("<p>吾輩は猫である。名前はまだ無い。どこで生れたか見当がつかぬ。</p>"),
+        japanese("<p>吾輩は<em>猫で</em>ある。名前は<a href=\"#x\">まだ無い</a>。どこで生<span>れたか見当</span>がつかぬ。</p>"),
+    );
+}
+
+/// 語を分けた要素が長い段落でも、時間が 2 乗に増えない。
+#[test]
+fn many_inline_elements_do_not_take_quadratic_time() {
+    for unit in [
+        "<span>a</span>",
+        "<span>ש</span>",
+        "<em>ab</em>\u{ad}",
+        "<span>漢</span>",
+    ] {
+        crate::test_scaling::assert_not_quadratic(unit, 2_000, |n| {
+            let body = format!("<p>{}</p>", unit.repeat(n));
+            let stopwatch = crate::test_scaling::Stopwatch::start();
+            let laid = pages(&body, "", false, 300.0);
+            assert!(!laid.is_empty());
+            stopwatch.elapsed()
+        });
+    }
+}
+
+/// 要素で分かれた語をハイフンの位置まで戻して分けるときは、行末にハイフンを描く。
+#[test]
+fn a_hyphenated_word_split_by_an_element_draws_its_hyphen() {
+    let body = "<p>consider<em>ation</em> consider<em>ation</em> consider<em>ation</em></p>";
+    let text: Vec<char> = "consideration consideration consideration"
+        .chars()
+        .collect();
+    let mut hyphenated = 0;
+    for width in (130..330).step_by(1) {
+        let lines = lines(body, "", false, width as f32);
+        for pair in lines.windows(2) {
+            let next = pair[1].iter().map(|g| g.char_offset).min().unwrap() as usize;
+            if text[next - 1] == ' ' || text[next] == ' ' {
+                continue;
+            }
+            let end = pair[0].iter().map(|g| g.x + g.cell_w).fold(0.0, f32::max);
+            if pair[0].iter().any(|g| g.ch == '-') {
+                hyphenated += 1;
+                assert!(end <= 40.0 + width as f32 + 0.5, "{width}: {end}");
+            } else {
+                // ハイフンが収まる空きがあるのに描かないことは無い。
+                assert!(end + 12.0 > 40.0 + width as f32, "{width}: {next} {end}");
+            }
+        }
+    }
+    assert!(hyphenated > 0);
+}
+
+/// 行ごとの、置いた字の位置。
+fn offsets(body: &str, css: &str, width: f32) -> Vec<Vec<u32>> {
+    lines(body, css, false, width)
+        .iter()
+        .map(|line| {
+            let mut at: Vec<u32> = line.iter().map(|g| g.char_offset).collect();
+            at.sort_unstable();
+            at
+        })
+        .collect()
+}
+
+#[test]
+fn an_element_holding_only_a_no_break_space_changes_no_line() {
+    for (plain, marked) in [
+        (
+            "10\u{a0}000 10\u{a0}000 10\u{a0}000 10\u{a0}000",
+            "10<span>\u{a0}</span>000 10<span>\u{a0}</span>000 10<span>\u{a0}</span>000 10<span>\u{a0}</span>000",
+        ),
+        (
+            "le «\u{202f}mot » le «\u{202f}mot » le «\u{202f}mot »",
+            "le «<span>\u{202f}</span>mot » le «<span>\u{202f}</span>mot » le «<span>\u{202f}</span>mot »",
+        ),
+    ] {
+        for css in ["p { hyphens: none }", ""] {
+            for width in (90..260).step_by(3) {
+                assert_eq!(
+                    offsets(&format!("<p>{marked}</p>"), css, width as f32),
+                    offsets(&format!("<p>{plain}</p>"), css, width as f32),
+                    "{marked} {width}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_wbr_still_breaks_a_word() {
+    for (body, css) in [
+        ("<p>abcdefgh<wbr>ijklmnop</p>", "p { hyphens: none }"),
+        (
+            "<p>가나다라마바<wbr>사아자차카타</p>",
+            "p { word-break: keep-all }",
+        ),
+    ] {
+        let lines = lines(body, css, false, 150.0);
+        assert_eq!(lines.len(), 2, "{body}");
+    }
+}
+
+#[test]
+fn right_to_left_words_split_by_elements_stay_whole() {
+    let text = "שלום עולם שלום עולם שלום עולם";
+    let body = "<p>ש<b>לו</b>ם עו<i>לם</i> ש<b>לו</b>ם עו<i>לם</i> ש<b>לו</b>ם עו<i>לם</i></p>";
+    let words: Vec<&str> = text.split(' ').collect();
+    for width in (100..240).step_by(3) {
+        let lines = offsets(body, "", width as f32);
+        let mut from = 0u32;
+        for word in &words {
+            let end = from + word.chars().count() as u32;
+            let on = lines
+                .iter()
+                .filter(|line| line.iter().any(|at| (from..end).contains(at)))
+                .count();
+            assert_eq!(on, 1, "{word} {width}");
+            from = end + 1;
+        }
+    }
+}
+
+#[test]
+fn keep_all_stays_across_soft_hyphens_when_hyphens_are_none() {
+    let css = "p { word-break: keep-all; hyphens: none }";
+    for word in [
+        "가나\u{ad}다라",
+        "가나\u{ad}\u{ad}다라",
+        "가나\u{ad}<b>다라</b>",
+        "가나<b>\u{ad}다라</b>",
+    ] {
+        let body = format!("<p>{word} {word} {word} {word}</p>");
+        for width in (90..220).step_by(5) {
+            for line in lines(&body, css, false, width as f32) {
+                let letters = line.iter().filter(|g| g.ch != ' ').count();
+                assert_eq!(letters % 4, 0, "{word} {width}");
+            }
+        }
+    }
+}

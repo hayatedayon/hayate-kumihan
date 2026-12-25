@@ -493,7 +493,8 @@ mod tests {
             annotation: false,
             turned: true,
             joined: false,
-            overflow_wrap: crate::css::OverflowWrap::Normal,
+            before_soft_hyphen: false,
+            wrap: crate::layout::word_joins::WordWrap::Normal,
             effects: None,
             z_index: 0,
         };

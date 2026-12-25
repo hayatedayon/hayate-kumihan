@@ -96,6 +96,7 @@ use svg::{
 };
 #[cfg(test)]
 use svg::{MAX_SVG_BOOK_IMAGES, MAX_SVG_ELEMENTS};
+use word_joins::WordWrap;
 
 /// 同じ整形の区間で共有する、まれな装飾（リンク・圏点・下線・背景・字形の上下ずれなど）。
 ///
@@ -168,9 +169,11 @@ struct Glyph {
     turned: bool,
     /// 直前の字形との間で行を折り返さない（`word_joins`）。
     joined: bool,
-    /// `overflow-wrap`。`break-word` と `anywhere` の字の語は、行より長いときだけ字の間で分ける。
-    /// `anywhere` は、表の列の最小の幅も字の単位で数える。
-    overflow_wrap: crate::css::OverflowWrap,
+    /// 本文でこの字形の直後がソフトハイフンで、`hyphens: none` なのでそこでは折り返さない。
+    before_soft_hyphen: bool,
+    /// `word-break: break-all` と `overflow-wrap`。`break-word` と `anywhere` の字の語は、行より長い
+    /// ときだけ字の間で分ける。`anywhere` は、表の列の最小の幅も字の単位で数える。
+    wrap: WordWrap,
     /// Shared decorations for the whole shaped run (shadow /
     /// transform / clip / filter / mask); `None` when plain, so
     /// cloning a glyph for line breaking stays cheap.
@@ -380,6 +383,16 @@ impl Item {
             Item::Ruby { base, .. } => base.first_mut(),
             Item::Tcy { glyphs, .. } | Item::Sideways(glyphs) | Item::VerticalRun(glyphs) => {
                 glyphs.first_mut()
+            }
+            _ => None,
+        }
+    }
+    fn last_glyph_mut(&mut self) -> Option<&mut Glyph> {
+        match self {
+            Item::Glyph(g) => Some(g),
+            Item::Ruby { base, .. } => base.last_mut(),
+            Item::Tcy { glyphs, .. } | Item::Sideways(glyphs) | Item::VerticalRun(glyphs) => {
+                glyphs.last_mut()
             }
             _ => None,
         }
@@ -1719,6 +1732,13 @@ fn push_horizontal_text(
     let mut offset = base_offset;
     let mut first = true;
     for part in text.split('\u{00ad}') {
+        // `hyphens: none` のソフトハイフンは折り返す所ではない。`keep-all` の字の並びが、そこを
+        // またいで続くように、直前の字形に印を付ける（前の run の末尾の字のこともある）。
+        if !first && style.hyphens == Hyphens::None {
+            if let Some(g) = items.iter_mut().rev().find_map(Item::last_glyph_mut) {
+                g.before_soft_hyphen = true;
+            }
+        }
         if !first && style.hyphens != Hyphens::None {
             if let Some(mut hyphen) = shaper.shape("-", size, false, style, 0).into_iter().next() {
                 hyphen.annotation = true;
@@ -1762,8 +1782,11 @@ fn push_horizontal_text(
 /// `word-break: keep-all`: `from` から後ろの項目で、本文で続いている 2 つの字（字と数字）の間に、
 /// 折り返さない印を付ける。空白と約物の後では折り返せる。
 fn join_letter_units(items: &mut [Item], from: usize) {
-    // 直前の字の項目の、末尾の字と、その字の範囲の終わり。
-    let end_of = |g: &Glyph| (g.ch, g.char_offset.saturating_add(u32::from(g.char_len)));
+    // 直前の字の項目の、末尾の字と、その字の範囲の終わりと、直後がソフトハイフンか。
+    let end_of = |g: &Glyph| {
+        let end = g.char_offset.saturating_add(u32::from(g.char_len));
+        (g.ch, end, g.before_soft_hyphen)
+    };
     let mut previous = items[..from]
         .iter()
         .rev()
@@ -1781,8 +1804,8 @@ fn join_letter_units(items: &mut [Item], from: usize) {
             _ => {}
         }
         if let Some(g) = item.first_glyph_mut() {
-            if previous.is_some_and(|(ch, end)| {
-                end == g.char_offset
+            if previous.is_some_and(|(ch, end, soft)| {
+                (soft || g.char_offset == end)
                     && word_joins::is_letter_unit(ch)
                     && word_joins::is_letter_unit(g.ch)
             }) {
@@ -1796,7 +1819,7 @@ fn join_letter_units(items: &mut [Item], from: usize) {
 /// 行の末尾と `carry`（空なら `next`）の頭の間が切れないときは、切ってよい所まで行の末尾を `carry` へ
 /// 送る。行に切ってよい所が無い（並びが行より長い）ときは、字の範囲の境まで送る。
 /// 送ったら真。
-fn keep_joined(line: &mut Vec<Item>, carry: &mut Vec<Item>, next: &Item) -> bool {
+fn keep_joined(line: &mut Vec<Item>, carry: &mut Vec<Item>, next: &Item, max_len: f32) -> bool {
     let head = carry.first().unwrap_or(next);
     if !head.joined() {
         return false;
@@ -1806,23 +1829,27 @@ fn keep_joined(line: &mut Vec<Item>, carry: &mut Vec<Item>, next: &Item) -> bool
         return false;
     };
     let offset = head.first_glyph().map(|g| g.char_offset);
+    // `widths[k]` は `line[..k]` の幅。候補ごとに頭から足し直さないために、先に作る。
+    let widths: Vec<f32> = std::iter::once(0.0)
+        .chain(line.iter().scan(0.0, |sum, i| {
+            *sum += i.advance();
+            Some(*sum)
+        }))
+        .collect();
     let mut split = None;
-    let mut head_char = head.kinsoku_head_char();
     for k in (first + 1..line.len()).rev() {
         // 切る所より後ろの、最初の字の項目が、直前と切れないか。
-        let joined = match &line[k] {
-            Item::Indent(_) | Item::Space(_) => continue,
-            Item::Hyphen { .. } => false,
-            item => {
-                head_char = item.kinsoku_head_char();
-                item.joined()
-            }
+        let (joined, head_char) = match &line[k] {
+            // ハイフンの前では切らない（切ると、ハイフンが次の行の頭に来る）。
+            Item::Indent(_) | Item::Space(_) | Item::Hyphen { .. } => continue,
+            item => (item.joined(), item.kinsoku_head_char()),
         };
         let space = matches!(&line[k], Item::Glyph(g) if g.ch == ' ');
         if !joined
             && !space
             && !head_char.is_some_and(head_prohibited)
             && !line[k - 1].kinsoku_tail_char().is_some_and(end_prohibited)
+            && hyphen_fits(&line[k - 1], widths[k - 1], max_len)
         {
             split = Some(k);
             break;
@@ -1842,7 +1869,23 @@ fn keep_joined(line: &mut Vec<Item>, carry: &mut Vec<Item>, next: &Item) -> bool
     let mut moved = line.split_off(split);
     moved.append(carry);
     *carry = moved;
+    // 字の範囲の境で切ったときは、ハイフンが収まるとは限らないので、ここでも幅を見る。
+    let fits = line
+        .last()
+        .is_some_and(|last| hyphen_fits(last, widths[split - 1], max_len));
+    if let Some(Item::Hyphen { active, .. }) = line.last_mut() {
+        *active = fits;
+    }
     true
+}
+
+/// 行を `last` で終え、それがハイフンで分ける所なら、ハイフンを描いても行に収まるか。
+/// `before` は `last` より前の幅。
+fn hyphen_fits(last: &Item, before: f32, max_len: f32) -> bool {
+    match last {
+        Item::Hyphen { glyph, .. } => before + glyph.advance <= max_len,
+        _ => true,
+    }
 }
 
 /// 語の途中で改行しない字か。ASCII の記号と数字（今までどおり）、ラテン・ギリシャ・キリルの字、
@@ -5433,6 +5476,7 @@ fn chapter_segments(
                     });
                 }
             }
+            word_joins::join_across_items(items, vertical);
             settle_ranges(items);
             settle_ruby_hang(items);
             // Indent/margin alone (e.g. before a floated image)
@@ -6598,7 +6642,7 @@ fn split_word(glyphs: &[Glyph], room: f32) -> (Vec<Glyph>, Vec<Glyph>) {
 fn wraps_long_word(glyphs: &[Glyph]) -> bool {
     glyphs
         .first()
-        .is_some_and(|g| g.overflow_wrap != crate::css::OverflowWrap::Normal)
+        .is_some_and(|g| matches!(g.wrap, WordWrap::BreakWord | WordWrap::Anywhere))
 }
 
 /// Drop trailing space items from a finished line (they would
@@ -6850,7 +6894,7 @@ impl<'a> LineBreaker<'a> {
                     _ => item,
                 };
                 let mut carry = Vec::new();
-                if keep_joined(&mut line, &mut carry, next) {
+                if keep_joined(&mut line, &mut carry, next, max_len) {
                     self.carry = carry;
                     trim_trailing_spaces(&mut line);
                     return Some(self.finish(line, false));
@@ -6988,7 +7032,7 @@ impl<'a> LineBreaker<'a> {
                     }
                     moved.reverse();
                     if !moved.is_empty() {
-                        keep_joined(&mut line, &mut moved, next);
+                        keep_joined(&mut line, &mut moved, next, max_len);
                     }
                     self.carry = moved;
                     trim_trailing_spaces(&mut line);
@@ -7008,7 +7052,7 @@ impl<'a> LineBreaker<'a> {
                 }
                 moved.reverse();
                 if !moved.is_empty() {
-                    keep_joined(&mut line, &mut moved, next);
+                    keep_joined(&mut line, &mut moved, next, max_len);
                 }
                 self.carry = moved;
                 if matches!(item, Item::Space(_)) {
@@ -8302,7 +8346,7 @@ fn cell_min_content_len(cell: &TableCell) -> f32 {
 
 /// `overflow-wrap: anywhere` の本文の項目なら、その中の一番広い字の送り。
 fn anywhere_width(item: &Item) -> Option<f32> {
-    let anywhere = |g: &Glyph| g.overflow_wrap == crate::css::OverflowWrap::Anywhere;
+    let anywhere = |g: &Glyph| g.wrap == WordWrap::Anywhere;
     match item {
         Item::Glyph(g) if anywhere(g) => Some(g.advance),
         Item::Sideways(glyphs) if glyphs.first().is_some_and(anywhere) => {
@@ -12988,6 +13032,48 @@ mod glyph_tests {
     fn glyph_and_item_stay_small() {
         assert_eq!(std::mem::size_of::<Glyph>(), 64);
         assert_eq!(std::mem::size_of::<Item>(), 80);
+    }
+
+    /// 前進幅 0 の字と分ける位置が並んだ後ろで、つながる字の並びがあふれても、時間が 2 乗に増えない。
+    /// 前進幅が 0 の字は字体で変わるので、項目を直に作る。
+    #[test]
+    fn many_break_points_before_a_joined_run_do_not_take_quadratic_time() {
+        let glyph = |advance: f32, joined: bool| Glyph {
+            font_id: fontdb::ID::dummy(),
+            glyph_id: 0,
+            font_size: 21.0,
+            weight: fontdb::Weight::NORMAL,
+            flags: GlyphFlags::default(),
+            advance,
+            color: [0; 4],
+            deco: None,
+            char_offset: 0,
+            char_len: 1,
+            ch: 'a',
+            annotation: false,
+            turned: false,
+            joined,
+            before_soft_hyphen: false,
+            wrap: WordWrap::Normal,
+            effects: None,
+            z_index: 0,
+        };
+        crate::test_scaling::assert_not_quadratic("分ける位置", 40_000, |n| {
+            let mut line = vec![Item::Glyph(glyph(100.0, false))];
+            for _ in 0..n {
+                line.push(Item::Glyph(glyph(0.0, false)));
+                line.push(Item::Hyphen {
+                    glyph: glyph(10.0, false),
+                    active: false,
+                });
+            }
+            line.push(Item::Glyph(glyph(1.0, false)));
+            let next = Item::Glyph(glyph(10.0, true));
+            let mut carry = Vec::new();
+            let stopwatch = crate::test_scaling::Stopwatch::start();
+            keep_joined(&mut line, &mut carry, &next, 105.0);
+            stopwatch.elapsed()
+        });
     }
 
     /// 解析と組版の型の大きさが、今の値より大きくならないことを確かめる。章の解析のメモリは、

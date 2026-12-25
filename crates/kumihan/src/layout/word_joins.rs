@@ -5,7 +5,28 @@
 //! 字形の境で切る（はみ出さない）。漢字・かな・ハングルと、辞書で語に分ける文字（タイ・ラオ・
 //! クメール・ミャンマーなど）には、keep-all でないかぎり付けない。
 
-use super::Glyph;
+use super::{is_word_joiner, is_word_letter, Glyph, Item};
+use crate::css::OverflowWrap;
+
+/// 字の語を、行の途中でどう分けてよいか（`word-break: break-all` と `overflow-wrap`）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WordWrap {
+    Normal,
+    BreakWord,
+    Anywhere,
+    BreakAll,
+}
+
+impl WordWrap {
+    pub(super) fn of(break_all: bool, overflow_wrap: OverflowWrap) -> Self {
+        match overflow_wrap {
+            _ if break_all => Self::BreakAll,
+            OverflowWrap::BreakWord => Self::BreakWord,
+            OverflowWrap::Anywhere => Self::Anywhere,
+            _ => Self::Normal,
+        }
+    }
+}
 
 /// 空白などで語を分けて書き、語の途中で折り返さない文字の字か。
 fn is_spaced_script_letter(c: char) -> bool {
@@ -68,4 +89,107 @@ pub(super) fn is_letter_unit(c: char) -> bool {
     c.is_alphanumeric()
         // 結合する濁点・半濁点と、字形の指定。
         || matches!(u32::from(c), 0x3099 | 0x309a | 0xfe00..=0xfe0f | 0xe0100..=0xe01ef)
+}
+
+/// 語の字か、空白の字形の項目でなければ `None`。つなぐのは、本文の字の項目の間だけ。
+fn text_glyphs(item: &Item) -> Option<&[Glyph]> {
+    match item {
+        // 改行できない空白は語をつなぐ字なので、除くのは折り返せる空白だけ。
+        Item::Glyph(g) if !g.ch.is_whitespace() || is_word_joiner(g.ch) => {
+            Some(std::slice::from_ref(g))
+        }
+        Item::Sideways(glyphs) if !glyphs.is_empty() => Some(glyphs),
+        _ => None,
+    }
+}
+
+/// ブロックの項目がそろった後で、整形の呼び出し（行内要素）の境にも、切らない印を付ける。
+/// 間に何も無く隣り合う本文の項目の並びを 1 つずつ調べるので、時間は項目の数に比例する。
+pub(super) fn join_across_items(items: &mut [Item], vertical: bool) {
+    let mut start = 0;
+    while start < items.len() {
+        let len = items[start..]
+            .iter()
+            .take_while(|i| text_glyphs(i).is_some())
+            .count();
+        if len > 1 {
+            join_chain(&mut items[start..start + len], vertical);
+        }
+        start += len.max(1);
+    }
+}
+
+fn join_chain(chain: &mut [Item], vertical: bool) {
+    let breaks = spaced_breaks(chain);
+    for i in 1..chain.len() {
+        let (before, after) = chain.split_at_mut(i);
+        let (Some(a), Some(b)) = (
+            text_glyphs(&before[i - 1]).and_then(<[Glyph]>::last),
+            text_glyphs(&after[0]).and_then(<[Glyph]>::first),
+        ) else {
+            continue;
+        };
+        if b.joined || a.wrap == WordWrap::BreakAll || b.wrap == WordWrap::BreakAll {
+            continue;
+        }
+        // 欧文の語。縦書きの欧文は 1 字ずつ組み、要素が無くても字の間で折れるので、横書きだけ。
+        let word = |c: char| is_word_letter(c) || is_word_joiner(c);
+        let latin = !vertical
+            && word(a.ch)
+            && word(b.ch)
+            // 引用符どうしは字ごと。改行できない空白の前後では、要素が無くても折れない。
+            && !(is_word_joiner(a.ch)
+                && is_word_joiner(b.ch)
+                && !a.ch.is_whitespace()
+                && !b.ch.is_whitespace());
+        // 分かち書きする文字。2 つの字の範囲の間に、UAX #14 の切れ目が無いこと。
+        let spaced = !a.annotation
+            && !b.annotation
+            && (in_spaced_script(a.ch) || in_spaced_script(b.ch))
+            && breaks.as_ref().is_some_and(|breaks| {
+                let (low, high) = (
+                    a.char_offset.min(b.char_offset),
+                    a.char_offset.max(b.char_offset),
+                );
+                let next = breaks.partition_point(|&at| at <= low);
+                breaks.get(next).is_none_or(|&at| at > high)
+            });
+        if latin || spaced {
+            if let Some(g) = after[0].first_glyph_mut() {
+                g.joined = true;
+            }
+        }
+    }
+}
+
+/// 分かち書きする文字を含む並びの、本文の順の文字列で折り返せる所（字の位置。小さい順）。
+/// そういう字が無ければ `None`。
+fn spaced_breaks(chain: &[Item]) -> Option<Vec<u32>> {
+    let glyphs = || {
+        chain
+            .iter()
+            .filter_map(text_glyphs)
+            .flatten()
+            .filter(|g| !g.annotation)
+    };
+    if !glyphs().any(|g| is_spaced_script_letter(g.ch)) {
+        return None;
+    }
+    let mut chars: Vec<(u32, char)> = glyphs().map(|g| (g.char_offset, g.ch)).collect();
+    chars.sort_by_key(|&(at, _)| at);
+    chars.dedup_by_key(|&mut (at, _)| at);
+    let text: String = chars.iter().map(|&(_, c)| c).collect();
+    let offsets: Vec<(usize, u32)> = text
+        .char_indices()
+        .zip(&chars)
+        .map(|((byte, _), &(at, _))| (byte, at))
+        .collect();
+    Some(
+        unicode_linebreak::linebreaks(&text)
+            .filter_map(|(byte, _)| {
+                let i = offsets.binary_search_by_key(&byte, |&(b, _)| b).ok()?;
+                Some(offsets[i].1)
+            })
+            .collect(),
+    )
 }
