@@ -6,13 +6,15 @@
 //! image of a glyph from its placement and the [`Fonts`] with
 //! [`Fonts::glyph_image`].
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use swash::scale::image::Content as SwashContent;
+use swash::scale::outline::Outline;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
-use swash::zeno::{Command, Format, Transform, Vector};
+use swash::zeno::{Command, Format, Mask, Origin, PathData, Scratch, Transform, Vector};
 
 mod cblc;
 mod color_bitmap;
@@ -565,14 +567,24 @@ pub(crate) struct FontState {
     /// システムと利用者の字体の環境の鍵。システムの字体と利用者の字体が変わるときだけ作り直す
     /// （本の字体は鍵に入れないので、本の字体の出入りでは変わらない）。
     pub(crate) environment_key: LayoutEnvironmentKey,
-    /// The scaling context of swash. A glyph is drawn without keeping the image in swash's own
+    /// What a glyph is drawn with. A glyph is drawn without keeping the image in swash's own
     /// cache, which has no limit; what is kept is in `glyphs`.
-    scale_context: ScaleContext,
+    scaling: Scaling,
     /// The faces a glyph was drawn from, with the key swash tells them apart by. A face that is
     /// in the database but cannot be read is remembered as `None`; a face that is not in the
     /// database is not remembered. Forgotten with the glyph images of the face.
     render_fonts: HashMap<fontdb::ID, Option<RenderFont>>,
     glyphs: GlyphCache,
+}
+
+/// 字形を 1 つ描くのに使い回す物。
+#[derive(Default)]
+struct Scaling {
+    context: ScaleContext,
+    /// 大きさを確かめた輪郭。単色の字形は、この輪郭をそのまま塗る。
+    outline: Outline,
+    /// 塗るときの作業域。
+    raster: Scratch,
 }
 
 /// What a glyph image is looked up by: the face, the glyph, the size in device pixels (as bits),
@@ -893,7 +905,7 @@ const MAX_GLYPH_DEVICE_SIZE: f32 = 16_384.0;
 /// The pixels the outline of a glyph covers, bounded from its control points
 /// (a curve stays inside the box of its points). `Some(u64::MAX)` for
 /// coordinates that are not finite.
-fn outline_pixels(commands: &[Command]) -> Option<u64> {
+fn outline_pixels(commands: impl IntoIterator<Item = impl Borrow<Command>>) -> Option<u64> {
     let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
     let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
     let mut any = false;
@@ -905,7 +917,7 @@ fn outline_pixels(commands: &[Command]) -> Option<u64> {
         max_y = max_y.max(y);
     };
     for command in commands {
-        match command {
+        match command.borrow() {
             Command::MoveTo(a) | Command::LineTo(a) => add(a.x, a.y),
             Command::QuadTo(a, b) => {
                 add(a.x, a.y);
@@ -978,7 +990,7 @@ fn fake_italic() -> Transform {
 /// Draw the glyph of `key`: its image, `Ok(None)` when it has nothing to
 /// draw, or why it cannot be drawn.
 fn draw_glyph(
-    context: &mut ScaleContext,
+    scaling: &mut Scaling,
     png_cache: &mut color_bitmap::PngCache,
     font: &RenderFont,
     key: &GlyphKey,
@@ -987,15 +999,14 @@ fn draw_glyph(
     // Size the glyph before drawing it: the image is allocated whole, and an allocation
     // that fails ends the process, which no guard can stop. An outline is sized from its
     // points; a colour bitmap sizes itself before it is decoded.
-    let commands = outline_commands(context, font, key);
-    if commands
-        .as_deref()
-        .and_then(outline_pixels)
-        .is_some_and(|pixels| pixels > MAX_GLYPH_PIXELS)
+    let scaled = scale_glyph(&mut scaling.context, &mut scaling.outline, font, key);
+    if scaled.is_some()
+        && outline_pixels(scaling.outline.path().commands())
+            .is_some_and(|pixels| pixels > MAX_GLYPH_PIXELS)
     {
         return Err(GlyphError::TooLarge);
     }
-    let image = match render_image(context, png_cache, font, key) {
+    let image = match render_image(scaling, png_cache, font, key, scaled) {
         Rendering::Image(image) => image,
         Rendering::Refused => return Err(GlyphError::TooLarge),
         Rendering::Nothing => {
@@ -1113,28 +1124,64 @@ enum Rendering {
     Nothing,
 }
 
+/// Which outline [`scale_glyph`] left in the buffer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scaled {
+    /// The glyph's own outline.
+    Plain,
+    /// The outlines of its colour layers: the glyph has none of its own.
+    Layers,
+}
+
+/// Scale the outline of the glyph into `outline`, slanted if the key says so.
+fn scale_glyph(
+    context: &mut ScaleContext,
+    outline: &mut Outline,
+    font: &RenderFont,
+    key: &GlyphKey,
+) -> Option<Scaled> {
+    let mut scaler = scaler(context, font.font_ref(), key);
+    let scaled = if scaler.scale_outline_into(key.glyph_id, outline) {
+        Scaled::Plain
+    } else if scaler.scale_color_outline_into(key.glyph_id, outline) {
+        Scaled::Layers
+    } else {
+        return None;
+    };
+    if key.flags.contains(GlyphFlags::FAKE_ITALIC) {
+        outline.transform(&fake_italic());
+    }
+    Some(scaled)
+}
+
 /// 字形を描く。最初のパレットの色の輪郭、最も合う大きさの色のビットマップ、輪郭の順に試す。
 ///
 /// 色のビットマップは swash に描かせず、[`color_bitmap`] で読み、大きさを決め、確保する前に断る
 /// （字体は、運ぶときは小さく拡大すると大きいビットマップを持てるし、実際より小さいと言い張る
-/// こともできる）。swash が描くのは輪郭だけ。
+/// こともできる）。swash が描くのは色の輪郭だけ。単色の輪郭は、大きさを確かめたときの物を塗る
+/// （縮尺とヒンティングを 2 回しない）。
 fn render_image(
-    context: &mut ScaleContext,
+    scaling: &mut Scaling,
     png_cache: &mut color_bitmap::PngCache,
     font: &RenderFont,
     key: &GlyphKey,
+    scaled: Option<Scaled>,
 ) -> Rendering {
     let first = {
-        let mut scaler = scaler(context, font.font_ref(), key);
-        Render::new(&[Source::ColorOutline(0)])
-            .format(Format::Alpha)
-            .offset(Vector::new(0.0, 0.0))
-            .transform(
-                key.flags
-                    .contains(GlyphFlags::FAKE_ITALIC)
-                    .then(fake_italic),
-            )
-            .render(&mut scaler, key.glyph_id)
+        let mut scaler = scaler(&mut scaling.context, font.font_ref(), key);
+        if scaler.has_color_outlines() {
+            Render::new(&[Source::ColorOutline(0)])
+                .format(Format::Alpha)
+                .offset(Vector::new(0.0, 0.0))
+                .transform(
+                    key.flags
+                        .contains(GlyphFlags::FAKE_ITALIC)
+                        .then(fake_italic),
+                )
+                .render(&mut scaler, key.glyph_id)
+        } else {
+            None
+        }
     };
     if let Some(image) = first {
         return Rendering::Image(image);
@@ -1163,35 +1210,24 @@ fn render_image(
             return Rendering::Image(image);
         }
     }
-    let mut scaler = scaler(context, font.font_ref(), key);
-    Render::new(&[Source::Outline])
-        .format(Format::Alpha)
-        .offset(Vector::new(0.0, 0.0))
-        .transform(
-            key.flags
-                .contains(GlyphFlags::FAKE_ITALIC)
-                .then(fake_italic),
-        )
-        .render(&mut scaler, key.glyph_id)
-        .map_or(Rendering::Nothing, Rendering::Image)
+    if scaled != Some(Scaled::Plain) {
+        return Rendering::Nothing;
+    }
+    Rendering::Image(fill_outline(&scaling.outline, &mut scaling.raster))
 }
 
-/// The commands of the outline of a glyph (used to size it before it is drawn).
-fn outline_commands(
-    context: &mut ScaleContext,
-    font: &RenderFont,
-    key: &GlyphKey,
-) -> Option<Box<[Command]>> {
-    use swash::zeno::PathData as _;
-    let mut scaler = scaler(context, font.font_ref(), key);
-    let mut outline = scaler
-        .scale_outline(key.glyph_id)
-        .or_else(|| scaler.scale_color_outline(key.glyph_id))?;
-    if key.flags.contains(GlyphFlags::FAKE_ITALIC) {
-        outline.transform(&fake_italic());
-    }
-    let commands: Box<[Command]> = outline.path().commands().collect();
-    Some(commands)
+/// Fill a one-colour outline into a mask, the way swash's `Render` does for `Source::Outline`.
+fn fill_outline(outline: &Outline, raster: &mut Scratch) -> swash::scale::image::Image {
+    let mut image = swash::scale::image::Image::new();
+    let data = &mut image.data;
+    image.placement = Mask::with_scratch(outline.path(), raster)
+        .format(Format::Alpha)
+        .origin(Origin::BottomLeft)
+        .inspect(|format, width, height| data.resize(format.buffer_size(width, height), 0))
+        .render_into(&mut data[..], None);
+    image.content = SwashContent::Mask;
+    image.source = Source::Outline;
+    image
 }
 
 /// 字体の環境の鍵のうち、システムの字体の部分。家族名・太さ・傾き・幅・面の番号・等幅か・PostScript 名を面ごとに混ぜてから、
@@ -1295,7 +1331,7 @@ impl Fonts {
                 book_fonts: HashMap::new(),
                 generation: 0,
                 environment_key,
-                scale_context: ScaleContext::new(),
+                scaling: Scaling::default(),
                 render_fonts: HashMap::new(),
                 glyphs: GlyphCache::new(),
             })),
@@ -1545,7 +1581,7 @@ impl Fonts {
         let mut state = self.lock();
         let FontState {
             system,
-            scale_context,
+            scaling,
             render_fonts,
             glyphs,
             ..
@@ -1600,7 +1636,7 @@ impl Fonts {
         // points; a colour bitmap sizes itself before it is decoded.
         let drawing = match font {
             None => Err(GlyphError::Failed),
-            Some(font) => draw_glyph(scale_context, &mut glyphs.png, font, &key, scale),
+            Some(font) => draw_glyph(scaling, &mut glyphs.png, font, &key, scale),
         };
         glyphs.insert(key, drawing.clone());
         drawing
@@ -1843,8 +1879,8 @@ mod tests {
 
     #[test]
     fn outline_pixels_counts_the_box_of_the_points() {
-        assert_eq!(outline_pixels(&[]), None);
-        assert_eq!(outline_pixels(&[Command::Close]), None);
+        assert_eq!(outline_pixels([Command::Close; 0]), None);
+        assert_eq!(outline_pixels([Command::Close]), None);
     }
 
     fn key(glyph_id: u16) -> GlyphKey {
@@ -1902,6 +1938,101 @@ mod tests {
             (cache.order.len(), cache.images.len(), cache.bytes),
             (0, 0, 0)
         );
+    }
+
+    /// 単色の字形は `Render` を通さずに塗るので、`Render` が描く画素と同じことを確かめる。
+    #[test]
+    fn an_outline_is_filled_as_swash_renders_it() {
+        use crate::display::DisplayItem;
+        use crate::{Book, Engine, LayoutSettings};
+        let cases: [(&str, &[u8]); 4] = [
+            (
+                "HayateTestSerif",
+                include_bytes!("../tests/fonts/HayateTestSerif.ttf"),
+            ),
+            (
+                "HayateTestHinted",
+                include_bytes!("../tests/fonts/HayateTestHinted.ttf"),
+            ),
+            (
+                "HayateTestCff",
+                include_bytes!("../tests/fonts/HayateTestCff.otf"),
+            ),
+            (
+                "HayateTestVariable",
+                include_bytes!("../tests/fonts/HayateTestVariable.ttf"),
+            ),
+        ];
+        for (family, bytes) in cases {
+            let mut engine = Engine::builder().system_fonts(false).build();
+            engine.load_user_font_bytes(bytes).unwrap();
+            let book = Book::from_html("<p>abgあ永、。</p>", "t").unwrap();
+            let settings = LayoutSettings {
+                font_family: family.to_string(),
+                ..Default::default()
+            };
+            let pages = engine
+                .session(book)
+                .unwrap()
+                .layout(&settings)
+                .unwrap()
+                .pages;
+            let mut context = ScaleContext::new();
+            let mut drawn = 0;
+            for item in &pages[0].items {
+                let DisplayItem::Glyph(g) = item else {
+                    continue;
+                };
+                for (size, flags) in [
+                    (13.0, GlyphFlags::empty()),
+                    (21.0, GlyphFlags::FAKE_ITALIC),
+                    (21.0, GlyphFlags::DISABLE_HINTING),
+                    (400.0, GlyphFlags::empty()),
+                ] {
+                    let mut g = g.clone();
+                    g.font_size = size;
+                    g.draw = GlyphPlacement::draw_bits(flags, false);
+                    let key = GlyphKey {
+                        font_id: g.font_id.0,
+                        glyph_id: g.glyph_id,
+                        size_bits: size.to_bits(),
+                        weight: g.weight.0,
+                        flags,
+                    };
+                    // その字を実際に持つ面から描く。
+                    let data = engine.fonts().font_data(g.font_id).expect("a face");
+                    let font = swash::FontRef::from_index(data.bytes(), data.face_index() as usize)
+                        .unwrap();
+                    let mut scaler = scaler(&mut context, font, &key);
+                    let expected = Render::new(&[Source::Outline])
+                        .format(Format::Alpha)
+                        .offset(Vector::new(0.0, 0.0))
+                        .transform(flags.contains(GlyphFlags::FAKE_ITALIC).then(fake_italic))
+                        .render(&mut scaler, key.glyph_id);
+                    let actual = engine.fonts().glyph_image(&g, 1.0).expect("drawn");
+                    let expected =
+                        expected.filter(|image| image.placement.width * image.placement.height > 0);
+                    assert_eq!(
+                        actual.as_ref().map(|i| (i.left, i.top, i.width, i.height)),
+                        expected.as_ref().map(|i| {
+                            let p = i.placement;
+                            (p.left, p.top, p.width, p.height)
+                        }),
+                        "{family} {} {size} {flags:?}",
+                        g.ch
+                    );
+                    if let (Some(actual), Some(expected)) = (actual, expected) {
+                        assert!(
+                            *actual.data == expected.data[..],
+                            "{family} {} {size} {flags:?}",
+                            g.ch
+                        );
+                        drawn += 1;
+                    }
+                }
+            }
+            assert!(drawn >= 8, "{family} {drawn}");
+        }
     }
 
     #[test]
