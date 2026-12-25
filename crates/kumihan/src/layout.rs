@@ -10173,7 +10173,10 @@ fn settle_ruby_hang(items: &mut [Item]) {
         }
         let limit = base.first().map_or(0.0, |g| g.font_size) / 2.0;
         let room = |item: Option<&Item>| match item {
-            Some(Item::Glyph(g)) if !g.annotation && ruby_hang_char(g.ch) => {
+            // 上付き・下付きの字は読みの側へ寄るので、掛けない。
+            Some(Item::Glyph(g))
+                if !g.annotation && g.baseline_shift() == 0.0 && ruby_hang_char(g.ch) =>
+            {
                 limit.min(g.advance / 2.0)
             }
             _ => 0.0,
@@ -10531,10 +10534,11 @@ fn place_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: 
         y += gaps.get(idx).copied().unwrap_or(0.0);
         match item {
             Item::Glyph(g) => {
-                let cell_x = x_center - g.font_size / 2.0;
+                // `vertical-align` の上げ下げは、縦の列では右と左へのずれ。
+                let cell_x = x_center - g.font_size / 2.0 + g.baseline_shift() * g.font_size;
                 decorate(page, g, cell_x, y, g.font_size, g.advance, true);
                 links.note(page, g, cell_x, y, g.font_size, g.advance);
-                emit_emphasis_vertical(page, g, x_center, y);
+                emit_emphasis_vertical(page, g, cell_x + g.font_size / 2.0, y);
                 ink.push(
                     page,
                     placement(
@@ -10616,11 +10620,15 @@ fn place_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: 
             Item::Tcy { glyphs, cell } => {
                 let total: f32 = glyphs.iter().map(|g| g.advance).sum();
                 let size = glyphs.first().map(|g| g.font_size).unwrap_or(*cell);
-                let mut x = x_center - total / 2.0;
+                let shift = glyphs
+                    .first()
+                    .map_or(0.0, |g| g.baseline_shift() * g.font_size);
+                let mut x = x_center - total / 2.0 + shift;
                 let gy = y + (cell - size) / 2.0;
                 for g in glyphs {
-                    decorate(page, g, x_center - cell / 2.0, y, *cell, *cell, true);
-                    links.note(page, g, x_center - cell / 2.0, y, *cell, *cell);
+                    let left = x_center - cell / 2.0 + shift;
+                    decorate(page, g, left, y, *cell, *cell, true);
+                    links.note(page, g, left, y, *cell, *cell);
                     ink.push(page, placement(g, x, gy, g.advance, size, false));
                     x += g.advance;
                 }
@@ -10628,35 +10636,11 @@ fn place_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: 
             }
             Item::Sideways(glyphs) => {
                 for g in glyphs {
-                    decorate(
-                        page,
-                        g,
-                        x_center - g.font_size / 2.0,
-                        y,
-                        g.font_size,
-                        g.advance,
-                        true,
-                    );
-                    links.note(
-                        page,
-                        g,
-                        x_center - g.font_size / 2.0,
-                        y,
-                        g.font_size,
-                        g.advance,
-                    );
-                    emit_emphasis_vertical(page, g, x_center, y);
-                    ink.push(
-                        page,
-                        placement(
-                            g,
-                            x_center - g.font_size / 2.0,
-                            y,
-                            g.font_size,
-                            g.advance,
-                            true,
-                        ),
-                    );
+                    let cell_x = x_center - g.font_size / 2.0 + g.baseline_shift() * g.font_size;
+                    decorate(page, g, cell_x, y, g.font_size, g.advance, true);
+                    links.note(page, g, cell_x, y, g.font_size, g.advance);
+                    emit_emphasis_vertical(page, g, cell_x + g.font_size / 2.0, y);
+                    ink.push(page, placement(g, cell_x, y, g.font_size, g.advance, true));
                     y += g.advance;
                 }
             }

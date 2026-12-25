@@ -675,3 +675,36 @@ fn a_limit_of_one_item_keeps_the_first_one() {
     assert_eq!((p.items().len(), p.lines().len()), (1, 1));
     assert_eq!(p.range().range().end(), p.lines()[0].range().range().end());
 }
+
+#[test]
+fn a_raised_character_in_a_column_stays_in_its_line_and_carries_the_caret() {
+    let p = page(
+        "<p style=\"text-indent:0\">あ<sup>い</sup>う</p>",
+        WritingMode::Vertical,
+    );
+    let plain = page(
+        "<p style=\"text-indent:0\">あいう</p>",
+        WritingMode::Vertical,
+    );
+    let line = &p.lines()[0];
+    assert_eq!(p.lines().len(), 1);
+    assert_eq!(line.rect().x, plain.lines()[0].rect().x);
+    assert_eq!(line.rect().width, plain.lines()[0].rect().width);
+    let raised = p
+        .items()
+        .iter()
+        .find_map(|item| match item {
+            DisplayItem::Glyph(g) if g.source_char() == 'い' => Some(g.cell()),
+            _ => None,
+        })
+        .unwrap();
+    let text = line.text_rect();
+    assert!(
+        raised.x >= text.x - 0.01 && raised.x + raised.width <= text.x + text.width + 0.01,
+        "{raised:?} {text:?}"
+    );
+    let caret = p.caret_rect(at(1)).unwrap();
+    assert_eq!((caret.x, caret.width), (line.rect().x, line.rect().width));
+    assert_eq!(caret.height, 0.0);
+    assert!((caret.y - raised.y).abs() < 0.02, "{caret:?} {raised:?}");
+}

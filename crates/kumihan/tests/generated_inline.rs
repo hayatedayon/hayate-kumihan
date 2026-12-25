@@ -407,3 +407,99 @@ fn a_line_break_in_the_source_does_not_move_the_place_of_generated_content() {
         assert_eq!(at('*').0, at('*').1, "{body:?}");
     }
 }
+
+#[test]
+fn superscript_and_subscript_move_sideways_in_a_vertical_column() {
+    let css = ".s{vertical-align:super;font-size:.5em}.t{vertical-align:sub;font-size:.5em}\
+        .p{font-size:.5em}";
+    let body = "<p>a<span class=\"p\">p</span><span class=\"s\">s</span>\
+        <span class=\"t\">t</span></p>";
+    let glyphs = painted(css, body, WritingMode::Vertical);
+    let x = |c| glyphs.iter().find(|g| g.c == c).unwrap().x;
+    assert!(x('s') > x('p') && x('t') < x('p'), "{glyphs:?}");
+}
+
+#[test]
+fn rotated_superscript_letters_move_sideways_too() {
+    let css = ".s{vertical-align:super;font-size:.5em}.p{font-size:.5em}";
+    let body = "<p>a<span class=\"p\">pq</span><span class=\"s\">st</span></p>";
+    let glyphs = painted(css, body, WritingMode::Vertical);
+    let x = |c| glyphs.iter().find(|g| g.c == c).unwrap().x;
+    assert!(x('s') > x('p'), "{glyphs:?}");
+}
+
+#[test]
+fn emphasis_marks_follow_a_raised_character_in_vertical_text() {
+    let css = "p{text-emphasis:filled dot}.s{vertical-align:super}";
+    let glyphs = painted(
+        css,
+        "<p>あ<span class=\"s\">い</span></p>",
+        WritingMode::Vertical,
+    );
+    for c in ['あ', 'い'] {
+        let base = glyphs.iter().find(|g| g.c == c).unwrap();
+        // 圏点は、字の右の端から 2px。
+        assert!(
+            glyphs
+                .iter()
+                .any(|m| m.size < base.size && (m.x - (base.x + base.size + 2.0)).abs() < 0.1),
+            "{c}: {glyphs:?}"
+        );
+    }
+}
+
+#[test]
+fn a_line_beside_raised_combined_digits_moves_with_them() {
+    let beside = |shift: &str| {
+        let css = format!(
+            ".s{{text-combine-upright:all;text-decoration:underline;vertical-align:{shift}}}"
+        );
+        let mut engine = Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .build();
+        engine.load_user_font_bytes(FONT).unwrap();
+        let body = "<p>あ<span class=\"s\">12</span></p>";
+        let mut session = engine.session(book_with("en", &css, body)).unwrap();
+        let mut settings = LayoutSettings::default();
+        settings.writing_mode = Some(WritingMode::Vertical);
+        let pages = session.layout(&settings).unwrap().pages;
+        let items = pages[0].items();
+        let line = items
+            .iter()
+            .find_map(|i| match i {
+                DisplayItem::Rect(r) => Some(r.rect().x),
+                _ => None,
+            })
+            .unwrap();
+        let digit = items
+            .iter()
+            .find_map(|i| match i {
+                DisplayItem::Glyph(g) if g.source_char() == '1' => Some(g.cell().x),
+                _ => None,
+            })
+            .unwrap();
+        line - digit
+    };
+    assert!((beside("super") - beside("baseline")).abs() < 0.1);
+}
+
+#[test]
+fn a_ruby_reading_does_not_hang_over_a_raised_character() {
+    let css = ".s{vertical-align:super}";
+    let body = "<p><ruby>漢<rt>ああああ</rt></ruby><span class=\"s\">の</span></p>";
+    for mode in [WritingMode::Horizontal, WritingMode::Vertical] {
+        let glyphs = painted(css, body, mode);
+        let next = glyphs.iter().find(|g| g.c == 'の').unwrap();
+        let along = |g: &Painted| match mode {
+            WritingMode::Vertical => g.y,
+            _ => g.x,
+        };
+        for reading in glyphs.iter().filter(|g| g.c == 'あ') {
+            assert!(
+                along(reading) + reading.size <= along(next) + 0.1,
+                "{mode:?}: {glyphs:?}"
+            );
+        }
+    }
+}
