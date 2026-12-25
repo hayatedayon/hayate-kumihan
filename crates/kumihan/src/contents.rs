@@ -12,6 +12,7 @@ use crate::html::parse_chapter_without_relations;
 use crate::html::{is_blank_line_block, ElemId, ElemTable, Inline};
 use crate::location::{BookPosition, CharOffset};
 use crate::reading::SpreadDirection;
+use crate::WritingMode;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -42,23 +43,51 @@ pub(crate) fn chapter_indexes(book: &Book) -> HashMap<&str, usize> {
 
 // ---------------------------------------------------------------- progression
 
-/// Spread direction implied by the book's declared page
-/// progression, falling back to the writing mode when the book
-/// declares the EPUB default but is vertical (Japanese books
-/// often omit the attribute and rely on `writing-mode`).
-pub fn spread_direction_for_book(book: &Book) -> SpreadDirection {
-    if book.page_progression.is_rtl() || book.vertical {
+/// Spread direction for a book laid out with
+/// [`LayoutSettings::writing_mode`](crate::LayoutSettings::writing_mode)
+/// set to `writing_mode`: the direction
+/// [`effective_page_progression`] turns the pages in.
+pub fn spread_direction_for_book(
+    book: &Book,
+    writing_mode: Option<WritingMode>,
+) -> SpreadDirection {
+    if effective_page_progression(book, writing_mode).is_rtl() {
         SpreadDirection::RightToLeft
     } else {
         SpreadDirection::LeftToRight
     }
 }
 
-/// Effective progression for page-turn keys: declared direction,
-/// with vertical books treated as right-to-left even when the
-/// attribute is absent (the common Japanese EPUB shape).
-pub fn effective_page_progression(book: &Book) -> PageProgressionDirection {
-    if book.page_progression.is_rtl() || book.vertical {
+/// Effective progression for page-turn keys, for a book laid out with
+/// [`LayoutSettings::writing_mode`](crate::LayoutSettings::writing_mode) set
+/// to `writing_mode`.
+///
+/// With the book's own direction, this is the declared direction, with
+/// vertical books treated as right-to-left even when the attribute is absent
+/// (the common Japanese EPUB shape). When the setting overrides the book's
+/// direction, pages turn the way the laid-out text reads: right to left for
+/// vertical text, and for horizontal text left to right unless the book's
+/// language is written right to left. Fixed-layout books ignore the setting.
+pub fn effective_page_progression(
+    book: &Book,
+    writing_mode: Option<WritingMode>,
+) -> PageProgressionDirection {
+    let vertical = match writing_mode {
+        Some(WritingMode::Vertical) => true,
+        Some(WritingMode::Horizontal) => false,
+        None => book.vertical,
+    };
+    let rtl = if vertical == book.vertical || !book.fixed_layout_pages.is_empty() {
+        book.page_progression.is_rtl() || book.vertical
+    } else {
+        vertical
+            || book
+                .metadata
+                .language
+                .as_deref()
+                .is_some_and(crate::direction::is_rtl_language)
+    };
+    if rtl {
         PageProgressionDirection::Rtl
     } else {
         PageProgressionDirection::Ltr
@@ -738,16 +767,16 @@ mod tests {
     fn progression_defaults() {
         let mut book = sample_book();
         assert_eq!(
-            effective_page_progression(&book),
+            effective_page_progression(&book, None),
             PageProgressionDirection::Ltr
         );
         book.vertical = true;
         assert_eq!(
-            effective_page_progression(&book),
+            effective_page_progression(&book, None),
             PageProgressionDirection::Rtl
         );
         assert_eq!(
-            spread_direction_for_book(&book),
+            spread_direction_for_book(&book, None),
             SpreadDirection::RightToLeft
         );
     }

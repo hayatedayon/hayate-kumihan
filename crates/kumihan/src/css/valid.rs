@@ -721,6 +721,10 @@ mod tests {
             color_scheme: crate::ColorScheme::Light,
             match_work: None,
             media_answers: None,
+            forced_vertical: None,
+            setting_vertical: None,
+            unmarked_vertical: false,
+            turned: false,
         }
     }
 

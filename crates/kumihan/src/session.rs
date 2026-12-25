@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::assist::word_in_chapter;
+use crate::book::PageProgressionDirection;
 use crate::cache::{settings_cache_key, KeyWriter};
 use crate::control::{CancelToken, LayoutControl};
 use crate::css::StyleSheet;
@@ -20,6 +21,7 @@ use crate::fonts::{
 };
 use crate::location::TextRange;
 use crate::pagination::{BookKey, PageSpan, Pagination, PaginationSource, Spans};
+use crate::reading::SpreadDirection;
 use crate::search::{search_each_hidden, SearchHit, SearchOptions};
 use crate::speech::{
     book_ssml_without, chapter_ssml_without, in_window, segments_without, sentence_in_chapter,
@@ -482,6 +484,19 @@ impl BookSession {
     /// The book of this session.
     pub fn book(&self) -> &Arc<Book> {
         &self.book
+    }
+
+    /// Which way page-turn keys move for pages laid out with `settings`. See
+    /// [`effective_page_progression`](crate::contents::effective_page_progression).
+    pub fn page_progression(&self, settings: &LayoutSettings) -> PageProgressionDirection {
+        crate::contents::effective_page_progression(&self.book, settings.writing_mode)
+    }
+
+    /// Which side of a two-page spread comes first for pages laid out with
+    /// `settings`. See
+    /// [`spread_direction_for_book`](crate::contents::spread_direction_for_book).
+    pub fn spread_direction(&self, settings: &LayoutSettings) -> SpreadDirection {
+        crate::contents::spread_direction_for_book(&self.book, settings.writing_mode)
     }
 
     /// The key of the fonts and limits this book is laid out with now: the fonts of the
@@ -1547,6 +1562,8 @@ impl BookSession {
             // 設定の字の大きさと行送りは、ページを縮めて置く前の宣言の大きさとは別の物差しなので使わない。
             page_settings.font_size = 16.0;
             page_settings.line_pitch = None;
+            // 固定レイアウトは本の向きで組み、向きの設定には従わない。
+            page_settings.writing_mode = None;
             // 公開の `layout_chapter` を呼ぶと、本の字体の知らせがページごとに重なる。
             // 余白の指定が無い辺の余白も、指定のある辺と同じ割合で広げる。
             let shared = &layout::RunShared::for_call(control.token())

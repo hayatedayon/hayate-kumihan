@@ -78,6 +78,8 @@ BookSession | struct | {  ..private }
     auto: Send, Sync, Unpin
     .chapter_pages:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings) -> Result<ChapterPages>
     .book:fn(self: &Self) -> &Arc<Book>
+    .page_progression:fn(self: &Self, settings: &LayoutSettings) -> PageProgressionDirection
+    .spread_direction:fn(self: &Self, settings: &LayoutSettings) -> SpreadDirection
     .layout_environment_key:fn(self: &Self) -> LayoutEnvironmentKey
     .fonts:fn(self: &Self) -> &Fonts
     .layout:fn(self: &mut Self, settings: &LayoutSettings) -> Result<Layout>
@@ -692,6 +694,10 @@ SpeechOptions | struct [non_exhaustive] | { ruby: RubyHandling, max_segment_char
 SpeechSegment | struct [non_exhaustive] | { range: ChapterRange, text: String, spoken: String, language: Option<String> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
+SpreadDirection | enum [non_exhaustive] | { RightToLeft, LeftToRight }
+    traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+    auto: Send, Sync, Unpin
+    .for_writing_mode:fn(mode: WritingMode) -> Self
 Ssml | struct [non_exhaustive] | { text: String, marks: Vec<SsmlMark>, truncated: bool }
     traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -936,11 +942,11 @@ contents::LinkKind | enum [non_exhaustive] | { Internal, External }
 contents::book_images | function | fn(book: &Book) -> Vec<ChapterImage>
 contents::book_links | function | fn(book: &Book) -> Vec<BookLink>
 contents::book_stats | function | fn(book: &Book) -> BookStats
-contents::effective_page_progression | function | fn(book: &Book) -> PageProgressionDirection
+contents::effective_page_progression | function | fn(book: &Book, writing_mode: Option<WritingMode>) -> PageProgressionDirection
 contents::external_links | function | fn(book: &Book) -> Vec<BookLink>
 contents::image_only_chapters | function | fn(book: &Book) -> Vec<usize>
 contents::is_image_only_chapter | function | fn(book: &Book, chapter_index: usize) -> bool
-contents::spread_direction_for_book | function | fn(book: &Book) -> SpreadDirection
+contents::spread_direction_for_book | function | fn(book: &Book, writing_mode: Option<WritingMode>) -> SpreadDirection
 contents::toc_entry_at | function | fn(book: &Book, position: BookPosition) -> Option<&TocEntry>
 contents::toc_entry_index_at | function | fn(book: &Book, position: BookPosition) -> Option<usize>
 contents::toc_path_at | function | fn(book: &Book, position: BookPosition) -> Vec<&TocEntry>

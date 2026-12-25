@@ -632,7 +632,7 @@ pub use display::{
 #[doc(no_inline)]
 pub use fixed_layout::{FixedPagePlacement, FixedSpread};
 #[doc(no_inline)]
-pub use reading::PageProgress;
+pub use reading::{PageProgress, SpreadDirection};
 #[doc(no_inline)]
 pub use speech::{RubyHandling, SpeechOptions, SpeechSegment, Ssml, SsmlMark, SsmlOptions};
 
@@ -1340,6 +1340,8 @@ pub struct LayoutSettings {
     /// [`Engine::load_user_font_bytes`], and set the page with the fields of
     /// these settings. A `font-family` may name a family that the book's
     /// `@font-face` defines. It is not applied to the pages of a fixed layout.
+    /// When [`LayoutSettings::writing_mode`] turns the book, the sides and the
+    /// sizes this sheet names are those of the page as it is read.
     /// At most 256 KiB; [`LayoutSettings::validate`] refuses a longer one. Its
     /// selectors are matched out of the same allowance as the book's, and using it
     /// up is reported as [`Limit::SelectorMatching`].
@@ -3154,6 +3156,8 @@ mod tests {
             let mut book = book_with("<html><body><p>あいうえお</p></body></html>");
             book.css = format!("p {{ text-indent: 0 }} {css}");
             book.fixed_layout = true;
+            // 固定レイアウトは本の向きで組むので、横書きの本にする。
+            book.vertical = false;
             book.fixed_layout_pages = vec![crate::book::FixedLayoutPage {
                 spine_index: 0,
                 chapter_index: Some(0),
@@ -3170,7 +3174,6 @@ mod tests {
                 page_width: 300.0,
                 page_height: 400.0,
                 margin,
-                writing_mode: Some(WritingMode::Horizontal),
                 ..LayoutSettings::default()
             };
             let page = engine
@@ -6640,7 +6643,8 @@ mod layout_tests {
                 vec![
                     "<html><body><p class=\"a\">猫</p><p class=\"b\">犬</p><div class=\"f\"><p class=\"c\">鳥</p><p>鹿</p></div></body></html>",
                 ],
-                false,
+                // 本と違う向きを設定すると幅と高さが回るので、本の向きを組む向きにそろえる。
+                writing_mode == WritingMode::Vertical,
             );
             book.css = format!(
                 "@media (max-{side}: 1000px) {{ .a {{ display: none }} }} \
@@ -7264,6 +7268,10 @@ mod fuzz_tests {
                 color_scheme: crate::ColorScheme::Light,
                 match_work: None,
                 media_answers: None,
+                forced_vertical: None,
+                setting_vertical: None,
+                unmarked_vertical: false,
+                turned: false,
             };
             for block in &parsed.blocks {
                 let _ = sheet.resolve_path_refs(&parsed.elems.chain(block.elem).refs(), &ctx);

@@ -218,7 +218,7 @@ pub fn fixed_layout_spreads_with_options(
     {
         return Vec::new();
     }
-    let book_direction = spread_direction_for_book(book);
+    let book_direction = spread_direction_for_book(book, None);
     let direction = options.direction.unwrap_or(book_direction);
     let rtl = direction == SpreadDirection::RightToLeft;
     // Reversing the page-turn direction flips declared sides.

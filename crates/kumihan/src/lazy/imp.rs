@@ -861,11 +861,11 @@ mod tests {
         );
         assert!(!book.vertical);
         assert_eq!(
-            crate::contents::spread_direction_for_book(&book),
+            crate::contents::spread_direction_for_book(&book, None),
             SpreadDirection::RightToLeft
         );
-        assert!(crate::contents::effective_page_progression(&book).is_rtl());
-        let direction = crate::contents::spread_direction_for_book(&book);
+        assert!(crate::contents::effective_page_progression(&book, None).is_rtl());
+        let direction = crate::contents::spread_direction_for_book(&book, None);
         let pages = crate::Engine::new()
             .session(book)
             .unwrap()

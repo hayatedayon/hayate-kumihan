@@ -24,6 +24,10 @@ fn build(css_text: &str, body: &str) -> Parsed {
         match_work: None,
         media_answers: None,
         color_scheme: crate::ColorScheme::Light,
+        forced_vertical: None,
+        setting_vertical: None,
+        unmarked_vertical: false,
+        turned: false,
     };
     let mut cache = StyleCache::new();
     let tree = build_box_tree(&mut cache, &blocks, &elems, &sheet, &ctx);

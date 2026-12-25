@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+mod rotate;
 mod valid;
 mod wide;
 
@@ -1929,6 +1930,17 @@ pub struct ResolveContext<'w> {
     pub match_work: Option<&'w Cell<u64>>,
     /// 組版 1 回の間の `@media` の答えの控え。`None` は毎回評価する。
     pub(crate) media_answers: Option<&'w MediaAnswers>,
+    /// 設定が本の向きを上書きして組むときの、組む向き（縦書きなら `true`）。本の向きで組むときは
+    /// `None` で、何も読み替えない。
+    pub(crate) forced_vertical: Option<bool>,
+    /// 設定が指定した向き（縦書きなら `true`）。本の向きと同じでも入る。`Some` の間は、利用者の
+    /// `writing-mode` を読まない。
+    pub(crate) setting_vertical: Option<bool>,
+    /// 上書きして組むとき、根も要素も向きを書いていない指定を、縦書きとして読むか。本が縦書きなのを
+    /// CSS の字面でなく本の情報（ページの進む向きなど）で決めたときだけ `true`。
+    pub(crate) unmarked_vertical: bool,
+    /// 回す要素の長さを解いている。`page_width` と `page_height` は入れ替えてある。
+    pub(crate) turned: bool,
 }
 
 const UA_CSS: &str = "
@@ -3362,6 +3374,9 @@ impl StyleSheet {
     ) -> ComputedStyle {
         let mut matched = self.matching_declarations(path, parent, ctx, pseudo);
         let custom = self.cascade_custom_properties(parent, &mut matched);
+        if ctx.setting_vertical.is_some() {
+            drop_user_writing_modes(&mut matched);
+        }
         // `light-dark()` は、要素の `color-scheme`（無ければ配色の設定）の側の色に置き換えてから読む。
         // シートにも `style` 属性（祖先のものも）にも配色の語が無い要素では、宣言をなめない。
         let inline_mentions = pseudo.is_none()
@@ -3410,6 +3425,16 @@ impl StyleSheet {
         style.flags.set_scheme(scheme);
         style.flags.set_mentions_scheme(from_inline);
         style.custom_properties = custom;
+        // 本が向きを CSS 以外で決めているときも、論理の指定が設定の向きの辺に当たるようにする。
+        if let Some(vertical) = ctx.setting_vertical {
+            if is_root && ctx.forced_vertical.is_none() && style.writing_mode.is_none() {
+                style.writing_mode = Some(if vertical {
+                    ElementWritingMode::VerticalRl
+                } else {
+                    ElementWritingMode::HorizontalTb
+                });
+            }
+        }
         if pseudo.is_none() {
             if let Some(elem) = path.last() {
                 if let Some(han) = element_han_form(elem) {
@@ -3455,6 +3480,15 @@ impl StyleSheet {
             }
         }
         let em = style.font_size;
+        // 向きを読み替える要素。擬似要素も同じ決まりで解く。
+        let turn = ctx
+            .forced_vertical
+            .map(|target| rotate::Turn::of(&matched, parent, ctx.unmarked_vertical, target));
+        let turns = turn.is_some_and(rotate::Turn::turns);
+        let unturned_parent = turn
+            .filter(|_| matched.iter().any(|d| wide::parse(d.6.trim()).is_some()))
+            .map(|t| rotate::Turn::unturned_parent(parent, ctx.unmarked_vertical, t.to.vertical));
+        let parent = unturned_parent.as_ref().unwrap_or(parent);
         // `lh` in the other declarations means this element's own line height, so read it first
         // (only when something asks for it).
         let mut own_lh = style.line_height;
@@ -3468,6 +3502,7 @@ impl StyleSheet {
                 parent,
                 parent_lh,
                 sheet: self,
+                flow: turn.map(|t| t.from),
             };
             for (_, _, _, _, _, prop, value, _) in &matched {
                 if matches!(prop.as_ref(), "line-height" | "font") {
@@ -3490,24 +3525,85 @@ impl StyleSheet {
         // 指定が無いか `normal` なら、組版の既定の倍率。親の指定は継いでいれば `own_lh` にある。
         own_ctx.line_height = own_lh.map_or(ctx.line_height, |lh| lh.ratio(em));
         let ctx = &own_ctx;
+        // 画像を出す箱は、幅と高さを回さない。背景の画像は、1 枚の絵として置くもの（繰り返さないか、
+        // 大きさを指定している）だけを画像の箱とする。敷き詰める地模様の箱は本文の箱。
+        let keep_size = turns
+            && (path.last().is_some_and(|e| {
+                matches!(
+                    e.tag.as_str(),
+                    "img" | "image" | "svg" | "object" | "video" | "canvas" | "iframe" | "embed"
+                )
+            }) && pseudo.is_none()
+                || shows_one_background_picture(&matched));
+        // 寸法を入れ替える要素は、ページの幅と高さを入れ替えて長さを解く。回した後に `%` と
+        // ビューポートの単位が、当たる辺のページの大きさになる。
+        let mut declaration_ctx = *ctx;
+        if turn.is_some_and(rotate::Turn::swaps_axes) && !keep_size {
+            std::mem::swap(
+                &mut declaration_ctx.page_width,
+                &mut declaration_ctx.page_height,
+            );
+            declaration_ctx.turned = true;
+        }
         let env = DeclEnv {
             em,
             parent_font,
-            ctx,
+            ctx: &declaration_ctx,
             parent,
             parent_lh,
             sheet: self,
+            flow: turn.map(|t| t.from),
+        };
+        // 利用者の指定は画面の辺と寸法を指すので、組む向きで解き、本の指定と一緒には回さない。
+        let screen_env = DeclEnv {
+            ctx,
+            flow: turn.map(|t| t.to),
+            ..env
         };
         let initial = ComputedStyle {
             font_size: ctx.root_font_size,
             text_indent: Some(0.0),
             ..ComputedStyle::default()
         };
-        for (tier, _, _, _, _, prop, value, _) in &matched {
-            let prop: &str = prop.as_ref();
+        // UA と利用者の指定は組む向きの指定なので、本の指定と一緒に回る前に、逆へ回しておく。
+        let mut author_started = false;
+        // `!important` の利用者の指定は本の指定より後なので、本の指定を回し終えてから当てる。
+        let mut author_turned = false;
+        for (tier, _, _, _, _, declared, value) in matched.iter().flat_map(|d| {
+            let value = d.6.trim();
+            let user = matches!(d.0, tier::USER | tier::USER_IMPORTANT);
+            match turn {
+                Some(t) => rotate::physical(d.5.as_ref(), value, if user { t.to } else { t.from }),
+                None => [
+                    Some((Cow::Borrowed(d.5.as_ref()), Cow::Borrowed(value))),
+                    None,
+                ],
+            }
+            .into_iter()
+            .flatten()
+            .map(move |(p, v)| (&d.0, &d.1, &d.2, &d.3, &d.4, p, v))
+        }) {
+            let prop: &str = declared.as_ref();
             let from_user = matches!(*tier, tier::USER | tier::USER_IMPORTANT)
                 && matches!(prop, "font-family" | "font");
-            let mut v = value.trim();
+            let mut v: &str = value.as_ref();
+            if turns && !author_started && *tier >= tier::BOOK {
+                author_started = true;
+                if let Some(t) = turn {
+                    rotate::rotate(&mut style, t.to, t.from, keep_size);
+                }
+            }
+            if let Some(t) = turn.filter(|_| turns && !author_turned) {
+                if *tier == tier::USER_IMPORTANT {
+                    author_turned = true;
+                    turn_author_styles(&mut style, &matched, t, keep_size);
+                }
+            }
+            let env = if matches!(*tier, tier::USER | tier::USER_IMPORTANT) {
+                &screen_env
+            } else {
+                &env
+            };
             if let Some(mut kw) = wide::parse(v) {
                 if prop == "font-size" {
                     continue; // 上の `font-size` の処理で済んでいる。
@@ -3529,7 +3625,7 @@ impl StyleSheet {
                     }
                 }
                 if let Some(earlier) = earlier_value {
-                    apply_declaration(&mut style, prop, earlier, &env);
+                    apply_declaration(&mut style, prop, earlier, env);
                     if from_user {
                         // 利用者の `revert` は、利用者の指定が無いことにする。
                         style.user_font_family = None;
@@ -3548,12 +3644,12 @@ impl StyleSheet {
                     continue;
                 }
                 // 表に無いプロパティは、今までどおり宣言として読む（初期値に戻る）。
-                v = value.trim();
+                v = value.as_ref().trim();
             }
             if prop == "margin" || prop.starts_with("margin-") {
                 note_margin_spec(&mut style, prop, v, em, ctx);
             }
-            apply_declaration(&mut style, prop, v, &env);
+            apply_declaration(&mut style, prop, v, env);
             // UA が要素に字体を指定したら（`code`・`pre` の等幅）、継いだ利用者の指定より先にする。
             // 同じ要素への利用者の宣言は段が後なので、この後で控え直す。
             if *tier == tier::UA && matches!(prop, "font-family" | "font") {
@@ -3563,10 +3659,55 @@ impl StyleSheet {
                 style.user_font_family = style.font_family.clone().map(std::sync::Arc::new);
             }
         }
+        if let Some(t) = turn.filter(|_| turns && !author_turned) {
+            if !author_started {
+                rotate::rotate(&mut style, t.to, t.from, keep_size);
+            }
+            turn_author_styles(&mut style, &matched, t, keep_size);
+        }
+        // 上下左右で置く指定は、本の向きのページを前提にしている。向きを上書きしたら流れに置く。
+        if turn.is_some() && matches!(style.position, Position::Absolute | Position::Fixed) {
+            style.position = Position::Static;
+            style.inset = [None; 4];
+            style.z_index = 0;
+        }
         // `display: none` は子孫にも及ぶ。子の `display` の指定では戻らない。
         style.display_none |= parent.display_none;
         style.settle_line_widths();
         style
+    }
+}
+
+/// 設定が向きを指定したときに読まない、利用者の `writing-mode` を除く。本の指定は、根のものも
+/// 残す。
+fn drop_user_writing_modes(matched: &mut Vec<MatchedDecl<'_>>) {
+    matched.retain(|d| {
+        !matches!(d.5.as_ref(), "writing-mode" | "-epub-writing-mode")
+            || !matches!(d.0, tier::USER | tier::USER_IMPORTANT)
+    });
+}
+
+/// 本の向きで解いた指定を、組む向きへ回す。
+fn turn_author_styles(
+    style: &mut ComputedStyle,
+    matched: &[MatchedDecl<'_>],
+    t: rotate::Turn,
+    keep_size: bool,
+) {
+    // `padding` の短い指定は左の辺を行の字下げにも使うので、回った先の左の辺にそろえる。
+    // `padding-inline` は、組む向きの行の始まりの辺を字下げにする。
+    let named = |name: &str| matched.iter().any(|d| d.5 == name);
+    let (all, inline) = (named("padding"), named("padding-inline"));
+    if all && style.inline_start_indent == style.padding_sides[3] {
+        style.inline_start_indent = 0.0;
+    }
+    rotate::rotate(style, t.from, t.to, keep_size);
+    if all {
+        style.inline_start_indent = style.inline_start_indent.max(style.padding_sides[3]);
+    }
+    if inline {
+        let start = style.padding_sides[t.to.sides()[3]];
+        style.inline_start_indent = style.inline_start_indent.max(start);
     }
 }
 
@@ -3677,6 +3818,14 @@ type MatchedDecl<'a> = (
     bool,
 );
 
+impl DeclEnv<'_> {
+    /// 論理の寸法と辺を読む向き。
+    fn is_vertical(&self, style: &ComputedStyle) -> bool {
+        self.flow
+            .map_or_else(|| is_vertical_mode(style.writing_mode), |f| f.vertical)
+    }
+}
+
 /// 宣言を適用するときに、プロパティによらず使う値。
 #[derive(Clone, Copy)]
 struct DeclEnv<'a> {
@@ -3690,6 +3839,8 @@ struct DeclEnv<'a> {
     parent_lh: f32,
     /// `@font-feature-values` を引くための、いま解いているスタイルシート。
     sheet: &'a StyleSheet,
+    /// 設定が向きを上書きしたときの、この要素のもともとの向き。論理の指定が引く。
+    flow: Option<rotate::Flow>,
 }
 
 /// 1 つの宣言（プロパティと、`var()` を解いて前後の空白を除いた値）を `style` へ反映する。
@@ -3710,6 +3861,41 @@ fn apply_declaration(style: &mut ComputedStyle, prop: &str, v: &str, env: &DeclE
         || apply_flex_grid_declaration(style, prop, v, env)
         || apply_list_table_declaration(style, prop, v, env)
         || apply_all_declaration(style, prop, v, env);
+}
+
+impl ComputedStyle {
+    /// ページと違う向きの箱にする要素なら、その箱が縦書きか。`page_vertical` はページの向き。
+    /// 設定が本の向きを上書きした組版では、違う向きの箱を作らない。
+    ///
+    /// `writing_mode` の欄は本の指定のままで、組む向きとは限らないので、組版はここで聞く。
+    pub(crate) fn orthogonal(&self, page_vertical: bool, ctx: &ResolveContext) -> Option<bool> {
+        if ctx.forced_vertical.is_some() {
+            return None;
+        }
+        let wants_vertical = match self.writing_mode? {
+            ElementWritingMode::HorizontalTb => false,
+            mode if mode.is_known_vertical() => true,
+            _ => return None,
+        };
+        (wants_vertical != page_vertical).then_some(wants_vertical)
+    }
+}
+
+/// 背景に画像を 1 枚の絵として置くか。
+fn shows_one_background_picture(matched: &[MatchedDecl<'_>]) -> bool {
+    let has = |props: &[&str], f: &dyn Fn(&str) -> bool| {
+        matched
+            .iter()
+            .any(|d| props.contains(&d.5.as_ref()) && f(&d.6.to_ascii_lowercase()))
+    };
+    has(&["background", "background-image"], &|v| v.contains("url("))
+        && (has(
+            &["background", "background-repeat", "background-size"],
+            &|v| {
+                v.split_whitespace()
+                    .any(|t| matches!(t, "no-repeat" | "cover" | "contain"))
+            },
+        ) || has(&["background-size"], &|v| v.trim() != "auto"))
 }
 
 /// 継承するプロパティだけを親から受け取り、残りは初期値にした計算済みのスタイル。
@@ -4749,7 +4935,7 @@ fn apply_box_model_declaration(
         // Logical sizes map through the element's
         // writing mode (vertical: inline = height).
         "inline-size" => {
-            if is_vertical_mode(style.writing_mode) {
+            if env.is_vertical(style) {
                 style.height = parse_box_length(v, em, ctx, ctx.page_height);
                 style.height_is_percent = v.contains('%');
             } else {
@@ -4758,7 +4944,7 @@ fn apply_box_model_declaration(
             }
         }
         "block-size" => {
-            if is_vertical_mode(style.writing_mode) {
+            if env.is_vertical(style) {
                 style.width = parse_box_length(v, em, ctx, ctx.page_width);
                 style.width_is_percent = v.contains('%');
             } else {
@@ -4767,28 +4953,28 @@ fn apply_box_model_declaration(
             }
         }
         "min-inline-size" => {
-            if is_vertical_mode(style.writing_mode) {
+            if env.is_vertical(style) {
                 style.min_height = parse_box_length(v, em, ctx, ctx.page_height);
             } else {
                 style.min_width = parse_box_length(v, em, ctx, ctx.page_width);
             }
         }
         "max-inline-size" => {
-            if is_vertical_mode(style.writing_mode) {
+            if env.is_vertical(style) {
                 style.max_height = parse_box_length(v, em, ctx, ctx.page_height);
             } else {
                 style.max_width = parse_box_length(v, em, ctx, ctx.page_width);
             }
         }
         "min-block-size" => {
-            if is_vertical_mode(style.writing_mode) {
+            if env.is_vertical(style) {
                 style.min_width = parse_box_length(v, em, ctx, ctx.page_width);
             } else {
                 style.min_height = parse_box_length(v, em, ctx, ctx.page_height);
             }
         }
         "max-block-size" => {
-            if is_vertical_mode(style.writing_mode) {
+            if env.is_vertical(style) {
                 style.max_width = parse_box_length(v, em, ctx, ctx.page_width);
             } else {
                 style.max_height = parse_box_length(v, em, ctx, ctx.page_height);
@@ -5239,11 +5425,23 @@ fn reset_side(style: &mut ComputedStyle, side: usize, short: &LineShorthand) {
 }
 
 /// 論理の名前の枠の指定が当たる辺（上 0・右 1・下 2・左 3）。`border-inline` と
-/// `border-block` は始まりの側、終わりの側の順。
-fn logical_sides(prop: &str, style: &ComputedStyle) -> &'static [usize] {
-    let vertical = is_vertical_mode(style.writing_mode);
+/// `border-block` は始まりの側、終わりの側の順。向きを上書きした組版では、もともとの向きの辺
+/// （`vertical-lr` も含む）。
+fn logical_sides(prop: &str, style: &ComputedStyle, env: &DeclEnv<'_>) -> Cow<'static, [usize]> {
+    if let Some(flow) = env.flow {
+        let [block_start, inline_end, block_end, inline_start] = flow.sides();
+        return Cow::Owned(match prop {
+            "border-inline" => vec![inline_start, inline_end],
+            "border-block" => vec![block_start, block_end],
+            "border-inline-start" => vec![inline_start],
+            "border-inline-end" => vec![inline_end],
+            "border-block-start" => vec![block_start],
+            _ => vec![block_end],
+        });
+    }
+    let vertical = env.is_vertical(style);
     let rtl = style.direction_rtl;
-    match (prop, vertical, rtl) {
+    Cow::Borrowed(match (prop, vertical, rtl) {
         ("border-inline", false, false) => &[3, 1],
         ("border-inline", false, true) => &[1, 3],
         ("border-inline", true, _) => &[0, 2],
@@ -5260,7 +5458,7 @@ fn logical_sides(prop: &str, style: &ComputedStyle) -> &'static [usize] {
         ("border-block-end", false, _) => &[2],
         ("border-block-end", true, _) => &[3],
         _ => &[],
-    }
+    })
 }
 
 /// `border-inline-start-width` のような、論理の名前の幅・種類・色。値が 2 つあれば、
@@ -5270,7 +5468,7 @@ fn apply_logical_longhand(style: &mut ComputedStyle, prop: &str, v: &str, env: &
     let Some((prefix, part)) = prop.rsplit_once('-') else {
         return;
     };
-    let sides = logical_sides(prefix, style);
+    let sides = logical_sides(prefix, style, env);
     let tokens = split_value_tokens(v);
     if tokens.is_empty() || tokens.len() > sides.len() {
         return;
@@ -5325,11 +5523,11 @@ fn apply_border_declaration(
         | "border-inline-end"
         | "border-block-start"
         | "border-block-end" => {
-            let sides = logical_sides(prop, style);
+            let sides = logical_sides(prop, style, env);
             let Some(short) = LineShorthand::parse(v, em, ctx) else {
                 return true;
             };
-            for &side in sides {
+            for &side in sides.iter() {
                 reset_side(style, side, &short);
             }
         }
@@ -7856,6 +8054,10 @@ fn parse_length_pct(v: &str, em_base: f32, ctx: &ResolveContext, pct_base: f32) 
     if ctx.abs_scale != 1.0 {
         let plain = ResolveContext {
             abs_scale: 1.0,
+            forced_vertical: None,
+            setting_vertical: None,
+            unmarked_vertical: false,
+            turned: false,
             ..*ctx
         };
         return parse_scaled_length(v, em_base, &plain, pct_base);
@@ -8061,7 +8263,10 @@ fn eval_length_expr(
         "vh" | "svh" | "lvh" | "dvh" => n / 100.0 * ctx.page_height,
         "vmin" | "svmin" | "lvmin" | "dvmin" => n / 100.0 * ctx.page_width.min(ctx.page_height),
         "vmax" | "svmax" | "lvmax" | "dvmax" => n / 100.0 * ctx.page_width.max(ctx.page_height),
+        // 行の向きと積む向きの単位は、回す要素でも回る前のページの大きさのままにする。
+        "vi" | "svi" | "lvi" | "dvi" if ctx.turned => n / 100.0 * ctx.page_height,
         "vi" | "svi" | "lvi" | "dvi" => n / 100.0 * ctx.page_width,
+        "vb" | "svb" | "lvb" | "dvb" if ctx.turned => n / 100.0 * ctx.page_width,
         "vb" | "svb" | "lvb" | "dvb" => n / 100.0 * ctx.page_height,
         // Font-relative units approximated from the font size
         // (exact metrics need the shaped font; ch/ex/cap are
@@ -8234,6 +8439,10 @@ pub(crate) fn eval_media_in(
             color_scheme,
             match_work: None,
             media_answers: None,
+            forced_vertical: None,
+            setting_vertical: None,
+            unmarked_vertical: false,
+            turned: false,
         },
     )
 }
@@ -10038,6 +10247,10 @@ mod tests {
             color_scheme: crate::ColorScheme::Light,
             match_work: None,
             media_answers: None,
+            forced_vertical: None,
+            setting_vertical: None,
+            unmarked_vertical: false,
+            turned: false,
         }
     }
 
@@ -11169,6 +11382,10 @@ mod security_tests {
             color_scheme: crate::ColorScheme::Light,
             match_work: None,
             media_answers: None,
+            forced_vertical: None,
+            setting_vertical: None,
+            unmarked_vertical: false,
+            turned: false,
         }
     }
 

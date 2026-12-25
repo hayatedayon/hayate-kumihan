@@ -17,10 +17,10 @@ use crate::book::{Book, ImageProblem, ReadNotes};
 use crate::color::Color;
 use crate::css::{
     AlignItems, BackgroundRepeat, BackgroundSize, BlendKeyword, BorderImageRepeat, BoxSizing,
-    CaptionSide, Clear, ComputedStyle, DecorationStyle, Display, ElementWritingMode, EmptyCells,
-    FlexDirection, Float, FontKerning, FontVariantPosition, Hyphens, ItemAlignment, JustifyContent,
-    LineBreak, LineStyle, ObjectFit, Overflow, PageContext, PageParity, Position, ResolveContext,
-    RubyOverhang, StyleSheet, TableLayout, TextAlign, TextAutospace, TextOrientation, TextOverflow,
+    CaptionSide, Clear, ComputedStyle, DecorationStyle, Display, EmptyCells, FlexDirection, Float,
+    FontKerning, FontVariantPosition, Hyphens, ItemAlignment, JustifyContent, LineBreak, LineStyle,
+    ObjectFit, Overflow, PageContext, PageParity, Position, ResolveContext, RubyOverhang,
+    StyleSheet, TableLayout, TextAlign, TextAutospace, TextOrientation, TextOverflow,
     TextSpacingTrim, TextWrap, TrackSize, TransformFn,
 };
 use crate::display::{
@@ -5330,6 +5330,11 @@ fn page_rule_context<'a>(
         color_scheme: settings.color_scheme,
         match_work: Some(&state.match_work_left),
         media_answers: Some(&state.media_answers),
+        // `@page` の余白は回さない。
+        forced_vertical: None,
+        setting_vertical: None,
+        unmarked_vertical: false,
+        turned: false,
     }
 }
 
@@ -6707,17 +6712,9 @@ fn chapter_segments(
         prev_container_key = container_tag.as_ref().map(|t| t.key.clone());
         // Element-level writing-mode differing from the book flow.
         // flex・grid の中の段落は入れ物が組むので、向きの違う箱にせず、行内の切り替えにする。
-        let writing_override = block_style.writing_mode.and_then(|wm| {
-            let want_vertical = match wm {
-                ElementWritingMode::VerticalRl
-                | ElementWritingMode::VerticalLr
-                | ElementWritingMode::SidewaysRl
-                | ElementWritingMode::SidewaysLr => true,
-                ElementWritingMode::HorizontalTb => false,
-                _ => return None,
-            };
-            (want_vertical != vertical && container_tag.is_none()).then_some(want_vertical)
-        });
+        let writing_override = block_style
+            .orthogonal(vertical, resolve_ctx)
+            .filter(|_| container_tag.is_none());
         // 本と向きの違う段落は、中の字をその段落の向きで整形する。行内の切り替えの扱いにすると、
         // 段落の字が 1 つのかたまりになって、折り返せない。
         let vertical = writing_override.unwrap_or(vertical);
@@ -7423,10 +7420,7 @@ fn chapter_segments(
                             && tcy_applies(&t, style.text_combine_max_digits)
                         {
                             items.push(shaper.shape_tcy(&t, style.font_size, &run, *char_offset));
-                        } else if style
-                            .writing_mode
-                            .is_some_and(|wm| wm.is_known_vertical() != vertical)
-                        {
+                        } else if style.orthogonal(vertical, resolve_ctx).is_some() {
                             // Inline writing-mode switch.
                             if vertical {
                                 // Horizontal span in vertical text:
@@ -12651,6 +12645,11 @@ pub(crate) fn hidden_ranges_of(
         color_scheme: settings.color_scheme,
         match_work: Some(&state.match_work_left),
         media_answers: Some(&state.media_answers),
+        // `writing-mode` は表示の有無を変えないので、向きの読み替えはしない。
+        forced_vertical: None,
+        setting_vertical: None,
+        unmarked_vertical: false,
+        turned: false,
     };
     let root_default = std::rc::Rc::new(ComputedStyle {
         font_size: settings.font_size,
@@ -12874,6 +12873,12 @@ fn layout_chapters_inner(
         color_scheme: settings.color_scheme,
         match_work: Some(&run.state.match_work_left),
         media_answers: Some(&run.state.media_answers),
+        forced_vertical: (vertical != book.is_vertical()).then_some(vertical),
+        setting_vertical: settings.writing_mode.map(|_| vertical),
+        unmarked_vertical: vertical != book.is_vertical()
+            && book.is_vertical()
+            && !crate::direction::declares_vertical(book.book_css()),
+        turned: false,
     };
     let body_path = [ElemRef::new("html"), ElemRef::bare("body")];
     let body_style = css.resolve_path_refs(&[&body_path[0], &body_path[1]], &resolve_ctx);
@@ -12905,7 +12910,7 @@ fn layout_chapters_inner(
         names: PageNames::default(),
         cache: HashMap::new(),
     };
-    let rtl = crate::contents::effective_page_progression(book).is_rtl();
+    let rtl = crate::contents::effective_page_progression(book, settings.writing_mode).is_rtl();
 
     // 字形を増やす余地は、組む章の大きさに比例させる。章の結果は、章の中身と設定と字体だけで決まる。
     let chapter_chars: usize = range

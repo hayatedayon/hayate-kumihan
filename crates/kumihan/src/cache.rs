@@ -512,7 +512,8 @@ impl PaginationCache {
     /// it, which moves where pages break,
     /// when warichu began to be set in two lines that break across lines,
     /// when flex boxes with `auto` or `scroll` overflow began to grow to their content and
-    /// blocks of the other direction began to wrap.
+    /// blocks of the other direction began to wrap,
+    /// when a direction set against that of the book began to set every element in it.
     pub const FORMAT: u32 = 13;
 
     /// The cache of a layout of the whole book, from its
