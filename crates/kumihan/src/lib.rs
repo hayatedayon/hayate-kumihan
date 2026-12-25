@@ -250,6 +250,8 @@ mod kinsoku_table_tests;
 mod latin_book;
 mod layout;
 pub mod lazy;
+#[cfg(test)]
+mod lazy_hyphen_tests;
 mod ligature;
 #[cfg(test)]
 mod ligature_tests;

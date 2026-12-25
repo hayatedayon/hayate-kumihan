@@ -341,3 +341,41 @@ fn a_soft_hyphen_next_to_right_to_left_letters_keeps_the_text() {
     }
     assert!(marked);
 }
+
+/// 分けた語に付く下線と圏点は、次の列にも続く。
+#[test]
+fn decoration_and_search_cover_a_split_word() {
+    let body = r#"<p>これは <span style="text-decoration:underline;text-emphasis:filled dot">internationalization</span> です</p>"#;
+    let mut split_seen = false;
+    for height in (200..520).step_by(9) {
+        let pages = lay(body, "ja", height as f32);
+        for page in &pages {
+            let word: Vec<&GlyphPlacement> = glyphs(page)
+                .filter(|g| g.source_char().is_ascii_alphabetic())
+                .collect();
+            if word.is_empty() {
+                continue;
+            }
+            let columns = word
+                .iter()
+                .map(|g| (g.cell().x * 2.0).round() as i64)
+                .collect::<std::collections::BTreeSet<_>>();
+            split_seen |= columns.len() > 1;
+            // 圏点は字ごとに 1 つ。
+            let marks = glyphs(page).filter(|g| g.source_char() == '\u{2022}');
+            assert_eq!(marks.count(), word.len(), "height {height}");
+            // 下線はどの字の脇にもある。
+            for g in &word {
+                let c = g.cell();
+                let y = c.y + c.height / 2.0;
+                assert!(
+                    page.items().iter().any(|i| matches!(i, DisplayItem::Rect(r)
+                        if r.rect().y <= y && y <= r.rect().y + r.rect().height
+                            && r.rect().x > c.x && r.rect().x < c.x + c.width * 2.0)),
+                    "height {height}"
+                );
+            }
+        }
+    }
+    assert!(split_seen);
+}

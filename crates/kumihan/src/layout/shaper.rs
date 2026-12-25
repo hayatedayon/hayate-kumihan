@@ -75,6 +75,10 @@ pub(super) struct Shaper<'a> {
     /// 欧文の本か（`latin_book`）。
     latin: bool,
     word_lang: Option<WordLang>,
+    /// この章で辞書を引いた語の覚え。
+    point_cache: std::sync::Arc<super::word_runs::PointCache>,
+    /// この章で最近整形したハイフンの字形（書式、字の大きさ、横倒しか）。並びごとに整形し直さない。
+    hyphen_glyphs: Vec<(super::RunStyle, u32, bool, std::sync::Arc<Glyph>)>,
     /// 総称を書いていない字で、明朝の段を使うか（`setting_wants_mincho`）。最初に使うときに決める。
     setting_mincho: Option<bool>,
     /// システムや利用者の字体の面があるか。無いと、代わりの字体を探しても何も見つからない（本の字体は
@@ -196,6 +200,8 @@ impl<'a> Shaper<'a> {
             latin: false,
             front_ink: HashMap::new(),
             word_lang: None,
+            point_cache: Default::default(),
+            hyphen_glyphs: Vec::new(),
             setting_mincho: None,
             has_other_fonts,
             own: Vec::new(),
@@ -362,6 +368,41 @@ impl<'a> Shaper<'a> {
     /// 要素が言語を示さない語の、辞書の選び方（本の言語、設定の既定の順）。
     pub(super) fn word_lang(&self) -> Option<WordLang> {
         self.word_lang
+    }
+
+    pub(super) fn point_cache(&self) -> &std::sync::Arc<super::word_runs::PointCache> {
+        &self.point_cache
+    }
+
+    /// 行末に描くハイフンの字形。`turned` は横倒しの語に付けるもの。
+    pub(super) fn hyphen(
+        &mut self,
+        style: &super::RunStyle,
+        size: f32,
+        turned: bool,
+    ) -> Option<std::sync::Arc<Glyph>> {
+        /// 覚える数。同じ書式の並びが続くので、少しでよい。
+        const KEEP: usize = 8;
+        let bits = size.to_bits();
+        if let Some((.., hyphen)) = self
+            .hyphen_glyphs
+            .iter()
+            .find(|(s, b, t, _)| *b == bits && *t == turned && s == style)
+        {
+            return Some(std::sync::Arc::clone(hyphen));
+        }
+        let text = style.shape.hyphenate_character.as_deref().unwrap_or("-");
+        let mut hyphen = self.shape(text, size, false, style, 0).into_iter().next()?;
+        hyphen.annotation = true;
+        hyphen.char_len = 0;
+        hyphen.turned |= turned;
+        let hyphen = std::sync::Arc::new(hyphen);
+        if self.hyphen_glyphs.len() == KEEP {
+            self.hyphen_glyphs.remove(0);
+        }
+        self.hyphen_glyphs
+            .push((style.clone(), bits, turned, std::sync::Arc::clone(&hyphen)));
+        Some(hyphen)
     }
 
     pub(super) fn with_latin(mut self, latin: bool) -> Self {

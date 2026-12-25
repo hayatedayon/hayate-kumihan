@@ -40,6 +40,7 @@ use crate::whitespace::{self, PlainMask};
 use crate::{FontAlias, Hyphenation, LayoutSettings, PageSide, WritingMode};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 mod bidi;
@@ -100,6 +101,11 @@ mod vertical_orientation;
 mod warichu;
 mod word_joins;
 mod word_runs;
+/// このスレッドの組版で、辞書を後で引かず項目を作るときに引く（結果を比べるテストのため）。
+#[cfg(test)]
+pub(crate) fn set_eager_hyphenation(eager: bool) {
+    word_runs::EAGER.set(eager);
+}
 #[cfg(test)]
 use crate::display::DecodedImage;
 #[cfg(test)]
@@ -149,12 +155,15 @@ struct GlyphDeco {
     decoration_thickness: Option<f32>,
     /// `vertical-align` baseline shift, ratio of font size.
     baseline_shift: f32,
+    /// 縦組みの横倒しの欧文の字に付く、分ける所を引くための材料（並びの字が分け合う）。
+    word: Option<Arc<word_runs::LazyWord>>,
 }
 
 impl GlyphDeco {
     /// 全部が既定の値か。既定なら字形は `GlyphDeco` を持たない（`None`）。
     fn is_default(&self) -> bool {
         self.link.is_none()
+            && self.word.is_none()
             && self.emphasis.is_none()
             && !self.emphasis_under
             && !self.underline
@@ -777,11 +786,50 @@ fn tail_char(items: &[Item]) -> Option<char> {
         .and_then(Item::kinsoku_tail_char)
 }
 
-/// 語を分けられる所と、行末に描くハイフン。
+/// 欧文の語 1 つを分ける所を引くための材料と、行末に描くハイフン。辞書は、分ける所が
+/// 要るまで引かない。
 struct WordSplit {
-    /// この番号の字形の前で分ける。小さい順で、1 以上、語の字形の数より小さい。
-    points: Vec<usize>,
     hyphen: Arc<Glyph>,
+    /// 並びの組む字と、語が占める範囲。
+    chars: Arc<[char]>,
+    range: Range<usize>,
+    /// 語の頭の字形から、`range` の頭までの字の数（引用符などが前に付く語では 0 より大きい）。
+    /// 字形の位置は整形の後で本文の位置に直るので、切れ目は頭の字形からの数で当てる。
+    lead: u32,
+    lang: hyphenate::WordLang,
+    limits: (usize, usize, usize),
+    points: std::sync::OnceLock<Vec<usize>>,
+    cache: Arc<word_runs::PointCache>,
+}
+
+impl WordSplit {
+    /// この番号の字形の前で分ける。小さい順で、1 以上、語の字形の数より小さい。合字は 1 つの
+    /// 字形なので、合字の中に落ちた切れ目は使わない。
+    fn points(&self, word: &[Glyph]) -> &[usize] {
+        self.points.get_or_init(|| {
+            let Some(chars) = self.chars.get(self.range.clone()) else {
+                return Vec::new();
+            };
+            let Some(first) = word.first().map(|g| g.char_offset) else {
+                return Vec::new();
+            };
+            let mut next = 1;
+            self.cache
+                .get(chars, self.lang, self.limits)
+                .iter()
+                .copied()
+                .filter_map(|p| {
+                    let offset = u32::try_from(p).ok()?.checked_add(self.lead)?;
+                    // 切れ目は小さい順に来るので、字形は前の続きから探す。
+                    let rest = word.get(next..)?;
+                    let from_first = |g: &Glyph| g.char_offset.saturating_sub(first);
+                    let found = rest.iter().position(|g| from_first(g) >= offset)?;
+                    next += found;
+                    (from_first(&word[next]) == offset).then_some(next)
+                })
+                .collect()
+        })
+    }
 }
 
 /// 分ける所を持つ語を、切れ目ごとの断片と [`Item::Hyphen`] の並びにする。持たない項目は `None`。
@@ -789,9 +837,13 @@ fn split_at_points(item: &Item) -> Option<Vec<Item>> {
     let Item::Sideways(word, Some(split)) = item else {
         return None;
     };
-    let mut pieces = Vec::with_capacity(split.points.len() * 2 + 1);
+    let points = split.points(word);
+    if points.is_empty() {
+        return None;
+    }
+    let mut pieces = Vec::with_capacity(points.len() * 2 + 1);
     let mut start = 0;
-    for &point in &split.points {
+    for &point in points {
         let (Some(head), Some(next)) = (word.get(start..point), word.get(point)) else {
             continue;
         };
@@ -808,13 +860,26 @@ fn split_at_points(item: &Item) -> Option<Vec<Item>> {
     Some(pieces)
 }
 
+/// `line[k]` が、まだ引いていない縦組みの語の頭なら、分ける位置の印を入れた並びに替える。
+fn expand_word_at(line: &mut Vec<Item>, k: usize) {
+    let Some(word) = line.get(k).and_then(word_runs::lazy_word) else {
+        return;
+    };
+    if k > 0 && word_runs::is_continuation(line, k) {
+        return;
+    }
+    let end = k + word_runs::word_len(line, k);
+    let expanded = word.expand(line[k..end].to_vec());
+    line.splice(k..end, expanded);
+}
+
 /// 行末の語を断片に割る。行を分ける所がさかのぼって見るのは、行末の空きと分ける位置の印を越えて、
 /// 直前と切れない項目や、行末・行頭に置けない約物が続く間なので、そこだけ割る。
 fn split_tail_words(line: &mut Vec<Item>) {
     let mut k = line.len();
-    let mut at_tail = true;
     while k > 0 {
         k -= 1;
+        expand_word_at(line, k);
         if let Some(pieces) = line.get(k).and_then(split_at_points) {
             line.splice(k..=k, pieces);
         }
@@ -822,9 +887,10 @@ fn split_tail_words(line: &mut Vec<Item>) {
             break;
         };
         let marker = matches!(item, Item::Hyphen { .. });
-        at_tail &= marker || matches!(item, Item::Space(_));
-        if !(at_tail
-            || marker
+        // 空白の所では切らないので、その前も見る。
+        if !(marker
+            || matches!(item, Item::Space(_))
+            || matches!(item, Item::Glyph(g) if g.ch == ' ')
             || item.is_unseen()
             || item.joined()
             || item.kinsoku_tail_char().is_some_and(end_prohibited)
@@ -835,13 +901,28 @@ fn split_tail_words(line: &mut Vec<Item>) {
     }
 }
 
-/// 行の語をすべて断片に割る。
+/// 行の語をすべて断片に割る。かかる時間は、項目の数に比例する。
 fn split_all_words(line: &mut Vec<Item>) {
-    if line.iter().any(|i| matches!(i, Item::Sideways(_, Some(_)))) {
-        *line = std::mem::take(line)
-            .into_iter()
-            .flat_map(|item| split_at_points(&item).unwrap_or_else(|| vec![item]))
-            .collect();
+    let whole =
+        |i: &Item| word_runs::lazy_word(i).is_some() || matches!(i, Item::Sideways(_, Some(_)));
+    if !line.iter().any(whole) {
+        return;
+    }
+    let old = std::mem::take(line);
+    line.reserve(old.len());
+    let mut k = 0;
+    while let Some(item) = old.get(k) {
+        if let Some(word) = word_runs::lazy_word(item) {
+            let end = k + word_runs::word_len(&old, k);
+            line.extend(word.expand(old[k..end].to_vec()));
+            k = end;
+            continue;
+        }
+        match split_at_points(item) {
+            Some(pieces) => line.extend(pieces),
+            None => line.push(item.clone()),
+        }
+        k += 1;
     }
 }
 
@@ -1158,14 +1239,14 @@ fn rotate_in_vertical(c: char) -> bool {
 
 /// How a text run is shaped and painted. 字形を決める指定（`shape`）と、字形ごとに後から付ける指定
 /// （`paint`）に分ける。`shape` は `Rc` で持ち、指定を写しても中身は写さない。
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct RunStyle {
     shape: std::rc::Rc<ShapeStyle>,
     paint: PaintStyle,
 }
 
 /// 整形と行の分けに効く指定。違えば別の区間になる。字の大きさと縦横の向きは呼ぶ側が渡す。
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct ShapeStyle {
     /// `visibility: hidden` の字。字形に印を付け、点や範囲で指せないようにする。
     hidden: bool,
@@ -1233,7 +1314,7 @@ struct ShapeStyle {
 }
 
 /// 字形の形と位置を変えない指定。整形の後で付ける。
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct PaintStyle {
     /// 字の塗りの色。
     color: [u8; 4],
@@ -1265,7 +1346,7 @@ impl PaintStyle {
 /// installed one.
 const MAX_FAMILY_CANDIDATES: usize = 8;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum FamilyChoice {
     /// 名前は `Arc` で持ち、区間ごとの写しを参照の数だけにする。
     Name(std::sync::Arc<str>),
@@ -2477,8 +2558,28 @@ impl PlainPositions {
 fn to_plain_positions(items: &mut [Item], base: usize, flags: &[CharPos]) {
     if let Some(mut place) = plain_placer(base, flags) {
         for item in items {
+            settle_word_points(item, base, flags);
             item.for_each_positioned_glyph_mut(&mut place);
         }
+    }
+}
+
+/// 語の中の字の間隔が、位置を直すと変わる語（大文字にすると増える字などがある語）は、直す前に
+/// 切れ目を引いておく。
+fn settle_word_points(item: &Item, base: usize, flags: &[CharPos]) {
+    let Item::Sideways(word, Some(split)) = item else {
+        return;
+    };
+    let index = |g: &Glyph| (g.char_offset as usize).saturating_sub(base);
+    let Some(first) = word.first().map(index) else {
+        return;
+    };
+    let from = position_at(flags, first);
+    let shifted = word.iter().map(index).all(|i| {
+        position_at(flags, i).checked_sub(from) == u32::try_from(i.saturating_sub(first)).ok()
+    });
+    if !shifted {
+        split.points(word);
     }
 }
 
@@ -2587,6 +2688,12 @@ fn settle_range(cluster: &mut Option<(u32, u16)>, g: &mut Glyph) {
 
 /// 本文の字を持たない字（生成した字など）を、位置 `at`・長さ 0 にする。
 fn place_without_chars(items: &mut [Item], at: usize) {
+    // どの字も同じ位置になり、切れ目を当てられなくなるので、先に引く。
+    for item in items.iter() {
+        if let Item::Sideways(word, Some(split)) = item {
+            split.points(word);
+        }
+    }
     let at = u32::try_from(at).unwrap_or(u32::MAX);
     for item in items {
         item.for_each_glyph_mut(&mut |g: &mut Glyph| {
@@ -2740,15 +2847,17 @@ fn push_horizontal_text(
         if !style.shape.break_all {
             word_joins::mark_spaced_words(&mut glyphs, part, offset);
         }
-        let chars: Vec<char> = part.chars().collect();
+        let len = part.chars().count();
         let source = WordSource {
-            chars: &chars,
+            text: part,
+            len,
             offset,
             soft_before: !first_part,
             soft_after: parts.peek().is_some(),
             hyphen: std::cell::OnceCell::new(),
+            shared: std::cell::OnceCell::new(),
         };
-        offset += chars.len() + 1; // +1 for the soft hyphen
+        offset += len + 1; // +1 for the soft hyphen
         let mut word: Vec<Glyph> = Vec::new();
         // 語に字が 1 つでもあるか。引用符や空白だけの並びは語にせず、1 字ずつの項目にして禁則の表で扱う。
         let mut has_letter = false;
@@ -2849,6 +2958,11 @@ fn join_letter_units(items: &mut [Item], from: usize) {
     }
 }
 
+thread_local! {
+    /// [`keep_joined`] が使い回す、行の幅の入れ物。
+    static WIDTHS: std::cell::Cell<Vec<f32>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
 /// 行の末尾と `carry`（空なら `next`）の頭の間が切れないときは、切ってよい所まで行の末尾を `carry` へ
 /// 送る。行に切ってよい所が無い（並びが行より長い）ときは、字の範囲の境まで送る。
 /// 送ったら真。
@@ -2862,13 +2976,14 @@ fn keep_joined(line: &mut Vec<Item>, carry: &mut Vec<Item>, next: &Item, max_len
         return false;
     };
     let offset = head.first_glyph().map(|g| g.char_offset);
-    // `widths[k]` は `line[..k]` の幅。候補ごとに頭から足し直さないために、先に作る。
-    let widths: Vec<f32> = std::iter::once(0.0)
-        .chain(line.iter().scan(0.0, |sum, i| {
-            *sum += i.advance();
-            Some(*sum)
-        }))
-        .collect();
+    // `widths[k]` は `line[..k]` の幅。候補ごとに頭から足し直さないために、先に作る。入れ物は
+    // 使い回して、行ごとには確保しない。
+    let mut widths = WIDTHS.take();
+    widths.clear();
+    widths.extend(std::iter::once(0.0).chain(line.iter().scan(0.0, |sum, i| {
+        *sum += i.advance();
+        Some(*sum)
+    })));
     let mut split = None;
     for k in (first + 1..line.len()).rev() {
         // 切る所より後ろの、最初の字の項目が、直前と切れないか。
@@ -2898,6 +3013,7 @@ fn keep_joined(line: &mut Vec<Item>, carry: &mut Vec<Item>, next: &Item, max_len
         (same > 0 && line.len() - same > first).then(|| line.len() - same)
     });
     let Some(split) = split else {
+        WIDTHS.set(widths);
         return false;
     };
     let mut moved = line.split_off(split);
@@ -2907,6 +3023,7 @@ fn keep_joined(line: &mut Vec<Item>, carry: &mut Vec<Item>, next: &Item, max_len
     let fits = line
         .last()
         .is_some_and(|last| hyphen_fits(last, widths[split - 1], max_len));
+    WIDTHS.set(widths);
     if let Some(Item::Hyphen { active, .. }) = line.last_mut() {
         *active = fits;
     }
@@ -2994,14 +3111,25 @@ fn is_word_joiner(c: char) -> bool {
 
 /// 語を取り出した、ソフトハイフンで区切った一続きの本文。
 struct WordSource<'a> {
-    chars: &'a [char],
-    /// `chars` の頭の、章の本文の中の字の番号。
+    text: &'a str,
+    /// `text` の字の数。
+    len: usize,
+    /// `text` の頭の、章の本文の中の字の番号。
     offset: usize,
     /// 頭の前と末尾の後ろに、ソフトハイフンがあるか。
     soft_before: bool,
     soft_after: bool,
     /// 行末に描くハイフンの字形。語ごとに整形し直さないように、最初に使うときに作る。
     hyphen: std::cell::OnceCell<Option<Arc<Glyph>>>,
+    /// `text` の字の写し。分ける候補の語があるときだけ作り、語ごとの [`WordSplit`] で分け合う。
+    shared: std::cell::OnceCell<Arc<[char]>>,
+}
+
+impl WordSource<'_> {
+    fn chars(&self) -> &Arc<[char]> {
+        self.shared
+            .get_or_init(|| self.text.chars().collect::<Vec<_>>().into())
+    }
 }
 
 /// たまった語を項目にする。字が 1 つもない（引用符や空白だけの）並びは、字ごとの項目にする。
@@ -3024,8 +3152,8 @@ fn flush_word(
     }
 }
 
-/// 欧文の語を 1 つ項目にする。辞書の切れ目（[`hyphenation_points`]）は項目に持たせるだけで、
-/// 行があふれた所（[`LineBreaker`]）で、断片と幅 0 の [`Item::Hyphen`] に割る。
+/// 欧文の語を 1 つ項目にする。辞書の切れ目は、行があふれた所（[`LineBreaker`]）で初めて引き、
+/// 断片と幅 0 の [`Item::Hyphen`] に割る。
 fn push_word(
     shaper: &mut Shaper,
     source: &WordSource<'_>,
@@ -3034,25 +3162,28 @@ fn push_word(
     style: &RunStyle,
     items: &mut Vec<Item>,
 ) {
-    let points = hyphenation_points(shaper, source, &word, style);
-    let split = (!points.is_empty())
-        .then(|| {
-            source
-                .hyphen
-                .get_or_init(|| {
-                    let text = style.shape.hyphenate_character.as_deref().unwrap_or("-");
-                    let mut hyphen = shaper
-                        .shape(text, size, false, style, 0)
-                        .into_iter()
-                        .next()?;
-                    hyphen.annotation = true;
-                    hyphen.char_len = 0;
-                    Some(Arc::new(hyphen))
-                })
-                .clone()
-        })
-        .flatten()
-        .map(|hyphen| Arc::new(WordSplit { points, hyphen }));
+    let split = split_candidate(shaper, source, &word, style).and_then(|(lang, range)| {
+        let hyphen = source
+            .hyphen
+            .get_or_init(|| shaper.hyphen(style, size, false))
+            .clone()?;
+        let first = word.first()?.char_offset as usize;
+        let lead = (source.offset + range.start).checked_sub(first)?;
+        Some(Arc::new(WordSplit {
+            hyphen,
+            chars: source.chars().clone(),
+            lead: u32::try_from(lead).ok()?,
+            range,
+            lang,
+            limits: style.shape.hyphenate_limit_chars,
+            points: std::sync::OnceLock::new(),
+            cache: Arc::clone(shaper.point_cache()),
+        }))
+    });
+    #[cfg(test)]
+    if let Some(split) = split.as_ref().filter(|_| word_runs::eager_for_test()) {
+        split.points(&word);
+    }
     push_spaced(
         items,
         Item::Sideways(word, split),
@@ -3062,59 +3193,41 @@ fn push_word(
     );
 }
 
-/// `word` を分けてよい所を、字形の番号（その字形の前で分ける）で返す。
+/// `word` が辞書で分ける候補なら、言語と、本文の字の中の範囲。
 ///
-/// 辞書は本文の字に当てる。合字は 1 つの字形なので、合字の中に落ちた切れ目は使わない。語の前後の
-/// 引用符や句読点は数えない。字でないもの（数字や `-` など）が中にある語と、ソフトハイフンに
-/// 接する語（本が分ける所を決めた語の一部）は、分けない。
-fn hyphenation_points(
+/// 語の前後の引用符や句読点は数えない。字でないもの（数字や `-` など）が中にある語
+/// （[`word_points`]）と、ソフトハイフンに接する語（本が分ける所を決めた語の一部）は、分けない。
+fn split_candidate(
     shaper: &Shaper,
     source: &WordSource<'_>,
     word: &[Glyph],
     style: &RunStyle,
-) -> Vec<usize> {
+) -> Option<(hyphenate::WordLang, Range<usize>)> {
     use hyphenate::WordLang;
-    let none = Vec::new();
     if style.shape.hyphens != Hyphens::Auto {
-        return none;
+        return None;
     }
     let lang = match style.shape.word_lang.or(shaper.word_lang()) {
         Some(lang @ (WordLang::English | WordLang::Cjk)) => lang,
-        Some(WordLang::Other) | None => return none,
+        Some(WordLang::Other) | None => return None,
     };
     // 短い語は、字形の範囲を調べる前にやめる。
     if word.iter().map(|g| usize::from(g.char_len)).sum::<usize>()
         < style.shape.hyphenate_limit_chars.0
     {
-        return none;
+        return None;
     }
     let at = |g: &Glyph| (g.char_offset as usize).checked_sub(source.offset);
-    let (Some(start), Some(end)) = (
-        word.iter().filter_map(at).min(),
-        word.iter()
-            .filter_map(|g| Some(at(g)? + usize::from(g.char_len)))
-            .max(),
-    ) else {
-        return none;
-    };
-    if (source.soft_before && start == 0) || (source.soft_after && end == source.chars.len()) {
-        return none;
+    let start = word.iter().filter_map(at).min()?;
+    let end = word
+        .iter()
+        .filter_map(|g| Some(at(g)? + usize::from(g.char_len)))
+        .max()?;
+    if (source.soft_before && start == 0) || (source.soft_after && end == source.len) {
+        return None;
     }
-    let Some(chars) = source.chars.get(start..end) else {
-        return none;
-    };
-    let mut next = 1;
-    word_points(chars, Some(lang), style.shape.hyphenate_limit_chars)
-        .into_iter()
-        .filter_map(|p| {
-            let offset = source.offset + start + p;
-            // 切れ目は小さい順に来るので、字形は前の続きから探す。
-            let rest = word.get(next..)?;
-            let found = rest.iter().position(|g| g.char_offset as usize >= offset)?;
-            next += found;
-            (word[next].char_offset as usize == offset).then_some(next)
-        })
-        .collect()
+    source.chars().get(start..end)?;
+    Some((lang, start..end))
 }
 
 /// 語の字の並び（前後の引用符や句読点を含んでよい）を分けてよい所を、`chars` の中の番号で返す。
@@ -7687,6 +7800,11 @@ fn chapter_segments(
             }
             word_joins::join_across_items(items, vertical);
             word_runs::split_joined_words(shaper, items, runs, vertical);
+            // 先に引く形と比べるテストでは、語も先にすべて断片に割っておく。
+            #[cfg(test)]
+            if word_runs::eager_for_test() {
+                split_all_words(items);
+            }
             runs.clear();
             settle_ranges(items);
             settle_ruby_hang(items);
@@ -8582,12 +8700,22 @@ fn chapter_segments(
                             } else {
                                 raw.chars().collect()
                             };
-                            word_runs.push(word_runs::WordRun {
+                            let mut entry = word_runs::WordRun {
                                 items: items_before..items.len(),
                                 base: *char_offset,
                                 chars,
                                 style: run.clone(),
-                            });
+                                lazy: None,
+                            };
+                            if vertical {
+                                entry.lazy = word_runs::mark(
+                                    shaper,
+                                    &mut items[items_before..],
+                                    &entry,
+                                    raw.contains('\u{ad}'),
+                                );
+                            }
+                            word_runs.push(entry);
                         }
                     }
                     keep_within(&mut items[inline_from..], *char_offset, range.end().get());
@@ -9569,9 +9697,9 @@ impl BreakStyle {
 #[derive(Clone)]
 struct LineBreaker<'a> {
     items: &'a [Item],
-    /// `items[pos]` の前に読む項目（分けた式や、置き換えた本文の字）。`pending_pos` より後ろが残り。
+    /// `items[pos]` の前に読む項目（分けた式や、置き換えた本文の字）。次に読む項目が末尾に来る
+    /// 逆順で持つので、次の項目を置き換える手間は、残りの項目の数によらない。
     pending: Vec<Item>,
-    pending_pos: usize,
     /// 直前に読んだ項目が空き。
     after_space: bool,
     /// 直前の行が、改行でなく行の長さで折り返された。
@@ -9670,7 +9798,6 @@ impl<'a> LineBreaker<'a> {
         Self {
             items,
             pending: Vec::new(),
-            pending_pos: 0,
             after_space: false,
             wrapped: false,
             align_every_line: false,
@@ -9853,20 +9980,22 @@ impl<'a> LineBreaker<'a> {
         self.carry = moved;
     }
 
+    /// 次に読むのが、まだ引いていない縦組みの語の頭なら、分ける位置の印を入れた並びにする。
+    fn expand_next(&mut self) {
+        let Some(word) = self.rest().next().and_then(word_runs::lazy_word).cloned() else {
+            return;
+        };
+        let chain = self.next_word();
+        let n = chain.len();
+        self.replace_next_n(n, word.expand(chain));
+    }
+
+    /// 次に読む縦組みの語の項目の写し。
+    fn next_word(&self) -> Vec<Item> {
+        word_runs::word_at(self.rest()).cloned().collect()
+    }
+
     fn finish(&mut self, mut items: Vec<Item>, ends_paragraph: bool) -> Line {
-        // 字の間をそろえる行は、語の中の分ける位置にも空きを配る。
-        if self.inter_character {
-            split_all_words(&mut items);
-        }
-        if !ends_paragraph && !self.nowrap {
-            self.settle_hyphen(&mut items);
-        }
-        self.settle_line_edges(&mut items);
-        if ends_paragraph {
-            self.wrapped = false;
-        } else if items.iter().any(shows_something) {
-            self.wrapped = true;
-        }
         let align = if ends_paragraph && !self.align_every_line {
             self.align_last.unwrap_or(match self.align {
                 TextAlign::JustifyLastEnd => TextAlign::End,
@@ -9875,6 +10004,14 @@ impl<'a> LineBreaker<'a> {
         } else {
             self.align
         };
+        // 字の間をそろえる行は、語の中の分ける位置にも空きを配る。
+        if self.inter_character && matches!(align, TextAlign::Justify | TextAlign::JustifyLastEnd) {
+            split_all_words(&mut items);
+        }
+        if !ends_paragraph && !self.nowrap {
+            self.settle_hyphen(&mut items);
+        }
+        self.settle_line_edges(&mut items);
         let holds_next = matches!(
             self.carry.first().or_else(|| self.rest().next()),
             Some(Item::Math { extra, .. }) if extra.continues && extra.whole_page
@@ -9896,33 +10033,31 @@ impl<'a> LineBreaker<'a> {
 
     /// まだ読んでいない項目。
     fn rest(&self) -> impl Iterator<Item = &Item> {
-        self.pending[self.pending_pos..]
-            .iter()
-            .chain(&self.items[self.pos..])
+        self.pending.iter().rev().chain(&self.items[self.pos..])
     }
 
     /// 次の項目を読んだことにする。
     fn consume(&mut self) {
         let space = matches!(self.rest().next(), Some(Item::Space(_)));
         self.after_space = space;
-        if self.pending_pos < self.pending.len() {
-            self.pending_pos += 1;
-        } else {
+        if self.pending.pop().is_none() {
             self.pos += 1;
         }
     }
 
-    /// 次の項目を `with` に置き換える。かかる時間は、置き換える項目の数と残りの `pending` の数。
+    /// 次の項目を `with` に置き換える。
     fn replace_next(&mut self, with: impl IntoIterator<Item = Item>) {
-        if self.pending_pos < self.pending.len() {
-            self.pending
-                .splice(self.pending_pos..=self.pending_pos, with);
-        } else {
-            self.pos += 1;
-            self.pending.clear();
-            self.pending_pos = 0;
-            self.pending.extend(with);
-        }
+        self.replace_next_n(1, with);
+    }
+
+    /// 次の `count` 個の項目を `with` に置き換える。かかる時間は、`count` と `with` の数。
+    fn replace_next_n(&mut self, count: usize, with: impl IntoIterator<Item = Item>) {
+        let buffered = self.pending.len();
+        self.pos += count.saturating_sub(buffered);
+        self.pending.truncate(buffered - count.min(buffered));
+        let start = self.pending.len();
+        self.pending.extend(with);
+        self.pending[start..].reverse();
     }
 
     /// 次に置く式に使える長さ。行にあるのが字下げ・空き・始め括弧だけのときは、その分を引く
@@ -9960,7 +10095,7 @@ impl<'a> LineBreaker<'a> {
 
     /// 次の項目の式を取り出す。`replace_next` で置き換える。
     fn take_math(&mut self) -> Item {
-        match self.pending.get_mut(self.pending_pos) {
+        match self.pending.last_mut() {
             Some(item) => std::mem::replace(item, Item::Break(NO_BREAK_OFFSET)),
             // 段落の項目は借りているので、最初に割るときだけ写す。
             None => match &self.items[self.pos] {
@@ -10051,9 +10186,8 @@ impl<'a> LineBreaker<'a> {
                 }
                 item
             });
-            let unread = self.pending.split_off(self.pending_pos);
-            self.pending = again.chain(unread).collect();
-            self.pending_pos = 0;
+            let again: Vec<Item> = again.collect();
+            self.pending.extend(again.into_iter().rev());
         }
         let mut used: f32 = line.iter().map(|i| i.advance()).sum();
         if !self.nowrap && used > max_len {
@@ -10107,7 +10241,7 @@ impl<'a> LineBreaker<'a> {
             }
         }
         loop {
-            let item: &Item = match self.pending.get(self.pending_pos) {
+            let item: &Item = match self.pending.last() {
                 Some(item) => item,
                 None => match self.items.get(self.pos) {
                     Some(item) => item,
@@ -10298,6 +10432,31 @@ impl<'a> LineBreaker<'a> {
                 continue;
             }
             let adv = item.advance();
+            // 縦組みの語が入りきらないときだけ辞書を引き、語の頭から読み直す。
+            if !self.nowrap && used + adv > max_len {
+                if let Some(word) = word_runs::lazy_word(item).cloned() {
+                    let mut head = Vec::new();
+                    let mut joined = item.joined();
+                    while joined && line.last().is_some_and(word_runs::is_word_item) {
+                        let Some(last) = line.pop() else {
+                            break;
+                        };
+                        joined = last.joined();
+                        head.push(last);
+                    }
+                    if !head.is_empty() {
+                        // 引き算で戻すと、足しただけの行と丸めが食い違い、ちょうど埋まる行の
+                        // 判定が変わりうる。
+                        used = line.iter().map(Item::advance).sum();
+                    }
+                    head.reverse();
+                    let popped = head.len();
+                    head.extend(word_runs::word_at(self.rest()).cloned());
+                    let n = head.len() - popped;
+                    self.replace_next_n(n, word.expand(head));
+                    continue;
+                }
+            }
             if !self.nowrap && used + adv > max_len {
                 if let Some(pieces) = split_at_points(item) {
                     self.replace_next(pieces);
@@ -10347,7 +10506,19 @@ impl<'a> LineBreaker<'a> {
                         .unwrap_or(item),
                     _ => item,
                 };
-                split_tail_words(&mut line);
+                // 行末の語を割るのは、行を分ける所がさかのぼるときだけでよい。
+                let walks_back = next.joined()
+                    || [item, next]
+                        .iter()
+                        .any(|i| i.kinsoku_head_char().is_some_and(head_prohibited))
+                    || tail_char(&line).is_some_and(end_prohibited)
+                    // 行末が分ける位置の印なら、ハイフンが収まらないときに前の切れ目を探す。
+                    || [line.last(), Some(next)]
+                        .iter()
+                        .any(|i| matches!(i, Some(Item::Hyphen { .. })));
+                if walks_back {
+                    split_tail_words(&mut line);
+                }
                 let mut carry = Vec::new();
                 if keep_joined(&mut line, &mut carry, next, max_len) {
                     self.carry = carry;
@@ -10451,6 +10622,11 @@ impl<'a> LineBreaker<'a> {
                         self.consume();
                         // 行の外へ出す字の数は、先読みと同じ上限まで。
                         for _ in 0..HANGING_RUN_LOOKAHEAD {
+                            // 次の語を開くのは、頭の字が行頭に置けないときだけ。
+                            let head = self.rest().next().and_then(Item::kinsoku_head_char);
+                            if head.is_some_and(prohibited) {
+                                self.expand_next();
+                            }
                             let next = self
                                 .rest()
                                 .next()
@@ -12104,90 +12280,109 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
     let mut space = 0.0f32;
     // 直前の字の項目の末尾が、行末に置けない字（始め括弧など）か。
     let mut after_opening = false;
-    for item in &cell.items {
-        if let Item::Space(width) = item {
-            space += width;
-        }
-        // 語を分ける所で折り返す行には、ハイフンの幅も要る。
-        if let Item::Hyphen { glyph, .. } = item {
-            best = best.max(run + glyph.advance);
-            shrunk = shrunk.max(run + glyph.advance);
-        }
-        if matches!(item, Item::Break(_)) {
-            (run, count, space) = (0.0, 0, 0.0);
-        }
-        if matches!(item, Item::Indent(_) | Item::Space(_) | Item::Break(_)) {
-            after_opening &= !matches!(item, Item::Break(_));
-            continue;
-        }
-        // 場所を取らない字（方向の制御や重ねる記号）は、前後の字のつながりを変えない。
-        if matches!(item, Item::Glyph(_)) && item.advance() == 0.0 {
-            continue;
-        }
-        // `anywhere` の字は、どこでも折り返せるものとして最小の幅を数える。
-        if let Some(width) = anywhere_width(item) {
-            best = best.max(width);
-            shrunk = shrunk.max(width);
-            (run, count) = (0.0, 0);
-            after_opening = false;
-            continue;
-        }
-        if let Item::Math { extra, .. } = item {
-            // 式の幅は、分けられる区間の幅。
-            let width = item.min_width();
-            best = best.max(width);
-            shrunk = shrunk.max(width * (math::MIN_FORMULA_SCALE / extra.scale).min(1.0));
-            (run, count, space) = (0.0, 0, 0.0);
-            continue;
-        }
-        let gap = std::mem::take(&mut space);
-        // 行頭に置けない約物は前の字と、行末に置けない括弧は次の字と、行を分けられない。分けて
-        // 数えると列がその分狭くなり、行が列の外へ出る。
-        let was_after = std::mem::replace(
-            &mut after_opening,
-            item.kinsoku_tail_char().is_some_and(end_prohibited),
-        );
-        let glued =
-            item.joined() || was_after || item.kinsoku_head_char().is_some_and(head_prohibited);
-        // 分けられる語は、割らずに断片の幅を順に数える。
-        if let Item::Sideways(word, Some(split)) = item {
-            let mut start = 0;
-            let mut first = glued && count < MAX_JOINED;
-            for &point in split.points.iter().chain(std::iter::once(&word.len())) {
-                let width: f32 = word
-                    .get(start..point)
-                    .into_iter()
-                    .flatten()
-                    .map(|g| g.advance)
-                    .sum();
-                if std::mem::take(&mut first) {
-                    run += gap + width;
-                    count += 1;
-                } else {
-                    run = width;
-                    count = 1;
-                }
-                // 最後の断片のほかは、ここで行が終わるとハイフンが付く。
-                let hyphen = if point < word.len() {
-                    split.hyphen.advance
-                } else {
-                    0.0
-                };
-                best = best.max(run + hyphen).max(run);
-                shrunk = shrunk.max(run + hyphen).max(run);
-                start = point;
+    // 縦組みの語は、分ける位置の印を入れて数える。写すのは、その語の項目だけ。
+    let mut next = 0;
+    let words = std::iter::from_fn(|| {
+        let item = cell.items.get(next)?;
+        let Some(word) = word_runs::lazy_word(item) else {
+            next += 1;
+            return Some(std::borrow::Cow::Borrowed(std::slice::from_ref(item)));
+        };
+        let end = next + word_runs::word_len(&cell.items, next);
+        let pieces = word.expand(cell.items[next..end].to_vec());
+        next = end;
+        Some(std::borrow::Cow::Owned(pieces))
+    });
+    for chunk in words {
+        for item in chunk.iter() {
+            if let Item::Space(width) = item {
+                space += width;
             }
-            continue;
+            // 語を分ける所で折り返す行には、ハイフンの幅も要る。
+            if let Item::Hyphen { glyph, .. } = item {
+                best = best.max(run + glyph.advance);
+                shrunk = shrunk.max(run + glyph.advance);
+            }
+            if matches!(item, Item::Break(_)) {
+                (run, count, space) = (0.0, 0, 0.0);
+            }
+            if matches!(item, Item::Indent(_) | Item::Space(_) | Item::Break(_)) {
+                after_opening &= !matches!(item, Item::Break(_));
+                continue;
+            }
+            // 場所を取らない字（方向の制御や重ねる記号）は、前後の字のつながりを変えない。
+            if matches!(item, Item::Glyph(_)) && item.advance() == 0.0 {
+                continue;
+            }
+            // `anywhere` の字は、どこでも折り返せるものとして最小の幅を数える。
+            if let Some(width) = anywhere_width(item) {
+                best = best.max(width);
+                shrunk = shrunk.max(width);
+                (run, count) = (0.0, 0);
+                after_opening = false;
+                continue;
+            }
+            if let Item::Math { extra, .. } = item {
+                // 式の幅は、分けられる区間の幅。
+                let width = item.min_width();
+                best = best.max(width);
+                shrunk = shrunk.max(width * (math::MIN_FORMULA_SCALE / extra.scale).min(1.0));
+                (run, count, space) = (0.0, 0, 0.0);
+                continue;
+            }
+            let gap = std::mem::take(&mut space);
+            // 行頭に置けない約物は前の字と、行末に置けない括弧は次の字と、行を分けられない。分けて
+            // 数えると列がその分狭くなり、行が列の外へ出る。
+            let was_after = std::mem::replace(
+                &mut after_opening,
+                item.kinsoku_tail_char().is_some_and(end_prohibited),
+            );
+            let glued =
+                item.joined() || was_after || item.kinsoku_head_char().is_some_and(head_prohibited);
+            // 分けられる語は、割らずに断片の幅を順に数える。
+            if let Item::Sideways(word, Some(split)) = item {
+                let mut start = 0;
+                let mut first = glued && count < MAX_JOINED;
+                for &point in split
+                    .points(word)
+                    .iter()
+                    .chain(std::iter::once(&word.len()))
+                {
+                    let width: f32 = word
+                        .get(start..point)
+                        .into_iter()
+                        .flatten()
+                        .map(|g| g.advance)
+                        .sum();
+                    if std::mem::take(&mut first) {
+                        run += gap + width;
+                        count += 1;
+                    } else {
+                        run = width;
+                        count = 1;
+                    }
+                    // 最後の断片のほかは、ここで行が終わるとハイフンが付く。
+                    let hyphen = if point < word.len() {
+                        split.hyphen.advance
+                    } else {
+                        0.0
+                    };
+                    best = best.max(run + hyphen).max(run);
+                    shrunk = shrunk.max(run + hyphen).max(run);
+                    start = point;
+                }
+                continue;
+            }
+            if glued && count < MAX_JOINED {
+                run += gap + item.advance();
+                count += 1;
+            } else {
+                run = item.advance();
+                count = 1;
+            }
+            best = best.max(run);
+            shrunk = shrunk.max(run);
         }
-        if glued && count < MAX_JOINED {
-            run += gap + item.advance();
-            count += 1;
-        } else {
-            run = item.advance();
-            count = 1;
-        }
-        best = best.max(run);
-        shrunk = shrunk.max(run);
     }
     (best, shrunk)
 }
@@ -18242,6 +18437,55 @@ mod glyph_tests {
             cross: 21.0,
             sideways: false,
         }
+    }
+
+    /// 行に入らない式は代わりの字に置き換わる。その字の中の語を行ごとに割っても、時間は字の数に
+    /// 比例する。
+    #[test]
+    fn words_in_place_of_a_formula_are_split_in_linear_time() {
+        let word = |offset: u32| {
+            let glyphs: Vec<Glyph> = "information"
+                .chars()
+                .enumerate()
+                .map(|(i, ch)| {
+                    let mut g = glyph(ch, 10.0, i > 0);
+                    g.char_offset = offset + i as u32;
+                    g
+                })
+                .collect();
+            let split = WordSplit {
+                hyphen: Arc::new(glyph('-', 5.0, false)),
+                chars: "information".chars().collect::<Vec<_>>().into(),
+                lead: 0,
+                range: 0..11,
+                lang: hyphenate::WordLang::English,
+                limits: (5, 2, 3),
+                points: std::sync::OnceLock::new(),
+                cache: Default::default(),
+            };
+            Item::Sideways(glyphs, Some(Arc::new(split)))
+        };
+        crate::test_scaling::assert_not_quadratic("代わりの字の語", 4000, |n| {
+            let mut fallback = Vec::with_capacity(n * 2);
+            for i in 0..n {
+                fallback.push(word(i as u32 * 12));
+                fallback.push(Item::Space(5.0));
+            }
+            let mut formula = formula_item(10_000.0);
+            if let Item::Math { extra, .. } = &mut formula {
+                extra.fallback = fallback;
+            }
+            let items = vec![formula];
+            let mut breaker = LineBreaker::new(&items);
+            let stopwatch = crate::test_scaling::Stopwatch::start();
+            let mut lines = 0;
+            while breaker.next_line(80.0).is_some() {
+                lines += 1;
+            }
+            let elapsed = stopwatch.elapsed();
+            assert!(lines > n, "{lines}");
+            elapsed
+        });
     }
 
     /// 式の代わりに置く本文の字の範囲は、式の字形のまとまりとは別に決める。
