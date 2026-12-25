@@ -14,6 +14,7 @@
 use std::cell::RefCell;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::rc::Rc;
 
 use crate::book::{Error, Result};
 use crate::CancelToken;
@@ -100,6 +101,78 @@ impl<R: Read> Read for Stoppable<R> {
 impl<R: Seek> Seek for Stoppable<R> {
     fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
         self.0.seek(position)
+    }
+}
+
+/// A reader that keeps the first failure of the reader under it. See
+/// [`watched`].
+pub(crate) struct Watched<R> {
+    reader: R,
+    failure: Rc<RefCell<Option<std::io::Error>>>,
+}
+
+impl<R> Watched<R> {
+    fn keep(&self, error: &std::io::Error) {
+        // `Interrupted` is tried again by the caller.
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            self.failure
+                .borrow_mut()
+                .get_or_insert_with(|| std::io::Error::new(error.kind(), error.to_string()));
+        }
+    }
+}
+
+impl<R: Read> Read for Watched<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.reader.read(buf).inspect_err(|error| self.keep(error))
+    }
+}
+
+impl<R: Seek> Seek for Watched<R> {
+    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+        self.reader.seek(position).inspect_err(|error| {
+            // A damaged archive can ask for a place before its start, which
+            // is not the reader failing.
+            if error.kind() != std::io::ErrorKind::InvalidInput {
+                self.keep(error);
+            }
+        })
+    }
+}
+
+/// Makes a book from `reader`, and fails with [`ErrorKind::Io`] when a read or
+/// a seek of `reader` failed on the way, whatever `open` made of it. A reader
+/// of a format takes a part it cannot read as damage in the book, and leaves it
+/// out; that must not happen to a book whose storage failed.
+///
+/// `reader` is read through a buffer, in pieces that the token can stop.
+///
+/// [`ErrorKind::Io`]: crate::ErrorKind::Io
+#[allow(dead_code)] // 形式の feature がどれも無いと、呼ぶ所が無い
+pub(crate) fn watched<R: Read + Seek, T>(
+    reader: R,
+    open: impl FnOnce(std::io::BufReader<Stoppable<Watched<R>>>) -> Result<T>,
+) -> Result<T> {
+    watched_unbuffered(reader, |reader| open(std::io::BufReader::new(reader)))
+}
+
+/// [`watched`] without the buffer, for a caller that reads only the parts it
+/// needs and must not take more from the reader.
+#[allow(dead_code)]
+pub(crate) fn watched_unbuffered<R: Read + Seek, T>(
+    reader: R,
+    open: impl FnOnce(Stoppable<Watched<R>>) -> Result<T>,
+) -> Result<T> {
+    let failure = Rc::new(RefCell::new(None));
+    let watched = Watched {
+        reader,
+        failure: Rc::clone(&failure),
+    };
+    let result = open(Stoppable(watched));
+    let failed = failure.borrow_mut().take();
+    match failed {
+        Some(error) => Err(error.into()),
+        None => result,
     }
 }
 

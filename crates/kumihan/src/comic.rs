@@ -52,6 +52,16 @@ pub(crate) fn is_cbz_image(name: &str) -> bool {
     .any(|ext| lower.ends_with(ext))
 }
 
+/// A picture of a kind that is not read, so that it is not taken as a page.
+fn is_unread_picture(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        ".tif", ".tiff", ".heic", ".heif", ".jxl", ".jp2", ".j2k", ".psd", ".ico", ".tga",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
 /// The order of comic pages: natural filename order.
 pub(crate) fn page_order(a: &str, b: &str) -> std::cmp::Ordering {
     natural_key(a).cmp(&natural_key(b)).then(a.cmp(b))
@@ -182,6 +192,7 @@ pub(crate) fn comic_book(
     media_type: &str,
     mut entries: Vec<(String, Vec<u8>)>,
     comic_info: Option<String>,
+    warnings: Warnings,
 ) -> Result<Book> {
     entries.retain(|(name, _)| is_cbz_image(name));
     if entries.is_empty() {
@@ -264,6 +275,7 @@ pub(crate) fn comic_book(
             _ => crate::formats::Format::Cbt,
         }),
         renditions: vec![comic_rendition(media_type)],
+        warnings: warnings.0,
         ..Book::default()
     })
 }
@@ -279,7 +291,9 @@ pub(crate) fn comic_entry_wanted(name: &str) -> bool {
 /// `ComicInfo.xml`, when present, supplies title and reading
 /// direction; the first page is the cover.
 pub(crate) fn open_cbz(path: &Path, max_image_bytes: usize) -> Result<Book> {
-    open_cbz_reader(std::fs::File::open(path)?, path, max_image_bytes)
+    crate::cancel::watched(std::fs::File::open(path)?, |file| {
+        open_cbz_reader(file, path, max_image_bytes)
+    })
 }
 
 /// [`open_cbz`] for any archive that can be read and sought. `path` only
@@ -298,6 +312,7 @@ pub(crate) fn open_cbz_reader<R: std::io::Read + std::io::Seek>(
     // 申告された大きさの合計。読み始める前に、ページ数と画像の合計の上限で断る
     // （すべて読んでから調べると、上限を超える量をメモリに持ってしまう）。
     let mut declared_total = 0u64;
+    let mut warnings = Warnings::default();
     for i in 0..zip.len() {
         let entry = zip.by_index(i).map_err(Error::zip)?;
         let name = entry.name().map_err(Error::zip)?.replace('\\', "/");
@@ -319,9 +334,17 @@ pub(crate) fn open_cbz_reader<R: std::io::Read + std::io::Seek>(
                 return Err(Error::limit_exceeded("total image bytes"));
             }
             names.push(name);
+        } else if is_unread_picture(&name) {
+            warnings.push(BookWarningKind::ResourceUnsupported, Some(&name));
         }
     }
-    let comic_info = comic_info.and_then(|name| read_entry(&mut zip, &name).ok());
+    let comic_info = comic_info.and_then(|name| {
+        let info = read_entry(&mut zip, &name).ok();
+        if info.is_none() {
+            warnings.push(unread_kind(&mut zip, &name, MAX_ENTRY_BYTES), Some(&name));
+        }
+        info
+    });
     let mut entries = Vec::new();
     // 申告を信用しないので、実際に読んだ量でも合計を数え、超えたらその場でやめる。
     let mut total = 0usize;
@@ -332,9 +355,14 @@ pub(crate) fn open_cbz_reader<R: std::io::Read + std::io::Seek>(
                 return Err(Error::limit_exceeded("total image bytes"));
             }
             entries.push((name, bytes));
+        } else {
+            warnings.push(
+                unread_kind(&mut zip, &name, MAX_RESOURCE_BYTES),
+                Some(&name),
+            );
         }
     }
-    comic_book(path, "application/x-cbz", entries, comic_info)
+    comic_book(path, "application/x-cbz", entries, comic_info, warnings)
 }
 
 /// Open a CB7 (comic 7z) with sevenz-rust2 (Apache-2.0, pure
@@ -345,7 +373,9 @@ pub(crate) fn open_cbz_reader<R: std::io::Read + std::io::Seek>(
 pub(crate) fn open_cb7(path: &Path) -> Result<Book> {
     #[cfg(feature = "cb7")]
     {
-        open_cb7_reader(std::fs::File::open(path)?, path)
+        crate::cancel::watched(std::fs::File::open(path)?, |file| {
+            open_cb7_reader(file, path)
+        })
     }
     #[cfg(not(feature = "cb7"))]
     {
@@ -386,6 +416,7 @@ pub(crate) fn open_cb7_reader<R: std::io::Read + std::io::Seek>(
     let mut total = 0usize;
     let mut count = 0usize;
     let mut failure: Option<Error> = None;
+    let mut warnings = Warnings::default();
     let result = reader.for_each_entries(|entry, data| {
         if crate::cancel::is_cancelled() {
             return Ok(false);
@@ -402,6 +433,9 @@ pub(crate) fn open_cb7_reader<R: std::io::Read + std::io::Seek>(
         let base = name.rsplit('/').next().unwrap_or(&name);
         let is_info = base.eq_ignore_ascii_case("comicinfo.xml");
         if !is_info && !is_cbz_image(&name) {
+            if is_unread_picture(&name) {
+                warnings.push(BookWarningKind::ResourceUnsupported, Some(&name));
+            }
             return Ok(true);
         }
         if entries.len() > MAX_SPINE_ITEMS {
@@ -437,7 +471,7 @@ pub(crate) fn open_cb7_reader<R: std::io::Read + std::io::Seek>(
         return Err(err);
     }
     result.map_err(|_| Error::unsupported("cb7 archive"))?;
-    comic_book(path, "application/x-cb7", entries, comic_info)
+    comic_book(path, "application/x-cb7", entries, comic_info, warnings)
 }
 
 // ---------- CBT (tar comic) ----------
@@ -493,6 +527,7 @@ pub(crate) fn parse_cbt_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book
     let mut total = 0usize;
     let mut count = 0usize;
     let mut long_name: Option<String> = None;
+    let mut warnings = Warnings::default();
     let mut pos = 0usize;
     while pos + 512 <= data.len() {
         crate::cancel::check()?;
@@ -600,6 +635,8 @@ pub(crate) fn parse_cbt_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book
                         return Err(Error::limit_exceeded("total image bytes"));
                     }
                     entries.push((name, body.to_vec()));
+                } else if wanted && is_unread_picture(&name) {
+                    warnings.push(BookWarningKind::ResourceUnsupported, Some(&name));
                 }
             }
             _ => {}
@@ -612,7 +649,7 @@ pub(crate) fn parse_cbt_book_unguarded(bytes: &[u8], path: &Path) -> Result<Book
     if entries.is_empty() {
         return Err(Error::missing("comic pages"));
     }
-    comic_book(path, "application/x-cbt", entries, comic_info)
+    comic_book(path, "application/x-cbt", entries, comic_info, warnings)
 }
 
 pub(crate) fn tar_text(field: &[u8]) -> String {

@@ -152,7 +152,7 @@ fn first_page_image_href(xhtml: &str, page_href: &str) -> Option<String> {
 /// Open the EPUB file at `path`.
 pub(crate) fn open_epub_path(path: &Path, options: &OpenOptions) -> Result<Book> {
     let file = std::fs::File::open(path)?;
-    open_epub_archive(file, options)
+    crate::cancel::watched(file, |file| open_epub_archive(file, options))
 }
 
 /// Open an EPUB held in memory, with the same checks as a file.
@@ -160,8 +160,41 @@ pub(crate) fn open_epub_bytes(bytes: &[u8], options: &OpenOptions) -> Result<Boo
     crate::book::guard(|| open_epub_archive(std::io::Cursor::new(bytes), options))
 }
 
+/// Reads a font, up to the size the archive declares for it. An entry that
+/// turns out to be longer than it says is treated as one that cannot be read,
+/// so that what is expanded stays in step with what was counted.
+fn read_declared_font<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str) -> Option<Vec<u8>> {
+    let file = zip.by_name(name).ok()?;
+    let declared = file.size();
+    if declared > MAX_RESOURCE_BYTES {
+        return None;
+    }
+    let mut buf = Vec::new();
+    let read = crate::cancel::Stoppable(file)
+        .take(declared + 1)
+        .read_to_end(&mut buf);
+    #[cfg(test)]
+    tests_expanded::add(buf.len());
+    read.ok()?;
+    (buf.len() as u64 <= declared).then_some(buf)
+}
+
+/// How much the reading of fonts has expanded, for the tests.
+#[cfg(test)]
+pub(crate) mod tests_expanded {
+    thread_local! {
+        static BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    pub(super) fn add(len: usize) {
+        BYTES.set(BYTES.get() + len);
+    }
+    pub(crate) fn take() -> usize {
+        BYTES.replace(0)
+    }
+}
+
 /// The EPUB reader proper: the same for a file and for bytes in memory.
-fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result<Book> {
+pub(crate) fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result<Book> {
     let mut zip = zip::ZipArchive::new(source).map_err(Error::zip)?;
     if zip.len() > MAX_ZIP_ENTRIES {
         return Err(Error::limit_exceeded("zip entry count"));
@@ -180,6 +213,7 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
         mut metadata,
         manifest,
         spine,
+        spine_unknown,
         spine_toc,
         spine_cfi_step,
         cover_id,
@@ -202,17 +236,25 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
         .map(|xml| parse_encryption(xml, &opf_path))
         .unwrap_or_default();
 
+    let mut warnings = Warnings::default();
+
     // Collect CSS text; scan it for writing-mode. manifest に書かれた順に
     // 集める（CSS は後に書いたものが勝つので、順が表示を決める）。
     let ManifestCss {
         all: css_all,
         files: mut css_files,
         vertical: mut css_vertical,
+        unread,
     } = read_manifest_css(&mut zip, &opf_path, &manifest)?;
+    for href in &unread {
+        warnings.push(unread_kind(&mut zip, href, MAX_ENTRY_BYTES), Some(href));
+    }
 
     // Collect font resources.
     let mut fonts: HashMap<String, Arc<Vec<u8>>> = HashMap::new();
     let mut total_font_bytes = 0usize;
+    // 宣言の大きさで見て読んだ量。読めなかった字体の分も数え、展開する量を上限の 2 倍までにする。
+    let mut expanded_font_bytes = 0usize;
     for item in manifest.values() {
         let item = effective_item(&manifest, item);
         let m = item.media.as_str();
@@ -225,15 +267,40 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
             if fonts.contains_key(&full) {
                 continue;
             }
-            if let Some(mut buf) = read_resource(&mut zip, &full) {
-                total_font_bytes += buf.len();
-                if total_font_bytes > options.font_byte_limit() {
-                    return Err(Error::limit_exceeded("total font size"));
+            if item.href.contains("://") {
+                continue;
+            }
+            // Fonts are counted in the order of the manifest, and one that
+            // would go past the limit is left out, without being read when its
+            // declared size already says so.
+            let limit = options.font_byte_limit();
+            let past_limit = BookWarningKind::LimitReached(crate::Limit::FontBytes);
+            let declared = zip.by_name(&full).ok().map(|file| file.size());
+            if let Some(declared) = declared.filter(|size| *size <= MAX_RESOURCE_BYTES) {
+                let declared = declared as usize;
+                if total_font_bytes.saturating_add(declared) > limit
+                    || expanded_font_bytes.saturating_add(declared) > limit.saturating_mul(2)
+                {
+                    warnings.push(past_limit, Some(&full));
+                    continue;
                 }
+                expanded_font_bytes += declared;
+            }
+            if let Some(mut buf) = read_declared_font(&mut zip, &full) {
+                if total_font_bytes + buf.len() > limit {
+                    warnings.push(past_limit, Some(&full));
+                    continue;
+                }
+                total_font_bytes += buf.len();
                 if let (Some(algo), Some(uid)) = (obfuscated.get(&full), unique_id.as_deref()) {
                     deobfuscate_font(&mut buf, *algo, uid);
                 }
                 fonts.insert(full, Arc::new(buf));
+            } else {
+                warnings.push(
+                    unread_kind(&mut zip, &full, MAX_RESOURCE_BYTES),
+                    Some(&full),
+                );
             }
         }
     }
@@ -254,6 +321,24 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
                     return Err(Error::limit_exceeded("total image size"));
                 }
                 images.insert(full, buf);
+            } else if !item.href.contains("://") {
+                warnings.push(
+                    unread_kind(&mut zip, &full, MAX_RESOURCE_BYTES),
+                    Some(&full),
+                );
+            }
+        }
+    }
+
+    for idref in &spine_unknown {
+        warnings.push(BookWarningKind::ChapterMissing, Some(idref));
+    }
+    for (idref, _, _) in &spine {
+        if manifest.contains_key(idref) {
+            let item = effective_item(&manifest, &manifest[idref]);
+            if !is_chapter_media(&item.media) {
+                let href = resolve(&opf_path, &item.href);
+                warnings.push(BookWarningKind::ResourceUnsupported, Some(&href));
             }
         }
     }
@@ -271,7 +356,15 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
         if chapters.len() >= options.chapter_limit() {
             return Err(Error::limit_exceeded("chapter count"));
         }
-        if let Ok(xhtml) = read_entry(&mut zip, &entry.href) {
+        let read = read_entry(&mut zip, &entry.href);
+        if read.is_err() {
+            let kind = match unread_kind(&mut zip, &entry.href, MAX_ENTRY_BYTES) {
+                BookWarningKind::ResourceMissing => BookWarningKind::ChapterMissing,
+                other => other,
+            };
+            warnings.push(kind, Some(&entry.href));
+        }
+        if let Ok(xhtml) = read {
             total_chapter_bytes += xhtml.len();
             if total_chapter_bytes > options.chapter_byte_limit() {
                 return Err(Error::limit_exceeded("total chapter size"));
@@ -311,8 +404,18 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
             HashMap::new();
         for (chapter_index, chapter) in chapters.iter().enumerate() {
             crate::cancel::check()?;
-            let refs = style_refs(&chapter.xhtml, MAX_CHAPTER_STYLE_REFS);
+            // 1 つ多く読んで、上限で切ったかを知る。
+            let mut refs = style_refs(&chapter.xhtml, MAX_CHAPTER_STYLE_REFS + 1);
+            let too_many = BookWarningKind::LimitReached(crate::Limit::StyleSheets);
+            if refs.len() > MAX_CHAPTER_STYLE_REFS {
+                refs.truncate(MAX_CHAPTER_STYLE_REFS);
+                warnings.push(too_many, Some(&chapter.href));
+            }
+            let past_budget = BookWarningKind::LimitReached(crate::Limit::CssBytes);
             if refs.is_empty() || chapter_css_bytes >= MAX_TOTAL_CHAPTER_CSS_BYTES {
+                if !refs.is_empty() {
+                    warnings.push(past_budget, Some(&chapter.href));
+                }
                 chapter_css.push(None);
                 continue;
             }
@@ -329,6 +432,9 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
             let cache_key = (scope, refs);
             if let Some(known) = joined_cache.get(&cache_key) {
                 css_vertical |= known.vertical;
+                if known.too_deep {
+                    warnings.push(too_many, Some(&chapter.href));
+                }
                 match known.source {
                     Some(source)
                         if chapter_css_bytes.saturating_add(known.len)
@@ -338,19 +444,23 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
                         let copy = chapter_css[source].clone();
                         chapter_css.push(copy);
                     }
-                    _ => chapter_css.push(None),
+                    _ => {
+                        warnings.push(past_budget, Some(&chapter.href));
+                        chapter_css.push(None);
+                    }
                 }
                 continue;
             }
             let refs = &cache_key.1;
             let mut joined = String::new();
+            let mut too_deep = false;
             for style_ref in refs {
                 let (css_text, base_href, media) = match style_ref {
                     StyleRef::Inline { css, media } => {
                         (css.clone(), chapter.href.clone(), media.clone())
                     }
                     StyleRef::Link { href, media } => {
-                        if href.contains("://") {
+                        if is_external_sheet(href) {
                             continue;
                         }
                         let media = media.clone();
@@ -378,8 +488,14 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
                     )
                 };
                 let mut visited = vec![base_href.clone()];
-                let expanded =
-                    expand_css_imports(&css_text, &base_href, 0, &mut visited, &mut load);
+                let expanded = expand_css_imports(
+                    &css_text,
+                    &base_href,
+                    0,
+                    &mut visited,
+                    &mut load,
+                    &mut too_deep,
+                );
                 match media {
                     Some(media) if !media.trim().is_empty() => {
                         joined.push_str(&format!("@media {} {{\n{}\n}}\n", media.trim(), expanded));
@@ -390,21 +506,27 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
                     }
                 }
                 if joined.len() > MAX_TOTAL_CSS_BYTES {
+                    warnings.push(past_budget, Some(&chapter.href));
                     truncate_to_char_boundary(&mut joined, MAX_TOTAL_CSS_BYTES);
                     break;
                 }
+            }
+            if too_deep {
+                warnings.push(too_many, Some(&chapter.href));
             }
             let vertical_here = crate::direction::declares_vertical(&joined);
             css_vertical |= vertical_here;
             let len = joined.len();
             // 章ごとの写しは章の数だけ持つので、合計が上限を超える章は持たない。
             if chapter_css_bytes.saturating_add(len) > MAX_TOTAL_CHAPTER_CSS_BYTES {
+                warnings.push(past_budget, Some(&chapter.href));
                 chapter_css.push(None);
                 joined_cache.insert(
                     cache_key,
                     JoinedChapterCss {
                         len,
                         vertical: vertical_here,
+                        too_deep,
                         source: None,
                     },
                 );
@@ -417,9 +539,32 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
                 JoinedChapterCss {
                     len,
                     vertical: vertical_here,
+                    too_deep,
                     source: Some(chapter_index),
                 },
             );
+        }
+
+        // Sheets that were linked or imported but could not be read.
+        let mut skipped: Vec<String> = raw_cache
+            .iter()
+            .filter(|(_, css)| css.is_none())
+            .map(|(href, _)| href.clone())
+            .collect();
+        skipped.sort_unstable();
+        for href in &skipped {
+            let kind = match unread_kind(&mut zip, href, MAX_ENTRY_BYTES) {
+                BookWarningKind::ResourceUnreadable
+                    if zip.by_name(href).is_ok_and(|file| {
+                        linked_css_bytes as u64 + file.size() > MAX_TOTAL_CHAPTER_CSS_BYTES as u64
+                    }) =>
+                {
+                    BookWarningKind::LimitReached(crate::Limit::CssBytes)
+                }
+                BookWarningKind::LimitReached(limit) => BookWarningKind::LimitReached(limit),
+                _ => BookWarningKind::StyleSheetSkipped,
+            };
+            warnings.push(kind, Some(href));
         }
     }
 
@@ -436,6 +581,7 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
         &manifest,
         spine_toc.as_deref(),
         &chapters,
+        &mut warnings,
     );
     let guide = resolve_guide(guide_raw, &opf_path, &chapters);
     let media_overlays = load_media_overlays(
@@ -444,6 +590,7 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
         &manifest,
         &chapters,
         &overlay_durations,
+        &mut warnings,
     );
 
     // Fixed-layout pages: dimensions + page image per spine
@@ -558,6 +705,7 @@ fn open_epub_archive<R: Read + Seek>(source: R, options: &OpenOptions) -> Result
         content_features,
         format: Some(crate::formats::Format::Epub),
         protection,
+        warnings: warnings.0,
     })
 }
 
@@ -805,13 +953,42 @@ fn load_toc<R: Read + Seek>(
     manifest: &Manifest,
     spine_toc: Option<&str>,
     chapters: &[Chapter],
+    warnings: &mut Warnings,
 ) -> (Vec<TocEntry>, Vec<TocEntry>, Vec<TocEntry>) {
     let source = read_toc_source(zip, opf_path, manifest, spine_toc);
-    (
-        resolve_entries(source.toc, &source.toc_base, chapters),
-        resolve_entries(source.landmarks, &source.nav_base, chapters),
-        resolve_entries(source.page_list, &source.nav_base, chapters),
-    )
+    if let Some(href) = &source.unreadable {
+        warnings.push(BookWarningKind::TocUnreadable, Some(href));
+    }
+    if [&source.toc, &source.landmarks, &source.page_list]
+        .iter()
+        .any(|entries| entries.len() > MAX_TOC_ENTRIES)
+    {
+        warnings.push(
+            BookWarningKind::LimitReached(crate::Limit::TocEntries),
+            None,
+        );
+    }
+    let toc = resolve_entries(source.toc, &source.toc_base, chapters);
+    let landmarks = resolve_entries(source.landmarks, &source.nav_base, chapters);
+    let page_list = resolve_entries(source.page_list, &source.nav_base, chapters);
+    // An entry of the contents that names no chapter leads nowhere. Landmarks
+    // and page lists often name documents outside the reading order (the
+    // contents page itself), so those count only when the file is not there.
+    let nowhere = |entry: &TocEntry| {
+        entry.chapter_index.is_none()
+            && !entry.href.is_empty()
+            && !entry.href.starts_with("//")
+            && crate::book::url_scheme(&entry.href).is_none()
+    };
+    for entry in toc.iter().filter(|entry| nowhere(entry)) {
+        warnings.push(BookWarningKind::TocTargetMissing, Some(&entry.href));
+    }
+    for entry in landmarks.iter().chain(&page_list) {
+        if nowhere(entry) && zip.index_for_name(&entry.href).is_none() {
+            warnings.push(BookWarningKind::TocTargetMissing, Some(&entry.href));
+        }
+    }
+    (toc, landmarks, page_list)
 }
 
 /// Resolve EPUB 2 guide references against chapters.
@@ -891,6 +1068,7 @@ fn load_media_overlays<R: Read + Seek>(
     manifest: &Manifest,
     chapters: &[Chapter],
     durations: &HashMap<String, u64>,
+    warnings: &mut Warnings,
 ) -> Vec<MediaOverlay> {
     const MAX_OVERLAYS: usize = 1_000;
     const MAX_CLIPS: usize = 100_000;
@@ -903,15 +1081,25 @@ fn load_media_overlays<R: Read + Seek>(
         .collect();
     items.sort_by(|a, b| a.href.cmp(&b.href));
     for item in items {
+        let past_limit = BookWarningKind::LimitReached(crate::Limit::MediaOverlays);
         if overlays.len() >= MAX_OVERLAYS {
+            warnings.push(past_limit, None);
             break;
         }
-        let Some(smil_item) = item.media_overlay.as_ref().and_then(|id| manifest.get(id)) else {
+        let Some(id) = item.media_overlay.as_ref() else {
+            continue;
+        };
+        let Some(smil_item) = manifest.get(id) else {
+            warnings.push(BookWarningKind::ResourceMissing, Some(id));
             continue;
         };
         let smil_item = effective_item(manifest, smil_item);
         let smil_href = resolve(opf_path, &smil_item.href);
         let Ok(smil) = read_entry(zip, &smil_href) else {
+            warnings.push(
+                unread_kind(zip, &smil_href, MAX_ENTRY_BYTES),
+                Some(&smil_href),
+            );
             continue;
         };
         let content_href = resolve(opf_path, &effective_item(manifest, item).href);
@@ -931,6 +1119,7 @@ fn load_media_overlays<R: Read + Seek>(
                         "text" => text_src = attr(&e, "src").map(|s| decode_entities(&s)),
                         "audio" => {
                             if clips.len() >= MAX_CLIPS {
+                                warnings.push(past_limit, Some(&smil_href));
                                 break;
                             }
                             let fragment = text_src
@@ -956,7 +1145,11 @@ fn load_media_overlays<R: Read + Seek>(
                         _ => {}
                     }
                 }
-                Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+                Ok(quick_xml::events::Event::Eof) => break,
+                Err(_) => {
+                    warnings.push(BookWarningKind::ResourceUnreadable, Some(&smil_href));
+                    break;
+                }
                 _ => {}
             }
         }
@@ -982,8 +1175,16 @@ struct JoinedChapterCss {
     len: usize,
     /// `writing-mode: vertical` を含むか。
     vertical: bool,
+    /// `@import` を深さの上限で切ったか。
+    too_deep: bool,
     /// つないだ CSS を持つ章の番号。上限で持てなかったときは `None`。
     source: Option<usize>,
+}
+
+/// Whether a style sheet is named by a URL that leads out of the book. Such a
+/// sheet is never fetched, and is not something the book left out.
+fn is_external_sheet(href: &str) -> bool {
+    href.contains("://") || href.starts_with("//") || href.starts_with("data:")
 }
 
 /// Expand internal `@import` statements in a stylesheet.
@@ -997,8 +1198,13 @@ fn expand_css_imports(
     depth: usize,
     visited: &mut Vec<String>,
     load: &mut dyn FnMut(&str) -> Option<String>,
+    too_deep: &mut bool,
 ) -> String {
-    if depth > 8 || !css.contains("@import") {
+    if !css.contains("@import") {
+        return css.to_string();
+    }
+    if depth > 8 {
+        *too_deep = true;
         return css.to_string();
     }
     let mut out = String::with_capacity(css.len());
@@ -1021,7 +1227,7 @@ fn expand_css_imports(
             Some(tail[..end].to_string())
         });
         let Some(target) = target else { continue };
-        if target.contains("://") || target.starts_with("data:") {
+        if is_external_sheet(&target) {
             continue;
         }
         let href = resolve(base_href, &target);
@@ -1030,7 +1236,7 @@ fn expand_css_imports(
         }
         let Some(sheet) = load(&href) else { continue };
         visited.push(href.clone());
-        let expanded = expand_css_imports(&sheet, &href, depth + 1, visited, load);
+        let expanded = expand_css_imports(&sheet, &href, depth + 1, visited, load, too_deep);
         visited.pop();
         // Trailing conditions: drop `layer [name]` and
         // `supports(...)`; what remains is a media query.

@@ -94,5 +94,6 @@ pub(super) fn read<R: Read + Seek>(source: R, path: &Path, limits: Limits) -> Re
             Protection::Unprotected
         },
         renditions: vec![comic_rendition("application/x-cbz")],
+        warnings: Vec::new(),
     })
 }

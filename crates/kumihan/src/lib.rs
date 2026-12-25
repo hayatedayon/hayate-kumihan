@@ -207,6 +207,10 @@ pub mod notes;
 #[cfg(test)]
 mod open_cancel_tests;
 #[cfg(test)]
+mod open_reader_tests;
+#[cfg(all(test, feature = "epub"))]
+mod open_warnings_tests;
+#[cfg(test)]
 mod orientation_tests;
 #[cfg(feature = "epub")]
 mod package;
@@ -440,7 +444,9 @@ mod word_join_tests;
 
 // The names a program needs first. Everything else is reached through its
 // module (`hayate_kumihan::reading::spread_layout`, `display::Gradient`, ...).
-pub use book::{Book, Chapter, Metadata, NonLinear, OpenOptions, TocEntry};
+pub use book::{
+    Book, BookWarning, BookWarningKind, Chapter, Metadata, NonLinear, OpenOptions, TocEntry,
+};
 pub use color::Color;
 pub use display::{
     DisplayItem, GlyphPlacement, ImageHandle, ImagePlacement, LinkArea, Page, Rect, RectPlacement,
@@ -474,6 +480,15 @@ pub fn open(path: impl AsRef<Path>) -> Result<Book> {
 /// lower it. See [`OpenOptions::open_bytes`].
 pub fn open_bytes(bytes: &[u8], format: Format) -> Result<Book> {
     OpenOptions::default().open_bytes(bytes, format)
+}
+
+/// Open a book from a reader of the given [`Format`]. See
+/// [`OpenOptions::open_reader`].
+pub fn open_reader<R: std::io::Read + std::io::Seek + Send + 'static>(
+    reader: R,
+    format: Format,
+) -> Result<Book> {
+    OpenOptions::default().open_reader(reader, format)
 }
 pub use control::{CancelToken, LayoutControl, Progress};
 pub use location::{BookPosition, ChapterRange, CharOffset, TextRange, Utf16Offset};
@@ -1103,6 +1118,33 @@ pub enum Limit {
     /// is missing; no text is left out. The warning is given once for a
     /// chapter, beside any other limit the chapter reached.
     SelectorMatching,
+    /// The cap on the bytes of the style sheets of the chapters. A chapter
+    /// past it is typeset with the style sheets of the book alone. This limit
+    /// and the ones below are reported in a [`BookWarning`], by the making of
+    /// a book.
+    CssBytes,
+    /// The cap on the bytes of the embedded fonts. Fonts past it are not
+    /// used.
+    FontBytes,
+    /// The cap on the entries of the table of contents and of the other lists
+    /// of links. The entries past it are left out.
+    TocEntries,
+    /// The cap on the bytes of the pictures, where a format leaves out the
+    /// ones past it rather than refuse the book.
+    ImageBytes,
+    /// The cap on the bytes of one file of a book: a picture, a font or a
+    /// chapter larger than it is left out. A picture of a PDF page with more
+    /// pixels than are read counts too.
+    EntryBytes,
+    /// The cap on the number of style sheets one chapter reads and on the
+    /// depth of their `@import`s.
+    StyleSheets,
+    /// The cap on the number of read-aloud documents (media overlays) and of
+    /// their clips. The ones past it are left out.
+    MediaOverlays,
+    /// The cap on the chapters, where a format leaves out the ones past it
+    /// rather than refuse the book.
+    Chapters,
 }
 
 /// What a [`LayoutWarning`] is about.

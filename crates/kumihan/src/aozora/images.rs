@@ -6,6 +6,9 @@ use std::io::{Read, Seek};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use zip::ZipArchive;
 
+use crate::book::{BookWarningKind, Warnings};
+use crate::Limit;
+
 /// 画像 1 つの展開後の大きさの上限 (EPUB の資源 1 つの上限と同じ)
 const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 /// 注記が指した画像を本に持たせる量の合計の上限。超えた分は読まず、画像の代わりの表示にする
@@ -43,6 +46,8 @@ pub(super) struct ZipImages<R: Read + Seek> {
     /// 確かめた画像の中身。項目の名前から
     loaded: HashMap<String, Vec<u8>>,
     total: usize,
+    /// 使えなかった挿絵
+    pub warnings: Warnings,
 }
 
 impl<R: Read + Seek> ZipImages<R> {
@@ -58,6 +63,7 @@ impl<R: Read + Seek> ZipImages<R> {
             checked: HashMap::new(),
             loaded: HashMap::new(),
             total: 0,
+            warnings: Warnings::default(),
         }
     }
 
@@ -74,6 +80,8 @@ impl<R: Read + Seek> ZipImages<R> {
 
     fn check_entry(&mut self, name: &str) -> Option<String> {
         if !safe_image_name(name) {
+            self.warnings
+                .push(BookWarningKind::ResourceUnreadable, Some(name));
             return None;
         }
         let entry_name = if self.directory.is_empty() {
@@ -84,22 +92,50 @@ impl<R: Read + Seek> ZipImages<R> {
         if self.loaded.contains_key(&entry_name) {
             return Some(entry_name);
         }
-        let mut entry = self.archive.by_name(&entry_name).ok()?;
-        if entry.is_dir() || entry.size() > MAX_IMAGE_BYTES {
-            return None;
+        match self.read_picture(&entry_name) {
+            Ok(bytes) => {
+                self.total += bytes.len();
+                self.loaded.insert(entry_name.clone(), bytes);
+                Some(entry_name)
+            }
+            Err(kind) => {
+                self.warnings.push(kind, Some(&entry_name));
+                None
+            }
+        }
+    }
+
+    fn read_picture(&mut self, entry_name: &str) -> Result<Vec<u8>, BookWarningKind> {
+        use BookWarningKind::{
+            LimitReached, ResourceMissing, ResourceUnreadable, ResourceUnsupported,
+        };
+        if self.archive.index_for_name(entry_name).is_none() {
+            return Err(ResourceMissing);
+        }
+        let mut entry = self
+            .archive
+            .by_name(entry_name)
+            .map_err(|_| ResourceUnreadable)?;
+        if entry.is_dir() {
+            return Err(ResourceUnsupported);
+        }
+        if entry.size() > MAX_IMAGE_BYTES {
+            return Err(LimitReached(Limit::EntryBytes));
         }
         // まず先頭 16 バイトだけで画像かどうかを確かめ、画像でなければ残りを展開しない。
         let mut head = [0u8; 16];
         let mut head_len = 0usize;
         while head_len < head.len() {
-            let n = entry.read(&mut head[head_len..]).ok()?;
+            let n = entry
+                .read(&mut head[head_len..])
+                .map_err(|_| ResourceUnreadable)?;
             if n == 0 {
                 break;
             }
             head_len += n;
         }
         if !is_raster_image(&head[..head_len]) {
-            return None;
+            return Err(ResourceUnsupported);
         }
         // 宣言を信じず、読む量で止める
         let mut bytes = head[..head_len].to_vec();
@@ -107,15 +143,14 @@ impl<R: Read + Seek> ZipImages<R> {
         crate::cancel::Stoppable(&mut entry)
             .take(remaining + 1)
             .read_to_end(&mut bytes)
-            .ok()?;
-        if bytes.len() as u64 > MAX_IMAGE_BYTES
-            || self.total.saturating_add(bytes.len()) > MAX_TOTAL_IMAGE_BYTES
-        {
-            return None;
+            .map_err(|_| ResourceUnreadable)?;
+        if bytes.len() as u64 > MAX_IMAGE_BYTES {
+            return Err(LimitReached(Limit::EntryBytes));
         }
-        self.total += bytes.len();
-        self.loaded.insert(entry_name.clone(), bytes);
-        Some(entry_name)
+        if self.total.saturating_add(bytes.len()) > MAX_TOTAL_IMAGE_BYTES {
+            return Err(LimitReached(Limit::ImageBytes));
+        }
+        Ok(bytes)
     }
 
     /// 本に持たせる画像。項目の名前から中身へ

@@ -41,5 +41,6 @@ pub(super) fn read<R: Read + Seek>(source: R, path: &Path, limits: Limits) -> Re
             Protection::Unprotected
         },
         renditions: Vec::new(),
+        warnings: Vec::new(),
     })
 }

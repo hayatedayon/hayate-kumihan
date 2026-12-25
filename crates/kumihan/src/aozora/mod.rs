@@ -128,7 +128,18 @@ fn open_aozora_unguarded(path: &Path) -> Result<Book> {
 /// Parse Aozora-format text into a book. `title_hint` (usually
 /// the file name) is used when the text carries no header.
 pub(crate) fn parse_aozora_text(text: &str, title_hint: Option<&str>) -> Result<Book> {
-    crate::book::guard(|| Ok(build(text::parse(text), title_hint, &mut |_| None)))
+    crate::book::guard(|| {
+        // テキストだけでは挿絵を持てないので、注記が指す挿絵は本に無い。
+        let mut missing = crate::book::Warnings::default();
+        let mut book = build(text::parse(text), title_hint, &mut |name| {
+            missing.push(crate::BookWarningKind::ResourceMissing, Some(name));
+            None
+        });
+        for warning in missing.0 {
+            book.warn(warning.kind, warning.href.as_deref());
+        }
+        Ok(book)
+    })
 }
 
 /// 青空文庫のテキストを入れた zip の中の単独のテキストを、青空文庫の印が無くても直接の
@@ -153,6 +164,9 @@ pub(crate) fn open_zip_text<R: Read + Seek>(
                 .map(|entry| images::source_of(&entry))
         },
     );
+    for warning in std::mem::take(&mut zip_images.warnings).0 {
+        book.warn(warning.kind, warning.href.as_deref());
+    }
     book.images = crate::book::shared_images(zip_images.into_images());
     book
 }
@@ -174,7 +188,8 @@ fn build(
     title_hint: Option<&str>,
     images: &mut dyn FnMut(&str) -> Option<String>,
 ) -> Book {
-    let mut sections = split(markup::convert_with_images(&document.lines, images));
+    let (pieces, ignored) = markup::convert_reporting(&document.lines, images);
+    let mut sections = split(pieces);
     limit_chapters(&mut sections);
     let title = if document.title.trim().is_empty() {
         title_hint.unwrap_or("無題").to_string()
@@ -198,7 +213,13 @@ fn build(
         .collect();
     let toc = crate::book::resolve_toc_entries(toc(&sections), &chapters);
 
+    let mut warnings = crate::book::Warnings::default();
+    for note in ignored.notes() {
+        warnings.push(crate::BookWarningKind::AnnotationIgnored, Some(note));
+    }
+
     Book {
+        warnings: warnings.0,
         title,
         chapters,
         vertical: true,

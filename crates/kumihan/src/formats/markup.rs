@@ -224,6 +224,7 @@ fn markup_book(text: &str, title_hint: &str, kind: MarkupKind) -> Book {
         ..Book::default()
     };
     book.toc = heading_toc(&book, "index.html");
+    crate::html::warn_pictures_not_in_book(&mut book);
     book
 }
 

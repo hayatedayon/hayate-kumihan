@@ -108,12 +108,15 @@ pub(crate) fn parse_ereader_book(
     // width/height + PNG data.
     let mut images: HashMap<String, Vec<u8>> = HashMap::new();
     let mut total_image_bytes = 0usize;
+    let mut warnings = Warnings::default();
     if image_count > 0 && image_start > 0 {
         for i in 0..image_count.min(10_000) {
             let Some(data) = record(image_start + i) else {
+                warnings.push(BookWarningKind::ResourceMissing, None);
                 break;
             };
             if data.len() < 62 || &data[0..4] != b"PNG " {
+                warnings.push(BookWarningKind::ResourceUnsupported, None);
                 continue;
             }
             let name = String::from_utf8_lossy(&data[4..36])
@@ -121,10 +124,15 @@ pub(crate) fn parse_ereader_book(
                 .trim()
                 .to_string();
             if name.is_empty() || name.contains("..") {
+                warnings.push(BookWarningKind::ResourceUnreadable, None);
                 continue;
             }
             let png = &data[62..];
             if png.len() > MAX_IMAGE_BYTES {
+                warnings.push(
+                    BookWarningKind::LimitReached(crate::Limit::EntryBytes),
+                    Some(&name),
+                );
                 continue;
             }
             total_image_bytes = total_image_bytes.saturating_add(png.len());
@@ -225,15 +233,18 @@ pub(crate) fn parse_ereader_book(
         .keys()
         .find(|name| name.eq_ignore_ascii_case("cover.png"))
         .map(|name| crate::book::Cover::new(name.clone(), "image/png"));
-    Ok(Book {
+    let mut book = Book {
         title,
         chapters,
         images: crate::book::shared_images(images),
         toc,
         metadata,
         cover,
+        warnings: warnings.0,
         ..Book::default()
-    })
+    };
+    crate::html::warn_pictures_not_in_book(&mut book);
+    Ok(book)
 }
 
 pub(crate) fn pml_meta_value(pml: &str, key: &str) -> Option<String> {

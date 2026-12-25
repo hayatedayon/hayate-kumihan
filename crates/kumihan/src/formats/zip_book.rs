@@ -172,15 +172,16 @@ pub(crate) fn open_zip_book(path: &Path) -> Result<Book> {
 }
 
 pub(crate) fn open_zip_book_unguarded(path: &Path) -> Result<Book> {
-    let file = std::io::BufReader::new(std::fs::File::open(path)?);
-    let mut zip = zip::ZipArchive::new(file).map_err(Error::zip)?;
-    let kind = classify_zip(&mut zip)?;
-    open_zip_kind(
-        path,
-        zip,
-        kind,
-        crate::OpenOptions::default().image_byte_limit(),
-    )
+    crate::cancel::watched(std::fs::File::open(path)?, |file| {
+        let mut zip = zip::ZipArchive::new(file).map_err(Error::zip)?;
+        let kind = classify_zip(&mut zip)?;
+        open_zip_kind(
+            path,
+            zip,
+            kind,
+            crate::OpenOptions::default().image_byte_limit(),
+        )
+    })
 }
 
 /// Open a `.zip` held in memory, telling an EPUB from the plain-ZIP kinds the
@@ -212,9 +213,9 @@ pub(crate) fn open_zip_bytes(bytes: &[u8], options: &crate::OpenOptions) -> Resu
 
 /// Open a plain `.zip` whose kind is already known.
 #[cfg_attr(not(feature = "comic"), allow(unused_variables))] // 画像の上限は漫画の zip だけ
-pub(crate) fn open_zip_kind(
+pub(crate) fn open_zip_kind<R: Read + std::io::Seek>(
     path: &Path,
-    zip: zip::ZipArchive<std::io::BufReader<std::fs::File>>,
+    zip: zip::ZipArchive<R>,
     kind: ZipKind,
     max_image_bytes: usize,
 ) -> Result<Book> {

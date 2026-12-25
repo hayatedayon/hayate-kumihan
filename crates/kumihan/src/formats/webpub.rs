@@ -2,6 +2,8 @@
 
 use super::common::*;
 use super::*;
+#[cfg(feature = "web")]
+use crate::book::unread_kind;
 
 /// Open a `.webpub` package: a zip with a Readium Web
 /// Publication Manifest (`manifest.json`) whose `readingOrder`
@@ -80,6 +82,7 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(source: R, path: &Path
     let mut chapters: Vec<Chapter> = Vec::new();
     let mut chapter_titles: Vec<String> = Vec::new();
     let mut total_chapter_bytes = 0usize;
+    let mut warnings = Warnings::default();
     for link in manifest
         .get("readingOrder")
         .map(|v| v.as_arr())
@@ -89,8 +92,18 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(source: R, path: &Path
         if chapters.len() >= MAX_CHAPTERS {
             return Err(Error::limit_exceeded("webpub chapter count"));
         }
-        let Some(href) = href_of(link) else { continue };
+        let Some(href) = href_of(link) else {
+            // A chapter elsewhere on the network is not fetched.
+            let elsewhere = link.get("href").and_then(|v| v.as_str());
+            warnings.push(BookWarningKind::ChapterMissing, elsewhere);
+            continue;
+        };
         let Some(bytes) = read_named(&mut zip, &href, MAX_FILE_BYTES) else {
+            let kind = match unread_kind(&mut zip, &href, MAX_FILE_BYTES) {
+                BookWarningKind::ResourceMissing => BookWarningKind::ChapterMissing,
+                other => other,
+            };
+            warnings.push(kind, Some(&href));
             continue;
         };
         total_chapter_bytes = total_chapter_bytes.saturating_add(bytes.len());
@@ -148,11 +161,23 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(source: R, path: &Path
                     cover = Some(crate::book::Cover::new(href.clone(), media_type));
                 }
                 images.insert(href, bytes);
+            } else {
+                warnings.push(
+                    unread_kind(&mut zip, &href, MAX_IMAGE_BYTES as u64),
+                    Some(&href),
+                );
             }
-        } else if href.to_ascii_lowercase().ends_with(".css") && css.len() < 16 * 1024 * 1024 {
-            if let Some(bytes) = read_named(&mut zip, &href, 16 * 1024 * 1024) {
+        } else if href.to_ascii_lowercase().ends_with(".css") {
+            if css.len() >= 16 * 1024 * 1024 {
+                warnings.push(
+                    BookWarningKind::LimitReached(crate::Limit::CssBytes),
+                    Some(&href),
+                );
+            } else if let Some(bytes) = read_named(&mut zip, &href, 16 * 1024 * 1024) {
                 css.push_str(&decode_text_bytes(&bytes));
                 css.push('\n');
+            } else {
+                warnings.push(unread_kind(&mut zip, &href, 16 * 1024 * 1024), Some(&href));
             }
         }
     }
@@ -217,6 +242,7 @@ pub(crate) fn open_webpub_reader<R: Read + std::io::Seek>(source: R, path: &Path
             metadata.language.as_deref(),
         );
     Ok(Book {
+        warnings: warnings.0,
         title,
         chapters,
         vertical,
