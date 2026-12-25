@@ -60,6 +60,72 @@ pub(super) struct Shaper<'a> {
     han: Option<crate::font_order::HanForm>,
     /// 組版の呼び出しの止める印。長い本文の整形は、語の切れ目ごとに確かめて抜ける。
     shared: Option<&'a super::RunShared>,
+    /// 約物の字形が字の前半分に収まるか（`ink_in_front_half`）。鍵は (字体, 字形, 縦で立てるか)。
+    front_ink: HashMap<(fontdb::ID, u16, bool), bool>,
+}
+
+/// 字形の描く形が、送る向きの前半分に収まるか。横は字の左半分、縦で立てる字は上半分（和文の字体の
+/// 字の枠の上端は、基線の 0.88em 上）。外形を読めない字形（ビットマップの字体など）は、収まるとみる。
+/// 描画の基線の位置（枠の上端から 0.88em）を変えるときは、この判定も一緒に変える。
+fn ink_in_front_half(fs: &FontSystem, font: fontdb::ID, glyph: u16, upright: bool) -> bool {
+    use skrifa::instance::{LocationRef, Size};
+    use skrifa::outline::{DrawSettings, OutlinePen};
+    use skrifa::{FontRef, GlyphId, MetadataProvider as _};
+    struct Extent {
+        right: f32,
+        bottom: f32,
+    }
+    impl Extent {
+        fn add(&mut self, x: f32, y: f32) {
+            self.right = self.right.max(x);
+            self.bottom = self.bottom.min(y);
+        }
+    }
+    impl OutlinePen for Extent {
+        fn move_to(&mut self, x: f32, y: f32) {
+            self.add(x, y);
+        }
+        fn line_to(&mut self, x: f32, y: f32) {
+            self.add(x, y);
+        }
+        fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+            self.add(cx, cy);
+            self.add(x, y);
+        }
+        fn curve_to(&mut self, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) {
+            self.add(ax, ay);
+            self.add(bx, by);
+            self.add(x, y);
+        }
+        fn close(&mut self) {}
+    }
+    fs.db()
+        .with_face_data(font, |data, index| {
+            let font = FontRef::from_index(data, index).ok()?;
+            let em = f32::from(
+                font.metrics(Size::unscaled(), LocationRef::default())
+                    .units_per_em,
+            );
+            let outline = font.outline_glyphs().get(GlyphId::new(glyph.into()))?;
+            let mut extent = Extent {
+                right: f32::MIN,
+                bottom: f32::MAX,
+            };
+            outline
+                .draw(
+                    DrawSettings::unhinted(Size::unscaled(), LocationRef::default()),
+                    &mut extent,
+                )
+                .ok()?;
+            // 曲線の制御点まで含むので、少しの余りを持たせる。
+            Some(if upright {
+                extent.bottom >= 0.36 * em
+            } else {
+                extent.right <= 0.52 * em
+            })
+        })
+        .flatten()
+        .unwrap_or(true)
 }
 
 impl<'a> Shaper<'a> {
@@ -77,6 +143,7 @@ impl<'a> Shaper<'a> {
             generics: ChosenGenerics::default(),
             body: None,
             latin: false,
+            front_ink: HashMap::new(),
             setting_mincho: None,
             has_other_fonts,
             own: Vec::new(),
@@ -1010,6 +1077,25 @@ impl Shaper<'_> {
                 effects: effects.clone(),
                 z_index: style.z_index,
             };
+            // `‼⁇⁈⁉` は区切り約物で全角だが、字体の横の幅は狭いことがある。縦で立てるときは 1 字分を
+            // 送り、幅の中央に置く。
+            if vertical
+                && keeps
+                && matches!(ch, '\u{203c}' | '\u{2047}'..='\u{2049}')
+                && !glyph.rotated_in_vertical()
+                && glyph.advance > 0.0
+                && glyph.advance < glyph.font_size
+            {
+                let x = (glyph.font_size - glyph.advance) / 2.0;
+                shifts
+                    .entry((glyph.char_offset, glyph.font_id, glyph.glyph_id))
+                    .or_insert(UprightDelta {
+                        advance: 0.0,
+                        x,
+                        y: 0.0,
+                    });
+                glyph.advance = glyph.font_size;
+            }
             if let Some(delta) = deltas.get(i).copied().flatten() {
                 // 差を足すと送りが 0 以下になる字（送りを丸ごと引く字体）は、前の字に付く記号と同じに
                 // 扱われてしまうので、差ごと捨てる。
@@ -1018,7 +1104,16 @@ impl Shaper<'_> {
                     if glyph.advance > 0.0 {
                         glyph.advance += delta.advance;
                     }
-                    shifts.insert((glyph.char_offset, glyph.font_id, glyph.glyph_id), delta);
+                    let centre = shifts
+                        .get(&(glyph.char_offset, glyph.font_id, glyph.glyph_id))
+                        .map_or(0.0, |d| d.x);
+                    shifts.insert(
+                        (glyph.char_offset, glyph.font_id, glyph.glyph_id),
+                        UprightDelta {
+                            x: delta.x + centre,
+                            ..delta
+                        },
+                    );
                 }
             }
             glyphs.push(glyph);
@@ -1153,7 +1248,14 @@ impl Shaper<'_> {
                 .font_features
                 .iter()
                 .any(|(tag, value)| *value != 0 && narrowing.contains(&tag.as_str()));
-            tighten_yakumono(&mut glyphs, by_font);
+            let front_ink = &mut self.front_ink;
+            let fs = &*self.fs;
+            tighten_yakumono(&mut glyphs, by_font, |g| {
+                let upright = vertical && !g.rotated_in_vertical();
+                *front_ink
+                    .entry((g.font_id, g.glyph_id, upright))
+                    .or_insert_with(|| ink_in_front_half(fs, g.font_id, g.glyph_id, upright))
+            });
         }
         if style.letter_spacing != 0.0 {
             // 記号は前進幅を持たないので広げない。まとまりの中で直前の前進幅のある字形に付くので、
@@ -1537,7 +1639,7 @@ mod upright_mark_tests {
     fn punctuation_that_the_font_already_narrowed_is_not_narrowed_again() {
         let advances = |by_font| {
             let mut glyphs = [glyph('」', 0, 20.0), glyph('「', 1, 10.0)];
-            crate::layout::tighten_yakumono(&mut glyphs, by_font);
+            crate::layout::tighten_yakumono(&mut glyphs, by_font, |_| true);
             glyphs.map(|g| g.advance)
         };
         assert_eq!(advances(false), [10.0, 10.0]);
