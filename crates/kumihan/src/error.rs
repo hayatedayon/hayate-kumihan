@@ -46,6 +46,10 @@ pub enum ErrorKind {
     /// What was asked for is not in the book, such as the chapter or the
     /// place an EPUB CFI names.
     NotFound,
+    /// A PDF is encrypted with a password, and
+    /// [`OpenOptions::password`](crate::OpenOptions::password) gave none or a
+    /// wrong one.
+    PasswordRequired,
 }
 
 /// The error of every fallible public function that opens, lays out
@@ -70,6 +74,7 @@ enum Detail {
     Io(std::io::Error),
     /// An `Unsupported` failure because the book is protected.
     Protected(crate::info::Protection, &'static str),
+    Search(crate::SearchError),
 }
 
 /// `Result` with [`Error`] as the default error type.
@@ -183,6 +188,15 @@ impl Error {
         }
     }
 
+    /// A PDF that the empty password and the one given, if any, do not open.
+    #[cfg(feature = "pdf")]
+    pub(crate) fn password_required(what: &'static str) -> Self {
+        Self {
+            kind: ErrorKind::PasswordRequired,
+            detail: Detail::Protected(crate::info::Protection::PasswordRequired, what),
+        }
+    }
+
     /// What protects the book, when that is why it could not be opened.
     pub(crate) fn protection(&self) -> Option<crate::info::Protection> {
         match &self.detail {
@@ -215,7 +229,11 @@ impl fmt::Display for Error {
             Detail::Prefixed(prefix, what) => write!(f, "{prefix}: {what}"),
             Detail::Owned(text) => f.write_str(text),
             Detail::Io(error) => write!(f, "io: {error}"),
+            Detail::Protected(_, what) if self.kind == ErrorKind::PasswordRequired => {
+                write!(f, "password required: {what}")
+            }
             Detail::Protected(_, what) => write!(f, "unsupported: {what}"),
+            Detail::Search(error) => error.fmt(f),
         }
     }
 }
@@ -224,7 +242,19 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match &self.detail {
             Detail::Io(error) => Some(error),
+            Detail::Search(error) => Some(error),
             _ => None,
+        }
+    }
+}
+
+/// [`ErrorKind::InvalidInput`], with the [`SearchError`](crate::SearchError) as
+/// the [`source`](std::error::Error::source).
+impl From<crate::SearchError> for Error {
+    fn from(error: crate::SearchError) -> Self {
+        Self {
+            kind: ErrorKind::InvalidInput,
+            detail: Detail::Search(error),
         }
     }
 }

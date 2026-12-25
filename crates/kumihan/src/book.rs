@@ -647,7 +647,7 @@ impl Warnings {
 
 /// Options for opening a book and for reading its facts: which rendition to
 /// open, limits on what a book may hold and how large a cover to read.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 #[non_exhaustive]
 pub struct OpenOptions {
     /// Open exactly this rendition index (error when out of
@@ -712,6 +712,52 @@ pub struct OpenOptions {
     /// characters or the cleaning of the HTML of a file or of a page of a web
     /// archive. The size limit of each format bounds how long these take.
     pub cancel_token: Option<crate::CancelToken>,
+    /// The password of an encrypted PDF, tried when the empty password does
+    /// not open it. No other format takes a password. A PDF that needs one and
+    /// is given none or a wrong one fails with
+    /// [`ErrorKind::PasswordRequired`],
+    /// and [`open_info`](OpenOptions::open_info) says
+    /// [`Protection::PasswordRequired`](crate::Protection::PasswordRequired)
+    /// of it. It is not kept in the book, and the `Debug` output of these
+    /// options does not show it. The copies of it made while the file is read
+    /// are freed, not wiped.
+    pub password: Option<String>,
+}
+
+impl std::fmt::Debug for OpenOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named here, so that a new one is not left out.
+        let Self {
+            rendition_index,
+            prefer_layout,
+            prefer_language,
+            prefer_access_mode,
+            viewport,
+            max_text_bytes,
+            max_total_image_bytes,
+            max_chapters,
+            max_total_chapter_bytes,
+            max_total_font_bytes,
+            max_cover_bytes,
+            cancel_token,
+            password,
+        } = self;
+        f.debug_struct("OpenOptions")
+            .field("rendition_index", rendition_index)
+            .field("prefer_layout", prefer_layout)
+            .field("prefer_language", prefer_language)
+            .field("prefer_access_mode", prefer_access_mode)
+            .field("viewport", viewport)
+            .field("max_text_bytes", max_text_bytes)
+            .field("max_total_image_bytes", max_total_image_bytes)
+            .field("max_chapters", max_chapters)
+            .field("max_total_chapter_bytes", max_total_chapter_bytes)
+            .field("max_total_font_bytes", max_total_font_bytes)
+            .field("max_cover_bytes", max_cover_bytes)
+            .field("cancel_token", cancel_token)
+            .field("password", &password.as_ref().map(|_| "(hidden)"))
+            .finish()
+    }
 }
 
 /// The limit a caller asked for, when it is lower than the fixed one.
@@ -799,6 +845,13 @@ impl OpenOptions {
         self
     }
 
+    /// Set [`password`](OpenOptions::password).
+    #[must_use]
+    pub fn with_password(mut self, password: Option<String>) -> Self {
+        self.password = password;
+        self
+    }
+
     /// Set [`cancel_token`](OpenOptions::cancel_token).
     #[must_use]
     pub fn with_cancel_token(mut self, token: Option<crate::CancelToken>) -> Self {
@@ -832,11 +885,14 @@ impl OpenOptions {
     /// holds apply to the formats that are opened in full to read their facts.
     /// The number of chapters of a MOBI, AZW3 or KFX book is not known without
     /// reading the book, so their facts are returned without checking
-    /// `max_chapters`.
+    /// `max_chapters`. The `max_chapters` of a PDF read in part is checked
+    /// against its pages, and [`password`](OpenOptions::password) is tried on
+    /// an encrypted one.
     ///
-    /// EPUB, comic zip, MOBI, AZW3 and most KFX books are read without opening
-    /// them; the other formats, text files, PDF and documents among them, are
-    /// opened in full. To list many books, read the facts first with
+    /// EPUB, comic zip, MOBI, AZW3 and most KFX and PDF books are read without
+    /// opening them; the other formats, text files and documents among them,
+    /// are opened in full. See [`open_info`](crate::open_info) for what a PDF
+    /// does not give. To list many books, read the facts first with
     /// `with_max_cover_bytes(Some(0))`, and read a cover when it is shown.
     pub fn open_info(&self, path: impl AsRef<Path>) -> Result<crate::BookInfo> {
         crate::book::guard(|| crate::info::info_of_path(path.as_ref(), self))

@@ -190,6 +190,7 @@ impl Block {
 
     /// このブロックの行内と、本文（`plain_text`）の中の範囲。空きを作る空白だけの段落は本文に
     /// 字を出さないので、どの行内も次の字の位置の空の範囲になる。
+    /// 範囲は本文の順に並び、重ならない（隠れた字の範囲を作る側がこれに頼る）。
     pub fn inline_ranges(&self) -> impl Iterator<Item = (&Inline, TextRange)> {
         // 段落の種類は行内を全部見て決めるので、1 回だけ決める。
         let blank = is_blank_line_block(&self.inlines);

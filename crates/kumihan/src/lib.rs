@@ -499,7 +499,7 @@ pub fn open_reader<R: std::io::Read + std::io::Seek + Send + 'static>(
 }
 pub use control::{CancelToken, LayoutControl, Progress};
 pub use location::{BookPosition, BookRange, ChapterRange, CharOffset, TextRange, Utf16Offset};
-pub use search::{SearchHit, SearchOptions};
+pub use search::{HitVisibility, SearchHit, SearchOptions};
 pub use session::{BookSession, Layout, PageLayout};
 pub use stats::EngineStats;
 /// fuzz の的の入口。fuzz のビルドのほかには無い。
@@ -5799,6 +5799,75 @@ mod layout_tests {
             .map(|g| g.font_size)
             .fold(0.0, f32::max);
         assert_eq!(paged_largest, 800.0);
+    }
+
+    #[test]
+    fn a_scroll_asks_the_screen_size_of_the_page_not_of_the_strip() {
+        for (writing_mode, width, height, side, unit) in [
+            (WritingMode::Horizontal, 800.0, 600.0, "height", "vh"),
+            (WritingMode::Vertical, 600.0, 800.0, "width", "vw"),
+        ] {
+            let shape = if width > height {
+                "landscape"
+            } else {
+                "portrait"
+            };
+            let mut book = book(
+                vec![
+                    "<html><body><p class=\"a\">猫</p><p class=\"b\">犬</p><div class=\"f\"><p class=\"c\">鳥</p><p>鹿</p></div></body></html>",
+                ],
+                false,
+            );
+            book.css = format!(
+                "@media (max-{side}: 1000px) {{ .a {{ display: none }} }} \
+                 @media (orientation: {shape}) {{ .b {{ display: none }} }} \
+                 .f {{ display: flex; flex-direction: column }} \
+                 .c {{ font-size: 5{unit}; {side}: 50% }}"
+            );
+            let settings = LayoutSettings {
+                page_width: width,
+                page_height: height,
+                writing_mode: Some(writing_mode),
+                ..LayoutSettings::default()
+            };
+            let engine = Engine::new();
+            // Each character with how far it stands from the first one, which
+            // the `%` side of the box decides for the second.
+            let shown = |glyphs: &[&GlyphPlacement]| -> Vec<(char, f32, i32, i32)> {
+                let first = glyphs.first().map_or((0.0, 0.0), |g| (g.x, g.y));
+                glyphs
+                    .iter()
+                    .map(|g| {
+                        let (x, y) = (g.x - first.0, g.y - first.1);
+                        (g.ch, g.font_size, x.round() as i32, y.round() as i32)
+                    })
+                    .collect()
+            };
+            let layout = engine
+                .session(book.clone())
+                .unwrap()
+                .layout(&settings)
+                .unwrap();
+            let paged = shown(&layout.pages.iter().flat_map(glyphs).collect::<Vec<_>>());
+            assert_eq!(
+                paged.iter().map(|g| g.0).collect::<String>(),
+                "鳥鹿",
+                "{writing_mode:?}"
+            );
+            assert_eq!(paged[0].1, 30.0, "{writing_mode:?}");
+            // Half of the 600 of the page's side along the flow.
+            assert!(paged[1].2.abs().max(paged[1].3.abs()) >= 270, "{paged:?}");
+            for mode in [ScrollMode::Flow, ScrollMode::Stacked] {
+                let page = engine
+                    .session(book.clone())
+                    .unwrap()
+                    .layout_chapter_scroll(0, &settings, mode)
+                    .unwrap()
+                    .page;
+                let scrolled = shown(&glyphs(&page));
+                assert_eq!(scrolled, paged, "{writing_mode:?} {mode:?}");
+            }
+        }
     }
 
     #[test]

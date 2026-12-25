@@ -49,6 +49,11 @@ BookSession | struct | {  ..private }
     .layout_environment_key:fn(self: &Self) -> LayoutEnvironmentKey
     .fonts:fn(self: &Self) -> &Fonts
     .layout:fn(self: &mut Self, settings: &LayoutSettings) -> Result<Layout>
+    .search:fn(self: &mut Self, settings: &LayoutSettings, query: &str, options: &SearchOptions) -> Result<Vec<SearchHit>>
+    .search_each:fn(self: &mut Self, settings: &LayoutSettings, query: &str, options: &SearchOptions, on_hit: &mut dyn FnMut) -> Result<usize>
+    .speech_segments:fn(self: &mut Self, settings: &LayoutSettings, chapter_index: usize, options: &SpeechOptions) -> Result<Vec<SpeechSegment>>
+    .chapter_ssml:fn(self: &mut Self, settings: &LayoutSettings, chapter_index: usize, options: &SsmlOptions) -> Result<Ssml>
+    .book_ssml:fn(self: &mut Self, settings: &LayoutSettings, options: &SsmlOptions) -> Result<Ssml>
     .layout_with:fn(self: &mut Self, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<Layout>
     .layout_chapter:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings) -> Result<Layout>
     .layout_chapter_with:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<Layout>
@@ -140,7 +145,7 @@ Error | struct | {  ..private }
     .kind:fn(self: &Self) -> ErrorKind
     .io_error_kind:fn(self: &Self) -> Option<std::io::ErrorKind>
     .new:fn<impl Into<String>>(kind: ErrorKind, message: impl Into) -> Self
-ErrorKind | enum [non_exhaustive] | { Io, Corrupt, Unsupported, LimitExceeded, NoFonts, Panicked, InvalidInput, Cancelled, NotFound }
+ErrorKind | enum [non_exhaustive] | { Io, Corrupt, Unsupported, LimitExceeded, NoFonts, Panicked, InvalidInput, Cancelled, NotFound, PasswordRequired }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 FontData | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug
@@ -198,6 +203,8 @@ GlyphPlacement | struct | {  ..private }
 Highlight | struct [non_exhaustive] | { chapter_index: usize, range: TextRange, color: Color }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
     .new:fn(chapter_index: usize, range: TextRange, color: Color) -> Self
+HitVisibility | enum [non_exhaustive] | { NotChecked, Visible, Hidden }
+    traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
 Hyphenation | enum [non_exhaustive] | { Auto, FollowCss, Off }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
 ImageHandle | struct | {  ..private }
@@ -262,7 +269,7 @@ Metadata | struct [non_exhaustive] | { creators: Vec<String>, creator_details: V
 NonLinear | enum | { OutOfFlow, InFlow }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     .includes:fn(self: Self, chapter: &Chapter) -> bool
-OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<(f32, f32)>, max_text_bytes: Option<u64>, max_total_image_bytes: Option<u64>, max_chapters: Option<usize>, max_total_chapter_bytes: Option<u64>, max_total_font_bytes: Option<u64>, max_cover_bytes: Option<u64>, cancel_token: Option<CancelToken> }
+OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<(f32, f32)>, max_text_bytes: Option<u64>, max_total_image_bytes: Option<u64>, max_chapters: Option<usize>, max_total_chapter_bytes: Option<u64>, max_total_font_bytes: Option<u64>, max_cover_bytes: Option<u64>, cancel_token: Option<CancelToken>, password: Option<String> }
     traits: Clone, Debug, Default
     .with_rendition_index:fn(self: Self, index: Option<usize>) -> Self
     .with_prefer_layout:fn(self: Self, layout: Option<String>) -> Self
@@ -275,6 +282,7 @@ OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer
     .with_max_total_chapter_bytes:fn(self: Self, bytes: Option<u64>) -> Self
     .with_max_total_font_bytes:fn(self: Self, bytes: Option<u64>) -> Self
     .with_max_cover_bytes:fn(self: Self, bytes: Option<u64>) -> Self
+    .with_password:fn(self: Self, password: Option<String>) -> Self
     .with_cancel_token:fn(self: Self, token: Option<CancelToken>) -> Self
     .open_info:fn<impl AsRef<Path>>(self: &Self, path: impl AsRef) -> Result<BookInfo>
     .open_info_reader:fn<R>(self: &Self, reader: R, format: Format) -> Result<BookInfo>
@@ -340,9 +348,9 @@ RectPlacement | struct | {  ..private }
 Result | type_alias | = std::result::Result<T, E>
 ScrollMode | enum [non_exhaustive] | { Flow, Stacked }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
-SearchHit | struct [non_exhaustive] | { position: BookPosition, char_len: usize, snippet: String, in_reading: bool }
+SearchHit | struct [non_exhaustive] | { position: BookPosition, char_len: usize, snippet: String, in_reading: bool, visibility: HitVisibility }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
-SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normalize_width: bool, regex: bool, chapter_start: usize, chapter_end: Option<usize>, max_hits: usize, non_linear: NonLinear, readings: bool, fold_kana: bool, fold_diacritics: bool, whole_words: bool }
+SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normalize_width: bool, regex: bool, chapter_start: usize, chapter_end: Option<usize>, max_hits: usize, non_linear: NonLinear, readings: bool, fold_kana: bool, fold_diacritics: bool, whole_words: bool, skip_hidden: bool }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
 TextRange | struct | {  ..private }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
@@ -430,7 +438,7 @@ book::Metadata | struct [non_exhaustive] | { creators: Vec<String>, creator_deta
 book::NonLinear | enum | { OutOfFlow, InFlow }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
     .includes:fn(self: Self, chapter: &Chapter) -> bool
-book::OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<(f32, f32)>, max_text_bytes: Option<u64>, max_total_image_bytes: Option<u64>, max_chapters: Option<usize>, max_total_chapter_bytes: Option<u64>, max_total_font_bytes: Option<u64>, max_cover_bytes: Option<u64>, cancel_token: Option<CancelToken> }
+book::OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, prefer_layout: Option<String>, prefer_language: Option<String>, prefer_access_mode: Option<String>, viewport: Option<(f32, f32)>, max_text_bytes: Option<u64>, max_total_image_bytes: Option<u64>, max_chapters: Option<usize>, max_total_chapter_bytes: Option<u64>, max_total_font_bytes: Option<u64>, max_cover_bytes: Option<u64>, cancel_token: Option<CancelToken>, password: Option<String> }
     traits: Clone, Debug, Default
     .with_rendition_index:fn(self: Self, index: Option<usize>) -> Self
     .with_prefer_layout:fn(self: Self, layout: Option<String>) -> Self
@@ -443,6 +451,7 @@ book::OpenOptions | struct [non_exhaustive] | { rendition_index: Option<usize>, 
     .with_max_total_chapter_bytes:fn(self: Self, bytes: Option<u64>) -> Self
     .with_max_total_font_bytes:fn(self: Self, bytes: Option<u64>) -> Self
     .with_max_cover_bytes:fn(self: Self, bytes: Option<u64>) -> Self
+    .with_password:fn(self: Self, password: Option<String>) -> Self
     .with_cancel_token:fn(self: Self, token: Option<CancelToken>) -> Self
     .open_info:fn<impl AsRef<Path>>(self: &Self, path: impl AsRef) -> Result<BookInfo>
     .open_info_reader:fn<R>(self: &Self, reader: R, format: Format) -> Result<BookInfo>
@@ -812,11 +821,13 @@ reading::spread_for_page | function | fn(spreads: &[Spread], page_index: usize) 
 reading::spread_gutter | function | fn(mode: WritingMode, gutter: f32, font_size: f32) -> f32
 reading::spread_layout | function | fn(page_count: usize, options: &SpreadOptions) -> Vec<Spread>
 search | mod | 
-search::SearchError | enum [non_exhaustive] | { InvalidRegex(String), QueryTooLong }
-    traits: Clone, Debug, Display, Eq, Error, PartialEq, StructuralPartialEq
-search::SearchHit | struct [non_exhaustive] | { position: BookPosition, char_len: usize, snippet: String, in_reading: bool }
+search::HitVisibility | enum [non_exhaustive] | { NotChecked, Visible, Hidden }
+    traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
+search::SearchError | enum [non_exhaustive] | { InvalidRegex(String), QueryTooLong, InvalidInput(String) }
+    traits: Clone, Debug, Display, Eq, Error, From, PartialEq, StructuralPartialEq
+search::SearchHit | struct [non_exhaustive] | { position: BookPosition, char_len: usize, snippet: String, in_reading: bool, visibility: HitVisibility }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
-search::SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normalize_width: bool, regex: bool, chapter_start: usize, chapter_end: Option<usize>, max_hits: usize, non_linear: NonLinear, readings: bool, fold_kana: bool, fold_diacritics: bool, whole_words: bool }
+search::SearchOptions | struct [non_exhaustive] | { case_sensitive: bool, normalize_width: bool, regex: bool, chapter_start: usize, chapter_end: Option<usize>, max_hits: usize, non_linear: NonLinear, readings: bool, fold_kana: bool, fold_diacritics: bool, whole_words: bool, skip_hidden: bool }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
 search::search_book | function | fn(book: &Book, query: &str, options: &SearchOptions) -> Result<Vec<SearchHit>, SearchError>
 search::search_book_each | function | fn(book: &Book, query: &str, options: &SearchOptions, on_hit: &mut dyn FnMut) -> Result<usize, SearchError>
@@ -826,7 +837,7 @@ speech::MAX_SENTENCES_PER_BOOK | constant | usize
 speech::MAX_SENTENCES_PER_CHAPTER | constant | usize
 speech::RubyHandling | enum [non_exhaustive] | { Reading, Base }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
-speech::SpeechOptions | struct [non_exhaustive] | { ruby: RubyHandling, max_segment_chars: usize, from: Option<BookPosition>, to: Option<BookPosition>, non_linear: NonLinear }
+speech::SpeechOptions | struct [non_exhaustive] | { ruby: RubyHandling, max_segment_chars: usize, from: Option<BookPosition>, to: Option<BookPosition>, non_linear: NonLinear, include_hidden: bool }
     traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
 speech::SpeechSegment | struct [non_exhaustive] | { range: ChapterRange, text: String, spoken: String }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq

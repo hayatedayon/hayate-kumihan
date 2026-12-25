@@ -30,7 +30,7 @@ use crate::display::{
 };
 use crate::fonts::{FontId, FontSystem, FontWeight, GlyphFlags};
 use crate::html::{Block, ElemId, ElemRef, ElemTable, Inline};
-use crate::location::CharOffset;
+use crate::location::{CharOffset, TextRange};
 use crate::whitespace;
 use crate::{FontAlias, Hyphenation, LayoutSettings, PageSide, WritingMode};
 use std::collections::HashMap;
@@ -4175,6 +4175,9 @@ pub(crate) struct RunShared {
     paper: bool,
     /// 組むページで合成する代わりに使う余白。長い帯に組むスクロールの組版だけが決める。
     geometry: Option<PageGeometry>,
+    /// `@media` の条件と `vw`・`vh` を解く画面の大きさ（幅、高さ）。帯に組むスクロールの組版だけが
+    /// 決める。`None` は組むページの大きさ。
+    viewport: Option<(f32, f32)>,
     /// ページの名前と `@page` の擬似クラスを読まない。スクロールの組版が、ページをつなぐ前に立てる。
     continuous: bool,
     /// 利用者のスタイルシートを掛けない。組版できなかった章の知らせのページが立てる。
@@ -4198,6 +4201,7 @@ impl RunShared {
             default_margin: None,
             paper: false,
             geometry: None,
+            viewport: None,
             continuous: false,
             skip_user_css: false,
             user_sheet: std::sync::OnceLock::new(),
@@ -4252,6 +4256,12 @@ impl RunShared {
         self
     }
 
+    /// 帯に組んでも、CSS には `width` × `height` の画面として答える。
+    pub(crate) fn with_viewport(mut self, width: f32, height: f32) -> Self {
+        self.viewport = Some((width, height));
+        self
+    }
+
     /// 章の本文を、読み済みの本全体の CSS で組む。
     pub(crate) fn with_stylesheet(mut self, sheet: Arc<StyleSheet>) -> Self {
         self.stylesheet = Some(sheet);
@@ -4283,6 +4293,11 @@ impl RunShared {
                 )
             });
         StyleSheet::parse(css).with_user(user)
+    }
+
+    /// 本全体の CSS の解析結果。章をまたいで使い回す呼び出しが持つ。
+    pub(crate) fn book_sheet(&self, book: &Book, settings: &LayoutSettings) -> Arc<StyleSheet> {
+        Arc::new(self.sheet(book.book_css(), settings))
     }
 
     fn default_margin(&self) -> f32 {
@@ -4569,11 +4584,14 @@ fn page_rule_context<'a>(
     shared: &RunShared,
     match_work: &'a std::cell::Cell<u64>,
 ) -> ResolveContext<'a> {
+    let (screen_width, screen_height) = shared
+        .viewport
+        .unwrap_or((settings.page_width, settings.page_height));
     ResolveContext {
         root_font_size: settings.font_size,
         rem_font_size: settings.font_size,
-        page_width: settings.page_width,
-        page_height: settings.page_height,
+        page_width: screen_width,
+        page_height: screen_height,
         font_size_cap: shared.font_size_cap(settings),
         line_height: 1.8,
         root_line_height: 1.8,
@@ -6097,7 +6115,7 @@ fn chapter_segments(
         }
         // `content` on the element itself replaces its children.
         let content_replacement = block_style.content.as_ref().and_then(|content| {
-            if content != "normal" && content != "none" {
+            if replaces_children(content) {
                 Some(generated_content(
                     content,
                     Some(elems.get(block.elem)),
@@ -10798,6 +10816,120 @@ pub(crate) fn layout_chapter_of(
     layout_chapters(fs, book, settings, font_aliases, &[text], latin, shared)
 }
 
+/// 要素そのものの `content` が、中身の代わりになる値か。
+fn replaces_children(content: &str) -> bool {
+    content != "normal" && content != "none"
+}
+
+/// XHTML の字面から、要素の書き方で本文が隠れうるか。`false` なら、解析せずに無いと分かる。
+fn markup_may_hide(xhtml: &str) -> bool {
+    let bytes = xhtml.as_bytes();
+    let has = |word: &[u8]| {
+        bytes
+            .windows(word.len())
+            .any(|window| window.eq_ignore_ascii_case(word))
+    };
+    has(b"hidden")
+        || has(b"<template")
+        || has(b"<rp")
+        || bytes.windows(5).enumerate().any(|(at, window)| {
+            window.eq_ignore_ascii_case(b"style")
+                && bytes[at + 5..].iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'=')
+        })
+}
+
+/// 章の本文のうち、組版が出さない字（`display: none`・`hidden` 属性・`visibility: hidden`・
+/// 要素の `content` の置き換え）の範囲。
+/// 前から順に、重なりと隣り合いをつないで返す。隠す指定がどこにも無い章は、スタイルを解かない。
+/// 章が読めないときは空。
+pub(crate) fn hidden_ranges_of(
+    book: &Book,
+    chapter_index: usize,
+    settings: &LayoutSettings,
+    shared: &RunShared,
+) -> Vec<TextRange> {
+    let Some(chapter) = book.chapter_ref(chapter_index) else {
+        return Vec::new();
+    };
+    let (Ok(xhtml), Ok(chapter_css)) = (chapter.xhtml(), chapter.css()) else {
+        return Vec::new();
+    };
+    let css = match (chapter_css.as_deref(), &shared.stylesheet) {
+        (None, Some(sheet)) => Arc::clone(sheet),
+        (own, _) => Arc::new(shared.sheet(own.unwrap_or(book.book_css()), settings)),
+    };
+    let css_may_hide = css.may_hide();
+    if !css_may_hide && !markup_may_hide(xhtml) {
+        return Vec::new();
+    }
+    let (blocks, elems, _) =
+        crate::html::parse_blocks_for_layout(xhtml, chapter.href(), css.selector_relations());
+    if !css_may_hide && !elems.may_hide() {
+        return Vec::new();
+    }
+    let state = RunState::new(&shared.limits);
+    let vertical = match settings.writing_mode {
+        Some(WritingMode::Vertical) => true,
+        Some(WritingMode::Horizontal) => false,
+        None => book.is_vertical(),
+    };
+    let line_height = if vertical { 1.9 } else { 1.8 };
+    // 表示の有無を左右するのは、ページの大きさ（`@media`）と、指定の重なりだけ。
+    let resolve_ctx = ResolveContext {
+        root_font_size: settings.font_size,
+        rem_font_size: settings.font_size,
+        page_width: settings.page_width,
+        page_height: settings.page_height,
+        font_size_cap: shared.font_size_cap(settings),
+        line_height,
+        root_line_height: line_height,
+        abs_scale: settings.font_size / 16.0,
+        match_work: Some(&state.match_work_left),
+    };
+    let root_default = std::rc::Rc::new(ComputedStyle {
+        font_size: settings.font_size,
+        ..ComputedStyle::default()
+    });
+    let mut cache = StyleCache::new();
+    let mut ranges: Vec<TextRange> = Vec::new();
+    for block in &blocks {
+        let style = resolve_cached(
+            &mut cache,
+            &elems,
+            &css,
+            &resolve_ctx,
+            &root_default,
+            block.elem,
+        );
+        let replaced = style.content.as_deref().is_some_and(replaces_children);
+        for (inline, range) in block.inline_ranges() {
+            if range.is_empty() {
+                continue;
+            }
+            let elem = match inline {
+                Inline::Text { ctx, .. }
+                | Inline::Ruby { ctx, .. }
+                | Inline::Math { ctx, .. }
+                | Inline::Image { ctx, .. }
+                | Inline::Svg { ctx, .. }
+                | Inline::CellEnd { ctx, .. } => ctx.elem,
+                Inline::Break { elem, .. } => *elem,
+            };
+            let style = resolve_cached(&mut cache, &elems, &css, &resolve_ctx, &root_default, elem);
+            if !(replaced || style.display_none || style.visibility_hidden) {
+                continue;
+            }
+            match ranges.last_mut() {
+                Some(last) if range.start() <= last.end() => {
+                    *last = TextRange::new(last.start(), last.end().max(range.end()));
+                }
+                _ => ranges.push(range),
+            }
+        }
+    }
+    ranges
+}
+
 /// 文字のブロックの float の箱の、区間ごとの行（行の送り付き）と背景。
 #[derive(Default)]
 struct TextFloatPart {
@@ -10966,11 +11098,12 @@ fn layout_chapters_inner(
 ) -> Vec<Page> {
     let settings = run.settings;
     let mut geo = run.geometry;
+    let (screen_width, screen_height) = run.shared.viewport.unwrap_or((geo.width, geo.height));
     let resolve_ctx = ResolveContext {
         root_font_size: settings.font_size,
         rem_font_size: settings.font_size,
-        page_width: geo.width,
-        page_height: geo.height,
+        page_width: screen_width,
+        page_height: screen_height,
         font_size_cap: run.font_size_cap,
         line_height: if vertical { 1.9 } else { 1.8 },
         root_line_height: if vertical { 1.9 } else { 1.8 },

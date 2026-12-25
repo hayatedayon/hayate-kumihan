@@ -21,6 +21,7 @@
 
 use std::fmt::Write as _;
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::assist::ruby_reading_of;
 use crate::book::{Book, NonLinear};
@@ -67,6 +68,17 @@ pub struct SpeechOptions {
     /// Only [`book_ssml`] looks at it: a chapter named by its index to
     /// [`speech_segments`] or [`chapter_ssml`] is read whatever its flow.
     pub non_linear: NonLinear,
+    /// Also read the text that a layout does not show (`display: none`, the
+    /// `hidden` attribute, `visibility: hidden` or replaced by `content`).
+    /// Default false. Only [`BookSession`](crate::BookSession) reading leaves
+    /// that text out; the book-only functions read all the text.
+    ///
+    /// Text left out does not end a sentence: what is before and after it is
+    /// read as one, with nothing put in between. The range of a sentence is
+    /// still a range of the chapter's plain text, from its first to its last
+    /// shown character, so its [`text`](SpeechSegment::text) is that slice
+    /// without the hidden characters.
+    pub include_hidden: bool,
 }
 
 impl Default for SpeechOptions {
@@ -77,6 +89,7 @@ impl Default for SpeechOptions {
             from: None,
             to: None,
             non_linear: NonLinear::OutOfFlow,
+            include_hidden: false,
         }
     }
 }
@@ -84,14 +97,18 @@ impl Default for SpeechOptions {
 /// One sentence of a chapter for text-to-speech.
 ///
 /// `range` is where the sentence is in the chapter's plain text, so a host
-/// can highlight it while it is spoken.
+/// can highlight it while it is spoken. It goes from the first to the last
+/// character spoken, and can hold hidden text between them that `text` leaves
+/// out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SpeechSegment {
     /// The sentence's place in the chapter's plain text.
     pub range: ChapterRange,
-    /// The chapter's plain text in `range`, without readings of ruby. It
-    /// has `range.len()` characters.
+    /// The chapter's plain text in `range`, without readings of ruby and
+    /// without the hidden text that
+    /// [`BookSession::speech_segments`](crate::BookSession::speech_segments)
+    /// leaves out. When nothing was left out it has `range.len()` characters.
     pub text: String,
     /// What to speak. With [`RubyHandling::Reading`] the base text of each
     /// ruby that has a reading is replaced by the reading; otherwise it is
@@ -152,7 +169,8 @@ pub struct SsmlMark {
     /// speech engine reports it when it reaches the sentence.
     pub name: String,
     /// The sentence's place in the chapter's plain text
-    /// ([`SpeechSegment::range`]).
+    /// ([`SpeechSegment::range`], which can hold hidden text the sentence does
+    /// not say).
     pub range: ChapterRange,
     /// The byte range of the sentence's `<s>…</s>` element in [`Ssml::text`].
     /// The offsets count the UTF-8 bytes of the string, not characters, so
@@ -206,7 +224,8 @@ fn is_end_mark(c: char) -> bool {
 }
 
 /// 文を 1 つ受け取る関数（本文、文の始まりと終わり、ルビの読み）。
-type EachSentence<'a> = dyn FnMut(&[char], usize, usize, &mut Readings) + 'a;
+/// 文ごとに呼ぶ。字の並びは読む字だけで、`[start, end)` はその中の位置、続く範囲は章の本文の中の位置。
+type EachSentence<'a> = dyn FnMut(&[char], usize, usize, Range<usize>, &mut Readings) + 'a;
 
 /// 文の中の 1 かたまり。ルビの読みを使うときは、基底の字をまとめて置き換える。
 enum PartRef<'a> {
@@ -248,29 +267,38 @@ pub fn speech_segments(
     chapter_index: usize,
     options: &SpeechOptions,
 ) -> Vec<SpeechSegment> {
-    crate::book::guarded_default(|| {
-        let mut segments = Vec::new();
-        read_chapter(
-            book,
-            chapter_index,
-            options,
-            MAX_SENTENCES_PER_CHAPTER,
-            &mut |chars, start, end, readings| {
-                let text: String = chars[start..end].iter().collect();
-                let mut spoken = String::new();
-                readings.visit(chars, start, end, &mut |part| match part {
-                    PartRef::Text(text) => spoken.extend(text),
-                    PartRef::Ruby { reading, .. } => spoken.push_str(reading),
-                });
-                segments.push(SpeechSegment {
-                    range: chapter_range(chapter_index, start, end),
-                    text,
-                    spoken,
-                });
-            },
-        );
-        segments
-    })
+    crate::book::guarded_default(|| segments_without(book, chapter_index, options, &[]))
+}
+
+/// `speech_segments` と同じ。`hidden`（章の本文の範囲、前から順）の字は読まない。
+pub(crate) fn segments_without(
+    book: &Book,
+    chapter_index: usize,
+    options: &SpeechOptions,
+    hidden: &[TextRange],
+) -> Vec<SpeechSegment> {
+    let mut segments = Vec::new();
+    read_chapter(
+        book,
+        chapter_index,
+        options,
+        hidden,
+        MAX_SENTENCES_PER_CHAPTER,
+        &mut |chars, start, end, range, readings| {
+            let text: String = chars[start..end].iter().collect();
+            let mut spoken = String::new();
+            readings.visit(chars, start, end, &mut |part| match part {
+                PartRef::Text(text) => spoken.extend(text),
+                PartRef::Ruby { reading, .. } => spoken.push_str(reading),
+            });
+            segments.push(SpeechSegment {
+                range: chapter_range(chapter_index, range.start, range.end),
+                text,
+                spoken,
+            });
+        },
+    );
+    segments
 }
 
 /// SSML 1.1 for one chapter. Each sentence is an `<s>` in the chapter's
@@ -284,14 +312,22 @@ pub fn speech_segments(
 /// speak. A call gives at most [`MAX_SENTENCES_PER_CHAPTER`] sentences, and
 /// [`Ssml::truncated`] says when the chapter has more.
 pub fn chapter_ssml(book: &Book, chapter_index: usize, options: &SsmlOptions) -> Ssml {
-    crate::book::guarded_default(|| {
-        if chapter_index >= book.chapters.len() {
-            return Ssml::default();
-        }
-        let mut writer = SsmlWriter::new(book, options);
-        writer.chapter(book, chapter_index, MAX_SENTENCES_PER_CHAPTER);
-        writer.finish()
-    })
+    crate::book::guarded_default(|| chapter_ssml_without(book, chapter_index, options, &[]))
+}
+
+/// `chapter_ssml` と同じ。`hidden` の字は読まない。
+pub(crate) fn chapter_ssml_without(
+    book: &Book,
+    chapter_index: usize,
+    options: &SsmlOptions,
+    hidden: &[TextRange],
+) -> Ssml {
+    if chapter_index >= book.chapters.len() {
+        return Ssml::default();
+    }
+    let mut writer = SsmlWriter::new(book, options);
+    writer.chapter(book, chapter_index, hidden, MAX_SENTENCES_PER_CHAPTER);
+    writer.finish()
 }
 
 /// SSML for the chapters of the book (the ones in the reading flow, unless
@@ -302,20 +338,42 @@ pub fn chapter_ssml(book: &Book, chapter_index: usize, options: &SsmlOptions) ->
 /// [`MAX_SENTENCES_PER_CHAPTER`] of each chapter; it stops at the first
 /// chapter that goes past either limit, and [`Ssml::truncated`] is then true.
 pub fn book_ssml(book: &Book, options: &SsmlOptions) -> Ssml {
-    crate::book::guarded_default(|| {
-        let mut writer = SsmlWriter::new(book, options);
-        for (index, chapter) in book.chapters.iter().enumerate() {
-            if !options.speech.non_linear.includes(chapter) {
-                continue;
-            }
-            let room = MAX_SENTENCES_PER_BOOK.saturating_sub(writer.marks.len());
-            writer.chapter(book, index, room.min(MAX_SENTENCES_PER_CHAPTER));
-            if writer.truncated {
-                break;
-            }
+    crate::book::guarded_default(|| book_ssml_without(book, options, &mut |_| Arc::default()))
+}
+
+/// `book_ssml` と同じ。読む章の番号を `hidden_of` に渡し、返った範囲の字は読まない。
+pub(crate) fn book_ssml_without(
+    book: &Book,
+    options: &SsmlOptions,
+    hidden_of: &mut dyn FnMut(usize) -> Arc<Vec<TextRange>>,
+) -> Ssml {
+    let mut writer = SsmlWriter::new(book, options);
+    for (index, chapter) in book.chapters.iter().enumerate() {
+        if !options.speech.non_linear.includes(chapter) {
+            continue;
         }
-        writer.finish()
-    })
+        let room = MAX_SENTENCES_PER_BOOK.saturating_sub(writer.marks.len());
+        let hidden = if in_window(&options.speech, index) {
+            hidden_of(index)
+        } else {
+            Arc::default()
+        };
+        writer.chapter(book, index, &hidden, room.min(MAX_SENTENCES_PER_CHAPTER));
+        if writer.truncated {
+            break;
+        }
+    }
+    writer.finish()
+}
+
+/// 章が `from`・`to` の中にあるか。
+pub(crate) fn in_window(options: &SpeechOptions, chapter_index: usize) -> bool {
+    !(options
+        .from
+        .is_some_and(|from| from.chapter_index > chapter_index)
+        || options
+            .to
+            .is_some_and(|to| to.chapter_index < chapter_index))
 }
 
 struct SsmlWriter<'a> {
@@ -348,7 +406,7 @@ impl<'a> SsmlWriter<'a> {
     }
 
     /// 章の文を、文ごとの確保をせずに、本文から直に書き出す。
-    fn chapter(&mut self, book: &Book, chapter_index: usize, limit: usize) {
+    fn chapter(&mut self, book: &Book, chapter_index: usize, hidden: &[TextRange], limit: usize) {
         let options = self.options;
         let mut open = false;
         let cut = {
@@ -358,13 +416,14 @@ impl<'a> SsmlWriter<'a> {
                 book,
                 chapter_index,
                 &options.speech,
+                hidden,
                 limit,
-                &mut |chars, start, end, readings| {
+                &mut |chars, start, end, range, readings| {
                     if !open {
                         out.push_str("<p>\n");
                         open = true;
                     }
-                    let name = format!("{}:{}", chapter_index, start);
+                    let name = format!("{}:{}", chapter_index, range.start);
                     if options.marks {
                         out.push_str("<mark name=\"");
                         out.push_str(&name);
@@ -385,7 +444,7 @@ impl<'a> SsmlWriter<'a> {
                     out.push_str("</s>");
                     marks.push(SsmlMark {
                         name,
-                        range: chapter_range(chapter_index, start, end),
+                        range: chapter_range(chapter_index, range.start, range.end),
                         ssml_bytes: begin..out.len(),
                     });
                     if options.sentence_break_ms > 0 {
@@ -424,6 +483,7 @@ fn read_chapter(
     book: &Book,
     chapter_index: usize,
     options: &SpeechOptions,
+    hidden: &[TextRange],
     limit: usize,
     each: &mut EachSentence,
 ) -> bool {
@@ -431,13 +491,7 @@ fn read_chapter(
         return false;
     };
     // 範囲の外の章は解析せずに空にする。
-    if options
-        .from
-        .is_some_and(|from| from.chapter_index > chapter_index)
-        || options
-            .to
-            .is_some_and(|to| to.chapter_index < chapter_index)
-    {
+    if !in_window(options, chapter_index) {
         return false;
     }
     let parsed = parse_chapter_without_relations(&chapter.xhtml, &chapter.href);
@@ -486,10 +540,10 @@ fn read_chapter(
     drop(parsed);
     each_sentence(
         &chars,
+        hidden,
         readings,
         max,
-        first_end_after,
-        last_start_before,
+        (first_end_after, last_start_before),
         limit,
         each,
     )
@@ -499,22 +553,49 @@ fn read_chapter(
 /// 最大 `limit` 個、順に `each` へ渡す。`limit` を超える文があれば、止めて `true` を返す。
 fn each_sentence(
     chars: &[char],
+    hidden: &[TextRange],
     readings: Vec<(usize, usize, String)>,
     max: usize,
-    first_end_after: Option<usize>,
-    last_start_before: Option<usize>,
+    (first_end_after, last_start_before): (Option<usize>, Option<usize>),
     limit: usize,
     each: &mut EachSentence,
 ) -> bool {
-    let mut readings = Readings::new(readings);
     let mut count = 0usize;
     let mut truncated = false;
+    // 隠れた字は抜いて前後をつなぎ、残った字で文を切る。`origin` は残った字の、章の本文の中の位置。
+    let shown = (!hidden.is_empty()).then(|| {
+        let mut ranges = hidden.iter().peekable();
+        let (mut text, mut origin) = (Vec::new(), Vec::new());
+        for (at, &c) in chars.iter().enumerate() {
+            while ranges.next_if(|range| range.end().get() <= at).is_some() {}
+            if ranges.peek().is_none_or(|range| at < range.start().get()) {
+                text.push(c);
+                origin.push(at);
+            }
+        }
+        (text, origin)
+    });
+    let readings = match &shown {
+        None => readings,
+        Some((_, origin)) => readings
+            .into_iter()
+            .filter_map(|(start, end, reading)| {
+                let start = origin.partition_point(|&at| at < start);
+                let end = origin.partition_point(|&at| at < end);
+                (start < end).then_some((start, end, reading))
+            })
+            .collect(),
+    };
+    let chars = shown.as_ref().map_or(chars, |(text, _)| text);
+    let origin = |at: usize| shown.as_ref().map_or(at, |(_, origin)| origin[at]);
+    let mut readings = Readings::new(readings);
     split_sentences(chars, max, &mut |start, end| {
-        if first_end_after.is_some_and(|from| end <= from) {
+        let range = origin(start)..origin(end - 1) + 1;
+        if first_end_after.is_some_and(|from| range.end <= from) {
             return true;
         }
         // 文は始まりの順に出るので、ここより後ろに読む文は無い。
-        if last_start_before.is_some_and(|to| start >= to) {
+        if last_start_before.is_some_and(|to| range.start >= to) {
             return false;
         }
         if count >= limit {
@@ -522,7 +603,7 @@ fn each_sentence(
             return false;
         }
         count += 1;
-        each(chars, start, end, &mut readings);
+        each(chars, start, end, range, &mut readings);
         true
     });
     truncated
@@ -901,12 +982,12 @@ mod tests {
         let mut spoken = Vec::new();
         let truncated = each_sentence(
             chars,
+            &[],
             readings,
             120,
-            from,
-            None,
+            (from, None),
             limit,
-            &mut |chars, a, b, r| {
+            &mut |chars, a, b, _, r| {
                 let mut one = String::new();
                 r.visit(chars, a, b, &mut |part| match part {
                     PartRef::Text(text) => one.extend(text),

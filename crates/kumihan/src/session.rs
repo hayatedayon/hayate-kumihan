@@ -6,6 +6,7 @@
 //! for the caller to take later.
 
 use crate::book::{BookParts, ChapterPart};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::cache::KeyWriter;
@@ -14,6 +15,12 @@ use crate::css::StyleSheet;
 use crate::display::Page;
 use crate::fixed_layout::{spread_page, FixedPagePlacement, FixedSpread};
 use crate::fonts::{font_key, BookFont, FontKey, FontLease, LayoutEnvironmentKey, WorkerPool};
+use crate::location::TextRange;
+use crate::search::{search_each_hidden, SearchHit, SearchOptions};
+use crate::speech::{
+    book_ssml_without, chapter_ssml_without, in_window, segments_without, SpeechOptions,
+    SpeechSegment, Ssml, SsmlOptions,
+};
 use crate::{
     book, decode_woff, decode_woff2, layout, merge_scroll_pages, Book, Engine, Error, ErrorKind,
     FontAlias, Fonts, LayoutSettings, LayoutWarning, LayoutWarningKind, Limit, Result, ScrollMode,
@@ -131,7 +138,15 @@ pub struct BookSession {
     ceilings: layout::Ceilings,
     /// 本の字体に、中身が原因で読めない物があった。結果のたびに知らせる。
     broken_font: bool,
+    /// 本全体の CSS の解析結果。`hidden_key` の利用者の CSS を重ねてある。
+    hidden_sheet: Option<Arc<StyleSheet>>,
+    /// 章ごとの隠れた字の範囲。`hidden_key` の設定で求めた値。
+    hidden: HashMap<usize, Arc<Vec<TextRange>>>,
+    hidden_key: Option<HiddenKey>,
 }
+
+/// 隠れた字の範囲を左右する設定の値（ページの幅と高さと字の大きさ、利用者の CSS）。
+type HiddenKey = ([u32; 3], Option<String>);
 
 impl std::fmt::Debug for BookSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -232,6 +247,9 @@ impl BookSession {
     ) -> Self {
         Self {
             broken_font,
+            hidden: HashMap::new(),
+            hidden_key: None,
+            hidden_sheet: None,
             book,
             fonts,
             font_aliases,
@@ -372,6 +390,166 @@ impl BookSession {
     /// range; the pages carry the size they were laid out with.
     pub fn layout(&mut self, settings: &LayoutSettings) -> Result<Layout> {
         self.layout_with(settings, LayoutControl::new())
+    }
+
+    /// Like [`search_book`](crate::search_book), for the text as `settings`
+    /// shows it: each hit says whether it is in hidden text
+    /// ([`SearchHit::visibility`]), and [`SearchOptions::skip_hidden`] leaves those
+    /// hits out. The styles are those of the book, the chapter and
+    /// [`LayoutSettings::user_css`], with the `@media` conditions of the page
+    /// size in `settings`.
+    ///
+    /// Text moved off the page, set in size 0, clipped or painted in the colour
+    /// of the background is not treated as hidden, nor is `aria-hidden` or
+    /// generated text. Only the base text of a ruby is looked at.
+    ///
+    /// A chapter that cannot be read, or whose selectors used up the work
+    /// allowed for matching them, counts as shown where that left it unknown.
+    ///
+    /// The session keeps the hidden ranges of the chapters it has looked at
+    /// until those settings change.
+    ///
+    /// A [`SearchError`](crate::SearchError) comes back as
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) with it as
+    /// the [`source`](std::error::Error::source).
+    pub fn search(
+        &mut self,
+        settings: &LayoutSettings,
+        query: &str,
+        options: &SearchOptions,
+    ) -> Result<Vec<SearchHit>> {
+        let mut hits = Vec::new();
+        self.search_each(settings, query, options, &mut |hit| {
+            hits.push(hit);
+            true
+        })?;
+        Ok(hits)
+    }
+
+    /// [`BookSession::search`] that hands each hit to `on_hit` as it is found,
+    /// like [`search_book_each`](crate::search_book_each). Returns the number of
+    /// hits handed over.
+    pub fn search_each(
+        &mut self,
+        settings: &LayoutSettings,
+        query: &str,
+        options: &SearchOptions,
+        on_hit: &mut dyn FnMut(SearchHit) -> bool,
+    ) -> Result<usize> {
+        book::guard(|| {
+            let settings = settings.checked()?;
+            let book = Arc::clone(&self.book);
+            search_each_hidden(
+                &book,
+                query,
+                options,
+                Some(&mut |chapter| self.hidden_ranges(chapter, &settings)),
+                on_hit,
+            )
+            .map_err(Error::from)
+        })
+    }
+
+    /// Like [`speech_segments`](crate::speech::speech_segments), leaving out the hidden
+    /// text of [`BookSession::search`] unless
+    /// [`SpeechOptions::include_hidden`] is set.
+    pub fn speech_segments(
+        &mut self,
+        settings: &LayoutSettings,
+        chapter_index: usize,
+        options: &SpeechOptions,
+    ) -> Result<Vec<SpeechSegment>> {
+        book::guard(|| {
+            let settings = settings.checked()?;
+            let hidden = self.unspoken_ranges(chapter_index, &settings, options);
+            Ok(segments_without(
+                &self.book,
+                chapter_index,
+                options,
+                &hidden,
+            ))
+        })
+    }
+
+    /// Like [`chapter_ssml`](crate::speech::chapter_ssml), leaving out hidden text as
+    /// [`BookSession::speech_segments`] does.
+    pub fn chapter_ssml(
+        &mut self,
+        settings: &LayoutSettings,
+        chapter_index: usize,
+        options: &SsmlOptions,
+    ) -> Result<Ssml> {
+        book::guard(|| {
+            let settings = settings.checked()?;
+            let hidden = self.unspoken_ranges(chapter_index, &settings, &options.speech);
+            Ok(chapter_ssml_without(
+                &self.book,
+                chapter_index,
+                options,
+                &hidden,
+            ))
+        })
+    }
+
+    /// Like [`book_ssml`](crate::speech::book_ssml), leaving out hidden text as
+    /// [`BookSession::speech_segments`] does.
+    pub fn book_ssml(&mut self, settings: &LayoutSettings, options: &SsmlOptions) -> Result<Ssml> {
+        book::guard(|| {
+            let settings = settings.checked()?;
+            let book = Arc::clone(&self.book);
+            Ok(book_ssml_without(&book, options, &mut |chapter| {
+                self.unspoken_ranges(chapter, &settings, &options.speech)
+            }))
+        })
+    }
+
+    /// 読み上げで読まない範囲。
+    fn unspoken_ranges(
+        &mut self,
+        chapter_index: usize,
+        settings: &LayoutSettings,
+        options: &SpeechOptions,
+    ) -> Arc<Vec<TextRange>> {
+        if options.include_hidden || !in_window(options, chapter_index) {
+            return Arc::default();
+        }
+        self.hidden_ranges(chapter_index, settings)
+    }
+
+    /// 章の隠れた字の範囲。求めた値は、左右する設定が変わるまで持つ。
+    fn hidden_ranges(
+        &mut self,
+        chapter_index: usize,
+        settings: &LayoutSettings,
+    ) -> Arc<Vec<TextRange>> {
+        let size = [
+            settings.page_width.to_bits(),
+            settings.page_height.to_bits(),
+            settings.font_size.to_bits(),
+        ];
+        let same = self.hidden_key.as_ref().is_some_and(|(kept, user_css)| {
+            *kept == size && user_css.as_deref() == settings.user_css.as_deref()
+        });
+        if !same {
+            self.hidden.clear();
+            self.hidden_sheet = None;
+            let user_css = settings.user_css.as_deref().map(str::to_string);
+            self.hidden_key = Some((size, user_css));
+        }
+        let ceilings = self.ceilings;
+        let book = &self.book;
+        let sheet = &mut self.hidden_sheet;
+        Arc::clone(self.hidden.entry(chapter_index).or_insert_with(|| {
+            let shared = layout::RunShared::for_call(None).with_ceilings(ceilings);
+            let sheet = sheet.get_or_insert_with(|| shared.book_sheet(book, settings));
+            let shared = shared.with_stylesheet(Arc::clone(sheet));
+            Arc::new(layout::hidden_ranges_of(
+                book,
+                chapter_index,
+                settings,
+                &shared,
+            ))
+        }))
     }
 
     /// [`BookSession::layout`] that can be cancelled and reports progress; see
@@ -1218,6 +1396,7 @@ impl BookSession {
             .with_ceilings(self.ceilings)
             .with_font_size_cap(settings.page_width.max(settings.page_height))
             .with_geometry(screen)
+            .with_viewport(settings.page_width, settings.page_height)
             .with_stylesheet(sheet);
         let chapter = self.layout_chapter_unguarded(chapter_index, &strip, shared)?;
         Ok(LaidPage {
@@ -4277,5 +4456,403 @@ mod tests {
             drop(fault);
             assert_eq!(pages_text(&session.layout(&settings()).unwrap()), want);
         }
+    }
+}
+
+#[cfg(test)]
+mod hidden_text_tests {
+    use super::*;
+    use crate::search::{search_book, HitVisibility, SearchError};
+    use crate::speech::{book_ssml, speech_segments};
+    use crate::WritingMode;
+
+    fn book(style: &str, body: &str) -> Book {
+        let html = format!("<html><head><style>{style}</style></head><body>{body}</body></html>");
+        Book::from_html(&html, "t").unwrap()
+    }
+
+    fn session(style: &str, body: &str) -> BookSession {
+        Engine::new().session(book(style, body)).unwrap()
+    }
+
+    /// 当たりごとの、本文の中の始まりと隠れた印。
+    fn found(
+        session: &mut BookSession,
+        settings: &LayoutSettings,
+        query: &str,
+        options: &SearchOptions,
+    ) -> Vec<(usize, bool)> {
+        session
+            .search(settings, query, options)
+            .unwrap()
+            .iter()
+            .map(|hit| {
+                let hidden = hit.visibility == HitVisibility::Hidden;
+                (hit.position.char_offset.get(), hidden)
+            })
+            .collect()
+    }
+
+    fn texts(session: &mut BookSession, options: &SpeechOptions) -> Vec<String> {
+        session
+            .speech_segments(&LayoutSettings::default(), 0, options)
+            .unwrap()
+            .into_iter()
+            .map(|segment| segment.text)
+            .collect()
+    }
+
+    const BODY: &str = "<p>猫<span style=\"display:none\">猫</span>猫</p>\
+        <p hidden=\"\">猫</p>\
+        <div class=\"v\">猫<span class=\"shown\">猫</span></div>";
+    const STYLE: &str = ".v { visibility: hidden } .shown { visibility: visible }";
+
+    #[test]
+    fn a_hit_in_hidden_text_is_marked_and_can_be_left_out() {
+        let mut session = session(STYLE, BODY);
+        let settings = LayoutSettings::default();
+        let options = SearchOptions::default();
+        let hits = found(&mut session, &settings, "猫", &options);
+        assert_eq!(
+            hits.iter().map(|hit| hit.1).collect::<Vec<_>>(),
+            [false, true, false, true, true, false]
+        );
+        // 本だけを受ける検索は印を付けず、当たりは変わらない。
+        let plain = search_book(session.book(), "猫", &options).unwrap();
+        assert_eq!(plain.len(), hits.len());
+        assert!(plain
+            .iter()
+            .all(|hit| hit.visibility == HitVisibility::NotChecked));
+
+        let skip = SearchOptions {
+            skip_hidden: true,
+            max_hits: 3,
+            ..SearchOptions::default()
+        };
+        let shown = found(&mut session, &settings, "猫", &skip);
+        assert_eq!(shown, [hits[0], hits[2], hits[5]]);
+        // 本だけの検索は黙って全部返さない。
+        assert!(matches!(
+            search_book(session.book(), "猫", &skip),
+            Err(SearchError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn a_hit_shown_in_part_is_not_hidden() {
+        let mut session = session("", "<p>白<span style=\"display: NONE\">黒</span>猫</p>");
+        let settings = LayoutSettings::default();
+        let options = SearchOptions::default();
+        assert_eq!(
+            found(&mut session, &settings, "白黒", &options),
+            [(0, false)]
+        );
+        assert_eq!(found(&mut session, &settings, "黒", &options), [(1, true)]);
+    }
+
+    #[test]
+    fn a_reading_is_judged_by_its_base() {
+        let mut session = session(
+            ".n { display: none }",
+            "<p><ruby class=\"n\">秘密<rt>ひみつ</rt></ruby><ruby>内緒<rt>ないしょ</rt></ruby></p>",
+        );
+        let settings = LayoutSettings::default();
+        let options = SearchOptions {
+            readings: true,
+            ..SearchOptions::default()
+        };
+        assert_eq!(
+            found(&mut session, &settings, "ひみつ", &options),
+            [(0, true)]
+        );
+        assert_eq!(
+            found(&mut session, &settings, "ないしょ", &options),
+            [(2, false)]
+        );
+    }
+
+    #[test]
+    fn speech_leaves_hidden_text_out_and_joins_what_is_around_it() {
+        // 紙のページ番号の印、語の途中、段落ごと。
+        let body = "<p>これは<span hidden=\"\">12</span>本で<span hidden=\"\">秘密</span>す。</p>\
+            <p style=\"visibility: hidden\">見えない文。</p><p>終わり</p>\
+            <p><span hidden=\"\">頭。</span><ruby>次<rt>つぎ</rt></ruby>だ。<span hidden=\"\">尻</span></p>";
+        let mut session = session("", body);
+        let settings = LayoutSettings::default();
+        let options = SpeechOptions::default();
+        assert_eq!(
+            texts(&mut session, &options),
+            ["これは本です。", "終わり", "次だ。"]
+        );
+
+        let all = SpeechOptions {
+            include_hidden: true,
+            ..SpeechOptions::default()
+        };
+        assert_eq!(
+            texts(&mut session, &all),
+            [
+                "これは12本で秘密す。",
+                "見えない文。",
+                "終わり",
+                "頭。",
+                "次だ。",
+                "尻"
+            ]
+        );
+        let plain: Vec<String> = speech_segments(session.book(), 0, &options)
+            .into_iter()
+            .map(|segment| segment.text)
+            .collect();
+        assert_eq!(plain, texts(&mut session, &all));
+
+        // 範囲は、最初の見える字から最後の見える字まで。
+        let segments = session.speech_segments(&settings, 0, &options).unwrap();
+        let chapter: Vec<char> = crate::html::chapter_plain_text(&session.book().chapters[0])
+            .chars()
+            .collect();
+        let slices: Vec<String> = segments
+            .iter()
+            .map(|segment| {
+                let range = segment.range.range();
+                chapter[range.start().get()..range.end().get()]
+                    .iter()
+                    .collect()
+            })
+            .collect();
+        assert_eq!(slices, ["これは12本で秘密す。", "終わり", "次だ。"]);
+        assert_eq!(segments[2].spoken, "つぎだ。");
+
+        let ssml_options = SsmlOptions::default();
+        for ssml in [
+            session.chapter_ssml(&settings, 0, &ssml_options).unwrap(),
+            session.book_ssml(&settings, &ssml_options).unwrap(),
+        ] {
+            let marks: Vec<_> = ssml.marks.iter().map(|mark| mark.range).collect();
+            let ranges: Vec<_> = segments.iter().map(|segment| segment.range).collect();
+            assert_eq!(marks, ranges);
+            for mark in &ssml.marks {
+                let start = mark.range.range().start().get();
+                assert_eq!(mark.name, format!("0:{start}"));
+            }
+            assert!(ssml.text.contains("<s>これは本です。</s>"), "{}", ssml.text);
+            assert!(ssml.text.contains("<sub alias=\"つぎ\">次</sub>だ。"));
+            assert!(!ssml.text.contains("秘密") && !ssml.text.contains("見えない"));
+        }
+        assert!(book_ssml(session.book(), &ssml_options)
+            .text
+            .contains("秘密"));
+    }
+
+    #[test]
+    fn a_search_error_keeps_its_kind() {
+        let mut session = session("", "<p>猫</p>");
+        let options = SearchOptions::default();
+        let long = "猫".repeat(100_000);
+        let error = session
+            .search(&LayoutSettings::default(), &long, &options)
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        let source = std::error::Error::source(&error).unwrap();
+        assert_eq!(
+            source.downcast_ref::<SearchError>(),
+            Some(&SearchError::QueryTooLong)
+        );
+    }
+
+    /// ページに塗られる字形が置かれた本文の位置。見えない字は、場所を取る透明な字形になる。
+    fn laid(pages: &[crate::display::Page]) -> std::collections::BTreeSet<usize> {
+        pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .filter_map(|item| match item {
+                crate::DisplayItem::Glyph(glyph) if !glyph.annotation && glyph.color.a != 0 => {
+                    Some(glyph)
+                }
+                _ => None,
+            })
+            .flat_map(|glyph| {
+                let start = glyph.char_offset as usize;
+                start..start + usize::from(glyph.char_len)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_hidden_text_is_what_the_layout_leaves_out() {
+        const CSS: &str = ".n { display: none } .v { visibility: hidden } \
+            .s { visibility: visible } .k { display: contents } .r { content: \"代\" } \
+            .e { content: \"\" } @media (min-width: 500px) { .w { display: none } }";
+        const INLINE: [&str; 11] = [
+            "<span>{}</span>",
+            "<span class=\"n\">{}</span>",
+            "<span class=\"v\">{}<span class=\"s\">見</span></span>",
+            "<span hidden=\"\">{}</span>",
+            "<template><span>{}</span></template>",
+            "<span class=\"k v\">{}</span>",
+            "<span class=\"r\">{}</span>",
+            "<span class=\"w\">{}</span>",
+            "<ruby class=\"n\">{}<rt>よみ</rt></ruby>",
+            "<span style=\"display: none\">{}</span><br/>",
+            "<span class=\"u\">{}</span><rp>（</rp>",
+        ];
+        const BLOCK: [&str; 8] = [
+            "<p>{}</p>",
+            "<p class=\"n\">{}</p>",
+            "<div class=\"v\"><p class=\"s\">{}</p><p>{}</p></div>",
+            "<p class=\"r\">{}</p>",
+            "<p class=\"e\">{}</p>",
+            "<p class=\"w\">{}</p>",
+            "<table><tr><td>{}</td><td class=\"v\">{}</td></tr></table>",
+            "<p hidden=\"\">{}</p>",
+        ];
+        let mut seed = 7u64;
+        let mut next = |bound: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % bound
+        };
+        let settings = LayoutSettings {
+            user_css: Some(".u { visibility: hidden }".into()),
+            ..LayoutSettings::default()
+        };
+        assert!(settings.page_width >= 500.0);
+        let engine = Engine::new();
+        let shared = || layout::RunShared::for_call(None);
+        for round in 0..150 {
+            let mut body = String::new();
+            for _ in 0..1 + next(4) {
+                let mut block = BLOCK[next(BLOCK.len())].to_string();
+                while block.contains("{}") {
+                    let mut text = String::new();
+                    for _ in 0..1 + next(4) {
+                        let letter = ["あ", "い", "う", "え"][next(4)];
+                        text += &INLINE[next(INLINE.len())].replace("{}", letter);
+                    }
+                    block = block.replacen("{}", &text, 1);
+                }
+                body += &block;
+            }
+            let book = book(CSS, &body);
+            let chars: Vec<char> = crate::html::chapter_plain_text(&book.chapters[0])
+                .chars()
+                .collect();
+            let hidden = layout::hidden_ranges_of(&book, 0, &settings, &shared());
+            let pages = engine
+                .session(book)
+                .unwrap()
+                .layout(&settings)
+                .unwrap()
+                .pages;
+            let laid = laid(&pages);
+            for (at, c) in chars.iter().enumerate() {
+                if c.is_whitespace() {
+                    continue;
+                }
+                let shown = !hidden
+                    .iter()
+                    .any(|range| (range.start().get()..range.end().get()).contains(&at));
+                assert_eq!(shown, laid.contains(&at), "{round}: {at} {c} {body}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_pages_the_scroll_the_search_and_the_reading_agree_on_screen_conditions() {
+        for (writing_mode, width, height, side) in [
+            (WritingMode::Horizontal, 800.0, 600.0, "height"),
+            (WritingMode::Vertical, 600.0, 800.0, "width"),
+        ] {
+            let shape = if width > height {
+                "landscape"
+            } else {
+                "portrait"
+            };
+            let style = format!(
+                "@media (max-{side}: 1000px) {{ .a {{ display: none }} }} \
+                 @media (orientation: {shape}) {{ .b {{ display: none }} }}"
+            );
+            let body = "<p class=\"a\">猫</p><p class=\"b\">犬</p><p>鳥</p>";
+            let settings = LayoutSettings {
+                page_width: width,
+                page_height: height,
+                writing_mode: Some(writing_mode),
+                ..LayoutSettings::default()
+            };
+            let mut session = session(&style, body);
+            let text = crate::html::chapter_plain_text(&session.book().chapters[0]);
+            let bird = text.chars().position(|c| c == '鳥').unwrap();
+            let only_the_bird = std::collections::BTreeSet::from([bird]);
+            let pages = session.layout(&settings).unwrap().pages;
+            assert_eq!(laid(&pages), only_the_bird, "{writing_mode:?}");
+            for mode in [crate::ScrollMode::Flow, crate::ScrollMode::Stacked] {
+                let page = session
+                    .layout_chapter_scroll(0, &settings, mode)
+                    .unwrap()
+                    .page;
+                assert_eq!(laid(&[page]), only_the_bird, "{writing_mode:?} {mode:?}");
+            }
+            let skip = SearchOptions {
+                skip_hidden: true,
+                ..SearchOptions::default()
+            };
+            for (query, count) in [("猫", 0), ("犬", 0), ("鳥", 1)] {
+                let hits = session.search(&settings, query, &skip).unwrap();
+                assert_eq!(hits.len(), count, "{writing_mode:?} {query}");
+            }
+            let spoken: Vec<String> = session
+                .speech_segments(&settings, 0, &SpeechOptions::default())
+                .unwrap()
+                .into_iter()
+                .map(|segment| segment.text)
+                .collect();
+            assert_eq!(spoken, ["鳥"], "{writing_mode:?}");
+        }
+    }
+
+    #[test]
+    fn the_hidden_ranges_follow_the_settings() {
+        let style = "@media (min-width: 500px) { .wide { display: none } }";
+        let mut session = session(style, "<p class=\"wide\">猫</p><p class=\"user\">犬</p>");
+        let options = SearchOptions::default();
+        let narrow = LayoutSettings {
+            page_width: 400.0,
+            ..LayoutSettings::default()
+        };
+        let wide = LayoutSettings {
+            page_width: 600.0,
+            ..LayoutSettings::default()
+        };
+        assert_eq!(found(&mut session, &narrow, "猫", &options), [(0, false)]);
+        assert_eq!(found(&mut session, &wide, "猫", &options), [(0, true)]);
+        assert_eq!(found(&mut session, &narrow, "猫", &options), [(0, false)]);
+
+        let dog = found(&mut session, &narrow, "犬", &options);
+        assert!(!dog[0].1);
+        let user = LayoutSettings {
+            user_css: Some(".user { visibility: hidden }".into()),
+            ..narrow.clone()
+        };
+        assert!(found(&mut session, &user, "犬", &options)[0].1);
+    }
+
+    #[test]
+    fn a_chapter_that_cannot_hide_text_has_no_hidden_ranges() {
+        let shared = layout::RunShared::for_call(None);
+        let settings = LayoutSettings::default();
+        let plain = book(
+            "p { display: block; border: none }",
+            "<p style=\"color: red\">猫</p>",
+        );
+        assert!(layout::hidden_ranges_of(&plain, 0, &settings, &shared).is_empty());
+        let template = book("", "<p>猫</p><template><p>犬</p></template>");
+        let ranges = layout::hidden_ranges_of(&template, 0, &settings, &shared);
+        let text = crate::html::chapter_plain_text(&template.chapters[0]);
+        assert_eq!(
+            ranges.iter().map(|r| r.len()).sum::<usize>(),
+            text.matches('犬').count(),
+            "{text:?}"
+        );
     }
 }
