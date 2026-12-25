@@ -102,6 +102,7 @@ fn a_spread_of_typeset_pages_does_not_split_by_the_other_page() {
             image: None,
             page_spread: None,
             has_more_than_image: false,
+            reflowable: false,
             text_map: None,
         })
         .collect();

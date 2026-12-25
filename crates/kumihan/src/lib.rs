@@ -3236,6 +3236,7 @@ mod tests {
         );
         book.fixed_layout = true;
         book.fixed_layout_pages = vec![crate::book::FixedLayoutPage {
+            reflowable: false,
             spine_index: 0,
             chapter_index: Some(0),
             href: "OEBPS/chap1.xhtml".to_string(),
@@ -3303,6 +3304,7 @@ mod tests {
                 href: "OEBPS/chap1.xhtml".to_string(),
                 idref: None,
                 linear: true,
+                reflowable: false,
                 width: Some(600),
                 height: Some(800),
                 image: None,
@@ -3343,6 +3345,7 @@ mod tests {
         let mut book = book_with("<html><body><p>固定の本文です。</p></body></html>");
         book.fixed_layout = true;
         book.fixed_layout_pages = vec![crate::book::FixedLayoutPage {
+            reflowable: false,
             spine_index: 0,
             chapter_index: Some(0),
             href: "OEBPS/chap1.xhtml".to_string(),
@@ -4317,6 +4320,7 @@ mod layout_tests {
         book.fixed_layout = true;
         book.insert_image("OEBPS/img/a.png".to_string(), dot_png());
         let page_of = |chapter_index, image| crate::book::FixedLayoutPage {
+            reflowable: false,
             spine_index: 0,
             chapter_index,
             href: "OEBPS/chap1.xhtml".to_string(),

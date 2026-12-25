@@ -331,6 +331,7 @@ fn a_scroll_and_a_fixed_layout_text_page_get_no_blank_page() {
         href: "c.xhtml".to_string(),
         idref: None,
         linear: true,
+        reflowable: false,
         width: Some(600),
         height: Some(900),
         image: None,

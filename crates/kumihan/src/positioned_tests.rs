@@ -186,3 +186,82 @@ fn text_outside_the_cells_of_a_flowed_table_is_broken_as_before() {
     tops.dedup();
     assert!(tops.len() > 1, "{tops:?}");
 }
+
+/// 固定レイアウトの本の流し込みの項目は、章が長くても 1 ページ目の分の行しか作らず、設定の字の
+/// 大きさを版面と同じ縮尺で使う。
+#[test]
+fn the_first_page_of_a_reflowable_item_is_all_that_is_broken() {
+    use crate::display::DisplayItem;
+    use crate::layout::{FIRST_PAGE_BLOCKS, FLOW_LINES};
+    let typeset = |paragraphs: usize| {
+        let book = BookParts {
+            chapters: vec![ChapterPart {
+                href: "OEBPS/c.xhtml".to_string(),
+                xhtml: format!(
+                    "<html><body>{}</body></html>",
+                    "<p>あいうえお</p>".repeat(paragraphs)
+                ),
+                linear: true,
+                ..Default::default()
+            }],
+            fixed_layout: true,
+            fixed_layout_pages: vec![crate::book::FixedLayoutPage {
+                spine_index: 0,
+                chapter_index: Some(0),
+                href: "OEBPS/c.xhtml".to_string(),
+                idref: None,
+                linear: true,
+                width: Some(800),
+                height: Some(800),
+                image: None,
+                page_spread: None,
+                text_map: None,
+                has_more_than_image: false,
+                reflowable: true,
+            }],
+            ..Default::default()
+        }
+        .into_book();
+        let mut engine = Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .build();
+        let font = engine
+            .load_user_font_bytes(include_bytes!("../tests/fonts/HayateTestSerif.ttf"))
+            .unwrap();
+        let settings = LayoutSettings {
+            font_family: font.families[0].clone(),
+            page_width: 400.0,
+            page_height: 400.0,
+            margin: Some(40.0),
+            font_size: 20.0,
+            ..LayoutSettings::default()
+        };
+        FLOW_LINES.with(|w| w.set(0));
+        FIRST_PAGE_BLOCKS.with(|w| w.set(0));
+        let laid = engine
+            .session(book)
+            .unwrap()
+            .fixed_layout_single_page_typeset(0, 800.0, 800.0, &settings)
+            .unwrap()
+            .unwrap();
+        assert!(laid.warnings.is_empty(), "{:?}", laid.warnings);
+        let size = laid.page.items.iter().find_map(|item| match item {
+            DisplayItem::Glyph(_) => Some(item.bounds().width),
+            _ => None,
+        });
+        (
+            (
+                FLOW_LINES.with(|w| w.get()),
+                FIRST_PAGE_BLOCKS.with(|w| w.get()),
+            ),
+            (size.expect("a glyph"), laid.page.items.len()),
+        )
+    };
+    let (short, (size, items)) = typeset(100);
+    let (long, (_, long_items)) = typeset(3000);
+    // 行だけでなく、区間を作るブロックも章の長さで増えない。
+    assert_eq!(short, long);
+    assert_eq!(items, long_items);
+    assert!((size - 40.0).abs() < 0.5, "{size}");
+}

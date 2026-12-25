@@ -320,6 +320,7 @@ FixedLayoutPage | struct [non_exhaustive] | { spine_index: usize, chapter_index:
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
     .has_text_positions:fn(self: &Self) -> bool
+    .is_reflowable:fn(self: &Self) -> bool
 FixedPagePlacement | struct [non_exhaustive] | { page_index: usize, x: f32, y: f32, width: f32, height: f32, scale: f32 }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
@@ -1105,6 +1106,7 @@ book::FixedLayoutPage | struct [non_exhaustive] | { spine_index: usize, chapter_
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
     .has_text_positions:fn(self: &Self) -> bool
+    .is_reflowable:fn(self: &Self) -> bool
 book::GuideEntry | struct [non_exhaustive] | { kind: String, title: String, href: String, fragment: Option<String>, chapter_index: Option<usize>, char_offset: Option<CharOffset> }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin

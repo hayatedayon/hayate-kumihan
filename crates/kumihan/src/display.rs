@@ -5013,6 +5013,7 @@ mod tests {
                 page_spread: None,
                 text_map: None,
                 has_more_than_image: false,
+                reflowable: false,
             });
         }
         let spread = crate::fixed_layout::FixedSpread {

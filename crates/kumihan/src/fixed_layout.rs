@@ -842,6 +842,7 @@ mod tests {
     ) -> FixedLayoutPage {
         FixedLayoutPage {
             has_more_than_image: false,
+            reflowable: false,
             spine_index,
             chapter_index,
             href: format!("p{spine_index}.xhtml"),

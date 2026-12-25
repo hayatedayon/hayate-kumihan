@@ -666,8 +666,14 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
                     && image.is_some()
                     && chapter_index
                         .is_some_and(|ci| page_has_more_than_image(&chapters[ci].xhtml));
+                // 混在の本の流し込みの項目は、1 枚の紙に切らず、アプリが章として組む。
+                let says = |name: &str| properties.split_whitespace().any(|prop| prop == name);
+                let reflowable = says("rendition:layout-reflowable")
+                    || (rendition.layout.as_deref() == Some("reflowable")
+                        && !says("rendition:layout-pre-paginated"));
                 Some(FixedLayoutPage {
                     has_more_than_image,
+                    reflowable,
                     spine_index,
                     chapter_index,
                     href,

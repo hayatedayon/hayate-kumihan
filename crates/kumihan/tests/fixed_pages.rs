@@ -5,8 +5,8 @@ mod common;
 
 use common::png_gray1;
 use hayate_kumihan::{
-    display::ClipPath, formats::Format, Color, DisplayItem, Engine, LayoutSettings, OpenOptions,
-    PageLayout, Rect, WritingMode,
+    display::ClipPath, formats::Format, Color, ColorScheme, DisplayItem, Engine, LayoutSettings,
+    OpenOptions, PageLayout, Rect, WritingMode,
 };
 use std::io::Write;
 
@@ -122,59 +122,6 @@ fn images(layout: &PageLayout) -> Vec<Rect> {
             _ => None,
         })
         .collect()
-}
-
-/// 表のセルと flex・grid の項目の行も、本の `line-height` で積む。
-#[test]
-fn lines_in_cells_and_flex_items_follow_the_line_height() {
-    let text = "あ".repeat(30);
-    let head =
-        "<style>body,div,table,td{margin:0;padding:0;font-size:100px;line-height:150px}</style>";
-    for body in [
-        format!("<table><tr><td>{text}</td></tr></table>"),
-        format!(r#"<div style="display:flex"><div>{text}</div></div>"#),
-        format!(r#"<div style="display:grid"><div>{text}</div></div>"#),
-    ] {
-        let layout = typeset(head, &body);
-        let mut tops: Vec<f32> = layout
-            .page
-            .items()
-            .iter()
-            .filter_map(|item| match item {
-                DisplayItem::Glyph(g) => Some(g.cell().y),
-                _ => None,
-            })
-            .collect();
-        tops.sort_by(f32::total_cmp);
-        tops.dedup_by(|a, b| (*a - *b).abs() < 0.5);
-        assert!(tops.len() > 2, "{body}");
-        let step = tops[1] - tops[0];
-        assert!((step - 150.0).abs() < 0.5, "{step} {body}");
-    }
-}
-
-/// 変形で紙の外へ出る項目は、切るか落とす。
-#[test]
-fn what_a_transform_moves_off_the_paper_is_clipped() {
-    let head = "<style>body,div{margin:0;padding:0}</style>";
-    let letter = |shift: &str| {
-        let body = format!(r#"<div style="transform:translate({shift},0)">あ</div>"#);
-        typeset(head, &body)
-            .page
-            .items()
-            .iter()
-            .filter_map(|item| match item {
-                DisplayItem::Glyph(_) => Some(matches!(
-                    item.effects().clip,
-                    Some(ClipPath::PageRect { .. })
-                )),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(letter("100px"), [false]);
-    assert_eq!(letter("790px"), [true]);
-    assert_eq!(letter("-500px"), [] as [bool; 0]);
 }
 
 /// 画像を 1 枚置くだけのページは、本文を組まずに画像を配置いっぱいに置く（漫画の出方は変えない）。
@@ -670,6 +617,212 @@ fn an_inline_line_height_widens_the_line() {
     );
     let got = glyph(&layout, 'う').y - glyph(&layout, 'あ').y;
     assert!((got - 35.0).abs() < 0.5, "{got}");
+}
+
+/// 外の CSS で字を隠した漫画は、ブラウザーと同じ見た目になる。画像の幅か高さを 100% にすれば紙
+/// いっぱい、指定が無ければ元の大きさで出る。
+#[test]
+fn hidden_text_over_a_comic_keeps_the_size_the_book_asks_for() {
+    let layout_of = |rule: &str, src: &str| {
+        let head = format!("<style>body{{margin:0}}p{{display:none}}{rule}</style>");
+        images(&typeset(
+            &head,
+            &format!(r#"<img src="{src}"/><p>よみ</p>"#),
+        ))
+    };
+    assert_eq!(layout_of("img{width:100%}", "p.png"), [WHOLE]);
+    assert_eq!(layout_of("img{height:100%}", "p.png"), [WHOLE]);
+    assert_eq!(layout_of("img{width:100%;height:100%}", "q.png"), [WHOLE]);
+    let natural = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 800.0,
+        height: 600.0,
+    };
+    assert_eq!(layout_of("", "q.png"), [natural]);
+}
+
+/// 見開きの 2 ページとも字のページは、それぞれの紙に地の色と字を置き、隣へ出ない。
+#[test]
+fn a_spread_of_two_text_pages_keeps_each_page_on_its_own_paper() {
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let font = engine.load_user_font_file(FONT).unwrap();
+    let mut settings = LayoutSettings::default();
+    settings.font_family = font.families[0].clone();
+    let head = "<style>body,p{margin:0}.a{background:#ff0000}.b{background:#0000ff}</style>";
+    let bytes = pages_book(
+        head,
+        &[
+            (r#"<div class="a"><p>あ</p></div>"#, "page-spread-left"),
+            (r#"<div class="b"><p>い</p></div>"#, "page-spread-right"),
+        ],
+    );
+    let book = OpenOptions::default()
+        .open_bytes(&bytes, Format::Epub)
+        .unwrap();
+    let spreads =
+        hayate_kumihan::fixed_layout::fixed_layout_spreads(&book, 2.0 * PAGE_W, PAGE_H, false);
+    assert_eq!(spreads.len(), 1);
+    let mut session = engine.session(book).unwrap();
+    let layout = session
+        .fixed_layout_spread_page_typeset(&spreads[0], 2.0 * PAGE_W, PAGE_H, &settings)
+        .unwrap();
+    let (left, right) = (glyph(&layout, 'あ'), glyph(&layout, 'い'));
+    assert!(left.x + left.width <= PAGE_W, "{left:?}");
+    assert!(right.x >= PAGE_W, "{right:?}");
+    // 紙の白と、本が塗った箱は、どれも自分の紙の中にある。
+    let rects: Vec<_> = layout
+        .page
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::Rect(r) => Some((r.rect(), r.color())),
+            _ => None,
+        })
+        .collect();
+    assert!(rects
+        .iter()
+        .all(|(r, _)| r.x + r.width <= PAGE_W || r.x >= PAGE_W));
+    for (color, page_x) in [
+        (Color::rgb(255, 0, 0), 0.0),
+        (Color::rgb(0, 0, 255), PAGE_W),
+    ] {
+        assert!(rects.iter().any(|(r, c)| *c == color && r.x == page_x));
+    }
+}
+
+/// 流し込みと指定した項目は、紙に切らずに 1 ページ目を出し、章として見分けて組める。
+#[test]
+fn the_color_scheme_reaches_the_sheet_and_the_reflowable_first_page() {
+    let head =
+        "<style>p{color:#000000}@media (prefers-color-scheme:dark){p{color:#ff0000}}</style>";
+    let bytes = pages_book(
+        head,
+        &[
+            ("<p>あ</p>", ""),
+            ("<p>い</p>", "rendition:layout-reflowable"),
+        ],
+    );
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let font = engine.load_user_font_file(FONT).unwrap();
+    let settings = LayoutSettings::default()
+        .with_font_family(font.families[0].clone())
+        .with_color_scheme(ColorScheme::Dark);
+    let book = OpenOptions::default()
+        .open_bytes(&bytes, Format::Epub)
+        .unwrap();
+    let mut session = engine.session(book).unwrap();
+    for index in 0..2 {
+        let layout = session
+            .fixed_layout_single_page_typeset(index, PAGE_W, PAGE_H, &settings)
+            .unwrap()
+            .expect("a page");
+        let colors: Vec<Color> = layout
+            .page
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Glyph(run) => Some(run.color()),
+                _ => None,
+            })
+            .collect();
+        assert!(!colors.is_empty(), "page {index}");
+        assert!(
+            colors.iter().all(|&c| c == Color::rgb(255, 0, 0)),
+            "page {index}: {colors:?}"
+        );
+    }
+}
+
+#[test]
+fn a_reflowable_item_of_a_mixed_book_is_a_chapter() {
+    let body = "<p>いろはにほへと</p>".repeat(200);
+    let bytes = pages_book(
+        "",
+        &[("<p>あ</p>", ""), (&body, "rendition:layout-reflowable")],
+    );
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let font = engine.load_user_font_file(FONT).unwrap();
+    let mut settings = LayoutSettings::default();
+    settings.font_family = font.families[0].clone();
+    let book = OpenOptions::default()
+        .open_bytes(&bytes, Format::Epub)
+        .unwrap();
+    let mut session = engine.session(book).unwrap();
+    let layout = session
+        .fixed_layout_single_page_typeset(1, PAGE_W, PAGE_H, &settings)
+        .unwrap()
+        .expect("page 1");
+    // 1 枚目は出る。項目が流し込みであることはアプリから見分けられ、章は全部組める。
+    assert!(!layout.page.items().is_empty());
+    assert!(!session.book().fixed_layout_pages()[0].is_reflowable());
+    let fixed = &session.book().fixed_layout_pages()[1];
+    assert!(fixed.is_reflowable());
+    let chapter_index = fixed.chapter_index.unwrap();
+    let chapter = session.layout_chapter(chapter_index, &settings).unwrap();
+    assert!(chapter.pages.len() > 1);
+}
+
+/// 表のセルと flex・grid の項目の行も、本の `line-height` で積む。
+#[test]
+fn lines_in_cells_and_flex_items_follow_the_line_height() {
+    let text = "あ".repeat(30);
+    let head =
+        "<style>body,div,table,td{margin:0;padding:0;font-size:100px;line-height:150px}</style>";
+    for body in [
+        format!("<table><tr><td>{text}</td></tr></table>"),
+        format!(r#"<div style="display:flex"><div>{text}</div></div>"#),
+        format!(r#"<div style="display:grid"><div>{text}</div></div>"#),
+    ] {
+        let layout = typeset(head, &body);
+        let mut tops: Vec<f32> = layout
+            .page
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Glyph(g) => Some(g.cell().y),
+                _ => None,
+            })
+            .collect();
+        tops.sort_by(f32::total_cmp);
+        tops.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+        assert!(tops.len() > 2, "{body}");
+        let step = tops[1] - tops[0];
+        assert!((step - 150.0).abs() < 0.5, "{step} {body}");
+    }
+}
+
+/// 変形で紙の外へ出る項目は、切るか落とす。
+#[test]
+fn what_a_transform_moves_off_the_paper_is_clipped() {
+    let head = "<style>body,div{margin:0;padding:0}</style>";
+    let letter = |shift: &str| {
+        let body = format!(r#"<div style="transform:translate({shift},0)">あ</div>"#);
+        typeset(head, &body)
+            .page
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Glyph(_) => Some(matches!(
+                    item.effects().clip,
+                    Some(ClipPath::PageRect { .. })
+                )),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(letter("100px"), [false]);
+    assert_eq!(letter("790px"), [true]);
+    assert_eq!(letter("-500px"), [] as [bool; 0]);
 }
 
 /// 紙の版面は改ページしないので、紙より長い本文と float があっても、紙の分だけを組んで終わる。

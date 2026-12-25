@@ -1751,6 +1751,13 @@ impl BookSession {
     /// language are. The background color of the book becomes
     /// a rectangle under the sheet, not the page background.
     /// Errors are the same as [`BookSession::layout`].
+    ///
+    /// An item the book declares reflowable
+    /// ([`FixedLayoutPage::is_reflowable`](crate::FixedLayoutPage::is_reflowable))
+    /// is not a sheet: only its first page is shown, with the margins,
+    /// font size and letter and line spacing of `settings` scaled to the
+    /// declared width. Lay it out with
+    /// [`BookSession::layout_chapter`] to show all of it.
     pub fn fixed_layout_spread_page_typeset(
         &mut self,
         spread: &FixedSpread,
@@ -1838,6 +1845,49 @@ impl BookSession {
             let mut page_settings = settings.clone();
             page_settings.page_width = declared_w;
             page_settings.page_height = declared_h;
+            page_settings.max_line_length = None;
+            // 固定レイアウトの字は、宣言の大きさの中で CSS の `medium`（16px）を基準に組む。
+            // 設定の字の大きさと行送りは、ページを縮めて置く前の宣言の大きさとは別の物差しなので使わない。
+            page_settings.font_size = 16.0;
+            page_settings.line_pitch = None;
+            if fixed.reflowable {
+                // 流し込みと指定した項目は章なので、紙に切らず、流し込みの 1 ページ目を置く。
+                let margin_scale = if settings.page_width > 0.0 {
+                    declared_w / settings.page_width
+                } else {
+                    1.0
+                };
+                let margin = settings.margin.unwrap_or(crate::DEFAULT_MARGIN);
+                page_settings.margin = Some(margin * margin_scale);
+                page_settings.margin_top = settings.margin_top.map(|v| v * margin_scale);
+                page_settings.margin_right = settings.margin_right.map(|v| v * margin_scale);
+                page_settings.margin_bottom = settings.margin_bottom.map(|v| v * margin_scale);
+                page_settings.margin_left = settings.margin_left.map(|v| v * margin_scale);
+                // 版面を縮めて置くので、字の大きさと行送り、字の間隔も同じ縮尺にする。
+                page_settings.font_size = settings.font_size * margin_scale;
+                page_settings.line_pitch = settings.line_pitch.map(|v| v * margin_scale);
+                page_settings.letter_spacing = settings.letter_spacing * margin_scale;
+                let shared = &layout::RunShared::for_call(control.token())
+                    .with_ceilings(self.ceilings)
+                    .first_page_only();
+                let chapter = self.layout_chapter_unguarded(
+                    chapter_index,
+                    &page_settings.checked()?,
+                    shared,
+                )?;
+                warnings.extend(chapter.warnings);
+                control.report(done + 1, total, chapter_index);
+                if let Some(mut first) = chapter.pages.into_iter().next() {
+                    let scale = (placement.width / declared_w).min(placement.height / declared_h);
+                    first.scale_translate(scale, placement.x, placement.y);
+                    page.items.extend(first.items);
+                    page.links.extend(first.links);
+                    if page.background.is_none() {
+                        page.background = first.background;
+                    }
+                }
+                continue;
+            }
             // 紙の版面として、宣言の大きさの左上を原点に組む。余白と行の長さの上限は、
             // 本が指定した位置からずれるので使わない。
             page_settings.margin = Some(0.0);
@@ -1845,11 +1895,6 @@ impl BookSession {
             page_settings.margin_right = None;
             page_settings.margin_bottom = None;
             page_settings.margin_left = None;
-            page_settings.max_line_length = None;
-            // 固定レイアウトの字は、宣言の大きさの中で CSS の `medium`（16px）を基準に組む。
-            // 設定の字の大きさと行送りは、ページを縮めて置く前の宣言の大きさとは別の物差しなので使わない。
-            page_settings.font_size = 16.0;
-            page_settings.line_pitch = None;
             page_settings.letter_spacing = 0.0;
             // 版面は本が決めるので、流し込みで読むための色と組み方の設定は使わない。
             page_settings.text_color = None;
@@ -5727,6 +5772,7 @@ mod tests {
         book.fixed_layout_pages = (0..2)
             .map(|spine_index| crate::book::FixedLayoutPage {
                 has_more_than_image: false,
+                reflowable: false,
                 spine_index,
                 chapter_index: Some(0),
                 href: "c.xhtml".to_string(),

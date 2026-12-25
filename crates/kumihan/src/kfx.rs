@@ -2404,6 +2404,7 @@ fn build_book(
             let media_type = image_media_type(href);
             pages.push(FixedLayoutPage {
                 has_more_than_image: false,
+                reflowable: false,
                 spine_index: pages.len(),
                 chapter_index: Some(*chapter_index),
                 href: href.clone(),

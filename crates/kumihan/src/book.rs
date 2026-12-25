@@ -536,6 +536,8 @@ pub struct FixedLayoutPage {
     pub(crate) text_map: Option<Arc<crate::text_map::PageTextMap>>,
     /// 本文に、1 枚の画像だけでは表せない中身（字や 2 枚目の画像）がある。
     pub(crate) has_more_than_image: bool,
+    /// 混在の本で、流し込みと指定した項目。紙の版面に組まない。
+    pub(crate) reflowable: bool,
 }
 
 impl FixedLayoutPage {
@@ -552,6 +554,15 @@ impl FixedLayoutPage {
     #[must_use]
     pub fn has_text_positions(&self) -> bool {
         self.text_map.is_some()
+    }
+
+    /// Whether the spine declares this item as reflowable inside a
+    /// fixed-layout book. Such an item is a chapter, not one sheet: lay
+    /// [`chapter_index`](Self::chapter_index) out with
+    /// [`BookSession::layout_chapter`](crate::BookSession::layout_chapter) to
+    /// show all of it. The typeset fixed-layout calls show only its first page.
+    pub fn is_reflowable(&self) -> bool {
+        self.reflowable
     }
 
     /// 字を組む口（[`crate::BookSession::fixed_layout_spread_page_typeset`]）が、画像を置くだけでなく

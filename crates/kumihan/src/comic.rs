@@ -229,6 +229,7 @@ pub(crate) fn comic_book(
         images.insert(name.clone(), bytes);
         pages.push(FixedLayoutPage {
             has_more_than_image: false,
+            reflowable: false,
             spine_index: index,
             chapter_index: None,
             href: name.clone(),

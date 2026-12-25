@@ -5928,6 +5928,8 @@ pub(crate) struct RunShared {
     /// 固定レイアウトの字のページを、紙の版面として組む。本の `@page` の余白を使わず、
     /// 字下げと揃えは CSS の初期値にする。
     paper: bool,
+    /// [`RunShared::first_page_only`]。
+    first_page_only: bool,
     /// この呼び出しの中だけの止める印。呼び出し全体の失敗が決まった後に、ほかのスレッドを止める。
     /// 利用者の印は立てない（同じ印を渡したほかの呼び出しまで止まるため）。
     stopped: std::sync::atomic::AtomicBool,
@@ -5973,6 +5975,7 @@ impl RunShared {
             whole_book: false,
             sheets: SheetCache::default(),
             paper: false,
+            first_page_only: false,
             stopped: std::sync::atomic::AtomicBool::new(false),
             copies_left: std::sync::atomic::AtomicUsize::new(limits.copy_bytes),
             limits,
@@ -6011,6 +6014,12 @@ impl RunShared {
     /// 紙の版面として組むようにする。
     pub(crate) fn on_paper(mut self) -> Self {
         self.paper = true;
+        self
+    }
+
+    /// 章の 1 ページ目ができたら、残りのページは組まない。
+    pub(crate) fn first_page_only(mut self) -> Self {
+        self.first_page_only = true;
         self
     }
 
@@ -7492,6 +7501,47 @@ fn flow_align(style: &ComputedStyle, vertical: bool) -> TextAlign {
     }
 }
 
+/// ブロックが行を積む向きに使う長さの、下からの見積もり。横に並ぶ組み方や流れから外れる
+/// ブロックは 0 にする。
+fn least_block_extent(
+    block: &Block,
+    chain: &[(u32, std::rc::Rc<ComputedStyle>)],
+    refs: &[&ElemRef],
+    line_len: f32,
+) -> f32 {
+    let beside = chain.iter().any(|(_, st)| {
+        matches!(
+            st.display,
+            Display::Flex
+                | Display::InlineFlex
+                | Display::Grid
+                | Display::InlineGrid
+                | Display::Table
+        ) || st.column_count.is_some()
+            || st.column_width.is_some()
+            || st.float != Float::None
+            || matches!(st.position, Position::Absolute | Position::Fixed)
+    }) || refs.iter().any(|e| &*e.tag == "table");
+    let Some((_, st)) = chain.last().filter(|_| !beside) else {
+        return 0.0;
+    };
+    let chars: usize = block
+        .inlines
+        .iter()
+        .map(|inline| match inline {
+            Inline::Text { text, .. } => text.trim().chars().count(),
+            Inline::Ruby { base, .. } => base.chars().count(),
+            _ => 0,
+        })
+        .sum();
+    if chars == 0 {
+        return 0.0;
+    }
+    // 字は em の 1/4 より狭くなく、行は字の大きさの半分より詰まらないものとする。
+    let lines = (chars as f32 * st.font_size * 0.25 / line_len.max(1.0)).max(1.0);
+    lines * st.font_size * 0.5
+}
+
 #[allow(clippy::too_many_arguments)]
 fn chapter_segments(
     shaper: &mut Shaper,
@@ -7581,8 +7631,21 @@ fn chapter_segments(
     let mut counter_applied: std::collections::HashSet<u32> = std::collections::HashSet::new();
     // Caption deferred for `caption-side: bottom`.
     let mut deferred_caption: Vec<Segment> = Vec::new();
+    // 1 ページ目だけ要るときの、行を積む向きの長さの 2 倍と、そこまでに確かに積んだ長さ。
+    let (page_w, page_h) = (settings.page_width, settings.page_height);
+    let (line_len, page_extent) = if vertical {
+        (page_h, page_w)
+    } else {
+        (page_w, page_h)
+    };
+    let first_page = run.shared.first_page_only.then_some(page_extent * 2.0);
+    let mut filled = 0.0f32;
     for mut block in blocks {
         if run.shared.cancelled() {
+            break;
+        }
+        // 1 ページ目だけ要るときは、確かに 1 ページを超えた所で区間を作るのをやめる。
+        if first_page.is_some_and(|room| filled > room) {
             break;
         }
         // 祖先から要素までの各深さのスタイル（1 回の走査で全部の深さを取る）。
@@ -7619,6 +7682,11 @@ fn chapter_segments(
             || (block_style.visibility_hidden && block_style.visibility_collapse)
         {
             continue;
+        }
+        if first_page.is_some() {
+            #[cfg(test)]
+            FIRST_PAGE_BLOCKS.with(|w| w.set(w.get() + 1));
+            filled += least_block_extent(&block, &chain, &block_refs, line_len);
         }
         // `display: none` の `<br>` は改行しない。本文の字の位置はそのまま。
         if block
@@ -11344,6 +11412,8 @@ thread_local! {
 thread_local! {
     /// 流れから外す箱を組もうとして、行に分けた数。
     pub(crate) static OUT_OF_FLOW_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// 1 ページ目だけを組むときに、長さを見積もったブロックの数。
+    pub(crate) static FIRST_PAGE_BLOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// 段組みでない流れの段落を、行に分けた数。
     pub(crate) static FLOW_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -16011,7 +16081,11 @@ fn layout_chapters_inner(
     let mut released_segments = 0usize;
     // この添字より前の区間は、位置指定があっても流れの中に置く。
     let mut flowing_until = 0usize;
-    'segments: while seg_idx < segments.len() && pages.len() < page_ceiling {
+    let first_only = run.shared.first_page_only;
+    'segments: while seg_idx < segments.len()
+        && pages.len() < page_ceiling
+        && !(first_only && !pages.is_empty())
+    {
         // 改ページ。1 つの区間が何ページにもなるので、上限はここでも見て、届いたら残りを組まない。
         macro_rules! new_page {
             () => {{
@@ -16023,6 +16097,9 @@ fn layout_chapters_inner(
                         let done = &pages[counted_pages];
                         finished_items += done.items.len() + done.lines.len();
                         counted_pages += 1;
+                    }
+                    if first_only {
+                        break 'segments;
                     }
                     if pages.len() >= page_ceiling {
                         run.state.note_cut(LayoutCeiling::Pages(page_ceiling));
@@ -18237,7 +18314,7 @@ fn layout_chapters_inner(
     }
     // 項目の上限で止まったときは上で控えてある。ここで残りの区間が余っているのは、
     // ページ数の上限でループを抜けたとき。
-    if seg_idx < segments.len() {
+    if seg_idx < segments.len() && !first_only {
         run.state.note_cut(LayoutCeiling::Pages(page_ceiling));
     }
     if !page.items.is_empty() || pages.is_empty() {

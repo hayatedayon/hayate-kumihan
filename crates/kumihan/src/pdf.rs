@@ -3105,6 +3105,7 @@ fn parse_pdf_book_unguarded(
             images.insert(href.clone(), bytes);
             fixed_pages.push(FixedLayoutPage {
                 has_more_than_image: false,
+                reflowable: false,
                 spine_index: index,
                 chapter_index: Some(index),
                 href: href.clone(),
@@ -3144,6 +3145,7 @@ fn parse_pdf_book_unguarded(
             if lines.is_empty() && !has_raster {
                 fixed_pages.push(FixedLayoutPage {
                     has_more_than_image: false,
+                    reflowable: false,
                     spine_index: index,
                     chapter_index: Some(index),
                     href: href.clone(),
