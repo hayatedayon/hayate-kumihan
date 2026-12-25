@@ -329,11 +329,34 @@ impl Page {
     /// the later one in [`Page::links`].
     /// A rectangle contains its left and top edges but not its right and
     /// bottom ones, as [`ImagePlacement::contains`] does.
+    ///
+    /// Link rectangles cover the base text only. A point outside all of them
+    /// but on a ruby reading or an emphasis mark gives the link of the text it
+    /// annotates. A ruby is taken as one unit: where only part of its base
+    /// is a link, a point anywhere on its reading gives that link.
     pub fn link_at_point(&self, x: f32, y: f32) -> Option<&LinkArea> {
-        self.links
-            .iter()
-            .rev()
-            .find(|link| link.rect.contains(x, y))
+        let on = |x, y| {
+            self.links
+                .iter()
+                .rev()
+                .find(|link| link.rect.contains(x, y))
+        };
+        on(x, y).or_else(|| {
+            if self.links.is_empty() {
+                return None;
+            }
+            let mark = self.glyph_at_point(x, y).filter(|g| g.of_base())?;
+            let range = mark.text_range();
+            self.shown_glyphs()
+                .filter(|g| {
+                    let base = g.text_range();
+                    base.start() < range.end() && range.start() < base.end()
+                })
+                .find_map(|g| {
+                    let cell = g.cell();
+                    on(cell.x + cell.width / 2.0, cell.y + cell.height / 2.0)
+                })
+        })
     }
 
     /// This page as holding `range` of the book's text.
@@ -547,6 +570,9 @@ impl Page {
     /// that glyph by which half of the cell along the flow axis the point is
     /// in. `None` on pages with no base text.
     ///
+    /// On a ruby reading or an emphasis mark, the position is one in the text
+    /// that it belongs to.
+    ///
     /// Text hidden with `visibility: hidden` cannot be pointed at: the
     /// position is that of the nearest text that shows. Text made transparent
     /// with `opacity: 0` or a transparent colour is not treated as hidden.
@@ -554,13 +580,20 @@ impl Page {
     /// This is a place between characters. For the character under the point,
     /// use [`Page::char_at_point`].
     pub fn position_at_point(&self, x: f32, y: f32) -> Option<BookPosition> {
+        // 読みや圏点の上の点は、その親文字の中から位置を選ぶ。
+        let within = match self.glyph_at_point(x, y) {
+            Some(g) if g.of_base() => Some(g.text_range()),
+            _ => None,
+        }
+        .filter(|&r| self.shown_glyphs().any(|g| in_range(g, r.start(), r.end())));
         // 同じ距離なら、上に描いた字を選ぶ。
         let mut best: Option<(&GlyphPlacement, f32, i32)> = None;
         // Marks have an empty cell; their base glyph carries the same chars.
-        for g in self
-            .shown_glyphs()
-            .filter(|g| g.cell_w > 0.0 && g.cell_h > 0.0)
-        {
+        for g in self.shown_glyphs().filter(|g| {
+            g.cell_w > 0.0
+                && g.cell_h > 0.0
+                && within.is_none_or(|r| in_range(g, r.start(), r.end()))
+        }) {
             let drawn = transformed_bounds(g.cell(), g.effects().transform);
             let dx = (drawn.x - x).max(x - (drawn.x + drawn.width)).max(0.0);
             let dy = (drawn.y - y).max(y - (drawn.y + drawn.height)).max(0.0);
@@ -610,21 +643,76 @@ impl Page {
     /// The text of the glyph under a point, for a long press on a word or a
     /// character. A ligature gives all the characters it covers.
     ///
-    /// `None` when no glyph of the text is under the point: on text hidden
-    /// with `visibility: hidden`, in a margin, in
-    /// the space between lines or letters, and on a list marker, a ruby
-    /// reading or an emphasis mark. Where the nearest character is wanted, use
-    /// [`Page::position_at_point`].
+    /// A ruby reading or an emphasis mark gives the text that it belongs to,
+    /// the space between the letters of a reading included. A reading may
+    /// belong to text that goes on past the line or the page it is on. A
+    /// `ruby` is one unit: however many `rt` it has, the range is that of its
+    /// whole base, not of the part that one `rt` reads.
+    ///
+    /// `None` when there is no such glyph under the point: on text hidden
+    /// with `visibility: hidden`, in a margin, in the space between lines or
+    /// letters of the text, and on a list marker. Where the nearest character
+    /// is wanted, use [`Page::position_at_point`].
     pub fn char_at_point(&self, x: f32, y: f32) -> Option<ChapterRange> {
+        let found = self.glyph_at_point(x, y)?;
+        let mut range = found.text_range();
+        if range.is_empty() && found.continues_cluster() {
+            // まとまりの続きの字形は範囲を持たない。終わりが同じ、前の字形の範囲を返す。
+            range = self
+                .base_glyphs()
+                .map(GlyphPlacement::text_range)
+                .find(|r| !r.is_empty() && r.end() == range.end())?;
+        }
+        (!range.is_empty()).then(|| ChapterRange::new(self.chapter_index, range))
+    }
+
+    /// 点の下にある、本文の字か、親文字の読みと圏点の字形。
+    fn glyph_at_point(&self, x: f32, y: f32) -> Option<&GlyphPlacement> {
+        let glyphs = || {
+            self.items.iter().filter_map(|item| match item {
+                DisplayItem::Glyph(g) if (!g.annotation || g.of_base()) && !g.hidden() => Some(g),
+                _ => None,
+            })
+        };
         let mut found: Option<(&GlyphPlacement, i32)> = None;
-        for g in self.shown_glyphs().filter(|g| covers_point(g, x, y)) {
+        for g in glyphs().filter(|g| covers_point(g, x, y)) {
             let layer = paint_layer(g.z_index);
-            if found.is_none_or(|(_, k)| paints_over(layer, k)) {
+            // 同じ層なら本文の字を先にする。本文どうし、読みどうしは `paints_over` で決める。
+            let above = |(top, k): (&GlyphPlacement, i32)| {
+                layer > k
+                    || (layer == k
+                        && (top.annotation && !g.annotation
+                            || top.annotation == g.annotation && paints_over(layer, k)))
+            };
+            if found.is_none_or(above) {
                 found = Some((g, layer));
             }
         }
-        let range = found?.0.text_range();
-        (!range.is_empty()).then(|| ChapterRange::new(self.chapter_index, range))
+        if let Some((g, _)) = found {
+            return Some(g);
+        }
+        // 読みの字の間。同じ行に続く、同じ親文字の読みは、ひと続きとして扱う。
+        let mut run: Option<(&GlyphPlacement, Rect)> = None;
+        for g in glyphs().filter(|g| g.of_base() && g.effects().transform.is_none()) {
+            run = match run {
+                Some((first, around))
+                    if g.text_range() == first.text_range()
+                        && if self.vertical {
+                            (g.x - first.x).abs() < 1.0
+                        } else {
+                            (g.y - first.y).abs() < 1.0
+                        } =>
+                {
+                    let around = union_rect(around, g.cell());
+                    if around.contains(x, y) {
+                        return Some(first);
+                    }
+                    Some((first, around))
+                }
+                _ => Some((g, g.cell())),
+            };
+        }
+        None
     }
 
     /// Rectangles covering the chars of `range` on this
@@ -634,6 +722,10 @@ impl Page {
     /// selection and marker/highlight backgrounds. Text hidden with
     /// `visibility: hidden` is not covered. Ranges are clamped to the
     /// page; an empty or off-page range yields no rectangles.
+    ///
+    /// Ruby readings and emphasis marks are not covered. To cover them too,
+    /// take the cells of the annotation glyphs whose
+    /// [`GlyphPlacement::text_range`] meets the range.
     ///
     /// It takes a [`ChapterRange`] or a [`BookRange`], so that a selection
     /// that crosses chapters can be given to every page as it is: each page
@@ -1106,8 +1198,11 @@ const SIDEWAYS: u8 = 0x80;
 const CONTINUES_CLUSTER: u8 = 0x40;
 /// [`GlyphFlags`] の中だけの印のうち、`visibility: hidden` の位。
 const HIDDEN: u8 = 0x10;
+/// [`GlyphFlags`] の中だけの印のうち、親文字の読みと圏点の位。
+const OF_BASE: u8 = 0x20;
 // 公開の印は、中だけの位の下に収める。
-const _: () = assert!(GlyphFlags::from_bits_truncate(u32::MAX).bits() < HIDDEN as u32);
+// いちばん下の中だけの位（`GlyphFlags` の「分けない」の印）は 8。
+const _: () = assert!(GlyphFlags::from_bits_truncate(u32::MAX).bits() < 0x08);
 
 /// Baseline of an upright glyph, as a fraction of the font size below the
 /// top of its cell (the ascent ratio of the fonts we target).
@@ -1161,6 +1256,14 @@ impl GlyphPlacement {
 
     pub(crate) const fn continues_cluster(&self) -> bool {
         self.draw & CONTINUES_CLUSTER != 0
+    }
+
+    pub(crate) const fn of_base(&self) -> bool {
+        self.draw & OF_BASE != 0
+    }
+
+    pub(crate) fn set_of_base(&mut self) {
+        self.draw |= OF_BASE;
     }
 
     /// Text color, RGBA 0..=255 per channel.

@@ -60,9 +60,247 @@ fn glyphs(page: &Page) -> impl Iterator<Item = &GlyphPlacement> {
     })
 }
 
+/// 字 `chars` のどれかである本文の字が覆う範囲。
+fn base_range(pages: &[Page], chars: &str) -> ChapterRange {
+    let ranges: Vec<TextRange> = pages
+        .iter()
+        .flat_map(glyphs)
+        .filter(|g| g.role() == GlyphRole::Base && chars.contains(g.source_char()))
+        .map(GlyphPlacement::text_range)
+        .collect();
+    let start = ranges.iter().map(|r| r.start()).min().unwrap();
+    let end = ranges.iter().map(|r| r.end()).max().unwrap();
+    ChapterRange::new(0, TextRange::new(start, end))
+}
+
 fn center(g: &GlyphPlacement) -> (f32, f32) {
     let cell = g.cell();
     (cell.x + cell.width / 2.0, cell.y + cell.height / 2.0)
+}
+
+/// 読みや圏点の字 `marks` の上の点が、親文字 `base` の範囲と、その中の位置を返すこと。
+/// 返した字形の数。
+fn assert_marks_give_their_base(pages: &[Page], marks: &str, base: &str) -> usize {
+    let expected = base_range(pages, base);
+    let mut seen = 0;
+    for page in pages {
+        for g in glyphs(page) {
+            if g.role() != GlyphRole::Annotation || !marks.contains(g.source_char()) {
+                continue;
+            }
+            let (x, y) = center(g);
+            assert_eq!(
+                page.char_at_point(x, y),
+                Some(expected),
+                "{}",
+                g.source_char()
+            );
+            let at = page.position_at_point(x, y).unwrap();
+            assert!(
+                at >= expected.start() && at <= expected.end(),
+                "{}: {at:?} not in {expected:?}",
+                g.source_char()
+            );
+            seen += 1;
+        }
+    }
+    seen
+}
+
+#[test]
+fn a_point_on_a_reading_gives_the_base() {
+    // 1 字のルビ、熟語ルビ、親文字が複数の字のルビ、下側と両側のルビ。熟語ルビは 1 つの
+    // `ruby` が 1 まとまりで、親文字の全体を返す。読みは親より長いものもあり、前後のかなに掛かる。
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        (
+            "前の<ruby>海<rt>わたつみ</rt></ruby>の後",
+            &[("わたつみ", "海")],
+        ),
+        (
+            "<ruby>東<rt>とう</rt>京<rt>きょう</rt></ruby>へ",
+            &[("とうきょう", "東京")],
+        ),
+        (
+            "<ruby>大丈夫<rt>へいき</rt></ruby>だ",
+            &[("へいき", "大丈夫")],
+        ),
+        (
+            "<ruby style=\"ruby-position:under\">山<rt>やま</rt></ruby>と川",
+            &[("やま", "山")],
+        ),
+        (
+            "<ruby><ruby>空<rt>そら</rt></ruby><rt style=\"ruby-position:under\">くう</rt></ruby>",
+            &[("そら", "空")],
+        ),
+        ("これは<em>傍点</em>です", &[("•", "傍点")]),
+        ("אב<ruby>גד<rt>よみ</rt></ruby>הו", &[("よみ", "גד")]),
+    ];
+    for vertical in [false, true] {
+        for (body, marks) in cases {
+            let pages = lay(&format!("<p>{body}</p>"), vertical);
+            for (marks, base) in *marks {
+                // 傍点の印は字ごとなので、下の別の試験で範囲を確かめる。
+                if *marks == "•" {
+                    continue;
+                }
+                let seen = assert_marks_give_their_base(&pages, marks, base);
+                assert!(seen >= marks.chars().count(), "{body} {seen}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_point_on_an_emphasis_mark_gives_the_character_it_marks() {
+    for vertical in [false, true] {
+        let page = &lay("<p>これは<em>傍点</em>です</p>", vertical)[0];
+        let marked: Vec<TextRange> = glyphs(page)
+            .filter(|g| g.role() == GlyphRole::Base && "傍点".contains(g.source_char()))
+            .map(GlyphPlacement::text_range)
+            .collect();
+        let found: Vec<ChapterRange> = glyphs(page)
+            .filter(|g| g.role() == GlyphRole::Annotation)
+            .map(|g| {
+                let (x, y) = center(g);
+                page.char_at_point(x, y).unwrap()
+            })
+            .collect();
+        assert_eq!(
+            found,
+            marked
+                .iter()
+                .map(|&range| ChapterRange::new(0, range))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn a_reading_split_over_two_lines_gives_the_whole_base() {
+    let body = format!(
+        "<p>{}<ruby>一二三四五六<rt>いちにさんしごろく</rt></ruby></p>",
+        "あ".repeat(14)
+    );
+    for vertical in [false, true] {
+        let pages = lay(&body, vertical);
+        let cross = |g: &GlyphPlacement| {
+            let cell = g.cell();
+            (if vertical { cell.x } else { cell.y }) as i32
+        };
+        let mut lines: Vec<i32> = pages
+            .iter()
+            .flat_map(glyphs)
+            .filter(|g| g.role() == GlyphRole::Annotation)
+            .map(cross)
+            .collect();
+        lines.dedup();
+        assert!(lines.len() >= 2, "the ruby is split: {lines:?}");
+        let seen = assert_marks_give_their_base(&pages, "いちにさんしごろく", "一二三四五六");
+        assert_eq!(seen, 9);
+    }
+}
+
+#[test]
+fn the_gap_between_the_letters_of_a_spread_reading_is_part_of_it() {
+    for vertical in [false, true] {
+        let page = &lay("<p><ruby>大丈夫<rt>あい</rt></ruby></p>", vertical)[0];
+        let marks: Vec<_> = glyphs(page)
+            .filter(|g| g.role() == GlyphRole::Annotation)
+            .collect();
+        let ((ax, ay), (bx, by)) = (center(marks[0]), center(marks[1]));
+        assert_eq!(
+            page.char_at_point((ax + bx) / 2.0, (ay + by) / 2.0),
+            Some(base_range(std::slice::from_ref(page), "大丈夫")),
+        );
+    }
+}
+
+#[test]
+fn warichu_is_body_text_under_a_point() {
+    for vertical in [false, true] {
+        let page = &lay(
+            "<p>本<span class=\"warichu\">割注の文</span>文</p>",
+            vertical,
+        )[0];
+        for g in glyphs(page) {
+            let (x, y) = center(g);
+            assert_eq!(
+                page.char_at_point(x, y),
+                Some(ChapterRange::new(0, g.text_range()))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_point_on_the_reading_of_a_link_is_on_the_link() {
+    for vertical in [false, true] {
+        let page = &lay(
+            "<p><a href=\"https://example.com/\"><ruby>海<rt>うみ</rt></ruby></a>へ</p>",
+            vertical,
+        )[0];
+        let mut seen = 0;
+        for g in glyphs(page).filter(|g| g.role() == GlyphRole::Annotation) {
+            let (x, y) = center(g);
+            assert!(page.link_at_point(x, y).is_some(), "{}", g.source_char());
+            seen += 1;
+        }
+        assert_eq!(seen, 2);
+
+        // 圏点の上も同じ。リンクの外のルビは、リンクにならない。
+        let page = &lay(
+            "<p><a href=\"https://example.com/\"><em>山</em></a>と<ruby>川<rt>かわ</rt></ruby></p>",
+            vertical,
+        )[0];
+        let mut seen = 0;
+        for g in glyphs(page).filter(|g| g.role() == GlyphRole::Annotation) {
+            let (x, y) = center(g);
+            let linked = g.source_char() != 'か' && g.source_char() != 'わ';
+            assert_eq!(
+                page.link_at_point(x, y).is_some(),
+                linked,
+                "{}",
+                g.source_char()
+            );
+            seen += 1;
+        }
+        assert_eq!(seen, 3);
+    }
+}
+
+#[test]
+fn a_cluster_drawn_with_two_glyphs_stays_on_one_line_and_is_one_range() {
+    for vertical in [false, true] {
+        for before in 0..40 {
+            let body = format!("<p>{}ｶﾞだ</p>", "あ".repeat(before));
+            let pages = lay(&body, vertical);
+            let found: Vec<_> = pages
+                .iter()
+                .flat_map(|page| glyphs(page).map(move |g| (page, g)))
+                .filter(|(_, g)| "ｶﾞ".contains(g.source_char()))
+                .collect();
+            assert_eq!(found.len(), 2, "{before}");
+            let cross = |g: &GlyphPlacement| {
+                let cell = g.cell();
+                if vertical {
+                    cell.x
+                } else {
+                    cell.y
+                }
+            };
+            assert_eq!(cross(found[0].1), cross(found[1].1), "{before}");
+            let start = CharOffset::new(before);
+            let both = ChapterRange::new(0, TextRange::new(start, CharOffset::new(before + 2)));
+            for (page, g) in found {
+                let cell = g.cell();
+                if cell.width <= 0.0 || cell.height <= 0.0 {
+                    continue;
+                }
+                let (x, y) = center(g);
+                assert_eq!(page.char_at_point(x, y), Some(both), "{before}");
+            }
+        }
+    }
 }
 
 const BODY: &str = "<p>本文の<ruby>漢字<rt>かんじ</rt></ruby>と<em>傍点</em>。</p>\
@@ -97,10 +335,12 @@ fn a_point_on_a_glyph_gives_its_character_and_the_caret_beside_it() {
                     Some(BookPosition::new(0, g.text_range().start()))
                 );
                 base += 1;
-            } else {
-                // ルビの読み、傍点の印、箇条書きの印は本文の字ではない。
-                assert_eq!(found, None, "{} vertical={vertical}", g.source_char());
+            } else if "かんじ•".contains(g.source_char()) {
+                assert!(found.is_some(), "{} vertical={vertical}", g.source_char());
                 annotations += 1;
+            } else {
+                // 箇条書きの印は本文の字ではない。
+                assert_eq!(found, None, "{} vertical={vertical}", g.source_char());
             }
         }
         assert!(base >= 10, "{base}");
@@ -272,4 +512,19 @@ fn the_two_point_lookups_choose_the_same_box_where_boxes_overlap() {
         let at = page.position_at_point(x, y).unwrap();
         assert!(at >= found.start() && at <= found.end(), "{at:?} {found:?}");
     }
+}
+
+#[test]
+fn a_reading_of_hidden_text_cannot_be_pointed_at() {
+    let page = &lay(
+        "<p>あ<span style=\"visibility:hidden\"><ruby>海<rt>うみ</rt></ruby></span>い</p>",
+        false,
+    )[0];
+    let mut seen = 0;
+    for g in glyphs(page).filter(|g| "海うみ".contains(g.source_char())) {
+        let (x, y) = center(g);
+        assert_eq!(page.char_at_point(x, y), None, "{}", g.source_char());
+        seen += 1;
+    }
+    assert_eq!(seen, 3);
 }
