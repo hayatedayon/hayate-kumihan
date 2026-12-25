@@ -1,8 +1,11 @@
 //! 整形の呼び出し（行内の要素の境や small-caps）で断片に分かれた欧文の語を、語全体で辞書に引き直し、
 //! 切れ目を断片へ配る。
 
-use super::{word_points, Glyph, Item, RunStyle, Shaper, WordSplit};
+use super::{
+    is_word_joiner, is_word_letter, word_points, Glyph, Item, RunStyle, Shaper, WordSplit,
+};
 use crate::css::Hyphens;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -33,33 +36,53 @@ struct Piece<'a> {
     at: usize,
 }
 
-fn word_glyphs(item: &Item) -> Option<&[Glyph]> {
+/// 語の一部になる項目の字形。横組みは語 1 つ（分かれた語は断片）の項目、縦組みは横倒しの欧文の
+/// 1 字ずつの項目（3 桁以上の数字は、まとめて 1 つ）。
+fn word_glyphs(item: &Item, vertical: bool) -> Option<&[Glyph]> {
     match item {
         Item::Sideways(glyphs, _) if !glyphs.is_empty() => Some(glyphs),
+        Item::Glyph(g)
+            if vertical
+                && g.rotated_in_vertical()
+                && (is_word_letter(g.ch) || is_word_joiner(g.ch)) =>
+        {
+            Some(std::slice::from_ref(g))
+        }
         _ => None,
     }
 }
 
 /// `items[i]` が、直前の項目の語の続きか。
-fn continues(items: &[Item], i: usize) -> bool {
-    word_glyphs(&items[i]).is_some()
+fn continues(items: &[Item], i: usize, vertical: bool) -> bool {
+    word_glyphs(&items[i], vertical).is_some()
         && items[i].joined()
         && i.checked_sub(1)
-            .is_some_and(|p| word_glyphs(&items[p]).is_some())
+            .is_some_and(|p| word_glyphs(&items[p], vertical).is_some())
 }
 
 /// [`super::word_joins::join_across_items`] の後で呼ぶ。`runs` は項目の番号の順。
-pub(super) fn split_joined_words(shaper: &mut Shaper, items: &mut Vec<Item>, runs: &[WordRun]) {
+pub(super) fn split_joined_words(
+    shaper: &mut Shaper,
+    items: &mut Vec<Item>,
+    runs: &[WordRun],
+    vertical: bool,
+) {
     // 断片の頭に入れる分ける位置の印（項目の番号とハイフン）。
     let mut marks: Vec<(usize, Glyph)> = Vec::new();
+    let mut hyphens = Hyphenator {
+        shaper,
+        runs,
+        vertical,
+        cache: HashMap::new(),
+    };
     let mut start = 0;
     while start < items.len() {
         let mut end = start + 1;
-        while end < items.len() && continues(items, end) {
+        while end < items.len() && continues(items, end, vertical) {
             end += 1;
         }
         if end - start > 1 {
-            split_word(shaper, items, start..end, runs, &mut marks);
+            split_word(&mut hyphens, items, start..end, &mut marks);
         }
         start = end;
     }
@@ -88,13 +111,22 @@ fn insert_marks(items: &mut Vec<Item>, marks: Vec<(usize, Glyph)>) {
     }
 }
 
+/// 1 つのブロックの中で使い回す、整形の道具とハイフンの字形（並びの番号と字の大きさごと）。
+struct Hyphenator<'a, 's> {
+    shaper: &'a mut Shaper<'s>,
+    runs: &'a [WordRun],
+    vertical: bool,
+    cache: HashMap<(usize, u32), Option<Glyph>>,
+}
+
 fn split_word(
-    shaper: &mut Shaper,
+    cx: &mut Hyphenator<'_, '_>,
     items: &mut [Item],
     word: Range<usize>,
-    runs: &[WordRun],
     marks: &mut Vec<(usize, Glyph)>,
 ) {
+    let vertical = cx.vertical;
+    let runs = cx.runs;
     let mut chars: Vec<char> = Vec::new();
     let mut pieces = Vec::with_capacity(word.len());
     for item in word.clone() {
@@ -102,7 +134,7 @@ fn split_word(
         let Some(run) = runs.get(found).filter(|r| r.items.contains(&item)) else {
             return;
         };
-        let Some(glyphs) = word_glyphs(&items[item]) else {
+        let Some(glyphs) = word_glyphs(&items[item], vertical) else {
             return;
         };
         let offsets = glyphs.iter().map(|g| g.char_offset as usize);
@@ -133,7 +165,7 @@ fn split_word(
     // 分けない。
     let marked = |i: usize| matches!(items.get(i), Some(Item::Hyphen { .. }));
     let soft = word.start.checked_sub(1).is_some_and(marked) || marked(word.end);
-    let lang_of = |p: &Piece<'_>| p.run.style.shape.word_lang.or(shaper.word_lang());
+    let lang_of = |p: &Piece<'_>| p.run.style.shape.word_lang.or(cx.shaper.word_lang());
     let points = match pieces.first() {
         Some(head)
             if !soft
@@ -154,7 +186,7 @@ fn split_word(
     for point in points {
         let k = pieces.partition_point(|p| p.at <= point).saturating_sub(1);
         let piece = &pieces[k];
-        let Some(glyphs) = word_glyphs(&items[piece.item]) else {
+        let Some(glyphs) = word_glyphs(&items[piece.item], vertical) else {
             continue;
         };
         let from = glyphs.iter().map(|g| g.char_offset).min().unwrap_or(0);
@@ -169,7 +201,7 @@ fn split_word(
     for (k, piece) in pieces.iter().enumerate() {
         let points = std::mem::take(&mut own[k]);
         let hyphen = (!points.is_empty())
-            .then(|| hyphen_of(shaper, items, piece))
+            .then(|| hyphen_of(cx, items, piece))
             .flatten();
         if let Item::Sideways(_, split) = &mut items[piece.item] {
             *split = hyphen.map(|hyphen| {
@@ -182,8 +214,10 @@ fn split_word(
     }
     for k in heads {
         // 行の末尾になる前の断片の書式で描く。
-        if let Some(mut hyphen) = hyphen_of(shaper, items, &pieces[k - 1]) {
-            if let Some(next) = word_glyphs(&items[pieces[k].item]).and_then(<[Glyph]>::first) {
+        if let Some(mut hyphen) = hyphen_of(cx, items, &pieces[k - 1]) {
+            if let Some(next) =
+                word_glyphs(&items[pieces[k].item], vertical).and_then(<[Glyph]>::first)
+            {
                 hyphen.char_offset = next.char_offset;
                 marks.push((pieces[k].item, hyphen));
             }
@@ -191,15 +225,26 @@ fn split_word(
     }
 }
 
-fn hyphen_of(shaper: &mut Shaper, items: &[Item], piece: &Piece<'_>) -> Option<Glyph> {
-    let size = word_glyphs(&items[piece.item])?.last()?.font_size;
-    let style = &piece.run.style;
-    let text = style.shape.hyphenate_character.as_deref().unwrap_or("-");
-    let mut hyphen = shaper
-        .shape(text, size, false, style, 0)
-        .into_iter()
-        .next()?;
-    hyphen.annotation = true;
-    hyphen.char_len = 0;
-    Some(hyphen)
+fn hyphen_of(cx: &mut Hyphenator<'_, '_>, items: &[Item], piece: &Piece<'_>) -> Option<Glyph> {
+    let size = word_glyphs(&items[piece.item], cx.vertical)?
+        .last()?
+        .font_size;
+    let run = cx.runs.partition_point(|r| r.items.end <= piece.item);
+    let (shaper, vertical) = (&mut *cx.shaper, cx.vertical);
+    cx.cache
+        .entry((run, size.to_bits()))
+        .or_insert_with(|| {
+            let style = &piece.run.style;
+            let text = style.shape.hyphenate_character.as_deref().unwrap_or("-");
+            let mut hyphen = shaper
+                .shape(text, size, false, style, 0)
+                .into_iter()
+                .next()?;
+            hyphen.annotation = true;
+            hyphen.char_len = 0;
+            // 横倒しの語に付くハイフンは、語に合わせて倒す。
+            hyphen.turned |= vertical;
+            Some(hyphen)
+        })
+        .clone()
 }

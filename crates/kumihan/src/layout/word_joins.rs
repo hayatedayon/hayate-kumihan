@@ -132,9 +132,9 @@ fn join_chain(chain: &mut [Item], vertical: bool) {
         if b.joined || a.wrap == WordWrap::BreakAll || b.wrap == WordWrap::BreakAll {
             continue;
         }
-        // 欧文の語。縦書きの欧文は 1 字ずつ組み、要素が無くても字の間で折れるので、横書きだけ。
+        // 欧文の語。縦書きでは、横倒しにする字の並びを語にする（立てる字は 1 字ずつ折れる）。
         let word = |c: char| is_word_letter(c) || is_word_joiner(c);
-        let latin = !vertical
+        let latin = (!vertical || (a.rotated_in_vertical() && b.rotated_in_vertical()))
             && word(a.ch)
             && word(b.ch)
             // 引用符どうしは字ごと。改行できない空白の前後では、要素が無くても折れない。

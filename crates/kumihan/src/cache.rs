@@ -562,6 +562,7 @@ impl PaginationCache {
     /// formula began to carry the offsets of the characters they come from, which moves the
     /// ranges of pages that hold formulas,
     /// when Latin words began to be split with the bundled dictionary of American English,
+    /// when Latin words in vertical text stopped being cut between letters,
     /// and when the fonts of a book entered the book key.
     pub const FORMAT: u32 = 13;
 

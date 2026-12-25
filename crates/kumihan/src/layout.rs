@@ -1987,7 +1987,16 @@ fn push_vertical_text(
             let mut glyphs = shaper.shape(text, size, false, style, base_offset);
             word_joins::mark_spaced_words(&mut glyphs, text, base_offset);
             let keep = shaper.keep_blanks;
-            for g in glyphs {
+            let mut breaks = vertical_soft_breaks(shaper, text, base_offset, &glyphs, size, style)
+                .into_iter()
+                .peekable();
+            for (i, g) in glyphs.into_iter().enumerate() {
+                if let Some((_, hyphen)) = breaks.next_if(|(at, _)| *at == i) {
+                    items.push(Item::Hyphen {
+                        glyph: hyphen,
+                        active: false,
+                    });
+                }
                 match g.ch {
                     ' ' | '\u{3000}' if keep => items.push(blank_glyph(g, size)),
                     ' ' => items.push(Item::Space(size * 0.3)),
@@ -2049,7 +2058,17 @@ fn push_vertical_text(
                 }
                 word_joins::mark_spaced_words(&mut glyphs, run, run_offset);
                 let keep = shaper.keep_blanks;
-                for g in glyphs {
+                let mut breaks =
+                    vertical_soft_breaks(shaper, run, run_offset, &glyphs, size, style)
+                        .into_iter()
+                        .peekable();
+                for (i, g) in glyphs.into_iter().enumerate() {
+                    if let Some((_, hyphen)) = breaks.next_if(|(at, _)| *at == i) {
+                        items.push(Item::Hyphen {
+                            glyph: hyphen,
+                            active: false,
+                        });
+                    }
                     match g.ch {
                         ' ' | '\u{3000}' if keep => items.push(blank_glyph(g, size)),
                         // Keep blanks as space: ASCII space is narrow,
@@ -2220,6 +2239,56 @@ fn positioned_chars(
     shaper::VERTICAL_MARK_WORK.with(|w| w.set(w.get() + into.len() - start));
     #[cfg(not(test))]
     let _ = start;
+}
+
+/// 縦組みの横倒しの語の中の、ソフトハイフンの所（`glyphs` の番号と、その字形の前に置くハイフン）を
+/// 番号の小さい順に返す。辞書の切れ目は、語がそろった後で [`word_runs::split_joined_words`] が入れる。
+fn vertical_soft_breaks(
+    shaper: &mut Shaper,
+    text: &str,
+    base_offset: usize,
+    glyphs: &[Glyph],
+    size: f32,
+    style: &RunStyle,
+) -> Vec<(usize, Glyph)> {
+    let mut breaks = Vec::new();
+    if style.shape.hyphens == Hyphens::None || style.shape.break_all || !text.contains('\u{ad}') {
+        return breaks;
+    }
+    let letter =
+        |g: &Glyph| g.rotated_in_vertical() && (is_word_letter(g.ch) || is_word_joiner(g.ch));
+    let mut hyphen: Option<Glyph> = None;
+    // 字の番号から、その字の最初の字形の番号を引く。右から左の字が混ざると、字形は字の順に
+    // 並ばない。
+    let mut heads: HashMap<usize, usize> = HashMap::with_capacity(glyphs.len());
+    for (i, g) in glyphs.iter().enumerate() {
+        heads.entry(g.char_offset as usize).or_insert(i);
+    }
+    for (at, _) in text.chars().enumerate().filter(|&(_, c)| c == '\u{ad}') {
+        // ソフトハイフンの次の字の字形。
+        let next = base_offset + at + 1;
+        let Some(i) = heads
+            .get(&next)
+            .copied()
+            .filter(|&i| i > 0 && letter(&glyphs[i - 1]) && letter(&glyphs[i]))
+        else {
+            continue;
+        };
+        if hyphen.is_none() {
+            let text = style.shape.hyphenate_character.as_deref().unwrap_or("-");
+            hyphen = shaper.shape(text, size, false, style, 0).into_iter().next();
+        }
+        if let Some(mut glyph) = hyphen.clone() {
+            glyph.annotation = true;
+            glyph.char_len = 0;
+            glyph.char_offset = glyphs[i].char_offset;
+            // 横倒しの語に付くハイフンは、語に合わせて倒す。
+            glyph.turned = true;
+            breaks.push((i, glyph));
+        }
+    }
+    breaks.sort_by_key(|b| b.0);
+    breaks
 }
 
 #[cfg(test)]
@@ -7617,9 +7686,7 @@ fn chapter_segments(
                 }
             }
             word_joins::join_across_items(items, vertical);
-            if !vertical {
-                word_runs::split_joined_words(shaper, items, runs);
-            }
+            word_runs::split_joined_words(shaper, items, runs, vertical);
             runs.clear();
             settle_ranges(items);
             settle_ruby_hang(items);
@@ -11400,9 +11467,23 @@ fn place_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: 
                 )));
             }
             Item::Indent(px) | Item::Space(px) => y += px,
-            // Hyphen points only exist in horizontal text.
-            Item::Hyphen { .. } | Item::AlignChange(..) | Item::Break(_) | Item::CellEnd { .. } => {
+            Item::Hyphen { glyph, active } => {
+                if *active {
+                    ink.push(
+                        page,
+                        placement(
+                            glyph,
+                            x_center - glyph.font_size / 2.0,
+                            y,
+                            glyph.font_size,
+                            glyph.advance,
+                            glyph.rotated_in_vertical(),
+                        ),
+                    );
+                    y += glyph.advance;
+                }
             }
+            Item::AlignChange(..) | Item::Break(_) | Item::CellEnd { .. } => {}
         }
     }
     links.flush(page);
