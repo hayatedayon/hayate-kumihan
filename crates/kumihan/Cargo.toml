@@ -20,13 +20,13 @@ all-features = true
 [features]
 # 開ける形式と機能を、feature で選ぶ。名前が形式なら、その形式の解析器がビルドに入る。
 # 無効な形式も `Format` の変種と関数は残り、開こうとすると `ErrorKind::Unsupported` を
-# 返す（公開の API は feature で変わらない）。
+# 返す。公開の型・関数・欄は feature で変わらない。`serde` はトレイトの実装だけを足す。
 # 既定は、EPUB・コミック（CBZ・CBT）・青空文庫と、SVG・正規表現の検索。
 default = ["epub", "aozora", "comic", "svg", "regex"]
 # 全部。
 full = [
     "epub", "comic", "cb7", "aozora", "pdf", "mobi", "kfx", "fb2", "documents", "web",
-    "markup", "svg", "regex",
+    "markup", "svg", "regex", "serde",
 ]
 # EPUB 2・3。
 epub = ["dep:zip", "dep:quick-xml"]
@@ -52,6 +52,8 @@ markup = []
 svg = ["dep:resvg", "dep:simplecss"]
 # 検索の正規表現。
 regex = ["dep:regex"]
+# 設定と位置の型に、serde の `Serialize`・`Deserialize` を足す。
+serde = ["dep:serde"]
 
 [dependencies]
 # ZIP を読む形式（EPUB・コミック・青空文庫・KFX・FB2・文書・Web）と、XML を読む形式の
@@ -89,6 +91,8 @@ memmap2 = "0.9"
 # PDF object layer (MIT). Text/image extraction is our own code
 # on top; lopdf handles xref streams and object streams.
 lopdf = { version = "0.48", default-features = false, optional = true }
+# 設定と位置の書き出し（MIT or Apache-2.0）。
+serde = { version = "1", features = ["derive"], optional = true }
 # 7z archive reading for CB7 comics (Apache-2.0, pure Rust).
 # No zstd/bzip2 features: those pull in C libraries, and CB7
 # archives in practice use LZMA/LZMA2/Copy.

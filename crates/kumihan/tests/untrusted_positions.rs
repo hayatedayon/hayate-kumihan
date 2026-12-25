@@ -1,0 +1,70 @@
+//! 位置や範囲は、保存した物を読み戻して作ることがある。どんな値を渡しても、
+//! 位置や範囲を受け取る公開の口が panic しないことを確かめる。
+#![cfg(feature = "epub")]
+mod common;
+
+use common::*;
+use hayate_kumihan::contents::{toc_entry_at, toc_entry_index_at, toc_path_at};
+use hayate_kumihan::media_overlay::overlay_time_for_offset;
+use hayate_kumihan::reading::{
+    bookmark_heading, dictionary_context, page_excerpt, reading_progress,
+};
+use hayate_kumihan::{
+    BookPosition, BookRange, ChapterRange, CharOffset, Color, Highlight, TextRange,
+};
+
+const EXTREMES: [usize; 5] = [0, 1, 4, usize::MAX - 1, usize::MAX];
+
+#[test]
+fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
+    let epub = single_chapter_epub("t", "", "<h1>見出し</h1><p>本文の文章です。</p>");
+    let (book, mut pages, errors, _) =
+        open_and_layout("untrusted-pos", "epub", &epub, &small_settings());
+    let book = book.unwrap();
+    assert!(!pages.is_empty(), "{errors:?}");
+    let chapter_cfi = book.chapter_cfi(0).unwrap();
+
+    for chapter in EXTREMES {
+        for offset in EXTREMES {
+            let at = BookPosition::new(chapter, CharOffset::new(offset));
+            let _ = at.page_in(&pages);
+            let _ = toc_entry_index_at(&book, at);
+            let _ = toc_entry_at(&book, at);
+            let _ = toc_path_at(&book, at);
+            let _ = overlay_time_for_offset(&book, at);
+            let _ = page_excerpt(&book, at);
+            let _ = bookmark_heading(&book, at);
+            let _ = reading_progress(&book, at, Some(&pages));
+            let _ = hayate_kumihan::assist::dictionary_lookup(&book, at, offset);
+            let _ = book.cfi_for_position(at);
+            let _ = chapter_cfi.cfi_for(CharOffset::new(offset));
+            let _ = chapter_cfi.cfi_with_text(CharOffset::new(offset), offset);
+
+            for other in EXTREMES {
+                let range = TextRange::new(CharOffset::new(offset), CharOffset::new(other));
+                let in_chapter = ChapterRange::new(chapter, range);
+                let _ = in_chapter.contains(at);
+                let _ = in_chapter.intersects(in_chapter);
+                let _ = in_chapter.len();
+                let _ = book.text_range(chapter, range);
+                let _ = book.cfi_for_chapter_range(in_chapter);
+                let _ = chapter_cfi.cfi_for_range(range);
+                let _ = dictionary_context(&book, chapter, range, other);
+
+                let across = BookRange::new(at, BookPosition::new(other, CharOffset::new(offset)));
+                let _ = across.chapter_ranges(&book);
+                let _ = book.cfi_for_range(across);
+
+                for page in &mut pages {
+                    let _ = page.rects_for_range(range);
+                    let _ = page.highlight_rects(range, Color::rgba(255, 0, 0, 80));
+                    page.apply_highlights(&[Highlight::new(
+                        chapter,
+                        range,
+                        Color::rgba(255, 0, 0, 80),
+                    )]);
+                }
+            }
+        }
+    }
+}

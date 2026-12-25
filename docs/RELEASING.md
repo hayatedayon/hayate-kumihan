@@ -19,6 +19,7 @@ hayate-kumihan はライブラリなので、配布するのはタグと GitHub 
 Hayate Reader が保存した記録は、この文字位置の数え方の上に Reader の `TextPositionMap` を載せて作られています。
 `NonLinear::InFlow` の章とページの数え方（Hayate Reader が保存する進み具合は、`linear="no"` の章も数えた値）も、保存した記録の意味になる計算に含めます。
 変えるときは、Y を上げ、前の版で保存した記録を移す手段を用意し、その記録と移したあとの記録の組を、移しの見本として足します。
+書き出しの形の見本（`crates/kumihan/tests/serde-golden/<版>/`）は、公開した版のフォルダーを書き換えず、形を変えるときは新しい版のフォルダーを足します。
 移す方法は、リリースノートと文書に書きます。
 青空文庫の変換は、凍結した見本（`tests/aozora-reader/reader-output.json`）と 1 バイトずつ同じにします。
 CFI の約束の範囲は、EPUB と青空文庫だけです。

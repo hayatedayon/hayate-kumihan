@@ -1,0 +1,37 @@
+{
+  "format": 1,
+  "page_width": 700.0,
+  "page_height": 900.0,
+  "margin": 10.0,
+  "margin_top": 1.0,
+  "margin_right": 2.0,
+  "margin_bottom": 3.0,
+  "margin_left": 4.0,
+  "first_page_side": "left",
+  "max_line_length": 300.0,
+  "font_size": 18.0,
+  "font_family": "Serif A, serif",
+  "override_css_font_family": true,
+  "latin_font_family": "Latin B",
+  "generic_families": {
+    "sans-serif": [
+      "Sans C"
+    ],
+    "monospace": [
+      "Mono D"
+    ]
+  },
+  "line_pitch": 30.0,
+  "ruby_scale": 0.4,
+  "ruby_visible": false,
+  "letter_spacing": 1.5,
+  "writing_mode": "vertical",
+  "text_color": "#010203ff",
+  "background_color": "#04050607",
+  "override_css_color": true,
+  "non_linear": "in-flow",
+  "color_scheme": "dark",
+  "user_css": "p { margin: 0 }",
+  "default_language": "ko",
+  "hyphenation": "follow-css"
+}

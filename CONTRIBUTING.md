@@ -73,7 +73,7 @@ cargo +1.96 test --workspace --locked
 cargo +1.96 test -p hayate-kumihan --locked
 cargo +1.96 test -p hayate-kumihan --all-features --locked
 cargo +1.96 test -p hayate-kumihan --no-default-features --locked
-for feature in epub comic cb7 aozora pdf mobi kfx fb2 documents web markup svg regex; do
+for feature in epub comic cb7 aozora pdf mobi kfx fb2 documents web markup svg regex serde; do
   cargo +1.96 check -p hayate-kumihan --no-default-features --features "$feature" --locked
 done
 tools/public-api.sh --check

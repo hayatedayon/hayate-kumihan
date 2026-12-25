@@ -87,6 +87,7 @@ impl fmt::Debug for Page {
     clippy::exhaustive_structs,
     reason = "a rectangle is always x, y, width and height"
 )]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Rect {
     /// Left edge.
     pub x: f32,

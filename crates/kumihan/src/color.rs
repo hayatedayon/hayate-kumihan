@@ -65,6 +65,39 @@ impl From<Color> for [u8; 4] {
     }
 }
 
+/// `"#rrggbbaa"`. Reading also takes `"#rrggbb"`, which is opaque.
+#[cfg(feature = "serde")]
+impl serde::Serialize for Color {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self { r, g, b, a } = *self;
+        serializer.collect_str(&format_args!("#{r:02x}{g:02x}{b:02x}{a:02x}"))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for Color {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let digits = text.strip_prefix('#').filter(|digits| {
+            matches!(digits.len(), 6 | 8) && digits.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+        let value = digits.and_then(|digits| {
+            u32::from_str_radix(digits, 16)
+                .ok()
+                .map(|value| match digits.len() {
+                    6 => (value << 8) | 0xff,
+                    _ => value,
+                })
+        });
+        match value {
+            Some(value) => Ok(Self::from(value.to_be_bytes())),
+            None => Err(serde::de::Error::custom(
+                "a colour is written \"#rrggbb\" or \"#rrggbbaa\"",
+            )),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
