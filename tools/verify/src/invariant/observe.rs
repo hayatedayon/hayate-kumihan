@@ -227,10 +227,11 @@ fn observe_book(source: &Source, queries: &[String]) -> Result<Observation, Stri
     for query in &queries {
         let hits =
             search_book(&book, query, &Default::default()).map_err(|e| format!("検索: {e:?}"))?;
+        // 前後の文は字数で切るので、空白の数が変わると端がずれる。当たった章の並びだけを比べる。
         search_loose.push(format!(
             "{query}: {:?}",
             hits.iter()
-                .map(|h| (h.position().chapter_index, fold_space(&h.snippet)))
+                .map(|h| h.position().chapter_index)
                 .collect::<Vec<_>>()
         ));
         search.push(format!("{query}: {hits:?}"));

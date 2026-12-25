@@ -654,7 +654,8 @@ fn write_glyph<W: Write>(bw: &mut BinWriter<W>, g: &GlyphPlacement) {
     bw.u32(g.flags().bits());
     bw.u16(g.glyph_id());
     bw.u16(g.weight().0);
-    bw.u16((range.end().get() - range.start().get()) as u16);
+    // 字の数も位置の差。空白をたたんだ字形は、ソースの空白の数だけ長くなる。
+    bw.u16(position(range.end().get() - range.start().get()) as u16);
     bw.bool(g.orientation() == GlyphOrientation::Sideways);
     bw.bool(g.role() == GlyphRole::Annotation);
 }
