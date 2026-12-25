@@ -162,18 +162,120 @@ fn sharp_corners_of_different_colors_are_mitred() {
     assert_eq!(sides.len(), 2, "{sides:?}");
 }
 
-/// 不透明な辺の直線は四角のままで、色の違う角にだけ三角を重ねる。
+/// 不透明な辺の直線は四角のままで、色の違う角だけを 2 つの片で塗る。
 #[test]
-fn opaque_corners_of_different_colors_are_triangles_over_plain_sides() {
+fn opaque_corners_of_different_colors_are_two_pieces() {
     let css = "div { border: 8px solid; border-color: red blue green black }";
     let parts = rects(css, "<div><p>ab</p></div>");
     let clipped = |r: &&RectPlacement| r.effects().clip.is_some();
     assert_eq!(parts.iter().filter(|r| !clipped(r)).count(), 4, "{parts:?}");
-    let triangles: Vec<_> = parts.iter().filter(clipped).collect();
-    assert_eq!(triangles.len(), 4);
-    for triangle in triangles {
-        assert_eq!(corners(triangle).len(), 3);
-        assert_eq!((triangle.rect().width, triangle.rect().height), (8.0, 8.0));
+    let pieces: Vec<_> = parts.iter().filter(clipped).collect();
+    assert_eq!(pieces.len(), 8);
+    for piece in pieces {
+        let rect = piece.rect();
+        assert_eq!(rect.width.min(rect.height), 8.0);
+        assert_eq!(rect.width.max(rect.height), 9.0);
+    }
+}
+
+/// 短い辺の破線と点線も、両端の線と切れ目になる。
+#[test]
+fn short_dashed_sides_keep_a_break() {
+    for style in ["dashed", "dotted"] {
+        let css = format!("div {{ border: 9px {style}; width: 200px; height: 24px }}");
+        let parts = rects(&css, "<div>.</div>");
+        let edge = parts.iter().map(|p| p.rect().x).fold(f32::MAX, f32::min);
+        // 左の辺の片は、左端にある幅 9px の片。
+        let left: Vec<_> = parts
+            .iter()
+            .map(RectPlacement::rect)
+            .filter(|r| r.x == edge && r.width == 9.0)
+            .collect();
+        assert!(left.len() >= 2, "{style}: {parts:?}");
+    }
+}
+
+/// 左右の辺が上下の線の区切りより太くても、角の四角は欠けない。
+#[test]
+fn a_wide_dashed_side_leaves_no_notch_at_a_thin_dashed_edge() {
+    for thin in [1.0, 2.0] {
+        let css = format!(
+            "div {{ border-style: dashed; border-width: {thin}px 9px; width: 90px; height: 24px }}"
+        );
+        let parts = rects(&css, "<div>.</div>");
+        let rects: Vec<_> = parts.iter().map(RectPlacement::rect).collect();
+        let left = rects.iter().map(|r| r.x).fold(f32::MAX, f32::min);
+        let right = rects.iter().map(|r| r.x + r.width).fold(f32::MIN, f32::max);
+        // 上と下の辺の両端の区切りは、左右の辺の幅まで届く。
+        let horizontal: Vec<_> = rects.iter().filter(|r| r.height == thin).collect();
+        for y in horizontal.iter().map(|r| r.y) {
+            let covers = |from: f32, to: f32| {
+                horizontal
+                    .iter()
+                    .any(|r| r.y == y && r.x <= from + 0.01 && r.x + r.width >= to - 0.01)
+            };
+            assert!(covers(left, left + 9.0), "{thin}: {parts:?}");
+            assert!(covers(right - 9.0, right), "{thin}: {parts:?}");
+        }
+    }
+}
+
+/// 上下が破線で左右が実線のとき、角の四角は左右の辺だけが塗る。
+#[test]
+fn dashed_edges_leave_the_corners_to_wider_solid_sides() {
+    let css =
+        "div { border-style: dashed solid; border-width: 2px 9px; width: 90px; height: 24px }";
+    let parts = rects(css, "<div>.</div>");
+    let rects: Vec<_> = parts.iter().map(RectPlacement::rect).collect();
+    let left = rects.iter().map(|r| r.x).fold(f32::MAX, f32::min);
+    let right = rects.iter().map(|r| r.x + r.width).fold(f32::MIN, f32::max);
+    let top = rects.iter().map(|r| r.y).fold(f32::MAX, f32::min);
+    let bottom = rects
+        .iter()
+        .map(|r| r.y + r.height)
+        .fold(f32::MIN, f32::max);
+    for x in [left, right - 9.0] {
+        assert!(
+            rects
+                .iter()
+                .any(|r| r.x == x && r.width == 9.0 && r.y == top && r.y + r.height == bottom),
+            "{parts:?}"
+        );
+    }
+    for r in rects.iter().filter(|r| r.height == 2.0) {
+        assert!(
+            r.x >= left + 9.0 - 0.01 && r.x + r.width <= right - 9.0 + 0.01,
+            "{parts:?}"
+        );
+    }
+}
+
+/// 論理の名前の幅・種類・色は、書字の向きの辺に当たる。
+#[test]
+fn logical_border_longhands_reach_their_sides() {
+    let css = "div { border-inline-start-width: 8px; border-inline-start-style: solid; \
+               border-inline-start-color: red }";
+    let parts = rects(css, "<div><p>ab</p></div>");
+    assert_eq!(parts.len(), 1, "{parts:?}");
+    assert_eq!(parts[0].rect().width, 8.0);
+}
+
+/// 段落と表のセルの枠の半透明の線は、角を 1 回だけ塗る。二重線は外と内の 2 本の輪になる。
+#[test]
+fn flat_borders_paint_the_corners_once() {
+    let table = "<table><tr><td>a</td></tr></table>";
+    for border in ["6px solid", "6px double", "6px dashed", "6px groove"] {
+        let css = format!("td {{ border: {border} rgba(0,0,0,.5) }}");
+        let found = rects(&css, table);
+        assert!(!found.is_empty(), "{css}");
+        for (i, a) in found.iter().enumerate() {
+            for b in &found[i + 1..] {
+                let (a, b) = (a.rect(), b.rect());
+                let w = (a.x + a.width).min(b.x + b.width) - a.x.max(b.x);
+                let h = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
+                assert!(w <= 0.5 || h <= 0.5, "{css}: {a:?} {b:?}");
+            }
+        }
     }
 }
 

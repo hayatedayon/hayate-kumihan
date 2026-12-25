@@ -36,6 +36,9 @@ pub(super) enum Piece {
     Rect((f32, f32, f32, f32)),
     /// 塗る多角形。
     Polygon(Vec<Point>),
+    /// 四角（x、y、幅、高さ）を塗り、多角形で切り抜く。多角形は四角の外へ出てよい（外へ出た
+    /// 辺は四角の縁だけでぼかされる）。
+    Clipped((f32, f32, f32, f32), Vec<Point>),
     /// 塗る丸い点（外接する正方形の x、y、直径）。
     Dot((f32, f32, f32)),
 }
@@ -102,6 +105,8 @@ fn is_dashed(style: LineStyle) -> bool {
 /// `len` の道のりに置く、破線・点線の区切り（始まりと終わり）。端数の片が出ないように、
 /// 間隔を伸び縮みさせる。`closed` は道のりが輪で、終わりが始めにつながる。そうでなければ
 /// 両端は区切りで終わる。区切りの数は 4096 までで、超える長さでは間隔だけが広がる。
+/// 区切りが 1 つしか入らない短い道のりは、実線に見えないように区切りを縮めて切れ目を入れる。
+/// 1px の切れ目も取れないときだけ全部を塗る。
 pub(super) fn dash_spans(len: f32, width: f32, style: LineStyle, closed: bool) -> Vec<(f32, f32)> {
     // 区切りの数の上限。
     const MAX: usize = 4096;
@@ -132,8 +137,7 @@ pub(super) fn dash_spans(len: f32, width: f32, style: LineStyle, closed: bool) -
         n -= 1;
     }
     if n == 1 {
-        let end = if closed { dash.min(len) } else { len };
-        return vec![(0.0, end)];
+        return short_spans(len, dash, gap, style, closed);
     }
     let step = dash + gap_of(n);
     (0..n)
@@ -142,6 +146,32 @@ pub(super) fn dash_spans(len: f32, width: f32, style: LineStyle, closed: bool) -
             (from, (from + dash).min(len))
         })
         .collect()
+}
+
+/// 指定の区切りと間隔では区切りが 1 つになる道のり。指定の比で縮め、間隔は 1px 以上にする。
+/// 開いた道のりは両端の 2 つ、輪は 1 つと切れ目。点線は点の大きさを変えない。
+fn short_spans(len: f32, dash: f32, gap: f32, style: LineStyle, closed: bool) -> Vec<(f32, f32)> {
+    let whole = vec![(0.0, len)];
+    let dotted = style == LineStyle::Dotted;
+    if closed {
+        let space = (len * gap / (dash + gap)).max(1.0);
+        let dash = if dotted { dash } else { dash.min(len - space) };
+        return if dash >= 1.0 && len - dash >= 1.0 {
+            vec![(0.0, dash)]
+        } else {
+            whole
+        };
+    }
+    let dash = if dotted {
+        dash
+    } else {
+        (len - (len * gap / (dash * 2.0 + gap)).max(1.0)) / 2.0
+    };
+    if dash >= 1.0 && len - dash * 2.0 >= 1.0 {
+        vec![(0.0, dash), (len - dash, len)]
+    } else {
+        whole
+    }
 }
 
 impl Ring {
@@ -161,10 +191,8 @@ impl Ring {
             let other = if side == c { (c + 3) % 4 } else { c };
             if radii[c] > 0.0 {
                 radii[c].max(widths[other])
-            } else if side % 2 == 1
-                && self.sides[side].is_some_and(|(style, _)| style == LineStyle::Dashed)
-            {
-                // 直角の角の四角は上と下の辺が持つ（破線の角を二重に塗らない）。
+            } else if self.yields(side, other) {
+                // 角の四角を持つ辺だけが塗る（破線と点線の角を二重に塗らない）。
                 widths[other]
             } else {
                 0.0
@@ -176,6 +204,7 @@ impl Ring {
         if let Some(one) = self.translucent_ring(&sides, radii, widths) {
             return vec![one];
         }
+        let overlaid = self.overlaid(&sides, radii);
         let mut out = Vec::new();
         for side in 0..4 {
             let Some((style, colors)) = sides[side] else {
@@ -187,7 +216,16 @@ impl Ring {
             }
             // この辺の始めの角と終わりの角（時計回り）。
             let (first, last) = (side, (side + 1) % 4);
-            let (from, to) = (cut(side, first), cut(side, last));
+            let (mut from, mut to) = (cut(side, first), cut(side, last));
+            if overlaid {
+                // 色の違う角は、角の四角を 2 つの片で塗る。
+                if let Some(w) = Self::mitre_width(&sides, widths, side, first) {
+                    from = w;
+                }
+                if let Some(w) = Self::mitre_width(&sides, widths, side, last) {
+                    to = w;
+                }
+            }
             // 上と下は左から、右と左は上から測る。
             let (near, far) = if side < 2 { (from, to) } else { (to, from) };
             let rect = match side {
@@ -209,8 +247,8 @@ impl Ring {
                 ));
             }
         }
-        if self.overlaid(&sides, radii) {
-            self.miter_overlays(&sides, widths, &mut out);
+        if overlaid {
+            self.mitre_corners(&sides, widths, &mut out);
         }
         for (c, &radius) in radii.iter().enumerate() {
             if radius <= 0.0 {
@@ -313,32 +351,85 @@ impl Ring {
             })
     }
 
-    /// [`Ring::overlaid`] の枠の色の違う角。角の四角は後に引く辺の色なので、もう一方の辺の半分を
-    /// 三角で重ねる。
-    fn miter_overlays(&self, sides: &Sides, widths: [f32; 4], out: &mut Vec<(Piece, [u8; 4])>) {
-        // 左上・右上・右下・左下の角で、下になる辺。
-        for (c, under) in [0, 0, 1, 2].into_iter().enumerate() {
-            let other = if under == c { (c + 3) % 4 } else { c };
-            let (Some((_, [color, _])), Some((_, [top, _]))) = (sides[under], sides[other]) else {
-                continue;
+    /// [`Ring::overlaid`] の枠の辺 `side` の角 `c` が、色の違う角なら、隣の辺の幅。辺の
+    /// まっすぐな部分はその長さだけ角から離れる。
+    fn mitre_width(sides: &Sides, widths: [f32; 4], side: usize, c: usize) -> Option<f32> {
+        let other = if side == c { (c + 3) % 4 } else { c };
+        let (Some((_, [color, _])), Some((_, [next, _]))) = (sides[side], sides[other]) else {
+            return None;
+        };
+        (color != next && widths[side] > 0.0 && widths[other] > 0.0).then_some(widths[other])
+    }
+
+    /// [`Ring::overlaid`] の枠の色の違う角を、上か下の辺の片と、その上に重ねる左か右の辺の
+    /// 片で塗る。下の片は境の先まで塗り、下地が透けないようにする。
+    fn mitre_corners(&self, sides: &Sides, widths: [f32; 4], out: &mut Vec<(Piece, [u8; 4])>) {
+        for c in 0..4 {
+            let (before, after) = ((c + 3) % 4, c);
+            let (h, v) = if before % 2 == 0 {
+                (before, after)
+            } else {
+                (after, before)
             };
-            if color == top || widths[under] <= 0.0 || widths[other] <= 0.0 {
+            if Self::mitre_width(sides, widths, h, c).is_none() {
                 continue;
             }
-            let (outer, inner) = self.corner_rung(c, widths);
-            let third = if under % 2 == 0 {
-                (inner.0, outer.1)
-            } else {
-                (outer.0, inner.1)
+            let (Some((_, [flat, _])), Some((_, [upright, _]))) = (sides[h], sides[v]) else {
+                continue;
             };
-            out.push((Piece::Polygon(vec![outer, third, inner]), color));
+            let ((ox, oy), (ix, iy)) = self.corner_rung(c, widths);
+            let (sx, sy) = ((ix - ox).signum(), (iy - oy).signum());
+            // 角の四角と、そこから自分の辺の側へ 1 だけ伸ばした四角。
+            let span = |a: f32, b: f32| (a.min(b), (a - b).abs());
+            let (x, w) = span(ox, ix + sx);
+            let (y, height) = span(oy, iy);
+            // 境の線の上で、角の外へ出た点。
+            let far = (ox - (ix - ox) * 0.5, oy - (iy - oy) * 0.5);
+            let over = (iy - oy).abs().min(0.75) * sy;
+            out.push((
+                Piece::Clipped(
+                    (x, y, w, height),
+                    vec![
+                        (far.0, far.1 + over),
+                        (ix + 2.0 * sx, far.1 + over),
+                        (ix + 2.0 * sx, iy + over),
+                        (ix, iy + over),
+                    ],
+                ),
+                flat,
+            ));
+            let (x, w) = span(ox, ix);
+            let (y, height) = span(oy, iy + sy);
+            out.push((
+                Piece::Clipped(
+                    (x, y, w, height),
+                    vec![far, (far.0, iy + 2.0 * sy), (ix, iy + 2.0 * sy), (ix, iy)],
+                ),
+                upright,
+            ));
         }
     }
 
-    /// 上か下の辺 `side` の端で、隣の左か右の辺 `other` が破線か。破線の縦の辺は角の四角の
-    /// 外から始まるので、角の四角は上と下の辺が端まで引く。
-    fn holds_corner(sides: &Sides, side: usize, other: usize) -> bool {
-        side % 2 == 0 && sides[other].is_some_and(|(style, _)| style == LineStyle::Dashed)
+    /// 辺 `side` が、直角の角の四角を隣の辺 `other` に譲るか。破線と点線は、区切りの無い辺に
+    /// 譲る。破線と点線どうしは、左か右の辺が上か下の辺に譲る (同じ幅の点線どうしは、角の点が
+    /// 同じ位置になるので 1 つを共に使う)。
+    fn yields(&self, side: usize, other: usize) -> bool {
+        let style = |s: usize| self.sides[s].map(|(style, _)| style);
+        let (Some(own), Some(near)) = (style(side), style(other)) else {
+            return false;
+        };
+        self.widths[other] > 0.0
+            && is_dashed(own)
+            && (!is_dashed(near)
+                || side % 2 == 1
+                    && (own == LineStyle::Dashed
+                        || near != LineStyle::Dotted
+                        || self.widths[side] != self.widths[other]))
+    }
+
+    /// 辺 `side` の端で、隣の辺 `other` が角を譲る。そのときは 45 度に分けず、端まで引く。
+    fn holds_corner(&self, side: usize, other: usize) -> bool {
+        self.yields(other, side)
     }
 
     /// 直角の角で、隣の辺と 45 度に分ける必要があるか。隣と色か種類が違うとき、2 本の帯を持つ
@@ -356,7 +447,7 @@ impl Ring {
             .any(|(c, other)| {
                 radii[c] <= 0.0
                     && widths[other] > 0.0
-                    && !Self::holds_corner(sides, side, other)
+                    && !self.holds_corner(side, other)
                     && (sides[other] != sides[side] || is_two_band(style) || colors[0][3] < 255)
             })
     }
@@ -428,10 +519,7 @@ impl Ring {
                 let (c0, c1) = (side, (side + 1) % 4);
                 let end = |c: usize| {
                     let other = if side == c { (c + 3) % 4 } else { c };
-                    if radii[c] <= 0.0
-                        && !is_dashed(style)
-                        && !Self::holds_corner(sides_of, side, other)
-                    {
+                    if radii[c] <= 0.0 && !is_dashed(style) && !self.holds_corner(side, other) {
                         self.corner_rung(c, widths)
                     } else {
                         self.end_rung(side, c, cut(side, c), widths[side])
@@ -482,7 +570,12 @@ impl Ring {
             let len = at.last().copied().unwrap_or(0.0);
             // 曲がった区切りは、角ごとに 1 つの多角形にまとめる（描く層の数を抑える）。
             let mut curved: [Vec<Vec<Point>>; 4] = Default::default();
-            for span in dash_spans(len, widths[first], style, closed) {
+            let mut spans = dash_spans(len, widths[first], style, closed);
+            // 角の四角を持つ辺は、端の区切りを隣の辺の幅まで伸ばす（隣が太いと角が欠ける）。
+            if sides.len() == 1 && !closed {
+                self.cover_corners(first, radii, widths, len, &mut spans);
+            }
+            for span in spans {
                 let points = band(&rungs, &at, span, (0.0, 1.0));
                 match as_rect(&points) {
                     Some(rect) => {
@@ -508,6 +601,47 @@ impl Ring {
                 if !group.is_empty() {
                     out.push((Piece::Polygon(bridged(group)), color));
                 }
+            }
+        }
+    }
+
+    /// まっすぐな辺 `side` の道のり（長さ `len`）の両端で、持っている直角の角の四角まで
+    /// 区切りを伸ばし、重なった区切りはつなぐ。
+    fn cover_corners(
+        &self,
+        side: usize,
+        radii: [f32; 4],
+        widths: [f32; 4],
+        len: f32,
+        spans: &mut Vec<(f32, f32)>,
+    ) {
+        for (c, at_start) in [(side, true), ((side + 1) % 4, false)] {
+            let other = if side == c { (c + 3) % 4 } else { c };
+            if radii[c] > 0.0 || !self.holds_corner(side, other) {
+                continue;
+            }
+            if spans.is_empty() {
+                return;
+            }
+            // 角の四角に掛かる区切りは、まとめて 1 つにする。
+            let cover = widths[other].min(len);
+            if at_start {
+                let mut end = cover;
+                let joined = spans.iter().take_while(|span| span.0 <= cover).count();
+                for span in spans.drain(..joined) {
+                    end = end.max(span.1);
+                }
+                spans.insert(0, (0.0, end));
+            } else {
+                let mut from = len - cover;
+                while let Some(last) = spans.pop() {
+                    if last.1 < len - cover {
+                        spans.push(last);
+                        break;
+                    }
+                    from = from.min(last.0);
+                }
+                spans.push((from, len));
             }
         }
     }
@@ -765,6 +899,25 @@ mod tests {
 
     /// 区切りは端数の片を出さない（両端は区切りで終わり、間隔は指定の半分より詰まらない）。
     #[test]
+    fn short_lines_keep_a_break() {
+        for style in [LineStyle::Dashed, LineStyle::Dotted] {
+            // 指定の区切りが 1 つしか入らない長さでも、両端の 2 つと切れ目になる。
+            for tenths in 50..400 {
+                let len = tenths as f32 * 0.1;
+                let spans = dash_spans(len, 2.0, style, false);
+                assert!(spans.len() >= 2, "{len}: {spans:?}");
+                assert_eq!(spans[0].0, 0.0);
+                assert!(
+                    (spans[spans.len() - 1].1 - len).abs() < 0.01,
+                    "{len}: {spans:?}"
+                );
+                assert!(spans[1].0 - spans[0].1 >= 0.99, "{len}: {spans:?}");
+            }
+            assert_eq!(dash_spans(2.0, 2.0, style, false), vec![(0.0, 2.0)]);
+        }
+    }
+
+    #[test]
     fn dashes_are_fitted_to_the_length() {
         for style in [LineStyle::Dashed, LineStyle::Dotted] {
             for closed in [false, true] {
@@ -782,9 +935,15 @@ mod tests {
                         continue;
                     }
                     for span in &spans {
-                        assert!((span.1 - span.0 - dash).abs() < 0.01, "{len}: {spans:?}");
+                        // 区切りが 2 つの短い道のりでは、破線の区切りは縮む。
+                        let length = span.1 - span.0;
+                        assert!(
+                            (length - dash).abs() < 0.01 || (spans.len() == 2 && length < dash),
+                            "{len}: {spans:?}"
+                        );
                     }
                     for pair in spans.windows(2) {
+                        let min_gap = if spans.len() == 2 { 0.99 } else { min_gap };
                         assert!(pair[1].0 - pair[0].1 >= min_gap, "{len}: {spans:?}");
                     }
                     let end = spans[spans.len() - 1].1;

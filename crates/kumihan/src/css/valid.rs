@@ -7,6 +7,11 @@
 
 use super::{parse_box_length, parse_color, parse_length, split_value_tokens, ResolveContext};
 
+/// 線の幅の値（`thin`・`medium`・`thick` か長さ）。
+fn line_width_ok(l: &str, v: &str, em: f32, ctx: &ResolveContext) -> bool {
+    one_of(l, &["thin", "medium", "thick"]) || length_ok(v, em, ctx)
+}
+
 /// 宣言の値 `v`（`var()` を解き、前後の空白を除いたもの）が、`prop` の文法で読めるか。
 /// 知らないプロパティと、値の文法を調べないプロパティは `true`。
 pub(super) fn is_valid(prop: &str, v: &str, em: f32, ctx: &ResolveContext) -> bool {
@@ -309,9 +314,33 @@ pub(super) fn is_valid(prop: &str, v: &str, em: f32, ctx: &ResolveContext) -> bo
         "border-top-style" | "border-right-style" | "border-bottom-style" | "border-left-style" => {
             one_of(l, LINE_STYLES)
         }
+        "border-inline-start-width"
+        | "border-inline-end-width"
+        | "border-block-start-width"
+        | "border-block-end-width" => line_width_ok(l, v, em, ctx),
+        "border-inline-width" | "border-block-width" => {
+            let tokens = split_value_tokens(l);
+            (1..=2).contains(&tokens.len()) && tokens.iter().all(|t| line_width_ok(t, t, em, ctx))
+        }
+        "border-inline-start-style"
+        | "border-inline-end-style"
+        | "border-block-start-style"
+        | "border-block-end-style" => one_of(l, LINE_STYLES),
+        "border-inline-style" | "border-block-style" => {
+            let tokens = split_value_tokens(l);
+            (1..=2).contains(&tokens.len()) && tokens.iter().all(|t| one_of(t, LINE_STYLES))
+        }
+        "border-inline-start-color"
+        | "border-inline-end-color"
+        | "border-block-start-color"
+        | "border-block-end-color" => color_ok(l),
+        "border-inline-color" | "border-block-color" => {
+            let tokens = split_value_tokens(l);
+            (1..=2).contains(&tokens.len()) && tokens.iter().all(|t| color_ok(t))
+        }
         "outline-style" => one_of(l, LINE_STYLES) || l == "auto",
         "border-image-repeat" => all_in(l, &["stretch", "repeat", "round", "space"], 2),
-        "outline-width" => one_of(l, &["thin", "medium", "thick"]) || length_ok(v, em, ctx),
+        "outline-width" => line_width_ok(l, v, em, ctx),
         "outline-offset" => length_ok(v, em, ctx),
         "border"
         | "border-top"

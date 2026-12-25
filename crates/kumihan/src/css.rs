@@ -4373,6 +4373,77 @@ fn reset_side(style: &mut ComputedStyle, side: usize, short: &LineShorthand) {
     style.border_width = style.border_widths.iter().copied().fold(0.0, f32::max);
 }
 
+/// 論理の名前の枠の指定が当たる辺（上 0・右 1・下 2・左 3）。`border-inline` と
+/// `border-block` は始まりの側、終わりの側の順。
+fn logical_sides(prop: &str, style: &ComputedStyle) -> &'static [usize] {
+    let vertical = is_vertical_mode(style.writing_mode);
+    let rtl = style.direction_rtl;
+    match (prop, vertical, rtl) {
+        ("border-inline", false, false) => &[3, 1],
+        ("border-inline", false, true) => &[1, 3],
+        ("border-inline", true, _) => &[0, 2],
+        ("border-block", false, _) => &[0, 2],
+        ("border-block", true, _) => &[1, 3],
+        ("border-inline-start", false, false) => &[3],
+        ("border-inline-start", false, true) => &[1],
+        ("border-inline-start", true, _) => &[0],
+        ("border-inline-end", false, false) => &[1],
+        ("border-inline-end", false, true) => &[3],
+        ("border-inline-end", true, _) => &[2],
+        ("border-block-start", false, _) => &[0],
+        ("border-block-start", true, _) => &[1],
+        ("border-block-end", false, _) => &[2],
+        ("border-block-end", true, _) => &[3],
+        _ => &[],
+    }
+}
+
+/// `border-inline-start-width` のような、論理の名前の幅・種類・色。値が 2 つあれば、
+/// 始まりの側と終わりの側。読めない値があれば、宣言ごと捨てる。
+fn apply_logical_longhand(style: &mut ComputedStyle, prop: &str, v: &str, env: &DeclEnv<'_>) {
+    let DeclEnv { ctx, em, .. } = *env;
+    let Some((prefix, part)) = prop.rsplit_once('-') else {
+        return;
+    };
+    let sides = logical_sides(prefix, style);
+    let tokens = split_value_tokens(v);
+    if tokens.is_empty() || tokens.len() > sides.len() {
+        return;
+    }
+    let value = |i: usize| tokens[i.min(tokens.len() - 1)].to_ascii_lowercase();
+    match part {
+        "width" => {
+            let widths: Vec<_> = (0..sides.len())
+                .filter_map(|i| line_width(&value(i), em, ctx))
+                .collect();
+            if widths.len() != sides.len() {
+                return;
+            }
+            for (&side, px) in sides.iter().zip(widths) {
+                style.border_widths[side] = px;
+                style.border_width_given[side] = true;
+            }
+            style.border_width = style.border_widths.iter().copied().fold(0.0, f32::max);
+        }
+        "style" => {
+            let lines: Vec<_> = (0..sides.len())
+                .filter_map(|i| line_keyword(&value(i)))
+                .collect();
+            if lines.len() != sides.len() {
+                return;
+            }
+            for (&side, line) in sides.iter().zip(lines) {
+                style.border_styles[side] = Some(line);
+            }
+        }
+        _ => {
+            for (i, &side) in sides.iter().enumerate() {
+                style.border_colors[side] = parse_color(&value(i));
+            }
+        }
+    }
+}
+
 fn apply_border_declaration(
     style: &mut ComputedStyle,
     prop: &str,
@@ -4389,26 +4460,7 @@ fn apply_border_declaration(
         | "border-inline-end"
         | "border-block-start"
         | "border-block-end" => {
-            let vertical = is_vertical_mode(style.writing_mode);
-            let rtl = style.direction_rtl;
-            // side indices: top=0 right=1 bottom=2 left=3
-            let sides: &[usize] = match (prop, vertical, rtl) {
-                ("border-inline", false, _) => &[3, 1],
-                ("border-inline", true, _) => &[0, 2],
-                ("border-block", false, _) => &[0, 2],
-                ("border-block", true, _) => &[1, 3],
-                ("border-inline-start", false, false) => &[3],
-                ("border-inline-start", false, true) => &[1],
-                ("border-inline-start", true, _) => &[0],
-                ("border-inline-end", false, false) => &[1],
-                ("border-inline-end", false, true) => &[3],
-                ("border-inline-end", true, _) => &[2],
-                ("border-block-start", false, _) => &[0],
-                ("border-block-start", true, _) => &[1],
-                ("border-block-end", false, _) => &[2],
-                ("border-block-end", true, _) => &[3],
-                _ => &[],
-            };
+            let sides = logical_sides(prop, style);
             let Some(short) = LineShorthand::parse(v, em, ctx) else {
                 return true;
             };
@@ -4416,6 +4468,24 @@ fn apply_border_declaration(
                 reset_side(style, side, &short);
             }
         }
+        "border-inline-width"
+        | "border-block-width"
+        | "border-inline-start-width"
+        | "border-inline-end-width"
+        | "border-block-start-width"
+        | "border-block-end-width"
+        | "border-inline-style"
+        | "border-block-style"
+        | "border-inline-start-style"
+        | "border-inline-end-style"
+        | "border-block-start-style"
+        | "border-block-end-style"
+        | "border-inline-color"
+        | "border-block-color"
+        | "border-inline-start-color"
+        | "border-inline-end-color"
+        | "border-block-start-color"
+        | "border-block-end-color" => apply_logical_longhand(style, prop, v, env),
         "border" => {
             let Some(short) = LineShorthand::parse(v, em, ctx) else {
                 return true;
@@ -4604,8 +4674,10 @@ fn apply_border_decor_declaration(
             }
         }
         "outline-width" => {
-            style.outline_width = line_width(v.trim(), em, ctx).unwrap_or(0.0);
-            style.outline_width_given = true;
+            if let Some(px) = line_width(v.trim(), em, ctx) {
+                style.outline_width = px;
+                style.outline_width_given = true;
+            }
         }
         "outline-color" => {
             style.outline_color = parse_color(v).or(Some(style.color));
@@ -7506,6 +7578,24 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "block-size",
     "border-inline",
     "border-block",
+    "border-inline-width",
+    "border-inline-style",
+    "border-inline-color",
+    "border-block-width",
+    "border-block-style",
+    "border-block-color",
+    "border-inline-start-width",
+    "border-inline-start-style",
+    "border-inline-start-color",
+    "border-inline-end-width",
+    "border-inline-end-style",
+    "border-inline-end-color",
+    "border-block-start-width",
+    "border-block-start-style",
+    "border-block-start-color",
+    "border-block-end-width",
+    "border-block-end-style",
+    "border-block-end-color",
     "page",
     "letter-spacing",
     "hyphens",
