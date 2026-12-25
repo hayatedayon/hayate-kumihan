@@ -21,7 +21,7 @@ use crate::fixed_layout::{spread_page, FixedPagePlacement, FixedSpread};
 use crate::fonts::{
     font_key, BookFont, FontKey, FontLease, LayoutEnvironmentKey, UserFontHold, WorkerPool,
 };
-use crate::location::TextRange;
+use crate::location::{CharOffset, TextRange};
 use crate::pagination::{BookKey, PageSpan, Pagination, PaginationSource, Spans};
 use crate::reading::SpreadDirection;
 use crate::search::{search_each_hidden, SearchHit, SearchOptions};
@@ -1752,6 +1752,10 @@ impl BookSession {
     /// a rectangle under the sheet, not the page background.
     /// Errors are the same as [`BookSession::layout`].
     ///
+    /// The page [`range`](Page::range) is the whole text of the chapter
+    /// of its first page. Positions on the other page of a spread are
+    /// read from [`BookSession::fixed_layout_single_page_typeset`].
+    ///
     /// An item the book declares reflowable
     /// ([`FixedLayoutPage::is_reflowable`](crate::FixedLayoutPage::is_reflowable))
     /// is not a sheet: only its first page is shown, with the margins,
@@ -1837,6 +1841,19 @@ impl BookSession {
             })
             .collect();
         let total = texts.len();
+        // 字のページの章が 1 つなら、位置はその章の平文の全体にする。章の違うページを合わせた
+        // 見開きは、範囲を空のままにする（点や範囲は、字ごとの章で答える）。
+        if let Some(&(_, _, first)) = texts.first() {
+            if texts.iter().all(|&(_, _, chapter)| chapter == first) {
+                // 字数は本が章ごとに 1 度だけ数えて覚える。ページを出すたびに章を解析しない。
+                let chars = book.chapter_chars(first);
+                let range = ChapterRange::new(
+                    first,
+                    TextRange::new(CharOffset::new(0), CharOffset::new(chars)),
+                );
+                page = page.with_range(range);
+            }
+        }
         // 章の違うページを合わせるときは、字ごとにどのページのものかを控える。
         let mixed = texts.windows(2).any(|w| w[0].2 != w[1].2);
         for (done, (placement, fixed, chapter_index)) in texts.into_iter().enumerate() {

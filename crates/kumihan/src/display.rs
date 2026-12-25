@@ -798,8 +798,9 @@ impl Page {
     /// page of the chapter ended, or at 0 when it is the chapter's first page.
     /// So the ranges of a chapter's pages never go backwards. Whether the page
     /// holds text is not told by the range being empty; ask
-    /// [`Page::has_text`]. A fixed-layout page has no place in the text, and
-    /// its range is 0 to 0.
+    /// [`Page::has_text`]. A fixed-layout page shown as a picture has no
+    /// place in the text, and its range is 0 to 0; a typeset one covers the
+    /// whole text of its chapter.
     pub fn range(&self) -> ChapterRange {
         ChapterRange::new(
             self.chapter_index,

@@ -381,6 +381,47 @@ fn an_svg_of_images_keeps_the_original_images() {
     );
 }
 
+/// 紙のページにも行がある。行の箱は CSS の line-height の高さで隙間なく並び、キャレットは
+/// 字のマスの端に立つ。
+#[test]
+fn a_typeset_page_has_its_lines_and_carets() {
+    let body = r#"<p style="position:absolute;left:0;top:100px;margin:0;font-size:20px;line-height:40px">あい<br/>うえ</p>"#;
+    let layout = typeset("", body);
+    let near = |got: f32, want: f32| assert!((got - want).abs() < 0.1, "{got} != {want}");
+    let lines = layout.page.lines();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    near(lines[0].rect().y, 100.0);
+    near(lines[0].rect().height, 40.0);
+    near(lines[1].rect().y, 140.0);
+    near(lines[1].rect().height, 40.0);
+    assert_eq!(lines[1].range().chapter_index(), 0);
+    let at = |n| hayate_kumihan::BookPosition::new(0, hayate_kumihan::CharOffset::new(n));
+    let caret = layout.page.caret_rect(at(1)).expect("caret");
+    near(caret.x, glyph(&layout, 'い').x);
+    let second = glyph(&layout, 'え');
+    let caret = layout.page.caret_rect_on(&lines[1], at(5)).expect("caret");
+    near(caret.x, second.x + second.width);
+}
+
+/// 紙をはみ出す行の箱は紙で切り、全部が紙の外の行は持たない。
+#[test]
+fn line_boxes_are_cut_to_the_paper() {
+    let block = |left: u32, top: u32, text: &str| {
+        format!(
+            r#"<p style="position:absolute;left:{left}px;top:{top}px;width:200px;margin:0;font-size:20px;line-height:40px">{text}</p>"#
+        )
+    };
+    let body = [block(700, 1180, "あ"), block(900, 100, "い")].concat();
+    let layout = typeset("", &body);
+    let lines = layout.page.lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let r = lines[0].rect();
+    assert!(
+        (r.x + r.width - PAGE_W).abs() < 0.1 && (r.y + r.height - PAGE_H).abs() < 0.1,
+        "{r:?}"
+    );
+}
+
 /// 紙を超えた流れは作らないので、大量の画像の後ろに flex や段組があっても終わる。
 #[test]
 fn flow_past_the_paper_is_not_built() {
@@ -673,6 +714,14 @@ fn a_spread_of_two_text_pages_keeps_each_page_on_its_own_paper() {
     let (left, right) = (glyph(&layout, 'あ'), glyph(&layout, 'い'));
     assert!(left.x + left.width <= PAGE_W, "{left:?}");
     assert!(right.x >= PAGE_W, "{right:?}");
+    // 行は、どちらの章の物かが分かる。
+    let chapters: Vec<_> = layout
+        .page
+        .lines()
+        .iter()
+        .map(|l| (l.range().chapter_index(), l.rect().x >= PAGE_W))
+        .collect();
+    assert_eq!(chapters, [(0, false), (1, true)]);
     // 紙の白と、本が塗った箱は、どれも自分の紙の中にある。
     let rects: Vec<_> = layout
         .page
@@ -823,6 +872,85 @@ fn what_a_transform_moves_off_the_paper_is_clipped() {
     assert_eq!(letter("100px"), [false]);
     assert_eq!(letter("790px"), [true]);
     assert_eq!(letter("-500px"), [] as [bool; 0]);
+}
+
+/// 字のページの位置は、字の番号・CFI・検索・点のあいだを往復する。
+#[test]
+fn a_position_on_a_text_page_goes_round_trip() {
+    use hayate_kumihan::{
+        fixed_layout::fixed_layout_spreads,
+        search::{search_book, SearchOptions},
+        BookPosition, ChapterRange, CharOffset, TextRange,
+    };
+    let data = pages_book("", &[("<p>あいうえお</p>", ""), ("<p>かきくけこ</p>", "")]);
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let font = engine.load_user_font_file(FONT).unwrap();
+    let mut settings = LayoutSettings::default();
+    settings.font_family = font.families[0].clone();
+    let book = OpenOptions::default()
+        .open_bytes(&data, Format::Epub)
+        .unwrap();
+    let spreads = fixed_layout_spreads(&book, PAGE_W * 2.0, PAGE_H, false);
+    let mut session = engine.session(book).unwrap();
+    let whole = |chapter| {
+        ChapterRange::new(
+            chapter,
+            TextRange::new(CharOffset::new(0), CharOffset::new(5)),
+        )
+    };
+    for (index, letter, word) in [(0, 'う', "うえ"), (1, 'く', "くけ")] {
+        let laid = session
+            .fixed_layout_single_page_typeset(index, PAGE_W, PAGE_H, &settings)
+            .unwrap()
+            .unwrap();
+        let page = &laid.page;
+        assert_eq!(page.range(), whole(index));
+        let cell = glyph(&laid, letter);
+        let at = page
+            .position_at_point(cell.x + cell.width * 0.25, cell.y + cell.height * 0.25)
+            .expect("a caret");
+        assert_eq!(at, BookPosition::new(index, CharOffset::new(2)));
+        let rects = page.rects_for_range(ChapterRange::new(
+            index,
+            TextRange::new(at.char_offset, CharOffset::new(3)),
+        ));
+        assert!(
+            rects.iter().any(|r| {
+                let (x, y) = (cell.x + cell.width * 0.5, cell.y + cell.height * 0.5);
+                x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
+            }),
+            "{rects:?} {cell:?}"
+        );
+        let cfi = session.book().cfi_for_position(at).expect("a CFI");
+        assert_eq!(session.book().resolve_cfi(&cfi).unwrap(), at);
+        let hits = search_book(session.book(), word, &SearchOptions::default()).unwrap();
+        assert_eq!(hits[0].position(), at);
+    }
+    let spread = session
+        .fixed_layout_spread_page_typeset(&spreads[0], PAGE_W * 2.0, PAGE_H, &settings)
+        .unwrap()
+        .page;
+    // 章の違う 2 ページを合わせた見開きは、範囲が空。
+    assert!(spread.range().range().is_empty(), "{:?}", spread.range());
+
+    // 画像だけのページと字のページの見開きは、字のページの章の全体。
+    let data = pages_book(
+        "",
+        &[(r#"<img src="p.png"/>"#, ""), ("<p>かきくけこ</p>", "")],
+    );
+    let book = OpenOptions::default()
+        .open_bytes(&data, Format::Epub)
+        .unwrap();
+    let spreads = fixed_layout_spreads(&book, PAGE_W * 2.0, PAGE_H, false);
+    let mut session = engine.session(book).unwrap();
+    let spread = session
+        .fixed_layout_spread_page_typeset(&spreads[0], PAGE_W * 2.0, PAGE_H, &settings)
+        .unwrap()
+        .page;
+    assert_eq!(spread.range(), whole(1));
 }
 
 /// 紙の版面は改ページしないので、紙より長い本文と float があっても、紙の分だけを組んで終わる。
