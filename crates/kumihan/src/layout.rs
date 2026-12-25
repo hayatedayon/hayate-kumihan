@@ -4797,7 +4797,10 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// テストで、止める印を `at` 回目に確かめたときに取り消す。`checks` は確かめた回数。
+/// テストで、止める印を `at` 回目以後に確かめたときに取り消す。`checks` は確かめた回数。
+///
+/// `at` 回目より後の確かめも自分で取り消すので、`at` 回目を数えた糸が取り消す前に
+/// 止められても、後の確かめは取り消されていないものを見ない。
 #[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct CancelTrip {
@@ -4812,7 +4815,7 @@ impl CancelTrip {
             .checks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
-        if let Some(token) = token.filter(|_| n == self.at) {
+        if let Some(token) = token.filter(|_| n >= self.at) {
             token.cancel();
         }
     }
