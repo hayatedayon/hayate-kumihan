@@ -98,7 +98,7 @@ fn text_glyphs(item: &Item) -> Option<&[Glyph]> {
         Item::Glyph(g) if !g.ch.is_whitespace() || is_word_joiner(g.ch) => {
             Some(std::slice::from_ref(g))
         }
-        Item::Sideways(glyphs) if !glyphs.is_empty() => Some(glyphs),
+        Item::Sideways(glyphs, _) if !glyphs.is_empty() => Some(glyphs),
         _ => None,
     }
 }

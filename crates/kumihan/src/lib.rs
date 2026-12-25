@@ -756,6 +756,17 @@ pub enum WritingMode {
 /// The CSS `hyphens` property of the book applies under every value: `none`
 /// never hyphenates, not even at a soft hyphen (U+00AD), and `manual` hyphenates
 /// only at the soft hyphens of the book.
+///
+/// Automatic hyphenation uses the bundled patterns for American English. A
+/// word is English when the nearest `lang` of its elements, else the language
+/// of the book, else [`default_language`](LayoutSettings::default_language)
+/// is English, and an ASCII word in Japanese, Chinese or Korean text is
+/// treated as English too. Words in other languages, and words of no stated
+/// language, are not hyphenated automatically.
+/// An element with `lang=""` or `und` has no stated language. A word that
+/// several elements or small capitals split is looked up as a whole, and the
+/// minimum width of a table column counts the pieces the word can be split
+/// into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(
     feature = "serde",
@@ -2282,6 +2293,13 @@ impl LayoutSettings {
         self.default_language
             .as_deref()
             .and_then(crate::font_order::HanForm::of_language)
+    }
+
+    /// `default_language` が決める、語を分ける辞書の選び方。
+    pub(crate) fn default_word_lang(&self) -> Option<layout::hyphenate::WordLang> {
+        self.default_language
+            .as_deref()
+            .and_then(layout::hyphenate::WordLang::of_tag)
     }
 
     /// Whether `default_language` names a language other than Japanese, Korean and Chinese.
@@ -4659,7 +4677,8 @@ mod layout_tests {
                 let html = format!(
                     r#"<html><body><p style="text-indent: 0; text-align: left">{text}</p></body></html>"#
                 );
-                let book = book(vec![html.as_str()], false);
+                let mut book = book(vec![html.as_str()], false);
+                book.metadata.language = Some("en".to_string());
                 let settings = LayoutSettings {
                     page_width: len as f32 + 40.0,
                     page_height: 6000.0,
@@ -4692,7 +4711,8 @@ mod layout_tests {
         let html = format!(
             r#"<html><body><p style="text-indent: 0; text-align: left; {css}">{text}</p></body></html>"#
         );
-        let book = book(vec![html.as_str()], false);
+        let mut book = book(vec![html.as_str()], false);
+        book.metadata.language = Some("en".to_string());
         let mut count = 0;
         for len in (100..=300).step_by(4) {
             let settings = LayoutSettings {
@@ -6154,6 +6174,7 @@ mod layout_tests {
             vec!["<html><body><table><tr><td class=\"w\">短い</td><td>international</td><td>説明の文章が長く続くセルです。折り返して表示されます。</td></tr></table></body></html>"],
             false,
         );
+        book.metadata.language = Some("en".to_string());
         book.css =
             "td { border: 1px solid #999999; padding: 4px; } .w { width: 160px; }".to_string();
         let pages = engine

@@ -7,13 +7,57 @@
 //! 型の文字列はアプリが渡せる信頼できない入力として扱い、大きさと数に上限を置く。読む時間と
 //! メモリは入力の大きさに（整列の対数を除いて）比例し、語 1 つの仕事は「語の長さ × 型の長さ」で、
 //! どちらも上限がある。作った木の大きさは節の数の上限で押さえる（節 1 つは 16 バイトと枝 8 バイト）。
+//!
+//! 同梱の辞書は、同じ読み方で作った木を配列のソース（`hyphenate/en_us.rs`）にして持ち、実行時には
+//! 読まない。型のファイルを変えたら、テスト `the_bundled_dictionary_matches_its_source` を
+//! 環境変数 `KUMIHAN_WRITE_DICTIONARY` を付けて走らせて作り直す。
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use crate::error::{Error, ErrorKind, Result};
 
+mod en_us;
+
 /// 同梱する英語（米）の型。著作権の表示と利用条件は、ファイルの頭にある。
-pub(crate) const EN_US_TEX: &str = include_str!("../../data/hyph-en-us.tex");
+#[cfg(test)]
+const EN_US_TEX: &str = include_str!("../../data/hyph-en-us.tex");
+
+/// 語の言語から見た、当てる辞書の選び方。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WordLang {
+    English,
+    /// 日本語・中国語・韓国語。中に出る ASCII の語は、英語として分ける。
+    Cjk,
+    /// 辞書の無い言語。語を自動では分けない。
+    Other,
+}
+
+impl WordLang {
+    /// 言語の札から選ぶ。言語を示さない札（空、`und` など）は `None`。
+    pub(crate) fn of_tag(tag: &str) -> Option<Self> {
+        use crate::font_order::HanForm;
+        if HanForm::of_language(tag).is_some() {
+            return Some(Self::Cjk);
+        }
+        if !HanForm::names_other_language(tag) {
+            return None;
+        }
+        let primary = tag.trim().split(['-', '_', '.', '@']).next().unwrap_or("");
+        Some(
+            if primary.eq_ignore_ascii_case("en") || primary.eq_ignore_ascii_case("eng") {
+                Self::English
+            } else {
+                Self::Other
+            },
+        )
+    }
+}
+
+/// 同梱する英語（米）の辞書。
+pub(crate) fn english() -> Option<&'static Patterns> {
+    Some(&en_us::ENGLISH)
+}
 
 /// 型の文字列と例外の語の文字列を合わせた大きさの上限。
 const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
@@ -40,16 +84,35 @@ struct Node {
     value_len: u8,
 }
 
+/// 例外の語から、切れる位置（何字目の前か）への表。
+#[derive(Debug, Clone)]
+enum Exceptions {
+    Read(HashMap<Box<[char]>, Box<[u8]>>),
+    /// 同梱の辞書の表（語の字の順に並ぶ）。
+    Bundled(&'static [(&'static [char], &'static [u8])]),
+}
+
+impl Exceptions {
+    fn get(&self, word: &[char]) -> Option<&[u8]> {
+        match self {
+            Self::Read(words) => words.get(word).map(|points| &**points),
+            Self::Bundled(words) => {
+                let found = words.binary_search_by_key(&word, |entry| entry.0).ok()?;
+                words.get(found).map(|entry| entry.1)
+            }
+        }
+    }
+}
+
 /// 読んだ型の一式。
 #[derive(Debug, Clone)]
 pub(crate) struct Patterns {
-    nodes: Vec<Node>,
-    edges: Vec<(char, u32)>,
-    values: Vec<u8>,
+    nodes: Cow<'static, [Node]>,
+    edges: Cow<'static, [(char, u32)]>,
+    values: Cow<'static, [u8]>,
     /// 型と例外の語に出る字。ここに無い字を含む語は切らない。
-    alphabet: Vec<char>,
-    /// 例外の語から、切れる位置（何字目の前か）への表。
-    exceptions: HashMap<Box<[char]>, Box<[u8]>>,
+    alphabet: Cow<'static, [char]>,
+    exceptions: Exceptions,
     min_before: usize,
     min_after: usize,
 }
@@ -248,17 +311,18 @@ impl Patterns {
         nodes.shrink_to_fit();
         values.shrink_to_fit();
         Ok(Self {
-            nodes,
-            edges,
-            values,
-            alphabet,
-            exceptions: words,
+            nodes: Cow::Owned(nodes),
+            edges: Cow::Owned(edges),
+            values: Cow::Owned(values),
+            alphabet: Cow::Owned(alphabet),
+            exceptions: Exceptions::Read(words),
             min_before: DEFAULT_MIN.0,
             min_after: DEFAULT_MIN.1,
         })
     }
 
     /// `\patterns{…}` と `\hyphenation{…}` を持つ TeX のファイルから作る。
+    #[cfg_attr(not(any(test, fuzzing)), allow(dead_code))]
     pub(crate) fn from_tex_file(source: &str) -> Result<Self> {
         if source.len() > MAX_SOURCE_BYTES {
             return Err(too_large("hyphenation patterns are larger than 2 MiB"));
@@ -351,19 +415,16 @@ impl Patterns {
 /// 通して、切れ目が語の中に小さい順で並ぶことを確かめる。
 #[cfg(fuzzing)]
 pub(crate) fn fuzz(data: &[u8]) {
-    use std::sync::OnceLock;
-    static ENGLISH: OnceLock<Option<Patterns>> = OnceLock::new();
     let text = String::from_utf8_lossy(data);
     let mut parts = text.splitn(3, '\0');
     let patterns = parts.next().unwrap_or("");
     let exceptions = parts.next().unwrap_or("");
     let word: Vec<char> = parts.next().unwrap_or("").chars().collect();
-    let english = ENGLISH.get_or_init(|| Patterns::from_tex_file(EN_US_TEX).ok());
     let read = [
         Patterns::from_tex(patterns, exceptions).ok(),
         Patterns::from_tex_file(&text).ok(),
     ];
-    for patterns in read.iter().chain([english]).flatten() {
+    for patterns in read.iter().filter_map(Option::as_ref).chain(english()) {
         let mut points = Vec::new();
         patterns.points(&word, &mut points);
         assert!(points.windows(2).all(|w| w[0] < w[1]), "{points:?}");
@@ -377,6 +438,100 @@ pub(crate) fn fuzz(data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `items` を 100 字ほどの行に詰める。
+    fn lines(items: impl Iterator<Item = String>) -> String {
+        let mut out = String::new();
+        let mut line = String::from("   ");
+        for item in items {
+            if line.len() + item.len() + 2 > 100 {
+                out.push_str(&line);
+                out.push('\n');
+                line = String::from("   ");
+            }
+            line.push(' ');
+            line.push_str(&item);
+            line.push(',');
+        }
+        if line.trim() != "" {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        out
+    }
+
+    /// 型のファイルから、`hyphenate/en_us.rs` の中身を作る。
+    fn generate(source: &str) -> String {
+        let read = Patterns::from_tex_file(source).expect("the bundled patterns are read");
+        let Exceptions::Read(words) = &read.exceptions else {
+            unreachable!("a read dictionary has its own exceptions");
+        };
+        let mut words: Vec<_> = words.iter().collect();
+        words.sort_unstable();
+        let mut out = String::from(
+            "//! テスト `the_bundled_dictionary_matches_its_source` が `data/hyph-en-us.tex` から作る。\n\
+             //! 手で直さない。下は型のファイルの頭の表示。\n//!\n//! ```text\n",
+        );
+        for line in source
+            .lines()
+            .take_while(|l| l.starts_with('%') || l.is_empty())
+        {
+            out.push_str("//! ");
+            out.push_str(line.trim_end());
+            while out.ends_with(' ') {
+                out.pop();
+            }
+            out.push('\n');
+        }
+        out.push_str(
+            "//! ```\n\nuse std::borrow::Cow;\n\nuse super::{Exceptions, Node, Patterns};\n\n",
+        );
+        out.push_str(
+            "const fn n(first: u32, count: u32, value: u32, value_len: u8) -> Node {\n    \
+             Node {\n        first,\n        count,\n        value,\n        value_len,\n    }\n}\n\n",
+        );
+        out.push_str("#[rustfmt::skip]\nstatic NODES: &[Node] = &[\n");
+        out.push_str(&lines(read.nodes.iter().map(|node| {
+            format!(
+                "n({},{},{},{})",
+                node.first, node.count, node.value, node.value_len
+            )
+        })));
+        out.push_str("];\n\n#[rustfmt::skip]\nstatic EDGES: &[(char, u32)] = &[\n");
+        out.push_str(&lines(
+            read.edges.iter().map(|(c, to)| format!("({c:?},{to})")),
+        ));
+        out.push_str("];\n\n#[rustfmt::skip]\nstatic VALUES: &[u8] = &[\n");
+        out.push_str(&lines(read.values.iter().map(u8::to_string)));
+        out.push_str("];\n\n#[rustfmt::skip]\nstatic ALPHABET: &[char] = &[\n");
+        out.push_str(&lines(read.alphabet.iter().map(|c| format!("{c:?}"))));
+        out.push_str("];\n\n#[rustfmt::skip]\nstatic EXCEPTIONS: &[(&[char], &[u8])] = &[\n");
+        out.push_str(&lines(words.iter().map(|(word, points)| {
+            format!("(&{:?},&{:?})", &word[..], &points[..]).replace(", ", ",")
+        })));
+        out.push_str(&format!(
+            "];\n\npub(super) static ENGLISH: Patterns = Patterns {{\n    \
+             nodes: Cow::Borrowed(NODES),\n    edges: Cow::Borrowed(EDGES),\n    \
+             values: Cow::Borrowed(VALUES),\n    alphabet: Cow::Borrowed(ALPHABET),\n    \
+             exceptions: Exceptions::Bundled(EXCEPTIONS),\n    min_before: {},\n    \
+             min_after: {},\n}};\n",
+            read.min_before, read.min_after
+        ));
+        out
+    }
+
+    #[test]
+    fn the_bundled_dictionary_matches_its_source() {
+        let generated = generate(EN_US_TEX);
+        if std::env::var_os("KUMIHAN_WRITE_DICTIONARY").is_some() {
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/layout/hyphenate/en_us.rs");
+            std::fs::write(path, &generated).expect("the dictionary source is written");
+        }
+        assert!(
+            include_str!("hyphenate/en_us.rs") == generated,
+            "run this test with KUMIHAN_WRITE_DICTIONARY=1 to rebuild hyphenate/en_us.rs"
+        );
+    }
 
     fn english() -> Patterns {
         Patterns::from_tex_file(EN_US_TEX).expect("the bundled patterns are read")
@@ -525,7 +680,7 @@ mod tests {
         let patterns = Patterns::from_tex("a1-b c1d 1-1 -", "").unwrap();
         // `-` を持つ型は、字の集まりにも切れ目にも入らない。
         assert_eq!(split(&patterns, "abcabc"), "abcabc");
-        assert_eq!(patterns.alphabet, ['c', 'd']);
+        assert_eq!(*patterns.alphabet, ['c', 'd']);
         assert_eq!(split(&patterns, "cccdddd"), "ccc-dddd");
     }
 
@@ -640,6 +795,6 @@ mod tests {
     fn comments_and_line_breaks_separate_patterns() {
         let patterns = Patterns::from_tex("a1b % c1d\n\te1f", "g-h % i-j").unwrap();
         assert_eq!(split(&patterns, "zzabzz"), "zzabzz");
-        assert_eq!(patterns.alphabet, ['a', 'b', 'e', 'f', 'g', 'h']);
+        assert_eq!(*patterns.alphabet, ['a', 'b', 'e', 'f', 'g', 'h']);
     }
 }

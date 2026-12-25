@@ -187,7 +187,7 @@ pub(super) fn narrow(
         .map_while(|item| match item {
             Item::Glyph(g) => Some(std::slice::from_ref(g)),
             Item::Hyphen { active: false, .. } => Some(&[][..]),
-            Item::Sideways(glyphs) => Some(glyphs.as_slice()),
+            Item::Sideways(glyphs, _) => Some(glyphs.as_slice()),
             _ => None,
         })
         .flatten()
@@ -208,7 +208,7 @@ pub(super) fn narrow(
         match &head[at] {
             Item::Glyph(g) if g.advance > 0.0 => break g,
             Item::Glyph(_) | Item::Hyphen { active: false, .. } => {}
-            Item::Sideways(glyphs) => {
+            Item::Sideways(glyphs, _) => {
                 sideways = true;
                 match glyphs.iter().rev().find(|g| g.advance > 0.0) {
                     Some(g) => break g,
@@ -240,7 +240,7 @@ pub(super) fn narrow(
     for item in head[start..].iter_mut().rev() {
         let glyphs = match item {
             Item::Glyph(g) => std::slice::from_mut(g),
-            Item::Sideways(glyphs) => glyphs.as_mut_slice(),
+            Item::Sideways(glyphs, _) => glyphs.as_mut_slice(),
             _ => continue,
         };
         for g in glyphs.iter_mut().rev() {

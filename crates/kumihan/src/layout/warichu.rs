@@ -4,6 +4,7 @@
 //! 収まらなければ、収まる分を 2 行に組んで行を終え、残りを次の行でまた 2 行に組む。
 //! 字の位置は字形が持ったまま動かさないので、検索や読書位置は組み方に依らない。
 
+use super::word_runs::{self, WordRun};
 use super::{end_prohibited, head_prohibited, ComputedStyle, Glyph, Item, Line};
 use crate::css::TextAlign;
 use crate::html::{ElemId, ElemTable, Inline};
@@ -124,11 +125,13 @@ impl Open {
         }
     }
 
-    /// `from` から後の項目を、1 つの割注にまとめる。まとめて減った項目の数を返す。
-    pub(super) fn close(self, items: &mut Vec<Item>) -> usize {
+    /// `from` から後の項目を、1 つの割注にまとめる。まとめて減った項目の数を返す。割注に移る項目を
+    /// 指す `runs` は捨てる（項目の番号がずれる）。
+    pub(super) fn close(self, items: &mut Vec<Item>, runs: &mut Vec<WordRun>) -> usize {
         if self.from >= items.len() {
             return 0;
         }
+        word_runs::forget_from(runs, self.from);
         let before = items.len();
         // 1 つの割注に入る改行は 2 つまで（2 行目の終わりまで）。それより後ろは次の割注にする。
         let mut chunk: Vec<Item> = Vec::new();

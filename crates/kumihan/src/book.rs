@@ -1839,6 +1839,18 @@ impl Metadata {
             .find_map(|tag| crate::font_order::HanForm::of_language(tag))
     }
 
+    /// 本の言語が決める、語を分ける辞書の選び方。漢字の地域を決める言語を持つ本は
+    /// （[`Metadata::han_form`] と同じく）日本語などの本とし、ほかは言語を示す最初の札を使う。
+    pub(crate) fn word_lang(&self) -> Option<crate::layout::hyphenate::WordLang> {
+        if self.han_form().is_some() {
+            return Some(crate::layout::hyphenate::WordLang::Cjk);
+        }
+        self.language
+            .iter()
+            .chain(self.languages.iter().take(MAX_LANGUAGES_READ))
+            .find_map(|tag| crate::layout::hyphenate::WordLang::of_tag(tag))
+    }
+
     /// What the book's language says about whether the book is a Latin book
     /// (a language other than Japanese, Korean and Chinese): `Some(false)` when it
     /// decides a form of Han characters,

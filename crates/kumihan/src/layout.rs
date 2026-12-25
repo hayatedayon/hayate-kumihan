@@ -50,6 +50,11 @@ pub(crate) mod book_language_tests;
 #[cfg_attr(not(test), expect(dead_code, reason = "not wired into the layout yet"))]
 mod boxtree;
 #[cfg(test)]
+mod ceilings_tests;
+#[cfg(test)]
+mod color_scheme_tests;
+mod east_asian_width;
+#[cfg(test)]
 mod element_language_tests;
 #[cfg(test)]
 mod generic_families_tests;
@@ -57,18 +62,8 @@ mod generic_families_tests;
 mod han_punctuation_tests;
 #[cfg(test)]
 mod han_weights_tests;
-// 組版（`push_word`）にはまだつないでいないので、テストと fuzz のほかでは呼ぶ所が無い。つないだら
-// この指定は満たされなくなり、警告で知らせる。
-#[cfg(test)]
-mod ceilings_tests;
-#[cfg(test)]
-mod color_scheme_tests;
-mod east_asian_width;
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "not wired into the layout yet")
-)]
-#[cfg_attr(fuzzing, allow(dead_code))]
+// 型を足す口（`Patterns::from_tex` を呼ぶアプリの API）は、まだ無い。
+#[cfg_attr(not(any(test, fuzzing)), allow(dead_code))]
 pub(crate) mod hyphenate;
 mod image_decode;
 #[cfg(test)]
@@ -104,6 +99,7 @@ mod vertical_orientation;
 /// 割注。
 mod warichu;
 mod word_joins;
+mod word_runs;
 #[cfg(test)]
 use crate::display::DecodedImage;
 #[cfg(test)]
@@ -419,8 +415,10 @@ enum Item {
         glyphs: Vec<Glyph>,
         cell: f32,
     },
-    /// Sideways run (long digit strings / Latin words) kept unbroken.
-    Sideways(Vec<Glyph>),
+    /// Sideways run (long digit strings / Latin words) kept unbroken. A word
+    /// that may be hyphenated also carries where; the line breaker splits it
+    /// into runs and [`Item::Hyphen`] markers only where a line overflows.
+    Sideways(Vec<Glyph>, Option<Arc<WordSplit>>),
     /// Inline `writing-mode: vertical-*` span inside horizontal
     /// text: glyphs stacked top-to-bottom in one column cell.
     VerticalRun(Vec<Glyph>),
@@ -569,7 +567,7 @@ impl Item {
         match self {
             Item::Glyph(glyph) | Item::Hyphen { glyph, .. } => f(glyph),
             Item::Ruby { base, rt, .. } => base.iter_mut().chain(rt).for_each(f),
-            Item::Tcy { glyphs, .. } | Item::Sideways(glyphs) | Item::VerticalRun(glyphs) => {
+            Item::Tcy { glyphs, .. } | Item::Sideways(glyphs, _) | Item::VerticalRun(glyphs) => {
                 glyphs.iter_mut().for_each(f)
             }
             Item::Warichu { content, .. } => {
@@ -630,7 +628,7 @@ impl Item {
         match self {
             Item::Glyph(g) => Some(g),
             Item::Ruby { base, .. } => base.first(),
-            Item::Tcy { glyphs, .. } | Item::Sideways(glyphs) | Item::VerticalRun(glyphs) => {
+            Item::Tcy { glyphs, .. } | Item::Sideways(glyphs, _) | Item::VerticalRun(glyphs) => {
                 glyphs.first()
             }
             _ => None,
@@ -640,7 +638,7 @@ impl Item {
         match self {
             Item::Glyph(g) => Some(g),
             Item::Ruby { base, .. } => base.first_mut(),
-            Item::Tcy { glyphs, .. } | Item::Sideways(glyphs) | Item::VerticalRun(glyphs) => {
+            Item::Tcy { glyphs, .. } | Item::Sideways(glyphs, _) | Item::VerticalRun(glyphs) => {
                 glyphs.first_mut()
             }
             _ => None,
@@ -650,7 +648,7 @@ impl Item {
         match self {
             Item::Glyph(g) => Some(g),
             Item::Ruby { base, .. } => base.last_mut(),
-            Item::Tcy { glyphs, .. } | Item::Sideways(glyphs) | Item::VerticalRun(glyphs) => {
+            Item::Tcy { glyphs, .. } | Item::Sideways(glyphs, _) | Item::VerticalRun(glyphs) => {
                 glyphs.last_mut()
             }
             _ => None,
@@ -660,7 +658,7 @@ impl Item {
         match self {
             Item::Glyph(g) => Some(g),
             Item::Ruby { base, .. } => base.last(),
-            Item::Tcy { glyphs, .. } | Item::Sideways(glyphs) | Item::VerticalRun(glyphs) => {
+            Item::Tcy { glyphs, .. } | Item::Sideways(glyphs, _) | Item::VerticalRun(glyphs) => {
                 glyphs.last()
             }
             _ => None,
@@ -681,7 +679,7 @@ impl Item {
                 before + span + after
             }
             Item::Tcy { cell, .. } => *cell,
-            Item::Sideways(glyphs) => glyphs.iter().map(|g| g.advance).sum(),
+            Item::Sideways(glyphs, _) => glyphs.iter().map(|g| g.advance).sum(),
             Item::VerticalRun(glyphs) => glyphs.iter().map(|g| g.font_size).fold(0.0, f32::max),
             Item::Warichu { content, split, .. } => warichu::advance(content, *split),
             Item::Math { advance, .. } => *advance,
@@ -704,7 +702,7 @@ impl Item {
             Item::Glyph(g) => Some(g.ch),
             Item::Ruby { base, .. } => base.first().map(|g| g.ch),
             Item::Tcy { glyphs, .. } => glyphs.first().map(|g| g.ch),
-            Item::Sideways(glyphs) => glyphs.first().map(|g| g.ch),
+            Item::Sideways(glyphs, _) => glyphs.first().map(|g| g.ch),
             Item::VerticalRun(glyphs) => glyphs.first().map(|g| g.ch),
             Item::Warichu { content, .. } => content.iter().find_map(Item::first_char),
             Item::Math { glyphs, .. } => glyphs.first().map(|(g, _, _)| g.ch),
@@ -735,24 +733,24 @@ impl Item {
             return None;
         }
         self.first_visible_char()
-            .filter(|&c| !(matches!(self, Item::Sideways(_)) && is_word_joiner(c)))
+            .filter(|&c| !(matches!(self, Item::Sideways(..)) && is_word_joiner(c)))
     }
     /// 行末禁則の表で調べる、項目の末尾の字（`kinsoku_head_char` と同じ扱い）。
     fn kinsoku_tail_char(&self) -> Option<char> {
         self.last_visible_char()
-            .filter(|&c| !(matches!(self, Item::Sideways(_)) && is_word_joiner(c)))
+            .filter(|&c| !(matches!(self, Item::Sideways(..)) && is_word_joiner(c)))
     }
     /// `first_char` と同じで、語の頭の見えない字は飛ばす。
     fn first_visible_char(&self) -> Option<char> {
         match self {
-            Item::Sideways(glyphs) => glyphs.iter().find(|g| !g.is_unseen()).map(|g| g.ch),
+            Item::Sideways(glyphs, _) => glyphs.iter().find(|g| !g.is_unseen()).map(|g| g.ch),
             _ => self.first_char(),
         }
     }
     /// `last_char` と同じで、語の末尾の見えない字は飛ばす。
     fn last_visible_char(&self) -> Option<char> {
         match self {
-            Item::Sideways(glyphs) => glyphs.iter().rev().find(|g| !g.is_unseen()).map(|g| g.ch),
+            Item::Sideways(glyphs, _) => glyphs.iter().rev().find(|g| !g.is_unseen()).map(|g| g.ch),
             _ => self.last_char(),
         }
     }
@@ -761,7 +759,7 @@ impl Item {
             Item::Glyph(g) => Some(g.ch),
             Item::Ruby { base, .. } => base.last().map(|g| g.ch),
             Item::Tcy { glyphs, .. } => glyphs.last().map(|g| g.ch),
-            Item::Sideways(glyphs) => glyphs.last().map(|g| g.ch),
+            Item::Sideways(glyphs, _) => glyphs.last().map(|g| g.ch),
             Item::VerticalRun(glyphs) => glyphs.last().map(|g| g.ch),
             Item::Warichu { content, .. } => content.iter().rev().find_map(Item::last_char),
             Item::Math { glyphs, .. } => glyphs.last().map(|(g, _, _)| g.ch),
@@ -777,6 +775,74 @@ fn tail_char(items: &[Item]) -> Option<char> {
         .rev()
         .find(|item| !item.is_unseen())
         .and_then(Item::kinsoku_tail_char)
+}
+
+/// 語を分けられる所と、行末に描くハイフン。
+struct WordSplit {
+    /// この番号の字形の前で分ける。小さい順で、1 以上、語の字形の数より小さい。
+    points: Vec<usize>,
+    hyphen: Arc<Glyph>,
+}
+
+/// 分ける所を持つ語を、切れ目ごとの断片と [`Item::Hyphen`] の並びにする。持たない項目は `None`。
+fn split_at_points(item: &Item) -> Option<Vec<Item>> {
+    let Item::Sideways(word, Some(split)) = item else {
+        return None;
+    };
+    let mut pieces = Vec::with_capacity(split.points.len() * 2 + 1);
+    let mut start = 0;
+    for &point in &split.points {
+        let (Some(head), Some(next)) = (word.get(start..point), word.get(point)) else {
+            continue;
+        };
+        pieces.push(Item::Sideways(head.to_vec(), None));
+        let mut glyph = Glyph::clone(&split.hyphen);
+        glyph.char_offset = next.char_offset;
+        pieces.push(Item::Hyphen {
+            glyph,
+            active: false,
+        });
+        start = point;
+    }
+    pieces.push(Item::Sideways(word.get(start..)?.to_vec(), None));
+    Some(pieces)
+}
+
+/// 行末の語を断片に割る。行を分ける所がさかのぼって見るのは、行末の空きと分ける位置の印を越えて、
+/// 直前と切れない項目や、行末・行頭に置けない約物が続く間なので、そこだけ割る。
+fn split_tail_words(line: &mut Vec<Item>) {
+    let mut k = line.len();
+    let mut at_tail = true;
+    while k > 0 {
+        k -= 1;
+        if let Some(pieces) = line.get(k).and_then(split_at_points) {
+            line.splice(k..=k, pieces);
+        }
+        let Some(item) = line.get(k) else {
+            break;
+        };
+        let marker = matches!(item, Item::Hyphen { .. });
+        at_tail &= marker || matches!(item, Item::Space(_));
+        if !(at_tail
+            || marker
+            || item.is_unseen()
+            || item.joined()
+            || item.kinsoku_tail_char().is_some_and(end_prohibited)
+            || item.kinsoku_head_char().is_some_and(head_prohibited))
+        {
+            break;
+        }
+    }
+}
+
+/// 行の語をすべて断片に割る。
+fn split_all_words(line: &mut Vec<Item>) {
+    if line.iter().any(|i| matches!(i, Item::Sideways(_, Some(_)))) {
+        *line = std::mem::take(line)
+            .into_iter()
+            .flat_map(|item| split_at_points(&item).unwrap_or_else(|| vec![item]))
+            .collect();
+    }
 }
 
 /// A block's membership in a flex/grid container: the
@@ -1162,6 +1228,8 @@ struct ShapeStyle {
     han: Option<crate::font_order::HanForm>,
     /// 要素の言語が漢字の地域を決めない言語だと分かったとき、欧文と共用の約物の旗を下ろす。
     han_off: bool,
+    /// 要素の言語が決めた、語を分ける辞書の選び方。`None` なら本と設定の言語で決める。
+    word_lang: Option<hyphenate::WordLang>,
 }
 
 /// 字形の形と位置を変えない指定。整形の後で付ける。
@@ -1541,6 +1609,7 @@ impl RunStyle {
                 text_orientation: style.text_orientation.unwrap_or(TextOrientation::Mixed),
                 han: style.han,
                 han_off: style.flags.han_off(),
+                word_lang: style.flags.word_lang(),
             }),
             paint: PaintStyle {
                 color: fill.unwrap_or(color),
@@ -1830,7 +1899,7 @@ fn push_spaced(items: &mut Vec<Item>, item: Item, size: f32, vertical: bool, aut
             (Some(prev), Some(next)) => {
                 !matches!(prev, Item::Tcy { .. })
                     && !(vertical
-                        && matches!(&item, Item::Sideways(g) if g.first().is_some_and(|g| g.ch.is_ascii_digit())))
+                        && matches!(&item, Item::Sideways(g, _) if g.first().is_some_and(|g| g.ch.is_ascii_digit())))
                     && prev
                         .last_visible_char()
                         .is_some_and(|a| cjk_latin_boundary(a, next))
@@ -1923,7 +1992,7 @@ fn push_vertical_text(
                     ' ' | '\u{3000}' if keep => items.push(blank_glyph(g, size)),
                     ' ' => items.push(Item::Space(size * 0.3)),
                     '\u{3000}' => items.push(Item::Space(size)),
-                    _ => items.push(Item::Sideways(vec![g])),
+                    _ => items.push(Item::Sideways(vec![g], None)),
                 }
             }
             join_em_dash_pairs(items, from);
@@ -2011,13 +2080,10 @@ fn push_vertical_text(
             if digits.len() <= 2 {
                 items.push(shaper.shape_tcy(&digits, size, style, digit_offset));
             } else {
-                items.push(Item::Sideways(shaper.shape(
-                    &digits,
-                    size,
-                    false,
-                    style,
-                    digit_offset,
-                )));
+                items.push(Item::Sideways(
+                    shaper.shape(&digits, size, false, style, digit_offset),
+                    None,
+                ));
             }
             run_offset = base_offset + consumed;
         } else {
@@ -2243,6 +2309,16 @@ impl PlainBefore {
     }
 }
 
+/// 本文の字だけを、本文の位置の順に並べる（字形の位置から、そのまま字を引ける）。`positions` は
+/// `text` の各字の出どころ。
+fn plain_chars(text: &str, positions: &[CharPos]) -> Vec<char> {
+    text.chars()
+        .zip(positions)
+        .filter(|(_, position)| position.source == CharSource::Plain)
+        .map(|(c, _)| c)
+        .collect()
+}
+
 /// 1 字が `count` 字に増える変換の後の出どころ。本文の字は、増えた字のうち最初の 1 字が持つ。
 fn expand_flags(flags: &[CharPos], counts: impl Iterator<Item = usize>) -> Vec<CharPos> {
     let mut out = Vec::with_capacity(flags.len());
@@ -2364,6 +2440,8 @@ fn plain_placer(base: usize, flags: &[CharPos]) -> Option<impl FnMut(&mut Glyph)
 fn shows_something(item: &Item) -> bool {
     match item {
         Item::Indent(_) | Item::Space(_) | Item::AlignChange(..) => false,
+        // 分ける位置の印は、分けなければ何も描かない。
+        Item::Hyphen { active: false, .. } => false,
         Item::Glyph(g) => g.ch != ' ',
         _ => true,
     }
@@ -2564,7 +2642,9 @@ fn push_horizontal_text(
     let from = items.len();
     let mut offset = base_offset;
     let mut first = true;
-    for part in text.split('\u{00ad}') {
+    let mut parts = text.split('\u{00ad}').peekable();
+    while let Some(part) = parts.next() {
+        let first_part = first;
         // `hyphens: none` のソフトハイフンは折り返す所ではない。`keep-all` の字の並びが、そこを
         // またいで続くように、直前の字形に印を付ける（前の run の末尾の字のこともある）。
         if !first && style.shape.hyphens == Hyphens::None {
@@ -2573,7 +2653,8 @@ fn push_horizontal_text(
             }
         }
         if !first && style.shape.hyphens != Hyphens::None {
-            if let Some(mut hyphen) = shaper.shape("-", size, false, style, 0).into_iter().next() {
+            let text = style.shape.hyphenate_character.as_deref().unwrap_or("-");
+            if let Some(mut hyphen) = shaper.shape(text, size, false, style, 0).into_iter().next() {
                 hyphen.annotation = true;
                 hyphen.char_len = 0;
                 hyphen.char_offset = u32::try_from(offset).unwrap_or(u32::MAX);
@@ -2590,7 +2671,15 @@ fn push_horizontal_text(
         if !style.shape.break_all {
             word_joins::mark_spaced_words(&mut glyphs, part, offset);
         }
-        offset += part.chars().count() + 1; // +1 for the soft hyphen
+        let chars: Vec<char> = part.chars().collect();
+        let source = WordSource {
+            chars: &chars,
+            offset,
+            soft_before: !first_part,
+            soft_after: parts.peek().is_some(),
+            hyphen: std::cell::OnceCell::new(),
+        };
+        offset += chars.len() + 1; // +1 for the soft hyphen
         let mut word: Vec<Glyph> = Vec::new();
         // 語に字が 1 つでもあるか。引用符や空白だけの並びは語にせず、1 字ずつの項目にして禁則の表で扱う。
         let mut has_letter = false;
@@ -2604,11 +2693,27 @@ fn push_horizontal_text(
                 // 見えない字は語を分けない（U+200B は折り返せる所なので、分ける）。
                 word.push(g);
             } else {
-                flush_word(shaper, &mut word, &mut has_letter, size, style, items);
+                flush_word(
+                    shaper,
+                    &source,
+                    &mut word,
+                    &mut has_letter,
+                    size,
+                    style,
+                    items,
+                );
                 push_spaced(items, Item::Glyph(g), size, false, style.shape.autospace);
             }
         }
-        flush_word(shaper, &mut word, &mut has_letter, size, style, items);
+        flush_word(
+            shaper,
+            &source,
+            &mut word,
+            &mut has_letter,
+            size,
+            style,
+            items,
+        );
         if let Some(joint) = joint {
             let trim = seams::Trim::of(style, false);
             seams::narrow(shaper, items, joint, trim, trim, false, || false);
@@ -2818,9 +2923,22 @@ fn is_word_joiner(c: char) -> bool {
     )
 }
 
+/// 語を取り出した、ソフトハイフンで区切った一続きの本文。
+struct WordSource<'a> {
+    chars: &'a [char],
+    /// `chars` の頭の、章の本文の中の字の番号。
+    offset: usize,
+    /// 頭の前と末尾の後ろに、ソフトハイフンがあるか。
+    soft_before: bool,
+    soft_after: bool,
+    /// 行末に描くハイフンの字形。語ごとに整形し直さないように、最初に使うときに作る。
+    hyphen: std::cell::OnceCell<Option<Arc<Glyph>>>,
+}
+
 /// たまった語を項目にする。字が 1 つもない（引用符や空白だけの）並びは、字ごとの項目にする。
 fn flush_word(
     shaper: &mut Shaper,
+    source: &WordSource<'_>,
     word: &mut Vec<Glyph>,
     has_letter: &mut bool,
     size: f32,
@@ -2829,7 +2947,7 @@ fn flush_word(
 ) {
     let glyphs = std::mem::take(word);
     if std::mem::take(has_letter) {
-        push_word(shaper, glyphs, size, style, items);
+        push_word(shaper, source, glyphs, size, style, items);
     } else {
         for g in glyphs {
             push_spaced(items, Item::Glyph(g), size, false, style.shape.autospace);
@@ -2837,146 +2955,136 @@ fn flush_word(
     }
 }
 
-/// Push one Latin word, pre-split at conservative hyphenation
-/// points (see [`hyphen_points`]) joined by zero-width
-/// [`Item::Hyphen`] markers. The line breaker only breaks there
-/// when the alternative is a badly underfull line or overflow.
+/// 欧文の語を 1 つ項目にする。辞書の切れ目（[`hyphenation_points`]）は項目に持たせるだけで、
+/// 行があふれた所（[`LineBreaker`]）で、断片と幅 0 の [`Item::Hyphen`] に割る。
 fn push_word(
     shaper: &mut Shaper,
+    source: &WordSource<'_>,
     word: Vec<Glyph>,
     size: f32,
     style: &RunStyle,
     items: &mut Vec<Item>,
 ) {
-    let chars: Vec<char> = word.iter().map(|g| g.ch).collect();
-    // 語の両端の引用符と空白は、ハイフンの位置の数え方に入れない（`“consecutive”` は `consecutive` と同じ位置で切る）。
-    let lead = chars.iter().take_while(|&&c| is_word_joiner(c)).count();
-    let trail = chars[lead..]
-        .iter()
-        .rev()
-        .take_while(|&&c| is_word_joiner(c))
-        .count();
-    let core = &chars[lead..chars.len() - trail];
-    let (limit_word, limit_before, limit_after) = style.shape.hyphenate_limit_chars;
-    let points = if style.shape.hyphens == Hyphens::Auto && core.len() >= limit_word {
-        hyphen_points(core)
-            .into_iter()
-            .filter(|&pt| pt >= limit_before && core.len() - pt >= limit_after)
-            .map(|pt| pt + lead)
-            .collect()
-    } else {
-        Vec::new()
-    };
-    if points.is_empty() || word.iter().any(|g| g.char_len != 1) {
-        push_spaced(
-            items,
-            Item::Sideways(word),
-            size,
-            false,
-            style.shape.autospace,
-        );
-        return;
-    }
-    let hyphen_text = style.shape.hyphenate_character.as_deref().unwrap_or("-");
-    let mut hyphen = shaper
-        .shape(hyphen_text, size, false, style, 0)
-        .into_iter()
-        .next();
-    if let Some(h) = &mut hyphen {
-        h.annotation = true;
-        h.char_len = 0;
-    }
-    let Some(hyphen) = hyphen else {
-        push_spaced(
-            items,
-            Item::Sideways(word),
-            size,
-            false,
-            style.shape.autospace,
-        );
-        return;
-    };
-    let mut start = 0usize;
-    for point in points {
-        push_spaced(
-            items,
-            Item::Sideways(word[start..point].to_vec()),
-            size,
-            false,
-            style.shape.autospace,
-        );
-        let mut glyph = hyphen.clone();
-        glyph.char_offset = word[point].char_offset;
-        items.push(Item::Hyphen {
-            glyph,
-            active: false,
-        });
-        start = point;
-    }
+    let points = hyphenation_points(shaper, source, &word, style);
+    let split = (!points.is_empty())
+        .then(|| {
+            source
+                .hyphen
+                .get_or_init(|| {
+                    let text = style.shape.hyphenate_character.as_deref().unwrap_or("-");
+                    let mut hyphen = shaper
+                        .shape(text, size, false, style, 0)
+                        .into_iter()
+                        .next()?;
+                    hyphen.annotation = true;
+                    hyphen.char_len = 0;
+                    Some(Arc::new(hyphen))
+                })
+                .clone()
+        })
+        .flatten()
+        .map(|hyphen| Arc::new(WordSplit { points, hyphen }));
     push_spaced(
         items,
-        Item::Sideways(word[start..].to_vec()),
+        Item::Sideways(word, split),
         size,
         false,
         style.shape.autospace,
     );
 }
 
-/// Conservative hyphenation points for a Latin word, as char
-/// indices to break before. No dictionary: only breaks that are
-/// almost always right in English — between doubled consonants
-/// (let-ter), between consonant clusters flanked by vowels
-/// (con-serv-ative, har-bours), and before common suffixes
-/// (hyphen-ation). At least three letters stay on each side and
-/// points are at least three letters apart. Words under eight
-/// letters, or containing anything but ASCII letters, never split.
-fn hyphen_points(word: &[char]) -> Vec<usize> {
-    if word.len() < 8 || !word.iter().all(|c| c.is_ascii_alphabetic()) {
+/// `word` を分けてよい所を、字形の番号（その字形の前で分ける）で返す。
+///
+/// 辞書は本文の字に当てる。合字は 1 つの字形なので、合字の中に落ちた切れ目は使わない。語の前後の
+/// 引用符や句読点は数えない。字でないもの（数字や `-` など）が中にある語と、ソフトハイフンに
+/// 接する語（本が分ける所を決めた語の一部）は、分けない。
+fn hyphenation_points(
+    shaper: &Shaper,
+    source: &WordSource<'_>,
+    word: &[Glyph],
+    style: &RunStyle,
+) -> Vec<usize> {
+    use hyphenate::WordLang;
+    let none = Vec::new();
+    if style.shape.hyphens != Hyphens::Auto {
+        return none;
+    }
+    let lang = match style.shape.word_lang.or(shaper.word_lang()) {
+        Some(lang @ (WordLang::English | WordLang::Cjk)) => lang,
+        Some(WordLang::Other) | None => return none,
+    };
+    // 短い語は、字形の範囲を調べる前にやめる。
+    if word.iter().map(|g| usize::from(g.char_len)).sum::<usize>()
+        < style.shape.hyphenate_limit_chars.0
+    {
+        return none;
+    }
+    let at = |g: &Glyph| (g.char_offset as usize).checked_sub(source.offset);
+    let (Some(start), Some(end)) = (
+        word.iter().filter_map(at).min(),
+        word.iter()
+            .filter_map(|g| Some(at(g)? + usize::from(g.char_len)))
+            .max(),
+    ) else {
+        return none;
+    };
+    if (source.soft_before && start == 0) || (source.soft_after && end == source.chars.len()) {
+        return none;
+    }
+    let Some(chars) = source.chars.get(start..end) else {
+        return none;
+    };
+    let mut next = 1;
+    word_points(chars, Some(lang), style.shape.hyphenate_limit_chars)
+        .into_iter()
+        .filter_map(|p| {
+            let offset = source.offset + start + p;
+            // 切れ目は小さい順に来るので、字形は前の続きから探す。
+            let rest = word.get(next..)?;
+            let found = rest.iter().position(|g| g.char_offset as usize >= offset)?;
+            next += found;
+            (word[next].char_offset as usize == offset).then_some(next)
+        })
+        .collect()
+}
+
+/// 語の字の並び（前後の引用符や句読点を含んでよい）を分けてよい所を、`chars` の中の番号で返す。
+/// 字でないもの（数字や `-` など）が中にある語は、分けない。
+fn word_points(
+    chars: &[char],
+    lang: Option<hyphenate::WordLang>,
+    (limit_word, limit_before, limit_after): (usize, usize, usize),
+) -> Vec<usize> {
+    use hyphenate::WordLang;
+    let Some(lang @ (WordLang::English | WordLang::Cjk)) = lang else {
+        return Vec::new();
+    };
+    let Some(lead) = chars.iter().position(|c| c.is_alphanumeric()) else {
+        return Vec::new();
+    };
+    let trail = chars
+        .iter()
+        .rev()
+        .take_while(|c| !c.is_alphanumeric())
+        .count();
+    let Some(mut core) = chars.get(lead..chars.len() - trail) else {
+        return Vec::new();
+    };
+    // 所有格の `’s` は落として引く（引用符は辞書の字に無い）。
+    if let [head @ .., '\'' | '\u{2019}', 's' | 'S'] = core {
+        core = head;
+    }
+    // 日本語・中国語・韓国語の中の欧文には、ASCII の語だけに英語の辞書を当てる。
+    if core.len() < limit_word || (lang == WordLang::Cjk && !core.iter().all(char::is_ascii)) {
         return Vec::new();
     }
-    let lower: Vec<char> = word.iter().map(|c| c.to_ascii_lowercase()).collect();
-    let vowel = |c: char| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u');
-    let consonant = |c: char| c.is_ascii_alphabetic() && !vowel(c) && c != 'y';
-    // Digraphs that must not be split apart.
-    let digraph = |a: char, b: char| {
-        matches!(
-            (a, b),
-            ('c', 'h')
-                | ('s', 'h')
-                | ('t', 'h')
-                | ('p', 'h')
-                | ('c', 'k')
-                | ('n', 'g')
-                | ('q', 'u')
-        )
+    let Some(patterns) = hyphenate::english() else {
+        return Vec::new();
     };
-    const SUFFIXES: &[&str] = &[
-        "tion", "sion", "ness", "ment", "able", "ible", "ingly", "edly", "ing", "est",
-    ];
     let mut points = Vec::new();
-    for i in 3..=lower.len() - 3 {
-        let (prev, next) = (lower[i - 1], lower[i]);
-        let doubled = prev == next && consonant(prev);
-        let cluster = consonant(prev)
-            && consonant(next)
-            && !digraph(prev, next)
-            && vowel(lower[i - 2])
-            && vowel(lower[i + 1]);
-        let suffix = i >= 4
-            && SUFFIXES.iter().any(|suf| {
-                // 残りを `String` に集めずに、先頭の文字だけを比べる（長い語で二次時間になった）。
-                lower.len() - i >= suf.len()
-                    && lower[i..i + suf.len()].iter().copied().eq(suf.chars())
-            });
-        if (doubled || cluster || suffix)
-            && points
-                .last()
-                .map(|&last: &usize| i - last >= 3)
-                .unwrap_or(true)
-        {
-            points.push(i);
-        }
-    }
+    patterns.points(core, &mut points);
+    points.retain(|&p| p >= limit_before && core.len() - p >= limit_after);
+    points.iter_mut().for_each(|p| *p += lead);
     points
 }
 
@@ -6953,7 +7061,7 @@ impl TextFloatPlanner {
                 Item::Glyph(g) => !g.annotation,
                 Item::Ruby { .. }
                 | Item::Tcy { .. }
-                | Item::Sideways(_)
+                | Item::Sideways(..)
                 | Item::VerticalRun(_)
                 | Item::Warichu { .. }
                 | Item::Math { .. } => true,
@@ -7493,7 +7601,11 @@ fn chapter_segments(
             .then(|| block.inlines.first().map(Inline::char_offset))
             .flatten()
             .map(|at| u32::try_from(at).unwrap_or(u32::MAX));
-        let mut flush_text = |segments: &mut Vec<Segment>, items: &mut Vec<Item>| {
+        let mut word_runs: Vec<word_runs::WordRun> = Vec::new();
+        let mut flush_text = |segments: &mut Vec<Segment>,
+                              items: &mut Vec<Item>,
+                              shaper: &mut Shaper,
+                              runs: &mut Vec<word_runs::WordRun>| {
             if let Some(at) = blank_at {
                 for item in items.iter_mut() {
                     item.for_each_glyph_mut(|glyph| {
@@ -7505,6 +7617,10 @@ fn chapter_segments(
                 }
             }
             word_joins::join_across_items(items, vertical);
+            if !vertical {
+                word_runs::split_joined_words(shaper, items, runs);
+            }
+            runs.clear();
             settle_ranges(items);
             settle_ruby_hang(items);
             // Indent/margin alone (e.g. before a floated image)
@@ -7515,7 +7631,7 @@ fn chapter_segments(
                     Item::Glyph(_)
                         | Item::Ruby { .. }
                         | Item::Tcy { .. }
-                        | Item::Sideways(_)
+                        | Item::Sideways(..)
                         | Item::VerticalRun(_)
                         | Item::Warichu { .. }
                         | Item::Math { .. }
@@ -7793,10 +7909,10 @@ fn chapter_segments(
                         ctx.elem,
                     );
                     if !(rule_style.display_none || rule_style.visibility_hidden) {
-                        flush_text(&mut segments, &mut items);
+                        flush_text(&mut segments, &mut items, shaper, &mut word_runs);
                         items.extend(rule_item(&rule_style, settings, font_aliases, vertical));
                         items.push(Item::Break(NO_BREAK_OFFSET));
-                        flush_text(&mut segments, &mut items);
+                        flush_text(&mut segments, &mut items, shaper, &mut word_runs);
                     }
                 }
                 continue;
@@ -7852,7 +7968,7 @@ fn chapter_segments(
                         .is_some_and(|w| !elems.chain(closed.id).ids().contains(&w.element));
                     if outside {
                         if let Some(open) = open_warichu.take() {
-                            folded += open.close(&mut items);
+                            folded += open.close(&mut items, &mut word_runs);
                             tail = None;
                         }
                     }
@@ -7893,7 +8009,7 @@ fn chapter_segments(
             }
             if open_warichu.as_ref().map(|w| w.element) != element {
                 if let Some(open) = open_warichu.take() {
-                    folded += open.close(&mut items);
+                    folded += open.close(&mut items, &mut word_runs);
                     // まとめた割注の中の字は、外の字と詰めない。
                     tail = None;
                 }
@@ -8266,13 +8382,10 @@ fn chapter_segments(
                             if vertical {
                                 // Horizontal span in vertical text:
                                 // sideways run.
-                                items.push(Item::Sideways(shaper.shape(
-                                    &t,
-                                    style.font_size,
-                                    false,
-                                    &run,
-                                    *char_offset,
-                                )));
+                                items.push(Item::Sideways(
+                                    shaper.shape(&t, style.font_size, false, &run, *char_offset),
+                                    None,
+                                ));
                             } else {
                                 items.push(Item::VerticalRun(shaper.shape(
                                     &t,
@@ -8391,6 +8504,24 @@ fn chapter_segments(
                                 seams::has_inline_edge(&style, vertical)
                             },
                         );
+                        // 語が項目をまたぐときに辞書を引き直せるように、本文の字を覚える。
+                        let word_lang = run.shape.word_lang.or(shaper.word_lang());
+                        if matches!(word_lang, Some(hyphenate::WordLang::English))
+                            || (word_lang == Some(hyphenate::WordLang::Cjk)
+                                && raw.bytes().any(|b| b.is_ascii_graphic()))
+                        {
+                            let chars = if before.0.is_some() || !ws_run.is_contiguous() {
+                                plain_chars(&raw, &before.positions(ws_run.raws()))
+                            } else {
+                                raw.chars().collect()
+                            };
+                            word_runs.push(word_runs::WordRun {
+                                items: items_before..items.len(),
+                                base: *char_offset,
+                                chars,
+                                style: run.clone(),
+                            });
+                        }
                     }
                     keep_within(&mut items[inline_from..], *char_offset, range.end().get());
                     shaper.keep_blanks = false;
@@ -9036,7 +9167,7 @@ fn chapter_segments(
                             });
                             continue;
                         }
-                        flush_text(&mut segments, &mut items);
+                        flush_text(&mut segments, &mut items, shaper, &mut word_runs);
                         segments.push(Segment::Image {
                             image: img,
                             chapter,
@@ -9128,7 +9259,7 @@ fn chapter_segments(
                 .is_some_and(|w| !elems.chain(closed.id).ids().contains(&w.element));
             if outside {
                 if let Some(open) = open_warichu.take() {
-                    open.close(&mut items);
+                    open.close(&mut items, &mut word_runs);
                     tail = None;
                 }
             }
@@ -9171,7 +9302,7 @@ fn chapter_segments(
         }
         truncate_counters(&mut counters, &block_counters);
         if let Some(open) = open_warichu.take() {
-            open.close(&mut items);
+            open.close(&mut items, &mut word_runs);
             tail = None;
         }
         // ::after generated content.
@@ -9217,9 +9348,9 @@ fn chapter_segments(
         }
         items.push(Item::Break(NO_BREAK_OFFSET));
         if block.tag == "caption" && block_style.caption_side == CaptionSide::Bottom {
-            flush_text(&mut deferred_caption, &mut items);
+            flush_text(&mut deferred_caption, &mut items, shaper, &mut word_runs);
         } else {
-            flush_text(&mut segments, &mut items);
+            flush_text(&mut segments, &mut items, shaper, &mut word_runs);
         }
         if block_style.page_break_after {
             segments.push(Segment::PageBreak(block_style.break_after_parity, None));
@@ -9584,7 +9715,7 @@ impl<'a> LineBreaker<'a> {
         // 次に来るのが字でなければ（空白・句読点・ルビ・画像など）、語の途中ではない。あふれた
         // 空きは読み飛ばしてあるので、直前の項目が空きのときも語の終わり。
         let letter = |i: &Item| {
-            matches!(i, Item::Glyph(_) | Item::Sideways(_) | Item::Tcy { .. })
+            matches!(i, Item::Glyph(_) | Item::Sideways(..) | Item::Tcy { .. })
                 && i.first_glyph().is_some_and(|g| is_hyphenated_letter(g.ch))
         };
         let mid_word = match self.carry.first() {
@@ -9652,6 +9783,10 @@ impl<'a> LineBreaker<'a> {
     }
 
     fn finish(&mut self, mut items: Vec<Item>, ends_paragraph: bool) -> Line {
+        // 字の間をそろえる行は、語の中の分ける位置にも空きを配る。
+        if self.inter_character {
+            split_all_words(&mut items);
+        }
         if !ends_paragraph && !self.nowrap {
             self.settle_hyphen(&mut items);
         }
@@ -9851,17 +9986,18 @@ impl<'a> LineBreaker<'a> {
         }
         let mut used: f32 = line.iter().map(|i| i.advance()).sum();
         if !self.nowrap && used > max_len {
+            split_all_words(&mut line);
             // The rest of a word split on the previous line is still wider than a line.
-            if let Some(Item::Sideways(glyphs)) = line.first() {
+            if let Some(Item::Sideways(glyphs, _)) = line.first() {
                 let wide = glyphs.iter().map(|g| g.advance).sum::<f32>() > max_len;
                 if wide && (self.break_long_words || wraps_long_word(glyphs)) {
                     let (head, tail) = split_word(glyphs, max_len);
                     self.carry = (!tail.is_empty())
-                        .then_some(Item::Sideways(tail))
+                        .then_some(Item::Sideways(tail, None))
                         .into_iter()
                         .chain(line.drain(1..))
                         .collect();
-                    return Some(self.finish(vec![Item::Sideways(head)], false));
+                    return Some(self.finish(vec![Item::Sideways(head, None)], false));
                 }
             }
             // 送った語が分ける位置を持ち、この行より長い（前の行より狭い行など）。収まる所で
@@ -10091,18 +10227,24 @@ impl<'a> LineBreaker<'a> {
                 continue;
             }
             let adv = item.advance();
+            if !self.nowrap && used + adv > max_len {
+                if let Some(pieces) = split_at_points(item) {
+                    self.replace_next(pieces);
+                    continue;
+                }
+            }
             if !self.nowrap && adv > max_len {
-                if let Item::Sideways(glyphs) = item {
+                if let Item::Sideways(glyphs, _) = item {
                     if (self.break_long_words || wraps_long_word(glyphs))
                         && line
                             .iter()
                             .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)))
                     {
                         let (head, tail) = split_word(glyphs, max_len - used);
-                        line.push(Item::Sideways(head));
+                        line.push(Item::Sideways(head, None));
                         self.consume();
                         if !tail.is_empty() {
-                            self.carry = vec![Item::Sideways(tail)];
+                            self.carry = vec![Item::Sideways(tail, None)];
                         }
                         return Some(self.finish(line, false));
                     }
@@ -10134,6 +10276,7 @@ impl<'a> LineBreaker<'a> {
                         .unwrap_or(item),
                     _ => item,
                 };
+                split_tail_words(&mut line);
                 let mut carry = Vec::new();
                 if keep_joined(&mut line, &mut carry, next, max_len) {
                     self.carry = carry;
@@ -10484,7 +10627,7 @@ fn item_font(item: &Item) -> f32 {
         Item::Glyph(g) => g.font_size,
         Item::Ruby { base, .. } => glyph_max(base),
         Item::Tcy { glyphs, cell } => glyph_max(glyphs).max(*cell),
-        Item::Sideways(glyphs) => glyph_max(glyphs),
+        Item::Sideways(glyphs, _) => glyph_max(glyphs),
         Item::VerticalRun(glyphs) => glyph_max(glyphs),
         Item::Warichu { size, .. } => *size,
         // Cross size converted back through the 1.35 factor
@@ -11067,7 +11210,7 @@ fn place_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: 
                 }
                 y += cell;
             }
-            Item::Sideways(glyphs) => {
+            Item::Sideways(glyphs, _) => {
                 for g in glyphs {
                     let cell_x = x_center - g.font_size / 2.0 + g.baseline_shift() * g.font_size;
                     decorate(page, g, cell_x, y, g.font_size, g.advance, true);
@@ -11334,7 +11477,7 @@ fn item_top(item: &Item) -> f32 {
     }
     match item {
         Item::Glyph(g) => glyph_top(g),
-        Item::Sideways(glyphs) => glyphs.iter().map(glyph_top).fold(0.0, f32::max),
+        Item::Sideways(glyphs, _) => glyphs.iter().map(glyph_top).fold(0.0, f32::max),
         Item::Ruby { base, rt, left, .. } => {
             let base_size = base.first().map_or(0.0, |g| g.font_size);
             let reading = rt.first().map_or(0.0, |g| g.font_size);
@@ -11363,7 +11506,7 @@ fn room_below(line: &Line, next: Option<(&Line, f32)>) -> f32 {
     };
     let plain = next.items.iter().all(|item| match item {
         Item::Glyph(g) => glyph(g),
-        Item::Sideways(glyphs) | Item::Tcy { glyphs, .. } => glyphs.iter().all(glyph),
+        Item::Sideways(glyphs, _) | Item::Tcy { glyphs, .. } => glyphs.iter().all(glyph),
         // 式の上の端は、下で数える。
         Item::Math { .. } => true,
         Item::Ruby { .. } | Item::Warichu { .. } | Item::InlineImage { .. } => false,
@@ -11513,7 +11656,7 @@ fn place_row(
             }
             // 語にまとめた字も、1 字ずつの字と同じく `vertical-align` の
             // 上げ下げ（`baseline_shift`）を基線に反映する。
-            Item::Sideways(glyphs) => {
+            Item::Sideways(glyphs, _) => {
                 for g in glyphs {
                     let gy = y_top + pitch
                         - g.font_size
@@ -11903,6 +12046,36 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
             continue;
         }
         let gap = std::mem::take(&mut space);
+        // 分けられる語は、割らずに断片の幅を順に数える。
+        if let Item::Sideways(word, Some(split)) = item {
+            let mut start = 0;
+            let mut first = item.joined() && count < MAX_JOINED;
+            for &point in split.points.iter().chain(std::iter::once(&word.len())) {
+                let width: f32 = word
+                    .get(start..point)
+                    .into_iter()
+                    .flatten()
+                    .map(|g| g.advance)
+                    .sum();
+                if std::mem::take(&mut first) {
+                    run += gap + width;
+                    count += 1;
+                } else {
+                    run = width;
+                    count = 1;
+                }
+                // 最後の断片のほかは、ここで行が終わるとハイフンが付く。
+                let hyphen = if point < word.len() {
+                    split.hyphen.advance
+                } else {
+                    0.0
+                };
+                best = best.max(run + hyphen).max(run);
+                shrunk = shrunk.max(run + hyphen).max(run);
+                start = point;
+            }
+            continue;
+        }
         if item.joined() && count < MAX_JOINED {
             run += gap + item.advance();
             count += 1;
@@ -11925,7 +12098,7 @@ fn anywhere_width(item: &Item) -> Option<f32> {
     let anywhere = |g: &Glyph| g.wrap == WordWrap::Anywhere;
     match item {
         Item::Glyph(g) if anywhere(g) => Some(g.advance),
-        Item::Sideways(glyphs) if glyphs.first().is_some_and(anywhere) => {
+        Item::Sideways(glyphs, _) if glyphs.first().is_some_and(anywhere) => {
             Some(glyphs.iter().map(|g| g.advance).fold(0.0, f32::max))
         }
         _ => None,
@@ -14154,6 +14327,11 @@ fn layout_chapters_inner(
         .with_run_shared(run.shared)
         .with_own_fonts(font_aliases)
         .with_han(han)
+        .with_word_lang(
+            book.metadata()
+                .word_lang()
+                .or_else(|| settings.default_word_lang()),
+        )
         .with_generic_families(&settings.generic_families)
         .with_body_family(&settings.font_family)
         .with_latin_family(settings.latin_font_family.as_deref())
@@ -16797,42 +16975,359 @@ mod variation_tests {
 mod hyphen_tests {
     use super::*;
 
-    fn points(word: &str) -> Vec<usize> {
-        hyphen_points(&word.chars().collect::<Vec<_>>())
+    /// 切れ目に `-` を入れて返す。`parts` は、語を組んだ項目の並び。
+    fn split(text: &str, word_lang: Option<hyphenate::WordLang>) -> String {
+        let mut fs = FontSystem::new();
+        fs.db_mut()
+            .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
+        let mut shaper = Shaper::new(&mut fs);
+        let mut style =
+            RunStyle::from_computed(&ComputedStyle::default(), &LayoutSettings::default(), &[]);
+        std::rc::Rc::make_mut(&mut style.shape).word_lang = word_lang;
+        let mut items = Vec::new();
+        push_horizontal_text(&mut shaper, text, 40.0, &style, 0, &mut items);
+        split_all_words(&mut items);
+        items
+            .iter()
+            .map(|item| match item {
+                Item::Sideways(glyphs, _) => glyphs.iter().map(|g| g.ch).collect(),
+                Item::Glyph(g) => g.ch.to_string(),
+                Item::Hyphen { .. } => "-".to_string(),
+                _ => String::new(),
+            })
+            .collect()
+    }
+
+    /// 欧文の本を幅 `width` で組み、行（下端が同じ字）ごとの字と、本文の右端を超えた字の有無を返す。
+    fn english_lines(xhtml: &str, width: f32) -> (Vec<String>, bool) {
+        let mut fs = FontSystem::new();
+        fs.db_mut()
+            .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
+        let book = super::element_language_tests::book_of(xhtml);
+        let settings = LayoutSettings {
+            page_width: width,
+            page_height: 4000.0,
+            margin: Some(0.0),
+            font_size: 20.0,
+            writing_mode: Some(WritingMode::Horizontal),
+            default_language: Some("en".to_string()),
+            ..LayoutSettings::default()
+        };
+        let outcome = layout_chapter(&mut fs, &book, 0, &settings, &[]);
+        let mut rows: std::collections::BTreeMap<i64, Vec<(f32, char)>> = Default::default();
+        let mut overflow = false;
+        for page in &outcome.pages {
+            for item in &page.items {
+                let DisplayItem::Glyph(g) = item else {
+                    continue;
+                };
+                // 浮きの箱の字（`0`）は、段落の字ではない。
+                if g.ch != '0' {
+                    overflow |= g.x + g.cell_w > width + 0.5;
+                    // small-caps の小さい字も同じ行になるように、下端でまとめる。
+                    rows.entry(((g.y + g.cell_h) * 4.0).round() as i64)
+                        .or_default()
+                        .push((g.x, g.ch));
+                }
+            }
+        }
+        let lines = rows
+            .into_values()
+            .map(|mut row| {
+                row.sort_by(|a, b| a.0.total_cmp(&b.0));
+                row.into_iter().map(|(_, c)| c).collect()
+            })
+            .collect();
+        (lines, overflow)
+    }
+
+    /// 行の並びをつないだ字が、本文の字の並びから空白とハイフンを除いたものと同じ。
+    fn assert_keeps_text(lines: &[String], text: &str, width: f32) {
+        let strip = |s: &str| -> String {
+            s.chars()
+                .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '\u{2010}'))
+                .collect()
+        };
+        assert_eq!(
+            strip(&lines.concat()),
+            strip(text),
+            "width {width} {lines:?}"
+        );
     }
 
     #[test]
-    fn conservative_points() {
-        assert_eq!(points("international"), vec![5]); // inter-national
-        assert_eq!(points("hyphenation"), vec![7]); // hyphen-ation
-        assert_eq!(points("conservative"), vec![3, 6]); // con-serv-ative
-        assert_eq!(points("typesetting"), vec![7]); // typeset-ting
-        assert_eq!(points("harbours"), vec![3]); // har-bours
-        assert_eq!(points("letter"), Vec::<usize>::new()); // too short
-        assert_eq!(points("abc12345"), Vec::<usize>::new()); // not letters
-        assert_eq!(points("strengths"), Vec::<usize>::new()); // no safe point
+    fn a_split_word_stays_in_order_when_the_next_line_is_narrower() {
+        // 2 行目から狭くなる段落と、浮きの横の段落。語は要素で分かれている。
+        let word = "incompre<em>hensibili</em>ties";
+        let styles = [
+            "text-indent:-5em;padding-left:5em",
+            "text-indent:-9em;padding-left:9em",
+        ];
+        for width in (240..520).step_by(7) {
+            let width = width as f32;
+            for style in styles {
+                let (lines, overflow) = english_lines(
+                    &format!(r#"<p style="{style}">of the {word} and {word} of</p>"#),
+                    width,
+                );
+                assert_keeps_text(
+                    &lines,
+                    "oftheincomprehensibilitiesandincomprehensibilitiesof",
+                    width,
+                );
+                assert!(!overflow, "width {width} {lines:?}");
+            }
+            let (lines, overflow) = english_lines(
+                &format!(
+                    r#"<div style="float:right;width:100px;height:60px">0</div><p>of the {word} and {word} of {word}</p>"#
+                ),
+                width,
+            );
+            assert_keeps_text(
+                &lines,
+                &format!("ofthe{0}and{0}of{0}", "incomprehensibilities"),
+                width,
+            );
+            assert!(!overflow, "width {width} {lines:?}");
+        }
+    }
+
+    #[test]
+    fn punctuation_after_a_split_point_follows_a_word_longer_than_the_line() {
+        for width in (60..240).step_by(3) {
+            let width = width as f32;
+            for (markup, text) in [
+                ("incomprehensibilities, of", "incomprehensibilities,of"),
+                (
+                    "(incompre<b>hensibilities</b>).",
+                    "(incomprehensibilities).",
+                ),
+                (
+                    "hyphen<i>ation</i>; hyphenation!",
+                    "hyphenation;hyphenation!",
+                ),
+            ] {
+                let (lines, _) = english_lines(&format!("<p>{markup}</p>"), width);
+                assert_keeps_text(&lines, text, width);
+                // 句読点と閉じ括弧は、行の頭に置かない。
+                assert!(
+                    lines
+                        .iter()
+                        .all(|l| !l.starts_with([',', '.', ';', '!', ')'])),
+                    "width {width} {lines:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_earlier_part_of_a_word_split_across_elements_still_breaks() {
+        // 後ろの部分の切れ目がどれも収まらないときは、前の部分の切れ目で分ける。
+        let (lines, _) = english_lines("<p>through the extra<em>ordinary!</em></p>", 120.0);
+        let (whole, _) = english_lines("<p>through the extraordinary!</p>", 120.0);
+        assert_eq!(lines, whole);
+    }
+
+    #[test]
+    fn a_word_in_pieces_breaks_where_the_whole_word_breaks() {
+        // 要素の境・small-caps・頭の 1 字の要素で分かれた語も、語全体を辞書で引く。
+        let chars: Vec<char> = "incomprehensibilities".chars().collect();
+        let points = word_points(&chars, Some(hyphenate::WordLang::English), (5, 2, 3));
+        let whole: Vec<Vec<String>> = (60..400)
+            .step_by(10)
+            .map(|w| english_lines("<p>one incomprehensibilities two</p>", w as f32).0)
+            .collect();
+        for body in [
+            "<p>one incompre<em>hensibili</em>ties two</p>",
+            "<p>one <span>i</span>ncomprehensibilities two</p>",
+            "<p>one in<span>com</span>pre<span>hen</span>sibilities two</p>",
+            "<p>one <span style=\"font-variant: small-caps\">Incomprehensibilities</span> two</p>",
+        ] {
+            for (i, w) in (60..400).step_by(10).enumerate() {
+                let got = english_lines(body, w as f32).0;
+                let lower: Vec<String> = got.iter().map(|l| l.to_lowercase()).collect();
+                // small-caps は字の幅が変わるので、行の位置ではなく切れ目の集まりを比べる。
+                if body.contains("small-caps") {
+                    // small-caps は字の幅が変わるので、行の位置ではなく切れ目の集まりを比べる。
+                    let text = lower.concat().replace(['-', ' '], "");
+                    assert_eq!(text, "oneincomprehensibilitiestwo", "{body} {w}");
+                    let mut at = 0;
+                    for line in &lower {
+                        at += line.chars().filter(|c| !matches!(c, '-' | ' ')).count();
+                        if line.ends_with('-') {
+                            assert!(points.contains(&(at - 3)), "{body} {w}: {got:?}");
+                        }
+                    }
+                } else {
+                    assert_eq!(got, whole[i], "{body} {w}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_or_undetermined_lang_is_not_hyphenated() {
+        for lang in ["", "und", "und-Latn"] {
+            let body = format!("<p lang=\"{lang}\">one incomprehensibilities two</p>");
+            for w in (60..300).step_by(20) {
+                let (lines, _) = english_lines(&body, w as f32);
+                assert!(
+                    !lines.iter().any(|l| l.ends_with('-')),
+                    "{lang} {w}: {lines:?}"
+                );
+            }
+        }
+        // 親が `und` でも、子の言語は使う。
+        let (lines, _) = english_lines(
+            "<p lang=\"und\"><span lang=\"en\">one incomprehensibilities two</span></p>",
+            120.0,
+        );
+        assert!(lines.iter().any(|l| l.ends_with('-')), "{lines:?}");
+    }
+
+    #[test]
+    fn a_possessive_is_hyphenated_like_the_word_without_it() {
+        for word in ["incomprehensibility's", "incomprehensibility\u{2019}s"] {
+            let chars: Vec<char> = word.chars().collect();
+            let points = word_points(&chars, Some(hyphenate::WordLang::English), (5, 2, 3));
+            let plain: Vec<char> = "incomprehensibility".chars().collect();
+            assert_eq!(
+                points,
+                word_points(&plain, Some(hyphenate::WordLang::English), (5, 2, 3)),
+                "{word}"
+            );
+            assert!(!points.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_soft_hyphen_draws_the_hyphenate_character() {
+        let (lines, _) = english_lines(
+            "<p style=\"hyphenate-character: '='\">one incompre\u{ad}hensibilities</p>",
+            140.0,
+        );
+        assert!(lines.iter().any(|l| l.ends_with("incompre=")), "{lines:?}");
+    }
+
+    #[test]
+    fn an_ascii_word_in_japanese_text_splits_with_a_hyphen() {
+        let body = "<p lang=\"ja\">これはincomprehensibilitiesという語です。</p>";
+        let (lines, overflow) = english_lines(body, 160.0);
+        assert!(!overflow, "{lines:?}");
+        assert!(lines.iter().any(|l| l.ends_with('-')), "{lines:?}");
+    }
+
+    /// 欧文の本を幅 `width` で組んだ、最初のページ。
+    fn english_page(xhtml: &str, width: f32, css: &str) -> crate::Page {
+        let mut book = super::element_language_tests::book_of(xhtml);
+        book.css = css.to_string();
+        let mut fs = FontSystem::new();
+        fs.db_mut()
+            .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
+        let settings = LayoutSettings {
+            page_width: width,
+            page_height: 4000.0,
+            margin: Some(0.0),
+            font_size: 20.0,
+            writing_mode: Some(WritingMode::Horizontal),
+            default_language: Some("en".to_string()),
+            ..LayoutSettings::default()
+        };
+        layout_chapter(&mut fs, &book, 0, &settings, &[])
+            .pages
+            .remove(0)
+    }
+
+    #[test]
+    fn a_hyphen_of_a_split_word_is_not_part_of_the_text() {
+        let body = "<p>one incomprehensibilities two</p>";
+        let page = english_page(body, 110.0, "p { text-align: justify }");
+        let glyphs: Vec<_> = page
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::Glyph(g) => Some(g),
+                _ => None,
+            })
+            .collect();
+        let hyphens: Vec<_> = glyphs.iter().filter(|g| g.ch == '-').collect();
+        assert!(!hyphens.is_empty());
+        for hyphen in &hyphens {
+            assert_eq!(hyphen.char_len, 0);
+            assert!(hyphen.annotation());
+        }
+        // 語の範囲の矩形は、ハイフンで分かれた全部の行に出る。
+        let letters: Vec<_> = glyphs
+            .iter()
+            .filter(|g| g.ch.is_ascii_alphabetic() && (4..25).contains(&g.char_offset))
+            .collect();
+        let rows: std::collections::BTreeSet<i64> =
+            letters.iter().map(|g| (g.y * 4.0) as i64).collect();
+        assert!(rows.len() > 1);
+        let range = crate::TextRange::new(CharOffset::new(4), CharOffset::new(25));
+        let rects = page.rects_for_range(crate::ChapterRange::new(
+            page.range().chapter_index(),
+            range,
+        ));
+        assert_eq!(rects.len(), rows.len(), "{rects:?}");
+        // 両端揃えでも、分けた語の字の間には空きを配らない。
+        for pair in letters.windows(2) {
+            if (pair[0].y - pair[1].y).abs() < 0.5 && pair[1].char_offset == pair[0].char_offset + 1
+            {
+                assert!(
+                    pair[1].x - (pair[0].x + pair[0].cell_w) < 1.0,
+                    "{} {}",
+                    pair[0].ch,
+                    pair[1].ch
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn words_split_where_the_english_patterns_split_them() {
+        use hyphenate::WordLang::{Cjk, English, Other};
+        let en = Some(English);
+        assert_eq!(split("hyphenation", en), "hy-phen-ation");
+        // `ff` は 1 つの字形になるので、その中の切れ目は使わない（ここでは字形の頭の字だけが並ぶ）。
+        assert_eq!(split("different", en), "difer-ent");
+        assert_eq!(split("algorithm", en), "al-go-rithm");
+        // 語の前後の引用符や句読点は、数えない。
+        assert_eq!(split("(hyphenation),", en), "(hy-phen-ation),");
+        // 数字や `-` が中にある語は、分けない。
+        assert_eq!(split("hyphenation2", en), "hyphenation2");
+        assert_eq!(split("hyphen-ation", en), "hyphen-ation");
+        // 辞書の無い言語と、言語の分からない語は、分けない。
+        assert_eq!(split("hyphenation", Some(Other)), "hyphenation");
+        assert_eq!(split("hyphenation", None), "hyphenation");
+        // 日本語などの中の欧文は、ASCII の語だけを英語として分ける。
+        assert_eq!(split("hyphenation", Some(Cjk)), "hy-phen-ation");
+        assert_eq!(split("préhistorique", Some(Cjk)), "préhistorique");
+    }
+
+    #[test]
+    fn a_word_next_to_a_soft_hyphen_is_split_only_there() {
+        let en = Some(hyphenate::WordLang::English);
+        assert_eq!(split("hyphen\u{ad}ation", en), "hyphen-ation");
+        // ソフトハイフンに接しない語は、辞書で分ける。
+        assert_eq!(
+            split("algorithm hy\u{ad}phen algorithm", en),
+            "al-go-rithm hy-phen al-go-rithm"
+        );
     }
 
     #[test]
     fn very_long_words_are_scanned_in_linear_time() {
-        // 残りを `String` に集めていた頃は、10 万字の語に 1 分近くかかった（二次時間）。
-        crate::test_scaling::assert_not_quadratic(
-            "語の長さ（ハイフンの位置）",
-            3_000,
-            |repeats| {
-                let word = "hyphenation".repeat(repeats);
-                // 小さい方の測定が手元のデバッグビルドで 100 ミリ秒ほどになる回数。
-                crate::test_scaling::repeat_timed(7, || {
-                    let started = crate::test_scaling::Stopwatch::start();
-                    let found = points(&word);
-                    let took = started.elapsed();
-                    assert!(!found.is_empty());
-                    took
-                })
-            },
-        );
-        // 接尾辞の判定が、語の終わりの手前でも正しい。
-        assert_eq!(points("hyphenation"), vec![7]);
+        crate::test_scaling::assert_not_quadratic("語の長さ（分け目）", 500, |repeats| {
+            let word = "hyphenation".repeat(repeats);
+            crate::test_scaling::repeat_timed(7, || {
+                let started = crate::test_scaling::Stopwatch::start();
+                let split = split(&word, Some(hyphenate::WordLang::English));
+                let took = started.elapsed();
+                assert_eq!(split.len(), word.len());
+                took
+            })
+        });
     }
 
     #[test]
@@ -16881,6 +17376,7 @@ mod hyphen_tests {
                 text_orientation: TextOrientation::Mixed,
                 han: None,
                 han_off: false,
+                word_lang: None,
             }),
             paint: PaintStyle {
                 text_color: [0, 0, 0, 255],
@@ -16908,13 +17404,14 @@ mod hyphen_tests {
             0,
             &mut items,
         );
+        split_all_words(&mut items);
         // word chunk, hyphen marker, word chunk; no shy glyph.
         assert_eq!(items.len(), 3);
         assert!(matches!(items[1], Item::Hyphen { active: false, .. }));
         let chars: String = items
             .iter()
             .filter_map(|i| match i {
-                Item::Sideways(glyphs) => Some(glyphs.iter().map(|g| g.ch).collect::<String>()),
+                Item::Sideways(glyphs, _) => Some(glyphs.iter().map(|g| g.ch).collect::<String>()),
                 _ => None,
             })
             .collect();
@@ -17658,10 +18155,10 @@ mod glyph_tests {
         let items = Vec::new();
         let mut breaker = LineBreaker::new(&items);
         breaker.carry = vec![
-            Item::Sideways(vec![glyph('a', 30.0, false)]),
+            Item::Sideways(vec![glyph('a', 30.0, false)], None),
             hyphen_point(),
-            Item::Sideways(vec![glyph('b', 30.0, false)]),
-            Item::Sideways(vec![glyph('c', 20.0, true)]),
+            Item::Sideways(vec![glyph('b', 30.0, false)], None),
+            Item::Sideways(vec![glyph('c', 20.0, true)], None),
         ];
         let line = breaker.next_line(65.0).unwrap();
         assert!(
@@ -17688,13 +18185,13 @@ mod glyph_tests {
         let (head, tail) = split_word(&word[1..], 40.0);
         assert_eq!((head.len(), tail.len()), (2, 0));
 
-        let items = vec![Item::Sideways(word.to_vec())];
+        let items = vec![Item::Sideways(word.to_vec(), None)];
         let mut breaker = LineBreaker::new(&items);
         breaker.break_long_words = true;
         let lines: Vec<usize> = std::iter::from_fn(|| breaker.next_line(40.0))
             .take(5)
             .map(|line| match line.items.as_slice() {
-                [Item::Sideways(glyphs)] => glyphs.len(),
+                [Item::Sideways(glyphs, _)] => glyphs.len(),
                 _ => 0,
             })
             .collect();
@@ -17705,12 +18202,12 @@ mod glyph_tests {
     #[test]
     fn many_opening_brackets_before_a_carried_word_are_moved_once() {
         let n = 1_000;
-        let items = vec![Item::Sideways(vec![glyph('b', 50.0, false)])];
+        let items = vec![Item::Sideways(vec![glyph('b', 50.0, false)], None)];
         let mut breaker = LineBreaker::new(&items);
         breaker.max_len = 40.0;
         let mut line = vec![Item::Glyph(glyph('a', 20.0, false))];
         line.extend((0..n).map(|_| Item::Glyph(glyph('「', 0.0, false))));
-        line.push(Item::Sideways(vec![glyph('b', 30.0, false)]));
+        line.push(Item::Sideways(vec![glyph('b', 30.0, false)], None));
         line.push(hyphen_point());
         OPENING_CARRY_WORK.with(|c| c.set(0));
         breaker.settle_hyphen(&mut line);

@@ -526,7 +526,8 @@ fn many_inline_elements_do_not_take_quadratic_time() {
 /// 要素で分かれた語をハイフンの位置まで戻して分けるときは、行末にハイフンを描く。
 #[test]
 fn a_hyphenated_word_split_by_an_element_draws_its_hyphen() {
-    let body = "<p>consider<em>ation</em> consider<em>ation</em> consider<em>ation</em></p>";
+    let body =
+        "<p lang=\"en\">consider<em>ation</em> consider<em>ation</em> consider<em>ation</em></p>";
     let text: Vec<char> = "consideration consideration consideration"
         .chars()
         .collect();
@@ -976,4 +977,36 @@ fn words_next_to_ruby_never_break_without_a_hyphen() {
             );
         }
     }
+}
+
+/// タブの展開で組む字が本文より長くなっても、要素で分かれた語は、本文の同じ所で分ける。
+#[test]
+fn an_expanded_tab_does_not_move_the_hyphenation_points() {
+    let body = |gap: &str| {
+        format!(
+            "<p lang=\"en\">aaaaaaaa{gap}incompre<em>hensibili</em>ties{gap}\
+             incompre<em>hensibili</em>ties</p>"
+        )
+    };
+    // 行末にハイフンを描いた所の、次の行の頭の本文の位置。
+    let splits = |gap: &str| -> std::collections::BTreeSet<u32> {
+        let mut out = std::collections::BTreeSet::new();
+        for width in (140..420).step_by(3) {
+            let lines = lines(
+                &body(gap),
+                "p { white-space: pre-wrap; tab-size: 4 }",
+                false,
+                width as f32,
+            );
+            for pair in lines.windows(2) {
+                if pair[0].iter().any(|g| g.ch == '-') {
+                    out.extend(pair[1].iter().map(|g| g.char_offset).min());
+                }
+            }
+        }
+        out
+    };
+    let (space, tab) = (splits(" "), splits("\t"));
+    assert!(!tab.is_empty());
+    assert_eq!(tab, space);
 }

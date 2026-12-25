@@ -31,6 +31,7 @@ use crate::book::Book;
 #[cfg(test)]
 use crate::display::Page;
 use crate::fonts::LayoutEnvironmentKey;
+use crate::layout::hyphenate::WordLang;
 use crate::location::{BookPosition, CharOffset, PageBounds};
 use crate::pagination::{PageSpan, Pagination};
 use crate::reading::{self, PageLabel, PageProgress};
@@ -300,6 +301,10 @@ pub(crate) fn book_cache_key(book: &Book) -> u64 {
     }
     // 欧文の本は本文の家族が変わる。本の言語がそう言うときだけ書く。本文の見本は章の中身で決まり、
     // 章は上で書いている。
+    // 英語の本は語を辞書で分ける。ほかの欧文の本と組みが違う。
+    if book.metadata().word_lang() == Some(WordLang::English) {
+        h.str("english-book");
+    }
     if book.metadata().latin_by_language() == Some(true) {
         h.str("latin-book");
     }
@@ -483,6 +488,9 @@ pub(crate) fn settings_cache_key(settings: &LayoutSettings) -> u64 {
     if rounded.default_latin() {
         h.str("default-latin");
     }
+    if rounded.default_word_lang() == Some(WordLang::English) {
+        h.str("default-english");
+    }
     // 既定の値では書かず、前の設定の鍵を変えない。列挙の番号は保存されるので固定する。
     if *hyphenation != Hyphenation::Auto {
         h.str("hyphenation");
@@ -553,6 +561,7 @@ impl PaginationCache {
     /// formula began to be made taller, which moves page boundaries, when the glyphs of a
     /// formula began to carry the offsets of the characters they come from, which moves the
     /// ranges of pages that hold formulas,
+    /// when Latin words began to be split with the bundled dictionary of American English,
     /// and when the fonts of a book entered the book key.
     pub const FORMAT: u32 = 13;
 
@@ -1206,9 +1215,12 @@ mod tests {
             assert_eq!(key(Some(tag)), key(None), "{tag:?}");
         }
         // A language other than Japanese, Korean and Chinese makes books without a language Latin books.
-        assert_ne!(key(Some("en-US")), key(None));
-        assert_eq!(key(Some("en-US")), key(Some("fr")));
+        assert_ne!(key(Some("fr")), key(None));
+        assert_eq!(key(Some("fr")), key(Some("de")));
         assert_ne!(key(Some("en-US")), key(Some("ja")));
+        // English words are split with the English patterns, so English has its own key.
+        assert_eq!(key(Some("en-US")), key(Some("en")));
+        assert_ne!(key(Some("en-US")), key(Some("fr")));
     }
 
     /// The language of the book is in the key as the form it decides, read by the one function
@@ -1238,9 +1250,12 @@ mod tests {
         for tag in ["", "und"] {
             assert_eq!(key(Some(tag), &[]), none, "{tag:?}");
         }
-        // A language other than Japanese, Korean and Chinese: a Latin book, the same key for all of them.
-        assert_ne!(key(Some("en-US"), &[]), none);
-        assert_eq!(key(Some("en-US"), &[]), key(Some("fr"), &[]));
+        // A language other than Japanese, Korean and Chinese: a Latin book, the same key for all of
+        // them but English, whose words are split with the English patterns.
+        assert_ne!(key(Some("fr"), &[]), none);
+        assert_eq!(key(Some("fr"), &[]), key(Some("de"), &[]));
+        assert_eq!(key(Some("en-US"), &[]), key(Some("en"), &[]));
+        assert_ne!(key(Some("en-US"), &[]), key(Some("fr"), &[]));
     }
 
     /// A `lang` inside a chapter changes how the chapter looks, and the chapter text is in the key of

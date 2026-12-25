@@ -1,5 +1,6 @@
 //! 文字列を整形して、字形（`Glyph`）の列にする `Shaper`。
 
+use super::hyphenate::WordLang;
 use super::native_shaper::{RawGlyph, ShapeLevels};
 use super::{
     east_asian_width, narrowed_pair, resolve_font_alias_entry, resolve_transform,
@@ -73,6 +74,7 @@ pub(super) struct Shaper<'a> {
     body: Option<FamilyChoice>,
     /// 欧文の本か（`latin_book`）。
     latin: bool,
+    word_lang: Option<WordLang>,
     /// 総称を書いていない字で、明朝の段を使うか（`setting_wants_mincho`）。最初に使うときに決める。
     setting_mincho: Option<bool>,
     /// システムや利用者の字体の面があるか。無いと、代わりの字体を探しても何も見つからない（本の字体は
@@ -193,6 +195,7 @@ impl<'a> Shaper<'a> {
             body: None,
             latin: false,
             front_ink: HashMap::new(),
+            word_lang: None,
             setting_mincho: None,
             has_other_fonts,
             own: Vec::new(),
@@ -351,6 +354,16 @@ impl<'a> Shaper<'a> {
     }
 
     /// 欧文の本かを渡す。
+    pub(super) fn with_word_lang(mut self, lang: Option<WordLang>) -> Self {
+        self.word_lang = lang;
+        self
+    }
+
+    /// 要素が言語を示さない語の、辞書の選び方（本の言語、設定の既定の順）。
+    pub(super) fn word_lang(&self) -> Option<WordLang> {
+        self.word_lang
+    }
+
     pub(super) fn with_latin(mut self, latin: bool) -> Self {
         self.latin = latin;
         self

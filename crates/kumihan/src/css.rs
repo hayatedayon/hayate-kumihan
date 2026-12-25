@@ -17,6 +17,7 @@
 use crate::color::Color;
 use crate::display::{ClipCoord, ClipPath, FilterFn, Gradient, GradientKind, Shadow};
 use crate::html::ElemRef;
+use crate::layout::hyphenate::WordLang;
 use crate::PageSide;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -3506,6 +3507,20 @@ impl StyleSheet {
                 {
                     style.flags.set_han_off(true);
                 }
+                // `lang=""` と `und` は「分からない」という指定なので、親の言語を引き継がない。
+                if let Some(tag) = own_lang_attr(elem) {
+                    let unknown = tag.trim().is_empty()
+                        || tag
+                            .trim()
+                            .split(['-', '_'])
+                            .next()
+                            .is_some_and(|p| p.eq_ignore_ascii_case("und"));
+                    if unknown {
+                        style.flags.set_word_lang(Some(WordLang::Other));
+                    } else if let Some(lang) = WordLang::of_tag(tag) {
+                        style.flags.set_word_lang(Some(lang));
+                    }
+                }
             }
         }
         let parent_font = if is_root {
@@ -4269,8 +4284,9 @@ pub(crate) fn resolve_light_dark(value: &str, scheme: crate::ColorScheme) -> Opt
 /// - CSS の `color-scheme`。`light-dark()` が取る側を決める。
 ///
 /// - CSS の `vertical-align` の `middle`・`top`・`bottom`。
+/// - 要素の言語（`xml:lang`・`lang`）が決めた、語を分ける辞書の選び方。
 ///
-/// 上の 2 つは継ぎ、`all` でも `han_off` は消えない。`vertical-align` は継がないので、子の計算の初めに戻す。
+/// 上の 2 つと言語は継ぎ、`all` でも `han_off` は消えない。`vertical-align` は継がないので、子の計算の初めに戻す。
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct CascadeFlags(u8);
 
@@ -4279,6 +4295,7 @@ impl CascadeFlags {
     /// 祖先か自分の `style` 属性に配色の語がある。継いだカスタムプロパティに残るので、子もなめる。
     const MENTIONS_SCHEME: u8 = 8;
     const BOX_ALIGN: u8 = 0b11_0000;
+    const WORD_LANG: u8 = 0b1100_0000;
 
     fn box_align(self) -> BoxAlign {
         match (self.0 & Self::BOX_ALIGN) >> 4 {
@@ -4295,6 +4312,27 @@ impl CascadeFlags {
 
     fn set_box_align(&mut self, align: BoxAlign) {
         self.0 = (self.0 & !Self::BOX_ALIGN) | ((align as u8) << 4);
+    }
+
+    /// 要素の言語（`xml:lang`・`lang`）が決めた、語を分ける辞書の選び方。継ぐ。`None` は、本の言語と
+    /// 設定の既定で決める。
+    pub(crate) fn word_lang(self) -> Option<WordLang> {
+        match (self.0 & Self::WORD_LANG) >> 6 {
+            1 => Some(WordLang::English),
+            2 => Some(WordLang::Cjk),
+            3 => Some(WordLang::Other),
+            _ => None,
+        }
+    }
+
+    fn set_word_lang(&mut self, lang: Option<WordLang>) {
+        let bits: u8 = match lang {
+            None => 0,
+            Some(WordLang::English) => 1,
+            Some(WordLang::Cjk) => 2,
+            Some(WordLang::Other) => 3,
+        };
+        self.0 = (self.0 & !Self::WORD_LANG) | (bits << 6);
     }
 
     fn mentions_scheme(self) -> bool {
@@ -6326,6 +6364,7 @@ fn apply_all_declaration(
     let mut keep_flags = CascadeFlags::default();
     keep_flags.set_han_off(style.flags.han_off());
     keep_flags.set_mentions_scheme(style.flags.mentions_scheme());
+    keep_flags.set_word_lang(style.flags.word_lang());
     *style = ComputedStyle {
         font_size: keep_font,
         han: keep_han,

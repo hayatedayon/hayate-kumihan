@@ -370,7 +370,7 @@ fn a_language_change_in_the_middle_of_a_word_does_not_change_the_layout() {
     let words = "漢字と文字 hello world 本語 compatibility international 読書 ";
     let plain = |lang_a: &str, lang_b: &str| {
         let mut s =
-            String::from("<html><body><p style=\"text-align: justify; letter-spacing: 0.05em\">");
+            String::from("<html><body><p style=\"text-align: justify; letter-spacing: 0.05em; hyphens: manual\">");
         for _ in 0..6 {
             s.push_str(&format!(
                 "漢<span{lang_a}>字</span>と文字 hel<span{lang_b}>lo</span> wor<span{lang_a}>ld</span> compat<span{lang_b}>ibility</span> inter<span{lang_a}>national</span> 本語読書 "
