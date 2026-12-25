@@ -8054,6 +8054,164 @@ mod coverage_tests {
         .into_book()
     }
 
+    #[test]
+    fn a_scrolling_box_is_not_clipped_on_a_page() {
+        let text = "word after word until it is longer than the box. ".repeat(4);
+        let engine = Engine::new();
+        for (overflow, clipped) in [
+            ("visible", false),
+            ("auto", false),
+            ("scroll", false),
+            ("hidden", true),
+            ("clip", true),
+        ] {
+            let book = book_with(
+                &format!("<div class=\"box\">{text}</div>"),
+                &format!(
+                    ".box {{ display: flex; width: 6em; height: 6em; overflow: {overflow}; }}"
+                ),
+            );
+            let pages = engine
+                .session(book)
+                .unwrap()
+                .layout(&LayoutSettings::default())
+                .unwrap()
+                .pages;
+            let mut glyphs = pages.iter().flat_map(|p| &p.items).filter_map(|i| match i {
+                DisplayItem::Glyph(g) => Some(g),
+                _ => None,
+            });
+            assert_eq!(
+                glyphs.any(|g| g.effects.as_ref().is_some_and(|e| e.clip.is_some())),
+                clipped,
+                "{overflow}"
+            );
+        }
+    }
+
+    /// 本文の字を、ページと位置つきで組む。
+    fn scroll_layout(body: &str, css: &str) -> Vec<(usize, char, f32, f32)> {
+        let engine = Engine::new();
+        let pages = engine
+            .session(book_with(body, css))
+            .unwrap()
+            .layout(&LayoutSettings::default())
+            .unwrap()
+            .pages;
+        pages
+            .iter()
+            .enumerate()
+            .flat_map(|(n, p)| p.items.iter().map(move |i| (n, i)))
+            .filter_map(|(n, i)| match i {
+                DisplayItem::Glyph(g) if !g.annotation => Some((n, g.ch, g.x, g.y)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_vertical_paragraph_in_a_flex_box_keeps_its_stacked_run() {
+        let css = ".box { display: flex; } .v { writing-mode: vertical-rl; }";
+        let glyphs = scroll_layout("<div class=\"box\"><p class=\"v\">abcd</p></div>", css);
+        assert!(
+            glyphs
+                .windows(2)
+                .all(|w| w[1].3 > w[0].3 && (w[1].2 - w[0].2).abs() < 8.0),
+            "{glyphs:?}"
+        );
+    }
+
+    #[test]
+    fn a_scrolling_page_element_does_not_change_how_the_lines_wrap() {
+        let body = "<p style=\"white-space: nowrap\">word word word word word word word word word word word word word word word word word word word word word word</p>";
+        assert_eq!(
+            scroll_layout(body, "html, body { overflow-y: scroll; }"),
+            scroll_layout(body, "")
+        );
+    }
+
+    #[test]
+    fn a_vertical_box_low_on_a_horizontal_page_stays_on_the_page() {
+        for filler in 20..32 {
+            let text = "縦の箱の中の文章です。".repeat(20);
+            let body = format!(
+                "{}<p class=\"v\">{text}</p>",
+                "<p>本文の行</p>".repeat(filler)
+            );
+            let glyphs = scroll_layout(&body, ".v { writing-mode: vertical-rl; }");
+            let settings = LayoutSettings::default();
+            let bottom = settings.page_height - settings.margin.unwrap_or(DEFAULT_MARGIN) + 1.0;
+            assert!(
+                glyphs.iter().all(|g| g.3 <= bottom),
+                "{filler}: {:?}",
+                glyphs.iter().find(|g| g.3 > bottom)
+            );
+        }
+    }
+
+    const SCROLL_BOX: &str = ".box { display: flex; width: 10em; height: 3em; overflow: auto; }";
+
+    #[test]
+    fn a_scrolling_box_grows_and_pushes_the_text_after_it() {
+        let text = "word after word until it is longer than the box. ".repeat(3);
+        let body = format!("<div class=\"box\">{text}</div><p>Z</p>");
+        let glyphs = scroll_layout(&body, SCROLL_BOX);
+        let after = glyphs.iter().find(|g| g.1 == 'Z').unwrap();
+        // 字体の幅で行の数は変わる。後ろの字は、箱の字より後ろのページか、下にある。
+        let lowest = glyphs
+            .iter()
+            .filter(|g| g.1 != 'Z')
+            .map(|g| (g.0, g.3))
+            .fold((0, 0.0), |a, b| if b > a { b } else { a });
+        assert!((after.0, after.3) > lowest, "{after:?} {lowest:?}");
+    }
+
+    #[test]
+    fn a_scrolling_box_of_the_whole_page_height_takes_only_its_content() {
+        for height in ["100%", "100vh"] {
+            let css = format!(".box {{ display: flex; height: {height}; overflow: auto; }}");
+            let glyphs = scroll_layout("<div class=\"box\">ab</div><p>Z</p>", &css);
+            assert!(glyphs.iter().all(|g| g.0 == 0), "{height}: {glyphs:?}");
+        }
+    }
+
+    #[test]
+    fn a_scrolling_box_taller_than_the_page_continues_on_the_next_page() {
+        let text = "word after word until it is longer than the page. ".repeat(200);
+        let body = format!("<div class=\"box\">{text}</div>");
+        let glyphs = scroll_layout(&body, SCROLL_BOX);
+        let painted = glyphs.iter().filter(|g| !g.1.is_whitespace()).count();
+        let written = text.chars().filter(|c| !c.is_whitespace()).count();
+        assert_eq!(painted, written);
+        assert!(glyphs.iter().any(|g| g.0 > 0));
+        let height = LayoutSettings::default().page_height;
+        assert!(glyphs.iter().all(|g| g.3 < height), "off the page");
+    }
+
+    #[test]
+    fn a_long_preformatted_line_in_a_scrolling_box_wraps_on_the_page() {
+        let line = "0123456789 ".repeat(30);
+        let body = format!("<div style=\"overflow-x:auto\"><pre>{line}</pre></div>");
+        let glyphs = scroll_layout(&body, "");
+        let width = LayoutSettings::default().page_width;
+        assert!(glyphs.iter().all(|g| g.2 < width), "off the page");
+    }
+
+    #[test]
+    fn a_horizontal_paragraph_in_a_vertical_book_wraps_and_continues_on_the_next_page() {
+        let text = "word after word until it is longer than the page. ".repeat(60);
+        let body = format!("<div class=\"y\">{text}</div>");
+        let css = "html { writing-mode: vertical-rl; } .y { writing-mode: horizontal-tb; }";
+        let glyphs = scroll_layout(&body, css);
+        let settings = LayoutSettings::default();
+        assert!(glyphs
+            .iter()
+            .all(|g| g.2 < settings.page_width && g.3 < settings.page_height));
+        let painted = glyphs.iter().filter(|g| !g.1.is_whitespace()).count();
+        let written = text.chars().filter(|c| !c.is_whitespace()).count();
+        assert_eq!(painted, written);
+    }
+
     fn page_text(pages: &[Page]) -> String {
         pages
             .iter()

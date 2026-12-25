@@ -1451,6 +1451,9 @@ pub struct ComputedStyle {
     pub clear: Clear,
     pub width: Option<f32>,
     pub height: Option<f32>,
+    /// `width`・`height` が割合の指定か。紙のページの `auto`・`scroll` の箱は、割合の大きさを使わない。
+    pub(crate) width_is_percent: bool,
+    pub(crate) height_is_percent: bool,
     /// `min-width` / `max-width` in px (table cell sizing).
     pub min_width: Option<f32>,
     pub max_width: Option<f32>,
@@ -1726,6 +1729,8 @@ impl Default for ComputedStyle {
             clear: Clear::None,
             width: None,
             height: None,
+            width_is_percent: false,
+            height_is_percent: false,
             min_width: None,
             max_width: None,
             underline: false,
@@ -4731,8 +4736,14 @@ fn apply_box_model_declaration(
         }
         // Percentages on box sizes refer to the page, not
         // the font size (img width: 50%, td width: 30%).
-        "width" => style.width = parse_box_length(v, em, ctx, ctx.page_width),
-        "height" => style.height = parse_box_length(v, em, ctx, ctx.page_height),
+        "width" => {
+            style.width = parse_box_length(v, em, ctx, ctx.page_width);
+            style.width_is_percent = v.contains('%');
+        }
+        "height" => {
+            style.height = parse_box_length(v, em, ctx, ctx.page_height);
+            style.height_is_percent = v.contains('%');
+        }
         "min-width" => style.min_width = parse_box_length(v, em, ctx, ctx.page_width),
         "max-width" => style.max_width = parse_box_length(v, em, ctx, ctx.page_width),
         // Logical sizes map through the element's
@@ -4740,15 +4751,19 @@ fn apply_box_model_declaration(
         "inline-size" => {
             if is_vertical_mode(style.writing_mode) {
                 style.height = parse_box_length(v, em, ctx, ctx.page_height);
+                style.height_is_percent = v.contains('%');
             } else {
                 style.width = parse_box_length(v, em, ctx, ctx.page_width);
+                style.width_is_percent = v.contains('%');
             }
         }
         "block-size" => {
             if is_vertical_mode(style.writing_mode) {
                 style.width = parse_box_length(v, em, ctx, ctx.page_width);
+                style.width_is_percent = v.contains('%');
             } else {
                 style.height = parse_box_length(v, em, ctx, ctx.page_height);
+                style.height_is_percent = v.contains('%');
             }
         }
         "min-inline-size" => {

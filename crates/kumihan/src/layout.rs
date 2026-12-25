@@ -3130,6 +3130,39 @@ fn has_background(style: &ComputedStyle) -> bool {
         || style.background_image.is_some()
 }
 
+/// `overflow` が `auto` か `scroll` の箱。紙のページはスクロールできないので、中身に合わせて伸ばす。
+fn scrolls(style: &ComputedStyle) -> bool {
+    let auto = |o: Overflow| matches!(o, Overflow::Auto | Overflow::Scroll);
+    auto(style.overflow_x) || auto(style.overflow_y)
+}
+
+/// flex の項目を、中身に合わせて積む向きに伸ばせるようにする。決めた大きさは最低の大きさになる。
+/// 割合とページ以上の大きさは使わず、`max-height`（縦書きは `max-width`）も見ない。
+fn let_scroll_box_grow(content: &mut BoxContent, page: f32, vertical: bool) {
+    let style = &mut content.style;
+    if !scrolls(style) || matches!(style.position, Position::Absolute | Position::Fixed) {
+        return;
+    }
+    content.grows = true;
+    let (size, percent, max) = if vertical {
+        (
+            &mut style.width,
+            style.width_is_percent,
+            &mut style.max_width,
+        )
+    } else {
+        (
+            &mut style.height,
+            style.height_is_percent,
+            &mut style.max_height,
+        )
+    };
+    if percent || size.is_some_and(|s| s >= page) {
+        *size = None;
+    }
+    *max = None;
+}
+
 fn style_has_box(style: &ComputedStyle) -> bool {
     style.background_color.is_some()
         || style.background_gradient.is_some()
@@ -4372,17 +4405,18 @@ fn paint_glyphs(
 ) {
     let (box_x, box_y, box_w, box_h) = rect;
     let block_matrix = box_matrix(style, rect);
-    let overflow_clip =
-        if style.overflow_x != Overflow::Visible || style.overflow_y != Overflow::Visible {
-            Some(ClipPath::PageRect {
-                x: box_x,
-                y: box_y,
-                w: box_w,
-                h: box_h,
-            })
-        } else {
-            None
-        };
+    // 紙のページはスクロールできないので、`auto` と `scroll` は切らずに `visible` と同じにする。
+    let clips = |o: Overflow| matches!(o, Overflow::Hidden | Overflow::Clip);
+    let overflow_clip = if clips(style.overflow_x) || clips(style.overflow_y) {
+        Some(ClipPath::PageRect {
+            x: box_x,
+            y: box_y,
+            w: box_w,
+            h: box_h,
+        })
+    } else {
+        None
+    };
     // 字の欄の位置と大きさから、その字の行列（欄の左上が原点）にブロックの行列を重ねる。
     let compose = |block: Transform, cell: (f32, f32), size: f32, current: Option<Transform>| {
         let local = Transform::translate(-cell.0, -cell.1)
@@ -6672,6 +6706,7 @@ fn chapter_segments(
         };
         prev_container_key = container_tag.as_ref().map(|t| t.key.clone());
         // Element-level writing-mode differing from the book flow.
+        // flex・grid の中の段落は入れ物が組むので、向きの違う箱にせず、行内の切り替えにする。
         let writing_override = block_style.writing_mode.and_then(|wm| {
             let want_vertical = match wm {
                 ElementWritingMode::VerticalRl
@@ -6681,8 +6716,11 @@ fn chapter_segments(
                 ElementWritingMode::HorizontalTb => false,
                 _ => return None,
             };
-            (want_vertical != vertical).then_some(want_vertical)
+            (want_vertical != vertical && container_tag.is_none()).then_some(want_vertical)
         });
+        // 本と向きの違う段落は、中の字をその段落の向きで整形する。行内の切り替えの扱いにすると、
+        // 段落の字が 1 つのかたまりになって、折り返せない。
+        let vertical = writing_override.unwrap_or(vertical);
         let mut flushed = 0usize;
         // A block of only no-break or ideographic spaces (and `<br/>`) is a blank line. In
         // vertical text those spaces are `Item::Space`, which has no glyph to make it count.
@@ -6780,7 +6818,21 @@ fn chapter_segments(
                     }),
                     writing_override,
                     box_style: box_style.clone(),
-                    break_style: BreakStyle::of(&block_style),
+                    break_style: {
+                        // `auto`・`scroll` の箱の中の折り返さない行は、紙の版面で折り返す。
+                        // 表の幅の決め方は変えない。
+                        let mut style = BreakStyle::of(&block_style);
+                        if !book.fixed_layout
+                            && block.tag != "tr"
+                            && chain.iter().zip(&block_refs).any(|((_, st), elem)| {
+                                !matches!(elem.tag.as_str(), "html" | "body") && scrolls(st)
+                            })
+                        {
+                            style.nowrap = false;
+                            style.break_long_words = true;
+                        }
+                        style
+                    },
                     first_line: first_line_style.clone(),
                     mark: out_of_flow().map(|o| Box::new(SegmentMark::OutOfFlow(*o))),
                 });
@@ -11442,6 +11494,8 @@ fn merge_multicol_segments(segments: Vec<Segment>) -> Vec<Segment> {
 type BoxImage = (ImageHandle, Option<String>, String, Option<Arc<str>>);
 
 struct BoxContent {
+    /// `auto`・`scroll` の箱で、中身に合わせて伸びる。
+    grows: bool,
     items: Vec<Item>,
     align: TextAlign,
     image: Option<BoxImage>,
@@ -11773,6 +11827,7 @@ fn layout_container(
             .iter()
             .filter(|c| !matches!(c.style.position, Position::Absolute | Position::Fixed))
             .map(|c| BoxContent {
+                grows: false,
                 items: c.items.clone(),
                 align: c.align,
                 image: c.image.clone(),
@@ -11908,6 +11963,9 @@ fn layout_container(
                 Some(size) => size,
                 None => content,
             };
+            // 縦に積む flex の伸びる箱は、中身より小さくしない。
+            let grows = !row && contents[i].grows;
+            let base = if grows { base.max(content) } else { base };
             let mut base = base.clamp(1.0, main_avail.max(1.0));
             if let Some(min) = if row {
                 style.min_width
@@ -11968,14 +12026,18 @@ fn layout_container(
                 }
             }
         } else if free < 0.0 {
-            let shrink_total: f32 = line
-                .iter()
-                .map(|&p| contents[order[p]].style.flex_shrink * main_sizes[p])
-                .sum();
+            let shrink = |p: usize| {
+                let item = &contents[order[p]];
+                if !row && item.grows {
+                    0.0
+                } else {
+                    item.style.flex_shrink
+                }
+            };
+            let shrink_total: f32 = line.iter().map(|&p| shrink(p) * main_sizes[p]).sum();
             if shrink_total > 0.0 {
                 for &p in line {
-                    let factor =
-                        contents[order[p]].style.flex_shrink * main_sizes[p] / shrink_total;
+                    let factor = shrink(p) * main_sizes[p] / shrink_total;
                     main_sizes[p] = (main_sizes[p] + free * factor).max(10.0);
                 }
             }
@@ -11995,7 +12057,12 @@ fn layout_container(
                 } else {
                     contents[i].style.height
                 };
-                cross_sizes.push(specified.unwrap_or(cross).max(1.0));
+                let size = match specified {
+                    Some(size) if contents[i].grows => size.max(cross),
+                    Some(size) => size,
+                    None => cross,
+                };
+                cross_sizes.push(size.max(1.0));
                 item_lines.push(lines);
             } else {
                 let inline = specified_cross(contents, i, inline_avail, container, vertical);
@@ -13176,6 +13243,7 @@ fn layout_chapters_inner(
                         container_style = Some(tag.container.clone());
                         if tag.new_item || contents.is_empty() {
                             contents.push(BoxContent {
+                                grows: false,
                                 items: items.clone(),
                                 align: *align,
                                 image: None,
@@ -13211,6 +13279,7 @@ fn layout_chapters_inner(
                         chapter = *ch;
                         container_style = Some(tag.container.clone());
                         contents.push(BoxContent {
+                            grows: false,
                             items: Vec::new(),
                             align: TextAlign::Start,
                             image: Some((image.clone(), href.clone(), alt.clone(), link.clone())),
@@ -13240,6 +13309,11 @@ fn layout_chapters_inner(
                 floats.clear();
                 let inline_avail = if vertical { text_h } else { text_w };
                 let cross_full = frames.shortest_cross(page_name, pages.len());
+                if !book.fixed_layout {
+                    for content in &mut contents {
+                        let_scroll_box_grow(content, cross_full, vertical);
+                    }
+                }
                 let (placements, total_cross) = layout_container(
                     &contents,
                     &container_style,
@@ -13249,6 +13323,23 @@ fn layout_chapters_inner(
                     vertical,
                     run.shared,
                 );
+                // 伸ばした箱がページに収まらないときは、flex をやめて、流れの中に組む。
+                if placements
+                    .iter()
+                    .any(|p| contents[p.idx].grows && p.cross_size > cross_full + 0.5)
+                {
+                    let start = seg_idx - group.len();
+                    drop(group);
+                    for segment in &mut segments[start..seg_idx] {
+                        if let Segment::Text { container, .. } | Segment::Image { container, .. } =
+                            segment
+                        {
+                            *container = None;
+                        }
+                    }
+                    seg_idx = start;
+                    continue;
+                }
                 // Paginate by cross bands: whole box to the next
                 // page when it fits there, otherwise split at
                 // placement boundaries.
@@ -13489,58 +13580,65 @@ fn layout_chapters_inner(
                     break_style,
                     Some(run.shared),
                 );
-                let box_w = (lines.len() as f32 * pitch + cs + ce).min(text_w);
-                let box_h = (lines
-                    .iter()
-                    .map(|l| l.items.iter().map(|i| i.advance()).sum::<f32>())
-                    .fold(0.0, f32::max)
-                    + is
-                    + ie)
-                    .min(col_len);
-                let placed_from = PlacedFrom::now(&page);
-                let item_start = placed_from.items;
-                if let Some(st) = style {
-                    let (bg, border_img, mask_img) = box_images(st, book, &mut bg_cache);
-                    page.items.extend(paint_box(
-                        st,
-                        geo.left,
-                        geo.top + cursor,
-                        box_w,
-                        box_h,
-                        bg.as_ref(),
-                        border_img.as_ref(),
-                        mask_img.as_ref(),
-                    ));
-                }
-                for (li, line) in lines.iter().enumerate() {
-                    let x_center = geo.left + box_w - cs - li as f32 * pitch - pitch / 2.0;
-                    emit_column(
-                        &mut page,
-                        line,
-                        x_center,
-                        geo.top + cursor + is,
-                        pitch,
-                        (col_len - is - ie).max(10.0),
-                    );
-                }
-                if let Some(st) = style {
-                    apply_block_paint(
-                        &mut page.items[item_start..],
-                        st,
-                        geo.left,
-                        geo.top + cursor,
-                        box_w,
-                        box_h,
-                    );
-                    stack_links(&mut page.links[placed_from.links..], st.z_index);
-                    if matches!(st.position, Position::Relative) {
-                        let dx = st.inset[3].unwrap_or_else(|| -st.inset[1].unwrap_or(0.0));
-                        let dy = st.inset[0].unwrap_or_else(|| -st.inset[2].unwrap_or(0.0));
-                        shift_placed(&mut page, placed_from, dx, dy, st.z_index);
+                let per_page = (((text_w - cs - ce) / pitch) as usize).max(1);
+                for (n, part) in lines.chunks(per_page).enumerate() {
+                    if n > 0 {
+                        line_no = 0;
+                        new_page!();
                     }
+                    let box_w = (part.len() as f32 * pitch + cs + ce).min(text_w);
+                    let box_h = (part
+                        .iter()
+                        .map(|l| l.items.iter().map(|i| i.advance()).sum::<f32>())
+                        .fold(0.0, f32::max)
+                        + is
+                        + ie)
+                        .min(col_len);
+                    let placed_from = PlacedFrom::now(&page);
+                    let item_start = placed_from.items;
+                    if let Some(st) = style {
+                        let (bg, border_img, mask_img) = box_images(st, book, &mut bg_cache);
+                        page.items.extend(paint_box(
+                            st,
+                            geo.left,
+                            geo.top + cursor,
+                            box_w,
+                            box_h,
+                            bg.as_ref(),
+                            border_img.as_ref(),
+                            mask_img.as_ref(),
+                        ));
+                    }
+                    for (li, line) in part.iter().enumerate() {
+                        let x_center = geo.left + box_w - cs - li as f32 * pitch - pitch / 2.0;
+                        emit_column(
+                            &mut page,
+                            line,
+                            x_center,
+                            geo.top + cursor + is,
+                            pitch,
+                            (col_len - is - ie).max(10.0),
+                        );
+                    }
+                    if let Some(st) = style {
+                        apply_block_paint(
+                            &mut page.items[item_start..],
+                            st,
+                            geo.left,
+                            geo.top + cursor,
+                            box_w,
+                            box_h,
+                        );
+                        stack_links(&mut page.links[placed_from.links..], st.z_index);
+                        if matches!(st.position, Position::Relative) {
+                            let dx = st.inset[3].unwrap_or_else(|| -st.inset[1].unwrap_or(0.0));
+                            let dy = st.inset[0].unwrap_or_else(|| -st.inset[2].unwrap_or(0.0));
+                            shift_placed(&mut page, placed_from, dx, dy, st.z_index);
+                        }
+                    }
+                    cursor += box_h + pitch * 0.5;
+                    line_no += (box_h / pitch).ceil() as usize;
                 }
-                cursor += box_h + pitch * 0.5;
-                line_no += (box_h / pitch).ceil() as usize;
             } else {
                 // Horizontal box in a vertical book: rows
                 // top-to-bottom in a box at the current column
@@ -13556,55 +13654,65 @@ fn layout_chapters_inner(
                     break_style,
                     Some(run.shared),
                 );
-                let box_w = (lines
-                    .iter()
-                    .map(|l| l.items.iter().map(|i| i.advance()).sum::<f32>())
-                    .fold(0.0, f32::max)
-                    + is
-                    + ie)
-                    .clamp(pitch, text_w);
-                let box_h = lines.len() as f32 * pitch + cs + ce;
-                if cursor > 0.0 && cursor + box_w > text_w + 0.5 && box_w <= text_w {
-                    line_no = 0;
-                    new_page!();
-                }
-                let x0 = geo.width - geo.right - cursor - box_w;
-                let placed_from = PlacedFrom::now(&page);
-                let item_start = placed_from.items;
-                if let Some(st) = style {
-                    let (bg, border_img, mask_img) = box_images(st, book, &mut bg_cache);
-                    page.items.extend(paint_box(
-                        st,
-                        x0,
-                        geo.top,
-                        box_w,
-                        box_h,
-                        bg.as_ref(),
-                        border_img.as_ref(),
-                        mask_img.as_ref(),
-                    ));
-                }
-                for (li, line) in lines.iter().enumerate() {
-                    emit_row(
-                        &mut page,
-                        line,
-                        geo.top + cs + li as f32 * pitch,
-                        x0 + is,
-                        pitch,
-                        (box_w - is - ie).max(10.0),
-                    );
-                }
-                if let Some(st) = style {
-                    apply_block_paint(&mut page.items[item_start..], st, x0, geo.top, box_w, box_h);
-                    stack_links(&mut page.links[placed_from.links..], st.z_index);
-                    if matches!(st.position, Position::Relative) {
-                        let dx = st.inset[3].unwrap_or_else(|| -st.inset[1].unwrap_or(0.0));
-                        let dy = st.inset[0].unwrap_or_else(|| -st.inset[2].unwrap_or(0.0));
-                        shift_placed(&mut page, placed_from, dx, dy, st.z_index);
+                let per_page = (((text_h - cs - ce) / pitch) as usize).max(1);
+                for part in lines.chunks(per_page) {
+                    let box_w = (part
+                        .iter()
+                        .map(|l| l.items.iter().map(|i| i.advance()).sum::<f32>())
+                        .fold(0.0, f32::max)
+                        + is
+                        + ie)
+                        .clamp(pitch, text_w);
+                    let box_h = part.len() as f32 * pitch + cs + ce;
+                    if cursor > 0.0 && cursor + box_w > text_w + 0.5 && box_w <= text_w {
+                        line_no = 0;
+                        new_page!();
                     }
+                    let x0 = geo.width - geo.right - cursor - box_w;
+                    let placed_from = PlacedFrom::now(&page);
+                    let item_start = placed_from.items;
+                    if let Some(st) = style {
+                        let (bg, border_img, mask_img) = box_images(st, book, &mut bg_cache);
+                        page.items.extend(paint_box(
+                            st,
+                            x0,
+                            geo.top,
+                            box_w,
+                            box_h,
+                            bg.as_ref(),
+                            border_img.as_ref(),
+                            mask_img.as_ref(),
+                        ));
+                    }
+                    for (li, line) in part.iter().enumerate() {
+                        emit_row(
+                            &mut page,
+                            line,
+                            geo.top + cs + li as f32 * pitch,
+                            x0 + is,
+                            pitch,
+                            (box_w - is - ie).max(10.0),
+                        );
+                    }
+                    if let Some(st) = style {
+                        apply_block_paint(
+                            &mut page.items[item_start..],
+                            st,
+                            x0,
+                            geo.top,
+                            box_w,
+                            box_h,
+                        );
+                        stack_links(&mut page.links[placed_from.links..], st.z_index);
+                        if matches!(st.position, Position::Relative) {
+                            let dx = st.inset[3].unwrap_or_else(|| -st.inset[1].unwrap_or(0.0));
+                            let dy = st.inset[0].unwrap_or_else(|| -st.inset[2].unwrap_or(0.0));
+                            shift_placed(&mut page, placed_from, dx, dy, st.z_index);
+                        }
+                    }
+                    cursor += box_w + pitch * 0.5;
+                    line_no += (box_w / pitch).ceil() as usize;
                 }
-                cursor += box_w + pitch * 0.5;
-                line_no += (box_w / pitch).ceil() as usize;
             }
             continue;
         }
@@ -16257,7 +16365,8 @@ mod glyph_tests {
             (
                 "ComputedStyle",
                 size_of::<crate::css::ComputedStyle>(),
-                1624,
+                // 割合の `width`・`height` を覚える 2 つの `bool` の分を含む。
+                1632,
             ),
             ("ElemRef", size_of::<crate::html::ElemRef>(), 104),
             (

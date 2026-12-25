@@ -150,8 +150,8 @@ table! {
     ["padding-right"] false => |d, s| { d.padding_sides[1] = s.padding_sides[1]; }
     ["padding-bottom"] false => |d, s| { d.padding_sides[2] = s.padding_sides[2]; }
     ["padding-left"] false => |d, s| { d.padding_sides[3] = s.padding_sides[3]; }
-    ["width"] false => |d, s| { cp!(d, s; width); }
-    ["height"] false => |d, s| { cp!(d, s; height); }
+    ["width"] false => |d, s| { cp!(d, s; width, width_is_percent); }
+    ["height"] false => |d, s| { cp!(d, s; height, height_is_percent); }
     ["min-width"] false => |d, s| { cp!(d, s; min_width); }
     ["max-width"] false => |d, s| { cp!(d, s; max_width); }
     ["min-height"] false => |d, s| { cp!(d, s; min_height); }

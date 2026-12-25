@@ -510,7 +510,9 @@ impl PaginationCache {
     /// written as a length or a percentage began to be inherited as the pixels
     /// of the element that declares it, and lengths in `lh` and `rlh` to follow
     /// it, which moves where pages break,
-    /// when warichu began to be set in two lines that break across lines.
+    /// when warichu began to be set in two lines that break across lines,
+    /// when flex boxes with `auto` or `scroll` overflow began to grow to their content and
+    /// blocks of the other direction began to wrap.
     pub const FORMAT: u32 = 13;
 
     /// The cache of a layout of the whole book, from its
