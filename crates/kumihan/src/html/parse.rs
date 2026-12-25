@@ -257,12 +257,49 @@ struct OpenRuby {
     marks: Vec<RubyMark>,
     /// `marks` のうち、まだ閉じていない要素の番号。内側が末尾。
     open: Vec<usize>,
+    /// 親の字を、当たる要素が変わる所で区切る。区切りの始まり（バイト位置）と、そこからの文脈。
+    /// 読みの無いルビと、中のルビより前の字を、要素ごとの行内にするために控える。
+    runs: Vec<(usize, InlineContext)>,
 }
 
 /// 1 つの `ruby` で範囲を控える要素の上限。超えた要素の `::before`・`::after` は出さない。
 const MAX_RUBY_MARKS: usize = 1000;
 
 impl OpenRuby {
+    /// いまの親の字の終わりから、文脈を `ctx` にする。
+    fn run(&mut self, ctx: InlineContext) {
+        if self.runs.last().map_or(&self.ctx, |r| &r.1) != &ctx {
+            self.runs.push((self.base.len(), ctx));
+        }
+    }
+
+    /// 控えた区切りで、親の字を行内にする。字の無い区切りは、`mark_empty` のときだけ、生成した
+    /// 内容を出せるように空の字を置く。
+    fn push_base(&mut self, current: &mut Vec<Inline>, mark_empty: bool) {
+        let base = std::mem::take(&mut self.base);
+        self.base_chars = 0;
+        let mut start = 0;
+        let mut ctx = self.ctx.clone();
+        for (end, next) in std::mem::take(&mut self.runs)
+            .into_iter()
+            .map(|(end, next)| (end, Some(next)))
+            .chain([(base.len(), None)])
+        {
+            if end > start || (mark_empty && ctx.elem != self.ctx.elem) {
+                current.push(Inline::Text {
+                    plain: self.plain.clone(),
+                    text: base[start..end].to_owned(),
+                    ctx: ctx.clone(),
+                    char_offset: 0,
+                });
+            }
+            start = end;
+            if let Some(next) = next {
+                ctx = next;
+            }
+        }
+    }
+
     /// いま字を足している側の字の数。
     fn len(&self, rt: bool) -> usize {
         if rt {
@@ -345,10 +382,6 @@ struct Reading {
 }
 
 impl Reading {
-    fn is_empty(&self) -> bool {
-        self.done.is_empty() && self.pending.is_empty()
-    }
-
     fn push_str(&mut self, text: &str) {
         self.pending.push_str(text);
     }
@@ -387,37 +420,31 @@ fn close_ruby(
     block: usize,
     origins: &mut Origins,
     elems: &mut ElemTable,
+    mark_empty: bool,
 ) {
     for mut open in ruby.drain(from..) {
         open.close_marks();
+        origins.append(block, current.len(), &mut open.sources);
+        let rt = std::mem::take(&mut open.rt).finish();
+        if rt.is_empty() {
+            open.push_base(current, mark_empty);
+            continue;
+        }
         let OpenRuby {
+            base,
+            plain,
+            ctx,
+            marks,
+            ..
+        } = open;
+        elems.set_ruby_marks(ctx.elem, marks);
+        current.push(Inline::Ruby {
             base,
             plain,
             rt,
             ctx,
-            marks,
-            mut sources,
-            ..
-        } = open;
-        origins.append(block, current.len(), &mut sources);
-        let rt = rt.finish();
-        if !rt.is_empty() {
-            elems.set_ruby_marks(ctx.elem, marks);
-            current.push(Inline::Ruby {
-                plain,
-                base,
-                rt,
-                ctx,
-                char_offset: 0,
-            });
-        } else if !base.is_empty() {
-            current.push(Inline::Text {
-                plain,
-                text: base,
-                ctx,
-                char_offset: 0,
-            });
-        }
+            char_offset: 0,
+        });
     }
 }
 
@@ -650,6 +677,9 @@ pub(crate) fn parse_chapter_traced(
             }
             if !text.is_empty() {
                 if let Some(open) = ruby.last_mut() {
+                    if !open.in_rt {
+                        open.run(context(&elems, &stack, chapter_href));
+                    }
                     open.push(&text);
                     if !open.in_rt {
                         open.sources.append(&mut sources);
@@ -767,6 +797,7 @@ pub(crate) fn parse_chapter_traced(
                         blocks.len(),
                         &mut origins,
                         &mut elems,
+                        opts.mark_empty,
                     );
                     parts = RubyParts::default();
                 }
@@ -1017,6 +1048,13 @@ pub(crate) fn parse_chapter_traced(
                     let ctx = context(&elems, &stack, chapter_href);
                     let id = add_row(&mut elems, elem.clone(), ctx.elem);
                     open.mark(id, rt, at, at);
+                    if !rt {
+                        open.run(InlineContext {
+                            elem: id,
+                            link: ctx.link.clone(),
+                        });
+                        open.run(ctx);
+                    }
                 }
             }
         }
@@ -1042,6 +1080,7 @@ pub(crate) fn parse_chapter_traced(
                         blocks.len(),
                         &mut origins,
                         &mut elems,
+                        opts.mark_empty,
                     );
                 }
                 // `html` and `body` stay: text after `</body>` still has a root and a body.
@@ -1107,6 +1146,13 @@ pub(crate) fn parse_chapter_traced(
                 blocks: blocks.len(),
                 ruby_mark,
             });
+            if ruby_mark.is_some() {
+                if let Some(open) = ruby.last_mut().filter(|r| !r.in_rt) {
+                    if !matches!(name.as_str(), "rt" | "rb") {
+                        open.run(context(&elems, &stack, chapter_href));
+                    }
+                }
+            }
         }
 
         match name.as_str() {
@@ -1115,28 +1161,28 @@ pub(crate) fn parse_chapter_traced(
                 if closing {
                     if let Some(mut open) = ruby.pop() {
                         open.close_marks();
-                        let OpenRuby {
-                            base,
-                            plain,
-                            rt,
-                            ctx,
-                            marks,
-                            mut sources,
-                            ..
-                        } = open;
-                        origins.append(blocks.len(), current.len(), &mut sources);
-                        if !rt.is_empty() {
-                            elems.set_ruby_marks(ctx.elem, marks);
-                        }
-                        let rt = rt.finish();
+                        origins.append(blocks.len(), current.len(), &mut open.sources);
+                        let rt = std::mem::take(&mut open.rt).finish();
                         if rt.is_empty() {
-                            current.push(Inline::Text {
-                                plain,
-                                text: base,
-                                ctx,
-                                char_offset: 0,
-                            });
+                            let from = current.len();
+                            open.push_base(&mut current, opts.mark_empty);
+                            if current.len() == from {
+                                current.push(Inline::Text {
+                                    plain: open.plain,
+                                    text: String::new(),
+                                    ctx: open.ctx,
+                                    char_offset: 0,
+                                });
+                            }
                         } else {
+                            let OpenRuby {
+                                base,
+                                plain,
+                                ctx,
+                                marks,
+                                ..
+                            } = open;
+                            elems.set_ruby_marks(ctx.elem, marks);
                             current.push(Inline::Ruby {
                                 plain,
                                 base,
@@ -1159,13 +1205,7 @@ pub(crate) fn parse_chapter_traced(
                         // 前の字を出すので、控えた範囲は合わなくなる。
                         outer.clear_marks();
                         if !outer.base.is_empty() {
-                            current.push(Inline::Text {
-                                plain: outer.plain.clone(),
-                                text: std::mem::take(&mut outer.base),
-                                ctx: outer.ctx.clone(),
-                                char_offset: 0,
-                            });
-                            outer.base_chars = 0;
+                            outer.push_base(&mut current, opts.mark_empty);
                         }
                     }
                     // 積めた `ruby` の要素はスタックの末尾。深さの上限で積めなければ、その上。
@@ -1184,6 +1224,7 @@ pub(crate) fn parse_chapter_traced(
                         sources: Vec::new(),
                         marks: Vec::new(),
                         open: Vec::new(),
+                        runs: Vec::new(),
                     });
                     // ルビの印は、中の画像や改行より前に置く。親の字は、後で `ruby` の行内に付く。
                     origins.push(blocks.len(), current.len(), Part::anchor(lexeme.start));
@@ -1549,6 +1590,9 @@ pub(crate) fn parse_chapter_traced(
         };
         pending.push_str(&rest);
         if let Some(open) = ruby.last_mut() {
+            if !open.in_rt {
+                open.run(context(&elems, &stack, chapter_href));
+            }
             open.push(&pending);
             if !open.in_rt {
                 open.sources.append(&mut sources);
@@ -1570,6 +1614,7 @@ pub(crate) fn parse_chapter_traced(
         blocks.len(),
         &mut origins,
         &mut elems,
+        opts.mark_empty,
     );
     flush(&mut blocks, &cur_tag, &cur_class, cur_elem, &mut current);
 

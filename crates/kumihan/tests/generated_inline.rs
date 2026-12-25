@@ -503,3 +503,25 @@ fn a_ruby_reading_does_not_hang_over_a_raised_character() {
         }
     }
 }
+
+#[test]
+fn a_ruby_without_a_reading_keeps_the_styles_of_its_elements() {
+    let css = ".x{font-size:200%}.x::before{content:\"[\"}.e::before{content:\"*\"}";
+    let body = "<p>あ<ruby><span class=\"e\"></span><span class=\"x\">漢</span>字</ruby></p>";
+    let glyphs = painted(css, body, WritingMode::Horizontal);
+    let text: String = glyphs.iter().map(|g| g.c).collect();
+    assert_eq!(text, "あ*[漢字", "{glyphs:?}");
+    let size = |c: char| glyphs.iter().find(|g| g.c == c).unwrap().size;
+    assert_eq!(size('漢'), size('あ') * 2.0);
+    assert_eq!(size('字'), size('あ'));
+}
+
+#[test]
+fn the_text_before_a_nested_ruby_keeps_the_styles_of_its_elements() {
+    let css = ".x{font-size:200%}.x::before{content:\"[\"}";
+    let body = "<p>あ<ruby><span class=\"x\">前</span><ruby>漢<rt>かん</rt></ruby></ruby></p>";
+    let glyphs = painted(css, body, WritingMode::Horizontal);
+    let size = |c: char| glyphs.iter().find(|g| g.c == c).unwrap().size;
+    assert_eq!(size('前'), size('あ') * 2.0, "{glyphs:?}");
+    assert!(glyphs.iter().any(|g| g.c == '['), "{glyphs:?}");
+}

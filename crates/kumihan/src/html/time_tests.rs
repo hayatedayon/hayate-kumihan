@@ -174,3 +174,29 @@ fn the_block_after_a_wrapping_element_belongs_to_the_outer_element() {
         assert_eq!(elems.get(last.elem).tag, "div", "{mark_empty}");
     }
 }
+
+/// 読みの無いルビと入れ子のルビの本文の字は、`::before`・`::after` の有る無しで変わらない。
+#[test]
+fn the_text_of_rubies_does_not_depend_on_generated_content() {
+    let xhtml =
+        body("<p><ruby><b></b><i>漢</i>字</ruby><ruby>前<ruby>中<rt>なか</rt></ruby></ruby></p>");
+    let text = |mark_empty: bool| {
+        let (blocks, _, _) = parse_blocks_for_layout(
+            &xhtml,
+            "c.xhtml",
+            crate::css::SelectorRelations::all(),
+            mark_empty,
+        );
+        blocks
+            .iter()
+            .flat_map(|block| &block.inlines)
+            .map(|inline| match inline {
+                Inline::Text { text, .. } => text.as_str(),
+                Inline::Ruby { base, .. } => base.as_str(),
+                _ => "",
+            })
+            .collect::<String>()
+    };
+    assert_eq!(text(true), "漢字前中");
+    assert_eq!(text(false), "漢字前中");
+}

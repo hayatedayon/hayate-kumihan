@@ -516,7 +516,8 @@ impl PaginationCache {
     /// when a direction set against that of the book began to set every element in it,
     /// when logical properties of a vertical book began to take its sides and `sideways-rl`
     /// and `sideways-lr` began to be read as vertical,
-    /// when inline elements began to show their `::before` and `::after` content.
+    /// when inline elements began to show their `::before` and `::after` content,
+    /// when the styles of elements inside some rubies began to be kept.
     pub const FORMAT: u32 = 13;
 
     /// The cache of a layout of the whole book, from its
