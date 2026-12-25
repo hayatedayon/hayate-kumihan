@@ -144,3 +144,45 @@ fn boxes_on_one_paper_stop_at_the_item_limit() {
     let (_, lines) = lines_on_paper(boxes, 50);
     assert!(lines > 0 && lines < 20, "{lines}");
 }
+
+/// 流し込みの本の表で、セルに入らない中身の行分けは、区間の指定を受けない（行の高さだけを継ぐ）。
+#[test]
+fn text_outside_the_cells_of_a_flowed_table_is_broken_as_before() {
+    use crate::display::DisplayItem;
+    let book = BookParts {
+        chapters: vec![ChapterPart {
+            href: "OEBPS/c.xhtml".to_string(),
+            xhtml: format!(
+                "<html><body><table><tr style=\"white-space:nowrap\"><td>い</td>{}</tr></table></body></html>",
+                "あ".repeat(100)
+            ),
+            linear: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+    .into_book();
+    let settings = LayoutSettings {
+        page_width: 400.0,
+        page_height: 2000.0,
+        margin: Some(0.0),
+        font_size: 20.0,
+        ..LayoutSettings::default()
+    };
+    let pages = Engine::new()
+        .session(book)
+        .unwrap()
+        .layout(&settings)
+        .unwrap()
+        .pages;
+    let mut tops: Vec<i32> = pages[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::Glyph(g) if g.ch == 'あ' => Some(item.bounds().y.round() as i32),
+            _ => None,
+        })
+        .collect();
+    tops.dedup();
+    assert!(tops.len() > 1, "{tops:?}");
+}

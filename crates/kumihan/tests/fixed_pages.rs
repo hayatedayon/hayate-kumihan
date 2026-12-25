@@ -124,6 +124,35 @@ fn images(layout: &PageLayout) -> Vec<Rect> {
         .collect()
 }
 
+/// 表のセルと flex・grid の項目の行も、本の `line-height` で積む。
+#[test]
+fn lines_in_cells_and_flex_items_follow_the_line_height() {
+    let text = "あ".repeat(30);
+    let head =
+        "<style>body,div,table,td{margin:0;padding:0;font-size:100px;line-height:150px}</style>";
+    for body in [
+        format!("<table><tr><td>{text}</td></tr></table>"),
+        format!(r#"<div style="display:flex"><div>{text}</div></div>"#),
+        format!(r#"<div style="display:grid"><div>{text}</div></div>"#),
+    ] {
+        let layout = typeset(head, &body);
+        let mut tops: Vec<f32> = layout
+            .page
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Glyph(g) => Some(g.cell().y),
+                _ => None,
+            })
+            .collect();
+        tops.sort_by(f32::total_cmp);
+        tops.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+        assert!(tops.len() > 2, "{body}");
+        let step = tops[1] - tops[0];
+        assert!((step - 150.0).abs() < 0.5, "{step} {body}");
+    }
+}
+
 /// 変形で紙の外へ出る項目は、切るか落とす。
 #[test]
 fn what_a_transform_moves_off_the_paper_is_clipped() {
@@ -345,6 +374,37 @@ fn what_leaves_the_paper_is_clipped() {
     assert!(outside > 0);
 }
 
+/// 行の高さは本の `line-height` で、字は行の箱の中央に置く。
+#[test]
+fn lines_follow_the_line_height_of_the_book() {
+    let block = |size: u32, line: u32, top: u32, text: &str| {
+        format!(
+            r#"<p style="position:absolute;left:0;top:{top}px;margin:0;font-size:{size}px;line-height:{line}px">{text}</p>"#
+        )
+    };
+    let body = [
+        block(40, 80, 100, "あ<br/>い"),
+        block(64, 64, 500, "う"),
+        block(12, 12, 700, "え"),
+    ]
+    .concat();
+    let layout = typeset("", &body);
+    let near = |got: f32, want: f32| assert!((got - want).abs() < 0.1, "{got} != {want}");
+    near(glyph(&layout, 'あ').y, 120.0);
+    near(glyph(&layout, 'い').y, 200.0);
+    near(glyph(&layout, 'う').y, 500.0);
+    near(glyph(&layout, 'え').y, 700.0);
+}
+
+/// `line-height` を書かない本は、流し込みの本の 1.8 でなく CSS の `normal` で積む。
+#[test]
+fn lines_without_a_line_height_are_not_spread_out() {
+    let body = r#"<p style="margin:0;font-size:40px">あ<br/>い</p>"#;
+    let layout = typeset("", body);
+    let step = glyph(&layout, 'い').y - glyph(&layout, 'あ').y;
+    assert!((step - 48.0).abs() < 0.1, "{step}");
+}
+
 /// 紙を超えた流れは作らないので、大量の画像の後ろに flex や段組があっても終わる。
 #[test]
 fn flow_past_the_paper_is_not_built() {
@@ -409,6 +469,40 @@ fn the_paper_is_white_unless_the_book_says_otherwise() {
     assert_eq!(ground(both), Some(Color::rgb(255, 0, 0)));
 }
 
+/// 長さで書いた `line-height` は、字の大きさの違う子にもその長さで継ぐ。`%` と `em` も長さに
+/// してから継ぎ、数は倍率のまま継ぐ。
+#[test]
+fn a_length_line_height_is_inherited_as_a_length() {
+    for (name, parent, step) in [
+        ("px", "line-height:24px", 24.0),
+        ("percent", "line-height:150%", 30.0),
+        ("em", "line-height:1.5em", 30.0),
+        ("number", "line-height:1.5", 60.0),
+        ("shorthand", "font:20px/24px serif", 24.0),
+    ] {
+        let layout = typeset(
+            "",
+            &format!(
+                r#"<div style="font-size:20px;{parent}"><p style="margin:0;font-size:40px">あ<br/>い</p></div>"#
+            ),
+        );
+        let got = glyph(&layout, 'い').y - glyph(&layout, 'あ').y;
+        assert!((got - step).abs() < 0.5, "{name}: {got}");
+    }
+}
+
+/// 行の高さは、行の字が小さくても、ブロックの字の大きさの分より低くならない。
+#[test]
+fn small_text_does_not_lower_the_line_of_its_block() {
+    let span = r#"<span style="font-size:10px">"#;
+    let layout = typeset(
+        "",
+        &format!(r#"<p style="margin:0;font-size:20px">{span}あ</span><br/>{span}い</span></p>"#),
+    );
+    let got = glyph(&layout, 'い').y - glyph(&layout, 'あ').y;
+    assert!((got - 24.0).abs() < 0.5, "{got}");
+}
+
 /// SVG の図形か `foreignObject` があるページは、画像だけの道にしない。
 #[test]
 fn a_page_with_drawn_shapes_is_typeset() {
@@ -462,6 +556,38 @@ fn a_typeset_page_does_not_change_how_the_chapter_flows() {
             .collect::<Vec<_>>()
     };
     assert_eq!(flow(true), flow(false));
+}
+
+/// `body` の余白を書かない本は、ブラウザーの既定（`body` は 8px、`p` は上下 1em）で置く。
+/// 隣り合う余白は重ね、位置指定の箱は紙を基準にする。
+#[test]
+fn default_margins_are_those_of_a_browser() {
+    let body =
+        r#"<p>あ</p><p>い</p><p style="position:absolute;left:100px;top:200px;margin:0">う</p>"#;
+    let layout = typeset("", body);
+    let (first, second) = (glyph(&layout, 'あ'), glyph(&layout, 'い'));
+    assert_eq!(first.x, 8.0);
+    // 1 行は 16px の 1.2 倍。最初の行は `p` の余白 16px（`body` の 8px と重ねる）の下。
+    assert!((first.y - (16.0 + 1.6)).abs() < 1.0, "{}", first.y);
+    assert!(
+        (second.y - first.y - (19.2 + 16.0)).abs() < 0.5,
+        "{}",
+        second.y - first.y
+    );
+    assert_eq!(glyph(&layout, 'う').x, 100.0);
+    let none = typeset("<style>body,p{margin:0}</style>", "<p>あ</p>");
+    assert_eq!(glyph(&none, 'あ').x, 0.0);
+}
+
+/// 行内の要素が自分の `line-height` を持つ行は、その高さまで広がる。
+#[test]
+fn an_inline_line_height_widens_the_line() {
+    let layout = typeset(
+        "",
+        r#"<p style="margin:0;line-height:20px">あ<span style="line-height:50px">い</span><br/>う</p>"#,
+    );
+    let got = glyph(&layout, 'う').y - glyph(&layout, 'あ').y;
+    assert!((got - 35.0).abs() < 0.5, "{got}");
 }
 
 /// 紙の版面は改ページしないので、紙より長い本文と float があっても、紙の分だけを組んで終わる。

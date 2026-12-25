@@ -4830,6 +4830,8 @@ fn apply_font_declaration(
                     let cap = ctx.font_size_cap.max(1.0);
                     style.font_size = px.clamp(1.0, cap);
                 }
+                // 一括指定は、書かない `line-height` を `normal` に戻す。
+                style.line_height = None;
                 if let Some((_, lh)) = token.split_once('/') {
                     // 基準は、今この一括指定で決めた字の大きさ。
                     if lh.eq_ignore_ascii_case("normal") {

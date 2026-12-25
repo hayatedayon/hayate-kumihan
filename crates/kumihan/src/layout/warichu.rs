@@ -327,6 +327,8 @@ pub(super) fn rows(content: &[Item], split: usize, outer: Outer) -> [(Line, f32)
         holds_next: false,
         break_offset: crate::display::NO_BREAK_OFFSET,
         under: None,
+        line_milli: 0,
+        strut_quarters: 0,
     };
     [(line(first), 1.0), (line(second), -1.0)]
 }
