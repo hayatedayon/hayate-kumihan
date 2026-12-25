@@ -716,7 +716,8 @@ impl Shaper<'_> {
                 annotation: style.annotation,
                 turned: false,
                 joined: false,
-                overflow_wrap: style.overflow_wrap,
+                before_soft_hyphen: false,
+                wrap: crate::layout::word_joins::WordWrap::of(style.break_all, style.overflow_wrap),
                 effects: effects.clone(),
                 z_index: style.z_index,
             });

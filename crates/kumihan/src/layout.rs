@@ -96,6 +96,7 @@ use svg::{
 };
 #[cfg(test)]
 use svg::{MAX_SVG_BOOK_IMAGES, MAX_SVG_ELEMENTS};
+use word_joins::WordWrap;
 
 /// 同じ整形の区間で共有する、まれな装飾（リンク・圏点・下線・背景・字形の上下ずれなど）。
 ///
@@ -168,9 +169,11 @@ struct Glyph {
     turned: bool,
     /// 直前の字形との間で行を折り返さない（`word_joins`）。
     joined: bool,
-    /// `overflow-wrap`。`break-word` と `anywhere` の字の語は、行より長いときだけ字の間で分ける。
-    /// `anywhere` は、表の列の最小の幅も字の単位で数える。
-    overflow_wrap: crate::css::OverflowWrap,
+    /// 本文でこの字形の直後がソフトハイフンで、`hyphens: none` なのでそこでは折り返さない。
+    before_soft_hyphen: bool,
+    /// `word-break: break-all` と `overflow-wrap`。`break-word` と `anywhere` の字の語は、行より長い
+    /// ときだけ字の間で分ける。`anywhere` は、表の列の最小の幅も字の単位で数える。
+    wrap: WordWrap,
     /// Shared decorations for the whole shaped run (shadow /
     /// transform / clip / filter / mask); `None` when plain, so
     /// cloning a glyph for line breaking stays cheap.
@@ -380,6 +383,16 @@ impl Item {
             Item::Ruby { base, .. } => base.first_mut(),
             Item::Tcy { glyphs, .. } | Item::Sideways(glyphs) | Item::VerticalRun(glyphs) => {
                 glyphs.first_mut()
+            }
+            _ => None,
+        }
+    }
+    fn last_glyph_mut(&mut self) -> Option<&mut Glyph> {
+        match self {
+            Item::Glyph(g) => Some(g),
+            Item::Ruby { base, .. } => base.last_mut(),
+            Item::Tcy { glyphs, .. } | Item::Sideways(glyphs) | Item::VerticalRun(glyphs) => {
+                glyphs.last_mut()
             }
             _ => None,
         }
@@ -1719,6 +1732,13 @@ fn push_horizontal_text(
     let mut offset = base_offset;
     let mut first = true;
     for part in text.split('\u{00ad}') {
+        // `hyphens: none` のソフトハイフンは折り返す所ではない。`keep-all` の字の並びが、そこを
+        // またいで続くように、直前の字形に印を付ける（前の run の末尾の字のこともある）。
+        if !first && style.hyphens == Hyphens::None {
+            if let Some(g) = items.iter_mut().rev().find_map(Item::last_glyph_mut) {
+                g.before_soft_hyphen = true;
+            }
+        }
         if !first && style.hyphens != Hyphens::None {
             if let Some(mut hyphen) = shaper.shape("-", size, false, style, 0).into_iter().next() {
                 hyphen.annotation = true;
@@ -1762,8 +1782,11 @@ fn push_horizontal_text(
 /// `word-break: keep-all`: `from` から後ろの項目で、本文で続いている 2 つの字（字と数字）の間に、
 /// 折り返さない印を付ける。空白と約物の後では折り返せる。
 fn join_letter_units(items: &mut [Item], from: usize) {
-    // 直前の字の項目の、末尾の字と、その字の範囲の終わり。
-    let end_of = |g: &Glyph| (g.ch, g.char_offset.saturating_add(u32::from(g.char_len)));
+    // 直前の字の項目の、末尾の字と、その字の範囲の終わりと、直後がソフトハイフンか。
+    let end_of = |g: &Glyph| {
+        let end = g.char_offset.saturating_add(u32::from(g.char_len));
+        (g.ch, end, g.before_soft_hyphen)
+    };
     let mut previous = items[..from]
         .iter()
         .rev()
@@ -1781,8 +1804,8 @@ fn join_letter_units(items: &mut [Item], from: usize) {
             _ => {}
         }
         if let Some(g) = item.first_glyph_mut() {
-            if previous.is_some_and(|(ch, end)| {
-                end == g.char_offset
+            if previous.is_some_and(|(ch, end, soft)| {
+                (soft || g.char_offset == end)
                     && word_joins::is_letter_unit(ch)
                     && word_joins::is_letter_unit(g.ch)
             }) {
@@ -1796,7 +1819,7 @@ fn join_letter_units(items: &mut [Item], from: usize) {
 /// 行の末尾と `carry`（空なら `next`）の頭の間が切れないときは、切ってよい所まで行の末尾を `carry` へ
 /// 送る。行に切ってよい所が無い（並びが行より長い）ときは、字の範囲の境まで送る。
 /// 送ったら真。
-fn keep_joined(line: &mut Vec<Item>, carry: &mut Vec<Item>, next: &Item) -> bool {
+fn keep_joined(line: &mut Vec<Item>, carry: &mut Vec<Item>, next: &Item, max_len: f32) -> bool {
     let head = carry.first().unwrap_or(next);
     if !head.joined() {
         return false;
@@ -1806,23 +1829,27 @@ fn keep_joined(line: &mut Vec<Item>, carry: &mut Vec<Item>, next: &Item) -> bool
         return false;
     };
     let offset = head.first_glyph().map(|g| g.char_offset);
+    // `widths[k]` は `line[..k]` の幅。候補ごとに頭から足し直さないために、先に作る。
+    let widths: Vec<f32> = std::iter::once(0.0)
+        .chain(line.iter().scan(0.0, |sum, i| {
+            *sum += i.advance();
+            Some(*sum)
+        }))
+        .collect();
     let mut split = None;
-    let mut head_char = head.kinsoku_head_char();
     for k in (first + 1..line.len()).rev() {
         // 切る所より後ろの、最初の字の項目が、直前と切れないか。
-        let joined = match &line[k] {
-            Item::Indent(_) | Item::Space(_) => continue,
-            Item::Hyphen { .. } => false,
-            item => {
-                head_char = item.kinsoku_head_char();
-                item.joined()
-            }
+        let (joined, head_char) = match &line[k] {
+            // ハイフンの前では切らない（切ると、ハイフンが次の行の頭に来る）。
+            Item::Indent(_) | Item::Space(_) | Item::Hyphen { .. } => continue,
+            item => (item.joined(), item.kinsoku_head_char()),
         };
         let space = matches!(&line[k], Item::Glyph(g) if g.ch == ' ');
         if !joined
             && !space
             && !head_char.is_some_and(head_prohibited)
             && !line[k - 1].kinsoku_tail_char().is_some_and(end_prohibited)
+            && hyphen_fits(&line[k - 1], widths[k - 1], max_len)
         {
             split = Some(k);
             break;
@@ -1842,7 +1869,23 @@ fn keep_joined(line: &mut Vec<Item>, carry: &mut Vec<Item>, next: &Item) -> bool
     let mut moved = line.split_off(split);
     moved.append(carry);
     *carry = moved;
+    // 字の範囲の境で切ったときは、ハイフンが収まるとは限らないので、ここでも幅を見る。
+    let fits = line
+        .last()
+        .is_some_and(|last| hyphen_fits(last, widths[split - 1], max_len));
+    if let Some(Item::Hyphen { active, .. }) = line.last_mut() {
+        *active = fits;
+    }
     true
+}
+
+/// 行を `last` で終え、それがハイフンで分ける所なら、ハイフンを描いても行に収まるか。
+/// `before` は `last` より前の幅。
+fn hyphen_fits(last: &Item, before: f32, max_len: f32) -> bool {
+    match last {
+        Item::Hyphen { glyph, .. } => before + glyph.advance <= max_len,
+        _ => true,
+    }
 }
 
 /// 語の途中で改行しない字か。ASCII の記号と数字（今までどおり）、ラテン・ギリシャ・キリルの字、
@@ -5433,6 +5476,7 @@ fn chapter_segments(
                     });
                 }
             }
+            word_joins::join_across_items(items, vertical);
             settle_ranges(items);
             settle_ruby_hang(items);
             // Indent/margin alone (e.g. before a floated image)
@@ -6598,7 +6642,7 @@ fn split_word(glyphs: &[Glyph], room: f32) -> (Vec<Glyph>, Vec<Glyph>) {
 fn wraps_long_word(glyphs: &[Glyph]) -> bool {
     glyphs
         .first()
-        .is_some_and(|g| g.overflow_wrap != crate::css::OverflowWrap::Normal)
+        .is_some_and(|g| matches!(g.wrap, WordWrap::BreakWord | WordWrap::Anywhere))
 }
 
 /// Drop trailing space items from a finished line (they would
@@ -6712,7 +6756,102 @@ impl<'a> LineBreaker<'a> {
         }
     }
 
+    /// 行が語の途中の分ける位置で終わり、そこのハイフンが描かれていないときに直す。行に収まる
+    /// 最後の分ける位置まで戻ってハイフンを描く。収まる位置が無ければ、語の頭から次の行へ送る。
+    /// 語が行の頭から始まっていて収まる位置も無いときは、行を変えない。
+    fn settle_hyphen(&mut self, line: &mut Vec<Item>) {
+        // ハイフンの前では切らない。次の行の頭に来るハイフンは、この行の末尾へ戻す。
+        if matches!(self.carry.first(), Some(Item::Hyphen { .. })) {
+            line.push(self.carry.remove(0));
+        } else if self.carry.is_empty()
+            && matches!(self.items.get(self.pos), Some(Item::Hyphen { .. }))
+        {
+            line.push(self.items[self.pos].clone());
+            self.pos += 1;
+        }
+        if !matches!(line.last(), Some(Item::Hyphen { active: false, .. })) {
+            return;
+        }
+        // 次に来るのが字でなければ（空白・句読点・ルビ・画像など）、語の途中ではない。あふれた
+        // 空きは読み飛ばしてあるので、直前の項目が空きのときも語の終わり。
+        let letter = |i: &Item| {
+            matches!(i, Item::Glyph(_) | Item::Sideways(_) | Item::Tcy { .. })
+                && i.first_glyph().is_some_and(|g| is_hyphenated_letter(g.ch))
+        };
+        let mid_word = match self.carry.first() {
+            Some(next) => letter(next),
+            None => {
+                self.items.get(self.pos).is_some_and(letter)
+                    && !matches!(
+                        self.pos.checked_sub(1).and_then(|i| self.items.get(i)),
+                        Some(Item::Space(_))
+                    )
+            }
+        };
+        if !mid_word {
+            return;
+        }
+        let Some(first) = line
+            .iter()
+            .position(|i| !matches!(i, Item::Indent(_) | Item::Space(_)))
+        else {
+            return;
+        };
+        // 語の頭。分けた断片と、要素で分かれて直前と切れない項目をさかのぼる。
+        let mut start = line.len() - 1;
+        while start > first
+            && (matches!(line[start], Item::Hyphen { .. })
+                || line[start].joined()
+                || matches!(line[start - 1], Item::Hyphen { .. }))
+        {
+            start -= 1;
+        }
+        let mut width: f32 = line.iter().map(Item::advance).sum();
+        let mut at = None;
+        for k in (start..line.len()).rev() {
+            width -= line[k].advance();
+            if matches!(line[k], Item::Hyphen { .. }) && hyphen_fits(&line[k], width, self.max_len)
+            {
+                at = Some(k);
+                break;
+            }
+        }
+        let cut = match at {
+            Some(k) => k + 1,
+            None if start > first => start,
+            None => return,
+        };
+        let mut moved = line.split_off(cut);
+        if at.is_none() {
+            // 語を送った後の行末に、始め括弧を残さない。取り出してから、まとめて前に付ける。
+            let mut openings = Vec::new();
+            while line.len() > first + 1
+                && line
+                    .last()
+                    .and_then(Item::kinsoku_tail_char)
+                    .is_some_and(end_prohibited)
+            {
+                openings.extend(line.pop());
+            }
+            if !openings.is_empty() {
+                openings.reverse();
+                #[cfg(test)]
+                OPENING_CARRY_WORK.with(|c| c.set(c.get() + openings.len() + moved.len()));
+                openings.append(&mut moved);
+                moved = openings;
+            }
+            trim_trailing_spaces(line);
+        } else if let Some(Item::Hyphen { active, .. }) = line.last_mut() {
+            *active = true;
+        }
+        moved.append(&mut self.carry);
+        self.carry = moved;
+    }
+
     fn finish(&mut self, mut items: Vec<Item>, ends_paragraph: bool) -> Line {
+        if !ends_paragraph && !self.nowrap {
+            self.settle_hyphen(&mut items);
+        }
         self.settle_line_edges(&mut items);
         let align = if ends_paragraph {
             self.align_last.unwrap_or(match self.align {
@@ -6744,11 +6883,39 @@ impl<'a> LineBreaker<'a> {
         let mut used: f32 = line.iter().map(|i| i.advance()).sum();
         if !self.nowrap && used > max_len {
             // The rest of a word split on the previous line is still wider than a line.
-            if let [Item::Sideways(glyphs)] = line.as_slice() {
-                if self.break_long_words || wraps_long_word(glyphs) {
+            if let Some(Item::Sideways(glyphs)) = line.first() {
+                let wide = glyphs.iter().map(|g| g.advance).sum::<f32>() > max_len;
+                if wide && (self.break_long_words || wraps_long_word(glyphs)) {
                     let (head, tail) = split_word(glyphs, max_len);
-                    self.carry = vec![Item::Sideways(tail)];
+                    self.carry = std::iter::once(Item::Sideways(tail))
+                        .chain(line.drain(1..))
+                        .collect();
                     return Some(self.finish(vec![Item::Sideways(head)], false));
+                }
+            }
+            // 送った語が分ける位置を持ち、この行より長い（前の行より狭い行など）。収まる所で
+            // いったん切り、ハイフンの位置は `finish` で決める。
+            if line.iter().any(|i| matches!(i, Item::Hyphen { .. })) {
+                let mut width = 0.0;
+                let mut fit = line
+                    .iter()
+                    .take_while(|i| {
+                        width += i.advance();
+                        width <= max_len
+                    })
+                    .count()
+                    .max(1);
+                if fit < line.len() {
+                    // 収まる中に分ける位置があれば、その直後で切る。行末のハイフンは `finish` が
+                    // 確かめる。要素の境でつながった断片の間で切ると、ハイフンなしで分かれる。
+                    if let Some(point) = line[..fit]
+                        .iter()
+                        .rposition(|i| matches!(i, Item::Hyphen { .. }))
+                    {
+                        fit = point + 1;
+                    }
+                    self.carry = line.split_off(fit);
+                    return Some(self.finish(line, false));
                 }
             }
         }
@@ -6850,42 +7017,10 @@ impl<'a> LineBreaker<'a> {
                     _ => item,
                 };
                 let mut carry = Vec::new();
-                if keep_joined(&mut line, &mut carry, next) {
+                if keep_joined(&mut line, &mut carry, next, max_len) {
                     self.carry = carry;
                     trim_trailing_spaces(&mut line);
                     return Some(self.finish(line, false));
-                }
-                // Hyphenation: the current item is the next chunk
-                // of a long word already partly on this line. Break
-                // at the last hyphen point that fits when the line
-                // is at least half full (otherwise moving the whole
-                // word reads better), or whenever the chunk alone
-                // is wider than the line.
-                if matches!(item, Item::Sideways(_)) {
-                    if let Some(idx) = line
-                        .iter()
-                        .rposition(|i| matches!(i, Item::Hyphen { active: false, .. }))
-                    {
-                        let prefix: f32 = line[..idx].iter().map(|i| i.advance()).sum();
-                        let hyphen_adv = match &line[idx] {
-                            Item::Hyphen { glyph, .. } => glyph.advance,
-                            _ => 0.0,
-                        };
-                        let tail_is_word = line[idx + 1..]
-                            .iter()
-                            .all(|i| matches!(i, Item::Sideways(_) | Item::Hyphen { .. }));
-                        if tail_is_word
-                            && prefix + hyphen_adv <= max_len
-                            && (prefix >= max_len * 0.5 || adv > max_len * 0.9)
-                        {
-                            let tail: Vec<Item> = line.drain(idx + 1..).collect();
-                            if let Item::Hyphen { active, .. } = &mut line[idx] {
-                                *active = true;
-                            }
-                            self.carry = tail;
-                            return Some(self.finish(line, false));
-                        }
-                    }
                 }
                 // Ruby base longer than the remaining space:
                 // split base and reading proportionally across
@@ -6940,9 +7075,12 @@ impl<'a> LineBreaker<'a> {
                     // instead of hanging it past the edge; other
                     // modes keep it off the next line head.
                     let overflow = used + adv - max_len;
+                    // 分ける位置の印は数えない。印だけを送っても、句読点の前に字は移らない。
                     let meaningful = line
                         .iter()
-                        .filter(|i| !matches!(i, Item::Indent(_) | Item::Space(_)))
+                        .filter(|i| {
+                            !matches!(i, Item::Indent(_) | Item::Space(_) | Item::Hyphen { .. })
+                        })
                         .count();
                     let hang = head_char.map(hanging_punctuation).unwrap_or(false)
                         || self.hanging
@@ -6969,10 +7107,19 @@ impl<'a> LineBreaker<'a> {
                     // the next line so the prohibited character
                     // does not head it, without overflowing.
                     let mut moved: Vec<Item> = Vec::new();
-                    while meaningful - moved.len() > 1 {
+                    let mut letters = 0;
+                    while meaningful - letters > 1 {
                         match line.last() {
                             Some(Item::Indent(_) | Item::Space(_)) => break,
-                            Some(_) => moved.push(line.pop().unwrap()),
+                            // 印は、前の字と一緒に送る。
+                            Some(Item::Hyphen { .. }) => {
+                                moved.push(line.pop().unwrap());
+                                continue;
+                            }
+                            Some(_) => {
+                                moved.push(line.pop().unwrap());
+                                letters += 1;
+                            }
                             None => break,
                         }
                         // Stop once the line no longer ends with
@@ -6988,7 +7135,7 @@ impl<'a> LineBreaker<'a> {
                     }
                     moved.reverse();
                     if !moved.is_empty() {
-                        keep_joined(&mut line, &mut moved, next);
+                        keep_joined(&mut line, &mut moved, next, max_len);
                     }
                     self.carry = moved;
                     trim_trailing_spaces(&mut line);
@@ -7008,7 +7155,7 @@ impl<'a> LineBreaker<'a> {
                 }
                 moved.reverse();
                 if !moved.is_empty() {
-                    keep_joined(&mut line, &mut moved, next);
+                    keep_joined(&mut line, &mut moved, next, max_len);
                 }
                 self.carry = moved;
                 if matches!(item, Item::Space(_)) {
@@ -7125,9 +7272,13 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Vec<f32>,
                         .unwrap_or(false);
                     let indent = matches!(line.items[i], Item::Indent(_))
                         || matches!(line.items[i - 1], Item::Indent(_));
+                    // 分ける位置の印と行末のハイフンは、前の字に付ける。印の後ろの語の続きにも
+                    // 空けない（印で区切れるので、そこの字には `joined` が付いていない）。
+                    let hyphen = matches!(line.items[i], Item::Hyphen { .. })
+                        || (!line.inter_character && continues_hyphenated_word(&line.items, i));
                     let joined = line.items[i].joined()
                         && (!line.inter_character || splits_spaced_script(line, i));
-                    if !prev_open && !this_head && !indent && !joined {
+                    if !prev_open && !this_head && !indent && !joined && !hyphen {
                         allowed.push(i);
                     }
                 }
@@ -7141,6 +7292,22 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Vec<f32>,
             }
         }
     }
+}
+
+/// 分ける位置の後ろに来ると、語の途中になる字。
+fn is_hyphenated_letter(c: char) -> bool {
+    c.is_alphanumeric() || word_joins::in_spaced_script(c)
+}
+
+/// 項目 `i` が、分ける位置の印を挟んで、前の字から続く語の字か。
+fn continues_hyphenated_word(items: &[Item], i: usize) -> bool {
+    let word = |g: Option<&Glyph>| {
+        g.is_some_and(|g| is_word_letter(g.ch) || word_joins::in_spaced_script(g.ch))
+    };
+    i >= 2
+        && matches!(items[i - 1], Item::Hyphen { active: false, .. })
+        && word(items[i - 2].last_glyph())
+        && word(items[i].first_glyph())
 }
 
 /// 項目 `i` の直前の空きが、分かち書きする文字の字の隣になるか。
@@ -7181,6 +7348,8 @@ fn line_max_font(line: &Line) -> f32 {
 thread_local! {
     /// 行があふれた所の空きから、空きでない項目を先へ調べた項目の数。
     pub(crate) static SPACE_LOOKAHEAD_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// 語を送った後の始め括弧を次の行へ移すとき、動かした項目の数。
+    pub(crate) static OPENING_CARRY_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// `break-after: avoid` の先読みの仕事の回数。区間を 1 つ見るごとと、行に分けるごとに増える。
     pub(crate) static AVOID_LOOKAHEAD_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -8278,6 +8447,10 @@ fn cell_min_content_len(cell: &TableCell) -> f32 {
         if let Item::Space(width) = item {
             space += width;
         }
+        // 語を分ける所で折り返す行には、ハイフンの幅も要る。
+        if let Item::Hyphen { glyph, .. } = item {
+            best = best.max(run + glyph.advance);
+        }
         if matches!(item, Item::Indent(_) | Item::Space(_) | Item::Break) {
             continue;
         }
@@ -8302,7 +8475,7 @@ fn cell_min_content_len(cell: &TableCell) -> f32 {
 
 /// `overflow-wrap: anywhere` の本文の項目なら、その中の一番広い字の送り。
 fn anywhere_width(item: &Item) -> Option<f32> {
-    let anywhere = |g: &Glyph| g.overflow_wrap == crate::css::OverflowWrap::Anywhere;
+    let anywhere = |g: &Glyph| g.wrap == WordWrap::Anywhere;
     match item {
         Item::Glyph(g) if anywhere(g) => Some(g.advance),
         Item::Sideways(glyphs) if glyphs.first().is_some_and(anywhere) => {
@@ -12988,6 +13161,118 @@ mod glyph_tests {
     fn glyph_and_item_stay_small() {
         assert_eq!(std::mem::size_of::<Glyph>(), 64);
         assert_eq!(std::mem::size_of::<Item>(), 80);
+    }
+
+    /// 前進幅 0 の字と分ける位置が並んだ後ろで、つながる字の並びがあふれても、時間が 2 乗に増えない。
+    /// 前進幅が 0 の字は字体で変わるので、項目を直に作る。
+    #[test]
+    fn many_break_points_before_a_joined_run_do_not_take_quadratic_time() {
+        let glyph = |advance: f32, joined: bool| Glyph {
+            font_id: fontdb::ID::dummy(),
+            glyph_id: 0,
+            font_size: 21.0,
+            weight: fontdb::Weight::NORMAL,
+            flags: GlyphFlags::default(),
+            advance,
+            color: [0; 4],
+            deco: None,
+            char_offset: 0,
+            char_len: 1,
+            ch: 'a',
+            annotation: false,
+            turned: false,
+            joined,
+            before_soft_hyphen: false,
+            wrap: WordWrap::Normal,
+            effects: None,
+            z_index: 0,
+        };
+        crate::test_scaling::assert_not_quadratic("分ける位置", 40_000, |n| {
+            let mut line = vec![Item::Glyph(glyph(100.0, false))];
+            for _ in 0..n {
+                line.push(Item::Glyph(glyph(0.0, false)));
+                line.push(Item::Hyphen {
+                    glyph: glyph(10.0, false),
+                    active: false,
+                });
+            }
+            line.push(Item::Glyph(glyph(1.0, false)));
+            let next = Item::Glyph(glyph(10.0, true));
+            let mut carry = Vec::new();
+            let stopwatch = crate::test_scaling::Stopwatch::start();
+            keep_joined(&mut line, &mut carry, &next, 105.0);
+            stopwatch.elapsed()
+        });
+    }
+
+    fn glyph(ch: char, advance: f32, joined: bool) -> Glyph {
+        Glyph {
+            font_id: fontdb::ID::dummy(),
+            glyph_id: 0,
+            font_size: 21.0,
+            weight: fontdb::Weight::NORMAL,
+            flags: GlyphFlags::default(),
+            advance,
+            color: [0; 4],
+            deco: None,
+            char_offset: 0,
+            char_len: 1,
+            ch,
+            annotation: false,
+            turned: false,
+            joined,
+            before_soft_hyphen: false,
+            wrap: WordWrap::Normal,
+            effects: None,
+            z_index: 0,
+        }
+    }
+
+    fn hyphen_point() -> Item {
+        Item::Hyphen {
+            glyph: glyph('-', 10.0, false),
+            active: false,
+        }
+    }
+
+    /// 前の行から送った語が次の行より広いときは、収まる中の最後の分ける位置で切る。要素の境で
+    /// つながった断片の前では切らない。
+    #[test]
+    fn a_carried_word_wider_than_the_next_line_is_cut_at_a_hyphenation_point() {
+        let items = Vec::new();
+        let mut breaker = LineBreaker::new(&items);
+        breaker.carry = vec![
+            Item::Sideways(vec![glyph('a', 30.0, false)]),
+            hyphen_point(),
+            Item::Sideways(vec![glyph('b', 30.0, false)]),
+            Item::Sideways(vec![glyph('c', 20.0, true)]),
+        ];
+        let line = breaker.next_line(65.0).unwrap();
+        assert!(
+            matches!(line.items.last(), Some(Item::Hyphen { active: true, .. })),
+            "分ける位置で終わらない: {} 項目",
+            line.items.len()
+        );
+        assert_eq!(line.items.len(), 2);
+    }
+
+    /// 語を送った後に始め括弧が続いても、動かす項目の数は括弧の数に比例する。
+    #[test]
+    fn many_opening_brackets_before_a_carried_word_are_moved_once() {
+        let n = 1_000;
+        let items = vec![Item::Sideways(vec![glyph('b', 50.0, false)])];
+        let mut breaker = LineBreaker::new(&items);
+        breaker.max_len = 40.0;
+        let mut line = vec![Item::Glyph(glyph('a', 20.0, false))];
+        line.extend((0..n).map(|_| Item::Glyph(glyph('「', 0.0, false))));
+        line.push(Item::Sideways(vec![glyph('b', 30.0, false)]));
+        line.push(hyphen_point());
+        OPENING_CARRY_WORK.with(|c| c.set(0));
+        breaker.settle_hyphen(&mut line);
+        assert_eq!(line.len(), 1);
+        assert_eq!(breaker.carry.len(), n + 2);
+        let work = OPENING_CARRY_WORK.with(|c| c.get());
+        assert!(work <= 3 * n, "動かした項目が {work}（括弧は {n}）");
     }
 
     /// 解析と組版の型の大きさが、今の値より大きくならないことを確かめる。章の解析のメモリは、
