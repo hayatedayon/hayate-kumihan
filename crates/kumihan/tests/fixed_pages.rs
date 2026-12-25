@@ -5,8 +5,10 @@ mod common;
 
 use common::png_gray1;
 use hayate_kumihan::{
-    display::ClipPath, formats::Format, Color, ColorScheme, DisplayItem, Engine, LayoutSettings,
-    OpenOptions, PageLayout, Rect, WritingMode,
+    display::{ClipCoord, ClipPath, GradientKind, Transform},
+    formats::Format,
+    Color, ColorScheme, DisplayItem, Engine, LayoutSettings, OpenOptions, PageLayout, Rect,
+    WritingMode,
 };
 use std::io::Write;
 
@@ -1005,6 +1007,138 @@ fn a_display_formula_wider_than_the_sheet_is_shrunk_onto_it() {
         .iter()
         .all(|c| c.x >= 0.0 && c.x + c.width <= PAGE_W + 0.5 && (c.y - cells[0].y).abs() < 0.5));
     assert!(glyph(&layout, 'い').y > cells[0].y);
+}
+
+/// 800×1200 のページの左上に置いた 400×200 の箱の、画素を塗る項目。
+fn positioned_box(style: &str) -> PageLayout {
+    typeset(
+        "",
+        &format!(
+            r#"<div style="position:absolute;left:0;top:0;width:400px;height:200px;{style}">口</div>"#
+        ),
+    )
+}
+
+#[test]
+fn background_positions_read_lengths_and_edge_offsets() {
+    let at = |position: &str| {
+        let layout = positioned_box(&format!(
+            "background-image:url(p.png);background-size:80px 40px;background-repeat:no-repeat;background-position:{position}"
+        ));
+        let found = images(&layout);
+        assert_eq!(found.len(), 1, "{position}: {found:?}");
+        (found[0].x, found[0].y)
+    };
+    assert_eq!(at("10px 20px"), (10.0, 20.0));
+    assert_eq!(at("-10px 0"), (-10.0, 0.0));
+    assert_eq!(at("right 10px bottom 20px"), (310.0, 140.0));
+    assert_eq!(at("bottom 20px left 10px"), (10.0, 140.0));
+    assert_eq!(at("center right"), (320.0, 80.0));
+    assert_eq!(at("top left"), (0.0, 0.0));
+    assert_eq!(at("50px"), (50.0, 80.0));
+    assert_eq!(at("calc(100% - 30px) 25%"), (290.0, 40.0));
+    // 読めない値は宣言ごと捨てる（初期値の左上のまま）。
+    assert_eq!(at("10px left"), (0.0, 0.0));
+    assert_eq!(at("left right"), (0.0, 0.0));
+    assert_eq!(at("10px 20px;background-position:top 5px"), (10.0, 20.0));
+}
+
+#[test]
+fn gradient_and_clip_centers_read_lengths() {
+    let center = |layout: &PageLayout| {
+        layout.page.items().iter().find_map(|item| match item {
+            DisplayItem::Rect(r) => r.effects().gradient.as_ref().map(|g| g.kind),
+            _ => None,
+        })
+    };
+    let layout = positioned_box("background-image:radial-gradient(circle at 100px 50px,#000,#fff)");
+    let Some(GradientKind::Radial { cx, cy, .. }) = center(&layout) else {
+        panic!("no radial gradient");
+    };
+    assert_eq!((cx, cy), (0.25, 0.25));
+    let layout = positioned_box(
+        "background-image:radial-gradient(circle at right 100px bottom 50px,#000,#fff)",
+    );
+    let Some(GradientKind::Radial { cx, cy, .. }) = center(&layout) else {
+        panic!("no radial gradient");
+    };
+    assert_eq!((cx, cy), (0.75, 0.75));
+    let clip = |shape: &str| {
+        let layout = positioned_box(&format!("background:#000;clip-path:{shape}"));
+        layout
+            .page
+            .items()
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Rect(r) => r.effects().clip.clone(),
+                _ => None,
+            })
+            .expect("a clip")
+    };
+    let px = |value| ClipCoord {
+        value,
+        percent: false,
+    };
+    let ClipPath::Circle { cx, cy, .. } = clip("circle(10px at 10px 20px)") else {
+        panic!("not a circle");
+    };
+    assert_eq!((cx, cy), (px(10.0), px(20.0)));
+    let ClipPath::Ellipse { cx, cy, .. } = clip("ellipse(10px 10px at right 10px bottom 20px)")
+    else {
+        panic!("not an ellipse");
+    };
+    assert_eq!((cx.resolve(400.0), cy.resolve(200.0)), (390.0, 180.0));
+}
+
+#[test]
+fn transform_origins_read_lengths() {
+    let translation = |origin: &str| {
+        let layout = typeset(
+            "",
+            &format!(
+                r#"<div style="position:absolute;left:0;top:0;width:400px;height:200px;background:#000;transform:scale(0.5);transform-origin:{origin}">口</div>"#
+            ),
+        );
+        layout
+            .page
+            .items()
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Rect(r) if r.rect().width == 400.0 => r.effects().transform,
+                _ => None,
+            })
+            .expect("a transform")
+    };
+    let moved = |x: f32, y: f32| Transform([0.5, 0.0, 0.0, 0.5, x * 0.5, y * 0.5]);
+    assert_eq!(translation("0 0"), moved(0.0, 0.0));
+    assert_eq!(translation("100px 40px 5px"), moved(100.0, 40.0));
+    assert_eq!(translation("top left"), moved(0.0, 0.0));
+    assert_eq!(
+        translation("0 0;transform-origin:top 10px"),
+        moved(0.0, 0.0)
+    );
+    assert_eq!(
+        translation("0 0;transform-origin:left 10px top 5px"),
+        moved(0.0, 0.0)
+    );
+}
+
+#[test]
+fn object_positions_read_lengths() {
+    let placed = |position: &str| {
+        let layout = typeset(
+            "",
+            &format!(
+                r#"<p>あ</p><img src="p.png" style="position:absolute;left:0;top:0;width:400px;height:300px;object-fit:contain;object-position:{position}"/>"#
+            ),
+        );
+        let found = images(&layout);
+        assert_eq!(found.len(), 1, "{found:?}");
+        found[0].x
+    };
+    assert_eq!(placed("0 0"), 0.0);
+    assert_eq!(placed("right 10px top 0"), 190.0);
+    assert_eq!(placed("30px 0"), 30.0);
 }
 
 /// 紙の版面は改ページしないので、紙より長い本文と float があっても、紙の分だけを組んで終わる。

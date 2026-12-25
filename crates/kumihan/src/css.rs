@@ -1602,7 +1602,7 @@ pub struct ComputedStyle {
     /// also become small capitals).
     pub all_small_caps: bool,
     /// `object-position` as (x%, y%) fractions 0..=1.
-    pub object_position: (f32, f32),
+    pub(crate) object_position: BoxPosition,
     /// `border-radius` per corner (TL, TR, BR, BL) in px.
     pub border_radii: [f32; 4],
     /// `text-decoration-color`, when set.
@@ -1624,17 +1624,19 @@ pub struct ComputedStyle {
     pub text_shadow: Vec<Shadow>,
     /// 字の塗りと線。[`ComputedStyle::text_paint`] で読む。
     pub(crate) text_paint: Option<Arc<TextPaint>>,
-    pub background_gradient: Option<Gradient>,
+    pub background_gradient: Option<Box<Gradient>>,
     /// `background-image: url(...)` raw reference (internal only).
     pub background_image: Option<String>,
     pub background_size: Option<BackgroundSize>,
-    pub background_position: (f32, f32),
+    pub(crate) background_position: BoxPosition,
+    /// `clip-path` の円と楕円の中心が「割合 + 長さ」のときの長さ。箱の大きさが決まってから足す。
+    pub(crate) clip_center_px: (f32, f32),
     pub background_repeat: BackgroundRepeat,
     pub outline_width: f32,
     pub outline_color: Option<[u8; 4]>,
     pub outline_style: Option<LineStyle>,
     pub outline_offset: f32,
-    pub border_image_gradient: Option<Gradient>,
+    pub border_image_gradient: Option<Box<Gradient>>,
     pub border_image_source: Option<String>,
     /// `border-image-slice` as fractions (top/right/bottom/left).
     pub border_image_slice: [f32; 4],
@@ -1647,7 +1649,7 @@ pub struct ComputedStyle {
     pub isolation: bool,
     pub clip_path: Option<ClipPath>,
     pub mask_image: Option<String>,
-    pub mask_gradient: Option<Gradient>,
+    pub mask_gradient: Option<Box<Gradient>>,
     /// padding-top/right/bottom/left in px.
     pub padding_sides: [f32; 4],
     /// border widths top/right/bottom/left in px.
@@ -1839,7 +1841,7 @@ impl Default for ComputedStyle {
             visibility_collapse: false,
             content_hidden: false,
             all_small_caps: false,
-            object_position: (0.5, 0.5),
+            object_position: BoxPosition::CENTER,
             border_radii: [0.0; 4],
             decoration_color: None,
             decoration_thickness: None,
@@ -1856,7 +1858,8 @@ impl Default for ComputedStyle {
             background_gradient: None,
             background_image: None,
             background_size: None,
-            background_position: (0.0, 0.0),
+            background_position: BoxPosition::TOP_LEFT,
+            clip_center_px: (0.0, 0.0),
             background_repeat: BackgroundRepeat::Repeat,
             outline_width: 0.0,
             outline_color: None,
@@ -5214,11 +5217,14 @@ fn apply_paint_declaration(
             style.background_color = None;
             style.background_repeat = BackgroundRepeat::Repeat;
             style.background_size = None;
-            style.background_position = (0.0, 0.0);
+            style.background_position = BoxPosition::TOP_LEFT;
             // カンマで重ねた層のうち、描くのは 1 枚。位置・繰り返し・大きさは、その画像を書いた
             // 層から取る。色は最後の層にだけ書ける。
             let layers = split_top_level(v, ',');
-            style.background_gradient = layers.iter().find_map(|l| parse_gradient(l, em, ctx));
+            style.background_gradient = layers
+                .iter()
+                .find_map(|l| parse_gradient(l, em, ctx))
+                .map(Box::new);
             style.background_image = layers.iter().find_map(|l| extract_url(l));
             let drawn = layers
                 .iter()
@@ -5251,8 +5257,8 @@ fn apply_paint_declaration(
                     }
                 }
             }
-            if !position.is_empty() {
-                style.background_position = parse_position(&position.join(" "));
+            if let Some(position) = parse_position(&position.join(" "), em, ctx, true) {
+                style.background_position = position;
             }
             if !size.is_empty() {
                 style.background_size = Some(BackgroundSize::parse(&size.join(" ")));
@@ -5282,38 +5288,17 @@ fn apply_paint_declaration(
             style.object_fit = Some(ObjectFit::parse(&v.to_ascii_lowercase()));
         }
         "object-position" => {
-            let mut pos = (0.5f32, 0.5f32);
-            for token in v.split_whitespace() {
-                let t = ascii_lower(token);
-                match &*t {
-                    "left" => pos.0 = 0.0,
-                    "right" => pos.0 = 1.0,
-                    "top" => pos.1 = 0.0,
-                    "bottom" => pos.1 = 1.0,
-                    "center" => {}
-                    _ => {
-                        if let Some(pct) = t.strip_suffix('%') {
-                            if let Ok(n) = pct.parse::<f32>() {
-                                // First percentage is x,
-                                // second is y.
-                                if pos.0 == 0.5 && pos.1 == 0.5 {
-                                    pos.0 = (n / 100.0).clamp(0.0, 1.0);
-                                } else {
-                                    pos.1 = (n / 100.0).clamp(0.0, 1.0);
-                                }
-                            }
-                        }
-                    }
-                }
+            if let Some(position) = parse_position(v, em, ctx, true) {
+                style.object_position = position;
             }
-            style.object_position = pos;
         }
         "transform" => {
             style.transform = parse_transform(v, em, ctx);
         }
         "transform-origin" => {
-            let (fx, fy) = parse_position(v);
-            style.transform_origin = (fx, fy, 0.0, 0.0);
+            if let Some(origin) = parse_transform_origin(v, em, ctx) {
+                style.transform_origin = origin;
+            }
         }
         "translate" => {
             let tokens = split_value_tokens(v);
@@ -5365,7 +5350,7 @@ fn apply_paint_declaration(
                 style.background_gradient = None;
                 style.background_image = None;
             } else if let Some(gradient) = parse_gradient(v, em, ctx) {
-                style.background_gradient = Some(gradient);
+                style.background_gradient = Some(Box::new(gradient));
             } else {
                 style.background_image = extract_url(v);
             }
@@ -5373,7 +5358,16 @@ fn apply_paint_declaration(
         "background-size" => {
             style.background_size = Some(BackgroundSize::parse(&v.to_ascii_lowercase()))
         }
-        "background-position" => style.background_position = parse_position(v),
+        "background-position" => {
+            // 背景画像は 1 枚なので、コンマで並べた値は先頭の分を使う。
+            let first = split_top_level(v, ',')
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            if let Some(position) = parse_position(&first, em, ctx, true) {
+                style.background_position = position;
+            }
+        }
         "background-repeat" => {
             style.background_repeat = BackgroundRepeat::parse(&v.to_ascii_lowercase());
         }
@@ -5399,11 +5393,17 @@ fn apply_paint_declaration(
         }
         "isolation" => style.isolation = v.eq_ignore_ascii_case("isolate"),
         "clip-path" => {
-            style.clip_path = parse_clip_path(v, em, ctx);
+            let mut center_px = (0.0, 0.0);
+            let clip = parse_clip_path(v, em, ctx, &mut center_px);
+            // 中心の位置が読めない値は、宣言ごと捨てる。
+            if clip.is_some() || !ascii_lower(v).contains(" at ") {
+                style.clip_path = clip;
+                style.clip_center_px = center_px;
+            }
         }
         "mask" | "mask-image" | "-webkit-mask-image" => {
             if let Some(gradient) = parse_gradient(v, em, ctx) {
-                style.mask_gradient = Some(gradient);
+                style.mask_gradient = Some(Box::new(gradient));
             } else {
                 style.mask_image = extract_url(v);
             }
@@ -6334,7 +6334,7 @@ fn apply_border_decor_declaration(
                 style.border_image_repeat = BorderImageRepeat::Stretch;
             }
             if let Some(gradient) = parse_gradient(v, em, ctx) {
-                style.border_image_gradient = Some(gradient);
+                style.border_image_gradient = Some(Box::new(gradient));
             } else {
                 style.border_image_source = extract_url(v);
             }
@@ -10415,6 +10415,7 @@ fn parse_gradient(v: &str, em: f32, ctx: &ResolveContext) -> Option<Gradient> {
             from_deg: 0.0,
         }
     };
+    let mut center_px = (0.0, 0.0);
     let mut stops: Vec<(Option<f32>, [u8; 4])> = Vec::new();
     for (index, part) in parts.iter().enumerate() {
         let part = part.trim();
@@ -10445,7 +10446,9 @@ fn parse_gradient(v: &str, em: f32, ctx: &ResolveContext) -> Option<Gradient> {
                     from_deg = parse_angle(angle_token).unwrap_or(0.0);
                 }
                 if let Some(at_pos) = part_lower.find(" at ") {
-                    center = parse_position(&part_lower[at_pos + 4..]);
+                    let at = parse_position(&part_lower[at_pos + 4..], em, ctx, true)?;
+                    center = (at.fx, at.fy);
+                    center_px = (at.px, at.py);
                 }
                 kind = if kind_name.contains("conic") {
                     GradientKind::Conic {
@@ -10554,43 +10557,173 @@ fn parse_gradient(v: &str, em: f32, ctx: &ResolveContext) -> Option<Gradient> {
         kind,
         stops,
         repeating,
+        center_px,
     })
 }
 
-/// Parse a position (`left top`, `25% 75%`, `center`, ...) into
-/// box fractions.
-fn parse_position(v: &str) -> (f32, f32) {
-    let mut x: Option<f32> = None;
-    let mut y: Option<f32> = None;
-    for token in v.split_whitespace() {
-        match &*ascii_lower(token) {
-            "left" => x = Some(0.0),
-            "right" => x = Some(1.0),
-            "top" => y = Some(0.0),
-            "bottom" => y = Some(1.0),
-            "center" => {
-                if x.is_none() {
-                    x = Some(0.5);
-                } else if y.is_none() {
-                    y = Some(0.5);
-                }
-            }
-            other => {
-                if let Some(pct) = other.strip_suffix('%') {
-                    if let Ok(n) = pct.parse::<f32>() {
-                        if x.is_none() {
-                            x = Some(n / 100.0);
-                        } else if y.is_none() {
-                            y = Some(n / 100.0);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    (x.unwrap_or(0.5), y.unwrap_or(0.5))
+/// CSS の位置の値（`background-position` など）。横と縦を、残りの長さに対する割合と、
+/// それに足す長さ（px）で持つ。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BoxPosition {
+    pub(crate) fx: f32,
+    pub(crate) fy: f32,
+    pub(crate) px: f32,
+    pub(crate) py: f32,
 }
 
+impl BoxPosition {
+    pub(crate) const CENTER: Self = Self::fractions(0.5, 0.5);
+    pub(crate) const TOP_LEFT: Self = Self::fractions(0.0, 0.0);
+
+    const fn fractions(fx: f32, fy: f32) -> Self {
+        Self {
+            fx,
+            fy,
+            px: 0.0,
+            py: 0.0,
+        }
+    }
+}
+
+/// 位置の値の字句。`Value` は（割合, 長さ）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PositionToken {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    Center,
+    Value(f32, f32),
+}
+
+fn position_token(t: &str, em: f32, ctx: &ResolveContext) -> Option<PositionToken> {
+    Some(match t {
+        "left" => PositionToken::Left,
+        "right" => PositionToken::Right,
+        "top" => PositionToken::Top,
+        "bottom" => PositionToken::Bottom,
+        "center" => PositionToken::Center,
+        _ => {
+            // 単位の無い数は 0 だけ。割合の混ざる `min()` などは、一次式にならないので読まない。
+            if t.parse::<f32>().is_ok_and(|n| n != 0.0)
+                || (t.contains('%') && ["min(", "max(", "clamp("].iter().any(|f| t.contains(f)))
+            {
+                return None;
+            }
+            // 式は割合の一次式なので、基準を 0 と 100 にした値から、長さと割合を分ける。
+            let px = parse_length_pct(t, em, ctx, 0.0)?;
+            let at_hundred = parse_length_pct(t, em, ctx, 100.0)?;
+            PositionToken::Value((at_hundred - px) / 100.0, px)
+        }
+    })
+}
+
+/// `<position>` を読む。`edge_offsets` は「right 10px bottom 20px」の形（3 つか 4 つの値）も
+/// 読むか。読めない値は `None`（呼んだ側は宣言ごと捨てる）。
+fn parse_position(
+    v: &str,
+    em: f32,
+    ctx: &ResolveContext,
+    edge_offsets: bool,
+) -> Option<BoxPosition> {
+    use PositionToken::{Bottom, Center, Left, Right, Top, Value};
+    let tokens = split_value_tokens(&ascii_lower(v.trim()))
+        .iter()
+        .map(|t| position_token(t, em, ctx))
+        .collect::<Option<Vec<_>>>()?;
+    let center = (0.5, 0.0);
+    let horizontal = |t| match t {
+        Left => Some((0.0, 0.0)),
+        Right => Some((1.0, 0.0)),
+        Center => Some(center),
+        Value(f, px) => Some((f, px)),
+        Top | Bottom => None,
+    };
+    let vertical = |t| match t {
+        Top => Some((0.0, 0.0)),
+        Bottom => Some((1.0, 0.0)),
+        Center => Some(center),
+        Value(f, px) => Some((f, px)),
+        Left | Right => None,
+    };
+    let (x, y) = match tokens[..] {
+        [one @ (Top | Bottom)] => (center, vertical(one)?),
+        [one] => (horizontal(one)?, center),
+        [a, b] => {
+            // キーワードだけなら、「top left」のように縦を先に書ける。
+            let swapped = matches!(
+                (a, b),
+                (Top | Bottom, Left | Right | Center) | (Center, Left | Right)
+            );
+            let (a, b) = if swapped { (b, a) } else { (a, b) };
+            (horizontal(a)?, vertical(b)?)
+        }
+        [_, _, _] | [_, _, _, _] if edge_offsets => {
+            // キーワードと、その辺からの距離の組を 2 つ。
+            let mut groups: Vec<(PositionToken, Option<(f32, f32)>)> = Vec::new();
+            for token in tokens {
+                if let Value(f, px) = token {
+                    let last = groups.last_mut()?;
+                    if last.1.is_some() || last.0 == Center {
+                        return None;
+                    }
+                    last.1 = Some((f, px));
+                } else {
+                    groups.push((token, None));
+                }
+            }
+            let [a, b] = groups[..] else {
+                return None;
+            };
+            let swapped = matches!(a.0, Top | Bottom) || matches!(b.0, Left | Right);
+            let (h, v) = if swapped { (b, a) } else { (a, b) };
+            let from_edge = |(edge, offset): (PositionToken, Option<(f32, f32)>), near, far| {
+                let (f, px) = offset.unwrap_or_default();
+                if edge == near {
+                    Some((f, px))
+                } else if edge == far {
+                    Some((1.0 - f, -px))
+                } else {
+                    (edge == Center).then_some(center)
+                }
+            };
+            (from_edge(h, Left, Right)?, from_edge(v, Top, Bottom)?)
+        }
+        _ => return None,
+    };
+    Some(BoxPosition {
+        fx: x.0,
+        fy: y.0,
+        px: x.1,
+        py: y.1,
+    })
+}
+
+/// `transform-origin` を (横の割合, 縦の割合, 横の長さ, 縦の長さ) にする。3 つ目の値（z の長さ）は
+/// 読み飛ばす。
+fn parse_transform_origin(v: &str, em: f32, ctx: &ResolveContext) -> Option<(f32, f32, f32, f32)> {
+    let mut tokens = split_value_tokens(v.trim());
+    if tokens.len() == 3 {
+        let z = tokens.pop()?;
+        if z.contains('%') {
+            return None;
+        }
+        parse_length(&z, em, ctx)?;
+    }
+    let p = parse_position(&tokens.join(" "), em, ctx, false)?;
+    Some((p.fx, p.fy, p.px, p.py))
+}
+
+/// 中心の位置の 1 方向を、切り抜きの座標にする。割合と長さの両方があるときは、座標は割合で持ち、
+/// 長さを 2 つ目に返す。
+fn clip_center(fraction: f32, px: f32) -> (ClipCoord, f32) {
+    let coord = |value, percent| ClipCoord { value, percent };
+    if fraction == 0.0 && px != 0.0 {
+        (coord(px, false), 0.0)
+    } else {
+        (coord(fraction * 100.0, true), px)
+    }
+}
 /// Parse a `transform` function list.
 fn parse_transform(v: &str, em: f32, ctx: &ResolveContext) -> Vec<TransformFn> {
     if v.trim().eq_ignore_ascii_case("none") {
@@ -10784,7 +10917,13 @@ fn parse_filter(v: &str, em: f32, ctx: &ResolveContext, current: [u8; 4]) -> Vec
 }
 
 /// Parse `clip-path` basic shapes.
-fn parse_clip_path(v: &str, em: f32, ctx: &ResolveContext) -> Option<ClipPath> {
+fn parse_clip_path(
+    v: &str,
+    em: f32,
+    ctx: &ResolveContext,
+    // 円と楕円の中心が割合と長さの両方のときの、長さ。
+    center_px: &mut (f32, f32),
+) -> Option<ClipPath> {
     let v = ascii_lower(v.trim());
     let coord = |t: &str| -> ClipCoord {
         if let Some(pct) = t.strip_suffix('%') {
@@ -10832,9 +10971,12 @@ fn parse_clip_path(v: &str, em: f32, ctx: &ResolveContext) -> Option<ClipPath> {
     }
     if let Some(arg) = inner("circle") {
         let (radius_part, center) = match arg.split_once(" at ") {
-            Some((r, c)) => (r.trim().to_string(), parse_position(c)),
-            None => (arg.trim().to_string(), (0.5, 0.5)),
+            Some((r, c)) => (r.trim().to_string(), parse_position(c, em, ctx, true)?),
+            None => (arg.trim().to_string(), BoxPosition::CENTER),
         };
+        let (cx, px) = clip_center(center.fx, center.px);
+        let (cy, py) = clip_center(center.fy, center.py);
+        *center_px = (px, py);
         let radius = if radius_part.is_empty()
             || matches!(
                 radius_part.as_str(),
@@ -10847,38 +10989,25 @@ fn parse_clip_path(v: &str, em: f32, ctx: &ResolveContext) -> Option<ClipPath> {
         } else {
             coord(radius_part.split_whitespace().next().unwrap_or("50%"))
         };
-        return Some(ClipPath::Circle {
-            radius,
-            cx: ClipCoord {
-                value: center.0 * 100.0,
-                percent: true,
-            },
-            cy: ClipCoord {
-                value: center.1 * 100.0,
-                percent: true,
-            },
-        });
+        return Some(ClipPath::Circle { radius, cx, cy });
     }
     if let Some(arg) = inner("ellipse") {
         let (radii_part, center) = match arg.split_once(" at ") {
-            Some((r, c)) => (r.trim().to_string(), parse_position(c)),
-            None => (arg.trim().to_string(), (0.5, 0.5)),
+            Some((r, c)) => (r.trim().to_string(), parse_position(c, em, ctx, true)?),
+            None => (arg.trim().to_string(), BoxPosition::CENTER),
         };
         let radii: Vec<ClipCoord> = radii_part.split_whitespace().map(coord).collect();
         if radii.len() < 2 {
             return None;
         }
+        let (cx, px) = clip_center(center.fx, center.px);
+        let (cy, py) = clip_center(center.fy, center.py);
+        *center_px = (px, py);
         return Some(ClipPath::Ellipse {
             rx: radii[0],
             ry: radii[1],
-            cx: ClipCoord {
-                value: center.0 * 100.0,
-                percent: true,
-            },
-            cy: ClipCoord {
-                value: center.1 * 100.0,
-                percent: true,
-            },
+            cx,
+            cy,
         });
     }
     if let Some(arg) = inner("polygon") {
@@ -11615,14 +11744,20 @@ mod tests {
             "background: url(a.png) no-repeat left top, url(b.png) repeat-x left bottom, red",
         );
         assert_eq!(style.background_image.as_deref(), Some("a.png"));
-        assert_eq!(style.background_position, (0.0, 0.0));
+        assert_eq!(style.background_position, BoxPosition::TOP_LEFT);
         assert_eq!(
             style.background_repeat,
             BackgroundRepeat::parse("no-repeat")
         );
         assert_eq!(style.background_color, Some([255, 0, 0, 255]));
         let style = style_with("background: url(b.png) right bottom / contain no-repeat");
-        assert_eq!(style.background_position, (1.0, 1.0));
+        let bottom_right = BoxPosition {
+            fx: 1.0,
+            fy: 1.0,
+            px: 0.0,
+            py: 0.0,
+        };
+        assert_eq!(style.background_position, bottom_right);
         assert_eq!(
             style.background_repeat,
             BackgroundRepeat::parse("no-repeat")

@@ -451,7 +451,7 @@ GlyphPlacement | struct | {  ..private }
 GlyphRole | enum [non_exhaustive] | { Base, Annotation }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-Gradient | struct [non_exhaustive] | { kind: GradientKind, stops: Vec<(f32, Color)>, repeating: bool }
+Gradient | struct [non_exhaustive] | { kind: GradientKind, stops: Vec<(f32, Color)>, repeating: bool ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
     .sample:fn(self: &Self, fx: f32, fy: f32) -> Color
@@ -1329,7 +1329,7 @@ display::GlyphPlacement | struct | {  ..private }
 display::GlyphRole | enum [non_exhaustive] | { Base, Annotation }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
-display::Gradient | struct [non_exhaustive] | { kind: GradientKind, stops: Vec<(f32, Color)>, repeating: bool }
+display::Gradient | struct [non_exhaustive] | { kind: GradientKind, stops: Vec<(f32, Color)>, repeating: bool ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     auto: Send, Sync, Unpin
     .sample:fn(self: &Self, fx: f32, fy: f32) -> Color

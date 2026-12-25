@@ -16,18 +16,19 @@
 use crate::book::{Book, ImageProblem, ReadNotes};
 use crate::color::Color;
 use crate::css::{
-    AlignItems, BackgroundRepeat, BackgroundSize, BlendKeyword, BorderImageRepeat, BoxSizing,
-    CaptionSide, Clear, ComputedStyle, DecorationStyle, Display, EmptyCells, FlexDirection, Float,
-    FontKerning, FontVariantPosition, Hyphens, ItemAlignment, JustifyContent, LineBreak,
-    LineHeight, LineStyle, ObjectFit, Overflow, PageContext, PageParity, Position, ResolveContext,
-    RubyOverhang, StyleSheet, TableLayout, TextAlign, TextAutospace, TextOrientation, TextOverflow,
-    TextSpacingTrim, TextWrap, TrackSize, TransformFn,
+    AlignItems, BackgroundRepeat, BackgroundSize, BlendKeyword, BorderImageRepeat, BoxPosition,
+    BoxSizing, CaptionSide, Clear, ComputedStyle, DecorationStyle, Display, EmptyCells,
+    FlexDirection, Float, FontKerning, FontVariantPosition, Hyphens, ItemAlignment, JustifyContent,
+    LineBreak, LineHeight, LineStyle, ObjectFit, Overflow, PageContext, PageParity, Position,
+    ResolveContext, RubyOverhang, StyleSheet, TableLayout, TextAlign, TextAutospace,
+    TextOrientation, TextOverflow, TextSpacingTrim, TextWrap, TrackSize, TransformFn,
 };
 use crate::display::{
     mark_positioned, restack, transformed_bounds, union_rect, ClipCoord, ClipPath, DisplayEffects,
-    DisplayItem, FilterFn, GlyphKind, GlyphPlacement, Gradient, ImageHandle, ImageMeta,
-    ImagePlacement, LineInk, LinkArea, LinkTarget, Page, PaintMarks, PlacedFrom, Rect, RectMark,
-    RectPlacement, Shadow, StrokeOrder, TextStroke, Transform, NO_BREAK_OFFSET, UNCOUNTED_BREAK,
+    DisplayItem, FilterFn, GlyphKind, GlyphPlacement, Gradient, GradientKind, ImageHandle,
+    ImageMeta, ImagePlacement, LineInk, LinkArea, LinkTarget, Page, PaintMarks, PlacedFrom, Rect,
+    RectMark, RectPlacement, Shadow, StrokeOrder, TextStroke, Transform, NO_BREAK_OFFSET,
+    UNCOUNTED_BREAK,
 };
 use crate::fonts::{FontId, FontSystem, FontWeight, GlyphFlags};
 use crate::html::{
@@ -1128,7 +1129,7 @@ enum Segment {
         /// Target of the link around the image, if any.
         link: Option<Arc<str>>,
         object_fit: Option<ObjectFit>,
-        object_position: (f32, f32),
+        object_position: BoxPosition,
         container: Option<Box<ContainerTag>>,
         /// Element style: radius/shadow/transform/filter/
         /// position/aspect-ratio for the placed image.
@@ -1772,7 +1773,7 @@ impl RunStyle {
                 transform_origin: style.transform_origin,
                 clip: style.clip_path.clone(),
                 filter: style.filter.clone(),
-                mask: style.mask_gradient.clone(),
+                mask: style.mask_gradient.as_deref().cloned(),
                 word_spacing: style.word_spacing,
                 font_features: effective_font_features(
                     style,
@@ -1857,6 +1858,59 @@ fn cover_transformed_glyphs(page: &mut Page) {
 /// 表示項目の番号を `LinkArea` に持たせる形にする。項目は組版ごとの上限が 200 万で、収まる。
 fn item_number(index: usize) -> u32 {
     u32::try_from(index).unwrap_or(u32::MAX)
+}
+
+/// 箱の中に画像を置くときの、箱の端からのずれ。`free` は箱に残る長さで、画像は箱の外へ出さない。
+fn fit_offset(free: f32, fraction: f32, px: f32) -> f32 {
+    (free * fraction + px).clamp(free.min(0.0), free.max(0.0))
+}
+
+/// 画像を切り抜くときの、元の画像の中の始まり。`free` は切り落とす長さ。長さの分は画像を動かす
+/// 向きなので、始まりからは引く。
+fn crop_start(free: f32, fraction: f32, px: f32) -> f32 {
+    (free * fraction - px).clamp(0.0, free.max(0.0))
+}
+
+/// 中心の位置に長さのあるグラデーションと切り抜きを、項目の箱の大きさの割合に直す。
+fn settle_centers(pages: &mut [Page]) {
+    for item in pages.iter_mut().flat_map(|page| page.items.iter_mut()) {
+        let (rect, effects) = match item {
+            DisplayItem::Rect(r) => (r.rect, &mut r.effects),
+            DisplayItem::Image(i) => (i.rect, &mut i.effects),
+            _ => continue,
+        };
+        let pending = effects.as_deref().is_some_and(|e| {
+            e.clip_center_px != (0.0, 0.0)
+                || [&e.gradient, &e.mask]
+                    .iter()
+                    .any(|g| g.as_ref().is_some_and(|g| g.center_px != (0.0, 0.0)))
+        });
+        if !pending || rect.width <= 0.0 || rect.height <= 0.0 {
+            continue;
+        }
+        let Some(effects) = effects.as_mut().map(Arc::make_mut) else {
+            continue;
+        };
+        for gradient in [&mut effects.gradient, &mut effects.mask]
+            .into_iter()
+            .flatten()
+        {
+            let (px, py) = std::mem::take(&mut gradient.center_px);
+            if let GradientKind::Radial { cx, cy, .. } | GradientKind::Conic { cx, cy, .. } =
+                &mut gradient.kind
+            {
+                *cx += px / rect.width;
+                *cy += py / rect.height;
+            }
+        }
+        let (px, py) = std::mem::take(&mut effects.clip_center_px);
+        if let Some(ClipPath::Circle { cx, cy, .. } | ClipPath::Ellipse { cx, cy, .. }) =
+            &mut effects.clip
+        {
+            cx.value += px / rect.width * 100.0;
+            cy.value += py / rect.height * 100.0;
+        }
+    }
 }
 
 /// Resolve a CSS transform list into an affine matrix about the
@@ -3699,13 +3753,14 @@ fn paint_box(
             color: color.into(),
             corner_radii: radii,
             effects: DisplayEffects {
-                gradient: style.background_gradient.clone(),
+                gradient: style.background_gradient.as_deref().cloned(),
                 shadow: style.box_shadow.clone(),
                 transform,
                 clip: style.clip_path.clone(),
+                clip_center_px: style.clip_center_px,
                 filter: style.filter.clone(),
                 blend_mode: style.mix_blend_mode.and_then(BlendKeyword::mode),
-                mask: style.mask_gradient.clone(),
+                mask: style.mask_gradient.as_deref().cloned(),
                 mask_image: mask_image.cloned(),
                 backdrop_filter: style.backdrop_filter.clone(),
                 ..DisplayEffects::default()
@@ -3739,9 +3794,9 @@ fn paint_box(
         };
         tw = tw.clamp(1.0, w.max(1.0) * 4.0);
         th = th.clamp(1.0, h.max(1.0) * 4.0);
-        let (pos_x, pos_y) = style.background_position;
-        let start_x = x + (w - tw) * pos_x;
-        let start_y = y + (h - th) * pos_y;
+        let position = style.background_position;
+        let start_x = x + (w - tw) * position.fx + position.px;
+        let start_y = y + (h - th) * position.fy + position.py;
         let repeat_x = matches!(
             style.background_repeat,
             BackgroundRepeat::Repeat
@@ -3795,7 +3850,7 @@ fn paint_box(
                             clip: Some(ClipPath::PageRect { x, y, w, h }),
                             filter: style.filter.clone(),
                             blend_mode: style.background_blend_mode.and_then(BlendKeyword::mode),
-                            mask: style.mask_gradient.clone(),
+                            mask: style.mask_gradient.as_deref().cloned(),
                             mask_image: mask_image.cloned(),
                             ..DisplayEffects::default()
                         }
@@ -3916,8 +3971,9 @@ fn paint_box(
                             effects: DisplayEffects {
                                 transform: segment_transform(tx, ty),
                                 clip: style.clip_path.clone(),
+                                clip_center_px: style.clip_center_px,
                                 filter: style.filter.clone(),
-                                mask: style.mask_gradient.clone(),
+                                mask: style.mask_gradient.as_deref().cloned(),
                                 mask_image: mask_image.cloned(),
                                 ..DisplayEffects::default()
                             }
@@ -3984,12 +4040,12 @@ fn paint_box(
                 color: color.into(),
                 corner_radii: [round; 4],
                 effects: DisplayEffects {
-                    gradient: style.border_image_gradient.clone(),
+                    gradient: style.border_image_gradient.as_deref().cloned(),
                     transform: segment_transform(rx, ry),
                     clip,
                     filter: style.filter.clone(),
                     blend_mode: style.mix_blend_mode.and_then(BlendKeyword::mode),
-                    mask: style.mask_gradient.clone(),
+                    mask: style.mask_gradient.as_deref().cloned(),
                     ..DisplayEffects::default()
                 }
                 .into_arc(),
@@ -4825,7 +4881,7 @@ fn image_fit(
     height: Option<f32>,
     style: Option<&ComputedStyle>,
     object_fit: Option<ObjectFit>,
-    object_position: (f32, f32),
+    object_position: BoxPosition,
     max_w: f32,
     max_h: f32,
 ) -> ImageFit {
@@ -4876,9 +4932,10 @@ fn image_fit(
                 let scale = (w / iw).max(h / ih);
                 let cw = w / scale;
                 let ch = h / scale;
+                // 長さの分は、置いた大きさの px なので、元の画像の画素に直す。
                 crop = Some(Rect {
-                    x: (iw - cw) * object_position.0,
-                    y: (ih - ch) * object_position.1,
+                    x: crop_start(iw - cw, object_position.fx, object_position.px / scale),
+                    y: crop_start(ih - ch, object_position.fy, object_position.py / scale),
                     width: cw,
                     height: ch,
                 });
@@ -4889,8 +4946,8 @@ fn image_fit(
                     scale = scale.min(1.0);
                 }
                 let (nw, nh) = (iw * scale, ih * scale);
-                fit_dx = (w - nw) * object_position.0;
-                fit_dy = (h - nh) * object_position.1;
+                fit_dx = fit_offset(w - nw, object_position.fx, object_position.px);
+                fit_dy = fit_offset(h - nh, object_position.fy, object_position.py);
                 w = nw;
                 h = nh;
             }
@@ -4898,8 +4955,8 @@ fn image_fit(
                 let cw = w.min(iw);
                 let ch = h.min(ih);
                 crop = Some(Rect {
-                    x: (iw - cw) * object_position.0,
-                    y: (ih - ch) * object_position.1,
+                    x: crop_start(iw - cw, object_position.fx, object_position.px),
+                    y: crop_start(ih - ch, object_position.fy, object_position.py),
                     width: cw,
                     height: ch,
                 });
@@ -4953,9 +5010,10 @@ fn image_item(
                 resolve_transform(&st.transform, st.transform_origin, rect.width, rect.height)
             }),
             clip: style.and_then(|st| st.clip_path.clone()),
+            clip_center_px: style.map_or((0.0, 0.0), |st| st.clip_center_px),
             filter: style.map(|st| st.filter.clone()).unwrap_or_default(),
             blend_mode: style.and_then(|st| st.mix_blend_mode.and_then(BlendKeyword::mode)),
-            mask: style.and_then(|st| st.mask_gradient.clone()),
+            mask: style.and_then(|st| st.mask_gradient.as_deref().cloned()),
             ..DisplayEffects::default()
         }
         .into_arc(),
@@ -5124,7 +5182,7 @@ fn paint_glyphs(
                 g.effects_mut().filter = style.filter.clone();
             }
             if g.effects().mask.is_none() && style.mask_gradient.is_some() {
-                g.effects_mut().mask = style.mask_gradient.clone();
+                g.effects_mut().mask = style.mask_gradient.as_deref().cloned();
             }
             if style.z_index != 0 {
                 g.z_index = style.z_index;
@@ -16264,14 +16322,14 @@ fn layout_chapters_inner(
                                 border: *border,
                                 radius: *radius,
                                 radii: tag.item.border_radii,
-                                gradient: tag.item.background_gradient.clone(),
+                                gradient: tag.item.background_gradient.as_deref().cloned(),
                                 shadow: tag.item.box_shadow.clone(),
                                 transform: None,
                                 clip: tag.item.clip_path.clone(),
                                 filter: tag.item.filter.clone(),
                                 z_index: tag.item.z_index,
                                 blend_mode: tag.item.mix_blend_mode,
-                                mask: tag.item.mask_gradient.clone(),
+                                mask: tag.item.mask_gradient.as_deref().cloned(),
                                 backdrop_filter: tag.item.backdrop_filter.clone(),
                             });
                         } else if let Some(last) = contents.last_mut() {
@@ -16300,14 +16358,14 @@ fn layout_chapters_inner(
                             border: None,
                             radius: tag.item.border_radius,
                             radii: tag.item.border_radii,
-                            gradient: tag.item.background_gradient.clone(),
+                            gradient: tag.item.background_gradient.as_deref().cloned(),
                             shadow: tag.item.box_shadow.clone(),
                             transform: None,
                             clip: tag.item.clip_path.clone(),
                             filter: tag.item.filter.clone(),
                             z_index: tag.item.z_index,
                             blend_mode: tag.item.mix_blend_mode,
-                            mask: tag.item.mask_gradient.clone(),
+                            mask: tag.item.mask_gradient.as_deref().cloned(),
                             backdrop_filter: tag.item.backdrop_filter.clone(),
                         });
                     }
@@ -16489,6 +16547,7 @@ fn layout_chapters_inner(
                                             ih2,
                                         ),
                                         clip: content.clip.clone(),
+                                        clip_center_px: content.style.clip_center_px,
                                         filter: content.filter.clone(),
                                         blend_mode: content.blend_mode.and_then(BlendKeyword::mode),
                                         mask: content.mask.clone(),
@@ -18584,6 +18643,7 @@ fn layout_chapters_inner(
     pages.shrink_to_fit();
     #[cfg(feature = "svg")]
     open_svg_pictures(&mut pages, &image_cache.opened);
+    settle_centers(&mut pages);
     pages
 }
 
@@ -20135,8 +20195,7 @@ mod glyph_tests {
             (
                 "ComputedStyle",
                 size_of::<crate::css::ComputedStyle>(),
-                // 割合の `width`・`height` を覚える 2 つの `bool` の分を含む。
-                1632,
+                1536,
             ),
             ("ElemRef", size_of::<crate::html::ElemRef>(), 104),
             (

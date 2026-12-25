@@ -3298,6 +3298,7 @@ static NO_EFFECTS: DisplayEffects = DisplayEffects {
     paint_marks: 0,
     paint_faded: 0,
     spread_page: 0,
+    clip_center_px: (0.0, 0.0),
 };
 
 /// How a decorated item is blended with what is behind it: the values of the
@@ -3423,6 +3424,9 @@ pub struct DisplayEffects {
     // 章の違うページを合わせた見開きで、字がどのページのものか（1 から。0 は印なし）。
     // 装飾ではないが、字の大きさを増やさずに持てる所がここしかない。
     pub(crate) spread_page: u16,
+    /// `clip-path` の中心の位置の長さの分（px）。組版が箱の大きさで割って割合に足し、出来上がりの
+    /// ページでは 0 になる。
+    pub(crate) clip_center_px: (f32, f32),
 }
 
 /// [`DisplayEffects::paint_marks`] の位。`::first-line` の色の当て方を決める。
@@ -4480,6 +4484,8 @@ pub struct Gradient {
     pub stops: Vec<(f32, Color)>,
     /// Whether the gradient repeats (`repeating-*-gradient`).
     pub repeating: bool,
+    /// 中心の位置の長さの分（px）。組版が箱の大きさで割って [`GradientKind`] の割合に足す。
+    pub(crate) center_px: (f32, f32),
 }
 
 /// The shape of a [`Gradient`]. Positions are fractions of the box (0.0 to 1.0).
