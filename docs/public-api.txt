@@ -133,6 +133,8 @@ DisplayItem | enum [non_exhaustive] | { Glyph(GlyphPlacement), Rect(RectPlacemen
     .bounds:fn(self: &Self) -> Rect
     .paint_bounds:fn(self: &Self) -> Rect
     .effects:fn(self: &Self) -> &DisplayEffects
+EncodedImage | struct [non_exhaustive] | { bytes: Arc<[u8]>, media_type: &'static str, exif_orientation: u8 }
+    traits: Clone, Debug
 Engine | struct | {  ..private }
     traits: Debug, Default
     .session:fn<impl Into<Arc<Book>>>(self: &Self, book: impl Into) -> Result<BookSession>
@@ -238,6 +240,8 @@ ImageHandle | struct | {  ..private }
     .is_scalable:fn(self: &Self) -> bool
     .cache_key:fn(self: &Self) -> ImageId
     .decode_at:fn(self: &Self, width: u32, height: u32) -> Result<Arc<DecodedImage>>
+    .decode_scaled:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Arc<DecodedImage>>
+    .encoded:fn(self: &Self) -> Result<Option<EncodedImage>>
     .decode_cost:fn(self: &Self, width: u32, height: u32) -> u64
     .decode:fn(self: &Self) -> Result<Arc<DecodedImage>>
 ImagePlacement | struct | {  ..private }
@@ -644,6 +648,8 @@ display::DisplayItem | enum [non_exhaustive] | { Glyph(GlyphPlacement), Rect(Rec
     .bounds:fn(self: &Self) -> Rect
     .paint_bounds:fn(self: &Self) -> Rect
     .effects:fn(self: &Self) -> &DisplayEffects
+display::EncodedImage | struct [non_exhaustive] | { bytes: Arc<[u8]>, media_type: &'static str, exif_orientation: u8 }
+    traits: Clone, Debug
 display::FilterFn | enum [non_exhaustive] | { Blur(f32), Brightness(f32), Contrast(f32), Grayscale(f32), Sepia(f32), Saturate(f32), HueRotate(f32), Invert(f32), Opacity(f32), DropShadow(Shadow) }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
     .apply_pixel:fn(self: &Self, px: [u8; 4]) -> [u8; 4]
@@ -688,6 +694,8 @@ display::ImageHandle | struct | {  ..private }
     .is_scalable:fn(self: &Self) -> bool
     .cache_key:fn(self: &Self) -> ImageId
     .decode_at:fn(self: &Self, width: u32, height: u32) -> Result<Arc<DecodedImage>>
+    .decode_scaled:fn(self: &Self, max_width: u32, max_height: u32) -> Result<Arc<DecodedImage>>
+    .encoded:fn(self: &Self) -> Result<Option<EncodedImage>>
     .decode_cost:fn(self: &Self, width: u32, height: u32) -> u64
     .decode:fn(self: &Self) -> Result<Arc<DecodedImage>>
 display::ImageId | struct | (_)

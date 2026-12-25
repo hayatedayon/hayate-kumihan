@@ -30,7 +30,7 @@ pub(crate) fn image_handle(
         Ok(svg) => Ok(ImageHandle::svg(ImageId::of_bytes(&bytes), svg, href)),
         Err(Refused::OverLimit) => Err(Refused::OverLimit),
         Err(Refused::Unreadable) => {
-            ImageHandle::encoded(bytes, href, from_image).map_err(|_| Refused::Unreadable)
+            ImageHandle::from_file(bytes, href, from_image).map_err(|_| Refused::Unreadable)
         }
     }
 }

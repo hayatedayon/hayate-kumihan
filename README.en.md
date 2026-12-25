@@ -43,6 +43,7 @@ An image written as a `data:` URL, in `<img>`, a CSS background and elsewhere, i
 The `data:` images of one book may take up to 256 MiB once decoded, and an image over that is not drawn and is reported in `warnings`.
 When the `src` of an `<img>` is a `data:` URL and its `data-src` names an image in the book, the image of `data-src` is drawn.
 `ChapterImage::bytes` gives the content of an image that `book_images` lists.
+To draw yourself, `ImageHandle::encoded` gives the file behind an image and `ImageHandle::decode_scaled` gives pixels that fit a size you ask for.
 When an image cannot be used, the `warnings` of the layout hold `ImageUnreadable`.
 When an SVG is left out because it is over a limit, `warnings` holds `LimitReached(Limit::Svg)`; when only its text is left out, it holds `LimitReached(Limit::SvgText)`.
 
