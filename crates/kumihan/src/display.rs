@@ -1056,6 +1056,11 @@ impl GlyphPlacement {
         flags.bits() as u8 | if sideways { SIDEWAYS } else { 0 }
     }
 
+    fn centred_across(&self) -> bool {
+        // 中だけで使う印は `flags` が落とすので、そのままのビットから読む。
+        GlyphFlags::keep_all_bits(self.draw).centred_across()
+    }
+
     pub(crate) fn rotate_cw(&self) -> bool {
         self.draw & SIDEWAYS != 0
     }
@@ -1139,9 +1144,17 @@ impl GlyphPlacement {
     /// the em box (a square of the font size) is centred across the cell's
     /// width, so the baseline lies `0.88` of the font size left of the box's
     /// right edge and every glyph of a run shares it whatever its image size;
-    /// along the line the image is centred in the cell's height. The point
+    /// along the line the image is centred in the cell's height (a full-width
+    /// bracket instead keeps its side bearing, as a mark without an advance
+    /// does). The point
     /// returned for a sideways glyph is the top-left corner of the image
     /// after it has been turned.
+    ///
+    /// Some marks of vertical text, such as dashes, leaders and rule lines
+    /// that are turned to run along the column, have their ink centred across
+    /// the column instead of placed by the baseline. [`GlyphPlacement::flags`]
+    /// does not tell these glyphs apart, so a renderer of its own must take
+    /// the position from this method.
     pub fn image_position(&self, image: &crate::GlyphImage) -> Point {
         let scale = image.scale();
         let (x, y) = (self.x * scale, self.y * scale);
@@ -1152,14 +1165,23 @@ impl GlyphPlacement {
             let baseline_x = x + (cell_w + font_size) / 2.0 - font_size * BASELINE_RATIO;
             // A glyph without an advance (a mark) keeps its own side bearing:
             // there is no cell height to centre it in.
-            let along = if self.cell_h == 0.0 {
+            // A turned bracket keeps its side bearing too: centring would move
+            // its ink away from the text it encloses.
+            let along = if self.cell_h == 0.0 || is_fullwidth_bracket(self.ch) {
                 image.left as f32
             } else {
                 (cell_h - image.width as f32) / 2.0
             };
+            // 回したダッシュ・リーダー・罫線は、墨を列の中央に置く。欧文の字のように低い位置に
+            // 線や点を持つ字体でも、列の中央から外れない。欧文の中のものは基線でそろえる。
+            let left = if self.centred_across() {
+                x + (cell_w - image.height as f32) / 2.0
+            } else {
+                baseline_x + image.top as f32 - image.height as f32
+            };
             // The offset turns with the glyph.
             Point {
-                x: baseline_x + image.top as f32 - image.height as f32 - down,
+                x: left - down,
                 y: y + along + right,
             }
         } else {
@@ -1184,6 +1206,24 @@ impl GlyphPlacement {
                 .get_or_insert_with(|| Arc::new(DisplayEffects::default())),
         )
     }
+}
+
+/// 全角の括弧（UAX #50 の `Tr` のうち、開きと閉じ）。
+fn is_fullwidth_bracket(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2329}'..='\u{232a}'
+            | '\u{3008}'..='\u{3011}'
+            | '\u{3014}'..='\u{301b}'
+            | '\u{301d}'..='\u{301f}'
+            | '\u{fe59}'..='\u{fe5e}'
+            | '\u{ff08}'..='\u{ff09}'
+            | '\u{ff3b}'
+            | '\u{ff3d}'
+            | '\u{ff5b}'
+            | '\u{ff5d}'
+            | '\u{ff5f}'..='\u{ff60}'
+    )
 }
 
 /// What [`GlyphPlacement::effects`] and its siblings return for an item that
