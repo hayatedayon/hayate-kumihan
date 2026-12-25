@@ -564,11 +564,13 @@ contents::BookLink | struct [non_exhaustive] | { at: BookPosition, target: Optio
     traits: Clone, Debug, PartialEq, StructuralPartialEq
 contents::BookStats | struct [non_exhaustive] | { chapters: Vec<ChapterStats>, total_chars: usize, total_chars_all: usize, total_images: usize, total_links: usize, toc_entries: usize, estimated_minutes: f32 }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
-contents::ChapterImage | struct [non_exhaustive] | { at: BookPosition, href: String, alt: String, inline_svg: bool }
+contents::ChapterImage | struct [non_exhaustive] | { at: BookPosition, source: ImageSource, alt: String }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
 contents::ChapterStats | struct [non_exhaustive] | { chapter_index: usize, href: String, linear: bool, chars: usize, images: usize, links: usize }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
 contents::DEFAULT_CHARS_PER_MINUTE | constant | f32
+contents::ImageSource | enum [non_exhaustive] | { Book(String), External(String), Data, InlineSvg }
+    traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
 contents::LinkKind | enum [non_exhaustive] | { Internal, External }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
 contents::book_images | function | fn(book: &Book) -> Vec<ChapterImage>
@@ -954,7 +956,7 @@ Renderer | struct | {  ..private }
     traits: Debug, Default
     .new:fn() -> Self
     .with_options:fn(options: RendererOptions) -> Self
-    .preload:fn(self: &mut Self, page: &Page) -> RenderReport
+    .preload:fn(self: &mut Self, page: &Page, options: &RenderOptions) -> Result<RenderReport>
     .clear_image_cache:fn(self: &mut Self)
     .release_buffer:fn(self: &mut Self)
     .render:fn(self: &mut Self, page: &Page, options: &RenderOptions) -> Result<Rendered>

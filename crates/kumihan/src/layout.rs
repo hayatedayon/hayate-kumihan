@@ -4655,6 +4655,29 @@ impl<'a> ImageCache<'a> {
         self.reads.borrow_mut().take(book.image_bytes(href))
     }
 
+    /// [`ImageCache::bytes`] に加えて、本に無い画像の名前を知らせる控えに足す。本の外の URL も
+    /// 本には無い（読みに行かない）。読み取りの失敗は `reads` が控えるので、ここでは知らせない。
+    fn bytes_or_note(&self, book: &Book, src: &str, outside: bool) -> Option<Arc<[u8]>> {
+        if self.shared.cancelled() {
+            return None;
+        }
+        // 本の外の URL は、同じ名前のファイルがあっても引かない。
+        let read = if outside {
+            Ok(None)
+        } else {
+            book.image_bytes(src)
+        };
+        if !src.is_empty() && matches!(read, Ok(None)) {
+            let name = if crate::book::is_data_url(src) {
+                "a data: image"
+            } else {
+                src
+            };
+            self.reads.borrow_mut().unreadable_image(name);
+        }
+        self.reads.borrow_mut().take(read)
+    }
+
     /// 中身はあるのに画像にできなければ、知らせる控えに名前を足す。
     fn note_unreadable(
         &self,
@@ -7105,9 +7128,15 @@ fn chapter_segments(
                     keep_within(&mut items[from..], *char_offset, range.end().get());
                 }
                 Inline::Image { .. } | Inline::Svg { .. } => {
-                    let (src, alt, ctx) = match inline {
-                        Inline::Image { src, alt, ctx, .. } => (src, alt.clone(), ctx),
-                        Inline::Svg { markup, ctx, .. } => (markup, String::new(), ctx),
+                    let (src, outside, alt, ctx) = match inline {
+                        Inline::Image {
+                            src,
+                            outside,
+                            alt,
+                            ctx,
+                            ..
+                        } => (src, *outside, alt.clone(), ctx),
+                        Inline::Svg { markup, ctx, .. } => (markup, false, String::new(), ctx),
                         _ => unreachable!(),
                     };
                     let is_svg_markup = matches!(inline, Inline::Svg { .. });
@@ -7131,6 +7160,9 @@ fn chapter_segments(
                         chapter_href.hash(&mut hasher);
                         src.hash(&mut hasher);
                         format!("inline-svg:{:x}", hasher.finish())
+                    } else if outside {
+                        // 同じ文字列の本の中の名前と、覚えを分ける。
+                        format!("\u{1}{from_image}{src}")
                     } else if from_image {
                         src.clone()
                     } else {
@@ -7140,7 +7172,7 @@ fn chapter_segments(
                         let stored = if is_svg_markup {
                             None
                         } else {
-                            image_cache.bytes(book, src)
+                            image_cache.bytes_or_note(book, src, outside)
                         };
                         let bytes: Option<&[u8]> = if is_svg_markup {
                             Some(src.as_bytes())

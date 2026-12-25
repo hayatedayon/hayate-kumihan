@@ -27,6 +27,12 @@ pub(crate) struct ImageCache {
     /// 使った順（古いものが先）。
     order: BTreeMap<u64, Key>,
     clock: u64,
+    /// 最後の描画が始まったときの時刻。これより後に使った画素は、見せているページの物。
+    drawn_after: Option<u64>,
+    /// 先読みの間は、これより後に使った画素を追い出さない。描画の間は `None`。
+    keep_after: Option<u64>,
+    /// 先読みの間の、追い出さない画素の量。画像ごとに覚えの全部を数え直さないように持つ。
+    kept: u64,
     /// 展開できなかった画像。2 度は試さない。
     failed: HashMap<Key, (ImageHandle, ErrorKind)>,
     /// 1 回の描画で新しく展開してよい量（バイト）と、その残り。
@@ -55,6 +61,9 @@ impl ImageCache {
             entries: HashMap::new(),
             order: BTreeMap::new(),
             clock: 0,
+            drawn_after: None,
+            keep_after: None,
+            kept: 0,
             failed: HashMap::new(),
             budget,
             left: budget,
@@ -68,8 +77,28 @@ impl ImageCache {
         }
     }
 
-    /// 1 回の描画（か先読み）の始まり。
+    /// 1 回の描画の始まり。
     pub(crate) fn begin(&mut self) {
+        self.drawn_after = Some(self.clock);
+        self.reset();
+    }
+
+    /// 1 回の先読みの始まり。最後の描画で使った画素と、この先読みで使った画素は追い出さない。
+    pub(crate) fn begin_preload(&mut self) {
+        self.reset();
+        // まだ描いていなければ、覚えの中はどれも先読みの画素なので、全部残す。
+        let after = self.drawn_after.unwrap_or(0);
+        self.keep_after = Some(after);
+        self.kept = self
+            .entries
+            .values()
+            .filter(|entry| entry.used_at > after)
+            .map(|entry| entry.pixels.rgba().len() as u64)
+            .sum();
+    }
+
+    fn reset(&mut self) {
+        self.keep_after = None;
         self.left = self.budget;
         self.failed_left = self.budget;
         self.large_used = false;
@@ -94,8 +123,22 @@ impl ImageCache {
     }
 
     /// 先読みで画素にしても覚えに残らない画像。
-    pub(crate) fn too_large_to_keep(&self, image: &ImageHandle) -> bool {
-        bytes_of(image) > self.limit
+    pub(crate) fn too_large_to_keep(&self, image: &ImageHandle, size: Option<(u32, u32)>) -> bool {
+        bytes_of_size(image, size.filter(|_| image.is_scalable())) > self.limit
+    }
+
+    /// 先読みで、追い出さずに `image` を覚えに足せるか（もう持っている画像は足せる）。
+    pub(crate) fn has_room(&self, image: &ImageHandle, size: Option<(u32, u32)>) -> bool {
+        if self.keep_after.is_none() {
+            return true;
+        }
+        let size = size.filter(|_| image.is_scalable());
+        let (width, height) = size.unwrap_or((0, 0));
+        let held = self.entries.get(&(self.id_of(image), width, height));
+        if held.is_some_and(|entry| entry.image.same_image(image)) {
+            return true;
+        }
+        self.kept.saturating_add(bytes_of_size(image, size)) <= self.limit
     }
 
     /// `image` の画素。覚えに無ければ展開する。SVG の中の描けない画像は
@@ -132,6 +175,9 @@ impl ImageCache {
         let key = (self.id_of(image), width, height);
         if let Some(entry) = self.entries.get_mut(&key) {
             if entry.image.same_image(image) {
+                if self.keep_after.is_some_and(|after| entry.used_at <= after) {
+                    self.kept += entry.pixels.rgba().len() as u64;
+                }
                 // 次からは指し先の比べで済むように、新しいほうの handle を持つ。
                 entry.image = image.clone();
                 self.clock += 1;
@@ -207,6 +253,10 @@ impl ImageCache {
     fn keep(&mut self, key: Key, image: &ImageHandle, pixels: &Arc<DecodedImage>) {
         let bytes = pixels.rgba().len() as u64;
         if bytes > self.limit {
+            // 見積もりより大きく出来た画素で、見せているページの大きい画像を手放さない。
+            if self.keep_after.is_some() {
+                return;
+            }
             self.large = Some((key, image.clone(), Arc::clone(pixels)));
             self.large_used = true;
             return;
@@ -215,14 +265,26 @@ impl ImageCache {
         if let Some(entry) = self.entries.remove(&key) {
             self.order.remove(&entry.used_at);
             self.held -= entry.pixels.rgba().len() as u64;
+            if self.keep_after.is_some_and(|after| entry.used_at > after) {
+                self.kept -= entry.pixels.rgba().len() as u64;
+            }
         }
         while self.held + bytes > self.limit {
+            let Some((&used_at, _)) = self.order.first_key_value() else {
+                break;
+            };
+            if self.keep_after.is_some_and(|after| used_at > after) {
+                return;
+            }
             let Some((_, oldest)) = self.order.pop_first() else {
                 break;
             };
             if let Some(entry) = self.entries.remove(&oldest) {
                 self.held -= entry.pixels.rgba().len() as u64;
             }
+        }
+        if self.keep_after.is_some() {
+            self.kept += bytes;
         }
         self.clock += 1;
         self.held += bytes;

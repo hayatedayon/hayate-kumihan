@@ -486,13 +486,25 @@ fn anchor_offset(anchors: &HashMap<String, usize>, fragment: &str) -> Option<Cha
 pub struct ChapterImage {
     /// Where the image stands.
     pub at: BookPosition,
-    /// Archive path of the image (see [`Book::image`](crate::Book::image)); empty for inline SVG.
-    pub href: String,
+    /// Where the image comes from.
+    pub source: ImageSource,
     /// `alt` text as written (empty when absent — itself an
     /// accessibility signal hosts may surface).
     pub alt: String,
-    /// Whether the image is inline SVG markup instead of a file.
-    pub inline_svg: bool,
+}
+
+/// Where an image of a chapter comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ImageSource {
+    /// A file of the book, by its archive path (see [`Book::image`](crate::Book::image)).
+    Book(String),
+    /// A URL that points outside the book, as written. It is never fetched.
+    External(String),
+    /// A `data:` URL.
+    Data,
+    /// SVG written in the chapter itself.
+    InlineSvg,
 }
 
 /// Every image in reading order, with alt text.
@@ -506,20 +518,25 @@ pub fn book_images(book: &Book) -> Vec<ChapterImage> {
                     match inline {
                         Inline::Image {
                             src,
+                            outside,
                             alt,
                             char_offset,
                             ..
                         } => out.push(ChapterImage {
                             at: BookPosition::new(chapter_index, CharOffset::new(*char_offset)),
-                            href: src.clone(),
+                            source: if !*outside {
+                                ImageSource::Book(src.clone())
+                            } else if crate::book::is_data_url(src) {
+                                ImageSource::Data
+                            } else {
+                                ImageSource::External(src.clone())
+                            },
                             alt: alt.clone(),
-                            inline_svg: false,
                         }),
                         Inline::Svg { char_offset, .. } => out.push(ChapterImage {
                             at: BookPosition::new(chapter_index, CharOffset::new(*char_offset)),
-                            href: String::new(),
+                            source: ImageSource::InlineSvg,
                             alt: String::new(),
-                            inline_svg: true,
                         }),
                         _ => {}
                     }
@@ -654,6 +671,45 @@ mod tests {
         assert!(is_image_only_chapter(&book, 2));
         assert!(!is_image_only_chapter(&book, 0));
         assert_eq!(image_only_chapters(&book), vec![2]);
+    }
+
+    #[test]
+    fn an_image_says_where_it_comes_from() {
+        let mut book = sample_book();
+        book.chapters.truncate(1);
+        book.chapters[0].href = "OEBPS/c.xhtml".to_string();
+        book.chapters[0].xhtml = "<html><body><p>\
+            <img src=\"a.png\"/><img src=\"img:1.png\"/>\
+            <img src=\"https://example.com/a.png?x#y\"/><img src=\"//host/a.png\"/>\
+            <img src=\"file:/a.png\"/><img src=\" DATA:image/png;base64,//8=\"/>\
+            <svg width=\"1\" height=\"1\"></svg></p></body></html>"
+            .to_string();
+        let sources: Vec<_> = book_images(&book).into_iter().map(|i| i.source).collect();
+        let external = |url: &str| ImageSource::External(url.to_string());
+        assert_eq!(
+            sources,
+            [
+                ImageSource::Book("OEBPS/a.png".to_string()),
+                ImageSource::Book("OEBPS/img:1.png".to_string()),
+                external("https://example.com/a.png?x#y"),
+                external("//host/a.png"),
+                external("file:/a.png"),
+                ImageSource::Data,
+                ImageSource::InlineSvg,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_of_the_book_named_like_a_url_is_of_the_book() {
+        let mut book = sample_book();
+        book.chapters.truncate(1);
+        book.chapters[0].href = "c.xhtml".to_string();
+        book.chapters[0].xhtml =
+            "<html><body><p><img src=\"./data:1.png\"/></p></body></html>".to_string();
+        book.insert_image("data:1.png", vec![0u8; 4]);
+        let sources: Vec<_> = book_images(&book).into_iter().map(|i| i.source).collect();
+        assert_eq!(sources, [ImageSource::Book("data:1.png".to_string())]);
     }
 
     #[test]

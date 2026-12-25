@@ -331,36 +331,107 @@ impl Renderer {
         }
     }
 
-    /// Decode the images of `page` into the [image
-    /// cache](RendererOptions::with_image_cache) before it is drawn, for
-    /// example while the reader is still on the page before it. Of the report,
-    /// only the images that cannot be decoded are filled in. An image larger
-    /// than the whole cache is left for the drawing, and so is an SVG, whose
-    /// size is known only there.
-    pub fn preload(&mut self, page: &Page) -> RenderReport {
-        let mut report = RenderReport::default();
-        self.images.begin();
+    /// Make the pixels of the images of `page` and keep them in the [image
+    /// cache](RendererOptions::with_image_cache) before the page is drawn, for
+    /// example while the reader is still on the page before it. `options` are
+    /// the ones the page will be drawn with: an SVG is drawn here at the size
+    /// it has at their scale. A window in them is not looked at: the images of
+    /// the whole page are made. An image larger than the whole cache is left
+    /// for the drawing. Pixels used since the last drawing began are not
+    /// pushed out of the cache: an image that would need them to be is left
+    /// for the drawing, and preloading goes on with the ones after it. So a
+    /// large image is not preloaded when it does not fit beside those pixels
+    /// (in a book of one large image a page, give the cache room for two), and
+    /// after a page drawn in several calls (the two pages of a spread, or
+    /// windows) only the pixels of the last call are kept.
+    ///
+    /// Of the report, only [`images_not_drawn`](RenderReport::images_not_drawn),
+    /// [`image_failures`](RenderReport::image_failures) and
+    /// [`images_shrunk`](RenderReport::images_shrunk) are filled in.
+    ///
+    /// A renderer is used by one thread at a time. To have the next page made
+    /// while the reader looks at this one, call this on the thread that draws,
+    /// after the page was shown, or share the renderer behind a lock. A
+    /// drawing waits while another thread holds the lock here.
+    ///
+    /// ```
+    /// use std::sync::{Arc, Mutex};
+    ///
+    /// use hayate_kumihan::display::Page;
+    /// use hayate_kumihan_render_tiny_skia::{RenderOptions, Renderer};
+    ///
+    /// # fn main() -> hayate_kumihan::Result<()> {
+    /// let (shown, next) = (Page::new(100.0, 100.0), Page::new(100.0, 100.0));
+    /// let options = RenderOptions::new(2.0);
+    /// let renderer = Arc::new(Mutex::new(Renderer::new()));
+    ///
+    /// let pixels = renderer.lock().unwrap().render(&shown, &options)?;
+    /// // ...show `pixels`, then make the images of the next page.
+    /// let (shared, with) = (Arc::clone(&renderer), options.clone());
+    /// let worker = std::thread::spawn(move || shared.lock().unwrap().preload(&next, &with));
+    /// let report = worker.join().unwrap()?;
+    /// assert_eq!(report.images_not_drawn(), 0);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::InvalidInput`] when the scale is not one
+    /// [`Renderer::render`] takes, and [`ErrorKind::Panicked`] when something
+    /// panicked (the renderer stays usable).
+    pub fn preload(&mut self, page: &Page, options: &RenderOptions) -> Result<RenderReport> {
+        check_scale(options.scale())?;
+        catch_render(|| {
+            self.preload_images(page, options.scale());
+            Ok(())
+        })?;
+        Ok(std::mem::take(&mut self.report))
+    }
+
+    fn preload_images(&mut self, page: &Page, scale: f32) {
+        self.report = RenderReport::default();
+        self.images.begin_preload();
         for item in page.items() {
             let placed = match item {
-                DisplayItem::Image(img) => Some((img.image(), img.href())),
+                DisplayItem::Image(img) if img.image().is_scalable() => {
+                    // 切り抜きが空の画像は描かないので、作らない。
+                    svg_size(img, scale).map(|size| (img.image(), img.href(), Some(size)))
+                }
+                DisplayItem::Image(img) => Some((img.image(), img.href(), None)),
                 _ => None,
             };
             let mask = item.effects().mask_image.as_ref();
-            let mask = mask.map(|mask| (mask, mask.href()));
-            for (image, href) in placed.into_iter().chain(mask) {
-                // SVG は描く大きさが分かるまで絵にしない。
-                if image.holds_pixels()
-                    || image.is_scalable()
-                    || self.images.too_large_to_keep(image)
-                {
+            let mask = mask.map(|mask| (mask, mask.href(), None));
+            for (image, href, size) in placed.into_iter().chain(mask) {
+                if image.holds_pixels() || self.images.too_large_to_keep(image, size) {
                     continue;
                 }
-                if let Err(kind) = self.images.get(image, None) {
-                    report.image_failed(image.id(), href, kind);
+                // 覚えに残せない画像は、展開しても描画の前に消えるので、飛ばす。後ろの
+                // 小さい画像は、入ることがある。
+                if !self.images.has_room(image, size) {
+                    continue;
+                }
+                match self.images.get(image, size) {
+                    Ok(pixels) => {
+                        if size.is_some_and(|(w, h)| pixels.width() < w || pixels.height() < h) {
+                            self.images.shrunk += 1;
+                        }
+                    }
+                    Err(kind) => self.report.image_failed(image.id(), href, kind),
                 }
             }
         }
-        report
+        self.take_image_notes();
+    }
+
+    /// 覚えが控えた、縮めた数と SVG の中の描けない画像を、報告に移す。
+    fn take_image_notes(&mut self) {
+        self.report.images_shrunk += self.images.shrunk;
+        for (id, href) in std::mem::take(&mut self.images.left_out) {
+            self.report
+                .image_failed(id, href.as_deref(), ErrorKind::Corrupt);
+        }
     }
 
     /// Forget the decoded images, and which images could not be decoded. Call
@@ -474,11 +545,7 @@ impl Renderer {
         let drawn = self.draw_page(page, options.scale(), placing, target);
         self.images.end();
         self.report.effect_budget_used = self.effect_pixels;
-        self.report.images_shrunk += self.images.shrunk;
-        for (id, href) in std::mem::take(&mut self.images.left_out) {
-            self.report
-                .image_failed(id, href.as_deref(), ErrorKind::Corrupt);
-        }
+        self.take_image_notes();
         drawn
     }
 
@@ -716,6 +783,23 @@ fn blit_mask(
     }
 }
 
+/// The size at which an SVG placed by `img` is drawn: the whole picture at the
+/// scale of the box over the crop, with the box in page units times `scale`.
+/// `None` when the crop has no area.
+fn svg_size(img: &ImagePlacement, scale: f32) -> Option<(u32, u32)> {
+    let (iw, ih) = (img.image().width() as f32, img.image().height() as f32);
+    let (cw, ch) = img.crop().map_or((iw, ih), |c| (c.width, c.height));
+    if cw <= 0.0 || ch <= 0.0 {
+        return None;
+    }
+    let whole = |shown: f32, all: f32, cut: f32| (shown * all / cut).round().max(1.0) as u32;
+    // 置く位置の端数で大きさが変わらないように、丸める前の箱から決める。
+    Some((
+        whole(img.rect().width * scale, iw, cw),
+        whole(img.rect().height * scale, ih, ch),
+    ))
+}
+
 fn draw_image(
     pixmap: &mut tiny_skia::PixmapMut<'_>,
     img: &ImagePlacement,
@@ -741,16 +825,7 @@ fn draw_image(
     let right = (img.rect().x + img.rect().width).round().max(left + 1.0);
     let bottom = (img.rect().y + img.rect().height).round().max(top + 1.0);
     let (width, height) = (right - left, bottom - top);
-    // An SVG is drawn at the size at which it shows: the whole picture at
-    // the scale of the box over the crop.
-    let size = img.image().is_scalable().then(|| {
-        let whole = |shown: f32, all: f32, cut: f32| (shown * all / cut).round().max(1.0) as u32;
-        // 置く位置の端数で大きさが変わらないように、丸める前の箱から決める。
-        (
-            whole(img.rect().width, iw, cw),
-            whole(img.rect().height, ih, ch),
-        )
-    });
+    let size = svg_size(img, 1.0).filter(|_| img.image().is_scalable());
     let src = images.get(img.image(), size)?;
     if size.is_some_and(|(w, h)| src.width() < w || src.height() < h) {
         images.shrunk += 1;

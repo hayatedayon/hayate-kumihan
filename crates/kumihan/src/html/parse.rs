@@ -26,6 +26,24 @@ struct Open {
 /// 表に行を足す。表が上限（`ElemTable::MAX_ROWS`）に届いていたら足さず、親の行をそのまま使う。
 /// そのあとの要素は、親の要素の行を持つ（親のスタイルで組まれる）。`<html>` の作り直しの予算が
 /// 小さいので、ふつうの章や、タグを並べただけの章（1 タグにつき行は高々 2 つ）では届かない。
+/// 画像の参照を本の中の名前にする。本の外を指す URL と `data:` は、知らせる名前が
+/// 崩れないように、書かれたまま残して印を付ける（読みには行かない）。
+fn image_source(chapter_href: &str, src: &str) -> (String, bool) {
+    if is_outside_url(src) {
+        (src.trim().to_string(), true)
+    } else {
+        (resolve(chapter_href, src), false)
+    }
+}
+
+/// 画像の参照として読むか。`#` と `?` の前が空かフォルダだけの値（`src=""`・`src="#"`・
+/// `src="./"` など）は、書いていないのと同じに扱う。解決すると、フォルダの名前になる。
+pub(crate) fn names_an_image<S: AsRef<str>>(src: &S) -> bool {
+    let path = src.as_ref().trim();
+    let path = path.split(['#', '?']).next().unwrap_or("");
+    path.split('/').any(|part| !matches!(part, "" | "." | ".."))
+}
+
 fn add_row(elems: &mut ElemTable, elem: ElemRef, parent: ElemId) -> ElemId {
     if elems.is_full() {
         parent
@@ -894,32 +912,48 @@ pub(crate) fn parse_chapter_traced(
                     if media_ok && type_ok {
                         picture_source = tag_attr(tag, "srcset")
                             .and_then(|set| srcset_pick(&set))
-                            .or_else(|| tag_attr(tag, "src").map(Cow::into_owned));
+                            .filter(names_an_image)
+                            .or_else(|| {
+                                tag_attr(tag, "src")
+                                    .filter(names_an_image)
+                                    .map(Cow::into_owned)
+                            });
                     }
                 }
             }
             "img" | "image" => {
                 if !closing {
                     origins.push(blocks.len(), current.len(), Part::anchor(lexeme.start));
+                    let attr = |name| {
+                        tag_attr(tag, name)
+                            .filter(names_an_image)
+                            .map(Cow::into_owned)
+                    };
                     if let Some(src) = picture_source
                         .take()
-                        .or_else(|| tag_attr(tag, "srcset").and_then(|set| srcset_pick(&set)))
-                        .or_else(|| tag_attr(tag, "src").map(Cow::into_owned))
-                        .or_else(|| tag_attr(tag, "xlink:href").map(Cow::into_owned))
-                        .or_else(|| tag_attr(tag, "href").map(Cow::into_owned))
+                        .or_else(|| {
+                            tag_attr(tag, "srcset")
+                                .and_then(|set| srcset_pick(&set))
+                                .filter(names_an_image)
+                        })
+                        .or_else(|| attr("src"))
+                        .or_else(|| attr("xlink:href"))
+                        .or_else(|| attr("href"))
                         // 読み込みを遅らせる書き方の画像。ほかの行き先が無いときだけ引く。
-                        .or_else(|| tag_attr(tag, "data-src").map(Cow::into_owned))
+                        .or_else(|| attr("data-src"))
                     {
                         let mut ctx = context(&elems, &stack, chapter_href);
                         if opts.build_blocks {
                             ctx.elem = add_row(&mut elems, elem.clone(), ctx.elem);
                         }
+                        let (src, outside) = if opts.build_blocks {
+                            image_source(chapter_href, &src)
+                        } else {
+                            (String::new(), false)
+                        };
                         current.push(Inline::Image {
-                            src: if opts.build_blocks {
-                                resolve(chapter_href, &src)
-                            } else {
-                                String::new()
-                            },
+                            src,
+                            outside,
                             alt: if opts.build_blocks {
                                 tag_attr(tag, "alt").unwrap_or_default().into_owned()
                             } else {
@@ -1057,17 +1091,19 @@ pub(crate) fn parse_chapter_traced(
                 // No playback in this core; the poster frame is
                 // the readable stand-in, fallback text follows
                 // as normal inlines.
-                if let Some(poster) = tag_attr(tag, "poster") {
+                if let Some(poster) = tag_attr(tag, "poster").filter(names_an_image) {
                     let mut ctx = context(&elems, &stack, chapter_href);
                     if opts.build_blocks {
                         ctx.elem = add_row(&mut elems, elem.clone(), ctx.elem);
                     }
+                    let (src, outside) = if opts.build_blocks {
+                        image_source(chapter_href, &poster)
+                    } else {
+                        (String::new(), false)
+                    };
                     current.push(Inline::Image {
-                        src: if opts.build_blocks {
-                            resolve(chapter_href, &poster)
-                        } else {
-                            String::new()
-                        },
+                        src,
+                        outside,
                         alt: if opts.build_blocks {
                             tag_attr(tag, "aria-label").unwrap_or_default().into_owned()
                         } else {

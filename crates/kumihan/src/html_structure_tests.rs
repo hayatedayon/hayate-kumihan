@@ -232,6 +232,7 @@ fn inline_line(elems: &ElemTable, inline: &Inline) -> String {
             alt,
             ctx,
             char_offset,
+            ..
         } => format!(
             "I@{char_offset} {} {} {}",
             quoted(src),

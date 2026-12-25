@@ -55,6 +55,9 @@ pub enum Inline {
     /// [`Book::images`].
     Image {
         src: String,
+        /// 本の外を指す URL か（`data:` を含む）。書かれたままの `src` を解析のときに 1 度だけ
+        /// 見て決める。印があれば、同じ名前のファイルが本にあっても読まない。
+        outside: bool,
         alt: String,
         ctx: InlineContext,
         char_offset: usize,
