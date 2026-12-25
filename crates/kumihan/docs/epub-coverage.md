@@ -132,7 +132,7 @@ EPUB 3仕様の主要機能と、読書アプリに要る機能（Hayate Reader 
 | 縦書き・右綴じ自動判定 | vertical＋page_progression | 対応済み |
 | 縦横切替（本ごと） | writing_mode強制 | 対応済み |
 | 文字サイズ・行間・余白・文字間 | LayoutSettings | 対応済み |
-| フォント選択（同梱・端末） | ユーザーフォント読み込み＋一覧 | 対応済み |
+| フォント選択（同梱・端末） | ユーザーフォント読み込み＋一覧、欧文の字体（`latin_font_family`）、本の字体指定の置き換え（`override_css_font_family`） | 対応済み |
 | ルビ表示/非表示 | `ruby_visible` 設定 | 対応済み |
 | テーマ（ライト/ダーク/セピア/カスタム） | LayoutSettings の色（`background_color`・`override_css_color` など）と利用者のスタイルシート（`user_css`） | 対応済み |
 | 見開き/1ページ、中央余白 | spread_layout | 対応済み |

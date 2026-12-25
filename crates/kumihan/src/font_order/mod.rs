@@ -412,7 +412,7 @@ pub(crate) fn has_latin_letters(word: &str) -> bool {
 
 /// 欧文と共用の約物（Script_Extensions が Common だけ）のうち、日本語・中国語・韓国語の本では
 /// 全角の字形で使う字。
-fn is_shared_punctuation(c: char) -> bool {
+pub(crate) fn is_shared_punctuation(c: char) -> bool {
     matches!(
         c as u32,
         0x2014 | 0x2015 | 0x2018 | 0x2019 | 0x201C | 0x201D | 0x2025 | 0x2026

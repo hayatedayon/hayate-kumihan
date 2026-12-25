@@ -49,6 +49,7 @@ mod han_punctuation_tests;
 mod han_weights_tests;
 // 組版（`push_word`）にはまだつないでいないので、テストと fuzz のほかでは呼ぶ所が無い。つないだら
 // この指定は満たされなくなり、警告で知らせる。
+mod east_asian_width;
 #[cfg_attr(
     not(any(test, fuzzing)),
     expect(dead_code, reason = "not wired into the layout yet")
@@ -58,6 +59,8 @@ pub(crate) mod hyphenate;
 mod image_decode;
 #[cfg(test)]
 mod latin_body_tests;
+#[cfg(test)]
+mod latin_font_tests;
 mod math;
 #[cfg(test)]
 mod mincho_tests;
@@ -805,6 +808,11 @@ struct RunStyle {
     /// family is not installed, the first of these that is installed (or a
     /// generic family) is used (see `Shaper::usable_family`).
     family_rest: Vec<FamilyChoice>,
+    /// `override_css_font_family` で本の並びを設定の字体に置き換えたときの、本が名指しした本の字体の面
+    /// （並びの順、`unicode-range` つき）。設定の字体が持たない字だけに使う。
+    book_faces: Vec<(FamilyChoice, Vec<(u32, u32)>)>,
+    /// この区間の字体は `Shaper` が字ごとに選び終えた（選び直さない）。
+    face_chosen: bool,
     weight: u16,
     italic: bool,
     color: [u8; 4],
@@ -980,9 +988,14 @@ impl RunStyle {
         settings: &LayoutSettings,
         font_aliases: &[FontAlias],
     ) -> Self {
-        let families: Vec<&str> = style
-            .font_family
+        // 本の指定を使わない設定でも、利用者のシートの指定は残す。
+        let users = style
+            .user_font_family
             .as_deref()
+            .map(String::as_str)
+            .filter(|_| settings.override_css_font_family);
+        let families: Vec<&str> = users
+            .or(style.font_family.as_deref())
             .map(|list| {
                 list.split(',')
                     .map(|f| f.trim())
@@ -1022,6 +1035,25 @@ impl RunStyle {
                 },
             }
         };
+        // 本の並びを使わない設定。等幅を頼む並び（`code`・`pre`）は等幅のままにする。
+        let replace = settings.override_css_font_family && users.is_none() && !families.is_empty();
+        let replaced = replace.then(|| {
+            let books: Vec<(FamilyChoice, Vec<(u32, u32)>)> = families
+                .iter()
+                .take(MAX_FAMILY_CANDIDATES)
+                .map(|name| pick(Some(name)))
+                .filter(|(family, _)| matches!(family, FamilyChoice::Book { .. }))
+                .collect();
+            let monospace = families.iter().any(|name| {
+                name.eq_ignore_ascii_case("monospace") || name.eq_ignore_ascii_case("mono")
+            });
+            let head = if monospace {
+                FamilyChoice::Monospace
+            } else {
+                FamilyChoice::Body
+            };
+            (head, books)
+        });
         let mincho = families
             .iter()
             .find_map(|name| match name.to_ascii_lowercase().as_str() {
@@ -1029,14 +1061,24 @@ impl RunStyle {
                 "sans-serif" | "sans" | "monospace" | "mono" | "cursive" | "fantasy" => Some(false),
                 _ => None,
             });
-        let (family, unicode_ranges) = pick(families.first().copied());
-        let (fallback_family, _) = pick(families.get(1).copied());
-        let family_rest: Vec<FamilyChoice> = families
+        let (mut family, mut unicode_ranges) = pick(families.first().copied());
+        let (mut fallback_family, _) = pick(families.get(1).copied());
+        let mut family_rest: Vec<FamilyChoice> = families
             .iter()
             .skip(1)
             .take(MAX_FAMILY_CANDIDATES)
             .map(|name| pick(Some(name)).0)
             .collect();
+        let mut mincho = mincho;
+        let mut book_faces = Vec::new();
+        if let Some((head, books)) = replaced {
+            family = head;
+            fallback_family = FamilyChoice::Body;
+            family_rest = Vec::new();
+            unicode_ranges = Vec::new();
+            mincho = None;
+            book_faces = books;
+        }
         // Theme colour: overrides CSS when asked, otherwise only
         // replaces the unset default (link colour etc. survive).
         let mut color = match settings.text_color {
@@ -1066,6 +1108,8 @@ impl RunStyle {
             unicode_ranges,
             fallback_family,
             family_rest,
+            book_faces,
+            face_chosen: false,
             weight,
             italic,
             color,
@@ -10318,6 +10362,7 @@ fn layout_chapters_inner(
         .with_han(han)
         .with_generic_families(&settings.generic_families)
         .with_body_family(&settings.font_family)
+        .with_latin_family(settings.latin_font_family.as_deref())
         .with_latin(latin)
         .with_chapter_chars(chapter_chars);
     let mut image_cache = ImageCache::new(&run.state.reads, run.shared);
@@ -12709,6 +12754,8 @@ mod hyphen_tests {
             unicode_ranges: Vec::new(),
             fallback_family: FamilyChoice::Serif,
             family_rest: Vec::new(),
+            book_faces: Vec::new(),
+            face_chosen: false,
             weight: 400,
             italic: false,
             color: [0, 0, 0, 255],
@@ -13374,7 +13421,7 @@ mod glyph_tests {
             (
                 "ComputedStyle",
                 size_of::<crate::css::ComputedStyle>(),
-                1616,
+                1624,
             ),
             ("ElemRef", size_of::<crate::html::ElemRef>(), 104),
             (

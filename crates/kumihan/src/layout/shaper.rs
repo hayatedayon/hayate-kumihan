@@ -2,14 +2,15 @@
 
 use super::native_shaper::{RawGlyph, ShapeLevels};
 use super::{
-    resolve_font_alias_entry, resolve_transform, setting_families, tighten_yakumono, FamilyChoice,
-    Glyph, GlyphDeco, Item, RunStyle, SettingFamily,
+    east_asian_width, resolve_font_alias_entry, resolve_transform, setting_families,
+    tighten_yakumono, FamilyChoice, Glyph, GlyphDeco, Item, RunStyle, SettingFamily,
 };
 use crate::display::DisplayEffects;
 use crate::fonts::FontSystem;
 use crate::{FontAlias, GenericFamily};
 use fontdb::{Family, Stretch, Style, Weight};
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// アプリが選んで入っていた総称の家族の名前（`GenericFamily` の順）。選んでいなければ `None`。
@@ -42,6 +43,14 @@ pub(super) struct Shaper<'a> {
     book_weights: HashMap<String, Option<BookWeight>>,
     /// 整形の状態。
     native: super::native_shaper::NativeShaper,
+    /// 設定の `latin_font_family`。
+    latin_setting: Option<String>,
+    /// `latin_setting` から決めた欧文の家族。最初に使うときに決める。
+    latin_choice: Option<Option<FamilyChoice>>,
+    /// 家族の名前・太さ・斜体から引いた面の覚え。
+    face_ids: HashMap<(String, u16, bool), Option<fontdb::ID>>,
+    /// 面がその字を持つかの覚え。
+    coverage: HashMap<(fontdb::ID, char), bool>,
     /// 本か設定が決めた、漢字の代わりの字体を選ぶ地域。`None` なら、OS の言語の地域を使う。
     han: Option<crate::font_order::HanForm>,
     /// 組版の呼び出しの止める印。長い本文の整形は、語の切れ目ごとに確かめて抜ける。
@@ -65,6 +74,10 @@ impl<'a> Shaper<'a> {
             has_other_fonts,
             own: Vec::new(),
             book_weights: HashMap::new(),
+            latin_setting: None,
+            latin_choice: None,
+            face_ids: HashMap::new(),
+            coverage: HashMap::new(),
             native: super::native_shaper::NativeShaper::new(super::MAX_DISPLAY_ITEMS),
             han: None,
             shared: None,
@@ -142,6 +155,13 @@ impl<'a> Shaper<'a> {
         self.body_setting = setting.to_string();
         self.body = None;
         self.setting_mincho = None;
+        self
+    }
+
+    /// 設定の `latin_font_family` を渡す。
+    pub(super) fn with_latin_family(mut self, setting: Option<&str>) -> Self {
+        self.latin_setting = setting.map(str::to_string);
+        self.latin_choice = None;
         self
     }
 
@@ -470,6 +490,219 @@ impl Shaper<'_> {
         self.native.allowance()
     }
 
+    /// `latin_font_family` の並びの、入っている最初の家族か総称。どれも無ければ `None`。
+    fn latin_family(&mut self) -> Option<FamilyChoice> {
+        if let Some(choice) = &self.latin_choice {
+            return choice.clone();
+        }
+        let setting = self.latin_setting.take();
+        let found = setting.as_deref().and_then(|list| {
+            setting_families(list).find_map(|family| match family {
+                SettingFamily::Name(name) => self
+                    .installed_name(name)
+                    .map(|found| FamilyChoice::Name(found.to_string())),
+                SettingFamily::Serif => Some(self.generic_choice(FamilyChoice::Serif)),
+                SettingFamily::SansSerif => Some(self.generic_choice(FamilyChoice::SansSerif)),
+                SettingFamily::Monospace => Some(FamilyChoice::Monospace),
+                SettingFamily::Cursive => Some(self.generic_choice(FamilyChoice::Cursive)),
+                SettingFamily::Fantasy => Some(self.generic_choice(FamilyChoice::Fantasy)),
+            })
+        });
+        self.latin_setting = setting;
+        self.latin_choice = Some(found.clone());
+        found
+    }
+
+    /// 解いた家族の、指定の太さと斜体に近い面。字体の一覧を引くのは、家族・太さ・斜体ごとに 1 度。
+    fn face_of(&mut self, choice: &FamilyChoice, style: &RunStyle) -> Option<fontdb::ID> {
+        let choice = match choice {
+            FamilyChoice::Body => self.body_family(),
+            other => self.generic_choice(other.clone()),
+        };
+        let name = match choice {
+            FamilyChoice::Name(name) | FamilyChoice::Book { name, .. } => name,
+            FamilyChoice::Serif => self.generic_name(GenericFamily::Serif, Family::Serif),
+            FamilyChoice::SansSerif => {
+                self.generic_name(GenericFamily::SansSerif, Family::SansSerif)
+            }
+            FamilyChoice::Monospace => {
+                self.generic_name(GenericFamily::Monospace, Family::Monospace)
+            }
+            FamilyChoice::Body | FamilyChoice::Cursive | FamilyChoice::Fantasy => return None,
+        };
+        let db = self.fs.db();
+        *self
+            .face_ids
+            .entry((name, style.weight, style.italic))
+            .or_insert_with_key(|(name, weight, italic)| {
+                db.query(&fontdb::Query {
+                    families: &[Family::Name(name)],
+                    weight: Weight(*weight),
+                    stretch: Stretch::Normal,
+                    style: if *italic {
+                        Style::Italic
+                    } else {
+                        Style::Normal
+                    },
+                })
+            })
+    }
+
+    fn face_has(&mut self, id: fontdb::ID, c: char) -> bool {
+        use skrifa::MetadataProvider as _;
+        let db = self.fs.db();
+        *self.coverage.entry((id, c)).or_insert_with(|| {
+            db.with_face_data(id, |data, index| {
+                skrifa::FontRef::from_index(data, index)
+                    .is_ok_and(|font| font.charmap().map(c).is_some())
+            })
+            .unwrap_or(false)
+        })
+    }
+
+    /// 設定の字体で組むときに引きうる面の全部。区間の家族に加えて、本文の家族を使う区間は、設定の
+    /// 並びの入っている名前と総称、明朝の段の家族を入れる。
+    fn setting_faces(&mut self, style: &RunStyle) -> Vec<fontdb::ID> {
+        let mut families = vec![self.usable_family(style)];
+        if matches!(self.usable_family_of(style), FamilyChoice::Body) {
+            let setting = std::mem::take(&mut self.body_setting);
+            for family in setting_families(&setting) {
+                let choice = match family {
+                    SettingFamily::Name(name) => self
+                        .installed_name(name)
+                        .map(|found| FamilyChoice::Name(found.to_string())),
+                    SettingFamily::Serif => Some(FamilyChoice::Serif),
+                    SettingFamily::SansSerif => Some(FamilyChoice::SansSerif),
+                    SettingFamily::Monospace => Some(FamilyChoice::Monospace),
+                    SettingFamily::Cursive => Some(FamilyChoice::Cursive),
+                    SettingFamily::Fantasy => Some(FamilyChoice::Fantasy),
+                };
+                families.extend(choice);
+            }
+            self.body_setting = setting;
+            if self.setting_wants_mincho() {
+                let han = style.han.unwrap_or_else(|| self.region());
+                let mincho = crate::font_order::mincho(self.fs.os(), han)
+                    .find(|name| self.is_installed(name));
+                families.extend(mincho.map(|name| FamilyChoice::Name(name.to_string())));
+            }
+        }
+        families
+            .iter()
+            .filter_map(|family| self.face_of(family, style))
+            .collect()
+    }
+
+    /// 設定の字体で組む区間を、字ごとに、欧文の字体・設定の字体・本の字体に分ける。分ける必要が
+    /// 無ければ `None`。空白と結合する字は前の字の側にする。
+    fn split_by_setting_fonts(
+        &mut self,
+        text: &str,
+        style: &RunStyle,
+    ) -> Option<Vec<(Rc<RunStyle>, String)>> {
+        if style.face_chosen {
+            return None;
+        }
+        let latin = if matches!(self.usable_family_of(style), FamilyChoice::Body) {
+            self.latin_family()
+        } else {
+            None
+        };
+        if latin.is_none() && style.book_faces.is_empty() {
+            return None;
+        }
+        // 右から左の字を持つ区間は、分けると並べ直しが崩れるので、分けない。
+        if text.chars().any(|c| {
+            matches!(
+                unicode_bidi::bidi_class(c),
+                unicode_bidi::BidiClass::R | unicode_bidi::BidiClass::AL
+            )
+        }) {
+            return None;
+        }
+        // 幅があいまいな字を和文の字体にするか。要素の言語、本と設定の言語、欧文の本の順で決める。
+        let cjk = !style.han_off && (style.han.or(self.han).is_some() || !self.latin);
+        // 面は区間ごとに 1 度だけ決めて、字ごとには面がその字を持つかだけを引く。
+        let latin_face = latin.as_ref().and_then(|latin| self.face_of(latin, style));
+        let own_faces = if style.book_faces.is_empty() {
+            Vec::new()
+        } else {
+            self.setting_faces(style)
+        };
+        let book_faces: Vec<Option<fontdb::ID>> = style
+            .book_faces
+            .iter()
+            .map(|(family, _)| self.face_of(family, style))
+            .collect();
+        let choices: Vec<Option<usize>> = text
+            .chars()
+            .map(|c| {
+                if follows_previous(c) {
+                    return None;
+                }
+                if let Some(id) = latin_face {
+                    if is_latin_setting_char(c, cjk) && self.face_has(id, c) {
+                        return Some(1);
+                    }
+                }
+                if style.book_faces.is_empty() || own_faces.iter().any(|&id| self.face_has(id, c)) {
+                    return Some(0);
+                }
+                let book =
+                    style
+                        .book_faces
+                        .iter()
+                        .zip(&book_faces)
+                        .position(|((_, ranges), id)| {
+                            (ranges.is_empty()
+                                || ranges
+                                    .iter()
+                                    .any(|(lo, hi)| (*lo..=*hi).contains(&u32::from(c))))
+                                && id.is_some_and(|id| self.face_has(id, c))
+                        });
+                Some(book.map_or(0, |i| i + 2))
+            })
+            .collect();
+        let mut current = choices.iter().find_map(|choice| *choice)?;
+        if choices.iter().flatten().all(|&choice| choice == 0) {
+            return None;
+        }
+        let sub_style = |choice: usize| {
+            let mut sub = style.clone();
+            sub.face_chosen = true;
+            match choice {
+                0 => {}
+                1 => {
+                    if let Some(latin) = &latin {
+                        sub.family = latin.clone();
+                    }
+                    sub.family_rest = Vec::new();
+                }
+                book => {
+                    sub.family = style.book_faces[book - 2].0.clone();
+                    sub.family_rest = Vec::new();
+                }
+            }
+            Rc::new(sub)
+        };
+        // 様式は行き先ごとに 1 度だけ作る。
+        let mut styles: Vec<Option<Rc<RunStyle>>> = vec![None; style.book_faces.len() + 2];
+        let mut styled =
+            |choice: usize| Rc::clone(styles[choice].get_or_insert_with(|| sub_style(choice)));
+        let mut parts = Vec::new();
+        let mut run = String::new();
+        for (c, choice) in text.chars().zip(&choices) {
+            let next = choice.unwrap_or(current);
+            if next != current && !run.is_empty() {
+                parts.push((styled(current), std::mem::take(&mut run)));
+            }
+            current = next;
+            run.push(c);
+        }
+        parts.push((styled(current), run));
+        Some(parts)
+    }
+
     pub(super) fn shape(
         &mut self,
         text: &str,
@@ -536,6 +769,15 @@ impl Shaper<'_> {
         } else {
             text
         };
+        if let Some(parts) = self.split_by_setting_fonts(text, style) {
+            let mut out = Vec::new();
+            let mut offset = base_offset;
+            for (sub, run) in parts {
+                out.extend(self.shape(&run, size, vertical, &sub, offset));
+                offset += run.chars().count();
+            }
+            return out;
+        }
         // 頭の家族が本文の家族になるか（CSS の `serif` と、名指しがどれも無いときなど）。
         let from_body = matches!(self.usable_family_of(style), FamilyChoice::Body);
         // 本の字体の面を引く太さと、システムや利用者の字体に任せる場合。
@@ -1009,5 +1251,76 @@ mod tcy_fitted_size_tests {
         // 幅が無限なら縮めた大きさは 0 になり、0 では組めない。
         assert_eq!(tcy_fitted_size(21.0, f32::INFINITY), None);
         assert_eq!(tcy_fitted_size(1e-30, 1.0), None);
+    }
+}
+
+/// 前の字と同じ字体で組む字（空白、結合文字、異体字セレクタ、見えない書式の字）。
+fn follows_previous(c: char) -> bool {
+    use unicode_script::UnicodeScript as _;
+    c.is_whitespace()
+        || c.script() == unicode_script::Script::Inherited
+        || crate::speech::is_default_ignorable(c)
+}
+
+/// `latin_font_family` で組む「欧文」の字。ラテン・ギリシャ・キリルの字と ASCII の数字・記号は
+/// いつも欧文。ほかの共通の字（記号・約物・通貨など）は、East Asian Width が狭い・中立なら欧文、
+/// あいまいなら言語が漢字の地域を持たないとき（`cjk` が偽）だけ欧文、広い・全角なら和文。
+/// 全角の英数字の区画とローマ数字の記号は和文。
+fn is_latin_setting_char(c: char, cjk: bool) -> bool {
+    use east_asian_width::{width, Width};
+    use unicode_script::{Script, UnicodeScript as _};
+    if c.is_ascii() {
+        return c.is_ascii_graphic();
+    }
+    if matches!(u32::from(c), 0x2160..=0x218f | 0xff00..=0xffef) {
+        return false;
+    }
+    match c.script() {
+        Script::Latin | Script::Greek | Script::Cyrillic => true,
+        Script::Common => match width(c) {
+            Width::Narrow => true,
+            Width::Ambiguous => !cjk,
+            Width::Wide => false,
+        },
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod latin_char_tests {
+    use super::{follows_previous, is_latin_setting_char};
+
+    #[test]
+    fn what_counts_as_latin_text() {
+        for c in ['a', 'Z', '0', '!', '~', 'é', 'α', 'Я'] {
+            assert!(is_latin_setting_char(c, true), "{c:?}");
+        }
+        for c in ['あ', '漢', '。', '、', 'Ａ', '１', 'Ⅰ', '・', '｡', '☕'] {
+            assert!(!is_latin_setting_char(c, false), "{c:?}");
+        }
+        // 狭い・中立の共通の字は、言語に依らず欧文。
+        for c in ['£', '¥', '©', '«', '»', '„', '‚', '‹', '›'] {
+            assert!(is_latin_setting_char(c, true), "{c:?}");
+        }
+        for c in [
+            '“', '”', '‘', '’', '—', '―', '‥', '…', '–', '•', '†', '°', '±', '×', '€', '¿', '¡',
+        ] {
+            assert!(!is_latin_setting_char(c, true), "{c:?}");
+            assert!(is_latin_setting_char(c, false), "{c:?}");
+        }
+        for c in [
+            ' ',
+            '\u{3000}',
+            '\u{301}',
+            '\u{e0100}',
+            '\u{200d}',
+            '\u{200b}',
+            '\u{2060}',
+            '\u{ad}',
+            '\u{200e}',
+            '\u{2066}',
+        ] {
+            assert!(follows_previous(c), "{c:?}");
+        }
     }
 }

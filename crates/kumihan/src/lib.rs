@@ -845,7 +845,55 @@ pub struct LayoutSettings {
     /// the family has only bold faces. A character that no family of the list has is looked up in
     /// every other installed face, and that last search does not look at the language: a Han character
     /// may then be drawn in the form of another region.
+    ///
+    /// A name that is not installed is skipped without a warning. To tell your
+    /// user, look the name up in [`Engine::available_font_families`] before
+    /// laying out; names are matched without regard to ASCII case.
     pub font_family: String,
+    /// Typeset the text in [`font_family`](LayoutSettings::font_family) instead of
+    /// the families the book's `font-family` names.
+    ///
+    /// Lists that ask for `monospace` (as `code` and `pre` do by default) stay
+    /// monospace. A font the book embeds with `@font-face` and names on the element
+    /// is used only for characters your font does not have (gaiji and old
+    /// character forms). Weight, slant and other font properties still follow the
+    /// book, and text inside SVG images keeps its own fonts. Only the families the
+    /// book asks for are dropped: a `font-family` of your own
+    /// [`user_css`](LayoutSettings::user_css) still applies, and where it does,
+    /// neither the book's embedded fonts nor
+    /// [`latin_font_family`](LayoutSettings::latin_font_family) is used. `code` and
+    /// `pre` stay monospace under a family your sheet puts on an element around
+    /// them; name one on `code` or `pre` itself to change theirs.
+    ///
+    /// Default: `false`.
+    pub override_css_font_family: bool,
+    /// The font for Latin, Greek and Cyrillic letters and for ASCII digits and
+    /// symbols, where [`font_family`](LayoutSettings::font_family) is in use: text
+    /// for which the book names no font or `serif`, and all text except monospace
+    /// when [`override_css_font_family`](LayoutSettings::override_css_font_family)
+    /// is set. Read as a `font-family` list, like `font_family`.
+    ///
+    /// Japanese text in a font the book names is not affected, and neither is
+    /// `sans-serif` text unless `override_css_font_family` is set. In a Latin book,
+    /// this font also takes the text the book asks `serif` for. It is used for list
+    /// numbers, tate-chu-yoko and the letters and digits of math as well, but not
+    /// for text inside SVG images.
+    ///
+    /// Full-width letters and digits and Roman numeral characters stay in
+    /// `font_family`. Other symbols and punctuation follow their East Asian Width.
+    /// Narrow and neutral ones, such as `£ © « » „`, take this font, and wide ones
+    /// stay in `font_family`. Ambiguous ones, such as `“” ‘’ — – … ° × €`, follow
+    /// the language of the text: they stay in `font_family` in Japanese, Chinese
+    /// and Korean text (and where no language is given in a book that is not in
+    /// Latin script), and take this font elsewhere. Characters this font does not
+    /// have are set in `font_family`.
+    ///
+    /// A name that is not installed is skipped without a warning, as in
+    /// `font_family`; look it up in [`Engine::available_font_families`] first.
+    ///
+    ///
+    /// Default: `None`.
+    pub latin_font_family: Option<String>,
     /// Fonts for the generic families of CSS, chosen by the application.
     ///
     /// For each generic family, the first name of its list that is installed
@@ -1194,6 +1242,8 @@ impl Default for LayoutSettings {
             max_line_length: None,
             font_size: 21.0,
             font_family: "serif".to_string(),
+            override_css_font_family: false,
+            latin_font_family: None,
             generic_families: BTreeMap::new(),
             line_pitch: None,
             ruby_scale: 0.5,
@@ -1295,6 +1345,8 @@ impl LayoutSettings {
             max_line_length,
             font_size,
             font_family,
+            override_css_font_family: _,
+            latin_font_family,
             generic_families,
             line_pitch,
             ruby_scale,
@@ -1348,6 +1400,15 @@ impl LayoutSettings {
         if font_family.len() > MAX_FONT_FAMILY_BYTES {
             return Err(invalid_setting(
                 "font_family",
+                "must be at most 1,024 bytes long",
+            ));
+        }
+        if latin_font_family
+            .as_ref()
+            .is_some_and(|family| family.len() > MAX_FONT_FAMILY_BYTES)
+        {
+            return Err(invalid_setting(
+                "latin_font_family",
                 "must be at most 1,024 bytes long",
             ));
         }
