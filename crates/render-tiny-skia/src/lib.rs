@@ -6,7 +6,10 @@
 
 #![warn(missing_docs)]
 
+mod images;
 mod report;
+
+use images::ImageCache;
 
 pub use report::{ImageFailure, PixelRect, RenderOptions, RenderReport, Rendered, RendererOptions};
 
@@ -16,7 +19,7 @@ use hayate_kumihan::{
 };
 
 use hayate_kumihan::display::{
-    BlendMode, ClipCoord, DisplayEffects, GlyphOrientation, Rect, Shadow,
+    BlendMode, ClipCoord, DisplayEffects, GlyphOrientation, ImageHandle, Rect, Shadow,
 };
 
 /// The `tiny-skia` this renderer draws with, re-exported so callers use the
@@ -240,6 +243,7 @@ pub struct Renderer {
     /// The sheet the last window was drawn on. Its pixels are stale: a
     /// drawing fills the part it uses.
     sheet: Option<tiny_skia::Pixmap>,
+    images: ImageCache,
 }
 
 impl Default for Renderer {
@@ -304,6 +308,12 @@ impl Renderer {
     /// (64 Mpx) is not kept: each window of it allocates a buffer of the size of the
     /// page, 64 to 256 MiB, and frees it when the window is drawn.
     ///
+    /// The pixels of the images it draws are kept too (at most 128 MiB, and one
+    /// image larger than that while drawings use it), so
+    /// that drawing a page again does not decode them again. A raster image
+    /// that cannot be decoded is tried once and counted in the report of every
+    /// drawing that wants it.
+    ///
     /// [`Renderer::with_options`] changes what is kept.
     pub fn new() -> Self {
         Self::with_options(RendererOptions::new())
@@ -317,7 +327,43 @@ impl Renderer {
             max_kept_bytes: options.kept_buffer(),
             report: RenderReport::default(),
             sheet: None,
+            images: ImageCache::new(options.image_cache(), options.decode_budget()),
         }
+    }
+
+    /// Decode the images of `page` into the [image
+    /// cache](RendererOptions::with_image_cache) before it is drawn, for
+    /// example while the reader is still on the page before it. Of the report,
+    /// only the images that cannot be decoded are filled in. An image larger
+    /// than the whole cache is left for the drawing.
+    pub fn preload(&mut self, page: &Page) -> RenderReport {
+        let mut report = RenderReport::default();
+        self.images.begin();
+        for item in page.items() {
+            let placed = match item {
+                DisplayItem::Image(img) => Some((img.image(), img.href())),
+                _ => None,
+            };
+            let mask = item.effects().mask_image.as_ref();
+            let mask = mask.map(|mask| (mask, mask.href()));
+            for (image, href) in placed.into_iter().chain(mask) {
+                if image.holds_pixels() || self.images.too_large_to_keep(image) {
+                    continue;
+                }
+                if let Err(kind) = self.images.get(image) {
+                    report.image_failed(image.id(), href, kind);
+                }
+            }
+        }
+        report
+    }
+
+    /// Forget the decoded images, and which images could not be decoded. Call
+    /// it when a book is closed: the images of the book are kept until then or
+    /// until others take their place. So are the files of those images and of
+    /// the ones that could not be decoded.
+    pub fn clear_image_cache(&mut self) {
+        self.images.clear();
     }
 
     /// Free the buffer kept from the last drawing, if any. The next window
@@ -419,7 +465,9 @@ impl Renderer {
         self.effect_pixels = 0;
         self.effect_limit = options.effect_budget();
         self.report = RenderReport::default();
+        self.images.begin();
         let drawn = self.draw_page(page, options.scale(), placing, target);
+        self.images.end();
         self.report.effect_budget_used = self.effect_pixels;
         drawn
     }
@@ -661,8 +709,9 @@ fn blit_mask(
 fn draw_image(
     pixmap: &mut tiny_skia::PixmapMut<'_>,
     img: &ImagePlacement,
+    images: &mut ImageCache,
 ) -> std::result::Result<(), ErrorKind> {
-    let src = img.image().decode().map_err(|error| error.kind())?;
+    let src = images.get(img.image())?;
     // object-fit crop: draw only the crop rectangle of the
     // source, scaled to the placement box.
     let (cx, cy, cw, ch) = match img.crop() {
@@ -919,7 +968,7 @@ type ItemEffects = (
     Vec<FilterFn>,
     Option<BlendMode>,
     Option<hayate_kumihan::display::Gradient>,
-    Option<std::sync::Arc<hayate_kumihan::display::DecodedImage>>,
+    Option<ImageHandle>,
 );
 
 fn item_effects(item: &DisplayItem) -> ItemEffects {
@@ -936,7 +985,7 @@ fn item_effects(item: &DisplayItem) -> ItemEffects {
         e.filter.clone(),
         blend,
         e.mask.clone(),
-        e.mask_image.as_ref().and_then(|m| m.decode().ok()),
+        e.mask_image.clone(),
     )
 }
 
@@ -1257,6 +1306,7 @@ impl Plain {
         &self,
         pixmap: &mut tiny_skia::PixmapMut<'_>,
         item: &DisplayItem,
+        images: &mut ImageCache,
     ) -> std::result::Result<(), Miss> {
         match (item, &self.glyph) {
             (DisplayItem::Glyph(g), Some(Ok(Some(image)))) => {
@@ -1266,7 +1316,7 @@ impl Plain {
             (DisplayItem::Glyph(_), Some(Ok(None))) => {}
             (DisplayItem::Glyph(_), _) => return Err(Miss::Glyph),
             (DisplayItem::Rect(r), _) => draw_rect(pixmap, r),
-            (DisplayItem::Image(img), _) => draw_image(pixmap, img).map_err(Miss::Image)?,
+            (DisplayItem::Image(img), _) => draw_image(pixmap, img, images).map_err(Miss::Image)?,
             _ => {}
         }
         Ok(())
@@ -1281,7 +1331,7 @@ impl Renderer {
             Err(Miss::Glyph) => self.report.glyphs_not_drawn += 1,
             Err(Miss::Image(kind)) => {
                 if let DisplayItem::Image(img) = item {
-                    self.report.image_failed(img, kind);
+                    self.report.image_failed(img.image().id(), img.href(), kind);
                 }
             }
         }
@@ -1347,7 +1397,7 @@ impl Renderer {
         if !has_effects {
             let plain = Plain::new(fonts, item, scale);
             if meets(plain.area) || backdrop {
-                let outcome = plain.draw(pixmap, item);
+                let outcome = plain.draw(pixmap, item, &mut self.images);
                 self.count(item, outcome);
                 if dropped {
                     self.report.effects_dropped += 1;
@@ -1435,7 +1485,7 @@ impl Renderer {
         let Some(mut layer) = layer else {
             let plain = Plain::new(fonts, item, scale);
             if meets(plain.area) || backdrop || (visible && !fits) {
-                let outcome = plain.draw(pixmap, item);
+                let outcome = plain.draw(pixmap, item, &mut self.images);
                 self.count(item, outcome);
                 self.report.effects_dropped += 1;
             } else {
@@ -1444,7 +1494,11 @@ impl Renderer {
             return;
         };
         let shifted = shift_item(item, -ox, -oy, scale);
-        let outcome = Plain::new(fonts, &shifted, scale).draw(&mut layer.as_mut(), &shifted);
+        let outcome = Plain::new(fonts, &shifted, scale).draw(
+            &mut layer.as_mut(),
+            &shifted,
+            &mut self.images,
+        );
         self.count(item, outcome);
         if dropped || shadows_cut {
             self.report.effects_dropped += 1;
@@ -1661,6 +1715,13 @@ impl Renderer {
         // Mask image: stretched over the item box, alpha
         // scaled by luminance x alpha (mask-mode: match-source
         // approximated as luminance for raster images).
+        let mask_image = mask_image.and_then(|mask| match self.images.get(&mask) {
+            Ok(pixels) => Some(pixels),
+            Err(kind) => {
+                self.report.image_failed(mask.id(), mask.href(), kind);
+                None
+            }
+        });
         if let Some(mask) = &mask_image {
             if mask.width() > 0 && mask.height() > 0 {
                 for y in 0..ch {
@@ -2956,7 +3017,7 @@ mod tests {
         let image = black_image_placement();
         let mut report = RenderReport::default();
         for _ in 0..20 {
-            report.image_failed(&image, ErrorKind::InvalidInput);
+            report.image_failed(image.image().id(), image.href(), ErrorKind::InvalidInput);
         }
         assert_eq!(report.images_not_drawn(), 20);
         assert_eq!(report.image_failures().len(), 16);

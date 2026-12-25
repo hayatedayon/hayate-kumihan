@@ -802,7 +802,12 @@ pub(crate) struct ReadNotes {
     pub(crate) retry: Option<Error>,
     /// 中身が原因で読めない物があった。無い物として組み、知らせる。
     pub(crate) broken: bool,
+    /// 中身はあるのに画像にできなかったものの名前。
+    pub(crate) unreadable_images: std::collections::BTreeSet<String>,
 }
+
+/// 1 回の組版で控える、画像にできなかったものの数の上限。
+const MAX_UNREADABLE_IMAGES: usize = 16;
 
 impl ReadNotes {
     /// 読めた値を返す。読めなければ控えて、無いときの値（`T::default`）を返す。
@@ -817,9 +822,19 @@ impl ReadNotes {
         })
     }
 
+    /// 画像にできなかったものの名前を控える。
+    pub(crate) fn unreadable_image(&mut self, name: &str) {
+        if self.unreadable_images.len() < MAX_UNREADABLE_IMAGES {
+            self.unreadable_images.insert(name.to_string());
+        }
+    }
+
     /// 別の控えを合わせる。
     pub(crate) fn merge(&mut self, other: Self) {
         self.broken |= other.broken;
+        for name in other.unreadable_images {
+            self.unreadable_image(&name);
+        }
         if self.retry.is_none() {
             self.retry = other.retry;
         }

@@ -80,12 +80,14 @@ mod word_joins;
 use crate::display::DecodedImage;
 use image_decode::charge_decoded_bytes;
 #[cfg(test)]
+use image_decode::decode_image;
+#[cfg(test)]
 use image_decode::DECODE_BUDGET;
 #[cfg(test)]
 pub(crate) use image_decode::TEST_DECODE_LIMITS;
 pub(crate) use image_decode::{
-    decode_budget_refused, decode_image, decode_inline_svg, decode_pixels,
-    new_shared_decode_budget, DecodeBudgetGuard, SharedDecodeGuard,
+    decode_budget_refused, decode_inline_svg, decode_pixels, decode_raster, image_handle,
+    new_shared_decode_budget, raster_size, DecodeBudgetGuard, SharedDecodeGuard,
 };
 pub(crate) use image_decode::{decode_font_png, MAX_IMAGE_ALLOC, MAX_IMAGE_DIMENSION};
 use math::math_item;
@@ -3603,26 +3605,34 @@ fn resolve_image_url(url: &str, book: &Book, cache: &mut ImageCache) -> Option<I
     let decoded = if let Some(data) = url.strip_prefix("data:") {
         // data:[<mediatype>][;base64],<data>
         let (meta, payload) = data.split_once(',')?;
-        if meta.ends_with(";base64") {
-            base64_decode(payload).and_then(|bytes| decode_image(&bytes, None))
+        let bytes = if meta.ends_with(";base64") {
+            base64_decode(payload)
         } else {
-            decode_image(payload.as_bytes(), None)
-        }
+            Some(payload.as_bytes().to_vec())
+        };
+        bytes.and_then(|bytes| {
+            let handle = image_handle(bytes.into(), None, None);
+            cache.note_unreadable(handle, "a data: image")
+        })
     } else if url.contains("://") {
         None
     } else {
         // Match by full path or basename (CSS url() is relative
         // to the stylesheet; the archive map keys vary).
-        let bytes = cache.bytes(book, url).or_else(|| {
+        let found = cache.bytes(book, url).map(|b| (b, url.as_str()));
+        let found = found.or_else(|| {
             let base = url.rsplit('/').next().unwrap_or(url);
             // 同じ末尾の画像が複数あれば、名前の順で最初のもの。
             let name = book
                 .image_names()
                 .filter(|k| k.rsplit('/').next() == Some(base))
                 .min()?;
-            cache.bytes(book, name)
+            cache.bytes(book, name).map(|b| (b, name))
         });
-        bytes.and_then(|b| decode_image(&b, None))
+        found.and_then(|(bytes, name)| {
+            let handle = image_handle(bytes, Some(name), None);
+            cache.note_unreadable(handle, name)
+        })
     };
     cache.found.insert(url.clone(), decoded.clone());
     decoded
@@ -3871,6 +3881,14 @@ impl<'a> ImageCache<'a> {
             return None;
         }
         self.reads.borrow_mut().take(book.image_bytes(href))
+    }
+
+    /// 中身はあるのに画像にできなければ、知らせる控えに名前を足す。
+    fn note_unreadable(&self, handle: Option<ImageHandle>, name: &str) -> Option<ImageHandle> {
+        if handle.is_none() {
+            self.reads.borrow_mut().unreadable_image(name);
+        }
+        handle
     }
 }
 
@@ -4384,6 +4402,8 @@ pub(crate) struct LayoutOutcome {
     pub(crate) unreadable: Option<crate::Error>,
     /// 画像かリンク先に、中身が原因で読めない物があった。
     pub(crate) broken_resource: bool,
+    /// 中身はあるのに画像にできなかったものの名前。
+    pub(crate) unreadable_images: std::collections::BTreeSet<String>,
 }
 
 /// Identity key of a flex/grid container: the chapter plus the
@@ -6237,9 +6257,16 @@ fn chapter_segments(
                                 run.state.reads.borrow_mut().merge(reads);
                                 handle
                             } else {
-                                decode_image(b, fonts)
+                                let bytes = stored.clone().unwrap_or_default();
+                                image_handle(bytes, Some(src), fonts)
                             }
                         });
+                        let decoded = if bytes.is_some() {
+                            let name = if is_svg_markup { "an inline svg" } else { src };
+                            image_cache.note_unreadable(decoded, name)
+                        } else {
+                            decoded
+                        };
                         image_cache.found.insert(cache_key.clone(), decoded);
                     }
                     let decoded = image_cache.found.get(&cache_key).cloned().flatten();
@@ -9966,6 +9993,7 @@ fn layout_chapters(
         cut,
         unreadable: None,
         broken_resource: reads.broken,
+        unreadable_images: reads.unreadable_images,
     }
 }
 

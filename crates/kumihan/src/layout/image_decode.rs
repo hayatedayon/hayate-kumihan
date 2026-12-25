@@ -161,22 +161,37 @@ pub(super) fn charge_decoded_bytes(bytes: usize) -> bool {
     true
 }
 
-/// Shared image decoding for reflow layout and fixed-layout
-/// display lists (`fixed_layout::fixed_layout_spread_page`): one
-/// path, so both inherit the same format support (raster, SVG/
-/// SVGZ) and the same security caps above. AVIF と HEIF は画素を
-/// 復号せず `None` を返す（縦横だけは `image::image_dimensions` が
-/// 読む）。失敗のときは `None` で、呼び出し側は画像だけを捨て、
-/// ページも本も捨てない。
+/// Image handles for reflow layout and fixed-layout display lists
+/// (`fixed_layout::fixed_layout_spread_page`): one path, so both inherit the
+/// same format support and the same security caps above. ラスター画像はヘッダー
+/// だけを読んで画素は描くときに作る。SVG/SVGZ は組むときに画素にする。AVIF と
+/// HEIF は読めないので `None` を返す。失敗のときは `None` で、呼び出し側は
+/// 画像だけを捨てて知らせを出し、ページも本も捨てない。`href` は本の中の画像の名前。
+pub(crate) fn image_handle(
+    bytes: Arc<[u8]>,
+    href: Option<&str>,
+    svg_fonts: Option<&Arc<SvgFontDb>>,
+) -> Option<ImageHandle> {
+    if let Some(svg) = decode_svg(&bytes, svg_fonts, None) {
+        // 復号した合計の上限（`DecodeBudgetGuard` の間だけ効く）。
+        return charge_decoded_bytes(svg.rgba.len())
+            .then(|| ImageHandle::rasterized(ImageId::of_bytes(&bytes), svg, href));
+    }
+    ImageHandle::encoded(bytes, href).ok()
+}
+
+/// SVG's decoded pixels for an `<svg>` written in a chapter, with its
+/// `<image>` references taken from the book.
+/// テストで画像を作る口。組版の道は [`image_handle`]。
+#[cfg(test)]
 pub(crate) fn decode_image(
     bytes: &[u8],
     svg_fonts: Option<&Arc<SvgFontDb>>,
 ) -> Option<ImageHandle> {
-    decode_pixels(bytes, svg_fonts)
-        .map(|pixels| ImageHandle::from_decoded(ImageId::of_bytes(bytes), pixels))
+    image_handle(bytes.into(), None, svg_fonts)
 }
 
-/// 章の本文に書かれた `<svg>` を画像にする。`decode_image` と同じだが、`<svg>` の中の
+/// 章の本文に書かれた `<svg>` を画像にする。[`image_handle`] の SVG と同じだが、`<svg>` の中の
 /// `<image>` は、`book_images` に載っている本の中のラスタ画像だけを引ける。
 pub(crate) fn decode_inline_svg(
     markup: &[u8],
@@ -186,55 +201,80 @@ pub(crate) fn decode_inline_svg(
     let decoded = decode_svg(markup, svg_fonts, Some(book_images))?;
     // 復号した合計の上限（`DecodeBudgetGuard` の間だけ効く）。
     charge_decoded_bytes(decoded.rgba.len()).then_some(())?;
-    Some(ImageHandle::from_decoded(
+    Some(ImageHandle::rasterized(
         ImageId::of_bytes(markup),
         decoded,
+        None,
     ))
 }
 
-/// The pixels of [`decode_image`], before they get an id.
+/// 画像の画素（表紙のように、画素そのものを返す呼び出しのためのもの）。
 pub(crate) fn decode_pixels(
     bytes: &[u8],
     svg_fonts: Option<&Arc<SvgFontDb>>,
 ) -> Option<Arc<DecodedImage>> {
-    let decoded = decode_image_unmetered(bytes, svg_fonts)?;
+    let decoded = decode_svg(bytes, svg_fonts, None).or_else(|| decode_raster(bytes).ok())?;
     // 復号した合計の上限（`DecodeBudgetGuard` の間だけ効く）。
     charge_decoded_bytes(decoded.rgba.len()).then_some(decoded)
 }
 
-fn decode_image_unmetered(
-    bytes: &[u8],
-    svg_fonts: Option<&Arc<SvgFontDb>>,
-) -> Option<Arc<DecodedImage>> {
-    if let Some(svg) = decode_svg(bytes, svg_fonts, None) {
-        return Some(svg);
-    }
-    // 残りに収まらない大きさの画像は、画素を作る前に（寸法だけ読んで）断る。
-    if let Ok((w, h)) = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?
-        .into_dimensions()
-    {
-        if !decoded_bytes_fit((w as usize).saturating_mul(h as usize).saturating_mul(4)) {
-            return None;
-        }
-    }
+/// ラスター画像を読む器に、1 枚の上限（辺と、復号が確保する量）を付ける。
+fn raster_reader(bytes: &[u8]) -> crate::Result<image::ImageReader<std::io::Cursor<&[u8]>>> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
-        .ok()?;
+        .map_err(|_| crate::Error::new(crate::ErrorKind::Corrupt, "the image cannot be read"))?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
     limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
     limits.max_alloc = Some(MAX_IMAGE_ALLOC);
     reader.limits(limits);
-    let img = reader.decode().ok()?.into_rgba8();
+    Ok(reader)
+}
+
+fn raster_error(error: &image::ImageError) -> crate::Error {
+    let kind = match error {
+        image::ImageError::Limits(_) => crate::ErrorKind::LimitExceeded,
+        image::ImageError::Unsupported(_) => crate::ErrorKind::Unsupported,
+        _ => crate::ErrorKind::Corrupt,
+    };
+    crate::Error::new(kind, format!("the image cannot be decoded: {error}"))
+}
+
+/// ヘッダーだけを読んで、ラスター画像の幅と高さを返す。[`decode_raster`] が上限で
+/// 断る大きさは、ここで断る。
+pub(crate) fn raster_size(bytes: &[u8]) -> crate::Result<(u32, u32)> {
+    use image::ImageDecoder as _;
+    let decoder = raster_reader(bytes)?
+        .into_decoder()
+        .map_err(|error| raster_error(&error))?;
+    let (width, height) = decoder.dimensions();
+    if decoder.total_bytes() > MAX_IMAGE_ALLOC {
+        return Err(crate::Error::new(
+            crate::ErrorKind::LimitExceeded,
+            format!("the image is too large ({width}x{height} pixels)"),
+        ));
+    }
+    if width == 0 || height == 0 {
+        return Err(crate::Error::new(
+            crate::ErrorKind::Corrupt,
+            "the image has no pixels",
+        ));
+    }
+    Ok((width, height))
+}
+
+/// ラスター画像を、描画器が描く形（乗算済みの RGBA）の画素にする。
+pub(crate) fn decode_raster(bytes: &[u8]) -> crate::Result<Arc<DecodedImage>> {
+    let img = raster_reader(bytes)?
+        .decode()
+        .map_err(|error| raster_error(&error))?
+        .into_rgba8();
     let (width, height) = img.dimensions();
-    let image = DecodedImage::new(width, height, premultiply(img.into_raw()));
-    image.ok().map(Arc::new)
+    DecodedImage::new(width, height, premultiply(img.into_raw())).map(Arc::new)
 }
 
 /// Decodes a PNG that a font carries (a colour bitmap glyph) to straight (not premultiplied)
-/// RGBA, under the caps of [`decode_image`]: sides up to 8192 pixels and an allocation up to
+/// RGBA, under the caps of [`decode_raster`]: sides up to 8192 pixels and an allocation up to
 /// 128 MiB, and the size the header gives is asked first, so a PNG that claims more is refused
 /// before anything is allocated. It is not counted in the budget of a layout: a glyph is not
 /// an image of a chapter.

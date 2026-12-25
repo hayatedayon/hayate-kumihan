@@ -1668,9 +1668,8 @@ impl ImageId {
 
 /// An image placed on a page: its size and a way to get the pixels.
 ///
-/// Cloning is cheap. Get the pixels with [`ImageHandle::decode`]; the
-/// handle is opaque, so how the pixels are kept (decoded when the chapter
-/// was laid out, or later on demand) can change without changing this API.
+/// Cloning is cheap. Get the pixels with [`ImageHandle::decode`]: the pages
+/// of a book hold the files of its raster images, not their pixels.
 /// The handle keeps the image alive, also after the book is closed.
 #[derive(Clone)]
 pub struct ImageHandle {
@@ -1682,18 +1681,70 @@ struct ImageSource {
     id: ImageId,
     width: u32,
     height: u32,
-    pixels: Arc<DecodedImage>,
+    /// 本の中の画像の名前。
+    href: Option<Arc<str>>,
+    data: ImageData,
+}
+
+/// 画素の持ち方。
+enum ImageData {
+    /// ラスター画像のファイルの中身。画素は [`ImageHandle::decode`] のたびに作る。
+    Encoded(Arc<[u8]>),
+    /// 作り終えた画素。
+    Decoded(Arc<DecodedImage>),
 }
 
 impl ImageHandle {
-    /// A handle for an image whose pixels are already decoded.
-    pub(crate) fn from_decoded(id: ImageId, pixels: Arc<DecodedImage>) -> Self {
+    /// A handle for an image file in one of the raster formats that can be
+    /// decoded (PNG, JPEG, GIF, WebP, BMP). Only the header is read here;
+    /// [`ImageHandle::decode`] makes the pixels. SVG is not accepted.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported) for a format
+    /// that is not decoded,
+    /// [`ErrorKind::Corrupt`](crate::ErrorKind::Corrupt) when the header cannot
+    /// be read, and
+    /// [`ErrorKind::LimitExceeded`](crate::ErrorKind::LimitExceeded) when a side
+    /// is over 8192 pixels, or the file holds more than 128 MiB of pixels in
+    /// its own form. The pixels that decoding gives are `width * height * 4`
+    /// bytes, at most 256 MiB.
+    pub fn from_encoded(bytes: impl Into<Arc<[u8]>>) -> crate::Result<Self> {
+        Self::encoded(bytes.into(), None)
+    }
+
+    /// A handle for pixels you made yourself. Its [`ImageId`] is taken from
+    /// the pixels and the size, so handles with the same picture share it.
+    pub fn from_decoded(image: DecodedImage) -> Self {
+        let mut key = Vec::with_capacity(image.rgba.len() + 8);
+        key.extend_from_slice(&image.width.to_le_bytes());
+        key.extend_from_slice(&image.height.to_le_bytes());
+        key.extend_from_slice(&image.rgba);
+        Self::rasterized(ImageId::of_bytes(&key), Arc::new(image), None)
+    }
+
+    pub(crate) fn encoded(bytes: Arc<[u8]>, href: Option<&str>) -> crate::Result<Self> {
+        let (width, height) = crate::layout::raster_size(&bytes)?;
+        Ok(Self {
+            inner: Arc::new(ImageSource {
+                id: ImageId::of_bytes(&bytes),
+                width,
+                height,
+                href: href.map(Arc::from),
+                data: ImageData::Encoded(bytes),
+            }),
+        })
+    }
+
+    /// A handle for an image whose pixels are already made.
+    pub(crate) fn rasterized(id: ImageId, pixels: Arc<DecodedImage>, href: Option<&str>) -> Self {
         Self {
             inner: Arc::new(ImageSource {
                 id,
                 width: pixels.width,
                 height: pixels.height,
-                pixels,
+                href: href.map(Arc::from),
+                data: ImageData::Decoded(pixels),
             }),
         }
     }
@@ -1714,14 +1765,70 @@ impl ImageHandle {
         self.inner.id
     }
 
-    /// The decoded pixels. Cloning the result is cheap.
+    /// The name of the image in the book, when it is a file of the book.
+    pub fn href(&self) -> Option<&str> {
+        self.inner.href.as_deref()
+    }
+
+    /// Whether `other` is a handle of the same picture: the same file, or the
+    /// same pixels. [`id`](ImageHandle::id) is a fingerprint that two different
+    /// images can share, so a cache of pixels checks with this as well.
+    pub fn same_image(&self, other: &ImageHandle) -> bool {
+        if Arc::ptr_eq(&self.inner, &other.inner) {
+            return true;
+        }
+        match (&self.inner.data, &other.inner.data) {
+            // Comparing the pointers first: `==` of two `Arc<[u8]>` reads them.
+            (ImageData::Encoded(a), ImageData::Encoded(b)) => Arc::ptr_eq(a, b) || a == b,
+            (ImageData::Decoded(a), ImageData::Decoded(b)) => {
+                Arc::ptr_eq(a, b) || (a.width, a.height) == (b.width, b.height) && a.rgba == b.rgba
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether [`decode`](ImageHandle::decode) only hands out pixels that the
+    /// handle already holds. A backend that keeps decoded pixels has no need
+    /// to keep these.
+    pub fn holds_pixels(&self) -> bool {
+        matches!(self.inner.data, ImageData::Decoded(_))
+    }
+
+    /// The pixels, at the size of the image.
     ///
-    /// Fails with [`ErrorKind::Corrupt`](crate::ErrorKind::Corrupt),
+    /// A raster image of a book is decoded on every call and the result is not
+    /// kept here: keep it yourself if you draw it more than once, as the
+    /// renderer does. For the other images, cloning the result is cheap.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Corrupt`](crate::ErrorKind::Corrupt),
     /// [`LimitExceeded`](crate::ErrorKind::LimitExceeded) or
-    /// [`Unsupported`](crate::ErrorKind::Unsupported) when the image
-    /// cannot be decoded within the safety limits.
+    /// [`Unsupported`](crate::ErrorKind::Unsupported) when the image cannot be
+    /// decoded within the safety limits (the header can be sound and the rest
+    /// damaged), and [`ErrorKind::Panicked`](crate::ErrorKind::Panicked) when
+    /// the decoder panicked.
     pub fn decode(&self) -> crate::Result<Arc<DecodedImage>> {
-        Ok(Arc::clone(&self.inner.pixels))
+        match &self.inner.data {
+            ImageData::Decoded(pixels) => Ok(Arc::clone(pixels)),
+            ImageData::Encoded(bytes) => {
+                let pixels = std::panic::catch_unwind(|| crate::layout::decode_raster(bytes))
+                    .unwrap_or_else(|_| {
+                        Err(crate::Error::new(
+                            crate::ErrorKind::Panicked,
+                            "the image decoder panicked",
+                        ))
+                    })?;
+                // The page was laid out with the size in the header.
+                if (pixels.width, pixels.height) != (self.inner.width, self.inner.height) {
+                    return Err(crate::Error::new(
+                        crate::ErrorKind::Corrupt,
+                        "the image does not have the size its header gives",
+                    ));
+                }
+                Ok(pixels)
+            }
+        }
     }
 }
 
@@ -2287,7 +2394,7 @@ mod tests {
 
     fn image(x: f32, y: f32, z_index: i32, tag: u8) -> ImagePlacement {
         let pixels = Arc::new(DecodedImage::new(1, 1, vec![tag; 4]).expect("1x1"));
-        let handle = ImageHandle::from_decoded(ImageId::of_bytes(&[tag]), pixels);
+        let handle = ImageHandle::rasterized(ImageId::of_bytes(&[tag]), pixels, None);
         ImagePlacement {
             rect: Rect {
                 x,

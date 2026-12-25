@@ -847,6 +847,7 @@ impl BookSession {
             warnings: cut_warning(chapter_index, outcome.cut)
                 .into_iter()
                 .chain(resource)
+                .chain(image_warnings(chapter_index, &outcome.unreadable_images))
                 .collect(),
         })
     }
@@ -965,6 +966,7 @@ impl BookSession {
         if reads.broken {
             warnings.push(resource_warning(page.chapter_index));
         }
+        warnings.extend(image_warnings(page.chapter_index, &reads.unreadable_images));
         let texts: Vec<_> = spread
             .placements
             .iter()
@@ -1222,6 +1224,18 @@ fn chapter_out_of_range(chapter_index: usize, chapters: usize) -> Error {
         ErrorKind::InvalidInput,
         format!("chapter index {chapter_index} is out of range (the book has {chapters} chapters)"),
     )
+}
+
+/// 画像にできなかったものの知らせ。
+fn image_warnings(
+    chapter_index: usize,
+    names: &std::collections::BTreeSet<String>,
+) -> impl Iterator<Item = LayoutWarning> + '_ {
+    names.iter().map(move |name| LayoutWarning {
+        kind: LayoutWarningKind::ImageUnreadable,
+        chapter_index: Some(chapter_index),
+        message: format!("chapter {chapter_index}: {name} cannot be used as an image"),
+    })
 }
 
 /// 章が上限で途中までになったときの知らせ。
@@ -3862,7 +3876,7 @@ mod tests {
             ("anchor", "", ""),
         ];
         for (kind, body, css) in cases {
-            // SVG を描かない構成では、SVG の中の画像も読まない。
+            // SVG を読めないビルドでは、`<svg>` は画像にならず、壊れた所が無くても知らせる。
             if kind == "svg" && !cfg!(feature = "svg") {
                 continue;
             }

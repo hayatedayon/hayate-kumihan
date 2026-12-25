@@ -13,7 +13,7 @@ use crate::contents::spread_direction_for_book;
 use crate::display::{DisplayItem, ImageHandle, ImageMeta, ImagePlacement, Page, Rect};
 use crate::error::{Error, Result};
 use crate::html::{parse_chapter_without_relations, Inline};
-use crate::layout::decode_image;
+use crate::layout::image_handle;
 use crate::location::CharOffset;
 use crate::reading::SpreadDirection;
 
@@ -484,9 +484,12 @@ pub(crate) fn spread_page(
                 let decoded_image = decoded
                     .entry(image.href.as_str())
                     .or_insert_with(|| {
-                        reads
-                            .take(book.image_bytes(&image.href))
-                            .and_then(|bytes| decode_image(&bytes, None))
+                        let bytes = reads.take(book.image_bytes(&image.href))?;
+                        let handle = image_handle(bytes, Some(&image.href), None);
+                        if handle.is_none() {
+                            reads.unreadable_image(&image.href);
+                        }
+                        handle
                     })
                     .clone();
                 let Some(decoded_image) = decoded_image else {
@@ -876,25 +879,26 @@ mod tests {
     #[cfg(feature = "svg")]
     fn fixed_spread_pages_fail_when_the_decoded_images_reach_the_limit() {
         use crate::layout::TEST_DECODE_LIMITS;
-        // 4 ページ（見開き 2 つ）。画素は、1 つ目の見開きが PNG の 14,000 バイトと
-        // SVG の 56,000 バイト、2 つ目が PNG の 14,000 バイト（2 ページ目は画像なし）。
+        // 4 ページ（見開き 2 つ）。組むときに画素にするのは SVG だけで、1 つ目の見開きが
+        // 56,000 バイト、2 つ目が 14,000 バイト（2 ページ目は画像なし）。
         let mut book = fixed_book();
         book.fixed_layout_pages
-            .push(fixed_page(3, None, Some(("img/p3.png", 100, 140))));
+            .push(fixed_page(3, None, Some(("img/p3.svg", 100, 140))));
         book.insert_image(
-            "img/p3.png".to_string(),
-            png_bytes(50, 70, [40, 40, 200, 255]),
+            "img/p3.svg".to_string(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="70"><rect width="50" height="70"/></svg>"#
+                .to_vec(),
         );
-        // 1 つ目の見開き（70,000 バイト）が収まり、2 つ目の見開きで尽きる残り:
+        // 1 つ目の見開き（56,000 バイト）が収まり、2 つ目の見開きで尽きる残り:
         // 黙って空の見開きを返さず、`LimitExceeded` の `Err` にする。
-        TEST_DECODE_LIMITS.with(|c| c.set(Some((75_000, 1_000_000))));
+        TEST_DECODE_LIMITS.with(|c| c.set(Some((60_000, 1_000_000))));
         let tight = fixed_layout_spread_pages(&book, 800.0, 600.0, false);
         // 十分な残りなら、全部が描かれる。
         TEST_DECODE_LIMITS.with(|c| c.set(Some((1_000_000, 1_000_000))));
         let roomy = fixed_layout_spread_pages(&book, 800.0, 600.0, false);
         // 壊れた画像は上限のせいではないので、`Err` にならず、その側が空になる。
-        TEST_DECODE_LIMITS.with(|c| c.set(Some((75_000, 1_000_000))));
-        book.insert_image("img/p3.png".to_string(), b"not a png".to_vec());
+        TEST_DECODE_LIMITS.with(|c| c.set(Some((60_000, 1_000_000))));
+        book.insert_image("img/p3.svg".to_string(), b"not an image".to_vec());
         let broken = fixed_layout_spread_pages(&book, 800.0, 600.0, false);
         TEST_DECODE_LIMITS.with(|c| c.set(None));
         assert_eq!(

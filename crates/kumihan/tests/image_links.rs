@@ -6,8 +6,8 @@ mod common;
 use common::scaling::{self, Stopwatch};
 use common::{epub_bytes, png_gray1, xhtml, EpubItem};
 use hayate_kumihan::{
-    formats::Format, notes::footnote_for_href, Engine, LayoutSettings, LinkArea, OpenOptions, Page,
-    Rect,
+    formats::Format, notes::footnote_for_href, Engine, LayoutSettings, LayoutWarningKind, LinkArea,
+    OpenOptions, Page, Rect,
 };
 
 const FONT: &str = concat!(
@@ -71,7 +71,16 @@ fn lay_with(body: &str, vertical: bool, width: f32, height: f32) -> Vec<Page> {
         .unwrap();
     let mut session = engine.session(book).unwrap();
     let layout = session.layout(&settings).unwrap();
-    assert!(layout.warnings.is_empty(), "{:?}", layout.warnings);
+    // 読めない画像（broken.png）を置いた本文だけ、その知らせが付く。
+    assert!(
+        layout
+            .warnings
+            .iter()
+            .all(|w| w.kind == LayoutWarningKind::ImageUnreadable
+                && w.message.contains("broken.png")),
+        "{:?}",
+        layout.warnings
+    );
     layout.pages
 }
 
