@@ -11,7 +11,7 @@
 //! ([`crate::BookSession::layout_chapter`]).
 //!
 //! The boundaries also depend on the fonts, so the cache keeps the
-//! [`FontEnvironmentKey`] of the layout they came from, and
+//! [`LayoutEnvironmentKey`] of the layout they came from, and
 //! [`PaginationCache::matches`] is false once the fonts are not the same. The
 //! key tells different fonts apart; it does not protect against a cache file
 //! that was edited.
@@ -22,7 +22,7 @@
 
 use crate::book::Book;
 use crate::display::Page;
-use crate::fonts::FontEnvironmentKey;
+use crate::fonts::LayoutEnvironmentKey;
 use crate::location::{BookPosition, CharOffset, PageBounds};
 use crate::{Color, GenericFamily, Hyphenation, LayoutSettings, NonLinear, WritingMode};
 
@@ -44,7 +44,7 @@ use crate::{Color, GenericFamily, Hyphenation, LayoutSettings, NonLinear, Writin
 /// a font size of 21 and a margin of 45 (half of each length), so that a cache
 /// saved for the earlier default is not read and every cache is made again for
 /// the new one. To 9 when the cache began to keep the key of the fonts its pages
-/// were laid out with ([`FontEnvironmentKey`]), and a `fonts` line was added to
+/// were laid out with ([`LayoutEnvironmentKey`]), and a `fonts` line was added to
 /// the serialised form. To 10 when page boundaries moved:
 /// a font size the book writes in `px` or `pt` (and a line pitch, an indent or a
 /// letter space written the same way) follows the font size of the settings, the
@@ -147,7 +147,7 @@ pub struct CachedPage {
 }
 
 /// Page boundaries for one book, one set of settings and one font
-/// environment: the [`FontEnvironmentKey`] of the layout the pages came from.
+/// environment: the [`LayoutEnvironmentKey`] of the layout the pages came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PaginationCache {
@@ -158,9 +158,9 @@ pub struct PaginationCache {
     /// [`settings_cache_key`] of the settings the cache was made for.
     pub settings_cache_key: u64,
     /// The key of the fonts the pages were laid out with: the
-    /// [`Layout::font_environment_key`](crate::Layout::font_environment_key) of
+    /// [`Layout::layout_environment_key`](crate::Layout::layout_environment_key) of
     /// the layout they came from.
-    pub font_environment_key: FontEnvironmentKey,
+    pub layout_environment_key: LayoutEnvironmentKey,
     /// The page boundaries in reading order.
     pub pages: Vec<CachedPage>,
 }
@@ -398,7 +398,7 @@ impl PaginationCache {
     /// Capture page boundaries from a completed layout.
     ///
     /// `font_key` is the key the layout was made with, from
-    /// [`Layout::font_environment_key`](crate::Layout::font_environment_key)
+    /// [`Layout::layout_environment_key`](crate::Layout::layout_environment_key)
     /// (not the key of the session now: a font may have been added since, and
     /// the pages were not laid out with it). A reader that lays out one chapter
     /// at a time and drops the pages can join the chapters into one cache, as
@@ -415,15 +415,15 @@ impl PaginationCache {
     /// for chapter in 0..chapters {
     ///     let laid_out = session.layout_chapter(chapter, &settings)?;
     ///     // A font added in between makes the chapters different: start again.
-    ///     if key.is_some_and(|key| key != laid_out.font_environment_key()) {
+    ///     if key.is_some_and(|key| key != laid_out.layout_environment_key()) {
     ///         return Ok(());
     ///     }
-    ///     key = Some(laid_out.font_environment_key());
+    ///     key = Some(laid_out.layout_environment_key());
     ///     pages.extend(laid_out.pages);
     /// }
     /// if let Some(key) = key {
     ///     let cache = PaginationCache::from_pages(&book, &settings, key, &pages);
-    ///     assert!(cache.matches(&book, &settings, session.font_environment_key()));
+    ///     assert!(cache.matches(&book, &settings, session.layout_environment_key()));
     /// }
     /// # Ok(())
     /// # }
@@ -431,14 +431,14 @@ impl PaginationCache {
     pub fn from_pages(
         book: &Book,
         settings: &LayoutSettings,
-        font_key: FontEnvironmentKey,
+        font_key: LayoutEnvironmentKey,
         pages: &[Page],
     ) -> Self {
         Self {
             version: PAGINATION_CACHE_VERSION,
             book_cache_key: book_cache_key(book),
             settings_cache_key: settings_cache_key(settings),
-            font_environment_key: font_key,
+            layout_environment_key: font_key,
             pages: pages
                 .iter()
                 .take(MAX_CACHED_PAGES)
@@ -455,17 +455,17 @@ impl PaginationCache {
 
     /// True when this cache was made for exactly this book, these settings and
     /// these fonts: `font_key` is the key of the fonts now
-    /// ([`BookSession::font_environment_key`](crate::BookSession::font_environment_key)).
+    /// ([`BookSession::layout_environment_key`](crate::BookSession::layout_environment_key)).
     pub fn matches(
         &self,
         book: &Book,
         settings: &LayoutSettings,
-        font_key: FontEnvironmentKey,
+        font_key: LayoutEnvironmentKey,
     ) -> bool {
         self.version == PAGINATION_CACHE_VERSION
             && self.book_cache_key == book_cache_key(book)
             && self.settings_cache_key == settings_cache_key(settings)
-            && self.font_environment_key == font_key
+            && self.layout_environment_key == font_key
     }
 
     /// Whether the cache can be used for `book` under `settings` with the fonts
@@ -474,7 +474,7 @@ impl PaginationCache {
         &self,
         book: &Book,
         settings: &LayoutSettings,
-        font_key: FontEnvironmentKey,
+        font_key: LayoutEnvironmentKey,
     ) -> Result<(), CacheError> {
         if self.version != PAGINATION_CACHE_VERSION {
             return Err(CacheError::UnsupportedVersion(self.version));
@@ -506,7 +506,7 @@ impl PaginationCache {
             self.version,
             self.book_cache_key,
             self.settings_cache_key,
-            self.font_environment_key.0,
+            self.layout_environment_key.0,
             self.pages.len()
         ));
         for p in &self.pages {
@@ -545,7 +545,7 @@ impl PaginationCache {
         };
         let book_cache_key = parse_hex(lines.next(), "book ")?;
         let settings_cache_key = parse_hex(lines.next(), "settings ")?;
-        let font_environment_key = FontEnvironmentKey(parse_hex(lines.next(), "fonts ")?);
+        let layout_environment_key = LayoutEnvironmentKey(parse_hex(lines.next(), "fonts ")?);
         let count: usize = lines
             .next()
             .and_then(|l| l.strip_prefix("pages "))
@@ -586,7 +586,7 @@ impl PaginationCache {
             version,
             book_cache_key,
             settings_cache_key,
-            font_environment_key,
+            layout_environment_key,
             pages,
         })
     }
@@ -1008,7 +1008,7 @@ mod tests {
             background: None,
             lease: None,
         }];
-        let key = FontEnvironmentKey(0x0123_4567_89ab_cdef);
+        let key = LayoutEnvironmentKey(0x0123_4567_89ab_cdef);
         let cache = PaginationCache::from_pages(&book, &settings, key, &pages);
         let restored = PaginationCache::from_text(&cache.to_text()).unwrap();
         assert_eq!(restored, cache);
@@ -1052,7 +1052,7 @@ mod tests {
         assert_eq!(cache.version, 11);
         assert_eq!(cache.book_cache_key, 0xaa);
         assert_eq!(cache.settings_cache_key, 0xbb);
-        assert_eq!(cache.font_environment_key, FontEnvironmentKey(0xcc));
+        assert_eq!(cache.layout_environment_key, LayoutEnvironmentKey(0xcc));
         assert_eq!(cache.pages.len(), 2);
         assert_eq!(cache.to_text(), text);
     }

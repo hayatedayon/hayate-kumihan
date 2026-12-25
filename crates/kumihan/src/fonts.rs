@@ -30,10 +30,10 @@ use crate::display::GlyphPlacement;
 ///
 /// Page boundaries depend on the fonts: the same book under the same settings
 /// breaks at other places when a font is added, or when the machine has other
-/// fonts. [`Engine::font_environment_key`](crate::Engine::font_environment_key)
-/// and [`BookSession::font_environment_key`](crate::BookSession::font_environment_key)
-/// give the key of the fonts now, [`Layout::font_environment_key`](crate::Layout::font_environment_key)
-/// and [`PageLayout::font_environment_key`](crate::PageLayout::font_environment_key)
+/// fonts. [`Engine::layout_environment_key`](crate::Engine::layout_environment_key)
+/// and [`BookSession::layout_environment_key`](crate::BookSession::layout_environment_key)
+/// give the key of the fonts now, [`Layout::layout_environment_key`](crate::Layout::layout_environment_key)
+/// and [`PageLayout::layout_environment_key`](crate::PageLayout::layout_environment_key)
 /// the key they were laid out with, and
 /// [`PaginationCache`](crate::cache::PaginationCache) keeps it next to the book
 /// and the settings.
@@ -61,6 +61,13 @@ use crate::display::GlyphPlacement;
 /// rare case where that order decides which font stands in for another, one
 /// key can go with different page boundaries.
 ///
+/// Besides the fonts, the key covers the limits an
+/// [`EngineBuilder`](crate::EngineBuilder) lowered
+/// ([`max_display_items`](crate::EngineBuilder::max_display_items),
+/// [`max_pages`](crate::EngineBuilder::max_pages)), because they can change the
+/// pages: two engines with the same fonts and different limits give different
+/// keys.
+///
 /// The key does not look inside the fonts of the system, so a system font that
 /// is updated in place under the same name, weight, style, width and face
 /// number gives the same key. It is a
@@ -74,7 +81,7 @@ use crate::display::GlyphPlacement;
 /// of version 9 of the cache (a `fonts` line of 16 hexadecimal digits). A key
 /// saved by another version of the cache is not read.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct FontEnvironmentKey(pub(crate) u64);
+pub struct LayoutEnvironmentKey(pub(crate) u64);
 
 /// Identifies one font (one face of a font file) inside one [`Fonts`].
 ///
@@ -514,7 +521,7 @@ pub(crate) struct FontState {
     pub(crate) generation: u64,
     /// システムと利用者の字体の環境の鍵。システムの字体と利用者の字体が変わるときだけ作り直す
     /// （本の字体は鍵に入れないので、本の字体の出入りでは変わらない）。
-    pub(crate) environment_key: FontEnvironmentKey,
+    pub(crate) environment_key: LayoutEnvironmentKey,
     /// The scaling context of swash. A glyph is drawn without keeping the image in swash's own
     /// cache, which has no limit; what is kept is in `glyphs`.
     scale_context: ScaleContext,
@@ -1059,7 +1066,7 @@ fn system_faces_key(system: &FontSystem, user: &HashMap<FontKey, UserFont>, h: &
 fn environment_key_of(
     system: &FontSystem,
     user: &HashMap<FontKey, UserFont>,
-) -> FontEnvironmentKey {
+) -> LayoutEnvironmentKey {
     let mut h = KeyWriter::new();
     h.str("font-environment");
     // 代わりの字体の選び方が、漢字の字体の地域で変わる（ロケールの文字列でなく、そこから決めた地域）。
@@ -1091,7 +1098,7 @@ fn environment_key_of(
         h.u64(hash);
         h.usize(len);
     }
-    FontEnvironmentKey(h.finish())
+    LayoutEnvironmentKey(h.finish())
 }
 
 impl FontState {
@@ -1121,13 +1128,13 @@ impl Fonts {
 
     /// システムと利用者の字体の環境の鍵。`Fonts::lock` を持ったまま呼ばない（ここで同じ錠を取るので、
     /// 持ったまま呼ぶと固まる）。
-    pub(crate) fn environment_key(&self) -> FontEnvironmentKey {
+    pub(crate) fn environment_key(&self) -> LayoutEnvironmentKey {
         self.lock().environment_key
     }
 
     /// システムと利用者の字体に、本が借りている字体（`books`）を足した環境の鍵。本の字体が無ければ、
     /// システムと利用者の字体の鍵のまま。`Fonts::lock` を持ったまま呼ばない（`environment_key` と同じ）。
-    pub(crate) fn environment_key_with(&self, books: &[FontKey]) -> FontEnvironmentKey {
+    pub(crate) fn environment_key_with(&self, books: &[FontKey]) -> LayoutEnvironmentKey {
         let base = self.environment_key();
         if books.is_empty() {
             return base;
@@ -1143,7 +1150,7 @@ impl Fonts {
             h.u64(hash);
             h.usize(len);
         }
-        FontEnvironmentKey(h.finish())
+        LayoutEnvironmentKey(h.finish())
     }
 
     /// Take the lock. This is the only place that does, and it ignores
@@ -2829,7 +2836,7 @@ mod tests {
     /// 本文の明朝は字体の一覧にあるかで決まるので、明朝を後から入れた機械では字体の環境の鍵が変わり、
     /// 前に保存したページ割りは使われない。
     #[test]
-    fn installing_a_mincho_changes_the_font_environment_key() {
+    fn installing_a_mincho_changes_the_layout_environment_key() {
         let (mut system, _) = crate::test_faces::font_system("ja");
         crate::test_faces::remove_mincho(system.db_mut());
         let before = environment_key_of(&system, &HashMap::new());

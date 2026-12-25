@@ -49,6 +49,8 @@ mod han_punctuation_tests;
 mod han_weights_tests;
 // 組版（`push_word`）にはまだつないでいないので、テストと fuzz のほかでは呼ぶ所が無い。つないだら
 // この指定は満たされなくなり、警告で知らせる。
+#[cfg(test)]
+mod ceilings_tests;
 mod east_asian_width;
 #[cfg_attr(
     not(any(test, fuzzing)),
@@ -3842,6 +3844,49 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// [`EngineBuilder`](crate::EngineBuilder) が下げられる、組むときの上限。固定の値より大きくはならない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Ceilings {
+    pub(crate) items: usize,
+    pub(crate) pages: usize,
+}
+
+impl Default for Ceilings {
+    fn default() -> Self {
+        Self {
+            items: MAX_DISPLAY_ITEMS,
+            pages: MAX_PAGES,
+        }
+    }
+}
+
+impl Ceilings {
+    /// 表示項目の数の上限を `items` に下げる。0 は 1 にする。
+    pub(crate) fn with_items(mut self, items: usize) -> Self {
+        self.items = items.clamp(1, MAX_DISPLAY_ITEMS);
+        self
+    }
+
+    pub(crate) fn with_pages(mut self, pages: usize) -> Self {
+        self.pages = pages.clamp(1, MAX_PAGES);
+        self
+    }
+
+    /// 上限に届くと組むページが変わるので、下げたときは字体の環境の鍵に混ぜる。下げていなければ
+    /// 鍵は変えない。
+    pub(crate) fn keyed(self, key: crate::LayoutEnvironmentKey) -> crate::LayoutEnvironmentKey {
+        if self == Self::default() {
+            return key;
+        }
+        let mut h = crate::cache::KeyWriter::new();
+        h.str("layout-ceilings");
+        h.u64(key.0);
+        h.u64(self.items as u64);
+        h.u64(self.pages as u64);
+        crate::LayoutEnvironmentKey(h.finish())
+    }
+}
+
 /// 組版の呼び出し 1 回に 1 つ作り、全部の章と、並列に組む全部のスレッドで同じものを参照する。
 /// 章ごとに変わる値は、ここでなく [`RunState`] に置く。
 #[derive(Debug)]
@@ -3891,6 +3936,13 @@ impl RunShared {
             #[cfg(test)]
             limits: RunLimits::from_test_overrides(),
         }
+    }
+
+    /// エンジンが下げた上限を掛ける。
+    pub(crate) fn with_ceilings(mut self, ceilings: Ceilings) -> Self {
+        self.limits.items = self.limits.items.min(ceilings.items);
+        self.limits.pages = self.limits.pages.min(ceilings.pages);
+        self
     }
 
     /// 字の大きさの上限を、組むページでなく `cap` にする。
@@ -8433,6 +8485,41 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, left: f32, pitch: f32, max
     links.flush(page);
 }
 
+/// `pages` を、ページ数と表示項目の数の上限に収める。超える分はページごと捨てる。1 ページ目だけで
+/// 項目の上限を超えるときは、そのページの項目を上限まで残す。
+fn keep_within_ceilings(
+    pages: &mut Vec<Page>,
+    page_ceiling: usize,
+    item_ceiling: usize,
+    state: &RunState,
+) {
+    if pages.len() > page_ceiling {
+        pages.truncate(page_ceiling);
+        state.note_cut(LayoutCeiling::Pages(page_ceiling));
+    }
+    let mut total = 0usize;
+    let keep = pages
+        .iter()
+        .take_while(|page| {
+            total = total.saturating_add(page.items.len());
+            total <= item_ceiling
+        })
+        .count();
+    if keep < pages.len() {
+        state.note_cut(LayoutCeiling::DisplayItems(item_ceiling));
+        pages.truncate(keep.max(1));
+        if keep == 0 {
+            pages[0].items.truncate(item_ceiling);
+            // 落とした字のリンクは、矩形を残さない。
+            let end = item_number(item_ceiling);
+            pages[0].links.retain_mut(|link| {
+                link.glyphs.end = link.glyphs.end.min(end);
+                link.glyphs.start < end
+            });
+        }
+    }
+}
+
 fn push_page(pages: &mut Vec<Page>, page: &mut Page, cursor: &mut f32, settings: &LayoutSettings) {
     if !page.items.is_empty() {
         pages.push(std::mem::replace(
@@ -10489,12 +10576,6 @@ fn layout_chapters_inner(
             lines_per_page = (cross / pitch).floor().max(1.0) as usize;
         }};
     }
-    macro_rules! new_page {
-        () => {{
-            push_page(&mut pages, &mut page, &mut cursor, settings);
-            fit_page!();
-        }};
-    }
     fit_page!();
 
     // Active floats: each covers a range of line numbers on the
@@ -10532,7 +10613,27 @@ fn layout_chapters_inner(
     let mut released_segments = 0usize;
     // この添字より前の区間は、位置指定があっても流れの中に置く。
     let mut flowing_until = 0usize;
-    while seg_idx < segments.len() && pages.len() < page_ceiling {
+    'segments: while seg_idx < segments.len() && pages.len() < page_ceiling {
+        // 改ページ。1 つの区間が何ページにもなるので、上限はここでも見て、届いたら残りを組まない。
+        macro_rules! new_page {
+            () => {{
+                push_page(&mut pages, &mut page, &mut cursor, settings);
+                while counted_pages < pages.len() {
+                    finished_items += pages[counted_pages].items.len();
+                    counted_pages += 1;
+                }
+                if pages.len() >= page_ceiling {
+                    run.state.note_cut(LayoutCeiling::Pages(page_ceiling));
+                    break 'segments;
+                }
+                if finished_items >= item_ceiling {
+                    run.state
+                        .note_cut(LayoutCeiling::DisplayItems(item_ceiling));
+                    break 'segments;
+                }
+                fit_page!();
+            }};
+        }
         if run.shared.cancelled() {
             break;
         }
@@ -12337,6 +12438,11 @@ fn layout_chapters_inner(
         pages.pop();
         blank_pages.pop();
     }
+    // 表や位置指定の中の改ページと、最後のページの分も、上限を超えないようにする。
+    keep_within_ceilings(&mut pages, page_ceiling, item_ceiling, run.state);
+    for (at, _) in &mut page_names {
+        *at = (*at).min(pages.len());
+    }
 
     // Page char ranges from glyph offsets. A page with no text gets an empty
     // range: at its first block image when it has one, else where the
@@ -12414,6 +12520,9 @@ fn layout_chapters_inner(
         if !boxes.is_empty() {
             let pages_len_hint = pages.len() as i64;
             let body_run = RunStyle::from_computed(&body_style, settings, font_aliases);
+            // 欄外の字も表示項目の上限に入る。入りきらない欄は、丸ごと置かない。
+            let mut room = item_ceiling
+                .saturating_sub(pages.iter().map(|page| page.items.len()).sum::<usize>());
             for (page_no, page) in pages.iter_mut().enumerate() {
                 for (name, content) in &boxes {
                     let mut counters: HashMap<String, Vec<i64>> = HashMap::new();
@@ -12425,6 +12534,12 @@ fn layout_chapters_inner(
                     }
                     let size = settings.font_size * 0.7;
                     let glyphs = shaper.shape(&text, size, false, &body_run, 0);
+                    let Some(rest) = room.checked_sub(glyphs.len()) else {
+                        run.state
+                            .note_cut(LayoutCeiling::DisplayItems(item_ceiling));
+                        continue;
+                    };
+                    room = rest;
                     let width: f32 = glyphs.iter().map(|g| g.advance).sum();
                     let geo = own_frames[page_no];
                     let x = if name.contains("left") {

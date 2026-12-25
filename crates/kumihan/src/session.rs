@@ -12,7 +12,7 @@ use crate::control::{CancelToken, LayoutControl};
 use crate::css::StyleSheet;
 use crate::display::Page;
 use crate::fixed_layout::{spread_page, FixedPagePlacement, FixedSpread};
-use crate::fonts::{font_key, BookFont, FontEnvironmentKey, FontKey, FontLease, WorkerPool};
+use crate::fonts::{font_key, BookFont, FontKey, FontLease, LayoutEnvironmentKey, WorkerPool};
 use crate::{
     book, decode_woff, decode_woff2, layout, merge_scroll_pages, Book, Chapter, Engine, Error,
     ErrorKind, FontAlias, Fonts, LayoutSettings, LayoutWarning, LayoutWarningKind, Limit, Result,
@@ -34,13 +34,13 @@ pub struct Layout {
     /// a safety limit, a chapter that could not be typeset). Only this call's:
     /// laying out the same chapter again gives the same warnings again.
     pub warnings: Vec<LayoutWarning>,
-    /// The key of the fonts this call laid out with. See [`Layout::font_environment_key`].
-    font_environment_key: FontEnvironmentKey,
+    /// The key of the fonts and limits this call laid out with. See [`Layout::layout_environment_key`].
+    layout_environment_key: LayoutEnvironmentKey,
 }
 
 impl Layout {
-    /// The key of the fonts this layout was made with: the key
-    /// [`BookSession::font_environment_key`] had during the whole call. Give it to
+    /// The key of the fonts and limits this layout was made with: the key
+    /// [`BookSession::layout_environment_key`] had during the whole call. Give it to
     /// [`PaginationCache::from_pages`](crate::cache::PaginationCache::from_pages)
     /// with the pages: the cache then says it was made for these fonts even if a
     /// font was added after the layout, and a cache made for a chapter at a time
@@ -49,8 +49,8 @@ impl Layout {
     /// If a font was added while the call was running, the pages may be a mix of
     /// the fonts before and after, so the key is a value no set of fonts has: a
     /// cache made with it matches no later key, and the layout must be made again.
-    pub fn font_environment_key(&self) -> FontEnvironmentKey {
-        self.font_environment_key
+    pub fn layout_environment_key(&self) -> LayoutEnvironmentKey {
+        self.layout_environment_key
     }
 }
 
@@ -63,14 +63,14 @@ pub struct PageLayout {
     pub page: Page,
     /// What this call could not lay out completely. See [`Layout::warnings`].
     pub warnings: Vec<LayoutWarning>,
-    /// The key of the fonts this call laid out with. See [`PageLayout::font_environment_key`].
-    font_environment_key: FontEnvironmentKey,
+    /// The key of the fonts and limits this call laid out with. See [`PageLayout::layout_environment_key`].
+    layout_environment_key: LayoutEnvironmentKey,
 }
 
 impl PageLayout {
-    /// The key of the fonts this page was laid out with. See [`Layout::font_environment_key`].
-    pub fn font_environment_key(&self) -> FontEnvironmentKey {
-        self.font_environment_key
+    /// The key of the fonts and limits this page was laid out with. See [`Layout::layout_environment_key`].
+    pub fn layout_environment_key(&self) -> LayoutEnvironmentKey {
+        self.layout_environment_key
     }
 }
 
@@ -78,7 +78,7 @@ impl PageLayout {
 /// those of `after`. When they differ, some pages may have been laid out with
 /// the old fonts and some with the new, so no key of a real set of fonts is
 /// right: the result is a value that no later key equals.
-fn settled_key(before: FontEnvironmentKey, after: FontEnvironmentKey) -> FontEnvironmentKey {
+fn settled_key(before: LayoutEnvironmentKey, after: LayoutEnvironmentKey) -> LayoutEnvironmentKey {
     if before == after {
         return before;
     }
@@ -86,7 +86,7 @@ fn settled_key(before: FontEnvironmentKey, after: FontEnvironmentKey) -> FontEnv
     h.str("font-environment-changed-during-layout");
     h.u64(before.0);
     h.u64(after.0);
-    FontEnvironmentKey(h.finish())
+    LayoutEnvironmentKey(h.finish())
 }
 
 /// The pages of a layout before the key and the borrowed fonts are put on them.
@@ -126,6 +126,8 @@ pub struct BookSession {
     lease: Arc<FontLease>,
     /// Upper bound on layout worker threads; `0` is automatic.
     max_layout_threads: usize,
+    /// エンジンが下げた、組むときの上限。
+    ceilings: layout::Ceilings,
     /// 本の字体に、中身が原因で読めない物があった。結果のたびに知らせる。
     broken_font: bool,
 }
@@ -210,6 +212,7 @@ impl Engine {
                 aliases,
                 Arc::new(lease),
                 self.max_layout_threads,
+                self.ceilings,
                 broken_font,
             ))
         })
@@ -223,6 +226,7 @@ impl BookSession {
         font_aliases: Vec<FontAlias>,
         lease: Arc<FontLease>,
         max_layout_threads: usize,
+        ceilings: layout::Ceilings,
         broken_font: bool,
     ) -> Self {
         Self {
@@ -232,6 +236,7 @@ impl BookSession {
             font_aliases,
             lease,
             max_layout_threads,
+            ceilings,
             mostly_cjk: std::sync::OnceLock::new(),
         }
     }
@@ -252,14 +257,14 @@ impl BookSession {
         &self.book
     }
 
-    /// The key of the fonts this book is laid out with now: the fonts of the
+    /// The key of the fonts and limits this book is laid out with now: the fonts of the
     /// system, the fonts added with
     /// [`Engine::load_user_font_bytes`](crate::Engine::load_user_font_bytes) and
     /// the fonts this book embeds. Opening or closing other books does not change
-    /// it. See [`FontEnvironmentKey`].
-    pub fn font_environment_key(&self) -> FontEnvironmentKey {
+    /// it. See [`LayoutEnvironmentKey`].
+    pub fn layout_environment_key(&self) -> LayoutEnvironmentKey {
         let books = self.lease.keys();
-        self.fonts.environment_key_with(books)
+        self.ceilings.keyed(self.fonts.environment_key_with(books))
     }
 
     /// The fonts the pages of this session refer to. A renderer can also take
@@ -270,7 +275,7 @@ impl BookSession {
     }
 
     /// Give the pages of a result the fonts of this book to keep.
-    fn lent(&self, laid_out: Laid, key: FontEnvironmentKey) -> Layout {
+    fn lent(&self, laid_out: Laid, key: LayoutEnvironmentKey) -> Layout {
         let mut pages = laid_out.pages;
         for page in &mut pages {
             page.lease = Some(Arc::clone(&self.lease));
@@ -280,11 +285,11 @@ impl BookSession {
         Layout {
             pages,
             warnings,
-            font_environment_key: key,
+            layout_environment_key: key,
         }
     }
 
-    fn lent_page(&self, laid_out: LaidPage, key: FontEnvironmentKey) -> PageLayout {
+    fn lent_page(&self, laid_out: LaidPage, key: LayoutEnvironmentKey) -> PageLayout {
         let mut page = laid_out.page;
         page.lease = Some(Arc::clone(&self.lease));
         let mut warnings = laid_out.warnings;
@@ -292,7 +297,7 @@ impl BookSession {
         PageLayout {
             page,
             warnings,
-            font_environment_key: key,
+            layout_environment_key: key,
         }
     }
 
@@ -317,16 +322,16 @@ impl BookSession {
     ///
     /// The result comes with the key of the fonts. The key is taken before the
     /// call and again after it; if they differ (a font was added while it ran),
-    /// the key is one no set of fonts has (see [`Layout::font_environment_key`]).
+    /// the key is one no set of fonts has (see [`Layout::layout_environment_key`]).
     fn catch_panic<T>(
         &mut self,
         site: &'static str,
         f: impl FnOnce(&mut Self) -> Result<T>,
-    ) -> Result<(FontEnvironmentKey, T)> {
+    ) -> Result<(LayoutEnvironmentKey, T)> {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let before = self.font_environment_key();
+            let before = self.layout_environment_key();
             f(self).map(|value| {
-                let after = self.font_environment_key();
+                let after = self.layout_environment_key();
                 (settled_key(before, after), value)
             })
         }));
@@ -405,7 +410,7 @@ impl BookSession {
             .filter(|chapter| settings.non_linear.includes_linear(chapter.linear()))
             .map(|chapter| chapter.index())
             .collect();
-        let shared = &layout::RunShared::for_call(control.token());
+        let shared = &layout::RunShared::for_call(control.token()).with_ceilings(self.ceilings);
         // 本全体で、復号する画像の合計に上限を置く（並列に組む各スレッドも同じ残りを使う）。
         let shared_budget = layout::new_shared_decode_budget();
         let threads = layout_thread_count(self.max_layout_threads, linear.len());
@@ -726,7 +731,8 @@ impl BookSession {
     ) -> Result<Layout> {
         self.catch_panic(stringify!(layout_chapter), |session| {
             let settings = settings.checked()?;
-            let shared = &layout::RunShared::for_call(control.token());
+            let shared =
+                &layout::RunShared::for_call(control.token()).with_ceilings(session.ceilings);
             let laid_out = session.layout_chapter_unguarded(chapter_index, &settings, shared)?;
             control.report(1, 1, chapter_index);
             control.check()?;
@@ -1013,6 +1019,7 @@ impl BookSession {
             // 公開の `layout_chapter` を呼ぶと、本の字体の知らせがページごとに重なる。
             // 余白の指定が無い辺の余白も、指定のある辺と同じ割合で広げる。
             let shared = &layout::RunShared::for_call(control.token())
+                .with_ceilings(self.ceilings)
                 .on_paper()
                 .with_default_margin(crate::DEFAULT_MARGIN * margin_scale);
             let chapter =
@@ -1171,7 +1178,7 @@ impl BookSession {
         mode: ScrollMode,
         cancel: Option<&CancelToken>,
     ) -> Result<LaidPage> {
-        let shared = &layout::RunShared::for_call(cancel);
+        let shared = &layout::RunShared::for_call(cancel).with_ceilings(self.ceilings);
         let vertical = match settings.writing_mode {
             Some(WritingMode::Vertical) => true,
             Some(WritingMode::Horizontal) => false,
@@ -1180,6 +1187,7 @@ impl BookSession {
         let (screen, sheet) = layout::screen_geometry(&self.book, settings, vertical, shared);
         if mode == ScrollMode::Stacked {
             let shared = &layout::RunShared::for_call(cancel)
+                .with_ceilings(self.ceilings)
                 .with_stylesheet(sheet)
                 .continuous();
             let chapter = self.layout_chapter_unguarded(chapter_index, settings, shared)?;
@@ -1206,6 +1214,7 @@ impl BookSession {
         }
         // 本の CSS が指定できる字の大きさは、帯でなく元のページで決める。
         let shared = &layout::RunShared::for_call(cancel)
+            .with_ceilings(self.ceilings)
             .with_font_size_cap(settings.page_width.max(settings.page_height))
             .with_geometry(screen)
             .with_stylesheet(sheet);
@@ -3233,30 +3242,30 @@ mod tests {
     fn the_same_fonts_give_the_same_key() {
         let a = Engine::builder().system_fonts(false).build();
         let b = Engine::builder().system_fonts(false).build();
-        assert_eq!(a.font_environment_key(), b.font_environment_key());
+        assert_eq!(a.layout_environment_key(), b.layout_environment_key());
         let a = Engine::new();
         let b = Engine::new();
-        assert_eq!(a.font_environment_key(), b.font_environment_key());
-        assert_eq!(a.font_environment_key(), a.font_environment_key());
+        assert_eq!(a.layout_environment_key(), b.layout_environment_key());
+        assert_eq!(a.layout_environment_key(), a.layout_environment_key());
     }
 
     #[test]
     fn a_user_font_changes_the_key_and_the_same_font_again_does_not() {
         let mut engine = Engine::builder().system_fonts(false).build();
-        let empty = engine.font_environment_key();
+        let empty = engine.layout_environment_key();
         engine
             .load_user_font_bytes(&font_with_widths("HayateSwapFont_", 100))
             .unwrap();
-        let one = engine.font_environment_key();
+        let one = engine.layout_environment_key();
         assert_ne!(one, empty);
         engine
             .load_user_font_bytes(&font_with_widths("HayateSwapFont_", 100))
             .unwrap();
-        assert_eq!(engine.font_environment_key(), one);
+        assert_eq!(engine.layout_environment_key(), one);
         engine
             .load_user_font_bytes(&font_with_widths("HayateOtherFnt_", 100))
             .unwrap();
-        assert_ne!(engine.font_environment_key(), one);
+        assert_ne!(engine.layout_environment_key(), one);
     }
 
     /// 長さが同じで中身が違う字体は、別の鍵になる（家族名も同じにしてある）。
@@ -3267,12 +3276,12 @@ mod tests {
         assert_eq!(narrow.len(), wide.len());
         assert_ne!(narrow, wide);
         assert_ne!(
-            engine_with_font(&narrow).font_environment_key(),
-            engine_with_font(&wide).font_environment_key()
+            engine_with_font(&narrow).layout_environment_key(),
+            engine_with_font(&wide).layout_environment_key()
         );
         assert_eq!(
-            engine_with_font(&narrow).font_environment_key(),
-            engine_with_font(&narrow).font_environment_key()
+            engine_with_font(&narrow).layout_environment_key(),
+            engine_with_font(&narrow).layout_environment_key()
         );
     }
 
@@ -3286,7 +3295,7 @@ mod tests {
             let mut engine = Engine::builder().system_fonts(false).build();
             engine.load_user_font_bytes(order[0]).unwrap();
             engine.load_user_font_bytes(order[1]).unwrap();
-            engine.font_environment_key()
+            engine.layout_environment_key()
         };
         assert_eq!(keyed([&a, &b]), keyed([&a, &b]));
         assert_eq!(keyed([&b, &a]), keyed([&b, &a]));
@@ -3297,24 +3306,27 @@ mod tests {
     #[test]
     fn a_change_in_the_fonts_of_the_system_changes_the_key() {
         let engine = Engine::builder().system_fonts(false).build();
-        let before = engine.font_environment_key();
+        let before = engine.layout_environment_key();
         let regular = add_system_face(&engine, static_font("HayateWeightFnt", 400));
-        let with_regular = engine.font_environment_key();
+        let with_regular = engine.layout_environment_key();
         assert_ne!(with_regular, before);
         let bold = add_system_face(&engine, static_font("HayateWeightFnt", 700));
-        let with_both = engine.font_environment_key();
+        let with_both = engine.layout_environment_key();
         assert_ne!(with_both, with_regular);
         remove_system_faces(&engine, &bold);
-        assert_eq!(engine.font_environment_key(), with_regular);
+        assert_eq!(engine.layout_environment_key(), with_regular);
         // 同じ名前で太さだけが違う面は、別の鍵。
         remove_system_faces(&engine, &regular);
-        assert_eq!(engine.font_environment_key(), before);
+        assert_eq!(engine.layout_environment_key(), before);
         add_system_face(&engine, static_font("HayateWeightFnt", 700));
-        assert_ne!(engine.font_environment_key(), with_regular);
+        assert_ne!(engine.layout_environment_key(), with_regular);
         // 同じ面を足しても、並べ替えても同じ鍵になる（面の番号ではなく、面の情報から作る）。
         let other = Engine::builder().system_fonts(false).build();
         add_system_face(&other, static_font("HayateWeightFnt", 700));
-        assert_eq!(other.font_environment_key(), engine.font_environment_key());
+        assert_eq!(
+            other.layout_environment_key(),
+            engine.layout_environment_key()
+        );
     }
 
     /// 家族名の地域（ロケール）が違うと、代わりの字体の選び方が変わるので、鍵も変わる。
@@ -3356,46 +3368,49 @@ mod tests {
     #[test]
     fn the_key_of_the_engine_comes_back_after_a_book_is_closed() {
         let engine = Engine::new();
-        let before = engine.font_environment_key();
+        let before = engine.layout_environment_key();
         let book = book_with_font("Emb", font_with_widths("HayateSwapFont_", 100), "abc");
         let mut session = engine.session(book).unwrap();
         assert_eq!(book_font_count(&engine), 1);
-        assert_eq!(engine.font_environment_key(), before);
+        assert_eq!(engine.layout_environment_key(), before);
         let laid_out = session.layout(&settings()).unwrap();
-        assert_eq!(engine.font_environment_key(), before);
+        assert_eq!(engine.layout_environment_key(), before);
         drop(session);
-        assert_eq!(engine.font_environment_key(), before);
+        assert_eq!(engine.layout_environment_key(), before);
         assert_eq!(book_font_count(&engine), 1, "the pages still hold it");
         drop(laid_out);
         assert_eq!(book_font_count(&engine), 0);
-        assert_eq!(engine.font_environment_key(), before);
+        assert_eq!(engine.layout_environment_key(), before);
         // 世代の番号は鍵と別で、字体を足す・外すだけでは鍵は変わらない。
-        assert_eq!(Engine::new().font_environment_key(), before);
+        assert_eq!(Engine::new().layout_environment_key(), before);
     }
 
     #[test]
     fn the_key_of_a_session_adds_the_fonts_of_its_own_book() {
         let engine = Engine::builder().system_fonts(false).build();
         let plain = engine.session(Book::default()).unwrap();
-        assert_eq!(plain.font_environment_key(), engine.font_environment_key());
+        assert_eq!(
+            plain.layout_environment_key(),
+            engine.layout_environment_key()
+        );
 
         let narrow = book_with_font("Emb", font_with_widths("HayateSwapFont_", 80), "abc");
         let wide = book_with_font("Emb", font_with_widths("HayateSwapFont_", 120), "abc");
         let a = engine.session(narrow.clone()).unwrap();
         let b = engine.session(wide).unwrap();
-        assert_ne!(a.font_environment_key(), engine.font_environment_key());
-        assert_ne!(a.font_environment_key(), b.font_environment_key());
+        assert_ne!(a.layout_environment_key(), engine.layout_environment_key());
+        assert_ne!(a.layout_environment_key(), b.layout_environment_key());
 
         // 同じ字体の本は、別の session でも、別の `Engine` でも同じ鍵。
         let again = engine.session(narrow.clone()).unwrap();
-        assert_eq!(again.font_environment_key(), a.font_environment_key());
+        assert_eq!(again.layout_environment_key(), a.layout_environment_key());
         let elsewhere = Engine::builder().system_fonts(false).build();
         assert_eq!(
             elsewhere
                 .session(narrow.clone())
                 .unwrap()
-                .font_environment_key(),
-            a.font_environment_key()
+                .layout_environment_key(),
+            a.layout_environment_key()
         );
     }
 
@@ -3405,8 +3420,8 @@ mod tests {
         let engine = Engine::builder().system_fonts(false).build();
         let book = book_with_font("Emb", font_with_widths("HayateSwapFont_", 100), "abc");
         let session = engine.session(book).unwrap();
-        let key = session.font_environment_key();
-        let engine_key = engine.font_environment_key();
+        let key = session.layout_environment_key();
+        let engine_key = engine.layout_environment_key();
         for percent in [80, 90, 110] {
             let other = engine
                 .session(book_with_font(
@@ -3415,10 +3430,10 @@ mod tests {
                     "abc",
                 ))
                 .unwrap();
-            assert_eq!(session.font_environment_key(), key);
-            assert_eq!(engine.font_environment_key(), engine_key);
+            assert_eq!(session.layout_environment_key(), key);
+            assert_eq!(engine.layout_environment_key(), engine_key);
             drop(other);
-            assert_eq!(session.font_environment_key(), key);
+            assert_eq!(session.layout_environment_key(), key);
         }
         assert_eq!(book_font_count(&engine), 1);
     }
@@ -3429,28 +3444,28 @@ mod tests {
         let mut engine = Engine::new();
         let book = book_with_font("Emb", font_with_widths("HayateSwapFont_", 100), "abc");
         let mut session = engine.session(book).unwrap();
-        let before = session.font_environment_key();
+        let before = session.layout_environment_key();
         let whole = session.layout(&settings()).unwrap();
         let chapter = session.layout_chapter(0, &settings()).unwrap();
         let scroll = session
             .layout_chapter_scroll(0, &settings(), ScrollMode::Flow)
             .unwrap();
         for key in [
-            whole.font_environment_key(),
-            chapter.font_environment_key(),
-            scroll.font_environment_key(),
+            whole.layout_environment_key(),
+            chapter.layout_environment_key(),
+            scroll.layout_environment_key(),
         ] {
             assert_eq!(key, before);
         }
         engine
             .load_user_font_bytes(&font_with_widths("HayateOtherFnt_", 100))
             .unwrap();
-        let after = session.font_environment_key();
+        let after = session.layout_environment_key();
         assert_ne!(after, before);
-        assert_eq!(whole.font_environment_key(), before);
-        assert_eq!(scroll.font_environment_key(), before);
+        assert_eq!(whole.layout_environment_key(), before);
+        assert_eq!(scroll.layout_environment_key(), before);
         let again = session.layout_chapter(0, &settings()).unwrap();
-        assert_eq!(again.font_environment_key(), after);
+        assert_eq!(again.layout_environment_key(), after);
     }
 
     /// 総称（serif など）の行き先を、直接変える（鍵を作り直す）。
@@ -3485,7 +3500,7 @@ mod tests {
                 "FixedFantasy",
             ],
         );
-        assert_eq!(engine.font_environment_key().0, FIXED_KEY);
+        assert_eq!(engine.layout_environment_key().0, FIXED_KEY);
     }
 
     /// 面が同じで、総称の行き先だけが違う `Engine` は、別の鍵になる。5 つのどれでも。
@@ -3495,7 +3510,7 @@ mod tests {
         let key = |names: [&str; 5]| {
             let engine = Engine::builder().system_fonts(false).build();
             set_generic_families(&engine, names);
-            engine.font_environment_key()
+            engine.layout_environment_key()
         };
         assert_eq!(key(same), key(same));
         for i in 0..5 {
@@ -3511,7 +3526,7 @@ mod tests {
         let key = |font: Vec<u8>| {
             let engine = Engine::builder().system_fonts(false).build();
             add_system_face(&engine, font);
-            engine.font_environment_key()
+            engine.layout_environment_key()
         };
         let plain = static_font("HayateWeightFnt", 400);
         assert_eq!(key(plain.clone()), key(plain.clone()));
@@ -3552,9 +3567,9 @@ mod tests {
     }
 
     fn assert_mixed_key(
-        key: FontEnvironmentKey,
-        before: FontEnvironmentKey,
-        after: FontEnvironmentKey,
+        key: LayoutEnvironmentKey,
+        before: LayoutEnvironmentKey,
+        after: LayoutEnvironmentKey,
     ) {
         assert_ne!(before, after);
         assert_ne!(key, before);
@@ -3571,26 +3586,26 @@ mod tests {
             "abc",
         ));
         let mut session = engine.session(book.clone()).unwrap();
-        let before = session.font_environment_key();
+        let before = session.layout_environment_key();
         // 何も足さなければ、組み始めの鍵のまま。
         let quiet = session.layout(&settings()).unwrap();
-        assert_eq!(quiet.font_environment_key(), before);
+        assert_eq!(quiet.layout_environment_key(), before);
         font_added_while_laying_out(&engine, "session_layout");
         let mixed = session.layout(&settings()).unwrap();
-        let after = session.font_environment_key();
-        assert_mixed_key(mixed.font_environment_key(), before, after);
+        let after = session.layout_environment_key();
+        assert_mixed_key(mixed.layout_environment_key(), before, after);
         // この鍵で作った記録は、足す前の鍵にも足したあとの鍵にも合わない。
         let cache = crate::cache::PaginationCache::from_pages(
             &book,
             &settings(),
-            mixed.font_environment_key(),
+            mixed.layout_environment_key(),
             &mixed.pages,
         );
         assert!(!cache.matches(&book, &settings(), before));
         assert!(!cache.matches(&book, &settings(), after));
         // 組み直せば、足したあとの鍵になる。
         let again = session.layout(&settings()).unwrap();
-        assert_eq!(again.font_environment_key(), after);
+        assert_eq!(again.layout_environment_key(), after);
     }
 
     #[test]
@@ -3606,11 +3621,11 @@ mod tests {
                 font_with_widths("HayateSwapFont_", 120),
             ))
             .unwrap();
-        let before = session.font_environment_key();
+        let before = session.layout_environment_key();
         font_added_while_laying_out(&engine, "session_workers");
         let mixed = session.layout(&settings()).unwrap();
-        let after = session.font_environment_key();
-        assert_mixed_key(mixed.font_environment_key(), before, after);
+        let after = session.layout_environment_key();
+        assert_mixed_key(mixed.layout_environment_key(), before, after);
     }
 
     #[test]
@@ -3623,7 +3638,7 @@ mod tests {
                 "abc",
             ))
             .unwrap();
-        let before = session.font_environment_key();
+        let before = session.layout_environment_key();
         font_added_while_laying_out(&engine, "session_layout");
         // 章ごとの入口は `session_layout` の引っかけを通らないので、守りの入口に直接つなぐ。
         let result = session.catch_panic("probe", |session| {
@@ -3632,7 +3647,7 @@ mod tests {
             session.layout_chapter_unguarded(0, &settings(), shared)
         });
         let (key, _) = result.unwrap();
-        assert_mixed_key(key, before, session.font_environment_key());
+        assert_mixed_key(key, before, session.layout_environment_key());
     }
 
     /// 組んだあとで字体を足しても、`from_pages` に組んだときの鍵を渡せば、足したあとの鍵では合わない
@@ -3647,14 +3662,14 @@ mod tests {
         let cache = PaginationCache::from_pages(
             &book,
             &settings(),
-            laid_out.font_environment_key(),
+            laid_out.layout_environment_key(),
             &laid_out.pages,
         );
-        assert!(cache.matches(&book, &settings(), session.font_environment_key()));
+        assert!(cache.matches(&book, &settings(), session.layout_environment_key()));
         engine
             .load_user_font_bytes(&font_with_widths("HayateSwapFont_", 100))
             .unwrap();
-        let after = session.font_environment_key();
+        let after = session.layout_environment_key();
         assert!(!cache.matches(&book, &settings(), after));
         assert_eq!(
             cache.check(&book, &settings(), after),
@@ -3678,18 +3693,18 @@ mod tests {
         let from_whole = PaginationCache::from_pages(
             &book,
             &settings(),
-            whole.font_environment_key(),
+            whole.layout_environment_key(),
             &whole.pages,
         );
         let mut pages = Vec::new();
         let mut keys = Vec::new();
         for chapter in 0..book.chapters.len() {
             let laid_out = session.layout_chapter(chapter, &settings()).unwrap();
-            keys.push(laid_out.font_environment_key());
+            keys.push(laid_out.layout_environment_key());
             pages.extend(laid_out.pages);
         }
         assert!(keys.windows(2).all(|pair| pair[0] == pair[1]));
-        assert_eq!(keys[0], whole.font_environment_key());
+        assert_eq!(keys[0], whole.layout_environment_key());
         let joined = PaginationCache::from_pages(&book, &settings(), keys[0], &pages);
         assert_eq!(joined, from_whole);
         assert_eq!(

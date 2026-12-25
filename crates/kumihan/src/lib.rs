@@ -447,8 +447,8 @@ pub use display::{
 };
 pub use error::{Error, ErrorKind, Result};
 pub use fonts::{
-    FontData, FontEnvironmentKey, FontId, FontWeight, Fonts, GlyphError, GlyphFlags, GlyphImage,
-    GlyphImageKind, MAX_SCALE, MIN_SCALE,
+    FontData, FontId, FontWeight, Fonts, GlyphError, GlyphFlags, GlyphImage, GlyphImageKind,
+    LayoutEnvironmentKey, MAX_SCALE, MIN_SCALE,
 };
 pub use formats::Format;
 pub use info::{open_info, open_info_reader, BookInfo, Protection};
@@ -1547,6 +1547,10 @@ pub struct Engine {
     fonts: Fonts,
     /// Upper bound on layout worker threads; `0` is automatic.
     max_layout_threads: usize,
+    /// 組むときの上限。
+    ceilings: layout::Ceilings,
+    /// 利用者の字体 1 つの大きさの上限。
+    max_user_font_bytes: usize,
 }
 
 impl Default for Engine {
@@ -1581,6 +1585,8 @@ impl std::fmt::Debug for Engine {
 pub struct EngineBuilder {
     system_fonts: bool,
     max_layout_threads: usize,
+    ceilings: layout::Ceilings,
+    max_user_font_bytes: usize,
 }
 
 impl Default for EngineBuilder {
@@ -1588,6 +1594,8 @@ impl Default for EngineBuilder {
         Self {
             system_fonts: true,
             max_layout_threads: 0,
+            ceilings: layout::Ceilings::default(),
+            max_user_font_bytes: MAX_USER_FONT_BYTES,
         }
     }
 }
@@ -1616,6 +1624,42 @@ impl EngineBuilder {
         self
     }
 
+    /// Lower the number of items one chapter puts on its pages (the default and
+    /// the most is 2,000,000). Layout of the chapter stops there and reports
+    /// [`LayoutWarningKind::LimitReached`], so it uses less memory on a small
+    /// device. A larger value is taken as the default, and `0` as `1`.
+    ///
+    /// A lowered limit is part of [`Engine::layout_environment_key`], because it
+    /// can change the pages.
+    pub fn max_display_items(mut self, items: usize) -> Self {
+        self.ceilings = self.ceilings.with_items(items);
+        self
+    }
+
+    /// Lower the number of pages one chapter is cut at (the default and the
+    /// most is 100,000), in the same way as
+    /// [`max_display_items`](EngineBuilder::max_display_items). A cut chapter
+    /// has at most that many pages.
+    ///
+    /// Both limits are per chapter and do not bound what a whole book takes. A
+    /// caller that wants to bound memory also lays out one chapter at a time
+    /// ([`BookSession::layout_chapter`]).
+    pub fn max_pages(mut self, pages: usize) -> Self {
+        self.ceilings = self.ceilings.with_pages(pages);
+        self
+    }
+
+    /// Lower the size of one font [`Engine::load_user_font_bytes`] and
+    /// [`Engine::load_user_font_file`] accept (at most 64 MiB, which is the
+    /// default). A larger font is refused with [`ErrorKind::LimitExceeded`].
+    /// A larger value is taken as the default, and `0` refuses every font.
+    pub fn max_user_font_bytes(mut self, bytes: u64) -> Self {
+        self.max_user_font_bytes = usize::try_from(bytes)
+            .unwrap_or(MAX_USER_FONT_BYTES)
+            .min(MAX_USER_FONT_BYTES);
+        self
+    }
+
     /// Build the engine.
     pub fn build(self) -> Engine {
         let (locale, db) = if self.system_fonts {
@@ -1629,6 +1673,8 @@ impl EngineBuilder {
         let mut engine = Engine {
             fonts: Fonts::new(system),
             max_layout_threads: self.max_layout_threads,
+            ceilings: self.ceilings,
+            max_user_font_bytes: self.max_user_font_bytes,
         };
         // Tests must not depend on the machine's fonts: they always
         // register the small subset font kept in `tests/fonts`
@@ -1683,7 +1729,7 @@ impl Engine {
     pub fn load_user_font_bytes(&mut self, bytes: &[u8]) -> Result<LoadedFont> {
         // 外部の字体の解析器（WOFF2 の展開など）が落ちても、呼ぶ側へ出さない。
         crate::book::guard(|| {
-            if bytes.is_empty() || bytes.len() > MAX_USER_FONT_BYTES {
+            if bytes.is_empty() || bytes.len() > self.max_user_font_bytes {
                 return Err(Error::new(
                     ErrorKind::LimitExceeded,
                     "font size out of range",
@@ -1751,17 +1797,17 @@ impl Engine {
     /// [`Engine::load_user_font_bytes`] from a file path.
     pub fn load_user_font_file(&mut self, path: impl AsRef<Path>) -> Result<LoadedFont> {
         use std::io::Read as _;
+        let limit = self.max_user_font_bytes;
         // 大きさは読む前に確かめる（大きな物を全部メモリに読んでから断らない）。読む間に伸びた物も、
         // 上限を 1 バイト超えたところで止める。
         let too_large = || Error::new(ErrorKind::LimitExceeded, "font size out of range");
         let file = std::fs::File::open(path.as_ref())?;
-        if file.metadata()?.len() > MAX_USER_FONT_BYTES as u64 {
+        if file.metadata()?.len() > limit as u64 {
             return Err(too_large());
         }
         let mut bytes = Vec::new();
-        file.take(MAX_USER_FONT_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > MAX_USER_FONT_BYTES {
+        file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > limit {
             return Err(too_large());
         }
         self.load_user_font_bytes(&bytes)
@@ -1787,15 +1833,15 @@ impl Engine {
         families
     }
 
-    /// The key of the fonts this engine has for any book: the fonts of the
+    /// The key of the fonts and limits this engine has for any book: the fonts of the
     /// system and the ones added with [`Engine::load_user_font_bytes`]. It
     /// changes when a font is added, and it is the same on another engine of
     /// a machine with the same fonts. The fonts that books embed are not part
     /// of it, so opening or closing a book does not change it; for the key of
     /// the fonts one book is laid out with, see
-    /// [`BookSession::font_environment_key`]. See [`FontEnvironmentKey`].
-    pub fn font_environment_key(&self) -> FontEnvironmentKey {
-        self.fonts.environment_key()
+    /// [`BookSession::layout_environment_key`]. See [`LayoutEnvironmentKey`].
+    pub fn layout_environment_key(&self) -> LayoutEnvironmentKey {
+        self.ceilings.keyed(self.fonts.environment_key())
     }
 
     /// What the engine holds right now: the fonts added with `load_user_font_*`, the
@@ -2694,7 +2740,7 @@ mod layout_tests {
     /// last one, found through both routes: the pages themselves and the
     /// pagination cache made from them.
     fn assert_both_routes_agree(book: &Book, pages: &[Page], settings: &LayoutSettings) {
-        let key = crate::fonts::FontEnvironmentKey(0);
+        let key = crate::fonts::LayoutEnvironmentKey(0);
         let cache = crate::cache::PaginationCache::from_pages(book, settings, key, pages);
         let chapters = pages.iter().map(|p| p.chapter_index).max().unwrap_or(0) + 2;
         let longest = pages.iter().map(|p| p.char_end.get()).max().unwrap_or(0) + 3;
@@ -6988,7 +7034,7 @@ mod linear_tests {
         );
         // Persisted page boundaries made under one value are
         // refused under the other.
-        let key = engine.font_environment_key();
+        let key = engine.layout_environment_key();
         let out_pages = engine
             .session(book.clone())
             .unwrap()
