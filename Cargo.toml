@@ -19,7 +19,7 @@ quick-xml = "0.42"
 # 字体の一覧（面の名前・太さ・傾き・幅と、システムの字体の探し方）。整形と描画に渡す字体の中身は、
 # `fonts/system.rs` の 1 つの関数がメモリに写して読み込む。fontdb 自身も、一覧を作る `load_system_fonts` と
 # 面の中身を調べる `with_face_data` で、同じファイルを写す（fontdb の `memmap` 機能）。
-fontdb = "0.23"
+fontdb = "0.24"
 # 組版の言語（ロケール）。
 sys-locale = "0.3"
 # 字形の画像を描く。版は `Cargo.lock` で
@@ -29,7 +29,7 @@ sys-locale = "0.3"
 swash = { version = "0.2.10", default-features = false, features = ["std", "render", "scale"] }
 # 字体の軸・文字表・色のビットマップの大きさを読む。swash が依存する skrifa は、swash の指定
 # （`>= 0.31.1, <= 0.44`）の幅のうち、この指定が 0.44 に決める。
-skrifa = { version = "0.44", default-features = false, features = ["std"] }
+skrifa = { version = "0.50", default-features = false, features = ["std"] }
 # 文字の書記体系（字体の候補の順を選ぶ）。
 unicode-script = "0.5"
 # 整形に使う。harfrust は、`usvg` が使うのと同じ版にして木に 2 つの版を持たない。`wasm` 機能（字体の中の
