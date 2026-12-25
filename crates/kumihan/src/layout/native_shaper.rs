@@ -49,6 +49,9 @@ pub(super) struct RawGlyph {
     pub(super) font_size: f32,
     /// 字形の前進幅（画素）。`x_advance / units_per_em` に字の大きさを掛けた値。
     pub(super) w: f32,
+    /// 描く位置のずれ（画素）。右と上が正。前進幅が 0 の字形（記号）は、まとまりの後ろの位置からのずれ。
+    pub(super) x_offset: f32,
+    pub(super) y_offset: f32,
     /// この字形を整形した区間の段。
     pub(super) span_level: SpanLevel,
 }
@@ -74,9 +77,10 @@ pub(super) enum ShapeOrder {
     /// 段を渡さないときと同じ順（行ごとに並べ直す。右から左の行は、左右が鏡に映った順になる）。
     /// `base` は段落の段。段を渡さない道と一緒に無くなる。
     LegacyVisual { base: unicode_bidi::Level },
-    /// 論理順。字形のまとまり（同じ字の範囲を持つ字形）の順が、字の位置の増える順。まとまりの中の
-    /// 字形の順は、整形が返した順（見た目の左から右）のまま。右から左の区間では記号が親の字より先に並び、
-    /// 記号のずれはその順でのペンの位置から測ってあるので、並べ直す側もまとまりの中は逆にしない。
+    /// 論理順。字形のまとまり（同じ字の範囲を持つ字形）の順が、字の位置の増える順。まとまりの中は、
+    /// どの向きの区間でも、前進幅のある字形の後ろに記号が並び、記号のずれはまとまりの後ろのペンの位置から
+    /// 測ってある（`marks_after_base`）。並べ直す側がまとまりの中を逆にすると、記号がずれの分だけ外れるので、
+    /// 逆にしない。
     /// タブは区切りまで伸ばさず、空白の幅で返す（伸ばす量は見た目の位置で決まるので、並べ直した側が
     /// 伸ばす）。
     Logical,
@@ -122,12 +126,39 @@ impl Span {
     fn mirror_for_line(&mut self, line_rtl: bool) {
         if line_rtl {
             for word in &mut self.words {
-                word.glyphs.reverse();
+                reverse_clusters(&mut word.glyphs);
             }
         }
         if line_rtl != self.level.is_rtl() {
             self.words.reverse();
         }
+    }
+}
+
+/// まとまりの順を逆にする。まとまりの中の順（親の字の後ろに記号）は保つ。
+fn reverse_clusters(glyphs: &mut [Sg]) {
+    glyphs.reverse();
+    for cluster in glyphs.chunk_by_mut(|a, b| a.glyph.start == b.glyph.start) {
+        cluster.reverse();
+    }
+}
+
+/// まとまりの先頭に並ぶ前進幅 0 の字形（親の字より前に返る記号）を、親の字のすぐ後ろへ移す。ずれは、
+/// 整形が置くつもりだった位置から、親の字の後ろの位置へ測り直す。親の字より後ろの字形は、順もずれも
+/// 整形のまま。最初の前進幅つきの字形が無いか、字の無い字形のまとまりは、そのまま。
+fn marks_after_base(glyphs: &mut [Sg], size: f32) {
+    for cluster in glyphs.chunk_by_mut(|a, b| a.glyph.start == b.glyph.start) {
+        let Some(base) = cluster.iter().position(|sg| sg.x_advance > 0.0) else {
+            continue;
+        };
+        if base == 0 || cluster[base].glyph.glyph_id == 0 {
+            continue;
+        }
+        let advance = size * cluster[base].x_advance;
+        for sg in &mut cluster[..base] {
+            sg.glyph.x_offset -= advance;
+        }
+        cluster[..=base].rotate_right(1);
     }
 }
 
@@ -657,6 +688,7 @@ impl NativeShaper {
             for sg in &mut word.glyphs {
                 sg.glyph.span_level = SpanLevel(level);
             }
+            marks_after_base(&mut word.glyphs, spec.size);
         }
         Span { level, words }
     }
@@ -1300,6 +1332,8 @@ fn shape_face(
                 cache_key_flags: flags,
                 font_size: spec.size,
                 w: 0.0,
+                x_offset: spec.size * position.x_offset as f32 / face.units_per_em,
+                y_offset: spec.size * position.y_offset as f32 / face.units_per_em,
                 span_level: SpanLevel(unicode_bidi::Level::ltr()),
             },
             x_advance: position.x_advance as f32 / face.units_per_em,
@@ -1373,6 +1407,8 @@ fn all_missing(
                 cache_key_flags: GlyphFlags::empty(),
                 font_size: spec.size,
                 w: 0.0,
+                x_offset: 0.0,
+                y_offset: 0.0,
                 span_level: SpanLevel(unicode_bidi::Level::ltr()),
             },
             x_advance: 0.0,
@@ -2464,6 +2500,55 @@ mod tests {
                 })
                 .collect();
             assert_eq!(got, expected, "{family} {text:?}");
+        }
+    }
+
+    /// 記号を親の字の後ろへ移しても、どの字形を描く位置も整形の出力と同じになる。整形の出力の位置は
+    /// 「それより前の字形の前進幅の和にずれを足したもの」。
+    #[test]
+    fn moving_marks_after_their_bases_keeps_every_glyph_where_harfbuzz_put_it() {
+        let (mut fs, _) = crate::test_faces::font_system("ja");
+        for (family, text) in [
+            (
+                "Noto Sans Hebrew",
+                "\u{5e9}\u{5c1}\u{5b8}\u{5dc}\u{5b4}\u{5de}\u{5b7}",
+            ),
+            ("Noto Sans Arabic", "\u{645}\u{64e}\u{62f}\u{651}\u{64e}"),
+        ] {
+            let id = fs
+                .db()
+                .faces()
+                .find(|f| f.families.iter().any(|(n, _)| n == family))
+                .map(|f| f.id)
+                .expect("面がある");
+            let face = fs.face(id, 400).expect("読める");
+            let spec = spec_for(family);
+            let (mut glyphs, _) = super::shape_with_face(&face, text, 0, text.len(), true, &spec);
+            let positions = |glyphs: &[super::Sg]| {
+                let mut pen = 0.0;
+                let mut at: Vec<(u16, i32)> = glyphs
+                    .iter()
+                    .map(|sg| {
+                        let x = pen + sg.glyph.x_offset;
+                        pen += spec.size * sg.x_advance;
+                        (sg.glyph.glyph_id, (x * 64.0).round() as i32)
+                    })
+                    .collect();
+                at.sort_unstable();
+                at
+            };
+            let shaped = positions(&glyphs);
+            let order: Vec<u16> = glyphs.iter().map(|sg| sg.glyph.glyph_id).collect();
+            super::marks_after_base(&mut glyphs, spec.size);
+            assert_ne!(
+                glyphs
+                    .iter()
+                    .map(|sg| sg.glyph.glyph_id)
+                    .collect::<Vec<_>>(),
+                order,
+                "{text:?}: 記号が親の字より前に返っていない"
+            );
+            assert_eq!(positions(&glyphs), shaped, "{text:?}");
         }
     }
 

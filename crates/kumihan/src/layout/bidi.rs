@@ -22,7 +22,7 @@ use std::ops::Range;
 use unicode_bidi::{BidiClass, BidiInfo, Level, ParagraphInfo};
 
 /// 1 本の文字列の段。
-#[cfg_attr(not(test), expect(dead_code, reason = "行を割った後の並べ直しで使う"))]
+#[cfg_attr(not(test), allow(dead_code, reason = "行を割った後の並べ直しで使う"))]
 pub(super) struct BlockLevels {
     /// 段落ごとの範囲と段。`needs_reorder` が偽なら空（どの段落も左から右）。
     paragraphs: Vec<ParagraphInfo>,
@@ -62,7 +62,7 @@ fn reorders(class: BidiClass) -> bool {
 /// 最初の強い字で決める（P2・P3）。
 ///
 /// 基準が右から左でなく、右から左の字も制御文字も無ければ、段を作らない（確保もしない）。
-#[cfg_attr(not(test), expect(dead_code, reason = "行を割った後の並べ直しで使う"))]
+#[cfg_attr(not(test), allow(dead_code, reason = "行を割った後の並べ直しで使う"))]
 pub(super) fn block_levels(text: &str, base: Option<Level>) -> BlockLevels {
     if !base.is_some_and(|level| level.is_rtl()) && !text.chars().any(may_reorder) {
         return BlockLevels {
@@ -81,7 +81,7 @@ pub(super) fn block_levels(text: &str, base: Option<Level>) -> BlockLevels {
 
 impl BlockLevels {
     /// バイトの位置 `at` がある段落の段。文字列の終わりより後ろは、最後の段落のもの。
-    #[cfg_attr(not(test), expect(dead_code, reason = "行を割った後の並べ直しで使う"))]
+    #[cfg_attr(not(test), allow(dead_code, reason = "行を割った後の並べ直しで使う"))]
     pub(super) fn paragraph_level(&self, at: usize) -> Level {
         let before = self.paragraphs.partition_point(|p| p.range.end <= at);
         self.paragraphs
@@ -94,7 +94,7 @@ impl BlockLevels {
     /// 行の終わりの空白などはその段落の段に戻す（L1）。`needs_reorder` が偽なら空。
     ///
     /// 呼ぶたびに行の長さの並びを作る。
-    #[cfg_attr(not(test), expect(dead_code, reason = "行を割った後の並べ直しで使う"))]
+    #[cfg_attr(not(test), allow(dead_code, reason = "行を割った後の並べ直しで使う"))]
     pub(super) fn line_levels(&self, text: &str, line: Range<usize>) -> Vec<Level> {
         if !self.needs_reorder || line.is_empty() {
             return Vec::new();
@@ -397,7 +397,16 @@ mod tests {
         let key = |g: &RawGlyph, skip_tab: bool| {
             let tab = skip_tab && text.get(g.start..g.end) == Some("\t");
             let w = if tab { 0 } else { g.w.to_bits() };
-            (g.start, g.end, g.font_id, g.glyph_id, w, g.span_level)
+            let offset = (g.x_offset.to_bits(), g.y_offset.to_bits());
+            (
+                g.start,
+                g.end,
+                g.font_id,
+                g.glyph_id,
+                w,
+                offset,
+                g.span_level,
+            )
         };
         let old = shape(None);
         let given = shape(Some(ShapeOrder::LegacyVisual { base }));
@@ -411,14 +420,15 @@ mod tests {
         let clusters = clusters_in_text_order(&logical, text);
         // 並べ直しの段は、整形した区間の段でなく、行にしたときの段を引く。
         let of_clusters: Vec<Level> = clusters.iter().map(|c| levels[c[0].start]).collect();
-        let mut visual: Vec<_> = reorder_line(&of_clusters)
+        let mut order = reorder_line(&of_clusters);
+        // 段を渡さないときの順は、右から左の行では左右が鏡に映っている（まとまりの中の順は同じ）。
+        if base.is_rtl() {
+            order.reverse();
+        }
+        let visual: Vec<_> = order
             .iter()
             .flat_map(|&i| clusters[i].iter().map(|g| key(g, true)))
             .collect();
-        // 段を渡さないときの順は、右から左の行では左右が鏡に映っている。
-        if base.is_rtl() {
-            visual.reverse();
-        }
         assert_eq!(
             visual,
             old.iter().map(|g| key(g, true)).collect::<Vec<_>>(),

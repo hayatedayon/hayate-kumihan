@@ -200,6 +200,8 @@ pub mod lazy;
 #[cfg(test)]
 mod link_list_tests;
 mod location;
+#[cfg(test)]
+mod mark_position_tests;
 pub mod media_overlay;
 #[cfg(feature = "mobi")]
 mod mobi;
@@ -4371,10 +4373,10 @@ mod layout_tests {
             (one.y - two.y).abs() < 1.0,
             "12 set horizontally in one cell"
         );
-        assert!(!one.rotate_cw && !two.rotate_cw);
+        assert!(!one.rotate_cw() && !two.rotate_cw());
         // Long digit run is sideways.
         let long = gs.iter().find(|g| g.ch == '0').unwrap();
-        assert!(long.rotate_cw);
+        assert!(long.rotate_cw());
     }
 
     /// 縦書きの章で、CSS `css` を当てた `body` の中の 1 つの `<span class="t">` の数字が
@@ -4401,11 +4403,11 @@ mod layout_tests {
             .unwrap();
         let tcy = digits.chars().all(|c| {
             gs.iter()
-                .any(|g| g.ch == c && !g.rotate_cw && (g.y - first.y).abs() < 1.0)
+                .any(|g| g.ch == c && !g.rotate_cw() && (g.y - first.y).abs() < 1.0)
         });
         let sideways = gs
             .iter()
-            .filter(|g| digits.contains(g.ch) && g.rotate_cw)
+            .filter(|g| digits.contains(g.ch) && g.rotate_cw())
             .count();
         // どちらでもない（桁がばらばらに立つなど）組み方は、テストの前提が崩れている。
         assert!(
@@ -4481,7 +4483,7 @@ mod layout_tests {
             .pages;
         let gs = glyphs(&pages[0]);
         assert!(gs.len() > 5);
-        assert!(gs.iter().all(|g| !g.rotate_cw));
+        assert!(gs.iter().all(|g| !g.rotate_cw()));
         // First glyph left of second glyph on the same row.
         assert!(gs[1].x > gs[0].x);
     }
