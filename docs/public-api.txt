@@ -30,7 +30,7 @@ BookPosition | struct [non_exhaustive] | { chapter_index: usize, char_offset: Ch
 BookSession | struct | {  ..private }
     traits: Debug
     .book:fn(self: &Self) -> &Arc<Book>
-    .font_environment_key:fn(self: &Self) -> FontEnvironmentKey
+    .layout_environment_key:fn(self: &Self) -> LayoutEnvironmentKey
     .fonts:fn(self: &Self) -> &Fonts
     .layout:fn(self: &mut Self, settings: &LayoutSettings) -> Result<Layout>
     .layout_with:fn(self: &mut Self, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<Layout>
@@ -88,13 +88,16 @@ Engine | struct | {  ..private }
     .load_user_font_bytes:fn(self: &mut Self, bytes: &[u8]) -> Result<LoadedFont>
     .load_user_font_file:fn<impl AsRef<Path>>(self: &mut Self, path: impl AsRef) -> Result<LoadedFont>
     .available_font_families:fn(self: &Self) -> Vec<String>
-    .font_environment_key:fn(self: &Self) -> FontEnvironmentKey
+    .layout_environment_key:fn(self: &Self) -> LayoutEnvironmentKey
     .stats:fn(self: &Self) -> EngineStats
     .fonts:fn(self: &Self) -> &Fonts
 EngineBuilder | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug, Default
     .system_fonts:fn(self: Self, enabled: bool) -> Self
     .max_layout_threads:fn(self: Self, threads: usize) -> Self
+    .max_display_items:fn(self: Self, items: usize) -> Self
+    .max_pages:fn(self: Self, pages: usize) -> Self
+    .max_user_font_bytes:fn(self: Self, bytes: u64) -> Self
     .build:fn(self: Self) -> Engine
 EngineStats | struct [non_exhaustive] | { user_fonts: usize, book_fonts: usize, glyph_cache_images: usize, glyph_cache_bytes: usize }
     traits: Clone, Copy, Debug, Default, Eq, PartialEq, StructuralPartialEq
@@ -109,8 +112,6 @@ FontData | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug
     .bytes:fn(self: &Self) -> &[u8]
     .face_index:fn(self: &Self) -> u32
-FontEnvironmentKey | struct | (_)
-    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 FontId | struct | (_)
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 FontWeight | struct | (pub u16)
@@ -196,12 +197,14 @@ ImagePlacement | struct | {  ..private }
     .fit_size:fn(self: &Self, max_w: f32, max_h: f32) -> (f32, f32)
 Layout | struct [non_exhaustive] | { pages: Vec<Page>, warnings: Vec<LayoutWarning> ..private }
     traits: Clone, Debug
-    .font_environment_key:fn(self: &Self) -> FontEnvironmentKey
+    .layout_environment_key:fn(self: &Self) -> LayoutEnvironmentKey
 LayoutControl | struct | {  ..private }
     traits: Debug, Default
     .new:fn() -> Self
     .cancel_token:fn(self: Self, token: &CancelToken) -> Self
     .on_progress:fn<impl FnMut(Progress) + 'a>(self: Self, report: impl FnMut+?) -> Self
+LayoutEnvironmentKey | struct | (_)
+    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 LayoutSettings | struct [non_exhaustive] | { page_width: f32, page_height: f32, margin: Option<f32>, margin_top: Option<f32>, margin_right: Option<f32>, margin_bottom: Option<f32>, margin_left: Option<f32>, first_page_side: Option<PageSide>, max_line_length: Option<f32>, font_size: f32, font_family: String, override_css_font_family: bool, latin_font_family: Option<String>, generic_families: BTreeMap<GenericFamily, Vec<String>>, line_pitch: Option<f32>, ruby_scale: f32, ruby_visible: bool, letter_spacing: f32, writing_mode: Option<WritingMode>, text_color: Option<Color>, background_color: Option<Color>, override_css_color: bool, non_linear: NonLinear, user_css: Option<Arc<str>>, default_language: Option<String>, hyphenation: Hyphenation }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     .with_user_css:fn<impl Into<std::sync::Arc<str>>>(self: Self, css: impl Into) -> Self
@@ -277,7 +280,7 @@ Page | struct | {  ..private }
     .image_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&ImagePlacement>
 PageLayout | struct [non_exhaustive] | { page: Page, warnings: Vec<LayoutWarning> ..private }
     traits: Clone, Debug
-    .font_environment_key:fn(self: &Self) -> FontEnvironmentKey
+    .layout_environment_key:fn(self: &Self) -> LayoutEnvironmentKey
 PageSide | enum [non_exhaustive] | { Left, Right }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 Progress | struct [non_exhaustive] | { done: usize, total: usize, chapter_index: usize }
@@ -416,11 +419,11 @@ cache::CacheError | enum [non_exhaustive] | { Invalid(String), UnsupportedVersio
 cache::CachedPage | struct [non_exhaustive] | { chapter_index: usize, char_start: CharOffset, char_end: CharOffset, has_text: bool, vertical: bool }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
 cache::PAGINATION_CACHE_VERSION | constant | u32
-cache::PaginationCache | struct [non_exhaustive] | { version: u32, book_cache_key: u64, settings_cache_key: u64, font_environment_key: FontEnvironmentKey, pages: Vec<CachedPage> }
+cache::PaginationCache | struct [non_exhaustive] | { version: u32, book_cache_key: u64, settings_cache_key: u64, layout_environment_key: LayoutEnvironmentKey, pages: Vec<CachedPage> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
-    .from_pages:fn(book: &Book, settings: &LayoutSettings, font_key: FontEnvironmentKey, pages: &[Page]) -> Self
-    .matches:fn(self: &Self, book: &Book, settings: &LayoutSettings, font_key: FontEnvironmentKey) -> bool
-    .check:fn(self: &Self, book: &Book, settings: &LayoutSettings, font_key: FontEnvironmentKey) -> Result<(), CacheError>
+    .from_pages:fn(book: &Book, settings: &LayoutSettings, font_key: LayoutEnvironmentKey, pages: &[Page]) -> Self
+    .matches:fn(self: &Self, book: &Book, settings: &LayoutSettings, font_key: LayoutEnvironmentKey) -> bool
+    .check:fn(self: &Self, book: &Book, settings: &LayoutSettings, font_key: LayoutEnvironmentKey) -> Result<(), CacheError>
     .page_for_position:fn(self: &Self, position: BookPosition) -> Option<usize>
     .to_text:fn(self: &Self) -> String
     .from_text:fn(text: &str) -> Result<Self, CacheError>
@@ -654,8 +657,6 @@ fonts::FontData | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug
     .bytes:fn(self: &Self) -> &[u8]
     .face_index:fn(self: &Self) -> u32
-fonts::FontEnvironmentKey | struct | (_)
-    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 fonts::FontId | struct | (_)
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 fonts::FontWeight | struct | (pub u16)
@@ -683,6 +684,8 @@ fonts::GlyphImage | struct [non_exhaustive] | { kind: GlyphImageKind, left: i32,
     .data:fn(self: &Self) -> &[u8]
 fonts::GlyphImageKind | enum [non_exhaustive] | { Mask, Color }
     traits: Clone, Copy, Debug, Eq, PartialEq, StructuralPartialEq
+fonts::LayoutEnvironmentKey | struct | (_)
+    traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 fonts::MAX_SCALE | constant | f32
 fonts::MIN_SCALE | constant | f32
 formats | mod | 

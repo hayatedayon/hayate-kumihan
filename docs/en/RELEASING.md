@@ -25,7 +25,7 @@ The promise about CFIs covers only EPUB and Aozora Bunko.
 Before you change them, check that the shared samples (`aozora-header.json` and `zip-kind.json` in `tests/vectors/`) still give the same result as Hayate Reader and Hayate Library.
 
 `PaginationCache`, which saves page boundaries, raises `PAGINATION_CACHE_VERSION` whenever a change moves the page boundaries or changes how the font environment key is made, and it refuses records of an earlier version without reading them.
-The font environment key (`FontEnvironmentKey`) tells different fonts apart; it does not detect that someone rewrote a record, and it cannot tell apart a system font that was updated in place while keeping its name, weight, style, width and face index. Fonts you load yourself are told apart by the order you added them, and a font you load after a book was closed can take a place before the fonts you loaded earlier, so the key follows the order they really have.
+The font part of the layout environment key (`LayoutEnvironmentKey`) tells different fonts apart; it does not detect that someone rewrote a record, and it cannot tell apart a system font that was updated in place while keeping its name, weight, style, width and face index. Fonts you load yourself are told apart by the order you added them, and a font you load after a book was closed can take a place before the fonts you loaded earlier, so the key follows the order they really have.
 The order of the fonts of the system is not told apart, so in the rare case where that order decides which font stands in for another, one key can go with different page boundaries.
 
 ### Responsibilities and permission
