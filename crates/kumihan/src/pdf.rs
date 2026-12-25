@@ -3104,6 +3104,7 @@ fn parse_pdf_book_unguarded(
             let href = format!("images/page{:04}.{ext}", index + 1);
             images.insert(href.clone(), bytes);
             fixed_pages.push(FixedLayoutPage {
+                has_more_than_image: false,
                 spine_index: index,
                 chapter_index: Some(index),
                 href: href.clone(),
@@ -3142,6 +3143,7 @@ fn parse_pdf_book_unguarded(
             images.insert(href.clone(), svg.into_bytes());
             if lines.is_empty() && !has_raster {
                 fixed_pages.push(FixedLayoutPage {
+                    has_more_than_image: false,
                     spine_index: index,
                     chapter_index: Some(index),
                     href: href.clone(),

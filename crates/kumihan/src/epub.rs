@@ -49,12 +49,31 @@ fn list_epub_renditions_unguarded(path: &Path) -> Result<Vec<PublicationRenditio
 }
 
 /// Page size declared by an XHTML viewport meta or an SVG
-/// viewBox/width/height, when present.
+/// viewBox/width/height, when present. The SVG counts only when it is all the
+/// page shows: a figure among text does not say how large the page is.
 fn xhtml_page_size(xhtml: &str) -> Option<(u32, u32)> {
     let mut reader = quick_xml::Reader::from_str(xhtml);
+    let mut svg_size = None;
+    // 開いている `svg` の深さと、`head` などの中にいる深さ。
+    let (mut svg, mut unseen) = (0usize, 0usize);
     loop {
         match reader.read_event() {
-            Ok(quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e)) => {
+            Ok(
+                event @ (quick_xml::events::Event::Start(_) | quick_xml::events::Event::Empty(_)),
+            ) => {
+                let opens = matches!(event, quick_xml::events::Event::Start(_));
+                let (quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e)) =
+                    event
+                else {
+                    continue;
+                };
+                if opens {
+                    match e.name().as_ref() {
+                        "svg" => svg += 1,
+                        "head" | "script" | "style" => unseen += 1,
+                        _ => {}
+                    }
+                }
                 match e.name().as_ref() {
                     "meta" if attr(&e, "name").as_deref() == Some("viewport") => {
                         if let Some(content) = attr(&e, "content") {
@@ -71,7 +90,10 @@ fn xhtml_page_size(xhtml: &str) -> Option<(u32, u32)> {
                                 .filter_map(|p| p.parse().ok())
                                 .collect();
                             if parts.len() == 4 && parts[2] > 0.0 && parts[3] > 0.0 {
-                                return Some((parts[2].round() as u32, parts[3].round() as u32));
+                                svg_size.get_or_insert((
+                                    parts[2].round() as u32,
+                                    parts[3].round() as u32,
+                                ));
                             }
                         }
                         let parse_dim = |v: Option<String>| {
@@ -82,16 +104,41 @@ fn xhtml_page_size(xhtml: &str) -> Option<(u32, u32)> {
                         if let (Some(w), Some(h)) =
                             (parse_dim(attr(&e, "width")), parse_dim(attr(&e, "height")))
                         {
-                            return Some((w, h));
+                            svg_size.get_or_insert((w, h));
                         }
                     }
+                    "img" if svg == 0 => return None,
                     _ => {}
                 }
             }
-            Ok(quick_xml::events::Event::Eof) | Err(_) => return None,
+            Ok(quick_xml::events::Event::Text(t)) if svg == 0 && unseen == 0 => {
+                if !t.chars().all(char::is_whitespace) {
+                    return None;
+                }
+            }
+            Ok(quick_xml::events::Event::End(e)) => match e.name().as_ref() {
+                "svg" => svg = svg.saturating_sub(1),
+                "head" | "script" | "style" => unseen = unseen.saturating_sub(1),
+                _ => {}
+            },
+            Ok(quick_xml::events::Event::Eof) | Err(_) => return svg_size,
             _ => {}
         }
     }
+}
+
+/// `<img src>` か SVG の `<image href>` の、本の中を指す参照。
+fn local_image_reference(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
+    let reference = match e.name().as_ref() {
+        "img" => attr(e, "src"),
+        "image" => attr(e, "href").or_else(|| attr(e, "xlink:href")),
+        _ => None,
+    }?;
+    let reference = decode_entities(&reference);
+    let lower = reference.to_ascii_lowercase();
+    let local =
+        !lower.starts_with("data:") && !lower.contains("://") && !reference.trim().is_empty();
+    local.then_some(reference)
 }
 
 /// First image reference (`<img src>` / SVG `<image href>`) in a
@@ -102,24 +149,141 @@ fn first_page_image_href(xhtml: &str, page_href: &str) -> Option<String> {
     loop {
         match reader.read_event() {
             Ok(quick_xml::events::Event::Start(e) | quick_xml::events::Event::Empty(e)) => {
-                let reference = match e.name().as_ref() {
-                    "img" => attr(&e, "src"),
-                    "image" => attr(&e, "href").or_else(|| attr(&e, "xlink:href")),
-                    _ => None,
-                };
-                if let Some(reference) = reference {
-                    let reference = decode_entities(&reference);
-                    let lower = reference.to_ascii_lowercase();
-                    if !lower.starts_with("data:")
-                        && !lower.contains("://")
-                        && !reference.trim().is_empty()
-                    {
-                        return Some(resolve(page_href, &reference));
-                    }
+                if let Some(reference) = local_image_reference(&e) {
+                    return Some(resolve(page_href, &reference));
                 }
             }
             Ok(quick_xml::events::Event::Eof) | Err(_) => return None,
             _ => {}
+        }
+    }
+}
+
+/// 画像を 1 枚置くだけでは中身が失われるページか。見える字（SVG の `<text>` を含む）があるか、
+/// 画像が 2 枚以上あれば `true`。読み切れない文書も、字を失わないほうに倒して `true`。
+/// `head`・`script`・`style`、SVG の `title`・`desc`・`metadata`、`hidden` か
+/// `style` で隠した要素の中の字と、`noscript`・`audio`・`video`・`object` の代わりの字は数えない。
+/// SVG の図形（`a` と `defs` の中の物は除く）と `foreignObject` があるページも `true`。
+fn page_has_more_than_image(xhtml: &str) -> bool {
+    use quick_xml::events::Event;
+
+    // 閉じていないタグを探して遡る深さの上限。壊れた文書で手間が文の長さの 2 乗にならないようにする。
+    const MAX_UNCLOSED: usize = 64;
+    fn invisible(c: char) -> bool {
+        c.is_whitespace() || matches!(c, '\u{200b}' | '\u{feff}')
+    }
+    let mut reader = quick_xml::Reader::from_str(xhtml);
+    reader.config_mut().check_end_names = false;
+    // 開いている要素と、その中で効く指定。祖先のぶんは子へ引き継ぎ、遡って調べ直さない。
+    #[derive(Clone, Copy, Default)]
+    struct Within {
+        /// 中の字が見えない。
+        hidden: bool,
+        /// `svg` の中。
+        svg: bool,
+        /// `a` や `defs` などの中。
+        undrawn: bool,
+    }
+    let mut open: Vec<(String, Within)> = Vec::new();
+    let mut images = 0usize;
+    // `a` の中の図形は押せる所を示すだけ、`defs` などの中の図形は描かれない。
+    let draws = |name: &str, within: Within| {
+        let shape = matches!(
+            name,
+            "rect" | "path" | "circle" | "ellipse" | "line" | "polyline" | "polygon"
+        );
+        (shape || name == "foreignObject") && within.svg && !within.undrawn
+    };
+    loop {
+        // 取り消されたら、途中の答えは呼んだ側が捨てる。
+        if crate::cancel::is_cancelled() {
+            return true;
+        }
+        let within = open.last().map(|(_, within)| *within).unwrap_or_default();
+        let hidden = within.hidden;
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                images += usize::from(local_image_reference(&e).is_some());
+                let name = e.name().as_ref().to_string();
+                if !hidden && draws(&name, within) {
+                    return true;
+                }
+                let hidden = hidden
+                    || matches!(
+                        name.as_str(),
+                        "head"
+                            | "script"
+                            | "style"
+                            | "title"
+                            | "desc"
+                            | "metadata"
+                            | "noscript"
+                            | "audio"
+                            | "video"
+                            | "object"
+                    )
+                    || attr(&e, "hidden").is_some()
+                    || attr(&e, "style").is_some_and(|style| {
+                        let style: String = style
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .collect::<String>()
+                            .to_ascii_lowercase();
+                        style.contains("display:none") || style.contains("visibility:hidden")
+                    });
+                let within = Within {
+                    hidden,
+                    svg: within.svg || name == "svg",
+                    undrawn: within.undrawn
+                        || matches!(
+                            name.as_str(),
+                            "a" | "defs" | "clipPath" | "mask" | "pattern" | "marker" | "symbol"
+                        ),
+                };
+                open.push((name, within));
+            }
+            Ok(Event::Empty(e)) => {
+                if !hidden && draws(e.name().as_ref(), within) {
+                    return true;
+                }
+                images += usize::from(local_image_reference(&e).is_some());
+            }
+            Ok(Event::End(e)) => {
+                let name = e.name();
+                if let Some(back) = open
+                    .iter()
+                    .rev()
+                    .take(MAX_UNCLOSED)
+                    .position(|(open, _)| open == name.as_ref())
+                {
+                    open.truncate(open.len() - back - 1);
+                }
+            }
+            Ok(Event::Text(t)) if !hidden => {
+                if !t.chars().all(invisible) {
+                    return true;
+                }
+            }
+            Ok(Event::CData(t)) if !hidden => {
+                if !t.chars().all(invisible) {
+                    return true;
+                }
+            }
+            Ok(Event::GeneralRef(r)) if !hidden => {
+                if !decode_entities(&format!("&{};", &*r))
+                    .chars()
+                    .all(invisible)
+                    && &*r != "nbsp"
+                {
+                    return true;
+                }
+            }
+            Ok(Event::Eof) => return images > 1,
+            Err(_) => return true,
+            _ => {}
+        }
+        if images > 1 {
+            return true;
         }
     }
 }
@@ -448,7 +612,12 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
                             .as_ref()
                             .and_then(|img| Some((img.width?, img.height?)))
                     });
+                let has_more_than_image = !item.media.starts_with("image/")
+                    && image.is_some()
+                    && chapter_index
+                        .is_some_and(|ci| page_has_more_than_image(&chapters[ci].xhtml));
                 Some(FixedLayoutPage {
+                    has_more_than_image,
                     spine_index,
                     chapter_index,
                     href,
@@ -1800,6 +1969,38 @@ mod metadata_tests {
         buf.extend_from_slice(&height.to_be_bytes());
         buf.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
         buf
+    }
+
+    /// 深い入れ子のいちばん奥に図形が並んでも、調べる時間は文書の長さに比例する。
+    #[test]
+    fn shapes_at_the_bottom_of_a_deep_tree_are_scanned_in_linear_time() {
+        let depth = 20_000;
+        let xhtml = format!(
+            "<html><body><svg>{}<a>{}</a>{}</svg></body></html>",
+            "<g>".repeat(depth),
+            "<rect/>".repeat(depth),
+            "</g>".repeat(depth),
+        );
+        let started = std::time::Instant::now();
+        assert!(!super::page_has_more_than_image(&xhtml));
+        // 2 乗なら分の桁になる。比例なら 1 秒もかからない。
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_small_figure_does_not_become_the_page_size() {
+        let figure = r#"<svg viewBox="0 0 10 20"><rect width="1" height="1"/></svg>"#;
+        let page =
+            |body: String| format!("<html><head><title>t</title></head><body>{body}</body></html>");
+        assert_eq!(
+            xhtml_page_size(&page(format!("<div>{figure}</div>"))),
+            Some((10, 20))
+        );
+        assert_eq!(xhtml_page_size(&page(format!("<p>あ</p>{figure}"))), None);
+        assert_eq!(
+            xhtml_page_size(&page(format!("{figure}<img src=\"p.png\"/>"))),
+            None
+        );
     }
 
     #[test]

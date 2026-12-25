@@ -531,6 +531,8 @@ pub struct FixedLayoutPage {
     pub page_spread: Option<PageSpreadSide>,
     /// 画像の上の字の位置。
     pub(crate) text_map: Option<Arc<crate::text_map::PageTextMap>>,
+    /// 本文に、1 枚の画像だけでは表せない中身（字や 2 枚目の画像）がある。
+    pub(crate) has_more_than_image: bool,
 }
 
 impl FixedLayoutPage {
@@ -547,6 +549,12 @@ impl FixedLayoutPage {
     #[must_use]
     pub fn has_text_positions(&self) -> bool {
         self.text_map.is_some()
+    }
+
+    /// 字を組む口（[`crate::BookSession::fixed_layout_spread_page_typeset`]）が、画像を置くだけでなく
+    /// 本文を組むページか。
+    pub(crate) fn is_typeset(&self) -> bool {
+        self.chapter_index.is_some() && (self.image.is_none() || self.has_more_than_image)
     }
 }
 

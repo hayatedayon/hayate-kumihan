@@ -245,6 +245,7 @@ mod tests {
             title: "漫画".to_string(),
             fixed_layout: true,
             fixed_layout_pages: vec![FixedLayoutPage {
+                has_more_than_image: false,
                 spine_index: 0,
                 chapter_index: None,
                 href: "p1.png".to_string(),

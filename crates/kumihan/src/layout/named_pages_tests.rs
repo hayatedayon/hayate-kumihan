@@ -336,6 +336,7 @@ fn a_scroll_and_a_fixed_layout_text_page_get_no_blank_page() {
         image: None,
         page_spread: None,
         text_map: None,
+        has_more_than_image: false,
     }];
     settings.first_page_side = Some(PageSide::Left);
     let page = engine

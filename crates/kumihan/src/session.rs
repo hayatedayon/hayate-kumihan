@@ -1516,7 +1516,7 @@ impl BookSession {
     ) -> Result<LaidPage> {
         control.check()?;
         let book = self.book.clone();
-        let (mut page, reads) = spread_page(&book, spread, viewport_width, viewport_height);
+        let (mut page, reads) = spread_page(&book, spread, viewport_width, viewport_height, true);
         if let Some(error) = reads.retry {
             return Err(error);
         }
@@ -1530,7 +1530,7 @@ impl BookSession {
             .iter()
             .filter_map(|placement| {
                 let fixed = book.fixed_pages().get(placement.page_index)?;
-                if fixed.image.is_some() {
+                if !fixed.is_typeset() {
                     return None;
                 }
                 let chapter_index = fixed.chapter_index?;
@@ -5427,6 +5427,7 @@ mod tests {
         let mut book = book_with_font("Emb", font_with_widths("HayateSpreadBad", 100), "abc");
         book.fixed_layout_pages = (0..2)
             .map(|spine_index| crate::book::FixedLayoutPage {
+                has_more_than_image: false,
                 spine_index,
                 chapter_index: Some(0),
                 href: "c.xhtml".to_string(),

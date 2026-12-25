@@ -609,5 +609,6 @@ fn image_page(spine_index: usize, href: String, bytes: &[u8]) -> FixedLayoutPage
         }),
         page_spread: None,
         text_map: None,
+        has_more_than_image: false,
     }
 }

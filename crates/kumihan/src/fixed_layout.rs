@@ -450,7 +450,7 @@ pub fn fixed_layout_spread_page(
 ) -> Page {
     crate::book::guarded(
         || Page::new(viewport_width, viewport_height),
-        || spread_page(book, spread, viewport_width, viewport_height).0,
+        || spread_page(book, spread, viewport_width, viewport_height, false).0,
     )
 }
 
@@ -460,6 +460,7 @@ pub(crate) fn spread_page(
     spread: &FixedSpread,
     viewport_width: f32,
     viewport_height: f32,
+    typeset_text: bool,
 ) -> (Page, ReadNotes) {
     crate::book::guarded(
         || {
@@ -490,6 +491,10 @@ pub(crate) fn spread_page(
                 let Some(image) = &page.image else {
                     continue;
                 };
+                // 組むページの画像は、本文の中の位置に置くので、ここでは置かない。
+                if typeset_text && page.is_typeset() {
+                    continue;
+                }
                 let decoded_image = decoded
                     .entry(image.href.as_str())
                     .or_insert_with(|| {
@@ -733,6 +738,7 @@ mod tests {
         image: Option<(&str, u32, u32)>,
     ) -> FixedLayoutPage {
         FixedLayoutPage {
+            has_more_than_image: false,
             spine_index,
             chapter_index,
             href: format!("p{spine_index}.xhtml"),

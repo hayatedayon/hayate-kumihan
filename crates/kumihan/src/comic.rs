@@ -228,6 +228,7 @@ pub(crate) fn comic_book(
         let page_media_type = guess_image_media_type(&name, &bytes);
         images.insert(name.clone(), bytes);
         pages.push(FixedLayoutPage {
+            has_more_than_image: false,
             spine_index: index,
             chapter_index: None,
             href: name.clone(),
