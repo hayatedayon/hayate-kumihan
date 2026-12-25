@@ -1,6 +1,9 @@
 # hayate-kumihan
 Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, vertical: bool, page_progression: PageProgressionDirection, toc: Vec<TocEntry>, metadata: Metadata, cover: Option<Cover>, fixed_layout: bool, landmarks: Vec<TocEntry>, page_list: Vec<TocEntry>, guide: Vec<GuideEntry>, rendition: Rendition, media_overlays: Vec<MediaOverlay>, spine_cfi_step: usize, fixed_layout_pages: Vec<FixedLayoutPage>, renditions: Vec<PublicationRendition>, selected_rendition: usize, unknown_annotations: Vec<String>, content_features: Vec<String> ..private }
     traits: Clone, Debug, Default
+    .word_range_at:fn(self: &Self, position: BookPosition) -> Option<ChapterRange>
+    .word_ranges:fn(self: &Self, chapter_index: usize) -> Vec<TextRange>
+    .word_ranges_in:fn(self: &Self, range: ChapterRange) -> Vec<TextRange>
     .from_html:fn(html: &str, title_hint: &str) -> Result<Book>
     .warnings:fn(self: &Self) -> &[BookWarning]
     .info:fn(self: &Self) -> BookInfo
@@ -20,6 +23,7 @@ Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, vertic
     .resolve_cfi_range:fn(self: &Self, cfi: &str) -> Result<BookRange>
     .resolve_cfis:fn<S>(self: &Self, cfis: &[S]) -> Vec<Result<CfiResolution<BookRange>>>
     .chapter_cfi:fn(self: &Self, chapter_index: usize) -> Result<ChapterCfi>
+    .sentence_range_at:fn(self: &Self, position: BookPosition) -> Option<ChapterRange>
 BookInfo | struct [non_exhaustive] | {  ..private }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     .format:fn(self: &Self) -> Option<Format>
@@ -57,6 +61,8 @@ BookSession | struct | {  ..private }
     .speech_segments:fn(self: &mut Self, settings: &LayoutSettings, chapter_index: usize, options: &SpeechOptions) -> Result<Vec<SpeechSegment>>
     .chapter_ssml:fn(self: &mut Self, settings: &LayoutSettings, chapter_index: usize, options: &SsmlOptions) -> Result<Ssml>
     .book_ssml:fn(self: &mut Self, settings: &LayoutSettings, options: &SsmlOptions) -> Result<Ssml>
+    .sentence_range_at:fn(self: &mut Self, settings: &LayoutSettings, position: BookPosition) -> Result<Option<ChapterRange>>
+    .word_range_at:fn(self: &mut Self, settings: &LayoutSettings, position: BookPosition) -> Result<Option<ChapterRange>>
     .layout_with:fn(self: &mut Self, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<Layout>
     .layout_chapter:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings) -> Result<Layout>
     .layout_chapter_with:fn(self: &mut Self, chapter_index: usize, settings: &LayoutSettings, control: LayoutControl<'_>) -> Result<Layout>
@@ -432,6 +438,9 @@ book::AccessibilityMetadata | struct [non_exhaustive] | { access_modes: Vec<Stri
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
 book::Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, vertical: bool, page_progression: PageProgressionDirection, toc: Vec<TocEntry>, metadata: Metadata, cover: Option<Cover>, fixed_layout: bool, landmarks: Vec<TocEntry>, page_list: Vec<TocEntry>, guide: Vec<GuideEntry>, rendition: Rendition, media_overlays: Vec<MediaOverlay>, spine_cfi_step: usize, fixed_layout_pages: Vec<FixedLayoutPage>, renditions: Vec<PublicationRendition>, selected_rendition: usize, unknown_annotations: Vec<String>, content_features: Vec<String> ..private }
     traits: Clone, Debug, Default
+    .word_range_at:fn(self: &Self, position: BookPosition) -> Option<ChapterRange>
+    .word_ranges:fn(self: &Self, chapter_index: usize) -> Vec<TextRange>
+    .word_ranges_in:fn(self: &Self, range: ChapterRange) -> Vec<TextRange>
     .from_html:fn(html: &str, title_hint: &str) -> Result<Book>
     .warnings:fn(self: &Self) -> &[BookWarning]
     .info:fn(self: &Self) -> BookInfo
@@ -451,6 +460,7 @@ book::Book | struct [non_exhaustive] | { title: String, chapters: Vec<Chapter>, 
     .resolve_cfi_range:fn(self: &Self, cfi: &str) -> Result<BookRange>
     .resolve_cfis:fn<S>(self: &Self, cfis: &[S]) -> Vec<Result<CfiResolution<BookRange>>>
     .chapter_cfi:fn(self: &Self, chapter_index: usize) -> Result<ChapterCfi>
+    .sentence_range_at:fn(self: &Self, position: BookPosition) -> Option<ChapterRange>
 book::BookWarning | struct [non_exhaustive] | { kind: BookWarningKind, href: Option<String> }
     traits: Clone, Debug, Display, Eq, PartialEq, StructuralPartialEq
 book::BookWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterMissing, ResourceMissing, ResourceUnreadable, ResourceUnsupported, StyleSheetSkipped, TocUnreadable, TocTargetMissing, AnnotationIgnored, MoreWarnings }
@@ -894,7 +904,7 @@ speech::RubyHandling | enum [non_exhaustive] | { Reading, Base }
     traits: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, StructuralPartialEq
 speech::SpeechOptions | struct [non_exhaustive] | { ruby: RubyHandling, max_segment_chars: usize, from: Option<BookPosition>, to: Option<BookPosition>, non_linear: NonLinear, include_hidden: bool }
     traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq
-speech::SpeechSegment | struct [non_exhaustive] | { range: ChapterRange, text: String, spoken: String }
+speech::SpeechSegment | struct [non_exhaustive] | { range: ChapterRange, text: String, spoken: String, language: Option<String> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
 speech::Ssml | struct [non_exhaustive] | { text: String, marks: Vec<SsmlMark>, truncated: bool }
     traits: Clone, Debug, Default, Eq, PartialEq, StructuralPartialEq

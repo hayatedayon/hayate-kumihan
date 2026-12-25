@@ -5,7 +5,7 @@
 use crate::book::Book;
 use crate::html::{parse_chapter_without_relations, Block, Inline};
 use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
-use crate::search::SearchHit;
+use crate::search::{words, SearchHit};
 
 // ---------- accessibility tree ----------
 
@@ -264,19 +264,273 @@ enum Script {
     Kanji,
     Hiragana,
     Katakana,
-    Latin,
-    Digit,
+    /// Everything else, split by UAX #29.
     Other,
 }
 
 fn script_of(c: char) -> Script {
     match c {
-        '\u{4e00}'..='\u{9fff}' | '\u{3400}'..='\u{4dbf}' | '々' | 'ヶ' => Script::Kanji,
+        '\u{4e00}'..='\u{9fff}'
+        | '\u{3400}'..='\u{4dbf}'
+        | '\u{f900}'..='\u{faff}'
+        | '\u{20000}'..='\u{3ffff}'
+        | '々'
+        | 'ヶ' => Script::Kanji,
         '\u{3040}'..='\u{309f}' => Script::Hiragana,
         '\u{30a0}'..='\u{30ff}' | '\u{ff66}'..='\u{ff9f}' => Script::Katakana,
-        c if c.is_ascii_alphabetic() || c == '\'' || c == '-' => Script::Latin,
-        c if c.is_ascii_digit() => Script::Digit,
         _ => Script::Other,
+    }
+}
+
+/// The inflection endings after which a kanji word takes no more hiragana.
+const ENDINGS: [&str; 14] = [
+    "んだ",
+    "った",
+    "いて",
+    "いで",
+    "して",
+    "くない",
+    "かった",
+    "ます",
+    "ました",
+    "たい",
+    "れる",
+    "られる",
+    "せる",
+    "させる",
+];
+
+/// The most hiragana after kanji that is searched for an inflection ending:
+/// べさせられる is one of the longest.
+const MAX_OKURIGANA: usize = 6;
+
+/// The end of the Japanese word that starts at `start`: the run of the same
+/// kind of character. Kanji take the hiragana after them up to a common
+/// inflection ending (読んだ, 高かった) and none when no ending is near, and a
+/// long run of hiragana gives up the particles at its end.
+fn japanese_word_end(line: &[char], boundaries: &[bool], start: usize) -> usize {
+    let script = script_of(line[start]);
+    // A variation selector or another mark stays with the character before it.
+    let attached = |end: usize| !boundaries[end] && words::is_attached(line[end]);
+    let mut end = start + 1;
+    while end < line.len() && (script_of(line[end]) == script || attached(end)) {
+        end += 1;
+    }
+    if script == Script::Kanji {
+        let mut at = end;
+        let mut hiragana = 0;
+        while at < line.len() && hiragana < MAX_OKURIGANA {
+            if script_of(line[at]) == Script::Hiragana {
+                hiragana += 1;
+            } else if !attached(at) {
+                break;
+            }
+            at += 1;
+            if ENDINGS
+                .iter()
+                .any(|ending| ends_with(&line[end..at], ending))
+            {
+                while at < line.len() && attached(at) {
+                    at += 1;
+                }
+                return at;
+            }
+        }
+    }
+    if script == Script::Hiragana && end - start > 6 {
+        while end - start > 2
+            && matches!(
+                line[end - 1],
+                'は' | 'が' | 'を' | 'に' | 'へ' | 'と' | 'の' | 'も'
+            )
+        {
+            end -= 1;
+        }
+    }
+    end
+}
+
+fn ends_with(text: &[char], ending: &str) -> bool {
+    let mut text = text.iter().rev();
+    ending.chars().rev().all(|c| text.next() == Some(&c))
+}
+
+/// The end of the word of another script that starts at `start`: the next word
+/// boundary of UAX #29, and past a hyphen between two letters.
+fn other_word_end(line: &[char], boundaries: &[bool], start: usize) -> usize {
+    let next = |mut end: usize| {
+        while end < line.len() && !boundaries[end] {
+            end += 1;
+        }
+        end
+    };
+    let mut end = next(start + 1);
+    while end + 1 < line.len()
+        && line[end] == '-'
+        && line[end - 1].is_alphabetic()
+        && line[end + 1].is_alphabetic()
+        && script_of(line[end + 1]) == Script::Other
+    {
+        end = next(end + 2);
+    }
+    end
+}
+
+/// The words of one line of text, as ranges of its characters, in order.
+/// Spaces and punctuation are in none of them. No morphological analysis is
+/// done.
+fn words_of(line: &[char]) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let boundaries = words::word_boundaries(line);
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        while start < line.len() {
+            let end = if script_of(line[start]) == Script::Other {
+                other_word_end(line, &boundaries, start)
+            } else {
+                japanese_word_end(line, &boundaries, start)
+            };
+            let from = std::mem::replace(&mut start, end);
+            if line[from..end].iter().any(|c| c.is_alphanumeric()) {
+                return Some((from, end));
+            }
+        }
+        None
+    })
+}
+
+/// The lines of `text`, each with the offset of its first character and its
+/// length in characters.
+fn lines_of(text: &str) -> impl Iterator<Item = (usize, usize, &str)> {
+    let mut next = 0;
+    text.split('\n').map(move |line| {
+        let (start, len) = (next, line.chars().count());
+        next += len + 1;
+        (start, len, line)
+    })
+}
+
+/// The word of `text` that holds the character at `at`, or else the one that
+/// holds the character before it (a caret just after a word).
+fn word_at(text: &str, at: usize) -> Option<(usize, usize)> {
+    let holding = |at: usize| {
+        let (start, _, line) = lines_of(text).find(|&(start, len, _)| at < start + len)?;
+        let at = at.checked_sub(start)?;
+        let line: Vec<char> = line.chars().collect();
+        let found = words_of(&line)
+            .take_while(|&(from, _)| from <= at)
+            .find(|&(_, to)| at < to);
+        found.map(|(from, to)| (start + from, start + to))
+    };
+    holding(at).or_else(|| at.checked_sub(1).and_then(holding))
+}
+
+/// [`word_at`] in the text of a chapter as `position` takes it: a position
+/// past the end is the last character, and the characters of `hidden` are left
+/// out, with what is around them joined. A position in hidden text is the last
+/// shown character before it.
+pub(crate) fn word_in_chapter(
+    book: &Book,
+    position: BookPosition,
+    hidden: &[TextRange],
+) -> Option<ChapterRange> {
+    let chapter = book.chapters.get(position.chapter_index)?;
+    let plain = crate::book::chapter_plain_text(chapter);
+    let len = plain.chars().count();
+    let at = position.char_offset.get().min(len.checked_sub(1)?);
+    let (start, end) = if hidden.is_empty() {
+        word_at(&plain, at)?
+    } else {
+        let mut ranges = hidden.iter().peekable();
+        // `origin` holds where in the chapter each shown character is.
+        let (mut shown, mut origin) = (String::new(), Vec::new());
+        for (index, c) in plain.chars().enumerate() {
+            while ranges.next_if(|range| range.end().get() <= index).is_some() {}
+            if ranges
+                .peek()
+                .is_none_or(|range| index < range.start().get())
+            {
+                shown.push(c);
+                origin.push(index);
+            }
+        }
+        let at = origin
+            .partition_point(|&index| index <= at)
+            .saturating_sub(1);
+        let (start, end) = word_at(&shown, at)?;
+        (origin[start], origin[end - 1] + 1)
+    };
+    Some(ChapterRange::new(
+        position.chapter_index,
+        text_range(start, end),
+    ))
+}
+
+fn text_range(start: usize, end: usize) -> TextRange {
+    TextRange::new(CharOffset::new(start), CharOffset::new(end))
+}
+
+impl Book {
+    /// The word at `position`, or the word that ends just before it. `None`
+    /// when there is neither, or the chapter does not exist. A position past
+    /// the end of the chapter is taken as its last character. A book alone
+    /// does not know which text a layout hides, so hidden text has its words;
+    /// [`BookSession::word_range_at`](crate::BookSession::word_range_at)
+    /// leaves it out.
+    ///
+    /// Words are the ones [`assist::dictionary_lookup`](dictionary_lookup)
+    /// looks up. Japanese is split where the kind of character changes; kanji
+    /// keep the hiragana that follows them up to a common inflection ending,
+    /// and none of it when there is no such ending near. No ending more than
+    /// six hiragana away is looked for, so a longer inflection leaves the
+    /// kanji as one word and the hiragana after them as the next. Chinese is
+    /// not split into words: a run of its characters is one word. Other writing is split
+    /// at the word boundaries of UAX #29, with hyphenated words kept whole. No
+    /// morphological analysis is done. Thai and other writing without spaces
+    /// between words is split into groups of characters.
+    pub fn word_range_at(&self, position: BookPosition) -> Option<ChapterRange> {
+        crate::book::guarded_default(|| word_in_chapter(self, position, &[]))
+    }
+
+    /// The words of a chapter in order, split as for
+    /// [`word_range_at`](Self::word_range_at). Spaces and punctuation are in
+    /// none of them. Empty when the chapter does not exist.
+    pub fn word_ranges(&self, chapter_index: usize) -> Vec<TextRange> {
+        let all = text_range(0, usize::MAX);
+        self.word_ranges_in(ChapterRange::new(chapter_index, all))
+    }
+
+    /// The words of [`word_ranges`](Self::word_ranges) that share a character
+    /// with `range`, such as the words of a page. A word that only starts or
+    /// ends inside `range` is given whole.
+    pub fn word_ranges_in(&self, range: ChapterRange) -> Vec<TextRange> {
+        crate::book::guarded_default(|| {
+            let mut ranges = Vec::new();
+            let (from, to) = (range.range().start().get(), range.range().end().get());
+            let Some(chapter) = self.chapters.get(range.chapter_index()) else {
+                return ranges;
+            };
+            if from >= to {
+                return ranges;
+            }
+            let plain = crate::book::chapter_plain_text(chapter);
+            for (start, len, line) in lines_of(&plain) {
+                if start >= to {
+                    break;
+                }
+                if start + len <= from {
+                    continue;
+                }
+                let line: Vec<char> = line.chars().collect();
+                ranges.extend(
+                    words_of(&line)
+                        .map(|(first, after)| (start + first, start + after))
+                        .skip_while(|&(_, after)| after <= from)
+                        .take_while(|&(first, _)| first < to)
+                        .map(|(first, after)| text_range(first, after)),
+                );
+            }
+            ranges
+        })
     }
 }
 
@@ -290,77 +544,13 @@ pub fn dictionary_lookup(
     crate::book::guarded_default(|| {
         let (chapter_index, char_offset) = (position.chapter_index, position.char_offset);
         let chapter = book.chapters.get(chapter_index)?;
-        let plain: Vec<char> = crate::book::chapter_plain_text(chapter).chars().collect();
-        if plain.is_empty() {
-            return None;
-        }
-        let mut at = char_offset.get().min(plain.len() - 1);
-        if script_of(plain[at]) == Script::Other && at > 0 {
-            at -= 1;
-        }
-        let script = script_of(plain[at]);
-        if script == Script::Other {
-            return None;
-        }
-        // Kanji compounds absorb following okurigana for verbs and
-        // adjectives (読んだ, 高かった); pure kana runs stay whole
-        // but stop before particles when the run is long.
-        let mut start = at;
-        while start > 0 && script_of(plain[start - 1]) == script {
-            start -= 1;
-        }
-        let mut end = at + 1;
-        while end < plain.len() && script_of(plain[end]) == script {
-            end += 1;
-        }
-        if script == Script::Kanji {
-            while end < plain.len() && script_of(plain[end]) == Script::Hiragana {
-                end += 1;
-                // Stop after common inflection endings.
-                let tail: String = plain[start..end].iter().collect();
-                if [
-                    "んだ",
-                    "んだ。",
-                    "った",
-                    "いて",
-                    "いで",
-                    "して",
-                    "くない",
-                    "かった",
-                    "ます",
-                    "ました",
-                    "たい",
-                    "れる",
-                    "られる",
-                    "せる",
-                    "させる",
-                ]
-                .iter()
-                .any(|e| tail.ends_with(e))
-                {
-                    break;
-                }
-            }
-        }
-        if script == Script::Hiragana && end - start > 6 {
-            // Long kana runs are usually phrases; trim trailing
-            // particles from the lookup span.
-            while end - start > 2
-                && matches!(
-                    plain[end - 1],
-                    'は' | 'が' | 'を' | 'に' | 'へ' | 'と' | 'の' | 'も'
-                )
-            {
-                end -= 1;
-            }
-        }
-        let word: String = plain[start..end].iter().collect();
-        let before: String = plain[start.saturating_sub(context_chars)..start]
-            .iter()
-            .collect();
-        let after: String = plain[end..(end + context_chars).min(plain.len())]
-            .iter()
-            .collect();
+        let plain = crate::book::chapter_plain_text(chapter);
+        let at = char_offset.get().min(plain.chars().count().checked_sub(1)?);
+        let (start, end) = word_at(&plain, at)?;
+        let slice =
+            |from: usize, len: usize| -> String { plain.chars().skip(from).take(len).collect() };
+        let word = slice(start, end - start);
+        let before_start = start.saturating_sub(context_chars);
         Some(DictionaryLookup {
             range: ChapterRange::new(
                 chapter_index,
@@ -368,8 +558,8 @@ pub fn dictionary_lookup(
             ),
             lemma_candidates: lemma_candidates(&word),
             word,
-            before,
-            after,
+            before: slice(before_start, start - before_start),
+            after: slice(end, context_chars),
         })
     })
 }
@@ -634,5 +824,193 @@ mod tests {
         assert_eq!(found.1, "");
         assert_eq!(found.0, "あいうえお");
         assert!(hit_context(&book, &hit(0, 1), 1).is_some());
+    }
+
+    #[test]
+    fn words_are_the_ones_the_lookup_finds() {
+        let book = book(
+            "<html><body><p>彼は“don't stop”と読んだ。</p>\
+             <p>café 3.14 A4 well-known コンピュータ・ワールド ไทย</p></body></html>",
+        );
+        let text: Vec<char> = crate::book::chapter_plain_text(&book.chapters[0])
+            .chars()
+            .collect();
+        let slice = |range: TextRange| -> String {
+            text[range.start().get()..range.end().get()]
+                .iter()
+                .collect()
+        };
+        let ranges = book.word_ranges(0);
+        let words: Vec<String> = ranges.iter().map(|&range| slice(range)).collect();
+        assert_eq!(
+            words[..11],
+            [
+                "彼",
+                "は",
+                "don't",
+                "stop",
+                "と",
+                "読んだ",
+                "café",
+                "3.14",
+                "A4",
+                "well-known",
+                "コンピュータ・ワールド"
+            ]
+        );
+        for range in &ranges {
+            let found = book
+                .word_range_at(BookPosition::new(0, range.start()))
+                .unwrap();
+            assert_eq!(found.range(), *range);
+        }
+        // Every position answers the same word as the lookup, one of the list.
+        for at in 0..=text.len() {
+            let position = BookPosition::new(0, CharOffset::new(at));
+            let found = book.word_range_at(position).map(|found| found.range());
+            let looked = dictionary_lookup(&book, position, 0);
+            assert_eq!(found, looked.map(|looked| looked.range.range()), "{at}");
+            if let Some(found) = found {
+                assert!(ranges.contains(&found), "{at}: {}", slice(found));
+            }
+        }
+        assert!(book.word_ranges(1).is_empty());
+        assert_eq!(
+            book.word_range_at(BookPosition::new(1, CharOffset::new(0))),
+            None
+        );
+    }
+
+    /// The words of a chapter as strings.
+    fn words(xhtml: &str) -> Vec<String> {
+        let book = book(xhtml);
+        let text: Vec<char> = crate::book::chapter_plain_text(&book.chapters[0])
+            .chars()
+            .collect();
+        book.word_ranges(0)
+            .iter()
+            .map(|range| {
+                text[range.start().get()..range.end().get()]
+                    .iter()
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn kanji_take_hiragana_only_up_to_a_near_ending() {
+        for (text, expected) in [
+            (
+                "彼はとてもうれしかった",
+                &["彼", "はとてもうれしかった"][..],
+            ),
+            ("私が読んだ本", &["私", "が", "読んだ", "本"]),
+            ("行かせていただきます", &["行", "かせていただきます"]),
+            (
+                "高かったら食べさせられる",
+                &["高かった", "ら", "食べさせられる"],
+            ),
+            ("時々、人々", &["時々", "人々"]),
+            ("コーヒーﾃﾞｰﾀ", &["コーヒーﾃﾞｰﾀ"]),
+            (
+                "漢\u{e0100}字のか\u{3099}",
+                &["漢\u{e0100}字", "のか\u{3099}"],
+            ),
+            ("読\u{e0100}んだ", &["読\u{e0100}んだ"]),
+            ("春眠不覚暁。处处闻啼鸟。", &["春眠不覚暁", "处处闻啼鸟"]),
+        ] {
+            assert_eq!(words(&format!("<p>{text}</p>")), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn hyphens_and_apostrophes_join_only_between_letters() {
+        for (text, expected) in [
+            ("a- -a", &["a", "a"][..]),
+            ("a--b", &["a", "b"]),
+            ("a-あ", &["a", "あ"]),
+            ("isn’t it", &["isn’t", "it"]),
+        ] {
+            assert_eq!(words(&format!("<p>{text}</p>")), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn words_stop_at_lines_cells_and_ruby_readings() {
+        let xhtml = "<p>前<br/>後</p><table><tr><td>上</td><td>下</td></tr></table>\
+                     <p><ruby>漢字<rt>かんじ</rt></ruby></p>";
+        assert_eq!(words(xhtml), ["前", "後", "上", "下", "漢字"]);
+
+        let book = book(xhtml);
+        let length = crate::book::chapter_plain_text(&book.chapters[0])
+            .chars()
+            .count();
+        // A position at a line end takes the word before it, and one past the
+        // end of the chapter takes the last word.
+        for at in [length, length + 100] {
+            let found = book.word_range_at(BookPosition::new(0, CharOffset::new(at)));
+            assert_eq!(
+                found.map(|found| found.range()),
+                book.word_ranges(0).last().copied()
+            );
+        }
+
+        let empty = self::book("<p></p>");
+        let first = BookPosition::new(0, CharOffset::new(0));
+        assert_eq!(empty.word_range_at(first), None);
+        assert_eq!(empty.sentence_range_at(first), None);
+        assert!(empty.word_ranges(0).is_empty());
+    }
+
+    #[test]
+    fn words_in_a_range_are_those_that_share_a_character_with_it() {
+        let book = book("<p>one two three</p><p>four five</p>");
+        let all = book.word_ranges(0);
+        let length = crate::book::chapter_plain_text(&book.chapters[0])
+            .chars()
+            .count();
+        for from in 0..=length {
+            for to in from..=length {
+                let range = ChapterRange::new(0, text_range(from, to));
+                let shared: Vec<TextRange> = all
+                    .iter()
+                    .copied()
+                    .filter(|word| from < to && word.start().get() < to && word.end().get() > from)
+                    .collect();
+                assert_eq!(book.word_ranges_in(range), shared, "{from}..{to}");
+            }
+        }
+        let other = ChapterRange::new(1, text_range(0, 1));
+        assert!(book.word_ranges_in(other).is_empty());
+    }
+
+    #[test]
+    fn finding_words_takes_time_in_proportion_to_the_chapter() {
+        use crate::test_scaling::{assert_not_quadratic, repeat_timed, Stopwatch};
+
+        for (label, unit, n) in [
+            ("kana after a kanji", "あ", 100_000),
+            ("a long line of letters", "a-", 50_000),
+            ("kanji and kana without a line break", "彼はとても", 20_000),
+        ] {
+            let chapter = |n: usize| book(&format!("<p>漢{}</p>", unit.repeat(n)));
+            assert_not_quadratic(&format!("word_ranges: {label}"), n, |n| {
+                let book = chapter(n);
+                repeat_timed(3, || {
+                    let begin = Stopwatch::start();
+                    drop(book.word_ranges(0));
+                    begin.elapsed()
+                })
+            });
+            assert_not_quadratic(&format!("word_range_at: {label}"), n, |n| {
+                let book = chapter(n);
+                let middle = BookPosition::new(0, CharOffset::new(n / 2));
+                repeat_timed(3, || {
+                    let begin = Stopwatch::start();
+                    std::hint::black_box(book.word_range_at(middle));
+                    begin.elapsed()
+                })
+            });
+        }
     }
 }

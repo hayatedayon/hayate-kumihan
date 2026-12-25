@@ -19,13 +19,15 @@
 //! assert_eq!(ssml.marks[0].range, segments[0].range);
 //! ```
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::sync::Arc;
 
 use crate::assist::ruby_reading_of;
 use crate::book::{Book, NonLinear};
-use crate::html::{parse_chapter_without_relations, Block};
+use crate::css::own_lang_attr;
+use crate::html::{parse_chapter_without_relations, Block, ElemId, ParsedChapter};
 use crate::{BookPosition, ChapterRange, CharOffset, TextRange};
 
 /// How the readings of ruby are used.
@@ -114,6 +116,12 @@ pub struct SpeechSegment {
     /// ruby that has a reading is replaced by the reading; otherwise it is
     /// the same as `text`.
     pub spoken: String,
+    /// The language of the sentence, as the book writes it: the `xml:lang` (or
+    /// `lang`) of the element that holds its first character or of the nearest
+    /// element around it that has one, and otherwise the language of the book.
+    /// `None` when neither says, or when the element says the language is not
+    /// known with an empty value.
+    pub language: Option<String>,
 }
 
 /// SSML options; see the fields.
@@ -127,8 +135,18 @@ pub struct SsmlOptions {
     /// The pause after each sentence, in milliseconds. Default 300. 0 puts
     /// no `<break>` in the document.
     pub sentence_break_ms: u32,
-    /// The `xml:lang` of the document. `None` uses the language of the book,
-    /// or `ja` when the book has none.
+    /// The `xml:lang` of the document, to correct the language of the book.
+    /// `None` uses the language of the book, or `ja` when the book has none.
+    ///
+    /// A given language stands for the language of the book and for the one
+    /// written on the root of a chapter (its `html` or `body` element), in
+    /// every chapter, also when the roots of the chapters differ. Without one,
+    /// the language of a root holds in its chapter.
+    ///
+    /// A sentence whose element writes another language than the document's is
+    /// wrapped in `<lang>`; `en` and `en-US` count as the same. A sentence
+    /// takes the language of its first character, so a change of language
+    /// inside a sentence is not marked.
     pub language: Option<String>,
 }
 
@@ -227,6 +245,79 @@ fn is_end_mark(c: char) -> bool {
 /// 文ごとに呼ぶ。字の並びは読む字だけで、`[start, end)` はその中の位置、続く範囲は章の本文の中の位置。
 type EachSentence<'a> = dyn FnMut(&[char], usize, usize, Range<usize>, &mut Readings) + 'a;
 
+/// [`EachSentence`] に、文の最初の字の要素が示す言語を足したもの。示さなければ `None`。
+type EachOfChapter<'a> =
+    dyn FnMut(&[char], usize, usize, Range<usize>, &mut Readings, Option<&Language>) + 'a;
+
+/// 要素が示す言語。
+#[derive(Clone, PartialEq)]
+struct Language {
+    /// 空の値で示さないと言っていれば空。
+    tag: Arc<str>,
+    /// 章の根（`html` と `body`）に書いた言語。本の言語の側と数える。
+    root: bool,
+}
+
+/// 本文の範囲と、そこの要素が示す言語。範囲は前から順で、重ならない。
+struct Languages(Vec<(usize, usize, Language)>);
+
+impl Languages {
+    fn of(parsed: &ParsedChapter) -> Self {
+        let mut found: HashMap<ElemId, Option<Language>> = HashMap::new();
+        let mut spans: Vec<(usize, usize, Language)> = Vec::new();
+        for (inline, range) in parsed.blocks.iter().flat_map(Block::inline_ranges) {
+            if range.is_empty() {
+                continue;
+            }
+            let elem = inline.elem();
+            let language = match found.get(&elem) {
+                Some(language) => language.clone(),
+                None => {
+                    // 祖先をたどった道の要素にも、同じ答えを控える（深い入れ子で二乗にしない）。
+                    let mut path = Vec::new();
+                    let mut at = Some(elem);
+                    let mut language = None;
+                    while let Some(id) = at {
+                        if let Some(known) = found.get(&id) {
+                            language = known.clone();
+                            break;
+                        }
+                        path.push(id);
+                        let element = parsed.elems.get(id);
+                        if let Some(value) = own_lang_attr(element) {
+                            language = Some(Language {
+                                tag: Arc::from(value.trim()),
+                                root: matches!(element.tag.as_str(), "html" | "body"),
+                            });
+                            break;
+                        }
+                        at = parsed.elems.parent(id);
+                    }
+                    for id in path {
+                        found.insert(id, language.clone());
+                    }
+                    language
+                }
+            };
+            let Some(language) = language else { continue };
+            let (start, end) = (range.start().get(), range.end().get());
+            match spans.last_mut() {
+                Some(last) if last.1 == start && last.2 == language => last.1 = end,
+                _ => spans.push((start, end, language)),
+            }
+        }
+        Self(spans)
+    }
+
+    fn at(&self, offset: usize) -> Option<&Language> {
+        let after = self.0.partition_point(|&(_, end, _)| end <= offset);
+        self.0
+            .get(after)
+            .filter(|&&(start, ..)| start <= offset)
+            .map(|(.., language)| language)
+    }
+}
+
 /// 文の中の 1 かたまり。ルビの読みを使うときは、基底の字をまとめて置き換える。
 enum PartRef<'a> {
     Text(&'a [char]),
@@ -270,6 +361,62 @@ pub fn speech_segments(
     crate::book::guarded_default(|| segments_without(book, chapter_index, options, &[]))
 }
 
+/// The sentence of the chapter at `position`, with the characters of `hidden`
+/// not read. A position past the end of the chapter is its last character.
+pub(crate) fn sentence_in_chapter(
+    book: &Book,
+    position: BookPosition,
+    hidden: &[TextRange],
+) -> Option<ChapterRange> {
+    let chapter = book.chapters.get(position.chapter_index)?;
+    let chars: Vec<char> = parse_chapter_without_relations(&chapter.xhtml, &chapter.href)
+        .plain_text
+        .chars()
+        .collect();
+    let mut at = position.char_offset.get();
+    if at >= chars.len() {
+        // The last character that is read and is not a space or a line break.
+        at = (0..chars.len()).rev().find(|&index| {
+            !chars[index].is_whitespace()
+                && !hidden
+                    .iter()
+                    .any(|range| range.contains(CharOffset::new(index)))
+        })?;
+    }
+    let mut found = None;
+    each_sentence(
+        &chars,
+        hidden,
+        Vec::new(),
+        DEFAULT_MAX_SEGMENT_CHARS,
+        (Some(at), None),
+        1,
+        &mut |_, _, _, range, _| {
+            if range.start <= at {
+                found = Some(chapter_range(
+                    position.chapter_index,
+                    range.start,
+                    range.end,
+                ));
+            }
+        },
+    );
+    found
+}
+
+impl Book {
+    /// The sentence that holds `position`, split as [`speech_segments`] splits
+    /// it with the default options. A position past the end of the chapter is
+    /// taken as its last character. `None` between sentences and when the
+    /// chapter is empty or does not exist. A book alone does not know which
+    /// text a layout hides, so hidden text is part of its sentences;
+    /// [`BookSession::sentence_range_at`](crate::BookSession::sentence_range_at)
+    /// leaves it out.
+    pub fn sentence_range_at(&self, position: BookPosition) -> Option<ChapterRange> {
+        crate::book::guarded_default(|| sentence_in_chapter(self, position, &[]))
+    }
+}
+
 /// `speech_segments` と同じ。`hidden`（章の本文の範囲、前から順）の字は読まない。
 pub(crate) fn segments_without(
     book: &Book,
@@ -284,7 +431,12 @@ pub(crate) fn segments_without(
         options,
         hidden,
         MAX_SENTENCES_PER_CHAPTER,
-        &mut |chars, start, end, range, readings| {
+        &mut |chars, start, end, range, readings, language| {
+            let language = language
+                .map(|language| &*language.tag)
+                .or(book.metadata.language.as_deref())
+                .filter(|language| !language.is_empty())
+                .map(str::to_string);
             let text: String = chars[start..end].iter().collect();
             let mut spoken = String::new();
             readings.visit(chars, start, end, &mut |part| match part {
@@ -295,6 +447,7 @@ pub(crate) fn segments_without(
                 range: chapter_range(chapter_index, range.start, range.end),
                 text,
                 spoken,
+                language,
             });
         },
     );
@@ -378,6 +531,8 @@ pub(crate) fn in_window(options: &SpeechOptions, chapter_index: usize) -> bool {
 
 struct SsmlWriter<'a> {
     out: String,
+    /// The `xml:lang` of the document.
+    language: String,
     marks: Vec<SsmlMark>,
     options: &'a SsmlOptions,
     truncated: bool,
@@ -390,6 +545,7 @@ impl<'a> SsmlWriter<'a> {
             .as_deref()
             .or(book.metadata.language.as_deref())
             .unwrap_or("ja");
+        let language = lang.to_string();
         let mut out = String::new();
         out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
         out.push_str(
@@ -398,6 +554,7 @@ impl<'a> SsmlWriter<'a> {
         push_escaped(&mut out, lang.chars());
         out.push_str("\">\n");
         Self {
+            language,
             out,
             marks: Vec::new(),
             options,
@@ -408,6 +565,7 @@ impl<'a> SsmlWriter<'a> {
     /// 章の文を、文ごとの確保をせずに、本文から直に書き出す。
     fn chapter(&mut self, book: &Book, chapter_index: usize, hidden: &[TextRange], limit: usize) {
         let options = self.options;
+        let document = self.language.as_str();
         let mut open = false;
         let cut = {
             let out = &mut self.out;
@@ -418,7 +576,7 @@ impl<'a> SsmlWriter<'a> {
                 &options.speech,
                 hidden,
                 limit,
-                &mut |chars, start, end, range, readings| {
+                &mut |chars, start, end, range, readings, language| {
                     if !open {
                         out.push_str("<p>\n");
                         open = true;
@@ -431,6 +589,17 @@ impl<'a> SsmlWriter<'a> {
                     }
                     let begin = out.len();
                     out.push_str("<s>");
+                    // A language given to the call stands for the book's and
+                    // the roots'; only the elements inside them differ.
+                    let other = language
+                        .filter(|language| options.language.is_none() || !language.root)
+                        .map(|language| &*language.tag)
+                        .filter(|tag| !tag.is_empty() && !same_language(tag, document));
+                    if let Some(other) = other {
+                        out.push_str("<lang xml:lang=\"");
+                        push_escaped(out, other.chars());
+                        out.push_str("\">");
+                    }
                     readings.visit(chars, start, end, &mut |part| match part {
                         PartRef::Text(text) => push_escaped(out, text.iter().copied()),
                         PartRef::Ruby { base, reading } => {
@@ -441,6 +610,9 @@ impl<'a> SsmlWriter<'a> {
                             out.push_str("</sub>");
                         }
                     });
+                    if other.is_some() {
+                        out.push_str("</lang>");
+                    }
                     out.push_str("</s>");
                     marks.push(SsmlMark {
                         name,
@@ -470,6 +642,15 @@ impl<'a> SsmlWriter<'a> {
     }
 }
 
+/// Whether one of the two language tags is the other or a more exact form of
+/// it, as `en-US` is of `en`.
+fn same_language(a: &str, b: &str) -> bool {
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    long.get(..short.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(short))
+        && matches!(long.as_bytes().get(short.len()), None | Some(b'-'))
+}
+
 fn chapter_range(chapter_index: usize, start: usize, end: usize) -> ChapterRange {
     ChapterRange::new(
         chapter_index,
@@ -485,7 +666,7 @@ fn read_chapter(
     options: &SpeechOptions,
     hidden: &[TextRange],
     limit: usize,
-    each: &mut EachSentence,
+    each: &mut EachOfChapter,
 ) -> bool {
     let Some(chapter) = book.chapters.get(chapter_index) else {
         return false;
@@ -540,7 +721,8 @@ fn read_chapter(
     } else {
         Vec::new()
     };
-    // 解析の結果は、文を切る前に手放す（文字の並びと読みだけを持つ）。
+    let languages = Languages::of(&parsed);
+    // 解析の結果は、文を切る前に手放す（文字の並びと読みと言語だけを持つ）。
     drop(parsed);
     each_sentence(
         &chars,
@@ -549,7 +731,10 @@ fn read_chapter(
         max,
         (first_end_after, last_start_before),
         limit,
-        each,
+        &mut |chars, start, end, range, readings| {
+            let language = languages.at(range.start);
+            each(chars, start, end, range, readings, language);
+        },
     )
 }
 
@@ -950,6 +1135,123 @@ mod tests {
             ..Default::default()
         }
         .into_book()
+    }
+
+    #[test]
+    fn sentences_carry_their_language_and_are_found_by_position() {
+        let mut book = book_of(
+            "<html><body><p lang=\"en\">Hello. World.</p><p>日本語です。<span lang=\"\">不明。</span></p>\
+             <p xml:lang=\"fr\">Bonjour.</p></body></html>",
+        );
+        book.metadata.language = Some("ja".to_string());
+        let segments = speech_segments(&book, 0, &SpeechOptions::default());
+        let languages: Vec<_> = segments.iter().map(|s| s.language.as_deref()).collect();
+        assert_eq!(
+            languages,
+            [Some("en"), Some("en"), Some("ja"), None, Some("fr")]
+        );
+        let length = crate::book::chapter_plain_text(&book.chapters[0])
+            .chars()
+            .count();
+        for at in 0..=length + 1 {
+            let found = book.sentence_range_at(BookPosition::new(0, CharOffset::new(at)));
+            let taken = CharOffset::new(at.min(length - 1));
+            let held = segments
+                .iter()
+                .map(|s| s.range)
+                .find(|r| r.range().contains(taken));
+            assert_eq!(found, held, "{at}");
+        }
+        assert_eq!(
+            book.sentence_range_at(BookPosition::new(1, CharOffset::new(0))),
+            None
+        );
+
+        let ssml = chapter_ssml(&book, 0, &SsmlOptions::default());
+        assert!(
+            ssml.text
+                .contains("<s><lang xml:lang=\"en\">Hello.</lang></s>"),
+            "{}",
+            ssml.text
+        );
+        assert!(ssml.text.contains("<s>日本語です。</s>"), "{}", ssml.text);
+        assert!(ssml.text.contains("<s>不明。</s>"), "{}", ssml.text);
+        let options = SsmlOptions {
+            language: Some("EN".to_string()),
+            ..SsmlOptions::default()
+        };
+        let ssml = chapter_ssml(&book, 0, &options);
+        assert!(ssml.text.contains("<s>Hello.</s>"), "{}", ssml.text);
+        assert!(ssml.text.contains("<s>日本語です。</s>"), "{}", ssml.text);
+        assert!(
+            ssml.text
+                .contains("<s><lang xml:lang=\"fr\">Bonjour.</lang></s>"),
+            "{}",
+            ssml.text
+        );
+    }
+
+    #[test]
+    fn a_given_language_stands_for_the_book_and_the_roots_of_chapters() {
+        let japanese = "<html lang=\"ja\"><body><p>本の言語。</p>\
+            <p lang=\"fr\">Bonjour.</p></body></html>";
+        let german = "<html><body xml:lang=\"de\"><p>Hallo.</p></body></html>";
+        let book = BookParts {
+            chapters: vec![
+                chapter("a.xhtml", japanese, true),
+                chapter("b.xhtml", german, true),
+            ],
+            ..Default::default()
+        }
+        .into_book();
+        let english = SsmlOptions {
+            language: Some("en".to_string()),
+            ..SsmlOptions::default()
+        };
+        let ssml = book_ssml(&book, &english).text;
+        assert!(ssml.contains("<s>本の言語。</s>"), "{ssml}");
+        assert!(ssml.contains("<s>Hallo.</s>"), "{ssml}");
+        assert!(
+            ssml.contains("<lang xml:lang=\"fr\">Bonjour.</lang>"),
+            "{ssml}"
+        );
+
+        // Without one, each root holds in its chapter.
+        let ssml = book_ssml(&book, &SsmlOptions::default()).text;
+        assert!(ssml.contains("<s>本の言語。</s>"), "{ssml}");
+        assert!(
+            ssml.contains("<lang xml:lang=\"de\">Hallo.</lang>"),
+            "{ssml}"
+        );
+        let german = speech_segments(&book, 1, &SpeechOptions::default());
+        assert_eq!(german[0].language.as_deref(), Some("de"));
+    }
+
+    #[test]
+    fn ssml_wraps_only_a_language_that_is_another_one() {
+        let mut book = book_of(
+            "<html><body><p>本の言語。</p><p lang=\"en\">English.</p>\
+             <p lang=\"a&quot;&lt;&amp;\">Odd.</p></body></html>",
+        );
+        book.metadata.language = Some("ja".to_string());
+        let ssml = |language: &str| {
+            let options = SsmlOptions {
+                language: Some(language.to_string()),
+                ..SsmlOptions::default()
+            };
+            chapter_ssml(&book, 0, &options).text
+        };
+        // A given language corrects the book's: text without its own takes it.
+        assert!(ssml("fr").contains("<s>本の言語。</s>"));
+        assert!(ssml("fr").contains("<lang xml:lang=\"en\">English.</lang>"));
+        assert!(ssml("en-US").contains("<s>English.</s>"));
+        assert!(ssml("eng").contains("<lang xml:lang=\"en\">"));
+        assert!(ssml("ja").contains("<lang xml:lang=\"a&quot;&lt;&amp;\">Odd.</lang>"));
+
+        book.metadata.language = Some(String::new());
+        let segments = speech_segments(&book, 0, &SpeechOptions::default());
+        assert_eq!(segments[0].language, None);
+        assert_eq!(segments[1].language.as_deref(), Some("en"));
     }
 
     fn texts(segments: &[SpeechSegment]) -> Vec<&str> {

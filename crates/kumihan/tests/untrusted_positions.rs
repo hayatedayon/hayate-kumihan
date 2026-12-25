@@ -10,7 +10,7 @@ use hayate_kumihan::reading::{
     bookmark_heading, dictionary_context, page_excerpt, reading_progress,
 };
 use hayate_kumihan::{
-    BookPosition, BookRange, ChapterRange, CharOffset, Color, Highlight, TextRange,
+    BookPosition, BookRange, ChapterRange, CharOffset, Color, Engine, Highlight, TextRange,
 };
 
 const EXTREMES: [usize; 5] = [0, 1, 4, usize::MAX - 1, usize::MAX];
@@ -23,6 +23,8 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
     let book = book.unwrap();
     assert!(!pages.is_empty(), "{errors:?}");
     let chapter_cfi = book.chapter_cfi(0).unwrap();
+    let mut session = Engine::new().session(book.clone()).unwrap();
+    let settings = small_settings();
 
     let numbers = [
         f32::NAN,
@@ -56,6 +58,11 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
             let _ = bookmark_heading(&book, at);
             let _ = reading_progress(&book, at);
             let _ = hayate_kumihan::assist::dictionary_lookup(&book, at, offset);
+            let _ = book.word_range_at(at);
+            let _ = book.sentence_range_at(at);
+            let _ = book.word_ranges(chapter);
+            let _ = session.word_range_at(&settings, at);
+            let _ = session.sentence_range_at(&settings, at);
             let _ = book.cfi_for_position(at);
             let _ = chapter_cfi.cfi_for(CharOffset::new(offset));
             let _ = chapter_cfi.cfi_with_text(CharOffset::new(offset), offset);
@@ -67,6 +74,7 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
                 let _ = in_chapter.intersects(in_chapter);
                 let _ = in_chapter.len();
                 let _ = book.text_in(in_chapter);
+                let _ = book.word_ranges_in(in_chapter);
                 let _ = book.cfi_for_chapter_range(in_chapter);
                 let _ = chapter_cfi.cfi_for_range(range);
                 let _ = dictionary_context(&book, in_chapter, other);

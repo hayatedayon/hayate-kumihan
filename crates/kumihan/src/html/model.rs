@@ -92,6 +92,19 @@ pub enum Inline {
 }
 
 impl Inline {
+    /// この行内が置かれた要素。
+    pub(crate) fn elem(&self) -> ElemId {
+        match self {
+            Inline::Text { ctx, .. }
+            | Inline::Ruby { ctx, .. }
+            | Inline::Math { ctx, .. }
+            | Inline::Image { ctx, .. }
+            | Inline::Svg { ctx, .. }
+            | Inline::CellEnd { ctx, .. } => ctx.elem,
+            Inline::Break { elem, .. } => *elem,
+        }
+    }
+
     pub fn char_offset(&self) -> usize {
         match self {
             Inline::Text { char_offset, .. }
