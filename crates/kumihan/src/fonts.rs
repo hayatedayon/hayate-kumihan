@@ -6,7 +6,7 @@
 //! image of a glyph from its placement and the [`Fonts`] with
 //! [`Fonts::glyph_image`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -113,6 +113,18 @@ impl GlyphFlags {
     /// `GlyphPlacement::flags` は落とす。表示項目の大きさを変えないために、ここに置く。
     /// 印は 1 バイトに収める（`Glyph` と `GlyphPlacement` の大きさに効く）。
     const CONTINUES_CLUSTER: Self = Self(1 << 6);
+    /// 90 度回して描くとき、墨を列の中央に置く（縦組みのダッシュ・リーダー・罫線）。同じ字でも
+    /// 欧文の中のものには付けず、基線でそろえる。`CONTINUES_CLUSTER` と同じく中だけで使う。
+    const CENTRED_ACROSS: Self = Self(1 << 5);
+
+    pub(crate) fn set_centred_across(&mut self, centred: bool) {
+        self.0 =
+            (self.0 & !Self::CENTRED_ACROSS.0) | if centred { Self::CENTRED_ACROSS.0 } else { 0 };
+    }
+
+    pub(crate) const fn centred_across(self) -> bool {
+        self.contains(Self::CENTRED_ACROSS)
+    }
 
     pub(crate) fn set_continues_cluster(&mut self) {
         self.0 |= Self::CONTINUES_CLUSTER.0;
@@ -120,6 +132,11 @@ impl GlyphFlags {
 
     pub(crate) const fn continues_cluster(self) -> bool {
         self.contains(Self::CONTINUES_CLUSTER)
+    }
+
+    /// 描く欄のビットから、中で使う印も落とさずに作る。
+    pub(crate) const fn keep_all_bits(bits: u8) -> Self {
+        Self(bits)
     }
 
     /// No flag set.
@@ -602,6 +619,139 @@ pub(crate) fn weight_axis_of(system: &mut FontSystem, id: fontdb::ID) -> Option<
 /// a symbol subtable first, then the last format 12 subtable, or else the first Unicode one.
 /// (skrifa chooses among several Unicode subtables in another order, and a glyph number past
 /// `u16` would have to be cut.)
+/// 面の `vert`・`vrt2` の単独の置き換え。縦用の字形かどうかを、選ばれた字形で見るのに使う。
+#[derive(Debug, Default)]
+pub(crate) struct VerticalForms {
+    /// 置き換えた先の字形。
+    pub(crate) results: HashSet<u16>,
+    /// 置き換える前の字形から、先の字形。言語を指定しないときの置き換えだけを持つ（中国語や
+    /// 韓国語の字形を、引き直しに使わない）。
+    pub(crate) by_source: HashMap<u16, u16>,
+    /// 1 対 1 でない `vert`・`vrt2`（文脈つきなど）か、GSUB の代わりの `morx` を持つ。
+    contextual: bool,
+}
+
+impl VerticalForms {
+    /// `glyph` を縦用の字形とみなすか。`plain` は同じ字の cmap の字形。1 対 1 でない形でも
+    /// 縦用の字形を出し得る面では、cmap の字形と違い、その字に 1 対 1 の縦用が無いときも縦用と
+    /// みなす（欧文用に替わった字形を立てることがあるが、縦用の字形をもう一度回さない側を取る）。
+    pub(crate) fn is_vertical(&self, glyph: u16, plain: Option<u16>) -> bool {
+        self.results.contains(&glyph)
+            || (self.contextual
+                && plain != Some(glyph)
+                && plain.is_none_or(|plain| !self.by_source.contains_key(&plain)))
+    }
+}
+
+/// 壊れた GSUB や、同じ範囲を何度も指す表を読み続けないための、読む数の上限。
+const VERTICAL_FORMS_BUDGET: usize = 1 << 20;
+
+pub(crate) fn vertical_forms_of(system: &mut FontSystem, id: fontdb::ID) -> VerticalForms {
+    let mut forms = VerticalForms::default();
+    if let Some((font, index)) = loaded_face(system, id) {
+        read_vertical_forms(font.data(), index, &mut forms);
+    }
+    forms
+}
+
+fn read_vertical_forms(data: &[u8], index: u32, forms: &mut VerticalForms) -> Option<()> {
+    use skrifa::raw::tables::gsub::{SingleSubst, SubstitutionSubtables};
+    use skrifa::raw::{FontRef, TableProvider};
+
+    let font = FontRef::from_index(data, index).ok()?;
+    let morx = font
+        .table_data(skrifa::raw::types::Tag::new(b"morx"))
+        .is_some();
+    let Ok(gsub) = font.gsub() else {
+        forms.contextual = morx;
+        return None;
+    };
+    let features = gsub.feature_list().ok()?;
+    let lookups = gsub.lookup_list().ok()?.lookups();
+    let mut budget = VERTICAL_FORMS_BUDGET;
+    // 文字体系の既定の言語が使う機能。
+    let mut defaults = HashSet::new();
+    let scripts = gsub.script_list().ok()?;
+    for record in scripts.script_records() {
+        budget = budget.checked_sub(1)?;
+        let Ok(script) = record.script(scripts.offset_data()) else {
+            continue;
+        };
+        let Some(Ok(language)) = script.default_lang_sys() else {
+            continue;
+        };
+        for feature in language.feature_indices() {
+            budget = budget.checked_sub(1)?;
+            defaults.insert(usize::from(feature.get()));
+        }
+    }
+    // 参照の番号と、既定の言語の機能が使うか。
+    let mut wanted = BTreeMap::new();
+    for (at, record) in features.feature_records().iter().enumerate() {
+        budget = budget.checked_sub(1)?;
+        if !matches!(&record.feature_tag().to_be_bytes(), b"vert" | b"vrt2") {
+            continue;
+        }
+        let Ok(feature) = record.feature(features.offset_data()) else {
+            continue;
+        };
+        for lookup in feature.lookup_list_indices() {
+            budget = budget.checked_sub(1)?;
+            *wanted.entry(usize::from(lookup.get())).or_insert(false) |= defaults.contains(&at);
+        }
+    }
+    // GSUB に縦の置き換えが無い面は、`morx` が縦用の字形を出し得る。
+    forms.contextual = wanted.is_empty() && morx;
+    for (lookup, default) in wanted {
+        budget = budget.checked_sub(1)?;
+        let Ok(subtables) = lookups.get(lookup).and_then(|l| l.subtables()) else {
+            continue;
+        };
+        let SubstitutionSubtables::Single(subtables) = subtables else {
+            forms.contextual = true;
+            continue;
+        };
+        for subtable in subtables.iter() {
+            budget = budget.checked_sub(1)?;
+            match subtable {
+                Ok(SingleSubst::Format1(table)) => {
+                    let delta = table.delta_glyph_id();
+                    for from in table.coverage().ok()?.iter() {
+                        budget = budget.checked_sub(1)?;
+                        let from = from.to_u16();
+                        let to = from.wrapping_add_signed(delta);
+                        forms.results.insert(to);
+                        if default {
+                            forms.by_source.entry(from).or_insert(to);
+                        }
+                    }
+                }
+                Ok(SingleSubst::Format2(table)) => {
+                    let substitutes = table.substitute_glyph_ids();
+                    for (from, to) in table.coverage().ok()?.iter().zip(substitutes) {
+                        budget = budget.checked_sub(1)?;
+                        let to = to.get().to_u16();
+                        forms.results.insert(to);
+                        if default {
+                            forms.by_source.entry(from.to_u16()).or_insert(to);
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    Some(())
+}
+
+/// 字形の横の送りを、em を 1 とした値で返す。
+pub(crate) fn advance_of(system: &mut FontSystem, id: fontdb::ID, glyph: u16) -> Option<f32> {
+    let (font, index) = loaded_face(system, id)?;
+    let font = swash::FontRef::from_index(font.data(), index as usize)?;
+    let units = f32::from(font.metrics(&[]).units_per_em);
+    (units > 0.0).then(|| font.glyph_metrics(&[]).advance_width(glyph) / units)
+}
+
 pub(crate) fn cmap_glyph_of(system: &mut FontSystem, id: fontdb::ID, ch: char) -> Option<u16> {
     let (font, index) = loaded_face(system, id)?;
     let font = swash::FontRef::from_index(font.data(), index as usize)?;

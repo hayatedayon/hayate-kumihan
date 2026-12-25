@@ -6,8 +6,9 @@ use super::{
     setting_families, tighten_yakumono, FamilyChoice, Glyph, GlyphDeco, Item, RunStyle,
     SettingFamily,
 };
+use crate::css::TextOrientation;
 use crate::display::DisplayEffects;
-use crate::fonts::FontSystem;
+use crate::fonts::{FontSystem, VerticalForms};
 use crate::{FontAlias, GenericFamily};
 use fontdb::{Family, Stretch, Style, Weight};
 use std::collections::{BTreeMap, HashMap};
@@ -25,6 +26,8 @@ pub(super) const MAX_CHAPTER_DOTS: usize = 200_000;
 
 pub(super) struct Shaper<'a> {
     pub(super) fs: &'a mut FontSystem,
+    /// 面ごとの `vert` の置き換えの覚え。
+    vertical_forms: HashMap<fontdb::ID, Rc<VerticalForms>>,
     /// 字の引き直しで、区間の中の 1 まとまりを整形している間は真。
     nested: bool,
     /// 引き直しの中の整形が取った、立てる字の差。外側の区間が引き直した字形に移して使う。
@@ -141,6 +144,7 @@ impl<'a> Shaper<'a> {
             .any(|face| !crate::fonts::is_book_face(face));
         Self {
             fs,
+            vertical_forms: HashMap::new(),
             nested: false,
             nested_shifts: HashMap::new(),
             math_dots: MAX_CHAPTER_DOTS,
@@ -1208,6 +1212,13 @@ impl Shaper<'_> {
         {
             self.vertical_double_quotes(&mut glyphs, size, style);
         }
+        if vertical
+            && glyphs
+                .iter()
+                .any(|g| is_dash(g.ch) || is_oriented_mark(g.ch))
+        {
+            self.vertical_lines(&mut glyphs, text, base_offset, size, style);
+        }
         // Missing glyphs (.notdef) would render as blank gaps;
         // substitute U+FFFD so the reader sees something is there.
         // Fallback itself is the font order's job: symbols and
@@ -1404,7 +1415,8 @@ impl Shaper<'_> {
             if g.glyph_id == 0 {
                 continue;
             }
-            if self.cmap_glyph(g.font_id, g.ch) != Some(g.glyph_id) {
+            let forms = self.vertical_forms(g.font_id);
+            if forms.is_vertical(g.glyph_id, self.cmap_glyph(g.font_id, g.ch)) {
                 // 字体の `vert` が、縦用の字形に置き換えた。
                 continue;
             }
@@ -1413,6 +1425,7 @@ impl Shaper<'_> {
             mark_style.link = None;
             mark_style.unicode_ranges = Vec::new();
             let mut buf = [0u8; 4];
+            let plain = self.cmap_glyph(g.font_id, substitute);
             let found = self
                 .shape(substitute.encode_utf8(&mut buf), size, true, &mark_style, 0)
                 .into_iter()
@@ -1420,7 +1433,7 @@ impl Shaper<'_> {
                 .filter(|f| {
                     f.glyph_id != 0
                         && f.font_id == g.font_id
-                        && self.cmap_glyph(f.font_id, substitute) != Some(f.glyph_id)
+                        && forms.is_vertical(f.glyph_id, plain)
                 });
             match found {
                 Some(f) => {
@@ -1431,6 +1444,145 @@ impl Shaper<'_> {
                 None => g.turned = true,
             }
         }
+    }
+
+    /// 縦組みのダッシュとリーダーを、列に沿う向きにする。
+    ///
+    /// ダッシュは、字体の縦用の字形を使わず、横に組んだ字形を 90 度回す。字体は 2 つ以上の
+    /// ダッシュを 1 つの長い字形（合字）にまとめるが、合字には縦用の字形が無いか、有っても
+    /// 送りが横の 1 字分しか無い。回せば、合字の長さのまま切れ目の無い 1 本の線になる。
+    /// ほかの向きのある記号（`is_oriented_mark`）は、選ばれた字形が縦用ならそのまま立て、
+    /// そうでなければ回す。回した字形には、列の中央に置く印を付ける。
+    ///
+    /// `text-orientation: upright` では回さない（縦用の字形への引き直しだけをする）。縦の合字の送りが字の数に足りないときだけ、
+    /// 合字をやめて 1 字ずつの字形にする（前後の字と重ならないように）。
+    fn vertical_lines(
+        &mut self,
+        glyphs: &mut Vec<Glyph>,
+        text: &str,
+        base_offset: usize,
+        size: f32,
+        style: &RunStyle,
+    ) {
+        let upright = style.text_orientation == TextOrientation::Upright;
+        // 字の位置からバイトの位置を引く表。ダッシュがあるときに 1 度だけ作る。
+        let mut starts: Vec<usize> = Vec::new();
+        // 組み直しの字間・単語の間隔・装飾は、外側の整形が 1 度だけ足す。
+        let mut mark_style = style.clone();
+        mark_style.letter_spacing = 0.0;
+        mark_style.word_spacing = 0.0;
+        mark_style.emphasis = false;
+        mark_style.link = None;
+        let mut set = Vec::with_capacity(glyphs.len());
+        for mut g in std::mem::take(glyphs) {
+            if g.glyph_id != 0 && is_oriented_mark(g.ch) {
+                self.stand_or_turn(&mut g, size, upright);
+                set.push(g);
+                continue;
+            }
+            // 1 字だけのダッシュは、`upright` では直さない。
+            if g.glyph_id == 0 || !is_dash(g.ch) || (upright && g.char_len < 2) {
+                set.push(g);
+                continue;
+            }
+            if upright && g.advance >= size * f32::from(g.char_len) * 0.9 {
+                set.push(g);
+                continue;
+            }
+            if starts.is_empty() {
+                starts.extend(text.char_indices().map(|(at, _)| at));
+                starts.push(text.len());
+                #[cfg(test)]
+                VERTICAL_MARK_WORK.with(|c| c.set(c.get() + starts.len()));
+            }
+            let at = |index: usize| starts[index.min(starts.len() - 1)];
+            let offset = g.char_offset as usize;
+            let first = offset.saturating_sub(base_offset);
+            let cluster = &text[at(first)..at(first + usize::from(g.char_len))];
+            #[cfg(test)]
+            VERTICAL_MARK_WORK.with(|c| c.set(c.get() + usize::from(g.char_len)));
+            let found: Vec<Glyph> = if upright {
+                let mut each = Vec::new();
+                for (i, (from, c)) in cluster.char_indices().enumerate() {
+                    let one = &cluster[from..from + c.len_utf8()];
+                    each.extend(self.shape_again(one, size, true, &mark_style, offset + i));
+                }
+                each
+            } else {
+                // 字体が横では合字にしないときは、何個かの字形になる。それぞれを回せば線はつながる。
+                self.shape_again(cluster, size, false, &mark_style, offset)
+            };
+            if found.is_empty() || found.iter().any(|f| f.glyph_id == 0) {
+                set.push(g);
+                continue;
+            }
+            set.extend(found.into_iter().map(|mut f| {
+                if !upright {
+                    f.turned = true;
+                    f.flags.set_centred_across(true);
+                }
+                f
+            }));
+        }
+        *glyphs = set;
+    }
+
+    /// 面の `vert`・`vrt2` の置き換え。面ごとに 1 度だけ読む。
+    fn vertical_forms(&mut self, id: fontdb::ID) -> Rc<VerticalForms> {
+        let fs = &mut *self.fs;
+        self.vertical_forms
+            .entry(id)
+            .or_insert_with(|| Rc::new(crate::fonts::vertical_forms_of(fs, id)))
+            .clone()
+    }
+
+    /// 向きのある記号（`is_oriented_mark`）を立てるか回すかを決める。字体に縦用の字形があるかでは
+    /// なく、選ばれた字形が縦用か（`vert` の置き換えの結果か）で見る。欧文の区間では、字体の `locl`
+    /// が `…` を欧文用の横の字形に替え、その字形には `vert` が掛からない。
+    fn stand_or_turn(&mut self, g: &mut Glyph, size: f32, upright: bool) {
+        let forms = self.vertical_forms(g.font_id);
+        let plain = self.cmap_glyph(g.font_id, g.ch);
+        let vertical = forms.is_vertical(g.glyph_id, plain);
+        if rotate_in_vertical(g.ch) {
+            // もともと回す字（`⋯`・`＝`）は、縦用の字形を回すと横に戻るので、横の字形を回す。
+            if vertical {
+                if let Some(plain) = plain {
+                    g.glyph_id = plain;
+                }
+            }
+            g.turned = true;
+            g.flags.set_centred_across(true);
+        } else if !vertical {
+            // 欧文用に替わった字形なら、字体の字の縦用の字形を使う。
+            match plain.and_then(|plain| forms.by_source.get(&plain).copied()) {
+                Some(found) => {
+                    g.glyph_id = found;
+                    if let Some(advance) = crate::fonts::advance_of(self.fs, g.font_id, found) {
+                        g.advance = advance * size;
+                    }
+                }
+                None if !upright => {
+                    g.turned = true;
+                    g.flags.set_centred_across(true);
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// 整形した字を、向きを変えて引き直す。同じ字の 2 度の整形が、整形の余地を 2 重に引かない。
+    pub(super) fn shape_again(
+        &mut self,
+        text: &str,
+        size: f32,
+        vertical: bool,
+        style: &RunStyle,
+        base_offset: usize,
+    ) -> Vec<Glyph> {
+        let before = self.native.remaining();
+        let glyphs = self.shape(text, size, vertical, style, base_offset);
+        self.native.restore_remaining(before);
+        glyphs
     }
 
     /// Shape a 縦中横 run, shrinking the font if it exceeds the cell.
@@ -1461,6 +1613,46 @@ fn tcy_fitted_size(size: f32, total: f32) -> Option<f32> {
     // 非数との比べは偽になるので、`total` が非数でも組み直さない。
     let fitted = (total > size).then_some(size * size / total)?;
     fitted.is_normal().then_some(fitted)
+}
+
+/// ダッシュ（U+2012〜U+2015）。2 倍・3 倍の長さのダッシュ（U+2E3A・U+2E3B）は、UAX #50 の `R` で
+/// もとから横倒しになる。
+pub(super) fn is_dash(c: char) -> bool {
+    matches!(c, '\u{2012}'..='\u{2015}')
+}
+
+/// ダッシュのほかの、向きのある記号。リーダー（`‥…⋯`）、ダッシュの代わりに並べる罫線（`─━`）、
+/// 全角の `＝`、UAX #50 の `Tr`（縦用の字形が無ければ回す字。括弧、`〜～`、`ー`、`：；` など）。
+fn is_oriented_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2025}'
+            | '\u{2026}'
+            | '\u{22ef}'
+            | '\u{2500}'
+            | '\u{2501}'
+            | '\u{2329}'..='\u{232a}'
+            | '\u{3008}'..='\u{3011}'
+            | '\u{3014}'..='\u{301f}'
+            | '\u{3030}'
+            | '\u{30a0}'
+            | '\u{30fc}'
+            | '\u{fe59}'..='\u{fe5e}'
+            | '\u{ff08}'..='\u{ff09}'
+            | '\u{ff1a}'..='\u{ff1b}'
+            | '\u{ff1d}'
+            | '\u{ff3b}'
+            | '\u{ff3d}'
+            | '\u{ff3f}'
+            | '\u{ff5b}'..='\u{ff60}'
+            | '\u{ffe3}'
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 縦組みのダッシュと省略記号を直すのに、調べた字の数。長さに比例することを確かめる。
+    pub(crate) static VERTICAL_MARK_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// JIS X 4051 の約物か。圏点（傍点）は約物には付けない。

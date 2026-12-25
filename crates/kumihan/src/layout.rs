@@ -179,7 +179,8 @@ struct Glyph {
     char_len: u16,
     ch: char,
     annotation: bool,
-    /// 縦組みの `“”` で、字体が縦用の字形も `〝〟` の縦用の字形も持たないので、字を 90 度回して描く。
+    /// 縦組みで 90 度回して描くと、字形を引く所で決めた字（ダッシュ、縦用の字形を持たないリーダーと
+    /// `“”`）。
     turned: bool,
     /// 直前の字形との間で行を折り返さない（`word_joins`）。
     joined: bool,
@@ -863,8 +864,9 @@ fn tcy_applies(text: &str, max_digits: Option<u8>) -> bool {
 
 /// 縦組みの `mixed` で横倒しにする字。UAX #50 の `R`（ラテン・ギリシャ・キリル・ヘブライ・アラビアの字、
 /// 矢印など）で、`U`・`Tu`・`Tr`（和文、縦書き用の字形を持つ括弧・句読点など）は立てる。
-/// 一般句読点（ダッシュ・引用符・リーダー・省略符号。U+2010〜2027）は R だが、和文の字体が縦書き用の
-/// 字形（`vert`）を持つので、今までどおり立てる。ただし、片引用符（`‘’`）は縦組みの字形が無いので
+/// 一般句読点（ダッシュ・引用符・リーダー・省略符号。U+2010〜2027）は R だが、ここでは立てる側にして、
+/// 字形を引く所で決める（`Glyph::turned`。ダッシュは横に組んだ字形を回し、リーダーと引用符は字体が
+/// 縦書き用の字形（`vert`）を持てば立てる）。ただし、片引用符（`‘’`）は縦組みの字形が無いので
 /// 横倒しにする。二重引用符（`“”`）は立てるが、字体が縦用の字形も `〝〟` の縦用の字形も持たなければ、
 /// 字形を引く所で `Glyph::turned` を立てて横倒しにする。ASCII の記号は今までどおり横倒し。
 fn rotate_in_vertical(c: char) -> bool {
@@ -14497,6 +14499,22 @@ mod glyph_tests {
         text: &str,
         orientation: TextOrientation,
     ) -> Vec<(char, u16, bool, u32)> {
+        vertical_items(font, family, text, orientation)
+            .iter()
+            .filter_map(|item| match item {
+                Item::Glyph(g) => Some((g.ch, g.glyph_id, g.rotated_in_vertical(), g.char_offset)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 縦組みで 1 つの字体に `text` を組んだ項目。
+    fn vertical_items(
+        font: &[u8],
+        family: &str,
+        text: &str,
+        orientation: TextOrientation,
+    ) -> Vec<Item> {
         let mut fs =
             FontSystem::new_with_locale_and_db("en-US".to_string(), fontdb::Database::new());
         fs.db_mut().load_font_data(font.to_vec());
@@ -14510,12 +14528,6 @@ mod glyph_tests {
         let mut items = Vec::new();
         push_vertical_text(&mut shaper, text, 40.0, &style, 10, &mut items);
         items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Glyph(g) => Some((g.ch, g.glyph_id, g.rotated_in_vertical(), g.char_offset)),
-                _ => None,
-            })
-            .collect()
     }
 
     const QUOTE_VERT: &[u8] = include_bytes!("../tests/fonts/HayateTestQuoteVert.ttf");
@@ -14579,6 +14591,131 @@ mod glyph_tests {
             TextOrientation::Upright,
         );
         assert!(got.iter().all(|(_, _, turned, _)| !turned), "{got:?}");
+    }
+
+    const DASH: &[u8] = include_bytes!("../tests/fonts/HayateTestDash.ttf");
+
+    /// 字形の番号・横倒しか・送り（字の大きさの何倍か）を、字ごとに返す。
+    fn vertical_dash_forms(text: &str, orientation: TextOrientation) -> Vec<(u16, bool, f32)> {
+        vertical_items(DASH, "HayateTestDash", text, orientation)
+            .iter()
+            .filter_map(|item| match item {
+                Item::Glyph(g) => Some((g.glyph_id, g.rotated_in_vertical(), g.advance / 40.0)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 2 つ続くダッシュは字体の合字になる。合字には縦用の字形が無いか、有っても送りが 1 字分しか
+    /// 無いので、横に組んだ合字を回し、合字の長さを送る。
+    #[test]
+    fn vertical_dashes_are_turned_horizontal_glyphs() {
+        // 字形 6 は U+2014 の合字、8 は U+2015 の合字（10 は、その縦用の字形）。
+        for (text, glyph) in [("\u{2014}\u{2014}", 6), ("\u{2015}\u{2015}", 8)] {
+            let got = vertical_dash_forms(text, TextOrientation::Mixed);
+            assert_eq!(got.len(), 1, "{text}: {got:?}");
+            assert_eq!((got[0].0, got[0].1), (glyph, true), "{text}");
+            assert!((got[0].2 - 3648.0 / 2048.0).abs() < 0.3, "{text}: {got:?}");
+        }
+        // 1 つのダッシュも同じ向き。
+        for text in ["\u{2014}", "\u{2015}"] {
+            let got = vertical_dash_forms(text, TextOrientation::Mixed);
+            assert!(got.iter().all(|g| g.1) && got.len() == 1, "{text}: {got:?}");
+        }
+        // `upright` は回さない。
+        let got = vertical_dash_forms("\u{2015}", TextOrientation::Upright);
+        assert!(got.iter().all(|g| !g.1), "{got:?}");
+    }
+
+    /// 字ごとの (字, 横倒しか, 列の中央に置くか)。
+    fn vertical_marks(text: &str) -> Vec<(char, bool, bool)> {
+        vertical_items(DASH, "HayateTestDash", text, TextOrientation::Mixed)
+            .iter()
+            .filter_map(|item| match item {
+                Item::Glyph(g) => Some((g.ch, g.turned, g.flags.centred_across())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 罫線の `─`・`━` も、縦用の字形を持たない字体では回して列の中央に置く。横組みは変えない。
+    #[test]
+    fn vertical_box_rules_are_turned_and_horizontal_ones_are_not() {
+        for c in ['\u{2500}', '\u{2501}'] {
+            let text = format!("あ{c}{c}い");
+            let got = vertical_marks(&text);
+            assert!(
+                got[1..3].iter().all(|g| (g.0, g.1, g.2) == (c, true, true)),
+                "{got:?}"
+            );
+            let mut fs =
+                FontSystem::new_with_locale_and_db("en-US".to_string(), fontdb::Database::new());
+            fs.db_mut().load_font_data(DASH.to_vec());
+            let mut shaper = Shaper::new(&mut fs);
+            let computed = ComputedStyle {
+                font_family: Some("HayateTestDash".to_string()),
+                ..ComputedStyle::default()
+            };
+            let style = RunStyle::from_computed(&computed, &LayoutSettings::default(), &[]);
+            let glyphs = shaper.shape(&text, 40.0, false, &style, 0);
+            assert_eq!(glyphs.len(), 4);
+            assert!(glyphs.iter().all(|g| !g.turned && g.glyph_id != 0));
+        }
+    }
+
+    /// `upright` では、送りが 1 字分しか無い縦の合字を 1 字ずつにして、前後と重ねない。
+    #[test]
+    fn upright_dashes_do_not_overlap() {
+        for text in ["\u{2014}\u{2014}", "\u{2015}\u{2015}"] {
+            let got = vertical_dash_forms(text, TextOrientation::Upright);
+            let advance: f32 = got.iter().map(|g| g.2).sum();
+            assert!(advance > 1.6, "{text}: {got:?}");
+            assert!(got.iter().all(|g| !g.1), "{text}: {got:?}");
+        }
+    }
+
+    /// 組み直したダッシュにも、字間はほかの字と同じく 1 度だけ足す。
+    #[test]
+    fn a_reshaped_dash_takes_the_letter_spacing_once() {
+        let advances = |letter_spacing: f32, orientation: TextOrientation| -> Vec<f32> {
+            let mut fs =
+                FontSystem::new_with_locale_and_db("en-US".to_string(), fontdb::Database::new());
+            fs.db_mut().load_font_data(DASH.to_vec());
+            let mut shaper = Shaper::new(&mut fs);
+            let computed = ComputedStyle {
+                font_family: Some("HayateTestDash".to_string()),
+                text_orientation: Some(orientation),
+                ..ComputedStyle::default()
+            };
+            let mut style = RunStyle::from_computed(&computed, &LayoutSettings::default(), &[]);
+            style.letter_spacing = letter_spacing;
+            let mut items = Vec::new();
+            let text = "あ\u{2014}\u{2014}あ\u{2015}\u{2015}\u{2026}";
+            push_vertical_text(&mut shaper, text, 40.0, &style, 0, &mut items);
+            items.iter().map(Item::advance).collect()
+        };
+        for orientation in [TextOrientation::Mixed, TextOrientation::Upright] {
+            let plain = advances(0.0, orientation);
+            let spaced = advances(8.0, orientation);
+            assert_eq!(plain.len(), spaced.len());
+            for (plain, spaced) in plain.iter().zip(&spaced) {
+                assert!(
+                    (spaced - plain - 8.0).abs() < 0.01,
+                    "{orientation:?}: {spaced} {plain}"
+                );
+            }
+        }
+    }
+
+    /// 縦用の字形を持たないリーダーは回し、持つ字体（試験用の明朝）では立てる。
+    #[test]
+    fn vertical_leaders_turn_only_without_a_vertical_form() {
+        let got = vertical_dash_forms("\u{2026}\u{2026}", TextOrientation::Mixed);
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().all(|g| g.1), "{got:?}");
+        let serif = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
+        let got = vertical_items(serif, "HayateTestSerif", "\u{2026}", TextOrientation::Mixed);
+        assert!(matches!(got.as_slice(), [Item::Glyph(g)] if !g.rotated_in_vertical()),);
     }
 
     /// `‘’` は縦用の字形が無いので、字体に関わらず回す。

@@ -2254,12 +2254,17 @@ mod tests {
 
     /// 縦書きの本の 1 章を、テスト用のフォントだけで組む。
     fn vertical_page(body: &str) -> (hayate_kumihan::Engine, Page) {
+        vertical_page_with(
+            include_bytes!("../../kumihan/tests/fonts/HayateTestSerif.ttf"),
+            body,
+        )
+    }
+
+    fn vertical_page_with(font: &[u8], body: &str) -> (hayate_kumihan::Engine, Page) {
         use hayate_kumihan::{Book, Chapter, Engine, LayoutSettings};
         let mut engine = Engine::builder().max_layout_threads(1).build();
         let family = engine
-            .load_user_font_bytes(include_bytes!(
-                "../../kumihan/tests/fonts/HayateTestSerif.ttf"
-            ))
+            .load_user_font_bytes(font)
             .expect("test font")
             .families
             .remove(0);
@@ -2496,6 +2501,30 @@ mod tests {
         };
         assert_eq!(at(25, 35), (255, 0, 0));
         assert_eq!(at(5, 5), (255, 255, 255));
+    }
+
+    /// 線を低い位置に持つ字体でも、回したダッシュの墨は列の中央に来る。
+    #[test]
+    fn a_turned_dash_is_centred_on_its_column() {
+        let (mut engine, page) = vertical_page_with(
+            include_bytes!("../../kumihan/tests/fonts/HayateTestDash.ttf"),
+            "\u{3042}\u{2014}\u{2014}\u{3044}",
+        );
+        let dash = page
+            .items()
+            .iter()
+            .find_map(|i| match i {
+                DisplayItem::Glyph(g) if g.source_char() == '\u{2014}' => Some(g.clone()),
+                _ => None,
+            })
+            .expect("a dash");
+        assert_eq!(dash.orientation(), GlyphOrientation::Sideways);
+        let cell = dash.cell();
+        let (left, right) =
+            ink_columns(&mut engine, &page, &DisplayItem::Glyph(dash)).expect("ink");
+        let ink = (left + right + 1) as f32 / 2.0;
+        let column = cell.x + cell.width / 2.0;
+        assert!((ink - column).abs() <= 1.5, "ink {ink}, column {column}");
     }
 
     #[test]
