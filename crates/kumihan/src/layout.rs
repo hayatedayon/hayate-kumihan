@@ -100,6 +100,8 @@ mod svg_expand;
 #[cfg(test)]
 mod user_css_tests;
 mod vertical_orientation;
+/// 割注。
+mod warichu;
 mod word_joins;
 #[cfg(test)]
 use crate::display::DecodedImage;
@@ -312,6 +314,47 @@ impl Glyph {
         self.emphasis()?;
         Arc::make_mut(self.deco.as_mut()?).emphasis.as_deref_mut()
     }
+    /// 圏点を反対の側に打つ（割注の 2 行目は、行の外の側に打つ）。
+    fn set_emphasis_under(&mut self) {
+        if let Some(deco) = self.deco.as_mut().filter(|d| d.emphasis.is_some()) {
+            Arc::make_mut(deco).emphasis_under = true;
+        }
+    }
+    /// `outer` が割注の外に引くリンクと線を、字から外す。
+    fn drop_lines_of(&mut self, outer: warichu::Outer) {
+        if let Some(deco) = self.deco.as_mut() {
+            let deco = Arc::make_mut(deco);
+            if outer.link && deco.link.take().is_some() {
+                deco.underline = false;
+            }
+            deco.underline &= !outer.underline;
+            deco.overline &= !outer.overline;
+        }
+    }
+    /// 割注の外に引くリンクと線だけを残す。
+    fn keep_lines_of(&mut self, outer: warichu::Outer) {
+        if let Some(deco) = self.deco.as_mut() {
+            let deco = Arc::make_mut(deco);
+            if !outer.link {
+                deco.link = None;
+            }
+            deco.underline &= outer.underline;
+            deco.overline &= outer.overline;
+            deco.line_through = false;
+            deco.background = None;
+            deco.emphasis = None;
+            deco.baseline_shift = 0.0;
+        }
+    }
+    /// 縦の列の右の傍線を、左の外の側へ移す（割注の 2 行目は、右が 1 行目との間になる）。
+    /// 左にも線がある字は、そのまま両側に引く。
+    fn move_underline_to_overline(&mut self) {
+        if let Some(deco) = self.deco.as_mut().filter(|d| d.underline && !d.overline) {
+            let deco = Arc::make_mut(deco);
+            deco.underline = false;
+            deco.overline = true;
+        }
+    }
     fn emphasis_under(&self) -> bool {
         self.deco.as_deref().is_some_and(|d| d.emphasis_under)
     }
@@ -370,11 +413,15 @@ enum Item {
     /// text: glyphs stacked top-to-bottom in one column cell.
     VerticalRun(Vec<Glyph>),
     /// 割注: half-size text split into two rows inside one line.
-    /// `size` is the base (full) font size; rows read first-then-second
-    /// (right-then-left in vertical, top-then-bottom in horizontal).
+    /// `content[..split]` is the first row and the rest the second
+    /// (right-then-left in vertical, top-then-bottom in horizontal);
+    /// `Item::Break` in `content` is a forced row end. `size` is the
+    /// base (full) font size. See [`warichu`].
     Warichu {
-        rows: [Vec<Glyph>; 2],
+        content: Vec<Item>,
+        split: usize,
         size: f32,
+        outer: warichu::Outer,
     },
     /// Hyphenation point inside a long Latin word. Zero advance
     /// unless the line breaker ends the line here, in which case
@@ -511,7 +558,11 @@ impl Item {
             Item::Tcy { glyphs, .. } | Item::Sideways(glyphs) | Item::VerticalRun(glyphs) => {
                 glyphs.iter_mut().for_each(f)
             }
-            Item::Warichu { rows, .. } => rows.iter_mut().flatten().for_each(f),
+            Item::Warichu { content, .. } => {
+                for item in content {
+                    item.visit_glyphs(f);
+                }
+            }
             Item::Math { glyphs, extra, .. } => {
                 glyphs.iter_mut().for_each(|(glyph, ..)| f(glyph));
                 for item in &mut extra.fallback {
@@ -618,10 +669,7 @@ impl Item {
             Item::Tcy { cell, .. } => *cell,
             Item::Sideways(glyphs) => glyphs.iter().map(|g| g.advance).sum(),
             Item::VerticalRun(glyphs) => glyphs.iter().map(|g| g.font_size).fold(0.0, f32::max),
-            Item::Warichu { rows, .. } => rows
-                .iter()
-                .map(|r| r.iter().map(|g| g.advance).sum::<f32>())
-                .fold(0.0, f32::max),
+            Item::Warichu { content, split, .. } => warichu::advance(content, *split),
             Item::Math { advance, .. } => *advance,
             Item::InlineImage { advance, .. } => *advance,
             Item::Indent(px) | Item::Space(px) => *px,
@@ -644,7 +692,7 @@ impl Item {
             Item::Tcy { glyphs, .. } => glyphs.first().map(|g| g.ch),
             Item::Sideways(glyphs) => glyphs.first().map(|g| g.ch),
             Item::VerticalRun(glyphs) => glyphs.first().map(|g| g.ch),
-            Item::Warichu { rows, .. } => rows[0].first().map(|g| g.ch),
+            Item::Warichu { content, .. } => content.iter().find_map(Item::first_char),
             Item::Math { glyphs, .. } => glyphs.first().map(|(g, _, _)| g.ch),
             _ => None,
         }
@@ -701,7 +749,7 @@ impl Item {
             Item::Tcy { glyphs, .. } => glyphs.last().map(|g| g.ch),
             Item::Sideways(glyphs) => glyphs.last().map(|g| g.ch),
             Item::VerticalRun(glyphs) => glyphs.last().map(|g| g.ch),
-            Item::Warichu { rows, .. } => rows[1].last().or(rows[0].last()).map(|g| g.ch),
+            Item::Warichu { content, .. } => content.iter().rev().find_map(Item::last_char),
             Item::Math { glyphs, .. } => glyphs.last().map(|(g, _, _)| g.ch),
             _ => None,
         }
@@ -6224,6 +6272,7 @@ fn chapter_segments(
     });
     // ::first-line / ::first-letter / ::marker はパスごとにキャッシュする。
     // スタイルシートに該当の擬似要素ルールが無ければ解決自体を省く。
+    let has_warichu = warichu::any_in(elems);
     let has_marker = css.has_pseudo("marker");
     let has_first_line = css.has_pseudo("first-line");
     let has_first_letter = css.has_pseudo("first-letter");
@@ -6910,6 +6959,10 @@ fn chapter_segments(
                 Look::Normal
             }
         });
+        // 開いている割注（要素と、その中身の始まりの項目の番号）。
+        let mut open_warichu: Option<warichu::Open> = None;
+        // 割注にまとめて減った項目の数。1 ブロックの項目の上限には、中身の数で数える。
+        let mut folded = 0;
         for (inline_index, (inline, range)) in block.inline_ranges().enumerate() {
             ws_carry_update(&mut ws_carry, inline);
             if content_replacement.is_some() {
@@ -6918,7 +6971,28 @@ fn chapter_segments(
             if run.shared.cancelled() {
                 break;
             }
-            if items.len() >= block_item_limit {
+            let element = if has_warichu {
+                warichu::element_of(elems, inline)
+            } else {
+                None
+            };
+            if open_warichu.as_ref().map(|w| w.element) != element {
+                if let Some(open) = open_warichu.take() {
+                    folded += open.close(&mut items);
+                }
+                if let Some(element) = element {
+                    let mut style_of = |id| {
+                        resolve_cached(&mut style_cache, elems, css, resolve_ctx, &root_default, id)
+                    };
+                    open_warichu = Some(warichu::Open::new(
+                        elems,
+                        element,
+                        items.len(),
+                        &mut style_of,
+                    ));
+                }
+            }
+            if items.len() + folded >= block_item_limit {
                 run.state
                     .note_cut(LayoutCeiling::BlockItems(run.shared.limits.items));
                 break;
@@ -6977,7 +7051,8 @@ fn chapter_segments(
                     let before = PlainBefore::new(plain, text);
                     // 項目は 1 文字に 1 つ以上できるので、残りの項目の数より長い本文は、
                     // その長さ（バイト）で切る。
-                    let keep = text.floor_char_boundary(block_item_limit - items.len());
+                    let keep = text
+                        .floor_char_boundary(block_item_limit.saturating_sub(items.len() + folded));
                     if keep < text.len() {
                         run.state
                             .note_cut(LayoutCeiling::BlockItems(run.shared.limits.items));
@@ -6995,6 +7070,7 @@ fn chapter_segments(
                     {
                         continue;
                     }
+                    let style = warichu::scaled(&open_warichu, style);
                     let ctx_node = style_cache.node_of(ctx.elem);
                     let mut run = RunStyle::from_computed(&style, settings, font_aliases);
                     if ctx_node == block_node {
@@ -7290,22 +7366,6 @@ fn chapter_segments(
                                     &mut items,
                                 );
                             }
-                        } else if ctx.has_class(elems, "warichu") {
-                            // 割注 has no standard CSS property; EPUBs mark
-                            // it with class="warichu" by convention.
-                            let glyphs = shaper.shape(
-                                &t,
-                                style.font_size * 0.5,
-                                vertical,
-                                &run,
-                                *char_offset,
-                            );
-                            let mid = glyphs.len().div_ceil(2);
-                            let (first, second) = glyphs.split_at(mid);
-                            items.push(Item::Warichu {
-                                rows: [first.to_vec(), second.to_vec()],
-                                size: style.font_size,
-                            });
                         } else if vertical
                             && style.text_combine_upright
                             && tcy_applies(&t, style.text_combine_max_digits)
@@ -7467,6 +7527,7 @@ fn chapter_segments(
                         &root_default,
                         ctx.elem,
                     );
+                    let style = warichu::scaled(&open_warichu, style);
                     let mut run = RunStyle::from_computed(&style, settings, font_aliases);
                     // 見えない字は押せないようにする。
                     run.paint.link = ctx
@@ -7637,6 +7698,7 @@ fn chapter_segments(
                         merged.visibility_hidden = own.visibility_hidden;
                         style = merged.into();
                     }
+                    let style = warichu::scaled(&open_warichu, style);
                     let mut run = RunStyle::from_computed(&style, settings, font_aliases);
                     // 見えない字は押せないようにする。
                     run.paint.link = ctx
@@ -8036,6 +8098,9 @@ fn chapter_segments(
                     });
                 }
             }
+        }
+        if let Some(open) = open_warichu.take() {
+            open.close(&mut items);
         }
         // ::after generated content.
         if has_after {
@@ -8767,6 +8832,15 @@ impl<'a> LineBreaker<'a> {
                 }
             }
         }
+        // 前の行で分けた割注の残りが、まだ 1 行に収まらない。
+        if let [item] = line.as_slice() {
+            if !self.nowrap {
+                if let Some((head, tail)) = warichu::split(item, max_len, true) {
+                    self.carry = vec![tail];
+                    return Some(self.finish(vec![head], false));
+                }
+            }
+        }
         loop {
             let item: &Item = match self.pending.get(self.pending_pos) {
                 Some(item) => item,
@@ -8961,6 +9035,17 @@ impl<'a> LineBreaker<'a> {
                         }
                         return Some(self.finish(line, false));
                     }
+                }
+            }
+            if !self.nowrap {
+                let at_start = line
+                    .iter()
+                    .all(|i| matches!(i, Item::Indent(_) | Item::Space(_)));
+                if let Some((head, tail)) = warichu::split(item, max_len - used, at_start) {
+                    line.push(head);
+                    self.consume();
+                    self.carry = vec![tail];
+                    return Some(self.finish(line, false));
                 }
             }
             if !self.nowrap && used + adv > max_len && !line.is_empty() {
@@ -9757,6 +9842,20 @@ fn decoration_gap(font_size: f32) -> f32 {
 /// Emit one vertical column into the page at column centre `x_center`.
 fn emit_column(page: &mut Page, line: &Line, x_center: f32, top: f32, advance: f32, max_len: f32) {
     let from = page.items.len();
+    let ink = place_column(page, line, x_center, top, max_len);
+    let rect = Rect::new(x_center - advance / 2.0, top, advance, max_len);
+    page.push_line(
+        from,
+        ink,
+        rect,
+        true,
+        line.ends_paragraph,
+        line.break_offset,
+    );
+}
+
+/// 列の中身をページに置く。行は控えず、本文の字形の囲みと範囲を返す。
+fn place_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: f32) -> LineInk {
     let mut ink = LineInk::default();
     let (offset, gaps, space_gap) = align_offsets(line, max_len, line.align);
     let mut links = LinkTracker::new(true);
@@ -9894,42 +9993,37 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, top: f32, advance: f
                     y += g.advance;
                 }
             }
-            Item::Warichu { rows, size } => {
+            Item::Warichu {
+                content,
+                split,
+                size,
+                outer,
+            } => {
                 let advance = item.advance();
-                for (i, row) in rows.iter().enumerate() {
-                    // First row on the right, second on the left.
-                    let row_center = if i == 0 {
-                        x_center + size / 4.0
-                    } else {
-                        x_center - size / 4.0
-                    };
-                    let mut ry = y;
-                    for g in row {
-                        decorate(
-                            page,
-                            g,
-                            row_center - g.font_size / 2.0,
-                            ry,
-                            g.font_size,
-                            g.advance,
-                            true,
-                        );
-                        links.note(page, g, x_center - size / 2.0, ry, *size, g.advance);
-                        ink.push(
-                            page,
-                            placement(
-                                g,
-                                row_center - g.font_size / 2.0,
-                                ry,
-                                g.font_size,
-                                g.advance,
-                                g.rotated_in_vertical(),
-                            ),
-                        );
-                        ry += g.advance;
+                match outer.cell(content, *size) {
+                    Some(cell) => {
+                        let left = x_center - size / 2.0;
+                        decorate(page, &cell, left, y, *size, advance, true);
+                        links.note(page, &cell, left, y, *size, advance);
                     }
+                    None => links.flush(page),
                 }
-                y += advance;
+                for (mut row, side) in warichu::rows(content, *split, *outer) {
+                    // First row on the right, second on the left.
+                    if side < 0.0 {
+                        for item in &mut row.items {
+                            item.for_each_glyph_mut(&mut Glyph::move_underline_to_overline);
+                        }
+                    }
+                    ink.merge(place_column(
+                        page,
+                        &row,
+                        x_center + side * size / 4.0,
+                        y,
+                        max_len,
+                    ));
+                }
+                y += item.advance();
             }
             Item::Math {
                 glyphs,
@@ -10088,20 +10182,33 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, top: f32, advance: f
         }
     }
     links.flush(page);
-    let rect = Rect::new(x_center - advance / 2.0, top, advance, max_len);
-    page.push_line(
-        from,
-        ink,
-        rect,
-        true,
-        line.ends_paragraph,
-        line.break_offset,
-    );
+    ink
 }
 
 /// Emit one horizontal row into the page with row-box top `y_top`.
 fn emit_row(page: &mut Page, line: &Line, y_top: f32, left: f32, pitch: f32, max_len: f32) {
     let from = page.items.len();
+    let ink = place_row(page, line, y_top, left, pitch, max_len);
+    let rect = Rect::new(left, y_top, max_len, pitch);
+    page.push_line(
+        from,
+        ink,
+        rect,
+        false,
+        line.ends_paragraph,
+        line.break_offset,
+    );
+}
+
+/// 行の中身をページに置く。行は控えず、本文の字形の囲みと範囲を返す。
+fn place_row(
+    page: &mut Page,
+    line: &Line,
+    y_top: f32,
+    left: f32,
+    pitch: f32,
+    max_len: f32,
+) -> LineInk {
     let mut ink = LineInk::default();
     let (offset, gaps, space_gap) = align_offsets(line, max_len, line.align);
     let mut links = LinkTracker::new(false);
@@ -10179,19 +10286,27 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, left: f32, pitch: f32, max
                     x += g.advance;
                 }
             }
-            Item::Warichu { rows, size } => {
-                let advance = item.advance();
-                for (i, row) in rows.iter().enumerate() {
-                    let ry = y_top + pitch - size - pitch * 0.12 + (i as f32) * size * 0.5;
-                    let mut rx = x;
-                    for g in row {
-                        decorate(page, g, rx, ry, g.advance, g.font_size, false);
-                        links.note(page, g, rx, ry, g.advance, g.font_size);
-                        ink.push(page, placement(g, rx, ry, g.advance, g.font_size, false));
-                        rx += g.advance;
+            Item::Warichu {
+                content,
+                split,
+                size,
+                outer,
+            } => {
+                let top = y_top + pitch - size - pitch * 0.12;
+                match outer.cell(content, *size) {
+                    Some(cell) => {
+                        decorate(page, &cell, x, top, item.advance(), *size, false);
+                        links.note(page, &cell, x, top, item.advance(), *size);
                     }
+                    None => links.flush(page),
                 }
-                x += advance;
+                for (row, side) in warichu::rows(content, *split, *outer) {
+                    // First row on top, second below. `pitch` 0 puts the glyph
+                    // bottom at the `y_top` given here.
+                    let bottom = top + size * if side > 0.0 { 0.5 } else { 1.0 };
+                    ink.merge(place_row(page, &row, bottom, x, 0.0, max_len));
+                }
+                x += item.advance();
             }
             Item::VerticalRun(glyphs) => {
                 let cell = glyphs.iter().map(|g| g.font_size).fold(0.0, f32::max);
@@ -10314,15 +10429,7 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, left: f32, pitch: f32, max
         }
     }
     links.flush(page);
-    let rect = Rect::new(left, y_top, max_len, pitch);
-    page.push_line(
-        from,
-        ink,
-        rect,
-        false,
-        line.ends_paragraph,
-        line.break_offset,
-    );
+    ink
 }
 
 /// `pages` を、ページ数と表示項目の数の上限に収める。超える分はページごと捨てる。1 ページ目だけで
@@ -10560,6 +10667,10 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
 
 /// `overflow-wrap: anywhere` の本文の項目なら、その中の一番広い字の送り。
 fn anywhere_width(item: &Item) -> Option<f32> {
+    // 割注は行をまたげるので、いちばん長い 1 字が入ればよい。
+    if let Item::Warichu { content, .. } = item {
+        return Some(content.iter().map(Item::advance).fold(0.0, f32::max));
+    }
     let anywhere = |g: &Glyph| g.wrap == WordWrap::Anywhere;
     match item {
         Item::Glyph(g) if anywhere(g) => Some(g.advance),

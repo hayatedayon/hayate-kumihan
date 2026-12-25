@@ -237,6 +237,18 @@ impl LineInk {
         page.items.push(item);
     }
 
+    /// ほかの控え（割注の 1 行）の囲みと範囲を足す。
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.text = match (self.text, other.text) {
+            (Some(a), Some(b)) => Some(union_rect(a, b)),
+            (a, b) => a.or(b),
+        };
+        self.range = match (self.range, other.range) {
+            (Some((a, b)), Some((c, d))) => Some((a.min(c), b.max(d))),
+            (a, b) => a.or(b),
+        };
+    }
+
     fn note(&mut self, item: &DisplayItem) {
         let DisplayItem::Glyph(g) = item else {
             return;
@@ -971,7 +983,18 @@ impl Page {
         for g in self.base_glyphs() {
             // 行の分からない字は、字のマスが同じ高さ（縦なら同じ位置）の字と比べる。
             let same_row = match line {
-                Some(line) => line.has_glyph(g),
+                // 割注の 2 行は同じ行に入るので、行の直角の向きに重ならない字（もう一方の行）は
+                // 比べない。
+                Some(line) if vertical => {
+                    line.has_glyph(g)
+                        && g.x < glyph.x + glyph.cell_w - 0.5
+                        && glyph.x < g.x + g.cell_w - 0.5
+                }
+                Some(line) => {
+                    line.has_glyph(g)
+                        && g.y < glyph.y + glyph.cell_h - 0.5
+                        && glyph.y < g.y + g.cell_h - 0.5
+                }
                 None if vertical => {
                     (g.x + g.cell_w / 2.0 - (glyph.x + glyph.cell_w / 2.0)).abs()
                         < glyph.cell_w / 2.0

@@ -145,6 +145,11 @@ impl ElemTable {
             .cloned()
     }
 
+    /// 表のどれかの行の要素が `f` に当たるか。
+    pub(crate) fn any(&self, f: impl Fn(&ElemRef) -> bool) -> bool {
+        self.rows.iter().any(|r| f(&r.elem))
+    }
+
     pub(crate) fn get(&self, id: ElemId) -> &ElemRef {
         &self.rows[id.index()].elem
     }

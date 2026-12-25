@@ -21,6 +21,7 @@ pub struct InlineContext {
 
 impl InlineContext {
     /// True when any element on the chain carries `class`.
+    #[cfg(test)]
     pub(crate) fn has_class(&self, table: &ElemTable, class: &str) -> bool {
         table.chain(self.elem).any(|e| e.has_class(class))
     }

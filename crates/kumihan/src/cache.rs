@@ -509,7 +509,8 @@ impl PaginationCache {
     /// which moves the character offsets after them, and when a `line-height`
     /// written as a length or a percentage began to be inherited as the pixels
     /// of the element that declares it, and lengths in `lh` and `rlh` to follow
-    /// it, which moves where pages break.
+    /// it, which moves where pages break,
+    /// when warichu began to be set in two lines that break across lines.
     pub const FORMAT: u32 = 13;
 
     /// The cache of a layout of the whole book, from its
