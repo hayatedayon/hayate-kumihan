@@ -247,5 +247,16 @@ fn a_chapter_longer_than_one_strip_keeps_its_line_pitch() {
             (length - 3000.0 * first).abs() < first,
             "vertical={vertical}: {length}"
         );
+        // 行も帯と一緒に動く。1 行に 1 字なので、行 i の箱に字 i が入る。
+        assert_eq!(page.lines().len(), 3000);
+        for (i, (line, (_, cell))) in page.lines().iter().zip(boxes(&page)).enumerate() {
+            let rect = line.rect();
+            let (x, y) = (cell.x + cell.width / 2.0, cell.y + cell.height / 2.0);
+            assert!(
+                (rect.x..=rect.x + rect.width).contains(&x)
+                    && (rect.y..=rect.y + rect.height).contains(&y),
+                "vertical={vertical} line {i}: {rect:?} {cell:?}"
+            );
+        }
     }
 }
