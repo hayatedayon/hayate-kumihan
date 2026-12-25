@@ -242,6 +242,115 @@ impl Engine {
     }
 }
 
+impl Engine {
+    /// Lay out one HTML document as a single continuous page, to draw a card,
+    /// a caption or the like without keeping a book or a session. The page is
+    /// that of [`Book::from_html`] laid out by
+    /// [`BookSession::layout_chapter_scroll`] with [`ScrollMode::Flow`].
+    ///
+    /// * In horizontal writing
+    ///   [`page_width`](LayoutSettings::page_width) is the width of the page,
+    ///   and the height follows the content: the page is trimmed to the content
+    ///   plus margins. In vertical writing
+    ///   [`page_height`](LayoutSettings::page_height) is the length of a
+    ///   column, the width follows the content, and the first column is at the
+    ///   right. A document with nothing to place gives a page of the size in
+    ///   the settings.
+    /// * The setting for the side that grows still counts: `@media` queries,
+    ///   `vh` and `vw` lengths and the largest size of an image come from the
+    ///   page of the settings.
+    /// * The page has margins unless
+    ///   [`margin`](LayoutSettings::margin) is `Some(0.0)`.
+    ///
+    /// The document comes without other files, so put its images in it as
+    /// `data:` URLs. To use image files, open a book that holds them.
+    ///
+    /// To know how wide a text is on one line, lay it out with a wide page
+    /// (10 000 to 100 000; far larger pages lose precision) and read
+    /// [`Page::ink_bounds`].
+    ///
+    /// The page belongs to no book: its chapter index, and that of the targets
+    /// of its links into the document, is [`ChapterRange::DETACHED`](crate::ChapterRange::DETACHED). To
+    /// select text or to get it back from a position, keep the book and the
+    /// session instead:
+    ///
+    /// ```no_run
+    /// # use hayate_kumihan::{Book, Engine, LayoutSettings, ScrollMode};
+    /// # fn main() -> hayate_kumihan::Result<()> {
+    /// # let (engine, settings, html) = (Engine::new(), LayoutSettings::default(), "<p>a</p>");
+    /// let book = std::sync::Arc::new(Book::from_html(html, "")?);
+    /// let mut session = engine.session(book.clone())?;
+    /// let page = session.layout_chapter_scroll(0, &settings, ScrollMode::Flow)?.page;
+    /// # let _ = page;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Each call makes a book and a session, reads the document and resolves its
+    /// styles, so a caller that lays out many documents in a row does that work
+    /// each time. Most of the work is the layout itself: for a line of a dozen
+    /// characters it is under 2,000 memory allocations, and about as many as
+    /// laying the line out again in a session that is kept. A document longer
+    /// than 32 MiB is refused. Errors are those of
+    /// [`Book::from_html`], [`Engine::session`] and
+    /// [`BookSession::layout_chapter_scroll`]. To be able to cancel the call,
+    /// use [`Engine::layout_html_with`].
+    pub fn layout_html(&self, html: &str, settings: &LayoutSettings) -> Result<PageLayout> {
+        self.layout_html_with(html, settings, LayoutControl::new())
+    }
+
+    /// [`Engine::layout_html`] that can be cancelled and reports progress; see
+    /// [`LayoutControl`]. The document is the only chapter reported. A call that
+    /// is already cancelled does not read the document; reading it is not
+    /// stopped half way.
+    pub fn layout_html_with(
+        &self,
+        html: &str,
+        settings: &LayoutSettings,
+        control: LayoutControl<'_>,
+    ) -> Result<PageLayout> {
+        control.check()?;
+        self.layout_detached(Book::from_html(html, "")?, settings, control)
+    }
+
+    /// Lay out plain text as a single continuous page. It is
+    /// [`Engine::layout_html`] for the book of [`Book::from_text`]: no markup in
+    /// the text is read, and the sizes, the chapter index and the errors are as
+    /// described there. The writing direction is that of
+    /// [`LayoutSettings::writing_mode`], horizontal when it is `None`.
+    pub fn layout_text(&self, text: &str, settings: &LayoutSettings) -> Result<PageLayout> {
+        self.layout_text_with(text, settings, LayoutControl::new())
+    }
+
+    /// [`Engine::layout_text`] that can be cancelled and reports progress, as
+    /// [`Engine::layout_html_with`] does.
+    pub fn layout_text_with(
+        &self,
+        text: &str,
+        settings: &LayoutSettings,
+        control: LayoutControl<'_>,
+    ) -> Result<PageLayout> {
+        control.check()?;
+        self.layout_detached(Book::from_text(text, "")?, settings, control)
+    }
+
+    fn layout_detached(
+        &self,
+        book: Book,
+        settings: &LayoutSettings,
+        control: LayoutControl<'_>,
+    ) -> Result<PageLayout> {
+        let mut laid_out = self.session(book)?.layout_chapter_scroll_with(
+            0,
+            settings,
+            ScrollMode::Flow,
+            control,
+        )?;
+        laid_out.page.detach();
+        Ok(laid_out)
+    }
+}
+
 impl BookSession {
     fn new(
         book: Arc<Book>,

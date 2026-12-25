@@ -101,6 +101,9 @@ If the way the library counts the characters of a book changes, a position numbe
 You can run the checking CLI with `cargo run -p hayate-kumihan-cli -- book.epub page.png`.
 The checking CLI enables `full`, so it opens every format.
 
+To typeset HTML or plain text as a single page, call `Engine::layout_html` or `Engine::layout_text` without opening a book.
+The returned page belongs to no book, so when you need selection or text positions, make a book and a session as before.
+
 ## Platforms
 
 What CI checks, and how the library is used, differ by platform.

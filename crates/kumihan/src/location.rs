@@ -191,6 +191,14 @@ pub struct ChapterRange {
 }
 
 impl ChapterRange {
+    /// The chapter index of a page that was laid out without a book to keep,
+    /// by [`Engine::layout_html`](crate::Engine::layout_html) or
+    /// [`Engine::layout_text`](crate::Engine::layout_text). No book has a
+    /// chapter with this index, so the calls of a [`Book`](crate::Book) find
+    /// nothing at it, and a highlight of an open book never lands on such a page.
+    /// It is a mark and not a number to count from: adding to it overflows.
+    pub const DETACHED: usize = usize::MAX;
+
     /// The characters `range` of chapter `chapter_index`.
     pub const fn new(chapter_index: usize, range: TextRange) -> Self {
         Self {
@@ -443,6 +451,12 @@ pub struct BookPosition {
 }
 
 impl BookPosition {
+    /// Whether this is a position on a page that was laid out without a book to
+    /// keep: its chapter index is [`ChapterRange::DETACHED`].
+    pub const fn is_detached(&self) -> bool {
+        self.chapter_index == ChapterRange::DETACHED
+    }
+
     /// The position `char_offset` characters into chapter `chapter_index`.
     pub fn new(chapter_index: usize, char_offset: CharOffset) -> Self {
         Self {

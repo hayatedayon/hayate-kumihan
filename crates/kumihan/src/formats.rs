@@ -68,6 +68,14 @@ const MAX_TOTAL_IMAGE_BYTES: usize = 768 * 1024 * 1024;
 #[cfg_attr(not(feature = "full"), allow(dead_code, unused_imports))]
 const MAX_CHAPTERS: usize = 5_000;
 
+/// 呼び出し側が文字列で渡す本にも、ファイルで開くときと同じ長さの上限を掛ける。
+pub(crate) fn check_text_length(text: &str) -> Result<()> {
+    if text.len() as u64 > MAX_FILE_BYTES {
+        return Err(Error::limit_exceeded("text length"));
+    }
+    Ok(())
+}
+
 /// `path` が単一ファイルのテキストの本（青空文庫のテキスト・HTML・Markdown・FB2）の
 /// 拡張子で、大きさが `max_text_bytes`（と `MAX_FILE_BYTES`）を超えていたら、開く前に断る。
 /// `open_bytes` が bytes に掛けているのと同じ上限を、パスで開くときにも掛ける。
@@ -703,8 +711,8 @@ use self::markup::*;
 pub(crate) use self::palmdoc::open_pdb;
 #[cfg(feature = "mobi")]
 pub(crate) use self::palmdoc::parse_pdb_book;
-pub(crate) use self::single_html::html_book;
 pub(crate) use self::single_html::parse_html_book;
+pub(crate) use self::single_html::{html_book, text_book};
 #[allow(unused_imports)]
 pub use self::stub::*;
 #[cfg(feature = "aozora")]

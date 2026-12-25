@@ -97,3 +97,30 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
         }
     }
 }
+
+#[test]
+fn page_sizes_of_any_value_are_taken_without_panicking() {
+    let engine = hayate_kumihan::Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let sizes = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::MAX,
+        -1.0,
+        0.0,
+        1.0,
+    ];
+    for width in sizes {
+        for height in sizes {
+            let mut settings = hayate_kumihan::LayoutSettings::default();
+            settings.page_width = width;
+            settings.page_height = height;
+            settings.margin = Some(width);
+            let _ = engine.layout_html("<p>あ</p>", &settings);
+            let _ = engine.layout_text("あ", &settings);
+        }
+    }
+}
