@@ -337,7 +337,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
     for idref in &spine_unknown {
         warnings.push(BookWarningKind::ChapterMissing, Some(idref));
     }
-    for (idref, _, _) in &spine {
+    for (idref, ..) in &spine {
         if manifest.contains_key(idref) {
             let item = effective_item(&manifest, &manifest[idref]);
             if !is_chapter_media(&item.media) {
@@ -354,7 +354,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
         &manifest,
         spine
             .iter()
-            .map(|(idref, linear, _properties)| (idref.as_str(), *linear)),
+            .map(|(idref, linear, _properties, id)| (idref.as_str(), *linear, id.as_deref())),
     ) {
         crate::cancel::check()?;
         if chapters.len() >= options.chapter_limit() {
@@ -382,6 +382,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
                 spine_index: entry.spine_index,
                 idref: Some(entry.idref),
                 continued: false,
+                itemref_id: entry.itemref_id,
             });
         }
     }
@@ -610,7 +611,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
         spine
             .iter()
             .enumerate()
-            .filter_map(|(spine_index, (idref, linear, properties))| {
+            .filter_map(|(spine_index, (idref, linear, properties, _id))| {
                 let item = effective_item(&manifest, manifest.get(idref)?);
                 let href = resolve(&opf_path, &item.href);
                 let chapter_index = chapters.iter().position(|c| c.spine_index == spine_index);
@@ -670,7 +671,7 @@ pub(crate) fn open_epub_archive<R: Read + Seek>(
         &encrypted,
         &opf_path,
         &manifest,
-        spine.iter().map(|(idref, _, _)| idref.as_str()),
+        spine.iter().map(|(idref, ..)| idref.as_str()),
         fixed_layout,
     );
 

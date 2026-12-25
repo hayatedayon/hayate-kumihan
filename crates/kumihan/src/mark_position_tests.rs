@@ -108,14 +108,14 @@ fn assert_marks_sit_on_their_bases(glyphs: &[(GlyphPlacement, f32, f32)]) -> usi
         );
         assert_eq!(glyph.cell().y, cell.y, "記号は親の字と同じ行");
         assert_eq!(
-            glyph.text_range().start,
-            base.text_range().end,
+            glyph.text_range().start(),
+            base.text_range().end(),
             "{:?}",
             glyph.ch
         );
         assert_eq!(
-            glyph.text_range().end,
-            glyph.text_range().start,
+            glyph.text_range().end(),
+            glyph.text_range().start(),
             "{:?}",
             glyph.ch
         );

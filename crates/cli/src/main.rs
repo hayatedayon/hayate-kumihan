@@ -132,8 +132,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "page {} chapter={} chars={}..{}",
             first_index + i,
             p.range().chapter_index(),
-            p.range().range().start,
-            p.range().range().end
+            p.range().range().start(),
+            p.range().range().end()
         );
     }
     if let Some(pos) = args.iter().position(|a| a == "--search") {

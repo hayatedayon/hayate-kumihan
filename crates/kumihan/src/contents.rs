@@ -373,7 +373,7 @@ fn collect_links(book: &Book, resolve: bool) -> Vec<BookLink> {
                 };
                 let offset = inline.char_offset();
                 let element = link_element(&parsed.elems, inline);
-                let end = range.end.get();
+                let end = range.end().get();
                 let previous = if blank {
                     // 間に字のある項目が無いときだけ。
                     last_blank.filter(|p| p.index + 1 == out.len())
@@ -578,6 +578,7 @@ mod tests {
             idref: None,
             semantic_types: Vec::new(),
             continued: false,
+            itemref_id: None,
         }
     }
 

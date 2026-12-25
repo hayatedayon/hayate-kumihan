@@ -35,6 +35,7 @@ pub(crate) fn chapter(href: &str, xhtml: String, spine_index: usize) -> Chapter 
         idref: None,
         semantic_types: Vec::new(),
         continued: false,
+        itemref_id: None,
     }
 }
 

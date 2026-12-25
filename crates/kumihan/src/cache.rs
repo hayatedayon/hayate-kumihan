@@ -998,6 +998,7 @@ mod tests {
                 idref: None,
                 semantic_types: Vec::new(),
                 continued: false,
+                itemref_id: None,
             }],
             ..BookParts::default()
         }

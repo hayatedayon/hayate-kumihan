@@ -135,9 +135,11 @@ pub struct Chapter {
     /// The spine step of an EPUB CFI is built from this value, not from
     /// the chapter index.
     pub spine_index: usize,
-    /// Manifest id referenced by the spine `itemref`, used as the
-    /// CFI ID assertion when present.
+    /// Manifest id referenced by the spine `itemref`.
     pub idref: Option<String>,
+    /// `id` of the spine `itemref` itself, used as the CFI ID assertion when
+    /// present.
+    pub itemref_id: Option<String>,
     /// `epub:type` semantic values declared in this chapter
     /// (deduplicated, document order): `chapter`, `footnote`,
     /// `cover`, `toc`, ... Empty when none are declared.
@@ -1019,7 +1021,7 @@ impl Book {
     /// Out-of-range ends are clamped, and the ends may be given in either
     /// order. An unknown chapter gives an empty string.
     pub fn text_range(&self, chapter_index: usize, range: TextRange) -> String {
-        let (start, end) = (range.start, range.end);
+        let (start, end) = (range.start(), range.end());
         let Some(chapter) = self.chapters.get(chapter_index) else {
             return String::new();
         };
@@ -1315,14 +1317,16 @@ impl<'a> ChapterRef<'a> {
         self.chapter().linear
     }
 
-    #[allow(dead_code, reason = "CFI を作る側が使う口")]
     pub(crate) fn spine_index(self) -> usize {
         self.chapter().spine_index
     }
 
-    #[allow(dead_code, reason = "CFI を作る側が使う口")]
     pub(crate) fn idref(self) -> Option<&'a str> {
         self.chapter().idref.as_deref()
+    }
+
+    pub(crate) fn itemref_id(self) -> Option<&'a str> {
+        self.chapter().itemref_id.as_deref()
     }
 
     /// 本文の大きさ（バイト）の見当。本文を読まずに得るので、仕事の割り振りにだけ使う。

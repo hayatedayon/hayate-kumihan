@@ -79,7 +79,7 @@ fn check(body: &str, vertical: bool, css: &str, drawn: impl Fn(char) -> bool) {
         if let DisplayItem::Glyph(g) = item {
             let range = g.text_range();
             assert!(
-                range.end.get() <= plain.len(),
+                range.end().get() <= plain.len(),
                 "{what}: {:?} (annotation: {}) has {range:?} past the text",
                 g.ch,
                 g.annotation

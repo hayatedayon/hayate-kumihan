@@ -196,7 +196,7 @@ fn an_absolute_box_keeps_the_text_positions() {
                 .items()
                 .iter()
                 .filter_map(|item| match item {
-                    DisplayItem::Glyph(g) => Some((g.source_char(), g.text_range().start.get())),
+                    DisplayItem::Glyph(g) => Some((g.source_char(), g.text_range().start().get())),
                     _ => None,
                 })
                 .collect();

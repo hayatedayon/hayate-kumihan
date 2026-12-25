@@ -652,7 +652,7 @@ fn with_readings(
     };
     let mut at = 0;
     for (range, reading) in readings {
-        let (start, end) = (range.start.get(), range.end.get());
+        let (start, end) = (range.start().get(), range.end().get());
         if start < at || end > plain.len() {
             continue;
         }
@@ -1147,7 +1147,7 @@ mod tests {
             TextRange::new(CharOffset::new(3), CharOffset::new(5))
         );
         assert_eq!(highlights[1].chapter_index, 2);
-        assert_eq!(highlights[1].range.end, CharOffset::new(4));
+        assert_eq!(highlights[1].range.end(), CharOffset::new(4));
         assert!(highlights.iter().all(|h| h.color == color));
         assert!(search_highlights(&[], color).is_empty());
     }

@@ -219,7 +219,7 @@ pub(super) fn build_box_tree(
         let elem = block.elem;
         let mut span: Option<(u32, u32)> = None;
         for (_, range) in block.inline_ranges() {
-            let (start, stop) = (range.start.get() as u32, range.end.get() as u32);
+            let (start, stop) = (range.start().get() as u32, range.end().get() as u32);
             span = Some(span.map_or((start, stop), |(a, b)| (a.min(start), b.max(stop))));
         }
         let span = span.unwrap_or((end, end));

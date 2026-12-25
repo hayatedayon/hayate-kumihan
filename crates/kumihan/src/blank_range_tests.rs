@@ -253,13 +253,13 @@ fn ranges_of(book: &Book) -> String {
         );
     }
     for ruby in ruby_readings(book, 0) {
-        assert!(ruby.range.end.get() <= len, "{ruby:?}");
+        assert!(ruby.range.end().get() <= len, "{ruby:?}");
         out += &format!("{ruby:?}\n");
     }
     let hits = crate::search::search_book(book, "かな", &Default::default()).unwrap();
     out += &format!("{hits:?}\n");
     for segment in crate::speech::speech_segments(book, 0, &Default::default()) {
-        assert!(segment.range.range().end.get() <= len, "{segment:?}");
+        assert!(segment.range.range().end().get() <= len, "{segment:?}");
         out += &format!("{segment:?}\n");
     }
     for link in crate::contents::book_links(book) {

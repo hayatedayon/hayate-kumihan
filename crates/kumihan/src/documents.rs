@@ -47,6 +47,7 @@ fn chapter(href: &str, title: &str, body: &str, spine_index: usize) -> Chapter {
         idref: None,
         semantic_types: Vec::new(),
         continued: false,
+        itemref_id: None,
     }
 }
 

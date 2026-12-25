@@ -411,7 +411,7 @@ pub fn dictionary_context(
     context_chars: usize,
 ) -> Option<DictionaryContext> {
     crate::book::guarded_default(|| {
-        let (char_start, char_end) = (range.start, range.end);
+        let (char_start, char_end) = (range.start(), range.end());
         let chapter = book.chapters.get(chapter_index)?;
         let plain: Vec<char> = chapter_plain_text(chapter).chars().collect();
         let (lo, hi) = (

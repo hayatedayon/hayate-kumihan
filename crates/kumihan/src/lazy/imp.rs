@@ -253,7 +253,7 @@ fn epub_info<R: Read + std::io::Seek>(
         &manifest,
         spine
             .iter()
-            .map(|(idref, linear, _properties)| (idref.as_str(), *linear)),
+            .map(|(idref, linear, _properties, id)| (idref.as_str(), *linear, id.as_deref())),
     ) {
         if zip.by_name(&entry.href).is_err() {
             continue;
@@ -875,7 +875,7 @@ mod tests {
         assert!(pages.len() >= 3, "{}", pages.len());
         assert!(pages
             .windows(2)
-            .all(|w| w[0].range().range().end <= w[1].range().range().start));
+            .all(|w| w[0].range().range().end() <= w[1].range().range().start()));
         let spreads = spread_layout(
             pages.len(),
             &SpreadOptions {

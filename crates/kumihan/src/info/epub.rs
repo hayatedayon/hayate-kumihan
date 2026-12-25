@@ -53,7 +53,7 @@ pub(super) fn read<R: Read + Seek>(
         &manifest,
         spine
             .iter()
-            .map(|(idref, linear, _properties)| (idref.as_str(), *linear)),
+            .map(|(idref, linear, _properties, id)| (idref.as_str(), *linear, id.as_deref())),
     );
     chapters.retain(|entry| zip.index_for_name(&entry.href).is_some());
     if chapters.len() > MAX_CHAPTERS {
@@ -66,7 +66,7 @@ pub(super) fn read<R: Read + Seek>(
         &encrypted,
         &opf_path,
         &manifest,
-        spine.iter().map(|(idref, _, _)| idref.as_str()),
+        spine.iter().map(|(idref, ..)| idref.as_str()),
         fixed_layout,
     );
 

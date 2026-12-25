@@ -11,6 +11,7 @@ fn chapter(body: &str, linear: bool) -> Chapter {
         idref: None,
         semantic_types: Default::default(),
         continued: false,
+        itemref_id: None,
     }
 }
 

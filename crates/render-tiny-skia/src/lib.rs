@@ -2990,7 +2990,7 @@ mod tests {
                     .expect("a caret");
                 let range = g.text_range();
                 assert!(
-                    offset >= range.start && offset <= range.end,
+                    offset >= range.start() && offset <= range.end(),
                     "{:?} at {scale}: {offset:?} not in {range:?}",
                     g.source_char()
                 );
@@ -2999,7 +2999,7 @@ mod tests {
                 let at_one = page
                     .caret_offset_at_point(cell.x + cell.width / 2.0, cell.y + cell.height / 2.0)
                     .expect("a caret");
-                assert!(at_one >= range.start && at_one <= range.end);
+                assert!(at_one >= range.start() && at_one <= range.end());
                 checked += 1;
             }
             assert!(checked >= 8, "{checked}");
