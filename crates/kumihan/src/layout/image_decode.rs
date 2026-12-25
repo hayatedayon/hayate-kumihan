@@ -254,3 +254,51 @@ fn premultiply(mut rgba: Vec<u8>) -> Vec<u8> {
     }
     rgba
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::svg::svg_has_text;
+    use super::*;
+
+    #[test]
+    fn a_raster_holding_the_words_of_an_svg_is_not_taken_for_one() {
+        let starts: [&[u8]; 5] = [
+            b"\x89PNG\r\n\x1a\n",
+            b"\xff\xd8\xff\xe0",
+            b"GIF89a",
+            b"RIFF\0\0\0\0WEBP",
+            b"BM",
+        ];
+        for start in starts {
+            let mut bytes = start.to_vec();
+            bytes.extend_from_slice(
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\"><text>a</text></svg>",
+            );
+            assert!(!svg_has_text(&bytes), "{start:?}");
+            assert!(matches!(
+                image_handle(bytes.into(), None, true, None),
+                Err(Refused::Unreadable)
+            ));
+        }
+    }
+
+    #[test]
+    fn an_svg_with_text_is_found_after_its_preamble() {
+        let svg = b"\xef\xbb\xbf<?xml version=\"1.0\"?>\n<!-- a --><svg><text>a</text></svg>";
+        assert!(svg_has_text(svg));
+        assert!(!svg_has_text(b"<svg><rect/></svg>"));
+    }
+
+    #[test]
+    fn the_id_of_a_file_is_made_from_all_its_bytes_when_first_asked() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(2, 1, image::Rgba([1, 2, 3, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .expect("png");
+        let png = png.into_inner();
+        let handle = decode_image(&png, None).expect("handle");
+        assert!(!handle.has_made_its_id(), "made while opening");
+        assert_eq!(handle.id(), ImageId::of_bytes(&png));
+        assert_eq!(handle.cache_key(), ImageId::of_bytes(&png));
+    }
+}
