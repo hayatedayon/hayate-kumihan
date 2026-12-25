@@ -618,7 +618,9 @@ fn lengths(rungs: &[Rung]) -> Vec<f32> {
     for (i, rung) in rungs.iter().enumerate() {
         if i > 0 {
             let p = rungs[i - 1].0;
-            len += (rung.0 .0 - p.0).hypot(rung.0 .1 - p.1);
+            let (dx, dy) = (rung.0 .0 - p.0, rung.0 .1 - p.1);
+            // `hypot` も OS ごとに末尾の桁が違いうる。`sqrt` は違わない。
+            len += (dx * dx + dy * dy).sqrt();
         }
         at.push(len);
     }
@@ -676,8 +678,10 @@ fn arc(
     let (rx, ry) = (r - widths[vertical], r - widths[horizontal]);
     (0..=steps)
         .map(|i| {
-            let angle = (from + (to - from) * i as f32 / steps.max(1) as f32).to_radians();
-            let (cos, sin) = (angle.cos(), angle.sin());
+            let angle = from + (to - from) * i as f32 / steps.max(1) as f32;
+            // f32 の三角関数は OS ごとに末尾の桁が違うので、f64 で求めてから丸める。
+            let (sin, cos) = f64::from(angle).to_radians().sin_cos();
+            let (sin, cos) = (sin as f32, cos as f32);
             let inner_x = cx + sx * if rx > 0.0 { rx * cos.abs() } else { rx };
             let inner_y = cy + sy * if ry > 0.0 { ry * sin.abs() } else { ry };
             ((cx + r * cos, cy + r * sin), (inner_x, inner_y))
