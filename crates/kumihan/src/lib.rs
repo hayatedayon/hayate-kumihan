@@ -465,6 +465,8 @@ mod html_test_inputs;
 #[cfg(test)]
 mod ruby_end_tag_tests;
 #[cfg(test)]
+mod ruby_space_tests;
+#[cfg(test)]
 mod test_vectors;
 mod text_decode;
 #[cfg(test)]

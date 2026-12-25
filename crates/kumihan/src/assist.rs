@@ -78,6 +78,9 @@ pub struct RubyReading {
 /// without a reading is left out, because there is nothing to read in its
 /// place. An unknown chapter gives an empty list.
 ///
+/// A ruby whose base holds only white space has no reading to report and is
+/// left out.
+///
 /// ```
 /// use hayate_kumihan::assist::ruby_readings;
 /// use hayate_kumihan::{Book, Chapter};
@@ -124,9 +127,22 @@ pub(crate) fn ruby_reading_of(
     if rt.is_empty() {
         return None;
     }
+    // 親の字の頭と終わりの空白・改行（ソースの字下げ）は、読みの付く字にしない。範囲は平文で
+    // 数えるので、平文に数えない改行とタブは先に除く。
+    let plain = crate::html::plain_text_of(base);
+    let lead = plain.len() - plain.trim_start_matches(' ').len();
+    let base = plain.trim_matches(' ');
+    if base.is_empty() {
+        return None;
+    }
+    let start = range.start().get() + lead;
+    let range = TextRange::new(
+        CharOffset::new(start),
+        CharOffset::new(start + base.chars().count()),
+    );
     Some(RubyReading {
         range: ChapterRange::new(chapter_index, range),
-        base: base.clone(),
+        base: base.to_string(),
         reading: rt.clone(),
     })
 }
