@@ -1027,6 +1027,7 @@ mod tests {
             vertical: true,
             background: None,
             lease: None,
+            flow_used: 0.0,
         }];
         let key = LayoutEnvironmentKey(0x0123_4567_89ab_cdef);
         let cache = PaginationCache::from_pages(&book, &settings, key, &pages);

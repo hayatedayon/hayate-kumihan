@@ -4934,7 +4934,7 @@ impl MarginBase {
 pub(crate) struct PageGeometry {
     width: f32,
     height: f32,
-    top: f32,
+    pub(crate) top: f32,
     pub(crate) right: f32,
     pub(crate) bottom: f32,
     pub(crate) left: f32,
@@ -9822,8 +9822,12 @@ fn push_page(pages: &mut Vec<Page>, page: &mut Page, cursor: &mut f32, settings:
                 vertical: page.vertical,
                 background: page.background,
                 lease: None,
+                flow_used: 0.0,
             },
         ));
+        if let Some(finished) = pages.last_mut() {
+            finished.flow_used = *cursor;
+        }
     }
     *cursor = 0.0;
 }
@@ -12272,6 +12276,7 @@ fn layout_chapters_inner(
         // 章ごとの地の色は、組み終わりに入れる。
         background: settings.background_color,
         lease: None,
+        flow_used: 0.0,
     };
     // Cursor: cross-axis position in px from the start edge
     // (right edge for vertical, top for horizontal). Columns/rows
@@ -13146,6 +13151,7 @@ fn layout_chapters_inner(
                             vertical: page.vertical,
                             background: page.background,
                             lease: None,
+                            flow_used: 0.0,
                         };
                         pages.push(std::mem::replace(&mut page, next));
                         fit_page!();

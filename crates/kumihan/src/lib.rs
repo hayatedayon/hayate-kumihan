@@ -2571,6 +2571,7 @@ fn merge_scroll_pages(
         vertical,
         background: settings.background_color,
         lease: None,
+        flow_used: 0.0,
     };
     if pages.is_empty() {
         merged.content = screen.content_rect_in(merged.width, merged.height);
@@ -2585,21 +2586,42 @@ fn merge_scroll_pages(
         .last()
         .map(|p| p.char_end)
         .unwrap_or(CharOffset::new(0));
-    let band = if vertical && !stacked {
-        settings.page_width
-    } else {
-        settings.page_height
-    };
-    let count = pages.len();
+    // 縦の流しの帯は右から左へ、それ以外は上から下へ、読む順に置く。
+    let turned = vertical && !stacked;
+    // 流れの方向に測った、今の帯の置き場所と、置いた中身の終わり。縦の流しは右の辺から測る。
+    let mut origin = 0.0f32;
+    let mut end = 0.0f32;
+    // 帯の始めの余白。流しの帯はここから行を置く。
+    let margin = if turned { screen.right } else { screen.top };
     for (i, page) in pages.into_iter().enumerate() {
-        // Vertical flow strips run right-to-left: the first band
-        // is rightmost. Stacked bands and horizontal strips
-        // stack downward in reading order.
-        let (dx, dy) = if vertical && !stacked {
-            ((count - 1 - i) as f32 * band, 0.0)
+        // 流しの帯は、前の帯の行の箱と中身が終わる所に、後の帯の行の始まりを合わせる。重ねた帯は
+        // 1 枚が 1 ページで、中身がページからはみ出した所だけ、次の帯を後ろへ送る。
+        if i > 0 {
+            origin = if stacked {
+                (origin + settings.page_height).max(end)
+            } else {
+                end - margin
+            };
+        }
+        let (dx, dy) = if turned {
+            (-origin, 0.0)
         } else {
-            (0.0, i as f32 * band)
+            (0.0, origin)
         };
+        if !stacked {
+            end = end.max(origin + margin + page.flow_used);
+        }
+        for item in &page.items {
+            let rect = item.bounds();
+            end = end.max(
+                origin
+                    + if turned {
+                        page.width - rect.x
+                    } else {
+                        rect.y + rect.height
+                    },
+            );
+        }
         for mut item in page.items {
             // `translate` は、ページの座標で持つ切り抜きも一緒に動かす。
             item.translate(dx, dy);
@@ -3142,6 +3164,7 @@ mod tests {
             vertical: true,
             background: None,
             lease: None,
+            flow_used: 0.0,
         };
         let pages = vec![mk(0, 0, 100), mk(0, 100, 200), mk(1, 0, 50)];
         assert_eq!(
