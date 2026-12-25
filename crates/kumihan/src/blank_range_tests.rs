@@ -127,10 +127,13 @@ fn assert_nodes_do_not_overlap(body: &str) {
     let len = chapter_plain_text(&book.chapters[0]).chars().count();
     let nodes = accessibility_tree(&book, 0);
     for pair in nodes.windows(2) {
-        assert!(pair[0].char_end <= pair[1].char_start, "{body}: {pair:?}");
+        assert!(
+            pair[0].range.range().end() <= pair[1].range.range().start(),
+            "{body}: {pair:?}"
+        );
     }
     for node in &nodes {
-        assert!(node.char_end.get() <= len, "{body}: {node:?}");
+        assert!(node.range.range().end().get() <= len, "{body}: {node:?}");
     }
 }
 
@@ -146,7 +149,7 @@ fn a_link_in_a_blank_paragraph_does_not_take_in_the_link_after_it() {
     let links = |body: &str| {
         crate::contents::book_links(&book(body, false, ""))
             .into_iter()
-            .map(|l| (l.char_offset.get(), l.text))
+            .map(|l| (l.at.char_offset.get(), l.text))
             .collect::<Vec<_>>()
     };
     let blank = "<p><a href=\"#t\">\u{3000}</a></p>";
@@ -241,19 +244,22 @@ fn ranges_of(book: &Book) -> String {
         .filter(|n| !n.text.is_empty())
         .collect();
     for pair in nodes.windows(2) {
-        assert!(pair[0].char_end <= pair[1].char_start, "{pair:?}");
+        assert!(
+            pair[0].range.range().end() <= pair[1].range.range().start(),
+            "{pair:?}"
+        );
     }
     for node in &nodes {
-        assert!(node.char_end.get() <= len, "{node:?}");
+        assert!(node.range.range().end().get() <= len, "{node:?}");
         out += &format!(
             "{}..{} {}\n",
-            node.char_start.get(),
-            node.char_end.get(),
+            node.range.range().start().get(),
+            node.range.range().end().get(),
             node.text
         );
     }
     for ruby in ruby_readings(book, 0) {
-        assert!(ruby.range.end().get() <= len, "{ruby:?}");
+        assert!(ruby.range.range().end().get() <= len, "{ruby:?}");
         out += &format!("{ruby:?}\n");
     }
     let hits = crate::search::search_book(book, "かな", &Default::default()).unwrap();
@@ -265,7 +271,7 @@ fn ranges_of(book: &Book) -> String {
     for link in crate::contents::book_links(book) {
         // 空白だけのリンクは、抜いたほうに無い。
         if !link.text.trim().is_empty() {
-            assert!(link.char_offset.get() < len, "{link:?}");
+            assert!(link.at.char_offset.get() < len, "{link:?}");
             out += &format!("{link:?}\n");
         }
     }
@@ -359,7 +365,7 @@ fn a_long_blank_paragraph_is_checked_a_few_times_when_listed_and_laid_out() {
 fn link_list(body: &str) -> Vec<(usize, String)> {
     crate::contents::book_links(&book(body, false, ""))
         .into_iter()
-        .map(|l| (l.char_offset.get(), l.text))
+        .map(|l| (l.at.char_offset.get(), l.text))
         .collect()
 }
 

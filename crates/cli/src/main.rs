@@ -147,9 +147,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     for hit in hits {
                         println!(
                             "hit chapter={} offset={} len={} {:?}",
-                            hit.position.chapter_index,
-                            hit.position.char_offset,
-                            hit.char_len,
+                            hit.position().chapter_index,
+                            hit.position().char_offset,
+                            hit.range.len(),
                             hit.snippet
                         );
                     }

@@ -117,7 +117,12 @@ fn the_work_for_the_lists_grows_with_the_number_of_links_not_its_square() {
 fn offsets(book: &Book) -> Vec<(Option<usize>, Option<usize>)> {
     book_links(book)
         .iter()
-        .map(|l| (l.target_chapter, l.target_offset.map(CharOffset::get)))
+        .map(|l| {
+            (
+                l.target.map(|t| t.chapter_index),
+                l.target.map(|t| t.char_offset).map(CharOffset::get),
+            )
+        })
         .collect()
 }
 
@@ -137,9 +142,9 @@ fn a_link_finds_the_first_of_a_repeated_id_and_the_first_chapter_of_a_repeated_p
         offsets(&book),
         vec![
             (Some(1), Some(3)),
-            (Some(1), None),
-            (Some(1), None),
-            (Some(1), None),
+            (Some(1), Some(0)),
+            (Some(1), Some(0)),
+            (Some(1), Some(0)),
             (None, None),
             (Some(0), Some(8)),
             (Some(1), Some(7)),
@@ -168,7 +173,7 @@ fn the_link_list_stops_at_its_limit_with_the_targets_filled() {
     assert_eq!(links.len(), 100_000);
     let last = links.last().unwrap();
     assert_eq!(last.text, "x続き");
-    assert_eq!(last.target_offset, Some(CharOffset::new(2)));
+    assert_eq!(last.target.map(|t| t.char_offset), Some(CharOffset::new(2)));
     // 外部のリンクの一覧も、内部を含めて数えた上限で止まる。
     assert_eq!(external_links(&book).len(), 99_900);
 }
@@ -231,8 +236,8 @@ fn the_text_of_an_untyped_note_is_cut_at_the_right_chars() {
         assert_eq!(notes.len(), 1, "{start}");
         assert_eq!(notes[0].text, "注a😀の本文𠮷", "{start}");
         // 前の全角の空白の分だけ、注はブロックの始まりより後ろから始まる。
-        assert_eq!(notes[0].char_start.get(), start + 1, "{start}");
-        assert_eq!(notes[0].char_end.get(), start + 8, "{start}");
+        assert_eq!(notes[0].range.range().start().get(), start + 1, "{start}");
+        assert_eq!(notes[0].range.range().end().get(), start + 8, "{start}");
     }
 }
 
@@ -254,7 +259,7 @@ fn every_untyped_note_of_a_long_chapter_is_the_slice_of_its_plain_text() {
     let notes = footnotes(&book);
     assert_eq!(notes.len(), 400);
     for note in notes {
-        let slice: String = plain[note.char_start.get()..note.char_end.get()]
+        let slice: String = plain[note.range.range().start().get()..note.range.range().end().get()]
             .iter()
             .collect();
         assert_eq!(note.text, slice);
@@ -759,7 +764,7 @@ fn a_link_in_a_paragraph_of_only_blanks_covers_no_chars() {
         let refs = note_references(&book(vec![format!("<p>あ</p>{link}<p>い</p>{note}")]));
         let ranges: Vec<_> = refs
             .iter()
-            .map(|r| (r.char_start.get(), r.char_end.get()))
+            .map(|r| (r.range.range().start().get(), r.range.range().end().get()))
             .collect();
         assert_eq!(ranges, [(2, 2)], "{link}");
     }

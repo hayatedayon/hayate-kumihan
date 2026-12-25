@@ -5,8 +5,8 @@ mod common;
 
 use common::{epub_bytes, png_gray1, xhtml, EpubItem};
 use hayate_kumihan::{
-    formats::Format, CharOffset, Color, DisplayItem, Engine, Highlight, LayoutSettings,
-    OpenOptions, Page, TextRange,
+    formats::Format, ChapterRange, CharOffset, Color, DisplayItem, Engine, Highlight,
+    LayoutSettings, OpenOptions, Page, TextRange,
 };
 
 const FONT: &str = concat!(
@@ -158,7 +158,7 @@ fn highlights_go_just_under_the_glyphs_of_their_range() {
     let yellow = Color::rgb(255, 255, 0);
     let highlight = |from, to| {
         let range = TextRange::new(CharOffset::new(from), CharOffset::new(to));
-        Highlight::new(0, range, yellow)
+        Highlight::new(ChapterRange::new(0, range), yellow)
     };
     let mut page = lay(&body, false);
     page.apply_highlights(&[highlight(0, 2)]);

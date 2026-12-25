@@ -729,9 +729,10 @@ impl Page {
     /// page boundaries do not change.
     pub fn apply_highlights(&mut self, highlights: &[crate::Highlight]) {
         for highlight in highlights {
-            if highlight.chapter_index == self.chapter_index {
-                let rects = self.highlight_rects(highlight.range, highlight.color);
-                self.insert_behind_glyphs(rects, Some(highlight.range));
+            if highlight.range.chapter_index() == self.chapter_index {
+                let range = highlight.range.range();
+                let rects = self.highlight_rects(range, highlight.color);
+                self.insert_behind_glyphs(rects, Some(range));
             }
         }
     }

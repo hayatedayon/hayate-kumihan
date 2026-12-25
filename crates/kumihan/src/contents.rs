@@ -300,10 +300,12 @@ pub enum LinkKind {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct BookLink {
-    /// Chapter holding the link.
-    pub chapter_index: usize,
-    /// Character offset of the link in the chapter.
-    pub char_offset: CharOffset,
+    /// Where the link starts.
+    pub at: BookPosition,
+    /// Where an internal link leads: the start of the chapter when it has no
+    /// fragment or the fragment is not found. `None` for a link that names no
+    /// chapter of the book, and where targets were not resolved.
+    pub target: Option<BookPosition>,
     /// Link text as written (may be empty for image links).
     pub text: String,
     /// Resolved archive path (+fragment) for internal links,
@@ -311,10 +313,6 @@ pub struct BookLink {
     pub href: String,
     /// Whether the link stays in the book.
     pub kind: LinkKind,
-    /// Target chapter for internal links, when resolvable.
-    pub target_chapter: Option<usize>,
-    /// Target char offset for internal links, when resolvable.
-    pub target_offset: Option<CharOffset>,
 }
 
 /// Classify a resolved href: external when it carries an
@@ -383,7 +381,7 @@ fn collect_links(book: &Book, resolve: bool) -> Vec<BookLink> {
                 // 本文の位置が続いているか、同じ `<a>` の中のときだけつなげる。
                 let joined = previous.filter(|p| {
                     let last = &out[p.index];
-                    last.chapter_index == chapter_index
+                    last.at.chapter_index == chapter_index
                         && last.href == href
                         && (p.end == offset || (element.is_some() && p.element == element))
                 });
@@ -409,8 +407,7 @@ fn collect_links(book: &Book, resolve: bool) -> Vec<BookLink> {
                     break 'chapters;
                 }
                 let kind = link_kind(href);
-                let mut target_chapter = None;
-                let mut target_offset = None;
+                let mut target = None;
                 if resolve && kind == LinkKind::Internal {
                     let (path, fragment) = match href.split_once('#') {
                         Some((p, f)) => (p, Some(f)),
@@ -418,23 +415,28 @@ fn collect_links(book: &Book, resolve: bool) -> Vec<BookLink> {
                     };
                     #[cfg(test)]
                     count_work(1);
-                    target_chapter = chapters.get(path).copied();
-                    if let (Some(target), Some(fragment)) = (target_chapter, fragment) {
-                        if target == chapter_index {
-                            target_offset = anchor_offset(&parsed.anchors, fragment);
+                    target = chapters
+                        .get(path)
+                        .map(|&chapter| BookPosition::new(chapter, CharOffset::new(0)));
+                    if let (Some(target), Some(fragment)) = (target.as_mut(), fragment) {
+                        if target.chapter_index == chapter_index {
+                            if let Some(offset) = anchor_offset(&parsed.anchors, fragment) {
+                                target.char_offset = offset;
+                            }
                         } else {
-                            pending.entry(target).or_default().push(out.len());
+                            pending
+                                .entry(target.chapter_index)
+                                .or_default()
+                                .push(out.len());
                         }
                     }
                 }
                 out.push(BookLink {
-                    chapter_index,
-                    char_offset: CharOffset::new(offset),
+                    at: BookPosition::new(chapter_index, CharOffset::new(offset)),
                     text: inline_text(inline).chars().take(1024).collect(),
                     href: href.to_string(),
                     kind,
-                    target_chapter,
-                    target_offset,
+                    target,
                 });
                 let now = Some(LinkEnd {
                     index: out.len() - 1,
@@ -457,10 +459,13 @@ fn collect_links(book: &Book, resolve: bool) -> Vec<BookLink> {
         let anchors = parse_chapter_without_relations(&chapter.xhtml, &chapter.href).anchors;
         for link in links {
             let link = &mut out[link];
-            link.target_offset = link
+            let found = link
                 .href
                 .split_once('#')
                 .and_then(|(_, fragment)| anchor_offset(&anchors, fragment));
+            if let (Some(target), Some(offset)) = (link.target.as_mut(), found) {
+                target.char_offset = offset;
+            }
         }
     }
     out
@@ -479,10 +484,8 @@ fn anchor_offset(anchors: &HashMap<String, usize>, fragment: &str) -> Option<Cha
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct ChapterImage {
-    /// Chapter holding the image.
-    pub chapter_index: usize,
-    /// Character offset of the image in the chapter.
-    pub char_offset: CharOffset,
+    /// Where the image stands.
+    pub at: BookPosition,
     /// Archive path of the image (see [`Book::image`](crate::Book::image)); empty for inline SVG.
     pub href: String,
     /// `alt` text as written (empty when absent — itself an
@@ -507,15 +510,13 @@ pub fn book_images(book: &Book) -> Vec<ChapterImage> {
                             char_offset,
                             ..
                         } => out.push(ChapterImage {
-                            chapter_index,
-                            char_offset: CharOffset::new(*char_offset),
+                            at: BookPosition::new(chapter_index, CharOffset::new(*char_offset)),
                             href: src.clone(),
                             alt: alt.clone(),
                             inline_svg: false,
                         }),
                         Inline::Svg { char_offset, .. } => out.push(ChapterImage {
-                            chapter_index,
-                            char_offset: CharOffset::new(*char_offset),
+                            at: BookPosition::new(chapter_index, CharOffset::new(*char_offset)),
                             href: String::new(),
                             alt: String::new(),
                             inline_svg: true,
@@ -646,7 +647,7 @@ mod tests {
         let links = book_links(&book);
         assert_eq!(links.len(), 2);
         assert_eq!(links[0].kind, LinkKind::Internal);
-        assert_eq!(links[0].target_chapter, Some(1));
+        assert_eq!(links[0].target.map(|t| t.chapter_index), Some(1));
         assert_eq!(external_links(&book).len(), 1);
         let images = book_images(&book);
         assert_eq!(images[0].alt, "挿絵");

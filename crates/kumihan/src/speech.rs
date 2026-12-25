@@ -515,7 +515,7 @@ fn read_chapter(
             .blocks
             .iter()
             .flat_map(Block::inline_ranges)
-            .filter_map(|(inline, range)| ruby_reading_of(inline, range))
+            .filter_map(|(inline, range)| ruby_reading_of(inline, chapter_index, range))
             // 傍点の記号だけの読み（「・」「﹅」「ヽ」など）は読み上げられないので、基底の字を読む。
             .filter(|ruby| {
                 ruby.reading
@@ -530,7 +530,11 @@ fn read_chapter(
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ");
-                (ruby.range.start().get(), ruby.range.end().get(), reading)
+                (
+                    ruby.range.range().start().get(),
+                    ruby.range.range().end().get(),
+                    reading,
+                )
             })
             .collect()
     } else {

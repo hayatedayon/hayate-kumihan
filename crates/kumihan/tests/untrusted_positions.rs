@@ -46,10 +46,10 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
                 let _ = in_chapter.contains(at);
                 let _ = in_chapter.intersects(in_chapter);
                 let _ = in_chapter.len();
-                let _ = book.text_range(chapter, range);
+                let _ = book.text_in(in_chapter);
                 let _ = book.cfi_for_chapter_range(in_chapter);
                 let _ = chapter_cfi.cfi_for_range(range);
-                let _ = dictionary_context(&book, chapter, range, other);
+                let _ = dictionary_context(&book, in_chapter, other);
 
                 let across = BookRange::new(at, BookPosition::new(other, CharOffset::new(offset)));
                 let _ = across.chapter_ranges(&book);
@@ -59,8 +59,7 @@ fn positions_and_ranges_of_any_size_are_taken_without_panicking() {
                     let _ = page.rects_for_range(range);
                     let _ = page.highlight_rects(range, Color::rgba(255, 0, 0, 80));
                     page.apply_highlights(&[Highlight::new(
-                        chapter,
-                        range,
+                        in_chapter,
                         Color::rgba(255, 0, 0, 80),
                     )]);
                 }

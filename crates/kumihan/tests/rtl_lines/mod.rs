@@ -7,8 +7,8 @@
 //! 字の順だけを見る。画素は見ないので、字体の版が変わっても期待値は動かない。
 
 use hayate_kumihan::{
-    display::GlyphRole, Book, CharOffset, DisplayItem, GlyphPlacement, Page, Rect, TextRange,
-    WritingMode,
+    display::GlyphRole, Book, ChapterRange, CharOffset, DisplayItem, GlyphPlacement, Page, Rect,
+    TextRange, WritingMode,
 };
 
 /// 1 行（縦書きは 1 列）。
@@ -29,7 +29,7 @@ pub struct Line {
 /// 章の本文を、字（Unicode のスカラー値）の列で返す。
 pub fn chapter_chars(book: &Book) -> Vec<char> {
     let all = TextRange::new(CharOffset::new(0), CharOffset::new(1 << 24));
-    book.text_range(0, all).chars().collect()
+    book.text_in(ChapterRange::new(0, all)).chars().collect()
 }
 
 /// 原文の字を、期待値に書く字へ置き換える。

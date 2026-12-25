@@ -6,7 +6,7 @@
 
 use crate::book::{chapter_plain_text, Book, NonLinear};
 use crate::display::Page;
-use crate::{BookPosition, CharOffset, TextRange, WritingMode};
+use crate::{BookPosition, ChapterRange, CharOffset, TextRange, WritingMode};
 
 // ---------------------------------------------------------------- spread
 
@@ -380,37 +380,32 @@ fn increment_label(label: &str, delta: usize) -> Option<String> {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct DictionaryContext {
-    /// Chapter of the selection.
-    pub chapter_index: usize,
-    /// Offset of the first selected character.
-    pub selection_start: CharOffset,
-    /// Offset after the last selected character.
-    pub selection_end: CharOffset,
+    /// The selected characters; empty for a caret.
+    pub selection: ChapterRange,
+    /// The characters of the chapter that `context_text` holds.
+    pub context: TextRange,
+    /// `before`, `selected` and `after` in one string.
+    pub context_text: String,
     /// The selected text.
     pub selected: String,
     /// Text just before the selection (within the context window).
     pub before: String,
     /// Text just after the selection (within the context window).
     pub after: String,
-    /// `before + selected + after`.
-    pub context: String,
-    /// Offset of the first character of `context`.
-    pub context_start: CharOffset,
-    /// Offset after the last character of `context`.
-    pub context_end: CharOffset,
 }
 
-/// Context around a selection (`range` in one
-/// chapter), `context_chars` on each side, clamped to the
+/// Context around a selection in one chapter,
+/// `context_chars` on each side, clamped to the
 /// chapter. A caret (empty selection) returns the surrounding
 /// text with an empty `selected`.
 pub fn dictionary_context(
     book: &Book,
-    chapter_index: usize,
-    range: TextRange,
+    selection: ChapterRange,
     context_chars: usize,
 ) -> Option<DictionaryContext> {
     crate::book::guarded_default(|| {
+        let chapter_index = selection.chapter_index();
+        let range = selection.range();
         let (char_start, char_end) = (range.start(), range.end());
         let chapter = book.chapters.get(chapter_index)?;
         let plain: Vec<char> = chapter_plain_text(chapter).chars().collect();
@@ -424,15 +419,15 @@ pub fn dictionary_context(
         let before: String = plain[context_start..lo].iter().collect();
         let after: String = plain[hi..context_end].iter().collect();
         Some(DictionaryContext {
-            chapter_index,
-            selection_start: CharOffset::new(lo),
-            selection_end: CharOffset::new(hi),
-            context: format!("{before}{selected}{after}"),
+            selection: ChapterRange::new(
+                chapter_index,
+                TextRange::new(CharOffset::new(lo), CharOffset::new(hi)),
+            ),
+            context: TextRange::new(CharOffset::new(context_start), CharOffset::new(context_end)),
+            context_text: format!("{before}{selected}{after}"),
             selected,
             before,
             after,
-            context_start: CharOffset::new(context_start),
-            context_end: CharOffset::new(context_end),
         })
     })
 }
@@ -719,19 +714,17 @@ mod tests {
         let book = book_with_chapters(&["朝の光が窓辺に差し込む"]);
         let ctx = dictionary_context(
             &book,
-            0,
-            TextRange::new(CharOffset::new(4), CharOffset::new(6)),
+            ChapterRange::new(0, TextRange::new(CharOffset::new(4), CharOffset::new(6))),
             3,
         )
         .expect("context");
         assert_eq!(ctx.selected, "窓辺");
         assert_eq!(ctx.before, "の光が");
         assert_eq!(ctx.after, "に差し");
-        assert_eq!(ctx.context, "の光が窓辺に差し");
+        assert_eq!(ctx.context_text, "の光が窓辺に差し");
         let caret = dictionary_context(
             &book,
-            0,
-            TextRange::new(CharOffset::new(0), CharOffset::new(0)),
+            ChapterRange::new(0, TextRange::new(CharOffset::new(0), CharOffset::new(0))),
             2,
         )
         .expect("caret");
@@ -739,8 +732,7 @@ mod tests {
         assert_eq!(caret.after, "朝の");
         assert!(dictionary_context(
             &book,
-            9,
-            TextRange::new(CharOffset::new(0), CharOffset::new(1)),
+            ChapterRange::new(9, TextRange::new(CharOffset::new(0), CharOffset::new(1))),
             2
         )
         .is_none());
@@ -751,23 +743,24 @@ mod tests {
         let book = book_with_chapters(&["朝の光"]);
         let ctx = dictionary_context(
             &book,
-            0,
-            TextRange::new(CharOffset::new(1), CharOffset::new(2)),
+            ChapterRange::new(0, TextRange::new(CharOffset::new(1), CharOffset::new(2))),
             usize::MAX,
         )
         .expect("context");
-        assert_eq!(ctx.context, "朝の光");
-        assert_eq!(ctx.context_start, CharOffset::new(0));
-        assert_eq!(ctx.context_end, CharOffset::new(3));
+        assert_eq!(ctx.context_text, "朝の光");
+        assert_eq!(ctx.context.start(), CharOffset::new(0));
+        assert_eq!(ctx.context.end(), CharOffset::new(3));
         let far = dictionary_context(
             &book,
-            0,
-            TextRange::new(CharOffset::new(usize::MAX), CharOffset::new(usize::MAX)),
+            ChapterRange::new(
+                0,
+                TextRange::new(CharOffset::new(usize::MAX), CharOffset::new(usize::MAX)),
+            ),
             5,
         )
         .expect("context");
         assert_eq!(far.selected, "");
-        assert_eq!(far.context, "朝の光");
+        assert_eq!(far.context_text, "朝の光");
     }
 
     #[test]

@@ -53,17 +53,15 @@ use unicode_normalization::{is_nfc_quick, IsNormalized, UnicodeNormalization};
 
 use crate::book::{Book, NonLinear};
 use crate::html;
-use crate::location::{BookPosition, CharOffset, TextRange};
+use crate::location::{BookPosition, ChapterRange, CharOffset, TextRange};
 use crate::{Color, Highlight};
 
 /// One search hit, positioned by chapter + char offset.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct SearchHit {
-    /// Where the hit starts: its chapter and the offset of its first character.
-    pub position: BookPosition,
-    /// Length of the hit in characters.
-    pub char_len: usize,
+    /// The characters of the hit, in the chapter's plain text.
+    pub range: ChapterRange,
     /// Surrounding plain text (about 20 chars each side). A hit longer than
     /// 100 chars is cut there: the snippet then ends with the hit's first 100
     /// chars, while the hit's range stays whole.
@@ -96,6 +94,13 @@ pub enum HitVisibility {
     /// attribute, `visibility: hidden` or `content` in place of the element's
     /// own text).
     Hidden,
+}
+
+impl SearchHit {
+    /// Where the hit starts.
+    pub fn position(&self) -> BookPosition {
+        self.range.start()
+    }
 }
 
 /// What to search for and how; see the fields. [`Default::default()`] is a case-sensitive plain-text search of the reading flow.
@@ -634,7 +639,7 @@ fn searchable_readings(blocks: &[html::Block]) -> Vec<(TextRange, String)> {
     blocks
         .iter()
         .flat_map(html::Block::inline_ranges)
-        .filter_map(|(inline, range)| crate::assist::ruby_reading_of(inline, range))
+        .filter_map(|(inline, range)| crate::assist::ruby_reading_of(inline, 0, range))
         .filter_map(|ruby| {
             let reading = html::plain_text_of(&ruby.reading);
             let reading = reading.trim();
@@ -648,7 +653,7 @@ fn searchable_readings(blocks: &[html::Block]) -> Vec<(TextRange, String)> {
                 } else {
                     reading.to_string()
                 };
-                (ruby.range, reading)
+                (ruby.range.range(), reading)
             })
         })
         .collect()
@@ -853,8 +858,10 @@ fn make_hit(
         (orig_end + 20).min(plain.len())
     };
     SearchHit {
-        position: BookPosition::new(chapter_index, CharOffset::new(orig_start)),
-        char_len: orig_end.saturating_sub(orig_start),
+        range: ChapterRange::new(
+            chapter_index,
+            TextRange::new(CharOffset::new(orig_start), CharOffset::new(orig_end)),
+        ),
         snippet: plain[snip_lo..snip_hi].iter().collect(),
         in_reading,
         visibility: HitVisibility::NotChecked,
@@ -872,11 +879,7 @@ fn is_covered(ranges: &[TextRange], start: usize, end: usize) -> bool {
 pub fn search_highlights(hits: &[SearchHit], color: Color) -> Vec<Highlight> {
     hits.iter()
         .map(|hit| Highlight {
-            chapter_index: hit.position.chapter_index,
-            range: TextRange::new(
-                hit.position.char_offset,
-                hit.position.char_offset + hit.char_len,
-            ),
+            range: hit.range,
             color,
         })
         .collect()
@@ -1209,8 +1212,10 @@ mod tests {
     #[test]
     fn search_highlights_cover_each_hit_in_one_colour() {
         let hit = |chapter_index, offset, len| SearchHit {
-            position: BookPosition::new(chapter_index, CharOffset::new(offset)),
-            char_len: len,
+            range: ChapterRange::new(
+                chapter_index,
+                TextRange::new(CharOffset::new(offset), CharOffset::new(offset + len)),
+            ),
             snippet: String::new(),
             in_reading: false,
             visibility: HitVisibility::NotChecked,
@@ -1218,13 +1223,13 @@ mod tests {
         let color = Color::rgba(255, 255, 0, 128);
         let highlights = search_highlights(&[hit(0, 3, 2), hit(2, 0, 4)], color);
         assert_eq!(highlights.len(), 2);
-        assert_eq!(highlights[0].chapter_index, 0);
+        assert_eq!(highlights[0].range.chapter_index(), 0);
         assert_eq!(
-            highlights[0].range,
+            highlights[0].range.range(),
             TextRange::new(CharOffset::new(3), CharOffset::new(5))
         );
-        assert_eq!(highlights[1].chapter_index, 2);
-        assert_eq!(highlights[1].range.end(), CharOffset::new(4));
+        assert_eq!(highlights[1].range.chapter_index(), 2);
+        assert_eq!(highlights[1].range.range().end(), CharOffset::new(4));
         assert!(highlights.iter().all(|h| h.color == color));
         assert!(search_highlights(&[], color).is_empty());
     }
@@ -1245,11 +1250,11 @@ mod tests {
         let hits = search_book(book, query, options).unwrap();
         hits.iter()
             .map(|hit| {
-                let plain = html::chapter_plain_text(&book.chapters[hit.position.chapter_index]);
+                let plain = html::chapter_plain_text(&book.chapters[hit.position().chapter_index]);
                 let text = plain
                     .chars()
-                    .skip(hit.position.char_offset.get())
-                    .take(hit.char_len)
+                    .skip(hit.position().char_offset.get())
+                    .take(hit.range.len())
                     .collect();
                 (text, hit.in_reading)
             })
@@ -1398,7 +1403,7 @@ mod tests {
         let hits = search_book(&book, "aaaaaaaaaa", &readings_on()).unwrap();
         assert!(hits
             .iter()
-            .any(|hit| hit.in_reading && hit.char_len > 5_000));
+            .any(|hit| hit.in_reading && hit.range.len() > 5_000));
         for hit in &hits {
             assert!(hit.snippet.chars().count() <= 20 + MAX_SNIPPET_HIT_CHARS);
         }

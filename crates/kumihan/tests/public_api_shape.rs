@@ -29,11 +29,10 @@ fn input_types_are_built_from_default_and_assignment() {
     let _ = (open, search, spread);
 
     let highlight = Highlight::new(
-        1,
-        TextRange::new(CharOffset::new(2), CharOffset::new(3)),
+        ChapterRange::new(1, TextRange::new(CharOffset::new(2), CharOffset::new(3))),
         Color::rgba(255, 235, 120, 255),
     );
-    assert_eq!(highlight.range.end(), CharOffset::new(3));
+    assert_eq!(highlight.range.range().end(), CharOffset::new(3));
 }
 
 #[test]
@@ -102,6 +101,19 @@ fn the_main_types_are_send_and_sync() {
     assert::<CharOffset>();
     assert::<Utf16Offset>();
     assert::<TextRange>();
+    assert::<ChapterRange>();
+    assert::<Highlight>();
+    assert::<hayate_kumihan::BookRange>();
+    assert::<hayate_kumihan::SearchHit>();
+    assert::<hayate_kumihan::assist::RubyReading>();
+    assert::<hayate_kumihan::assist::A11yNode>();
+    assert::<hayate_kumihan::assist::DictionaryLookup>();
+    assert::<hayate_kumihan::reading::DictionaryContext>();
+    assert::<hayate_kumihan::contents::BookLink>();
+    assert::<hayate_kumihan::contents::ChapterImage>();
+    assert::<hayate_kumihan::media_overlay::OverlayPosition>();
+    assert::<hayate_kumihan::notes::Footnote>();
+    assert::<hayate_kumihan::notes::NoteReference>();
     assert::<hayate_kumihan::GlyphImage>();
     assert::<hayate_kumihan::cache::PaginationCache>();
     assert::<hayate_kumihan::CancelToken>();
