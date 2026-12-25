@@ -492,7 +492,7 @@ display::BlendMode | enum [non_exhaustive] | { Multiply, Screen, Overlay, Darken
 display::ClipCoord | struct | { value: f32, percent: bool }
     traits: Clone, Copy, Debug, PartialEq, StructuralPartialEq
     .resolve:fn(self: &Self, base: f32) -> f32
-display::ClipPath | enum [non_exhaustive] | { Inset{top: ClipCoord, right: ClipCoord, bottom: ClipCoord, left: ClipCoord, radius: f32}, Circle{radius: ClipCoord, cx: ClipCoord, cy: ClipCoord}, Ellipse{rx: ClipCoord, ry: ClipCoord, cx: ClipCoord, cy: ClipCoord}, Polygon(Vec<(ClipCoord, ClipCoord)>), PageRect{x: f32, y: f32, w: f32, h: f32} }
+display::ClipPath | enum [non_exhaustive] | { Inset{top: ClipCoord, right: ClipCoord, bottom: ClipCoord, left: ClipCoord, radius: f32}, Circle{radius: ClipCoord, cx: ClipCoord, cy: ClipCoord}, Ellipse{rx: ClipCoord, ry: ClipCoord, cx: ClipCoord, cy: ClipCoord}, Polygon(Vec<(ClipCoord, ClipCoord)>), EvenOddPolygon(Vec<(ClipCoord, ClipCoord)>), PageRect{x: f32, y: f32, w: f32, h: f32} }
     traits: Clone, Debug, PartialEq, StructuralPartialEq
     .contains:fn(self: &Self, x: f32, y: f32, w: f32, h: f32, px: f32, py: f32) -> bool
 display::DecodedImage | struct | {  ..private }

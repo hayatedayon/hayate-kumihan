@@ -78,6 +78,8 @@ pub enum Inline {
         char_offset: usize,
     },
     Break {
+        /// `<br>` の要素の行。指定（`display: none`）を引くために持つ。
+        elem: ElemId,
         char_offset: usize,
     },
     /// End of a table cell (`</td>`/`</th>`). Counts as one
@@ -97,7 +99,7 @@ impl Inline {
             | Inline::Image { char_offset, .. }
             | Inline::Math { char_offset, .. }
             | Inline::Svg { char_offset, .. }
-            | Inline::Break { char_offset }
+            | Inline::Break { char_offset, .. }
             | Inline::CellEnd { char_offset, .. } => *char_offset,
         }
     }

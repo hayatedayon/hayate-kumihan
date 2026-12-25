@@ -2137,8 +2137,14 @@ pub enum ClipPath {
         /// Vertical centre.
         cy: ClipCoord,
     },
-    /// `polygon()`: the corner points, in order.
+    /// `polygon()`: the corner points, in order, filled by the nonzero rule (the CSS default).
+    ///
+    /// Border sides that meet at a miter, dashes on a curve and translucent frames are
+    /// filled rectangles clipped by this shape. A renderer that cannot clip with it should
+    /// skip the item rather than fill the whole rectangle, and then draws no line there.
     Polygon(Vec<(ClipCoord, ClipCoord)>),
+    /// `polygon(evenodd, …)`: the corner points, in order, filled by the even-odd rule.
+    EvenOddPolygon(Vec<(ClipCoord, ClipCoord)>),
     /// Absolute page-space rectangle (overflow clipping).
     PageRect {
         /// Left edge.
@@ -2178,7 +2184,7 @@ impl ClipPath {
                 ((px - cx) / rx).powi(2) + ((py - cy) / ry).powi(2) <= 1.0
             }
             ClipPath::PageRect { x, y, w, h } => px >= *x && px <= x + w && py >= *y && py <= y + h,
-            ClipPath::Polygon(points) => {
+            ClipPath::Polygon(points) | ClipPath::EvenOddPolygon(points) => {
                 if points.len() < 3 {
                     return true;
                 }
@@ -2186,7 +2192,9 @@ impl ClipPath {
                     .iter()
                     .map(|(a, b)| (x + a.resolve(w), y + b.resolve(h)))
                     .collect();
-                let mut inside = false;
+                // Crossings to the right of the point: their count for the even-odd
+                // rule, their directions summed for the nonzero rule.
+                let (mut inside, mut winding) = (false, 0i32);
                 let mut j = pts.len() - 1;
                 for i in 0..pts.len() {
                     let (xi, yi) = pts[i];
@@ -2195,11 +2203,16 @@ impl ClipPath {
                         let x_at = xi + (py - yi) / (yj - yi) * (xj - xi);
                         if px < x_at {
                             inside = !inside;
+                            winding += if yi > yj { 1 } else { -1 };
                         }
                     }
                     j = i;
                 }
-                inside
+                if matches!(self, ClipPath::EvenOddPolygon(_)) {
+                    inside
+                } else {
+                    winding != 0
+                }
             }
         }
     }
@@ -2435,6 +2448,29 @@ impl DisplayItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `polygon()` は CSS の既定の nonzero で塗り、`evenodd` の指定があれば従う。
+    #[test]
+    fn a_polygon_follows_its_fill_rule() {
+        // 中央が 2 回巻く五芒星。
+        let px = |value| ClipCoord {
+            value,
+            percent: false,
+        };
+        let star: Vec<(ClipCoord, ClipCoord)> = [
+            (50.0, 0.0),
+            (79.0, 90.0),
+            (2.0, 35.0),
+            (98.0, 35.0),
+            (21.0, 90.0),
+        ]
+        .into_iter()
+        .map(|(x, y)| (px(x), px(y)))
+        .collect();
+        let inside = |clip: ClipPath| clip.contains(0.0, 0.0, 100.0, 100.0, 50.0, 50.0);
+        assert!(inside(ClipPath::Polygon(star.clone())));
+        assert!(!inside(ClipPath::EvenOddPolygon(star)));
+    }
 
     /// The display list is the dominant allocation of a laid-out
     /// book (one item per glyph), so its element size is pinned:

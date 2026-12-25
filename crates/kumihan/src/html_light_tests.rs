@@ -54,7 +54,7 @@ fn shape(parsed: &ParsedChapter) -> Vec<String> {
                     char_offset,
                     ctx,
                 } => format!("S {char_offset} {markup:?} {}", depth_of(ctx.elem)),
-                Inline::Break { char_offset } => format!("BR {char_offset}"),
+                Inline::Break { char_offset, .. } => format!("BR {char_offset}"),
                 Inline::CellEnd { char_offset, ctx } => {
                     format!("CE {char_offset} {}", depth_of(ctx.elem))
                 }

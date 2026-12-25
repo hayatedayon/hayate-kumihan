@@ -167,3 +167,32 @@ fn percent_on_html_and_rem_in_a_book_compose() {
         size_of(&gs, 'a')
     );
 }
+
+#[test]
+fn text_directly_in_body_takes_the_rules_for_body() {
+    let book = Book {
+        chapters: vec![Chapter {
+            href: "c.xhtml".to_string(),
+            xhtml: "<html><head></head><body class=\"red\">ab<p>cd</p></body></html>".to_string(),
+            linear: true,
+            ..Default::default()
+        }],
+        css: ".red { color: #f00 }".to_string(),
+        ..Default::default()
+    };
+    let pages = Engine::new()
+        .session(book)
+        .unwrap()
+        .layout(&LayoutSettings::default())
+        .unwrap()
+        .pages;
+    let reds: String = pages[0]
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            DisplayItem::Glyph(g) if g.color.r == 255 && g.color.g == 0 => Some(g.ch),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reds, "abcd");
+}

@@ -24,7 +24,7 @@ use crate::css::{
     TextSpacingTrim, TextWrap, TrackSize, TransformFn,
 };
 use crate::display::{
-    mark_positioned, restack, transformed_bounds, union_rect, ClipPath, DisplayEffects,
+    mark_positioned, restack, transformed_bounds, union_rect, ClipCoord, ClipPath, DisplayEffects,
     DisplayItem, FilterFn, GlyphPlacement, Gradient, ImageHandle, ImageMeta, ImagePlacement,
     LinkArea, LinkTarget, Page, Rect, RectPlacement, Shadow, Transform,
 };
@@ -73,6 +73,7 @@ mod named_pages_tests;
 mod native_shaper;
 #[cfg(test)]
 mod page_geometry_tests;
+mod round_border;
 #[cfg(test)]
 mod run_state_tests;
 mod shaper;
@@ -330,6 +331,8 @@ enum Item {
         lift: Option<f32>,
         /// Source and `alt` for the placed image; `None` for a marker.
         meta: Option<Box<ImageMeta>>,
+        /// `visibility: hidden`: the image keeps its place and is not painted.
+        hidden: bool,
     },
     /// `<hr>`: a rule across the line (a column's length in vertical
     /// text). It takes no width of its own, so the line holds nothing
@@ -350,7 +353,7 @@ enum Item {
     /// Table cell boundary with the cell's own style.
     CellEnd {
         background: Option<[u8; 4]>,
-        border: Option<(f32, [u8; 4])>,
+        border: Option<LineBorder>,
         padding: f32,
         colspan: usize,
         rowspan: usize,
@@ -616,7 +619,7 @@ enum Segment {
         /// them), drawn behind the block's lines, per page when
         /// the block crosses a page break.
         background: Option<[u8; 4]>,
-        border: Option<(f32, [u8; 4])>,
+        border: Option<LineBorder>,
         /// True for `<tr>` rows; consecutive rows form a table.
         table_row: bool,
         /// `clear`: start below matching floats.
@@ -1145,6 +1148,11 @@ impl RunStyle {
             _ => style.color,
         };
         color[3] = (f32::from(color[3]) * style.opacity.clamp(0.0, 1.0)) as u8;
+        // `visibility: hidden` は、字の場所を取ったまま何も塗らない。
+        let shown = !style.visibility_hidden;
+        if !shown {
+            color[3] = 0;
+        }
         // font-variation-settings: the registered axes the shaper
         // can express map onto weight/stretch/slant. Custom axes
         // have no shaping path and are dropped
@@ -1173,7 +1181,7 @@ impl RunStyle {
             italic,
             color,
             link: None,
-            emphasis: style.text_emphasis,
+            emphasis: shown && style.text_emphasis,
             emphasis_mark: style.emphasis_mark.clone(),
             emphasis_color: style.emphasis_color,
             emphasis_under: style.emphasis_under,
@@ -1184,10 +1192,10 @@ impl RunStyle {
             autospace: style.text_autospace != TextAutospace::NoAutospace,
             hyphenate_character: style.hyphenate_character.clone(),
             hyphenate_limit_chars: style.hyphenate_limit_chars,
-            underline: style.underline,
-            overline: style.overline,
-            line_through: style.line_through,
-            background: style.background_color.map(|mut c| {
+            underline: shown && style.underline,
+            overline: shown && style.overline,
+            line_through: shown && style.line_through,
+            background: style.background_color.filter(|_| shown).map(|mut c| {
                 c[3] = (f32::from(c[3]) * style.opacity.clamp(0.0, 1.0)) as u8;
                 c
             }),
@@ -1200,7 +1208,11 @@ impl RunStyle {
             break_all: style.break_all,
             keep_all: style.keep_all,
             overflow_wrap: style.overflow_wrap,
-            text_shadow: style.text_shadow.clone(),
+            text_shadow: if shown {
+                style.text_shadow.clone()
+            } else {
+                Vec::new()
+            },
             transform_fns: style.transform.clone(),
             transform_origin: style.transform_origin,
             clip: style.clip_path.clone(),
@@ -2426,6 +2438,57 @@ fn box_insets(style: &ComputedStyle, vertical: bool) -> (f32, f32, f32, f32) {
     }
 }
 
+/// 章のページ全体の地の色。章の `html` と `body` の要素（クラス・ID・`style` 属性も含む）に当たる
+/// 指定で決める。`html` に背景があればその色で、`body` の背景は `body` の箱に塗る。無ければ
+/// `body` の背景がページ全体に広がる。
+fn page_ground(
+    blocks: &[Block],
+    elems: &ElemTable,
+    css: &StyleSheet,
+    ctx: &ResolveContext,
+) -> Option<Color> {
+    let chain: Vec<&ElemRef> = blocks
+        .first()
+        .map(|block| elems.chain(block.elem).refs())
+        .unwrap_or_default();
+    let (bare_html, bare_body) = (ElemRef::new("html"), ElemRef::bare("body"));
+    let html = chain.first().copied().unwrap_or(&bare_html);
+    let body = chain
+        .get(1)
+        .copied()
+        .filter(|e| e.tag == "body")
+        .unwrap_or(&bare_body);
+    let ground = css.resolve_path_refs(&[html], ctx);
+    if has_background(&ground) {
+        return ground.background_color.map(Color::from);
+    }
+    css.resolve_path_refs(&[html, body], ctx)
+        .background_color
+        .map(Color::from)
+}
+
+/// 表の枠の線（幅、色、種類）。四辺をまとめて 1 つの線で引くので、種類は線のある最初の辺のもの。
+type LineBorder = (f32, [u8; 4], LineStyle);
+
+fn line_border(style: &ComputedStyle) -> Option<LineBorder> {
+    if style.border_width <= 0.0 {
+        return None;
+    }
+    // 種類と色は、線のある最初の辺のもの。
+    let side = (0..4).find(|&side| style.border_widths[side] > 0.0)?;
+    Some((
+        style.border_width,
+        style.border_colors[side].unwrap_or(style.color),
+        style.border_styles[side].unwrap_or(LineStyle::Solid),
+    ))
+}
+
+fn has_background(style: &ComputedStyle) -> bool {
+    style.background_color.is_some()
+        || style.background_gradient.is_some()
+        || style.background_image.is_some()
+}
+
 fn style_has_box(style: &ComputedStyle) -> bool {
     style.background_color.is_some()
         || style.background_gradient.is_some()
@@ -2759,87 +2822,56 @@ fn paint_box(
     // Border sides (per-side width/colour/style; dashed/dotted
     // drawn as segments, double as two lines, groove/ridge/
     // inset/outset approximated solid).
-    let sides = [
-        (x, y, w, style.border_widths[0], 0usize),
-        (
-            x + w - style.border_widths[1],
-            y,
-            style.border_widths[1],
-            h,
-            1usize,
-        ),
-        (
-            x,
-            y + h - style.border_widths[2],
-            w,
-            style.border_widths[2],
-            2usize,
-        ),
-        (x, y, style.border_widths[3], h, 3usize),
-    ];
-    for (sx, sy, sw, sh, side) in sides {
-        if border_image.is_some() {
-            break;
-        }
-        let bw = style.border_widths[side];
-        if bw <= 0.0 {
-            continue;
-        }
-        let mut color = style.border_colors[side]
-            .or(style.border_color)
-            .unwrap_or(style.color);
-        color[3] = (f32::from(color[3]) * style.opacity.clamp(0.0, 1.0)) as u8;
-        let border_style = style.border_styles[side].unwrap_or(LineStyle::Solid);
-        if border_style == LineStyle::None || border_style == LineStyle::Hidden {
-            continue;
-        }
-        let horizontal_side = side % 2 == 0;
-        let segments: Vec<(f32, f32, f32, f32)> = match border_style {
-            LineStyle::Dashed | LineStyle::Dotted => {
-                let dash = if border_style == LineStyle::Dotted {
-                    bw
-                } else {
-                    bw * 3.0
-                };
-                let gap = bw * 2.0;
-                let len = if horizontal_side { sw } else { sh };
-                let mut out = Vec::new();
-                let mut pos = 0.0;
-                while pos < len && out.len() < 4096 {
-                    let seg = dash.min(len - pos);
-                    out.push(if horizontal_side {
-                        (sx + pos, sy, seg, sh)
-                    } else {
-                        (sx, sy + pos, sw, seg)
-                    });
-                    pos += dash + gap;
-                }
-                out
+    if border_image.is_none() {
+        let sides = std::array::from_fn(|side| {
+            let line = style.border_styles[side].unwrap_or(LineStyle::Solid);
+            if style.border_widths[side] <= 0.0
+                || matches!(line, LineStyle::None | LineStyle::Hidden)
+            {
+                return None;
             }
-            LineStyle::Double if bw >= 3.0 => {
-                let line = (bw / 3.0).max(1.0);
-                if horizontal_side {
-                    vec![(sx, sy, sw, line), (sx, sy + sh - line, sw, line)]
-                } else {
-                    vec![(sx, sy, line, sh), (sx + sw - line, sy, line, sh)]
-                }
-            }
-            _ => vec![(sx, sy, sw, sh)],
+            let mut color = style.border_colors[side].unwrap_or(style.color);
+            color[3] = (f32::from(color[3]) * style.opacity.clamp(0.0, 1.0)) as u8;
+            Some((line, color))
+        });
+        let ring = round_border::Ring {
+            size: (w, h),
+            widths: style.border_widths,
+            // `clip-path` のある箱は、そちらを保つため直角に引く。
+            radii: if style.clip_path.is_none() {
+                radii
+            } else {
+                [0.0; 4]
+            },
+            sides,
+            may_clip: style.clip_path.is_none(),
         };
-        for (rx, ry, rw, rh) in segments {
+        for (piece, color) in ring.pieces() {
+            let mut round = 0.0;
+            let (rect, clip) = match piece {
+                round_border::Piece::Rect((rx, ry, rw, rh)) => {
+                    (Rect::new(rx, ry, rw, rh), style.clip_path.clone())
+                }
+                round_border::Piece::Dot((rx, ry, size)) => {
+                    round = size / 2.0;
+                    (Rect::new(rx, ry, size, size), style.clip_path.clone())
+                }
+                round_border::Piece::Polygon(points) => {
+                    let Some((rect, clip)) = polygon_clip(&points) else {
+                        continue;
+                    };
+                    (rect, Some(clip))
+                }
+            };
+            let (rx, ry) = (x + rect.x, y + rect.y);
             items.push(DisplayItem::Rect(RectPlacement {
-                rect: Rect {
-                    x: rx,
-                    y: ry,
-                    width: rw,
-                    height: rh,
-                },
+                rect: Rect::new(rx, ry, rect.width, rect.height),
                 color: color.into(),
-                corner_radii: [0.0; 4],
+                corner_radii: [round; 4],
                 effects: DisplayEffects {
                     gradient: style.border_image_gradient.clone(),
                     transform: segment_transform(rx, ry),
-                    clip: style.clip_path.clone(),
+                    clip,
                     filter: style.filter.clone(),
                     blend_mode: style.mix_blend_mode.and_then(BlendKeyword::mode),
                     mask: style.mask_gradient.clone(),
@@ -2856,18 +2888,140 @@ fn paint_box(
         let ow = style.outline_width;
         let off = style.outline_offset;
         let color = style.outline_color.unwrap_or(style.color);
-        for (rx, ry, rw, rh) in [
-            (x - off - ow, y - off - ow, w + (off + ow) * 2.0, ow),
-            (x - off - ow, y + h + off, w + (off + ow) * 2.0, ow),
-            (x - off - ow, y - off, ow, h + off * 2.0),
-            (x + w + off, y - off, ow, h + off * 2.0),
-        ] {
-            let mut rect = RectPlacement::new(Rect::new(rx, ry, rw, rh), color.into());
-            rect.effects_mut().transform = segment_transform(rx, ry);
-            items.push(DisplayItem::Rect(rect));
+        let line = style.outline_style.unwrap_or(LineStyle::Solid);
+        // 枠と同じ形で、外へ広げた箱に引く。角の丸い箱は、弧に沿わせる。
+        let grow = off + ow;
+        let (ox, oy) = (x - grow, y - grow);
+        let ring = round_border::Ring {
+            size: (w + grow * 2.0, h + grow * 2.0),
+            widths: [ow; 4],
+            radii: radii.map(|r| if r > 0.0 { (r + grow).max(0.0) } else { 0.0 }),
+            sides: [Some((line, color)); 4],
+            may_clip: true,
+        };
+        for (piece, color) in ring.pieces() {
+            let mut round = 0.0;
+            let (rect, clip) = match piece {
+                round_border::Piece::Rect((rx, ry, rw, rh)) => (Rect::new(rx, ry, rw, rh), None),
+                round_border::Piece::Dot((rx, ry, size)) => {
+                    round = size / 2.0;
+                    (Rect::new(rx, ry, size, size), None)
+                }
+                round_border::Piece::Polygon(points) => {
+                    let Some((rect, clip)) = polygon_clip(&points) else {
+                        continue;
+                    };
+                    (rect, Some(clip))
+                }
+            };
+            let (rx, ry) = (ox + rect.x, oy + rect.y);
+            let mut item =
+                RectPlacement::new(Rect::new(rx, ry, rect.width, rect.height), color.into());
+            item.corner_radii = [round; 4];
+            item.effects_mut().transform = segment_transform(rx, ry);
+            if let Some(clip) = clip {
+                item.effects_mut().clip = Some(clip);
+            }
+            items.push(DisplayItem::Rect(item));
         }
     }
     items
+}
+
+/// 多角形を塗る四角と、その中で多角形に切り抜く形。寸法を変えても形が保たれるように、点は
+/// 四角に対する割合で持つ。面積の無い多角形は `None`。
+fn polygon_clip(points: &[(f32, f32)]) -> Option<(Rect, ClipPath)> {
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for &(x, y) in points {
+        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+    }
+    let (w, h) = (x1 - x0, y1 - y0);
+    if !(w > 0.0 && h > 0.0) {
+        return None;
+    }
+    let share = |v: f32, len: f32| ClipCoord {
+        value: v / len * 100.0,
+        percent: true,
+    };
+    let corners = points
+        .iter()
+        .map(|&(x, y)| (share(x - x0, w), share(y - y0, h)))
+        .collect();
+    Some((Rect::new(x0, y0, w, h), ClipPath::Polygon(corners)))
+}
+
+/// 1 本の直線を、線の種類に合わせた片にする。`horizontal` は線の伸びる向き。`colors` は線の
+/// 外側の半分と内側の半分の色で、`outer_last` は外側が座標の大きい方にあるか。
+/// 破線と点線は区切り（幅 2px 以上の点線は丸い点）、二重線は 2 本、`groove`・`ridge` は
+/// 半分ずつの 2 本にする。
+fn line_parts(
+    (x, y, w, h): (f32, f32, f32, f32),
+    horizontal: bool,
+    width: f32,
+    style: LineStyle,
+    [outer, inner]: [[u8; 4]; 2],
+    outer_last: bool,
+) -> Vec<(round_border::Piece, [u8; 4])> {
+    use round_border::Piece;
+    // 線の幅の中で、`from` の位置から `thick` の太さの帯。
+    let strip = |from: f32, thick: f32| {
+        if horizontal {
+            (x, y + from, w, thick)
+        } else {
+            (x + from, y, thick, h)
+        }
+    };
+    match style {
+        LineStyle::Dashed | LineStyle::Dotted => {
+            let len = if horizontal { w } else { h };
+            round_border::dash_spans(len, width, style, false)
+                .into_iter()
+                .map(|(from, to)| {
+                    let piece = if round_border::is_round_dotted(style, width) {
+                        let at = (from + to - width) / 2.0;
+                        if horizontal {
+                            Piece::Dot((x + at, y, width))
+                        } else {
+                            Piece::Dot((x, y + at, width))
+                        }
+                    } else if horizontal {
+                        Piece::Rect((x + from, y, to - from, h))
+                    } else {
+                        Piece::Rect((x, y + from, w, to - from))
+                    };
+                    (piece, outer)
+                })
+                .collect()
+        }
+        LineStyle::Double if width >= 3.0 => {
+            let line = (width / 3.0).max(1.0);
+            vec![
+                (Piece::Rect(strip(0.0, line)), outer),
+                (Piece::Rect(strip(width - line, line)), outer),
+            ]
+        }
+        LineStyle::Groove | LineStyle::Ridge if width >= 2.0 => {
+            let half = width / 2.0;
+            let (first, last) = if outer_last {
+                (inner, outer)
+            } else {
+                (outer, inner)
+            };
+            vec![
+                (Piece::Rect(strip(0.0, half)), first),
+                (Piece::Rect(strip(half, half)), last),
+            ]
+        }
+        LineStyle::None | LineStyle::Hidden => Vec::new(),
+        _ => vec![(Piece::Rect((x, y, w, h)), outer)],
+    }
+}
+
+/// 丸い点の、四角の項目。
+fn dot_rect(x: f32, y: f32, size: f32, color: [u8; 4]) -> RectPlacement {
+    let mut rect = RectPlacement::new(Rect::new(x, y, size, size), color.into());
+    rect.corner_radii = [size / 2.0; 4];
+    rect
 }
 
 /// 区間の `OutOfFlow`。
@@ -3271,7 +3425,7 @@ fn lay_out_of_flow(
                 } else {
                     (x0 + is, y0 + at)
                 };
-                page.items.push(image_item(
+                page.items.extend(image_item(
                     image,
                     Rect {
                         x: x + fit.dx,
@@ -3414,8 +3568,12 @@ fn image_item(
     crop: Option<Rect>,
     link: &Option<std::sync::Arc<str>>,
     style: Option<&ComputedStyle>,
-) -> DisplayItem {
-    DisplayItem::Image(ImagePlacement {
+) -> Option<DisplayItem> {
+    // `visibility: hidden` は、場所を取ったまま画像を描かない。
+    if style.is_some_and(|st| st.visibility_hidden) {
+        return None;
+    }
+    Some(DisplayItem::Image(ImagePlacement {
         rect,
         image: img.clone(),
         meta: Some(Box::new(ImageMeta {
@@ -3440,7 +3598,7 @@ fn image_item(
         }
         .into_arc(),
         z_index: style.map(|st| st.z_index).unwrap_or(0),
-    })
+    }))
 }
 
 /// ページに置いた物のうち、ある時点より後に置いた分の始まり。
@@ -5368,6 +5526,9 @@ fn chapter_segments(
         font_size: settings.font_size,
     };
     let mut float_planner = TextFloatPlanner::new();
+    // 背景を外した `html` と `body` のスタイル（元のスタイルと組）。ブロックごとに写さない。
+    let mut without_background: [Option<(std::rc::Rc<ComputedStyle>, std::rc::Rc<ComputedStyle>)>;
+        2] = [None, None];
     let mut ol_counter = 0usize;
     let mut prev_container_key: Option<String> = None;
     // CSS counters: name -> stack of values (nested scopes).
@@ -5376,7 +5537,7 @@ fn chapter_segments(
     let mut counter_applied: std::collections::HashSet<u32> = std::collections::HashSet::new();
     // Caption deferred for `caption-side: bottom`.
     let mut deferred_caption: Vec<Segment> = Vec::new();
-    for block in blocks {
+    for mut block in blocks {
         if run.shared.cancelled() {
             break;
         }
@@ -5405,6 +5566,27 @@ fn chapter_segments(
             || (block_style.visibility_hidden && block_style.visibility_collapse)
         {
             continue;
+        }
+        // `display: none` の `<br>` は改行しない。本文の字の位置はそのまま。
+        if block
+            .inlines
+            .iter()
+            .any(|i| matches!(i, Inline::Break { .. }))
+        {
+            block.inlines.retain(|inline| match inline {
+                Inline::Break { elem, .. } => {
+                    !resolve_cached(
+                        &mut style_cache,
+                        elems,
+                        css,
+                        resolve_ctx,
+                        &root_default,
+                        *elem,
+                    )
+                    .display_none
+                }
+                _ => true,
+            });
         }
         let block_segments_start = segments.len();
         let name = if named {
@@ -5477,7 +5659,7 @@ fn chapter_segments(
         if block.tag != "li" {
             ol_counter = 0;
         }
-        if block.tag == "li" {
+        if block.tag == "li" && block_style.display != Display::Contents {
             // List marker (not part of plain text / search).
             let marker_style = if !has_marker {
                 None
@@ -5542,6 +5724,7 @@ fn chapter_segments(
                     height: size,
                     advance: size * 1.2,
                     cross: size,
+                    hidden: block_style.visibility_hidden,
                     lift: None,
                     meta: None,
                 });
@@ -5580,12 +5763,35 @@ fn chapter_segments(
             if block.tag == "hr" && depth == block_len {
                 break;
             }
-            let st = std::rc::Rc::clone(&chain[depth - 1].1);
+            let mut st = std::rc::Rc::clone(&chain[depth - 1].1);
+            // 根の要素の背景はページの地なので、箱には塗らない。利用者が背景色を選んでいるときは、
+            // ページの地と同じに扱う `body` の背景も塗らない。
+            let ground = depth == 1
+                || (depth == 2
+                    && settings.background_color.is_some()
+                    && block_refs[1].tag == "body");
+            if ground && has_background(&st) {
+                let kept = &mut without_background[depth - 1];
+                st = match kept {
+                    Some((from, bare)) if std::rc::Rc::ptr_eq(from, &st) => {
+                        std::rc::Rc::clone(bare)
+                    }
+                    _ => {
+                        let mut bare = (*st).clone();
+                        bare.background_color = None;
+                        bare.background_gradient = None;
+                        bare.background_image = None;
+                        let bare = std::rc::Rc::new(bare);
+                        *kept = Some((std::rc::Rc::clone(&st), std::rc::Rc::clone(&bare)));
+                        bare
+                    }
+                };
+            }
             if st.background_color.is_some() {
                 block_background = st.background_color;
             }
             if st.border_width > 0.0 {
-                block_border = Some((st.border_width, st.border_color.unwrap_or(st.color)));
+                block_border = line_border(&st);
             }
             if st.column_count.is_some() || st.column_width.is_some() {
                 block_columns = Some((st.column_count, st.column_width, st.column_gap));
@@ -5668,12 +5874,16 @@ fn chapter_segments(
                     Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
                 ) {
                     let key = container_key_for(chapter, &block_refs[..depth]);
-                    let item = if depth < block_len {
-                        (*chain[depth].1).clone()
+                    // `display: contents` の包みは項目にならず、その中の要素が項目になる。
+                    let item_depth = (depth..block_len)
+                        .find(|&k| chain[k].1.display != Display::Contents)
+                        .unwrap_or(block_len);
+                    let item = if item_depth < block_len {
+                        (*chain[item_depth].1).clone()
                     } else {
                         (*block_style).clone()
                     };
-                    let new_item = block_len <= depth + 1
+                    let new_item = block_len <= item_depth + 1
                         || prev_container_key.as_deref() != Some(key.as_str());
                     found = Some(Box::new(ContainerTag {
                         key,
@@ -5937,6 +6147,29 @@ fn chapter_segments(
                 }
                 continue;
             }
+            // 隠した要素の字でないものも組まない（字は下の腕で見る）。
+            if let Inline::Ruby { ctx, .. }
+            | Inline::Math { ctx, .. }
+            | Inline::Image { ctx, .. }
+            | Inline::Svg { ctx, .. }
+            | Inline::CellEnd { ctx, .. } = inline
+            {
+                let style = resolve_cached(
+                    &mut style_cache,
+                    elems,
+                    css,
+                    resolve_ctx,
+                    &root_default,
+                    ctx.elem,
+                );
+                // 画像などの置換要素は、`display: contents` でも出ない。
+                if style.display_none
+                    || (style.display == Display::Contents
+                        && matches!(inline, Inline::Image { .. } | Inline::Svg { .. }))
+                {
+                    continue;
+                }
+            }
             match inline {
                 Inline::Text {
                     text,
@@ -5964,15 +6197,6 @@ fn chapter_segments(
                         continue;
                     }
                     let mut run = RunStyle::from_computed(&style, settings, font_aliases);
-                    if style.visibility_hidden {
-                        // visibility:hidden keeps its box: shape
-                        // normally but paint nothing.
-                        run.color[3] = 0;
-                        run.background = None;
-                        run.underline = false;
-                        run.overline = false;
-                        run.line_through = false;
-                    }
                     let ctx_node = style_cache.node_of(ctx.elem);
                     if ctx_node == block_node {
                         // Block background paints as a box; the
@@ -5980,7 +6204,12 @@ fn chapter_segments(
                         // behind each glyph.
                         run.background = None;
                     }
-                    run.link = ctx.link.as_deref().map(Arc::from);
+                    // 見えない字は押せないようにする。
+                    run.link = ctx
+                        .link
+                        .as_deref()
+                        .filter(|_| !style.visibility_hidden)
+                        .map(Arc::from);
                     // Inline element ::before (once per element).
                     if has_before
                         && elems.chain(ctx.elem).len() > block_len
@@ -6334,7 +6563,12 @@ fn chapter_segments(
                         ctx.elem,
                     );
                     let mut run = RunStyle::from_computed(&style, settings, font_aliases);
-                    run.link = ctx.link.as_deref().map(Arc::from);
+                    // 見えない字は押せないようにする。
+                    run.link = ctx
+                        .link
+                        .as_deref()
+                        .filter(|_| !style.visibility_hidden)
+                        .map(Arc::from);
                     let mut rt_glyphs = if settings.ruby_visible {
                         shaper.shape(
                             rt,
@@ -6392,7 +6626,12 @@ fn chapter_segments(
                         ctx.elem,
                     );
                     let mut run = RunStyle::from_computed(&style, settings, font_aliases);
-                    run.link = ctx.link.as_deref().map(Arc::from);
+                    // 見えない字は押せないようにする。
+                    run.link = ctx
+                        .link
+                        .as_deref()
+                        .filter(|_| !style.visibility_hidden)
+                        .map(Arc::from);
                     let max_width = geometry.content_width().max(style.font_size);
                     let from = items.len();
                     match math_item(
@@ -6582,12 +6821,17 @@ fn chapter_segments(
                                 height,
                                 advance: if vertical { height } else { width },
                                 cross: if vertical { width } else { height },
+                                hidden: img_style.visibility_hidden,
                                 lift: Some(rise),
                                 meta: Some(Box::new(ImageMeta {
                                     href: Some(src.clone()),
                                     alt,
                                     crop: None,
-                                    link: ctx.link.as_deref().map(Arc::from),
+                                    link: ctx
+                                        .link
+                                        .as_deref()
+                                        .filter(|_| !img_style.visibility_hidden)
+                                        .map(Arc::from),
                                 })),
                             });
                             continue;
@@ -6606,7 +6850,11 @@ fn chapter_segments(
                                 Some(src.clone())
                             },
                             alt,
-                            link: ctx.link.as_deref().map(Arc::from),
+                            link: ctx
+                                .link
+                                .as_deref()
+                                .filter(|_| !img_style.visibility_hidden)
+                                .map(Arc::from),
                             object_fit: img_style.object_fit,
                             object_position: img_style.object_position,
                             container: container_tag.clone(),
@@ -6666,14 +6914,7 @@ fn chapter_segments(
                             c[3] = (f32::from(c[3]) * style.opacity.clamp(0.0, 1.0)) as u8;
                             c
                         }),
-                        border: if style.border_width > 0.0 {
-                            Some((
-                                style.border_width,
-                                style.border_color.unwrap_or(style.color),
-                            ))
-                        } else {
-                            None
-                        },
+                        border: line_border(&style),
                         padding: style.padding,
                     });
                 }
@@ -6779,7 +7020,7 @@ fn rule_item(
         if best.is_some_and(|(w, _)| w >= width) {
             continue;
         }
-        let color = match style.border_colors[side].or(style.border_color) {
+        let color = match style.border_colors[side] {
             Some(c) if !theme => with_opacity(c),
             _ => text,
         };
@@ -8378,23 +8619,26 @@ fn emit_column(page: &mut Page, line: &Line, x_center: f32, top: f32, max_len: f
                 height,
                 advance,
                 meta,
+                hidden,
                 ..
             } => {
-                page.items.push(DisplayItem::Image(ImagePlacement {
-                    rect: Rect {
-                        x: x_center - width / 2.0,
-                        y,
-                        width: *width,
-                        height: *height,
-                    },
-                    image: image.clone(),
-                    meta: meta.clone(),
-                    intrinsic_width: image.width(),
-                    intrinsic_height: image.height(),
-                    corner_radius: 0.0,
-                    effects: None,
-                    z_index: 0,
-                }));
+                if !*hidden {
+                    page.items.push(DisplayItem::Image(ImagePlacement {
+                        rect: Rect {
+                            x: x_center - width / 2.0,
+                            y,
+                            width: *width,
+                            height: *height,
+                        },
+                        image: image.clone(),
+                        meta: meta.clone(),
+                        intrinsic_width: image.width(),
+                        intrinsic_height: image.height(),
+                        corner_radius: 0.0,
+                        effects: None,
+                        z_index: 0,
+                    }));
+                }
                 y += advance;
             }
             Item::Rule {
@@ -8597,6 +8841,7 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, left: f32, pitch: f32, max
                 advance,
                 lift,
                 meta,
+                hidden,
                 ..
             } => {
                 let top = match lift {
@@ -8605,21 +8850,23 @@ fn emit_row(page: &mut Page, line: &Line, y_top: f32, left: f32, pitch: f32, max
                     Some(rise) => (y_top + pitch - pitch * 0.12 - rise - height).max(y_top),
                     None => y_top + (pitch - height) / 2.0,
                 };
-                page.items.push(DisplayItem::Image(ImagePlacement {
-                    rect: Rect {
-                        x,
-                        y: top,
-                        width: *width,
-                        height: *height,
-                    },
-                    image: image.clone(),
-                    meta: meta.clone(),
-                    intrinsic_width: image.width(),
-                    intrinsic_height: image.height(),
-                    corner_radius: 0.0,
-                    effects: None,
-                    z_index: 0,
-                }));
+                if !*hidden {
+                    page.items.push(DisplayItem::Image(ImagePlacement {
+                        rect: Rect {
+                            x,
+                            y: top,
+                            width: *width,
+                            height: *height,
+                        },
+                        image: image.clone(),
+                        meta: meta.clone(),
+                        intrinsic_width: image.width(),
+                        intrinsic_height: image.height(),
+                        corner_radius: 0.0,
+                        effects: None,
+                        z_index: 0,
+                    }));
+                }
                 x += advance;
             }
             Item::Rule {
@@ -8705,7 +8952,7 @@ fn push_page(pages: &mut Vec<Page>, page: &mut Page, cursor: &mut f32, settings:
 struct TableCell {
     items: Vec<Item>,
     background: Option<[u8; 4]>,
-    border: Option<(f32, [u8; 4])>,
+    border: Option<LineBorder>,
     padding: f32,
     colspan: usize,
     rowspan: usize,
@@ -8720,7 +8967,7 @@ struct PlacedCell<'a> {
     row: usize,
     col: usize,
     cell: &'a TableCell,
-    border: Option<(f32, [u8; 4])>,
+    border: Option<LineBorder>,
 }
 
 /// Assign each cell a grid position, skipping slots already
@@ -8788,7 +9035,7 @@ fn index_rows(placed: &[PlacedCell], rows: usize) -> RowIndex {
 
 struct TableRow {
     cells: Vec<TableCell>,
-    border: Option<(f32, [u8; 4])>,
+    border: Option<LineBorder>,
 }
 
 /// Max-content length of a cell: the longest unbroken segment
@@ -9051,19 +9298,60 @@ fn table_column_sizes(
     widths
 }
 
-fn border_rects(page: &mut Page, x: f32, y: f32, w: f32, h: f32, border: (f32, [u8; 4])) {
-    let (bw, color) = border;
-    for (x, y, w, h) in [
-        (x, y, w, bw),
-        (x, y + h - bw, w, bw),
-        (x, y, bw, h),
-        (x + w - bw, y, bw, h),
-    ] {
-        page.items.push(DisplayItem::Rect(RectPlacement::new(
-            Rect::new(x, y, w, h),
-            color.into(),
-        )));
-    }
+/// 四辺の枠の四角。
+fn border_items(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    (bw, color, style): LineBorder,
+) -> impl Iterator<Item = DisplayItem> {
+    // 点線は両端が点で終わるので、角の点は隣り合う 2 辺の両方に出る。1 つにする。
+    let mut dots: std::collections::HashSet<(i32, i32)> = Default::default();
+    // 辺の番号は上・右・下・左の順。
+    [
+        (0, (x, y, w, bw)),
+        (2, (x, y + h - bw, w, bw)),
+        (3, (x, y, bw, h)),
+        (1, (x + w - bw, y, bw, h)),
+    ]
+    .into_iter()
+    .flat_map(move |(side, rect)| {
+        line_parts(
+            rect,
+            side % 2 == 0,
+            bw,
+            style,
+            round_border::shades(style, side, color),
+            side == 1 || side == 2,
+        )
+    })
+    .filter(move |(piece, _)| {
+        style != LineStyle::Dotted
+            || match *piece {
+                round_border::Piece::Rect((x, y, ..)) | round_border::Piece::Dot((x, y, _)) => {
+                    dots.insert(((x * 2.0).round() as i32, (y * 2.0).round() as i32))
+                }
+                round_border::Piece::Polygon(_) => true,
+            }
+    })
+    .filter_map(line_item)
+}
+
+/// [`line_parts`] の四角と点の項目。
+fn line_item((piece, color): (round_border::Piece, [u8; 4])) -> Option<DisplayItem> {
+    let item = match piece {
+        round_border::Piece::Rect((x, y, w, h)) => {
+            RectPlacement::new(Rect::new(x, y, w, h), color.into())
+        }
+        round_border::Piece::Dot((x, y, size)) => dot_rect(x, y, size, color),
+        round_border::Piece::Polygon(_) => return None,
+    };
+    Some(DisplayItem::Rect(item))
+}
+
+fn border_rects(page: &mut Page, x: f32, y: f32, w: f32, h: f32, border: LineBorder) {
+    page.items.extend(border_items(x, y, w, h, border));
 }
 
 /// Lay out a table (consecutive `<tr>` rows), honouring
@@ -9442,7 +9730,7 @@ struct BoxContent {
     image: Option<BoxImage>,
     style: ComputedStyle,
     background: Option<[u8; 4]>,
-    border: Option<(f32, [u8; 4])>,
+    border: Option<LineBorder>,
     radius: f32,
     radii: [f32; 4],
     gradient: Option<Gradient>,
@@ -10378,7 +10666,7 @@ pub(crate) fn layout_chapter_of(
 struct TextFloatPart {
     lines: Vec<(Line, f32)>,
     background: Option<[u8; 4]>,
-    border: Option<(f32, [u8; 4])>,
+    border: Option<LineBorder>,
     box_style: Option<Box<ComputedStyle>>,
 }
 
@@ -10403,7 +10691,7 @@ struct ActiveTextFloat {
 fn block_box_items(
     style: Option<&ComputedStyle>,
     background: Option<[u8; 4]>,
-    border: Option<(f32, [u8; 4])>,
+    border: Option<LineBorder>,
     rect: (f32, f32, f32, f32),
     book: &Book,
     bg_cache: &mut ImageCache,
@@ -10429,18 +10717,8 @@ fn block_box_items(
             color.into(),
         )));
     }
-    if let Some((bw, color)) = border {
-        for (x, y, w, h) in [
-            (x0, y0, x1 - x0, bw),
-            (x0, y1 - bw, x1 - x0, bw),
-            (x0, y0, bw, y1 - y0),
-            (x1 - bw, y0, bw, y1 - y0),
-        ] {
-            rects.push(DisplayItem::Rect(RectPlacement::new(
-                Rect::new(x, y, w, h),
-                color.into(),
-            )));
-        }
+    if let Some(border) = border {
+        rects.extend(border_items(x0, y0, x1 - x0, y1 - y0, border));
     }
     rects
 }
@@ -10622,6 +10900,8 @@ fn layout_chapters_inner(
     let mut chapter_sheets: HashMap<usize, std::sync::Arc<StyleSheet>> = HashMap::new();
     // 組版する章のアンカーはブロック解析と同時に得ておき、章内リンクの解決で再利用する。
     let mut anchors_cache: HashMap<usize, HashMap<String, usize>> = HashMap::new();
+    // 章ごとのページの地の色。
+    let mut grounds: HashMap<usize, Option<Color>> = HashMap::new();
     for (n, chapter) in range.iter().enumerate() {
         if run.shared.cancelled() {
             break;
@@ -10651,6 +10931,7 @@ fn layout_chapters_inner(
         if run.shared.cancelled() {
             break;
         }
+        grounds.insert(i, page_ground(&blocks, &elems, active_sheet, &resolve_ctx));
         segments.extend(chapter_segments(
             &mut shaper,
             i,
@@ -10710,9 +10991,8 @@ fn layout_chapters_inner(
         char_start: CharOffset::new(0),
         char_end: CharOffset::new(0),
         vertical,
-        background: settings
-            .background_color
-            .or(body_style.background_color.map(Color::from)),
+        // 章ごとの地の色は、組み終わりに入れる。
+        background: settings.background_color,
         lease: None,
     };
     // Cursor: cross-axis position in px from the start edge
@@ -11062,7 +11342,11 @@ fn layout_chapters_inner(
                                 mask_img.as_ref(),
                             ));
                         }
-                        if let Some((img, href, alt, link)) = &content.image {
+                        if let Some((img, href, alt, link)) = content
+                            .image
+                            .as_ref()
+                            .filter(|_| !content.style.visibility_hidden)
+                        {
                             let (ix, iy, iw2, ih2) = if vertical {
                                 (
                                     geo.width
@@ -11968,7 +12252,9 @@ fn layout_chapters_inner(
                             col_height = col_height.max(cross - cursor);
                         }
                         // `column-rule`: a line in each gutter.
-                        if let Some((rule_w, rule_color)) = style_ref.and_then(|st| st.column_rule)
+                        if let Some((rule_w, rule_color)) = style_ref
+                            .and_then(|st| st.column_rule)
+                            .filter(|rule| rule.0 > 0.0)
                         {
                             let color = rule_color.unwrap_or_else(|| {
                                 style_ref.map(|st| st.color).unwrap_or([0, 0, 0, 255])
@@ -11993,13 +12279,27 @@ fn layout_chapters_inner(
                                         col_height,
                                     )
                                 };
-                                page.items.push(DisplayItem::Rect(RectPlacement::new(
-                                    Rect::new(x, y, w, h),
-                                    color.into(),
-                                )));
-                                // 段の間の線も、箱の `transform` で描く。
-                                if let Some(DisplayItem::Rect(rule)) = page.items.last_mut() {
-                                    rule.glyph_anchor = Some([0.0; 3]);
+                                let line = style_ref
+                                    .and_then(|st| st.column_rule_style)
+                                    .unwrap_or(LineStyle::Solid);
+                                // 段の間の線は、上か左の辺として明暗を付ける。
+                                let side = if vertical { 0 } else { 3 };
+                                for mut rule in line_parts(
+                                    (x, y, w, h),
+                                    vertical,
+                                    rule_w,
+                                    line,
+                                    round_border::shades(line, side, color),
+                                    false,
+                                )
+                                .into_iter()
+                                .filter_map(line_item)
+                                {
+                                    // 段の間の線も、箱の `transform` で描く。
+                                    if let DisplayItem::Rect(rect) = &mut rule {
+                                        rect.glyph_anchor = Some([0.0; 3]);
+                                    }
+                                    page.items.push(rule);
                                 }
                             }
                         }
@@ -12047,18 +12347,8 @@ fn layout_chapters_inner(
                                         color.into(),
                                     )));
                                 }
-                                if let Some((bw, color)) = *border {
-                                    for (x, y, w, h) in [
-                                        (x0, y0, x1 - x0, bw),
-                                        (x0, y1 - bw, x1 - x0, bw),
-                                        (x0, y0, bw, y1 - y0),
-                                        (x1 - bw, y0, bw, y1 - y0),
-                                    ] {
-                                        rects.push(DisplayItem::Rect(RectPlacement::new(
-                                            Rect::new(x, y, w, h),
-                                            color.into(),
-                                        )));
-                                    }
+                                if let Some(border) = *border {
+                                    rects.extend(border_items(x0, y0, x1 - x0, y1 - y0, border));
                                 }
                             }
                             let count = rects.len();
@@ -12377,18 +12667,8 @@ fn layout_chapters_inner(
                                     color.into(),
                                 )));
                             }
-                            if let Some((bw, color)) = *border {
-                                for (x, y, w, h) in [
-                                    (x0, y0, x1 - x0, bw),
-                                    (x0, y1 - bw, x1 - x0, bw),
-                                    (x0, y0, bw, y1 - y0),
-                                    (x1 - bw, y0, bw, y1 - y0),
-                                ] {
-                                    rects.push(DisplayItem::Rect(RectPlacement::new(
-                                        Rect::new(x, y, w, h),
-                                        color.into(),
-                                    )));
-                                }
+                            if let Some(border) = *border {
+                                rects.extend(border_items(x0, y0, x1 - x0, y1 - y0, border));
                             }
                         }
                         let target = match f.page_idx.and_then(|i| pages.get_mut(i)) {
@@ -12502,7 +12782,7 @@ fn layout_chapters_inner(
                     }
                     let x_right = geo.width - geo.right - cursor - pitch * queued as f32;
                     image_marks.push((pages.len(), *char_offset));
-                    page.items.push(image_item(
+                    page.items.extend(image_item(
                         img,
                         Rect {
                             x: x_right - w + fit_dx,
@@ -12555,7 +12835,7 @@ fn layout_chapters_inner(
                         geo.left
                     };
                     image_marks.push((pages.len(), *char_offset));
-                    page.items.push(image_item(
+                    page.items.extend(image_item(
                         img,
                         Rect {
                             x: x + fit_dx,
@@ -12818,6 +13098,10 @@ fn layout_chapters_inner(
     // `push_page` の中で詰めると、後から前のページへ背景の四角を差し込む
     // ときに、詰めた直後の配列が倍の容量に伸びて、かえって余りが増える。
     for page in &mut pages {
+        // 利用者が背景色を選んでいれば、本の色より先。
+        page.background = settings
+            .background_color
+            .or_else(|| grounds.get(&page.chapter_index).copied().flatten());
         page.items.shrink_to_fit();
         page.links.shrink_to_fit();
     }
@@ -14118,6 +14402,7 @@ mod glyph_tests {
             prev_siblings: true,
             next_siblings: true,
             has_tree: false,
+            br_order: false,
         };
         let nodes = share_a_node(
             "<div><h1>a</h1><p>x</p></div><div><h1>a</h1><p>x</p></div>",

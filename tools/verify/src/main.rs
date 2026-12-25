@@ -441,6 +441,14 @@ fn write_clip<W: Write>(bw: &mut BinWriter<W>, c: &ClipPath) {
             write_clip_coord(bw, cx);
             write_clip_coord(bw, cy);
         }
+        ClipPath::EvenOddPolygon(pts) => {
+            bw.u8(6);
+            bw.u64(pts.len() as u64);
+            for (a, b) in pts {
+                write_clip_coord(bw, a);
+                write_clip_coord(bw, b);
+            }
+        }
         ClipPath::Polygon(pts) => {
             bw.u8(4);
             bw.u64(pts.len() as u64);

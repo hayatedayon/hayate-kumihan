@@ -327,6 +327,10 @@ pub(crate) fn parse_chapter_inner(
     let mut pending = String::new();
     // 直前のタグが `<br>`。すぐ後ろの `</br>` は、同じ 1 つの改行。
     let mut after_br = false;
+    // 属性の無い `<br>` の行は、同じ親の下で使い回す（タグも親も同じなので、行を分けても
+    // 指定の当たり方はほぼ変わらない。兄弟の順番を見るセレクタだけは、最初の `<br>` の順番になる）。
+    // 1 行ごとに `<br>` で改行する章で、要素の表が `<br>` の数だけ大きくならないようにする。
+    let mut bare_br_rows: std::collections::HashMap<ElemId, ElemId> = Default::default();
     let mut root = RootElement::default();
     let mut lexer = Lexer::new(xhtml);
     let mut node_count = 0usize;
@@ -666,7 +670,12 @@ pub(crate) fn parse_chapter_inner(
                 } else {
                     std::mem::take(&mut elem)
                 };
+                let placeholder = stack[1].id;
                 stack[1].id = add_row(&mut elems, row, stack[0].id);
+                // 本文の直下の字も、控えではなく `<body>` の行（クラスや属性を持つ）を指す。
+                if cur_elem == placeholder {
+                    cur_elem = stack[1].id;
+                }
             }
         } else if !is_void && stack.len() < MAX_ELEMENT_DEPTH {
             let id = if opts.build_blocks {
@@ -815,7 +824,27 @@ pub(crate) fn parse_chapter_inner(
                     {
                         rt.push('\n');
                     } else {
-                        current.push(Inline::Break { char_offset: 0 });
+                        let mut elem_row = context(&elems, &stack, chapter_href).elem;
+                        if opts.build_blocks {
+                            // 兄弟の並びで `<br>` を選ぶ指定があれば、行を使い回さない。
+                            let bare = tag.trim_end_matches('/').split_whitespace().count() == 1
+                                && !opts.relations.is_some_and(|rel| rel.br_order);
+                            let parent = elem_row;
+                            elem_row = match bare_br_rows.get(&parent) {
+                                Some(&row) if bare => row,
+                                _ => {
+                                    let row = add_row(&mut elems, elem.clone(), parent);
+                                    if bare && row != parent {
+                                        bare_br_rows.insert(parent, row);
+                                    }
+                                    row
+                                }
+                            };
+                        }
+                        current.push(Inline::Break {
+                            elem: elem_row,
+                            char_offset: 0,
+                        });
                     }
                 }
                 after_br = !closing && !self_closing;
@@ -1078,7 +1107,7 @@ pub(crate) fn parse_chapter_inner(
                     Inline::Image { char_offset, .. } | Inline::Svg { char_offset, .. } => {
                         *char_offset = pos
                     }
-                    Inline::Break { char_offset } => {
+                    Inline::Break { char_offset, .. } => {
                         *char_offset = pos;
                         if opts.build_plain_text {
                             plain_text.push('\n');
@@ -1103,7 +1132,7 @@ pub(crate) fn parse_chapter_inner(
                     | Inline::Image { char_offset, .. }
                     | Inline::Math { char_offset, .. }
                     | Inline::Svg { char_offset, .. }
-                    | Inline::Break { char_offset }
+                    | Inline::Break { char_offset, .. }
                     | Inline::CellEnd { char_offset, .. } => *char_offset = pos,
                 }
             }

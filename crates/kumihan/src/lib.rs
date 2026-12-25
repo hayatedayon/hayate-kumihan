@@ -151,6 +151,8 @@ mod blank_line_tests;
 mod blank_range_tests;
 pub mod book;
 #[cfg(test)]
+mod box_paint_tests;
+#[cfg(test)]
 mod break_style_tests;
 pub mod cache;
 mod cancel;
@@ -421,6 +423,8 @@ mod test_scaling_check {
 }
 #[cfg(test)]
 mod heading_table_tests;
+#[cfg(test)]
+mod hidden_tests;
 #[cfg(test)]
 mod html_light_tests;
 #[cfg(test)]

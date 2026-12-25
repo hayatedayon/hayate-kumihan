@@ -3321,6 +3321,7 @@ mod legacy_tests {
             prev_siblings: true,
             next_siblings: true,
             has_tree: false,
+            br_order: false,
         };
         let read = |xhtml: &str| {
             let (_, elems, _) = crate::html::parse_blocks_for_layout(xhtml, "c.xhtml", rel);
