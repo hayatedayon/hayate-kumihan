@@ -652,7 +652,7 @@ fn is_blank(c: char) -> bool {
 }
 
 /// Unicode の Default_Ignorable_Code_Point を持つ字か（DerivedCoreProperties.txt の範囲）。
-fn is_default_ignorable(c: char) -> bool {
+pub(crate) fn is_default_ignorable(c: char) -> bool {
     matches!(
         c,
         '\u{AD}'

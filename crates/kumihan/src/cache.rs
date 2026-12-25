@@ -273,6 +273,8 @@ pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
         max_line_length,
         font_size,
         font_family,
+        override_css_font_family,
+        latin_font_family,
         generic_families,
         line_pitch,
         ruby_scale,
@@ -320,6 +322,17 @@ pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
         for name in names {
             h.str(name);
         }
+    }
+    // 既定の値は書かず、前の設定の鍵を変えない。
+    if *override_css_font_family {
+        h.str("override-css-font-family");
+    }
+    if let Some(latin) = latin_font_family
+        .as_deref()
+        .filter(|latin| !latin.is_empty())
+    {
+        h.str("latin-font-family");
+        h.str(latin);
     }
     h.option(*line_pitch, KeyWriter::f32);
     if let Some(css) = user_css.as_deref().filter(|css| !css.is_empty()) {

@@ -1174,6 +1174,9 @@ pub struct ComputedStyle {
     pub(crate) han_off: bool,
     /// First family from `font-family`, if set (generic names kept).
     pub font_family: Option<String>,
+    /// 利用者のシートの `font-family`（継ぐ）。本の指定を使わない設定（`override_css_font_family`）
+    /// でも、利用者の指定は残すので、本の宣言とは別に覚える。
+    pub(crate) user_font_family: Option<std::sync::Arc<String>>,
     pub font_weight: u16,
     pub italic: bool,
     /// RGBA.
@@ -1470,6 +1473,7 @@ impl Default for ComputedStyle {
             han: None,
             han_off: false,
             font_family: None,
+            user_font_family: None,
             font_weight: 400,
             italic: false,
             color: [0, 0, 0, 255],
@@ -2844,6 +2848,8 @@ impl StyleSheet {
         };
         for (tier, _, _, _, _, prop, value) in &matched {
             let prop: &str = prop.as_ref();
+            let from_user = matches!(*tier, tier::USER | tier::USER_IMPORTANT)
+                && matches!(prop, "font-family" | "font");
             let mut v = value.trim();
             if let Some(mut kw) = wide::parse(v) {
                 if prop == "font-size" {
@@ -2867,9 +2873,21 @@ impl StyleSheet {
                 }
                 if let Some(earlier) = earlier_value {
                     apply_declaration(&mut style, prop, earlier, &env);
+                    if from_user {
+                        // 利用者の `revert` は、利用者の指定が無いことにする。
+                        style.user_font_family = None;
+                    }
                     continue;
                 }
                 if wide::apply(&mut style, prop, kw, parent, &initial) {
+                    if from_user {
+                        style.user_font_family = match kw {
+                            wide::Wide::Inherit | wide::Wide::Unset => {
+                                parent.user_font_family.clone()
+                            }
+                            _ => None,
+                        };
+                    }
                     continue;
                 }
                 // 表に無いプロパティは、今までどおり宣言として読む（初期値に戻る）。
@@ -2879,6 +2897,14 @@ impl StyleSheet {
                 note_margin_spec(&mut style, prop, v, em, ctx);
             }
             apply_declaration(&mut style, prop, v, &env);
+            // UA が要素に字体を指定したら（`code`・`pre` の等幅）、継いだ利用者の指定より先にする。
+            // 同じ要素への利用者の宣言は段が後なので、この後で控え直す。
+            if *tier == tier::UA && matches!(prop, "font-family" | "font") {
+                style.user_font_family = None;
+            }
+            if from_user && valid::is_valid(prop, v, env.em, env.ctx) {
+                style.user_font_family = style.font_family.clone().map(std::sync::Arc::new);
+            }
         }
         style
     }
@@ -2950,6 +2976,7 @@ fn inherit_from_parent(parent: &ComputedStyle) -> ComputedStyle {
         han: parent.han,
         han_off: parent.han_off,
         font_family: parent.font_family.clone(),
+        user_font_family: parent.user_font_family.clone(),
         font_weight: parent.font_weight,
         italic: parent.italic,
         color: parent.color,

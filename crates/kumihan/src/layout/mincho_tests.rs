@@ -457,7 +457,6 @@ fn without_the_mincho_of_the_os_the_noto_mincho_of_the_region_is_used() {
 }
 
 /// `name` の面を `db` に足す。中身はファイル `file` で、SVG の一覧に写った面はファイルの中の名前で見分ける。
-#[cfg(feature = "svg")]
 pub(super) fn add_file(db: &mut Database, name: &str, file: &str) {
     let path = format!("{}/tests/fonts/{file}", env!("CARGO_MANIFEST_DIR"));
     let mut scratch = Database::new();
