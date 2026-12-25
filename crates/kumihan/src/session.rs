@@ -1369,11 +1369,10 @@ impl BookSession {
             };
             let scale = (placement.width / declared_w).min(placement.height / declared_h);
             first.scale_translate(scale, placement.x, placement.y);
-            page.items.extend(first.items);
-            page.links.extend(first.links);
             if page.background.is_none() {
                 page.background = first.background;
             }
+            page.append(first);
         }
         control.check()?;
         // The images and the typeset pages are composed: order them as one.

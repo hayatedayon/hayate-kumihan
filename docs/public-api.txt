@@ -308,6 +308,13 @@ LayoutWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterFailed
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
 Limit | enum [non_exhaustive] | { DisplayItems, Pages, BlockItems, GlyphAllowance, SelectorMatching, Svg, SvgText, CssBytes, FontBytes, TocEntries, ImageBytes, EntryBytes, StyleSheets, MediaOverlays, Chapters }
     traits: Clone, Copy, Debug, Eq, Hash, PartialEq, StructuralPartialEq
+LineBox | struct | {  ..private }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+    .rect:fn(self: &Self) -> Rect
+    .text_rect:fn(self: &Self) -> Rect
+    .range:fn(self: &Self) -> ChapterRange
+    .writing_mode:fn(self: &Self) -> WritingMode
+    .ends_paragraph:fn(self: &Self) -> bool
 LinkArea | struct | {  ..private }
     traits: Clone, Debug
     .rect:fn(self: &Self) -> Rect
@@ -365,6 +372,11 @@ Page | struct | {  ..private }
     .for_each_item_mut:fn<impl FnMut(ItemMut<'_>)>(self: &mut Self, change: impl FnMut)
     .retain_items:fn<impl FnMut(&DisplayItem) -> bool>(self: &mut Self, keep: impl FnMut)
     .ink_bounds:fn(self: &Self) -> Option<Rect>
+    .lines:fn(self: &Self) -> &[LineBox]
+    .line_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&LineBox>
+    .line_of:fn(self: &Self, at: BookPosition) -> Option<&LineBox>
+    .caret_rect:fn(self: &Self, at: BookPosition) -> Option<Rect>
+    .caret_rect_on:fn(self: &Self, line: &LineBox, at: BookPosition) -> Option<Rect>
     .translate:fn(self: &mut Self, dx: f32, dy: f32)
     .has_text:fn(self: &Self) -> bool
     .position_at_point:fn(self: &Self, x: f32, y: f32) -> Option<BookPosition>
@@ -703,6 +715,13 @@ display::ItemMut | enum [non_exhaustive] | { Glyph(GlyphMut<'a>), Rect(&'a mut R
     traits: Debug
 display::LeftOutImage | struct [non_exhaustive] | { id: ImageId, href: Option<String> }
     traits: Clone, Debug, Eq, PartialEq, StructuralPartialEq
+display::LineBox | struct | {  ..private }
+    traits: Clone, Debug, PartialEq, StructuralPartialEq
+    .rect:fn(self: &Self) -> Rect
+    .text_rect:fn(self: &Self) -> Rect
+    .range:fn(self: &Self) -> ChapterRange
+    .writing_mode:fn(self: &Self) -> WritingMode
+    .ends_paragraph:fn(self: &Self) -> bool
 display::LinkArea | struct | {  ..private }
     traits: Clone, Debug
     .rect:fn(self: &Self) -> Rect
@@ -735,6 +754,11 @@ display::Page | struct | {  ..private }
     .for_each_item_mut:fn<impl FnMut(ItemMut<'_>)>(self: &mut Self, change: impl FnMut)
     .retain_items:fn<impl FnMut(&DisplayItem) -> bool>(self: &mut Self, keep: impl FnMut)
     .ink_bounds:fn(self: &Self) -> Option<Rect>
+    .lines:fn(self: &Self) -> &[LineBox]
+    .line_at_point:fn(self: &Self, x: f32, y: f32) -> Option<&LineBox>
+    .line_of:fn(self: &Self, at: BookPosition) -> Option<&LineBox>
+    .caret_rect:fn(self: &Self, at: BookPosition) -> Option<Rect>
+    .caret_rect_on:fn(self: &Self, line: &LineBox, at: BookPosition) -> Option<Rect>
     .translate:fn(self: &mut Self, dx: f32, dy: f32)
     .has_text:fn(self: &Self) -> bool
     .position_at_point:fn(self: &Self, x: f32, y: f32) -> Option<BookPosition>

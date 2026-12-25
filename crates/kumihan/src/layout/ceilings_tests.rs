@@ -154,7 +154,8 @@ fn a_cut_page_keeps_no_link_or_margin_box_past_the_limit() {
     );
     // ルビの字で、リンクより前に上限を超える。
     let cut = lay(5);
-    assert_eq!((cut.0, cut.1), (5, 0), "{cut:?}");
+    // 上限は項目と行を合わせて数えるので、残るのは項目 4 つと行 1 つ。
+    assert_eq!((cut.0, cut.1), (4, 0), "{cut:?}");
     assert_eq!(
         cut.2,
         [LayoutWarningKind::LimitReached(Limit::DisplayItems)]

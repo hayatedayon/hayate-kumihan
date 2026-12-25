@@ -487,7 +487,8 @@ pub use book::{
 pub use cfi::{CfiMatch, CfiResolution, ChapterCfi};
 pub use color::Color;
 pub use display::{
-    DisplayItem, GlyphPlacement, ImageHandle, ImagePlacement, LinkArea, Page, Rect, RectPlacement,
+    DisplayItem, GlyphPlacement, ImageHandle, ImagePlacement, LineBox, LinkArea, Page, Rect,
+    RectPlacement,
 };
 pub use error::{Error, ErrorKind, Result};
 pub use fonts::{
@@ -2114,6 +2115,12 @@ impl EngineBuilder {
     /// [`LayoutWarningKind::LimitReached`], so it uses less memory on a small
     /// device. A larger value is taken as the default, and `0` as `1`.
     ///
+    /// Each line of text counts as one item too (see [`Page::lines`]), so that
+    /// lines with nothing on them are bounded. A chapter near the limit is
+    /// therefore cut earlier than it would be for its items alone. Its first
+    /// item is kept even when the limit is too low for it and its line. However
+    /// low the limit, one paragraph makes up to 16 items before they are cut.
+    ///
     /// A lowered limit is part of [`Engine::layout_environment_key`], because it
     /// can change the pages.
     pub fn max_display_items(mut self, items: usize) -> Self {
@@ -2570,6 +2577,7 @@ fn merge_scroll_pages(
         content: Rect::new(0.0, 0.0, 0.0, 0.0),
         items: Vec::new(),
         links: Vec::new(),
+        lines: Vec::new(),
         chapter_index,
         char_start: CharOffset::new(0),
         char_end: CharOffset::new(0),
@@ -2598,7 +2606,7 @@ fn merge_scroll_pages(
     let mut end = 0.0f32;
     // 帯の始めの余白。流しの帯はここから行を置く。
     let margin = if turned { screen.right } else { screen.top };
-    for (i, page) in pages.into_iter().enumerate() {
+    for (i, mut page) in pages.into_iter().enumerate() {
         // 流しの帯は、前の帯の行の箱と中身が終わる所に、後の帯の行の始まりを合わせる。重ねた帯は
         // 1 枚が 1 ページで、中身がページからはみ出した所だけ、次の帯を後ろへ送る。
         if i > 0 {
@@ -2627,16 +2635,9 @@ fn merge_scroll_pages(
                     },
             );
         }
-        for mut item in page.items {
-            // `translate` は、ページの座標で持つ切り抜きも一緒に動かす。
-            item.translate(dx, dy);
-            merged.items.push(item);
-        }
-        for mut link in page.links {
-            link.rect.x += dx;
-            link.rect.y += dy;
-            merged.links.push(link);
-        }
+        // `translate` は、ページの座標で持つ切り抜きも一緒に動かす。
+        page.translate(dx, dy);
+        merged.append(page);
     }
     // Trim to content bounds plus margin. Vertical content is
     // anchored at the right of the huge strip, so shift it to
@@ -2668,13 +2669,7 @@ fn merge_scroll_pages(
             merged.width = settings.page_width;
             merged.height = bounds.3 + screen.bottom;
         } else if vertical {
-            let shift = screen.left - bounds.0;
-            for item in &mut merged.items {
-                item.translate(shift, 0.0);
-            }
-            for link in &mut merged.links {
-                link.rect.x += shift;
-            }
+            merged.translate(screen.left - bounds.0, 0.0);
             merged.width = (bounds.2 - bounds.0) + (screen.left + screen.right);
             merged.height = settings.page_height;
         } else {
@@ -2684,6 +2679,10 @@ fn merge_scroll_pages(
     }
     // The bands are composed: order the whole page, not each band.
     merged.sort_by_paint_order();
+    // 帯を足して伸びた配列の余りを返す。
+    merged.items.shrink_to_fit();
+    merged.links.shrink_to_fit();
+    merged.lines.shrink_to_fit();
     merged.content = screen.content_rect_in(merged.width, merged.height);
     merged
 }
@@ -3163,6 +3162,7 @@ mod tests {
             content: crate::Rect::new(0.0, 0.0, 0.0, 0.0),
             items: Vec::new(),
             links: Vec::new(),
+            lines: Vec::new(),
             chapter_index,
             char_start: CharOffset::new(char_start),
             char_end: CharOffset::new(char_end),

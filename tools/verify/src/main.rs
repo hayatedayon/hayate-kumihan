@@ -32,6 +32,8 @@ mod compare;
 mod glyphs;
 #[cfg(test)]
 mod invariant;
+#[cfg(test)]
+mod lines;
 mod synth;
 
 use std::cell::RefCell;

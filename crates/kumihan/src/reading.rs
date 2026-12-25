@@ -602,6 +602,7 @@ mod tests {
             content: crate::Rect::new(0.0, 0.0, 1200.0, 1600.0),
             items: Vec::new(),
             links: Vec::new(),
+            lines: Vec::new(),
             chapter_index,
             char_start: CharOffset::new(char_start),
             char_end: CharOffset::new(char_end),

@@ -55,6 +55,8 @@ pub struct Page {
     // 描く順（後ろが上）。
     pub(crate) items: Vec<DisplayItem>,
     pub(crate) links: Vec<LinkArea>,
+    // 置いた順の行。項目や矩形を動かすときは一緒に動かす（`shift_from`）。
+    pub(crate) lines: Vec<LineBox>,
     pub(crate) chapter_index: usize,
     pub(crate) char_start: CharOffset,
     pub(crate) char_end: CharOffset,
@@ -75,12 +77,174 @@ impl fmt::Debug for Page {
             .field("height", &self.height)
             .field("items", &self.items)
             .field("links", &self.links)
+            .field("lines", &self.lines)
             .field("chapter_index", &self.chapter_index)
             .field("char_start", &self.char_start)
             .field("char_end", &self.char_end)
             .field("vertical", &self.vertical)
             .field("background", &self.background)
             .finish()
+    }
+}
+
+/// One line of a laid-out page: a row, or a column in vertical writing. See
+/// [`Page::lines`].
+///
+/// A line does not say which paragraph, table cell or column it belongs to; the
+/// lines of all of them are in one list, and only their boxes tell them apart.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LineBox {
+    rect: Rect,
+    text: Rect,
+    // `ChapterRange::DETACHED` は `u32::MAX` で持つ。章の番号はそれより小さい。
+    chapter: u32,
+    start: u32,
+    end: u32,
+    flags: u8,
+}
+
+const LINE_VERTICAL: u8 = 1;
+const LINE_ENDS_PARAGRAPH: u8 = 2;
+
+impl LineBox {
+    /// The box of the line. Along the line it covers the whole length the line
+    /// was broken to, and more when text runs past it; across the line it
+    /// covers the line's share of the line pitch, so that the lines of a
+    /// paragraph meet without gaps.
+    pub fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    /// The smallest rectangle around the cells of the glyphs of the line whose
+    /// [role](GlyphPlacement::role) is [`GlyphRole::Base`], where the alignment
+    /// put them: ruby readings, emphasis marks, list markers and a hyphen added
+    /// at the end of the line are not of that role. A line without such glyphs
+    /// has a rectangle of no size at the start of its box.
+    pub fn text_rect(&self) -> Rect {
+        self.text
+    }
+
+    /// The characters of the chapter's text on this line. Ruby readings and
+    /// list markers are not counted. A line without text has an empty range.
+    /// The ranges of two lines can overlap, as when one formula is broken over
+    /// them. The place of an empty range says little: it is where the line
+    /// placed before ended, which can be in another box.
+    pub fn range(&self) -> ChapterRange {
+        let chapter = match self.chapter {
+            u32::MAX => ChapterRange::DETACHED,
+            chapter => chapter as usize,
+        };
+        ChapterRange::new(
+            chapter,
+            TextRange::new(
+                CharOffset::new(self.start as usize),
+                CharOffset::new(self.end as usize),
+            ),
+        )
+    }
+
+    /// The direction the line was set in.
+    pub fn writing_mode(&self) -> WritingMode {
+        if self.flags & LINE_VERTICAL != 0 {
+            WritingMode::Vertical
+        } else {
+            WritingMode::Horizontal
+        }
+    }
+
+    /// Whether this is the last line of its paragraph, or the line before a
+    /// forced line break.
+    pub fn ends_paragraph(&self) -> bool {
+        self.flags & LINE_ENDS_PARAGRAPH != 0
+    }
+
+    fn holds(&self, offset: usize) -> bool {
+        offset >= self.start as usize && offset < self.end as usize
+    }
+
+    /// この行に置いた本文の字形か。字の範囲と、字のマスの中心が行の箱にあることで見分ける。
+    fn has_glyph(&self, glyph: &GlyphPlacement) -> bool {
+        let cell = glyph.cell();
+        self.holds(glyph.char_offset as usize)
+            && self
+                .rect
+                .contains(cell.x + cell.width / 2.0, cell.y + cell.height / 2.0)
+    }
+
+    fn translate(&mut self, dx: f32, dy: f32) {
+        for rect in [&mut self.rect, &mut self.text] {
+            rect.x += dx;
+            rect.y += dy;
+        }
+    }
+
+    fn scale_translate(&mut self, scale: f32, dx: f32, dy: f32) {
+        for rect in [&mut self.rect, &mut self.text] {
+            rect.x = rect.x * scale + dx;
+            rect.y = rect.y * scale + dy;
+            rect.width *= scale;
+            rect.height *= scale;
+        }
+    }
+}
+
+/// ページに置いた物のうち、ある時点より後に置いた分の始まり。
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PlacedFrom {
+    pub(crate) items: usize,
+    pub(crate) links: usize,
+    pub(crate) lines: usize,
+}
+
+impl PlacedFrom {
+    pub(crate) fn now(page: &Page) -> Self {
+        Self {
+            items: page.items.len(),
+            links: page.links.len(),
+            lines: page.lines.len(),
+        }
+    }
+}
+
+/// 1 行に置いた本文の字形の、囲みと字の範囲。字形を置きながら控え、行の項目をなめ直さない。
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct LineInk {
+    text: Option<Rect>,
+    range: Option<(u32, u32)>,
+}
+
+impl LineInk {
+    /// `item` を控えて、ページに置く。
+    pub(crate) fn push(&mut self, page: &mut Page, item: DisplayItem) {
+        self.note(&item);
+        page.items.push(item);
+    }
+
+    fn note(&mut self, item: &DisplayItem) {
+        let DisplayItem::Glyph(g) = item else {
+            return;
+        };
+        if g.annotation {
+            return;
+        }
+        if g.cell_w > 0.0 && g.cell_h > 0.0 {
+            self.text = Some(self.text.map_or(g.cell(), |t| union_rect(t, g.cell())));
+        }
+        if g.char_len > 0 {
+            let (start, end) = (g.char_offset, g.char_offset + u32::from(g.char_len));
+            self.range = Some(
+                self.range
+                    .map_or((start, end), |(a, b)| (a.min(start), b.max(end))),
+            );
+        }
+    }
+
+    fn of(items: &[DisplayItem]) -> Self {
+        let mut ink = Self::default();
+        for item in items {
+            ink.note(item);
+        }
+        ink
     }
 }
 
@@ -212,6 +376,7 @@ impl Page {
             content: Rect::new(0.0, 0.0, width, height),
             items: Vec::new(),
             links: Vec::new(),
+            lines: Vec::new(),
             chapter_index: 0,
             char_start: CharOffset::new(0),
             char_end: CharOffset::new(0),
@@ -489,6 +654,399 @@ impl Page {
                 *chapter_index = ChapterRange::DETACHED;
             }
         }
+        for line in &mut self.lines {
+            line.chapter = u32::MAX;
+        }
+    }
+
+    /// The lines of the page in the order they were placed: the rows, or the
+    /// columns from the right in vertical writing. Lines of table cells,
+    /// columns of a multi-column layout and floated or positioned boxes are
+    /// each a line of their own. The boxes are where the line was set, before
+    /// any `transform`. A page made with [`Page::new`] has none, and neither
+    /// do pages of images only.
+    ///
+    /// [`retain_items`](Page::retain_items),
+    /// [`for_each_item_mut`](Page::for_each_item_mut) and highlights leave the
+    /// lines as they are; [`translate`](Page::translate) moves them.
+    pub fn lines(&self) -> &[LineBox] {
+        &self.lines
+    }
+
+    /// The line whose [box](LineBox::rect) holds the point, the one placed
+    /// last when several do, or else the nearest line. `None` on a page with
+    /// no lines.
+    pub fn line_at_point(&self, x: f32, y: f32) -> Option<&LineBox> {
+        if let Some(line) = self.lines.iter().rfind(|l| l.rect.contains(x, y)) {
+            return Some(line);
+        }
+        let distance = |l: &LineBox| {
+            let r = l.rect;
+            let dx = (r.x - x).max(x - (r.x + r.width)).max(0.0);
+            let dy = (r.y - y).max(y - (r.y + r.height)).max(0.0);
+            dx * dx + dy * dy
+        };
+        self.lines
+            .iter()
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+    }
+
+    /// The line that holds the character at `at`. When no line holds it, as
+    /// for the position after the last character of the page or at a line
+    /// break, the last line that ends there; when none does, the line where
+    /// [`caret_rect`](Page::caret_rect) stands. `None` for a position it has no
+    /// caret for and that no line holds or ends at. The ranges of two lines can overlap, as when one
+    /// formula is broken over them; the first such line is returned.
+    pub fn line_of(&self, at: BookPosition) -> Option<&LineBox> {
+        let offset = at.char_offset.get();
+        let here = || {
+            self.lines
+                .iter()
+                .filter(|l| l.range().chapter_index() == at.chapter_index)
+        };
+        here()
+            .find(|l| l.holds(offset))
+            .or_else(|| here().rfind(|l| l.end as usize == offset))
+            .or_else(|| {
+                let ((glyph, _), _) = self.caret_glyphs(at, None)?;
+                self.line_holding(glyph)
+            })
+    }
+
+    /// Where to draw a caret for the position `at`: a rectangle of no
+    /// thickness across the line, with no width in horizontal writing and no
+    /// height in vertical writing. It stands before the character at `at`; where
+    /// a line was wrapped, that is at the start of the next line (see
+    /// [`caret_rect_on`](Page::caret_rect_on) for the end of the line before).
+    /// After the
+    /// last character of a line, and after the last character of the page, it
+    /// stands after that character. Before means on the left in text that runs
+    /// left to right and on the right in text that runs right to left. A
+    /// position inside a glyph of several characters, as in a ligature or a
+    /// horizontal-in-vertical group, is drawn before that glyph. `None` when the position is in another
+    /// chapter, outside [`Page::range`], or on a page with no text. A spread
+    /// composed from fixed-layout pages has an empty range, so it has no
+    /// caret.
+    ///
+    /// The centre of the rectangle given to
+    /// [`position_at_point`](Page::position_at_point) gives back a
+    /// position that was taken from it, except where the boxes of two
+    /// characters overlap there.
+    pub fn caret_rect(&self, at: BookPosition) -> Option<Rect> {
+        let (glyph, after) = self.caret_glyphs(at, None)?.0;
+        Some(self.caret_beside(glyph, after, at.char_offset.get()))
+    }
+
+    /// The caret for `at` as it is drawn on `line`, a line of this page. At
+    /// the end of the line it stands after the last character there, where
+    /// [`caret_rect`](Page::caret_rect) gives the start of the next line when
+    /// the line was wrapped. Every other position gives what `caret_rect`
+    /// gives.
+    pub fn caret_rect_on(&self, line: &LineBox, at: BookPosition) -> Option<Rect> {
+        let offset = at.char_offset.get();
+        let range = line.range();
+        let at_end = range.chapter_index() == at.chapter_index
+            && !range.range().is_empty()
+            && range.range().end().get() == offset;
+        let ((glyph, after), last) = self.caret_glyphs(at, at_end.then_some(line))?;
+        let (glyph, after) = last.map_or((glyph, after), |g| (g, true));
+        Some(self.caret_beside(glyph, after, offset))
+    }
+
+    /// キャレットを `at` に立てる字形（と、その後ろに立てるか）を、本文の字形を 1 回なめて選ぶ。
+    /// `line` を渡したときは、その行にあって `at` で終わる字形も返す。
+    #[allow(clippy::type_complexity)]
+    fn caret_glyphs(
+        &self,
+        at: BookPosition,
+        line: Option<&LineBox>,
+    ) -> Option<((&GlyphPlacement, bool), Option<&GlyphPlacement>)> {
+        let offset = at.char_offset.get();
+        if at.chapter_index != self.chapter_index
+            || offset < self.char_start.get()
+            || offset > self.char_end.get()
+        {
+            return None;
+        }
+        let (mut holding, mut ending, mut following, mut last, mut on_line) =
+            (None, None, None, None, None);
+        for g in self.base_glyphs() {
+            let start = g.char_offset as usize;
+            let end = start + usize::from(g.char_len);
+            // 見開きのように章の違うページを合わせたものは、範囲が空で、どの字も範囲の外にある。
+            if g.char_len == 0 || g.cell_w <= 0.0 || g.cell_h <= 0.0 || end > self.char_end.get() {
+                continue;
+            }
+            if holding.is_none() && start <= offset && offset < end {
+                holding = Some(g);
+            }
+            if end == offset {
+                ending = ending.or(Some(g));
+                let cell = g.cell();
+                if on_line.is_none()
+                    && line.is_some_and(|l| {
+                        l.rect
+                            .contains(cell.x + cell.width / 2.0, cell.y + cell.height / 2.0)
+                    })
+                {
+                    on_line = Some(g);
+                }
+            }
+            if start > offset && following.is_none_or(|(s, _)| start < s) {
+                following = Some((start, g));
+            }
+            if last.is_none_or(|(e, _)| end >= e) {
+                last = Some((end, g));
+            }
+        }
+        let chosen = holding
+            .map(|g| (g, false))
+            .or_else(|| ending.map(|g| (g, true)))
+            .or_else(|| following.map(|(_, g)| (g, false)))
+            .or_else(|| last.map(|(_, g)| (g, true)))?;
+        Some((chosen, on_line))
+    }
+
+    /// `glyph` の字が右から左に並ぶか。左から右の字と数字はいつも左から右。右から左の字と、
+    /// 空白や約物は、実際に描いた並びで決める。右から左の字は、本文の順で隣の右から左の字との位置
+    /// （隣が無ければ右から左）。空白や約物は、同じ行で本文の順に 1 つ前の字形（行の頭では 1 つ後ろ）
+    /// との位置。`line` は字形の行で、比べる相手はその行の字形に限る。
+    fn right_to_left(&self, glyph: &GlyphPlacement, line: Option<&LineBox>) -> bool {
+        use unicode_bidi::BidiClass::{AL, AN, EN, L, R};
+        let strong = |c: char| matches!(unicode_bidi::bidi_class(c), R | AL);
+        let strong_rtl = match unicode_bidi::bidi_class(glyph.source_char()) {
+            R | AL => true,
+            L | EN | AN => return false,
+            _ => false,
+        };
+        let at = glyph.char_offset;
+        let (mut before, mut after) = (None, None);
+        let vertical = self.vertical_line(line);
+        for g in self.base_glyphs() {
+            // 行の分からない字は、字のマスが同じ高さ（縦なら同じ位置）の字と比べる。
+            let same_row = match line {
+                Some(line) => line.has_glyph(g),
+                None if vertical => {
+                    (g.x + g.cell_w / 2.0 - (glyph.x + glyph.cell_w / 2.0)).abs()
+                        < glyph.cell_w / 2.0
+                }
+                None => {
+                    (g.y + g.cell_h / 2.0 - (glyph.y + glyph.cell_h / 2.0)).abs()
+                        < glyph.cell_h / 2.0
+                }
+            };
+            if !same_row || g.char_len == 0 || g.cell_w <= 0.0 || g.cell_h <= 0.0 {
+                continue;
+            }
+            if strong_rtl && !strong(g.source_char()) {
+                continue;
+            }
+            if g.char_offset < at && before.is_none_or(|(o, _)| g.char_offset > o) {
+                before = Some((g.char_offset, g));
+            }
+            if g.char_offset > at && after.is_none_or(|(o, _)| g.char_offset < o) {
+                after = Some((g.char_offset, g));
+            }
+        }
+        let along = |g: &GlyphPlacement| if vertical { g.y } else { g.x };
+        // 右から左の字どうしは、本文で隣り合うものだけを比べる（間に左から右の字があれば別の区間）。
+        if strong_rtl {
+            let end = at + u32::from(glyph.char_len);
+            before = before.filter(|&(o, b)| o + u32::from(b.char_len) == at);
+            after = after.filter(|&(o, _)| o == end);
+        }
+        match (before, after) {
+            (Some((_, b)), _) => along(glyph) < along(b),
+            (None, Some((_, a))) => along(a) < along(glyph),
+            (None, None) => strong_rtl,
+        }
+    }
+
+    /// `glyph` の前（`after` なら後ろ）に立てるキャレット。`offset` はその位置。
+    fn caret_beside(&self, glyph: &GlyphPlacement, after: bool, offset: usize) -> Rect {
+        let cell = glyph.cell();
+        let drawn = transformed_bounds(cell, glyph.effects().transform);
+        let line = self.line_holding(glyph);
+        let vertical = self.vertical_line(line);
+        // 右から左の字の後ろは、字の手前の側。
+        let far_side = after != self.right_to_left(glyph, line);
+        let caret = |across: Rect| {
+            // 字の境の線の上の点は、隣の字とどちらとも取れるので、字の内側へわずかに寄せる。
+            let along = |from: f32, len: f32| {
+                let inset = (len / 4.0).min(0.01);
+                if far_side {
+                    from + len - inset
+                } else {
+                    from + inset
+                }
+            };
+            if vertical {
+                Rect::new(across.x, along(drawn.y, drawn.height), across.width, 0.0)
+            } else {
+                Rect::new(along(drawn.x, drawn.width), across.y, 0.0, across.height)
+            }
+        };
+        // 選び直す字は行の中だけを見る（帯のような長いページで、ページ全部をなめ直さない）。
+        let gives_back = |r: Rect| {
+            let (x, y) = (r.x + r.width / 2.0, r.y + r.height / 2.0);
+            let near = self
+                .shown_glyphs()
+                .filter(|g| line.is_none_or(|line| line.has_glyph(g)));
+            nearest_glyph(near, x, y).is_some_and(|g| self.offset_beside(g, line, x, y) == offset)
+        };
+        // 行の直角の向きは行の箱いっぱい。変形した字は、描いた所に合わせる。
+        // 縦中横のように字が横に並ぶ所は、行いっぱいの線の中心が隣の字に当たるので、字の幅にする。
+        let full = caret(match line {
+            Some(line) if glyph.effects().transform.is_none() => line.rect,
+            _ => drawn,
+        });
+        if gives_back(full) {
+            return full;
+        }
+        let own = caret(drawn);
+        if gives_back(own) {
+            own
+        } else {
+            full
+        }
+    }
+
+    fn vertical_line(&self, line: Option<&LineBox>) -> bool {
+        line.map_or(self.vertical, |l| l.writing_mode() == WritingMode::Vertical)
+    }
+
+    /// 置いた字形（`ink`）から、1 行を控える。`from` はこの行より前の項目の数、`rect` は行の箱で、
+    /// 行の向きにはみ出した字があれば広げる。
+    pub(crate) fn push_line(
+        &mut self,
+        from: usize,
+        ink: LineInk,
+        mut rect: Rect,
+        vertical: bool,
+        ends_paragraph: bool,
+    ) {
+        debug_assert_eq!(
+            ink,
+            LineInk::of(self.items.get(from..).unwrap_or_default()),
+            "字形は LineInk::push で置く"
+        );
+        let LineInk { text, range } = ink;
+        // 字の無い行の範囲は、前の行の終わり。ページの範囲を決めたあとで、その中に収める。
+        let (start, end) = range.unwrap_or_else(|| {
+            let at = self.lines.last().map_or(0, |l| l.end);
+            (at, at)
+        });
+        let text = text.unwrap_or(Rect::new(rect.x, rect.y, 0.0, 0.0));
+        if text.width > 0.0 && text.height > 0.0 {
+            if vertical {
+                let bottom = (rect.y + rect.height).max(text.y + text.height);
+                rect.y = rect.y.min(text.y);
+                rect.height = bottom - rect.y;
+            } else {
+                let right = (rect.x + rect.width).max(text.x + text.width);
+                rect.x = rect.x.min(text.x);
+                rect.width = right - rect.x;
+            }
+        }
+        let mut flags = 0;
+        if vertical {
+            flags |= LINE_VERTICAL;
+        }
+        if ends_paragraph {
+            flags |= LINE_ENDS_PARAGRAPH;
+        }
+        self.lines.push(LineBox {
+            rect,
+            text,
+            chapter: u32::try_from(self.chapter_index).unwrap_or(u32::MAX),
+            start,
+            end,
+            flags,
+        });
+    }
+
+    /// `from` より後に置いた物（項目・リンクの矩形・行）を、まとめてずらす。ページに並びを足したら、
+    /// ここと [`Page::append`] と `scale_translate` に足す。
+    pub(crate) fn shift_from(&mut self, from: PlacedFrom, dx: f32, dy: f32) {
+        for item in self.items.get_mut(from.items..).unwrap_or_default() {
+            item.translate(dx, dy);
+        }
+        for link in self.links.get_mut(from.links..).unwrap_or_default() {
+            link.rect.x += dx;
+            link.rect.y += dy;
+        }
+        for line in self.lines.get_mut(from.lines..).unwrap_or_default() {
+            line.translate(dx, dy);
+        }
+    }
+
+    /// 項目と行を置いた順に数え、合わせて `ceiling` に収まる（項目の数, 行の数）を返す。行は、
+    /// その字形が現れる所で数える。字の無い行は、次の字のある行と一緒に数える。
+    pub(crate) fn fitting(&self, ceiling: usize) -> (usize, usize) {
+        // 字形ごとに行を端から探すと字形の数 × 行の数になるので、字のある行を始まりの順に並べておく。
+        let mut by_start: Vec<(u32, u32)> = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.start < l.end)
+            .map(|(i, l)| (l.start, u32::try_from(i).unwrap_or(u32::MAX)))
+            .collect();
+        by_start.sort_unstable();
+        // 字形を置いた最初の行の番号。字の範囲がその字を含む行だけを、始まりの近いほうから見る。
+        let line_of = |g: &GlyphPlacement| {
+            let after = by_start.partition_point(|&(start, _)| start <= g.char_offset);
+            by_start[..after]
+                .iter()
+                .rev()
+                .map(|&(_, i)| i as usize)
+                .take_while(|&i| self.lines[i].end > g.char_offset)
+                .filter(|&i| self.lines[i].has_glyph(g))
+                .last()
+        };
+        let (mut items, mut lines) = (0, 0);
+        for item in &self.items {
+            let mut next = lines;
+            if let DisplayItem::Glyph(g) = item {
+                if !g.annotation
+                    && g.char_len > 0
+                    && !(lines > 0 && self.lines[lines - 1].has_glyph(g))
+                {
+                    if let Some(at) = line_of(g) {
+                        next = lines.max(at + 1);
+                    }
+                }
+            }
+            // 最初の項目は、行と合わせて上限を超えても残す。
+            if items > 0 && items + 1 + next > ceiling {
+                break;
+            }
+            items += 1;
+            lines = next;
+        }
+        if items == self.items.len() {
+            lines = self
+                .lines
+                .len()
+                .min(ceiling.saturating_sub(items).max(lines));
+        }
+        (items, lines)
+    }
+
+    /// 行の範囲をページの範囲に収める。字のある行は元から中にあるので、動くのは字の無い行だけ。
+    pub(crate) fn clamp_line_ranges(&mut self) {
+        let low = u32::try_from(self.char_start.get()).unwrap_or(u32::MAX);
+        let high = u32::try_from(self.char_end.get()).unwrap_or(u32::MAX);
+        for line in &mut self.lines {
+            line.start = line.start.clamp(low, high);
+            line.end = line.end.clamp(low, high);
+        }
+    }
+
+    /// `other` の項目・リンク・行を、後ろに足す。
+    pub(crate) fn append(&mut self, other: Page) {
+        self.items.extend(other.items);
+        self.links.extend(other.links);
+        self.lines.extend(other.lines);
     }
 
     /// Move every item, link rectangle and the
@@ -497,13 +1055,7 @@ impl Page {
     pub fn translate(&mut self, dx: f32, dy: f32) {
         self.content.x += dx;
         self.content.y += dy;
-        for item in &mut self.items {
-            item.translate(dx, dy);
-        }
-        for link in &mut self.links {
-            link.rect.x += dx;
-            link.rect.y += dy;
-        }
+        self.shift_from(PlacedFrom::default(), dx, dy);
     }
 
     /// Uniformly scale every item and link rectangle about the
@@ -528,6 +1080,9 @@ impl Page {
                     shadow.spread *= scale;
                 }
             }
+        }
+        for line in &mut self.lines {
+            line.scale_translate(scale, dx, dy);
         }
         for item in &mut self.items {
             match item {
@@ -599,7 +1154,8 @@ impl Page {
     /// selection: the glyph cell containing the point (or the nearest cell
     /// when the point falls in a gap), resolved to the offset before or after
     /// that glyph by which half of the cell along the flow axis the point is
-    /// in. `None` on pages with no base text.
+    /// in. In text that runs right to left, the right half is before the
+    /// glyph. `None` on pages with no base text.
     ///
     /// On a ruby reading or an emphasis mark, the position is one in the text
     /// that it belongs to.
@@ -617,26 +1173,26 @@ impl Page {
             _ => None,
         }
         .filter(|&r| self.shown_glyphs().any(|g| in_range(g, r.start(), r.end())));
-        // 同じ距離なら、上に描いた字を選ぶ。
-        let mut best: Option<(&GlyphPlacement, f32, i32)> = None;
-        // Marks have an empty cell; their base glyph carries the same chars.
-        for g in self.shown_glyphs().filter(|g| {
-            g.cell_w > 0.0
-                && g.cell_h > 0.0
-                && within.is_none_or(|r| in_range(g, r.start(), r.end()))
-        }) {
-            let drawn = transformed_bounds(g.cell(), g.effects().transform);
-            let dx = (drawn.x - x).max(x - (drawn.x + drawn.width)).max(0.0);
-            let dy = (drawn.y - y).max(y - (drawn.y + drawn.height)).max(0.0);
-            let dist = dx * dx + dy * dy;
-            let layer = paint_layer(g.z_index);
-            // 重なる箱どうしでは、後に組んだ字が上になる。
-            let above = |k: i32| layer > k || (dist == 0.0 && paints_over(layer, k));
-            if best.is_none_or(|(_, d, k)| dist < d || (dist == d && above(k))) {
-                best = Some((g, dist, layer));
-            }
-        }
-        let (g, ..) = best?;
+        let shown = self
+            .shown_glyphs()
+            .filter(|g| within.is_none_or(|r| in_range(g, r.start(), r.end())));
+        let glyph = nearest_glyph(shown, x, y)?;
+        let offset = self.offset_beside(glyph, self.line_holding(glyph), x, y);
+        Some(BookPosition::new(
+            self.chapter_index,
+            CharOffset::new(offset),
+        ))
+    }
+
+    /// 点（`x`, `y`）が指す、`glyph` の前か後ろの位置。`line` は字形の行。
+    fn offset_beside(
+        &self,
+        glyph: &GlyphPlacement,
+        line: Option<&LineBox>,
+        x: f32,
+        y: f32,
+    ) -> usize {
+        let g = glyph;
         // Which half of the cell: undo the glyph's transform and look at the
         // point in the cell as it was laid out.
         let (x, y) = match g.effects().transform {
@@ -655,20 +1211,21 @@ impl Page {
                 }
             },
         };
-        let after = if self.vertical {
+        let far_side = if self.vertical_line(line) {
             y > g.y + g.cell_h / 2.0
         } else {
             x > g.x + g.cell_w / 2.0
         };
-        let offset = if after {
+        if far_side != self.right_to_left(g, line) {
             g.char_offset as usize + g.char_len as usize
         } else {
             g.char_offset as usize
-        };
-        Some(BookPosition::new(
-            self.chapter_index,
-            CharOffset::new(offset),
-        ))
+        }
+    }
+
+    /// `glyph` を置いた行。
+    fn line_holding(&self, glyph: &GlyphPlacement) -> Option<&LineBox> {
+        self.lines.iter().rfind(|l| l.has_glyph(glyph))
     }
 
     /// The text of the glyph under a point, for a long press on a word or a
@@ -964,6 +1521,30 @@ impl Page {
 /// 組んでいる間の `z_index` は、位置指定の箱の項目に、この値を足して印を付ける。CSS の
 /// `z-index` は 10 万で切るので、印の無い値とは重ならない。
 const POSITIONED: i32 = 1 << 30;
+
+/// 点にいちばん近いマスの字形。
+fn nearest_glyph<'a>(
+    glyphs: impl Iterator<Item = &'a GlyphPlacement>,
+    x: f32,
+    y: f32,
+) -> Option<&'a GlyphPlacement> {
+    // 同じ距離なら、上に描いた字を選ぶ。
+    let mut best: Option<(&GlyphPlacement, f32, i32)> = None;
+    // Marks have an empty cell; their base glyph carries the same chars.
+    for g in glyphs.filter(|g| g.cell_w > 0.0 && g.cell_h > 0.0) {
+        let drawn = transformed_bounds(g.cell(), g.effects().transform);
+        let dx = (drawn.x - x).max(x - (drawn.x + drawn.width)).max(0.0);
+        let dy = (drawn.y - y).max(y - (drawn.y + drawn.height)).max(0.0);
+        let dist = dx * dx + dy * dy;
+        let layer = paint_layer(g.z_index);
+        // 重なる箱どうしでは、後に組んだ字が上になる。
+        let above = |k: i32| layer > k || (dist == 0.0 && paints_over(layer, k));
+        if best.is_none_or(|(_, d, k)| dist < d || (dist == d && above(k))) {
+            best = Some((g, dist, layer));
+        }
+    }
+    best.map(|(g, ..)| g)
+}
 
 /// 描く順の鍵。小さいほど先に描く。同じ `z-index` では、位置指定の箱が後で、鍵は奇数になる。
 pub(crate) fn paint_layer(z_index: i32) -> i32 {
@@ -2852,6 +3433,121 @@ impl DisplayItem {
 
 #[cfg(test)]
 mod tests {
+    const SERIF: &[u8] = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
+
+    fn test_engine() -> crate::Engine {
+        let mut engine = crate::Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .build();
+        engine.load_user_font_bytes(SERIF).unwrap();
+        engine
+    }
+
+    /// 返すページは、行の配列に余りを持たない。
+    #[test]
+    fn the_lines_of_a_returned_page_take_no_spare_room() {
+        let engine = test_engine();
+        let html = "<p>あい</p>".repeat(40);
+        let book = crate::Book::from_html(&html, "c").unwrap();
+        let mut session = engine.session(book).unwrap();
+        let settings = crate::LayoutSettings::default();
+        let mut pages = session.layout(&settings).unwrap().pages;
+        pages.push(
+            session
+                .layout_chapter_scroll(0, &settings, crate::ScrollMode::Flow)
+                .unwrap()
+                .page,
+        );
+        for page in &pages {
+            assert_eq!(page.lines.capacity(), page.lines.len());
+        }
+    }
+
+    /// 固定レイアウトの見開きは章の違う行が混ざり、範囲が空なのでキャレットは無い。
+    #[test]
+    fn a_spread_keeps_the_chapter_of_each_line_and_has_no_caret() {
+        let mut book = crate::Book::default();
+        for i in 0..2 {
+            let chapter = crate::Chapter {
+                href: format!("c{i}.xhtml"),
+                xhtml: "<html><body><p>あい</p></body></html>".to_string(),
+                linear: true,
+                ..Default::default()
+            };
+            book.chapters.push(chapter);
+            book.fixed_layout_pages.push(crate::book::FixedLayoutPage {
+                spine_index: i,
+                chapter_index: Some(i),
+                href: format!("c{i}.xhtml"),
+                idref: None,
+                linear: true,
+                width: Some(600),
+                height: Some(800),
+                image: None,
+                page_spread: None,
+            });
+        }
+        let spread = crate::fixed_layout::FixedSpread {
+            placements: (0..2)
+                .map(|page_index| crate::fixed_layout::FixedPagePlacement {
+                    page_index,
+                    x: 600.0 * page_index as f32,
+                    y: 0.0,
+                    width: 600.0,
+                    height: 800.0,
+                    scale: 1.0,
+                })
+                .collect(),
+        };
+        let page = test_engine()
+            .session(book)
+            .unwrap()
+            .fixed_layout_spread_page_typeset(
+                &spread,
+                1200.0,
+                800.0,
+                &crate::LayoutSettings::default(),
+            )
+            .unwrap()
+            .page;
+        let chapters: Vec<usize> = page
+            .lines()
+            .iter()
+            .map(|l| l.range().chapter_index())
+            .collect();
+        assert_eq!(chapters, [0, 1]);
+        for chapter in 0..2 {
+            for offset in 0..3 {
+                let at = BookPosition::new(chapter, CharOffset::new(offset));
+                assert_eq!(page.caret_rect(at), None, "{chapter} {offset}");
+            }
+        }
+    }
+
+    /// 1 つの式を折ると、続く行の範囲が重なる。重なる位置は先の行にする。
+    #[test]
+    fn a_position_on_two_lines_belongs_to_the_first() {
+        let line = |y: f32, start: u32, end: u32| LineBox {
+            rect: Rect::new(0.0, y, 100.0, 10.0),
+            text: Rect::new(0.0, y, 100.0, 10.0),
+            chapter: 0,
+            start,
+            end,
+            flags: 0,
+        };
+        let mut page = Page::new(100.0, 100.0);
+        page.lines = vec![line(0.0, 0, 8), line(10.0, 4, 12)];
+        let of = |offset| {
+            page.line_of(BookPosition::new(0, CharOffset::new(offset)))
+                .map(|l| l.rect().y)
+        };
+        assert_eq!(of(3), Some(0.0));
+        assert_eq!(of(4), Some(0.0));
+        assert_eq!(of(7), Some(0.0));
+        assert_eq!(of(8), Some(10.0));
+    }
+
     use super::*;
 
     /// `polygon()` は CSS の既定の nonzero で塗り、`evenodd` の指定があれば従う。
