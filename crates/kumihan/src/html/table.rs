@@ -149,6 +149,23 @@ impl ElemTable {
         &self.rows[id.index()].elem
     }
 
+    /// 要素そのものの書き方で本文が隠れうる行があるか（`hidden` 属性、`template`、
+    /// `style` 属性の `display`・`visibility`）。
+    pub(crate) fn may_hide(&self) -> bool {
+        self.rows.iter().any(|row| {
+            let elem = &row.elem;
+            elem.tag == "template"
+                || elem.tag == "rp"
+                || elem.attrs().iter().any(|(name, _)| *name == "hidden")
+                || elem.style().is_some_and(|style| {
+                    let style = style.to_ascii_lowercase();
+                    ["display", "visibility", "content", "\\"]
+                        .iter()
+                        .any(|word| style.contains(word))
+                })
+        })
+    }
+
     /// 行 `leaf` までの鎖。
     pub(crate) fn chain(&self, leaf: ElemId) -> ElemChain<'_> {
         ElemChain { table: self, leaf }

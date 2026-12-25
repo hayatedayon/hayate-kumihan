@@ -46,6 +46,8 @@
 
 mod words;
 
+use std::sync::Arc;
+
 use unicode_normalization::char::canonical_combining_class;
 use unicode_normalization::{is_nfc_quick, IsNormalized, UnicodeNormalization};
 
@@ -72,6 +74,28 @@ pub struct SearchHit {
     /// query may have matched a full-size one in the reading. Always false
     /// unless [`SearchOptions::readings`] is on.
     pub in_reading: bool,
+    /// Whether a layout shows the hit. Only
+    /// [`BookSession::search`](crate::BookSession::search) and
+    /// [`BookSession::search_each`](crate::BookSession::search_each) look at
+    /// the styles; the book-only functions give
+    /// [`HitVisibility::NotChecked`].
+    pub visibility: HitVisibility,
+}
+
+/// Whether a layout shows a search hit; see [`SearchHit::visibility`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum HitVisibility {
+    /// The styles were not looked at.
+    #[default]
+    NotChecked,
+    /// At least one character of the hit is shown. A hit found through a ruby
+    /// reading is judged by its base.
+    Visible,
+    /// The whole hit is text that is not shown (`display: none`, the `hidden`
+    /// attribute, `visibility: hidden` or `content` in place of the element's
+    /// own text).
+    Hidden,
 }
 
 /// What to search for and how; see the fields. [`Default::default()`] is a case-sensitive plain-text search of the reading flow.
@@ -158,6 +182,12 @@ pub struct SearchOptions {
     /// is not tried; write `\b` in the pattern to have the engine look for
     /// boundaries itself.
     pub whole_words: bool,
+    /// Leave out the hits that would be [`HitVisibility::Hidden`]. Default
+    /// false. They do not count towards [`SearchOptions::max_hits`]. Only the
+    /// [`BookSession`](crate::BookSession) searches can do this; call those.
+    /// [`search_book`] and [`search_book_each`] give
+    /// [`SearchError::InvalidInput`] for it.
+    pub skip_hidden: bool,
 }
 
 impl Default for SearchOptions {
@@ -174,6 +204,7 @@ impl Default for SearchOptions {
             fold_kana: false,
             fold_diacritics: false,
             whole_words: false,
+            skip_hidden: false,
         }
     }
 }
@@ -186,6 +217,8 @@ pub enum SearchError {
     InvalidRegex(String),
     /// Query exceeds the length cap for its mode.
     QueryTooLong,
+    /// An option that this function cannot follow (the message says which).
+    InvalidInput(String),
 }
 
 impl std::fmt::Display for SearchError {
@@ -193,6 +226,7 @@ impl std::fmt::Display for SearchError {
         match self {
             SearchError::InvalidRegex(msg) => write!(f, "invalid regular expression: {msg}"),
             SearchError::QueryTooLong => write!(f, "search query too long"),
+            SearchError::InvalidInput(msg) => f.write_str(msg),
         }
     }
 }
@@ -823,7 +857,14 @@ fn make_hit(
         char_len: orig_end.saturating_sub(orig_start),
         snippet: plain[snip_lo..snip_hi].iter().collect(),
         in_reading,
+        visibility: HitVisibility::NotChecked,
     }
+}
+
+/// `[start, end)` の字が全部 `ranges` の中にあるか。`ranges` は前から順で、隣り合いはつないである。
+fn is_covered(ranges: &[TextRange], start: usize, end: usize) -> bool {
+    let after = ranges.partition_point(|range| range.start().get() <= start);
+    after > 0 && end <= ranges[after - 1].end().get()
 }
 
 /// All search hits as highlights in one colour, ready for
@@ -870,6 +911,23 @@ pub fn search_book_each(
     book: &Book,
     query: &str,
     options: &SearchOptions,
+    on_hit: &mut dyn FnMut(SearchHit) -> bool,
+) -> Result<usize, SearchError> {
+    if options.skip_hidden {
+        return Err(SearchError::InvalidInput(
+            "skip_hidden needs the styles: search with BookSession::search".to_string(),
+        ));
+    }
+    search_each_hidden(book, query, options, None, on_hit)
+}
+
+/// `search_book_each` と同じ。`hidden_of` があれば、当たりのある章の番号を渡し、返った範囲の字
+/// だけの当たりを隠れたものとする（`skip_hidden` なら渡さない）。無ければ調べない。
+pub(crate) fn search_each_hidden(
+    book: &Book,
+    query: &str,
+    options: &SearchOptions,
+    mut hidden_of: Option<&mut dyn FnMut(usize) -> Arc<Vec<TextRange>>>,
     on_hit: &mut dyn FnMut(SearchHit) -> bool,
 ) -> Result<usize, SearchError> {
     let query_chars = query.chars().count();
@@ -970,9 +1028,27 @@ pub fn search_book_each(
             ..*options
         };
         let q = &plain_query;
+        // 隠れた字の範囲は、当たりのある章だけで求める。
+        let mut ranges = None;
         let mut deliver = |start: usize, end: usize, in_reading: bool| {
+            let visibility = match hidden_of.as_mut() {
+                None => HitVisibility::NotChecked,
+                Some(hidden_of) => {
+                    let ranges: &Arc<Vec<TextRange>> = ranges.get_or_insert_with(|| hidden_of(ci));
+                    if is_covered(ranges, start, end) {
+                        HitVisibility::Hidden
+                    } else {
+                        HitVisibility::Visible
+                    }
+                }
+            };
+            if visibility == HitVisibility::Hidden && options.skip_hidden {
+                return true;
+            }
             delivered += 1;
-            on_hit(make_hit(ci, &plain, start, end, in_reading)) && delivered < cap
+            let mut hit = make_hit(ci, &plain, start, end, in_reading);
+            hit.visibility = visibility;
+            on_hit(hit) && delivered < cap
         };
 
         // The buffers of the search of the text itself are freed before the
@@ -1137,6 +1213,7 @@ mod tests {
             char_len: len,
             snippet: String::new(),
             in_reading: false,
+            visibility: HitVisibility::NotChecked,
         };
         let color = Color::rgba(255, 255, 0, 128);
         let highlights = search_highlights(&[hit(0, 3, 2), hit(2, 0, 4)], color);

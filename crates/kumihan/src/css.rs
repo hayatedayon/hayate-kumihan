@@ -2389,6 +2389,39 @@ impl StyleSheet {
         style
     }
 
+    /// 本か利用者の指定に、要素を見えなくできる宣言があるか。`false` なら、本文を隠すのは
+    /// 要素の属性だけ（[`ElemTable::may_hide`](crate::html::ElemTable)）。
+    pub(crate) fn may_hide(&self) -> bool {
+        let hides = |(property, value, _): &(String, String, bool)| {
+            let words: &[&str] = match property.as_str() {
+                "display" => &["none", "var(", "\\"],
+                "visibility" => &["hidden", "collapse", "var(", "\\"],
+                _ => return false,
+            };
+            let value = value.to_ascii_lowercase();
+            words.iter().any(|word| value.contains(word))
+        };
+        // `content` は、擬似要素でない要素に書いたときだけ、その中身の代わりになる。
+        let replaces = |&index: &usize| {
+            self.rules.get(index).is_some_and(|rule| {
+                rule.origin != Origin::Ua
+                    && rule.decls.iter().any(|(property, value, _)| {
+                        property == "content" && value != "normal" && value != "none"
+                    })
+            })
+        };
+        self.rules
+            .iter()
+            .any(|rule| rule.origin != Origin::Ua && rule.decls.iter().any(hides))
+            || (self.rules_by_id.values())
+                .chain(self.rules_by_class.values())
+                .chain(self.rules_by_tag.values())
+                .flatten()
+                .chain(&self.rules_universal)
+                .any(replaces)
+            || self.user.as_deref().is_some_and(StyleSheet::may_hide)
+    }
+
     /// `root` が根の要素（`html`）のとき、その字の大きさを `rem` にした文脈を返す。
     /// 根の要素の `font-size` は、設定の字の大きさ（`medium`）を親の大きさとして解く。
     /// `rem` で書いた根の `font-size` は、初めの値（設定の字の大きさ）に対して解く。

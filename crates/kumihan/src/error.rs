@@ -74,6 +74,7 @@ enum Detail {
     Io(std::io::Error),
     /// An `Unsupported` failure because the book is protected.
     Protected(crate::info::Protection, &'static str),
+    Search(crate::SearchError),
 }
 
 /// `Result` with [`Error`] as the default error type.
@@ -232,6 +233,7 @@ impl fmt::Display for Error {
                 write!(f, "password required: {what}")
             }
             Detail::Protected(_, what) => write!(f, "unsupported: {what}"),
+            Detail::Search(error) => error.fmt(f),
         }
     }
 }
@@ -240,7 +242,19 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match &self.detail {
             Detail::Io(error) => Some(error),
+            Detail::Search(error) => Some(error),
             _ => None,
+        }
+    }
+}
+
+/// [`ErrorKind::InvalidInput`], with the [`SearchError`](crate::SearchError) as
+/// the [`source`](std::error::Error::source).
+impl From<crate::SearchError> for Error {
+    fn from(error: crate::SearchError) -> Self {
+        Self {
+            kind: ErrorKind::InvalidInput,
+            detail: Detail::Search(error),
         }
     }
 }

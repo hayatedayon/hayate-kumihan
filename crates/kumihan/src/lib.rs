@@ -499,7 +499,7 @@ pub fn open_reader<R: std::io::Read + std::io::Seek + Send + 'static>(
 }
 pub use control::{CancelToken, LayoutControl, Progress};
 pub use location::{BookPosition, BookRange, ChapterRange, CharOffset, TextRange, Utf16Offset};
-pub use search::{SearchHit, SearchOptions};
+pub use search::{HitVisibility, SearchHit, SearchOptions};
 pub use session::{BookSession, Layout, PageLayout};
 pub use stats::EngineStats;
 /// fuzz の的の入口。fuzz のビルドのほかには無い。

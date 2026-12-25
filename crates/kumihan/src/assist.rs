@@ -618,6 +618,7 @@ mod tests {
             char_len: len,
             snippet: String::new(),
             in_reading: false,
+            visibility: crate::HitVisibility::NotChecked,
         };
         let plain = (String::new(), "いう".to_string(), "えお".to_string());
         let found = hit_context(&book, &hit(1, 2), 2).unwrap();
