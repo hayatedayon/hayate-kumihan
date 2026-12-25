@@ -26,6 +26,11 @@ pub(super) const MAX_CHAPTER_DOTS: usize = 200_000;
 
 pub(super) struct Shaper<'a> {
     pub(super) fs: &'a mut FontSystem,
+    /// 組んでいる段落の本文の字（位置の順）。縦組みで欧文の中の省略記号とダッシュを見分けるのに
+    /// 使い、ほかのときは空。
+    pub(super) block_chars: Vec<(u32, char)>,
+    /// 整形する文字列の字の番号から本文の位置への直し方。番号が本文の位置と同じときは `None`。
+    pub(super) plain: Option<super::PlainPositions>,
     /// 面ごとの `vert` の置き換えの覚え。
     vertical_forms: HashMap<fontdb::ID, Rc<VerticalForms>>,
     /// 字の引き直しで、区間の中の 1 まとまりを整形している間は真。
@@ -144,6 +149,8 @@ impl<'a> Shaper<'a> {
             .any(|face| !crate::fonts::is_book_face(face));
         Self {
             fs,
+            block_chars: Vec::new(),
+            plain: None,
             vertical_forms: HashMap::new(),
             nested: false,
             nested_shifts: HashMap::new(),

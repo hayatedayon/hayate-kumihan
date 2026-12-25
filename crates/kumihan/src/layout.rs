@@ -1599,10 +1599,38 @@ fn push_vertical_text(
     let mut run_offset = base_offset;
     let mut consumed = 0usize;
     let mut chars = text.chars().peekable();
+    // 前後の字は、段落の字があればそこから（書式の区切りをまたいで見る）、無ければ渡された本文から。
+    let mut own: Vec<(u32, char)> = Vec::new();
+    // 生成した内容（`::before` など）は本文の字でないので、渡された本文の中だけを見る。小型大文字と
+    // `text-transform` で字が変わるので、段落の字との照合は位置だけで行う。
+    let in_block = !style.annotation
+        && u32::try_from(base_offset).is_ok_and(|from| {
+            let from = shaper.plain.as_ref().map_or(from, |p| p.get(from));
+            shaper
+                .block_chars
+                .binary_search_by_key(&from, |&(offset, _)| offset)
+                .is_ok()
+        });
+    if !in_block && has_mark_to_place(text) {
+        positioned_chars(text.chars(), base_offset, &mut own);
+    }
     let flush =
         |shaper: &mut Shaper, run: &mut String, run_offset: usize, items: &mut Vec<Item>| {
             if !run.is_empty() {
                 let mut glyphs = shaper.shape(run, size, true, style, run_offset);
+                if has_mark_to_place(run) {
+                    let block = std::mem::take(&mut shaper.block_chars);
+                    // 段落の字は本文の位置で、渡された本文の字は組む文字列の番号で並ぶ。
+                    let plain = shaper.plain.take();
+                    let (around, map) = if in_block {
+                        (&block, plain.as_ref())
+                    } else {
+                        (&own, None)
+                    };
+                    turn_latin_marks(shaper, &mut glyphs, around, map, size, style);
+                    shaper.plain = plain;
+                    shaper.block_chars = block;
+                }
                 word_joins::mark_spaced_words(&mut glyphs, run, run_offset);
                 for g in glyphs {
                     match g.ch {
@@ -1656,6 +1684,127 @@ fn push_vertical_text(
     if style.keep_all {
         join_letter_units(items, from);
     }
+}
+
+/// 欧文の中の省略記号を、欧文の字として横倒しにする。和文の字体は `…` の縦用の字形を持つので、
+/// そのままでは立って 1 字分を取り、前の語との間が空く。欧文の字を前に付けて横に組んだ字形を回すと、
+/// 欧文の語に続く「…」と同じ位置に点が来る（書式の区切りの後で、記号だけの区間でも同じ）。欧文の
+/// 中のダッシュは、回したまま基線でそろえる。`around` は前後の字を見る本文の字（位置の順）。
+fn turn_latin_marks(
+    shaper: &mut Shaper,
+    glyphs: &mut [Glyph],
+    around: &[(u32, char)],
+    map: Option<&PlainPositions>,
+    size: f32,
+    style: &RunStyle,
+) {
+    // 同じ記号は 1 度だけ整形する。
+    let mut latin_forms: Vec<(char, Option<Glyph>)> = Vec::new();
+    for g in glyphs.iter_mut() {
+        if !is_leader_dots(g.ch) && !shaper::is_dash(g.ch) {
+            continue;
+        }
+        let position = map.map_or(g.char_offset, |p| p.get(g.char_offset));
+        let Ok(at) = around.binary_search_by_key(&position, |&(offset, _)| offset) else {
+            continue;
+        };
+        if !is_latin_mark(around, at) {
+            continue;
+        }
+        g.flags.set_centred_across(false);
+        if !is_leader_dots(g.ch) {
+            continue;
+        }
+        let known = latin_forms.iter().position(|(c, _)| *c == g.ch);
+        let known = known.unwrap_or_else(|| {
+            let after_latin = String::from_iter(['a', g.ch]);
+            let found = shaper
+                .shape_again(&after_latin, size, false, style, 0)
+                .into_iter()
+                .find(|h| h.ch == g.ch && h.glyph_id != 0);
+            latin_forms.push((g.ch, found));
+            latin_forms.len() - 1
+        });
+        if let Some(h) = &latin_forms[known].1 {
+            g.font_id = h.font_id;
+            g.glyph_id = h.glyph_id;
+            g.flags = h.flags;
+            g.weight = h.weight;
+            g.advance = h.advance;
+            g.offset = h.offset;
+            g.turned = true;
+        }
+    }
+}
+
+/// 点を並べる記号（`‥…⋯`）。
+fn is_leader_dots(c: char) -> bool {
+    matches!(c, '\u{2025}' | '\u{2026}' | '\u{22ef}')
+}
+
+/// `at` の省略記号かダッシュが欧文の中にあるか。和文は `……`・`——` と 2 つ重ねるので、重ねたものは
+/// 和文。1 つのものは、前後の最も近い字か和文の約物で決める。`…` は前が欧文なら欧文（前が無いときは
+/// 後で決める）。ダッシュは、どちらも欧文の字（一方が無いのは可）なら欧文。数字・空白・欧文の記号は、
+/// 和文にも欧文にも現れるので、読み飛ばす。
+fn is_latin_mark(chars: &[(u32, char)], at: usize) -> bool {
+    let mark = chars[at].1;
+    let doubled = |i: Option<usize>| i.and_then(|i| chars.get(i)).is_some_and(|c| c.1 == mark);
+    if doubled(at.checked_sub(1)) || doubled(at.checked_add(1)) {
+        return false;
+    }
+    // 横倒しの数字（3 桁以上）にはさまれたダッシュ（`1990–2000`）は、数字と同じ基線にそろえる。
+    let sideways_number = |digits: usize| digits >= 3;
+    let digit = |c: &&(u32, char)| c.1.is_ascii_digit();
+    if shaper::is_dash(mark)
+        && sideways_number(chars[..at].iter().rev().take(3).take_while(digit).count())
+        && sideways_number(chars[at + 1..].iter().take(3).take_while(digit).count())
+    {
+        return true;
+    }
+    let latin = |&(_, c): &(u32, char)| {
+        #[cfg(test)]
+        shaper::VERTICAL_MARK_WORK.with(|w| w.set(w.get() + 1));
+        if c.is_alphabetic() {
+            Some(rotate_in_vertical(c))
+        } else if matches!(c, '\u{3001}'..='\u{303f}' | '\u{ff01}'..='\u{ff65}') {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    // 長い並びで記号のたびに読み直さないよう、調べる数を限る。
+    const REACH: usize = 32;
+    let before = chars[..at].iter().rev().take(REACH).find_map(latin);
+    let after = chars[at + 1..].iter().take(REACH).find_map(latin);
+    // 1 つの `‥…⋯` は、前が欧文なら、後が和文でも前の語に続ける。ダッシュは、前後の両方を見る。
+    if is_leader_dots(mark) {
+        return before == Some(true) || (before.is_none() && after == Some(true));
+    }
+    matches!(
+        (before, after),
+        (Some(true), Some(true) | None) | (None, Some(true))
+    )
+}
+
+/// 前後の字を見て向きを決める記号を含むか。
+fn has_mark_to_place(text: &str) -> bool {
+    text.chars()
+        .any(|c| is_leader_dots(c) || shaper::is_dash(c))
+}
+
+/// 本文の字を、位置の順の (位置, 字) にする。
+fn positioned_chars(
+    chars: impl Iterator<Item = char>,
+    base_offset: usize,
+    into: &mut Vec<(u32, char)>,
+) {
+    let from = u32::try_from(base_offset).unwrap_or(u32::MAX);
+    let start = into.len();
+    into.extend((from..).zip(chars));
+    #[cfg(test)]
+    shaper::VERTICAL_MARK_WORK.with(|w| w.set(w.get() + into.len() - start));
+    #[cfg(not(test))]
+    let _ = start;
 }
 
 /// 本文以外のインラインの後に引き継ぐ、空白の処理の状態。
@@ -1763,13 +1912,36 @@ fn transformed_char_counts<'a>(
     })
 }
 
-/// `items` の本文の字の位置を、組んだ文字列の番号（`base` からの数え）から、本文の位置へ直す。
-/// `flags` は組んだ文字列の各字の出どころ。増えた字だけを描く字形は、まとまりの 2 つ目と同じく扱う。
-fn to_plain_positions(items: &mut [Item], base: usize, flags: &[CharSource]) {
-    if flags.iter().all(|&f| f == CharSource::Plain) {
-        return;
+/// 組む文字列の字の番号（`base` からの数え）から本文の位置への直し方。整形した直後の字形の位置は、
+/// 改行やタブ、足した空白の分だけ本文の位置とずれるので、段落の字を引く前に直す。
+struct PlainPositions {
+    base: u32,
+    /// `before[i]` は、`i` 字目より前にある本文の字の数。
+    before: Vec<u32>,
+}
+
+impl PlainPositions {
+    fn new(base: usize, flags: &[CharSource]) -> Self {
+        Self {
+            base: u32::try_from(base).unwrap_or(u32::MAX),
+            before: plain_counts(flags),
+        }
     }
-    // `before[i]` は、`i` 字目より前にある本文の字の数。
+
+    fn get(&self, offset: u32) -> u32 {
+        match offset.checked_sub(self.base) {
+            Some(index) => {
+                let index = (index as usize).min(self.before.len().saturating_sub(1));
+                self.base
+                    .saturating_add(self.before.get(index).copied().unwrap_or(0))
+            }
+            None => offset,
+        }
+    }
+}
+
+/// 組む文字列の各字の前にある本文の字の数（末尾の後ろも含む）。
+fn plain_counts(flags: &[CharSource]) -> Vec<u32> {
     let mut before = Vec::with_capacity(flags.len() + 1);
     let mut count = 0u32;
     before.push(count);
@@ -1777,6 +1949,16 @@ fn to_plain_positions(items: &mut [Item], base: usize, flags: &[CharSource]) {
         count += u32::from(flag == CharSource::Plain);
         before.push(count);
     }
+    before
+}
+
+/// `items` の本文の字の位置を、組んだ文字列の番号（`base` からの数え）から、本文の位置へ直す。
+/// `flags` は組んだ文字列の各字の出どころ。増えた字だけを描く字形は、まとまりの 2 つ目と同じく扱う。
+fn to_plain_positions(items: &mut [Item], base: usize, flags: &[CharSource]) {
+    if flags.iter().all(|&f| f == CharSource::Plain) {
+        return;
+    }
+    let before = plain_counts(flags);
     let base = u32::try_from(base).unwrap_or(u32::MAX);
     for item in items {
         item.for_each_positioned_glyph_mut(|g| {
@@ -6144,6 +6326,8 @@ fn chapter_segments(
             }
         };
 
+        // 前の段落の字を、この段落の生成した内容の前後の字にしない。
+        shaper.block_chars.clear();
         // ::before generated content.
         if has_before {
             if let Some(before) =
@@ -6232,6 +6416,29 @@ fn chapter_segments(
             Inline::Ruby { .. } | Inline::Math { .. } => true,
             _ => false,
         });
+        // 欧文の中の省略記号とダッシュは、書式の区切りをまたいで前後の字を見る。
+        let marks = vertical
+            && block.inlines.iter().any(|i| match i {
+                Inline::Text { text, .. } => has_mark_to_place(text),
+                _ => false,
+            });
+        if marks {
+            for inline in &block.inlines {
+                if let Inline::Text {
+                    text, char_offset, ..
+                }
+                | Inline::Ruby {
+                    base: text,
+                    char_offset,
+                    ..
+                } = inline
+                {
+                    // 本文の位置は改行とタブを数えない。
+                    let chars = text.chars().filter(|&c| !is_dropped_from_plain(c));
+                    positioned_chars(chars, *char_offset, &mut shaper.block_chars);
+                }
+            }
+        }
         for (inline_index, (inline, range)) in block.inline_ranges().enumerate() {
             ws_carry_update(&mut ws_carry, inline);
             if content_replacement.is_some() {
@@ -6481,6 +6688,25 @@ fn chapter_segments(
                         let char_offset = &(*char_offset + ws_run.offset);
                         let items_before = items.len();
                         let t = apply_text_transform(&raw, &style);
+                        // 組む文字列の番号が本文の位置とずれるときの、各字の出どころ。
+                        let changes_length = style.small_caps
+                            || style.text_transform != crate::css::TextTransform::None;
+                        let flags = (changes_length
+                            || !ws_run.no_pos.as_slice().is_empty()
+                            || raw.contains(is_dropped_from_plain))
+                        .then(|| {
+                            let flags = plain_flags(&raw, ws_run.no_pos.as_slice());
+                            if changes_length {
+                                expand_flags(&flags, transformed_char_counts(&raw, &style))
+                            } else {
+                                flags
+                            }
+                        });
+                        if marks {
+                            shaper.plain = flags
+                                .as_ref()
+                                .map(|flags| PlainPositions::new(*char_offset, flags));
+                        }
                         // 小型大文字を大文字で組んだか（割注などの先に決まる組み方は、そのまま組む）。
                         let mut upper_cased = false;
                         #[allow(clippy::unnecessary_unwrap)]
@@ -6575,6 +6801,12 @@ fn chapter_segments(
                             }
                         } else if style.small_caps {
                             upper_cased = true;
+                            // 大文字にすると字が増えることがあるので、この道では直し方も広げる。
+                            if let (true, Some(flags)) = (marks, flags.as_ref()) {
+                                let counts = t.chars().map(|c| c.to_uppercase().count());
+                                let flags = expand_flags(flags, counts);
+                                shaper.plain = Some(PlainPositions::new(*char_offset, &flags));
+                            }
                             // Small capitals: originally-lowercase
                             // letters become capitals at 80% size
                             // (all-small-caps also shrinks capitals).
@@ -6646,16 +6878,8 @@ fn chapter_segments(
                             );
                         }
                         // 組んだ文字列の番号で付いた位置を、本文の位置へ直す。
-                        let changes_length = style.small_caps
-                            || style.text_transform != crate::css::TextTransform::None;
-                        if changes_length
-                            || !ws_run.no_pos.as_slice().is_empty()
-                            || raw.contains(is_dropped_from_plain)
-                        {
-                            let mut flags = plain_flags(&raw, ws_run.no_pos.as_slice());
-                            if changes_length {
-                                flags = expand_flags(&flags, transformed_char_counts(&raw, &style));
-                            }
+                        shaper.plain = None;
+                        if let Some(mut flags) = flags {
                             if upper_cased {
                                 flags = expand_flags(
                                     &flags,
@@ -14686,6 +14910,74 @@ mod glyph_tests {
         }
     }
 
+    /// 和文の `……`・`——` は列の中央に、欧文の中の 1 つの `…`・`—` は基線にそろえる。
+    #[test]
+    fn marks_in_latin_text_keep_the_baseline() {
+        for text in ["あ\u{2026}\u{2026}あ", "あ\u{2014}\u{2014}あ"] {
+            let got = vertical_marks(text);
+            assert!(got.iter().any(|g| g.1 && g.2), "{text}: {got:?}");
+        }
+        let serif = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
+        for text in ["then\u{2026} it", "well\u{2014}known"] {
+            // 明朝の試験の字体はダッシュを持たないので、ダッシュの試験の字体を代わりにする。
+            let mut fs =
+                FontSystem::new_with_locale_and_db("en-US".to_string(), fontdb::Database::new());
+            fs.db_mut().load_font_data(serif.to_vec());
+            fs.db_mut().load_font_data(DASH.to_vec());
+            let mut shaper = Shaper::new(&mut fs);
+            let computed = ComputedStyle {
+                font_family: Some("HayateTestSerif".to_string()),
+                ..ComputedStyle::default()
+            };
+            let style = RunStyle::from_computed(&computed, &LayoutSettings::default(), &[]);
+            let mut items = Vec::new();
+            push_vertical_text(&mut shaper, text, 40.0, &style, 10, &mut items);
+            let mark = items.iter().find_map(|item| match item {
+                Item::Glyph(g) if g.ch == '\u{2026}' || g.ch == '\u{2014}' => Some(g),
+                _ => None,
+            });
+            let mark = mark.expect("the mark");
+            assert!(mark.turned && !mark.flags.centred_across(), "{text}");
+        }
+    }
+
+    /// `<em>then</em>… it` の `…` は、区切りの前の欧文の字を見て、欧文の字と同じく横倒しにする。
+    #[test]
+    fn an_ellipsis_after_an_emphasis_looks_across_the_boundary() {
+        let engine = {
+            let mut engine = crate::Engine::builder().system_fonts(false).build();
+            engine
+                .load_user_font_bytes(include_bytes!("../tests/fonts/HayateTestSerif.ttf"))
+                .unwrap();
+            engine
+        };
+        let book = crate::book::Book {
+            chapters: vec![crate::book::Chapter {
+                href: "c.xhtml".into(),
+                xhtml: "<html><body><p><em>then</em>\u{2026} it</p></body></html>".into(),
+                linear: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let settings = LayoutSettings {
+            writing_mode: Some(crate::WritingMode::Vertical),
+            font_family: "HayateTestSerif".into(),
+            ..LayoutSettings::default()
+        };
+        let layout = engine.session(book).unwrap().layout(&settings).unwrap();
+        let turned: Vec<bool> = layout
+            .pages
+            .iter()
+            .flat_map(|page| &page.items)
+            .filter_map(|item| match item {
+                DisplayItem::Glyph(g) if g.source_char() == '\u{2026}' => Some(g.rotate_cw()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(turned, [true]);
+    }
+
     /// `upright` では、送りが 1 字分しか無い縦の合字を 1 字ずつにして、前後と重ねない。
     #[test]
     fn upright_dashes_do_not_overlap() {
@@ -14694,6 +14986,25 @@ mod glyph_tests {
             let advance: f32 = got.iter().map(|g| g.2).sum();
             assert!(advance > 1.6, "{text}: {got:?}");
             assert!(got.iter().all(|g| !g.1), "{text}: {got:?}");
+        }
+    }
+
+    /// ダッシュや省略記号の多い長い段落でも、調べる字の数は長さに比例する。
+    #[test]
+    fn the_work_to_place_vertical_marks_grows_with_the_length() {
+        for unit in ["\u{2014}\u{2014}あ", "a\u{2026} "] {
+            let work = |times: usize| {
+                shaper::VERTICAL_MARK_WORK.with(|w| w.set(0));
+                vertical_items(
+                    DASH,
+                    "HayateTestDash",
+                    &unit.repeat(times),
+                    TextOrientation::Mixed,
+                );
+                shaper::VERTICAL_MARK_WORK.with(std::cell::Cell::get)
+            };
+            let (short, long) = (work(200), work(800));
+            assert!(short > 0 && long <= short * 5, "{unit}: {short} {long}");
         }
     }
 
@@ -14730,6 +15041,38 @@ mod glyph_tests {
         }
     }
 
+    /// 2 つ続く `—` は間で折り返さない。1 つの `—` の前は折り返せる。
+    #[test]
+    fn a_pair_of_em_dashes_is_not_broken() {
+        assert_eq!(
+            lines_of("あい\u{2014}\u{2014}う", 3),
+            ["あい", "\u{2014}\u{2014}う"]
+        );
+        assert_eq!(lines_of("あい\u{2014}う", 2), ["あい", "\u{2014}う"]);
+    }
+
+    /// 横倒しの数字にはさまれたダッシュは、数字と同じ基線にそろえる。縦中横の数字の間は中央。
+    #[test]
+    fn a_dash_between_sideways_numbers_keeps_the_baseline() {
+        let centred = |text: &str| -> Vec<bool> {
+            vertical_marks(text)
+                .iter()
+                .filter(|g| g.0 == '\u{2014}')
+                .map(|g| g.2)
+                .collect()
+        };
+        assert_eq!(centred("1990\u{2014}2000"), [false]);
+        assert_eq!(centred("12\u{2014}34"), [true]);
+    }
+
+    /// 追い出しで戻る数には上限がある。禁則の字が長く続いても、行は極端に短くならない。
+    #[test]
+    fn push_out_does_not_empty_a_long_line() {
+        let text = format!("あいうえ{}", "」".repeat(30));
+        let lines = lines_of(&text, 20);
+        assert!(lines[0].chars().count() >= 18, "{lines:?}");
+    }
+
     /// 縦用の字形を持たないリーダーは回し、持つ字体（試験用の明朝）では立てる。
     #[test]
     fn vertical_leaders_turn_only_without_a_vertical_form() {
@@ -14742,24 +15085,6 @@ mod glyph_tests {
     }
 
     /// `text` を全角 `cells` 字分の行に分けた、行ごとの字。横組みと縦組みで同じ結果であることも見る。
-    /// 2 つ続く `—` は間で折り返さない。1 つの `—` の前は折り返せる。
-    #[test]
-    fn a_pair_of_em_dashes_is_not_broken() {
-        assert_eq!(
-            lines_of("あい\u{2014}\u{2014}う", 3),
-            ["あい", "\u{2014}\u{2014}う"]
-        );
-        assert_eq!(lines_of("あい\u{2014}う", 2), ["あい", "\u{2014}う"]);
-    }
-
-    /// 追い出しで戻る数には上限がある。禁則の字が長く続いても、行は極端に短くならない。
-    #[test]
-    fn push_out_does_not_empty_a_long_line() {
-        let text = format!("あいうえ{}", "」".repeat(30));
-        let lines = lines_of(&text, 20);
-        assert!(lines[0].chars().count() >= 18, "{lines:?}");
-    }
-
     fn lines_of(text: &str, cells: usize) -> Vec<String> {
         let serif = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
         let mut fs =
@@ -14811,6 +15136,41 @@ mod glyph_tests {
         let lines = lines_of("あい、」」う", 2);
         assert_eq!(lines.concat(), "あい、」」う");
         assert!(lines.iter().all(|l| l.chars().count() <= 3), "{lines:?}");
+    }
+
+    /// 欧文の中の `…` は横倒し、和文の `……` と和文の中の `…` は立てる。
+    #[test]
+    fn a_single_ellipsis_in_latin_text_is_turned() {
+        let serif = include_bytes!("../tests/fonts/HayateTestSerif.ttf");
+        let turned = |text: &str| -> Vec<bool> {
+            vertical_items(serif, "HayateTestSerif", text, TextOrientation::Mixed)
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Glyph(g) if g.ch == '\u{2026}' => Some(g.rotated_in_vertical()),
+                    _ => None,
+                })
+                .collect()
+        };
+        for text in [
+            "then\u{2026} it",
+            "\u{2026}and",
+            "the end\u{2026}",
+            "A \u{2026} B",
+            "door\u{2026}と",
+            "OK\u{2026}。",
+            "OK\u{2026}」と",
+        ] {
+            assert_eq!(turned(text), [true], "{text}");
+        }
+        for text in [
+            "あ\u{2026}い",
+            "「\u{2026}OK」",
+            "残り3\u{2026}",
+            "そして\u{2026}then",
+        ] {
+            assert_eq!(turned(text), [false], "{text}");
+        }
+        assert_eq!(turned("OK\u{2026}\u{2026}"), [false, false]);
     }
 
     /// `‘’` は縦用の字形が無いので、字体に関わらず回す。

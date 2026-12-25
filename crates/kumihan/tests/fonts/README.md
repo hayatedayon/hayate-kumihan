@@ -57,6 +57,14 @@ python3 -I build_decomposed.py sub.ttf .
 python3 -I build_dashes.py HayateTestSerif.ttf .
 ```
 
+## Vertical mark test fonts
+
+`HayateTestLocl.ttf` and `HayateTestLoclNoVert.ttf` are cut from `HayateTestSerif.ttf`, so they carry the same license (`OFL.txt`). A `locl` rule of the Latin script replaces U+2026 with dots on the baseline, as the Noto CJK fonts do, and only the first font has vertical forms, none of them for those dots. `build_locl.py` draws the other dots and bars. `HayateTestLoclContextVert.ttf` is the first font with the vertical forms of its two leaders given by contextual substitutions.
+
+```sh
+python3 -I build_locl.py HayateTestSerif.ttf .
+```
+
 ## Glyph-image test fonts
 
 `HayateTestColor.ttf`, `HayateTestVariable.ttf`, `HayateTestBitmap.ttf`, `HayateTestCbdt.ttf`, `HayateTestHinted.ttf`, the three fonts of the kinds of index and PNG that a colour bitmap font holds, `HayateTestCbdtWide.ttf`, `HayateTestCff.otf`, `HayateTestCollection.ttc`, `HayateTestBomb.ttf`, `HayateTestBombVar.ttf`, `HayateTestBombSmall.ttf`, `HayateTestBang.ttf`, `HayateTestIvs.ttf`, `HayateTestIndic.ttf`, `HayateTestNotdef.ttf` and the three fonts built to be refused (below) are small fonts for the tests and the baseline of glyph images (`tools/verify`, `glyph-images.tsv`). All are cut from `HayateTestSerif.ttf`, so they carry the same license (`OFL.txt`).
