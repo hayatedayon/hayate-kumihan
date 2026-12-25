@@ -255,7 +255,36 @@ LayoutEnvironmentKey | struct | (_)
 LayoutSettings | struct [non_exhaustive] | { page_width: f32, page_height: f32, margin: Option<f32>, margin_top: Option<f32>, margin_right: Option<f32>, margin_bottom: Option<f32>, margin_left: Option<f32>, first_page_side: Option<PageSide>, max_line_length: Option<f32>, font_size: f32, font_family: String, override_css_font_family: bool, latin_font_family: Option<String>, generic_families: BTreeMap<GenericFamily, Vec<String>>, line_pitch: Option<f32>, ruby_scale: f32, ruby_visible: bool, letter_spacing: f32, writing_mode: Option<WritingMode>, text_color: Option<Color>, background_color: Option<Color>, color_scheme: ColorScheme, override_css_color: bool, non_linear: NonLinear, user_css: Option<Arc<str>>, default_language: Option<String>, hyphenation: Hyphenation }
     traits: Clone, Debug, Default, PartialEq, StructuralPartialEq
     .with_user_css:fn<impl Into<std::sync::Arc<str>>>(self: Self, css: impl Into) -> Self
+    .with_page_width:fn(self: Self, value: f32) -> Self
+    .with_page_height:fn(self: Self, value: f32) -> Self
+    .with_margin:fn(self: Self, value: f32) -> Self
+    .with_margin_top:fn(self: Self, value: f32) -> Self
+    .with_margin_right:fn(self: Self, value: f32) -> Self
+    .with_margin_bottom:fn(self: Self, value: f32) -> Self
+    .with_margin_left:fn(self: Self, value: f32) -> Self
+    .with_margins:fn(self: Self, top: f32, right: f32, bottom: f32, left: f32) -> Self
+    .with_first_page_side:fn(self: Self, value: PageSide) -> Self
+    .with_max_line_length:fn(self: Self, value: f32) -> Self
+    .with_font_size:fn(self: Self, value: f32) -> Self
+    .with_font_family:fn<impl Into<String>>(self: Self, value: impl Into) -> Self
+    .with_override_css_font_family:fn(self: Self, value: bool) -> Self
+    .with_latin_font_family:fn<impl Into<String>>(self: Self, value: impl Into) -> Self
+    .with_generic_families:fn(self: Self, value: BTreeMap<GenericFamily, Vec<String>>) -> Self
+    .with_generic_family:fn<impl Into<String>, impl IntoIterator<Item = impl Into<String>>>(self: Self, family: GenericFamily, names: impl IntoIterator) -> Self
+    .with_line_pitch:fn(self: Self, value: f32) -> Self
+    .with_ruby_scale:fn(self: Self, value: f32) -> Self
+    .with_ruby_visible:fn(self: Self, value: bool) -> Self
+    .with_letter_spacing:fn(self: Self, value: f32) -> Self
+    .with_writing_mode:fn(self: Self, value: WritingMode) -> Self
+    .with_text_color:fn(self: Self, value: Color) -> Self
+    .with_background_color:fn(self: Self, value: Color) -> Self
+    .with_override_css_color:fn(self: Self, value: bool) -> Self
+    .with_non_linear:fn(self: Self, value: NonLinear) -> Self
+    .with_color_scheme:fn(self: Self, value: ColorScheme) -> Self
+    .with_default_language:fn<impl Into<String>>(self: Self, value: impl Into) -> Self
+    .with_hyphenation:fn(self: Self, value: Hyphenation) -> Self
     .validate:fn(self: &Self) -> Result<()>
+    .normalized:fn(self: &Self) -> LayoutSettings
 LayoutWarning | struct [non_exhaustive] | { kind: LayoutWarningKind, chapter_index: Option<usize>, message: String }
     traits: Clone, Debug, Display, Eq, PartialEq, StructuralPartialEq
 LayoutWarningKind | enum [non_exhaustive] | { LimitReached(Limit), ChapterFailed, ResourceFailed, ImageUnreadable }

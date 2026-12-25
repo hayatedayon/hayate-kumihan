@@ -258,7 +258,7 @@ pub fn book_cache_key(book: &Book) -> u64 {
 /// Stable in the same way as [`book_cache_key`].
 pub fn settings_cache_key(settings: &LayoutSettings) -> u64 {
     // 組版は範囲に丸めた値で行うので、鍵も丸めた値で作る（範囲の中の値は変わらない）。
-    let rounded = settings.rounded();
+    let rounded = settings.normalized();
     // 欄を 1 つ足すと、ここがコンパイルエラーになるように、`..` を付けずに
     // すべての欄を取り出す。鍵に入れる欄は、ここで決める。
     let LayoutSettings {
