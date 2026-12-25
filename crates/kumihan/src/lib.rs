@@ -927,7 +927,11 @@ pub struct LayoutSettings {
     /// ignored). The words `serif`, `sans-serif`, `monospace`, `cursive` and `fantasy` without
     /// quotes are the generic families of CSS: the list stops at them. `serif` means the Mincho
     /// family described below (the generic serif family in a Latin book), and the other four mean
-    /// what they mean in a style sheet. Which
+    /// what they mean in a style sheet. As in a style sheet, `ui-serif` and
+    /// `fangsong` are read as `serif`, `system-ui`, `ui-sans-serif` and `ui-rounded` as
+    /// `sans-serif`, and `ui-monospace` as `monospace`; `math` and `emoji` are passed over. In a
+    /// style sheet of a book, a book font (`@font-face`) of one of these names that can be read is
+    /// used instead. Which
     /// installed family a generic family stands for is chosen by the engine for each operating
     /// system, and chosen again when a font is loaded into the engine.
     /// [`generic_families`](LayoutSettings::generic_families) lets the application choose it.
