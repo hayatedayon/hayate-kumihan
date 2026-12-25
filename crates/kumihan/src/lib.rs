@@ -244,6 +244,8 @@ mod image;
 mod info;
 #[cfg(test)]
 mod justify_default_tests;
+#[cfg(test)]
+mod justify_fill_tests;
 #[cfg(feature = "kfx")]
 mod kfx;
 #[cfg(test)]

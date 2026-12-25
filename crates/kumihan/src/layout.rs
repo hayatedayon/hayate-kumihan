@@ -13260,13 +13260,19 @@ impl<'a> LineBreaker<'a> {
     }
 
     fn finish(&mut self, mut items: Vec<Item>, ends_paragraph: bool) -> Line {
-        let align = if ends_paragraph && !self.align_every_line {
-            self.align_last.unwrap_or(match self.align {
-                TextAlign::JustifyLastEnd => TextAlign::End,
-                other => other,
-            })
-        } else {
+        // 段落の最後の行と強制改行の前の行は、`text-align-last` の指定が無ければ両端揃えにしない。
+        // 全部の行を `align` で揃える指定（`align_every_line`）の行は、指定を見ない。
+        let align = if !ends_paragraph {
             self.align
+        } else {
+            match self.align_last.filter(|_| !self.align_every_line) {
+                Some(last) => last,
+                None => match self.align {
+                    TextAlign::JustifyLastEnd if !self.align_every_line => TextAlign::End,
+                    TextAlign::Justify | TextAlign::JustifyLastEnd => TextAlign::Start,
+                    other => other,
+                },
+            }
         };
         // 字の間をそろえる行は、語の中の分ける位置にも空きを配る。
         if self.inter_character && matches!(align, TextAlign::Justify | TextAlign::JustifyLastEnd) {
@@ -14126,12 +14132,12 @@ impl Drop for Gaps {
 
 /// Start offset, per-item extra gaps (indexed by item, applied
 /// before it) and per-space extra gap for a line under `align`.
-/// Justification prefers widening word spaces (Latin text);
+/// Justification prefers widening word spaces (Latin text),
+/// up to one em each while another gap can take the rest; the
 /// remaining slack spreads between items, but never after an
 /// opening bracket or before closing/head-prohibited
-/// punctuation, and never more than half an em per gap, so
-/// justified CJK lines stay even instead of opening holes
-/// around brackets.
+/// punctuation. The line always reaches the end; only a line
+/// with no place to widen (a single word or glyph) stays short.
 fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Gaps, f32) {
     // 分けた独立した行の式は、行ごとに中央へ寄せず、同じ幅の枠の頭にそろえる。
     let measure = line.items.iter().find_map(|i| match i {
@@ -14152,7 +14158,7 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Gaps, f32
         TextAlign::End => (slack, zero, 0.0),
         TextAlign::Center => (slack / 2.0, zero, 0.0),
         TextAlign::Justify | TextAlign::JustifyLastEnd => {
-            if line.ends_paragraph || line.items.len() < 2 || len < max_len * 0.5 {
+            if line.items.len() < 2 {
                 (0.0, zero, 0.0)
             } else {
                 let spaces = line
@@ -14160,13 +14166,6 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Gaps, f32
                     .iter()
                     .filter(|i| matches!(i, Item::Glyph(g) if g.ch == ' ' && !g.annotation))
                     .count();
-                let cap = line_max_font(line).max(1.0);
-                let (space_gap, rest) = if spaces > 0 {
-                    let space_gap = (slack / spaces as f32).min(cap);
-                    (space_gap, slack - space_gap * spaces as f32)
-                } else {
-                    (0.0, slack)
-                };
                 // Gap before item i is allowed unless the
                 // previous item ends with an opening bracket or
                 // this item starts with head-prohibited
@@ -14235,8 +14234,18 @@ fn align_offsets(line: &Line, max_len: f32, align: TextAlign) -> (f32, Gaps, f32
                         allowed.push(i);
                     }
                 }
+                // 語の間を先に広げる。字の間にも配れる行は語の間を 1em で止め、
+                // 配れない行は語の間だけで端まで広げる。
+                let space_gap = if spaces == 0 {
+                    0.0
+                } else if allowed.is_empty() {
+                    slack / spaces as f32
+                } else {
+                    (slack / spaces as f32).min(line_max_font(line).max(1.0))
+                };
+                let rest = slack - space_gap * spaces as f32;
                 if !allowed.is_empty() && rest > 0.0 {
-                    let each = (rest / allowed.len() as f32).min(cap * 0.5);
+                    let each = rest / allowed.len() as f32;
                     for &i in &allowed {
                         gaps[i] = each;
                     }

@@ -4974,7 +4974,9 @@ fn apply_text_layout_declaration(
             }
         }
         "text-align" => {
-            style.text_align_last = None;
+            // `justify-all` は、最後の行も両端揃えにする。
+            style.text_align_last =
+                (v.eq_ignore_ascii_case("justify-all")).then_some(TextAlign::Justify);
             style.text_align = match &*ascii_lower(v) {
                 "center" => TextAlign::Center,
                 "right" | "end" => TextAlign::End,
