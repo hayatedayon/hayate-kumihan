@@ -369,6 +369,27 @@ impl LineBox {
             && area.contains((cell.x + cell.width / 2.0, cell.y + cell.height / 2.0))
     }
 
+    /// 箱と字の矩形を `area` の中に切る。箱が全部 `area` の外なら `false`。
+    pub(crate) fn clip_to(&mut self, area: Rect) -> bool {
+        let right = area.x + area.width;
+        let bottom = area.y + area.height;
+        let r = self.rect;
+        if !(r.x < right && r.y < bottom && r.x + r.width > area.x && r.y + r.height > area.y) {
+            return false;
+        }
+        for rect in [&mut self.rect, &mut self.text] {
+            let x = rect.x.clamp(area.x, right);
+            let y = rect.y.clamp(area.y, bottom);
+            *rect = Rect::new(
+                x,
+                y,
+                (rect.x + rect.width).clamp(area.x, right) - x,
+                (rect.y + rect.height).clamp(area.y, bottom) - y,
+            );
+        }
+        true
+    }
+
     fn translate(&mut self, dx: f32, dy: f32) {
         for rect in [&mut self.rect, &mut self.text] {
             rect.x += dx;
@@ -570,7 +591,7 @@ fn paints_over(layer: i32, top: i32) -> bool {
 }
 
 /// `m` の逆の行列。平面をつぶす行列には無い。
-fn inverse(Transform([a, b, c, d, e, f]): Transform) -> Option<Transform> {
+pub(crate) fn inverse(Transform([a, b, c, d, e, f]): Transform) -> Option<Transform> {
     let det = a * d - b * c;
     if det.abs() < 1e-6 {
         return None;

@@ -5,7 +5,8 @@ mod common;
 
 use common::png_gray1;
 use hayate_kumihan::{
-    formats::Format, DisplayItem, Engine, LayoutSettings, OpenOptions, PageLayout, Rect,
+    display::ClipPath, formats::Format, Color, DisplayItem, Engine, LayoutSettings, OpenOptions,
+    PageLayout, Rect, WritingMode,
 };
 use std::io::Write;
 
@@ -97,6 +98,20 @@ fn typeset(head: &str, body: &str) -> PageLayout {
     typeset_with(head, body, |_| {})
 }
 
+fn glyph(layout: &PageLayout, c: char) -> Rect {
+    let found: Vec<Rect> = layout
+        .page
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::Glyph(g) if g.source_char() == c => Some(g.cell()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "{c:?} is drawn once: {found:?}");
+    found[0]
+}
+
 fn images(layout: &PageLayout) -> Vec<Rect> {
     layout
         .page
@@ -107,6 +122,30 @@ fn images(layout: &PageLayout) -> Vec<Rect> {
             _ => None,
         })
         .collect()
+}
+
+/// 変形で紙の外へ出る項目は、切るか落とす。
+#[test]
+fn what_a_transform_moves_off_the_paper_is_clipped() {
+    let head = "<style>body,div{margin:0;padding:0}</style>";
+    let letter = |shift: &str| {
+        let body = format!(r#"<div style="transform:translate({shift},0)">あ</div>"#);
+        typeset(head, &body)
+            .page
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Glyph(_) => Some(matches!(
+                    item.effects().clip,
+                    Some(ClipPath::PageRect { .. })
+                )),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(letter("100px"), [false]);
+    assert_eq!(letter("790px"), [true]);
+    assert_eq!(letter("-500px"), [] as [bool; 0]);
 }
 
 /// 画像を 1 枚置くだけのページは、本文を組まずに画像を配置いっぱいに置く（漫画の出方は変えない）。
@@ -159,6 +198,15 @@ fn a_page_that_only_shows_one_image_is_placed_as_that_image() {
     }
 }
 
+/// 画像のほかに字があるページは、字も画像も出す。
+#[test]
+fn text_over_an_image_is_drawn() {
+    let body = r#"<img src="p.png" style="position:absolute;left:0;top:0"/><p style="position:absolute;left:100px;top:200px;margin:0">あ</p>"#;
+    let layout = typeset("", body);
+    assert_eq!(images(&layout), [WHOLE]);
+    assert_eq!(glyph(&layout, 'あ').x, 100.0);
+}
+
 #[test]
 fn the_text_of_an_svg_page_is_drawn_as_part_of_the_picture() {
     let body = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 800 1200" width="800" height="1200"><image width="800" height="1200" xlink:href="p.png"/><text x="100" y="200">あ</text></svg>"#;
@@ -172,4 +220,262 @@ fn the_text_of_an_svg_page_is_drawn_as_part_of_the_picture() {
         panic!("an image");
     };
     assert!(image.href().is_none());
+}
+
+/// 紙の左上が原点で、設定の余白も本の `@page` の余白も引かない。
+#[test]
+fn positions_are_measured_from_the_corner_of_the_paper() {
+    let head = "<style>@page{margin:50px} body,p{margin:0}</style>";
+    let body = r#"<p>ゆ</p><p style="position:absolute;left:100px;top:200px">あ</p>"#;
+    let layout = typeset_with(head, body, |s| {
+        s.margin = Some(90.0);
+        s.margin_left = Some(70.0);
+        s.max_line_length = Some(100.0);
+        s.letter_spacing = 0.5;
+    });
+    // 流れの字は紙の左端から。字下げもしない。
+    assert_eq!(glyph(&layout, 'ゆ').x, 0.0);
+    assert_eq!(glyph(&layout, 'あ').x, 100.0);
+}
+
+/// 本が指定していなければ、行は両端に揃えない。
+#[test]
+fn lines_are_not_justified_unless_the_book_asks() {
+    let body =
+        r#"<p style="position:absolute;left:0;top:0;width:90px;margin:0">あいうえおかきくけこ</p>"#;
+    let layout = typeset("", body);
+    assert_eq!(glyph(&layout, 'い').x - glyph(&layout, 'あ').x, 16.0);
+}
+
+/// 上下に並べた 2 枚の画像は、合わせて紙の高さでも両方出る。
+#[test]
+fn two_images_that_fill_the_paper_are_both_shown() {
+    let body = r#"<div><img src="q.png"/></div><div><img src="q.png"/></div>"#;
+    let layout = typeset("<style>body,div{margin:0}</style>", body);
+    let half = |y| Rect {
+        x: 0.0,
+        y,
+        width: 800.0,
+        height: 600.0,
+    };
+    assert_eq!(images(&layout), [half(0.0), half(600.0)]);
+}
+
+/// 紙からあふれる本文の後ろに書いた位置指定の箱も、指定の所に出る。
+#[test]
+fn a_box_written_after_overflowing_text_stays_on_the_page() {
+    let long = "<p>いろはにほへと</p>".repeat(80);
+    let body =
+        format!(r#"{long}<p style="position:absolute;left:300px;top:400px;margin:0">あ</p>"#);
+    let layout = typeset("", &body);
+    assert_eq!(glyph(&layout, 'あ').x, 300.0);
+}
+
+/// 流し込みで読むための色と書字方向の設定は、版面に掛けない。
+#[test]
+fn reading_colors_and_forced_writing_mode_do_not_change_the_page() {
+    let body = r#"<p style="margin:0">あい</p>"#;
+    let head = "<style>p{color:#ff0000}</style>";
+    let layout = typeset_with(head, body, |s| {
+        s.text_color = Some(Color::rgb(255, 255, 255));
+        s.background_color = Some(Color::rgb(0, 0, 0));
+        s.override_css_color = true;
+        s.writing_mode = Some(WritingMode::Vertical);
+    });
+    let glyphs: Vec<_> = layout
+        .page
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::Glyph(g) => Some(g),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(glyphs[0].color(), Color::rgb(255, 0, 0));
+    assert_eq!(glyph(&layout, 'あ').y, glyph(&layout, 'い').y);
+    assert_eq!(layout.page.background(), None);
+    assert_eq!(layout.page.items().len(), 3, "white ground and two glyphs");
+}
+
+/// 本の地の色は、ページ全体の背景でなく、紙の大きさの矩形になる。
+#[test]
+fn the_book_background_covers_only_the_paper() {
+    let mut engine = Engine::builder().system_fonts(false).build();
+    let font = engine.load_user_font_file(FONT).unwrap();
+    let mut settings = LayoutSettings::default();
+    settings.font_family = font.families[0].clone();
+    let bytes = book("<style>body{background-color:#000000}</style>", "<p>あ</p>");
+    let book = OpenOptions::default()
+        .open_bytes(&bytes, Format::Epub)
+        .unwrap();
+    // 紙より横長の置き場所。左右に余りができる。
+    let layout = engine
+        .session(book)
+        .unwrap()
+        .fixed_layout_single_page_typeset(0, 1600.0, 1200.0, &settings)
+        .unwrap()
+        .unwrap();
+    assert_eq!(layout.page.background(), None);
+    let DisplayItem::Rect(ground) = &layout.page.items()[0] else {
+        panic!("the ground is painted first");
+    };
+    assert_eq!(ground.color(), Color::rgb(0, 0, 0));
+    assert_eq!(ground.rect(), Rect { x: 400.0, ..WHOLE });
+}
+
+/// 紙の外に出る字は、紙の矩形で切る。
+#[test]
+fn what_leaves_the_paper_is_clipped() {
+    let body = "<p>いろはにほへと</p>".repeat(80);
+    let layout = typeset("<style>body,p{margin:0}</style>", &body);
+    let mut outside = 0;
+    for item in layout.page.items() {
+        let r = item.bounds();
+        let clipped = matches!(
+            item.effects().clip,
+            Some(ClipPath::PageRect { x, y, w, h }) if (x, y, w, h) == (0.0, 0.0, PAGE_W, PAGE_H)
+        );
+        if r.y + r.height > PAGE_H + 0.5 {
+            outside += 1;
+            assert!(clipped, "{r:?}");
+        } else {
+            assert!(!clipped, "{r:?}");
+        }
+    }
+    assert!(outside > 0);
+}
+
+/// 紙を超えた流れは作らないので、大量の画像の後ろに flex や段組があっても終わる。
+#[test]
+fn flow_past_the_paper_is_not_built() {
+    let images_ = r#"<img src="p.png"/>"#.repeat(2000);
+    let body = format!(
+        r#"{images_}<div style="display:flex"><p>あ</p></div><div style="column-count:2"><p>い</p></div>"#
+    );
+    let layout = typeset("", &body);
+    assert!(images(&layout).len() <= 2, "{}", images(&layout).len());
+    assert!(layout.page.items().len() <= 3);
+}
+
+/// flex の寄せは、紙の長さに対して解く。
+#[test]
+fn flex_alignment_is_resolved_against_the_paper() {
+    let layout = typeset(
+        "",
+        r#"<div style="display:flex;flex-direction:column;justify-content:center;height:100vh"><p style="margin:0">あ</p></div>"#,
+    );
+    let at = glyph(&layout, 'あ');
+    assert!(
+        (at.y + at.height / 2.0 - PAGE_H / 2.0).abs() < 12.0,
+        "{at:?}"
+    );
+}
+
+/// 外の CSS で紙の外へ隠した字は、画像をずらさず、出力にも残らない。
+#[test]
+fn text_pushed_off_the_paper_leaves_the_image_in_place() {
+    let head =
+        r#"<style>body{margin:0}img{display:block}p{position:absolute;left:-9999px}</style>"#;
+    let layout = typeset(head, r#"<img src="p.png"/><p>よみ</p>"#);
+    assert_eq!(images(&layout), [WHOLE]);
+    assert!(layout
+        .page
+        .items()
+        .iter()
+        .all(|item| !matches!(item, DisplayItem::Glyph(_))));
+}
+
+/// 本が地の色を書かないページは、白い紙になる。`html` の色は `body` より先に使う。
+#[test]
+fn the_paper_is_white_unless_the_book_says_otherwise() {
+    let ground = |head: &str| {
+        typeset(head, "<p>あ</p>")
+            .page
+            .items()
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Rect(r) if r.rect() == WHOLE => Some(r.color()),
+                _ => None,
+            })
+    };
+    assert_eq!(ground(""), Some(Color::WHITE));
+    let only_body = typeset("<style>body{background:#00ff00}</style>", "");
+    assert!(only_body
+        .page
+        .items()
+        .iter()
+        .any(|item| matches!(item, DisplayItem::Rect(r) if r.color() == Color::rgb(0, 255, 0))));
+    let both = "<style>html{background:#ff0000}body{background:#0000ff}</style>";
+    assert_eq!(ground(both), Some(Color::rgb(255, 0, 0)));
+}
+
+/// SVG の図形か `foreignObject` があるページは、画像だけの道にしない。
+#[test]
+fn a_page_with_drawn_shapes_is_typeset() {
+    let svg = |inner: &str| {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 800 1200"><image width="800" height="1200" xlink:href="p.png"/>{inner}</svg>"#
+        )
+    };
+    for inner in [
+        r#"<rect width="10" height="10"/>"#,
+        r#"<g><path d="M0 0L9 9"></path></g>"#,
+        r#"<foreignObject width="10" height="10"/>"#,
+    ] {
+        let layout = typeset("", &svg(inner));
+        let items = layout.page.items();
+        assert!(items.len() > 1, "{inner}: {}", items.len());
+    }
+    let hidden = r#"<defs><rect width="10" height="10"/></defs>"#;
+    assert_eq!(typeset("", &svg(hidden)).page.items().len(), 1);
+}
+
+/// 紙の版面と流し込みは UA の既定が違うので、片方で解析した CSS をもう片方が使わない。
+#[test]
+fn a_typeset_page_does_not_change_how_the_chapter_flows() {
+    let mut engine = Engine::builder()
+        .system_fonts(false)
+        .max_layout_threads(1)
+        .build();
+    let font = engine.load_user_font_file(FONT).unwrap();
+    let mut settings = LayoutSettings::default();
+    settings.font_family = font.families[0].clone();
+    let bytes = book("<style>i{color:red}</style>", "<p>あ</p><p>い</p>");
+    let flow = |typeset_first: bool| {
+        let book = OpenOptions::default()
+            .open_bytes(&bytes, Format::Epub)
+            .unwrap();
+        let mut session = engine.session(book).unwrap();
+        if typeset_first {
+            session
+                .fixed_layout_single_page_typeset(0, PAGE_W, PAGE_H, &settings)
+                .unwrap()
+                .expect("page 0");
+        }
+        let page = session
+            .layout_chapter_scroll(0, &settings, hayate_kumihan::ScrollMode::Flow)
+            .unwrap()
+            .page;
+        page.items()
+            .iter()
+            .map(|item| item.bounds())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(flow(true), flow(false));
+}
+
+/// 紙の版面は改ページしないので、紙より長い本文と float があっても、紙の分だけを組んで終わる。
+#[test]
+fn a_long_text_beside_a_float_ends_on_one_sheet() {
+    let text = "長い本文を続ける。".repeat(2000);
+    for mode in ["horizontal-tb", "vertical-rl"] {
+        let layout = typeset(
+            &format!("<style>body{{writing-mode:{mode};font-size:40px}}</style>"),
+            &format!(
+                r#"<h2>見出し</h2><div style="float:left;width:300px;height:2000px">浮</div><p>始{text}</p><h2>次</h2><p>{text}</p>"#
+            ),
+        );
+        glyph(&layout, '浮');
+        glyph(&layout, '始');
+    }
 }

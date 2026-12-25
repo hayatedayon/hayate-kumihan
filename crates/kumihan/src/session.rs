@@ -14,7 +14,9 @@ use crate::book::PageProgressionDirection;
 use crate::cache::{settings_cache_key, KeyWriter};
 use crate::control::{CancelToken, LayoutControl};
 use crate::css::StyleSheet;
-use crate::display::{DisplayItem, Page};
+use crate::display::{
+    ClipCoord, ClipPath, DisplayItem, FilterFn, Page, Point, RectPlacement, Transform,
+};
 use crate::fixed_layout::{spread_page, FixedPagePlacement, FixedSpread};
 use crate::fonts::{
     font_key, BookFont, FontKey, FontLease, LayoutEnvironmentKey, UserFontHold, WorkerPool,
@@ -31,7 +33,7 @@ use crate::{
     book::{self, ImageProblem},
     decode_woff, decode_woff2, layout, merge_scroll_pages, Book, BookPosition, ChapterRange,
     Engine, Error, ErrorKind, FontAlias, Fonts, LayoutSettings, LayoutWarning, LayoutWarningKind,
-    Limit, Result, ScrollMode, WritingMode,
+    Limit, Rect, Result, ScrollMode, WritingMode,
 };
 
 /// The pages of a whole book or of one chapter, with the warnings of the call
@@ -441,6 +443,285 @@ impl Engine {
         laid_out.page.detach();
         Ok(laid_out)
     }
+}
+
+/// 項目が描く範囲。影とぼかしのはみ出しを足し、`transform` があれば動いた先を返す。
+/// `DisplayItem::paint_bounds` は変形の前の矩形と丸めの余白も含むので、紙の端の判定には使わない。
+fn drawn_area(item: &DisplayItem) -> Rect {
+    let base = item.bounds();
+    let effects = item.effects();
+    let dropped = effects.filter.iter().filter_map(|filter| match filter {
+        FilterFn::DropShadow(shadow) => Some(shadow),
+        _ => None,
+    });
+    let mut spread = 0.0f32;
+    for shadow in effects.shadow.iter().chain(dropped) {
+        let offset = shadow.dx.abs().max(shadow.dy.abs());
+        spread = spread.max(offset + 2.0 * (shadow.blur.abs() + shadow.spread.abs()));
+    }
+    for filter in &effects.filter {
+        if let FilterFn::Blur(radius) = filter {
+            spread = spread.max(2.0 * radius.abs());
+        }
+    }
+    let ink = Rect::new(
+        base.x - spread,
+        base.y - spread,
+        base.width + spread * 2.0,
+        base.height + spread * 2.0,
+    );
+    let Some(matrix) = effects.transform else {
+        return ink;
+    };
+    // 変形は、項目の矩形の左上を原点にした行列。
+    let matrix = Transform::translate(base.x, base.y)
+        .then(matrix)
+        .then(Transform::translate(-base.x, -base.y));
+    let (right, bottom) = (ink.x + ink.width, ink.y + ink.height);
+    let corners = [
+        (ink.x, ink.y),
+        (right, ink.y),
+        (ink.x, bottom),
+        (right, bottom),
+    ];
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for (x, y) in corners {
+        let Point { x, y } = matrix.apply((x, y));
+        (x0, y0) = (x0.min(x), y0.min(y));
+        (x1, y1) = (x1.max(x), y1.max(y));
+    }
+    Rect::new(x0, y0, x1 - x0, y1 - y0)
+}
+
+/// `item` を紙の中に収める切り抜き。元から持つ切り抜きとの重なりにする。何も残らなければ `None`。
+///
+/// 描く側は切り抜きを `transform` の前の座標で掛けるので、紙の矩形を変形の逆で写して使う。
+fn paper_clip(item: &DisplayItem, paper: Rect) -> Option<ClipPath> {
+    let base = item.bounds();
+    let effects = item.effects();
+    let mut quad = corners(paper);
+    let mut upright = true;
+    if let Some(matrix) = effects.transform {
+        // 変形は、項目の矩形の左上を原点にした行列。
+        let matrix = Transform::translate(base.x, base.y)
+            .then(matrix)
+            .then(Transform::translate(-base.x, -base.y));
+        let back = crate::display::inverse(matrix)?;
+        quad = quad.map(|at| {
+            let Point { x, y } = back.apply(at);
+            (x, y)
+        });
+        let Transform([_, b, c, ..]) = matrix;
+        upright = b == 0.0 && c == 0.0;
+    }
+    let at = |(x, y): &(ClipCoord, ClipCoord)| {
+        (
+            base.x + x.resolve(base.width),
+            base.y + y.resolve(base.height),
+        )
+    };
+    let mut even_odd = false;
+    let shape: Vec<(f32, f32)> = match &effects.clip {
+        None if upright => return page_rect(&quad, None),
+        Some(ClipPath::PageRect { x, y, w, h }) => {
+            let own = Rect::new(*x, *y, *w, *h);
+            if upright {
+                return page_rect(&quad, Some(own));
+            }
+            corners(own).to_vec()
+        }
+        None => quad.to_vec(),
+        Some(ClipPath::Polygon(points)) if points.len() >= 3 => points.iter().map(at).collect(),
+        Some(ClipPath::EvenOddPolygon(points)) if points.len() >= 3 => {
+            even_odd = true;
+            points.iter().map(at).collect()
+        }
+        Some(ClipPath::Inset {
+            top,
+            right,
+            bottom,
+            left,
+            radius,
+        }) => {
+            let (x, y) = (left.resolve(base.width), top.resolve(base.height));
+            let w = base.width - x - right.resolve(base.width);
+            let h = base.height - y - bottom.resolve(base.height);
+            let inner = Rect::new(base.x + x, base.y + y, w.max(0.0), h.max(0.0));
+            rounded_shape(inner, *radius)
+        }
+        Some(ClipPath::Circle { radius, cx, cy }) => {
+            let r = radius.resolve(base.width.hypot(base.height) / std::f32::consts::SQRT_2);
+            round_shape(at(&(*cx, *cy)), r, r)
+        }
+        Some(ClipPath::Ellipse { rx, ry, cx, cy }) => round_shape(
+            at(&(*cx, *cy)),
+            rx.resolve(base.width),
+            ry.resolve(base.height),
+        ),
+        Some(_) => quad.to_vec(),
+    };
+    let cut = cut_by_quad(shape, &quad);
+    if cut.len() < 3 {
+        return None;
+    }
+    let length = |value| ClipCoord {
+        value,
+        percent: false,
+    };
+    let points = cut
+        .into_iter()
+        .map(|(x, y)| (length(x - base.x), length(y - base.y)))
+        .collect();
+    Some(if even_odd {
+        ClipPath::EvenOddPolygon(points)
+    } else {
+        ClipPath::Polygon(points)
+    })
+}
+
+fn corners(r: Rect) -> [(f32, f32); 4] {
+    let (right, bottom) = (r.x + r.width, r.y + r.height);
+    [(r.x, r.y), (right, r.y), (right, bottom), (r.x, bottom)]
+}
+
+/// 軸に沿った `quad` と `own` の重なりの矩形。
+fn page_rect(quad: &[(f32, f32); 4], own: Option<Rect>) -> Option<ClipPath> {
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for &(x, y) in quad {
+        (x0, y0) = (x0.min(x), y0.min(y));
+        (x1, y1) = (x1.max(x), y1.max(y));
+    }
+    if let Some(own) = own {
+        (x0, y0) = (x0.max(own.x), y0.max(own.y));
+        (x1, y1) = (x1.min(own.x + own.width), y1.min(own.y + own.height));
+    }
+    (x1 > x0 && y1 > y0).then_some(ClipPath::PageRect {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
+    })
+}
+
+/// 円と楕円を、重なりを取るための多角形にする。
+fn round_shape((cx, cy): (f32, f32), rx: f32, ry: f32) -> Vec<(f32, f32)> {
+    let count = circle_points(rx.max(ry));
+    (0..count)
+        .map(|i| {
+            let (sin, cos) = (i as f32 / count as f32 * std::f32::consts::TAU).sin_cos();
+            (cx + rx * cos, cy + ry * sin)
+        })
+        .collect()
+}
+
+/// 半径 `radius` の円を多角形にするときの点の数。辺と弧の隙間を 0.05px までにする（4 倍に拡大して
+/// 描いても 0.2px）。
+fn circle_points(radius: f32) -> usize {
+    const GAP: f32 = 0.05;
+    let half = (1.0 - GAP / radius.max(GAP)).clamp(-1.0, 1.0).acos();
+    ((std::f32::consts::PI / half).ceil() as usize).clamp(64, 1024)
+}
+
+/// 角を丸めた矩形を、重なりを取るための多角形にする。
+fn rounded_shape(r: Rect, radius: f32) -> Vec<(f32, f32)> {
+    let radius = radius.min(r.width / 2.0).min(r.height / 2.0);
+    if radius <= 0.0 {
+        return corners(r).to_vec();
+    }
+    let (left, top) = (r.x + radius, r.y + radius);
+    let (right, bottom) = (r.x + r.width - radius, r.y + r.height - radius);
+    let steps = circle_points(radius).div_ceil(4);
+    // 右上の角から時計回りに、角ごとに 4 分の 1 の円をたどる。
+    [(right, top), (right, bottom), (left, bottom), (left, top)]
+        .into_iter()
+        .enumerate()
+        .flat_map(|(corner, (cx, cy))| {
+            (0..=steps).map(move |i| {
+                let turn =
+                    (corner as f32 - 1.0 + i as f32 / steps as f32) * std::f32::consts::FRAC_PI_2;
+                let (sin, cos) = turn.sin_cos();
+                (cx + radius * cos, cy + radius * sin)
+            })
+        })
+        .collect()
+}
+
+/// `shape` のうち、凸の四角形 `quad` の中の部分。
+fn cut_by_quad(mut shape: Vec<(f32, f32)>, quad: &[(f32, f32); 4]) -> Vec<(f32, f32)> {
+    // 裏返す変形では角の回る向きが逆になる。
+    let turn: f32 = (0..4)
+        .map(|i| {
+            let ((ax, ay), (bx, by)) = (quad[i], quad[(i + 1) % 4]);
+            ax * by - bx * ay
+        })
+        .sum();
+    for i in 0..4 {
+        let ((ax, ay), (bx, by)) = (quad[i], quad[(i + 1) % 4]);
+        let side = |(x, y): (f32, f32)| ((bx - ax) * (y - ay) - (by - ay) * (x - ax)) * turn;
+        let mut kept = Vec::with_capacity(shape.len() + 4);
+        for (j, &to) in shape.iter().enumerate() {
+            let from = shape[(j + shape.len() - 1) % shape.len()];
+            let (s, t) = (side(from), side(to));
+            if (s >= 0.0) != (t >= 0.0) {
+                let part = s / (s - t);
+                kept.push((
+                    from.0 + (to.0 - from.0) * part,
+                    from.1 + (to.1 - from.1) * part,
+                ));
+            }
+            if t >= 0.0 {
+                kept.push(to);
+            }
+        }
+        shape = kept;
+    }
+    shape
+}
+
+/// 紙からはみ出す項目とリンクを、紙の矩形で切る。紙の中に収まる項目は変えない。
+/// 元から持つ `clip-path` は、紙との重なりの形にする。
+fn clip_to_paper(page: &mut Page, paper: Rect) {
+    // 端の丸めの分は、はみ出しに数えない。
+    const SLACK: f32 = 0.5;
+    let right = paper.x + paper.width;
+    let bottom = paper.y + paper.height;
+    page.items.retain_mut(|item| {
+        let r = drawn_area(item);
+        // 全部が紙の外に描かれる項目は、見えないので落とす（選択と検索の矩形もこの項目から作る）。
+        if !(r.x < right && r.y < bottom && r.x + r.width > paper.x && r.y + r.height > paper.y) {
+            return false;
+        }
+        if r.x >= paper.x - SLACK
+            && r.y >= paper.y - SLACK
+            && r.x + r.width <= right + SLACK
+            && r.y + r.height <= bottom + SLACK
+        {
+            return true;
+        }
+        let Some(clip) = paper_clip(item, paper) else {
+            return false;
+        };
+        let effects = match item {
+            DisplayItem::Glyph(g) => g.effects_mut(),
+            DisplayItem::Rect(r) => r.effects_mut(),
+            DisplayItem::Image(i) => i.effects_mut(),
+        };
+        effects.clip = Some(clip);
+        true
+    });
+    page.links.retain_mut(|link| {
+        let r = link.rect;
+        let (left, top) = (r.x.max(paper.x), r.y.max(paper.y));
+        link.rect = Rect::new(
+            left,
+            top,
+            (r.x + r.width).min(right) - left,
+            (r.y + r.height).min(bottom) - top,
+        );
+        link.rect.width > 0.0 && link.rect.height > 0.0
+    });
+    // 行も描いた物と同じく紙で切る。位置の当たりとキャレットがこの箱を使う。
+    page.lines.retain_mut(|line| line.clip_to(paper));
 }
 
 impl BookSession {
@@ -1454,15 +1735,22 @@ impl BookSession {
     }
 
     /// Fixed-layout spread as a display list, typesetting
-    /// text-only pages (no page image) instead of leaving
-    /// them empty. Image pages behave exactly like
-    /// [`fixed_layout_spread_page`](crate::fixed_layout::fixed_layout_spread_page); a text page is typeset
-    /// at its declared page size with `settings` (margin
-    /// scaled to that size) and the resulting first page is
-    /// scaled into its placement, links included. Content
-    /// beyond one declared page is not shown, matching the
-    /// fixed-layout contract. Errors are the same as
-    /// [`BookSession::layout`].
+    /// the pages that are not a single picture: pages with
+    /// text, with more than one image, or without a page
+    /// image. A page that only shows one image behaves
+    /// exactly like
+    /// [`fixed_layout_spread_page`](crate::fixed_layout::fixed_layout_spread_page).
+    ///
+    /// A typeset page is one sheet of its declared size,
+    /// measured from its top left corner, and is scaled into
+    /// its placement, links included. What leaves the sheet
+    /// is clipped. The book decides the layout, so the
+    /// margins, font size, colors, writing mode, letter and
+    /// line spacing and hyphenation of `settings` are not
+    /// used; the font names, ruby settings and default
+    /// language are. The background color of the book becomes
+    /// a rectangle under the sheet, not the page background.
+    /// Errors are the same as [`BookSession::layout`].
     pub fn fixed_layout_spread_page_typeset(
         &mut self,
         spread: &FixedSpread,
@@ -1550,29 +1838,29 @@ impl BookSession {
             let mut page_settings = settings.clone();
             page_settings.page_width = declared_w;
             page_settings.page_height = declared_h;
-            let margin_scale = if settings.page_width > 0.0 {
-                declared_w / settings.page_width
-            } else {
-                1.0
-            };
-            page_settings.margin = page_settings.margin.map(|v| v * margin_scale);
-            page_settings.margin_top = page_settings.margin_top.map(|v| v * margin_scale);
-            page_settings.margin_right = page_settings.margin_right.map(|v| v * margin_scale);
-            page_settings.margin_bottom = page_settings.margin_bottom.map(|v| v * margin_scale);
-            page_settings.margin_left = page_settings.margin_left.map(|v| v * margin_scale);
+            // 紙の版面として、宣言の大きさの左上を原点に組む。余白と行の長さの上限は、
+            // 本が指定した位置からずれるので使わない。
+            page_settings.margin = Some(0.0);
+            page_settings.margin_top = None;
+            page_settings.margin_right = None;
+            page_settings.margin_bottom = None;
+            page_settings.margin_left = None;
             page_settings.max_line_length = None;
             // 固定レイアウトの字は、宣言の大きさの中で CSS の `medium`（16px）を基準に組む。
             // 設定の字の大きさと行送りは、ページを縮めて置く前の宣言の大きさとは別の物差しなので使わない。
             page_settings.font_size = 16.0;
             page_settings.line_pitch = None;
-            // 固定レイアウトは本の向きで組み、向きの設定には従わない。
+            page_settings.letter_spacing = 0.0;
+            // 版面は本が決めるので、流し込みで読むための色と組み方の設定は使わない。
+            page_settings.text_color = None;
+            page_settings.background_color = None;
+            page_settings.override_css_color = false;
             page_settings.writing_mode = None;
+            page_settings.hyphenation = LayoutSettings::default().hyphenation;
             // 公開の `layout_chapter` を呼ぶと、本の字体の知らせがページごとに重なる。
-            // 余白の指定が無い辺の余白も、指定のある辺と同じ割合で広げる。
             let shared = &layout::RunShared::for_call(control.token())
                 .with_ceilings(self.ceilings)
-                .on_paper()
-                .with_default_margin(crate::DEFAULT_MARGIN * margin_scale);
+                .on_paper();
             let chapter =
                 self.layout_chapter_unguarded(chapter_index, &page_settings.checked()?, shared)?;
             warnings.extend(chapter.warnings);
@@ -1582,11 +1870,22 @@ impl BookSession {
             };
             let scale = (placement.width / declared_w).min(placement.height / declared_h);
             first.scale_translate(scale, placement.x, placement.y);
-            if page.background.is_none() {
-                page.background = first.background;
-            }
             // 左右は別々の章の別々の組版なので、合字の分け方の表を混ぜない。見開きの字は分けない。
             first.ligatures = None;
+            let paper = Rect::new(
+                placement.x,
+                placement.y,
+                declared_w * scale,
+                declared_h * scale,
+            );
+            // 紙の地は、ページ全体の背景でなく、紙の大きさの矩形にする（見開きの片方の色が
+            // もう片方に及ばないように）。本が色を書かなければ、ブラウザーの紙と同じく白にする。
+            let color = first.background.unwrap_or(crate::Color::WHITE);
+            let mut ground = RectPlacement::new(paper, color);
+            // 描く順の鍵は 2 倍して比べるので、あふれない最小の値にする。
+            ground.z_index = i32::MIN / 2;
+            page.items.push(DisplayItem::Rect(ground));
+            clip_to_paper(&mut first, paper);
             if mixed {
                 page.append_spread_page(first);
             } else {

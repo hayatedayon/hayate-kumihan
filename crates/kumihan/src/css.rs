@@ -2041,6 +2041,19 @@ bdi, bdo { unicode-bidi: isolate; }
 bdo[dir=\"rtl\" i] { unicode-bidi: bidi-override; }
 ";
 
+/// 紙の版面（固定レイアウトの字のページ）で足す、ブラウザの既定の余白と見出しの大きさ。
+/// 流し込みの本は、読むための組み方を持つので足さない。
+const PAPER_UA_CSS: &str = "
+body { margin: 8px; }
+p, pre { margin-top: 1em; margin-bottom: 1em; }
+h1 { font-size: 2em; margin-top: 0.67em; margin-bottom: 0.67em; }
+h2 { font-size: 1.5em; margin-top: 0.83em; margin-bottom: 0.83em; }
+h3 { font-size: 1.17em; margin-top: 1em; margin-bottom: 1em; }
+h4 { font-size: 1em; margin-top: 1.33em; margin-bottom: 1.33em; }
+h5 { font-size: 0.83em; margin-top: 1.67em; margin-bottom: 1.67em; }
+h6 { font-size: 0.67em; margin-top: 2.33em; margin-bottom: 2.33em; }
+";
+
 /// Stylesheet resource caps (untrusted input): rule/selector/
 /// declaration counts bound cascade cost, which is paid per
 /// distinct element context. Legitimate book CSS is orders of
@@ -2366,12 +2379,24 @@ fn ua_sheet() -> std::sync::Arc<StyleSheet> {
 
 impl StyleSheet {
     pub fn parse(css: &str) -> Self {
+        Self::parse_with_ua(css, false)
+    }
+
+    /// 紙の版面のシート。UA の既定に [`PAPER_UA_CSS`] を足す。
+    pub(crate) fn parse_paper(css: &str) -> Self {
+        Self::parse_with_ua(css, true)
+    }
+
+    fn parse_with_ua(css: &str, paper: bool) -> Self {
         let ua = ua_sheet();
         let mut sheet = StyleSheet {
             relations: ua.relations,
             ua: Some(ua),
             ..StyleSheet::default()
         };
+        if paper {
+            sheet.parse_into(PAPER_UA_CSS, Origin::Ua);
+        }
         sheet.parse_into(within_css_limit(css), Origin::Book);
         sheet
     }

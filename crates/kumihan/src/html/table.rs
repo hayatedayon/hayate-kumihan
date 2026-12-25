@@ -267,6 +267,14 @@ impl ElemTable {
         })
     }
 
+    /// タグが `tag` の、最後に作った行。
+    pub(crate) fn last_with_tag(&self, tag: &str) -> Option<ElemId> {
+        self.rows
+            .iter()
+            .rposition(|r| r.elem.tag == tag)
+            .map(|i| ElemId(i as u32))
+    }
+
     /// 行 `leaf` までの鎖。
     pub(crate) fn chain(&self, leaf: ElemId) -> ElemChain<'_> {
         ElemChain { table: self, leaf }

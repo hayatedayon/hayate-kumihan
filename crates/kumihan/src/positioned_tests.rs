@@ -91,3 +91,56 @@ fn a_heading_stays_with_the_block_after_an_absolute_box() {
         assert_eq!(page_of(&pages, '見'), page_of(&pages, '本'), "n={n}");
     }
 }
+
+/// 紙の版面として 1 章を組み、流れと箱で行に分けた数を返す。
+fn lines_on_paper(body: String, items: usize) -> (usize, usize) {
+    use crate::layout::{Ceilings, RunShared, FLOW_LINES, OUT_OF_FLOW_LINES};
+    let book = BookParts {
+        chapters: vec![ChapterPart {
+            href: "OEBPS/c.xhtml".to_string(),
+            xhtml: format!("<html><body>{body}</body></html>"),
+            linear: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+    .into_book();
+    let settings = LayoutSettings {
+        page_width: 400.0,
+        page_height: 400.0,
+        margin: Some(0.0),
+        font_size: 20.0,
+        ..LayoutSettings::default()
+    };
+    let mut fs = crate::fonts::FontSystem::new();
+    fs.db_mut()
+        .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
+    let shared = RunShared::for_call(None)
+        .with_ceilings(Ceilings::default().with_items(items))
+        .on_paper();
+    FLOW_LINES.with(|w| w.set(0));
+    OUT_OF_FLOW_LINES.with(|w| w.set(0));
+    crate::layout::layout_chapter_of(&mut fs, &book, 0, &settings, &[], false, &shared);
+    (
+        FLOW_LINES.with(|w| w.get()),
+        OUT_OF_FLOW_LINES.with(|w| w.get()),
+    )
+}
+
+/// 紙の版面では、紙の長さを超えた段落の残りの行は作らない。
+#[test]
+fn a_paragraph_stops_being_broken_past_the_paper() {
+    let paragraph =
+        |chars: usize| lines_on_paper(format!("<p>{}</p>", "あ".repeat(chars)), usize::MAX).0;
+    let (short, long) = (paragraph(2_000), paragraph(20_000));
+    assert!(short > 0 && short < 40, "{short}");
+    assert_eq!(short, long);
+}
+
+/// 紙に重ねた箱は、項目の上限に届いた所で組むのをやめる。
+#[test]
+fn boxes_on_one_paper_stop_at_the_item_limit() {
+    let boxes = "<div style=\"position:absolute;top:0;left:0\">あいうえお</div>".repeat(1000);
+    let (_, lines) = lines_on_paper(boxes, 50);
+    assert!(lines > 0 && lines < 20, "{lines}");
+}

@@ -264,6 +264,8 @@ pub struct Inner {
     pub(crate) layered_css: bool,
     /// 章の CSS の本数と大きさの見積もり。全部の章を組むときに、本の表に入りきるかを見る。
     pub(crate) sheet_totals: SheetTotals,
+    /// 紙の版面のシート（UA の既定が違う）の控え。
+    pub(crate) paper_sheets: Arc<SheetCache>,
     /// Font resources keyed by archive path: TTF/OTF/TTC bytes, or WOFF/WOFF2
     /// bytes, which are unpacked when the font is registered for layout.
     /// Obfuscated (IDPF/Adobe) fonts are restored when the book is opened,
@@ -451,6 +453,7 @@ impl BookParts {
             sheets: Default::default(),
             chapter_cache: ChapterCache::default(),
             sheet_totals,
+            paper_sheets: Default::default(),
             warnings,
             title,
             chapters,

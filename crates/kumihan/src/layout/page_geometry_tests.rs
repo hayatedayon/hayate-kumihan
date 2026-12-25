@@ -17,7 +17,7 @@ fn page(width: f32, height: f32, margin: f32) -> LayoutSettings {
 
 fn compose(s: &LayoutSettings, vertical: bool, rule: Option<[f32; 4]>) -> PageGeometry {
     let rule = rule.map_or([None; 4], |rule| rule.map(Some));
-    PageGeometry::compose(s, vertical, rule, crate::DEFAULT_MARGIN)
+    PageGeometry::compose(s, vertical, rule)
 }
 
 fn insets(g: PageGeometry) -> [f32; 4] {

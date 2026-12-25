@@ -3231,12 +3231,11 @@ mod tests {
     fn a_scaled_fixed_layout_page_scales_transform_moves() {
         let engine = Engine::new();
         let mut book = book_with(
-            "<html><body><p style=\"transform:translate(100px,40px)\">\
+            "<html><body><p style=\"transform:translate(-100px,40px)\">\
              <u>固定</u></p></body></html>",
         );
         book.fixed_layout = true;
         book.fixed_layout_pages = vec![crate::book::FixedLayoutPage {
-            has_more_than_image: false,
             spine_index: 0,
             chapter_index: Some(0),
             href: "OEBPS/chap1.xhtml".to_string(),
@@ -3247,6 +3246,7 @@ mod tests {
             image: None,
             page_spread: None,
             text_map: None,
+            has_more_than_image: false,
         }];
         let lay = |scale: f32| {
             engine
@@ -3285,14 +3285,15 @@ mod tests {
         }
     }
 
-    /// 宣言の大きさに組む固定レイアウトの文字のページでは、設定の余白も既定の 45 も拡大率を掛け、
-    /// 本の `@page` の余白は宣言の大きさのまま読む。設定の余白は `@page` より優先する。
+    /// 固定レイアウトの字のページは紙の左上を原点にする。設定の余白も本の `@page` の余白も使わず、
+    /// `body` の既定の余白 (8px) だけを空ける。
     #[test]
-    fn a_fixed_layout_text_page_scales_the_default_margin_and_not_the_page_rule() {
+    fn a_fixed_layout_text_page_has_no_margin_from_settings_or_page_rule() {
         let engine = Engine::new();
         let first_x = |css: &str, margin: Option<f32>| {
             let mut book = book_with("<html><body><p>あいうえお</p></body></html>");
             book.css = format!("p {{ text-indent: 0 }} {css}");
+            book.vertical = false;
             book.fixed_layout = true;
             // 固定レイアウトは本の向きで組むので、横書きの本にする。
             book.vertical = false;
@@ -3305,9 +3306,9 @@ mod tests {
                 width: Some(600),
                 height: Some(800),
                 image: None,
-                has_more_than_image: false,
                 page_spread: None,
                 text_map: None,
+                has_more_than_image: false,
             }];
             let settings = LayoutSettings {
                 page_width: 300.0,
@@ -3330,10 +3331,10 @@ mod tests {
                 })
                 .unwrap()
         };
-        assert_eq!(first_x("", None), 90.0);
-        assert_eq!(first_x("", Some(45.0)), 90.0);
-        assert_eq!(first_x("@page { margin: 10px }", None), 10.0);
-        assert_eq!(first_x("@page { margin: 10px }", Some(45.0)), 90.0);
+        assert_eq!(first_x("", None), 8.0);
+        assert_eq!(first_x("", Some(45.0)), 8.0);
+        assert_eq!(first_x("@page { margin: 10px }", None), 8.0);
+        assert_eq!(first_x("@page { margin: 10px }", Some(45.0)), 8.0);
     }
 
     #[test]
@@ -3342,7 +3343,6 @@ mod tests {
         let mut book = book_with("<html><body><p>固定の本文です。</p></body></html>");
         book.fixed_layout = true;
         book.fixed_layout_pages = vec![crate::book::FixedLayoutPage {
-            has_more_than_image: false,
             spine_index: 0,
             chapter_index: Some(0),
             href: "OEBPS/chap1.xhtml".to_string(),
@@ -3353,6 +3353,7 @@ mod tests {
             image: None,
             page_spread: None,
             text_map: None,
+            has_more_than_image: false,
         }];
         // Image-only path leaves it empty; typeset path fills it.
         let empty = fixed_layout_single_page(&book, 0, 1200.0, 1600.0).unwrap();
@@ -4316,7 +4317,6 @@ mod layout_tests {
         book.fixed_layout = true;
         book.insert_image("OEBPS/img/a.png".to_string(), dot_png());
         let page_of = |chapter_index, image| crate::book::FixedLayoutPage {
-            has_more_than_image: false,
             spine_index: 0,
             chapter_index,
             href: "OEBPS/chap1.xhtml".to_string(),
@@ -4327,6 +4327,7 @@ mod layout_tests {
             image,
             page_spread: None,
             text_map: None,
+            has_more_than_image: false,
         };
         book.fixed_layout_pages = vec![
             // 画像のページ（z は 0）が先、文字のページ（-1 の箱）が後に組まれる。
