@@ -28,6 +28,26 @@
 //! A hit found this way covers the whole base of every reading it
 //! touches, so its range can be passed to
 //! [`Page::rects_for_range`](crate::Page::rects_for_range).
+//!
+//! The query and the text are both searched in their composed form (NFC), so
+//! the result is the same however a letter is written: `é` and `e\u{301}`, `が`
+//! and `か\u{3099}`, with its marks in any equivalent order. `e` does not find
+//! `é` in either form, unless marks are ignored. A hit covers whole letters,
+//! with all their marks. A query of a combining mark alone finds the mark
+//! where Unicode has no single character for it and its letter, and does not
+//! find a part of a letter that has one. Likewise a letter alone finds a letter
+//! with marks that Unicode has no single character for (`q` finds `q̃`, and
+//! Arabic, Hebrew and Thai letters are found without their marks), and the hit
+//! takes the marks with it.
+//!
+//! [`SearchOptions::fold_diacritics`] matches a letter with a mark like the
+//! letter without it, and [`SearchOptions::whole_words`] keeps only the hits
+//! that begin and end at a word boundary.
+
+mod words;
+
+use unicode_normalization::char::canonical_combining_class;
+use unicode_normalization::{is_nfc_quick, IsNormalized, UnicodeNormalization};
 
 use crate::book::{Book, NonLinear};
 use crate::html;
@@ -65,6 +85,11 @@ pub struct SearchOptions {
     /// dakuten/handakuten marks), in both query and text.
     pub normalize_width: bool,
     /// Treat the query as a regular expression.
+    ///
+    /// The text is searched in its composed form, so write letters composed in
+    /// a pattern: `é`, not a class or group followed by a mark, and a Hangul
+    /// syllable, not its jamo. A letter typed with its mark is composed like
+    /// the text, but code points written as `\u{...}` are taken as written.
     pub regex: bool,
     /// First chapter to search (streaming/resume support).
     pub chapter_start: usize,
@@ -101,6 +126,38 @@ pub struct SearchOptions {
     /// hiragana written as a code point such as `\x{3042}`.
     /// Halfwidth katakana also needs `normalize_width`.
     pub fold_kana: bool,
+    /// Match a letter with a mark like the letter without it (`e` finds `é`,
+    /// `n` finds `ñ`), and Arabic and Hebrew with or without their vowel marks
+    /// and other points. Default false.
+    ///
+    /// The Japanese voicing marks stay (`か` does not find `が`), and so do the
+    /// marks that make Cyrillic `й`, `ў` and `ї` letters of their own.
+    ///
+    /// Nothing else is folded. Letters that Unicode does not decompose, such
+    /// as `ø` and `ł`, only match themselves. `ß` does not match `ss`, and a
+    /// ligature such as `ﬁ` does not match its letters. The Arabic tatweel
+    /// (U+0640) is a character of the text. Marks of other scripts, such as
+    /// Indic vowel signs, are not ignored.
+    ///
+    /// The marks written in a regular expression are dropped from it too, so
+    /// a pattern that looks for marks themselves, such as `\p{M}`, is of no use
+    /// with this option.
+    pub fold_diacritics: bool,
+    /// Keep only hits that begin and end at a word boundary of UAX #29, so
+    /// `cat` is not found in `catalog`. Default false.
+    ///
+    /// Text written without spaces is split as UAX #29 splits it without a
+    /// dictionary: every Han character and every hiragana is a word of its
+    /// own, so they are found as before, while a run of katakana is one word.
+    /// Thai, Lao, Khmer and Burmese are also split at every character (with
+    /// its marks). So in Japanese and Chinese text this option leaves most
+    /// hits as they are, but it is not the same for the two kana: `カタ` is not
+    /// found in `カタカナ`, while `かた` is found in `かたかな`. Readings are checked in the text with readings in place of
+    /// their bases. A regular expression finds its match first and the match
+    /// is then checked, so a shorter or longer alternative at the same place
+    /// is not tried; write `\b` in the pattern to have the engine look for
+    /// boundaries itself.
+    pub whole_words: bool,
 }
 
 impl Default for SearchOptions {
@@ -115,6 +172,8 @@ impl Default for SearchOptions {
             non_linear: NonLinear::OutOfFlow,
             readings: false,
             fold_kana: false,
+            fold_diacritics: false,
+            whole_words: false,
         }
     }
 }
@@ -211,6 +270,291 @@ fn hiragana_to_katakana(c: char) -> char {
         '\u{3041}'..='\u{3096}' | 'ゝ' | 'ゞ' => char::from_u32(c as u32 + 0x60).unwrap_or(c),
         _ => c,
     }
+}
+
+/// A mark that `fold_diacritics` ignores: the combining diacritical marks of
+/// Latin, Greek and Cyrillic, and the points and vowel marks of Hebrew and
+/// Arabic. The kana voicing marks are not among them.
+fn is_diacritic(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036f}'
+            | '\u{0483}'..='\u{0489}'
+            | '\u{0591}'..='\u{05bd}'
+            | '\u{05bf}'
+            | '\u{05c1}'
+            | '\u{05c2}'
+            | '\u{05c4}'
+            | '\u{05c5}'
+            | '\u{05c7}'
+            | '\u{0610}'..='\u{061a}'
+            | '\u{064b}'..='\u{065f}'
+            | '\u{0670}'
+            | '\u{06d6}'..='\u{06dc}'
+            | '\u{06df}'..='\u{06e4}'
+            | '\u{06e7}'
+            | '\u{06e8}'
+            | '\u{06ea}'..='\u{06ed}'
+            | '\u{0897}'..='\u{089f}'
+            | '\u{08ca}'..='\u{08e1}'
+            | '\u{08e3}'..='\u{08ff}'
+            | '\u{1ab0}'..='\u{1aff}'
+            | '\u{1dc0}'..='\u{1dff}'
+            | '\u{fb1e}'
+            | '\u{fe20}'..='\u{fe2f}'
+    )
+}
+
+/// Whether a mark written after `base` is ignored. `и` and `у` with a breve
+/// are `й` and `ў`, and `і` with a diaeresis is `ї`: letters of their own.
+fn drops_mark(base: Option<&char>, mark: char) -> bool {
+    base.is_some_and(|&base| {
+        base.is_alphabetic()
+            && !matches!(
+                (base, mark),
+                ('и' | 'И' | 'у' | 'У', '\u{0306}') | ('і' | 'І', '\u{0308}')
+            )
+    })
+}
+
+/// Whether composing may change `c` or join it to what precedes it: it is a
+/// combining mark, or NFC does not leave it as it is. The long runs of
+/// characters that are neither, of which Japanese, Russian and Greek text is
+/// made, are told apart without a table, so that such a text is not composed.
+fn may_combine(c: char) -> bool {
+    c >= '\u{300}'
+        && !matches!(
+            c,
+            '\u{388}'..='\u{482}'
+                | '\u{48a}'..='\u{52f}'
+                | '\u{3000}'..='\u{3029}'
+                | '\u{3030}'..='\u{3098}'
+                | '\u{309b}'..='\u{9fff}'
+                | '\u{ac00}'..='\u{d7a3}'
+                | '\u{ff00}'..='\u{ffef}'
+        )
+        && (canonical_combining_class(c) != 0
+            || !matches!(is_nfc_quick(std::iter::once(c)), IsNormalized::Yes))
+}
+
+/// Whether `c` belongs to the letter before it, as far as composing goes: a
+/// combining mark, or one of the parts that are written apart and compose with
+/// what precedes them, such as Hangul vowels and the second half of some Indic
+/// vowel signs.
+fn joins_letter(c: char) -> bool {
+    may_combine(c)
+        && (canonical_combining_class(c) != 0
+            || matches!(is_nfc_quick(std::iter::once(c)), IsNormalized::Maybe))
+}
+
+/// A stream put into NFC, letter by letter.
+struct Composed {
+    /// The characters, each with the place in the stream it came from.
+    chars: Vec<(char, usize)>,
+    /// The places that composing gathered into a character placed before them.
+    absorbed: Vec<bool>,
+}
+
+/// `input` in NFC, keeping the places. `None` when that changes nothing.
+/// `width` also reads halfwidth forms as their fullwidth ones, so that a mark
+/// written after a halfwidth kana composes with it.
+fn composed(input: &[(char, usize)], width: bool) -> Option<Composed> {
+    let mut out: Option<Composed> = None;
+    let mut start = 0;
+    while start < input.len() {
+        let mut end = start + 1;
+        while input.get(end).is_some_and(|&(c, _)| joins_letter(c)) {
+            end += 1;
+        }
+        let letter = &input[start..end];
+        let first = letter[0].0;
+        // A single character is in NFC already unless it has a canonical form
+        // of its own.
+        let changed = (letter.len() > 1
+            || (may_combine(first)
+                && matches!(is_nfc_quick(std::iter::once(first)), IsNormalized::No)))
+        .then(|| {
+            letter
+                .iter()
+                .enumerate()
+                .map(|(i, &(c, _))| {
+                    if width && i == 0 {
+                        normalize_width_char(c)
+                    } else {
+                        c
+                    }
+                })
+                .nfc()
+                .collect::<Vec<char>>()
+        })
+        .filter(|nfc| !nfc.iter().copied().eq(letter.iter().map(|&(c, _)| c)));
+        if let Some(nfc) = changed {
+            let out = out.get_or_insert_with(|| Composed {
+                chars: input[..start].to_vec(),
+                absorbed: vec![false; input.len()],
+            });
+            let place = letter[0].1;
+            out.chars.extend(nfc.into_iter().map(|c| (c, place)));
+            out.absorbed[start + 1..end].fill(true);
+        } else if let Some(out) = &mut out {
+            out.chars.extend_from_slice(letter);
+        }
+        start = end;
+    }
+    out
+}
+
+/// A precomposed letter without its marks.
+fn without_diacritics(c: char) -> char {
+    if c.is_ascii() {
+        return c;
+    }
+    let mut parts = std::iter::once(c).nfd();
+    let Some(base) = parts.next() else {
+        return c;
+    };
+    let mut marks = 0;
+    let only_marks = parts.all(|mark| {
+        marks += 1;
+        is_diacritic(mark) && drops_mark(Some(&base), mark)
+    });
+    if marks > 0 && only_marks {
+        base
+    } else {
+        c
+    }
+}
+
+/// A regular expression with its letters folded as the text is. Kana and
+/// precomposed letters are never regex syntax, so this can be done on the
+/// pattern as text.
+#[cfg(feature = "regex")]
+fn fold_pattern(pattern: &str, options: &SearchOptions) -> String {
+    let mut folded: Vec<char> = Vec::with_capacity(pattern.len());
+    for c in pattern.chars() {
+        let mut c = c;
+        if options.fold_diacritics {
+            if is_diacritic(c) && drops_mark(folded.last(), c) {
+                continue;
+            }
+            c = without_diacritics(c);
+        }
+        if options.fold_kana {
+            c = hiragana_to_katakana(c);
+        }
+        folded.push(c);
+    }
+    folded.into_iter().collect()
+}
+
+/// A stretch of places that all pass a test, kept from one hit to the next: the
+/// hits of a letter with very many marks would otherwise each walk all of them.
+#[derive(Default)]
+struct Run {
+    /// The stretch walked last: its first and last place. `None` before the
+    /// first walk.
+    walked: Option<(usize, usize)>,
+}
+
+impl Run {
+    /// The first place from `at` that fails `passes`; `len` when none does.
+    fn end(&mut self, at: usize, len: usize, passes: impl Fn(usize) -> bool) -> usize {
+        match self.walked {
+            Some((from, to)) if (from..=to).contains(&at) => to,
+            _ => {
+                let mut to = at;
+                while to < len && passes(to) {
+                    count_step();
+                    to += 1;
+                }
+                self.walked = Some((at, to));
+                to
+            }
+        }
+    }
+
+    /// The last place up to `at` that fails `passes`, or 0.
+    fn start(&mut self, at: usize, passes: impl Fn(usize) -> bool) -> usize {
+        if let Some((from, to)) = self.walked {
+            if (from..=to).contains(&at) {
+                return from;
+            }
+        }
+        let mut i = at;
+        while i > 0 && passes(i) {
+            if let Some((from, _)) = self.walked.filter(|&(_, to)| to == i) {
+                // What is left has been walked.
+                i = from;
+                break;
+            }
+            count_step();
+            i -= 1;
+        }
+        self.walked = Some((i, at));
+        i
+    }
+}
+
+/// The walks of [`matched_range`] over one stream.
+#[derive(Default)]
+struct Walks {
+    head: Run,
+    absorbed: Run,
+    ignored: Run,
+    format: Run,
+    tail: Run,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The places walked over to find the ranges of hits.
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn count_step() {
+    #[cfg(test)]
+    STEPS.with(|steps| steps.set(steps.get() + 1));
+}
+
+/// The places of `input` that a match of `start..end` in its normalized form
+/// stands for, or `None` when the options refuse the match. `absorbed` marks
+/// the places that composing gathered into an earlier one; it is empty when
+/// composing changed nothing.
+fn matched_range(
+    input: &[(char, usize)],
+    map: &[usize],
+    absorbed: &[bool],
+    boundaries: Option<&[bool]>,
+    options: &SearchOptions,
+    (start, end): (usize, usize),
+    walks: &mut Walks,
+) -> Option<(usize, usize)> {
+    let len = input.len();
+    let mut after = walks
+        .absorbed
+        .end(map[end - 1] + 1, absorbed.len(), |i| absorbed[i]);
+    // A match that begins at a mark takes the whole letter.
+    let first = walks.head.start(map[start], |i| joins_letter(input[i].0));
+    // Words are judged after the marks that the options ignore or compose.
+    let ignored = |c: char| {
+        (options.fold_diacritics && is_diacritic(c))
+            || (options.normalize_width && matches!(c, 'ﾞ' | 'ﾟ'))
+    };
+    if let Some(boundaries) = boundaries {
+        let next = walks.ignored.end(after, len, |i| ignored(input[i].0));
+        let next = walks
+            .format
+            .end(next, len, |i| words::is_format(input[i].0));
+        if !(boundaries[first] && boundaries[next]) {
+            return None;
+        }
+    }
+    // The marks of the last letter belong to the hit, so that its range does
+    // not cut a letter in two.
+    after = walks.tail.end(after, len, |i| {
+        ignored(input[i].0) || joins_letter(input[i].0)
+    });
+    Some((first, after))
 }
 
 /// The full-size kana a small kana stands for.
@@ -393,6 +737,20 @@ fn normalize_stream(
     options: &SearchOptions,
     collapse_whitespace: bool,
 ) -> (Vec<char>, Vec<usize>) {
+    // The loop is compiled twice, so that a search that does not ignore marks
+    // pays nothing for them.
+    if options.fold_diacritics {
+        normalize_chars::<true>(input, options, collapse_whitespace)
+    } else {
+        normalize_chars::<false>(input, options, collapse_whitespace)
+    }
+}
+
+fn normalize_chars<const FOLD_DIACRITICS: bool>(
+    input: &[(char, usize)],
+    options: &SearchOptions,
+    collapse_whitespace: bool,
+) -> (Vec<char>, Vec<usize>) {
     let mut out: Vec<char> = Vec::new();
     let mut map: Vec<usize> = Vec::new();
     for &(c, orig) in input {
@@ -411,6 +769,14 @@ fn normalize_stream(
         }
         let c = if options.normalize_width {
             normalize_width_char(c)
+        } else {
+            c
+        };
+        let c = if FOLD_DIACRITICS {
+            if is_diacritic(c) && drops_mark(out.last(), c) {
+                continue;
+            }
+            without_diacritics(c)
         } else {
             c
         };
@@ -520,16 +886,17 @@ pub fn search_book_each(
         return Err(SearchError::QueryTooLong);
     }
 
+    // The query is searched in its composed form, as the text is.
+    let query_chars: Vec<(char, usize)> = query.chars().enumerate().map(|(i, c)| (c, i)).collect();
+    let composed_query =
+        composed(&query_chars, options.normalize_width).map(|composed| composed.chars);
+    let query_chars = composed_query.unwrap_or(query_chars);
+
     #[cfg(feature = "regex")]
     let compiled = if options.regex {
-        // Hiragana is never regex syntax, so the pattern can be folded as text.
-        let pattern: String = if options.fold_kana {
-            query.chars().map(hiragana_to_katakana).collect()
-        } else {
-            query.to_string()
-        };
+        let pattern: String = query_chars.iter().map(|&(c, _)| c).collect();
         Some(
-            regex::RegexBuilder::new(&pattern)
+            regex::RegexBuilder::new(&fold_pattern(&pattern, options))
                 .case_insensitive(!options.case_sensitive)
                 .size_limit(1 << 20)
                 .dfa_size_limit(1 << 20)
@@ -553,16 +920,15 @@ pub fn search_book_each(
     let plain_query: Vec<char> = if options.regex {
         Vec::new()
     } else {
-        let input: Vec<(char, usize)> = query.chars().enumerate().map(|(i, c)| (c, i)).collect();
-        let (mut q, _) = normalize_stream(&input, options, true);
+        let (mut q, _) = normalize_stream(&query_chars, options, true);
         if q.last() == Some(&' ') {
             q.pop();
         }
-        if q.len() > MAX_PLAIN_QUERY_CHARS {
-            return Err(SearchError::QueryTooLong);
-        }
         q
     };
+    if plain_query.len() > MAX_PLAIN_QUERY_CHARS {
+        return Err(SearchError::QueryTooLong);
+    }
     if !options.regex && plain_query.is_empty() {
         return Ok(0);
     }
@@ -613,21 +979,56 @@ pub fn search_book_each(
         // text with readings is built.
         let mut text_hits: Vec<(usize, usize)> = Vec::new();
         {
+            // Whether composing may have anything to do is noted on the way.
+            let mut marks = false;
             let input: Vec<(char, usize)> = plain
                 .iter()
-                .copied()
                 .enumerate()
-                .map(|(i, c)| (c, i))
+                .map(|(i, &c)| {
+                    marks |= may_combine(c);
+                    (c, i)
+                })
                 .collect();
-            let (norm, map) = normalize_stream(&input, &text_options, true);
+            let composed_text = marks
+                .then(|| composed(&input, options.normalize_width))
+                .flatten();
+            let (stream, absorbed) = match &composed_text {
+                Some(composed) => (&composed.chars, &composed.absorbed[..]),
+                None => (&input, &[][..]),
+            };
+            let (norm, map) = normalize_stream(stream, &text_options, true);
             let in_text = |start: usize| norm[start..start + q.len()] == q[..];
+            let boundaries = options.whole_words.then(|| words::word_boundaries(&plain));
+            // Two matches within one letter give the same hit once.
+            let mut reached = 0;
+            let mut walks = Walks::default();
+            let mut text_range = |start: usize, end: usize| {
+                if map[end - 1] < reached {
+                    return None;
+                }
+                let range = matched_range(
+                    &input,
+                    &map,
+                    absorbed,
+                    boundaries.as_deref(),
+                    options,
+                    (start, end),
+                    &mut walks,
+                )
+                .filter(|range| range.1 > reached)?;
+                reached = range.1;
+                Some(range)
+            };
             if readings.is_empty() {
                 let more = for_each_match(
                     &norm,
                     compiled.as_ref(),
                     q.len(),
                     in_text,
-                    &mut |start, end| deliver(map[start], map[end - 1] + 1, false),
+                    &mut |start, end| match text_range(start, end) {
+                        Some((start, end)) => deliver(start, end, false),
+                        None => true,
+                    },
                 );
                 if !more {
                     return Ok(delivered);
@@ -640,14 +1041,23 @@ pub fn search_book_each(
                 q.len(),
                 in_text,
                 &mut |start, end| {
-                    text_hits.push((map[start], map[end - 1] + 1));
+                    text_hits.extend(text_range(start, end));
                     true
                 },
             );
         }
 
         let (input, spans) = with_readings(&plain, &readings);
-        let (norm, map) = normalize_stream(&input, &text_options, true);
+        let composed_text = composed(&input, options.normalize_width);
+        let (stream, absorbed) = match &composed_text {
+            Some(composed) => (&composed.chars, &composed.absorbed[..]),
+            None => (&input, &[][..]),
+        };
+        let (norm, map) = normalize_stream(stream, &text_options, true);
+        let boundaries = options.whole_words.then(|| {
+            let chars: Vec<char> = input.iter().map(|&(c, _)| c).collect();
+            words::word_boundaries(&chars)
+        });
         let from_reading = |i: usize| spans[map[i]].from_reading;
         let full: Vec<Option<char>> = q.iter().map(|&c| full_size_kana(c)).collect();
         let in_reading = |start: usize| {
@@ -658,6 +1068,8 @@ pub fn search_book_each(
         };
         let mut reading_hits: Vec<(usize, usize)> = Vec::new();
         let mut last = None;
+        let mut reached = 0;
+        let mut walks = Walks::default();
         for_each_match(
             &norm,
             compiled.as_ref(),
@@ -665,11 +1077,21 @@ pub fn search_book_each(
             in_reading,
             &mut |start, end| {
                 // Matches that touch no reading are the text matches again.
-                if (start..end).any(from_reading) {
-                    let range = (
-                        spans[map[start]].start as usize,
-                        spans[map[end - 1]].end as usize,
-                    );
+                if !(start..end).any(from_reading) || map[end - 1] < reached {
+                    return true;
+                }
+                let matched = matched_range(
+                    &input,
+                    &map,
+                    absorbed,
+                    boundaries.as_deref(),
+                    options,
+                    (start, end),
+                    &mut walks,
+                );
+                if let Some((first, after)) = matched {
+                    reached = after;
+                    let range = (spans[first].start as usize, spans[after - 1].end as usize);
                     // Two matches inside one reading cover the same base.
                     if last != Some(range) && !same_spot(&text_hits, range) {
                         reading_hits.push(range);
@@ -937,5 +1359,276 @@ mod tests {
         );
         assert!(found(&spaced, "artificiallife", &on).is_empty());
         assert_eq!(found(&spaced, "ほか", &on), by_reading(&["他"]));
+    }
+
+    #[test]
+    fn marks_on_letters_can_be_ignored() {
+        let text = book("<p>Café cafe\u{301}s piñata Ångström йод ёж が ≠ \u{5e9}\u{5c1}\u{5b8}\u{5dc} \u{623}\u{64e}\u{628}</p>");
+        let on = SearchOptions {
+            fold_diacritics: true,
+            ..SearchOptions::default()
+        };
+        assert!(found(&text, "cafe", &SearchOptions::default()).is_empty());
+        let mut loose = on;
+        loose.case_sensitive = false;
+        assert_eq!(
+            found(&text, "cafe", &loose),
+            in_text(&["Café", "cafe\u{301}"])
+        );
+        assert_eq!(found(&text, "café", &on), in_text(&["cafe\u{301}"]));
+        assert_eq!(found(&text, "pinata", &on), in_text(&["piñata"]));
+        assert_eq!(found(&text, "angstrom", &loose), in_text(&["Ångström"]));
+        assert!(found(&text, "иод", &on).is_empty());
+        assert_eq!(found(&text, "еж", &on), in_text(&["ёж"]));
+        assert!(found(&text, "か", &on).is_empty());
+        assert!(found(&text, "=", &on).is_empty());
+        assert_eq!(
+            found(&text, "\u{5e9}\u{5dc}", &on),
+            in_text(&["\u{5e9}\u{5c1}\u{5b8}\u{5dc}"])
+        );
+        assert_eq!(
+            found(&text, "\u{627}\u{628}", &on),
+            in_text(&["\u{623}\u{64e}\u{628}"])
+        );
+        assert!(found(&text, "\u{301}", &on).is_empty());
+    }
+
+    #[test]
+    fn composed_and_decomposed_letters_give_the_same_results() {
+        let plain = SearchOptions::default();
+        let text = book("<p>\u{e9}-e\u{301} \u{304c}-\u{304b}\u{3099} \u{d55c}-\u{1112}\u{1161}\u{11ab} \u{212b}</p>");
+        for query in ["\u{e9}", "e\u{301}"] {
+            assert_eq!(
+                found(&text, query, &plain),
+                in_text(&["\u{e9}", "e\u{301}"])
+            );
+        }
+        for query in ["\u{304c}", "\u{304b}\u{3099}"] {
+            assert_eq!(
+                found(&text, query, &plain),
+                in_text(&["\u{304c}", "\u{304b}\u{3099}"])
+            );
+        }
+        for query in ["\u{d55c}", "\u{1112}\u{1161}\u{11ab}"] {
+            assert_eq!(
+                found(&text, query, &plain),
+                in_text(&["\u{d55c}", "\u{1112}\u{1161}\u{11ab}"])
+            );
+        }
+        assert_eq!(found(&text, "\u{c5}", &plain), in_text(&["\u{212b}"]));
+        // A letter is not found as a part of itself, in either form.
+        for query in ["e", "\u{304b}", "\u{301}", "\u{3099}", "\u{1112}"] {
+            assert!(found(&text, query, &plain).is_empty(), "{query:?}");
+        }
+        let halfwidth = book("<p>ｶﾞﾗｽ ｶ\u{3099}</p>");
+        let width = SearchOptions {
+            normalize_width: true,
+            ..plain
+        };
+        assert_eq!(
+            found(&halfwidth, "ガ", &width),
+            in_text(&["ｶﾞ", "ｶ\u{3099}"])
+        );
+        assert_eq!(
+            found(&halfwidth, "カ\u{3099}", &width),
+            in_text(&["ｶﾞ", "ｶ\u{3099}"])
+        );
+        assert!(found(&halfwidth, "カ", &width).is_empty());
+    }
+
+    #[test]
+    fn marks_in_any_equivalent_order_and_two_part_vowels_compose() {
+        let plain = SearchOptions::default();
+        // A mark that composes with nothing stands between the letter and the
+        // one that does; two marks in the order that is not canonical; and a
+        // Bengali vowel written in its two parts.
+        let text = book("<p>e\u{331}\u{301} x e\u{301}\u{323} y \u{995}\u{9c7}\u{9be}</p>");
+        assert_eq!(
+            found(&text, "\u{e9}\u{331}", &plain),
+            in_text(&["e\u{331}\u{301}"])
+        );
+        assert_eq!(
+            found(&text, "\u{1eb9}\u{301}", &plain),
+            in_text(&["e\u{301}\u{323}"])
+        );
+        assert_eq!(
+            found(&text, "\u{995}\u{9cb}", &plain),
+            in_text(&["\u{995}\u{9c7}\u{9be}"])
+        );
+        // A mark with no character of its own is found, with its letter.
+        assert_eq!(
+            found(&text, "\u{331}", &plain),
+            in_text(&["e\u{331}\u{301}"])
+        );
+    }
+
+    #[test]
+    fn overlapping_forms_give_each_hit_once() {
+        // Composed, the text is `ééa`; only one place holds `ée`.
+        let text = book("<p>e\u{301}e\u{301}e</p>");
+        assert_eq!(
+            found(&text, "e\u{301}e", &SearchOptions::default()),
+            in_text(&["e\u{301}e"])
+        );
+    }
+
+    #[test]
+    fn the_walks_over_a_long_run_of_marks_are_done_once() {
+        // One letter with thousands of marks that no letter composes with, and
+        // one with thousands of format characters after it.
+        let marks = "\u{35f}".repeat(3_000);
+        let joiners = "\u{200d}".repeat(3_000);
+        let ruby = format!("<ruby>a<rt>x{marks}</rt></ruby>");
+        let book = book(&format!("<p>q{marks} q{joiners} {ruby}</p>"));
+        let chars = 4 * 3_000;
+        for (query, regex) in [(".", true), ("\u{35f}", false), ("\u{200d}", false)] {
+            if regex && !cfg!(feature = "regex") {
+                continue;
+            }
+            for (whole_words, readings) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let options = SearchOptions {
+                    regex,
+                    whole_words,
+                    readings,
+                    ..Default::default()
+                };
+                STEPS.with(|steps| steps.set(0));
+                search_book(&book, query, &options).unwrap();
+                let steps = STEPS.with(|steps| steps.get());
+                assert!(
+                    steps <= 6 * chars,
+                    "{query:?} {whole_words} {readings}: {steps}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hits_are_handed_over_as_they_are_found_in_a_chapter_with_marks() {
+        let text = book(&format!("<p>{}</p>", "e\u{301} ".repeat(100)));
+        let two = SearchOptions {
+            max_hits: 2,
+            ..SearchOptions::default()
+        };
+        assert_eq!(search_book(&text, "\u{e9}", &two).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn every_character_composing_changes_is_let_through() {
+        for c in (0..=0x10_ffff).filter_map(char::from_u32) {
+            if may_combine(c) {
+                continue;
+            }
+            assert_eq!(canonical_combining_class(c), 0, "{c:?}");
+            assert!(
+                matches!(is_nfc_quick(std::iter::once(c)), IsNormalized::Yes),
+                "{c:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "regex")]
+    #[test]
+    fn a_regular_expression_finds_composed_and_decomposed_letters() {
+        let text = book("<p>\u{e9} e\u{301}</p>");
+        let regex = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
+        for pattern in ["[\u{e9}]", "e\u{301}", "."] {
+            let found = found(&text, pattern, &regex);
+            assert_eq!(
+                found.iter().filter(|hit| hit.0 != " ").count(),
+                2,
+                "{pattern}: {found:?}"
+            );
+        }
+        assert!(found(&text, "e", &regex).is_empty());
+    }
+
+    #[test]
+    fn composed_letters_are_found_through_readings() {
+        let ruby = book("<p><ruby>雅<rt>\u{304b}\u{3099}</rt></ruby></p>");
+        assert_eq!(
+            found(&ruby, "\u{304c}", &readings_on()),
+            by_reading(&["雅"])
+        );
+    }
+
+    #[test]
+    fn a_dotted_capital_i_and_letters_of_their_own() {
+        let loose = SearchOptions {
+            fold_diacritics: true,
+            case_sensitive: false,
+            ..SearchOptions::default()
+        };
+        let text = book("<p>\u{130}stanbul \u{45e} \u{457}</p>");
+        assert_eq!(
+            found(&text, "istanbul", &loose),
+            in_text(&["\u{130}stanbul"])
+        );
+        assert!(found(&text, "\u{443}", &loose).is_empty());
+        assert!(found(&text, "\u{456}", &loose).is_empty());
+    }
+
+    #[test]
+    fn whole_words_stop_at_uax29_boundaries() {
+        let on = SearchOptions {
+            whole_words: true,
+            ..SearchOptions::default()
+        };
+        let text = book("<p>cat catalog bobcat cat\u{ad}. cat\u{301} カメラとカメ。日本語の本</p>");
+        assert_eq!(found(&text, "cat", &on), in_text(&["cat", "cat"]));
+        assert_eq!(found(&text, "カメ", &on), in_text(&["カメ"]));
+        assert_eq!(found(&text, "本", &on), in_text(&["本", "本"]));
+        assert_eq!(found(&text, "の", &on), in_text(&["の"]));
+        let folded = SearchOptions {
+            fold_diacritics: true,
+            ..on
+        };
+        assert_eq!(found(&text, "cat", &folded).len(), 3);
+        assert_eq!(found(&text, "cat", &folded)[2].0, "cat\u{301}");
+        let width = SearchOptions {
+            normalize_width: true,
+            ..on
+        };
+        let halfwidth = book("<p>ｶﾞﾗｽの</p>");
+        assert_eq!(found(&halfwidth, "ガラス", &width), in_text(&["ｶﾞﾗｽ"]));
+        assert!(found(&halfwidth, "カ", &width).is_empty());
+    }
+
+    #[test]
+    fn folding_and_whole_words_apply_to_readings() {
+        let ruby =
+            book("<p><ruby>東京<rt>トーキョー</rt></ruby>と<ruby>喫茶<rt>Café</rt></ruby></p>");
+        let on = SearchOptions {
+            whole_words: true,
+            fold_diacritics: true,
+            fold_kana: true,
+            normalize_width: true,
+            case_sensitive: false,
+            ..readings_on()
+        };
+        assert_eq!(found(&ruby, "とーきょー", &on), by_reading(&["東京"]));
+        assert!(found(&ruby, "トー", &on).is_empty());
+        assert_eq!(found(&ruby, "ｃａｆｅ", &on), by_reading(&["喫茶"]));
+        assert!(found(&ruby, "caf", &on).is_empty());
+    }
+
+    #[cfg(feature = "regex")]
+    #[test]
+    fn a_regular_expression_is_folded_and_checked_for_words() {
+        let text = book("<p>Café cafés</p>");
+        let on = SearchOptions {
+            regex: true,
+            fold_diacritics: true,
+            whole_words: true,
+            case_sensitive: false,
+            ..SearchOptions::default()
+        };
+        assert_eq!(found(&text, "caf[é]", &on), in_text(&["Café"]));
+        assert_eq!(found(&text, "cafés?", &on), in_text(&["Café", "cafés"]));
     }
 }
