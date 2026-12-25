@@ -448,6 +448,53 @@ fn close_ruby(
     }
 }
 
+/// 章の `html` と `body` の要素。開きタグの `class`・`id`・`style`・`epub:type` と、`html` の言語を持つ。
+/// 書いていない要素は、属性の無い要素になる。本文は読まず、`body` の開きタグで終わる。
+pub(crate) fn root_elements(xhtml: &str) -> [ElemRef; 2] {
+    let cleaned = prepare(xhtml);
+    let mut interner = Interner::default();
+    let mut elements = [ElemRef::new("html"), ElemRef::new("body")];
+    let mut lexer = Lexer::new(&cleaned);
+    while let Some(lexeme) = lexer.next_lexeme() {
+        let Some(tag) = lexer.body(&lexeme) else {
+            continue;
+        };
+        if tag.starts_with('/') {
+            continue;
+        }
+        let name = tag_local_name(tag);
+        let at = match name.as_str() {
+            "html" => 0,
+            "body" => 1,
+            _ => continue,
+        };
+        let attrs = ElemAttrs::read(tag);
+        let mut element = ElemRef::new(&name);
+        element.set_own(
+            interner.opt(attrs.class()),
+            attrs.id().map(|v| Tag::from(v.as_ref())),
+            OwnData {
+                style: attrs.style(),
+                epub_type: attrs.epub_type().map(Cow::into_owned),
+                href: None,
+            },
+            1,
+            1,
+        );
+        if at == 0 {
+            let language = root_language_attrs(tag);
+            if !language.is_empty() {
+                element.set_attrs(language);
+            }
+        }
+        elements[at] = element;
+        if at == 1 {
+            break;
+        }
+    }
+    elements
+}
+
 pub(crate) fn parse_chapter_inner(
     xhtml: &str,
     chapter_href: &str,

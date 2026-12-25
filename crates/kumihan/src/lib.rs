@@ -1271,6 +1271,8 @@ pub struct LayoutSettings {
     /// Writing direction. `None` follows the book.
     ///
     /// Against the book's CSS: `Some` overrides the direction of the book, `None` follows it.
+    /// Setting the book's own direction leaves the chapters and elements that the book writes in
+    /// the other direction as they are.
     pub writing_mode: Option<WritingMode>,
     /// Theme text colour (RGBA). `None` keeps the book's CSS.
     ///

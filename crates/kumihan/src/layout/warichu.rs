@@ -483,6 +483,25 @@ mod tests {
             panic!("割注のまま残る");
         };
         assert!(matches!(content[..], [Item::Space(_)]));
+
+        // 残りが 2 つの改行で始まる形。
+        let item = Item::Warichu {
+            content: vec![
+                Item::Space(10.0),
+                Item::Space(100.0),
+                Item::Break(crate::display::NO_BREAK_OFFSET),
+                Item::Break(crate::display::NO_BREAK_OFFSET),
+                Item::Space(10.0),
+            ],
+            split: 2,
+            size: 20.0,
+            outer: super::Outer::default(),
+        };
+        let (_, rest) = super::split(&item, 20.0, false).unwrap();
+        let Item::Warichu { content, .. } = rest else {
+            panic!("割注のまま残る");
+        };
+        assert!(matches!(content[..], [Item::Space(_)]));
     }
 
     /// 割注の 2 行は、外の 1 行の中身になる。行の一覧・キャレット・当たり判定は、割注の字の

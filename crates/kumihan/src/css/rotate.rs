@@ -315,3 +315,19 @@ pub(super) fn rotate(style: &mut ComputedStyle, from: Flow, to: Flow, keep_size:
         style.aspect_ratio = style.aspect_ratio.filter(|r| *r > 0.0).map(|r| 1.0 / r);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sideways_lr_starts_its_lines_at_the_bottom() {
+        let flow = Flow::of(Some(ElementWritingMode::SidewaysLr), false, false);
+        assert_eq!(flow.sides(), [LEFT, TOP, RIGHT, BOTTOM]);
+        // `direction` は、この向きの辺の割り当てを変えない。
+        assert_eq!(
+            Flow::of(Some(ElementWritingMode::SidewaysLr), true, false),
+            flow
+        );
+    }
+}
