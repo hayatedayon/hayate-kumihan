@@ -563,6 +563,8 @@ impl PaginationCache {
     /// ranges of pages that hold formulas,
     /// when Latin words began to be split with the bundled dictionary of American English,
     /// when Latin words in vertical text stopped being cut between letters,
+    /// when hanging punctuation in table cells and columns stopped going past the space
+    /// beside them,
     /// and when the fonts of a book entered the book key.
     pub const FORMAT: u32 = 13;
 

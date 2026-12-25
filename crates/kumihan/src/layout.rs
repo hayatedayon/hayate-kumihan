@@ -9592,6 +9592,9 @@ struct LineBreaker<'a> {
     line_break: LineBreak,
     /// `hanging-punctuation`: allow punctuation to hang.
     hanging: bool,
+    /// 行末の約物を行の外へ出してよい幅。隣に箱が並ぶ所（表のセルの内側の余白、段組みの段の間）
+    /// まで。ほかは限らない。
+    overflow_room: f32,
     /// `text-align-last`.
     align_last: Option<TextAlign>,
     /// `white-space: nowrap` / `pre`: no soft breaks.
@@ -9680,6 +9683,7 @@ impl<'a> LineBreaker<'a> {
             pending_align: None,
             line_break: LineBreak::Normal,
             hanging: false,
+            overflow_room: f32::INFINITY,
             align_last: None,
             nowrap: false,
             break_long_words: false,
@@ -10435,9 +10439,10 @@ impl<'a> LineBreaker<'a> {
                         .any(|c| !hanging_punctuation(c));
                     let hang = meaningful <= 1
                         || (!followed
-                            && (head_char.map(hanging_punctuation).unwrap_or(false)
-                                || self.hanging
-                                || overflow <= adv * 0.5));
+                            && (self.hanging
+                                || (overflow <= self.overflow_room
+                                    && (head_char.map(hanging_punctuation).unwrap_or(false)
+                                        || overflow <= adv * 0.5))));
                     if hang {
                         // ぶら下げ / 追い込み: keep this item and
                         // any following head-prohibited run on
@@ -12084,7 +12089,8 @@ fn cell_content_len(cell: &TableCell) -> f32 {
 }
 
 /// Min-content length of a cell: the longest unbreakable unit
-/// (one glyph, one sideways word, one ruby base). Below this a
+/// (one glyph, one sideways word, one ruby base, or the glyphs that
+/// kinsoku keeps on one line). Below this a
 /// column would clip content instead of wrapping it.
 /// 組にして、式を縮めない幅と、下限まで縮めた幅を返す。式の無いセルでは 2 つは同じ。
 fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
@@ -12096,6 +12102,8 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
     let mut count = 0usize;
     // 直前の字の項目との間の空き。つながる並びの中なら、並びの幅に含める。
     let mut space = 0.0f32;
+    // 直前の字の項目の末尾が、行末に置けない字（始め括弧など）か。
+    let mut after_opening = false;
     for item in &cell.items {
         if let Item::Space(width) = item {
             space += width;
@@ -12109,6 +12117,11 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
             (run, count, space) = (0.0, 0, 0.0);
         }
         if matches!(item, Item::Indent(_) | Item::Space(_) | Item::Break(_)) {
+            after_opening &= !matches!(item, Item::Break(_));
+            continue;
+        }
+        // 場所を取らない字（方向の制御や重ねる記号）は、前後の字のつながりを変えない。
+        if matches!(item, Item::Glyph(_)) && item.advance() == 0.0 {
             continue;
         }
         // `anywhere` の字は、どこでも折り返せるものとして最小の幅を数える。
@@ -12116,6 +12129,7 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
             best = best.max(width);
             shrunk = shrunk.max(width);
             (run, count) = (0.0, 0);
+            after_opening = false;
             continue;
         }
         if let Item::Math { extra, .. } = item {
@@ -12127,10 +12141,18 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
             continue;
         }
         let gap = std::mem::take(&mut space);
+        // 行頭に置けない約物は前の字と、行末に置けない括弧は次の字と、行を分けられない。分けて
+        // 数えると列がその分狭くなり、行が列の外へ出る。
+        let was_after = std::mem::replace(
+            &mut after_opening,
+            item.kinsoku_tail_char().is_some_and(end_prohibited),
+        );
+        let glued =
+            item.joined() || was_after || item.kinsoku_head_char().is_some_and(head_prohibited);
         // 分けられる語は、割らずに断片の幅を順に数える。
         if let Item::Sideways(word, Some(split)) = item {
             let mut start = 0;
-            let mut first = item.joined() && count < MAX_JOINED;
+            let mut first = glued && count < MAX_JOINED;
             for &point in split.points.iter().chain(std::iter::once(&word.len())) {
                 let width: f32 = word
                     .get(start..point)
@@ -12157,7 +12179,7 @@ fn cell_min_content_len(cell: &TableCell) -> (f32, f32) {
             }
             continue;
         }
-        if item.joined() && count < MAX_JOINED {
+        if glued && count < MAX_JOINED {
             run += gap + item.advance();
             count += 1;
         } else {
@@ -12618,6 +12640,7 @@ fn emit_table(
     let wrap = |cell: &TableCell, len: f32| -> Vec<Line> {
         let mut breaker = LineBreaker::new(&cell.items);
         breaker.shared = Some(shared);
+        breaker.overflow_room = pad_of(cell);
         let mut lines = Vec::new();
         while let Some(line) = breaker.next_line(len.max(10.0)) {
             lines.push(line);
@@ -15811,6 +15834,9 @@ fn layout_chapters_inner(
                     };
                     let mut breaker = LineBreaker::with_style(items, *align, break_style);
                     breaker.shared = Some(run.shared);
+                    // 隣の段の字に重ならないように、ぶら下げは段の間まで。
+                    // 行を分けるときは段に配る前で、最後の段かどうかは分からないので、どの段も同じにする。
+                    breaker.overflow_room = gap;
                     let mut lines: Vec<Line> = Vec::new();
                     loop {
                         let max_len = match intrusion {
@@ -17027,6 +17053,60 @@ mod table_alloc_tests {
             (widths[0] - 420.0).abs() < 0.01 && widths[1] > 60.0 && widths[1] < 80.0,
             "{widths:?}"
         );
+    }
+
+    #[test]
+    fn a_joined_opening_bracket_keeps_the_next_glyph() {
+        let mut fs = FontSystem::new();
+        fs.db_mut()
+            .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
+        let mut shaper = Shaper::new(&mut fs);
+        let style =
+            RunStyle::from_computed(&ComputedStyle::default(), &LayoutSettings::default(), &[]);
+        let mut items = Vec::new();
+        push_horizontal_text(&mut shaper, "あ「い", 20.0, &style, 0, &mut items);
+        items.retain(|i| matches!(i, Item::Glyph(_)));
+        items[1].first_glyph_mut().unwrap().joined = true;
+        let want: f32 = items.iter().map(Item::advance).sum();
+        let cell = TableCell {
+            items,
+            background: None,
+            border: None,
+            padding: 0.0,
+            colspan: 1,
+            rowspan: 1,
+            width: None,
+            min_width: None,
+            max_width: None,
+        };
+        assert_eq!(cell_min_content_len(&cell).0, want);
+    }
+
+    #[test]
+    fn an_invisible_character_does_not_part_an_opening_bracket() {
+        let mut fs = FontSystem::new();
+        fs.db_mut()
+            .load_font_data(include_bytes!("../tests/fonts/HayateTestSerif.ttf").to_vec());
+        let mut shaper = Shaper::new(&mut fs);
+        let style =
+            RunStyle::from_computed(&ComputedStyle::default(), &LayoutSettings::default(), &[]);
+        let mut items = Vec::new();
+        push_horizontal_text(&mut shaper, "「\u{200e}い", 20.0, &style, 0, &mut items);
+        items.retain(|i| matches!(i, Item::Glyph(_)));
+        assert_eq!(items.len(), 3);
+        let want: f32 = items.iter().map(Item::advance).sum();
+        let cell = TableCell {
+            items,
+            background: None,
+            border: None,
+            padding: 0.0,
+            colspan: 1,
+            rowspan: 1,
+            width: None,
+            min_width: None,
+            max_width: None,
+        };
+        assert_eq!(cell_min_content_len(&cell).0, want);
     }
 }
 
