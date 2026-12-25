@@ -4,6 +4,8 @@ use super::svg::{decode_svg, SvgBookImages, SvgFontDb};
 use crate::display::{DecodedImage, ImageHandle, ImageId};
 use std::sync::Arc;
 
+use image::metadata::Orientation;
+
 /// Decoded-image caps. EPUBs are untrusted input: a small
 /// compressed file must not expand into a gigapixel bitmap
 /// (decompression bomb). 8192px sides and a 128 MiB allocation
@@ -170,6 +172,8 @@ pub(super) fn charge_decoded_bytes(bytes: usize) -> bool {
 pub(crate) fn image_handle(
     bytes: Arc<[u8]>,
     href: Option<&str>,
+    // ファイルの向きの情報（EXIF）のとおりに向ける（`image-orientation: from-image`）。
+    from_image: bool,
     svg_fonts: Option<&Arc<SvgFontDb>>,
 ) -> Option<ImageHandle> {
     if let Some(svg) = decode_svg(&bytes, svg_fonts, None) {
@@ -177,7 +181,7 @@ pub(crate) fn image_handle(
         return charge_decoded_bytes(svg.rgba.len())
             .then(|| ImageHandle::rasterized(ImageId::of_bytes(&bytes), svg, href));
     }
-    ImageHandle::encoded(bytes, href).ok()
+    ImageHandle::encoded(bytes, href, from_image).ok()
 }
 
 /// SVG's decoded pixels for an `<svg>` written in a chapter, with its
@@ -188,7 +192,7 @@ pub(crate) fn decode_image(
     bytes: &[u8],
     svg_fonts: Option<&Arc<SvgFontDb>>,
 ) -> Option<ImageHandle> {
-    image_handle(bytes.into(), None, svg_fonts)
+    image_handle(bytes.into(), None, true, svg_fonts)
 }
 
 /// 章の本文に書かれた `<svg>` を画像にする。[`image_handle`] の SVG と同じだが、`<svg>` の中の
@@ -213,7 +217,10 @@ pub(crate) fn decode_pixels(
     bytes: &[u8],
     svg_fonts: Option<&Arc<SvgFontDb>>,
 ) -> Option<Arc<DecodedImage>> {
-    let decoded = decode_svg(bytes, svg_fonts, None).or_else(|| decode_raster(bytes).ok())?;
+    let decoded = decode_svg(bytes, svg_fonts, None).or_else(|| {
+        let (_, _, orientation) = raster_size(bytes, true).ok()?;
+        decode_raster(bytes, orientation).ok()
+    })?;
     // 復号した合計の上限（`DecodeBudgetGuard` の間だけ効く）。
     charge_decoded_bytes(decoded.rgba.len()).then_some(decoded)
 }
@@ -240,9 +247,14 @@ fn raster_error(error: &image::ImageError) -> crate::Error {
     crate::Error::new(kind, format!("the image cannot be decoded: {error}"))
 }
 
-/// ヘッダーだけを読んで、ラスター画像の幅と高さを返す。[`decode_raster`] が上限で
-/// 断る大きさは、ここで断る。
-pub(crate) fn raster_size(bytes: &[u8]) -> crate::Result<(u32, u32)> {
+/// ヘッダーだけを読んで、ラスター画像の幅と高さと、掛ける向きを返す。`from_image` なら
+/// ファイルの向きの情報（EXIF）を読み、幅と高さは向けた後のもの。[`decode_raster`] が
+/// 上限で断る大きさは、ここで断る。
+pub(crate) fn raster_size(
+    bytes: &[u8],
+    from_image: bool,
+) -> crate::Result<(u32, u32, Orientation)> {
+    use image::metadata::Orientation;
     use image::ImageDecoder as _;
     let decoder = raster_reader(bytes)?
         .into_decoder()
@@ -260,15 +272,99 @@ pub(crate) fn raster_size(bytes: &[u8]) -> crate::Result<(u32, u32)> {
             "the image has no pixels",
         ));
     }
-    Ok((width, height))
+    let orientation = if from_image {
+        exif_orientation(bytes)
+    } else {
+        Orientation::NoTransforms
+    };
+    let (width, height) = if crate::image::swaps_axes(orientation) {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    Ok((width, height, orientation))
+}
+
+/// ファイルの向きの情報（EXIF）。大きさを読む道と画素にする道は、どちらもこれで読む。
+/// JPEG・PNG・WebP のほかと、読めないときは、向けない。
+pub(crate) fn exif_orientation(bytes: &[u8]) -> Orientation {
+    use image::ImageDecoder as _;
+    // 器を作ると JPEG は全部を写すので、向きの情報を持たないファイルは先に外す。
+    if !may_hold_orientation(bytes) {
+        return Orientation::NoTransforms;
+    }
+    let read = || {
+        raster_reader(bytes)
+            .ok()?
+            .into_decoder()
+            .ok()?
+            .orientation()
+            .ok()
+    };
+    std::panic::catch_unwind(read)
+        .ok()
+        .flatten()
+        .unwrap_or(Orientation::NoTransforms)
+}
+
+/// JPEG の Exif の区切り、PNG の `eXIf`、WebP の `EXIF` があるかを、区切りの見出しだけで見る。
+/// JPEG の並びが崩れているときは、復号器に任せる（`true`）。
+fn may_hold_orientation(bytes: &[u8]) -> bool {
+    let at = |from: usize, length: usize| bytes.get(from..from.checked_add(length)?);
+    let number = |from: usize| at(from, 4).and_then(|b| <[u8; 4]>::try_from(b).ok());
+    if bytes.starts_with(&[0xff, 0xd8]) {
+        let mut i = 2usize;
+        while let Some(&[fill, marker]) = at(i, 2) {
+            if fill != 0xff {
+                return true;
+            }
+            match marker {
+                0xff => i += 1,
+                0xd9 | 0xda => return false,
+                0x01 | 0xd0..=0xd8 => i += 2,
+                _ => {
+                    if marker == 0xe1 && at(i + 4, 6) == Some(b"Exif\0\0") {
+                        return true;
+                    }
+                    let Some(&[high, low]) = at(i + 2, 2) else {
+                        return false;
+                    };
+                    i += 2 + usize::from(u16::from_be_bytes([high, low]));
+                }
+            }
+        }
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let mut i = 8usize;
+        while let (Some(length), Some(kind)) = (number(i), at(i + 4, 4)) {
+            match kind {
+                b"eXIf" => return true,
+                b"IEND" => return false,
+                _ => i = i.saturating_add(12 + u32::from_be_bytes(length) as usize),
+            }
+        }
+    } else if bytes.starts_with(b"RIFF") && at(8, 4) == Some(b"WEBP") {
+        let mut i = 12usize;
+        while let (Some(kind), Some(length)) = (at(i, 4), number(i + 4)) {
+            if kind == b"EXIF" {
+                return true;
+            }
+            let length = u32::from_le_bytes(length) as usize;
+            i = i.saturating_add(8 + length + length % 2);
+        }
+    }
+    false
 }
 
 /// ラスター画像を、描画器が描く形（乗算済みの RGBA）の画素にする。
-pub(crate) fn decode_raster(bytes: &[u8]) -> crate::Result<Arc<DecodedImage>> {
-    let img = raster_reader(bytes)?
+pub(crate) fn decode_raster(
+    bytes: &[u8],
+    orientation: Orientation,
+) -> crate::Result<Arc<DecodedImage>> {
+    let mut img = raster_reader(bytes)?
         .decode()
-        .map_err(|error| raster_error(&error))?
-        .into_rgba8();
+        .map_err(|error| raster_error(&error))?;
+    img.apply_orientation(orientation);
+    let img = img.into_rgba8();
     let (width, height) = img.dimensions();
     DecodedImage::new(width, height, premultiply(img.into_raw())).map(Arc::new)
 }

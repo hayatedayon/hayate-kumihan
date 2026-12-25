@@ -86,8 +86,8 @@ use image_decode::DECODE_BUDGET;
 #[cfg(test)]
 pub(crate) use image_decode::TEST_DECODE_LIMITS;
 pub(crate) use image_decode::{
-    decode_budget_refused, decode_inline_svg, decode_pixels, decode_raster, image_handle,
-    new_shared_decode_budget, raster_size, DecodeBudgetGuard, SharedDecodeGuard,
+    decode_budget_refused, decode_inline_svg, decode_pixels, decode_raster, exif_orientation,
+    image_handle, new_shared_decode_budget, raster_size, DecodeBudgetGuard, SharedDecodeGuard,
 };
 pub(crate) use image_decode::{decode_font_png, MAX_IMAGE_ALLOC, MAX_IMAGE_DIMENSION};
 use math::math_item;
@@ -2293,11 +2293,11 @@ fn box_images(
         style
             .border_image_source
             .as_deref()
-            .and_then(|url| resolve_image_url(url, book, cache)),
+            .and_then(|url| resolve_image_url(url, !style.image_as_stored, book, cache)),
         style
             .mask_image
             .as_deref()
-            .and_then(|url| resolve_image_url(url, book, cache)),
+            .and_then(|url| resolve_image_url(url, !style.image_as_stored, book, cache)),
     )
 }
 
@@ -3591,15 +3591,27 @@ fn resolve_bg_image(
     book: &Book,
     cache: &mut ImageCache,
 ) -> Option<ImageHandle> {
-    resolve_image_url(style.background_image.as_deref()?, book, cache)
+    let url = style.background_image.as_deref()?;
+    resolve_image_url(url, !style.image_as_stored, book, cache)
 }
 
 /// Resolve an internal image reference (background / border /
 /// mask / list-style) to a decoded image. External URLs are
 /// never fetched.
-fn resolve_image_url(url: &str, book: &Book, cache: &mut ImageCache) -> Option<ImageHandle> {
+fn resolve_image_url(
+    url: &str,
+    from_image: bool,
+    book: &Book,
+    cache: &mut ImageCache,
+) -> Option<ImageHandle> {
     let url = &url.to_string();
-    if let Some(cached) = cache.found.get(url) {
+    // 向きを変えて置いた画像は、別に覚える。
+    let key = if from_image {
+        url.clone()
+    } else {
+        format!("\0{url}")
+    };
+    if let Some(cached) = cache.found.get(&key) {
         return cached.clone();
     }
     let decoded = if let Some(data) = url.strip_prefix("data:") {
@@ -3611,7 +3623,7 @@ fn resolve_image_url(url: &str, book: &Book, cache: &mut ImageCache) -> Option<I
             Some(payload.as_bytes().to_vec())
         };
         bytes.and_then(|bytes| {
-            let handle = image_handle(bytes.into(), None, None);
+            let handle = image_handle(bytes.into(), None, from_image, None);
             cache.note_unreadable(handle, "a data: image")
         })
     } else if url.contains("://") {
@@ -3630,11 +3642,11 @@ fn resolve_image_url(url: &str, book: &Book, cache: &mut ImageCache) -> Option<I
             cache.bytes(book, name).map(|b| (b, name))
         });
         found.and_then(|(bytes, name)| {
-            let handle = image_handle(bytes, Some(name), None);
+            let handle = image_handle(bytes, Some(name), from_image, None);
             cache.note_unreadable(handle, name)
         })
     };
-    cache.found.insert(url.clone(), decoded.clone());
+    cache.found.insert(key, decoded.clone());
     decoded
 }
 
@@ -5254,10 +5266,9 @@ fn chapter_segments(
             } else {
                 list_marker(None, in_ol, &mut ol_counter)
             };
-            let marker_image = block_style
-                .list_style_image
-                .as_deref()
-                .and_then(|url| resolve_image_url(url, book, image_cache));
+            let marker_image = block_style.list_style_image.as_deref().and_then(|url| {
+                resolve_image_url(url, !block_style.image_as_stored, book, image_cache)
+            });
             if let Some(image) = marker_image {
                 let size = block_style.font_size * 0.9;
                 items.push(Item::InlineImage {
@@ -6170,6 +6181,15 @@ fn chapter_segments(
                         .chapter_ref(chapter)
                         .map(|c| c.href())
                         .unwrap_or_default();
+                    let from_image = !resolve_cached(
+                        &mut style_cache,
+                        elems,
+                        css,
+                        resolve_ctx,
+                        &root_default,
+                        ctx.elem,
+                    )
+                    .image_as_stored;
                     let cache_key = if is_svg_markup {
                         use std::hash::{Hash, Hasher};
                         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -6177,8 +6197,10 @@ fn chapter_segments(
                         chapter_href.hash(&mut hasher);
                         src.hash(&mut hasher);
                         format!("inline-svg:{:x}", hasher.finish())
-                    } else {
+                    } else if from_image {
                         src.clone()
+                    } else {
+                        format!("\0{src}")
                     };
                     if !image_cache.found.contains_key(&cache_key) {
                         let stored = if is_svg_markup {
@@ -6258,7 +6280,7 @@ fn chapter_segments(
                                 handle
                             } else {
                                 let bytes = stored.clone().unwrap_or_default();
-                                image_handle(bytes, Some(src), fonts)
+                                image_handle(bytes, Some(src), from_image, fonts)
                             }
                         });
                         let decoded = if bytes.is_some() {
@@ -12971,7 +12993,7 @@ mod security_tests {
         let reads = std::cell::RefCell::default();
         let shared = RunShared::for_call(None);
         let mut images = ImageCache::new(&reads, &shared);
-        let found = resolve_image_url("mark.png", &book, &mut images).unwrap();
+        let found = resolve_image_url("mark.png", true, &book, &mut images).unwrap();
         assert_eq!(found.decode().unwrap().width, 1);
     }
 

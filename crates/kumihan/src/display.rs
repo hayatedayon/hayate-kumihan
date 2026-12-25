@@ -1688,8 +1688,9 @@ struct ImageSource {
 
 /// 画素の持ち方。
 enum ImageData {
-    /// ラスター画像のファイルの中身。画素は [`ImageHandle::decode`] のたびに作る。
-    Encoded(Arc<[u8]>),
+    /// ラスター画像のファイルの中身と、掛ける向き。画素は [`ImageHandle::decode`] の
+    /// たびに作る。
+    Encoded(Arc<[u8]>, image::metadata::Orientation),
     /// 作り終えた画素。
     Decoded(Arc<DecodedImage>),
 }
@@ -1698,6 +1699,10 @@ impl ImageHandle {
     /// A handle for an image file in one of the raster formats that can be
     /// decoded (PNG, JPEG, GIF, WebP, BMP). Only the header is read here;
     /// [`ImageHandle::decode`] makes the pixels. SVG is not accepted.
+    ///
+    /// A JPEG, PNG or WebP file with an EXIF orientation is turned as it says:
+    /// [`width`](ImageHandle::width), [`height`](ImageHandle::height) and the
+    /// pixels are those after turning.
     ///
     /// # Errors
     ///
@@ -1710,7 +1715,7 @@ impl ImageHandle {
     /// its own form. The pixels that decoding gives are `width * height * 4`
     /// bytes, at most 256 MiB.
     pub fn from_encoded(bytes: impl Into<Arc<[u8]>>) -> crate::Result<Self> {
-        Self::encoded(bytes.into(), None)
+        Self::encoded(bytes.into(), None, true)
     }
 
     /// A handle for pixels you made yourself. Its [`ImageId`] is taken from
@@ -1723,15 +1728,26 @@ impl ImageHandle {
         Self::rasterized(ImageId::of_bytes(&key), Arc::new(image), None)
     }
 
-    pub(crate) fn encoded(bytes: Arc<[u8]>, href: Option<&str>) -> crate::Result<Self> {
-        let (width, height) = crate::layout::raster_size(&bytes)?;
+    pub(crate) fn encoded(
+        bytes: Arc<[u8]>,
+        href: Option<&str>,
+        from_image: bool,
+    ) -> crate::Result<Self> {
+        let (width, height, orientation) = crate::layout::raster_size(&bytes, from_image)?;
+        let mut id = ImageId::of_bytes(&bytes);
+        if orientation != image::metadata::Orientation::NoTransforms {
+            // 同じファイルを向けずに置いた画像と、別の絵。
+            let mut key = id.get().to_le_bytes().to_vec();
+            key.push(orientation.to_exif());
+            id = ImageId::of_bytes(&key);
+        }
         Ok(Self {
             inner: Arc::new(ImageSource {
-                id: ImageId::of_bytes(&bytes),
+                id,
                 width,
                 height,
                 href: href.map(Arc::from),
-                data: ImageData::Encoded(bytes),
+                data: ImageData::Encoded(bytes, orientation),
             }),
         })
     }
@@ -1779,7 +1795,9 @@ impl ImageHandle {
         }
         match (&self.inner.data, &other.inner.data) {
             // Comparing the pointers first: `==` of two `Arc<[u8]>` reads them.
-            (ImageData::Encoded(a), ImageData::Encoded(b)) => Arc::ptr_eq(a, b) || a == b,
+            (ImageData::Encoded(a, turn), ImageData::Encoded(b, other)) => {
+                turn == other && (Arc::ptr_eq(a, b) || a == b)
+            }
             (ImageData::Decoded(a), ImageData::Decoded(b)) => {
                 Arc::ptr_eq(a, b) || (a.width, a.height) == (b.width, b.height) && a.rgba == b.rgba
             }
@@ -1811,14 +1829,15 @@ impl ImageHandle {
     pub fn decode(&self) -> crate::Result<Arc<DecodedImage>> {
         match &self.inner.data {
             ImageData::Decoded(pixels) => Ok(Arc::clone(pixels)),
-            ImageData::Encoded(bytes) => {
-                let pixels = std::panic::catch_unwind(|| crate::layout::decode_raster(bytes))
-                    .unwrap_or_else(|_| {
-                        Err(crate::Error::new(
-                            crate::ErrorKind::Panicked,
-                            "the image decoder panicked",
-                        ))
-                    })?;
+            ImageData::Encoded(bytes, orientation) => {
+                let pixels =
+                    std::panic::catch_unwind(|| crate::layout::decode_raster(bytes, *orientation))
+                        .unwrap_or_else(|_| {
+                            Err(crate::Error::new(
+                                crate::ErrorKind::Panicked,
+                                "the image decoder panicked",
+                            ))
+                        })?;
                 // The page was laid out with the size in the header.
                 if (pixels.width, pixels.height) != (self.inner.width, self.inner.height) {
                     return Err(crate::Error::new(
