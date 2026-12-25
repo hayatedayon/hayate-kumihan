@@ -2,8 +2,9 @@
 
 use super::native_shaper::{RawGlyph, ShapeLevels};
 use super::{
-    east_asian_width, resolve_font_alias_entry, resolve_transform, setting_families,
-    tighten_yakumono, FamilyChoice, Glyph, GlyphDeco, Item, RunStyle, SettingFamily,
+    east_asian_width, resolve_font_alias_entry, resolve_transform, rotate_in_vertical,
+    setting_families, tighten_yakumono, FamilyChoice, Glyph, GlyphDeco, Item, RunStyle,
+    SettingFamily,
 };
 use crate::display::DisplayEffects;
 use crate::fonts::FontSystem;
@@ -23,6 +24,8 @@ pub(super) struct Shaper<'a> {
     pub(super) fs: &'a mut FontSystem,
     /// 字の引き直しで、区間の中の 1 まとまりを整形している間は真。
     nested: bool,
+    /// 引き直しの中の整形が取った、立てる字の差。外側の区間が引き直した字形に移して使う。
+    nested_shifts: HashMap<(u32, fontdb::ID, u16), UprightDelta>,
     /// 字体の名前（小文字）に当たる、字体の一覧の家族名。無ければ `None`。
     installed: HashMap<String, Option<String>>,
     /// 設定の `font_family`。
@@ -68,6 +71,7 @@ impl<'a> Shaper<'a> {
         Self {
             fs,
             nested: false,
+            nested_shifts: HashMap::new(),
             installed: HashMap::new(),
             body_setting: String::new(),
             generics: ChosenGenerics::default(),
@@ -843,11 +847,16 @@ impl Shaper<'_> {
         if vertical {
             features.push((*b"vert", 1));
         }
+        // 縦の区間でも、全部の字が横倒しなら、横の詰めの機能は横向きの送りに効くので残す。
+        let turned_run = vertical
+            && text
+                .chars()
+                .all(|c| rotate_in_vertical(c) || matches!(c, ' ' | '\u{a0}' | '\u{ad}'));
         for (tag, value) in &style.font_features {
             // 向きで掛ける機能を選ぶ。整形は横向きなので、縦の機能（上下のずれと縦の送り）はここでは掛けず、
             // 縦の区間の立てる字に後で差を足す。横の送りを詰める機能は、縦の区間の縦の送りにしない。
             let skipped = VERTICAL_FEATURES.contains(&tag.as_str())
-                || (vertical && HORIZONTAL_FEATURES.contains(&tag.as_str()));
+                || (vertical && !turned_run && HORIZONTAL_FEATURES.contains(&tag.as_str()));
             if tag.len() == 4 && !skipped {
                 let mut bytes = [0u8; 4];
                 bytes.copy_from_slice(tag.as_bytes());
@@ -899,14 +908,14 @@ impl Shaper<'_> {
         if self.shared.is_some_and(super::RunShared::cancelled) {
             return Vec::new();
         }
-        // 本が指定した縦の機能の分。引き直しの中の整形（`nested`）では取らない。
+        // 本が指定した縦の機能の分。
         let upright_features: Vec<([u8; 4], u32)> = style
             .font_features
             .iter()
             .filter(|(tag, value)| *value != 0 && VERTICAL_FEATURES.contains(&tag.as_str()))
             .filter_map(|(tag, _)| Some((tag.as_bytes().try_into().ok()?, 1)))
             .collect();
-        let deltas = if vertical && !self.nested && !upright_features.is_empty() {
+        let deltas = if vertical && !upright_features.is_empty() {
             self.upright_deltas(text, &spec, &upright_features, &raw)
         } else {
             Vec::new()
@@ -1002,9 +1011,12 @@ impl Shaper<'_> {
                 z_index: style.z_index,
             };
             if let Some(delta) = deltas.get(i).copied().flatten() {
-                if keeps && !glyph.rotated_in_vertical() {
+                // 差を足すと送りが 0 以下になる字（送りを丸ごと引く字体）は、前の字に付く記号と同じに
+                // 扱われてしまうので、差ごと捨てる。
+                let emptied = glyph.advance > 0.0 && glyph.advance + delta.advance <= 0.0;
+                if keeps && !emptied && !glyph.rotated_in_vertical() {
                     if glyph.advance > 0.0 {
-                        glyph.advance = (glyph.advance + delta.advance).max(0.0);
+                        glyph.advance += delta.advance;
                     }
                     shifts.insert((glyph.char_offset, glyph.font_id, glyph.glyph_id), delta);
                 }
@@ -1064,8 +1076,10 @@ impl Shaper<'_> {
                     let cluster: String = text.chars().skip(first).take(len as usize).collect();
                     // 正立の字のずれの向きは、外側の区間でまとめて直す。
                     let nested = std::mem::replace(&mut self.nested, true);
+                    self.nested_shifts.clear();
                     let found = self.shape(&cluster, size, vertical, &book_style, 0);
                     self.nested = nested;
+                    let found_shifts = std::mem::take(&mut self.nested_shifts);
                     if found.len() == j - i {
                         for (g, found) in glyphs[i..j].iter_mut().zip(&found) {
                             if found.glyph_id != 0 {
@@ -1075,6 +1089,10 @@ impl Shaper<'_> {
                                 g.weight = found.weight;
                                 g.advance = found.advance;
                                 g.offset = found.offset;
+                                let key = (found.char_offset, found.font_id, found.glyph_id);
+                                if let Some(delta) = found_shifts.get(&key) {
+                                    shifts.insert((g.char_offset, g.font_id, g.glyph_id), *delta);
+                                }
                             }
                         }
                     }
@@ -1194,6 +1212,9 @@ impl Shaper<'_> {
                     }
                 }
             }
+        }
+        if self.nested {
+            self.nested_shifts = shifts;
         }
         glyphs
     }

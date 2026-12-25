@@ -31,10 +31,10 @@ python3 -I build_quotes.py sub.ttf .
 
 ## Glyph-offset test font
 
-`HayateTestOffsets.ttf` (U+300C, U+3042 and U+3099, cut from `HayateTestSerif.ttf`, same license) has a `halt` adjustment on U+300C and a mark anchor for U+3099 on the same glyph, so a test can tell that a mark moves with its base. A `vhal` adjustment on U+3042 lets a test check the vertical-only features. `build_offsets.py` documents it.
+`HayateTestOffsets.ttf` (U+0041, U+300C, U+3042 and U+3099, cut from `HayateTestSerif.ttf`, same license) has a `halt` adjustment on U+300C and a mark anchor for U+3099 on the same glyph, so a test can tell that a mark moves with its base. A `vhal` adjustment on U+3042 lets a test check the vertical-only features, a `halt` adjustment on U+0041 the horizontal ones in sideways runs, and a `vpal` adjustment that removes the whole advance of U+3042 a broken font. `build_offsets.py` documents it.
 
 ```sh
-pyftsubset HayateTestSerif.ttf --unicodes=U+300C,U+3042 --name-IDs=0,13,14 --no-hinting \
+pyftsubset HayateTestSerif.ttf --unicodes=U+0041,U+300C,U+3042 --name-IDs=0,13,14 --no-hinting \
     --layout-features= --output-file=sub.ttf
 python3 -I build_offsets.py sub.ttf HayateTestOffsets.ttf
 ```

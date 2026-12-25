@@ -630,3 +630,92 @@ fn horizontal_features_do_not_narrow_upright_glyphs() {
     };
     assert_eq!(heights("'halt'"), heights("normal"));
 }
+
+/// 送りを丸ごと引く縦の機能の差は使わない（送り 0 の字は、前の字に付く記号になってしまう）。
+#[test]
+fn a_vertical_feature_that_removes_the_whole_advance_is_ignored() {
+    let cells = |features: &str| -> Vec<(f32, f32)> {
+        let body =
+            format!("<p style=\"font-feature-settings: {features}\">\u{300c}\u{3042}\u{300c}</p>");
+        drawn(OFFSETS, &body, 600.0, Some(WritingMode::Vertical))
+            .iter()
+            .map(|(g, _)| (g.cell().y, g.cell().height))
+            .collect()
+    };
+    assert_eq!(cells("'vpal'"), cells("normal"));
+}
+
+/// 全部の字が横倒しになる区間は、横の詰めの機能が掛かる。立つ字が混ざる区間は掛けない。
+#[test]
+fn horizontal_features_narrow_sideways_runs_in_vertical_text() {
+    let heights = |text: &str, features: &str| -> Vec<f32> {
+        let body = format!("<p style=\"font-feature-settings: {features}\">{text}</p>");
+        drawn(OFFSETS, &body, 600.0, Some(WritingMode::Vertical))
+            .iter()
+            .map(|(g, _)| g.cell().height)
+            .collect()
+    };
+    assert!(heights("A", "'halt'")[0] < heights("A", "normal")[0]);
+    assert_eq!(
+        heights("\u{3042}A", "'halt'"),
+        heights("\u{3042}A", "normal")
+    );
+}
+
+/// 本の字体に太字が無く、字を 1 つずつ引き直した字にも、縦の機能の差を掛ける。
+#[test]
+fn vertical_features_apply_to_bold_letters_shaped_again() {
+    let cells = |features: &str| -> Vec<f32> {
+        let mut engine = Engine::builder()
+            .system_fonts(false)
+            .max_layout_threads(1)
+            .build();
+        let family = engine
+            .load_user_font_bytes(SERIF)
+            .unwrap()
+            .families
+            .remove(0);
+        let css = "@font-face { font-family: emb; src: url(f.ttf) } p { font-family: emb }";
+        let book = Book {
+            chapters: vec![Chapter {
+                href: "OEBPS/c.xhtml".to_string(),
+                // どの字体にも無いタイ文字があると、区間をまとめて組み直せず、字を 1 つずつ引き直す。
+                xhtml: format!(
+                    "<html><body><p style=\"font-weight: 700; font-feature-settings: {features}\">\u{3042}\u{e01}</p></body></html>"
+                ),
+                linear: true,
+                ..Default::default()
+            }],
+            css: css.to_string(),
+            css_files: vec![("OEBPS/c.css".to_string(), css.to_string())],
+            fonts: [(
+                "OEBPS/f.ttf".to_string(),
+                std::sync::Arc::new(OFFSETS.to_vec()),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let settings = LayoutSettings {
+            page_width: 600.0,
+            page_height: 400.0,
+            margin: Some(20.0),
+            font_size: 40.0,
+            font_family: family,
+            writing_mode: Some(WritingMode::Vertical),
+            ..LayoutSettings::default()
+        };
+        let mut session = engine.session(book).unwrap();
+        let pages = session.layout(&settings).unwrap().pages;
+        pages[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Glyph(g) => Some(g.cell().height),
+                _ => None,
+            })
+            .collect()
+    };
+    let (plain, halved) = (cells("normal"), cells("'vhal'"));
+    assert_eq!(halved[0], plain[0] / 2.0, "{plain:?} {halved:?}");
+}

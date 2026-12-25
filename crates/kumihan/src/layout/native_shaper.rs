@@ -1056,7 +1056,6 @@ impl NativeShaper {
                 }
                 if let Some(&c) = fb_split.get(&start).filter(|_| fills) {
                     split.insert(start, c);
-                    wanted.insert(c);
                 } else {
                     split.remove(&start);
                 }
@@ -1073,6 +1072,8 @@ impl NativeShaper {
             if groups.is_empty() {
                 continue;
             }
+            // 置けた字は、後ろの面で探さない。
+            wanted = split.values().copied().collect();
             let mut order: Vec<usize> = (0..groups.len()).collect();
             order.sort_by_key(|&g| groups[g].0);
             let mut emitted = vec![false; groups.len()];
